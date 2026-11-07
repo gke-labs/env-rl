@@ -176,7 +176,22 @@
         "env_vars": {
           "type": "object",
           "additionalProperties": { "type": "string" }
-        }
+        },
+        "head_job": { "type": "string", "minLength": 1 },
+        "pod_selector": { "type": "string", "minLength": 1 },
+        "timeout": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h)([0-9]+(\\.[0-9]+)?(ns|us|µs|ms|s|m|h))*$" },
+        "trace_collection": { "$ref": "#/$defs/TraceCollection" }
+      }
+    },
+    "TraceCollection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["remote_dir"],
+      "properties": {
+        "pod_selector": { "type": "string", "minLength": 1 },
+        "container": { "type": "string" },
+        "trainer_container": { "type": "string" },
+        "remote_dir": { "type": "string", "pattern": "^/" }
       }
     },
     "WindowPolicy": {

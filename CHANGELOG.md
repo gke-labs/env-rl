@@ -667,6 +667,21 @@ user needs to know across them.
   the reserved environment ids); the Python
   client's `image_status()` and `ImageStatus`; the Go client's `ImageStatus`
   and `EnsureImageTemplate`.
+- `bench run` scenario fields for real jobs: `head_job` (the Job each driver
+  waits on, so a multi-job scenario ends when its last job does), `pod_selector`,
+  `timeout`, and `trace_collection` (`pod_selector`, `container`,
+  `trainer_container`, `remote_dir`), which pulls `traces/<job>/<pod>/*.jsonl`
+  out of every matching pod through a keepalive sidecar.
+- `bench measure -interval` (with `-duration`, `-snapshots-dir`) and
+  `bench run -snapshot-interval -k8s -prom-url -atespace`: sample cluster
+  telemetry through the job window into `measurements_snapshots/`; the
+  sampler writes `system_description.json` and a rolled-up `measurements.json`
+  when it stops, and fails when no sample succeeded.
+- `bench spinup -stall-timeout`: fail when no new worker pod has gone Ready
+  for that long; on any timeout the Ready pods' metrics are still recorded.
+- `bench report`: a torn last line in a trace shard is dropped and counted
+  (`trace_truncated_lines`); load parameters come from the scenario's first
+  real job, then the trainer's resolved config, then its command line.
 - `examples/Qwen3.5-397B-A17B-verl`: the agentic GRPO recipe from 2 to 16 GPU
   nodes with profiles for Qwen3.5-35B-A3B and Qwen3.5-397B-A17B, steps of
   thousands of trajectories, and guarded verl patches for 64K responses.
