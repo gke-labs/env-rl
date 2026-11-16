@@ -907,7 +907,7 @@ func TestE2EFullStack(t *testing.T) {
 
 	// ListEnvironments against the real control plane: Substrate's page token
 	// goes to the caller and back, create_time comes from the actor, and an
-	// atespace that does not exist is an empty page. test_full_stack.py also
+	// atespace that the server does not list is refused. test_full_stack.py also
 	// checks a status filter on a suspended environment.
 	t.Run("list_environments", func(t *testing.T) {
 		client := newAPIClient(t)
@@ -977,13 +977,15 @@ func TestE2EFullStack(t *testing.T) {
 			}
 		}
 
+		// The e2e target deploys ate-env-api without
+		// -list-environments-atespaces, thus the server lists the default
+		// atespace alone (AE-11) and refuses another one before the read.
+		// The empty page of a named atespace that does not exist (AE-6) is
+		// in TestListEnvironmentsAtespaceScope.
 		missing := "goe2e-no-atespace-" + run
-		resp, err := client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{Atespace: missing})
-		if err != nil {
-			t.Fatalf("List(atespace %q): %v", missing, err)
-		}
-		if len(resp.GetEnvironments()) != 0 || resp.GetNextPageToken() != "" {
-			t.Errorf("List(atespace %q) = %d environments, token %q, want an empty page", missing, len(resp.GetEnvironments()), resp.GetNextPageToken())
+		_, err := client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{Atespace: missing})
+		if !errors.Is(err, env.ErrPermissionDenied) || status.Code(err) != codes.PermissionDenied {
+			t.Errorf("List(atespace %q): err = %v (code %v), want ErrPermissionDenied / PermissionDenied", missing, err, status.Code(err))
 		}
 	})
 

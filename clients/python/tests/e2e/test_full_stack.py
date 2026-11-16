@@ -58,6 +58,7 @@ from ate_env_rl import (
     InvalidArgumentError,
     LookaheadWarmer,
     NotFoundError,
+    PermissionDeniedError,
     PoolReadiness,
     ProcessState,
     SandboxFleet,
@@ -384,7 +385,7 @@ async def test_list_environments(client):
 
     Substrate's page token goes to the caller and back, create_time comes
     from the actor, a status filter keeps a suspended environment, and an
-    atespace that does not exist is an empty page.
+    atespace that the server does not list is refused (AE-11).
     """
     run = uuid.uuid4().hex[:8]
     ids = [f"pye2e-list-{run}-{i}" for i in range(3)]
@@ -412,10 +413,14 @@ async def test_list_environments(client):
         running = await _list_all(client, statuses=[EnvironmentStatus.RUNNING])
         assert suspended.id not in [e.id for e in running]
 
-        # An atespace that nobody created: an empty page, where a get is NotFound.
+        # The e2e target deploys ate-env-api without -list-environments-atespaces,
+        # thus the server lists the default atespace alone (AE-11): a list of
+        # another atespace is refused before the read, where a get is NotFound.
+        # The empty page of a named atespace that does not exist (AE-6) is in
+        # TestListEnvironmentsAtespaceScope.
         missing = f"pye2e-no-atespace-{run}"
-        page = await client.list_environments(atespace=missing)
-        assert page.environments == () and page.next_page_token == ""
+        with pytest.raises(PermissionDeniedError):
+            await client.list_environments(atespace=missing)
         with pytest.raises(NotFoundError):
             await client.get(ids[0], atespace=missing)
     finally:

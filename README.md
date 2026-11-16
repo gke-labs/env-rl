@@ -846,30 +846,31 @@ Available Commands:
   workerpool    Generate Substrate WorkerPool manifest(s)
 
 Flags:
-      --api-allowed-hosts strings       extra host names that HTTP clients may use to reach ate-env-api, e.g. an internal load balancer name (a leading *. allows the names below it); the Service's in-cluster names, in the cluster's own DNS domain, IP addresses and localhost are always allowed
-      --api-image string                digest-pinned ate-env-api image for the API service (required: this ate-env was built from source; release binaries default to the image published with the release, see docs/release.md)
-      --api-port int32                  port the ate-env-api service listens on (default 7777)
-      --api-replicas int32              number of API service replicas (default 1)
-      --api-router-tls                  mount the pod identity certificate and the servicedns trust bundle into ate-env-api and dial the atenet router's TLS listeners, the only ones Substrate serves since v0.6.0; the API's SPIFFE ID must then be in the router's --ingress-allowed-spiffe-ids. Off, the API dials the plaintext addresses, which only the test fakes serve (default true)
-      --ateom-image string              alias for --worker-image, kept from before Substrate renamed ateom to ateworker
-      --auth-token-secret string        Kubernetes Secret (key 'token') mounted into ate-env-api; its value is the bearer token ate-env-api requires from callers. Create it with 'ate-env manifest auth-secret' (default "ate-env-api-token")
-      --domains int                     number of placement-domain WorkerPools to render instead of one shared pool (ate-env/domain=d0..d<n-1>, each with --replicas workers and matching spec.template.nodeSelector)
-      --enable-tracing                  run ate-env-api with --enable-tracing, exporting OpenTelemetry traces over OTLP/gRPC
-      --environment-metadata            let ate-env-api keep the labels and the deadline of an environment, which Substrate has no field for, in one ConfigMap for each such environment in its namespace (--environment-store=configmaps). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md
-  -h, --help                            help for manifest
-      --insecure-no-auth                deploy ate-env-api without a caller token: anyone who can reach its Service can create environments, run commands in them and reach their ports
-      --metrics-port int32              port ate-env-api serves Prometheus metrics on (--metrics-listen-addr), exposed on the container and the Service as "metrics" with prometheus.io scrape annotations; 0 leaves metrics off. The metrics listener has no authentication and no Host check
-      --namespace string                Kubernetes namespace to deploy into (default "ate-env")
-      --node-selector strings           node label a worker pod's node must carry (spec.template.nodeSelector), key=value; repeat the flag or separate with commas
-      --otlp-endpoint string            OTLP/gRPC collector endpoint for ate-env-api's traces, set as OTEL_EXPORTER_OTLP_ENDPOINT, e.g. http://otel-collector.observability:4317
-      --otlp-insecure                   set OTEL_EXPORTER_OTLP_INSECURE=true: talk to the collector in plaintext
-      --pod-monitoring                  add a PodMonitoring (monitoring.googleapis.com/v1) that has Google Cloud Managed Service for Prometheus scrape the metrics port every 5s; needs --metrics-port and Managed Prometheus on the cluster. The pod keeps its prometheus.io annotations, so a cluster that also runs an annotation-based scraper scrapes the port twice
-      --port-proxy-atespaces string     comma-separated atespaces whose environments ate-env-api's port proxy forwards to, or * for any (defaults to ate-env)
-      --port-proxy-host-suffix string   domain of two labels or more that turns on the hostname form of ate-env-api's port proxy: <port>-<id>.<domain> and <port>-<id>.<atespace>.<domain> reach an environment port; the manifest renders no Ingress, DNS record or certificate for it (off when empty)
-      --replicas int32                  number of pre-warmed worker pods (per domain pool when --domains is set) (default 5)
-      --template string                 ActorTemplate name (default "default-template")
-      --worker-image string             digest-pinned worker image for the worker pool, e.g. ateworker-gvisor built from the Substrate repo
-      --workerpool string               WorkerPool name (defaults to <template>-workerpool)
+      --api-allowed-hosts strings            extra host names that HTTP clients may use to reach ate-env-api, e.g. an internal load balancer name (a leading *. allows the names below it); the Service's in-cluster names, in the cluster's own DNS domain, IP addresses and localhost are always allowed
+      --api-image string                     digest-pinned ate-env-api image for the API service (required: this ate-env was built from source; release binaries default to the image published with the release, see docs/release.md)
+      --api-port int32                       port the ate-env-api service listens on (default 7777)
+      --api-replicas int32                   number of API service replicas (default 1)
+      --api-router-tls                       mount the pod identity certificate and the servicedns trust bundle into ate-env-api and dial the atenet router's TLS listeners, the only ones Substrate serves since v0.6.0; the API's SPIFFE ID must then be in the router's --ingress-allowed-spiffe-ids. Off, the API dials the plaintext addresses, which only the test fakes serve (default true)
+      --ateom-image string                   alias for --worker-image, kept from before Substrate renamed ateom to ateworker
+      --auth-token-secret string             Kubernetes Secret (key 'token') mounted into ate-env-api; its value is the bearer token ate-env-api requires from callers. Create it with 'ate-env manifest auth-secret' (default "ate-env-api-token")
+      --domains int                          number of placement-domain WorkerPools to render instead of one shared pool (ate-env/domain=d0..d<n-1>, each with --replicas workers and matching spec.template.nodeSelector)
+      --enable-tracing                       run ate-env-api with --enable-tracing, exporting OpenTelemetry traces over OTLP/gRPC
+      --environment-metadata                 let ate-env-api keep the labels and the deadline of an environment, which Substrate has no field for, in one ConfigMap for each such environment in its namespace (--environment-store=configmaps). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md
+  -h, --help                                 help for manifest
+      --insecure-no-auth                     deploy ate-env-api without a caller token: anyone who can reach its Service can create environments, run commands in them and reach their ports
+      --list-environments-atespaces string   comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)
+      --metrics-port int32                   port ate-env-api serves Prometheus metrics on (--metrics-listen-addr), exposed on the container and the Service as "metrics" with prometheus.io scrape annotations; 0 leaves metrics off. The metrics listener has no authentication and no Host check
+      --namespace string                     Kubernetes namespace to deploy into (default "ate-env")
+      --node-selector strings                node label a worker pod's node must carry (spec.template.nodeSelector), key=value; repeat the flag or separate with commas
+      --otlp-endpoint string                 OTLP/gRPC collector endpoint for ate-env-api's traces, set as OTEL_EXPORTER_OTLP_ENDPOINT, e.g. http://otel-collector.observability:4317
+      --otlp-insecure                        set OTEL_EXPORTER_OTLP_INSECURE=true: talk to the collector in plaintext
+      --pod-monitoring                       add a PodMonitoring (monitoring.googleapis.com/v1) that has Google Cloud Managed Service for Prometheus scrape the metrics port every 5s; needs --metrics-port and Managed Prometheus on the cluster. The pod keeps its prometheus.io annotations, so a cluster that also runs an annotation-based scraper scrapes the port twice
+      --port-proxy-atespaces string          comma-separated atespaces whose environments ate-env-api's port proxy forwards to, or * for any (defaults to ate-env)
+      --port-proxy-host-suffix string        domain of two labels or more that turns on the hostname form of ate-env-api's port proxy: <port>-<id>.<domain> and <port>-<id>.<atespace>.<domain> reach an environment port; the manifest renders no Ingress, DNS record or certificate for it (off when empty)
+      --replicas int32                       number of pre-warmed worker pods (per domain pool when --domains is set) (default 5)
+      --template string                      ActorTemplate name (default "default-template")
+      --worker-image string                  digest-pinned worker image for the worker pool, e.g. ateworker-gvisor built from the Substrate repo
+      --workerpool string                    WorkerPool name (defaults to <template>-workerpool)
 
 Use "ate-env manifest [command] --help" for more information about a command.
 ```
@@ -909,7 +910,7 @@ Manages the lifecycle of isolated execution environments (defined in [`proto/ate
 | --- | ----------- |
 | `CreateEnvironment` | Creates and starts a new environment actor from an ActorTemplate, or from a digest-pinned `rootfs_image` on top of one: the template becomes the base, the image the container, and the guest is mounted in as a read-only image volume |
 | `GetEnvironment` | Retrieves environment details and status, the node it is on, its worker selector, its create time and, when it has one, its deadline (`expire_time`) |
-| `ListEnvironments` | Returns the environments of one atespace, one page per call: `page_size` (default 100; the server asks Substrate for at most 1000) and `page_token`, which is Substrate's token. An optional `statuses` filter applies to each page after the read, thus a page can be shorter than `page_size`, or empty, while `next_page_token` is set |
+| `ListEnvironments` | Returns the environments of one atespace, one page per call: `page_size` (default 100; the server asks Substrate for at most 1000) and `page_token`, which is Substrate's token. An optional `statuses` filter applies to each page after the read, thus a page can be shorter than `page_size`, or empty, while `next_page_token` is set. `ate-env-api` reads only the atespaces that `--list-environments-atespaces` names (default `ate-env`; `*` means any; an empty value is an error) and answers `PermissionDenied` for another. A request that names no atespace targets `ate-env`, thus list it to serve such requests |
 | `GetImageStatus` | Reports the ActorTemplate derived for a digest-pinned `rootfs_image` (whether it exists) and the state of its golden snapshot: `NONE` (no template), `PENDING` (baking; environments boot from the image), `READY` (with the golden tag), `FAILED` (with the reason). Reads only. `ate-env image-status <image>` |
 | `EnsureImageTemplate` | Creates the derived ActorTemplate when it is missing, which starts the golden bake, and reports it like `GetImageStatus`; no environment is created, and a template whose bake failed is recreated the way a create would. `ate-env image-status <image> --ensure`. Advertised as feature `image_status` |
 | `ListPlacementDomains` | Reports the worker pools a per-environment worker selector can address: the labels all their schedulable workers carry (the selector), their distinct nodes, workers and slots per node, read from Substrate's workers; with a `template`, only the pools that template's own worker selector matches (`ate-env placement-domains --template`); needs the global viewer role (`ate-env manifest access-policy --global`) |
