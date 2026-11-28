@@ -109,6 +109,26 @@ these criteria.
 | AE-10 | `Environment.create_time` equals the actor's `metadata.create_time` in the responses of `CreateEnvironment`, `GetEnvironment` and `ListEnvironments`.                                                                                                                                                                                                                                                                                                                                                                                                                            | met by [469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e) | `TestEnvironmentCreateTime`                                                   |
 | AE-11 | `ListEnvironments` reads only the atespaces that `-list-environments-atespaces` names: `DefaultAtespace` alone by default, and `*` means any. A request for another atespace is `PermissionDenied`, and no list call reaches Substrate, whatever the other fields of the request are. `DefaultAtespace` is not implied: when the flag does not name it, a request with an empty `atespace` is refused too. An empty flag value, `*` next to a name, or a name that is not a DNS label, is an error at startup.                                                                   | met by #33                                                                                           | `TestListEnvironmentsAtespaceScope`, `TestAtespacesFlag`                      |
 
+## Forking an environment
+
+### Scope
+
+`ForkEnvironment` copies one environment `count` times, for search and group rollouts that branch
+from one state (`ForkEnvironment` in
+[internal/apiservice/fork.go](../../../internal/apiservice/fork.go)). It suspends the source with
+`SuspendLocal`, tags its snapshot with Substrate's `CreateTag`, and creates each copy with
+`CreateActor` and `source_tag` set to the tag, under the source's template. The tag stays after a
+fork that succeeds, because Substrate's `DeleteTag` makes a copy that has not suspended since
+unrecoverable. Removing such tags is not in these criteria. Copies get no labels and no deadline
+(the request has neither, and the source's stay with the source).
+
+### Criteria
+
+| ID    | Criterion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | Status  | Tests                                                                                                     |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------------------- |
+| AE-11 | `ForkEnvironment` suspends the source locally, creates one tag of its snapshot, and creates `count` copies (1 to `MaxForkCount`, 64) in the source's atespace with `source_tag` set to that tag, the source's template, and the request's worker selector or else the source's. It returns the copies in id order and the tag. A count outside the range, ids that do not match the count or repeat, ids with `id_prefix`, or an id over 63 characters are `InvalidArgument` before any call. A missing source is `NotFound`. | planned | `TestForkEnvironment`, `TestForkEnvironmentRejects`, `TestFork`, `test_fork`                              |
+| AE-12 | When a copy fails, the copies created are deleted, then the tag, and the error is returned. A source that cannot be suspended, or a tag that fails, leaves no copy and no tag.                                                                                                                                                                                                                                                                                                                                                | planned | `TestForkEnvironmentPartialFailure`, `TestForkEnvironmentCleansUpLostReply`, `TestForkEnvironmentRejects` |
+
 ## Wake budgets, fail-fast, and cancellation
 
 ### Scope
