@@ -54,6 +54,8 @@ const (
 	// FeatureEgressPolicy: CreateEnvironment accepts egress_policy and
 	// writes it as the actor's Substrate egress policy.
 	FeatureEgressPolicy = "egress_policy"
+	// FeatureForkEnvironment: ForkEnvironment is served.
+	FeatureForkEnvironment = "fork_environment"
 )
 
 const substrateModule = "go.ate.dev/substrate"
@@ -84,7 +86,7 @@ func (s *Server) GetServerInfo(ctx context.Context, req *ateenvv1alpha.GetServer
 
 // features lists the optional features this server serves, in a fixed order.
 func (s *Server) features() []string {
-	f := []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy}
+	f := []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureForkEnvironment}
 	if s.Info.PortProxy {
 		f = append(f, FeaturePortProxy)
 	}

@@ -130,6 +130,17 @@ user needs to know across them.
 - `bench report`: a torn last line in a trace shard is dropped and counted
   (`trace_truncated_lines`); load parameters come from the scenario's first
   real job, then the trainer's resolved config, then its command line.
+- `ate-env-api` serves `ForkEnvironment`, which copies one environment 1 to
+  64 times: it suspends the source locally, tags its snapshot with
+  Substrate's `CreateTag` and creates each copy from the tag under the
+  source's template, so every copy resumes from the source's memory and
+  files. Copies are born suspended and wake on their first call. All or
+  nothing: a failed copy deletes the others and the tag. The tag of a fork
+  that succeeds stays and is returned in `source_tag`. Copies get no labels,
+  no deadline and no egress policy from the source, thus Substrate denies
+  all their egress. `GetServerInfo` lists `fork_environment`.
+  The Go client adds `Client.Fork` and `Env.Fork`, the Python client
+  `Client.fork` and `Env.fork`, and the CLI `ate-env fork <id> --count N`.
 - `ate-env-api` with `--enable-tracing` stamps the environment or template
   each call targets on its server span, under the `ateattr` keys `ateapi`
   stamps on its actor RPCs: `ate.atespace` and `ate.actor.name` (the
