@@ -1639,3 +1639,159 @@ func e2eWSConnect(ctx context.Context, hostPort, path, authHeader string) (int, 
 	}
 	return resp.StatusCode, br, conn, nil
 }
+
+// The egress e2e tests (EG-17, EG-18) check DNS only: the sandbox's DNS
+// relay answers a name that no rule of the environment's egress policy
+// allows with NXDOMAIN, and forwards an allowed one to the worker's
+// resolvers. A connection check needs the egress gateway and a reachable
+// external host; EG-19 covers it on GKE. They run on ATE_ENV_ROOTFS_IMAGE,
+// which has python3, so the lookup does not depend on the DNS tools of the
+// task image. Both names are cluster names that CoreDNS answers itself, thus
+// the tests need no DNS outside the cluster, and the other name resolves
+// without a policy: its NXDOMAIN comes from the policy.
+const (
+	e2eEgressAllowedHost = "kubernetes.default.svc.cluster.local"
+	e2eEgressOtherHost   = "kube-dns.kube-system.svc.cluster.local"
+	// e2eLookupTimeout bounds one lookup: glibc retries each search domain.
+	e2eLookupTimeout = 30 * time.Second
+)
+
+// e2eEgressEnv creates an environment from ATE_ENV_ROOTFS_IMAGE with policy,
+// waits until it serves, and deletes it when the test ends. It skips without
+// ATE_ENV_API_TARGET or ATE_ENV_ROOTFS_IMAGE.
+func e2eEgressEnv(t *testing.T, policy *ateenvv1alpha.EgressPolicy) *env.Env {
+	t.Helper()
+	target := strings.TrimSpace(os.Getenv("ATE_ENV_API_TARGET"))
+	if target == "" {
+		t.Skip("set ATE_ENV_API_TARGET=host:port of a reachable ate-env-api")
+	}
+	rootfsImage := os.Getenv("ATE_ENV_ROOTFS_IMAGE")
+	if rootfsImage == "" {
+		t.Skip("set ATE_ENV_ROOTFS_IMAGE=repo@sha256:... (an image with python3) for the egress tests")
+	}
+	atespace := ""
+	if ns := strings.TrimSpace(os.Getenv("NAMESPACE")); ns != env.DefaultAtespace {
+		atespace = ns
+	}
+	c, err := env.NewClient(env.ClientOptions{Endpoint: target, AuthToken: os.Getenv("SUBSTRATE_ENV_AUTH_TOKEN")})
+	if err != nil {
+		t.Fatalf("NewClient(%q): %v", target, err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	info, err := c.ServerInfo(t.Context())
+	if err != nil {
+		t.Fatalf("ServerInfo: %v", err)
+	}
+	if !slices.Contains(info.GetFeatures(), "egress_policy") {
+		t.Fatalf("the server does not list the feature egress_policy: %v", info.GetFeatures())
+	}
+	sb, err := c.Create(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{
+		Id:           "goe2e-eg-" + e2eRandomHex(t, 4),
+		Atespace:     atespace,
+		Template:     e2eOptionalTemplate(os.Getenv("ATE_ENV_TEMPLATE")),
+		RootfsImage:  rootfsImage,
+		EgressPolicy: policy,
+	})
+	if err != nil {
+		t.Fatalf("Create with an egress policy: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		if err := e2eDeleteEnv(ctx, sb); err != nil && !errors.Is(err, env.ErrNotFound) {
+			t.Errorf("cleanup delete of %s: %v", sb.ID(), err)
+		}
+	})
+	e2eWaitUntilServing(t, t.Context(), sb, e2eParseReadyTimeout(t))
+	return sb
+}
+
+// e2eLookup resolves host inside the environment and returns "resolved",
+// "nxdomain" (EAI_NONAME, the relay's answer for a denied name), or "error"
+// with the reason for any other lookup failure. It fails the test when the
+// lookup script itself does not run.
+func e2eLookup(t *testing.T, ctx context.Context, sb *env.Env, host string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, e2eLookupTimeout)
+	defer cancel()
+	// The script comes on stdin and the host in the environment, so neither
+	// needs quoting.
+	res, err := sb.Run(ctx, env.ShellRequest{
+		Command: "python3 -",
+		Env:     map[string]string{"E2E_LOOKUP_HOST": host},
+		Stdin: []byte(`import os, socket
+try:
+    socket.getaddrinfo(os.environ["E2E_LOOKUP_HOST"], 443)
+    print("resolved")
+except socket.gaierror as e:
+    print("nxdomain" if e.errno == socket.EAI_NONAME else "error %s" % e)
+`),
+	})
+	if err != nil {
+		t.Fatalf("lookup of %s: %v", host, err)
+	}
+	out := strings.TrimSpace(res.Stdout)
+	if res.ExitCode != 0 || out == "" {
+		t.Fatalf("lookup of %s: exit %d, stdout %q, stderr %q", host, res.ExitCode, res.Stdout, res.Stderr)
+	}
+	return out
+}
+
+func e2ePassthroughPolicy(hosts ...string) *ateenvv1alpha.EgressPolicy {
+	return &ateenvv1alpha.EgressPolicy{Rules: []*ateenvv1alpha.EgressRule{{
+		Protocol: &ateenvv1alpha.EgressRule_TlsPassthrough{TlsPassthrough: &ateenvv1alpha.TlsPassthroughRule{
+			Hostnames: hosts,
+			Ports:     &ateenvv1alpha.Ports{Numbers: []int32{443}},
+		}},
+	}}}
+}
+
+// TestEG17E2EEgressPolicyDNS checks EG-17: in an environment created with a
+// policy that allows one host, that host resolves and a host no rule allows
+// gets NXDOMAIN.
+func TestEG17E2EEgressPolicyDNS(t *testing.T) {
+	sb := e2eEgressEnv(t, e2ePassthroughPolicy(e2eEgressAllowedHost))
+	if got := e2eLookup(t, t.Context(), sb, e2eEgressAllowedHost); got != "resolved" {
+		t.Errorf("lookup of the allowed %s = %q, want resolved", e2eEgressAllowedHost, got)
+	}
+	if got := e2eLookup(t, t.Context(), sb, e2eEgressOtherHost); got != "nxdomain" {
+		t.Errorf("lookup of %s, which no rule allows = %q, want nxdomain", e2eEgressOtherHost, got)
+	}
+}
+
+// TestEG18E2ESetEgressPolicyLive checks EG-18: after
+// SetEnvironmentEgressPolicy allows a second host on a running environment,
+// that host resolves within 15 seconds.
+func TestEG18E2ESetEgressPolicyLive(t *testing.T) {
+	sb := e2eEgressEnv(t, e2ePassthroughPolicy(e2eEgressAllowedHost))
+	ctx := t.Context()
+	// The allowed host resolving shows DNS works, thus the NXDOMAIN below
+	// comes from the policy.
+	if got := e2eLookup(t, ctx, sb, e2eEgressAllowedHost); got != "resolved" {
+		t.Fatalf("lookup of the allowed %s = %q, want resolved", e2eEgressAllowedHost, got)
+	}
+	if got := e2eLookup(t, ctx, sb, e2eEgressOtherHost); got != "nxdomain" {
+		t.Fatalf("lookup of %s before the change = %q, want nxdomain", e2eEgressOtherHost, got)
+	}
+	if _, err := sb.SetEgressPolicy(ctx, e2ePassthroughPolicy(e2eEgressAllowedHost, e2eEgressOtherHost)); err != nil {
+		t.Fatalf("SetEgressPolicy: %v", err)
+	}
+	start := time.Now()
+	for {
+		got := e2eLookup(t, ctx, sb, e2eEgressOtherHost)
+		took := time.Since(start)
+		if got == "resolved" {
+			if took > 15*time.Second {
+				t.Fatalf("%s resolved %v after the change, want within 15 s", e2eEgressOtherHost, took)
+			}
+			t.Logf("%s resolved %v after the change", e2eEgressOtherHost, took.Round(100*time.Millisecond))
+			return
+		}
+		if took > 15*time.Second {
+			t.Fatalf("lookup of %s 15 s after the change = %q, want resolved", e2eEgressOtherHost, got)
+		}
+		if err := e2eSleep(ctx, time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

@@ -639,10 +639,12 @@ def run_tests(
             "-race",
             "-count=1",
             "-timeout",
-            "15m",
+            "20m",
             "./clients/go",
             "-run",
-            "^TestE2EFullStack$",
+            # EG-17 and EG-18: DNS through the sandbox's relay under an egress
+            # policy (docs/plans/egress-policy).
+            "^(TestE2EFullStack|TestEG17E2EEgressPolicyDNS|TestEG18E2ESetEgressPolicyLive)$",
             env={**test_env, "ATE_ENV_GUEST_TARGET": ""},
             capture=False,
         )
