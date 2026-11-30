@@ -4,7 +4,7 @@ Status: the design after the review of 2026-11-13; statuses checked against `mai
 The series is merged:
 [d68a5b8](https://github.com/gke-labs/env-rl/commit/d68a5b888dfbda8460c26f4868cfb0d9ca2d3655) (the
 capability flag),
-[51aa968](https://github.com/gke-labs/env-rl/commit/51aa968093db106f9c41d193d7448661e12f2786f) (the
+[51aa968](https://github.com/gke-labs/env-rl/commit/51aa968093db106f9c41d5916695589490d65274) (the
 envd layer),
 [dc509a6](https://github.com/gke-labs/env-rl/commit/dc509a63cde3362f8568157370fefef5c886873b) (the
 classes),
@@ -87,8 +87,8 @@ Non-goals:
 ## 4. Design
 
 This section describes planned code: the layer and its template are pull request 1
-([51aa968](https://github.com/gke-labs/env-rl/commit/51aa968093db106f9c41d193d7448661e12f2786f)),
-the class is pull request 2
+([51aa968](https://github.com/gke-labs/env-rl/commit/51aa968093db106f9c41d5916695589490d65274)), the
+class is pull request 2
 ([dc509a6](https://github.com/gke-labs/env-rl/commit/dc509a63cde3362f8568157370fefef5c886873b)).
 
 ### 4.1 The envd runtime layer
@@ -221,7 +221,7 @@ images that run as root. Group V of the criteria has the results that are criter
 6. The image's `USER`. At the Substrate pin a container runs as the image's `USER`. Substrate sets
    no ambient capabilities, thus `--add-capability` does not help a non-root process, and the actor
    template has no field for the user. The Kind test of the layer in
-   [51aa968](https://github.com/gke-labs/env-rl/commit/51aa968093db106f9c41d193d7448661e12f2786f)
+   [51aa968](https://github.com/gke-labs/env-rl/commit/51aa968093db106f9c41d5916695589490d65274)
    records the case (E2B-34): envd answers `/health` and starts no process. D-9 has the decision.
 7. `/bin/bash`. An image without it (Alpine) serves the file calls and fails each command. The class
    must say so in the error, not pass envd's `nice: can't execute '/bin/bash'` through.
@@ -233,7 +233,7 @@ images that run as root. Group V of the criteria has the results that are criter
 | Pull request                                                                                         | Content                                                                            | After |
 | ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ----- |
 | 0 ([d68a5b8](https://github.com/gke-labs/env-rl/commit/d68a5b888dfbda8460c26f4868cfb0d9ca2d3655))    | `ate-env manifest template --add-capability`                                       |       |
-| 1 ([51aa968](https://github.com/gke-labs/env-rl/commit/51aa968093db106f9c41d193d7448661e12f2786f))   | The envd layer, its template script, the Kind test of the layer                    | 0     |
+| 1 ([51aa968](https://github.com/gke-labs/env-rl/commit/51aa968093db106f9c41d5916695589490d65274))    | The envd layer, its template script, the Kind test of the layer                    | 0     |
 | 2 ([dc509a6](https://github.com/gke-labs/env-rl/commit/dc509a63cde3362f8568157370fefef5c886873b))    | `ate_env_e2b.Sandbox`, `AsyncSandbox` if it stays thin, the Kind test of the class | 1     |
 | core ([8da515d](https://github.com/gke-labs/env-rl/commit/8da515d8ed0385d6ce1d193d7448661e12f2786f)) | The opt-in wake hold of the port proxy: a separate core pull request               |       |
 | follow-up 1                                                                                          | Environment time to live: `timeout` and `set_timeout` (section 6.1)                | 2     |
