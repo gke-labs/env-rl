@@ -182,6 +182,8 @@ SHARED_SPAN_OPERATIONS = {
     "get_environment",
     "list_environments",
     "set_environment_time_to_live",
+    "set_environment_egress_policy",
+    "get_environment_egress_policy",
     "suspend_environment",
     "delete_environment",
     "fork_environment",
@@ -279,6 +281,14 @@ async def test_spans_parity(v, spans, fake_stack):
     elif op == "set_environment_time_to_live":
         fake_stack[1].environments.time_to_live = True
         await client.set_time_to_live(id_val, 60, **atespace_kw)
+    elif op == "set_environment_egress_policy":
+        await client.set_egress_policy(id_val, env_pb2.EgressPolicy(), **atespace_kw)
+    elif op == "get_environment_egress_policy":
+        # The environment needs a policy, or the server answers NOT_FOUND.
+        fake_stack[1].environments.egress_policies[(atespace or "ate-env", id_val)] = (
+            env_pb2.EgressPolicy()
+        )
+        await client.get_egress_policy(id_val, **atespace_kw)
     elif op == "suspend_environment":
         await client.suspend(id_val, **atespace_kw)
     elif op == "delete_environment":

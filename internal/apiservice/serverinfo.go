@@ -52,7 +52,8 @@ const (
 	// Without the name, both are refused with FailedPrecondition.
 	FeatureTimeToLive = "time_to_live"
 	// FeatureEgressPolicy: CreateEnvironment accepts egress_policy and
-	// writes it as the actor's Substrate egress policy.
+	// writes it as the actor's Substrate egress policy, and
+	// SetEnvironmentEgressPolicy and GetEnvironmentEgressPolicy are served.
 	FeatureEgressPolicy = "egress_policy"
 	// FeatureForkEnvironment: ForkEnvironment is served.
 	FeatureForkEnvironment = "fork_environment"

@@ -78,6 +78,8 @@ actor boots. Retry until it serves (see the how-to below).
 | `Client.fork()` / `Env.fork()` | `EnvironmentService.ForkEnvironment` | ate-env-api → control plane |
 | `Client.list_environments()` | `EnvironmentService.ListEnvironments` | ate-env-api → control plane |
 | `Client.set_time_to_live()` / `Env.set_time_to_live()` | `EnvironmentService.SetEnvironmentTimeToLive` | ate-env-api → control plane and its environment store |
+| `Client.set_egress_policy()` / `Env.set_egress_policy()` | `EnvironmentService.SetEnvironmentEgressPolicy` | ate-env-api → control plane |
+| `Client.get_egress_policy()` / `Env.egress_policy()` | `EnvironmentService.GetEnvironmentEgressPolicy` | ate-env-api → control plane |
 | `Client.server_info()` | `EnvironmentService.GetServerInfo` | answered by ate-env-api |
 | `Client.env()` | *(no RPC — returns a handle)* | — |
 | `Env.start_process()` | `ProcessService.StartProcess` | proxied to guest |
@@ -204,6 +206,26 @@ if "time_to_live" in (await client.server_info()).features:
     print((await env.info()).expire_time)          # create time + 5 minutes, UTC
     info = await env.set_time_to_live(3600)        # one hour from now
     info = await env.set_time_to_live(None)        # no deadline
+```
+
+To limit what an environment can reach, pass `egress_policy` (an
+`env_pb2.EgressPolicy`) to `create`. Each rule allows `http`, `https`
+(intercepted, the image must trust the egress gateway CA) or `tls_passthrough`
+to hostnames and ports, and a policy with no rules denies all egress. Without
+it, Substrate denies all egress. `set_egress_policy` replaces the policy
+without waking the environment, and `get_egress_policy` reads it:
+
+```python
+from ate_env_rl._gen.ateenv.v1alpha import env_pb2
+
+if "egress_policy" in (await client.server_info()).features:
+    allow = env_pb2.EgressPolicy(rules=[env_pb2.EgressRule(
+        tls_passthrough=env_pb2.TlsPassthroughRule(
+            hostnames=["pypi.org", "files.pythonhosted.org"],
+            ports=env_pb2.Ports(numbers=[443]),
+        ))])
+    env = await client.create("dev3", egress_policy=allow)
+    await env.set_egress_policy(env_pb2.EgressPolicy())   # deny all egress
 ```
 
 To get a handle to an environment that already exists (no RPC is made):

@@ -60,6 +60,9 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         }
         self.environments: dict[tuple[str, str], env_pb2.Environment] = {}
         self.last_create_request: env_pb2.CreateEnvironmentRequest | None = None
+        # Egress policies by (atespace, id), as SetEnvironmentEgressPolicy
+        # stores them.
+        self.egress_policies: dict[tuple[str, str], env_pb2.EgressPolicy] = {}
         self.last_suspend_request: env_pb2.SuspendEnvironmentRequest | None = None
         # Whether the server runs with the environment store, thus accepts a
         # time to live. Off, as ate-env-api is by default.
@@ -131,6 +134,9 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             await context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION, "time_to_live needs the environment store"
             )
+        egress_policy = None
+        if request.HasField("egress_policy"):
+            egress_policy = await self._checked_egress_policy(request.egress_policy, context)
         if key in self.environments:
             await context.abort(
                 grpc.StatusCode.ALREADY_EXISTS,
@@ -150,10 +156,49 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             digest = request.rootfs_image.split("@sha256:", 1)[1]
             template.name = f"{template.name}-{digest[:12]}"
         environment = self._new_environment(key, template, request.worker_selector)
+        if egress_policy is not None:
+            self.egress_policies[key] = egress_policy
         if ttl > timedelta(0):
             # The deadline counts from the create time.
             environment.expire_time.FromDatetime(environment.create_time.ToDatetime() + ttl)
         return env_pb2.CreateEnvironmentResponse(environment=environment)
+
+    @staticmethod
+    async def _checked_egress_policy(policy, context):
+        # Mirror ate-env-api: a hostname that is not lowercase is
+        # INVALID_ARGUMENT (the fake checks no other rule), and the stored
+        # policy gets the port defaults.
+        stored = env_pb2.EgressPolicy()
+        stored.CopyFrom(policy)
+        for rule in stored.rules:
+            member = getattr(rule, rule.WhichOneof("protocol") or "http")
+            if any(h != h.lower() for h in member.hostnames):
+                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "hostnames must be lowercase")
+            if rule.HasField("http") and not rule.http.HasField("ports"):
+                rule.http.ports.numbers.append(80)
+            if rule.HasField("https") and not rule.https.HasField("ports"):
+                rule.https.ports.numbers.append(443)
+        return stored
+
+    async def SetEnvironmentEgressPolicy(self, request, context):
+        # Mirror ate-env-api: a missing policy is INVALID_ARGUMENT and an
+        # unknown environment NOT_FOUND.
+        if not request.HasField("egress_policy"):
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "egress_policy is required")
+        stored = await self._checked_egress_policy(request.egress_policy, context)
+        environment = await self._lookup(request, context)
+        self.egress_policies[(environment.atespace, environment.id)] = stored
+        return env_pb2.SetEnvironmentEgressPolicyResponse(egress_policy=stored)
+
+    async def GetEnvironmentEgressPolicy(self, request, context):
+        environment = await self._lookup(request, context)
+        stored = self.egress_policies.get((environment.atespace, environment.id))
+        if stored is None:
+            await context.abort(
+                grpc.StatusCode.NOT_FOUND,
+                f'environment "{request.id}" has no egress policy',
+            )
+        return env_pb2.GetEnvironmentEgressPolicyResponse(egress_policy=stored)
 
     async def SetEnvironmentTimeToLive(self, request, context):
         # Mirror ate-env-api: the new deadline counts from the call, zero

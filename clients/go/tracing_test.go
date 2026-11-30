@@ -459,6 +459,8 @@ func TestTracingCallerConnSpansMatchPythonClient(t *testing.T) {
 	_, _ = c.ListPlacementDomains(t.Context(), &ateenvv1alpha.ListPlacementDomainsRequest{Template: &ateenvv1alpha.Template{Name: "layered", Atespace: "t-space"}})
 	_, _ = c.List(t.Context(), nil)
 	_, _ = c.SetTimeToLive(t.Context(), "t-space", "traced", time.Minute)
+	_, _ = c.SetEgressPolicy(t.Context(), "t-space", "traced", &ateenvv1alpha.EgressPolicy{})
+	_, _ = c.GetEgressPolicy(t.Context(), "t-space", "traced")
 	_, _ = c.WarmImage(t.Context(), &ateenvv1alpha.WarmImageRequest{RootfsImage: "registry.example/repo@" + digest, Nodes: 1, Template: &ateenvv1alpha.Template{Name: "layered", Atespace: "t-space"}}, nil)
 
 	spans := map[string][]sdktrace.ReadOnlySpan{}
@@ -473,8 +475,10 @@ func TestTracingCallerConnSpansMatchPythonClient(t *testing.T) {
 		"get_server_info":  "GetServerInfo",
 		"get_image_status": "GetImageStatus", "ensure_image_template": "EnsureImageTemplate",
 		"list_placement_domains": "ListPlacementDomains", "warm_image": "WarmImage",
-		"list_environments":            "ListEnvironments",
-		"set_environment_time_to_live": "SetEnvironmentTimeToLive",
+		"list_environments":             "ListEnvironments",
+		"set_environment_time_to_live":  "SetEnvironmentTimeToLive",
+		"set_environment_egress_policy": "SetEnvironmentEgressPolicy",
+		"get_environment_egress_policy": "GetEnvironmentEgressPolicy",
 	} {
 		if len(spans[prefix+op]) == 0 {
 			t.Errorf("no %s span", op)

@@ -90,7 +90,8 @@ ate_env_fleet.run                                          ate-env-fleet
 A Go client's spans take the place of the `ate_env_client.*` ones, named
 `<TraceServiceName>.<operation>` (`create_environment`, `get_environment`,
 `list_environments`, `suspend_environment`, `delete_environment`,
-`set_environment_time_to_live`, `get_server_info`, `get_image_status`,
+`set_environment_time_to_live`, `set_environment_egress_policy`,
+`get_environment_egress_policy`, `get_server_info`, `get_image_status`,
 `ensure_image_template`, `list_placement_domains`, `warm_image`, `start_process`, `exec`, `read_file`, `write_file`), as children
 of whatever span the caller's context carries.
 

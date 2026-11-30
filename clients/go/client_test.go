@@ -47,6 +47,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -986,5 +987,51 @@ func TestPlacementDomainsAndWarmImage(t *testing.T) {
 	}
 	if _, err := f.client.WarmImage(t.Context(), &ateenvv1alpha.WarmImageRequest{RootfsImage: "registry.example/task:latest"}, nil); err == nil {
 		t.Error("an unpinned image was accepted")
+	}
+}
+
+// TestEG15GoClientEgressPolicy checks EG-15: the client sends egress_policy
+// on Create, and SetEgressPolicy and GetEgressPolicy (on the Client and on
+// an Env) return the policy as stored and the server's codes.
+func TestEG15GoClientEgressPolicy(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	https := func(hosts ...string) *ateenvv1alpha.EgressRule {
+		return &ateenvv1alpha.EgressRule{Protocol: &ateenvv1alpha.EgressRule_Https{Https: &ateenvv1alpha.HttpsRule{Hostnames: hosts}}}
+	}
+	withDefault := func(hosts ...string) *ateenvv1alpha.EgressPolicy {
+		r := https(hosts...)
+		r.GetHttps().Ports = &ateenvv1alpha.Ports{Numbers: []int32{443}}
+		return &ateenvv1alpha.EgressPolicy{Rules: []*ateenvv1alpha.EgressRule{r}}
+	}
+
+	e, err := f.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+		Id: "sb-eg", Atespace: "envs",
+		EgressPolicy: &ateenvv1alpha.EgressPolicy{Rules: []*ateenvv1alpha.EgressRule{https("pypi.org")}},
+	})
+	if err != nil {
+		t.Fatalf("Create with EgressPolicy: %v", err)
+	}
+	got, err := f.client.GetEgressPolicy(ctx, "envs", "sb-eg")
+	if err != nil || !proto.Equal(got, withDefault("pypi.org")) {
+		t.Errorf("GetEgressPolicy after Create = %v, %v, want %v", got, err, withDefault("pypi.org"))
+	}
+	set, err := e.SetEgressPolicy(ctx, &ateenvv1alpha.EgressPolicy{Rules: []*ateenvv1alpha.EgressRule{https("github.com")}})
+	if err != nil || !proto.Equal(set, withDefault("github.com")) {
+		t.Errorf("Env.SetEgressPolicy = %v, %v, want %v", set, err, withDefault("github.com"))
+	}
+	if got, err := e.EgressPolicy(ctx); err != nil || !proto.Equal(got, withDefault("github.com")) {
+		t.Errorf("Env.EgressPolicy = %v, %v, want %v", got, err, withDefault("github.com"))
+	}
+
+	if _, err := f.client.SetEgressPolicy(ctx, "envs", "sb-eg", &ateenvv1alpha.EgressPolicy{Rules: []*ateenvv1alpha.EgressRule{https("PyPI.org")}}); !errors.Is(err, env.ErrInvalidArgument) {
+		t.Errorf("SetEgressPolicy with an invalid hostname: got %v, want ErrInvalidArgument", err)
+	}
+	if _, err := f.client.SetEgressPolicy(ctx, "envs", "absent", &ateenvv1alpha.EgressPolicy{}); !errors.Is(err, env.ErrNotFound) {
+		t.Errorf("SetEgressPolicy on an unknown environment: got %v, want ErrNotFound", err)
+	}
+	plain := f.create(t, "sb-noeg")
+	if _, err := plain.EgressPolicy(ctx); !errors.Is(err, env.ErrNotFound) {
+		t.Errorf("EgressPolicy with no policy: got %v, want ErrNotFound", err)
 	}
 }

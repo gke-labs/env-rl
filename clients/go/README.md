@@ -161,6 +161,32 @@ if err != nil {
 }
 ```
 
+## Limit what an environment can reach
+
+Set `EgressPolicy` in the request of `Create`: each rule allows `Http`, `Https` (intercepted, the
+image must trust the egress gateway CA) or `TlsPassthrough` to hostnames and ports, and a policy
+with no rules denies all egress. Without it, Substrate denies all egress. `SetEgressPolicy`, on
+`Client` and on `Env`, replaces the policy without waking the environment, and `GetEgressPolicy`
+(`Env.EgressPolicy`) reads it, with the port defaults applied. Check the feature `egress_policy` in
+`ServerInfo` first: an older server refuses the field and the calls.
+
+```go
+allow := &ateenvv1alpha.EgressPolicy{Rules: []*ateenvv1alpha.EgressRule{{
+	Protocol: &ateenvv1alpha.EgressRule_TlsPassthrough{TlsPassthrough: &ateenvv1alpha.TlsPassthroughRule{
+		Hostnames: []string{"pypi.org", "files.pythonhosted.org"},
+		Ports:     &ateenvv1alpha.Ports{Numbers: []int32{443}},
+	}},
+}}}
+env, err := client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "dev3", EgressPolicy: allow})
+if err != nil {
+	panic(err)
+}
+// Close the network for a verifier phase.
+if _, err := env.SetEgressPolicy(ctx, &ateenvv1alpha.EgressPolicy{}); err != nil {
+	panic(err)
+}
+```
+
 ## Give an environment a deadline
 
 Set `TimeToLive` in the request of `Create`: the server deletes the environment after its create

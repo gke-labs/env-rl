@@ -271,3 +271,144 @@ func (s *Server) writeCreateEgressPolicy(ctx context.Context, atespace string, a
 	}
 	return status.Errorf(code, "the egress policy of environment %q was not written, and the environment was deleted: %v", id, err)
 }
+
+// egressPolicyWriteTries bounds how often SetEnvironmentEgressPolicy reads
+// the policy and writes it again after a concurrent writer changed it
+// (EG-10).
+const egressPolicyWriteTries = 3
+
+// SetEnvironmentEgressPolicy replaces the egress policy of an environment, or
+// creates it when the environment has none, and returns it as stored. It is a
+// control plane write: a suspended environment is not woken (EG-8).
+func (s *Server) SetEnvironmentEgressPolicy(ctx context.Context, req *ateenvv1alpha.SetEnvironmentEgressPolicyRequest) (*ateenvv1alpha.SetEnvironmentEgressPolicyResponse, error) {
+	if req.GetId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+	if req.GetEgressPolicy() == nil {
+		return nil, status.Error(codes.InvalidArgument, "egress_policy is required; a policy with no rules denies all egress")
+	}
+	if err := checkEgressPolicy(req.GetEgressPolicy()); err != nil {
+		return nil, err
+	}
+	atespace := req.GetAtespace()
+	if atespace == "" {
+		atespace = DefaultAtespace
+	}
+	setSpanEnvAttributes(ctx, atespace, req.GetId())
+	if _, err := s.client.Get(ctx, atespace, req.GetId()); err != nil {
+		return nil, toGRPCError(err)
+	}
+	rules := substrateEgressRules(req.GetEgressPolicy())
+	for range egressPolicyWriteTries {
+		stored, retry, err := s.writeEgressPolicy(ctx, atespace, req.GetId(), rules)
+		if err != nil {
+			return nil, err
+		}
+		if !retry {
+			return &ateenvv1alpha.SetEnvironmentEgressPolicyResponse{EgressPolicy: envEgressPolicy(stored)}, nil
+		}
+	}
+	// The last retry can come from a delete of the environment: tell it
+	// from a concurrent writer.
+	if _, err := s.client.Get(ctx, atespace, req.GetId()); err != nil {
+		return nil, toGRPCError(err)
+	}
+	return nil, status.Errorf(codes.Aborted, "the egress policy of environment %q changed under %d writes in a row; try again", req.GetId(), egressPolicyWriteTries)
+}
+
+// writeEgressPolicy makes one attempt of SetEnvironmentEgressPolicy: it reads
+// the policy, then updates it with the read uid and version as
+// preconditions, or creates it when there is none. retry is true when a
+// concurrent writer won the race (Aborted, AlreadyExists, or a policy deleted
+// between the read and the update).
+func (s *Server) writeEgressPolicy(ctx context.Context, atespace, id string, rules []*ateapipb.EgressRule) (stored *ateapipb.EgressPolicy, retry bool, err error) {
+	cur, err := s.client.GetEgressPolicy(ctx, atespace, id)
+	if errors.Is(err, ate.ErrNotFound) {
+		stored, err = s.client.CreateEgressPolicy(ctx, atespace, id, rules)
+		switch {
+		case err == nil:
+			return stored, false, nil
+		case errors.Is(err, ate.ErrAlreadyExists):
+			return nil, true, nil
+		case status.Code(err) == codes.FailedPrecondition:
+			// Substrate's answer for a policy under a missing actor: the
+			// environment was deleted after the read of its actor.
+			return nil, false, status.Errorf(codes.NotFound, "environment %q not found", id)
+		}
+		return nil, false, toGRPCError(err)
+	}
+	if err != nil {
+		return nil, false, toGRPCError(err)
+	}
+	md := cur.GetMetadata()
+	stored, err = s.client.UpdateEgressPolicy(ctx, atespace, id, md.GetUid(), md.GetVersion(), rules)
+	switch {
+	case err == nil:
+		return stored, false, nil
+	case status.Code(err) == codes.Aborted, errors.Is(err, ate.ErrNotFound):
+		return nil, true, nil
+	}
+	return nil, false, toGRPCError(err)
+}
+
+// GetEnvironmentEgressPolicy returns the egress policy of an environment.
+// NotFound tells a missing environment from an environment with no policy in
+// its message (EG-12).
+func (s *Server) GetEnvironmentEgressPolicy(ctx context.Context, req *ateenvv1alpha.GetEnvironmentEgressPolicyRequest) (*ateenvv1alpha.GetEnvironmentEgressPolicyResponse, error) {
+	if req.GetId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "id is required")
+	}
+	atespace := req.GetAtespace()
+	if atespace == "" {
+		atespace = DefaultAtespace
+	}
+	setSpanEnvAttributes(ctx, atespace, req.GetId())
+	p, err := s.client.GetEgressPolicy(ctx, atespace, req.GetId())
+	if err == nil {
+		return &ateenvv1alpha.GetEnvironmentEgressPolicyResponse{EgressPolicy: envEgressPolicy(p)}, nil
+	}
+	if !errors.Is(err, ate.ErrNotFound) {
+		return nil, toGRPCError(err)
+	}
+	if _, err := s.client.Get(ctx, atespace, req.GetId()); err != nil {
+		return nil, toGRPCError(err)
+	}
+	return nil, status.Errorf(codes.NotFound, "environment %q has no egress policy; Substrate denies all its egress", req.GetId())
+}
+
+// envEgressPolicy converts a Substrate egress policy to the API's. Rules
+// with a protocol the API does not know are dropped; Substrate v1.0.0 has
+// none.
+func envEgressPolicy(p *ateapipb.EgressPolicy) *ateenvv1alpha.EgressPolicy {
+	out := &ateenvv1alpha.EgressPolicy{}
+	for _, r := range p.GetRules() {
+		switch {
+		case r.GetHttp() != nil:
+			out.Rules = append(out.Rules, &ateenvv1alpha.EgressRule{Protocol: &ateenvv1alpha.EgressRule_Http{Http: &ateenvv1alpha.HttpRule{
+				Hostnames: append([]string(nil), r.GetHttp().GetHostnames()...),
+				Ports:     envPorts(r.GetHttp().GetPorts()),
+			}}})
+		case r.GetHttps() != nil:
+			out.Rules = append(out.Rules, &ateenvv1alpha.EgressRule{Protocol: &ateenvv1alpha.EgressRule_Https{Https: &ateenvv1alpha.HttpsRule{
+				Hostnames: append([]string(nil), r.GetHttps().GetHostnames()...),
+				Ports:     envPorts(r.GetHttps().GetPorts()),
+			}}})
+		case r.GetTlsPassthrough() != nil:
+			out.Rules = append(out.Rules, &ateenvv1alpha.EgressRule{Protocol: &ateenvv1alpha.EgressRule_TlsPassthrough{TlsPassthrough: &ateenvv1alpha.TlsPassthroughRule{
+				Hostnames: append([]string(nil), r.GetTlsPassthrough().GetHostnames()...),
+				Ports:     envPorts(r.GetTlsPassthrough().GetPorts()),
+			}}})
+		}
+	}
+	return out
+}
+
+func envPorts(p *ateapipb.Ports) *ateenvv1alpha.Ports {
+	switch {
+	case p == nil:
+		return nil
+	case p.GetAll() != nil:
+		return &ateenvv1alpha.Ports{All: &ateenvv1alpha.AllPorts{}}
+	}
+	return &ateenvv1alpha.Ports{Numbers: append([]int32(nil), p.GetNumbers()...)}
+}

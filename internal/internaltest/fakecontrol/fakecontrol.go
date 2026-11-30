@@ -121,6 +121,9 @@ type Server struct {
 	// server's lock. An error it returns fails the call before anything is
 	// stored. Set it before the calls start.
 	OnCreateEgressPolicy func(ctx context.Context) error
+	// OnUpdateEgressPolicy is OnCreateEgressPolicy for
+	// UpdateActorEgressPolicy.
+	OnUpdateEgressPolicy func(ctx context.Context) error
 	// BornSuspended makes CreateActor leave a new actor SUSPENDED and
 	// unplaced, as Substrate does: only ResumeActor (the router's wake on a
 	// guest call, or a direct resume) places it on a worker and runs it. Off,

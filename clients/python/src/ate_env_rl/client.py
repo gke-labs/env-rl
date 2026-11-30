@@ -301,6 +301,7 @@ class Client:
         rootfs_image: str | None = None,
         worker_selector: Mapping[str, str] | None = None,
         time_to_live: float | timedelta | None = None,
+        egress_policy: env_pb2.EgressPolicy | None = None,
     ) -> Env:
         """Register and start a new environment; returns a handle to it.
 
@@ -331,12 +332,23 @@ class Client:
         ``time_to_live`` first. A server that predates the field refuses it
         with ``InvalidArgumentError``. A non-zero number of seconds below one
         microsecond, positive or negative, raises ``ValueError``.
+
+        egress_policy (an ``env_pb2.EgressPolicy``) is written as the
+        environment's egress policy before the call returns, while the
+        environment is suspended. A policy with no rules denies all egress;
+        None writes no policy, and Substrate then denies all egress too. A
+        rule Substrate would refuse is ``InvalidArgumentError`` and creates
+        nothing. A server that predates the field refuses it with
+        ``InvalidArgumentError``: check ``server_info()`` for the feature
+        ``egress_policy`` first.
         """
         req = env_pb2.CreateEnvironmentRequest(
             id=id, atespace=atespace, rootfs_image=rootfs_image or ""
         )
         if time_to_live is not None and _as_timedelta(time_to_live) != timedelta(0):
             req.time_to_live.FromTimedelta(_as_timedelta(time_to_live))
+        if egress_policy is not None:
+            req.egress_policy.CopyFrom(egress_policy)
         if worker_selector:
             req.worker_selector.update(worker_selector)
         if template_name or template_atespace:
@@ -599,6 +611,74 @@ class Client:
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
         return [self.env(e.id, atespace=e.atespace) for e in resp.environments]
+
+    async def set_egress_policy(
+        self,
+        id: str,
+        egress_policy: env_pb2.EgressPolicy,
+        *,
+        atespace: str = DEFAULT_ATESPACE,
+    ) -> env_pb2.EgressPolicy:
+        """Replace an environment's egress policy, or give it one.
+
+        Returns the policy as stored, with the port defaults applied (80 for
+        ``http``, 443 for ``https``). A policy with no rules denies all
+        egress. The call does not wake a suspended environment. A running
+        one applies a change within seconds, and connections already open
+        stay open.
+
+        A rule Substrate would refuse is ``InvalidArgumentError`` and changes
+        nothing, and an environment that does not exist is
+        ``NotFoundError``. ``RpcError`` with the code ``ABORTED`` means that
+        concurrent writers kept changing the policy: try again. A server that
+        predates the RPC answers ``RpcError`` with the code
+        ``UNIMPLEMENTED``: check ``server_info()`` for the feature
+        ``egress_policy`` first.
+        """
+        req = env_pb2.SetEnvironmentEgressPolicyRequest(id=id, atespace=atespace)
+        if egress_policy is not None:
+            # None leaves the field unset: the server answers
+            # InvalidArgumentError, as for the Go client's nil.
+            req.egress_policy.CopyFrom(egress_policy)
+        with self._rpc_span(
+            "set_environment_egress_policy",
+            "SetEnvironmentEgressPolicy",
+            lambda: {"ate.actor.name": id, "ate.atespace": atespace},
+        ):
+            try:
+                resp = await self._environments.SetEnvironmentEgressPolicy(
+                    req, metadata=self._auth_metadata()
+                )
+            except grpc.RpcError as e:
+                raise map_rpc_error(e) from e
+        return resp.egress_policy
+
+    async def get_egress_policy(
+        self,
+        id: str,
+        *,
+        atespace: str = DEFAULT_ATESPACE,
+    ) -> env_pb2.EgressPolicy:
+        """Return an environment's egress policy, with the port defaults.
+
+        ``NotFoundError`` for an environment that does not exist, and for one
+        that has no policy, whose egress Substrate denies; the message says
+        which. A server that predates the RPC answers ``RpcError`` with the
+        code ``UNIMPLEMENTED``.
+        """
+        req = env_pb2.GetEnvironmentEgressPolicyRequest(id=id, atespace=atespace)
+        with self._rpc_span(
+            "get_environment_egress_policy",
+            "GetEnvironmentEgressPolicy",
+            lambda: {"ate.actor.name": id, "ate.atespace": atespace},
+        ):
+            try:
+                resp = await self._environments.GetEnvironmentEgressPolicy(
+                    req, metadata=self._auth_metadata()
+                )
+            except grpc.RpcError as e:
+                raise map_rpc_error(e) from e
+        return resp.egress_policy
 
     async def server_info(self) -> ServerInfo:
         """Return the server's implementation, version and optional features.

@@ -64,6 +64,7 @@ type ClientOptions struct {
 	// named "<TraceServiceName>.<operation>" (create_environment,
 	// get_environment, list_environments, suspend_environment,
 	// delete_environment, set_environment_time_to_live, fork_environment,
+	// set_environment_egress_policy, get_environment_egress_policy,
 	// get_server_info, get_image_status,
 	// ensure_image_template, list_placement_domains, warm_image,
 	// start_process, exec, read_file, write_file) with ate.* / ate_env.* attributes, the same as the Python
@@ -438,6 +439,51 @@ func (c *Client) fork(ctx context.Context, cn *conn, req *ateenvv1alpha.ForkEnvi
 		envs = append(envs, c.envOn(c.pickEnv(), e.GetAtespace(), e.GetId()))
 	}
 	return envs, nil
+
+}
+
+// SetEgressPolicy replaces the egress policy of the environment with policy,
+// or gives it one when it has none, and returns the policy as stored, with
+// the port defaults applied. A policy with no rules denies all egress. It
+// does not wake a suspended environment. A rule Substrate would refuse wraps
+// ErrInvalidArgument, and an environment that does not exist ErrNotFound.
+// codes.Aborted means concurrent writers kept changing the policy; try
+// again. A running environment applies a change within seconds, and
+// connections already open stay open. Like Create with EgressPolicy, the
+// client does not check ServerInfo itself: a server that predates the RPC
+// answers codes.Unimplemented, so check the "egress_policy" feature first.
+func (c *Client) SetEgressPolicy(ctx context.Context, atespace, id string, policy *ateenvv1alpha.EgressPolicy) (*ateenvv1alpha.EgressPolicy, error) {
+	return c.setEgressPolicy(ctx, c.pick(), atespace, id, policy)
+}
+
+func (c *Client) setEgressPolicy(ctx context.Context, cn *conn, atespace, id string, policy *ateenvv1alpha.EgressPolicy) (_ *ateenvv1alpha.EgressPolicy, err error) {
+	ctx, span := c.tracer.startRPC(ctx, opSetEnvironmentEgressPolicy, "SetEnvironmentEgressPolicy", AttrActorName.String(id), AttrAtespace.String(atespace))
+	defer func() { endSpan(span, err) }()
+	req := &ateenvv1alpha.SetEnvironmentEgressPolicyRequest{Id: id, Atespace: atespace, EgressPolicy: policy}
+	resp, err := cn.env.SetEnvironmentEgressPolicy(c.withAuth(ctx), req)
+	if err != nil {
+		return nil, fromGRPCError(err)
+	}
+	return resp.GetEgressPolicy(), nil
+}
+
+// GetEgressPolicy returns the egress policy of the environment, with the
+// port defaults applied. It wraps ErrNotFound for an environment that does
+// not exist, and for one that has no policy, whose egress Substrate denies;
+// the message says which. A server that predates the RPC answers
+// codes.Unimplemented.
+func (c *Client) GetEgressPolicy(ctx context.Context, atespace, id string) (*ateenvv1alpha.EgressPolicy, error) {
+	return c.getEgressPolicy(ctx, c.pick(), atespace, id)
+}
+
+func (c *Client) getEgressPolicy(ctx context.Context, cn *conn, atespace, id string) (_ *ateenvv1alpha.EgressPolicy, err error) {
+	ctx, span := c.tracer.startRPC(ctx, opGetEnvironmentEgressPolicy, "GetEnvironmentEgressPolicy", AttrActorName.String(id), AttrAtespace.String(atespace))
+	defer func() { endSpan(span, err) }()
+	resp, err := cn.env.GetEnvironmentEgressPolicy(c.withAuth(ctx), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: id, Atespace: atespace})
+	if err != nil {
+		return nil, fromGRPCError(err)
+	}
+	return resp.GetEgressPolicy(), nil
 }
 
 // ServerInfo returns the server implementation, its version, the Substrate

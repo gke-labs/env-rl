@@ -158,6 +158,64 @@
     }
   },
   {
+    "operation": "set_environment_egress_policy",
+    "inputs": {
+      "id": "traced",
+      "atespace": "t-space"
+    },
+    "expected_span": "set_environment_egress_policy",
+    "expected_attributes": {
+      "ate.actor.name": "traced",
+      "ate.atespace": "t-space"
+    }
+  },
+  {
+    "name": "set_environment_egress_policy/default_atespace",
+    "operation": "set_environment_egress_policy",
+    "inputs": {
+      "id": "traced"
+    },
+    "expected_span": "set_environment_egress_policy",
+    "expected_attributes": {
+      "ate.actor.name": "traced"
+    },
+    "python_only": {
+      "attributes": {
+        "ate.atespace": "ate-env"
+      },
+      "reason": "Python Client.set_egress_policy defaults atespace to ate-env; Go takes a positional atespace and omits ate.atespace when empty, as for set_time_to_live"
+    }
+  },
+  {
+    "operation": "get_environment_egress_policy",
+    "inputs": {
+      "id": "traced",
+      "atespace": "t-space"
+    },
+    "expected_span": "get_environment_egress_policy",
+    "expected_attributes": {
+      "ate.actor.name": "traced",
+      "ate.atespace": "t-space"
+    }
+  },
+  {
+    "name": "get_environment_egress_policy/default_atespace",
+    "operation": "get_environment_egress_policy",
+    "inputs": {
+      "id": "traced"
+    },
+    "expected_span": "get_environment_egress_policy",
+    "expected_attributes": {
+      "ate.actor.name": "traced"
+    },
+    "python_only": {
+      "attributes": {
+        "ate.atespace": "ate-env"
+      },
+      "reason": "Python Client.get_egress_policy defaults atespace to ate-env; Go takes a positional atespace and omits ate.atespace when empty, as for set_time_to_live"
+    }
+  },
+  {
     "name": "set_environment_time_to_live/default_atespace",
     "operation": "set_environment_time_to_live",
     "inputs": {

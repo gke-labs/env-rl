@@ -113,6 +113,19 @@ func (e *Env) SetTimeToLive(ctx context.Context, ttl time.Duration) (*ateenvv1al
 // connection and each copy gets its own; see Client.Fork.
 func (e *Env) Fork(ctx context.Context, count int32) ([]*Env, error) {
 	return e.client.fork(ctx, e.conn, &ateenvv1alpha.ForkEnvironmentRequest{Id: e.id, Atespace: e.atespace, Count: count})
+
+}
+
+// SetEgressPolicy replaces the environment's egress policy; see
+// Client.SetEgressPolicy.
+func (e *Env) SetEgressPolicy(ctx context.Context, policy *ateenvv1alpha.EgressPolicy) (*ateenvv1alpha.EgressPolicy, error) {
+	return e.client.setEgressPolicy(ctx, e.conn, e.atespace, e.id, policy)
+}
+
+// EgressPolicy returns the environment's egress policy; see
+// Client.GetEgressPolicy.
+func (e *Env) EgressPolicy(ctx context.Context) (*ateenvv1alpha.EgressPolicy, error) {
+	return e.client.getEgressPolicy(ctx, e.conn, e.atespace, e.id)
 }
 
 // Shell runs a shell command line inside the environment and captures its

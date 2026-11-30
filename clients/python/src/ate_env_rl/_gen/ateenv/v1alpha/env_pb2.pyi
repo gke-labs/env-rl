@@ -329,6 +329,36 @@ class ForkEnvironmentResponse(_message.Message):
     source_tag: str
     def __init__(self, environments: _Optional[_Iterable[_Union[Environment, _Mapping]]] = ..., source_tag: _Optional[str] = ...) -> None: ...
 
+class SetEnvironmentEgressPolicyRequest(_message.Message):
+    __slots__ = ("id", "atespace", "egress_policy")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    ATESPACE_FIELD_NUMBER: _ClassVar[int]
+    EGRESS_POLICY_FIELD_NUMBER: _ClassVar[int]
+    id: str
+    atespace: str
+    egress_policy: EgressPolicy
+    def __init__(self, id: _Optional[str] = ..., atespace: _Optional[str] = ..., egress_policy: _Optional[_Union[EgressPolicy, _Mapping]] = ...) -> None: ...
+
+class SetEnvironmentEgressPolicyResponse(_message.Message):
+    __slots__ = ("egress_policy",)
+    EGRESS_POLICY_FIELD_NUMBER: _ClassVar[int]
+    egress_policy: EgressPolicy
+    def __init__(self, egress_policy: _Optional[_Union[EgressPolicy, _Mapping]] = ...) -> None: ...
+
+class GetEnvironmentEgressPolicyRequest(_message.Message):
+    __slots__ = ("id", "atespace")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    ATESPACE_FIELD_NUMBER: _ClassVar[int]
+    id: str
+    atespace: str
+    def __init__(self, id: _Optional[str] = ..., atespace: _Optional[str] = ...) -> None: ...
+
+class GetEnvironmentEgressPolicyResponse(_message.Message):
+    __slots__ = ("egress_policy",)
+    EGRESS_POLICY_FIELD_NUMBER: _ClassVar[int]
+    egress_policy: EgressPolicy
+    def __init__(self, egress_policy: _Optional[_Union[EgressPolicy, _Mapping]] = ...) -> None: ...
+
 class GetServerInfoRequest(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...

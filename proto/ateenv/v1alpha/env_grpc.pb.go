@@ -38,18 +38,20 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	EnvironmentService_CreateEnvironment_FullMethodName        = "/ateenv.v1alpha.EnvironmentService/CreateEnvironment"
-	EnvironmentService_GetEnvironment_FullMethodName           = "/ateenv.v1alpha.EnvironmentService/GetEnvironment"
-	EnvironmentService_ListEnvironments_FullMethodName         = "/ateenv.v1alpha.EnvironmentService/ListEnvironments"
-	EnvironmentService_SuspendEnvironment_FullMethodName       = "/ateenv.v1alpha.EnvironmentService/SuspendEnvironment"
-	EnvironmentService_DeleteEnvironment_FullMethodName        = "/ateenv.v1alpha.EnvironmentService/DeleteEnvironment"
-	EnvironmentService_SetEnvironmentTimeToLive_FullMethodName = "/ateenv.v1alpha.EnvironmentService/SetEnvironmentTimeToLive"
-	EnvironmentService_ForkEnvironment_FullMethodName          = "/ateenv.v1alpha.EnvironmentService/ForkEnvironment"
-	EnvironmentService_GetServerInfo_FullMethodName            = "/ateenv.v1alpha.EnvironmentService/GetServerInfo"
-	EnvironmentService_GetImageStatus_FullMethodName           = "/ateenv.v1alpha.EnvironmentService/GetImageStatus"
-	EnvironmentService_EnsureImageTemplate_FullMethodName      = "/ateenv.v1alpha.EnvironmentService/EnsureImageTemplate"
-	EnvironmentService_ListPlacementDomains_FullMethodName     = "/ateenv.v1alpha.EnvironmentService/ListPlacementDomains"
-	EnvironmentService_WarmImage_FullMethodName                = "/ateenv.v1alpha.EnvironmentService/WarmImage"
+	EnvironmentService_CreateEnvironment_FullMethodName          = "/ateenv.v1alpha.EnvironmentService/CreateEnvironment"
+	EnvironmentService_GetEnvironment_FullMethodName             = "/ateenv.v1alpha.EnvironmentService/GetEnvironment"
+	EnvironmentService_ListEnvironments_FullMethodName           = "/ateenv.v1alpha.EnvironmentService/ListEnvironments"
+	EnvironmentService_SuspendEnvironment_FullMethodName         = "/ateenv.v1alpha.EnvironmentService/SuspendEnvironment"
+	EnvironmentService_DeleteEnvironment_FullMethodName          = "/ateenv.v1alpha.EnvironmentService/DeleteEnvironment"
+	EnvironmentService_SetEnvironmentTimeToLive_FullMethodName   = "/ateenv.v1alpha.EnvironmentService/SetEnvironmentTimeToLive"
+	EnvironmentService_ForkEnvironment_FullMethodName            = "/ateenv.v1alpha.EnvironmentService/ForkEnvironment"
+	EnvironmentService_SetEnvironmentEgressPolicy_FullMethodName = "/ateenv.v1alpha.EnvironmentService/SetEnvironmentEgressPolicy"
+	EnvironmentService_GetEnvironmentEgressPolicy_FullMethodName = "/ateenv.v1alpha.EnvironmentService/GetEnvironmentEgressPolicy"
+	EnvironmentService_GetServerInfo_FullMethodName              = "/ateenv.v1alpha.EnvironmentService/GetServerInfo"
+	EnvironmentService_GetImageStatus_FullMethodName             = "/ateenv.v1alpha.EnvironmentService/GetImageStatus"
+	EnvironmentService_EnsureImageTemplate_FullMethodName        = "/ateenv.v1alpha.EnvironmentService/EnsureImageTemplate"
+	EnvironmentService_ListPlacementDomains_FullMethodName       = "/ateenv.v1alpha.EnvironmentService/ListPlacementDomains"
+	EnvironmentService_WarmImage_FullMethodName                  = "/ateenv.v1alpha.EnvironmentService/WarmImage"
 )
 
 // EnvironmentServiceClient is the client API for EnvironmentService service.
@@ -90,6 +92,23 @@ type EnvironmentServiceClient interface {
 	// nothing: when one copy fails, the server deletes the copies it created
 	// and the tag, and returns the error.
 	ForkEnvironment(ctx context.Context, in *ForkEnvironmentRequest, opts ...grpc.CallOption) (*ForkEnvironmentResponse, error)
+	// SetEnvironmentEgressPolicy replaces the egress policy of an environment
+	// with the request's, or gives it one when it has none, and returns the
+	// policy as stored. It does not wake a suspended environment: the next
+	// wake runs with the new policy. A running environment applies it within
+	// seconds, for new connections once the egress gateway's policy cache
+	// expires; connections already open stay open. INVALID_ARGUMENT for a
+	// missing policy or a rule that Substrate would refuse (nothing changes),
+	// NOT_FOUND when the environment does not exist or is deleted during the
+	// call, and ABORTED when concurrent writers kept changing the policy over
+	// a bounded number of attempts. A call during the CreateEnvironment of the
+	// same environment can race with its policy write.
+	SetEnvironmentEgressPolicy(ctx context.Context, in *SetEnvironmentEgressPolicyRequest, opts ...grpc.CallOption) (*SetEnvironmentEgressPolicyResponse, error)
+	// GetEnvironmentEgressPolicy returns the egress policy of an environment,
+	// with the port defaults applied. NOT_FOUND for an environment that does
+	// not exist, and for one that has no policy (the message says which):
+	// Substrate then denies all its egress.
+	GetEnvironmentEgressPolicy(ctx context.Context, in *GetEnvironmentEgressPolicyRequest, opts ...grpc.CallOption) (*GetEnvironmentEgressPolicyResponse, error)
 	// GetServerInfo reports which server implementation answers, its version, and
 	// the optional features it serves, so a client can check them before it
 	// depends on them.
@@ -203,6 +222,26 @@ func (c *environmentServiceClient) ForkEnvironment(ctx context.Context, in *Fork
 	return out, nil
 }
 
+func (c *environmentServiceClient) SetEnvironmentEgressPolicy(ctx context.Context, in *SetEnvironmentEgressPolicyRequest, opts ...grpc.CallOption) (*SetEnvironmentEgressPolicyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetEnvironmentEgressPolicyResponse)
+	err := c.cc.Invoke(ctx, EnvironmentService_SetEnvironmentEgressPolicy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *environmentServiceClient) GetEnvironmentEgressPolicy(ctx context.Context, in *GetEnvironmentEgressPolicyRequest, opts ...grpc.CallOption) (*GetEnvironmentEgressPolicyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetEnvironmentEgressPolicyResponse)
+	err := c.cc.Invoke(ctx, EnvironmentService_GetEnvironmentEgressPolicy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *environmentServiceClient) GetServerInfo(ctx context.Context, in *GetServerInfoRequest, opts ...grpc.CallOption) (*GetServerInfoResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetServerInfoResponse)
@@ -300,6 +339,23 @@ type EnvironmentServiceServer interface {
 	// nothing: when one copy fails, the server deletes the copies it created
 	// and the tag, and returns the error.
 	ForkEnvironment(context.Context, *ForkEnvironmentRequest) (*ForkEnvironmentResponse, error)
+	// SetEnvironmentEgressPolicy replaces the egress policy of an environment
+	// with the request's, or gives it one when it has none, and returns the
+	// policy as stored. It does not wake a suspended environment: the next
+	// wake runs with the new policy. A running environment applies it within
+	// seconds, for new connections once the egress gateway's policy cache
+	// expires; connections already open stay open. INVALID_ARGUMENT for a
+	// missing policy or a rule that Substrate would refuse (nothing changes),
+	// NOT_FOUND when the environment does not exist or is deleted during the
+	// call, and ABORTED when concurrent writers kept changing the policy over
+	// a bounded number of attempts. A call during the CreateEnvironment of the
+	// same environment can race with its policy write.
+	SetEnvironmentEgressPolicy(context.Context, *SetEnvironmentEgressPolicyRequest) (*SetEnvironmentEgressPolicyResponse, error)
+	// GetEnvironmentEgressPolicy returns the egress policy of an environment,
+	// with the port defaults applied. NOT_FOUND for an environment that does
+	// not exist, and for one that has no policy (the message says which):
+	// Substrate then denies all its egress.
+	GetEnvironmentEgressPolicy(context.Context, *GetEnvironmentEgressPolicyRequest) (*GetEnvironmentEgressPolicyResponse, error)
 	// GetServerInfo reports which server implementation answers, its version, and
 	// the optional features it serves, so a client can check them before it
 	// depends on them.
@@ -363,6 +419,12 @@ func (UnimplementedEnvironmentServiceServer) SetEnvironmentTimeToLive(context.Co
 }
 func (UnimplementedEnvironmentServiceServer) ForkEnvironment(context.Context, *ForkEnvironmentRequest) (*ForkEnvironmentResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ForkEnvironment not implemented")
+}
+func (UnimplementedEnvironmentServiceServer) SetEnvironmentEgressPolicy(context.Context, *SetEnvironmentEgressPolicyRequest) (*SetEnvironmentEgressPolicyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetEnvironmentEgressPolicy not implemented")
+}
+func (UnimplementedEnvironmentServiceServer) GetEnvironmentEgressPolicy(context.Context, *GetEnvironmentEgressPolicyRequest) (*GetEnvironmentEgressPolicyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetEnvironmentEgressPolicy not implemented")
 }
 func (UnimplementedEnvironmentServiceServer) GetServerInfo(context.Context, *GetServerInfoRequest) (*GetServerInfoResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetServerInfo not implemented")
@@ -526,6 +588,42 @@ func _EnvironmentService_ForkEnvironment_Handler(srv interface{}, ctx context.Co
 	return interceptor(ctx, in, info, handler)
 }
 
+func _EnvironmentService_SetEnvironmentEgressPolicy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetEnvironmentEgressPolicyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnvironmentServiceServer).SetEnvironmentEgressPolicy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnvironmentService_SetEnvironmentEgressPolicy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnvironmentServiceServer).SetEnvironmentEgressPolicy(ctx, req.(*SetEnvironmentEgressPolicyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _EnvironmentService_GetEnvironmentEgressPolicy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetEnvironmentEgressPolicyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnvironmentServiceServer).GetEnvironmentEgressPolicy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnvironmentService_GetEnvironmentEgressPolicy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnvironmentServiceServer).GetEnvironmentEgressPolicy(ctx, req.(*GetEnvironmentEgressPolicyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _EnvironmentService_GetServerInfo_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GetServerInfoRequest)
 	if err := dec(in); err != nil {
@@ -643,6 +741,14 @@ var EnvironmentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ForkEnvironment",
 			Handler:    _EnvironmentService_ForkEnvironment_Handler,
+		},
+		{
+			MethodName: "SetEnvironmentEgressPolicy",
+			Handler:    _EnvironmentService_SetEnvironmentEgressPolicy_Handler,
+		},
+		{
+			MethodName: "GetEnvironmentEgressPolicy",
+			Handler:    _EnvironmentService_GetEnvironmentEgressPolicy_Handler,
 		},
 		{
 			MethodName: "GetServerInfo",

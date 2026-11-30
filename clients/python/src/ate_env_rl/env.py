@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 
 import grpc
 
-from ._gen.ateenv.v1alpha import guest_pb2
+from ._gen.ateenv.v1alpha import env_pb2, guest_pb2
 from .errors import ProcessExitedError, map_rpc_error
 from .telemetry import metrics
 from .telemetry.trace_recorder import (
@@ -142,6 +142,16 @@ class Env:
             id_prefix=id_prefix,
             worker_selector=worker_selector,
         )
+
+    async def set_egress_policy(self, egress_policy: env_pb2.EgressPolicy) -> env_pb2.EgressPolicy:
+        """Replace the environment's egress policy; as ``Client.set_egress_policy``."""
+        return await self._client.set_egress_policy(
+            self._id, egress_policy, atespace=self._atespace
+        )
+
+    async def egress_policy(self) -> env_pb2.EgressPolicy:
+        """Return the environment's egress policy; as ``Client.get_egress_policy``."""
+        return await self._client.get_egress_policy(self._id, atespace=self._atespace)
 
     # --- processes ---
 

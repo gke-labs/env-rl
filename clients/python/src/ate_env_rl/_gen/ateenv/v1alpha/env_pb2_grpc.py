@@ -88,6 +88,16 @@ class EnvironmentServiceStub:
                 request_serializer=ateenv_dot_v1alpha_dot_env__pb2.ForkEnvironmentRequest.SerializeToString,
                 response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.ForkEnvironmentResponse.FromString,
                 _registered_method=True)
+        self.SetEnvironmentEgressPolicy = channel.unary_unary(
+                '/ateenv.v1alpha.EnvironmentService/SetEnvironmentEgressPolicy',
+                request_serializer=ateenv_dot_v1alpha_dot_env__pb2.SetEnvironmentEgressPolicyRequest.SerializeToString,
+                response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.SetEnvironmentEgressPolicyResponse.FromString,
+                _registered_method=True)
+        self.GetEnvironmentEgressPolicy = channel.unary_unary(
+                '/ateenv.v1alpha.EnvironmentService/GetEnvironmentEgressPolicy',
+                request_serializer=ateenv_dot_v1alpha_dot_env__pb2.GetEnvironmentEgressPolicyRequest.SerializeToString,
+                response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.GetEnvironmentEgressPolicyResponse.FromString,
+                _registered_method=True)
         self.GetServerInfo = channel.unary_unary(
                 '/ateenv.v1alpha.EnvironmentService/GetServerInfo',
                 request_serializer=ateenv_dot_v1alpha_dot_env__pb2.GetServerInfoRequest.SerializeToString,
@@ -190,6 +200,33 @@ class EnvironmentServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def SetEnvironmentEgressPolicy(self, request, context):
+        """SetEnvironmentEgressPolicy replaces the egress policy of an environment
+        with the request's, or gives it one when it has none, and returns the
+        policy as stored. It does not wake a suspended environment: the next
+        wake runs with the new policy. A running environment applies it within
+        seconds, for new connections once the egress gateway's policy cache
+        expires; connections already open stay open. INVALID_ARGUMENT for a
+        missing policy or a rule that Substrate would refuse (nothing changes),
+        NOT_FOUND when the environment does not exist or is deleted during the
+        call, and ABORTED when concurrent writers kept changing the policy over
+        a bounded number of attempts. A call during the CreateEnvironment of the
+        same environment can race with its policy write.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetEnvironmentEgressPolicy(self, request, context):
+        """GetEnvironmentEgressPolicy returns the egress policy of an environment,
+        with the port defaults applied. NOT_FOUND for an environment that does
+        not exist, and for one that has no policy (the message says which):
+        Substrate then denies all its egress.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def GetServerInfo(self, request, context):
         """GetServerInfo reports which server implementation answers, its version, and
         the optional features it serves, so a client can check them before it
@@ -285,6 +322,16 @@ def add_EnvironmentServiceServicer_to_server(servicer, server):
                     servicer.ForkEnvironment,
                     request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.ForkEnvironmentRequest.FromString,
                     response_serializer=ateenv_dot_v1alpha_dot_env__pb2.ForkEnvironmentResponse.SerializeToString,
+            ),
+            'SetEnvironmentEgressPolicy': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetEnvironmentEgressPolicy,
+                    request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.SetEnvironmentEgressPolicyRequest.FromString,
+                    response_serializer=ateenv_dot_v1alpha_dot_env__pb2.SetEnvironmentEgressPolicyResponse.SerializeToString,
+            ),
+            'GetEnvironmentEgressPolicy': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetEnvironmentEgressPolicy,
+                    request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.GetEnvironmentEgressPolicyRequest.FromString,
+                    response_serializer=ateenv_dot_v1alpha_dot_env__pb2.GetEnvironmentEgressPolicyResponse.SerializeToString,
             ),
             'GetServerInfo': grpc.unary_unary_rpc_method_handler(
                     servicer.GetServerInfo,
@@ -506,6 +553,60 @@ class EnvironmentService:
             '/ateenv.v1alpha.EnvironmentService/ForkEnvironment',
             ateenv_dot_v1alpha_dot_env__pb2.ForkEnvironmentRequest.SerializeToString,
             ateenv_dot_v1alpha_dot_env__pb2.ForkEnvironmentResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetEnvironmentEgressPolicy(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ateenv.v1alpha.EnvironmentService/SetEnvironmentEgressPolicy',
+            ateenv_dot_v1alpha_dot_env__pb2.SetEnvironmentEgressPolicyRequest.SerializeToString,
+            ateenv_dot_v1alpha_dot_env__pb2.SetEnvironmentEgressPolicyResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetEnvironmentEgressPolicy(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ateenv.v1alpha.EnvironmentService/GetEnvironmentEgressPolicy',
+            ateenv_dot_v1alpha_dot_env__pb2.GetEnvironmentEgressPolicyRequest.SerializeToString,
+            ateenv_dot_v1alpha_dot_env__pb2.GetEnvironmentEgressPolicyResponse.FromString,
             options,
             channel_credentials,
             insecure,

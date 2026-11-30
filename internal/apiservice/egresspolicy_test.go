@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -358,5 +359,275 @@ func TestEG6CreateEnvironmentWithoutEgressPolicy(t *testing.T) {
 	}
 	if n := te.control.EgressPolicyCalls(); n != 0 {
 		t.Errorf("egress policy calls = %d, want 0", n)
+	}
+}
+
+func setPolicy(t *testing.T, te *testEnv, id string, p *ateenvv1alpha.EgressPolicy) (*ateenvv1alpha.EgressPolicy, error) {
+	t.Helper()
+	resp, err := te.envClient.SetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.SetEnvironmentEgressPolicyRequest{Id: id, EgressPolicy: p})
+	return resp.GetEgressPolicy(), err
+}
+
+// TestEG7SetEgressPolicyReplacesPolicy checks EG-7: on a running
+// environment, Set replaces the stored rules with an update that carries the
+// stored policy's uid and version, and returns the policy as stored.
+func TestEG7SetEgressPolicyReplacesPolicy(t *testing.T) {
+	te := newFullTestEnv(t)
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-7", EgressPolicy: egPolicy(egHTTPS(nil, "pypi.org"))}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := storedPolicy(t, te, "eg-7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := setPolicy(t, te, "eg-7", egPolicy(egTLS(egPorts(443), "github.com")))
+	if err != nil {
+		t.Fatalf("SetEnvironmentEgressPolicy: %v", err)
+	}
+	want := egPolicy(egTLS(egPorts(443), "github.com"))
+	if !proto.Equal(got, want) {
+		t.Errorf("returned policy = %v, want %v", got, want)
+	}
+	after, err := storedPolicy(t, te, "eg-7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.GetMetadata().GetUid() != before.GetMetadata().GetUid() || after.GetMetadata().GetVersion() != before.GetMetadata().GetVersion()+1 {
+		t.Errorf("stored metadata %v after %v, want the same uid and the next version: an update, not a new policy", after.GetMetadata(), before.GetMetadata())
+	}
+	if len(after.GetRules()) != 1 || after.GetRules()[0].GetTlsPassthrough().GetHostnames()[0] != "github.com" {
+		t.Errorf("stored rules = %v, want the new rule only", after.GetRules())
+	}
+}
+
+// TestEG8SetEgressPolicySuspendedNoWake checks EG-8: Set on a suspended
+// environment stores the policy and does not resume it.
+func TestEG8SetEgressPolicySuspendedNoWake(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.control.BornSuspended = true
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-8"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setPolicy(t, te, "eg-8", egPolicy(egHTTPS(nil, "pypi.org"))); err != nil {
+		t.Fatalf("SetEnvironmentEgressPolicy: %v", err)
+	}
+	if st := te.control.Status("eg-8"); st != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
+		t.Errorf("actor state = %v, want SUSPENDED", st)
+	}
+	if n := te.control.Resumes(); n != 0 {
+		t.Errorf("ResumeActor calls = %d, want 0", n)
+	}
+	if p, err := storedPolicy(t, te, "eg-8"); err != nil || len(p.GetRules()) != 1 {
+		t.Errorf("stored policy = %v, %v, want the new rule: the next wake runs with it", p, err)
+	}
+}
+
+// TestEG9SetEgressPolicyCreatesWhenMissing checks EG-9: Set on an
+// environment with no policy creates one.
+func TestEG9SetEgressPolicyCreatesWhenMissing(t *testing.T) {
+	te := newFullTestEnv(t)
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-9"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := setPolicy(t, te, "eg-9", &ateenvv1alpha.EgressPolicy{}); err != nil {
+		t.Fatalf("SetEnvironmentEgressPolicy: %v", err)
+	}
+	if p, err := storedPolicy(t, te, "eg-9"); err != nil || len(p.GetRules()) != 0 {
+		t.Errorf("stored policy = %v, %v, want a policy with no rules", p, err)
+	}
+}
+
+// TestEG10SetEgressPolicyConflictRetriesThenAborted checks EG-10: when every
+// update gets Aborted, Set stops after a bounded number of attempts and
+// returns Aborted.
+func TestEG10SetEgressPolicyConflictRetriesThenAborted(t *testing.T) {
+	te := newFullTestEnv(t)
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-10", EgressPolicy: egPolicy(egHTTPS(nil, "pypi.org"))}); err != nil {
+		t.Fatal(err)
+	}
+	var updates atomic.Int32
+	te.control.OnUpdateEgressPolicy = func(context.Context) error {
+		updates.Add(1)
+		return status.Error(codes.Aborted, "EgressPolicy version conflict")
+	}
+	_, err := setPolicy(t, te, "eg-10", egPolicy(egHTTPS(nil, "github.com")))
+	if status.Code(err) != codes.Aborted {
+		t.Errorf("SetEnvironmentEgressPolicy = %v, want Aborted", err)
+	}
+	if n := updates.Load(); n < 2 || n > 5 {
+		t.Errorf("update attempts = %d, want a few retries and then a stop", n)
+	}
+	if p, err := storedPolicy(t, te, "eg-10"); err != nil || p.GetRules()[0].GetHttps().GetHostnames()[0] != "pypi.org" {
+		t.Errorf("stored policy = %v, %v, want the old rule", p, err)
+	}
+}
+
+// TestEG11SetEgressPolicyInvalidRule checks EG-11: an invalid rule is
+// InvalidArgument and the stored policy stays. A missing policy is refused
+// too: an empty one is the way to deny all egress.
+func TestEG11SetEgressPolicyInvalidRule(t *testing.T) {
+	te := newFullTestEnv(t)
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-11", EgressPolicy: egPolicy(egHTTPS(nil, "pypi.org"))}); err != nil {
+		t.Fatal(err)
+	}
+	calls := te.control.EgressPolicyCalls()
+	for name, p := range map[string]*ateenvv1alpha.EgressPolicy{
+		"uppercase hostname": egPolicy(egHTTPS(nil, "PyPI.org")),
+		"no policy":          nil,
+	} {
+		if _, err := setPolicy(t, te, "eg-11", p); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("%s: SetEnvironmentEgressPolicy = %v, want InvalidArgument", name, err)
+		}
+	}
+	if n := te.control.EgressPolicyCalls(); n != calls {
+		t.Errorf("egress policy calls = %d, want %d: an invalid request makes none", n, calls)
+	}
+	if p, err := storedPolicy(t, te, "eg-11"); err != nil || p.GetRules()[0].GetHttps().GetHostnames()[0] != "pypi.org" {
+		t.Errorf("stored policy = %v, %v, want the old rule", p, err)
+	}
+}
+
+// TestEG12EgressPolicyUnknownEnvironment checks EG-12: Set and Get on an
+// unknown environment are NotFound, and Get on an environment with no policy
+// is NotFound with a message that names the policy.
+func TestEG12EgressPolicyUnknownEnvironment(t *testing.T) {
+	te := newFullTestEnv(t)
+	if _, err := setPolicy(t, te, "absent", &ateenvv1alpha.EgressPolicy{}); status.Code(err) != codes.NotFound {
+		t.Errorf("Set on an unknown environment = %v, want NotFound", err)
+	}
+	_, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "absent"})
+	if status.Code(err) != codes.NotFound || strings.Contains(status.Convert(err).Message(), "egress policy") {
+		t.Errorf("Get on an unknown environment = %v, want NotFound for the environment", err)
+	}
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-12"}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "eg-12"})
+	if status.Code(err) != codes.NotFound || !strings.Contains(status.Convert(err).Message(), "no egress policy") {
+		t.Errorf("Get on an environment with no policy = %v, want NotFound that names the policy", err)
+	}
+}
+
+// TestEG12SetEgressPolicyEnvironmentDeletedMidway checks the second half of
+// EG-12: the environment is deleted after Set read its actor, Substrate
+// answers the policy write with FailedPrecondition, and Set returns NotFound.
+func TestEG12SetEgressPolicyEnvironmentDeletedMidway(t *testing.T) {
+	te := newFullTestEnv(t)
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-12m"}); err != nil {
+		t.Fatal(err)
+	}
+	te.control.OnCreateEgressPolicy = func(context.Context) error {
+		_, err := te.control.DeleteActor(context.Background(), &ateapipb.DeleteActorRequest{Actor: &ateapipb.ObjectRef{Atespace: "ate-env", Name: "eg-12m"}})
+		return err
+	}
+	if _, err := setPolicy(t, te, "eg-12m", &ateenvv1alpha.EgressPolicy{}); status.Code(err) != codes.NotFound {
+		t.Errorf("SetEnvironmentEgressPolicy = %v, want NotFound", err)
+	}
+}
+
+// TestEG13GetEgressPolicyReturnsStoredRules checks EG-13: Get returns the
+// rules last stored by Create or Set, with the port defaults.
+func TestEG13GetEgressPolicyReturnsStoredRules(t *testing.T) {
+	te := newFullTestEnv(t)
+	get := func() *ateenvv1alpha.EgressPolicy {
+		t.Helper()
+		resp, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "eg-13"})
+		if err != nil {
+			t.Fatalf("GetEnvironmentEgressPolicy: %v", err)
+		}
+		return resp.GetEgressPolicy()
+	}
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-13", EgressPolicy: egPolicy(egHTTP(nil, "a.example.com"), egHTTPS(nil, "b.example.com"))}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := get(), egPolicy(egHTTP(egPorts(80), "a.example.com"), egHTTPS(egPorts(443), "b.example.com")); !proto.Equal(got, want) {
+		t.Errorf("after Create: %v, want %v", got, want)
+	}
+	if _, err := setPolicy(t, te, "eg-13", egPolicy(egTLS(egAllPorts(), "c.example.com"))); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := get(), egPolicy(egTLS(egAllPorts(), "c.example.com")); !proto.Equal(got, want) {
+		t.Errorf("after Set: %v, want %v", got, want)
+	}
+}
+
+// TestEG10SetEgressPolicyRetriesAfterAConcurrentWriter checks the retry
+// paths of EG-10 with a writer that wins once: Set reads the policy again
+// and its write lands, with the preconditions of the policy it read last.
+func TestEG10SetEgressPolicyRetriesAfterAConcurrentWriter(t *testing.T) {
+	ref := &ateapipb.ObjectRef{Atespace: "ate-env"}
+	md := &ateapipb.ResourceMetadata{Atespace: "ate-env", Name: "default"}
+	want := egPolicy(egTLS(egPorts(443), "github.com"))
+	cases := map[string]struct {
+		initial *ateenvv1alpha.EgressPolicy
+		install func(te *testEnv, id string)
+	}{
+		"update loses to an update": {
+			initial: egPolicy(egHTTPS(nil, "pypi.org")),
+			install: func(te *testEnv, id string) {
+				var once atomic.Bool
+				te.control.OnUpdateEgressPolicy = func(context.Context) error {
+					if once.Swap(true) {
+						return nil
+					}
+					cur, err := storedPolicy(t, te, id)
+					if err != nil {
+						return err
+					}
+					r := &ateapipb.ObjectRef{Atespace: ref.GetAtespace(), Name: id}
+					_, err = te.control.UpdateActorEgressPolicy(context.Background(), &ateapipb.UpdateActorEgressPolicyRequest{Actor: r, EgressPolicy: &ateapipb.EgressPolicy{
+						Metadata: &ateapipb.ResourceMetadata{Atespace: "ate-env", Name: "default", Uid: cur.GetMetadata().GetUid(), Version: cur.GetMetadata().GetVersion()},
+					}})
+					return err
+				}
+			},
+		},
+		"create loses to a create": {
+			install: func(te *testEnv, id string) {
+				var once atomic.Bool
+				te.control.OnCreateEgressPolicy = func(context.Context) error {
+					if once.Swap(true) {
+						return nil
+					}
+					r := &ateapipb.ObjectRef{Atespace: ref.GetAtespace(), Name: id}
+					_, err := te.control.CreateActorEgressPolicy(context.Background(), &ateapipb.CreateActorEgressPolicyRequest{Actor: r, EgressPolicy: &ateapipb.EgressPolicy{Metadata: md}})
+					return err
+				}
+			},
+		},
+		"update loses to a delete": {
+			initial: egPolicy(egHTTPS(nil, "pypi.org")),
+			install: func(te *testEnv, id string) {
+				var once atomic.Bool
+				te.control.OnUpdateEgressPolicy = func(context.Context) error {
+					if once.Swap(true) {
+						return nil
+					}
+					r := &ateapipb.ObjectRef{Atespace: ref.GetAtespace(), Name: id}
+					_, err := te.control.DeleteActorEgressPolicy(context.Background(), &ateapipb.DeleteActorEgressPolicyRequest{Actor: r, Name: "default"})
+					return err
+				}
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			te := newFullTestEnv(t)
+			if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-10r", EgressPolicy: tc.initial}); err != nil {
+				t.Fatal(err)
+			}
+			tc.install(te, "eg-10r")
+			got, err := setPolicy(t, te, "eg-10r", want)
+			if err != nil {
+				t.Fatalf("SetEnvironmentEgressPolicy: %v", err)
+			}
+			if !proto.Equal(got, want) {
+				t.Errorf("returned policy = %v, want %v", got, want)
+			}
+			stored, err := storedPolicy(t, te, "eg-10r")
+			if err != nil || len(stored.GetRules()) != 1 || stored.GetRules()[0].GetTlsPassthrough() == nil {
+				t.Errorf("stored policy = %v, %v, want the request's rule", stored, err)
+			}
+		})
 	}
 }

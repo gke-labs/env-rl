@@ -186,8 +186,8 @@ One change per pull request, in this order:
 
 1. `ate.Client` egress policy methods and `fakecontrol` support.
 2. Proto, `CreateEnvironment` with `egress_policy`, and the `egress_policy` feature.
-3. `SetEnvironmentEgressPolicy` and `GetEnvironmentEgressPolicy`.
-4. Go SDK.
-5. Python SDK.
-6. Threat model: close known gap 8.
-7. Kind e2e test (DNS), and the live GKE check (connections).
+3. `SetEnvironmentEgressPolicy` and `GetEnvironmentEgressPolicy`, with the Go and Python SDKs and
+   the threat model (known gap 8 closed). The parity tests (`TestRPCCoverageParity`,
+   `test_rpc_coverage`) need a client method for each RPC, thus the RPCs and the SDKs land together.
+   This merges the plan's pull requests 3 to 6.
+4. Kind e2e test (DNS), and the live GKE check (connections).

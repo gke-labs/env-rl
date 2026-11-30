@@ -472,3 +472,47 @@ async def test_image_status_rejects_an_unpinned_image(fake_stack):
     client, _ = fake_stack
     with pytest.raises(InvalidArgumentError):
         await client.image_status("docker.io/library/python:3.11")
+
+
+async def test_eg16_egress_policy(fake_stack):
+    """EG-16: as EG-15 for Go. create sends egress_policy, and
+    set_egress_policy and get_egress_policy (on the Client and on an Env)
+    return the policy as stored, and the server's errors."""
+    client, fakes = fake_stack
+
+    def https(*hosts):
+        return env_pb2.EgressRule(https=env_pb2.HttpsRule(hostnames=list(hosts)))
+
+    policy = env_pb2.EgressPolicy(rules=[https("pypi.org")])
+    env = await client.create("dev1", egress_policy=policy)
+    assert fakes.environments.last_create_request.egress_policy == policy
+    created = await client.get_egress_policy("dev1")
+    assert list(created.rules[0].https.ports.numbers) == [443]
+    with pytest.raises(InvalidArgumentError):
+        await env.set_egress_policy(env_pb2.EgressPolicy(rules=[https("PyPI.org")]))
+    with pytest.raises(InvalidArgumentError):
+        await client.set_egress_policy("dev1", None)
+
+    stored = await env.set_egress_policy(env_pb2.EgressPolicy(rules=[https("github.com")]))
+    assert list(stored.rules[0].https.hostnames) == ["github.com"]
+    assert list(stored.rules[0].https.ports.numbers) == [443]
+    assert await env.egress_policy() == stored
+    assert await client.get_egress_policy("dev1") == stored
+
+    with pytest.raises(NotFoundError):
+        await client.set_egress_policy("absent", env_pb2.EgressPolicy())
+    await client.create("plain")
+    with pytest.raises(NotFoundError):
+        await client.get_egress_policy("plain")
+
+
+async def test_eg16_empty_egress_policy_is_sent(fake_stack):
+    """An empty policy (deny all) is sent as a set field, not dropped: a
+    server tells it from no policy."""
+    client, fakes = fake_stack
+    await client.create("deny", egress_policy=env_pb2.EgressPolicy())
+    assert fakes.environments.last_create_request.HasField("egress_policy")
+    await client.create("unset")
+    assert not fakes.environments.last_create_request.HasField("egress_policy")
+    stored = await client.set_egress_policy("deny", env_pb2.EgressPolicy())
+    assert len(stored.rules) == 0

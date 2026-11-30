@@ -27,6 +27,14 @@
     "go": "Fork",
     "python": "fork"
   },
+  "SetEnvironmentEgressPolicy": {
+    "go": "SetEgressPolicy",
+    "python": "set_egress_policy"
+  },
+  "GetEnvironmentEgressPolicy": {
+    "go": "GetEgressPolicy",
+    "python": "get_egress_policy"
+  },
   "GetServerInfo": {
     "go": "ServerInfo",
     "python": "server_info"
