@@ -16,13 +16,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"maps"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/agent-substrate/env/internal/apiservice"
@@ -427,6 +430,53 @@ func TestServerInfoCommandJSON(t *testing.T) {
 	if got.Server != "sandboxenv-rl" || got.Version != "v9.9.9" || got.SubstrateVersion == "" ||
 		strings.Join(got.Features, ",") != "rootfs_image,pty,suspend_mode,image_status,placement_domains,warm_image,egress_policy,fork_environment,port_proxy" {
 		t.Errorf("server-info --json = %+v", got)
+	}
+}
+
+// forkStub answers ForkEnvironment with a copy per requested id, named
+// <id_prefix>-<i>, and keeps the request.
+type forkStub struct {
+	ateenvv1alpha.UnimplementedEnvironmentServiceServer
+	mu  sync.Mutex
+	req *ateenvv1alpha.ForkEnvironmentRequest
+}
+
+func (s *forkStub) ForkEnvironment(_ context.Context, req *ateenvv1alpha.ForkEnvironmentRequest) (*ateenvv1alpha.ForkEnvironmentResponse, error) {
+	s.mu.Lock()
+	s.req = req
+	s.mu.Unlock()
+	resp := &ateenvv1alpha.ForkEnvironmentResponse{SourceTag: "fork-0123456789abcdef"}
+	for i := range req.GetCount() {
+		resp.Environments = append(resp.Environments, &ateenvv1alpha.Environment{Id: fmt.Sprintf("%s-%d", req.GetIdPrefix(), i), Atespace: req.GetAtespace()})
+	}
+	return resp, nil
+}
+
+// fork sends --count, --prefix and --atespace and prints one copy id per
+// line (AE-12 of docs/plans/ate-env-api/acceptance-criteria.md).
+func TestForkCommand(t *testing.T) {
+	stub := &forkStub{}
+	grpcServer := grpc.NewServer()
+	ateenvv1alpha.RegisterEnvironmentServiceServer(grpcServer, stub)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go grpcServer.Serve(lis)
+	t.Cleanup(grpcServer.Stop)
+
+	out, err := runCLI(t, "fork", "dev1", "--api", lis.Addr().String(), "--count", "2", "--prefix", "branch", "--atespace", "team-a")
+	if err != nil {
+		t.Fatalf("fork: %v\n%s", err, out)
+	}
+	if out != "branch-0\nbranch-1\n" {
+		t.Errorf("fork output = %q, want one copy id per line", out)
+	}
+	stub.mu.Lock()
+	req := stub.req
+	stub.mu.Unlock()
+	if req.GetId() != "dev1" || req.GetCount() != 2 || req.GetIdPrefix() != "branch" || req.GetAtespace() != "team-a" {
+		t.Errorf("ForkEnvironment request = %v, want dev1, count 2, prefix branch, atespace team-a", req)
 	}
 }
 

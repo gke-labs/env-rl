@@ -109,7 +109,8 @@ func (e *Env) SetTimeToLive(ctx context.Context, ttl time.Duration) (*ateenvv1al
 }
 
 // Fork copies the environment count times with the server's default ids
-// and the environment's worker selector; see Client.Fork.
+// and the environment's worker selector. The call goes on the environment's
+// connection and each copy gets its own; see Client.Fork.
 func (e *Env) Fork(ctx context.Context, count int32) ([]*Env, error) {
 	return e.client.fork(ctx, e.conn, &ateenvv1alpha.ForkEnvironmentRequest{Id: e.id, Atespace: e.atespace, Count: count})
 }

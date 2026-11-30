@@ -414,14 +414,16 @@ func (c *Client) setTimeToLive(ctx context.Context, cn *conn, atespace, id strin
 }
 
 // Fork copies the environment req.Id req.Count times (1 to 64) and returns
-// the copies, each on the connection the call went on. The server suspends
-// the source locally, tags its snapshot and creates each copy from the tag,
-// so every copy resumes from the source's state at the time of the call; the
-// source wakes on its next call. All or nothing: on an error the server
-// deletes the copies it made and the tag (a delete that fails is logged by
-// the server and leaves that copy). Check ServerInfo's features for "fork_environment" first.
+// the copies. The call goes on the next connection, round robin, and each
+// copy gets a connection of its own as from Env: a copy is born suspended,
+// so no replica holds it. The server suspends the source locally, tags its
+// snapshot and creates each copy from the tag, so every copy resumes from
+// the source's state at the time of the call; the source wakes on its next
+// call. All or nothing: on an error the server deletes the copies it made
+// and the tag (a delete that fails is logged by the server and leaves that
+// copy). Check ServerInfo's features for "fork_environment" first.
 func (c *Client) Fork(ctx context.Context, req *ateenvv1alpha.ForkEnvironmentRequest) ([]*Env, error) {
-	return c.fork(ctx, c.pickEnv(), req)
+	return c.fork(ctx, c.pick(), req)
 }
 
 func (c *Client) fork(ctx context.Context, cn *conn, req *ateenvv1alpha.ForkEnvironmentRequest) (_ []*Env, err error) {
@@ -433,7 +435,7 @@ func (c *Client) fork(ctx context.Context, cn *conn, req *ateenvv1alpha.ForkEnvi
 	}
 	envs := make([]*Env, 0, len(resp.GetEnvironments()))
 	for _, e := range resp.GetEnvironments() {
-		envs = append(envs, c.envOn(cn, e.GetAtespace(), e.GetId()))
+		envs = append(envs, c.envOn(c.pickEnv(), e.GetAtespace(), e.GetId()))
 	}
 	return envs, nil
 }

@@ -21,6 +21,7 @@ import (
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/agent-substrate/env/internal/ate"
@@ -34,13 +35,14 @@ import (
 // MaxForkCount is the most copies one ForkEnvironment call creates.
 const MaxForkCount = 64
 
-// maxEnvIDLen is the longest environment id: a DNS-1123 label.
-const maxEnvIDLen = 63
-
 // forkCleanupTimeout bounds the deletes that undo a failed fork. They run
 // on a context of their own, because the caller's can be what ended the
 // fork.
 const forkCleanupTimeout = 30 * time.Second
+
+// forkCleanupWorkers is how many copies the undo of a failed fork deletes
+// at a time, so 64 copies fit in forkCleanupTimeout.
+const forkCleanupWorkers = 16
 
 // ForkEnvironment copies one environment count times. It suspends the
 // source locally (Substrate's SuspendActor returns at once on a suspended or
@@ -54,7 +56,8 @@ const forkCleanupTimeout = 30 * time.Second
 //
 // Errors: InvalidArgument for a missing id, a count outside 1 to
 // MaxForkCount, ids that do not match count, are duplicated, or are set
-// along with id_prefix, and an id longer than 63 characters. NotFound when
+// along with id_prefix, and an id, given or generated, that is not a k8s
+// short name (shortName, at most 63 characters). NotFound when
 // the source does not exist. Other control plane failures (a source that
 // cannot be suspended, such as a CRASHED one, or a copy whose id exists) are
 // mapped by toGRPCError.
@@ -135,43 +138,65 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 // and only when the actor of that id was seeded from this fork's tag: an
 // environment that held the id before the fork stays. One refused outright,
 // such as AlreadyExists, is not touched. Each delete names the uid of the
-// copy. A delete that fails is logged and leaves the actor, and then the
-// tag, in place.
+// copy, and a copy without one is left. A delete that fails is logged and
+// leaves the actor, and then the tag, in place. The copies are deleted
+// forkCleanupWorkers at a time.
 func (s *Server) undoFork(ctx context.Context, atespace, tagName string, ids []string, actors []*ateapipb.Actor, errs []error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkCleanupTimeout)
 	defer cancel()
-	left := false
+	var (
+		wg    sync.WaitGroup
+		left  atomic.Bool
+		slots = make(chan struct{}, forkCleanupWorkers)
+	)
 	for i, id := range ids {
-		actor := actors[i]
-		if actor == nil {
-			if !createOutcomeUnknown(errs[i]) {
-				continue
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if !s.undoForkCopy(ctx, atespace, tagName, id, actors[i], errs[i]) {
+				left.Store(true)
 			}
-			got, err := s.client.Get(ctx, atespace, id)
-			if errors.Is(err, ate.ErrNotFound) {
-				continue
-			}
-			if err != nil {
-				log.Printf("apiservice: ForkEnvironment: reading copy %s/%s: %v", atespace, id, err)
-				left = true
-				continue
-			}
-			if got.GetSourceTag().GetName() != tagName {
-				continue
-			}
-			actor = got
-		}
-		err := s.client.DeleteWithUID(ctx, atespace, id, actor.GetMetadata().GetUid())
-		if err != nil && !errors.Is(err, ate.ErrNotFound) {
-			log.Printf("apiservice: ForkEnvironment: deleting copy %s/%s: %v", atespace, id, err)
-			left = true
-		}
+		})
 	}
-	if left {
+	wg.Wait()
+	if left.Load() {
 		log.Printf("apiservice: ForkEnvironment: keeping tag %s/%s, which a copy left in place uses", atespace, tagName)
 		return
 	}
 	s.deleteForkTag(ctx, atespace, tagName)
+}
+
+// undoForkCopy deletes one copy of a failed fork as undoFork describes, and
+// reports false when a copy the tag may seed is left in place.
+func (s *Server) undoForkCopy(ctx context.Context, atespace, tagName, id string, actor *ateapipb.Actor, createErr error) bool {
+	if actor == nil {
+		if !createOutcomeUnknown(createErr) {
+			return true
+		}
+		got, err := s.client.Get(ctx, atespace, id)
+		if errors.Is(err, ate.ErrNotFound) {
+			return true
+		}
+		if err != nil {
+			log.Printf("apiservice: ForkEnvironment: reading copy %s/%s: %v", atespace, id, err)
+			return false
+		}
+		if ref := got.GetSourceTag(); ref.GetName() != tagName || ref.GetAtespace() != atespace {
+			return true
+		}
+		actor = got
+	}
+	uid := actor.GetMetadata().GetUid()
+	if uid == "" {
+		log.Printf("apiservice: ForkEnvironment: leaving copy %s/%s, which has no uid to delete by", atespace, id)
+		return false
+	}
+	err := s.client.DeleteWithUID(ctx, atespace, id, uid)
+	if err != nil && !errors.Is(err, ate.ErrNotFound) {
+		log.Printf("apiservice: ForkEnvironment: deleting copy %s/%s: %v", atespace, id, err)
+		return false
+	}
+	return true
 }
 
 // deleteForkTag deletes the tag of a failed fork on a context of its own,
@@ -203,7 +228,7 @@ func forkIDs(req *ateenvv1alpha.ForkEnvironmentRequest) ([]string, error) {
 		count = len(req.GetIds())
 	}
 	if count < 1 || count > MaxForkCount {
-		return nil, fmt.Errorf("count %d is outside 1 to %d", req.GetCount(), MaxForkCount)
+		return nil, fmt.Errorf("count %d is outside 1 to %d", count, MaxForkCount)
 	}
 	if len(req.GetIds()) > 0 {
 		if req.GetIdPrefix() != "" {
@@ -214,8 +239,8 @@ func forkIDs(req *ateenvv1alpha.ForkEnvironmentRequest) ([]string, error) {
 		}
 		seen := make(map[string]bool, count)
 		for _, id := range req.GetIds() {
-			if id == "" || len(id) > maxEnvIDLen {
-				return nil, fmt.Errorf("id %q is empty or longer than %d characters", id, maxEnvIDLen)
+			if err := checkForkID(id); err != nil {
+				return nil, err
 			}
 			if seen[id] {
 				return nil, fmt.Errorf("id %q is repeated", id)
@@ -235,9 +260,18 @@ func forkIDs(req *ateenvv1alpha.ForkEnvironmentRequest) ([]string, error) {
 	ids := make([]string, count)
 	for i := range ids {
 		ids[i] = fmt.Sprintf("%s-%d", prefix, i)
-		if len(ids[i]) > maxEnvIDLen {
-			return nil, fmt.Errorf("id %q is longer than %d characters", ids[i], maxEnvIDLen)
+		if err := checkForkID(ids[i]); err != nil {
+			return nil, err
 		}
 	}
 	return ids, nil
+}
+
+// checkForkID refuses an id Substrate would refuse as an actor name, before
+// the fork suspends the source and tags it.
+func checkForkID(id string) error {
+	if len(id) > maxShortNameLen || !shortName.MatchString(id) {
+		return fmt.Errorf("id %q is not a k8s short name (lowercase alphanumerics and '-', at most %d characters)", id, maxShortNameLen)
+	}
+	return nil
 }

@@ -284,6 +284,58 @@ func TestConnectionsClientCallsDoNotSkewEnvs(t *testing.T) {
 	}
 }
 
+// The copies Client.Fork and Env.Fork return get a connection each, round
+// robin as from Env, rather than the one the fork went on.
+func TestConnectionsSpreadForkCopies(t *testing.T) {
+	f := newFixture(t)
+	c, err := env.NewClient(env.ClientOptions{Endpoint: f.apiURL, Connections: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	src := f.createWith(t, c, "sb-fork-src")
+	checkCopies := func(t *testing.T, copies []*env.Env, from int) {
+		t.Helper()
+		if len(copies) != 3 {
+			t.Fatalf("got %d copies, want 3", len(copies))
+		}
+		for _, e := range copies {
+			if _, err := e.Info(t.Context()); err != nil {
+				t.Fatalf("Info(%s): %v", e.ID(), err)
+			}
+		}
+		perEnv, _ := f.calls.peers(from)
+		used := map[string]bool{}
+		for _, e := range copies {
+			if len(perEnv[e.ID()]) != 1 {
+				t.Errorf("%s used %d connections, want 1: %v", e.ID(), len(perEnv[e.ID()]), perEnv[e.ID()])
+			}
+			for p := range perEnv[e.ID()] {
+				used[p] = true
+			}
+		}
+		if len(used) != 3 {
+			t.Errorf("3 copies used %d connections, want one each: %v", len(used), perEnv)
+		}
+	}
+
+	from := f.calls.mark()
+	copies, err := c.Fork(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+		Id: src.ID(), Atespace: src.Atespace(), Ids: []string{"sb-fork-0", "sb-fork-1", "sb-fork-2"},
+	})
+	if err != nil {
+		t.Fatalf("Client.Fork: %v", err)
+	}
+	checkCopies(t, copies, from)
+
+	from = f.calls.mark()
+	more, err := src.Fork(t.Context(), 3)
+	if err != nil {
+		t.Fatalf("Env.Fork: %v", err)
+	}
+	checkCopies(t, more, from)
+}
+
 // Connections 0 and 1 both mean one connection.
 func TestConnectionsZeroAndOneMeanOne(t *testing.T) {
 	for _, n := range []int{0, 1} {

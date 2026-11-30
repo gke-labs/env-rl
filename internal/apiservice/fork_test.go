@@ -16,6 +16,7 @@ package apiservice_test
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -29,7 +30,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// TestForkEnvironment checks AE-11: the copies are created from one tag of
+// TestForkEnvironment checks AE-12: the copies are created from one tag of
 // the source's snapshot, under the source's template and selector, after a
 // local suspend of a running source; the tag stays.
 func TestForkEnvironment(t *testing.T) {
@@ -92,7 +93,7 @@ func TestForkEnvironment(t *testing.T) {
 	}
 }
 
-// TestForkEnvironmentPartialFailure checks AE-12: one copy that fails
+// TestForkEnvironmentPartialFailure checks AE-13: one copy that fails
 // deletes the copies created and the tag, and returns the error.
 func TestForkEnvironmentPartialFailure(t *testing.T) {
 	client, control := newTestEnv(t)
@@ -117,7 +118,7 @@ func TestForkEnvironmentPartialFailure(t *testing.T) {
 	}
 }
 
-// TestForkEnvironmentCleansUpLostReply checks AE-12 for a create that
+// TestForkEnvironmentCleansUpLostReply checks AE-13 for a create that
 // landed while its reply was lost: the cleanup deletes that copy too, and
 // leaves an id another environment holds alone.
 func TestForkEnvironmentCleansUpLostReply(t *testing.T) {
@@ -144,7 +145,7 @@ func TestForkEnvironmentCleansUpLostReply(t *testing.T) {
 	}
 }
 
-// TestForkEnvironmentKeepsHolderOfID checks AE-12 for a create that was cut
+// TestForkEnvironmentKeepsHolderOfID checks AE-13 for a create that was cut
 // off on an id another environment holds: the cleanup leaves that
 // environment, which the fork's tag did not seed.
 func TestForkEnvironmentKeepsHolderOfID(t *testing.T) {
@@ -171,9 +172,10 @@ func TestForkEnvironmentKeepsHolderOfID(t *testing.T) {
 	}
 }
 
-// TestForkEnvironmentRejects checks AE-11's refusals: bad counts and ids
-// are InvalidArgument before any call, a missing source is NotFound, and a
-// source with no snapshot to tag fails without a copy.
+// TestForkEnvironmentRejects checks AE-12's refusals: bad counts and ids,
+// given or generated, are InvalidArgument before any suspend or tag, a
+// missing source is NotFound, and a source with no snapshot to tag fails
+// without a copy.
 func TestForkEnvironmentRejects(t *testing.T) {
 	client, control := newTestEnv(t)
 	ctx := context.Background()
@@ -192,6 +194,10 @@ func TestForkEnvironmentRejects(t *testing.T) {
 		{"repeated id", &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: []string{"a", "a"}}, codes.InvalidArgument},
 		{"ids and prefix", &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: []string{"a"}, IdPrefix: "p"}, codes.InvalidArgument},
 		{"prefix too long", &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Count: 1, IdPrefix: strings.Repeat("p", 62)}, codes.InvalidArgument},
+		{"id not a short name", &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: []string{"ok", "BAD_ID"}}, codes.InvalidArgument},
+		{"empty id", &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: []string{""}}, codes.InvalidArgument},
+		{"prefix not a short name", &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Count: 2, IdPrefix: "Branch"}, codes.InvalidArgument},
+		{"prefix with a leading dash", &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Count: 1, IdPrefix: "-b"}, codes.InvalidArgument},
 		{"missing source", &ateenvv1alpha.ForkEnvironmentRequest{Id: "nope", Count: 1}, codes.NotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -200,8 +206,17 @@ func TestForkEnvironmentRejects(t *testing.T) {
 			}
 		})
 	}
-	if control.Creates() != 1 || len(control.SuspendModes) != 0 {
-		t.Errorf("creates = %d, suspends = %v, want only the source's create", control.Creates(), control.SuspendModes)
+	if control.Creates() != 1 || len(control.SuspendModes) != 0 || len(control.TagNames()) != 0 || control.TagDeletes() != 0 {
+		t.Errorf("creates = %d, suspends = %v, tags = %v, tag deletes = %d, want only the source's create",
+			control.Creates(), control.SuspendModes, control.TagNames(), control.TagDeletes())
+	}
+	// The count in the error is the one checked: the number of ids.
+	ids := make([]string, apiservice.MaxForkCount+1)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("c-%d", i)
+	}
+	if _, err := client.ForkEnvironment(ctx, &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: ids}); status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), fmt.Sprintf("count %d ", len(ids))) {
+		t.Errorf("fork of %d ids = %v, want InvalidArgument naming count %d", len(ids), err, len(ids))
 	}
 
 	// A crashed source cannot be suspended: no tag, no copy.
@@ -211,11 +226,58 @@ func TestForkEnvironmentRejects(t *testing.T) {
 	}
 	// A tag that fails leaves no copy.
 	control.SetState("src", ateapipb.ActorState_ACTOR_STATE_RUNNING)
-	control.FailCreateTags(1, codes.Unavailable)
+	control.FailCreateTags(1, codes.Unavailable, false)
 	if _, err := client.ForkEnvironment(ctx, &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: []string{"x"}}); status.Code(err) != codes.Unavailable {
 		t.Errorf("fork with a failing tag = %v, want Unavailable", err)
 	}
 	if control.Creates() != 1 || len(control.TagNames()) != 0 {
 		t.Errorf("creates = %d, tags = %v, want no copy and no tag", control.Creates(), control.TagNames())
+	}
+}
+
+// TestForkEnvironmentDeletesCutOffTag checks AE-13 for a CreateTag that
+// stored the tag while its reply was lost: the fork deletes the tag and
+// makes no copy.
+func TestForkEnvironmentDeletesCutOffTag(t *testing.T) {
+	client, control := newTestEnv(t)
+	ctx := context.Background()
+	if _, err := client.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "src"}); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+	control.FailCreateTags(1, codes.Unavailable, true)
+
+	if _, err := client.ForkEnvironment(ctx, &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Count: 2}); status.Code(err) != codes.Unavailable {
+		t.Fatalf("ForkEnvironment = %v, want Unavailable", err)
+	}
+	if got := control.TagNames(); len(got) != 0 || control.TagDeletes() != 1 {
+		t.Errorf("tags = %v after %d deletes, want none after 1", got, control.TagDeletes())
+	}
+	if got := control.Creates(); got != 1 {
+		t.Errorf("creates = %d, want only the source's", got)
+	}
+}
+
+// TestForkEnvironmentKeepsTagOfUndeletedCopy checks AE-13 for a delete that
+// fails during the cleanup: that copy stays, and so does the tag it was
+// seeded from.
+func TestForkEnvironmentKeepsTagOfUndeletedCopy(t *testing.T) {
+	client, control := newTestEnv(t)
+	ctx := context.Background()
+	if _, err := client.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "src"}); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+	control.PlanCreates("refused", fakecontrol.CreateOutcome{Code: codes.ResourceExhausted, Msg: "quota"})
+	control.FailDeletes(1, codes.Unavailable)
+
+	if _, err := client.ForkEnvironment(ctx, &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: []string{"kept", "refused"}}); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("ForkEnvironment = %v, want ResourceExhausted", err)
+	}
+	got := control.ActorNames()
+	slices.Sort(got)
+	if want := []string{"kept", "src"}; !slices.Equal(got, want) {
+		t.Errorf("actors after a failed fork = %v, want %v", got, want)
+	}
+	if got := control.TagNames(); len(got) != 1 || control.TagDeletes() != 0 {
+		t.Errorf("tags = %v after %d deletes, want the fork's tag kept", got, control.TagDeletes())
 	}
 }

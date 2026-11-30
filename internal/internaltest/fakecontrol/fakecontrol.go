@@ -151,18 +151,22 @@ type Server struct {
 	// RequireSourceTag makes CreateActor fail with FailedPrecondition when
 	// the actor's source_tag names no tag, as Substrate does.
 	RequireSourceTag bool
-	// failCreateTags makes the next CreateTag calls fail; see
-	// FailCreateTags. tagDeletes counts the DeleteTag calls.
-	failCreateTags injectedFailure
-	tagDeletes     int
+	// failCreateTags makes the next CreateTag calls fail, after storing the
+	// tag when createTagsStored is set; see FailCreateTags. tagDeletes
+	// counts the DeleteTag calls.
+	failCreateTags   injectedFailure
+	createTagsStored bool
+	tagDeletes       int
 }
 
-// FailCreateTags makes the next n CreateTag calls fail with code, storing
-// nothing.
-func (s *Server) FailCreateTags(n int, code codes.Code) {
+// FailCreateTags makes the next n CreateTag calls fail with code. With
+// stored set each call stores the tag first, as a create that landed while
+// its reply was lost does; otherwise it stores nothing.
+func (s *Server) FailCreateTags(n int, code codes.Code, stored bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failCreateTags = injectedFailure{n: n, code: code, msg: "injected tag failure"}
+	s.createTagsStored = stored
 }
 
 // TagNames returns the names of the tags that exist, sorted.
@@ -190,8 +194,9 @@ func (s *Server) CreateTag(ctx context.Context, req *ateapipb.CreateTagRequest) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tag := req.GetTag()
-	if err := s.failCreateTags.take(); err != nil {
-		return nil, err
+	injected := s.failCreateTags.take()
+	if injected != nil && !s.createTagsStored {
+		return nil, injected
 	}
 	src, err := s.get(tag.GetSourceActor())
 	if err != nil {
@@ -209,6 +214,9 @@ func (s *Server) CreateTag(ctx context.Context, req *ateapipb.CreateTagRequest) 
 	stored.Status = &ateapipb.TagStatus{Snapshot: proto.Clone(src.GetStatus().GetSnapshots()[0]).(*ateapipb.Snapshot)}
 	stored.Status.Snapshot.Owner = ateapipb.SnapshotOwner_SNAPSHOT_OWNER_TAG
 	s.tags[k] = stored
+	if injected != nil {
+		return nil, injected
+	}
 	return proto.Clone(stored).(*ateapipb.Tag), nil
 }
 

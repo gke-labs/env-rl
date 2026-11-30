@@ -176,7 +176,7 @@ async def test_get_missing_raises_not_found(fake_stack):
 
 
 async def test_fork(fake_stack):
-    """AE-11: Client.fork and Env.fork send the request and return the copies."""
+    """AE-12: Client.fork and Env.fork send the request and return the copies."""
     client, fakes = fake_stack
     src = await client.create("src", atespace="team-a", worker_selector={"pool": "a"})
 
@@ -186,7 +186,7 @@ async def test_fork(fake_stack):
     assert dict(req.worker_selector) == {"pool": "b"}
     assert [(c.id, c.atespace) for c in copies] == [("b-0", "team-a"), ("b-1", "team-a")]
     assert (await copies[0].info()).worker_selector == {"pool": "b"}
-    assert (await src.info()).status == EnvironmentStatus.PAUSED
+    assert (await src.info()).status == EnvironmentStatus.SUSPENDED
 
     more = await src.fork(1, id_prefix="c")
     req = fakes.environments.last_fork_request

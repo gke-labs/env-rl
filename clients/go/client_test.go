@@ -224,7 +224,7 @@ func TestDelete(t *testing.T) {
 }
 
 // TestFork: Client.Fork and Env.Fork return handles to the copies the real
-// handler creates (AE-11 of docs/plans/ate-env-api/acceptance-criteria.md),
+// handler creates (AE-12 of docs/plans/ate-env-api/acceptance-criteria.md),
 // and a refused request comes back as the server's code.
 func TestFork(t *testing.T) {
 	f := newFixture(t)

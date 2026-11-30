@@ -275,8 +275,10 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         ids = list(request.ids) or [f"{request.id_prefix or request.id + '-abc123'}-{i}" for i in range(count)]
         if any((atespace, i) in self.environments for i in ids):
             await context.abort(grpc.StatusCode.ALREADY_EXISTS, "a copy exists")
-        if source.status == env_pb2.ENVIRONMENT_STATUS_RUNNING:
-            source.status = env_pb2.ENVIRONMENT_STATUS_PAUSED
+        # The local suspend leaves the source PAUSED, and CreateTag uploads
+        # its snapshot first, so it ends SUSPENDED.
+        if source.status in (env_pb2.ENVIRONMENT_STATUS_RUNNING, env_pb2.ENVIRONMENT_STATUS_PAUSED):
+            source.status = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
         selector = request.worker_selector or source.worker_selector
         copies = []
         for i in ids:
