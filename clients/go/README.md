@@ -57,8 +57,8 @@ defer client.Close()
 
 The `Client` lifecycle methods operate on environments. You can `Create` an environment and get an
 `Env` handle. The `Env` struct exposes `ID`, `Info`, and `Atespace` methods. Other lifecycle
-operations include `Get`, `List`, `SetTimeToLive`, `Fork`, `ServerInfo`, `EnsureImageTemplate`, and
-`ListPlacementDomains`.
+operations include `Get`, `List`, `SetTimeToLive`, `Fork`, `SetEgressPolicy`, `GetEgressPolicy`,
+`ServerInfo`, `EnsureImageTemplate`, and `ListPlacementDomains`.
 
 ```go
 env, err := client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "dev1"})

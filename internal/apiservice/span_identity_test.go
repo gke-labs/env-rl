@@ -249,6 +249,51 @@ func TestServerSpansCarrySetTimeToLiveIdentity(t *testing.T) {
 		map[string]string{"ate.atespace": "team-a", "ate.actor.name": "missing"})
 }
 
+// FS-16: SetEnvironmentEgressPolicy, and GetEnvironmentEgressPolicy on an
+// environment with no policy, stamp the environment's identity, also when
+// it does not exist, and the actor's full identity once they read it.
+func TestServerSpansCarryEgressPolicyIdentity(t *testing.T) {
+	st := newSpanTracer(t)
+	te := newTelemetryEnv(t, true)
+	ctx := context.Background()
+	if _, err := te.envClient.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "ident"}); err != nil {
+		t.Fatal(err)
+	}
+	actor := func() *ateapipb.Actor {
+		t.Helper()
+		a, err := te.control.GetActor(ctx, &ateapipb.GetActorRequest{Actor: &ateapipb.ObjectRef{Atespace: space, Name: "ident"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	get := func(req *ateenvv1alpha.GetEnvironmentEgressPolicyRequest) map[string]attribute.Value {
+		return st.call(envService+"GetEnvironmentEgressPolicy", func() error {
+			_, err := te.envClient.GetEnvironmentEgressPolicy(ctx, req)
+			return err
+		})
+	}
+	set := func(req *ateenvv1alpha.SetEnvironmentEgressPolicyRequest) map[string]attribute.Value {
+		return st.call(envService+"SetEnvironmentEgressPolicy", func() error {
+			_, err := te.envClient.SetEnvironmentEgressPolicy(ctx, req)
+			return err
+		})
+	}
+	full := map[string]string{
+		"ate.atespace": space, "ate.actor.name": "ident",
+		"ate.template.name": tmpl, "ate.template.atespace": space,
+	}
+	missing := map[string]string{"ate.atespace": "team-a", "ate.actor.name": "missing"}
+
+	wantActor(t, "GetEnvironmentEgressPolicy (no policy)", get(&ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "ident"}), full, actor())
+	got := set(&ateenvv1alpha.SetEnvironmentEgressPolicyRequest{Id: "ident", EgressPolicy: &ateenvv1alpha.EgressPolicy{}})
+	wantActor(t, "SetEnvironmentEgressPolicy", got, full, actor())
+	wantNames(t, "SetEnvironmentEgressPolicy (missing)",
+		set(&ateenvv1alpha.SetEnvironmentEgressPolicyRequest{Id: "missing", Atespace: "team-a", EgressPolicy: &ateenvv1alpha.EgressPolicy{}}), missing)
+	wantNames(t, "GetEnvironmentEgressPolicy (missing)",
+		get(&ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "missing", Atespace: "team-a"}), missing)
+}
+
 // FS-16: ForkEnvironment stamps the source's identity, also when the source
 // does not exist, and the source actor's full identity once it reads it.
 func TestServerSpansCarryForkIdentity(t *testing.T) {

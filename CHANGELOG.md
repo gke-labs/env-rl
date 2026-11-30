@@ -7,13 +7,6 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
-- `SetEnvironmentEgressPolicy` replaces an environment's egress policy, or
-  gives it one, without waking a suspended environment, and
-  `GetEnvironmentEgressPolicy` reads it. The Go client gains
-  `SetEgressPolicy` and `GetEgressPolicy` (and `Env.SetEgressPolicy`,
-  `Env.EgressPolicy`). The Python client gains `egress_policy` on `create`,
-  `set_egress_policy` and `get_egress_policy` (and the same on `Env`). Both
-  are part of the feature `egress_policy`.
 - `CreateEnvironment` takes an optional `egress_policy` and writes it as the
   actor's Substrate egress policy before `CreateEnvironment` returns, while the actor is suspended. Each rule
   allows `http`, `https` (intercepted: the task image must trust the egress
@@ -22,6 +15,15 @@ user needs to know across them.
   `InvalidArgument` and creates nothing. A failed write deletes the actor
   again. `GetServerInfo` lists the feature `egress_policy`. Without the field
   nothing changes: Substrate denies all egress.
+- `SetEnvironmentEgressPolicy` replaces an environment's egress policy, or
+  gives it one, without waking a suspended environment, and
+  `GetEnvironmentEgressPolicy` reads it. The Go client gains
+  `SetEgressPolicy` and `GetEgressPolicy` (and `Env.SetEgressPolicy`,
+  `Env.EgressPolicy`). The Python client gains `egress_policy` on `create`,
+  `set_egress_policy` and `get_egress_policy` (and the same on `Env`), which
+  take and return the frozen dataclasses `EgressPolicy`, `EgressRule`,
+  `HttpRule`, `HttpsRule`, `TlsPassthroughRule` and `Ports` from
+  `ate_env_rl`. Both are part of the feature `egress_policy`.
 
 ### Changed
 - `ate-env-fleet-site`: the Run page's trace waterfall labels each bar with

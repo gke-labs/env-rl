@@ -66,6 +66,8 @@ var SpanOperationsForTest = []string{
 	opDeleteEnvironment,
 	opSetEnvironmentTimeToLive,
 	opForkEnvironment,
+	opSetEnvironmentEgressPolicy,
+	opGetEnvironmentEgressPolicy,
 	opStartProcess,
 	opExec,
 	opReadFile,

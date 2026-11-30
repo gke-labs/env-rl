@@ -514,6 +514,11 @@ func TestSpansParity(t *testing.T) {
 						t.Fatalf("setup write_file: %v", err)
 					}
 				}
+				if v.Operation == "get_environment_egress_policy" {
+					if _, err := c.SetEgressPolicy(ctx, atespace, id, &ateenvv1alpha.EgressPolicy{}); err != nil {
+						t.Fatalf("setup set_environment_egress_policy: %v", err)
+					}
+				}
 			}
 			_ = tp.ForceFlush(ctx)
 			recBefore := len(rec.Ended())

@@ -464,7 +464,8 @@ func TestEG10SetEgressPolicyConflictRetriesThenAborted(t *testing.T) {
 
 // TestEG11SetEgressPolicyInvalidRule checks EG-11: an invalid rule is
 // InvalidArgument and the stored policy stays. A missing policy is refused
-// too: an empty one is the way to deny all egress.
+// too: an empty one is the way to deny all egress. So is a Set or a Get
+// without an id.
 func TestEG11SetEgressPolicyInvalidRule(t *testing.T) {
 	te := newFullTestEnv(t)
 	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-11", EgressPolicy: egPolicy(egHTTPS(nil, "pypi.org"))}); err != nil {
@@ -478,6 +479,12 @@ func TestEG11SetEgressPolicyInvalidRule(t *testing.T) {
 		if _, err := setPolicy(t, te, "eg-11", p); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("%s: SetEnvironmentEgressPolicy = %v, want InvalidArgument", name, err)
 		}
+	}
+	if _, err := setPolicy(t, te, "", egPolicy(egHTTPS(nil, "github.com"))); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("no id: SetEnvironmentEgressPolicy = %v, want InvalidArgument", err)
+	}
+	if _, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("no id: GetEnvironmentEgressPolicy = %v, want InvalidArgument", err)
 	}
 	if n := te.control.EgressPolicyCalls(); n != calls {
 		t.Errorf("egress policy calls = %d, want %d: an invalid request makes none", n, calls)
@@ -522,6 +529,32 @@ func TestEG12SetEgressPolicyEnvironmentDeletedMidway(t *testing.T) {
 	}
 	if _, err := setPolicy(t, te, "eg-12m", &ateenvv1alpha.EgressPolicy{}); status.Code(err) != codes.NotFound {
 		t.Errorf("SetEnvironmentEgressPolicy = %v, want NotFound", err)
+	}
+}
+
+// TestEG12SetEgressPolicyEnvironmentDeletedDuringRetries checks EG-12 when
+// the environment is deleted during the last update attempt, which a
+// concurrent writer's Aborted made a retry: Set reads the actor again and
+// returns NotFound, not Aborted.
+func TestEG12SetEgressPolicyEnvironmentDeletedDuringRetries(t *testing.T) {
+	te := newFullTestEnv(t)
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-12r", EgressPolicy: egPolicy(egHTTPS(nil, "pypi.org"))}); err != nil {
+		t.Fatal(err)
+	}
+	var updates atomic.Int32
+	te.control.OnUpdateEgressPolicy = func(context.Context) error {
+		if updates.Add(1) == 3 {
+			if _, err := te.control.DeleteActor(context.Background(), &ateapipb.DeleteActorRequest{Actor: &ateapipb.ObjectRef{Atespace: "ate-env", Name: "eg-12r"}}); err != nil {
+				return err
+			}
+		}
+		return status.Error(codes.Aborted, "EgressPolicy version conflict")
+	}
+	if _, err := setPolicy(t, te, "eg-12r", egPolicy(egHTTPS(nil, "github.com"))); status.Code(err) != codes.NotFound {
+		t.Errorf("SetEnvironmentEgressPolicy = %v, want NotFound", err)
+	}
+	if n := updates.Load(); n != 3 {
+		t.Errorf("update attempts = %d, want 3", n)
 	}
 }
 

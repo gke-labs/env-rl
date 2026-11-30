@@ -46,6 +46,7 @@ from .telemetry.tracing import (
     tracer_from_config,
 )
 from .types import (
+    EgressPolicy,
     EnvironmentInfo,
     EnvironmentPage,
     EnvironmentStatus,
@@ -55,6 +56,8 @@ from .types import (
     SuspendMode,
     WarmImageCoverage,
     WarmProbe,
+    _egress_policy_from_pb,
+    _egress_policy_to_pb,
     _environment_info_from_pb,
     _image_status_from_pb,
     _placement_domain_from_pb,
@@ -301,7 +304,7 @@ class Client:
         rootfs_image: str | None = None,
         worker_selector: Mapping[str, str] | None = None,
         time_to_live: float | timedelta | None = None,
-        egress_policy: env_pb2.EgressPolicy | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> Env:
         """Register and start a new environment; returns a handle to it.
 
@@ -333,7 +336,7 @@ class Client:
         with ``InvalidArgumentError``. A non-zero number of seconds below one
         microsecond, positive or negative, raises ``ValueError``.
 
-        egress_policy (an ``env_pb2.EgressPolicy``) is written as the
+        egress_policy (an ``EgressPolicy``) is written as the
         environment's egress policy before the call returns, while the
         environment is suspended. A policy with no rules denies all egress;
         None writes no policy, and Substrate then denies all egress too. A
@@ -348,7 +351,7 @@ class Client:
         if time_to_live is not None and _as_timedelta(time_to_live) != timedelta(0):
             req.time_to_live.FromTimedelta(_as_timedelta(time_to_live))
         if egress_policy is not None:
-            req.egress_policy.CopyFrom(egress_policy)
+            req.egress_policy.CopyFrom(_egress_policy_to_pb(egress_policy))
         if worker_selector:
             req.worker_selector.update(worker_selector)
         if template_name or template_atespace:
@@ -615,10 +618,10 @@ class Client:
     async def set_egress_policy(
         self,
         id: str,
-        egress_policy: env_pb2.EgressPolicy,
+        egress_policy: EgressPolicy,
         *,
         atespace: str = DEFAULT_ATESPACE,
-    ) -> env_pb2.EgressPolicy:
+    ) -> EgressPolicy:
         """Replace an environment's egress policy, or give it one.
 
         Returns the policy as stored, with the port defaults applied (80 for
@@ -639,7 +642,7 @@ class Client:
         if egress_policy is not None:
             # None leaves the field unset: the server answers
             # InvalidArgumentError, as for the Go client's nil.
-            req.egress_policy.CopyFrom(egress_policy)
+            req.egress_policy.CopyFrom(_egress_policy_to_pb(egress_policy))
         with self._rpc_span(
             "set_environment_egress_policy",
             "SetEnvironmentEgressPolicy",
@@ -651,14 +654,14 @@ class Client:
                 )
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
-        return resp.egress_policy
+        return _egress_policy_from_pb(resp.egress_policy)
 
     async def get_egress_policy(
         self,
         id: str,
         *,
         atespace: str = DEFAULT_ATESPACE,
-    ) -> env_pb2.EgressPolicy:
+    ) -> EgressPolicy:
         """Return an environment's egress policy, with the port defaults.
 
         ``NotFoundError`` for an environment that does not exist, and for one
@@ -678,7 +681,7 @@ class Client:
                 )
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
-        return resp.egress_policy
+        return _egress_policy_from_pb(resp.egress_policy)
 
     async def server_info(self) -> ServerInfo:
         """Return the server's implementation, version and optional features.

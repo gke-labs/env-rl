@@ -295,9 +295,11 @@ func (s *Server) SetEnvironmentEgressPolicy(ctx context.Context, req *ateenvv1al
 		atespace = DefaultAtespace
 	}
 	setSpanEnvAttributes(ctx, atespace, req.GetId())
-	if _, err := s.client.Get(ctx, atespace, req.GetId()); err != nil {
+	actor, err := s.client.Get(ctx, atespace, req.GetId())
+	if err != nil {
 		return nil, toGRPCError(err)
 	}
+	setSpanActorAttributes(ctx, actor)
 	rules := substrateEgressRules(req.GetEgressPolicy())
 	for range egressPolicyWriteTries {
 		stored, retry, err := s.writeEgressPolicy(ctx, atespace, req.GetId(), rules)
@@ -370,9 +372,11 @@ func (s *Server) GetEnvironmentEgressPolicy(ctx context.Context, req *ateenvv1al
 	if !errors.Is(err, ate.ErrNotFound) {
 		return nil, toGRPCError(err)
 	}
-	if _, err := s.client.Get(ctx, atespace, req.GetId()); err != nil {
+	actor, err := s.client.Get(ctx, atespace, req.GetId())
+	if err != nil {
 		return nil, toGRPCError(err)
 	}
+	setSpanActorAttributes(ctx, actor)
 	return nil, status.Errorf(codes.NotFound, "environment %q has no egress policy; Substrate denies all its egress", req.GetId())
 }
 

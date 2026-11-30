@@ -36,6 +36,12 @@ __all__ = [
     "Signal",
     "Template",
     "EnvironmentInfo",
+    "EgressPolicy",
+    "EgressRule",
+    "HttpRule",
+    "HttpsRule",
+    "TlsPassthroughRule",
+    "Ports",
     "EnvironmentPage",
     "ProcessInfo",
     "ProcessOutput",
@@ -155,6 +161,80 @@ class EnvironmentInfo:
     # when the environment has no deadline, or the server runs without the
     # environment store.
     expire_time: datetime | None = None
+
+
+@dataclass(frozen=True)
+class Ports:
+    """Destination ports of an egress rule (ateenv.v1alpha.Ports).
+
+    Exactly one of ``all`` (every port) and ``numbers`` (1 to 16 distinct
+    numbers in 1..65535) is set; the server refuses anything else.
+    """
+
+    all: bool = False
+    numbers: tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class HttpRule:
+    """Cleartext HTTP to the hostnames (ateenv.v1alpha.HttpRule).
+
+    A hostname is a lowercase DNS name, ``"*.<name>"`` for one whole leftmost
+    label, or ``"*"`` for every name; 1 to 256 distinct ones per rule.
+    ``ports`` None means 80.
+    """
+
+    hostnames: tuple[str, ...] = ()
+    ports: Ports | None = None
+
+
+@dataclass(frozen=True)
+class HttpsRule:
+    """HTTPS that the egress gateway intercepts (ateenv.v1alpha.HttpsRule).
+
+    The task image must trust the gateway CA; for HTTPS without interception
+    use ``TlsPassthroughRule``. Hostnames as in ``HttpRule``. ``ports`` None
+    means 443.
+    """
+
+    hostnames: tuple[str, ...] = ()
+    ports: Ports | None = None
+
+
+@dataclass(frozen=True)
+class TlsPassthroughRule:
+    """TLS forwarded on the SNI without decryption (ateenv.v1alpha.TlsPassthroughRule).
+
+    Hostnames as in ``HttpRule``. ``ports`` is required.
+    """
+
+    hostnames: tuple[str, ...] = ()
+    ports: Ports | None = None
+
+
+@dataclass(frozen=True)
+class EgressRule:
+    """One allow rule of an egress policy (ateenv.v1alpha.EgressRule).
+
+    Exactly one protocol is set. Setting more than one raises ``ValueError``
+    when the rule is sent; the server refuses a rule with none.
+    """
+
+    http: HttpRule | None = None
+    https: HttpsRule | None = None
+    tls_passthrough: TlsPassthroughRule | None = None
+
+
+@dataclass(frozen=True)
+class EgressPolicy:
+    """Egress policy of an environment (ateenv.v1alpha.EgressPolicy).
+
+    At most 256 rules. Traffic that matches no rule is denied, thus a policy
+    with no rules denies all egress. Two rules must not tie on a hostname and
+    a port, whatever their protocols, after the port defaults are applied.
+    """
+
+    rules: tuple[EgressRule, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -419,6 +499,60 @@ def _environment_info_from_pb(pb: env_pb2.Environment) -> EnvironmentInfo:
             pb.expire_time.ToDatetime(tzinfo=timezone.utc) if pb.HasField("expire_time") else None
         ),
     )
+
+
+def _ports_to_pb(ports: Ports) -> env_pb2.Ports:
+    pb = env_pb2.Ports(numbers=list(ports.numbers))
+    if ports.all:
+        pb.all.SetInParent()
+    return pb
+
+
+def _ports_from_pb(pb: env_pb2.Ports) -> Ports:
+    return Ports(all=pb.HasField("all"), numbers=tuple(pb.numbers))
+
+
+def _egress_policy_to_pb(policy: EgressPolicy) -> env_pb2.EgressPolicy:
+    pb = env_pb2.EgressPolicy()
+    for rule in policy.rules:
+        protocols = [
+            (name, member)
+            for name, member in (
+                ("http", rule.http),
+                ("https", rule.https),
+                ("tls_passthrough", rule.tls_passthrough),
+            )
+            if member is not None
+        ]
+        if len(protocols) > 1:
+            raise ValueError(
+                f"ate_env_rl: an EgressRule sets one protocol, got {[n for n, _ in protocols]}"
+            )
+        rule_pb = pb.rules.add()
+        for name, member in protocols:
+            member_pb = getattr(rule_pb, name)
+            member_pb.SetInParent()
+            member_pb.hostnames.extend(member.hostnames)
+            if member.ports is not None:
+                member_pb.ports.CopyFrom(_ports_to_pb(member.ports))
+    return pb
+
+
+def _egress_policy_from_pb(pb: env_pb2.EgressPolicy) -> EgressPolicy:
+    rules = []
+    for rule_pb in pb.rules:
+        which = rule_pb.WhichOneof("protocol")
+        if which is None:
+            rules.append(EgressRule())
+            continue
+        member_pb = getattr(rule_pb, which)
+        kind = {"http": HttpRule, "https": HttpsRule, "tls_passthrough": TlsPassthroughRule}[which]
+        member = kind(
+            hostnames=tuple(member_pb.hostnames),
+            ports=_ports_from_pb(member_pb.ports) if member_pb.HasField("ports") else None,
+        )
+        rules.append(EgressRule(**{which: member}))
+    return EgressPolicy(rules=tuple(rules))
 
 
 def _image_status_from_pb(pb: env_pb2.ImageStatus) -> ImageStatus:

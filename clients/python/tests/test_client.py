@@ -19,10 +19,14 @@ import pytest
 
 from ate_env_rl import (
     Client,
+    EgressPolicy,
+    EgressRule,
     EnvironmentStatus,
     GoldenSnapshotState,
+    HttpsRule,
     InvalidArgumentError,
     NotFoundError,
+    Ports,
     RpcError,
     ServerInfo,
     SuspendMode,
@@ -211,7 +215,15 @@ async def test_server_info(fake_stack):
         server="sandboxenv-rl",
         version="v0.0.0-fake",
         substrate_version="unknown",
-        features=("rootfs_image", "pty", "suspend_mode", "image_status", "placement_domains", "warm_image"),
+        features=(
+            "rootfs_image",
+            "pty",
+            "suspend_mode",
+            "image_status",
+            "placement_domains",
+            "warm_image",
+            "egress_policy",
+        ),
     )
     assert "pty" in info.features
 
@@ -477,30 +489,36 @@ async def test_image_status_rejects_an_unpinned_image(fake_stack):
 async def test_eg16_egress_policy(fake_stack):
     """EG-16: as EG-15 for Go. create sends egress_policy, and
     set_egress_policy and get_egress_policy (on the Client and on an Env)
-    return the policy as stored, and the server's errors."""
+    take and return the public EgressPolicy, as stored, and the server's
+    errors."""
     client, fakes = fake_stack
 
     def https(*hosts):
-        return env_pb2.EgressRule(https=env_pb2.HttpsRule(hostnames=list(hosts)))
+        return EgressRule(https=HttpsRule(hostnames=hosts))
 
-    policy = env_pb2.EgressPolicy(rules=[https("pypi.org")])
+    policy = EgressPolicy(rules=(https("pypi.org"),))
     env = await client.create("dev1", egress_policy=policy)
-    assert fakes.environments.last_create_request.egress_policy == policy
+    assert fakes.environments.last_create_request.egress_policy == env_pb2.EgressPolicy(
+        rules=[env_pb2.EgressRule(https=env_pb2.HttpsRule(hostnames=["pypi.org"]))]
+    )
     created = await client.get_egress_policy("dev1")
-    assert list(created.rules[0].https.ports.numbers) == [443]
+    assert created == EgressPolicy(
+        rules=(EgressRule(https=HttpsRule(hostnames=("pypi.org",), ports=Ports(numbers=(443,)))),)
+    )
     with pytest.raises(InvalidArgumentError):
-        await env.set_egress_policy(env_pb2.EgressPolicy(rules=[https("PyPI.org")]))
+        await env.set_egress_policy(EgressPolicy(rules=(https("PyPI.org"),)))
     with pytest.raises(InvalidArgumentError):
         await client.set_egress_policy("dev1", None)
 
-    stored = await env.set_egress_policy(env_pb2.EgressPolicy(rules=[https("github.com")]))
-    assert list(stored.rules[0].https.hostnames) == ["github.com"]
-    assert list(stored.rules[0].https.ports.numbers) == [443]
+    stored = await env.set_egress_policy(EgressPolicy(rules=(https("github.com"),)))
+    assert isinstance(stored, EgressPolicy)
+    assert stored.rules[0].https.hostnames == ("github.com",)
+    assert stored.rules[0].https.ports == Ports(numbers=(443,))
     assert await env.egress_policy() == stored
     assert await client.get_egress_policy("dev1") == stored
 
     with pytest.raises(NotFoundError):
-        await client.set_egress_policy("absent", env_pb2.EgressPolicy())
+        await client.set_egress_policy("absent", EgressPolicy())
     await client.create("plain")
     with pytest.raises(NotFoundError):
         await client.get_egress_policy("plain")
@@ -510,9 +528,9 @@ async def test_eg16_empty_egress_policy_is_sent(fake_stack):
     """An empty policy (deny all) is sent as a set field, not dropped: a
     server tells it from no policy."""
     client, fakes = fake_stack
-    await client.create("deny", egress_policy=env_pb2.EgressPolicy())
+    await client.create("deny", egress_policy=EgressPolicy())
     assert fakes.environments.last_create_request.HasField("egress_policy")
     await client.create("unset")
     assert not fakes.environments.last_create_request.HasField("egress_policy")
-    stored = await client.set_egress_policy("deny", env_pb2.EgressPolicy())
-    assert len(stored.rules) == 0
+    stored = await client.set_egress_policy("deny", EgressPolicy())
+    assert stored == EgressPolicy()

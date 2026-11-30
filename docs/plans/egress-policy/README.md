@@ -1,7 +1,8 @@
 # Plan: per-environment egress policy
 
 Status: proposal against `main` at `6183240c` and Substrate `v1.0.0`. The criteria are in
-[acceptance-criteria.md](./acceptance-criteria.md). No code exists yet.
+[acceptance-criteria.md](./acceptance-criteria.md). Pull requests 1 to 3 below are implemented (#68,
+#71); the Kind e2e test and the live GKE check are open.
 
 ## Goal
 

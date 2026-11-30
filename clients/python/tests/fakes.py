@@ -304,6 +304,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             self.environments.pop((request.atespace or "ate-env", request.id), None)
             await context.abort(grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" not found')
         del self.environments[(request.atespace or "ate-env", request.id)]
+        self.egress_policies.pop((request.atespace or "ate-env", request.id), None)
         return env_pb2.DeleteEnvironmentResponse()
 
     async def ForkEnvironment(self, request, context):
@@ -566,7 +567,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             server="sandboxenv-rl",
             version="v0.0.0-fake",
             substrate_version="unknown",
-            features=["rootfs_image", "pty", "suspend_mode", "image_status", "placement_domains", "warm_image"]
+            features=["rootfs_image", "pty", "suspend_mode", "image_status", "placement_domains", "warm_image", "egress_policy"]
             + (["time_to_live"] if self.time_to_live else []),
         )
 

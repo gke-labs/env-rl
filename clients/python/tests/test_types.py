@@ -14,13 +14,27 @@
 
 from __future__ import annotations
 
+from dataclasses import fields
 from datetime import datetime, timezone
 
 import pytest
 
-from ate_env_rl import EnvironmentStatus, ProcessOutput, ProcessState, Signal
+from ate_env_rl import (
+    EgressPolicy,
+    EgressRule,
+    EnvironmentStatus,
+    HttpRule,
+    HttpsRule,
+    Ports,
+    ProcessOutput,
+    ProcessState,
+    Signal,
+    TlsPassthroughRule,
+)
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2, guest_pb2
 from ate_env_rl.types import (
+    _egress_policy_from_pb,
+    _egress_policy_to_pb,
     _environment_info_from_pb,
     _process_info_from_pb,
     _process_output_from_pb,
@@ -110,3 +124,85 @@ def test_process_info_timestamps_are_utc():
     assert info.finished_at == finished
     assert info.started_at.tzinfo == timezone.utc
     assert info.finished_at.tzinfo == timezone.utc
+
+
+def test_eg16_egress_types_mirror_the_proto_fields():
+    """EG-16: each public egress type has exactly the fields of its proto
+    message (AllPorts becomes the bool Ports.all)."""
+    for cls, message in [
+        (EgressPolicy, env_pb2.EgressPolicy),
+        (EgressRule, env_pb2.EgressRule),
+        (HttpRule, env_pb2.HttpRule),
+        (HttpsRule, env_pb2.HttpsRule),
+        (TlsPassthroughRule, env_pb2.TlsPassthroughRule),
+        (Ports, env_pb2.Ports),
+    ]:
+        assert {f.name for f in fields(cls)} == set(message.DESCRIPTOR.fields_by_name), cls
+
+
+def test_eg16_egress_policy_round_trip_every_field():
+    """EG-16: every field converts to the proto and back unchanged."""
+    policy = EgressPolicy(
+        rules=(
+            EgressRule(http=HttpRule(hostnames=("example.com",))),
+            EgressRule(http=HttpRule(hostnames=("a.example", "*.b.example"), ports=Ports(numbers=(80, 8080)))),
+            EgressRule(https=HttpsRule(hostnames=("pypi.org",))),
+            EgressRule(https=HttpsRule(hostnames=("*",), ports=Ports(all=True))),
+            EgressRule(
+                tls_passthrough=TlsPassthroughRule(
+                    hostnames=("files.pythonhosted.org",), ports=Ports(numbers=(443,))
+                )
+            ),
+            EgressRule(tls_passthrough=TlsPassthroughRule(hostnames=("git.example",), ports=Ports(all=True))),
+        )
+    )
+    pb = _egress_policy_to_pb(policy)
+    assert pb == env_pb2.EgressPolicy(
+        rules=[
+            env_pb2.EgressRule(http=env_pb2.HttpRule(hostnames=["example.com"])),
+            env_pb2.EgressRule(
+                http=env_pb2.HttpRule(
+                    hostnames=["a.example", "*.b.example"], ports=env_pb2.Ports(numbers=[80, 8080])
+                )
+            ),
+            env_pb2.EgressRule(https=env_pb2.HttpsRule(hostnames=["pypi.org"])),
+            env_pb2.EgressRule(
+                https=env_pb2.HttpsRule(hostnames=["*"], ports=env_pb2.Ports(all=env_pb2.AllPorts()))
+            ),
+            env_pb2.EgressRule(
+                tls_passthrough=env_pb2.TlsPassthroughRule(
+                    hostnames=["files.pythonhosted.org"], ports=env_pb2.Ports(numbers=[443])
+                )
+            ),
+            env_pb2.EgressRule(
+                tls_passthrough=env_pb2.TlsPassthroughRule(
+                    hostnames=["git.example"], ports=env_pb2.Ports(all=env_pb2.AllPorts())
+                )
+            ),
+        ]
+    )
+    assert not pb.rules[0].http.HasField("ports")
+    assert _egress_policy_from_pb(pb) == policy
+    assert _egress_policy_from_pb(env_pb2.EgressPolicy.FromString(pb.SerializeToString())) == policy
+
+
+def test_eg16_egress_policy_edge_shapes():
+    """EG-16: an empty policy stays a set, empty message; a rule with no
+    protocol and Ports with both fields reach the server as they are, for it
+    to refuse; a rule with two protocols cannot be sent."""
+    assert _egress_policy_to_pb(EgressPolicy()) == env_pb2.EgressPolicy()
+    assert _egress_policy_from_pb(env_pb2.EgressPolicy()) == EgressPolicy()
+
+    odd = EgressPolicy(
+        rules=(EgressRule(), EgressRule(https=HttpsRule(hostnames=("x.example",), ports=Ports(all=True, numbers=(1,))))),
+    )
+    pb = _egress_policy_to_pb(odd)
+    assert pb.rules[0].WhichOneof("protocol") is None
+    assert pb.rules[1].https.ports.HasField("all")
+    assert list(pb.rules[1].https.ports.numbers) == [1]
+    assert _egress_policy_from_pb(pb) == odd
+
+    with pytest.raises(ValueError, match="one protocol"):
+        _egress_policy_to_pb(
+            EgressPolicy(rules=(EgressRule(http=HttpRule(hostnames=("a",)), https=HttpsRule(hostnames=("a",))),))
+        )
