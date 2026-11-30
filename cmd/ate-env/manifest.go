@@ -812,9 +812,9 @@ Callers read the token back from the Secret:
   export SUBSTRATE_ENV_AUTH_TOKEN="$(kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d)"
 
 The ate-env CLI and swebench-loader read SUBSTRATE_ENV_AUTH_TOKEN (or
---auth-token-file); the Python client takes Client(auth_token=...) or
-FleetConfig(auth_token=...). To rotate the token, replace the Secret's value;
-ate-env-api reads the new value once the kubelet updates the mounted file.`,
+--auth-token-file); the Python client reads it too, or takes
+Client(auth_token=...) or FleetConfig(auth_token=...). To rotate the token,
+replace the Secret's value; ate-env-api reads the new value once the kubelet updates the mounted file.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			namespace = strings.TrimSpace(namespace)

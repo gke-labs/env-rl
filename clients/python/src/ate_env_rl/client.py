@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import collections
+import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from datetime import timedelta
@@ -154,6 +155,11 @@ class _StreamStreamAuthInterceptor(_BaseAuthInterceptor, grpc.aio.StreamStreamCl
         return await continuation(self._inject(client_call_details), request_iterator)
 
 
+# The environment variable that holds the bearer token when auth_token is
+# None. The ate-env CLI and swebench-loader read the same one.
+_AUTH_TOKEN_ENV = "SUBSTRATE_ENV_AUTH_TOKEN"
+
+
 def _auth_interceptors(token: str) -> list[grpc.aio.ClientInterceptor]:
     # grpc.aio.Channel.__init__ dispatches each interceptor with if/elif across
     # the four base classes, so a single multi-inheritance instance only
@@ -210,12 +216,19 @@ class Client:
         that carry call credentials send their authorization alongside
         auth_token.
 
+        auth_token is the bearer token sent on every call, also on a
+        caller-owned channel. When it is None, the client reads
+        ``SUBSTRATE_ENV_AUTH_TOKEN``, as the ate-env CLI does. Pass
+        ``auth_token=""`` to send no token even when that variable is set.
+
         tracer_config enables OpenTelemetry spans (``ate_env_client.<op>``)
         and, on a channel the client owns, the W3C trace context in the
         metadata of every call. It needs the ``tracing`` extra and is a
         logged no-op without it.
         """
         self.endpoint = endpoint
+        if auth_token is None:
+            auth_token = os.environ.get(_AUTH_TOKEN_ENV)
         self._auth_token = auth_token or None
         self.tracer_config = tracer_config or TracerConfig()
         self.tracer = tracer_from_config(self.tracer_config)

@@ -499,8 +499,9 @@ The pod does not start until the Secret exists. Read the token back for clients 
 `kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d`; callers
 send it with `--auth-token-file`, `SUBSTRATE_ENV_AUTH_TOKEN` or `--auth-token` on the CLI
 (`--auth-token` shows the token in `ps` output and the shell history), `ClientOptions.AuthToken` in
-the Go SDK, `Client(..., auth_token=...)` or `FleetConfig(auth_token=...)` in the Python SDK, or
-`Authorization: Bearer <token>` on MCP HTTP requests and port-proxy requests
+the Go SDK, `Client(..., auth_token=...)`, `FleetConfig(auth_token=...)` or
+`SUBSTRATE_ENV_AUTH_TOKEN` in the Python SDK, or `Authorization: Bearer <token>` on MCP HTTP
+requests and port-proxy requests
 ([Reaching a service inside an environment](#reaching-a-service-inside-an-environment)). To
 rotate the token, replace the Secret's value; `ate-env-api` reads it again once the kubelet updates
 the mounted file, within about a minute. One token is valid at a time: from that moment, callers

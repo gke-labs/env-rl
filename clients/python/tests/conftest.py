@@ -32,6 +32,12 @@ class Fakes:
     filesystem: FakeFileSystemService
 
 
+@pytest.fixture(autouse=True)
+def _no_auth_token_env(monkeypatch):
+    """Client reads SUBSTRATE_ENV_AUTH_TOKEN; a token exported in the shell must not reach the tests."""
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+
+
 @pytest.fixture
 async def fake_stack():
     """An in-process grpc.aio server with the three fake services, plus a Client."""

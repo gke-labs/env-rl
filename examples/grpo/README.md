@@ -125,7 +125,9 @@ cluster A comes from the newer build and the larger machines.
 Same names as the original (`MODEL, MAX_STEPS, REWARD_SANDBOXES, NUM_GENERATIONS,
 MAX_COMPLETION, SUSPEND_MODE, DATASET_SLICE, ROLLOUT_LEN, EPISODE_LEDGER, BF16`) plus
 `ATE_ENV_ENDPOINT, ATE_TEMPLATE, ATE_ATESPACE, RUN_ID, EXEC_TIMEOUT, WAKE_RETRIES, WAKE_TIMEOUT,
-OUT, SMOKE` and the telemetry knobs `REPORT_DIR, ENABLE_TRACING, METRICS_PORT`. Actors are named `RUN_ID-<n>`; a crashed run is swept with
+OUT, SMOKE` and the telemetry knobs `REPORT_DIR, ENABLE_TRACING, METRICS_PORT`. The client sends
+`SUBSTRATE_ENV_AUTH_TOKEN` as the bearer token when it is set. Actors are named `RUN_ID-<n>`; a
+crashed run is swept with
 `kubectl-ate get actors -a ate-env | awk '/^RUN_ID-/{print $1}' | xargs -n1 kubectl-ate delete actor -a ate-env`.
 
 ## Run report, metrics and traces

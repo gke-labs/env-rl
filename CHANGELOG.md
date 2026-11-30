@@ -26,6 +26,10 @@ user needs to know across them.
   `ate_env_rl`. Both are part of the feature `egress_policy`.
 
 ### Changed
+- Python client: `Client` without `auth_token` reads the bearer token from
+  `SUBSTRATE_ENV_AUTH_TOKEN`, as the `ate-env` CLI does, so `FleetConfig`
+  and the GRPO example work against an `ate-env-api` that requires a token.
+  An explicit `auth_token` wins, and `auth_token=""` sends no token.
 - `ate-env-fleet-site`: the Run page's trace waterfall labels each bar with
   its span name (the method of an RPC name), inside the bar or next to it, so
   a trace of a few hundred spans reads without hovering. Bars are colored by

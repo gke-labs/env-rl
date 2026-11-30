@@ -415,6 +415,52 @@ async def test_auth_token_sent_once_across_unary_and_streaming_env_rpcs(external
         assert vals == ["Bearer s3cr3t"], f"unexpected authorization headers on {method}: {vals}"
 
 
+@pytest.mark.parametrize("external_channel", [False, True], ids=["owned", "external"])
+@pytest.mark.parametrize(
+    ("env_token", "auth_token", "want"),
+    [
+        ("from-env", None, ["Bearer from-env"]),
+        ("from-env", "explicit", ["Bearer explicit"]),
+        ("from-env", "", []),
+        (None, None, []),
+    ],
+    ids=["env-used", "explicit-wins", "empty-opts-out", "unset-sends-none"],
+)
+async def test_auth_token_falls_back_to_substrate_env_auth_token(
+    monkeypatch, external_channel, env_token, auth_token, want
+):
+    if env_token is None:
+        monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", env_token)
+    seen_auth: list[list[str]] = []
+
+    class RecordAuthInterceptor(grpc.aio.ServerInterceptor):
+        async def intercept_service(self, continuation, handler_call_details):
+            seen_auth.append([
+                v
+                for k, v in (handler_call_details.invocation_metadata or ())
+                if k == "authorization"
+            ])
+            return await continuation(handler_call_details)
+
+    server = grpc.aio.server(interceptors=[RecordAuthInterceptor()])
+    env_pb2_grpc.add_EnvironmentServiceServicer_to_server(FakeEnvironmentService(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}") if external_channel else None
+    client = Client(f"127.0.0.1:{port}", channel=channel, auth_token=auth_token)
+    try:
+        await client.create("dev1")
+    finally:
+        await client.close()
+        if channel is not None:
+            await channel.close()
+        await server.stop(None)
+
+    assert seen_auth == [want]
+
+
 async def test_create_passes_worker_selector(fake_stack):
     client, fakes = fake_stack
     await client.create("dev1", worker_selector={"ate-env/domain": "d0", "tier": "hot"})

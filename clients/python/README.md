@@ -139,6 +139,10 @@ finally:
 channel yourself (e.g. custom gRPC options), pass
 `Client(channel=your_grpc_aio_channel)` — the client then never closes it.
 
+`Client(..., auth_token=...)` sends a bearer token on every call. Without
+`auth_token`, the client reads `SUBSTRATE_ENV_AUTH_TOKEN`, as the `ate-env`
+CLI does. Pass `auth_token=""` to send no token even when the variable is set.
+
 The client's channel is plaintext by default, even for an `https://` URL,
 as in the Go client. To use TLS, pass channel credentials:
 `Client("ate-env.example.com:443", credentials=grpc.ssl_channel_credentials())`.
