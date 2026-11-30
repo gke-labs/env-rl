@@ -1336,6 +1336,10 @@ class SubstrateBackendDriver(BackendDriver):
         Overlapping calls for one (template, image) share the work: a call
         counts the actors other calls are still creating and does not wait
         for them, so it can return before the pool is full.
+
+        ``wait=False`` backgrounds only each actor's ``suspend()``: the call
+        still blocks until every ``create()`` returns, and the actors join the
+        pool as their suspends finish.
         """
         with start_span(
             self.tracer,

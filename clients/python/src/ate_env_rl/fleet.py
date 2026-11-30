@@ -568,6 +568,9 @@ class SandboxFleet:
         among ``images`` (``warm_per_task``: one replica per task), capped by
         ``max_warmpool_replicas``. Up to ``warm_parallelism`` images warm at
         once; the first error is raised after every image was tried.
+        ``wait=False`` backgrounds only each actor's ``suspend()`` on the
+        Substrate backend: the call still blocks until every ``create()``
+        returns.
         """
         if replicas is not None:
             sized = {img: replicas for img in images}
@@ -617,7 +620,12 @@ class SandboxFleet:
             raise errors[0]
 
     def warm_image(self, image: str, replicas: int | None = None, wait: bool = True) -> None:
-        """Warm one image's pool (agent-sandbox-rl's ``warm_image``)."""
+        """Warm one image's pool (agent-sandbox-rl's ``warm_image``).
+
+        ``wait=False`` backgrounds only each actor's ``suspend()`` on the
+        Substrate backend: the call still blocks until every ``create()``
+        returns.
+        """
         self.warm_images([image], replicas=replicas, wait=wait)
 
     def set_pool_replicas(self, image: str, replicas: int, wait: bool = True) -> None:
@@ -627,6 +635,9 @@ class SandboxFleet:
         touched, so a caller can keep ``held + warm == K`` per image as it
         acquires. A backend without ``resize_pool`` grows through
         ``warm_pool`` and drains through ``unwarm_pool`` when ``replicas`` is 0.
+        ``wait`` applies when the pool grows: ``wait=False`` backgrounds only
+        each actor's ``suspend()`` on the Substrate backend, and the call still
+        blocks until every ``create()`` returns.
         """
         replicas = max(0, int(replicas))
         self._set_warm_targets({image: replicas})

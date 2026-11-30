@@ -259,7 +259,9 @@ class AsyncSandboxFleet:
         """Warm pools for ``images``, sized as ``SandboxFleet.warm_images``.
 
         Up to ``warm_parallelism`` images warm at once; the first error is
-        raised after every image was tried.
+        raised after every image was tried. ``wait=False`` backgrounds only
+        each actor's ``suspend()`` on the Substrate backend: the call still
+        blocks until every ``create()`` returns.
         """
         if replicas is not None:
             sized = {img: replicas for img in images}
@@ -303,12 +305,19 @@ class AsyncSandboxFleet:
     async def warm_image(
         self, image: str, replicas: int | None = None, wait: bool = True
     ) -> None:
-        """Warm one image's pool (agent-sandbox-rl's ``warm_image``)."""
+        """Warm one image's pool (agent-sandbox-rl's ``warm_image``).
+
+        ``wait=False`` backgrounds only each actor's ``suspend()`` on the
+        Substrate backend: the call still blocks until every ``create()``
+        returns.
+        """
         await self.warm_images([image], replicas=replicas, wait=wait)
 
     async def set_pool_replicas(self, image: str, replicas: int, wait: bool = True) -> None:
         """Size one image's warm pool to exactly ``replicas``, up or down; see
-        ``SandboxFleet.set_pool_replicas``."""
+        ``SandboxFleet.set_pool_replicas``. ``wait=False`` backgrounds only
+        each actor's ``suspend()`` on the Substrate backend, and the call still
+        blocks until every ``create()`` returns."""
         replicas = max(0, int(replicas))
         self._fleet._set_warm_targets({image: replicas})
         template_id, rootfs_image = await self._ensure_template_for_image_async(image)
