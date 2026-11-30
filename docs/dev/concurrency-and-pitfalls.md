@@ -38,8 +38,9 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   sync, or a descendant outside the group that still holds the output pipes, so `cmd.Wait` does not
   return), `WriteInput` returns `ErrStdinClosed` and `Signal` returns `nil` (nothing is left to
   signal), as `GetProcess` still reports the process as running. `WriteInput` releases `stdinMu`
-  before it waits, because `reap` takes it before it closes `done`. `ResizeProcess` returns
-  `Internal` in that window instead (`#37`).
+  before it waits, because `reap` takes it before it closes `done`. `Tracker.Resize` waits the same
+  way when `ioctl` finds the PTY master closed (`os.ErrClosed`), and returns `nil` on the timeout
+  (`#37`).
 
 ## Server networking and Substrate boundaries
 

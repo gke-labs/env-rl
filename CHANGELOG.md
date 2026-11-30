@@ -966,6 +966,12 @@ user needs to know across them.
   `SignalProcess` also reaches a process that moved to another process
   group and left its old group empty, so a kill and the timeout now end
   it.
+- ate-env-guest: `ResizeProcess` on a process that has just exited returns
+  `FailedPrecondition` ("has exited") once its concurrency slot is free
+  (#37). Before, it returned `Internal` ("use of closed file") while the
+  guest was still recording the exit. It waits for that as
+  `SignalProcess` does, and succeeds if the exit is not recorded within a
+  second, since no terminal is left to resize.
 - swebench-loader: the step loop's park (`-mode steps` without `-strategy`
   and without the working-set flags) sends a suspend again when it fails
   with a transient error: gRPC `Unavailable`, `DeadlineExceeded`, `Unknown`,

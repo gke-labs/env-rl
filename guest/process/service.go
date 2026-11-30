@@ -280,7 +280,7 @@ func (s *Service) ResizeProcess(ctx context.Context, req *ateenvv1alpha.ResizePr
 	if err := checkWindowSize(req.GetRows(), req.GetCols()); err != nil {
 		return nil, err
 	}
-	if err := s.tracker.Resize(req.GetProcessId(), req.GetRows(), req.GetCols()); err != nil {
+	if err := s.tracker.Resize(ctx, req.GetProcessId(), req.GetRows(), req.GetCols()); err != nil {
 		return nil, rpcError(err, req.GetProcessId())
 	}
 	return &ateenvv1alpha.ResizeProcessResponse{}, nil

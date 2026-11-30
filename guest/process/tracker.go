@@ -189,8 +189,8 @@ func (p *ProcessState) Exited() bool {
 // has been flushed to the log spool.
 func (p *ProcessState) Done() <-chan struct{} { return p.done }
 
-// reapWaitTimeout bounds how long Signal and WriteInput wait for reap once a
-// system call error shows that the process is gone (#25).
+// reapWaitTimeout bounds how long Signal, WriteInput and Resize wait for reap
+// once a system call error shows that the process is gone (#25, #37).
 const reapWaitTimeout = time.Second
 
 // errReapWaitTimeout is returned by waitReaped when reap has not closed done
@@ -563,11 +563,10 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 	// once done closes, and a caller that chains a wait and a start at
 	// MaxConcurrentProcesses counts on the slot being free by then (#332).
 	// Nothing runs in the slot any more: Wait has reaped the process.
-	// SignalProcess and WriteProcessInput can see the exit before this
-	// line, from the error of a system call (ESRCH, EPIPE, a closed pipe or
-	// PTY), so they wait for reap (waitReaped) before they report ErrExited
-	// (#25).
-	// ResizeProcess returns an Internal error in that window instead (#37).
+	// SignalProcess, WriteProcessInput and ResizeProcess can see the exit
+	// before this line, from the error of a system call (ESRCH, EPIPE, a
+	// closed pipe or PTY), so they wait for reap (waitReaped) before they
+	// report ErrExited (#25, #37).
 	t.decrementActive()
 
 	state.mu.Lock()
@@ -779,8 +778,11 @@ func (t *Tracker) CloseInput(processID string) error {
 }
 
 // Resize updates the terminal window size of a running PTY process and
-// delivers SIGWINCH to its foreground process group.
-func (t *Tracker) Resize(processID string, rows, cols uint32) error {
+// delivers SIGWINCH to its foreground process group. When the PTY turns out to
+// be closed, Resize waits for reap, bounded by ctx and reapWaitTimeout: it
+// returns ErrExited once reap has released the slot, and nil if reap has not
+// recorded the exit by then.
+func (t *Tracker) Resize(ctx context.Context, processID string, rows, cols uint32) error {
 	state, err := t.Get(processID)
 	if err != nil {
 		return err
@@ -797,13 +799,29 @@ func (t *Tracker) Resize(processID string, rows, cols uint32) error {
 	if ptmx == nil {
 		return ErrNoTTY
 	}
-	if err := setWinsize(ptmx, rows, cols); err != nil {
-		if state.Exited() || errors.Is(err, os.ErrClosed) {
-			return ErrExited
-		}
+	err = setWinsize(ptmx, rows, cols)
+	if err == nil {
+		return nil
+	}
+	if state.Exited() {
+		return ErrExited
+	}
+	if !errors.Is(err, os.ErrClosed) {
 		return err
 	}
-	return nil
+	// reap closed the PTY master after the process exited, which is before
+	// it releases the slot (#37).
+	switch err := state.waitReaped(ctx); {
+	case err == nil:
+		return ErrExited
+	case errors.Is(err, errReapWaitTimeout):
+		// reap has not recorded the exit, so GetProcess still reports the
+		// process as running. No terminal is left to resize, and this is not
+		// an exit either (WF-14).
+		return nil
+	default:
+		return err
+	}
 }
 
 // prunerLoop periodically removes expired process states and log files.

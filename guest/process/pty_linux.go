@@ -97,7 +97,10 @@ func ioctl(f *os.File, req uintptr, arg unsafe.Pointer) error {
 	if err := rc.Control(func(fd uintptr) {
 		_, _, errno = syscall.Syscall(syscall.SYS_IOCTL, fd, req, uintptr(arg))
 	}); err != nil {
-		return err
+		// Control fails only when f is closed, with internal/poll's "use of
+		// closed file", which os maps to os.ErrClosed for Read and Write but
+		// not here (#37).
+		return os.ErrClosed
 	}
 	if errno != 0 {
 		return errno

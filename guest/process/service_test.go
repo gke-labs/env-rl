@@ -1000,6 +1000,64 @@ func TestSlotIsFreeWhenWriteInputReportsExit(t *testing.T) {
 	}
 }
 
+// TestSlotIsFreeWhenResizeReportsExit resizes the terminal of a process until
+// Resize reports ErrExited and then starts the next one: at
+// MaxConcurrentProcesses = 1 that start succeeds only if the exited process no
+// longer holds its slot. Any other error, such as "use of closed file" from
+// the PTY that reap closed, fails the test (WF-14, #37). 20 chains, as in
+// TestSlotIsFreeWhenSignalReportsExit.
+func TestSlotIsFreeWhenResizeReportsExit(t *testing.T) {
+	requirePTY(t)
+	cfg := DefaultConfig(t.TempDir())
+	cfg.MaxConcurrentProcesses = 1
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+
+	opts := StartOptions{Command: []string{"true"}, TTY: &TTYOptions{Rows: 24, Cols: 80}}
+	proc, err := tracker.Start(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for chain := 0; chain < 20; chain++ {
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			err := tracker.Resize(context.Background(), proc.ProcessID, 30, 100)
+			if errors.Is(err, ErrExited) {
+				break
+			}
+			if err != nil {
+				t.Fatalf("chain %d: Resize failed: %v", chain, err)
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("chain %d: Resize did not report the exit after 10 s", chain)
+			}
+		}
+		proc, err = tracker.Start(opts)
+		if err != nil {
+			t.Fatalf("chain %d: Resize reported the exit but the process still held its slot: %v", chain, err)
+		}
+	}
+}
+
+// TestSetWinsizeOnClosedPTYReturnsErrClosed checks that a resize of a PTY
+// master that reap already closed reports os.ErrClosed, which Resize maps to
+// ErrExited, and not "use of closed file" (#37).
+func TestSetWinsizeOnClosedPTYReturnsErrClosed(t *testing.T) {
+	requirePTY(t)
+	ptmx, slave, err := openPTY(24, 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = slave.Close()
+	_ = ptmx.Close()
+	if err := setWinsize(ptmx, 30, 100); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("setWinsize on a closed PTY: %v, want os.ErrClosed", err)
+	}
+}
+
 // TestWriteInputToProcessThatClosedStdinIsNotExited writes to a process that
 // closed its own stdin and keeps running: WriteInput gets EPIPE but must not
 // report ErrExited, because the process still holds its slot (WF-14, #25).
