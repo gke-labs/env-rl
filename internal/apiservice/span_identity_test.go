@@ -29,7 +29,9 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"k8s.io/client-go/kubernetes/fake"
 )
@@ -183,6 +185,17 @@ func TestServerSpansCarryEnvironmentIdentity(t *testing.T) {
 		return err
 	})
 	wantNames(t, "ListEnvironments", got, map[string]string{"ate.atespace": space})
+
+	te.srv.ListEnvironmentsAtespaces = []string{space}
+	got = st.call(envService+"ListEnvironments", func() error {
+		_, err := te.envClient.ListEnvironments(ctx, &ateenvv1alpha.ListEnvironmentsRequest{Atespace: "team-a"})
+		if status.Code(err) != codes.PermissionDenied {
+			t.Errorf("ListEnvironments(team-a): err = %v, want PermissionDenied", err)
+		}
+		return err
+	})
+	te.srv.ListEnvironmentsAtespaces = nil
+	wantNames(t, "ListEnvironments (refused atespace)", got, map[string]string{"ate.atespace": "team-a"})
 
 	got = st.call(envService+"GetServerInfo", func() error {
 		_, err := te.envClient.GetServerInfo(ctx, &ateenvv1alpha.GetServerInfoRequest{})

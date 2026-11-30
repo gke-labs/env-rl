@@ -44,8 +44,11 @@ import (
 // TestAtespacesFlag checks the parse that -port-proxy-atespaces and
 // -list-environments-atespaces share.
 func TestAtespacesFlag(t *testing.T) {
+	maxLabel := strings.Repeat("a", 63)
 	for in, want := range map[string][]string{
 		"ate-env":            {"ate-env"},
+		"a":                  {"a"},
+		maxLabel:             {maxLabel},
 		" ate-env , team-a ": {"ate-env", "team-a"},
 		"*":                  nil,
 		" * ":                nil,
@@ -54,9 +57,9 @@ func TestAtespacesFlag(t *testing.T) {
 			t.Errorf("atespacesFlag(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
-	// An empty value must not mean "any atespace", and "*" cannot be combined with names.
-	// The error names the flag.
-	for _, in := range []string{"", " ", ",", " , ", "ate-env,*", "*,ate-env"} {
+	// An empty value must not mean "any atespace", "*" cannot be combined
+	// with names, and each name must be a DNS label. The error names the flag.
+	for _, in := range []string{"", " ", ",", " , ", "ate-env,*", "*,ate-env", "Team_A", "team_a", "-team", "team-", "ate-env,Team_A", strings.Repeat("a", 64)} {
 		got, err := atespacesFlag("list-environments-atespaces", in)
 		if err == nil || !strings.Contains(err.Error(), "-list-environments-atespaces") {
 			t.Errorf("atespacesFlag(%q) = %q, %v; want an error that names the flag", in, got, err)

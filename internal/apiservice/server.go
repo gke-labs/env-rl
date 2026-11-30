@@ -561,6 +561,7 @@ func (s *Server) ListEnvironments(ctx context.Context, req *ateenvv1alpha.ListEn
 	if atespace == "" {
 		atespace = DefaultAtespace
 	}
+	setSpanAtespaceAttribute(ctx, atespace)
 	if len(s.ListEnvironmentsAtespaces) > 0 && !slices.Contains(s.ListEnvironmentsAtespaces, atespace) {
 		return nil, status.Errorf(codes.PermissionDenied, "ListEnvironments does not read atespace %q; -list-environments-atespaces names the atespaces it reads", atespace)
 	}
@@ -581,7 +582,6 @@ func (s *Server) ListEnvironments(ctx context.Context, req *ateenvv1alpha.ListEn
 		keep[st] = true
 	}
 
-	setSpanAtespaceAttribute(ctx, atespace)
 	actors, next, err := s.client.ListPage(ctx, atespace, size, req.GetPageToken())
 	if err != nil {
 		return nil, toGRPCError(err)

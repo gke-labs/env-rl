@@ -277,7 +277,7 @@ func New(opts Options) (*Proxy, error) {
 	if len(opts.Atespaces) > 0 {
 		p.atespaces = map[string]bool{}
 		for _, a := range opts.Atespaces {
-			if !label.MatchString(a) {
+			if !IsDNSLabel(a) {
 				return nil, fmt.Errorf("atespace %q is not valid", a)
 			}
 			p.atespaces[a] = true
@@ -383,6 +383,12 @@ type targetKey struct{}
 // label is a DNS-1123 label, the shape of environment ids and atespaces. The
 // values go into a CONNECT request line and header, so nothing else may pass.
 var label = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`)
+
+// IsDNSLabel reports whether s is a DNS-1123 label, the shape of environment
+// ids and atespaces.
+func IsDNSLabel(s string) bool {
+	return label.MatchString(s)
+}
 
 // canonicalPort is a TCP port in decimal: no sign, no leading zero.
 var canonicalPort = regexp.MustCompile(`^[1-9][0-9]{0,4}$`)

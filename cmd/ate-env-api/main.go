@@ -78,7 +78,7 @@ const listEnvironmentsAtespacesDefault = ate.DefaultAtespace
 
 // atespacesFlag parses the value of the flag name, a list of atespaces
 // (-port-proxy-atespaces, -list-environments-atespaces); "*" allows any
-// atespace and empty is an error.
+// atespace, and empty or a non-DNS-label entry is an error.
 func atespacesFlag(name, v string) ([]string, error) {
 	if strings.TrimSpace(v) == "*" {
 		return nil, nil
@@ -89,6 +89,11 @@ func atespacesFlag(name, v string) ([]string, error) {
 	}
 	if slices.Contains(out, "*") {
 		return nil, fmt.Errorf("-%s cannot combine * with other names", name)
+	}
+	for _, a := range out {
+		if !portproxy.IsDNSLabel(a) {
+			return nil, fmt.Errorf("-%s: atespace %q is not a valid DNS label (lowercase alphanumerics and '-', at most 63)", name, a)
+		}
 	}
 	return out, nil
 }
