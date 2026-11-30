@@ -971,8 +971,9 @@ user needs to know across them.
   UUID as the copy's `source_tag`, and every fork failed with
   `FailedPrecondition` ("Tag not found"). Now the source is suspended
   locally, its snapshot tagged `fork-<16 hex>`, and the copy created from
-  that tag, as `ForkEnvironment` does. The tag of each fork stays; a failed
-  create deletes it.
+  that tag under the source's template and worker selector, as
+  `ForkEnvironment` does. The tag of each fork stays. A failed fork deletes
+  its tag, and also the copy when a create cut off had stored it.
 - ate-env-guest: `SignalProcess` and `WriteProcessInput` report that a
   process has exited only after its concurrency slot is free (#25).
   Before, they could return `FailedPrecondition` ("has exited") from the
