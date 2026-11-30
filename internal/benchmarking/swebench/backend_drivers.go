@@ -36,6 +36,7 @@ import (
 	"github.com/agent-substrate/env/internal/benchmarking/schema"
 	"github.com/agent-substrate/env/internal/routertls"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/google/uuid"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -374,55 +375,72 @@ func (b *DirectSubstrateBackend) Create(ctx context.Context, id, image string) (
 	return &directSubstrateSandbox{b: b, id: id}, nil
 }
 
-func latestActorSnapshotID(actor *ateapipb.Actor) string {
-	snaps := actor.GetStatus().GetSnapshots()
-	if len(snaps) == 0 {
-		return ""
-	}
-	latest := snaps[0]
-	for _, s := range snaps[1:] {
-		if s.GetGeneration() >= latest.GetGeneration() {
-			latest = s
-		}
-	}
-	return latest.GetUuid()
-}
+// forkTagCleanupTimeout bounds the reads and deletes that undo a failed
+// Fork. They run on a context of their own, because the caller's can be what
+// ended the fork.
+const forkTagCleanupTimeout = 30 * time.Second
 
-// Fork creates a new actor seeded from the latest snapshot of fromID.
+// Fork creates newID from a snapshot of fromID, as ate-env-api's
+// ForkEnvironment does: it suspends fromID locally (a no-op on a suspended
+// actor), tags its snapshot, and creates newID from the tag under fromID's
+// template. The tag of a fork that succeeds stays: Substrate's DeleteTag
+// makes a copy that has not suspended since unrecoverable. When the create
+// fails, the tag is deleted unless an actor newID seeded from it exists, and
+// a cleanup that fails is joined to the returned error.
 func (b *DirectSubstrateBackend) Fork(ctx context.Context, fromID, newID string) (Sandbox, error) {
-	if b.control == nil {
-		return nil, fmt.Errorf("fork %s -> %s: direct control client is not configured", fromID, newID)
-	}
 	src, err := b.client.Get(ctx, b.atespace, fromID)
 	if err != nil {
 		return nil, fmt.Errorf("fork %s -> %s: %w", fromID, newID, err)
 	}
-	snapID := latestActorSnapshotID(src)
-	if snapID == "" {
-		if err := b.SuspendWithMode(ctx, fromID, true); err != nil {
-			return nil, fmt.Errorf("fork %s -> %s: %w", fromID, newID, err)
-		}
-		src, err = b.client.Get(ctx, b.atespace, fromID)
-		if err != nil {
-			return nil, fmt.Errorf("fork %s -> %s: %w", fromID, newID, err)
-		}
-		snapID = latestActorSnapshotID(src)
+	if err := b.client.SuspendLocal(ctx, b.atespace, fromID); err != nil {
+		return nil, fmt.Errorf("fork %s -> %s: %w", fromID, newID, err)
+	}
+	tagName := "fork-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+	if _, err := b.client.CreateTag(ctx, b.atespace, fromID, tagName); err != nil {
+		// The tag can have landed with its reply lost; no actor uses it.
+		return nil, fmt.Errorf("fork %s -> %s: %w", fromID, newID, errors.Join(err, b.deleteForkTag(ctx, tagName)))
 	}
 	tmplName := src.GetActorTemplate().GetName()
 	if tmplName == "" {
 		tmplName = b.baseTemplate
 	}
-	actor := &ateapipb.Actor{
-		Metadata:      &ateapipb.ResourceMetadata{Atespace: b.atespace, Name: newID},
-		ActorTemplate: &ateapipb.ObjectRef{Atespace: b.atespace, Name: tmplName},
-	}
-	if snapID != "" {
-		actor.SourceTag = &ateapipb.ObjectRef{Atespace: b.atespace, Name: snapID}
-	}
-	if _, err := b.control.CreateActor(ctx, &ateapipb.CreateActorRequest{Actor: actor}); err != nil {
-		return nil, fmt.Errorf("fork %s -> %s: %w", fromID, newID, err)
+	if _, err := b.client.CreateActor(ctx, ate.CreateOptions{
+		ID:        newID,
+		Atespace:  b.atespace,
+		Template:  tmplName,
+		SourceTag: tagName,
+	}); err != nil {
+		return nil, fmt.Errorf("fork %s -> %s: %w", fromID, newID, errors.Join(err, b.undoForkTag(ctx, newID, tagName)))
 	}
 	return &directSubstrateSandbox{b: b, id: newID}, nil
+}
+
+// undoForkTag deletes the tag of a Fork whose create failed, unless the
+// create landed with its reply lost: an actor newID seeded from the tag
+// keeps it. A failed read of newID keeps it too and is returned.
+func (b *DirectSubstrateBackend) undoForkTag(ctx context.Context, newID, tagName string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkTagCleanupTimeout)
+	defer cancel()
+	got, err := b.client.Get(ctx, b.atespace, newID)
+	switch {
+	case errors.Is(err, ate.ErrNotFound):
+	case err != nil:
+		return fmt.Errorf("keeping tag %s: %w", tagName, err)
+	case got.GetSourceTag().GetName() == tagName:
+		return nil
+	}
+	return b.deleteForkTag(ctx, tagName)
+}
+
+// deleteForkTag deletes tagName on a context of its own, bounded by
+// forkTagCleanupTimeout. A missing tag is not an error.
+func (b *DirectSubstrateBackend) deleteForkTag(ctx context.Context, tagName string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkTagCleanupTimeout)
+	defer cancel()
+	if err := b.client.DeleteTag(ctx, b.atespace, tagName); err != nil && !errors.Is(err, ate.ErrNotFound) {
+		return err
+	}
+	return nil
 }
 
 // SuspendWithMode suspends actor id using asynchronous or synchronous

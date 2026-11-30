@@ -966,6 +966,13 @@ user needs to know across them.
   `command-default`, and a mix of `command` rows and another kind fails
   before the run, naming one instance of each. Before, the first row alone
   picked the trajectory, and a mixed selection failed with a template error.
+- `swebench-loader run -park fork` with `-access direct` on Substrate
+  creates each copy from a Tag (#72). Before, it named the source's snapshot
+  UUID as the copy's `source_tag`, and every fork failed with
+  `FailedPrecondition` ("Tag not found"). Now the source is suspended
+  locally, its snapshot tagged `fork-<16 hex>`, and the copy created from
+  that tag, as `ForkEnvironment` does. The tag of each fork stays; a failed
+  create deletes it.
 - ate-env-guest: `SignalProcess` and `WriteProcessInput` report that a
   process has exited only after its concurrency slot is free (#25).
   Before, they could return `FailedPrecondition` ("has exited") from the

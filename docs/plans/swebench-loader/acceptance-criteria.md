@@ -2,8 +2,8 @@
 
 Status: describes `main` at `1fce588c`. `SL-1` to `SL-4` are met (#401). `SL-5` to `SL-7` are met
 (#52). `SL-8` to `SL-10` are met (#54). `SL-11` to `SL-12` are met (#53). `SL-13` to `SL-15` are met
-(#66). `SL-16` is met (#81). Each criterion names the tests that check it on every pull request (the
-Go job's `go test -race ./...`).
+(#66). `SL-16` is met (#81). `SL-17` is met (#82). Each criterion names the tests that check it on
+every pull request (the Go job's `go test -race ./...`).
 
 Status values: **open** (planned, no pull request), **PR** (an open pull request meets it), **met**
 (on `main`, with the tests named).
@@ -13,7 +13,7 @@ Status values: **open** (planned, no pull request), **PR** (an open pull request
 `swebench-loader run`
 ([internal/benchmarking/swebench/run.go](../../../internal/benchmarking/swebench/run.go)) drives
 simulated evaluation and reinforcement-learning step workloads against `ate-env-api` or Substrate.
-This file covers six behaviors:
+This file covers seven behaviors:
 
 1. Retrying a failed suspend during the step loop's park (`SL-1` to `SL-4`).
 2. Capping concurrent cold starts in the step loop with `-create-width` (`SL-5` to `SL-7`).
@@ -26,6 +26,8 @@ This file covers six behaviors:
    `SL-15`).
 6. Choosing the built-in trajectory from the dataset kind when `-trajectory` keeps its default
    (`SL-16`).
+7. Forking an environment on Substrate with `-access direct` (`DirectSubstrateBackend.Fork`,
+   `SL-17`).
 
 `SL-1` to `SL-10` and `SL-13` to `SL-15` apply to the step loop: `-mode steps` without `-strategy`
 and without the working-set flags (`-schedule`, `-tasks-per-step`, `-group-size`, `-step-pause`,
@@ -56,3 +58,4 @@ of a task (`isTransient`).
 | SL-14 | `Config.validate` and `swebench-loader run` refuse `-wake-width` below `0`, above `-width`, outside `-mode steps`, with a non-suspend park (`none`, `delete`, `fork`), with `-images-per-step`, with `-strategy`, or with a working-set flag (`-schedule`, `-tasks-per-step`, `-group-size`, `-step-pause`, `-prefetch`).                                                                                                                                                                                                                                                                                                                        | met (#66)  | `TestSL14ValidateWakeWidth`, `TestRunCmdWakeWidthFlags`                                         |
 | SL-15 | When `-wake-width` is above `0`, the `run` event records `wake_width` in `Labels`, and `LoaderLabelKeys` includes `wake_width` so `swebench-loader report -arm` keeps runs with different wake widths apart and `Config.validate` refuses `-label wake_width=...`. Leaving `-wake-width` at `0` omits `wake_width`.                                                                                                                                                                                                                                                                                                                              | met (#66)  | `TestSL13WakeWidthCapsWakesBeforeThink`, `TestSL15WakeWidthLabel`                               |
 | SL-16 | When `-trajectory` keeps its default (`swebench-gold`), `swebench-loader render-plan` and `run` check the kind of every selected instance: a selection of only `command` rows runs `command-default`, and a selection that mixes `command` rows with another kind fails before the run with an error naming both kinds and one instance of each. An explicit `-trajectory` is used as given.                                                                                                                                                                                                                                                     | met (#81)  | `TestSL16DefaultTrajectoryForChecksEveryKind`, `TestSL16MixedKindsRefusedWithDefaultTrajectory` |
+| SL-17 | `DirectSubstrateBackend.Fork` (`-access direct`, `-park fork`) suspends the source locally, tags its snapshot with `CreateTag`, and creates the copy under the source's template with that tag as `source_tag`. The tag of a fork that succeeds stays. When the create fails, the tag is deleted unless an actor of the copy's id seeded from it exists.                                                                                                                                                                                                                                                                                         | met (#82)  | `TestSL17DirectForkSeedsFromTag`                                                                |

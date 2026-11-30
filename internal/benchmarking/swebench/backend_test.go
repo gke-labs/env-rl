@@ -1052,6 +1052,73 @@ func TestDirectSubstrateBackend(t *testing.T) {
 	}
 }
 
+// TestSL17DirectForkSeedsFromTag checks SL-17: DirectSubstrateBackend.Fork
+// suspends the source, tags its snapshot and creates the copy from that tag,
+// which stays. A create that fails deletes the tag again.
+func TestSL17DirectForkSeedsFromTag(t *testing.T) {
+	control := fakecontrol.New()
+	control.RequireSourceTag = true
+	controlAddr, stopControl, err := control.Serve()
+	if err != nil {
+		t.Fatalf("control.Serve: %v", err)
+	}
+	t.Cleanup(stopControl)
+	router := fakerouter.New()
+	routerAddr, stopRouter := router.Serve()
+	t.Cleanup(stopRouter)
+	control.AddTemplate(&ateapipb.ActorTemplate{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: "ate-env", Name: "default-template"},
+		Containers: []*ateapipb.Container{{
+			Name:  "guest",
+			Image: "example.com/ate-env-guest@" + goodDigest,
+		}},
+	})
+
+	ctx := context.Background()
+	b, err := NewDirectSubstrateBackend(DirectSubstrateOptions{
+		ATEOptions:   ate.Options{ControlAddr: controlAddr, RouterAddr: routerAddr, SkipVerify: true},
+		Atespace:     "ate-env",
+		BaseTemplate: "default-template",
+	})
+	if err != nil {
+		t.Fatalf("NewDirectSubstrateBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	if _, err := b.Create(ctx, "src", "reg/img@"+goodDigest); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	if _, err := b.Fork(ctx, "src", "src-fork"); err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	tags := control.TagNames()
+	if len(tags) != 1 {
+		t.Fatalf("tags after Fork = %v, want one", tags)
+	}
+	copyActor, err := b.client.Get(ctx, "ate-env", "src-fork")
+	if err != nil {
+		t.Fatalf("Get(src-fork): %v", err)
+	}
+	if got := copyActor.GetSourceTag().GetName(); got != tags[0] {
+		t.Errorf("copy source_tag = %q, want %q", got, tags[0])
+	}
+	srcActor, err := b.client.Get(ctx, "ate-env", "src")
+	if err != nil {
+		t.Fatalf("Get(src): %v", err)
+	}
+	if st := srcActor.GetStatus().GetState(); st != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
+		t.Errorf("source state = %v, want SUSPENDED", st)
+	}
+
+	// The copy's id is taken, so the create fails and the new tag goes.
+	if _, err := b.Fork(ctx, "src", "src-fork"); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("second Fork = %v, want AlreadyExists", err)
+	}
+	if got := control.TagNames(); !slices.Equal(got, tags) {
+		t.Errorf("tags after failed Fork = %v, want %v", got, tags)
+	}
+}
+
 func TestAgentSandboxBackend(t *testing.T) {
 	type recordedReq struct {
 		Method string
