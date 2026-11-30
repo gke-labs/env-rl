@@ -952,6 +952,11 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- swebench-loader: with the default `-trajectory`, `render-plan` and `run`
+  check the kind of every selected instance (#10). Only `command` rows run
+  `command-default`, and a mix of `command` rows and another kind fails
+  before the run, naming one instance of each. Before, the first row alone
+  picked the trajectory, and a mixed selection failed with a template error.
 - ate-env-guest: `SignalProcess` and `WriteProcessInput` report that a
   process has exited only after its concurrency slot is free (#25).
   Before, they could return `FailedPrecondition` ("has exited") from the

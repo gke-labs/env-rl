@@ -26,6 +26,38 @@ const CommandKind = "command"
 // CommandTrajectoryName is the built-in default trajectory name for CommandKind tasks.
 const CommandTrajectoryName = "command-default"
 
+// DefaultTrajectoryFor returns the trajectory spec to run for instances. A
+// spec other than DefaultTrajectory is returned unchanged. With
+// DefaultTrajectory, a selection of only CommandKind instances runs
+// CommandTrajectoryName, and a selection that mixes CommandKind with other
+// kinds is an error because no single built-in trajectory fits both.
+//
+// SL-16 (docs/plans/swebench-loader/acceptance-criteria.md).
+func DefaultTrajectoryFor(spec string, instances []Instance) (string, error) {
+	if spec != DefaultTrajectory || len(instances) == 0 {
+		return spec, nil
+	}
+	var command, other *Instance
+	for i := range instances {
+		if instances[i].Kind == CommandKind {
+			command = &instances[i]
+		} else {
+			other = &instances[i]
+		}
+		if command != nil && other != nil {
+			kind := other.Kind
+			if kind == "" {
+				kind = DefaultKind
+			}
+			return "", fmt.Errorf("selected instances mix kind %q (%s) and kind %q (%s); select one kind or pass -trajectory", CommandKind, command.InstanceID, kind, other.InstanceID)
+		}
+	}
+	if command != nil {
+		return CommandTrajectoryName, nil
+	}
+	return spec, nil
+}
+
 const defaultCommandTrajectoryYAML = `name: command-default
 setup:
   - name: setup

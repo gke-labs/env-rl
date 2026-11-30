@@ -282,6 +282,32 @@ func TestEndToEndSWEBenchAndCommandDatasets(t *testing.T) {
 	}
 }
 
+// SL-16 (docs/plans/swebench-loader/acceptance-criteria.md): render-plan and
+// run refuse a selection that mixes command and SWE-bench rows under the
+// default -trajectory, even when the first row is a SWE-bench row.
+func TestSL16MixedKindsRefusedWithDefaultTrajectory(t *testing.T) {
+	const digest = "sha256:" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, "mixed.jsonl")
+	if err := os.WriteFile(manifest, []byte(strings.Join([]string{
+		`{"instance_id":"astropy__astropy-1","repo":"astropy/astropy","image":"reg/swe@` + digest + `","patch":"diff","eval_script":"#!/bin/sh\nexit 0","log_parser":"parse_log_pytest"}`,
+		`{"kind":"command","instance_id":"cmd-alpha","image":"reg/cmd@` + digest + `","command":"echo alpha-ok","expected_stdout":"alpha-ok"}`,
+	}, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, run := range map[string]func() error{
+		"render-plan": func() error {
+			return renderPlanCmd([]string{"-dataset", manifest, "-out", filepath.Join(dir, "plan.json")})
+		},
+		"run": func() error { return runCmd([]string{"-dataset", manifest, "-dry-run"}) },
+	} {
+		err := run()
+		if err == nil || !strings.Contains(err.Error(), "cmd-alpha") || !strings.Contains(err.Error(), "astropy__astropy-1") {
+			t.Errorf("%s: err = %v, want a mixed-kind refusal naming both instances", name, err)
+		}
+	}
+}
+
 func TestLabelFlags(t *testing.T) {
 	l := labelFlags{}
 	for _, v := range []string{"cluster=east", "note=a=b", "empty="} {

@@ -333,3 +333,43 @@ func TestParseDatasetImageBytesCompressed(t *testing.T) {
 		t.Fatalf("a negative size was accepted: %v", err)
 	}
 }
+
+// SL-16 (docs/plans/swebench-loader/acceptance-criteria.md): with the default
+// -trajectory, every selected instance's kind picks the built-in trajectory,
+// and a mix of command and other kinds is refused wherever it sits.
+func TestSL16DefaultTrajectoryForChecksEveryKind(t *testing.T) {
+	swe := Instance{InstanceID: "swe-1"}
+	cmd := Instance{InstanceID: "cmd-1", Kind: CommandKind}
+	for _, tc := range []struct {
+		name      string
+		spec      string
+		instances []Instance
+		want      string
+		wantErr   []string
+	}{
+		{name: "empty", spec: DefaultTrajectory, want: DefaultTrajectory},
+		{name: "swebench", spec: DefaultTrajectory, instances: []Instance{swe, {InstanceID: "swe-2", Kind: DefaultKind}}, want: DefaultTrajectory},
+		{name: "command", spec: DefaultTrajectory, instances: []Instance{cmd, cmd}, want: CommandTrajectoryName},
+		{name: "command first", spec: DefaultTrajectory, instances: []Instance{cmd, swe}, wantErr: []string{`"command" (cmd-1)`, `"swebench" (swe-1)`}},
+		{name: "command last", spec: DefaultTrajectory, instances: []Instance{swe, swe, cmd}, wantErr: []string{`"command" (cmd-1)`, `"swebench" (swe-1)`}},
+		{name: "explicit spec on a mix", spec: "workload-rl", instances: []Instance{cmd, swe}, want: "workload-rl"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := DefaultTrajectoryFor(tc.spec, tc.instances)
+			if len(tc.wantErr) > 0 {
+				if err == nil {
+					t.Fatalf("DefaultTrajectoryFor = %q, want an error", got)
+				}
+				for _, s := range tc.wantErr {
+					if !strings.Contains(err.Error(), s) {
+						t.Errorf("error %q does not name %s", err, s)
+					}
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("DefaultTrajectoryFor = %q, %v; want %q", got, err, tc.want)
+			}
+		})
+	}
+}

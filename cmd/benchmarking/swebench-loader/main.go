@@ -339,9 +339,9 @@ func renderPlanCmd(args []string) error {
 	if *images > 0 && len(selected) < *images && len(ids) == 0 {
 		fmt.Fprintf(os.Stderr, "note: %d instances requested, %d available after the exclude list\n", *images, len(selected))
 	}
-	trajSpec := *trajectory
-	if trajSpec == swebench.DefaultTrajectory && len(selected) > 0 && selected[0].Kind == swebench.CommandKind {
-		trajSpec = swebench.CommandTrajectoryName
+	trajSpec, err := swebench.DefaultTrajectoryFor(*trajectory, selected)
+	if err != nil {
+		return err
 	}
 	var trajs []*swebench.Trajectory
 	for _, source := range strings.Split(trajSpec, ",") {
@@ -1180,9 +1180,9 @@ func runCmd(args []string) (retErr error) {
 	if *images > 0 && len(selected) < *images && len(ids) == 0 {
 		fmt.Fprintf(os.Stderr, "note: %d instances requested, %d available after the exclude list\n", *images, len(selected))
 	}
-	trajSpec := *trajectory
-	if trajSpec == swebench.DefaultTrajectory && len(selected) > 0 && selected[0].Kind == swebench.CommandKind {
-		trajSpec = swebench.CommandTrajectoryName
+	trajSpec, err := swebench.DefaultTrajectoryFor(*trajectory, selected)
+	if err != nil {
+		return err
 	}
 	var trajs []*swebench.Trajectory
 	for _, source := range strings.Split(trajSpec, ",") {
