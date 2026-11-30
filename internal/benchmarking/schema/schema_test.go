@@ -997,16 +997,30 @@ sys.exit(f"keywords without a stdlib rule: {bad}" if bad else 0)`
 			}
 			return path
 		}
-		unknown := write("unknown.schema.json", `{"type":"object","properties":{"a":{"type":"string","pattern":"^x"}}}`)
+		unknown := write("unknown.schema.json", `{"type":"object","properties":{"a":{"type":"string","maxLength":5}}}`)
 		out, err := stdlibValidatorCmd(py, "--schema", unknown, write("a.json", `{"a":"y"}`)).CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "#/properties/a/pattern") {
-			t.Errorf("schema with pattern: err = %v, want a failure that names #/properties/a/pattern:\n%s", err, out)
+		if err == nil || !strings.Contains(string(out), "#/properties/a/maxLength") {
+			t.Errorf("schema with maxLength: err = %v, want a failure that names #/properties/a/maxLength:\n%s", err, out)
 		}
 		// The walk follows anyOf branches as it follows allOf.
-		inAnyOf := write("anyof.schema.json", `{"anyOf":[{"type":"string","pattern":"^x"},{"type":"integer"}]}`)
+		inAnyOf := write("anyof.schema.json", `{"anyOf":[{"type":"string","maxLength":5},{"type":"integer"}]}`)
 		out, err = stdlibValidatorCmd(py, "--schema", inAnyOf, write("b.json", `1`)).CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "#/anyOf/0/pattern") {
-			t.Errorf("schema with pattern under anyOf: err = %v, want a failure that names #/anyOf/0/pattern:\n%s", err, out)
+		if err == nil || !strings.Contains(string(out), "#/anyOf/0/maxLength") {
+			t.Errorf("schema with maxLength under anyOf: err = %v, want a failure that names #/anyOf/0/maxLength:\n%s", err, out)
+		}
+
+		// pattern: scenario JobSpec.timeout and TraceCollection.remote_dir.
+		badTimeout := scenarioWithJob(t, `{"name":"j1","kind":"real","real_mode":"trace","timeout":"not-a-dur"}`)
+		if out, err := stdlibValidatorCmd(py, "--schema", "scenario", badTimeout).CombinedOutput(); err == nil || !strings.Contains(string(out), "pattern") {
+			t.Errorf("scenario with invalid timeout: err = %v, want a pattern failure:\n%s", err, out)
+		}
+		badRemoteDir := scenarioWithJob(t, `{"name":"j1","kind":"real","real_mode":"trace","timeout":"2h30m","trace_collection":{"remote_dir":"relative/path"}}`)
+		if out, err := stdlibValidatorCmd(py, "--schema", "scenario", badRemoteDir).CombinedOutput(); err == nil || !strings.Contains(string(out), "pattern") {
+			t.Errorf("scenario with relative remote_dir: err = %v, want a pattern failure:\n%s", err, out)
+		}
+		goodJob := scenarioWithJob(t, `{"name":"j1","kind":"real","real_mode":"trace","timeout":"2h30m","trace_collection":{"remote_dir":"/tmp/ate-traces"}}`)
+		if out, err := stdlibValidatorCmd(py, "--schema", "scenario", goodJob).CombinedOutput(); err != nil {
+			t.Errorf("scenario with valid timeout and remote_dir: %v\n%s", err, out)
 		}
 
 		// minProperties: stats_row.measurements and image_placement selector.

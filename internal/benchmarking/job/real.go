@@ -144,6 +144,9 @@ func (r *RealJobDriver) Run(ctx context.Context, rec *swebench.Recorder) error {
 			return fmt.Errorf("execute trainer_command for %s: %w (output: %s)", r.Spec.Name, err, string(logOutput))
 		}
 	case r.Spec.TrainerManifest != "":
+		if err := r.validateManifestSpec(); err != nil {
+			return err
+		}
 		if r.trainerContainer() != "" {
 			// Sidecar mode: the keepalive container holds the pod, and so
 			// the Job, open for ever. Delete it on every way out of this run
@@ -222,7 +225,7 @@ func (r *RealJobDriver) runManifestJob(ctx context.Context, execRunner CommandEx
 	if _, err := execRunner.Run(ctx, "kubectl", env, "-n", ns, "apply", "-f", manifest); err != nil {
 		return nil, fmt.Errorf("kubectl apply %s: %w", manifest, err)
 	}
-	return r.awaitJobAndLogs(ctx, execRunner, env, ns, r.Spec.EffectiveHeadJob())
+	return r.awaitJobAndLogs(ctx, execRunner, env, ns, r.effectiveHeadJob())
 }
 
 // awaitJobAndLogs waits for the job to finish and returns its trainer logs.
@@ -309,6 +312,28 @@ func (r *RealJobDriver) trainerContainer() string {
 	return strings.TrimSpace(r.Spec.TraceCollection.TrainerContainer)
 }
 
+// effectiveHeadJob returns HeadJob when set, else VeRLHeadJobName for VeRL
+// manifests, else the job's Name.
+func (r *RealJobDriver) effectiveHeadJob() string {
+	if h := strings.TrimSpace(r.Spec.HeadJob); h != "" {
+		return h
+	}
+	if IsVeRLManifest(r.Spec.TrainerManifest) {
+		return VeRLHeadJobName
+	}
+	return r.Spec.Name
+}
+
+func (r *RealJobDriver) validateManifestSpec() error {
+	if IsVeRLManifest(r.Spec.TrainerManifest) && r.trainerContainer() != "" && r.traceSelector() == "job-name="+r.effectiveHeadJob() {
+		// The example's pods carry no job-name label, so the default
+		// selector would match nothing and the container wait would run to
+		// its timeout. Refuse before anything is applied or deleted.
+		return fmt.Errorf("job %s: trace_collection.trainer_container on a verl manifest needs pod_selector or trace_collection.pod_selector (its pods carry no job-name label)", r.Spec.Name)
+	}
+	return nil
+}
+
 // traceSelector is the label selector of the pods traces are harvested
 // from, and in sidecar mode waited on: trace_collection.pod_selector, else
 // the job's pod_selector, else `job-name=<head_job>`.
@@ -318,7 +343,10 @@ func (r *RealJobDriver) traceSelector() string {
 			return s
 		}
 	}
-	return r.Spec.EffectivePodSelector()
+	if s := strings.TrimSpace(r.Spec.PodSelector); s != "" {
+		return s
+	}
+	return "job-name=" + r.effectiveHeadJob()
 }
 
 // deleteHeadJob removes the head Job once a keepalive sidecar has served its
@@ -329,7 +357,7 @@ func (r *RealJobDriver) traceSelector() string {
 func (r *RealJobDriver) deleteHeadJob(ctx context.Context, execRunner CommandExecutor, env map[string]string, ns string) {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
-	name := r.Spec.EffectiveHeadJob()
+	name := r.effectiveHeadJob()
 	if out, err := execRunner.Run(dctx, "kubectl", env, "-n", ns, "delete", "job", name, "--ignore-not-found", "--wait=false"); err != nil && r.Warnf != nil {
 		r.Warnf("job %s: delete head job/%s in %s failed (the keepalive sidecar holds it open; delete it by hand): %v %s",
 			r.Spec.Name, name, ns, err, strings.TrimSpace(string(out)))

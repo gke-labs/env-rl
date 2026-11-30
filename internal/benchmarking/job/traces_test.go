@@ -436,6 +436,35 @@ func TestVeRLSidecarModeRefusesTheDefaultSelector(t *testing.T) {
 	if strings.Contains(strings.Join(fake.calls, "\n"), "apply") {
 		t.Fatal("nothing must be applied before the refusal")
 	}
+	if strings.Contains(strings.Join(fake.calls, "\n"), "delete job") {
+		t.Fatal("nothing must be deleted before the refusal")
+	}
+}
+
+func TestVeRLSidecarModeDeletesDefaultHeadJob(t *testing.T) {
+	fake := &clusterFakeExecutor{
+		logs:      "step:1 - timing_s/step:1.0\n",
+		pods:      []string{"verl-head-0"},
+		podTraces: map[string]map[string]string{"verl-head-0": {"trace.jsonl": traceLineA}},
+	}
+	drv, rec := sidecarDriver(t, fake, schema.JobSpec{
+		Name:        "trainer-a",
+		PodSelector: "ray.io/cluster=verl",
+		TraceCollection: &schema.TraceCollection{
+			Container: "keepalive", TrainerContainer: "workload", RemoteDir: "/tmp/ate-traces",
+		},
+	})
+	drv.Spec.TrainerManifest = "examples/Qwen3-1.7B-verl/job-fully-async.yaml"
+	if err := drv.Run(context.Background(), rec); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	joined := strings.Join(fake.calls, "\n")
+	if !strings.Contains(joined, "delete job "+VeRLHeadJobName+" --ignore-not-found --wait=false") {
+		t.Fatalf("expected delete of default VeRL head job %s, got:\n%s", VeRLHeadJobName, joined)
+	}
+	if strings.Contains(joined, "delete job trainer-a") {
+		t.Fatalf("must not delete job.name instead of %s:\n%s", VeRLHeadJobName, joined)
+	}
 }
 
 func TestRealJobDriverCollectsTracesFromEveryPod(t *testing.T) {
@@ -555,7 +584,81 @@ func TestCollectPodTracesReportsTarFailureInsteadOfSkipping(t *testing.T) {
 		t.Fatalf("a tar failure must fail the harvest naming the pod, got: %v", err)
 	}
 	joined := strings.Join(fake.calls, "\n")
-	if !strings.Contains(joined, `[ -d "/tmp/ate-traces" ] || exit 42; exec tar -chf -`) {
-		t.Fatalf("the missing-dir check and tar must be separate commands:\n%s", joined)
+	if !strings.Contains(joined, `sh -c if [ ! -d "$1" ]; then exit 42; fi && exec tar -chf - -C "$1" . sh /tmp/ate-traces`) {
+		t.Fatalf("the missing-dir check and tar must pass remoteDir positionally:\n%s", joined)
+	}
+}
+
+func TestCollectPodTracesPassesRemoteDirOutOfBand(t *testing.T) {
+	dir := t.TempDir()
+	rec, err := swebench.NewFileRecorder(filepath.Join(dir, "events.jsonl"), "run-oob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rec.Close()
+	remote := "/tmp/ate-$(id)-`uname`-$HOME"
+	fake := &clusterFakeExecutor{
+		logs:      "step:1 - timing_s/step:1.0\n",
+		pods:      []string{"worker-a"},
+		podTraces: map[string]map[string]string{"worker-a": {"trace.jsonl": traceLineA}},
+	}
+	drv := &RealJobDriver{
+		RunID: "run-oob", Namespace: "ns", OutDir: dir, Executor: fake,
+		Spec: schema.JobSpec{
+			Name: "j", Mode: schema.JobModeReal, TrainerManifest: "m.yaml", TraceMode: "trace",
+			TraceCollection: &schema.TraceCollection{PodSelector: "app=j", RemoteDir: remote},
+		},
+	}
+	if err := drv.Run(context.Background(), rec); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	joined := strings.Join(fake.calls, "\n")
+	if !strings.Contains(joined, `sh -c if [ ! -d "$1" ]; then exit 42; fi && exec tar -chf - -C "$1" . sh `+remote) {
+		t.Fatalf("remoteDir must be passed out-of-band as $1, got:\n%s", joined)
+	}
+}
+
+func TestExtractTraceTarRemovesPartialFileOnSizeOverflow(t *testing.T) {
+	prevLimit := maxTraceFileBytes
+	maxTraceFileBytes = 32
+	t.Cleanup(func() { maxTraceFileBytes = prevLimit })
+
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	oversized := strings.Repeat("x", 64)
+	_ = tw.WriteHeader(&tar.Header{Name: "./huge.jsonl", Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(oversized))})
+	_, _ = tw.Write([]byte(oversized))
+	_ = tw.Close()
+
+	dest := filepath.Join(t.TempDir(), "out")
+	_, err := extractTraceTar(&buf, dest)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("err = %v, want size limit error", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dest, "huge.jsonl")); !os.IsNotExist(statErr) {
+		t.Fatalf("partial oversized file must be removed, stat err = %v", statErr)
+	}
+}
+
+type staticPodsExecutor struct {
+	payload string
+}
+
+func (s staticPodsExecutor) Run(_ context.Context, _ string, _ map[string]string, _ ...string) ([]byte, error) {
+	return []byte(s.payload), nil
+}
+
+func TestWaitForContainerExitSkipsPendingAndFailedPodsWithoutTrainerInSpec(t *testing.T) {
+	payload := `{"items":[` +
+		`{"metadata":{"name":"ray-worker-pending"},"spec":{"containers":[{"name":"ray-worker"}]},"status":{"phase":"Pending"}},` +
+		`{"metadata":{"name":"ray-worker-rejected"},"spec":{"containers":[{"name":"ray-worker"}]},"status":{"phase":"Failed"}},` +
+		`{"metadata":{"name":"ray-head-0"},"spec":{"containers":[{"name":"workload"},{"name":"keepalive"}]},"status":{"phase":"Running","containerStatuses":[{"name":"workload","state":{"terminated":{"exitCode":0,"reason":"Completed"}}},{"name":"keepalive","state":{"running":{}}}]}}` +
+		`]}`
+	exits, err := waitForContainerExit(context.Background(), staticPodsExecutor{payload: payload}, nil, "ns", "ray.io/cluster=j", "workload", 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("waitForContainerExit: %v", err)
+	}
+	if len(exits) != 1 || exits[0].Pod != "ray-head-0" || exits[0].PodFailed || exits[0].ExitCode != 0 {
+		t.Fatalf("exits = %+v, want only ray-head-0 success", exits)
 	}
 }

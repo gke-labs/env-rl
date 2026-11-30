@@ -52,6 +52,11 @@ type k8sPodListStatus struct {
 		Metadata struct {
 			Name string `json:"name"`
 		} `json:"metadata"`
+		Spec struct {
+			Containers []struct {
+				Name string `json:"name"`
+			} `json:"containers"`
+		} `json:"spec"`
 		Status struct {
 			Phase             string `json:"phase"`
 			ContainerStatuses []struct {
@@ -129,9 +134,6 @@ type containerExit struct {
 	PodFailed bool
 }
 
-// Failed reports whether this outcome is a trainer failure.
-func (e containerExit) Failed() bool { return e.PodFailed || e.ExitCode != 0 }
-
 // waitForContainerExit polls the pods matching selector until, in every
 // one of them that runs the named container, it has terminated (and at
 // least one such pod matched). The pod itself may still be running: that is
@@ -155,6 +157,21 @@ func waitForContainerExit(ctx context.Context, exec CommandExecutor, env map[str
 				var exits []containerExit
 				allDone := true
 				for _, p := range pl.Items {
+					if len(p.Spec.Containers) > 0 {
+						inSpec := false
+						for _, c := range p.Spec.Containers {
+							if c.Name == container {
+								inSpec = true
+								break
+							}
+						}
+						if !inSpec {
+							// A pod of the selector that does not run the
+							// trainer (Ray worker) must neither block while
+							// Pending nor fail if admission-rejected.
+							continue
+						}
+					}
 					ce := containerExit{Pod: p.Metadata.Name}
 					terminated, hasContainer := false, false
 					for _, cs := range p.Status.ContainerStatuses {

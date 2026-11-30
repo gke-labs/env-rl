@@ -114,9 +114,9 @@ func runScenarioCmd(args []string, stdout, stderr io.Writer) error {
 	// the jobs released them.
 	var startSampler samplerFactory
 	if *snapshotInterval > 0 {
-		startSampler = func(dir string) func() error {
+		startSampler = func(dir, samplerRunID string) func() error {
 			req := measure.CollectRequest{
-				RunID:     *runID,
+				RunID:     samplerRunID,
 				DestDir:   dir,
 				Scopes:    []schema.TelemetryScope{schema.ScopeSubstrate, schema.ScopeK8s},
 				EnableK8s: *k8sCollect,
@@ -151,7 +151,7 @@ func runScenarioCmd(args []string, stdout, stderr io.Writer) error {
 		if len(overlays) == 1 {
 			ovName = overlays[0]
 		}
-		if _, err := executeScenarioRun(ctx, &scen, sched, ovName, *runID, *cluster, targetDir, startSampler, stderr); err != nil {
+		if _, err := executeScenarioRunWithSampler(ctx, &scen, sched, ovName, *runID, *cluster, targetDir, startSampler, stderr); err != nil {
 			return err
 		}
 		fmt.Fprintf(stdout, "completed benchmark run in %s\n", targetDir)
@@ -167,11 +167,11 @@ func runScenarioCmd(args []string, stdout, stderr io.Writer) error {
 	}
 	dirA := filepath.Join(targetDir, nameA)
 	dirB := filepath.Join(targetDir, nameB)
-	repA, err := executeScenarioRun(ctx, &scen, sched, nameA, *runID+"-a", *cluster, dirA, startSampler, stderr)
+	repA, err := executeScenarioRunWithSampler(ctx, &scen, sched, nameA, *runID+"-a", *cluster, dirA, startSampler, stderr)
 	if err != nil {
 		return fmt.Errorf("run overlay %s: %w", nameA, err)
 	}
-	repB, err := executeScenarioRun(ctx, &scen, sched, nameB, *runID+"-b", *cluster, dirB, startSampler, stderr)
+	repB, err := executeScenarioRunWithSampler(ctx, &scen, sched, nameB, *runID+"-b", *cluster, dirB, startSampler, stderr)
 	if err != nil {
 		return fmt.Errorf("run overlay %s: %w", nameB, err)
 	}
@@ -211,12 +211,24 @@ func parseOverlayFlag(raw string) []string {
 }
 
 // samplerFactory starts a background telemetry sampler writing into
-// <dir>/measurements_snapshots and returns a function that stops it, waits
-// for it to finish and reports its outcome (measure.ErrNoSnapshots when no
-// sample succeeded). A nil factory disables sampling.
-type samplerFactory func(dir string) (stop func() error)
+// <dir>/measurements_snapshots with samplerRunID and returns a function that
+// stops it, waits for it to finish and reports its outcome (measure.ErrNoSnapshots
+// when no sample succeeded). A nil factory disables sampling.
+type samplerFactory func(dir, samplerRunID string) (stop func() error)
 
 func executeScenarioRun(
+	ctx context.Context,
+	scen *schema.Scenario,
+	sched *schema.Schedule,
+	overlayName string,
+	runID string,
+	cluster string,
+	outDir string,
+) (*swebench.Report, error) {
+	return executeScenarioRunWithSampler(ctx, scen, sched, overlayName, runID, cluster, outDir, nil, io.Discard)
+}
+
+func executeScenarioRunWithSampler(
 	ctx context.Context,
 	scen *schema.Scenario,
 	sched *schema.Schedule,
@@ -227,6 +239,9 @@ func executeScenarioRun(
 	startSampler samplerFactory,
 	stderr io.Writer,
 ) (*swebench.Report, error) {
+	if stderr == nil {
+		stderr = io.Discard
+	}
 	// Resolve the overlay before anything touches outDir, so a bad name
 	// creates no directory.
 	runScen := cloneScenario(scen)
@@ -335,7 +350,7 @@ func executeScenarioRun(
 	}
 	stopSampler := func() error { return nil }
 	if startSampler != nil {
-		stopSampler = startSampler(outDir)
+		stopSampler = startSampler(outDir, runID)
 	}
 	runErr := sr.Run(ctx)
 	// The sampler's outcome is reported after every artifact below is on
@@ -347,9 +362,10 @@ func executeScenarioRun(
 	}
 	// Fold the in-window samples into measurements.json so the report sees
 	// active-window sandbox counts and packing instead of the idle post-run cluster.
-	if rollUpSnapshotsIntoMeasurements(outDir, meas) {
+	snapFiles, _ := filepath.Glob(filepath.Join(outDir, measure.SnapshotsDirName, "*.json"))
+	if rollUpSnapshotsIntoMeasurements(outDir, meas) || len(snapFiles) > 0 {
 		meas.PromMetrics = buildPromSeriesFromSnapshotsOrSummary(outDir, meas)
-		if err := measure.WriteMeasurements(filepath.Join(outDir, "measurements.json"), meas); err != nil {
+		if err := measure.WriteMeasurements(measPath, meas); err != nil {
 			return nil, err
 		}
 	}
@@ -490,6 +506,10 @@ func cloneScenario(scen *schema.Scenario) schema.Scenario {
 		for i := range runScen.Jobs {
 			runScen.Jobs[i].TrainerCommand = slices.Clone(scen.Jobs[i].TrainerCommand)
 			runScen.Jobs[i].EnvVars = maps.Clone(scen.Jobs[i].EnvVars)
+			if scen.Jobs[i].TraceCollection != nil {
+				tc := *scen.Jobs[i].TraceCollection
+				runScen.Jobs[i].TraceCollection = &tc
+			}
 		}
 	}
 	return runScen

@@ -29,7 +29,7 @@ import (
 )
 
 // maxTraceFileBytes bounds a single extracted trace file (256 MiB).
-const maxTraceFileBytes = 256 << 20
+var maxTraceFileBytes int64 = 256 << 20
 
 // collectPodTraces copies every `*.jsonl` under the job's trace_collection
 // remote_dir out of each pod matched by the selector into
@@ -75,7 +75,7 @@ func (r *RealJobDriver) collectPodTraces(
 		// any other failure (tar itself, for example "file changed as we
 		// read it" on a live writer) is reported, not skipped.
 		args = append(args, "--", "sh", "-c",
-			fmt.Sprintf("[ -d %q ] || exit 42; exec tar -chf - -C %q .", remoteDir, remoteDir))
+			`if [ ! -d "$1" ]; then exit 42; fi && exec tar -chf - -C "$1" .`, "sh", remoteDir)
 		var raw []byte
 		if hasStdout {
 			raw, err = stdout.Output(ctx, "kubectl", env, args...)
@@ -145,16 +145,19 @@ func extractTraceTar(src io.Reader, destDir string) (int, error) {
 			}
 		}
 		flat := strings.ReplaceAll(name, "/", "__")
-		f, err := os.OpenFile(filepath.Join(destDir, flat), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		destPath := filepath.Join(destDir, flat)
+		f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 		if err != nil {
 			return written, err
 		}
 		n, err := io.Copy(f, io.LimitReader(tr, maxTraceFileBytes+1))
 		_ = f.Close()
 		if err != nil {
+			_ = os.Remove(destPath)
 			return written, err
 		}
 		if n > maxTraceFileBytes {
+			_ = os.Remove(destPath)
 			return written, fmt.Errorf("trace file %s exceeds %d bytes", name, maxTraceFileBytes)
 		}
 		written++

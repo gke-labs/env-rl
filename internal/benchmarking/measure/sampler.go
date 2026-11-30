@@ -89,8 +89,11 @@ func RunSnapshotSampler(ctx context.Context, req CollectRequest, opts SamplerOpt
 	ticker := time.NewTicker(opts.Interval)
 	defer ticker.Stop()
 	fail := func(err error) {
+		if ctx.Err() != nil {
+			return
+		}
 		out.Failed++
-		if opts.OnError != nil && ctx.Err() == nil {
+		if opts.OnError != nil {
 			opts.OnError(err)
 		}
 	}
@@ -121,6 +124,9 @@ func RunSnapshotSampler(ctx context.Context, req CollectRequest, opts SamplerOpt
 			}
 			return out, nil
 		case <-ticker.C:
+			if ctx.Err() != nil {
+				continue
+			}
 			sample()
 		}
 	}

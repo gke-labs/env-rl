@@ -122,6 +122,10 @@ def _check_scalar_constraints(
             raise SchemaValidationError(
                 f"{path}: string length {len(instance)} < minLength {schema['minLength']}"
             )
+        if "pattern" in schema and re.search(schema["pattern"], instance) is None:
+            raise SchemaValidationError(
+                f"{path}: string {instance!r} does not match pattern {schema['pattern']!r}"
+            )
         if schema.get("format") == "date-time" and not _is_valid_date_time(instance):
             raise SchemaValidationError(
                 f"{path}: invalid date-time format {instance!r}"
@@ -209,7 +213,7 @@ def _check_container_constraints(
 # Keywords the stdlib fallback enforces, and annotations that carry no rule.
 _STDLIB_KEYWORDS = frozenset(
     {
-        "$ref", "allOf", "anyOf", "type", "const", "enum", "minLength", "format",
+        "$ref", "allOf", "anyOf", "type", "const", "enum", "minLength", "pattern", "format",
         "minimum", "exclusiveMinimum", "minItems", "items", "minProperties",
         "required", "properties", "additionalProperties", "propertyNames",
     }

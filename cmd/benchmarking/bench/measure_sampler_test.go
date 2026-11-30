@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,10 +37,10 @@ func mustTime(s string) time.Time {
 	return t
 }
 
-// snapshotWith writes one measurements_snapshots sample with the given
+// writeSamplerSnapshot writes one measurements_snapshots sample with the given
 // cumulative values for a ttfi histogram's buckets and an active_sandboxes
 // scalar.
-func snapshotWith(t *testing.T, dir string, ts time.Time, le map[string]float64) {
+func writeSamplerSnapshot(t *testing.T, dir string, ts time.Time, le map[string]float64) {
 	t.Helper()
 	var series []schema.PrometheusSeries
 	for bound, v := range le {
@@ -146,8 +148,8 @@ func TestReportCreatesMeasurementsFromSnapshotsWhenAbsent(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "events", "run.jsonl"), []byte(`{"run_id":"snap-only","event":"task","env":"e1","dur_ms":10,"ok":true}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	snapshotWith(t, dir, mustTime("2026-11-05T16:00:10Z"), map[string]float64{"0.5": 0, "1": 0, "5": 0, "+Inf": 0})
-	snapshotWith(t, dir, mustTime("2026-11-05T16:00:40Z"), map[string]float64{"0.5": 3, "1": 4, "5": 4, "+Inf": 4})
+	writeSamplerSnapshot(t, dir, mustTime("2026-11-05T16:00:10Z"), map[string]float64{"0.5": 0, "1": 0, "5": 0, "+Inf": 0})
+	writeSamplerSnapshot(t, dir, mustTime("2026-11-05T16:00:40Z"), map[string]float64{"0.5": 3, "1": 4, "5": 4, "+Inf": 4})
 	var out, errBuf bytes.Buffer
 	if code := execute([]string{"report", "-dest", dir}, &out, &errBuf); code != 0 {
 		t.Fatalf("bench report failed (code=%d): %s", code, errBuf.String())
@@ -198,7 +200,7 @@ func TestMeasureIntervalRejectsSnapshotsDirOutsideDest(t *testing.T) {
 
 func TestRolledUpMeasurementsRefuseToOverwriteAnUndecodableFile(t *testing.T) {
 	dir := t.TempDir()
-	snapshotWith(t, dir, mustTime("2026-11-05T16:00:10Z"), map[string]float64{"+Inf": 0})
+	writeSamplerSnapshot(t, dir, mustTime("2026-11-05T16:00:10Z"), map[string]float64{"+Inf": 0})
 	outPath := filepath.Join(dir, "measurements.json")
 	if err := os.WriteFile(outPath, []byte(`{"schema_version":"v1","run_id":"r","not_a_field":1}`), 0o644); err != nil {
 		t.Fatal(err)
@@ -300,5 +302,116 @@ func TestBenchRunKeepsMeasurementsRecordedBeforeTheRun(t *testing.T) {
 	errBuf.Reset()
 	if code := execute([]string{"run", "-scenario", scenPath, "-dest", runDir, "-run-id", "keep"}, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "does not decode") {
 		t.Fatalf("want a decode error (code=%d): %s", code, errBuf.String())
+	}
+}
+
+func fakePromServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{"__name__":"ate_env_client_ttfi_seconds_count","status":"ok","source":"warm_pool"},"value":[1700000000,"5"]}]}}`))
+	}))
+}
+
+const sampledRealScenario = `schema_version: v1
+name: sampled-real
+footing: warm
+seed: 1
+sut:
+  backend: substrate
+  access: ate-env-api
+  endpoint: localhost:7777
+jobs:
+  - name: job-real
+    kind: real
+    real_mode: measure
+    trainer_command: ["sh", "-c", "echo 'step:1 - timing_s/step:1.0'; sleep 0.25"]
+`
+
+func TestBenchRunPromOnlySnapshotsFoldIntoMeasurements(t *testing.T) {
+	srv := fakePromServer(t)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	scenPath := filepath.Join(dir, "scen.yaml")
+	if err := os.WriteFile(scenPath, []byte(sampledRealScenario), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "out")
+	var out, errBuf bytes.Buffer
+	code := execute([]string{
+		"run", "-scenario", scenPath, "-dest", runDir, "-run-id", "prom-only",
+		"-snapshot-interval", "30ms", "-prom-url", srv.URL,
+	}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("bench run failed (code=%d): %s", code, errBuf.String())
+	}
+	raw, err := os.ReadFile(filepath.Join(runDir, "measurements.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	meas, err := schema.DecodeJSONStrict[schema.Measurements](bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(meas.PromMetrics) == 0 {
+		t.Fatalf("Prom-only snapshots must fold into measurements.json, got empty PromMetrics")
+	}
+}
+
+func TestBenchRunTwoOverlaySamplerTagsEachArmRunID(t *testing.T) {
+	srv := fakePromServer(t)
+	defer srv.Close()
+
+	dir := t.TempDir()
+	scenPath := filepath.Join(dir, "scen.yaml")
+	if err := os.WriteFile(scenPath, []byte(sampledRealScenario), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runDir := filepath.Join(dir, "out")
+	var out, errBuf bytes.Buffer
+	code := execute([]string{
+		"run", "-scenario", scenPath, "-dest", runDir, "-run-id", "pair",
+		"-overlay", "pool-off,pool-on",
+		"-snapshot-interval", "30ms", "-prom-url", srv.URL,
+	}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("bench run failed (code=%d): %s", code, errBuf.String())
+	}
+	for arm, wantID := range map[string]string{"pool-off": "pair-a", "pool-on": "pair-b"} {
+		snaps, _ := filepath.Glob(filepath.Join(runDir, arm, "measurements_snapshots", "*.json"))
+		if len(snaps) == 0 {
+			t.Fatalf("arm %s wrote no snapshots", arm)
+		}
+		raw, err := os.ReadFile(snaps[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, err := schema.DecodeJSONStrict[schema.Measurements](bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.RunID != wantID {
+			t.Fatalf("arm %s snapshot RunID = %q, want %q", arm, m.RunID, wantID)
+		}
+	}
+}
+
+func TestMeasureIntervalAcceptsEquivalentAbsAndRelSnapshotsDir(t *testing.T) {
+	prev := measureKubeRunner
+	measureKubeRunner = measureFakeKube{}
+	t.Cleanup(func() { measureKubeRunner = prev })
+
+	dir := t.TempDir()
+	absSnaps := filepath.Join(dir, "measurements_snapshots")
+	t.Chdir(dir)
+
+	var out, errBuf bytes.Buffer
+	code := execute([]string{
+		"measure", "-k8s", "-dest", ".", "-snapshots-dir", absSnaps,
+		"-run-id", "absrel", "-interval", "20ms", "-duration", "40ms", "-scopes", "k8s",
+	}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("equivalent relative -dest and absolute -snapshots-dir must be accepted (code=%d): %s", code, errBuf.String())
 	}
 }

@@ -721,7 +721,7 @@ func measureCmd(args []string, stderr io.Writer) error {
 			return fmt.Errorf("-interval requires -dest or -snapshots-dir")
 		case dir == "":
 			dir = filepath.Join(*destDir, measure.SnapshotsDirName)
-		case *destDir != "" && filepath.Clean(dir) != filepath.Join(*destDir, measure.SnapshotsDirName):
+		case *destDir != "" && !sameSnapshotDir(dir, *destDir):
 			// The roll-up and bench report read <dest>/measurements_snapshots;
 			// samples anywhere else would be written and then never found.
 			return fmt.Errorf("-snapshots-dir %s is not %s: with -dest, leave -snapshots-dir unset or point it there", dir, filepath.Join(*destDir, measure.SnapshotsDirName))
@@ -1811,6 +1811,16 @@ func isCumulativePromSeries(name string) bool {
 		}
 	}
 	return false
+}
+
+func sameSnapshotDir(snapshotsDir, destDir string) bool {
+	want := filepath.Join(destDir, measure.SnapshotsDirName)
+	absDir, errDir := filepath.Abs(snapshotsDir)
+	absWant, errWant := filepath.Abs(want)
+	if errDir == nil && errWant == nil {
+		return absDir == absWant
+	}
+	return filepath.Clean(snapshotsDir) == filepath.Clean(want)
 }
 
 // buildPromSeriesFromSnapshotsOrSummary folds the periodic
