@@ -348,13 +348,13 @@ a port. `GetServerInfo` lists `egress_policy`. Planned: a server default (#49, f
 
 #### Phase 1: at create
 
-| E2B arguments of `create`                                                                   | Policy that `CreateEnvironment` gets                                                                       |
-| ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Neither argument                                                                            | None: the server default (#49), or Substrate's deny all on a server without one                            |
-| `allow_internet_access=True`, no `network`                                                  | None on a server that lists `default_egress_policy`; else the allow-all policy if configured; else refused |
-| `allow_internet_access=False`, no `network`                                                 | No rules: deny all                                                                                         |
-| `network` that denies `ALL_TRAFFIC` (or `allow_internet_access=False`) and allows hostnames | One `http` rule (port 80) and one `tls_passthrough` rule (port 443), both with the hostnames               |
-| Any other `network`                                                                         | Refused                                                                                                    |
+| E2B arguments of `create`                                                                   | Policy that `CreateEnvironment` gets                                                                                          |
+| ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Neither argument                                                                            | None on a server that lists `default_egress_policy` (#49); else the allow-all policy if configured; else Substrate's deny all |
+| `allow_internet_access=True`, no `network`                                                  | None on a server that lists `default_egress_policy`; else the allow-all policy if configured; else refused                    |
+| `allow_internet_access=False`, no `network`                                                 | No rules: deny all                                                                                                            |
+| `network` that denies `ALL_TRAFFIC` (or `allow_internet_access=False`) and allows hostnames | One `http` rule (port 80) and one `tls_passthrough` rule (port 443), both with the hostnames                                  |
+| Any other `network`                                                                         | Refused                                                                                                                       |
 
 - **Ports 80 and 443.** E2B filters a hostname on those two ports only, thus the rules use the same
   two. `tls_passthrough` forwards TLS without decryption, as E2B does; `https` would need the
@@ -370,6 +370,8 @@ a port. `GetServerInfo` lists `egress_policy`. Planned: a server default (#49, f
 - **Other keys.** `rules`, `egress_proxy`, `dns_servers`, `allow_public_traffic`,
   `mask_request_host` and `https_ports` stay refused when present. `allow_internet_access=True` with
   a `network` is refused, because the two disagree.
+  `create(allow_internet_access=False, network={})` is also refused: an empty `network={}` on
+  `create` stays refused per E2B-22, even when `allow_internet_access=False` is passed alongside it.
 - **E2B's default.** On E2B a program that names neither argument gets the internet. Here it gets
   the deployment's default: the server default, or no egress on a server without one. That is the
   behaviour of `main`, and network 1 documents it. A program that sets `allow_internet_access=True`
@@ -385,6 +387,10 @@ a port. `GetServerInfo` lists `egress_policy`. Planned: a server default (#49, f
   without `default_egress_policy`, the setting also applies to a program that names neither
   argument. On a server with a default, the default wins. The policy reaches no other port and no IP
   address, and `integrations/e2b/README.md` names that limit.
+- **Differences from Harbor (#47 / #89).** Two intentional differences from Harbor's mapping: on a
+  server that lists `default_egress_policy`, `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all` still
+  yields to the server default (whereas Harbor's per-job `public_policy="allow-all"` overrides it),
+  and E2B refuses more than 256 distinct hostnames (whereas Harbor splits them across rules).
 - **Server features.** The class reads `GetServerInfo` once per process and endpoint, when the
   mapping depends on it. A server restart that drops the default leaves that answer stale until the
   process restarts. A create that needs a policy on a server that does not list `egress_policy`
@@ -400,16 +406,21 @@ step with the old rules. Phase 1 therefore keeps refusing `update_network`.
 
 - The update maps as phase 1 does, as the whole new policy. `allow_internet_access` is a key of the
   update's dict there, with the meaning of the `create` argument.
-- A shape that means "allow all" (`{}`, no deny of all traffic, or `allow_internet_access` true
-  alone) sends the allow-all policy when the setting is `allow-all` and the server lists no
-  `default_egress_policy`. Otherwise the update is refused: no RPC restores the server default, and
-  on a server with a default the class does not replace it with `*`.
-- It returns after the server's wait. The call's deadline is `request_timeout` (60 s by default),
-  and the server ends its wait 1 s before it, at most 60 s. A wait that ends at its bound raises
-  `TimeoutException` with the server's message (the hostnames that still resolve, or the time
-  condition) and says that the policy is written. Another error code raises `SandboxException` with
-  the server's message. An unknown sandbox raises `SandboxNotFoundException`, as the SDK does on
-  E2B's `404`.
+- Only the explicit allow-all shapes (`{}`, `{"allow_out": []}`, `{"deny_out": []}`,
+  `{"allow_out": [], "deny_out": []}`, or `{"allow_internet_access": True}` alone or with empty
+  `allow_out`/`deny_out` lists) send the allow-all policy when
+  `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all` and the server lists no `default_egress_policy`.
+  Otherwise the update is refused: no RPC restores the server default, and on a server with a
+  default the class does not replace it with `*`. Any non-empty `allow_out` without deny-all and any
+  non-`ALL_TRAFFIC` `deny_out` entry stay refused even under `allow-all`.
+- It returns after the server's wait. `network 2` depends on adding a per-call `timeout=` parameter
+  to the Python SDK's `set_egress_policy` (not yet in `EG-46` or `client.py`, matching #89).
+  `update_network` forwards `request_timeout` (60 s by default) as that gRPC deadline so the server
+  ends its wait 1 s before it (at most 60 s), and maps `RpcError(DEADLINE_EXCEEDED)` (which
+  `_mapped()` in `_core.py` currently turns into `SandboxException`) to `TimeoutException` carrying
+  the server's message (the hostnames that still resolve, or the time condition) and saying that the
+  policy is written. Another error code raises `SandboxException` with the server's message. An
+  unknown sandbox raises `SandboxNotFoundException`, as the SDK does on E2B's `404`.
 - It does not wake a paused sandbox; the next wake runs with the new policy.
 - Connections that are open at the change stay open (Substrate, agent-substrate/substrate#3463).
   `integrations/e2b/README.md` says so, and points to a sandbox created with the tight policy from
@@ -418,10 +429,10 @@ step with the old rules. Phase 1 therefore keeps refusing `update_network`.
 
 #### Pull requests
 
-| Pull request | Content                                                                                                                                                                    | After                                        |
-| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------- |
-| network 1    | The mapping at create, `SUBSTRATE_ENV_E2B_INTERNET_ACCESS`, the fake's `GetServerInfo` and `egress_policy`, `integrations/e2b/README.md`, the Kind test (E2B-38 to E2B-45) | #71 (merged); E2B-40's default leg needs #49 |
-| network 2    | `update_network`, the structural test's move from refused to mapped, the Kind test (E2B-46 to E2B-50)                                                                      | network 1, the wait of enforcement.md        |
+| Pull request | Content                                                                                                                                                                    | After                                                                    |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| network 1    | The mapping at create, `SUBSTRATE_ENV_E2B_INTERNET_ACCESS`, the fake's `GetServerInfo` and `egress_policy`, `integrations/e2b/README.md`, the Kind test (E2B-38 to E2B-45) | #71 (merged); E2B-40's default leg needs #49                             |
+| network 2    | `update_network`, the structural test's move from refused to mapped, the Kind test (E2B-46 to E2B-50)                                                                      | network 1, the wait of enforcement.md, `timeout=` on `set_egress_policy` |
 
 ## 7. Drift check for a new `e2b` release
 
