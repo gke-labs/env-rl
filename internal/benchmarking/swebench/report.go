@@ -144,42 +144,50 @@ type InterferenceSummary struct {
 // its client-boundary sub-phases, peak/sustained acquisition throughput, and
 // lifecycle stage latencies).
 type HeadlineBaseline struct {
-	ClaimsCount           int     `json:"claims_count,omitempty"`
-	PeakClaimsPerSec      float64 `json:"peak_claims_per_sec,omitempty"`
-	SustainedClaimsPerSec float64 `json:"sustained_claims_per_sec,omitempty"`
-	TasksPerMin           float64 `json:"tasks_per_min,omitempty"`
-	TTFIP50MS             float64 `json:"ttfi_p50_ms,omitempty"`
-	TTFIP90MS             float64 `json:"ttfi_p90_ms,omitempty"`
-	TTFIP95MS             float64 `json:"ttfi_p95_ms,omitempty"`
-	TTFIP99MS             float64 `json:"ttfi_p99_ms,omitempty"`
-	TTFIMaxMS             float64 `json:"ttfi_max_ms,omitempty"`
-	SDKSlotWaitP50MS      float64 `json:"sdk_slot_wait_p50_ms,omitempty"`
-	SDKSlotWaitP95MS      float64 `json:"sdk_slot_wait_p95_ms,omitempty"`
-	SDKSlotWaitP99MS      float64 `json:"sdk_slot_wait_p99_ms,omitempty"`
-	WireClaimToReadyP50MS float64 `json:"wire_claim_to_ready_p50_ms,omitempty"`
-	WireClaimToReadyP95MS float64 `json:"wire_claim_to_ready_p95_ms,omitempty"`
-	WireClaimToReadyP99MS float64 `json:"wire_claim_to_ready_p99_ms,omitempty"`
-	ReadyToFirstCmdP50MS  float64 `json:"ready_to_first_cmd_p50_ms,omitempty"`
-	ReadyToFirstCmdP95MS  float64 `json:"ready_to_first_cmd_p95_ms,omitempty"`
-	ReadyToFirstCmdP99MS  float64 `json:"ready_to_first_cmd_p99_ms,omitempty"`
-	CreateP50MS           float64 `json:"create_p50_ms,omitempty"`
-	CreateP95MS           float64 `json:"create_p95_ms,omitempty"`
-	CreateP99MS           float64 `json:"create_p99_ms,omitempty"`
-	WakeP50MS             float64 `json:"wake_p50_ms,omitempty"`
-	WakeP95MS             float64 `json:"wake_p95_ms,omitempty"`
-	WakeP99MS             float64 `json:"wake_p99_ms,omitempty"`
-	ExecP50MS             float64 `json:"exec_p50_ms,omitempty"`
-	ExecP95MS             float64 `json:"exec_p95_ms,omitempty"`
-	ExecP99MS             float64 `json:"exec_p99_ms,omitempty"`
-	SuspendP50MS          float64 `json:"suspend_p50_ms,omitempty"`
-	SuspendP95MS          float64 `json:"suspend_p95_ms,omitempty"`
-	SuspendP99MS          float64 `json:"suspend_p99_ms,omitempty"`
-	SuspendSizeMBP50      float64 `json:"suspend_size_mb_p50,omitempty"`
-	SuspendSizeMBP95      float64 `json:"suspend_size_mb_p95,omitempty"`
-	CheckpointMBS         float64 `json:"checkpoint_mb_s,omitempty"`
-	DeleteP50MS           float64 `json:"delete_p50_ms,omitempty"`
-	DeleteP95MS           float64 `json:"delete_p95_ms,omitempty"`
-	DeleteP99MS           float64 `json:"delete_p99_ms,omitempty"`
+	ClaimsCount            int     `json:"claims_count,omitempty"`
+	PeakClaimsPerSec       float64 `json:"peak_claims_per_sec,omitempty"`
+	SustainedClaimsPerSec  float64 `json:"sustained_claims_per_sec,omitempty"`
+	TasksPerMin            float64 `json:"tasks_per_min,omitempty"`
+	TTFIP50MS              float64 `json:"ttfi_p50_ms,omitempty"`
+	TTFIP90MS              float64 `json:"ttfi_p90_ms,omitempty"`
+	TTFIP95MS              float64 `json:"ttfi_p95_ms,omitempty"`
+	TTFIP99MS              float64 `json:"ttfi_p99_ms,omitempty"`
+	TTFIMaxMS              float64 `json:"ttfi_max_ms,omitempty"`
+	SDKSlotWaitP50MS       float64 `json:"sdk_slot_wait_p50_ms,omitempty"`
+	SDKSlotWaitP95MS       float64 `json:"sdk_slot_wait_p95_ms,omitempty"`
+	SDKSlotWaitP99MS       float64 `json:"sdk_slot_wait_p99_ms,omitempty"`
+	CreateSemWaitP50MS     float64 `json:"create_sem_wait_p50_ms,omitempty"`
+	CreateSemWaitP95MS     float64 `json:"create_sem_wait_p95_ms,omitempty"`
+	CreateSemWaitP99MS     float64 `json:"create_sem_wait_p99_ms,omitempty"`
+	TTFIWithCreateSemP99MS float64 `json:"ttfi_with_create_sem_p99_ms,omitempty"`
+	WakeSemWaitP50MS       float64 `json:"wake_sem_wait_p50_ms,omitempty"`
+	WakeSemWaitP95MS       float64 `json:"wake_sem_wait_p95_ms,omitempty"`
+	WakeSemWaitP99MS       float64 `json:"wake_sem_wait_p99_ms,omitempty"`
+	WakeWithWakeSemP99MS   float64 `json:"wake_with_wake_sem_p99_ms,omitempty"`
+	WireClaimToReadyP50MS  float64 `json:"wire_claim_to_ready_p50_ms,omitempty"`
+	WireClaimToReadyP95MS  float64 `json:"wire_claim_to_ready_p95_ms,omitempty"`
+	WireClaimToReadyP99MS  float64 `json:"wire_claim_to_ready_p99_ms,omitempty"`
+	ReadyToFirstCmdP50MS   float64 `json:"ready_to_first_cmd_p50_ms,omitempty"`
+	ReadyToFirstCmdP95MS   float64 `json:"ready_to_first_cmd_p95_ms,omitempty"`
+	ReadyToFirstCmdP99MS   float64 `json:"ready_to_first_cmd_p99_ms,omitempty"`
+	CreateP50MS            float64 `json:"create_p50_ms,omitempty"`
+	CreateP95MS            float64 `json:"create_p95_ms,omitempty"`
+	CreateP99MS            float64 `json:"create_p99_ms,omitempty"`
+	WakeP50MS              float64 `json:"wake_p50_ms,omitempty"`
+	WakeP95MS              float64 `json:"wake_p95_ms,omitempty"`
+	WakeP99MS              float64 `json:"wake_p99_ms,omitempty"`
+	ExecP50MS              float64 `json:"exec_p50_ms,omitempty"`
+	ExecP95MS              float64 `json:"exec_p95_ms,omitempty"`
+	ExecP99MS              float64 `json:"exec_p99_ms,omitempty"`
+	SuspendP50MS           float64 `json:"suspend_p50_ms,omitempty"`
+	SuspendP95MS           float64 `json:"suspend_p95_ms,omitempty"`
+	SuspendP99MS           float64 `json:"suspend_p99_ms,omitempty"`
+	SuspendSizeMBP50       float64 `json:"suspend_size_mb_p50,omitempty"`
+	SuspendSizeMBP95       float64 `json:"suspend_size_mb_p95,omitempty"`
+	CheckpointMBS          float64 `json:"checkpoint_mb_s,omitempty"`
+	DeleteP50MS            float64 `json:"delete_p50_ms,omitempty"`
+	DeleteP95MS            float64 `json:"delete_p95_ms,omitempty"`
+	DeleteP99MS            float64 `json:"delete_p99_ms,omitempty"`
 }
 
 // RLStepBreakdown summarizes the RL training step wall-clock breakdown and
@@ -1891,6 +1899,22 @@ func (b *Builder) buildHeadlineBaseline(rep *Report) *HeadlineBaseline {
 		hb.ReadyToFirstCmdP95MS = cm.P95
 		hb.ReadyToFirstCmdP99MS = cm.P99
 	}
+	if cm, ok := rep.CustomMetrics["create_sem_wait_ms"]; ok && cm.Count > 0 {
+		hb.CreateSemWaitP50MS = cm.P50
+		hb.CreateSemWaitP95MS = cm.P95
+		hb.CreateSemWaitP99MS = cm.P99
+	}
+	if cm, ok := rep.CustomMetrics["ttfi_with_create_sem_ms"]; ok && cm.Count > 0 {
+		hb.TTFIWithCreateSemP99MS = cm.P99
+	}
+	if cm, ok := rep.CustomMetrics["wake_sem_wait_ms"]; ok && cm.Count > 0 {
+		hb.WakeSemWaitP50MS = cm.P50
+		hb.WakeSemWaitP95MS = cm.P95
+		hb.WakeSemWaitP99MS = cm.P99
+	}
+	if cm, ok := rep.CustomMetrics["wake_with_wake_sem_ms"]; ok && cm.Count > 0 {
+		hb.WakeWithWakeSemP99MS = cm.P99
+	}
 	if st, ok := rep.StatFor(EventCreate, ""); ok {
 		hb.CreateP50MS = st.P50MS
 		hb.CreateP95MS = st.P95MS
@@ -3389,8 +3413,16 @@ func (rep *Report) WriteMarkdown(w io.Writer) {
 		fmt.Fprintf(w, "| TTFI Sub-phase: SDK Slot Wait (p50 / p95 / p99) | %.1f / %.1f / %.1f ms |\n", hb.SDKSlotWaitP50MS, hb.SDKSlotWaitP95MS, hb.SDKSlotWaitP99MS)
 		fmt.Fprintf(w, "| TTFI Sub-phase: Wire Claim-to-Ready (p50 / p95 / p99) | %.1f / %.1f / %.1f ms |\n", hb.WireClaimToReadyP50MS, hb.WireClaimToReadyP95MS, hb.WireClaimToReadyP99MS)
 		fmt.Fprintf(w, "| TTFI Sub-phase: Ready-to-First-Command (p50 / p95 / p99) | %.1f / %.1f / %.1f ms |\n", hb.ReadyToFirstCmdP50MS, hb.ReadyToFirstCmdP95MS, hb.ReadyToFirstCmdP99MS)
+		if hb.CreateSemWaitP99MS > 0 || hb.TTFIWithCreateSemP99MS > 0 {
+			fmt.Fprintf(w, "| Loader Create-Semaphore Wait (p50 / p95 / p99) | %.1f / %.1f / %.1f ms |\n", hb.CreateSemWaitP50MS, hb.CreateSemWaitP95MS, hb.CreateSemWaitP99MS)
+			fmt.Fprintf(w, "| TTFI Including Create-Semaphore Wait (p99) | %.1f ms |\n", hb.TTFIWithCreateSemP99MS)
+		}
 		fmt.Fprintf(w, "| Create Latency (p50 / p95 / p99) | %.1f / %.1f / %.1f ms |\n", hb.CreateP50MS, hb.CreateP95MS, hb.CreateP99MS)
 		fmt.Fprintf(w, "| Wake Latency (p50 / p95 / p99) | %.1f / %.1f / %.1f ms |\n", hb.WakeP50MS, hb.WakeP95MS, hb.WakeP99MS)
+		if hb.WakeSemWaitP99MS > 0 || hb.WakeWithWakeSemP99MS > 0 {
+			fmt.Fprintf(w, "| Loader Wake-Semaphore Wait (p50 / p95 / p99) | %.1f / %.1f / %.1f ms |\n", hb.WakeSemWaitP50MS, hb.WakeSemWaitP95MS, hb.WakeSemWaitP99MS)
+			fmt.Fprintf(w, "| Wake Including Wake-Semaphore Wait (p99) | %.1f ms |\n", hb.WakeWithWakeSemP99MS)
+		}
 		fmt.Fprintf(w, "| Exec Latency (p50 / p95 / p99) | %.1f / %.1f / %.1f ms |\n", hb.ExecP50MS, hb.ExecP95MS, hb.ExecP99MS)
 		fmt.Fprintf(w, "| Suspend Latency (p50 / p95 / p99) | %.1f / %.1f / %.1f ms |\n", hb.SuspendP50MS, hb.SuspendP95MS, hb.SuspendP99MS)
 		fmt.Fprintf(w, "| Delete Latency (p50 / p95 / p99) | %.1f / %.1f / %.1f ms |\n", hb.DeleteP50MS, hb.DeleteP95MS, hb.DeleteP99MS)

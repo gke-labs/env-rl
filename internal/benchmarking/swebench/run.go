@@ -619,6 +619,9 @@ type environment struct {
 	wsFresh       bool
 	wsWake        bool
 	slotWaitMS    float64
+	// createSemWaitMS is how long the most recent fresh create waited to
+	// acquire runner.createSem (0 when createSem is nil).
+	createSemWaitMS float64
 	// inWarmPool is set by a strategy run while the environment sits
 	// suspended in its warm pool; see warmPoolStats.
 	inWarmPool       bool
@@ -1261,14 +1264,17 @@ func (r *runner) createGated(ctx context.Context, e *environment, step int) bool
 			return true
 		}
 	}
+	e.createSemWaitMS = 0
 	if r.createSem == nil {
 		return r.createFresh(ctx, e, step)
 	}
+	waitStart := time.Now()
 	select {
 	case <-ctx.Done():
 		return false
 	case r.createSem <- struct{}{}:
 	}
+	e.createSemWaitMS = ms(time.Since(waitStart))
 	release := sync.OnceFunc(func() { <-r.createSem })
 	if !r.createFresh(ctx, e, step) {
 		release()
@@ -1728,12 +1734,15 @@ func (r *runner) adoptOrCreateBarrier(ctx context.Context, e *environment) bool 
 	if adopted {
 		return true
 	}
+	e.createSemWaitMS = 0
 	if r.createSem != nil {
+		waitStart := time.Now()
 		select {
 		case <-ctx.Done():
 			return false
 		case r.createSem <- struct{}{}:
 		}
+		e.createSemWaitMS = ms(time.Since(waitStart))
 		defer func() { <-r.createSem }()
 	}
 	return r.createFresh(ctx, e, 0)
@@ -1830,7 +1839,10 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 		firstStart = time.Time{}
 	}
 
-	var releaseWakeSem func()
+	var (
+		releaseWakeSem func()
+		wakeSemWaitMS  float64
+	)
 	defer func() {
 		if releaseWakeSem != nil {
 			releaseWakeSem()
@@ -1858,10 +1870,12 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 			}
 		}
 		if first && fresh && r.createSem != nil && e.releaseCreateSem == nil {
+			waitStart := time.Now()
 			select {
 			case <-ctx.Done():
 				ok = false
 			case r.createSem <- struct{}{}:
+				e.createSemWaitMS += ms(time.Since(waitStart))
 				e.releaseCreateSem = sync.OnceFunc(func() { <-r.createSem })
 			}
 			if !ok {
@@ -1869,10 +1883,12 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 			}
 		}
 		if first && firstEvent == EventWake && r.wakeSem != nil && releaseWakeSem == nil {
+			waitStart := time.Now()
 			select {
 			case <-ctx.Done():
 				ok = false
 			case r.wakeSem <- struct{}{}:
+				wakeSemWaitMS = ms(time.Since(waitStart))
 				releaseWakeSem = sync.OnceFunc(func() { <-r.wakeSem })
 			}
 			if !ok {
@@ -1917,9 +1933,23 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 				fc.DurMS = round1(e.slotWaitMS + fc.DurMS)
 				fc.Attempts = attempts
 				fc.SlotWaitMS = e.slotWaitMS
+				if r.createSem != nil {
+					fe.Metrics["create_sem_wait_ms"] = round1(e.createSemWaitMS)
+					fe.Metrics["ttfi_with_create_sem_ms"] = round1(fe.DurMS + e.createSemWaitMS)
+					fc.Metrics = map[string]float64{
+						"ttfic_with_create_sem_ms": round1(fc.DurMS + e.createSemWaitMS),
+					}
+				}
+				e.createSemWaitMS = 0
 				r.rec.Record(fe)
 				r.rec.Record(fc)
 			} else {
+				if r.wakeSem != nil {
+					fe.Metrics = map[string]float64{
+						"wake_sem_wait_ms":      round1(wakeSemWaitMS),
+						"wake_with_wake_sem_ms": round1(fe.DurMS + wakeSemWaitMS),
+					}
+				}
 				r.rec.Record(fe)
 			}
 			first = false
