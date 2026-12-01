@@ -225,13 +225,22 @@ Needs:
   removed hostname answers `NXDOMAIN` inside the environment and the gateway's cache has expired.
   With Substrate's default 10 second cache TTL that takes about 15 seconds.
 - maps `public` to the rules that `get_egress_policy` returned after the create, when the server
-  default applied. `SetEnvironmentEgressPolicy` needs explicit rules.
-- checks the added exact hostnames with `check_egress` until each answers `addresses` or
-  `no_records`.
-- bounds both steps with one deadline, `network_policy_timeout_sec` (default 30 seconds). The server
-  stops its wait 1 second before the caller's deadline. A 15 second deadline would leave a 14 second
-  bound, below the 15 second span, and fail each removal. A timeout raises, and the trial fails. The
-  new policy stays written (EG-39).
+  default applied (or to the wildcard `*` rules when `public_policy="allow-all"` is set).
+  `SetEnvironmentEgressPolicy` needs explicit rules. If the environment started from a non-`public`
+  baseline (`no-network` or `allowlist`) and a phase overrides it with `public` without
+  `public_policy="allow-all"`, the server default never applied and `ate-env-api` has no RPC to
+  fetch it, so `start` fails before the create (and `_apply_network_policy` raises if reached
+  directly) with an error naming `public_policy="allow-all"`.
+- checks the added exact hostnames with `check_egress` (in batches of at most 256 hostnames per
+  call, matching `EG-34`) until each answers `addresses` or `no_records`.
+- bounds both steps sequentially with one deadline, `network_policy_timeout_sec` (default 30
+  seconds), forwarded as the gRPC deadline. The server stops its wait 1 second before the caller's
+  deadline. A 15 second deadline would leave a 14 second bound, below the 15 second span, and fail
+  each removal. If the deadline expires during the write wait (`EG-39`), `set_network_policy` raises
+  with the server's `DEADLINE_EXCEEDED` message (naming the removed hostnames still resolving or the
+  time condition); if it expires during `check_egress`, it raises naming the added hostnames that
+  did not answer `addresses` or `no_records` (`nxdomain`, `error` per `EG-31`, or still pending). In
+  both cases the trial fails and the new policy stays written (`EG-39`).
 
 Connections opened before a change stay open (agent-substrate/substrate#3463). The provider README
 says so. A task that needs a verifier with no prior connection uses a separate verifier environment
