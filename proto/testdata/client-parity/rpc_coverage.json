@@ -35,6 +35,10 @@
     "go": "GetEgressPolicy",
     "python": "get_egress_policy"
   },
+  "CheckEnvironmentEgress": {
+    "go": "CheckEgress",
+    "python": "check_egress"
+  },
   "GetServerInfo": {
     "go": "ServerInfo",
     "python": "server_info"

@@ -233,6 +233,35 @@
     }
   },
   {
+    "operation": "check_environment_egress",
+    "inputs": {
+      "id": "traced",
+      "atespace": "t-space"
+    },
+    "expected_span": "check_environment_egress",
+    "expected_attributes": {
+      "ate.actor.name": "traced",
+      "ate.atespace": "t-space"
+    }
+  },
+  {
+    "name": "check_environment_egress/default_atespace",
+    "operation": "check_environment_egress",
+    "inputs": {
+      "id": "traced"
+    },
+    "expected_span": "check_environment_egress",
+    "expected_attributes": {
+      "ate.actor.name": "traced"
+    },
+    "python_only": {
+      "attributes": {
+        "ate.atespace": "ate-env"
+      },
+      "reason": "Python Client.check_egress defaults atespace to ate-env; Go takes a positional atespace and omits ate.atespace when empty, as for set_time_to_live"
+    }
+  },
+  {
     "operation": "get_server_info",
     "inputs": {},
     "expected_span": "get_server_info",

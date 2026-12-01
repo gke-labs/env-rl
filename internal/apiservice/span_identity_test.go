@@ -249,9 +249,10 @@ func TestServerSpansCarrySetTimeToLiveIdentity(t *testing.T) {
 		map[string]string{"ate.atespace": "team-a", "ate.actor.name": "missing"})
 }
 
-// FS-16: SetEnvironmentEgressPolicy, and GetEnvironmentEgressPolicy on an
-// environment with no policy, stamp the environment's identity, also when
-// it does not exist, and the actor's full identity once they read it.
+// FS-16: SetEnvironmentEgressPolicy, GetEnvironmentEgressPolicy on an
+// environment with no policy, and CheckEnvironmentEgress stamp the
+// environment's identity, also when it does not exist, and the actor's full
+// identity once they read it.
 func TestServerSpansCarryEgressPolicyIdentity(t *testing.T) {
 	st := newSpanTracer(t)
 	te := newTelemetryEnv(t, true)
@@ -292,6 +293,16 @@ func TestServerSpansCarryEgressPolicyIdentity(t *testing.T) {
 		set(&ateenvv1alpha.SetEnvironmentEgressPolicyRequest{Id: "missing", Atespace: "team-a", EgressPolicy: &ateenvv1alpha.EgressPolicy{}}), missing)
 	wantNames(t, "GetEnvironmentEgressPolicy (missing)",
 		get(&ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "missing", Atespace: "team-a"}), missing)
+	check := func(req *ateenvv1alpha.CheckEnvironmentEgressRequest) map[string]attribute.Value {
+		return st.call(envService+"CheckEnvironmentEgress", func() error {
+			_, err := te.envClient.CheckEnvironmentEgress(ctx, req)
+			return err
+		})
+	}
+	// An empty list reads the actor without a guest call.
+	wantActor(t, "CheckEnvironmentEgress", check(&ateenvv1alpha.CheckEnvironmentEgressRequest{Id: "ident"}), full, actor())
+	wantNames(t, "CheckEnvironmentEgress (missing)",
+		check(&ateenvv1alpha.CheckEnvironmentEgressRequest{Id: "missing", Atespace: "team-a", Hostnames: []string{"pypi.org"}}), missing)
 }
 
 // FS-16: ForkEnvironment stamps the source's identity, also when the source

@@ -49,6 +49,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/emptypb"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
@@ -1033,5 +1034,67 @@ func TestEG15GoClientEgressPolicy(t *testing.T) {
 	plain := f.create(t, "sb-noeg")
 	if _, err := plain.EgressPolicy(ctx); !errors.Is(err, env.ErrNotFound) {
 		t.Errorf("EgressPolicy with no policy: got %v, want ErrNotFound", err)
+	}
+}
+
+// staticNetwork is a guest NetworkService that answers nxdomain for
+// "blocked.example.com" and an address for any other hostname.
+type staticNetwork struct {
+	ateenvv1alpha.UnimplementedNetworkServiceServer
+}
+
+func (staticNetwork) ResolveHosts(_ context.Context, req *ateenvv1alpha.ResolveHostsRequest) (*ateenvv1alpha.ResolveHostsResponse, error) {
+	resp := &ateenvv1alpha.ResolveHostsResponse{}
+	for _, h := range req.GetHostnames() {
+		r := &ateenvv1alpha.HostResolution{Hostname: h, Result: &ateenvv1alpha.HostResolution_Addresses{Addresses: &ateenvv1alpha.Addresses{Ips: []string{"192.0.2.1"}}}}
+		if h == "blocked.example.com" {
+			r.Result = &ateenvv1alpha.HostResolution_Nxdomain{Nxdomain: &emptypb.Empty{}}
+		}
+		resp.Results = append(resp.Results, r)
+	}
+	return resp, nil
+}
+
+// TestEG45GoClientCheckEgress checks EG-45: CheckEgress (on the Client and
+// on an Env) returns the results of CheckEnvironmentEgress, with the
+// server's codes.
+func TestEG45GoClientCheckEgress(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	srv := grpc.NewServer()
+	ateenvv1alpha.RegisterNetworkServiceServer(srv, staticNetwork{})
+	t.Cleanup(srv.Stop)
+	f.router.Register("sb-check", srv)
+	e, err := f.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "sb-check", Atespace: "envs"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	want := []*ateenvv1alpha.EgressHostCheck{
+		{Hostname: "pypi.org", Result: &ateenvv1alpha.EgressHostCheck_Addresses{Addresses: &ateenvv1alpha.EgressHostAddresses{Ips: []string{"192.0.2.1"}}}},
+		{Hostname: "blocked.example.com", Result: &ateenvv1alpha.EgressHostCheck_Nxdomain{Nxdomain: &emptypb.Empty{}}},
+	}
+	equal := func(got []*ateenvv1alpha.EgressHostCheck) bool {
+		return slices.EqualFunc(got, want, func(a, b *ateenvv1alpha.EgressHostCheck) bool { return proto.Equal(a, b) })
+	}
+	if got, err := f.client.CheckEgress(ctx, "envs", "sb-check", []string{"pypi.org", "blocked.example.com"}); err != nil || !equal(got) {
+		t.Errorf("CheckEgress = %v, %v, want %v", got, err, want)
+	}
+	if got, err := e.CheckEgress(ctx, []string{"pypi.org", "blocked.example.com"}); err != nil || !equal(got) {
+		t.Errorf("Env.CheckEgress = %v, %v, want %v", got, err, want)
+	}
+	if got, err := e.CheckEgress(ctx, nil); err != nil || len(got) != 0 {
+		t.Errorf("Env.CheckEgress with no hostnames = %v, %v, want no results", got, err)
+	}
+
+	if _, err := e.CheckEgress(ctx, []string{"*.example.com"}); !errors.Is(err, env.ErrInvalidArgument) {
+		t.Errorf("CheckEgress with a wildcard: got %v, want ErrInvalidArgument", err)
+	}
+	if _, err := f.client.CheckEgress(ctx, "envs", "absent", []string{"pypi.org"}); !errors.Is(err, env.ErrNotFound) {
+		t.Errorf("CheckEgress on an unknown environment: got %v, want ErrNotFound", err)
+	}
+	old := f.create(t, "sb-check-old") // its guest serves no NetworkService
+	if _, err := old.CheckEgress(ctx, []string{"pypi.org"}); !errors.Is(err, env.ErrFailedPrecondition) {
+		t.Errorf("CheckEgress with a guest that predates NetworkService: got %v, want ErrFailedPrecondition", err)
 	}
 }

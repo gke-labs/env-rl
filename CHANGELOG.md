@@ -33,9 +33,8 @@ user needs to know across them.
   sent straight to the nameservers of the environment's `/etc/resolv.conf`,
   without `/etc/hosts` or a cache, so the answer is the one the sandbox's DNS
   relay gives now. It tells NXDOMAIN from an empty answer and from a failure,
-  and asks again over TCP after a truncated UDP reply. `ate-env-api` does not
-  call it yet. `CheckEnvironmentEgress` and the wait for an egress policy
-  change build on it (docs/plans/egress-policy/enforcement.md).
+  and asks again over TCP after a truncated UDP reply. The wait for an egress
+  policy change builds on it (docs/plans/egress-policy/enforcement.md).
 - `ate-env-api -ateapi-ca-file` verifies the control plane's TLS certificate
   against a PEM trust bundle (the servicedns bundle), for
   `-ateapi-server-name` (default `api.ate-system.svc`). It re-reads the file
@@ -52,6 +51,15 @@ user needs to know across them.
   The cluster must serve that bundle as a ClusterTrustBundle, as
   `ate-env manifest` with router TLS on already requires. Rebuild the
   reporter image from this release: an older reporter exits on the new flag.
+- `CheckEnvironmentEgress` resolves hostnames from inside an environment with
+  the guest's `ResolveHosts` and returns one result per hostname:
+  addresses, `nxdomain` (the egress policy blocks the name, or it does not
+  exist), `no_records` or an error. It checks DNS only. It wakes a suspended
+  environment, but checks the hostnames first, so a bad request or an empty
+  list does not wake it. A guest that predates `NetworkService` is
+  `FailedPrecondition`. The Go client gains `CheckEgress` (and
+  `Env.CheckEgress`), and the Python client `check_egress` on `Client` and
+  `Env`, which returns the frozen dataclass `EgressHostCheck`.
 - `CreateEnvironment` takes an optional `egress_policy` and writes it as the
   actor's Substrate egress policy before `CreateEnvironment` returns, while the actor is suspended. Each rule
   allows `http`, `https` (intercepted: the task image must trust the egress

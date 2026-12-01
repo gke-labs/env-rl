@@ -15,6 +15,7 @@
 import datetime
 
 from google.protobuf import duration_pb2 as _duration_pb2
+from google.protobuf import empty_pb2 as _empty_pb2
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
@@ -358,6 +359,42 @@ class GetEnvironmentEgressPolicyResponse(_message.Message):
     EGRESS_POLICY_FIELD_NUMBER: _ClassVar[int]
     egress_policy: EgressPolicy
     def __init__(self, egress_policy: _Optional[_Union[EgressPolicy, _Mapping]] = ...) -> None: ...
+
+class CheckEnvironmentEgressRequest(_message.Message):
+    __slots__ = ("id", "atespace", "hostnames")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    ATESPACE_FIELD_NUMBER: _ClassVar[int]
+    HOSTNAMES_FIELD_NUMBER: _ClassVar[int]
+    id: str
+    atespace: str
+    hostnames: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, id: _Optional[str] = ..., atespace: _Optional[str] = ..., hostnames: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class CheckEnvironmentEgressResponse(_message.Message):
+    __slots__ = ("results",)
+    RESULTS_FIELD_NUMBER: _ClassVar[int]
+    results: _containers.RepeatedCompositeFieldContainer[EgressHostCheck]
+    def __init__(self, results: _Optional[_Iterable[_Union[EgressHostCheck, _Mapping]]] = ...) -> None: ...
+
+class EgressHostCheck(_message.Message):
+    __slots__ = ("hostname", "addresses", "nxdomain", "no_records", "error")
+    HOSTNAME_FIELD_NUMBER: _ClassVar[int]
+    ADDRESSES_FIELD_NUMBER: _ClassVar[int]
+    NXDOMAIN_FIELD_NUMBER: _ClassVar[int]
+    NO_RECORDS_FIELD_NUMBER: _ClassVar[int]
+    ERROR_FIELD_NUMBER: _ClassVar[int]
+    hostname: str
+    addresses: EgressHostAddresses
+    nxdomain: _empty_pb2.Empty
+    no_records: _empty_pb2.Empty
+    error: str
+    def __init__(self, hostname: _Optional[str] = ..., addresses: _Optional[_Union[EgressHostAddresses, _Mapping]] = ..., nxdomain: _Optional[_Union[_empty_pb2.Empty, _Mapping]] = ..., no_records: _Optional[_Union[_empty_pb2.Empty, _Mapping]] = ..., error: _Optional[str] = ...) -> None: ...
+
+class EgressHostAddresses(_message.Message):
+    __slots__ = ("ips",)
+    IPS_FIELD_NUMBER: _ClassVar[int]
+    ips: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, ips: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class GetServerInfoRequest(_message.Message):
     __slots__ = ()

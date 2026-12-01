@@ -185,6 +185,7 @@ SHARED_SPAN_OPERATIONS = {
     "set_environment_time_to_live",
     "set_environment_egress_policy",
     "get_environment_egress_policy",
+    "check_environment_egress",
     "suspend_environment",
     "delete_environment",
     "fork_environment",
@@ -290,6 +291,9 @@ async def test_spans_parity(v, spans, fake_stack):
             env_pb2.EgressPolicy()
         )
         await client.get_egress_policy(id_val, **atespace_kw)
+    elif op == "check_environment_egress":
+        # No hostnames: the server answers without a guest.
+        await client.check_egress(id_val, [], **atespace_kw)
     elif op == "suspend_environment":
         await client.suspend(id_val, **atespace_kw)
     elif op == "delete_environment":

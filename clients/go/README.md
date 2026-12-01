@@ -58,7 +58,7 @@ defer client.Close()
 The `Client` lifecycle methods operate on environments. You can `Create` an environment and get an
 `Env` handle. The `Env` struct exposes `ID`, `Info`, and `Atespace` methods. Other lifecycle
 operations include `Get`, `List`, `SetTimeToLive`, `Fork`, `SetEgressPolicy`, `GetEgressPolicy`,
-`ServerInfo`, `EnsureImageTemplate`, and `ListPlacementDomains`.
+`CheckEgress`, `ServerInfo`, `EnsureImageTemplate`, and `ListPlacementDomains`.
 
 ```go
 env, err := client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "dev1"})
@@ -170,6 +170,11 @@ with no rules denies all egress. Without it, the server writes its default polic
 `Client` and on `Env`, replaces the policy without waking the environment, and `GetEgressPolicy`
 (`Env.EgressPolicy`) reads it, with the port defaults applied. Check the feature `egress_policy` in
 `ServerInfo` first: an older server refuses the field and the calls.
+
+`CheckEgress` (on `Client` and on `Env`) resolves hostnames from inside the environment and returns
+one `EgressHostCheck` per hostname. `Nxdomain` means that the policy blocks the name, or that the
+name does not exist. It checks DNS only, and it wakes a suspended environment. A server that
+predates it answers `codes.Unimplemented`, and a guest that predates it `ErrFailedPrecondition`.
 
 ```go
 allow := &ateenvv1alpha.EgressPolicy{Rules: []*ateenvv1alpha.EgressRule{{

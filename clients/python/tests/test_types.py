@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 import pytest
 
 from ate_env_rl import (
+    EgressHostCheck,
     EgressPolicy,
     EgressRule,
     EnvironmentStatus,
@@ -28,11 +29,13 @@ from ate_env_rl import (
     Ports,
     ProcessOutput,
     ProcessState,
+    SandboxProtocolError,
     Signal,
     TlsPassthroughRule,
 )
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2, guest_pb2
 from ate_env_rl.types import (
+    _egress_host_check_from_pb,
     _egress_policy_from_pb,
     _egress_policy_to_pb,
     _environment_info_from_pb,
@@ -206,3 +209,22 @@ def test_eg16_egress_policy_edge_shapes():
         _egress_policy_to_pb(
             EgressPolicy(rules=(EgressRule(http=HttpRule(hostnames=("a",)), https=HttpsRule(hostnames=("a",))),))
         )
+
+
+def test_eg46_egress_host_check_covers_every_result():
+    """EG-46: each member of the EgressHostCheck.result oneof converts to a
+    public result, and a result the client does not know fails loudly."""
+    oneof = env_pb2.EgressHostCheck.DESCRIPTOR.oneofs_by_name["result"]
+    assert {f.name for f in oneof.fields} == {"addresses", "nxdomain", "no_records", "error"}
+    pb = env_pb2.EgressHostCheck(hostname="a.example", addresses=env_pb2.EgressHostAddresses(ips=["192.0.2.1", "2001:db8::1"]))
+    assert _egress_host_check_from_pb(pb) == EgressHostCheck(
+        hostname="a.example", result="addresses", ips=("192.0.2.1", "2001:db8::1")
+    )
+    pb = env_pb2.EgressHostCheck(hostname="b.example", error="SERVFAIL")
+    assert _egress_host_check_from_pb(pb) == EgressHostCheck(hostname="b.example", result="error", error="SERVFAIL")
+    for kind in ("nxdomain", "no_records"):
+        pb = env_pb2.EgressHostCheck(hostname="c.example")
+        getattr(pb, kind).SetInParent()
+        assert _egress_host_check_from_pb(pb) == EgressHostCheck(hostname="c.example", result=kind)
+    with pytest.raises(SandboxProtocolError):
+        _egress_host_check_from_pb(env_pb2.EgressHostCheck(hostname="d.example"))
