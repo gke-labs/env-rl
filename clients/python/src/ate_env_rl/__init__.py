@@ -91,6 +91,7 @@ from .sources import (
 # Types
 from .types import (
     DataPlaneEndpoint,
+    EgressHostCheck,
     EgressPolicy,
     EgressRule,
     EnvironmentInfo,
@@ -194,6 +195,7 @@ __all__ = [
     "SuspendMode",
     "EgressPolicy",
     "EgressRule",
+    "EgressHostCheck",
     "HttpRule",
     "HttpsRule",
     "TlsPassthroughRule",

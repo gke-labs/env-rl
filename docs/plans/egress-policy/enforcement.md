@@ -150,6 +150,13 @@ message Addresses {
 - An `NXDOMAIN` means that the policy blocks the name, or that the name does not exist. The SDK docs
   say so. It checks DNS only. A connection check needs a reachable external host (the reason the
   [per-environment plan](./README.md#testing) gives for DNS-only e2e rows).
+- The response carries `EgressHostCheck`, a copy of `HostResolution` in `env.proto` with the same
+  fields. The Go stubs compile `proto/` from the repository root and the Python stubs from `proto/`,
+  so `env.proto` cannot import `guest.proto` under one path that both accept.
+- A guest without `NetworkService` answers `Unimplemented`, which the server returns as
+  `FailedPrecondition`, so that `Unimplemented` keeps meaning a server that predates the RPC.
+  `GetServerInfo` lists no feature for it: a caller that needs it tries it, as for any RPC without a
+  request field to refuse.
 
 ### API: wait on `SetEnvironmentEgressPolicy`
 
@@ -285,10 +292,12 @@ One change per pull request, after pull requests 2 and 3 of the
 [per-environment plan](./README.md#pull-requests):
 
 1. Guest `NetworkService.ResolveHosts`.
-2. `CheckEnvironmentEgress`, with its row in `proto/testdata/client-parity/rpc_coverage.json`.
+2. `CheckEnvironmentEgress`, with its row in `proto/testdata/client-parity/rpc_coverage.json`, and
+   `CheckEgress` and `check_egress` on the Go and Python `Client` and `Env`, which the parity tests
+   of that row need.
 3. `wait_for_enforcement` on `SetEnvironmentEgressPolicy`, `--egress-policy-cache-ttl` on
    `ate-env-api` and on `ate-env manifest`, and the `egress_policy_wait` feature.
-4. Go SDK.
-5. Python SDK.
+4. Go SDK: `WaitForEnforcement()`.
+5. Python SDK: `set_egress_policy(..., wait=True)`, and both calls on `SandboxHandle`.
 6. Threat model and docs.
 7. Kind e2e test (DNS), and the live GKE check (connections).

@@ -539,6 +539,9 @@ func TestSpansParity(t *testing.T) {
 				_, err = c.SetEgressPolicy(ctx, atespace, id, &ateenvv1alpha.EgressPolicy{})
 			case "get_environment_egress_policy":
 				_, err = c.GetEgressPolicy(ctx, atespace, id)
+			case "check_environment_egress":
+				// No hostnames: the server answers without a guest.
+				_, err = c.CheckEgress(ctx, atespace, id, nil)
 			case "suspend_environment":
 				err = c.Suspend(ctx, atespace, id)
 			case "delete_environment":

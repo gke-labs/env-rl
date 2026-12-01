@@ -80,6 +80,7 @@ actor boots. Retry until it serves (see the how-to below).
 | `Client.set_time_to_live()` / `Env.set_time_to_live()` | `EnvironmentService.SetEnvironmentTimeToLive` | ate-env-api → control plane and its environment store |
 | `Client.set_egress_policy()` / `Env.set_egress_policy()` | `EnvironmentService.SetEnvironmentEgressPolicy` | ate-env-api → control plane |
 | `Client.get_egress_policy()` / `Env.egress_policy()` | `EnvironmentService.GetEnvironmentEgressPolicy` | ate-env-api → control plane |
+| `Client.check_egress()` / `Env.check_egress()` | `EnvironmentService.CheckEnvironmentEgress` | ate-env-api → guest `NetworkService.ResolveHosts` |
 | `Client.server_info()` | `EnvironmentService.GetServerInfo` | answered by ate-env-api |
 | `Client.env()` | *(no RPC — returns a handle)* | — |
 | `Env.start_process()` | `ProcessService.StartProcess` | proxied to guest |
@@ -233,6 +234,16 @@ if "egress_policy" in (await client.server_info()).features:
         )),))
     env = await client.create("dev3", egress_policy=allow)
     await env.set_egress_policy(EgressPolicy())   # deny all egress
+```
+
+`check_egress` resolves hostnames from inside the environment and returns one
+`EgressHostCheck` per hostname. `result == "nxdomain"` means that the policy
+blocks the name, or that the name does not exist. It checks DNS only, and it
+wakes a suspended environment:
+
+```python
+for check in await env.check_egress(["pypi.org", "github.com"]):
+    print(check.hostname, check.result, check.ips)
 ```
 
 To get a handle to an environment that already exists (no RPC is made):
