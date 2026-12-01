@@ -37,6 +37,7 @@ func main() {
 	workspace := flag.String("workspace", "", "workspace directory for container operations (defaults to $WORKSPACE or cwd)")
 	enableProcess := flag.Bool("enable-process", true, "enable ProcessService gRPC service")
 	enableFileSystem := flag.Bool("enable-filesystem", true, "enable FileSystemService gRPC service")
+	enableNetwork := flag.Bool("enable-network", true, "enable NetworkService gRPC service")
 	flag.Parse()
 
 	addr := *listen
@@ -74,6 +75,7 @@ func main() {
 		Workspace:        resolvedWorkspace,
 		EnableProcess:    *enableProcess,
 		EnableFileSystem: *enableFileSystem,
+		EnableNetwork:    *enableNetwork,
 	}
 
 	grpcServer, cleanup, err := guest.NewServer(cfg)

@@ -7,6 +7,13 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env-guest` serves `NetworkService.ResolveHosts`: A and AAAA lookups
+  sent straight to the nameservers of the environment's `/etc/resolv.conf`,
+  without `/etc/hosts` or a cache, so the answer is the one the sandbox's DNS
+  relay gives now. It tells NXDOMAIN from an empty answer and from a failure,
+  and asks again over TCP after a truncated UDP reply. `ate-env-api` does not
+  call it yet. `CheckEnvironmentEgress` and the wait for an egress policy
+  change build on it (docs/plans/egress-policy/enforcement.md).
 - `CreateEnvironment` takes an optional `egress_policy` and writes it as the
   actor's Substrate egress policy before `CreateEnvironment` returns, while the actor is suspended. Each rule
   allows `http`, `https` (intercepted: the task image must trust the egress

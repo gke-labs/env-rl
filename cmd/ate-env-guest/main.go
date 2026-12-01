@@ -86,6 +86,7 @@ func main() {
 		Workspace:        *workspace,
 		EnableProcess:    true,
 		EnableFileSystem: true,
+		EnableNetwork:    true,
 	}
 	if *enableTracing {
 		shutdown, err := telemetry.SetupOTel(context.Background(), "ate-env-guest")

@@ -37,10 +37,11 @@ _sym_db = _symbol_database.Default()
 
 
 from google.protobuf import duration_pb2 as google_dot_protobuf_dot_duration__pb2
+from google.protobuf import empty_pb2 as google_dot_protobuf_dot_empty__pb2
 from google.protobuf import timestamp_pb2 as google_dot_protobuf_dot_timestamp__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1a\x61teenv/v1alpha/guest.proto\x12\x0e\x61teenv.v1alpha\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x82\x02\n\x07Process\x12\x12\n\nprocess_id\x18\x01 \x01(\t\x12\x0f\n\x07\x63ommand\x18\x02 \x03(\t\x12\x0b\n\x03pid\x18\x03 \x01(\x05\x12+\n\x05state\x18\x04 \x01(\x0e\x32\x1c.ateenv.v1alpha.ProcessState\x12\x11\n\texit_code\x18\x05 \x01(\x05\x12.\n\nstarted_at\x18\x06 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12/\n\x0b\x66inished_at\x18\x07 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x16\n\ttimed_out\x18\x08 \x01(\x08H\x00\x88\x01\x01\x42\x0c\n\n_timed_out\"!\n\x03TTY\x12\x0c\n\x04rows\x18\x01 \x01(\r\x12\x0c\n\x04\x63ols\x18\x02 \x01(\r\"\x8b\x02\n\x13StartProcessRequest\x12\x0f\n\x07\x63ommand\x18\x01 \x03(\t\x12\x0b\n\x03\x63wd\x18\x02 \x01(\t\x12\x39\n\x03\x65nv\x18\x03 \x03(\x0b\x32,.ateenv.v1alpha.StartProcessRequest.EnvEntry\x12\r\n\x05stdin\x18\x04 \x01(\x08\x12*\n\x07timeout\x18\x05 \x01(\x0b\x32\x19.google.protobuf.Duration\x12 \n\x03tty\x18\x06 \x01(\x0b\x32\x13.ateenv.v1alpha.TTY\x12\x12\n\nrequest_id\x18\x07 \x01(\t\x1a*\n\x08\x45nvEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"\'\n\x11GetProcessRequest\x12\x12\n\nprocess_id\x18\x01 \x01(\t\"n\n\x1aStreamProcessOutputRequest\x12\x12\n\nprocess_id\x18\x01 \x01(\t\x12\x15\n\rstdout_offset\x18\x02 \x01(\x03\x12\x15\n\rstderr_offset\x18\x03 \x01(\x03\x12\x0e\n\x06\x66ollow\x18\x04 \x01(\x08\"f\n\rProcessOutput\x12\x10\n\x06stdout\x18\x01 \x01(\x0cH\x00\x12\x10\n\x06stderr\x18\x02 \x01(\x0cH\x00\x12\'\n\x04\x65xit\x18\x03 \x01(\x0b\x32\x17.ateenv.v1alpha.ProcessH\x00\x42\x08\n\x06output\"K\n\x18WriteProcessInputRequest\x12\x12\n\nprocess_id\x18\x01 \x01(\t\x12\x0c\n\x04\x64\x61ta\x18\x02 \x01(\x0c\x12\r\n\x05\x63lose\x18\x03 \x01(\x08\"2\n\x19WriteProcessInputResponse\x12\x15\n\rbytes_written\x18\x01 \x01(\x03\"R\n\x14SignalProcessRequest\x12\x12\n\nprocess_id\x18\x01 \x01(\t\x12&\n\x06signal\x18\x02 \x01(\x0e\x32\x16.ateenv.v1alpha.Signal\"F\n\x14ResizeProcessRequest\x12\x12\n\nprocess_id\x18\x01 \x01(\t\x12\x0c\n\x04rows\x18\x02 \x01(\r\x12\x0c\n\x04\x63ols\x18\x03 \x01(\r\"\x17\n\x15ResizeProcessResponse\"-\n\x0fReadFileRequest\x12\x0c\n\x04path\x18\x01 \x01(\t\x12\x0c\n\x04mode\x18\x02 \x01(\r\"!\n\x10ReadFileResponse\x12\r\n\x05\x63hunk\x18\x01 \x01(\x0c\"R\n\x10WriteFileRequest\x12\x0c\n\x04path\x18\x01 \x01(\t\x12\x0c\n\x04mode\x18\x02 \x01(\r\x12\x13\n\x0bseek_offset\x18\x03 \x01(\x03\x12\r\n\x05\x63hunk\x18\x04 \x01(\x0c\"*\n\x11WriteFileResponse\x12\x15\n\rbytes_written\x18\x01 \x01(\x03*b\n\x0cProcessState\x12\x1d\n\x19PROCESS_STATE_UNSPECIFIED\x10\x00\x12\x19\n\x15PROCESS_STATE_RUNNING\x10\x01\x12\x18\n\x14PROCESS_STATE_EXITED\x10\x02*\x87\x04\n\x06Signal\x12\x16\n\x12SIGNAL_UNSPECIFIED\x10\x00\x12\x0e\n\nSIGNAL_HUP\x10\x01\x12\x0e\n\nSIGNAL_INT\x10\x02\x12\x0f\n\x0bSIGNAL_QUIT\x10\x03\x12\x0e\n\nSIGNAL_ILL\x10\x04\x12\x0f\n\x0bSIGNAL_TRAP\x10\x05\x12\x0f\n\x0bSIGNAL_ABRT\x10\x06\x12\x0e\n\nSIGNAL_BUS\x10\x07\x12\x0e\n\nSIGNAL_FPE\x10\x08\x12\x0f\n\x0bSIGNAL_KILL\x10\t\x12\x0f\n\x0bSIGNAL_USR1\x10\n\x12\x0f\n\x0bSIGNAL_SEGV\x10\x0b\x12\x0f\n\x0bSIGNAL_USR2\x10\x0c\x12\x0f\n\x0bSIGNAL_PIPE\x10\r\x12\x0f\n\x0bSIGNAL_ALRM\x10\x0e\x12\x0f\n\x0bSIGNAL_TERM\x10\x0f\x12\x0f\n\x0bSIGNAL_CHLD\x10\x11\x12\x0f\n\x0bSIGNAL_CONT\x10\x12\x12\x0f\n\x0bSIGNAL_STOP\x10\x13\x12\x0f\n\x0bSIGNAL_TSTP\x10\x14\x12\x0f\n\x0bSIGNAL_TTIN\x10\x15\x12\x0f\n\x0bSIGNAL_TTOU\x10\x16\x12\x0e\n\nSIGNAL_URG\x10\x17\x12\x0f\n\x0bSIGNAL_XCPU\x10\x18\x12\x0f\n\x0bSIGNAL_XFSZ\x10\x19\x12\x11\n\rSIGNAL_VTALRM\x10\x1a\x12\x0f\n\x0bSIGNAL_PROF\x10\x1b\x12\x10\n\x0cSIGNAL_WINCH\x10\x1c\x12\r\n\tSIGNAL_IO\x10\x1d\x12\x0e\n\nSIGNAL_SYS\x10\x1f\x32\xa6\x04\n\x0eProcessService\x12L\n\x0cStartProcess\x12#.ateenv.v1alpha.StartProcessRequest\x1a\x17.ateenv.v1alpha.Process\x12H\n\nGetProcess\x12!.ateenv.v1alpha.GetProcessRequest\x1a\x17.ateenv.v1alpha.Process\x12\x62\n\x13StreamProcessOutput\x12*.ateenv.v1alpha.StreamProcessOutputRequest\x1a\x1d.ateenv.v1alpha.ProcessOutput0\x01\x12j\n\x11WriteProcessInput\x12(.ateenv.v1alpha.WriteProcessInputRequest\x1a).ateenv.v1alpha.WriteProcessInputResponse(\x01\x12N\n\rSignalProcess\x12$.ateenv.v1alpha.SignalProcessRequest\x1a\x17.ateenv.v1alpha.Process\x12\\\n\rResizeProcess\x12$.ateenv.v1alpha.ResizeProcessRequest\x1a%.ateenv.v1alpha.ResizeProcessResponse2\xb8\x01\n\x11\x46ileSystemService\x12O\n\x08ReadFile\x12\x1f.ateenv.v1alpha.ReadFileRequest\x1a .ateenv.v1alpha.ReadFileResponse0\x01\x12R\n\tWriteFile\x12 .ateenv.v1alpha.WriteFileRequest\x1a!.ateenv.v1alpha.WriteFileResponse(\x01\x42\x43ZAgithub.com/agent-substrate/env/proto/ateenv/v1alpha;ateenvv1alphab\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1a\x61teenv/v1alpha/guest.proto\x12\x0e\x61teenv.v1alpha\x1a\x1egoogle/protobuf/duration.proto\x1a\x1bgoogle/protobuf/empty.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x82\x02\n\x07Process\x12\x12\n\nprocess_id\x18\x01 \x01(\t\x12\x0f\n\x07\x63ommand\x18\x02 \x03(\t\x12\x0b\n\x03pid\x18\x03 \x01(\x05\x12+\n\x05state\x18\x04 \x01(\x0e\x32\x1c.ateenv.v1alpha.ProcessState\x12\x11\n\texit_code\x18\x05 \x01(\x05\x12.\n\nstarted_at\x18\x06 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12/\n\x0b\x66inished_at\x18\x07 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x16\n\ttimed_out\x18\x08 \x01(\x08H\x00\x88\x01\x01\x42\x0c\n\n_timed_out\"!\n\x03TTY\x12\x0c\n\x04rows\x18\x01 \x01(\r\x12\x0c\n\x04\x63ols\x18\x02 \x01(\r\"\x8b\x02\n\x13StartProcessRequest\x12\x0f\n\x07\x63ommand\x18\x01 \x03(\t\x12\x0b\n\x03\x63wd\x18\x02 \x01(\t\x12\x39\n\x03\x65nv\x18\x03 \x03(\x0b\x32,.ateenv.v1alpha.StartProcessRequest.EnvEntry\x12\r\n\x05stdin\x18\x04 \x01(\x08\x12*\n\x07timeout\x18\x05 \x01(\x0b\x32\x19.google.protobuf.Duration\x12 \n\x03tty\x18\x06 \x01(\x0b\x32\x13.ateenv.v1alpha.TTY\x12\x12\n\nrequest_id\x18\x07 \x01(\t\x1a*\n\x08\x45nvEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\t:\x02\x38\x01\"\'\n\x11GetProcessRequest\x12\x12\n\nprocess_id\x18\x01 \x01(\t\"n\n\x1aStreamProcessOutputRequest\x12\x12\n\nprocess_id\x18\x01 \x01(\t\x12\x15\n\rstdout_offset\x18\x02 \x01(\x03\x12\x15\n\rstderr_offset\x18\x03 \x01(\x03\x12\x0e\n\x06\x66ollow\x18\x04 \x01(\x08\"f\n\rProcessOutput\x12\x10\n\x06stdout\x18\x01 \x01(\x0cH\x00\x12\x10\n\x06stderr\x18\x02 \x01(\x0cH\x00\x12\'\n\x04\x65xit\x18\x03 \x01(\x0b\x32\x17.ateenv.v1alpha.ProcessH\x00\x42\x08\n\x06output\"K\n\x18WriteProcessInputRequest\x12\x12\n\nprocess_id\x18\x01 \x01(\t\x12\x0c\n\x04\x64\x61ta\x18\x02 \x01(\x0c\x12\r\n\x05\x63lose\x18\x03 \x01(\x08\"2\n\x19WriteProcessInputResponse\x12\x15\n\rbytes_written\x18\x01 \x01(\x03\"R\n\x14SignalProcessRequest\x12\x12\n\nprocess_id\x18\x01 \x01(\t\x12&\n\x06signal\x18\x02 \x01(\x0e\x32\x16.ateenv.v1alpha.Signal\"F\n\x14ResizeProcessRequest\x12\x12\n\nprocess_id\x18\x01 \x01(\t\x12\x0c\n\x04rows\x18\x02 \x01(\r\x12\x0c\n\x04\x63ols\x18\x03 \x01(\r\"\x17\n\x15ResizeProcessResponse\"-\n\x0fReadFileRequest\x12\x0c\n\x04path\x18\x01 \x01(\t\x12\x0c\n\x04mode\x18\x02 \x01(\r\"!\n\x10ReadFileResponse\x12\r\n\x05\x63hunk\x18\x01 \x01(\x0c\"R\n\x10WriteFileRequest\x12\x0c\n\x04path\x18\x01 \x01(\t\x12\x0c\n\x04mode\x18\x02 \x01(\r\x12\x13\n\x0bseek_offset\x18\x03 \x01(\x03\x12\r\n\x05\x63hunk\x18\x04 \x01(\x0c\"*\n\x11WriteFileResponse\x12\x15\n\rbytes_written\x18\x01 \x01(\x03\"(\n\x13ResolveHostsRequest\x12\x11\n\thostnames\x18\x01 \x03(\t\"G\n\x14ResolveHostsResponse\x12/\n\x07results\x18\x01 \x03(\x0b\x32\x1e.ateenv.v1alpha.HostResolution\"\xc7\x01\n\x0eHostResolution\x12\x10\n\x08hostname\x18\x01 \x01(\t\x12.\n\taddresses\x18\x02 \x01(\x0b\x32\x19.ateenv.v1alpha.AddressesH\x00\x12*\n\x08nxdomain\x18\x03 \x01(\x0b\x32\x16.google.protobuf.EmptyH\x00\x12,\n\nno_records\x18\x04 \x01(\x0b\x32\x16.google.protobuf.EmptyH\x00\x12\x0f\n\x05\x65rror\x18\x05 \x01(\tH\x00\x42\x08\n\x06result\"\x18\n\tAddresses\x12\x0b\n\x03ips\x18\x01 \x03(\t*b\n\x0cProcessState\x12\x1d\n\x19PROCESS_STATE_UNSPECIFIED\x10\x00\x12\x19\n\x15PROCESS_STATE_RUNNING\x10\x01\x12\x18\n\x14PROCESS_STATE_EXITED\x10\x02*\x87\x04\n\x06Signal\x12\x16\n\x12SIGNAL_UNSPECIFIED\x10\x00\x12\x0e\n\nSIGNAL_HUP\x10\x01\x12\x0e\n\nSIGNAL_INT\x10\x02\x12\x0f\n\x0bSIGNAL_QUIT\x10\x03\x12\x0e\n\nSIGNAL_ILL\x10\x04\x12\x0f\n\x0bSIGNAL_TRAP\x10\x05\x12\x0f\n\x0bSIGNAL_ABRT\x10\x06\x12\x0e\n\nSIGNAL_BUS\x10\x07\x12\x0e\n\nSIGNAL_FPE\x10\x08\x12\x0f\n\x0bSIGNAL_KILL\x10\t\x12\x0f\n\x0bSIGNAL_USR1\x10\n\x12\x0f\n\x0bSIGNAL_SEGV\x10\x0b\x12\x0f\n\x0bSIGNAL_USR2\x10\x0c\x12\x0f\n\x0bSIGNAL_PIPE\x10\r\x12\x0f\n\x0bSIGNAL_ALRM\x10\x0e\x12\x0f\n\x0bSIGNAL_TERM\x10\x0f\x12\x0f\n\x0bSIGNAL_CHLD\x10\x11\x12\x0f\n\x0bSIGNAL_CONT\x10\x12\x12\x0f\n\x0bSIGNAL_STOP\x10\x13\x12\x0f\n\x0bSIGNAL_TSTP\x10\x14\x12\x0f\n\x0bSIGNAL_TTIN\x10\x15\x12\x0f\n\x0bSIGNAL_TTOU\x10\x16\x12\x0e\n\nSIGNAL_URG\x10\x17\x12\x0f\n\x0bSIGNAL_XCPU\x10\x18\x12\x0f\n\x0bSIGNAL_XFSZ\x10\x19\x12\x11\n\rSIGNAL_VTALRM\x10\x1a\x12\x0f\n\x0bSIGNAL_PROF\x10\x1b\x12\x10\n\x0cSIGNAL_WINCH\x10\x1c\x12\r\n\tSIGNAL_IO\x10\x1d\x12\x0e\n\nSIGNAL_SYS\x10\x1f\x32\xa6\x04\n\x0eProcessService\x12L\n\x0cStartProcess\x12#.ateenv.v1alpha.StartProcessRequest\x1a\x17.ateenv.v1alpha.Process\x12H\n\nGetProcess\x12!.ateenv.v1alpha.GetProcessRequest\x1a\x17.ateenv.v1alpha.Process\x12\x62\n\x13StreamProcessOutput\x12*.ateenv.v1alpha.StreamProcessOutputRequest\x1a\x1d.ateenv.v1alpha.ProcessOutput0\x01\x12j\n\x11WriteProcessInput\x12(.ateenv.v1alpha.WriteProcessInputRequest\x1a).ateenv.v1alpha.WriteProcessInputResponse(\x01\x12N\n\rSignalProcess\x12$.ateenv.v1alpha.SignalProcessRequest\x1a\x17.ateenv.v1alpha.Process\x12\\\n\rResizeProcess\x12$.ateenv.v1alpha.ResizeProcessRequest\x1a%.ateenv.v1alpha.ResizeProcessResponse2\xb8\x01\n\x11\x46ileSystemService\x12O\n\x08ReadFile\x12\x1f.ateenv.v1alpha.ReadFileRequest\x1a .ateenv.v1alpha.ReadFileResponse0\x01\x12R\n\tWriteFile\x12 .ateenv.v1alpha.WriteFileRequest\x1a!.ateenv.v1alpha.WriteFileResponse(\x01\x32k\n\x0eNetworkService\x12Y\n\x0cResolveHosts\x12#.ateenv.v1alpha.ResolveHostsRequest\x1a$.ateenv.v1alpha.ResolveHostsResponseBCZAgithub.com/agent-substrate/env/proto/ateenv/v1alpha;ateenvv1alphab\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -50,44 +51,54 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['DESCRIPTOR']._serialized_options = b'ZAgithub.com/agent-substrate/env/proto/ateenv/v1alpha;ateenvv1alpha'
   _globals['_STARTPROCESSREQUEST_ENVENTRY']._loaded_options = None
   _globals['_STARTPROCESSREQUEST_ENVENTRY']._serialized_options = b'8\001'
-  _globals['_PROCESSSTATE']._serialized_start=1454
-  _globals['_PROCESSSTATE']._serialized_end=1552
-  _globals['_SIGNAL']._serialized_start=1555
-  _globals['_SIGNAL']._serialized_end=2074
-  _globals['_PROCESS']._serialized_start=112
-  _globals['_PROCESS']._serialized_end=370
-  _globals['_TTY']._serialized_start=372
-  _globals['_TTY']._serialized_end=405
-  _globals['_STARTPROCESSREQUEST']._serialized_start=408
-  _globals['_STARTPROCESSREQUEST']._serialized_end=675
-  _globals['_STARTPROCESSREQUEST_ENVENTRY']._serialized_start=633
-  _globals['_STARTPROCESSREQUEST_ENVENTRY']._serialized_end=675
-  _globals['_GETPROCESSREQUEST']._serialized_start=677
-  _globals['_GETPROCESSREQUEST']._serialized_end=716
-  _globals['_STREAMPROCESSOUTPUTREQUEST']._serialized_start=718
-  _globals['_STREAMPROCESSOUTPUTREQUEST']._serialized_end=828
-  _globals['_PROCESSOUTPUT']._serialized_start=830
-  _globals['_PROCESSOUTPUT']._serialized_end=932
-  _globals['_WRITEPROCESSINPUTREQUEST']._serialized_start=934
-  _globals['_WRITEPROCESSINPUTREQUEST']._serialized_end=1009
-  _globals['_WRITEPROCESSINPUTRESPONSE']._serialized_start=1011
-  _globals['_WRITEPROCESSINPUTRESPONSE']._serialized_end=1061
-  _globals['_SIGNALPROCESSREQUEST']._serialized_start=1063
-  _globals['_SIGNALPROCESSREQUEST']._serialized_end=1145
-  _globals['_RESIZEPROCESSREQUEST']._serialized_start=1147
-  _globals['_RESIZEPROCESSREQUEST']._serialized_end=1217
-  _globals['_RESIZEPROCESSRESPONSE']._serialized_start=1219
-  _globals['_RESIZEPROCESSRESPONSE']._serialized_end=1242
-  _globals['_READFILEREQUEST']._serialized_start=1244
-  _globals['_READFILEREQUEST']._serialized_end=1289
-  _globals['_READFILERESPONSE']._serialized_start=1291
-  _globals['_READFILERESPONSE']._serialized_end=1324
-  _globals['_WRITEFILEREQUEST']._serialized_start=1326
-  _globals['_WRITEFILEREQUEST']._serialized_end=1408
-  _globals['_WRITEFILERESPONSE']._serialized_start=1410
-  _globals['_WRITEFILERESPONSE']._serialized_end=1452
-  _globals['_PROCESSSERVICE']._serialized_start=2077
-  _globals['_PROCESSSERVICE']._serialized_end=2627
-  _globals['_FILESYSTEMSERVICE']._serialized_start=2630
-  _globals['_FILESYSTEMSERVICE']._serialized_end=2814
+  _globals['_PROCESSSTATE']._serialized_start=1826
+  _globals['_PROCESSSTATE']._serialized_end=1924
+  _globals['_SIGNAL']._serialized_start=1927
+  _globals['_SIGNAL']._serialized_end=2446
+  _globals['_PROCESS']._serialized_start=141
+  _globals['_PROCESS']._serialized_end=399
+  _globals['_TTY']._serialized_start=401
+  _globals['_TTY']._serialized_end=434
+  _globals['_STARTPROCESSREQUEST']._serialized_start=437
+  _globals['_STARTPROCESSREQUEST']._serialized_end=704
+  _globals['_STARTPROCESSREQUEST_ENVENTRY']._serialized_start=662
+  _globals['_STARTPROCESSREQUEST_ENVENTRY']._serialized_end=704
+  _globals['_GETPROCESSREQUEST']._serialized_start=706
+  _globals['_GETPROCESSREQUEST']._serialized_end=745
+  _globals['_STREAMPROCESSOUTPUTREQUEST']._serialized_start=747
+  _globals['_STREAMPROCESSOUTPUTREQUEST']._serialized_end=857
+  _globals['_PROCESSOUTPUT']._serialized_start=859
+  _globals['_PROCESSOUTPUT']._serialized_end=961
+  _globals['_WRITEPROCESSINPUTREQUEST']._serialized_start=963
+  _globals['_WRITEPROCESSINPUTREQUEST']._serialized_end=1038
+  _globals['_WRITEPROCESSINPUTRESPONSE']._serialized_start=1040
+  _globals['_WRITEPROCESSINPUTRESPONSE']._serialized_end=1090
+  _globals['_SIGNALPROCESSREQUEST']._serialized_start=1092
+  _globals['_SIGNALPROCESSREQUEST']._serialized_end=1174
+  _globals['_RESIZEPROCESSREQUEST']._serialized_start=1176
+  _globals['_RESIZEPROCESSREQUEST']._serialized_end=1246
+  _globals['_RESIZEPROCESSRESPONSE']._serialized_start=1248
+  _globals['_RESIZEPROCESSRESPONSE']._serialized_end=1271
+  _globals['_READFILEREQUEST']._serialized_start=1273
+  _globals['_READFILEREQUEST']._serialized_end=1318
+  _globals['_READFILERESPONSE']._serialized_start=1320
+  _globals['_READFILERESPONSE']._serialized_end=1353
+  _globals['_WRITEFILEREQUEST']._serialized_start=1355
+  _globals['_WRITEFILEREQUEST']._serialized_end=1437
+  _globals['_WRITEFILERESPONSE']._serialized_start=1439
+  _globals['_WRITEFILERESPONSE']._serialized_end=1481
+  _globals['_RESOLVEHOSTSREQUEST']._serialized_start=1483
+  _globals['_RESOLVEHOSTSREQUEST']._serialized_end=1523
+  _globals['_RESOLVEHOSTSRESPONSE']._serialized_start=1525
+  _globals['_RESOLVEHOSTSRESPONSE']._serialized_end=1596
+  _globals['_HOSTRESOLUTION']._serialized_start=1599
+  _globals['_HOSTRESOLUTION']._serialized_end=1798
+  _globals['_ADDRESSES']._serialized_start=1800
+  _globals['_ADDRESSES']._serialized_end=1824
+  _globals['_PROCESSSERVICE']._serialized_start=2449
+  _globals['_PROCESSSERVICE']._serialized_end=2999
+  _globals['_FILESYSTEMSERVICE']._serialized_start=3002
+  _globals['_FILESYSTEMSERVICE']._serialized_end=3186
+  _globals['_NETWORKSERVICE']._serialized_start=3188
+  _globals['_NETWORKSERVICE']._serialized_end=3295
 # @@protoc_insertion_point(module_scope)

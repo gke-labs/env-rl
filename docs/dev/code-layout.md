@@ -34,6 +34,7 @@ internal/
 guest/
   server.go              # Guest gRPC server listener configuration
   filesystem/            # FileSystemService: workspace-confined file streaming (DefaultReadBufferSize = 64 KiB)
+  network/               # NetworkService: DNS lookups to the nameservers of /etc/resolv.conf, without /etc/hosts
   process/               # ProcessService: process tracker, PTY allocator, signal delivery, log spools
 proto/ateenv/v1alpha/
   env.proto, guest.proto # EnvironmentService, ProcessService, FileSystemService protobuf definitions

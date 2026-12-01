@@ -30,6 +30,7 @@ import (
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	durationpb "google.golang.org/protobuf/types/known/durationpb"
+	emptypb "google.golang.org/protobuf/types/known/emptypb"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	reflect "reflect"
 	sync "sync"
@@ -1231,11 +1232,281 @@ func (x *WriteFileResponse) GetBytesWritten() int64 {
 	return 0
 }
 
+// Request to resolve hostnames inside the environment.
+type ResolveHostsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// DNS names, at most 256. A trailing dot is allowed. Each is queried as
+	// an absolute name: no search domain is added.
+	Hostnames     []string `protobuf:"bytes,1,rep,name=hostnames,proto3" json:"hostnames,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResolveHostsRequest) Reset() {
+	*x = ResolveHostsRequest{}
+	mi := &file_proto_ateenv_v1alpha_guest_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResolveHostsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResolveHostsRequest) ProtoMessage() {}
+
+func (x *ResolveHostsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_ateenv_v1alpha_guest_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResolveHostsRequest.ProtoReflect.Descriptor instead.
+func (*ResolveHostsRequest) Descriptor() ([]byte, []int) {
+	return file_proto_ateenv_v1alpha_guest_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *ResolveHostsRequest) GetHostnames() []string {
+	if x != nil {
+		return x.Hostnames
+	}
+	return nil
+}
+
+// The resolution of each requested hostname.
+type ResolveHostsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// One per requested hostname, in request order.
+	Results       []*HostResolution `protobuf:"bytes,1,rep,name=results,proto3" json:"results,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResolveHostsResponse) Reset() {
+	*x = ResolveHostsResponse{}
+	mi := &file_proto_ateenv_v1alpha_guest_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResolveHostsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResolveHostsResponse) ProtoMessage() {}
+
+func (x *ResolveHostsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_ateenv_v1alpha_guest_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResolveHostsResponse.ProtoReflect.Descriptor instead.
+func (*ResolveHostsResponse) Descriptor() ([]byte, []int) {
+	return file_proto_ateenv_v1alpha_guest_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *ResolveHostsResponse) GetResults() []*HostResolution {
+	if x != nil {
+		return x.Results
+	}
+	return nil
+}
+
+// The answers to the A and AAAA queries of one hostname, combined: addresses
+// when either returned a record, else error when either failed, else
+// no_records when either returned NOERROR with no record, else nxdomain (both
+// returned NXDOMAIN).
+type HostResolution struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The hostname as requested.
+	Hostname string `protobuf:"bytes,1,opt,name=hostname,proto3" json:"hostname,omitempty"`
+	// Types that are valid to be assigned to Result:
+	//
+	//	*HostResolution_Addresses
+	//	*HostResolution_Nxdomain
+	//	*HostResolution_NoRecords
+	//	*HostResolution_Error
+	Result        isHostResolution_Result `protobuf_oneof:"result"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HostResolution) Reset() {
+	*x = HostResolution{}
+	mi := &file_proto_ateenv_v1alpha_guest_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HostResolution) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HostResolution) ProtoMessage() {}
+
+func (x *HostResolution) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_ateenv_v1alpha_guest_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HostResolution.ProtoReflect.Descriptor instead.
+func (*HostResolution) Descriptor() ([]byte, []int) {
+	return file_proto_ateenv_v1alpha_guest_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *HostResolution) GetHostname() string {
+	if x != nil {
+		return x.Hostname
+	}
+	return ""
+}
+
+func (x *HostResolution) GetResult() isHostResolution_Result {
+	if x != nil {
+		return x.Result
+	}
+	return nil
+}
+
+func (x *HostResolution) GetAddresses() *Addresses {
+	if x != nil {
+		if x, ok := x.Result.(*HostResolution_Addresses); ok {
+			return x.Addresses
+		}
+	}
+	return nil
+}
+
+func (x *HostResolution) GetNxdomain() *emptypb.Empty {
+	if x != nil {
+		if x, ok := x.Result.(*HostResolution_Nxdomain); ok {
+			return x.Nxdomain
+		}
+	}
+	return nil
+}
+
+func (x *HostResolution) GetNoRecords() *emptypb.Empty {
+	if x != nil {
+		if x, ok := x.Result.(*HostResolution_NoRecords); ok {
+			return x.NoRecords
+		}
+	}
+	return nil
+}
+
+func (x *HostResolution) GetError() string {
+	if x != nil {
+		if x, ok := x.Result.(*HostResolution_Error); ok {
+			return x.Error
+		}
+	}
+	return ""
+}
+
+type isHostResolution_Result interface {
+	isHostResolution_Result()
+}
+
+type HostResolution_Addresses struct {
+	// The A and AAAA records of the answers.
+	Addresses *Addresses `protobuf:"bytes,2,opt,name=addresses,proto3,oneof"`
+}
+
+type HostResolution_Nxdomain struct {
+	// Both queries answered NXDOMAIN: the name does not exist, or the
+	// sandbox's DNS relay denies it.
+	Nxdomain *emptypb.Empty `protobuf:"bytes,3,opt,name=nxdomain,proto3,oneof"`
+}
+
+type HostResolution_NoRecords struct {
+	// NOERROR with no A or AAAA record.
+	NoRecords *emptypb.Empty `protobuf:"bytes,4,opt,name=no_records,json=noRecords,proto3,oneof"`
+}
+
+type HostResolution_Error struct {
+	// Any other failure, such as a timeout or SERVFAIL.
+	Error string `protobuf:"bytes,5,opt,name=error,proto3,oneof"`
+}
+
+func (*HostResolution_Addresses) isHostResolution_Result() {}
+
+func (*HostResolution_Nxdomain) isHostResolution_Result() {}
+
+func (*HostResolution_NoRecords) isHostResolution_Result() {}
+
+func (*HostResolution_Error) isHostResolution_Result() {}
+
+// IP addresses, in text form.
+type Addresses struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Ips           []string               `protobuf:"bytes,1,rep,name=ips,proto3" json:"ips,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *Addresses) Reset() {
+	*x = Addresses{}
+	mi := &file_proto_ateenv_v1alpha_guest_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *Addresses) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*Addresses) ProtoMessage() {}
+
+func (x *Addresses) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_ateenv_v1alpha_guest_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use Addresses.ProtoReflect.Descriptor instead.
+func (*Addresses) Descriptor() ([]byte, []int) {
+	return file_proto_ateenv_v1alpha_guest_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *Addresses) GetIps() []string {
+	if x != nil {
+		return x.Ips
+	}
+	return nil
+}
+
 var File_proto_ateenv_v1alpha_guest_proto protoreflect.FileDescriptor
 
 const file_proto_ateenv_v1alpha_guest_proto_rawDesc = "" +
 	"\n" +
-	" proto/ateenv/v1alpha/guest.proto\x12\x0eateenv.v1alpha\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xcd\x02\n" +
+	" proto/ateenv/v1alpha/guest.proto\x12\x0eateenv.v1alpha\x1a\x1egoogle/protobuf/duration.proto\x1a\x1bgoogle/protobuf/empty.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xcd\x02\n" +
 	"\aProcess\x12\x1d\n" +
 	"\n" +
 	"process_id\x18\x01 \x01(\tR\tprocessId\x12\x18\n" +
@@ -1308,7 +1579,21 @@ const file_proto_ateenv_v1alpha_guest_proto_rawDesc = "" +
 	"seekOffset\x12\x14\n" +
 	"\x05chunk\x18\x04 \x01(\fR\x05chunk\"8\n" +
 	"\x11WriteFileResponse\x12#\n" +
-	"\rbytes_written\x18\x01 \x01(\x03R\fbytesWritten*b\n" +
+	"\rbytes_written\x18\x01 \x01(\x03R\fbytesWritten\"3\n" +
+	"\x13ResolveHostsRequest\x12\x1c\n" +
+	"\thostnames\x18\x01 \x03(\tR\thostnames\"P\n" +
+	"\x14ResolveHostsResponse\x128\n" +
+	"\aresults\x18\x01 \x03(\v2\x1e.ateenv.v1alpha.HostResolutionR\aresults\"\xf8\x01\n" +
+	"\x0eHostResolution\x12\x1a\n" +
+	"\bhostname\x18\x01 \x01(\tR\bhostname\x129\n" +
+	"\taddresses\x18\x02 \x01(\v2\x19.ateenv.v1alpha.AddressesH\x00R\taddresses\x124\n" +
+	"\bnxdomain\x18\x03 \x01(\v2\x16.google.protobuf.EmptyH\x00R\bnxdomain\x127\n" +
+	"\n" +
+	"no_records\x18\x04 \x01(\v2\x16.google.protobuf.EmptyH\x00R\tnoRecords\x12\x16\n" +
+	"\x05error\x18\x05 \x01(\tH\x00R\x05errorB\b\n" +
+	"\x06result\"\x1d\n" +
+	"\tAddresses\x12\x10\n" +
+	"\x03ips\x18\x01 \x03(\tR\x03ips*b\n" +
 	"\fProcessState\x12\x1d\n" +
 	"\x19PROCESS_STATE_UNSPECIFIED\x10\x00\x12\x19\n" +
 	"\x15PROCESS_STATE_RUNNING\x10\x01\x12\x18\n" +
@@ -1362,7 +1647,9 @@ const file_proto_ateenv_v1alpha_guest_proto_rawDesc = "" +
 	"\rResizeProcess\x12$.ateenv.v1alpha.ResizeProcessRequest\x1a%.ateenv.v1alpha.ResizeProcessResponse2\xb8\x01\n" +
 	"\x11FileSystemService\x12O\n" +
 	"\bReadFile\x12\x1f.ateenv.v1alpha.ReadFileRequest\x1a .ateenv.v1alpha.ReadFileResponse0\x01\x12R\n" +
-	"\tWriteFile\x12 .ateenv.v1alpha.WriteFileRequest\x1a!.ateenv.v1alpha.WriteFileResponse(\x01BCZAgithub.com/agent-substrate/env/proto/ateenv/v1alpha;ateenvv1alphab\x06proto3"
+	"\tWriteFile\x12 .ateenv.v1alpha.WriteFileRequest\x1a!.ateenv.v1alpha.WriteFileResponse(\x012k\n" +
+	"\x0eNetworkService\x12Y\n" +
+	"\fResolveHosts\x12#.ateenv.v1alpha.ResolveHostsRequest\x1a$.ateenv.v1alpha.ResolveHostsResponseBCZAgithub.com/agent-substrate/env/proto/ateenv/v1alpha;ateenvv1alphab\x06proto3"
 
 var (
 	file_proto_ateenv_v1alpha_guest_proto_rawDescOnce sync.Once
@@ -1377,7 +1664,7 @@ func file_proto_ateenv_v1alpha_guest_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_ateenv_v1alpha_guest_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_proto_ateenv_v1alpha_guest_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
+var file_proto_ateenv_v1alpha_guest_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_proto_ateenv_v1alpha_guest_proto_goTypes = []any{
 	(ProcessState)(0),                  // 0: ateenv.v1alpha.ProcessState
 	(Signal)(0),                        // 1: ateenv.v1alpha.Signal
@@ -1396,40 +1683,51 @@ var file_proto_ateenv_v1alpha_guest_proto_goTypes = []any{
 	(*ReadFileResponse)(nil),           // 14: ateenv.v1alpha.ReadFileResponse
 	(*WriteFileRequest)(nil),           // 15: ateenv.v1alpha.WriteFileRequest
 	(*WriteFileResponse)(nil),          // 16: ateenv.v1alpha.WriteFileResponse
-	nil,                                // 17: ateenv.v1alpha.StartProcessRequest.EnvEntry
-	(*timestamppb.Timestamp)(nil),      // 18: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),        // 19: google.protobuf.Duration
+	(*ResolveHostsRequest)(nil),        // 17: ateenv.v1alpha.ResolveHostsRequest
+	(*ResolveHostsResponse)(nil),       // 18: ateenv.v1alpha.ResolveHostsResponse
+	(*HostResolution)(nil),             // 19: ateenv.v1alpha.HostResolution
+	(*Addresses)(nil),                  // 20: ateenv.v1alpha.Addresses
+	nil,                                // 21: ateenv.v1alpha.StartProcessRequest.EnvEntry
+	(*timestamppb.Timestamp)(nil),      // 22: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),        // 23: google.protobuf.Duration
+	(*emptypb.Empty)(nil),              // 24: google.protobuf.Empty
 }
 var file_proto_ateenv_v1alpha_guest_proto_depIdxs = []int32{
 	0,  // 0: ateenv.v1alpha.Process.state:type_name -> ateenv.v1alpha.ProcessState
-	18, // 1: ateenv.v1alpha.Process.started_at:type_name -> google.protobuf.Timestamp
-	18, // 2: ateenv.v1alpha.Process.finished_at:type_name -> google.protobuf.Timestamp
-	17, // 3: ateenv.v1alpha.StartProcessRequest.env:type_name -> ateenv.v1alpha.StartProcessRequest.EnvEntry
-	19, // 4: ateenv.v1alpha.StartProcessRequest.timeout:type_name -> google.protobuf.Duration
+	22, // 1: ateenv.v1alpha.Process.started_at:type_name -> google.protobuf.Timestamp
+	22, // 2: ateenv.v1alpha.Process.finished_at:type_name -> google.protobuf.Timestamp
+	21, // 3: ateenv.v1alpha.StartProcessRequest.env:type_name -> ateenv.v1alpha.StartProcessRequest.EnvEntry
+	23, // 4: ateenv.v1alpha.StartProcessRequest.timeout:type_name -> google.protobuf.Duration
 	3,  // 5: ateenv.v1alpha.StartProcessRequest.tty:type_name -> ateenv.v1alpha.TTY
 	2,  // 6: ateenv.v1alpha.ProcessOutput.exit:type_name -> ateenv.v1alpha.Process
 	1,  // 7: ateenv.v1alpha.SignalProcessRequest.signal:type_name -> ateenv.v1alpha.Signal
-	4,  // 8: ateenv.v1alpha.ProcessService.StartProcess:input_type -> ateenv.v1alpha.StartProcessRequest
-	5,  // 9: ateenv.v1alpha.ProcessService.GetProcess:input_type -> ateenv.v1alpha.GetProcessRequest
-	6,  // 10: ateenv.v1alpha.ProcessService.StreamProcessOutput:input_type -> ateenv.v1alpha.StreamProcessOutputRequest
-	8,  // 11: ateenv.v1alpha.ProcessService.WriteProcessInput:input_type -> ateenv.v1alpha.WriteProcessInputRequest
-	10, // 12: ateenv.v1alpha.ProcessService.SignalProcess:input_type -> ateenv.v1alpha.SignalProcessRequest
-	11, // 13: ateenv.v1alpha.ProcessService.ResizeProcess:input_type -> ateenv.v1alpha.ResizeProcessRequest
-	13, // 14: ateenv.v1alpha.FileSystemService.ReadFile:input_type -> ateenv.v1alpha.ReadFileRequest
-	15, // 15: ateenv.v1alpha.FileSystemService.WriteFile:input_type -> ateenv.v1alpha.WriteFileRequest
-	2,  // 16: ateenv.v1alpha.ProcessService.StartProcess:output_type -> ateenv.v1alpha.Process
-	2,  // 17: ateenv.v1alpha.ProcessService.GetProcess:output_type -> ateenv.v1alpha.Process
-	7,  // 18: ateenv.v1alpha.ProcessService.StreamProcessOutput:output_type -> ateenv.v1alpha.ProcessOutput
-	9,  // 19: ateenv.v1alpha.ProcessService.WriteProcessInput:output_type -> ateenv.v1alpha.WriteProcessInputResponse
-	2,  // 20: ateenv.v1alpha.ProcessService.SignalProcess:output_type -> ateenv.v1alpha.Process
-	12, // 21: ateenv.v1alpha.ProcessService.ResizeProcess:output_type -> ateenv.v1alpha.ResizeProcessResponse
-	14, // 22: ateenv.v1alpha.FileSystemService.ReadFile:output_type -> ateenv.v1alpha.ReadFileResponse
-	16, // 23: ateenv.v1alpha.FileSystemService.WriteFile:output_type -> ateenv.v1alpha.WriteFileResponse
-	16, // [16:24] is the sub-list for method output_type
-	8,  // [8:16] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	19, // 8: ateenv.v1alpha.ResolveHostsResponse.results:type_name -> ateenv.v1alpha.HostResolution
+	20, // 9: ateenv.v1alpha.HostResolution.addresses:type_name -> ateenv.v1alpha.Addresses
+	24, // 10: ateenv.v1alpha.HostResolution.nxdomain:type_name -> google.protobuf.Empty
+	24, // 11: ateenv.v1alpha.HostResolution.no_records:type_name -> google.protobuf.Empty
+	4,  // 12: ateenv.v1alpha.ProcessService.StartProcess:input_type -> ateenv.v1alpha.StartProcessRequest
+	5,  // 13: ateenv.v1alpha.ProcessService.GetProcess:input_type -> ateenv.v1alpha.GetProcessRequest
+	6,  // 14: ateenv.v1alpha.ProcessService.StreamProcessOutput:input_type -> ateenv.v1alpha.StreamProcessOutputRequest
+	8,  // 15: ateenv.v1alpha.ProcessService.WriteProcessInput:input_type -> ateenv.v1alpha.WriteProcessInputRequest
+	10, // 16: ateenv.v1alpha.ProcessService.SignalProcess:input_type -> ateenv.v1alpha.SignalProcessRequest
+	11, // 17: ateenv.v1alpha.ProcessService.ResizeProcess:input_type -> ateenv.v1alpha.ResizeProcessRequest
+	13, // 18: ateenv.v1alpha.FileSystemService.ReadFile:input_type -> ateenv.v1alpha.ReadFileRequest
+	15, // 19: ateenv.v1alpha.FileSystemService.WriteFile:input_type -> ateenv.v1alpha.WriteFileRequest
+	17, // 20: ateenv.v1alpha.NetworkService.ResolveHosts:input_type -> ateenv.v1alpha.ResolveHostsRequest
+	2,  // 21: ateenv.v1alpha.ProcessService.StartProcess:output_type -> ateenv.v1alpha.Process
+	2,  // 22: ateenv.v1alpha.ProcessService.GetProcess:output_type -> ateenv.v1alpha.Process
+	7,  // 23: ateenv.v1alpha.ProcessService.StreamProcessOutput:output_type -> ateenv.v1alpha.ProcessOutput
+	9,  // 24: ateenv.v1alpha.ProcessService.WriteProcessInput:output_type -> ateenv.v1alpha.WriteProcessInputResponse
+	2,  // 25: ateenv.v1alpha.ProcessService.SignalProcess:output_type -> ateenv.v1alpha.Process
+	12, // 26: ateenv.v1alpha.ProcessService.ResizeProcess:output_type -> ateenv.v1alpha.ResizeProcessResponse
+	14, // 27: ateenv.v1alpha.FileSystemService.ReadFile:output_type -> ateenv.v1alpha.ReadFileResponse
+	16, // 28: ateenv.v1alpha.FileSystemService.WriteFile:output_type -> ateenv.v1alpha.WriteFileResponse
+	18, // 29: ateenv.v1alpha.NetworkService.ResolveHosts:output_type -> ateenv.v1alpha.ResolveHostsResponse
+	21, // [21:30] is the sub-list for method output_type
+	12, // [12:21] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_proto_ateenv_v1alpha_guest_proto_init() }
@@ -1443,15 +1741,21 @@ func file_proto_ateenv_v1alpha_guest_proto_init() {
 		(*ProcessOutput_Stderr)(nil),
 		(*ProcessOutput_Exit)(nil),
 	}
+	file_proto_ateenv_v1alpha_guest_proto_msgTypes[17].OneofWrappers = []any{
+		(*HostResolution_Addresses)(nil),
+		(*HostResolution_Nxdomain)(nil),
+		(*HostResolution_NoRecords)(nil),
+		(*HostResolution_Error)(nil),
+	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_ateenv_v1alpha_guest_proto_rawDesc), len(file_proto_ateenv_v1alpha_guest_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   16,
+			NumMessages:   20,
 			NumExtensions: 0,
-			NumServices:   2,
+			NumServices:   3,
 		},
 		GoTypes:           file_proto_ateenv_v1alpha_guest_proto_goTypes,
 		DependencyIndexes: file_proto_ateenv_v1alpha_guest_proto_depIdxs,
