@@ -590,16 +590,18 @@ a shard that loses its pod loses its events.
 
 ## Image-delivery and think-time workloads
 
-Five built-in trajectories run without SWE-bench grading, for comparing
+Six built-in trajectories run without SWE-bench grading, for comparing
 conventional pull, image streaming, lazy loading and active RL step density:
 `workload-file-read-one` (read one file), `workload-file-read` (read a sample
 of matching files), `workload-compile` (byte-compile every Python file, which
 reads each one and writes next to it), `workload-read-all` (read every file,
-the worst case for lazy loading) and `workload-rl-think` (hold each environment
-awake across simulated policy think time). Each starts with a `probe` step that
-runs `true`, so `ttfic` is the cold start alone and the workload's own time is
-its own `step` row. They need no grading material, so the manifest can be
-image-only:
+the worst case for lazy loading), `workload-rl-think` (hold each environment
+awake across simulated policy think time) and `workload-rl-coding` (hold each
+environment awake across simulated think time, optionally dirty `/tmp` RAM for
+checkpoint sizing, read repo files and run deterministic user-space CPU work).
+Each starts with a `probe` step that runs `true`, so `ttfic` is the cold start
+alone and the workload's own time is its own `step` row. They need no grading
+material, so the manifest can be image-only:
 
 ```bash
 benchmarking/swebench/make-dataset.py --images-file images.txt --out images.jsonl
@@ -609,10 +611,10 @@ swebench-loader run -dataset images.jsonl -trajectory workload-read-all -images 
 The workloads take their knobs from `run -set KEY=VALUE`, through the
 trajectories' `var` function, and each file states its defaults, which fit a
 SWE-bench image. A value read in `run` lands in the command as one quoted shell
-word, while a value read in `think` (`THINK` on `workload-rl-think`) resolves
-unquoted as a Go duration on `Step.Think`. Each `-set` is recorded as a
-`set.KEY` label, which the reps of an arm must agree on, and a key that no
-trajectory reads is an error:
+word, while a value read in `think` (`THINK` on `workload-rl-think` and
+`workload-rl-coding`) resolves unquoted as a Go duration on `Step.Think`. Each
+`-set` is recorded as a `set.KEY` label, which the reps of an arm must agree
+on, and a key that no trajectory reads is an error:
 
 | Workload | Knobs | Default | What it does |
 |---|---|---|---|
@@ -621,6 +623,7 @@ trajectory reads is an error:
 | `workload-compile` | `PYTHON`, `COMPILE_DIR` | `python3`, `/testbed` | compiles every Python file under the directory with the image's own Python |
 | `workload-read-all` | `READ_ROOT` | `/` | reads every regular file, the worst case for lazy loading |
 | `workload-rl-think` | `THINK` | `10s` | holds each sandbox awake across simulated policy think time (`-set THINK=25s`), works on any image |
+| `workload-rl-coding` | `THINK`, `DIRTY_MB`, `READ_ROOT`, `READ_FILES`, `CPU_ITERS` | `3s`, `0`, `.`, `15`, `1150000` | active coding RL turn across polyglot images: policy think wait, optional atomic dirty `/tmp` file (`-set DIRTY_MB=24`), repo file reads and user-space CPU compute |
 
 The reading steps print the bytes read, which the reward step's output tail
 keeps in the events file, and fail when nothing was read or a read reported

@@ -17,6 +17,7 @@ package swebench
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -550,9 +551,134 @@ func TestWorkloadRLCodingRenderAndVars(t *testing.T) {
 	if time.Duration(custom.Steps[1].Think) != 5*time.Second {
 		t.Fatalf("custom think = %s, want 5s", time.Duration(custom.Steps[1].Think))
 	}
-	for _, wantSub := range []string{"dirty_mb='24'", "find '/testbed'", "head -n '20'", "awk -v n='500000'"} {
+	for _, wantSub := range []string{"dirty_mb='24'", "cpu_iters='500000'", "find '/testbed'", "head -n '20'", "tr '\\n' '\\0' | xargs -0 -r cat --"} {
 		if !strings.Contains(custom.Steps[1].Run, wantSub) {
 			t.Errorf("custom render missing %q in:\n%s", wantSub, custom.Steps[1].Run)
 		}
 	}
+}
+
+func TestWorkloadRLCodingShellExecution(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	const dirtyFile = "/tmp/.rl-coding-dirty.bin"
+	const dirtyTmp = "/tmp/.rl-coding-dirty.bin.tmp"
+	cleanupDirty := func() {
+		_ = os.Remove(dirtyFile)
+		_ = os.Remove(dirtyTmp)
+	}
+	cleanupDirty()
+	t.Cleanup(cleanupDirty)
+
+	readRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(readRoot, "file with spaces.txt"), []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	renderCmd := func(t *testing.T, vars map[string]string) string {
+		t.Helper()
+		tr, err := LoadTrajectory("workload-rl-coding")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr.Vars = vars
+		out, err := tr.Render(Instance{InstanceID: "x", Image: "reg/img@" + goodDigest})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.Steps[1].Run
+	}
+
+	t.Run("rejects non-integer DIRTY_MB and CPU_ITERS", func(t *testing.T) {
+		for _, tc := range []map[string]string{
+			{"DIRTY_MB": "abc", "CPU_ITERS": "0", "READ_ROOT": readRoot},
+			{"DIRTY_MB": "-1", "CPU_ITERS": "0", "READ_ROOT": readRoot},
+			{"DIRTY_MB": "0", "CPU_ITERS": "abc", "READ_ROOT": readRoot},
+		} {
+			cmd := exec.Command("sh", "-c", renderCmd(t, tc))
+			if out, err := cmd.CombinedOutput(); err == nil {
+				t.Errorf("vars=%v: expected non-zero exit, got success (%q)", tc, string(out))
+			}
+		}
+	})
+
+	t.Run("fails step and leaves no partial file when dd fails", func(t *testing.T) {
+		cleanupDirty()
+		fakeBin := t.TempDir()
+		fakeDD := filepath.Join(fakeBin, "dd")
+		// Simulate dd writing a partial file and exiting 1 (e.g. ENOSPC).
+		script := "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in of=*) printf partial > \"${a#of=}\" ;; esac; done\nexit 1\n"
+		if err := os.WriteFile(fakeDD, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", "-c", renderCmd(t, map[string]string{
+			"DIRTY_MB":  "1",
+			"CPU_ITERS": "0",
+			"READ_ROOT": readRoot,
+		}))
+		cmd.Env = append(os.Environ(), "PATH="+fakeBin+":"+os.Getenv("PATH"))
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("expected failure when dd exits 1, got success (%q)", string(out))
+		}
+		if _, err := os.Stat(dirtyFile); !os.IsNotExist(err) {
+			t.Errorf("expected %s not to exist after dd failure", dirtyFile)
+		}
+		if _, err := os.Stat(dirtyTmp); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be cleaned up after dd failure", dirtyTmp)
+		}
+	})
+
+	t.Run("writes dirty file atomically and handles spaces in filenames", func(t *testing.T) {
+		cleanupDirty()
+		cmd := exec.Command("sh", "-c", renderCmd(t, map[string]string{
+			"DIRTY_MB":  "1",
+			"CPU_ITERS": "10",
+			"READ_ROOT": readRoot,
+		}))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("expected success, got %v: %s", err, string(out))
+		}
+		if strings.TrimSpace(string(out)) != "ok" {
+			t.Errorf("output = %q, want ok", string(out))
+		}
+		info, err := os.Stat(dirtyFile)
+		if err != nil {
+			t.Fatalf("expected %s to exist: %v", dirtyFile, err)
+		}
+		if info.Size() != 1048576 {
+			t.Errorf("dirty file size = %d, want 1048576", info.Size())
+		}
+		if _, err := os.Stat(dirtyTmp); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be moved away", dirtyTmp)
+		}
+	})
+
+	t.Run("fallback without awk respects CPU_ITERS", func(t *testing.T) {
+		cleanupDirty()
+		noAwkBin := t.TempDir()
+		for _, tool := range []string{"find", "head", "tr", "xargs", "cat"} {
+			p, err := exec.LookPath(tool)
+			if err != nil {
+				t.Skipf("tool %s not available: %v", tool, err)
+			}
+			if err := os.Symlink(p, filepath.Join(noAwkBin, tool)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command("sh", "-c", renderCmd(t, map[string]string{
+			"DIRTY_MB":  "0",
+			"CPU_ITERS": "0",
+			"READ_ROOT": readRoot,
+		}))
+		cmd.Env = []string{"PATH=" + noAwkBin}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("fallback without awk (CPU_ITERS=0) failed: %v: %s", err, string(out))
+		}
+		if strings.TrimSpace(string(out)) != "ok" {
+			t.Errorf("output = %q, want ok", string(out))
+		}
+	})
 }
