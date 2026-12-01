@@ -90,7 +90,10 @@ The Substrate backend keys `_warm_paused_pool`, `_pool_gens` and `_warm_inflight
 `(template_id, rootfs_image, policy_key)`. The warm fill sends the policy on each `create`, so the
 policy exists before the actor's first wake (`EG-2`). A claim takes a sandbox only from the pool of
 the task's key and makes no egress call. `unwarm_pool` and `resize_pool` with a policy act on that
-one key, also when `rootfs_image` is None.
+one key, also when `rootfs_image` is None. With `egress_policy=None` (including when the fleet omits
+it for a no-policy pool), `unwarm_pool(template, None)` also matches only `policy_key is None`,
+leaving pools that have a policy untouched even for an `image_templates`-mapped image
+(`rootfs_image=None`).
 
 The fleet does not set the policy on claim. A claimed actor that wakes right after a set can run
 with the old policy for about the gateway's cache TTL plus 4 seconds (14 seconds with the default
@@ -100,11 +103,13 @@ window fails under a stale deny, or reaches hosts it should not under a stale al
 
 `BackendDriver.acquire`, `warm_pool`, `resize_pool`, `unwarm_pool` and `pool_size` take an
 `egress_policy` keyword. The fleet passes it only when the key is not None, so a custom driver
-without the keyword keeps working for tasks without a policy. `_make_instance` takes the policy, and
-`RawSandboxInstance` records it on every path (warm claim, cold create, owned warm actors), so a
-recycle finds the pool. `MockBackendDriver` takes the keyword and keys its counters by policy. Its
-pools are counters that a claim does not take from, so the pool rows are tested on
-`SubstrateBackendDriver` with a fake client, as `test_warm_pool_accounting.py` does.
+without the keyword keeps working for tasks without a policy (while
+`SubstrateBackendDriver.unwarm_pool` with `egress_policy=None` matches only `policy_key is None`).
+`_make_instance` takes the policy, and `RawSandboxInstance` records it on every path (warm claim,
+cold create, owned warm actors), so a recycle finds the pool. `MockBackendDriver` takes the keyword
+and keys its counters by policy. Its pools are counters that a claim does not take from, so the pool
+rows are tested on `SubstrateBackendDriver` with a fake client, as `test_warm_pool_accounting.py`
+does.
 
 ### Fleet API
 
@@ -113,7 +118,8 @@ pools are counters that a claim does not take from, so the pool rows are tested 
   A task whose own policy equals the fleet default shares the default's entry. Sizing shares
   `max_concurrent` among the entries as it shares it among images today. `setup()` warms each
   entry's pool with its policy. `FleetPlan.for_image(image, egress_policy=None)` returns the entry
-  of that key.
+  of that key, resolving `None` to `FleetConfig.egress_policy` when set (matching `pool_size` and
+  `warm_image`).
 - `warm_images`, `warm_image`, `set_pool_replicas`, `unwarm_image`, `pool_size` and `acquired_count`
   take an `egress_policy` keyword. `None` means the fleet default (or no policy), so a fleet that
   sets no policy calls them as today. `warm_images` without `replicas` sizes the pools from the
@@ -130,11 +136,13 @@ pools are counters that a claim does not take from, so the pool rows are tested 
 ### Recycle
 
 `recycle` returns a sandbox to the pool of its effective policy. A sandbox whose policy was changed
-through `SandboxHandle.set_egress_policy` is deleted instead: its policy no longer matches its pool,
-and restoring the pool's policy before the next claim has the same propagation window as a set on
-claim. The handle marks itself changed before the RPC, so a set that raises after the server stored
-the policy still counts. This holds for `SandboxFleet.recycle` and `SandboxHandle.recycle`. A change
-made outside the handle (with `Client.set_egress_policy`) is not seen. The handle docs say so.
+through `SandboxHandle.set_egress_policy` or `set_egress_policy_async` is deleted instead: its
+policy no longer matches its pool, and restoring the pool's policy before the next claim has the
+same propagation window as a set on claim. The handle marks itself changed before the RPC, so a set
+that raises after the server stored the policy still counts. This holds for `SandboxFleet.recycle`,
+`AsyncSandboxFleet.recycle`, `SandboxHandle.recycle` and `SandboxHandle.recycle_async` (covering
+both `_release_sync` and `_release_async`). A change made outside the handle (with
+`Client.set_egress_policy`) is not seen. The handle docs say so.
 
 ### Per-phase changes
 
@@ -164,13 +172,18 @@ PyPI, and grading should not.
 This changes callers who set no policy: their grading environment comes from the deny-all pool
 instead of the task's pool, and cold-creates unless that pool is warm. A trainer warms it with
 `warm_image(image, egress_policy=EgressPolicy())`. A caller who wants today's behavior passes
-`egress_policy=None`, which acquires the task as it is.
+`egress_policy=None`, which acquires `handle.task` unchanged (preserving
+`handle.task.egress_policy`) rather than calling
+`dataclasses.replace(handle.task, egress_policy=None)`.
 
 ### Async fleet
 
-`AsyncSandboxFleet` gets the same keywords on `warm_images`, `warm_image`, `set_pool_replicas`,
-`unwarm_image`, `pool_size`, `acquired_count` and `wait_pools_ready`. Its own `_acquire_task`,
-`_warm_many` and `set_pool_replicas` change as the sync ones do.
+`AsyncSandboxFleet` gets the `egress_policy` keyword on `warm_images`, `warm_image`,
+`set_pool_replicas`, `unwarm_image`, `pool_size` and `acquired_count` (`wait_pools_ready` keeps one
+entry per image across all warmed pools and takes no `egress_policy` keyword). Its own `setup`,
+`_warm_pool_for_template`, `_acquire_task`, `warm_images`, `_warm_many`, `set_pool_replicas` and
+`unwarm_image` bodies in `async_fleet.py` thread `egress_policy` and the policy key as the sync ones
+do.
 
 ## 4. Decisions
 
