@@ -26,6 +26,10 @@ user needs to know across them.
   `ate_env_rl`. Both are part of the feature `egress_policy`.
 
 ### Changed
+- `bench run` streams each pod's `trace_collection` archive into the
+  extractor instead of buffering it, so harvest memory stays near one copy
+  buffer rather than the size of the archive. A failed extraction kills the
+  `kubectl exec`, and its exit error carries kubectl's stderr.
 - Python client: `Client` without `auth_token` reads the bearer token from
   `SUBSTRATE_ENV_AUTH_TOKEN`, as the `ate-env` CLI does, so `FleetConfig`
   and the GRPO example work against an `ate-env-api` that requires a token.

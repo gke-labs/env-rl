@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -43,6 +44,14 @@ type StdoutExecutor interface {
 	Output(ctx context.Context, name string, env map[string]string, args ...string) ([]byte, error)
 }
 
+// StreamExecutor is an optional CommandExecutor extension that streams
+// stdout instead of buffering it, for archives too large to hold in memory.
+// The caller reads or closes stdout and then calls wait, which returns the
+// exit error with stderr folded in. Cancelling ctx kills the command.
+type StreamExecutor interface {
+	Stream(ctx context.Context, name string, env map[string]string, args ...string) (stdout io.ReadCloser, wait func() error, err error)
+}
+
 // OSCommandExecutor implements CommandExecutor using `os/exec`.
 type OSCommandExecutor struct{}
 
@@ -66,6 +75,29 @@ func (OSCommandExecutor) Output(ctx context.Context, name string, env map[string
 		return out, fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return out, nil
+}
+
+// Stream starts `name args...` and returns a pipe of its stdout. wait reaps
+// the process and folds stderr into its error.
+func (OSCommandExecutor) Stream(ctx context.Context, name string, env map[string]string, args ...string) (io.ReadCloser, func() error, error) {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = mergedEnv(env)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
+	}
+	wait := func() error {
+		if err := cmd.Wait(); err != nil {
+			return fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+		}
+		return nil
+	}
+	return stdout, wait, nil
 }
 
 func mergedEnv(env map[string]string) []string {
