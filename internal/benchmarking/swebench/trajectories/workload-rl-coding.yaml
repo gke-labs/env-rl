@@ -1,0 +1,42 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Active-compute + optional dirty-RAM coding RL workload: runs probe first so
+# time to first instruction or wake measures cold start or resume alone, holds
+# the sandbox awake across simulated policy think time (THINK, default 3s),
+# optionally writes DIRTY_MB MiB of incompressible data to /tmp/.rl-coding-dirty.bin
+# once per sandbox (default 0, pass -set DIRTY_MB=24 to exercise dirty tmpfs and
+# checkpoint sizes), reads up to READ_FILES files under READ_ROOT (default 15
+# under .), and runs CPU_ITERS deterministic user-space iterations (default
+# 1150000, ~0.5s CPU on x86_64 -> ~14% active CPU duty against 3s think). Needs
+# no grading material and runs unchanged across polyglot container images.
+name: workload-rl-coding
+steps:
+  - name: probe
+    run: "true"
+  - name: coding_turn
+    think: '{{var "THINK" "3s"}}'
+    run: >-
+      dirty_mb={{var "DIRTY_MB" "0"}};
+      if [ "$dirty_mb" -gt 0 ] && [ ! -f /tmp/.rl-coding-dirty.bin ]; then
+        dd if=/dev/urandom of=/tmp/.rl-coding-dirty.bin bs=1048576 count="$dirty_mb" 2>/dev/null;
+      fi;
+      find {{var "READ_ROOT" "."}} -maxdepth 3 -type f 2>/dev/null | head -n {{var "READ_FILES" "15"}} | xargs -r cat -- >/dev/null 2>&1 || cat /etc/passwd >/dev/null;
+      if command -v awk >/dev/null 2>&1; then
+        awk -v n={{var "CPU_ITERS" "1150000"}} 'BEGIN{x=1; for(i=0;i<n;i++) x=(x*1664525+1013904223)%4294967296; if(x<0) exit 1}'
+      else
+        i=0; x=1; while [ "$i" -lt 50000 ]; do x=$(( (x * 1664525 + 1013904223) & 2147483647 )); i=$((i+1)); done
+      fi && echo ok
+    timeout: 10m
+    reward: true

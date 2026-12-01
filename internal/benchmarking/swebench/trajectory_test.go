@@ -196,7 +196,7 @@ func TestGrades(t *testing.T) {
 	if !def.Grades() {
 		t.Fatal("the default trajectory grades")
 	}
-	for _, n := range []string{"workload-file-read-one", "workload-file-read", "workload-compile", "workload-read-all", "workload-rl-think"} {
+	for _, n := range []string{"workload-file-read-one", "workload-file-read", "workload-compile", "workload-read-all", "workload-rl-think", "workload-rl-coding"} {
 		tr, err := LoadTrajectory(n)
 		if err != nil {
 			t.Fatalf("%s: %v", n, err)
@@ -502,6 +502,57 @@ func TestSL12StepThinkTemplateAndWorkloadRLThink(t *testing.T) {
 		tr.Vars = map[string]string{"THINK": bad}
 		if _, err := tr.Render(in); err == nil {
 			t.Errorf("THINK=%q: expected Render error, got nil", bad)
+		}
+	}
+}
+
+func TestWorkloadRLCodingRenderAndVars(t *testing.T) {
+	tr, err := LoadTrajectory("workload-rl-coding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := Instance{InstanceID: "x", Image: "reg/img@" + goodDigest}
+	def, err := tr.Render(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Duration(def.Steps[1].Think) != 3*time.Second {
+		t.Fatalf("default think = %s, want 3s", time.Duration(def.Steps[1].Think))
+	}
+	used, err := tr.VarsUsed(in)
+	if err != nil {
+		t.Fatalf("VarsUsed: %v", err)
+	}
+	wantDefaults := map[string]string{
+		"THINK":      "3s",
+		"DIRTY_MB":   "0",
+		"READ_ROOT":  ".",
+		"READ_FILES": "15",
+		"CPU_ITERS":  "1150000",
+	}
+	for k, want := range wantDefaults {
+		if used[k] != want {
+			t.Errorf("VarsUsed[%q] = %q, want %q", k, used[k], want)
+		}
+	}
+
+	tr.Vars = map[string]string{
+		"THINK":      "5s",
+		"DIRTY_MB":   "24",
+		"READ_ROOT":  "/testbed",
+		"READ_FILES": "20",
+		"CPU_ITERS":  "500000",
+	}
+	custom, err := tr.Render(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Duration(custom.Steps[1].Think) != 5*time.Second {
+		t.Fatalf("custom think = %s, want 5s", time.Duration(custom.Steps[1].Think))
+	}
+	for _, wantSub := range []string{"dirty_mb='24'", "find '/testbed'", "head -n '20'", "awk -v n='500000'"} {
+		if !strings.Contains(custom.Steps[1].Run, wantSub) {
+			t.Errorf("custom render missing %q in:\n%s", wantSub, custom.Steps[1].Run)
 		}
 	}
 }
