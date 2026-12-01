@@ -39,7 +39,7 @@ Conventions:
 | AC-18 | No command line, secret or file content in any span attribute value                 | follow-up                          | pass: example tests and property tests in both clients (#368)                                                                                         |
 | AC-19 | Several fleets in one process share the warm-replica gauge                          | 2                                  | pass: `test_warm_gauge_adds_up_across_observers_and_resets_only_own_share`                                                                            |
 | AC-20 | CI verifies the Dafny models with the documented counts                             | follow-up                          | pass: `Dafny models` job, `hack/verify/dafny.py`                                                                                                      |
-| AC-21 | `ate_env_client_grade_seconds` records only `exec(..., phase="grade")`              | #90                                | met by #90: 21.1 to 21.3, `*grade*` tests in three files (see below)                                                                                  |
+| AC-21 | `ate_env_client_grade_seconds` records only `exec(..., phase="grade")`              | #90                                | met by #90: 21.1 to 21.4, `*grade*` tests in four files (see below)                                                                                   |
 
 ## AC-1: Base install carries no telemetry dependency
 
@@ -502,10 +502,16 @@ Conventions:
   `RepoEnv.compute_reward` with `phase="grade"`, and the agent's commands without a `phase`.
 - 21.3: `benchmarking/swebench/run_fleet_bench.py` runs the reward step with `phase="grade"`, and
   its other steps without a `phase`.
+- 21.4: `SweBenchAdapter` (`ate_env_rl.adapters.swebench`) in `evaluate` and `evaluate_async` runs
+  its test command step with `phase="grade"` (recording `ate_env_client_grade_seconds` through
+  `handle.exec` and `handle.exec_async`), and keeps patch apply, test file restore, test patch apply
+  and reset without a `phase`.
 - Command: `pytest -k grade` on `clients/python/tests/test_telemetry_metrics.py`,
-  `clients/python/tests/test_r2egym.py` and `benchmarking/swebench/test_run_fleet_bench.py` in
-  `$VENV_BASE`.
+  `clients/python/tests/test_r2egym.py`, `clients/python/tests/test_adapters.py` and
+  `benchmarking/swebench/test_run_fleet_bench.py` in `$VENV_BASE`.
 - Status: met by #90: `test_grade_needs_explicit_phase_unless_markers_are_set`,
   `test_compute_reward_execs_with_grade_phase`,
   `test_compute_reward_failure_clears_the_grade_phase`,
+  `test_swebench_evaluate_records_grade_latency_only_for_test_cmd`,
+  `test_swebench_evaluate_async_records_grade_latency_only_for_test_cmd`,
   `test_reward_step_records_grade_and_other_steps_do_not`.

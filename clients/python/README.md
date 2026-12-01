@@ -978,8 +978,9 @@ wake wait the server performs inside that first call is not included, see
 `ate_env_api_create_to_ready_seconds` for it), and
 `ate_env_client_{grade,read_file,write_file}_seconds` for those operations.
 A command counts as grading only when `exec(..., phase="grade")` says so. The
-R2E-Gym adapter tags the commands of `compute_reward`, and the SWE-bench
-benchmark driver tags its reward step. To count commands by name again, set
+R2E-Gym adapter tags the commands of `compute_reward`, `SweBenchAdapter` tags
+its test command step, and the SWE-bench benchmark driver tags its reward step.
+To count commands by name again, set
 `SandboxHandle.DEFAULT_GRADE_COMMAND_MARKERS` (empty by default) to substrings
 such as `("run_tests.sh", "/eval.sh")`; `phase=""` opts a command out.
 Every `ate_env_client_*_seconds` histogram has buckets from 10 ms to 600 s

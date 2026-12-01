@@ -33,6 +33,7 @@ from ate_env_rl.backend.mock import MockBackendDriver
 from ate_env_rl.errors import InfrastructureError, SandboxUnavailableError
 from ate_env_rl.handle import SandboxHandle
 from ate_env_rl.runtime.mock import MockRuntimeHook
+from ate_env_rl.telemetry import metrics
 from ate_env_rl.types import ExecResult, Task
 
 OK = ExecResult(exit_code=0, stdout="", stderr="", duration_s=0.01)
@@ -479,3 +480,65 @@ def test_reset_failure_is_logged(caplog) -> None:
     res = SweBenchAdapter.evaluate(handle, "patch")
     assert res.passed
     assert any("Failed to reset working tree in sb-test-1" in r.getMessage() for r in caplog.records)
+
+
+def test_swebench_evaluate_records_grade_latency_only_for_test_cmd(monkeypatch) -> None:
+    """AC-21: only the test_cmd step carries phase="grade" and records grade latency."""
+    metrics.reset_recorded_metrics()
+    monkeypatch.setattr(metrics, "is_measure_mode", lambda: True)
+
+    rt = ScriptedRuntime([OK, OK, OK, OK, OK])
+    handle = _make_handle(rt, test_patch=TEST_PATCH)
+    seen_phases: list[tuple[str | list[str], str | None]] = []
+    orig_exec = handle.exec
+
+    def spy_exec(command, *args, **kwargs):
+        seen_phases.append((command, kwargs.get("phase")))
+        return orig_exec(command, *args, **kwargs)
+
+    monkeypatch.setattr(handle, "exec", spy_exec)
+    res = SweBenchAdapter.evaluate(handle, "diff")
+    assert res.passed is True
+    assert seen_phases == [
+        (SweBenchAdapter.APPLY_CMD, None),
+        (seen_phases[1][0], None),
+        (SweBenchAdapter.APPLY_TEST_PATCH_CMD, None),
+        ("pytest testing/test_foo.py", "grade"),
+        (SweBenchAdapter.RESET_CMD, None),
+    ]
+    assert metrics.get_recorded_summary()["subphases"]["grade:direct"]["count"] == 1
+
+    # A rejected patch runs apply + reset without phase="grade" and records no grade latency.
+    metrics.reset_recorded_metrics()
+    rt_reject = ScriptedRuntime([FAIL, OK])
+    res_reject = SweBenchAdapter.evaluate(_make_handle(rt_reject), "bad", "bash /eval.sh")
+    assert res_reject.applied is False
+    assert "grade:direct" not in metrics.get_recorded_summary()["subphases"]
+
+
+@pytest.mark.asyncio
+async def test_swebench_evaluate_async_records_grade_latency_only_for_test_cmd(monkeypatch) -> None:
+    """AC-21: evaluate_async forwards phase="grade" only for test_cmd through exec_async."""
+    metrics.reset_recorded_metrics()
+    monkeypatch.setattr(metrics, "is_measure_mode", lambda: True)
+
+    rt = ScriptedRuntime([OK, OK, OK, OK, OK])
+    handle = _make_handle(rt, test_patch=TEST_PATCH)
+    seen_phases: list[tuple[str | list[str], str | None]] = []
+    orig_exec_async = handle.exec_async
+
+    async def spy_exec_async(command, *args, **kwargs):
+        seen_phases.append((command, kwargs.get("phase")))
+        return await orig_exec_async(command, *args, **kwargs)
+
+    monkeypatch.setattr(handle, "exec_async", spy_exec_async)
+    res = await SweBenchAdapter.evaluate_async(handle, "diff")
+    assert res.passed is True
+    assert seen_phases == [
+        (SweBenchAdapter.APPLY_CMD, None),
+        (seen_phases[1][0], None),
+        (SweBenchAdapter.APPLY_TEST_PATCH_CMD, None),
+        ("pytest testing/test_foo.py", "grade"),
+        (SweBenchAdapter.RESET_CMD, None),
+    ]
+    assert metrics.get_recorded_summary()["subphases"]["grade:direct"]["count"] == 1

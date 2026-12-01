@@ -39,9 +39,10 @@ user needs to know across them.
   `SandboxHandle.DEFAULT_GRADE_COMMAND_MARKERS` is now empty, so a command
   naming `run_tests.sh` or `/eval.sh` without a `phase` no longer counts as
   grading: an agent's own test run counted before. The R2E-Gym adapter passes
-  `phase="grade"` on the commands of `compute_reward`, and
-  `benchmarking/swebench/run_fleet_bench.py` on its reward step (for
-  `swebench-gold`, the grader that parses the eval log, not the eval run).
+  `phase="grade"` on the commands of `compute_reward`, `SweBenchAdapter` passes
+  it on its test command step (keeping patch apply, restore and reset
+  unphased), and `benchmarking/swebench/run_fleet_bench.py` on its reward step
+  (for `swebench-gold`, the grader that parses the eval log, not the eval run).
   Callers that relied on the markers pass `phase="grade"`, or set
   `SandboxHandle.DEFAULT_GRADE_COMMAND_MARKERS = ("run_tests.sh", "/eval.sh")`.
 - `ate-env-fleet-site`: the Run page's trace waterfall labels each bar with
