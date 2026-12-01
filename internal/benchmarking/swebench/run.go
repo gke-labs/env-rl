@@ -619,8 +619,10 @@ type environment struct {
 	wsFresh       bool
 	wsWake        bool
 	slotWaitMS    float64
-	// createSemWaitMS is how long the most recent fresh create waited to
-	// acquire runner.createSem (0 when createSem is nil).
+	// createSemWaitMS is how long the most recent fresh create waited on
+	// runner.createSem before e.createStart was stamped (set only in
+	// createGated; barrier-mode waits happen in replay after e.createStart and
+	// are already included in EventTTFI/EventTTFIC DurMS).
 	createSemWaitMS float64
 	// inWarmPool is set by a strategy run while the environment sits
 	// suspended in its warm pool; see warmPoolStats.
@@ -1287,7 +1289,15 @@ func (r *runner) createGated(ctx context.Context, e *environment, step int) bool
 func (r *runner) runSteps(ctx context.Context, envs []*environment) {
 	if !r.cfg.ParkEach {
 		if r.cfg.Adopt {
-			forEach(ctx, len(envs), r.cfg.Width, func(i int) { r.adoptOrCreateBarrier(ctx, envs[i]) })
+			// Probe existing environments at full Width, and cap fallback
+			// creates at createWidth with a phase-local semaphore — matching
+			// the non-adopt forEach(..., createWidth) below without acquiring
+			// r.createSem twice (once here and again in replay).
+			var createPhaseSem chan struct{}
+			if r.createSem != nil {
+				createPhaseSem = make(chan struct{}, r.cfg.createWidth())
+			}
+			forEach(ctx, len(envs), r.cfg.Width, func(i int) { r.adoptOrCreateBarrier(ctx, envs[i], createPhaseSem) })
 		} else {
 			forEach(ctx, len(envs), r.cfg.createWidth(), func(i int) { r.create(ctx, envs[i], 0) })
 		}
@@ -1726,7 +1736,7 @@ func (r *runner) tryAdopt(ctx context.Context, e *environment, step int) (adopte
 	return false, true
 }
 
-func (r *runner) adoptOrCreateBarrier(ctx context.Context, e *environment) bool {
+func (r *runner) adoptOrCreateBarrier(ctx context.Context, e *environment, createPhaseSem chan struct{}) bool {
 	adopted, ok := r.tryAdopt(ctx, e, 0)
 	if !ok {
 		return false
@@ -1735,15 +1745,13 @@ func (r *runner) adoptOrCreateBarrier(ctx context.Context, e *environment) bool 
 		return true
 	}
 	e.createSemWaitMS = 0
-	if r.createSem != nil {
-		waitStart := time.Now()
+	if createPhaseSem != nil {
 		select {
 		case <-ctx.Done():
 			return false
-		case r.createSem <- struct{}{}:
+		case createPhaseSem <- struct{}{}:
 		}
-		e.createSemWaitMS = ms(time.Since(waitStart))
-		defer func() { <-r.createSem }()
+		defer func() { <-createPhaseSem }()
 	}
 	return r.createFresh(ctx, e, 0)
 }
@@ -1840,8 +1848,9 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 	}
 
 	var (
-		releaseWakeSem func()
-		wakeSemWaitMS  float64
+		replayCreateSemWaitMS float64
+		releaseWakeSem        func()
+		wakeSemWaitMS         float64
 	)
 	defer func() {
 		if releaseWakeSem != nil {
@@ -1875,7 +1884,7 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 			case <-ctx.Done():
 				ok = false
 			case r.createSem <- struct{}{}:
-				e.createSemWaitMS += ms(time.Since(waitStart))
+				replayCreateSemWaitMS = ms(time.Since(waitStart))
 				e.releaseCreateSem = sync.OnceFunc(func() { <-r.createSem })
 			}
 			if !ok {
@@ -1933,18 +1942,19 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 				fc.DurMS = round1(e.slotWaitMS + fc.DurMS)
 				fc.Attempts = attempts
 				fc.SlotWaitMS = e.slotWaitMS
-				if r.createSem != nil {
-					fe.Metrics["create_sem_wait_ms"] = round1(e.createSemWaitMS)
-					fe.Metrics["ttfi_with_create_sem_ms"] = round1(fe.DurMS + e.createSemWaitMS)
+				preCreateSemWaitMS := e.createSemWaitMS
+				e.createSemWaitMS = 0
+				if r.createSem != nil && err == nil {
+					fe.Metrics["create_sem_wait_ms"] = round1(preCreateSemWaitMS + replayCreateSemWaitMS)
+					fe.Metrics["ttfi_with_create_sem_ms"] = round1(fe.DurMS + preCreateSemWaitMS)
 					fc.Metrics = map[string]float64{
-						"ttfic_with_create_sem_ms": round1(fc.DurMS + e.createSemWaitMS),
+						"ttfic_with_create_sem_ms": round1(fc.DurMS + preCreateSemWaitMS),
 					}
 				}
-				e.createSemWaitMS = 0
 				r.rec.Record(fe)
 				r.rec.Record(fc)
 			} else {
-				if r.wakeSem != nil {
+				if r.wakeSem != nil && err == nil {
 					fe.Metrics = map[string]float64{
 						"wake_sem_wait_ms":      round1(wakeSemWaitMS),
 						"wake_with_wake_sem_ms": round1(fe.DurMS + wakeSemWaitMS),

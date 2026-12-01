@@ -17,6 +17,7 @@ package swebench
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -74,6 +75,7 @@ type wakeLimitBackend struct {
 	wakeBarrier *wakeLimitBarrier
 	workBarrier *wakeLimitBarrier
 	wakeDelay   time.Duration
+	wakeErr     error
 }
 
 func recordMax(cur, maxVal *atomic.Int32, delta int32) {
@@ -136,6 +138,9 @@ func (s *wakeLimitSandbox) Run(ctx context.Context, command string, _ time.Durat
 			if err := s.b.wakeBarrier.wait(ctx); err != nil {
 				return Result{}, err
 			}
+		}
+		if s.b.wakeErr != nil {
+			return Result{}, s.b.wakeErr
 		}
 	}
 	if command == "work" && s.b.workBarrier != nil {
@@ -566,5 +571,62 @@ func TestWakeSemWaitMetrics(t *testing.T) {
 				}
 			}
 		}
+	})
+
+	t.Run("omitted on failed wake command", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			b := &wakeLimitBackend{
+				wakeDelay: 50 * time.Millisecond,
+				wakeErr:   errors.New("wake failed"),
+			}
+			var buf bytes.Buffer
+			cfg := baseConfig(t, b, &buf)
+			cfg.Mode, cfg.Park, cfg.ParkEach = ModeSteps, ParkSuspend, true
+			cfg.Width, cfg.WakeWidth, cfg.Rollouts, cfg.Steps = 4, 2, 1, 2
+			cfg.Instances = instances(4)
+			cfg.Trajectory = &Trajectory{Name: "t", Steps: []Step{{Name: "probe", Run: "true"}}}
+
+			sum, err := Run(t.Context(), cfg)
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if sum.Failed != 4 {
+				t.Fatalf("failed = %d, want 4", sum.Failed)
+			}
+
+			var wakeCount int
+			for _, ev := range parseEvents(t, buf.String()) {
+				if ev.Event != EventWake {
+					continue
+				}
+				wakeCount++
+				if ev.OK {
+					t.Fatalf("EventWake OK=true, want false")
+				}
+				for _, k := range []string{"wake_sem_wait_ms", "wake_with_wake_sem_ms"} {
+					if _, ok := ev.Metrics[k]; ok {
+						t.Errorf("failed EventWake unexpectedly recorded %s: %v", k, ev.Metrics)
+					}
+				}
+			}
+			if wakeCount != 4 {
+				t.Fatalf("got wake=%d, want 4", wakeCount)
+			}
+
+			evPath := filepath.Join(t.TempDir(), "events.jsonl")
+			if err := os.WriteFile(evPath, buf.Bytes(), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			rep, err := BuildReport(evPath)
+			if err != nil {
+				t.Fatalf("BuildReport: %v", err)
+			}
+			if rep.Headline != nil {
+				if rep.Headline.WakeP99MS != 0 || rep.Headline.WakeSemWaitP99MS != 0 || rep.Headline.WakeWithWakeSemP99MS != 0 {
+					t.Errorf("failed wakes reported non-zero wake/wakeSem metrics: wake=%v wait=%v with_sem=%v",
+						rep.Headline.WakeP99MS, rep.Headline.WakeSemWaitP99MS, rep.Headline.WakeWithWakeSemP99MS)
+				}
+			}
+		})
 	})
 }
