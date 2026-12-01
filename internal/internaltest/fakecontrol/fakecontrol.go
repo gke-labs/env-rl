@@ -145,9 +145,10 @@ type Server struct {
 	// FailedPrecondition, as Substrate does today (its DeleteVolumes
 	// prerequisite is not met); off, an actor in any state is deleted.
 	KeepCrashed bool
-	// creates and deletes count the CreateActor and DeleteActor calls,
-	// failed ones too; maxActors is the most actors that existed at once.
-	creates, deletes, maxActors int
+	// creates, deletes and gets count the CreateActor, DeleteActor and
+	// GetActor calls, failed ones too; maxActors is the most actors that
+	// existed at once.
+	creates, deletes, gets, maxActors int
 	// failGets makes the next GetActor calls fail, as a control plane under
 	// load does; see FailGets.
 	failGets injectedFailure
@@ -332,6 +333,13 @@ func (s *Server) Deletes() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.deletes
+}
+
+// Gets is how many GetActor calls the fake took, failed ones included.
+func (s *Server) Gets() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gets
 }
 
 // MaxActors is the most actors that existed at once.
@@ -952,6 +960,7 @@ func clone(a *ateapipb.Actor) *ateapipb.Actor {
 func (s *Server) GetActor(ctx context.Context, req *ateapipb.GetActorRequest) (*ateapipb.Actor, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.gets++
 	if err := s.failGets.take(); err != nil {
 		return nil, err
 	}

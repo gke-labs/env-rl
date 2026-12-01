@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"io"
@@ -1169,37 +1170,67 @@ func TestSL17DirectForkRejectsEmptyID(t *testing.T) {
 }
 
 // TestSL17DirectForkRefusedCreateDeletesTag checks SL-17: a CreateActor
-// refused outright deletes the tag without reading the copy's id, so a read
-// that would fail does not keep the tag.
+// refused outright, AlreadyExists or NotFound, deletes the tag without
+// reading the copy's id, so a read that would fail does not keep the tag.
 func TestSL17DirectForkRefusedCreateDeletesTag(t *testing.T) {
-	control, b := newSL17Fork(t, func(cc ateapipb.ControlClient) ateapipb.ControlClient {
-		return sl17Client{ControlClient: cc, failGet: "taken"}
-	})
-	ctx := context.Background()
-	if _, err := b.Create(ctx, "taken", "reg/img@"+goodDigest); err != nil {
-		t.Fatalf("Create(taken): %v", err)
-	}
-	if _, err := b.Fork(ctx, "src", "taken"); status.Code(err) != codes.AlreadyExists {
-		t.Fatalf("Fork = %v, want AlreadyExists", err)
-	}
-	if got := control.TagNames(); len(got) != 0 {
-		t.Errorf("tags = %v, want none", got)
+	for _, tc := range []struct {
+		name  string
+		id    string
+		setup func(*testing.T, *fakecontrol.Server, *DirectSubstrateBackend)
+		check func(error) bool
+	}{
+		{
+			name: "AlreadyExists",
+			id:   "taken",
+			setup: func(t *testing.T, _ *fakecontrol.Server, b *DirectSubstrateBackend) {
+				if _, err := b.Create(context.Background(), "taken", "reg/img@"+goodDigest); err != nil {
+					t.Fatalf("Create(taken): %v", err)
+				}
+			},
+			check: func(err error) bool { return status.Code(err) == codes.AlreadyExists },
+		},
+		{
+			// The ate client wraps NotFound in ate.ErrNotFound without its
+			// gRPC status.
+			name: "NotFound",
+			id:   "refused",
+			setup: func(_ *testing.T, control *fakecontrol.Server, _ *DirectSubstrateBackend) {
+				control.PlanCreates("refused", fakecontrol.CreateOutcome{Code: codes.NotFound, Msg: "template not found"})
+			},
+			check: func(err error) bool { return errors.Is(err, ate.ErrNotFound) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			control, b := newSL17Fork(t, func(cc ateapipb.ControlClient) ateapipb.ControlClient {
+				return sl17Client{ControlClient: cc, failGet: tc.id}
+			})
+			tc.setup(t, control, b)
+			if _, err := b.Fork(context.Background(), "src", tc.id); !tc.check(err) {
+				t.Fatalf("Fork = %v, want %s", err, tc.name)
+			}
+			if got := control.TagNames(); len(got) != 0 {
+				t.Errorf("tags = %v, want none", got)
+			}
+		})
 	}
 }
 
 // TestSL17DirectForkCutOffCreateTag checks SL-17: a CreateTag cut off after
-// it stored the tag deletes the tag, and one refused outright sends no
-// DeleteTag.
+// it stored the tag deletes the tag, and one refused outright
+// (FailedPrecondition, or NotFound, which the ate client wraps in
+// ate.ErrNotFound) sends no DeleteTag.
 func TestSL17DirectForkCutOffCreateTag(t *testing.T) {
 	control, b := newSL17Fork(t, nil)
 	ctx := context.Background()
 
-	control.FailCreateTags(1, codes.FailedPrecondition, false)
-	if _, err := b.Fork(ctx, "src", "src-fork"); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("Fork with a refused CreateTag = %v, want FailedPrecondition", err)
-	}
-	if n := control.TagDeletes(); n != 0 {
-		t.Errorf("DeleteTag calls after a refused CreateTag = %d, want 0", n)
+	for _, code := range []codes.Code{codes.FailedPrecondition, codes.NotFound} {
+		control.FailCreateTags(1, code, false)
+		if _, err := b.Fork(ctx, "src", "src-fork"); err == nil {
+			t.Fatalf("Fork with a CreateTag refused %v succeeded", code)
+		}
+		if n := control.TagDeletes(); n != 0 {
+			t.Errorf("DeleteTag calls after a CreateTag refused %v = %d, want 0", code, n)
+		}
 	}
 
 	control.FailCreateTags(1, codes.Unavailable, true)

@@ -281,3 +281,35 @@ func TestForkEnvironmentKeepsTagOfUndeletedCopy(t *testing.T) {
 		t.Errorf("tags = %v after %d deletes, want the fork's tag kept", got, control.TagDeletes())
 	}
 }
+
+// TestForkEnvironmentNotFoundIsARefusal checks AE-13 for a NotFound, which
+// the ate client wraps in ate.ErrNotFound without its gRPC status: a
+// CreateTag refused NotFound sends no DeleteTag, and a CreateActor refused
+// NotFound deletes the tag without reading the copy's id.
+func TestForkEnvironmentNotFoundIsARefusal(t *testing.T) {
+	client, control := newTestEnv(t)
+	ctx := context.Background()
+	if _, err := client.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "src"}); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+
+	control.FailCreateTags(1, codes.NotFound, false)
+	if _, err := client.ForkEnvironment(ctx, &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: []string{"x"}}); status.Code(err) != codes.NotFound {
+		t.Fatalf("fork with a tag refused NotFound = %v, want NotFound", err)
+	}
+	if n := control.TagDeletes(); n != 0 {
+		t.Errorf("tag deletes after a tag refused NotFound = %d, want 0", n)
+	}
+
+	control.PlanCreates("refused", fakecontrol.CreateOutcome{Code: codes.NotFound, Msg: "template not found"})
+	gets := control.Gets()
+	if _, err := client.ForkEnvironment(ctx, &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: []string{"refused"}}); status.Code(err) != codes.NotFound {
+		t.Fatalf("fork with a copy refused NotFound = %v, want NotFound", err)
+	}
+	if n := control.Gets() - gets; n != 1 {
+		t.Errorf("GetActor calls during the fork = %d, want 1 (the source's)", n)
+	}
+	if got := control.TagNames(); len(got) != 0 || control.TagDeletes() != 1 {
+		t.Errorf("tags = %v after %d deletes, want none after 1", got, control.TagDeletes())
+	}
+}

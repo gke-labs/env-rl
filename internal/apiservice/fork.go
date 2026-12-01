@@ -209,9 +209,15 @@ func (s *Server) deleteForkTag(ctx context.Context, atespace, tagName string) {
 	}
 }
 
-// createOutcomeUnknown reports whether a CreateActor error leaves it unknown
-// whether the actor was stored: the call was cut off rather than refused.
+// createOutcomeUnknown reports whether a CreateActor or CreateTag error
+// leaves it unknown whether the resource was stored: the call was cut off
+// rather than refused. A NotFound is a refusal: the ate client wraps it in
+// ate.ErrNotFound without its gRPC status, so status.Code alone reads it as
+// Unknown.
 func createOutcomeUnknown(err error) bool {
+	if errors.Is(err, ate.ErrNotFound) {
+		return false
+	}
 	switch status.Code(err) {
 	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.Unknown, codes.Internal, codes.Aborted:
 		return true
