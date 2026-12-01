@@ -34,6 +34,16 @@ user needs to know across them.
   `SUBSTRATE_ENV_AUTH_TOKEN`, as the `ate-env` CLI does, so `FleetConfig`
   and the GRPO example work against an `ate-env-api` that requires a token.
   An explicit `auth_token` wins, and `auth_token=""` sends no token.
+- Python client (behavior change): `ate_env_client_grade_seconds` records
+  only commands run with `exec(..., phase="grade")`.
+  `SandboxHandle.DEFAULT_GRADE_COMMAND_MARKERS` is now empty, so a command
+  naming `run_tests.sh` or `/eval.sh` without a `phase` no longer counts as
+  grading: an agent's own test run counted before. The R2E-Gym adapter passes
+  `phase="grade"` on the commands of `compute_reward`, and
+  `benchmarking/swebench/run_fleet_bench.py` on its reward step (for
+  `swebench-gold`, the grader that parses the eval log, not the eval run).
+  Callers that relied on the markers pass `phase="grade"`, or set
+  `SandboxHandle.DEFAULT_GRADE_COMMAND_MARKERS = ("run_tests.sh", "/eval.sh")`.
 - `ate-env-fleet-site`: the Run page's trace waterfall labels each bar with
   its span name (the method of an RPC name), inside the bar or next to it, so
   a trace of a few hundred spans reads without hovering. Bars are colored by

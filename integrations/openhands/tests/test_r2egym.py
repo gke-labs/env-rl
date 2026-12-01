@@ -45,7 +45,7 @@ class _Handle:
         )
         self.execs: list[str] = []
 
-    def exec(self, command, cwd="", env=None, timeout_s=None, check=True):
+    def exec(self, command, cwd="", env=None, timeout_s=None, check=True, phase=None):
         self.execs.append(command)
         return _ExecResult(0, stdout=f"ran: {command}\n")
 

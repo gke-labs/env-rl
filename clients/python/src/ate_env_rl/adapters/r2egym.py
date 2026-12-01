@@ -19,7 +19,9 @@ The same names as ``agent_sandbox_rl.adapters.r2egym``. R2E-Gym's ``DockerRuntim
 them: bind the fleet handle instead of claiming a pod, no-op teardown (the
 fleet releases), ``handle.exec`` for commands and ``handle.write_file`` plus
 ``tar`` for file copies. Everything else in the runtime (setup, patches, reward
-grading) runs unchanged against the environment.
+grading) runs unchanged against the environment. The commands of the reward
+grading (``RepoEnv.compute_reward``) run with ``phase="grade"``, thus they
+land in ``ate_env_client_grade_seconds``.
 
     from ate_env_rl import SandboxFleet, FleetConfig
     from ate_env_rl.adapters.r2egym import make_fleet_repo_env, r2egym_command_files
@@ -208,6 +210,7 @@ def _build_classes() -> tuple[type, type]:
 
         def __init__(self, handle: Any, *, command=("/bin/bash", "-l"), logger=None, **docker_kwargs):
             self._handle = handle
+            self._grading = False
             ds = _dataset_row(handle)
             # Check docker_kwargs["environment"] before the base constructor
             # runs its setup commands: a bad value must raise here, with no
@@ -249,6 +252,15 @@ def _build_classes() -> tuple[type, type]:
             extra = (getattr(self, "docker_kwargs", None) or {}).get("environment") or {}
             return {"PATH": docker_path, **_environment_dict(extra)}
 
+        def _calculate_reward(self, *args, **kwargs):
+            # RepoEnv.compute_reward grades through here: its commands run
+            # with phase="grade" and the agent's commands do not.
+            self._grading = True
+            try:
+                return super()._calculate_reward(*args, **kwargs)
+            finally:
+                self._grading = False
+
         def _run_kubernetes(self, code, timeout=cmd_timeout, args="", workdir=""):
             command = f"{code} {args}".strip() if args else code
             # Outside the try: a docker_kwargs["environment"] that became
@@ -260,7 +272,8 @@ def _build_classes() -> tuple[type, type]:
                 # mapped below as R2E-Gym's backends map it; only transport
                 # failures raise.
                 res = self._handle.exec(
-                    command, cwd=workdir or "", env=env, timeout_s=timeout, check=False
+                    command, cwd=workdir or "", env=env, timeout_s=timeout, check=False,
+                    phase="grade" if self._grading else None,
                 )
             except Exception as e:  # transport: unreachable sandbox, gRPC error
                 self.logger.error("exec in environment failed: %r", e)

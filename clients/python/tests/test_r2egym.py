@@ -51,14 +51,16 @@ class _Handle:
         self.task = SimpleNamespace(id="x", image=image, metadata=meta)
         self.execs: list[tuple[str, str, float | None]] = []
         self.envs: list[dict | None] = []
+        self.phases: list[str | None] = []
         self.files: dict[str, bytes] = {}
         self.replies: dict[str, _ExecResult] = {}
 
-    def exec(self, command, cwd="", env=None, timeout_s=None, check=True):
+    def exec(self, command, cwd="", env=None, timeout_s=None, check=True, phase=None):
         # Mirrors SandboxHandle.exec: with check=True a timeout or a non-zero
         # exit raises instead of returning the result.
         self.execs.append((command, cwd, timeout_s))
         self.envs.append(env)
+        self.phases.append(phase)
         res = _ExecResult(0, stdout=f"ran: {command}\n")
         for needle, reply in self.replies.items():
             if needle in command:
@@ -122,8 +124,15 @@ class _FakeBaseRuntime:
     def get_task_instruction(self):
         return "instruction"
 
+    def _calculate_reward(self, get_test_output=False, timeout=300):
+        output, _ = self.run("bash /root/run_tests.sh", timeout=timeout)
+        return 1.0 if "ran:" in output else 0.0
+
 
 class _FakeBaseRepoEnv:
+    def compute_reward(self, timeout=None):
+        return self.runtime._calculate_reward(timeout=timeout or self.reward_timeout)
+
     def add_commands(self, files):
         self.runtime.add_commands(files)
 
@@ -278,6 +287,37 @@ def test_run_maps_exit_codes_timeouts_and_errors(fake_r2egym):
 
     handle.exec = broken
     assert rt.run("x") == ("Error executing command in environment: ConnectionError('gone')", "-1")
+
+
+def test_compute_reward_execs_with_grade_phase(fake_r2egym):
+    """AC-21: the commands of compute_reward run with phase="grade"; setup and
+    the agent's commands, even one naming run_tests.sh, carry no phase."""
+    handle = _Handle()
+    env = adapter.make_fleet_repo_env(handle)
+    env.runtime.run("bash /root/run_tests.sh")  # the agent runs the tests itself
+    assert env.compute_reward() == 1.0
+    env.runtime.run("echo after")
+    assert [(c, p) for (c, _, _), p in zip(handle.execs, handle.phases)] == [
+        ("echo setup", None),
+        ("bash /root/run_tests.sh", None),
+        ("bash /root/run_tests.sh", "grade"),
+        ("echo after", None),
+    ]
+
+
+def test_compute_reward_failure_clears_the_grade_phase(fake_r2egym, monkeypatch):
+    """AC-21: a reward computation that raises leaves later commands unphased."""
+    def broken(self, get_test_output=False, timeout=300):
+        self.run("bash /root/run_tests.sh", timeout=timeout)
+        raise ValueError("unparsable test log")
+
+    monkeypatch.setattr(fake_r2egym.DockerRuntime, "_calculate_reward", broken)
+    handle = _Handle()
+    env = adapter.make_fleet_repo_env(handle)
+    with pytest.raises(ValueError, match="unparsable"):
+        env.compute_reward()
+    env.runtime.run("echo after")
+    assert handle.phases[-2:] == ["grade", None]
 
 
 def test_copy_stages_a_tar_and_extracts_into_the_destination(fake_r2egym, tmp_path):

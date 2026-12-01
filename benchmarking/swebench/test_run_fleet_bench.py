@@ -133,6 +133,30 @@ def _write_swe_manifest(path: pathlib.Path, count: int = 4) -> pathlib.Path:
     return path
 
 
+def test_reward_step_records_grade_and_other_steps_do_not(monkeypatch):
+    """AC-21: the reward step runs with phase="grade"; a run step naming
+    eval.sh or run_tests.sh without reward records no grade sample."""
+    from ate_env_rl.telemetry import metrics
+
+    metrics.reset_recorded_metrics()
+    monkeypatch.setattr(metrics, "is_measure_mode", lambda: True)
+    fleet = _SDK.SandboxFleet(_SDK.FleetConfig(backend="mock"), driver=_GradedMockDriver())
+    handle = fleet.acquire(_SDK.Task(id="t-grade", image="img"))
+
+    def step(spec: dict[str, Any]) -> None:
+        code, _out, _err, _att, exc = rfb._execute_step_with_retry(
+            handle=handle, step_spec=spec, default_step_timeout_s=10.0, first=False,
+            wake_budget_s=0.0, wake_backoff_s=0.01, infra_error_cls=_INFRA_ERR,
+        )
+        assert (code, exc) == (0, None)
+
+    step({"name": "run-tests", "run": "/bin/bash /tmp/eval.sh; bash run_tests.sh"})
+    assert "grade:mock" not in metrics.get_recorded_summary()["subphases"]
+    step({"name": "grade", "run": "echo R2E_GRADE_MARKER", "reward": True})
+    handle.release()
+    assert metrics.get_recorded_summary()["subphases"]["grade:mock"]["count"] == 1
+
+
 def test_unit_helpers_duration_graders_and_labels(tmp_path, monkeypatch):
     assert rfb.parse_duration_s("500ms") == pytest.approx(0.5)
     assert rfb.parse_duration_s("3m0s") == pytest.approx(180.0)
@@ -324,7 +348,7 @@ def test_swebench_gold_smoke_wake_retry_and_validation(tmp_path):
 
     # 4. Timed-out ExecResult (exit_code=None, timed_out=True) returns clean TimeoutError without TypeError.
     class _TimeoutHandle:
-        def exec(self, command, timeout_s=10.0, check=False):
+        def exec(self, command, timeout_s=10.0, check=False, phase=None):
             return ExecResult(exit_code=None, stdout="partial", stderr="", timed_out=True)
 
     code_t, out_t, _err_t, att_t, exc_t = rfb._execute_step_with_retry(

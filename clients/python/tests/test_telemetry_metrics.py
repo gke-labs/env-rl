@@ -203,7 +203,7 @@ def test_subphase_families_and_handle_recording(monkeypatch):
 
     handle = SandboxFleet(FleetConfig(backend="mock")).acquire(Task(id="t1", image="img"))
     handle.exec("echo hi", check=False)
-    handle.exec("bash /testbed/run_tests.sh", check=False)  # default marker -> grade
+    handle.exec("bash /testbed/run_tests.sh", check=False)  # no phase -> not grade (AC-21)
     handle.exec("pytest -q", check=False, phase="grade")  # explicit signal -> grade
     handle.exec("bash /testbed/run_tests.sh", check=False, phase="")  # opt out
     handle.write_file("/tmp/a.txt", "hello")
@@ -213,9 +213,29 @@ def test_subphase_families_and_handle_recording(monkeypatch):
     sub = metrics.get_recorded_summary()["subphases"]
     assert sub["ttfi:mock"]["count"] == 1
     assert sub["ready_to_first_command:mock"]["count"] == 1
-    assert sub["grade:mock"]["count"] == 2
+    assert sub["grade:mock"]["count"] == 1
     assert sub["write_file:mock"]["count"] == 1
     assert sub["read_file:mock"]["count"] == 1
+
+
+def test_grade_needs_explicit_phase_unless_markers_are_set(monkeypatch):
+    """AC-21: without ``phase``, commands naming run_tests.sh or /eval.sh do
+    not record grade; markers a caller sets on the class still do."""
+    from ate_env_rl import FleetConfig, SandboxFleet, Task
+    from ate_env_rl.handle import SandboxHandle
+
+    assert SandboxHandle.DEFAULT_GRADE_COMMAND_MARKERS == ()
+    metrics.reset_recorded_metrics()
+    monkeypatch.setattr(metrics, "is_measure_mode", lambda: True)
+    handle = SandboxFleet(FleetConfig(backend="mock")).acquire(Task(id="t-grade", image="img"))
+    handle.exec("bash /testbed/run_tests.sh", check=False)
+    handle.exec(["/bin/bash", "/eval.sh"], check=False)
+    assert "grade:mock" not in metrics.get_recorded_summary()["subphases"]
+
+    monkeypatch.setattr(SandboxHandle, "DEFAULT_GRADE_COMMAND_MARKERS", ("run_tests.sh",))
+    handle.exec("bash /testbed/run_tests.sh", check=False)
+    handle.release()
+    assert metrics.get_recorded_summary()["subphases"]["grade:mock"]["count"] == 1
 
 
 def test_handle_without_acquire_start_records_no_ttfi(monkeypatch):

@@ -81,10 +81,10 @@ class SandboxHandle:
     _releasing: bool = field(default=False, init=False, repr=False, compare=False)
     _release_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
-    # Commands that grade a task when the caller passes no ``phase``: the
-    # SWE-bench / R2E graders. ``exec(..., phase="grade")`` is the explicit
-    # signal; other harnesses should use it rather than extend this list.
-    DEFAULT_GRADE_COMMAND_MARKERS: tuple[str, ...] = ("run_tests.sh", "/eval.sh")
+    # Substrings that mark a command as grading when the caller passes no
+    # ``phase``. Empty: only ``exec(..., phase="grade")`` counts, since a
+    # string match also counts an agent's own test run as grading.
+    DEFAULT_GRADE_COMMAND_MARKERS: tuple[str, ...] = ()
 
     @classmethod
     def _is_grade_command(cls, command: str | list[str]) -> bool:
@@ -220,8 +220,9 @@ class SandboxHandle:
         of ``check``.
         ``phase`` names what the command is for in the benchmark metrics:
         ``"grade"`` records it in ``ate_env_client_grade_seconds`` as well as
-        in the exec family. Unset, commands matching
-        ``DEFAULT_GRADE_COMMAND_MARKERS`` count as grading; ``""`` opts out.
+        in the exec family. Unset, a command counts as grading only if it
+        contains one of ``DEFAULT_GRADE_COMMAND_MARKERS`` (none by default);
+        ``""`` opts out.
         Returns ExecResult.
         """
         first = self._note_first_command()

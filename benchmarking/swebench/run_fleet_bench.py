@@ -1127,10 +1127,13 @@ def _execute_step_with_retry(
             timeout_s = float(step_spec.get("timeout_s") or 0.0)
             if timeout_s <= 0:
                 timeout_s = default_step_timeout_s
+            # The reward step is the grading command; the SDK records it in
+            # ate_env_client_grade_seconds.
             res = handle.exec(
                 ["sh", "-c", str(step_spec.get("run") or "")],
                 timeout_s=timeout_s,
                 check=False,
+                phase="grade" if step_spec.get("reward") else None,
             )
             if getattr(res, "timed_out", False) or res.exit_code is None:
                 return (
