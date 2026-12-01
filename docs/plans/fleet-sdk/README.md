@@ -3,7 +3,8 @@
 Status: proposal, 2026-11-14, checked against `main` at `456353fd`. Row 10 (FL-1 to FL-4) is built
 by #397, rows 32 and 31 (FL-5 to FL-9) by #395, rows 17 and 15 (FL-14 to FL-17) by #423, and row 35
 (FL-18, FL-19) by #396; the rest is open. The criteria are in
-[acceptance-criteria.md](./acceptance-criteria.md), group `FL`.
+[acceptance-criteria.md](./acceptance-criteria.md), group `FL`. Per-task egress policies (FL-20 to
+FL-35, #44, #48) have their own plan in [egress-policy.md](./egress-policy.md).
 
 ## 1. Scope
 
@@ -20,6 +21,7 @@ Go client parity plan defers it), so no row here has a Go counterpart.
 | 17       | `wait_pools_ready`                               | FL-14, FL-15   |
 | 15       | Staged warm-up                                   | FL-16, FL-17   |
 | 35       | `teardown(verify=True)`                          | FL-18, FL-19   |
+| #44, #48 | Per-task egress policies                         | FL-20 to FL-35 |
 
 This plan takes the client-only rows that #123 lists before GA (#10, #15, #17), the rows its
 suggested order names next (#32, #31, #29), and #35, which `ListEnvironments` (#392) unblocks. The
