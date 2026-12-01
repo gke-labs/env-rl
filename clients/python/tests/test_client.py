@@ -420,11 +420,20 @@ async def test_auth_token_sent_once_across_unary_and_streaming_env_rpcs(external
     ("env_token", "auth_token", "want"),
     [
         ("from-env", None, ["Bearer from-env"]),
+        ("  from-env\n", None, ["Bearer from-env"]),
+        (" \n", None, []),
         ("from-env", "explicit", ["Bearer explicit"]),
         ("from-env", "", []),
         (None, None, []),
     ],
-    ids=["env-used", "explicit-wins", "empty-opts-out", "unset-sends-none"],
+    ids=[
+        "env-used",
+        "padded-env-stripped",
+        "whitespace-env-sends-none",
+        "explicit-wins",
+        "empty-opts-out",
+        "unset-sends-none",
+    ],
 )
 async def test_auth_token_falls_back_to_substrate_env_auth_token(
     monkeypatch, external_channel, env_token, auth_token, want

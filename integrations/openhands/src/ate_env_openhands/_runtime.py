@@ -101,7 +101,8 @@ def client(endpoint: str, token: str | None) -> Client:
         return existing
 
     async def make() -> Client:
-        return Client(endpoint, auth_token=token)
+        # "" keeps a client cached under token None from reading SUBSTRATE_ENV_AUTH_TOKEN.
+        return Client(endpoint, auth_token=token or "")
 
     made = run(make())  # the channel binds to the shared loop
     with _lock:

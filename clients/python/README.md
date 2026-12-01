@@ -141,7 +141,8 @@ channel yourself (e.g. custom gRPC options), pass
 
 `Client(..., auth_token=...)` sends a bearer token on every call. Without
 `auth_token`, the client reads `SUBSTRATE_ENV_AUTH_TOKEN`, as the `ate-env`
-CLI does. Pass `auth_token=""` to send no token even when the variable is set.
+CLI does, and strips surrounding whitespace from the value. Pass `auth_token=""`
+to send no token even when the variable is set.
 
 The client's channel is plaintext by default, even for an `https://` URL,
 as in the Go client. To use TLS, pass channel credentials:

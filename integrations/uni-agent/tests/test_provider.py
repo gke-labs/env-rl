@@ -240,6 +240,37 @@ async def test_start_gate_bounds_concurrency_and_expires_leases():
     assert gate.held() == 1
 
 
+class _RecordingClient:
+    def __init__(self, endpoint, auth_token=None):
+        self.auth_token = auth_token
+
+    async def delete(self, env_id, *, atespace):
+        pass
+
+
+async def test_a_custom_token_env_that_is_unset_sends_no_token(monkeypatch):
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "ambient")
+    monkeypatch.delenv("MY_TOKEN", raising=False)
+    monkeypatch.setattr(prov, "Client", _RecordingClient)
+    prov._CLIENTS.clear()
+    sb = AteEnvSandbox(image=PINNED, endpoint="fake", auth_token_env="MY_TOKEN")
+    assert sb._token is None
+    assert prov._client_for("fake", sb._token).auth_token == ""
+    coord = prov._SandboxCoordinator(limit=0, lease_s=1, endpoint="fake", token=sb._token, sweep_s=3600)
+    coord.abandon("ua-x")
+    coord._sweeper.cancel()
+    assert await coord.sweep() == 1
+    assert coord._client.auth_token == ""
+    prov._CLIENTS.clear()
+
+
+def test_the_token_env_is_stripped(monkeypatch):
+    monkeypatch.setenv("MY_TOKEN", "  tok\n")
+    assert AteEnvSandbox(image=PINNED, endpoint="fake", auth_token_env="MY_TOKEN")._token == "tok"
+    monkeypatch.setenv("MY_TOKEN", " \n")
+    assert AteEnvSandbox(image=PINNED, endpoint="fake", auth_token_env="MY_TOKEN")._token is None
+
+
 class _FakeDeleteClient:
     def __init__(self, fail=None):
         self.deleted, self.fail = [], dict(fail or {})

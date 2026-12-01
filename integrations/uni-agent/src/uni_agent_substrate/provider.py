@@ -84,7 +84,8 @@ def _client_for(endpoint: str, token: str | None) -> Client:
     key = (endpoint, token or "")
     client = per_loop.get(key)
     if client is None:
-        client = Client(endpoint, auth_token=token) if token else Client(endpoint)
+        # "" keeps Client from reading SUBSTRATE_ENV_AUTH_TOKEN when auth_token_env names another variable.
+        client = Client(endpoint, auth_token=token or "")
         per_loop[key] = client
     return client
 
@@ -260,7 +261,7 @@ class _SandboxCoordinator:
         if not self._due:
             return 0
         if self._client is None:
-            self._client = Client(self._endpoint, auth_token=self._token) if self._token else Client(self._endpoint)
+            self._client = Client(self._endpoint, auth_token=self._token or "")
         done = 0
         for env_id in list(self._due):
             try:
@@ -358,7 +359,7 @@ class AteEnvSandbox(Sandbox):
             startup_concurrency = int(os.environ.get("SANDBOX_STARTUP_CONCURRENCY", "0") or 0)
         self.startup_concurrency = int(startup_concurrency)
         self.stop_retry_s = float(stop_retry_s)
-        self._token = os.environ.get(auth_token_env) or None
+        self._token = os.environ.get(auth_token_env, "").strip() or None
         self._env: Env | None = None
         self.env_id: str | None = None
         self._coord: Any = None

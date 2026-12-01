@@ -72,6 +72,21 @@ def test_the_same_key_reuses_one_client(monkeypatch):
     assert not first.closed
 
 
+def test_a_client_without_a_token_does_not_read_the_environment(monkeypatch):
+    seen: list[object] = []
+
+    class Recording(_FakeClient):
+        def __init__(self, endpoint, auth_token=None):
+            super().__init__(endpoint, auth_token)
+            seen.append(auth_token)
+
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "ambient")
+    monkeypatch.setattr(_runtime, "_clients", OrderedDict())
+    monkeypatch.setattr(_runtime, "Client", Recording)
+    _runtime.client("localhost:4", None)
+    assert seen == [""], "None must reach Client as \"\", so it does not read SUBSTRATE_ENV_AUTH_TOKEN"
+
+
 @pytest.fixture
 def own_runtime(monkeypatch):
     """A private runner, lock and client cache, so the shared ones stay intact."""

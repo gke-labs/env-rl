@@ -218,8 +218,9 @@ class Client:
 
         auth_token is the bearer token sent on every call, also on a
         caller-owned channel. When it is None, the client reads
-        ``SUBSTRATE_ENV_AUTH_TOKEN``, as the ate-env CLI does. Pass
-        ``auth_token=""`` to send no token even when that variable is set.
+        ``SUBSTRATE_ENV_AUTH_TOKEN``, as the ate-env CLI does, and strips
+        surrounding whitespace from the value. Pass ``auth_token=""`` to send
+        no token even when that variable is set.
 
         tracer_config enables OpenTelemetry spans (``ate_env_client.<op>``)
         and, on a channel the client owns, the W3C trace context in the
@@ -228,7 +229,8 @@ class Client:
         """
         self.endpoint = endpoint
         if auth_token is None:
-            auth_token = os.environ.get(_AUTH_TOKEN_ENV)
+            # Secrets often end in a newline, which gRPC refuses in metadata.
+            auth_token = os.environ.get(_AUTH_TOKEN_ENV, "").strip()
         self._auth_token = auth_token or None
         self.tracer_config = tracer_config or TracerConfig()
         self.tracer = tracer_from_config(self.tracer_config)
@@ -248,7 +250,7 @@ class Client:
         else:
             if not endpoint:
                 raise ValueError("ate_env_rl: endpoint is required when channel is not given")
-            interceptors = _auth_interceptors(auth_token) if auth_token else []
+            interceptors = _auth_interceptors(self._auth_token) if self._auth_token else []
             if self.tracer:
                 # After auth, so the trace context rides on the final metadata.
                 interceptors += _trace_interceptors()
