@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -168,10 +169,15 @@ func combine(host string, a, aaaa answer) *ateenvv1alpha.HostResolution {
 }
 
 // query asks each nameserver in turn until one answers with NOERROR or
-// NXDOMAIN. An answer with another rcode, or no answer, is an error.
+// NXDOMAIN. An answer with another rcode, or no answer, is an error. Once
+// ctx ends, the remaining nameservers are not asked.
 func (s *Service) query(ctx context.Context, servers []string, name dnsmessage.Name, typ dnsmessage.Type) answer {
 	var errs []error
 	for _, server := range servers {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, fmt.Errorf("%s %s: %w", typ, name, err))
+			break
+		}
 		ans, err := s.exchange(ctx, server, name, typ)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s %s via %s: %w", typ, name, server, err))
@@ -220,8 +226,8 @@ func (s *Service) exchange(ctx context.Context, server string, name dnsmessage.N
 }
 
 // udpExchange sends msg over UDP and returns the first reply that answers
-// it: datagrams with another ID or question are read past until the
-// attempt's deadline, as Go's resolver does.
+// it: datagrams with another ID or question, and datagrams that do not
+// parse, are read past until the attempt's deadline, as Go's resolver does.
 func (s *Service) udpExchange(ctx context.Context, server string, msg []byte, id uint16, name dnsmessage.Name, typ dnsmessage.Type) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, attemptTimeout)
 	defer cancel()
@@ -230,9 +236,11 @@ func (s *Service) udpExchange(ctx context.Context, server string, msg []byte, id
 		return nil, err
 	}
 	defer conn.Close()
-	if err := setDeadline(ctx, conn); err != nil {
+	stop, err := bindConn(ctx, conn)
+	if err != nil {
 		return nil, err
 	}
+	defer stop()
 	if _, err := conn.Write(msg); err != nil {
 		return nil, err
 	}
@@ -259,9 +267,11 @@ func (s *Service) tcpExchange(ctx context.Context, server string, msg []byte) ([
 		return nil, err
 	}
 	defer conn.Close()
-	if err := setDeadline(ctx, conn); err != nil {
+	stop, err := bindConn(ctx, conn)
+	if err != nil {
 		return nil, err
 	}
+	defer stop()
 	framed := binary.BigEndian.AppendUint16(nil, uint16(len(msg)))
 	if _, err := conn.Write(append(framed, msg...)); err != nil {
 		return nil, err
@@ -278,11 +288,16 @@ func (s *Service) tcpExchange(ctx context.Context, server string, msg []byte) ([
 	return buf, nil
 }
 
-func setDeadline(ctx context.Context, conn net.Conn) error {
+// bindConn sets conn's deadline to ctx's, and ends a blocked read or write
+// as soon as ctx is cancelled, not only at the deadline. The returned stop
+// releases the cancellation hook.
+func bindConn(ctx context.Context, conn net.Conn) (stop func() bool, err error) {
 	if deadline, ok := ctx.Deadline(); ok {
-		return conn.SetDeadline(deadline)
+		if err := conn.SetDeadline(deadline); err != nil {
+			return nil, err
+		}
 	}
-	return nil
+	return context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) }), nil
 }
 
 func buildQuery(name dnsmessage.Name, typ dnsmessage.Type) ([]byte, uint16, error) {
@@ -299,20 +314,20 @@ func buildQuery(name dnsmessage.Name, typ dnsmessage.Type) ([]byte, uint16, erro
 	return out, id, err
 }
 
-// errMismatch marks a reply that answers another query: another ID, not a
-// response, or another question.
+// errMismatch marks a reply that answers another query: a datagram whose
+// header does not parse, another ID, not a response, or another question.
 var errMismatch = errors.New("the reply does not answer the query")
 
 // parseReply checks that reply answers the query, and returns its rcode and
-// the records of the queried type (A or AAAA) in its Answer section. Other
-// records, such as the CNAMEs of a chain, are skipped. A truncated reply
-// returns truncated, before its question is checked: some servers send a
-// truncated reply without one.
+// the IN-class records of the queried type (A or AAAA) in its Answer
+// section. Other records, such as the CNAMEs of a chain, are skipped. A
+// truncated reply returns truncated, before its question is checked: some
+// servers send a truncated reply without one.
 func parseReply(reply []byte, id uint16, name dnsmessage.Name, typ dnsmessage.Type) (ans answer, truncated bool, err error) {
 	var p dnsmessage.Parser
 	h, err := p.Start(reply)
 	if err != nil {
-		return answer{}, false, fmt.Errorf("parsing the reply: %w", err)
+		return answer{}, false, fmt.Errorf("%w: parsing the header: %v", errMismatch, err)
 	}
 	if !h.Response || h.ID != id {
 		return answer{}, false, errMismatch
@@ -325,7 +340,7 @@ func parseReply(reply []byte, id uint16, name dnsmessage.Name, typ dnsmessage.Ty
 		return answer{}, false, fmt.Errorf("%w: %v", errMismatch, err)
 	}
 	// Case-insensitive: a server can echo the name with other case (0x20).
-	if !strings.EqualFold(q.Name.String(), name.String()) || q.Type != typ {
+	if !strings.EqualFold(q.Name.String(), name.String()) || q.Type != typ || q.Class != dnsmessage.ClassINET {
 		return answer{}, false, errMismatch
 	}
 	if err := p.SkipAllQuestions(); err != nil {
@@ -340,19 +355,21 @@ func parseReply(reply []byte, id uint16, name dnsmessage.Name, typ dnsmessage.Ty
 		if err != nil {
 			return answer{}, false, fmt.Errorf("parsing the reply's answers: %w", err)
 		}
+		inet := rh.Class == dnsmessage.ClassINET
 		switch {
-		case rh.Type == dnsmessage.TypeA && typ == dnsmessage.TypeA:
+		case inet && rh.Type == dnsmessage.TypeA && typ == dnsmessage.TypeA:
 			r, err := p.AResource()
 			if err != nil {
 				return answer{}, false, err
 			}
-			ans.ips = append(ans.ips, net.IP(r.A[:]).String())
-		case rh.Type == dnsmessage.TypeAAAA && typ == dnsmessage.TypeAAAA:
+			ans.ips = append(ans.ips, netip.AddrFrom4(r.A).String())
+		case inet && rh.Type == dnsmessage.TypeAAAA && typ == dnsmessage.TypeAAAA:
 			r, err := p.AAAAResource()
 			if err != nil {
 				return answer{}, false, err
 			}
-			ans.ips = append(ans.ips, net.IP(r.AAAA[:]).String())
+			// AddrFrom16 keeps an IPv4-mapped address as ::ffff:a.b.c.d.
+			ans.ips = append(ans.ips, netip.AddrFrom16(r.AAAA).String())
 		default:
 			if err := p.SkipAnswer(); err != nil {
 				return answer{}, false, err
@@ -403,9 +420,10 @@ func validLabel(l string) bool {
 	return true
 }
 
-// nameservers reads the first maxNameservers nameserver lines of a
+// nameservers reads the first maxNameservers valid nameserver lines of a
 // resolv.conf as host:53 addresses, in file order. A comment after "#" or
-// ";" is dropped.
+// ";" is dropped. An address that does not parse, such as an IPv4 address
+// with a zone or an empty zone, is skipped.
 func nameservers(path string) ([]string, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -421,9 +439,9 @@ func nameservers(path string) ([]string, error) {
 		if len(fields) < 2 || fields[0] != "nameserver" {
 			continue
 		}
-		// A zone, as in fe80::1%eth0, stays on the address.
-		if ip := net.ParseIP(strings.SplitN(fields[1], "%", 2)[0]); ip != nil {
-			out = append(out, net.JoinHostPort(fields[1], "53"))
+		// An IPv6 zone, as in fe80::1%eth0, stays on the address.
+		if addr, err := netip.ParseAddr(fields[1]); err == nil {
+			out = append(out, netip.AddrPortFrom(addr, 53).String())
 		}
 	}
 	if err := sc.Err(); err != nil {

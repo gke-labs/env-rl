@@ -48,20 +48,29 @@ type reply struct {
 	truncTCP bool
 	drop     bool // no reply at all
 	// spoof sends, before the real reply, a datagram with another ID, one
-	// with another question and one with QR=0, which the client must read
-	// past.
+	// with another question, one with a CHAOS-class question and one with
+	// QR=0, which the client must read past.
 	spoof bool
+	// garbage sends, before the real reply, a datagram too short to hold a
+	// DNS header, which the client must read past.
+	garbage bool
+	// chaos puts the address records in the CHAOS class, which the client
+	// must skip.
+	chaos bool
 	// upperCase echoes the question name in upper case (0x20).
 	upperCase bool
 }
 
-// fakeNameserver serves scripted replies over UDP and TCP on one port.
+// fakeNameserver serves scripted replies over UDP and TCP. The two
+// listeners bind their own ports, so a TCP port in TIME_WAIT cannot fail
+// the bind.
 type fakeNameserver struct {
 	mu      sync.Mutex
 	replies map[string]reply // key: "name type", e.g. "a.example.com. TypeA"
 	tcpHits int
 	queries int
-	port    string
+	udpPort string
+	tcpPort string
 }
 
 func newFakeNameserver(t *testing.T) *fakeNameserver {
@@ -71,11 +80,13 @@ func newFakeNameserver(t *testing.T) *fakeNameserver {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, f.port, _ = net.SplitHostPort(udp.LocalAddr().String())
-	tcp, err := net.Listen("tcp", "127.0.0.1:"+f.port)
+	_, f.udpPort, _ = net.SplitHostPort(udp.LocalAddr().String())
+	tcp, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
+		udp.Close()
 		t.Fatal(err)
 	}
+	_, f.tcpPort, _ = net.SplitHostPort(tcp.Addr().String())
 	t.Cleanup(func() { udp.Close(); tcp.Close() })
 	go func() {
 		buf := make([]byte, 65535)
@@ -155,13 +166,19 @@ func (f *fakeNameserver) answers(msg []byte, overUDP bool) [][]byte {
 		return b
 	}
 	var outs [][]byte
+	if r.garbage && overUDP {
+		outs = append(outs, []byte{0x01, 0x02, 0x03})
+	}
 	if r.spoof && overUDP {
 		other := q
 		other.Name = dnsmessage.MustNewName("other.example.com.")
+		chaosQ := q
+		chaosQ.Class = dnsmessage.ClassCHAOS
 		decoy := reply{a: []string{"203.0.113.66"}}
 		outs = append(outs,
 			pack(f.build(dnsmessage.Header{ID: h.ID + 1, Response: true}, q, decoy)),
 			pack(f.build(dnsmessage.Header{ID: h.ID, Response: true}, other, decoy)),
+			pack(f.build(dnsmessage.Header{ID: h.ID, Response: true}, chaosQ, decoy)),
 			pack(f.build(dnsmessage.Header{ID: h.ID}, q, decoy)))
 	}
 	echoed := q
@@ -183,6 +200,9 @@ func (f *fakeNameserver) build(hdr dnsmessage.Header, q dnsmessage.Question, r r
 		target := dnsmessage.MustNewName(r.cname + ".")
 		out.Answers = append(out.Answers, dnsmessage.Resource{Header: rh, Body: &dnsmessage.CNAMEResource{CNAME: target}})
 		rh.Name = target
+	}
+	if r.chaos {
+		rh.Class = dnsmessage.ClassCHAOS
 	}
 	for _, ip := range r.a {
 		var a [4]byte
@@ -206,8 +226,8 @@ func newService(t *testing.T, f *fakeNameserver) *network.Service {
 }
 
 // newServiceWith returns a Service with the resolv.conf conf, whose dialer
-// sends each nameserver IP to its fake. A nameserver with no fake refuses
-// the dial.
+// sends each nameserver IP to its fake, on the fake's UDP or TCP port. A
+// nameserver with no fake refuses the dial.
 func newServiceWith(t *testing.T, conf string, fakes map[string]*fakeNameserver) *network.Service {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "resolv.conf")
@@ -223,7 +243,11 @@ func newServiceWith(t *testing.T, conf string, fakes map[string]*fakeNameserver)
 			if !ok {
 				return nil, fmt.Errorf("no fake nameserver at %s", host)
 			}
-			return d.DialContext(ctx, nw, net.JoinHostPort("127.0.0.1", f.port))
+			port := f.tcpPort
+			if strings.HasPrefix(nw, "udp") {
+				port = f.udpPort
+			}
+			return d.DialContext(ctx, nw, net.JoinHostPort("127.0.0.1", port))
 		},
 	})
 }
@@ -438,5 +462,75 @@ func TestEG31GuestResolveHostsWithoutNameserver(t *testing.T) {
 	_, err := s.ResolveHosts(t.Context(), &ateenvv1alpha.ResolveHostsRequest{Hostnames: []string{"a.example.com"}})
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Errorf("err = %v, want FailedPrecondition", err)
+	}
+}
+
+// TestEG31GuestResolveHostsCancel checks that a caller's cancellation ends a
+// query that waits for a reply at once, not at the 5 s attempt timeout.
+func TestEG31GuestResolveHostsCancel(t *testing.T) {
+	f := newFakeNameserver(t)
+	f.set("slow.example.com", dnsmessage.TypeA, reply{drop: true})
+	f.set("slow.example.com", dnsmessage.TypeAAAA, reply{drop: true})
+	s := newService(t, f)
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(200*time.Millisecond, cancel)
+	start := time.Now()
+	resp, err := s.ResolveHosts(ctx, &ateenvv1alpha.ResolveHostsRequest{Hostnames: []string{"slow.example.com"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("ResolveHosts took %v after a cancel at 200ms, want well under the 5s attempt timeout", took)
+	}
+	if got := kind(resp.GetResults()[0]); got != "error" {
+		t.Errorf("result = %s, want error", got)
+	}
+}
+
+// TestEG31GuestResolveHostsReadsPastCorruptDatagram checks that a UDP
+// datagram that does not parse is read past, so the real reply is used.
+func TestEG31GuestResolveHostsReadsPastCorruptDatagram(t *testing.T) {
+	f := newFakeNameserver(t)
+	f.set("a.example.com", dnsmessage.TypeA, reply{a: []string{"192.0.2.1"}, garbage: true})
+	f.set("a.example.com", dnsmessage.TypeAAAA, reply{garbage: true})
+	if got := kind(resolve(t, newService(t, f), "a.example.com")[0]); got != "addresses 192.0.2.1" {
+		t.Errorf("result = %s, want the real reply's address", got)
+	}
+}
+
+// TestEG31GuestResolveHostsRecordClassAndForm checks that address records
+// outside the IN class are skipped, and that an IPv4-mapped AAAA record
+// keeps its IPv6 form.
+func TestEG31GuestResolveHostsRecordClassAndForm(t *testing.T) {
+	f := newFakeNameserver(t)
+	f.set("chaos.example.com", dnsmessage.TypeA, reply{a: []string{"192.0.2.8"}, chaos: true})
+	f.set("chaos.example.com", dnsmessage.TypeAAAA, reply{})
+	f.set("mapped.example.com", dnsmessage.TypeA, reply{})
+	f.set("mapped.example.com", dnsmessage.TypeAAAA, reply{aaaa: []string{"::ffff:192.0.2.9"}})
+	got := resolve(t, newService(t, f), "chaos.example.com", "mapped.example.com")
+	if k := kind(got[0]); k != "no_records" {
+		t.Errorf("CHAOS-class A record: %s, want no_records", k)
+	}
+	if k := kind(got[1]); k != "addresses ::ffff:192.0.2.9" {
+		t.Errorf("IPv4-mapped AAAA record: %s, want addresses ::ffff:192.0.2.9", k)
+	}
+}
+
+// TestEG31GuestResolveHostsNameserverAddresses checks that a nameserver
+// line whose address does not parse (an IPv4 address with a zone, an empty
+// zone) is skipped, and that an IPv6 address with a zone is used.
+func TestEG31GuestResolveHostsNameserverAddresses(t *testing.T) {
+	bad := newServiceWith(t, "nameserver 192.0.2.1%eth0\nnameserver fe80::1%\n", nil)
+	_, err := bad.ResolveHosts(t.Context(), &ateenvv1alpha.ResolveHostsRequest{Hostnames: []string{"a.example.com"}})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("only invalid nameserver lines: err = %v, want FailedPrecondition", err)
+	}
+
+	f := newFakeNameserver(t)
+	f.set("a.example.com", dnsmessage.TypeA, reply{a: []string{"192.0.2.1"}})
+	f.set("a.example.com", dnsmessage.TypeAAAA, reply{})
+	s := newServiceWith(t, "nameserver 192.0.2.1%eth0\nnameserver fe80::1%eth0\n", map[string]*fakeNameserver{"fe80::1%eth0": f})
+	if got := kind(resolve(t, s, "a.example.com")[0]); got != "addresses 192.0.2.1" {
+		t.Errorf("zoned IPv6 nameserver: %s, want addresses 192.0.2.1", got)
 	}
 }
