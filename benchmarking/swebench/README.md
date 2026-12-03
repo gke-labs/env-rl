@@ -626,11 +626,14 @@ on, and a key that no trajectory reads is an error:
 | `workload-compile` | `PYTHON`, `COMPILE_DIR` | `python3`, `/testbed` | compiles every Python file under the directory with the image's own Python |
 | `workload-read-all` | `READ_ROOT` | `/` | reads every regular file, the worst case for lazy loading |
 | `workload-rl-think` | `THINK` | `10s` | holds each sandbox awake across simulated policy think time (`-set THINK=25s`), works on any image |
-| `workload-rl-coding` | `THINK`, `DIRTY_MB`, `READ_ROOT`, `READ_FILES`, `CPU_ITERS` | `3s`, `0`, `.`, `15`, `1150000` | active coding RL turn across polyglot images: policy think wait, optional atomic dirty `/tmp` file (`-set DIRTY_MB=24`), repo file reads and user-space CPU compute |
+| `workload-rl-coding` | `THINK`, `DIRTY_MB`, `DIRTY_FILE`, `READ_ROOT`, `READ_FILES`, `CPU_ITERS` | `3s`, `0`, `/tmp/.rl-coding-dirty.bin`, `.`, `15`, `1150000` | active coding RL turn across polyglot images: policy think wait, optional atomic dirty file (`-set DIRTY_MB=24`), repo file reads and user-space CPU compute; `DIRTY_MB`, `READ_FILES` and `CPU_ITERS` must be non-negative integers |
 
 The reading steps print the bytes read, which the reward step's output tail
 keeps in the events file, and fail when nothing was read or a read reported
-an error, so a wrong path or a lazy-loading fault scores 0, not 1. `-trajectory workload-file-read-one,workload-compile,workload-read-all`
+an error, so a wrong path or a lazy-loading fault scores 0, not 1.
+`workload-rl-coding` is the exception: it prints `ok read_bytes=N` and, when
+`N` is 0, reads `/etc/passwd` instead of failing, so it runs on any image.
+`-trajectory workload-file-read-one,workload-compile,workload-read-all`
 mixes them: each environment draws one, with `-seed` fixing the draw so every
 rep gives the same environment the same workload; the task event's `name` is
 the trajectory it replayed. In steps mode the first step's work runs after the

@@ -16,12 +16,16 @@
 # time to first instruction or wake measures cold start or resume alone, holds
 # the sandbox awake across simulated policy think time (THINK, default 3s),
 # optionally writes DIRTY_MB MiB of incompressible data atomically to
-# /tmp/.rl-coding-dirty.bin once per sandbox (default 0, pass -set DIRTY_MB=24
-# to exercise dirty tmpfs and checkpoint sizes), reads up to READ_FILES files
-# under READ_ROOT (default 15 under .), and runs CPU_ITERS deterministic
-# user-space iterations (default 1150000, ~0.5s CPU on x86_64 -> ~14% active
-# CPU duty against 3s think). Needs no grading material and runs unchanged
-# across polyglot container images.
+# DIRTY_FILE (default /tmp/.rl-coding-dirty.bin) once per sandbox (default 0,
+# pass -set DIRTY_MB=24 to exercise dirty tmpfs and checkpoint sizes), reads up
+# to READ_FILES files under READ_ROOT (default 15 under .), and runs CPU_ITERS
+# deterministic user-space iterations (default 1150000, ~0.5s CPU on x86_64 ->
+# ~14% active CPU duty against 3s think). DIRTY_MB, READ_FILES and CPU_ITERS
+# must be non-negative integers. The step prints "ok read_bytes=N" with the
+# bytes it read under READ_ROOT; when that is 0 (no file, or no read
+# succeeded) it reads /etc/passwd so the turn still touches the image, and it
+# does not fail. Needs no grading material and runs unchanged across polyglot
+# container images.
 name: workload-rl-coding
 steps:
   - name: probe
@@ -31,20 +35,24 @@ steps:
     run: >-
       dirty_mb={{var "DIRTY_MB" "0"}};
       cpu_iters={{var "CPU_ITERS" "1150000"}};
+      read_files={{var "READ_FILES" "15"}};
+      dirty_file={{var "DIRTY_FILE" "/tmp/.rl-coding-dirty.bin"}};
       case "$dirty_mb" in ''|*[!0-9]*) echo "invalid DIRTY_MB: $dirty_mb" >&2; exit 1 ;; esac;
       case "$cpu_iters" in ''|*[!0-9]*) echo "invalid CPU_ITERS: $cpu_iters" >&2; exit 1 ;; esac;
-      if [ "$dirty_mb" -gt 0 ] && [ ! -f /tmp/.rl-coding-dirty.bin ]; then
-        if ! dd if=/dev/urandom of=/tmp/.rl-coding-dirty.bin.tmp bs=1048576 count="$dirty_mb" 2>/dev/null \
-          || ! mv /tmp/.rl-coding-dirty.bin.tmp /tmp/.rl-coding-dirty.bin; then
-          rm -f /tmp/.rl-coding-dirty.bin.tmp;
+      case "$read_files" in ''|*[!0-9]*) echo "invalid READ_FILES: $read_files" >&2; exit 1 ;; esac;
+      if [ "$dirty_mb" -gt 0 ] && [ ! -f "$dirty_file" ]; then
+        if ! dd if=/dev/urandom of="$dirty_file.tmp" bs=1048576 count="$dirty_mb" 2>/dev/null \
+          || ! mv "$dirty_file.tmp" "$dirty_file"; then
+          rm -f "$dirty_file.tmp";
           exit 1;
         fi;
       fi;
-      find {{var "READ_ROOT" "."}} -maxdepth 3 -type f 2>/dev/null | head -n {{var "READ_FILES" "15"}} | tr '\n' '\0' | xargs -0 -r cat -- >/dev/null 2>&1 || cat /etc/passwd >/dev/null;
+      n=$(find {{var "READ_ROOT" "."}} -maxdepth 3 -type f 2>/dev/null | head -n "$read_files" | tr '\n' '\0' | xargs -0 -r cat -- 2>/dev/null | wc -c | tr -d ' ');
+      [ "$n" -gt 0 ] || cat /etc/passwd >/dev/null;
       if command -v awk >/dev/null 2>&1; then
         awk -v n="$cpu_iters" 'BEGIN{x=1; for(i=0;i<n;i++) x=(x*1664525+1013904223)%4294967296; if(x<0) exit 1}'
       else
         i=0; x=1; while [ "$i" -lt "$cpu_iters" ]; do x=$(( (x * 1664525 + 1013904223) & 2147483647 )); i=$((i+1)); done
-      fi && echo ok
+      fi && echo "ok read_bytes=$n"
     timeout: 10m
     reward: true
