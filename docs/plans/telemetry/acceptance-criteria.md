@@ -500,8 +500,9 @@ Conventions:
   still count, and `phase=""` opts out.
 - 21.2: the R2E-Gym adapter (`ate_env_rl.adapters.r2egym`) runs the commands of
   `RepoEnv.compute_reward` with `phase="grade"`, and the agent's commands without a `phase`.
-- 21.3: `benchmarking/swebench/run_fleet_bench.py` runs the reward step with `phase="grade"`, and
-  its other steps without a `phase`.
+- 21.3: `benchmarking/swebench/run_fleet_bench.py` runs each step with the trajectory's `phase` when
+  any step of the rollout names one (`swebench-gold`'s `run_tests`, see swebench-loader `SL-18`),
+  and otherwise runs the reward step with `phase="grade"`. Its other steps run without a `phase`.
 - 21.4: `SweBenchAdapter` (`ate_env_rl.adapters.swebench`) in `evaluate` and `evaluate_async` runs
   its test command step with `phase="grade"` (recording `ate_env_client_grade_seconds` through
   `handle.exec` and `handle.exec_async`), and keeps patch apply, test file restore, test patch apply
@@ -514,4 +515,7 @@ Conventions:
   `test_compute_reward_failure_clears_the_grade_phase`,
   `test_swebench_evaluate_records_grade_latency_only_for_test_cmd`,
   `test_swebench_evaluate_async_records_grade_latency_only_for_test_cmd`,
-  `test_reward_step_records_grade_and_other_steps_do_not`.
+  `test_reward_step_records_grade_and_other_steps_do_not`; 21.3 for trajectories that name a phase
+  met by #100: `test_swebench_gold_grades_the_test_run_not_the_log_parser`,
+  `test_rendered_swebench_gold_plan_carries_the_grade_phase`,
+  `test_reward_step_falls_back_to_grade_when_no_step_names_a_phase`.

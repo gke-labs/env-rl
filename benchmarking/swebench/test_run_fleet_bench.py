@@ -157,6 +157,98 @@ def test_reward_step_records_grade_and_other_steps_do_not(monkeypatch):
     assert metrics.get_recorded_summary()["subphases"]["grade:mock"]["count"] == 1
 
 
+def _record_exec_phases(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str | None]]:
+    """Wrap SandboxHandle.exec to record each command with the phase it got."""
+    handle_cls = __import__(f"{_PKG_NAME}.handle", fromlist=["SandboxHandle"]).SandboxHandle
+    calls: list[tuple[str, str | None]] = []
+    orig = handle_cls.exec
+
+    def exec_(self: Any, command: str | list[str], *args: Any, phase: str | None = None, **kwargs: Any) -> Any:
+        calls.append((command if isinstance(command, str) else " ".join(command), phase))
+        return orig(self, command, *args, phase=phase, **kwargs)
+
+    monkeypatch.setattr(handle_cls, "exec", exec_)
+    return calls
+
+
+def _phases_of(calls: list[tuple[str, str | None]], needle: str) -> list[str | None]:
+    return [phase for cmd, phase in calls if needle in cmd and not cmd.startswith("chmod")]
+
+
+def _run_gold(tmp_path: pathlib.Path, plan_args: list[str], run_id: str) -> None:
+    rc = rfb.run_benchmark(
+        [
+            "--backend=mock",
+            *plan_args,
+            f"--run-id={run_id}",
+            "--mode=eval",
+            "--width=2",
+            f"--out={tmp_path / (run_id + '.jsonl')}",
+        ],
+        custom_driver=_GradedMockDriver(),
+    )
+    assert rc == 0
+
+
+def test_swebench_gold_grades_the_test_run_not_the_log_parser(tmp_path, monkeypatch):
+    """SL-18, AC-21: the standalone swebench-gold plan runs the eval script
+    with phase="grade" and the log parser (its reward step) without one."""
+    swe_manifest = _write_swe_manifest(tmp_path / "swe-2.jsonl", count=2)
+    calls = _record_exec_phases(monkeypatch)
+    _run_gold(tmp_path, [f"--dataset={swe_manifest}", "--trajectory=swebench-gold"], "py-gold-phase")
+    assert _phases_of(calls, "/tmp/ate-eval.sh") == ["grade", "grade"]
+    assert _phases_of(calls, "/tmp/ate-grade.py") == ["", ""]
+    assert _phases_of(calls, "git apply") == ["", ""]
+
+
+@pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain required for render-plan")
+def test_rendered_swebench_gold_plan_carries_the_grade_phase(tmp_path, monkeypatch):
+    """SL-18, AC-21: render-plan carries swebench-gold's phase: grade on
+    run_tests to the driver, which passes it to exec; the grade step runs
+    without a phase."""
+    swe_manifest = _write_swe_manifest(tmp_path / "swe-2.jsonl", count=2)
+    plan_json = tmp_path / "swe-plan.json"
+    subprocess.run(
+        [
+            "go",
+            "run",
+            "./cmd/benchmarking/swebench-loader",
+            "render-plan",
+            f"-dataset={swe_manifest}",
+            "-images=2",
+            "-trajectory=swebench-gold",
+            f"-out={plan_json}",
+        ],
+        cwd=_REPO_ROOT,
+        check=True,
+    )
+    steps = {s["name"]: s for s in json.loads(plan_json.read_text(encoding="utf-8"))["instances"][0]["steps"]}
+    assert steps["run_tests"]["phase"] == "grade"
+    assert "phase" not in steps["grade"] and steps["grade"]["reward"] is True
+
+    calls = _record_exec_phases(monkeypatch)
+    _run_gold(tmp_path, [f"--rendered-plan={plan_json}"], "py-rgold-phase")
+    assert _phases_of(calls, "/tmp/eval.sh") == ["grade", "grade"]
+    assert _phases_of(calls, "/tmp/grade.py") == ["", ""]
+
+
+def test_reward_step_falls_back_to_grade_when_no_step_names_a_phase(tmp_path, monkeypatch):
+    """SL-18, AC-21: a plan without any phase (swebench-smoke) still runs its
+    reward step with phase="grade" and its other steps without one."""
+    swe_manifest = _write_swe_manifest(tmp_path / "swe-2.jsonl", count=2)
+    calls = _record_exec_phases(monkeypatch)
+    _run_gold(
+        tmp_path,
+        [f"--dataset={swe_manifest}", "--trajectory=swebench-smoke", "--set=SMOKE_CMD=echo smoke-ok"],
+        "py-smoke-phase",
+    )
+    assert _phases_of(calls, "echo smoke-ok") == ["grade", "grade"]
+    assert _phases_of(calls, "pwd") == [None, None]
+    steps = [{"name": "t", "run": "x", "phase": "grade"}, {"name": "g", "run": "y", "reward": True}]
+    assert rfb._resolve_step_phases(steps) == [
+        [{"name": "t", "run": "x", "phase": "grade"}, {"name": "g", "run": "y", "reward": True, "phase": ""}]
+    ]
+
 def test_unit_helpers_duration_graders_and_labels(tmp_path, monkeypatch):
     assert rfb.parse_duration_s("500ms") == pytest.approx(0.5)
     assert rfb.parse_duration_s("3m0s") == pytest.approx(180.0)

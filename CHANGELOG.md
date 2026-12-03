@@ -31,6 +31,12 @@ user needs to know across them.
   take and return the frozen dataclasses `EgressPolicy`, `EgressRule`,
   `HttpRule`, `HttpsRule`, `TlsPassthroughRule` and `Ports` from
   `ate_env_rl`. Both are part of the feature `egress_policy`.
+- swebench-loader trajectories take an optional `phase` on a run step. The
+  only value is `grade`, and `render-plan` carries it to
+  `run_fleet_bench.py`, which passes it to `SandboxHandle.exec` so the step
+  lands in `ate_env_client_grade_seconds`. `swebench-gold` sets it on
+  `run_tests`, and `command-default` and `r2e-gold` on their reward step.
+  A trajectory that names no phase keeps its reward step as the grade step.
 
 ### Changed
 - `bench run` streams each pod's `trace_collection` archive into the
@@ -48,8 +54,10 @@ user needs to know across them.
   grading: an agent's own test run counted before. The R2E-Gym adapter passes
   `phase="grade"` on the commands of `compute_reward`, `SweBenchAdapter` passes
   it on its test command step (keeping patch apply, restore and reset
-  unphased), and `benchmarking/swebench/run_fleet_bench.py` on its reward step
-  (for `swebench-gold`, the grader that parses the eval log, not the eval run).
+  unphased), and `benchmarking/swebench/run_fleet_bench.py` on each step whose
+  trajectory names `phase: grade` (on its reward step when no step names a
+  phase). For `swebench-gold` that is `run_tests`, the eval run, not the
+  grader that parses its log.
   Callers that relied on the markers pass `phase="grade"`, or set
   `SandboxHandle.DEFAULT_GRADE_COMMAND_MARKERS = ("run_tests.sh", "/eval.sh")`.
 - `ate-env-fleet-site`: the Run page's trace waterfall labels each bar with

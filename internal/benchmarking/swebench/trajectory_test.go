@@ -505,3 +505,69 @@ func TestSL12StepThinkTemplateAndWorkloadRLThink(t *testing.T) {
 		}
 	}
 }
+
+// SL-18 (docs/plans/swebench-loader/acceptance-criteria.md): a run step's
+// phase parses, survives Render and reaches the rendered plan; "grade" is the
+// only value, and a write step cannot carry one. swebench-gold tags run_tests,
+// not the log parser that decides the reward, and command-default and
+// r2e-gold tag their reward step.
+func TestSL18StepPhaseParsesValidatesAndRenders(t *testing.T) {
+	tr, err := ParseTrajectory([]byte(`
+name: t
+steps:
+  - {name: tests, run: "echo {{.InstanceID}}", phase: grade}
+  - {name: parse, run: "true", reward: true}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := Instance{InstanceID: "x", Image: "reg/img@" + goodDigest}
+	plan, err := BuildRenderedPlan("ds.jsonl", "ds.jsonl", "", "", []Instance{in}, []*Trajectory{tr}, 1, 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := plan.Instances[0].Steps
+	if steps[0].Phase != "grade" || steps[1].Phase != "" {
+		t.Fatalf("rendered phases = %q, %q, want grade and none", steps[0].Phase, steps[1].Phase)
+	}
+	b, err := json.Marshal(steps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(b); !strings.Contains(got, `"phase":"grade"`) || strings.Count(got, `"phase"`) != 1 {
+		t.Fatalf("plan JSON = %s, want one phase key on the tests step", got)
+	}
+
+	for name, bad := range map[string]string{
+		"unknown phase": "name: t\nsteps:\n  - {name: a, run: x, phase: setup}\n",
+		"write phase":   "name: t\nsteps:\n  - name: a\n    write: {path: /p}\n    phase: grade\n  - {name: b, run: z}\n",
+	} {
+		if _, err := ParseTrajectory([]byte(bad)); err == nil || !strings.Contains(err.Error(), "phase") {
+			t.Errorf("%s: err = %v, want a phase error", name, err)
+		}
+	}
+
+	phases := func(name string) map[string]string {
+		t.Helper()
+		tr, err := LoadTrajectory(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]string{}
+		for _, s := range tr.Steps {
+			if s.Phase != "" {
+				got[s.Name] = s.Phase
+			}
+		}
+		return got
+	}
+	if got := phases("swebench-gold"); len(got) != 1 || got["run_tests"] != "grade" {
+		t.Errorf("swebench-gold phases = %v, want only run_tests: grade", got)
+	}
+	if got := phases(CommandTrajectoryName); len(got) != 1 || got["grade"] != "grade" {
+		t.Errorf("command-default phases = %v, want only grade: grade", got)
+	}
+	if got := phases(filepath.Join("..", "..", "..", "benchmarking", "swebench", "r2e-gold.yaml")); len(got) != 1 || got["grade"] != "grade" {
+		t.Errorf("r2e-gold phases = %v, want only grade: grade", got)
+	}
+}

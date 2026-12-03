@@ -2,8 +2,8 @@
 
 Status: describes `main` at `1fce588c`. `SL-1` to `SL-4` are met (#401). `SL-5` to `SL-7` are met
 (#52). `SL-8` to `SL-10` are met (#54). `SL-11` to `SL-12` are met (#53). `SL-13` to `SL-15` are met
-(#66). `SL-16` is met (#81). `SL-17` is met (#82). Each criterion names the tests that check it on
-every pull request (the Go job's `go test -race ./...`).
+(#66). `SL-16` is met (#81). `SL-17` is met (#82). `SL-18` is met (#100). Each criterion names the
+tests that check it on every pull request (the Go job's `go test -race ./...`).
 
 Status values: **open** (planned, no pull request), **PR** (an open pull request meets it), **met**
 (on `main`, with the tests named).
@@ -13,7 +13,7 @@ Status values: **open** (planned, no pull request), **PR** (an open pull request
 `swebench-loader run`
 ([internal/benchmarking/swebench/run.go](../../../internal/benchmarking/swebench/run.go)) drives
 simulated evaluation and reinforcement-learning step workloads against `ate-env-api` or Substrate.
-This file covers seven behaviors:
+This file covers eight behaviors:
 
 1. Retrying a failed suspend during the step loop's park (`SL-1` to `SL-4`).
 2. Capping concurrent cold starts in the step loop with `-create-width` (`SL-5` to `SL-7`).
@@ -28,6 +28,8 @@ This file covers seven behaviors:
    (`SL-16`).
 7. Forking an environment on Substrate with `-access direct` (`DirectSubstrateBackend.Fork`,
    `SL-17`).
+8. Tagging the trajectory step that runs the tests with `phase: grade`, so `run_fleet_bench.py`
+   records it in `ate_env_client_grade_seconds` (`SL-18`).
 
 `SL-1` to `SL-10` and `SL-13` to `SL-15` apply to the step loop: `-mode steps` without `-strategy`
 and without the working-set flags (`-schedule`, `-tasks-per-step`, `-group-size`, `-step-pause`,
@@ -59,3 +61,4 @@ of a task (`isTransient`).
 | SL-15 | When `-wake-width` is above `0`, the `run` event records `wake_width` in `Labels`, and `LoaderLabelKeys` includes `wake_width` so `swebench-loader report -arm` keeps runs with different wake widths apart and `Config.validate` refuses `-label wake_width=...`. Leaving `-wake-width` at `0` omits `wake_width`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | met (#66)  | `TestSL13WakeWidthCapsWakesBeforeThink`, `TestSL15WakeWidthLabel`                                                                                                                                                                                      |
 | SL-16 | When `-trajectory` keeps its default (`swebench-gold`), `swebench-loader render-plan` and `run` check the kind of every selected instance: a selection of only `command` rows runs `command-default`, and a selection that mixes `command` rows with another kind fails before the run with an error naming both kinds and one instance of each. An explicit `-trajectory` is used as given.                                                                                                                                                                                                                                                                                                                                                                                                                      | met (#81)  | `TestSL16DefaultTrajectoryForChecksEveryKind`, `TestSL16MixedKindsRefusedWithDefaultTrajectory`                                                                                                                                                        |
 | SL-17 | `DirectSubstrateBackend.Fork` (`-access direct`, `-park fork`) refuses an empty new id before it suspends anything. It suspends the source locally, tags its snapshot with `CreateTag`, and creates the copy under the source's template and worker selector with that tag as `source_tag`. The tag of a fork that succeeds stays. A failed fork cleans up on a context of its own: a `CreateTag` cut off (`Unavailable`, `DeadlineExceeded`, `Canceled`, `Unknown`, `Internal`, `Aborted`) deletes the tag, and one refused outright, `NotFound` included, sends no `DeleteTag`. A `CreateActor` refused outright, `NotFound` included, deletes the tag without reading the copy's id. One cut off deletes the copy by uid when the tag seeds it, leaves an actor that held the id before, then deletes the tag. | met (#82)  | `TestSL17DirectForkSeedsFromTag`, `TestSL17DirectForkRejectsEmptyID`, `TestSL17DirectForkRefusedCreateDeletesTag`, `TestSL17DirectForkCutOffCreateTag`, `TestSL17DirectForkCutOffCreateUndoesCopy`, `TestSL17DirectForkCleanupOutlivesCanceledContext` |
+| SL-18 | A run step takes an optional `phase`. `grade` is the only value: another value, or a phase on a write step, fails to parse. `render-plan` writes it as the step's `phase` key. `run_fleet_bench.py` passes each step's phase to `SandboxHandle.exec` when any step of the rollout names one, and otherwise passes `phase="grade"` on the reward step. `swebench-gold` (built-in and standalone) sets it on the step that runs the eval script and not on the log parser that decides the reward. `command-default` and `r2e-gold` set it on their reward step.                                                                                                                                                                                                                                                    | met (#100) | `TestSL18StepPhaseParsesValidatesAndRenders`, `test_swebench_gold_grades_the_test_run_not_the_log_parser`, `test_rendered_swebench_gold_plan_carries_the_grade_phase`, `test_reward_step_falls_back_to_grade_when_no_step_names_a_phase`               |

@@ -412,10 +412,11 @@ def _load_standalone_plan(
                         "name": "grade",
                         "run": "/bin/bash /tmp/ate-cmd-grade.sh",
                         "reward": True,
+                        "phase": "grade",
                     },
                 ]
             else:
-                cmd_steps = [{"name": "grade", "run": cmd, "reward": True}]
+                cmd_steps = [{"name": "grade", "run": cmd, "reward": True, "phase": "grade"}]
             rendered_instances.append({
                 "instance_id": iid,
                 "repo": str(row.get("repo") or ""),
@@ -484,6 +485,7 @@ def _load_standalone_plan(
                         "name": "run-tests",
                         "run": "/bin/bash /tmp/ate-eval.sh > /tmp/ate-eval.log 2>&1 || true",
                         "timeout_s": 1200.0,
+                        "phase": "grade",
                     },
                     {
                         "name": "write-grader",
@@ -1077,6 +1079,19 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _resolve_step_phases(*sections: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Return copies of a rollout's step lists with every step's phase settled.
+
+    A trajectory that names a phase on any step owns its phases: its other
+    steps run without one, so a reward step that only parses a log (as in
+    swebench-gold) records no grade sample. A trajectory that names none keeps
+    the fallback in _execute_step_with_retry: its reward step runs as "grade".
+    """
+    if not any(s.get("phase") for steps in sections for s in steps):
+        return [list(steps) for steps in sections]
+    return [[{**s, "phase": str(s.get("phase") or "")} for s in steps] for steps in sections]
+
+
 def _execute_step_with_retry(
     handle: Any,
     step_spec: dict[str, Any],
@@ -1127,13 +1142,18 @@ def _execute_step_with_retry(
             timeout_s = float(step_spec.get("timeout_s") or 0.0)
             if timeout_s <= 0:
                 timeout_s = default_step_timeout_s
-            # The reward step is the grading command; the SDK records it in
-            # ate_env_client_grade_seconds.
+            # A step's phase reaches the SDK, which records phase="grade" in
+            # ate_env_client_grade_seconds. A step without one falls back to
+            # "grade" for the reward step (see _resolve_step_phases).
+            if "phase" in step_spec:
+                phase = str(step_spec["phase"] or "")
+            else:
+                phase = "grade" if step_spec.get("reward") else None
             res = handle.exec(
                 ["sh", "-c", str(step_spec.get("run") or "")],
                 timeout_s=timeout_s,
                 check=False,
-                phase="grade" if step_spec.get("reward") else None,
+                phase=phase,
             )
             if getattr(res, "timed_out", False) or res.exit_code is None:
                 return (
@@ -1336,6 +1356,9 @@ def run_benchmark(argv: list[str] | None = None, *, custom_driver: Any | None = 
             for k in range(fanout):
                 tid = iid if fanout == 1 else f"{iid}#r{k}"
                 r_spec = rollout_trajs[k] if k < len(rollout_trajs) else inst
+                setup_steps, run_steps = _resolve_step_phases(
+                    list(r_spec.get("setup") or []), list(r_spec.get("steps") or [])
+                )
                 spec = {
                     "instance_id": iid,
                     "repo": str(inst.get("repo") or ""),
@@ -1345,8 +1368,8 @@ def run_benchmark(argv: list[str] | None = None, *, custom_driver: Any | None = 
                     "step_num": step_num,
                     "trajectory_name": str(r_spec.get("trajectory_name") or inst.get("trajectory_name") or ""),
                     "has_reward": bool(r_spec.get("has_reward", inst.get("has_reward", False))),
-                    "setup": list(r_spec.get("setup") or []),
-                    "steps": list(r_spec.get("steps") or []),
+                    "setup": setup_steps,
+                    "steps": run_steps,
                     "expected_stdout": str(inst.get("expected_stdout") or ""),
                     "expected_exit_code": int(inst.get("expected_exit_code", 0) or 0),
                 }

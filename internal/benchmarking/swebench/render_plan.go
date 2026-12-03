@@ -35,6 +35,7 @@ type RenderedStep struct {
 	TimeoutS   float64    `json:"timeout_s,omitempty"`
 	ExpectExit *int       `json:"expect_exit,omitempty"`
 	Reward     bool       `json:"reward,omitempty"`
+	Phase      string     `json:"phase,omitempty"`
 }
 
 // RenderedRollout holds the concrete rendered trajectory assigned to one
@@ -90,6 +91,7 @@ func convertRenderedSteps(steps []Step) []RenderedStep {
 			Run:        s.Run,
 			ExpectExit: s.ExpectExit,
 			Reward:     s.Reward,
+			Phase:      s.Phase,
 		}
 		if s.Write != nil {
 			w := *s.Write

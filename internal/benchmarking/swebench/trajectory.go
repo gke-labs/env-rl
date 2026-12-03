@@ -38,6 +38,10 @@ var trajectoryFS embed.FS
 // DefaultTrajectory is the built-in trajectory used when none is given.
 const DefaultTrajectory = "swebench-gold"
 
+// phaseGrade is the only Step.Phase value: the phase SandboxHandle.exec
+// records in ate_env_client_grade_seconds.
+const phaseGrade = "grade"
+
 // Duration is a time.Duration that decodes from a string such as "1s".
 type Duration time.Duration
 
@@ -110,6 +114,11 @@ type Step struct {
 	// when the step exits 0 and 0 otherwise. At most one step per
 	// trajectory.
 	Reward bool `json:"reward,omitempty"`
+	// Phase names what a Run step is for in the client metrics: "grade"
+	// marks the command that runs the tests, which the Python driver
+	// (run_fleet_bench.py) passes to SandboxHandle.exec so it lands in
+	// ate_env_client_grade_seconds. Empty means no phase.
+	Phase string `json:"phase,omitempty"`
 
 	// thinkTemplate holds an unrendered {{var ...}} duration expression from
 	// YAML until Render resolves it into Think.
@@ -326,8 +335,10 @@ func (s Step) validate() error {
 		return fmt.Errorf("step %s: write.path is required", s.Name)
 	case s.Write != nil && s.Write.File != "" && s.Write.Content != "":
 		return fmt.Errorf("step %s: write.file and write.content are exclusive", s.Name)
-	case s.Write != nil && (s.Reward || s.ExpectExit != nil):
-		return fmt.Errorf("step %s: reward and expect_exit apply to run steps only", s.Name)
+	case s.Write != nil && (s.Reward || s.ExpectExit != nil || s.Phase != ""):
+		return fmt.Errorf("step %s: reward, expect_exit and phase apply to run steps only", s.Name)
+	case s.Phase != "" && s.Phase != phaseGrade:
+		return fmt.Errorf("step %s: phase %q: want %q or none", s.Name, s.Phase, phaseGrade)
 	}
 	if s.Write != nil {
 		if _, err := s.Write.FileMode(); err != nil {
