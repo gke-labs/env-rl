@@ -13,9 +13,10 @@ by [469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84
 router connections, reactive wake, and `StartProcess` `request_id` deduplication) are met by #371.
 `WF-14` (a process reported as exited holds no concurrency slot, #25, #37) is met by #42 and #80.
 `AE-12` and `AE-13` (`ForkEnvironment`) are met by #70. #82 extends `AE-13` to a `NotFound` refusal.
-Every criterion in this file is scoped to the Go `ate-env-api` server (with `WF-13` and `WF-14` also
-covering `guest/process` in `ate-env-guest`) and names the tests that check it on every pull request
-in the Go job (`go test -race ./...`).
+`AE-14` to `AE-17` (verifying the control plane's certificate) are met by #96. Every criterion in
+this file is scoped to the Go `ate-env-api` server (with `WF-13` and `WF-14` also covering
+`guest/process` in `ate-env-guest`) and names the tests that check it on every pull request in the
+Go job (`go test -race ./...`).
 
 ## Derived image templates
 
@@ -149,12 +150,12 @@ size or modification time changes, as when the kubelet rewrites it.
 
 ### Criteria
 
-| ID    | Criterion                                                                                                                                                                                                                                                         | Status | Tests                                                                                                                                                                  |
-| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| AE-14 | With `-ateapi-ca-file`, the control plane connection succeeds only when the server's certificate chains to a CA of that bundle and carries `-ateapi-server-name`: a certificate from another CA, or for another name, fails the handshake.                        | open   | `TestServerTrustConfigVerifiesTheServer`, `TestServerTrustConfigRefusesTheWrongServer` in `internal/routertls`, `TestMainVerifiesTheControlPlane` in `cmd/ate-env-api` |
-| AE-15 | The bundle is read again when its file changes, thus a server certificate from a CA added by rotation verifies without a restart.                                                                                                                                 | open   | `TestServerTrustConfigFollowsRotation` in `internal/routertls`                                                                                                         |
-| AE-16 | `ate-env-api` exits at startup when `-ateapi-ca-file` is missing, holds no certificate, or is set next to an explicit `-skip-verify=true`. Without `-ateapi-ca-file`, `-skip-verify` decides as before, and the server logs a warning when it skips verification. | open   | `TestControlTLSConfig`, `TestMainVerifiesTheControlPlane` in `cmd/ate-env-api`, `TestServerTrustConfigFailsFastOnBadFiles` in `internal/routertls`                     |
-| AE-17 | `ate-env manifest` with router TLS on passes `-ateapi-ca-file` with the servicedns bundle it mounts for the router, and with router TLS off passes no `-ateapi-ca-file`.                                                                                          | open   | `TestBuildAPIDeploymentRouterTLS` in `cmd/ate-env`                                                                                                                     |
+| ID    | Criterion                                                                                                                                                                                                                                                         | Status     | Tests                                                                                                                                                                  |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| AE-14 | With `-ateapi-ca-file`, the control plane connection succeeds only when the server's certificate chains to a CA of that bundle and carries `-ateapi-server-name`: a certificate from another CA, or for another name, fails the handshake.                        | met by #96 | `TestServerTrustConfigVerifiesTheServer`, `TestServerTrustConfigRefusesTheWrongServer` in `internal/routertls`, `TestMainVerifiesTheControlPlane` in `cmd/ate-env-api` |
+| AE-15 | The bundle is read again when its file changes, thus a server certificate from a CA added by rotation verifies without a restart.                                                                                                                                 | met by #96 | `TestServerTrustConfigFollowsRotation` in `internal/routertls`                                                                                                         |
+| AE-16 | `ate-env-api` exits at startup when `-ateapi-ca-file` is missing, holds no certificate, or is set next to an explicit `-skip-verify=true`. Without `-ateapi-ca-file`, `-skip-verify` decides as before, and the server logs a warning when it skips verification. | met by #96 | `TestControlTLSConfig`, `TestMainVerifiesTheControlPlane` in `cmd/ate-env-api`, `TestServerTrustConfigFailsFastOnBadFiles` in `internal/routertls`                     |
+| AE-17 | `ate-env manifest` with router TLS on passes `-ateapi-ca-file` with the servicedns bundle it mounts for the router, and with router TLS off passes no `-ateapi-ca-file`.                                                                                          | met by #96 | `TestBuildAPIDeploymentRouterTLS` in `cmd/ate-env`                                                                                                                     |
 
 ## Wake budgets, fail-fast, and cancellation
 
