@@ -201,7 +201,40 @@ func (o Options) Config() (*tls.Config, error) {
 			if err != nil {
 				return err
 			}
-			return o.verify(cs, pool)
+			return verifyPeer(cs, pool, o.ServerName, "the router")
+		},
+	}, nil
+}
+
+// ServerTrustConfig returns a TLS client configuration that verifies the
+// server's certificate against the CAs in trustBundleFile, for serverName,
+// and presents no client certificate. peer names the server in errors, e.g.
+// "the control plane". As in Config, the file is parsed at once, so a
+// missing or unreadable file fails at startup, and again whenever it
+// changes, so a rotated CA is honored without a restart.
+func ServerTrustConfig(trustBundleFile, serverName, peer string) (*tls.Config, error) {
+	switch {
+	case trustBundleFile == "":
+		return nil, errors.New("routertls: the trust bundle file is required")
+	case serverName == "":
+		return nil, errors.New("routertls: the server name is required")
+	}
+	roots := &cached[*x509.CertPool]{path: trustBundleFile, what: "trust bundle", parse: parsePool}
+	if _, err := roots.get(); err != nil {
+		return nil, err
+	}
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: serverName,
+		// See Config: the chain is verified in VerifyConnection against the
+		// bundle as it is at that moment.
+		InsecureSkipVerify: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			pool, err := roots.get()
+			if err != nil {
+				return err
+			}
+			return verifyPeer(cs, pool, serverName, peer)
 		},
 	}, nil
 }
@@ -243,10 +276,12 @@ func (c *cached[T]) get() (T, error) {
 	return v, nil
 }
 
-func (o Options) verify(cs tls.ConnectionState, roots *x509.CertPool) error {
+// verifyPeer verifies the server's certificate chain against roots, for
+// serverName. peer names the server in errors.
+func verifyPeer(cs tls.ConnectionState, roots *x509.CertPool, serverName, peer string) error {
 	certs := cs.PeerCertificates
 	if len(certs) == 0 {
-		return errors.New("routertls: the router presented no certificate")
+		return fmt.Errorf("routertls: %s presented no certificate", peer)
 	}
 	intermediates := x509.NewCertPool()
 	for _, c := range certs[1:] {
@@ -255,11 +290,11 @@ func (o Options) verify(cs tls.ConnectionState, roots *x509.CertPool) error {
 	_, err := certs[0].Verify(x509.VerifyOptions{
 		Roots:         roots,
 		Intermediates: intermediates,
-		DNSName:       o.ServerName,
+		DNSName:       serverName,
 		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	})
 	if err != nil {
-		return fmt.Errorf("routertls: verifying the router's certificate for %s: %w", o.ServerName, err)
+		return fmt.Errorf("routertls: verifying the certificate of %s for %s: %w", peer, serverName, err)
 	}
 	return nil
 }

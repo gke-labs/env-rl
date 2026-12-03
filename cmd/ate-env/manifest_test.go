@@ -1124,13 +1124,15 @@ func TestManifestAuthSecretCommand(t *testing.T) {
 	}
 }
 
+// TestBuildAPIDeploymentRouterTLS also checks AE-17.
 func TestBuildAPIDeploymentRouterTLS(t *testing.T) {
 	cfg := testManifestConfig()
 	cfg.routerTLS = true
 	dep := buildAPIDeployment(cfg)
 	c := dep.Spec.Template.Spec.Containers[0]
 	args := strings.Join(c.Args, " ")
-	for _, want := range []string{"-atenet-client-cert=" + routerCredentialBundlePath, "-atenet-ca-file=" + routerTrustBundlePath} {
+	// AE-17: the servicedns bundle also verifies the control plane.
+	for _, want := range []string{"-atenet-client-cert=" + routerCredentialBundlePath, "-atenet-ca-file=" + routerTrustBundlePath, "-ateapi-ca-file=" + routerTrustBundlePath} {
 		if !strings.Contains(args, want) {
 			t.Errorf("args %v lack %q", c.Args, want)
 		}
@@ -1165,8 +1167,8 @@ func TestBuildAPIDeploymentRouterTLS(t *testing.T) {
 	cfg.routerTLS = false
 	dep = buildAPIDeployment(cfg)
 	c = dep.Spec.Template.Spec.Containers[0]
-	if strings.Contains(strings.Join(c.Args, " "), "-atenet-client-cert") {
-		t.Errorf("args %v: want no router TLS flags when off", c.Args)
+	if args := strings.Join(c.Args, " "); strings.Contains(args, "-atenet-client-cert") || strings.Contains(args, "-ateapi-ca-file") {
+		t.Errorf("args %v: want no router TLS flags and no -ateapi-ca-file when off", c.Args)
 	}
 	for _, v := range dep.Spec.Template.Spec.Volumes {
 		if v.Name == "podidentity" || v.Name == "servicedns-ca" {

@@ -14,6 +14,14 @@ user needs to know across them.
   and asks again over TCP after a truncated UDP reply. `ate-env-api` does not
   call it yet. `CheckEnvironmentEgress` and the wait for an egress policy
   change build on it (docs/plans/egress-policy/enforcement.md).
+- `ate-env-api -ateapi-ca-file` verifies the control plane's TLS certificate
+  against a PEM trust bundle (the servicedns bundle), for
+  `-ateapi-server-name` (default `api.ate-system.svc`). It re-reads the file
+  when its size or modification time changes, and new connections use it.
+  `ate-env manifest` passes it with router TLS on (the default), so a
+  deployment it generates no longer skips verification. Without the flag,
+  `-skip-verify` decides as before and the server logs a warning.
+  `-skip-verify=true` set next to `-ateapi-ca-file` fails at startup.
 - `CreateEnvironment` takes an optional `egress_policy` and writes it as the
   actor's Substrate egress policy before `CreateEnvironment` returns, while the actor is suspended. Each rule
   allows `http`, `https` (intercepted: the task image must trust the egress

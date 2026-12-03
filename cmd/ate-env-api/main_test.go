@@ -16,11 +16,13 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"io"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -31,6 +33,7 @@ import (
 	"github.com/agent-substrate/env/internal/apiservice"
 	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
+	"github.com/agent-substrate/env/internal/internaltest/testcerts"
 	"github.com/agent-substrate/env/internal/portproxy"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
@@ -431,4 +434,123 @@ func TestMainExitsOnBadRouterPoolSizeBeforeControlPlane(t *testing.T) {
 	if got := accepted.Load(); got != 0 {
 		t.Fatalf("control-plane listener accepted %d connection(s) before -router-pool-size was rejected, want 0", got)
 	}
+}
+
+// TestControlTLSConfig checks AE-16: without -ateapi-ca-file there is no
+// configuration and -skip-verify decides; with it, a configuration that
+// verifies; a bad file fails; and an explicit -skip-verify=true next to it
+// fails, while the default or an explicit false does not.
+func TestControlTLSConfig(t *testing.T) {
+	ca := testcerts.NewAuthority(t, "test servicedns")
+	trust := testcerts.WriteFile(t, t.TempDir(), "trust-bundle.pem", ca.PEM)
+	newFlags := func(args ...string) *flag.FlagSet {
+		fs := flag.NewFlagSet("ate-env-api", flag.ContinueOnError)
+		fs.Bool("skip-verify", true, "")
+		if err := fs.Parse(args); err != nil {
+			t.Fatal(err)
+		}
+		return fs
+	}
+	if cfg, err := controlTLSConfig(newFlags(), "", defaultATEAPIServerName); cfg != nil || err != nil {
+		t.Errorf("no CA file: %v, %v, want nil, nil", cfg, err)
+	}
+	for _, args := range [][]string{nil, {"-skip-verify=false"}} {
+		cfg, err := controlTLSConfig(newFlags(args...), trust, defaultATEAPIServerName)
+		if err != nil || cfg == nil || cfg.ServerName != defaultATEAPIServerName || cfg.VerifyConnection == nil {
+			t.Errorf("%v with a CA file: %+v, %v, want a verifying configuration for %s", args, cfg, err, defaultATEAPIServerName)
+		}
+	}
+	if _, err := controlTLSConfig(newFlags("-skip-verify=true"), trust, defaultATEAPIServerName); err == nil {
+		t.Error("explicit -skip-verify=true with a CA file: want an error")
+	}
+	if _, err := controlTLSConfig(newFlags(), filepath.Join(t.TempDir(), "missing.pem"), defaultATEAPIServerName); err == nil {
+		t.Error("missing CA file: want an error")
+	}
+}
+
+// TestMainVerifiesTheControlPlane checks AE-14 and AE-16 through main: with
+// -ateapi-ca-file, the control plane connection completes the TLS handshake
+// with a server whose certificate the bundle verifies, never completes it
+// with one from another CA, and a missing bundle exits before dialing.
+func TestMainVerifiesTheControlPlane(t *testing.T) {
+	if os.Getenv("GO_WANT_ATE_ENV_API_MAIN") == "1" {
+		flag.CommandLine = flag.NewFlagSet("ate-env-api", flag.ExitOnError)
+		os.Args = strings.Split(os.Getenv("GO_ATE_ENV_API_ARGS"), "\n")
+		main()
+		return
+	}
+
+	ca := testcerts.NewAuthority(t, "test servicedns")
+	other := testcerts.NewAuthority(t, "another CA")
+	dir := t.TempDir()
+	trust := testcerts.WriteFile(t, dir, "trust-bundle.pem", ca.PEM)
+
+	// run starts main against a TLS listener serving cert, and returns the
+	// counts of completed and failed handshakes once main exits or wait ends.
+	run := func(t *testing.T, cert tls.Certificate, caFile string, wait time.Duration) (ok, failed, accepted int32, out []byte, exited bool) {
+		t.Helper()
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		defer lis.Close()
+		var nOK, nFailed, nAccepted atomic.Int32
+		cfg := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h2"}}
+		go func() {
+			for {
+				conn, err := lis.Accept()
+				if err != nil {
+					return
+				}
+				nAccepted.Add(1)
+				go func(c net.Conn) {
+					defer c.Close()
+					_ = c.SetDeadline(time.Now().Add(wait))
+					if err := tls.Server(c, cfg).Handshake(); err != nil {
+						nFailed.Add(1)
+						return
+					}
+					nOK.Add(1)
+				}(conn)
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		args := []string{
+			"ate-env-api",
+			"-listen=127.0.0.1:0",
+			"-ateapi=" + lis.Addr().String(),
+			"-ateapi-ca-file=" + caFile,
+		}
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainVerifiesTheControlPlane$")
+		cmd.Env = append(os.Environ(),
+			"GO_WANT_ATE_ENV_API_MAIN=1",
+			"GO_ATE_ENV_API_ARGS="+strings.Join(args, "\n"),
+		)
+		out, _ = cmd.CombinedOutput()
+		return nOK.Load(), nFailed.Load(), nAccepted.Load(), out, ctx.Err() == nil
+	}
+
+	t.Run("trusted", func(t *testing.T) {
+		ok, _, _, out, _ := run(t, ca.Server(t, defaultATEAPIServerName), trust, 3*time.Second)
+		if ok == 0 {
+			t.Fatalf("no completed handshake with a certificate the bundle verifies; output:\n%s", out)
+		}
+	})
+	t.Run("another CA", func(t *testing.T) {
+		ok, failed, _, out, _ := run(t, other.Server(t, defaultATEAPIServerName), trust, 3*time.Second)
+		if ok != 0 || failed == 0 {
+			t.Fatalf("handshakes: %d completed, %d failed; want 0 completed and at least 1 failed; output:\n%s", ok, failed, out)
+		}
+	})
+	t.Run("missing bundle", func(t *testing.T) {
+		_, _, accepted, out, exited := run(t, ca.Server(t, defaultATEAPIServerName), filepath.Join(dir, "missing.pem"), 5*time.Second)
+		if !exited || !strings.Contains(string(out), "control plane TLS") {
+			t.Fatalf("want main to exit with a control plane TLS error; exited=%v output:\n%s", exited, out)
+		}
+		if accepted != 0 {
+			t.Fatalf("control-plane listener accepted %d connection(s), want 0", accepted)
+		}
+	})
 }

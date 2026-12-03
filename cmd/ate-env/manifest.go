@@ -1474,7 +1474,11 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 		// kubelet and rotated in place (see internal/routertls).
 		args = append(args,
 			"-atenet-client-cert="+routerCredentialBundlePath,
-			"-atenet-ca-file="+routerTrustBundlePath)
+			"-atenet-ca-file="+routerTrustBundlePath,
+			// The servicedns bundle also signs ate-api-server's serving
+			// certificate, so the control plane connection is verified
+			// with it instead of skipping verification.
+			"-ateapi-ca-file="+routerTrustBundlePath)
 		mounts = append(mounts,
 			corev1.VolumeMount{Name: "podidentity", MountPath: "/run/podidentity.podcert.ate.dev", ReadOnly: true},
 			corev1.VolumeMount{Name: "servicedns-ca", MountPath: "/run/servicedns-ca", ReadOnly: true})

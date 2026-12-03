@@ -167,7 +167,9 @@ func main() {
 		atenetClientCert  = flag.String("atenet-client-cert", "", "PEM credential bundle (certificate chain and key) presented to the atenet router's TLS listeners: the pod identity bundle the kubelet projects. Substrate v0.6.0 serves only those listeners; with this flag, -atenet and -atenet-connect default to them (443 and 8444). The file is re-read at every handshake, so rotation needs no restart")
 		atenetCAFile      = flag.String("atenet-ca-file", "", "PEM trust bundle that signs the router's serving certificate (the servicedns bundle); required with -atenet-client-cert")
 		atenetServerName  = flag.String("atenet-server-name", "atenet-router.ate-system.svc", "name the router's serving certificate must carry; used with -atenet-client-cert")
-		skipVerify        = flag.Bool("skip-verify", true, "skip TLS certificate verification on the control plane connection")
+		skipVerify        = flag.Bool("skip-verify", true, "skip TLS certificate verification on the control plane connection; ignored with -ateapi-ca-file, and an error when set explicitly next to it")
+		ateapiCAFile      = flag.String("ateapi-ca-file", "", "PEM trust bundle that signs the control plane's serving certificate (the servicedns bundle). Set, the connection verifies that certificate for -ateapi-server-name instead of skipping verification. The file is re-read when it changes, so a rotated CA needs no restart")
+		ateapiServerName  = flag.String("ateapi-server-name", defaultATEAPIServerName, "name the control plane's serving certificate must carry; used with -ateapi-ca-file")
 		tokenFile         = flag.String("ateapi-token-file", "", "file with a bearer token for the control plane, e.g. a projected ServiceAccount token with the ateapi audience")
 		authTokenFile     = flag.String("auth-token-file", "", "file with a bearer token required from gRPC, MCP and port-proxy callers; re-read when the file changes")
 		wakeBudget        = flag.Duration("wake-budget", apiservice.DefaultWakeBudget, "how long a guest gRPC call waits for a suspended environment to wake before failing; cold image pulls, cross-region snapshot reads and the template's wakeup probe exceed the router's own hold of about 10 s. A port-proxy request waits on the router instead and gets 503 with Retry-After while the wake goes on; this budget applies to it only when the router refuses the tunnel itself")
@@ -280,11 +282,20 @@ func main() {
 		log.Printf("WARNING: no -atenet-client-cert: dialing the router's plaintext listeners (%s, CONNECT %q), which no Substrate release serves since v0.6.0; only the test fakes do", *atenet, *atenetConn)
 	}
 
+	controlTLS, err := controlTLSConfig(flag.CommandLine, *ateapiCAFile, *ateapiServerName)
+	if err != nil {
+		log.Fatalf("control plane TLS: %v", err)
+	}
+	if controlTLS == nil && *skipVerify {
+		log.Printf("WARNING: no -ateapi-ca-file: the control plane's certificate is not verified, and a peer that intercepts the connection can read the -ateapi-token-file token")
+	}
+
 	client, err := ate.New(ate.Options{
 		ControlAddr:     *ateapi,
 		RouterAddr:      *atenet,
 		HostSuffix:      *hostSuffix,
 		SkipVerify:      *skipVerify,
+		TLSConfig:       controlTLS,
 		BearerTokenFile: *tokenFile,
 		RouterTLS:       routerTLS,
 		EnableTracing:   *enableTracing,
@@ -616,6 +627,26 @@ func portProxyOptions(base portproxy.Options, apisvc *apiservice.Server, callerA
 		base.AuthenticateCapability = callerAuth.CheckCapability
 	}
 	return base
+}
+
+// defaultATEAPIServerName is the name on the serving certificate of
+// Substrate's ate-api-server (docs/guides/authentication.md in Substrate).
+const defaultATEAPIServerName = "api.ate-system.svc"
+
+// controlTLSConfig returns the TLS configuration that verifies the control
+// plane's certificate against caFile for serverName, or nil without caFile
+// (the connection then follows -skip-verify). -skip-verify=true set
+// explicitly next to caFile is an error: the two contradict each other.
+func controlTLSConfig(fs *flag.FlagSet, caFile, serverName string) (*tls.Config, error) {
+	if caFile == "" {
+		return nil, nil
+	}
+	skip := false
+	fs.Visit(func(f *flag.Flag) { skip = skip || (f.Name == "skip-verify" && f.Value.String() == "true") })
+	if skip {
+		return nil, errors.New("-skip-verify=true contradicts -ateapi-ca-file; drop one")
+	}
+	return routertls.ServerTrustConfig(caFile, serverName, "the control plane")
 }
 
 // resolveGuestRPCOptions resolves -router-pool-size and -reactive-wake, giving

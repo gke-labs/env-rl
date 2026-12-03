@@ -91,7 +91,7 @@ update this document in the same pull request. The pull request template asks fo
 
 | Threat | Current mitigation | Gap |
 |---|---|---|
-| Theft of the control-plane credential | A projected token with audience `api.ate-system.svc` and the lifetime that `tokenExpiration` sets. The ServiceAccount mounts no Kubernetes API token. | `-skip-verify` defaults to `true`, and the manifest does not set it. Thus `ate-env-api` does not verify the TLS certificate of the control plane. A peer that intercepts the connection can read the token. |
+| Theft of the control-plane credential | A projected token with audience `api.ate-system.svc` and the lifetime that `tokenExpiration` sets. The ServiceAccount mounts no Kubernetes API token. | `ate-env manifest` with router TLS on (the default) passes `-ateapi-ca-file` with the servicedns bundle. `ate-env-api` then verifies the control plane's certificate for `api.ate-system.svc`. Without `-ateapi-ca-file` (`--api-router-tls=false`, or a hand-written deployment), `-skip-verify` defaults to `true`. `ate-env-api` then does not verify the certificate and logs a warning. A peer that intercepts the connection can read the token. |
 | The environment store widens what `ate-env-api` can do in Kubernetes | Off by default: without `--environment-store=configmaps`, `ate-env-api` has no Kubernetes API token in its pod and makes no call to the Kubernetes API. `ate-env manifest --environment-metadata` turns it on with a Role in the namespace of `ate-env-api` only, no cluster-wide permission, and the token. The store writes one ConfigMap for each environment that has a label or a deadline, named `ate-env.<atespace>.<id>`. It deletes an object only as it read it, with the uid and the resource version of that read as the precondition, and its informer holds only objects with the store's label. A write deletes nothing: for a name that is taken it returns the object, and the write over it, which the create path decides, removes that object only, with or without the label. | The Role covers each ConfigMap of the namespace, not only the store's: Kubernetes RBAC restricts `create`, `list` and `watch` by kind and not by name. The Role grants `list`, `watch`, `create`, `update` and `delete`, the calls the store makes, and no `get`. Thus `ate-env-api`, and whoever takes it over, can read, change and delete each ConfigMap in that namespace and create one with a name of its choice; also `kube-root-ca.crt`, which Kubernetes puts in each namespace. Keep other ConfigMaps out of it. Whoever can read ConfigMaps there reads the labels and the deadlines of each atespace. |
 | Excess privilege | A dedicated ServiceAccount. The access policy grants `editor` on each atespace that an operator adds. Creating an atespace takes a global owner, which `ate-env-api` is not. | `editor` includes creating ActorTemplates. Refer to on-demand rootfs images. |
 
@@ -342,7 +342,9 @@ sets it.
    set `Host` arbitrarily (relying on `-auth-token-file`). Between the `atenet` router and the
    actor, traffic on port 80 is unauthenticated HTTP/h2c and the guest does not authenticate
    callers.
-4. `ate-env-api` does not verify the TLS certificate of the control plane by default.
+4. `ate-env-api` verifies the TLS certificate of the control plane only with `-ateapi-ca-file`, which
+   `ate-env manifest` sets with router TLS on. `ate-env-reporter` and `ate-env-fleet-site` still skip
+   the check.
 5. Environment creation has no quota and no rate limit. The MCP server cache and the guest
    connection pool grow with each environment.
 6. ate-env does not check the access control, the encryption or the retention of the snapshots

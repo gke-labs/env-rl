@@ -298,3 +298,99 @@ func TestTransportCredentialsReadsPostHandshakeAlert(t *testing.T) {
 		t.Fatalf("Invoke() with allow-listed certificate = %v, want Unimplemented", err)
 	}
 }
+
+const controlName = "api.ate-system.svc"
+
+// newServer is a TLS server that serves cert and asks for no client
+// certificate, as ate-api-server does for a caller that sends a token.
+func newServer(t *testing.T, cert tls.Certificate) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok") }))
+	srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestServerTrustConfigVerifiesTheServer checks AE-14: a server whose
+// certificate chains to the bundle and names the server name is reached.
+func TestServerTrustConfigVerifiesTheServer(t *testing.T) {
+	ca := testcerts.NewAuthority(t, "test servicedns")
+	srv := newServer(t, ca.Server(t, controlName))
+	trust := testcerts.WriteFile(t, t.TempDir(), "trust-bundle.pem", ca.PEM)
+	cfg, err := routertls.ServerTrustConfig(trust, controlName, "the control plane")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.GetClientCertificate != nil || len(cfg.Certificates) != 0 {
+		t.Error("the configuration presents a client certificate, want none")
+	}
+	if code, body, err := get(t, cfg, srv.URL); err != nil || code != http.StatusOK || body != "ok" {
+		t.Fatalf("got %d %q %v", code, body, err)
+	}
+}
+
+// TestServerTrustConfigRefusesTheWrongServer checks AE-14: a certificate
+// from another CA, or for another name, fails the handshake.
+func TestServerTrustConfigRefusesTheWrongServer(t *testing.T) {
+	ca := testcerts.NewAuthority(t, "test servicedns")
+	other := testcerts.NewAuthority(t, "another CA")
+	trust := testcerts.WriteFile(t, t.TempDir(), "trust-bundle.pem", ca.PEM)
+	cfg, err := routertls.ServerTrustConfig(trust, controlName, "the control plane")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, cert := range map[string]tls.Certificate{
+		"another CA":   other.Server(t, controlName),
+		"another name": ca.Server(t, "impostor.ate-system.svc"),
+	} {
+		srv := newServer(t, cert)
+		_, _, err := get(t, cfg, srv.URL)
+		if err == nil || !strings.Contains(err.Error(), "the control plane") {
+			t.Errorf("%s: err = %v, want a verification error that names the control plane", name, err)
+		}
+	}
+}
+
+// TestServerTrustConfigFollowsRotation checks AE-15: after the bundle file
+// is rewritten with a new CA, a server certificate from that CA verifies on
+// the next handshake, with the same configuration.
+func TestServerTrustConfigFollowsRotation(t *testing.T) {
+	oldCA := testcerts.NewAuthority(t, "old servicedns")
+	newCA := testcerts.NewAuthority(t, "new servicedns")
+	dir := t.TempDir()
+	trust := testcerts.WriteFile(t, dir, "trust-bundle.pem", oldCA.PEM)
+	cfg, err := routertls.ServerTrustConfig(trust, controlName, "the control plane")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newServer(t, newCA.Server(t, controlName))
+	if _, _, err := get(t, cfg, srv.URL); err == nil {
+		t.Fatal("a certificate from a CA outside the bundle verified")
+	}
+	// The kubelet rewrites the projected file with both CAs during a
+	// rotation. The size changes, so the next handshake reads it again.
+	testcerts.WriteFile(t, dir, "trust-bundle.pem", append(append([]byte(nil), oldCA.PEM...), newCA.PEM...))
+	if code, _, err := get(t, cfg, srv.URL); err != nil || code != http.StatusOK {
+		t.Fatalf("after rotation: got %d %v", code, err)
+	}
+}
+
+// TestServerTrustConfigFailsFastOnBadFiles checks AE-16 for the bundle: a
+// missing or empty file, or no server name, fails at once.
+func TestServerTrustConfigFailsFastOnBadFiles(t *testing.T) {
+	ca := testcerts.NewAuthority(t, "test servicedns")
+	dir := t.TempDir()
+	trust := testcerts.WriteFile(t, dir, "trust-bundle.pem", ca.PEM)
+	empty := testcerts.WriteFile(t, dir, "empty.pem", nil)
+	for _, tc := range []struct{ file, name string }{
+		{"", controlName},
+		{trust, ""},
+		{dir + "/missing.pem", controlName},
+		{empty, controlName},
+	} {
+		if _, err := routertls.ServerTrustConfig(tc.file, tc.name, "the control plane"); err == nil {
+			t.Errorf("%+v: want an error", tc)
+		}
+	}
+}
