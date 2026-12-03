@@ -63,7 +63,6 @@ func (r *RealJobDriver) collectPodTraces(
 		return 0, fmt.Errorf("no pods matched selector %q in namespace %s", selector, ns)
 	}
 
-	stdout, hasStdout := execRunner.(StdoutExecutor)
 	written := 0
 	for _, pod := range pods {
 		args := []string{"-n", ns, "exec", pod}
@@ -76,25 +75,79 @@ func (r *RealJobDriver) collectPodTraces(
 		// read it" on a live writer) is reported, not skipped.
 		args = append(args, "--", "sh", "-c",
 			`if [ ! -d "$1" ]; then exit 42; fi && exec tar -chf - -C "$1" .`, "sh", remoteDir)
+		n, err := harvestPodTar(ctx, execRunner, env, pod, args, filepath.Join(traceDir, pod))
+		if errors.Is(err, errNoTraceDir) {
+			continue
+		}
+		if err != nil {
+			return written, err
+		}
+		written += n
+	}
+	return written, nil
+}
+
+// errNoTraceDir marks a pod without the trace directory (the exit 42 above).
+var errNoTraceDir = errors.New("no trace directory")
+
+// harvestPodTar runs the pod's tar command and extracts its archive into
+// destDir. A StreamExecutor pipes the archive into the extractor, which
+// copies each file to disk, so memory does not grow with the archive; other
+// executors buffer the whole archive.
+func harvestPodTar(ctx context.Context, execRunner CommandExecutor, env map[string]string, pod string, args []string, destDir string) (int, error) {
+	stream, ok := execRunner.(StreamExecutor)
+	if !ok {
 		var raw []byte
-		if hasStdout {
+		var err error
+		if stdout, ok := execRunner.(StdoutExecutor); ok {
 			raw, err = stdout.Output(ctx, "kubectl", env, args...)
 		} else {
 			raw, err = execRunner.Run(ctx, "kubectl", env, args...)
 		}
 		if err != nil {
-			if strings.Contains(err.Error(), "exit status 42") {
-				continue
-			}
-			return written, fmt.Errorf("kubectl exec %s tar: %w", pod, err)
+			return 0, tarExecError(pod, err)
 		}
-		n, err := extractTraceTar(bytes.NewReader(raw), filepath.Join(traceDir, pod))
+		n, err := extractTraceTar(bytes.NewReader(raw), destDir)
 		if err != nil {
-			return written, fmt.Errorf("extract traces from %s: %w", pod, err)
+			return n, fmt.Errorf("extract traces from %s: %w", pod, err)
 		}
-		written += n
+		return n, nil
 	}
-	return written, nil
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	rc, wait, err := stream.Stream(ctx, "kubectl", env, args...)
+	if err != nil {
+		return 0, tarExecError(pod, err)
+	}
+	n, xerr := extractTraceTar(rc, destDir)
+	if xerr == nil {
+		// Read tar's trailing padding so it does not fail on a closed pipe.
+		_, xerr = io.Copy(io.Discard, rc)
+	}
+	if xerr != nil {
+		// Kill kubectl so wait does not block on a full pipe.
+		cancel()
+	}
+	_ = rc.Close()
+	werr := wait()
+	if xerr != nil {
+		if werr != nil {
+			return n, fmt.Errorf("extract traces from %s: %w (kubectl exec: %v)", pod, xerr, werr)
+		}
+		return n, fmt.Errorf("extract traces from %s: %w", pod, xerr)
+	}
+	if werr != nil {
+		return n, tarExecError(pod, werr)
+	}
+	return n, nil
+}
+
+func tarExecError(pod string, err error) error {
+	if strings.Contains(err.Error(), "exit status 42") {
+		return errNoTraceDir
+	}
+	return fmt.Errorf("kubectl exec %s tar: %w", pod, err)
 }
 
 // listPods returns the sorted pod names matching selector in ns.

@@ -20,8 +20,9 @@ background.
 
 Keep responsibilities strictly separated across layers:
 
-1. **`guest/process` and `guest/filesystem` own execution**: In-environment logic (starting
-   processes, streaming spools, reading or writing files) lives exclusively inside `ate-env-guest`.
+1. **`guest/process`, `guest/filesystem` and `guest/network` own execution**: In-environment logic
+   (starting processes, streaming spools, reading or writing files, DNS lookups) lives exclusively
+   inside `ate-env-guest`.
 2. **`internal/apiservice` is a thin proxy**: `ate-env-api` handles authentication, manages wake
    retries via `ensureAwake`, and forwards requests to `ate-env-guest` over `atenet` via
    `s.guestSession`. Never execute commands or buffer whole files inside `ate-env-api`.
@@ -40,8 +41,8 @@ Keep responsibilities strictly separated across layers:
 
 ### 1. Update service definitions (`proto/ateenv/v1alpha/`)
 
-- In-environment operations belong in `proto/ateenv/v1alpha/guest.proto` (`ProcessService` or
-  `FileSystemService`).
+- In-environment operations belong in `proto/ateenv/v1alpha/guest.proto` (`ProcessService`,
+  `FileSystemService` or `NetworkService`).
 - Environment lifecycle operations belong in `proto/ateenv/v1alpha/env.proto`
   (`EnvironmentService`).
 - Regenerate Go stubs with `buf generate`.
@@ -50,7 +51,8 @@ Keep responsibilities strictly separated across layers:
 
 ### 2. Implement the in-guest handler (`guest/`)
 
-- Implement the service method in `guest/process/service.go` or `guest/filesystem/service.go`.
+- Implement the service method in `guest/process/service.go`, `guest/filesystem/service.go` or
+  `guest/network/service.go`.
 - If executing processes: ensure `Setpgid: true` (or `Setsid: true` for PTYs) is configured and
   signals target `-pid`. If streaming spools, subscribe to `ProcessState.OutputChanged()` before
   reading disk offsets.

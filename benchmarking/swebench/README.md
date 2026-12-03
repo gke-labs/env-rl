@@ -105,7 +105,10 @@ applies. Neither the script's nor the test command's exit code is the
 verdict: unrelated tests in the same files fail routinely. A healthy run
 rewards every task and a drop in reward rate is a correctness regression.
 `python3 -m pytest benchmarking/swebench/tests` covers the grader. Steps carry think times, the
-simulated policy latency between commands.
+simulated policy latency between commands. A run step may set `phase: grade` (the only value) to
+mark the test run: `run_fleet_bench.py` passes it to `SandboxHandle.exec`, which records the step
+in `ate_env_client_grade_seconds`. `swebench-gold` sets it on `run_tests`, not on the log parser
+that decides the reward. A trajectory that names no phase records its reward step as grade.
 
 ## What is measured
 

@@ -79,6 +79,7 @@ class _Write:
 class _Exec:
     command: str
     timeout_s: float | None = None
+    phase: str | None = None
 
 
 _Step = _Write | _Exec
@@ -288,7 +289,7 @@ class SweBenchAdapter:
             res = yield _Exec(SweBenchAdapter.APPLY_TEST_PATCH_CMD)
             SweBenchAdapter._check_setup(handle, res, "apply test_patch")
 
-        test_res = yield _Exec(test_cmd, timeout_s)
+        test_res = yield _Exec(test_cmd, timeout_s, phase="grade")
         assert test_res is not None
         return result(True, test_res, test_res.stdout + "\n" + test_res.stderr)
 
@@ -328,7 +329,11 @@ class SweBenchAdapter:
                         handle.write_file(step.path, step.content)
                     else:
                         out = handle.exec(
-                            step.command, cwd=workdir, timeout_s=step.timeout_s, check=False
+                            step.command,
+                            cwd=workdir,
+                            timeout_s=step.timeout_s,
+                            check=False,
+                            phase=step.phase,
                         )
                 except BaseException as exc:
                     step = plan.throw(exc)
@@ -360,7 +365,11 @@ class SweBenchAdapter:
                         await handle.write_file_async(step.path, step.content)
                     else:
                         out = await handle.exec_async(
-                            step.command, cwd=workdir, timeout_s=step.timeout_s, check=False
+                            step.command,
+                            cwd=workdir,
+                            timeout_s=step.timeout_s,
+                            check=False,
+                            phase=step.phase,
                         )
                 except BaseException as exc:
                     step = plan.throw(exc)

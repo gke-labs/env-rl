@@ -52,7 +52,8 @@ Clients interact with `ate-env-api`, which runs as a Kubernetes Deployment insid
 (`ateapi`), forwards guest process and filesystem calls across the Substrate router (`atenet`) via
 `guestSession`, serves MCP tools over pooled connections, and proxies arbitrary TCP ports via HTTP
 `CONNECT` tunnels. Inside each actor, `ate-env-guest` runs as PID 1 in gVisor, spawns supervised
-child processes, and serves `ProcessService` and `FileSystemService`.
+child processes, and serves `ProcessService`, `FileSystemService` and `NetworkService` (DNS lookups
+from inside the environment).
 
 ## Components
 

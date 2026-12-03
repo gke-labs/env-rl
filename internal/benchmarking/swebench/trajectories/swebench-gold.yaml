@@ -65,8 +65,10 @@ steps:
   # files fail. The verdict is what the SWE-bench harness computes: parse the
   # log with the repo's parser and check the FAIL_TO_PASS and PASS_TO_PASS
   # tests. swebench-grade.py does that inside the sandbox from the instance
-  # record; its exit code is the reward.
+  # record; its exit code is the reward. run_tests is the test run, so it
+  # carries the grade phase, and the cheap log parse does not.
   - name: run_tests
+    phase: grade
     run: >-
       /bin/bash /tmp/eval.sh > /tmp/eval.log 2>&1;
       tail -c 1500 /tmp/eval.log;

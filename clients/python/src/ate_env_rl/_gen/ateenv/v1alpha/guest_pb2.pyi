@@ -15,6 +15,7 @@
 import datetime
 
 from google.protobuf import duration_pb2 as _duration_pb2
+from google.protobuf import empty_pb2 as _empty_pb2
 from google.protobuf import timestamp_pb2 as _timestamp_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf.internal import enum_type_wrapper as _enum_type_wrapper
@@ -247,3 +248,35 @@ class WriteFileResponse(_message.Message):
     BYTES_WRITTEN_FIELD_NUMBER: _ClassVar[int]
     bytes_written: int
     def __init__(self, bytes_written: _Optional[int] = ...) -> None: ...
+
+class ResolveHostsRequest(_message.Message):
+    __slots__ = ("hostnames",)
+    HOSTNAMES_FIELD_NUMBER: _ClassVar[int]
+    hostnames: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, hostnames: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class ResolveHostsResponse(_message.Message):
+    __slots__ = ("results",)
+    RESULTS_FIELD_NUMBER: _ClassVar[int]
+    results: _containers.RepeatedCompositeFieldContainer[HostResolution]
+    def __init__(self, results: _Optional[_Iterable[_Union[HostResolution, _Mapping]]] = ...) -> None: ...
+
+class HostResolution(_message.Message):
+    __slots__ = ("hostname", "addresses", "nxdomain", "no_records", "error")
+    HOSTNAME_FIELD_NUMBER: _ClassVar[int]
+    ADDRESSES_FIELD_NUMBER: _ClassVar[int]
+    NXDOMAIN_FIELD_NUMBER: _ClassVar[int]
+    NO_RECORDS_FIELD_NUMBER: _ClassVar[int]
+    ERROR_FIELD_NUMBER: _ClassVar[int]
+    hostname: str
+    addresses: Addresses
+    nxdomain: _empty_pb2.Empty
+    no_records: _empty_pb2.Empty
+    error: str
+    def __init__(self, hostname: _Optional[str] = ..., addresses: _Optional[_Union[Addresses, _Mapping]] = ..., nxdomain: _Optional[_Union[_empty_pb2.Empty, _Mapping]] = ..., no_records: _Optional[_Union[_empty_pb2.Empty, _Mapping]] = ..., error: _Optional[str] = ...) -> None: ...
+
+class Addresses(_message.Message):
+    __slots__ = ("ips",)
+    IPS_FIELD_NUMBER: _ClassVar[int]
+    ips: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, ips: _Optional[_Iterable[str]] = ...) -> None: ...

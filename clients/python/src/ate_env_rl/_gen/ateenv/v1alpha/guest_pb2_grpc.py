@@ -497,3 +497,89 @@ class FileSystemService:
             timeout,
             metadata,
             _registered_method=True)
+
+
+class NetworkServiceStub:
+    """NetworkService answers network questions from inside the environment, as
+    code there would see them.
+    """
+
+    def __init__(self, channel):
+        """Constructor.
+
+        Args:
+            channel: A grpc.Channel.
+        """
+        self.ResolveHosts = channel.unary_unary(
+                '/ateenv.v1alpha.NetworkService/ResolveHosts',
+                request_serializer=ateenv_dot_v1alpha_dot_guest__pb2.ResolveHostsRequest.SerializeToString,
+                response_deserializer=ateenv_dot_v1alpha_dot_guest__pb2.ResolveHostsResponse.FromString,
+                _registered_method=True)
+
+
+class NetworkServiceServicer:
+    """NetworkService answers network questions from inside the environment, as
+    code there would see them.
+    """
+
+    def ResolveHosts(self, request, context):
+        """ResolveHosts resolves each hostname with the environment's nameservers
+        (the first three of /etc/resolv.conf), without /etc/hosts or a cache,
+        thus as the sandbox's DNS relay answers now. Each query waits up to 5 s
+        per attempt, with two UDP attempts per nameserver, and the call takes at
+        most 30 s; a query that runs out of time answers error, which a caller
+        can retry. INVALID_ARGUMENT for more than 256 hostnames, or for one that
+        is not a DNS name (a wildcard, an IP literal). FAILED_PRECONDITION when
+        /etc/resolv.conf names no nameserver.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+
+def add_NetworkServiceServicer_to_server(servicer, server):
+    rpc_method_handlers = {
+            'ResolveHosts': grpc.unary_unary_rpc_method_handler(
+                    servicer.ResolveHosts,
+                    request_deserializer=ateenv_dot_v1alpha_dot_guest__pb2.ResolveHostsRequest.FromString,
+                    response_serializer=ateenv_dot_v1alpha_dot_guest__pb2.ResolveHostsResponse.SerializeToString,
+            ),
+    }
+    generic_handler = grpc.method_handlers_generic_handler(
+            'ateenv.v1alpha.NetworkService', rpc_method_handlers)
+    server.add_generic_rpc_handlers((generic_handler,))
+    server.add_registered_method_handlers('ateenv.v1alpha.NetworkService', rpc_method_handlers)
+
+
+ # This class is part of an EXPERIMENTAL API.
+class NetworkService:
+    """NetworkService answers network questions from inside the environment, as
+    code there would see them.
+    """
+
+    @staticmethod
+    def ResolveHosts(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ateenv.v1alpha.NetworkService/ResolveHosts',
+            ateenv_dot_v1alpha_dot_guest__pb2.ResolveHostsRequest.SerializeToString,
+            ateenv_dot_v1alpha_dot_guest__pb2.ResolveHostsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)

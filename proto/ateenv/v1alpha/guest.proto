@@ -25,6 +25,7 @@ package ateenv.v1alpha;
 option go_package = "github.com/agent-substrate/env/proto/ateenv/v1alpha;ateenvv1alpha";
 
 import "google/protobuf/duration.proto";
+import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
 // ============================================================================
@@ -77,6 +78,20 @@ service FileSystemService {
 
   // WriteFile streams binary or text chunks directly to a target file.
   rpc WriteFile(stream WriteFileRequest) returns (WriteFileResponse);
+}
+
+// NetworkService answers network questions from inside the environment, as
+// code there would see them.
+service NetworkService {
+  // ResolveHosts resolves each hostname with the environment's nameservers
+  // (the first three of /etc/resolv.conf), without /etc/hosts or a cache,
+  // thus as the sandbox's DNS relay answers now. Each query waits up to 5 s
+  // per attempt, with two UDP attempts per nameserver, and the call takes at
+  // most 30 s; a query that runs out of time answers error, which a caller
+  // can retry. INVALID_ARGUMENT for more than 256 hostnames, or for one that
+  // is not a DNS name (a wildcard, an IP literal). FAILED_PRECONDITION when
+  // /etc/resolv.conf names no nameserver.
+  rpc ResolveHosts(ResolveHostsRequest) returns (ResolveHostsResponse);
 }
 
 // ============================================================================
@@ -307,4 +322,46 @@ message WriteFileRequest {
 message WriteFileResponse {
   // Total number of bytes written across all stream chunks.
   int64 bytes_written = 1;
+}
+
+// ============================================================================
+// --- NETWORK SERVICE MESSAGES ---
+// ============================================================================
+
+// Request to resolve hostnames inside the environment.
+message ResolveHostsRequest {
+  // DNS names, at most 256. A trailing dot is allowed. Each is queried as
+  // an absolute name: no search domain is added.
+  repeated string hostnames = 1;
+}
+
+// The resolution of each requested hostname.
+message ResolveHostsResponse {
+  // One per requested hostname, in request order.
+  repeated HostResolution results = 1;
+}
+
+// The answers to the A and AAAA queries of one hostname, combined: addresses
+// when either returned a record, else error when either failed, else
+// no_records when either returned NOERROR with no record, else nxdomain (both
+// returned NXDOMAIN).
+message HostResolution {
+  // The hostname as requested.
+  string hostname = 1;
+  oneof result {
+    // The A and AAAA records of the answers.
+    Addresses addresses = 2;
+    // Both queries answered NXDOMAIN: the name does not exist, or the
+    // sandbox's DNS relay denies it.
+    google.protobuf.Empty nxdomain = 3;
+    // NOERROR with no A or AAAA record.
+    google.protobuf.Empty no_records = 4;
+    // Any other failure, such as a timeout or SERVFAIL.
+    string error = 5;
+  }
+}
+
+// IP addresses, in text form.
+message Addresses {
+  repeated string ips = 1;
 }

@@ -48,3 +48,4 @@ steps:
     think: 3s
     timeout: 20m
     reward: true
+    phase: grade

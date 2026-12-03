@@ -39,6 +39,7 @@ Conventions:
 | AC-18 | No command line, secret or file content in any span attribute value                 | follow-up                          | pass: example tests and property tests in both clients (#368)                                                                                         |
 | AC-19 | Several fleets in one process share the warm-replica gauge                          | 2                                  | pass: `test_warm_gauge_adds_up_across_observers_and_resets_only_own_share`                                                                            |
 | AC-20 | CI verifies the Dafny models with the documented counts                             | follow-up                          | pass: `Dafny models` job, `hack/verify/dafny.py`                                                                                                      |
+| AC-21 | `ate_env_client_grade_seconds` records only `exec(..., phase="grade")`              | #90                                | met by #90: 21.1 to 21.4, `*grade*` tests in four files (see below)                                                                                   |
 
 ## AC-1: Base install carries no telemetry dependency
 
@@ -490,3 +491,31 @@ Conventions:
 - Status: pass. CI's `Dafny models` job runs the check with the pinned nixpkgs' Dafny 4.11.0.
   Changing a README count, making a listed lemma verify, or adding an unlisted `.dfy` file each
   fails it (checked locally on copies of the directory).
+
+## AC-21: Grade latency comes only from an explicit phase
+
+- 21.1: `SandboxHandle.exec` and `exec_async` record `ate_env_client_grade_seconds` for
+  `phase="grade"` only. `SandboxHandle.DEFAULT_GRADE_COMMAND_MARKERS` is empty, so a command naming
+  `run_tests.sh` or `/eval.sh` without a `phase` records none; markers a caller sets on the class
+  still count, and `phase=""` opts out.
+- 21.2: the R2E-Gym adapter (`ate_env_rl.adapters.r2egym`) runs the commands of
+  `RepoEnv.compute_reward` with `phase="grade"`, and the agent's commands without a `phase`.
+- 21.3: `benchmarking/swebench/run_fleet_bench.py` runs each step with the trajectory's `phase` when
+  any step of the rollout names one (`swebench-gold`'s `run_tests`, see swebench-loader `SL-18`),
+  and otherwise runs the reward step with `phase="grade"`. Its other steps run without a `phase`.
+- 21.4: `SweBenchAdapter` (`ate_env_rl.adapters.swebench`) in `evaluate` and `evaluate_async` runs
+  its test command step with `phase="grade"` (recording `ate_env_client_grade_seconds` through
+  `handle.exec` and `handle.exec_async`), and keeps patch apply, test file restore, test patch apply
+  and reset without a `phase`.
+- Command: `pytest -k grade` on `clients/python/tests/test_telemetry_metrics.py`,
+  `clients/python/tests/test_r2egym.py`, `clients/python/tests/test_adapters.py` and
+  `benchmarking/swebench/test_run_fleet_bench.py` in `$VENV_BASE`.
+- Status: met by #90: `test_grade_needs_explicit_phase_unless_markers_are_set`,
+  `test_compute_reward_execs_with_grade_phase`,
+  `test_compute_reward_failure_clears_the_grade_phase`,
+  `test_swebench_evaluate_records_grade_latency_only_for_test_cmd`,
+  `test_swebench_evaluate_async_records_grade_latency_only_for_test_cmd`,
+  `test_reward_step_records_grade_and_other_steps_do_not`; 21.3 for trajectories that name a phase
+  met by #100: `test_swebench_gold_grades_the_test_run_not_the_log_parser`,
+  `test_rendered_swebench_gold_plan_carries_the_grade_phase`,
+  `test_reward_step_falls_back_to_grade_when_no_step_names_a_phase`.

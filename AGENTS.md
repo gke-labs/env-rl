@@ -45,10 +45,10 @@ tools, and Python fleet scheduling. See [README.md](./README.md) and
 
 ## Architecture invariants
 
-- `internal/apiservice` owns host adapter translation and proxy routing; `guest/process` and
-  `guest/filesystem` own in-environment execution; callers forward through `s.guestSession` with
-  `ensureAwake` and must not buffer full files or track process state in `ate-env-api`; because
-  `ate-env-api` is an unbuffered horizontal adapter (not enforced).
+- `internal/apiservice` owns host adapter translation and proxy routing; `guest/process`,
+  `guest/filesystem` and `guest/network` own in-environment execution; callers forward through
+  `s.guestSession` with `ensureAwake` and must not buffer full files or track process state in
+  `ate-env-api`; because `ate-env-api` is an unbuffered horizontal adapter (not enforced).
 - `apiservice.(*Server).guestSession` owns guest gRPC dialing (`-router-pool-size`) and wake
   verification (`ensureAwake`, or `boundedAwakeCache` under `-reactive-wake`); new proxy handlers
   call it and must not dial `atenet` directly; because `ensureAwake` handles actor restoration from

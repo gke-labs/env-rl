@@ -13,9 +13,10 @@ by [469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84
 router connections, reactive wake, and `StartProcess` `request_id` deduplication) are met by #371.
 `WF-14` (a process reported as exited holds no concurrency slot, #25, #37) is met by #42 and #80.
 `AE-12` and `AE-13` (`ForkEnvironment`) are met by #70. #82 extends `AE-13` to a `NotFound` refusal.
-Every criterion in this file is scoped to the Go `ate-env-api` server (with `WF-13` and `WF-14` also
-covering `guest/process` in `ate-env-guest`) and names the tests that check it on every pull request
-in the Go job (`go test -race ./...`).
+`AE-14` to `AE-17` (verifying the control plane's certificate) are met by #96. Every criterion in
+this file is scoped to the Go `ate-env-api` server (with `WF-13` and `WF-14` also covering
+`guest/process` in `ate-env-guest`) and names the tests that check it on every pull request in the
+Go job (`go test -race ./...`).
 
 ## Derived image templates
 
@@ -130,6 +131,31 @@ denies all egress from a copy.
 | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | AE-12 | `ForkEnvironment` suspends the source locally, creates one tag of its snapshot, and creates `count` copies (1 to `MaxForkCount`, 64) in the source's atespace with `source_tag` set to that tag, the source's template, and the request's worker selector or else the source's. It returns the copies in the order of `ids`, or of `i` for `<id_prefix>-<i>`, and the tag. A count outside the range, ids that do not match the count or repeat, ids with `id_prefix`, or an id, given or generated, that is not a k8s short name (`shortName`, at most 63 characters) are `InvalidArgument` before any suspend or tag. A missing source is `NotFound`. | met by #70      | `TestForkEnvironment`, `TestForkEnvironmentRejects`, `TestFork`, `TestForkCommand`, `test_fork`                                                                                                                                                                               |
 | AE-13 | When a copy fails, the copies created are deleted, then the tag, and the error is returned. A copy whose create was cut off is deleted only when the fork's tag seeded it, thus an environment that held the id stays. A source that cannot be suspended, or a tag that fails, leaves no copy and no tag (a cut-off tag is deleted). A `NotFound` from `CreateTag` or `CreateActor` is a refusal, not a cut-off call. A delete that fails, or a copy without a uid, is logged and leaves that copy and the tag. The copies are deleted 16 at a time.                                                                                                    | met by #70, #82 | `TestForkEnvironmentPartialFailure`, `TestForkEnvironmentCleansUpLostReply`, `TestForkEnvironmentKeepsHolderOfID`, `TestForkEnvironmentRejects`, `TestForkEnvironmentDeletesCutOffTag`, `TestForkEnvironmentKeepsTagOfUndeletedCopy`, `TestForkEnvironmentNotFoundIsARefusal` |
+
+## Verifying the control plane's certificate
+
+### Scope
+
+`ate-env-api` dials Substrate's `ate-api-server` over TLS and sends a projected ServiceAccount token
+on every call. With `-skip-verify` (the default, `true`) it does not verify the server's
+certificate. A peer that intercepts the connection can then read the token (known gap 4 of the
+[threat model](../../security/threat-model.md)). `-ateapi-ca-file` names the PEM trust bundle that
+signs the serving certificate, the `servicedns.podcert.ate.dev/identity` bundle per Substrate's
+`docs/guides/authentication.md`, and `-ateapi-server-name` the name it must carry
+(`api.ate-system.svc` by default). `ate-env manifest` already projects that bundle for the router's
+TLS (`--api-router-tls`, the default) and passes it as `-atenet-ca-file` and `-ateapi-ca-file`. The
+verification uses `routertls.ServerTrustConfig` in
+[internal/routertls](../../../internal/routertls/routertls.go), which re-reads the bundle when its
+size or modification time changes, as when the kubelet rewrites it.
+
+### Criteria
+
+| ID    | Criterion                                                                                                                                                                                                                                                         | Status     | Tests                                                                                                                                                                  |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| AE-14 | With `-ateapi-ca-file`, the control plane connection succeeds only when the server's certificate chains to a CA of that bundle and carries `-ateapi-server-name`: a certificate from another CA, or for another name, fails the handshake.                        | met by #96 | `TestServerTrustConfigVerifiesTheServer`, `TestServerTrustConfigRefusesTheWrongServer` in `internal/routertls`, `TestMainVerifiesTheControlPlane` in `cmd/ate-env-api` |
+| AE-15 | The bundle is read again when its file changes, thus a server certificate from a CA added by rotation verifies without a restart.                                                                                                                                 | met by #96 | `TestServerTrustConfigFollowsRotation`, `TestServerTrustConfigFollowsSymlinkSwap` in `internal/routertls`                                                              |
+| AE-16 | `ate-env-api` exits at startup when `-ateapi-ca-file` is missing, holds no certificate, or is set next to an explicit `-skip-verify=true`. Without `-ateapi-ca-file`, `-skip-verify` decides as before, and the server logs a warning when it skips verification. | met by #96 | `TestControlTLSConfig`, `TestMainVerifiesTheControlPlane` in `cmd/ate-env-api`, `TestServerTrustConfigFailsFastOnBadFiles` in `internal/routertls`                     |
+| AE-17 | `ate-env manifest` with router TLS on passes `-ateapi-ca-file` with the servicedns bundle it mounts for the router, and with router TLS off passes no `-ateapi-ca-file`.                                                                                          | met by #96 | `TestBuildAPIDeploymentRouterTLS` in `cmd/ate-env`                                                                                                                     |
 
 ## Wake budgets, fail-fast, and cancellation
 

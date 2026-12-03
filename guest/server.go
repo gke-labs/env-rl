@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/agent-substrate/env/guest/filesystem"
+	"github.com/agent-substrate/env/guest/network"
 	"github.com/agent-substrate/env/guest/process"
 	"github.com/agent-substrate/env/internal/unknownfields"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
@@ -46,6 +47,8 @@ type Config struct {
 	EnableProcess bool
 	// EnableFileSystem indicates whether the FileSystemService gRPC service is enabled.
 	EnableFileSystem bool
+	// EnableNetwork indicates whether the NetworkService gRPC service is enabled.
+	EnableNetwork bool
 	// ServerOptions are added to the gRPC server, e.g. the OpenTelemetry
 	// stats handler when the guest runs with --enable-tracing.
 	ServerOptions []grpc.ServerOption
@@ -60,6 +63,7 @@ func DefaultConfig() Config {
 		ListenAddr:       ":" + DefaultPort,
 		EnableProcess:    true,
 		EnableFileSystem: true,
+		EnableNetwork:    true,
 	}
 }
 
@@ -71,6 +75,9 @@ func FormatEnabledServices(cfg Config) string {
 	}
 	if cfg.EnableFileSystem {
 		active = append(active, "filesystem")
+	}
+	if cfg.EnableNetwork {
+		active = append(active, "network")
 	}
 	if len(active) == 0 {
 		return "none"
@@ -112,6 +119,10 @@ func NewServer(cfg Config) (*grpc.Server, func(), error) {
 	if cfg.EnableFileSystem {
 		fsSvc := filesystem.NewService(filesystem.Config{RootDirectory: cfg.Workspace})
 		ateenvv1alpha.RegisterFileSystemServiceServer(grpcServer, fsSvc)
+	}
+
+	if cfg.EnableNetwork {
+		ateenvv1alpha.RegisterNetworkServiceServer(grpcServer, network.NewService(network.Config{}))
 	}
 
 	cleanup := func() {

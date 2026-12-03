@@ -37,6 +37,11 @@ func TestFormatEnabledServices(t *testing.T) {
 	}{
 		{
 			name: "all enabled",
+			cfg:  Config{EnableProcess: true, EnableFileSystem: true, EnableNetwork: true},
+			want: "process,filesystem,network",
+		},
+		{
+			name: "process and filesystem",
 			cfg:  Config{EnableProcess: true, EnableFileSystem: true},
 			want: "process,filesystem",
 		},

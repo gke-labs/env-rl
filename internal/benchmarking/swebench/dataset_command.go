@@ -69,6 +69,7 @@ steps:
   - name: grade
     run: "{{.Command}}"
     reward: true
+    phase: grade
 `
 
 // CommandTask is the per-instance payload for a "command" dataset row.

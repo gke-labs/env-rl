@@ -7,6 +7,22 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env-guest` serves `NetworkService.ResolveHosts`: A and AAAA lookups
+  sent straight to the nameservers of the environment's `/etc/resolv.conf`,
+  without `/etc/hosts` or a cache, so the answer is the one the sandbox's DNS
+  relay gives now. It tells NXDOMAIN from an empty answer and from a failure,
+  and asks again over TCP after a truncated UDP reply. `ate-env-api` does not
+  call it yet. `CheckEnvironmentEgress` and the wait for an egress policy
+  change build on it (docs/plans/egress-policy/enforcement.md).
+- `ate-env-api -ateapi-ca-file` verifies the control plane's TLS certificate
+  against a PEM trust bundle (the servicedns bundle), for
+  `-ateapi-server-name` (default `api.ate-system.svc`). It re-reads the file
+  when its size or modification time changes, and new connections use it.
+  `ate-env manifest` passes it with router TLS on (the default), so a
+  deployment it generates no longer skips verification. Without the flag,
+  `-skip-verify` decides as before, and the server logs a warning when it
+  skips verification.
+  `-skip-verify=true` set next to `-ateapi-ca-file` fails at startup.
 - `CreateEnvironment` takes an optional `egress_policy` and writes it as the
   actor's Substrate egress policy before `CreateEnvironment` returns, while the actor is suspended. Each rule
   allows `http`, `https` (intercepted: the task image must trust the egress
@@ -24,12 +40,35 @@ user needs to know across them.
   take and return the frozen dataclasses `EgressPolicy`, `EgressRule`,
   `HttpRule`, `HttpsRule`, `TlsPassthroughRule` and `Ports` from
   `ate_env_rl`. Both are part of the feature `egress_policy`.
+- swebench-loader trajectories take an optional `phase` on a run step. The
+  only value is `grade`, and `render-plan` carries it to
+  `run_fleet_bench.py`, which passes it to `SandboxHandle.exec` so the step
+  lands in `ate_env_client_grade_seconds`. `swebench-gold` sets it on
+  `run_tests`, and `command-default` and `r2e-gold` on their reward step.
+  A trajectory that names no phase keeps its reward step as the grade step.
 
 ### Changed
+- `bench run` streams each pod's `trace_collection` archive into the
+  extractor instead of buffering it, so harvest memory stays near one copy
+  buffer rather than the size of the archive. A failed extraction kills the
+  `kubectl exec`, and its exit error carries kubectl's stderr.
 - Python client: `Client` without `auth_token` reads the bearer token from
   `SUBSTRATE_ENV_AUTH_TOKEN`, as the `ate-env` CLI does, so `FleetConfig`
   and the GRPO example work against an `ate-env-api` that requires a token.
   An explicit `auth_token` wins, and `auth_token=""` sends no token.
+- Python client (behavior change): `ate_env_client_grade_seconds` records
+  only commands run with `exec(..., phase="grade")`.
+  `SandboxHandle.DEFAULT_GRADE_COMMAND_MARKERS` is now empty, so a command
+  naming `run_tests.sh` or `/eval.sh` without a `phase` no longer counts as
+  grading: an agent's own test run counted before. The R2E-Gym adapter passes
+  `phase="grade"` on the commands of `compute_reward`, `SweBenchAdapter` passes
+  it on its test command step (keeping patch apply, restore and reset
+  unphased), and `benchmarking/swebench/run_fleet_bench.py` on each step whose
+  trajectory names `phase: grade` (on its reward step when no step names a
+  phase). For `swebench-gold` that is `run_tests`, the eval run, not the
+  grader that parses its log.
+  Callers that relied on the markers pass `phase="grade"`, or set
+  `SandboxHandle.DEFAULT_GRADE_COMMAND_MARKERS = ("run_tests.sh", "/eval.sh")`.
 - `ate-env-fleet-site`: the Run page's trace waterfall labels each bar with
   its span name (the method of an RPC name), inside the bar or next to it, so
   a trace of a few hundred spans reads without hovering. Bars are colored by

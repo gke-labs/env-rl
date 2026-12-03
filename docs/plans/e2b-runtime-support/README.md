@@ -13,9 +13,11 @@ wake hold),
 [1ffab99](https://github.com/gke-labs/env-rl/commit/1ffab9921cb525e3f3eda6dab233dcde6bdbdc68) (the
 drift job) and
 [ed8e752](https://github.com/gke-labs/env-rl/commit/ed8e75274880dd9faab1ec4db1983dfbbbcb94ba) (the
-example `examples/e2b-envd-layer`). Three follow-ups are open; section 6.1 has their state. Checked
-against `e2b` 2.63.0 (PyPI) and envd 0.10.2 (`e2b-dev/runtime`, `packages/envd`). The criteria are
-in [acceptance-criteria.md](./acceptance-criteria.md).
+example `examples/e2b-envd-layer`). Three follow-ups are open; section 6.1 has their state. Section
+6.2 plans the network arguments on egress policies, checked against `main` at
+[e69bcfc](https://github.com/gke-labs/env-rl/commit/e69bcfc8512507e7b2ac0e623b7d8ea6013c1b97).
+Checked against `e2b` 2.63.0 (PyPI) and envd 0.10.2 (`e2b-dev/runtime`, `packages/envd`). The
+criteria are in [acceptance-criteria.md](./acceptance-criteria.md).
 
 ## 1. Goal
 
@@ -69,7 +71,7 @@ Non-goals:
 | List, metadata                     | `ListEnvironments` lists one atespace ([469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e)). Missing: no labels on an environment (follow-up 2, section 6.1)                                                  |
 | Timeout (kill after N seconds)     | `time_to_live` on create, `Environment.expire_time` and `SetEnvironmentTimeToLive` behind `--environment-store=configmaps` (#36, [6183240](https://github.com/gke-labs/env-rl/commit/6183240c51344569c1e34043a098ee3ed845b5e5); #6 covers auto-suspend) |
 | `get_host(port)` hostname          | The port proxy's hostname form, off unless `--port-proxy-host-suffix` is set (#30, [cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a)); the class does not use it yet                                        |
-| Egress rules                       | Missing: no per-environment network policy                                                                                                                                                                                                              |
+| Egress rules                       | `CreateEnvironment.egress_policy` and `SetEnvironmentEgressPolicy` (#68, #71): allow-only rules by hostname, no IPs. The class does not use them yet (section 6.2)                                                                                      |
 
 ## 3. Options
 
@@ -180,7 +182,7 @@ proxy's answer, and `integrations/e2b/README.md` documents which exception that 
 | `timeout`, `set_timeout`                                    | Refused or warned (D-2) until an environment has a time to live                                                                                        |
 | `metadata`, `Sandbox.list`                                  | Refused until environments have labels (the list RPC is [469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e)) |
 | `get_host`, `download_url`, `upload_url`                    | Refused until the class uses the port proxy's hostname form                                                                                            |
-| `allow_internet_access=False`, `network`, `update_network`  | Refused: needs per-environment egress policy in Substrate                                                                                              |
+| `allow_internet_access=False`, `network`, `update_network`  | Refused today. Planned on the environment's egress policy, with the shapes Substrate cannot express still refused (section 6.2)                        |
 | Forks, snapshots, metrics, volumes, MCP, `iam`, `lifecycle` | Refused: no equivalent                                                                                                                                 |
 
 Refusals are one table bound to the SDK's public signatures, and the default is to refuse: an
@@ -230,16 +232,18 @@ images that run as root. Group V of the criteria has the results that are criter
 
 ## 6. Phases and pull requests
 
-| Pull request                                                                                         | Content                                                                            | After |
-| ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ----- |
-| 0 ([d68a5b8](https://github.com/gke-labs/env-rl/commit/d68a5b888dfbda8460c26f4868cfb0d9ca2d3655))    | `ate-env manifest template --add-capability`                                       |       |
-| 1 ([51aa968](https://github.com/gke-labs/env-rl/commit/51aa968093db106f9c41d5916695589490d65274))    | The envd layer, its template script, the Kind test of the layer                    | 0     |
-| 2 ([dc509a6](https://github.com/gke-labs/env-rl/commit/dc509a63cde3362f8568157370fefef5c886873b))    | `ate_env_e2b.Sandbox`, `AsyncSandbox` if it stays thin, the Kind test of the class | 1     |
-| core ([8da515d](https://github.com/gke-labs/env-rl/commit/8da515d8ed0385d6ce1d193d7448661e12f2786f)) | The opt-in wake hold of the port proxy: a separate core pull request               |       |
-| follow-up 1                                                                                          | Environment time to live: `timeout` and `set_timeout` (section 6.1)                | 2     |
-| follow-up 2                                                                                          | Environment labels and the list: `metadata`, `Sandbox.list` (section 6.1)          | 2     |
-| follow-up 3                                                                                          | Hostname form on the port proxy: `get_host`, the file URLs (section 6.1)           | 2     |
-| [1ffab99](https://github.com/gke-labs/env-rl/commit/1ffab9921cb525e3f3eda6dab233dcde6bdbdc68)        | The scheduled drift job (section 7)                                                | 2     |
+| Pull request                                                                                         | Content                                                                            | After     |
+| ---------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | --------- |
+| 0 ([d68a5b8](https://github.com/gke-labs/env-rl/commit/d68a5b888dfbda8460c26f4868cfb0d9ca2d3655))    | `ate-env manifest template --add-capability`                                       |           |
+| 1 ([51aa968](https://github.com/gke-labs/env-rl/commit/51aa968093db106f9c41d5916695589490d65274))    | The envd layer, its template script, the Kind test of the layer                    | 0         |
+| 2 ([dc509a6](https://github.com/gke-labs/env-rl/commit/dc509a63cde3362f8568157370fefef5c886873b))    | `ate_env_e2b.Sandbox`, `AsyncSandbox` if it stays thin, the Kind test of the class | 1         |
+| core ([8da515d](https://github.com/gke-labs/env-rl/commit/8da515d8ed0385d6ce1d193d7448661e12f2786f)) | The opt-in wake hold of the port proxy: a separate core pull request               |           |
+| follow-up 1                                                                                          | Environment time to live: `timeout` and `set_timeout` (section 6.1)                | 2         |
+| follow-up 2                                                                                          | Environment labels and the list: `metadata`, `Sandbox.list` (section 6.1)          | 2         |
+| follow-up 3                                                                                          | Hostname form on the port proxy: `get_host`, the file URLs (section 6.1)           | 2         |
+| network 1                                                                                            | `allow_internet_access` and `network` of `create` on egress policies (section 6.2) | 2         |
+| network 2                                                                                            | `update_network` on `SetEnvironmentEgressPolicy` with the wait (section 6.2)       | network 1 |
+| [1ffab99](https://github.com/gke-labs/env-rl/commit/1ffab9921cb525e3f3eda6dab233dcde6bdbdc68)        | The scheduled drift job (section 7)                                                | 2         |
 
 The core pull request for the wake hold is
 [8da515d](https://github.com/gke-labs/env-rl/commit/8da515d8ed0385d6ce1d193d7448661e12f2786f): the
@@ -300,6 +304,135 @@ What each class part does, and what it waits for:
 Order: follow-ups 1 and 3 (`get_host`) can start now, because their server parts are merged.
 Follow-up 2 waits for pull request 2 of environment-metadata.md, and one class pull request can
 carry follow-ups 1 and 2 (pull request 4 of environment-metadata.md) or land follow-up 1 first.
+
+### 6.2 Network arguments on egress policies
+
+The classes refuse `allow_internet_access=False`, `network` and `update_network` (E2B-22), and
+accept `allow_internet_access=True`. The classes can now map them on the egress API. Group N of the
+criteria has the rows (E2B-38 to E2B-50). Tracking: #44; the Harbor mapping (#47) shares the
+decisions.
+
+**Finding on `main`.** The classes send no `egress_policy`. Substrate denies all egress to an actor
+without a policy (the comment of `CreateEnvironmentRequest.egress_policy` in
+`proto/ateenv/v1alpha/env.proto`). A sandbox therefore has no egress today, also with
+`allow_internet_access=True`, and `integrations/e2b/README.md` does not say so.
+
+#### The E2B surface
+
+From the `e2b` 2.63.0 wheel (paths under `site-packages/e2b/`):
+
+- `Sandbox.create(allow_internet_access=None, network=None, ...)` (`sandbox_sync/main.py`). `None`
+  sends nothing and E2B's server allows the internet. `False` "behaves the same as specifying
+  `deny_out=["0.0.0.0/0"]`" (`sandbox/sandbox_api.py`, `SandboxNetworkUpdate`).
+- `network` is a `SandboxNetworkOpts` (`sandbox/sandbox_api.py`). The egress keys are `allow_out`
+  and `deny_out` (lists of CIDR blocks, IP addresses or hostnames, or a callable that gets a
+  `SandboxNetworkSelectorContext` whose `all_traffic` is `ALL_TRAFFIC`, `"0.0.0.0/0"`), `rules`
+  (per-host request transforms), `egress_proxy` (a SOCKS5 tunnel) and `dns_servers`. The keys
+  `allow_public_traffic`, `mask_request_host` and `https_ports` configure ingress.
+- `update_network(network)` takes a `SandboxNetworkUpdate`: `allow_out`, `deny_out`, `rules`,
+  `egress_proxy`, `dns_servers` and `allow_internet_access`. It replaces the whole configuration: an
+  omitted key is cleared. It has an instance form and a class form, and `AsyncSandbox` has the same.
+- E2B's documentation of internet access: an allow entry wins over a deny entry, thus with no deny
+  entry everything is allowed. A deny entry is an IP address or a CIDR block only. A hostname in
+  `allow_out` is matched on the HTTP `Host` header on port 80 and on the TLS SNI on port 443; other
+  ports are filtered by IP only. `*.example.com` and `*` are accepted, and `*` needs
+  `deny_out=["0.0.0.0/0"]`.
+
+The egress API (`proto/ateenv/v1alpha/env.proto`, [egress-policy](../egress-policy/README.md)) is
+allow-only, by hostname, with no IP addresses or CIDR blocks. A policy with no rules denies all
+egress. A rule is `http`, `https` or `tls_passthrough`, with 1 to 256 hostnames (a lowercase DNS
+name, `*.<name>` for one leftmost label, or `*`) and ports. Two rules must not tie on a hostname and
+a port. `GetServerInfo` lists `egress_policy`. Planned: a server default (#49, feature
+`default_egress_policy`) and the wait on `SetEnvironmentEgressPolicy`
+([enforcement.md](../egress-policy/enforcement.md), feature `egress_policy_wait`).
+
+#### Phase 1: at create
+
+| E2B arguments of `create`                                                                   | Policy that `CreateEnvironment` gets                                                                                          |
+| ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Neither argument                                                                            | None on a server that lists `default_egress_policy` (#49); else the allow-all policy if configured; else Substrate's deny all |
+| `allow_internet_access=True`, no `network`                                                  | None on a server that lists `default_egress_policy`; else the allow-all policy if configured; else refused                    |
+| `allow_internet_access=False`, no `network`                                                 | No rules: deny all                                                                                                            |
+| `network` that denies `ALL_TRAFFIC` (or `allow_internet_access=False`) and allows hostnames | One `http` rule (port 80) and one `tls_passthrough` rule (port 443), both with the hostnames                                  |
+| Any other `network`                                                                         | Refused                                                                                                                       |
+
+- **Ports 80 and 443.** E2B filters a hostname on those two ports only, thus the rules use the same
+  two. `tls_passthrough` forwards TLS without decryption, as E2B does; `https` would need the
+  gateway CA in the image (decision `EG-D`).
+- **Hostnames.** The class lowercases each entry (DNS names ignore case) and drops repeats. An IP
+  address, a CIDR block, or an entry the API refuses (a URL, a port, a trailing dot) is refused.
+  More than 256 distinct hostnames are refused. A `*.<name>` in Substrate matches one leftmost
+  label. E2B does not document the depth of its match, thus `integrations/e2b/README.md` names the
+  difference.
+- **Deny entries.** Only all traffic (`ALL_TRAFFIC`, also from the callable) maps. Any other deny
+  entry has no allow-only equivalent and is refused. An `allow_out` without the deny of all traffic
+  is refused too: on E2B it allows everything, which is likely not what the program meant.
+- **Other keys.** `rules`, `egress_proxy`, `dns_servers`, `allow_public_traffic`,
+  `mask_request_host` and `https_ports` stay refused when present. `allow_internet_access=True` with
+  a `network` is refused, because the two disagree.
+  `create(allow_internet_access=False, network={})` is also refused: an empty `network={}` on
+  `create` stays refused per E2B-22, even when `allow_internet_access=False` is passed alongside it.
+- **E2B's default.** On E2B a program that names neither argument gets the internet. Here it gets
+  the deployment's default: the server default, or no egress on a server without one. That is the
+  behaviour of `main`, and network 1 documents it. A program that sets `allow_internet_access=True`
+  asks for internet. It gets the server default, whatever that allows, or the allow-all policy when
+  the operator configures it with `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all`; else `create` fails
+  with an error that names `default_egress_policy` and the setting. This follows decision 1 of #47
+  for Harbor's `public`: a silent allow-all opens the network of untrusted code, and a silent
+  deny-all fails the program later in a confusing way. A server default with few hosts or no rules
+  still applies to such a program, as #47 accepts for `public`; `integrations/e2b/README.md` says
+  so.
+- **The allow-all policy.** `http` on `*` port 80 and `tls_passthrough` on `*` port 443. Substrate
+  forwards only HTTP and TLS by name, and the two rules may not both take all ports. On a server
+  without `default_egress_policy`, the setting also applies to a program that names neither
+  argument. On a server with a default, the default wins. The policy reaches no other port and no IP
+  address, and `integrations/e2b/README.md` names that limit.
+- **Differences from Harbor (#47 / #89).** Two intentional differences from Harbor's mapping: on a
+  server that lists `default_egress_policy`, `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all` still
+  yields to the server default (whereas Harbor's per-job `public_policy="allow-all"` overrides it),
+  and E2B refuses more than 256 distinct hostnames (whereas Harbor splits them across rules).
+- **Server features.** The class reads `GetServerInfo` once per process and endpoint, when the
+  mapping depends on it. A server restart that drops the default leaves that answer stale until the
+  process restarts. A create that needs a policy on a server that does not list `egress_policy`
+  fails with an error that names the feature, and creates nothing.
+
+#### Phase 2: `update_network`
+
+`update_network` maps to `SetEnvironmentEgressPolicy` with `wait_for_enforcement`, which is planned
+in [enforcement.md](../egress-policy/enforcement.md) (`EG-35` to `EG-46` and `EG-49`, with the
+Python SDK's wait) and not implemented. A change without the wait applies within the egress
+gateway's cache TTL, and a program that tightens the network before its next step would run that
+step with the old rules. Phase 1 therefore keeps refusing `update_network`.
+
+- The update maps as phase 1 does, as the whole new policy. `allow_internet_access` is a key of the
+  update's dict there, with the meaning of the `create` argument.
+- Only the explicit allow-all shapes (`{}`, `{"allow_out": []}`, `{"deny_out": []}`,
+  `{"allow_out": [], "deny_out": []}`, or `{"allow_internet_access": True}` alone or with empty
+  `allow_out`/`deny_out` lists) send the allow-all policy when
+  `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all` and the server lists no `default_egress_policy`.
+  Otherwise the update is refused: no RPC restores the server default, and on a server with a
+  default the class does not replace it with `*`. Any non-empty `allow_out` without deny-all and any
+  non-`ALL_TRAFFIC` `deny_out` entry stay refused even under `allow-all`.
+- It returns after the server's wait. `network 2` depends on adding a per-call `timeout=` parameter
+  to the Python SDK's `set_egress_policy` (not yet in `EG-46` or `client.py`, matching #89).
+  `update_network` forwards `request_timeout` (60 s by default) as that gRPC deadline so the server
+  ends its wait 1 s before it (at most 60 s), and maps `RpcError(DEADLINE_EXCEEDED)` (which
+  `_mapped()` in `_core.py` currently turns into `SandboxException`) to `TimeoutException` carrying
+  the server's message (the hostnames that still resolve, or the time condition) and saying that the
+  policy is written. Another error code raises `SandboxException` with the server's message. An
+  unknown sandbox raises `SandboxNotFoundException`, as the SDK does on E2B's `404`.
+- It does not wake a paused sandbox; the next wake runs with the new policy.
+- Connections that are open at the change stay open (Substrate, agent-substrate/substrate#3463).
+  `integrations/e2b/README.md` says so, and points to a sandbox created with the tight policy from
+  the start, as decision 3 of #47 does for Harbor's verifier.
+- On a server that does not list `egress_policy_wait`, `update_network` is refused.
+
+#### Pull requests
+
+| Pull request | Content                                                                                                                                                                    | After                                                                    |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| network 1    | The mapping at create, `SUBSTRATE_ENV_E2B_INTERNET_ACCESS`, the fake's `GetServerInfo` and `egress_policy`, `integrations/e2b/README.md`, the Kind test (E2B-38 to E2B-45) | #71 (merged); E2B-40's default leg needs #49                             |
+| network 2    | `update_network`, the structural test's move from refused to mapped, the Kind test (E2B-46 to E2B-50)                                                                      | network 1, the wait of enforcement.md, `timeout=` on `set_egress_policy` |
 
 ## 7. Drift check for a new `e2b` release
 

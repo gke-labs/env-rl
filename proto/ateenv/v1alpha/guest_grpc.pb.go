@@ -522,3 +522,127 @@ var FileSystemService_ServiceDesc = grpc.ServiceDesc{
 	},
 	Metadata: "proto/ateenv/v1alpha/guest.proto",
 }
+
+const (
+	NetworkService_ResolveHosts_FullMethodName = "/ateenv.v1alpha.NetworkService/ResolveHosts"
+)
+
+// NetworkServiceClient is the client API for NetworkService service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// NetworkService answers network questions from inside the environment, as
+// code there would see them.
+type NetworkServiceClient interface {
+	// ResolveHosts resolves each hostname with the environment's nameservers
+	// (the first three of /etc/resolv.conf), without /etc/hosts or a cache,
+	// thus as the sandbox's DNS relay answers now. Each query waits up to 5 s
+	// per attempt, with two UDP attempts per nameserver, and the call takes at
+	// most 30 s; a query that runs out of time answers error, which a caller
+	// can retry. INVALID_ARGUMENT for more than 256 hostnames, or for one that
+	// is not a DNS name (a wildcard, an IP literal). FAILED_PRECONDITION when
+	// /etc/resolv.conf names no nameserver.
+	ResolveHosts(ctx context.Context, in *ResolveHostsRequest, opts ...grpc.CallOption) (*ResolveHostsResponse, error)
+}
+
+type networkServiceClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewNetworkServiceClient(cc grpc.ClientConnInterface) NetworkServiceClient {
+	return &networkServiceClient{cc}
+}
+
+func (c *networkServiceClient) ResolveHosts(ctx context.Context, in *ResolveHostsRequest, opts ...grpc.CallOption) (*ResolveHostsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResolveHostsResponse)
+	err := c.cc.Invoke(ctx, NetworkService_ResolveHosts_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// NetworkServiceServer is the server API for NetworkService service.
+// All implementations must embed UnimplementedNetworkServiceServer
+// for forward compatibility.
+//
+// NetworkService answers network questions from inside the environment, as
+// code there would see them.
+type NetworkServiceServer interface {
+	// ResolveHosts resolves each hostname with the environment's nameservers
+	// (the first three of /etc/resolv.conf), without /etc/hosts or a cache,
+	// thus as the sandbox's DNS relay answers now. Each query waits up to 5 s
+	// per attempt, with two UDP attempts per nameserver, and the call takes at
+	// most 30 s; a query that runs out of time answers error, which a caller
+	// can retry. INVALID_ARGUMENT for more than 256 hostnames, or for one that
+	// is not a DNS name (a wildcard, an IP literal). FAILED_PRECONDITION when
+	// /etc/resolv.conf names no nameserver.
+	ResolveHosts(context.Context, *ResolveHostsRequest) (*ResolveHostsResponse, error)
+	mustEmbedUnimplementedNetworkServiceServer()
+}
+
+// UnimplementedNetworkServiceServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedNetworkServiceServer struct{}
+
+func (UnimplementedNetworkServiceServer) ResolveHosts(context.Context, *ResolveHostsRequest) (*ResolveHostsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ResolveHosts not implemented")
+}
+func (UnimplementedNetworkServiceServer) mustEmbedUnimplementedNetworkServiceServer() {}
+func (UnimplementedNetworkServiceServer) testEmbeddedByValue()                        {}
+
+// UnsafeNetworkServiceServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to NetworkServiceServer will
+// result in compilation errors.
+type UnsafeNetworkServiceServer interface {
+	mustEmbedUnimplementedNetworkServiceServer()
+}
+
+func RegisterNetworkServiceServer(s grpc.ServiceRegistrar, srv NetworkServiceServer) {
+	// If the following call panics, it indicates UnimplementedNetworkServiceServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&NetworkService_ServiceDesc, srv)
+}
+
+func _NetworkService_ResolveHosts_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResolveHostsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NetworkServiceServer).ResolveHosts(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NetworkService_ResolveHosts_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NetworkServiceServer).ResolveHosts(ctx, req.(*ResolveHostsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// NetworkService_ServiceDesc is the grpc.ServiceDesc for NetworkService service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var NetworkService_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "ateenv.v1alpha.NetworkService",
+	HandlerType: (*NetworkServiceServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "ResolveHosts",
+			Handler:    _NetworkService_ResolveHosts_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "proto/ateenv/v1alpha/guest.proto",
+}
