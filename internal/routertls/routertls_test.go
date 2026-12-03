@@ -15,6 +15,7 @@
 package routertls_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -22,6 +23,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -373,6 +376,53 @@ func TestServerTrustConfigFollowsRotation(t *testing.T) {
 	testcerts.WriteFile(t, dir, "trust-bundle.pem", append(append([]byte(nil), oldCA.PEM...), newCA.PEM...))
 	if code, _, err := get(t, cfg, srv.URL); err != nil || code != http.StatusOK {
 		t.Fatalf("after rotation: got %d %v", code, err)
+	}
+}
+
+// TestServerTrustConfigFollowsSymlinkSwap checks AE-15 for the kubelet's
+// layout: the bundle path is a symlink, and a rotation points it at another
+// file atomically. The new file has the same size and modification time as
+// the old one, so only its identity tells them apart.
+func TestServerTrustConfigFollowsSymlinkSwap(t *testing.T) {
+	oldCA := testcerts.NewAuthority(t, "old servicedns")
+	newCA := testcerts.NewAuthority(t, "new servicedns")
+	dir := t.TempDir()
+	// Text outside PEM blocks is ignored: pad both files to one size.
+	size := max(len(oldCA.PEM), len(newCA.PEM)) + 1
+	pad := func(b []byte) []byte {
+		return append(append([]byte(nil), b...), bytes.Repeat([]byte("\n"), size-len(b))...)
+	}
+	stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+	for name, b := range map[string][]byte{"old.pem": pad(oldCA.PEM), "new.pem": pad(newCA.PEM)} {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trust := filepath.Join(dir, "trust-bundle.pem")
+	if err := os.Symlink("old.pem", trust); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := routertls.ServerTrustConfig(trust, controlName, "the control plane")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newServer(t, newCA.Server(t, controlName))
+	if _, _, err := get(t, cfg, srv.URL); err == nil {
+		t.Fatal("a certificate from a CA outside the bundle verified")
+	}
+	tmp := filepath.Join(dir, "trust-bundle.pem.tmp")
+	if err := os.Symlink("new.pem", tmp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, trust); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, err := get(t, cfg, srv.URL); err != nil || code != http.StatusOK {
+		t.Fatalf("after the symlink swap: got %d %v", code, err)
 	}
 }
 

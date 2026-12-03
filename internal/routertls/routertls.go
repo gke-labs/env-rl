@@ -239,18 +239,18 @@ func ServerTrustConfig(trustBundleFile, serverName, peer string) (*tls.Config, e
 	}, nil
 }
 
-// cached is a parsed PEM file, parsed again only when the file's size or
-// modification time changed: the kubelet rewrites a projected file on
-// rotation, and the handshake per environment must not reparse it otherwise.
+// cached is a parsed PEM file, parsed again only when the path resolves to
+// another file, or the file's size or modification time changed: the
+// kubelet rewrites a projected file on rotation, and the handshake per
+// environment must not reparse it otherwise.
 type cached[T any] struct {
 	path, what string
 	parse      func(path string, b []byte) (T, error)
 
-	mu      sync.Mutex
-	modTime time.Time
-	size    int64
-	value   T
-	ok      bool
+	mu    sync.Mutex
+	info  os.FileInfo
+	value T
+	ok    bool
 }
 
 func (c *cached[T]) get() (T, error) {
@@ -261,7 +261,9 @@ func (c *cached[T]) get() (T, error) {
 	if err != nil {
 		return zero, fmt.Errorf("routertls: reading the %s: %w", c.what, err)
 	}
-	if c.ok && st.ModTime().Equal(c.modTime) && st.Size() == c.size {
+	// SameFile catches a symlink swapped to another file (the kubelet's
+	// ..data swap) whose size and modification time match the old one.
+	if c.ok && os.SameFile(st, c.info) && st.ModTime().Equal(c.info.ModTime()) && st.Size() == c.info.Size() {
 		return c.value, nil
 	}
 	b, err := os.ReadFile(c.path)
@@ -272,7 +274,7 @@ func (c *cached[T]) get() (T, error) {
 	if err != nil {
 		return zero, err
 	}
-	c.modTime, c.size, c.value, c.ok = st.ModTime(), st.Size(), v, true
+	c.info, c.value, c.ok = st, v, true
 	return v, nil
 }
 

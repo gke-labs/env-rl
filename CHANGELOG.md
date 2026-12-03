@@ -20,7 +20,8 @@ user needs to know across them.
   when its size or modification time changes, and new connections use it.
   `ate-env manifest` passes it with router TLS on (the default), so a
   deployment it generates no longer skips verification. Without the flag,
-  `-skip-verify` decides as before and the server logs a warning.
+  `-skip-verify` decides as before, and the server logs a warning when it
+  skips verification.
   `-skip-verify=true` set next to `-ateapi-ca-file` fails at startup.
 - `CreateEnvironment` takes an optional `egress_policy` and writes it as the
   actor's Substrate egress policy before `CreateEnvironment` returns, while the actor is suspended. Each rule
