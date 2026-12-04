@@ -268,8 +268,15 @@ func TestManifestReporterOutDir(t *testing.T) {
 	}
 	// The directory is an emptyDir, written as one in the YAML: an empty
 	// volume source would be pruned from the output.
-	if len(pod.Volumes) != 3 || len(c.VolumeMounts) != 3 || pod.Volumes[2].EmptyDir == nil || c.VolumeMounts[2].MountPath != "/snap" || c.VolumeMounts[2].Name != pod.Volumes[2].Name {
-		t.Errorf("volumes = %+v, mounts = %+v", pod.Volumes, c.VolumeMounts)
+	emptyDir, mounted := false, false
+	for _, v := range pod.Volumes {
+		emptyDir = emptyDir || (v.Name == "snapshots" && v.EmptyDir != nil)
+	}
+	for _, m := range c.VolumeMounts {
+		mounted = mounted || (m.Name == "snapshots" && m.MountPath == "/snap")
+	}
+	if !emptyDir || !mounted {
+		t.Errorf("volumes = %+v, mounts = %+v, want the emptyDir snapshots at /snap", pod.Volumes, c.VolumeMounts)
 	}
 	var sa corev1.ServiceAccount
 	if err := yaml.Unmarshal([]byte(docs["ServiceAccount"]), &sa); err != nil {
@@ -311,6 +318,9 @@ func TestManifestReporterRejects(t *testing.T) {
 		"out-dir over /run/secrets": {[]string{"--image", "i", "--out-dir", "/run/secrets/ateapi"}, "--out-dir"},
 		"out-dir over the bundle":   {[]string{"--image", "i", "--out-dir", "/run/servicedns-ca"}, "--out-dir"},
 		"out-dir under the bundle":  {[]string{"--image", "i", "--out-dir", "/var/run/servicedns-ca/snap"}, "--out-dir"},
+		"out-dir under /run bundle": {[]string{"--image", "i", "--out-dir", "/run/servicedns-ca/snap"}, "--out-dir"},
+		"out-dir over /var/run":     {[]string{"--image", "i", "--out-dir", "/var/run"}, "--out-dir"},
+		"out-dir over /run":         {[]string{"--image", "i", "--out-dir", "/run"}, "--out-dir"},
 		"project with a slash":      {[]string{"--image", "i", "--bucket", "b", "--project", "projects/p"}, "path segment"},
 		"cluster of dots":           {[]string{"--image", "i", "--bucket", "b", "--cluster", ".."}, "path segment"},
 		// What ate-env-reporter refuses at start (reporter.New), with its

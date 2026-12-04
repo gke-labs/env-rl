@@ -288,16 +288,18 @@ Added by pull request 5c.
 Added for known gap 4 of the threat model (#44), as `AE-14` to `AE-17` did for `ate-env-api`.
 
 - Command:
-  `go test -race -run 'TestMainVerifiesTheControlPlane|TestClientConfigWiresControlTLS|TestControlTLSConfig|TestManifestReporterVerifiesTheControlPlane|TestManifestReporterRejects' ./cmd/ate-env-reporter ./internal/ate ./cmd/ate-env`.
+  `go test -race -run 'TestMainVerifiesTheControlPlane|TestClientConfigWiresControlTLS|TestControlTLSConfig|TestManifestReporterVerifiesTheControlPlane|TestManifestReporterRejects' ./cmd/ate-env-reporter ./internal/ate ./cmd/ate-env`,
+  with `TestServerTrustConfigFollowsRotation` in `internal/routertls` for the re-read.
 - Expected: with `-ateapi-ca-file`, `ate-env-reporter` completes the TLS handshake with a control
   plane whose certificate chains to a CA of that bundle and carries `-ateapi-server-name` (default
-  `api.ate-system.svc`), and never completes it with a certificate from another CA. It exits at
-  startup, before it dials, when the bundle is missing or holds no certificate, or when
-  `-skip-verify=true` is set explicitly next to it. Without `-ateapi-ca-file`, `-skip-verify`
+  `api.ate-system.svc`), and never completes it with a certificate from another CA or for another
+  name. It exits at startup, before it dials, when the bundle is missing or holds no certificate, or
+  when `-skip-verify=true` is set explicitly next to it. Without `-ateapi-ca-file`, `-skip-verify`
   decides as before, and the reporter logs a warning when it skips verification. The bundle is read
   again when it changes (`routertls.ServerTrustConfig`, `AE-15`). `ate-env manifest reporter` passes
   `-ateapi-ca-file=/run/servicedns-ca/trust-bundle.pem` and projects the servicedns
-  ClusterTrustBundle there, read-only, and `--out-dir` in `/run/servicedns-ca` is refused.
+  ClusterTrustBundle there, read-only, and an `--out-dir` that overlaps `/run/servicedns-ca` is
+  refused.
 - Pass rule: the named tests pass in the Go CI job, and the reporter Deployment of FS-14 turns ready
   in the `E2E Kind and Smoke Test` job, which it does only after a tick over the verified connection
   wrote a snapshot.

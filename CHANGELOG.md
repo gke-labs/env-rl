@@ -39,7 +39,8 @@ user needs to know across them.
   `ate-env manifest reporter` mounts the servicedns trust bundle and passes
   `-ateapi-ca-file`, so a reporter it deploys no longer skips verification.
   The cluster must serve that bundle as a ClusterTrustBundle, as
-  `ate-env manifest` with router TLS on already requires.
+  `ate-env manifest` with router TLS on already requires. Rebuild the
+  reporter image from this release: an older reporter exits on the new flag.
 - `CreateEnvironment` takes an optional `egress_policy` and writes it as the
   actor's Substrate egress policy before `CreateEnvironment` returns, while the actor is suspended. Each rule
   allows `http`, `https` (intercepted: the task image must trust the egress

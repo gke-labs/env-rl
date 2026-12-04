@@ -348,13 +348,15 @@ func TestClientConfigWiresControlTLS(t *testing.T) {
 	}
 }
 
-// TestMainVerifiesTheControlPlane checks FS-20 through main: with
+// TestMainVerifiesTheControlPlane checks FS-20 through main. With
 // -ateapi-ca-file, the control plane connection completes the TLS handshake
 // with a server whose certificate the bundle verifies for
-// api.ate-system.svc, never completes it with one from another CA, and a
-// missing bundle or an explicit -skip-verify=true next to it exits before
-// dialing. Without -ateapi-ca-file, the default -skip-verify completes the
-// handshake with any certificate and logs the warning.
+// -ateapi-server-name (default api.ate-system.svc). It never completes it
+// with a certificate from another CA or for another name. A missing bundle,
+// one with no certificate, or an explicit -skip-verify=true next to it exits
+// before dialing. Without -ateapi-ca-file, the default -skip-verify completes
+// the handshake with any certificate and logs the warning, and
+// -skip-verify=false verifies and logs none.
 func TestMainVerifiesTheControlPlane(t *testing.T) {
 	if os.Getenv("GO_WANT_ATE_ENV_REPORTER_MAIN") == "1" {
 		flag.CommandLine = flag.NewFlagSet("ate-env-reporter", flag.ExitOnError)
@@ -367,6 +369,8 @@ func TestMainVerifiesTheControlPlane(t *testing.T) {
 	other := testcerts.NewAuthority(t, "another CA")
 	dir := t.TempDir()
 	trust := testcerts.WriteFile(t, dir, "trust-bundle.pem", ca.PEM)
+	notPEM := testcerts.WriteFile(t, dir, "not-pem.pem", []byte("not a certificate\n"))
+	const otherName = "other.ate-system.svc"
 	// main builds its Kubernetes clients before the first tick; the server
 	// is a closed port, and the tick reads the control plane first.
 	kubeconfig := filepath.Join(dir, "kubeconfig")
@@ -458,7 +462,20 @@ current-context: c
 			t.Fatalf("handshakes: %d completed, %d failed; want 0 completed and at least 1 failed; output:\n%s", ok, failed, out)
 		}
 	})
+	t.Run("another name", func(t *testing.T) {
+		ok, failed, _, out, _ := run(t, ca.Server(t, otherName), 3*time.Second, "-ateapi-ca-file="+trust)
+		if ok != 0 || failed == 0 {
+			t.Fatalf("handshakes: %d completed, %d failed; want 0 completed and at least 1 failed; output:\n%s", ok, failed, out)
+		}
+	})
+	t.Run("-ateapi-server-name", func(t *testing.T) {
+		ok, _, _, out, _ := run(t, ca.Server(t, otherName), 3*time.Second, "-ateapi-ca-file="+trust, "-ateapi-server-name="+otherName)
+		if ok == 0 {
+			t.Fatalf("no completed handshake with a certificate for -ateapi-server-name; output:\n%s", out)
+		}
+	})
 	for name, flags := range map[string][]string{
+		"bundle with no certificate":            {"-ateapi-ca-file=" + notPEM},
 		"missing bundle":                        {"-ateapi-ca-file=" + filepath.Join(dir, "missing.pem")},
 		"explicit -skip-verify=true next to it": {"-ateapi-ca-file=" + trust, "-skip-verify=true"},
 	} {
@@ -479,6 +496,15 @@ current-context: c
 		}
 		if !strings.Contains(string(out), warning) {
 			t.Fatalf("output lacks %q; output:\n%s", warning, out)
+		}
+	})
+	t.Run("no bundle with -skip-verify=false verifies and does not warn", func(t *testing.T) {
+		ok, _, _, out, _ := run(t, other.Server(t, ate.DefaultControlServerName), 3*time.Second, "-skip-verify=false")
+		if ok != 0 {
+			t.Fatalf("%d completed handshake(s) with an unknown CA under -skip-verify=false; output:\n%s", ok, out)
+		}
+		if strings.Contains(string(out), warning) {
+			t.Fatalf("-skip-verify=false logged %q; output:\n%s", warning, out)
 		}
 	})
 }
