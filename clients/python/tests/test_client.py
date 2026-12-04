@@ -605,8 +605,9 @@ async def test_eg46_check_egress(fake_stack):
     assert len(fakes.environments.egress_checks) == 2
     with pytest.raises(InvalidArgumentError):
         await env.check_egress(["*.example.com"])
-    with pytest.raises(TypeError):
-        await env.check_egress("pypi.org")
+    for one_name in ("pypi.org", b"pypi.org", bytearray(b"pypi.org")):
+        with pytest.raises(TypeError, match="sequence of names"):
+            await env.check_egress(one_name)
     with pytest.raises(NotFoundError):
         await client.check_egress("absent", ["pypi.org"])
     fakes.environments.egress_guest_old = True

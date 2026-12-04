@@ -714,8 +714,9 @@ class Client:
         The environment's guest asks its nameservers, without /etc/hosts or a
         cache, and the call returns one ``EgressHostCheck`` per hostname, in
         request order. ``nxdomain`` means that the egress policy blocks the
-        name, or that the name does not exist. The call checks DNS only. It wakes a suspended environment, which can take longer
-        than a short timeout.
+        name, or that the name does not exist. The call checks DNS only. It
+        wakes a suspended environment, which can take longer than a short
+        timeout.
 
         More than 256 hostnames, or one that is not a DNS name (a wildcard,
         an IP literal), is ``InvalidArgumentError`` without a wake. An empty
@@ -725,7 +726,7 @@ class Client:
         A server that predates the RPC answers
         ``RpcError`` with the code ``UNIMPLEMENTED``.
         """
-        if isinstance(hostnames, str):
+        if isinstance(hostnames, (str, bytes, bytearray)):
             raise TypeError('ate_env_rl: hostnames takes a sequence of names, such as ["pypi.org"]')
         req = env_pb2.CheckEnvironmentEgressRequest(id=id, atespace=atespace, hostnames=list(hostnames))
         with self._rpc_span(
