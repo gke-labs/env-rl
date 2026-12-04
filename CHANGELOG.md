@@ -18,6 +18,16 @@ user needs to know across them.
   that is missing or not valid ends the process. `WarmImage` probes and
   `ForkEnvironment` copies do not get the default. Without the flag nothing
   changes (docs/plans/egress-policy/default-policy.md).
+- Harbor provider: `network_mode` `no-network` and `allowlist` run on
+  ate-env. `start` writes the policy on the create: `no-network` denies all
+  egress, and `allowlist` allows TLS on port 443 (passthrough on the SNI) and
+  HTTP on port 80 to the allowed hostnames, exact or `*.<name>`. Harbor
+  refuses IP and CIDR entries. A hostname env-rl refuses fails `start`
+  before the image build. Both modes need a server that lists the feature
+  `egress_policy`. A separate verifier environment gets its own policy.
+  `public` creates as before. The policy does not change after start, so
+  Harbor refuses a task whose phases need different policies in one
+  environment (see `docs/plans/harbor`, HB-31 to HB-36 and HB-40).
 - `ate-env-guest` serves `NetworkService.ResolveHosts`: A and AAAA lookups
   sent straight to the nameservers of the environment's `/etc/resolv.conf`,
   without `/etc/hosts` or a cache, so the answer is the one the sandbox's DNS
