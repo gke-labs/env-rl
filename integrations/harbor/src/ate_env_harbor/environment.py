@@ -44,13 +44,18 @@ from typing import Any
 import grpc
 from ate_env_rl import (
     Client,
+    EgressPolicy,
+    EgressRule,
     Env,
     EnvError,
     FailedPreconditionError,
+    HttpRule,
     InvalidArgumentError,
     NotFoundError,
     PermissionDeniedError,
+    Ports,
     RpcError,
+    TlsPassthroughRule,
 )
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.capabilities import (
@@ -67,11 +72,11 @@ from harbor.environments.tar_transfer import (
     remote_pack_command,
     remote_unpack_command,
 )
-from harbor.models.task.config import EnvironmentConfig
+from harbor.models.task.config import EnvironmentConfig, NetworkMode, NetworkPolicy
 from harbor.models.trial.config import ResourceMode
 from harbor.models.trial.paths import TrialPaths
 
-from ._client import shared_client
+from ._client import server_features, shared_client
 from ._names import env_id as make_env_id
 from .images import BUILD_MODES, ImageResolver
 from .templates import DEFAULT_PREFIX, class_template_name, register_command
@@ -98,6 +103,13 @@ WHOAMI_COMMAND = "id -un"
 DEFAULT_TOOL_PATHS_PROFILE = "/etc/profile.d/zz-harbor-tools.sh"
 _COMPOSE_FILE = "docker-compose.yaml"
 _PREFLIGHT_TIMEOUT = 15.0
+# The server_info() feature a create with egress_policy needs (#71).
+_EGRESS_POLICY_FEATURE = "egress_policy"
+# Substrate's limit on the hostnames of one egress rule.
+_MAX_RULE_HOSTNAMES = 256
+# One DNS-1123 label: lowercase alphanumerics and inner hyphens. The server's
+# check (k8s content.IsDNS1123Subdomain) sets no per-label length limit.
+_DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?")
 # gRPC statuses a guest call answers with while the actor is still coming up.
 _RETRY_CODES = frozenset(
     {
@@ -269,9 +281,16 @@ class AteEnvEnvironment(BaseEnvironment):
 
     @property
     def capabilities(self) -> EnvironmentCapabilities:
-        # No host mounts, no compose, no GPUs, no egress control: Substrate
-        # decides the actor's network and ate-env sets no policy.
-        return EnvironmentCapabilities()
+        # No host mounts, no compose, no GPUs. The network policy is written
+        # on the create (HB-31): no-network and allowlists of hostnames, exact
+        # or *.<name>. Egress policies match hostnames only, thus IP and CIDR
+        # entries stay false, and the policy cannot change after start (HB-40).
+        return EnvironmentCapabilities(
+            disable_internet=True,
+            network_allowlist=True,
+            network_allowlist_hostnames=True,
+            network_allowlist_wildcard_hostnames=True,
+        )
 
     @classmethod
     def resource_capabilities(cls) -> EnvironmentResourceCapabilities:
@@ -343,6 +362,11 @@ class AteEnvEnvironment(BaseEnvironment):
 
     async def start(self, force_build: bool) -> None:
         cfg = self.task_env_config
+        # The policy is checked before the image is built and the server
+        # before the create (HB-34, HB-35).
+        egress_policy = _egress_policy_for(self.network_policy)
+        if egress_policy is not None:
+            await self._require_egress_policy_feature()
         image = await self._resolver.resolve(
             docker_image=cfg.docker_image,
             environment_dir=self.environment_dir,
@@ -360,7 +384,7 @@ class AteEnvEnvironment(BaseEnvironment):
         deadline = time.monotonic() + self._create_timeout
         env = client.env(self._env_id, atespace=self._atespace)
         try:
-            env = await self._create(client, image)
+            env = await self._create(client, image, egress_policy)
             await self._wait_ready(env, deadline)
             await self._probe_user(env)
             await self._probe_shell(env)
@@ -376,7 +400,17 @@ class AteEnvEnvironment(BaseEnvironment):
             raise
         self._write_record()
 
-    async def _create(self, client: Client, image: str) -> Env:
+    async def _require_egress_policy_feature(self) -> None:
+        """HB-35: the server must accept egress_policy on the create."""
+        features = await server_features(self._api_url, self._api_token)
+        if _EGRESS_POLICY_FEATURE not in features:
+            raise RuntimeError(
+                f"network_mode={self.network_policy.network_mode.value!r} needs an ate-env-api "
+                f"that lists the feature {_EGRESS_POLICY_FEATURE!r}; {self._api_url} lists "
+                f"{sorted(features) or 'none'}. Upgrade ate-env-api."
+            )
+
+    async def _create(self, client: Client, image: str, egress_policy: EgressPolicy | None) -> Env:
         template = self._class_template() or self._template
         try:
             env = await client.create(
@@ -385,6 +419,7 @@ class AteEnvEnvironment(BaseEnvironment):
                 template_name=template,
                 rootfs_image=image,
                 worker_selector=self._worker_selector or None,
+                egress_policy=egress_policy,
             )
         except FailedPreconditionError as e:
             if template == self._template or not (
@@ -409,6 +444,7 @@ class AteEnvEnvironment(BaseEnvironment):
                 template_name=template,
                 rootfs_image=image,
                 worker_selector=self._worker_selector or None,
+                egress_policy=egress_policy,
             )
         self._template_used = template
         self._image_ref = image
@@ -779,6 +815,53 @@ def pack_dir_as_root(source_dir: Path | str) -> bytes:
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         tar.add(source, arcname=".", filter=as_root)
     return buffer.getvalue()
+
+
+def _egress_policy_for(policy: NetworkPolicy) -> EgressPolicy | None:
+    """The egress policy a create carries for Harbor's ``policy``.
+
+    ``no-network`` is a policy with no rules, which denies all egress (HB-32).
+    ``allowlist`` is ``tls_passthrough`` on 443 and ``http`` on 80 over the
+    allowed hostnames, without repeats and in order, in rules of at most 256
+    hostnames (HB-33); an empty allowlist denies all egress. A hostname that
+    env-rl refuses is a ``ValueError`` that names it (HB-34). ``public`` is
+    None: the create carries no policy, as before.
+    """
+    if policy.network_mode == NetworkMode.PUBLIC:
+        return None
+    if policy.network_mode == NetworkMode.NO_NETWORK:
+        return EgressPolicy()
+    hosts = list(dict.fromkeys(policy.allowed_hosts))
+    for host in hosts:
+        if not _valid_egress_hostname(host):
+            raise ValueError(
+                f"allowed_hosts entry {host!r} is not a hostname env-rl accepts: a lowercase "
+                "DNS name of at most 253 characters whose last label is not all digits, "
+                "optionally after '*.'"
+            )
+    chunks = [
+        tuple(hosts[i : i + _MAX_RULE_HOSTNAMES]) for i in range(0, len(hosts), _MAX_RULE_HOSTNAMES)
+    ]
+    rules = [
+        EgressRule(tls_passthrough=TlsPassthroughRule(hostnames=c, ports=Ports(numbers=(443,))))
+        for c in chunks
+    ] + [EgressRule(http=HttpRule(hostnames=c, ports=Ports(numbers=(80,)))) for c in chunks]
+    return EgressPolicy(rules=tuple(rules))
+
+
+def _valid_egress_hostname(host: str) -> bool:
+    """``validEgressHostname`` of ate-env-api without the bare ``*``.
+
+    A DNS-1123 subdomain, optionally after ``*.``, whose last label is not
+    all digits. Harbor never passes a bare ``*``.
+    """
+    name = host.removeprefix("*.")
+    if not name or len(name) > 253:
+        return False
+    labels = name.split(".")
+    if not all(_DNS_LABEL.fullmatch(label) for label in labels):
+        return False
+    return not labels[-1].isdigit()
 
 
 def _parse_tool_paths(value: str | list[str] | tuple[str, ...] | None) -> tuple[str, ...]:

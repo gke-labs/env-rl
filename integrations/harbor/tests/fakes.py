@@ -43,6 +43,7 @@ from ate_env_rl._gen.ateenv.v1alpha import (
     guest_pb2,
     guest_pb2_grpc,
 )
+from ate_env_rl.types import _egress_policy_from_pb
 
 from ate_env_harbor.environment import WHOAMI_COMMAND
 
@@ -231,6 +232,11 @@ class FakeState:
     required_token: str | None = None  # every call needs "authorization: Bearer <token>"
     wakes: int = 0
     counter: int = 0
+    # What GetServerInfo lists (None: UNIMPLEMENTED, as an old server), and how
+    # often it was called.
+    features: list[str] | None = field(default_factory=lambda: ["rootfs_image", "pty", "egress_policy"])
+    server_info_calls: int = 0
+    server_info_failures: int = 0  # GetServerInfo calls answered UNAVAILABLE first
     # Image templates, goldens and placement (the warm step). A derived
     # template is keyed by (base template, image). The golden of an ensured
     # template is PENDING for golden_ready_after status calls, then READY. An
@@ -311,6 +317,12 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
                 "template": template,
                 "rootfs_image": request.rootfs_image,
                 "worker_selector": dict(request.worker_selector),
+                # An ate_env_rl.EgressPolicy, or None when the create sets none.
+                "egress_policy": (
+                    _egress_policy_from_pb(request.egress_policy)
+                    if request.HasField("egress_policy")
+                    else None
+                ),
             }
         )
         if s.create_code is not None:
@@ -552,11 +564,17 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
 
     async def GetServerInfo(self, request, context):
         await _check_token(self.state, context)
+        self.state.server_info_calls += 1
+        if self.state.server_info_failures > 0:
+            self.state.server_info_failures -= 1
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "ate-env-api is restarting")
+        if self.state.features is None:
+            await context.abort(grpc.StatusCode.UNIMPLEMENTED, "unknown method GetServerInfo")
         return env_pb2.GetServerInfoResponse(
             server="fake-ate-env-api",
             version="v0.0.0-fake",
             substrate_version="unknown",
-            features=["rootfs_image", "pty"],
+            features=self.state.features,
         )
 
 
