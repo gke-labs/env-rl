@@ -20,6 +20,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -68,7 +69,9 @@ func main() {
 		snapshotInterval = flag.Duration("snapshot-interval", reporter.DefaultSnapshotInterval, "how often a snapshot is also kept under v1/snapshots/")
 		ateapi           = flag.String("ateapi", ate.DefaultControlAddr, "address of the ateapi gRPC control plane")
 		tokenFile        = flag.String("ateapi-token-file", "", "file with a bearer token for the control plane, e.g. a projected ServiceAccount token with the ateapi audience")
-		skipVerify       = flag.Bool("skip-verify", true, "skip TLS certificate verification on the control plane connection")
+		skipVerify       = flag.Bool("skip-verify", true, "skip TLS certificate verification on the control plane connection; ignored with -ateapi-ca-file, and an error when set explicitly next to it")
+		ateapiCAFile     = flag.String("ateapi-ca-file", "", "PEM trust bundle that signs the control plane's serving certificate (the servicedns bundle). Set, the connection verifies that certificate for -ateapi-server-name instead of skipping verification. The file is re-read when it changes, so a rotated CA needs no restart")
+		ateapiServerName = flag.String("ateapi-server-name", ate.DefaultControlServerName, "name the control plane's serving certificate must carry; used with -ateapi-ca-file")
 		healthAddr       = flag.String("health-listen-addr", ":9091", "address to serve /healthz and /readyz on; /readyz answers 200 while the last snapshot was written")
 		enableTracing    = flag.Bool("enable-tracing", false, "export OpenTelemetry traces over OTLP/gRPC, configured by OTEL_EXPORTER_OTLP_ENDPOINT and OTEL_EXPORTER_OTLP_INSECURE: one span per tick, with the control-plane calls under it")
 		metricsAddr      = flag.String("metrics-listen-addr", "", "address to serve Prometheus metrics on, at /metrics, on a listener of its own, e.g. :9090; empty (the default) disables metrics. The listener has no authentication and no Host check; it serves tick durations by status")
@@ -79,6 +82,13 @@ func main() {
 	}
 	if (*bucket == "") == (*outDir == "") {
 		log.Fatal("set one of -bucket and -out-dir")
+	}
+	controlTLS, err := ate.ControlTLSConfig(flag.CommandLine, *ateapiCAFile, *ateapiServerName)
+	if err != nil {
+		log.Fatalf("control plane TLS: %v", err)
+	}
+	if controlTLS == nil && *skipVerify {
+		log.Printf("WARNING: no -ateapi-ca-file: the control plane's certificate is not verified, and a peer that intercepts the connection can read the -ateapi-token-file token")
 	}
 	healthLn, err := net.Listen("tcp", *healthAddr)
 	if err != nil {
@@ -112,7 +122,7 @@ func main() {
 		bucket: *bucket, outDir: *outDir,
 		project: *project, cluster: *cluster, location: *location,
 		interval: *interval, snapshotInterval: *snapshotInterval,
-		ateapi: *ateapi, tokenFile: *tokenFile, skipVerify: *skipVerify,
+		ateapi: *ateapi, tokenFile: *tokenFile, skipVerify: *skipVerify, controlTLS: controlTLS,
 		healthLn: healthLn, metricsLn: metricsLn,
 		enableTracing: *enableTracing,
 	}); err != nil {
@@ -126,6 +136,9 @@ type config struct {
 	interval, snapshotInterval time.Duration
 	ateapi, tokenFile          string
 	skipVerify                 bool
+	// controlTLS, when not nil, verifies the control plane's certificate
+	// (ate.ControlTLSConfig); nil follows skipVerify.
+	controlTLS *tls.Config
 	// healthLn serves /healthz and /readyz; metricsLn, when not nil,
 	// serves /metrics. run closes both.
 	healthLn, metricsLn net.Listener
@@ -210,7 +223,7 @@ func run(ctx context.Context, kube kubernetes.Interface, substrate versioned.Int
 // is a span of the global tracer provider; with metrics, each tick is
 // observed.
 func clientConfig(cfg config, version, commit string, metrics *telemetry.ReporterMetrics) (ate.Options, reporter.Config) {
-	opts := ate.Options{ControlAddr: cfg.ateapi, SkipVerify: cfg.skipVerify, BearerTokenFile: cfg.tokenFile, EnableTracing: cfg.enableTracing}
+	opts := ate.Options{ControlAddr: cfg.ateapi, SkipVerify: cfg.skipVerify, TLSConfig: cfg.controlTLS, BearerTokenFile: cfg.tokenFile, EnableTracing: cfg.enableTracing}
 	repCfg := reporter.Config{
 		Project: cfg.project, Cluster: cfg.cluster, Location: cfg.location,
 		Version: version, Commit: commit,

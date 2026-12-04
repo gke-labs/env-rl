@@ -23,6 +23,12 @@ user needs to know across them.
   `-skip-verify` decides as before, and the server logs a warning when it
   skips verification.
   `-skip-verify=true` set next to `-ateapi-ca-file` fails at startup.
+- `ate-env-reporter` takes `-ateapi-ca-file` and `-ateapi-server-name` and
+  verifies the control plane's certificate as `ate-env-api` does.
+  `ate-env manifest reporter` mounts the servicedns trust bundle and passes
+  `-ateapi-ca-file`, so a reporter it deploys no longer skips verification.
+  The cluster must serve that bundle as a ClusterTrustBundle, as
+  `ate-env manifest` with router TLS on already requires.
 - `CreateEnvironment` takes an optional `egress_policy` and writes it as the
   actor's Substrate egress policy before `CreateEnvironment` returns, while the actor is suspended. Each rule
   allows `http`, `https` (intercepted: the task image must trust the egress
