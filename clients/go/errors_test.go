@@ -382,6 +382,11 @@ func TestGuestCallOnAnEnvironmentThatCannotStart(t *testing.T) {
 		"ReadFile":        guestCalls["ReadFile (server streaming)"],
 		"WriteFile":       guestCalls["WriteFile (client streaming)"],
 		"WriteFile large": guestCalls["WriteFile large (client streaming, Send after the end)"],
+		// An EnvironmentService call that wakes the environment.
+		"CheckEgress": func(ctx context.Context, sb *env.Env) error {
+			_, err := sb.CheckEgress(ctx, []string{"pypi.org"})
+			return err
+		},
 	}
 	for _, tc := range []struct {
 		reason string

@@ -505,9 +505,12 @@ func (c *Client) checkEgress(ctx context.Context, cn *conn, atespace, id string,
 	ctx, span := c.tracer.startRPC(ctx, opCheckEnvironmentEgress, "CheckEnvironmentEgress", AttrActorName.String(id), AttrAtespace.String(atespace))
 	defer func() { endSpan(span, err) }()
 	req := &ateenvv1alpha.CheckEnvironmentEgressRequest{Id: id, Atespace: atespace, Hostnames: hostnames}
-	resp, err := cn.env.CheckEnvironmentEgress(c.withAuth(ctx), req)
+	// The call wakes the environment, so its trailer can carry a start
+	// failure (see StartError). cn.env reads no trailers: read it here.
+	var md metadata.MD
+	resp, err := cn.env.CheckEnvironmentEgress(c.withAuth(ctx), req, grpc.Trailer(&md))
 	if err != nil {
-		return nil, fromGRPCError(err)
+		return nil, fromGRPCError(markEnv(err, md, atespace, id))
 	}
 	return resp.GetResults(), nil
 }

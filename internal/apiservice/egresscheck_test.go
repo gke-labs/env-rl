@@ -82,6 +82,43 @@ func (f *fakeNetwork) calls() [][]string {
 	return slices.Clone(f.requests)
 }
 
+// malformedNetwork is a guest NetworkService that answers with a fixed,
+// broken response.
+type malformedNetwork struct {
+	ateenvv1alpha.UnimplementedNetworkServiceServer
+	resp *ateenvv1alpha.ResolveHostsResponse
+}
+
+func (m *malformedNetwork) ResolveHosts(context.Context, *ateenvv1alpha.ResolveHostsRequest) (*ateenvv1alpha.ResolveHostsResponse, error) {
+	return m.resp, nil
+}
+
+// TestEG33CheckEnvironmentEgressMalformedGuestResponse checks that
+// CheckEnvironmentEgress fails loudly, with Internal, on a guest response it
+// cannot map: a result count other than the hostname count, or a result
+// whose oneof is unset.
+func TestEG33CheckEnvironmentEgressMalformedGuestResponse(t *testing.T) {
+	te := newFullTestEnv(t)
+	for name, resp := range map[string]*ateenvv1alpha.ResolveHostsResponse{
+		"fewer results": {Results: []*ateenvv1alpha.HostResolution{
+			{Hostname: "a.example.com", Result: &ateenvv1alpha.HostResolution_Nxdomain{Nxdomain: &emptypb.Empty{}}},
+		}},
+		"unset result": {Results: []*ateenvv1alpha.HostResolution{
+			{Hostname: "a.example.com", Result: &ateenvv1alpha.HostResolution_Nxdomain{Nxdomain: &emptypb.Empty{}}},
+			{Hostname: "b.example.com"},
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			id := "eg-33-" + strings.ReplaceAll(name, " ", "-")
+			registerNetworkGuest(t, te, id, &malformedNetwork{resp: resp})
+			_, err := check(te, id, "a.example.com", "b.example.com")
+			if status.Code(err) != codes.Internal {
+				t.Errorf("code %v (%v), want Internal", status.Code(err), err)
+			}
+		})
+	}
+}
+
 // registerNetworkGuest creates an environment and serves a guest with only
 // net on the fake router (nil serves no NetworkService). The wake probe gets
 // Unimplemented from such a guest, which counts as awake.

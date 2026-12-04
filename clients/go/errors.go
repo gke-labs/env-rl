@@ -63,10 +63,11 @@ var (
 // into a success.
 var errShortWrite = fmt.Errorf("env: stream ended before all data was sent: %w", io.ErrUnexpectedEOF)
 
-// StartFailureKey is the trailing metadata key ate-env-api sets on a guest
-// call (a process or file call) that failed because the environment cannot
-// start. Its value is StartFailureCrashed or StartFailureNoCapacity. It is
-// the same key as the Python client's START_FAILURE_KEY.
+// StartFailureKey is the trailing metadata key ate-env-api sets on a call
+// that failed because the environment cannot start: a guest call (a process
+// or file call), or CheckEnvironmentEgress, which wakes the environment. Its
+// value is StartFailureCrashed or StartFailureNoCapacity. It is the same key
+// as the Python client's START_FAILURE_KEY.
 const StartFailureKey = "ate-env-start-failure"
 
 const (
@@ -79,10 +80,11 @@ const (
 	StartFailureNoCapacity = "no-capacity"
 )
 
-// StartError is returned by a guest call (a process or file call) that
-// failed because the environment cannot start: it crashed while waking, or
-// no worker had room for it. The work did not run, and running it again on
-// a fresh environment can succeed, so do not score it as the work's failure.
+// StartError is returned by a guest call (a process or file call), or by
+// CheckEgress, that failed because the environment cannot start: it crashed
+// while waking, or no worker had room for it. The work did not run, and
+// running it again on a fresh environment can succeed, so do not score it as
+// the work's failure.
 // It matches the Python client's SandboxStartError. ate-env-api marks such a
 // call with StartFailureKey, whatever its status code, and the client checks
 // the mark before any other rule, as map_rpc_error does.
@@ -208,8 +210,23 @@ type startFailureMark struct {
 func (m *startFailureMark) Error() string { return m.err.Error() }
 func (m *startFailureMark) Unwrap() error { return m.err }
 
-// mark returns err carrying the StartFailureKey trailer, if md has one.
+// mark returns err carrying the StartFailureKey trailer, if md has one. The
+// environment comes from the call's x-env-id and x-env-atespace headers,
+// which guest calls carry.
 func mark(ctx context.Context, err error, md metadata.MD) error {
+	var envID, atespace string
+	if out, ok := metadata.FromOutgoingContext(ctx); ok {
+		envID = last(out.Get("x-env-id"))
+		atespace = last(out.Get("x-env-atespace"))
+	}
+	return markEnv(err, md, atespace, envID)
+}
+
+// markEnv returns err carrying the StartFailureKey trailer, if md has one,
+// for the environment atespace/envID. EnvironmentService calls that wake an
+// environment (CheckEnvironmentEgress) name it in the request, not in
+// headers, and use it directly.
+func markEnv(err error, md metadata.MD, atespace, envID string) error {
 	if err == nil || errors.Is(err, io.EOF) {
 		return err
 	}
@@ -217,12 +234,7 @@ func mark(ctx context.Context, err error, md metadata.MD) error {
 	if len(vals) == 0 || vals[0] == "" {
 		return err
 	}
-	m := &startFailureMark{reason: vals[0], err: err}
-	if out, ok := metadata.FromOutgoingContext(ctx); ok {
-		m.envID = last(out.Get("x-env-id"))
-		m.atespace = last(out.Get("x-env-atespace"))
-	}
-	return m
+	return &startFailureMark{reason: vals[0], envID: envID, atespace: atespace, err: err}
 }
 
 func last(vals []string) string {

@@ -114,10 +114,11 @@ type EnvironmentServiceClient interface {
 	// the guest's NetworkService.ResolveHosts, and returns its results. It
 	// wakes a suspended environment, as every guest call does. NXDOMAIN means
 	// that the egress policy blocks the name, or that the name does not exist.
-	// It checks DNS only. A connection check needs a reachable external host. INVALID_ARGUMENT for more than 256
-	// hostnames, or for one that is not a DNS name (a wildcard, an IP
-	// literal), before the wake. An empty list returns an empty response
-	// without a wake. NOT_FOUND when the environment does not exist.
+	// It checks DNS only. A connection check needs a reachable external host.
+	// INVALID_ARGUMENT for more than 256 hostnames, or for one that is not a
+	// DNS name (a wildcard, an IP literal), before the wake. An empty list
+	// returns an empty response without a wake. NOT_FOUND when the environment
+	// does not exist.
 	// FAILED_PRECONDITION when its guest predates NetworkService, or when the
 	// guest's /etc/resolv.conf names no nameserver. A server that predates the
 	// RPC answers UNIMPLEMENTED.
@@ -383,10 +384,11 @@ type EnvironmentServiceServer interface {
 	// the guest's NetworkService.ResolveHosts, and returns its results. It
 	// wakes a suspended environment, as every guest call does. NXDOMAIN means
 	// that the egress policy blocks the name, or that the name does not exist.
-	// It checks DNS only. A connection check needs a reachable external host. INVALID_ARGUMENT for more than 256
-	// hostnames, or for one that is not a DNS name (a wildcard, an IP
-	// literal), before the wake. An empty list returns an empty response
-	// without a wake. NOT_FOUND when the environment does not exist.
+	// It checks DNS only. A connection check needs a reachable external host.
+	// INVALID_ARGUMENT for more than 256 hostnames, or for one that is not a
+	// DNS name (a wildcard, an IP literal), before the wake. An empty list
+	// returns an empty response without a wake. NOT_FOUND when the environment
+	// does not exist.
 	// FAILED_PRECONDITION when its guest predates NetworkService, or when the
 	// guest's /etc/resolv.conf names no nameserver. A server that predates the
 	// RPC answers UNIMPLEMENTED.
