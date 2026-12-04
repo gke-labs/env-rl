@@ -65,7 +65,7 @@ type ClientOptions struct {
 	// get_environment, list_environments, suspend_environment,
 	// delete_environment, set_environment_time_to_live, fork_environment,
 	// set_environment_egress_policy, get_environment_egress_policy,
-	// get_server_info, get_image_status,
+	// check_environment_egress, get_server_info, get_image_status,
 	// ensure_image_template, list_placement_domains, warm_image,
 	// start_process, exec, read_file, write_file) with ate.* / ate_env.* attributes, the same as the Python
 	// client's, and send their W3C trace context to ate-env-api so its spans
@@ -484,6 +484,35 @@ func (c *Client) getEgressPolicy(ctx context.Context, cn *conn, atespace, id str
 		return nil, fromGRPCError(err)
 	}
 	return resp.GetEgressPolicy(), nil
+}
+
+// CheckEgress resolves hostnames from inside the environment, with its
+// nameservers and no cache, and returns one result per hostname in request
+// order. An nxdomain result means that the egress policy blocks the name, or
+// that the name does not exist. It checks DNS only. It wakes a suspended
+// environment, which can take longer than a short deadline. More than 256
+// hostnames, or one that is not a DNS name (a wildcard, an IP literal), wraps
+// ErrInvalidArgument without a wake, and an empty list returns no results
+// without a wake. An environment that does not exist wraps ErrNotFound. A
+// guest that predates name resolution, or whose /etc/resolv.conf names no
+// nameserver, wraps ErrFailedPrecondition. A server that predates the RPC
+// answers codes.Unimplemented.
+func (c *Client) CheckEgress(ctx context.Context, atespace, id string, hostnames []string) ([]*ateenvv1alpha.EgressHostCheck, error) {
+	return c.checkEgress(ctx, c.pick(), atespace, id, hostnames)
+}
+
+func (c *Client) checkEgress(ctx context.Context, cn *conn, atespace, id string, hostnames []string) (_ []*ateenvv1alpha.EgressHostCheck, err error) {
+	ctx, span := c.tracer.startRPC(ctx, opCheckEnvironmentEgress, "CheckEnvironmentEgress", AttrActorName.String(id), AttrAtespace.String(atespace))
+	defer func() { endSpan(span, err) }()
+	req := &ateenvv1alpha.CheckEnvironmentEgressRequest{Id: id, Atespace: atespace, Hostnames: hostnames}
+	// The call wakes the environment, so its trailer can carry a start
+	// failure (see StartError). cn.env reads no trailers: read it here.
+	var md metadata.MD
+	resp, err := cn.env.CheckEnvironmentEgress(c.withAuth(ctx), req, grpc.Trailer(&md))
+	if err != nil {
+		return nil, fromGRPCError(markEnv(err, md, atespace, id))
+	}
+	return resp.GetResults(), nil
 }
 
 // ServerInfo returns the server implementation, its version, the Substrate

@@ -47,6 +47,7 @@ const (
 	EnvironmentService_ForkEnvironment_FullMethodName            = "/ateenv.v1alpha.EnvironmentService/ForkEnvironment"
 	EnvironmentService_SetEnvironmentEgressPolicy_FullMethodName = "/ateenv.v1alpha.EnvironmentService/SetEnvironmentEgressPolicy"
 	EnvironmentService_GetEnvironmentEgressPolicy_FullMethodName = "/ateenv.v1alpha.EnvironmentService/GetEnvironmentEgressPolicy"
+	EnvironmentService_CheckEnvironmentEgress_FullMethodName     = "/ateenv.v1alpha.EnvironmentService/CheckEnvironmentEgress"
 	EnvironmentService_GetServerInfo_FullMethodName              = "/ateenv.v1alpha.EnvironmentService/GetServerInfo"
 	EnvironmentService_GetImageStatus_FullMethodName             = "/ateenv.v1alpha.EnvironmentService/GetImageStatus"
 	EnvironmentService_EnsureImageTemplate_FullMethodName        = "/ateenv.v1alpha.EnvironmentService/EnsureImageTemplate"
@@ -109,6 +110,19 @@ type EnvironmentServiceClient interface {
 	// not exist, and for one that has no policy (the message says which):
 	// Substrate then denies all its egress.
 	GetEnvironmentEgressPolicy(ctx context.Context, in *GetEnvironmentEgressPolicyRequest, opts ...grpc.CallOption) (*GetEnvironmentEgressPolicyResponse, error)
+	// CheckEnvironmentEgress resolves hostnames from inside an environment with
+	// the guest's NetworkService.ResolveHosts, and returns its results. It
+	// wakes a suspended environment, as every guest call does. NXDOMAIN means
+	// that the egress policy blocks the name, or that the name does not exist.
+	// It checks DNS only. A connection check needs a reachable external host.
+	// INVALID_ARGUMENT for more than 256 hostnames, or for one that is not a
+	// DNS name (a wildcard, an IP literal), before the wake. An empty list
+	// returns an empty response without a wake. NOT_FOUND when the environment
+	// does not exist.
+	// FAILED_PRECONDITION when its guest predates NetworkService, or when the
+	// guest's /etc/resolv.conf names no nameserver. A server that predates the
+	// RPC answers UNIMPLEMENTED.
+	CheckEnvironmentEgress(ctx context.Context, in *CheckEnvironmentEgressRequest, opts ...grpc.CallOption) (*CheckEnvironmentEgressResponse, error)
 	// GetServerInfo reports which server implementation answers, its version, and
 	// the optional features it serves, so a client can check them before it
 	// depends on them.
@@ -242,6 +256,16 @@ func (c *environmentServiceClient) GetEnvironmentEgressPolicy(ctx context.Contex
 	return out, nil
 }
 
+func (c *environmentServiceClient) CheckEnvironmentEgress(ctx context.Context, in *CheckEnvironmentEgressRequest, opts ...grpc.CallOption) (*CheckEnvironmentEgressResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CheckEnvironmentEgressResponse)
+	err := c.cc.Invoke(ctx, EnvironmentService_CheckEnvironmentEgress_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *environmentServiceClient) GetServerInfo(ctx context.Context, in *GetServerInfoRequest, opts ...grpc.CallOption) (*GetServerInfoResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetServerInfoResponse)
@@ -356,6 +380,19 @@ type EnvironmentServiceServer interface {
 	// not exist, and for one that has no policy (the message says which):
 	// Substrate then denies all its egress.
 	GetEnvironmentEgressPolicy(context.Context, *GetEnvironmentEgressPolicyRequest) (*GetEnvironmentEgressPolicyResponse, error)
+	// CheckEnvironmentEgress resolves hostnames from inside an environment with
+	// the guest's NetworkService.ResolveHosts, and returns its results. It
+	// wakes a suspended environment, as every guest call does. NXDOMAIN means
+	// that the egress policy blocks the name, or that the name does not exist.
+	// It checks DNS only. A connection check needs a reachable external host.
+	// INVALID_ARGUMENT for more than 256 hostnames, or for one that is not a
+	// DNS name (a wildcard, an IP literal), before the wake. An empty list
+	// returns an empty response without a wake. NOT_FOUND when the environment
+	// does not exist.
+	// FAILED_PRECONDITION when its guest predates NetworkService, or when the
+	// guest's /etc/resolv.conf names no nameserver. A server that predates the
+	// RPC answers UNIMPLEMENTED.
+	CheckEnvironmentEgress(context.Context, *CheckEnvironmentEgressRequest) (*CheckEnvironmentEgressResponse, error)
 	// GetServerInfo reports which server implementation answers, its version, and
 	// the optional features it serves, so a client can check them before it
 	// depends on them.
@@ -425,6 +462,9 @@ func (UnimplementedEnvironmentServiceServer) SetEnvironmentEgressPolicy(context.
 }
 func (UnimplementedEnvironmentServiceServer) GetEnvironmentEgressPolicy(context.Context, *GetEnvironmentEgressPolicyRequest) (*GetEnvironmentEgressPolicyResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetEnvironmentEgressPolicy not implemented")
+}
+func (UnimplementedEnvironmentServiceServer) CheckEnvironmentEgress(context.Context, *CheckEnvironmentEgressRequest) (*CheckEnvironmentEgressResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CheckEnvironmentEgress not implemented")
 }
 func (UnimplementedEnvironmentServiceServer) GetServerInfo(context.Context, *GetServerInfoRequest) (*GetServerInfoResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetServerInfo not implemented")
@@ -624,6 +664,24 @@ func _EnvironmentService_GetEnvironmentEgressPolicy_Handler(srv interface{}, ctx
 	return interceptor(ctx, in, info, handler)
 }
 
+func _EnvironmentService_CheckEnvironmentEgress_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CheckEnvironmentEgressRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnvironmentServiceServer).CheckEnvironmentEgress(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnvironmentService_CheckEnvironmentEgress_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnvironmentServiceServer).CheckEnvironmentEgress(ctx, req.(*CheckEnvironmentEgressRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _EnvironmentService_GetServerInfo_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GetServerInfoRequest)
 	if err := dec(in); err != nil {
@@ -749,6 +807,10 @@ var EnvironmentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetEnvironmentEgressPolicy",
 			Handler:    _EnvironmentService_GetEnvironmentEgressPolicy_Handler,
+		},
+		{
+			MethodName: "CheckEnvironmentEgress",
+			Handler:    _EnvironmentService_CheckEnvironmentEgress_Handler,
 		},
 		{
 			MethodName: "GetServerInfo",

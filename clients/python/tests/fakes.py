@@ -22,6 +22,7 @@ exercised against realistic behavior without a cluster.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -38,6 +39,22 @@ from ate_env_rl._gen.ateenv.v1alpha import (
 CHUNK_SIZE = 64 * 1024
 # ate-env-api's warmRunIDPattern (internal/apiservice/placement.go).
 _WARM_RUN_ID = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
+# A DNS label, as ate-env-api's CheckEnvironmentEgress checks it
+# (internal/apiservice/egresscheck.go).
+_DNS_LABEL = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def _resolvable(host: str) -> bool:
+    name = host.removesuffix(".")
+    if not name or "*" in name or len(name) > 253:
+        return False
+    try:
+        ipaddress.ip_address(name)
+        return False
+    except ValueError:
+        pass
+    labels = name.split(".")
+    return all(_DNS_LABEL.fullmatch(label) for label in labels) and not re.fullmatch(r"[0-9]+", labels[-1])
 
 
 async def _require_env(context: grpc.aio.ServicerContext) -> tuple[str, str]:
@@ -63,6 +80,13 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         # Egress policies by (atespace, id), as SetEnvironmentEgressPolicy
         # stores them.
         self.egress_policies: dict[tuple[str, str], env_pb2.EgressPolicy] = {}
+        # CheckEnvironmentEgress: the result kind each hostname gets
+        # ("addresses", the default, with 192.0.2.1; "nxdomain", "no_records"
+        # or "error"), the hostname lists sent to the guest, and whether the
+        # guest predates NetworkService (FAILED_PRECONDITION).
+        self.egress_answers: dict[str, str] = {}
+        self.egress_checks: list[list[str]] = []
+        self.egress_guest_old = False
         self.last_suspend_request: env_pb2.SuspendEnvironmentRequest | None = None
         # Whether the server runs with the environment store, thus accepts a
         # time to live. Off, as ate-env-api is by default.
@@ -199,6 +223,33 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
                 f'environment "{request.id}" has no egress policy',
             )
         return env_pb2.GetEnvironmentEgressPolicyResponse(egress_policy=stored)
+
+    async def CheckEnvironmentEgress(self, request, context):
+        # Mirror ate-env-api: the hostnames are checked first, then the
+        # environment is looked up, and an empty list calls no guest.
+        hosts = list(request.hostnames)
+        if len(hosts) > 256:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{len(hosts)} hostnames, more than 256")
+        for i, h in enumerate(hosts):
+            if not _resolvable(h):
+                await context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"hostnames[{i}]: {h!r} is not a DNS name")
+        await self._lookup(request, context)
+        if not hosts:
+            return env_pb2.CheckEnvironmentEgressResponse()
+        if self.egress_guest_old:
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "the guest predates NetworkService")
+        self.egress_checks.append(hosts)
+        resp = env_pb2.CheckEnvironmentEgressResponse()
+        for h in hosts:
+            r = resp.results.add(hostname=h)
+            kind = self.egress_answers.get(h, "addresses")
+            if kind == "addresses":
+                r.addresses.ips.append("192.0.2.1")
+            elif kind == "error":
+                r.error = "timeout"
+            else:
+                getattr(r, kind).SetInParent()
+        return resp
 
     async def SetEnvironmentTimeToLive(self, request, context):
         # Mirror ate-env-api: the new deadline counts from the call, zero

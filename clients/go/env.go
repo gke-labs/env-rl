@@ -128,6 +128,12 @@ func (e *Env) EgressPolicy(ctx context.Context) (*ateenvv1alpha.EgressPolicy, er
 	return e.client.getEgressPolicy(ctx, e.conn, e.atespace, e.id)
 }
 
+// CheckEgress resolves hostnames from inside the environment; see
+// Client.CheckEgress.
+func (e *Env) CheckEgress(ctx context.Context, hostnames []string) ([]*ateenvv1alpha.EgressHostCheck, error) {
+	return e.client.checkEgress(ctx, e.conn, e.atespace, e.id, hostnames)
+}
+
 // Shell runs a shell command line inside the environment and captures its
 // output. It is shorthand for Run with only Command set.
 func (e *Env) Shell(ctx context.Context, commandLine string) (*ShellResponse, error) {

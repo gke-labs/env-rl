@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from ._gen.ateenv.v1alpha import env_pb2, guest_pb2
+from .errors import SandboxProtocolError
 
 __all__ = [
     "EnvironmentStatus",
@@ -38,6 +39,7 @@ __all__ = [
     "EnvironmentInfo",
     "EgressPolicy",
     "EgressRule",
+    "EgressHostCheck",
     "HttpRule",
     "HttpsRule",
     "TlsPassthroughRule",
@@ -235,6 +237,23 @@ class EgressPolicy:
     """
 
     rules: tuple[EgressRule, ...] = ()
+
+
+@dataclass(frozen=True)
+class EgressHostCheck:
+    """The DNS answer for one hostname inside an environment (ateenv.v1alpha.EgressHostCheck).
+
+    ``result`` is ``"addresses"`` (``ips`` holds the A and AAAA records),
+    ``"nxdomain"`` (the egress policy blocks the name, or the name does not
+    exist), ``"no_records"`` (NOERROR with no A or AAAA record) or ``"error"``
+    (any other failure, such as a timeout, described in ``error``, which a
+    caller can retry).
+    """
+
+    hostname: str
+    result: Literal["addresses", "nxdomain", "no_records", "error"]
+    ips: tuple[str, ...] = ()
+    error: str = ""
 
 
 @dataclass(frozen=True)
@@ -553,6 +572,17 @@ def _egress_policy_from_pb(pb: env_pb2.EgressPolicy) -> EgressPolicy:
         )
         rules.append(EgressRule(**{which: member}))
     return EgressPolicy(rules=tuple(rules))
+
+
+def _egress_host_check_from_pb(pb: env_pb2.EgressHostCheck) -> EgressHostCheck:
+    which = pb.WhichOneof("result")
+    if which == "addresses":
+        return EgressHostCheck(hostname=pb.hostname, result=which, ips=tuple(pb.addresses.ips))
+    if which == "error":
+        return EgressHostCheck(hostname=pb.hostname, result=which, error=pb.error)
+    if which in ("nxdomain", "no_records"):
+        return EgressHostCheck(hostname=pb.hostname, result=which)
+    raise SandboxProtocolError(f"CheckEnvironmentEgress returned no known result for {pb.hostname!r}")
 
 
 def _image_status_from_pb(pb: env_pb2.ImageStatus) -> ImageStatus:

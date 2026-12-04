@@ -98,6 +98,11 @@ class EnvironmentServiceStub:
                 request_serializer=ateenv_dot_v1alpha_dot_env__pb2.GetEnvironmentEgressPolicyRequest.SerializeToString,
                 response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.GetEnvironmentEgressPolicyResponse.FromString,
                 _registered_method=True)
+        self.CheckEnvironmentEgress = channel.unary_unary(
+                '/ateenv.v1alpha.EnvironmentService/CheckEnvironmentEgress',
+                request_serializer=ateenv_dot_v1alpha_dot_env__pb2.CheckEnvironmentEgressRequest.SerializeToString,
+                response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.CheckEnvironmentEgressResponse.FromString,
+                _registered_method=True)
         self.GetServerInfo = channel.unary_unary(
                 '/ateenv.v1alpha.EnvironmentService/GetServerInfo',
                 request_serializer=ateenv_dot_v1alpha_dot_env__pb2.GetServerInfoRequest.SerializeToString,
@@ -227,6 +232,24 @@ class EnvironmentServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def CheckEnvironmentEgress(self, request, context):
+        """CheckEnvironmentEgress resolves hostnames from inside an environment with
+        the guest's NetworkService.ResolveHosts, and returns its results. It
+        wakes a suspended environment, as every guest call does. NXDOMAIN means
+        that the egress policy blocks the name, or that the name does not exist.
+        It checks DNS only. A connection check needs a reachable external host.
+        INVALID_ARGUMENT for more than 256 hostnames, or for one that is not a
+        DNS name (a wildcard, an IP literal), before the wake. An empty list
+        returns an empty response without a wake. NOT_FOUND when the environment
+        does not exist.
+        FAILED_PRECONDITION when its guest predates NetworkService, or when the
+        guest's /etc/resolv.conf names no nameserver. A server that predates the
+        RPC answers UNIMPLEMENTED.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def GetServerInfo(self, request, context):
         """GetServerInfo reports which server implementation answers, its version, and
         the optional features it serves, so a client can check them before it
@@ -332,6 +355,11 @@ def add_EnvironmentServiceServicer_to_server(servicer, server):
                     servicer.GetEnvironmentEgressPolicy,
                     request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.GetEnvironmentEgressPolicyRequest.FromString,
                     response_serializer=ateenv_dot_v1alpha_dot_env__pb2.GetEnvironmentEgressPolicyResponse.SerializeToString,
+            ),
+            'CheckEnvironmentEgress': grpc.unary_unary_rpc_method_handler(
+                    servicer.CheckEnvironmentEgress,
+                    request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.CheckEnvironmentEgressRequest.FromString,
+                    response_serializer=ateenv_dot_v1alpha_dot_env__pb2.CheckEnvironmentEgressResponse.SerializeToString,
             ),
             'GetServerInfo': grpc.unary_unary_rpc_method_handler(
                     servicer.GetServerInfo,
@@ -607,6 +635,33 @@ class EnvironmentService:
             '/ateenv.v1alpha.EnvironmentService/GetEnvironmentEgressPolicy',
             ateenv_dot_v1alpha_dot_env__pb2.GetEnvironmentEgressPolicyRequest.SerializeToString,
             ateenv_dot_v1alpha_dot_env__pb2.GetEnvironmentEgressPolicyResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CheckEnvironmentEgress(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ateenv.v1alpha.EnvironmentService/CheckEnvironmentEgress',
+            ateenv_dot_v1alpha_dot_env__pb2.CheckEnvironmentEgressRequest.SerializeToString,
+            ateenv_dot_v1alpha_dot_env__pb2.CheckEnvironmentEgressResponse.FromString,
             options,
             channel_credentials,
             insecure,

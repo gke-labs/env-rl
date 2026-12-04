@@ -19,9 +19,11 @@ import pytest
 
 from ate_env_rl import (
     Client,
+    EgressHostCheck,
     EgressPolicy,
     EgressRule,
     EnvironmentStatus,
+    FailedPreconditionError,
     GoldenSnapshotState,
     HttpsRule,
     InvalidArgumentError,
@@ -577,6 +579,40 @@ async def test_eg16_egress_policy(fake_stack):
     await client.create("plain")
     with pytest.raises(NotFoundError):
         await client.get_egress_policy("plain")
+
+
+async def test_eg46_check_egress(fake_stack):
+    """EG-46, the check part: as EG-45 for Go. check_egress (on the Client
+    and on an Env) returns the results of CheckEnvironmentEgress as public
+    EgressHostChecks, in request order, and the server's errors."""
+    client, fakes = fake_stack
+    env = await client.create("dev1")
+    fakes.environments.egress_answers.update(
+        {"blocked.example.com": "nxdomain", "empty.example.com": "no_records", "slow.example.com": "error"}
+    )
+    hosts = ["pypi.org", "blocked.example.com", "empty.example.com", "slow.example.com"]
+    want = [
+        EgressHostCheck(hostname="pypi.org", result="addresses", ips=("192.0.2.1",)),
+        EgressHostCheck(hostname="blocked.example.com", result="nxdomain"),
+        EgressHostCheck(hostname="empty.example.com", result="no_records"),
+        EgressHostCheck(hostname="slow.example.com", result="error", error="timeout"),
+    ]
+    assert await client.check_egress("dev1", hosts) == want
+    assert await env.check_egress(tuple(hosts)) == want
+    assert fakes.environments.egress_checks == [hosts, hosts]
+
+    assert await env.check_egress([]) == []
+    assert len(fakes.environments.egress_checks) == 2
+    with pytest.raises(InvalidArgumentError):
+        await env.check_egress(["*.example.com"])
+    for one_name in ("pypi.org", b"pypi.org", bytearray(b"pypi.org")):
+        with pytest.raises(TypeError, match="sequence of names"):
+            await env.check_egress(one_name)
+    with pytest.raises(NotFoundError):
+        await client.check_egress("absent", ["pypi.org"])
+    fakes.environments.egress_guest_old = True
+    with pytest.raises(FailedPreconditionError):
+        await env.check_egress(["pypi.org"])
 
 
 async def test_eg16_empty_egress_policy_is_sent(fake_stack):

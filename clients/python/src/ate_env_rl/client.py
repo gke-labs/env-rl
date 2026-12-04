@@ -47,6 +47,7 @@ from .telemetry.tracing import (
     tracer_from_config,
 )
 from .types import (
+    EgressHostCheck,
     EgressPolicy,
     EnvironmentInfo,
     EnvironmentPage,
@@ -57,6 +58,7 @@ from .types import (
     SuspendMode,
     WarmImageCoverage,
     WarmProbe,
+    _egress_host_check_from_pb,
     _egress_policy_from_pb,
     _egress_policy_to_pb,
     _environment_info_from_pb,
@@ -699,6 +701,46 @@ class Client:
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
         return _egress_policy_from_pb(resp.egress_policy)
+
+    async def check_egress(
+        self,
+        id: str,
+        hostnames: Sequence[str],
+        *,
+        atespace: str = DEFAULT_ATESPACE,
+    ) -> list[EgressHostCheck]:
+        """Resolve hostnames from inside an environment.
+
+        The environment's guest asks its nameservers, without /etc/hosts or a
+        cache, and the call returns one ``EgressHostCheck`` per hostname, in
+        request order. ``nxdomain`` means that the egress policy blocks the
+        name, or that the name does not exist. The call checks DNS only. It
+        wakes a suspended environment, which can take longer than a short
+        timeout.
+
+        More than 256 hostnames, or one that is not a DNS name (a wildcard,
+        an IP literal), is ``InvalidArgumentError`` without a wake. An empty
+        list returns ``[]`` without a wake. An environment that does not exist
+        is ``NotFoundError``. A guest that predates name resolution, or whose
+        /etc/resolv.conf names no nameserver, is ``FailedPreconditionError``.
+        A server that predates the RPC answers
+        ``RpcError`` with the code ``UNIMPLEMENTED``.
+        """
+        if isinstance(hostnames, (str, bytes, bytearray)):
+            raise TypeError('ate_env_rl: hostnames takes a sequence of names, such as ["pypi.org"]')
+        req = env_pb2.CheckEnvironmentEgressRequest(id=id, atespace=atespace, hostnames=list(hostnames))
+        with self._rpc_span(
+            "check_environment_egress",
+            "CheckEnvironmentEgress",
+            lambda: {"ate.actor.name": id, "ate.atespace": atespace},
+        ):
+            try:
+                resp = await self._environments.CheckEnvironmentEgress(
+                    req, metadata=self._auth_metadata()
+                )
+            except grpc.RpcError as e:
+                raise map_rpc_error(e) from e
+        return [_egress_host_check_from_pb(r) for r in resp.results]
 
     async def server_info(self) -> ServerInfo:
         """Return the server's implementation, version and optional features.
