@@ -285,7 +285,8 @@ Added by pull request 5c.
 
 ## FS-20: Reporter verifies the control plane
 
-Added for known gap 4 of the threat model (#44), as `AE-14` to `AE-17` did for `ate-env-api`.
+Added for known gap 4 of the threat model (#44), as `AE-14` to `AE-17` did for `ate-env-api`. Met by
+#104.
 
 - Command:
   `go test -race -run 'TestMainVerifiesTheControlPlane|TestClientConfigWiresControlTLS|TestControlTLSConfig|TestManifestReporterVerifiesTheControlPlane|TestManifestReporterRejects' ./cmd/ate-env-reporter ./internal/ate ./cmd/ate-env`,
