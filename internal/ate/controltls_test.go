@@ -22,11 +22,11 @@ import (
 	"github.com/agent-substrate/env/internal/internaltest/testcerts"
 )
 
-// TestControlTLSConfig checks AE-16 and FS-20: without -ateapi-ca-file
-// there is no configuration and -skip-verify decides; with it, a
-// configuration that verifies; a bad file fails; and an explicit
-// -skip-verify=true next to it fails, while the default or an explicit
-// false does not.
+// TestControlTLSConfig checks AE-16 and FS-20. Without -ateapi-ca-file it
+// returns no configuration, so -skip-verify decides. With it, it returns a
+// configuration that verifies. A missing file fails. An explicit
+// -skip-verify=true next to it fails, and the default or an explicit false
+// does not.
 func TestControlTLSConfig(t *testing.T) {
 	ca := testcerts.NewAuthority(t, "test servicedns")
 	trust := testcerts.WriteFile(t, t.TempDir(), "trust-bundle.pem", ca.PEM)

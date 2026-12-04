@@ -116,8 +116,10 @@ func (c *reporterConfig) validate() error {
 			return fmt.Errorf("--out-dir %q holds a colon, which a volume mount path cannot", c.outDir)
 		}
 		for _, reserved := range reporterReservedDirs {
-			if c.outDir == reserved || strings.HasPrefix(c.outDir, reserved+"/") {
-				return fmt.Errorf("--out-dir %q is in %s, which the image, a token mount or the trust bundle uses", c.outDir, reserved)
+			// An ancestor counts too: an emptyDir at /var/run can shadow
+			// the bundle at /run/servicedns-ca, where /var/run links to /run.
+			if c.outDir == reserved || strings.HasPrefix(c.outDir, reserved+"/") || strings.HasPrefix(reserved, c.outDir+"/") {
+				return fmt.Errorf("--out-dir %q overlaps %s, which the image, a token mount or the trust bundle uses", c.outDir, reserved)
 			}
 		}
 	}
