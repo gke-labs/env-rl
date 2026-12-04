@@ -851,3 +851,131 @@ func TestEgressPolicySummary(t *testing.T) {
 		t.Errorf("largest policy: summary is %d bytes, want at most 32 KiB", len(got))
 	}
 }
+
+// getPolicy reads an environment's egress policy through the API.
+func getPolicy(t *testing.T, te *testEnv, id string) *ateenvv1alpha.GetEnvironmentEgressPolicyResponse {
+	t.Helper()
+	resp, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: id})
+	if err != nil {
+		t.Fatalf("GetEnvironmentEgressPolicy(%s): %v", id, err)
+	}
+	return resp
+}
+
+// TestEG26GetEgressPolicyMatchesServerDefault checks EG-26: the get returns
+// matches_server_default as true when the stored rules and the server's
+// default allow the same set of (protocol, hostname, port) after the port
+// defaults, with all ports kept as one value, and false otherwise.
+func TestEG26GetEgressPolicyMatchesServerDefault(t *testing.T) {
+	te := newFullTestEnv(t)
+	pypi := egTLS(egPorts(443, 8443), "pypi.org", "files.pythonhosted.org")
+	github := egHTTPS(nil, "github.com")
+	wild := egHTTP(egAllPorts(), "*.example.com")
+	te.srv.DefaultEgressPolicy = egPolicy(pypi, github, wild)
+
+	// An environment created without a policy gets the default.
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-26"}); err != nil {
+		t.Fatal(err)
+	}
+	if !getPolicy(t, te, "eg-26").GetMatchesServerDefault() {
+		t.Error("after a create without a policy: matches_server_default = false, want true")
+	}
+
+	for name, tc := range map[string]struct {
+		policy *ateenvv1alpha.EgressPolicy
+		want   bool
+	}{
+		"the same rules": {egPolicy(pypi, github, wild), true},
+		"split rules": {egPolicy(
+			egTLS(egPorts(443, 8443), "pypi.org"),
+			egTLS(egPorts(443, 8443), "files.pythonhosted.org"),
+			github, wild,
+		), true},
+		"split ports": {egPolicy(
+			egTLS(egPorts(443), "pypi.org", "files.pythonhosted.org"),
+			egTLS(egPorts(8443), "pypi.org", "files.pythonhosted.org"),
+			github, wild,
+		), true},
+		"reordered rules, hostnames and ports": {egPolicy(
+			wild, github,
+			egTLS(egPorts(8443, 443), "files.pythonhosted.org", "pypi.org"),
+		), true},
+		"the port default written out":                   {egPolicy(pypi, egHTTPS(egPorts(443), "github.com"), wild), true},
+		"one hostname less":                              {egPolicy(egTLS(egPorts(443, 8443), "pypi.org"), github, wild), false},
+		"one hostname more":                              {egPolicy(pypi, egHTTPS(nil, "github.com", "gitlab.com"), wild), false},
+		"one port less":                                  {egPolicy(egTLS(egPorts(443), "pypi.org", "files.pythonhosted.org"), github, wild), false},
+		"another protocol on the same hostname and port": {egPolicy(pypi, egTLS(egPorts(443), "github.com"), wild), false},
+		"a number where the default has all ports":       {egPolicy(pypi, github, egHTTP(egPorts(80), "*.example.com")), false},
+		"a name where the default has a wildcard":        {egPolicy(pypi, github, egHTTP(egAllPorts(), "a.example.com")), false},
+		"no rules": {egPolicy(), false},
+	} {
+		if _, err := setPolicy(t, te, "eg-26", tc.policy); err != nil {
+			t.Fatalf("%s: SetEnvironmentEgressPolicy: %v", name, err)
+		}
+		if got := getPolicy(t, te, "eg-26").GetMatchesServerDefault(); got != tc.want {
+			t.Errorf("%s: matches_server_default = %v, want %v", name, got, tc.want)
+		}
+	}
+
+	// A default with no rules: only a policy with no rules matches it.
+	te.srv.DefaultEgressPolicy = egPolicy()
+	if _, err := setPolicy(t, te, "eg-26", egPolicy()); err != nil {
+		t.Fatal(err)
+	}
+	if !getPolicy(t, te, "eg-26").GetMatchesServerDefault() {
+		t.Error("deny-all policy under a deny-all default: matches_server_default = false, want true")
+	}
+	if _, err := setPolicy(t, te, "eg-26", egPolicy(github)); err != nil {
+		t.Fatal(err)
+	}
+	if getPolicy(t, te, "eg-26").GetMatchesServerDefault() {
+		t.Error("a policy with a rule under a deny-all default: matches_server_default = true, want false")
+	}
+
+	// A server with no default: false, also for a policy with no rules.
+	te.srv.DefaultEgressPolicy = nil
+	for name, p := range map[string]*ateenvv1alpha.EgressPolicy{"a rule": egPolicy(github), "no rules": egPolicy()} {
+		if _, err := setPolicy(t, te, "eg-26", p); err != nil {
+			t.Fatal(err)
+		}
+		if getPolicy(t, te, "eg-26").GetMatchesServerDefault() {
+			t.Errorf("no default, %s: matches_server_default = true, want false", name)
+		}
+	}
+}
+
+// TestEG27ChangedDefaultAppliesToNewEnvironmentsOnly checks EG-27: an
+// environment keeps the policy written at its create when the server
+// restarts with another default, and its matches_server_default is then
+// false. An environment created after the restart gets the new default. The
+// test changes the server's default in place: the server reads the file once
+// at start, so a restart is the only way the default changes.
+func TestEG27ChangedDefaultAppliesToNewEnvironmentsOnly(t *testing.T) {
+	te := newFullTestEnv(t)
+	before := egPolicy(egTLS(egPorts(443), "pypi.org"))
+	after := egPolicy(egTLS(egPorts(443), "pypi.org", "github.com"))
+
+	te.srv.DefaultEgressPolicy = before
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-27-a"}); err != nil {
+		t.Fatal(err)
+	}
+	if resp := getPolicy(t, te, "eg-27-a"); !resp.GetMatchesServerDefault() || !proto.Equal(resp.GetEgressPolicy(), before) {
+		t.Fatalf("before the change: %v, want the first default and matches_server_default", resp)
+	}
+
+	te.srv.DefaultEgressPolicy = after
+	calls := te.control.EgressPolicyCalls()
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-27-b"}); err != nil {
+		t.Fatal(err)
+	}
+	if n := te.control.EgressPolicyCalls() - calls; n != 1 {
+		t.Errorf("egress policy calls of the second create = %d, want 1: the server must not rewrite the policy of another environment", n)
+	}
+
+	if resp := getPolicy(t, te, "eg-27-a"); resp.GetMatchesServerDefault() || !proto.Equal(resp.GetEgressPolicy(), before) {
+		t.Errorf("the environment created before the change: %v, want the first default kept and matches_server_default false", resp)
+	}
+	if resp := getPolicy(t, te, "eg-27-b"); !resp.GetMatchesServerDefault() || !proto.Equal(resp.GetEgressPolicy(), after) {
+		t.Errorf("the environment created after the change: %v, want the new default and matches_server_default", resp)
+	}
+}

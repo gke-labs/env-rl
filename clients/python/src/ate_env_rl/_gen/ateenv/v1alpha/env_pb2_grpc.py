@@ -221,7 +221,8 @@ class EnvironmentServiceServicer:
         """GetEnvironmentEgressPolicy returns the egress policy of an environment,
         with the port defaults applied. NOT_FOUND for an environment that does
         not exist, and for one that has no policy (the message says which):
-        Substrate then denies all its egress.
+        Substrate then denies all its egress. The response says whether the
+        policy matches the server's default egress policy.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

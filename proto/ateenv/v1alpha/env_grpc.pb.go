@@ -107,7 +107,8 @@ type EnvironmentServiceClient interface {
 	// GetEnvironmentEgressPolicy returns the egress policy of an environment,
 	// with the port defaults applied. NOT_FOUND for an environment that does
 	// not exist, and for one that has no policy (the message says which):
-	// Substrate then denies all its egress.
+	// Substrate then denies all its egress. The response says whether the
+	// policy matches the server's default egress policy.
 	GetEnvironmentEgressPolicy(ctx context.Context, in *GetEnvironmentEgressPolicyRequest, opts ...grpc.CallOption) (*GetEnvironmentEgressPolicyResponse, error)
 	// GetServerInfo reports which server implementation answers, its version, and
 	// the optional features it serves, so a client can check them before it
@@ -354,7 +355,8 @@ type EnvironmentServiceServer interface {
 	// GetEnvironmentEgressPolicy returns the egress policy of an environment,
 	// with the port defaults applied. NOT_FOUND for an environment that does
 	// not exist, and for one that has no policy (the message says which):
-	// Substrate then denies all its egress.
+	// Substrate then denies all its egress. The response says whether the
+	// policy matches the server's default egress policy.
 	GetEnvironmentEgressPolicy(context.Context, *GetEnvironmentEgressPolicyRequest) (*GetEnvironmentEgressPolicyResponse, error)
 	// GetServerInfo reports which server implementation answers, its version, and
 	// the optional features it serves, so a client can check them before it

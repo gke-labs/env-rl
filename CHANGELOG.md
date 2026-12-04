@@ -7,6 +7,15 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `GetEnvironmentEgressPolicy` returns `matches_server_default`: true when
+  the environment's policy allows what the server's default egress policy
+  allows now. The two are compared as sets of protocol, hostname and port,
+  after the port defaults, so the split of hostnames into rules and the order
+  do not count. It compares rules and does not record where the policy came
+  from: it is true for a policy a caller set with the same rules, and false
+  for an environment created under a default that the operator changed since.
+  False on a server with no default. The Go and Python clients do not return
+  it yet (docs/plans/egress-policy/default-policy.md).
 - `ate-env-api --default-egress-policy-file` names a file with one egress
   policy, as the protobuf JSON of an `EgressPolicy`. `CreateEnvironment`
   without `egress_policy` then writes that policy before the environment's

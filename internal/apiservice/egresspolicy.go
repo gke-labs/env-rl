@@ -423,9 +423,58 @@ func (s *Server) writeEgressPolicy(ctx context.Context, atespace, id string, rul
 	return nil, false, toGRPCError(err)
 }
 
-// GetEnvironmentEgressPolicy returns the egress policy of an environment.
-// NotFound tells a missing environment from an environment with no policy in
-// its message (EG-12).
+// egressAccess is one thing a policy allows, in the canonical form of
+// docs/plans/egress-policy/enforcement.md: a protocol to a hostname on a
+// port, after the port defaults, with all ports kept as one value.
+type egressAccess struct {
+	protocol string
+	hostname string
+	port     egressPortKey
+}
+
+// egressAccessSet returns what a policy allows as a set. A rule that sets no
+// protocol or has no valid ports adds nothing: a stored policy has none.
+func egressAccessSet(p *ateenvv1alpha.EgressPolicy) map[egressAccess]struct{} {
+	set := map[egressAccess]struct{}{}
+	for _, r := range p.GetRules() {
+		member, hostnames, ports, err := egressRuleFields(r)
+		if err != nil {
+			continue
+		}
+		keys, err := egressPortKeys(member, ports)
+		if err != nil {
+			continue
+		}
+		for _, h := range hostnames {
+			for _, k := range keys {
+				set[egressAccess{member, h, k}] = struct{}{}
+			}
+		}
+	}
+	return set
+}
+
+// sameEgressAccess reports whether two policies allow the same set (EG-26).
+// The split of hostnames into rules, and the order of rules, hostnames and
+// ports, do not count. The comparison is literal: "*.example.com" and
+// "a.example.com" differ, and all ports differs from any list of numbers.
+func sameEgressAccess(a, b *ateenvv1alpha.EgressPolicy) bool {
+	as, bs := egressAccessSet(a), egressAccessSet(b)
+	if len(as) != len(bs) {
+		return false
+	}
+	for access := range as {
+		if _, ok := bs[access]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// GetEnvironmentEgressPolicy returns the egress policy of an environment, and
+// whether it matches the server's default egress policy (EG-26). NotFound
+// tells a missing environment from an environment with no policy in its
+// message (EG-12).
 func (s *Server) GetEnvironmentEgressPolicy(ctx context.Context, req *ateenvv1alpha.GetEnvironmentEgressPolicyRequest) (*ateenvv1alpha.GetEnvironmentEgressPolicyResponse, error) {
 	if req.GetId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
@@ -437,7 +486,11 @@ func (s *Server) GetEnvironmentEgressPolicy(ctx context.Context, req *ateenvv1al
 	setSpanEnvAttributes(ctx, atespace, req.GetId())
 	p, err := s.client.GetEgressPolicy(ctx, atespace, req.GetId())
 	if err == nil {
-		return &ateenvv1alpha.GetEnvironmentEgressPolicyResponse{EgressPolicy: envEgressPolicy(p)}, nil
+		policy := envEgressPolicy(p)
+		return &ateenvv1alpha.GetEnvironmentEgressPolicyResponse{
+			EgressPolicy:         policy,
+			MatchesServerDefault: s.DefaultEgressPolicy != nil && sameEgressAccess(policy, s.DefaultEgressPolicy),
+		}, nil
 	}
 	if !errors.Is(err, ate.ErrNotFound) {
 		return nil, toGRPCError(err)

@@ -2117,9 +2117,18 @@ func (x *GetEnvironmentEgressPolicyRequest) GetAtespace() string {
 type GetEnvironmentEgressPolicyResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The policy as stored, with the port defaults applied.
-	EgressPolicy  *EgressPolicy `protobuf:"bytes,1,opt,name=egress_policy,json=egressPolicy,proto3" json:"egress_policy,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	EgressPolicy *EgressPolicy `protobuf:"bytes,1,opt,name=egress_policy,json=egressPolicy,proto3" json:"egress_policy,omitempty"`
+	// True when the policy allows what the server's default egress policy
+	// allows now: both give the same set of (protocol, hostname, port) after
+	// the port defaults, with all ports kept as one value. One rule with two
+	// hostnames equals two rules with one hostname each. It compares rules
+	// and does not record where the policy came from: it is true for a policy
+	// a caller set with the same rules, and false for an environment created
+	// under a default that the operator changed since. False on a server with
+	// no default (GetServerInfo does not list "default_egress_policy").
+	MatchesServerDefault bool `protobuf:"varint,2,opt,name=matches_server_default,json=matchesServerDefault,proto3" json:"matches_server_default,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *GetEnvironmentEgressPolicyResponse) Reset() {
@@ -2157,6 +2166,13 @@ func (x *GetEnvironmentEgressPolicyResponse) GetEgressPolicy() *EgressPolicy {
 		return x.EgressPolicy
 	}
 	return nil
+}
+
+func (x *GetEnvironmentEgressPolicyResponse) GetMatchesServerDefault() bool {
+	if x != nil {
+		return x.MatchesServerDefault
+	}
+	return false
 }
 
 // Request for the server's identity and features.
@@ -3027,9 +3043,10 @@ const file_proto_ateenv_v1alpha_env_proto_rawDesc = "" +
 	"\regress_policy\x18\x01 \x01(\v2\x1c.ateenv.v1alpha.EgressPolicyR\fegressPolicy\"O\n" +
 	"!GetEnvironmentEgressPolicyRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1a\n" +
-	"\batespace\x18\x02 \x01(\tR\batespace\"g\n" +
+	"\batespace\x18\x02 \x01(\tR\batespace\"\x9d\x01\n" +
 	"\"GetEnvironmentEgressPolicyResponse\x12A\n" +
-	"\regress_policy\x18\x01 \x01(\v2\x1c.ateenv.v1alpha.EgressPolicyR\fegressPolicy\"\x16\n" +
+	"\regress_policy\x18\x01 \x01(\v2\x1c.ateenv.v1alpha.EgressPolicyR\fegressPolicy\x124\n" +
+	"\x16matches_server_default\x18\x02 \x01(\bR\x14matchesServerDefault\"\x16\n" +
 	"\x14GetServerInfoRequest\"\x92\x01\n" +
 	"\x15GetServerInfoResponse\x12\x16\n" +
 	"\x06server\x18\x01 \x01(\tR\x06server\x12\x18\n" +

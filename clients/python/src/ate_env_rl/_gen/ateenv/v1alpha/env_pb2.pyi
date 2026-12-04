@@ -354,10 +354,12 @@ class GetEnvironmentEgressPolicyRequest(_message.Message):
     def __init__(self, id: _Optional[str] = ..., atespace: _Optional[str] = ...) -> None: ...
 
 class GetEnvironmentEgressPolicyResponse(_message.Message):
-    __slots__ = ("egress_policy",)
+    __slots__ = ("egress_policy", "matches_server_default")
     EGRESS_POLICY_FIELD_NUMBER: _ClassVar[int]
+    MATCHES_SERVER_DEFAULT_FIELD_NUMBER: _ClassVar[int]
     egress_policy: EgressPolicy
-    def __init__(self, egress_policy: _Optional[_Union[EgressPolicy, _Mapping]] = ...) -> None: ...
+    matches_server_default: bool
+    def __init__(self, egress_policy: _Optional[_Union[EgressPolicy, _Mapping]] = ..., matches_server_default: _Optional[bool] = ...) -> None: ...
 
 class GetServerInfoRequest(_message.Message):
     __slots__ = ()
