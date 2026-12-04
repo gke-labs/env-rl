@@ -256,7 +256,7 @@ global `viewer` binding that an operator merges into the control plane's global 
 
 | Item | Current state | Gap |
 |---|---|---|
-| Read access | It lists actors, workers, atespaces, templates and tags of all atespaces, which takes the global `viewer` role in the Substrate access policy, and it lists WorkerPools and Deployments of all namespaces; the ClusterRole grants `list` on these two kinds and nothing else. The pod mounts its Kubernetes API token, and a projected token with audience `api.ate-system.svc` for the control plane. It calls no mutating RPC and writes no Kubernetes object. Its one write is the snapshot object in the bucket `-bucket` names, with the application default credentials, or a file under `-out-dir`. | `ate-env-reporter` has no `-ateapi-ca-file` flag. Its control-plane connection skips certificate verification (`-skip-verify` defaults to `true`), and a peer that intercepts it can read the token. |
+| Read access | It lists actors, workers, atespaces, templates and tags of all atespaces, which takes the global `viewer` role in the Substrate access policy, and it lists WorkerPools and Deployments of all namespaces; the ClusterRole grants `list` on these two kinds and nothing else. The pod mounts its Kubernetes API token, and a projected token with audience `api.ate-system.svc` for the control plane. `ate-env manifest reporter` also mounts the servicedns bundle and passes `-ateapi-ca-file`, so the reporter verifies the control plane's certificate for `api.ate-system.svc`. It calls no mutating RPC and writes no Kubernetes object. Its one write is the snapshot object in the bucket `-bucket` names, with the application default credentials, or a file under `-out-dir`. | Without `-ateapi-ca-file` (a hand-written deployment, or a run outside the cluster), `-skip-verify` defaults to `true`. The reporter then does not verify the certificate and logs a warning, and a peer that intercepts the connection can read the token. |
 | Snapshot content | Names and states: atespaces, actors with their uid, template, node, worker and crash message, templates with their image references, tags, workers with their labels and capacity, WorkerPools, and the image and flags-derived state of each `ate-env-api` Deployment. It carries no environment variable, no token and no file content. A label or selector key that contains `token`, `password`, `authorization`, `secret` or `credential` is left out and logged once, because the schema refuses it. | Label values and crash messages go in as they are. A reader of the bucket sees the actor names of all atespaces; there is no filter per atespace. |
 | The health listener | `-health-listen-addr` (default `:9091`) serves `GET /healthz` and `GET /readyz`, with a 5 s header read timeout. The responses carry no cluster data. | The listener has no authentication. |
 | The metrics listener | Off by default. `-metrics-listen-addr` (`ate-env manifest reporter --metrics-port`) serves `GET /metrics` on its own listener, with a 5 s header read timeout. It serves tick durations by `status` (`ok`, `error`) and no cluster data. `--pod-monitoring` has Managed Service for Prometheus scrape it inside the cluster every 5 s. | The listener has no authentication and no `Host` check. Anyone who reaches the pod IP reads how long ticks take and how many fail. |
@@ -342,9 +342,10 @@ sets it.
    set `Host` arbitrarily (relying on `-auth-token-file`). Between the `atenet` router and the
    actor, traffic on port 80 is unauthenticated HTTP/h2c and the guest does not authenticate
    callers.
-4. `ate-env-api` verifies the TLS certificate of the control plane only with `-ateapi-ca-file`, which
-   `ate-env manifest` sets with router TLS on. `ate-env-reporter`, which has no `-ateapi-ca-file`,
-   still skips the check.
+4. `ate-env-api` and `ate-env-reporter` verify the TLS certificate of the control plane only with
+   `-ateapi-ca-file`. `ate-env manifest` sets it with router TLS on, and `ate-env manifest reporter`
+   always sets it. Without it, `-skip-verify` (default `true`) decides, and both log a warning when
+   they skip the check.
 5. Environment creation has no quota and no rate limit. The MCP server cache and the guest
    connection pool grow with each environment.
 6. ate-env does not check the access control, the encryption or the retention of the snapshots

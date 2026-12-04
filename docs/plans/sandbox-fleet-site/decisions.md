@@ -409,3 +409,10 @@ Append-only. Each entry: date, who, what, why.
   value, selected and in order, so it shows and can be cleared. The value counts toward the bound of
   200: 200 values and an absent active one make a text box that keeps the value. The pool menu also
   names `namespace/pool` of each worker.
+- 2026-12-04, known gap 4 of the threat model (#44): `ate-env-api` gained `-ateapi-ca-file` and
+  `-ateapi-server-name` in #96, so the reporter takes them too, as the 2026-11-10 entry on matching
+  `ate-env-api`'s control-plane flags asks. The check moves to `ate.ControlTLSConfig`, which both
+  binaries call. `ate-env manifest reporter` always projects the servicedns bundle and passes the
+  flag, with no switch: the servicedns signer signs the control plane's certificate in the Substrate
+  releases this module pairs with, which `ate-env manifest` with router TLS on (the default) already
+  relies on, and the Kind end-to-end case (FS-14) runs the projection. FS-20 covers it.

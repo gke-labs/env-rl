@@ -118,19 +118,59 @@ func TestManifestReporterForGKE(t *testing.T) {
 		t.Errorf("pod runs %s as %s", c.Image, pod.ServiceAccountName)
 	}
 	// On GKE the identity comes from the metadata server: no identity flag.
-	if want := []string{"-ateapi-token-file=/var/run/secrets/ateapi/token", "-bucket=fleet-bucket"}; !reflect.DeepEqual(c.Args, want) {
+	if want := []string{"-ateapi-token-file=/var/run/secrets/ateapi/token", "-ateapi-ca-file=" + routerTrustBundlePath, "-bucket=fleet-bucket"}; !reflect.DeepEqual(c.Args, want) {
 		t.Errorf("args = %v, want %v", c.Args, want)
 	}
 	if c.ReadinessProbe.HTTPGet.Path != "/readyz" || c.LivenessProbe.HTTPGet.Path != "/healthz" || c.ReadinessProbe.HTTPGet.Port.IntValue() != reporterHealthPort {
 		t.Errorf("probes = %+v, %+v", c.ReadinessProbe.HTTPGet, c.LivenessProbe.HTTPGet)
 	}
 	token := pod.Volumes[0].Projected.Sources[0].ServiceAccountToken
-	if len(pod.Volumes) != 1 || token.Audience != "api.ate-system.svc" {
+	if len(pod.Volumes) != 2 || token.Audience != "api.ate-system.svc" {
 		t.Errorf("volumes = %+v", pod.Volumes)
 	}
 	// Telemetry is off unless asked for.
 	if len(c.Ports) != 1 || len(c.Env) != 0 || len(dep.Spec.Template.Annotations) != 0 {
 		t.Errorf("ports %+v, env %+v, annotations %v: want the health port alone", c.Ports, c.Env, dep.Spec.Template.Annotations)
+	}
+}
+
+// TestManifestReporterVerifiesTheControlPlane (FS-20): the Deployment
+// passes -ateapi-ca-file with the servicedns trust bundle and projects that
+// bundle at the path the flag names.
+func TestManifestReporterVerifiesTheControlPlane(t *testing.T) {
+	out, err := runManifestReporter(t, "--image", "img", "--bucket", "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dep appsv1.Deployment
+	if err := yaml.Unmarshal([]byte(reporterDocs(t, out)["Deployment"]), &dep); err != nil {
+		t.Fatal(err)
+	}
+	pod := dep.Spec.Template.Spec
+	c := pod.Containers[0]
+	if !slices.Contains(c.Args, "-ateapi-ca-file=/run/servicedns-ca/trust-bundle.pem") {
+		t.Errorf("args %v lack -ateapi-ca-file=/run/servicedns-ca/trust-bundle.pem", c.Args)
+	}
+	var mount *corev1.VolumeMount
+	for i, m := range c.VolumeMounts {
+		if m.MountPath == "/run/servicedns-ca" {
+			mount = &c.VolumeMounts[i]
+		}
+	}
+	if mount == nil || !mount.ReadOnly {
+		t.Fatalf("mounts = %+v, want /run/servicedns-ca read-only", c.VolumeMounts)
+	}
+	trust := false
+	for _, v := range pod.Volumes {
+		if v.Name != mount.Name || v.Projected == nil || len(v.Projected.Sources) != 1 {
+			continue
+		}
+		tb := v.Projected.Sources[0].ClusterTrustBundle
+		trust = tb != nil && tb.SignerName != nil && *tb.SignerName == "servicedns.podcert.ate.dev/identity" && tb.Path == "trust-bundle.pem" &&
+			tb.LabelSelector != nil && tb.LabelSelector.MatchLabels["podcert.ate.dev/canarying"] == "live"
+	}
+	if !trust {
+		t.Errorf("volumes = %+v, want the servicedns ClusterTrustBundle as %s", pod.Volumes, mount.Name)
 	}
 }
 
@@ -228,8 +268,15 @@ func TestManifestReporterOutDir(t *testing.T) {
 	}
 	// The directory is an emptyDir, written as one in the YAML: an empty
 	// volume source would be pruned from the output.
-	if len(pod.Volumes) != 2 || pod.Volumes[1].EmptyDir == nil || c.VolumeMounts[1].MountPath != "/snap" || c.VolumeMounts[1].Name != pod.Volumes[1].Name {
-		t.Errorf("volumes = %+v, mounts = %+v", pod.Volumes, c.VolumeMounts)
+	emptyDir, mounted := false, false
+	for _, v := range pod.Volumes {
+		emptyDir = emptyDir || (v.Name == "snapshots" && v.EmptyDir != nil)
+	}
+	for _, m := range c.VolumeMounts {
+		mounted = mounted || (m.Name == "snapshots" && m.MountPath == "/snap")
+	}
+	if !emptyDir || !mounted {
+		t.Errorf("volumes = %+v, mounts = %+v, want the emptyDir snapshots at /snap", pod.Volumes, c.VolumeMounts)
 	}
 	var sa corev1.ServiceAccount
 	if err := yaml.Unmarshal([]byte(docs["ServiceAccount"]), &sa); err != nil {
@@ -241,7 +288,8 @@ func TestManifestReporterOutDir(t *testing.T) {
 }
 
 // TestManifestReporterRejects: flags the command refuses. The telemetry
-// cases (--pod-monitoring, --metrics-port, --otlp-*) are FS-15.
+// cases (--pod-monitoring, --metrics-port, --otlp-*) are FS-15, and the
+// --out-dir cases over the trust bundle are FS-20.
 func TestManifestReporterRejects(t *testing.T) {
 	for name, tc := range map[string]struct {
 		args []string
@@ -268,6 +316,11 @@ func TestManifestReporterRejects(t *testing.T) {
 		"out-dir over the token":    {[]string{"--image", "i", "--out-dir", "/var/run/secrets/ateapi"}, "--out-dir"},
 		"out-dir over the secrets":  {[]string{"--image", "i", "--out-dir", "/var/run/secrets"}, "--out-dir"},
 		"out-dir over /run/secrets": {[]string{"--image", "i", "--out-dir", "/run/secrets/ateapi"}, "--out-dir"},
+		"out-dir over the bundle":   {[]string{"--image", "i", "--out-dir", "/run/servicedns-ca"}, "--out-dir"},
+		"out-dir under the bundle":  {[]string{"--image", "i", "--out-dir", "/var/run/servicedns-ca/snap"}, "--out-dir"},
+		"out-dir under /run bundle": {[]string{"--image", "i", "--out-dir", "/run/servicedns-ca/snap"}, "--out-dir"},
+		"out-dir over /var/run":     {[]string{"--image", "i", "--out-dir", "/var/run"}, "--out-dir"},
+		"out-dir over /run":         {[]string{"--image", "i", "--out-dir", "/run"}, "--out-dir"},
 		"project with a slash":      {[]string{"--image", "i", "--bucket", "b", "--project", "projects/p"}, "path segment"},
 		"cluster of dots":           {[]string{"--image", "i", "--bucket", "b", "--cluster", ".."}, "path segment"},
 		// What ate-env-reporter refuses at start (reporter.New), with its

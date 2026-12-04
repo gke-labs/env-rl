@@ -17,20 +17,26 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
+	"flag"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/compute/metadata"
+	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
+	"github.com/agent-substrate/env/internal/internaltest/testcerts"
 	"github.com/agent-substrate/env/internal/inventory"
 	"github.com/agent-substrate/env/internal/reporter"
 	"github.com/agent-substrate/env/internal/telemetry"
@@ -330,4 +336,175 @@ func TestHealthHandler(t *testing.T) {
 	if got := get("/readyz"); got != http.StatusOK {
 		t.Errorf("/readyz after a snapshot = %d, want 200", got)
 	}
+}
+
+// TestClientConfigWiresControlTLS checks FS-20: the configuration that
+// ate.ControlTLSConfig built goes to the control-plane options.
+func TestClientConfigWiresControlTLS(t *testing.T) {
+	controlTLS := &tls.Config{ServerName: ate.DefaultControlServerName}
+	opts, _ := clientConfig(config{ateapi: "ateapi:443", skipVerify: true, controlTLS: controlTLS}, "v1", "abc", nil)
+	if opts.TLSConfig != controlTLS {
+		t.Errorf("TLSConfig %p, want %p", opts.TLSConfig, controlTLS)
+	}
+}
+
+// TestMainVerifiesTheControlPlane checks FS-20 through main. With
+// -ateapi-ca-file, the control plane connection completes the TLS handshake
+// with a server whose certificate the bundle verifies for
+// -ateapi-server-name (default api.ate-system.svc). It never completes it
+// with a certificate from another CA or for another name. A missing bundle,
+// one with no certificate, or an explicit -skip-verify=true next to it exits
+// before dialing. Without -ateapi-ca-file, the default -skip-verify completes
+// the handshake with any certificate and logs the warning, and
+// -skip-verify=false verifies and logs none.
+func TestMainVerifiesTheControlPlane(t *testing.T) {
+	if os.Getenv("GO_WANT_ATE_ENV_REPORTER_MAIN") == "1" {
+		flag.CommandLine = flag.NewFlagSet("ate-env-reporter", flag.ExitOnError)
+		os.Args = strings.Split(os.Getenv("GO_ATE_ENV_REPORTER_ARGS"), "\n")
+		main()
+		return
+	}
+
+	ca := testcerts.NewAuthority(t, "test servicedns")
+	other := testcerts.NewAuthority(t, "another CA")
+	dir := t.TempDir()
+	trust := testcerts.WriteFile(t, dir, "trust-bundle.pem", ca.PEM)
+	notPEM := testcerts.WriteFile(t, dir, "not-pem.pem", []byte("not a certificate\n"))
+	const otherName = "other.ate-system.svc"
+	// main builds its Kubernetes clients before the first tick; the server
+	// is a closed port, and the tick reads the control plane first.
+	kubeconfig := filepath.Join(dir, "kubeconfig")
+	if err := os.WriteFile(kubeconfig, []byte(`apiVersion: v1
+kind: Config
+clusters: [{name: c, cluster: {server: "https://127.0.0.1:1"}}]
+contexts: [{name: c, context: {cluster: c, user: u}}]
+users: [{name: u, user: {token: t}}]
+current-context: c
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const warning = "WARNING: no -ateapi-ca-file:"
+
+	// run starts main with flags against a TLS listener serving cert. Once
+	// main exits or wait ends, it closes the listener and waits for every
+	// handshake to finish, then returns the counts of completed and failed
+	// handshakes.
+	run := func(t *testing.T, cert tls.Certificate, wait time.Duration, flags ...string) (ok, failed, accepted int32, out []byte, exited bool) {
+		t.Helper()
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("Listen: %v", err)
+		}
+		defer lis.Close()
+		var nOK, nFailed, nAccepted atomic.Int32
+		var handlers sync.WaitGroup
+		acceptDone := make(chan struct{})
+		cfg := &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: []string{"h2"}}
+		go func() {
+			defer close(acceptDone)
+			for {
+				conn, err := lis.Accept()
+				if err != nil {
+					return
+				}
+				nAccepted.Add(1)
+				handlers.Add(1)
+				go func(c net.Conn) {
+					defer handlers.Done()
+					defer c.Close()
+					_ = c.SetDeadline(time.Now().Add(wait))
+					if err := tls.Server(c, cfg).Handshake(); err != nil {
+						nFailed.Add(1)
+						return
+					}
+					nOK.Add(1)
+				}(conn)
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), wait)
+		defer cancel()
+		args := append([]string{
+			"ate-env-reporter",
+			"-out-dir=" + t.TempDir(),
+			"-project=p", "-cluster=c", "-location=l",
+			"-health-listen-addr=127.0.0.1:0",
+			"-ateapi=" + lis.Addr().String(),
+		}, flags...)
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainVerifiesTheControlPlane$")
+		cmd.Env = append(os.Environ(),
+			"GO_WANT_ATE_ENV_REPORTER_MAIN=1",
+			"GO_ATE_ENV_REPORTER_ARGS="+strings.Join(args, "\n"),
+			"KUBECONFIG="+kubeconfig,
+		)
+		out, _ = cmd.CombinedOutput()
+		exited = ctx.Err() == nil
+		// The child can exit before a handler sees its alert: stop
+		// accepting, then wait for the handlers (each bounded by wait).
+		lis.Close()
+		<-acceptDone
+		handlers.Wait()
+		return nOK.Load(), nFailed.Load(), nAccepted.Load(), out, exited
+	}
+
+	t.Run("trusted", func(t *testing.T) {
+		ok, _, _, out, _ := run(t, ca.Server(t, ate.DefaultControlServerName), 3*time.Second, "-ateapi-ca-file="+trust)
+		if ok == 0 {
+			t.Fatalf("no completed handshake with a certificate the bundle verifies; output:\n%s", out)
+		}
+		if strings.Contains(string(out), warning) {
+			t.Fatalf("-ateapi-ca-file logged %q; output:\n%s", warning, out)
+		}
+	})
+	t.Run("another CA", func(t *testing.T) {
+		ok, failed, _, out, _ := run(t, other.Server(t, ate.DefaultControlServerName), 3*time.Second, "-ateapi-ca-file="+trust)
+		if ok != 0 || failed == 0 {
+			t.Fatalf("handshakes: %d completed, %d failed; want 0 completed and at least 1 failed; output:\n%s", ok, failed, out)
+		}
+	})
+	t.Run("another name", func(t *testing.T) {
+		ok, failed, _, out, _ := run(t, ca.Server(t, otherName), 3*time.Second, "-ateapi-ca-file="+trust)
+		if ok != 0 || failed == 0 {
+			t.Fatalf("handshakes: %d completed, %d failed; want 0 completed and at least 1 failed; output:\n%s", ok, failed, out)
+		}
+	})
+	t.Run("-ateapi-server-name", func(t *testing.T) {
+		ok, _, _, out, _ := run(t, ca.Server(t, otherName), 3*time.Second, "-ateapi-ca-file="+trust, "-ateapi-server-name="+otherName)
+		if ok == 0 {
+			t.Fatalf("no completed handshake with a certificate for -ateapi-server-name; output:\n%s", out)
+		}
+	})
+	for name, flags := range map[string][]string{
+		"bundle with no certificate":            {"-ateapi-ca-file=" + notPEM},
+		"missing bundle":                        {"-ateapi-ca-file=" + filepath.Join(dir, "missing.pem")},
+		"explicit -skip-verify=true next to it": {"-ateapi-ca-file=" + trust, "-skip-verify=true"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, accepted, out, exited := run(t, ca.Server(t, ate.DefaultControlServerName), 5*time.Second, flags...)
+			if !exited || !strings.Contains(string(out), "control plane TLS") {
+				t.Fatalf("want main to exit with a control plane TLS error; exited=%v output:\n%s", exited, out)
+			}
+			if accepted != 0 {
+				t.Fatalf("control-plane listener accepted %d connection(s), want 0", accepted)
+			}
+		})
+	}
+	t.Run("no bundle skips verification and warns", func(t *testing.T) {
+		ok, _, _, out, _ := run(t, other.Server(t, ate.DefaultControlServerName), 3*time.Second)
+		if ok == 0 {
+			t.Fatalf("no completed handshake under the default -skip-verify; output:\n%s", out)
+		}
+		if !strings.Contains(string(out), warning) {
+			t.Fatalf("output lacks %q; output:\n%s", warning, out)
+		}
+	})
+	t.Run("no bundle with -skip-verify=false verifies and does not warn", func(t *testing.T) {
+		ok, _, _, out, _ := run(t, other.Server(t, ate.DefaultControlServerName), 3*time.Second, "-skip-verify=false")
+		if ok != 0 {
+			t.Fatalf("%d completed handshake(s) with an unknown CA under -skip-verify=false; output:\n%s", ok, out)
+		}
+		if strings.Contains(string(out), warning) {
+			t.Fatalf("-skip-verify=false logged %q; output:\n%s", warning, out)
+		}
+	})
 }

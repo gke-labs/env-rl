@@ -83,10 +83,10 @@ type reporterConfig struct {
 }
 
 // reporterReservedDirs are the directories --out-dir must stay out of: an
-// emptyDir there hides the ko image's binary, or the mounted tokens
-// (/var/run is /run in most images; a second mount at the ateapi token's
-// path is also refused by the API server).
-var reporterReservedDirs = []string{"/ko-app", "/var/run/secrets", "/run/secrets"}
+// emptyDir there hides the ko image's binary, the mounted tokens or the
+// servicedns trust bundle (/var/run is /run in most images; a second mount
+// at the path of either is also refused by the API server).
+var reporterReservedDirs = []string{"/ko-app", "/var/run/secrets", "/run/secrets", "/var/run/servicedns-ca", "/run/servicedns-ca"}
 
 func (c *reporterConfig) validate() error {
 	for _, v := range []*string{&c.namespace, &c.image, &c.bucket, &c.outDir, &c.project, &c.cluster, &c.location, &c.gcpServiceAccount, &c.otlpEndpoint} {
@@ -116,8 +116,10 @@ func (c *reporterConfig) validate() error {
 			return fmt.Errorf("--out-dir %q holds a colon, which a volume mount path cannot", c.outDir)
 		}
 		for _, reserved := range reporterReservedDirs {
-			if c.outDir == reserved || strings.HasPrefix(c.outDir, reserved+"/") {
-				return fmt.Errorf("--out-dir %q is in %s, which the image or a token mount uses", c.outDir, reserved)
+			// An ancestor counts too: an emptyDir at /var/run can shadow
+			// the bundle at /run/servicedns-ca, where /var/run links to /run.
+			if c.outDir == reserved || strings.HasPrefix(c.outDir, reserved+"/") || strings.HasPrefix(reserved, c.outDir+"/") {
+				return fmt.Errorf("--out-dir %q overlaps %s, which the image, a token mount or the trust bundle uses", c.outDir, reserved)
 			}
 		}
 	}
@@ -184,6 +186,9 @@ directory of an emptyDir volume instead, for a cluster without a bucket.
 --enable-tracing exports a span per tick to --otlp-endpoint. --metrics-port
 serves ate_env_reporter_poll_duration_seconds on a listener of its own, and
 --pod-monitoring has Managed Service for Prometheus scrape it every 5s.
+
+The Deployment mounts the servicedns trust bundle and passes -ateapi-ca-file,
+so the reporter verifies the control plane's certificate.
 
 The reporter lists the actors and workers of every atespace, which takes the
 global viewer role. With --access-policy the command prints that binding
@@ -271,9 +276,12 @@ func buildReporterManifests(cfg reporterConfig) []any {
 		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: reporterName, Namespace: cfg.namespace}},
 	}
 
-	args := []string{"-ateapi-token-file=/var/run/secrets/ateapi/token"}
+	// The servicedns bundle signs ate-api-server's serving certificate, so
+	// the reporter verifies the control plane with it.
+	args := []string{"-ateapi-token-file=/var/run/secrets/ateapi/token", "-ateapi-ca-file=" + routerTrustBundlePath}
 	tokenExpiration := int64(7200)
-	mounts := []corev1.VolumeMount{{Name: "ateapi-token", MountPath: "/var/run/secrets/ateapi", ReadOnly: true}}
+	trustMount, trustVolume := servicednsTrustBundle()
+	mounts := []corev1.VolumeMount{{Name: "ateapi-token", MountPath: "/var/run/secrets/ateapi", ReadOnly: true}, trustMount}
 	volumes := []corev1.Volume{{
 		Name: "ateapi-token",
 		VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
@@ -283,7 +291,7 @@ func buildReporterManifests(cfg reporterConfig) []any {
 				Path:              "token",
 			}}},
 		}},
-	}}
+	}, trustVolume}
 	if cfg.bucket != "" {
 		args = append(args, "-bucket="+cfg.bucket)
 	} else {
