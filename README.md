@@ -666,7 +666,9 @@ replaces `latest.json`, and the Workload Identity binding for the Kubernetes Ser
 metadata server; elsewhere pass `--project` and `--cluster`. `--out-dir <path>` writes under an
 emptyDir instead of a bucket. `--metrics-port <port>` serves the tick durations
 (`ate_env_reporter_poll_duration_seconds`) and `--pod-monitoring` scrapes them with Managed
-Prometheus; `--enable-tracing` with `--otlp-endpoint` exports a span per tick.
+Prometheus; `--enable-tracing` with `--otlp-endpoint` exports a span per tick. The Deployment
+mounts the servicedns trust bundle and passes `-ateapi-ca-file`, so the reporter verifies the
+control plane's certificate for `api.ate-system.svc`.
 
 The reporter lists the actors and workers of all atespaces, which takes the global `viewer` role.
 `ate-env manifest reporter --access-policy` prints that binding. The global policy is one object for

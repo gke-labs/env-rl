@@ -437,38 +437,6 @@ func TestMainExitsOnBadRouterPoolSizeBeforeControlPlane(t *testing.T) {
 	}
 }
 
-// TestControlTLSConfig checks AE-16: without -ateapi-ca-file there is no
-// configuration and -skip-verify decides; with it, a configuration that
-// verifies; a bad file fails; and an explicit -skip-verify=true next to it
-// fails, while the default or an explicit false does not.
-func TestControlTLSConfig(t *testing.T) {
-	ca := testcerts.NewAuthority(t, "test servicedns")
-	trust := testcerts.WriteFile(t, t.TempDir(), "trust-bundle.pem", ca.PEM)
-	newFlags := func(args ...string) *flag.FlagSet {
-		fs := flag.NewFlagSet("ate-env-api", flag.ContinueOnError)
-		fs.Bool("skip-verify", true, "")
-		if err := fs.Parse(args); err != nil {
-			t.Fatal(err)
-		}
-		return fs
-	}
-	if cfg, err := controlTLSConfig(newFlags(), "", defaultATEAPIServerName); cfg != nil || err != nil {
-		t.Errorf("no CA file: %v, %v, want nil, nil", cfg, err)
-	}
-	for _, args := range [][]string{nil, {"-skip-verify=false"}} {
-		cfg, err := controlTLSConfig(newFlags(args...), trust, defaultATEAPIServerName)
-		if err != nil || cfg == nil || cfg.ServerName != defaultATEAPIServerName || cfg.VerifyConnection == nil {
-			t.Errorf("%v with a CA file: %+v, %v, want a verifying configuration for %s", args, cfg, err, defaultATEAPIServerName)
-		}
-	}
-	if _, err := controlTLSConfig(newFlags("-skip-verify=true"), trust, defaultATEAPIServerName); err == nil {
-		t.Error("explicit -skip-verify=true with a CA file: want an error")
-	}
-	if _, err := controlTLSConfig(newFlags(), filepath.Join(t.TempDir(), "missing.pem"), defaultATEAPIServerName); err == nil {
-		t.Error("missing CA file: want an error")
-	}
-}
-
 // TestMainVerifiesTheControlPlane checks AE-14 and AE-16 through main: with
 // -ateapi-ca-file, the control plane connection completes the TLS handshake
 // with a server whose certificate the bundle verifies, never completes it
@@ -550,7 +518,7 @@ func TestMainVerifiesTheControlPlane(t *testing.T) {
 	}
 
 	t.Run("trusted", func(t *testing.T) {
-		ok, _, _, out, _ := run(t, ca.Server(t, defaultATEAPIServerName), 3*time.Second, "-ateapi-ca-file="+trust)
+		ok, _, _, out, _ := run(t, ca.Server(t, ate.DefaultControlServerName), 3*time.Second, "-ateapi-ca-file="+trust)
 		if ok == 0 {
 			t.Fatalf("no completed handshake with a certificate the bundle verifies; output:\n%s", out)
 		}
@@ -559,13 +527,13 @@ func TestMainVerifiesTheControlPlane(t *testing.T) {
 		}
 	})
 	t.Run("another CA", func(t *testing.T) {
-		ok, failed, _, out, _ := run(t, other.Server(t, defaultATEAPIServerName), 3*time.Second, "-ateapi-ca-file="+trust)
+		ok, failed, _, out, _ := run(t, other.Server(t, ate.DefaultControlServerName), 3*time.Second, "-ateapi-ca-file="+trust)
 		if ok != 0 || failed == 0 {
 			t.Fatalf("handshakes: %d completed, %d failed; want 0 completed and at least 1 failed; output:\n%s", ok, failed, out)
 		}
 	})
 	t.Run("missing bundle", func(t *testing.T) {
-		_, _, accepted, out, exited := run(t, ca.Server(t, defaultATEAPIServerName), 5*time.Second, "-ateapi-ca-file="+filepath.Join(dir, "missing.pem"))
+		_, _, accepted, out, exited := run(t, ca.Server(t, ate.DefaultControlServerName), 5*time.Second, "-ateapi-ca-file="+filepath.Join(dir, "missing.pem"))
 		if !exited || !strings.Contains(string(out), "control plane TLS") {
 			t.Fatalf("want main to exit with a control plane TLS error; exited=%v output:\n%s", exited, out)
 		}
@@ -574,7 +542,7 @@ func TestMainVerifiesTheControlPlane(t *testing.T) {
 		}
 	})
 	t.Run("no bundle skips verification and warns", func(t *testing.T) {
-		ok, _, _, out, _ := run(t, other.Server(t, defaultATEAPIServerName), 3*time.Second)
+		ok, _, _, out, _ := run(t, other.Server(t, ate.DefaultControlServerName), 3*time.Second)
 		if ok == 0 {
 			t.Fatalf("no completed handshake under the default -skip-verify; output:\n%s", out)
 		}
@@ -583,7 +551,7 @@ func TestMainVerifiesTheControlPlane(t *testing.T) {
 		}
 	})
 	t.Run("no bundle with -skip-verify=false verifies and does not warn", func(t *testing.T) {
-		ok, _, _, out, _ := run(t, other.Server(t, defaultATEAPIServerName), 3*time.Second, "-skip-verify=false")
+		ok, _, _, out, _ := run(t, other.Server(t, ate.DefaultControlServerName), 3*time.Second, "-skip-verify=false")
 		if ok != 0 {
 			t.Fatalf("%d completed handshake(s) with an unknown CA under -skip-verify=false; output:\n%s", ok, out)
 		}

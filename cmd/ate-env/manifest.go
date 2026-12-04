@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -69,6 +70,22 @@ const (
 	routerCredentialBundlePath = "/run/podidentity.podcert.ate.dev/credential-bundle.pem"
 	routerTrustBundlePath      = "/run/servicedns-ca/trust-bundle.pem"
 )
+
+// servicednsTrustBundle returns the mount and the volume that project the
+// servicedns trust bundle at routerTrustBundlePath. The bundle signs the
+// router's and ate-api-server's serving certificates, and the kubelet
+// rewrites it on rotation.
+func servicednsTrustBundle() (corev1.VolumeMount, corev1.Volume) {
+	signer := "servicedns.podcert.ate.dev/identity"
+	return corev1.VolumeMount{Name: "servicedns-ca", MountPath: path.Dir(routerTrustBundlePath), ReadOnly: true},
+		corev1.Volume{Name: "servicedns-ca", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+			Sources: []corev1.VolumeProjection{{ClusterTrustBundle: &corev1.ClusterTrustBundleProjection{
+				SignerName:    &signer,
+				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"podcert.ate.dev/canarying": "live"}},
+				Path:          path.Base(routerTrustBundlePath),
+			}}},
+		}}}
+}
 
 // workerPoolLabel labels the WorkerPool with its own name, and templates
 // select their pool by it. Substrate copies a pool's labels to its workers and
@@ -1479,10 +1496,10 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 			// certificate, so the control plane connection is verified
 			// with it instead of skipping verification.
 			"-ateapi-ca-file="+routerTrustBundlePath)
+		trustMount, trustVolume := servicednsTrustBundle()
 		mounts = append(mounts,
 			corev1.VolumeMount{Name: "podidentity", MountPath: "/run/podidentity.podcert.ate.dev", ReadOnly: true},
-			corev1.VolumeMount{Name: "servicedns-ca", MountPath: "/run/servicedns-ca", ReadOnly: true})
-		servicednsSigner := "servicedns.podcert.ate.dev/identity"
+			trustMount)
 		volumes = append(volumes,
 			corev1.Volume{Name: "podidentity", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
 				Sources: []corev1.VolumeProjection{{PodCertificate: &corev1.PodCertificateProjection{
@@ -1491,13 +1508,7 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 					CredentialBundlePath: "credential-bundle.pem",
 				}}},
 			}}},
-			corev1.Volume{Name: "servicedns-ca", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
-				Sources: []corev1.VolumeProjection{{ClusterTrustBundle: &corev1.ClusterTrustBundleProjection{
-					SignerName:    &servicednsSigner,
-					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"podcert.ate.dev/canarying": "live"}},
-					Path:          "trust-bundle.pem",
-				}}},
-			}}})
+			trustVolume)
 	}
 	if cfg.authTokenSecret != "" {
 		args = append(args, "-auth-token-file="+authTokenMountPath+"/"+authTokenSecretKey)
