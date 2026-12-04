@@ -188,9 +188,12 @@ user needs to know across them.
   source's template, so every copy resumes from the source's memory and
   files. Copies are born suspended and wake on their first call. All or
   nothing: a failed copy deletes the others and the tag. The tag of a fork
-  that succeeds stays and is returned in `source_tag`. Copies get no labels,
-  no deadline and no egress policy from the source, thus Substrate denies
-  all their egress. `GetServerInfo` lists `fork_environment`.
+  that succeeds stays and is returned in `source_tag`. Copies get no labels
+  and no deadline from the source. Each copy gets the rules of the source's
+  egress policy, read once before the suspend and written right after the
+  copy's actor is created; a failed write fails the fork like any failed
+  copy. A source with no policy gives copies with none, thus Substrate
+  denies all their egress (#101). `GetServerInfo` lists `fork_environment`.
   The Go client adds `Client.Fork` and `Env.Fork`, the Python client
   `Client.fork` and `Env.fork`, and the CLI `ate-env fork <id> --count N`.
 - `ate-env-api` with `--enable-tracing` stamps the environment or template

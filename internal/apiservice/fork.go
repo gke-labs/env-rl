@@ -51,8 +51,13 @@ const forkCleanupWorkers = 16
 // on their first call. The tag stays: deleting it would make every copy that
 // has not suspended since unrecoverable (Substrate's DeleteTag).
 //
-// All or nothing: when a copy fails, the copies created are deleted, then
-// the tag, and the first error is returned.
+// Each copy gets the rules of the source's egress policy, as read once at
+// the start of the call and written right after the copy's actor is
+// created. A source with no policy gives copies with none, thus Substrate
+// denies all their egress.
+//
+// All or nothing: when a copy fails, its policy write included, the copies
+// created are deleted, then the tag, and the first error is returned.
 //
 // Errors: InvalidArgument for a missing id, a count outside 1 to
 // MaxForkCount, ids that do not match count, are duplicated, or are set
@@ -80,6 +85,13 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		return nil, toGRPCError(err)
 	}
 	setSpanActorAttributes(ctx, source)
+	// Substrate keeps an egress policy per actor, and an actor created from a
+	// tag gets none. Read the source's once, before the suspend and the tag,
+	// so that a read that fails leaves nothing behind (AE-18).
+	policy, err := s.client.GetEgressPolicy(ctx, atespace, req.GetId())
+	if err != nil && !errors.Is(err, ate.ErrNotFound) {
+		return nil, toGRPCError(err)
+	}
 	if err := s.client.SuspendLocal(ctx, atespace, req.GetId()); err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -112,6 +124,22 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 				WorkerSelector: selector,
 				SourceTag:      tagName,
 			})
+			if errs[i] != nil || policy == nil {
+				return
+			}
+			// The copy is still suspended, as on a create with a policy
+			// (EG-1), unless another caller woke it by its id. The rules go
+			// as Substrate stores them, credential effects included. A write
+			// that fails makes this a failed copy: undoFork deletes its
+			// actor (AE-19).
+			_, err := s.client.CreateEgressPolicy(ctx, atespace, id, policy.GetRules())
+			if errors.Is(err, ate.ErrAlreadyExists) {
+				// ate.Client wraps AlreadyExists in its own error, which
+				// toGRPCError does not map. Keep the write's code, as a
+				// create with a policy does (EG-4).
+				err = status.Error(codes.AlreadyExists, err.Error())
+			}
+			errs[i] = err
 		})
 	}
 	wg.Wait()
@@ -133,8 +161,10 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 }
 
 // undoFork deletes the copies a failed fork created, then its tag once no
-// copy is left that it seeds. A copy whose create failed is deleted too when
-// the failure leaves it unknown whether the create landed (its reply lost),
+// copy is left that it seeds. A copy whose actor was created and whose
+// egress policy was not written is deleted like any copy created. A copy
+// whose create failed is deleted too when the failure leaves it unknown
+// whether the create landed (its reply lost),
 // and only when the actor of that id was seeded from this fork's tag: an
 // environment that held the id before the fork stays. One refused outright,
 // such as AlreadyExists, is not touched. Each delete names the uid of the

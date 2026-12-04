@@ -97,8 +97,15 @@ func (s *Server) CreateActorEgressPolicy(ctx context.Context, req *ateapipb.Crea
 
 func (s *Server) GetActorEgressPolicy(ctx context.Context, req *ateapipb.GetActorEgressPolicyRequest) (*ateapipb.EgressPolicy, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.egressCalls++
+	s.mu.Unlock()
+	if s.OnGetEgressPolicy != nil {
+		if err := s.OnGetEgressPolicy(ctx); err != nil {
+			return nil, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	ref := req.GetActor()
 	if err := checkEgressPolicyRef(ref, req.GetName()); err != nil {
 		return nil, err
