@@ -54,7 +54,7 @@ does not cover and why, and the procedure that finds drift against a new Harbor 
 | Harbor capability                                          | Decision                                                                                                                                                                                |
 | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Docker Compose tasks (`docker-compose.yaml`)               | not planned: one environment runs one container; the task is refused before start                                                                                                       |
-| `network_mode` other than `public`, egress control         | planned: section 6 maps the modes onto env-rl egress policies (HB-31 to HB-47)                                                                                                          |
+| `network_mode` other than `public`, egress control         | partly met: section 6 maps the modes onto env-rl egress policies; HB-31 to HB-36 and HB-40 met (#105), HB-37 to HB-39 and HB-41 to HB-47 planned                                        |
 | IP and CIDR allowlist entries, ports other than 80 and 443 | not planned: Substrate rules name hostnames, and Harbor refuses an IP or CIDR entry before start (HB-31). The mapping allows `tls_passthrough` on 443 and `http` on 80 only (section 6) |
 | Closing open connections on a network change               | not planned: Substrate keeps them (agent-substrate/substrate#3463). A task that needs none runs its verifier in a separate environment (HB-36)                                          |
 | GPU and TPU tasks                                          | not planned now: no accelerator class templates; refused before start                                                                                                                   |
@@ -113,9 +113,8 @@ clone in a directory of its own; do not run code from it.
 
 Issue #47, tracked in #44. Harbor tasks set `network_mode` (`public`, `allowlist` with
 `allowed_hosts`, or `no-network`) for the environment and as overrides for the agent and verifier
-phases. Harbor asks each provider to enforce the policy or refuse the task. The provider declares no
-network capability today. Harbor's base class therefore refuses `allowlist` and `no-network` when it
-constructs the environment.
+phases. Harbor asks each provider to enforce the policy or refuse the task. Phase 1 (#105) declares
+the create-time capabilities and writes `no-network` and `allowlist` on the create.
 
 ### What Harbor expects
 
