@@ -217,3 +217,6 @@ do.
 | 5            | `fresh_eval_env` deny-all and `LookaheadWarmer` per policy (FL-32, FL-33)                       | 3     |
 
 Each pull request adds the `AsyncSandboxFleet` tests of its rows (FL-35).
+
+Until pull request 3, a task with a policy always cold-creates, and a recycle deletes its sandbox
+(#111).
