@@ -233,8 +233,11 @@ class FakeState:
     wakes: int = 0
     counter: int = 0
     # What GetServerInfo lists (None: UNIMPLEMENTED, as an old server), and how
-    # often it was called.
-    features: list[str] | None = field(default_factory=lambda: ["rootfs_image", "pty", "egress_policy"])
+    # often it was called. The default is a server with a default egress
+    # policy, on which public tasks start (HB-37).
+    features: list[str] | None = field(
+        default_factory=lambda: ["rootfs_image", "pty", "egress_policy", "default_egress_policy"]
+    )
     server_info_calls: int = 0
     server_info_failures: int = 0  # GetServerInfo calls answered UNAVAILABLE first
     # Image templates, goldens and placement (the warm step). A derived

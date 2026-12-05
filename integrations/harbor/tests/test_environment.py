@@ -70,7 +70,7 @@ async def test_start_creates_from_the_digest_and_the_class_template(fake, make_e
                 "template": "harbor-c1-m512",
                 "rootfs_image": ALPINE,
                 "worker_selector": {},
-                # public: the create carries no policy, as before.
+                # public: the create carries no policy, and the server default applies (HB-37).
                 "egress_policy": None,
             }
         ]

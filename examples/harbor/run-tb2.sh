@@ -38,6 +38,9 @@
 #                                  commas: the run's --ek worker_selector and the
 #                                  warm step's --selector (unless --domain or
 #                                  --selector is given to warm)
+#   HB_PUBLIC_POLICY               allow-all: public tasks may reach every host
+#                                  on ports 80 and 443 (--ek public_policy);
+#                                  unset, they need the server's default policy
 set -o errexit -o nounset -o pipefail
 
 : "${SUBSTRATE_ENV_API:?set SUBSTRATE_ENV_API to the port-forwarded ate-env-api, e.g. 127.0.0.1:7777}"
@@ -81,6 +84,9 @@ if [[ -n "${HB_PLATFORM:-}" ]]; then
 fi
 if [[ -n "${HB_WORKER_SELECTOR:-}" ]]; then
   provider+=(--ek "worker_selector=${HB_WORKER_SELECTOR}")
+fi
+if [[ -n "${HB_PUBLIC_POLICY:-}" ]]; then
+  provider+=(--ek "public_policy=${HB_PUBLIC_POLICY}")
 fi
 
 if [[ $# -eq 0 ]]; then
