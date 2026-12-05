@@ -15,8 +15,9 @@ user needs to know across them.
   network with no client change. A request's `egress_policy` replaces the
   default, also one with no rules. `GetServerInfo` lists the feature
   `default_egress_policy`. The server reads the file once at start, and a file
-  that is missing or not valid ends the process. `WarmImage` probes and
-  `ForkEnvironment` copies do not get the default. Without the flag nothing
+  that is missing or not valid ends the process. `WarmImage` probes do not
+  get the default. A `ForkEnvironment` copy gets the rules of its source,
+  thus the default's when its source got them. Without the flag nothing
   changes (docs/plans/egress-policy/default-policy.md).
 - `ate-env-guest` serves `NetworkService.ResolveHosts`: A and AAAA lookups
   sent straight to the nameservers of the environment's `/etc/resolv.conf`,
@@ -199,9 +200,12 @@ user needs to know across them.
   source's template, so every copy resumes from the source's memory and
   files. Copies are born suspended and wake on their first call. All or
   nothing: a failed copy deletes the others and the tag. The tag of a fork
-  that succeeds stays and is returned in `source_tag`. Copies get no labels,
-  no deadline and no egress policy from the source, thus Substrate denies
-  all their egress. `GetServerInfo` lists `fork_environment`.
+  that succeeds stays and is returned in `source_tag`. Copies get no labels
+  and no deadline from the source. Each copy gets the rules of the source's
+  egress policy, read once before the suspend and written right after the
+  copy's actor is created; a failed write fails the fork like any failed
+  copy. A source with no policy gives copies with none, thus Substrate
+  denies all their egress (#101). `GetServerInfo` lists `fork_environment`.
   The Go client adds `Client.Fork` and `Env.Fork`, the Python client
   `Client.fork` and `Env.fork`, and the CLI `ate-env fork <id> --count N`.
 - `ate-env-api` with `--enable-tracing` stamps the environment or template

@@ -385,7 +385,8 @@ const forkCleanupTimeout = 30 * time.Second
 // Fork creates newID from a snapshot of fromID, as ate-env-api's
 // ForkEnvironment does: it suspends fromID locally (a no-op on a suspended
 // actor), tags its snapshot, and creates newID from the tag under fromID's
-// template and worker selector. The tag of a fork that succeeds stays:
+// template and worker selector. Unlike ForkEnvironment, it writes newID no
+// egress policy. The tag of a fork that succeeds stays:
 // Substrate's DeleteTag makes a copy that has not suspended since
 // unrecoverable.
 //

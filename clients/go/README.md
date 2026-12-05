@@ -218,9 +218,10 @@ fmt.Println(info.GetExpireTime().AsTime())
 snapshot and creates each copy from the tag, so every copy resumes from the source's memory and
 files. Copies are born suspended and wake on their first call, and the source wakes on its next
 call. A failed copy deletes the others and the tag (a delete that fails is logged by the server and
-leaves that copy). Copies get no labels, no deadline and no egress policy from the source, thus
-Substrate denies all their egress. With `Connections` above one, each copy gets its own connection,
-round robin, as from `Client.Env`. Check `ServerInfo` for the feature `fork_environment` first.
+leaves that copy). Copies get no labels and no deadline from the source. Each copy gets the rules of
+the source's egress policy; a source with no policy gives copies with none, and Substrate denies all
+their egress. With `Connections` above one, each copy gets its own connection, round robin, as from
+`Client.Env`. Check `ServerInfo` for the feature `fork_environment` first.
 
 ```go
 copies, err := env.Fork(ctx, 4) // ids "<id>-<6 hex>-0" to "-3"

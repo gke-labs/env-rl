@@ -51,8 +51,16 @@ const forkCleanupWorkers = 16
 // on their first call. The tag stays: deleting it would make every copy that
 // has not suspended since unrecoverable (Substrate's DeleteTag).
 //
-// All or nothing: when a copy fails, the copies created are deleted, then
-// the tag, and the first error is returned.
+// Each copy gets the rules of the source's egress policy, as read once at
+// the start of the call and written right after the copy's actor is
+// created. A source with no policy gives copies with none, thus Substrate
+// denies all their egress.
+//
+// All or nothing: when a copy fails, its policy write included, the copies
+// created are deleted, then the tag, and the first error is returned. The
+// error of a policy write names the copy and says whether the fork was
+// undone, because the caller cannot see it otherwise: the write's own error
+// names one copy and says nothing of the others.
 //
 // Errors: InvalidArgument for a missing id, a count outside 1 to
 // MaxForkCount, ids that do not match count, are duplicated, or are set
@@ -80,6 +88,13 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		return nil, toGRPCError(err)
 	}
 	setSpanActorAttributes(ctx, source)
+	// Substrate keeps an egress policy per actor, and an actor created from a
+	// tag gets none. Read the source's once, before the suspend and the tag,
+	// so that a read that fails leaves nothing behind (AE-18).
+	policy, err := s.client.GetEgressPolicy(ctx, atespace, req.GetId())
+	if err != nil && !errors.Is(err, ate.ErrNotFound) {
+		return nil, toGRPCError(err)
+	}
 	if err := s.client.SuspendLocal(ctx, atespace, req.GetId()); err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -102,6 +117,9 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 	}
 	actors := make([]*ateapipb.Actor, len(ids))
 	errs := make([]error, len(ids))
+	// policyFailed[i]: the actor of copy i was created, and errs[i] is the
+	// error of its policy write.
+	policyFailed := make([]bool, len(ids))
 	var wg sync.WaitGroup
 	for i, id := range ids {
 		wg.Go(func() {
@@ -112,14 +130,38 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 				WorkerSelector: selector,
 				SourceTag:      tagName,
 			})
+			if errs[i] != nil || policy == nil {
+				return
+			}
+			// The copy is still suspended, as on a create with a policy
+			// (EG-1), unless another caller woke it by its id. The rules go
+			// as Substrate stores them, credential effects included. A write
+			// that fails makes this a failed copy: undoFork deletes its
+			// actor (AE-19).
+			_, errs[i] = s.client.CreateEgressPolicy(ctx, atespace, id, policy.GetRules())
+			policyFailed[i] = errs[i] != nil
 		})
 	}
 	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			s.undoFork(ctx, atespace, tagName, ids, actors, errs)
+	for i, err := range errs {
+		if err == nil {
+			continue
+		}
+		undone := s.undoFork(ctx, atespace, tagName, ids, actors, errs)
+		if !policyFailed[i] {
 			return nil, toGRPCError(err)
 		}
+		code := status.Code(toGRPCError(err))
+		if errors.Is(err, ate.ErrAlreadyExists) {
+			// ate.Client wraps AlreadyExists in its own error, which
+			// toGRPCError does not map. Keep the write's code, as a create
+			// with a policy does (EG-4).
+			code = codes.AlreadyExists
+		}
+		if !undone {
+			return nil, status.Errorf(code, "the egress policy of copy %q was not written (%v), and the undo of the fork did not finish: a copy or the tag is left, see the server log", ids[i], err)
+		}
+		return nil, status.Errorf(code, "the egress policy of copy %q was not written, and the fork was undone: %v", ids[i], err)
 	}
 
 	resp := &ateenvv1alpha.ForkEnvironmentResponse{SourceTag: tagName}
@@ -133,15 +175,18 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 }
 
 // undoFork deletes the copies a failed fork created, then its tag once no
-// copy is left that it seeds. A copy whose create failed is deleted too when
-// the failure leaves it unknown whether the create landed (its reply lost),
+// copy is left that it seeds. A copy whose actor was created and whose
+// egress policy was not written is deleted like any copy created. A copy
+// whose create failed is deleted too when the failure leaves it unknown
+// whether the create landed (its reply lost),
 // and only when the actor of that id was seeded from this fork's tag: an
 // environment that held the id before the fork stays. One refused outright,
 // such as AlreadyExists, is not touched. Each delete names the uid of the
 // copy, and a copy without one is left. A delete that fails is logged and
 // leaves the actor, and then the tag, in place. The copies are deleted
-// forkCleanupWorkers at a time.
-func (s *Server) undoFork(ctx context.Context, atespace, tagName string, ids []string, actors []*ateapipb.Actor, errs []error) {
+// forkCleanupWorkers at a time. It reports whether the fork is undone: no
+// copy of it is left, and its tag is gone.
+func (s *Server) undoFork(ctx context.Context, atespace, tagName string, ids []string, actors []*ateapipb.Actor, errs []error) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkCleanupTimeout)
 	defer cancel()
 	var (
@@ -161,9 +206,9 @@ func (s *Server) undoFork(ctx context.Context, atespace, tagName string, ids []s
 	wg.Wait()
 	if left.Load() {
 		log.Printf("apiservice: ForkEnvironment: keeping tag %s/%s, which a copy left in place uses", atespace, tagName)
-		return
+		return false
 	}
-	s.deleteForkTag(ctx, atespace, tagName)
+	return s.deleteForkTag(ctx, atespace, tagName)
 }
 
 // undoForkCopy deletes one copy of a failed fork as undoFork describes, and
@@ -200,13 +245,16 @@ func (s *Server) undoForkCopy(ctx context.Context, atespace, tagName, id string,
 }
 
 // deleteForkTag deletes the tag of a failed fork on a context of its own,
-// bounded by forkCleanupTimeout, and logs a failure other than NotFound.
-func (s *Server) deleteForkTag(ctx context.Context, atespace, tagName string) {
+// bounded by forkCleanupTimeout, and logs a failure other than NotFound. It
+// reports whether the tag is gone.
+func (s *Server) deleteForkTag(ctx context.Context, atespace, tagName string) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkCleanupTimeout)
 	defer cancel()
 	if err := s.client.DeleteTag(ctx, atespace, tagName); err != nil && !errors.Is(err, ate.ErrNotFound) {
 		log.Printf("apiservice: ForkEnvironment: deleting tag %s/%s: %v", atespace, tagName, err)
+		return false
 	}
+	return true
 }
 
 // createOutcomeUnknown reports whether a CreateActor or CreateTag error
