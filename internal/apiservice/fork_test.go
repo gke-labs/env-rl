@@ -486,7 +486,8 @@ func TestAE18ForkEnvironmentPolicyReadFailure(t *testing.T) {
 
 // TestAE19ForkEnvironmentPolicyWriteFailureUndoesFork checks AE-19: a policy
 // write that fails for one copy deletes every copy, the one left without its
-// policy included, then the tag, and returns the error of the write.
+// policy included, then the tag, and returns the error of the write, which
+// names the copy and says that the fork was undone.
 func TestAE19ForkEnvironmentPolicyWriteFailureUndoesFork(t *testing.T) {
 	te := newFullTestEnv(t)
 	forkPolicySource(t, te, egPolicy(egHTTPS(nil, "pypi.org")))
@@ -505,6 +506,9 @@ func TestAE19ForkEnvironmentPolicyWriteFailureUndoesFork(t *testing.T) {
 	_, err = te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Count: 4, IdPrefix: "b"})
 	if status.Code(err) != codes.ResourceExhausted || !strings.Contains(err.Error(), "policy store is full") {
 		t.Fatalf("ForkEnvironment = %v, want ResourceExhausted with the reason", err)
+	}
+	if msg := status.Convert(err).Message(); !strings.HasPrefix(msg, `the egress policy of copy "b-`) || !strings.Contains(msg, "was not written, and the fork was undone: ") {
+		t.Errorf("ForkEnvironment error = %q, want it to name the copy and say that the fork was undone", msg)
 	}
 	if got := te.control.ActorNames(); !slices.Equal(got, []string{"src"}) {
 		t.Errorf("actors after a failed fork = %v, want only src", got)
@@ -547,5 +551,38 @@ func TestAE19ForkEnvironmentPolicyAlreadyExistsKeepsTheCode(t *testing.T) {
 	}
 	if got := te.control.TagNames(); len(got) != 0 || te.control.TagDeletes() != 1 {
 		t.Errorf("tags = %v after %d deletes, want none after 1", got, te.control.TagDeletes())
+	}
+}
+
+// TestAE19ForkEnvironmentPolicyWriteFailureReportsAFailedUndo checks AE-19
+// for an undo that does not finish: when the delete of the copy fails after
+// its policy write failed, the error keeps the write's code and says that a
+// copy or the tag is left.
+func TestAE19ForkEnvironmentPolicyWriteFailureReportsAFailedUndo(t *testing.T) {
+	te := newFullTestEnv(t)
+	forkPolicySource(t, te, egPolicy(egHTTPS(nil, "pypi.org")))
+	te.control.OnCreateEgressPolicy = func(context.Context) error {
+		return status.Error(codes.ResourceExhausted, "policy store is full")
+	}
+	te.control.FailDeletes(1, codes.Unavailable)
+
+	_, err := te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Count: 1, IdPrefix: "b"})
+	if status.Code(err) != codes.ResourceExhausted || !strings.Contains(err.Error(), "policy store is full") {
+		t.Fatalf("ForkEnvironment = %v, want ResourceExhausted with the reason", err)
+	}
+	msg := status.Convert(err).Message()
+	if !strings.HasPrefix(msg, `the egress policy of copy "b-0" was not written`) || !strings.Contains(msg, "a copy or the tag is left") {
+		t.Errorf("ForkEnvironment error = %q, want it to name b-0 and say that a copy or the tag is left", msg)
+	}
+	if strings.Contains(msg, "the fork was undone") {
+		t.Errorf("ForkEnvironment error = %q, which says the fork was undone while copy b-0 is left", msg)
+	}
+	got := te.control.ActorNames()
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"b-0", "src"}) {
+		t.Errorf("actors after the failed undo = %v, want b-0 and src", got)
+	}
+	if got := te.control.TagNames(); len(got) != 1 || te.control.TagDeletes() != 0 {
+		t.Errorf("tags = %v after %d deletes, want the tag kept for the copy that is left", got, te.control.TagDeletes())
 	}
 }
