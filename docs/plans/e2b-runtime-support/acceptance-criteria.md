@@ -91,8 +91,8 @@ README section 6.2. Each row holds for `Sandbox` and `AsyncSandbox`. "Deny all t
 `allow_internet_access=False`. "The allow-all policy" is one `http` rule on `*` port 80 and one
 `tls_passthrough` rule on `*` port 443. The rows on `update_network` hold in the instance form and
 the class form, and read `allow_internet_access` as a key of the update's dict. The unit tests are
-in `integrations/e2b/tests/test_sandbox.py` and `test_sandbox_async.py`, the Kind tests in
-`test_sandbox_e2e.py`.
+in `integrations/e2b/tests/test_network.py` (`AsyncSandbox` in `test_sandbox_async.py`), the Kind
+tests in `test_sandbox_e2e.py`.
 
 | ID     | Criterion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | Status           | Tests                                                        |
 | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------- | ------------------------------------------------------------ |

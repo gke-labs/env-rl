@@ -44,6 +44,7 @@ from ate_env_rl._gen.ateenv.v1alpha import (
     guest_pb2,
     guest_pb2_grpc,
 )
+from ate_env_rl.types import _egress_policy_from_pb
 
 
 @dataclass
@@ -55,6 +56,15 @@ class FakeAteEnv:
     envs: dict[str, dict] = field(default_factory=dict)
     # CreateEnvironment requests: (id, atespace, template, rootfs_image).
     creates: list[tuple[str, str, str, str]] = field(default_factory=list)
+    # The egress_policy of each CreateEnvironment request, in the same order:
+    # an ate_env_rl.EgressPolicy, or None when the request has none.
+    egress_policies: list = field(default_factory=list)
+    # What GetServerInfo lists (None: UNIMPLEMENTED, as a server from before
+    # it), and how often it was called.
+    features: list[str] | None = field(default_factory=lambda: ["rootfs_image", "egress_policy"])
+    server_info_calls: int = 0
+    # GetServerInfo calls answered UNAVAILABLE before it answers.
+    server_info_failures: int = 0
     suspends: list[tuple[str, int]] = field(default_factory=list)
     # The process starts that envd got.
     starts: list[dict] = field(default_factory=list)
@@ -116,6 +126,11 @@ class _Environments(env_pb2_grpc.EnvironmentServiceServicer):
         s.creates.append(
             (request.id, request.atespace, request.template.name, request.rootfs_image)
         )
+        s.egress_policies.append(
+            _egress_policy_from_pb(request.egress_policy)
+            if request.HasField("egress_policy")
+            else None
+        )
         if request.id in s.envs:
             await context.abort(grpc.StatusCode.ALREADY_EXISTS, "exists")
         s.envs[request.id] = {
@@ -151,6 +166,18 @@ class _Environments(env_pb2_grpc.EnvironmentServiceServicer):
         if self.state.envs.pop(request.id, None) is None:
             await context.abort(grpc.StatusCode.NOT_FOUND, f"environment {request.id} not found")
         return env_pb2.DeleteEnvironmentResponse()
+
+
+    async def GetServerInfo(self, request, context):
+        self.state.server_info_calls += 1
+        if self.state.server_info_failures > 0:
+            self.state.server_info_failures -= 1
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "ate-env-api is restarting")
+        if self.state.features is None:
+            await context.abort(grpc.StatusCode.UNIMPLEMENTED, "unknown method GetServerInfo")
+        return env_pb2.GetServerInfoResponse(
+            server="fake-ate-env-api", version="v0.0.0-fake", features=self.state.features
+        )
 
 
 class _Guest(guest_pb2_grpc.ProcessServiceServicer):

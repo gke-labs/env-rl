@@ -309,6 +309,17 @@ privilege.
 | Commands as root | Harbor's verifier removes its reward files and `chmod`s its script as `root`. On an image that runs as root that is the image's own user, and the command runs as is. On another image the provider uses `sudo -n`, or `su` from root, only when the image offers it; otherwise the call fails and says why. | — |
 | Dependencies | `harbor`, pinned to one minor, and `dockerfile-parse`, in `integrations/harbor` only; neither is a dependency of the client, the CLI or `ate-env-api`. | Dependabot's `uv` entry proposes updates through `uv.lock` inside `harbor`'s `<0.26` pin; `dockerfile-parse` has no upper bound. A minor bump of `harbor` is a manual step with the trial test as the gate. |
 
+## E2B integration
+
+`integrations/e2b` maps E2B's `Sandbox` classes to ate-env environments in the program's process,
+as a client of the existing gRPC listener and the port proxy. This table covers its network
+arguments; [integrations/e2b/README.md](../../integrations/e2b/README.md) has the rest.
+
+| Item | Current state | Gap |
+|---|---|---|
+| Network arguments | `create` writes `allow_internet_access=False`, or a `network` that denies `ALL_TRAFFIC`, as a policy with no rules (deny-all), and hostnames in `allow_out` as `http` on 80 and `tls_passthrough` on 443 over them. IP and CIDR entries, other deny entries and other `network` keys are refused before the create. A create that sends a policy fails on a server that does not list the feature `egress_policy`. | The program picks `allow_out`, and the code in the sandbox can send data to each of those hosts. |
+| Internet access | A create with neither argument sends no policy: the server default applies, or Substrate denies all egress. `allow_internet_access=True` needs a server default. Only the operator's `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all` makes the class send `http` on `*` port 80 and `tls_passthrough` on `*` port 443, and only on a server without a default. | Under `allow-all` the code in a sandbox can send data to any host on ports 80 and 443. A server default applies to `allow_internet_access=True` whatever it allows. |
+
 ## Compatibility of the API
 
 A protobuf message with fields that the server does not know is valid proto3: the server keeps the

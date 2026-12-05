@@ -30,6 +30,9 @@ from urllib.parse import urlparse
 from ate_env_rl import DEFAULT_ATESPACE
 from e2b import InvalidArgumentException, TemplateException
 
+# Where each refusal and limit is written down.
+DOC = "integrations/e2b/README.md"
+
 ENV_API = "SUBSTRATE_ENV_API"
 ENV_AUTH_TOKEN = "SUBSTRATE_ENV_AUTH_TOKEN"
 ENV_ATESPACE = "SUBSTRATE_ENV_ATESPACE"
@@ -55,6 +58,13 @@ ENV_WAKE_WAIT = "SUBSTRATE_ENV_E2B_WAKE_WAIT"
 DEFAULT_WAKE_WAIT_S = 60
 _WAKE_WAIT = re.compile(r"0|[1-9][0-9]{0,8}")
 
+# What allow_internet_access=True, and a create with neither network argument,
+# get on a server without a default egress policy. Unset: no policy for the
+# second, and a refusal for the first. allow-all: HTTP on port 80 and TLS on
+# port 443 to every host.
+ENV_INTERNET_ACCESS = "SUBSTRATE_ENV_E2B_INTERNET_ACCESS"
+INTERNET_ACCESS_ALLOW_ALL = "allow-all"
+
 _DIGEST_PINNED = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
 
 
@@ -75,6 +85,8 @@ class Settings:
     # Seconds that the port proxy holds a request to a waking environment; 0
     # sends no header.
     wake_wait: int = DEFAULT_WAKE_WAIT_S
+    # SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all.
+    allow_all: bool = False
 
     @classmethod
     def from_env(cls, sandbox_url: str | None = None) -> Settings:
@@ -119,6 +131,7 @@ class Settings:
             atespace=os.environ.get(ENV_ATESPACE, "").strip() or DEFAULT_ATESPACE,
             templates=_parse_templates(os.environ.get(ENV_TEMPLATES, "")),
             wake_wait=_parse_wake_wait(os.environ.get(ENV_WAKE_WAIT, "")),
+            allow_all=_parse_internet_access(os.environ.get(ENV_INTERNET_ACCESS, "")),
         )
 
     def resolve_template(self, template: str | None) -> tuple[str, str | None]:
@@ -173,6 +186,15 @@ def _parse_wake_wait(raw: str) -> int:
             f"{ENV_WAKE_WAIT}={raw!r}: want whole seconds, 0 (no hold) to 999999999"
         )
     return int(raw)
+
+
+def _parse_internet_access(raw: str) -> bool:
+    raw = raw.strip()
+    if raw not in ("", INTERNET_ACCESS_ALLOW_ALL):
+        raise InvalidArgumentException(
+            f"{ENV_INTERNET_ACCESS}={raw!r}: want {INTERNET_ACCESS_ALLOW_ALL!r} or unset"
+        )
+    return raw == INTERNET_ACCESS_ALLOW_ALL
 
 
 def _parse_templates(raw: str) -> dict[str, str]:

@@ -37,6 +37,7 @@ import time
 
 import pytest
 from e2b import (
+    ALL_TRAFFIC,
     CommandExitException,
     FilesystemEventType,
     NotFoundException,
@@ -249,3 +250,37 @@ async def test_the_async_class_runs_a_command_and_a_file_call() -> None:
         assert await sandbox.files.read("/tmp/a.txt") == "async"
         assert await sandbox.is_running() is True
     assert await sandbox.is_running() is False
+
+
+# E2B-45: the lookups of EG-17 (clients/go/e2e_test.go). The two cluster names
+# resolve on any cluster without the policy, thus an NXDOMAIN is the policy's.
+ALLOWED_HOST = "kubernetes.default.svc.cluster.local"
+OTHER_HOST = "kube-dns.kube-system.svc.cluster.local"
+PUBLIC_HOST = "example.com"
+# Prints resolved, nxdomain or the error for the host in $LOOKUP_HOST. It
+# comes in $LOOKUP_SCRIPT, thus it needs no quoting.
+_LOOKUP = """import os, socket
+try:
+    socket.getaddrinfo(os.environ["LOOKUP_HOST"], 443)
+    print("resolved")
+except socket.gaierror as e:
+    print("nxdomain" if e.errno == socket.EAI_NONAME else "error %s" % e)
+"""
+
+
+def _lookup(sandbox: Sandbox, host: str) -> str:
+    result = sandbox.commands.run(
+        'python3 -c "$LOOKUP_SCRIPT"', envs={"LOOKUP_SCRIPT": _LOOKUP, "LOOKUP_HOST": host}, timeout=60
+    )
+    return result.stdout.strip()
+
+
+def test_e2b45_network_on_create_reaches_dns() -> None:
+    """E2B-45: the policy of create holds inside the sandbox, DNS only, as EG-17."""
+    with Sandbox.create(allow_internet_access=False) as sandbox:
+        assert _lookup(sandbox, PUBLIC_HOST) == "nxdomain"
+        assert _lookup(sandbox, ALLOWED_HOST) == "nxdomain"
+    network = {"deny_out": [ALL_TRAFFIC], "allow_out": [ALLOWED_HOST]}
+    with Sandbox.create(network=network) as sandbox:
+        assert _lookup(sandbox, ALLOWED_HOST) == "resolved"
+        assert _lookup(sandbox, OTHER_HOST) == "nxdomain"
