@@ -32,6 +32,8 @@ from harbor.models.trial.config import AgentConfig, TaskConfig, TrialConfig
 from harbor.models.trial.config import EnvironmentConfig as TrialEnvironmentConfig
 from harbor.trial.trial import Trial
 
+from ate_env_harbor import AteEnvEnvironment
+
 DENY_ALL = EgressPolicy()
 
 
@@ -329,6 +331,21 @@ async def test_public_policy_allow_all_writes_wildcard_rules(fake, make_env, fea
     finally:
         await env.stop(delete=True)
         await other.stop(delete=True)
+
+
+@pytest.mark.parametrize("value", ["", "allow_all", "deny-all", True])
+def test_preflight_refuses_other_public_policy_values(fake, monkeypatch, value):
+    """HB-39: on Harbor 0.26, preflight gets the job kwargs and refuses the value.
+
+    Harbor 0.25 passes no kwargs, and the constructor refuses it then.
+    """
+    monkeypatch.delenv("SUBSTRATE_ENV_API", raising=False)
+    with pytest.raises(ValueError, match="public_policy must be 'allow-all' or unset"):
+        AteEnvEnvironment.preflight({"public_policy": value})
+    AteEnvEnvironment.preflight({"public_policy": "allow-all"})
+    AteEnvEnvironment.preflight({})
+    AteEnvEnvironment.preflight()
+    assert fake.state.server_info_calls == 0
 
 
 @pytest.mark.parametrize("value", ["", "allow_all", "Allow-All", "deny-all", "*", True])

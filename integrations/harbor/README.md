@@ -46,7 +46,7 @@ Each setting is a constructor kwarg and an `--ek key=value` flag (repeatable).
 | `tool_paths` | none | Directories a runtime layer mounts into the environment, `:`-separated, put first on `PATH` for every command; `start` fails when one is missing. See [Tools as a second layer](#tools-as-a-second-layer) |
 | `tool_paths_profile` | `/etc/profile.d/zz-harbor-tools.sh` | The drop-in that gives login shells the tool paths; written at `start` when `tool_paths` is set, a warning when the image user cannot write it; empty disables it |
 | `worker_selector` | none | Labels the worker pool must carry, `key=value` pairs separated by commas (`pool=a,zone=b`), the syntax of `ate-env create --worker-selector`: a key given twice or an empty item is an error. Substrate ANDs them with the template's own selector, thus they narrow the template's pools and never widen them. The pools and their labels: `ate-env placement-domains`, or `Client.list_placement_domains()` |
-| `public_policy` | none | `allow-all` gives a `public` task TLS on port 443 and HTTP on port 80 to every host. Unset, a `public` task gets the server's default policy. Another value is an error. See [Network modes](#network-modes) |
+| `public_policy` | none | `allow-all` gives a `public` task TLS on port 443 and HTTP on port 80 to every host. Unset, a `public` task gets the server's default policy. Another value is an error, in `preflight` on Harbor 0.26 (before a trial is queued) and when the environment is constructed. See [Network modes](#network-modes) |
 
 `preflight()` checks the API (the `api_url` kwarg Harbor 0.26 passes, else
 `SUBSTRATE_ENV_API`; reachable, token accepted) before any trial is queued; without

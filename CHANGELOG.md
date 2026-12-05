@@ -96,7 +96,8 @@ user needs to know across them.
   with `--default-egress-policy-file`, or pass `--ek public_policy=allow-all`,
   which writes TLS on port 443 (passthrough on the SNI) and HTTP on port 80
   to every host (`*`). `allow-all` needs the feature `egress_policy`. Another
-  `public_policy` value is a `ValueError` (see `docs/plans/harbor`, HB-37 to
+  `public_policy` value is a `ValueError`, in `preflight` on Harbor 0.26
+  before a trial is queued (see `docs/plans/harbor`, HB-37 to
   HB-39).
 - `bench run` streams each pod's `trace_collection` archive into the
   extractor instead of buffering it, so harvest memory stays near one copy

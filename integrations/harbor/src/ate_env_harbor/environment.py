@@ -227,8 +227,7 @@ class AteEnvEnvironment(BaseEnvironment):
         self._tool_paths = _parse_tool_paths(tool_paths)
         self._tool_paths_profile = str(tool_paths_profile) if tool_paths_profile else None
         self._worker_selector = parse_worker_selector(worker_selector)
-        if public_policy is not None and public_policy != _ALLOW_ALL:
-            raise ValueError(f"public_policy must be {_ALLOW_ALL!r} or unset, got {public_policy!r}")
+        _check_public_policy(public_policy)
         self._public_policy = public_policy
         self._resolver = ImageResolver(
             registry=registry or os.environ.get(REGISTRY_ENV),
@@ -339,6 +338,8 @@ class AteEnvEnvironment(BaseEnvironment):
                 raise ValueError(
                     f"ate-env preflight: {key} must be a string, got {type(value).__name__}"
                 )
+        # HB-39: a bad public_policy fails the job before a trial is queued.
+        _check_public_policy(options.get("public_policy"))
         api = options.get("api_url") or os.environ.get(API_ENV)
         token = options.get("api_token") or os.environ.get(TOKEN_ENV) or None
         if not api:
@@ -839,6 +840,12 @@ def pack_dir_as_root(source_dir: Path | str) -> bytes:
     with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
         tar.add(source, arcname=".", filter=as_root)
     return buffer.getvalue()
+
+
+def _check_public_policy(value: object) -> None:
+    """HB-39: ``public_policy`` is ``allow-all`` or unset; another value is a ``ValueError``."""
+    if value is not None and value != _ALLOW_ALL:
+        raise ValueError(f"public_policy must be {_ALLOW_ALL!r} or unset, got {value!r}")
 
 
 def _egress_policy_for(policy: NetworkPolicy, public_policy: str | None) -> EgressPolicy | None:
