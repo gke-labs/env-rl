@@ -217,7 +217,8 @@ To limit what an environment can reach, pass `egress_policy` (an
 `EgressPolicy`) to `create`. Each `EgressRule` allows `http`, `https`
 (intercepted, the image must trust the egress gateway CA) or `tls_passthrough`
 to hostnames and ports, and a policy with no rules denies all egress. Without
-it, Substrate denies all egress. `set_egress_policy` replaces the policy
+it, the server writes its default policy when it has one (feature
+`default_egress_policy`), and else Substrate denies all egress. `set_egress_policy` replaces the policy
 without waking the environment, and `get_egress_policy` reads it, with the port
 defaults applied:
 

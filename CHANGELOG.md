@@ -7,6 +7,17 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env-api --default-egress-policy-file` names a file with one egress
+  policy, as the protobuf JSON of an `EgressPolicy`. `CreateEnvironment`
+  without `egress_policy` then writes that policy before the environment's
+  first wake, so callers that never build the create request (the Python
+  fleet, its warm pools, the grading environment of the R2E-Gym adapter) get
+  network with no client change. A request's `egress_policy` replaces the
+  default, also one with no rules. `GetServerInfo` lists the feature
+  `default_egress_policy`. The server reads the file once at start, and a file
+  that is missing or not valid ends the process. `WarmImage` probes and
+  `ForkEnvironment` copies do not get the default. Without the flag nothing
+  changes (docs/plans/egress-policy/default-policy.md).
 - `ate-env-guest` serves `NetworkService.ResolveHosts`: A and AAAA lookups
   sent straight to the nameservers of the environment's `/etc/resolv.conf`,
   without `/etc/hosts` or a cache, so the answer is the one the sandbox's DNS

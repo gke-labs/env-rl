@@ -51,6 +51,30 @@ func TestGetServerInfoFeaturesFollowConfig(t *testing.T) {
 	}
 }
 
+// TestEG25ServerInfoListsDefaultEgressPolicy checks EG-25: GetServerInfo
+// lists the feature default_egress_policy when the server has a default, also
+// one with no rules, and does not list it otherwise.
+func TestEG25ServerInfoListsDefaultEgressPolicy(t *testing.T) {
+	for name, tc := range map[string]struct {
+		policy *ateenvv1alpha.EgressPolicy
+		want   bool
+	}{
+		"no default":              {nil, false},
+		"a default":               {&ateenvv1alpha.EgressPolicy{Rules: []*ateenvv1alpha.EgressRule{{Protocol: &ateenvv1alpha.EgressRule_Https{Https: &ateenvv1alpha.HttpsRule{Hostnames: []string{"pypi.org"}}}}}}, true},
+		"a default with no rules": {&ateenvv1alpha.EgressPolicy{}, true},
+	} {
+		s := New(nil, "", "")
+		s.DefaultEgressPolicy = tc.policy
+		resp, err := s.GetServerInfo(context.Background(), &ateenvv1alpha.GetServerInfoRequest{})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := slices.Contains(resp.GetFeatures(), "default_egress_policy"); got != tc.want {
+			t.Errorf("%s: features = %v, default_egress_policy listed = %v, want %v", name, resp.GetFeatures(), got, tc.want)
+		}
+	}
+}
+
 // TestEG14ServerInfoListsEgressPolicy checks EG-14: GetServerInfo lists the
 // feature egress_policy, with or without the optional listeners and stores.
 func TestEG14ServerInfoListsEgressPolicy(t *testing.T) {

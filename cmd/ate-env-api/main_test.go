@@ -592,3 +592,118 @@ func TestMainVerifiesTheControlPlane(t *testing.T) {
 		}
 	})
 }
+
+// TestEG23DefaultEgressPolicyFile checks EG-23: --default-egress-policy-file
+// is read as the protobuf JSON of an EgressPolicy with the checks of EG-3,
+// each refusal names the flag, and a policy with no rules is accepted. With a
+// refused file, main exits before its first call to the control plane.
+func TestEG23DefaultEgressPolicyFile(t *testing.T) {
+	if os.Getenv("GO_WANT_ATE_ENV_API_MAIN") == "1" {
+		flag.CommandLine = flag.NewFlagSet("ate-env-api", flag.ExitOnError)
+		os.Args = strings.Split(os.Getenv("GO_ATE_ENV_API_ARGS"), "\n")
+		main()
+		return
+	}
+
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+
+	for name, tc := range map[string]struct {
+		path string
+		want string // in the error
+	}{
+		"missing file":          {filepath.Join(dir, "nope.json"), "no such file"},
+		"empty file":            {write("empty.json", ""), "not the protobuf JSON"},
+		"not JSON":              {write("text.json", "allow pypi.org"), "not the protobuf JSON"},
+		"unknown field":         {write("unknown.json", `{"rules": [], "mode": "open"}`), "mode"},
+		"invalid rule":          {write("upper.json", `{"rules": [{"https": {"hostnames": ["PyPI.org"]}}]}`), "rules[0].https.hostnames"},
+		"rule with no protocol": {write("noproto.json", `{"rules": [{}]}`), "rules[0]"},
+		"tie of two rules":      {write("tie.json", `{"rules": [{"https": {"hostnames": ["pypi.org"]}}, {"tls_passthrough": {"hostnames": ["pypi.org"], "ports": {"numbers": [443]}}}]}`), "tie"},
+	} {
+		policy, err := loadDefaultEgressPolicy(tc.path, os.ReadFile)
+		if err == nil || policy != nil {
+			t.Errorf("%s: policy = %v, err = %v; want an error and no policy", name, policy, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "--default-egress-policy-file") || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v, want one that names --default-egress-policy-file and %q", name, err, tc.want)
+		}
+	}
+
+	// No flag: no default, and no read.
+	policy, err := loadDefaultEgressPolicy("", func(string) ([]byte, error) {
+		t.Error("read a file without the flag")
+		return nil, nil
+	})
+	if policy != nil || err != nil {
+		t.Errorf("without the flag: policy = %v, err = %v; want neither", policy, err)
+	}
+
+	// A policy with no rules is a default: it denies all egress.
+	for name, content := range map[string]string{"no rules": `{"rules": []}`, "empty object": `{}`} {
+		policy, err := loadDefaultEgressPolicy(write("deny.json", content), os.ReadFile)
+		if err != nil || policy == nil || len(policy.GetRules()) != 0 {
+			t.Errorf("%s: policy = %v, err = %v; want a policy with no rules", name, policy, err)
+		}
+	}
+
+	policy, err = loadDefaultEgressPolicy(write("pypi.json", `{"rules": [{"tls_passthrough": {"hostnames": ["pypi.org", "files.pythonhosted.org"], "ports": {"numbers": [443]}}}]}`), os.ReadFile)
+	if err != nil {
+		t.Fatalf("a valid policy: %v", err)
+	}
+	rule := policy.GetRules()[0].GetTlsPassthrough()
+	if !slices.Equal(rule.GetHostnames(), []string{"pypi.org", "files.pythonhosted.org"}) || !slices.Equal(rule.GetPorts().GetNumbers(), []int32{443}) {
+		t.Errorf("a valid policy: rule = %v, want the file's hostnames on 443", rule)
+	}
+
+	// main: a refused file ends the process before the control plane is called.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer lis.Close()
+	var accepted atomic.Int32
+	go func() {
+		for {
+			conn, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			_ = conn.Close()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	args := []string{
+		"ate-env-api",
+		"-listen=127.0.0.1:0",
+		"-ateapi=" + lis.Addr().String(),
+		"-default-egress-policy-file=" + write("bad.json", `{"rules": [{"https": {"hostnames": ["PyPI.org"]}}]}`),
+	}
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestEG23DefaultEgressPolicyFile$")
+	cmd.Env = append(os.Environ(),
+		"GO_WANT_ATE_ENV_API_MAIN=1",
+		"GO_ATE_ENV_API_ARGS="+strings.Join(args, "\n"),
+	)
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("main hung: %v\noutput:\n%s", ctx.Err(), out)
+	}
+	if err == nil {
+		t.Fatalf("main exited 0 with a refused default egress policy; output:\n%s", out)
+	}
+	if !strings.Contains(string(out), "--default-egress-policy-file") {
+		t.Fatalf("output does not name --default-egress-policy-file:\n%s", out)
+	}
+	if got := accepted.Load(); got != 0 {
+		t.Fatalf("the control plane listener accepted %d connection(s) before the file was refused, want 0", got)
+	}
+}

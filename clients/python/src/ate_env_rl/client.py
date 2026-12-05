@@ -354,7 +354,9 @@ class Client:
         egress_policy (an ``EgressPolicy``) is written as the
         environment's egress policy before the call returns, while the
         environment is suspended. A policy with no rules denies all egress;
-        None writes no policy, and Substrate then denies all egress too. A
+        None leaves it to the server: its default policy when it has one
+        (feature ``default_egress_policy``), and else no policy, and
+        Substrate then denies all egress too. A
         rule Substrate would refuse is ``InvalidArgumentError`` and creates
         nothing. A server that predates the field refuses it with
         ``InvalidArgumentError``: check ``server_info()`` for the feature

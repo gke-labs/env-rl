@@ -57,6 +57,11 @@ const (
 	FeatureEgressPolicy = "egress_policy"
 	// FeatureForkEnvironment: ForkEnvironment is served.
 	FeatureForkEnvironment = "fork_environment"
+	// FeatureDefaultEgressPolicy: the server runs with a default egress
+	// policy, thus CreateEnvironment without egress_policy writes that
+	// policy. Without the name, such an environment gets no policy, and
+	// Substrate denies all its egress.
+	FeatureDefaultEgressPolicy = "default_egress_policy"
 )
 
 const substrateModule = "go.ate.dev/substrate"
@@ -93,6 +98,9 @@ func (s *Server) features() []string {
 	}
 	if s.Store != nil {
 		f = append(f, FeatureTimeToLive)
+	}
+	if s.DefaultEgressPolicy != nil {
+		f = append(f, FeatureDefaultEgressPolicy)
 	}
 	return f
 }

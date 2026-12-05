@@ -26,6 +26,7 @@ import (
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"k8s.io/apimachinery/pkg/api/validate/content"
 )
 
@@ -69,6 +70,69 @@ func checkEgressPolicy(p *ateenvv1alpha.EgressPolicy) error {
 		return status.Errorf(codes.InvalidArgument, "egress_policy: %v", err)
 	}
 	return nil
+}
+
+// ParseDefaultEgressPolicy reads the server's default egress policy from the
+// protobuf JSON of one EgressPolicy, with the checks a request's policy gets
+// (EG-23). A field the message does not have is an error. A policy with no
+// rules is valid, and denies all egress.
+func ParseDefaultEgressPolicy(data []byte) (*ateenvv1alpha.EgressPolicy, error) {
+	p := &ateenvv1alpha.EgressPolicy{}
+	if err := protojson.Unmarshal(data, p); err != nil {
+		return nil, fmt.Errorf("not the protobuf JSON of an EgressPolicy: %v", err)
+	}
+	if err := egressPolicyProblem(p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// The most rules, and the most hostnames of one rule, that
+// EgressPolicySummary names. A valid policy holds up to 256 rules of 256
+// hostnames each, which is too long for one log line.
+const (
+	egressSummaryRules     = 8
+	egressSummaryHostnames = 8
+)
+
+// EgressPolicySummary describes what a valid policy allows, for a log line:
+// the number of rules and of hostnames, then one part for each of the first
+// rules, with its first hostnames and its ports after the port defaults. It
+// counts what it leaves out, so the line stays short for any valid policy.
+func EgressPolicySummary(p *ateenvv1alpha.EgressPolicy) string {
+	rules := p.GetRules()
+	if len(rules) == 0 {
+		return "no rules (denies all egress)"
+	}
+	hostnameCount := 0
+	var parts []string
+	for i, r := range rules {
+		member, hostnames, ports, err := egressRuleFields(r)
+		if err != nil {
+			continue
+		}
+		hostnameCount += len(hostnames)
+		if i >= egressSummaryRules {
+			continue
+		}
+		keys, err := egressPortKeys(member, ports)
+		if err != nil {
+			continue
+		}
+		names := make([]string, len(keys))
+		for k, key := range keys {
+			names[k] = key.String()
+		}
+		shown := strings.Join(hostnames[:min(len(hostnames), egressSummaryHostnames)], ", ")
+		if more := len(hostnames) - egressSummaryHostnames; more > 0 {
+			shown += fmt.Sprintf(" and %d more", more)
+		}
+		parts = append(parts, fmt.Sprintf("%s to %s on %s", member, shown, strings.Join(names, ", ")))
+	}
+	if more := len(rules) - egressSummaryRules; more > 0 {
+		parts = append(parts, fmt.Sprintf("and %d more rules", more))
+	}
+	return fmt.Sprintf("%d rules, %d hostnames: %s", len(rules), hostnameCount, strings.Join(parts, "; "))
 }
 
 func egressPolicyProblem(p *ateenvv1alpha.EgressPolicy) error {
@@ -240,9 +304,15 @@ func substratePorts(p *ateenvv1alpha.Ports) *ateapipb.Ports {
 // precondition, thus only the actor of this create (EG-4), and returns the
 // write's error code. When the delete fails too, it returns Internal with an
 // error that names both, because the environment then exists with no policy
-// and, for a create with time_to_live, with no deadline (EG-5).
-func (s *Server) writeCreateEgressPolicy(ctx context.Context, atespace string, actor *ateapipb.Actor, p *ateenvv1alpha.EgressPolicy) error {
+// and, for a create with time_to_live, with no deadline (EG-5). With
+// serverDefault, p is the server's default and not the request's policy, and
+// the errors say so: the caller sent no policy (EG-22).
+func (s *Server) writeCreateEgressPolicy(ctx context.Context, atespace string, actor *ateapipb.Actor, p *ateenvv1alpha.EgressPolicy, serverDefault bool) error {
 	id, uid := actor.GetMetadata().GetName(), actor.GetMetadata().GetUid()
+	what := "the egress policy"
+	if serverDefault {
+		what = "the server's default egress policy"
+	}
 	_, err := s.client.CreateEgressPolicy(ctx, atespace, id, substrateEgressRules(p))
 	if err == nil {
 		return nil
@@ -256,8 +326,8 @@ func (s *Server) writeCreateEgressPolicy(ctx context.Context, atespace string, a
 	if uid == "" {
 		// Without the uid, a delete would have no precondition, and could
 		// remove a later environment with the same id.
-		log.Printf("apiservice: CreateEnvironment %s/%s: the egress policy was not written (%v); the environment stays with no policy", atespace, id, err)
-		return status.Errorf(codes.Internal, "the egress policy of environment %q was not written (%v); the control plane returned the actor with no uid, thus the environment exists with no policy: delete it", id, err)
+		log.Printf("apiservice: CreateEnvironment %s/%s: %s was not written (%v); the environment stays with no policy", atespace, id, what, err)
+		return status.Errorf(codes.Internal, "%s of environment %q was not written (%v); the control plane returned the actor with no uid, thus the environment exists with no policy: delete it", what, id, err)
 	}
 	// The context of the caller can be the reason the write failed.
 	rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeWriteTimeout)
@@ -266,10 +336,10 @@ func (s *Server) writeCreateEgressPolicy(ctx context.Context, atespace string, a
 	// An actor that is gone, or that is another one by now (Aborted), is not
 	// the environment of this create: nothing is left to roll back.
 	if delErr != nil && !errors.Is(delErr, ate.ErrNotFound) && status.Code(delErr) != codes.Aborted {
-		log.Printf("apiservice: CreateEnvironment %s/%s: the egress policy was not written (%v) and the delete of the actor failed (%v); the environment stays with no policy", atespace, id, err, delErr)
-		return status.Errorf(codes.Internal, "the egress policy of environment %q was not written (%v), and its delete failed (%v); the environment exists with no policy: delete it", id, err, delErr)
+		log.Printf("apiservice: CreateEnvironment %s/%s: %s was not written (%v) and the delete of the actor failed (%v); the environment stays with no policy", atespace, id, what, err, delErr)
+		return status.Errorf(codes.Internal, "%s of environment %q was not written (%v), and its delete failed (%v); the environment exists with no policy: delete it", what, id, err, delErr)
 	}
-	return status.Errorf(code, "the egress policy of environment %q was not written, and the environment was deleted: %v", id, err)
+	return status.Errorf(code, "%s of environment %q was not written, and the environment was deleted: %v", what, id, err)
 }
 
 // egressPolicyWriteTries bounds how often SetEnvironmentEgressPolicy reads

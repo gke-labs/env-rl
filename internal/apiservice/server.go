@@ -101,6 +101,12 @@ type Server struct {
 	WakeStateReadCap time.Duration
 	// Info is the build and configuration GetServerInfo reports.
 	Info ServerInfo
+	// DefaultEgressPolicy, when set, is the egress policy CreateEnvironment
+	// writes for a request without egress_policy (EG-20). Nil, the default,
+	// writes none, and Substrate then denies all egress of such an
+	// environment. The -default-egress-policy-file flag sets it, from
+	// ParseDefaultEgressPolicy. Set it before the server serves.
+	DefaultEgressPolicy *ateenvv1alpha.EgressPolicy
 	// ListEnvironmentsAtespaces, when set, are the only atespaces
 	// ListEnvironments reads; a request for another is PermissionDenied,
 	// before any other check and any read of the control plane. Empty means
@@ -305,8 +311,15 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 	}
 	// The policy goes first: a failed deadline write below deletes the
 	// actor, and Substrate deletes its policy with it.
-	if p := req.GetEgressPolicy(); p != nil {
-		if err := s.writeCreateEgressPolicy(ctx, atespace, actor, p); err != nil {
+	// A request's policy replaces the server's default and is never merged
+	// with it, also when it has no rules (EG-21).
+	p := req.GetEgressPolicy()
+	serverDefault := p == nil
+	if serverDefault {
+		p = s.DefaultEgressPolicy
+	}
+	if p != nil {
+		if err := s.writeCreateEgressPolicy(ctx, atespace, actor, p, serverDefault); err != nil {
 			return nil, err
 		}
 	}

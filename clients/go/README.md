@@ -165,7 +165,8 @@ if err != nil {
 
 Set `EgressPolicy` in the request of `Create`: each rule allows `Http`, `Https` (intercepted, the
 image must trust the egress gateway CA) or `TlsPassthrough` to hostnames and ports, and a policy
-with no rules denies all egress. Without it, Substrate denies all egress. `SetEgressPolicy`, on
+with no rules denies all egress. Without it, the server writes its default policy when it has one
+(feature `default_egress_policy`), and else Substrate denies all egress. `SetEgressPolicy`, on
 `Client` and on `Env`, replaces the policy without waking the environment, and `GetEgressPolicy`
 (`Env.EgressPolicy`) reads it, with the port defaults applied. Check the feature `egress_policy` in
 `ServerInfo` first: an older server refuses the field and the calls.

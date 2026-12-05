@@ -159,6 +159,7 @@ func main() {
 		atenetConn        = flag.String("atenet-connect", ate.DefaultRouterConnectAddr, "address of the atenet router's CONNECT listener: the TLS one (8444) with -atenet-client-cert, else the plaintext one, which only the test fakes serve; HTTP requests carrying X-Env-Id and X-Env-Port, or to /v1alpha/envs/{id}/ports/{port}/..., are forwarded through it to that port in the environment. Without -auth-token-file the forwarding does not authenticate callers, and it reaches any port of any actor in the atespaces -port-proxy-atespaces names. Empty disables it")
 		ppAtespaces       = flag.String("port-proxy-atespaces", ate.DefaultAtespace, "comma-separated atespaces whose environments the port proxy forwards to, or * for any")
 		listAtespaces     = flag.String("list-environments-atespaces", listEnvironmentsAtespacesDefault, "comma-separated atespaces whose environments ListEnvironments returns, or * for any; a request for another atespace gets PermissionDenied")
+		defaultEgress     = flag.String("default-egress-policy-file", "", "file with the egress policy, as the protobuf JSON of an EgressPolicy, that CreateEnvironment writes for a request without egress_policy, before the environment's first wake; read once at start, and a file that is missing or not valid ends the process. Empty (the default) writes none, and Substrate denies all egress of such an environment. A request's egress_policy replaces this policy, also one with no rules. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md")
 		ppOrigins         = flag.String("port-proxy-trusted-origins", "", "comma-separated browser origins (scheme://host[:port]) whose pages may use the port proxy's path form and hostname form, next to the request's own origin")
 		ppHostSuffix      = flag.String("port-proxy-host-suffix", "", "domain name of two labels or more that turns on the port proxy's hostname form: a request whose Host is <port>-<id>.<domain>, or <port>-<id>.<atespace>.<domain>, goes to that environment port with the caller checks of the path form. The domain and every name below it serve environment ports only, never the API. Wildcard DNS and TLS for it are provided in front of ate-env-api. Empty (the default) turns the form off")
 		ppHeaderTimeout   = flag.Duration("port-proxy-response-header-timeout", 0, "how long the port proxy waits for a daemon's response headers; 0 means no limit, and the caller's deadline applies")
@@ -206,6 +207,13 @@ func main() {
 	// not wait for Substrate to fail.
 	if err := checkEnvironmentStoreFlags(*environmentStore, *storeQPS, *storeBurst); err != nil {
 		log.Fatal(err)
+	}
+	defaultEgressPolicy, err := loadDefaultEgressPolicy(*defaultEgress, os.ReadFile)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if defaultEgressPolicy != nil {
+		log.Printf("default egress policy from %s, for each environment created without egress_policy: %s", *defaultEgress, apiservice.EgressPolicySummary(defaultEgressPolicy))
 	}
 
 	serviceHosts := serviceHostNames(*serviceName, os.ReadFile, os.Getenv)
@@ -323,6 +331,7 @@ func main() {
 	apisvc.WakeStateReadCap = *wakeStateReadCap
 	apisvc.WarmMaxProbesPerNode = *warmMaxProbes
 	apisvc.ListEnvironmentsAtespaces = listScope
+	apisvc.DefaultEgressPolicy = defaultEgressPolicy
 	apisvc.Info = apiservice.ServerInfo{
 		Version:   buildVersion(),
 		PortProxy: *atenetConn != "",
@@ -495,6 +504,23 @@ const (
 	defaultEnvironmentStoreQPS   = 50
 	defaultEnvironmentStoreBurst = 100
 )
+
+// loadDefaultEgressPolicy reads the policy of --default-egress-policy-file
+// (EG-23). An empty path means no default, and returns nil.
+func loadDefaultEgressPolicy(path string, readFile func(string) ([]byte, error)) (*ateenvv1alpha.EgressPolicy, error) {
+	if path == "" {
+		return nil, nil
+	}
+	data, err := readFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("--default-egress-policy-file: %w", err)
+	}
+	policy, err := apiservice.ParseDefaultEgressPolicy(data)
+	if err != nil {
+		return nil, fmt.Errorf("--default-egress-policy-file %s: %w", path, err)
+	}
+	return policy, nil
+}
 
 // environmentStoreConfigMaps is the value of --environment-store that turns
 // the store on.

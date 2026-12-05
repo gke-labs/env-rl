@@ -1,9 +1,10 @@
 # Plan: a default egress policy
 
 Status: proposal against `main` at `084530db` and Substrate `v1.0.0`. It extends the
-[per-environment plan](./README.md), whose API is on `main` (#68, #71). No code of this plan exists
-yet. The criteria are rows `EG-20` to `EG-29` of [acceptance-criteria.md](./acceptance-criteria.md).
-Decisions `EG-F` to `EG-J` are proposals until the review. Issue: #48.
+[per-environment plan](./README.md), whose API is on `main` (#68, #71). Pull request 1 below is
+implemented (#102). The criteria are rows `EG-20` to `EG-29` of
+[acceptance-criteria.md](./acceptance-criteria.md). Decisions `EG-F` to `EG-J` are proposals until
+the review. Issue: #48.
 
 ## Goal
 
