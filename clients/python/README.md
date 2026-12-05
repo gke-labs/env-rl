@@ -241,6 +241,11 @@ on the task's create. A task with a policy is always cold-created, since the
 warm pools hold sandboxes created without one, and a recycle deletes its
 sandbox. A task without a policy creates as before.
 
+A fleet's `SandboxHandle` has `set_egress_policy` and `get_egress_policy`, with
+`_async` forms, which call these on the handle's environment. They raise
+`NotImplementedError` on the mock backend. A set returns once the server stored
+the policy, and a running sandbox applies it within seconds.
+
 `check_egress` resolves hostnames from inside the environment and returns one
 `EgressHostCheck` per hostname. `result == "nxdomain"` means that the policy
 blocks the name, or that the name does not exist. It checks DNS only, and it

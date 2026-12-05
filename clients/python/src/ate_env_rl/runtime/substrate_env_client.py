@@ -41,7 +41,7 @@ from ..errors import (
     SandboxUnavailableError,
 )
 from ..loop_runner import LoopRunner
-from ..types import ExecResult, ShellResult
+from ..types import EgressPolicy, ExecResult, ShellResult
 from .base import RuntimeGuestHook
 
 logger = logging.getLogger("ate_env_rl.runtime.substrate_env_client")
@@ -388,3 +388,19 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
 
     def read_file_bytes(self, path: str) -> bytes:
         return self._sync(self.read_file_bytes_async(path))
+
+    async def set_egress_policy_async(self, policy: EgressPolicy) -> EgressPolicy:
+        """Store the environment's egress policy with ``Env.set_egress_policy``."""
+        self._check_open()
+        return await self.env.set_egress_policy(policy)
+
+    def set_egress_policy(self, policy: EgressPolicy) -> EgressPolicy:
+        return self._sync(self.set_egress_policy_async(policy))
+
+    async def get_egress_policy_async(self) -> EgressPolicy:
+        """Return the environment's egress policy with ``Env.egress_policy``."""
+        self._check_open()
+        return await self.env.egress_policy()
+
+    def get_egress_policy(self) -> EgressPolicy:
+        return self._sync(self.get_egress_policy_async())

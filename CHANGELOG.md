@@ -24,6 +24,12 @@ user needs to know across them.
   `ReadFile` records `read_file` when the reader ends, `WriteFile` and
   `WriteFileAt` record `write_file`. `metric_families.json` lists the gauges,
   and both clients' parity tests check them (#109).
+- Python SDK: `SandboxHandle.set_egress_policy(policy)` and
+  `get_egress_policy()`, with `_async` forms, store and read the egress policy
+  of the handle's environment through its runtime (`Env.set_egress_policy`,
+  `Env.egress_policy`). Both return the stored policy with the port defaults
+  and raise the client's errors. The mock runtime raises
+  `NotImplementedError` (docs/plans/fleet-sdk/egress-policy.md, FL-30).
 - `ate-env-api --default-egress-policy-file` names a file with one egress
   policy, as the protobuf JSON of an `EgressPolicy`. `CreateEnvironment`
   without `egress_policy` then writes that policy before the environment's

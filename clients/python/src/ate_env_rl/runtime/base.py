@@ -17,7 +17,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 
-from ..types import ExecResult
+from ..types import EgressPolicy, ExecResult
 
 
 def command_to_argv(command: str | list[str]) -> list[str]:
@@ -90,6 +90,24 @@ class RuntimeGuestHook(ABC):
         if not init_script:
             return ExecResult(exit_code=0, stdout="", stderr="", duration_s=0.0)
         return self.exec(["bash", "-c", init_script], cwd=cwd, timeout_s=timeout_s)
+
+    def set_egress_policy(self, policy: EgressPolicy) -> EgressPolicy:
+        """Store the environment's egress policy and return it as stored."""
+        raise NotImplementedError(f"{type(self).__name__} has no egress policy support")
+
+    def get_egress_policy(self) -> EgressPolicy:
+        """Return the environment's stored egress policy."""
+        raise NotImplementedError(f"{type(self).__name__} has no egress policy support")
+
+    async def set_egress_policy_async(self, policy: EgressPolicy) -> EgressPolicy:
+        """Asynchronously store the environment's egress policy."""
+        import asyncio
+        return await asyncio.to_thread(self.set_egress_policy, policy)
+
+    async def get_egress_policy_async(self) -> EgressPolicy:
+        """Asynchronously return the environment's stored egress policy."""
+        import asyncio
+        return await asyncio.to_thread(self.get_egress_policy)
 
     def close(self) -> None:
         """Release client-side resources (connections, channels). Idempotent."""
