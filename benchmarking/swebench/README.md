@@ -861,7 +861,7 @@ forward to `--client python`).
 | `--atenet-ca-file PATH` | `ATENET_CA_FILE` | unset | CA PEM bundle verifying `atenet-router` TLS in `--client go-direct`. |
 | `--atenet-server-name NAME` | `ATENET_SERVER_NAME` | unset | TLS SNI server name override for `atenet-router` in `--client go-direct`. |
 | `--ateapi-token-file PATH` | `ATEAPI_TOKEN_FILE` | unset | Bearer token file for `ateapi` in `--client go-direct`. |
-| `--ateapi-ca-file PATH` | `ATEAPI_CA_FILE` | unset | CA PEM bundle verifying `ateapi` TLS in `--client go-direct`. |
+| `--ateapi-ca-file PATH` | `ATEAPI_CA_FILE` | unset | PEM trust bundle (the servicedns bundle) verifying `ateapi` TLS in `--client go-direct`. The loader checks the certificate for `api.ate-system.svc` (`swebench-loader run -ateapi-server-name`), whatever `--control-addr` dials, and reads the file again when it changes. |
 | `--collect-telemetry` / `--no-collect-telemetry` | `COLLECT_TELEMETRY` | `1` if `--gcs-bucket` set, else `0` | Enable node-cache before/after scraping, `atelet` restore harvesting, periodic `bench measure -k8s` snapshots (`measurements_snapshots/`), `bench report -dest`, and bundle validation. |
 | `--measure-interval SEC` | `MEASURE_INTERVAL_SEC` | `60` when `COLLECT_TELEMETRY=1`, else `0` | Periodic in-flight `bench measure -k8s` snapshot interval in seconds (`0` disables periodic snapshots). |
 | `--ate-endpoint ADDR` | `ATE_ENDPOINT` | unset | Optional Substrate `ateapi` gRPC endpoint for `bench reap` (`events/reap.jsonl`) and `bench measure`. |

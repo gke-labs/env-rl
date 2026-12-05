@@ -16,8 +16,8 @@ package ate
 
 import (
 	"crypto/tls"
-	"errors"
 	"flag"
+	"fmt"
 
 	"github.com/agent-substrate/env/internal/routertls"
 )
@@ -30,17 +30,17 @@ const DefaultControlServerName = "api.ate-system.svc"
 
 // ControlTLSConfig returns the TLS configuration for Options.TLSConfig that
 // verifies the control plane's certificate against caFile for serverName,
-// or nil without caFile (the connection then follows the -skip-verify flag
-// of fs). -skip-verify=true set explicitly next to caFile is an error: the
-// two contradict each other.
-func ControlTLSConfig(fs *flag.FlagSet, caFile, serverName string) (*tls.Config, error) {
+// or nil without caFile (the connection then follows the skipFlag flag of
+// fs, -skip-verify in ate-env-api). skipFlag set explicitly to true next to
+// caFile is an error: the two contradict each other.
+func ControlTLSConfig(fs *flag.FlagSet, skipFlag, caFile, serverName string) (*tls.Config, error) {
 	if caFile == "" {
 		return nil, nil
 	}
 	skip := false
-	fs.Visit(func(f *flag.Flag) { skip = skip || (f.Name == "skip-verify" && f.Value.String() == "true") })
+	fs.Visit(func(f *flag.Flag) { skip = skip || (f.Name == skipFlag && f.Value.String() == "true") })
 	if skip {
-		return nil, errors.New("-skip-verify=true contradicts -ateapi-ca-file; drop one")
+		return nil, fmt.Errorf("-%s=true contradicts -ateapi-ca-file; drop one", skipFlag)
 	}
 	return routertls.ServerTrustConfig(caFile, serverName, "the control plane")
 }

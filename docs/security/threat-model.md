@@ -346,7 +346,9 @@ sets it.
 4. `ate-env-api` and `ate-env-reporter` verify the TLS certificate of the control plane only with
    `-ateapi-ca-file`. `ate-env manifest` sets it with router TLS on, and `ate-env manifest reporter`
    always sets it. Without it, `-skip-verify` (default `true`) decides, and both log a warning when
-   they skip the check.
+   they skip the check. `swebench-loader run -access direct` verifies it the same way with
+   `-ateapi-ca-file` and `-ateapi-server-name`. Without the bundle, `-ateapi-skip-verify` (default
+   `true`) decides, and the loader logs no warning.
 5. Environment creation has no quota and no rate limit. The MCP server cache and the guest
    connection pool grow with each environment.
 6. ate-env does not check the access control, the encryption or the retention of the snapshots
