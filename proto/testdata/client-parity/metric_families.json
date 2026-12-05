@@ -1,20 +1,135 @@
 [
   {
     "name": "ate_env_client_exec_seconds",
+    "type": "histogram",
     "help": "Time to run a command in an environment",
     "labels": ["status"],
     "buckets": [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600]
   },
   {
     "name": "ate_env_client_suspend_seconds",
+    "type": "histogram",
     "help": "Time to suspend an environment",
     "labels": ["status"],
     "buckets": [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600]
   },
   {
     "name": "ate_env_client_ready_to_first_command_seconds",
+    "type": "histogram",
     "help": "Time from environment acquire ready until the first command begins",
     "labels": ["status", "source"],
     "buckets": [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600]
+  },
+  {
+    "name": "ate_env_client_ttfi_seconds",
+    "type": "histogram",
+    "help": "Time from the ask for a sandbox (before any slot wait) until the first command is issued",
+    "labels": ["status", "source"],
+    "buckets": [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600]
+  },
+  {
+    "name": "ate_env_client_grade_seconds",
+    "type": "histogram",
+    "help": "Time to execute a grading command in an environment",
+    "labels": ["status", "source"],
+    "buckets": [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600]
+  },
+  {
+    "name": "ate_env_client_read_file_seconds",
+    "type": "histogram",
+    "help": "Time to read a file from an environment",
+    "labels": ["status", "source"],
+    "buckets": [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600]
+  },
+  {
+    "name": "ate_env_client_write_file_seconds",
+    "type": "histogram",
+    "help": "Time to write a file into an environment",
+    "labels": ["status", "source"],
+    "buckets": [0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600]
+  },
+  {
+    "name": "ate_env_client_exec_max_seconds",
+    "type": "gauge",
+    "help": "Time to run a command in an environment (largest observation)",
+    "labels": ["status"]
+  },
+  {
+    "name": "ate_env_client_exec_min_seconds",
+    "type": "gauge",
+    "help": "Time to run a command in an environment (smallest observation)",
+    "labels": ["status"]
+  },
+  {
+    "name": "ate_env_client_suspend_max_seconds",
+    "type": "gauge",
+    "help": "Time to suspend an environment (largest observation)",
+    "labels": ["status"]
+  },
+  {
+    "name": "ate_env_client_suspend_min_seconds",
+    "type": "gauge",
+    "help": "Time to suspend an environment (smallest observation)",
+    "labels": ["status"]
+  },
+  {
+    "name": "ate_env_client_ready_to_first_command_max_seconds",
+    "type": "gauge",
+    "help": "Time from environment acquire ready until the first command begins (largest observation)",
+    "labels": ["status", "source"]
+  },
+  {
+    "name": "ate_env_client_ready_to_first_command_min_seconds",
+    "type": "gauge",
+    "help": "Time from environment acquire ready until the first command begins (smallest observation)",
+    "labels": ["status", "source"]
+  },
+  {
+    "name": "ate_env_client_ttfi_max_seconds",
+    "type": "gauge",
+    "help": "Time from the ask for a sandbox (before any slot wait) until the first command is issued (largest observation)",
+    "labels": ["status", "source"]
+  },
+  {
+    "name": "ate_env_client_ttfi_min_seconds",
+    "type": "gauge",
+    "help": "Time from the ask for a sandbox (before any slot wait) until the first command is issued (smallest observation)",
+    "labels": ["status", "source"]
+  },
+  {
+    "name": "ate_env_client_grade_max_seconds",
+    "type": "gauge",
+    "help": "Time to execute a grading command in an environment (largest observation)",
+    "labels": ["status", "source"]
+  },
+  {
+    "name": "ate_env_client_grade_min_seconds",
+    "type": "gauge",
+    "help": "Time to execute a grading command in an environment (smallest observation)",
+    "labels": ["status", "source"]
+  },
+  {
+    "name": "ate_env_client_read_file_max_seconds",
+    "type": "gauge",
+    "help": "Time to read a file from an environment (largest observation)",
+    "labels": ["status", "source"]
+  },
+  {
+    "name": "ate_env_client_read_file_min_seconds",
+    "type": "gauge",
+    "help": "Time to read a file from an environment (smallest observation)",
+    "labels": ["status", "source"]
+  },
+  {
+    "name": "ate_env_client_write_file_max_seconds",
+    "type": "gauge",
+    "help": "Time to write a file into an environment (largest observation)",
+    "labels": ["status", "source"]
+  },
+  {
+    "name": "ate_env_client_write_file_min_seconds",
+    "type": "gauge",
+    "help": "Time to write a file into an environment (smallest observation)",
+    "labels": ["status", "source"]
   }
 ]

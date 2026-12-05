@@ -289,9 +289,12 @@ func TestErrorMappingParity(t *testing.T) {
 	}
 }
 
+// AC-G7, AC-G10: the client registers every family of metric_families.json
+// with its help, labels in order and, for a histogram, buckets.
 func TestMetricFamiliesParity(t *testing.T) {
 	var vectors []struct {
 		Name    string
+		Type    string
 		Help    string
 		Labels  []string
 		Buckets []float64
@@ -306,13 +309,29 @@ func TestMetricFamiliesParity(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = c.Close() })
 
+	// The max and min gauges have no series before an observation, so
+	// compare their descriptors, which keep the label order.
+	var histograms []int
+	for i, v := range vectors {
+		switch v.Type {
+		case "histogram":
+			histograms = append(histograms, i)
+		case "gauge":
+			if want := prometheus.NewDesc(v.Name, v.Help, v.Labels, nil).String(); !slices.Contains(capture.descs, want) {
+				t.Errorf("gauge %s not registered as %s; registered: %v", v.Name, want, capture.descs)
+			}
+		default:
+			t.Errorf("metric family %q has type %q, want histogram or gauge", v.Name, v.Type)
+		}
+	}
+
 	// Gather sorts label pairs by name, which hides their order. For each
 	// vector, add a series whose label values are the vector's label names
 	// in the vector's order: in the family whose labels are in that order,
 	// each pair then has value == name.
-	for _, v := range vectors {
+	for _, i := range histograms {
 		for _, h := range capture.vecs {
-			_, _ = h.GetMetricWithLabelValues(v.Labels...) // a wrong label count is an error; skip it
+			_, _ = h.GetMetricWithLabelValues(vectors[i].Labels...) // a wrong label count is an error; skip it
 		}
 	}
 	families, err := reg.Gather()
@@ -323,7 +342,8 @@ func TestMetricFamiliesParity(t *testing.T) {
 	for _, f := range families {
 		byName[f.GetName()] = f
 	}
-	for _, v := range vectors {
+	for _, i := range histograms {
+		v := vectors[i]
 		f, ok := byName[v.Name]
 		if !ok {
 			t.Errorf("metric family %q not registered", v.Name)
@@ -354,15 +374,25 @@ func TestMetricFamiliesParity(t *testing.T) {
 	}
 }
 
-// capturingRegisterer records the HistogramVecs registered through it.
+// capturingRegisterer records the HistogramVecs registered through it and
+// the descriptors of every collector.
 type capturingRegisterer struct {
 	prometheus.Registerer
-	vecs []*prometheus.HistogramVec
+	vecs  []*prometheus.HistogramVec
+	descs []string
 }
 
 func (r *capturingRegisterer) Register(c prometheus.Collector) error {
 	if h, ok := c.(*prometheus.HistogramVec); ok {
 		r.vecs = append(r.vecs, h)
+	}
+	ch := make(chan *prometheus.Desc)
+	go func() {
+		c.Describe(ch)
+		close(ch)
+	}()
+	for d := range ch {
+		r.descs = append(r.descs, d.String())
 	}
 	return r.Registerer.Register(c)
 }
