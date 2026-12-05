@@ -595,6 +595,8 @@ func measureCmd(args []string, stderr io.Writer) error {
 	sampleInterval := fs.Duration("interval", 0, "Sample every interval into -snapshots-dir instead of a single pass; run the built binary in the background during the job window and stop it with SIGINT/SIGTERM (go run does not forward signals) or -duration. On stop it writes system_description.json and a rolled-up measurements.json under -dest.")
 	sampleDuration := fs.Duration("duration", 0, "With -interval: stop sampling after this long (0 = until signalled).")
 	snapshotsDir := fs.String("snapshots-dir", "", "With -interval: directory for per-sample measurements (defaults to <dest>/"+measure.SnapshotsDirName+").")
+	windowStart := fs.String("window-start", "", "RFC3339 start of the window the range queries of queries.yaml read (defaults to start_ts of <dest>/run_window.json; without a window they run as instant queries).")
+	windowEnd := fs.String("window-end", "", "RFC3339 end of the window the range queries read (defaults to end_ts of <dest>/run_window.json).")
 	var queries querySliceFlag
 	var pluginProms, pluginLogs, pluginMetrics, pluginCmds stringSliceFlag
 	fs.Var(&queries, "query", "Prometheus query in name=expr format (repeatable, required).")
@@ -693,6 +695,21 @@ func measureCmd(args []string, stderr io.Writer) error {
 			queries = measure.MustDefaultPromQueries()
 		}
 	}
+	if *sampleInterval > 0 {
+		// Each sample is a point in time; range data in a sample would
+		// break the roll-up, which reads one value per sample.
+		if *windowStart != "" || *windowEnd != "" {
+			return errors.New("-window-start and -window-end do not apply with -interval")
+		}
+	} else {
+		start, end, err := measureWindow(*destDir, *windowStart, *windowEnd)
+		if err != nil {
+			return err
+		}
+		if !start.IsZero() {
+			queries = measure.WithWindow(queries, start, end)
+		}
+	}
 	req := measure.CollectRequest{
 		RunID:             *runID,
 		DestDir:           *destDir,
@@ -762,6 +779,44 @@ func measureCmd(args []string, stderr io.Writer) error {
 		}
 	}
 	return measure.WriteMeasurements(*outPath, res.Measurements)
+}
+
+// measureWindow is the window bench measure's range queries read: the
+// -window-start and -window-end flags, each defaulting to the run's
+// <dest>/run_window.json. Zero times mean no window.
+func measureWindow(destDir, startFlag, endFlag string) (time.Time, time.Time, error) {
+	var start, end time.Time
+	if destDir != "" {
+		rw, err := swebench.ReadRunWindow(filepath.Join(destDir, "run_window.json"))
+		switch {
+		case err == nil:
+			// ReadRunWindow validated both as RFC3339.
+			start, _ = time.Parse(time.RFC3339Nano, rw.StartTS)
+			end, _ = time.Parse(time.RFC3339Nano, rw.EndTS)
+		case !errors.Is(err, os.ErrNotExist):
+			return time.Time{}, time.Time{}, err
+		}
+	}
+	for _, f := range []struct {
+		name, val string
+		t         *time.Time
+	}{{"-window-start", startFlag, &start}, {"-window-end", endFlag, &end}} {
+		if f.val == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339Nano, f.val)
+		if err != nil {
+			return time.Time{}, time.Time{}, fmt.Errorf("%s: %w", f.name, err)
+		}
+		*f.t = t
+	}
+	if start.IsZero() != end.IsZero() {
+		return time.Time{}, time.Time{}, errors.New("-window-start and -window-end: set both, or give -dest a run_window.json")
+	}
+	if end.Before(start) {
+		return time.Time{}, time.Time{}, fmt.Errorf("window end %s is before start %s", end.Format(time.RFC3339), start.Format(time.RFC3339))
+	}
+	return start, end, nil
 }
 
 // dialReaper opens the server-queried reaper reapCmd uses; tests replace it.
@@ -1801,18 +1856,6 @@ func promSeriesKey(name string, labels map[string]string) string {
 	return b.String()
 }
 
-// isCumulativePromSeries reports whether name is a monotonic counter family
-// (histogram _bucket/_count/_sum or a _total counter) whose window value is a
-// delta rather than a level.
-func isCumulativePromSeries(name string) bool {
-	for _, suffix := range []string{"_bucket", "_count", "_sum", "_total"} {
-		if strings.HasSuffix(name, suffix) {
-			return true
-		}
-	}
-	return false
-}
-
 func sameSnapshotDir(snapshotsDir, destDir string) bool {
 	want := filepath.Join(destDir, measure.SnapshotsDirName)
 	absDir, errDir := filepath.Abs(snapshotsDir)
@@ -1875,11 +1918,8 @@ func buildPromSeriesFromSnapshotsOrSummary(destDir string, meas *schema.Measurem
 				// with -1 (valid JSON, below any duration), so a process
 				// starting in the window keeps both extremes.
 				if idx > 0 {
-					switch {
-					case isCumulativePromSeries(s.Name), strings.HasSuffix(s.Name, "_max_seconds"):
-						cp.Values = []float64{0}
-					case strings.HasSuffix(s.Name, "_min_seconds"):
-						cp.Values = []float64{-1}
+					if v, ok := measure.WindowStartValue(s.Name); ok {
+						cp.Values = []float64{v}
 					}
 				}
 				return &cp

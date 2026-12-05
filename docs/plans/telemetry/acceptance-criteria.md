@@ -40,6 +40,7 @@ Conventions:
 | AC-19 | Several fleets in one process share the warm-replica gauge                          | 2                                  | pass: `test_warm_gauge_adds_up_across_observers_and_resets_only_own_share`                                                                            |
 | AC-20 | CI verifies the Dafny models with the documented counts                             | follow-up                          | pass: `Dafny models` job, `hack/verify/dafny.py`                                                                                                      |
 | AC-21 | `ate_env_client_grade_seconds` records only `exec(..., phase="grade")`              | #90                                | met by #90: 21.1 to 21.4, `*grade*` tests in four files (see below)                                                                                   |
+| AC-22 | One post-run `bench measure` reads the histograms over the run window               | #108                               | met by #108: `TestMeasureWindow*`, `TestPrometheusScraperRange*`, `TestDefaultPromQueriesRange*`, `TestWithWindow*`                                   |
 
 ## AC-1: Base install carries no telemetry dependency
 
@@ -519,3 +520,24 @@ Conventions:
   met by #100: `test_swebench_gold_grades_the_test_run_not_the_log_parser`,
   `test_rendered_swebench_gold_plan_carries_the_grade_phase`,
   `test_reward_step_falls_back_to_grade_when_no_step_names_a_phase`.
+
+## AC-22: One post-run `bench measure` reads the histograms over the run window
+
+- 22.1: `queries.yaml` marks every `ate_env_client_*` query and the `ate_env_api_*` histogram
+  queries (`request_duration`, `create_to_ready` and `wake_wait`) `range: true`.
+- 22.2: `bench measure` reads those queries with `query_range` over `-window-start` to `-window-end`
+  (RFC3339). Each defaults to `start_ts` or `end_ts` of `<dest>/run_window.json`, and a flag
+  overrides it. The step is 15 s, or a thousandth of the window when that is longer. Without a
+  window they run as instant queries. One end alone, an end before the start, or a window with
+  `-interval` fails.
+- 22.3: a range series whose first point comes after the window start is led by `0` (a cumulative
+  series or a `_max_seconds` gauge) or `-1` (a `_min_seconds` gauge), as the snapshot roll-up does.
+- 22.4: `bench report` on the `measurements.json` of that one `bench measure` takes the client
+  latency stats from the histograms (`source: prom`), with the counts of the window, instead of the
+  trace.
+- Command:
+  `go test ./internal/benchmarking/measure/ ./cmd/benchmarking/bench/ -run 'Range|WithWindow|MeasureWindow'`.
+- Status: met by #108: `TestDefaultPromQueriesRangeTheClientAndAPIHistograms`,
+  `TestWithWindowSetsRangeQueriesOnly`, `TestPrometheusScraperRangeQueryLeadsSeriesBornInTheWindow`,
+  `TestMeasureWindowDefaultsFromRunWindowAndFeedsTheReport`,
+  `TestMeasureWindowFlagsOverrideRunWindow`, `TestMeasureWindowRejectsAnIncompleteWindow`.

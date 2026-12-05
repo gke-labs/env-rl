@@ -47,7 +47,9 @@ var defaultQueriesYAML []byte
 // or a missing node sample prevents computing a valid delta (Guardrail 3).
 var ErrMetricMissing = errors.New("measure: required metric missing")
 
-// PromQuery specifies a named Prometheus instant or range query.
+// PromQuery specifies a named Prometheus instant or range query. A range
+// query reads [Start, End] every Step. Without Start or End (the snapshot
+// sampler, or bench measure with no run window) it runs as an instant query.
 type PromQuery struct {
 	Name     string        `json:"name" yaml:"name"`
 	Expr     string        `json:"expr" yaml:"expr"`
@@ -124,14 +126,15 @@ func (s *PrometheusScraper) Query(ctx context.Context, q PromQuery) ([]schema.Pr
 	endpoint := "/api/v1/query"
 	params := url.Values{}
 	params.Set("query", q.Expr)
-	if q.Range {
+	ranged := q.Range && !q.Start.IsZero() && !q.End.IsZero()
+	step := q.Step
+	if step <= 0 {
+		step = 15 * time.Second
+	}
+	if ranged {
 		endpoint = "/api/v1/query_range"
 		params.Set("start", strconv.FormatFloat(float64(q.Start.UnixNano())/1e9, 'f', -1, 64))
 		params.Set("end", strconv.FormatFloat(float64(q.End.UnixNano())/1e9, 'f', -1, 64))
-		step := q.Step
-		if step <= 0 {
-			step = 15 * time.Second
-		}
 		params.Set("step", strconv.FormatFloat(step.Seconds(), 'f', -1, 64))
 	} else if !q.End.IsZero() {
 		params.Set("time", strconv.FormatFloat(float64(q.End.UnixNano())/1e9, 'f', -1, 64))
@@ -196,6 +199,22 @@ func (s *PrometheusScraper) Query(ctx context.Context, q PromQuery) ([]schema.Pr
 				}
 				vals = append(vals, v)
 			}
+			// A range evaluates at Start, Start+Step, ...; a series whose
+			// first point comes later did not exist at Start, so its
+			// process started inside the window.
+			if ranged {
+				name := item.Metric["__name__"]
+				if name == "" {
+					name = q.Name
+				}
+				firstTS, err := parsePromTimestamp(item.Values[0])
+				if err != nil {
+					return nil, fmt.Errorf("measure: query %q result[%d]: %w", q.Name, i, err)
+				}
+				if v, ok := WindowStartValue(name); ok && firstTS.Sub(q.Start) > step/2 {
+					vals = append([]float64{v}, vals...)
+				}
+			}
 			last := vals[len(vals)-1]
 			ps.Values = vals
 			ps.Value = &last
@@ -227,6 +246,49 @@ func (s *PrometheusScraper) ScrapeAll(ctx context.Context, queries []PromQuery) 
 		all = append(all, res...)
 	}
 	return all, nil
+}
+
+// WithWindow returns a copy of queries whose range queries read [start, end].
+// The step is 15s, or a thousandth of the window when that is longer, so a
+// long run stays under Prometheus' 11,000 points per series.
+func WithWindow(queries []PromQuery, start, end time.Time) []PromQuery {
+	step := max(15*time.Second, (end.Sub(start) / 1000).Truncate(time.Second))
+	out := make([]PromQuery, len(queries))
+	for i, q := range queries {
+		if q.Range {
+			q.Start, q.End, q.Step = start, end, step
+		}
+		out[i] = q
+	}
+	return out
+}
+
+// WindowStartValue is the value a series absent at the start of a window had
+// then: 0 for a cumulative series (histogram _bucket, _count or _sum, or a
+// _total counter) or a _max_seconds gauge, and -1 (valid JSON, below any
+// duration) for a _min_seconds gauge. A process that started inside the
+// window thus keeps its whole delta and both extremes. Other series have none.
+func WindowStartValue(name string) (float64, bool) {
+	for _, suffix := range []string{"_bucket", "_count", "_sum", "_total", "_max_seconds"} {
+		if strings.HasSuffix(name, suffix) {
+			return 0, true
+		}
+	}
+	if strings.HasSuffix(name, "_min_seconds") {
+		return -1, true
+	}
+	return 0, false
+}
+
+func parsePromTimestamp(tuple []any) (time.Time, error) {
+	if len(tuple) != 2 {
+		return time.Time{}, fmt.Errorf("expected [timestamp, value] tuple, got %d elements", len(tuple))
+	}
+	ts, ok := tuple[0].(float64)
+	if !ok {
+		return time.Time{}, fmt.Errorf("expected numeric sample timestamp, got %T", tuple[0])
+	}
+	return time.Unix(0, int64(ts*1e9)), nil
 }
 
 func parsePromTupleValue(tuple []any) (float64, error) {

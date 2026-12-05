@@ -44,7 +44,7 @@ subcommand communicates through a single artifact directory (`-dest "$ARTIFACT_D
 | `bench prewarm` | Prewarm templates prior to the timed run window: ensure each image's derived `ActorTemplate`, which starts its golden snapshot bake, and wait for the goldens (`-golden-wait`, default on); no environment is created, and the nodes' layer caches are the pre-flight's job (`swebench-loader preflight`) |
 | `bench spinup` | Scale `WorkerPool` (`0 -> N` `ateworker` pods), wait for `ate-env-api` + all worker pods `Ready` (`-timeout` cap, `-stall-timeout` for no-progress failure), and record `workerpool_spinup_wall_ms` and `worker_pod_*_ms` into `measurements.json` and `events/substrate_lifecycle.jsonl`; on timeout the Ready pods' metrics are still recorded with `ok=false` |
 | `bench spindown` | Scale `WorkerPool` (`N -> 0` `ateworker` pods), wait for all worker pods to terminate, and record `workerpool_spindown_wall_ms` and `worker_pod_terminate_ms` into `measurements.json` and `events/substrate_lifecycle.jsonl` |
-| `bench measure` | Collect K8s (`-k8s`), Substrate (`-ate-endpoint`), Prometheus (`-prom-url`), node cache (`-sample-node-cache`), and restore timings (`-restore-log`) into `measurements.json` and `system_description.json`; with `-interval` it samples into `measurements_snapshots/` until signalled or `-duration` elapses, then writes both files from the samples |
+| `bench measure` | Collect K8s (`-k8s`), Substrate (`-ate-endpoint`), Prometheus (`-prom-url`), node cache (`-sample-node-cache`), and restore timings (`-restore-log`) into `measurements.json` and `system_description.json`; with `-interval` it samples into `measurements_snapshots/` until signalled or `-duration` elapses, then writes both files from the samples; a single pass with a run window (`-window-start`/`-window-end`, or `<dest>/run_window.json`) reads the client and `ate-env-api` histograms across it |
 | `bench reap` | Verify zero orphaned environments remain post-run and emit `events/reap.jsonl` |
 | `bench report` | Ingest `events/*.jsonl`, `traces/*.jsonl`, `train.log`, `measurements.json`, and `system_description.json` into `report.json` and `report.md` |
 | `bench validate` | Validate `report.json`, `measurements.json`, and `system_description.json` against strict `v1` schemas, and with `-folder` the archive folder name |
@@ -193,6 +193,15 @@ lists the leftover actors with `kubectl ate`.
 `bench measure -interval` exits non-zero when every sample failed (a scrape
 that never answered), so a broken sampler does not pass as a quiet run; a
 sample that fails here and there is reported on stderr and skipped.
+
+A single `bench measure -prom-url` after the run also gives `bench report`
+in-window client and `ate-env-api` histograms. It reads the range queries of
+`queries.yaml` over the run window: `-window-start` and `-window-end`
+(RFC3339), each defaulting to `start_ts` / `end_ts` of
+`<dest>/run_window.json`. The step is 15 s, or a thousandth of the window when
+longer. Without a window the range queries run as instant queries, which the
+report skips. SDK series go stale once the trainer pod exits, so the range
+keeps their last sample before that. `-interval` takes no window.
 
 Where the report's load parameters (`tasks_per_step`, `group_size`, `steps`,
 `max_concurrent`) come from, in order: the scenario's **first real job** when
