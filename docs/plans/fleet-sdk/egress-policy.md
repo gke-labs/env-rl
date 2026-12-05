@@ -1,9 +1,10 @@
 # Plan: per-task egress policies in the Python fleet
 
 Status: proposal, 2026-12-01, checked against `main` at `e69bcfc8`. The criteria are rows FL-20 to
-FL-35 of [acceptance-criteria.md](./acceptance-criteria.md). All of them are open. Issues: #44, #48.
-It builds on the [per-environment egress plan](../egress-policy/README.md) (`EG-1` to `EG-16`, met)
-and leaves the server-wide default to the default policy plan of #49.
+FL-35 of [acceptance-criteria.md](./acceptance-criteria.md). FL-30 is met by #110, and the others
+are open. Issues: #44, #48. It builds on the
+[per-environment egress plan](../egress-policy/README.md) (`EG-1` to `EG-16`, met) and leaves the
+server-wide default to the default policy plan of #49.
 
 ## 1. Goal
 
