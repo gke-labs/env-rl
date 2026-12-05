@@ -15,8 +15,9 @@ user needs to know across them.
   network with no client change. A request's `egress_policy` replaces the
   default, also one with no rules. `GetServerInfo` lists the feature
   `default_egress_policy`. The server reads the file once at start, and a file
-  that is missing or not valid ends the process. `WarmImage` probes and
-  `ForkEnvironment` copies do not get the default. Without the flag nothing
+  that is missing or not valid ends the process. `WarmImage` probes do not
+  get the default. A `ForkEnvironment` copy gets the rules of its source,
+  thus the default's when its source got them. Without the flag nothing
   changes (docs/plans/egress-policy/default-policy.md).
 - `ate-env-guest` serves `NetworkService.ResolveHosts`: A and AAAA lookups
   sent straight to the nameservers of the environment's `/etc/resolv.conf`,

@@ -438,11 +438,41 @@ func TestAE18ForkEnvironmentCopiesStoredRules(t *testing.T) {
 	}
 }
 
+// TestAE18ForkEnvironmentCopiesTheDefaultOfItsSource checks AE-18 on a server
+// with a default egress policy: a source created without egress_policy holds
+// the default's rules as its own policy, and each copy gets those rules.
+func TestAE18ForkEnvironmentCopiesTheDefaultOfItsSource(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.srv.DefaultEgressPolicy = defaultPolicy()
+	forkPolicySource(t, te, nil)
+	want, err := storedPolicy(t, te, "src")
+	if err != nil || len(want.GetRules()) == 0 {
+		t.Fatalf("stored policy of the source = %v, %v, want the default's rules", want, err)
+	}
+
+	resp, err := te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Count: 2, IdPrefix: "b"})
+	if err != nil {
+		t.Fatalf("ForkEnvironment: %v", err)
+	}
+	for _, e := range resp.GetEnvironments() {
+		got, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: e.GetId()})
+		if err != nil {
+			t.Errorf("GetEnvironmentEgressPolicy of copy %s: %v", e.GetId(), err)
+			continue
+		}
+		if !proto.Equal(got.GetEgressPolicy(), defaultPolicy()) {
+			t.Errorf("copy %s policy = %v, want the default's rules %v", e.GetId(), got.GetEgressPolicy(), defaultPolicy())
+		}
+	}
+}
+
 // TestAE18ForkEnvironmentSourceWithoutPolicy checks AE-18 for a source with
-// no egress policy: the copies get none, and the fork writes none.
+// no egress policy: the copies get none, and the fork writes none, also on a
+// server that got a default egress policy after the source's create.
 func TestAE18ForkEnvironmentSourceWithoutPolicy(t *testing.T) {
 	te := newFullTestEnv(t)
 	forkPolicySource(t, te, nil)
+	te.srv.DefaultEgressPolicy = defaultPolicy()
 	te.control.OnCreateEgressPolicy = func(context.Context) error {
 		t.Error("the fork wrote an egress policy for a copy of a source that has none")
 		return nil
