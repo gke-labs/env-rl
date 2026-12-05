@@ -17,6 +17,8 @@ package env_test
 import (
 	"context"
 	"errors"
+	"io"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -77,8 +79,8 @@ func bucketBounds(m *dto.Metric) []float64 {
 	return out
 }
 
-// AC-G6: with a prometheus.NewRegistry(), Run and Suspend produce the three
-// documented families with the shared buckets and labels, and
+// AC-G6, AC-G10: with a prometheus.NewRegistry(), Run and Suspend produce the
+// documented histogram families with the shared buckets and labels, and
 // ready_to_first_command is observed once per Env.
 func TestMetricsRegistererRecordsDocumentedFamiliesAndBuckets(t *testing.T) {
 	f := newTracingFixture(t)
@@ -106,9 +108,19 @@ func TestMetricsRegistererRecordsDocumentedFamiliesAndBuckets(t *testing.T) {
 		"ate_env_client_exec_seconds":                   "Time to run a command in an environment",
 		"ate_env_client_suspend_seconds":                "Time to suspend an environment",
 		"ate_env_client_ready_to_first_command_seconds": "Time from environment acquire ready until the first command begins",
+		"ate_env_client_ttfi_seconds":                   "Time from the ask for a sandbox (before any slot wait) until the first command is issued",
+		"ate_env_client_grade_seconds":                  "Time to execute a grading command in an environment",
+		"ate_env_client_read_file_seconds":              "Time to read a file from an environment",
+		"ate_env_client_write_file_seconds":             "Time to write a file into an environment",
 	}
-	if len(got) != len(wantHelp) {
-		t.Fatalf("gathered %d families (%v), want %d", len(got), got, len(wantHelp))
+	histograms := 0
+	for _, mf := range got {
+		if mf.GetType() == dto.MetricType_HISTOGRAM {
+			histograms++
+		}
+	}
+	if histograms != len(wantHelp) {
+		t.Fatalf("gathered %d histogram families (%v), want %d", histograms, got, len(wantHelp))
 	}
 	for name, help := range wantHelp {
 		mf, ok := got[name]
@@ -313,6 +325,7 @@ func TestMetricsIdempotentRegistrationAndConflictErrors(t *testing.T) {
 
 	// An empty pre-registered HistogramVec is bucket-probed with documented
 	// label values ("ok", and "ok"/"direct") and keeps the pre-created series.
+	// The max and min gauges have no series before an observation.
 	emptyPreReg := prometheus.NewRegistry()
 	emptyPreReg.MustRegister(prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "ate_env_client_exec_seconds",
@@ -322,8 +335,8 @@ func TestMetricsIdempotentRegistrationAndConflictErrors(t *testing.T) {
 	cPre := f.client(t, env.ClientOptions{MetricsRegisterer: emptyPreReg})
 	_ = cPre
 	preGot := gatherMap(t, emptyPreReg)
-	if len(preGot) != 3 {
-		t.Fatalf("pre-created families = %d (%v), want 3", len(preGot), preGot)
+	if len(preGot) != 7 {
+		t.Fatalf("pre-created families = %d (%v), want 7", len(preGot), preGot)
 	}
 	for name, mf := range preGot {
 		if len(mf.GetMetric()) != 1 {
@@ -479,6 +492,166 @@ func TestMetricsFirstCommandOnceUnderConcurrentStartProcessAndRun(t *testing.T) 
 	for _, s := range cmdSpans {
 		if s.StartTime().Before(firstSpan.StartTime()) {
 			t.Errorf("span %s started at %v before first_command span at %v", s.Name(), s.StartTime(), firstSpan.StartTime())
+		}
+	}
+}
+
+// gaugeValue returns the value of the series of mf with labels, and whether
+// there is one.
+func gaugeValue(mf *dto.MetricFamily, labels map[string]string) (float64, bool) {
+	for _, m := range mf.GetMetric() {
+		if len(m.GetLabel()) != len(labels) {
+			continue
+		}
+		match := true
+		for _, lp := range m.GetLabel() {
+			if v, ok := labels[lp.GetName()]; !ok || v != lp.GetValue() {
+				match = false
+			}
+		}
+		if match {
+			return m.GetGauge().GetValue(), true
+		}
+	}
+	return 0, false
+}
+
+// AC-G10: the first command of an Env from Create or Fork observes ttfi, and
+// one from Client.Env does not; Run with Phase "grade" observes grade (an
+// error or a timeout as status="error"), Run without it does not; ReadFile
+// and WriteFile observe read_file and write_file.
+func TestMetricsTTFIGradeAndFileFamilies(t *testing.T) {
+	f := newTracingFixture(t)
+	f.serveGuest(t, "fam-env")
+	f.serveGuest(t, "fam-copy")
+	reg := prometheus.NewRegistry()
+	c := f.client(t, env.ClientOptions{MetricsRegisterer: reg})
+
+	ctx := t.Context()
+	e, err := c.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "fam-env"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := e.Shell(ctx, "true"); err != nil {
+		t.Fatalf("Shell: %v", err)
+	}
+	if _, err := e.Run(ctx, env.ShellRequest{Command: "exit 1", Phase: "grade"}); err != nil {
+		t.Fatalf("grade Run: %v", err)
+	}
+	if resp, err := e.Run(ctx, env.ShellRequest{Command: "sleep 10", Timeout: 200 * time.Millisecond, Phase: "grade"}); err != nil || !resp.TimedOut {
+		t.Fatalf("timed-out grade Run: %v %+v", err, resp)
+	}
+	if err := e.WriteFile(ctx, "a.txt", strings.NewReader("hello"), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := e.WriteFileAt(ctx, "a.txt", 1, strings.NewReader("E"), 0o644); err != nil {
+		t.Fatalf("WriteFileAt: %v", err)
+	}
+	rc, err := e.ReadFile(ctx, "a.txt")
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if b, err := io.ReadAll(rc); err != nil || string(b) != "hEllo" {
+		t.Fatalf("ReadFile content %q, %v", b, err)
+	}
+	if n := histCount(gatherMap(t, reg)["ate_env_client_read_file_seconds"], map[string]string{"status": "ok", "source": "direct"}); n != 1 {
+		t.Errorf("read_file{ok} at EOF, before Close = %d, want 1", n)
+	}
+	_ = rc.Close()
+	if _, err := e.ReadFile(ctx, "missing.txt"); err == nil {
+		t.Fatal("ReadFile of a missing file succeeded")
+	}
+
+	copies, err := c.Fork(ctx, &ateenvv1alpha.ForkEnvironmentRequest{Id: "fam-env", Atespace: e.Atespace(), Ids: []string{"fam-copy"}})
+	if err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	if _, err := copies[0].Shell(ctx, "true"); err != nil {
+		t.Fatalf("Shell on the copy: %v", err)
+	}
+	// A handle from Client.Env: ready_to_first_command, no ttfi. Its Run
+	// fails, which grade records as an error.
+	if _, err := c.Env("", "fam-missing").Run(ctx, env.ShellRequest{Command: "true", Phase: "grade"}); err == nil {
+		t.Fatal("Run on a missing environment succeeded")
+	}
+
+	got := gatherMap(t, reg)
+	ok, failed := map[string]string{"status": "ok", "source": "direct"}, map[string]string{"status": "error", "source": "direct"}
+	for _, c := range []struct {
+		family string
+		labels map[string]string
+		want   uint64
+	}{
+		{"ate_env_client_ttfi_seconds", ok, 2},
+		{"ate_env_client_ready_to_first_command_seconds", ok, 3},
+		{"ate_env_client_grade_seconds", ok, 1},
+		{"ate_env_client_grade_seconds", failed, 2},
+		{"ate_env_client_exec_seconds", map[string]string{"status": "ok"}, 4},
+		{"ate_env_client_write_file_seconds", ok, 2},
+		{"ate_env_client_read_file_seconds", ok, 1},
+		{"ate_env_client_read_file_seconds", failed, 1},
+	} {
+		if n := histCount(got[c.family], c.labels); n != c.want {
+			t.Errorf("%s%v count = %d, want %d", c.family, c.labels, n, c.want)
+		}
+	}
+}
+
+// AC-G10: each histogram has <family>_max_seconds and <family>_min_seconds
+// gauges, with its labels, holding its largest and smallest observation,
+// shared by two Clients on one registerer.
+func TestMetricsMaxMinGauges(t *testing.T) {
+	f := newTracingFixture(t)
+	f.serveGuest(t, "ext-1")
+	f.serveGuest(t, "ext-2")
+	reg := prometheus.NewRegistry()
+	c1 := f.client(t, env.ClientOptions{MetricsRegisterer: reg})
+	c2 := f.client(t, env.ClientOptions{MetricsRegisterer: reg})
+
+	ctx := t.Context()
+	for _, run := range []struct {
+		c   *env.Client
+		id  string
+		cmd string
+	}{{c1, "ext-1", "true"}, {c2, "ext-2", "sleep 0.1"}} {
+		e, err := run.c.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: run.id})
+		if err != nil {
+			t.Fatalf("Create %s: %v", run.id, err)
+		}
+		if _, err := e.Shell(ctx, run.cmd); err != nil {
+			t.Fatalf("Shell %s: %v", run.id, err)
+		}
+	}
+
+	got := gatherMap(t, reg)
+	statusOK := map[string]string{"status": "ok"}
+	for name, help := range map[string]string{
+		"ate_env_client_exec_max_seconds": "Time to run a command in an environment (largest observation)",
+		"ate_env_client_exec_min_seconds": "Time to run a command in an environment (smallest observation)",
+	} {
+		mf := got[name]
+		if mf.GetType() != dto.MetricType_GAUGE || mf.GetHelp() != help {
+			t.Errorf("%s type %v help %q, want GAUGE %q", name, mf.GetType(), mf.GetHelp(), help)
+		}
+	}
+	mx, okMax := gaugeValue(got["ate_env_client_exec_max_seconds"], statusOK)
+	mn, okMin := gaugeValue(got["ate_env_client_exec_min_seconds"], statusOK)
+	if !okMax || !okMin {
+		t.Fatalf("exec max/min{status=ok} missing: %v %v", got["ate_env_client_exec_max_seconds"], got["ate_env_client_exec_min_seconds"])
+	}
+	var sum float64
+	for _, m := range got["ate_env_client_exec_seconds"].GetMetric() {
+		sum += m.GetHistogram().GetSampleSum()
+	}
+	// Two observations, one per Client: their max and min add up to the
+	// histogram's sum only if both Clients updated the same gauges.
+	if mx < mn || mx < 0.1 || math.Abs(mx+mn-sum) > 1e-9 {
+		t.Errorf("exec max %v, min %v, histogram sum %v: want max >= 0.1 and max+min == sum", mx, mn, sum)
+	}
+	withSource := map[string]string{"status": "ok", "source": "direct"}
+	for _, name := range []string{"ate_env_client_ttfi_max_seconds", "ate_env_client_ready_to_first_command_min_seconds"} {
+		if _, ok := gaugeValue(got[name], withSource); !ok {
+			t.Errorf("%s{status=ok,source=direct} missing", name)
 		}
 	}
 }

@@ -40,6 +40,9 @@ type Env struct {
 	client    *Client
 	conn      *conn // every call of the Env goes on it
 	createdAt time.Time
+	// askedAt is when Create or Fork was called for the environment; zero
+	// for a handle from Client.Env, which records no ttfi.
+	askedAt   time.Time
 	firstMu   sync.Mutex
 	firstSent bool
 }
@@ -64,7 +67,11 @@ func (e *Env) startCommandSpan(ctx context.Context, op, execName string) (contex
 	ctx, span := e.client.tracer.start(ctx, op, attrs...)
 	e.firstMu.Unlock()
 	if first {
-		e.client.metrics.observeReadyToFirstCommand(time.Since(e.createdAt))
+		now := time.Now()
+		observeDirect(e.client.metrics.readyToFirstCommand, now.Sub(e.createdAt), false)
+		if !e.askedAt.IsZero() {
+			observeDirect(e.client.metrics.ttfi, now.Sub(e.askedAt), false)
+		}
 	}
 	return ctx, span
 }
@@ -145,11 +152,15 @@ func (e *Env) Shell(ctx context.Context, commandLine string) (*ShellResponse, er
 // By default it follows the output in one stream while the process runs;
 // with req.Poll it polls instead (see ShellRequest.Poll). For incremental
 // output or interactive input use StartProcess.
-func (e *Env) Run(ctx context.Context, req ShellRequest) (_ *ShellResponse, err error) {
+func (e *Env) Run(ctx context.Context, req ShellRequest) (resp *ShellResponse, err error) {
 	ctx, span := e.startCommandSpan(ctx, opExec, executable(req.Command))
 	began := time.Now()
 	defer func() {
-		e.client.metrics.observeExec(ctx, time.Since(began), err)
+		d := time.Since(began)
+		e.client.metrics.observeExec(ctx, d, err)
+		if req.Phase == phaseGrade {
+			observeDirect(e.client.metrics.grade, d, err != nil || resp.TimedOut)
+		}
 		endSpan(span, err)
 	}()
 	start := &ateenvv1alpha.StartProcessRequest{
@@ -389,23 +400,29 @@ func collectOutput(ctx context.Context, proc *Process, exitCode int, timedOut *b
 // ReadFile streams the contents of the file at path inside the environment using FileSystemService.
 // The caller must close the returned reader.
 func (e *Env) ReadFile(ctx context.Context, p string) (_ io.ReadCloser, err error) {
+	began := time.Now()
 	ctx, span := e.client.tracer.start(ctx, opReadFile,
 		AttrActorName.String(e.id), AttrAtespace.String(e.atespace), AttrFilePath.String(p))
-	// The span stays open while the caller reads and ends, with the size
-	// read, at EOF, on an error or on Close.
+	// The span and ate_env_client_read_file_seconds stay open while the
+	// caller reads and end, with the size read, at EOF, on an error or on
+	// Close.
+	onEnd := func(err error) {
+		endSpan(span, err)
+		observeDirect(e.client.metrics.readFile, time.Since(began), err != nil)
+	}
 	defer func() {
 		if err != nil {
-			endSpan(span, err)
+			onEnd(err)
 		}
 	}()
 	rc, err := e.readFile(ctx, p)
 	if err != nil {
 		return nil, err
 	}
-	if e.client.tracer.tracer == nil {
+	if e.client.tracer.tracer == nil && e.client.metrics.readFile == nil {
 		return rc, nil
 	}
-	return &spanReader{ReadCloser: rc, span: span}, nil
+	return &spanReader{ReadCloser: rc, span: span, onEnd: onEnd}, nil
 }
 
 func (e *Env) readFile(ctx context.Context, p string) (io.ReadCloser, error) {
@@ -474,9 +491,13 @@ func (e *Env) WriteFileAt(ctx context.Context, p string, offset int64, r io.Read
 }
 
 func (e *Env) writeFile(ctx context.Context, p string, r io.Reader, mode fs.FileMode, seekOffset int64) (err error) {
+	began := time.Now()
 	ctx, span := e.client.tracer.start(ctx, opWriteFile,
 		AttrActorName.String(e.id), AttrAtespace.String(e.atespace), AttrFilePath.String(p))
-	defer func() { endSpan(span, err) }()
+	defer func() {
+		endSpan(span, err)
+		observeDirect(e.client.metrics.writeFile, time.Since(began), err != nil)
+	}()
 	ctx = e.withEnv(ctx)
 	stream, err := e.conn.filesystem.WriteFile(ctx)
 	if err != nil {

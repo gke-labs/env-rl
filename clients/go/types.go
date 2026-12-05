@@ -50,6 +50,11 @@ type ShellRequest struct {
 	// it kills the process. False streams the output while the process
 	// runs.
 	Poll bool `json:"poll,omitempty"`
+
+	// Phase names what the command is for in the client metrics, as the
+	// Python client's exec(..., phase=...). "grade" also records the Run
+	// in ate_env_client_grade_seconds; other values record nothing more.
+	Phase string `json:"phase,omitempty"`
 }
 
 // ShellResponse is the outcome of a ShellRequest.

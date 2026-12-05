@@ -284,9 +284,13 @@ if errors.Is(err, envclient.ErrNotFound) {
 
 The `ClientOptions` struct accepts `TracerProvider`, `TraceServiceName`, and `MetricsRegisterer`.
 With them the client emits spans and records the Prometheus histograms
-`ate_env_client_exec_seconds`, `ate_env_client_suspend_seconds`, and
-`ate_env_client_ready_to_first_command_seconds`. `NewTracerProvider` is the OTLP default; the caller
-owns it and calls `Shutdown` to flush.
+`ate_env_client_exec_seconds`, `ate_env_client_suspend_seconds`,
+`ate_env_client_ready_to_first_command_seconds`, `ate_env_client_ttfi_seconds`,
+`ate_env_client_grade_seconds`, `ate_env_client_read_file_seconds`, and
+`ate_env_client_write_file_seconds`, each with `ate_env_client_<op>_{max,min}_seconds` gauges, the
+families of the Python client. `ttfi` runs from the `Create` or `Fork` call to the first command of
+the `Env` it returned. `Run` records `grade` when `ShellRequest.Phase` is `"grade"`.
+`NewTracerProvider` is the OTLP default; the caller owns it and calls `Shutdown` to flush.
 
 ```go
 tp, err := envclient.NewTracerProvider(ctx, "my-trainer")
