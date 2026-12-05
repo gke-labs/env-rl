@@ -90,9 +90,11 @@ func promBucketQuantile(buckets map[float64]float64, total float64, phi float64)
 
 // windowed reports whether a cumulative Prometheus series (a histogram's
 // _bucket/_count/_sum or a _total counter) carries the two samples a run
-// window needs. A single value is the counter's total since the process
-// started, so an ate-env-api scraped once after the run would report every
-// run it ever served; such a series is skipped rather than misread.
+// window needs: from the snapshot sampler, or from one bench measure whose
+// range queries read the run window. A single value is the counter's total
+// since the process started, so an ate-env-api scraped once after the run
+// would report every run it ever served; such a series is skipped rather than
+// misread.
 func windowed(ps schema.PrometheusSeries) bool {
 	return len(ps.Values) >= 2
 }

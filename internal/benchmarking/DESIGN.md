@@ -531,9 +531,13 @@ while breaking the system.
    counter resets. The raw-event stat is the fallback when no windowed
    histogram exists. Each `Stat` sets `source` to `prom` when derived from
    Prometheus series or summaries and to `events` when computed from raw trace
-   events. A single post-run `bench measure` holds one sample per series and
-   does not qualify (range queries that would let it are tracked in #271; exact
-   client-side quantiles in #272).
+   events. A single post-run `bench measure` qualifies when it has a window
+   (`-window-start`/`-window-end`, or the run's `run_window.json` under
+   `-dest`): the client and `ate-env-api` histogram queries are range queries,
+   so each series holds its values across the window, led by `0` (or `-1` for
+   a min gauge) when it first appears inside it. Without a window it holds
+   one sample per series and does not qualify (exact client-side quantiles
+   are tracked in #272).
 6. **Non-blocking prefetch and client self-benchmarking**: Next-step pool
    prefetch and previous-step retirement (`W3`) must run asynchronously off the
    step barrier's critical path. The load generator and event recorder must

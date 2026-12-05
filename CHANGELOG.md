@@ -90,6 +90,14 @@ user needs to know across them.
   lands in `ate_env_client_grade_seconds`. `swebench-gold` sets it on
   `run_tests`, and `command-default` and `r2e-gold` on their reward step.
   A trajectory that names no phase keeps its reward step as the grade step.
+- `bench measure -window-start/-window-end` (RFC3339) set the window that the
+  client and `ate-env-api` histogram queries read. They are now range queries
+  in `queries.yaml`, and the window defaults to `start_ts`/`end_ts` of
+  `<dest>/run_window.json`. One `bench measure` after the run thus gives
+  `bench report` in-window histograms, and the report takes those latency
+  stats from Prometheus instead of the traces. A series that first appears
+  inside the window counts from zero. Without a window the queries run as
+  instant queries as before, and `-interval` takes no window.
 
 ### Changed
 - Harbor provider (breaking): a `public` task gets the server's default
