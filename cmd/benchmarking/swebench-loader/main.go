@@ -27,6 +27,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -47,6 +48,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/benchmarking/schema"
 	"github.com/agent-substrate/env/internal/benchmarking/swebench"
 	"github.com/agent-substrate/env/internal/benchmarking/trace"
@@ -987,8 +989,9 @@ func runCmd(args []string) (retErr error) {
 		atenetCAFile     = fs.String("atenet-ca-file", "", "Path to CA trust bundle for atenet-router TLS (when -access=direct).")
 		atenetServerName = fs.String("atenet-server-name", "atenet-router.ate-system.svc", "TLS server name for atenet-router verification (when -access=direct).")
 		ateapiTokenFile  = fs.String("ateapi-token-file", "", "Path to bearer token file for direct Substrate ateapi RPCs (when -access=direct).")
-		ateapiCAFile     = fs.String("ateapi-ca-file", "", "Path to CA trust bundle for direct Substrate ateapi TLS verification (when -access=direct).")
-		ateapiSkipVerify = fs.Bool("ateapi-skip-verify", true, "Skip TLS certificate verification on direct Substrate ateapi RPCs when -ateapi-ca-file is unset.")
+		ateapiCAFile     = fs.String("ateapi-ca-file", "", "PEM trust bundle that signs the control plane's serving certificate (the servicedns bundle), when -access=direct. Set, the connection verifies that certificate for -ateapi-server-name instead of skipping verification. The file is re-read when it changes, so a rotated CA needs no restart.")
+		ateapiServerName = fs.String("ateapi-server-name", ate.DefaultControlServerName, "Name the control plane's serving certificate must carry, whatever address -control-addr dials; used with -ateapi-ca-file.")
+		ateapiSkipVerify = fs.Bool("ateapi-skip-verify", true, "Skip TLS certificate verification on direct Substrate ateapi RPCs; ignored with -ateapi-ca-file, and an error when set to true next to it.")
 		warmPool         = fs.String("warm-pool", "", "SandboxWarmPool name (when -backend=agent-sandbox).")
 		connections      = fs.Int("connections", 4, "gRPC connections to the API, handed out round-robin per environment; a Service balances per connection, so use at least the number of API replicas.")
 		atespace         = fs.String("atespace", "ate-env", "Atespace the environments are created in.")
@@ -1061,6 +1064,13 @@ func runCmd(args []string) (retErr error) {
 	fs.Visit(func(fl *flag.Flag) {
 		visited[fl.Name] = true
 	})
+	var ateapiTLS *tls.Config
+	if *accessFlag == "direct" {
+		var err error
+		if ateapiTLS, err = ate.ControlTLSConfig(fs, "ateapi-skip-verify", *ateapiCAFile, *ateapiServerName); err != nil {
+			return fmt.Errorf("control plane TLS: %w", err)
+		}
+	}
 	if err := swebench.ValidateStrategy(swebench.Strategy(*strategy)); err != nil {
 		return err
 	}
@@ -1372,10 +1382,6 @@ func runCmd(args []string) (retErr error) {
 	if testBackendOverride != nil {
 		backend = testBackendOverride
 	} else {
-		var skipVerifyPtr *bool
-		if visited["ateapi-skip-verify"] {
-			skipVerifyPtr = ateapiSkipVerify
-		}
 		drv, closer, err := swebench.NewBackendDriver(swebench.BackendDriverOptions{
 			Backend:          *backendFlag,
 			Access:           *accessFlag,
@@ -1386,8 +1392,8 @@ func runCmd(args []string) (retErr error) {
 			AtenetCAFile:     *atenetCAFile,
 			AtenetServerName: *atenetServerName,
 			AteapiTokenFile:  *ateapiTokenFile,
-			AteapiCAFile:     *ateapiCAFile,
-			AteapiSkipVerify: skipVerifyPtr,
+			AteapiTLS:        ateapiTLS,
+			AteapiSkipVerify: *ateapiSkipVerify,
 			Atespace:         *atespace,
 			BaseTemplate:     *baseTemplate,
 			WarmPool:         *warmPool,

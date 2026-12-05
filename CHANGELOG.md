@@ -85,6 +85,14 @@ user needs to know across them.
   A trajectory that names no phase keeps its reward step as the grade step.
 
 ### Changed
+- `swebench-loader run -access direct -ateapi-ca-file` verifies the control
+  plane's certificate for `-ateapi-server-name` (default
+  `api.ate-system.svc`), as `ate-env-api` does, whatever address
+  `-control-addr` dials. Before, it checked the host of `-control-addr`, which
+  the servicedns certificate does not carry for
+  `api.ate-system.svc.cluster.local`. It re-reads the bundle when it changes.
+  `-ateapi-skip-verify=true` set next to `-ateapi-ca-file` now fails before
+  the run.
 - `bench run` streams each pod's `trace_collection` archive into the
   extractor instead of buffering it, so harvest memory stays near one copy
   buffer rather than the size of the archive. A failed extraction kills the

@@ -290,7 +290,7 @@ func main() {
 		log.Printf("WARNING: no -atenet-client-cert: dialing the router's plaintext listeners (%s, CONNECT %q), which no Substrate release serves since v0.6.0; only the test fakes do", *atenet, *atenetConn)
 	}
 
-	controlTLS, err := ate.ControlTLSConfig(flag.CommandLine, *ateapiCAFile, *ateapiServerName)
+	controlTLS, err := ate.ControlTLSConfig(flag.CommandLine, "skip-verify", *ateapiCAFile, *ateapiServerName)
 	if err != nil {
 		log.Fatalf("control plane TLS: %v", err)
 	}

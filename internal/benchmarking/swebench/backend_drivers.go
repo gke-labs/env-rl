@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -63,8 +62,11 @@ type BackendDriverOptions struct {
 	AtenetCAFile     string
 	AtenetServerName string
 	AteapiTokenFile  string
-	AteapiCAFile     string
-	AteapiSkipVerify *bool
+	// AteapiTLS verifies the control plane's certificate
+	// (ate.ControlTLSConfig). When it is nil, AteapiSkipVerify decides, and
+	// its zero value verifies against the system roots.
+	AteapiTLS        *tls.Config
+	AteapiSkipVerify bool
 	// DeleteRate caps the environment deletes per second through the
 	// ate-env-api backend (WithDeleteRate); 0 removes the cap.
 	DeleteRate float64
@@ -173,36 +175,14 @@ func NewBackendDriver(opts BackendDriverOptions) (Backend, io.Closer, error) {
 					routerAddr = ate.DefaultRouterTLSAddr
 				}
 			}
-			var controlTLS *tls.Config
-			skipVerify := true
-			if opts.AteapiSkipVerify != nil {
-				skipVerify = *opts.AteapiSkipVerify
-			}
-			if opts.AteapiCAFile != "" {
-				pemBytes, err := os.ReadFile(opts.AteapiCAFile)
-				if err != nil {
-					return nil, nil, fmt.Errorf("reading ateapi CA file %s: %w", opts.AteapiCAFile, err)
-				}
-				pool := x509.NewCertPool()
-				if !pool.AppendCertsFromPEM(pemBytes) {
-					return nil, nil, fmt.Errorf("ateapi CA file %s contains no valid PEM certificates", opts.AteapiCAFile)
-				}
-				if opts.AteapiSkipVerify == nil {
-					skipVerify = false
-				}
-				controlTLS = &tls.Config{
-					RootCAs:            pool,
-					InsecureSkipVerify: skipVerify,
-				}
-			}
 			b, err := NewDirectSubstrateBackend(DirectSubstrateOptions{
 				ATEOptions: ate.Options{
 					ControlAddr:     ctrl,
 					RouterAddr:      routerAddr,
-					TLSConfig:       controlTLS,
+					TLSConfig:       opts.AteapiTLS,
 					RouterTLS:       routerTLS,
 					BearerTokenFile: opts.AteapiTokenFile,
-					SkipVerify:      skipVerify,
+					SkipVerify:      opts.AteapiSkipVerify,
 				},
 				Atespace:     opts.Atespace,
 				BaseTemplate: opts.BaseTemplate,
