@@ -331,3 +331,120 @@ func TestDefaultPromQueriesIncludesFleetClientAndAPISeries(t *testing.T) {
 		t.Errorf("expected 'up' query to be Required=true")
 	}
 }
+
+// AC-22: the client and ate-env-api histogram families are range queries, so
+// one post-run bench measure reads them across the run window.
+func TestDefaultPromQueriesRangeTheClientAndAPIHistograms(t *testing.T) {
+	qs, err := DefaultPromQueries()
+	if err != nil {
+		t.Fatalf("DefaultPromQueries: %v", err)
+	}
+	byName := make(map[string]PromQuery, len(qs))
+	for _, q := range qs {
+		byName[q.Name] = q
+		if strings.HasPrefix(q.Name, "ate_env_client_") && !q.Range {
+			t.Errorf("query %q: want range: true", q.Name)
+		}
+	}
+	for _, name := range []string{
+		"ate_env_api_request_duration_seconds",
+		"ate_env_api_create_to_ready_seconds",
+		"ate_env_api_create_to_ready_seconds_bucket",
+		"ate_env_api_create_to_ready_seconds_count",
+		"ate_env_api_wake_wait_seconds",
+		"ate_env_api_wake_wait_seconds_bucket",
+		"ate_env_api_wake_wait_seconds_count",
+	} {
+		if !byName[name].Range {
+			t.Errorf("query %q: want range: true", name)
+		}
+	}
+	for _, name := range []string{"up", "ate_env_api_environments", "ate_env_api_build_info", "psi_cpu_stall_pct"} {
+		if byName[name].Range {
+			t.Errorf("query %q: want an instant query", name)
+		}
+	}
+}
+
+// AC-22: WithWindow sets the window on range queries only, with a 15s step
+// that grows with long windows.
+func TestWithWindowSetsRangeQueriesOnly(t *testing.T) {
+	start := time.Date(2026, 11, 7, 10, 0, 0, 0, time.UTC)
+	qs := []PromQuery{{Name: "a_bucket", Expr: "a_bucket", Range: true}, {Name: "up", Expr: "up"}}
+	got := WithWindow(qs, start, start.Add(time.Hour))
+	if !got[0].Start.Equal(start) || !got[0].End.Equal(start.Add(time.Hour)) || got[0].Step != 15*time.Second {
+		t.Fatalf("range query = %+v, want the window with a 15s step", got[0])
+	}
+	if !got[1].Start.IsZero() || !got[1].End.IsZero() || got[1].Step != 0 {
+		t.Fatalf("instant query = %+v, want no window", got[1])
+	}
+	if !qs[0].Start.IsZero() {
+		t.Fatalf("WithWindow changed its input: %+v", qs[0])
+	}
+	if long := WithWindow(qs, start, start.Add(48*time.Hour)); long[0].Step != 172*time.Second {
+		t.Fatalf("48h window step = %s, want 2m52s", long[0].Step)
+	}
+}
+
+// AC-22: a range query reads query_range over its window, and a series whose
+// first point comes after the window start (its process started inside the
+// window) is led by its value at the start: 0 for counters and max gauges, -1
+// for min gauges. Without a window the query runs as an instant query.
+func TestPrometheusScraperRangeQueryLeadsSeriesBornInTheWindow(t *testing.T) {
+	start := time.Unix(1700000000, 0)
+	var gotStart, gotEnd, gotStep string
+	var instant int
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/query_range", func(w http.ResponseWriter, r *http.Request) {
+		gotStart, gotEnd, gotStep = r.URL.Query().Get("start"), r.URL.Query().Get("end"), r.URL.Query().Get("step")
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"matrix","result":[
+			{"metric":{"__name__":"x_seconds_bucket","le":"1"},"values":[[1700000000,"2"],[1700000015,"5"]]},
+			{"metric":{"__name__":"x_seconds_bucket","le":"+Inf"},"values":[[1700000015,"3"],[1700000030,"4"]]},
+			{"metric":{"__name__":"x_min_seconds"},"values":[[1700000030,"0.2"]]},
+			{"metric":{"__name__":"x_level"},"values":[[1700000030,"7"]]}
+		]}}`))
+	})
+	mux.HandleFunc("/api/v1/query", func(w http.ResponseWriter, r *http.Request) {
+		instant++
+		_, _ = w.Write([]byte(`{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1700000000,"1"]}]}}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	scraper := &PrometheusScraper{BaseURL: srv.URL, Client: srv.Client()}
+
+	q := WithWindow([]PromQuery{{Name: "x", Expr: "x", Range: true}}, start, start.Add(30*time.Second))[0]
+	res, err := scraper.Query(context.Background(), q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotStart != "1700000000" || gotEnd != "1700000030" || gotStep != "15" {
+		t.Fatalf("query_range start=%s end=%s step=%s", gotStart, gotEnd, gotStep)
+	}
+	want := map[string][]float64{"1": {2, 5}, "+Inf": {0, 3, 4}, "min": {-1, 0.2}, "level": {7}}
+	for _, ps := range res {
+		key := ps.Labels["le"]
+		switch {
+		case key != "":
+		case len(ps.Values) == 2:
+			key = "min"
+		default:
+			key = "level"
+		}
+		w := want[key]
+		if len(ps.Values) != len(w) {
+			t.Fatalf("series %s values = %v, want %v", key, ps.Values, w)
+		}
+		for i := range w {
+			if ps.Values[i] != w[i] {
+				t.Fatalf("series %s values = %v, want %v", key, ps.Values, w)
+			}
+		}
+	}
+	if len(res) != len(want) {
+		t.Fatalf("got %d series, want %d", len(res), len(want))
+	}
+
+	if _, err := scraper.Query(context.Background(), PromQuery{Name: "x", Expr: "x", Range: true}); err != nil || instant != 1 {
+		t.Fatalf("range query without a window: err=%v instant calls=%d, want one instant query", err, instant)
+	}
+}
