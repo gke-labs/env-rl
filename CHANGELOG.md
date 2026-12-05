@@ -14,6 +14,16 @@ user needs to know across them.
   protocol raises `ValueError` at acquire, before the task's create. Tasks
   without a policy create as before
   (docs/plans/fleet-sdk/egress-policy.md, FL-20, FL-21).
+- Go client: `ClientOptions.MetricsRegisterer` also registers the Python
+  client's `ate_env_client_ttfi_seconds`, `ate_env_client_grade_seconds`,
+  `ate_env_client_read_file_seconds` and `ate_env_client_write_file_seconds`
+  (`{status,source}`, `source="direct"`), and the
+  `ate_env_client_<op>_{max,min}_seconds` gauges of every client histogram.
+  The first command of an `Env` from `Create` or `Fork` records `ttfi` from
+  that call. `ShellRequest.Phase` `"grade"` makes `Run` record `grade`.
+  `ReadFile` records `read_file` when the reader ends, `WriteFile` and
+  `WriteFileAt` record `write_file`. `metric_families.json` lists the gauges,
+  and both clients' parity tests check them (#109).
 - `ate-env-api --default-egress-policy-file` names a file with one egress
   policy, as the protobuf JSON of an `EgressPolicy`. `CreateEnvironment`
   without `egress_policy` then writes that policy before the environment's

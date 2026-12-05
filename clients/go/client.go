@@ -80,12 +80,22 @@ type ClientOptions struct {
 	TraceServiceName string
 
 	// MetricsRegisterer, when set, registers the client's Prometheus
-	// histograms on it: ate_env_client_exec_seconds{status},
-	// ate_env_client_suspend_seconds{status}, and
-	// ate_env_client_ready_to_first_command_seconds{status,source} with
-	// source="direct". Env.Run and Env.Shell observe
-	// ate_env_client_exec_seconds (a non-zero exit code still counts as
-	// status="ok"); Env.StartProcess and Process.Wait do not. Registration
+	// histograms on it, the families the Python client records:
+	// ate_env_client_exec_seconds{status},
+	// ate_env_client_suspend_seconds{status}, and, with source="direct",
+	// ate_env_client_{ready_to_first_command,ttfi,grade,read_file,write_file}_seconds{status,source}.
+	// Each histogram has two gauges with its labels,
+	// ate_env_client_<op>_max_seconds and ate_env_client_<op>_min_seconds,
+	// holding its largest and smallest observation. Env.Run and Env.Shell
+	// observe ate_env_client_exec_seconds (a non-zero exit code still counts
+	// as status="ok"); Env.StartProcess and Process.Wait do not. The first
+	// Run or StartProcess of an Env observes ready_to_first_command, and
+	// ttfi (from the Create or Fork call) on an Env that Create or Fork
+	// returned. Run with ShellRequest.Phase "grade" also observes
+	// ate_env_client_grade_seconds, with status="error" on an error or a
+	// timeout. ReadFile observes read_file once the reader ends (EOF, an
+	// error or Close), WriteFile and WriteFileAt observe write_file. Those
+	// four families record status "ok" or "error". Registration
 	// is idempotent per registry, so two Clients sharing one registerer
 	// share the collectors; NewClient returns an error if a conflicting
 	// collector (another type, label set or order, or bucket list) is
@@ -263,6 +273,7 @@ func (c *Client) withAuth(ctx context.Context) context.Context {
 // starts it using the gRPC EnvironmentService. The returned Env keeps the
 // connection the call went on (see ClientOptions.Connections).
 func (c *Client) Create(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (_ *Env, err error) {
+	asked := time.Now()
 	ctx, span := c.tracer.startRPC(ctx, opCreateEnvironment, "CreateEnvironment",
 		AttrActorName.String(req.GetId()),
 		AttrAtespace.String(req.GetAtespace()),
@@ -281,7 +292,9 @@ func (c *Client) Create(ctx context.Context, req *ateenvv1alpha.CreateEnvironmen
 		AttrAtespace.String(created.GetAtespace()),
 		AttrTemplateName.String(created.GetTemplate().GetName()),
 		AttrTemplateAtespace.String(created.GetTemplate().GetAtespace()))
-	return c.envOn(cn, created.GetAtespace(), created.GetId()), nil
+	e := c.envOn(cn, created.GetAtespace(), created.GetId())
+	e.askedAt = asked
+	return e, nil
 }
 
 // Get returns the environment's current status and configuration using the
@@ -428,6 +441,7 @@ func (c *Client) Fork(ctx context.Context, req *ateenvv1alpha.ForkEnvironmentReq
 }
 
 func (c *Client) fork(ctx context.Context, cn *conn, req *ateenvv1alpha.ForkEnvironmentRequest) (_ []*Env, err error) {
+	asked := time.Now()
 	ctx, span := c.tracer.startRPC(ctx, opForkEnvironment, "ForkEnvironment", AttrActorName.String(req.GetId()), AttrAtespace.String(req.GetAtespace()))
 	defer func() { endSpan(span, err) }()
 	resp, err := cn.env.ForkEnvironment(c.withAuth(ctx), req)
@@ -436,7 +450,9 @@ func (c *Client) fork(ctx context.Context, cn *conn, req *ateenvv1alpha.ForkEnvi
 	}
 	envs := make([]*Env, 0, len(resp.GetEnvironments()))
 	for _, e := range resp.GetEnvironments() {
-		envs = append(envs, c.envOn(c.pickEnv(), e.GetAtespace(), e.GetId()))
+		env := c.envOn(c.pickEnv(), e.GetAtespace(), e.GetId())
+		env.askedAt = asked
+		envs = append(envs, env)
 	}
 	return envs, nil
 

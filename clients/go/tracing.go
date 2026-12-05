@@ -636,15 +636,16 @@ func shellWords(s string) (tokens []shellToken, ok bool) {
 	return tokens, true
 }
 
-// spanReader counts the bytes read through it and ends its span on EOF, on a
-// read error or on Close, whichever comes first; ate_env.file.size is set
-// only when the stream reaches io.EOF without an error, matching
-// ate_env_rl.Env.read_file.
+// spanReader counts the bytes read through it and calls onEnd, which ends
+// its span, on EOF, on a read error or on Close, whichever comes first;
+// ate_env.file.size is set only when the stream reaches io.EOF without an
+// error, matching ate_env_rl.Env.read_file.
 type spanReader struct {
 	io.ReadCloser
-	span trace.Span
-	n    int64
-	once sync.Once
+	span  trace.Span
+	onEnd func(error)
+	n     int64
+	once  sync.Once
 }
 
 func (r *spanReader) Read(p []byte) (int, error) {
@@ -669,6 +670,6 @@ func (r *spanReader) finish(err error, complete bool) {
 		if complete && err == nil {
 			r.span.SetAttributes(AttrFileSize.Int64(r.n))
 		}
-		endSpan(r.span, err)
+		r.onEnd(err)
 	})
 }

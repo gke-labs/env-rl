@@ -158,11 +158,13 @@ spans carry its own `run`, `env` and `instance`.
   `source` labels, each histogram paired with exact
   `ate_env_client_<op>_{max,min}_seconds` gauges):
   the [Python client README](../clients/python/README.md#observability). In Go,
-  `ClientOptions.MetricsRegisterer` registers `ate_env_client_{exec,suspend}_seconds`
-  and `ate_env_client_ready_to_first_command_seconds` (`source="direct"`).
-  `Env.Run` and `Env.Shell` observe `ate_env_client_exec_seconds` (a non-zero
-  exit code counts as `status="ok"`); `Env.StartProcess` and `Process.Wait` do
-  not.
+  `ClientOptions.MetricsRegisterer` registers `ate_env_client_{exec,suspend}_seconds`,
+  `ate_env_client_{ready_to_first_command,ttfi,grade,read_file,write_file}_seconds`
+  (`source="direct"`) and their `{max,min}` gauges. `Env.Run` and `Env.Shell`
+  observe `ate_env_client_exec_seconds` (a non-zero exit code counts as
+  `status="ok"`); `Env.StartProcess` and `Process.Wait` do not. `ttfi` runs
+  from `Create` or `Fork` to the `Env`'s first command; `Run` with
+  `ShellRequest.Phase` `"grade"` also observes `grade`.
 
 Collectors register on the first metrics-enabled `Observer`, never at import,
 and the NeMo Gym provider never creates one, so a provider process has no
