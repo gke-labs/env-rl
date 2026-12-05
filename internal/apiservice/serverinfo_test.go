@@ -29,8 +29,8 @@ func TestGetServerInfoFeaturesFollowConfig(t *testing.T) {
 		info ServerInfo
 		want []string
 	}{
-		{"defaults", ServerInfo{}, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureForkEnvironment}},
-		{"port proxy", ServerInfo{PortProxy: true}, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureForkEnvironment, FeaturePortProxy}},
+		{"defaults", ServerInfo{}, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment}},
+		{"port proxy", ServerInfo{PortProxy: true}, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeaturePortProxy}},
 	}
 	for _, tc := range cases {
 		s := New(nil, "", "")
@@ -123,5 +123,17 @@ func TestSubstrateVersion(t *testing.T) {
 		if got := substrateVersion(tc.read); got != tc.want {
 			t.Errorf("%s: substrateVersion = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+// TestEG43ServerInfoListsEgressPolicyWait checks EG-43: GetServerInfo lists
+// the feature egress_policy_wait.
+func TestEG43ServerInfoListsEgressPolicyWait(t *testing.T) {
+	resp, err := New(nil, "", "").GetServerInfo(context.Background(), &ateenvv1alpha.GetServerInfoRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(resp.GetFeatures(), "egress_policy_wait") {
+		t.Errorf("features = %v, want egress_policy_wait", resp.GetFeatures())
 	}
 }

@@ -196,6 +196,10 @@ type manifestConfig struct {
 	// portProxyHostSuffix is the domain of the port proxy's hostname form
 	// (ate-env-api's -port-proxy-host-suffix); empty leaves the form off.
 	portProxyHostSuffix string
+	// egressPolicyCacheTTL is ate-env-api's -egress-policy-cache-ttl,
+	// rendered only when egressPolicyCacheTTLSet: 0 is a valid TTL.
+	egressPolicyCacheTTL    time.Duration
+	egressPolicyCacheTTLSet bool
 	// environmentMetadata turns on ate-env-api's store for the labels and
 	// the deadline of an environment: the server flag, a Role and a
 	// RoleBinding on ConfigMaps in the namespace, and the Kubernetes API
@@ -694,6 +698,10 @@ ate-env manifest workerpool`,
 			if err := mCfg.resolveImages(); err != nil {
 				return err
 			}
+			mCfg.egressPolicyCacheTTLSet = cmd.Flags().Changed("egress-policy-cache-ttl")
+			if mCfg.egressPolicyCacheTTL < 0 {
+				return fmt.Errorf("--egress-policy-cache-ttl %s: want 0 or more", mCfg.egressPolicyCacheTTL)
+			}
 			if _, err := hostcheck.New(mCfg.allowedHosts); err != nil {
 				return fmt.Errorf("--api-allowed-hosts: %w", err)
 			}
@@ -727,6 +735,7 @@ ate-env manifest workerpool`,
 	cmd.Flags().StringVar(&mCfg.authTokenSecret, "auth-token-secret", defaultAuthTokenSecret, "Kubernetes Secret (key 'token') mounted into ate-env-api; its value is the bearer token ate-env-api requires from callers. Create it with 'ate-env manifest auth-secret'")
 	cmd.Flags().BoolVar(&mCfg.insecureNoAuth, "insecure-no-auth", false, "deploy ate-env-api without a caller token: anyone who can reach its Service can create environments, run commands in them and reach their ports")
 	cmd.Flags().StringVar(&mCfg.listAtespaces, "list-environments-atespaces", "", "comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)")
+	cmd.Flags().DurationVar(&mCfg.egressPolicyCacheTTL, "egress-policy-cache-ttl", 0, "render ate-env-api's --egress-policy-cache-ttl: the TTL of the egress gateway's policy cache (Substrate's --egress-policy-cache-ttl), which the wait of SetEnvironmentEgressPolicy uses. Unset leaves the server's default, 10s, Substrate's default")
 	cmd.Flags().BoolVar(&mCfg.environmentMetadata, "environment-metadata", false, "let ate-env-api keep the labels and the deadline of an environment, which Substrate has no field for, in one ConfigMap for each such environment in its namespace (--environment-store=configmaps). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md")
 	cmd.Flags().StringVar(&mCfg.portProxyAtespaces, "port-proxy-atespaces", "", "comma-separated atespaces whose environments ate-env-api's port proxy forwards to, or * for any (defaults to ate-env)")
 	cmd.Flags().StringVar(&mCfg.portProxyHostSuffix, "port-proxy-host-suffix", "", "domain of two labels or more that turns on the hostname form of ate-env-api's port proxy: <port>-<id>.<domain> and <port>-<id>.<atespace>.<domain> reach an environment port; the manifest renders no Ingress, DNS record or certificate for it (off when empty)")
@@ -1537,6 +1546,9 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 	}
 	if cfg.environmentMetadata {
 		args = append(args, "-environment-store=configmaps")
+	}
+	if cfg.egressPolicyCacheTTLSet {
+		args = append(args, "-egress-policy-cache-ttl="+cfg.egressPolicyCacheTTL.String())
 	}
 	ports := []corev1.ContainerPort{{ContainerPort: cfg.apiPort}}
 	var podAnnotations map[string]string

@@ -55,6 +55,10 @@ const (
 	// writes it as the actor's Substrate egress policy, and
 	// SetEnvironmentEgressPolicy and GetEnvironmentEgressPolicy are served.
 	FeatureEgressPolicy = "egress_policy"
+	// FeatureEgressPolicyWait: SetEnvironmentEgressPolicy accepts
+	// wait_for_enforcement, and waits for the access a change removes to be
+	// enforced before it responds.
+	FeatureEgressPolicyWait = "egress_policy_wait"
 	// FeatureForkEnvironment: ForkEnvironment is served.
 	FeatureForkEnvironment = "fork_environment"
 	// FeatureDefaultEgressPolicy: the server runs with a default egress
@@ -92,7 +96,7 @@ func (s *Server) GetServerInfo(ctx context.Context, req *ateenvv1alpha.GetServer
 
 // features lists the optional features this server serves, in a fixed order.
 func (s *Server) features() []string {
-	f := []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureForkEnvironment}
+	f := []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment}
 	if s.Info.PortProxy {
 		f = append(f, FeaturePortProxy)
 	}

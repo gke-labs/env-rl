@@ -103,7 +103,13 @@ type EnvironmentServiceClient interface {
 	// NOT_FOUND when the environment does not exist or is deleted during the
 	// call, and ABORTED when concurrent writers kept changing the policy over
 	// a bounded number of attempts. A call during the CreateEnvironment of the
-	// same environment can race with its policy write.
+	// same environment can race with its policy write. With
+	// wait_for_enforcement, it returns once the access the change removes is
+	// enforced (see the field), DEADLINE_EXCEEDED when that takes longer than
+	// its bound, and FAILED_PRECONDITION when the guest predates
+	// NetworkService. The policy stays written in both cases. A server that
+	// does not list the feature "egress_policy_wait" refuses the field with
+	// INVALID_ARGUMENT.
 	SetEnvironmentEgressPolicy(ctx context.Context, in *SetEnvironmentEgressPolicyRequest, opts ...grpc.CallOption) (*SetEnvironmentEgressPolicyResponse, error)
 	// GetEnvironmentEgressPolicy returns the egress policy of an environment,
 	// with the port defaults applied. NOT_FOUND for an environment that does
@@ -373,7 +379,13 @@ type EnvironmentServiceServer interface {
 	// NOT_FOUND when the environment does not exist or is deleted during the
 	// call, and ABORTED when concurrent writers kept changing the policy over
 	// a bounded number of attempts. A call during the CreateEnvironment of the
-	// same environment can race with its policy write.
+	// same environment can race with its policy write. With
+	// wait_for_enforcement, it returns once the access the change removes is
+	// enforced (see the field), DEADLINE_EXCEEDED when that takes longer than
+	// its bound, and FAILED_PRECONDITION when the guest predates
+	// NetworkService. The policy stays written in both cases. A server that
+	// does not list the feature "egress_policy_wait" refuses the field with
+	// INVALID_ARGUMENT.
 	SetEnvironmentEgressPolicy(context.Context, *SetEnvironmentEgressPolicyRequest) (*SetEnvironmentEgressPolicyResponse, error)
 	// GetEnvironmentEgressPolicy returns the egress policy of an environment,
 	// with the port defaults applied. NOT_FOUND for an environment that does
