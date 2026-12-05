@@ -47,7 +47,7 @@
 #       --atenet-ca-file P       CA PEM bundle verifying atenet-router in --client go-direct (env: ATENET_CA_FILE)
 #       --atenet-server-name S   TLS SNI server name for atenet-router in --client go-direct (env: ATENET_SERVER_NAME)
 #       --ateapi-token-file P    Bearer token file for ateapi in --client go-direct (env: ATEAPI_TOKEN_FILE)
-#       --ateapi-ca-file P       CA PEM bundle verifying ateapi TLS in --client go-direct (env: ATEAPI_CA_FILE)
+#       --ateapi-ca-file P       CA PEM bundle verifying ateapi TLS for api.ate-system.svc in --client go-direct (env: ATEAPI_CA_FILE)
 #       --auth-token-file P      Bearer token file for ate-env-api in local mode (env: AUTH_TOKEN_FILE)
 #       --api-service NAME       In-cluster ate-env-api Service name (env: API_SERVICE; default: ate-env-api)
 #       --python-bin PATH        Python interpreter for local --client python runs (env: PYTHON_BIN; default: python3)

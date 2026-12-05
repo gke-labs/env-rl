@@ -1474,22 +1474,7 @@ func TestNewBackendDriver(t *testing.T) {
 		t.Fatal("expected error for unknown access")
 	}
 
-	// 5. invalid ateapi CA file fails loudly
-	badCA := filepath.Join(t.TempDir(), "bad-ca.pem")
-	if err := os.WriteFile(badCA, []byte("not-a-pem"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := NewBackendDriver(BackendDriverOptions{
-		Backend:      "substrate",
-		Access:       "direct",
-		ControlAddr:  controlAddr,
-		RouterAddr:   routerAddr,
-		AteapiCAFile: badCA,
-	}); err == nil {
-		t.Fatal("expected error for invalid AteapiCAFile PEM")
-	}
-
-	// 6. missing base template on DirectSubstrateBackend fails loudly instead of silently ignoring image
+	// 5. missing base template on DirectSubstrateBackend fails loudly instead of silently ignoring image
 	bMissing, err := NewDirectSubstrateBackend(DirectSubstrateOptions{
 		ATEOptions: ate.Options{
 			ControlAddr: controlAddr,

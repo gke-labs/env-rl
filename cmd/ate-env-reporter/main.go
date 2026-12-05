@@ -83,7 +83,7 @@ func main() {
 	if (*bucket == "") == (*outDir == "") {
 		log.Fatal("set one of -bucket and -out-dir")
 	}
-	controlTLS, err := ate.ControlTLSConfig(flag.CommandLine, *ateapiCAFile, *ateapiServerName)
+	controlTLS, err := ate.ControlTLSConfig(flag.CommandLine, "skip-verify", *ateapiCAFile, *ateapiServerName)
 	if err != nil {
 		log.Fatalf("control plane TLS: %v", err)
 	}

@@ -17,40 +17,46 @@ package ate
 import (
 	"flag"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/agent-substrate/env/internal/internaltest/testcerts"
 )
 
-// TestControlTLSConfig checks AE-16 and FS-20. Without -ateapi-ca-file it
-// returns no configuration, so -skip-verify decides. With it, it returns a
-// configuration that verifies. A missing file fails. An explicit
-// -skip-verify=true next to it fails, and the default or an explicit false
-// does not.
+// TestControlTLSConfig checks AE-16, FS-20 and SL-20. Without
+// -ateapi-ca-file it returns no configuration, so the skip flag decides.
+// With it, it returns a configuration that verifies. A missing file fails.
+// The skip flag the caller names (-skip-verify in ate-env-api and
+// ate-env-reporter, -ateapi-skip-verify in swebench-loader) set explicitly to
+// true next to it fails, and its default or an explicit false does not.
 func TestControlTLSConfig(t *testing.T) {
 	ca := testcerts.NewAuthority(t, "test servicedns")
 	trust := testcerts.WriteFile(t, t.TempDir(), "trust-bundle.pem", ca.PEM)
-	newFlags := func(args ...string) *flag.FlagSet {
-		fs := flag.NewFlagSet("ate-env-api", flag.ContinueOnError)
-		fs.Bool("skip-verify", true, "")
-		if err := fs.Parse(args); err != nil {
-			t.Fatal(err)
-		}
-		return fs
-	}
-	if cfg, err := ControlTLSConfig(newFlags(), "", DefaultControlServerName); cfg != nil || err != nil {
-		t.Errorf("no CA file: %v, %v, want nil, nil", cfg, err)
-	}
-	for _, args := range [][]string{nil, {"-skip-verify=false"}} {
-		cfg, err := ControlTLSConfig(newFlags(args...), trust, DefaultControlServerName)
-		if err != nil || cfg == nil || cfg.ServerName != DefaultControlServerName || cfg.VerifyConnection == nil {
-			t.Errorf("%v with a CA file: %+v, %v, want a verifying configuration for %s", args, cfg, err, DefaultControlServerName)
-		}
-	}
-	if _, err := ControlTLSConfig(newFlags("-skip-verify=true"), trust, DefaultControlServerName); err == nil {
-		t.Error("explicit -skip-verify=true with a CA file: want an error")
-	}
-	if _, err := ControlTLSConfig(newFlags(), filepath.Join(t.TempDir(), "missing.pem"), DefaultControlServerName); err == nil {
-		t.Error("missing CA file: want an error")
+	for _, skipFlag := range []string{"skip-verify", "ateapi-skip-verify"} {
+		t.Run(skipFlag, func(t *testing.T) {
+			newFlags := func(args ...string) *flag.FlagSet {
+				fs := flag.NewFlagSet("test", flag.ContinueOnError)
+				fs.Bool(skipFlag, true, "")
+				if err := fs.Parse(args); err != nil {
+					t.Fatal(err)
+				}
+				return fs
+			}
+			if cfg, err := ControlTLSConfig(newFlags(), skipFlag, "", DefaultControlServerName); cfg != nil || err != nil {
+				t.Errorf("no CA file: %v, %v, want nil, nil", cfg, err)
+			}
+			for _, args := range [][]string{nil, {"-" + skipFlag + "=false"}} {
+				cfg, err := ControlTLSConfig(newFlags(args...), skipFlag, trust, DefaultControlServerName)
+				if err != nil || cfg == nil || cfg.ServerName != DefaultControlServerName || cfg.VerifyConnection == nil {
+					t.Errorf("%v with a CA file: %+v, %v, want a verifying configuration for %s", args, cfg, err, DefaultControlServerName)
+				}
+			}
+			if _, err := ControlTLSConfig(newFlags("-"+skipFlag+"=true"), skipFlag, trust, DefaultControlServerName); err == nil || !strings.Contains(err.Error(), "-"+skipFlag+"=true") {
+				t.Errorf("explicit -%s=true with a CA file: %v, want an error naming it", skipFlag, err)
+			}
+			if _, err := ControlTLSConfig(newFlags(), skipFlag, filepath.Join(t.TempDir(), "missing.pem"), DefaultControlServerName); err == nil {
+				t.Error("missing CA file: want an error")
+			}
+		})
 	}
 }
