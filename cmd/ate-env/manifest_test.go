@@ -2245,3 +2245,25 @@ func TestManifestDomainsAndNodeSelectorValidation(t *testing.T) {
 		})
 	}
 }
+
+// TestEG50ManifestEgressPolicyCacheTTL checks EG-50: --egress-policy-cache-ttl
+// renders the same flag on the ate-env-api container, 0 included, leaves it
+// off when unset, and refuses a negative value.
+func TestEG50ManifestEgressPolicyCacheTTL(t *testing.T) {
+	out, err := runManifest(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "egress-policy-cache-ttl") {
+		t.Errorf("a manifest without --egress-policy-cache-ttl sets the server flag:\n%s", out)
+	}
+	for flag, want := range map[string]string{"3s": "-egress-policy-cache-ttl=3s", "0": "-egress-policy-cache-ttl=0s", "1m30s": "-egress-policy-cache-ttl=1m30s"} {
+		out, err := runManifest(t, "--egress-policy-cache-ttl="+flag)
+		if err != nil || !strings.Contains(out, "- "+want+"\n") {
+			t.Errorf("--egress-policy-cache-ttl=%s: err %v, want %q in the ate-env-api args:\n%s", flag, err, want, out)
+		}
+	}
+	if _, err := runManifest(t, "--egress-policy-cache-ttl=-1s"); err == nil || !strings.Contains(err.Error(), "--egress-policy-cache-ttl") {
+		t.Errorf("--egress-policy-cache-ttl=-1s: err %v, want one that names the flag", err)
+	}
+}

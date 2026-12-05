@@ -216,7 +216,13 @@ class EnvironmentServiceServicer:
         NOT_FOUND when the environment does not exist or is deleted during the
         call, and ABORTED when concurrent writers kept changing the policy over
         a bounded number of attempts. A call during the CreateEnvironment of the
-        same environment can race with its policy write.
+        same environment can race with its policy write. With
+        wait_for_enforcement, it returns once the access the change removes is
+        enforced (see the field), DEADLINE_EXCEEDED when that takes longer than
+        its bound, and FAILED_PRECONDITION when the guest predates
+        NetworkService. The policy stays written in both cases. A server that
+        does not list the feature "egress_policy_wait" refuses the field with
+        INVALID_ARGUMENT.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

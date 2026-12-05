@@ -331,20 +331,32 @@ class ForkEnvironmentResponse(_message.Message):
     def __init__(self, environments: _Optional[_Iterable[_Union[Environment, _Mapping]]] = ..., source_tag: _Optional[str] = ...) -> None: ...
 
 class SetEnvironmentEgressPolicyRequest(_message.Message):
-    __slots__ = ("id", "atespace", "egress_policy")
+    __slots__ = ("id", "atespace", "egress_policy", "wait_for_enforcement")
     ID_FIELD_NUMBER: _ClassVar[int]
     ATESPACE_FIELD_NUMBER: _ClassVar[int]
     EGRESS_POLICY_FIELD_NUMBER: _ClassVar[int]
+    WAIT_FOR_ENFORCEMENT_FIELD_NUMBER: _ClassVar[int]
     id: str
     atespace: str
     egress_policy: EgressPolicy
-    def __init__(self, id: _Optional[str] = ..., atespace: _Optional[str] = ..., egress_policy: _Optional[_Union[EgressPolicy, _Mapping]] = ...) -> None: ...
+    wait_for_enforcement: bool
+    def __init__(self, id: _Optional[str] = ..., atespace: _Optional[str] = ..., egress_policy: _Optional[_Union[EgressPolicy, _Mapping]] = ..., wait_for_enforcement: _Optional[bool] = ...) -> None: ...
 
 class SetEnvironmentEgressPolicyResponse(_message.Message):
-    __slots__ = ("egress_policy",)
+    __slots__ = ("egress_policy", "enforcement")
     EGRESS_POLICY_FIELD_NUMBER: _ClassVar[int]
+    ENFORCEMENT_FIELD_NUMBER: _ClassVar[int]
     egress_policy: EgressPolicy
-    def __init__(self, egress_policy: _Optional[_Union[EgressPolicy, _Mapping]] = ...) -> None: ...
+    enforcement: EgressEnforcement
+    def __init__(self, egress_policy: _Optional[_Union[EgressPolicy, _Mapping]] = ..., enforcement: _Optional[_Union[EgressEnforcement, _Mapping]] = ...) -> None: ...
+
+class EgressEnforcement(_message.Message):
+    __slots__ = ("probed_hostnames", "waited")
+    PROBED_HOSTNAMES_FIELD_NUMBER: _ClassVar[int]
+    WAITED_FIELD_NUMBER: _ClassVar[int]
+    probed_hostnames: _containers.RepeatedScalarFieldContainer[str]
+    waited: _duration_pb2.Duration
+    def __init__(self, probed_hostnames: _Optional[_Iterable[str]] = ..., waited: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class GetEnvironmentEgressPolicyRequest(_message.Message):
     __slots__ = ("id", "atespace")

@@ -107,6 +107,13 @@ type Server struct {
 	// environment. The -default-egress-policy-file flag sets it, from
 	// ParseDefaultEgressPolicy. Set it before the server serves.
 	DefaultEgressPolicy *ateenvv1alpha.EgressPolicy
+	// EgressPolicyCacheTTL is the TTL of the egress gateway's policy cache
+	// (Substrate's --egress-policy-cache-ttl), which bounds how long the
+	// gateway decides new connections with a replaced policy. The wait of
+	// SetEnvironmentEgressPolicy uses it (EG-37). New sets
+	// DefaultEgressPolicyCacheTTL, and zero is a valid TTL. The
+	// -egress-policy-cache-ttl flag sets it.
+	EgressPolicyCacheTTL time.Duration
 	// ListEnvironmentsAtespaces, when set, are the only atespaces
 	// ListEnvironments reads; a request for another is PermissionDenied,
 	// before any other check and any read of the control plane. Empty means
@@ -164,12 +171,13 @@ func New(client *ate.Client, routerAddr, hostSuffix string) *Server {
 	routerAddr = strings.TrimPrefix(routerAddr, "http://")
 	routerAddr = strings.TrimPrefix(routerAddr, "https://")
 	return &Server{
-		client:            client,
-		routerAddr:        routerAddr,
-		hostSuffix:        hostSuffix,
-		WakeBudget:        DefaultWakeBudget,
-		WakeRunningBudget: DefaultWakeRunningBudget,
-		awakeEnvs:         newBoundedAwakeCache(defaultAwakeCapacity, defaultAwakeTTL),
+		client:               client,
+		routerAddr:           routerAddr,
+		hostSuffix:           hostSuffix,
+		WakeBudget:           DefaultWakeBudget,
+		WakeRunningBudget:    DefaultWakeRunningBudget,
+		EgressPolicyCacheTTL: DefaultEgressPolicyCacheTTL,
+		awakeEnvs:            newBoundedAwakeCache(defaultAwakeCapacity, defaultAwakeTTL),
 	}
 }
 
@@ -1147,37 +1155,13 @@ func (s *Server) pickPooledRouterConn() (*grpc.ClientConn, error) {
 // with "invalid actor reference"), and it would let a client pass routing
 // headers through the proxy. Nothing in the guest reads caller metadata.
 func (s *Server) guestSession(ctx context.Context, atespace, id string, forceWake bool) (*grpc.ClientConn, context.Context, func(), bool, error) {
-	if s.routerAddr == "" {
-		return nil, nil, noopClose, false, status.Error(codes.FailedPrecondition, "router address not configured for guest operations")
-	}
 	if atespace == "" {
 		atespace = DefaultAtespace
 	}
 	targetActor := atespace + "/" + id
-
-	var (
-		conn    *grpc.ClientConn
-		outCtx  context.Context
-		closeFn func()
-		err     error
-	)
-	if s.RouterPoolSize > 0 {
-		conn, err = s.pickPooledRouterConn()
-		if err != nil {
-			return nil, nil, noopClose, false, err
-		}
-		outCtx = context.WithValue(ctx, targetActorCtxKey{}, targetActor)
-		closeFn = noopClose
-	} else {
-		if s.isRouterClosed() {
-			return nil, nil, noopClose, false, status.Error(codes.Unavailable, "server is closed")
-		}
-		conn, err = s.dialEphemeralRouterConn(targetActor)
-		if err != nil {
-			return nil, nil, noopClose, false, status.Errorf(codes.Internal, "dialing guest router for %s: %v", targetActor, err)
-		}
-		outCtx = ctx
-		closeFn = func() { _ = conn.Close() }
+	conn, outCtx, closeFn, err := s.routerConn(ctx, atespace, id)
+	if err != nil {
+		return nil, nil, noopClose, false, err
 	}
 
 	var wakeGen uint64
@@ -1198,6 +1182,33 @@ func (s *Server) guestSession(ctx context.Context, atespace, id string, forceWak
 		s.awakeEnvs.AddIfGen(targetActor, wakeGen)
 	}
 	return conn, outCtx, closeFn, false, nil
+}
+
+// routerConn prepares a router gRPC connection and outgoing context for the
+// guest of atespace/id, without a wake: guestSession adds the wake, and the
+// wait of SetEnvironmentEgressPolicy calls it directly so that its probes do
+// not resume an environment. The returned closeFn is always non-nil (a no-op
+// on error or when pooled).
+func (s *Server) routerConn(ctx context.Context, atespace, id string) (*grpc.ClientConn, context.Context, func(), error) {
+	if s.routerAddr == "" {
+		return nil, nil, noopClose, status.Error(codes.FailedPrecondition, "router address not configured for guest operations")
+	}
+	targetActor := atespace + "/" + id
+	if s.RouterPoolSize > 0 {
+		conn, err := s.pickPooledRouterConn()
+		if err != nil {
+			return nil, nil, noopClose, err
+		}
+		return conn, context.WithValue(ctx, targetActorCtxKey{}, targetActor), noopClose, nil
+	}
+	if s.isRouterClosed() {
+		return nil, nil, noopClose, status.Error(codes.Unavailable, "server is closed")
+	}
+	conn, err := s.dialEphemeralRouterConn(targetActor)
+	if err != nil {
+		return nil, nil, noopClose, status.Errorf(codes.Internal, "dialing guest router for %s: %v", targetActor, err)
+	}
+	return conn, ctx, func() { _ = conn.Close() }, nil
 }
 
 // routerCredentials are the transport credentials for the router: TLS with

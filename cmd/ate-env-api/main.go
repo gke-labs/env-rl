@@ -160,6 +160,7 @@ func main() {
 		ppAtespaces       = flag.String("port-proxy-atespaces", ate.DefaultAtespace, "comma-separated atespaces whose environments the port proxy forwards to, or * for any")
 		listAtespaces     = flag.String("list-environments-atespaces", listEnvironmentsAtespacesDefault, "comma-separated atespaces whose environments ListEnvironments returns, or * for any; a request for another atespace gets PermissionDenied")
 		defaultEgress     = flag.String("default-egress-policy-file", "", "file with the egress policy, as the protobuf JSON of an EgressPolicy, that CreateEnvironment writes for a request without egress_policy, before the environment's first wake; read once at start, and a file that is missing or not valid ends the process. Empty (the default) writes none, and Substrate denies all egress of such an environment. A request's egress_policy replaces this policy, also one with no rules. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md")
+		egressCacheTTL    = flag.Duration("egress-policy-cache-ttl", apiservice.DefaultEgressPolicyCacheTTL, "the TTL of the egress gateway's policy cache, Substrate's --egress-policy-cache-ttl: set it to the value of your egress gateway. SetEnvironmentEgressPolicy with wait_for_enforcement waits max(TTL + 5s, 7s) after a write that removes access. 0 is valid; a negative value ends the process")
 		ppOrigins         = flag.String("port-proxy-trusted-origins", "", "comma-separated browser origins (scheme://host[:port]) whose pages may use the port proxy's path form and hostname form, next to the request's own origin")
 		ppHostSuffix      = flag.String("port-proxy-host-suffix", "", "domain name of two labels or more that turns on the port proxy's hostname form: a request whose Host is <port>-<id>.<domain>, or <port>-<id>.<atespace>.<domain>, goes to that environment port with the caller checks of the path form. The domain and every name below it serve environment ports only, never the API. Wildcard DNS and TLS for it are provided in front of ate-env-api. Empty (the default) turns the form off")
 		ppHeaderTimeout   = flag.Duration("port-proxy-response-header-timeout", 0, "how long the port proxy waits for a daemon's response headers; 0 means no limit, and the caller's deadline applies")
@@ -207,6 +208,9 @@ func main() {
 	// not wait for Substrate to fail.
 	if err := checkEnvironmentStoreFlags(*environmentStore, *storeQPS, *storeBurst); err != nil {
 		log.Fatal(err)
+	}
+	if *egressCacheTTL < 0 {
+		log.Fatalf("--egress-policy-cache-ttl %s: want 0 or more", *egressCacheTTL)
 	}
 	defaultEgressPolicy, err := loadDefaultEgressPolicy(*defaultEgress, os.ReadFile)
 	if err != nil {
@@ -332,6 +336,7 @@ func main() {
 	apisvc.WarmMaxProbesPerNode = *warmMaxProbes
 	apisvc.ListEnvironmentsAtespaces = listScope
 	apisvc.DefaultEgressPolicy = defaultEgressPolicy
+	apisvc.EgressPolicyCacheTTL = *egressCacheTTL
 	apisvc.Info = apiservice.ServerInfo{
 		Version:   buildVersion(),
 		PortProxy: *atenetConn != "",

@@ -305,3 +305,41 @@ func TestEG33CheckEnvironmentEgressReplaysAfterStaleWake(t *testing.T) {
 		t.Errorf("ResolveHosts calls = %d (%v), want 3: the first call, the Unavailable one and its replay", len(calls), calls)
 	}
 }
+
+// TestEG49WaitOlderGuestFailsFastThroughRouter checks EG-49 over the router:
+// the wait's probe reaches a guest without NetworkService through the fake
+// router, and the call returns FailedPrecondition at once with the new
+// policy written. The guest gets no wake probe.
+func TestEG49WaitOlderGuestFailsFastThroughRouter(t *testing.T) {
+	te := newFullTestEnv(t)
+	registerNetworkGuest(t, te, "eg-49", nil)
+	tls := func(hosts ...string) *ateenvv1alpha.EgressPolicy {
+		return &ateenvv1alpha.EgressPolicy{Rules: []*ateenvv1alpha.EgressRule{{Protocol: &ateenvv1alpha.EgressRule_TlsPassthrough{TlsPassthrough: &ateenvv1alpha.TlsPassthroughRule{
+			Hostnames: hosts,
+			Ports:     &ateenvv1alpha.Ports{Numbers: []int32{443}},
+		}}}}}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := te.envClient.SetEnvironmentEgressPolicy(ctx, &ateenvv1alpha.SetEnvironmentEgressPolicyRequest{Id: "eg-49", EgressPolicy: tls("pypi.org", "blocked.example.com")}); err != nil {
+		t.Fatalf("SetEnvironmentEgressPolicy: %v", err)
+	}
+	start := time.Now()
+	_, err := te.envClient.SetEnvironmentEgressPolicy(ctx, &ateenvv1alpha.SetEnvironmentEgressPolicyRequest{Id: "eg-49", EgressPolicy: tls("pypi.org"), WaitForEnforcement: true})
+	if status.Code(err) != codes.FailedPrecondition || !strings.Contains(status.Convert(err).Message(), "NetworkService") {
+		t.Errorf("err = %v, want FailedPrecondition naming NetworkService", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("returned after %s, want at once", elapsed)
+	}
+	if _, total := te.router.GuestRequests("/ateenv.v1alpha.NetworkService/ResolveHosts"); total != 1 {
+		t.Errorf("router forwarded %d ResolveHosts calls, want 1", total)
+	}
+	if _, total := te.router.GuestRequests("/ateenv.v1alpha.ProcessService/GetProcess"); total != 0 {
+		t.Errorf("router forwarded %d wake probes, want 0", total)
+	}
+	got, err := te.envClient.GetEnvironmentEgressPolicy(ctx, &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "eg-49"})
+	if err != nil || !slices.Equal(got.GetEgressPolicy().GetRules()[0].GetTlsPassthrough().GetHostnames(), []string{"pypi.org"}) {
+		t.Errorf("GetEnvironmentEgressPolicy = %v, %v; want the new rules", got, err)
+	}
+}

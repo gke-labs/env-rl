@@ -30,6 +30,20 @@ user needs to know across them.
   `Env.egress_policy`). Both return the stored policy with the port defaults
   and raise the client's errors. The mock runtime raises
   `NotImplementedError` (docs/plans/fleet-sdk/egress-policy.md, FL-30).
+- `SetEnvironmentEgressPolicy` accepts `wait_for_enforcement`. The call then
+  returns once the access the change removes is enforced: each removed
+  hostname answers NXDOMAIN inside the environment, and the egress gateway's
+  policy cache has expired, `max(TTL + 5s, 7s)` after the write (15 seconds
+  with the default TTL). A change that removes nothing returns after the
+  write. The probes do not wake a suspended environment. The wait ends with
+  `DeadlineExceeded` at 60 seconds or 1 second before the caller's deadline,
+  and with `FailedPrecondition` on a guest without `NetworkService`. The
+  policy stays written in both cases. Connections opened before the change
+  stay open. The response reports the probed hostnames and the time waited.
+  `GetServerInfo` lists the feature `egress_policy_wait`.
+  `ate-env-api --egress-policy-cache-ttl` (default 10s) sets the gateway's TTL,
+  and `ate-env manifest --egress-policy-cache-ttl` renders it
+  (docs/plans/egress-policy/enforcement.md, EG-35 to EG-43, EG-49, EG-50).
 - `ate-env-api --default-egress-policy-file` names a file with one egress
   policy, as the protobuf JSON of an `EgressPolicy`. `CreateEnvironment`
   without `egress_policy` then writes that policy before the environment's
