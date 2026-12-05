@@ -36,7 +36,7 @@ from ate_env_rl import EnvironmentInfo
 from e2b import ConnectionConfig, SandboxInfo, SandboxState
 from packaging.version import Version
 
-from . import _core
+from . import _core, _network
 from ._settings import Settings
 from ._surface import bind, dual, guard, sdk_base, warn_timeout
 
@@ -113,10 +113,11 @@ def create(cls: type, _sandbox: None, args: tuple, kwargs: dict[str, Any]) -> Aw
     warn_timeout(values["timeout"])
     settings = Settings.from_env(values.get("sandbox_url"))
     _config(settings, "", values)  # an option the SDK refuses creates nothing
+    egress = _network.plan(values["allow_internet_access"], values["network"])
 
     async def go() -> Any:
         env_id = await _core.create(
-            settings, values["template"], values["envs"], values.get("request_timeout")
+            settings, values["template"], values["envs"], values.get("request_timeout"), egress
         )
         try:
             return _attach(cls, settings, env_id, values)

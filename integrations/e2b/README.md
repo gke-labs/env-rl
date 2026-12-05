@@ -50,13 +50,14 @@ export SUBSTRATE_ENV_API=127.0.0.1:7777        # host:port, http://host:port or 
 export SUBSTRATE_ENV_AUTH_TOKEN=<caller token> # when ate-env-api has one
 ```
 
-| Variable                      | Meaning                                                              | Default   |
-| ----------------------------- | -------------------------------------------------------------------- | --------- |
-| `SUBSTRATE_ENV_API`           | The `ate-env-api` endpoint. Required.                                |           |
-| `SUBSTRATE_ENV_AUTH_TOKEN`    | The caller token.                                                    | none      |
-| `SUBSTRATE_ENV_ATESPACE`      | The atespace of the environments.                                    | `ate-env` |
-| `SUBSTRATE_ENV_E2B_TEMPLATES` | E2B template names for registered templates, as `name=template,...`. | none      |
-| `SUBSTRATE_ENV_E2B_WAKE_WAIT` | Seconds that the port proxy holds a request to a waking environment. | `60`      |
+| Variable                            | Meaning                                                                                   | Default   |
+| ----------------------------------- | ----------------------------------------------------------------------------------------- | --------- |
+| `SUBSTRATE_ENV_API`                 | The `ate-env-api` endpoint. Required.                                                     |           |
+| `SUBSTRATE_ENV_AUTH_TOKEN`          | The caller token.                                                                         | none      |
+| `SUBSTRATE_ENV_ATESPACE`            | The atespace of the environments.                                                         | `ate-env` |
+| `SUBSTRATE_ENV_E2B_TEMPLATES`       | E2B template names for registered templates, as `name=template,...`.                      | none      |
+| `SUBSTRATE_ENV_E2B_WAKE_WAIT`       | Seconds that the port proxy holds a request to a waking environment.                      | `60`      |
+| `SUBSTRATE_ENV_E2B_INTERNET_ACCESS` | `allow-all`: the [internet access](#network) of a server without a default egress policy. | none      |
 
 `ate_env_e2b.Sandbox` is a subclass of `e2b.Sandbox`, and `ate_env_e2b.AsyncSandbox` of
 `e2b.AsyncSandbox`. `sandbox_id` is the environment id. The classes do not read `E2B_API_KEY` or
@@ -79,6 +80,7 @@ one address: a path, a query or a user in it is an error, and only `https` has a
 | `connect`                               | Wakes a suspended environment and returns when envd answers. `Sandbox.connect(sandbox_id)` works from another process.                                                                             |
 | `is_running`                            | Reads the environment's status first: it never wakes a suspended environment. `False` for one that is gone.                                                                                        |
 | `get_info`                              | The state and the template. `started_at` and `end_at` are the Unix epoch, and `cpu_count` and `memory_mb` are 0: ate-env has none of them.                                                         |
+| `allow_internet_access`, `network`      | The environment's egress policy at create; see [Network](#network).                                                                                                                                |
 | `commands`, `files`, `pty`, `git`       | The SDK's own code, on envd. Commands run as `root` in `/root`, which is envd's default; `user=` and `cwd=` on a call change them.                                                                 |
 
 ### Limits
@@ -119,6 +121,47 @@ one address: a path, a query or a user in it is an error, and only `https` has a
   used the classes, each call raises `SandboxException` at once. Make the first call after the fork,
   or start workers with the `spawn` or `forkserver` method.
 
+### Network
+
+`allow_internet_access` and `network` of `create` set the environment's egress policy. ate-env's
+policy is allow-only and by hostname, with no IP address or CIDR block, thus only some of E2B's
+shapes map. Every other shape raises `SandboxException` that names the entry or the key, and
+creates nothing.
+
+| `create` arguments                                                      | Egress of the sandbox                                                                                   |
+| ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| Neither                                                                 | The server default. On a server without one: the allow-all policy if configured, else no egress at all. |
+| `allow_internet_access=True`                                            | The server default. On a server without one: the allow-all policy if configured, else refused.          |
+| `allow_internet_access=False`, or `network={"deny_out": [ALL_TRAFFIC]}` | No egress: a policy with no rules.                                                                      |
+| `network={"deny_out": [ALL_TRAFFIC], "allow_out": [<hostnames>]}`       | HTTP on port 80 and TLS on port 443 to the hostnames, as E2B filters a hostname.                        |
+| `allow_internet_access=False, network={"allow_out": [<hostnames>]}`     | The same.                                                                                               |
+
+- **No internet by default.** On E2B a sandbox that names neither argument reaches the internet.
+  Here it gets the deployment's default: the default egress policy of `ate-env-api`
+  (`--default-egress-policy-file`, feature `default_egress_policy`), or no egress on a server
+  without one.
+- **`allow_internet_access=True`** gets the server default, whatever it allows, also a default with
+  few hosts or no rules. On a server without one, `create` fails with an error that names
+  `default_egress_policy` and `SUBSTRATE_ENV_E2B_INTERNET_ACCESS`.
+- **The allow-all policy.** `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all` sends `http` on `*` port
+  80 and `tls_passthrough` on `*` port 443, for both rows above, on a server without a default. A
+  server default wins over it. The policy reaches no port other than 80 and 443 and no IP address.
+  Another value of the variable raises `InvalidArgumentException`.
+- **Hostnames.** Each `allow_out` entry is lowercased, and repeats are dropped. `*.<name>` matches
+  one leftmost label here; E2B does not document the depth of its match. `*` allows every hostname.
+  An IP address, a CIDR block, a URL, a port, a trailing dot and more than 256 distinct hostnames
+  are refused. `allow_out` and `deny_out` can be lists or E2B's callable form.
+- **Refused shapes.** A `deny_out` entry other than `ALL_TRAFFIC` (`"0.0.0.0/0"`); `allow_out`
+  without the deny of all traffic, which allows everything on E2B; `allow_internet_access=True` with
+  a `network`; a `network` that neither denies all traffic nor allows a hostname (`{}`,
+  `{"deny_out": []}`, also with `allow_internet_access=False`); and the keys `rules`,
+  `egress_proxy`, `dns_servers`, `allow_public_traffic`, `mask_request_host` and `https_ports`.
+- **The server.** A create that sends a policy needs a server that lists the feature
+  `egress_policy`, else it fails and creates nothing. The classes read the features of the server
+  once per process and endpoint, when a create sends a policy or its policy depends on the server:
+  restart the program after the server's default policy changes.
+- `update_network` stays refused: the policy is the one of `create` for the life of the sandbox.
+
 ### What is refused
 
 The classes override public names of the SDK only, and refuse by default. Each refusal is a
@@ -130,11 +173,13 @@ The classes override public names of the SDK only, and refuse by default. Each r
   `get_mcp_url`, `get_mcp_token`.
 - Arguments: each argument with a value that is not `None` and not the SDK's default, except the
   ones below. An empty container is a value: `network={}` and `metadata={}` raise. At e2b 2.63 that
-  refuses `metadata`, `secure`, `allow_internet_access=False`, `mcp`, `network`, `iam`, `lifecycle`,
-  `volume_mounts` and `idempotency_key` of `create`; `on_resume="reboot"` of `connect`;
+  refuses `metadata`, `secure`, `mcp`, `iam`, `lifecycle`, `volume_mounts` and `idempotency_key`
+  of `create`, and the shapes of `allow_internet_access` and `network` that [Network](#network)
+  does not map; `on_resume="reboot"` of `connect`;
   `mode="filesystem"`, `keep_memory=False` and `strict=True` of `pause`; and the options `domain`,
   `api_url`, `headers`, `api_headers`, `proxy`, `retries` and `debug=True`.
-- Accepted: `template`, `timeout`, `envs`, `logger` and `allow_internet_access=True` of `create`;
+- Accepted: `template`, `timeout`, `envs`, `logger`, and the mapped shapes of
+  `allow_internet_access` and `network` of `create`;
   `timeout` and `logger` of `connect`; `keep_memory=True` and `mode="full"` of `pause`; and the
   options `request_timeout`, `sandbox_url`, `http_version`, `debug=False`, `api_key` and
   `validate_api_key`.
@@ -149,8 +194,8 @@ a required check.
 ### How it is tested
 
 - `make ci-e2b` runs the unit tests against a fake `ate-env-api` with a fake envd for `/health`,
-  `/init` and one process start: the lifecycle, the cleanup, the deadlines, the refusals and the
-  structure of the classes. No command, file or PTY call runs there.
+  `/init` and one process start: the lifecycle, the cleanup, the deadlines, the refusals, the
+  egress policy of `create` and the structure of the classes. No command, file or PTY call runs there.
 - The Kind E2E job runs [`tests/test_sandbox_e2e.py`](./tests/test_sandbox_e2e.py) on a cluster,
   under gVisor, through the port proxy on plaintext HTTP/1.1, with the public SDK calls only:
   - `create` with `envs`, and the `with` block;
@@ -162,7 +207,9 @@ a required check.
   - `pause`, then `Sandbox.connect(id)`: a file, a process and a watcher of before the pause;
   - `kill`, and `is_running`, `get_info` and a command after it;
   - the file calls in a musl image; the refusal of an image whose `USER` is not root;
-  - one command and one file call with `AsyncSandbox`.
+  - one command and one file call with `AsyncSandbox`;
+  - DNS lookups under the policy of `allow_internet_access=False` and of `network` with one allowed
+    hostname.
 - Not tested: an `https://` endpoint, HTTP/2, a data-plane call on a suspended environment, and
   the same program against E2B's cloud.
 

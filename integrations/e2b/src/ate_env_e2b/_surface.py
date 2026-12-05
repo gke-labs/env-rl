@@ -48,7 +48,9 @@ ALLOWED: dict[str, dict[str, Any]] = {
         "timeout": ANY,  # warns: nothing enforces it
         "envs": ANY,
         "logger": ANY,
-        "allow_internet_access": (True,),
+        # Mapped or refused by _network.plan, shape by shape.
+        "allow_internet_access": ANY,
+        "network": ANY,
     },
     "connect": {"timeout": ANY, "logger": ANY},
     "pause": {"keep_memory": (True,), "mode": ("full",)},
