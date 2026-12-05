@@ -66,6 +66,7 @@ from ..telemetry.tracing import (
 )
 from ..types import (
     DataPlaneEndpoint,
+    EgressPolicy,
     EnvironmentSpec,
     EnvironmentStatus,
     GoldenSnapshotState,
@@ -1029,8 +1030,13 @@ class SubstrateBackendDriver(BackendDriver):
         run_id: str,
         timeout_s: float = 180.0,
         rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> RawSandboxInstance:
         """Acquire a live sandbox instance within timeout_s.
+
+        With ``egress_policy`` set, the acquire always cold-creates and sends
+        the policy on the create (FL-20): the warm pools hold only sandboxes
+        created without a policy, and a recycle deletes such a sandbox.
 
         An acquire that times out or is cancelled while its create() is in
         flight leaves the environment, if the create landed, to the driver:
@@ -1050,7 +1056,12 @@ class SubstrateBackendDriver(BackendDriver):
                 try:
                     with metrics.timed("acquire"):
                         instance = await asyncio.wait_for(
-                            self._acquire_internal(template_id, run_id, rootfs_image=rootfs_image),
+                            self._acquire_internal(
+                                template_id,
+                                run_id,
+                                rootfs_image=rootfs_image,
+                                egress_policy=egress_policy,
+                            ),
                             timeout=to_s,
                         )
                 except asyncio.TimeoutError as e:
@@ -1081,6 +1092,7 @@ class SubstrateBackendDriver(BackendDriver):
         template_id: str,
         run_id: str,
         rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> RawSandboxInstance:
         """Acquire or claim an environment.
 
@@ -1099,7 +1111,9 @@ class SubstrateBackendDriver(BackendDriver):
                 if entry_teardowns is None:
                     entry_teardowns = teardowns
                 warm_list = self._warm_paused_pool.get(pool_key)
-                if warm_list:
+                # The pools hold sandboxes created without a policy, so a
+                # task with one never claims from them.
+                if warm_list and egress_policy is None:
                     actor_id = warm_list.pop()
 
             if actor_id:
@@ -1240,6 +1254,7 @@ class SubstrateBackendDriver(BackendDriver):
                                 atespace=self.atespace,
                                 rootfs_image=rootfs_image,
                                 worker_selector=self.worker_selector_for(rootfs_image),
+                                egress_policy=egress_policy,
                             )
                             last_err = None
                             break
@@ -1297,6 +1312,7 @@ class SubstrateBackendDriver(BackendDriver):
 
         instance = self._make_instance(actor_id, template_id, run_id, rootfs_image=rootfs_image)
         instance.metadata["claim_source"] = claim_source
+        instance.egress_policy = egress_policy
         with self._lock:
             if self._run_reaped_since(run_id, entry_teardowns):
                 # The run's own reap overlapped this acquire (during an earlier
@@ -1316,10 +1332,15 @@ class SubstrateBackendDriver(BackendDriver):
         run_id: str,
         timeout_s: float = 180.0,
         rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> RawSandboxInstance:
         return self._sync(
             self.acquire_async(
-                template_id, run_id, timeout_s=timeout_s, rootfs_image=rootfs_image
+                template_id,
+                run_id,
+                timeout_s=timeout_s,
+                rootfs_image=rootfs_image,
+                egress_policy=egress_policy,
             )
         )
 
@@ -2050,7 +2071,9 @@ class SubstrateBackendDriver(BackendDriver):
             instance = self._owned_actors.pop(instance_id, None)
             teardowns = self._teardowns
 
-        if recycle and instance:
+        # The pools hold sandboxes created without a policy, so a recycle
+        # deletes one created with a policy.
+        if recycle and instance and instance.egress_policy is None:
             try:
                 await self._client_for(instance_id).suspend(instance_id, atespace=self.atespace)
                 pool_key = (instance.template_id, instance.rootfs_image)

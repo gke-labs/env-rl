@@ -18,7 +18,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from typing import Any
 
-from ..types import EnvironmentSpec, RawSandboxInstance, TeardownReport
+from ..types import EgressPolicy, EnvironmentSpec, RawSandboxInstance, TeardownReport
 
 # How many runs a driver keeps reap targets for, for verify_teardown (FL-18).
 # A reap cannot tell whether a verify follows, so each one records; past this
@@ -123,8 +123,14 @@ class BackendDriver(ABC):
         run_id: str,
         timeout_s: float = 180.0,
         rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> RawSandboxInstance:
-        """Instantly claim a sandbox instance from warm pool or golden."""
+        """Instantly claim a sandbox instance from warm pool or golden.
+
+        A create sends ``egress_policy`` when set (FL-20). The fleet passes the
+        keyword only for a task with a policy, so a driver without it keeps
+        working for tasks without one.
+        """
 
     @abstractmethod
     def release(self, instance_id: str, recycle: bool = False) -> None:

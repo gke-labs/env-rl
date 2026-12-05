@@ -7,6 +7,13 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- Python fleet: `Task.egress_policy` is sent as the `egress_policy` of the
+  task's create, on `SandboxFleet` and `AsyncSandboxFleet`. A task with a
+  policy is always cold-created, since the warm pools hold sandboxes created
+  without one, and a recycle deletes its sandbox. A rule with more than one
+  protocol raises `ValueError` at acquire, before the task's create. Tasks
+  without a policy create as before
+  (docs/plans/fleet-sdk/egress-policy.md, FL-20, FL-21).
 - `ate-env-api --default-egress-policy-file` names a file with one egress
   policy, as the protobuf JSON of an `EgressPolicy`. `CreateEnvironment`
   without `egress_policy` then writes that policy before the environment's

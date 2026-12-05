@@ -574,6 +574,35 @@ def _egress_policy_from_pb(pb: env_pb2.EgressPolicy) -> EgressPolicy:
     return EgressPolicy(rules=tuple(rules))
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _egress_policy_key(policy: EgressPolicy | None) -> EgressPolicy | None:
+    """Return the canonical form of a policy, the key of its warm pool (FL-21).
+
+    The port defaults (80 for ``http``, 443 for ``https``) are filled in, the
+    hostnames and port numbers of each rule are sorted, and the rules are
+    sorted by their deterministic proto serialization. None stays None, so no
+    policy and ``EgressPolicy()`` (deny-all) get different keys. A rule with
+    more than one protocol raises ``ValueError``, as on a send.
+    """
+    if policy is None:
+        return None
+    pb = _egress_policy_to_pb(policy)
+    for rule_pb in pb.rules:
+        which = rule_pb.WhichOneof("protocol")
+        if which is None:
+            continue
+        member_pb = getattr(rule_pb, which)
+        if which in _DEFAULT_PORTS and not member_pb.HasField("ports"):
+            member_pb.ports.numbers.append(_DEFAULT_PORTS[which])
+        member_pb.hostnames[:] = sorted(member_pb.hostnames)
+        if member_pb.HasField("ports"):
+            member_pb.ports.numbers[:] = sorted(member_pb.ports.numbers)
+    rules = sorted(pb.rules, key=lambda r: r.SerializeToString(deterministic=True))
+    return _egress_policy_from_pb(env_pb2.EgressPolicy(rules=rules))
+
+
 def _egress_host_check_from_pb(pb: env_pb2.EgressHostCheck) -> EgressHostCheck:
     which = pb.WhichOneof("result")
     if which == "addresses":
@@ -679,11 +708,17 @@ class Task:
             as rootfs_image to derive a template on the fly.
         metadata: Optional dictionary of arbitrary task metadata.
         template: Optional explicit ActorTemplate name override.
+        egress_policy: Optional egress policy that a cold create sends as
+            ``CreateEnvironment``'s ``egress_policy`` (FL-20). None sends no
+            policy: the server applies its default, or Substrate denies all
+            egress. A task with a policy is always cold-created, and a
+            recycle deletes its sandbox.
     """
     id: str
     image: str
     metadata: dict[str, Any] = field(default_factory=dict)
     template: str | None = None
+    egress_policy: EgressPolicy | None = None
 
 
 
@@ -760,6 +795,8 @@ class RawSandboxInstance:
     # Keyed by data-plane name matching FleetConfig.data_plane ("router", "grpc").
     data_planes: dict[str, DataPlaneEndpoint] = field(default_factory=dict)
     rootfs_image: str | None = None
+    # The egress policy of the create, None for a create without one (FL-20).
+    egress_policy: EgressPolicy | None = None
 
 
 @dataclass

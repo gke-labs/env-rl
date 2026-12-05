@@ -19,7 +19,13 @@ import pytest
 from ate_env_rl.async_fleet import AsyncSandboxFleet
 from ate_env_rl.backend.mock import MockBackendDriver
 from ate_env_rl.config import FleetConfig
-from ate_env_rl.types import Task
+from ate_env_rl.types import (
+    EgressPolicy,
+    EgressRule,
+    HttpsRule,
+    Task,
+    _egress_policy_to_pb,
+)
 
 
 @pytest.mark.asyncio
@@ -225,3 +231,56 @@ async def test_acquire_batch_partial_failure_releases_through_the_fleet():
     assert report.phases["release"][0] == 2
     assert fleet.backend.instances == {}
     fleet.close()
+
+
+async def test_fl35_async_cold_create_sends_task_policy(fake_stack):
+    # FL-35 for FL-20: AsyncSandboxFleet.acquire and acquire_batch send the
+    # task's policy on the create, cold-create such a task past a warm
+    # sandbox, and send no policy for a task without one.
+    client, fakes = fake_stack
+    image = "docker.io/library/python@sha256:" + "f" * 64
+    pypi = EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=("pypi.org",))),))
+    fleet = AsyncSandboxFleet(FleetConfig(backend="substrate", endpoint=client.endpoint))
+    try:
+        await fleet.warm_image(image, 1)
+        h = await fleet.acquire(Task(id="t-pypi", image=image, egress_policy=pypi))
+        req = fakes.environments.last_create_request
+        assert req.id == h.sandbox_id
+        assert req.egress_policy == _egress_policy_to_pb(pypi)
+        assert fleet.pool_size(image) == 1
+
+        batch = await fleet.acquire_batch(
+            [Task(id="t-b1", image=image, egress_policy=pypi), Task(id="t-b2", image=image)]
+        )
+        stored = fakes.environments.egress_policies
+        assert ("ate-env", batch[0].sandbox_id) in stored
+        assert ("ate-env", batch[1].sandbox_id) not in stored
+        # The task without a policy claimed the warm sandbox.
+        assert fleet.pool_size(image) == 0
+        # A recycle deletes a sandbox created with a policy.
+        await fleet.recycle(h)
+        assert ("ate-env", h.sandbox_id) not in fakes.environments.environments
+        assert fleet.pool_size(image) == 0
+        for handle in batch:
+            await fleet.release(handle)
+    finally:
+        await fleet.teardown()
+        fleet.close()
+
+
+async def test_fl35_async_policy_reaches_a_driver_without_acquire_async():
+    # FL-35 for FL-20: the to_thread path of a driver without acquire_async
+    # passes the policy, and passes no keyword for a task without one.
+    pypi = EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=("pypi.org",))),))
+    seen = []
+
+    class Recording(MockBackendDriver):
+        def acquire(self, template_id, run_id, timeout_s=180.0, rootfs_image=None, **kw):
+            seen.append(kw)
+            return super().acquire(template_id, run_id, timeout_s, rootfs_image)
+
+    fleet = AsyncSandboxFleet(driver=Recording())
+    assert not hasattr(fleet.backend, "acquire_async")
+    await fleet.release(await fleet.acquire(Task(id="t-pypi", image="img", egress_policy=pypi)))
+    await fleet.release(await fleet.acquire(Task(id="t-none", image="img")))
+    assert seen == [{"egress_policy": pypi}, {}]

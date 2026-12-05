@@ -29,7 +29,7 @@ from typing import Any
 
 from .config import FleetConfig
 from .errors import PreflightError
-from .fleet import SandboxFleet, _report, _skipped_checks, _wait_args
+from .fleet import SandboxFleet, _egress_kwargs, _report, _skipped_checks, _wait_args
 from .handle import SandboxHandle
 from .observability import Observer, RunReport, repo_family
 from .sources import FieldSpec, TaskSource
@@ -403,6 +403,7 @@ class AsyncSandboxFleet:
         # ttfi starts when the caller asked for a sandbox: before the slot
         # wait, which ran already and left its length in the context.
         acquire_started_at = time.monotonic() - (current_slot_wait_s.get() or 0.0)
+        egress = _egress_kwargs(task_obj)
         if task_obj.template:
             template_id = task_obj.template
             rootfs_image = None
@@ -417,7 +418,11 @@ class AsyncSandboxFleet:
                 image=task_obj.image,
             ):
                 raw_inst = await self.backend.acquire_async(
-                    template_id, self._fleet.run_id, timeout_s=to_s, rootfs_image=rootfs_image
+                    template_id,
+                    self._fleet.run_id,
+                    timeout_s=to_s,
+                    rootfs_image=rootfs_image,
+                    **egress,
                 )
         else:
             with task_context(
@@ -431,6 +436,7 @@ class AsyncSandboxFleet:
                     self._fleet.run_id,
                     timeout_s=to_s,
                     rootfs_image=rootfs_image,
+                    **egress,
                 )
 
         register_env_meta(
