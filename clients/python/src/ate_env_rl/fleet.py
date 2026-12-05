@@ -58,6 +58,7 @@ from .types import (
     RawSandboxInstance,
     Task,
     TeardownReport,
+    _egress_policy_key,
 )
 
 logger = logging.getLogger("ate_env_rl.fleet")
@@ -180,6 +181,18 @@ def _skipped_checks(images: Sequence[str], why: str) -> list[PreflightCheck]:
         *(PreflightCheck(f"image:{image}", "skipped", why) for image in images),
         PreflightCheck("placement", "skipped", why),
     ]
+
+
+def _egress_kwargs(task: Task) -> dict[str, Any]:
+    """The ``egress_policy`` keyword of the task's acquire on both fleets (FL-20).
+
+    Empty for a task without a policy, so a driver without the keyword keeps
+    working. Building the key refuses a rule with two protocols before any
+    create (FL-21).
+    """
+    if _egress_policy_key(task.egress_policy) is None:
+        return {}
+    return {"egress_policy": task.egress_policy}
 
 
 def _wait_args(timeout_s: Any, poll_s: Any) -> tuple[float, float]:
@@ -756,6 +769,7 @@ class SandboxFleet:
         # ttfi starts when the caller asked for a sandbox: before the strategy's
         # slot wait, which ran already and left its length in the context.
         acquire_started_at = time.monotonic() - (current_slot_wait_s.get() or 0.0)
+        egress = _egress_kwargs(task_obj)
         if task_obj.template:
             template_id = task_obj.template
             rootfs_image = None
@@ -767,7 +781,7 @@ class SandboxFleet:
             run_id=self.run_id, instance=task_obj.id, image=task_obj.image
         ):
             raw_inst = self.backend.acquire(
-                template_id, self.run_id, timeout_s=to_s, rootfs_image=rootfs_image
+                template_id, self.run_id, timeout_s=to_s, rootfs_image=rootfs_image, **egress
             )
         register_env_meta(
             raw_inst.instance_id,

@@ -236,6 +236,11 @@ if "egress_policy" in (await client.server_info()).features:
     await env.set_egress_policy(EgressPolicy())   # deny all egress
 ```
 
+In a fleet, `Task.egress_policy` gives a task its policy, which the fleet sends
+on the task's create. A task with a policy is always cold-created, since the
+warm pools hold sandboxes created without one, and a recycle deletes its
+sandbox. A task without a policy creates as before.
+
 `check_egress` resolves hostnames from inside the environment and returns one
 `EgressHostCheck` per hostname. `result == "nxdomain"` means that the policy
 blocks the name, or that the name does not exist. It checks DNS only, and it

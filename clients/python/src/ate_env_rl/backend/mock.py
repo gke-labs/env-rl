@@ -24,6 +24,7 @@ from ..errors import SandboxStartError
 from ..telemetry import metrics
 from ..telemetry.trace_recorder import current_slot_wait_s, is_measure_mode
 from ..types import (
+    EgressPolicy,
     EnvironmentSpec,
     EnvironmentStatus,
     PreflightCheck,
@@ -112,6 +113,7 @@ class MockBackendDriver(BackendDriver):
         run_id: str,
         timeout_s: float = 180.0,
         rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> RawSandboxInstance:
         start = time.monotonic()
         slot_wait_s = current_slot_wait_s.get() or 0.0
