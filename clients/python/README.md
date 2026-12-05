@@ -236,6 +236,11 @@ if "egress_policy" in (await client.server_info()).features:
     await env.set_egress_policy(EgressPolicy())   # deny all egress
 ```
 
+A fleet's `SandboxHandle` has `set_egress_policy` and `get_egress_policy`, with
+`_async` forms, which call these on the handle's environment. They raise
+`NotImplementedError` on the mock backend. A set returns once the server stored
+the policy, and a running sandbox applies it within seconds.
+
 `check_egress` resolves hostnames from inside the environment and returns one
 `EgressHostCheck` per hostname. `result == "nxdomain"` means that the policy
 blocks the name, or that the name does not exist. It checks DNS only, and it

@@ -36,7 +36,7 @@ from .telemetry.tracing import (
     set_attributes,
     start_span,
 )
-from .types import DataPlaneEndpoint, ExecResult, Task
+from .types import DataPlaneEndpoint, EgressPolicy, ExecResult, Task
 
 
 @dataclass
@@ -427,6 +427,34 @@ class SandboxHandle:
     ) -> ExecResult:
         """Run post-boot initialization script inside the guest container."""
         return self.runtime.initialize(init_script=init_script, cwd=cwd, timeout_s=timeout_s)
+
+    def set_egress_policy(self, policy: EgressPolicy) -> EgressPolicy:
+        """Store the egress policy of this sandbox's environment.
+
+        Returns the policy as stored, with the port defaults. The call returns
+        once the server stored the policy, and a running sandbox applies it
+        within seconds. Raises the client's errors (``InvalidArgumentError``
+        for a policy the server refuses), and ``NotImplementedError`` on a
+        runtime without egress support (the mock runtime).
+        """
+        return self.runtime.set_egress_policy(policy)
+
+    async def set_egress_policy_async(self, policy: EgressPolicy) -> EgressPolicy:
+        """Asynchronously store the egress policy; as ``set_egress_policy``."""
+        return await self.runtime.set_egress_policy_async(policy)
+
+    def get_egress_policy(self) -> EgressPolicy:
+        """Return the stored egress policy of this sandbox's environment.
+
+        Raises the client's errors (``NotFoundError`` for an environment with
+        no policy), and ``NotImplementedError`` on a runtime without egress
+        support.
+        """
+        return self.runtime.get_egress_policy()
+
+    async def get_egress_policy_async(self) -> EgressPolicy:
+        """Asynchronously return the stored egress policy; as ``get_egress_policy``."""
+        return await self.runtime.get_egress_policy_async()
 
     def _begin_release(self) -> bool:
         """Claim the release: False when it is done or another caller runs it."""
