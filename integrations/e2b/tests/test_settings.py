@@ -33,6 +33,7 @@ def _settings(monkeypatch: pytest.MonkeyPatch, **env: str) -> Settings:
         "SUBSTRATE_ENV_ATESPACE",
         "SUBSTRATE_ENV_E2B_TEMPLATES",
         "SUBSTRATE_ENV_E2B_WAKE_WAIT",
+        "SUBSTRATE_ENV_E2B_INTERNET_ACCESS",
     ):
         monkeypatch.delenv(name, raising=False)
     for name, value in {"SUBSTRATE_ENV_API": "127.0.0.1:7777", **env}.items():
