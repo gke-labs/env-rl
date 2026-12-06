@@ -32,8 +32,12 @@ works the same way.
   ```
 
 - Egress from the actors. Most tasks and every installed agent download packages
-  while they run; ate-env sets no egress policy, what an actor reaches follows the
-  Substrate defaults. Check once with a throwaway environment:
+  while they run. Terminal-Bench 2.0 tasks are `public`, and the provider refuses
+  to start them unless one of two settings opens the network: a default policy
+  on the server (`ate-env-api --default-egress-policy-file`, naming the hosts
+  tasks install from), or `HB_PUBLIC_POLICY=allow-all`, which allows ports 80
+  and 443 to every host. With a server default, check once with a throwaway
+  environment:
 
   ```bash
   ate-env create hb-probe --rootfs-image ubuntu@sha256:<digest>
@@ -116,7 +120,7 @@ examples/harbor/run-tb2.sh -p ./tb2/terminal-bench -a oracle -n 10
 
 `run-tb2.sh` is `harbor run` with the provider selected and its settings read
 from the environment (`HB_BUILD`, `HB_PLATFORM`, `HB_TEMPLATE`, `HB_ATESPACE`,
-`HB_WORKER_SELECTOR`, `SUBSTRATE_ENV_HARBOR_REGISTRY`); every flag is passed through. The `oracle`
+`HB_WORKER_SELECTOR`, `HB_PUBLIC_POLICY`, `SUBSTRATE_ENV_HARBOR_REGISTRY`); every flag is passed through. The `oracle`
 agent runs each task's reference solution and needs no model: its rewards are
 the dataset's ground truth, which makes it the right first run and the right
 comparison with Docker. With a model:
@@ -179,7 +183,8 @@ the actors on that cluster have no egress.
 | `cannot resolve '<image>' to a digest; does the image exist?` | `docker buildx imagetools inspect` found no such tag in the registry. Push the image or fix the tag in `task.toml`, or pin the digest. |
 | `FailedPrecondition: base actor template "harbor-c..." not found` | Register the class template (step 4). Under the `auto` policy this is a warning and the run goes on with `default-template`. |
 | The create succeeds, then `did not answer within 600s` | The nodes cannot pull the image from the registry, the image has no `sh`, or port 80 is taken inside it. Check the derived template's state and the worker pod logs. |
-| `apt-get` or `curl` fail inside the task | No egress from the actors (prerequisites). |
+| `network_mode='public' needs an ate-env-api that lists the feature 'default_egress_policy'` | The server has no default policy. Start `ate-env-api` with `--default-egress-policy-file`, or set `HB_PUBLIC_POLICY=allow-all` (prerequisites). |
+| `apt-get` or `curl` fail inside the task | The policy does not allow the task's hosts (prerequisites). |
 | Slow first trials of an image | The first trial creates the derived template and bakes its golden snapshot; `ate-env image-status --template <class-template> <image>` (the task's `harbor-c<cpus>-m<memory_mb>`, else `default-template`) shows the template and the golden state (`FAILED` names the reason). Run `run-tb2.sh warm` (step 5) before the run. |
 | The verifier fails at its first command with a permission error | The image runs as a non-root user and has no `sudo`; see the provider README's limits. |
 | A guest call hangs, then fails with `Unavailable` and `connection refused` | The router's allow-list is empty, thus the router serves no TLS listener. ate-setup does not check the list. Set it to ate-env-api's SPIFFE ID (root README, deployment guide). |

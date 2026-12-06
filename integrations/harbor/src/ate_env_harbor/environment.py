@@ -105,6 +105,11 @@ _COMPOSE_FILE = "docker-compose.yaml"
 _PREFLIGHT_TIMEOUT = 15.0
 # The server_info() feature a create with egress_policy needs (#71).
 _EGRESS_POLICY_FEATURE = "egress_policy"
+# The server_info() feature of a server that has a default policy for creates
+# without one (--default-egress-policy-file, #102).
+_DEFAULT_EGRESS_POLICY_FEATURE = "default_egress_policy"
+# The values of the public_policy kwarg.
+_ALLOW_ALL = "allow-all"
 # Substrate's limit on the hostnames of one egress rule.
 _MAX_RULE_HOSTNAMES = 256
 # One DNS-1123 label: lowercase alphanumerics and inner hyphens. The server's
@@ -170,6 +175,10 @@ class AteEnvEnvironment(BaseEnvironment):
       template's own selector, thus they narrow the template's pools and
       never widen them; empty keeps the template's pools. A key given twice,
       an empty item or a value that is not a string is a ``ValueError``.
+    - ``public_policy``: ``allow-all`` writes TLS on port 443 and HTTP on port
+      80 to every host for a ``public`` task. Unset, a ``public`` task gets the
+      server's default policy, and ``start`` fails on a server without one.
+      Another value is a ``ValueError``.
     """
 
     def __init__(
@@ -198,6 +207,7 @@ class AteEnvEnvironment(BaseEnvironment):
         tool_paths: str | list[str] | tuple[str, ...] | None = None,
         tool_paths_profile: str | None = DEFAULT_TOOL_PATHS_PROFILE,
         worker_selector: str | Mapping[str, str] | None = None,
+        public_policy: str | None = None,
         **kwargs: Any,
     ) -> None:
         self._api_url = api_url or os.environ.get(API_ENV) or DEFAULT_API_URL
@@ -217,6 +227,8 @@ class AteEnvEnvironment(BaseEnvironment):
         self._tool_paths = _parse_tool_paths(tool_paths)
         self._tool_paths_profile = str(tool_paths_profile) if tool_paths_profile else None
         self._worker_selector = parse_worker_selector(worker_selector)
+        _check_public_policy(public_policy)
+        self._public_policy = public_policy
         self._resolver = ImageResolver(
             registry=registry or os.environ.get(REGISTRY_ENV),
             build=self._build,
@@ -326,6 +338,8 @@ class AteEnvEnvironment(BaseEnvironment):
                 raise ValueError(
                     f"ate-env preflight: {key} must be a string, got {type(value).__name__}"
                 )
+        # HB-39: a bad public_policy fails the job before a trial is queued.
+        _check_public_policy(options.get("public_policy"))
         api = options.get("api_url") or os.environ.get(API_ENV)
         token = options.get("api_token") or os.environ.get(TOKEN_ENV) or None
         if not api:
@@ -363,10 +377,17 @@ class AteEnvEnvironment(BaseEnvironment):
     async def start(self, force_build: bool) -> None:
         cfg = self.task_env_config
         # The policy is checked before the image is built and the server
-        # before the create (HB-34, HB-35).
-        egress_policy = _egress_policy_for(self.network_policy)
+        # before the create (HB-34, HB-35, HB-38).
+        egress_policy = _egress_policy_for(self.network_policy, self._public_policy)
         if egress_policy is not None:
-            await self._require_egress_policy_feature()
+            await self._require_feature(_EGRESS_POLICY_FEATURE, "Upgrade ate-env-api.")
+        else:
+            await self._require_feature(
+                _DEFAULT_EGRESS_POLICY_FEATURE,
+                "Start ate-env-api with --default-egress-policy-file, or pass "
+                f'public_policy="{_ALLOW_ALL}" (--ek public_policy={_ALLOW_ALL}) to allow TLS on '
+                "port 443 and HTTP on port 80 to every host.",
+            )
         image = await self._resolver.resolve(
             docker_image=cfg.docker_image,
             environment_dir=self.environment_dir,
@@ -400,14 +421,18 @@ class AteEnvEnvironment(BaseEnvironment):
             raise
         self._write_record()
 
-    async def _require_egress_policy_feature(self) -> None:
-        """HB-35: the server must accept egress_policy on the create."""
+    async def _require_feature(self, feature: str, fix: str) -> None:
+        """Fails start unless the server lists ``feature``.
+
+        ``egress_policy`` for a create with a policy (HB-35), and
+        ``default_egress_policy`` for a ``public`` create without one (HB-38).
+        """
         features = await server_features(self._api_url, self._api_token)
-        if _EGRESS_POLICY_FEATURE not in features:
+        if feature not in features:
             raise RuntimeError(
                 f"network_mode={self.network_policy.network_mode.value!r} needs an ate-env-api "
-                f"that lists the feature {_EGRESS_POLICY_FEATURE!r}; {self._api_url} lists "
-                f"{sorted(features) or 'none'}. Upgrade ate-env-api."
+                f"that lists the feature {feature!r}; {self._api_url} lists "
+                f"{sorted(features) or 'none'}. {fix}"
             )
 
     async def _create(self, client: Client, image: str, egress_policy: EgressPolicy | None) -> Env:
@@ -817,18 +842,26 @@ def pack_dir_as_root(source_dir: Path | str) -> bytes:
     return buffer.getvalue()
 
 
-def _egress_policy_for(policy: NetworkPolicy) -> EgressPolicy | None:
+def _check_public_policy(value: object) -> None:
+    """HB-39: ``public_policy`` is ``allow-all`` or unset; another value is a ``ValueError``."""
+    if value is not None and value != _ALLOW_ALL:
+        raise ValueError(f"public_policy must be {_ALLOW_ALL!r} or unset, got {value!r}")
+
+
+def _egress_policy_for(policy: NetworkPolicy, public_policy: str | None) -> EgressPolicy | None:
     """The egress policy a create carries for Harbor's ``policy``.
 
     ``no-network`` is a policy with no rules, which denies all egress (HB-32).
     ``allowlist`` is ``tls_passthrough`` on 443 and ``http`` on 80 over the
     allowed hostnames, without repeats and in order, in rules of at most 256
     hostnames (HB-33); an empty allowlist denies all egress. A hostname that
-    env-rl refuses is a ``ValueError`` that names it (HB-34). ``public`` is
-    None: the create carries no policy, as before.
+    env-rl refuses is a ``ValueError`` that names it (HB-34). ``public`` with
+    ``public_policy="allow-all"`` is the allowlist shape over ``*`` (HB-39).
+    ``public`` without it is None: the create carries no policy, and the
+    server default applies (HB-37).
     """
     if policy.network_mode == NetworkMode.PUBLIC:
-        return None
+        return _web_rules(["*"]) if public_policy == _ALLOW_ALL else None
     if policy.network_mode == NetworkMode.NO_NETWORK:
         return EgressPolicy()
     hosts = list(dict.fromkeys(policy.allowed_hosts))
@@ -839,6 +872,11 @@ def _egress_policy_for(policy: NetworkPolicy) -> EgressPolicy | None:
                 "DNS name of at most 253 characters whose last label is not all digits, "
                 "optionally after '*.'"
             )
+    return _web_rules(hosts)
+
+
+def _web_rules(hosts: list[str]) -> EgressPolicy:
+    """``tls_passthrough`` on 443, then ``http`` on 80, in rules of at most 256 hostnames."""
     chunks = [
         tuple(hosts[i : i + _MAX_RULE_HOSTNAMES]) for i in range(0, len(hosts), _MAX_RULE_HOSTNAMES)
     ]

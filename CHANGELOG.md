@@ -26,7 +26,7 @@ user needs to know across them.
   refuses IP and CIDR entries. A hostname env-rl refuses fails `start`
   before the image build. Both modes need a server that lists the feature
   `egress_policy`. A separate verifier environment gets its own policy.
-  `public` creates as before. The policy does not change after start, so
+  `public` changed (see Changed). The policy does not change after start, so
   Harbor refuses a task whose phases need different policies in one
   environment (see `docs/plans/harbor`, HB-31 to HB-36 and HB-40).
 - `ate-env-guest` serves `NetworkService.ResolveHosts`: A and AAAA lookups
@@ -85,6 +85,20 @@ user needs to know across them.
   A trajectory that names no phase keeps its reward step as the grade step.
 
 ### Changed
+- Harbor provider (breaking): a `public` task gets the server's default
+  egress policy. On an `ate-env-api` that does not list the feature
+  `default_egress_policy`, `start` now fails before the image build and the
+  create, and the error names `--default-egress-policy-file` and
+  `public_policy="allow-all"`. On such a server, `public` used to create the
+  environment with no policy, and Substrate denied all its egress. A separate
+  verifier environment that is `public` fails at its own `start`, after the
+  agent ran. Either start `ate-env-api`
+  with `--default-egress-policy-file`, or pass `--ek public_policy=allow-all`,
+  which writes TLS on port 443 (passthrough on the SNI) and HTTP on port 80
+  to every host (`*`). `allow-all` needs the feature `egress_policy`. Another
+  `public_policy` value is a `ValueError`, in `preflight` on Harbor 0.26
+  before a trial is queued (see `docs/plans/harbor`, HB-37 to
+  HB-39).
 - `bench run` streams each pod's `trace_collection` archive into the
   extractor instead of buffering it, so harvest memory stays near one copy
   buffer rather than the size of the archive. A failed extraction kills the

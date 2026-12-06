@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Harbor network modes as egress policies on the create (HB-31 to HB-36, HB-40)."""
+"""Harbor network modes as egress policies on the create (HB-31 to HB-40)."""
 
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ from harbor.models.task.config import EnvironmentConfig, NetworkMode, NetworkPol
 from harbor.models.trial.config import AgentConfig, TaskConfig, TrialConfig
 from harbor.models.trial.config import EnvironmentConfig as TrialEnvironmentConfig
 from harbor.trial.trial import Trial
+
+from ate_env_harbor import AteEnvEnvironment
 
 DENY_ALL = EgressPolicy()
 
@@ -51,6 +53,10 @@ def web_rules(*chunks: tuple[str, ...]) -> EgressPolicy:
 
 
 NO_NETWORK = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
+PUBLIC = NetworkPolicy(network_mode=NetworkMode.PUBLIC)
+ALLOW_ALL = web_rules(("*",))
+# A server with egress policies and without a default one (before #102).
+NO_DEFAULT = ["rootfs_image", "pty", "egress_policy"]
 
 
 def trial_config(fake, task_dir, tmp_path) -> TrialConfig:
@@ -166,11 +172,16 @@ async def test_allowlist_hostname_env_rl_refuses_fails_before_the_create(
     assert fake.state.creates == []
 
 
-async def test_network_policy_needs_the_egress_policy_feature(fake, make_env):
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"network_policy": NO_NETWORK}, {"network_policy": PUBLIC, "public_policy": "allow-all"}],
+    ids=["no-network", "public-allow-all"],
+)
+async def test_network_policy_needs_the_egress_policy_feature(fake, make_env, kwargs):
     """HB-35: a server without egress_policy fails start before the create, naming it."""
     fake.state.features = ["rootfs_image", "pty"]
     with pytest.raises(RuntimeError, match="lists the feature 'egress_policy'"):
-        await make_env(network_policy=NO_NETWORK).start(force_build=False)
+        await make_env(**kwargs).start(force_build=False)
     assert fake.state.creates == []
 
 
@@ -226,15 +237,124 @@ async def test_cancelled_start_does_not_cancel_the_shared_feature_read(fake, mak
         await envs[1].stop(delete=True)
 
 
-async def test_public_creates_without_a_policy_or_a_feature_read(fake, make_env):
-    """HB-35: public writes no policy, so start reads no feature; the create sets none, as before."""
-    env = make_env()
+async def test_public_uses_the_server_default_policy(fake, make_env):
+    """HB-37: each create of start sets no policy on a server that lists default_egress_policy."""
+    fake.state.missing_templates = {"harbor-c1-m512"}
+    env = make_env(network_policy=PUBLIC)
     await env.start(force_build=False)
     try:
-        assert [c["egress_policy"] for c in fake.state.creates] == [None]
-        assert fake.state.server_info_calls == 0
+        assert [c["template"] for c in fake.state.creates] == ["harbor-c1-m512", "default-template"]
+        assert [c["egress_policy"] for c in fake.state.creates] == [None, None]
+        assert fake.state.server_info_calls == 1
     finally:
         await env.stop(delete=True)
+
+
+@pytest.mark.parametrize("features", [NO_DEFAULT, None], ids=["no-default", "no-server-info"])
+async def test_public_without_a_server_default_fails_and_names_the_settings(
+    fake, make_env, stubs, tmp_path, features
+):
+    """HB-38: start fails before the image build and the create, naming both ways out."""
+    fake.state.features = features
+    env_dir = tmp_path / "dockerfile-task" / "environment"
+    env_dir.mkdir(parents=True)
+    (env_dir / "Dockerfile").write_text("FROM alpine:3.20\n")
+    env = make_env(
+        config=EnvironmentConfig(workdir=str(make_env.work)),
+        environment_dir=env_dir,
+        build="local",
+        registry="reg.example/harbor",
+        docker_bin=stubs.docker,
+        network_policy=PUBLIC,
+    )
+    with pytest.raises(RuntimeError) as err:
+        await env.start(force_build=False)
+    assert "'default_egress_policy'" in str(err.value)
+    assert "--default-egress-policy-file" in str(err.value)
+    assert 'public_policy="allow-all"' in str(err.value)
+    assert stubs.calls() == []
+    assert fake.state.creates == []
+
+
+async def test_public_separate_verifier_without_a_server_default_fails_at_its_start(
+    fake, make_env, task_dir, tmp_path
+):
+    """HB-38: a public verifier environment of an allowlist task fails at its own start.
+
+    Harbor starts it after the agent ran, so the agent's environment exists.
+    """
+    fake.state.features = NO_DEFAULT
+    toml = task_dir / "task.toml"
+    text = toml.read_text().replace(
+        "[environment]\n", '[environment]\nnetwork_mode = "allowlist"\nallowed_hosts = ["pypi.org"]\n'
+    )
+    image = text.split("docker_image = ", 1)[1].split("\n", 1)[0]
+    toml.write_text(text + f"\n[verifier.environment]\ndocker_image = {image}\n")
+    trial = await Trial.create(trial_config(fake, task_dir, tmp_path))
+    plan = trial._network_plan()
+    assert plan.verifier_env_baseline == PUBLIC
+    agent = make_env(session_id="echo__AbCdEf__env", network_policy=trial.agent_environment.network_policy)
+    verifier = make_env(
+        session_id="echo__AbCdEf__verifier__trial", network_policy=plan.verifier_env_baseline
+    )
+    await agent.start(force_build=False)
+    try:
+        with pytest.raises(RuntimeError, match="'default_egress_policy'"):
+            await verifier.start(force_build=False)
+        assert [c["id"] for c in fake.state.creates] == [agent.env_id]
+    finally:
+        await agent.stop(delete=True)
+
+
+@pytest.mark.parametrize(
+    "features", [NO_DEFAULT, [*NO_DEFAULT, "default_egress_policy"]], ids=["no-default", "default"]
+)
+async def test_public_policy_allow_all_writes_wildcard_rules(fake, make_env, features):
+    """HB-39: tls_passthrough on 443 and http on 80 over *, on each create, default or not.
+
+    The kwarg leaves the other modes alone.
+    """
+    fake.state.features = features
+    fake.state.missing_templates = {"harbor-c1-m512"}
+    env = make_env(network_policy=PUBLIC, public_policy="allow-all")
+    other = make_env(network_policy=NO_NETWORK, public_policy="allow-all")
+    await env.start(force_build=False)
+    await other.start(force_build=False)
+    try:
+        policies = [(c["id"], c["egress_policy"]) for c in fake.state.creates]
+        assert policies == [
+            (env.env_id, ALLOW_ALL),
+            (env.env_id, ALLOW_ALL),
+            (other.env_id, DENY_ALL),
+            (other.env_id, DENY_ALL),
+        ]
+    finally:
+        await env.stop(delete=True)
+        await other.stop(delete=True)
+
+
+@pytest.mark.parametrize("value", ["", "allow_all", "deny-all", True])
+def test_preflight_refuses_other_public_policy_values(fake, monkeypatch, value):
+    """HB-39: on Harbor 0.26, preflight gets the job kwargs and refuses the value.
+
+    Harbor 0.25 passes no kwargs, and the constructor refuses it then.
+    """
+    monkeypatch.delenv("SUBSTRATE_ENV_API", raising=False)
+    with pytest.raises(ValueError, match="public_policy must be 'allow-all' or unset"):
+        AteEnvEnvironment.preflight({"public_policy": value})
+    AteEnvEnvironment.preflight({"public_policy": "allow-all"})
+    AteEnvEnvironment.preflight({})
+    AteEnvEnvironment.preflight()
+    assert fake.state.server_info_calls == 0
+
+
+@pytest.mark.parametrize("value", ["", "allow_all", "Allow-All", "deny-all", "*", True])
+def test_public_policy_refuses_other_values(fake, make_env, value):
+    """HB-39: another value is a ValueError when the environment is constructed."""
+    with pytest.raises(ValueError, match="public_policy must be 'allow-all' or unset"):
+        make_env(network_policy=PUBLIC, public_policy=value)
+    assert fake.state.creates == []
+    assert fake.state.server_info_calls == 0
 
 
 async def test_separate_verifier_environment_is_created_with_its_own_policy(

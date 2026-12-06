@@ -46,6 +46,7 @@ Each setting is a constructor kwarg and an `--ek key=value` flag (repeatable).
 | `tool_paths` | none | Directories a runtime layer mounts into the environment, `:`-separated, put first on `PATH` for every command; `start` fails when one is missing. See [Tools as a second layer](#tools-as-a-second-layer) |
 | `tool_paths_profile` | `/etc/profile.d/zz-harbor-tools.sh` | The drop-in that gives login shells the tool paths; written at `start` when `tool_paths` is set, a warning when the image user cannot write it; empty disables it |
 | `worker_selector` | none | Labels the worker pool must carry, `key=value` pairs separated by commas (`pool=a,zone=b`), the syntax of `ate-env create --worker-selector`: a key given twice or an empty item is an error. Substrate ANDs them with the template's own selector, thus they narrow the template's pools and never widen them. The pools and their labels: `ate-env placement-domains`, or `Client.list_placement_domains()` |
+| `public_policy` | none | `allow-all` gives a `public` task TLS on port 443 and HTTP on port 80 to every host. Unset, a `public` task gets the server's default policy. Another value is an error, in `preflight` on Harbor 0.26 (before a trial is queued) and when the environment is constructed. See [Network modes](#network-modes) |
 
 `preflight()` checks the API (the `api_url` kwarg Harbor 0.26 passes, else
 `SUBSTRATE_ENV_API`; reachable, token accepted) before any trial is queued; without
@@ -212,7 +213,8 @@ policy on the create, so the policy holds from the first boot:
 |---|---|
 | `no-network` | A policy with no rules, which denies all egress |
 | `allowlist` | `tls_passthrough` on port 443 and `http` on port 80 over `allowed_hosts`, repeats dropped, at most 256 hostnames per rule; an empty list denies all egress |
-| `public` | None, as before; Substrate denies all egress from an actor without a policy |
+| `public` | None, and the server's default policy applies (`--default-egress-policy-file`) |
+| `public` with `public_policy=allow-all` | `tls_passthrough` on port 443 and `http` on port 80 over `*` |
 
 Harbor passes the environment's baseline after its static widening: with an
 installed agent, it adds the agent's inference host to the baseline, so a
@@ -220,9 +222,23 @@ installed agent, it adds the agent's inference host to the baseline, so a
 verifier alike. An inference endpoint given as an IP address makes Harbor
 refuse the task, because the provider leaves the IP flags false.
 
-`no-network` and `allowlist` need an `ate-env-api` whose `server_info()`
-lists the feature `egress_policy`. `start` checks it once per client, before
-the create, and fails with an error that names the feature.
+`no-network`, `allowlist` and `public_policy=allow-all` need an
+`ate-env-api` whose `server_info()` lists the feature `egress_policy`.
+`public` without `public_policy` needs one that lists
+`default_egress_policy`: an operator started it with
+`--default-egress-policy-file`. `start` reads the features once per client,
+before the image build and the create, and fails with an error that names the
+missing feature. For `default_egress_policy` the error also names
+`--default-egress-policy-file` and `public_policy="allow-all"`. The provider
+never allows all egress unless one of the two says so. Harbor starts a
+separate verifier environment after the agent ran, and a `[verifier.environment]`
+without `network_mode` is `public`. On a server without a default, that
+environment fails at its `start`, after the agent phase, unless the job passes
+`public_policy=allow-all`.
+
+The server default allows the hosts its operator named. `public_policy=allow-all`
+allows every host on ports 80 and 443, so the code in the environment can send
+data to any of them.
 
 `allowed_hosts` takes exact hostnames and `*.<name>`. Harbor refuses IP
 address and CIDR entries when it constructs the environment. A hostname that
@@ -253,8 +269,8 @@ Differences from Harbor's Docker provider:
 
 - One container per environment: Docker Compose tasks are rejected.
 - No network policy change after start (Harbor's `dynamic_network_policy`).
-- `public` sets no egress policy, and most tasks and installed agents need
-  package indexes.
+- `public` needs a server default policy or `public_policy=allow-all`, and
+  `allow-all` covers ports 80 and 443 only.
 - No run-as-user in the guest: see `exec` above.
 - No host mounts, no SSH stream mode, no `attach` (the error names the CLI
   command instead).
@@ -275,4 +291,4 @@ started from the task's image through the same fake; it needs a docker daemon
 and is skipped without one, as is `tests/test_tools_layer_docker.py` (the
 tool paths inside a login shell, against a real image). `tests/test_e2e.py`
 runs the same trial against a live `ate-env-api` when `SUBSTRATE_E2E_API_URL`
-is set.
+is set, with `public_policy=allow-all`, so the server needs no default policy.

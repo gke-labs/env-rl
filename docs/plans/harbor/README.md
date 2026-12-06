@@ -54,7 +54,7 @@ does not cover and why, and the procedure that finds drift against a new Harbor 
 | Harbor capability                                          | Decision                                                                                                                                                                                |
 | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Docker Compose tasks (`docker-compose.yaml`)               | not planned: one environment runs one container; the task is refused before start                                                                                                       |
-| `network_mode` other than `public`, egress control         | partly met: section 6 maps the modes onto env-rl egress policies; HB-31 to HB-36 and HB-40 met (#105), HB-37 to HB-39 and HB-41 to HB-47 planned                                        |
+| `network_mode` other than `public`, egress control         | partly met: section 6 maps the modes onto env-rl egress policies; HB-31 to HB-40 met (#105, #107), HB-41 to HB-47 planned                                                               |
 | IP and CIDR allowlist entries, ports other than 80 and 443 | not planned: Substrate rules name hostnames, and Harbor refuses an IP or CIDR entry before start (HB-31). The mapping allows `tls_passthrough` on 443 and `http` on 80 only (section 6) |
 | Closing open connections on a network change               | not planned: Substrate keeps them (agent-substrate/substrate#3463). A task that needs none runs its verifier in a separate environment (HB-36)                                          |
 | GPU and TPU tasks                                          | not planned now: no accelerator class templates; refused before start                                                                                                                   |
@@ -114,7 +114,8 @@ clone in a directory of its own; do not run code from it.
 Issue #47, tracked in #44. Harbor tasks set `network_mode` (`public`, `allowlist` with
 `allowed_hosts`, or `no-network`) for the environment and as overrides for the agent and verifier
 phases. Harbor asks each provider to enforce the policy or refuse the task. Phase 1 (#105) declares
-the create-time capabilities and writes `no-network` and `allowlist` on the create.
+the create-time capabilities and writes `no-network` and `allowlist` on the create. #107 maps
+`public` onto the server default or `public_policy="allow-all"`.
 
 ### What Harbor expects
 
@@ -195,12 +196,13 @@ Needs only the API on `main`. The provider declares `disable_internet`, `network
 stays false, and Harbor keeps refusing a task whose phases need different policies in one
 environment (HB-40).
 
-`public` keeps today's behavior (a create without `egress_policy`) until pull request 3. That pull
-request changes it for every server that does not list `default_egress_policy`: `public` then fails
-unless the operator sets a server default or passes `public_policy="allow-all"`. It waits for #49's
-server code, so that operators can set a default first. The live `test_e2e.py` trial, the docker
-`test_trial.py` trials and `examples/harbor` move to one of the two in that pull request, and its
-release note says so. HB-38 and HB-39 do not need #49's code. HB-37 does.
+Pull request 3 (#107) changes `public` for every server that does not list `default_egress_policy`:
+`public` fails unless the operator sets a server default or passes `public_policy="allow-all"`. It
+landed after #49's server code (#102), so that operators can set a default first. The live
+`test_e2e.py` trial passes `public_policy="allow-all"`. The fake lists `default_egress_policy`, so
+the docker `test_trial.py` trials run on the server default. `examples/harbor` takes either
+(`HB_PUBLIC_POLICY`). A separate verifier environment that is `public` fails at its own `start`,
+after the agent ran, on a server without a default.
 
 ### Phase 2: `set_network_policy`
 

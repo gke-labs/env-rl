@@ -24,7 +24,8 @@ HB_E2E_ATESPACE names the target atespace when set.
 
 Runs Harbor's trial runner on the echo task with the oracle agent: the
 cluster pulls the pinned alpine image, the verifier gives reward 1, and the
-environment is deleted at the end.
+environment is deleted at the end. The echo task is public and passes
+public_policy=allow-all (HB-39), so the server needs no default policy.
 """
 
 from __future__ import annotations
@@ -64,6 +65,7 @@ async def test_oracle_trial_live(tmp_path: Path) -> None:
         "-p", str(ECHO_TASK), "-a", "oracle",
         "-e", "ate_env_harbor:AteEnvEnvironment",
         "--ek", f"api_url={API_URL}", "--ek", f"template={TEMPLATE}", "--ek", "build=none",
+        "--ek", "public_policy=allow-all",
         *(["--ek", f"atespace={ATESPACE}"] if ATESPACE else []),
         "-n", "1", "--jobs-dir", str(jobs), "-q", "-y",
     ]
