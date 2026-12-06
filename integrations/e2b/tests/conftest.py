@@ -19,8 +19,6 @@ from dataclasses import dataclass
 
 import pytest
 
-from ate_env_e2b import _core
-
 from .fakes import FakeAteEnv, serve
 
 TOKEN = "caller-token"
@@ -45,6 +43,8 @@ def ate(monkeypatch: pytest.MonkeyPatch) -> Iterator[Ate]:
         monkeypatch.delenv(name, raising=False)
     # The features are kept per endpoint, and a new fake can get the port of
     # an old one.
+    from ate_env_e2b import _core
+
     monkeypatch.setattr(_core, "_features", {})
     with serve(FakeAteEnv(require_token=TOKEN)) as (target, url, state):
         monkeypatch.setenv("SUBSTRATE_ENV_API", target)
