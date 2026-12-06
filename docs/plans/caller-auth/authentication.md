@@ -1,0 +1,316 @@
+# Plan: TLS on the API listener and caller authentication
+
+Status: proposal against `main` at `5d081c0` and Substrate `v1.0.0`. Part 1 of the
+[caller-auth plan](./README.md), which has the findings on `main` and the principal model. Rows
+`CA-1` to `CA-6`, `CA-12` to `CA-17`, `CA-19` and `CA-22` of
+[acceptance-criteria.md](./acceptance-criteria.md). Issue: #44.
+
+## Goal
+
+Close known gap 1 of the [threat model](../../security/threat-model.md#known-gaps) and the caller
+half of gap 3:
+
+- `ate-env-api` serves TLS itself. Plaintext needs a flag that says so.
+- The binary refuses to serve unauthenticated callers on a non-loopback address unless a flag says
+  so. Today only the manifest gives a token by default.
+- Callers in the cluster authenticate with a pod certificate (mTLS) or an OIDC ID token, such as a
+  projected Kubernetes ServiceAccount token or a Google ID token. The static token stays.
+
+## Design
+
+### TLS on the listener
+
+New flags on `ate-env-api`:
+
+| Flag                  | Meaning                                                                                                    |
+| --------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `-tls-cert-file`      | PEM certificate chain the listener presents. Needs `-tls-key-file`.                                        |
+| `-tls-key-file`       | PEM private key. It can be the same file as `-tls-cert-file` (a credential bundle, as podcert writes one). |
+| `-tls-client-ca-file` | PEM trust bundle for client certificates. Turns on the mTLS authenticator. Needs the two flags above.      |
+| `-insecure-plaintext` | Serve plaintext on a non-loopback address. Refused next to `-tls-cert-file`.                               |
+| `-insecure-no-auth`   | Serve without an authenticator on a non-loopback address. Refused next to an authenticator flag.           |
+
+- With `-tls-cert-file` and `-tls-key-file`, the listener serves TLS 1.2 and later, with ALPN `h2`
+  and `http/1.1`. gRPC, MCP, the port proxy and `/healthz` stay on the one listener and keep their
+  routing, `hostcheck` and the port proxy dispatch.
+- One flag of a required pair alone is an error at start (`CA-1`, `CA-5`).
+- The server reads both files at start and fails before it listens when they do not parse or do not
+  match. At each handshake it checks the files' stat and reloads them when they changed, with the
+  cache that `internal/routertls` already uses for the router bundle. A reload that fails keeps the
+  last good certificate and logs the error. Rotation by cert-manager, by a Secret update or by the
+  kubelet's podcert projection then needs no restart.
+- One flag sets one certificate, without SNI selection. The hostname form of the port proxy
+  (`--port-proxy-host-suffix`) needs a certificate whose names cover `*.<suffix>` and
+  `*.<atespace>.<suffix>`, or a TLS front proxy that re-encrypts to `ate-env-api`.
+
+Certificate sources, all through the same two flags:
+
+| Source                   | How `ate-env-api` gets it                                                                                                                                         | Names                                       |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| Substrate podcert        | A `PodCertificate` projection with signer `servicedns.podcert.ate.dev/identity`, one credential bundle file for both flags. Clients trust its ClusterTrustBundle. | `ate-env-api.<namespace>.svc` only          |
+| cert-manager, any Secret | A `kubernetes.io/tls` Secret mounted at a path, `tls.crt` and `tls.key`.                                                                                          | What the Certificate or the operator names. |
+| File                     | Any path, for a deployment outside Kubernetes.                                                                                                                    | Any                                         |
+
+### Plaintext only by explicit opt-in
+
+- Without `-tls-cert-file`, the server starts only when `-listen` is a loopback address or
+  `-insecure-plaintext` is set. Otherwise it exits before it listens, with an error that names both
+  ways out (`CA-3`).
+- With `-insecure-plaintext`, the server behaves as today (HTTP/1.1 and h2c) and logs a warning at
+  start.
+- A loopback listener stays plaintext without the flag. Nothing off the host reaches it.
+- A1 adds the flag and the warning. A4 makes the flag a requirement.
+
+### Authentication required
+
+- Without any authenticator (`-auth-token-file`, `-tls-client-ca-file`, `-oidc-config-file`), the
+  server starts only on a loopback address or with `-insecure-no-auth` (`CA-4`). The flag name
+  matches the manifest's. The principal of every request is then `anonymous`.
+- `-insecure-no-auth` next to an authenticator flag is an error at start.
+- A1 adds the flag. A4 makes it a requirement.
+- This closes the gap-1 sentence "A deployment that is not made with `ate-env manifest` has no
+  authentication unless it sets `-auth-token-file`". It also makes the gap-3 note "relying on
+  `-auth-token-file`" true for every deployment: the unwrapped gRPC handler on `/` always has an
+  authenticator in front of it.
+
+### Authenticators
+
+One chain runs for gRPC (interceptors), MCP (HTTP wrapper) and the port proxy. It returns a
+principal, or `Unauthenticated` for gRPC and `401` for HTTP. The port proxy's `Options.Authenticate`
+changes from `func(credential string) error` to a function of the `*http.Request` that returns the
+principal, because the mTLS identity is in `r.TLS`.
+
+1. **Client certificate.** With `-tls-client-ca-file`, the TLS layer asks for a client certificate
+   and verifies one when the client sends it (`tls.VerifyClientCertIfGiven`). A client that sends no
+   certificate still completes the handshake, so token and OIDC callers share the listener. A
+   certificate that does not chain to the bundle fails the handshake. The server reloads the bundle
+   on change, as it reloads the serving certificate.
+   - The principal is `mtls:` and the leaf's URI SAN, which must be one `spiffe://` URI. A verified
+     certificate with no SPIFFE ID, or with more than one URI SAN, gets `Unauthenticated` (`CA-5`).
+     The podidentity signer writes exactly one.
+   - No other part of the certificate (CN, DNS SANs) names a principal.
+2. **Static token.** As today, from `Authorization: Bearer` (gRPC, MCP, the port proxy's default
+   form) or `X-Env-Authorization` (port proxy). Principal `token:static` (`CA-13`).
+3. **OIDC ID token.** With `-oidc-config-file`, a bearer value that is not the static token is
+   verified as a JWT (`CA-6`). The file uses the keys of Substrate's `ateapi` config
+   (`internal/apiconfig/authn.go:27-36`), so an operator can copy a provider:
+
+   ```yaml
+   jwtProviders:
+     - name: cluster # the <provider> of oidc:<provider>:<subject>; unique
+       issuer: https://container.googleapis.com/v1/projects/p/locations/l/clusters/c
+       audiences: [ate-env-api] # the token's aud must hold one of them
+       certificateAuthorityFile: "" # optional, PEM for the issuer's TLS
+       discoveryTokenFile: "" # optional, bearer for discovery and the JWKS
+     - name: google
+       issuer: https://accounts.google.com
+       audiences: [https://ate-env-api.example.com]
+   ```
+
+   - `issuer` is an `https` URL. Names and issuers are unique. A file that fails these checks or has
+     an unknown field ends the process at start.
+   - The server fetches `<issuer>/.well-known/openid-configuration` and the `jwks_uri` keys, each
+     fetch bounded by 10 seconds. It refreshes the keys every hour, and on an unknown `kid` at most
+     once per minute per provider. Concurrent requests share one refresh, and a request waits for it
+     at most 10 seconds.
+   - A refresh that fails keeps the last keys for up to 24 hours and logs the error. An issuer that
+     is down at start does not stop the server. Its tokens fail until discovery works, and the log
+     says why.
+   - A token passes when its `iss` equals a provider's issuer, its signature verifies with a key of
+     that provider, its `aud` holds one of the provider's audiences, `exp` is in the future and
+     `nbf` and `iat` are not, with 60 seconds of skew. The verifier accepts RS256 and ES256. It
+     refuses `none` and HMAC algorithms. The principal is `oidc:<name>:<sub>`.
+   - The file is read once at start. A change needs a restart, as `--default-egress-policy-file`.
+
+A request with no credential, or with a credential that no authenticator accepts, gets the same
+`Unauthenticated` message as today. The server log names the reason, at most once per second per
+reason. The caller sees no reason, so a probe learns nothing about which authenticators are on.
+
+### One credential per request
+
+A request that presents a client certificate and also an API credential gets `Unauthenticated`
+(`CA-14`):
+
+- On gRPC and MCP, the API credential is `Authorization`.
+- On the port proxy, the API credentials are `X-Env-Authorization` and a port capability (Basic
+  `Authorization` with the user `ate-env-capability`). The proxy never forwards either. Any other
+  `Authorization` next to a client certificate belongs to the daemon, and the proxy forwards it.
+
+A silent choice would hide a misconfigured client, and on the port proxy it would decide whether a
+header reaches a daemon. Thus the server refuses. Today the port proxy treats `Authorization` as the
+API's and drops it (`PP-9` of [port-proxy](../port-proxy/acceptance-criteria.md)). A5 updates that
+row for requests with a client certificate.
+
+### Port capabilities
+
+Capabilities stay keyed with the static token, and only a server with `-auth-token-file` accepts
+them. A capability authenticates as `token:static`. A server-minted capability for mTLS and OIDC
+callers is a follow-up (open question 3).
+
+### Clients
+
+- **Go** (`clients/go`): an `https://` endpoint dials TLS with the system roots. A new
+  `ClientOptions.TLSConfig *tls.Config` sets roots, the server name and a client certificate
+  (`GetClientCertificate` can reload a podcert bundle). A bare `host:port` or `http://` stays
+  plaintext. `DialOptions` still override (`CA-12`).
+- **Python** (`ate_env_rl.Client`): an `https://` endpoint uses `grpc.ssl_channel_credentials()`
+  when `credentials` is not given. `SUBSTRATE_ENV_TLS_CA_FILE`, `SUBSTRATE_ENV_TLS_SERVER_NAME`
+  (`grpc.ssl_target_name_override`) and `SUBSTRATE_ENV_TLS_CLIENT_CERT` (one credential bundle) set
+  the roots, the name and a client certificate. The fleet config passes them through (`CA-12`).
+- **CLI** (`ate-env`): `--api https://...`, `--tls-ca-file`, `--tls-server-name` and
+  `--tls-client-cert`, each with the `SUBSTRATE_ENV_*` default above (`CA-12`).
+- A TLS option or variable with a plaintext endpoint is an error that names `https://`. A
+  `SUBSTRATE_ENV_TLS_*` variable that is set while `SUBSTRATE_ENV_API` is a bare `host:port` hits
+  this error, which keeps a forgotten scheme from sending the token in plaintext.
+- **Token files.** ID tokens expire. Go `ClientOptions.AuthTokenFile`, Python `auth_token_file` and
+  `SUBSTRATE_ENV_AUTH_TOKEN_FILE` read the token from a file and read it again when its stat
+  changes, as `fileTokenCreds` in `internal/ate` does (`CA-15`). This serves a kubelet-projected
+  ServiceAccount token, which the kubelet rewrites before it expires.
+  - An explicit argument wins over the variables. A token argument and a token file argument
+    together are an error. `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` together,
+    with no argument, are an error.
+- The SWE-bench loader passes its endpoint to the Go client and gets TLS from it. The Harbor
+  provider uses the Python client for gRPC.
+- E2B, NeMo Gym and OpenHands also build their own HTTP clients for the port proxy with `http://`
+  URLs. Each gets its own pull request (I1 to I3) that adds `https://` and the CA file, before the
+  manifest default flips.
+
+### `ate-env manifest`
+
+- `--api-tls` takes `podcert`, `secret` or `off` (`CA-16`):
+  - `podcert` projects a `servicedns` PodCertificate and passes the bundle to both TLS flags. It
+    needs `--api-router-tls`, which already needs podcert.
+  - `secret` mounts the `kubernetes.io/tls` Secret named by `--api-tls-secret`. cert-manager writes
+    one.
+  - `off` renders `-insecure-plaintext`.
+  - With TLS on, the readiness probe uses `scheme: HTTPS`.
+  - `--api-tls=podcert` with `--api-router-tls=false` fails without output.
+- The default is `off` in A3a and becomes `podcert` in A3b (`CA-22`), after the integrations speak
+  TLS.
+- `--api-client-ca=podidentity` projects the podidentity ClusterTrustBundle and passes it to
+  `-tls-client-ca-file` (`CA-17`).
+- `--api-oidc-config-file` renders a local file into a ConfigMap, mounts it, and puts its hash in a
+  pod annotation, as `--default-egress-policy-file` plans. For a provider of the cluster's own
+  issuer, the flag also mounts the namespace's `kube-root-ca.crt` and a projected ServiceAccount
+  token at fixed paths, which the file names as `certificateAuthorityFile` and `discoveryTokenFile`,
+  and binds the `system:service-account-issuer-discovery` ClusterRole to the `ate-env-api`
+  ServiceAccount (`CA-17`).
+- `--insecure-no-auth` keeps its meaning and also renders `-insecure-no-auth` for the binary.
+
+## Compatibility and upgrade
+
+| Deployment                                            | After A1 to A3b                                                                                     | After A4                                                      |
+| ----------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| Manifest, defaults                                    | TLS with podcert from A3b, token as before. Clients switch to `https://`.                           | Unchanged.                                                    |
+| Manifest, `--api-tls=off`                             | Plaintext, as today.                                                                                | Unchanged: the manifest renders `-insecure-plaintext`.        |
+| Hand-written, `-auth-token-file`, no TLS flag         | Plaintext with a start warning.                                                                     | Exits at start. Add TLS flags or `-insecure-plaintext`.       |
+| Hand-written, no token                                | Unauthenticated with a start warning, as today.                                                     | Exits at start. Add an authenticator or `-insecure-no-auth`.  |
+| `kubectl port-forward` dev loop                       | `--api https://127.0.0.1:7777`, `--tls-server-name ate-env-api.ate-env.svc`, `--tls-ca-file ca.pem` | Same.                                                         |
+| In-cluster client of `ate-env-api.ate-env:7777`       | Fails the name check. Use `https://ate-env-api.ate-env.svc:7777` or set the name.                   | Same.                                                         |
+| TLS front proxy that dials `ate-env-api` in plaintext | Works.                                                                                              | Needs backend TLS to `ate-env-api`, or `-insecure-plaintext`. |
+
+- The dev loop's `ca.pem` is the servicedns ClusterTrustBundle. The deployment docs give the
+  `kubectl get clustertrustbundles` command that writes it. CUJ 5 accepts three flags (or their
+  `SUBSTRATE_ENV_*` variables). A developer who wants none deploys with `--api-tls=off`.
+- A client that sends `https://` to a plaintext server fails its handshake, and a plaintext client
+  to a TLS server fails its first call. Both errors name the endpoint. A3b moves the Kind e2e job
+  and the smoke test to TLS, and updates the integration docs to the `.svc` name.
+- The Go and Python clients change the meaning of `https://` from "plaintext" to "TLS". Explicit
+  credentials (Go `DialOptions`, Python `credentials`) keep working. Only a caller that writes
+  `https://` for a plaintext server breaks. The release note says so.
+
+## Security
+
+Threat-model rows this part changes, in the pull request that changes the behavior:
+
+- Boundary 1, "Token theft on the network": TLS on the listener (A1, A3b).
+- Boundary 1, "Unauthenticated use of the API": the binary refuses no-auth (A4), mTLS and OIDC (A5,
+  A6), the one-credential rule.
+- Known gaps 1 and 3: rewritten by A4.
+- New risks:
+  - An OIDC provider with a broad audience lets in every workload that can mint such a token. The
+    docs say to use an audience only `ate-env-api` accepts.
+  - The OIDC verifier is new attack surface: a JWT parser and an HTTPS client to the issuer. A6 adds
+    one dependency (open question 4).
+  - A7's discovery binding lets `ate-env-api` read the cluster's OIDC discovery document and keys.
+    Both are public keys.
+  - `-insecure-plaintext` and `-insecure-no-auth` remain. Their names and the start warnings carry
+    the risk.
+
+## Alternatives
+
+- **TLS only in a front proxy or a service mesh.** Works today. It leaves the hop to the pod in
+  plaintext unless the mesh covers it, and every deployment needs its own proxy.
+  `-insecure-plaintext` keeps this setup possible, and the plan does not make it the default.
+- **Kubernetes TokenReview for ServiceAccount tokens.** It needs a Kubernetes API token in the pod,
+  which the manifest avoids (`AutomountServiceAccountToken: false`), and one API call per new token.
+  OIDC discovery verifies offline and also covers Google ID tokens.
+- **Require client certificates on the listener (`RequireAndVerifyClientCert`).** Simpler, but it
+  locks out token and OIDC callers and every port-forward user without a pod certificate.
+
+## Decisions
+
+Proposed, to be decided in the review:
+
+- **CA-A:** `ate-env-api` serves TLS itself, from files, with reload on change. One certificate.
+- **CA-B:** Plaintext and no-auth need `-insecure-plaintext` and `-insecure-no-auth` on a
+  non-loopback address. The flip lands one release after the manifest defaults to TLS.
+- **CA-C:** The manifest defaults to podcert serving certificates, once the integrations speak TLS.
+  cert-manager and other Secrets are one flag away.
+- **CA-D:** mTLS identity is the SPIFFE URI SAN only. Client certificates are optional at the TLS
+  layer.
+- **CA-E:** OIDC providers are a file read at start, with Substrate's keys. The principal includes
+  the provider name.
+- **CA-F:** A client certificate plus an API credential is refused.
+- **CA-G:** Port capabilities stay keyed with the static token and authenticate as `token:static`.
+- **CA-H:** An `https://` endpoint means TLS in the Go and Python clients.
+
+## Testing
+
+- Unit tests in `cmd/ate-env-api` start the real listener on `127.0.0.1:0` with certificates from a
+  test CA (`crypto/x509` in the test), and call gRPC, MCP, the port proxy and `/healthz` over TLS.
+- The OIDC tests run an `httptest.NewTLSServer` issuer that serves discovery and a JWKS, and sign
+  tokens with a test key. No test reaches a real issuer.
+- The start checks (`CA-3`, `CA-4`) run the flag validation function, as `checkPortProxyHostSuffix`
+  is tested today.
+- `CA-19` deploys with the manifest defaults in the Kind E2E job and calls over TLS with the static
+  token. `CA-21` adds an OIDC provider for the Kind cluster's issuer, with the mounts of `CA-17`.
+
+## Pull requests
+
+One change per pull request, in this order:
+
+1. **A1** Server TLS: `-tls-cert-file`, `-tls-key-file`, reload, and `-insecure-plaintext` and
+   `-insecure-no-auth` as flags that silence the start warnings (`CA-1`, `CA-2`). Threat model:
+   "Token theft" row.
+2. **A2** Clients: Go `TLSConfig` and `https://`, Python `https://` and the TLS variables, CLI flags
+   (`CA-12`). Depends on A1 for its tests.
+3. **A3a** Manifest `--api-tls`, default `off`, the HTTPS readiness probe, deployment docs with the
+   port-forward loop (`CA-16`). Depends on A2.
+4. **I1 to I3** TLS for the HTTP clients of OpenHands, E2B and NeMo Gym to the port proxy, one pull
+   request each, under each integration's plan. Depend on A3a for a test deployment.
+5. **A3b** Manifest default `podcert`, Kind e2e and the smoke test on TLS, integration docs on the
+   `.svc` name (`CA-22`, `CA-19`). Depends on I1 to I3.
+6. **A4** Refuse plaintext and no-auth without the flags (`CA-3`, `CA-4`). Threat model gaps 1
+   and 3. Depends on A3b and A6, one release after A3b.
+7. **A5** Principal in the context, the authenticator chain, `token:static`, the mTLS authenticator,
+   the new `Options.Authenticate`, the one-credential rule and the `PP-9` update (`CA-5`, `CA-13`,
+   `CA-14`). Depends on A1.
+8. **A6** OIDC authenticator and `-oidc-config-file` (`CA-6`). Depends on A5.
+9. **A7** Manifest `--api-client-ca` and `--api-oidc-config-file` (`CA-17`). Depends on A3a and A6.
+10. **A8** Clients' token files (`CA-15`). It does not need the server. It is useful after A6.
+
+## Open questions
+
+1. Should A4 refuse plaintext in the same release as A3b, or after one release of warnings
+   (proposed)?
+2. Per-caller static tokens (`-auth-tokens-file` with `name: token` lines, principals
+   `token:<name>`) would give distinct principals without OIDC or certificates. Add them in this
+   plan, or wait for a user?
+3. mTLS and OIDC callers cannot compute a port capability. Add a server RPC that mints one for the
+   caller's principal, keyed with a server secret, in a follow-up plan?
+4. OIDC library: `github.com/coreos/go-oidc/v3` (well known, one new module), or a small verifier on
+   `github.com/go-jose/go-jose/v4`, which is already in `go.sum` as an indirect dependency?
+5. Python's `ssl_channel_credentials` reads the client certificate once. A long-lived Python client
+   with a podcert certificate fails after rotation. Document "recreate the client", or reload in the
+   client?
