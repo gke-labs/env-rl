@@ -363,12 +363,16 @@ type failOnceSuspendReg struct {
 }
 
 func (r *failOnceSuspendReg) Register(c prometheus.Collector) error {
-	ch := make(chan *prometheus.Desc, 1)
+	ch := make(chan *prometheus.Desc)
 	go func() {
 		c.Describe(ch)
 		close(ch)
 	}()
-	desc := (<-ch).String()
+	var descs []string
+	for d := range ch {
+		descs = append(descs, d.String())
+	}
+	desc := strings.Join(descs, "\n")
 	if strings.Contains(desc, `"ate_env_client_suspend_seconds"`) && r.suspendCall.Add(1) == 1 {
 		time.Sleep(15 * time.Millisecond)
 		return errors.New("injected suspend registration failure")

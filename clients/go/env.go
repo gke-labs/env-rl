@@ -159,7 +159,7 @@ func (e *Env) Run(ctx context.Context, req ShellRequest) (resp *ShellResponse, e
 		d := time.Since(began)
 		e.client.metrics.observeExec(ctx, d, err)
 		if req.Phase == phaseGrade {
-			observeDirect(e.client.metrics.grade, d, err != nil || resp.TimedOut)
+			observeDirect(e.client.metrics.grade, d, err != nil || (resp != nil && resp.TimedOut))
 		}
 		endSpan(span, err)
 	}()
