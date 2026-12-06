@@ -45,6 +45,15 @@
 # them the pod lands wherever the scheduler puts it; several shards then share the few untainted nodes, and a
 # drain of one of them (a node-pool upgrade, say) ends every shard on it with
 # its events file, since the Job does not retry.
+# LOADER_CPU_REQUEST (default 2), LOADER_MEM_REQUEST (default 2Gi), and
+# LOADER_MEM_LIMIT (default 4Gi) size the loader container; high-width shards
+# (tens of thousands of concurrent environments) typically need 4 CPU / 16Gi.
+# SKIP_REPORT=1 skips the local `swebench-loader report` step after copying out
+# RUN_ID.jsonl, which avoids spawning N simultaneous Go compiles when driving a
+# multi-shard run and aggregating the shards afterward.
+# KODATA_LOCK_TIMEOUT (seconds, default 300) bounds how long parallel
+# invocations from the same checkout wait to stage cmd/benchmarking/swebench-loader/kodata
+# and run `ko build` without overwriting each other.
 # AUTH_TOKEN_SECRET names a Secret in NAMESPACE whose key `token` holds
 # ate-env-api's bearer token; the loader then reads it from
 # SUBSTRATE_ENV_AUTH_TOKEN. Leave it unset for an API without a token.
@@ -107,6 +116,20 @@ LOADER_TOLERATION_KEY="${LOADER_TOLERATION_KEY:-}"
 if [[ -n "${LOADER_NODEPOOL}" ]] && [[ -z "$(kc get nodes -l "cloud.google.com/gke-nodepool=${LOADER_NODEPOOL}" -o name 2>/dev/null | head -1)" ]]; then
   echo "LOADER_NODEPOOL=${LOADER_NODEPOOL}: no node carries cloud.google.com/gke-nodepool=${LOADER_NODEPOOL}" >&2; exit 2
 fi
+LOADER_CPU_REQUEST="${LOADER_CPU_REQUEST:-2}"
+LOADER_MEM_REQUEST="${LOADER_MEM_REQUEST:-2Gi}"
+LOADER_MEM_LIMIT="${LOADER_MEM_LIMIT:-4Gi}"
+K8S_QTY_RE='^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)(m|Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$'
+[[ "${LOADER_CPU_REQUEST}" =~ ${K8S_QTY_RE} ]] || { echo "LOADER_CPU_REQUEST must be a positive Kubernetes resource quantity (got '${LOADER_CPU_REQUEST}')" >&2; exit 2; }
+[[ "${LOADER_MEM_REQUEST}" =~ ${K8S_QTY_RE} ]] || { echo "LOADER_MEM_REQUEST must be a positive Kubernetes resource quantity (got '${LOADER_MEM_REQUEST}')" >&2; exit 2; }
+[[ "${LOADER_MEM_LIMIT}" =~ ${K8S_QTY_RE} ]] || { echo "LOADER_MEM_LIMIT must be a positive Kubernetes resource quantity (got '${LOADER_MEM_LIMIT}')" >&2; exit 2; }
+SKIP_REPORT="${SKIP_REPORT:-0}"
+if [[ "${SKIP_REPORT}" != "0" && "${SKIP_REPORT}" != "1" ]]; then
+  echo "SKIP_REPORT must be 0 or 1 (got '${SKIP_REPORT}')" >&2
+  exit 2
+fi
+KODATA_LOCK_TIMEOUT="${KODATA_LOCK_TIMEOUT:-300}"
+[[ "${KODATA_LOCK_TIMEOUT}" =~ ^[1-9][0-9]*$ ]] || { echo "KODATA_LOCK_TIMEOUT must be a positive whole number of seconds" >&2; exit 2; }
 LOADER_ENV=""
 ENABLE_TRACING="${ENABLE_TRACING:-0}"
 OTEL_EXPORTER_OTLP_ENDPOINT="${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
@@ -223,8 +246,30 @@ HARVEST="${ROOT}/benchmarking/swebench/harvest-restore-timings.sh"
 HARVEST_DIR="$(mktemp -d)"
 HARVEST_PID=""
 KODATA=cmd/benchmarking/swebench-loader/kodata
+KODATA_LOCK_KEY="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "${ROOT}")"
+KODATA_LOCK_DIR="${TMPDIR:-/tmp}/swebench-loader-kodata-${KODATA_LOCK_KEY}.lock"
+KODATA_LOCK_HELD=0
+release_kodata_lock() {
+  if (( KODATA_LOCK_HELD == 1 )); then
+    rm -rf "${KODATA}"
+    rmdir "${KODATA_LOCK_DIR}" 2>/dev/null || true
+    KODATA_LOCK_HELD=0
+  fi
+}
+acquire_kodata_lock() {
+  local deadline=$((SECONDS + KODATA_LOCK_TIMEOUT))
+  while ! mkdir "${KODATA_LOCK_DIR}" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+      echo "timed out after ${KODATA_LOCK_TIMEOUT}s waiting for ${KODATA_LOCK_DIR}" >&2
+      exit 1
+    fi
+    sleep 0.2
+  done
+  KODATA_LOCK_HELD=1
+}
+trap release_kodata_lock EXIT
+acquire_kodata_lock
 rm -rf "${KODATA}" && mkdir -p "${KODATA}"
-trap 'rm -rf "${KODATA}"' EXIT
 cp "${DATASET}" "${KODATA}/dataset.jsonl"
 cp benchmarking/swebench/offline-exclusions.txt "${KODATA}/offline-exclusions.txt"
 
@@ -304,7 +349,7 @@ if [[ "${ENABLE_TRACING}" == "1" ]]; then
   ARGS+=("-enable-tracing")
 fi
 IMAGE="$(KO_DOCKER_REPO="${KO_DOCKER_REPO}/swebench-loader" ko build --bare ./cmd/benchmarking/swebench-loader)"
-rm -rf "${KODATA}"
+release_kodata_lock
 echo "loader image ${IMAGE}"
 
 JOB="swebench-loader-${RUN_ID}"
@@ -328,7 +373,8 @@ cleanup() {
   if [[ -n "${HARVEST_PID}" ]]; then
     kill "${HARVEST_PID}" 2>/dev/null || true
   fi
-  rm -rf "${KODATA}" "${HARVEST_DIR}"
+  release_kodata_lock
+  rm -rf "${HARVEST_DIR}"
   rm -f "${KUBECTL_ERR}"
 }
 trap cleanup EXIT
@@ -438,10 +484,10 @@ spec:
               mountPath: /work
           resources:
             requests:
-              cpu: "2"
-              memory: 2Gi
+              cpu: "${LOADER_CPU_REQUEST}"
+              memory: "${LOADER_MEM_REQUEST}"
             limits:
-              memory: 4Gi
+              memory: "${LOADER_MEM_LIMIT}"
         - name: keep
           image: busybox:1.36@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662
           command: ["sh", "-c", "sleep 172800"]
@@ -546,12 +592,14 @@ if [[ -n "${RESTORE_LOG}" ]]; then
   harvest_part final
   merge_harvest
 fi
-REPORT_ARGS=()
-if [[ -n "${RESTORE_LOG}" ]]; then
-  REPORT_ARGS=(-restore-log "${RESTORE_LOG}")
+if [[ "${SKIP_REPORT}" != "1" ]]; then
+  REPORT_ARGS=()
+  if [[ -n "${RESTORE_LOG}" ]]; then
+    REPORT_ARGS=(-restore-log "${RESTORE_LOG}")
+  fi
+  go run ./cmd/benchmarking/swebench-loader report "${OUT_DIR}/${RUN_ID}.jsonl" -json "${OUT_DIR}/${RUN_ID}.json" \
+    ${REPORT_ARGS[@]+"${REPORT_ARGS[@]}"}
 fi
-go run ./cmd/benchmarking/swebench-loader report "${OUT_DIR}/${RUN_ID}.jsonl" -json "${OUT_DIR}/${RUN_ID}.json" \
-  ${REPORT_ARGS[@]+"${REPORT_ARGS[@]}"}
 
 if (( BUNDLE_MODE == 1 )); then
   bench_stop_measure_loop "${BUNDLE_DIR}"
