@@ -189,4 +189,27 @@ func TestMeasureWindowRejectsAnIncompleteWindow(t *testing.T) {
 			t.Errorf("%v: code=%d stderr=%q, want an error naming %q", tc.args, code, errBuf.String(), tc.want)
 		}
 	}
+	var out, errBuf bytes.Buffer
+	if code := execute([]string{
+		"measure", "-dest", t.TempDir(),
+		"-window-start", "2026-11-07T10:05:00Z", "-window-end", "2026-11-07T10:20:00Z",
+	}, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "require -prom-url") {
+		t.Errorf("window without -prom-url: code=%d stderr=%q, want an error naming %q", code, errBuf.String(), "require -prom-url")
+	}
+}
+
+// AC-22: without -prom-url, bench measure does not read <dest>/run_window.json,
+// so a malformed file does not break a non-Prometheus invocation.
+func TestMeasureWindowSkippedWithoutPromURL(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "run_window.json"), []byte("{not-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if code := execute([]string{"measure", "-run-id", "win", "-dest", dir}, &out, &errBuf); code != 0 {
+		t.Fatalf("non-Prometheus bench measure failed with malformed run_window.json (code=%d): %s", code, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "measurements.json")); err != nil {
+		t.Fatalf("missing measurements.json: %v", err)
+	}
 }

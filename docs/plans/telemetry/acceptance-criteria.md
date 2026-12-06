@@ -529,7 +529,8 @@ Conventions:
   (RFC3339). Each defaults to `start_ts` or `end_ts` of `<dest>/run_window.json`, and a flag
   overrides it. The step is 15 s, or a thousandth of the window when that is longer. Without a
   window they run as instant queries. One end alone, an end before the start, or a window with
-  `-interval` fails.
+  `-interval` or without `-prom-url` fails; without `-prom-url` and no window flags,
+  `<dest>/run_window.json` is not read.
 - 22.3: a range series whose first point comes after the window start is led by `0` (a cumulative
   series or a `_max_seconds` gauge) or `-1` (a `_min_seconds` gauge), as the snapshot roll-up does.
 - 22.4: `bench report` on the `measurements.json` of that one `bench measure` takes the client
@@ -540,4 +541,5 @@ Conventions:
 - Status: met by #108: `TestDefaultPromQueriesRangeTheClientAndAPIHistograms`,
   `TestWithWindowSetsRangeQueriesOnly`, `TestPrometheusScraperRangeQueryLeadsSeriesBornInTheWindow`,
   `TestMeasureWindowDefaultsFromRunWindowAndFeedsTheReport`,
-  `TestMeasureWindowFlagsOverrideRunWindow`, `TestMeasureWindowRejectsAnIncompleteWindow`.
+  `TestMeasureWindowFlagsOverrideRunWindow`, `TestMeasureWindowRejectsAnIncompleteWindow`,
+  `TestMeasureWindowSkippedWithoutPromURL`.

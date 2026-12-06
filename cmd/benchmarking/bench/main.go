@@ -701,7 +701,7 @@ func measureCmd(args []string, stderr io.Writer) error {
 		if *windowStart != "" || *windowEnd != "" {
 			return errors.New("-window-start and -window-end do not apply with -interval")
 		}
-	} else {
+	} else if scraper != nil {
 		start, end, err := measureWindow(*destDir, *windowStart, *windowEnd)
 		if err != nil {
 			return err
@@ -709,6 +709,8 @@ func measureCmd(args []string, stderr io.Writer) error {
 		if !start.IsZero() {
 			queries = measure.WithWindow(queries, start, end)
 		}
+	} else if *windowStart != "" || *windowEnd != "" {
+		return errors.New("-window-start and -window-end require -prom-url")
 	}
 	req := measure.CollectRequest{
 		RunID:             *runID,
