@@ -54,6 +54,10 @@ REFUSED = {
     "get_mcp_url",
     "get_mcp_token",
 }
+# Refused names that a newer e2b adds, where the installed SDK has them: the
+# lock and the drift job run different versions.
+NEWER_REFUSED = {"set_paused_retention"}  # e2b 2.67
+REFUSED |= {name for name in NEWER_REFUSED if hasattr(e2b.Sandbox, name)}
 CONTEXT = {"__enter__", "__exit__", "__aenter__", "__aexit__"}
 
 

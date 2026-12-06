@@ -127,7 +127,7 @@ The classes override public names of the SDK only, and refuse by default. Each r
 - Methods: each public method of the SDK class that is not in the table above, also one that a
   newer SDK adds. At e2b 2.63: `set_timeout`, `list`, `get_host`, `download_url`, `upload_url`,
   `update_network`, `fork`, `create_snapshot`, `list_snapshots`, `delete_snapshot`, `get_metrics`,
-  `get_mcp_url`, `get_mcp_token`.
+  `get_mcp_url`, `get_mcp_token`. At e2b 2.67 also `set_paused_retention`.
 - Arguments: each argument with a value that is not `None` and not the SDK's default, except the
   ones below. An empty container is a value: `network={}` and `metadata={}` raise. At e2b 2.63 that
   refuses `metadata`, `secure`, `allow_internet_access=False`, `mcp`, `network`, `iam`, `lifecycle`,
