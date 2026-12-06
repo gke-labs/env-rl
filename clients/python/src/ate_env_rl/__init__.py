@@ -91,8 +91,10 @@ from .sources import (
 # Types
 from .types import (
     DataPlaneEndpoint,
+    EgressEnforcement,
     EgressHostCheck,
     EgressPolicy,
+    EgressPolicyUpdate,
     EgressRule,
     EnvironmentInfo,
     EnvironmentPage,
@@ -196,6 +198,8 @@ __all__ = [
     "EgressPolicy",
     "EgressRule",
     "EgressHostCheck",
+    "EgressPolicyUpdate",
+    "EgressEnforcement",
     "HttpRule",
     "HttpsRule",
     "TlsPassthroughRule",

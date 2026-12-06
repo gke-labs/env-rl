@@ -149,10 +149,11 @@ both `_release_sync` and `_release_async`). A change made outside the handle (wi
 
 `SandboxHandle.set_egress_policy(policy)` and `get_egress_policy()`, with `_async` forms, call the
 runtime, which calls `Env.set_egress_policy` and `Env.egress_policy`. Both return the stored policy
-with the port defaults and raise the client's errors. A runtime without egress support raises
-`NotImplementedError`. A set returns once the policy is stored, and a running sandbox applies it
-within seconds. The planned `wait_for_enforcement` of the
-[enforcement plan](../egress-policy/enforcement.md) (`EG-31` onward) can later add a wait.
+with the port defaults (the set in an `EgressPolicyUpdate`) and raise the client's errors. A runtime
+without egress support raises `NotImplementedError`. A set returns once the policy is stored, and a
+running sandbox applies it within seconds. `wait=True` of the
+[enforcement plan](../egress-policy/enforcement.md) (`EG-46`) waits until the access the change
+removes is enforced.
 
 ### Refused policies
 

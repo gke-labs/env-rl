@@ -230,8 +230,12 @@ Harbor mapping (#47) does this for its verifier environment. The SDK and threat 
 - Go: `SetEgressPolicy` takes an option `WaitForEnforcement()`, and the client gains `CheckEgress`.
 - Python: `set_egress_policy(..., wait=True)` and `check_egress(hostnames)` on `Env` and
   `SandboxHandle`, sync and async.
+- Python returns a frozen `EgressPolicyUpdate` with the stored `policy` and, with `wait=True`, the
+  `enforcement` of the response.
 - The SDKs add no default deadline. The server bounds the wait, and `CheckEgress` can wake an
-  environment, which can take longer than any short default.
+  environment, which can take longer than any short default. A Go caller sets the context's
+  deadline. The Python `set_egress_policy` and `check_egress` take an optional `timeout=` in
+  seconds, sent as the gRPC deadline, so the server stops its wait 1 second before it.
 
 ## Alternatives
 

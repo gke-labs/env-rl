@@ -413,14 +413,14 @@ step with the old rules. Phase 1 therefore keeps refusing `update_network`.
   Otherwise the update is refused: no RPC restores the server default, and on a server with a
   default the class does not replace it with `*`. Any non-empty `allow_out` without deny-all and any
   non-`ALL_TRAFFIC` `deny_out` entry stay refused even under `allow-all`.
-- It returns after the server's wait. `network 2` depends on adding a per-call `timeout=` parameter
-  to the Python SDK's `set_egress_policy` (not yet in `EG-46` or `client.py`, matching #89).
-  `update_network` forwards `request_timeout` (60 s by default) as that gRPC deadline so the server
-  ends its wait 1 s before it (at most 60 s), and maps `RpcError(DEADLINE_EXCEEDED)` (which
-  `_mapped()` in `_core.py` currently turns into `SandboxException`) to `TimeoutException` carrying
-  the server's message (the hostnames that still resolve, or the time condition) and saying that the
-  policy is written. Another error code raises `SandboxException` with the server's message. An
-  unknown sandbox raises `SandboxNotFoundException`, as the SDK does on E2B's `404`.
+- It returns after the server's wait. `network 2` depends on the per-call `timeout=` parameter of
+  the Python SDK's `set_egress_policy` (`EG-46`, matching #89). `update_network` forwards
+  `request_timeout` (60 s by default) as that gRPC deadline so the server ends its wait 1 s before
+  it (at most 60 s), and maps `RpcError(DEADLINE_EXCEEDED)` (which `_mapped()` in `_core.py`
+  currently turns into `SandboxException`) to `TimeoutException` carrying the server's message (the
+  hostnames that still resolve, or the time condition) and saying that the policy is written.
+  Another error code raises `SandboxException` with the server's message. An unknown sandbox raises
+  `SandboxNotFoundException`, as the SDK does on E2B's `404`.
 - It does not wake a paused sandbox; the next wake runs with the new policy.
 - Connections that are open at the change stay open (Substrate, agent-substrate/substrate#3463).
   `integrations/e2b/README.md` says so, and points to a sandbox created with the tight policy from

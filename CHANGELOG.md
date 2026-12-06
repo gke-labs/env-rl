@@ -33,12 +33,15 @@ user needs to know across them.
   `ReadFile` records `read_file` when the reader ends, `WriteFile` and
   `WriteFileAt` record `write_file`. `metric_families.json` lists the gauges,
   and both clients' parity tests check them (#109).
-- Python SDK: `SandboxHandle.set_egress_policy(policy)` and
+- Python SDK: `SandboxHandle.set_egress_policy(policy, wait=, timeout=)` and
   `get_egress_policy()`, with `_async` forms, store and read the egress policy
   of the handle's environment through its runtime (`Env.set_egress_policy`,
-  `Env.egress_policy`). Both return the stored policy with the port defaults
-  and raise the client's errors. The mock runtime raises
-  `NotImplementedError` (docs/plans/fleet-sdk/egress-policy.md, FL-30).
+  `Env.egress_policy`). The set returns an `EgressPolicyUpdate` and the get
+  the stored policy, both with the port defaults, and both raise the
+  client's errors. `SandboxHandle.check_egress(hostnames, timeout=)` and
+  `check_egress_async` call `Env.check_egress`. The mock runtime raises
+  `NotImplementedError` (docs/plans/fleet-sdk/egress-policy.md, FL-30, and
+  docs/plans/egress-policy/enforcement.md, EG-46).
 - `SetEnvironmentEgressPolicy` accepts `wait_for_enforcement`. The call then
   returns once the access the change removes is enforced: each removed
   hostname answers NXDOMAIN inside the environment, and the egress gateway's
@@ -117,7 +120,8 @@ user needs to know across them.
   list does not wake it. A guest that predates `NetworkService` is
   `FailedPrecondition`. The Go client gains `CheckEgress` (and
   `Env.CheckEgress`), and the Python client `check_egress` on `Client` and
-  `Env`, which returns the frozen dataclass `EgressHostCheck`.
+  `Env`, which returns the frozen dataclass `EgressHostCheck` and takes an
+  optional `timeout=` in seconds, sent as the gRPC deadline.
 - `CreateEnvironment` takes an optional `egress_policy` and writes it as the
   actor's Substrate egress policy before `CreateEnvironment` returns, while the actor is suspended. Each rule
   allows `http`, `https` (intercepted: the task image must trust the egress
@@ -138,7 +142,15 @@ user needs to know across them.
   `set_egress_policy` and `get_egress_policy` (and the same on `Env`), which
   take and return the frozen dataclasses `EgressPolicy`, `EgressRule`,
   `HttpRule`, `HttpsRule`, `TlsPassthroughRule` and `Ports` from
-  `ate_env_rl`. Both are part of the feature `egress_policy`.
+  `ate_env_rl`. `set_egress_policy` returns an `EgressPolicyUpdate` with the
+  stored `policy`. With `wait=True` it sends `wait_for_enforcement` and its
+  `enforcement` (an `EgressEnforcement`) holds the probed hostnames and the
+  time waited. It does not call `GetServerInfo`: check the feature
+  `egress_policy_wait` first, since an older server refuses `wait=True` with
+  `InvalidArgumentError`. After a
+  `DEADLINE_EXCEEDED`, the policy stays written and a second call probes
+  nothing: confirm with `check_egress`. An optional `timeout=` in seconds is sent as the
+  gRPC deadline. Both are part of the feature `egress_policy`.
 - swebench-loader trajectories take an optional `phase` on a run step. The
   only value is `grade`, and `render-plan` carries it to
   `run_fleet_bench.py`, which passes it to `SandboxHandle.exec` so the step

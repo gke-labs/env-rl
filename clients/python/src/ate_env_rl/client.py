@@ -49,6 +49,7 @@ from .telemetry.tracing import (
 from .types import (
     EgressHostCheck,
     EgressPolicy,
+    EgressPolicyUpdate,
     EnvironmentInfo,
     EnvironmentPage,
     EnvironmentStatus,
@@ -61,6 +62,7 @@ from .types import (
     _egress_host_check_from_pb,
     _egress_policy_from_pb,
     _egress_policy_to_pb,
+    _egress_policy_update_from_pb,
     _environment_info_from_pb,
     _image_status_from_pb,
     _placement_domain_from_pb,
@@ -640,14 +642,30 @@ class Client:
         egress_policy: EgressPolicy,
         *,
         atespace: str = DEFAULT_ATESPACE,
-    ) -> EgressPolicy:
+        wait: bool = False,
+        timeout: float | None = None,
+    ) -> EgressPolicyUpdate:
         """Replace an environment's egress policy, or give it one.
 
-        Returns the policy as stored, with the port defaults applied (80 for
-        ``http``, 443 for ``https``). A policy with no rules denies all
-        egress. The call does not wake a suspended environment. A running
-        one applies a change within seconds, and connections already open
-        stay open.
+        Returns an ``EgressPolicyUpdate`` whose ``policy`` is the policy as
+        stored, with the port defaults applied (80 for ``http``, 443 for
+        ``https``). A policy with no rules denies all egress. The call does
+        not wake a suspended environment. A running one applies a change
+        within seconds, and connections already open stay open.
+
+        With ``wait=True`` the call returns once the access the change
+        removes is enforced for new connections and DNS, and ``enforcement``
+        reports the hostnames the server probed and the time it waited. A
+        change that removes access waits about 15 seconds with the gateway's
+        default 10 second cache TTL. The server ends the wait after 60
+        seconds, or 1 second before the deadline, with ``RpcError`` code
+        ``DEADLINE_EXCEEDED``, and a guest that predates name resolution is
+        ``FailedPreconditionError``. The policy stays written in both cases,
+        so a second call with the same policy probes nothing: confirm with
+        ``check_egress`` instead. A server that predates the wait refuses
+        ``wait=True`` with ``InvalidArgumentError``: check ``server_info()``
+        for the feature ``egress_policy_wait`` first. ``timeout`` (seconds)
+        is the gRPC deadline of the call. None, the default, sets none.
 
         A rule Substrate would refuse is ``InvalidArgumentError`` and changes
         nothing, and an environment that does not exist is
@@ -657,7 +675,9 @@ class Client:
         ``UNIMPLEMENTED``: check ``server_info()`` for the feature
         ``egress_policy`` first.
         """
-        req = env_pb2.SetEnvironmentEgressPolicyRequest(id=id, atespace=atespace)
+        req = env_pb2.SetEnvironmentEgressPolicyRequest(
+            id=id, atespace=atespace, wait_for_enforcement=wait
+        )
         if egress_policy is not None:
             # None leaves the field unset: the server answers
             # InvalidArgumentError, as for the Go client's nil.
@@ -669,11 +689,11 @@ class Client:
         ):
             try:
                 resp = await self._environments.SetEnvironmentEgressPolicy(
-                    req, metadata=self._auth_metadata()
+                    req, metadata=self._auth_metadata(), timeout=timeout
                 )
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
-        return _egress_policy_from_pb(resp.egress_policy)
+        return _egress_policy_update_from_pb(resp)
 
     async def get_egress_policy(
         self,
@@ -708,6 +728,7 @@ class Client:
         hostnames: Sequence[str],
         *,
         atespace: str = DEFAULT_ATESPACE,
+        timeout: float | None = None,
     ) -> list[EgressHostCheck]:
         """Resolve hostnames from inside an environment.
 
@@ -724,7 +745,8 @@ class Client:
         is ``NotFoundError``. A guest that predates name resolution, or whose
         /etc/resolv.conf names no nameserver, is ``FailedPreconditionError``.
         A server that predates the RPC answers
-        ``RpcError`` with the code ``UNIMPLEMENTED``.
+        ``RpcError`` with the code ``UNIMPLEMENTED``. ``timeout`` (seconds) is
+        the gRPC deadline of the call. None, the default, sets none.
         """
         if isinstance(hostnames, (str, bytes, bytearray)):
             raise TypeError('ate_env_rl: hostnames takes a sequence of names, such as ["pypi.org"]')
@@ -736,7 +758,7 @@ class Client:
         ):
             try:
                 resp = await self._environments.CheckEnvironmentEgress(
-                    req, metadata=self._auth_metadata()
+                    req, metadata=self._auth_metadata(), timeout=timeout
                 )
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e

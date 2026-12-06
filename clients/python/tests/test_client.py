@@ -14,13 +14,17 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import grpc.aio
 import pytest
 
 from ate_env_rl import (
     Client,
+    EgressEnforcement,
     EgressHostCheck,
     EgressPolicy,
+    EgressPolicyUpdate,
     EgressRule,
     EnvironmentStatus,
     FailedPreconditionError,
@@ -567,7 +571,9 @@ async def test_eg16_egress_policy(fake_stack):
     with pytest.raises(InvalidArgumentError):
         await client.set_egress_policy("dev1", None)
 
-    stored = await env.set_egress_policy(EgressPolicy(rules=(https("github.com"),)))
+    update = await env.set_egress_policy(EgressPolicy(rules=(https("github.com"),)))
+    assert update.enforcement is None
+    stored = update.policy
     assert isinstance(stored, EgressPolicy)
     assert stored.rules[0].https.hostnames == ("github.com",)
     assert stored.rules[0].https.ports == Ports(numbers=(443,))
@@ -615,6 +621,68 @@ async def test_eg46_check_egress(fake_stack):
         await env.check_egress(["pypi.org"])
 
 
+async def test_eg46_set_egress_policy_wait(fake_stack):
+    """EG-46, the wait part: as EG-44 for Go. set_egress_policy (on the
+    Client and on an Env) sends wait_for_enforcement only with wait=True and
+    returns the response's enforcement in an EgressPolicyUpdate, None without
+    the wait. It does not call GetServerInfo itself."""
+    client, fakes = fake_stack
+    server = fakes.environments
+
+    def https(*hosts):
+        return EgressRule(https=HttpsRule(hostnames=hosts))
+
+    def stored(*hosts):
+        return EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=hosts, ports=Ports(numbers=(443,)))),))
+
+    env = await client.create("dev1")
+    first = await env.set_egress_policy(EgressPolicy(rules=(https("pypi.org", "github.com"),)))
+    assert first == EgressPolicyUpdate(policy=stored("pypi.org", "github.com"))
+
+    update = await env.set_egress_policy(EgressPolicy(rules=(https("github.com"),)), wait=True)
+    assert update == EgressPolicyUpdate(
+        policy=stored("github.com"),
+        enforcement=EgressEnforcement(probed_hostnames=("pypi.org",), waited=timedelta(seconds=7)),
+    )
+    update = await client.set_egress_policy("dev1", EgressPolicy(), wait=True)
+    assert update == EgressPolicyUpdate(
+        policy=EgressPolicy(),
+        enforcement=EgressEnforcement(probed_hostnames=("github.com",), waited=timedelta(seconds=7)),
+    )
+    assert await client.set_egress_policy("dev1", EgressPolicy()) == EgressPolicyUpdate(policy=EgressPolicy())
+    assert server.egress_waits == [False, True, True, False]
+    assert server.server_info_calls == 0
+
+
+async def test_eg46_timeout_is_the_grpc_deadline(fake_stack):
+    """EG-46, timeout=: set_egress_policy and check_egress (on the Client
+    and on an Env) send timeout as the gRPC deadline and send none without
+    it. A wait longer than the deadline is RpcError DEADLINE_EXCEEDED with
+    the server's message, which names the hostnames that still resolve."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    env = await client.create("dev1")
+
+    await client.set_egress_policy("dev1", EgressPolicy())
+    await env.set_egress_policy(EgressPolicy(), wait=True, timeout=30)
+    await client.check_egress("dev1", ["pypi.org"])
+    await env.check_egress(["pypi.org"], timeout=20)
+    await client.check_egress("dev1", [], timeout=10)
+    none_set, set_30, none_check, check_20, check_10 = server.egress_deadlines
+    assert none_set is None and none_check is None
+    assert 25 < set_30 < 31
+    assert 15 < check_20 < 21
+    assert 5 < check_10 < 11
+
+    pypi = EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=("pypi.org",))),))
+    await env.set_egress_policy(pypi)
+    server.egress_wait_delay = 5
+    with pytest.raises(RpcError) as excinfo:
+        await env.set_egress_policy(EgressPolicy(), wait=True, timeout=1.5)
+    assert excinfo.value.code == grpc.StatusCode.DEADLINE_EXCEEDED
+    assert "still resolving: pypi.org" in str(excinfo.value)
+
+
 async def test_eg16_empty_egress_policy_is_sent(fake_stack):
     """An empty policy (deny all) is sent as a set field, not dropped: a
     server tells it from no policy."""
@@ -624,4 +692,4 @@ async def test_eg16_empty_egress_policy_is_sent(fake_stack):
     await client.create("unset")
     assert not fakes.environments.last_create_request.HasField("egress_policy")
     stored = await client.set_egress_policy("deny", EgressPolicy())
-    assert stored == EgressPolicy()
+    assert stored == EgressPolicyUpdate(policy=EgressPolicy())

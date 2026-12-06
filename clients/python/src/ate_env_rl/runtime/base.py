@@ -15,9 +15,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 
-from ..types import EgressPolicy, ExecResult
+from ..types import EgressHostCheck, EgressPolicy, EgressPolicyUpdate, ExecResult
 
 
 def command_to_argv(command: str | list[str]) -> list[str]:
@@ -91,23 +91,40 @@ class RuntimeGuestHook(ABC):
             return ExecResult(exit_code=0, stdout="", stderr="", duration_s=0.0)
         return self.exec(["bash", "-c", init_script], cwd=cwd, timeout_s=timeout_s)
 
-    def set_egress_policy(self, policy: EgressPolicy) -> EgressPolicy:
-        """Store the environment's egress policy and return it as stored."""
+    def set_egress_policy(
+        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | None = None
+    ) -> EgressPolicyUpdate:
+        """Store the environment's egress policy; returns an ``EgressPolicyUpdate``."""
         raise NotImplementedError(f"{type(self).__name__} has no egress policy support")
 
     def get_egress_policy(self) -> EgressPolicy:
         """Return the environment's stored egress policy."""
         raise NotImplementedError(f"{type(self).__name__} has no egress policy support")
 
-    async def set_egress_policy_async(self, policy: EgressPolicy) -> EgressPolicy:
+    def check_egress(
+        self, hostnames: Sequence[str], *, timeout: float | None = None
+    ) -> list[EgressHostCheck]:
+        """Resolve hostnames from inside the environment."""
+        raise NotImplementedError(f"{type(self).__name__} has no egress policy support")
+
+    async def set_egress_policy_async(
+        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | None = None
+    ) -> EgressPolicyUpdate:
         """Asynchronously store the environment's egress policy."""
         import asyncio
-        return await asyncio.to_thread(self.set_egress_policy, policy)
+        return await asyncio.to_thread(self.set_egress_policy, policy, wait=wait, timeout=timeout)
 
     async def get_egress_policy_async(self) -> EgressPolicy:
         """Asynchronously return the environment's stored egress policy."""
         import asyncio
         return await asyncio.to_thread(self.get_egress_policy)
+
+    async def check_egress_async(
+        self, hostnames: Sequence[str], *, timeout: float | None = None
+    ) -> list[EgressHostCheck]:
+        """Asynchronously resolve hostnames from inside the environment."""
+        import asyncio
+        return await asyncio.to_thread(self.check_egress, hostnames, timeout=timeout)
 
     def close(self) -> None:
         """Release client-side resources (connections, channels). Idempotent."""

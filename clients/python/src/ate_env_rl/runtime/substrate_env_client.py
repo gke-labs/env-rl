@@ -20,7 +20,7 @@ import logging
 import queue
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Sequence
 from typing import Any
 
 import grpc
@@ -41,7 +41,13 @@ from ..errors import (
     SandboxUnavailableError,
 )
 from ..loop_runner import LoopRunner
-from ..types import EgressPolicy, ExecResult, ShellResult
+from ..types import (
+    EgressHostCheck,
+    EgressPolicy,
+    EgressPolicyUpdate,
+    ExecResult,
+    ShellResult,
+)
 from .base import RuntimeGuestHook
 
 logger = logging.getLogger("ate_env_rl.runtime.substrate_env_client")
@@ -389,13 +395,17 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
     def read_file_bytes(self, path: str) -> bytes:
         return self._sync(self.read_file_bytes_async(path))
 
-    async def set_egress_policy_async(self, policy: EgressPolicy) -> EgressPolicy:
+    async def set_egress_policy_async(
+        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | None = None
+    ) -> EgressPolicyUpdate:
         """Store the environment's egress policy with ``Env.set_egress_policy``."""
         self._check_open()
-        return await self.env.set_egress_policy(policy)
+        return await self.env.set_egress_policy(policy, wait=wait, timeout=timeout)
 
-    def set_egress_policy(self, policy: EgressPolicy) -> EgressPolicy:
-        return self._sync(self.set_egress_policy_async(policy))
+    def set_egress_policy(
+        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | None = None
+    ) -> EgressPolicyUpdate:
+        return self._sync(self.set_egress_policy_async(policy, wait=wait, timeout=timeout))
 
     async def get_egress_policy_async(self) -> EgressPolicy:
         """Return the environment's egress policy with ``Env.egress_policy``."""
@@ -404,3 +414,15 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
 
     def get_egress_policy(self) -> EgressPolicy:
         return self._sync(self.get_egress_policy_async())
+
+    async def check_egress_async(
+        self, hostnames: Sequence[str], *, timeout: float | None = None
+    ) -> list[EgressHostCheck]:
+        """Resolve hostnames from inside the environment with ``Env.check_egress``."""
+        self._check_open()
+        return await self.env.check_egress(hostnames, timeout=timeout)
+
+    def check_egress(
+        self, hostnames: Sequence[str], *, timeout: float | None = None
+    ) -> list[EgressHostCheck]:
+        return self._sync(self.check_egress_async(hostnames, timeout=timeout))

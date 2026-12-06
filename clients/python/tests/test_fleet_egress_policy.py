@@ -17,10 +17,18 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta
 
 import pytest
 
-from ate_env_rl import FleetConfig, SandboxFleet, SandboxHandle
+from ate_env_rl import (
+    EgressEnforcement,
+    EgressHostCheck,
+    EgressPolicyUpdate,
+    FleetConfig,
+    SandboxFleet,
+    SandboxHandle,
+)
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2
 from ate_env_rl.backend.mock import MockBackendDriver
 from ate_env_rl.errors import InvalidArgumentError, NotFoundError
@@ -238,12 +246,12 @@ async def test_fl30_handle_sets_and_gets_egress_policy(fake_stack):
         with pytest.raises(NotFoundError):
             await asyncio.to_thread(h.get_egress_policy)
 
-        assert await asyncio.to_thread(h.set_egress_policy, PYPI) == PYPI_STORED
+        assert (await asyncio.to_thread(h.set_egress_policy, PYPI)).policy == PYPI_STORED
         assert await asyncio.to_thread(h.get_egress_policy) == PYPI_STORED
         assert await client.get_egress_policy("dev1") == PYPI_STORED
         assert ("ate-env", "other") not in fakes.environments.egress_policies
 
-        assert await asyncio.to_thread(h.set_egress_policy, EgressPolicy()) == EgressPolicy()
+        assert (await asyncio.to_thread(h.set_egress_policy, EgressPolicy())).policy == EgressPolicy()
         assert await asyncio.to_thread(h.get_egress_policy) == EgressPolicy()
 
         with pytest.raises(InvalidArgumentError):
@@ -266,7 +274,7 @@ async def test_fl30_handle_async_egress_policy(fake_stack):
 
     with pytest.raises(NotFoundError):
         await h.get_egress_policy_async()
-    assert await h.set_egress_policy_async(GITHUB) == GITHUB_STORED
+    assert (await h.set_egress_policy_async(GITHUB)).policy == GITHUB_STORED
     assert await h.get_egress_policy_async() == GITHUB_STORED
     assert fakes.environments.egress_policies[("ate-env", "dev1")] == env_pb2.EgressPolicy(
         rules=[
@@ -297,3 +305,65 @@ async def test_fl30_runtime_without_egress_raises():
     with pytest.raises(NotImplementedError):
         await h.get_egress_policy_async()
     h.release()
+
+
+async def test_eg46_handle_wait_and_check_egress(fake_stack):
+    """EG-46 on SandboxHandle, sync: set_egress_policy forwards wait and
+    timeout and returns the EgressPolicyUpdate, and check_egress forwards
+    the hostnames and timeout and returns the EgressHostChecks. Both raise
+    the client's errors. On a runtime
+    without egress support check_egress raises NotImplementedError."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    await client.create("dev1")
+    h = _handle("dev1", SubstrateEnvClientRuntime("dev1", endpoint=client.endpoint))
+    try:
+        await asyncio.to_thread(h.set_egress_policy, PYPI)
+        update = await asyncio.to_thread(lambda: h.set_egress_policy(EgressPolicy(), wait=True, timeout=30))
+        assert update == EgressPolicyUpdate(
+            policy=EgressPolicy(),
+            enforcement=EgressEnforcement(probed_hostnames=("pypi.org",), waited=timedelta(seconds=7)),
+        )
+        server.egress_answers["pypi.org"] = "nxdomain"
+        checks = await asyncio.to_thread(lambda: h.check_egress(["pypi.org", "github.com"], timeout=20))
+        assert checks == [
+            EgressHostCheck(hostname="pypi.org", result="nxdomain"),
+            EgressHostCheck(hostname="github.com", result="addresses", ips=("192.0.2.1",)),
+        ]
+        assert server.egress_waits == [False, True]
+        assert server.egress_checks == [["pypi.org", "github.com"]]
+        none_set, set_30, check_20 = server.egress_deadlines
+        assert none_set is None and 25 < set_30 < 31 and 15 < check_20 < 21
+        with pytest.raises(InvalidArgumentError):
+            await asyncio.to_thread(h.check_egress, ["*.example.com"])
+    finally:
+        await asyncio.to_thread(h.runtime.close)
+
+    mock = SandboxFleet(FleetConfig(backend="mock")).acquire(Task(id="t", image="img"))
+    with pytest.raises(NotImplementedError):
+        mock.check_egress(["pypi.org"])
+    with pytest.raises(NotImplementedError):
+        await mock.check_egress_async(["pypi.org"])
+    mock.release()
+
+
+async def test_eg46_handle_async_wait_and_check_egress(fake_stack):
+    """EG-46 on SandboxHandle, async: the _async forms behave as the sync
+    forms."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    await client.create("dev1")
+    h = _handle("dev1", SubstrateEnvClientRuntime("dev1", client=client))
+
+    assert await h.set_egress_policy_async(GITHUB) == EgressPolicyUpdate(policy=GITHUB_STORED)
+    update = await h.set_egress_policy_async(PYPI, wait=True, timeout=30)
+    assert update == EgressPolicyUpdate(
+        policy=PYPI_STORED,
+        enforcement=EgressEnforcement(probed_hostnames=("github.com",), waited=timedelta(seconds=7)),
+    )
+    assert await h.check_egress_async(["pypi.org"], timeout=20) == [
+        EgressHostCheck(hostname="pypi.org", result="addresses", ips=("192.0.2.1",))
+    ]
+    assert server.egress_waits == [False, True]
+    none_set, set_30, check_20 = server.egress_deadlines
+    assert none_set is None and 25 < set_30 < 31 and 15 < check_20 < 21

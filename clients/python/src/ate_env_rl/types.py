@@ -24,7 +24,7 @@ import enum
 import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from ._gen.ateenv.v1alpha import env_pb2, guest_pb2
@@ -254,6 +254,32 @@ class EgressHostCheck:
     result: Literal["addresses", "nxdomain", "no_records", "error"]
     ips: tuple[str, ...] = ()
     error: str = ""
+
+
+@dataclass(frozen=True)
+class EgressEnforcement:
+    """What ``set_egress_policy(..., wait=True)`` waited for (ateenv.v1alpha.EgressEnforcement).
+
+    ``probed_hostnames`` lists the removed hostnames the server resolved inside
+    the environment, in the order of the old policy. It is empty when the
+    change removes none, or when the environment was not running. ``waited``
+    is how long the server waited after the write.
+    """
+
+    probed_hostnames: tuple[str, ...] = ()
+    waited: timedelta = timedelta(0)
+
+
+@dataclass(frozen=True)
+class EgressPolicyUpdate:
+    """The result of ``set_egress_policy`` (ateenv.v1alpha.SetEnvironmentEgressPolicyResponse).
+
+    ``policy`` is the policy as stored, with the port defaults. ``enforcement``
+    is set only for a call with ``wait=True``.
+    """
+
+    policy: EgressPolicy
+    enforcement: EgressEnforcement | None = None
 
 
 @dataclass(frozen=True)
@@ -601,6 +627,18 @@ def _egress_policy_key(policy: EgressPolicy | None) -> EgressPolicy | None:
             member_pb.ports.numbers[:] = sorted(member_pb.ports.numbers)
     rules = sorted(pb.rules, key=lambda r: r.SerializeToString(deterministic=True))
     return _egress_policy_from_pb(env_pb2.EgressPolicy(rules=rules))
+
+
+def _egress_policy_update_from_pb(
+    pb: env_pb2.SetEnvironmentEgressPolicyResponse,
+) -> EgressPolicyUpdate:
+    enforcement = None
+    if pb.HasField("enforcement"):
+        enforcement = EgressEnforcement(
+            probed_hostnames=tuple(pb.enforcement.probed_hostnames),
+            waited=pb.enforcement.waited.ToTimedelta(),
+        )
+    return EgressPolicyUpdate(policy=_egress_policy_from_pb(pb.egress_policy), enforcement=enforcement)
 
 
 def _egress_host_check_from_pb(pb: env_pb2.EgressHostCheck) -> EgressHostCheck:

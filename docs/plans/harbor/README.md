@@ -216,8 +216,8 @@ Needs:
 - `wait_for_enforcement`, `CheckEnvironmentEgress` and the Python SDK's `wait=True` and
   `check_egress` (enforcement.md pull requests 1, 2, 3 and 5).
 - A per-call `timeout=` on the Python `set_egress_policy` and `check_egress` that reaches the server
-  as the gRPC deadline. EG-46 does not list it yet. Without it, the server bounds the wait at 60
-  seconds, and the client never sees the server's `DEADLINE_EXCEEDED` with the hostnames.
+  as the gRPC deadline (EG-46). Without it, the server bounds the wait at 60 seconds, and the client
+  never sees the server's `DEADLINE_EXCEEDED` with the hostnames.
 - #49's server code, for a switch back to `public`.
 
 `_apply_network_policy` then:

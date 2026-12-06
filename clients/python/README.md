@@ -241,10 +241,31 @@ on the task's create. A task with a policy is always cold-created, since the
 warm pools hold sandboxes created without one, and a recycle deletes its
 sandbox. A task without a policy creates as before.
 
-A fleet's `SandboxHandle` has `set_egress_policy` and `get_egress_policy`, with
-`_async` forms, which call these on the handle's environment. They raise
-`NotImplementedError` on the mock backend. A set returns once the server stored
-the policy, and a running sandbox applies it within seconds.
+`set_egress_policy` returns an `EgressPolicyUpdate` with the stored `policy`.
+It returns once the server stored the policy, and a running environment applies
+it within seconds. With `wait=True` it returns once the access the change
+removes is enforced for new connections and DNS (about 15 seconds when it
+removes access, with the gateway's default cache TTL), and `enforcement` lists
+the hostnames the server probed and the time it waited. Connections opened
+before the change stay open. The server ends the wait after 60 seconds, or 1
+second before the call's deadline, with `RpcError` code `DEADLINE_EXCEEDED`. The
+policy stays written, so a second call with the same policy probes nothing:
+confirm with `check_egress` instead. Check the feature `egress_policy_wait`
+first: the SDK does not call `server_info()` itself, and an older server refuses
+`wait=True` with `InvalidArgumentError`. `set_egress_policy` and `check_egress`
+take an optional `timeout=` in seconds, sent as the gRPC deadline, and set none
+without it:
+
+```python
+features = (await client.server_info()).features
+if "egress_policy_wait" in features:
+    update = await env.set_egress_policy(EgressPolicy(), wait=True, timeout=30)
+    print(update.enforcement.probed_hostnames, update.enforcement.waited)
+```
+
+A fleet's `SandboxHandle` has `set_egress_policy`, `get_egress_policy` and
+`check_egress`, with `_async` forms, which call these on the handle's
+environment. They raise `NotImplementedError` on the mock backend.
 
 `check_egress` resolves hostnames from inside the environment and returns one
 `EgressHostCheck` per hostname. `result == "nxdomain"` means that the policy

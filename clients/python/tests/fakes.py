@@ -87,6 +87,16 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.egress_answers: dict[str, str] = {}
         self.egress_checks: list[list[str]] = []
         self.egress_guest_old = False
+        # SetEnvironmentEgressPolicy and CheckEnvironmentEgress: the
+        # wait_for_enforcement of each set, the time left before each call's
+        # deadline (None without one), and how long a set with
+        # wait_for_enforcement waits. As ate-env-api, the wait ends 1 second
+        # before the caller's deadline with DEADLINE_EXCEEDED naming the
+        # probed hostnames.
+        self.egress_waits: list[bool] = []
+        self.egress_deadlines: list[float | None] = []
+        self.egress_wait_delay = 0.0
+        self.server_info_calls = 0
         self.last_suspend_request: env_pb2.SuspendEnvironmentRequest | None = None
         # Whether the server runs with the environment store, thus accepts a
         # time to live. Off, as ate-env-api is by default.
@@ -211,8 +221,34 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "egress_policy is required")
         stored = await self._checked_egress_policy(request.egress_policy, context)
         environment = await self._lookup(request, context)
-        self.egress_policies[(environment.atespace, environment.id)] = stored
-        return env_pb2.SetEnvironmentEgressPolicyResponse(egress_policy=stored)
+        self.egress_waits.append(request.wait_for_enforcement)
+        self.egress_deadlines.append(context.time_remaining())
+        key = (environment.atespace, environment.id)
+        old = self.egress_policies.get(key, env_pb2.EgressPolicy())
+        self.egress_policies[key] = stored
+        resp = env_pb2.SetEnvironmentEgressPolicyResponse(egress_policy=stored)
+        if request.wait_for_enforcement:
+            # As ate-env-api reports the wait, for exact names only: the
+            # hostnames of the old policy without a wildcard that the new one
+            # does not list (the server also drops those a new wildcard
+            # matches), and a 7 second span.
+            kept = {h for r in stored.rules for h in getattr(r, r.WhichOneof("protocol")).hostnames}
+            removed = []
+            for r in old.rules:
+                for h in getattr(r, r.WhichOneof("protocol")).hostnames:
+                    if not h.startswith("*") and h not in kept and h not in removed:
+                        removed.append(h)
+            remaining = context.time_remaining()
+            if remaining is not None and remaining - 1 < self.egress_wait_delay:
+                await asyncio.sleep(max(remaining - 1, 0))
+                await context.abort(
+                    grpc.StatusCode.DEADLINE_EXCEEDED,
+                    f"policy written; still resolving: {', '.join(removed)}",
+                )
+            await asyncio.sleep(self.egress_wait_delay)
+            resp.enforcement.probed_hostnames.extend(removed)
+            resp.enforcement.waited.FromSeconds(7)
+        return resp
 
     async def GetEnvironmentEgressPolicy(self, request, context):
         environment = await self._lookup(request, context)
@@ -234,6 +270,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             if not _resolvable(h):
                 await context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"hostnames[{i}]: {h!r} is not a DNS name")
         await self._lookup(request, context)
+        self.egress_deadlines.append(context.time_remaining())
         if not hosts:
             return env_pb2.CheckEnvironmentEgressResponse()
         if self.egress_guest_old:
@@ -614,6 +651,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         yield env_pb2.WarmImageEvent(coverage=coverage)
 
     async def GetServerInfo(self, request, context):
+        self.server_info_calls += 1
         return env_pb2.GetServerInfoResponse(
             server="sandboxenv-rl",
             version="v0.0.0-fake",

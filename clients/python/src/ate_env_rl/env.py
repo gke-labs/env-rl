@@ -42,6 +42,7 @@ from .telemetry.tracing import (
 from .types import (
     EgressHostCheck,
     EgressPolicy,
+    EgressPolicyUpdate,
     EnvironmentInfo,
     ProcessInfo,
     ProcessOutput,
@@ -145,19 +146,29 @@ class Env:
             worker_selector=worker_selector,
         )
 
-    async def set_egress_policy(self, egress_policy: EgressPolicy) -> EgressPolicy:
+    async def set_egress_policy(
+        self,
+        egress_policy: EgressPolicy,
+        *,
+        wait: bool = False,
+        timeout: float | None = None,
+    ) -> EgressPolicyUpdate:
         """Replace the environment's egress policy; as ``Client.set_egress_policy``."""
         return await self._client.set_egress_policy(
-            self._id, egress_policy, atespace=self._atespace
+            self._id, egress_policy, atespace=self._atespace, wait=wait, timeout=timeout
         )
 
     async def egress_policy(self) -> EgressPolicy:
         """Return the environment's egress policy; as ``Client.get_egress_policy``."""
         return await self._client.get_egress_policy(self._id, atespace=self._atespace)
 
-    async def check_egress(self, hostnames: Sequence[str]) -> list[EgressHostCheck]:
+    async def check_egress(
+        self, hostnames: Sequence[str], *, timeout: float | None = None
+    ) -> list[EgressHostCheck]:
         """Resolve hostnames from inside the environment; as ``Client.check_egress``."""
-        return await self._client.check_egress(self._id, hostnames, atespace=self._atespace)
+        return await self._client.check_egress(
+            self._id, hostnames, atespace=self._atespace, timeout=timeout
+        )
 
     # --- processes ---
 
