@@ -19,6 +19,18 @@ user needs to know across them.
   get the default. A `ForkEnvironment` copy gets the rules of its source,
   thus the default's when its source got them. Without the flag nothing
   changes (docs/plans/egress-policy/default-policy.md).
+- E2B classes: `allow_internet_access` and `network` of `create` set the
+  environment's egress policy. `allow_internet_access=False` denies all egress.
+  A `network` that denies `ALL_TRAFFIC` and allows hostnames allows HTTP on
+  port 80 and TLS on port 443 (passthrough on the SNI) to them. A create with
+  neither argument gets the server's default policy, where E2B allows the
+  internet. `allow_internet_access=True` needs a server default. On a server
+  without one, `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all` allows ports 80
+  and 443 to every host for both; unset, the first gets no egress and the
+  second is refused.
+  IP addresses, CIDR blocks, deny entries other than `ALL_TRAFFIC` and the
+  other `network` keys stay refused, and `update_network` stays refused (see
+  `integrations/e2b/README.md`, E2B-38 to E2B-45).
 - Harbor provider: `network_mode` `no-network` and `allowlist` run on
   ate-env. `start` writes the policy on the create: `no-network` denies all
   egress, and `allowlist` allows TLS on port 443 (passthrough on the SNI) and

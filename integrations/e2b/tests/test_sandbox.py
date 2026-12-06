@@ -466,8 +466,6 @@ def test_a_data_plane_call_on_an_environment_that_is_gone_or_crashed(ate: Ate):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"allow_internet_access": False},
-        {"network": {"deny_out": ["0.0.0.0/0"]}},
         {"metadata": {"run": "1"}},
         {"lifecycle": {"on_timeout": "pause"}},
         {"idempotency_key": "k"},
@@ -475,10 +473,10 @@ def test_a_data_plane_call_on_an_environment_that_is_gone_or_crashed(ate: Ate):
         {"volume_mounts": {"/data": "volume"}},
         {"mcp": {"github": {"token": "t"}}},
         # A value that is not None is refused, also an empty one: the SDK
-        # starts its MCP gateway for an empty mcp, for example.
+        # starts its MCP gateway for an empty mcp, for example. network={}
+        # is in test_network.py, with the other network shapes (E2B-43).
         {"mcp": {}},
         {"mcp": {}, "template": "base"},
-        {"network": {}},
         {"metadata": {}},
         {"volume_mounts": {}},
         {"lifecycle": {}},
@@ -505,6 +503,8 @@ def test_create_refuses_an_argument_it_cannot_honour_and_creates_nothing(ate: At
 
 
 def test_create_takes_the_values_that_mean_what_it_does(ate: Ate):
+    # allow_internet_access=True needs a server default (E2B-40).
+    ate.state.features = ["egress_policy", "default_egress_policy"]
     sandbox = _create(
         ate, "base", None, None, None, None, True, debug=False, api_key="e2b_x",
         validate_api_key=False, http_version="1.1", request_timeout=30,

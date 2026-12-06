@@ -42,6 +42,7 @@ import grpc
 import httpx
 from ate_env_rl import (
     Client,
+    EgressPolicy,
     EnvError,
     EnvironmentInfo,
     EnvironmentStatus,
@@ -59,9 +60,8 @@ from e2b import (
     TimeoutException,
 )
 
-from ._settings import Settings
-
-DOC = "integrations/e2b/README.md"
+from ._network import ALLOW_ALL, Ask
+from ._settings import DOC, ENV_INTERNET_ACCESS, INTERNET_ACCESS_ALLOW_ALL, Settings
 
 # The deadline of a call without a request_timeout. create, connect and pause
 # can pull an image, restore a snapshot or upload one; the others are one RPC,
@@ -96,6 +96,13 @@ _lock = threading.Lock()
 _clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, Client]] = (
     weakref.WeakKeyDictionary()
 )
+# The features of each server, by endpoint: read once per process, when the
+# policy of a create depends on them. A failed read is not kept.
+_features: dict[tuple[str, bool], frozenset[str]] = {}
+# The server_info() feature that a create with egress_policy needs (#71), and
+# the one of a server with a default policy for a create without one (#102).
+EGRESS_POLICY_FEATURE = "egress_policy"
+DEFAULT_EGRESS_POLICY_FEATURE = "default_egress_policy"
 # Whether this process made a client or a background loop, and whether it is
 # a child of os.fork() of a process that had.
 _used = False
@@ -383,30 +390,88 @@ async def discard(
             error.add_note(f"The {note}")
 
 
+async def _server_features(settings: Settings) -> frozenset[str]:
+    """The features of the server, read once per process and endpoint.
+
+    A server from before GetServerInfo lists none.
+    """
+    key = (settings.target, settings.tls)
+    with _lock:
+        known = _features.get(key)
+    if known is not None:
+        return known
+    try:
+        features = frozenset((await _client(settings).server_info()).features)
+    except RpcError as e:
+        if e.code is not grpc.StatusCode.UNIMPLEMENTED:
+            raise
+        features = frozenset()
+    with _lock:
+        _features[key] = features
+    return features
+
+
+async def _egress_policy(settings: Settings, egress: EgressPolicy | Ask) -> EgressPolicy | None:
+    """The egress_policy of the create; None sends none.
+
+    A server with a default policy applies it to a create without one. Else
+    SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all sends the allow-all policy.
+    Else a create with neither argument sends none (Substrate denies all
+    egress), and allow_internet_access=True is refused.
+    """
+    if egress is Ask.DEFAULT and not settings.allow_all:
+        return None
+    features = await _server_features(settings)
+    if isinstance(egress, Ask):
+        if DEFAULT_EGRESS_POLICY_FEATURE in features:
+            return None
+        if not settings.allow_all:
+            raise SandboxException(
+                f"create(allow_internet_access=True) needs an ate-env-api that lists the feature "
+                f"{DEFAULT_EGRESS_POLICY_FEATURE!r} (--default-egress-policy-file), or "
+                f"{ENV_INTERNET_ACCESS}={INTERNET_ACCESS_ALLOW_ALL} for HTTP on port 80 and TLS "
+                f"on port 443 to every host; {settings.target} lists "
+                f"{sorted(features) or 'none'}. See {DOC}"
+            )
+        egress = ALLOW_ALL
+    if EGRESS_POLICY_FEATURE not in features:
+        raise SandboxException(
+            f"this create needs an egress policy, and {settings.target} does not list the feature "
+            f"{EGRESS_POLICY_FEATURE!r} (it lists {sorted(features) or 'none'}): upgrade "
+            f"ate-env-api; see {DOC}"
+        )
+    return egress
+
+
 async def create(
     settings: Settings,
     template: str | None,
     envs: Mapping[str, str] | None,
     request_timeout: float | None,
+    egress: EgressPolicy | Ask,
 ) -> str:
     """Creates an environment that envd serves as root; returns its id.
 
-    A failure after the create request left, also a cancellation or the
-    deadline, deletes the environment.
+    ``egress`` is the policy of ``_network.plan``. A failure after the create
+    request left, also a cancellation or the deadline, deletes the
+    environment. A failure before it creates nothing.
     """
     template_name, rootfs_image = settings.resolve_template(template)
     seconds = limit(request_timeout, LONG_TIMEOUT_S)
     env_id = f"e2b-{uuid.uuid4().hex[:12]}"
-    rpc = asyncio.ensure_future(
-        _client(settings).create(
-            env_id,
-            atespace=settings.atespace,
-            template_name=template_name,
-            rootfs_image=rootfs_image,
-        )
-    )
+    rpc: asyncio.Future | None = None
     try:
         async with _deadline(seconds, f"the create of environment {env_id}") as progress:
+            egress_policy = await _egress_policy(settings, egress)
+            rpc = asyncio.ensure_future(
+                _client(settings).create(
+                    env_id,
+                    atespace=settings.atespace,
+                    template_name=template_name,
+                    rootfs_image=rootfs_image,
+                    egress_policy=egress_policy,
+                )
+            )
             # Shielded: the deadline or a cancellation must not hide a create
             # that the server still completes.
             await asyncio.shield(rpc)
@@ -417,7 +482,8 @@ async def create(
                 image = f"image {rootfs_image}" if rootfs_image else f"template {template_name}"
                 await _require_root(http, settings, env_id, image)
     except BaseException as e:
-        await discard(settings, env_id, e, rpc)
+        if rpc is not None:
+            await discard(settings, env_id, e, rpc)
         raise
     return env_id
 

@@ -38,8 +38,14 @@ def ate(monkeypatch: pytest.MonkeyPatch) -> Iterator[Ate]:
         "SUBSTRATE_ENV_ATESPACE",
         "SUBSTRATE_ENV_E2B_TEMPLATES",
         "SUBSTRATE_ENV_E2B_WAKE_WAIT",
+        "SUBSTRATE_ENV_E2B_INTERNET_ACCESS",
     ):
         monkeypatch.delenv(name, raising=False)
+    # The features are kept per endpoint, and a new fake can get the port of
+    # an old one.
+    from ate_env_e2b import _core
+
+    monkeypatch.setattr(_core, "_features", {})
     with serve(FakeAteEnv(require_token=TOKEN)) as (target, url, state):
         monkeypatch.setenv("SUBSTRATE_ENV_API", target)
         monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", TOKEN)
