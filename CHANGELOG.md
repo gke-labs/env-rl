@@ -121,7 +121,11 @@ user needs to know across them.
   gives it one, without waking a suspended environment, and
   `GetEnvironmentEgressPolicy` reads it. The Go client gains
   `SetEgressPolicy` and `GetEgressPolicy` (and `Env.SetEgressPolicy`,
-  `Env.EgressPolicy`). The Python client gains `egress_policy` on `create`,
+  `Env.EgressPolicy`). `SetEgressPolicy` returns the
+  `SetEnvironmentEgressPolicyResponse`. Its option `WaitForEnforcement()`
+  sends `wait_for_enforcement`, and the response's `Enforcement` then lists
+  the probed hostnames and the time waited (feature `egress_policy_wait`,
+  EG-44). The Python client gains `egress_policy` on `create`,
   `set_egress_policy` and `get_egress_policy` (and the same on `Env`), which
   take and return the frozen dataclasses `EgressPolicy`, `EgressRule`,
   `HttpRule`, `HttpsRule`, `TlsPassthroughRule` and `Ports` from

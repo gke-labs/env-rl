@@ -459,28 +459,53 @@ func (c *Client) fork(ctx context.Context, cn *conn, req *ateenvv1alpha.ForkEnvi
 }
 
 // SetEgressPolicy replaces the egress policy of the environment with policy,
-// or gives it one when it has none, and returns the policy as stored, with
-// the port defaults applied. A policy with no rules denies all egress. It
-// does not wake a suspended environment. A rule Substrate would refuse wraps
-// ErrInvalidArgument, and an environment that does not exist ErrNotFound.
-// codes.Aborted means concurrent writers kept changing the policy; try
-// again. A running environment applies a change within seconds, and
-// connections already open stay open. Like Create with EgressPolicy, the
-// client does not check ServerInfo itself: a server that predates the RPC
-// answers codes.Unimplemented, so check the "egress_policy" feature first.
-func (c *Client) SetEgressPolicy(ctx context.Context, atespace, id string, policy *ateenvv1alpha.EgressPolicy) (*ateenvv1alpha.EgressPolicy, error) {
-	return c.setEgressPolicy(ctx, c.pick(), atespace, id, policy)
+// or gives it one when it has none, and returns the response, whose
+// EgressPolicy is the policy as stored, with the port defaults applied. A
+// policy with no rules denies all egress. It does not wake a suspended
+// environment. A rule Substrate would refuse wraps ErrInvalidArgument, and an
+// environment that does not exist ErrNotFound. codes.Aborted means concurrent
+// writers kept changing the policy; try again. A running environment applies
+// a change within seconds, and connections already open stay open. Like
+// Create with EgressPolicy, the client does not check ServerInfo itself: a
+// server that predates the RPC answers codes.Unimplemented, so check the
+// "egress_policy" feature first. WaitForEnforcement makes it wait for the
+// change to be enforced.
+func (c *Client) SetEgressPolicy(ctx context.Context, atespace, id string, policy *ateenvv1alpha.EgressPolicy, opts ...SetEgressPolicyOption) (*ateenvv1alpha.SetEnvironmentEgressPolicyResponse, error) {
+	return c.setEgressPolicy(ctx, c.pick(), atespace, id, policy, opts)
 }
 
-func (c *Client) setEgressPolicy(ctx context.Context, cn *conn, atespace, id string, policy *ateenvv1alpha.EgressPolicy) (_ *ateenvv1alpha.EgressPolicy, err error) {
+// SetEgressPolicyOption changes a SetEgressPolicy call.
+type SetEgressPolicyOption func(*ateenvv1alpha.SetEnvironmentEgressPolicyRequest)
+
+// WaitForEnforcement makes SetEgressPolicy return once the access the change
+// removes is enforced for new connections and for DNS: each removed hostname
+// answers NXDOMAIN inside the environment, and the egress gateway's policy
+// cache has expired (15 seconds with the server's default TTL). The response's
+// Enforcement lists the hostnames the server probed and the time it waited.
+// The probes do not wake a suspended environment. The client adds no
+// deadline. The server ends the wait at 60 seconds, or 1 second before the
+// caller's deadline, with codes.DeadlineExceeded, and a guest that predates
+// NetworkService wraps ErrFailedPrecondition. The policy stays written in
+// both cases, so a second call with the same policy probes nothing: check
+// with CheckEgress instead. Connections opened before the change stay open.
+// A server that predates the wait refuses it with ErrInvalidArgument, so
+// check the "egress_policy_wait" feature first.
+func WaitForEnforcement() SetEgressPolicyOption {
+	return func(req *ateenvv1alpha.SetEnvironmentEgressPolicyRequest) { req.WaitForEnforcement = true }
+}
+
+func (c *Client) setEgressPolicy(ctx context.Context, cn *conn, atespace, id string, policy *ateenvv1alpha.EgressPolicy, opts []SetEgressPolicyOption) (_ *ateenvv1alpha.SetEnvironmentEgressPolicyResponse, err error) {
 	ctx, span := c.tracer.startRPC(ctx, opSetEnvironmentEgressPolicy, "SetEnvironmentEgressPolicy", AttrActorName.String(id), AttrAtespace.String(atespace))
 	defer func() { endSpan(span, err) }()
 	req := &ateenvv1alpha.SetEnvironmentEgressPolicyRequest{Id: id, Atespace: atespace, EgressPolicy: policy}
+	for _, opt := range opts {
+		opt(req)
+	}
 	resp, err := cn.env.SetEnvironmentEgressPolicy(c.withAuth(ctx), req)
 	if err != nil {
 		return nil, fromGRPCError(err)
 	}
-	return resp.GetEgressPolicy(), nil
+	return resp, nil
 }
 
 // GetEgressPolicy returns the egress policy of the environment, with the

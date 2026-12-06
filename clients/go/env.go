@@ -125,8 +125,8 @@ func (e *Env) Fork(ctx context.Context, count int32) ([]*Env, error) {
 
 // SetEgressPolicy replaces the environment's egress policy; see
 // Client.SetEgressPolicy.
-func (e *Env) SetEgressPolicy(ctx context.Context, policy *ateenvv1alpha.EgressPolicy) (*ateenvv1alpha.EgressPolicy, error) {
-	return e.client.setEgressPolicy(ctx, e.conn, e.atespace, e.id, policy)
+func (e *Env) SetEgressPolicy(ctx context.Context, policy *ateenvv1alpha.EgressPolicy, opts ...SetEgressPolicyOption) (*ateenvv1alpha.SetEnvironmentEgressPolicyResponse, error) {
+	return e.client.setEgressPolicy(ctx, e.conn, e.atespace, e.id, policy, opts)
 }
 
 // EgressPolicy returns the environment's egress policy; see

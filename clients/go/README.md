@@ -171,6 +171,15 @@ with no rules denies all egress. Without it, the server writes its default polic
 (`Env.EgressPolicy`) reads it, with the port defaults applied. Check the feature `egress_policy` in
 `ServerInfo` first: an older server refuses the field and the calls.
 
+`SetEgressPolicy` returns once the policy is written. With the option `WaitForEnforcement()`, it
+returns once the access the change removes is enforced for new connections and for DNS (15 seconds
+with the server's default TTL), and the response's `Enforcement` lists the hostnames the server
+probed and the time it waited. The client adds no deadline: the server ends the wait at 60 seconds,
+or 1 second before the caller's deadline, with `codes.DeadlineExceeded`. The policy stays written,
+so a second call with the same policy probes nothing: check with `CheckEgress` instead. Connections
+opened before the change stay open. Check the feature `egress_policy_wait` first: an older server
+refuses the option with `ErrInvalidArgument`.
+
 `CheckEgress` (on `Client` and on `Env`) resolves hostnames from inside the environment and returns
 one `EgressHostCheck` per hostname. `Nxdomain` means that the policy blocks the name, or that the
 name does not exist. It checks DNS only, and it wakes a suspended environment. A server that
@@ -187,10 +196,12 @@ env, err := client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "dev3
 if err != nil {
 	panic(err)
 }
-// Close the network for a verifier phase.
-if _, err := env.SetEgressPolicy(ctx, &ateenvv1alpha.EgressPolicy{}); err != nil {
+// Close the network for a verifier phase, and wait until it is closed.
+resp, err := env.SetEgressPolicy(ctx, &ateenvv1alpha.EgressPolicy{}, envclient.WaitForEnforcement())
+if err != nil {
 	panic(err)
 }
+fmt.Println(resp.GetEnforcement().GetProbedHostnames(), resp.GetEnforcement().GetWaited().AsDuration())
 ```
 
 ## Give an environment a deadline
