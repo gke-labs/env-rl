@@ -184,29 +184,44 @@ type outputCursor struct {
 	stderr int64
 }
 
+// flush sends the spooled output after each offset in messages of at most
+// maxSpoolRead bytes, one read of stdout and then one of stderr per round, so a
+// busy stdout does not hold back stderr. It returns once both reads of a round
+// reach the end of their spool (RS-1, RS-2).
 func (c *outputCursor) flush() error {
-	data, next, err := ReadSpool(c.state.StdoutPath, c.stdout)
-	if err != nil {
-		return status.Errorf(codes.Internal, "reading stdout: %v", err)
-	}
-	if len(data) > 0 {
-		if err := c.stream.Send(&ateenvv1alpha.ProcessOutput{Output: &ateenvv1alpha.ProcessOutput_Stdout{Stdout: data}}); err != nil {
+	for {
+		stdoutN, err := c.send(c.state.StdoutPath, &c.stdout, "stdout", func(data []byte) *ateenvv1alpha.ProcessOutput {
+			return &ateenvv1alpha.ProcessOutput{Output: &ateenvv1alpha.ProcessOutput_Stdout{Stdout: data}}
+		})
+		if err != nil {
 			return err
 		}
+		stderrN, err := c.send(c.state.StderrPath, &c.stderr, "stderr", func(data []byte) *ateenvv1alpha.ProcessOutput {
+			return &ateenvv1alpha.ProcessOutput{Output: &ateenvv1alpha.ProcessOutput_Stderr{Stderr: data}}
+		})
+		if err != nil {
+			return err
+		}
+		if stdoutN < maxSpoolRead && stderrN < maxSpoolRead {
+			return nil
+		}
 	}
-	c.stdout = next
+}
 
-	data, next, err = ReadSpool(c.state.StderrPath, c.stderr)
+// send reads one spool from *offset, sends the bytes as one message, advances
+// *offset and returns the number of bytes read.
+func (c *outputCursor) send(path string, offset *int64, name string, msg func([]byte) *ateenvv1alpha.ProcessOutput) (int, error) {
+	data, next, err := ReadSpool(path, *offset)
 	if err != nil {
-		return status.Errorf(codes.Internal, "reading stderr: %v", err)
+		return 0, status.Errorf(codes.Internal, "reading %s: %v", name, err)
 	}
 	if len(data) > 0 {
-		if err := c.stream.Send(&ateenvv1alpha.ProcessOutput{Output: &ateenvv1alpha.ProcessOutput_Stderr{Stderr: data}}); err != nil {
-			return err
+		if err := c.stream.Send(msg(data)); err != nil {
+			return 0, err
 		}
 	}
-	c.stderr = next
-	return nil
+	*offset = next
+	return len(data), nil
 }
 
 // WriteProcessInput feeds stdin from a client stream. stdin stays open across

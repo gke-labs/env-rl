@@ -242,7 +242,7 @@ sequenceDiagram
   Router->>Guest: Forward StreamProcessOutput
   loop Until process exits and spool reaches EOF
     Guest->>Tracker: OutputChanged() notification
-    Guest->>Guest: ReadSpool(entire unread delta)
+    Guest->>Guest: ReadSpool(unread delta, at most 1 MiB per read)
     Guest-->>API: ProcessOutput{stdout, stderr}
     API-->>Client: ProcessOutput chunks
   end

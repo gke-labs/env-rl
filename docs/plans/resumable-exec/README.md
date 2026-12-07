@@ -278,13 +278,14 @@ the deadline still bounds it.
 `ReadSpool` reads at most 1 MiB per call, and the guest sends each read as one message (`RS-G`). A
 10 MiB backlog then arrives as about 10 messages under the 4 MiB receive limit of every hop, and the
 guest never allocates more than 1 MiB per read, also for an uncapped PTY spool. `outputCursor.flush`
-(`service.go:187-210`) loops until a read returns no bytes, for stdout and then stderr. Otherwise a
-`follow=false` read or the final flush after the exit would send only the first 1 MiB and drop the
-rest. The offset semantics do not change, and older clients concatenate the chunks as they do now.
-This also fixes the single read of `ShellRequest.Poll` and any first stream over 4 MiB. Raw-stream
-callers that decode each message on its own (for example `stream_process_async` with
-`errors="replace"`, `substrate_env_client.py:315`) can now see a multibyte character split across
-two messages, as they already could at any 4 KiB pipe boundary.
+alternates one read of stdout and one of stderr until both reads of a round return less than 1 MiB,
+so a busy stdout does not hold back stderr. Without the loop, a `follow=false` read or the final
+flush after the exit would send only the first 1 MiB and drop the rest. The offset semantics do not
+change, and older clients concatenate the chunks as they do now. This also fixes the single read of
+`ShellRequest.Poll` and any first stream over 4 MiB. Raw-stream callers that decode each message on
+its own (for example `stream_process_async` with `errors="replace"`, `substrate_env_client.py:315`)
+can now see a multibyte character split across two messages, as they already could at any 4 KiB pipe
+boundary.
 
 ### StartProcess stays unretried
 

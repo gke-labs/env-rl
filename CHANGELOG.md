@@ -1152,6 +1152,16 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `ate-env-guest`: `StreamProcessOutput` reads at most 1 MiB of a spool at a
+  time and sends each read as one `stdout` or `stderr` message. Before, it
+  sent all output since the last read as one message, and a read of more
+  than 4 MiB (a 10 MiB spool, a PTY spool, the single output read of Go
+  `ShellRequest.Poll`) failed with `ResourceExhausted` at gRPC's default
+  receive limit. Offsets keep their meaning, and clients that concatenate the
+  messages get the same bytes. A caller that decodes each message on its own
+  can see a multibyte character split across two messages, as it already
+  could at a pipe boundary. Task images need the new guest
+  (docs/plans/resumable-exec, RS-1, RS-2, #44).
 - swebench-loader: with the default `-trajectory`, `render-plan` and `run`
   check the kind of every selected instance (#10). Only `command` rows run
   `command-default`, and a mix of `command` rows and another kind fails

@@ -877,8 +877,12 @@ func (t *Tracker) forget(state *ProcessState) {
 	delete(t.processes, state.ProcessID)
 }
 
-// ReadSpool reads bytes from a log spool file starting at offset and returns
-// them with the new offset (the file size).
+// maxSpoolRead bounds one ReadSpool call, and so one output message, below
+// gRPC's default 4 MiB receive limit (RS-1).
+const maxSpoolRead = 1 << 20
+
+// ReadSpool reads at most maxSpoolRead bytes from a log spool file starting at
+// offset and returns them with the offset after them.
 func ReadSpool(filePath string, offset int64) ([]byte, int64, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
@@ -900,7 +904,7 @@ func ReadSpool(filePath string, offset int64) ([]byte, int64, error) {
 		return nil, offset, nil
 	}
 
-	buf := make([]byte, size-offset)
+	buf := make([]byte, min(size-offset, maxSpoolRead))
 	n, err := f.ReadAt(buf, offset)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, offset, err

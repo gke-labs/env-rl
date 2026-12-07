@@ -15,8 +15,10 @@
 package process
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -24,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,6 +49,14 @@ func setupTestServer(t *testing.T) ateenvv1alpha.ProcessServiceClient {
 }
 
 func setupTestServerWithConfig(t *testing.T, cfg TrackerConfig) ateenvv1alpha.ProcessServiceClient {
+	t.Helper()
+	client, _ := setupTestServerWithTracker(t, cfg)
+	return client
+}
+
+// setupTestServerWithTracker also returns the tracker, so a test can read a
+// process's spool files.
+func setupTestServerWithTracker(t *testing.T, cfg TrackerConfig) (ateenvv1alpha.ProcessServiceClient, *Tracker) {
 	t.Helper()
 	if cfg.LogDir == "" {
 		cfg.LogDir = t.TempDir()
@@ -76,7 +87,7 @@ func setupTestServerWithConfig(t *testing.T, cfg TrackerConfig) ateenvv1alpha.Pr
 		lis.Close()
 		_ = os.RemoveAll(cfg.LogDir)
 	})
-	return ateenvv1alpha.NewProcessServiceClient(conn)
+	return ateenvv1alpha.NewProcessServiceClient(conn), tracker
 }
 
 func start(t *testing.T, client ateenvv1alpha.ProcessServiceClient, req *ateenvv1alpha.StartProcessRequest) *ateenvv1alpha.Process {
@@ -261,6 +272,227 @@ func TestStreamOutputSnapshotOfRunningProcess(t *testing.T) {
 	_, _ = client.SignalProcess(context.Background(), &ateenvv1alpha.SignalProcessRequest{
 		ProcessId: started.GetProcessId(), Signal: ateenvv1alpha.Signal_SIGNAL_KILL,
 	})
+}
+
+// chunkedOutput is what one StreamProcessOutput call delivered.
+type chunkedOutput struct {
+	stdout, stderr   []byte
+	stdoutN, stderrN int // messages per stream
+	exit             *ateenvv1alpha.Process
+}
+
+// collectChunks reads one stream to its end and fails on any stdout or stderr
+// message over 1 MiB. The bufconn client keeps gRPC's default
+// 4 MiB receive limit, so an unbounded read of a larger spool fails here with
+// ResourceExhausted.
+func collectChunks(t *testing.T, client ateenvv1alpha.ProcessServiceClient, req *ateenvv1alpha.StreamProcessOutputRequest) chunkedOutput {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stream, err := client.StreamProcessOutput(ctx, req)
+	if err != nil {
+		t.Fatalf("StreamProcessOutput failed: %v", err)
+	}
+	var got chunkedOutput
+	for {
+		msg, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return got
+		}
+		if err != nil {
+			t.Fatalf("stream recv: %v", err)
+		}
+		if got.exit != nil {
+			t.Fatalf("message after the exit message: %v", msg)
+		}
+		switch out := msg.GetOutput().(type) {
+		case *ateenvv1alpha.ProcessOutput_Stdout:
+			if len(out.Stdout) > 1<<20 {
+				t.Fatalf("stdout message of %d bytes, want at most 1 MiB", len(out.Stdout))
+			}
+			got.stdout = append(got.stdout, out.Stdout...)
+			got.stdoutN++
+		case *ateenvv1alpha.ProcessOutput_Stderr:
+			if len(out.Stderr) > 1<<20 {
+				t.Fatalf("stderr message of %d bytes, want at most 1 MiB", len(out.Stderr))
+			}
+			got.stderr = append(got.stderr, out.Stderr...)
+			got.stderrN++
+		case *ateenvv1alpha.ProcessOutput_Exit:
+			got.exit = out.Exit
+		default:
+			t.Fatalf("unexpected output %T", out)
+		}
+	}
+}
+
+// exitedSpools starts command, waits for its exit and returns its stdout and
+// stderr spools as written.
+func exitedSpools(t *testing.T, client ateenvv1alpha.ProcessServiceClient, tracker *Tracker, req *ateenvv1alpha.StartProcessRequest) (string, []byte, []byte) {
+	t.Helper()
+	id := start(t, client, req).GetProcessId()
+	if exit := wait(t, client, id); exit.GetExitCode() != 0 {
+		t.Fatalf("command exited with %d", exit.GetExitCode())
+	}
+	state, err := tracker.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := os.ReadFile(state.StdoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr, err := os.ReadFile(state.StderrPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id, stdout, stderr
+}
+
+// tenMiB prints exactly 10 MiB of distinct lines, the stdout spool cap.
+const tenMiB = "seq 1 3000000 | head -c 10485760"
+
+// checkChunkedSpool checks that a read from offset 0 of an exited process
+// delivered the whole stdout spool in at least 10 messages, then one exit.
+func checkChunkedSpool(t *testing.T, got chunkedOutput, spool []byte) {
+	t.Helper()
+	if !bytes.Equal(got.stdout, spool) {
+		t.Fatalf("stdout differs from the spool: got %d bytes, spool %d bytes", len(got.stdout), len(spool))
+	}
+	if got.stdoutN < 10 {
+		t.Fatalf("%d stdout messages for %d bytes, want at least 10", got.stdoutN, len(spool))
+	}
+	if got.exit == nil || got.exit.GetExitCode() != 0 {
+		t.Fatalf("want one exit message with code 0, got %v", got.exit)
+	}
+}
+
+// TestStreamProcessOutputChunksLargeSpool checks that a follow stream of an
+// exited process's 10 MiB spool arrives in messages of at most 1 MiB (RS-1).
+func TestStreamProcessOutputChunksLargeSpool(t *testing.T) {
+	client, tracker := setupTestServerWithTracker(t, DefaultConfig(t.TempDir()))
+	id, spool, _ := exitedSpools(t, client, tracker, &ateenvv1alpha.StartProcessRequest{Command: []string{"sh", "-c", tenMiB}})
+	if len(spool) != 10<<20 {
+		t.Fatalf("spool holds %d bytes, want 10 MiB", len(spool))
+	}
+	checkChunkedSpool(t, collectChunks(t, client, &ateenvv1alpha.StreamProcessOutputRequest{ProcessId: id, Follow: true}), spool)
+}
+
+// TestStreamProcessOutputChunksExitedSpoolNoFollow checks the same read with
+// follow false (RS-1).
+func TestStreamProcessOutputChunksExitedSpoolNoFollow(t *testing.T) {
+	client, tracker := setupTestServerWithTracker(t, DefaultConfig(t.TempDir()))
+	id, spool, _ := exitedSpools(t, client, tracker, &ateenvv1alpha.StartProcessRequest{Command: []string{"sh", "-c", tenMiB}})
+	if len(spool) != 10<<20 {
+		t.Fatalf("spool holds %d bytes, want 10 MiB", len(spool))
+	}
+	checkChunkedSpool(t, collectChunks(t, client, &ateenvv1alpha.StreamProcessOutputRequest{ProcessId: id}), spool)
+}
+
+// TestStreamProcessOutputChunksPTYSpool checks bounded reads of a PTY spool,
+// which has no cap (RS-1).
+func TestStreamProcessOutputChunksPTYSpool(t *testing.T) {
+	requirePTY(t)
+	client, tracker := setupTestServerWithTracker(t, DefaultConfig(t.TempDir()))
+	id, spool, _ := exitedSpools(t, client, tracker, &ateenvv1alpha.StartProcessRequest{
+		Command: []string{"sh", "-c", "seq 1 3000000 | head -c 12582912"},
+		Tty:     &ateenvv1alpha.TTY{Rows: 24, Cols: 80},
+	})
+	if len(spool) <= 10<<20 {
+		t.Fatalf("PTY spool holds %d bytes, want more than the 10 MiB cap of a pipe spool", len(spool))
+	}
+	for _, follow := range []bool{true, false} {
+		checkChunkedSpool(t, collectChunks(t, client, &ateenvv1alpha.StreamProcessOutputRequest{ProcessId: id, Follow: follow}), spool)
+	}
+}
+
+// TestStreamProcessOutputChunksFromOffset checks that a read from nonzero
+// offsets into spools over 1 MiB delivers exactly the bytes after each offset,
+// per stream, and nothing of a stream whose offset is at or past its end
+// (RS-2).
+func TestStreamProcessOutputChunksFromOffset(t *testing.T) {
+	client, tracker := setupTestServerWithTracker(t, DefaultConfig(t.TempDir()))
+	id, stdout, stderr := exitedSpools(t, client, tracker, &ateenvv1alpha.StartProcessRequest{Command: []string{
+		"sh", "-c", "seq 1 1000000 | head -c 3145735; seq 2000000 3000000 | head -c 2097169 >&2",
+	}})
+	if len(stdout) != 3145735 || len(stderr) != 2097169 {
+		t.Fatalf("spools hold %d and %d bytes", len(stdout), len(stderr))
+	}
+	tail := func(spool []byte, offset int64) []byte {
+		if offset >= int64(len(spool)) {
+			return nil
+		}
+		return spool[offset:]
+	}
+	for _, tc := range []struct {
+		name           string
+		stdout, stderr int64
+		multi          bool // both tails exceed 1 MiB
+	}{
+		{"both inside", 1<<20 + 3, 5, true},
+		{"stdout at end", int64(len(stdout)), 1<<20 + 1, false},
+		{"stdout past end", int64(len(stdout)) + 10, 2, false},
+		{"stderr at max", 7, math.MaxInt64, false},
+		{"last byte", int64(len(stdout)) - 1, int64(len(stderr)) - 1, false},
+	} {
+		for _, follow := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/follow=%v", tc.name, follow), func(t *testing.T) {
+				got := collectChunks(t, client, &ateenvv1alpha.StreamProcessOutputRequest{
+					ProcessId: id, Follow: follow, StdoutOffset: tc.stdout, StderrOffset: tc.stderr,
+				})
+				if tc.multi && (got.stdoutN < 2 || got.stderrN < 2) {
+					t.Errorf("got %d stdout and %d stderr messages for tails over 1 MiB, want at least 2 each", got.stdoutN, got.stderrN)
+				}
+				if want := tail(stdout, tc.stdout); !bytes.Equal(got.stdout, want) {
+					t.Errorf("stdout: got %d bytes, want the %d bytes after offset %d", len(got.stdout), len(want), tc.stdout)
+				}
+				if want := tail(stderr, tc.stderr); !bytes.Equal(got.stderr, want) {
+					t.Errorf("stderr: got %d bytes, want the %d bytes after offset %d", len(got.stderr), len(want), tc.stderr)
+				}
+				if got.exit == nil {
+					t.Errorf("want an exit message")
+				}
+			})
+		}
+	}
+}
+
+// TestStreamProcessOutputAlternatesStreams checks that a stdout backlog over
+// 1 MiB does not hold back stderr: the first stderr message arrives before
+// the last stdout message (RS-1).
+func TestStreamProcessOutputAlternatesStreams(t *testing.T) {
+	client := setupTestServer(t)
+	id := sh(t, client, "seq 1 1000000 | head -c 3145728; seq 1 1000000 | head -c 3145728 >&2").GetProcessId()
+	wait(t, client, id)
+	stream, err := client.StreamProcessOutput(context.Background(), &ateenvv1alpha.StreamProcessOutputRequest{ProcessId: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	for {
+		msg, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("stream recv: %v", err)
+		}
+		switch msg.GetOutput().(type) {
+		case *ateenvv1alpha.ProcessOutput_Stdout:
+			order = append(order, "out")
+		case *ateenvv1alpha.ProcessOutput_Stderr:
+			order = append(order, "err")
+		}
+	}
+	firstErr, lastOut := slices.Index(order, "err"), -1
+	for i, stream := range order {
+		if stream == "out" {
+			lastOut = i
+		}
+	}
+	if firstErr < 0 || firstErr > lastOut {
+		t.Fatalf("message order %v: stderr waited for the whole stdout backlog", order)
+	}
 }
 
 func TestSignalProcess(t *testing.T) {
