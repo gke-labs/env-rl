@@ -22,6 +22,10 @@
 // certificate chains to the servicedns trust bundle. Both files are checked
 // at every handshake and parsed again when they change, so a rotation needs
 // no restart.
+//
+// ServingConfig is the server side of ate-env-api's own listener: it presents
+// the certificate of -tls-cert-file and -tls-key-file and reloads them on
+// change in the same way.
 package routertls
 
 import (
@@ -261,9 +265,7 @@ func (c *cached[T]) get() (T, error) {
 	if err != nil {
 		return zero, fmt.Errorf("routertls: reading the %s: %w", c.what, err)
 	}
-	// SameFile catches a symlink swapped to another file (the kubelet's
-	// ..data swap) whose size and modification time match the old one.
-	if c.ok && os.SameFile(st, c.info) && st.ModTime().Equal(c.info.ModTime()) && st.Size() == c.info.Size() {
+	if c.ok && unchanged(st, c.info) {
 		return c.value, nil
 	}
 	b, err := os.ReadFile(c.path)
@@ -276,6 +278,88 @@ func (c *cached[T]) get() (T, error) {
 	}
 	c.info, c.value, c.ok = st, v, true
 	return v, nil
+}
+
+// unchanged reports whether st describes the file that old described, with
+// the same size and modification time. SameFile catches a symlink swapped to
+// another file (the kubelet's ..data swap) whose size and modification time
+// match the old one.
+func unchanged(st, old os.FileInfo) bool {
+	return st != nil && old != nil && os.SameFile(st, old) && st.ModTime().Equal(old.ModTime()) && st.Size() == old.Size()
+}
+
+// ServingConfig returns the TLS configuration of a listener that presents
+// the certificate chain in certFile with the private key in keyFile, which
+// can be one file holding both. It serves TLS 1.2 and later, with ALPN h2 and
+// http/1.1. Both files are parsed at once, so a missing file or a pair that
+// does not parse or match fails at startup. Each handshake checks both
+// files and parses them again after either changed, so a rotation needs no
+// restart. A change that does not parse or match keeps the last good
+// certificate, and logf reports each new error once.
+func ServingConfig(certFile, keyFile string, logf func(format string, args ...any)) (*tls.Config, error) {
+	switch {
+	case certFile == "":
+		return nil, errors.New("routertls: the serving certificate file is required")
+	case keyFile == "":
+		return nil, errors.New("routertls: the serving key file is required")
+	}
+	sc := &servingCert{certFile: certFile, keyFile: keyFile, logf: logf}
+	if _, err := sc.get(); err != nil {
+		return nil, err
+	}
+	return &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"h2", "http/1.1"},
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return sc.get()
+		},
+	}, nil
+}
+
+// servingCert is the certificate of ServingConfig, parsed again only when
+// the cert or key file changed (see unchanged), and kept when the new files
+// do not load.
+type servingCert struct {
+	certFile, keyFile string
+	logf              func(format string, args ...any)
+
+	mu                sync.Mutex
+	certInfo, keyInfo os.FileInfo
+	cert              *tls.Certificate
+	lastErr           string
+}
+
+func (s *servingCert) get() (*tls.Certificate, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	certInfo, err := os.Stat(s.certFile)
+	var keyInfo os.FileInfo
+	if err == nil {
+		keyInfo, err = os.Stat(s.keyFile)
+	}
+	if err == nil && s.cert != nil && unchanged(certInfo, s.certInfo) && unchanged(keyInfo, s.keyInfo) {
+		return s.cert, nil
+	}
+	var cert tls.Certificate
+	if err == nil {
+		cert, err = tls.LoadX509KeyPair(s.certFile, s.keyFile)
+	}
+	if err != nil {
+		err = fmt.Errorf("routertls: serving certificate %s with key %s: %w", s.certFile, s.keyFile, err)
+		if s.cert == nil {
+			return nil, err
+		}
+		// Files that stat but do not load are not parsed again until
+		// they change once more.
+		s.certInfo, s.keyInfo = certInfo, keyInfo
+		if err.Error() != s.lastErr {
+			s.lastErr = err.Error()
+			s.logf("%v; keeping the last good certificate", err)
+		}
+		return s.cert, nil
+	}
+	s.certInfo, s.keyInfo, s.cert, s.lastErr = certInfo, keyInfo, &cert, ""
+	return s.cert, nil
 }
 
 // verifyPeer verifies the server's certificate chain against roots, for

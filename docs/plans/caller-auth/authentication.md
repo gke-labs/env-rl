@@ -59,7 +59,8 @@ Certificate sources, all through the same two flags:
 - With `-insecure-plaintext`, the server behaves as today (HTTP/1.1 and h2c) and logs a warning at
   start.
 - A loopback listener stays plaintext without the flag. Nothing off the host reaches it.
-- A1 adds the flag and the warning. A4 makes the flag a requirement.
+- A1 adds the flag and the warning. Until A4, the flag only silences the warning. A4 makes the flag
+  a requirement.
 
 ### Authentication required
 

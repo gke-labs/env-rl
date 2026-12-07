@@ -34,7 +34,7 @@ func advertisedMaxStreams(t *testing.T, maxStreams int) uint32 {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := newHTTPServer(lis.Addr().String(), http.NotFoundHandler(), maxStreams)
+	srv := newHTTPServer(lis.Addr().String(), http.NotFoundHandler(), maxStreams, nil)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(func() { _ = srv.Close() })
 

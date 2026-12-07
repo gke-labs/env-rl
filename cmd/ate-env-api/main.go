@@ -148,6 +148,35 @@ func checkPortProxyHostSuffix(suffix, atenetConnect string, serviceHosts, allowe
 	return nil
 }
 
+// checkListenerFlags checks the TLS and opt-in flags of the -listen listener
+// before the server starts and returns the start warnings to log. The TLS
+// files come as a pair (CA-1), -insecure-plaintext excludes -tls-cert-file
+// (CA-3) and -insecure-no-auth excludes -auth-token-file (CA-4). A loopback
+// address gets no warning: nothing off the host reaches it. Elsewhere,
+// plaintext and no authentication each get a warning unless the matching
+// -insecure-* flag asks for them by name.
+func checkListenerFlags(listen, certFile, keyFile, authTokenFile string, insecurePlaintext, insecureNoAuth bool) ([]string, error) {
+	switch {
+	case (certFile == "") != (keyFile == ""):
+		return nil, errors.New("-tls-cert-file and -tls-key-file must be set together")
+	case insecurePlaintext && certFile != "":
+		return nil, errors.New("-insecure-plaintext cannot be set with -tls-cert-file")
+	case insecureNoAuth && authTokenFile != "":
+		return nil, errors.New("-insecure-no-auth cannot be set with -auth-token-file")
+	}
+	if isLoopbackAddr(listen) {
+		return nil, nil
+	}
+	var warnings []string
+	if certFile == "" && !insecurePlaintext {
+		warnings = append(warnings, fmt.Sprintf("WARNING: listening on %s without -tls-cert-file; the caller token and all environment data travel in plaintext. Set -tls-cert-file and -tls-key-file, or -insecure-plaintext to serve plaintext on purpose", listen))
+	}
+	if authTokenFile == "" && !insecureNoAuth {
+		warnings = append(warnings, fmt.Sprintf("WARNING: listening on %s without -auth-token-file; all gRPC, MCP and port-proxy callers are unauthenticated. Set -auth-token-file, or -insecure-no-auth to serve them on purpose", listen))
+	}
+	return warnings, nil
+}
+
 // otelServiceName is the OpenTelemetry service.name of the API server's spans.
 const otelServiceName = "ate-env-api"
 
@@ -162,7 +191,7 @@ func main() {
 		defaultEgress     = flag.String("default-egress-policy-file", "", "file with the egress policy, as the protobuf JSON of an EgressPolicy, that CreateEnvironment writes for a request without egress_policy, before the environment's first wake; read once at start, and a file that is missing or not valid ends the process. Empty (the default) writes none, and Substrate denies all egress of such an environment. A request's egress_policy replaces this policy, also one with no rules. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md")
 		egressCacheTTL    = flag.Duration("egress-policy-cache-ttl", apiservice.DefaultEgressPolicyCacheTTL, "the TTL of the egress gateway's policy cache, Substrate's --egress-policy-cache-ttl: set it to the value of your egress gateway. SetEnvironmentEgressPolicy with wait_for_enforcement waits max(TTL + 5s, 7s) after a write that removes access. 0 is valid; a negative value ends the process")
 		ppOrigins         = flag.String("port-proxy-trusted-origins", "", "comma-separated browser origins (scheme://host[:port]) whose pages may use the port proxy's path form and hostname form, next to the request's own origin")
-		ppHostSuffix      = flag.String("port-proxy-host-suffix", "", "domain name of two labels or more that turns on the port proxy's hostname form: a request whose Host is <port>-<id>.<domain>, or <port>-<id>.<atespace>.<domain>, goes to that environment port with the caller checks of the path form. The domain and every name below it serve environment ports only, never the API. Wildcard DNS and TLS for it are provided in front of ate-env-api. Empty (the default) turns the form off")
+		ppHostSuffix      = flag.String("port-proxy-host-suffix", "", "domain name of two labels or more that turns on the port proxy's hostname form: a request whose Host is <port>-<id>.<domain>, or <port>-<id>.<atespace>.<domain>, goes to that environment port with the caller checks of the path form. The domain and every name below it serve environment ports only, never the API. Wildcard DNS for it is provided in front of ate-env-api, and TLS by a front proxy or by a -tls-cert-file certificate that covers *.<domain> and *.<atespace>.<domain>. Empty (the default) turns the form off")
 		ppHeaderTimeout   = flag.Duration("port-proxy-response-header-timeout", 0, "how long the port proxy waits for a daemon's response headers; 0 means no limit, and the caller's deadline applies")
 		ppWakeWaitCap     = flag.Duration("port-proxy-wake-wait-cap", portproxy.DefaultWakeWaitCap, "the longest the port proxy holds a request that asks for it with the X-Env-Wake-Wait header (whole seconds) while a suspended environment wakes, before it forwards the request; a larger value in the header is cut to this, and a wake that lasts longer gets 503 with Retry-After as without the header. 0 or less turns the hold off; the header is then still validated and not forwarded")
 		hostSuffix        = flag.String("host-suffix", ate.DefaultHostSuffix, "atenet router host suffix for actor routing")
@@ -174,6 +203,10 @@ func main() {
 		ateapiServerName  = flag.String("ateapi-server-name", ate.DefaultControlServerName, "name the control plane's serving certificate must carry; used with -ateapi-ca-file")
 		tokenFile         = flag.String("ateapi-token-file", "", "file with a bearer token for the control plane, e.g. a projected ServiceAccount token with the ateapi audience")
 		authTokenFile     = flag.String("auth-token-file", "", "file with a bearer token required from gRPC, MCP and port-proxy callers; re-read when the file changes")
+		tlsCertFile       = flag.String("tls-cert-file", "", "PEM certificate chain the -listen listener presents; with -tls-key-file, gRPC, MCP, the port proxy and /healthz are served over TLS 1.2 or later. The files are checked at every handshake and parsed again when they change, so a rotation needs no restart; a change that does not load keeps the last good certificate. Empty (the default) serves plaintext")
+		tlsKeyFile        = flag.String("tls-key-file", "", "PEM private key of -tls-cert-file; it can be the same file when that file holds both. Required with -tls-cert-file")
+		insecurePlaintext = flag.Bool("insecure-plaintext", false, "serve plaintext on a non-loopback -listen address on purpose: silences the start warning. An error with -tls-cert-file")
+		insecureNoAuth    = flag.Bool("insecure-no-auth", false, "serve gRPC, MCP and port-proxy callers without authentication on a non-loopback -listen address on purpose: silences the start warning. An error with -auth-token-file")
 		wakeBudget        = flag.Duration("wake-budget", apiservice.DefaultWakeBudget, "how long a guest gRPC call waits for a suspended environment to wake before failing; cold image pulls, cross-region snapshot reads and the template's wakeup probe exceed the router's own hold of about 10 s. A port-proxy request waits on the router instead and gets 503 with Retry-After while the wake goes on; this budget applies to it only when the router refuses the tunnel itself")
 		wakeRunningBudget = flag.Duration("wake-running-budget", apiservice.DefaultWakeRunningBudget, "how long a guest call waits when the environment is already RUNNING but the router still answers Unavailable (guest not yet listening vs. path down)")
 		wakeStateReadCap  = flag.Duration("wake-state-read-cap", apiservice.DefaultWakeStateReadCap, "how long a control-plane state read may take during a wake before being cut; slower reads leave the state unknown and the wait probes again; 0 or less means the default")
@@ -208,6 +241,19 @@ func main() {
 	// not wait for Substrate to fail.
 	if err := checkEnvironmentStoreFlags(*environmentStore, *storeQPS, *storeBurst); err != nil {
 		log.Fatal(err)
+	}
+	listenerWarnings, err := checkListenerFlags(*listen, *tlsCertFile, *tlsKeyFile, *authTokenFile, *insecurePlaintext, *insecureNoAuth)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, w := range listenerWarnings {
+		log.Print(w)
+	}
+	var listenerTLS *tls.Config
+	if *tlsCertFile != "" {
+		if listenerTLS, err = routertls.ServingConfig(*tlsCertFile, *tlsKeyFile, log.Printf); err != nil {
+			log.Fatalf("-tls-cert-file: %v", err)
+		}
 	}
 	if *egressCacheTTL < 0 {
 		log.Fatalf("--egress-policy-cache-ttl %s: want 0 or more", *egressCacheTTL)
@@ -247,8 +293,6 @@ func main() {
 		if err != nil {
 			log.Fatalf("loading --auth-token-file: %v", err)
 		}
-	} else if !isLoopbackAddr(*listen) {
-		log.Printf("WARNING: listening on %s without --auth-token-file; all gRPC, MCP and port-proxy callers are unauthenticated", *listen)
 	}
 	if *enableTracing {
 		shutdown, err := telemetry.SetupOTel(context.Background(), otelServiceName)
@@ -422,9 +466,7 @@ func main() {
 		handler = portproxy.Dispatch(pp, mux, hosts.WrapFor(pp.ServesHost))
 	}
 
-	// Enable both HTTP/1.1 (for /healthz and /v1alpha/ HTTP endpoints) and
-	// unencrypted HTTP/2 (h2c, for gRPC services) on the same plaintext TCP listener.
-	srv := newHTTPServer(*listen, handler, *maxStreams)
+	srv := newHTTPServer(*listen, handler, *maxStreams, listenerTLS)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -462,8 +504,19 @@ func main() {
 		}
 	}()
 
-	log.Printf("ate-env-api %s listening on %s (ateapi %s, atenet %s, atenet CONNECT %q, router TLS %v)", apisvc.Info.Version, *listen, *ateapi, *atenet, *atenetConn, routerTLS != nil)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		exitErr = fmt.Errorf("server error: %w", err)
+		return
+	}
+	log.Printf("ate-env-api %s listening on %s (TLS %v, ateapi %s, atenet %s, atenet CONNECT %q, router TLS %v)", apisvc.Info.Version, ln.Addr(), listenerTLS != nil, *ateapi, *atenet, *atenetConn, routerTLS != nil)
+	if listenerTLS != nil {
+		// The certificate comes from srv.TLSConfig.GetCertificate.
+		err = srv.ServeTLS(ln, "", "")
+	} else {
+		err = srv.Serve(ln)
+	}
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		exitErr = fmt.Errorf("server error: %w", err)
 		return
 	}
@@ -628,17 +681,24 @@ func grpcServerOptions(callerAuth *apiservice.BearerAuth, metrics *telemetry.Met
 const DefaultMaxConcurrentStreams = 4096
 
 // newHTTPServer serves handler on addr over HTTP/1.1 (for /healthz and the
-// /v1alpha/ HTTP endpoints) and unencrypted HTTP/2 (h2c, for the gRPC
-// services) on one plaintext listener, allowing maxStreams concurrent HTTP/2
-// streams per client connection (Go's default when maxStreams <= 0).
-func newHTTPServer(addr string, handler http.Handler, maxStreams int) *http.Server {
+// /v1alpha/ HTTP endpoints) and HTTP/2 (for the gRPC services) on one
+// listener, allowing maxStreams concurrent HTTP/2 streams per client
+// connection (Go's default when maxStreams <= 0). With tlsConfig the server
+// speaks TLS only (serve it with ServeTLS); without it, HTTP/2 is
+// unencrypted (h2c).
+func newHTTPServer(addr string, handler http.Handler, maxStreams int, tlsConfig *tls.Config) *http.Server {
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
-	protocols.SetUnencryptedHTTP2(true)
+	if tlsConfig != nil {
+		protocols.SetHTTP2(true)
+	} else {
+		protocols.SetUnencryptedHTTP2(true)
+	}
 	srv := &http.Server{
 		Addr:      addr,
 		Handler:   handler,
 		Protocols: &protocols,
+		TLSConfig: tlsConfig,
 	}
 	if maxStreams > 0 {
 		srv.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: maxStreams}

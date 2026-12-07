@@ -508,9 +508,10 @@ the mounted file, within about a minute. One token is valid at a time: from that
 that still send the old one get 401, thus update the clients together with the Secret.
 `--insecure-no-auth` deploys `ate-env-api` without the token, in which case anyone who can reach
 its Service can create environments and run commands in them.
-The clients connect without TLS, thus the token travels in clear text. Past the cluster boundary,
-for example through an internal LoadBalancer, put TLS termination or a mesh with mTLS in front of
-`ate-env-api`.
+The clients connect without TLS, thus the token travels in clear text. `ate-env-api` can serve TLS
+itself with `--tls-cert-file` and `--tls-key-file`, but `ate-env manifest` does not set them yet,
+and the Go client and the CLI dial plaintext only. Past the cluster boundary, for example through an
+internal LoadBalancer, put TLS termination or a mesh with mTLS in front of `ate-env-api`.
 
 ### 2. Register the ActorTemplate in Substrate
 
@@ -1024,7 +1025,8 @@ The operator provides the rest, in front of `ate-env-api`; `ate-env manifest` re
 DNS record or certificate:
 
 - Wildcard DNS for `*.<domain>`, and for `*.<atespace>.<domain>` for each atespace that a name
-  carries, and TLS certificates for the same wildcards. A wildcard covers one label.
+  carries, and TLS certificates for the same wildcards, in the front or in `--tls-cert-file`. A
+  wildcard covers one label.
 - A front that passes `Host` unchanged. The API reads `Host` only, never `X-Forwarded-Host`.
 - A domain that serves nothing else. The domain and each name below it answer for environment
   ports only: another name there gets 400, also a name of the API and also a gRPC call. Reach the
@@ -1118,6 +1120,10 @@ image keeps them. Add other names, such as an internal load balancer, with `--ap
 
 | Flag | Default | Effect |
 |---|---|---|
+| `--tls-cert-file` | none | PEM certificate chain that the `--listen` listener presents. With `--tls-key-file`, gRPC, MCP, the port proxy and `/healthz` are served over TLS 1.2 or later, with ALPN `h2` and `http/1.1`, and a plaintext request fails. One of the two flags alone, or files that are missing, do not parse or do not match, end the process before it listens. Each handshake checks both files and parses them again after a change, so a rotation needs no restart. A change that does not load keeps the last good certificate and is logged. One certificate, without SNI selection. Empty serves plaintext, and the server logs a warning on a non-loopback address. `ate-env manifest` does not set it yet. |
+| `--tls-key-file` | none | PEM private key of `--tls-cert-file`. It can be the same file when that file holds both, as a podcert credential bundle does. |
+| `--insecure-plaintext` | `false` | Serve plaintext on a non-loopback address on purpose: silences the start warning. An error with `--tls-cert-file`. |
+| `--insecure-no-auth` | `false` | Serve callers without authentication on a non-loopback address on purpose: silences the start warning. An error with `--auth-token-file`. |
 | `--allowed-hosts` | none | Comma-separated host names that HTTP callers may send in `Host`, next to IP addresses, `localhost`, names under `.localhost` and the names of `--service-name`, which are always allowed. A leading `*.` allows the names below it. Needed for a name such as an internal load balancer: `ate-env manifest --api-allowed-hosts` renders it. |
 | `--service-name` | `ate-env-api` | The Kubernetes Service in front of `ate-env-api`; its in-cluster names are allowed hosts. Empty allows none of them. |
 | `--atenet-connect` | `atenet-router.ate-system.svc.cluster.local:8081`, or `:8444` with `--atenet-client-cert` | The router's CONNECT listener. An empty value turns the forwarding off. |

@@ -444,3 +444,82 @@ func TestServerTrustConfigFailsFastOnBadFiles(t *testing.T) {
 		}
 	}
 }
+
+// TestServingConfigReloadAndLastGood checks CA-2 on ServingConfig: a change
+// of size alone is picked up, a change that does not load or a deleted file
+// keeps the last good certificate and is logged once over many handshakes,
+// and a later good change is picked up again.
+func TestServingConfigReloadAndLastGood(t *testing.T) {
+	ca := testcerts.NewAuthority(t, "test CA")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bundle.pem")
+	stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+	write := func(b []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, format) }
+
+	first := ca.ClientBundle(t, "spiffe://test/first")
+	write(first)
+	cfg, err := routertls.ServingConfig(path, path, logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := func() []byte {
+		t.Helper()
+		cert, err := cfg.GetCertificate(&tls.ClientHelloInfo{})
+		if err != nil {
+			t.Fatalf("GetCertificate: %v", err)
+		}
+		return cert.Certificate[0]
+	}
+	want, err := tls.X509KeyPair(first, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(leaf(), want.Certificate[0]) {
+		t.Fatal("the first certificate is not the file's")
+	}
+
+	// Same inode and modification time, another size.
+	second := ca.ClientBundle(t, "spiffe://test/second")
+	write(append(append([]byte(nil), second...), bytes.Repeat([]byte("\n"), max(1, len(first)+1-len(second)))...))
+	want, _ = tls.X509KeyPair(second, second)
+	if !bytes.Equal(leaf(), want.Certificate[0]) {
+		t.Fatal("a change of size alone was not picked up")
+	}
+
+	for name, change := range map[string]func(){
+		"not PEM": func() { write([]byte("not PEM")) },
+		"deleted": func() {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		logs = nil
+		change()
+		for range 3 {
+			if !bytes.Equal(leaf(), want.Certificate[0]) {
+				t.Errorf("%s: the last good certificate was not kept", name)
+			}
+		}
+		if len(logs) != 1 {
+			t.Errorf("%s: %d log lines over 3 handshakes, want 1: %q", name, len(logs), logs)
+		}
+	}
+
+	third := ca.ClientBundle(t, "spiffe://test/third")
+	write(third)
+	want, _ = tls.X509KeyPair(third, third)
+	if !bytes.Equal(leaf(), want.Certificate[0]) {
+		t.Fatal("after failed reloads, a good change was not picked up")
+	}
+}
