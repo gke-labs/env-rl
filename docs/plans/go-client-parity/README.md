@@ -297,7 +297,7 @@ keeps the heuristic and PR 6 records `ate_env.timed_out` from it.
   the Python full-stack tests and the loader smoke test.
 - As built: `TestE2EGuestDaemon` runs in `ci-go` (`nix/ci.nix`) against `examples/guest-daemon`
   under `-race`, and `hack/ci/e2e.py` runs
-  `go test -v -race -count=1 ./clients/go -run '^(TestE2EFullStack|TestEG17E2EEgressPolicyDNS|TestEG18E2ESetEgressPolicyLive)$'`
+  `go test -v -race -count=1 ./clients/go -run '^(TestE2EFullStack|TestEG17E2EEgressPolicyDNS|TestEG18E2ESetEgressPolicyLive|TestEG47E2EWaitThenCheckDNS)$'`
   right after `test_full_stack.py`.
 
 ## 6. Acceptance criteria
