@@ -19,6 +19,7 @@ import time
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any
 
 from .backend.base import BackendDriver
@@ -437,7 +438,7 @@ class SandboxHandle:
         return self.runtime.initialize(init_script=init_script, cwd=cwd, timeout_s=timeout_s)
 
     def set_egress_policy(
-        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | None = None
+        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | timedelta | None = None
     ) -> EgressPolicyUpdate:
         """Store the egress policy of this sandbox's environment.
 
@@ -453,7 +454,7 @@ class SandboxHandle:
         return self.runtime.set_egress_policy(policy, wait=wait, timeout=timeout)
 
     async def set_egress_policy_async(
-        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | None = None
+        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | timedelta | None = None
     ) -> EgressPolicyUpdate:
         """Asynchronously store the egress policy; as ``set_egress_policy``."""
         return await self.runtime.set_egress_policy_async(policy, wait=wait, timeout=timeout)
@@ -472,19 +473,21 @@ class SandboxHandle:
         return await self.runtime.get_egress_policy_async()
 
     def check_egress(
-        self, hostnames: Sequence[str], *, timeout: float | None = None
+        self, hostnames: Sequence[str], *, timeout: float | timedelta | None = None
     ) -> list[EgressHostCheck]:
         """Resolve hostnames from inside this sandbox's environment.
 
         As ``Client.check_egress``: one ``EgressHostCheck`` per hostname, in
-        request order, and the call wakes a suspended environment. Raises the
-        client's errors, and ``NotImplementedError`` on a runtime without
-        egress support.
+        request order, and the call wakes a suspended environment.
+        ``timeout`` (seconds or a ``timedelta``) is the gRPC deadline of the
+        call, unlike ``timeout_s`` of ``exec``, which limits the command.
+        Raises the client's errors, and ``NotImplementedError`` on a runtime
+        without egress support.
         """
         return self.runtime.check_egress(hostnames, timeout=timeout)
 
     async def check_egress_async(
-        self, hostnames: Sequence[str], *, timeout: float | None = None
+        self, hostnames: Sequence[str], *, timeout: float | timedelta | None = None
     ) -> list[EgressHostCheck]:
         """Asynchronously resolve hostnames; as ``check_egress``."""
         return await self.runtime.check_egress_async(hostnames, timeout=timeout)

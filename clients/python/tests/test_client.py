@@ -683,6 +683,35 @@ async def test_eg46_timeout_is_the_grpc_deadline(fake_stack):
     assert "still resolving: pypi.org" in str(excinfo.value)
 
 
+async def test_eg46_timeout_takes_seconds_or_timedelta(fake_stack):
+    """EG-46, timeout= values: a timedelta is sent as its seconds. A value of
+    another type is TypeError, and a negative or NaN one ValueError, both
+    naming timeout and raised before any RPC."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    env = await client.create("dev1")
+
+    await env.set_egress_policy(EgressPolicy(), timeout=timedelta(seconds=30))
+    await env.check_egress(["pypi.org"], timeout=timedelta(seconds=20))
+    set_30, check_20 = server.egress_deadlines
+    assert 25 < set_30 < 31 and 15 < check_20 < 21
+
+    bad_values = [
+        ("5", TypeError),
+        (True, TypeError),
+        (-1, ValueError),
+        (float("nan"), ValueError),
+        (timedelta(seconds=-1), ValueError),
+    ]
+    for bad, error in bad_values:
+        with pytest.raises(error, match="timeout"):
+            await env.set_egress_policy(EgressPolicy(), wait=True, timeout=bad)
+        with pytest.raises(error, match="timeout"):
+            await client.check_egress("dev1", ["pypi.org"], timeout=bad)
+    assert len(server.egress_deadlines) == 2
+    assert server.egress_waits == [False]
+
+
 async def test_eg16_empty_egress_policy_is_sent(fake_stack):
     """An empty policy (deny all) is sent as a set field, not dropped: a
     server tells it from no policy."""

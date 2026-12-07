@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from dataclasses import fields
+from dataclasses import FrozenInstanceError, fields
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -253,3 +253,8 @@ def test_eg46_egress_enforcement_from_pb():
             waited=timedelta(seconds=15, microseconds=250),
         ),
     )
+    update = _egress_policy_update_from_pb(pb)
+    with pytest.raises(FrozenInstanceError):
+        update.policy = EgressPolicy()  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        update.enforcement.waited = timedelta(0)  # type: ignore[misc]

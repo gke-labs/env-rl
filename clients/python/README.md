@@ -248,13 +248,16 @@ removes is enforced for new connections and DNS (about 15 seconds when it
 removes access, with the gateway's default cache TTL), and `enforcement` lists
 the hostnames the server probed and the time it waited. Connections opened
 before the change stay open. The server ends the wait after 60 seconds, or 1
-second before the call's deadline, with `RpcError` code `DEADLINE_EXCEEDED`. The
-policy stays written, so a second call with the same policy probes nothing:
-confirm with `check_egress` instead. Check the feature `egress_policy_wait`
+second before the call's deadline, with `RpcError` code `DEADLINE_EXCEEDED`. Its
+message says that the policy is written, so a second call with the same policy
+probes nothing: confirm with `check_egress` instead. The policy is written only
+when the server's message says so. A `DEADLINE_EXCEEDED` from the client's own
+deadline, with or without `wait`, gives no information about the write: read the
+stored policy with `get_egress_policy`. Check the feature `egress_policy_wait`
 first: the SDK does not call `server_info()` itself, and an older server refuses
 `wait=True` with `InvalidArgumentError`. `set_egress_policy` and `check_egress`
-take an optional `timeout=` in seconds, sent as the gRPC deadline, and set none
-without it:
+take an optional `timeout=` (seconds or a `timedelta`), sent as the gRPC
+deadline, and set none without it:
 
 ```python
 features = (await client.server_info()).features

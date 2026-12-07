@@ -151,7 +151,7 @@ class Env:
         egress_policy: EgressPolicy,
         *,
         wait: bool = False,
-        timeout: float | None = None,
+        timeout: float | timedelta | None = None,
     ) -> EgressPolicyUpdate:
         """Replace the environment's egress policy; as ``Client.set_egress_policy``."""
         return await self._client.set_egress_policy(
@@ -163,7 +163,7 @@ class Env:
         return await self._client.get_egress_policy(self._id, atespace=self._atespace)
 
     async def check_egress(
-        self, hostnames: Sequence[str], *, timeout: float | None = None
+        self, hostnames: Sequence[str], *, timeout: float | timedelta | None = None
     ) -> list[EgressHostCheck]:
         """Resolve hostnames from inside the environment; as ``Client.check_egress``."""
         return await self._client.check_egress(

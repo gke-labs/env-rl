@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import collections
+import math
+import numbers
 import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
@@ -105,6 +107,28 @@ def _as_timedelta(value: float | timedelta) -> timedelta:
     if value != 0 and delta == timedelta(0):
         raise ValueError(f"a duration of {value!r} s is below one microsecond")
     return delta
+
+
+def _grpc_timeout(timeout: float | timedelta | None) -> float | None:
+    """A ``timeout`` argument, seconds or a timedelta, as gRPC deadline seconds.
+
+    None sets no deadline. A value that is neither a number nor a timedelta
+    is refused with TypeError, and a negative or NaN one with ValueError,
+    before any RPC, rather than failing inside grpc.
+    """
+    if timeout is None:
+        return None
+    if isinstance(timeout, timedelta):
+        seconds = timeout.total_seconds()
+    elif isinstance(timeout, numbers.Real) and not isinstance(timeout, bool):
+        seconds = float(timeout)
+    else:
+        raise TypeError(
+            f"ate_env_rl: timeout takes seconds or a timedelta, not {type(timeout).__name__}"
+        )
+    if math.isnan(seconds) or seconds < 0:
+        raise ValueError(f"ate_env_rl: timeout must be zero or more seconds, not {timeout!r}")
+    return seconds
 
 
 def _env_rpc_attrs(method: str, target: str | None) -> dict[str, object]:
@@ -643,7 +667,7 @@ class Client:
         *,
         atespace: str = DEFAULT_ATESPACE,
         wait: bool = False,
-        timeout: float | None = None,
+        timeout: float | timedelta | None = None,
     ) -> EgressPolicyUpdate:
         """Replace an environment's egress policy, or give it one.
 
@@ -660,12 +684,20 @@ class Client:
         default 10 second cache TTL. The server ends the wait after 60
         seconds, or 1 second before the deadline, with ``RpcError`` code
         ``DEADLINE_EXCEEDED``, and a guest that predates name resolution is
-        ``FailedPreconditionError``. The policy stays written in both cases,
-        so a second call with the same policy probes nothing: confirm with
-        ``check_egress`` instead. A server that predates the wait refuses
+        ``FailedPreconditionError``. In both cases the server's message says
+        that the policy is written, so a second call with the same policy
+        probes nothing: confirm with ``check_egress`` instead. The policy is
+        written only when the message says so. A ``DEADLINE_EXCEEDED`` from
+        the client's own deadline (``timeout``), with or without ``wait``,
+        gives no information about the write: read the stored policy with
+        ``get_egress_policy``. A server that predates the wait refuses
         ``wait=True`` with ``InvalidArgumentError``: check ``server_info()``
-        for the feature ``egress_policy_wait`` first. ``timeout`` (seconds)
-        is the gRPC deadline of the call. None, the default, sets none.
+        for the feature ``egress_policy_wait`` first.
+
+        ``timeout`` (seconds or a ``timedelta``) is the gRPC deadline of the
+        call. None, the default, sets none. A negative or NaN value is
+        ``ValueError`` and a value of another type is ``TypeError``, before
+        any RPC.
 
         A rule Substrate would refuse is ``InvalidArgumentError`` and changes
         nothing, and an environment that does not exist is
@@ -675,6 +707,7 @@ class Client:
         ``UNIMPLEMENTED``: check ``server_info()`` for the feature
         ``egress_policy`` first.
         """
+        deadline = _grpc_timeout(timeout)
         req = env_pb2.SetEnvironmentEgressPolicyRequest(
             id=id, atespace=atespace, wait_for_enforcement=wait
         )
@@ -689,7 +722,7 @@ class Client:
         ):
             try:
                 resp = await self._environments.SetEnvironmentEgressPolicy(
-                    req, metadata=self._auth_metadata(), timeout=timeout
+                    req, metadata=self._auth_metadata(), timeout=deadline
                 )
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
@@ -728,7 +761,7 @@ class Client:
         hostnames: Sequence[str],
         *,
         atespace: str = DEFAULT_ATESPACE,
-        timeout: float | None = None,
+        timeout: float | timedelta | None = None,
     ) -> list[EgressHostCheck]:
         """Resolve hostnames from inside an environment.
 
@@ -745,11 +778,13 @@ class Client:
         is ``NotFoundError``. A guest that predates name resolution, or whose
         /etc/resolv.conf names no nameserver, is ``FailedPreconditionError``.
         A server that predates the RPC answers
-        ``RpcError`` with the code ``UNIMPLEMENTED``. ``timeout`` (seconds) is
-        the gRPC deadline of the call. None, the default, sets none.
+        ``RpcError`` with the code ``UNIMPLEMENTED``. ``timeout`` (seconds or
+        a ``timedelta``) is the gRPC deadline of the call, as in
+        ``set_egress_policy``. None, the default, sets none.
         """
         if isinstance(hostnames, (str, bytes, bytearray)):
             raise TypeError('ate_env_rl: hostnames takes a sequence of names, such as ["pypi.org"]')
+        deadline = _grpc_timeout(timeout)
         req = env_pb2.CheckEnvironmentEgressRequest(id=id, atespace=atespace, hostnames=list(hostnames))
         with self._rpc_span(
             "check_environment_egress",
@@ -758,7 +793,7 @@ class Client:
         ):
             try:
                 resp = await self._environments.CheckEnvironmentEgress(
-                    req, metadata=self._auth_metadata(), timeout=timeout
+                    req, metadata=self._auth_metadata(), timeout=deadline
                 )
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e

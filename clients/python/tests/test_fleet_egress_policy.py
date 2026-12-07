@@ -32,6 +32,7 @@ from ate_env_rl import (
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2
 from ate_env_rl.backend.mock import MockBackendDriver
 from ate_env_rl.errors import InvalidArgumentError, NotFoundError
+from ate_env_rl.runtime.mock import MockRuntimeHook
 from ate_env_rl.runtime.substrate_env_client import SubstrateEnvClientRuntime
 from ate_env_rl.types import (
     EgressPolicy,
@@ -345,6 +346,37 @@ async def test_eg46_handle_wait_and_check_egress(fake_stack):
     with pytest.raises(NotImplementedError):
         await mock.check_egress_async(["pypi.org"])
     mock.release()
+
+
+class _SyncOnlyEgressRuntime(MockRuntimeHook):
+    """A runtime that implements only the sync egress methods."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls: list[tuple] = []
+
+    def set_egress_policy(self, policy, *, wait=False, timeout=None):
+        self.calls.append(("set", policy, wait, timeout))
+        return EgressPolicyUpdate(policy=policy)
+
+    def check_egress(self, hostnames, *, timeout=None):
+        self.calls.append(("check", list(hostnames), timeout))
+        return [EgressHostCheck(hostname=h, result="nxdomain") for h in hostnames]
+
+
+async def test_eg46_sync_only_runtime_async_forwards_wait_and_timeout():
+    """EG-46 on SandboxHandle: on a runtime that implements only the sync
+    egress methods, the _async forms of the base runtime forward wait and
+    timeout to them."""
+    runtime = _SyncOnlyEgressRuntime()
+    h = _handle("dev1", runtime)
+    assert await h.set_egress_policy_async(PYPI, wait=True, timeout=30) == EgressPolicyUpdate(
+        policy=PYPI
+    )
+    assert await h.check_egress_async(["pypi.org"], timeout=20) == [
+        EgressHostCheck(hostname="pypi.org", result="nxdomain")
+    ]
+    assert runtime.calls == [("set", PYPI, True, 30), ("check", ["pypi.org"], 20)]
 
 
 async def test_eg46_handle_async_wait_and_check_egress(fake_stack):

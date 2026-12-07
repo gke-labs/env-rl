@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
+from datetime import timedelta
 
 from ..types import EgressHostCheck, EgressPolicy, EgressPolicyUpdate, ExecResult
 
@@ -92,7 +93,7 @@ class RuntimeGuestHook(ABC):
         return self.exec(["bash", "-c", init_script], cwd=cwd, timeout_s=timeout_s)
 
     def set_egress_policy(
-        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | None = None
+        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | timedelta | None = None
     ) -> EgressPolicyUpdate:
         """Store the environment's egress policy; returns an ``EgressPolicyUpdate``."""
         raise NotImplementedError(f"{type(self).__name__} has no egress policy support")
@@ -102,13 +103,13 @@ class RuntimeGuestHook(ABC):
         raise NotImplementedError(f"{type(self).__name__} has no egress policy support")
 
     def check_egress(
-        self, hostnames: Sequence[str], *, timeout: float | None = None
+        self, hostnames: Sequence[str], *, timeout: float | timedelta | None = None
     ) -> list[EgressHostCheck]:
         """Resolve hostnames from inside the environment."""
         raise NotImplementedError(f"{type(self).__name__} has no egress policy support")
 
     async def set_egress_policy_async(
-        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | None = None
+        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | timedelta | None = None
     ) -> EgressPolicyUpdate:
         """Asynchronously store the environment's egress policy."""
         import asyncio
@@ -120,7 +121,7 @@ class RuntimeGuestHook(ABC):
         return await asyncio.to_thread(self.get_egress_policy)
 
     async def check_egress_async(
-        self, hostnames: Sequence[str], *, timeout: float | None = None
+        self, hostnames: Sequence[str], *, timeout: float | timedelta | None = None
     ) -> list[EgressHostCheck]:
         """Asynchronously resolve hostnames from inside the environment."""
         import asyncio

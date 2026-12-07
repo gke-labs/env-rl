@@ -121,7 +121,7 @@ user needs to know across them.
   `FailedPrecondition`. The Go client gains `CheckEgress` (and
   `Env.CheckEgress`), and the Python client `check_egress` on `Client` and
   `Env`, which returns the frozen dataclass `EgressHostCheck` and takes an
-  optional `timeout=` in seconds, sent as the gRPC deadline.
+  optional `timeout=` (seconds or a `timedelta`), sent as the gRPC deadline.
 - `CreateEnvironment` takes an optional `egress_policy` and writes it as the
   actor's Substrate egress policy before `CreateEnvironment` returns, while the actor is suspended. Each rule
   allows `http`, `https` (intercepted: the task image must trust the egress
@@ -147,10 +147,14 @@ user needs to know across them.
   `enforcement` (an `EgressEnforcement`) holds the probed hostnames and the
   time waited. It does not call `GetServerInfo`: check the feature
   `egress_policy_wait` first, since an older server refuses `wait=True` with
-  `InvalidArgumentError`. After a
-  `DEADLINE_EXCEEDED`, the policy stays written and a second call probes
-  nothing: confirm with `check_egress`. An optional `timeout=` in seconds is sent as the
-  gRPC deadline. Both are part of the feature `egress_policy`.
+  `InvalidArgumentError`. An optional `timeout=` (seconds or a `timedelta`)
+  is sent as the gRPC deadline. When the server ends the wait with
+  `DEADLINE_EXCEEDED`, its message says that the policy is written, and a
+  second call probes nothing: confirm with `check_egress`. A
+  `DEADLINE_EXCEEDED` from the client's own deadline gives no information
+  about the write: read the stored policy with `get_egress_policy`.
+  `set_egress_policy` and `get_egress_policy` are part of the feature
+  `egress_policy`.
 - swebench-loader trajectories take an optional `phase` on a run step. The
   only value is `grade`, and `render-plan` carries it to
   `run_fleet_bench.py`, which passes it to `SandboxHandle.exec` so the step

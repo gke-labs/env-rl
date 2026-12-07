@@ -21,6 +21,7 @@ import queue
 import threading
 import time
 from collections.abc import AsyncIterator, Iterator, Sequence
+from datetime import timedelta
 from typing import Any
 
 import grpc
@@ -396,14 +397,14 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
         return self._sync(self.read_file_bytes_async(path))
 
     async def set_egress_policy_async(
-        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | None = None
+        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | timedelta | None = None
     ) -> EgressPolicyUpdate:
         """Store the environment's egress policy with ``Env.set_egress_policy``."""
         self._check_open()
         return await self.env.set_egress_policy(policy, wait=wait, timeout=timeout)
 
     def set_egress_policy(
-        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | None = None
+        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | timedelta | None = None
     ) -> EgressPolicyUpdate:
         return self._sync(self.set_egress_policy_async(policy, wait=wait, timeout=timeout))
 
@@ -416,7 +417,7 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
         return self._sync(self.get_egress_policy_async())
 
     async def check_egress_async(
-        self, hostnames: Sequence[str], *, timeout: float | None = None
+        self, hostnames: Sequence[str], *, timeout: float | timedelta | None = None
     ) -> list[EgressHostCheck]:
         """Resolve hostnames from inside the environment with ``Env.check_egress``."""
         self._check_open()
@@ -426,6 +427,6 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
             raise self._own(e)
 
     def check_egress(
-        self, hostnames: Sequence[str], *, timeout: float | None = None
+        self, hostnames: Sequence[str], *, timeout: float | timedelta | None = None
     ) -> list[EgressHostCheck]:
         return self._sync(self.check_egress_async(hostnames, timeout=timeout))
