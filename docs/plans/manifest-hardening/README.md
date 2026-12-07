@@ -162,11 +162,12 @@ Egress:
 - The manifest passes `--otlp-endpoint` as `OTEL_EXPORTER_OTLP_ENDPOINT`. The pinned exporter
   (`otlptracegrpc` `v1.47.0`) parses that variable with `net/url.Parse`. On a parse error it logs
   the error, ignores the variable and sends traces to `localhost:4317`. The exporter thus takes
-  `http://collector.ns:4317`, `http://10.0.0.5:4317` and a DNS host without a scheme
-  (`collector.ns:4317`). It ignores an IP host without a scheme (`10.0.0.5:4317`, `[fd00::1]:4317`),
-  because `net/url.Parse` rejects these. With `--network-policy`, such an endpoint fails the command
-  with an error that names `--otlp-endpoint`, so the policy opens no port that the exporter does not
-  use.
+  `http://collector.ns:4317`, `http://10.0.0.5:4317` and `collector.ns:4317`. Without a scheme,
+  `net/url.Parse` reads the text before the first colon as a scheme, and a scheme must start with a
+  letter. The exporter thus ignores `10.0.0.5:4317`, `[fd00::1]:4317` and `4collector.ns:4317`, a
+  DNS name that starts with a digit. The rule follows the parser, not the address type. With
+  `--network-policy`, such an endpoint fails the command with an error that names `--otlp-endpoint`,
+  so the policy opens no port that the exporter does not use.
 - `--network-policy` with `--api-router-tls=false` fails. Only test fakes serve the plaintext router
   ports, and they do not run in `ate-system`.
 - `--network-policy-ingress-namespaces` and `--network-policy-kube-api` without `--network-policy`
@@ -265,9 +266,9 @@ Proposed, to be decided in the review. The review settled `D2`, `D6` and `D7`:
   context patches the Deployment.
 - **D3:** The NetworkPolicy is opt-in. On by default would break live deployments at upgrade time:
   the command fails with `--environment-metadata` and no `--network-policy-kube-api`, with
-  `--api-router-tls=false`, and with an `--otlp-endpoint` that names no port or has an IP host
-  without a scheme. A deployment with a mesh sidecar, or with server flags that point `-ateapi` or
-  `-atenet` elsewhere, loses egress that the policy does not name.
+  `--api-router-tls=false`, and with an `--otlp-endpoint` that names no port or that `net/url.Parse`
+  rejects. A deployment with a mesh sidecar, or with server flags that point `-ateapi` or `-atenet`
+  elsewhere, loses egress that the policy does not name.
 - **D4:** The API port admits any source unless `--network-policy-ingress-namespaces` narrows it.
 - **D5:** DNS egress is port 53 to any destination. The rule matches the DNS pod port after Service
   DNAT, so it covers cluster DNS only when the DNS pods listen on 53. GKE `kube-dns` and Kind
