@@ -225,6 +225,8 @@ callers is a follow-up (open question 3).
   TLS.
 - `--api-client-ca=podidentity` projects the podidentity ClusterTrustBundle and passes it to
   `-tls-client-ca-file` (`CA-17`).
+- `--api-client-ca` and `--api-oidc-config-file` each need `--api-authz-policy-file`. Without it,
+  the command fails with no output and an error that names it (`CA-34`).
 - `--api-oidc-config-file` renders a local file into a ConfigMap, mounts it, and puts its hash in a
   pod annotation, as `--default-egress-policy-file` plans. It checks the file's schema and the start
   checks of `CA-27` offline, and fetches no discovery document.

@@ -1,7 +1,7 @@
 # Plan: TLS, caller authentication and per-caller authorization
 
 Status: proposal against `main` at `27f4031` and Substrate `v1.0.0`. No pull request is implemented.
-The criteria are rows `CA-1` to `CA-40` of [acceptance-criteria.md](./acceptance-criteria.md).
+The criteria are rows `CA-1` to `CA-41` of [acceptance-criteria.md](./acceptance-criteria.md).
 Decisions `CA-A` to `CA-N` are proposals until the review. Issue: #44.
 
 The plan has two parts, which land in this order:
@@ -13,9 +13,9 @@ The plan has two parts, which land in this order:
    `CA-37`.
 2. [authorization.md](./authorization.md): a policy file that binds principals to atespaces, checked
    on every RPC, on MCP and on the port proxy. It closes known gap 2. Rows `CA-7` to `CA-11`,
-   `CA-18`, `CA-20`, `CA-21`, `CA-28` to `CA-31`, `CA-36` and `CA-38` to `CA-40`.
+   `CA-18`, `CA-20`, `CA-21`, `CA-28` to `CA-31`, `CA-36` and `CA-38` to `CA-41`.
 
-#44 numbers the first part `CA-1..6, 12` and the second `CA-7..11`. Rows `CA-13` to `CA-40` are new.
+#44 numbers the first part `CA-1..6, 12` and the second `CA-7..11`. Rows `CA-13` to `CA-41` are new.
 Authorization needs a caller identity that is more than "has the token", thus it starts after the
 principal model of part 1 lands.
 
@@ -169,9 +169,10 @@ flowchart LR
   start warnings. Thus the manifest of A3a can render them, and A4 later turns them into
   requirements.
 - A5 and A6 refuse `-tls-client-ca-file` and `-oidc-config-file` without `-authz-policy-file`
-  (`CA-32`, `CA-33`). Z1 adds that flag, so the binary serves mTLS and OIDC callers only under a
-  policy. A7 renders the client CA and the OIDC config only next to a policy (`CA-34`), thus it
-  follows Z3 and Z1.
+  (`CA-32`, `CA-33`). Z1 adds that flag and the gRPC check. Until Z2 adds the MCP and port-proxy
+  checks, Z1 answers `403` on those two routes to each `mtls:` and `oidc:` principal (`CA-41`). Thus
+  the binary serves mTLS and OIDC callers only under a policy, at each pull request. A7 renders the
+  client CA and the OIDC config only next to a policy (`CA-34`), thus it follows Z3 and Z1.
 - A4 changes the defaults of the binary. It lands one release after A3b, so that a deployment made
   with the manifest has TLS and a token before the binary refuses to start without them.
 - `ate-env manifest` renders flags of its own release. The manifest and `--api-image` must come from

@@ -3,7 +3,7 @@
 Status: proposal against `main` at `27f4031`. Part 2 of the [caller-auth plan](./README.md), which
 has the findings on `main` and the principal model. It starts after pull request A5 of
 [authentication.md](./authentication.md) puts a principal in each request. Rows `CA-7` to `CA-11`,
-`CA-18`, `CA-20`, `CA-21`, `CA-28` to `CA-31`, `CA-36` and `CA-38` to `CA-40` of
+`CA-18`, `CA-20`, `CA-21`, `CA-28` to `CA-31`, `CA-36` and `CA-38` to `CA-41` of
 [acceptance-criteria.md](./acceptance-criteria.md). Issue: #44.
 
 ## Goal
@@ -55,7 +55,9 @@ bindings:
   Without a policy, a pod in an unrelated namespace could then delete any environment. No deployment
   on `main` has an `mtls:` or `oidc:` principal, so the refusal breaks none.
 - With the file, the policy denies by default. A principal that no binding names gets
-  `PermissionDenied` everywhere, also on `GetServerInfo` and `ListPlacementDomains` (`CA-30`).
+  `PermissionDenied` everywhere, also on `GetServerInfo` and `ListPlacementDomains` (`CA-30`). Until
+  Z2 checks the policy on MCP and the port proxy, those routes answer `403` to each `mtls:` and
+  `oidc:` principal (`CA-41`).
 - `--port-proxy-atespaces` and `--list-environments-atespaces` stay as server-wide ceilings. A
   request passes when both the flag and the policy allow its atespace. The policy runs first, so the
   `403` of an unbound principal tells nothing about the flags.
@@ -222,13 +224,16 @@ Proposed, to be decided in the review:
 
 One change per pull request, after A5:
 
-1. **Z1** `-authz-policy-file`, validation, reload, the gRPC interceptor and its table, and
-   `/healthz` without a credential (`CA-7`, `CA-8`, `CA-11`, `CA-20`, `CA-28` to `CA-31`, `CA-36`,
-   `CA-38`, `CA-40`). Threat model: Boundary 1 rows for gRPC, the listing, fork and time-to-live
-   sections, and the egress-policy note of Boundary 3's "Code in an environment attacks the node or
-   other environments".
-2. **Z2** MCP and the port proxy, including capabilities (`CA-9`, `CA-10`, `CA-39`). Threat model:
-   "Reach beyond" and known gap 2.
+1. **Z1** `-authz-policy-file`, validation, reload, the gRPC interceptor and its table, `/healthz`
+   without a credential, and a `403` on MCP and the port proxy for each `mtls:` and `oidc:`
+   principal (`CA-7`, `CA-8`, `CA-11`, `CA-20`, `CA-28` to `CA-31`, `CA-36`, `CA-38`, `CA-40`,
+   `CA-41`). Without that `403`, a certificate or token that no binding names would reach MCP and
+   the port proxy between Z1 and Z2. Threat model: Boundary 1 rows for gRPC, the listing, fork and
+   time-to-live sections, and the egress-policy note of Boundary 3's "Code in an environment attacks
+   the node or other environments".
+2. **Z2** MCP and the port proxy, including capabilities (`CA-9`, `CA-10`, `CA-39`). The policy
+   check replaces Z1's `403` for `mtls:` and `oidc:` principals. Threat model: "Reach beyond" and
+   known gap 2.
 3. **Z3** Manifest `--api-authz-policy-file` and deployment docs (`CA-18`).
 4. **E** Kind e2e for OIDC and the policy (`CA-21`). Depends on Z3 and A7.
 
