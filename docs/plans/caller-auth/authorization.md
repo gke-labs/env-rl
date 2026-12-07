@@ -1,9 +1,10 @@
 # Plan: per-caller authorization
 
-Status: proposal against `main` at `5d081c0`. Part 2 of the [caller-auth plan](./README.md), which
+Status: proposal against `main` at `27f4031`. Part 2 of the [caller-auth plan](./README.md), which
 has the findings on `main` and the principal model. It starts after pull request A5 of
 [authentication.md](./authentication.md) puts a principal in each request. Rows `CA-7` to `CA-11`,
-`CA-18`, `CA-20` and `CA-21` of [acceptance-criteria.md](./acceptance-criteria.md). Issue: #44.
+`CA-18`, `CA-20`, `CA-21`, `CA-28` to `CA-31`, `CA-36` and `CA-38` to `CA-40` of
+[acceptance-criteria.md](./acceptance-criteria.md). Issue: #44.
 
 ## Goal
 
@@ -44,31 +45,37 @@ bindings:
 
 ### Default on upgrade
 
-- Without `-authz-policy-file`, the server behaves as today: every authenticated principal may act
-  in every atespace, within `--port-proxy-atespaces` and `--list-environments-atespaces` (`CA-11`).
-  Existing deployments keep working after the upgrade.
-- A server with `-tls-client-ca-file` or `-oidc-config-file` and no policy logs a start warning:
-  several kinds of callers then share every atespace.
+- Without `-authz-policy-file`, the server behaves as today: each principal may act in every
+  atespace, within `--port-proxy-atespaces` and `--list-environments-atespaces` (`CA-11`). The
+  principal is then `token:static` or `anonymous`, the two that exist on `main`. Existing
+  deployments keep working after the upgrade.
+- `-tls-client-ca-file` or `-oidc-config-file` without `-authz-policy-file` ends the process at
+  start, with an error that names the flags (`CA-32`, `CA-33`). `--api-client-ca=podidentity` trusts
+  each pod certificate in the cluster, and a cluster OIDC provider accepts a token from each pod.
+  Without a policy, a pod in an unrelated namespace could then delete any environment. No deployment
+  on `main` has an `mtls:` or `oidc:` principal, so the refusal breaks none.
 - With the file, the policy denies by default. A principal that no binding names gets
-  `PermissionDenied` everywhere, also on `GetServerInfo` and `ListPlacementDomains` (`CA-8`).
+  `PermissionDenied` everywhere, also on `GetServerInfo` and `ListPlacementDomains` (`CA-30`).
 - `--port-proxy-atespaces` and `--list-environments-atespaces` stay as server-wide ceilings. A
-  request passes when both the flag and the policy allow its atespace.
+  request passes when both the flag and the policy allow its atespace. The policy runs first, so the
+  `403` of an unbound principal tells nothing about the flags.
 
 ### What each entry point checks
 
 The check runs after authentication and before the handler, so a denied request makes no
-control-plane call, no router call and no wake (`CA-8`). It authorizes the one atespace the handler
+control-plane call, no router call and no wake (`CA-28`). It authorizes the one atespace the handler
 acts in, computed by the handler's own resolver. Thus the check and the handler cannot disagree.
 
-| Entry point                                                                                                                                                                                  | Atespace checked                                                                                       |
-| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `GetEnvironment`, `ListEnvironments`, `SuspendEnvironment`, `DeleteEnvironment`, `SetEnvironmentTimeToLive`, `ForkEnvironment`, `Set`/`GetEnvironmentEgressPolicy`, `CheckEnvironmentEgress` | The request's `atespace`, or `ate-env` when empty. Fork copies stay in that atespace.                  |
-| `CreateEnvironment`, `GetImageStatus`, `EnsureImageTemplate`, `WarmImage`                                                                                                                    | `templateDefaults(template, atespace)`: `atespace`, else `template.atespace`, else `ate-env`.          |
-| `ListPlacementDomains`                                                                                                                                                                       | `templateDefaults` when `template` or `atespace` is set. Otherwise a principal that one binding names. |
-| `GetServerInfo`                                                                                                                                                                              | None. The principal must be named by one binding, in any atespace.                                     |
-| `ProcessService`, `FileSystemService` (all methods)                                                                                                                                          | `envFromContext`: the first `x-env-atespace` value, or `ate-env` when empty.                           |
-| MCP `/v1alpha/envs/{id}/mcp`                                                                                                                                                                 | The `atespace` query parameter, or `ate-env` when empty, before the guest dial (`CA-9`).               |
-| Port proxy: header, path and hostname forms                                                                                                                                                  | The target's atespace, after the caller check and `--port-proxy-atespaces`, before any wake (`CA-10`). |
+| Entry point                                                                                                                                                                                  | Atespace checked                                                                                          |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `GetEnvironment`, `ListEnvironments`, `SuspendEnvironment`, `DeleteEnvironment`, `SetEnvironmentTimeToLive`, `ForkEnvironment`, `Set`/`GetEnvironmentEgressPolicy`, `CheckEnvironmentEgress` | The request's `atespace`, or `ate-env` when empty. Fork copies stay in that atespace.                     |
+| `CreateEnvironment`, `GetImageStatus`, `EnsureImageTemplate`, `WarmImage`                                                                                                                    | `templateDefaults(template, atespace)`: `atespace`, else `template.atespace`, else `ate-env`.             |
+| `ListPlacementDomains`                                                                                                                                                                       | `templateDefaults` when `template` or `atespace` is set. Otherwise a principal that one binding names.    |
+| `GetServerInfo`                                                                                                                                                                              | None. The principal must be named by one binding, in any atespace.                                        |
+| `ProcessService`, `FileSystemService` (all methods)                                                                                                                                          | `envFromContext`: the first `x-env-atespace` value, or `ate-env` when empty.                              |
+| MCP `/v1alpha/envs/{id}/mcp`                                                                                                                                                                 | The `atespace` query parameter, or `ate-env` when empty, before the guest dial (`CA-9`).                  |
+| Port proxy: header, path and hostname forms                                                                                                                                                  | The target's atespace, after the caller check and before `--port-proxy-atespaces` and any wake (`CA-10`). |
+| `GET /healthz`                                                                                                                                                                               | None. No authentication, no principal and no policy check. The body is `ok` only (`CA-36`).               |
 
 - The gRPC check is one interceptor with a table from full method name to a function that returns
   the atespace. A method without an entry is denied. A test lists `grpcServer.GetServiceInfo()` and
@@ -79,14 +86,14 @@ acts in, computed by the handler's own resolver. Thus the check and the handler 
   atespace from metadata, so the interceptor checks them before the handler starts.
 - With a policy, the check refuses an atespace, or an environment id on a method that carries one
   (`x-env-id` on guest calls), that is not a DNS label. gRPC answers `InvalidArgument` before the
-  policy lookup (`CA-8`). MCP answers `400` for its `atespace` parameter or its path `id` (`CA-9`):
+  policy lookup (`CA-31`). MCP answers `400` for its `atespace` parameter or its path `id` (`CA-9`):
   `http.ServeMux` unescapes `%2F` in `r.PathValue("id")`, and the handler keys its servers by
-  `atespace + "/" + id` ([internal/mcp/server.go:83](../../../internal/mcp/server.go#L83)). Without
+  `atespace + "/" + id` ([internal/mcp/server.go:77](../../../internal/mcp/server.go#L77)). Without
   a policy file the check does not run, as on `main` (`CA-11`).
 - `ListPlacementDomains` without a template or atespace returns the worker pools of the whole
   cluster: names, namespaces, selectors, node counts and capacities. They hold no environment data,
   but with mTLS or the cluster's OIDC issuer any pod in the cluster can authenticate. Thus this call
-  and `GetServerInfo` need a principal that at least one binding names, in any atespace (`CA-8`).
+  and `GetServerInfo` need a principal that at least one binding names, in any atespace (`CA-30`).
   The listing also needs the global viewer role in Substrate, which only the operator grants.
 - The MCP handler is stateless: it resolves the server from the URL on every request and keeps no
   session across requests. A session id from another principal's request therefore reaches nothing.
@@ -111,10 +118,11 @@ acts in, computed by the handler's own resolver. Thus the check and the handler 
 - The server checks the file's stat on each request, as `BearerAuth` does, and parses it again when
   it changed. A valid file replaces the policy for the next request (`CA-20`).
 - A file that fails to read or to validate after start keeps the last valid policy and logs the
-  error once per change. The last policy was valid, and an empty policy would deny every caller
-  after a typo.
+  error once per change (`CA-40`). The last policy was valid, and an empty policy would deny every
+  caller after a typo.
 - A request that started under the old policy finishes under it. A stream (`StreamProcessOutput`, a
-  port-proxy WebSocket) that is open when a binding is removed stays open until it ends.
+  port-proxy WebSocket) that is open when a binding is removed stays open until it ends (`CA-38`,
+  `CA-39`).
 
 ### `ate-env manifest`
 
@@ -130,7 +138,9 @@ flags too, or `ListEnvironments` and the port proxy refuse those atespaces.
 
 ## Compatibility and upgrade
 
-- No policy file: no change (`CA-11`).
+- No policy file, with the static token or no authenticator: no change (`CA-11`).
+- mTLS and OIDC need a policy file from the start (`CA-32`, `CA-33`). They are new, so no deployment
+  breaks.
 - An operator who adds a policy lists `token:static` with the atespaces today's callers use, then
   moves callers to mTLS or OIDC principals and narrows the bindings.
 - Clients need no change. `PermissionDenied` already maps to `ErrPermissionDenied` in the Go client
@@ -157,8 +167,13 @@ What stays open:
   the unit of isolation.
 - `token:static` is one principal for every holder of the token.
 - A binding with `*` restores today's reach for its members.
-- Without a policy file, every authenticated principal reads the server info and the worker pools of
-  the whole cluster. With mTLS or the cluster's OIDC issuer, that is every pod in the cluster.
+- Without a policy file, `token:static` or `anonymous` reads the server info and the worker pools of
+  the whole cluster, as on `main`.
+- A stream that is open when its binding is removed stays open until it ends (`CA-38`, `CA-39`). To
+  end such streams at once, the operator restarts `ate-env-api`.
+- An OIDC token stays valid until its `exp`, because the server verifies it offline. Removing the
+  principal's bindings denies its next request. Against a stolen token, the operator also keeps
+  token lifetimes short, for example a projected ServiceAccount token's `expirationSeconds`.
 
 ## Alternatives
 
@@ -174,17 +189,19 @@ What stays open:
   proxy go to the router, which checks only `ate-env-api`'s certificate, so they would stay
   unchecked anyway.
 - **Default-deny without a file on upgrade.** Safer, but it breaks every deployment that does not
-  write a policy on the day of the upgrade. Open question 2 asks when to flip it.
+  write a policy on the day of the upgrade. Open question 2 asks when to flip it. mTLS and OIDC have
+  no deployment on `main`, thus they need a file from the start.
 
 ## Decisions
 
 Proposed, to be decided in the review:
 
 - **CA-I:** One level of access per atespace.
-- **CA-J:** Without a policy file, every authenticated principal may use every atespace (today's
-  behavior), with a start warning when mTLS or OIDC is on. With a file, the policy denies by
-  default, and `GetServerInfo` and `ListPlacementDomains` without a template or atespace need a
-  principal that one binding names.
+- **CA-J:** Without a policy file, each principal may use every atespace (today's behavior). The
+  principal is then `token:static` or `anonymous`, because `-tls-client-ca-file` and
+  `-oidc-config-file` refuse to start without a file. With a file, the policy denies by default, and
+  `GetServerInfo` and `ListPlacementDomains` without a template or atespace need a principal that
+  one binding names.
 - **CA-K:** The server-wide atespace flags stay and intersect with the policy.
 - **CA-L:** Every gRPC method has an entry in the check table, and a missing entry denies. Each
   entry reuses the handler's atespace resolver.
@@ -205,12 +222,13 @@ Proposed, to be decided in the review:
 
 One change per pull request, after A5:
 
-1. **Z1** `-authz-policy-file`, validation, reload, the gRPC interceptor and its table (`CA-7`,
-   `CA-8`, `CA-11`, `CA-20`). Threat model: Boundary 1 rows for gRPC, the listing, fork and
-   time-to-live sections, and the egress-policy note of Boundary 3's "Code in an environment attacks
-   the node or other environments".
-2. **Z2** MCP and the port proxy, including capabilities (`CA-9`, `CA-10`). Threat model: "Reach
-   beyond" and known gap 2.
+1. **Z1** `-authz-policy-file`, validation, reload, the gRPC interceptor and its table, and
+   `/healthz` without a credential (`CA-7`, `CA-8`, `CA-11`, `CA-20`, `CA-28` to `CA-31`, `CA-36`,
+   `CA-38`, `CA-40`). Threat model: Boundary 1 rows for gRPC, the listing, fork and time-to-live
+   sections, and the egress-policy note of Boundary 3's "Code in an environment attacks the node or
+   other environments".
+2. **Z2** MCP and the port proxy, including capabilities (`CA-9`, `CA-10`, `CA-39`). Threat model:
+   "Reach beyond" and known gap 2.
 3. **Z3** Manifest `--api-authz-policy-file` and deployment docs (`CA-18`).
 4. **E** Kind e2e for OIDC and the policy (`CA-21`). Depends on Z3 and A7.
 

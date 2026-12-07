@@ -1,8 +1,8 @@
 # Plan: TLS on the API listener and caller authentication
 
-Status: proposal against `main` at `5d081c0` and Substrate `v1.0.0`. Part 1 of the
+Status: proposal against `main` at `27f4031` and Substrate `v1.0.0`. Part 1 of the
 [caller-auth plan](./README.md), which has the findings on `main` and the principal model. Rows
-`CA-1` to `CA-6`, `CA-12` to `CA-17`, `CA-19` and `CA-22` of
+`CA-1` to `CA-6`, `CA-12` to `CA-17`, `CA-19`, `CA-22` to `CA-27`, `CA-32` to `CA-35` and `CA-37` of
 [acceptance-criteria.md](./acceptance-criteria.md). Issue: #44.
 
 ## Goal
@@ -80,6 +80,10 @@ principal, or `Unauthenticated` for gRPC and `401` for HTTP. The port proxy's `O
 changes from `func(credential string) error` to a function of the `*http.Request` that returns the
 principal, because the mTLS identity is in `r.TLS`.
 
+`-tls-client-ca-file` and `-oidc-config-file` each need `-authz-policy-file`. Without it the server
+exits at start with an error that names both flags (`CA-32`, `CA-33`), as
+[authorization.md](./authorization.md#default-on-upgrade) explains.
+
 1. **Client certificate.** With `-tls-client-ca-file`, the TLS layer asks for a client certificate
    and verifies one when the client sends it (`tls.VerifyClientCertIfGiven`). A client that sends no
    certificate still completes the handshake, so token and OIDC callers share the listener. A
@@ -88,6 +92,9 @@ principal, because the mTLS identity is in `r.TLS`.
    - The principal is `mtls:` and the leaf's URI SAN, which must be one `spiffe://` URI. A verified
      certificate with no SPIFFE ID, or with more than one URI SAN, gets `Unauthenticated` (`CA-5`).
      The podidentity signer writes exactly one.
+   - Each CA in the bundle can sign each SPIFFE ID. Two CAs in one bundle, such as the podidentity
+     bundles of two clusters, give one principal to certificates with one ID (`CA-5`). Operators use
+     one bundle per trust domain. A list of allowed trust domains is a possible follow-up.
    - No other part of the certificate (CN, DNS SANs) names a principal.
 2. **Static token.** As today, from `Authorization: Bearer` (gRPC, MCP, the port proxy's default
    form) or `X-Env-Authorization` (port proxy). Principal `token:static` (`CA-13`).
@@ -110,19 +117,21 @@ principal, because the mTLS identity is in `r.TLS`.
    - `issuer` is an `https` URL. Names and issuers are unique. A name holds no `:` and no `*`, so
      `oidc:<name>:<sub>` splits one way and a policy prefix cannot span providers. A provider with
      `discoveryTokenFile` needs `certificateAuthorityFile`. A file that fails these checks or has an
-     unknown field ends the process at start.
+     unknown field ends the process at start (`CA-27`).
    - The server fetches `<issuer>/.well-known/openid-configuration` and the `jwks_uri` keys, each
      fetch bounded by 10 seconds. The document's `issuer` must equal the provider's exactly, and its
-     `jwks_uri` must be an `https` URL. Otherwise the provider's tokens fail and the log says why.
+     `jwks_uri` must be an `https` URL. Otherwise the provider's tokens fail and the log says why
+     (`CA-23`).
    - With `discoveryTokenFile`, the server reads the token file and `certificateAuthorityFile` again
      for each discovery and JWKS request, because the kubelet rewrites a projected token before it
      expires (one hour by default). Those requests verify the server with `certificateAuthorityFile`
-     alone, never the system roots.
+     alone, never the system roots (`CA-24`).
    - The server refreshes the keys every hour, and on an unknown `kid` at most once per minute per
-     provider. Concurrent requests share one refresh, and a request waits for it at most 10 seconds.
-   - A refresh that fails keeps the last keys for up to 24 hours and logs the error. An issuer that
-     is down at start does not stop the server. Its tokens fail until discovery works, and the log
-     says why.
+     provider. Concurrent requests share one refresh, and a request waits for it at most 10 seconds
+     (`CA-25`).
+   - A refresh that fails keeps the last keys for up to 24 hours and logs the error. After 24 hours
+     without a refresh that works, the provider's tokens fail (`CA-26`). An issuer that is down at
+     start does not stop the server. Its tokens fail until discovery works, and the log says why.
    - A token passes when its `iss` equals a provider's issuer, its signature verifies with a key of
      that provider, its `aud` holds one of the provider's audiences, `exp` is in the future and
      `nbf` and `iat` are not, with 60 seconds of skew, and its `sub` is present and not empty. The
@@ -144,12 +153,16 @@ A request that presents a client certificate and also an API credential gets `Un
 - On the port proxy, the API credentials are `X-Env-Authorization` and a port capability (Basic
   `Authorization` with the user `ate-env-capability`). The proxy never forwards either. Any other
   `Authorization` next to a client certificate belongs to the daemon, and the proxy forwards it.
-- With `-auth-token-file`, the port proxy compares a Bearer `Authorization` next to a client
-  certificate with the static token in constant time. A match gets `401`, so the static token never
-  reaches a daemon (`CA-13`).
-- An OIDC ID token next to a client certificate reaches the daemon unverified. The code in the
-  environment can then replay it to `ate-env-api` until it expires. The deployment docs say not to
-  send an `ate-env-api` ID token in `Authorization` next to a client certificate.
+- With `-auth-token-file`, the port proxy compares each `Authorization` value it would forward with
+  the static token in constant time, with or without a client certificate. A match gets `401`, so
+  the static token never reaches a daemon (`CA-13`). This also covers a request that authenticates
+  with `X-Env-Authorization` and carries the token in `Authorization` too.
+- With `-oidc-config-file`, the port proxy reads the `iss` and `aud` claims of each Bearer
+  `Authorization` value it would forward, without a signature check. It answers `401` when `iss`
+  equals a provider's issuer and `aud` holds one of that provider's audiences (`CA-35`). Thus code
+  in an environment never receives an `ate-env-api` ID token to replay. A daemon's own token, with
+  another issuer or audience, reaches the daemon unchanged. The check only refuses to forward, so it
+  needs no signature.
 
 A silent choice would hide a misconfigured client, and on the port proxy it would decide whether a
 header reaches a daemon. Thus the server refuses. Today the port proxy treats `Authorization` as the
@@ -179,7 +192,9 @@ callers is a follow-up (open question 3).
   this error, which keeps a forgotten scheme from sending the token in plaintext.
 - **Token files.** ID tokens expire. Go `ClientOptions.AuthTokenFile`, Python `auth_token_file` and
   `SUBSTRATE_ENV_AUTH_TOKEN_FILE` read the token from a file and read it again when its stat
-  changes, as `fileTokenCreds` in `internal/ate` does (`CA-15`). This serves a kubelet-projected
+  changes, as `BearerAuth` does on the server (`CA-15`). `fileTokenCreds` in `internal/ate` instead
+  reads its file on each RPC, with no stat check
+  ([client.go:290-299](../../../internal/ate/client.go#L290-L299)). This serves a kubelet-projected
   ServiceAccount token, which the kubelet rewrites before it expires.
   - An explicit argument wins over the variables. A token argument and a token file argument
     together are an error. `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` together,
@@ -212,7 +227,7 @@ callers is a follow-up (open question 3).
   `-tls-client-ca-file` (`CA-17`).
 - `--api-oidc-config-file` renders a local file into a ConfigMap, mounts it, and puts its hash in a
   pod annotation, as `--default-egress-policy-file` plans. It checks the file's schema and the start
-  checks of `CA-6` offline, and fetches no discovery document.
+  checks of `CA-27` offline, and fetches no discovery document.
 - The discovery mounts have one trigger: a provider whose `discoveryTokenFile` is
   `/var/run/secrets/ate-env-oidc/token`. The flag then mounts a projected ServiceAccount token there
   and the namespace's `kube-root-ca.crt` at `/var/run/secrets/ate-env-oidc/ca.crt`, which the
@@ -261,8 +276,9 @@ Threat-model rows this part changes, in the pull request that changes the behavi
     one dependency (open question 4).
   - A7's discovery binding lets `ate-env-api` read the cluster's OIDC discovery document and keys.
     Both are public keys. A7 renders it only for a provider that names the discovery token path.
-  - An OIDC ID token that a client sends next to a client certificate on the port proxy reaches the
-    daemon. The static token gets `401` instead.
+  - The port proxy forwards an `Authorization` that is not the API's credential to the daemon. It
+    answers `401` instead when the value is the static token or a token whose `iss` and `aud` match
+    a configured provider (`CA-13`, `CA-35`).
   - `-insecure-plaintext` and `-insecure-no-auth` remain. Their names and the start warnings carry
     the risk.
 
@@ -272,8 +288,9 @@ Threat-model rows this part changes, in the pull request that changes the behavi
   plaintext unless the mesh covers it, and every deployment needs its own proxy.
   `-insecure-plaintext` keeps this setup possible, and the plan does not make it the default.
 - **Kubernetes TokenReview for ServiceAccount tokens.** It needs a Kubernetes API token in the pod,
-  which the manifest avoids (`AutomountServiceAccountToken: false`), and one API call per new token.
-  OIDC discovery verifies offline and also covers Google ID tokens.
+  which the manifest mounts only with `--environment-metadata`
+  ([manifest.go:1463](../../../cmd/ate-env/manifest.go#L1463)), and one API call per new token. OIDC
+  discovery verifies offline and also covers Google ID tokens.
 - **Require client certificates on the listener (`RequireAndVerifyClientCert`).** Simpler, but it
   locks out token and OIDC callers and every port-forward user without a pod certificate.
 
@@ -300,8 +317,8 @@ Proposed, to be decided in the review:
   test CA (`crypto/x509` in the test), and call gRPC, MCP, the port proxy and `/healthz` over TLS.
 - The OIDC tests run an `httptest.NewTLSServer` issuer that serves discovery and a JWKS, and sign
   tokens with a test key. No test reaches a real issuer.
-- The start checks (`CA-3`, `CA-4`) run the flag validation function, as `checkPortProxyHostSuffix`
-  is tested today.
+- The start checks (`CA-3`, `CA-4`, `CA-32`, `CA-33`) run the flag validation function, as
+  `checkPortProxyHostSuffix` is tested today.
 - `CA-19` deploys with the manifest defaults in the Kind E2E job and calls over TLS with the static
   token. `CA-21` adds an OIDC provider for the Kind cluster's issuer, with the mounts of `CA-17`.
 
@@ -323,10 +340,15 @@ One change per pull request, in this order:
 6. **A4** Refuse plaintext and no-auth without the flags (`CA-3`, `CA-4`). Threat model gaps 1
    and 3. Depends on A3b and A6, one release after A3b.
 7. **A5** Principal in the context, the authenticator chain, `token:static`, the mTLS authenticator,
-   the new `Options.Authenticate`, the one-credential rule and the `PP-9` update (`CA-5`, `CA-13`,
-   `CA-14`). Threat model: "Data in server spans" for `enduser.id`. Depends on A1.
-8. **A6** OIDC authenticator and `-oidc-config-file` (`CA-6`). Depends on A5.
-9. **A7** Manifest `--api-client-ca` and `--api-oidc-config-file` (`CA-17`). Depends on A3a and A6.
+   the new `Options.Authenticate`, the one-credential rule, the start refusal without a policy and
+   the `PP-9` update (`CA-5`, `CA-13`, `CA-14`, `CA-32`, `CA-37`). Threat model: "Data in server
+   spans" for `enduser.id`. Depends on A1. Until Z1 adds `-authz-policy-file`, the binary does not
+   start with `-tls-client-ca-file`. The tests build the listener without the start check.
+8. **A6** OIDC authenticator, `-oidc-config-file`, its start refusal without a policy, and the port
+   proxy's refusal to forward an ID token (`CA-6`, `CA-23` to `CA-27`, `CA-33`, `CA-35`). Depends on
+   A5.
+9. **A7** Manifest `--api-client-ca` and `--api-oidc-config-file`, each only next to
+   `--api-authz-policy-file` (`CA-17`, `CA-34`). Depends on A3a, A6 and Z3, which follows Z1.
 10. **A8** Clients' token files and the CLI's `SUBSTRATE_ENV_AUTH_TOKEN_FILE` (`CA-15`). It does not
     need the server. It is useful after A6.
 
