@@ -2,8 +2,8 @@
 
 Status: proposal against `main` at `f81079e` and Substrate `v1.0.0`. It extends the
 [per-environment plan](./README.md), whose API is on `main` (#68, #71). Pull requests 1 to 5 below
-are implemented (#85, #94, #114, #124, #125), and pull request 6 documents them. Pull request 7 is
-not merged yet. The criteria are rows `EG-31` to `EG-50` of
+are implemented (#85, #94, #114, #124, #125), and pull request 6 documents them (#134). Pull request
+7 is not merged yet. The criteria are rows `EG-31` to `EG-50` of
 [acceptance-criteria.md](./acceptance-criteria.md). Decisions `EG-K` to `EG-O` are proposals until
 the review. Issues: #47, #44.
 
