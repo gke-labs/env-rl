@@ -107,20 +107,29 @@ principal, because the mTLS identity is in `r.TLS`.
        audiences: [https://ate-env-api.example.com]
    ```
 
-   - `issuer` is an `https` URL. Names and issuers are unique. A file that fails these checks or has
-     an unknown field ends the process at start.
+   - `issuer` is an `https` URL. Names and issuers are unique. A name holds no `:` and no `*`, so
+     `oidc:<name>:<sub>` splits one way and a policy prefix cannot span providers. A provider with
+     `discoveryTokenFile` needs `certificateAuthorityFile`. A file that fails these checks or has an
+     unknown field ends the process at start.
    - The server fetches `<issuer>/.well-known/openid-configuration` and the `jwks_uri` keys, each
-     fetch bounded by 10 seconds. It refreshes the keys every hour, and on an unknown `kid` at most
-     once per minute per provider. Concurrent requests share one refresh, and a request waits for it
-     at most 10 seconds.
+     fetch bounded by 10 seconds. The document's `issuer` must equal the provider's exactly, and its
+     `jwks_uri` must be an `https` URL. Otherwise the provider's tokens fail and the log says why.
+   - With `discoveryTokenFile`, the server reads the token file and `certificateAuthorityFile` again
+     for each discovery and JWKS request, because the kubelet rewrites a projected token before it
+     expires (one hour by default). Those requests verify the server with `certificateAuthorityFile`
+     alone, never the system roots.
+   - The server refreshes the keys every hour, and on an unknown `kid` at most once per minute per
+     provider. Concurrent requests share one refresh, and a request waits for it at most 10 seconds.
    - A refresh that fails keeps the last keys for up to 24 hours and logs the error. An issuer that
      is down at start does not stop the server. Its tokens fail until discovery works, and the log
      says why.
    - A token passes when its `iss` equals a provider's issuer, its signature verifies with a key of
      that provider, its `aud` holds one of the provider's audiences, `exp` is in the future and
-     `nbf` and `iat` are not, with 60 seconds of skew. The verifier accepts RS256 and ES256. It
-     refuses `none` and HMAC algorithms. The principal is `oidc:<name>:<sub>`.
-   - The file is read once at start. A change needs a restart, as `--default-egress-policy-file`.
+     `nbf` and `iat` are not, with 60 seconds of skew, and its `sub` is present and not empty. The
+     verifier accepts RS256 and ES256. It refuses `none` and HMAC algorithms. The principal is
+     `oidc:<name>:<sub>`.
+   - The config file is read once at start. A change needs a restart, as
+     `--default-egress-policy-file`.
 
 A request with no credential, or with a credential that no authenticator accepts, gets the same
 `Unauthenticated` message as today. The server log names the reason, at most once per second per
@@ -135,6 +144,12 @@ A request that presents a client certificate and also an API credential gets `Un
 - On the port proxy, the API credentials are `X-Env-Authorization` and a port capability (Basic
   `Authorization` with the user `ate-env-capability`). The proxy never forwards either. Any other
   `Authorization` next to a client certificate belongs to the daemon, and the proxy forwards it.
+- With `-auth-token-file`, the port proxy compares a Bearer `Authorization` next to a client
+  certificate with the static token in constant time. A match gets `401`, so the static token never
+  reaches a daemon (`CA-13`).
+- An OIDC ID token next to a client certificate reaches the daemon unverified. The code in the
+  environment can then replay it to `ate-env-api` until it expires. The deployment docs say not to
+  send an `ate-env-api` ID token in `Authorization` next to a client certificate.
 
 A silent choice would hide a misconfigured client, and on the port proxy it would decide whether a
 header reaches a daemon. Thus the server refuses. Today the port proxy treats `Authorization` as the
@@ -169,8 +184,14 @@ callers is a follow-up (open question 3).
   - An explicit argument wins over the variables. A token argument and a token file argument
     together are an error. `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` together,
     with no argument, are an error.
-- The SWE-bench loader passes its endpoint to the Go client and gets TLS from it. The Harbor
-  provider uses the Python client for gRPC.
+  - The CLI reads `--auth-token-file` and `SUBSTRATE_ENV_AUTH_TOKEN` today, and not
+    `SUBSTRATE_ENV_AUTH_TOKEN_FILE` ([main.go:67](../../../cmd/ate-env/main.go#L67)). A8 adds the
+    variable as the default of `--auth-token-file`, with the rules above.
+- The SWE-bench loader builds its Go client in `NewEnvBackend` with no `TLSConfig`
+  ([backend.go:406](../../../internal/benchmarking/swebench/backend.go#L406)), so an `https://`
+  endpoint trusts only the system roots. A2 adds `-tls-ca-file` and `-tls-server-name` to
+  `swebench-loader` and passes them as `TLSConfig` (`CA-12`). The Harbor provider uses the Python
+  client for gRPC.
 - E2B, NeMo Gym and OpenHands also build their own HTTP clients for the port proxy with `http://`
   URLs. Each gets its own pull request (I1 to I3) that adds `https://` and the CA file, before the
   manifest default flips.
@@ -190,11 +211,15 @@ callers is a follow-up (open question 3).
 - `--api-client-ca=podidentity` projects the podidentity ClusterTrustBundle and passes it to
   `-tls-client-ca-file` (`CA-17`).
 - `--api-oidc-config-file` renders a local file into a ConfigMap, mounts it, and puts its hash in a
-  pod annotation, as `--default-egress-policy-file` plans. For a provider of the cluster's own
-  issuer, the flag also mounts the namespace's `kube-root-ca.crt` and a projected ServiceAccount
-  token at fixed paths, which the file names as `certificateAuthorityFile` and `discoveryTokenFile`,
-  and binds the `system:service-account-issuer-discovery` ClusterRole to the `ate-env-api`
-  ServiceAccount (`CA-17`).
+  pod annotation, as `--default-egress-policy-file` plans. It checks the file's schema and the start
+  checks of `CA-6` offline, and fetches no discovery document.
+- The discovery mounts have one trigger: a provider whose `discoveryTokenFile` is
+  `/var/run/secrets/ate-env-oidc/token`. The flag then mounts a projected ServiceAccount token there
+  and the namespace's `kube-root-ca.crt` at `/var/run/secrets/ate-env-oidc/ca.crt`, which the
+  provider names as `certificateAuthorityFile`. It also binds the
+  `system:service-account-issuer-discovery` ClusterRole to the `ate-env-api` ServiceAccount
+  (`CA-17`). A file whose providers do not name that path, such as one with external issuers only,
+  gets neither the mounts nor the ClusterRoleBinding.
 - `--insecure-no-auth` keeps its meaning and also renders `-insecure-no-auth` for the binary.
 
 ## Compatibility and upgrade
@@ -226,6 +251,8 @@ Threat-model rows this part changes, in the pull request that changes the behavi
 - Boundary 1, "Token theft on the network": TLS on the listener (A1, A3b).
 - Boundary 1, "Unauthenticated use of the API": the binary refuses no-auth (A4), mTLS and OIDC (A5,
   A6), the one-credential rule.
+- Server telemetry, "Data in server spans": the server span carries the principal as `enduser.id`
+  (A5). The row's "No attribute carries a caller identity" changes.
 - Known gaps 1 and 3: rewritten by A4.
 - New risks:
   - An OIDC provider with a broad audience lets in every workload that can mint such a token. The
@@ -233,7 +260,9 @@ Threat-model rows this part changes, in the pull request that changes the behavi
   - The OIDC verifier is new attack surface: a JWT parser and an HTTPS client to the issuer. A6 adds
     one dependency (open question 4).
   - A7's discovery binding lets `ate-env-api` read the cluster's OIDC discovery document and keys.
-    Both are public keys.
+    Both are public keys. A7 renders it only for a provider that names the discovery token path.
+  - An OIDC ID token that a client sends next to a client certificate on the port proxy reaches the
+    daemon. The static token gets `401` instead.
   - `-insecure-plaintext` and `-insecure-no-auth` remain. Their names and the start warnings carry
     the risk.
 
@@ -284,7 +313,7 @@ One change per pull request, in this order:
    `-insecure-no-auth` as flags that silence the start warnings (`CA-1`, `CA-2`). Threat model:
    "Token theft" row.
 2. **A2** Clients: Go `TLSConfig` and `https://`, Python `https://` and the TLS variables, CLI flags
-   (`CA-12`). Depends on A1 for its tests.
+   and `swebench-loader`'s TLS flags (`CA-12`). Depends on A1 for its tests.
 3. **A3a** Manifest `--api-tls`, default `off`, the HTTPS readiness probe, deployment docs with the
    port-forward loop (`CA-16`). Depends on A2.
 4. **I1 to I3** TLS for the HTTP clients of OpenHands, E2B and NeMo Gym to the port proxy, one pull
@@ -295,10 +324,11 @@ One change per pull request, in this order:
    and 3. Depends on A3b and A6, one release after A3b.
 7. **A5** Principal in the context, the authenticator chain, `token:static`, the mTLS authenticator,
    the new `Options.Authenticate`, the one-credential rule and the `PP-9` update (`CA-5`, `CA-13`,
-   `CA-14`). Depends on A1.
+   `CA-14`). Threat model: "Data in server spans" for `enduser.id`. Depends on A1.
 8. **A6** OIDC authenticator and `-oidc-config-file` (`CA-6`). Depends on A5.
 9. **A7** Manifest `--api-client-ca` and `--api-oidc-config-file` (`CA-17`). Depends on A3a and A6.
-10. **A8** Clients' token files (`CA-15`). It does not need the server. It is useful after A6.
+10. **A8** Clients' token files and the CLI's `SUBSTRATE_ENV_AUTH_TOKEN_FILE` (`CA-15`). It does not
+    need the server. It is useful after A6.
 
 ## Open questions
 

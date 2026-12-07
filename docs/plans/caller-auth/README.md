@@ -136,7 +136,7 @@ Each authenticated request carries one principal, a string with the authenticato
 - Substrate takes the first URI SAN of a client certificate (`apiauthn.go:153`). `ate-env-api`
   refuses a certificate with more than one, so a principal never depends on SAN order.
 - The principal travels in the request context. The authorization layer reads it, and the server
-  span gets it as `enduser.id`.
+  span gets it as `enduser.id`. A5 updates the "Data in server spans" row of the threat model.
 - `anonymous` applies only on a server with no authenticator: a loopback listener, or
   `-insecure-no-auth`. The policy can name it.
 
@@ -150,6 +150,7 @@ flowchart LR
   A1["A1 server TLS and opt-in flags"] --> A2["A2 clients TLS"] --> A3a["A3a manifest --api-tls opt-in"]
   A3a --> I["I1..I3 integrations TLS"] --> A3b["A3b manifest default podcert, e2e on TLS"]
   A1 --> A5["A5 principal and mTLS"] --> A6["A6 OIDC"] --> A7["A7 manifest authn"]
+  A3a --> A7
   A6 --> A8["A8 clients token file"]
   A3b --> A4["A4 refuse plaintext and no-auth"]
   A6 --> A4
