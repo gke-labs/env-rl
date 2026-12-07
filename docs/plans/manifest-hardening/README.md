@@ -2,7 +2,8 @@
 
 Status: proposal against `main` at `5d081c0` and Substrate `v1.0.0`. The criteria are rows `MH-1` to
 `MH-14` of [acceptance-criteria.md](./acceptance-criteria.md). Decisions `D1` to `D9` are proposals
-until the review. Issue: #44 (threat model gap 7).
+until the review. The review settled `D2`, `D6`, `D7` and the metrics ingress (resolved questions).
+Issue: #44 (threat model gap 7).
 
 ## Goal
 
@@ -54,7 +55,7 @@ telemetry row says that any pod that reaches the pod IP reads the metrics.
   (`cmd/ate-env/collector.go:289-345`), checked by `collector_test.go:190-203`.
 - `ate-env manifest workerpool`, `template`, `access-policy` and `auth-secret` render no pod of
   ours. Substrate's `WorkerPoolPodTemplate` has metadata, scheduling, resource and ServiceAccount
-  fields and no security context (`api/infra/k8s/ate/v1/workerpool_types.go:32-95`), so worker pods
+  fields and no security context (`api/infra/k8s/ate/v1/workerpool_types.go:32-86`), so worker pods
   stay Substrate's.
 
 ### What the binaries need
@@ -151,7 +152,7 @@ Egress:
   NodeLocal DNSCache at link-local addresses without knowing which one the cluster runs.
 - The Kubernetes API is not a pod, so a pod selector cannot name it. With `--environment-metadata`,
   `--network-policy` requires `--network-policy-kube-api` with the address and port of the
-  `kubernetes` Service's endpoints (`kubectl get endpointslice kubernetes`), for example
+  `kubernetes` Service's endpoints (`kubectl get endpointslice kubernetes -n default`), for example
   `10.0.0.2:443`, `10.0.0.0/28:443` or `[fd00::1]:6443`. A bare IP becomes a `/32` or `/128`. The
   port differs between GKE (443) and Kind (6443). Without the flag the command fails and prints
   nothing (D7).
@@ -162,7 +163,7 @@ Egress:
 - `--network-policy` with `--api-router-tls=false` fails. Only test fakes serve the plaintext router
   ports, and they do not run in `ate-system`.
 - `--network-policy-ingress-namespaces` and `--network-policy-kube-api` without `--network-policy`
-  fail.
+  fail. `--network-policy-kube-api` without `--environment-metadata` fails too.
 - A Gateway, Ingress or LoadBalancer in front of the API (for example for
   `--port-proxy-host-suffix`) reaches the pod from addresses outside the cluster. It needs the
   default ingress from any source; `--network-policy-ingress-namespaces` blocks it. The help text
@@ -249,19 +250,22 @@ The fleet telemetry collector's NetworkPolicy gap stays open. It is a separate m
 
 ## Decisions
 
-Proposed, to be decided in the review:
+Proposed, to be decided in the review. The review settled `D2`, `D6` and `D7`:
 
 - **D1:** Set `runAsNonRoot` and keep the image's uid. Leave `runAsUser` unset, so a root image
   fails loudly. The collector follows the same pattern.
 - **D2:** The securityContext is always on, with no opt-out flag. An operator who needs another
   context patches the Deployment.
-- **D3:** The NetworkPolicy is opt-in. On by default would cut off a LoadBalancer or Gateway in
-  front of the API at upgrade time.
+- **D3:** The NetworkPolicy is opt-in. On by default would break live deployments at upgrade time:
+  the command fails with `--environment-metadata` and no `--network-policy-kube-api`, with
+  `--api-router-tls=false`, and with an `--otlp-endpoint` that names no port. A deployment with a
+  mesh sidecar, or with server flags that point `-ateapi` or `-atenet` elsewhere, loses egress that
+  the policy does not name.
 - **D4:** The API port admits any source unless `--network-policy-ingress-namespaces` narrows it.
 - **D5:** DNS egress is port 53 to any destination.
 - **D6:** OTLP egress is the endpoint's port to any destination, and the endpoint must name a port.
 - **D7:** The Kubernetes API endpoint is a flag the operator passes, required with
-  `--environment-metadata`. Alternative: refuse `--network-policy` with `--environment-metadata`.
+  `--environment-metadata`. This lets `--environment-metadata` deployments adopt `--network-policy`.
 - **D8:** One policy for `ate-env-api`, named after it, with both policy types.
 - **D9:** The namespace peer excludes pods labeled `ate.dev/worker-pool`.
 
@@ -299,13 +303,13 @@ One change per pull request:
 
 None depends on EG-28.
 
-## Open questions
+## Resolved questions
 
-1. D7: keep `--network-policy-kube-api`, or refuse `--network-policy` with `--environment-metadata`
-   until someone needs both?
-2. D6: is an OTLP port open to every destination acceptable, or should the policy take a CIDR for
-   the collector?
-3. Should `--pod-monitoring` narrow the metrics ingress to the GKE Managed Prometheus namespace
-   (`gmp-system`)?
-4. D2: does anyone need an opt-out of the securityContext, for example for a debug image with a
-   shell that runs as root?
+The review answered the plan's open questions:
+
+1. D7: keep `--network-policy-kube-api`, so that `--environment-metadata` deployments can adopt
+   `--network-policy`.
+2. D6: the OTLP port open to any destination, with the help text's warning about port 443, is
+   enough. The policy takes no collector CIDR.
+3. The metrics ingress stays open to any source, also with `--pod-monitoring`.
+4. D2: the securityContext has no opt-out flag.
