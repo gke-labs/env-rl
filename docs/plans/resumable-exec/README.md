@@ -1,8 +1,9 @@
 # Plan: resumable exec streams
 
-Status: proposal, 2026-12-06, checked against `main` at `5d081c0` and Substrate `v1.0.0`. The
-criteria are rows `RS-1` to `RS-37` of [acceptance-criteria.md](./acceptance-criteria.md), all open.
-Decisions `RS-A` to `RS-I` are proposals until the review. Issue: #44 (resumable exec streams).
+Status: proposal, 2026-12-07, checked against `main` at `27f4031` and Substrate `v1.0.0`. The
+criteria are rows `RS-1` to `RS-45` of [acceptance-criteria.md](./acceptance-criteria.md), all open.
+Decisions `RS-A` to `RS-I` are proposals until the review, and `RS-J` is decided. Issue: the
+"Resumable exec streams" item of the production-readiness issue #44.
 
 ## Goal
 
@@ -32,8 +33,8 @@ Paths below are relative to the module `go.ate.dev/substrate@v1.0.0`.
   (`cmd/atenet/internal/router/xds.go:140-158`, flag `--route-timeout` in
   `cmd/atenet/internal/router/cmd.go:104`). It bounds one request, so it also bounds a
   server-streaming call such as `StreamProcessOutput`. Which gRPC status `ate-env-api` sees when
-  Envoy cuts a stream that already sent messages is not recorded anywhere. Pull request 4 records
-  it.
+  Envoy cuts a stream that already sent messages is not recorded anywhere. A manual run on a GKE dev
+  cluster records it before pull request 2 (see "Pull requests").
 - Under gVisor, suspend and resume checkpoint and restore the sandboxed process tree
   (`docs/concepts/architecture.md:345`). A running command and the guest's spool survive a suspend
   in memory and on the rootfs. A resume can cold-boot without memory instead: after a template
@@ -57,18 +58,18 @@ Paths below are relative to the module `go.ate.dev/substrate@v1.0.0`.
   (`tracker.go:903-908`), and `outputCursor.flush` sends it as one message (`service.go:187-210`). A
   spool holds about 10 MiB per stream (`tracker.go:43`, plus a truncation notice at
   `tracker.go:369`), and a PTY spool has no cap (`tracker.go:478-480`). No client or proxy raises
-  gRPC's default 4 MiB receive limit: not the guest dials of `ate-env-api` (`server.go:1081-1117`),
+  gRPC's default 4 MiB receive limit: not the guest dials of `ate-env-api` (`server.go:1089-1125`),
   the Go SDK (`clients/go/client.go:194-206`) or the Python SDK
   (`clients/python/src/ate_env_rl/client.py:259-267`). Only `internal/ate/client.go:187` raises it,
   for the control plane. Any read that finds more than 4 MiB since the last one fails with
   `ResourceExhausted` today: a stream opened after `cat big`, the single read of `ShellRequest.Poll`
   (`clients/go/env.go:371-398`), or a reopen after a long suspend.
 - **ate-env-api.** `StreamProcessOutput` forwards one guest stream
-  (`internal/apiservice/server.go:830-889`). Under `-reactive-wake` it reopens the guest stream once
-  on a fast-path `Unavailable`, only before the first message (`server.go:859-877`, criterion
+  (`internal/apiservice/server.go:839-897`). Under `-reactive-wake` it reopens the guest stream once
+  on a fast-path `Unavailable`, only before the first message (`server.go:868-885`, criterion
   `WF-11`, threat model row at `docs/security/threat-model.md:104`). A failure after the first
   message reaches the caller as the guest leg's status. Without `-reactive-wake` it never reopens.
-  Neither `ate-env-api` nor the guest calls `SendHeader` (`server.go:830-889`,
+  Neither `ate-env-api` nor the guest calls `SendHeader` (`server.go:839-897`,
   `service.go:131-177`), so the caller gets the response headers with the first output message.
   Until then a wait in `ensureAwake`, up to `DefaultWakeBudget` of five minutes
   (`internal/apiservice/wakeretry.go:51`), looks the same as a silent command.
@@ -78,7 +79,7 @@ Paths below are relative to the module `go.ate.dev/substrate@v1.0.0`.
   its result is lost to the caller. `ShellRequest.Poll` avoids the long stream: it polls
   `GetProcess` with 10 tolerated transient failures and a 50 ms to 2 s backoff, then reads the
   output once (`env.go:279-365`, `clients/go/types.go:43-52`). The SWE-bench loader uses `Poll`
-  because the route timeout cut the streamed `Run` (`benchmarking/swebench/README.md:736-739`,
+  because the route timeout cut the streamed `Run` (`benchmarking/swebench/README.md:764-767`,
   `internal/benchmarking/swebench/backend.go:589-596`). `Process.Wait` follows with offsets at
   `MaxInt64` and fails on any stream error (`clients/go/process.go:80-101`). `Retryable` classifies
   errors for a retry on a fresh environment (`clients/go/errors.go:120-147`), and a `StartError` is
@@ -97,7 +98,7 @@ Paths below are relative to the module `go.ate.dev/substrate@v1.0.0`.
   moves that logic into the SDKs.
 - **StartProcess.** Neither SDK sets `StartProcessRequest.request_id` (`clients/go/env.go:166-175`,
   `env.py:180-186`). Under `-reactive-wake`, `ate-env-api` adds one and retries a `StartProcess` to
-  a guest that advertised `start-request-id` (`server.go:742-786`).
+  a guest that advertised `start-request-id` (`server.go:750-794`).
 
 ### What happens today
 
@@ -148,16 +149,18 @@ call it. The first open goes through the same loop as every reopen.
    exit status, and a failure after it is ignored.
 3. On a planned window end or a resumable failure, go to step 1 with the advanced offsets. The guest
    never sends a byte before an offset, and the client counts only whole messages it received, so
-   the result has no gap and no repeated byte without any dedupe step (`RS-B`). A message boundary
-   carries no meaning.
+   the result has no gap and no repeated byte without any dedupe step (`RS-B`). This holds while the
+   spool only grows. An actor restored to an earlier snapshot can leave the spool shorter than the
+   offset, and that case is a known limit (see "Out of scope"). A message boundary carries no
+   meaning.
 
 **Stream window** (`RS-H`): the helper ends each follow stream itself 4 minutes after the open,
 below the router's default five-minute route timeout, and reopens at once, as the uni-agent provider
 does. It never ends a stream before the stream's response headers arrive (Go `ClientStream.Header`,
 Python `await call.initial_metadata()`). When the headers arrive after 4 minutes, it ends the stream
 once they arrive. A silent command then never meets the route timeout, and a window end does not
-count against the budget. Open question 4 asks whether 4 minutes fits an operator that lowered
-`--route-timeout`.
+count against the budget. It counts as progress instead (see "Budget"). Open question 4 asks whether
+4 minutes fits an operator that lowered `--route-timeout`.
 
 **Eager headers** (`RS-H`): `ate-env-api`'s `StreamProcessOutput` calls `stream.SendHeader` once
 `guestSession` and the guest `StreamProcessOutput` open return without error, before it forwards a
@@ -174,11 +177,11 @@ that waits in `ensureAwake` before its headers.
 **Older servers** (`RS-H`): an `ate-env-api` without eager headers sends them with the first
 message. The helper keeps the same rule: it does not end a stream before the headers. Against an
 older server a stream that has delivered no message has no window, so the route timeout cuts it.
-That cut is a resumable failure when its status is in `RS-C` (pull request 4 records the status),
-and it counts against the budget. A wake wait never loops and `WF-5` holds. The cost is that on an
-older server a command silent from the start for about 11 route timeouts (55 minutes by default)
-fails with the budget error. Starting the window at the open against older servers was rejected,
-because the helper cannot tell a wake wait from a silent command.
+That cut is a resumable failure when its status is in `RS-C` (the manual run before pull request 2
+records the status), and it counts against the budget. A wake wait never loops and `WF-5` holds. The
+cost is that on an older server a command silent from the start for about 11 route timeouts (55
+minutes by default) fails with the budget error. Starting the window at the open against older
+servers was rejected, because the helper cannot tell a wake wait from a silent command.
 
 **Resumable failures** (`RS-C`): checked in this order.
 
@@ -202,20 +205,56 @@ because the helper cannot tell a wake wait from a silent command.
 **Budget** (`RS-D`): a call makes at most 11 consecutive `StreamProcessOutput` attempts that deliver
 no message, the first open included: 10 reopens, as `Poll` tolerates 10 failures. The wait before
 reopen `n` is 50 ms doubling to 2 s (the client's poll bounds), with ±20% jitter so an `ate-env-api`
-rollout does not make every client reopen at the same instant. An attempt that delivers a message
-resets the count and the wait. When the budget runs out, the call fails with an error that wraps the
+rollout does not make every client reopen at the same instant. An attempt that makes progress resets
+the count and the wait. Two signals count as progress: the attempt delivers a message, or it stays
+open until its window end. When the budget runs out, the call fails with an error that wraps the
 last failure, so the SDK's error mapping and `Retryable` read it as before, and that names the
 process and the attempt count. Python raises the last failure's mapped type with its `code`. The
 Python helper bounds the window with `asyncio.wait_for` or the `hasattr(asyncio, "timeout")` check
-that `exec_async` uses, because the SDK supports Python 3.10. A reopen that finds the environment
-suspended waits in `ate-env-api` for the wake, up to its wake budget, as every guest call does.
+that `exec_async` uses, because the SDK supports Python 3.10.
+
+The window-end signal covers a silent stream. `Process.Wait` follows with offsets at `MaxInt64`
+(`clients/go/process.go:81-85`), so it receives no message before the exit, and a command that
+writes only to a file is the same. With messages as the only signal, the 11 attempts would be a
+total for the whole call, and a fleet that parks the environment between steps would fail a long
+`Wait` at the eleventh park. An attempt that reaches its window end held the stream open for 4
+minutes, so each reset costs at least one window, and a call still ends with its process. The
+arrival of the response headers is not a progress signal. A proxy that accepts a stream and then
+resets it at once would reset the count on every attempt, and the call would loop with no bound.
+Against an older `ate-env-api` a silent stream has no window (see "Older servers"), so there its
+breaks count against the budget as before.
+
+**Wake wait**: a reopen that finds the environment suspended waits in `ate-env-api` for the wake, up
+to its wake budget, as every guest call does. A wake that runs out of budget fails with
+`Unavailable` and no start-failure trailer (`internal/apiservice/wakeretry.go:334-338`), so `RS-C`
+resumes it. A caller with no deadline can thus wait up to 11 wake budgets, 55 minutes with the
+default `DefaultWakeBudget` of 5 minutes, where today the call fails after one error. Callers bound
+the wait with a deadline: a Go context, a Python `asyncio` timeout, or the outer deadline of
+`exec_async`.
 
 **Process lost** (`RS-E`): a `NotFound` for the process on any attempt means the guest no longer has
-it: a cold boot on resume, or the retention prune. The call fails with an error that wraps the SDK's
-not-found error and says how many output bytes it received before the loss. It returns no partial
-result, because the exit status is unknown. Its message names the process and contains neither
-`environment` nor `actor`, so Go `Retryable` and Python's `guest_infra_error`
-(`substrate_env_client.py:70-74`) both treat it as a lost command and not as a lost environment.
+it: a cold boot on resume, or the retention prune. The call fails with a new lost-process error, Go
+`*ProcessLostError` and Python `ProcessLostError`, that says how many output bytes it received
+before the loss. It returns no partial result, because the exit status is unknown. Its message names
+the process and contains neither `environment` nor `actor`. The error is retryable, because a fresh
+sandbox can run the command again after a cold boot or a prune.
+
+- Go: `ProcessLostError` holds the process ID and the bytes received, and unwraps to the mapped
+  not-found error, so `errors.Is(err, ErrNotFound)` and `status.Code` still hold, as `StartError`
+  unwraps to its mapped error (`clients/go/errors.go:83-118`). `Retryable` returns true for it
+  through `errors.As`, before its `NotFound` message rule (`errors.go:127-147`).
+- Python: `ProcessLostError(InfrastructureError, NotFoundError)` in
+  `clients/python/src/ate_env_rl/errors.py`, with `default_retryable = True`. It subclasses
+  `NotFoundError` as the Go type unwraps to `ErrNotFound`, so a handler that catches `NotFoundError`
+  still catches it, as `CommandTimeoutError(CommandExecutionError, TimeoutError)` does for its two
+  bases (`errors.py:302`). `Env.shell()` and `Process.wait()` raise it. `guest_infra_error` checks
+  `InfrastructureError` before `NotFoundError` and returns it through that branch
+  (`substrate_env_client.py:64-65`), so `SandboxHandle.exec` raises `ProcessLostError`. Today the
+  same `NotFound` maps to `CommandStartError` (`substrate_env_client.py:70-74`), which means that
+  the guest could not start the command and is not retryable (`errors.py:206-209`).
+- Parity: `proto/testdata/client-parity/error_mapping.json` gains a row of kind `process_lost`, with
+  code 5 and `retryable` true, for a process `NotFound` during an output follow. The existing
+  `no such process` row stays: a process `NotFound` from any other call keeps its mapping.
 
 **Exit status and duration**: the exit code and `timed_out` come from the exit message. `Run`'s
 `Duration`, `ExecResult.duration_s` and the exec metrics keep their meaning: wall time from the
@@ -277,9 +316,24 @@ process state, so it stays an unbuffered adapter. The pull request changes `WF-1
   bounded reads reach an environment only once its image carries the new guest. Until then a reopen
   after more than 4 MiB of output still fails with `ResourceExhausted`, which is not resumable.
 - Callers see fewer failures and lose fail-fast. A `Run` that used to fail at once on `Unavailable`
-  now tries for up to about 11 s of backoff plus the wake waits. Callers with their own retry around
-  `Run` or `exec` (the fleet, `SubstrateEnvClientRuntime` callers, uni-agent) multiply it: up to 11
-  attempts for each outer attempt. Uni-agent can drop its own re-attach loop once it uses `shell()`.
+  now tries for up to about 11 s of backoff plus the wake waits. A wake timeout is resumable (see
+  "Wake wait"), so a caller with no deadline can wait up to 11 wake budgets, 55 minutes by default,
+  where today the call fails after one error. Such a caller bounds it with a deadline. Callers with
+  their own retry around `Run` or `exec` (the fleet, `SubstrateEnvClientRuntime` callers, uni-agent)
+  multiply it: up to 11 attempts for each outer attempt. Uni-agent can drop its own re-attach loop
+  once it uses `shell()`.
+- A follow attempt that stays open until its window end resets the budget, so a silent `Run`,
+  `Process.Wait` or `Process.wait()` survives any number of breaks spaced more than one window
+  apart. It runs until its process exits or the caller's deadline ends it. Against an older
+  `ate-env-api` without eager headers a silent stream has no window, so its breaks count against the
+  budget.
+- New public error types: Go `ProcessLostError` and Python `ProcessLostError`. A lost process during
+  `Run`, `Process.Wait`, `Env.shell()`, `Process.wait()` or `SandboxHandle.exec` raises them. In Go
+  the error still matches `ErrNotFound`, and `Retryable` changes from false to true for it. In
+  Python `Env.shell()` and `Process.wait()` raise `ProcessLostError` where they raised
+  `NotFoundError`. It is a `NotFoundError` subclass, so existing handlers still catch it.
+  `SandboxHandle.exec` raises it where it raised `CommandStartError`, and its `retryable` changes
+  from false to true.
 - `ShellRequest.Poll` stays. Its output read gains the resume.
   `TestRunPollOutputReadErrorMappedOnce` (`clients/go/run_test.go:365`) changes: its fake fails
   every read with `Unavailable`, so the read now exhausts the budget, and the test checks one `env:`
@@ -298,8 +352,8 @@ process state, so it stays an unbuffered adapter. The pull request changes `WF-1
   reopen costs one `ensureAwake` control-plane read. Under `-reactive-wake` one attempt can be two
   guest calls: `WF-11` replays it once before its first message, and `WF-12` evicts the cache so the
   next attempt takes the `ensureAwake` path. The budget and the jitter bound the load one call adds.
-- Open question 1 covers a fleet that parks an environment while a `Run` follows it. It changes
-  scheduling and should be decided before pull request 2.
+- A fleet that parks an environment while a `Run` follows it gets the environment woken again by the
+  reopen (`RS-J`). A caller that suspends on purpose cancels its `Run` first.
 - The client option leaves the threat model unchanged. The optional server pull request updates the
   `-reactive-wake` row: `StreamProcessOutput` also replays after the first message, with offsets
   advanced past the forwarded bytes, which cannot duplicate or skip output.
@@ -314,6 +368,15 @@ process state, so it stays an unbuffered adapter. The pull request changes `WF-1
   (`internal/mcp/tools.go:240-262`) and `examples/python-quickstart`.
 - Raising the router's route timeout or the gRPC receive limits.
 - Keeping a lost process's spool across a cold boot.
+- Detecting a restore to an earlier snapshot. Substrate can restore an actor to an earlier memory
+  snapshot (`RevertActor`, `docs/concepts/architecture.md:529` in Substrate `v1.0.0`), and a node
+  lost after a `SUSPEND_MODE_LOCAL` suspend is one cause (`proto/ateenv/v1alpha/env.proto:191-197`).
+  The process keeps its ID and runs again from the snapshot point, so its spool can become shorter
+  than the client's offset. `ReadSpool` sends nothing until the spool grows past the offset
+  (`guest/process/tracker.go:897-901`). The reopen then returns the bytes of the second execution
+  after the offset and its `exit`, with no error, and the result joins two executions. Detection
+  needs a guest value that changes on a restore, a restore or boot generation, which needs a proto
+  field that this plan does not add. That field and its check are the follow-up.
 
 ## Decisions
 
@@ -321,20 +384,32 @@ Proposed, to be decided in the review:
 
 - **RS-A:** Both SDKs resume on the client. The `ate-env-api` mid-stream resume is optional and
   later.
-- **RS-B:** The offsets are the bytes received per stream. There is no dedupe step.
+- **RS-B:** The offsets are the bytes received per stream. There is no dedupe step. A spool that
+  becomes shorter after a restore to an earlier snapshot is a known limit (see "Out of scope").
 - **RS-C:** The resumable failures are the ordered rules above: never a `StartError`, a closed
   client or the caller's cancel, environment `NotFound` as today, then `Unavailable`,
   `DeadlineExceeded`, `Internal`, `Aborted`, `Canceled`, `Unknown` and a follow stream without an
   exit.
-- **RS-D:** 11 attempts without a message, 50 ms to 2 s backoff with ±20% jitter, reset by any
-  message.
-- **RS-E:** Process `NotFound` fails the call as a lost process, with no partial result.
+- **RS-D:** 11 attempts without progress, 50 ms to 2 s backoff with ±20% jitter. A delivered message
+  or an attempt that stays open until its window end resets the count and the wait. A wake timeout
+  is resumable, so a caller without a deadline can wait up to 11 wake budgets.
+- **RS-E:** Process `NotFound` fails the call with a retryable lost-process error (Go
+  `ProcessLostError`, Python `ProcessLostError`) that still matches not-found in both SDKs, with no
+  partial result.
 - **RS-F:** The raw output streams do not resume.
 - **RS-G:** The guest reads and sends at most 1 MiB per message.
 - **RS-H:** A follow stream ends itself 4 minutes after the open, never before its response headers,
   and reopens outside the budget. `ate-env-api` sends the headers once the guest stream opens.
   Against an older server the window starts with the first message.
 - **RS-I:** `Duration` keeps counting wall time across a resume.
+
+Decided in the review (2026-12-07):
+
+- **RS-J:** A reopen wakes an environment that someone suspended on purpose while a `Run` followed
+  it, as every guest call does. A caller that suspends on purpose cancels its `Run` first. A
+  `GetEnvironment` check before each reopen, which would fail the call on `SUSPENDED`, was rejected:
+  it adds a control-plane read to every reopen, and it would fail the parks of CUJ 2 that the resume
+  exists to survive. `RS-31` relies on this decision. It was open question 1.
 
 ## Testing
 
@@ -354,8 +429,11 @@ Proposed, to be decided in the review:
 - Kind e2e: first a running process survives a suspend and resume. Then a command prints, sleeps 60
   s and prints again while a second client suspends the environment, and the test waits for
   `SUSPENDED` before the second print. Both SDKs return the output once and exit 0. If the Kind job
-  can set the router's `--route-timeout`, a third test lowers it to 30 s and records the status of
-  the cut. Otherwise pull request 4 records it from a manual run on a GKE dev cluster.
+  can set the router's `--route-timeout`, a third test lowers it to 30 s and checks the resume
+  across the cuts. Otherwise pull request 4 runs it on a GKE dev cluster and records the run.
+- Route-timeout status: before pull request 2, a manual run on a GKE dev cluster lowers
+  `--route-timeout`, streams a command that outlives it, and records in this plan the gRPC status
+  that `ate-env-api` and the client see for the cut. `RS-C` depends on that status.
 
 ## Pull requests
 
@@ -363,16 +441,21 @@ One change per pull request:
 
 1. Guest: bounded reads (`RS-1`, `RS-2`). Independent, and should land first so task images carry
    it.
-2. Go SDK: the resume helper in `Run`, the `Poll` output read and `Process.Wait`, the span
-   attribute, the parity vector file and its Go test, and the `go_only` span vector (`RS-3` to
-   `RS-17`, Go halves of `RS-28` and `RS-29`). Independent of 1.
+2. Go SDK: the resume helper in `Run`, the `Poll` output read and `Process.Wait`, the
+   `ProcessLostError` type and its `Retryable` rule, the span attribute, the parity vector file and
+   its Go test, and the `go_only` span vector (`RS-3` to `RS-17`, `RS-28`, `RS-39`, the Go halves of
+   `RS-29` and `RS-38`, the Go half of `RS-42`). Independent of 1. Before it starts, the manual run
+   of "Testing" records the gRPC status of a route-timeout cut in this plan.
 3. Python SDK: the resume helper in `shell()`, `Process.wait()` and the argv path of `exec_async`,
-   the span attribute, the Python parity test and the shared span vector (`RS-18` to `RS-27`, Python
-   halves of `RS-28` and `RS-29`). After 2, which adds the vector files.
-4. Kind e2e across a suspend, Go and Python, and the route-timeout record (`RS-30` to `RS-32`).
+   the `ProcessLostError` class and its `guest_infra_error` mapping, the `process_lost` row of
+   `error_mapping.json` with the kind in both parity tests, the span attribute, the Python parity
+   test and the shared span vector (`RS-18` to `RS-27`, `RS-40`, `RS-41`, `RS-45`, the Python halves
+   of `RS-29` and `RS-38`, the shared half of `RS-42`). After 2, which adds the vector files and the
+   Go type.
+4. Kind e2e across a suspend, Go and Python, and the route-timeout resume test (`RS-30` to `RS-32`).
    After 2 and 3.
 5. Optional: `ate-env-api` mid-stream resume, the `WF-11` row and the threat model row (`RS-33` to
-   `RS-36`). Gated on the review of 4, with no code dependency on it.
+   `RS-36`, `RS-43`, `RS-44`). Gated on the review of 4, with no code dependency on it.
 6. `ate-env-api`: eager response headers on `StreamProcessOutput` (`RS-37`). Independent of the
    others. The SDK pull requests stay safe without it, and the window covers a silent start only
    once it is deployed.
@@ -382,9 +465,7 @@ Each code pull request updates the docs it touches: `clients/go/README.md`, the 
 
 ## Open questions
 
-1. Should a reopen wake an environment that someone suspended on purpose while a `Run` followed it?
-   The plan wakes it, as every guest call does. The alternative is a `GetEnvironment` check before
-   each reopen that fails the call when the status is `SUSPENDED`. Decide before pull request 2.
+1. Decided: see `RS-J` under "Decisions".
 2. Should the SDKs set `request_id` on `StartProcess` and retry it on `Unavailable`? It needs a way
    for the SDK to know the guest's `start-request-id` capability.
 3. Is the server option worth doing after the client one? It helps raw `Process.Output` callers and
