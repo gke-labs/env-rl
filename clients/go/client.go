@@ -499,7 +499,9 @@ func (c *Client) setEgressPolicy(ctx context.Context, cn *conn, atespace, id str
 	defer func() { endSpan(span, err) }()
 	req := &ateenvv1alpha.SetEnvironmentEgressPolicyRequest{Id: id, Atespace: atespace, EgressPolicy: policy}
 	for _, opt := range opts {
-		opt(req)
+		if opt != nil {
+			opt(req)
+		}
 	}
 	resp, err := cn.env.SetEnvironmentEgressPolicy(c.withAuth(ctx), req)
 	if err != nil {

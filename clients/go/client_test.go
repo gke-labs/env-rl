@@ -1086,6 +1086,11 @@ func TestEG44GoClientEgressPolicyWait(t *testing.T) {
 		t.Errorf("Env.SetEgressPolicy removing a host: Waited = %v, want at least 7s and at most the call's %v", waited, time.Since(start))
 	}
 
+	// A nil option is ignored instead of panicking.
+	if resp, err := e.SetEgressPolicy(ctx, passthrough("pypi.org"), nil); err != nil || resp.GetEnforcement() != nil {
+		t.Errorf("Env.SetEgressPolicy with nil option = %v, %v, want no error and no enforcement", resp, err)
+	}
+
 	f.calls.mu.Lock()
 	defer f.calls.mu.Unlock()
 	for _, c := range f.calls.calls[from:] {
