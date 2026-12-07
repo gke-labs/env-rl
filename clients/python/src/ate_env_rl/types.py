@@ -40,6 +40,8 @@ __all__ = [
     "EgressPolicy",
     "EgressRule",
     "EgressHostCheck",
+    "EgressEnforcement",
+    "EgressPolicyUpdate",
     "HttpRule",
     "HttpsRule",
     "TlsPassthroughRule",

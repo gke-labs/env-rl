@@ -145,3 +145,20 @@ async def test_stream_process_raises_the_start_error(fake_stack):
         async for _ in rt.stream_process_async(["true"]):
             pass
     assert exc.value.reason == START_FAILURE_CRASHED
+
+
+async def test_check_egress_when_no_worker_has_room(fake_stack):
+    """EG-46: check_egress wakes the environment, so the runtime's
+    check_egress_async raises its start error with the sandbox id, as exec."""
+    client, fakes = fake_stack
+    await client.create("dev1")
+    fakes.environments.egress_start_failure = (
+        grpc.StatusCode.RESOURCE_EXHAUSTED,
+        "environment ate-env/dev1 cannot start: no worker has had room for it",
+        START_FAILURE_NO_CAPACITY,
+    )
+    rt = SubstrateEnvClientRuntime(client=client, env_id="dev1")
+    with pytest.raises(SandboxStartError) as exc:
+        await rt.check_egress_async(["pypi.org"])
+    assert exc.value.reason == START_FAILURE_NO_CAPACITY
+    assert exc.value.sandbox_id == "dev1"

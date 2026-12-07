@@ -420,7 +420,10 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
     ) -> list[EgressHostCheck]:
         """Resolve hostnames from inside the environment with ``Env.check_egress``."""
         self._check_open()
-        return await self.env.check_egress(hostnames, timeout=timeout)
+        try:
+            return await self.env.check_egress(hostnames, timeout=timeout)
+        except SandboxStartError as e:
+            raise self._own(e)
 
     def check_egress(
         self, hostnames: Sequence[str], *, timeout: float | None = None

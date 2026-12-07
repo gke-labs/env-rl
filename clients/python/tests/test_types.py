@@ -134,9 +134,11 @@ def test_process_info_timestamps_are_utc():
 
 def test_eg16_egress_types_mirror_the_proto_fields():
     """EG-16: each public egress type has exactly the fields of its proto
-    message (AllPorts becomes the bool Ports.all)."""
+    message (AllPorts becomes the bool Ports.all). EG-46: so does
+    EgressEnforcement."""
     for cls, message in [
         (EgressPolicy, env_pb2.EgressPolicy),
+        (EgressEnforcement, env_pb2.EgressEnforcement),
         (EgressRule, env_pb2.EgressRule),
         (HttpRule, env_pb2.HttpRule),
         (HttpsRule, env_pb2.HttpsRule),

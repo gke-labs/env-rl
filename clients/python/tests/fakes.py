@@ -87,6 +87,10 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.egress_answers: dict[str, str] = {}
         self.egress_checks: list[list[str]] = []
         self.egress_guest_old = False
+        # CheckEnvironmentEgress: (code, message, reason) fails a check that
+        # reaches the guest as an environment that cannot start (see
+        # _start_failure).
+        self.egress_start_failure: tuple[grpc.StatusCode, str, str] | None = None
         # SetEnvironmentEgressPolicy and CheckEnvironmentEgress: the
         # wait_for_enforcement of each set, the time left before each call's
         # deadline (None without one), and how long a set with
@@ -273,6 +277,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.egress_deadlines.append(context.time_remaining())
         if not hosts:
             return env_pb2.CheckEnvironmentEgressResponse()
+        if self.egress_start_failure:
+            await _start_failure(context, self.egress_start_failure)
         if self.egress_guest_old:
             await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "the guest predates NetworkService")
         self.egress_checks.append(hosts)
