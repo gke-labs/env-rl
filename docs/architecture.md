@@ -61,10 +61,14 @@ from inside the environment).
 
 - **Owns**: gRPC API (`EnvironmentService`, `ProcessService`, `FileSystemService`), bearer auth,
   `ActorTemplate` derivation (`imagetemplate.go`), wake retries (`wakeretry.go`), router pooling
-  (`-router-pool-size`), `boundedAwakeCache` (`-reactive-wake`), `ListPlacementDomains`, and
-  `WarmImage` (`-warm-max-probes-per-node`, `placement.go`).
+  (`-router-pool-size`), `boundedAwakeCache` (`-reactive-wake`), `ListPlacementDomains`, `WarmImage`
+  (`-warm-max-probes-per-node`, `placement.go`), egress policies (`egresspolicy.go`),
+  `CheckEnvironmentEgress` (`egresscheck.go`), and the wait of `SetEnvironmentEgressPolicy`
+  (`egresswait.go`, `-egress-policy-cache-ttl`).
 - **Calls**: `internal/ate.Client` (`internal/envstore.Store` under `-environment-store=configmaps`)
-  and `atenet` via `s.guestSession` (`routerConns` when pooled).
+  and `atenet` via `s.guestSession` (`routerConns` when pooled). The egress wait calls
+  `s.routerConn`, the dial of `guestSession` without the wake, so that its probes do not resume an
+  environment.
 - **Must not do**: Must not run local commands, buffer full files, or track processes in memory.
   `guestSession` checks `s.ensureAwake` (or `boundedAwakeCache`) and closes unpooled conns.
 
@@ -76,11 +80,11 @@ from inside the environment).
   loads the kubelet pod-identity cert bundle (`-atenet-client-cert`, 24h lifetime, renewed 30m
   early) and servicedns trust bundle (`-atenet-ca-file`), reloading changed files on TLS handshakes.
 
-### Guest daemon (`cmd/ate-env-guest`, `guest/process`, `guest/filesystem`)
+### Guest daemon (`cmd/ate-env-guest`, `guest/process`, `guest/filesystem`, `guest/network`)
 
-- **Owns**: In-actor execution, process tracking, PTY allocation, file streaming, and sidecar
-  supervision on TCP port `80` (plaintext HTTP/1.1 and h2c). Mounted into rootfs images at `/ate`
-  (`GuestMountPath`).
+- **Owns**: In-actor execution, process tracking, PTY allocation, file streaming, DNS lookups
+  (`guest/network`, `NetworkService.ResolveHosts`), and sidecar supervision on TCP port `80`
+  (plaintext HTTP/1.1 and h2c). Mounted into rootfs images at `/ate` (`GuestMountPath`).
 - **PID 1 init**: When running as PID 1, `cmd/ate-env-guest/init_linux.go` sets
   `PR_SET_CHILD_SUBREAPER` and re-execs itself. The outer process acts as an init reaper, collecting
   orphaned zombie processes with non-blocking `wait4` calls.
@@ -276,6 +280,25 @@ Key non-obvious points:
 - **Delete**: `internal/ate.Client.Delete` calls `DeleteActor` (stopping any state, releasing
   workers/snapshots) and `evictGuest`, and `s.Store.Delete` removes any `envstore.Record`.
 
+### 4. Narrow egress and wait for enforcement
+
+- **Write**: `SetEnvironmentEgressPolicy` reads the stored policy and replaces it with its `uid` and
+  `version` as preconditions, or creates one. It does not wake the environment. Without
+  `wait_for_enforcement` it returns here.
+- **Wait**: with the field, `waitEgressEnforced` compares the old and the new policy. Each second it
+  reads the actor and, on `RUNNING` only, sends the removed hostnames without a wildcard to the
+  guest's `ResolveHosts` over `s.routerConn`, until each answers NXDOMAIN. A read of `SUSPENDING`,
+  `SUSPENDED` or `CRASHED` stops the probes for the rest of the wait. At the same time it waits
+  `max(-egress-policy-cache-ttl + 5s, 7s)` after a write that removes access, and after the old
+  policy's last update when it was updated after its create, the time Substrate's egress gateway and
+  DNS relay can serve the old policy from their caches. It returns `EgressEnforcement` (the probed
+  hostnames and the time waited), or after 60 seconds (1 second before the caller's deadline when
+  that comes first) `DeadlineExceeded`. A guest that predates `NetworkService` gives
+  `FailedPrecondition` at once. The policy stays written.
+- **Check**: `CheckEnvironmentEgress` forwards hostnames to `ResolveHosts` through `s.guestSession`,
+  which wakes the environment. It checks DNS only, and connections opened before a change stay open
+  ([enforcement.md](./plans/egress-policy/enforcement.md)).
+
 ## State and persistence
 
 - **`ate-env-api` keeps no local durable state**: In-memory state is `ate.Client.guestPool`
@@ -299,10 +322,12 @@ Key non-obvious points:
 `substrate.ateapi.v1.Control`):
 
 - **Delegated to Substrate**: Sandbox isolation (gVisor `runsc`), worker pod scheduling, durable
-  snapshot storage, actor routing (`atenet`), and workload identity certificates.
+  snapshot storage, actor routing (`atenet`), egress enforcement (the DNS relay and the egress
+  gateway), and workload identity certificates.
 - **Added by `sandboxenv-rl`**: In-actor process lifecycle, PTY allocation, file streaming,
   on-demand rootfs image template derivation, wake budget retries, MCP server, HTTP/WebSocket port
-  proxy, and Python RL rollout scheduling.
+  proxy, the egress policy API (validation, the enforcement wait, in-environment DNS checks), and
+  Python RL rollout scheduling.
 - **Operational coupling**: The worker image (`ateworker-gvisor`) running on the cluster must be
   built from the exact Substrate release commit matching the control plane. `ate-env-api` requires
   `spiffe://cluster.local/ns/ate-env/sa/ate-env-api` in `atenet`'s ingress allow-list.
@@ -332,7 +357,8 @@ risks.
   inside the guest ensures identical behavior whether invoked via gRPC, CLI, MCP, or Python SDK.
 - **Router dial paths and wake gaps (Position A)**: Three paths dial `atenet`: (1)
   `apiservice.(*Server).guestSession` (`-router-pool-size`, `ensureAwake`/`boundedAwakeCache`, gRPC
-  RPCs), (2) `internal/ate.Client.DialGuest` (actor-pooled for `internal/mcp` without `ensureAwake`,
+  RPCs; its `routerConn` without the wake serves the probes of the egress wait), (2)
+  `internal/ate.Client.DialGuest` (actor-pooled for `internal/mcp` without `ensureAwake`,
   duplicating `guestSession` interceptors, a known gap), and (3) `internal/portproxy` (`CONNECT`
   wake loop and `X-Env-Wake-Wait` holds).
 - **Interceptors append `ate-target-actor` without forwarding caller metadata**: Forwarding incoming

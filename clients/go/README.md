@@ -172,13 +172,20 @@ with no rules denies all egress. Without it, the server writes its default polic
 `ServerInfo` first: an older server refuses the field and the calls.
 
 `SetEgressPolicy` returns once the policy is written. With the option `WaitForEnforcement()`, it
-returns once the access the change removes is enforced for new connections and for DNS (15 seconds
-with the server's default TTL), and the response's `Enforcement` lists the hostnames the server
-probed and the time it waited. The client adds no deadline: the server ends the wait at 60 seconds,
-or 1 second before the caller's deadline, with `codes.DeadlineExceeded`. The policy stays written,
-so a second call with the same policy probes nothing: check with `CheckEgress` instead. Connections
-opened before the change stay open. Check the feature `egress_policy_wait` first: an older server
-refuses the option with `ErrInvalidArgument`.
+returns once the access the change removes is enforced for DNS and has had time to expire from the
+egress gateway's cache, and the response's `Enforcement` lists the hostnames the server probed and
+the time it waited. The server checks DNS: each removed hostname without a wildcard answers NXDOMAIN
+inside the environment. It does not check connections. For them it waits `max(TTL + 5s, 7s)` after a
+write that removes access, or after the old policy's last update when it was updated after its
+create, with the operator's `--egress-policy-cache-ttl` as TTL (15 seconds with the default). That
+covers new connections when the flag matches the gateway. The probes do not wake a suspended
+environment. The client adds no deadline: the server ends the wait at 60 seconds, or 1 second before
+the caller's deadline, with `codes.DeadlineExceeded`, and a guest that predates `NetworkService`
+wraps `ErrFailedPrecondition`. The policy stays written in both cases. A second call with the same
+policy probes nothing and still waits out the time condition of the first, so check DNS with
+`CheckEgress`. Connections opened before the change stay open: run a phase that must have none in a
+new environment created with the narrower policy. Check the feature `egress_policy_wait` first: an
+older server refuses the option with `ErrInvalidArgument`.
 
 `CheckEgress` (on `Client` and on `Env`) resolves hostnames from inside the environment and returns
 one `EgressHostCheck` per hostname. `Nxdomain` means that the policy blocks the name, or that the

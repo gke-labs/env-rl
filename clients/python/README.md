@@ -244,14 +244,24 @@ sandbox. A task without a policy creates as before.
 `set_egress_policy` returns an `EgressPolicyUpdate` with the stored `policy`.
 It returns once the server stored the policy, and a running environment applies
 it within seconds. With `wait=True` it returns once the access the change
-removes is enforced for new connections and DNS (about 15 seconds when it
-removes access, with the gateway's default cache TTL), and `enforcement` lists
-the hostnames the server probed and the time it waited. Connections opened
-before the change stay open. The server ends the wait after 60 seconds, or 1
-second before the call's deadline, with `RpcError` code `DEADLINE_EXCEEDED`. Its
-message says that the policy is written, so a second call with the same policy
-probes nothing: confirm with `check_egress` instead. The policy is written only
-when the server's message says so. A `DEADLINE_EXCEEDED` from the client's own
+removes is enforced for DNS and has had time to expire from the egress
+gateway's cache (about 15 seconds when it removes access, with the gateway's
+default cache TTL), and `enforcement` lists the hostnames the server probed and
+the time it waited. The server checks DNS: each removed hostname without a
+wildcard answers NXDOMAIN inside the environment. It does not check
+connections. For them it waits `max(TTL + 5s, 7s)` after a write that removes
+access, or after the old policy's last update when it was updated after its
+create, with the operator's `--egress-policy-cache-ttl` as TTL. That covers new
+connections when the flag matches the gateway. The probes do not wake a
+suspended environment. Connections opened before the
+change stay open: run a phase that must have none in a new environment created
+with the narrower policy. The server ends the wait after 60 seconds, or 1
+second before the call's deadline, with `RpcError` code `DEADLINE_EXCEEDED`, and
+a guest that predates `NetworkService` is `FailedPreconditionError`. In both
+cases its message says that the policy is written. A second call with the same
+policy probes nothing and still waits out the time condition of the first, so
+confirm DNS with `check_egress`. The policy is written only when the server's
+message says so. A `DEADLINE_EXCEEDED` from the client's own
 deadline, with or without `wait`, gives no information about the write: read the
 stored policy with `get_egress_policy`. Check the feature `egress_policy_wait`
 first: the SDK does not call `server_info()` itself, and an older server refuses
