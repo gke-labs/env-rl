@@ -23,6 +23,7 @@ import shutil
 import stat
 import subprocess
 import threading
+import time
 
 import pytest
 
@@ -63,8 +64,12 @@ def _setup_sandbox(
 set -euo pipefail
 ds="cmd/benchmarking/swebench-loader/kodata/dataset.jsonl"
 before="$(cat "$ds")"
-if [[ "{ko_sleep}" != "0.0" && "{ko_sleep}" != "0" ]]; then
-  sleep {ko_sleep}
+if [[ -n "${{FAKE_KO_STARTED_FILE:-}}" ]]; then
+  printf 'started\\n' > "${{FAKE_KO_STARTED_FILE}}"
+fi
+sleep_sec="${{FAKE_KO_SLEEP:-{ko_sleep}}}"
+if [[ "$sleep_sec" != "0.0" && "$sleep_sec" != "0" ]]; then
+  sleep "$sleep_sec"
 fi
 after="$(cat "$ds")"
 if [[ "$before" != "$after" ]]; then
@@ -216,26 +221,41 @@ def test_custom_resources_and_skip_report(tmp_path: pathlib.Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("var", "bad_value"),
+    ("extra_env", "expected_in_stderr"),
     [
-        ("LOADER_CPU_REQUEST", "0"),
-        ("LOADER_CPU_REQUEST", "2; rm -rf /"),
-        ("LOADER_MEM_REQUEST", "4GB"),
-        ("LOADER_MEM_LIMIT", "-1Gi"),
-        ("SKIP_REPORT", "yes"),
-        ("KODATA_LOCK_TIMEOUT", "0"),
+        ({"LOADER_CPU_REQUEST": "0"}, "LOADER_CPU_REQUEST"),
+        ({"LOADER_CPU_REQUEST": "2; rm -rf /"}, "LOADER_CPU_REQUEST"),
+        ({"LOADER_CPU_REQUEST": "2Gi"}, "LOADER_CPU_REQUEST"),
+        ({"LOADER_MEM_REQUEST": "4GB"}, "LOADER_MEM_REQUEST"),
+        ({"LOADER_MEM_REQUEST": "4000m"}, "LOADER_MEM_REQUEST"),
+        ({"LOADER_MEM_LIMIT": "-1Gi"}, "LOADER_MEM_LIMIT"),
+        ({"LOADER_MEM_LIMIT": "4000m"}, "LOADER_MEM_LIMIT"),
+        ({"LOADER_MEM_REQUEST": "16Gi"}, "LOADER_MEM_REQUEST"),
+        (
+            {"LOADER_MEM_REQUEST": "8Gi", "LOADER_MEM_LIMIT": "4Gi"},
+            "LOADER_MEM_REQUEST",
+        ),
+        (
+            {"LOADER_MEM_REQUEST": "4Gi", "LOADER_MEM_LIMIT": "4G"},
+            "LOADER_MEM_REQUEST",
+        ),
+        ({"SKIP_REPORT": "yes"}, "SKIP_REPORT"),
+        ({"KODATA_LOCK_TIMEOUT": "0"}, "KODATA_LOCK_TIMEOUT"),
     ],
 )
 def test_rejects_invalid_env_vars(
-    tmp_path: pathlib.Path, var: str, bad_value: str
+    tmp_path: pathlib.Path,
+    extra_env: dict[str, str],
+    expected_in_stderr: str,
 ) -> None:
     sb = _setup_sandbox(tmp_path)
     ds = tmp_path / "ds.jsonl"
     ds.write_text('{"id":"c"}\n', encoding="utf-8")
 
-    res = _run_script(sb, "run-bad", ds, extra_env={var: bad_value})
+    res = _run_script(sb, "run-bad", ds, extra_env=extra_env)
     assert res.returncode == 2
-    assert var in res.stderr
+    assert expected_in_stderr in res.stderr
+    assert not (sb["state"] / "ko_seen.log").exists()
 
 
 def test_concurrent_invocations_serialize_kodata_without_race(
@@ -277,3 +297,91 @@ def test_concurrent_invocations_serialize_kodata_without_race(
     assert not (
         sb["state"] / "tmp" / f"swebench-loader-kodata-{root_hash}.lock"
     ).exists()
+
+
+def test_recovers_stale_kodata_lock_after_sigkill(tmp_path: pathlib.Path) -> None:
+    sb = _setup_sandbox(tmp_path)
+    ds1 = tmp_path / "shard-killed.jsonl"
+    ds2 = tmp_path / "shard-next.jsonl"
+    ds1.write_text('{"shard":"killed"}\n', encoding="utf-8")
+    ds2.write_text('{"shard":"next"}\n', encoding="utf-8")
+
+    started_file = sb["state"] / "ko_started"
+    tmp_dir = sb["state"] / "tmp"
+    tmp_dir.mkdir(exist_ok=True)
+    env = os.environ.copy()
+    env["PATH"] = f"{sb['bin']}:{env.get('PATH', '')}"
+    env["KO_DOCKER_REPO"] = "gcr.io/fake/repo"
+    env["TMPDIR"] = str(tmp_dir)
+    env["SKIP_REPORT"] = "1"
+    env["FAKE_KO_STARTED_FILE"] = str(started_file)
+    env["FAKE_KO_SLEEP"] = "30"
+
+    proc = subprocess.Popen(
+        ["bash", str(sb["script"]), "shard-killed", str(ds1), "-mode", "steps"],
+        cwd=sb["work"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while not started_file.exists() and time.monotonic() < deadline:
+            assert proc.poll() is None, (
+                f"first run exited early: {proc.stderr.read() if proc.stderr else ''}"
+            )
+            time.sleep(0.05)
+        assert started_file.exists(), "first run did not reach ko build"
+        proc.kill()
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    root_hash = hashlib.sha256(str(sb["root"]).encode()).hexdigest()[:16]
+    lock_dir = tmp_dir / f"swebench-loader-kodata-{root_hash}.lock"
+    assert lock_dir.is_dir(), "SIGKILL should leave the lock directory behind"
+    assert (lock_dir / "pid").read_text(encoding="utf-8").strip() == str(proc.pid)
+
+    res = _run_script(
+        sb,
+        "shard-next",
+        ds2,
+        extra_env={"SKIP_REPORT": "1", "KODATA_LOCK_TIMEOUT": "5"},
+    )
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+    assert "removing stale kodata lock" in res.stderr
+    assert (sb["state"] / "ko_seen.log").read_text(encoding="utf-8").splitlines() == [
+        '{"shard":"next"}'
+    ]
+    assert not lock_dir.exists()
+    assert not (
+        sb["root"] / "cmd" / "benchmarking" / "swebench-loader" / "kodata"
+    ).exists()
+
+
+def test_kodata_lock_timeout_prints_recovery_hint(tmp_path: pathlib.Path) -> None:
+    sb = _setup_sandbox(tmp_path)
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"timeout"}\n', encoding="utf-8")
+
+    tmp_dir = sb["state"] / "tmp"
+    tmp_dir.mkdir(exist_ok=True)
+    root_hash = hashlib.sha256(str(sb["root"]).encode()).hexdigest()[:16]
+    lock_dir = tmp_dir / f"swebench-loader-kodata-{root_hash}.lock"
+    lock_dir.mkdir()
+    (lock_dir / "pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+    res = _run_script(
+        sb,
+        "run-timeout",
+        ds,
+        extra_env={"SKIP_REPORT": "1", "KODATA_LOCK_TIMEOUT": "1"},
+    )
+    assert res.returncode == 1
+    assert "timed out after 1s" in res.stderr
+    assert str(lock_dir) in res.stderr
+    assert "rm -rf" in res.stderr
+    assert lock_dir.is_dir(), "live owner lock must not be removed on timeout"

@@ -578,14 +578,42 @@ the loader as `SUBSTRATE_ENV_AUTH_TOKEN`.
 effect (each may be set alone; both are checked before the build); without it several
 shards share the few untainted nodes, and a drain of one of them ends every
 shard on it, events included, because the Job does not retry.
+`LOADER_CPU_REQUEST` (default `2`), `LOADER_MEM_REQUEST` (default `2Gi`) and
+`LOADER_MEM_LIMIT` (default `4Gi`) size the loader container; both memory
+quantities reject the `m` suffix and `LOADER_MEM_REQUEST <= LOADER_MEM_LIMIT`
+is checked before the build. High-width shards (tens of thousands of concurrent
+environments) typically need `LOADER_CPU_REQUEST=4`, `LOADER_MEM_REQUEST=4Gi`,
+and `LOADER_MEM_LIMIT=16Gi` so the loader does not OOMKill at `4Gi`.
 
-Running several shards at once: each invocation bakes its dataset into the
-same `kodata` directory and removes it after `ko build`, so two invocations
-whose bake-and-build windows overlap take each other's files (the loser's
-loader exits with `open dataset ... no such file`). The window is not a fixed
-time: it covers `go run ... trajectory-assets` per trajectory, the build and
-the push, minutes on a cold Go cache. Start the next invocation only after
-the previous one has printed `loader image ...`.
+Running several shards at once: each invocation serializes staging
+`cmd/benchmarking/swebench-loader/kodata`, `go run ... trajectory-assets` per
+trajectory, `ko build` (including image push) and cleanup behind a per-checkout
+lock directory (`KODATA_LOCK_TIMEOUT`, default `300` seconds), and only the
+lock holder removes `kodata` on exit. Because the lock spans the build and
+push, the last of `N` simultaneous shards waits for `N - 1` builds; size
+`KODATA_LOCK_TIMEOUT` to at least `(N - 1)` times one build+push (for example
+`600`–`900` on a cold build cache), or warm the cache with one shard first. The
+lock records the holder's PID and automatically removes stale locks if a
+previous holder died without running its `EXIT` trap (`SIGKILL` or OOM). Set
+`SKIP_REPORT=1` (default `0`) to skip the per-shard local
+`swebench-loader report` build when aggregating all shard `.jsonl` files
+afterward:
+
+```bash
+export ENV_REPO="${PWD}"
+(
+  mkdir -p /tmp/swe-16shards && cd /tmp/swe-16shards
+  for i in $(seq -w 1 16); do
+    KO_DOCKER_REPO=us-central1-docker.pkg.dev/PROJECT/bench \
+    LOADER_CPU_REQUEST=4 LOADER_MEM_REQUEST=4Gi LOADER_MEM_LIMIT=16Gi \
+    SKIP_REPORT=1 KODATA_LOCK_TIMEOUT=600 \
+      "${ENV_REPO}/benchmarking/swebench/run-in-cluster.sh" "rl-s${i}" "/tmp/shard-${i}.jsonl" \
+      -mode steps -width 64000 -connections 64 &
+  done
+  wait
+)
+```
+
 In eval mode the per-loader `-delete-rate` (200/s by default) caps the shard's
 task rate at that many tasks per second once starts are warm; raise it for a
 throughput run. The events file lives in the pod until the copy at the end, so

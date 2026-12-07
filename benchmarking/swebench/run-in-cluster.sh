@@ -47,13 +47,22 @@
 # its events file, since the Job does not retry.
 # LOADER_CPU_REQUEST (default 2), LOADER_MEM_REQUEST (default 2Gi), and
 # LOADER_MEM_LIMIT (default 4Gi) size the loader container; high-width shards
-# (tens of thousands of concurrent environments) typically need 4 CPU / 16Gi.
+# (tens of thousands of concurrent environments) typically need
+# LOADER_CPU_REQUEST=4 LOADER_MEM_REQUEST=4Gi LOADER_MEM_LIMIT=16Gi.
+# LOADER_MEM_REQUEST must not exceed LOADER_MEM_LIMIT (checked before the
+# build), and the `m` suffix is rejected for memory quantities.
 # SKIP_REPORT=1 skips the local `swebench-loader report` step after copying out
 # RUN_ID.jsonl, which avoids spawning N simultaneous Go compiles when driving a
 # multi-shard run and aggregating the shards afterward.
 # KODATA_LOCK_TIMEOUT (seconds, default 300) bounds how long parallel
-# invocations from the same checkout wait to stage cmd/benchmarking/swebench-loader/kodata
-# and run `ko build` without overwriting each other.
+# invocations from the same checkout wait to stage cmd/benchmarking/swebench-loader/kodata,
+# run `go run ... trajectory-assets` per trajectory, and run `ko build`
+# (including image push) without overwriting each other. For N shards started
+# together, the last shard waits for N-1 builds, so size KODATA_LOCK_TIMEOUT to
+# at least (N-1) times one build+push (e.g. 600-900 on a cold build cache), or
+# warm the cache with one shard first. The lock directory records the holder PID
+# and reclaims stale locks automatically if a holder dies without its EXIT trap
+# (SIGKILL/OOM).
 # AUTH_TOKEN_SECRET names a Secret in NAMESPACE whose key `token` holds
 # ate-env-api's bearer token; the loader then reads it from
 # SUBSTRATE_ENV_AUTH_TOKEN. Leave it unset for an API without a token.
@@ -116,13 +125,47 @@ LOADER_TOLERATION_KEY="${LOADER_TOLERATION_KEY:-}"
 if [[ -n "${LOADER_NODEPOOL}" ]] && [[ -z "$(kc get nodes -l "cloud.google.com/gke-nodepool=${LOADER_NODEPOOL}" -o name 2>/dev/null | head -1)" ]]; then
   echo "LOADER_NODEPOOL=${LOADER_NODEPOOL}: no node carries cloud.google.com/gke-nodepool=${LOADER_NODEPOOL}" >&2; exit 2
 fi
+command -v python3 >/dev/null || { echo "python3 is needed to validate inputs and encode the loader arguments" >&2; exit 2; }
 LOADER_CPU_REQUEST="${LOADER_CPU_REQUEST:-2}"
 LOADER_MEM_REQUEST="${LOADER_MEM_REQUEST:-2Gi}"
 LOADER_MEM_LIMIT="${LOADER_MEM_LIMIT:-4Gi}"
-K8S_QTY_RE='^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)(m|Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$'
-[[ "${LOADER_CPU_REQUEST}" =~ ${K8S_QTY_RE} ]] || { echo "LOADER_CPU_REQUEST must be a positive Kubernetes resource quantity (got '${LOADER_CPU_REQUEST}')" >&2; exit 2; }
-[[ "${LOADER_MEM_REQUEST}" =~ ${K8S_QTY_RE} ]] || { echo "LOADER_MEM_REQUEST must be a positive Kubernetes resource quantity (got '${LOADER_MEM_REQUEST}')" >&2; exit 2; }
-[[ "${LOADER_MEM_LIMIT}" =~ ${K8S_QTY_RE} ]] || { echo "LOADER_MEM_LIMIT must be a positive Kubernetes resource quantity (got '${LOADER_MEM_LIMIT}')" >&2; exit 2; }
+K8S_CPU_QTY_RE='^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)m?$'
+K8S_MEM_QTY_RE='^([1-9][0-9]*(\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?$'
+[[ "${LOADER_CPU_REQUEST}" =~ ${K8S_CPU_QTY_RE} ]] || { echo "LOADER_CPU_REQUEST must be a positive Kubernetes CPU quantity (got '${LOADER_CPU_REQUEST}')" >&2; exit 2; }
+[[ "${LOADER_MEM_REQUEST}" =~ ${K8S_MEM_QTY_RE} ]] || { echo "LOADER_MEM_REQUEST must be a positive Kubernetes memory quantity without 'm' suffix (got '${LOADER_MEM_REQUEST}')" >&2; exit 2; }
+[[ "${LOADER_MEM_LIMIT}" =~ ${K8S_MEM_QTY_RE} ]] || { echo "LOADER_MEM_LIMIT must be a positive Kubernetes memory quantity without 'm' suffix (got '${LOADER_MEM_LIMIT}')" >&2; exit 2; }
+if ! python3 - "${LOADER_MEM_REQUEST}" "${LOADER_MEM_LIMIT}" <<'PY'
+from decimal import Decimal
+import re
+import sys
+
+SUFFIXES = {
+    "": Decimal(1),
+    "k": Decimal(1000),
+    "M": Decimal(1000**2),
+    "G": Decimal(1000**3),
+    "T": Decimal(1000**4),
+    "P": Decimal(1000**5),
+    "E": Decimal(1000**6),
+    "Ki": Decimal(1024),
+    "Mi": Decimal(1024**2),
+    "Gi": Decimal(1024**3),
+    "Ti": Decimal(1024**4),
+    "Pi": Decimal(1024**5),
+    "Ei": Decimal(1024**6),
+}
+
+def parse(qty: str) -> Decimal:
+    m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(Ki|Mi|Gi|Ti|Pi|Ei|k|M|G|T|P|E)?", qty)
+    assert m is not None
+    return Decimal(m.group(1)) * SUFFIXES[m.group(2) or ""]
+
+sys.exit(0 if parse(sys.argv[1]) <= parse(sys.argv[2]) else 1)
+PY
+then
+  echo "LOADER_MEM_REQUEST (${LOADER_MEM_REQUEST}) must be less than or equal to LOADER_MEM_LIMIT (${LOADER_MEM_LIMIT})" >&2
+  exit 2
+fi
 SKIP_REPORT="${SKIP_REPORT:-0}"
 if [[ "${SKIP_REPORT}" != "0" && "${SKIP_REPORT}" != "1" ]]; then
   echo "SKIP_REPORT must be 0 or 1 (got '${SKIP_REPORT}')" >&2
@@ -157,7 +200,6 @@ fi
 if (( ${#LOADER_ENV_LINES[@]} > 0 )); then
   LOADER_ENV="$(printf 'env:\n%s' "$(IFS=$'\n'; echo "${LOADER_ENV_LINES[*]}")")"
 fi
-command -v python3 >/dev/null || { echo "python3 is needed to encode the loader arguments" >&2; exit 2; }
 OUT_DIR="$(pwd)"
 RESTORE_LOG="${RESTORE_LOG:-}"
 HARVEST_INTERVAL_MIN="${HARVEST_INTERVAL_MIN:-10}"
@@ -245,6 +287,11 @@ fi
 HARVEST="${ROOT}/benchmarking/swebench/harvest-restore-timings.sh"
 HARVEST_DIR="$(mktemp -d)"
 HARVEST_PID=""
+# The lock spans staging cmd/benchmarking/swebench-loader/kodata, running
+# `go run ... trajectory-assets` per trajectory file, and `ko build` (which
+# builds and pushes the image). With N shards started together, the last shard
+# waits for N-1 builds, so size KODATA_LOCK_TIMEOUT to at least (N-1) times one
+# build+push (e.g. 600-900s for 16 shards on a cold build cache).
 KODATA=cmd/benchmarking/swebench-loader/kodata
 KODATA_LOCK_KEY="$(python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "${ROOT}")"
 KODATA_LOCK_DIR="${TMPDIR:-/tmp}/swebench-loader-kodata-${KODATA_LOCK_KEY}.lock"
@@ -252,22 +299,61 @@ KODATA_LOCK_HELD=0
 release_kodata_lock() {
   if (( KODATA_LOCK_HELD == 1 )); then
     rm -rf "${KODATA}"
+    rm -f "${KODATA_LOCK_DIR}/pid" "${KODATA_LOCK_DIR}/pid.$$"
     rmdir "${KODATA_LOCK_DIR}" 2>/dev/null || true
     KODATA_LOCK_HELD=0
   fi
 }
+reclaim_stale_kodata_lock() {
+  local owner_pid=""
+  [[ -f "${KODATA_LOCK_DIR}/pid" ]] || return 1
+  owner_pid="$(cat "${KODATA_LOCK_DIR}/pid" 2>/dev/null || true)"
+  [[ "${owner_pid}" =~ ^[1-9][0-9]*$ ]] || return 1
+  local kill_err=""
+  if kill_err="$(kill -0 "${owner_pid}" 2>&1)" || [[ "${kill_err}" == *"Operation not permitted"* || "${kill_err}" == *"not permitted"* ]]; then
+    return 1
+  fi
+  # Serialize stale-lock removal so two waiters cannot delete a newly acquired
+  # lock created right after the first waiter removes the stale one.
+  local reclaim_dir="${KODATA_LOCK_DIR}.reclaim"
+  mkdir "${reclaim_dir}" 2>/dev/null || return 1
+  local current_pid=""
+  if [[ -f "${KODATA_LOCK_DIR}/pid" ]]; then
+    current_pid="$(cat "${KODATA_LOCK_DIR}/pid" 2>/dev/null || true)"
+  fi
+  local reclaimed=1
+  if [[ "${current_pid}" == "${owner_pid}" ]]; then
+    echo "removing stale kodata lock ${KODATA_LOCK_DIR} (owner PID ${owner_pid} is not running)" >&2
+    rm -rf "${KODATA_LOCK_DIR}"
+    reclaimed=0
+  fi
+  rmdir "${reclaim_dir}" 2>/dev/null || true
+  return "${reclaimed}"
+}
 acquire_kodata_lock() {
   local deadline=$((SECONDS + KODATA_LOCK_TIMEOUT))
   while ! mkdir "${KODATA_LOCK_DIR}" 2>/dev/null; do
+    if reclaim_stale_kodata_lock; then
+      continue
+    fi
     if (( SECONDS >= deadline )); then
-      echo "timed out after ${KODATA_LOCK_TIMEOUT}s waiting for ${KODATA_LOCK_DIR}" >&2
+      local owner_pid=""
+      if [[ -f "${KODATA_LOCK_DIR}/pid" ]]; then
+        owner_pid="$(cat "${KODATA_LOCK_DIR}/pid" 2>/dev/null || true)"
+      fi
+      echo "timed out after ${KODATA_LOCK_TIMEOUT}s waiting for ${KODATA_LOCK_DIR}${owner_pid:+ (owner PID ${owner_pid})}; if no other run-in-cluster.sh is active for ${ROOT}, remove it with: rm -rf \"${KODATA_LOCK_DIR}\" (or increase KODATA_LOCK_TIMEOUT)" >&2
       exit 1
     fi
     sleep 0.2
   done
   KODATA_LOCK_HELD=1
+  printf '%s\n' "$$" > "${KODATA_LOCK_DIR}/pid.$$"
+  mv "${KODATA_LOCK_DIR}/pid.$$" "${KODATA_LOCK_DIR}/pid"
 }
 trap release_kodata_lock EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 acquire_kodata_lock
 rm -rf "${KODATA}" && mkdir -p "${KODATA}"
 cp "${DATASET}" "${KODATA}/dataset.jsonl"
