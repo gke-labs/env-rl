@@ -158,10 +158,11 @@ removes is enforced.
 ### Refused policies
 
 A server that refuses the policy (an invalid rule, or a server that predates the field) answers
-`InvalidArgumentError` and creates nothing. Both create paths add `InvalidArgumentError` to the
-errors that fail at once: the cold create raises `SandboxStartError` after one call, and the warm
-fill raises it instead of logging each actor, because every create of the pool would fail the same
-way.
+`InvalidArgumentError` and creates nothing. For a create that sends a policy, both create paths add
+`InvalidArgumentError` to the errors that fail at once: the cold create raises `SandboxStartError`
+after one call, and the warm fill raises it instead of logging each actor, because every create of
+the pool would fail the same way. A create without a policy keeps today's handling (CUJ 5), since an
+unpinned image is also `InvalidArgumentError` and a strategy's warm call would then stop the run.
 
 ### R2E-Gym grading
 
@@ -220,5 +221,5 @@ do.
 
 Each pull request adds the `AsyncSandboxFleet` tests of its rows (FL-35).
 
-Until pull request 3, a task with a policy always cold-creates, and a recycle deletes its sandbox
-(#111).
+Pull request 3 replaces the interim of #111, where a task with a policy always cold-created and a
+recycle deleted its sandbox, with the pools keyed by policy.

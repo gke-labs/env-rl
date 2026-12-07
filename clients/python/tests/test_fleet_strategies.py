@@ -14,9 +14,16 @@
 
 import pytest
 
+from ate_env_rl.backend.mock import MockBackendDriver
 from ate_env_rl.config import FleetConfig
 from ate_env_rl.fleet import SandboxFleet
-from ate_env_rl.types import Task
+from ate_env_rl.types import (
+    EgressPolicy,
+    EgressRule,
+    HttpsRule,
+    Task,
+    _egress_policy_key,
+)
 
 
 def dummy_process_fn(task: Task, handle) -> str:
@@ -81,3 +88,73 @@ async def test_user_guide_section_2_async_rollouts():
             res = await sb.exec_async(["python3", "-c", "import calc; assert calc.add(2, 3) == 5"])
             assert res.ok
     await fleet.teardown()
+
+
+class _Recording(MockBackendDriver):
+    """A mock driver that records each warm and unwarm with its pool."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[tuple[str, str | None, EgressPolicy | None, int]] = []
+
+    def warm_pool(self, template_id, replicas, wait=True, run_id=None, rootfs_image=None, **kw):
+        key = _egress_policy_key(kw.get("egress_policy"))
+        self.events.append(("warm", rootfs_image, key, replicas))
+        super().warm_pool(template_id, replicas, wait, run_id, rootfs_image, **kw)
+
+    def unwarm_pool(self, template_id, rootfs_image=None, **kw):
+        key = _egress_policy_key(kw.get("egress_policy"))
+        self.events.append(("unwarm", rootfs_image, key, 0))
+        super().unwarm_pool(template_id, rootfs_image, **kw)
+
+
+PYPI = EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=("pypi.org",))),))
+
+
+@pytest.mark.parametrize("strategy", ["sliding", "pipelined"])
+def test_fl34_strategies_warm_and_unwarm_each_policy_pool(strategy: str):
+    # FL-34: per window, the strategies warm the pool of each image and
+    # policy key among the window's tasks, and unwarm those pools after it.
+    tasks = [
+        Task(id="a1", image="img-a"),
+        Task(id="a2", image="img-a", egress_policy=PYPI),
+        Task(id="b1", image="img-b", egress_policy=EgressPolicy()),
+        Task(id="c1", image="img-c"),
+    ]
+    driver = _Recording()
+    fleet = SandboxFleet(
+        FleetConfig(backend="mock", strategy=strategy, batch_size=2, warm_parallelism=1),
+        driver=driver,
+    )
+    fleet.load_tasks(tasks)
+    results = fleet.run(dummy_process_fn, concurrency=2)
+    assert all(t.id in r for t, r in zip(tasks, results))
+    key = _egress_policy_key
+    window1 = {("img-a", None), ("img-a", key(PYPI)), ("img-b", key(EgressPolicy()))}
+    window2 = {("img-c", None)}
+    warmed = [(img, k) for ev, img, k, _r in driver.events if ev == "warm"]
+    unwarmed = [(img, k) for ev, img, k, _r in driver.events if ev == "unwarm"]
+    assert set(warmed) == window1 | window2 and len(warmed) == 4
+    assert set(unwarmed) == window1 | window2 and len(unwarmed) == 4
+    if strategy == "sliding":
+        # Window 1's pools are unwarmed before window 2's are warmed.
+        first_unwarm = next(i for i, e in enumerate(driver.events) if e[0] == "unwarm")
+        assert {(e[1], e[2]) for e in driver.events[:first_unwarm]} == window1
+
+
+def test_fl34_window_pools_share_max_concurrent():
+    # FL-34: a window's pools of several policies share max_concurrent as
+    # one window's pools of one policy do.
+    tasks = [Task(id=f"a{i}", image="img-a") for i in range(4)] + [
+        Task(id=f"b{i}", image="img-b", egress_policy=PYPI) for i in range(4)
+    ]
+    driver = _Recording()
+    fleet = SandboxFleet(
+        FleetConfig(backend="mock", strategy="sliding", batch_size=2, max_concurrent=4,
+                    max_warmpool_replicas=8),
+        driver=driver,
+    )
+    fleet.load_tasks(tasks)
+    fleet.run(dummy_process_fn, concurrency=2)
+    replicas = {(img, k): r for ev, img, k, r in driver.events if ev == "warm"}
+    assert replicas == {("img-a", None): 2, ("img-b", _egress_policy_key(PYPI)): 2}

@@ -92,11 +92,22 @@ class BackendDriver(ABC):
         wait: bool = True,
         run_id: str | None = None,
         rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> None:
-        """Provision warm replicas (Ready pods in K8s or Paused Actors in Substrate)."""
+        """Provision warm replicas (Ready pods in K8s or Paused Actors in Substrate).
+
+        Each replica is created with ``egress_policy`` and joins the pool of
+        its key (FL-22). The pool calls take ``egress_policy`` as ``acquire``
+        does: the fleet passes it only for a pool with a policy.
+        """
 
     @abstractmethod
-    def unwarm_pool(self, template_id: str, rootfs_image: str | None = None) -> None:
+    def unwarm_pool(
+        self,
+        template_id: str,
+        rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
+    ) -> None:
         """Scale down warm pool for the template to 0."""
 
     def resize_pool(
@@ -105,6 +116,7 @@ class BackendDriver(ABC):
         replicas: int,
         wait: bool = True,
         rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> None:
         """Set the warm pool to exactly ``replicas``: grow by provisioning, shrink
         by deleting idle warm replicas, never touching claimed ones. Drivers
@@ -112,7 +124,12 @@ class BackendDriver(ABC):
         to warm_pool for growth and unwarm_pool for zero."""
         raise NotImplementedError
 
-    def pool_size(self, template_id: str, rootfs_image: str | None = None) -> int | None:
+    def pool_size(
+        self,
+        template_id: str,
+        rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
+    ) -> int | None:
         """Idle warm replicas in the pool, or None when the driver cannot tell."""
         return None
 
@@ -127,9 +144,10 @@ class BackendDriver(ABC):
     ) -> RawSandboxInstance:
         """Instantly claim a sandbox instance from warm pool or golden.
 
-        A create sends ``egress_policy`` when set (FL-20). The fleet passes the
-        keyword only for a task with a policy, so a driver without it keeps
-        working for tasks without one.
+        A warm claim takes a sandbox only from the pool of ``egress_policy``'s
+        key (FL-23), and a create sends ``egress_policy`` when set (FL-20).
+        The fleet passes the keyword only for a task with a policy, so a
+        driver without it keeps working for tasks without one.
         """
 
     @abstractmethod

@@ -264,8 +264,8 @@ def test_fleet_run_keeps_a_warm_error_when_the_teardown_fails(monkeypatch, caplo
     def no_warm(*args, **kwargs):
         raise _FailingReap("warm failed")
 
-    # naive warms in setup(), the window strategies in warm_images().
-    monkeypatch.setattr(fleet, "setup" if strategy == "naive" else "warm_images", no_warm)
+    # naive warms in setup(), the window strategies in _warm_pools().
+    monkeypatch.setattr(fleet, "setup" if strategy == "naive" else "_warm_pools", no_warm)
     with pytest.raises(_FailingReap, match="warm failed"):
         fleet.run(lambda task, handle: None)
     assert "Fleet teardown failed after a failed run" in caplog.text
@@ -299,17 +299,17 @@ def test_fleet_exit_raises_the_teardown_error_when_the_body_succeeds(monkeypatch
 
 def test_pipelined_keeps_a_prefetch_error_when_the_teardown_fails(monkeypatch, caplog):
     fleet = _fleet_with_failing_reap(monkeypatch, "pipelined")
-    real_warm = fleet.warm_images
+    real_warm = fleet._warm_pools
     warmed: list[list[str]] = []
     processed: list[str] = []
 
-    def warm_images(images, **kwargs):
-        warmed.append(list(images))
+    def warm_pools(pools, **kwargs):
+        warmed.append([img for img, _policy in pools])
         if len(warmed) > 1:  # window 1, warmed by the prefetch thread
             raise _FailingReap("prefetch failed")
-        return real_warm(images, **kwargs)
+        return real_warm(pools, **kwargs)
 
-    monkeypatch.setattr(fleet, "warm_images", warm_images)
+    monkeypatch.setattr(fleet, "_warm_pools", warm_pools)
     with pytest.raises(_FailingReap, match="prefetch failed"):
         fleet.run(lambda task, handle: processed.append(task.id))
     # Window 0 warmed and ran; the error is the one of the prefetch of window 1.

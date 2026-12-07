@@ -42,12 +42,33 @@ user needs to know across them.
   for an environment created under a default that the operator changed since.
   False on a server with no default. The Go and Python clients do not return
   it yet (docs/plans/egress-policy/default-policy.md).
+- Python fleet: warm pools per egress policy. The Substrate driver keys its
+  pools by template, image and policy key, and a warm create sends the
+  policy. `plan()` has one `PlanEntry` per image and policy key, with a new
+  `egress_policy` field, and `setup()` warms each with its policy.
+  `warm_images`, `warm_image`, `set_pool_replicas`, `unwarm_image`,
+  `pool_size` and `acquired_count` take `egress_policy=`, and
+  `FleetPlan.for_image` takes it too. Without it they act on the pool of tasks
+  without a policy. A claim takes only from the pool of its task's policy, a
+  recycle returns the sandbox to that pool, and `wait_pools_ready` waits for
+  each pool of an image. Its `PoolReadiness.ready` caps each pool's count at
+  that pool's target, also for an image with one pool, where it reported the
+  whole pool before. `acquired_count(image)`, `pool_size(image)` and
+  `FleetPlan.for_image(image)` cover only the tasks without a policy, and
+  `plan().entries` can hold an image once per policy. After
+  `SandboxHandle.set_egress_policy`, a recycle deletes the sandbox. A create
+  that sends a policy and that the server refuses with `InvalidArgumentError`
+  raises `SandboxStartError` at once: the acquire after one create, and the
+  warm fill without starting more creates. A create without a policy keeps
+  its retries. The `sliding` and `pipelined` strategies warm each window's
+  pools per policy, sized together. `BackendDriver.warm_pool`, `resize_pool`,
+  `unwarm_pool` and `pool_size` take an `egress_policy` keyword, which the
+  fleet passes only for a pool with a policy
+  (docs/plans/fleet-sdk/egress-policy.md, FL-22 to FL-29, FL-34, FL-35).
 - Python fleet: `Task.egress_policy` is sent as the `egress_policy` of the
-  task's create, on `SandboxFleet` and `AsyncSandboxFleet`. A task with a
-  policy is always cold-created, since the warm pools hold sandboxes created
-  without one, and a recycle deletes its sandbox. A rule with more than one
-  protocol raises `ValueError` at acquire, before the task's create. Tasks
-  without a policy create as before
+  task's create, on `SandboxFleet` and `AsyncSandboxFleet`. A rule with more
+  than one protocol raises `ValueError` at acquire, before the task's create.
+  Tasks without a policy create as before
   (docs/plans/fleet-sdk/egress-policy.md, FL-20, FL-21).
 - Go client: `ClientOptions.MetricsRegisterer` also registers the Python
   client's `ate_env_client_ttfi_seconds`, `ate_env_client_grade_seconds`,

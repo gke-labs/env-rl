@@ -35,6 +35,7 @@ from ..config import WARM_POOL_RUN_ID, TracerConfig
 from ..errors import (
     FailedPreconditionError,
     InfrastructureError,
+    InvalidArgumentError,
     NotFoundError,
     PermissionDeniedError,
     PreflightError,
@@ -74,6 +75,7 @@ from ..types import (
     PreflightCheck,
     RawSandboxInstance,
     TeardownReport,
+    _egress_policy_key,
 )
 from .base import BackendDriver, record_reap_targets, settle_reap_targets
 
@@ -139,15 +141,23 @@ def _loop_running() -> bool:
     return True
 
 
-class _WarmPoolDict(dict):
-    """Warm paused pool dictionary keyed by (template, image).
+# A warm pool's key: (template, rootfs image, egress policy key) (FL-22).
+_PoolKey = tuple[str, "str | None", "EgressPolicy | None"]
 
-    Allows string keys for backwards compatibility, treating 'template' as (template, None).
+
+class _WarmPoolDict(dict):
+    """Warm paused pool dictionary keyed by (template, image, policy key).
+
+    Allows a template string, treated as (template, None, None), and a
+    (template, image) pair, treated as (template, image, None), for backwards
+    compatibility.
     """
 
     def _normalize(self, key: Any) -> Any:
         if isinstance(key, str):
-            return (key, None)
+            return (key, None, None)
+        if isinstance(key, tuple) and len(key) == 2:
+            return (*key, None)
         return key
 
     def __getitem__(self, key: Any) -> Any:
@@ -167,6 +177,9 @@ class _WarmPoolDict(dict):
 
     def setdefault(self, key: Any, default: Any = None) -> Any:
         return super().setdefault(self._normalize(key), default)
+
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(self._normalize(key))
 
 
 class SubstrateBackendDriver(BackendDriver):
@@ -339,12 +352,12 @@ class SubstrateBackendDriver(BackendDriver):
         # Bumped per pool key by unwarm_pool and by a resize_pool that shrinks
         # below what is pooled and in flight: a warm_pool call that started
         # before deletes what it created instead of pooling it.
-        self._pool_gens: dict[tuple[str, str | None], int] = {}
+        self._pool_gens: dict[_PoolKey, int] = {}
         # Actors that warm_pool calls are still creating, per (pool key,
         # _teardowns, pool generation), so overlapping calls do not each
         # provision the full shortfall. A reap drops every reservation with
         # its generation; unwarm_pool and resize_pool start a new one.
-        self._warm_inflight: dict[tuple[tuple[str, str | None], int, int], int] = {}
+        self._warm_inflight: dict[tuple[_PoolKey, int, int], int] = {}
         # FleetConfig.warm_create_budget: warm creates in flight at once across
         # all warm_pool calls (FL-16). One semaphore per event loop, because an
         # asyncio.Semaphore belongs to the loop that first waits on it, kept
@@ -996,7 +1009,12 @@ class SubstrateBackendDriver(BackendDriver):
         return "default-template"
 
     def _make_instance(
-        self, actor_id: str, template_id: str, run_id: str, rootfs_image: str | None = None
+        self,
+        actor_id: str,
+        template_id: str,
+        run_id: str,
+        rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> RawSandboxInstance:
         planes = {
             "ate_env": DataPlaneEndpoint(
@@ -1022,6 +1040,7 @@ class SubstrateBackendDriver(BackendDriver):
             metadata=metadata,
             data_planes=planes,
             rootfs_image=rootfs_image,
+            egress_policy=egress_policy,
         )
 
     async def acquire_async(
@@ -1034,9 +1053,11 @@ class SubstrateBackendDriver(BackendDriver):
     ) -> RawSandboxInstance:
         """Acquire a live sandbox instance within timeout_s.
 
-        With ``egress_policy`` set, the acquire always cold-creates and sends
-        the policy on the create (FL-20): the warm pools hold only sandboxes
-        created without a policy, and a recycle deletes such a sandbox.
+        A warm claim takes a sandbox only from the pool of the policy's key
+        and makes no egress call (FL-23). A cold create sends
+        ``egress_policy`` (FL-20). A server that refuses a create that sends
+        a policy (``InvalidArgumentError``) fails the acquire after one create
+        (FL-29). A create without a policy retries as before.
 
         An acquire that times out or is cancelled while its create() is in
         flight leaves the environment, if the create landed, to the driver:
@@ -1099,7 +1120,7 @@ class SubstrateBackendDriver(BackendDriver):
         Note on readiness: Substrate resumes suspended environments implicitly on first
         guest traffic, so ready_timeout_s does not measure readiness here.
         """
-        pool_key = (template_id, rootfs_image)
+        pool_key = (template_id, rootfs_image, _egress_policy_key(egress_policy))
         claim_source = "cold_create"
         # _teardowns as read on entry: a warm claim paused in get() across
         # its own run's reap compares against it on every later pass.
@@ -1111,9 +1132,7 @@ class SubstrateBackendDriver(BackendDriver):
                 if entry_teardowns is None:
                     entry_teardowns = teardowns
                 warm_list = self._warm_paused_pool.get(pool_key)
-                # The pools hold sandboxes created without a policy, so a
-                # task with one never claims from them.
-                if warm_list and egress_policy is None:
+                if warm_list:
                     actor_id = warm_list.pop()
 
             if actor_id:
@@ -1196,7 +1215,11 @@ class SubstrateBackendDriver(BackendDriver):
                 finally:
                     current_warm_claim.reset(wc_token)
                 instance = self._make_instance(
-                    actor_id, template_id, run_id, rootfs_image=rootfs_image
+                    actor_id,
+                    template_id,
+                    run_id,
+                    rootfs_image=rootfs_image,
+                    egress_policy=egress_policy,
                 )
                 instance.metadata["claim_source"] = claim_source
                 # Check for a reap and take ownership in one lock hold, so a
@@ -1268,6 +1291,26 @@ class SubstrateBackendDriver(BackendDriver):
                             raise SandboxStartError(
                                 f"ActorTemplate '{template_id}' invalid or does not exist on Substrate server: {e}"
                             ) from e
+                        except InvalidArgumentError as e:
+                            if egress_policy is None:
+                                # A create without a policy retries as before
+                                # (CUJ 5 of the fleet egress plan).
+                                last_err = e
+                                if attempt < 3:
+                                    await asyncio.sleep(0.05 * (attempt + 1))
+                                continue
+                            # The server refused the policy (an invalid rule,
+                            # or a server that predates the field) and created
+                            # nothing: a retry fails the same way (FL-29).
+                            metrics.observe_subphase(
+                                "wire_claim",
+                                time.monotonic() - wire_start,
+                                status="error",
+                                source="cold_create",
+                            )
+                            raise SandboxStartError(
+                                f"Server refused the create of environment {actor_id}: {e}"
+                            ) from e
                         except Exception as e:
                             last_err = e
                             if "already exists" in str(e).lower():
@@ -1289,7 +1332,7 @@ class SubstrateBackendDriver(BackendDriver):
                         source="cold_create",
                     )
                     self._own_abandoned_create(
-                        actor_id, template_id, rootfs_image, entry_teardowns
+                        actor_id, template_id, rootfs_image, entry_teardowns, egress_policy
                     )
                     raise
                 if last_err is not None:
@@ -1310,9 +1353,10 @@ class SubstrateBackendDriver(BackendDriver):
                 )
                 break
 
-        instance = self._make_instance(actor_id, template_id, run_id, rootfs_image=rootfs_image)
+        instance = self._make_instance(
+            actor_id, template_id, run_id, rootfs_image=rootfs_image, egress_policy=egress_policy
+        )
         instance.metadata["claim_source"] = claim_source
-        instance.egress_policy = egress_policy
         with self._lock:
             if self._run_reaped_since(run_id, entry_teardowns):
                 # The run's own reap overlapped this acquire (during an earlier
@@ -1351,12 +1395,20 @@ class SubstrateBackendDriver(BackendDriver):
         wait: bool = True,
         run_id: str | None = None,
         rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> None:
         """Pre-warm a pool of actors by creating and suspending them.
 
-        Overlapping calls for one (template, image) share the work: a call
-        counts the actors other calls are still creating and does not wait
-        for them, so it can return before the pool is full.
+        Overlapping calls for one (template, image, policy key) share the
+        work: a call counts the actors other calls are still creating and
+        does not wait for them, so it can return before the pool is full.
+
+        Each create sends ``egress_policy``, so the policy exists before the
+        actor's first wake, and the actors join the pool of its key (FL-22).
+        A server that refuses a create that sends a policy
+        (``InvalidArgumentError``) raises ``SandboxStartError`` and pools
+        nothing (FL-29). A refused create without a policy is logged and
+        skipped as before.
 
         ``wait=False`` backgrounds only each actor's ``suspend()``: the call
         still blocks until every ``create()`` returns, and the actors join the
@@ -1372,7 +1424,12 @@ class SubstrateBackendDriver(BackendDriver):
             },
         ):
             await self._warm_pool_internal(
-                template_id, replicas, wait=wait, run_id=run_id, rootfs_image=rootfs_image
+                template_id,
+                replicas,
+                wait=wait,
+                run_id=run_id,
+                rootfs_image=rootfs_image,
+                egress_policy=egress_policy,
             )
 
     async def _warm_pool_internal(
@@ -1382,6 +1439,7 @@ class SubstrateBackendDriver(BackendDriver):
         wait: bool,
         run_id: str | None,
         rootfs_image: str | None,
+        egress_policy: EgressPolicy | None = None,
     ) -> None:
         logger.info(
             "Sizing warm pool for template %s (rootfs_image=%s) to %d paused actors...",
@@ -1389,7 +1447,7 @@ class SubstrateBackendDriver(BackendDriver):
             rootfs_image,
             replicas,
         )
-        pool_key = (template_id, rootfs_image)
+        pool_key = (template_id, rootfs_image, _egress_policy_key(egress_policy))
         with self._lock:
             teardowns = self._teardowns
             gen = self._pool_gens.get(pool_key, 0)
@@ -1445,6 +1503,7 @@ class SubstrateBackendDriver(BackendDriver):
                             template_id,
                             run_id=WARM_POOL_RUN_ID,
                             rootfs_image=rootfs_image,
+                            egress_policy=egress_policy,
                         ),
                     )
                 await self._delete_unpooled(actor_id, "after failed warm suspend")
@@ -1460,6 +1519,7 @@ class SubstrateBackendDriver(BackendDriver):
                             template_id,
                             run_id=WARM_POOL_RUN_ID,
                             rootfs_image=rootfs_image,
+                            egress_policy=egress_policy,
                         ),
                     )
                 if reaped_since and _loop_running():
@@ -1472,7 +1532,11 @@ class SubstrateBackendDriver(BackendDriver):
                 drained = self._pool_gens.get(pool_key, 0) != gen
                 owner = WARM_POOL_RUN_ID if (torn_down or drained) else effective_run_id
                 self._owned_actors[actor_id] = self._make_instance(
-                    actor_id, template_id, run_id=owner, rootfs_image=rootfs_image
+                    actor_id,
+                    template_id,
+                    run_id=owner,
+                    rootfs_image=rootfs_image,
+                    egress_policy=egress_policy,
                 )
                 if not (torn_down or drained):
                     self._warm_paused_pool.setdefault(pool_key, []).append(actor_id)
@@ -1489,6 +1553,9 @@ class SubstrateBackendDriver(BackendDriver):
         sem = asyncio.Semaphore(16)
         budget = self._warm_budget()
         effective_run_id = run_id or WARM_POOL_RUN_ID
+        # Set when the server refuses the policy: the creates that have not
+        # started do not start, since they would fail the same way (FL-29).
+        refused: list[SandboxStartError] = []
         # Every id a create() was sent for, so a cancelled call can still
         # account for the actors it made (AC-15.8).
         started: list[str] = []
@@ -1508,6 +1575,8 @@ class SubstrateBackendDriver(BackendDriver):
                         # it does not start.
                         if not self._may_pool(teardowns) or self._pool_gens.get(pool_key, 0) != gen:
                             return None
+                    if refused:
+                        return None
                     started.append(actor_id)
                     try:
                         drv_tok = in_driver_span.set(True)
@@ -1518,6 +1587,7 @@ class SubstrateBackendDriver(BackendDriver):
                                 atespace=self.atespace,
                                 rootfs_image=rootfs_image,
                                 worker_selector=self.worker_selector_for(rootfs_image),
+                                egress_policy=egress_policy,
                             )
                         finally:
                             in_driver_span.reset(drv_tok)
@@ -1525,6 +1595,18 @@ class SubstrateBackendDriver(BackendDriver):
                         raise SandboxStartError(
                             f"ActorTemplate '{template_id}' invalid or does not exist on Substrate server: {e}"
                         ) from e
+                    except InvalidArgumentError as e:
+                        if egress_policy is None:
+                            # Logged and skipped as before (CUJ 5).
+                            logger.warning("Failed to provision warm actor %s: %s", actor_id, e)
+                            return None
+                        # The server refused the policy: every create of the
+                        # pool fails the same way (FL-29).
+                        err = SandboxStartError(
+                            f"Server refused the warm create of environment {actor_id}: {e}"
+                        )
+                        refused.append(err)
+                        raise err from e
                     except Exception as e:
                         logger.warning("Failed to provision warm actor %s: %s", actor_id, e)
                         return None
@@ -1547,6 +1629,7 @@ class SubstrateBackendDriver(BackendDriver):
                                     template_id,
                                     run_id=WARM_POOL_RUN_ID,
                                     rootfs_image=rootfs_image,
+                                    egress_policy=egress_policy,
                                 ),
                             )
                         await self._delete_unpooled(actor_id, "after failed warm suspend")
@@ -1576,7 +1659,11 @@ class SubstrateBackendDriver(BackendDriver):
                     self._owned_actors.setdefault(
                         aid,
                         self._make_instance(
-                            aid, template_id, run_id=WARM_POOL_RUN_ID, rootfs_image=rootfs_image
+                            aid,
+                            template_id,
+                            run_id=WARM_POOL_RUN_ID,
+                            rootfs_image=rootfs_image,
+                            egress_policy=egress_policy,
                         ),
                     )
             if reaped_since and _loop_running():
@@ -1601,7 +1688,11 @@ class SubstrateBackendDriver(BackendDriver):
                     _release_reservation(len(created))
                     for aid in created:
                         self._owned_actors[aid] = self._make_instance(
-                            aid, template_id, run_id=WARM_POOL_RUN_ID, rootfs_image=rootfs_image
+                            aid,
+                            template_id,
+                            run_id=WARM_POOL_RUN_ID,
+                            rootfs_image=rootfs_image,
+                            egress_policy=egress_policy,
                         )
             if torn_down or drained:
                 await _delete_abandoned(created, torn_down)
@@ -1625,6 +1716,7 @@ class SubstrateBackendDriver(BackendDriver):
                                         template_id,
                                         run_id=WARM_POOL_RUN_ID,
                                         rootfs_image=rootfs_image,
+                                        egress_policy=egress_policy,
                                     ),
                                 )
                             else:
@@ -1651,7 +1743,11 @@ class SubstrateBackendDriver(BackendDriver):
                 owner = WARM_POOL_RUN_ID if (torn_down or drained) else effective_run_id
                 for aid in created:
                     self._owned_actors[aid] = self._make_instance(
-                        aid, template_id, run_id=owner, rootfs_image=rootfs_image
+                        aid,
+                        template_id,
+                        run_id=owner,
+                        rootfs_image=rootfs_image,
+                        egress_policy=egress_policy,
                     )
                     if not (torn_down or drained):
                         self._warm_paused_pool.setdefault(pool_key, []).append(aid)
@@ -1707,7 +1803,12 @@ class SubstrateBackendDriver(BackendDriver):
                     self._failed_background_deletes[actor_id] = None
 
     def _own_abandoned_create(
-        self, actor_id: str, template_id: str, rootfs_image: str | None, teardowns: int
+        self,
+        actor_id: str,
+        template_id: str,
+        rootfs_image: str | None,
+        teardowns: int,
+        egress_policy: EgressPolicy | None = None,
     ) -> None:
         """Own an actor whose cold create() was cancelled in flight.
 
@@ -1724,7 +1825,11 @@ class SubstrateBackendDriver(BackendDriver):
             self._owned_actors.setdefault(
                 actor_id,
                 self._make_instance(
-                    actor_id, template_id, run_id=WARM_POOL_RUN_ID, rootfs_image=rootfs_image
+                    actor_id,
+                    template_id,
+                    run_id=WARM_POOL_RUN_ID,
+                    rootfs_image=rootfs_image,
+                    egress_policy=egress_policy,
                 ),
             )
         if reaped_since and _loop_running():
@@ -1864,6 +1969,7 @@ class SubstrateBackendDriver(BackendDriver):
         wait: bool = True,
         run_id: str | None = None,
         rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> None:
         self._sync(
             self.warm_pool_async(
@@ -1872,6 +1978,7 @@ class SubstrateBackendDriver(BackendDriver):
                 wait=wait,
                 run_id=run_id,
                 rootfs_image=rootfs_image,
+                egress_policy=egress_policy,
             )
         )
 
@@ -1881,8 +1988,9 @@ class SubstrateBackendDriver(BackendDriver):
         replicas: int,
         wait: bool = True,
         rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> None:
-        """Set the warm pool of (template, image) to exactly ``replicas`` paused
+        """Set the warm pool of (template, image, policy key) to exactly ``replicas`` paused
         actors: grow through warm_pool_async, shrink by deleting idle paused
         actors. Claimed actors are not in the pool and are never touched, so
         ``held + warm`` stays what the caller asked for (the shape Tunix's
@@ -1890,7 +1998,7 @@ class SubstrateBackendDriver(BackendDriver):
         pooled plus what warm_pool calls are still creating cancels those
         calls: they delete their actors instead of pooling them."""
         replicas = max(0, replicas)
-        pool_key = (template_id, rootfs_image)
+        pool_key = (template_id, rootfs_image, _egress_policy_key(egress_policy))
         with self._lock:
             pool = self._warm_paused_pool.get(pool_key, [])
             current = len(pool)
@@ -1905,7 +2013,11 @@ class SubstrateBackendDriver(BackendDriver):
                 self._own_drained_for_any_reap(surplus)
         if replicas > current:
             await self.warm_pool_async(
-                template_id, replicas, wait=wait, rootfs_image=rootfs_image
+                template_id,
+                replicas,
+                wait=wait,
+                rootfs_image=rootfs_image,
+                egress_policy=egress_policy,
             )
             return
         if not surplus:
@@ -1925,9 +2037,16 @@ class SubstrateBackendDriver(BackendDriver):
         replicas: int,
         wait: bool = True,
         rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> None:
         self._sync(
-            self.resize_pool_async(template_id, replicas, wait=wait, rootfs_image=rootfs_image)
+            self.resize_pool_async(
+                template_id,
+                replicas,
+                wait=wait,
+                rootfs_image=rootfs_image,
+                egress_policy=egress_policy,
+            )
         )
 
     def _warm_budget(self) -> asyncio.Semaphore | None:
@@ -1946,13 +2065,30 @@ class SubstrateBackendDriver(BackendDriver):
                 entry = self._warm_budgets[loop] = (budget, asyncio.Semaphore(budget))
             return entry[1]
 
-    def pool_size(self, template_id: str, rootfs_image: str | None = None) -> int | None:
-        """Paused actors waiting in the warm pool of (template_id, rootfs_image)."""
+    def pool_size(
+        self,
+        template_id: str,
+        rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
+    ) -> int | None:
+        """Paused actors waiting in the warm pool of (template_id, rootfs_image,
+        egress_policy's key)."""
+        key = (template_id, rootfs_image, _egress_policy_key(egress_policy))
         with self._lock:
-            return len(self._warm_paused_pool.get((template_id, rootfs_image), []))
+            return len(self._warm_paused_pool.get(key, []))
 
-    async def unwarm_pool_async(self, template_id: str, rootfs_image: str | None = None) -> None:
+    async def unwarm_pool_async(
+        self,
+        template_id: str,
+        rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
+    ) -> None:
         """Drain and delete paused actors in the warm pool.
+
+        With ``egress_policy`` set, it drains the one pool of (template_id,
+        rootfs_image, the policy's key), also when ``rootfs_image`` is None.
+        Without it, ``rootfs_image=None`` drains every pool of the template
+        that has no policy, and leaves the pools that have one (FL-25).
 
         warm_pool calls for the same pools that are still creating actors
         are cancelled: they delete their actors instead of pooling them.
@@ -1960,15 +2096,16 @@ class SubstrateBackendDriver(BackendDriver):
         logger.info(
             "Unwarming pool for template %s (rootfs_image=%s)...", template_id, rootfs_image
         )
+        policy_key = _egress_policy_key(egress_policy)
         with self._lock:
-            if rootfs_image is not None:
-                keys_to_pop = [(template_id, rootfs_image)]
+            if rootfs_image is not None or policy_key is not None:
+                keys_to_pop = [(template_id, rootfs_image, policy_key)]
             else:
                 pending = [r[0] for r in self._warm_inflight]
                 keys_to_pop = [
                     k
                     for k in dict.fromkeys([*self._warm_paused_pool.keys(), *pending])
-                    if (isinstance(k, tuple) and k[0] == template_id)
+                    if k[0] == template_id and k[2] is None
                 ]
             to_delete = []
             for k in keys_to_pop:
@@ -1978,7 +2115,7 @@ class SubstrateBackendDriver(BackendDriver):
         self._observe("warm_remove", len(to_delete))
         await self._delete_drained(to_delete, "unwarming the pool")
 
-    def _cancel_warm_calls(self, pool_keys: list[tuple[str, str | None]]) -> None:
+    def _cancel_warm_calls(self, pool_keys: list[_PoolKey]) -> None:
         """Start a new generation of these pools, so warm_pool calls in
         flight delete what they create. Caller holds self._lock."""
         for k in pool_keys:
@@ -2030,8 +2167,17 @@ class SubstrateBackendDriver(BackendDriver):
                 self._delete_unreaped_in_close(aid)
             raise
 
-    def unwarm_pool(self, template_id: str, rootfs_image: str | None = None) -> None:
-        self._sync(self.unwarm_pool_async(template_id, rootfs_image=rootfs_image))
+    def unwarm_pool(
+        self,
+        template_id: str,
+        rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
+    ) -> None:
+        self._sync(
+            self.unwarm_pool_async(
+                template_id, rootfs_image=rootfs_image, egress_policy=egress_policy
+            )
+        )
 
     async def release_async(self, instance_id: str, recycle: bool = False) -> None:
         """Release actor: deletes environment, or suspends if recycling.
@@ -2071,12 +2217,15 @@ class SubstrateBackendDriver(BackendDriver):
             instance = self._owned_actors.pop(instance_id, None)
             teardowns = self._teardowns
 
-        # The pools hold sandboxes created without a policy, so a recycle
-        # deletes one created with a policy.
-        if recycle and instance and instance.egress_policy is None:
+        if recycle and instance:
             try:
                 await self._client_for(instance_id).suspend(instance_id, atespace=self.atespace)
-                pool_key = (instance.template_id, instance.rootfs_image)
+                # The pool of the policy the sandbox was created with (FL-27).
+                pool_key = (
+                    instance.template_id,
+                    instance.rootfs_image,
+                    _egress_policy_key(instance.egress_policy),
+                )
                 with self._lock:
                     pooled = self._may_pool(teardowns)
                     if pooled:

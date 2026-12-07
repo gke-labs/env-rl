@@ -340,11 +340,14 @@ class GoldenSnapshotState(enum.IntEnum):
 
 @dataclass(frozen=True)
 class PoolReadiness:
-    """One image's warm pool in ``wait_pools_ready()`` (FL-15).
+    """One image's warm pools in ``wait_pools_ready()`` (FL-15, FL-26).
 
-    ``ready`` is the idle warm sandboxes the backend reports for the pool
-    (None when the backend cannot tell), ``target`` the replicas that the
-    last ``warm_images``, ``warm_image`` or ``set_pool_replicas`` asked for.
+    ``target`` sums the replicas that the last ``warm_images``,
+    ``warm_image`` or ``set_pool_replicas`` asked for per pool (an egress
+    policy) of the image. ``ready`` sums the idle warm sandboxes the backend
+    reports per pool, each capped at its pool's target, so a surplus in one
+    pool does not hide a short one. It is None when the backend cannot tell
+    for a pool.
     """
 
     ready: int | None
@@ -748,11 +751,12 @@ class Task:
             as rootfs_image to derive a template on the fly.
         metadata: Optional dictionary of arbitrary task metadata.
         template: Optional explicit ActorTemplate name override.
-        egress_policy: Optional egress policy that a cold create sends as
+        egress_policy: Optional egress policy that a create sends as
             ``CreateEnvironment``'s ``egress_policy`` (FL-20). None sends no
             policy: the server applies its default, or Substrate denies all
-            egress. A task with a policy is always cold-created, and a
-            recycle deletes its sandbox.
+            egress. The task claims warm sandboxes only from the pool of its
+            policy's key, and a recycle returns its sandbox to that pool
+            (FL-23, FL-27).
     """
     id: str
     image: str
@@ -841,22 +845,29 @@ class RawSandboxInstance:
 
 @dataclass
 class PlanEntry:
-    """One environment's calculated provisioning plan."""
+    """One pool's calculated provisioning plan: an image and an egress policy key.
+
+    ``egress_policy`` is the policy of the entry's tasks, None for tasks
+    without one (FL-24).
+    """
     image: str
     template_id: str
     replicas: int
     tasks: int
     rootfs_image: str | None = None
+    egress_policy: EgressPolicy | None = None
 
 
 class FleetPlan:
     """The complete provisioning plan computed by SandboxFleet.plan()."""
     def __init__(self, entries: list[PlanEntry]):
         self.entries = entries
-        self._by_image = {e.image: e for e in entries}
+        self._by_pool = {(e.image, _egress_policy_key(e.egress_policy)): e for e in entries}
 
-    def for_image(self, image: str) -> PlanEntry | None:
-        return self._by_image.get(image)
+    def for_image(self, image: str, egress_policy: EgressPolicy | None = None) -> PlanEntry | None:
+        """The entry of ``image`` and ``egress_policy``'s key; None means the
+        tasks without a policy."""
+        return self._by_pool.get((image, _egress_policy_key(egress_policy)))
 
     @property
     def total_replicas(self) -> int:

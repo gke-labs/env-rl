@@ -42,12 +42,14 @@ from .telemetry.trace_recorder import (
     task_context,
 )
 from .types import (
+    EgressPolicy,
     FleetPlan,
     PoolReadiness,
     PreflightCheck,
     PreflightReport,
     Task,
     TeardownReport,
+    _egress_policy_key,
 )
 
 logger = logging.getLogger("sandbox_sdk.async_fleet")
@@ -218,7 +220,8 @@ class AsyncSandboxFleet:
             await self._preflight_images(None)
         plan = await self.plan()
         await self._warm_many(
-            [(e.image, e.template_id, e.rootfs_image, e.replicas) for e in plan.entries],
+            [(e.image, e.egress_policy, e.template_id, e.rootfs_image, e.replicas)
+             for e in plan.entries],
             wait=True,
         )
         return self
@@ -236,12 +239,14 @@ class AsyncSandboxFleet:
         wait: bool = True,
         rootfs_image: str | None = None,
         family: str = "-",
+        egress_policy: EgressPolicy | None = None,
     ) -> None:
+        egress = _egress_kwargs(egress_policy)
         with self.observer.phase("warm_pool", backend=self._backend_label, family=family):
             if hasattr(self.backend, "warm_pool_async"):
                 await self.backend.warm_pool_async(
                     template_id, replicas, wait=wait, run_id=self._fleet.run_id,
-                    rootfs_image=rootfs_image,
+                    rootfs_image=rootfs_image, **egress,
                 )
             else:
                 await asyncio.to_thread(
@@ -251,44 +256,51 @@ class AsyncSandboxFleet:
                     wait=wait,
                     run_id=self._fleet.run_id,
                     rootfs_image=rootfs_image,
+                    **egress,
                 )
 
     async def warm_images(
-        self, images: list[str], replicas: int | None = None, wait: bool = True
+        self, images: list[str], replicas: int | None = None, wait: bool = True,
+        *, egress_policy: EgressPolicy | None = None,
     ) -> None:
-        """Warm pools for ``images``, sized as ``SandboxFleet.warm_images``.
+        """Warm each image's pool of ``egress_policy``, sized as
+        ``SandboxFleet.warm_images``.
 
         Up to ``warm_parallelism`` images warm at once; the first error is
         raised after every image was tried. ``wait=False`` backgrounds only
         each actor's ``suspend()`` on the Substrate backend: the call still
         blocks until every ``create()`` returns.
         """
+        key = _egress_policy_key(egress_policy)
+        pools = [(img, key) for img in dict.fromkeys(images)]
         if replicas is not None:
-            sized = {img: replicas for img in images}
+            sized = {pool: replicas for pool in pools}
         else:
-            sized = self._fleet._size_pools(self.image_counts(), images)
+            sized = self._fleet._size_pools(self._fleet._pool_counts()[0], pools)
         self._fleet._set_warm_targets(sized)
         work = []
-        for img in dict.fromkeys(images):
-            template_id, rootfs_image = await self._ensure_template_for_image_async(img)
-            work.append((img, template_id, rootfs_image, sized[img]))
+        for pool in pools:
+            template_id, rootfs_image = await self._ensure_template_for_image_async(pool[0])
+            work.append((pool[0], egress_policy, template_id, rootfs_image, sized[pool]))
         await self._warm_many(work, wait=wait)
 
     async def _warm_many(
-        self, work: list[tuple[str, str, str | None, int]], wait: bool
+        self, work: list[tuple[str, EgressPolicy | None, str, str | None, int]], wait: bool
     ) -> None:
-        self._fleet._set_warm_targets({img: rep for img, _, _, rep in work})
-        work = [w for w in work if w[3] > 0]
+        self._fleet._set_warm_targets(
+            {(img, _egress_policy_key(policy)): rep for img, policy, _, _, rep in work}
+        )
+        work = [w for w in work if w[4] > 0]
         if not work:
             return
         sem = asyncio.Semaphore(self.config.warm_parallelism)
 
-        async def _warm_one(item: tuple[str, str, str | None, int]) -> None:
-            img, template_id, rootfs_image, rep = item
+        async def _warm_one(item: tuple[str, EgressPolicy | None, str, str | None, int]) -> None:
+            img, policy, template_id, rootfs_image, rep = item
             async with sem:
                 await self._warm_pool_for_template(
                     template_id, rep, wait=wait, rootfs_image=rootfs_image,
-                    family=repo_family(img),
+                    family=repo_family(img), egress_policy=policy,
                 )
 
         results = await asyncio.gather(*(_warm_one(w) for w in work), return_exceptions=True)
@@ -303,30 +315,37 @@ class AsyncSandboxFleet:
             raise errors[0]
 
     async def warm_image(
-        self, image: str, replicas: int | None = None, wait: bool = True
+        self, image: str, replicas: int | None = None, wait: bool = True,
+        *, egress_policy: EgressPolicy | None = None,
     ) -> None:
-        """Warm one image's pool (agent-sandbox-rl's ``warm_image``).
+        """Warm one image's pool of ``egress_policy`` (agent-sandbox-rl's
+        ``warm_image``).
 
         ``wait=False`` backgrounds only each actor's ``suspend()`` on the
         Substrate backend: the call still blocks until every ``create()``
         returns.
         """
-        await self.warm_images([image], replicas=replicas, wait=wait)
+        await self.warm_images([image], replicas=replicas, wait=wait, egress_policy=egress_policy)
 
-    async def set_pool_replicas(self, image: str, replicas: int, wait: bool = True) -> None:
-        """Size one image's warm pool to exactly ``replicas``, up or down; see
-        ``SandboxFleet.set_pool_replicas``. ``wait=False`` backgrounds only
-        each actor's ``suspend()`` on the Substrate backend, and the call still
-        blocks until every ``create()`` returns."""
+    async def set_pool_replicas(
+        self, image: str, replicas: int, wait: bool = True,
+        *, egress_policy: EgressPolicy | None = None,
+    ) -> None:
+        """Size one image's warm pool of ``egress_policy`` to exactly
+        ``replicas``, up or down; see ``SandboxFleet.set_pool_replicas``.
+        ``wait=False`` backgrounds only each actor's ``suspend()`` on the
+        Substrate backend, and the call still blocks until every ``create()``
+        returns."""
         replicas = max(0, int(replicas))
-        self._fleet._set_warm_targets({image: replicas})
+        self._fleet._set_warm_targets({(image, _egress_policy_key(egress_policy)): replicas})
+        egress = _egress_kwargs(egress_policy)
         template_id, rootfs_image = await self._ensure_template_for_image_async(image)
         family = repo_family(image)
         try:
             with self.observer.phase("warm_pool", backend=self._backend_label, family=family):
                 if hasattr(self.backend, "resize_pool_async"):
                     await self.backend.resize_pool_async(
-                        template_id, replicas, wait=wait, rootfs_image=rootfs_image
+                        template_id, replicas, wait=wait, rootfs_image=rootfs_image, **egress
                     )
                 else:
                     await asyncio.to_thread(
@@ -335,10 +354,11 @@ class AsyncSandboxFleet:
                         replicas,
                         wait=wait,
                         rootfs_image=rootfs_image,
+                        **egress,
                     )
         except NotImplementedError:
             if replicas == 0:
-                await self.unwarm_image(image)
+                await self.unwarm_image(image, egress_policy=egress_policy)
             else:
                 logger.warning(
                     "backend %s has no resize_pool: set_pool_replicas(%s, %d) can grow the "
@@ -346,32 +366,39 @@ class AsyncSandboxFleet:
                     self._backend_label, image, replicas,
                 )
                 await self._warm_pool_for_template(
-                    template_id, replicas, wait=wait, rootfs_image=rootfs_image, family=family
+                    template_id, replicas, wait=wait, rootfs_image=rootfs_image, family=family,
+                    egress_policy=egress_policy,
                 )
 
-    async def unwarm_image(self, image: str) -> None:
-        self._fleet._set_warm_targets({image: 0})
+    async def unwarm_image(self, image: str, *, egress_policy: EgressPolicy | None = None) -> None:
+        """Drain the image's warm pool of ``egress_policy``; see ``SandboxFleet.unwarm_image``."""
+        self._fleet._set_warm_targets({(image, _egress_policy_key(egress_policy)): 0})
+        egress = _egress_kwargs(egress_policy)
         entry = self._fleet._image_to_template.get(image)
         if entry:
             template_id, rootfs_image = entry
             if hasattr(self.backend, "unwarm_pool_async"):
-                await self.backend.unwarm_pool_async(template_id, rootfs_image=rootfs_image)
+                await self.backend.unwarm_pool_async(
+                    template_id, rootfs_image=rootfs_image, **egress
+                )
             else:
                 await asyncio.to_thread(
-                    self.backend.unwarm_pool, template_id, rootfs_image=rootfs_image
+                    self.backend.unwarm_pool, template_id, rootfs_image=rootfs_image, **egress
                 )
 
-    def acquired_count(self, image: str) -> int:
-        """Sandboxes acquired for ``image``, warm or cold (see ``SandboxFleet.acquired_count``)."""
-        return self._fleet.acquired_count(image)
+    def acquired_count(self, image: str, *, egress_policy: EgressPolicy | None = None) -> int:
+        """Sandboxes acquired for ``image`` and ``egress_policy``, warm or cold
+        (see ``SandboxFleet.acquired_count``)."""
+        return self._fleet.acquired_count(image, egress_policy=egress_policy)
 
-    def pool_size(self, image: str) -> int | None:
-        """Idle warm replicas for ``image`` (see ``SandboxFleet.pool_size``)."""
-        return self._fleet.pool_size(image)
+    def pool_size(self, image: str, *, egress_policy: EgressPolicy | None = None) -> int | None:
+        """Idle warm replicas in the image's pool of ``egress_policy`` (see
+        ``SandboxFleet.pool_size``)."""
+        return self._fleet.pool_size(image, egress_policy=egress_policy)
 
     async def wait_pools_ready(self, timeout_s: float, poll_s: float = 0.5) -> dict[str, PoolReadiness]:
-        """Wait until each warmed image's pool holds its target replicas, or
-        ``timeout_s``; see ``SandboxFleet.wait_pools_ready``."""
+        """Wait until each pool of each warmed image holds its target
+        replicas, or ``timeout_s``; see ``SandboxFleet.wait_pools_ready``."""
         timeout_s, poll_s = _wait_args(timeout_s, poll_s)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + max(0.0, timeout_s)
@@ -403,7 +430,7 @@ class AsyncSandboxFleet:
         # ttfi starts when the caller asked for a sandbox: before the slot
         # wait, which ran already and left its length in the context.
         acquire_started_at = time.monotonic() - (current_slot_wait_s.get() or 0.0)
-        egress = _egress_kwargs(task_obj)
+        egress = _egress_kwargs(task_obj.egress_policy)
         if task_obj.template:
             template_id = task_obj.template
             rootfs_image = None
@@ -455,7 +482,7 @@ class AsyncSandboxFleet:
                 instance=task_obj.id,
                 image=task_obj.image,
             )
-        self._fleet._count_acquire(task_obj.image)
+        self._fleet._count_acquire(task_obj)
 
         try:
             runtime, data_plane = self._fleet._build_runtime(raw_inst)
@@ -538,6 +565,8 @@ class AsyncSandboxFleet:
         """
         if h._release_started():
             return False
+        # A handle whose policy changed deletes on recycle (FL-28).
+        recycle = recycle and not h._egress_policy_changed
         phase, event = ("recycle", "suspend") if recycle else ("release", "delete")
         with self.observer.phase(phase, backend=self._backend_label, family=repo_family(h.task)):
             if not await h._release_async(recycle=recycle):

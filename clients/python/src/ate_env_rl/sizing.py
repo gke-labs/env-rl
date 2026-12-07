@@ -29,7 +29,7 @@ problem should claim at once rather than wait for a replica to come back.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Hashable, Iterable, Mapping
 
 
 def compute_replicas(
@@ -56,14 +56,17 @@ def compute_replicas(
 
 
 def plan_replicas(
-    counts: Mapping[str, int],
+    counts: Mapping[Hashable, int],
     max_concurrent: int,
     max_pool: int,
     *,
     per_task: bool = False,
-    images: Iterable[str] | None = None,
-) -> dict[str, int]:
+    images: Iterable[Hashable] | None = None,
+) -> dict[Hashable, int]:
     """Warm replicas per image for the images in ``images`` (all by default).
+
+    A key of ``counts`` can be any pool key: the fleet passes (image, egress
+    policy key) pairs.
 
     The concurrency budget is shared by the selected images only, so a
     window of a sliding strategy is sized for the claims it will serve.

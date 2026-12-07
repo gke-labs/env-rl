@@ -89,6 +89,9 @@ class SandboxHandle:
     _released: bool = field(default=False, init=False, repr=False, compare=False)
     _releasing: bool = field(default=False, init=False, repr=False, compare=False)
     _release_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
+    # Set before a set_egress_policy call: the sandbox no longer matches the
+    # pool of its policy, so a recycle deletes it (FL-28).
+    _egress_policy_changed: bool = field(default=False, init=False, repr=False, compare=False)
 
     # Substrings that mark a command as grading when the caller passes no
     # ``phase``. Empty: only ``exec(..., phase="grade")`` counts, since a
@@ -450,13 +453,21 @@ class SandboxHandle:
         enforced. Raises the client's errors (``InvalidArgumentError`` for a
         policy the server refuses), and ``NotImplementedError`` on a runtime
         without egress support (the mock runtime).
+
+        A later recycle deletes the sandbox instead of pooling it, also when
+        this call raised (FL-28): its policy may no longer match its pool's.
+        A change made outside the handle (``Client.set_egress_policy``) is
+        not seen, and a recycle pools that sandbox. So is a set that starts
+        after a recycle of this handle began.
         """
+        self._egress_policy_changed = True
         return self.runtime.set_egress_policy(policy, wait=wait, timeout=timeout)
 
     async def set_egress_policy_async(
         self, policy: EgressPolicy, *, wait: bool = False, timeout: float | timedelta | None = None
     ) -> EgressPolicyUpdate:
         """Asynchronously store the egress policy; as ``set_egress_policy``."""
+        self._egress_policy_changed = True
         return await self.runtime.set_egress_policy_async(policy, wait=wait, timeout=timeout)
 
     def get_egress_policy(self) -> EgressPolicy:
@@ -516,6 +527,7 @@ class SandboxHandle:
         """Release or recycle once; returns whether this call did it."""
         if not self._begin_release():
             return False
+        recycle = recycle and not self._egress_policy_changed
         ok = False
         try:
             try:
@@ -531,6 +543,7 @@ class SandboxHandle:
         """Release or recycle once; returns whether this call did it."""
         if not self._begin_release():
             return False
+        recycle = recycle and not self._egress_policy_changed
         ok = False
         try:
             try:
@@ -568,6 +581,10 @@ class SandboxHandle:
         Note: This suspends the actor and places it back in the pool without
         resetting filesystem or process state. The next claim will receive
         the actor in the state left by the previous workload.
+
+        The pool is the one of the policy the sandbox was created with
+        (FL-27). After ``set_egress_policy`` on this handle, the sandbox is
+        deleted instead (FL-28).
 
         Runs once per handle, as ``release`` does.
         """

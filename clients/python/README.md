@@ -237,9 +237,15 @@ if "egress_policy" in (await client.server_info()).features:
 ```
 
 In a fleet, `Task.egress_policy` gives a task its policy, which the fleet sends
-on the task's create. A task with a policy is always cold-created, since the
-warm pools hold sandboxes created without one, and a recycle deletes its
-sandbox. A task without a policy creates as before.
+on the task's create. Warm pools are kept per image and policy: `plan()` has
+one entry per image and policy among the tasks, and `setup()` warms each with
+its policy. A task claims a warm sandbox only from the pool of its policy, and
+a recycle returns the sandbox to that pool. `warm_images`, `warm_image`,
+`set_pool_replicas`, `unwarm_image`, `pool_size` and `acquired_count` take
+`egress_policy=` to pick the pool. Without it they act on the pool of tasks
+without a policy, so a fleet that sets no policy works as before. A server
+that refuses a policy fails the acquire or the warm call with
+`SandboxStartError`.
 
 `set_egress_policy` returns an `EgressPolicyUpdate` with the stored `policy`.
 It returns once the server stored the policy, and a running environment applies
@@ -269,6 +275,9 @@ if "egress_policy_wait" in features:
 A fleet's `SandboxHandle` has `set_egress_policy`, `get_egress_policy` and
 `check_egress`, with `_async` forms, which call these on the handle's
 environment. They raise `NotImplementedError` on the mock backend.
+After a set on the handle, also one that raised, a recycle deletes the sandbox
+instead of pooling it. A change made with `Client.set_egress_policy` is not seen
+by the handle.
 
 `check_egress` resolves hostnames from inside the environment and returns one
 `EgressHostCheck` per hostname. `result == "nxdomain"` means that the policy

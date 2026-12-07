@@ -30,6 +30,7 @@ from ..types import (
     PreflightCheck,
     RawSandboxInstance,
     TeardownReport,
+    _egress_policy_key,
 )
 from .base import BackendDriver, record_reap_targets, settle_reap_targets
 
@@ -43,7 +44,9 @@ class MockBackendDriver(BackendDriver):
         self.fail_preflight = fail_preflight
         self.fail_acquire = fail_acquire
         self.templates: dict[str, EnvironmentSpec] = {}
-        self.warm_pools: dict[str | tuple[str, str | None], int] = collections.defaultdict(int)
+        # Keyed by template, (template, image), or (template, image, policy
+        # key) for a pool with an egress policy.
+        self.warm_pools: dict[Any, int] = collections.defaultdict(int)
         self.instances: dict[str, RawSandboxInstance] = {}
         self.reaped_runs: set[str] = set()
         # run id -> the instances its reaps targeted and no verify has read as
@@ -71,8 +74,9 @@ class MockBackendDriver(BackendDriver):
         wait: bool = True,
         run_id: str | None = None,
         rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> None:
-        self._set_pool(template_id, rootfs_image, replicas)
+        self._set_pool(template_id, rootfs_image, replicas, egress_policy)
 
     def resize_pool(
         self,
@@ -80,32 +84,61 @@ class MockBackendDriver(BackendDriver):
         replicas: int,
         wait: bool = True,
         rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
     ) -> None:
-        self._set_pool(template_id, rootfs_image, replicas)
+        self._set_pool(template_id, rootfs_image, replicas, egress_policy)
 
-    def _set_pool(self, template_id: str, rootfs_image: str | None, replicas: int) -> None:
+    @staticmethod
+    def _key(template_id: str, rootfs_image: str | None, egress_policy: EgressPolicy | None) -> Any:
+        policy_key = _egress_policy_key(egress_policy)
+        if policy_key is not None:
+            return (template_id, rootfs_image, policy_key)
+        return template_id if rootfs_image is None else (template_id, rootfs_image)
+
+    def _set_pool(
+        self,
+        template_id: str,
+        rootfs_image: str | None,
+        replicas: int,
+        egress_policy: EgressPolicy | None = None,
+    ) -> None:
         """Set the pool's size and move the observer's warm count by the
         delta, up or down, so the gauge and the run report follow a shrink."""
-        key = template_id if rootfs_image is None else (template_id, rootfs_image)
+        key = self._key(template_id, rootfs_image, egress_policy)
         delta = replicas - self.warm_pools.get(key, 0)
         if delta > 0:
             self._observe("warm_add", delta)
         elif delta < 0:
             self._observe("warm_remove", -delta)
+        if isinstance(key, tuple) and len(key) == 3:
+            self.warm_pools[key] = replicas
+            return
         self.warm_pools[template_id] = replicas
         if rootfs_image is not None:
             self.warm_pools[(template_id, rootfs_image)] = replicas
 
-    def unwarm_pool(self, template_id: str, rootfs_image: str | None = None) -> None:
-        key = template_id if rootfs_image is None else (template_id, rootfs_image)
+    def unwarm_pool(
+        self,
+        template_id: str,
+        rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
+    ) -> None:
+        key = self._key(template_id, rootfs_image, egress_policy)
         self._observe("warm_remove", self.warm_pools.get(key, 0))
+        if isinstance(key, tuple) and len(key) == 3:
+            self.warm_pools.pop(key, None)
+            return
         self.warm_pools[template_id] = 0
         if rootfs_image is not None:
             self.warm_pools.pop((template_id, rootfs_image), None)
 
-    def pool_size(self, template_id: str, rootfs_image: str | None = None) -> int | None:
-        key = template_id if rootfs_image is None else (template_id, rootfs_image)
-        return self.warm_pools.get(key, 0)
+    def pool_size(
+        self,
+        template_id: str,
+        rootfs_image: str | None = None,
+        egress_policy: EgressPolicy | None = None,
+    ) -> int | None:
+        return self.warm_pools.get(self._key(template_id, rootfs_image, egress_policy), 0)
 
     def acquire(
         self,
@@ -127,10 +160,13 @@ class MockBackendDriver(BackendDriver):
                 metrics.observe("acquire", time.monotonic() - start, status="error")
             raise SandboxStartError("Mock acquire failed: capacity exhausted")
 
-        warm_count = self.warm_pools.get(
-            (template_id, rootfs_image) if rootfs_image is not None else template_id,
-            self.warm_pools.get(template_id, 0),
-        )
+        if _egress_policy_key(egress_policy) is not None:
+            warm_count = self.warm_pools.get(self._key(template_id, rootfs_image, egress_policy), 0)
+        else:
+            warm_count = self.warm_pools.get(
+                (template_id, rootfs_image) if rootfs_image is not None else template_id,
+                self.warm_pools.get(template_id, 0),
+            )
         claim_source = "warm_pool" if warm_count > 0 else "mock"
         inst_id = f"mock-sb-{uuid.uuid4().hex[:8]}"
         metadata: dict[str, Any] = {
@@ -147,6 +183,7 @@ class MockBackendDriver(BackendDriver):
             run_id=run_id,
             metadata=metadata,
             rootfs_image=rootfs_image,
+            egress_policy=egress_policy,
         )
         self.instances[inst_id] = inst
         self._observe("claim", "ok")
