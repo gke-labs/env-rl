@@ -252,7 +252,7 @@ async def test_the_async_class_runs_a_command_and_a_file_call() -> None:
     assert await sandbox.is_running() is False
 
 
-# E2B-45: the lookups of EG-17 (clients/go/e2e_test.go). The two cluster names
+# E2B-45 and E2B-49: the lookups of EG-17 (clients/go/e2e_test.go). The two cluster names
 # resolve on any cluster without the policy, thus an NXDOMAIN is the policy's.
 ALLOWED_HOST = "kubernetes.default.svc.cluster.local"
 OTHER_HOST = "kube-dns.kube-system.svc.cluster.local"
@@ -284,3 +284,12 @@ def test_e2b45_network_on_create_reaches_dns() -> None:
     with Sandbox.create(network=network) as sandbox:
         assert _lookup(sandbox, ALLOWED_HOST) == "resolved"
         assert _lookup(sandbox, OTHER_HOST) == "nxdomain"
+
+
+def test_e2b49_update_network_reaches_dns() -> None:
+    """E2B-49: after update_network returns, a hostname it removed gets NXDOMAIN."""
+    network = {"deny_out": [ALL_TRAFFIC], "allow_out": [ALLOWED_HOST]}
+    with Sandbox.create(network=network) as sandbox:
+        assert _lookup(sandbox, ALLOWED_HOST) == "resolved"
+        assert sandbox.update_network({"allow_internet_access": False}) is None
+        assert _lookup(sandbox, ALLOWED_HOST) == "nxdomain"

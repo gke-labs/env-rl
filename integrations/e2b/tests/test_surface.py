@@ -45,7 +45,6 @@ REFUSED = {
     "get_host",
     "download_url",
     "upload_url",
-    "update_network",
     "fork",
     "create_snapshot",
     "list_snapshots",
@@ -167,9 +166,11 @@ def test_an_argument_that_a_newer_sdk_adds_is_refused_when_it_has_a_value(
     # The public signature of the SDK's method is what bind() reads.
     monkeypatch.setattr(_surface.inspect, "signature", lambda method: newer)
 
-    assert bind(base, name, (), {})["tier"] == "standard"
-    assert bind(base, name, (), {"region": None, "tier": "standard"})["region"] is None
-    for kwargs in ({"region": "eu"}, {"tier": "fast"}):
+    # The arguments that the method requires: update_network's network.
+    required = {"network": {"allow_internet_access": False}} if name == "update_network" else {}
+    assert bind(base, name, (), required)["tier"] == "standard"
+    assert bind(base, name, (), {**required, "region": None, "tier": "standard"})["region"] is None
+    for kwargs in ({**required, "region": "eu"}, {**required, "tier": "fast"}):
         with pytest.raises(SandboxException, match=rf"{name}\((region|tier)=.*{REFUSED_DOC}"):
             bind(base, name, (), kwargs)
         if name != "is_running":  # it has no class form

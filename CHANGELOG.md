@@ -106,6 +106,17 @@ user needs to know across them.
   IP addresses, CIDR blocks, deny entries other than `ALL_TRAFFIC` and the
   other `network` keys stay refused, and `update_network` stays refused (see
   `integrations/e2b/README.md`, E2B-38 to E2B-45).
+- E2B classes: `update_network` replaces the environment's egress policy, in
+  the instance form and the class form of `Sandbox` and `AsyncSandbox`. Its
+  dict maps as the arguments of `create` do, with `allow_internet_access` as a
+  key. It calls `SetEnvironmentEgressPolicy` with `wait_for_enforcement` and
+  returns once the change is enforced, so it needs a server that lists
+  `egress_policy_wait`. `request_timeout` (60 s by default) is the deadline of
+  the wait; a wait that ends first raises `TimeoutException` with the
+  server's message. An allow-all update (`{}`, empty lists, or
+  `allow_internet_access=True`) needs `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all`
+  on a server without a default. It does not wake a paused sandbox, and open
+  connections stay open (`integrations/e2b/README.md`, E2B-46 to E2B-50).
 - Harbor provider: `network_mode` `no-network` and `allowlist` run on
   ate-env. `start` writes the policy on the create: `no-network` denies all
   egress, and `allowlist` allows TLS on port 443 (passthrough on the SNI) and

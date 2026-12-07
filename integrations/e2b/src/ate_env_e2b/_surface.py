@@ -58,6 +58,8 @@ ALLOWED: dict[str, dict[str, Any]] = {
     "kill": {},
     "get_info": {},
     "is_running": {"request_timeout": ANY},
+    # Mapped or refused by _network.plan_update, shape by shape.
+    "update_network": {"network": ANY},
 }
 # The same for E2B's per-call options (``**opts``, the SDK's ApiParams).
 ALLOWED_OPTS: dict[str, Any] = {

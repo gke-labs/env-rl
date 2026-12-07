@@ -180,6 +180,13 @@ def _simple(name: str, call: Callable[..., Awaitable[Any]]) -> Callable[..., Awa
     return method
 
 
+def update_network(cls: type, sandbox: Any, args: tuple, kwargs: dict[str, Any]) -> Awaitable[None]:
+    values = bind(sdk_base(cls), "update_network", args, kwargs, class_form=sandbox is None)
+    settings, env_id, request_timeout = _target(sandbox, values)
+    egress = _network.plan_update(values["network"])  # a shape that does not map sends nothing
+    return _core.update_network(settings, env_id, request_timeout, egress)
+
+
 def _is_running(cls: type, sandbox: Any, args: tuple, kwargs: dict[str, Any]) -> Awaitable[bool]:
     if sandbox is None:
         raise TypeError("is_running() is a method of a sandbox object")
@@ -193,6 +200,7 @@ METHODS: dict[str, Callable[..., Awaitable[Any]]] = {
     "pause": _simple("pause", _core.pause),
     "beta_pause": _simple("beta_pause", _core.pause),
     "kill": _simple("kill", _core.kill),
+    "update_network": update_network,
 }
 
 

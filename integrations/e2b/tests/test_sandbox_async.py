@@ -25,9 +25,11 @@ from __future__ import annotations
 import asyncio
 import warnings
 
+import grpc
 import pytest
 from ate_env_rl import EgressPolicy, EnvironmentStatus
 from e2b import (
+    ALL_TRAFFIC,
     InvalidArgumentException,
     NotFoundException,
     SandboxException,
@@ -123,6 +125,40 @@ async def test_e2b38_to_e2b44_the_network_of_an_async_create(ate: Ate, monkeypat
     with pytest.raises(SandboxException, match="does not list the feature 'egress_policy'"):
         await AsyncSandbox.create(sandbox_url=ate.url, allow_internet_access=False)
     assert len(ate.state.creates) == 4
+
+
+@pytest.mark.asyncio
+async def test_e2b46_to_e2b50_update_network_of_an_async_sandbox(ate: Ate, monkeypatch):
+    """E2B-46 to E2B-48 and E2B-50 with AsyncSandbox: the mapping of test_network.py."""
+    sandbox = await AsyncSandbox.create(sandbox_url=ate.url)
+    assert await sandbox.update_network({"allow_internet_access": False}) is None
+    network = {"deny_out": [ALL_TRAFFIC], "allow_out": ["A.example"]}
+    assert await AsyncSandbox.update_network(sandbox.sandbox_id, network) is None
+    (_, _, deny_all, wait, _), (env_id, _, hosts, _, _) = ate.state.policy_sets
+    assert (deny_all, wait, env_id) == (EgressPolicy(), True, sandbox.sandbox_id)
+    assert [r.http.hostnames if r.http else r.tls_passthrough.hostnames for r in hosts.rules] == [
+        ("a.example",),
+        ("a.example",),
+    ]
+    with pytest.raises(SandboxException, match="allow_out without deny_out"):
+        await sandbox.update_network({"allow_out": ["a.example"]})
+    with pytest.raises(SandboxException, match="SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all"):
+        await sandbox.update_network({})
+    # The class form reads the setting at the call, the instance form at its create.
+    monkeypatch.setenv("SUBSTRATE_ENV_E2B_INTERNET_ACCESS", "allow-all")
+    await AsyncSandbox.update_network(sandbox.sandbox_id, {"allow_internet_access": True})
+    assert ate.state.policy_sets[-1][2].rules[0].http.hostnames == ("*",)
+    ate.state.policy_set_error = (grpc.StatusCode.DEADLINE_EXCEEDED, "the egress policy is written, but")
+    with pytest.raises(TimeoutException, match="is written"):
+        await sandbox.update_network({"allow_internet_access": False})
+    ate.state.policy_set_error = None
+    with pytest.raises(SandboxNotFoundException):
+        await AsyncSandbox.update_network("e2b-gone", {"allow_internet_access": False})
+    ate.state.features = ["egress_policy"]
+    _core._features.clear()
+    with pytest.raises(SandboxException, match="'egress_policy_wait'"):
+        await sandbox.update_network({"allow_internet_access": False})
+    assert len(ate.state.policy_sets) == 5
 
 
 @pytest.mark.asyncio

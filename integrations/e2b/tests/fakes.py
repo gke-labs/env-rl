@@ -61,11 +61,19 @@ class FakeAteEnv:
     egress_policies: list = field(default_factory=list)
     # What GetServerInfo lists (None: UNIMPLEMENTED, as a server from before
     # it), and how often it was called.
-    features: list[str] | None = field(default_factory=lambda: ["rootfs_image", "egress_policy"])
+    features: list[str] | None = field(
+        default_factory=lambda: ["rootfs_image", "egress_policy", "egress_policy_wait"]
+    )
     server_info_calls: int = 0
     # GetServerInfo calls answered UNAVAILABLE before it answers.
     server_info_failures: int = 0
     suspends: list[tuple[str, int]] = field(default_factory=list)
+    # SetEnvironmentEgressPolicy requests: (id, atespace, policy,
+    # wait_for_enforcement, the seconds left of the caller's deadline).
+    policy_sets: list[tuple] = field(default_factory=list)
+    # When set, SetEnvironmentEgressPolicy writes nothing and fails with it:
+    # (code, message).
+    policy_set_error: tuple[grpc.StatusCode, str] | None = None
     # The process starts that envd got.
     starts: list[dict] = field(default_factory=list)
     # The commands that the guest ran.
@@ -167,6 +175,27 @@ class _Environments(env_pb2_grpc.EnvironmentServiceServicer):
             await context.abort(grpc.StatusCode.NOT_FOUND, f"environment {request.id} not found")
         return env_pb2.DeleteEnvironmentResponse()
 
+
+    async def SetEnvironmentEgressPolicy(self, request, context):
+        s = self.state
+        await asyncio.sleep(s.delays.get("SetEnvironmentEgressPolicy", 0))
+        s.policy_sets.append(
+            (
+                request.id,
+                request.atespace,
+                _egress_policy_from_pb(request.egress_policy),
+                request.wait_for_enforcement,
+                context.time_remaining(),
+            )
+        )
+        if s.policy_set_error is not None:
+            await context.abort(*s.policy_set_error)
+        if request.id not in s.envs:
+            await context.abort(grpc.StatusCode.NOT_FOUND, f"environment {request.id} not found")
+        return env_pb2.SetEnvironmentEgressPolicyResponse(
+            egress_policy=request.egress_policy,
+            enforcement=env_pb2.EgressEnforcement() if request.wait_for_enforcement else None,
+        )
 
     async def GetServerInfo(self, request, context):
         self.state.server_info_calls += 1

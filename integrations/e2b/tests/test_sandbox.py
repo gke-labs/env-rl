@@ -534,7 +534,6 @@ def test_refused_methods_raise_on_an_instance(ate: Ate):
         lambda: sandbox.get_host(8080),
         lambda: sandbox.download_url("/tmp/a"),
         lambda: sandbox.upload_url("/tmp/a"),
-        lambda: sandbox.update_network({"allow_out": []}),
         sandbox.fork,
         sandbox.create_snapshot,
         sandbox.list_snapshots,

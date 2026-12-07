@@ -71,7 +71,7 @@ Non-goals:
 | List, metadata                     | `ListEnvironments` lists one atespace ([469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e)). Missing: no labels on an environment (follow-up 2, section 6.1)                                                  |
 | Timeout (kill after N seconds)     | `time_to_live` on create, `Environment.expire_time` and `SetEnvironmentTimeToLive` behind `--environment-store=configmaps` (#36, [6183240](https://github.com/gke-labs/env-rl/commit/6183240c51344569c1e34043a098ee3ed845b5e5); #6 covers auto-suspend) |
 | `get_host(port)` hostname          | The port proxy's hostname form, off unless `--port-proxy-host-suffix` is set (#30, [cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a)); the class does not use it yet                                        |
-| Egress rules                       | `CreateEnvironment.egress_policy` and `SetEnvironmentEgressPolicy` (#68, #71): allow-only rules by hostname, no IPs. The class does not use them yet (section 6.2)                                                                                      |
+| Egress rules                       | `CreateEnvironment.egress_policy` and `SetEnvironmentEgressPolicy` (#68, #71): allow-only rules by hostname, no IPs. The class maps its network arguments on them (section 6.2)                                                                         |
 
 ## 3. Options
 
@@ -182,7 +182,7 @@ proxy's answer, and `integrations/e2b/README.md` documents which exception that 
 | `timeout`, `set_timeout`                                    | Refused or warned (D-2) until an environment has a time to live                                                                                        |
 | `metadata`, `Sandbox.list`                                  | Refused until environments have labels (the list RPC is [469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e)) |
 | `get_host`, `download_url`, `upload_url`                    | Refused until the class uses the port proxy's hostname form                                                                                            |
-| `allow_internet_access=False`, `network`, `update_network`  | Refused today. Planned on the environment's egress policy, with the shapes Substrate cannot express still refused (section 6.2)                        |
+| `allow_internet_access=False`, `network`, `update_network`  | The environment's egress policy, with the shapes Substrate cannot express still refused (section 6.2)                                                  |
 | Forks, snapshots, metrics, volumes, MCP, `iam`, `lifecycle` | Refused: no equivalent                                                                                                                                 |
 
 Refusals are one table bound to the SDK's public signatures, and the default is to refuse: an
@@ -307,10 +307,10 @@ carry follow-ups 1 and 2 (pull request 4 of environment-metadata.md) or land fol
 
 ### 6.2 Network arguments on egress policies
 
-The classes refuse `allow_internet_access=False`, `network` and `update_network` (E2B-22), and
-accept `allow_internet_access=True`. The classes can now map them on the egress API. Group N of the
-criteria has the rows (E2B-38 to E2B-50). Tracking: #44; the Harbor mapping (#47) shares the
-decisions.
+The classes refused `allow_internet_access=False`, `network` and `update_network` (E2B-22), and
+accepted `allow_internet_access=True`. Network 1 (#113) maps the arguments of `create` and network 2
+maps `update_network` on the egress API. Group N of the criteria has the rows (E2B-38 to E2B-50).
+Tracking: #44; the Harbor mapping (#47) shares the decisions.
 
 **Finding on `main`.** The classes send no `egress_policy`. Substrate denies all egress to an actor
 without a policy (the comment of `CreateEnvironmentRequest.egress_policy` in
@@ -400,9 +400,9 @@ a port. `GetServerInfo` lists `egress_policy`. Planned: a server default (#49, f
 
 `update_network` maps to `SetEnvironmentEgressPolicy` with `wait_for_enforcement`, which is planned
 in [enforcement.md](../egress-policy/enforcement.md) (`EG-35` to `EG-46` and `EG-49`, with the
-Python SDK's wait) and not implemented. A change without the wait applies within the egress
-gateway's cache TTL, and a program that tightens the network before its next step would run that
-step with the old rules. Phase 1 therefore keeps refusing `update_network`.
+Python SDK's wait). A change without the wait applies within the egress gateway's cache TTL, and a
+program that tightens the network before its next step would run that step with the old rules. Phase
+1 therefore kept refusing `update_network`.
 
 - The update maps as phase 1 does, as the whole new policy. `allow_internet_access` is a key of the
   update's dict there, with the meaning of the `create` argument.

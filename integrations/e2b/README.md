@@ -81,6 +81,7 @@ one address: a path, a query or a user in it is an error, and only `https` has a
 | `is_running`                            | Reads the environment's status first: it never wakes a suspended environment. `False` for one that is gone.                                                                                        |
 | `get_info`                              | The state and the template. `started_at` and `end_at` are the Unix epoch, and `cpu_count` and `memory_mb` are 0: ate-env has none of them.                                                         |
 | `allow_internet_access`, `network`      | The environment's egress policy at create; see [Network](#network).                                                                                                                                |
+| `update_network`                        | Replaces the egress policy and returns once the change is enforced; see [Network](#network).                                                                                                       |
 | `commands`, `files`, `pty`, `git`       | The SDK's own code, on envd. Commands run as `root` in `/root`, which is envd's default; `user=` and `cwd=` on a call change them.                                                                 |
 
 ### Limits
@@ -160,7 +161,26 @@ creates nothing.
   `egress_policy`, else it fails and creates nothing. The classes read the features of the server
   once per process and endpoint, when a create sends a policy or its policy depends on the server:
   restart the program after the server's default policy changes.
-- `update_network` stays refused: the policy is the one of `create` for the life of the sandbox.
+- **`update_network`** replaces the policy, in the instance form and the class form. Its dict maps
+  as the arguments of `create` do, with `allow_internet_access` as a key, and the same shapes are
+  refused. It calls `SetEnvironmentEgressPolicy` with `wait_for_enforcement` and returns `None` once
+  each removed hostname gets NXDOMAIN inside the sandbox and the egress gateway's cache has expired
+  (about 15 s with the default TTL). It needs a server that lists the feature `egress_policy_wait`.
+- **Open connections stay open** after `update_network`: the new policy applies to new connections
+  and lookups. Code that must never reach a host should run in a sandbox created with the tight
+  policy from the start.
+- **An allow-all update.** `{}`, empty `allow_out` and `deny_out` selectors (lists, or the
+  callable form that returns none), and `{"allow_internet_access": True}` alone or with them, send
+  the allow-all policy only with `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all` on a server without a
+  default. Else they raise: no call restores a server default, and the classes do not replace one
+  with every host. A sandbox object from `create` or `Sandbox.connect(sandbox_id)` keeps the setting
+  it read then, and the class form `Sandbox.update_network(sandbox_id, ...)` reads it at the call.
+- **Its deadline.** `request_timeout` (60 s by default) is the gRPC deadline of the call, and the
+  server ends its wait 1 s before it, at most after 60 s. Then `update_network` raises
+  `TimeoutException` with the server's message, which names the hostnames that still resolve and
+  says that the policy is written. An unknown sandbox raises `SandboxNotFoundException`, and another
+  error `SandboxException` with the server's message. A paused sandbox is not woken: it wakes later
+  with the new policy.
 
 ### What is refused
 
@@ -169,17 +189,18 @@ The classes override public names of the SDK only, and refuse by default. Each r
 
 - Methods: each public method of the SDK class that is not in the table above, also one that a
   newer SDK adds. At e2b 2.63: `set_timeout`, `list`, `get_host`, `download_url`, `upload_url`,
-  `update_network`, `fork`, `create_snapshot`, `list_snapshots`, `delete_snapshot`, `get_metrics`,
-  `get_mcp_url`, `get_mcp_token`. At e2b 2.67 also `set_paused_retention`.
+  `fork`, `create_snapshot`, `list_snapshots`, `delete_snapshot`, `get_metrics`, `get_mcp_url`,
+  `get_mcp_token`. At e2b 2.67 also `set_paused_retention`.
 - Arguments: each argument with a value that is not `None` and not the SDK's default, except the
-  ones below. An empty container is a value: `network={}` and `metadata={}` raise. At e2b 2.63 that
+  ones below. An empty container is a value: `network={}` and `metadata={}` raise
+  (`update_network({})` is the allow-all update of [Network](#network)). At e2b 2.63 that
   refuses `metadata`, `secure`, `mcp`, `iam`, `lifecycle`, `volume_mounts` and `idempotency_key`
-  of `create`, and the shapes of `allow_internet_access` and `network` that [Network](#network)
-  does not map; `on_resume="reboot"` of `connect`;
+  of `create`, and the shapes of `allow_internet_access`, `network` and `update_network` that
+  [Network](#network) does not map; `on_resume="reboot"` of `connect`;
   `mode="filesystem"`, `keep_memory=False` and `strict=True` of `pause`; and the options `domain`,
   `api_url`, `headers`, `api_headers`, `proxy`, `retries` and `debug=True`.
 - Accepted: `template`, `timeout`, `envs`, `logger`, and the mapped shapes of
-  `allow_internet_access` and `network` of `create`;
+  `allow_internet_access` and `network` of `create`; the mapped shapes of `update_network`;
   `timeout` and `logger` of `connect`; `keep_memory=True` and `mode="full"` of `pause`; and the
   options `request_timeout`, `sandbox_url`, `http_version`, `debug=False`, `api_key` and
   `validate_api_key`.
@@ -195,7 +216,7 @@ a required check.
 
 - `make ci-e2b` runs the unit tests against a fake `ate-env-api` with a fake envd for `/health`,
   `/init` and one process start: the lifecycle, the cleanup, the deadlines, the refusals, the
-  egress policy of `create` and the structure of the classes. No command, file or PTY call runs there.
+  egress policy of `create` and `update_network`, and the structure of the classes. No command, file or PTY call runs there.
 - The Kind E2E job runs [`tests/test_sandbox_e2e.py`](./tests/test_sandbox_e2e.py) on a cluster,
   under gVisor, through the port proxy on plaintext HTTP/1.1, with the public SDK calls only:
   - `create` with `envs`, and the `with` block;
@@ -209,7 +230,7 @@ a required check.
   - the file calls in a musl image; the refusal of an image whose `USER` is not root;
   - one command and one file call with `AsyncSandbox`;
   - DNS lookups under the policy of `allow_internet_access=False` and of `network` with one allowed
-    hostname.
+    hostname, and after `update_network` removes that hostname.
 - Not tested: an `https://` endpoint, HTTP/2, a data-plane call on a suspended environment, and
   the same program against E2B's cloud.
 

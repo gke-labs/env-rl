@@ -99,10 +99,12 @@ _clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, Clien
 # The features of each server, by endpoint: read once per process, when the
 # policy of a create depends on them. A failed read is not kept.
 _features: dict[tuple[str, bool], frozenset[str]] = {}
-# The server_info() feature that a create with egress_policy needs (#71), and
-# the one of a server with a default policy for a create without one (#102).
+# The server_info() feature that a create with egress_policy needs (#71), the
+# one of a server with a default policy for a create without one (#102), and
+# the one of SetEnvironmentEgressPolicy's wait that update_network needs.
 EGRESS_POLICY_FEATURE = "egress_policy"
 DEFAULT_EGRESS_POLICY_FEATURE = "default_egress_policy"
+EGRESS_POLICY_WAIT_FEATURE = "egress_policy_wait"
 # Whether this process made a client or a background loop, and whether it is
 # a child of os.fork() of a process that had.
 _used = False
@@ -539,6 +541,75 @@ async def pause(settings: Settings, env_id: str, request_timeout: float | None) 
             env_id, atespace=settings.atespace, mode=SuspendMode.DURABLE
         )
         return True
+
+
+async def _update_policy(settings: Settings, egress: EgressPolicy | Ask) -> EgressPolicy:
+    """The policy that update_network sends; raises when the server or the setting cannot take it.
+
+    An explicit allow-all shape sends the allow-all policy only with
+    SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all on a server without a default:
+    no RPC restores a server default, and the class does not replace one.
+    """
+    if egress is Ask.UPDATE_ALLOW_ALL and not settings.allow_all:
+        raise SandboxException(
+            f"update_network with an allow-all network needs "
+            f"{ENV_INTERNET_ACCESS}={INTERNET_ACCESS_ALLOW_ALL}, on a server without the feature "
+            f"{DEFAULT_EGRESS_POLICY_FEATURE!r}: no call restores the server default; see {DOC}"
+        )
+    features = await _server_features(settings)
+    if EGRESS_POLICY_WAIT_FEATURE not in features:
+        raise SandboxException(
+            f"update_network needs an ate-env-api that lists the feature "
+            f"{EGRESS_POLICY_WAIT_FEATURE!r}, and {settings.target} lists "
+            f"{sorted(features) or 'none'}: upgrade ate-env-api; see {DOC}"
+        )
+    if egress is Ask.UPDATE_ALLOW_ALL:
+        if DEFAULT_EGRESS_POLICY_FEATURE in features:
+            raise SandboxException(
+                f"update_network with an allow-all network on {settings.target}, which lists the "
+                f"feature {DEFAULT_EGRESS_POLICY_FEATURE!r}: no call restores the server default, "
+                f"and {ENV_INTERNET_ACCESS}={INTERNET_ACCESS_ALLOW_ALL} does not replace it; "
+                f"see {DOC}"
+            )
+        return ALLOW_ALL
+    return egress
+
+
+async def update_network(
+    settings: Settings, env_id: str, request_timeout: float | None, egress: EgressPolicy | Ask
+) -> None:
+    """Replaces the egress policy of the environment and waits for its enforcement.
+
+    ``egress`` is the policy of ``_network.plan_update``. The deadline of the
+    call is the gRPC deadline of SetEnvironmentEgressPolicy, thus the server
+    ends its wait 1 s before it, with a message that says the policy is
+    written. It does not wake a suspended environment.
+    """
+    seconds = limit(request_timeout, SHORT_TIMEOUT_S)
+    loop = asyncio.get_running_loop()
+    end = loop.time() + seconds
+    what = f"the update_network of {env_id}"
+    async with _deadline(seconds, what):
+        policy = await _update_policy(settings, egress)
+    with _mapped():
+        try:
+            await _client(settings).set_egress_policy(
+                env_id,
+                policy,
+                atespace=settings.atespace,
+                wait=True,
+                timeout=max(end - loop.time(), 0.0),
+            )
+        except RpcError as e:
+            if e.code is not grpc.StatusCode.DEADLINE_EXCEEDED:
+                raise
+            # The server's message says that the policy is written. A deadline
+            # of this side carries no such message.
+            raise TimeoutException(
+                f"{what} did not end within {seconds:g}s: {e}"
+                + ("" if "is written" in str(e) else "; the policy may or may not be written")
+                + f" (request_timeout; see {DOC})"
+            ) from e
 
 
 async def kill(settings: Settings, env_id: str, request_timeout: float | None) -> bool:
