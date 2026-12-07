@@ -223,30 +223,39 @@ def test_custom_resources_and_skip_report(tmp_path: pathlib.Path) -> None:
 @pytest.mark.parametrize(
     ("extra_env", "expected_in_stderr"),
     [
-        ({"LOADER_CPU_REQUEST": "0"}, "LOADER_CPU_REQUEST"),
-        ({"LOADER_CPU_REQUEST": "2; rm -rf /"}, "LOADER_CPU_REQUEST"),
-        ({"LOADER_CPU_REQUEST": "2Gi"}, "LOADER_CPU_REQUEST"),
-        ({"LOADER_MEM_REQUEST": "4GB"}, "LOADER_MEM_REQUEST"),
-        ({"LOADER_MEM_REQUEST": "4000m"}, "LOADER_MEM_REQUEST"),
-        ({"LOADER_MEM_LIMIT": "-1Gi"}, "LOADER_MEM_LIMIT"),
-        ({"LOADER_MEM_LIMIT": "4000m"}, "LOADER_MEM_LIMIT"),
-        ({"LOADER_MEM_REQUEST": "16Gi"}, "LOADER_MEM_REQUEST"),
+        ({"LOADER_CPU_REQUEST": "0"}, ["LOADER_CPU_REQUEST"]),
+        ({"LOADER_CPU_REQUEST": "2; rm -rf /"}, ["LOADER_CPU_REQUEST"]),
+        ({"LOADER_CPU_REQUEST": "2Gi"}, ["LOADER_CPU_REQUEST"]),
+        ({"LOADER_MEM_REQUEST": "4GB"}, ["LOADER_MEM_REQUEST"]),
+        (
+            {"LOADER_MEM_REQUEST": "4000m"},
+            ["LOADER_MEM_REQUEST", "without 'm' suffix"],
+        ),
+        ({"LOADER_MEM_LIMIT": "-1Gi"}, ["LOADER_MEM_LIMIT"]),
+        (
+            {"LOADER_MEM_LIMIT": "4000m"},
+            ["LOADER_MEM_LIMIT", "without 'm' suffix"],
+        ),
+        (
+            {"LOADER_MEM_REQUEST": "16Gi"},
+            ["LOADER_MEM_REQUEST", "must be less than or equal to"],
+        ),
         (
             {"LOADER_MEM_REQUEST": "8Gi", "LOADER_MEM_LIMIT": "4Gi"},
-            "LOADER_MEM_REQUEST",
+            ["LOADER_MEM_REQUEST", "must be less than or equal to"],
         ),
         (
             {"LOADER_MEM_REQUEST": "4Gi", "LOADER_MEM_LIMIT": "4G"},
-            "LOADER_MEM_REQUEST",
+            ["LOADER_MEM_REQUEST", "must be less than or equal to"],
         ),
-        ({"SKIP_REPORT": "yes"}, "SKIP_REPORT"),
-        ({"KODATA_LOCK_TIMEOUT": "0"}, "KODATA_LOCK_TIMEOUT"),
+        ({"SKIP_REPORT": "yes"}, ["SKIP_REPORT"]),
+        ({"KODATA_LOCK_TIMEOUT": "0"}, ["KODATA_LOCK_TIMEOUT"]),
     ],
 )
 def test_rejects_invalid_env_vars(
     tmp_path: pathlib.Path,
     extra_env: dict[str, str],
-    expected_in_stderr: str,
+    expected_in_stderr: list[str],
 ) -> None:
     sb = _setup_sandbox(tmp_path)
     ds = tmp_path / "ds.jsonl"
@@ -254,7 +263,9 @@ def test_rejects_invalid_env_vars(
 
     res = _run_script(sb, "run-bad", ds, extra_env=extra_env)
     assert res.returncode == 2
-    assert expected_in_stderr in res.stderr
+    for expected in expected_in_stderr:
+        assert expected in res.stderr
+    assert "Traceback" not in res.stderr
     assert not (sb["state"] / "ko_seen.log").exists()
 
 
@@ -383,5 +394,37 @@ def test_kodata_lock_timeout_prints_recovery_hint(tmp_path: pathlib.Path) -> Non
     assert res.returncode == 1
     assert "timed out after 1s" in res.stderr
     assert str(lock_dir) in res.stderr
+    assert f"{lock_dir}.reclaim" in res.stderr
     assert "rm -rf" in res.stderr
     assert lock_dir.is_dir(), "live owner lock must not be removed on timeout"
+
+
+def test_recovers_stale_reclaim_dir(tmp_path: pathlib.Path) -> None:
+    sb = _setup_sandbox(tmp_path)
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"reclaim"}\n', encoding="utf-8")
+
+    tmp_dir = sb["state"] / "tmp"
+    tmp_dir.mkdir(exist_ok=True)
+    root_hash = hashlib.sha256(str(sb["root"]).encode()).hexdigest()[:16]
+    lock_dir = tmp_dir / f"swebench-loader-kodata-{root_hash}.lock"
+    reclaim_dir = tmp_dir / f"swebench-loader-kodata-{root_hash}.lock.reclaim"
+    lock_dir.mkdir()
+    # Use a PID that is guaranteed dead by spawning and waiting for a short process.
+    dead = subprocess.Popen(["true"])
+    dead.wait(timeout=5)
+    (lock_dir / "pid").write_text(f"{dead.pid}\n", encoding="utf-8")
+    reclaim_dir.mkdir()
+    old_ts = time.time() - 30
+    os.utime(reclaim_dir, (old_ts, old_ts))
+
+    res = _run_script(
+        sb,
+        "run-reclaim",
+        ds,
+        extra_env={"SKIP_REPORT": "1", "KODATA_LOCK_TIMEOUT": "5"},
+    )
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+    assert "removing stale kodata lock" in res.stderr
+    assert not lock_dir.exists()
+    assert not reclaim_dir.exists()

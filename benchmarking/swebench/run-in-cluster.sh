@@ -314,9 +314,16 @@ reclaim_stale_kodata_lock() {
     return 1
   fi
   # Serialize stale-lock removal so two waiters cannot delete a newly acquired
-  # lock created right after the first waiter removes the stale one.
+  # lock created right after the first waiter removes the stale one. If a prior
+  # waiter was SIGKILLed while holding .reclaim, remove .reclaim once it is
+  # older than 10s so stale-lock recovery cannot wedge permanently.
   local reclaim_dir="${KODATA_LOCK_DIR}.reclaim"
-  mkdir "${reclaim_dir}" 2>/dev/null || return 1
+  if ! mkdir "${reclaim_dir}" 2>/dev/null; then
+    if python3 -c 'import os, sys, time; st = os.stat(sys.argv[1]); sys.exit(0 if (time.time() - st.st_mtime) > 10 else 1)' "${reclaim_dir}" 2>/dev/null; then
+      rmdir "${reclaim_dir}" 2>/dev/null || rm -rf "${reclaim_dir}" 2>/dev/null || true
+    fi
+    mkdir "${reclaim_dir}" 2>/dev/null || return 1
+  fi
   local current_pid=""
   if [[ -f "${KODATA_LOCK_DIR}/pid" ]]; then
     current_pid="$(cat "${KODATA_LOCK_DIR}/pid" 2>/dev/null || true)"
@@ -341,7 +348,7 @@ acquire_kodata_lock() {
       if [[ -f "${KODATA_LOCK_DIR}/pid" ]]; then
         owner_pid="$(cat "${KODATA_LOCK_DIR}/pid" 2>/dev/null || true)"
       fi
-      echo "timed out after ${KODATA_LOCK_TIMEOUT}s waiting for ${KODATA_LOCK_DIR}${owner_pid:+ (owner PID ${owner_pid})}; if no other run-in-cluster.sh is active for ${ROOT}, remove it with: rm -rf \"${KODATA_LOCK_DIR}\" (or increase KODATA_LOCK_TIMEOUT)" >&2
+      echo "timed out after ${KODATA_LOCK_TIMEOUT}s waiting for ${KODATA_LOCK_DIR}${owner_pid:+ (owner PID ${owner_pid})}; if no other run-in-cluster.sh is active for ${ROOT}, remove it with: rm -rf \"${KODATA_LOCK_DIR}\" \"${KODATA_LOCK_DIR}.reclaim\" (or increase KODATA_LOCK_TIMEOUT)" >&2
       exit 1
     fi
     sleep 0.2
