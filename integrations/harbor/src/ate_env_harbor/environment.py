@@ -108,10 +108,26 @@ _EGRESS_POLICY_FEATURE = "egress_policy"
 # The server_info() feature of a server that has a default policy for creates
 # without one (--default-egress-policy-file, #102).
 _DEFAULT_EGRESS_POLICY_FEATURE = "default_egress_policy"
+# The server_info() feature of a server whose SetEnvironmentEgressPolicy takes
+# wait_for_enforcement and that serves CheckEnvironmentEgress (#114).
+_EGRESS_POLICY_WAIT_FEATURE = "egress_policy_wait"
 # The values of the public_policy kwarg.
 _ALLOW_ALL = "allow-all"
-# Substrate's limit on the hostnames of one egress rule.
+# Substrate's limit on the hostnames of one egress rule, and ate-env-api's
+# limit on the hostnames of one CheckEnvironmentEgress call (EG-34).
 _MAX_RULE_HOSTNAMES = 256
+_MAX_CHECK_HOSTNAMES = 256
+# The check_egress answers that show an added hostname resolves (HB-44).
+_RESOLVED = frozenset({"addresses", "no_records"})
+# The pause between two rounds of check_egress.
+_CHECK_INTERVAL = 0.5
+# HB-43: the server default applies to a create without a policy only.
+_PUBLIC_PHASE_ERROR = (
+    "a phase with network_mode='public' on an environment whose baseline is not public needs "
+    f'public_policy="{_ALLOW_ALL}" (--ek public_policy={_ALLOW_ALL}): the server default '
+    "policy applies only to a create without a policy, and ate-env-api has no call that "
+    "returns it."
+)
 # One DNS-1123 label: lowercase alphanumerics and inner hyphens. The server's
 # check (k8s content.IsDNS1123Subdomain) sets no per-label length limit.
 _DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?")
@@ -179,6 +195,11 @@ class AteEnvEnvironment(BaseEnvironment):
       80 to every host for a ``public`` task. Unset, a ``public`` task gets the
       server's default policy, and ``start`` fails on a server without one.
       Another value is a ``ValueError``.
+    - ``dynamic_network_policy``: ``true`` lets the network policy change
+      between the agent and verifier phases on one environment. ``start``
+      then needs a server that lists ``egress_policy_wait``. Default false.
+    - ``network_policy_timeout_sec``: the bound on one change, the write and
+      the check of the added hostnames together; default 30.
     """
 
     def __init__(
@@ -208,6 +229,8 @@ class AteEnvEnvironment(BaseEnvironment):
         tool_paths_profile: str | None = DEFAULT_TOOL_PATHS_PROFILE,
         worker_selector: str | Mapping[str, str] | None = None,
         public_policy: str | None = None,
+        dynamic_network_policy: bool = False,
+        network_policy_timeout_sec: float = 30,
         **kwargs: Any,
     ) -> None:
         self._api_url = api_url or os.environ.get(API_ENV) or DEFAULT_API_URL
@@ -229,6 +252,17 @@ class AteEnvEnvironment(BaseEnvironment):
         self._worker_selector = parse_worker_selector(worker_selector)
         _check_public_policy(public_policy)
         self._public_policy = public_policy
+        # Harbor reads capabilities in the base constructor (HB-41).
+        if not isinstance(dynamic_network_policy, bool):
+            raise ValueError(
+                f"dynamic_network_policy must be true or false, got {dynamic_network_policy!r}"
+            )
+        self._dynamic_network_policy = dynamic_network_policy
+        self._network_policy_timeout = float(network_policy_timeout_sec)
+        if not self._network_policy_timeout > 0:
+            raise ValueError(
+                f"network_policy_timeout_sec must be positive, got {network_policy_timeout_sec!r}"
+            )
         self._resolver = ImageResolver(
             registry=registry or os.environ.get(REGISTRY_ENV),
             build=self._build,
@@ -257,6 +291,9 @@ class AteEnvEnvironment(BaseEnvironment):
         self._template_used: str | None = None
         self._image_ref: str | None = None
         self._archives = itertools.count(1)
+        # The rules of the server default a public create got (read back only
+        # with dynamic_network_policy).
+        self._public_rules: EgressPolicy | None = None
 
     # --- identity and capabilities ---
 
@@ -296,12 +333,14 @@ class AteEnvEnvironment(BaseEnvironment):
         # No host mounts, no compose, no GPUs. The network policy is written
         # on the create (HB-31): no-network and allowlists of hostnames, exact
         # or *.<name>. Egress policies match hostnames only, thus IP and CIDR
-        # entries stay false, and the policy cannot change after start (HB-40).
+        # entries stay false. The policy changes after start only with the
+        # dynamic_network_policy kwarg (HB-40, HB-41).
         return EnvironmentCapabilities(
             disable_internet=True,
             network_allowlist=True,
             network_allowlist_hostnames=True,
             network_allowlist_wildcard_hostnames=True,
+            dynamic_network_policy=self._dynamic_network_policy,
         )
 
     @classmethod
@@ -377,16 +416,26 @@ class AteEnvEnvironment(BaseEnvironment):
     async def start(self, force_build: bool) -> None:
         cfg = self.task_env_config
         # The policy is checked before the image is built and the server
-        # before the create (HB-34, HB-35, HB-38).
+        # before the create (HB-34, HB-35, HB-38, HB-41, HB-43).
         egress_policy = _egress_policy_for(self.network_policy, self._public_policy)
+        if self._dynamic_network_policy:
+            self._check_public_phases()
+        need = f"network_mode={self.network_policy.network_mode.value!r}"
         if egress_policy is not None:
-            await self._require_feature(_EGRESS_POLICY_FEATURE, "Upgrade ate-env-api.")
+            await self._require_feature(_EGRESS_POLICY_FEATURE, need, "Upgrade ate-env-api.")
         else:
             await self._require_feature(
                 _DEFAULT_EGRESS_POLICY_FEATURE,
+                need,
                 "Start ate-env-api with --default-egress-policy-file, or pass "
                 f'public_policy="{_ALLOW_ALL}" (--ek public_policy={_ALLOW_ALL}) to allow TLS on '
                 "port 443 and HTTP on port 80 to every host.",
+            )
+        if self._dynamic_network_policy:
+            await self._require_feature(
+                _EGRESS_POLICY_WAIT_FEATURE,
+                "dynamic_network_policy=true",
+                "Upgrade ate-env-api, or leave out dynamic_network_policy.",
             )
         image = await self._resolver.resolve(
             docker_image=cfg.docker_image,
@@ -407,6 +456,10 @@ class AteEnvEnvironment(BaseEnvironment):
         try:
             env = await self._create(client, image, egress_policy)
             await self._wait_ready(env, deadline)
+            if self._dynamic_network_policy and egress_policy is None:
+                # HB-43: the server default applied. SetEnvironmentEgressPolicy
+                # needs explicit rules, thus a switch back to public writes these.
+                self._public_rules = await env.egress_policy()
             await self._probe_user(env)
             await self._probe_shell(env)
             await self._check_tool_paths(env)
@@ -421,19 +474,29 @@ class AteEnvEnvironment(BaseEnvironment):
             raise
         self._write_record()
 
-    async def _require_feature(self, feature: str, fix: str) -> None:
+    async def _require_feature(self, feature: str, need: str, fix: str) -> None:
         """Fails start unless the server lists ``feature``.
 
-        ``egress_policy`` for a create with a policy (HB-35), and
-        ``default_egress_policy`` for a ``public`` create without one (HB-38).
+        ``egress_policy`` for a create with a policy (HB-35),
+        ``default_egress_policy`` for a ``public`` create without one (HB-38),
+        and ``egress_policy_wait`` for ``dynamic_network_policy`` (HB-41).
+        ``need`` names what needs the feature.
         """
         features = await server_features(self._api_url, self._api_token)
         if feature not in features:
             raise RuntimeError(
-                f"network_mode={self.network_policy.network_mode.value!r} needs an ate-env-api "
-                f"that lists the feature {feature!r}; {self._api_url} lists "
-                f"{sorted(features) or 'none'}. {fix}"
+                f"{need} needs an ate-env-api that lists the feature {feature!r}; "
+                f"{self._api_url} lists {sorted(features) or 'none'}. {fix}"
             )
+
+    def _check_public_phases(self) -> None:
+        """HB-43: a ``public`` phase over a non-``public`` baseline needs ``allow-all``."""
+        if (
+            self._public_policy != _ALLOW_ALL
+            and self.network_policy.network_mode != NetworkMode.PUBLIC
+            and any(p.network_mode == NetworkMode.PUBLIC for p in self._phase_network_policies)
+        ):
+            raise ValueError(_PUBLIC_PHASE_ERROR)
 
     async def _create(self, client: Client, image: str, egress_policy: EgressPolicy | None) -> Env:
         template = self._class_template() or self._template
@@ -663,6 +726,86 @@ class AteEnvEnvironment(BaseEnvironment):
             "'<command>'"
         )
 
+    # --- network changes after start ---
+
+    async def _apply_network_policy(self, network_policy: NetworkPolicy) -> None:
+        """Write the phase's egress policy and wait until it holds (HB-42 to HB-45).
+
+        Harbor's ``set_network_policy`` calls this with
+        ``dynamic_network_policy=true``, and records the policy only once it
+        returns. The write waits on the server until each removed hostname
+        is blocked inside the environment, then ``check_egress`` waits until
+        each added exact hostname resolves. Both share one deadline,
+        ``network_policy_timeout_sec``. At the deadline the new policy stays
+        written and the call raises ``RuntimeError``: a ``TimeoutError``
+        inside Harbor's agent phase would read as the agent's own timeout.
+        """
+        env = self._require_started()
+        egress = self._egress_for(network_policy)
+        # Against the policy Harbor recorded, which a failed change leaves.
+        before = set(_rule_hostnames(self._egress_for(self.network_policy)))
+        added = [h for h in _rule_hostnames(egress) if "*" not in h and h not in before]
+        timeout = self._network_policy_timeout
+        deadline = time.monotonic() + timeout
+        try:
+            await env.set_egress_policy(egress, wait=True, timeout=timeout)
+        except RpcError as e:
+            if e.code != grpc.StatusCode.DEADLINE_EXCEEDED:
+                raise
+            raise RuntimeError(
+                f"the egress policy of environment {self._env_id} did not hold within "
+                f"network_policy_timeout_sec={timeout:g}: {e}"
+            ) from e
+        await self._wait_resolved(env, added, deadline)
+
+    def _egress_for(self, network_policy: NetworkPolicy) -> EgressPolicy:
+        """The egress policy a change to ``network_policy`` writes (HB-42, HB-43)."""
+        if network_policy.network_mode == NetworkMode.PUBLIC and self._public_policy != _ALLOW_ALL:
+            if self._public_rules is None:
+                raise ValueError(_PUBLIC_PHASE_ERROR)
+            return self._public_rules
+        egress = _egress_policy_for(network_policy, self._public_policy)
+        assert egress is not None  # public maps to None only without allow-all
+        return egress
+
+    async def _wait_resolved(self, env: Env, hostnames: list[str], deadline: float) -> None:
+        """HB-44: ``check_egress`` until each hostname answers ``addresses`` or ``no_records``.
+
+        At most 256 hostnames per call (EG-34). A hostname that answers
+        ``nxdomain`` or ``error`` is checked again until ``deadline``.
+        """
+        pending = {h: "pending" for h in hostnames}
+        while pending:
+            names = list(pending)
+            for i in range(0, len(names), _MAX_CHECK_HOSTNAMES):
+                batch = names[i : i + _MAX_CHECK_HOSTNAMES]
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    results = await env.check_egress(batch, timeout=remaining)
+                except RpcError as e:
+                    if e.code != grpc.StatusCode.DEADLINE_EXCEEDED:
+                        raise
+                    break
+                # One result per hostname, in request order.
+                for host, r in zip(batch, results, strict=True):
+                    if r.result in _RESOLVED:
+                        del pending[host]
+                    else:
+                        pending[host] = f"error: {r.error}" if r.error else r.result
+            if not pending:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                answers = ", ".join(f"{h} ({why})" for h, why in pending.items())
+                raise RuntimeError(
+                    f"the egress policy of environment {self._env_id} is written, and these "
+                    "added hostnames did not resolve inside it within "
+                    f"network_policy_timeout_sec={self._network_policy_timeout:g}: {answers}"
+                )
+            await asyncio.sleep(min(_CHECK_INTERVAL, remaining))
+
     # --- commands ---
 
     def _require_started(self) -> Env:
@@ -885,6 +1028,20 @@ def _web_rules(hosts: list[str]) -> EgressPolicy:
         for c in chunks
     ] + [EgressRule(http=HttpRule(hostnames=c, ports=Ports(numbers=(80,)))) for c in chunks]
     return EgressPolicy(rules=tuple(rules))
+
+
+def _rule_hostnames(policy: EgressPolicy | None) -> list[str]:
+    """The hostnames of ``policy``'s rules, without repeats and in order."""
+    if policy is None:
+        return []
+    names = (
+        host
+        for rule in policy.rules
+        for member in (rule.tls_passthrough, rule.http, rule.https)
+        if member is not None
+        for host in member.hostnames
+    )
+    return list(dict.fromkeys(names))
 
 
 def _valid_egress_hostname(host: str) -> bool:

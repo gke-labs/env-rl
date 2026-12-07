@@ -33,6 +33,15 @@ user needs to know across them.
 - `ate-env-api` closes a connection that does not finish the TLS handshake,
   or send the headers of an HTTP/1.1 request, within 10 s, in TLS and in
   plaintext. Streams have no time limit after their headers (CA-1).
+- Harbor provider: `--ek dynamic_network_policy=true` declares Harbor's
+  `dynamic_network_policy`, so the network policy can change between the agent
+  and verifier phases of one environment. `start` then needs a server that
+  lists `egress_policy_wait`. Each change writes the mapped policy with
+  `set_egress_policy(..., wait=True)` and checks the added hostnames with
+  `check_egress`, both under `network_policy_timeout_sec` (default 30). A
+  change that removes a host, or follows another within about 15 seconds,
+  takes about 15 seconds. Connections opened before a change stay open. A `public` phase on a `no-network` or `allowlist`
+  baseline needs `public_policy=allow-all` (docs/plans/harbor, HB-41 to HB-46).
 - `GetEnvironmentEgressPolicy` returns `matches_server_default`: true when
   the environment's policy allows what the server's default egress policy
   allows now. The two are compared as sets of protocol, hostname and port,

@@ -47,6 +47,8 @@ Each setting is a constructor kwarg and an `--ek key=value` flag (repeatable).
 | `tool_paths_profile` | `/etc/profile.d/zz-harbor-tools.sh` | The drop-in that gives login shells the tool paths; written at `start` when `tool_paths` is set, a warning when the image user cannot write it; empty disables it |
 | `worker_selector` | none | Labels the worker pool must carry, `key=value` pairs separated by commas (`pool=a,zone=b`), the syntax of `ate-env create --worker-selector`: a key given twice or an empty item is an error. Substrate ANDs them with the template's own selector, thus they narrow the template's pools and never widen them. The pools and their labels: `ate-env placement-domains`, or `Client.list_placement_domains()` |
 | `public_policy` | none | `allow-all` gives a `public` task TLS on port 443 and HTTP on port 80 to every host. Unset, a `public` task gets the server's default policy. Another value is an error, in `preflight` on Harbor 0.26 (before a trial is queued) and when the environment is constructed. See [Network modes](#network-modes) |
+| `dynamic_network_policy` | `false` | `true` lets the network policy change between the agent and verifier phases of one environment (Harbor's `dynamic_network_policy`). `start` then needs a server that lists `egress_policy_wait`. A value that is not a boolean is an error. See [Network changes after start](#network-changes-after-start) |
+| `network_policy_timeout_sec` | `30` | The bound on one network change: the write and the check of the added hostnames together |
 
 `preflight()` checks the API (the `api_url` kwarg Harbor 0.26 passes, else
 `SUBSTRATE_ENV_API`; reachable, token accepted) before any trial is queued; without
@@ -249,12 +251,57 @@ Each environment gets the baseline Harbor passes to it. A separate verifier
 environment whose own `network_mode` is `no-network` starts with the deny-all
 policy, whatever the agent's environment allows.
 
-The policy cannot change after start. Harbor refuses a task whose agent
-phase, or verifier phase in the agent's environment, needs a policy other
-than that environment's baseline when it constructs the trial ("cannot
+By default the policy cannot change after start. Harbor refuses a task whose
+agent phase, or verifier phase in the agent's environment, needs a policy
+other than that environment's baseline when it constructs the trial ("cannot
 change network policy after start"), before any environment exists. For a
 separate verifier environment, Harbor checks its verifier phase only when it
 constructs that environment, after the agent ran, and the trial fails there.
+`--ek dynamic_network_policy=true` lifts this (next section).
+
+### Network changes after start
+
+With `--ek dynamic_network_policy=true`, Harbor switches the environment's
+policy around each phase that differs from its baseline, and back afterwards.
+With an installed agent, Harbor adds the agent's inference host to the agent
+phase only, so most restricted tasks switch twice per trial. `start` needs an
+`ate-env-api` that lists the feature `egress_policy_wait`, and fails before
+the create otherwise. Each switch:
+
+1. writes the phase's policy, mapped as in the table above, with
+   `set_egress_policy(..., wait=True)`. The server returns once each removed
+   hostname answers `NXDOMAIN` inside the environment and the gateway's cache
+   has expired. With Substrate's default 10 second cache TTL, a switch that
+   removes a host takes about 15 seconds. So does a switch that comes within
+   about 15 seconds of the previous one: it waits until about 15 seconds
+   after that earlier change.
+2. checks the added exact hostnames with `check_egress`, 256 per call, until
+   each resolves (`addresses` or `no_records`). Wildcards are not checked. An
+   allowed hostname that does not exist, or has no public DNS record, answers
+   `nxdomain` and fails each switch that adds it at the deadline.
+
+Both steps share one deadline, `network_policy_timeout_sec` (default 30). The
+server ends its wait 1 second before that deadline, so a value under about
+16 seconds fails each switch that waits. At the deadline the trial fails with
+the server's message (the removed hostnames that still resolve) or with the
+added hostnames that did not resolve and their answers. After the server's
+message, and after the check, the new policy stays written. Harbor keeps the
+old policy as the environment's, so a later switch checks the added
+hostnames again.
+
+A switch to `public` writes the rules of the server default that the create
+got, read back after the create, or the `*` rules with
+`public_policy=allow-all`. An environment whose baseline is `no-network` or
+`allowlist` never got the server default, so a `public` phase on it needs
+`public_policy=allow-all`, and `start` fails before the create otherwise.
+
+Connections opened before a switch stay open
+([agent-substrate/substrate#3463](https://github.com/agent-substrate/substrate/issues/3463)):
+a process that the agent left running keeps a connection to a host that the
+verifier phase removes. A task whose verifier must see no such connection runs
+its verifier in a separate environment whose own `network_mode` is
+`no-network`: that environment starts with the deny-all policy and holds no
+connection from the agent phase.
 
 Differences from Harbor's Docker provider:
 
@@ -268,7 +315,11 @@ Differences from Harbor's Docker provider:
 ## Limits
 
 - One container per environment: Docker Compose tasks are rejected.
-- No network policy change after start (Harbor's `dynamic_network_policy`).
+- The network policy changes after start only with
+  `dynamic_network_policy=true`. Connections opened before a change stay open
+  (agent-substrate/substrate#3463), and a separate `no-network` verifier
+  environment starts with none. A change that removes a host, or that follows
+  another within about 15 seconds, takes about 15 seconds.
 - `public` needs a server default policy or `public_policy=allow-all`, and
   `allow-all` covers ports 80 and 443 only.
 - No run-as-user in the guest: see `exec` above.

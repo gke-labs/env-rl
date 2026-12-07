@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Harbor network modes as egress policies on the create (HB-31 to HB-40)."""
+"""Harbor network modes as egress policies, on the create and after start (HB-31 to HB-45)."""
 
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 from ate_env_rl import (
@@ -57,6 +58,8 @@ PUBLIC = NetworkPolicy(network_mode=NetworkMode.PUBLIC)
 ALLOW_ALL = web_rules(("*",))
 # A server with egress policies and without a default one (before #102).
 NO_DEFAULT = ["rootfs_image", "pty", "egress_policy"]
+# A server with a default policy, the wait and CheckEnvironmentEgress (#114).
+WAIT = ["rootfs_image", "pty", "egress_policy", "default_egress_policy", "egress_policy_wait"]
 
 
 def trial_config(fake, task_dir, tmp_path) -> TrialConfig:
@@ -412,3 +415,197 @@ async def test_phase_change_without_dynamic_policy_is_refused_at_trial_construct
         await Trial.create(trial_config(fake, task_dir, tmp_path))
     assert fake.state.creates == []
     assert fake.state.server_info_calls == 0
+
+
+def sets(fake) -> list[tuple[EgressPolicy, bool]]:
+    """The policy and wait_for_enforcement of each SetEnvironmentEgressPolicy call."""
+    return [(c["policy"], c["wait"]) for c in fake.state.egress_calls if c["rpc"] == "set"]
+
+
+def checks(fake) -> list[list[str]]:
+    """The hostnames of each CheckEnvironmentEgress call."""
+    return [c["hostnames"] for c in fake.state.egress_calls if c["rpc"] == "check"]
+
+
+async def test_dynamic_network_policy_is_opt_in_and_needs_egress_policy_wait(
+    fake, make_env, task_dir, tmp_path
+):
+    """HB-41: the kwarg declares the capability; start then needs egress_policy_wait.
+
+    Harbor constructs the trial of a task whose agent phase differs from its
+    baseline once the capability is declared (HB-40 refuses it without).
+    """
+    assert not make_env().capabilities.dynamic_network_policy
+    assert make_env(dynamic_network_policy=True).capabilities.dynamic_network_policy
+    with pytest.raises(ValueError, match="dynamic_network_policy must be true or false"):
+        make_env(dynamic_network_policy="yes")
+
+    toml = task_dir / "task.toml"
+    text = toml.read_text().replace("[environment]\n", '[environment]\nnetwork_mode = "no-network"\n')
+    toml.write_text(text.replace("[agent]\n", '[agent]\nnetwork_mode = "allowlist"\nallowed_hosts = ["pypi.org"]\n'))
+    config = trial_config(fake, task_dir, tmp_path)
+    config.environment.kwargs["dynamic_network_policy"] = True
+    trial = await Trial.create(config)
+    assert trial.agent_environment.capabilities.dynamic_network_policy
+    assert fake.state.creates == []
+
+    for env in (make_env(network_policy=NO_NETWORK, dynamic_network_policy=True),
+                make_env(network_policy=PUBLIC, dynamic_network_policy=True)):
+        with pytest.raises(RuntimeError) as err:
+            await env.start(force_build=False)
+        assert "dynamic_network_policy=true needs" in str(err.value)
+        assert "lists the feature 'egress_policy_wait'" in str(err.value)
+    assert fake.state.creates == []
+    plain = make_env(network_policy=NO_NETWORK)
+    await plain.start(force_build=False)
+    await plain.stop(delete=True)
+
+
+async def test_set_network_policy_writes_and_waits_for_enforcement(fake, make_env):
+    """HB-42: each switch writes the mapped policy with wait=True and returns after the wait."""
+    fake.state.features = WAIT
+    fake.state.egress_wait_delay = 0.3
+    env = make_env(network_policy=NO_NETWORK, dynamic_network_policy=True)
+    await env.start(force_build=False)
+    try:
+        started = time.monotonic()
+        await env.set_network_policy(allowlist("pypi.org", "*.pythonhosted.org"))
+        assert time.monotonic() - started >= 0.3
+        assert env.network_policy == allowlist("pypi.org", "*.pythonhosted.org")
+        await env.set_network_policy(NO_NETWORK)
+        assert sets(fake) == [(web_rules(("pypi.org", "*.pythonhosted.org")), True), (DENY_ALL, True)]
+        assert fake.state.egress_policies[env.env_id] == DENY_ALL
+    finally:
+        await env.stop(delete=True)
+
+
+async def test_switch_back_to_public_restores_the_server_default_rules(fake, make_env):
+    """HB-43: public writes the default rules read after the create, or * with allow-all."""
+    fake.state.features = WAIT
+    default = web_rules(("pypi.org", "deb.debian.org"))
+    fake.state.default_egress_policy = default
+    env = make_env(network_policy=PUBLIC, dynamic_network_policy=True)
+    allow_all = make_env(network_policy=NO_NETWORK, dynamic_network_policy=True, public_policy="allow-all")
+    await env.start(force_build=False)
+    await allow_all.start(force_build=False)
+    try:
+        assert [c["egress_policy"] for c in fake.state.creates] == [None, DENY_ALL]
+        await env.set_network_policy(NO_NETWORK)
+        await env.set_network_policy(PUBLIC)
+        await allow_all.set_network_policy(PUBLIC)
+        await allow_all.set_network_policy(NO_NETWORK)
+        assert sets(fake) == [(DENY_ALL, True), (default, True), (ALLOW_ALL, True), (DENY_ALL, True)]
+    finally:
+        await env.stop(delete=True)
+        await allow_all.stop(delete=True)
+
+
+async def test_public_phase_from_non_public_baseline_requires_public_policy(fake, make_env):
+    """HB-43: start fails before the create, and so does a direct switch, naming the kwarg."""
+    fake.state.features = WAIT
+    for baseline in (NO_NETWORK, allowlist("pypi.org")):
+        env = make_env(network_policy=baseline, phase_network_policies=[PUBLIC], dynamic_network_policy=True)
+        with pytest.raises(ValueError, match='needs public_policy="allow-all"'):
+            await env.start(force_build=False)
+    assert fake.state.creates == []
+
+    ok = make_env(
+        network_policy=NO_NETWORK,
+        phase_network_policies=[PUBLIC],
+        dynamic_network_policy=True,
+        public_policy="allow-all",
+    )
+    direct = make_env(network_policy=NO_NETWORK, dynamic_network_policy=True)
+    await ok.start(force_build=False)
+    await direct.start(force_build=False)
+    try:
+        with pytest.raises(ValueError, match='needs public_policy="allow-all"'):
+            await direct.set_network_policy(PUBLIC)
+        assert direct.network_policy == NO_NETWORK
+        assert sets(fake) == []
+    finally:
+        await ok.stop(delete=True)
+        await direct.stop(delete=True)
+
+
+async def test_set_network_policy_waits_for_added_hosts_to_resolve(fake, make_env):
+    """HB-44: check_egress on the added exact hostnames, 256 per call, until each resolves.
+
+    Wildcards and hostnames the old policy had are not checked; nxdomain and
+    error are checked again; addresses and no_records end the wait.
+    """
+    fake.state.features = WAIT
+    many = [f"h{i}.example.com" for i in range(300)]
+    fake.state.egress_answers = {
+        "deb.debian.org": ["nxdomain", "error", "addresses"],
+        "empty.example.com": ["no_records"],
+    }
+    env = make_env(network_policy=allowlist("pypi.org"), dynamic_network_policy=True)
+    await env.start(force_build=False)
+    try:
+        await env.set_network_policy(
+            allowlist("pypi.org", "*.example.org", "deb.debian.org", "empty.example.com", *many)
+        )
+        added = ["deb.debian.org", "empty.example.com", *many]
+        assert [c["rpc"] for c in fake.state.egress_calls][:2] == ["set", "check"]
+        assert checks(fake) == [added[:256], added[256:], ["deb.debian.org"], ["deb.debian.org"]]
+        fake.state.egress_calls.clear()
+        await env.set_network_policy(NO_NETWORK)
+        assert checks(fake) == []
+    finally:
+        await env.stop(delete=True)
+
+
+@pytest.mark.parametrize("phase", ["write", "check", "check-pending"])
+async def test_set_network_policy_fails_at_the_deadline(fake, make_env, phase):
+    """HB-45: one deadline over the write and the check, sent as the gRPC deadline.
+
+    The error carries the server's message or names the added hostnames and
+    their answers; it is not a TimeoutError, which Harbor's agent phase would
+    read as the agent's timeout. The new policy stays written, and Harbor
+    keeps the old one as the environment's.
+    """
+    fake.state.features = WAIT
+    if phase == "write":
+        fake.state.egress_wait_delay = 10
+    elif phase == "check-pending":
+        fake.state.egress_check_delay = 10  # the check itself reaches the deadline
+    else:
+        fake.state.egress_answers = {"a.example.com": ["nxdomain"], "b.example.com": ["error"]}
+    with pytest.raises(ValueError, match="network_policy_timeout_sec must be positive"):
+        make_env(network_policy_timeout_sec=0)
+    env = make_env(network_policy=NO_NETWORK, dynamic_network_policy=True, network_policy_timeout_sec=2)
+    await env.start(force_build=False)
+    try:
+        target = allowlist("a.example.com", "b.example.com", "c.example.com")
+        started = time.monotonic()
+        with pytest.raises(RuntimeError) as err:
+            await env.set_network_policy(target)
+        assert time.monotonic() - started < 3
+        assert not isinstance(err.value, TimeoutError)
+        assert "network_policy_timeout_sec=2" in str(err.value)
+        if phase == "write":
+            assert "removed hostnames still resolve: old.example.com" in str(err.value)
+            assert checks(fake) == []
+        elif phase == "check-pending":
+            for host in ("a.example.com", "b.example.com", "c.example.com"):
+                assert f"{host} (pending)" in str(err.value)
+        else:
+            assert "a.example.com (nxdomain)" in str(err.value)
+            assert "b.example.com (error: timeout)" in str(err.value)
+            assert "c.example.com" not in str(err.value)
+        deadlines = [c["deadline"] for c in fake.state.egress_calls]
+        assert 1.5 < deadlines[0] < 2.1  # the gRPC deadline, give or take its rounding
+        # The checks share the write's deadline: each gets what is left of it.
+        assert all(later < deadlines[0] + 0.1 for later in deadlines[1:])
+        if phase == "check":
+            assert deadlines[-1] < 1
+        assert env.network_policy == NO_NETWORK
+        # A retry checks the added hostnames again: Harbor recorded no change.
+        fake.state.egress_wait_delay = fake.state.egress_check_delay = 0
+        fake.state.egress_answers = {}
+        fake.state.egress_calls.clear()
+        await env.set_network_policy(target)
+        assert checks(fake) == [["a.example.com", "b.example.com", "c.example.com"]]
+    finally:
+        await env.stop(delete=True)

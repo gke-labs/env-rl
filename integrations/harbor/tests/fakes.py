@@ -43,7 +43,7 @@ from ate_env_rl._gen.ateenv.v1alpha import (
     guest_pb2,
     guest_pb2_grpc,
 )
-from ate_env_rl.types import _egress_policy_from_pb
+from ate_env_rl.types import _egress_policy_from_pb, _egress_policy_to_pb
 
 from ate_env_harbor.environment import WHOAMI_COMMAND
 
@@ -240,6 +240,24 @@ class FakeState:
     )
     server_info_calls: int = 0
     server_info_failures: int = 0  # GetServerInfo calls answered UNAVAILABLE first
+    # Egress policies after the create (HB-41 to HB-45). Each environment's
+    # policy as stored, an ate_env_rl.EgressPolicy: the create's, else the
+    # server default when the features list default_egress_policy. Each
+    # SetEnvironmentEgressPolicy and CheckEnvironmentEgress call, in order,
+    # as {"rpc": "set" | "check", "id", "policy" | "hostnames", "wait",
+    # "deadline"} (deadline: seconds left, None without one). egress_answers
+    # gives a hostname's CheckEnvironmentEgress answers in turn ("addresses",
+    # the default, "nxdomain", "no_records" or "error"); the last one stays.
+    # A set with wait_for_enforcement waits egress_wait_delay seconds and, as
+    # ate-env-api, ends 1 second before the caller's deadline with
+    # DEADLINE_EXCEEDED. A CheckEnvironmentEgress call answers after
+    # egress_check_delay seconds.
+    default_egress_policy: Any = None
+    egress_policies: dict[str, Any] = field(default_factory=dict)
+    egress_calls: list[dict[str, Any]] = field(default_factory=list)
+    egress_answers: dict[str, list[str]] = field(default_factory=dict)
+    egress_wait_delay: float = 0.0
+    egress_check_delay: float = 0.0
     # Image templates, goldens and placement (the warm step). A derived
     # template is keyed by (base template, image). The golden of an ensured
     # template is PENDING for golden_ready_after status calls, then READY. An
@@ -356,6 +374,10 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             "executor": executor,
             "image": image,
         }
+        if request.HasField("egress_policy"):
+            s.egress_policies[request.id] = _egress_policy_from_pb(request.egress_policy)
+        elif s.features and "default_egress_policy" in s.features:
+            s.egress_policies[request.id] = s.default_egress_policy
         if s.create_delay:
             await asyncio.sleep(s.create_delay)
         return env_pb2.CreateEnvironmentResponse(environment=s.env_pb(request.id))
@@ -579,6 +601,81 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             substrate_version="unknown",
             features=self.state.features,
         )
+
+    async def SetEnvironmentEgressPolicy(self, request, context):
+        s = self.state
+        await _check_token(s, context)
+        if request.id not in s.envs:
+            await context.abort(grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" not found')
+        policy = _egress_policy_from_pb(request.egress_policy)
+        remaining = context.time_remaining()
+        s.egress_calls.append(
+            {
+                "rpc": "set",
+                "id": request.id,
+                "policy": policy,
+                "wait": request.wait_for_enforcement,
+                "deadline": remaining,
+            }
+        )
+        s.egress_policies[request.id] = policy
+        resp = env_pb2.SetEnvironmentEgressPolicyResponse(egress_policy=request.egress_policy)
+        if request.wait_for_enforcement:
+            if remaining is not None and remaining - 1 < s.egress_wait_delay:
+                await asyncio.sleep(max(remaining - 1, 0))
+                await context.abort(
+                    grpc.StatusCode.DEADLINE_EXCEEDED,
+                    "egress policy written; removed hostnames still resolve: old.example.com",
+                )
+            await asyncio.sleep(s.egress_wait_delay)
+            resp.enforcement.waited.FromSeconds(int(s.egress_wait_delay))
+        return resp
+
+    async def GetEnvironmentEgressPolicy(self, request, context):
+        s = self.state
+        await _check_token(s, context)
+        if request.id not in s.envs:
+            await context.abort(grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" not found')
+        policy = s.egress_policies.get(request.id)
+        if policy is None:
+            await context.abort(
+                grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" has no egress policy'
+            )
+        return env_pb2.GetEnvironmentEgressPolicyResponse(egress_policy=_egress_policy_to_pb(policy))
+
+    async def CheckEnvironmentEgress(self, request, context):
+        s = self.state
+        await _check_token(s, context)
+        hosts = list(request.hostnames)
+        if len(hosts) > 256:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, f"{len(hosts)} hostnames, more than 256"
+            )
+        if any("*" in h for h in hosts):
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "a wildcard is not a DNS name")
+        if request.id not in s.envs:
+            await context.abort(grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" not found')
+        s.egress_calls.append(
+            {
+                "rpc": "check",
+                "id": request.id,
+                "hostnames": hosts,
+                "deadline": context.time_remaining(),
+            }
+        )
+        await asyncio.sleep(s.egress_check_delay)
+        resp = env_pb2.CheckEnvironmentEgressResponse()
+        for h in hosts:
+            answers = s.egress_answers.get(h) or ["addresses"]
+            kind = answers.pop(0) if len(answers) > 1 else answers[0]
+            r = resp.results.add(hostname=h)
+            if kind == "addresses":
+                r.addresses.ips.append("192.0.2.1")
+            elif kind == "error":
+                r.error = "timeout"
+            else:
+                getattr(r, kind).SetInParent()
+        return resp
 
 
 def _warm_options_error(request) -> str:
