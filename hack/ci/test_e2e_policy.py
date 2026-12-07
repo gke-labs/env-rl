@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the global viewer binding of hack/ci/e2e.py, without a
-cluster: the pure merge, and the read and the ensure over a scripted
-lib.run."""
+"""Unit tests for the helpers of hack/ci/e2e.py, without a cluster: the
+global viewer binding (the pure merge, and the read and the ensure over a
+scripted lib.run), and the manifest hardening checks MH-4 and MH-5."""
 
 import json
 import subprocess
@@ -173,3 +173,140 @@ def test_ensure_fails_on_a_read_error_a_create_error_and_a_manifest_without_a_me
     script({"manifest": [(0, "bindings: []\n", "")]})
     with pytest.raises(RuntimeError, match="no member in the global access-policy manifest"):
         ensure_global_viewer_binding(TARGET, "kubectl-ate", "ate-env", "ate-env")
+
+
+# MH-4 and MH-5 of the manifest hardening plan: the parsing and the checks
+# that hack/ci/e2e.py runs against the Kind cluster.
+
+RESTRICTED_POD = {
+    "metadata": {"name": "ate-env-api-0"},
+    "spec": {
+        "securityContext": {"runAsNonRoot": True, "seccompProfile": {"type": "RuntimeDefault"}},
+        "containers": [{
+            "name": "ate-env-api",
+            "securityContext": {
+                "readOnlyRootFilesystem": True,
+                "allowPrivilegeEscalation": False,
+                "capabilities": {"drop": ["ALL"]},
+            },
+        }],
+    },
+}
+
+
+def _mutated(path: list, value) -> dict:
+    pod = json.loads(json.dumps(RESTRICTED_POD))
+    node = pod
+    for key in path[:-1]:
+        node = node[key]
+    if value is None:
+        del node[path[-1]]
+    else:
+        node[path[-1]] = value
+    return pod
+
+
+def test_mh5_a_restricted_pod_has_no_problems():
+    assert e2e.security_context_problems(RESTRICTED_POD) == []
+
+
+@pytest.mark.parametrize("path,value,want", [
+    (["spec", "securityContext", "runAsNonRoot"], None, "runAsNonRoot"),
+    (["spec", "securityContext", "seccompProfile"], {"type": "Unconfined"}, "seccompProfile"),
+    (["spec", "securityContext", "runAsUser"], 0, "pod sets runAsUser"),
+    (["spec", "containers", 0, "securityContext", "readOnlyRootFilesystem"], False, "readOnlyRootFilesystem"),
+    (["spec", "containers", 0, "securityContext", "allowPrivilegeEscalation"], None, "allowPrivilegeEscalation"),
+    (["spec", "containers", 0, "securityContext", "capabilities"], {"drop": ["ALL"], "add": ["NET_RAW"]}, "capabilities"),
+    (["spec", "containers", 0, "securityContext", "capabilities"], {"drop": ["NET_RAW"]}, "capabilities"),
+    (["spec", "containers", 0, "securityContext", "runAsUser"], 65532, "container ate-env-api sets runAsUser"),
+    (["spec", "containers", 0, "securityContext"], None, "readOnlyRootFilesystem"),
+])
+def test_mh5_each_difference_is_a_problem(path, value, want):
+    problems = e2e.security_context_problems(_mutated(path, value))
+    assert any(want in p for p in problems), problems
+
+
+def test_mh4_deployment_docs_takes_only_the_deployments():
+    manifest = "apiVersion: v1\nkind: Namespace\n---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: a\n---\nkind: Service\n"
+    assert e2e.deployment_docs(manifest) == ["\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: a\n"]
+
+
+def test_mh4_any_warning_counts_also_a_grouped_one():
+    stderr = (
+        "deployment.apps/ate-env-api created (server dry run)\n"
+        'Warning: would violate PodSecurity "restricted:latest": runAsNonRoot != true\n'
+        'Warning: existing pods in namespace "x" violate the new PodSecurity enforce level "restricted:latest"\n'
+        "Warning: ate-env-api-0 (and 2 other pods): runAsNonRoot != true\n"
+    )
+    assert len(e2e.kubectl_warnings(stderr)) == 3
+    assert e2e.kubectl_warnings("deployment.apps/ate-env-api created (server dry run)\n") == []
+
+
+class _Kubectl:
+    """Stands in for lib.run in the MH-4 check: renders one Deployment per
+    manifest and answers the dry run with the stderr it is given."""
+
+    def __init__(self, dry_run_stderr: str, pods: str = ""):
+        self.dry_run_stderr, self.pods = dry_run_stderr, pods
+        self.calls: list[tuple] = []
+
+    def __call__(self, *argv, input=None, check=True, **_kw):
+        self.calls.append((argv, input))
+        out, err = "", ""
+        if "manifest" in argv:
+            out = "kind: Namespace\n---\nkind: Deployment\nmetadata:\n  name: x\n"
+        elif "get" in argv:
+            out = self.pods
+        elif "--dry-run=server" in argv:
+            err = self.dry_run_stderr
+        return subprocess.CompletedProcess(list(argv), 0, stdout=out, stderr=err)
+
+
+def _run_mh4(monkeypatch, fake: _Kubectl):
+    monkeypatch.setattr(e2e.lib, "run", fake)
+    monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
+    target = SimpleNamespace(context="kind-test", cluster_name="test")
+    e2e.check_mh4_pod_security_restricted(target, Path("ate-env"), {"api": "a", "worker": "w", "reporter": "r"})
+
+
+def test_mh4_passes_without_warnings_and_labels_and_deletes_the_namespace(monkeypatch):
+    fake = _Kubectl("deployment.apps/x created (server dry run)\n")
+    _run_mh4(monkeypatch, fake)
+    assert fake.calls[0][0][2:4] == ("wait", "--for=delete")
+    ns = json.loads(fake.calls[1][1])
+    assert ns["metadata"]["labels"] == {
+        "pod-security.kubernetes.io/enforce": "restricted",
+        "pod-security.kubernetes.io/warn": "restricted",
+    }
+    dry_runs = [c for c in fake.calls if "--dry-run=server" in c[0]]
+    assert len(dry_runs) == 2 and all("kind: Deployment" in c[1] for c in dry_runs)
+    assert fake.calls[-1][0][2:4] == ("delete", "namespace")
+
+
+def test_mh4_fails_on_a_warning(monkeypatch):
+    fake = _Kubectl('Warning: would violate PodSecurity "restricted:latest": runAsNonRoot != true\n')
+    with pytest.raises(RuntimeError, match="MH-4"):
+        _run_mh4(monkeypatch, fake)
+    assert fake.calls[-1][0][2:4] == ("delete", "namespace")
+
+
+def test_mh4_fails_on_a_namespace_with_pods(monkeypatch):
+    with pytest.raises(RuntimeError, match="not fresh"):
+        _run_mh4(monkeypatch, _Kubectl("", pods="pod/worker-0\n"))
+
+
+def test_mh5_reads_only_running_pods(monkeypatch):
+    running = dict(json.loads(json.dumps(RESTRICTED_POD)), status={"phase": "Running"})
+    evicted = _mutated(["spec", "securityContext"], None)
+    evicted["status"] = {"phase": "Failed"}
+    pods = {"items": [running, evicted]}
+    monkeypatch.setattr(e2e.lib, "run", lambda *a, **k: subprocess.CompletedProcess(list(a), 0, stdout=json.dumps(pods), stderr=""))
+    monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
+    target = SimpleNamespace(context="kind-test")
+    e2e.check_mh5_security_context(target, "ate-env", "ate-env-api")
+    pods["items"] = [dict(_mutated(["spec", "securityContext"], None), status={"phase": "Running"})]
+    with pytest.raises(RuntimeError, match="MH-5: pod ate-env-api-0"):
+        e2e.check_mh5_security_context(target, "ate-env", "ate-env-api")
+    pods["items"] = [evicted]
+    with pytest.raises(RuntimeError, match="no running"):
+        e2e.check_mh5_security_context(target, "ate-env", "ate-env-api")

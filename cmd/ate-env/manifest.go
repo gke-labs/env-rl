@@ -743,7 +743,7 @@ ate-env manifest workerpool`,
 	cmd.Flags().StringVar(&mCfg.template, "template", apiservice.DefaultTemplate, "ActorTemplate name")
 	cmd.Flags().StringVar(&mCfg.workerImage, "worker-image", "", "digest-pinned worker image for the worker pool, e.g. ateworker-gvisor built from the Substrate repo")
 	cmd.Flags().StringVar(&mCfg.workerImage, "ateom-image", "", "alias for --worker-image, kept from before Substrate renamed ateom to ateworker")
-	cmd.Flags().StringVar(&mCfg.apiImage, "api-image", defaultAPIImage, imageDefaultHelp("digest-pinned ate-env-api image for the API service", defaultAPIImage))
+	cmd.Flags().StringVar(&mCfg.apiImage, "api-image", defaultAPIImage, imageDefaultHelp("digest-pinned ate-env-api image for the API service; it must run as a numeric non-root uid, or the pod fails at container create (runAsNonRoot)", defaultAPIImage))
 	cmd.Flags().Int32Var(&mCfg.apiReplicas, "api-replicas", 1, "number of API service replicas")
 	cmd.Flags().Int32Var(&mCfg.apiPort, "api-port", 7777, "port the ate-env-api service listens on")
 	cmd.Flags().StringVar(&mCfg.authTokenSecret, "auth-token-secret", defaultAuthTokenSecret, "Kubernetes Secret (key 'token') mounted into ate-env-api; its value is the bearer token ate-env-api requires from callers. Create it with 'ate-env manifest auth-secret'")
@@ -1659,6 +1659,7 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 	if cfg.otlpInsecure {
 		env = append(env, corev1.EnvVar{Name: "OTEL_EXPORTER_OTLP_INSECURE", Value: "true"})
 	}
+	podSecurity, containerSecurity := restrictedSecurityContext()
 	return &appsv1.Deployment{
 		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -1677,9 +1678,11 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 					// below is minted for it.
 					ServiceAccountName:           apiName,
 					AutomountServiceAccountToken: &automountAPIToken,
+					SecurityContext:              podSecurity,
 					Containers: []corev1.Container{{
-						Name:  apiName,
-						Image: cfg.apiImage,
+						Name:            apiName,
+						Image:           cfg.apiImage,
+						SecurityContext: containerSecurity,
 						// ateapi/atenet default to the in-cluster
 						// Substrate service addresses.
 						Args:         args,

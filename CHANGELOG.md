@@ -182,6 +182,15 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `ate-env manifest` and `ate-env manifest reporter` (breaking for images
+  that run as root): the `ate-env-api` and `ate-env-reporter` pods run with
+  `runAsNonRoot`, the `RuntimeDefault` seccomp profile, a read-only root
+  filesystem, no privilege escalation and all capabilities dropped, and meet
+  the Pod Security Standard `restricted`. The image's own user runs. An
+  `--api-image` or reporter `--image` that runs as root or names its user by
+  name fails at container create. The README's "Upgrading a live deployment"
+  keeps your own Deployment changes with a kustomize patch or a
+  `kubectl patch` of the context alone (MH-1 to MH-5).
 - Harbor provider (breaking): a `public` task gets the server's default
   egress policy. On an `ate-env-api` that does not list the feature
   `default_egress_policy`, `start` now fails before the image build and the

@@ -429,3 +429,46 @@ func TestManifestReporterAccessPolicy(t *testing.T) {
 		t.Errorf("policy = %+v", policy)
 	}
 }
+
+// TestMH3ReporterSecurityContext: MH-3, the ate-env-reporter pod has the
+// securityContext of MH-1 with --bucket and with --out-dir, and with --out-dir
+// only the snapshots emptyDir is mounted writable.
+func TestMH3ReporterSecurityContext(t *testing.T) {
+	for name, tc := range map[string]struct {
+		flags    []string
+		writable string
+	}{
+		"--bucket":  {flags: []string{"--bucket", "fleet-bucket"}},
+		"--out-dir": {flags: []string{"--out-dir", "/snap"}, writable: "/snap"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, err := runManifestReporter(t, append([]string{"--image", "example.com/reporter@sha256:abc"}, tc.flags...)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var dep appsv1.Deployment
+			if err := yaml.Unmarshal([]byte(reporterDocs(t, out)["Deployment"]), &dep); err != nil {
+				t.Fatal(err)
+			}
+			pod := dep.Spec.Template.Spec
+			checkRestrictedSecurityContext(t, pod)
+			emptyDirs := map[string]bool{}
+			for _, v := range pod.Volumes {
+				emptyDirs[v.Name] = v.EmptyDir != nil
+			}
+			var writable []string
+			for _, m := range pod.Containers[0].VolumeMounts {
+				if m.ReadOnly {
+					continue
+				}
+				if m.Name != "snapshots" || !emptyDirs[m.Name] {
+					t.Errorf("mount %s at %s is writable, want only the snapshots emptyDir", m.Name, m.MountPath)
+				}
+				writable = append(writable, m.MountPath)
+			}
+			if want := slices.DeleteFunc([]string{tc.writable}, func(s string) bool { return s == "" }); !slices.Equal(writable, want) {
+				t.Errorf("writable mounts = %v, want %v", writable, want)
+			}
+		})
+	}
+}

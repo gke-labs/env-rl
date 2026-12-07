@@ -146,7 +146,7 @@ Automatic PyPI upload on release publication is **opt-in** via the `PYPI_PUBLISH
 - **Checksums**: Only a single versioned checksum file (`SHA256SUMS_${TAG}.txt`) is generated and uploaded alongside `.sigstore.json` Cosign bundles.
 - **Base image pins**:
   - The guest base image is pinned by digest in [`.ko.yaml`](../.ko.yaml) (a `bash` image so templates whose container is the guest itself have a shell for `shell()`; rootfs-image templates use only the static binary). Bump this pin deliberately and call it out in release notes.
-  - The API image uses `ko`'s default distroless base.
+  - The API image uses `ko`'s default base, `cgr.dev/chainguard/static`, which runs as the non-root uid 65532. `ate-env manifest` sets `runAsNonRoot` on the API pod, so a base that runs as root fails it at container create.
 - **Action pinning & cache isolation**: All GitHub Actions are pinned by full commit SHA with a trailing version comment (`zizmor` enforces this). To bump an action, resolve the tag's commit via `git ls-remote --tags https://github.com/<owner>/<action> v<x.y.z>` and update the SHA and comment together. Release builds run with `persist-credentials: false` and Go module caching disabled so a release build cannot consume a cache seeded by another branch run.
 - **Development vs. release images**: `make images` builds `ate-env-api` and `ate-env-guest` for a private development registry (`ATE_ENV_IMAGE_REPO`); always point users at the signed release digests.
 

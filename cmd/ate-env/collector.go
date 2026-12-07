@@ -272,6 +272,22 @@ func collectorPipeline(cfg collectorConfig) map[string]any {
 	}
 }
 
+// restrictedSecurityContext returns the pod and container security contexts
+// of every pod the manifest commands render, which meet the Pod Security
+// Standard restricted. It sets no runAsUser: the image's uid runs, and an
+// image that runs as root or as a user name fails at container create.
+func restrictedSecurityContext() (*corev1.PodSecurityContext, *corev1.SecurityContext) {
+	nonRoot, readOnly, escalation := true, true, false
+	return &corev1.PodSecurityContext{
+		RunAsNonRoot:   &nonRoot,
+		SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+	}, &corev1.SecurityContext{
+		ReadOnlyRootFilesystem:   &readOnly,
+		AllowPrivilegeEscalation: &escalation,
+		Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+	}
+}
+
 func buildCollectorManifests(cfg collectorConfig) ([]any, error) {
 	labels := map[string]string{"app": collectorName}
 
@@ -298,7 +314,7 @@ func buildCollectorManifests(cfg collectorConfig) ([]any, error) {
 	}
 
 	replicas := int32(1)
-	nonRoot, readOnly, escalation := true, true, false
+	podSecurity, containerSecurity := restrictedSecurityContext()
 	probe := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
 		HTTPGet: &corev1.HTTPGetAction{Path: "/", Port: intstr.FromInt32(collectorHealthPort)},
 	}}
@@ -316,10 +332,7 @@ func buildCollectorManifests(cfg collectorConfig) ([]any, error) {
 				Spec: corev1.PodSpec{
 					ServiceAccountName:           collectorName,
 					AutomountServiceAccountToken: &automount,
-					SecurityContext: &corev1.PodSecurityContext{
-						RunAsNonRoot:   &nonRoot,
-						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-					},
+					SecurityContext:              podSecurity,
 					Containers: []corev1.Container{{
 						Name:  "collector",
 						Image: cfg.image,
@@ -336,14 +349,10 @@ func buildCollectorManifests(cfg collectorConfig) ([]any, error) {
 							},
 							Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
 						},
-						SecurityContext: &corev1.SecurityContext{
-							ReadOnlyRootFilesystem:   &readOnly,
-							AllowPrivilegeEscalation: &escalation,
-							Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
-						},
-						VolumeMounts:   []corev1.VolumeMount{{Name: "conf", MountPath: "/conf", ReadOnly: true}},
-						LivenessProbe:  probe,
-						ReadinessProbe: probe,
+						SecurityContext: containerSecurity,
+						VolumeMounts:    []corev1.VolumeMount{{Name: "conf", MountPath: "/conf", ReadOnly: true}},
+						LivenessProbe:   probe,
+						ReadinessProbe:  probe,
 					}},
 					Volumes: []corev1.Volume{{
 						Name: "conf",

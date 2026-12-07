@@ -312,6 +312,9 @@ When you upgrade an existing cluster across these changes:
   is, thus registering the base again does not change it. To give a `--sidecar-readyz` template
   the 120 s default, delete the base and its derived templates (`<base>-<12 hex digits>`), then
   register the base again; `ate-env-api` derives each image template again from the new base.
+- `ate-env manifest` and `ate-env manifest reporter` set a restricted `securityContext` on their
+  pods. A fresh manifest drops the changes that you applied with an earlier `kubectl apply`. See
+  [Upgrading a live deployment](#upgrading-a-live-deployment).
 
 ### 1. Deploy the Kubernetes Resources
 
@@ -767,6 +770,101 @@ domain as a client-side workaround:
    `bench spinup` and `bench spindown` patch one `WorkerPool` by name (`default-template-workerpool`
    by default), which does not exist when `--domains` names the pools `<workerpool>-d0` through
    `<workerpool>-d<N-1>`.
+
+### Upgrading a live deployment
+
+`ate-env manifest` sets this `securityContext` on the `ate-env-api` pod, and
+`ate-env manifest reporter` sets it on the `ate-env-reporter` pod:
+
+```yaml
+securityContext: # pod
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+containers:
+  - securityContext:
+      readOnlyRootFilesystem: true
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: [ALL]
+```
+
+Both pods then meet the Pod Security Standard `restricted`. The manifest does not label the namespace
+for Pod Security admission, because Substrate's worker pods run in the same namespace. The context
+has no flag to turn it off. If you need another one, keep it as a kustomize patch (below), because
+the next `kubectl apply` of a fresh manifest resets a field that the manifest sets.
+
+The context sets no `runAsUser`, so the image's own user runs. The released `ate-env-api` image runs
+as uid 65532. An image that runs as root, or names its user by name, fails at container create with
+the kubelet's `runAsNonRoot` error. This includes an `ate-env-reporter` image that you built on a base
+that runs as root. With one replica, the API's rolling update keeps the old pod serving while the new
+one fails. The reporter uses `Recreate`, so a reporter pod that fails leaves no reporter running. The
+root filesystem is read-only, and the reporter's `--out-dir` emptyDir stays writable.
+
+`kubectl apply` with the client-side three-way merge removes each field that the last applied
+configuration has and the new manifest lacks. If your own changes are in the last applied
+configuration (`kubectl -n ate-env apply view-last-applied deploy/ate-env-api`), for example
+container `resources`, a `nodeSelector`, `tolerations` or extra server flags, applying a fresh
+`ate-env manifest` drops them. Changes made with `kubectl edit` or `kubectl patch` to fields that the
+manifest does not set survive. Two ways keep your changes:
+
+1. Render with your current flags and keep the local changes as a kustomize patch on the output.
+   This also serves later manifest changes. A patch of `args` replaces the whole list, so copy the
+   rendered arguments into it.
+
+   ```bash
+   ate-env manifest --api-image <api-image> --worker-image <worker-image> > manifest.yaml
+   cat > local.yaml <<'EOF'
+   apiVersion: apps/v1
+   kind: Deployment
+   metadata:
+     name: ate-env-api
+     namespace: ate-env
+   spec:
+     template:
+       spec:
+         nodeSelector:
+           pool: control
+         containers:
+           - name: ate-env-api
+             resources:
+               requests:
+                 cpu: "1"
+                 memory: 1Gi
+   EOF
+   cat > kustomization.yaml <<'EOF'
+   resources:
+     - manifest.yaml
+   patches:
+     - path: local.yaml
+   EOF
+   kubectl apply -k .
+   ```
+
+2. Add only the securityContext with a strategic merge patch. This touches nothing else:
+
+   ```bash
+   kubectl -n ate-env patch deployment ate-env-api --type=strategic -p '
+   spec:
+     template:
+       spec:
+         securityContext:
+           runAsNonRoot: true
+           seccompProfile:
+             type: RuntimeDefault
+         containers:
+           - name: ate-env-api
+             securityContext:
+               readOnlyRootFilesystem: true
+               allowPrivilegeEscalation: false
+               capabilities:
+                 drop: [ALL]
+   '
+   kubectl -n ate-env rollout status deploy/ate-env-api
+   ```
+
+   For the reporter, patch `deployment ate-env-reporter` in its namespace (`ate-env-reporter` by
+   default) with the container name `ate-env-reporter`.
 
 ## CLI
 

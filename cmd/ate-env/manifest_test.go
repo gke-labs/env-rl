@@ -2417,3 +2417,99 @@ func TestEG28ManifestDefaultEgressPolicy(t *testing.T) {
 		}
 	}
 }
+
+// mh1Cases are the flag sets of MH-1 and MH-2.
+var mh1Cases = map[string][]string{
+	"defaults":                         nil,
+	"--insecure-no-auth":               {"--insecure-no-auth"},
+	"--api-router-tls=false":           {"--api-router-tls=false"},
+	"--environment-metadata":           {"--environment-metadata"},
+	"--metrics-port":                   {"--metrics-port=9090"},
+	"--enable-tracing --otlp-endpoint": {"--enable-tracing", "--otlp-endpoint=http://collector.ns:4317"},
+}
+
+// manifestDeployment runs "ate-env manifest" with extra and decodes its
+// Deployment.
+func manifestDeployment(t *testing.T, extra ...string) appsv1.Deployment {
+	t.Helper()
+	out, err := runManifest(t, extra...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dep appsv1.Deployment
+	if err := yaml.Unmarshal([]byte(reporterDocs(t, out)["Deployment"]), &dep); err != nil {
+		t.Fatal(err)
+	}
+	return dep
+}
+
+// checkRestrictedSecurityContext checks the contexts of MH-1 on pod and on
+// each of its containers.
+func checkRestrictedSecurityContext(t *testing.T, pod corev1.PodSpec) {
+	t.Helper()
+	ps := pod.SecurityContext
+	if ps == nil || ps.RunAsNonRoot == nil || !*ps.RunAsNonRoot {
+		t.Errorf("pod securityContext = %+v, want runAsNonRoot: true", ps)
+	} else {
+		if sp := ps.SeccompProfile; sp == nil || sp.Type != corev1.SeccompProfileTypeRuntimeDefault {
+			t.Errorf("pod seccompProfile = %+v, want RuntimeDefault", sp)
+		}
+		if ps.RunAsUser != nil {
+			t.Errorf("pod runAsUser = %d, want unset so the image's uid runs", *ps.RunAsUser)
+		}
+	}
+	for _, c := range pod.Containers {
+		sc := c.SecurityContext
+		switch {
+		case sc == nil:
+			t.Errorf("container %s has no securityContext", c.Name)
+		case sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem:
+			t.Errorf("container %s: readOnlyRootFilesystem = %v, want true", c.Name, sc.ReadOnlyRootFilesystem)
+		case sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation:
+			t.Errorf("container %s: allowPrivilegeEscalation = %v, want false", c.Name, sc.AllowPrivilegeEscalation)
+		case sc.Capabilities == nil || !slices.Equal(sc.Capabilities.Drop, []corev1.Capability{"ALL"}) || len(sc.Capabilities.Add) != 0:
+			t.Errorf("container %s: capabilities = %+v, want drop [ALL] and no add", c.Name, sc.Capabilities)
+		case sc.RunAsUser != nil:
+			t.Errorf("container %s: runAsUser = %d, want unset", c.Name, *sc.RunAsUser)
+		}
+	}
+}
+
+// TestMH1ManifestAPISecurityContext: MH-1, the ate-env-api pod runs with the
+// restricted securityContext with every flag set of the row.
+func TestMH1ManifestAPISecurityContext(t *testing.T) {
+	for name, extra := range mh1Cases {
+		t.Run(name, func(t *testing.T) {
+			checkRestrictedSecurityContext(t, manifestDeployment(t, extra...).Spec.Template.Spec)
+		})
+	}
+}
+
+// TestMH2ManifestAPIMountsReadOnly: MH-2, in each case of MH-1 the ate-env-api
+// pod mounts only read-only projected, Secret or ConfigMap volumes and uses no
+// host namespace or privileged container.
+func TestMH2ManifestAPIMountsReadOnly(t *testing.T) {
+	for name, extra := range mh1Cases {
+		t.Run(name, func(t *testing.T) {
+			pod := manifestDeployment(t, extra...).Spec.Template.Spec
+			if pod.HostNetwork || pod.HostPID || pod.HostIPC {
+				t.Errorf("pod hostNetwork %v hostPID %v hostIPC %v, want none", pod.HostNetwork, pod.HostPID, pod.HostIPC)
+			}
+			for _, v := range pod.Volumes {
+				if v.Projected == nil && v.Secret == nil && v.ConfigMap == nil {
+					t.Errorf("volume %s = %+v, want projected, Secret or ConfigMap", v.Name, v.VolumeSource)
+				}
+			}
+			for _, c := range pod.Containers {
+				if sc := c.SecurityContext; sc != nil && sc.Privileged != nil && *sc.Privileged {
+					t.Errorf("container %s is privileged", c.Name)
+				}
+				for _, m := range c.VolumeMounts {
+					if !m.ReadOnly {
+						t.Errorf("container %s mounts %s at %s writable", c.Name, m.Name, m.MountPath)
+					}
+				}
+			}
+		})
+	}
+}

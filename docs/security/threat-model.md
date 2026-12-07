@@ -364,7 +364,9 @@ sets it.
    connection pool grow with each environment.
 6. ate-env does not check the access control, the encryption or the retention of the snapshots
    bucket.
-7. The manifest ships no NetworkPolicy and no `securityContext`.
+7. The manifest ships no NetworkPolicy. Closed half: `ate-env manifest` and
+   `ate-env manifest reporter` set the Pod Security Standard `restricted` `securityContext` on their
+   pods ([docs/plans/manifest-hardening](../plans/manifest-hardening/README.md)).
 8. Closed: `CreateEnvironment` takes an egress policy, and `SetEnvironmentEgressPolicy` and
    `GetEnvironmentEgressPolicy` change and read it ([docs/plans/egress-policy](../plans/egress-policy/README.md)).
 9. On-demand rootfs images accept any registry and create templates without a quota or garbage

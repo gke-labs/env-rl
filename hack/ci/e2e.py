@@ -23,9 +23,13 @@ What it does:
   5. Compiles container images (ateworker-gvisor, ate-env-api, ate-env-guest, ate-env-reporter) using ko to target registry.
   6. Applies Kubernetes manifests (atespace, access policy, caller auth Secret, WorkerPool, and ate-env-api with metrics).
   7. Registers the ActorTemplate (snapshots under the cluster snapshot location) with an environment marker, and waits for its golden snapshot.
+     Reads the securityContext back from the live ate-env-api pods (MH-5), and dry-runs the
+     ate-env-api and ate-env-reporter Deployments into a fresh namespace under Pod Security
+     restricted, failing on any warning (MH-4).
   8. Builds the envd runtime layer (integrations/e2b/layer) and registers the E2B base template with it on the rootfs image.
   9. Forwards a free local port and runs portable smoke test, Python SDK full-stack tests, Go SDK full-stack tests, NeMo Gym provider live test, envd runtime layer live test, swebench-loader Go SDK smoke test, and Harbor provider live trial test.
   10. Grants ate-env-reporter the global viewer role, deploys it and waits for its first snapshot, then runs it on the host with -out-dir for three ticks and accepts the files with TestE2ESnapshotDir.
+      Reads the securityContext back from the live ate-env-reporter pod (MH-5).
 
 When it runs:
   - CI: .github/workflows/ci.yaml in job `e2e-kind` on PR and push to main.
@@ -414,6 +418,107 @@ def register_e2b_template(
 
 
 REPORTER_NS = "ate-env-reporter"
+PSS_NS = "ate-env-pss-restricted"
+
+
+def deployment_docs(manifest: str) -> list[str]:
+    """Returns the Deployment documents of an `ate-env manifest` output."""
+    return [d for d in re.split(r"^---$", manifest, flags=re.MULTILINE) if re.search(r"^kind: Deployment$", d, re.MULTILINE)]
+
+
+def kubectl_warnings(stderr: str) -> list[str]:
+    """Returns the warnings kubectl printed: Pod Security admission sends one
+    per violation, or a grouped one with a count of other pods."""
+    return [line for line in stderr.splitlines() if line.startswith("Warning:")]
+
+
+def check_mh4_pod_security_restricted(target: KindTarget, ate_env: Path, imgs: dict[str, str]) -> None:
+    """MH-4: the ate-env-api and ate-env-reporter Deployments pass the Pod
+    Security Standard restricted.
+
+    A server-side dry run of each into a fresh namespace with the restricted
+    enforce and warn labels and no pods must print no warning: the namespace
+    has no worker pods, so each warning there is about these Deployments.
+    """
+    lib.step(f"MH-4: dry-running the Deployments into namespace/{PSS_NS} under Pod Security restricted...")
+    kctl = ["kubectl", f"--context={target.context}"]
+    namespace = {
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {
+            "name": PSS_NS,
+            "labels": {
+                "pod-security.kubernetes.io/enforce": "restricted",
+                "pod-security.kubernetes.io/warn": "restricted",
+            },
+        },
+    }
+    # A rerun on REUSE_CLUSTER can find the last run's namespace still terminating.
+    lib.run(*kctl, "wait", "--for=delete", f"namespace/{PSS_NS}", "--timeout=120s", check=False)
+    lib.run(*kctl, "apply", "-f", "-", input=json.dumps(namespace))
+    try:
+        pods = lib.run(*kctl, "-n", PSS_NS, "get", "pods", "-o", "name").stdout.split()
+        if pods:
+            raise RuntimeError(f"MH-4: namespace/{PSS_NS} is not fresh, it has pods: {pods}")
+        rendered = {
+            "ate-env-api": lib.run(
+                str(ate_env), "manifest", "--namespace", PSS_NS, "--api-image", imgs["api"],
+                "--worker-image", imgs["worker"], "--metrics-port", "9090",
+            ).stdout,
+            "ate-env-reporter": lib.run(
+                str(ate_env), "manifest", "reporter", "--namespace", PSS_NS, "--image", imgs["reporter"],
+                "--out-dir", "/snap", "--project", "kind", "--cluster", target.cluster_name,
+            ).stdout,
+        }
+        for name, manifest in rendered.items():
+            docs = deployment_docs(manifest)
+            if len(docs) != 1:
+                raise RuntimeError(f"MH-4: {len(docs)} Deployments in the {name} manifest, want 1")
+            res = lib.run(*kctl, "apply", "--dry-run=server", "-f", "-", input=docs[0])
+            if warnings := kubectl_warnings(res.stderr):
+                raise RuntimeError(f"MH-4: the {name} Deployment draws warnings under restricted:\n" + "\n".join(warnings))
+    finally:
+        lib.run(*kctl, "delete", "namespace", PSS_NS, "--wait=false", check=False)
+
+
+def security_context_problems(pod: dict) -> list[str]:
+    """Returns how a live pod differs from the securityContext of MH-1."""
+    problems = []
+    spec = pod.get("spec", {})
+    psc = spec.get("securityContext") or {}
+    if psc.get("runAsNonRoot") is not True:
+        problems.append("pod runAsNonRoot is not true")
+    if (psc.get("seccompProfile") or {}).get("type") != "RuntimeDefault":
+        problems.append("pod seccompProfile is not RuntimeDefault")
+    if "runAsUser" in psc:
+        problems.append("pod sets runAsUser")
+    for c in spec.get("containers", []):
+        csc = c.get("securityContext") or {}
+        name = c.get("name")
+        if csc.get("readOnlyRootFilesystem") is not True:
+            problems.append(f"container {name} readOnlyRootFilesystem is not true")
+        if csc.get("allowPrivilegeEscalation") is not False:
+            problems.append(f"container {name} allowPrivilegeEscalation is not false")
+        caps = csc.get("capabilities") or {}
+        if caps.get("drop") != ["ALL"] or caps.get("add"):
+            problems.append(f"container {name} capabilities are {caps}, want drop [ALL] and no add")
+        if "runAsUser" in csc:
+            problems.append(f"container {name} sets runAsUser")
+    return problems
+
+
+def check_mh5_security_context(target: KindTarget, ns: str, app: str) -> None:
+    """MH-5: the live pods of a rolled out Deployment run with the
+    securityContext of MH-1."""
+    lib.step(f"MH-5: reading the securityContext of the live {app} pods...")
+    out = lib.run("kubectl", f"--context={target.context}", "-n", ns, "get", "pods", "-l", f"app={app}", "-o", "json").stdout
+    # A failed or evicted pod of an older ReplicaSet can linger on REUSE_CLUSTER.
+    pods = [p for p in json.loads(out)["items"] if not p["metadata"].get("deletionTimestamp") and p.get("status", {}).get("phase") == "Running"]
+    if not pods:
+        raise RuntimeError(f"MH-5: no running {app} pod in namespace/{ns}")
+    for pod in pods:
+        if problems := security_context_problems(pod):
+            raise RuntimeError(f"MH-5: pod {pod['metadata']['name']}: " + "; ".join(problems))
 
 
 def grant_reporter_viewer(target: KindTarget, ate_ctl: Path, ate_env: Path) -> None:
@@ -825,12 +930,15 @@ def main() -> None:
         ate_ctl, ate_env = build_cli_tools(root, sub_dir)
         imgs = build_images(root, sub_dir, target)
         auth_token = deploy_manifests(target, ate_ctl, ate_env, ns, tmpl, imgs)
+        check_mh5_security_context(target, ns, "ate-env-api")
+        check_mh4_pod_security_restricted(target, ate_env, imgs)
         if target.rootfs_image:
             register_e2b_template(root, target, ate_ctl, ate_env, ns, tmpl, imgs["guest"])
         if harbor_future is not None:
             harbor_py, harbor_bin_dir = harbor_future.result()
         run_tests(root, target, ate_env, ns, tmpl, port, auth_token, harbor_py, harbor_bin_dir)
         run_reporter(root, target, ate_ctl, ate_env, imgs["reporter"])
+        check_mh5_security_context(target, REPORTER_NS, "ate-env-reporter")
         lib.step("PASS: E2E Kind pipeline succeeded!")
     finally:
         try:

@@ -218,7 +218,7 @@ create it once with
 		},
 	}
 	cmd.Flags().StringVar(&cfg.namespace, "namespace", reporterName, "Kubernetes namespace the reporter runs in")
-	cmd.Flags().StringVar(&cfg.image, "image", "", "digest-pinned ate-env-reporter image (required)")
+	cmd.Flags().StringVar(&cfg.image, "image", "", "digest-pinned ate-env-reporter image (required); it must run as a numeric non-root uid, or the pod fails at container create (runAsNonRoot)")
 	cmd.Flags().StringVar(&cfg.bucket, "bucket", "", "name of the Cloud Storage bucket the snapshots go to (no gs:// prefix, no path)")
 	cmd.Flags().StringVar(&cfg.outDir, "out-dir", "", "write the snapshots under this absolute path, the mount of an emptyDir volume, instead of a bucket; not /, /ko-app or a secrets directory")
 	cmd.Flags().StringVar(&cfg.project, "project", "", "project of the cluster (ate-env-reporter -project); required off GKE")
@@ -337,6 +337,7 @@ func buildReporterManifests(cfg reporterConfig) []any {
 	}
 
 	replicas := int32(1)
+	podSecurity, containerSecurity := restrictedSecurityContext()
 	probe := func(path string) *corev1.Probe {
 		return &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
 			HTTPGet: &corev1.HTTPGetAction{Path: path, Port: intstr.FromInt32(reporterHealthPort)},
@@ -358,15 +359,17 @@ func buildReporterManifests(cfg reporterConfig) []any {
 					// binding, of the control plane's viewer binding
 					// (buildReporterAccessPolicy) and of Workload Identity.
 					ServiceAccountName: reporterName,
+					SecurityContext:    podSecurity,
 					Containers: []corev1.Container{{
-						Name:           reporterName,
-						Image:          cfg.image,
-						Args:           args,
-						Ports:          ports,
-						Env:            env,
-						VolumeMounts:   mounts,
-						LivenessProbe:  probe("/healthz"),
-						ReadinessProbe: probe("/readyz"),
+						Name:            reporterName,
+						Image:           cfg.image,
+						SecurityContext: containerSecurity,
+						Args:            args,
+						Ports:           ports,
+						Env:             env,
+						VolumeMounts:    mounts,
+						LivenessProbe:   probe("/healthz"),
+						ReadinessProbe:  probe("/readyz"),
 					}},
 					Volumes: volumes,
 				},
