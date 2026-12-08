@@ -1221,6 +1221,10 @@ class SubstrateBackendDriver(BackendDriver):
                     rootfs_image=rootfs_image,
                     egress_policy=egress_policy,
                 )
+                # The key of this acquire's pool, computed before the claim: a
+                # list the caller changes during the RPC must not move the
+                # sandbox to another pool at recycle (FL-27).
+                instance.egress_policy_key = pool_key[2]
                 instance.metadata["claim_source"] = claim_source
                 # Check for a reap and take ownership in one lock hold, so a
                 # reap on another thread cannot run in between (AC-15.7).
@@ -1356,6 +1360,8 @@ class SubstrateBackendDriver(BackendDriver):
         instance = self._make_instance(
             actor_id, template_id, run_id, rootfs_image=rootfs_image, egress_policy=egress_policy
         )
+        # The key computed before the create, as for a warm claim (FL-27).
+        instance.egress_policy_key = pool_key[2]
         instance.metadata["claim_source"] = claim_source
         with self._lock:
             if self._run_reaped_since(run_id, entry_teardowns):

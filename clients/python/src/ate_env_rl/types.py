@@ -863,7 +863,9 @@ class RawSandboxInstance:
     egress_policy: EgressPolicy | None = None
     # The key of egress_policy, computed once here: a recycle pools the
     # sandbox by this key, not by a key computed again from a policy object
-    # whose lists the caller can change after the create (FL-27).
+    # whose lists the caller can change after the create (FL-27). The
+    # Substrate driver's acquire sets it to the key it computed before its
+    # RPC, so a change during the RPC does not move the sandbox either.
     egress_policy_key: EgressPolicy | None = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:

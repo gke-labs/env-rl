@@ -539,6 +539,20 @@ def test_fl24_plan_has_one_entry_per_image_and_policy():
     assert sum(e.replicas for e in plan.entries) <= 8
 
 
+def test_fl24_plan_reads_each_task_at_load():
+    # FL-24: the entries count each task as load_tasks read it. A change to
+    # a loaded task leaves them as they were until the next load_tasks.
+    fleet = SandboxFleet(FleetConfig(backend="mock", max_concurrent=2))
+    fleet.load_tasks([Task(id=f"t{i}", image=f"img-{i % 2}") for i in range(8)])
+    for task in fleet.tasks:
+        task.egress_policy = PYPI
+    stale = {(e.image, e.egress_policy, e.tasks) for e in fleet.plan().entries}
+    assert stale == {("img-0", None, 4), ("img-1", None, 4)}
+    fleet.load_tasks(fleet.tasks)
+    fresh = {(e.image, e.egress_policy, e.tasks) for e in fleet.plan().entries}
+    assert fresh == {("img-0", PYPI, 4), ("img-1", PYPI, 4)}
+
+
 async def test_fl24_setup_warms_each_policy_pool(fake_stack):
     # FL-24: setup() warms each entry's pool with its policy.
     client, _fakes = fake_stack
@@ -752,6 +766,51 @@ async def test_fl27_recycle_pools_by_the_key_of_the_create(fake_stack):
             again = fleet.acquire(Task(id="p", image=IMG, egress_policy=PYPI))
             assert again.claim_source == "cold_create"
             assert again.sandbox_id != h.sandbox_id
+            fleet.release(again)
+        finally:
+            fleet.close()
+
+    await asyncio.to_thread(_run)
+
+
+@pytest.mark.parametrize("claim", ["cold_create", "warm_pool"])
+async def test_fl27_recycle_pools_by_the_key_before_the_rpc(fake_stack, monkeypatch, claim):
+    # FL-27: a hostnames list that the caller changes while the create or
+    # the claim RPC runs does not change the pool of the recycle: the pool
+    # is the key of the policy that the RPC sent.
+    client, fakes = fake_stack
+    hosts = ["pypi.org", "github.com"]
+    both = EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=hosts)),))
+    method = "create" if claim == "cold_create" else "get"
+    rpc = getattr(Client, method)
+    changing = [False]
+
+    async def _changes_the_list(self, *args, **kwargs):
+        result = await rpc(self, *args, **kwargs)
+        if changing[0] and "github.com" in hosts:
+            hosts.remove("github.com")
+        return result
+
+    monkeypatch.setattr(Client, method, _changes_the_list)
+
+    def _run() -> None:
+        fleet = _fleet(client)
+        try:
+            if claim == "warm_pool":
+                fleet.warm_image(IMG, 1, egress_policy=both)
+            changing[0] = True
+            h = fleet.acquire(Task(id="a", image=IMG, egress_policy=both))
+            changing[0] = False
+            assert h.claim_source == claim
+            assert hosts == ["pypi.org"]
+            fleet.recycle(h)
+            stored = fakes.environments.egress_policies[("ate-env", h.sandbox_id)]
+            assert sorted(stored.rules[0].https.hostnames) == ["github.com", "pypi.org"]
+            both_now = EgressPolicy(rules=(_https("pypi.org", "github.com"),))
+            assert fleet.pool_size(IMG, egress_policy=both_now) == 1
+            assert fleet.pool_size(IMG, egress_policy=PYPI) == 0
+            again = fleet.acquire(Task(id="p", image=IMG, egress_policy=PYPI))
+            assert again.claim_source == "cold_create"
             fleet.release(again)
         finally:
             fleet.close()

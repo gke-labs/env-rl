@@ -248,7 +248,13 @@ that refuses a policy fails the acquire or the warm call with
 `SandboxStartError`. Each different policy is a pool of its own, and each pool
 gets at least one replica, which `max_concurrent` does not limit: 50 tasks of
 one image with 50 different policies plan 50 replicas, where one policy plans
-`max_concurrent` of them.
+`max_concurrent` of them. The fleet reads each task's `image` and
+`egress_policy` in `load_tasks()` and `add_tasks()`, and sizes the pools from
+that. After a change to a loaded task, such as `task.egress_policy = other` or
+a change of a `hostnames` list in its policy, call `load_tasks()` again: the
+sizing keeps the old pools, while an acquire uses the changed task. A
+strategy window with several policies warms their pools in parallel, up to
+`warm_parallelism` pools at once.
 
 `set_egress_policy` returns an `EgressPolicyUpdate` with the stored `policy`.
 It returns once the server stored the policy, and a running environment applies

@@ -439,6 +439,13 @@ class SandboxFleet:
         Replaces the tasks loaded before; ``add_tasks`` appends instead. If
         ``plan()`` has run, the plan is recomputed for the new tasks.
 
+        The fleet reads each task's ``image`` and ``egress_policy`` here, and
+        ``plan()``, ``setup()`` and the strategies size the pools from what it
+        read. A later change to a loaded task (an assignment, or a change of a
+        list in its policy) is not seen by that sizing, while an acquire uses
+        the task as it is then: call ``load_tasks`` again after such a change
+        (FL-24).
+
         A row (a dict) gives its image and id from ``image_field`` and
         ``id_field``: one dotted path (``"metadata.docker_image"``), several
         tried in order, or a callable ``row -> value``. By default the image
@@ -478,6 +485,8 @@ class SandboxFleet:
         is recomputed so ``plan.for_image()`` covers the new images; nothing
         is warmed, call ``warm_images`` for that. A ``run()`` in progress
         does not run the added tasks. Safe to call from several threads.
+        Like ``load_tasks``, it reads each task's ``image`` and
+        ``egress_policy`` once, here (FL-24).
 
         Raises ValueError, and adds nothing, if a task id is already in the
         fleet or repeats within ``tasks``: ``acquire`` by id must resolve to

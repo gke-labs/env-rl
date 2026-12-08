@@ -148,6 +148,8 @@ def _warm_window(fleet: Any, tasks: list[Task]) -> None:
     the agent-sandbox-rl window test does) still sees every window. A window
     of several keys sizes its pools together, as one window of one key is
     sized, and makes one ``warm_images`` call per policy and replica count.
+    Those calls run in parallel, with at most ``warm_parallelism`` pools
+    warming at once, and the first error is raised after every call returned.
     """
     pools = _window_pools(tasks)
     by_policy: dict[Any, tuple[EgressPolicy | None, list[str]]] = {}
@@ -164,8 +166,24 @@ def _warm_window(fleet: Any, tasks: list[Task]) -> None:
     for img, policy in pools:
         key = _egress_policy_key(policy)
         groups.setdefault((key, sized[(img, key)]), (policy, []))[1].append(img)
-    for (_key, replicas), (policy, images) in groups.items():
-        _warm_images(fleet, images, policy, replicas=replicas)
+    calls = [(policy, images, replicas) for (_key, replicas), (policy, images) in groups.items()]
+    # Each warm_images call warms up to warm_parallelism images at once, so
+    # the calls that run together stay within warm_parallelism pools.
+    parallelism = fleet.config.warm_parallelism
+    per_call = max(min(parallelism, len(images)) for _, images, _ in calls)
+    workers = max(1, min(len(calls), parallelism // per_call))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ate-env-window") as ex:
+        # A copy of the caller's context, so each warm span nests under it.
+        futures = [
+            ex.submit(contextvars.copy_context().run, _warm_images, fleet, images, policy, replicas)
+            for policy, images, replicas in calls
+        ]
+        errors = [e for e in (f.exception() for f in futures) if e is not None]
+    if errors:
+        if len(errors) > 1:
+            logger.warning("%d of %d warm calls of a window failed; raising the first",
+                           len(errors), len(calls))
+        raise errors[0]
 
 
 def _warm_images(
