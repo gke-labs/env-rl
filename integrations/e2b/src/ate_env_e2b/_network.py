@@ -156,6 +156,12 @@ def plan_update(network: Any) -> EgressPolicy | Ask:
         raise _refused(call, f"network must be a dict; got a {type(network).__name__}")
     allow_internet_access = network.get("allow_internet_access")
     rest = {key: value for key, value in network.items() if key != "allow_internet_access"}
+    # As E2B reads them (e2b 2.67.1, sandbox/sandbox_api.py): _resolve_network_selector
+    # turns a callable's result into a list as it does a literal list, thus a
+    # callable that returns none is an empty list, which on E2B blocks nothing
+    # ("If allow_out is not specified, all outbound traffic is allowed", and no
+    # deny entry). build_network_update_body sends allow_internet_access=None
+    # as null to a field typed Unset or bool: no value, as when the key is absent.
     if (
         (allow_internet_access is None or allow_internet_access is True)
         and all(key in _KEYS for key in rest)

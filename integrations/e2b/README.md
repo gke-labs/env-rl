@@ -170,10 +170,11 @@ creates nothing.
   and lookups. Code that must never reach a host should run in a sandbox created with the tight
   policy from the start.
 - **An allow-all update.** `{}`, empty `allow_out` and `deny_out` selectors (lists, or the
-  callable form that returns none), and `{"allow_internet_access": True}` alone or with them, send
-  the allow-all policy only with `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all` on a server without a
-  default. Else they raise: no call restores a server default, and the classes do not replace one
-  with every host. A sandbox object from `create` or `Sandbox.connect(sandbox_id)` keeps the setting
+  callable form that returns none), and `{"allow_internet_access": True}` or
+  `{"allow_internet_access": None}` alone or with them block nothing on E2B. They send the allow-all
+  policy only with `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all` on a server without a default.
+  Else they raise: no call restores a server default, and the classes do not replace one with every
+  host. A sandbox object from `create` or `Sandbox.connect(sandbox_id)` keeps the setting
   it read then, and the class form `Sandbox.update_network(sandbox_id, ...)` reads it at the call.
 - **Its deadline.** `request_timeout` (60 s by default) is the gRPC deadline of the call, and the
   server ends its wait 1 s before it, at most after 60 s. Then `update_network` raises

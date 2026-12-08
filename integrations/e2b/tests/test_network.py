@@ -260,6 +260,8 @@ ALLOW_ALL_UPDATES = [
     {"allow_internet_access": True, "deny_out": []},
     {"allow_internet_access": True, "allow_out": [], "deny_out": []},
     {"allow_out": lambda ctx: [], "deny_out": lambda ctx: []},
+    {"allow_internet_access": None},
+    {"allow_internet_access": None, "allow_out": [], "deny_out": []},
 ]
 
 
