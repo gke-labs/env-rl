@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import time
 
+import grpc
 import pytest
 from ate_env_rl import (
     EgressPolicy,
@@ -607,5 +608,97 @@ async def test_set_network_policy_fails_at_the_deadline(fake, make_env, phase):
         fake.state.egress_calls.clear()
         await env.set_network_policy(target)
         assert checks(fake) == [["a.example.com", "b.example.com", "c.example.com"]]
+    finally:
+        await env.stop(delete=True)
+
+
+@pytest.mark.parametrize("phase", ["write", "check"])
+async def test_set_network_policy_passes_other_rpc_errors_to_the_caller(fake, make_env, phase):
+    """HB-45: an error other than DEADLINE_EXCEEDED, on the write or the check, goes to the caller.
+
+    Harbor keeps the old policy as the environment's. A write that fails
+    stores nothing. A check that fails is not retried.
+    """
+    fake.state.features = WAIT
+    if phase == "write":
+        fake.state.egress_set_errors = [grpc.StatusCode.UNAVAILABLE]
+    else:
+        fake.state.egress_check_errors = [grpc.StatusCode.UNAVAILABLE]
+    env = make_env(network_policy=NO_NETWORK, dynamic_network_policy=True)
+    await env.start(force_build=False)
+    try:
+        with pytest.raises(RpcError) as err:
+            await env.set_network_policy(allowlist("pypi.org"))
+        assert err.value.code == grpc.StatusCode.UNAVAILABLE
+        assert env.network_policy == NO_NETWORK
+        if phase == "write":
+            assert fake.state.egress_policies[env.env_id] == DENY_ALL
+            assert checks(fake) == []
+        else:
+            assert fake.state.egress_policies[env.env_id] == web_rules(("pypi.org",))
+            assert checks(fake) == [["pypi.org"]]
+    finally:
+        await env.stop(delete=True)
+
+
+@pytest.mark.parametrize("failure", ["write", "check", "deadline", "no-enforcement"])
+async def test_failed_change_refuses_exec_and_uploads_until_a_change_succeeds(
+    fake, make_env, tmp_path, failure
+):
+    """HB-45: after a failed change, exec and the uploads raise with the change's error.
+
+    Harbor records the error of the change back to the baseline, then runs
+    the verifier without a change because the verifier phase is the
+    baseline. A switch to the policy Harbor recorded makes no call and keeps
+    the refusal. A later change that succeeds ends it. Downloads still work.
+    A server that answers without enforcement did not wait, and fails the
+    change.
+    """
+    fake.state.features = WAIT
+    if failure == "write":
+        fake.state.egress_set_errors = [grpc.StatusCode.UNAVAILABLE]
+    elif failure == "check":
+        fake.state.egress_check_errors = [grpc.StatusCode.UNAVAILABLE]
+    elif failure == "deadline":
+        fake.state.egress_wait_delay = 10
+    else:
+        fake.state.egress_ignore_wait = True
+    work = make_env.work
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.txt").write_text("a")
+    env = make_env(network_policy=NO_NETWORK, dynamic_network_policy=True, network_policy_timeout_sec=2)
+    await env.start(force_build=False)
+    try:
+        assert (await env.exec("echo before > before.txt")).return_code == 0
+        with pytest.raises((RpcError, RuntimeError)) as change:
+            await env.set_network_policy(allowlist("pypi.org"))
+        if failure == "no-enforcement":
+            assert "did not wait for its enforcement" in str(change.value)
+        calls = [
+            lambda: env.exec("echo after > after.txt"),
+            lambda: env.upload_file(src / "a.txt", str(work / "up.txt")),
+            lambda: env.upload_dir(src, str(work / "updir")),
+        ]
+        for call in calls:
+            with pytest.raises(RuntimeError, match="its last network policy change failed") as err:
+                await call()
+            assert str(change.value) in str(err.value)
+        assert not (work / "after.txt").exists() and not (work / "up.txt").exists()
+        await env.download_file(str(work / "before.txt"), tmp_path / "back.txt")
+        assert (tmp_path / "back.txt").read_text() == "before\n"
+        # Harbor's switch back to the recorded policy calls nothing.
+        fake.state.egress_wait_delay = 0
+        fake.state.egress_ignore_wait = False
+        fake.state.egress_calls.clear()
+        await env.set_network_policy(NO_NETWORK)
+        assert fake.state.egress_calls == []
+        with pytest.raises(RuntimeError, match="its last network policy change failed"):
+            await env.exec("true")
+        await env.set_network_policy(allowlist("pypi.org"))
+        assert env.network_policy == allowlist("pypi.org")
+        assert (await env.exec("echo after > after.txt")).return_code == 0
+        await env.upload_file(src / "a.txt", str(work / "up.txt"))
+        assert (work / "up.txt").read_text() == "a"
     finally:
         await env.stop(delete=True)

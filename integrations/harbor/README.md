@@ -282,12 +282,20 @@ the create otherwise. Each switch:
 
 Both steps share one deadline, `network_policy_timeout_sec` (default 30). The
 server ends its wait 1 second before that deadline, so a value under about
-16 seconds fails each switch that waits. At the deadline the trial fails with
+16 seconds fails each switch that waits. At the deadline the switch fails with
 the server's message (the removed hostnames that still resolve) or with the
 added hostnames that did not resolve and their answers. After the server's
-message, and after the check, the new policy stays written. Harbor keeps the
-old policy as the environment's, so a later switch checks the added
-hostnames again.
+message, and after the check, the new policy stays written. Another error of
+the write or the check fails the switch as it is. Harbor keeps the old policy
+as the environment's, so a later switch checks the added hostnames again.
+
+Harbor records the error of a failed switch and goes on. After the agent
+phase it switches back to the baseline, and the verifier phase in the same
+environment is the baseline, so Harbor runs the verifier without another
+switch. Thus after any failed switch, `exec`, `upload_file` and `upload_dir`
+fail with the switch's error until a later switch succeeds. The verifier then
+fails at its first command, and the trial gets no reward. Downloads still
+work, so Harbor collects the agent's logs.
 
 A switch to `public` writes the rules of the server default that the create
 got, read back after the create, or the `*` rules with

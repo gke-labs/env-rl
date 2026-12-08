@@ -25,10 +25,12 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
+import grpc
 import pytest
 
 from .conftest import ALPINE, ECHO_TASK, docker_available
@@ -38,11 +40,11 @@ pytestmark = pytest.mark.skipif(not docker_available(), reason="needs a docker d
 HARBOR = Path(sys.executable).parent / "harbor"
 
 
-async def run_harbor(addr: str, jobs_dir: Path, agent: str, *extra: str, trials: int = 1) -> tuple[list[tuple[dict, Path]], str]:
+async def run_harbor(addr: str, jobs_dir: Path, agent: str, *extra: str, trials: int = 1, task: Path = ECHO_TASK) -> tuple[list[tuple[dict, Path]], str]:
     jobs_dir.mkdir(parents=True, exist_ok=True)
     cmd = [
         str(HARBOR), "run",
-        "-p", str(ECHO_TASK),
+        "-p", str(task),
         "-a", agent,
         "-e", "ate_env_harbor:AteEnvEnvironment",
         "--ek", f"api_url={addr}",
@@ -119,3 +121,45 @@ async def test_no_delete_keeps_the_environment_suspended(docker_fake, tmp_path):
     state = docker_fake.state
     assert len(state.suspends) == 1 and state.deletes == []
     assert len(state.envs) == 1  # serve() removes the container at teardown
+
+
+@pytest.mark.parametrize("shape", ["single-step", "multi-step"])
+async def test_failed_restore_after_the_agent_phase_gives_no_reward(docker_fake, tmp_path, shape):
+    """HB-45: the change back to the baseline fails, and the verifier does not run its tests.
+
+    A `no-network` task whose agent phase allows pypi.org. The change back
+    after the agent phase answers UNAVAILABLE. Harbor records the error and
+    runs the verifier without a change, because the verifier phase is the
+    baseline: Harbor 0.26 for both shapes, Harbor 0.25 for a step of a
+    multi-step task (a single-step trial on 0.25 stops before the verifier).
+    The verifier's first exec raises, so test.sh never runs and the trial
+    has no reward.
+    """
+    task = tmp_path / "task"
+    shutil.copytree(ECHO_TASK, task)
+    toml = task / "task.toml"
+    text = toml.read_text().replace("[environment]\n", '[environment]\nnetwork_mode = "no-network"\n')
+    phase = '[agent]\nnetwork_mode = "allowlist"\nallowed_hosts = ["pypi.org"]\n'
+    if shape == "single-step":
+        toml.write_text(text.replace("[agent]\n", phase))
+    else:
+        step = task / "steps" / "one"
+        step.mkdir(parents=True)
+        for name in ("instruction.md", "tests", "solution"):
+            shutil.move(task / name, step / name)
+        toml.write_text(text + '\n[[steps]]\nname = "one"\n\n[steps.' + phase[1:])
+    state = docker_fake.state
+    state.features = ["rootfs_image", "pty", "egress_policy", "default_egress_policy", "egress_policy_wait"]
+    state.egress_set_errors = [None, grpc.StatusCode.UNAVAILABLE]
+    [(result, _)], text = await run_harbor(
+        docker_fake.addr, tmp_path / "jobs", "oracle", "--ek", "dynamic_network_policy=true", task=task
+    )
+    sets = [c["policy"] for c in state.egress_calls if c["rpc"] == "set"]
+    assert len(sets) == 2 and sets[1].rules == (), diagnose(state, text)
+    # A multi-step trial keeps the step's exception and verifier result per step.
+    parts = [result, *(result.get("step_results") or [])]
+    errors = [p["exception_info"]["exception_message"] for p in parts if p.get("exception_info")]
+    assert any("UNAVAILABLE" in e for e in errors), diagnose(state, text)
+    assert all(reward(p) == set() for p in parts), diagnose(state, text)
+    assert not any("test.sh" in e["command"][-1] for e in state.execs), diagnose(state, text)
+    assert state.envs == {}

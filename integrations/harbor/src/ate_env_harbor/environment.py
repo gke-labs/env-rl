@@ -294,6 +294,9 @@ class AteEnvEnvironment(BaseEnvironment):
         # The rules of the server default a public create got (read back only
         # with dynamic_network_policy).
         self._public_rules: EgressPolicy | None = None
+        # The error of the last network change when it failed; exec and the
+        # uploads refuse to run until a later change succeeds (HB-45).
+        self._network_error: str | None = None
 
     # --- identity and capabilities ---
 
@@ -736,11 +739,26 @@ class AteEnvEnvironment(BaseEnvironment):
         returns. The write waits on the server until each removed hostname
         is blocked inside the environment, then ``check_egress`` waits until
         each added exact hostname resolves. Both share one deadline,
-        ``network_policy_timeout_sec``. At the deadline the new policy stays
-        written and the call raises ``RuntimeError``: a ``TimeoutError``
-        inside Harbor's agent phase would read as the agent's own timeout.
+        ``network_policy_timeout_sec``. At the deadline the call raises
+        ``RuntimeError``: a ``TimeoutError`` inside Harbor's agent phase
+        would read as the agent's own timeout. The server's message says
+        when the new policy is written. After the client's own deadline,
+        the state of the write is unknown. Other errors go to the caller.
+
+        Harbor records the error of the change back to the baseline after
+        the agent phase, and then runs the verifier without a change. Thus
+        after any failed change, ``exec`` and the uploads raise with its
+        error until a later change succeeds.
         """
         env = self._require_started()
+        try:
+            await self._write_network_policy(env, network_policy)
+        except Exception as e:
+            self._network_error = f"{type(e).__name__}: {e}"
+            raise
+        self._network_error = None
+
+    async def _write_network_policy(self, env: Env, network_policy: NetworkPolicy) -> None:
         egress = self._egress_for(network_policy)
         # Against the policy Harbor recorded, which a failed change leaves.
         before = set(_rule_hostnames(self._egress_for(self.network_policy)))
@@ -748,15 +766,33 @@ class AteEnvEnvironment(BaseEnvironment):
         timeout = self._network_policy_timeout
         deadline = time.monotonic() + timeout
         try:
-            await env.set_egress_policy(egress, wait=True, timeout=timeout)
+            update = await env.set_egress_policy(egress, wait=True, timeout=timeout)
         except RpcError as e:
             if e.code != grpc.StatusCode.DEADLINE_EXCEEDED:
                 raise
             raise RuntimeError(
                 f"the egress policy of environment {self._env_id} did not hold within "
-                f"network_policy_timeout_sec={timeout:g}: {e}"
+                f"network_policy_timeout_sec={timeout:g}, and the state of the write is "
+                f"unknown unless the server's message says it is written: {e}"
             ) from e
+        if update.enforcement is None:
+            # A server that ignores wait_for_enforcement returns before the
+            # removed hosts are blocked.
+            raise RuntimeError(
+                f"the egress policy of environment {self._env_id} is written, and the server "
+                "did not wait for its enforcement (no enforcement in the answer); upgrade "
+                "ate-env-api"
+            )
         await self._wait_resolved(env, added, deadline)
+
+    def _require_network(self) -> None:
+        """Refuse a call after a failed network change (HB-45)."""
+        if self._network_error is not None:
+            raise RuntimeError(
+                f"environment {self._env_id} refuses commands and uploads: its last network "
+                f"policy change failed, and the policy it holds is not the one Harbor "
+                f"recorded ({self._network_error})"
+            )
 
     def _egress_for(self, network_policy: NetworkPolicy) -> EgressPolicy:
         """The egress policy a change to ``network_policy`` writes (HB-42, HB-43)."""
@@ -822,6 +858,7 @@ class AteEnvEnvironment(BaseEnvironment):
         user: str | int | None = None,
     ) -> ExecResult:
         handle = self._require_started()
+        self._require_network()
         resolved_user = self._resolve_user(user)
         merged = self._merge_env(env)
         workdir = (
@@ -904,6 +941,7 @@ class AteEnvEnvironment(BaseEnvironment):
 
     async def upload_file(self, source_path: Path | str, target_path: str) -> None:
         handle = self._require_started()
+        self._require_network()
         source = Path(source_path)
         mode = stat.S_IMODE(source.stat().st_mode)
         await self._mkdir(handle, posixpath.dirname(target_path))
@@ -911,6 +949,7 @@ class AteEnvEnvironment(BaseEnvironment):
 
     async def upload_dir(self, source_dir: Path | str, target_dir: str) -> None:
         handle = self._require_started()
+        self._require_network()
         archive = self._scratch_path("upload")
         payload = pack_dir_as_root(source_dir)
         await handle.write_file(archive, payload)

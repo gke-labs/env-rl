@@ -40,7 +40,10 @@ user needs to know across them.
   `set_egress_policy(..., wait=True)` and checks the added hostnames with
   `check_egress`, both under `network_policy_timeout_sec` (default 30). A
   change that removes a host, or follows another within about 15 seconds,
-  takes about 15 seconds. Connections opened before a change stay open. A `public` phase on a `no-network` or `allowlist`
+  takes about 15 seconds. Connections opened before a change stay open. After
+  a failed change, `exec` and the uploads fail with its error until a later
+  change succeeds, so a verifier after a failed change back to the baseline
+  gets no reward. A `public` phase on a `no-network` or `allowlist`
   baseline needs `public_policy=allow-all` (docs/plans/harbor, HB-41 to HB-46).
 - `GetEnvironmentEgressPolicy` returns `matches_server_default`: true when
   the environment's policy allows what the server's default egress policy
