@@ -287,6 +287,13 @@ type chunkedOutput struct {
 // ResourceExhausted.
 func collectChunks(t *testing.T, client ateenvv1alpha.ProcessServiceClient, req *ateenvv1alpha.StreamProcessOutputRequest) chunkedOutput {
 	t.Helper()
+	return collectChunksPaced(t, client, req, 0)
+}
+
+// collectChunksPaced is collectChunks with a pause after each message, for a
+// client that reads slower than the process writes.
+func collectChunksPaced(t *testing.T, client ateenvv1alpha.ProcessServiceClient, req *ateenvv1alpha.StreamProcessOutputRequest, pace time.Duration) chunkedOutput {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	stream, err := client.StreamProcessOutput(ctx, req)
@@ -295,6 +302,7 @@ func collectChunks(t *testing.T, client ateenvv1alpha.ProcessServiceClient, req 
 	}
 	var got chunkedOutput
 	for {
+		time.Sleep(pace)
 		msg, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
 			return got
@@ -464,7 +472,9 @@ func TestStreamProcessOutputAlternatesStreams(t *testing.T) {
 	client := setupTestServer(t)
 	id := sh(t, client, "seq 1 1000000 | head -c 3145728; seq 1 1000000 | head -c 3145728 >&2").GetProcessId()
 	wait(t, client, id)
-	stream, err := client.StreamProcessOutput(context.Background(), &ateenvv1alpha.StreamProcessOutputRequest{ProcessId: id})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stream, err := client.StreamProcessOutput(ctx, &ateenvv1alpha.StreamProcessOutputRequest{ProcessId: id})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -485,13 +495,277 @@ func TestStreamProcessOutputAlternatesStreams(t *testing.T) {
 		}
 	}
 	firstErr, lastOut := slices.Index(order, "err"), -1
-	for i, stream := range order {
-		if stream == "out" {
+	for i, name := range order {
+		if name == "out" {
 			lastOut = i
 		}
 	}
 	if firstErr < 0 || firstErr > lastOut {
 		t.Fatalf("message order %v: stderr waited for the whole stdout backlog", order)
+	}
+}
+
+// TestStreamProcessOutputFollowsWritingProcess follows a process that writes
+// 8 MiB on each stream in parts while a slow client reads. The client gets
+// every byte, the last bytes included, and then one exit message (RS-1).
+func TestStreamProcessOutputFollowsWritingProcess(t *testing.T) {
+	client, tracker := setupTestServerWithTracker(t, DefaultConfig(t.TempDir()))
+	id := sh(t, client, `i=0; while [ $i -lt 8 ]; do
+		seq 1 1000000 | head -c 1048576; seq 2000000 3000000 | head -c 1048576 >&2
+		i=$((i+1)); sleep 0.02
+	done; printf stdout-end; printf stderr-end >&2`).GetProcessId()
+	got := collectChunksPaced(t, client, &ateenvv1alpha.StreamProcessOutputRequest{ProcessId: id, Follow: true}, 5*time.Millisecond)
+	state, err := tracker.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []struct {
+		name, path, end string
+		got             []byte
+	}{
+		{"stdout", state.StdoutPath, "stdout-end", got.stdout},
+		{"stderr", state.StderrPath, "stderr-end", got.stderr},
+	} {
+		spool, err := os.ReadFile(s.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(spool) != 8<<20+len(s.end) || !bytes.HasSuffix(spool, []byte(s.end)) {
+			t.Fatalf("%s spool holds %d bytes", s.name, len(spool))
+		}
+		if !bytes.Equal(s.got, spool) {
+			t.Errorf("%s: got %d bytes, want the %d bytes of the spool", s.name, len(s.got), len(spool))
+		}
+	}
+	if got.exit == nil || got.exit.GetExitCode() != 0 {
+		t.Fatalf("want one exit message with code 0, got %v", got.exit)
+	}
+}
+
+// hookStream is a StreamProcessOutput server stream that records each message
+// and calls onSend before it returns from Send.
+type hookStream struct {
+	grpc.ServerStream
+	ctx    context.Context
+	got    []*ateenvv1alpha.ProcessOutput
+	onSend func()
+}
+
+func (h *hookStream) Context() context.Context { return h.ctx }
+
+func (h *hookStream) Send(msg *ateenvv1alpha.ProcessOutput) error {
+	h.got = append(h.got, msg)
+	h.onSend()
+	return nil
+}
+
+// TestStreamProcessOutputReadsAfterExit checks the read after the exit. The
+// process writes its last bytes and exits while the guest sends an earlier
+// message. Both a follow stream and a follow=false stream, whose first read
+// ended before those bytes, deliver them before the exit message (RS-1,
+// RS-46).
+func TestStreamProcessOutputReadsAfterExit(t *testing.T) {
+	for _, follow := range []bool{true, false} {
+		t.Run(fmt.Sprintf("follow=%v", follow), func(t *testing.T) {
+			tracker, err := NewTracker(DefaultConfig(t.TempDir()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(tracker.Close)
+			gate := filepath.Join(t.TempDir(), "gate")
+			state, err := tracker.Start(StartOptions{Command: []string{
+				"sh", "-c", `printf first; while [ ! -e "$1" ]; do sleep 0.01; done; printf last`, "sh", gate,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(10 * time.Second)
+			for n, _ := spoolSize(state.StdoutPath); n < int64(len("first")); n, _ = spoolSize(state.StdoutPath) {
+				if time.Now().After(deadline) {
+					t.Fatal("the process did not write its first bytes in 10 s")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			stream := &hookStream{ctx: ctx}
+			stream.onSend = func() {
+				if len(stream.got) > 1 {
+					return
+				}
+				// Let the process write its last bytes and exit during the
+				// first Send.
+				if err := os.WriteFile(gate, nil, 0o600); err != nil {
+					t.Error(err)
+				}
+				for !state.Exited() && ctx.Err() == nil {
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
+			if err := NewService(tracker).StreamProcessOutput(&ateenvv1alpha.StreamProcessOutputRequest{ProcessId: state.ProcessID, Follow: follow}, stream); err != nil {
+				t.Fatal(err)
+			}
+			var stdout []byte
+			for i, msg := range stream.got {
+				switch out := msg.GetOutput().(type) {
+				case *ateenvv1alpha.ProcessOutput_Stdout:
+					stdout = append(stdout, out.Stdout...)
+				case *ateenvv1alpha.ProcessOutput_Exit:
+					if i != len(stream.got)-1 {
+						t.Fatalf("exit message at %d of %d messages", i+1, len(stream.got))
+					}
+				default:
+					t.Fatalf("unexpected message %T", out)
+				}
+			}
+			if string(stdout) != "firstlast" {
+				t.Errorf("stdout %q, want %q", stdout, "firstlast")
+			}
+			if _, ok := stream.got[len(stream.got)-1].GetOutput().(*ateenvv1alpha.ProcessOutput_Exit); !ok {
+				t.Errorf("the stream did not end with an exit message")
+			}
+		})
+	}
+}
+
+// TestStreamProcessOutputNoFollowStopsAtFirstSizes checks that a follow=false
+// read stops at the spool sizes of its first read: stderr bytes written while
+// the guest sends stdout stay out of the stream, which ends with no exit
+// message while the process runs (RS-46).
+func TestStreamProcessOutputNoFollowStopsAtFirstSizes(t *testing.T) {
+	tracker, err := NewTracker(DefaultConfig(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+	gate := filepath.Join(t.TempDir(), "gate")
+	state, err := tracker.Start(StartOptions{Command: []string{
+		"sh", "-c", `printf out; printf err >&2; while [ ! -e "$1" ]; do sleep 0.01; done; printf late >&2; sleep 30`, "sh", gate,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tracker.Signal(context.Background(), state.ProcessID, syscall.SIGKILL) })
+	waitSpool := func(path string, n int64) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for size, _ := spoolSize(path); size < n; size, _ = spoolSize(path) {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s holds %d bytes after 10 s, want %d", path, size, n)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	waitSpool(state.StdoutPath, int64(len("out")))
+	waitSpool(state.StderrPath, int64(len("err")))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream := &hookStream{ctx: ctx}
+	stream.onSend = func() {
+		if len(stream.got) > 1 {
+			return
+		}
+		// Let the process write more stderr during the first Send.
+		if err := os.WriteFile(gate, nil, 0o600); err != nil {
+			t.Error(err)
+		}
+		waitSpool(state.StderrPath, int64(len("errlate")))
+	}
+	if err := NewService(tracker).StreamProcessOutput(&ateenvv1alpha.StreamProcessOutputRequest{ProcessId: state.ProcessID}, stream); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr []byte
+	for _, msg := range stream.got {
+		switch out := msg.GetOutput().(type) {
+		case *ateenvv1alpha.ProcessOutput_Stdout:
+			stdout = append(stdout, out.Stdout...)
+		case *ateenvv1alpha.ProcessOutput_Stderr:
+			stderr = append(stderr, out.Stderr...)
+		default:
+			t.Fatalf("unexpected message %T", out)
+		}
+	}
+	if string(stdout) != "out" || string(stderr) != "err" {
+		t.Errorf("got stdout %q and stderr %q, want %q and %q", stdout, stderr, "out", "err")
+	}
+}
+
+// TestStreamProcessOutputNoFollowEndsWhileWriting reads with follow false a
+// process that writes 1 MiB every 10 ms to a spool without a cap, slower than
+// the process writes. The stream ends with no exit message after at most the
+// bytes spooled at its first read, which start at offset 0 and equal the spool
+// (RS-46).
+func TestStreamProcessOutputNoFollowEndsWhileWriting(t *testing.T) {
+	cfg := DefaultConfig(t.TempDir())
+	cfg.MaxLogBytes = 0
+	client, tracker := setupTestServerWithTracker(t, cfg)
+	id := sh(t, client, "while :; do yes stdout-line | head -c 1048576; sleep 0.01; done").GetProcessId()
+	t.Cleanup(func() {
+		_, _ = client.SignalProcess(context.Background(), &ateenvv1alpha.SignalProcessRequest{
+			ProcessId: id, Signal: ateenvv1alpha.Signal_SIGNAL_KILL,
+		})
+	})
+	state, err := tracker.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := func() int64 {
+		t.Helper()
+		n, err := spoolSize(state.StdoutPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for size() < 3<<20 {
+		if time.Now().After(deadline) {
+			t.Fatalf("spool holds %d bytes after 10 s, want 3 MiB", size())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	before := size()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	stream, err := client.StreamProcessOutput(ctx, &ateenvv1alpha.StreamProcessOutputRequest{ProcessId: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []byte
+	bound := int64(-1) // the spool size once the first message arrived
+	for {
+		msg, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("stream recv after %d bytes: %v", len(got), err)
+		}
+		if bound < 0 {
+			bound = size()
+		}
+		out, ok := msg.GetOutput().(*ateenvv1alpha.ProcessOutput_Stdout)
+		if !ok {
+			t.Fatalf("unexpected message %T after %d bytes", msg.GetOutput(), len(got))
+		}
+		got = append(got, out.Stdout...)
+		if int64(len(got)) > bound {
+			t.Fatalf("got %d bytes, more than the %d bytes spooled at the first read", len(got), bound)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if int64(len(got)) < before {
+		t.Fatalf("got %d bytes, want at least the %d bytes spooled before the read", len(got), before)
+	}
+	spool, err := os.ReadFile(state.StdoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, spool[:len(got)]) {
+		t.Fatalf("the %d bytes differ from the start of the spool", len(got))
 	}
 }
 

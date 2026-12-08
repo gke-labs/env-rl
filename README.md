@@ -934,7 +934,7 @@ Manages process execution, I/O streaming, and signals inside the environment con
 | --- | ----------- |
 | `StartProcess` | Launches a process (optionally with a stdin pipe, a PTY and a timeout) and returns the `Process` resource |
 | `GetProcess` | Retrieves the process state, exit code, `timed_out` flag, and timestamps |
-| `StreamProcessOutput` | Streams stdout and stderr chunks of at most 1 MiB each from the requested byte offsets; with `follow`, ends with an `exit` message carrying the final `Process` |
+| `StreamProcessOutput` | Streams stdout and stderr chunks of at most 1 MiB each from the requested byte offsets; with `follow`, ends with an `exit` message carrying the final `Process`; without it, stops at the output spooled when the read starts, with the `exit` message once the process has exited |
 | `WriteProcessInput` | Streams bytes to the process's stdin; a message with `close` sends EOF |
 | `SignalProcess` | Delivers a POSIX signal (`TERM`, `INT`, `KILL`, `USR1`, ...) to the process group |
 | `ResizeProcess` | Sets the terminal rows and columns of a process started with a PTY and delivers `SIGWINCH` to its foreground process group |

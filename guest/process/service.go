@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"os"
 
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
@@ -143,6 +144,20 @@ func (s *Service) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputRequ
 		stream: stream,
 		stdout: req.GetStdoutOffset(),
 		stderr: req.GetStderrOffset(),
+		// An end of -1 reads to the end of the spool.
+		stdoutEnd: -1,
+		stderrEnd: -1,
+	}
+	if !req.GetFollow() {
+		// A snapshot read stops at the spool sizes of its first read, so a
+		// process that writes faster than the client reads cannot keep it open
+		// (RS-46).
+		if cursor.stdoutEnd, err = spoolSize(state.StdoutPath); err != nil {
+			return err
+		}
+		if cursor.stderrEnd, err = spoolSize(state.StderrPath); err != nil {
+			return err
+		}
 	}
 
 	for {
@@ -155,7 +170,9 @@ func (s *Service) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputRequ
 
 		if state.Exited() {
 			// The reaper flushed the spool before marking the process exited;
-			// pick up anything written after our last read, then finish.
+			// pick up anything written after our last read, then finish. The
+			// spool no longer grows, so this read has no bound.
+			cursor.stdoutEnd, cursor.stderrEnd = -1, -1
 			if err := cursor.flush(); err != nil {
 				return err
 			}
@@ -182,21 +199,37 @@ type outputCursor struct {
 	stream grpc.ServerStreamingServer[ateenvv1alpha.ProcessOutput]
 	stdout int64
 	stderr int64
+	// stdoutEnd and stderrEnd stop the reads at that offset. -1 means the end
+	// of the spool.
+	stdoutEnd int64
+	stderrEnd int64
+}
+
+// spoolSize returns the size of a spool file, 0 when it does not exist yet.
+func spoolSize(path string) (int64, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, status.Errorf(codes.Internal, "reading %s: %v", path, err)
+	}
+	return info.Size(), nil
 }
 
 // flush sends the spooled output after each offset in messages of at most
 // maxSpoolRead bytes, one read of stdout and then one of stderr per round, so a
 // busy stdout does not hold back stderr. It returns once both reads of a round
-// reach the end of their spool (RS-1, RS-2).
+// reach the end of their spool or their end offset (RS-1, RS-2, RS-46).
 func (c *outputCursor) flush() error {
 	for {
-		stdoutN, err := c.send(c.state.StdoutPath, &c.stdout, "stdout", func(data []byte) *ateenvv1alpha.ProcessOutput {
+		stdoutN, err := c.send(c.state.StdoutPath, &c.stdout, c.stdoutEnd, "stdout", func(data []byte) *ateenvv1alpha.ProcessOutput {
 			return &ateenvv1alpha.ProcessOutput{Output: &ateenvv1alpha.ProcessOutput_Stdout{Stdout: data}}
 		})
 		if err != nil {
 			return err
 		}
-		stderrN, err := c.send(c.state.StderrPath, &c.stderr, "stderr", func(data []byte) *ateenvv1alpha.ProcessOutput {
+		stderrN, err := c.send(c.state.StderrPath, &c.stderr, c.stderrEnd, "stderr", func(data []byte) *ateenvv1alpha.ProcessOutput {
 			return &ateenvv1alpha.ProcessOutput{Output: &ateenvv1alpha.ProcessOutput_Stderr{Stderr: data}}
 		})
 		if err != nil {
@@ -208,12 +241,18 @@ func (c *outputCursor) flush() error {
 	}
 }
 
-// send reads one spool from *offset, sends the bytes as one message, advances
-// *offset and returns the number of bytes read.
-func (c *outputCursor) send(path string, offset *int64, name string, msg func([]byte) *ateenvv1alpha.ProcessOutput) (int, error) {
+// send reads one spool from *offset up to end (-1 for no end), sends the bytes
+// as one message, advances *offset and returns the number of bytes read.
+func (c *outputCursor) send(path string, offset *int64, end int64, name string, msg func([]byte) *ateenvv1alpha.ProcessOutput) (int, error) {
+	if end >= 0 && *offset >= end {
+		return 0, nil
+	}
 	data, next, err := ReadSpool(path, *offset)
 	if err != nil {
 		return 0, status.Errorf(codes.Internal, "reading %s: %v", name, err)
+	}
+	if end >= 0 && next > end {
+		data, next = data[:end-*offset], end
 	}
 	if len(data) > 0 {
 		if err := c.stream.Send(msg(data)); err != nil {

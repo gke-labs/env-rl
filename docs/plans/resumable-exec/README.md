@@ -1,7 +1,7 @@
 # Plan: resumable exec streams
 
 Status: proposal, 2026-12-07, checked against `main` at `27f4031` and Substrate `v1.0.0`. The
-criteria are rows `RS-1` to `RS-45` of [acceptance-criteria.md](./acceptance-criteria.md), all open.
+criteria are rows `RS-1` to `RS-46` of [acceptance-criteria.md](./acceptance-criteria.md), all open.
 Decisions `RS-A` to `RS-I` are proposals until the review, and `RS-J` is decided. Issue: the
 "Resumable exec streams" item of the production-readiness issue #44.
 
@@ -287,6 +287,12 @@ its own (for example `stream_process_async` with `errors="replace"`, `substrate_
 can now see a multibyte character split across two messages, as they already could at any 4 KiB pipe
 boundary.
 
+A `follow=false` read stops at the sizes of the two spools at its first read. Otherwise a process
+that writes 1 MiB or more per round, faster than the client reads, keeps the read open until it
+exits, and `ShellRequest.Poll` with it. When the process exits during the read, the guest reads the
+rest of the spools, which no longer grow, and sends the `exit` message, as a read of an exited
+process does.
+
 ### StartProcess stays unretried
 
 `Run` and `shell()` send one `StartProcess` and do not retry it. The resume starts only once a
@@ -398,7 +404,8 @@ Proposed, to be decided in the review:
   `ProcessLostError`, Python `ProcessLostError`) that still matches not-found in both SDKs, with no
   partial result.
 - **RS-F:** The raw output streams do not resume.
-- **RS-G:** The guest reads and sends at most 1 MiB per message.
+- **RS-G:** The guest reads and sends at most 1 MiB per message. A `follow=false` read stops at the
+  spool sizes of its first read.
 - **RS-H:** A follow stream ends itself 4 minutes after the open, never before its response headers,
   and reopens outside the budget. `ate-env-api` sends the headers once the guest stream opens.
   Against an older server the window starts with the first message.
@@ -440,8 +447,8 @@ Decided in the review (2026-12-07):
 
 One change per pull request:
 
-1. Guest: bounded reads (`RS-1`, `RS-2`). Independent, and should land first so task images carry
-   it.
+1. Guest: bounded reads (`RS-1`, `RS-2`, `RS-46`). Independent, and should land first so task images
+   carry it.
 2. Go SDK: the resume helper in `Run`, the `Poll` output read and `Process.Wait`, the
    `ProcessLostError` type and its `Retryable` rule, the span attribute, the parity vector file and
    its Go test, and the `go_only` span vector (`RS-3` to `RS-17`, `RS-28`, `RS-39`, the Go halves of

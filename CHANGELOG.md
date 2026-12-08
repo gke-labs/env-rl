@@ -1160,8 +1160,10 @@ user needs to know across them.
   receive limit. Offsets keep their meaning, and clients that concatenate the
   messages get the same bytes. A caller that decodes each message on its own
   can see a multibyte character split across two messages, as it already
-  could at a pipe boundary. Task images need the new guest
-  (docs/plans/resumable-exec, RS-1, RS-2, #44).
+  could at a pipe boundary. A read with `follow` false stops at the spool
+  sizes of its first read, so a process that writes faster than the client
+  reads cannot keep it open. Task images need the new guest
+  (docs/plans/resumable-exec, RS-1, RS-2, RS-46, #44).
 - swebench-loader: with the default `-trajectory`, `render-plan` and `run`
   check the kind of every selected instance (#10). Only `command` rows run
   `command-default`, and a mix of `command` rows and another kind fails
