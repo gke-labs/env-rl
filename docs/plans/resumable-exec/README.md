@@ -289,9 +289,10 @@ boundary.
 
 A `follow=false` read stops at the sizes of the two spools at its first read. Otherwise a process
 that writes 1 MiB or more per round, faster than the client reads, keeps the read open until it
-exits, and `ShellRequest.Poll` with it. When the process exits during the read, the guest reads the
-rest of the spools, which no longer grow, and sends the `exit` message, as a read of an exited
-process does.
+exits. The bound protects the direct `follow=false` reads, Go `Process.Output` and Python
+`Process.output()`. `ShellRequest.Poll` reads only after the process exited, so its read always
+ends. When the process exits during the read, the guest reads the rest of the spools, which no
+longer grow, and sends the `exit` message, as a read of an exited process does.
 
 ### StartProcess stays unretried
 
