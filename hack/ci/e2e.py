@@ -438,7 +438,9 @@ def check_mh4_pod_security_restricted(target: KindTarget, ate_env: Path, imgs: d
 
     A server-side dry run of each into a fresh namespace with the restricted
     enforce and warn labels and no pods must print no warning: the namespace
-    has no worker pods, so each warning there is about these Deployments.
+    has no worker pods, so each warning there is about these Deployments. A
+    control Deployment without a securityContext runs first and must draw a
+    warning.
     """
     lib.step(f"MH-4: dry-running the Deployments into namespace/{PSS_NS} under Pod Security restricted...")
     kctl = ["kubectl", f"--context={target.context}"]
@@ -474,11 +476,46 @@ def check_mh4_pod_security_restricted(target: KindTarget, ate_env: Path, imgs: d
             docs = deployment_docs(manifest)
             if len(docs) != 1:
                 raise RuntimeError(f"MH-4: {len(docs)} Deployments in the {name} manifest, want 1")
-            res = lib.run(*kctl, "apply", "--dry-run=server", "-f", "-", input=docs[0])
-            if warnings := kubectl_warnings(res.stderr):
+        # Negative control: a Deployment without the context must draw a
+        # warning, else the namespace does not check anything.
+        control = dry_run_deployment(kctl, MH4_CONTROL, json.dumps(control_deployment(imgs["api"])))
+        if not control:
+            raise RuntimeError(f"MH-4: the {MH4_CONTROL} Deployment without a securityContext drew no warning in namespace/{PSS_NS}")
+        for name, manifest in rendered.items():
+            if warnings := dry_run_deployment(kctl, name, deployment_docs(manifest)[0]):
                 raise RuntimeError(f"MH-4: the {name} Deployment draws warnings under restricted:\n" + "\n".join(warnings))
     finally:
         lib.run(*kctl, "delete", "namespace", PSS_NS, "--wait=false", check=False)
+
+
+MH4_CONTROL = "mh4-control"
+
+
+def control_deployment(image: str) -> dict:
+    """Returns a Deployment for PSS_NS with no securityContext, the negative
+    control of MH-4."""
+    labels = {"app": MH4_CONTROL}
+    return {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {"name": MH4_CONTROL, "namespace": PSS_NS},
+        "spec": {
+            "selector": {"matchLabels": labels},
+            "template": {"metadata": {"labels": labels}, "spec": {"containers": [{"name": MH4_CONTROL, "image": image}]}},
+        },
+    }
+
+
+def dry_run_deployment(kctl: list[str], name: str, doc: str) -> list[str]:
+    """Dry-runs one Deployment in PSS_NS on the server, prints its result line
+    and returns the warnings. With -n kubectl rejects a manifest for another
+    namespace."""
+    res = lib.run(*kctl, "-n", PSS_NS, "apply", "--dry-run=server", "-f", "-", input=doc)
+    warnings = kubectl_warnings(res.stderr)
+    lib.step(f"  {name}: {res.stdout.strip()}, {len(warnings)} warning(s)")
+    for w in warnings:
+        lib.step(f"    {w}")
+    return warnings
 
 
 def security_context_problems(pod: dict) -> list[str]:
@@ -504,6 +541,10 @@ def security_context_problems(pod: dict) -> list[str]:
             problems.append(f"container {name} capabilities are {caps}, want drop [ALL] and no add")
         if "runAsUser" in csc:
             problems.append(f"container {name} sets runAsUser")
+        if csc.get("runAsNonRoot") is False:
+            problems.append(f"container {name} runAsNonRoot is false")
+        if "seccompProfile" in csc and (csc["seccompProfile"] or {}).get("type") != "RuntimeDefault":
+            problems.append(f"container {name} seccompProfile is not RuntimeDefault")
     return problems
 
 

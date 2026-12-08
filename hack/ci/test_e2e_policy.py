@@ -208,6 +208,10 @@ def _mutated(path: list, value) -> dict:
 
 def test_mh5_a_restricted_pod_has_no_problems():
     assert e2e.security_context_problems(RESTRICTED_POD) == []
+    # A container may repeat the pod's settings.
+    same = _mutated(["spec", "containers", 0, "securityContext", "runAsNonRoot"], True)
+    same["spec"]["containers"][0]["securityContext"]["seccompProfile"] = {"type": "RuntimeDefault"}
+    assert e2e.security_context_problems(same) == []
 
 
 @pytest.mark.parametrize("path,value,want", [
@@ -220,6 +224,8 @@ def test_mh5_a_restricted_pod_has_no_problems():
     (["spec", "containers", 0, "securityContext", "capabilities"], {"drop": ["NET_RAW"]}, "capabilities"),
     (["spec", "containers", 0, "securityContext", "runAsUser"], 65532, "container ate-env-api sets runAsUser"),
     (["spec", "containers", 0, "securityContext"], None, "readOnlyRootFilesystem"),
+    (["spec", "containers", 0, "securityContext", "runAsNonRoot"], False, "container ate-env-api runAsNonRoot is false"),
+    (["spec", "containers", 0, "securityContext", "seccompProfile"], {"type": "Unconfined"}, "container ate-env-api seccompProfile"),
 ])
 def test_mh5_each_difference_is_a_problem(path, value, want):
     problems = e2e.security_context_problems(_mutated(path, value))
@@ -242,12 +248,16 @@ def test_mh4_any_warning_counts_also_a_grouped_one():
     assert e2e.kubectl_warnings("deployment.apps/ate-env-api created (server dry run)\n") == []
 
 
+CONTROL_WARNING = 'Warning: would violate PodSecurity "restricted:latest": allowPrivilegeEscalation != false\n'
+
+
 class _Kubectl:
     """Stands in for lib.run in the MH-4 check: renders one Deployment per
-    manifest and answers the dry run with the stderr it is given."""
+    manifest and answers the dry run with the stderr it is given, and the
+    dry run of the control Deployment with control_stderr."""
 
-    def __init__(self, dry_run_stderr: str, pods: str = ""):
-        self.dry_run_stderr, self.pods = dry_run_stderr, pods
+    def __init__(self, dry_run_stderr: str, pods: str = "", control_stderr: str = CONTROL_WARNING):
+        self.dry_run_stderr, self.pods, self.control_stderr = dry_run_stderr, pods, control_stderr
         self.calls: list[tuple] = []
 
     def __call__(self, *argv, input=None, check=True, **_kw):
@@ -258,20 +268,22 @@ class _Kubectl:
         elif "get" in argv:
             out = self.pods
         elif "--dry-run=server" in argv:
-            err = self.dry_run_stderr
+            out = "deployment.apps/x created (server dry run)\n"
+            err = self.control_stderr if e2e.MH4_CONTROL in input else self.dry_run_stderr
         return subprocess.CompletedProcess(list(argv), 0, stdout=out, stderr=err)
 
 
-def _run_mh4(monkeypatch, fake: _Kubectl):
+def _run_mh4(monkeypatch, fake: _Kubectl, steps: list | None = None):
     monkeypatch.setattr(e2e.lib, "run", fake)
-    monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
+    monkeypatch.setattr(e2e.lib, "step", lambda msg: (steps if steps is not None else []).append(msg))
     target = SimpleNamespace(context="kind-test", cluster_name="test")
     e2e.check_mh4_pod_security_restricted(target, Path("ate-env"), {"api": "a", "worker": "w", "reporter": "r"})
 
 
 def test_mh4_passes_without_warnings_and_labels_and_deletes_the_namespace(monkeypatch):
-    fake = _Kubectl("deployment.apps/x created (server dry run)\n")
-    _run_mh4(monkeypatch, fake)
+    fake = _Kubectl("")
+    steps: list[str] = []
+    _run_mh4(monkeypatch, fake, steps)
     assert fake.calls[0][0][2:4] == ("wait", "--for=delete")
     ns = json.loads(fake.calls[1][1])
     assert ns["metadata"]["labels"] == {
@@ -279,7 +291,30 @@ def test_mh4_passes_without_warnings_and_labels_and_deletes_the_namespace(monkey
         "pod-security.kubernetes.io/warn": "restricted",
     }
     dry_runs = [c for c in fake.calls if "--dry-run=server" in c[0]]
-    assert len(dry_runs) == 2 and all("kind: Deployment" in c[1] for c in dry_runs)
+    assert len(dry_runs) == 3 and all("kind: Deployment" in c[1] or '"kind": "Deployment"' in c[1] for c in dry_runs)
+    # The control runs first, and each render and dry run names the namespace.
+    renders = [c[0] for c in fake.calls if "manifest" in c[0]]
+    assert len(renders) == 2 and all(r[r.index("--namespace") + 1] == e2e.PSS_NS for r in renders)
+    assert e2e.MH4_CONTROL in dry_runs[0][1]
+    assert all(c[0][2:4] == ("-n", e2e.PSS_NS) for c in dry_runs)
+    # Each dry run prints its result line.
+    results = [s for s in steps if "(server dry run)" in s]
+    assert [s.split(":")[0].strip() for s in results] == [e2e.MH4_CONTROL, "ate-env-api", "ate-env-reporter"]
+    assert "1 warning(s)" in results[0] and all("0 warning(s)" in s for s in results[1:])
+    assert fake.calls[-1][0][2:4] == ("delete", "namespace")
+
+
+def test_mh4_control_names_the_namespace_and_has_no_security_context():
+    dep = e2e.control_deployment("img")
+    assert dep["metadata"]["namespace"] == e2e.PSS_NS
+    pod = dep["spec"]["template"]["spec"]
+    assert "securityContext" not in pod and all("securityContext" not in c for c in pod["containers"])
+
+
+def test_mh4_fails_when_the_control_draws_no_warning(monkeypatch):
+    fake = _Kubectl("", control_stderr="")
+    with pytest.raises(RuntimeError, match="MH-4: the mh4-control Deployment"):
+        _run_mh4(monkeypatch, fake)
     assert fake.calls[-1][0][2:4] == ("delete", "namespace")
 
 

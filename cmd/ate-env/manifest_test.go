@@ -2471,6 +2471,10 @@ func checkRestrictedSecurityContext(t *testing.T, pod corev1.PodSpec) {
 			t.Errorf("container %s: capabilities = %+v, want drop [ALL] and no add", c.Name, sc.Capabilities)
 		case sc.RunAsUser != nil:
 			t.Errorf("container %s: runAsUser = %d, want unset", c.Name, *sc.RunAsUser)
+		case sc.RunAsNonRoot != nil && !*sc.RunAsNonRoot:
+			t.Errorf("container %s: runAsNonRoot = false overrides the pod", c.Name)
+		case sc.SeccompProfile != nil && sc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault:
+			t.Errorf("container %s: seccompProfile = %+v overrides the pod, want unset or RuntimeDefault", c.Name, sc.SeccompProfile)
 		}
 	}
 }
