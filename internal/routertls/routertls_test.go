@@ -666,3 +666,37 @@ func TestServingConfigWarnsOnInvalidCertificate(t *testing.T) {
 	write(expired)
 	check("expired on reload", now.Add(-24*time.Hour))
 }
+
+// TestServingConfigWarnsWhenServedCertificateExpires checks CA-2: a served
+// certificate that expires while the server runs, with no change of the
+// files, logs the validity warning once, at the next handshake.
+func TestServingConfigWarnsWhenServedCertificateExpires(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	notAfter := now.Add(2 * time.Second)
+	path := filepath.Join(t.TempDir(), "bundle.pem")
+	if err := os.WriteFile(path, selfSigned(t, now.Add(-time.Hour), notAfter), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	cfg, err := routertls.ServingConfig(path, path, logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.GetCertificate(&tls.ClientHelloInfo{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) != 0 {
+		t.Fatalf("a valid certificate logged %q", logs)
+	}
+	time.Sleep(time.Until(notAfter.Add(1100 * time.Millisecond)))
+	for range 3 {
+		if _, err := cfg.GetCertificate(&tls.ClientHelloInfo{}); err != nil {
+			t.Fatalf("GetCertificate: %v", err)
+		}
+	}
+	want := notAfter.UTC().Format(time.RFC3339)
+	if len(logs) != 1 || !strings.Contains(logs[0], path) || !strings.Contains(logs[0], want) {
+		t.Errorf("logs = %q, want one line naming %s and %s", logs, path, want)
+	}
+}

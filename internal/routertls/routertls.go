@@ -328,6 +328,8 @@ type servingCert struct {
 	certInfo, keyInfo os.FileInfo
 	cert              *tls.Certificate
 	lastErr           string
+	// warned is set once the validity warning is logged for cert.
+	warned bool
 }
 
 func (s *servingCert) get() (*tls.Certificate, error) {
@@ -339,6 +341,7 @@ func (s *servingCert) get() (*tls.Certificate, error) {
 		keyInfo, err = os.Stat(s.keyFile)
 	}
 	if err == nil && s.cert != nil && unchanged(certInfo, s.certInfo) && unchanged(keyInfo, s.keyInfo) {
+		s.warnIfInvalid()
 		return s.cert, nil
 	}
 	var cert tls.Certificate
@@ -357,16 +360,28 @@ func (s *servingCert) get() (*tls.Certificate, error) {
 			s.lastErr = err.Error()
 			s.logf("%v; keeping the last good certificate", err)
 		}
+		s.warnIfInvalid()
 		return s.cert, nil
 	}
-	s.certInfo, s.keyInfo, s.cert, s.lastErr = certInfo, keyInfo, &cert, ""
-	// Clients refuse such a certificate, and the log line helps an operator
-	// find a rotation that stopped.
-	if now := time.Now(); cert.Leaf != nil && (now.After(cert.Leaf.NotAfter) || now.Before(cert.Leaf.NotBefore)) {
-		s.logf("routertls: WARNING: serving certificate %s is valid from %s to %s, not now; clients refuse the handshake",
-			s.certFile, cert.Leaf.NotBefore.UTC().Format(time.RFC3339), cert.Leaf.NotAfter.UTC().Format(time.RFC3339))
-	}
+	s.certInfo, s.keyInfo, s.cert, s.lastErr, s.warned = certInfo, keyInfo, &cert, "", false
+	s.warnIfInvalid()
 	return s.cert, nil
+}
+
+// warnIfInvalid logs once per loaded certificate when it is expired or not
+// yet valid: at load, or at the first handshake after it expires while the
+// files do not change. Clients refuse such a certificate, and the log line
+// helps an operator find a rotation that stopped. Called with mu held.
+func (s *servingCert) warnIfInvalid() {
+	leaf := s.cert.Leaf
+	if s.warned || leaf == nil {
+		return
+	}
+	if now := time.Now(); now.After(leaf.NotAfter) || now.Before(leaf.NotBefore) {
+		s.warned = true
+		s.logf("routertls: WARNING: serving certificate %s is valid from %s to %s, not now; clients refuse the handshake",
+			s.certFile, leaf.NotBefore.UTC().Format(time.RFC3339), leaf.NotAfter.UTC().Format(time.RFC3339))
+	}
 }
 
 // verifyPeer verifies the server's certificate chain against roots, for

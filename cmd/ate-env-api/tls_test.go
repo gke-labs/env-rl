@@ -433,7 +433,8 @@ func TestCA1TLSListenerRequestsNoClientCert(t *testing.T) {
 
 // TestCA1HandshakeTimeLimit checks CA-1: the -listen server limits the TLS
 // handshake and the headers of an HTTP/1.1 request to
-// listenReadHeaderTimeout and sets no ReadTimeout or WriteTimeout. With a
+// listenReadHeaderTimeout (10 s) and sets no ReadTimeout, WriteTimeout or
+// IdleTimeout. With a
 // short limit, a client that connects and sends nothing is disconnected,
 // and a request body that streams for longer than the limit completes over
 // h2 and HTTP/1.1.
@@ -444,14 +445,14 @@ func TestCA1HandshakeTimeLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if listenReadHeaderTimeout <= 0 {
-		t.Fatalf("listenReadHeaderTimeout = %v, want a limit", listenReadHeaderTimeout)
+	if listenReadHeaderTimeout != 10*time.Second {
+		t.Fatalf("listenReadHeaderTimeout = %v, want 10s as CA-1 states", listenReadHeaderTimeout)
 	}
 	for name, cfg := range map[string]*tls.Config{"TLS": tlsCfg, "plaintext": nil} {
 		srv := newHTTPServer("127.0.0.1:0", http.NotFoundHandler(), 0, cfg)
-		if srv.ReadHeaderTimeout != listenReadHeaderTimeout || srv.ReadTimeout != 0 || srv.WriteTimeout != 0 {
-			t.Errorf("%s: ReadHeaderTimeout %v, ReadTimeout %v, WriteTimeout %v; want %v, 0, 0",
-				name, srv.ReadHeaderTimeout, srv.ReadTimeout, srv.WriteTimeout, listenReadHeaderTimeout)
+		if srv.ReadHeaderTimeout != listenReadHeaderTimeout || srv.ReadTimeout != 0 || srv.WriteTimeout != 0 || srv.IdleTimeout != 0 {
+			t.Errorf("%s: ReadHeaderTimeout %v, ReadTimeout %v, WriteTimeout %v, IdleTimeout %v; want %v, 0, 0, 0",
+				name, srv.ReadHeaderTimeout, srv.ReadTimeout, srv.WriteTimeout, srv.IdleTimeout, listenReadHeaderTimeout)
 		}
 	}
 
