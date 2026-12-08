@@ -132,18 +132,26 @@ does.
 - `LookaheadWarmer(fleet, egress_policy=P)` sizes only the pools of `P`. A trainer with several
   policies runs one warmer per policy.
 - The `run()` strategies warm and unwarm, per window, the pool of each image and effective key among
-  the window's tasks.
+  the window's tasks. The fleet keeps the task count of each pool as tasks load and are added, so a
+  window's warm builds no key of the loaded tasks. They warm through `warm_images`, so a caller that
+  wraps it still sees each window: one call for a window of one key, as before, and for a window of
+  several keys one call per policy and replica count, with the pools sized together.
 
 ### Recycle
 
-`recycle` returns a sandbox to the pool of its effective policy. A sandbox whose policy was changed
-through `SandboxHandle.set_egress_policy` or `set_egress_policy_async` is deleted instead: its
-policy no longer matches its pool, and restoring the pool's policy before the next claim has the
-same propagation window as a set on claim. The handle marks itself changed before the RPC, so a set
-that raises after the server stored the policy still counts. This holds for `SandboxFleet.recycle`,
-`AsyncSandboxFleet.recycle`, `SandboxHandle.recycle` and `SandboxHandle.recycle_async` (covering
-both `_release_sync` and `_release_async`). A change made outside the handle (with
-`Client.set_egress_policy`) is not seen. The handle docs say so.
+`recycle` returns a sandbox to the pool of its effective policy. The driver computes the key once,
+when it makes the instance, and keeps it on `RawSandboxInstance.egress_policy_key`: a key computed
+again at release would follow a list in the caller's policy object that changed after the create,
+and a later claim would get a sandbox with more access than its policy permits. A sandbox whose
+policy was changed through `SandboxHandle.set_egress_policy` or `set_egress_policy_async` is deleted
+instead: its policy no longer matches its pool, and restoring the pool's policy before the next
+claim has the same propagation window as a set on claim. The handle marks itself changed before the
+RPC, so a set that raises after the server stored the policy still counts. This holds for
+`SandboxFleet.recycle`, `AsyncSandboxFleet.recycle`, `SandboxHandle.recycle` and
+`SandboxHandle.recycle_async` (covering both `_release_sync` and `_release_async`), and the fleet
+records the delete as a `release` phase. A change made outside the handle (with
+`Client.set_egress_policy`, or with `handle.runtime.set_egress_policy`, which skips the handle) is
+not seen. The handle docs say so.
 
 ### Per-phase changes
 

@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import enum
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -634,6 +634,26 @@ def _egress_policy_key(policy: EgressPolicy | None) -> EgressPolicy | None:
     return _egress_policy_from_pb(env_pb2.EgressPolicy(rules=rules))
 
 
+def _task_pools(tasks: Iterable[Any]) -> list[tuple[str, EgressPolicy | None]]:
+    """The pool (image, policy key) of each task, in task order.
+
+    The key of each policy object is built once per call: tasks that share
+    one object (the usual shape of a trainer with one policy) cost one key.
+    """
+    keys: dict[int, EgressPolicy | None] = {}
+    out = []
+    for t in tasks:
+        policy = t.egress_policy
+        if policy is None:
+            key = None
+        elif id(policy) in keys:
+            key = keys[id(policy)]
+        else:
+            key = keys[id(policy)] = _egress_policy_key(policy)
+        out.append((t.image, key))
+    return out
+
+
 def _egress_policy_update_from_pb(
     pb: env_pb2.SetEnvironmentEgressPolicyResponse,
 ) -> EgressPolicyUpdate:
@@ -841,6 +861,13 @@ class RawSandboxInstance:
     rootfs_image: str | None = None
     # The egress policy of the create, None for a create without one (FL-20).
     egress_policy: EgressPolicy | None = None
+    # The key of egress_policy, computed once here: a recycle pools the
+    # sandbox by this key, not by a key computed again from a policy object
+    # whose lists the caller can change after the create (FL-27).
+    egress_policy_key: EgressPolicy | None = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.egress_policy_key = _egress_policy_key(self.egress_policy)
 
 
 @dataclass
@@ -864,7 +891,7 @@ class FleetPlan:
         self.entries = entries
         self._by_pool = {(e.image, _egress_policy_key(e.egress_policy)): e for e in entries}
 
-    def for_image(self, image: str, egress_policy: EgressPolicy | None = None) -> PlanEntry | None:
+    def for_image(self, image: str, *, egress_policy: EgressPolicy | None = None) -> PlanEntry | None:
         """The entry of ``image`` and ``egress_policy``'s key; None means the
         tasks without a policy."""
         return self._by_pool.get((image, _egress_policy_key(egress_policy)))

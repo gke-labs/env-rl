@@ -471,6 +471,21 @@ async def test_fl23_acquire_claims_only_from_the_pool_of_its_policy(fake_stack):
     await asyncio.to_thread(_run)
 
 
+def test_fl23_mock_claims_only_from_the_pool_of_its_policy():
+    # FL-23 on the mock driver: a policy task claims warm only from the pool
+    # of its key, not from the pool without a policy.
+    fleet = SandboxFleet(driver=MockBackendDriver())
+    try:
+        fleet.warm_image(IMG, 2)
+        assert fleet.acquire(Task(id="p1", image=IMG, egress_policy=PYPI)).claim_source == "mock"
+        fleet.warm_image(IMG, 1, egress_policy=PYPI)
+        assert (fleet.acquire(Task(id="p2", image=IMG, egress_policy=PYPI)).claim_source
+                == "warm_pool")
+        assert fleet.acquire(Task(id="n", image=IMG)).claim_source == "warm_pool"
+    finally:
+        fleet.teardown()
+
+
 async def test_fl23_claim_makes_no_egress_policy_call(fake_stack, monkeypatch):
     # FL-23: a warm claim of a policy pool sets and reads no egress policy.
     client, _fakes = fake_stack
@@ -562,6 +577,12 @@ async def test_fl25_pool_calls_act_on_one_policy_pool(fake_stack):
             fleet.set_pool_replicas(IMG, 3, egress_policy=PYPI)
             assert fleet.pool_size(IMG, egress_policy=PYPI) == 3
             assert fleet.pool_size(IMG) == 1
+            # A shrink of the policy pool leaves the pool without a policy.
+            fleet.set_pool_replicas(IMG, 3)
+            fleet.set_pool_replicas(IMG, 1, egress_policy=PYPI)
+            assert fleet.pool_size(IMG, egress_policy=PYPI) == 1
+            assert fleet.pool_size(IMG) == 3
+            fleet.set_pool_replicas(IMG, 3, egress_policy=PYPI)
             fleet.set_pool_replicas(IMG, 0)
             assert fleet.pool_size(IMG) == 0
             assert fleet.pool_size(IMG, egress_policy=PYPI) == 3
@@ -710,6 +731,47 @@ async def test_fl27_handle_recycle_returns_to_the_pool_of_its_policy(fake_stack)
     await asyncio.to_thread(_run)
 
 
+async def test_fl27_recycle_pools_by_the_key_of_the_create(fake_stack):
+    # FL-27: the pool of a recycle is the key of the policy at create, also
+    # when the caller changes a hostnames list of its policy object after.
+    client, fakes = fake_stack
+
+    def _run() -> None:
+        fleet = _fleet(client)
+        try:
+            hosts = ["pypi.org", "github.com"]
+            both = EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=hosts)),))
+            h = fleet.acquire(Task(id="a", image=IMG, egress_policy=both))
+            hosts.remove("github.com")
+            fleet.recycle(h)
+            stored = fakes.environments.egress_policies[("ate-env", h.sandbox_id)]
+            assert sorted(stored.rules[0].https.hostnames) == ["github.com", "pypi.org"]
+            both_now = EgressPolicy(rules=(_https("pypi.org", "github.com"),))
+            assert fleet.pool_size(IMG, egress_policy=both_now) == 1
+            assert fleet.pool_size(IMG, egress_policy=PYPI) == 0
+            again = fleet.acquire(Task(id="p", image=IMG, egress_policy=PYPI))
+            assert again.claim_source == "cold_create"
+            assert again.sandbox_id != h.sandbox_id
+            fleet.release(again)
+        finally:
+            fleet.close()
+
+    await asyncio.to_thread(_run)
+
+
+def _recorded_phases(observer) -> list[str]:
+    """The names of the phases ``observer`` records from now on."""
+    names: list[str] = []
+    record = observer.record_phase
+
+    def _record(name, dur, **kw):
+        names.append(name)
+        record(name, dur, **kw)
+
+    observer.record_phase = _record
+    return names
+
+
 async def test_fl28_recycle_deletes_a_sandbox_whose_policy_changed(fake_stack):
     # FL-28: SandboxFleet.recycle and SandboxHandle.recycle delete a sandbox
     # whose policy the handle changed, with or without a policy at create.
@@ -722,7 +784,10 @@ async def test_fl28_recycle_deletes_a_sandbox_whose_policy_changed(fake_stack):
             b = fleet.acquire(Task(id="b", image=IMG))
             a.set_egress_policy(EgressPolicy())
             b.set_egress_policy(GITHUB)
+            phases = _recorded_phases(fleet._obs)
             fleet.recycle(a)
+            # The fleet records the delete as a release, not a recycle.
+            assert "release" in phases and "recycle" not in phases
             b.recycle()
             for h in (a, b):
                 assert ("ate-env", h.sandbox_id) not in fakes.environments.environments
@@ -765,7 +830,10 @@ async def test_fl28_async_recycle_deletes_after_policy_change(fake_stack):
         await a.set_egress_policy_async(GITHUB)
         with pytest.raises(InvalidArgumentError):
             await b.set_egress_policy_async(REFUSED)
+        phases = _recorded_phases(fleet.observer)
         await fleet.recycle(a)
+        # The fleet records the delete as a release, not a recycle.
+        assert "release" in phases and "recycle" not in phases
         await b.recycle_async()
         for h in (a, b):
             assert ("ate-env", h.sandbox_id) not in fakes.environments.environments

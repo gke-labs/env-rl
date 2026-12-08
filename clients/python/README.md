@@ -245,7 +245,10 @@ a recycle returns the sandbox to that pool. `warm_images`, `warm_image`,
 `egress_policy=` to pick the pool. Without it they act on the pool of tasks
 without a policy, so a fleet that sets no policy works as before. A server
 that refuses a policy fails the acquire or the warm call with
-`SandboxStartError`.
+`SandboxStartError`. Each different policy is a pool of its own, and each pool
+gets at least one replica, which `max_concurrent` does not limit: 50 tasks of
+one image with 50 different policies plan 50 replicas, where one policy plans
+`max_concurrent` of them.
 
 `set_egress_policy` returns an `EgressPolicyUpdate` with the stored `policy`.
 It returns once the server stored the policy, and a running environment applies
@@ -276,8 +279,10 @@ A fleet's `SandboxHandle` has `set_egress_policy`, `get_egress_policy` and
 `check_egress`, with `_async` forms, which call these on the handle's
 environment. They raise `NotImplementedError` on the mock backend.
 After a set on the handle, also one that raised, a recycle deletes the sandbox
-instead of pooling it. A change made with `Client.set_egress_policy` is not seen
-by the handle.
+instead of pooling it. A change made outside these methods is not seen by the
+handle, and a recycle pools that sandbox in the pool of its first policy:
+`Client.set_egress_policy` on the environment, and
+`handle.runtime.set_egress_policy`, which skips the handle.
 
 `check_egress` resolves hostnames from inside the environment and returns one
 `EgressHostCheck` per hostname. `result == "nxdomain"` means that the policy

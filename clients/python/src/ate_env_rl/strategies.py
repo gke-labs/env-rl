@@ -27,7 +27,7 @@ from .handle import SandboxHandle
 from .observability import null_observer, repo_family
 from .telemetry.metrics import status_of
 from .telemetry.trace_recorder import current_slot_wait_s, task_context
-from .types import EgressPolicy, Task, _egress_policy_key
+from .types import EgressPolicy, Task, _egress_policy_key, _task_pools
 
 logger = logging.getLogger("ate_env_rl.strategies")
 
@@ -134,15 +134,51 @@ def _window_pools(tasks: list[Task]) -> list[tuple[str, EgressPolicy | None]]:
     """The pools of a window's tasks, in task order: one (image, policy) per
     image and effective policy key, with the policy of its first task (FL-34)."""
     pools: dict[tuple[str, EgressPolicy | None], EgressPolicy | None] = {}
-    for t in tasks:
-        pools.setdefault((t.image, _egress_policy_key(t.egress_policy)), t.egress_policy)
+    for t, pool in zip(tasks, _task_pools(tasks)):
+        pools.setdefault(pool, t.egress_policy)
     return [(img, policy) for (img, _key), policy in pools.items()]
 
 
 def _warm_window(fleet: Any, tasks: list[Task]) -> None:
     """Warm the pool of each image and policy among a window's tasks, sized
-    together."""
-    fleet._warm_pools(_window_pools(tasks), wait=True)
+    together, through the public ``fleet.warm_images`` (FL-34).
+
+    A window of one policy key makes the one ``warm_images(images)`` call it
+    made before pools per policy, so a caller that wraps ``warm_images`` (as
+    the agent-sandbox-rl window test does) still sees every window. A window
+    of several keys sizes its pools together, as one window of one key is
+    sized, and makes one ``warm_images`` call per policy and replica count.
+    """
+    pools = _window_pools(tasks)
+    by_policy: dict[Any, tuple[EgressPolicy | None, list[str]]] = {}
+    for img, policy in pools:
+        by_policy.setdefault(_egress_policy_key(policy), (policy, []))[1].append(img)
+    if len(by_policy) == 1:
+        [(policy, images)] = by_policy.values()
+        _warm_images(fleet, images, policy)
+        return
+    sized = fleet._size_pools(
+        fleet._pool_counts()[0], [(img, _egress_policy_key(p)) for img, p in pools]
+    )
+    groups: dict[tuple[Any, int], tuple[EgressPolicy | None, list[str]]] = {}
+    for img, policy in pools:
+        key = _egress_policy_key(policy)
+        groups.setdefault((key, sized[(img, key)]), (policy, []))[1].append(img)
+    for (_key, replicas), (policy, images) in groups.items():
+        _warm_images(fleet, images, policy, replicas=replicas)
+
+
+def _warm_images(
+    fleet: Any, images: list[str], policy: EgressPolicy | None, replicas: int | None = None
+) -> None:
+    """``fleet.warm_images`` with ``egress_policy`` only when there is one, so
+    a fleet whose ``warm_images`` has no such keyword keeps working."""
+    kwargs: dict[str, Any] = {"wait": True}
+    if replicas is not None:
+        kwargs["replicas"] = replicas
+    if policy is not None:
+        kwargs["egress_policy"] = policy
+    fleet.warm_images(images, **kwargs)
 
 
 def _unwarm_window(fleet: Any, tasks: list[Task]) -> None:

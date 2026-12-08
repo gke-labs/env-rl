@@ -2224,7 +2224,7 @@ class SubstrateBackendDriver(BackendDriver):
                 pool_key = (
                     instance.template_id,
                     instance.rootfs_image,
-                    _egress_policy_key(instance.egress_policy),
+                    instance.egress_policy_key,
                 )
                 with self._lock:
                     pooled = self._may_pool(teardowns)

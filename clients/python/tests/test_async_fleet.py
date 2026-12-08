@@ -356,6 +356,12 @@ async def test_fl35_async_pool_calls_per_policy(fake_stack):
         await fleet.set_pool_replicas(POL_IMG, 2, egress_policy=PYPI)
         assert fleet.pool_size(POL_IMG, egress_policy=PYPI) == 2
         assert fleet.pool_size(POL_IMG) == 1
+        # A shrink of the policy pool leaves the pool without a policy.
+        await fleet.set_pool_replicas(POL_IMG, 3)
+        await fleet.set_pool_replicas(POL_IMG, 1, egress_policy=PYPI)
+        assert fleet.pool_size(POL_IMG, egress_policy=PYPI) == 1
+        assert fleet.pool_size(POL_IMG) == 3
+        await fleet.set_pool_replicas(POL_IMG, 2, egress_policy=PYPI)
         await fleet.set_pool_replicas(POL_IMG, 0)
         assert fleet.pool_size(POL_IMG) == 0
         assert fleet.pool_size(POL_IMG, egress_policy=PYPI) == 2

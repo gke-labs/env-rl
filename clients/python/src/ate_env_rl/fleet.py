@@ -60,6 +60,7 @@ from .types import (
     Task,
     TeardownReport,
     _egress_policy_key,
+    _task_pools,
 )
 
 logger = logging.getLogger("ate_env_rl.fleet")
@@ -199,6 +200,16 @@ def _egress_kwargs(policy: EgressPolicy | None) -> dict[str, Any]:
     return {"egress_policy": policy}
 
 
+def _tally_pools(
+    tasks: Sequence[Task], tally: dict[_Pool, int], policies: dict[_Pool, EgressPolicy | None]
+) -> None:
+    """Add each task to the count of its pool (image, policy key), and set a
+    new pool's policy to the policy of its first task."""
+    for t, pool in zip(tasks, _task_pools(tasks)):
+        tally[pool] = tally.get(pool, 0) + 1
+        policies.setdefault(pool, t.egress_policy)
+
+
 def _readiness_per_image(pools: dict[_Pool, tuple[int | None, int]]) -> dict[str, PoolReadiness]:
     """One PoolReadiness per image from the (ready, target) of each of its pools.
 
@@ -247,6 +258,12 @@ class SandboxFleet:
         self.config = config or FleetConfig()
         self.run_id = self.config.run_id or uuid.uuid4().hex[:12]
         self._tasks: list[Task] = []
+        # Task count per pool (image, policy key) of self._tasks, and each
+        # pool's policy (the policy of its first task), kept by load_tasks
+        # and add_tasks, so a warm call does not build the key of each task
+        # again (FL-24, FL-34).
+        self._pool_tally: dict[_Pool, int] = {}
+        self._pool_policies: dict[_Pool, EgressPolicy | None] = {}
         self._task_ids: set[str] = set()
         self._image_to_template: dict[str, tuple[str, str | None]] = {}
         self._plan: FleetPlan | None = None
@@ -439,9 +456,13 @@ class SandboxFleet:
         repeated = self._repeated_ids(normalized)
         if repeated:
             raise ValueError(f"Task ids repeated: {repeated}")
+        tally: dict[_Pool, int] = {}
+        policies: dict[_Pool, EgressPolicy | None] = {}
+        _tally_pools(normalized, tally, policies)
         with self._lock:
             self._tasks = normalized
             self._task_ids = {t.id for t in normalized}
+            self._pool_tally, self._pool_policies = tally, policies
         self._replan_if_planned()
         logger.info("Fleet loaded %d tasks (%d unique images)",
                     len(normalized), len(self.image_counts()))
@@ -466,12 +487,18 @@ class SandboxFleet:
         if not new:
             return new
         ids = [t.id for t in new]
+        tally: dict[_Pool, int] = {}
+        policies: dict[_Pool, EgressPolicy | None] = {}
+        _tally_pools(new, tally, policies)
         with self._lock:
             dupes = sorted(set(self._repeated_ids(new)) | (set(ids) & self._task_ids))
             if dupes:
                 raise ValueError(f"Task ids already in the fleet or repeated: {dupes}")
             self._tasks.extend(new)
             self._task_ids.update(ids)
+            for pool, n in tally.items():
+                self._pool_tally[pool] = self._pool_tally.get(pool, 0) + n
+                self._pool_policies.setdefault(pool, policies[pool])
             total = len(self._tasks)
         self._replan_if_planned()
         logger.debug("Fleet added %d tasks (%d total)", len(new), total)
@@ -507,16 +534,10 @@ class SandboxFleet:
 
     def _pool_counts(self) -> tuple[dict[_Pool, int], dict[_Pool, EgressPolicy | None]]:
         """Task count per pool (image, policy key), and each pool's policy:
-        the policy of its first task (FL-24)."""
-        counts: dict[_Pool, int] = collections.defaultdict(int)
-        policies: dict[_Pool, EgressPolicy | None] = {}
+        the policy of its first task (FL-24). Kept by load_tasks and
+        add_tasks, so no key is built here."""
         with self._lock:
-            tasks = list(self._tasks)
-        for t in tasks:
-            pool = (t.image, _egress_policy_key(t.egress_policy))
-            counts[pool] += 1
-            policies.setdefault(pool, t.egress_policy)
-        return dict(counts), policies
+            return dict(self._pool_tally), dict(self._pool_policies)
 
     def preflight(self) -> None:
         """Run backend connectivity, permissions, and capacity checks."""

@@ -456,9 +456,11 @@ class SandboxHandle:
 
         A later recycle deletes the sandbox instead of pooling it, also when
         this call raised (FL-28): its policy may no longer match its pool's.
-        A change made outside the handle (``Client.set_egress_policy``) is
-        not seen, and a recycle pools that sandbox. So is a set that starts
-        after a recycle of this handle began.
+        A change made outside this method is not seen, and a recycle pools
+        that sandbox in the pool of its first policy: ``Client.set_egress_policy``
+        (or ``Env.set_egress_policy``) on the environment, and
+        ``handle.runtime.set_egress_policy``, which skips the handle. So is a
+        set that starts after a recycle of this handle began.
         """
         self._egress_policy_changed = True
         return self.runtime.set_egress_policy(policy, wait=wait, timeout=timeout)

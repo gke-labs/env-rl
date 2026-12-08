@@ -158,3 +158,78 @@ def test_fl34_window_pools_share_max_concurrent():
     fleet.run(dummy_process_fn, concurrency=2)
     replicas = {(img, k): r for ev, img, k, r in driver.events if ev == "warm"}
     assert replicas == {("img-a", None): 2, ("img-b", _egress_policy_key(PYPI)): 2}
+
+
+@pytest.mark.parametrize("strategy", ["sliding", "pipelined"])
+def test_fl34_strategies_warm_through_warm_images(monkeypatch, strategy: str):
+    # FL-34: the strategies warm each window through the public warm_images,
+    # one call for a window of one policy key, so a caller that wraps it
+    # (agent-sandbox-rl's window test) still sees every window. A window of
+    # several keys makes one call per policy and replica count, sized together.
+    tasks = [Task(id=f"a{i}", image="img-a") for i in range(4)] + [
+        Task(id=f"b{i}", image="img-b", egress_policy=PYPI) for i in range(4)
+    ] + [Task(id="c0", image="img-c"), Task(id="d0", image="img-d")]
+    fleet = SandboxFleet(
+        FleetConfig(backend="mock", strategy=strategy, batch_size=2, max_concurrent=4,
+                    max_warmpool_replicas=8),
+        driver=MockBackendDriver(),
+    )
+    fleet.load_tasks(tasks)
+    calls = []
+    warm_images = fleet.warm_images
+
+    def _recording(images, **kw):
+        calls.append((list(images), _egress_policy_key(kw.get("egress_policy")),
+                      kw.get("replicas")))
+        warm_images(images, **kw)
+
+    monkeypatch.setattr(fleet, "warm_images", _recording)
+    fleet.run(dummy_process_fn, concurrency=2)
+    # Two images per window (batch_size): img-a and img-b share max_concurrent.
+    assert calls == [
+        (["img-a"], None, 2),
+        (["img-b"], _egress_policy_key(PYPI), 2),
+        (["img-c", "img-d"], None, None),
+    ]
+
+
+def _key_builds(monkeypatch) -> list[int]:
+    """Counts each policy key the SDK builds (one proto conversion each)."""
+    import ate_env_rl.types as types_mod
+
+    builds = [0]
+    to_pb = types_mod._egress_policy_to_pb
+
+    def _counting(policy):
+        builds[0] += 1
+        return to_pb(policy)
+
+    monkeypatch.setattr(types_mod, "_egress_policy_to_pb", _counting)
+    return builds
+
+
+def test_fl34_sliding_run_builds_each_task_key_a_bounded_number_of_times(monkeypatch):
+    # FL-34: the per-pool task counts are kept as tasks load, so a window's
+    # warm does not build the key of every loaded task again. load_tasks
+    # builds one key per policy object, _pool_counts none, and the keys of
+    # a sliding run grow with the tasks, not with tasks times windows.
+    builds = _key_builds(monkeypatch)
+
+    def _run(images: int) -> int:
+        tasks = [Task(id=f"t{i}", image=f"img-{i % images}", egress_policy=PYPI)
+                 for i in range(2 * images)]
+        fleet = SandboxFleet(
+            FleetConfig(backend="mock", strategy="sliding", window_size=2, preflight=False),
+            driver=MockBackendDriver(),
+        )
+        builds[0] = 0
+        fleet.load_tasks(tasks)
+        assert builds[0] == 1
+        fleet._pool_counts()
+        assert builds[0] == 1
+        builds[0] = 0
+        fleet.run(dummy_process_fn)
+        return builds[0]
+
+    small, big = _run(20), _run(40)
+    assert big <= 2 * small + 10, (small, big)

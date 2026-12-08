@@ -51,17 +51,12 @@ user needs to know across them.
   `FleetPlan.for_image` takes it too. Without it they act on the pool of tasks
   without a policy. A claim takes only from the pool of its task's policy, a
   recycle returns the sandbox to that pool, and `wait_pools_ready` waits for
-  each pool of an image. Its `PoolReadiness.ready` caps each pool's count at
-  that pool's target, also for an image with one pool, where it reported the
-  whole pool before. `acquired_count(image)`, `pool_size(image)` and
-  `FleetPlan.for_image(image)` cover only the tasks without a policy, and
-  `plan().entries` can hold an image once per policy. After
-  `SandboxHandle.set_egress_policy`, a recycle deletes the sandbox. A create
-  that sends a policy and that the server refuses with `InvalidArgumentError`
-  raises `SandboxStartError` at once: the acquire after one create, and the
-  warm fill without starting more creates. A create without a policy keeps
-  its retries. The `sliding` and `pipelined` strategies warm each window's
-  pools per policy, sized together. `BackendDriver.warm_pool`, `resize_pool`,
+  each pool of an image. `plan().entries` can hold an image once per policy.
+  After `SandboxHandle.set_egress_policy`, a recycle deletes the sandbox. The
+  `sliding` and `pipelined` strategies warm each window's pools per policy,
+  sized together, through `warm_images`. Each different policy is a pool with
+  at least one replica, which `max_concurrent` does not limit. Three changes
+  of current behavior are under Changed. `BackendDriver.warm_pool`, `resize_pool`,
   `unwarm_pool` and `pool_size` take an `egress_policy` keyword, which the
   fleet passes only for a pool with a policy
   (docs/plans/fleet-sdk/egress-policy.md, FL-22 to FL-29, FL-34, FL-35).
@@ -227,6 +222,16 @@ user needs to know across them.
   name fails at container create. The README's "Upgrading a live deployment"
   keeps your own Deployment changes with a kustomize patch or a
   `kubectl patch` of the context alone (MH-1 to MH-5).
+- Python fleet, with the warm pools per egress policy above
+  (docs/plans/fleet-sdk/egress-policy.md, FL-25, FL-26, FL-29):
+  `PoolReadiness.ready` from `wait_pools_ready` caps each pool's count at that
+  pool's target, also for an image with one pool, where it reported the whole
+  pool before. `acquired_count(image)`, `pool_size(image)` and
+  `FleetPlan.for_image(image)` without `egress_policy=` count only the tasks
+  without a policy. A create that sends a policy and that the server refuses
+  with `InvalidArgumentError` raises `SandboxStartError` at once: the acquire
+  after one create, and the warm fill without starting more creates. A create
+  without a policy keeps its retries.
 - Harbor provider (breaking): a `public` task gets the server's default
   egress policy. On an `ate-env-api` that does not list the feature
   `default_egress_policy`, `start` now fails before the image build and the
