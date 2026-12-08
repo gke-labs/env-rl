@@ -295,7 +295,8 @@ func unchanged(st, old os.FileInfo) bool {
 // does not parse or match fails at startup. Each handshake checks both
 // files and parses them again after either changed, so a rotation needs no
 // restart. A change that does not parse or match keeps the last good
-// certificate, and logf reports each new error once.
+// certificate, and logf reports each new error once. A certificate that is
+// expired or not yet valid still loads, and logf reports it at each load.
 func ServingConfig(certFile, keyFile string, logf func(format string, args ...any)) (*tls.Config, error) {
 	switch {
 	case certFile == "":
@@ -359,6 +360,12 @@ func (s *servingCert) get() (*tls.Certificate, error) {
 		return s.cert, nil
 	}
 	s.certInfo, s.keyInfo, s.cert, s.lastErr = certInfo, keyInfo, &cert, ""
+	// Clients refuse such a certificate, and the log line helps an operator
+	// find a rotation that stopped.
+	if now := time.Now(); cert.Leaf != nil && (now.After(cert.Leaf.NotAfter) || now.Before(cert.Leaf.NotBefore)) {
+		s.logf("routertls: WARNING: serving certificate %s is valid from %s to %s, not now; clients refuse the handshake",
+			s.certFile, cert.Leaf.NotBefore.UTC().Format(time.RFC3339), cert.Leaf.NotAfter.UTC().Format(time.RFC3339))
+	}
 	return s.cert, nil
 }
 

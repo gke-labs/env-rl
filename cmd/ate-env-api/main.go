@@ -252,7 +252,7 @@ func main() {
 	var listenerTLS *tls.Config
 	if *tlsCertFile != "" {
 		if listenerTLS, err = routertls.ServingConfig(*tlsCertFile, *tlsKeyFile, log.Printf); err != nil {
-			log.Fatalf("-tls-cert-file: %v", err)
+			log.Fatalf("-tls-cert-file and -tls-key-file: %v", err)
 		}
 	}
 	if *egressCacheTTL < 0 {
@@ -680,12 +680,19 @@ func grpcServerOptions(callerAuth *apiservice.BearerAuth, metrics *telemetry.Met
 // queue in the client before ate-env-api sees them.
 const DefaultMaxConcurrentStreams = 4096
 
+// listenReadHeaderTimeout bounds the TLS handshake and the headers of each
+// HTTP/1.1 request on the -listen listener, so a client that connects and
+// sends nothing does not hold a goroutine. The server sets no ReadTimeout or
+// WriteTimeout: those would end long gRPC streams and port-proxy tunnels.
+const listenReadHeaderTimeout = 10 * time.Second
+
 // newHTTPServer serves handler on addr over HTTP/1.1 (for /healthz and the
 // /v1alpha/ HTTP endpoints) and HTTP/2 (for the gRPC services) on one
 // listener, allowing maxStreams concurrent HTTP/2 streams per client
 // connection (Go's default when maxStreams <= 0). With tlsConfig the server
 // speaks TLS only (serve it with ServeTLS); without it, HTTP/2 is
-// unencrypted (h2c).
+// unencrypted (h2c). The handshake and HTTP/1.1 request headers have
+// listenReadHeaderTimeout each.
 func newHTTPServer(addr string, handler http.Handler, maxStreams int, tlsConfig *tls.Config) *http.Server {
 	var protocols http.Protocols
 	protocols.SetHTTP1(true)
@@ -695,10 +702,11 @@ func newHTTPServer(addr string, handler http.Handler, maxStreams int, tlsConfig 
 		protocols.SetUnencryptedHTTP2(true)
 	}
 	srv := &http.Server{
-		Addr:      addr,
-		Handler:   handler,
-		Protocols: &protocols,
-		TLSConfig: tlsConfig,
+		Addr:              addr,
+		Handler:           handler,
+		Protocols:         &protocols,
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: listenReadHeaderTimeout,
 	}
 	if maxStreams > 0 {
 		srv.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: maxStreams}

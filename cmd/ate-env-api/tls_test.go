@@ -22,6 +22,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"flag"
 	"io"
 	"net"
@@ -40,6 +41,7 @@ import (
 	"github.com/agent-substrate/env/internal/internaltest/fakerouter"
 	"github.com/agent-substrate/env/internal/internaltest/testcerts"
 	"github.com/agent-substrate/env/internal/portproxy"
+	"github.com/agent-substrate/env/internal/routertls"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -400,6 +402,119 @@ func TestCA1TLSListenerRefusesPlaintext(t *testing.T) {
 	}
 }
 
+// TestCA1TLSListenerRequestsNoClientCert checks CA-1 through main: the TLS
+// listener does not request a client certificate, in TLS 1.2 or 1.3. The
+// mTLS authenticator (CA-5) changes this with -tls-client-ca-file.
+func TestCA1TLSListenerRequestsNoClientCert(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+	ca := testcerts.NewAuthority(t, "test CA")
+	certFile, keyFile := writePair(t, t.TempDir(), "serving", ca.Server(t, apiServerName))
+	p := startMain(t, "-listen=127.0.0.1:0", "-ateapi="+startControl(t), "-tls-cert-file="+certFile, "-tls-key-file="+keyFile)
+	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+		var requested atomic.Bool
+		cfg := clientTLS(ca)
+		cfg.MinVersion, cfg.MaxVersion = version, version
+		cfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			requested.Store(true)
+			return &tls.Certificate{}, nil
+		}
+		conn, err := tls.Dial("tcp", p.addr, cfg)
+		if err != nil {
+			t.Fatalf("%s handshake: %v", tls.VersionName(version), err)
+		}
+		conn.Close()
+		if requested.Load() {
+			t.Errorf("%s: the listener requested a client certificate", tls.VersionName(version))
+		}
+	}
+}
+
+// TestCA1HandshakeTimeLimit checks CA-1: the -listen server limits the TLS
+// handshake and the headers of an HTTP/1.1 request to
+// listenReadHeaderTimeout and sets no ReadTimeout or WriteTimeout. With a
+// short limit, a client that connects and sends nothing is disconnected,
+// and a request body that streams for longer than the limit completes over
+// h2 and HTTP/1.1.
+func TestCA1HandshakeTimeLimit(t *testing.T) {
+	ca := testcerts.NewAuthority(t, "test CA")
+	certFile, keyFile := writePair(t, t.TempDir(), "serving", ca.Server(t, apiServerName))
+	tlsCfg, err := routertls.ServingConfig(certFile, keyFile, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if listenReadHeaderTimeout <= 0 {
+		t.Fatalf("listenReadHeaderTimeout = %v, want a limit", listenReadHeaderTimeout)
+	}
+	for name, cfg := range map[string]*tls.Config{"TLS": tlsCfg, "plaintext": nil} {
+		srv := newHTTPServer("127.0.0.1:0", http.NotFoundHandler(), 0, cfg)
+		if srv.ReadHeaderTimeout != listenReadHeaderTimeout || srv.ReadTimeout != 0 || srv.WriteTimeout != 0 {
+			t.Errorf("%s: ReadHeaderTimeout %v, ReadTimeout %v, WriteTimeout %v; want %v, 0, 0",
+				name, srv.ReadHeaderTimeout, srv.ReadTimeout, srv.WriteTimeout, listenReadHeaderTimeout)
+		}
+	}
+
+	const limit = 200 * time.Millisecond
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newHTTPServer(lis.Addr().String(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		io.WriteString(w, string(b))
+	}), 0, tlsCfg)
+	srv.ReadHeaderTimeout = limit
+	go func() { _ = srv.ServeTLS(lis, "", "") }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	conn, err := net.Dial("tcp", lis.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	start := time.Now()
+	_ = conn.SetReadDeadline(start.Add(5 * time.Second))
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Error("a silent client got data")
+	} else if ne := net.Error(nil); errors.As(err, &ne) && ne.Timeout() {
+		t.Errorf("a silent client stayed connected for 5s with a %v limit", limit)
+	}
+
+	for proto, major := range map[string]int{"h2": 2, "http/1.1": 1} {
+		var protocols http.Protocols
+		if major == 2 {
+			protocols.SetHTTP2(true)
+		} else {
+			protocols.SetHTTP1(true)
+		}
+		client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: clientTLS(ca), Protocols: &protocols}}
+		pr, pw := io.Pipe()
+		go func() {
+			for range 5 {
+				time.Sleep(limit)
+				if _, err := pw.Write([]byte("x")); err != nil {
+					return
+				}
+			}
+			pw.Close()
+		}()
+		resp, err := client.Post("https://"+lis.Addr().String()+"/", "application/octet-stream", pr)
+		if err != nil {
+			t.Fatalf("%s: a body that streams for %v: %v", proto, 5*limit, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(b) != "xxxxx" || resp.ProtoMajor != major {
+			t.Errorf("%s: %d %q over %s, want 200 \"xxxxx\"", proto, resp.StatusCode, b, resp.Proto)
+		}
+	}
+}
+
 // TestCA1TLSCredentialBundle checks CA-1: one file that holds the chain and
 // the key serves as both -tls-cert-file and -tls-key-file, as the podcert
 // credential bundle does.
@@ -444,8 +559,8 @@ func TestCA1TLSFlagErrors(t *testing.T) {
 		"key alone":      {[]string{"-tls-key-file=" + keyFile}, "-tls-cert-file and -tls-key-file must be set together"},
 		"missing cert":   {[]string{"-tls-cert-file=" + missing, "-tls-key-file=" + keyFile}, "no such file"},
 		"missing key":    {[]string{"-tls-cert-file=" + certFile, "-tls-key-file=" + missing}, "no such file"},
-		"cert not PEM":   {[]string{"-tls-cert-file=" + garbage, "-tls-key-file=" + keyFile}, "-tls-cert-file"},
-		"key not PEM":    {[]string{"-tls-cert-file=" + certFile, "-tls-key-file=" + garbage}, "-tls-cert-file"},
+		"cert not PEM":   {[]string{"-tls-cert-file=" + garbage, "-tls-key-file=" + keyFile}, "-tls-cert-file and -tls-key-file: "},
+		"key not PEM":    {[]string{"-tls-cert-file=" + certFile, "-tls-key-file=" + garbage}, "-tls-cert-file and -tls-key-file: "},
 		"pair not match": {[]string{"-tls-cert-file=" + certFile, "-tls-key-file=" + otherKey}, "does not match"},
 	} {
 		t.Run(name, func(t *testing.T) {
