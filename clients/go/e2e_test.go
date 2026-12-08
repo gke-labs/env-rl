@@ -1659,8 +1659,9 @@ const (
 
 // e2eEgressEnv creates an environment from ATE_ENV_ROOTFS_IMAGE with policy,
 // waits until it serves, and deletes it when the test ends. It skips without
-// ATE_ENV_API_TARGET or ATE_ENV_ROOTFS_IMAGE.
-func e2eEgressEnv(t *testing.T, policy *ateenvv1alpha.EgressPolicy) *env.Env {
+// ATE_ENV_API_TARGET or ATE_ENV_ROOTFS_IMAGE, and fails when the server does
+// not list egress_policy or one of features.
+func e2eEgressEnv(t *testing.T, policy *ateenvv1alpha.EgressPolicy, features ...string) *env.Env {
 	t.Helper()
 	target := strings.TrimSpace(os.Getenv("ATE_ENV_API_TARGET"))
 	if target == "" {
@@ -1683,8 +1684,10 @@ func e2eEgressEnv(t *testing.T, policy *ateenvv1alpha.EgressPolicy) *env.Env {
 	if err != nil {
 		t.Fatalf("ServerInfo: %v", err)
 	}
-	if !slices.Contains(info.GetFeatures(), "egress_policy") {
-		t.Fatalf("the server does not list the feature egress_policy: %v", info.GetFeatures())
+	for _, feature := range append([]string{"egress_policy"}, features...) {
+		if !slices.Contains(info.GetFeatures(), feature) {
+			t.Fatalf("the server does not list the feature %s: %v", feature, info.GetFeatures())
+		}
 	}
 	sb, err := c.Create(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{
 		Id:           "goe2e-eg-" + e2eRandomHex(t, 4),
@@ -1802,7 +1805,9 @@ func TestEG18E2ESetEgressPolicyLive(t *testing.T) {
 // wait_for_enforcement returns, and a CheckEnvironmentEgress right after it
 // reports nxdomain for that host.
 func TestEG47E2EWaitThenCheckDNS(t *testing.T) {
-	sb := e2eEgressEnv(t, e2ePassthroughPolicy(e2eEgressAllowedHost))
+	// A server without the wait refuses WaitForEnforcement with
+	// InvalidArgument, thus read its feature first.
+	sb := e2eEgressEnv(t, e2ePassthroughPolicy(e2eEgressAllowedHost), "egress_policy_wait")
 	ctx := t.Context()
 	// The host resolving first shows DNS works, thus the nxdomain below
 	// comes from the change.
