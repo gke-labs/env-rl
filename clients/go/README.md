@@ -179,13 +179,17 @@ inside the environment. It does not check connections. For them it waits `max(TT
 write that removes access, or after the old policy's last update when it was updated after its
 create, with the operator's `--egress-policy-cache-ttl` as TTL (15 seconds with the default). That
 covers new connections when the flag matches the gateway. The probes do not wake a suspended
-environment. The client adds no deadline: the server ends the wait at 60 seconds, or 1 second before
-the caller's deadline, with `codes.DeadlineExceeded`, and a guest that predates `NetworkService`
-wraps `ErrFailedPrecondition`. The policy stays written in both cases. A second call with the same
-policy probes nothing and still waits out the time condition of the first, so check DNS with
-`CheckEgress`. Connections opened before the change stay open: run a phase that must have none in a
-new environment created with the narrower policy. Check the feature `egress_policy_wait` first: an
-older server refuses the option with `ErrInvalidArgument`.
+environment: on an environment that is not running, the wait rests on the time condition alone and
+confirms no DNS answer. `Enforcement.ProbedHostnames` lists the hostnames the server sent to the
+guest: none when the environment was not running, and each answered NXDOMAIN unless the environment
+stopped running during the wait. The client adds no deadline: the server ends the wait at 60
+seconds, or 1 second before the caller's deadline, with `codes.DeadlineExceeded`. When the server
+probes, the error for a guest that predates `NetworkService` wraps `ErrFailedPrecondition`. The
+policy stays written in both cases. A second call with the same policy probes nothing and still
+waits out the time condition of the first, so check DNS with `CheckEgress`. Connections opened
+before the change stay open: run a phase that must have none in a new environment created with the
+narrower policy. Check the feature `egress_policy_wait` first: an older server refuses the option
+with `ErrInvalidArgument`.
 
 `CheckEgress` (on `Client` and on `Env`) resolves hostnames from inside the environment and returns
 one `EgressHostCheck` per hostname. `Nxdomain` means that the policy blocks the name, or that the

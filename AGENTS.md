@@ -52,11 +52,12 @@ tools, and Python fleet scheduling. See [README.md](./README.md) and
 - `apiservice.(*Server).guestSession` owns guest gRPC dialing (`-router-pool-size`) and wake
   verification (`ensureAwake`, or `boundedAwakeCache` under `-reactive-wake`); new proxy handlers
   call it and must not dial `atenet` directly; because `ensureAwake` handles actor restoration from
-  storage (not enforced). The wait of `SetEnvironmentEgressPolicy` calls `routerConn`, its dial
-  without the wake, so that its probes do not resume an environment. `internal/ate.Client.DialGuest`
-  dials `atenet` for `internal/mcp` without `ensureAwake` (known gap; not enforced).
-  `internal/portproxy` owns raw `CONNECT` dialing, managing its own tunnel wake loop and holding
-  `X-Env-Wake-Wait` requests via `apiservice.(*Server).Wake` (not enforced).
+  storage (not enforced). The wait of `SetEnvironmentEgressPolicy` calls `routerConn`, the dial of
+  `guestSession` without the wake, because its probes must not resume an environment (enforced by
+  the `EG-40` and `EG-41` tests). `internal/ate.Client.DialGuest` dials `atenet` for `internal/mcp`
+  without `ensureAwake` (known gap; not enforced). `internal/portproxy` owns raw `CONNECT` dialing,
+  managing its own tunnel wake loop and holding `X-Env-Wake-Wait` requests via
+  `apiservice.(*Server).Wake` (not enforced).
 - `proto/ateenv/v1alpha` owns the contract between `ate-env-api` and `ate-env-guest`; `internal/`
   and `clients/` call generated stubs and must not import `guest/` in production (`guest/` and
   `cmd/ate-env-guest` must not import `internal/ate` or `go.ate.dev/substrate`); because

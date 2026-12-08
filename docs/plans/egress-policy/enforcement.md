@@ -1,11 +1,11 @@
 # Plan: wait for an egress policy change, and check it from inside the environment
 
-Status: proposal against `main` at `f81079e` and Substrate `v1.0.0`. It extends the
+Status: accepted. Written against `main` at `f81079e` and Substrate `v1.0.0`. It extends the
 [per-environment plan](./README.md), whose API is on `main` (#68, #71). Pull requests 1 to 5 below
-are implemented (#85, #94, #114, #124, #125), and pull request 6 documents them (#134). Pull request
-7 is not merged yet. The criteria are rows `EG-31` to `EG-50` of
-[acceptance-criteria.md](./acceptance-criteria.md). Decisions `EG-K` to `EG-O` are proposals until
-the review. Issues: #47, #44.
+are implemented (#85, #94, #114, #124, #125), and pull request 6 documents them (#134). Of pull
+request 7, the Kind e2e test is on `main` (#128, `EG-47`), and the live GKE check (`EG-48`) is open.
+The criteria are rows `EG-31` to `EG-50` of [acceptance-criteria.md](./acceptance-criteria.md).
+Decisions `EG-K` to `EG-O` are accepted. Issues: #47, #44.
 
 ## Goal
 
@@ -62,7 +62,7 @@ So a removed host stops resolving within about 7 seconds, and new connections to
 about TTL plus 4 seconds. A user measured about 6 seconds from a write to enforcement on their cell
 (#47). Nothing tells the caller when either has happened.
 
-### env-rl today
+### env-rl before this plan
 
 - The [per-environment plan](./README.md) adds `SetEnvironmentEgressPolicy`, which returns after the
   Substrate write (`EG-7`). `EG-18` checks that an added host resolves within 15 seconds.
@@ -258,7 +258,7 @@ Harbor mapping (#47) does this for its verifier environment. The SDK and threat 
 Evaluation: SDK repeats logic in two languages and depends on the task image. Fixed proves nothing
 and wastes time on every phase switch.
 
-Decision (proposed, `EG-K`): Server.
+Decision (accepted, `EG-K`): Server.
 
 ## Out of scope
 
@@ -272,7 +272,7 @@ Decision (proposed, `EG-K`): Server.
 
 ## Decisions
 
-Proposed, to be decided in the review:
+Accepted:
 
 - **EG-K:** The server runs the wait, with a guest call that resolves names.
 - **EG-L:** The wait covers removed access only. Added access fails closed, and

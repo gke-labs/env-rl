@@ -220,8 +220,8 @@ To limit what an environment can reach, pass `egress_policy` (an
 to hostnames and ports, and a policy with no rules denies all egress. Without
 it, the server writes its default policy when it has one (feature
 `default_egress_policy`), and else Substrate denies all egress. `set_egress_policy` replaces the policy
-without waking the environment, and `get_egress_policy` reads it, with the port
-defaults applied:
+without waking the environment, and `get_egress_policy` (`Env.egress_policy` on
+an `Env`) reads it, with the port defaults applied:
 
 ```python
 from ate_env_rl import EgressPolicy, EgressRule, Ports, TlsPassthroughRule
@@ -241,33 +241,37 @@ on the task's create. A task with a policy is always cold-created, since the
 warm pools hold sandboxes created without one, and a recycle deletes its
 sandbox. A task without a policy creates as before.
 
-`set_egress_policy` returns an `EgressPolicyUpdate` with the stored `policy`.
-It returns once the server stored the policy, and a running environment applies
-it within seconds. With `wait=True` it returns once the access the change
-removes is enforced for DNS and has had time to expire from the egress
-gateway's cache (about 15 seconds when it removes access, with the gateway's
-default cache TTL), and `enforcement` lists the hostnames the server probed and
-the time it waited. The server checks DNS: each removed hostname without a
-wildcard answers NXDOMAIN inside the environment. It does not check
-connections. For them it waits `max(TTL + 5s, 7s)` after a write that removes
-access, or after the old policy's last update when it was updated after its
-create, with the operator's `--egress-policy-cache-ttl` as TTL. That covers new
-connections when the flag matches the gateway. The probes do not wake a
-suspended environment. Connections opened before the
+`set_egress_policy` returns an `EgressPolicyUpdate` with the stored `policy`. It
+returns once the server stored the policy, and a running environment applies it
+within seconds. With `wait=True` it returns once the access the change removes
+is enforced for DNS and has had time to expire from the egress gateway's cache,
+and `enforcement` lists the hostnames the server probed and the time it waited.
+The server checks DNS: each removed hostname without a wildcard answers NXDOMAIN
+inside the environment. It does not check connections. For them it waits
+`max(TTL + 5s, 7s)` after a write that removes access, or after the old policy's
+last update when it was updated after its create, with the operator's
+`--egress-policy-cache-ttl` as TTL (15 seconds with the default). That covers
+new connections when the flag matches the gateway. The probes do not wake a
+suspended environment: on an environment that is not running, the wait rests on
+the time condition alone and confirms no DNS answer.
+`enforcement.probed_hostnames` lists the hostnames the server sent to the guest:
+none when the environment was not running, and each answered NXDOMAIN unless the
+environment stopped running during the wait. Connections opened before the
 change stay open: run a phase that must have none in a new environment created
-with the narrower policy. The server ends the wait after 60 seconds, or 1
-second before the call's deadline, with `RpcError` code `DEADLINE_EXCEEDED`, and
-a guest that predates `NetworkService` is `FailedPreconditionError`. In both
-cases its message says that the policy is written. A second call with the same
-policy probes nothing and still waits out the time condition of the first, so
-confirm DNS with `check_egress`. The policy is written only when the server's
-message says so. A `DEADLINE_EXCEEDED` from the client's own
-deadline, with or without `wait`, gives no information about the write: read the
-stored policy with `get_egress_policy`. Check the feature `egress_policy_wait`
-first: the SDK does not call `server_info()` itself, and an older server refuses
-`wait=True` with `InvalidArgumentError`. `set_egress_policy` and `check_egress`
-take an optional `timeout=` (seconds or a `timedelta`), sent as the gRPC
-deadline, and set none without it:
+with the narrower policy. The server ends the wait after 60 seconds, or 1 second
+before the call's deadline, with `RpcError` code `DEADLINE_EXCEEDED`. When the
+server probes, a guest that predates `NetworkService` is
+`FailedPreconditionError`. In both cases its message says that the policy is
+written. A second call with the same policy probes nothing and still waits out
+the time condition of the first, so confirm DNS with `check_egress`. The policy
+is written only when the server's message says so. A `DEADLINE_EXCEEDED` from
+the client's own deadline, with or without `wait`, gives no information about
+the write: read the stored policy with `get_egress_policy`
+(`Env.egress_policy`). Check the feature `egress_policy_wait` first: the SDK
+does not call `server_info()` itself, and an older server refuses `wait=True`
+with `InvalidArgumentError`. `set_egress_policy` and `check_egress` take an
+optional `timeout=` (seconds or a `timedelta`), sent as the gRPC deadline, and
+set none without it:
 
 ```python
 features = (await client.server_info()).features
