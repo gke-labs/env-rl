@@ -294,6 +294,41 @@ def test_e2b46_update_network_sets_the_policy_and_waits(ate: Ate):
     assert 5 < ate.state.policy_sets[-1][4] < 8
 
 
+def test_e2b46_update_network_sends_the_atespace_of_the_settings(ate: Ate, monkeypatch):
+    monkeypatch.setenv("SUBSTRATE_ENV_ATESPACE", "team-a")
+    sandbox = _create(ate)
+    sandbox.update_network({"allow_internet_access": False})
+    Sandbox.update_network(sandbox.sandbox_id, {"allow_internet_access": False})
+    assert [atespace for _, atespace, *_ in ate.state.policy_sets] == ["team-a", "team-a"]
+
+
+def test_e2b46_update_network_calls_each_selector_once(ate: Ate):
+    """As E2B does: the callable form of a selector runs once per call."""
+    sandbox = _create(ate)
+    calls: list[str] = []
+
+    def deny_out(ctx):
+        calls.append("deny_out")
+        return [ctx.all_traffic]
+
+    def allow_out(ctx):
+        calls.append("allow_out")
+        return ["a.example"]
+
+    sandbox.update_network({"deny_out": deny_out, "allow_out": allow_out})
+    assert sorted(calls) == ["allow_out", "deny_out"]
+    assert _policy_sets(ate) == [(sandbox.sandbox_id, web("a.example"), True)]
+
+
+def test_e2b46_an_explicit_star_needs_no_setting(ate: Ate):
+    """A "*" in allow_out is the program's choice: it maps as E2B-42, also over a server default."""
+    ate.state.features = ["egress_policy", "egress_policy_wait", "default_egress_policy"]
+    sandbox = _create(ate, allow_internet_access=False)
+    sandbox.update_network({"deny_out": [ALL_TRAFFIC], "allow_out": ["*"]})
+    Sandbox.update_network(sandbox.sandbox_id, {"allow_internet_access": False, "allow_out": ["*"]})
+    assert _policy_sets(ate) == [(sandbox.sandbox_id, ALLOW_ALL, True)] * 2
+
+
 def test_e2b46_update_network_does_not_wake_a_paused_sandbox(ate: Ate):
     sandbox = _create(ate)
     sandbox.pause()
@@ -393,9 +428,15 @@ def test_e2b48_update_network_errors(ate: Ate):
     with pytest.raises(SandboxException, match="its guest predates NetworkService") as failed:
         sandbox.update_network({"allow_internet_access": False})
     assert type(failed.value) is SandboxException
+    ate.state.policy_set_error = (grpc.StatusCode.INVALID_ARGUMENT, "the policy has a bad hostname")
+    with pytest.raises(InvalidArgumentException, match="the policy has a bad hostname"):
+        sandbox.update_network({"allow_internet_access": False})
     ate.state.policy_set_error = None
     with pytest.raises(SandboxNotFoundException, match="e2b-gone not found"):
         Sandbox.update_network("e2b-gone", {"allow_internet_access": False})
+    sandbox.kill()
+    with pytest.raises(SandboxNotFoundException, match=f"{sandbox.sandbox_id} not found"):
+        sandbox.update_network({"allow_internet_access": False})
 
 
 def test_e2b48_a_deadline_of_the_client_does_not_say_that_the_policy_is_written(ate: Ate):

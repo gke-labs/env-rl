@@ -411,15 +411,19 @@ program that tightens the network before its next step would run that step with 
   `allow_out`/`deny_out` lists) send the allow-all policy when
   `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all` and the server lists no `default_egress_policy`.
   Otherwise the update is refused: no RPC restores the server default, and on a server with a
-  default the class does not replace it with `*`. Any non-empty `allow_out` without deny-all and any
-  non-`ALL_TRAFFIC` `deny_out` entry stay refused even under `allow-all`.
+  default the class does not replace it with `*` for these shapes. An explicit `*` in `allow_out`
+  (with deny-all) is the program's choice and maps as on `create`, with no setting. Any non-empty
+  `allow_out` without deny-all and any non-`ALL_TRAFFIC` `deny_out` entry stay refused even under
+  `allow-all`.
 - It returns after the server's wait. `network 2` depends on the per-call `timeout=` parameter of
   the Python SDK's `set_egress_policy` (`EG-46`, matching #89). `update_network` forwards
   `request_timeout` (60 s by default) as that gRPC deadline so the server ends its wait 1 s before
   it (at most 60 s), and maps `RpcError(DEADLINE_EXCEEDED)` (which `_mapped()` in `_core.py`
   currently turns into `SandboxException`) to `TimeoutException` carrying the server's message (the
-  hostnames that still resolve, or the time condition) and saying that the policy is written.
-  Another error code raises `SandboxException` with the server's message. An unknown sandbox raises
+  hostnames that still resolve, or the time condition). The policy is written only when that message
+  says so, as the Python SDK documents (#125). A deadline on the client's side carries no such
+  message, and the exception then says that the policy may or may not be written. Another error code
+  raises `SandboxException` with the server's message. An unknown sandbox raises
   `SandboxNotFoundException`, as the SDK does on E2B's `404`.
 - It does not wake a paused sandbox; the next wake runs with the new policy.
 - Connections that are open at the change stay open (Substrate, agent-substrate/substrate#3463).

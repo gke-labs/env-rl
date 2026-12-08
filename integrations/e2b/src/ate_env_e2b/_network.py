@@ -162,12 +162,11 @@ def plan_update(network: Any) -> EgressPolicy | Ask:
     # ("If allow_out is not specified, all outbound traffic is allowed", and no
     # deny entry). build_network_update_body sends allow_internet_access=None
     # as null to a field typed Unset or bool: no value, as when the key is absent.
-    if (
-        (allow_internet_access is None or allow_internet_access is True)
-        and all(key in _KEYS for key in rest)
-        and not any(_entries(call, rest, key) for key in rest)
-    ):
-        return Ask.UPDATE_ALLOW_ALL
+    if all(key in _KEYS for key in rest):
+        # Each selector once, as E2B calls a callable once; _plan reads the lists.
+        rest = {key: _entries(call, rest, key) for key in rest}
+        if (allow_internet_access is None or allow_internet_access is True) and not any(rest.values()):
+            return Ask.UPDATE_ALLOW_ALL
     return _plan(call, allow_internet_access, rest or None)
 
 

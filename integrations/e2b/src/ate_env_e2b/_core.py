@@ -548,7 +548,8 @@ async def _update_policy(settings: Settings, egress: EgressPolicy | Ask) -> Egre
 
     An explicit allow-all shape sends the allow-all policy only with
     SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all on a server without a default:
-    no RPC restores a server default, and the class does not replace one.
+    no RPC restores a server default, and these shapes do not replace one.
+    An explicit "*" in allow_out is a policy of plan_update, not one of these.
     """
     if egress is Ask.UPDATE_ALLOW_ALL and not settings.allow_all:
         raise SandboxException(
@@ -561,7 +562,8 @@ async def _update_policy(settings: Settings, egress: EgressPolicy | Ask) -> Egre
         raise SandboxException(
             f"update_network needs an ate-env-api that lists the feature "
             f"{EGRESS_POLICY_WAIT_FEATURE!r}, and {settings.target} lists "
-            f"{sorted(features) or 'none'}: upgrade ate-env-api; see {DOC}"
+            f"{sorted(features) or 'none'}: upgrade ate-env-api, then restart this program, "
+            f"which read the features once; see {DOC}"
         )
     if egress is Ask.UPDATE_ALLOW_ALL:
         if DEFAULT_EGRESS_POLICY_FEATURE in features:
@@ -583,7 +585,9 @@ async def update_network(
     ``egress`` is the policy of ``_network.plan_update``. The deadline of the
     call is the gRPC deadline of SetEnvironmentEgressPolicy, thus the server
     ends its wait 1 s before it, with a message that says the policy is
-    written. It does not wake a suspended environment.
+    written. The policy is written only when the message says so: a deadline
+    of this side says nothing about the write. It does not wake a suspended
+    environment.
     """
     seconds = limit(request_timeout, SHORT_TIMEOUT_S)
     loop = asyncio.get_running_loop()

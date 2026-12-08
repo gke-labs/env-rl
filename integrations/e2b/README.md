@@ -160,7 +160,8 @@ creates nothing.
 - **The server.** A create that sends a policy needs a server that lists the feature
   `egress_policy`, else it fails and creates nothing. The classes read the features of the server
   once per process and endpoint, when a create sends a policy or its policy depends on the server:
-  restart the program after the server's default policy changes.
+  restart the program after the server's default policy changes, and after an upgrade of
+  `ate-env-api` that adds a feature such as `egress_policy_wait`.
 - **`update_network`** replaces the policy, in the instance form and the class form. Its dict maps
   as the arguments of `create` do, with `allow_internet_access` as a key, and the same shapes are
   refused. It calls `SetEnvironmentEgressPolicy` with `wait_for_enforcement` and returns `None` once
@@ -173,13 +174,16 @@ creates nothing.
   callable form that returns none), and `{"allow_internet_access": True}` or
   `{"allow_internet_access": None}` alone or with them block nothing on E2B. They send the allow-all
   policy only with `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all` on a server without a default.
-  Else they raise: no call restores a server default, and the classes do not replace one with every
-  host. A sandbox object from `create` or `Sandbox.connect(sandbox_id)` keeps the setting
+  Else they raise: no call restores a server default. The setting covers only these shapes without
+  an entry. An explicit `*` in `allow_out` (with the deny of all traffic) is the program's choice:
+  it sends `*` with no setting, also over a server default, as it does on `create`. A sandbox object from `create` or `Sandbox.connect(sandbox_id)` keeps the setting
   it read then, and the class form `Sandbox.update_network(sandbox_id, ...)` reads it at the call.
 - **Its deadline.** `request_timeout` (60 s by default) is the gRPC deadline of the call, and the
   server ends its wait 1 s before it, at most after 60 s. Then `update_network` raises
   `TimeoutException` with the server's message, which names the hostnames that still resolve and
-  says that the policy is written. An unknown sandbox raises `SandboxNotFoundException`, and another
+  says that the policy is written. The policy is written only when that message says so. When the
+  deadline ends on the client's side first, the exception says that the policy may or may not be
+  written: read it with `get_egress_policy` of `ate-env-rl`. An unknown sandbox raises `SandboxNotFoundException`, and another
   error `SandboxException` with the server's message. A paused sandbox is not woken: it wakes later
   with the new policy.
 
