@@ -279,15 +279,15 @@ What each class part does, and what it waits for:
 1. **Time to live.** Designed on #75, criteria group T (E2B-51 to E2B-65). On a server with the time
    to live, `create(timeout=...)` sends it and `set_timeout` moves the deadline. `pause` removes the
    deadline and then suspends, thus a sandbox that `pause` suspended has none until a `set_timeout`
-   gives it one. `connect(timeout=...)` resumes a paused sandbox and then gives it a new deadline,
-   and only extends the deadline of a running one. `connect()` without `timeout` on a paused sandbox
-   restores the timeout of `create`, at least 300 s, on the object that created the sandbox, and
-   from another process once environments have labels (follow-up 2). In each other case it extends a
-   deadline to at least 300 s. A sandbox that names no `timeout` has no deadline, where E2B gives
-   300 s (decision EM-H of environment-metadata.md as revised, criterion `EM-16`). On a server
-   without the time to live, a `timeout` warns as today, and `set_timeout` warns too, where it
-   raises today. `get_info` reports `end_at` from `expire_time` and `started_at` from `create_time`.
-   The server part is merged (#36).
+   gives it one. `connect(timeout=...)` resumes a paused sandbox and then gives it that deadline,
+   and only extends the deadline of a running one. A `connect` never moves a deadline to an earlier
+   time. `connect()` without `timeout` on a paused sandbox restores the timeout of `create`, at
+   least 300 s, on the object that created the sandbox, and from another process once environments
+   have labels (follow-up 2). In each other case it extends a deadline to at least 300 s. A sandbox
+   that names no `timeout` has no deadline, where E2B gives 300 s (decision EM-H of
+   environment-metadata.md as revised, criterion `EM-16`). On a server without the time to live, a
+   `timeout` warns as today, and `set_timeout` warns too, where it raises today. `get_info` reports
+   `end_at` from `expire_time` and `started_at` from `create_time`. The server part is merged (#36).
 2. **Labels and the list.** `create(metadata=...)` stores the metadata as the labels of the
    environment, `get_info` returns it, and `Sandbox.list` pages over the atespace with E2B's filters
    by metadata and by state. Follow-up 1 maps `started_at` from `Environment.create_time` (E2B-61).
