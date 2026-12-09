@@ -244,11 +244,11 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
-- `ate-env manifest` passes `-insecure-plaintext` to `ate-env-api` unless
-  `--api-tls` is on, and `--insecure-no-auth` also passes
-  `-insecure-no-auth`. Both silence the start warnings. An `ate-env-api`
-  image older than this release exits at start on the unknown flag
-  (CA-16).
+- `ate-env manifest` (breaking for an older `--api-image`): the generated
+  Deployment passes `-insecure-plaintext` to `ate-env-api` unless `--api-tls` is
+  `podcert` or `secret`, and `--insecure-no-auth` also passes
+  `-insecure-no-auth`. Both silence the start warnings. An `ate-env-api` image
+  older than this release exits at start on the unknown flag (CA-16).
 - `ate-env manifest` and `ate-env manifest reporter` (breaking for images
   that run as root): the `ate-env-api` and `ate-env-reporter` pods run with
   `runAsNonRoot`, the `RuntimeDefault` seccomp profile, a read-only root

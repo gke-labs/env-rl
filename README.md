@@ -519,7 +519,9 @@ which case anyone who can reach its Service can create environments and run comm
 - `podcert` projects a `servicedns.podcert.ate.dev/identity` PodCertificate for
   `ate-env-api.<namespace>.svc` and passes it to `-tls-cert-file` and `-tls-key-file`. The kubelet
   rotates it in place. It needs `--api-router-tls`, the default. The certificate names only
-  `ate-env-api.<namespace>.svc`: dial that name, or set the TLS server name to it.
+  `ate-env-api.<namespace>.svc`: dial that name, or set the TLS server name to it. The hostname
+  form (`--port-proxy-host-suffix`) needs `--api-tls=secret` with a certificate for `*.<domain>`, or
+  a proxy in front.
 - `secret` mounts the `kubernetes.io/tls` Secret that `--api-tls-secret` names, for example one that
   cert-manager writes, and passes `tls.crt` and `tls.key`. `ate-env-api` reloads them once the
   kubelet updates the files, within about a minute.
