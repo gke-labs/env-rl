@@ -1059,13 +1059,21 @@ func TestManifestRequiresTheCallerTokenByDefault(t *testing.T) {
 	}
 }
 
-func TestManifestInsecureNoAuth(t *testing.T) {
+// TestCA16ManifestInsecureNoAuth: CA-16, --insecure-no-auth drops the caller
+// token and renders -insecure-no-auth, which a default manifest lacks.
+func TestCA16ManifestInsecureNoAuth(t *testing.T) {
 	out, err := runManifest(t, "--insecure-no-auth")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(out, "auth-token-file") || strings.Contains(out, "ate-env-auth") {
 		t.Errorf("--insecure-no-auth still mounts the caller token:\n%s", out)
+	}
+	if args := apiArgs(t); slices.Contains(args, "-insecure-no-auth") {
+		t.Errorf("default args %v render -insecure-no-auth", args)
+	}
+	if args := apiArgs(t, "--insecure-no-auth"); !slices.Contains(args, "-insecure-no-auth") {
+		t.Errorf("--insecure-no-auth: args %v lack -insecure-no-auth", args)
 	}
 	if _, err := runManifest(t, "--insecure-no-auth", "--auth-token-secret=x"); err == nil || !strings.Contains(err.Error(), "cannot be used together") {
 		t.Errorf("--insecure-no-auth with --auth-token-secret: err %v, want a conflict", err)

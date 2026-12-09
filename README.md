@@ -509,14 +509,48 @@ requests and port-proxy requests
 rotate the token, replace the Secret's value; `ate-env-api` reads it again once the kubelet updates
 the mounted file, within about a minute. One token is valid at a time: from that moment, callers
 that still send the old one get 401, thus update the clients together with the Secret.
-`--insecure-no-auth` deploys `ate-env-api` without the token, in which case anyone who can reach
-its Service can create environments and run commands in them.
-The clients connect without TLS by default, thus the token travels in clear text. `ate-env-api` can
-serve TLS itself with `--tls-cert-file` and `--tls-key-file`, but `ate-env manifest` does not set
-them yet. The Go client uses TLS only with transport credentials in `ClientOptions.DialOptions`, and
-the Python client only with `credentials`. The CLI dials plaintext only. Past the cluster boundary,
-for example through an internal LoadBalancer, put TLS termination or a mesh with mTLS in front of
-`ate-env-api`.
+`--insecure-no-auth` deploys `ate-env-api` without the token and passes it `-insecure-no-auth`, in
+which case anyone who can reach its Service can create environments and run commands in them.
+
+`ate-env manifest --api-tls` picks where the serving certificate of `ate-env-api` comes from:
+
+- `off` (the default) serves plaintext and passes `-insecure-plaintext`. The token travels in
+  clear text.
+- `podcert` projects a `servicedns.podcert.ate.dev/identity` PodCertificate for
+  `ate-env-api.<namespace>.svc` and passes it to `-tls-cert-file` and `-tls-key-file`. The kubelet
+  rotates it in place. It needs `--api-router-tls`, the default. The certificate names only
+  `ate-env-api.<namespace>.svc`: dial that name, or set the TLS server name to it.
+- `secret` mounts the `kubernetes.io/tls` Secret that `--api-tls-secret` names, for example one that
+  cert-manager writes, and passes `tls.crt` and `tls.key`. `ate-env-api` reloads them once the
+  kubelet updates the files, within about a minute.
+
+With `podcert` or `secret`, the readiness probe uses HTTPS. The Go client then needs transport
+credentials in `ClientOptions.DialOptions`, and the Python client `credentials`. The CLI dials
+plaintext only. For the port-forward dev loop with `podcert`, write the servicedns trust bundle to
+`ca.pem` and name the Service in the TLS handshake:
+
+```bash
+kubectl get clustertrustbundles -l podcert.ate.dev/canarying=live \
+  --field-selector spec.signerName=servicedns.podcert.ate.dev/identity \
+  -o jsonpath='{range .items[*]}{.spec.trustBundle}{end}' > ca.pem
+kubectl port-forward -n ate-env svc/ate-env-api 7777:7777 &
+```
+
+```python
+import grpc
+
+from ate_env_rl import Client
+
+client = Client(
+    "127.0.0.1:7777",
+    credentials=grpc.ssl_channel_credentials(open("ca.pem", "rb").read()),
+    channel_options=[("grpc.ssl_target_name_override", "ate-env-api.ate-env.svc")],
+)
+```
+
+Past the cluster boundary, for example through an internal LoadBalancer, serve a certificate for
+that name with `--api-tls=secret` and add the name to `--api-allowed-hosts`, or put TLS termination
+or a mesh with mTLS in front of `ate-env-api`.
 
 ### 2. Register the ActorTemplate in Substrate
 
@@ -932,6 +966,9 @@ namespace this manifest creates, with
 "ate-env manifest auth-secret | kubectl create -f -"; ate-env-api starts when
 the Secret exists. --insecure-no-auth deploys without the token.
 
+ate-env-api serves plaintext unless --api-tls is podcert or secret. Both
+serve TLS on --api-port, and the readiness probe uses HTTPS.
+
 To generate the Substrate ActorTemplate manifest (for kubectl-ate), use
 the "template" subcommand: ate-env manifest template. To render WorkerPool
 manifests alone (for example, additional node pools), use:
@@ -955,6 +992,8 @@ Flags:
       --api-port int32                       port the ate-env-api service listens on (default 7777)
       --api-replicas int32                   number of API service replicas (default 1)
       --api-router-tls                       mount the pod identity certificate and the servicedns trust bundle into ate-env-api and dial the atenet router's TLS listeners, the only ones Substrate serves since v0.6.0; the API's SPIFFE ID must then be in the router's --ingress-allowed-spiffe-ids. It also passes -ateapi-ca-file with that bundle, so ate-env-api verifies the control plane's certificate. Off, the API dials the plaintext addresses, which only the test fakes serve, and does not verify the control plane's certificate (default true)
+      --api-tls string                       where ate-env-api's serving certificate comes from: podcert projects a servicedns.podcert.ate.dev/identity certificate for <service>.<namespace>.svc (needs --api-router-tls), secret mounts the kubernetes.io/tls Secret of --api-tls-secret (cert-manager writes one), and off serves plaintext and passes -insecure-plaintext. With podcert or secret, clients must dial TLS and the readiness probe uses HTTPS (default "off")
+      --api-tls-secret string                kubernetes.io/tls Secret in --namespace whose tls.crt and tls.key ate-env-api serves with --api-tls=secret; ate-env-api reloads them when the kubelet updates the mounted files
       --ateom-image string                   alias for --worker-image, kept from before Substrate renamed ateom to ateworker
       --auth-token-secret string             Kubernetes Secret (key 'token') mounted into ate-env-api; its value is the bearer token ate-env-api requires from callers. Create it with 'ate-env manifest auth-secret' (default "ate-env-api-token")
       --default-egress-policy-file string    local file with the default egress policy of ate-env-api, as the protobuf JSON of an EgressPolicy: the policy of each environment created without egress_policy. The manifest carries the file in a ConfigMap, mounts it into ate-env-api and passes it as --default-egress-policy-file; a changed file restarts the Deployment when the manifest is applied. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md
@@ -963,7 +1002,7 @@ Flags:
       --enable-tracing                       run ate-env-api with --enable-tracing, exporting OpenTelemetry traces over OTLP/gRPC
       --environment-metadata                 let ate-env-api keep the labels and the deadline of an environment, which Substrate has no field for, in one ConfigMap for each such environment in its namespace (--environment-store=configmaps). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md
   -h, --help                                 help for manifest
-      --insecure-no-auth                     deploy ate-env-api without a caller token: anyone who can reach its Service can create environments, run commands in them and reach their ports
+      --insecure-no-auth                     deploy ate-env-api without a caller token, and pass it -insecure-no-auth: anyone who can reach its Service can create environments, run commands in them and reach their ports
       --list-environments-atespaces string   comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)
       --metrics-port int32                   port ate-env-api serves Prometheus metrics on (--metrics-listen-addr), exposed on the container and the Service as "metrics" with prometheus.io scrape annotations; 0 leaves metrics off. The metrics listener has no authentication and no Host check
       --namespace string                     Kubernetes namespace to deploy into (default "ate-env")
@@ -1221,7 +1260,7 @@ image keeps them. Add other names, such as an internal load balancer, with `--ap
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--tls-cert-file` | none | PEM certificate chain that the `--listen` listener presents. With `--tls-key-file`, gRPC, MCP, the port proxy and `/healthz` are served over TLS 1.2 or later, with ALPN `h2` and `http/1.1`, and a plaintext request fails. One of the two flags alone, or files that are missing, do not parse or do not match, end the process before it listens. Each handshake checks both files and parses them again after a change, so a rotation needs no restart. A change that does not load keeps the last good certificate and is logged. An expired or not yet valid certificate loads with a warning in the log, and a served certificate that expires while the server runs logs the warning once. A client has 10 s to finish the TLS handshake and the headers of each HTTP/1.1 request, with TLS and in plaintext. One certificate, without SNI selection. Empty serves plaintext, and the server logs a warning on a non-loopback address. `ate-env manifest` does not set it yet. |
+| `--tls-cert-file` | none | PEM certificate chain that the `--listen` listener presents. With `--tls-key-file`, gRPC, MCP, the port proxy and `/healthz` are served over TLS 1.2 or later, with ALPN `h2` and `http/1.1`, and a plaintext request fails. One of the two flags alone, or files that are missing, do not parse or do not match, end the process before it listens. Each handshake checks both files and parses them again after a change, so a rotation needs no restart. A change that does not load keeps the last good certificate and is logged. An expired or not yet valid certificate loads with a warning in the log, and a served certificate that expires while the server runs logs the warning once. A client has 10 s to finish the TLS handshake and the headers of each HTTP/1.1 request, with TLS and in plaintext. One certificate, without SNI selection. Empty serves plaintext, and the server logs a warning on a non-loopback address. `ate-env manifest --api-tls` sets it. |
 | `--tls-key-file` | none | PEM private key of `--tls-cert-file`. It can be the same file when that file holds both, as a podcert credential bundle does. |
 | `--insecure-plaintext` | `false` | Serve plaintext on a non-loopback address on purpose: silences the start warning. An error with `--tls-cert-file`. |
 | `--insecure-no-auth` | `false` | Serve callers without authentication on a non-loopback address on purpose: silences the start warning. An error with `--auth-token-file`. |

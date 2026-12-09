@@ -33,6 +33,12 @@ user needs to know across them.
 - `ate-env-api` closes a connection that does not finish the TLS handshake,
   or send the headers of an HTTP/1.1 request, within 10 s, in TLS and in
   plaintext. Streams have no time limit after their headers (CA-1).
+- `ate-env manifest --api-tls` picks the serving certificate of
+  `ate-env-api`. `podcert` projects a servicedns PodCertificate (it needs
+  `--api-router-tls`), and `secret` mounts the `kubernetes.io/tls` Secret of
+  `--api-tls-secret`. Both mount it read-only, pass `-tls-cert-file` and
+  `-tls-key-file`, and switch the readiness probe to HTTPS. The default is
+  `off` (docs/plans/caller-auth, CA-16).
 - Harbor provider: `--ek dynamic_network_policy=true` declares Harbor's
   `dynamic_network_policy`, so the network policy can change between the agent
   and verifier phases of one environment. `start` then needs a server that
@@ -238,6 +244,11 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `ate-env manifest` passes `-insecure-plaintext` to `ate-env-api` unless
+  `--api-tls` is on, and `--insecure-no-auth` also passes
+  `-insecure-no-auth`. Both silence the start warnings. An `ate-env-api`
+  image older than this release exits at start on the unknown flag
+  (CA-16).
 - `ate-env manifest` and `ate-env manifest reporter` (breaking for images
   that run as root): the `ate-env-api` and `ate-env-reporter` pods run with
   `runAsNonRoot`, the `RuntimeDefault` seccomp profile, a read-only root
