@@ -2636,6 +2636,10 @@ func TestMH7NetworkPolicyIngress(t *testing.T) {
 			[]networkingv1.NetworkPolicyIngressRule{{Ports: tcpPorts(7777)}, {Ports: tcpPorts(9090)}}},
 		{"--metrics-port --pod-monitoring", []string{"--metrics-port=9090", "--pod-monitoring"}, "ate-env",
 			[]networkingv1.NetworkPolicyIngressRule{{Ports: tcpPorts(7777)}, {Ports: tcpPorts(9090)}}},
+		{"--api-tls=podcert", []string{"--api-tls=podcert"}, "ate-env",
+			[]networkingv1.NetworkPolicyIngressRule{{Ports: tcpPorts(7777)}}},
+		{"--api-tls=secret", []string{"--api-tls=secret", "--api-tls-secret=api-cert"}, "ate-env",
+			[]networkingv1.NetworkPolicyIngressRule{{Ports: tcpPorts(7777)}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err := runManifest(t, append([]string{"--network-policy"}, tc.extra...)...)
@@ -2704,6 +2708,8 @@ func TestMH9NetworkPolicyEgress(t *testing.T) {
 		"defaults":           nil,
 		"--insecure-no-auth": {"--insecure-no-auth"},
 		"--metrics-port":     {"--metrics-port=9090"},
+		"--api-tls=podcert":  {"--api-tls=podcert"},
+		"--api-tls=secret":   {"--api-tls=secret", "--api-tls-secret=api-cert"},
 		"--otlp-endpoint without --enable-tracing": {"--otlp-endpoint=http://collector.ns:4317"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -2768,10 +2774,12 @@ func TestMH11NetworkPolicyOTLP(t *testing.T) {
 			t.Errorf("%s: egress = %+v, want %+v", endpoint, np.Spec.Egress, want)
 		}
 	}
-	for _, endpoint := range []string{"10.0.0.5:4317", "[fd00::1]:4317", "4collector.ns:4317", "http://collector.ns", "collector.ns", "http://collector.ns:", "http://collector.ns:0", "unix:/run/otel.sock"} {
+	for _, endpoint := range []string{"10.0.0.5:4317", "[fd00::1]:4317", "4collector.ns:4317", "http://collector.ns", "collector.ns", "http://collector.ns:", "http://collector.ns:0"} {
 		checkManifestFails(t, []string{"--network-policy", "--enable-tracing", "--otlp-endpoint=" + endpoint}, "--otlp-endpoint")
 	}
-	checkManifestFails(t, []string{"--network-policy", "--enable-tracing", "--otlp-endpoint=unix:///run/otel.sock"}, "--otlp-endpoint", "Unix socket")
+	for _, endpoint := range []string{"unix:///run/otel.sock", "unix:/run/otel.sock", "unix-abstract:otel"} {
+		checkManifestFails(t, []string{"--network-policy", "--enable-tracing", "--otlp-endpoint=" + endpoint}, "--otlp-endpoint", "Unix socket")
+	}
 	for name, extra := range map[string][]string{
 		"no --enable-tracing": {"--otlp-endpoint=10.0.0.5:4317"},
 		"no --otlp-endpoint":  {"--enable-tracing"},
