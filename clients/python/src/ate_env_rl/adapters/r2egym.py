@@ -38,8 +38,9 @@ land in ``ate_env_client_grade_seconds``.
 
 A Substrate actor has one container, thus the clean grading container of the
 MLPerf setup is a second environment from the same image: ``fresh_eval_env``
-acquires it from the image's deny-all pool (no network) unless the caller
-passes an ``egress_policy``, and releases it after the grade.
+acquires it with a deny-all egress policy (from the image's deny-all pool when
+warm, or by a cold create) unless the caller passes an ``egress_policy``, and
+releases it after the grade.
 
 R2E-Gym is not on PyPI; install it from its checkout
 (``pip install -e path/to/R2E-Gym``). Importing this module is cheap and the
@@ -411,10 +412,16 @@ def fresh_eval_env(
 
     The grading environment is acquired with ``egress_policy``, deny-all by
     default whatever the task's policy, so a grade cannot fetch a fix (FL-32).
-    It comes from the image's deny-all pool, which a trainer warms with
-    ``fleet.warm_image(image, egress_policy=EgressPolicy())``.
-    ``egress_policy=None`` acquires ``handle.task`` as it is. With a policy,
-    ``handle.task`` must be a ``Task`` (a dataclass), as on a ``SandboxHandle``.
+    The acquire comes from the image's deny-all pool when warm, and is a cold
+    create when that pool is empty. A trainer warms it with
+    ``fleet.warm_image(image, egress_policy=EgressPolicy())``, or, when using
+    ``LookaheadWarmer``, runs a second
+    ``LookaheadWarmer(fleet, egress_policy=EgressPolicy())`` and keeps the
+    grades out of the first warmer's demand. With a policy, ``handle.task``
+    must be a ``Task`` (a dataclass), as on a ``SandboxHandle``; the
+    ``ate-env-api`` server must list the feature ``egress_policy``; and a
+    custom ``BackendDriver`` must accept the ``egress_policy`` keyword in
+    ``acquire``. ``egress_policy=None`` acquires ``handle.task`` as it is.
 
     ``fleet`` must be a ``SandboxFleet``: an ``AsyncSandboxFleet`` raises
     ``TypeError``. R2E-Gym and ``handle.task.metadata["ds"]`` are checked

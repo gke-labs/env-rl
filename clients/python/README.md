@@ -952,8 +952,10 @@ driver cannot tell) to trim recycled surplus, and counts claims with
 
 `LookaheadWarmer(fleet, egress_policy=P)` sizes only the pools of `P` and
 counts only the acquires of `P`'s pools. Without `egress_policy` it sizes the
-pools of tasks without a policy. A trainer with several policies runs one
-warmer per policy.
+pools of tasks without a policy. A trainer with several policies runs at most
+one warmer for each policy key. A trainer that grades with `fresh_eval_env`
+runs a second warmer with `egress_policy=EgressPolicy()`, and the demand of
+the first warmer must not include the grades.
 
 ### RL rollouts and benchmark adapters
 

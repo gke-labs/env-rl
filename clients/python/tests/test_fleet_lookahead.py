@@ -256,6 +256,8 @@ def test_constructor_validation():
         LookaheadWarmer(fleet, keep_finished=True)
     with pytest.raises(ValueError, match="cap"):
         LookaheadWarmer(fleet, cap=False)
+    with pytest.raises(TypeError, match="dict"):
+        LookaheadWarmer(fleet, egress_policy={"rules": []})
     assert LookaheadWarmer(fleet, cap=3).cap == 3
 
 
@@ -446,6 +448,7 @@ async def test_fl33_async_lookahead_warmer_sizes_one_policy():
     await warmer.add_async(0, {"a": 3}, wait=True)
     assert (driver.idle("a", pypi), driver.idle("a")) == (3, 0)
     await fleet.acquire(Task(id="n0", image="a"))
+    await fleet.acquire(Task(id="n1", image="a"))
     await fleet.acquire(Task(id="p0", image="a", egress_policy=pypi))
     await warmer.add_async(1, {"a": 1})
     assert warmer.remaining() == {0: {"a": 2}, 1: {"a": 1}}

@@ -106,6 +106,10 @@ class LookaheadWarmer:
             raise ValueError(f"keep_finished must be an int >= 0, got {keep_finished!r}")
         if cap is not None and (not isinstance(cap, int) or isinstance(cap, bool) or cap < 0):
             raise ValueError(f"cap must be an int >= 0 or None, got {cap!r}")
+        if egress_policy is not None and not isinstance(egress_policy, EgressPolicy):
+            raise TypeError(
+                f"egress_policy must be an EgressPolicy or None, got {type(egress_policy).__name__}"
+            )
         # AsyncSandboxFleet wraps a SandboxFleet; the warmer drives the sync one.
         self._fleet = getattr(fleet, "_fleet", fleet)
         self.keep_finished = keep_finished

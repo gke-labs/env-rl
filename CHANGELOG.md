@@ -21,7 +21,7 @@ user needs to know across them.
 - Python fleet: `LookaheadWarmer(fleet, egress_policy=P)` sizes only the
   image pools of `P` and counts only the acquires of those pools. Without
   `egress_policy` it sizes the pools of tasks without a policy, as before. A
-  trainer with several policies runs one warmer per policy
+  trainer with several policies runs at most one warmer for each policy key
   (docs/plans/fleet-sdk/egress-policy.md, FL-33).
 - `ate-env manifest --default-egress-policy-file` deploys `ate-env-api` with
   a default egress policy. It reads a local file, checks it as `ate-env-api`
@@ -277,13 +277,20 @@ user needs to know across them.
   `podcert` or `secret`, and `--insecure-no-auth` also passes
   `-insecure-no-auth`. Both silence the start warnings. An `ate-env-api` image
   older than this release exits at start on the unknown flag (CA-16).
-- R2E-Gym adapter (breaking for grades that need the network):
+- R2E-Gym adapter (breaking):
   `fresh_eval_env` acquires the grading environment with a deny-all egress
   policy, `EgressPolicy()`, whatever the task's policy. It takes an
   `egress_policy` keyword: `egress_policy=P` grades with `P`, and
-  `egress_policy=None` acquires the task as it is, as before. The grading
-  environment comes from the image's deny-all pool, which a trainer warms
-  with `fleet.warm_image(image, egress_policy=EgressPolicy())`
+  `egress_policy=None` acquires the task as it is, as before. Because the
+  default grade now sends a policy on create, it needs an `ate-env-api` server
+  that lists the feature `egress_policy` (an older server refuses the create
+  and raises `SandboxStartError`) and a custom `BackendDriver` whose `acquire`
+  accepts the `egress_policy` keyword (`egress_policy=None` avoids both). When
+  the image's deny-all pool is empty, the acquire is a cold create: warm the
+  pool with `fleet.warm_image(image, egress_policy=EgressPolicy())`, or, for a
+  trainer that uses `LookaheadWarmer`, run a second
+  `LookaheadWarmer(fleet, egress_policy=EgressPolicy())` and do not include the
+  grades in the first warmer's demand
   (docs/plans/fleet-sdk/egress-policy.md, FL-32).
 - `ate-env manifest` and `ate-env manifest reporter` (breaking for images
   that run as root): the `ate-env-api` and `ate-env-reporter` pods run with
