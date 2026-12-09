@@ -547,6 +547,12 @@ the loader the same token: `-auth-token-file PATH`, or the
 reads. The file wins when both are set. Without either, the loader sends no
 token.
 
+An `https://` `-endpoint` dials TLS with the system roots. `-tls-ca-file PATH`
+replaces them with a PEM trust bundle, and `-tls-server-name NAME` is the name
+the certificate must hold instead of the endpoint's host, for example
+`ate-env-api.ate-env.svc` over a port-forward. Both apply to `run` and
+`preflight` through ate-env-api and need an `https://` `-endpoint`.
+
 For the 500-wide shapes, invoke [`./run-in-cluster.sh`](./run-in-cluster.sh)
 from an output directory outside the repository in a subshell so the copied
 events file keeps the git tree clean, and run the loader next to `ate-env-api`

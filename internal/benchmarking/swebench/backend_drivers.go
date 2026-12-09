@@ -67,6 +67,9 @@ type BackendDriverOptions struct {
 	// its zero value verifies against the system roots.
 	AteapiTLS        *tls.Config
 	AteapiSkipVerify bool
+	// APITLS verifies ate-env-api's certificate for an https:// Endpoint
+	// (WithTLSConfig). It is an error with the other drivers.
+	APITLS *tls.Config
 	// DeleteRate caps the environment deletes per second through the
 	// ate-env-api backend (WithDeleteRate); 0 removes the cap.
 	DeleteRate float64
@@ -136,6 +139,9 @@ func NewBackendDriver(opts BackendDriverOptions) (Backend, io.Closer, error) {
 	if err := ValidatePlacementDriver(opts.Backend, opts.Access, opts.Placement != nil); err != nil {
 		return nil, nil, err
 	}
+	if opts.APITLS != nil && (opts.Backend == "agent-sandbox" || opts.Access == "direct") {
+		return nil, nil, fmt.Errorf("-tls-ca-file and -tls-server-name apply only to ate-env-api (-backend substrate, -access ate-env-api or sdk); got -backend %s -access %s", opts.Backend, opts.Access)
+	}
 	switch opts.Backend {
 	case "agent-sandbox":
 		b, err := NewAgentSandboxBackend(AgentSandboxOptions{
@@ -192,7 +198,7 @@ func NewBackendDriver(opts BackendDriverOptions) (Backend, io.Closer, error) {
 			}
 			return b, b, nil
 		}
-		envOpts := []EnvBackendOption{WithDeleteRate(opts.DeleteRate)}
+		envOpts := []EnvBackendOption{WithDeleteRate(opts.DeleteRate), WithTLSConfig(opts.APITLS)}
 		if opts.Placement != nil {
 			envOpts = append(envOpts, WithPlacement(opts.Placement))
 		}

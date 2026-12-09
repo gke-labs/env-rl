@@ -22,7 +22,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	env "github.com/agent-substrate/env/clients/go"
 	"github.com/agent-substrate/env/internal/apiservice"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"github.com/spf13/cobra"
@@ -52,11 +51,7 @@ func newPlacementDomainsCommand() *cobra.Command {
 			"(ate-env manifest access-policy --global), with or without a template.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			token, err := auth.resolve(cmd)
-			if err != nil {
-				return err
-			}
-			client, err := env.NewClient(env.ClientOptions{Endpoint: endpoint, AuthToken: token})
+			client, err := auth.newClient(cmd, endpoint)
 			if err != nil {
 				return err
 			}
@@ -87,7 +82,7 @@ func newPlacementDomainsCommand() *cobra.Command {
 			return tw.Flush()
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777)")
+	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777, or https://host:7777 for TLS)")
 	auth.register(cmd, false)
 	cmd.Flags().StringVar(&template, "template", "", "base ActorTemplate name: list only the pools its worker selector matches (defaults to the server default when --template-atespace or --atespace is set)")
 	cmd.Flags().StringVar(&templateAtespace, "template-atespace", "", "Substrate atespace of the base ActorTemplate (defaults to --atespace)")
@@ -148,11 +143,7 @@ func newWarmImageCommand() *cobra.Command {
 			if cmd.Flags().Changed("probe-timeout") && probeTimeout <= 0 {
 				return fmt.Errorf("--probe-timeout must be positive, got %s", probeTimeout)
 			}
-			token, err := auth.resolve(cmd)
-			if err != nil {
-				return err
-			}
-			client, err := env.NewClient(env.ClientOptions{Endpoint: endpoint, AuthToken: token})
+			client, err := auth.newClient(cmd, endpoint)
 			if err != nil {
 				return err
 			}
@@ -232,7 +223,7 @@ func newWarmImageCommand() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777)")
+	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777, or https://host:7777 for TLS)")
 	cmd.Flags().StringVar(&atespace, "atespace", "", "Substrate atespace of the probes and templates (defaults to --template-atespace, else "+apiservice.DefaultAtespace+")")
 	auth.register(cmd, false)
 	cmd.Flags().StringVar(&template, "template", "", "base ActorTemplate name (defaults to server default)")

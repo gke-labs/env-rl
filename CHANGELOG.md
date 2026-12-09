@@ -6,6 +6,14 @@ user needs to know across them.
 
 ## Unreleased
 
+### Changed
+- The Go and Python clients, and the tools built on them (`ate-env`,
+  `swebench-loader`, `bench`), dial TLS for an `https://` endpoint, with the
+  system roots. They used plaintext for it before, thus a caller that writes
+  `https://` for a plaintext `ate-env-api` must switch to `http://` or a bare
+  `host:port`. Explicit transport credentials (Go `DialOptions`, Python
+  `credentials`) keep working (CA-12).
+
 ### Added
 - Environment labels and `label_selector` behind `--environment-store=configmaps`:
   `CreateEnvironmentRequest.labels` attaches up to 32 immutable labels (1–63
@@ -39,6 +47,14 @@ user needs to know across them.
   `FleetConfig.egress_policy` when the fleet has one, or of tasks without a
   policy otherwise. A trainer with several policies runs at most one warmer
   for each policy key (docs/plans/fleet-sdk/egress-policy.md, FL-33).
+- TLS options for the clients of `ate-env-api` (CA-12): Go
+  `ClientOptions.TLSConfig`; the Python variables `SUBSTRATE_ENV_TLS_CA_FILE`,
+  `SUBSTRATE_ENV_TLS_SERVER_NAME` and `SUBSTRATE_ENV_TLS_CLIENT_CERT`; the
+  CLI's `--tls-ca-file`, `--tls-server-name` and `--tls-client-cert`, with
+  those variables as defaults; `swebench-loader -tls-ca-file` and
+  `-tls-server-name`. Each sets the roots, the expected server name or the
+  client certificate of an `https://` endpoint, and is an error with a
+  plaintext one.
 - `ate-env manifest --default-egress-policy-file` deploys `ate-env-api` with
   a default egress policy. It reads a local file, checks it as `ate-env-api`
   does at start, and renders it into a ConfigMap that the Deployment mounts

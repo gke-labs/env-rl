@@ -20,6 +20,7 @@ package env
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +33,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -47,8 +49,18 @@ const DefaultAtespace = "ate-env"
 // ClientOptions configures a Client.
 type ClientOptions struct {
 	// Endpoint is the address or base URL of the ate-env-api service, e.g.
-	// "http://localhost:7777" or "localhost:7777". Required if GRPCConn is nil.
+	// "https://ate-env-api.ate-env.svc:7777", "http://localhost:7777" or
+	// "localhost:7777". An https:// endpoint dials TLS, with the system
+	// roots unless TLSConfig sets others. An http:// endpoint or a bare
+	// host:port dials plaintext. Required if GRPCConn is nil.
 	Endpoint string
+
+	// TLSConfig sets the roots, the expected server name and a client
+	// certificate (Certificates or GetClientCertificate) of the TLS
+	// connection to an https:// endpoint. The client copies it. With an
+	// http:// endpoint, a bare host:port or GRPCConn, it is an error.
+	// grpc.WithTransportCredentials in DialOptions still replaces it.
+	TLSConfig *tls.Config
 
 	// GRPCConn overrides the grpc.ClientConn used for ate-env-api RPCs.
 	// Connections above one and DialOptions are errors with it.
@@ -117,8 +129,9 @@ type ClientOptions struct {
 	Connections int
 
 	// DialOptions are added to every connection the client dials, after
-	// its own (insecure transport credentials, the bearer token, the trace
-	// handler), thus an option that sets one value replaces the client's:
+	// its own (the transport credentials of the endpoint's scheme, the
+	// bearer token, the trace handler), thus an option that sets one value
+	// replaces the client's:
 	// grpc.WithTransportCredentials replaces the client's credentials,
 	// while grpc.WithCredentialsBundle is an error alongside them. Use
 	// them for keepalive, window sizes or the maximum message size, as the
@@ -176,9 +189,16 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	if opts.GRPCConn != nil && len(opts.DialOptions) > 0 {
 		return nil, errors.New("env: ClientOptions.DialOptions cannot be set with GRPCConn")
 	}
+	if opts.GRPCConn != nil && opts.TLSConfig != nil {
+		return nil, errors.New("env: ClientOptions.TLSConfig cannot be set with GRPCConn")
+	}
 	endpoint := strings.TrimRight(opts.Endpoint, "/")
 	if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") && endpoint != "" {
 		endpoint = "http://" + endpoint
+	}
+	useTLS := strings.HasPrefix(endpoint, "https://")
+	if opts.TLSConfig != nil && !useTLS {
+		return nil, fmt.Errorf("env: ClientOptions.TLSConfig needs an https:// endpoint, got %q", opts.Endpoint)
 	}
 
 	c := &Client{
@@ -192,7 +212,13 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	} else {
 		target := strings.TrimPrefix(endpoint, "http://")
 		target = strings.TrimPrefix(target, "https://")
-		dialOpts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+		transport := insecure.NewCredentials()
+		if useTLS {
+			// NewTLS copies the config; nil means the system roots and the
+			// host of the endpoint as the server name.
+			transport = credentials.NewTLS(opts.TLSConfig)
+		}
+		dialOpts := []grpc.DialOption{grpc.WithTransportCredentials(transport)}
 		if opts.AuthToken != "" {
 			dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(bearerCredentials{token: opts.AuthToken}))
 		}
@@ -246,8 +272,8 @@ func (c *Client) Close() error {
 }
 
 // bearerCredentials sends the token on each RPC of the client's own
-// connection. That connection has no TLS (insecure credentials) unless
-// DialOptions replace them, thus it cannot require transport security.
+// connection. That connection is plaintext for an http:// endpoint, thus
+// it cannot require transport security.
 type bearerCredentials struct{ token string }
 
 func (b bearerCredentials) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {

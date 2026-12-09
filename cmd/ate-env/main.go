@@ -32,6 +32,7 @@ import (
 
 	"github.com/agent-substrate/env/clients/go"
 	"github.com/agent-substrate/env/internal/apiservice"
+	"github.com/agent-substrate/env/internal/routertls"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -44,11 +45,13 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-// authFlags are the caller-token flags of the commands that call
+// authFlags are the caller-token and TLS flags of the commands that call
 // ate-env-api.
 type authFlags struct {
 	token string
 	file  string
+
+	tlsCAFile, tlsServerName, tlsClientCert string
 }
 
 func (a *authFlags) register(cmd *cobra.Command, persistent bool) {
@@ -61,7 +64,18 @@ func (a *authFlags) register(cmd *cobra.Command, persistent bool) {
 	// resolve reads the variable at run time.
 	fs.StringVar(&a.token, "auth-token", "", "bearer token for ate-env-api (default: $"+authTokenEnv+"); the value shows in ps output and shell history, thus prefer "+authTokenEnv+" or --auth-token-file")
 	fs.StringVar(&a.file, "auth-token-file", "", "file that holds the bearer token for ate-env-api; surrounding whitespace is ignored")
+	fs.StringVar(&a.tlsCAFile, "tls-ca-file", strings.TrimSpace(os.Getenv(tlsCAFileEnv)), "PEM trust bundle that signs the certificate of an https:// --api, instead of the system roots")
+	fs.StringVar(&a.tlsServerName, "tls-server-name", strings.TrimSpace(os.Getenv(tlsServerNameEnv)), "name the certificate of an https:// --api must hold, instead of its host (e.g. ate-env-api.ate-env.svc over a port-forward)")
+	fs.StringVar(&a.tlsClientCert, "tls-client-cert", strings.TrimSpace(os.Getenv(tlsClientCertEnv)), "PEM credential bundle (certificate chain and key in one file) presented to an https:// --api")
 }
+
+// The variables that hold the defaults of the TLS flags, as in the Python
+// client.
+const (
+	tlsCAFileEnv     = "SUBSTRATE_ENV_TLS_CA_FILE"
+	tlsServerNameEnv = "SUBSTRATE_ENV_TLS_SERVER_NAME"
+	tlsClientCertEnv = "SUBSTRATE_ENV_TLS_CLIENT_CERT"
+)
 
 // authTokenEnv holds the caller token when neither flag is set.
 const authTokenEnv = "SUBSTRATE_ENV_AUTH_TOKEN"
@@ -92,6 +106,26 @@ func (a *authFlags) resolve(cmd *cobra.Command) (string, error) {
 	return token, nil
 }
 
+// newClient dials endpoint with the token of resolve and, for an https://
+// endpoint, the TLS flags. A TLS flag with a plaintext endpoint is an error.
+func (a *authFlags) newClient(cmd *cobra.Command, endpoint string) (*env.Client, error) {
+	token, err := a.resolve(cmd)
+	if err != nil {
+		return nil, err
+	}
+	opts := env.ClientOptions{Endpoint: endpoint, AuthToken: token}
+	if a.tlsCAFile != "" || a.tlsServerName != "" || a.tlsClientCert != "" {
+		if !strings.HasPrefix(endpoint, "https://") {
+			return nil, fmt.Errorf("--tls-ca-file, --tls-server-name and --tls-client-cert (or $%s, $%s and $%s) need an https:// --api endpoint, got %q",
+				tlsCAFileEnv, tlsServerNameEnv, tlsClientCertEnv, endpoint)
+		}
+		if opts.TLSConfig, err = routertls.APIClientConfig(a.tlsCAFile, a.tlsServerName, a.tlsClientCert); err != nil {
+			return nil, err
+		}
+	}
+	return env.NewClient(opts)
+}
+
 func newGuestCommand(id string) *cobra.Command {
 	var (
 		endpoint string
@@ -104,14 +138,8 @@ func newGuestCommand(id string) *cobra.Command {
 		Use:   id,
 		Short: fmt.Sprintf("Manage environment %s", id),
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
-			token, err := auth.resolve(cmd)
-			if err != nil {
-				return err
-			}
-			client, err = env.NewClient(env.ClientOptions{
-				Endpoint:  endpoint,
-				AuthToken: token,
-			})
+			var err error
+			client, err = auth.newClient(cmd, endpoint)
 			return err
 		},
 		PersistentPostRun: func(cmd *cobra.Command, args []string) {
@@ -120,7 +148,7 @@ func newGuestCommand(id string) *cobra.Command {
 			}
 		},
 	}
-	guestCmd.PersistentFlags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777)")
+	guestCmd.PersistentFlags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777, or https://host:7777 for TLS)")
 	guestCmd.PersistentFlags().StringVar(&atespace, "atespace", apiservice.DefaultAtespace, "Substrate atespace")
 	auth.register(guestCmd, true)
 
@@ -207,14 +235,7 @@ func newCreateCommand() *cobra.Command {
 			if err := checkNotSubcommand(cmd, args[0]); err != nil {
 				return err
 			}
-			token, err := auth.resolve(cmd)
-			if err != nil {
-				return err
-			}
-			client, err := env.NewClient(env.ClientOptions{
-				Endpoint:  endpoint,
-				AuthToken: token,
-			})
+			client, err := auth.newClient(cmd, endpoint)
 			if err != nil {
 				return err
 			}
@@ -244,7 +265,7 @@ func newCreateCommand() *cobra.Command {
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777)")
+	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777, or https://host:7777 for TLS)")
 	cmd.Flags().StringVar(&atespace, "atespace", apiservice.DefaultAtespace, "Substrate atespace")
 	auth.register(cmd, false)
 	cmd.Flags().StringVar(&createTemplate, "template", "", "ActorTemplate name (defaults to server default)")
@@ -291,14 +312,7 @@ func newGetCommand() *cobra.Command {
 		Short: "Show an environment: template, status, node and worker selector",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			token, err := auth.resolve(cmd)
-			if err != nil {
-				return err
-			}
-			client, err := env.NewClient(env.ClientOptions{
-				Endpoint:  endpoint,
-				AuthToken: token,
-			})
+			client, err := auth.newClient(cmd, endpoint)
 			if err != nil {
 				return err
 			}
@@ -330,7 +344,7 @@ func newGetCommand() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777)")
+	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777, or https://host:7777 for TLS)")
 	cmd.Flags().StringVar(&atespace, "atespace", apiservice.DefaultAtespace, "Substrate atespace")
 	auth.register(cmd, false)
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the environment as JSON")
@@ -355,14 +369,7 @@ func newImageStatusCommand() *cobra.Command {
 			"With --ensure the template is created when missing, which starts the bake; no environment is created.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			token, err := auth.resolve(cmd)
-			if err != nil {
-				return err
-			}
-			client, err := env.NewClient(env.ClientOptions{
-				Endpoint:  endpoint,
-				AuthToken: token,
-			})
+			client, err := auth.newClient(cmd, endpoint)
 			if err != nil {
 				return err
 			}
@@ -402,7 +409,7 @@ func newImageStatusCommand() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777)")
+	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777, or https://host:7777 for TLS)")
 	cmd.Flags().StringVar(&atespace, "atespace", "", "Substrate atespace of the templates (defaults to --template-atespace, else "+apiservice.DefaultAtespace+")")
 	auth.register(cmd, false)
 	cmd.Flags().StringVar(&template, "template", "", "base ActorTemplate name (defaults to server default)")
@@ -439,14 +446,7 @@ func newSuspendCommand() *cobra.Command {
 			if mode != "durable" && mode != "local" {
 				return fmt.Errorf("--mode must be durable or local, got %q", mode)
 			}
-			token, err := auth.resolve(cmd)
-			if err != nil {
-				return err
-			}
-			client, err := env.NewClient(env.ClientOptions{
-				Endpoint:  endpoint,
-				AuthToken: token,
-			})
+			client, err := auth.newClient(cmd, endpoint)
 			if err != nil {
 				return err
 			}
@@ -458,7 +458,7 @@ func newSuspendCommand() *cobra.Command {
 			return client.Suspend(cmd.Context(), atespace, args[0])
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777)")
+	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777, or https://host:7777 for TLS)")
 	cmd.Flags().StringVar(&atespace, "atespace", apiservice.DefaultAtespace, "Substrate atespace")
 	cmd.Flags().StringVar(&mode, "mode", "durable", "durable: return once the snapshot is in object storage; local: return once it is on the node, with the upload in the background (the environment resumes on that node until it lands and shows PAUSED meanwhile). The mode applies to a running environment; a suspended or paused one is left as it is")
 	auth.register(cmd, false)
@@ -478,14 +478,7 @@ func newForkCommand() *cobra.Command {
 		Short: "Copy an environment, printing one copy id per line",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			token, err := auth.resolve(cmd)
-			if err != nil {
-				return err
-			}
-			client, err := env.NewClient(env.ClientOptions{
-				Endpoint:  endpoint,
-				AuthToken: token,
-			})
+			client, err := auth.newClient(cmd, endpoint)
 			if err != nil {
 				return err
 			}
@@ -503,7 +496,7 @@ func newForkCommand() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777)")
+	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777, or https://host:7777 for TLS)")
 	cmd.Flags().StringVar(&atespace, "atespace", apiservice.DefaultAtespace, "Substrate atespace")
 	cmd.Flags().Int32Var(&count, "count", 1, "number of copies, 1 to 64")
 	cmd.Flags().StringVar(&prefix, "prefix", "", "name the copies <prefix>-<i> (defaults to <id>-<6 random hex digits>)")
@@ -522,14 +515,7 @@ func newDeleteCommand() *cobra.Command {
 		Short: "Delete an environment",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			token, err := auth.resolve(cmd)
-			if err != nil {
-				return err
-			}
-			client, err := env.NewClient(env.ClientOptions{
-				Endpoint:  endpoint,
-				AuthToken: token,
-			})
+			client, err := auth.newClient(cmd, endpoint)
 			if err != nil {
 				return err
 			}
@@ -538,7 +524,7 @@ func newDeleteCommand() *cobra.Command {
 			return client.Delete(cmd.Context(), atespace, args[0])
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777)")
+	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777, or https://host:7777 for TLS)")
 	cmd.Flags().StringVar(&atespace, "atespace", apiservice.DefaultAtespace, "Substrate atespace")
 	auth.register(cmd, false)
 	return cmd
@@ -555,14 +541,7 @@ func newServerInfoCommand() *cobra.Command {
 		Short: "Show the ate-env-api server's version and features",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			token, err := auth.resolve(cmd)
-			if err != nil {
-				return err
-			}
-			client, err := env.NewClient(env.ClientOptions{
-				Endpoint:  endpoint,
-				AuthToken: token,
-			})
+			client, err := auth.newClient(cmd, endpoint)
 			if err != nil {
 				return err
 			}
@@ -588,7 +567,7 @@ func newServerInfoCommand() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777)")
+	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777, or https://host:7777 for TLS)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print one JSON object with the fields server, version, substrate_version and features")
 	auth.register(cmd, false)
 	return cmd

@@ -243,6 +243,34 @@ func ServerTrustConfig(trustBundleFile, serverName, peer string) (*tls.Config, e
 	}, nil
 }
 
+// APIClientConfig returns the TLS configuration of a client of ate-env-api
+// for env.ClientOptions.TLSConfig. caFile is a PEM trust bundle that
+// replaces the system roots, serverName the name the server certificate
+// must hold instead of the endpoint's host, and clientCertFile a PEM
+// credential bundle (certificate chain and key in one file) the client
+// presents. Each may be empty. It reads the files once, for short-lived
+// callers such as the CLI.
+func APIClientConfig(caFile, serverName, clientCertFile string) (*tls.Config, error) {
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: serverName}
+	if caFile != "" {
+		b, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, fmt.Errorf("routertls: reading the trust bundle: %w", err)
+		}
+		if cfg.RootCAs, err = parsePool(caFile, b); err != nil {
+			return nil, err
+		}
+	}
+	if clientCertFile != "" {
+		cert, err := loadBundle(clientCertFile)
+		if err != nil {
+			return nil, err
+		}
+		cfg.Certificates = []tls.Certificate{*cert}
+	}
+	return cfg, nil
+}
+
 // cached is a parsed PEM file, parsed again only when the path resolves to
 // another file, or the file's size or modification time changed: the
 // kubelet rewrites a projected file on rotation, and the handshake per

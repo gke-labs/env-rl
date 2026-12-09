@@ -119,8 +119,7 @@ You need a reachable `ate-env-api`. On a cluster deployed with
 kubectl -n ate-env port-forward svc/ate-env-api 7777:7777
 ```
 
-Then create a client. The connection is plain gRPC (no TLS), matching
-the Go client and CLI. A single `Client` multiplexes any number of
+Then create a client. A single `Client` multiplexes any number of
 concurrent operations over one HTTP/2 channel and is safe to share
 across tasks — for long-lived programs (servers, multi-agent
 orchestration), create one client, share it, and close it on shutdown:
@@ -136,7 +135,7 @@ finally:
     await client.close()
 ```
 
-`Client(...)` accepts `host:port` or an `http://` URL. To manage the
+`Client(...)` accepts `host:port`, an `http://` URL or an `https://` URL. To manage the
 channel yourself (e.g. custom gRPC options), pass
 `Client(channel=your_grpc_aio_channel)` — the client then never closes it.
 
@@ -145,12 +144,25 @@ channel yourself (e.g. custom gRPC options), pass
 CLI does, and strips surrounding whitespace from the value. Pass `auth_token=""`
 to send no token even when the variable is set.
 
-The client's channel is plaintext by default, even for an `https://` URL,
-as in the Go client. To use TLS, pass channel credentials:
-`Client("ate-env.example.com:443", credentials=grpc.ssl_channel_credentials())`.
-For a private CA, pass `grpc.ssl_channel_credentials(root_certificates=ca_pem)`.
-Fleet callers can use TLS by passing the configured `Client` to
-`SubstrateBackendDriver(client=...)`.
+An `https://` URL uses TLS with the system roots, and `host:port` or an
+`http://` URL is plaintext, as in the Go client and the CLI. For an
+`https://` URL, three variables, also read by the `ate-env` CLI, change the
+TLS. The client reads the files once, when it is created:
+
+- `SUBSTRATE_ENV_TLS_CA_FILE`: a PEM trust bundle that replaces the system
+  roots.
+- `SUBSTRATE_ENV_TLS_SERVER_NAME`: the name the server certificate must
+  hold instead of the URL's host (sent as `grpc.ssl_target_name_override`),
+  for example `ate-env-api.ate-env.svc` over a port-forward.
+- `SUBSTRATE_ENV_TLS_CLIENT_CERT`: a PEM credential bundle, the certificate
+  chain and the key in one file, that the client presents.
+
+One of them with `host:port` or an `http://` URL raises `ValueError`, so a
+forgotten scheme does not send the token in plaintext. Explicit channel
+credentials win over the variables:
+`Client("ate-env.example.com:443", credentials=grpc.ssl_channel_credentials(root_certificates=ca_pem))`.
+`FleetConfig` and `SubstrateBackendDriver` create their `Client` with the
+same variables, or take a configured one with `SubstrateBackendDriver(client=...)`.
 
 ### Create an environment
 

@@ -17,6 +17,7 @@ package swebench
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -203,6 +204,12 @@ type Adopter interface {
 // EnvBackendOption configures an EnvBackend.
 type EnvBackendOption func(*EnvBackend)
 
+// WithTLSConfig sets the TLS configuration of the client of an https://
+// endpoint (env.ClientOptions.TLSConfig).
+func WithTLSConfig(cfg *tls.Config) EnvBackendOption {
+	return func(b *EnvBackend) { b.tlsConfig = cfg }
+}
+
 // WithPlacement makes Create steer each image's environments into the
 // domains an image placement plan assigns it: the per-environment worker
 // selector of one of the image's domains, round-robin per image. Images the
@@ -225,6 +232,7 @@ type EnvBackend struct {
 	atespace     string
 	baseTemplate string
 	deletes      deleteLimits
+	tlsConfig    *tls.Config
 
 	placement *schema.ImagePlacement
 	placeMu   sync.Mutex
@@ -393,6 +401,7 @@ func isRetryableDelete(err error) bool {
 // the task image as rootfs; the API derives and bakes one template per
 // distinct image on first use. A non-empty authToken is sent as the bearer
 // token on each call, for an ate-env-api that runs with -auth-token-file.
+// An https:// endpoint dials TLS (WithTLSConfig).
 // Deletes retry the errors a rate-limited bucket surfaces and, with
 // WithDeleteRate, are capped per second.
 func NewEnvBackend(endpoint, atespace, baseTemplate string, connections int, authToken string, opts ...EnvBackendOption) (*EnvBackend, error) {
@@ -403,7 +412,7 @@ func NewEnvBackend(endpoint, atespace, baseTemplate string, connections int, aut
 	for _, opt := range opts {
 		opt(b)
 	}
-	c, err := env.NewClient(env.ClientOptions{Endpoint: endpoint, AuthToken: authToken, Connections: connections})
+	c, err := env.NewClient(env.ClientOptions{Endpoint: endpoint, AuthToken: authToken, Connections: connections, TLSConfig: b.tlsConfig})
 	if err != nil {
 		return nil, err
 	}

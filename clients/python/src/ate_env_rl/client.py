@@ -20,6 +20,8 @@ import collections
 import math
 import numbers
 import os
+import re
+import ssl
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from datetime import timedelta
@@ -188,6 +190,93 @@ class _StreamStreamAuthInterceptor(_BaseAuthInterceptor, grpc.aio.StreamStreamCl
 _AUTH_TOKEN_ENV = "SUBSTRATE_ENV_AUTH_TOKEN"
 
 
+# The environment variables that make a channel the client creates for an
+# https:// endpoint trust other roots, expect another server name and present
+# a client certificate. The ate-env CLI reads the same ones.
+_TLS_CA_FILE_ENV = "SUBSTRATE_ENV_TLS_CA_FILE"
+_TLS_SERVER_NAME_ENV = "SUBSTRATE_ENV_TLS_SERVER_NAME"
+_TLS_CLIENT_CERT_ENV = "SUBSTRATE_ENV_TLS_CLIENT_CERT"
+
+_PEM_BLOCK = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----\r?\n?", re.DOTALL)
+
+
+def _read_tls_file(var: str, path: str) -> bytes:
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError as e:
+        raise ValueError(f"ate_env_rl: reading {var} {path}: {e}") from e
+
+
+def _no_password() -> bytes:
+    raise ValueError("the private key is encrypted")
+
+
+def _pem_blocks(data: bytes) -> list[tuple[bytes, bytes]]:
+    return [(m.group(1), m.group(0)) for m in _PEM_BLOCK.finditer(data)]
+
+
+def _tls_from_env(endpoint: str) -> tuple[grpc.ChannelCredentials | None, list[tuple[str, Any]]]:
+    """The channel credentials and options of the SUBSTRATE_ENV_TLS_* variables.
+
+    An https:// endpoint gets TLS with the system roots unless the variables
+    set others. Any of the variables with another endpoint is an error, so a
+    forgotten scheme does not send the token in plaintext.
+    """
+    values = {
+        var: os.environ.get(var, "").strip()
+        for var in (_TLS_CA_FILE_ENV, _TLS_SERVER_NAME_ENV, _TLS_CLIENT_CERT_ENV)
+    }
+    if not endpoint.startswith("https://"):
+        set_vars = [var for var, value in values.items() if value]
+        if set_vars:
+            raise ValueError(
+                f"ate_env_rl: an https:// endpoint is required with {', '.join(set_vars)}, "
+                f"got {endpoint!r}"
+            )
+        return None, []
+    root = None
+    if ca_file := values[_TLS_CA_FILE_ENV]:
+        root = _read_tls_file(_TLS_CA_FILE_ENV, ca_file)
+        certs = [block for kind, block in _pem_blocks(root) if kind == b"CERTIFICATE"]
+        try:
+            # Parses the bundle as the Go client does, so a bad file fails
+            # here and not at the first call.
+            ssl.create_default_context(cadata=b"".join(certs).decode())
+        except (ssl.SSLError, ValueError) as e:
+            raise ValueError(
+                f"ate_env_rl: {_TLS_CA_FILE_ENV} {ca_file} holds no PEM certificate: {e}"
+            ) from e
+    key = chain = None
+    if cert_file := values[_TLS_CLIENT_CERT_ENV]:
+        # One credential bundle, as the kubelet projects it: the chain and
+        # the key in one file, in either order.
+        blocks = _pem_blocks(_read_tls_file(_TLS_CLIENT_CERT_ENV, cert_file))
+        keys = [block for kind, block in blocks if kind.endswith(b"PRIVATE KEY")]
+        certs = [block for kind, block in blocks if kind == b"CERTIFICATE"]
+        if len(keys) != 1 or not certs:
+            raise ValueError(
+                f"ate_env_rl: {_TLS_CLIENT_CERT_ENV} {cert_file} must hold one PEM private key "
+                "and its certificate chain"
+            )
+        try:
+            # Checks that the key is not encrypted and matches the
+            # certificate, as the Go client does.
+            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_cert_chain(cert_file, password=_no_password)
+        except (ssl.SSLError, ValueError) as e:
+            raise ValueError(
+                f"ate_env_rl: {_TLS_CLIENT_CERT_ENV} {cert_file} does not load: {e}"
+            ) from e
+        key, chain = keys[0], b"".join(certs)
+    credentials = grpc.ssl_channel_credentials(
+        root_certificates=root, private_key=key, certificate_chain=chain
+    )
+    options: list[tuple[str, Any]] = []
+    if server_name := values[_TLS_SERVER_NAME_ENV]:
+        options.append(("grpc.ssl_target_name_override", server_name))
+    return credentials, options
+
+
 def _auth_interceptors(token: str) -> list[grpc.aio.ClientInterceptor]:
     # grpc.aio.Channel.__init__ dispatches each interceptor with if/elif across
     # the four base classes, so a single multi-inheritance instance only
@@ -236,13 +325,24 @@ class Client:
         give the channel its own TCP connection). They are ignored when
         channel is given.
 
-        credentials makes the client's own channel use TLS, for example
-        ``grpc.ssl_channel_credentials()``. Without it the channel is
-        plaintext, even for an https:// endpoint, matching the Go client.
-        Passing both channel and credentials raises ValueError: a
-        caller-owned channel already has its credentials. Composite credentials
-        that carry call credentials send their authorization alongside
-        auth_token.
+        Without credentials, an https:// endpoint uses TLS with the system
+        roots, and an http:// endpoint or a bare host:port is plaintext, as in
+        the Go client. For an https:// endpoint, ``SUBSTRATE_ENV_TLS_CA_FILE``
+        (a PEM trust bundle) replaces the roots,
+        ``SUBSTRATE_ENV_TLS_SERVER_NAME`` is the name the server certificate
+        must hold instead of the endpoint's host, and
+        ``SUBSTRATE_ENV_TLS_CLIENT_CERT`` (a PEM credential bundle: the
+        certificate chain and the key in one file) is the client certificate.
+        The files are read once, here. One of these variables with a plaintext
+        endpoint raises ValueError.
+
+        credentials sets the TLS of the client's own channel instead, for
+        example ``grpc.ssl_channel_credentials(root_certificates=...)``, also
+        for an endpoint without https://. The client then ignores the
+        ``SUBSTRATE_ENV_TLS_*`` variables, as it does with channel. Passing
+        both channel and credentials raises ValueError: a caller-owned
+        channel already has its credentials. Composite credentials that carry
+        call credentials send their authorization alongside auth_token.
 
         auth_token is the bearer token sent on every call, also on a
         caller-owned channel. When it is None, the client reads
@@ -283,7 +383,10 @@ class Client:
                 # After auth, so the trace context rides on the final metadata.
                 interceptors += _trace_interceptors()
             target = _normalize_target(endpoint)
-            options = list(channel_options) if channel_options else None
+            tls_options: list[tuple[str, Any]] = []
+            if credentials is None:
+                credentials, tls_options = _tls_from_env(endpoint.rstrip("/"))
+            options = tls_options + list(channel_options or []) or None
             if credentials is not None:
                 self._channel = grpc.aio.secure_channel(
                     target, credentials, options=options, interceptors=interceptors or None

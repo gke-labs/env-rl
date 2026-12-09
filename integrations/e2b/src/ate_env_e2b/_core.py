@@ -159,7 +159,7 @@ def _client(settings: Settings) -> Client:
         if key not in clients:
             # With credentials the client opens the secure channel itself, and
             # the channel keeps the client's auth and trace interceptors.
-            # Without them the client dials plaintext, also for https://.
+            # Without them the bare host:port target dials plaintext.
             credentials = grpc.ssl_channel_credentials() if settings.tls else None
             clients[key] = Client(
                 settings.target, auth_token=settings.token, credentials=credentials

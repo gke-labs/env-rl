@@ -526,28 +526,35 @@ which case anyone who can reach its Service can create environments and run comm
   cert-manager writes, and passes `tls.crt` and `tls.key`. `ate-env-api` reloads them once the
   kubelet updates the files, within about a minute.
 
-With `podcert` or `secret`, the readiness probe uses HTTPS. The Go client then needs transport
-credentials in `ClientOptions.DialOptions`, and the Python client `credentials`. The CLI dials
-plaintext only. For the port-forward dev loop with `podcert`, write the servicedns trust bundle to
-`ca.pem` and name the Service in the TLS handshake:
+With `podcert` or `secret`, the readiness probe uses HTTPS. The clients dial TLS for an `https://`
+endpoint, with the system roots, and plaintext for `http://` or a bare `host:port`. To trust
+another CA, expect another server name or present a client certificate, use `--tls-ca-file`,
+`--tls-server-name` and `--tls-client-cert` on the CLI (defaults `SUBSTRATE_ENV_TLS_CA_FILE`,
+`SUBSTRATE_ENV_TLS_SERVER_NAME` and `SUBSTRATE_ENV_TLS_CLIENT_CERT`), `ClientOptions.TLSConfig` in
+the Go SDK, the same three variables in the Python SDK, and `-tls-ca-file` and `-tls-server-name`
+on `swebench-loader`. A TLS option with a plaintext endpoint is an error. Explicit transport
+credentials (Go `DialOptions`, Python `credentials`) still win.
+
+For the port-forward dev loop with `podcert`, write the servicedns trust bundle to `ca.pem` and name
+the Service in the TLS handshake:
 
 ```bash
 kubectl get clustertrustbundles -l podcert.ate.dev/canarying=live \
   --field-selector spec.signerName=servicedns.podcert.ate.dev/identity \
   -o jsonpath='{range .items[*]}{.spec.trustBundle}{end}' > ca.pem
 kubectl port-forward -n ate-env svc/ate-env-api 7777:7777 &
+ate-env server-info --api https://127.0.0.1:7777 \
+  --tls-server-name ate-env-api.ate-env.svc --tls-ca-file ca.pem
 ```
 
 ```python
-import grpc
+import os
 
 from ate_env_rl import Client
 
-client = Client(
-    "127.0.0.1:7777",
-    credentials=grpc.ssl_channel_credentials(open("ca.pem", "rb").read()),
-    channel_options=[("grpc.ssl_target_name_override", "ate-env-api.ate-env.svc")],
-)
+os.environ["SUBSTRATE_ENV_TLS_CA_FILE"] = "ca.pem"
+os.environ["SUBSTRATE_ENV_TLS_SERVER_NAME"] = "ate-env-api.ate-env.svc"
+client = Client("https://127.0.0.1:7777")
 ```
 
 Past the cluster boundary, for example through an internal LoadBalancer, serve a certificate for

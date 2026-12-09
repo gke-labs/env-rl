@@ -52,6 +52,7 @@ import (
 	"github.com/agent-substrate/env/internal/benchmarking/schema"
 	"github.com/agent-substrate/env/internal/benchmarking/swebench"
 	"github.com/agent-substrate/env/internal/benchmarking/trace"
+	"github.com/agent-substrate/env/internal/routertls"
 	"github.com/agent-substrate/env/internal/telemetry"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -146,6 +147,26 @@ func resolveAuthToken(file string, getenv func(string) string) (string, error) {
 		return "", fmt.Errorf("-auth-token-file %s is empty", file)
 	}
 	return token, nil
+}
+
+// The usage of -tls-ca-file and -tls-server-name, the TLS flags of the
+// client of ate-env-api.
+const (
+	tlsCAFileUsage     = "PEM trust bundle that signs the certificate of an https:// -endpoint (ate-env-api), instead of the system roots."
+	tlsServerNameUsage = "Name the certificate of an https:// -endpoint (ate-env-api) must hold, instead of its host."
+)
+
+// apiTLSConfig returns the TLS configuration of the client of ate-env-api
+// from -tls-ca-file and -tls-server-name, or nil when neither is set. The
+// flags need an https:// endpoint.
+func apiTLSConfig(caFile, serverName, endpoint string) (*tls.Config, error) {
+	if caFile == "" && serverName == "" {
+		return nil, nil
+	}
+	if !strings.HasPrefix(endpoint, "https://") {
+		return nil, fmt.Errorf("-tls-ca-file and -tls-server-name need an https:// -endpoint, got %q", endpoint)
+	}
+	return routertls.APIClientConfig(caFile, serverName, "")
 }
 
 // labelFlags collects repeated KEY=VALUE flags (-label and -set on run).
@@ -558,6 +579,8 @@ func preflightCmd(args []string, stderr io.Writer) (retErr error) {
 		baseTemplate  = fs.String("base-template", "default-template", "Base ActorTemplate the derived templates come from.")
 		connections   = fs.Int("connections", 1, "gRPC connections to ate-env-api.")
 		authTokenFile = fs.String("auth-token-file", "", "File with the ate-env-api bearer token; SUBSTRATE_ENV_AUTH_TOKEN otherwise.")
+		tlsCAFile     = fs.String("tls-ca-file", "", tlsCAFileUsage)
+		tlsServerName = fs.String("tls-server-name", "", tlsServerNameUsage)
 		runID         = fs.String("run-id", "", "Prefix of the probe environment names; with the -<domain>-<image>-<attempt> indexes the pass appends (the plan indexes of the pairs it warms, in base 36) it is at most 20 characters (default pf-<6 random characters>, unique per pass).")
 		eventsDir     = fs.String("events-dir", "", "Directory for preflight-events.jsonl and preflight-coverage.json (the directory above, when this one is named events: a run's shards directory); required unless -out is given.")
 		out           = fs.String("out", "", "Events file to write instead of -events-dir.")
@@ -651,7 +674,11 @@ func preflightCmd(args []string, stderr io.Writer) (retErr error) {
 		if err != nil {
 			return err
 		}
-		b, err := swebench.NewEnvBackend(*endpoint, *atespace, *baseTemplate, *connections, authToken)
+		tlsCfg, err := apiTLSConfig(*tlsCAFile, *tlsServerName, *endpoint)
+		if err != nil {
+			return err
+		}
+		b, err := swebench.NewEnvBackend(*endpoint, *atespace, *baseTemplate, *connections, authToken, swebench.WithTLSConfig(tlsCfg))
 		if err != nil {
 			return err
 		}
@@ -992,6 +1019,8 @@ func runCmd(args []string) (retErr error) {
 		ateapiCAFile     = fs.String("ateapi-ca-file", "", "PEM trust bundle that signs the control plane's serving certificate (the servicedns bundle), when -access=direct. Set, the connection verifies that certificate for -ateapi-server-name instead of skipping verification. The file is re-read when it changes, so a rotated CA needs no restart.")
 		ateapiServerName = fs.String("ateapi-server-name", ate.DefaultControlServerName, "Name the control plane's serving certificate must carry, whatever address -control-addr dials; used with -ateapi-ca-file.")
 		ateapiSkipVerify = fs.Bool("ateapi-skip-verify", true, "Skip TLS certificate verification on direct Substrate ateapi RPCs; ignored with -ateapi-ca-file, and an error when set to true next to it.")
+		tlsCAFile        = fs.String("tls-ca-file", "", tlsCAFileUsage)
+		tlsServerName    = fs.String("tls-server-name", "", tlsServerNameUsage)
 		warmPool         = fs.String("warm-pool", "", "SandboxWarmPool name (when -backend=agent-sandbox).")
 		connections      = fs.Int("connections", 4, "gRPC connections to the API, handed out round-robin per environment; a Service balances per connection, so use at least the number of API replicas.")
 		atespace         = fs.String("atespace", "ate-env", "Atespace the environments are created in.")
@@ -1152,6 +1181,10 @@ func runCmd(args []string) (retErr error) {
 		return err
 	}
 	authToken, err := resolveAuthToken(*authTokenFile, os.Getenv)
+	if err != nil {
+		return err
+	}
+	apiTLS, err := apiTLSConfig(*tlsCAFile, *tlsServerName, *endpoint)
 	if err != nil {
 		return err
 	}
@@ -1394,6 +1427,7 @@ func runCmd(args []string) (retErr error) {
 			AteapiTokenFile:  *ateapiTokenFile,
 			AteapiTLS:        ateapiTLS,
 			AteapiSkipVerify: *ateapiSkipVerify,
+			APITLS:           apiTLS,
 			Atespace:         *atespace,
 			BaseTemplate:     *baseTemplate,
 			WarmPool:         *warmPool,
