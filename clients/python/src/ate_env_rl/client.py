@@ -80,7 +80,9 @@ __all__ = ["Client", "DEFAULT_ATESPACE"]
 DEFAULT_ATESPACE = "ate-env"
 
 
-_SUPPORTED_SCHEMES = frozenset({"http", "https", "dns", "passthrough", "unix"})
+_SUPPORTED_SCHEMES = frozenset(
+    {"http", "https", "dns", "unix", "unix-abstract", "xds", "ipv4", "ipv6", "google-c2p"}
+)
 
 
 def _normalize_target(endpoint: str) -> str:
@@ -89,12 +91,16 @@ def _normalize_target(endpoint: str) -> str:
         if scheme not in _SUPPORTED_SCHEMES:
             raise ValueError(
                 f"ate_env_rl: endpoint {endpoint!r} has unsupported scheme {scheme!r} "
-                "(use http://, https://, host:port, dns:///, passthrough:/// or unix:///)"
+                "(use http://, https://, host:port, or a gRPC scheme such as dns:/// or unix:///)"
             )
-    target = endpoint.rstrip("/")
-    for prefix in ("http://", "https://"):
-        if target.startswith(prefix):
-            target = target[len(prefix) :]
+    target = endpoint
+    if target.startswith("https://"):
+        target = target[len("https://") :]
+    elif target.startswith("http://"):
+        target = target[len("http://") :]
+    target = target.rstrip("/")
+    if not target:
+        raise ValueError(f"ate_env_rl: endpoint {endpoint!r} has an empty target")
     return target
 
 
@@ -247,16 +253,17 @@ def _tls_from_env(endpoint: str) -> tuple[grpc.ChannelCredentials | None, list[t
         return None, []
     root = None
     if ca_file := values[_TLS_CA_FILE_ENV]:
-        root = _read_tls_file(_TLS_CA_FILE_ENV, ca_file)
-        certs = [block for kind, block in _pem_blocks(root) if kind == b"CERTIFICATE"]
+        ca_data = _read_tls_file(_TLS_CA_FILE_ENV, ca_file)
+        certs = [block for kind, block in _pem_blocks(ca_data) if kind == b"CERTIFICATE"]
         if not certs:
             raise ValueError(
                 f"ate_env_rl: {_TLS_CA_FILE_ENV} {ca_file} holds no PEM certificate"
             )
+        root = b"\n".join(certs)
         try:
             # Parses the bundle as the Go client does, so a bad file fails
             # here and not at the first call.
-            ssl.create_default_context(cadata=b"".join(certs).decode())
+            ssl.create_default_context(cadata=root.decode())
         except (ssl.SSLError, ValueError) as e:
             raise ValueError(
                 f"ate_env_rl: {_TLS_CA_FILE_ENV} {ca_file} holds no PEM certificate: {e}"
@@ -277,11 +284,11 @@ def _tls_from_env(endpoint: str) -> tuple[grpc.ChannelCredentials | None, list[t
             # Checks that the key is not encrypted and matches the
             # certificate, as the Go client does.
             ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_cert_chain(cert_file, password=_no_password)
-        except (ssl.SSLError, ValueError) as e:
+        except (ssl.SSLError, ValueError, OSError) as e:
             raise ValueError(
                 f"ate_env_rl: {_TLS_CLIENT_CERT_ENV} {cert_file} does not load: {e}"
             ) from e
-        key, chain = keys[0], b"".join(certs)
+        key, chain = keys[0], b"\n".join(certs)
     credentials = grpc.ssl_channel_credentials(
         root_certificates=root, private_key=key, certificate_chain=chain
     )
@@ -330,9 +337,12 @@ class Client:
     ):
         """Create a client for the ate-env-api service at endpoint.
 
-        endpoint accepts a host:port or an http(s):// URL, matching the Go
-        client. Pass channel to supply a caller-owned grpc.aio.Channel
-        instead; the client then never closes it.
+        endpoint accepts a bare host:port, an http:// or https:// URL, or a
+        gRPC C-core target scheme (dns:///, unix:///, unix-abstract:///,
+        xds:///, ipv4:///, ipv6:/// or google-c2p:///). An endpoint with
+        another scheme or an empty target raises ValueError. Pass channel to
+        supply a caller-owned grpc.aio.Channel instead; the client then never
+        closes it.
 
         channel_options are gRPC channel arguments for a channel the client
         creates (for example ``("grpc.use_local_subchannel_pool", 1)`` to
@@ -388,21 +398,22 @@ class Client:
                 "ate_env_rl: credentials must be a grpc.ChannelCredentials instance"
             )
         # host:port of a channel the client creates; None for a caller-owned one.
-        self._target = None if channel is not None else _normalize_target(endpoint or "")
         if channel is not None:
+            self._target = None
             self._channel = channel
             self._owns_channel = False
         else:
             if not endpoint:
                 raise ValueError("ate_env_rl: endpoint is required when channel is not given")
+            target = _normalize_target(endpoint)
+            self._target = target
             interceptors = _auth_interceptors(self._auth_token) if self._auth_token else []
             if self.tracer:
                 # After auth, so the trace context rides on the final metadata.
                 interceptors += _trace_interceptors()
-            target = _normalize_target(endpoint)
             tls_options: list[tuple[str, Any]] = []
             if credentials is None:
-                credentials, tls_options = _tls_from_env(endpoint.rstrip("/"))
+                credentials, tls_options = _tls_from_env(endpoint)
             options = list(channel_options or []) + tls_options or None
             if credentials is not None:
                 self._channel = grpc.aio.secure_channel(

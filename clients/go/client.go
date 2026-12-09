@@ -36,6 +36,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/resolver"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -50,9 +51,13 @@ const DefaultAtespace = "ate-env"
 type ClientOptions struct {
 	// Endpoint is the address or base URL of the ate-env-api service, e.g.
 	// "https://ate-env-api.ate-env.svc:7777", "http://localhost:7777" or
-	// "localhost:7777". An https:// endpoint dials TLS, with the system
-	// roots unless TLSConfig sets others. An http:// endpoint or a bare
-	// host:port dials plaintext. Required if GRPCConn is nil.
+	// "localhost:7777". Accepted schemes are http://, https:// and any gRPC
+	// resolver scheme registered via google.golang.org/grpc/resolver (such
+	// as dns:///, passthrough:/// or unix:///). An endpoint with another
+	// scheme or an empty target fails NewClient. An https:// endpoint dials
+	// TLS, with the system roots unless TLSConfig sets others. An http://
+	// endpoint, a bare host:port or a gRPC resolver target dials plaintext.
+	// Required if GRPCConn is nil.
 	Endpoint string
 
 	// TLSConfig sets the roots, the expected server name and a client
@@ -192,20 +197,33 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	if opts.GRPCConn != nil && opts.TLSConfig != nil {
 		return nil, errors.New("env: ClientOptions.TLSConfig cannot be set with GRPCConn")
 	}
-	endpoint := strings.TrimRight(opts.Endpoint, "/")
-	if opts.GRPCConn == nil && endpoint != "" {
-		if scheme, _, ok := strings.Cut(endpoint, "://"); ok {
-			switch scheme {
-			case "http", "https", "dns", "passthrough", "unix":
-			default:
-				return nil, fmt.Errorf("env: endpoint %q has unsupported scheme %q (use http://, https://, host:port, dns:///, passthrough:/// or unix:///)", opts.Endpoint, scheme)
+	var (
+		useTLS   bool
+		target   string
+		endpoint = opts.Endpoint
+	)
+	if opts.GRPCConn == nil {
+		if scheme, _, ok := strings.Cut(opts.Endpoint, "://"); ok {
+			if scheme != "http" && scheme != "https" && resolver.Get(scheme) == nil {
+				return nil, fmt.Errorf("env: endpoint %q has unsupported scheme %q (use http://, https://, host:port, or a registered gRPC resolver scheme)", opts.Endpoint, scheme)
 			}
 		}
+		switch {
+		case strings.HasPrefix(opts.Endpoint, "https://"):
+			useTLS = true
+			target = strings.TrimRight(strings.TrimPrefix(opts.Endpoint, "https://"), "/")
+			endpoint = "https://" + target
+		case strings.HasPrefix(opts.Endpoint, "http://"):
+			target = strings.TrimRight(strings.TrimPrefix(opts.Endpoint, "http://"), "/")
+			endpoint = "http://" + target
+		default:
+			target = strings.TrimRight(opts.Endpoint, "/")
+			endpoint = "http://" + target
+		}
+		if target == "" {
+			return nil, fmt.Errorf("env: endpoint %q has an empty target", opts.Endpoint)
+		}
 	}
-	if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") && endpoint != "" {
-		endpoint = "http://" + endpoint
-	}
-	useTLS := strings.HasPrefix(endpoint, "https://")
 	if opts.TLSConfig != nil && !useTLS {
 		return nil, fmt.Errorf("env: ClientOptions.TLSConfig needs an https:// endpoint, got %q", opts.Endpoint)
 	}
@@ -219,8 +237,6 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	if opts.GRPCConn != nil {
 		c.conns = []*conn{newConn(opts.GRPCConn)}
 	} else {
-		target := strings.TrimPrefix(endpoint, "http://")
-		target = strings.TrimPrefix(target, "https://")
 		transport := insecure.NewCredentials()
 		if useTLS {
 			// NewTLS copies the config; nil means the system roots and the

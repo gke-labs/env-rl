@@ -34,7 +34,28 @@ import (
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/resolver"
 )
+
+const customResolverScheme = "ca12test"
+
+type staticResolverBuilder struct{ scheme string }
+
+func (b staticResolverBuilder) Build(target resolver.Target, cc resolver.ClientConn, _ resolver.BuildOptions) (resolver.Resolver, error) {
+	_ = cc.UpdateState(resolver.State{Addresses: []resolver.Address{{Addr: target.Endpoint()}}})
+	return noopResolver{}, nil
+}
+
+func (b staticResolverBuilder) Scheme() string { return b.scheme }
+
+type noopResolver struct{}
+
+func (noopResolver) ResolveNow(resolver.ResolveNowOptions) {}
+func (noopResolver) Close()                                {}
+
+func init() {
+	resolver.Register(staticResolverBuilder{scheme: customResolverScheme})
+}
 
 // apiName is the only name on the test server's certificate. The client
 // dials 127.0.0.1, thus only a client that expects apiName passes the name
@@ -127,10 +148,13 @@ func TestCA12GoClientHTTPS(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "x509") {
 		t.Errorf("https:// to the TLS server without its CA = %v, want a certificate verification error", err)
 	}
-	for _, endpoint := range []string{"http://" + plainAddr, plainAddr} {
+	for _, endpoint := range []string{"http://" + plainAddr, plainAddr, "http://" + plainAddr + "/", plainAddr + "/"} {
 		if got, err := serverInfo(t, env.ClientOptions{Endpoint: endpoint}); err != nil || got != "v-tls-test" {
 			t.Errorf("%s to the plaintext server = %q, %v; want v-tls-test", endpoint, got, err)
 		}
+	}
+	if got, err := serverInfo(t, env.ClientOptions{Endpoint: customResolverScheme + ":///" + plainAddr}); err != nil || got != "v-tls-test" {
+		t.Errorf("%s:/// to the plaintext server = %q, %v; want v-tls-test", customResolverScheme, got, err)
 	}
 	for _, endpoint := range []string{"http://" + tlsAddr, tlsAddr} {
 		if _, err := serverInfo(t, env.ClientOptions{Endpoint: endpoint}); err == nil {
@@ -140,12 +164,34 @@ func TestCA12GoClientHTTPS(t *testing.T) {
 	if _, err := serverInfo(t, env.ClientOptions{Endpoint: "https://" + plainAddr}); err == nil {
 		t.Error("https:// to the plaintext server succeeded, want a handshake error")
 	}
-	for _, bad := range []string{"HTTPS://" + tlsAddr, "HTTP://" + plainAddr, "grpcs://" + tlsAddr, "tls://" + tlsAddr, " https://" + tlsAddr} {
+	if _, err := serverInfo(t, env.ClientOptions{Endpoint: "https://dns:///" + tlsAddr}); err == nil || !strings.Contains(err.Error(), "x509") {
+		t.Errorf("https://dns:/// to the TLS server without its CA = %v, want a certificate verification error", err)
+	}
+	for _, bad := range []string{
+		"foo://",
+		"HTTPS://" + tlsAddr,
+		"HTTP://" + plainAddr,
+		"grpcs://" + tlsAddr,
+		"tls://" + tlsAddr,
+		" https://" + tlsAddr,
+		"unknownscheme:///localhost:1",
+	} {
 		if _, err := env.NewClient(env.ClientOptions{Endpoint: bad}); err == nil || !strings.Contains(err.Error(), "unsupported scheme") {
 			t.Errorf("NewClient(%q) = %v, want unsupported scheme error", bad, err)
 		}
 	}
-	for _, ok := range []string{"dns:///" + plainAddr, "passthrough:///bufconn", "unix:///tmp/ate-env-test.sock", "https://dns:///" + tlsAddr} {
+	for _, empty := range []string{"https://", "http://", "https:///", "http:///", "/"} {
+		if _, err := env.NewClient(env.ClientOptions{Endpoint: empty}); err == nil || !strings.Contains(err.Error(), "empty target") {
+			t.Errorf("NewClient(%q) = %v, want empty target error", empty, err)
+		}
+	}
+	for _, ok := range []string{
+		customResolverScheme + ":///" + plainAddr,
+		"dns:///" + plainAddr,
+		"passthrough:///bufconn",
+		"unix:///tmp/ate-env-test.sock",
+		"https://dns:///" + tlsAddr,
+	} {
 		c, err := env.NewClient(env.ClientOptions{Endpoint: ok})
 		if err != nil {
 			t.Errorf("NewClient(%q) = %v, want nil", ok, err)
@@ -212,6 +258,9 @@ func TestCA12GoClientTLSConfig(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "https://") {
 			t.Errorf("TLSConfig with %s = %v, want an error that names https://", endpoint, err)
 		}
+	}
+	if _, err := env.NewClient(env.ClientOptions{Endpoint: "https://", TLSConfig: trusted}); err == nil || !strings.Contains(err.Error(), "empty target") {
+		t.Errorf("TLSConfig with https:// = %v, want empty target error", err)
 	}
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {

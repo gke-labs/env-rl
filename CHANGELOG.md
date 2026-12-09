@@ -301,8 +301,13 @@ user needs to know across them.
   (`ate-env`, `swebench-loader`, `bench`), dial TLS for an `https://` endpoint,
   with the system roots. They used plaintext for it before, thus a caller
   that writes `https://` for a plaintext `ate-env-api` must switch to
-  `http://` or a bare `host:port`. Explicit transport credentials (Go
-  `DialOptions`, Python `credentials`) keep working (CA-12).
+  `http://` or a bare `host:port`. Endpoints with an unknown scheme (for
+  example `HTTPS://` or `grpcs://`) or an empty target fail at construction.
+  Go accepts `http://`, `https://`, bare `host:port` and registered gRPC
+  resolver schemes. Python accepts `http://`, `https://`, bare `host:port`
+  and the C-core gRPC schemes (`dns`, `unix`, `unix-abstract`, `xds`, `ipv4`,
+  `ipv6`, `google-c2p`). Explicit transport credentials (Go `DialOptions`,
+  Python `credentials`) keep working (CA-12).
 - `ate-env manifest` (breaking for an older `--api-image`): the generated
   Deployment passes `-insecure-plaintext` to `ate-env-api` unless `--api-tls` is
   `podcert` or `secret`, and `--insecure-no-auth` also passes

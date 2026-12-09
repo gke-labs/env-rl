@@ -15,6 +15,7 @@
 """TLS to ate-env-api against a local gRPC server: https://, SUBSTRATE_ENV_TLS_* and credentials."""
 
 import shutil
+import ssl
 import subprocess
 
 import grpc
@@ -189,7 +190,7 @@ async def mtls_server(pki):
     await server.stop(0)
 
 
-async def test_ca12_tls_env_vars(ca_server, mtls_server, pki, monkeypatch):
+async def test_ca12_tls_env_vars(ca_server, mtls_server, pki, cert, tmp_path, monkeypatch):
     """CA-12: SUBSTRATE_ENV_TLS_* set the roots, the server name and the client certificate."""
     ca, _, _, bundle = pki
     # The certificate holds only _SERVER_NAME, the endpoint is localhost.
@@ -201,6 +202,16 @@ async def test_ca12_tls_env_vars(ca_server, mtls_server, pki, monkeypatch):
         assert await _server_info(client) == "auth=Bearer tok"
     finally:
         await client.close()
+    # Two PEM certificates concatenated with no trailing newline between them still load and verify.
+    glued_ca = tmp_path / "glued-ca.pem"
+    glued_ca.write_bytes(cert[0].rstrip(b"\r\n") + ca.read_bytes())
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(glued_ca))
+    client = Client(f"https://{ca_server}")
+    try:
+        assert await _server_info(client) == "auth="
+    finally:
+        await client.close()
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(ca))
     await _fails(Client(f"https://{mtls_server}"))
     monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", str(bundle))
     client = Client(f"https://{mtls_server}")
@@ -249,6 +260,15 @@ async def test_ca12_tls_env_var_files(pki, tmp_path, monkeypatch):
         with pytest.raises(ValueError, match=match):
             Client("https://127.0.0.1:1")
         monkeypatch.delenv(var)
+
+    # An OSError from load_cert_chain (e.g. a file removed between read and load) raises ValueError.
+    def _raise_oserror(*_args, **_kwargs):
+        raise OSError("gone")
+
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", str(pki[3]))
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", _raise_oserror)
+    with pytest.raises(ValueError, match="does not load"):
+        Client("https://127.0.0.1:1")
 
 
 @pytest.mark.parametrize(
@@ -352,23 +372,40 @@ async def test_ca12_channel_options_precedence(ca_server, pki, monkeypatch):
     )
 
 
-async def test_ca12_unsupported_endpoint_scheme():
-    """CA-12: an endpoint with an unsupported scheme fails at construction while gRPC schemes keep working."""
+async def test_ca12_unsupported_endpoint_scheme(monkeypatch):
+    """CA-12: unsupported schemes and empty targets fail at construction while C-core gRPC schemes work."""
     for bad in (
+        "foo://",
         "HTTPS://localhost:1",
         "HTTP://localhost:1",
         "Https://localhost:1",
         "grpcs://localhost:1",
         "tls://localhost:1",
         " https://localhost:1",
+        "unknownscheme:///localhost:1",
+        "passthrough:///bufconn",
     ):
-        with pytest.raises(ValueError, match="unsupported scheme"):
+        with pytest.raises(ValueError, match="unsupported scheme") as err:
             Client(bad)
+        assert "passthrough" not in str(err.value).split("(", 1)[1]
+
+    for empty in ("https://", "http://", "https:///", "http:///", "/"):
+        with pytest.raises(ValueError, match="empty target"):
+            Client(empty)
+
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", _SERVER_NAME)
+    with pytest.raises(ValueError, match="empty target"):
+        Client("https://")
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_SERVER_NAME")
 
     for ok in (
         "dns:///localhost:1",
-        "passthrough:///bufconn",
         "unix:///tmp/ate-env-test.sock",
+        "unix-abstract:///ate-env-test",
+        "xds:///localhost:1",
+        "ipv4:///127.0.0.1:1",
+        "ipv6:///[::1]:1",
+        "google-c2p:///localhost:1",
         "https://dns:///localhost:1",
     ):
         client = Client(ok)

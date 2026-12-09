@@ -845,8 +845,9 @@ ate-env manifest --network-policy --network-policy-ingress-namespaces trainers \
 ate-env create np-check && ate-env delete np-check
 ```
 
-With `--api-tls` set to `podcert` or `secret`, run that create-and-delete check with the Go or Python
-client, because the CLI dials plaintext only.
+With `--api-tls` set to `podcert` or `secret`, pass `--api https://...` with `--tls-ca-file` and
+`--tls-server-name` (or set `SUBSTRATE_ENV_TLS_CA_FILE` and `SUBSTRATE_ENV_TLS_SERVER_NAME`), or run
+that create-and-delete check with the Go or Python client.
 
 The command fails with `--api-router-tls=false`, whose plaintext router ports only the test fakes
 serve. The policy takes effect only where the network plugin enforces NetworkPolicy (for example GKE
