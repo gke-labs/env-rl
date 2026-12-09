@@ -179,7 +179,7 @@ proxy's answer, and `integrations/e2b/README.md` documents which exception that 
 | `connect` (resumes a paused sandbox)                        | `GetEnvironment`, then the health wait, which wakes it                                                                                                 |
 | `get_info`, `is_running`                                    | `GetEnvironment`; envd `/health` only on a running environment                                                                                         |
 | `commands.*`, `pty.*`, `files.*`, `git.*`                   | Inherited: envd through the port proxy                                                                                                                 |
-| `timeout`, `set_timeout`                                    | Refused or warned (D-2) until an environment has a time to live                                                                                        |
+| `timeout`, `set_timeout`                                    | The environment time to live, on a server with it. No default deadline (D-2 as revised, section 6.1)                                                   |
 | `metadata`, `Sandbox.list`                                  | Refused until environments have labels (the list RPC is [469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e)) |
 | `get_host`, `download_url`, `upload_url`                    | Refused until the class uses the port proxy's hostname form                                                                                            |
 | `allow_internet_access=False`, `network`, `update_network`  | The environment's egress policy, with the shapes Substrate cannot express still refused (section 6.2)                                                  |
@@ -268,26 +268,30 @@ Three parts of the E2B SDK are refused by the classes today, because ate-env had
 them. Each follow-up has a server part, which any client can use, and a class part in
 `integrations/e2b`. State against `main` at `34fe0a9b`:
 
-| Follow-up                      | E2B surface                              | Issue | Criterion | Server part                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Class part  |
-| ------------------------------ | ---------------------------------------- | ----- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| 1. Time to live                | `timeout`, `set_timeout`                 | #28   | E2B-31    | Merged (#36, [6183240](https://github.com/gke-labs/env-rl/commit/6183240c51344569c1e34043a098ee3ed845b5e5); decisions `EM-D`, `EM-G`, `EM-H`, `EM-I` and criteria `EM-15`, `EM-16` in #34, [ba690c9](https://github.com/gke-labs/env-rl/commit/ba690c92a11304a542b72626570f2eefc785dd1a); store in [0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)): `time_to_live` on create, `Environment.expire_time`, `SetEnvironmentTimeToLive`, `GetServerInfo` TTL capability and the deadline sweep ([environment-metadata.md](../ate-env-api/environment-metadata.md)). | Not started |
-| 2. Labels and the list         | `metadata`, `Sandbox.list`               | #29   | E2B-32    | `ListEnvironments` and `Environment.create_time` are merged ([469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e), criteria `AE-6` to `AE-10`). The store is merged ([0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)). Open: `labels` on create and on an environment, and the list by label selector (pull request 2 of environment-metadata.md).                                                                                                                                                                      | Not started |
-| 3. Hostnames and the file URLs | `get_host`, `download_url`, `upload_url` | #30   | E2B-33    | The hostname form of the port proxy is merged ([cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a), criteria `PP-4` to `PP-13`): `--port-proxy-host-suffix`, with the caller token as its credential.                                                                                                                                                                                                                                                                                                                                                                | Not started |
+| Follow-up                      | E2B surface                              | Issue | Criterion | Server part                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Class part                                |
+| ------------------------------ | ---------------------------------------- | ----- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
+| 1. Time to live                | `timeout`, `set_timeout`                 | #28   | E2B-31    | Merged (#36, [6183240](https://github.com/gke-labs/env-rl/commit/6183240c51344569c1e34043a098ee3ed845b5e5); decisions `EM-D`, `EM-G`, `EM-H`, `EM-I` and criteria `EM-15`, `EM-16` in #34, [ba690c9](https://github.com/gke-labs/env-rl/commit/ba690c92a11304a542b72626570f2eefc785dd1a); store in [0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)): `time_to_live` on create, `Environment.expire_time`, `SetEnvironmentTimeToLive`, `GetServerInfo` TTL capability and the deadline sweep ([environment-metadata.md](../ate-env-api/environment-metadata.md)). | Designed on #75 (group T of the criteria) |
+| 2. Labels and the list         | `metadata`, `Sandbox.list`               | #29   | E2B-32    | `ListEnvironments` and `Environment.create_time` are merged ([469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e), criteria `AE-6` to `AE-10`). The store is merged ([0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)). Open: `labels` on create and on an environment, and the list by label selector (pull request 2 of environment-metadata.md).                                                                                                                                                                      | Not started                               |
+| 3. Hostnames and the file URLs | `get_host`, `download_url`, `upload_url` | #30   | E2B-33    | The hostname form of the port proxy is merged ([cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a), criteria `PP-4` to `PP-13`): `--port-proxy-host-suffix`, with the caller token as its credential.                                                                                                                                                                                                                                                                                                                                                                | Not started                               |
 
 What each class part does, and what it waits for:
 
-1. **Time to live.** `create(timeout=...)` and `connect(timeout=...)` set the deadline of the
-   environment, and `set_timeout` moves it, in place of today's `TimeoutNotEnforcedWarning` and
-   refusal. With the time to live on, a sandbox that names no `timeout` gets E2B's default of 300 s
-   (decision EM-H of environment-metadata.md, criterion `EM-16`); the classes read `GetServerInfo`
-   to know. With it off, the classes keep today's behaviour. `get_info` then reports a real
-   `end_at`. The server part is merged (#36).
+1. **Time to live.** Designed on #75, criteria group T (E2B-51 to E2B-64). On a server with the time
+   to live, `create(timeout=...)` sends it and `set_timeout` moves the deadline. `pause` removes the
+   deadline and then suspends, thus a paused sandbox has none. `connect(timeout=...)` resumes a
+   paused sandbox and then gives it a new deadline, and only extends the deadline of a running one.
+   `connect()` without `timeout` restores the timeout of `create`, at least 300 s, on the object
+   that created the sandbox, and from another process once environments have labels (follow-up 2).
+   Else it extends a deadline to at least 300 s. A sandbox that names no `timeout` has no deadline,
+   where E2B gives 300 s (decision EM-H of environment-metadata.md as revised, criterion `EM-16`).
+   On a server without the time to live, a `timeout` warns as today. `get_info` reports `end_at`
+   from `expire_time` and `started_at` from `create_time`. The server part is merged (#36).
 2. **Labels and the list.** `create(metadata=...)` stores the metadata as the labels of the
    environment, `get_info` returns it, and `Sandbox.list` pages over the atespace with E2B's filters
-   by metadata and by state. `get_info` already can report a real `started_at` from
-   `Environment.create_time`; the classes still return the epoch. It waits for pull request 2 of
-   environment-metadata.md. The limits of a label there (32 labels, a key of 63 bytes, a value of
-   256 bytes) are narrower than E2B's metadata; a value outside them is refused, not cut.
+   by metadata and by state. Follow-up 1 maps `started_at` from `Environment.create_time` (E2B-61).
+   It waits for pull request 2 of environment-metadata.md. The limits of a label there (32 labels, a
+   key of 63 bytes, a value of 256 bytes) are narrower than E2B's metadata; a value outside them is
+   refused, not cut.
 3. **Hostnames and the file URLs.** `get_host(port)` returns `<port>-<sandbox_id>.<suffix>`, or the
    form with the atespace for an atespace that is not the default. The server part is merged, thus
    this part can start now. Two points are open:
@@ -462,17 +466,17 @@ Manual, because a job cannot do it:
 
 All are closed, by the owner, on 2026-11-13.
 
-| ID  | Decision                                                                                            | Status |
-| --- | --------------------------------------------------------------------------------------------------- | ------ |
-| D-1 | Option A, with public SDK names only and one async core. B later if the JS SDK or the CLI is needed | closed |
-| D-2 | `timeout`: a `TimeoutNotEnforcedWarning` on each `create` or `connect` call; `set_timeout` refused  | closed |
-| D-3 | No envd access token in phase 1                                                                     | closed |
-| D-4 | Default user: root in `/root`, envd's default                                                       | closed |
-| D-5 | `pause` is a durable suspend                                                                        | closed |
-| D-6 | The code interpreter is out of this series; it comes back when a user asks                          | closed |
-| D-7 | Python floor 3.11 (the SDK's), for this package only                                                | closed |
-| D-8 | (a) A generic wake hold on the port proxy. (b) No translation of a gone environment in phase 1      | closed |
-| D-9 | Phase 1 takes images that run as root; no changed envd in the layer                                 | closed |
+| ID  | Decision                                                                                                                                                                                                                           | Status                 |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| D-1 | Option A, with public SDK names only and one async core. B later if the JS SDK or the CLI is needed                                                                                                                                | closed                 |
+| D-2 | `timeout`: a `TimeoutNotEnforcedWarning` on each `create` or `connect` call; `set_timeout` refused. Revised on #75: on a server with the time to live, `timeout` and `set_timeout` set it, and a server without it warns (group T) | closed, revised by #75 |
+| D-3 | No envd access token in phase 1                                                                                                                                                                                                    | closed                 |
+| D-4 | Default user: root in `/root`, envd's default                                                                                                                                                                                      | closed                 |
+| D-5 | `pause` is a durable suspend                                                                                                                                                                                                       | closed                 |
+| D-6 | The code interpreter is out of this series; it comes back when a user asks                                                                                                                                                         | closed                 |
+| D-7 | Python floor 3.11 (the SDK's), for this package only                                                                                                                                                                               | closed                 |
+| D-8 | (a) A generic wake hold on the port proxy. (b) No translation of a gone environment in phase 1                                                                                                                                     | closed                 |
+| D-9 | Phase 1 takes images that run as root; no changed envd in the layer                                                                                                                                                                | closed                 |
 
 D-6: the code interpreter needs a second layer and more private overrides.
 
