@@ -43,7 +43,7 @@ acquire, never the replicas of steps that are still live.
 
 A warmer sizes the pools of one egress policy (``egress_policy``; None: the
 pools of tasks without a policy) and counts only the acquires of those pools.
-A trainer with several policies runs one warmer per policy (FL-33).
+A trainer with several policies runs at most one warmer for each policy key (FL-33).
 """
 
 from __future__ import annotations

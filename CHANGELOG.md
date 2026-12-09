@@ -284,10 +284,10 @@ user needs to know across them.
   `egress_policy=None` acquires the task as it is, as before. Because the
   default grade now sends a policy on create, it needs an `ate-env-api` server
   that lists the feature `egress_policy` (an older server refuses the create
-  and raises `SandboxStartError`) and a custom `BackendDriver` whose `acquire`
-  accepts the `egress_policy` keyword (`egress_policy=None` avoids both). When
-  the image's deny-all pool is empty, the acquire is a cold create: warm the
-  pool with `fleet.warm_image(image, egress_policy=EgressPolicy())`, or, for a
+  and the acquire raises `SandboxStartError`) and a custom `BackendDriver`
+  whose `acquire` accepts the `egress_policy` keyword (`egress_policy=None`
+  avoids both). When the image's deny-all pool is empty, the acquire is a cold
+  create: warm the pool with `fleet.warm_image(image, egress_policy=EgressPolicy())`, or, for a
   trainer that uses `LookaheadWarmer`, run a second
   `LookaheadWarmer(fleet, egress_policy=EgressPolicy())` and do not include the
   grades in the first warmer's demand

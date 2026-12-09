@@ -445,6 +445,7 @@ async def test_fl33_async_lookahead_warmer_sizes_one_policy():
     fleet = AsyncSandboxFleet(FleetConfig(backend="mock"), driver)
     pypi = EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=("pypi.org",))),))
     warmer = LookaheadWarmer(fleet, egress_policy=pypi)
+    await fleet.acquire(Task(id="early", image="a"))
     await warmer.add_async(0, {"a": 3}, wait=True)
     assert (driver.idle("a", pypi), driver.idle("a")) == (3, 0)
     await fleet.acquire(Task(id="n0", image="a"))
