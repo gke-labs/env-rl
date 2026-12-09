@@ -140,6 +140,12 @@ func parseKubeAPIPeer(v string) (kubeAPIPeer, error) {
 		if prefix != prefix.Masked() {
 			return kubeAPIPeer{}, fmt.Errorf("%s has bits set past its prefix length; the network is %s", host, prefix.Masked())
 		}
+		if prefix.Addr().Is4In6() {
+			if prefix.Bits() >= 96 {
+				return kubeAPIPeer{}, fmt.Errorf("%s is an IPv4-mapped IPv6 CIDR; pass %s", host, netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96))
+			}
+			return kubeAPIPeer{}, fmt.Errorf("%s is an IPv4-mapped IPv6 CIDR", host)
+		}
 	} else {
 		addr, err := netip.ParseAddr(host)
 		if err != nil {
@@ -188,6 +194,8 @@ func otlpEndpointPort(endpoint string) (int32, error) {
 		}
 	case "dns", "passthrough":
 		target = strings.TrimPrefix(u.Path, "/")
+	case "unix":
+		return 0, errors.New("a NetworkPolicy cannot admit a Unix socket path; pass a TCP endpoint such as http://otel-collector.observability:4317")
 	}
 	_, portText, err := net.SplitHostPort(target)
 	if err != nil || portText == "" {

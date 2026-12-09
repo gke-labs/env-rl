@@ -2645,12 +2645,20 @@ func TestMH7NetworkPolicyIngress(t *testing.T) {
 			if n := strings.Count(out, "kind: NetworkPolicy\n"); n != 1 {
 				t.Errorf("%d NetworkPolicy objects, want 1", n)
 			}
-			np := manifestNetworkPolicy(t, tc.extra...)
+			docs := reporterDocs(t, out)
+			var dep appsv1.Deployment
+			if err := yaml.Unmarshal([]byte(docs["Deployment"]), &dep); err != nil {
+				t.Fatal(err)
+			}
+			var np networkingv1.NetworkPolicy
+			if err := yaml.UnmarshalStrict([]byte(docs["NetworkPolicy"]), &np); err != nil {
+				t.Fatal(err)
+			}
 			if np.APIVersion != "networking.k8s.io/v1" || np.Name != "ate-env-api" || np.Namespace != tc.ns {
 				t.Errorf("policy %s %s/%s, want networking.k8s.io/v1 %s/ate-env-api", np.APIVersion, np.Namespace, np.Name, tc.ns)
 			}
-			if !reflect.DeepEqual(np.Spec.PodSelector, metav1.LabelSelector{MatchLabels: map[string]string{"app": "ate-env-api"}}) {
-				t.Errorf("podSelector = %+v, want app=ate-env-api", np.Spec.PodSelector)
+			if want := (metav1.LabelSelector{MatchLabels: dep.Spec.Template.Labels}); len(dep.Spec.Template.Labels) == 0 || !reflect.DeepEqual(np.Spec.PodSelector, want) {
+				t.Errorf("podSelector = %+v, want Deployment pod labels %+v", np.Spec.PodSelector, want)
 			}
 			if want := []networkingv1.PolicyType{"Ingress", "Egress"}; !slices.Equal(np.Spec.PolicyTypes, want) {
 				t.Errorf("policyTypes = %v, want %v", np.Spec.PolicyTypes, want)
@@ -2735,7 +2743,7 @@ func TestMH10NetworkPolicyKubeAPI(t *testing.T) {
 	checkManifestFails(t, []string{"--network-policy", "--environment-metadata"}, "--network-policy-kube-api")
 	for _, v := range []string{
 		"10.0.0.2", "10.0.0.2:", ":443", "10.0.0.2:0", "10.0.0.2:65536", "10.0.0.2:-1", "10.0.0.2:+443", "10.0.0.2:https",
-		"kubernetes.default:443", "[::ffff:10.0.0.2]:443", "10.0.0.1/28:443", "10.0.0.0/33:443", "fd00::1:443", "[fe80::1%eth0]:443", "",
+		"kubernetes.default:443", "[::ffff:10.0.0.2]:443", "[::ffff:10.0.0.0/120]:443", "10.0.0.1/28:443", "10.0.0.0/33:443", "fd00::1:443", "[fe80::1%eth0]:443", "",
 	} {
 		checkManifestFails(t, []string{"--network-policy", "--environment-metadata", "--network-policy-kube-api=" + v}, "--network-policy-kube-api")
 	}
@@ -2760,9 +2768,10 @@ func TestMH11NetworkPolicyOTLP(t *testing.T) {
 			t.Errorf("%s: egress = %+v, want %+v", endpoint, np.Spec.Egress, want)
 		}
 	}
-	for _, endpoint := range []string{"10.0.0.5:4317", "[fd00::1]:4317", "4collector.ns:4317", "http://collector.ns", "collector.ns", "http://collector.ns:", "http://collector.ns:0"} {
+	for _, endpoint := range []string{"10.0.0.5:4317", "[fd00::1]:4317", "4collector.ns:4317", "http://collector.ns", "collector.ns", "http://collector.ns:", "http://collector.ns:0", "unix:/run/otel.sock"} {
 		checkManifestFails(t, []string{"--network-policy", "--enable-tracing", "--otlp-endpoint=" + endpoint}, "--otlp-endpoint")
 	}
+	checkManifestFails(t, []string{"--network-policy", "--enable-tracing", "--otlp-endpoint=unix:///run/otel.sock"}, "--otlp-endpoint", "Unix socket")
 	for name, extra := range map[string][]string{
 		"no --enable-tracing": {"--otlp-endpoint=10.0.0.5:4317"},
 		"no --otlp-endpoint":  {"--enable-tracing"},
