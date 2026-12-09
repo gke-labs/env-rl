@@ -179,7 +179,7 @@ proxy's answer, and `integrations/e2b/README.md` documents which exception that 
 | `connect` (resumes a paused sandbox)                        | `GetEnvironment`, then the health wait, which wakes it                                                                                                 |
 | `get_info`, `is_running`                                    | `GetEnvironment`; envd `/health` only on a running environment                                                                                         |
 | `commands.*`, `pty.*`, `files.*`, `git.*`                   | Inherited: envd through the port proxy                                                                                                                 |
-| `timeout`, `set_timeout`                                    | The environment time to live, on a server with it. No default deadline (D-2 as revised, section 6.1)                                                   |
+| `timeout`, `set_timeout`                                    | The environment time to live, on a server with it, and no default deadline (D-2 as revised, group T). Refused or warned until follow-up 1 lands        |
 | `metadata`, `Sandbox.list`                                  | Refused until environments have labels (the list RPC is [469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e)) |
 | `get_host`, `download_url`, `upload_url`                    | Refused until the class uses the port proxy's hostname form                                                                                            |
 | `allow_internet_access=False`, `network`, `update_network`  | The environment's egress policy, with the shapes Substrate cannot express still refused (section 6.2)                                                  |
@@ -276,16 +276,18 @@ them. Each follow-up has a server part, which any client can use, and a class pa
 
 What each class part does, and what it waits for:
 
-1. **Time to live.** Designed on #75, criteria group T (E2B-51 to E2B-64). On a server with the time
+1. **Time to live.** Designed on #75, criteria group T (E2B-51 to E2B-65). On a server with the time
    to live, `create(timeout=...)` sends it and `set_timeout` moves the deadline. `pause` removes the
-   deadline and then suspends, thus a paused sandbox has none. `connect(timeout=...)` resumes a
-   paused sandbox and then gives it a new deadline, and only extends the deadline of a running one.
-   `connect()` without `timeout` restores the timeout of `create`, at least 300 s, on the object
-   that created the sandbox, and from another process once environments have labels (follow-up 2).
-   Else it extends a deadline to at least 300 s. A sandbox that names no `timeout` has no deadline,
-   where E2B gives 300 s (decision EM-H of environment-metadata.md as revised, criterion `EM-16`).
-   On a server without the time to live, a `timeout` warns as today. `get_info` reports `end_at`
-   from `expire_time` and `started_at` from `create_time`. The server part is merged (#36).
+   deadline and then suspends, thus a sandbox that `pause` suspended has none until a `set_timeout`
+   gives it one. `connect(timeout=...)` resumes a paused sandbox and then gives it a new deadline,
+   and only extends the deadline of a running one. `connect()` without `timeout` on a paused sandbox
+   restores the timeout of `create`, at least 300 s, on the object that created the sandbox, and
+   from another process once environments have labels (follow-up 2). In each other case it extends a
+   deadline to at least 300 s. A sandbox that names no `timeout` has no deadline, where E2B gives
+   300 s (decision EM-H of environment-metadata.md as revised, criterion `EM-16`). On a server
+   without the time to live, a `timeout` warns as today, and `set_timeout` warns too, where it
+   raises today. `get_info` reports `end_at` from `expire_time` and `started_at` from `create_time`.
+   The server part is merged (#36).
 2. **Labels and the list.** `create(metadata=...)` stores the metadata as the labels of the
    environment, `get_info` returns it, and `Sandbox.list` pages over the atespace with E2B's filters
    by metadata and by state. Follow-up 1 maps `started_at` from `Environment.create_time` (E2B-61).
@@ -466,17 +468,17 @@ Manual, because a job cannot do it:
 
 All are closed, by the owner, on 2026-11-13.
 
-| ID  | Decision                                                                                                                                                                                                                           | Status                 |
-| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
-| D-1 | Option A, with public SDK names only and one async core. B later if the JS SDK or the CLI is needed                                                                                                                                | closed                 |
-| D-2 | `timeout`: a `TimeoutNotEnforcedWarning` on each `create` or `connect` call; `set_timeout` refused. Revised on #75: on a server with the time to live, `timeout` and `set_timeout` set it, and a server without it warns (group T) | closed, revised by #75 |
-| D-3 | No envd access token in phase 1                                                                                                                                                                                                    | closed                 |
-| D-4 | Default user: root in `/root`, envd's default                                                                                                                                                                                      | closed                 |
-| D-5 | `pause` is a durable suspend                                                                                                                                                                                                       | closed                 |
-| D-6 | The code interpreter is out of this series; it comes back when a user asks                                                                                                                                                         | closed                 |
-| D-7 | Python floor 3.11 (the SDK's), for this package only                                                                                                                                                                               | closed                 |
-| D-8 | (a) A generic wake hold on the port proxy. (b) No translation of a gone environment in phase 1                                                                                                                                     | closed                 |
-| D-9 | Phase 1 takes images that run as root; no changed envd in the layer                                                                                                                                                                | closed                 |
+| ID  | Decision                                                                                                                                                                                                                                        | Status                 |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- |
+| D-1 | Option A, with public SDK names only and one async core. B later if the JS SDK or the CLI is needed                                                                                                                                             | closed                 |
+| D-2 | `timeout`: a `TimeoutNotEnforcedWarning` on each `create` or `connect` call; `set_timeout` refused. Revised on #75: on a server with the time to live, `timeout` and `set_timeout` set it, and the class warns on a server without it (group T) | closed, revised by #75 |
+| D-3 | No envd access token in phase 1                                                                                                                                                                                                                 | closed                 |
+| D-4 | Default user: root in `/root`, envd's default                                                                                                                                                                                                   | closed                 |
+| D-5 | `pause` is a durable suspend                                                                                                                                                                                                                    | closed                 |
+| D-6 | The code interpreter is out of this series; it comes back when a user asks                                                                                                                                                                      | closed                 |
+| D-7 | Python floor 3.11 (the SDK's), for this package only                                                                                                                                                                                            | closed                 |
+| D-8 | (a) A generic wake hold on the port proxy. (b) No translation of a gone environment in phase 1                                                                                                                                                  | closed                 |
+| D-9 | Phase 1 takes images that run as root; no changed envd in the layer                                                                                                                                                                             | closed                 |
 
 D-6: the code interpreter needs a second layer and more private overrides.
 
