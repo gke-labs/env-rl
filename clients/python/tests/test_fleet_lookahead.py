@@ -25,53 +25,68 @@ from ate_env_rl.backend.base import BackendDriver
 from ate_env_rl.backend.mock import MockBackendDriver
 from ate_env_rl.backend.substrate import SubstrateBackendDriver
 from ate_env_rl.lookahead import LookaheadWarmer, WarmReport
+from ate_env_rl.types import (
+    EgressPolicy,
+    EgressRule,
+    HttpRule,
+    HttpsRule,
+    Ports,
+    _egress_policy_key,
+)
 
 T = "default-template"
 
 
 class _PoolDriver(MockBackendDriver):
-    """Substrate-like pools: warm_pool tops up, a claim takes a replica for good."""
+    """Substrate-like pools: warm_pool tops up, a claim takes a replica for good.
+    Pools are keyed by image and egress policy key, as on Substrate (FL-22)."""
 
     def __init__(self, fail_images: tuple[str, ...] = ()):
         super().__init__()
-        self.pools: dict[tuple[str, str | None], int] = {}
+        self.pools: dict[tuple, int] = {}
         self.fail_images = set(fail_images)
         self.calls: list[tuple[str, str | None, int]] = []
         self._mu = threading.Lock()
 
-    def warm_pool(self, template_id, replicas, wait=True, run_id=None, rootfs_image=None):
+    @staticmethod
+    def _pool(template_id, rootfs_image, egress_policy):
+        return (template_id, rootfs_image, _egress_policy_key(egress_policy))
+
+    def warm_pool(self, template_id, replicas, wait=True, run_id=None, rootfs_image=None,
+                  egress_policy=None):
         if rootfs_image in self.fail_images:
             raise RuntimeError(f"cannot warm {rootfs_image}")
         with self._mu:
-            key = (template_id, rootfs_image)
+            key = self._pool(template_id, rootfs_image, egress_policy)
             self.pools[key] = max(self.pools.get(key, 0), replicas)
             self.calls.append(("warm", rootfs_image, replicas))
 
-    def unwarm_pool(self, template_id, rootfs_image=None):
+    def unwarm_pool(self, template_id, rootfs_image=None, egress_policy=None):
         with self._mu:
-            self.pools.pop((template_id, rootfs_image), None)
+            self.pools.pop(self._pool(template_id, rootfs_image, egress_policy), None)
             self.calls.append(("unwarm", rootfs_image, 0))
 
-    def pool_size(self, template_id, rootfs_image=None):
+    def pool_size(self, template_id, rootfs_image=None, egress_policy=None):
         with self._mu:
-            return self.pools.get((template_id, rootfs_image), 0)
+            return self.pools.get(self._pool(template_id, rootfs_image, egress_policy), 0)
 
-    def resize_pool(self, template_id, replicas, wait=True, rootfs_image=None):
+    def resize_pool(self, template_id, replicas, wait=True, rootfs_image=None, egress_policy=None):
         if rootfs_image in self.fail_images:
             raise RuntimeError(f"cannot warm {rootfs_image}")
         with self._mu:
-            self.pools[(template_id, rootfs_image)] = replicas
+            self.pools[self._pool(template_id, rootfs_image, egress_policy)] = replicas
             self.calls.append(("scale", rootfs_image, replicas))
 
-    def acquire(self, template_id, run_id, timeout_s=180.0, rootfs_image=None):
+    def acquire(self, template_id, run_id, timeout_s=180.0, rootfs_image=None, egress_policy=None):
         with self._mu:
-            key = (template_id, rootfs_image)
+            key = self._pool(template_id, rootfs_image, egress_policy)
             if self.pools.get(key, 0) > 0:
                 self.pools[key] -= 1
-        return super().acquire(template_id, run_id, timeout_s, rootfs_image)
+        return super().acquire(template_id, run_id, timeout_s, rootfs_image,
+                               egress_policy=egress_policy)
 
-    def idle(self, img: str) -> int:
-        return self.pools.get((T, img), 0)
+    def idle(self, img: str, egress_policy: EgressPolicy | None = None) -> int:
+        return self.pools.get(self._pool(T, img, egress_policy), 0)
 
 
 def _setup(cap=8, **kw):
@@ -373,3 +388,66 @@ async def test_async_acquires_are_counted():
     assert warmer.remaining()[0] == {}
     assert driver.idle("a") == 0
 
+
+
+def test_fl33_lookahead_warmer_sizes_one_policy():
+    """FL-33: a warmer with egress_policy=P sizes only P's pools and takes off
+    its demand only the acquires of P's pool; without one it sizes the pools
+    of tasks without a policy."""
+    fleet, driver = _setup()
+    pypi = EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=("pypi.org",))),))
+    same_pypi = EgressPolicy(
+        rules=(EgressRule(https=HttpsRule(hostnames=("pypi.org",), ports=Ports(numbers=(443,)))),)
+    )
+    deny = EgressPolicy()
+    p_warmer = LookaheadWarmer(fleet, egress_policy=pypi)
+    plain = LookaheadWarmer(fleet)
+
+    fleet.acquire(Task(id="early", image="a"))  # before any step: no warmer's claim
+    p_warmer.add(0, {"a": 4})
+    plain.add(0, {"a": 2})
+    assert (driver.idle("a", pypi), driver.idle("a"), driver.idle("a", deny)) == (4, 2, 0)
+
+    # Acquires of other pools are not P's claims.
+    fleet.acquire(Task(id="n0", image="a"))
+    fleet.acquire(Task(id="d0", image="a", egress_policy=deny))
+    for i in range(3):                   # same key as P, spelled with the port default
+        fleet.acquire(Task(id=f"p{i}", image="a", egress_policy=same_pypi))
+    assert driver.idle("a", pypi) == 1 and driver.idle("a") == 1
+
+    p_warmer.add(1, {"a": 1})
+    assert p_warmer.remaining() == {0: {"a": 1}, 1: {"a": 1}}
+    assert driver.idle("a", pypi) == 2
+
+    # Recycled surplus in P's pool is trimmed by reading P's pool.
+    driver.pools[(T, "a", _egress_policy_key(pypi))] += 2
+    p_warmer.add(2, {})
+    assert driver.idle("a", pypi) == 2
+    plain.add(1, {"a": 2})
+    assert plain.remaining() == {0: {"a": 1}, 1: {"a": 2}}
+    assert driver.idle("a") == 3 and driver.idle("a", pypi) == 2
+
+    p_warmer.close()
+    assert driver.idle("a", pypi) == 0 and driver.idle("a") == 3
+
+    two = EgressRule(http=HttpRule(hostnames=("a.org",)), https=HttpsRule(hostnames=("a.org",)))
+    with pytest.raises(ValueError, match="one protocol"):
+        LookaheadWarmer(fleet, egress_policy=EgressPolicy(rules=(two,)))
+    plain.close()
+    assert driver.idle("a") == 0
+
+
+async def test_fl33_async_lookahead_warmer_sizes_one_policy():
+    """FL-33 on an AsyncSandboxFleet: the warmer sizes and counts only P's pool."""
+    driver = _PoolDriver()
+    fleet = AsyncSandboxFleet(FleetConfig(backend="mock"), driver)
+    pypi = EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=("pypi.org",))),))
+    warmer = LookaheadWarmer(fleet, egress_policy=pypi)
+    await warmer.add_async(0, {"a": 3}, wait=True)
+    assert (driver.idle("a", pypi), driver.idle("a")) == (3, 0)
+    await fleet.acquire(Task(id="n0", image="a"))
+    await fleet.acquire(Task(id="p0", image="a", egress_policy=pypi))
+    await warmer.add_async(1, {"a": 1})
+    assert warmer.remaining() == {0: {"a": 2}, 1: {"a": 1}}
+    await warmer.close_async()
+    assert driver.idle("a", pypi) == 0

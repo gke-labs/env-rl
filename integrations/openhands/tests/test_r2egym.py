@@ -26,6 +26,7 @@ from unittest.mock import MagicMock
 
 import ate_env_rl.adapters.r2egym as canonical
 import pytest
+from ate_env_rl import Task
 
 import ate_env_openhands.r2egym as compat
 
@@ -38,7 +39,7 @@ class _ExecResult:
 class _Handle:
     def __init__(self, sandbox_id="sb-1", image="example.com/task@sha256:" + "c" * 64):
         self.sandbox_id = sandbox_id
-        self.task = SimpleNamespace(
+        self.task = Task(
             id="x",
             image=image,
             metadata={"ds": {"instance_id": "x", "docker_image": image, "repo": "django/django"}},

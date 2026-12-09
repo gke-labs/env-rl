@@ -18,6 +18,11 @@ user needs to know across them.
   `--otlp-endpoint` that names no port or that the trace exporter would ignore.
   Off by default, and effective only where the network plugin enforces
   NetworkPolicy (docs/plans/manifest-hardening, MH-6 to MH-12, MH-15).
+- Python fleet: `LookaheadWarmer(fleet, egress_policy=P)` sizes only the
+  image pools of `P` and counts only the acquires of those pools. Without
+  `egress_policy` it sizes the pools of tasks without a policy, as before. A
+  trainer with several policies runs one warmer per policy
+  (docs/plans/fleet-sdk/egress-policy.md, FL-33).
 - `ate-env manifest --default-egress-policy-file` deploys `ate-env-api` with
   a default egress policy. It reads a local file, checks it as `ate-env-api`
   does at start, and renders it into a ConfigMap that the Deployment mounts
@@ -272,6 +277,14 @@ user needs to know across them.
   `podcert` or `secret`, and `--insecure-no-auth` also passes
   `-insecure-no-auth`. Both silence the start warnings. An `ate-env-api` image
   older than this release exits at start on the unknown flag (CA-16).
+- R2E-Gym adapter (breaking for grades that need the network):
+  `fresh_eval_env` acquires the grading environment with a deny-all egress
+  policy, `EgressPolicy()`, whatever the task's policy. It takes an
+  `egress_policy` keyword: `egress_policy=P` grades with `P`, and
+  `egress_policy=None` acquires the task as it is, as before. The grading
+  environment comes from the image's deny-all pool, which a trainer warms
+  with `fleet.warm_image(image, egress_policy=EgressPolicy())`
+  (docs/plans/fleet-sdk/egress-policy.md, FL-32).
 - `ate-env manifest` and `ate-env manifest reporter` (breaking for images
   that run as root): the `ate-env-api` and `ate-env-reporter` pods run with
   `runAsNonRoot`, the `RuntimeDefault` seccomp profile, a read-only root

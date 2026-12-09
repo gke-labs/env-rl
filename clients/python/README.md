@@ -950,6 +950,11 @@ idle paused actors only), reads them with `fleet.pool_size(img)` (None when the
 driver cannot tell) to trim recycled surplus, and counts claims with
 `fleet.acquired_count(img)`.
 
+`LookaheadWarmer(fleet, egress_policy=P)` sizes only the pools of `P` and
+counts only the acquires of `P`'s pools. Without `egress_policy` it sizes the
+pools of tasks without a policy. A trainer with several policies runs one
+warmer per policy.
+
 ### RL rollouts and benchmark adapters
 
 [USER_GUIDE.md](USER_GUIDE.md) covers what is specific to RL: overlapping

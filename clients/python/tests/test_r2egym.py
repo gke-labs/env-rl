@@ -18,6 +18,7 @@ handle. R2E-Gym itself is not on PyPI, so nothing here imports it."""
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import os
 import subprocess
@@ -32,7 +33,8 @@ import pytest
 
 import ate_env_rl.adapters
 import ate_env_rl.adapters.r2egym as adapter
-from ate_env_rl import CommandExecutionError, CommandTimeoutError
+from ate_env_rl import CommandExecutionError, CommandTimeoutError, Task
+from ate_env_rl.types import EgressPolicy, EgressRule, HttpsRule
 
 
 class _ExecResult:
@@ -48,7 +50,7 @@ class _Handle:
         if with_ds:
             meta["ds"] = {"instance_id": "x", "docker_image": image, "repo": "django/django"}
         self.sandbox_id = sandbox_id
-        self.task = SimpleNamespace(id="x", image=image, metadata=meta)
+        self.task = Task(id="x", image=image, metadata=meta)
         self.execs: list[tuple[str, str, float | None]] = []
         self.envs: list[dict | None] = []
         self.phases: list[str | None] = []
@@ -428,9 +430,45 @@ def test_fresh_eval_env_acquires_a_second_environment_and_releases_it(fake_r2egy
     fleet = SimpleNamespace(acquire=MagicMock(return_value=second), release=MagicMock())
     with adapter.fresh_eval_env(fleet, first) as (eval_handle, env):
         assert eval_handle is second and env.runtime.container_name == "sb-eval"
-        fleet.acquire.assert_called_once_with(first.task)
+        fleet.acquire.assert_called_once()
         fleet.release.assert_not_called()
     fleet.release.assert_called_once_with(second)
+
+
+_PYPI = EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=("pypi.org",))),))
+
+
+@pytest.mark.parametrize("task_policy", [None, _PYPI])
+def test_fl32_fresh_eval_env_defaults_to_deny_all(fake_r2egym, task_policy):
+    """FL-32: without egress_policy the grading environment is deny-all,
+    whatever the task's policy."""
+    first = _Handle()
+    first.task = dataclasses.replace(first.task, egress_policy=task_policy)
+    fleet = SimpleNamespace(acquire=MagicMock(return_value=_Handle(sandbox_id="sb-eval")),
+                            release=MagicMock())
+    with adapter.fresh_eval_env(fleet, first):
+        pass
+    (task,), _ = fleet.acquire.call_args
+    assert task == dataclasses.replace(first.task, egress_policy=EgressPolicy())
+    assert first.task.egress_policy == task_policy
+
+
+def test_fl32_fresh_eval_env_takes_a_policy(fake_r2egym):
+    """FL-32: egress_policy=P acquires with P, and egress_policy=None acquires
+    the task as it is."""
+    first = _Handle()
+    first.task = dataclasses.replace(first.task, egress_policy=_PYPI)
+    fleet = SimpleNamespace(acquire=MagicMock(return_value=_Handle(sandbox_id="sb-eval")),
+                            release=MagicMock())
+    other = EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=("example.com",))),))
+    with adapter.fresh_eval_env(fleet, first, egress_policy=other):
+        pass
+    assert fleet.acquire.call_args.args[0] == dataclasses.replace(first.task, egress_policy=other)
+    fleet.acquire.reset_mock()
+    with adapter.fresh_eval_env(fleet, first, egress_policy=None):
+        pass
+    fleet.acquire.assert_called_once_with(first.task)
+    assert fleet.acquire.call_args.args[0] is first.task
 
 
 def test_classes_are_built_once_under_concurrency(fake_r2egym):

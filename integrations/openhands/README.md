@@ -554,7 +554,10 @@ changes to this package. They do not test those changes.
 - The examples have their own limits (model calls from inside the environment, the model key, the
   tool runner): see [`examples/openhands`](../../examples/openhands/README.md#limits).
 - `fresh_eval_env` costs one more acquire per graded episode: a Substrate actor has one container,
-  so the clean grading container of the MLPerf setup is a second environment from the warm pool.
+  so the clean grading container of the MLPerf setup is a second environment. It has no network:
+  it comes from the image's deny-all pool (`fleet.warm_image(image, egress_policy=EgressPolicy())`
+  warms it). A grade that needs a host passes `egress_policy=P`, and `egress_policy=None` acquires
+  the task as it is.
 - The repository's tests run the R2E-Gym adapter against a stand-in for R2E-Gym (it is not on
   PyPI). Live episodes on a cluster passed on 2026-10-27 with instances that grade offline
   (`django__django-11099`, `sympy__sympy-20590`: reward 1.0 for the gold patch, 0.0 for the empty
