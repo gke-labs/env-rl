@@ -41,9 +41,10 @@ or by a cold create, is then neither warmed for again nor kept for by a
 finished step; and finishing a step drops only what its rollouts did not
 acquire, never the replicas of steps that are still live.
 
-A warmer sizes the pools of one egress policy (``egress_policy``; None: the
-pools of tasks without a policy) and counts only the acquires of those pools.
-A trainer with several policies runs at most one warmer for each policy key (FL-33).
+A warmer sizes the pools of one egress policy (``egress_policy``; ``None`` uses
+``FleetConfig.egress_policy`` when the fleet has one, or the pools of tasks
+without a policy otherwise) and counts only the acquires of those pools. A
+trainer with several policies runs at most one warmer for each policy key (FL-33).
 """
 
 from __future__ import annotations
@@ -93,8 +94,9 @@ class LookaheadWarmer:
         fail_fast: raise the first warm error after a call instead of only
             reporting it in ``WarmReport.errors``.
         egress_policy: the policy whose pools the warmer sizes and whose
-            acquires it counts; None: the pools of tasks without a policy
-            (FL-33).
+            acquires it counts; None sizes and counts the pools of
+            ``FleetConfig.egress_policy`` when the fleet has one, or of tasks
+            without a policy otherwise (FL-33).
 
     Calls are serialized; ``add_async`` / ``finish_async`` / ``close_async``
     run them off the event loop.

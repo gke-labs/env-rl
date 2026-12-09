@@ -558,9 +558,12 @@ changes to this package. They do not test those changes.
   it comes from the image's deny-all pool when warm and cold-creates when that pool is empty
   (`fleet.warm_image(image, egress_policy=EgressPolicy())` warms it, or a trainer using
   `LookaheadWarmer` runs a second `LookaheadWarmer(fleet, egress_policy=EgressPolicy())` without
-  the grades in the first warmer's demand). The default grade needs an `ate-env-api` listing the
-  feature `egress_policy` and a custom driver accepting the `egress_policy` keyword. A grade that
-  needs a host passes `egress_policy=P`, and `egress_policy=None` acquires the task as it is.
+  the grades in the first warmer's demand). When `FleetConfig.egress_policy` is `EgressPolicy()`
+  (deny-all), `LookaheadWarmer(fleet)` and `LookaheadWarmer(fleet, egress_policy=EgressPolicy())`
+  share one pool key, so such a fleet uses a single warmer whose demand includes grades. The
+  default grade needs an `ate-env-api` listing the feature `egress_policy` and a custom driver
+  accepting the `egress_policy` keyword. A grade that needs a host passes `egress_policy=P`, and
+  `egress_policy=None` acquires the task as it is.
 - The repository's tests run the R2E-Gym adapter against a stand-in for R2E-Gym (it is not on
   PyPI). Live episodes on a cluster passed on 2026-10-27 with instances that grade offline
   (`django__django-11099`, `sympy__sympy-20590`: reward 1.0 for the gold patch, 0.0 for the empty

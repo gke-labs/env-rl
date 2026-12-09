@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 
 import pytest
 
 from ate_env_rl import FleetConfig, SandboxFleet, Task
+from ate_env_rl.adapters import r2egym as r2egym_adapter
 from ate_env_rl.async_fleet import AsyncSandboxFleet
 from ate_env_rl.backend.base import BackendDriver
 from ate_env_rl.backend.mock import MockBackendDriver
@@ -455,3 +457,71 @@ async def test_fl33_async_lookahead_warmer_sizes_one_policy():
     assert warmer.remaining() == {0: {"a": 2}, 1: {"a": 1}}
     await warmer.close_async()
     assert driver.idle("a", pypi) == 0
+
+
+def test_fl33_lookahead_warmer_follows_fleet_default(monkeypatch):
+    """FL-33 + FL-31: LookaheadWarmer(fleet) sizes and counts FleetConfig.egress_policy
+    when set, leaving the None key empty; with a deny-all default, one warmer covers
+    both rollouts and fresh_eval_env grades."""
+    pypi = EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=("pypi.org",))),))
+    same_pypi = EgressPolicy(
+        rules=(EgressRule(https=HttpsRule(hostnames=("pypi.org",), ports=Ports(numbers=(443,)))),)
+    )
+    deny = EgressPolicy()
+
+    driver = _PoolDriver()
+    fleet = SandboxFleet(FleetConfig(backend="mock", egress_policy=pypi), driver=driver)
+    warmer = LookaheadWarmer(fleet)
+
+    # Acquires before the first step seed the baseline of P's pool.
+    fleet.acquire(Task(id="early", image="a"))
+    warmer.add(0, {"a": 3})
+    assert (driver.idle("a", pypi), driver.idle("a")) == (3, 0)
+
+    # Acquires of another policy do not claim from P's pool or count against the warmer.
+    fleet.acquire(Task(id="d0", image="a", egress_policy=deny))
+    assert driver.idle("a", pypi) == 3
+
+    # Tasks without a policy and tasks with P (port default explicit) share P's pool.
+    fleet.acquire(Task(id="t0", image="a"))
+    fleet.acquire(Task(id="t1", image="a", egress_policy=same_pypi))
+    assert (driver.idle("a", pypi), driver.idle("a")) == (1, 0)
+
+    warmer.add(1, {"a": 1})
+    assert warmer.remaining() == {0: {"a": 1}, 1: {"a": 1}}
+    assert (driver.idle("a", pypi), driver.idle("a")) == (2, 0)
+
+    # Recycled surplus in P's pool is trimmed by reading P's pool.
+    driver.pools[(T, "a", _egress_policy_key(pypi))] += 2
+    warmer.add(2, {})
+    assert (driver.idle("a", pypi), driver.idle("a")) == (2, 0)
+
+    warmer.close()
+    assert (driver.idle("a", pypi), driver.idle("a")) == (0, 0)
+
+    # Deny-all fleet default: LookaheadWarmer(fleet) and fresh_eval_env share one pool.
+    deny_driver = _PoolDriver()
+    deny_fleet = SandboxFleet(FleetConfig(backend="mock", egress_policy=deny), driver=deny_driver)
+    single_warmer = LookaheadWarmer(deny_fleet)
+    single_warmer.add(0, {"a": 2})  # 1 rollout + 1 grade
+    assert (deny_driver.idle("a", deny), deny_driver.idle("a")) == (2, 0)
+    assert deny_fleet.pool_size("a") == 2
+    assert deny_fleet.pool_size("a", egress_policy=deny) == 2
+
+    rollout = deny_fleet.acquire(Task(id="r0", image="a", metadata={"ds": {"instance_id": "i"}}))
+    assert deny_driver.idle("a", deny) == 1
+
+    monkeypatch.setattr(r2egym_adapter, "_build_classes", lambda: (None, None))
+    monkeypatch.setattr(
+        r2egym_adapter, "make_fleet_repo_env", lambda _h, **_kw: SimpleNamespace(close=lambda: None)
+    )
+    with r2egym_adapter.fresh_eval_env(deny_fleet, rollout) as (eval_handle, _env):
+        assert eval_handle.task.egress_policy == deny
+        assert deny_driver.idle("a", deny) == 0
+    deny_fleet.release(rollout)
+
+    single_warmer.add(1, {"b": 1})
+    assert single_warmer.remaining() == {0: {}, 1: {"b": 1}}
+    assert (deny_driver.idle("a", deny), deny_driver.idle("b", deny)) == (0, 1)
+    single_warmer.close()
+    assert (deny_driver.idle("a", deny), deny_driver.idle("b", deny)) == (0, 0)

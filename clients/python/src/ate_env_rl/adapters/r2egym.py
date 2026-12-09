@@ -417,11 +417,15 @@ def fresh_eval_env(
     ``fleet.warm_image(image, egress_policy=EgressPolicy())``, or, when using
     ``LookaheadWarmer``, runs a second
     ``LookaheadWarmer(fleet, egress_policy=EgressPolicy())`` and keeps the
-    grades out of the first warmer's demand. With a policy, ``handle.task``
-    must be a ``Task`` (a dataclass), as on a ``SandboxHandle``; the
-    ``ate-env-api`` server must list the feature ``egress_policy``; and a
-    custom ``BackendDriver`` must accept the ``egress_policy`` keyword in
-    ``acquire``. ``egress_policy=None`` acquires ``handle.task`` as it is.
+    grades out of the first warmer's demand. When ``FleetConfig.egress_policy``
+    is ``EgressPolicy()`` (deny-all), ``LookaheadWarmer(fleet)`` and
+    ``LookaheadWarmer(fleet, egress_policy=EgressPolicy())`` share one pool
+    key, so such a fleet uses a single warmer whose demand includes grades.
+    With a policy, ``handle.task`` must be a ``Task`` (a dataclass), as on a
+    ``SandboxHandle``; the ``ate-env-api`` server must list the feature
+    ``egress_policy``; and a custom ``BackendDriver`` must accept the
+    ``egress_policy`` keyword in ``acquire``. ``egress_policy=None`` acquires
+    ``handle.task`` as it is.
 
     ``fleet`` must be a ``SandboxFleet``: an ``AsyncSandboxFleet`` raises
     ``TypeError``. R2E-Gym and ``handle.task.metadata["ds"]`` are checked
