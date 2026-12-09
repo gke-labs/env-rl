@@ -21,7 +21,15 @@ from collections.abc import Mapping
 from dataclasses import MISSING, asdict, dataclass, field, fields
 from typing import Any, Literal
 
-from .types import EgressPolicy, _egress_policy_key
+from google.protobuf import json_format
+
+from ._gen.ateenv.v1alpha import env_pb2
+from .types import (
+    EgressPolicy,
+    _egress_policy_from_pb,
+    _egress_policy_key,
+    _egress_policy_to_pb,
+)
 
 BackendType = Literal["substrate", "mock"]
 StrategyType = Literal["none", "naive", "sliding", "pipelined"]
@@ -304,7 +312,10 @@ class FleetConfig:
     # server's default policy, and a task's own policy overrides it. None
     # sends no policy. Stored in its canonical form (the pool key: default
     # ports filled in, rules, hostnames and ports sorted), so a later change
-    # to a list of the caller's object does not reach the fleet.
+    # to a list of the caller's object does not reach the fleet. A dict is
+    # read as the protobuf JSON of an EgressPolicy (the format of
+    # ate-env-api's --default-egress-policy-file), and to_dict() writes it
+    # back in that format.
     egress_policy: EgressPolicy | None = None
 
     # Timeouts & Breakers
@@ -417,8 +428,16 @@ class FleetConfig:
                 f"Invalid run_id {self.run_id!r}: reserved for the Substrate backend's warm-pool actors"
             )
 
+        if isinstance(self.egress_policy, Mapping):
+            try:
+                pb = json_format.ParseDict(self.egress_policy, env_pb2.EgressPolicy())
+            except json_format.ParseError as e:
+                raise ValidationError(f"Invalid egress_policy: {e}") from e
+            object.__setattr__(self, "egress_policy", _egress_policy_from_pb(pb))
         if self.egress_policy is not None and not isinstance(self.egress_policy, EgressPolicy):
-            raise ValidationError(f"egress_policy must be an EgressPolicy, got {self.egress_policy!r}")
+            raise ValidationError(
+                f"egress_policy must be an EgressPolicy or its protobuf JSON, got {self.egress_policy!r}"
+            )
         try:
             object.__setattr__(self, "egress_policy", _egress_policy_key(self.egress_policy))
         except ValueError as e:
@@ -448,13 +467,17 @@ class FleetConfig:
         """Serialize configuration to dict, keeping auth_token as SecretStr for safe round-tripping.
 
         Nested configs (``tracing``, ``observability``) become plain dicts,
-        which from_dict accepts.
+        and ``egress_policy`` its protobuf JSON, which from_dict accepts.
         """
         res: dict[str, Any] = {}
         for f in fields(self):
             val = getattr(self, f.name)
             if isinstance(val, (TracerConfig, ObservabilityConfig)):
                 val = asdict(val)
+            elif isinstance(val, EgressPolicy):
+                val = json_format.MessageToDict(
+                    _egress_policy_to_pb(val), preserving_proto_field_name=True
+                )
             elif isinstance(val, (dict, list)):
                 # A copy, so the caller cannot reach into a frozen config.
                 val = copy.deepcopy(val)

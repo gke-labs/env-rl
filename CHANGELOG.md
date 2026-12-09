@@ -66,8 +66,11 @@ user needs to know across them.
   recycles to its pools, `plan()` and the strategies count it there, and the
   pool calls without `egress_policy=` act on those pools. It overrides the
   server's default policy, and a task's own policy overrides it. The config
-  keeps the policy's canonical form and refuses a value that is not an
-  `EgressPolicy` or a rule with two protocols with `ValidationError`. Unset,
+  keeps the policy's canonical form. It also takes a dict in the protobuf
+  JSON of an `EgressPolicy` (the format of `--default-egress-policy-file`),
+  and `to_dict()` writes the policy in that format, so the config round-trips
+  through JSON. Any other value, or a rule with two protocols, raises
+  `ValidationError`. Unset,
   nothing changes (docs/plans/fleet-sdk/egress-policy.md, FL-27, FL-31,
   FL-35).
 - Python fleet: warm pools per egress policy. The Substrate driver keys its

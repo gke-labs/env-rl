@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from datetime import timedelta
 
@@ -1063,10 +1064,38 @@ def test_fl31_fleet_config_checks_the_policy():
     assert cfg.egress_policy == PYPI_STORED
     assert FleetConfig.from_dict(cfg.to_dict()).egress_policy == PYPI_STORED
     with pytest.raises(ValidationError, match="egress_policy"):
-        FleetConfig(egress_policy={"rules": []})
+        FleetConfig(egress_policy=["pypi.org"])
+    with pytest.raises(ValidationError, match="egress_policy"):
+        FleetConfig(egress_policy={"rules": [{"https": {"hosts": ["pypi.org"]}}]})
     two = EgressRule(http=HttpRule(hostnames=("a.example",)), https=HttpsRule(hostnames=("a.example",)))
     with pytest.raises(ValidationError, match="egress_policy"):
         FleetConfig(egress_policy=EgressPolicy(rules=(two,)))
+
+
+def test_fl31_fleet_config_policy_round_trips_through_json():
+    # FL-31: to_dict() writes the policy as the protobuf JSON of an
+    # EgressPolicy (the format of --default-egress-policy-file), and a dict
+    # in that format, camelCase names included, reads back to the policy. A
+    # deny-all policy stays apart from no policy.
+    both = EgressPolicy(rules=(
+        _http("github.com"),
+        EgressRule(tls_passthrough=TlsPassthroughRule(hostnames=("*.example.com",),
+                                                      ports=Ports(numbers=(8443,)))),
+    ))
+    cfg = FleetConfig(egress_policy=both)
+    data = json.loads(json.dumps(cfg.to_dict()))
+    assert data["egress_policy"] == {"rules": [
+        {"http": {"hostnames": ["github.com"], "ports": {"numbers": [80]}}},
+        {"tls_passthrough": {"hostnames": ["*.example.com"], "ports": {"numbers": [8443]}}},
+    ]}
+    assert FleetConfig.from_dict(data) == cfg
+    camel = {"rules": [{"tlsPassthrough": {"hostnames": ["*.example.com"], "ports": {"numbers": [8443]}}},
+                       {"http": {"hostnames": ["github.com"]}}]}
+    assert FleetConfig(egress_policy=camel) == cfg
+    deny = FleetConfig(egress_policy=EgressPolicy())
+    assert deny.to_dict()["egress_policy"] == {}
+    assert FleetConfig.from_dict(deny.to_dict()).egress_policy == EgressPolicy()
+    assert FleetConfig().to_dict()["egress_policy"] is None
 
 
 async def test_fl31_task_policy_overrides_fleet_default(fake_stack):

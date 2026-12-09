@@ -262,7 +262,10 @@ pool calls above without `egress_policy=` act on the pools of `P`. A task's own
 policy, `EgressPolicy()` included, overrides `P`, and `P` overrides the
 server's default policy. With `P` set, a task cannot ask for the server's
 default. The config keeps the canonical form of `P` (the default ports filled
-in, and rules, hostnames and ports sorted).
+in, and rules, hostnames and ports sorted). `P` can also be a dict in the
+protobuf JSON of an `EgressPolicy`, the format of `ate-env-api
+--default-egress-policy-file`, and `FleetConfig.to_dict()` writes it in that
+format, so a config loaded from JSON or YAML can set it.
 
 `set_egress_policy` returns an `EgressPolicyUpdate` with the stored `policy`. It
 returns once the server stored the policy, and a running environment applies it
