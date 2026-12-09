@@ -2,9 +2,10 @@
 
 Status: proposal, 2026-12-01, checked against `main` at `e69bcfc8`. The criteria are rows FL-20 to
 FL-35 of [acceptance-criteria.md](./acceptance-criteria.md). FL-20 and FL-21 are met by #111, FL-30
-by #110, and FL-22 to FL-29 and FL-34 by #133 (FL-27 and FL-35 partial until FL-31). The others are
-open. Issues: #44, #48. It builds on the [per-environment egress plan](../egress-policy/README.md)
-(`EG-1` to `EG-16`, met) and leaves the server-wide default to the default policy plan of #49.
+by #110, FL-22 to FL-29 and FL-34 by #133, and FL-31 by #153, which completes FL-27 and FL-35. The
+others are open. Issues: #44, #48. It builds on the
+[per-environment egress plan](../egress-policy/README.md) (`EG-1` to `EG-16`, met) and leaves the
+server-wide default to the default policy plan of #49.
 
 ## 1. Goal
 
