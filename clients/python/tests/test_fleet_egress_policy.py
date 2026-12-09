@@ -1012,6 +1012,36 @@ async def test_fl31_fleet_default_applies_to_tasks_without_policy(fake_stack):
     await asyncio.to_thread(_run)
 
 
+def test_fl31_explicit_none_is_the_fleet_default():
+    # FL-31: an explicit egress_policy=None (as LookaheadWarmer passes) is the
+    # fleet's policy on set_pool_replicas, unwarm_image, pool_size and
+    # acquired_count, and an acquire of a task without a policy counts there.
+    seen = []
+
+    class Recording(MockBackendDriver):
+        def resize_pool(self, template_id, replicas, wait=True, rootfs_image=None, **kw):
+            seen.append(("resize", _egress_policy_key(kw.get("egress_policy"))))
+            return super().resize_pool(template_id, replicas, wait=wait, rootfs_image=rootfs_image,
+                                       **kw)
+
+        def unwarm_pool(self, template_id, rootfs_image=None, **kw):
+            seen.append(("unwarm", _egress_policy_key(kw.get("egress_policy"))))
+            return super().unwarm_pool(template_id, rootfs_image=rootfs_image, **kw)
+
+        def pool_size(self, template_id, rootfs_image=None, **kw):
+            seen.append(("size", _egress_policy_key(kw.get("egress_policy"))))
+            return super().pool_size(template_id, rootfs_image=rootfs_image, **kw)
+
+    fleet = SandboxFleet(FleetConfig(backend="mock", egress_policy=PYPI), driver=Recording())
+    fleet.release(fleet.acquire(Task(id="t", image="img")))
+    fleet.set_pool_replicas("img", 2, egress_policy=None)
+    fleet.pool_size("img", egress_policy=None)
+    fleet.unwarm_image("img", egress_policy=None)
+    assert seen == [("resize", PYPI_STORED), ("size", PYPI_STORED), ("unwarm", PYPI_STORED)]
+    assert fleet.acquired_count("img", egress_policy=None) == 1
+    assert fleet.acquired_count("img", egress_policy=PYPI) == 1
+
+
 def test_fl31_plan_and_windows_use_the_fleet_default(monkeypatch):
     # FL-31: plan() counts a task without a policy in the pool of the fleet's
     # policy, with the tasks whose own policy equals it, and for_image
