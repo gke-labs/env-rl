@@ -471,6 +471,21 @@ async def test_fl35_async_fleet_default(fake_stack):
         assert fleet.pool_size(POL_IMG, egress_policy=PYPI) == 3
         await fleet.warm_images([POL_IMG2], replicas=1)
         assert fleet.pool_size(POL_IMG2, egress_policy=PYPI) == 1
+        gh = await fleet.acquire(Task(id="g-over", image=POL_IMG2, egress_policy=GITHUB))
+        assert gh.claim_source == "cold_create"
+        assert fakes.environments.last_create_request.egress_policy == _egress_policy_to_pb(GITHUB)
+        deny = await fleet.acquire(
+            Task(id="d-over", image=POL_IMG2, egress_policy=EgressPolicy())
+        )
+        assert deny.claim_source == "cold_create"
+        req = fakes.environments.last_create_request
+        assert req.HasField("egress_policy") and len(req.egress_policy.rules) == 0
+        assert fleet.pool_size(POL_IMG2, egress_policy=PYPI) == 1
+        assert fleet.acquired_count(POL_IMG2) == 0
+        assert fleet.acquired_count(POL_IMG2, egress_policy=GITHUB) == 1
+        assert fleet.acquired_count(POL_IMG2, egress_policy=EgressPolicy()) == 1
+        await fleet.release(gh)
+        await fleet.release(deny)
         await fleet.unwarm_image(POL_IMG)
         assert fleet.pool_size(POL_IMG) == 0
         assert fleet.pool_size(POL_IMG, egress_policy=GITHUB) == 1

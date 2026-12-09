@@ -265,7 +265,8 @@ default. The config keeps the canonical form of `P` (the default ports filled
 in, and rules, hostnames and ports sorted). `P` can also be a dict in the
 protobuf JSON of an `EgressPolicy`, the format of `ate-env-api
 --default-egress-policy-file`, and `FleetConfig.to_dict()` writes it in that
-format, so a config loaded from JSON or YAML can set it.
+format, so a config loaded from JSON or YAML can set it. An empty dict
+(`egress_policy={}`) is deny-all, and `None` is no policy.
 
 `set_egress_policy` returns an `EgressPolicyUpdate` with the stored `policy`. It
 returns once the server stored the policy, and a running environment applies it

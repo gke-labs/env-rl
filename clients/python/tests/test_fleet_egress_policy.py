@@ -1097,6 +1097,10 @@ def test_fl31_fleet_config_checks_the_policy():
         FleetConfig(egress_policy=["pypi.org"])
     with pytest.raises(ValidationError, match="egress_policy"):
         FleetConfig(egress_policy={"rules": [{"https": {"hosts": ["pypi.org"]}}]})
+    with pytest.raises(ValidationError, match="egress_policy"):
+        FleetConfig(egress_policy=EgressPolicy(rules=["x"]))
+    with pytest.raises(ValidationError, match="egress_policy"):
+        FleetConfig(egress_policy=EgressPolicy(rules=None))
     two = EgressRule(http=HttpRule(hostnames=("a.example",)), https=HttpsRule(hostnames=("a.example",)))
     with pytest.raises(ValidationError, match="egress_policy"):
         FleetConfig(egress_policy=EgressPolicy(rules=(two,)))

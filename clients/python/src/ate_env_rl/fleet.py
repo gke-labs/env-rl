@@ -652,9 +652,9 @@ class SandboxFleet:
         Each image's pool of ``egress_policy`` is warmed, and each create
         sends that policy (FL-22, FL-25). None warms the pools of
         ``FleetConfig.egress_policy``, or of tasks without a policy when the
-        fleet has none (FL-31). Without ``replicas``, each pool gets its share of
-        ``max_concurrent`` among the pools of ``images`` for that policy
-        (``warm_per_task``: one replica per task), capped by
+        fleet has none (FL-31). Without ``replicas``, each pool gets its
+        share of ``max_concurrent`` among the pools of ``images`` for that
+        policy (``warm_per_task``: one replica per task), capped by
         ``max_warmpool_replicas``. Up to ``warm_parallelism`` images warm at
         once; the first error is raised after every image was tried.
         ``wait=False`` backgrounds only each actor's ``suspend()`` on the

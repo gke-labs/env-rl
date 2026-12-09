@@ -641,9 +641,9 @@ def _task_pools(
 
     ``default`` is the key of a task without its own policy: the fleet's
     ``FleetConfig.egress_policy``, which the config keeps in canonical form
-    (FL-31). The key of each policy object is built
-    once per call: tasks that share one object (the usual shape of a trainer
-    with one policy) cost one key.
+    (FL-31). The key of each policy object is built once per call: tasks that
+    share one object (the usual shape of a trainer with one policy) cost one
+    key.
     """
     keys: dict[int, EgressPolicy | None] = {}
     out = []
@@ -780,9 +780,9 @@ class Task:
             ``CreateEnvironment``'s ``egress_policy`` (FL-20). None sends
             ``FleetConfig.egress_policy`` when the fleet sets one (FL-31),
             else no policy: the server applies its default, or Substrate
-            denies all egress. The task claims warm sandboxes only from the pool of its
-            policy's key, and a recycle returns its sandbox to that pool
-            (FL-23, FL-27).
+            denies all egress. The task claims warm sandboxes only from the
+            pool of its policy's key, and a recycle returns its sandbox to
+            that pool (FL-23, FL-27).
     """
     id: str
     image: str

@@ -440,7 +440,7 @@ class FleetConfig:
             )
         try:
             object.__setattr__(self, "egress_policy", _egress_policy_key(self.egress_policy))
-        except ValueError as e:
+        except (ValueError, TypeError, AttributeError) as e:
             raise ValidationError(f"Invalid egress_policy: {e}") from e
 
         if self.acquire_timeout_s <= 0:
