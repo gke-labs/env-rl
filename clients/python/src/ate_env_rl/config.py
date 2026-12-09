@@ -21,6 +21,8 @@ from collections.abc import Mapping
 from dataclasses import MISSING, asdict, dataclass, field, fields
 from typing import Any, Literal
 
+from .types import EgressPolicy, _egress_policy_key
+
 BackendType = Literal["substrate", "mock"]
 StrategyType = Literal["none", "naive", "sliding", "pipelined"]
 
@@ -296,6 +298,15 @@ class FleetConfig:
     # teardown still reaps only the environments this process created.
     run_id: str | None = None
 
+    # The egress policy of every task without its own Task.egress_policy
+    # (FL-31). The fleet sends it on each create of such a task, and warm
+    # calls without egress_policy fill and drain its pools. It overrides the
+    # server's default policy, and a task's own policy overrides it. None
+    # sends no policy. Stored in its canonical form (the pool key: default
+    # ports filled in, rules, hostnames and ports sorted), so a later change
+    # to a list of the caller's object does not reach the fleet.
+    egress_policy: EgressPolicy | None = None
+
     # Timeouts & Breakers
     acquire_timeout_s: float = 180.0
     ready_timeout_s: float = 180.0
@@ -405,6 +416,13 @@ class FleetConfig:
             raise ValidationError(
                 f"Invalid run_id {self.run_id!r}: reserved for the Substrate backend's warm-pool actors"
             )
+
+        if self.egress_policy is not None and not isinstance(self.egress_policy, EgressPolicy):
+            raise ValidationError(f"egress_policy must be an EgressPolicy, got {self.egress_policy!r}")
+        try:
+            object.__setattr__(self, "egress_policy", _egress_policy_key(self.egress_policy))
+        except ValueError as e:
+            raise ValidationError(f"Invalid egress_policy: {e}") from e
 
         if self.acquire_timeout_s <= 0:
             raise ValidationError(f"acquire_timeout_s must be > 0, got {self.acquire_timeout_s}")

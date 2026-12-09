@@ -201,13 +201,15 @@ def _egress_kwargs(policy: EgressPolicy | None) -> dict[str, Any]:
 
 
 def _tally_pools(
-    tasks: Sequence[Task], tally: dict[_Pool, int], policies: dict[_Pool, EgressPolicy | None]
+    tasks: Sequence[Task], tally: dict[_Pool, int], policies: dict[_Pool, EgressPolicy | None],
+    default: EgressPolicy | None,
 ) -> None:
-    """Add each task to the count of its pool (image, policy key), and set a
-    new pool's policy to the policy of its first task."""
-    for t, pool in zip(tasks, _task_pools(tasks)):
+    """Add each task to the count of its pool (image, effective policy key),
+    and set a new pool's policy to the effective policy of its first task.
+    ``default`` is the fleet's default policy (FL-31)."""
+    for t, pool in zip(tasks, _task_pools(tasks, default)):
         tally[pool] = tally.get(pool, 0) + 1
-        policies.setdefault(pool, t.egress_policy)
+        policies.setdefault(pool, default if t.egress_policy is None else t.egress_policy)
 
 
 def _readiness_per_image(pools: dict[_Pool, tuple[int | None, int]]) -> dict[str, PoolReadiness]:
@@ -465,7 +467,7 @@ class SandboxFleet:
             raise ValueError(f"Task ids repeated: {repeated}")
         tally: dict[_Pool, int] = {}
         policies: dict[_Pool, EgressPolicy | None] = {}
-        _tally_pools(normalized, tally, policies)
+        _tally_pools(normalized, tally, policies, self.config.egress_policy)
         with self._lock:
             self._tasks = normalized
             self._task_ids = {t.id for t in normalized}
@@ -498,7 +500,7 @@ class SandboxFleet:
         ids = [t.id for t in new]
         tally: dict[_Pool, int] = {}
         policies: dict[_Pool, EgressPolicy | None] = {}
-        _tally_pools(new, tally, policies)
+        _tally_pools(new, tally, policies, self.config.egress_policy)
         with self._lock:
             dupes = sorted(set(self._repeated_ids(new)) | (set(ids) & self._task_ids))
             if dupes:
@@ -603,7 +605,7 @@ class SandboxFleet:
                 rootfs_image=rootfs_image,
                 egress_policy=policies[pool],
             ))
-        self._plan = FleetPlan(entries)
+        self._plan = FleetPlan(entries, default_egress_policy=self.config.egress_policy)
         return self._plan
 
     def _size_pools(
@@ -648,8 +650,9 @@ class SandboxFleet:
         """Warm up pools for specific images (used by windowed strategies).
 
         Each image's pool of ``egress_policy`` is warmed, and each create
-        sends that policy (FL-22, FL-25). None warms the pools of tasks
-        without a policy. Without ``replicas``, each pool gets its share of
+        sends that policy (FL-22, FL-25). None warms the pools of
+        ``FleetConfig.egress_policy``, or of tasks without a policy when the
+        fleet has none (FL-31). Without ``replicas``, each pool gets its share of
         ``max_concurrent`` among the pools of ``images`` for that policy
         (``warm_per_task``: one replica per task), capped by
         ``max_warmpool_replicas``. Up to ``warm_parallelism`` images warm at
@@ -658,7 +661,12 @@ class SandboxFleet:
         Substrate backend: the call still blocks until every ``create()``
         returns.
         """
-        self._warm_pools([(img, egress_policy) for img in images], replicas=replicas, wait=wait)
+        self._warm_pools([(img, self._effective_policy(egress_policy)) for img in images],
+                         replicas=replicas, wait=wait)
+
+    def _effective_policy(self, policy: EgressPolicy | None) -> EgressPolicy | None:
+        """``policy``, or ``FleetConfig.egress_policy`` when it is None (FL-31)."""
+        return self.config.egress_policy if policy is None else policy
 
     def _warm_pools(self, pools: list[tuple[str, EgressPolicy | None]], replicas: int | None = None,
                     wait: bool = True) -> None:
@@ -739,10 +747,11 @@ class SandboxFleet:
         ``wait`` applies when the pool grows: ``wait=False`` backgrounds only
         each actor's ``suspend()`` on the Substrate backend, and the call still
         blocks until every ``create()`` returns. ``egress_policy`` picks the
-        image's pool of that policy, None the pool of tasks without one
-        (FL-25).
+        image's pool of that policy, None the pool of the fleet's default
+        policy or of tasks without one (FL-25, FL-31).
         """
         replicas = max(0, int(replicas))
+        egress_policy = self._effective_policy(egress_policy)
         self._set_warm_targets({(image, _egress_policy_key(egress_policy)): replicas})
         egress = _egress_kwargs(egress_policy)
         template_id, rootfs_image = self._ensure_template_for_image(image)
@@ -764,7 +773,9 @@ class SandboxFleet:
 
     def unwarm_image(self, image: str, *, egress_policy: EgressPolicy | None = None) -> None:
         """Drain the image's warm pool of ``egress_policy``, and leave its
-        other pools; None drains the pool of tasks without a policy (FL-25)."""
+        other pools; None drains the pool of the fleet's default policy or of
+        tasks without one (FL-25, FL-31)."""
+        egress_policy = self._effective_policy(egress_policy)
         self._set_warm_targets({(image, _egress_policy_key(egress_policy)): 0})
         entry = self._image_to_template.get(image)
         if entry:
@@ -816,27 +827,30 @@ class SandboxFleet:
 
     def acquired_count(self, image: str, *, egress_policy: EgressPolicy | None = None) -> int:
         """Sandboxes this fleet has acquired for ``image`` so far, warm or cold,
-        for tasks of ``egress_policy``'s key (None: tasks without a policy) (FL-25).
+        for tasks of ``egress_policy``'s key (None: the fleet's default policy,
+        or tasks without a policy) (FL-25, FL-31).
 
         A monotonic counter: callers take differences between two reads.
         """
+        key = _egress_policy_key(self._effective_policy(egress_policy))
         with self._lock:
-            return self._acquired[(image, _egress_policy_key(egress_policy))]
+            return self._acquired[(image, key)]
 
     def _count_acquire(self, task: Task) -> None:
-        pool = (task.image, _egress_policy_key(task.egress_policy))
+        pool = (task.image, _egress_policy_key(self._effective_policy(task.egress_policy)))
         with self._lock:
             self._acquired[pool] += 1
 
     def pool_size(self, image: str, *, egress_policy: EgressPolicy | None = None) -> int | None:
         """Idle warm replicas in the image's pool of ``egress_policy`` (None:
-        the pool of tasks without a policy); None when the driver cannot tell."""
+        the pool of the fleet's default policy, or of tasks without a policy);
+        None when the driver cannot tell."""
         entry = self._image_to_template.get(image)
         if entry is None:
             return 0
         template_id, rootfs_image = entry
         return self.backend.pool_size(template_id, rootfs_image=rootfs_image,
-                                      **_egress_kwargs(egress_policy))
+                                      **_egress_kwargs(self._effective_policy(egress_policy)))
 
     def acquire(
         self,
@@ -874,7 +888,7 @@ class SandboxFleet:
         # ttfi starts when the caller asked for a sandbox: before the strategy's
         # slot wait, which ran already and left its length in the context.
         acquire_started_at = time.monotonic() - (current_slot_wait_s.get() or 0.0)
-        egress = _egress_kwargs(task_obj.egress_policy)
+        egress = _egress_kwargs(self._effective_policy(task_obj.egress_policy))
         if task_obj.template:
             template_id = task_obj.template
             rootfs_image = None

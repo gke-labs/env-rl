@@ -271,6 +271,7 @@ class AsyncSandboxFleet:
         each actor's ``suspend()`` on the Substrate backend: the call still
         blocks until every ``create()`` returns.
         """
+        egress_policy = self._fleet._effective_policy(egress_policy)
         key = _egress_policy_key(egress_policy)
         pools = [(img, key) for img in dict.fromkeys(images)]
         if replicas is not None:
@@ -337,6 +338,7 @@ class AsyncSandboxFleet:
         Substrate backend, and the call still blocks until every ``create()``
         returns."""
         replicas = max(0, int(replicas))
+        egress_policy = self._fleet._effective_policy(egress_policy)
         self._fleet._set_warm_targets({(image, _egress_policy_key(egress_policy)): replicas})
         egress = _egress_kwargs(egress_policy)
         template_id, rootfs_image = await self._ensure_template_for_image_async(image)
@@ -372,6 +374,7 @@ class AsyncSandboxFleet:
 
     async def unwarm_image(self, image: str, *, egress_policy: EgressPolicy | None = None) -> None:
         """Drain the image's warm pool of ``egress_policy``; see ``SandboxFleet.unwarm_image``."""
+        egress_policy = self._fleet._effective_policy(egress_policy)
         self._fleet._set_warm_targets({(image, _egress_policy_key(egress_policy)): 0})
         egress = _egress_kwargs(egress_policy)
         entry = self._fleet._image_to_template.get(image)
@@ -430,7 +433,7 @@ class AsyncSandboxFleet:
         # ttfi starts when the caller asked for a sandbox: before the slot
         # wait, which ran already and left its length in the context.
         acquire_started_at = time.monotonic() - (current_slot_wait_s.get() or 0.0)
-        egress = _egress_kwargs(task_obj.egress_policy)
+        egress = _egress_kwargs(self._fleet._effective_policy(task_obj.egress_policy))
         if task_obj.template:
             template_id = task_obj.template
             rootfs_image = None

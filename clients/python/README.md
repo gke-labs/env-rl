@@ -256,6 +256,14 @@ sizing keeps the old pools, while an acquire uses the changed task. A
 strategy window with several policies warms their pools in parallel, up to
 `warm_parallelism` pools at once.
 
+`FleetConfig(egress_policy=P)` gives every task without its own policy the
+policy `P`. Such a task is created with `P` and uses the pools of `P`, and the
+pool calls above without `egress_policy=` act on the pools of `P`. A task's own
+policy, `EgressPolicy()` included, overrides `P`, and `P` overrides the
+server's default policy. With `P` set, a task cannot ask for the server's
+default. The config keeps the canonical form of `P` (the default ports filled
+in, and rules, hostnames and ports sorted).
+
 `set_egress_policy` returns an `EgressPolicyUpdate` with the stored `policy`. It
 returns once the server stored the policy, and a running environment applies it
 within seconds. With `wait=True` it returns once the access the change removes

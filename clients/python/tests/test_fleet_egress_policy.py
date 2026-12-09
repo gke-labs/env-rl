@@ -34,6 +34,7 @@ from ate_env_rl._gen.ateenv.v1alpha import env_pb2
 from ate_env_rl.async_fleet import AsyncSandboxFleet
 from ate_env_rl.backend.mock import MockBackendDriver
 from ate_env_rl.client import Client
+from ate_env_rl.config import ValidationError
 from ate_env_rl.errors import InvalidArgumentError, NotFoundError, SandboxStartError
 from ate_env_rl.runtime.mock import MockRuntimeHook
 from ate_env_rl.runtime.substrate_env_client import SubstrateEnvClientRuntime
@@ -939,6 +940,157 @@ async def test_fl29_refused_policy_fails_the_warm_fill(fake_stack):
             assert fakes.environments.call_log.count("create") - before <= 16
             assert fleet.pool_size(IMG, egress_policy=REFUSED) == 0
             assert fakes.environments.environments == {}
+        finally:
+            fleet.close()
+
+    await asyncio.to_thread(_run)
+
+
+async def test_fl27_recycle_returns_to_the_pool_of_the_fleet_default(fake_stack):
+    # FL-27: SandboxFleet.recycle and SandboxHandle.recycle pool a sandbox
+    # created with the fleet's default policy in that policy's pool, for a
+    # warm-claimed and a cold-created one.
+    client, _fakes = fake_stack
+
+    def _run() -> None:
+        fleet = _fleet(client, egress_policy=PYPI)
+        try:
+            fleet.warm_image(IMG, 1)
+            warm = fleet.acquire(Task(id="w", image=IMG))
+            cold = fleet.acquire(Task(id="c", image=IMG))
+            assert warm.claim_source == "warm_pool" and cold.claim_source == "cold_create"
+            fleet.recycle(warm)
+            cold.recycle()
+            assert fleet.pool_size(IMG, egress_policy=PYPI) == 2
+            again = fleet.acquire(Task(id="p", image=IMG, egress_policy=PYPI_STORED))
+            assert again.claim_source == "warm_pool"
+            fleet.release(again)
+        finally:
+            fleet.close()
+
+    await asyncio.to_thread(_run)
+
+
+async def test_fl31_fleet_default_applies_to_tasks_without_policy(fake_stack):
+    # FL-31: with FleetConfig.egress_policy, a task without a policy is
+    # created with the fleet's policy and claims from its pool, and the warm
+    # and pool calls without egress_policy act on that pool.
+    client, fakes = fake_stack
+
+    def _run() -> None:
+        fleet = _fleet(client, egress_policy=PYPI)
+        try:
+            fleet.warm_image(IMG, 2)
+            warm = [k for k in fakes.environments.environments if k[1].startswith("warm-")]
+            assert len(warm) == 2
+            for key in warm:
+                assert fakes.environments.egress_policies[key] == _egress_policy_to_pb(
+                    PYPI_STORED
+                )
+            assert fleet.pool_size(IMG) == 2
+            assert fleet.pool_size(IMG, egress_policy=PYPI) == 2
+            claimed = fleet.acquire(Task(id="w", image=IMG))
+            assert claimed.claim_source == "warm_pool"
+            fleet.set_pool_replicas(IMG, 0)
+            assert fleet.pool_size(IMG, egress_policy=PYPI) == 0
+            cold = fleet.acquire(Task(id="c", image=IMG))
+            assert cold.claim_source == "cold_create"
+            assert fakes.environments.last_create_request.egress_policy == _egress_policy_to_pb(
+                PYPI_STORED
+            )
+            assert fleet.acquired_count(IMG) == 2
+            assert fleet.acquired_count(IMG, egress_policy=PYPI) == 2
+            fleet.warm_images([IMG], replicas=1)
+            assert fleet.pool_size(IMG, egress_policy=PYPI) == 1
+            fleet.unwarm_image(IMG)
+            assert fleet.pool_size(IMG, egress_policy=PYPI) == 0
+            fleet.release([claimed, cold])
+        finally:
+            fleet.close()
+
+    await asyncio.to_thread(_run)
+
+
+def test_fl31_plan_and_windows_use_the_fleet_default(monkeypatch):
+    # FL-31: plan() counts a task without a policy in the pool of the fleet's
+    # policy, with the tasks whose own policy equals it, and for_image
+    # without egress_policy returns that entry. A strategy's window warms
+    # and drains that one pool.
+    fleet = SandboxFleet(
+        FleetConfig(backend="mock", strategy="sliding", batch_size=2, egress_policy=PYPI),
+        driver=MockBackendDriver(),
+    )
+    fleet.load_tasks([
+        Task(id="a0", image="img-a"),
+        Task(id="a1", image="img-a", egress_policy=PYPI_STORED),
+        Task(id="g0", image="img-g", egress_policy=GITHUB),
+    ])
+    plan = fleet.plan()
+    got = {(e.image, _egress_policy_key(e.egress_policy), e.tasks) for e in plan.entries}
+    assert got == {("img-a", PYPI_STORED, 2), ("img-g", GITHUB_STORED, 1)}
+    assert plan.for_image("img-a").tasks == 2
+    assert plan.for_image("img-a", egress_policy=PYPI).tasks == 2
+    assert plan.for_image("img-g") is None
+    fleet.add_tasks([Task(id="a2", image="img-a")])
+    assert fleet.plan().for_image("img-a").tasks == 3
+    assert all(e.egress_policy is not None for e in fleet.plan().entries)
+    warmed, drained = [], []
+    warm_images, unwarm_image = fleet.warm_images, fleet.unwarm_image
+
+    def _warm(images, **kw):
+        warmed.append((tuple(images), _egress_policy_key(kw.get("egress_policy"))))
+        warm_images(images, **kw)
+
+    def _unwarm(image, **kw):
+        drained.append((image, _egress_policy_key(kw.get("egress_policy"))))
+        unwarm_image(image, **kw)
+
+    monkeypatch.setattr(fleet, "warm_images", _warm)
+    monkeypatch.setattr(fleet, "unwarm_image", _unwarm)
+    fleet.run(lambda task, handle: None, concurrency=2)
+    assert warmed == [(("img-a",), PYPI_STORED), (("img-g",), GITHUB_STORED)]
+    assert drained == [("img-a", PYPI_STORED), ("img-g", GITHUB_STORED)]
+
+
+def test_fl31_fleet_config_checks_the_policy():
+    # FL-31: FleetConfig keeps the canonical form of its policy, so a later
+    # change to the caller's list does not reach the fleet, and refuses a
+    # value that is not an EgressPolicy or a rule with two protocols.
+    assert FleetConfig().egress_policy is None
+    hosts = ["pypi.org"]
+    cfg = FleetConfig(egress_policy=EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=hosts)),)))
+    hosts.append("github.com")
+    assert cfg.egress_policy == PYPI_STORED
+    assert FleetConfig.from_dict(cfg.to_dict()).egress_policy == PYPI_STORED
+    with pytest.raises(ValidationError, match="egress_policy"):
+        FleetConfig(egress_policy={"rules": []})
+    two = EgressRule(http=HttpRule(hostnames=("a.example",)), https=HttpsRule(hostnames=("a.example",)))
+    with pytest.raises(ValidationError, match="egress_policy"):
+        FleetConfig(egress_policy=EgressPolicy(rules=(two,)))
+
+
+async def test_fl31_task_policy_overrides_fleet_default(fake_stack):
+    # FL-31: a task's own policy, deny-all included, takes precedence over
+    # the fleet's: its create sends that policy, past a warm sandbox of the
+    # fleet's policy, and counts in that policy's pool.
+    client, fakes = fake_stack
+
+    def _run() -> None:
+        fleet = _fleet(client, egress_policy=PYPI)
+        try:
+            fleet.warm_image(IMG, 1)
+            gh = fleet.acquire(Task(id="g", image=IMG, egress_policy=GITHUB))
+            assert gh.claim_source == "cold_create"
+            assert fakes.environments.last_create_request.egress_policy == _egress_policy_to_pb(GITHUB)
+            deny = fleet.acquire(Task(id="d", image=IMG, egress_policy=EgressPolicy()))
+            assert deny.claim_source == "cold_create"
+            req = fakes.environments.last_create_request
+            assert req.HasField("egress_policy") and len(req.egress_policy.rules) == 0
+            assert fleet.pool_size(IMG) == 1
+            assert fleet.acquired_count(IMG) == 0
+            assert fleet.acquired_count(IMG, egress_policy=GITHUB) == 1
+            assert fleet.acquired_count(IMG, egress_policy=EgressPolicy()) == 1
+            fleet.release([gh, deny])
         finally:
             fleet.close()
 

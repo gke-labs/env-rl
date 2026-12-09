@@ -130,12 +130,14 @@ def _torn_down(fleet: Any, teardown: bool) -> Iterator[None]:
         fleet.teardown()
 
 
-def _window_pools(tasks: list[Task]) -> list[tuple[str, EgressPolicy | None]]:
+def _window_pools(fleet: Any, tasks: list[Task]) -> list[tuple[str, EgressPolicy | None]]:
     """The pools of a window's tasks, in task order: one (image, policy) per
-    image and effective policy key, with the policy of its first task (FL-34)."""
+    image and effective policy key, with the effective policy of its first
+    task: its own, else the fleet's default (FL-31, FL-34)."""
+    default = fleet.config.egress_policy
     pools: dict[tuple[str, EgressPolicy | None], EgressPolicy | None] = {}
-    for t, pool in zip(tasks, _task_pools(tasks)):
-        pools.setdefault(pool, t.egress_policy)
+    for t, pool in zip(tasks, _task_pools(tasks, default)):
+        pools.setdefault(pool, default if t.egress_policy is None else t.egress_policy)
     return [(img, policy) for (img, _key), policy in pools.items()]
 
 
@@ -151,7 +153,7 @@ def _warm_window(fleet: Any, tasks: list[Task]) -> None:
     Those calls run in parallel, with at most ``warm_parallelism`` pools
     warming at once, and the first error is raised after every call returned.
     """
-    pools = _window_pools(tasks)
+    pools = _window_pools(fleet, tasks)
     by_policy: dict[Any, tuple[EgressPolicy | None, list[str]]] = {}
     for img, policy in pools:
         by_policy.setdefault(_egress_policy_key(policy), (policy, []))[1].append(img)
@@ -201,7 +203,7 @@ def _warm_images(
 
 def _unwarm_window(fleet: Any, tasks: list[Task]) -> None:
     """Drain the pool of each image and policy among a window's tasks."""
-    for img, policy in _window_pools(tasks):
+    for img, policy in _window_pools(fleet, tasks):
         if policy is None:
             fleet.unwarm_image(img)
         else:

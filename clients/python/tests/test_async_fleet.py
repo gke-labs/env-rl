@@ -439,3 +439,41 @@ async def test_fl35_async_refused_policy(fake_stack):
     finally:
         await fleet.teardown()
         await fleet.close_async()
+
+
+async def test_fl35_async_fleet_default(fake_stack):
+    # FL-35 for FL-27 and FL-31: with FleetConfig.egress_policy, the async
+    # setup, acquire, acquire_batch, pool calls and recycle treat a task
+    # without a policy as a task of the fleet's policy.
+    client, fakes = fake_stack
+    stored = _egress_policy_to_pb(_egress_policy_key(PYPI))
+    fleet = _async_fleet(client, egress_policy=PYPI, max_warmpool_replicas=1)
+    try:
+        await fleet.setup(
+            [Task(id="n", image=POL_IMG), Task(id="g", image=POL_IMG, egress_policy=GITHUB)]
+        )
+        assert (await fleet.plan()).for_image(POL_IMG).tasks == 1
+        assert fleet.pool_size(POL_IMG) == 1
+        assert fleet.pool_size(POL_IMG, egress_policy=GITHUB) == 1
+        ready = await fleet.wait_pools_ready(timeout_s=5, poll_s=0.02)
+        assert ready[POL_IMG] == PoolReadiness(ready=2, target=2)
+        warm = await fleet.acquire(Task(id="n", image=POL_IMG))
+        assert warm.claim_source == "warm_pool"
+        [cold] = await fleet.acquire_batch([Task(id="b", image=POL_IMG)])
+        assert cold.claim_source == "cold_create"
+        assert fakes.environments.last_create_request.egress_policy == stored
+        assert fleet.acquired_count(POL_IMG) == 2
+        assert fleet.acquired_count(POL_IMG, egress_policy=PYPI) == 2
+        await fleet.recycle(warm)
+        await cold.recycle_async()
+        assert fleet.pool_size(POL_IMG, egress_policy=PYPI) == 2
+        await fleet.set_pool_replicas(POL_IMG, 3)
+        assert fleet.pool_size(POL_IMG, egress_policy=PYPI) == 3
+        await fleet.warm_images([POL_IMG2], replicas=1)
+        assert fleet.pool_size(POL_IMG2, egress_policy=PYPI) == 1
+        await fleet.unwarm_image(POL_IMG)
+        assert fleet.pool_size(POL_IMG) == 0
+        assert fleet.pool_size(POL_IMG, egress_policy=GITHUB) == 1
+    finally:
+        await fleet.teardown()
+        await fleet.close_async()
