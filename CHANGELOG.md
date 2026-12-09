@@ -70,9 +70,8 @@ user needs to know across them.
   JSON of an `EgressPolicy` (the format of `--default-egress-policy-file`),
   and `to_dict()` writes the policy in that format, so the config round-trips
   through JSON. Any other value, or a rule with two protocols, raises
-  `ValidationError`. Unset,
-  nothing changes (docs/plans/fleet-sdk/egress-policy.md, FL-27, FL-31,
-  FL-35).
+  `ValidationError`. Unset, nothing changes
+  (docs/plans/fleet-sdk/egress-policy.md, FL-27, FL-31, FL-35).
 - Python fleet: warm pools per egress policy. The Substrate driver keys its
   pools by template, image and policy key, and a warm create sends the
   policy. `plan()` has one `PlanEntry` per image and policy key, with a new
