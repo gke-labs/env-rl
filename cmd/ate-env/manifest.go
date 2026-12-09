@@ -254,6 +254,18 @@ type manifestConfig struct {
 	// that scrapes the metrics port every podMonitoringInterval; it needs
 	// metricsPort.
 	podMonitoring bool
+
+	// networkPolicy adds the NetworkPolicy of ate-env-api
+	// (docs/plans/manifest-hardening). networkPolicyIngressNamespaces
+	// narrows its API port to those namespaces. networkPolicyKubeAPIValues
+	// are the --network-policy-kube-api values, parsed into
+	// networkPolicyKubeAPI, and otlpPort is the port of otlpEndpoint, both
+	// set by validateNetworkPolicy.
+	networkPolicy                  bool
+	networkPolicyIngressNamespaces []string
+	networkPolicyKubeAPIValues     []string
+	networkPolicyKubeAPI           []kubeAPIPeer
+	otlpPort                       int32
 }
 
 // podMonitoringInterval is the scrape interval of the PodMonitoring, the
@@ -753,6 +765,9 @@ ate-env manifest workerpool`,
 			if err := mCfg.resolveImages(); err != nil {
 				return err
 			}
+			if err := mCfg.validateNetworkPolicy(cmd.Flags().Changed); err != nil {
+				return err
+			}
 			mCfg.egressPolicyCacheTTLSet = cmd.Flags().Changed("egress-policy-cache-ttl")
 			if mCfg.egressPolicyCacheTTL < 0 {
 				return fmt.Errorf("--egress-policy-cache-ttl %s: want 0 or more", mCfg.egressPolicyCacheTTL)
@@ -782,6 +797,9 @@ ate-env manifest workerpool`,
 			if mCfg.routerTLS {
 				fmt.Fprintf(cmd.ErrOrStderr(), "note: ate-env-api presents %s to the atenet router; install Substrate with that ID in the router's ingress allow-list (ate-setup: ATE_INGRESS_ALLOWED_SPIFFE_IDS)\n",
 					routertls.SPIFFEID(mCfg.namespace, apiName))
+			}
+			if mCfg.networkPolicy {
+				fmt.Fprint(cmd.ErrOrStderr(), networkPolicyNote)
 			}
 			return nil
 		},
@@ -815,6 +833,9 @@ ate-env manifest workerpool`,
 	cmd.Flags().BoolVar(&mCfg.otlpInsecure, "otlp-insecure", false, "set OTEL_EXPORTER_OTLP_INSECURE=true: talk to the collector in plaintext")
 	cmd.Flags().Int32Var(&mCfg.metricsPort, "metrics-port", 0, "port ate-env-api serves Prometheus metrics on (--metrics-listen-addr), exposed on the container and the Service as \"metrics\" with prometheus.io scrape annotations; 0 leaves metrics off. The metrics listener has no authentication and no Host check")
 	cmd.Flags().BoolVar(&mCfg.podMonitoring, "pod-monitoring", false, "add a PodMonitoring (monitoring.googleapis.com/v1) that has Google Cloud Managed Service for Prometheus scrape the metrics port every "+podMonitoringInterval+"; needs --metrics-port and Managed Prometheus on the cluster. The pod keeps its prometheus.io annotations, so a cluster that also runs an annotation-based scraper scrapes the port twice")
+	cmd.Flags().BoolVar(&mCfg.networkPolicy, "network-policy", false, "add a NetworkPolicy, ate-env-api, that admits only what the other flags turn on: TCP to the API port from any source (see --network-policy-ingress-namespaces) and to --metrics-port from any source, and egress to ate-api-server's 443 and the atenet router's https and connect-tls ports in ate-system, DNS on port 53 to any destination, the Kubernetes API (--network-policy-kube-api) with --environment-metadata, and the --otlp-endpoint port to any destination with --enable-tracing; an endpoint on 443 thus opens 443 to every destination. A policy matches the pod port after Service DNAT, so the collector's Service port must equal its pod port. It needs --api-router-tls, and an --otlp-endpoint that names a port and that net/url.Parse accepts. It takes effect only where the network plugin enforces NetworkPolicy. Turning it off later leaves the object: kubectl -n <namespace> delete networkpolicy ate-env-api")
+	cmd.Flags().StringSliceVar(&mCfg.networkPolicyIngressNamespaces, "network-policy-ingress-namespaces", nil, "with --network-policy, admit the API port only from pods in these namespaces (comma-separated or repeated) that are not worker pods (label ate.dev/worker-pool); this blocks a Gateway, Ingress or LoadBalancer in front of the API, which reaches the pod from outside the cluster")
+	cmd.Flags().StringSliceVar(&mCfg.networkPolicyKubeAPIValues, "network-policy-kube-api", nil, "with --network-policy and --environment-metadata, required: an address of the Kubernetes API endpoints (kubectl get endpointslice kubernetes -n default) as IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port, e.g. 10.0.0.2:443 on GKE or 172.18.0.2:6443 on Kind (comma-separated or repeated). Render the policy again when the endpoints change")
 
 	cmd.AddCommand(newManifestTemplateCommand())
 	cmd.AddCommand(newManifestWorkerPoolCommand())
@@ -1088,6 +1109,9 @@ func buildManifests(cfg manifestConfig) []any {
 		buildAPIDeployment(cfg),
 		buildAPIService(cfg),
 	)
+	if cfg.networkPolicy {
+		objs = append(objs, buildNetworkPolicy(cfg))
+	}
 	if cfg.podMonitoring {
 		objs = append(objs, buildPodMonitoring(apiName, cfg.namespace))
 	}

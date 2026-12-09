@@ -7,6 +7,17 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env manifest --network-policy` adds a NetworkPolicy, `ate-env-api`,
+  that admits only the flows its flags turn on: the API port from any source,
+  or with `--network-policy-ingress-namespaces` from the non-worker pods of
+  those namespaces; `--metrics-port` from any source; egress to
+  `ate-api-server` on 443, the router's `https` and `connect-tls` ports, DNS on
+  port 53, the Kubernetes API addresses of `--network-policy-kube-api` (required
+  with `--environment-metadata`), and the `--otlp-endpoint` port with
+  `--enable-tracing`. It fails with `--api-router-tls=false` and with an
+  `--otlp-endpoint` that names no port or that the trace exporter would ignore.
+  Off by default, and effective only where the network plugin enforces
+  NetworkPolicy (docs/plans/manifest-hardening, MH-6 to MH-12, MH-15).
 - `ate-env manifest --default-egress-policy-file` deploys `ate-env-api` with
   a default egress policy. It reads a local file, checks it as `ate-env-api`
   does at start, and renders it into a ConfigMap that the Deployment mounts

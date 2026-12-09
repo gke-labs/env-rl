@@ -119,8 +119,9 @@ from inside the environment).
 - **`cmd/ate-env`**: CLI for lifecycle (`create`, `get`, `suspend`, `delete`), inspection and
   warming (`server-info`, `newServerInfoCommand`; `image-status`, `newImageStatusCommand`;
   `placement-domains`, `newPlacementDomainsCommand`; `warm-image`, `newWarmImageCommand`), `shell`,
-  `read`/`write`, and `ate-env manifest` (`--environment-metadata`, `--port-proxy-host-suffix`,
-  `--pod-monitoring`, `template --add-capability`, `reporter`, `collector`).
+  `read`/`write`, and `ate-env manifest` (`--environment-metadata`, `--network-policy`,
+  `--port-proxy-host-suffix`, `--pod-monitoring`, `template --add-capability`, `reporter`,
+  `collector`).
 - **`cmd/ate-env-reporter`**: Daemon (`internal/reporter`) writing cluster fleet inventory snapshots
   (`internal/inventory`) on an interval to a bucket or directory, with optional tick spans
   (`-enable-tracing`) and tick durations (`-metrics-listen-addr`).

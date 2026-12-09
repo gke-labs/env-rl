@@ -37,8 +37,10 @@ import (
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/yaml"
 )
 
@@ -2523,5 +2525,287 @@ func TestMH2ManifestAPIMountsReadOnly(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// manifestNetworkPolicy runs "ate-env manifest --network-policy" with extra
+// and decodes its NetworkPolicy.
+func manifestNetworkPolicy(t *testing.T, extra ...string) networkingv1.NetworkPolicy {
+	t.Helper()
+	out, err := runManifest(t, append([]string{"--network-policy"}, extra...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, ok := reporterDocs(t, out)["NetworkPolicy"]
+	if !ok {
+		t.Fatalf("no NetworkPolicy in:\n%s", out)
+	}
+	var np networkingv1.NetworkPolicy
+	if err := yaml.UnmarshalStrict([]byte(doc), &np); err != nil {
+		t.Fatal(err)
+	}
+	return np
+}
+
+// checkManifestFails checks that "ate-env manifest" with args fails with an
+// error that names each of flags and prints nothing.
+func checkManifestFails(t *testing.T, args []string, flags ...string) {
+	t.Helper()
+	out, err := runManifest(t, args...)
+	if err == nil {
+		t.Fatalf("%v: no error, want one that names %v", args, flags)
+	}
+	for _, f := range flags {
+		if !strings.Contains(err.Error(), f) {
+			t.Errorf("%v: error %q does not name %s", args, err, f)
+		}
+	}
+	// The test's writer also gets the usage text of a failed command.
+	if strings.Contains(out, "apiVersion:") || strings.Contains(out, "kind:") {
+		t.Errorf("%v: printed a manifest on error:\n%s", args, out)
+	}
+}
+
+// npPort is a NetworkPolicyPort of protocol on port, a number or a name.
+func npPort(protocol corev1.Protocol, port intstr.IntOrString) networkingv1.NetworkPolicyPort {
+	return networkingv1.NetworkPolicyPort{Protocol: &protocol, Port: &port}
+}
+
+// tcpPorts are NetworkPolicyPorts of TCP on each port number.
+func tcpPorts(ports ...int32) []networkingv1.NetworkPolicyPort {
+	var out []networkingv1.NetworkPolicyPort
+	for _, p := range ports {
+		out = append(out, npPort(corev1.ProtocolTCP, intstr.FromInt32(p)))
+	}
+	return out
+}
+
+// mh9Egress are the egress rules of MH-9, written out from the row.
+func mh9Egress() []networkingv1.NetworkPolicyEgressRule {
+	inAteSystem := func(app string) []networkingv1.NetworkPolicyPeer {
+		return []networkingv1.NetworkPolicyPeer{{
+			NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "ate-system"}},
+			PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"app": app}},
+		}}
+	}
+	return []networkingv1.NetworkPolicyEgressRule{
+		{To: inAteSystem("ate-api-server"), Ports: tcpPorts(443)},
+		{To: inAteSystem("atenet-router"), Ports: []networkingv1.NetworkPolicyPort{
+			npPort(corev1.ProtocolTCP, intstr.FromString("https")),
+			npPort(corev1.ProtocolTCP, intstr.FromString("connect-tls")),
+		}},
+		{Ports: []networkingv1.NetworkPolicyPort{
+			npPort(corev1.ProtocolUDP, intstr.FromInt32(53)),
+			npPort(corev1.ProtocolTCP, intstr.FromInt32(53)),
+		}},
+	}
+}
+
+// TestMH6ManifestNoNetworkPolicyByDefault: MH-6, no NetworkPolicy without
+// --network-policy, and its two companion flags fail without it.
+func TestMH6ManifestNoNetworkPolicyByDefault(t *testing.T) {
+	for name, extra := range mh1Cases {
+		t.Run(name, func(t *testing.T) {
+			out, err := runManifest(t, extra...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := reporterDocs(t, out)["NetworkPolicy"]; ok {
+				t.Errorf("a NetworkPolicy without --network-policy:\n%s", out)
+			}
+		})
+	}
+	checkManifestFails(t, []string{"--network-policy-ingress-namespaces=probe"}, "--network-policy-ingress-namespaces", "--network-policy")
+	checkManifestFails(t, []string{"--environment-metadata", "--network-policy-kube-api=10.0.0.2:443"}, "--network-policy-kube-api", "--network-policy")
+}
+
+// TestMH7NetworkPolicyIngress: MH-7, the policy selects ate-env-api, has
+// both types, and admits TCP on the API port and, with --metrics-port, on
+// that port, from any source.
+func TestMH7NetworkPolicyIngress(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra []string
+		ns    string
+		want  []networkingv1.NetworkPolicyIngressRule
+	}{
+		{"defaults", nil, "ate-env", []networkingv1.NetworkPolicyIngressRule{{Ports: tcpPorts(7777)}}},
+		{"--api-port --namespace", []string{"--api-port=8080", "--namespace=team-a"}, "team-a",
+			[]networkingv1.NetworkPolicyIngressRule{{Ports: tcpPorts(8080)}}},
+		{"--metrics-port", []string{"--metrics-port=9090"}, "ate-env",
+			[]networkingv1.NetworkPolicyIngressRule{{Ports: tcpPorts(7777)}, {Ports: tcpPorts(9090)}}},
+		{"--metrics-port --pod-monitoring", []string{"--metrics-port=9090", "--pod-monitoring"}, "ate-env",
+			[]networkingv1.NetworkPolicyIngressRule{{Ports: tcpPorts(7777)}, {Ports: tcpPorts(9090)}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runManifest(t, append([]string{"--network-policy"}, tc.extra...)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := strings.Count(out, "kind: NetworkPolicy\n"); n != 1 {
+				t.Errorf("%d NetworkPolicy objects, want 1", n)
+			}
+			np := manifestNetworkPolicy(t, tc.extra...)
+			if np.APIVersion != "networking.k8s.io/v1" || np.Name != "ate-env-api" || np.Namespace != tc.ns {
+				t.Errorf("policy %s %s/%s, want networking.k8s.io/v1 %s/ate-env-api", np.APIVersion, np.Namespace, np.Name, tc.ns)
+			}
+			if !reflect.DeepEqual(np.Spec.PodSelector, metav1.LabelSelector{MatchLabels: map[string]string{"app": "ate-env-api"}}) {
+				t.Errorf("podSelector = %+v, want app=ate-env-api", np.Spec.PodSelector)
+			}
+			if want := []networkingv1.PolicyType{"Ingress", "Egress"}; !slices.Equal(np.Spec.PolicyTypes, want) {
+				t.Errorf("policyTypes = %v, want %v", np.Spec.PolicyTypes, want)
+			}
+			if !reflect.DeepEqual(np.Spec.Ingress, tc.want) {
+				t.Errorf("ingress = %+v, want %+v", np.Spec.Ingress, tc.want)
+			}
+		})
+	}
+}
+
+// TestMH8NetworkPolicyIngressNamespaces: MH-8, the API port admits only
+// non-worker pods of the listed namespaces, and bad names fail.
+func TestMH8NetworkPolicyIngressNamespaces(t *testing.T) {
+	for _, flags := range [][]string{
+		{"--network-policy-ingress-namespaces=a,b"},
+		{"--network-policy-ingress-namespaces=a", "--network-policy-ingress-namespaces=b"},
+	} {
+		np := manifestNetworkPolicy(t, append(flags, "--metrics-port=9090")...)
+		want := []networkingv1.NetworkPolicyIngressRule{{
+			Ports: tcpPorts(7777),
+			From: []networkingv1.NetworkPolicyPeer{{
+				NamespaceSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+					Key: "kubernetes.io/metadata.name", Operator: metav1.LabelSelectorOpIn, Values: []string{"a", "b"},
+				}}},
+				PodSelector: &metav1.LabelSelector{MatchExpressions: []metav1.LabelSelectorRequirement{{
+					Key: "ate.dev/worker-pool", Operator: metav1.LabelSelectorOpDoesNotExist,
+				}}},
+			}},
+		}, {Ports: tcpPorts(9090)}}
+		if !reflect.DeepEqual(np.Spec.Ingress, want) {
+			t.Errorf("%v: ingress = %+v, want %+v", flags, np.Spec.Ingress, want)
+		}
+	}
+	for _, v := range []string{"", "a,,b", "a,", "A", "a_b", "a.b", strings.Repeat("a", 64)} {
+		checkManifestFails(t, []string{"--network-policy", "--network-policy-ingress-namespaces=" + v}, "--network-policy-ingress-namespaces")
+	}
+}
+
+// TestMH9NetworkPolicyEgress: MH-9, the default egress rules.
+func TestMH9NetworkPolicyEgress(t *testing.T) {
+	for name, extra := range map[string][]string{
+		"defaults":           nil,
+		"--insecure-no-auth": {"--insecure-no-auth"},
+		"--metrics-port":     {"--metrics-port=9090"},
+		"--otlp-endpoint without --enable-tracing": {"--otlp-endpoint=http://collector.ns:4317"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			np := manifestNetworkPolicy(t, extra...)
+			if want := mh9Egress(); !reflect.DeepEqual(np.Spec.Egress, want) {
+				t.Errorf("egress = %+v, want %+v", np.Spec.Egress, want)
+			}
+		})
+	}
+}
+
+// TestMH10NetworkPolicyKubeAPI: MH-10, --environment-metadata needs
+// --network-policy-kube-api, and each value adds one ipBlock rule.
+func TestMH10NetworkPolicyKubeAPI(t *testing.T) {
+	kubeAPI := func(cidr string, port int32) networkingv1.NetworkPolicyEgressRule {
+		return networkingv1.NetworkPolicyEgressRule{
+			To:    []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: cidr}}},
+			Ports: tcpPorts(port),
+		}
+	}
+	for _, tc := range []struct {
+		flags []string
+		want  []networkingv1.NetworkPolicyEgressRule
+	}{
+		{[]string{"--network-policy-kube-api=10.0.0.2:443"}, []networkingv1.NetworkPolicyEgressRule{kubeAPI("10.0.0.2/32", 443)}},
+		{[]string{"--network-policy-kube-api=10.0.0.0/28:443"}, []networkingv1.NetworkPolicyEgressRule{kubeAPI("10.0.0.0/28", 443)}},
+		{[]string{"--network-policy-kube-api=[fd00::1]:6443"}, []networkingv1.NetworkPolicyEgressRule{kubeAPI("fd00::1/128", 6443)}},
+		{[]string{"--network-policy-kube-api=[fd00::/64]:6443"}, []networkingv1.NetworkPolicyEgressRule{kubeAPI("fd00::/64", 6443)}},
+		{[]string{"--network-policy-kube-api=10.0.0.2:443,10.0.0.3:443", "--network-policy-kube-api=[fd00::1]:65535"},
+			[]networkingv1.NetworkPolicyEgressRule{kubeAPI("10.0.0.2/32", 443), kubeAPI("10.0.0.3/32", 443), kubeAPI("fd00::1/128", 65535)}},
+	} {
+		np := manifestNetworkPolicy(t, append(tc.flags, "--environment-metadata")...)
+		if want := append(mh9Egress(), tc.want...); !reflect.DeepEqual(np.Spec.Egress, want) {
+			t.Errorf("%v: egress = %+v, want %+v", tc.flags, np.Spec.Egress, want)
+		}
+	}
+	checkManifestFails(t, []string{"--network-policy", "--environment-metadata"}, "--network-policy-kube-api")
+	for _, v := range []string{
+		"10.0.0.2", "10.0.0.2:", ":443", "10.0.0.2:0", "10.0.0.2:65536", "10.0.0.2:-1", "10.0.0.2:+443", "10.0.0.2:https",
+		"kubernetes.default:443", "[::ffff:10.0.0.2]:443", "10.0.0.1/28:443", "10.0.0.0/33:443", "fd00::1:443", "[fe80::1%eth0]:443", "",
+	} {
+		checkManifestFails(t, []string{"--network-policy", "--environment-metadata", "--network-policy-kube-api=" + v}, "--network-policy-kube-api")
+	}
+	checkManifestFails(t, []string{"--network-policy", "--network-policy-kube-api=10.0.0.2:443"}, "--network-policy-kube-api", "--environment-metadata")
+}
+
+// TestMH11NetworkPolicyOTLP: MH-11, the OTLP port to any destination with
+// --enable-tracing and an --otlp-endpoint that the exporter takes.
+func TestMH11NetworkPolicyOTLP(t *testing.T) {
+	for endpoint, port := range map[string]int32{
+		"http://10.0.0.5:4317":             4317,
+		"https://collector.ns:4318":        4318,
+		"http://[fd00::1]:4317":            4317,
+		"collector.ns:4317":                4317,
+		"http://otel.observability:443/v1": 443,
+		"dns:///collector.ns:4317":         4317,
+		"passthrough:///10.0.0.5:4319":     4319,
+	} {
+		np := manifestNetworkPolicy(t, "--enable-tracing", "--otlp-endpoint="+endpoint)
+		want := append(mh9Egress(), networkingv1.NetworkPolicyEgressRule{Ports: tcpPorts(port)})
+		if !reflect.DeepEqual(np.Spec.Egress, want) {
+			t.Errorf("%s: egress = %+v, want %+v", endpoint, np.Spec.Egress, want)
+		}
+	}
+	for _, endpoint := range []string{"10.0.0.5:4317", "[fd00::1]:4317", "4collector.ns:4317", "http://collector.ns", "collector.ns", "http://collector.ns:", "http://collector.ns:0"} {
+		checkManifestFails(t, []string{"--network-policy", "--enable-tracing", "--otlp-endpoint=" + endpoint}, "--otlp-endpoint")
+	}
+	for name, extra := range map[string][]string{
+		"no --enable-tracing": {"--otlp-endpoint=10.0.0.5:4317"},
+		"no --otlp-endpoint":  {"--enable-tracing"},
+	} {
+		if np := manifestNetworkPolicy(t, extra...); !reflect.DeepEqual(np.Spec.Egress, mh9Egress()) {
+			t.Errorf("%s: egress = %+v, want MH-9's rules only", name, np.Spec.Egress)
+		}
+	}
+}
+
+// TestMH12NetworkPolicyNeedsRouterTLS: MH-12.
+func TestMH12NetworkPolicyNeedsRouterTLS(t *testing.T) {
+	checkManifestFails(t, []string{"--network-policy", "--api-router-tls=false"}, "--network-policy", "--api-router-tls")
+}
+
+// TestMH15NetworkPolicyStderrNote: MH-15, the enforcement note goes to
+// stderr with --network-policy only, and stdout holds only the manifest.
+func TestMH15NetworkPolicyStderrNote(t *testing.T) {
+	const note = "takes effect only where the cluster's network plugin enforces NetworkPolicy"
+	for _, on := range []bool{false, true} {
+		cmd := newManifestCommand()
+		var stdout, stderr bytes.Buffer
+		cmd.SetOut(&stdout)
+		cmd.SetErr(&stderr)
+		args := []string{"--api-image=example.com/api@sha256:cccc", "--worker-image=example.com/worker@sha256:bbbb"}
+		if on {
+			args = append(args, "--network-policy")
+		}
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(stderr.String(), note); got != on {
+			t.Errorf("--network-policy=%v: stderr has the note = %v:\n%s", on, got, stderr.String())
+		}
+		for doc := range strings.SplitSeq(stdout.String(), "\n---\n") {
+			var obj map[string]any
+			if err := yaml.UnmarshalStrict([]byte(doc), &obj); err != nil || obj["kind"] == nil || obj["apiVersion"] == nil {
+				t.Errorf("--network-policy=%v: stdout document is not an object (%v):\n%s", on, err, doc)
+			}
+		}
+		if strings.Contains(stdout.String(), "note:") {
+			t.Errorf("--network-policy=%v: stdout has a note:\n%s", on, stdout.String())
+		}
 	}
 }
