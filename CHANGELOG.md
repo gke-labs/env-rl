@@ -6,14 +6,6 @@ user needs to know across them.
 
 ## Unreleased
 
-### Changed
-- The Go and Python clients, and the tools built on them (`ate-env`,
-  `swebench-loader`, `bench`), dial TLS for an `https://` endpoint, with the
-  system roots. They used plaintext for it before, thus a caller that writes
-  `https://` for a plaintext `ate-env-api` must switch to `http://` or a bare
-  `host:port`. Explicit transport credentials (Go `DialOptions`, Python
-  `credentials`) keep working (CA-12).
-
 ### Added
 - Environment labels and `label_selector` behind `--environment-store=configmaps`:
   `CreateEnvironmentRequest.labels` attaches up to 32 immutable labels (1–63
@@ -304,6 +296,13 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- Clients of `ate-env-api` (breaking for callers using `https://` against a
+  plaintext server): the Go and Python clients, and the tools built on them
+  (`ate-env`, `swebench-loader`, `bench`), dial TLS for an `https://` endpoint,
+  with the system roots. They used plaintext for it before, thus a caller
+  that writes `https://` for a plaintext `ate-env-api` must switch to
+  `http://` or a bare `host:port`. Explicit transport credentials (Go
+  `DialOptions`, Python `credentials`) keep working (CA-12).
 - `ate-env manifest` (breaking for an older `--api-image`): the generated
   Deployment passes `-insecure-plaintext` to `ate-env-api` unless `--api-tls` is
   `podcert` or `secret`, and `--insecure-no-auth` also passes

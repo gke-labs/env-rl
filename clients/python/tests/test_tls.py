@@ -170,7 +170,7 @@ async def ca_server(pki):
     """A TLS server with a certificate for _SERVER_NAME from the test CA; it requests no client certificate."""
     ca, cert, key, _ = pki
     creds = grpc.ssl_server_credentials(((key.read_bytes(), cert.read_bytes()),))
-    server, target = await _serve(lambda s: s.add_secure_port("127.0.0.1:0", creds))
+    server, target = await _serve(lambda s: s.add_secure_port("localhost:0", creds))
     yield target
     await server.stop(0)
 
@@ -184,7 +184,7 @@ async def mtls_server(pki):
         root_certificates=ca.read_bytes(),
         require_client_auth=True,
     )
-    server, target = await _serve(lambda s: s.add_secure_port("127.0.0.1:0", creds))
+    server, target = await _serve(lambda s: s.add_secure_port("localhost:0", creds))
     yield target
     await server.stop(0)
 
@@ -192,7 +192,7 @@ async def mtls_server(pki):
 async def test_ca12_tls_env_vars(ca_server, mtls_server, pki, monkeypatch):
     """CA-12: SUBSTRATE_ENV_TLS_* set the roots, the server name and the client certificate."""
     ca, _, _, bundle = pki
-    # The certificate holds only _SERVER_NAME, the endpoint is 127.0.0.1.
+    # The certificate holds only _SERVER_NAME, the endpoint is localhost.
     monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(ca))
     await _fails(Client(f"https://{ca_server}"))
     monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", _SERVER_NAME)
@@ -218,8 +218,14 @@ async def test_ca12_tls_env_var_files(pki, tmp_path, monkeypatch):
     ca, server_cert, _, _ = pki
     not_pem = tmp_path / "not.pem"
     not_pem.write_text("-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydA==\n-----END CERTIFICATE-----\n")
+    empty = tmp_path / "empty.pem"
+    empty.write_text("")
+    text_only = tmp_path / "text.pem"
+    text_only.write_text("not a certificate\n")
     # The client key with the server certificate, and the client key encrypted.
     client_key = (pki[3].parent / "client.key").read_bytes()
+    key_only = tmp_path / "key-only.pem"
+    key_only.write_bytes(client_key)
     mismatched = tmp_path / "mismatched.pem"
     mismatched.write_bytes(client_key + server_cert.read_bytes())
     encrypted = tmp_path / "encrypted.pem"
@@ -230,6 +236,9 @@ async def test_ca12_tls_env_var_files(pki, tmp_path, monkeypatch):
     encrypted.write_bytes((tmp_path / "enc.key").read_bytes() + (pki[3].parent / "client.pem").read_bytes())
     for var, path, match in (
         ("SUBSTRATE_ENV_TLS_CA_FILE", tmp_path / "missing.pem", "missing.pem"),
+        ("SUBSTRATE_ENV_TLS_CA_FILE", empty, "holds no PEM certificate"),
+        ("SUBSTRATE_ENV_TLS_CA_FILE", text_only, "holds no PEM certificate"),
+        ("SUBSTRATE_ENV_TLS_CA_FILE", key_only, "holds no PEM certificate"),
         ("SUBSTRATE_ENV_TLS_CA_FILE", not_pem, "holds no PEM certificate"),
         ("SUBSTRATE_ENV_TLS_CLIENT_CERT", server_cert, "one PEM private key"),
         ("SUBSTRATE_ENV_TLS_CLIENT_CERT", tmp_path / "missing.pem", "missing.pem"),
@@ -318,3 +327,49 @@ async def test_channel_options_reach_secure_channel(tls_server, cert):
 async def test_invalid_credentials_type_raises():
     with pytest.raises(TypeError, match="grpc.ChannelCredentials"):
         Client("localhost:1", credentials="invalid")
+
+
+async def test_ca12_channel_options_precedence(ca_server, pki, monkeypatch):
+    """CA-12: explicit channel_options win over SUBSTRATE_ENV_TLS_SERVER_NAME."""
+    ca, _, _, _ = pki
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(ca))
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", "wrong.example")
+    client = Client(
+        f"https://{ca_server}",
+        channel_options=[("grpc.ssl_target_name_override", _SERVER_NAME)],
+    )
+    try:
+        assert await _server_info(client) == "auth="
+    finally:
+        await client.close()
+
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", _SERVER_NAME)
+    await _fails(
+        Client(
+            f"https://{ca_server}",
+            channel_options=[("grpc.ssl_target_name_override", "wrong.example")],
+        )
+    )
+
+
+async def test_ca12_unsupported_endpoint_scheme():
+    """CA-12: an endpoint with an unsupported scheme fails at construction while gRPC schemes keep working."""
+    for bad in (
+        "HTTPS://localhost:1",
+        "HTTP://localhost:1",
+        "Https://localhost:1",
+        "grpcs://localhost:1",
+        "tls://localhost:1",
+        " https://localhost:1",
+    ):
+        with pytest.raises(ValueError, match="unsupported scheme"):
+            Client(bad)
+
+    for ok in (
+        "dns:///localhost:1",
+        "passthrough:///bufconn",
+        "unix:///tmp/ate-env-test.sock",
+        "https://dns:///localhost:1",
+    ):
+        client = Client(ok)
+        await client.close()

@@ -140,6 +140,19 @@ func TestCA12GoClientHTTPS(t *testing.T) {
 	if _, err := serverInfo(t, env.ClientOptions{Endpoint: "https://" + plainAddr}); err == nil {
 		t.Error("https:// to the plaintext server succeeded, want a handshake error")
 	}
+	for _, bad := range []string{"HTTPS://" + tlsAddr, "HTTP://" + plainAddr, "grpcs://" + tlsAddr, "tls://" + tlsAddr, " https://" + tlsAddr} {
+		if _, err := env.NewClient(env.ClientOptions{Endpoint: bad}); err == nil || !strings.Contains(err.Error(), "unsupported scheme") {
+			t.Errorf("NewClient(%q) = %v, want unsupported scheme error", bad, err)
+		}
+	}
+	for _, ok := range []string{"dns:///" + plainAddr, "passthrough:///bufconn", "unix:///tmp/ate-env-test.sock", "https://dns:///" + tlsAddr} {
+		c, err := env.NewClient(env.ClientOptions{Endpoint: ok})
+		if err != nil {
+			t.Errorf("NewClient(%q) = %v, want nil", ok, err)
+			continue
+		}
+		_ = c.Close()
+	}
 }
 
 // TestCA12GoClientTLSConfig checks CA-12 for ClientOptions.TLSConfig: it

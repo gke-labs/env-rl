@@ -58,6 +58,11 @@ func (c countingCreates) CreateEnvironment(context.Context, *ateenvv1alpha.Creat
 	return nil, status.Error(codes.InvalidArgument, "refused by the test")
 }
 
+func (c countingCreates) EnsureImageTemplate(context.Context, *ateenvv1alpha.EnsureImageTemplateRequest) (*ateenvv1alpha.ImageStatus, error) {
+	c.n.Add(1)
+	return nil, status.Error(codes.InvalidArgument, "refused by the test")
+}
+
 // TestCA12SWEBenchLoaderTLSFlags checks CA-12 for swebench-loader: with an
 // https:// -endpoint, -tls-ca-file and -tls-server-name set the roots and
 // the name the client of ate-env-api verifies: runCmd completes a handshake
@@ -192,6 +197,38 @@ func TestCA12SWEBenchLoaderTLSFlags(t *testing.T) {
 			"-endpoint", "127.0.0.1:1", "-tls-ca-file", trust}, &stderr)
 		if err == nil || !strings.Contains(err.Error(), "https://") {
 			t.Fatalf("preflight -tls-ca-file with a plaintext -endpoint = %v, want an error that names https://", err)
+		}
+	})
+
+	t.Run("preflight over TLS", func(t *testing.T) {
+		runPreflight := func(t *testing.T, flags ...string) (int32, error) {
+			t.Helper()
+			pdir, _, plan, _ := preflightRunFixture(t)
+			testPreflightBackend = nil
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var nOK atomic.Int32
+			srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{ca.Server(t, name)}})))
+			ateenvv1alpha.RegisterEnvironmentServiceServer(srv, countingCreates{n: &nOK})
+			go srv.Serve(lis)
+			defer srv.Stop()
+			var stderr bytes.Buffer
+			args := append([]string{
+				"-plan", plan,
+				"-events-dir", filepath.Join(pdir, "events"),
+				"-endpoint", "https://" + lis.Addr().String(),
+				"-golden", "fail",
+			}, flags...)
+			runErr := preflightCmd(args, &stderr)
+			return nOK.Load(), runErr
+		}
+		if ok, err := runPreflight(t, "-tls-ca-file", trust, "-tls-server-name", name); ok == 0 {
+			t.Fatalf("preflight reached %d RPCs over TLS with -tls-ca-file and -tls-server-name, want >= 1 (err: %v)", ok, err)
+		}
+		if ok, _ := runPreflight(t); ok != 0 {
+			t.Fatalf("preflight reached %d RPCs over TLS without TLS flags, want 0", ok)
 		}
 	})
 }

@@ -147,7 +147,7 @@ to send no token even when the variable is set.
 An `https://` URL uses TLS with the system roots, and `host:port` or an
 `http://` URL is plaintext, as in the Go client and the CLI. For an
 `https://` URL, three variables, also read by the `ate-env` CLI, change the
-TLS. The client reads the files once, when it is created:
+TLS. The client reads the files when it is created, not on later calls:
 
 - `SUBSTRATE_ENV_TLS_CA_FILE`: a PEM trust bundle that replaces the system
   roots.

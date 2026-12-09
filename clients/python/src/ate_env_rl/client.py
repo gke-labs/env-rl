@@ -80,7 +80,17 @@ __all__ = ["Client", "DEFAULT_ATESPACE"]
 DEFAULT_ATESPACE = "ate-env"
 
 
+_SUPPORTED_SCHEMES = frozenset({"http", "https", "dns", "passthrough", "unix"})
+
+
 def _normalize_target(endpoint: str) -> str:
+    if "://" in endpoint:
+        scheme = endpoint.split("://", 1)[0]
+        if scheme not in _SUPPORTED_SCHEMES:
+            raise ValueError(
+                f"ate_env_rl: endpoint {endpoint!r} has unsupported scheme {scheme!r} "
+                "(use http://, https://, host:port, dns:///, passthrough:/// or unix:///)"
+            )
     target = endpoint.rstrip("/")
     for prefix in ("http://", "https://"):
         if target.startswith(prefix):
@@ -239,6 +249,10 @@ def _tls_from_env(endpoint: str) -> tuple[grpc.ChannelCredentials | None, list[t
     if ca_file := values[_TLS_CA_FILE_ENV]:
         root = _read_tls_file(_TLS_CA_FILE_ENV, ca_file)
         certs = [block for kind, block in _pem_blocks(root) if kind == b"CERTIFICATE"]
+        if not certs:
+            raise ValueError(
+                f"ate_env_rl: {_TLS_CA_FILE_ENV} {ca_file} holds no PEM certificate"
+            )
         try:
             # Parses the bundle as the Go client does, so a bad file fails
             # here and not at the first call.
@@ -323,7 +337,10 @@ class Client:
         channel_options are gRPC channel arguments for a channel the client
         creates (for example ``("grpc.use_local_subchannel_pool", 1)`` to
         give the channel its own TCP connection). They are ignored when
-        channel is given.
+        channel is given. Explicit ``channel_options`` entries come before
+        options from ``SUBSTRATE_ENV_TLS_*``, so an explicit
+        ``grpc.ssl_target_name_override`` wins over
+        ``SUBSTRATE_ENV_TLS_SERVER_NAME``.
 
         Without credentials, an https:// endpoint uses TLS with the system
         roots, and an http:// endpoint or a bare host:port is plaintext, as in
@@ -333,8 +350,8 @@ class Client:
         must hold instead of the endpoint's host, and
         ``SUBSTRATE_ENV_TLS_CLIENT_CERT`` (a PEM credential bundle: the
         certificate chain and the key in one file) is the client certificate.
-        The files are read once, here. One of these variables with a plaintext
-        endpoint raises ValueError.
+        The files are read here during construction, not on later calls. One
+        of these variables with a plaintext endpoint raises ValueError.
 
         credentials sets the TLS of the client's own channel instead, for
         example ``grpc.ssl_channel_credentials(root_certificates=...)``, also
@@ -386,7 +403,7 @@ class Client:
             tls_options: list[tuple[str, Any]] = []
             if credentials is None:
                 credentials, tls_options = _tls_from_env(endpoint.rstrip("/"))
-            options = tls_options + list(channel_options or []) or None
+            options = list(channel_options or []) + tls_options or None
             if credentials is not None:
                 self._channel = grpc.aio.secure_channel(
                     target, credentials, options=options, interceptors=interceptors or None

@@ -193,6 +193,15 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		return nil, errors.New("env: ClientOptions.TLSConfig cannot be set with GRPCConn")
 	}
 	endpoint := strings.TrimRight(opts.Endpoint, "/")
+	if opts.GRPCConn == nil && endpoint != "" {
+		if scheme, _, ok := strings.Cut(endpoint, "://"); ok {
+			switch scheme {
+			case "http", "https", "dns", "passthrough", "unix":
+			default:
+				return nil, fmt.Errorf("env: endpoint %q has unsupported scheme %q (use http://, https://, host:port, dns:///, passthrough:/// or unix:///)", opts.Endpoint, scheme)
+			}
+		}
+	}
 	if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") && endpoint != "" {
 		endpoint = "http://" + endpoint
 	}
