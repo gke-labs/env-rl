@@ -789,8 +789,20 @@ func (s *Server) StartProcess(ctx context.Context, req *ateenvv1alpha.StartProce
 		return nil, err
 	}
 	if !s.ReactiveWake {
-		defer closeFn()
-		return ateenvv1alpha.NewProcessServiceClient(conn).StartProcess(outCtx, req)
+		// Retry transient router/control-plane AssignWorker prerequisite races
+		// that occur before the guest ever sees StartProcess (safe to retry).
+		const maxStartAssignRetries = 3
+		for attempt := 0; ; attempt++ {
+			resp, serr := ateenvv1alpha.NewProcessServiceClient(conn).StartProcess(outCtx, req)
+			closeFn()
+			if serr == nil || ctx.Err() != nil || attempt >= maxStartAssignRetries || !isTransientAssignWorkerUnavailable(serr) {
+				return resp, serr
+			}
+			conn, outCtx, closeFn, _, err = s.guestSession(ctx, atespace, envID, true)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	reqSend := proto.Clone(req).(*ateenvv1alpha.StartProcessRequest)

@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/tls"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -269,4 +270,88 @@ func TestGuestCallRunningBudgetStartsAtRunning(t *testing.T) {
 	if elapsed := time.Since(start); elapsed < 4400*time.Millisecond {
 		t.Errorf("call returned after %s, before the guest was listening", elapsed)
 	}
+}
+
+// When ReactiveWake is off, StartProcess still retries bounded transient
+// router/control-plane "AssignWorker prerequisite not met" errors (which are
+// rejected before reaching the guest) and succeeds once the race clears.
+func TestStartProcessRetriesTransientAssignWorkerUnavailable(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.srv.ReactiveWake = false
+	envCtx := registerGuest(t, te, "assign-race")
+	te.control.SetState("assign-race", ateapipb.ActorState_ACTOR_STATE_RUNNING)
+
+	// guestSession probes once before each StartProcess attempt; fail the
+	// StartProcess calls on attempts 1 and 2, succeed on attempt 3.
+	var calls atomic.Int32
+	te.router.NotRunningBody = func(string) string {
+		return "actor ate-env/assign-race unavailable: AssignWorker prerequisite not met"
+	}
+	te.router.Running = func(string) bool {
+		n := calls.Add(1)
+		// Probe calls are odd (1, 3, 5); StartProcess calls are even (2, 4, 6).
+		return n%2 == 1 || n >= 6
+	}
+
+	proc, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{Command: []string{"sh", "-c", "echo ok"}})
+	if err != nil {
+		t.Fatalf("StartProcess should succeed after transient AssignWorker races: %v", err)
+	}
+	if proc.GetProcessId() == "" {
+		t.Fatal("StartProcess returned empty process id")
+	}
+	if got := calls.Load(); got != 6 {
+		t.Errorf("router checks = %d, want 6 (3 probe + 3 StartProcess attempts)", got)
+	}
+}
+
+// Transient AssignWorker retries are bounded (1 initial + 3 retries = 4 total)
+// and non-AssignWorker Unavailable errors are not retried when !ReactiveWake.
+func TestStartProcessAssignWorkerRetryBoundsAndFilter(t *testing.T) {
+	t.Run("stops after max retries", func(t *testing.T) {
+		te := newFullTestEnv(t)
+		te.srv.ReactiveWake = false
+		envCtx := registerGuest(t, te, "assign-stuck")
+		te.control.SetState("assign-stuck", ateapipb.ActorState_ACTOR_STATE_RUNNING)
+
+		var calls atomic.Int32
+		te.router.NotRunningBody = func(string) string {
+			return "actor ate-env/assign-stuck unavailable: AssignWorker prerequisite not met"
+		}
+		te.router.Running = func(string) bool {
+			// Probes (odd calls) succeed; every StartProcess (even call) hits AssignWorker error.
+			return calls.Add(1)%2 == 1
+		}
+
+		_, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{Command: []string{"true"}})
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("code = %v (%v), want Unavailable", status.Code(err), err)
+		}
+		if got := calls.Load(); got != 8 {
+			t.Errorf("router checks = %d, want 8 (4 probe + 4 StartProcess attempts)", got)
+		}
+	})
+
+	t.Run("does not retry other Unavailable errors", func(t *testing.T) {
+		te := newFullTestEnv(t)
+		te.srv.ReactiveWake = false
+		envCtx := registerGuest(t, te, "other-unavail")
+		te.control.SetState("other-unavail", ateapipb.ActorState_ACTOR_STATE_RUNNING)
+
+		var calls atomic.Int32
+		te.router.NotRunningBody = func(string) string {
+			return "actor ate-env/other-unavail unavailable: backend connection reset"
+		}
+		te.router.Running = func(string) bool {
+			return calls.Add(1)%2 == 1
+		}
+
+		_, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{Command: []string{"true"}})
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("code = %v (%v), want Unavailable", status.Code(err), err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Errorf("router checks = %d, want 2 (1 probe + 1 StartProcess attempt, no retry)", got)
+		}
+	})
 }

@@ -487,6 +487,17 @@ func (s *Server) noCapacityLeft(since time.Time) time.Duration {
 	return max(s.WakeNoCapacityGrace-time.Since(since), time.Millisecond)
 }
 
+// isTransientAssignWorkerUnavailable reports a router/control-plane race where
+// the actor lost or has not yet finished worker assignment between ensureAwake
+// and StartProcess. Because the RPC was rejected before reaching the guest, it
+// is safe to re-wake and retry StartProcess.
+func isTransientAssignWorkerUnavailable(err error) bool {
+	if status.Code(err) != codes.Unavailable {
+		return false
+	}
+	return strings.Contains(err.Error(), "AssignWorker prerequisite not met")
+}
+
 func shortState(st ateapipb.ActorState) string {
 	return strings.TrimPrefix(st.String(), "ACTOR_STATE_")
 }
