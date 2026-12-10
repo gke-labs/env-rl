@@ -2282,6 +2282,42 @@ func TestEG50ManifestEgressPolicyCacheTTL(t *testing.T) {
 	}
 }
 
+// TestWF18ManifestRouterPoolAndReactiveWake checks WF-18: --router-pool-size
+// and --reactive-wake each render the server flag of the same name in the
+// args of the ate-env-api container, 0 and false included, and leave it off
+// when unset. A negative pool size fails the command and prints no manifest.
+func TestWF18ManifestRouterPoolAndReactiveWake(t *testing.T) {
+	const pool, wake = "-router-pool-size", "-reactive-wake"
+	for _, tc := range []struct {
+		flags []string
+		want  []string
+	}{
+		{flags: nil},
+		{flags: []string{"--router-pool-size=4"}, want: []string{pool + "=4"}},
+		{flags: []string{"--router-pool-size=0"}, want: []string{pool + "=0"}},
+		{flags: []string{"--reactive-wake"}, want: []string{wake + "=true"}},
+		{flags: []string{"--reactive-wake=false"}, want: []string{wake + "=false"}},
+		{flags: []string{"--router-pool-size=8", "--reactive-wake"}, want: []string{pool + "=8", wake + "=true"}},
+	} {
+		var got []string
+		for _, arg := range apiArgs(t, tc.flags...) {
+			if strings.HasPrefix(arg, pool) || strings.HasPrefix(arg, wake) {
+				got = append(got, arg)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("manifest %v: ate-env-api args for the two settings = %v, want %v", tc.flags, got, tc.want)
+		}
+	}
+	out, err := runManifest(t, "--router-pool-size=-1")
+	if err == nil || !strings.Contains(err.Error(), "--router-pool-size") {
+		t.Errorf("--router-pool-size=-1: err %v, want one that names the flag", err)
+	}
+	if strings.Contains(out, "kind:") {
+		t.Errorf("--router-pool-size=-1 printed a manifest:\n%s", out)
+	}
+}
+
 // TestEG28ManifestDefaultEgressPolicy checks EG-28: with
 // --default-egress-policy-file, the manifest carries the file in a ConfigMap,
 // mounts it read-only into ate-env-api, passes its path to the server and

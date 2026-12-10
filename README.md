@@ -460,9 +460,10 @@ default covers the 120 s timeout of a `--sidecar-readyz` template plus three min
 raise it if you set a longer `--wakeup-timeout`. Otherwise the first guest call after a slow wake
 fails with `Unavailable`, and a retry succeeds once the environment is up. A deleted environment
 fails a guest call at once with `NotFound`. To pool router gRPC connections and skip that pre-flight
-wake probe on environments cached as awake, set `-router-pool-size` and `-reactive-wake` (or
-`ATE_ENV_ROUTER_POOL_SIZE` and `ATE_ENV_REACTIVE_WAKE` in the Deployment environment, since `ate-env
-manifest` does not render flags for them). With `-reactive-wake`, if an environment is suspended
+wake probe on environments cached as awake, set `-router-pool-size` and `-reactive-wake`:
+`ate-env manifest --router-pool-size` and `--reactive-wake` render them, and
+`ATE_ENV_ROUTER_POOL_SIZE` and `ATE_ENV_REACTIVE_WAKE` in the Deployment environment set them when
+the server flags are absent. With `-reactive-wake`, if an environment is suspended
 outside that `ate-env-api` replica, idempotent calls and `StartProcess` (to a guest with
 `start-request-id`) wake and retry, while the first `SignalProcess` (or `StartProcess` to an older
 guest) evicts the cache entry and returns `Unavailable`.
@@ -1138,7 +1139,9 @@ Flags:
       --pod-monitoring                              add a PodMonitoring (monitoring.googleapis.com/v1) that has Google Cloud Managed Service for Prometheus scrape the metrics port every 5s; needs --metrics-port and Managed Prometheus on the cluster. The pod keeps its prometheus.io annotations, so a cluster that also runs an annotation-based scraper scrapes the port twice
       --port-proxy-atespaces string                 comma-separated atespaces whose environments ate-env-api's port proxy forwards to, or * for any (defaults to ate-env)
       --port-proxy-host-suffix string               domain of two labels or more that turns on the hostname form of ate-env-api's port proxy: <port>-<id>.<domain> and <port>-<id>.<atespace>.<domain> reach an environment port; the manifest renders no Ingress, DNS record or certificate for it (off when empty)
+      --reactive-wake                               render ate-env-api's -reactive-wake: skip the wake probe before most guest calls to an environment that ate-env-api has cached as awake. After a suspend outside that ate-env-api replica, the first SignalProcess, or StartProcess to an older guest, returns Unavailable. Unset leaves the choice to the server: ATE_ENV_REACTIVE_WAKE when set, else false. Limits: docs/security/threat-model.md
       --replicas int32                              number of pre-warmed worker pods (per domain pool when --domains is set) (default 5)
+      --router-pool-size int                        render ate-env-api's -router-pool-size: the number of gRPC connections it keeps to the atenet router and shares between guest calls; 0 opens one connection per guest call. Unset leaves the choice to the server: ATE_ENV_ROUTER_POOL_SIZE when set, else 0
       --template string                             ActorTemplate name (default "default-template")
       --worker-image string                         digest-pinned worker image for the worker pool, e.g. ateworker-gvisor built from the Substrate repo
       --workerpool string                           WorkerPool name (defaults to <template>-workerpool)

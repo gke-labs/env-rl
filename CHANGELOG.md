@@ -7,6 +7,14 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env manifest` takes `--router-pool-size` and `--reactive-wake` and
+  renders `ate-env-api`'s `-router-pool-size` and `-reactive-wake` from them.
+  A deployment from the manifest can now pool its router connections and
+  skip the wake probe on environments cached as awake, with no edit of the
+  Deployment. Without the two flags the manifest is unchanged, and both
+  settings stay off (#142). With `--api-replicas` above 1, read the limits
+  of `-reactive-wake` for an environment that another replica suspends or
+  recreates (docs/security/threat-model.md).
 - Environment labels and `label_selector` behind `--environment-store=configmaps`:
   `CreateEnvironmentRequest.labels` attaches up to 32 immutable labels (1–63
   byte printable ASCII keys, <= 256 byte valid UTF-8 values), returned on
