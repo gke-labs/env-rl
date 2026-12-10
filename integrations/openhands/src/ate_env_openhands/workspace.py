@@ -38,12 +38,8 @@ Mirrors ``openhands.workspace.AgentSandboxWorkspace``: same lifecycle order
 ``cleanup()``. The agent-sandbox warm pool maps to ``template``; the task
 image, which agent-sandbox fixes in its SandboxTemplate, is a field here.
 
-With an ``https://`` proxy URL, the health wait, ``alive`` and the SDK's REST
-client use TLS with the context of ``ate_env_rl.tls_context_from_env``: the
-``SUBSTRATE_ENV_TLS_*`` roots, server name and client certificate. The SDK
-opens the event WebSocket with ``websockets.connect(ws_url)`` and no TLS
-argument, thus with Python's default context: the system roots (or
-``SSL_CERT_FILE``) and the URL's host.
+An ``https://`` proxy URL means TLS with ``ate_env_rl.tls_context_from_env``,
+except for the SDK's event WebSocket (see the README's Limits).
 """
 
 from __future__ import annotations
@@ -52,6 +48,7 @@ import asyncio
 import hashlib
 import hmac
 import logging
+import os
 import re
 import secrets
 import shlex
@@ -82,6 +79,9 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 DEFAULT_ATESPACE = "ate-env"
+
+# The ate_env_rl variable of the client certificate (see tls_context_from_env).
+_TLS_CLIENT_CERT_ENV = "SUBSTRATE_ENV_TLS_CLIENT_CERT"
 
 # The port proxy reads the caller's ate-env-api credential from this header
 # and does not forward it, so the agent-server's own credentials stay apart.
@@ -236,11 +236,31 @@ def _strip_userinfo_from_request(request: httpx.Request) -> None:
         request.url = request.url.copy_with(userinfo=b"")
 
 
-def _cert_failed(exc: BaseException) -> bool:
-    """Whether an httpx error comes from a server certificate that did not verify."""
+# TLS failures that waiting cannot change: https:// to a plaintext listener,
+# and a server that refuses the client certificate or its absence.
+_FINAL_TLS_REASONS = frozenset({
+    "WRONG_VERSION_NUMBER",
+    "TLSV13_ALERT_CERTIFICATE_REQUIRED",
+    "TLSV1_ALERT_UNKNOWN_CA",
+    "SSLV3_ALERT_BAD_CERTIFICATE",
+    "SSLV3_ALERT_CERTIFICATE_UNKNOWN",
+})
+
+
+def _tls_failed(exc: BaseException) -> bool:
+    """Whether an httpx error comes from a TLS handshake that a retry cannot fix.
+
+    A certificate that does not verify counts, and so do the reasons in
+    _FINAL_TLS_REASONS. A dropped connection (a port-forward that restarts)
+    does not.
+    """
     seen: BaseException | None = exc
-    while seen is not None:
+    for _ in range(10):  # the chain is short; the bound guards against a cycle
+        if seen is None:
+            return False
         if isinstance(seen, ssl.SSLCertVerificationError):
+            return True
+        if isinstance(seen, ssl.SSLError) and seen.reason in _FINAL_TLS_REASONS:
             return True
         seen = seen.__cause__ or seen.__context__
     return False
@@ -329,14 +349,15 @@ class AteEnvWorkspace(RemoteWorkspace):
     api_url: str = Field(
         default="127.0.0.1:7777",
         description="ate-env-api address, host:port or http(s) URL (gRPC and the port "
-        "proxy share its listener). https:// means TLS, with the SUBSTRATE_ENV_TLS_* "
-        "variables of ate_env_rl.Client.",
+        "proxy share its listener). https:// means TLS for gRPC, with the "
+        "SUBSTRATE_ENV_TLS_* variables of ate_env_rl.Client, and for the port proxy "
+        "unless proxy_url is set.",
     )
     proxy_url: str | None = Field(
         default=None,
         description="Base URL of the port proxy when it differs from api_url. https:// "
-        "means TLS, with the SUBSTRATE_ENV_TLS_* variables; one of them with a plaintext "
-        "proxy URL is an error.",
+        "means TLS, with the same SUBSTRATE_ENV_TLS_* variables as gRPC; one of them with "
+        "a plaintext proxy URL is an error.",
     )
     api_token: str | None = Field(
         default=None,
@@ -382,7 +403,7 @@ class AteEnvWorkspace(RemoteWorkspace):
         "pulls the image onto the node, minutes for a large image; later uses take "
         "seconds. Answers that waiting cannot change (400, 401, 403, 404 for a "
         "deleted environment, 410 or X-Env-State for a crashed or deleting one, and a "
-        "server certificate that does not verify) stop the wait at once.",
+        "TLS handshake that a retry cannot fix) stop the wait at once.",
     )
     delete_on_exit: bool | None = Field(
         default=None,
@@ -397,9 +418,6 @@ class AteEnvWorkspace(RemoteWorkspace):
     _created: bool = PrivateAttr(default=False)
     _attached: bool = PrivateAttr(default=False)
     _deleted: bool = PrivateAttr(default=False)
-    # TLS of the port proxy's httpx clients; None for a plaintext proxy URL.
-    # Only httpx clients share it: they all set the same ALPN protocols.
-    _tls: ssl.SSLContext | None = PrivateAttr(default=None)
 
     def model_post_init(self, context: Any) -> None:
         """Create or attach the environment, wait for the agent-server, initialize."""
@@ -418,7 +436,11 @@ class AteEnvWorkspace(RemoteWorkspace):
                              "`crane digest --platform linux/amd64 <ref>`")
         # Before the create: a SUBSTRATE_ENV_TLS_* variable with a plaintext
         # proxy URL, or a bad TLS file, fails here and leaves nothing behind.
-        self._tls = tls_context_from_env(_base_url(self.proxy_url or self.api_url))
+        self._verify()
+        if self.api_token and os.environ.get(_TLS_CLIENT_CERT_ENV, "").strip():
+            raise ValueError(
+                f"{_TLS_CLIENT_CERT_ENV} and api_token together: ate-env-api refuses a request "
+                "with a client certificate and an API credential (caller-auth CA-14)")
 
         if self.env_id is None:
             self._create()
@@ -507,7 +529,7 @@ class AteEnvWorkspace(RemoteWorkspace):
                 timeout=httpx.Timeout(connect=10.0, read=self.read_timeout, write=10.0, pool=10.0),
                 headers=self._headers,
                 limits=httpx.Limits(max_connections=self.max_connections),
-                verify=self._verify,
+                verify=self._verify(),
             )
         client = super().client
         if not getattr(client, "_ate_env_rest", False):
@@ -526,15 +548,19 @@ class AteEnvWorkspace(RemoteWorkspace):
         """Whether the agent-server answers /health, through the authenticated proxy."""
         try:
             resp = httpx.get(f"{self._rest_host}/health", headers=dict(self._headers),
-                             timeout=5.0, verify=self._verify)
+                             timeout=5.0, verify=self._verify())
         except httpx.HTTPError:
             return False
         return 200 <= resp.status_code < 300
 
-    @property
     def _verify(self) -> ssl.SSLContext | bool:
-        """httpx's verify for the port proxy: the TLS context, or the default."""
-        return self._tls if self._tls is not None else True
+        """httpx's verify for the port proxy: a new TLS context, or the default.
+
+        A new one for each httpx client, because httpx sets the ALPN protocols
+        of the context it gets. It reads the TLS files again, thus a client
+        made after a certificate rotation gets the new files.
+        """
+        return tls_context_from_env(_base_url(self.proxy_url or self.api_url)) or True
 
     @property
     def _headers(self) -> dict[str, str]:
@@ -670,13 +696,15 @@ class AteEnvWorkspace(RemoteWorkspace):
         the wait also reads the environment's state over gRPC, at most once
         each STATE_CHECK_INTERVAL, and stops on CRASHED, DELETING or a deleted
         environment: a proxy without that answer passes the router's 503 for
-        a crashed environment unchanged. A server certificate that does not
-        verify raises ConnectionError at once. Otherwise the last answer is in
+        a crashed environment unchanged. A TLS handshake that a retry cannot
+        fix (a certificate that does not verify, https:// to a plaintext
+        listener, a refused client certificate) raises ConnectionError at once. Otherwise the last answer is in
         the error when the deadline passes.
         """
         deadline = time.monotonic() + timeout
         url = f"{self._rest_host}/health"
         headers = dict(self._headers)
+        verify = self._verify()  # one context for this thread's requests
         last = "no attempt"
         next_state_check = 0.0
         while True:
@@ -690,14 +718,14 @@ class AteEnvWorkspace(RemoteWorkspace):
             # client timeout would only cut that hold short.
             budget = max(remaining, 1.0)
             try:
-                resp = httpx.get(url, headers=headers, verify=self._verify,
+                resp = httpx.get(url, headers=headers, verify=verify,
                                  timeout=httpx.Timeout(budget, connect=min(10.0, budget)))
             except httpx.HTTPError as exc:
                 last = f"{type(exc).__name__}: {exc}"
-                if _cert_failed(exc):
+                if _tls_failed(exc):
                     raise ConnectionError(
-                        f"the port proxy's certificate did not verify ({last}); check "
-                        "SUBSTRATE_ENV_TLS_CA_FILE and SUBSTRATE_ENV_TLS_SERVER_NAME") from exc
+                        f"TLS to the port proxy failed ({last}); check the URL's scheme and "
+                        "SUBSTRATE_ENV_TLS_CA_FILE, _SERVER_NAME and _CLIENT_CERT") from exc
             else:
                 code = resp.status_code
                 if 200 <= code < 300:

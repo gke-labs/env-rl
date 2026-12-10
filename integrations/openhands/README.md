@@ -210,26 +210,35 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   `pause()` and `resume()` keep the HTTP client open, thus a conversation that stays open across
   them can still send messages after `resume()`. The environment then does not stay suspended (see
   [Limits](#limits)).
-- TLS: with `https://` in `api_url` (and `proxy_url`, when set), gRPC calls, the health wait,
-  `alive` and the SDK's REST client use TLS. `SUBSTRATE_ENV_TLS_CA_FILE`,
-  `SUBSTRATE_ENV_TLS_SERVER_NAME` and `SUBSTRATE_ENV_TLS_CLIENT_CERT` set the roots, the name the
-  certificate must hold and a client certificate, as for `ate_env_rl.Client`. Over a port-forward
-  to a podcert deployment:
+- TLS: `https://` in `api_url` means TLS for gRPC, and for the port proxy unless `proxy_url` is set;
+  `https://` in `proxy_url` means TLS for the port proxy. Both read `SUBSTRATE_ENV_TLS_CA_FILE`,
+  `SUBSTRATE_ENV_TLS_SERVER_NAME` and `SUBSTRATE_ENV_TLS_CLIENT_CERT`, as `ate_env_rl.Client` does,
+  thus the two endpoints share one CA and one name. The health wait, `alive` and the SDK's REST
+  client use them. The SDK's event WebSocket does not (see [Limits](#limits)), so for a
+  `RemoteConversation` reach ate-env-api under a name its certificate holds. Over a port-forward to
+  a podcert deployment, write the servicedns trust bundle to `ca.pem` as in the
+  [top-level README](../../README.md), then:
 
   ```bash
-  export SUBSTRATE_ENV_TLS_CA_FILE=servicedns-ca.pem
-  export SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc
+  echo "127.0.0.1 ate-env-api.ate-env.svc" | sudo tee -a /etc/hosts
+  kubectl port-forward -n ate-env svc/ate-env-api 7777:7777 &
+  export SUBSTRATE_ENV_TLS_CA_FILE=ca.pem
+  # For the event WebSocket: the system roots plus the cluster CA.
+  cat /etc/ssl/certs/ca-certificates.crt ca.pem > roots-and-cluster.pem
+  export SSL_CERT_FILE=$PWD/roots-and-cluster.pem
   ```
 
   ```python
   AteEnvWorkspace(template="oh-agent-server", image=TASK_IMAGE,
-                  api_url="https://127.0.0.1:7777", api_key=SESSION_KEY)
+                  api_url="https://ate-env-api.ate-env.svc:7777", api_key=SESSION_KEY)
   ```
 
-  The constructor reads the files and fails with `ValueError`, before the create, on a file that
-  does not load or on one of the variables with a plaintext proxy URL. A certificate that does not
-  verify stops the health wait at once with `ConnectionError`. The event WebSocket of a
-  `RemoteConversation` does not get these settings (see [Limits](#limits)).
+  `SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc` with `https://127.0.0.1:7777` also works
+  for gRPC and REST, but a `RemoteConversation` then fails to open its event WebSocket. The
+  constructor fails with `ValueError` before the create on a TLS file that does not load, on one of
+  the variables with a plaintext proxy URL, and on `SUBSTRATE_ENV_TLS_CLIENT_CERT` with `api_token`
+  (ate-env-api refuses a request with both). A TLS handshake that a retry cannot fix stops the
+  health wait at once with `ConnectionError`.
 - `port_url(port)` is the proxy URL of another port in the same environment. A request to it from
   outside the SDK adds `proxy_headers()` (empty without `api_token`).
 - `get_secrets()` returns `LookupSecret` references that the agent-server answers itself: each names
@@ -549,11 +558,12 @@ changes to this package. They do not test those changes.
   ate-env-api whose port proxy checks port capabilities; an older one answers the event WebSocket
   401.
 - Over TLS, the SDK opens the event WebSocket with `websockets.connect(ws_url)` and no TLS argument
-  (openhands-sdk 1.55.0), thus with Python's default context. It trusts the system roots and checks
-  the URL's host. `SSL_CERT_FILE` can point it at the CA bundle; `SUBSTRATE_ENV_TLS_SERVER_NAME` and
-  the client certificate do not reach it. Over a port-forward to `127.0.0.1`, reach ate-env-api
-  under a name its certificate holds (for example an `/etc/hosts` entry for
-  `ate-env-api.ate-env.svc`), or a `RemoteConversation` fails to open its event WebSocket.
+  (openhands-sdk 1.55.0), thus with Python's default context. It trusts the system roots, or the
+  bundle in `SSL_CERT_FILE`, and checks the URL's host. `SSL_CERT_FILE` applies to the whole
+  process, so point it at the system roots plus the cluster CA. `SUBSTRATE_ENV_TLS_SERVER_NAME` and
+  the client certificate do not reach the WebSocket. Without `api_token`, the WebSocket also has no
+  port capability, thus a `RemoteConversation` needs `api_token`, and with it no client
+  certificate.
 - With a live `RemoteConversation`, `pause()` does not keep the environment suspended: the suspend
   breaks the event WebSocket, the SDK reconnects after about a second, and the proxy wakes the
   environment for that request. Thus a paused environment with a live conversation is a running

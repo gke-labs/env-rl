@@ -312,18 +312,21 @@ The implementing pull request adds `hypothesis` to the test extra of
   item 4), before the manifest default turns TLS on (`CA-22`). It uses
   `ate_env_rl.tls_context_from_env` (`CA-42`).
 - Pass rule: with `https://` in `proxy_url` (or `api_url`), the health wait, `alive` and the SDK's
-  REST client use the context of `tls_context_from_env`: `SUBSTRATE_ENV_TLS_CA_FILE` replaces the
+  REST client use contexts of `tls_context_from_env`: `SUBSTRATE_ENV_TLS_CA_FILE` replaces the
   system roots, `SUBSTRATE_ENV_TLS_SERVER_NAME` is the name the certificate must hold, and
-  `SUBSTRATE_ENV_TLS_CLIENT_CERT` is presented. A certificate that does not verify stops the health
-  wait at once with `ConnectionError`, and the workspace deletes the environment it created. One of
-  the variables with a plaintext proxy URL, or a TLS file that does not load, raises `ValueError`
-  before the create. Without `https://` and the variables, nothing changes.
+  `SUBSTRATE_ENV_TLS_CLIENT_CERT` is presented. A TLS handshake that a retry cannot fix stops the
+  health wait at once with `ConnectionError`, and the workspace deletes the environment it created.
+  One of the variables with a plaintext proxy URL, a TLS file that does not load, or a client
+  certificate with `api_token` raises `ValueError` before the create. Without `https://` and the
+  variables, nothing changes.
 - Not covered: the SDK opens the event WebSocket with `websockets.connect(ws_url)` and no TLS
-  argument (openhands-sdk 1.55.0), thus with Python's default context. It trusts the system roots or
-  `SSL_CERT_FILE` and checks the URL's host; `SUBSTRATE_ENV_TLS_SERVER_NAME` and the client
-  certificate do not reach it.
+  argument (openhands-sdk 1.55.0), thus with Python's default context (system roots or
+  `SSL_CERT_FILE`, the URL's host).
 - Tests, against the fake ate-env-api and port proxy serving TLS with a test CA's certificate for
   `ate-env-api.ate-env.svc` at `https://127.0.0.1:<port>`: `test_oh22_https_port_proxy`,
   `test_oh22_certificate_that_does_not_verify_stops_the_wait`,
   `test_oh22_tls_variable_with_a_plaintext_proxy_url`,
-  `test_oh22_bad_tls_file_fails_before_the_create`, `test_oh22_plaintext_stays_plaintext`.
+  `test_oh22_https_to_a_plaintext_proxy_stops_the_wait`,
+  `test_oh22_bad_tls_file_fails_before_the_create`, `test_oh22_client_certificate`,
+  `test_oh22_conversation_websocket_uses_the_default_context`,
+  `test_oh22_plaintext_stays_plaintext`, `test_oh22_rest_client_matches_the_sdk_client`.

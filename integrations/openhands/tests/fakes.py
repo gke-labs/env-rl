@@ -76,6 +76,7 @@ class FakeAteEnv:
     wakes: int = 0
     proxied: list[dict] = field(default_factory=list)
     received: list[dict] = field(default_factory=list)  # each request as the proxy got it
+    client_subjects: list[dict] = field(default_factory=list)  # client certificates, with client_ca
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def env_pb(self, env_id: str) -> env_pb2.Environment:
@@ -196,7 +197,10 @@ def _handler(state: FakeAteEnv):
 
         def _route(self):
             """(upstream, rest, headers to drop, record) for a request, or None once answered."""
+            peer = getattr(self.connection, "getpeercert", lambda: None)()
             with state.lock:
+                if peer:
+                    state.client_subjects.append(dict(x[0] for x in peer["subject"]))
                 state.received.append({"method": self.command, "path": self.path,
                                        "headers": dict(self.headers.items())})
             if state.refuse is not None:
@@ -314,18 +318,25 @@ def _handler(state: FakeAteEnv):
     return Handler
 
 
+class _QuietServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address) -> None:
+        pass  # a failed TLS handshake is a test's expected outcome
+
+
 @contextlib.contextmanager
 def serve(
     state: FakeAteEnv | None = None,
     tls: tuple[str, str] | None = None,
     proxy_tls: tuple[str, str] | None = None,
+    client_ca: str | None = None,
 ) -> Iterator[tuple[str, FakeAteEnv]]:
     """Run the fake API (gRPC) and port proxy (HTTP) on one loopback port each.
 
     Yields ``(api_url, state)``; the proxy URL is ``state.proxy_url``. With
     ``tls`` (the paths of a PEM certificate and its key), both serve TLS and
     both URLs are ``https://``. ``proxy_tls`` gives the proxy another
-    certificate.
+    certificate. With ``client_ca``, the proxy requires a client certificate
+    from that CA and records its subject in ``state.client_subjects``.
     """
     proxy_tls = proxy_tls or tls
     state = state or FakeAteEnv()
@@ -344,12 +355,15 @@ def serve(
         return server, port
 
     server, grpc_port = runner.run(start())
-    proxy = ThreadingHTTPServer(("127.0.0.1", 0), _handler(state))
+    proxy = _QuietServer(("127.0.0.1", 0), _handler(state))
     proxy.daemon_threads = True
     scheme = "http"
     if proxy_tls is not None:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(*proxy_tls)
+        if client_ca is not None:
+            ctx.load_verify_locations(cafile=client_ca)
+            ctx.verify_mode = ssl.CERT_REQUIRED
         # The handshake runs in the request thread, so a client that fails it
         # does not hold the accept loop.
         proxy.socket = ctx.wrap_socket(proxy.socket, server_side=True,
