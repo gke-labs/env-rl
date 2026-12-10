@@ -63,7 +63,7 @@ RUN case "${TARGETARCH}" in \
     mkdir -p /tmp/oh; \
     tar -xzf "/tmp/${f}" -C /tmp/oh
 
-FROM ghcr.io/astral-sh/uv:0.13.12@sha256:9a080616fc96583cc7014041433121eec66b0e00d255a25b4d9ba81397716fbb AS uv
+FROM ghcr.io/astral-sh/uv:0.13.14@sha256:c27ad011934a5ce853963fef628d402706dac38f6621bf9ccdae416e8fb225e8 AS uv
 
 # Debian 13. Its own glibc does not matter: uv selects wheels for the target
 # platform, and the slim image has no compiler, so a native package without a
