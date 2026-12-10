@@ -2,9 +2,9 @@
 
 Status: describes `main` at `40d7ef88` (2026-11-12). Met: OH-1 to OH-4 and OH-6 to OH-9. Out of
 scope: OH-5 (D-5). Stretch, not started: OH-10, OH-11. Open, not run: OH-12, OH-13. Follow-up:
-OH-14. Open: OH-22. The live criteria were measured from 2026-10-26 to 2026-10-27 on the plan's
-branch heads, combined before they merged (the "combined states" below); merged `main` has not been
-run live since (OH-12). [test-plan.md](./test-plan.md) says how to re-run each criterion.
+OH-14. OH-22 is met by #177. The live criteria were measured from 2026-10-26 to 2026-10-27 on the
+plan's branch heads, combined before they merged (the "combined states" below); merged `main` has
+not been run live since (OH-12). [test-plan.md](./test-plan.md) says how to re-run each criterion.
 Lost-sandbox criteria (`OH-15` to `OH-21`) describe `main` at `3d004b32` (2026-12-10) and are open
 (issue #139). Their unit tests live in `integrations/openhands/tests/test_workspace.py`.
 
@@ -47,7 +47,7 @@ Conventions:
 | OH-12 | Merged `main` passes the live regression on the test cluster                                                      | open, not run            | —                                                                                                                                                                   |
 | OH-13 | OH-2, OH-3, OH-4 and OH-12 pass on Substrate `274605f1`                                                           | open, not run            | —                                                                                                                                                                   |
 | OH-14 | Code in an environment cannot read the agent-server session key, also through `/proc`                             | follow-up                | #268 removed the key from commands; the `/proc` read remains                                                                                                        |
-| OH-22 | With an `https://` proxy URL, the workspace uses TLS to the port proxy with the `SUBSTRATE_ENV_TLS_*` settings    | open                     | `test_oh22_*` in `integrations/openhands/tests/test_tls.py` (see OH-22 below)                                                                                       |
+| OH-22 | With an `https://` proxy URL, the workspace uses TLS to the port proxy with the `SUBSTRATE_ENV_TLS_*` settings    | met by #177              | `test_oh22_*` in `integrations/openhands/tests/test_tls.py` (see OH-22 below)                                                                                       |
 
 Lost-sandbox unit criteria (`OH-15` to `OH-21`) sit in the [Lost sandbox](#lost-sandbox) table
 below.
