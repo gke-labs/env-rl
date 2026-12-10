@@ -2538,3 +2538,54 @@ func TestRunCmdWakeWidthFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadScheduleTrajectories(t *testing.T) {
+	dir := t.TempDir()
+	trajDir := filepath.Join(dir, "trajectories")
+	if err := os.MkdirAll(trajDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	yamlA := "name: traj_a\nsteps:\n  - name: s1\n    run: echo a\n"
+	if err := os.WriteFile(filepath.Join(trajDir, "traj_a.yaml"), []byte(yamlA), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	schedPath := filepath.Join(dir, "schedule.json")
+
+	sched := &schema.Schedule{
+		Jobs: []schema.ScheduledJob{{
+			Job: "job1",
+			Steps: []schema.ScheduledStep{{
+				Step: 1,
+				Tasks: []schema.ScheduledTask{
+					{InstanceID: "inst-a", Image: "img:a", Trajectory: "traj_a"},
+					{InstanceID: "inst-b", Image: "img:b", Trajectory: "missing_traj"},
+					{InstanceID: "inst-c", Image: "img:c"},
+				},
+			}},
+		}},
+	}
+	got, err := loadScheduleTrajectories(schedPath, sched, map[string]string{"K": "V"})
+	if err != nil {
+		t.Fatalf("loadScheduleTrajectories() error = %v", err)
+	}
+	if len(got) != 1 || got["traj_a"] == nil {
+		t.Fatalf("got = %v, want only traj_a", got)
+	}
+	if got["traj_a"].Vars["K"] != "V" {
+		t.Fatalf("Vars[K] = %q, want V", got["traj_a"].Vars["K"])
+	}
+
+	// Reject path traversal in task trajectory names.
+	badSched := &schema.Schedule{
+		Jobs: []schema.ScheduledJob{{
+			Job: "job1",
+			Steps: []schema.ScheduledStep{{
+				Step:  1,
+				Tasks: []schema.ScheduledTask{{InstanceID: "inst-x", Image: "img:x", Trajectory: "../escape"}},
+			}},
+		}},
+	}
+	if _, err := loadScheduleTrajectories(schedPath, badSched, nil); err == nil || !strings.Contains(err.Error(), "invalid path") {
+		t.Fatalf("bad trajectory name err = %v, want invalid path error", err)
+	}
+}

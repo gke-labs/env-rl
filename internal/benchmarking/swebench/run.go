@@ -184,7 +184,14 @@ type Config struct {
 	// workloads the way a training step mixes task shapes. Trajectory is the
 	// first of them.
 	Trajectories []*Trajectory
-	Seed         int64
+	// TrajectoriesByName maps ScheduledTask.Trajectory names to their loaded
+	// Trajectory definitions (e.g. per-rollout trajectories emitted by
+	// convert-trace into trajectories/<name>.yaml). When a scheduled task sets
+	// Trajectory and a matching entry exists here (or in Trajectories by Name),
+	// runScheduledSteps replays that trajectory instead of falling back to the
+	// global Trajectory / Trajectories mix.
+	TrajectoriesByName map[string]*Trajectory
+	Seed               int64
 }
 
 // trajectoryNames joins the names of the run's trajectories.
@@ -874,6 +881,27 @@ func (tp *trajectoryPicker) next(in Instance) (*Trajectory, error) {
 	if tp.pick != nil {
 		source = tp.r.cfg.Trajectories[tp.pick.Intn(len(tp.r.cfg.Trajectories))]
 	}
+	return tp.render(source, in)
+}
+
+// forTask resolves a ScheduledTask's explicit Trajectory name against
+// TrajectoriesByName (and Trajectories by Name), falling back to next(in) when
+// name is empty or unmatched.
+func (tp *trajectoryPicker) forTask(name string, in Instance) (*Trajectory, error) {
+	if name != "" {
+		if source := tp.r.cfg.TrajectoriesByName[name]; source != nil {
+			return tp.render(source, in)
+		}
+		for _, t := range tp.r.cfg.Trajectories {
+			if t != nil && t.Name == name {
+				return tp.render(t, in)
+			}
+		}
+	}
+	return tp.next(in)
+}
+
+func (tp *trajectoryPicker) render(source *Trajectory, in Instance) (*Trajectory, error) {
 	byInstance := tp.rendered[source]
 	if byInstance == nil {
 		byInstance = make(map[string]*Trajectory)
@@ -1518,7 +1546,7 @@ func (r *runner) runScheduledSteps(ctx context.Context) error {
 				inst = Instance{InstanceID: tk.InstanceID, Image: tk.Image}
 			}
 			stepInsts[i] = inst
-			stepTrajs[i], stepRenderErrs[i] = tp.next(inst)
+			stepTrajs[i], stepRenderErrs[i] = tp.forTask(tk.Trajectory, inst)
 		}
 
 		active := make([]*WorkingSetEntry, len(st.Tasks))

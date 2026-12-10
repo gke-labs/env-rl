@@ -1273,8 +1273,13 @@ func runCmd(args []string) (retErr error) {
 	traj := trajs[0]
 
 	var sched *schema.Schedule
+	var trajsByName map[string]*swebench.Trajectory
 	if *schedulePath != "" {
 		sched, err = swebench.ReadSchedule(*schedulePath)
+		if err != nil {
+			return err
+		}
+		trajsByName, err = loadScheduleTrajectories(*schedulePath, sched, vars)
 		if err != nil {
 			return err
 		}
@@ -1304,41 +1309,42 @@ func runCmd(args []string) (retErr error) {
 		slog.Int("environments", environments), slog.Int("width", *width), slog.Int("steps", *steps),
 		slog.String("park", *park), slog.String("trajectory", *trajectory), slog.String("out", *out))
 	cfg := swebench.Config{
-		RunID:         *runID,
-		Dataset:       *dataset,
-		Instances:     selected,
-		Trajectory:    traj,
-		Trajectories:  trajs,
-		Seed:          *seed,
-		Logger:        log,
-		Mode:          swebench.Mode(*mode),
-		Strategy:      swebench.Strategy(*strategy),
-		WindowSize:    *windowSize,
-		Width:         *width,
-		CreateWidth:   *createWidth,
-		WakeWidth:     *wakeWidth,
-		ArrivalRate:   *arrivalRate,
-		TasksPerImage: *tasksPerImage,
-		TaskOrder:     *taskOrder,
-		DomainWidth:   *domainWidth,
-		Rollouts:      *rollouts,
-		Steps:         *steps,
-		Park:          swebench.Park(*park),
-		ImagesPerStep: *imagesPerStep,
-		ParkEach:      *parkEach,
-		Schedule:      sched,
-		TasksPerStep:  *tasksPerStep,
-		GroupSize:     *groupSize,
-		StepPause:     *stepPause,
-		Prefetch:      *prefetch,
-		CreateTimeout: *createTimeout,
-		StepTimeout:   *stepTimeout,
-		WakeBudget:    *wakeBudget,
-		WakeBackoff:   *wakeBackoff,
-		Keep:          *keep,
-		Adopt:         *adopt,
-		Labels:        labels,
-		Invocation:    ownLabels(*dataset, *connections, *deleteRate, *baseTemplate, *excludeFile, *placementPath, exclude, ids, effective),
+		RunID:              *runID,
+		Dataset:            *dataset,
+		Instances:          selected,
+		Trajectory:         traj,
+		Trajectories:       trajs,
+		TrajectoriesByName: trajsByName,
+		Seed:               *seed,
+		Logger:             log,
+		Mode:               swebench.Mode(*mode),
+		Strategy:           swebench.Strategy(*strategy),
+		WindowSize:         *windowSize,
+		Width:              *width,
+		CreateWidth:        *createWidth,
+		WakeWidth:          *wakeWidth,
+		ArrivalRate:        *arrivalRate,
+		TasksPerImage:      *tasksPerImage,
+		TaskOrder:          *taskOrder,
+		DomainWidth:        *domainWidth,
+		Rollouts:           *rollouts,
+		Steps:              *steps,
+		Park:               swebench.Park(*park),
+		ImagesPerStep:      *imagesPerStep,
+		ParkEach:           *parkEach,
+		Schedule:           sched,
+		TasksPerStep:       *tasksPerStep,
+		GroupSize:          *groupSize,
+		StepPause:          *stepPause,
+		Prefetch:           *prefetch,
+		CreateTimeout:      *createTimeout,
+		StepTimeout:        *stepTimeout,
+		WakeBudget:         *wakeBudget,
+		WakeBackoff:        *wakeBackoff,
+		Keep:               *keep,
+		Adopt:              *adopt,
+		Labels:             labels,
+		Invocation:         ownLabels(*dataset, *connections, *deleteRate, *baseTemplate, *excludeFile, *placementPath, exclude, ids, effective),
 	}
 	// The checks Run makes before it touches the API, here so -dry-run makes
 	// them too: the run id, the longest actor name against Substrate's 63
@@ -1946,4 +1952,54 @@ func reportArms(arms armFlags, jsonOut string, w io.Writer) error {
 		return os.WriteFile(jsonOut, b, 0o644)
 	}
 	return nil
+}
+
+// loadScheduleTrajectories loads per-task trajectory YAML files referenced by
+// ScheduledTask.Trajectory from the sibling trajectories/ directory next to
+// schedulePath (the layout written by convert-trace). Missing sibling files
+// are skipped so schedules that rely on the global -trajectory flag continue
+// to work unchanged.
+func loadScheduleTrajectories(schedulePath string, sched *schema.Schedule, vars map[string]string) (map[string]*swebench.Trajectory, error) {
+	if sched == nil {
+		return nil, nil
+	}
+	trajDir := filepath.Join(filepath.Dir(schedulePath), "trajectories")
+	info, err := os.Stat(trajDir)
+	if err != nil || !info.IsDir() {
+		return nil, nil
+	}
+	out := make(map[string]*swebench.Trajectory)
+	for _, job := range sched.Jobs {
+		for _, st := range job.Steps {
+			for _, tk := range st.Tasks {
+				name := strings.TrimSpace(tk.Trajectory)
+				if name == "" {
+					continue
+				}
+				if _, loaded := out[name]; loaded {
+					continue
+				}
+				if strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, "..") {
+					return nil, fmt.Errorf("schedule task trajectory %q contains invalid path characters", name)
+				}
+				p := filepath.Join(trajDir, name+".yaml")
+				if _, statErr := os.Stat(p); statErr != nil {
+					if os.IsNotExist(statErr) {
+						continue
+					}
+					return nil, fmt.Errorf("stat schedule trajectory %s: %w", p, statErr)
+				}
+				t, loadErr := swebench.LoadTrajectory(p)
+				if loadErr != nil {
+					return nil, fmt.Errorf("load schedule trajectory %s: %w", p, loadErr)
+				}
+				t.Vars = vars
+				out[name] = t
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }

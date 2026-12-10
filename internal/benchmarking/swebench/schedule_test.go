@@ -16,11 +16,15 @@ package swebench
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/agent-substrate/env/internal/benchmarking/schema"
 )
@@ -217,5 +221,101 @@ func TestResolveScheduleDeterminismAndPrefetchSetDiff(t *testing.T) {
 	}
 	if len(readBack.Jobs) != len(s1.Jobs) || readBack.ScenarioName != s1.ScenarioName {
 		t.Fatalf("ReadSchedule mismatch: got %+v", readBack)
+	}
+}
+
+type cmdRecordingSandbox struct {
+	backend *cmdRecordingBackend
+}
+
+func (s *cmdRecordingSandbox) Run(_ context.Context, command string, _ time.Duration) (Result, error) {
+	s.backend.mu.Lock()
+	s.backend.runs = append(s.backend.runs, command)
+	s.backend.mu.Unlock()
+	return Result{ExitCode: 0}, nil
+}
+func (s *cmdRecordingSandbox) WriteFile(_ context.Context, _ string, _ []byte, _ fs.FileMode) error {
+	return nil
+}
+func (s *cmdRecordingSandbox) Suspend(_ context.Context) error { return nil }
+func (s *cmdRecordingSandbox) Delete(_ context.Context) error  { return nil }
+
+type cmdRecordingBackend struct {
+	mu   sync.Mutex
+	runs []string
+}
+
+func (b *cmdRecordingBackend) Create(_ context.Context, _, _ string) (Sandbox, error) {
+	return &cmdRecordingSandbox{backend: b}, nil
+}
+func (b *cmdRecordingBackend) Delete(_ context.Context, _ string) error { return nil }
+
+func TestScheduledRunHonorsPerTaskTrajectory(t *testing.T) {
+	imgA := "us-docker.pkg.dev/proj/repo/img-a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	imgB := "us-docker.pkg.dev/proj/repo/img-b@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+	fallbackTraj := &Trajectory{
+		Name:  "fallback",
+		Steps: []Step{{Name: "run", Run: "echo fallback", Reward: true}},
+	}
+	trajA := &Trajectory{
+		Name:  "job-s1-env-a",
+		Steps: []Step{{Name: "run", Run: "echo from-traj-a", Reward: true}},
+	}
+	trajB := &Trajectory{
+		Name:  "job-s1-env-b",
+		Steps: []Step{{Name: "run", Run: "echo from-traj-b", Reward: true}},
+	}
+
+	sched := &schema.Schedule{
+		SchemaVersion: schema.SchemaVersion,
+		ScenarioName:  "per-task-traj",
+		Jobs: []schema.ScheduledJob{{
+			Job:        "job",
+			ParkPolicy: schema.ParkDelete,
+			Steps: []schema.ScheduledStep{{
+				Step: 1,
+				Tasks: []schema.ScheduledTask{
+					{InstanceID: "inst-a", Image: imgA, Trajectory: "job-s1-env-a", Rollout: 0},
+					{InstanceID: "inst-b", Image: imgB, Trajectory: "job-s1-env-b", Rollout: 1},
+					{InstanceID: "inst-c", Image: imgA, Trajectory: "", Rollout: 2},
+				},
+			}},
+		}},
+	}
+
+	fb := &cmdRecordingBackend{}
+	rec := NewRecorder(new(bytes.Buffer))
+	sum, err := Run(t.Context(), Config{
+		RunID:      "per-task-traj-run",
+		Backend:    fb,
+		Instances:  []Instance{{InstanceID: "inst-a", Image: imgA}, {InstanceID: "inst-b", Image: imgB}, {InstanceID: "inst-c", Image: imgA}},
+		Trajectory: fallbackTraj,
+		TrajectoriesByName: map[string]*Trajectory{
+			"job-s1-env-a": trajA,
+			"job-s1-env-b": trajB,
+		},
+		Recorder: rec,
+		Mode:     ModeSteps,
+		Width:    3,
+		Rollouts: 1,
+		Steps:    1,
+		Park:     ParkDelete,
+		Schedule: sched,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if sum.Tasks != 3 || sum.Failed != 0 {
+		t.Fatalf("unexpected summary: %+v", sum)
+	}
+	got := map[string]int{}
+	fb.mu.Lock()
+	for _, cmd := range fb.runs {
+		got[cmd]++
+	}
+	fb.mu.Unlock()
+	if got["echo from-traj-a"] != 1 || got["echo from-traj-b"] != 1 || got["echo fallback"] != 1 {
+		t.Fatalf("expected each task to execute its own trajectory, got commands: %v", got)
 	}
 }
