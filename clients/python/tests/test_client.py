@@ -722,3 +722,65 @@ async def test_eg16_empty_egress_policy_is_sent(fake_stack):
     assert not fakes.environments.last_create_request.HasField("egress_policy")
     stored = await client.set_egress_policy("deny", EgressPolicy())
     assert stored == EgressPolicyUpdate(policy=EgressPolicy())
+
+
+async def test_dns_target_enables_round_robin_by_default(monkeypatch):
+    """A dns:/// target (e.g. Kubernetes headless Service) automatically adds
+    grpc.lb_policy_name=round_robin unless the caller specifies one explicitly."""
+    calls: list[tuple[str, str, object]] = []
+    orig_insecure = grpc.aio.insecure_channel
+
+    def fake_insecure(target, options=None, interceptors=None):
+        calls.append(("insecure", target, options))
+        return orig_insecure("127.0.0.1:1")
+
+    def fake_secure(target, credentials, options=None, interceptors=None):
+        calls.append(("secure", target, options))
+        return orig_insecure("127.0.0.1:1")
+
+    monkeypatch.setattr(grpc.aio, "insecure_channel", fake_insecure)
+    monkeypatch.setattr(grpc.aio, "secure_channel", fake_secure)
+
+    c1 = Client("dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777")
+    await c1.close()
+    assert calls[-1] == (
+        "insecure",
+        "dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777",
+        [("grpc.lb_policy_name", "round_robin")],
+    )
+
+    c2 = Client(
+        "dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777",
+        credentials=grpc.ssl_channel_credentials(),
+        channel_options=[("grpc.max_receive_message_length", 1024)],
+    )
+    await c2.close()
+    assert calls[-1] == (
+        "secure",
+        "dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777",
+        [
+            ("grpc.max_receive_message_length", 1024),
+            ("grpc.lb_policy_name", "round_robin"),
+        ],
+    )
+
+    # Explicit caller lb_policy_name is respected and not overridden.
+    c3 = Client(
+        "dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777",
+        channel_options=[("grpc.lb_policy_name", "pick_first")],
+    )
+    await c3.close()
+    assert calls[-1] == (
+        "insecure",
+        "dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777",
+        [("grpc.lb_policy_name", "pick_first")],
+    )
+
+    # Non-dns:/// targets keep options=None when no channel_options are passed.
+    c4 = Client("ate-env-api.ate-env.svc.cluster.local:7777")
+    await c4.close()
+    assert calls[-1] == (
+        "insecure",
+        "ate-env-api.ate-env.svc.cluster.local:7777",
+        None,
+    )

@@ -674,6 +674,10 @@ class Client:
             options = list(channel_options or []) + tls_options
             if not any(k == "grpc.max_receive_message_length" for k, _ in options):
                 options.insert(0, ("grpc.max_receive_message_length", _MAX_GRPC_RECV_BYTES))
+            if target.startswith("dns:///") and not any(
+                k == "grpc.lb_policy_name" for k, _ in options
+            ):
+                options.append(("grpc.lb_policy_name", "round_robin"))
             if credentials is not None:
                 self._channel = grpc.aio.secure_channel(
                     target, credentials, options=options, interceptors=interceptors or None
