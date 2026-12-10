@@ -76,7 +76,7 @@ from .types import (
     _warm_probe_from_pb,
 )
 
-__all__ = ["Client", "DEFAULT_ATESPACE"]
+__all__ = ["Client", "DEFAULT_ATESPACE", "tls_context_from_env"]
 
 DEFAULT_ATESPACE = "ate-env"
 
@@ -396,7 +396,9 @@ def tls_context_from_env(endpoint: str) -> ssl.SSLContext | None:
       must hold, sent as SNI, instead of the URL's host. The returned context
       applies it to each connection made with it, so a caller passes only the
       context: ``httpx.Client(verify=ctx)``, ``websockets.connect(url, ssl=ctx)``
-      or ``aiohttp.TCPConnector(ssl=ctx)``.
+      or ``aiohttp.TCPConnector(ssl=ctx)``. Use the context only for
+      connections to ``ate-env-api``: any redirect or request to another host
+      is verified against that same name and fails.
 
     Build one context for each client: httpx sets the ALPN protocols of the
     context it gets. The files are read once, here; a rotated certificate
@@ -422,7 +424,10 @@ def tls_context_from_env(endpoint: str) -> ssl.SSLContext | None:
         ctx = named
     else:
         ctx = ssl.create_default_context(cadata=tls.root.decode() if tls.root else None)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     if tls.cert_file:
+        # _tls_env already verified the bundle on a throwaway context; this
+        # second load fails only if the file rotated or disappeared in between.
         _load_client_cert(ctx, tls.cert_file)
     return ctx
 

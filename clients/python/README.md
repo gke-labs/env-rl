@@ -168,8 +168,11 @@ HTTP and WebSocket clients of the port proxy get the same TLS from
 `tls_context_from_env(endpoint)`: an `ssl.SSLContext` built from those
 variables, with the same checks, or `None` for a plaintext endpoint. With
 `SUBSTRATE_ENV_TLS_SERVER_NAME`, the context sends and verifies that name on
-each connection, so pass only the context. Build one context for each client:
-httpx sets the ALPN protocols of the context it gets.
+each connection, so pass only the context and use it only for connections to
+`ate-env-api`. Build one context for each client: httpx sets the ALPN
+protocols of the context it gets. Like `ssl.SSLContext`, the returned object
+is neither copyable nor picklable, so each worker process must call
+`tls_context_from_env` itself.
 
 ```python
 from ate_env_rl import tls_context_from_env

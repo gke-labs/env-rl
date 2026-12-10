@@ -510,11 +510,15 @@ async def _get_async(server: _HTTPSServer, ctx: ssl.SSLContext) -> str:
         writer.close()
 
 
-async def test_ca42_tls_context_https(https_server, mtls_https_server, pki, monkeypatch):
+async def test_ca42_tls_context_https(https_server, mtls_https_server, pki, tmp_path, monkeypatch):
     """CA-42: tls_context_from_env sets the roots, the server name (SNI and check) and the client certificate."""
+    import ate_env_rl.client as client_mod
+
+    assert "tls_context_from_env" in client_mod.__all__
     ca, _, _, bundle = pki
     # The system roots do not trust the test CA.
     ctx = tls_context_from_env(https_server.url)
+    assert ctx.minimum_version >= ssl.TLSVersion.TLSv1_2
     with pytest.raises(ssl.SSLError):
         _get_sync(https_server, ctx)
     # The certificate holds only _SERVER_NAME, the URL's host is 127.0.0.1.
@@ -534,6 +538,7 @@ async def test_ca42_tls_context_https(https_server, mtls_https_server, pki, monk
     monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", _SERVER_NAME)
     ctx = tls_context_from_env(https_server.url)
     assert ctx.check_hostname and ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.minimum_version >= ssl.TLSVersion.TLSv1_2
     assert ctx.verify_flags == ssl.create_default_context().verify_flags
     https_server.sni.clear()
     assert _get_sync(https_server, ctx) == "ok"
@@ -554,13 +559,43 @@ async def test_ca42_tls_context_https(https_server, mtls_https_server, pki, monk
         _get_sync(mtls_https_server, ctx)
     ctx.check_hostname = False  # isolates the client certificate from the name check
     assert _get_sync(mtls_https_server, ctx) == "ok"
-    # With the server name and without the CA file, the system roots do not trust the test CA.
+    # With the server name and without the CA file, the system roots are loaded:
+    # rejected under real roots, accepted when SSL_CERT_FILE supplies the test CA.
     monkeypatch.delenv("SUBSTRATE_ENV_TLS_CA_FILE")
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_CLIENT_CERT")
     monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", _SERVER_NAME)
     ctx = tls_context_from_env(https_server.url)
-    assert ctx.get_ca_certs() == ssl.create_default_context().get_ca_certs()
     with pytest.raises(ssl.SSLCertVerificationError):
         _get_sync(https_server, ctx)
+    # Nix's OpenSSL checks NIX_SSL_CERT_FILE ahead of SSL_CERT_FILE.
+    monkeypatch.delenv("NIX_SSL_CERT_FILE", raising=False)
+    monkeypatch.setenv("SSL_CERT_FILE", str(ca))
+    ctx = tls_context_from_env(https_server.url)
+    assert _get_sync(https_server, ctx) == "ok"
+    assert await _get_async(https_server, ctx) == "ok"
+    # SUBSTRATE_ENV_TLS_CA_FILE replaces the system roots rather than appending
+    # to them, both with and without SUBSTRATE_ENV_TLS_SERVER_NAME.
+    other_ca = tmp_path / "other-ca.pem"
+    _openssl(
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=other-ca", "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign",
+        "-keyout", str(tmp_path / "other-ca.key"), "-out", str(other_ca),
+    )  # fmt: skip
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(other_ca))
+    ctx = tls_context_from_env(https_server.url)
+    with pytest.raises(ssl.SSLCertVerificationError):
+        _get_sync(https_server, ctx)
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_SERVER_NAME")
+    ctx = tls_context_from_env(https_server.url)
+    ctx.check_hostname = False  # isolate CA verification from 127.0.0.1 vs _SERVER_NAME
+    with pytest.raises(ssl.SSLCertVerificationError):
+        _get_sync(https_server, ctx)
+    # Control: without SUBSTRATE_ENV_TLS_CA_FILE, SSL_CERT_FILE still trusts the server.
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_CA_FILE")
+    ctx = tls_context_from_env(https_server.url)
+    ctx.check_hostname = False
+    assert _get_sync(https_server, ctx) == "ok"
 
 
 @pytest.mark.parametrize(

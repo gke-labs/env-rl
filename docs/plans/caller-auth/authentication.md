@@ -2,8 +2,8 @@
 
 Status: proposal against `main` at `27f4031` and Substrate `v1.0.0`. Part 1 of the
 [caller-auth plan](./README.md), which has the findings on `main` and the principal model. Rows
-`CA-1` to `CA-6`, `CA-12` to `CA-17`, `CA-19`, `CA-22` to `CA-27`, `CA-32` to `CA-35` and `CA-37` of
-[acceptance-criteria.md](./acceptance-criteria.md). Issue: #44.
+`CA-1` to `CA-6`, `CA-12` to `CA-17`, `CA-19`, `CA-22` to `CA-27`, `CA-32` to `CA-35`, `CA-37` and
+`CA-42` of [acceptance-criteria.md](./acceptance-criteria.md). Issue: #44.
 
 ## Goal
 
