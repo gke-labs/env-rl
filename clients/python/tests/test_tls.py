@@ -12,16 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""TLS to ate-env-api against a local gRPC server: https://, SUBSTRATE_ENV_TLS_* and credentials."""
+"""TLS to ate-env-api against local servers: https://, SUBSTRATE_ENV_TLS_*, credentials and tls_context_from_env."""
 
+import asyncio
+import http.client
+import http.server
 import shutil
 import ssl
 import subprocess
+import threading
 
 import grpc
 import pytest
 
-from ate_env_rl import Client
+from ate_env_rl import Client, tls_context_from_env
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2, env_pb2_grpc
 
 
@@ -431,3 +435,148 @@ async def test_ca12_unsupported_endpoint_scheme(plaintext_server, monkeypatch):
     ):
         client = Client(ok)
         await client.close()
+
+
+class _HTTPSServer:
+    """A stdlib HTTPS server on 127.0.0.1 with the test CA's certificate for _SERVER_NAME.
+
+    It answers GET with 200 "ok" and records the SNI name of each handshake.
+    """
+
+    def __init__(self, pki, require_client_cert: bool):
+        ca, cert, key, _ = pki
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        if require_client_cert:
+            ctx.load_verify_locations(cafile=ca)
+            ctx.verify_mode = ssl.CERT_REQUIRED
+        self.sni: list[str | None] = []
+        ctx.sni_callback = lambda _sock, name, _ctx: self.sni.append(name)
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.socket = ctx.wrap_socket(self._server.socket, server_side=True)
+        self.port = self._server.server_address[1]
+        self.url = f"https://127.0.0.1:{self.port}"
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+
+
+@pytest.fixture
+def https_server(pki):
+    server = _HTTPSServer(pki, require_client_cert=False)
+    yield server
+    server.close()
+
+
+@pytest.fixture
+def mtls_https_server(pki):
+    server = _HTTPSServer(pki, require_client_cert=True)
+    yield server
+    server.close()
+
+
+def _get_sync(server: _HTTPSServer, ctx: ssl.SSLContext) -> str:
+    """GET through http.client, which calls ctx.wrap_socket as httpx's sync transport does."""
+    conn = http.client.HTTPSConnection("127.0.0.1", server.port, context=ctx, timeout=5)
+    try:
+        conn.request("GET", "/")
+        return conn.getresponse().read().decode()
+    finally:
+        conn.close()
+
+
+async def _get_async(server: _HTTPSServer, ctx: ssl.SSLContext) -> str:
+    """GET through asyncio, which calls ctx.wrap_bio as websockets, aiohttp and httpx's async transport do."""
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_connection("127.0.0.1", server.port, ssl=ctx), timeout=5
+    )
+    try:
+        writer.write(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        return (await asyncio.wait_for(reader.read(), timeout=5)).decode().rsplit("\r\n", 1)[-1]
+    finally:
+        writer.close()
+
+
+async def test_ca42_tls_context_https(https_server, mtls_https_server, pki, monkeypatch):
+    """CA-42: tls_context_from_env sets the roots, the server name (SNI and check) and the client certificate."""
+    ca, _, _, bundle = pki
+    # The system roots do not trust the test CA.
+    ctx = tls_context_from_env(https_server.url)
+    with pytest.raises(ssl.SSLError):
+        _get_sync(https_server, ctx)
+    # The certificate holds only _SERVER_NAME, the URL's host is 127.0.0.1.
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(ca))
+    ctx = tls_context_from_env(https_server.url)
+    with pytest.raises(ssl.SSLCertVerificationError):
+        _get_sync(https_server, ctx)
+    with pytest.raises(ssl.SSLCertVerificationError):
+        await _get_async(https_server, ctx)
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", _SERVER_NAME)
+    ctx = tls_context_from_env(https_server.url)
+    assert ctx.check_hostname and ctx.verify_mode == ssl.CERT_REQUIRED
+    https_server.sni.clear()
+    assert _get_sync(https_server, ctx) == "ok"
+    assert await _get_async(https_server, ctx) == "ok"
+    assert https_server.sni == [_SERVER_NAME, _SERVER_NAME]
+    # A server that requires a client certificate refuses the context without one.
+    with pytest.raises((ssl.SSLError, ConnectionError)):
+        _get_sync(mtls_https_server, ctx)
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", str(bundle))
+    ctx = tls_context_from_env(mtls_https_server.url)
+    assert _get_sync(mtls_https_server, ctx) == "ok"
+    assert await _get_async(mtls_https_server, ctx) == "ok"
+    # Without the server name, the client certificate and the CA still apply.
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_SERVER_NAME")
+    ctx = tls_context_from_env(mtls_https_server.url)
+    assert type(ctx) is ssl.SSLContext
+    with pytest.raises(ssl.SSLCertVerificationError):
+        _get_sync(mtls_https_server, ctx)
+    ctx.check_hostname = False  # isolates the client certificate from the name check
+    assert _get_sync(mtls_https_server, ctx) == "ok"
+
+
+@pytest.mark.parametrize(
+    "var", ["SUBSTRATE_ENV_TLS_CA_FILE", "SUBSTRATE_ENV_TLS_SERVER_NAME", "SUBSTRATE_ENV_TLS_CLIENT_CERT"]
+)
+def test_ca42_tls_context_plaintext_endpoint(var, monkeypatch):
+    """CA-42: a plaintext endpoint gets None, and an error that names https:// with a variable set."""
+    for endpoint in ("127.0.0.1:1", "http://127.0.0.1:1", "localhost:7777"):
+        assert tls_context_from_env(endpoint) is None
+        monkeypatch.setenv(var, "set")
+        with pytest.raises(ValueError, match=rf"an https:// endpoint is required with {var}"):
+            tls_context_from_env(endpoint)
+        monkeypatch.delenv(var)
+    for bad in ("foo://x", "HTTPS://localhost:1"):
+        with pytest.raises(ValueError, match="unsupported scheme"):
+            tls_context_from_env(bad)
+    with pytest.raises(ValueError, match="empty target"):
+        tls_context_from_env("https://")
+
+
+def test_ca42_tls_context_files(pki, tmp_path, monkeypatch):
+    """CA-42: a missing or wrong file is an error at the call, as in Client."""
+    _, server_cert, _, _ = pki
+    empty = tmp_path / "empty.pem"
+    empty.write_text("")
+    for var, path, match in (
+        ("SUBSTRATE_ENV_TLS_CA_FILE", tmp_path / "missing.pem", "missing.pem"),
+        ("SUBSTRATE_ENV_TLS_CA_FILE", empty, "holds no PEM certificate"),
+        ("SUBSTRATE_ENV_TLS_CLIENT_CERT", server_cert, "one PEM private key"),
+    ):
+        monkeypatch.setenv(var, str(path))
+        with pytest.raises(ValueError, match=match):
+            tls_context_from_env("https://127.0.0.1:1")
+        monkeypatch.delenv(var)

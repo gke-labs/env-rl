@@ -212,6 +212,11 @@ callers is a follow-up (open question 3).
 - E2B, NeMo Gym and OpenHands also build their own HTTP clients for the port proxy with `http://`
   URLs. Each gets its own pull request (I1 to I3) that adds `https://` and the CA file, before the
   manifest default flips.
+- **HTTP clients.** `ate_env_rl.tls_context_from_env(endpoint)` returns an `ssl.SSLContext` from the
+  same variables, with the same checks, or `None` for a plaintext endpoint. With
+  `SUBSTRATE_ENV_TLS_SERVER_NAME`, the context replaces the host that httpx, websockets, aiohttp or
+  asyncio pass to `wrap_socket` or `wrap_bio`, so a caller passes only the context (`CA-42`). I1 to
+  I3 use it.
 
 ### `ate-env manifest`
 
@@ -338,7 +343,8 @@ One change per pull request, in this order:
 3. **A3a** Manifest `--api-tls`, default `off`, the HTTPS readiness probe, deployment docs with the
    port-forward loop (`CA-16`). Depends on A2.
 4. **I1 to I3** TLS for the HTTP clients of OpenHands, E2B and NeMo Gym to the port proxy, one pull
-   request each, under each integration's plan. Depend on A3a for a test deployment.
+   request each, under each integration's plan. A pull request before them adds
+   `tls_context_from_env` (`CA-42`), which they use. Depend on A3a for a test deployment.
 5. **A3b** Manifest default `podcert`, Kind e2e and the smoke test on TLS, integration docs on the
    `.svc` name (`CA-22`, `CA-19`). Depends on I1 to I3.
 6. **A4** Refuse plaintext and no-auth without the flags (`CA-3`, `CA-4`). Threat model gaps 1

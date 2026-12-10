@@ -15,6 +15,12 @@ user needs to know across them.
   settings stay off (#142). With `--api-replicas` above 1, read the limits
   of `-reactive-wake` for an environment that another replica suspends or
   recreates (docs/security/threat-model.md).
+- `ate_env_rl.tls_context_from_env(endpoint)` returns an `ssl.SSLContext` from
+  the `SUBSTRATE_ENV_TLS_*` variables, with the checks and errors of `Client`,
+  for HTTP and WebSocket clients of the port proxy, or `None` for a plaintext
+  endpoint. With `SUBSTRATE_ENV_TLS_SERVER_NAME`, the context sends and verifies
+  that name on each connection, so httpx, websockets and aiohttp need only the
+  context (docs/plans/caller-auth, CA-42).
 - `ate-env-api -tls-client-ca-file` turns on the mTLS authenticator: the TLS
   listener requests a client certificate, a client may send none, and one that
   does not chain to the bundle fails the handshake. A certificate with exactly
