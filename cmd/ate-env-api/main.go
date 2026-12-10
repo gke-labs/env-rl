@@ -183,11 +183,10 @@ func checkListenerFlags(listen, certFile, keyFile, clientCAFile, authTokenFile s
 }
 
 // checkAuthzPolicy refuses -tls-client-ca-file without -authz-policy-file
-// (CA-32): without a policy, each mTLS caller could use every atespace. This
-// release has no -authz-policy-file yet, thus it serves no mTLS callers.
-func checkAuthzPolicy(clientCAFile string) error {
-	if clientCAFile != "" {
-		return errors.New("-tls-client-ca-file needs -authz-policy-file, which this release does not have yet; remove -tls-client-ca-file")
+// (CA-32): without a policy, each mTLS caller could use every atespace.
+func checkAuthzPolicy(clientCAFile, policyFile string) error {
+	if clientCAFile != "" && policyFile == "" {
+		return errors.New("-tls-client-ca-file needs -authz-policy-file: without a policy, each client certificate could use every atespace")
 	}
 	return nil
 }
@@ -200,8 +199,10 @@ func main() {
 }
 
 // serveAPI is main. requireAuthzPolicy turns on the start check of CA-32.
-// main always sets it. The tests of the mTLS authenticator start the server
-// without it, until -authz-policy-file exists.
+// main always sets it; only tests clear it. The tests of the mTLS authenticator start the server
+// without it and without a policy, because under -authz-policy-file MCP and
+// the port proxy refuse mtls: principals (CA-41) until they check the policy
+// themselves (plan PR Z2).
 func serveAPI(requireAuthzPolicy bool) {
 	var (
 		listen            = flag.String("listen", "0.0.0.0:7777", "address to serve the API on")
@@ -227,7 +228,8 @@ func serveAPI(requireAuthzPolicy bool) {
 		authTokenFile     = flag.String("auth-token-file", "", "file with a bearer token required from gRPC, MCP and port-proxy callers; re-read when the file changes")
 		tlsCertFile       = flag.String("tls-cert-file", "", "PEM certificate chain the -listen listener presents; with -tls-key-file, gRPC, MCP, the port proxy and /healthz are served over TLS 1.2 or later. The files are checked at every handshake and parsed again when they change, so a rotation needs no restart; a change that does not load keeps the last good certificate. Empty (the default) serves plaintext")
 		tlsKeyFile        = flag.String("tls-key-file", "", "PEM private key of -tls-cert-file; it can be the same file when that file holds both. Required with -tls-cert-file")
-		tlsClientCAFile   = flag.String("tls-client-ca-file", "", "PEM trust bundle for client certificates; it turns on the mTLS authenticator and needs -tls-cert-file. The listener requests a client certificate, a client may send none, and one that does not chain to the bundle fails the handshake. A certificate with exactly one URI SAN, a valid spiffe:// ID, authenticates as mtls:<that URI>; a request with it must carry no other API credential. The file is checked at every handshake and parsed again when it changes, keeping the last good bundle on a parse error; open connections keep their principal until they close, with no CRL or OCSP check. Needs -authz-policy-file, which this release does not have yet, thus the server does not start with it")
+		tlsClientCAFile   = flag.String("tls-client-ca-file", "", "PEM trust bundle for client certificates; it turns on the mTLS authenticator and needs -tls-cert-file. The listener requests a client certificate, a client may send none, and one that does not chain to the bundle fails the handshake. A certificate with exactly one URI SAN, a valid spiffe:// ID, authenticates as mtls:<that URI>; a request with it must carry no other API credential. The file is checked at every handshake and parsed again when it changes, keeping the last good bundle on a parse error; open connections keep their principal until they close, with no CRL or OCSP check. Needs -authz-policy-file")
+		authzPolicyFile   = flag.String("authz-policy-file", "", "YAML or JSON file that binds principals to atespaces: bindings, each with members (token:static, anonymous, mtls:<SPIFFE ID>, oidc:<provider>:<sub>, where an mtls: or oidc: member may end in * after a : or / to match a prefix) and atespaces (DNS labels, or * for every atespace). With it, each gRPC call needs a binding of its principal and the atespace it acts in, else PermissionDenied; GetServerInfo, and ListPlacementDomains without a template or atespace, need a binding of the principal in any atespace. Until MCP and the port proxy check the policy, they answer 403 to each mtls: or oidc: principal. The file is checked on each call and parsed again when it changes; a change that fails to read or validate keeps the last valid policy and is logged. A file that is not valid at start ends the process. Empty (the default) lets each caller use every atespace, within -port-proxy-atespaces and -list-environments-atespaces")
 		insecurePlaintext = flag.Bool("insecure-plaintext", false, "serve plaintext on a non-loopback -listen address on purpose: silences the start warning. An error with -tls-cert-file")
 		insecureNoAuth    = flag.Bool("insecure-no-auth", false, "serve gRPC, MCP and port-proxy callers without authentication on a non-loopback -listen address on purpose: silences the start warning. An error with -auth-token-file or -tls-client-ca-file")
 		wakeBudget        = flag.Duration("wake-budget", apiservice.DefaultWakeBudget, "how long a guest gRPC call waits for a suspended environment to wake before failing; cold image pulls, cross-region snapshot reads and the template's wakeup probe exceed the router's own hold of about 10 s. A port-proxy request waits on the router instead and gets 503 with Retry-After while the wake goes on; this budget applies to it only when the router refuses the tunnel itself")
@@ -270,7 +272,7 @@ func serveAPI(requireAuthzPolicy bool) {
 		log.Fatal(err)
 	}
 	if requireAuthzPolicy {
-		if err := checkAuthzPolicy(*tlsClientCAFile); err != nil {
+		if err := checkAuthzPolicy(*tlsClientCAFile, *authzPolicyFile); err != nil {
 			log.Fatal(err)
 		}
 	}
@@ -328,6 +330,13 @@ func serveAPI(requireAuthzPolicy bool) {
 		}
 	}
 	callerAuth := apiservice.NewAuthenticator(staticToken, *tlsClientCAFile != "")
+	var authz *apiservice.Authorizer
+	if *authzPolicyFile != "" {
+		if authz, err = apiservice.NewAuthorizer(*authzPolicyFile, log.Printf); err != nil {
+			log.Fatalf("-authz-policy-file: %v", err)
+		}
+		log.Printf("authorization policy from %s", *authzPolicyFile)
+	}
 	if *enableTracing {
 		shutdown, err := telemetry.SetupOTel(context.Background(), otelServiceName)
 		if err != nil {
@@ -429,12 +438,14 @@ func serveAPI(requireAuthzPolicy bool) {
 	}
 	defer apisvc.Close()
 
-	grpcServer := grpc.NewServer(grpcServerOptions(callerAuth, metrics, *enableTracing)...)
-	ateenvv1alpha.RegisterEnvironmentServiceServer(grpcServer, apisvc)
-	ateenvv1alpha.RegisterProcessServiceServer(grpcServer, apisvc)
-	ateenvv1alpha.RegisterFileSystemServiceServer(grpcServer, apisvc)
+	grpcServer := grpc.NewServer(grpcServerOptions(callerAuth, authz, metrics, *enableTracing)...)
+	apisvc.Register(grpcServer)
 
-	mcpHandler := callerAuth.WrapHTTP(mcp.NewHandler(client))
+	var mcpHandler http.Handler = mcp.NewHandler(client)
+	if authz != nil {
+		mcpHandler = authz.WrapMCP(mcpHandler)
+	}
+	mcpHandler = callerAuth.WrapHTTP(mcpHandler)
 
 	var metricsSrv *http.Server
 	var metricsErr <-chan error
@@ -453,7 +464,8 @@ func serveAPI(requireAuthzPolicy bool) {
 	}
 
 	// The Host check wraps the HTTP routes (/healthz, MCP and the port
-	// proxy), while the gRPC route on / stays unwrapped.
+	// proxy), while the gRPC route on / stays unwrapped. /healthz needs no
+	// credential and runs no policy check (CA-36).
 	mux := http.NewServeMux()
 	mux.Handle("GET /healthz", hosts.Wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok\n")
@@ -487,7 +499,7 @@ func serveAPI(requireAuthzPolicy bool) {
 			ppOpts.OnConnected = apisvc.ObserveFirstContact
 			ppOpts.OnCrashed = apisvc.ObserveCrashedContact
 		}
-		pp, err := portproxy.New(portProxyOptions(ppOpts, apisvc, callerAuth))
+		pp, err := portproxy.New(portProxyOptions(ppOpts, apisvc, callerAuth, authz))
 		if err != nil {
 			log.Fatalf("port proxy: %v", err)
 		}
@@ -683,8 +695,9 @@ func newEnvironmentStore(ctx context.Context, qps float64, burst int) (*envstore
 // grpcServerOptions returns the interceptor chain of the API's gRPC server.
 // Authentication runs first, so an unauthenticated caller learns nothing from
 // the unknown-field check. It puts the caller's principal in the context and
-// on the server span of tracing.
-func grpcServerOptions(callerAuth *apiservice.Authenticator, metrics *telemetry.Metrics, tracing bool) []grpc.ServerOption {
+// on the server span of tracing. The policy check of authz, when set, runs
+// next, before the handler and the unknown-field check (CA-28).
+func grpcServerOptions(callerAuth *apiservice.Authenticator, authz *apiservice.Authorizer, metrics *telemetry.Metrics, tracing bool) []grpc.ServerOption {
 	var opts []grpc.ServerOption
 	if tracing {
 		opts = append(opts, grpc.StatsHandler(otelgrpc.NewServerHandler()))
@@ -698,6 +711,10 @@ func grpcServerOptions(callerAuth *apiservice.Authenticator, metrics *telemetry.
 	}
 	unary = append(unary, callerAuth.UnaryInterceptor())
 	stream = append(stream, callerAuth.StreamInterceptor())
+	if authz != nil {
+		unary = append(unary, authz.UnaryInterceptor())
+		stream = append(stream, authz.StreamInterceptor())
+	}
 	unary = append(unary, unknownfields.UnaryServerInterceptor())
 	stream = append(stream, unknownfields.StreamServerInterceptor())
 	return append(opts, grpc.ChainUnaryInterceptor(unary...), grpc.ChainStreamInterceptor(stream...))
@@ -748,14 +765,18 @@ func newHTTPServer(addr string, handler http.Handler, maxStreams int, tlsConfig 
 // base: the state read that makes a crashed or deleted environment fail at
 // once, the wake wait that holds a request with X-Env-Wake-Wait, and the
 // caller checks of callerAuth when it has an authenticator
-// (-auth-token-file or -tls-client-ca-file).
-func portProxyOptions(base portproxy.Options, apisvc *apiservice.Server, callerAuth *apiservice.Authenticator) portproxy.Options {
+// (-auth-token-file or -tls-client-ca-file), with the refusal of mtls: and
+// oidc: principals of authz when it is set (CA-41).
+func portProxyOptions(base portproxy.Options, apisvc *apiservice.Server, callerAuth *apiservice.Authenticator, authz *apiservice.Authorizer) portproxy.Options {
 	base.ActorState = apisvc.ActorState
 	base.Wake = apisvc.Wake
 	if callerAuth.Enabled() {
 		base.Authenticate = callerAuth.AuthenticatePortProxy
 		base.AuthenticateCapability = callerAuth.CheckCapability
 		base.CheckForwardedAuthorization = callerAuth.CheckForwardedAuthorization
+		if authz != nil {
+			base.Authorize = authz.AuthorizePortProxy
+		}
 	}
 	return base
 }

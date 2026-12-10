@@ -65,6 +65,7 @@ type mtlsMain struct {
 	serverCA *testcerts.Authority
 	clientCA *testcerts.Authority
 	caFile   string
+	router   *fakerouter.Router
 
 	mu   sync.Mutex
 	seen []string // the Authorization of each request the daemon got
@@ -72,14 +73,23 @@ type mtlsMain struct {
 
 // startMTLSMain starts main with TLS, a client CA file that holds a new
 // authority, the port proxy and its hostname form, and the static token
-// when withToken is set. It skips the start check of CA-32.
+// when withToken is set. It skips the start check of CA-32 and runs without
+// a policy, thus MCP and the port proxy serve mtls: principals.
 func startMTLSMain(t *testing.T, withToken bool) *mtlsMain {
+	t.Helper()
+	return startMTLSMainWithPolicy(t, withToken, "")
+}
+
+// startMTLSMainWithPolicy is startMTLSMain with -authz-policy-file holding
+// policy, and with the start check of CA-32, when policy is set.
+func startMTLSMainWithPolicy(t *testing.T, withToken bool, policy string) *mtlsMain {
 	t.Helper()
 	m := &mtlsMain{serverCA: testcerts.NewAuthority(t, "server CA"), clientCA: testcerts.NewAuthority(t, "client CA")}
 	dir := t.TempDir()
 	certFile, keyFile := writePair(t, dir, "serving", m.serverCA.Server(t, apiServerName))
 	m.caFile = testcerts.WriteFile(t, dir, "client-ca.pem", m.clientCA.PEM)
 	router := fakerouter.New()
+	m.router = router
 	router.RegisterPort("env1", 8000, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		m.mu.Lock()
 		m.seen = append(m.seen, r.Header.Get("Authorization"))
@@ -101,7 +111,12 @@ func startMTLSMain(t *testing.T, withToken bool) *mtlsMain {
 	if withToken {
 		args = append(args, "-auth-token-file="+testcerts.WriteFile(t, dir, "token", []byte(staticToken+"\n")))
 	}
-	m.addr = startMainWithoutAuthzPolicyCheck(t, args...).addr
+	if policy == "" {
+		m.addr = startMainWithoutAuthzPolicyCheck(t, args...).addr
+		return m
+	}
+	args = append(args, "-authz-policy-file="+testcerts.WriteFile(t, dir, "policy.yaml", []byte(policy)))
+	m.addr = startMain(t, args...).addr
 	return m
 }
 
@@ -234,7 +249,7 @@ func principalServer(t *testing.T, auth *apiservice.Authenticator, clientCAFile 
 	}
 	var mu sync.Mutex
 	var grpcPrincipal string
-	srv := grpc.NewServer(append(grpcServerOptions(auth, nil, false),
+	srv := grpc.NewServer(append(grpcServerOptions(auth, nil, nil, false),
 		grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 			p, _ := apiservice.PrincipalFromContext(ctx)
 			mu.Lock()
@@ -824,9 +839,9 @@ func TestCA14PortProxyCertForwardsAuthorization(t *testing.T) {
 	}
 }
 
-// TestCA32ClientCANeedsPolicy checks CA-32: main with -tls-client-ca-file,
-// and without -authz-policy-file, which this release does not have, ends
-// before it listens with an error that names both flags.
+// TestCA32ClientCANeedsPolicy checks CA-32: main with -tls-client-ca-file
+// and without -authz-policy-file ends before it listens with an error that
+// names both flags. With the policy flag it starts (TestCA41*).
 func TestCA32ClientCANeedsPolicy(t *testing.T) {
 	if runAsMain() {
 		return
@@ -890,7 +905,7 @@ func TestCA37SpanEnduserID(t *testing.T) {
 		"anonymous":    {apiservice.NewAuthenticator(nil, false), "", apiservice.PrincipalAnonymous},
 		"refused":      {apiservice.NewAuthenticator(token, false), "Bearer wrong", ""},
 	} {
-		srv := grpc.NewServer(grpcServerOptions(tc.auth, nil, true)...)
+		srv := grpc.NewServer(grpcServerOptions(tc.auth, nil, nil, true)...)
 		ateenvv1alpha.RegisterEnvironmentServiceServer(srv, stubEnvironments{})
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -932,7 +947,7 @@ func TestCA37SpanEnduserID(t *testing.T) {
 		"client certificate":         {clientCA.ClientBundle(t, trainerID), "mtls:" + trainerID},
 		"client certificate refused": {clientCA.ClientBundleURIs(t), ""},
 	} {
-		srv := grpc.NewServer(append(grpcServerOptions(apiservice.NewAuthenticator(nil, true), nil, true), grpc.Creds(credentials.NewTLS(tlsCfg)))...)
+		srv := grpc.NewServer(append(grpcServerOptions(apiservice.NewAuthenticator(nil, true), nil, nil, true), grpc.Creds(credentials.NewTLS(tlsCfg)))...)
 		ateenvv1alpha.RegisterEnvironmentServiceServer(srv, stubEnvironments{})
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {

@@ -111,7 +111,9 @@ acts in, computed by the handler's own resolver. Thus the check and the handler 
 
 - gRPC answers `PermissionDenied` with the message `principal "<p>" may not use atespace "<a>"`.
   HTTP (MCP, port proxy) answers `403` with the same text. The caller sees its own principal and the
-  atespace it asked for, and nothing else of the policy.
+  atespace it asked for, and nothing else of the policy. `GetServerInfo` and `ListPlacementDomains`
+  without a template or atespace name no atespace: their message is
+  `principal "<p>" is in no binding of the authorization policy`.
 - The server logs each denial with the principal, the method or route, and the atespace, at most
   once per second per principal and atespace.
 

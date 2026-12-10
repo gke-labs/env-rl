@@ -31,9 +31,22 @@ user needs to know across them.
   `Authorization` reaches the daemon. The bundle reloads on change for new and
   resumed handshakes, keeping the last good bundle if a file does not parse
   completely; open connections keep their principal until they close, with no
-  CRL or OCSP check. The server does not start with the flag until
-  `-authz-policy-file` exists, and the flag needs `-tls-cert-file`
+  CRL or OCSP check. The server does not start with the flag without
+  `-authz-policy-file`, and the flag needs `-tls-cert-file`
   (docs/plans/caller-auth, CA-5, CA-14, CA-32).
+- `ate-env-api -authz-policy-file` binds principals (`token:static`,
+  `anonymous`, `mtls:<SPIFFE ID>`, `oidc:<provider>:<sub>`, with a `*` prefix
+  form for `mtls:` and `oidc:`) to atespaces. With it, each gRPC call needs a
+  binding of its principal and the atespace its handler acts in, else
+  `PermissionDenied` before any control-plane or router call; `GetServerInfo`
+  and `ListPlacementDomains` without a template or atespace need a principal
+  that one binding names; an atespace or guest `x-env-id` that is not a DNS
+  label gets `InvalidArgument`; and a method missing from the check's table is
+  denied. MCP and the port proxy answer 403 to `mtls:` and `oidc:` principals
+  until they check the policy. The file reloads on change, and a change that
+  fails to validate keeps the last valid policy. Without the file nothing
+  changes. `GET /healthz` needs no credential (docs/plans/caller-auth, CA-7,
+  CA-8, CA-11, CA-20, CA-28 to CA-31, CA-36, CA-38, CA-40, CA-41).
 - With `--enable-tracing`, the server span of each authenticated gRPC call
   carries the caller's principal as `enduser.id`: `token:static`,
   `mtls:<SPIFFE ID>` or `anonymous` (CA-37).

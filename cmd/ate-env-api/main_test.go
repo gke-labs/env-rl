@@ -124,7 +124,7 @@ func TestGRPCServerOptionsAuthenticateBeforeUnknownFieldCheck(t *testing.T) {
 		{"auth off, unknown field", apiservice.NewAuthenticator(nil, false), "", true, codes.InvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := grpc.NewServer(grpcServerOptions(tc.auth, nil, false)...)
+			srv := grpc.NewServer(grpcServerOptions(tc.auth, nil, nil, false)...)
 			ateenvv1alpha.RegisterEnvironmentServiceServer(srv, stubEnvironments{})
 			lis, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
@@ -209,7 +209,7 @@ func TestPortProxyOptionsWiresStateReadAndAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	opts := portProxyOptions(portproxy.Options{ConnectAddr: "router:8444"}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(auth, false))
+	opts := portProxyOptions(portproxy.Options{ConnectAddr: "router:8444"}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(auth, false), nil)
 	if opts.ConnectAddr != "router:8444" {
 		t.Errorf("ConnectAddr = %q, want the base options kept", opts.ConnectAddr)
 	}
@@ -235,7 +235,7 @@ func TestPortProxyOptionsWiresStateReadAndAuth(t *testing.T) {
 	if opts.CheckForwardedAuthorization == nil || opts.CheckForwardedAuthorization("Bearer s3cret") == nil {
 		t.Error("CheckForwardedAuthorization does not refuse the API's token")
 	}
-	noAuth := portProxyOptions(portproxy.Options{}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(nil, false))
+	noAuth := portProxyOptions(portproxy.Options{}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(nil, false), nil)
 	if noAuth.Authenticate != nil || noAuth.AuthenticateCapability != nil || noAuth.CheckForwardedAuthorization != nil {
 		t.Error("caller checks set without -auth-token-file and -tls-client-ca-file")
 	}

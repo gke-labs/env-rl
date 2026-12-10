@@ -209,6 +209,11 @@ type Options struct {
 	// the daemon. An error refuses the request with 401, thus an API
 	// credential never reaches a daemon.
 	CheckForwardedAuthorization func(value string) error
+	// Authorize, when set next to Authenticate, checks the principal that
+	// Authenticate or AuthenticateCapability returned on the target's
+	// atespace, after the caller check and before Atespaces, any wake and
+	// any dial. An error refuses the request with 403 and its message.
+	Authorize func(principal, atespace string) error
 
 	// Wake, when set, wakes an environment and returns nil once its guest
 	// answers: ate-env-api's wait for guest calls
@@ -705,7 +710,7 @@ func (p *Proxy) inScope(w http.ResponseWriter, t target) bool {
 // authenticate checks the caller with Options.Authenticate, or a port
 // capability with Options.AuthenticateCapability, and records in t which
 // header to drop upstream. It answers 401 and returns false when the check
-// fails.
+// fails, and 403 when Options.Authorize refuses the caller's principal.
 func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, t *target) bool {
 	capability, hasCapability, ambiguous := capabilityCredential(r)
 	if ambiguous {
@@ -724,24 +729,25 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, t *target) 
 		return true
 	}
 	hasCert := r.TLS != nil && len(r.TLS.PeerCertificates) > 0
+	var principal string
 	var err error
 	switch credential := r.Header.Get(EnvAuthorizationHeader); {
 	case hasCert && len(r.Header.Values(EnvAuthorizationHeader)) > 0:
 		// A client certificate is the request's only API credential.
 		err = errOneCredential
 	case credential != "":
-		_, err = p.opts.Authenticate(r, credential)
+		principal, err = p.opts.Authenticate(r, credential)
 	case hasCapability:
 		if hasCert || p.opts.AuthenticateCapability == nil || !isWebSocketUpgrade(r) {
 			err = errCapability
 		} else {
-			_, err = p.opts.AuthenticateCapability(capability, t.atespace, t.id, t.port)
+			principal, err = p.opts.AuthenticateCapability(capability, t.atespace, t.id, t.port)
 		}
 	case hasCert:
-		_, err = p.opts.Authenticate(r, "")
+		principal, err = p.opts.Authenticate(r, "")
 	default:
 		t.dropAuthorization = true
-		_, err = p.opts.Authenticate(r, r.Header.Get("Authorization"))
+		principal, err = p.opts.Authenticate(r, r.Header.Get("Authorization"))
 	}
 	if err == nil && !t.dropAuthorization && p.opts.CheckForwardedAuthorization != nil {
 		err = p.checkForwarded(r)
@@ -755,6 +761,12 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, t *target) 
 		http.Error(w, "missing or invalid bearer token; send it in "+EnvAuthorizationHeader+
 			" or Authorization", http.StatusUnauthorized)
 		return false
+	}
+	if p.opts.Authorize != nil {
+		if err := p.opts.Authorize(principal, t.atespace); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return false
+		}
 	}
 	return true
 }

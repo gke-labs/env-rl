@@ -100,9 +100,9 @@ func startMain(t *testing.T, args ...string) *mainProcess {
 }
 
 // startMainWithoutAuthzPolicyCheck is startMain without the start check of
-// CA-32, which refuses -tls-client-ca-file until -authz-policy-file exists.
-// The plan builds the mTLS listener without that check in its tests
-// (docs/plans/caller-auth/authentication.md, PR A5).
+// CA-32, which refuses -tls-client-ca-file without -authz-policy-file. The
+// tests of the mTLS authenticator use it to reach MCP and the port proxy as
+// an mtls: principal, which a policy refuses until plan PR Z2 (CA-41).
 func startMainWithoutAuthzPolicyCheck(t *testing.T, args ...string) *mainProcess {
 	t.Helper()
 	return startMainEnv(t, []string{"GO_ATE_ENV_API_NO_AUTHZ_POLICY_CHECK=1"}, args...)
