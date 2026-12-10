@@ -15,11 +15,16 @@
 package apiservice_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,8 +35,10 @@ import (
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -299,5 +306,48 @@ func TestAuthenticatorStreamPrincipal(t *testing.T) {
 		})
 	if err != nil || got != apiservice.PrincipalStaticToken {
 		t.Errorf("stream principal = %q, %v; want %q", got, err, apiservice.PrincipalStaticToken)
+	}
+}
+
+func TestAuthenticatorRefusalLogNamesPeer(t *testing.T) {
+	var buf bytes.Buffer
+	prevOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	// HTTP path (WrapHTTP): client certificate without SPIFFE ID logs RemoteAddr.
+	req := httptest.NewRequest(http.MethodPost, "/v1alpha/envs/e/mcp", nil)
+	req.RemoteAddr = "198.51.100.7:43210"
+	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{}}}
+	rec := httptest.NewRecorder()
+	apiservice.NewAuthenticator(nil, true).WrapHTTP(http.NotFoundHandler()).ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("HTTP status = %d, want 401", rec.Code)
+	}
+	if !strings.Contains(buf.String(), "198.51.100.7:43210") {
+		t.Errorf("HTTP refusal log = %q, want peer address %q", buf.String(), "198.51.100.7:43210")
+	}
+
+	// gRPC path: client certificate next to Authorization logs peer.Addr.
+	buf.Reset()
+	validURI, err := url.Parse("spiffe://cluster.local/ns/rl/sa/trainer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := peer.NewContext(context.Background(), &peer.Peer{
+		Addr: &net.TCPAddr{IP: net.ParseIP("198.51.100.8"), Port: 54321},
+		AuthInfo: credentials.TLSInfo{State: tls.ConnectionState{
+			PeerCertificates: []*x509.Certificate{{URIs: []*url.URL{validURI}}},
+		}},
+	})
+	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs("authorization", "Bearer tok"))
+	_, err = apiservice.NewAuthenticator(nil, true).UnaryInterceptor()(ctx, nil, &grpc.UnaryServerInfo{}, func(context.Context, any) (any, error) {
+		return nil, nil
+	})
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("gRPC err = %v, want Unauthenticated", err)
+	}
+	if !strings.Contains(buf.String(), "198.51.100.8:54321") {
+		t.Errorf("gRPC refusal log = %q, want peer address %q", buf.String(), "198.51.100.8:54321")
 	}
 }

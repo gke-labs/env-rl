@@ -10,10 +10,14 @@ user needs to know across them.
 - `ate-env-api -tls-client-ca-file` turns on the mTLS authenticator: the TLS
   listener requests a client certificate, a client may send none, and one that
   does not chain to the bundle fails the handshake. A certificate with exactly
-  one `spiffe://` URI SAN authenticates gRPC, MCP and the port proxy as
-  `mtls:<that URI>`. A request with a certificate and an API credential is
-  refused, and on the port proxy its `Authorization` reaches the daemon. The
-  bundle reloads on change. The server does not start with the flag until
+  one valid `spiffe://` URI SAN (standard SPIFFE trust domain and non-empty
+  path, at most 2,048 bytes, no port, user info, query or fragment)
+  authenticates gRPC, MCP and the port proxy as `mtls:<that URI>`. A request
+  with a certificate and an API credential is refused, and on the port proxy its
+  `Authorization` reaches the daemon. The bundle reloads on change for new and
+  resumed handshakes, keeping the last good bundle if a file does not parse
+  completely; open connections keep their principal until they close, with no
+  CRL or OCSP check. The server does not start with the flag until
   `-authz-policy-file` exists, and the flag needs `-tls-cert-file`
   (docs/plans/caller-auth, CA-5, CA-14, CA-32).
 - With `--enable-tracing`, the server span of each authenticated gRPC call

@@ -30,9 +30,11 @@
 package routertls
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -350,10 +352,12 @@ func ServingConfig(certFile, keyFile string, logf func(format string, args ...an
 // certificate at each handshake and verify one that the client sends against
 // the CAs in clientCAFile, for client authentication. A client that sends
 // none completes the handshake, and one whose certificate does not verify
-// fails it. The file is parsed at once, so a missing file or one with no
-// certificate fails at startup. Each handshake checks the file and parses it
-// again after it changed, so a rotation needs no restart. A change that does
-// not parse keeps the last good bundle, and logf reports each new error once.
+// fails it. The file is parsed at once, so a missing file, one with no
+// certificate, or one with an incomplete or invalid PEM block fails at
+// startup. Each handshake checks the file and parses it again after it
+// changed, so a rotation needs no restart. A change that does not parse
+// completely keeps the last good bundle, and logf reports each new error
+// once.
 func VerifyClientCertificates(cfg *tls.Config, clientCAFile string, logf func(format string, args ...any)) error {
 	if clientCAFile == "" {
 		return errors.New("routertls: the client CA file is required")
@@ -415,7 +419,7 @@ func (c *clientCAPool) get() (*x509.CertPool, error) {
 	if err == nil {
 		var b []byte
 		if b, err = os.ReadFile(c.path); err == nil {
-			pool, err = parsePool(c.path, b)
+			pool, err = parseClientCAPool(c.path, b)
 		}
 	}
 	if err != nil {
@@ -547,6 +551,45 @@ func parseBundle(path string, b []byte) (*tls.Certificate, error) {
 func parsePool(path string, b []byte) (*x509.CertPool, error) {
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(b) {
+		return nil, fmt.Errorf("routertls: trust bundle %s holds no certificate", path)
+	}
+	return pool, nil
+}
+
+// parseClientCAPool parses every PEM block in b as an X.509 certificate.
+// A truncated, corrupt or non-certificate PEM block fails the whole bundle
+// so a partial write keeps the last good bundle instead of dropping a CA.
+func parseClientCAPool(path string, b []byte) (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	rest := b
+	n := 0
+	for {
+		block, next := pem.Decode(rest)
+		if block == nil {
+			if bytes.Contains(rest, []byte("-----BEGIN")) || bytes.Contains(rest, []byte("-----END")) {
+				return nil, fmt.Errorf("routertls: trust bundle %s holds an incomplete or corrupt PEM block", path)
+			}
+			break
+		}
+		consumed := rest[:len(rest)-len(next)]
+		if bytes.Count(consumed, []byte("-----BEGIN")) != 1 || bytes.Count(consumed, []byte("-----END")) != 1 {
+			return nil, fmt.Errorf("routertls: trust bundle %s holds a corrupt PEM block", path)
+		}
+		if block.Type != "CERTIFICATE" {
+			return nil, fmt.Errorf("routertls: trust bundle %s holds unexpected PEM block %q", path, block.Type)
+		}
+		if len(block.Headers) != 0 {
+			return nil, fmt.Errorf("routertls: trust bundle %s holds a certificate block with PEM headers", path)
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("routertls: trust bundle %s holds an invalid certificate: %w", path, err)
+		}
+		pool.AddCert(cert)
+		n++
+		rest = next
+	}
+	if n == 0 {
 		return nil, fmt.Errorf("routertls: trust bundle %s holds no certificate", path)
 	}
 	return pool, nil

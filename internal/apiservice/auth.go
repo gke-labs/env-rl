@@ -162,10 +162,16 @@ func (a *BearerAuth) CheckCapability(capability, atespace, id string, port int) 
 
 // The principals of the callers that the static token or no authenticator
 // let in. A client certificate gives "mtls:" and its SPIFFE ID.
+// PrincipalAnonymous is used on gRPC and MCP; the port proxy leaves
+// Options.Authenticate unset when no authenticator is enabled.
 const (
 	PrincipalStaticToken = "token:static"
 	PrincipalAnonymous   = "anonymous"
 	mtlsPrincipalPrefix  = "mtls:"
+
+	spiffeSchemePrefix = "spiffe://"
+	maxSPIFFEIDLen     = 2048
+	maxTrustDomainLen  = 255
 )
 
 // attrEnduserID is the OpenTelemetry attribute of the caller's principal on
@@ -189,7 +195,7 @@ func PrincipalFromContext(ctx context.Context) (string, bool) {
 // Authenticator is the authenticator chain of gRPC, MCP and the port proxy.
 // It returns the principal of a request: "mtls:<SPIFFE ID>" for a verified
 // client certificate, "token:static" for the static token, and "anonymous"
-// on a server with no authenticator.
+// on gRPC and MCP without an authenticator.
 type Authenticator struct {
 	token       *BearerAuth // nil without -auth-token-file
 	clientCerts bool        // -tls-client-ca-file: the listener verifies client certificates
@@ -215,14 +221,18 @@ func (a *Authenticator) Enabled() bool {
 // next to an API credential is refused (CA-14). Without a certificate the
 // first credential value goes to the static token.
 func (a *Authenticator) Authenticate(state *tls.ConnectionState, authorization []string) (string, error) {
+	return a.authenticate(state, authorization, "")
+}
+
+func (a *Authenticator) authenticate(state *tls.ConnectionState, authorization []string, remoteAddr string) (string, error) {
 	if a.clientCerts && state != nil && len(state.PeerCertificates) > 0 {
 		if len(authorization) > 0 {
-			a.refusals.log("a client certificate next to an API credential")
+			a.refusals.log("a client certificate next to an API credential", remoteAddr)
 			return "", errUnauthenticated
 		}
 		p, ok := mtlsPrincipal(state)
 		if !ok {
-			a.refusals.log("a client certificate without exactly one URI SAN that is a SPIFFE ID")
+			a.refusals.log("a client certificate without exactly one URI SAN that is a SPIFFE ID", remoteAddr)
 			return "", errUnauthenticated
 		}
 		return p, nil
@@ -244,21 +254,68 @@ func (a *Authenticator) Authenticate(state *tls.ConnectionState, authorization [
 }
 
 // mtlsPrincipal returns "mtls:" and the SPIFFE ID of the verified leaf
-// certificate of state. The leaf must have exactly one URI SAN, a SPIFFE ID:
-// spiffe://, a lowercase trust domain with no port or user info, and no
-// query or fragment (CA-5). Thus one identity has one principal string. No
-// other field names a principal.
+// certificate of state. The leaf must have exactly one URI SAN, a valid
+// SPIFFE ID with a non-empty path (CA-5): spiffe://<trust-domain>/<path>, at
+// most 2,048 bytes, trust domain of 1 to 255 bytes using a-z, 0-9, ., - and
+// _ (no port or user info), non-empty path segments using ASCII letters,
+// digits, ., - and _ with no "." or ".." segment, and no query or fragment.
+// Thus one identity has one principal string. No other field names a
+// principal.
 func mtlsPrincipal(state *tls.ConnectionState) (string, bool) {
 	uris := state.PeerCertificates[0].URIs
 	if len(uris) != 1 {
 		return "", false
 	}
 	u := uris[0]
-	if u.Scheme != "spiffe" || u.Opaque != "" || u.User != nil || u.Hostname() == "" || u.Port() != "" ||
-		u.Host != strings.ToLower(u.Host) || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+	if u.Scheme != "spiffe" || u.Opaque != "" || u.User != nil ||
+		u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return "", false
 	}
-	return mtlsPrincipalPrefix + u.String(), true
+	s := u.String()
+	if !validSPIFFEID(s) {
+		return "", false
+	}
+	return mtlsPrincipalPrefix + s, true
+}
+
+func validSPIFFEID(id string) bool {
+	if len(id) > maxSPIFFEIDLen || !strings.HasPrefix(id, spiffeSchemePrefix) {
+		return false
+	}
+	rest := id[len(spiffeSchemePrefix):]
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 || slash > maxTrustDomainLen {
+		return false
+	}
+	td, path := rest[:slash], rest[slash:]
+	for i := 0; i < len(td); i++ {
+		if !isTrustDomainByte(td[i]) {
+			return false
+		}
+	}
+	segStart := 1
+	for i := 1; i <= len(path); i++ {
+		if i == len(path) || path[i] == '/' {
+			seg := path[segStart:i]
+			if seg == "" || seg == "." || seg == ".." {
+				return false
+			}
+			segStart = i + 1
+			continue
+		}
+		if !isPathSegmentByte(path[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isTrustDomainByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+}
+
+func isPathSegmentByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
 }
 
 // refusalLog logs why the Authenticator refused a request, at most once per
@@ -268,7 +325,7 @@ type refusalLog struct {
 	last map[string]time.Time
 }
 
-func (l *refusalLog) log(reason string) {
+func (l *refusalLog) log(reason, remoteAddr string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -279,6 +336,10 @@ func (l *refusalLog) log(reason string) {
 		l.last = map[string]time.Time{}
 	}
 	l.last[reason] = now
+	if remoteAddr != "" {
+		log.Printf("apiservice: refused caller %s: %s", remoteAddr, reason)
+		return
+	}
 	log.Printf("apiservice: refused a caller: %s", reason)
 }
 
@@ -289,7 +350,7 @@ func (a *Authenticator) AuthenticatePortProxy(r *http.Request, credential string
 	if credential != "" {
 		authorization = []string{credential}
 	}
-	return a.Authenticate(r.TLS, authorization)
+	return a.authenticate(r.TLS, authorization, r.RemoteAddr)
 }
 
 // CheckCapability is portproxy.Options.AuthenticateCapability. A port
@@ -327,18 +388,22 @@ func (a *Authenticator) CheckForwardedAuthorization(value string) error {
 	return nil
 }
 
-// peerTLS returns the TLS state of the gRPC call of ctx, nil in plaintext.
-// grpc-go sets it for calls served through ServeHTTP too.
-func peerTLS(ctx context.Context) *tls.ConnectionState {
+// peerTLSAndAddr returns the TLS state and remote address of the gRPC call
+// of ctx. grpc-go sets both for calls served through ServeHTTP too.
+func peerTLSAndAddr(ctx context.Context) (*tls.ConnectionState, string) {
 	p, ok := peer.FromContext(ctx)
 	if !ok {
-		return nil
+		return nil, ""
+	}
+	var addr string
+	if p.Addr != nil {
+		addr = p.Addr.String()
 	}
 	info, ok := p.AuthInfo.(credentials.TLSInfo)
 	if !ok {
-		return nil
+		return nil, addr
 	}
-	return &info.State
+	return &info.State, addr
 }
 
 // authenticateContext authenticates the gRPC call of ctx and returns ctx
@@ -346,7 +411,8 @@ func peerTLS(ctx context.Context) *tls.ConnectionState {
 // enduser.id (CA-37).
 func (a *Authenticator) authenticateContext(ctx context.Context) (context.Context, error) {
 	md, _ := metadata.FromIncomingContext(ctx)
-	principal, err := a.Authenticate(peerTLS(ctx), md.Get("authorization"))
+	tlsState, remoteAddr := peerTLSAndAddr(ctx)
+	principal, err := a.authenticate(tlsState, md.Get("authorization"), remoteAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -391,7 +457,7 @@ func (s *principalStream) Context() context.Context { return s.ctx }
 // context. A refused request gets 401.
 func (a *Authenticator) WrapHTTP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		principal, err := a.Authenticate(r.TLS, r.Header.Values("Authorization"))
+		principal, err := a.authenticate(r.TLS, r.Header.Values("Authorization"), r.RemoteAddr)
 		if err != nil {
 			if status.Code(err) == codes.Internal {
 				http.Error(w, "internal error", http.StatusInternalServerError)

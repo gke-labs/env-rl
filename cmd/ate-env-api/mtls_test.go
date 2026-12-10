@@ -15,12 +15,20 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -335,55 +343,138 @@ func TestCA5MTLSPrincipal(t *testing.T) {
 	}
 }
 
+// mintClientBundle signs a client certificate with ca using custom validity
+// and extended key usages, for negative handshake tests.
+func mintClientBundle(t *testing.T, ca *testcerts.Authority, notBefore, notAfter time.Time, eku []x509.ExtKeyUsage, uri string) []byte {
+	t.Helper()
+	u, err := url.Parse(uri)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		URIs:         []*url.URL{u},
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  eku,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, &key.PublicKey, ca.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return append(out, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})...)
+}
+
 // TestCA5MTLSUntrustedCertFailsHandshake checks CA-5: a client certificate
-// that does not chain to the bundle fails the TLS handshake, in TLS 1.2 and
-// 1.3.
+// that does not chain to the bundle, lacks the clientAuth EKU, or is expired
+// fails the TLS handshake, in TLS 1.2 and 1.3.
 func TestCA5MTLSUntrustedCertFailsHandshake(t *testing.T) {
 	if runAsMain() {
 		return
 	}
 	m := startMTLSMain(t, false)
 	other := testcerts.NewAuthority(t, "other CA")
-	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
-		cfg := m.tlsWith(t, other.ClientBundle(t, trainerID))
-		cfg.MinVersion, cfg.MaxVersion = version, version
-		conn, err := tls.Dial("tcp", m.addr, cfg)
-		if err == nil {
-			// In TLS 1.3 the server's alert arrives after the client's
-			// handshake ends.
-			conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-			_, err = conn.Read(make([]byte, 1))
-			conn.Close()
-		}
-		if err == nil || !strings.Contains(err.Error(), "bad certificate") {
-			t.Errorf("%s: err = %v, want the server's bad_certificate alert", tls.VersionName(version), err)
+	now := time.Now()
+	cases := map[string][]byte{
+		"other CA": other.ClientBundle(t, trainerID),
+		"serverAuth EKU only": mintClientBundle(
+			t, m.clientCA, now.Add(-time.Minute), now.Add(time.Hour),
+			[]x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, trainerID,
+		),
+		"expired": mintClientBundle(
+			t, m.clientCA, now.Add(-2*time.Hour), now.Add(-time.Hour),
+			[]x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, trainerID,
+		),
+	}
+	for name, bundle := range cases {
+		for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+			cfg := m.tlsWith(t, bundle)
+			cfg.MinVersion, cfg.MaxVersion = version, version
+			conn, err := tls.Dial("tcp", m.addr, cfg)
+			if err == nil {
+				// In TLS 1.3 the server's alert arrives after the client's
+				// handshake ends.
+				conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				_, err = conn.Read(make([]byte, 1))
+				conn.Close()
+			}
+			if err == nil || !strings.Contains(err.Error(), "bad certificate") {
+				t.Errorf("%s (%s): err = %v, want the server's bad_certificate alert", name, tls.VersionName(version), err)
+			}
 		}
 	}
 }
 
 // TestCA5MTLSNoSPIFFEID checks CA-5: a verified client certificate with no
-// URI SAN, a URI SAN that is not a SPIFFE ID (another scheme, no trust
-// domain, an uppercase trust domain, a port, user info, a query or a
-// fragment), or two URI SANs gets Unauthenticated on gRPC and 401 on MCP
+// URI SAN, a URI SAN that is not a valid SPIFFE ID (another scheme, empty or
+// invalid trust domain, uppercase trust domain, port or empty port, user
+// info, empty path, trailing slash, empty or dot path segments,
+// percent-encoding, disallowed path characters, query, fragment, or over
+// 2,048 bytes), or two URI SANs gets Unauthenticated on gRPC and 401 on MCP
 // and the port proxy, also on a server with the static token.
 func TestCA5MTLSNoSPIFFEID(t *testing.T) {
 	if runAsMain() {
 		return
 	}
 	m := startMTLSMain(t, true)
+	maxPrefix := "spiffe://cluster.local/"
+	maxID := maxPrefix + strings.Repeat("a", 2048-len(maxPrefix))
+	overMaxID := maxID + "a"
+	overTD := "spiffe://" + strings.Repeat("a", 256) + "/x"
+
 	for name, uris := range map[string][]string{
-		"no URI SAN":      nil,
-		"https URI":       {"https://cluster.local/ns/rl/sa/trainer"},
-		"no trust domain": {"spiffe:///ns/rl/sa/trainer"},
-		"uppercase":       {"spiffe://Cluster.local/ns/rl/sa/trainer"},
-		"port":            {"spiffe://cluster.local:443/ns/rl/sa/trainer"},
-		"user info":       {"spiffe://u@cluster.local/ns/rl/sa/trainer"},
-		"query":           {"spiffe://cluster.local/ns/rl/sa/trainer?x=1"},
-		"fragment":        {"spiffe://cluster.local/ns/rl/sa/trainer#x"},
-		"two URI SANs":    {trainerID, "spiffe://cluster.local/ns/rl/sa/other"},
+		"no URI SAN":            nil,
+		"https URI":             {"https://cluster.local/ns/rl/sa/trainer"},
+		"no trust domain":       {"spiffe:///ns/rl/sa/trainer"},
+		"uppercase":             {"spiffe://Cluster.local/ns/rl/sa/trainer"},
+		"port":                  {"spiffe://cluster.local:443/ns/rl/sa/trainer"},
+		"empty port":            {"spiffe://cluster.local:/ns/rl/sa/trainer"},
+		"ipv6 trust domain":     {"spiffe://[::1]/ns/rl/sa/trainer"},
+		"trust domain > 255":    {overTD},
+		"user info":             {"spiffe://u@cluster.local/ns/rl/sa/trainer"},
+		"empty user info":       {"spiffe://@cluster.local/ns/rl/sa/trainer"},
+		"empty path":            {"spiffe://cluster.local"},
+		"root slash":            {"spiffe://cluster.local/"},
+		"trailing slash":        {"spiffe://cluster.local/ns/rl/sa/trainer/"},
+		"empty segment":         {"spiffe://cluster.local/ns//sa/trainer"},
+		"dot segment":           {"spiffe://cluster.local/ns/./sa/trainer"},
+		"dotdot segment":        {"spiffe://cluster.local/ns/../sa/trainer"},
+		"percent encoded char":  {"spiffe://cluster.local/ns/rl/sa/%74rainer"},
+		"percent encoded slash": {"spiffe://cluster.local/ns/rl/sa/%2F"},
+		"percent encoded space": {"spiffe://cluster.local/ns/rl/sa/%20"},
+		"wildcard in path":      {"spiffe://cluster.local/ns/rl/sa/*"},
+		"query":                 {"spiffe://cluster.local/ns/rl/sa/trainer?x=1"},
+		"empty query":           {"spiffe://cluster.local/ns/rl/sa/trainer?"},
+		"fragment":              {"spiffe://cluster.local/ns/rl/sa/trainer#x"},
+		"over 2048 bytes":       {overMaxID},
+		"two URI SANs":          {trainerID, "spiffe://cluster.local/ns/rl/sa/other"},
 	} {
 		got := callAuth(t, m.addr, m.tlsWith(t, m.clientCA.ClientBundleURIs(t, uris...)), nil)
 		checkRoutes(t, name, got, wantAll(codes.Unauthenticated, http.StatusUnauthorized))
+	}
+
+	// Boundary valid SPIFFE IDs still authenticate: 2,048 bytes and mixed-case
+	// path segments with allowed punctuation.
+	for name, id := range map[string]string{
+		"2048 bytes":      maxID,
+		"mixed-case path": "spiffe://cluster_1.local/ns/RL/sa/Trainer-1_2.3",
+	} {
+		got := callAuth(t, m.addr, m.tlsWith(t, m.clientCA.ClientBundle(t, id)), nil)
+		checkRoutes(t, name, got, wantAll(codes.OK, http.StatusOK))
 	}
 }
 
@@ -418,8 +509,9 @@ func TestCA5MTLSOptionalCert(t *testing.T) {
 }
 
 // TestCA5MTLSClientCAReload checks CA-5: after the client CA file changes,
-// the next handshake verifies against the new bundle, with no restart, and
-// a change to a file that does not parse keeps the last good bundle.
+// the next handshake (including a resumed TLS 1.2 or 1.3 session) verifies
+// against the new bundle, with no restart, and a change that does not parse
+// or parses only in part keeps the last good bundle.
 func TestCA5MTLSClientCAReload(t *testing.T) {
 	if runAsMain() {
 		return
@@ -445,13 +537,77 @@ func TestCA5MTLSClientCAReload(t *testing.T) {
 	if !accepted(oldCert) || accepted(newCert) {
 		t.Fatal("before the change: want the old CA's certificate accepted and the new one's refused")
 	}
+
+	// Prime a resumable session for oldCert in TLS 1.2 and TLS 1.3, and verify
+	// that each actually resumes before rotating the CA bundle.
+	resumedCfgs := map[uint16]*tls.Config{}
+	doHealthz := func(cfg *tls.Config) (didResume bool, err error) {
+		conn, err := tls.Dial("tcp", m.addr, cfg)
+		if err != nil {
+			return false, err
+		}
+		defer conn.Close()
+		conn.SetDeadline(time.Now().Add(5 * time.Second))
+		didResume = conn.ConnectionState().DidResume
+		if _, err := io.WriteString(conn, "GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"); err != nil {
+			return didResume, err
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+		if err != nil {
+			return didResume, err
+		}
+		io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+		return didResume, nil
+	}
+	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+		cfg := m.tlsWith(t, oldCert)
+		cfg.MinVersion, cfg.MaxVersion = version, version
+		cfg.ClientSessionCache = tls.NewLRUClientSessionCache(8)
+		if _, err := doHealthz(cfg); err != nil {
+			t.Fatalf("%s initial handshake: %v", tls.VersionName(version), err)
+		}
+		resumed, err := doHealthz(cfg)
+		if err != nil {
+			t.Fatalf("%s resumed handshake before rotation: %v", tls.VersionName(version), err)
+		}
+		if !resumed {
+			t.Fatalf("%s: second handshake did not resume a session", tls.VersionName(version))
+		}
+		resumedCfgs[version] = cfg
+	}
+
 	replaceFile(t, m.caFile, next.PEM)
 	if accepted(oldCert) || !accepted(newCert) {
 		t.Fatal("after the change: want the new CA's certificate accepted and the old one's refused")
 	}
+	for _, version := range []uint16{tls.VersionTLS12, tls.VersionTLS13} {
+		conn, err := tls.Dial("tcp", m.addr, resumedCfgs[version])
+		if err == nil {
+			if !conn.ConnectionState().DidResume {
+				t.Errorf("%s after CA drop: expected a resumed session attempt", tls.VersionName(version))
+			}
+			// In TLS 1.3 the server's alert arrives after the client's
+			// handshake ends; reading before writing avoids EPIPE hiding it.
+			conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+			_, err = conn.Read(make([]byte, 1))
+			conn.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "bad certificate") {
+			t.Errorf("%s resumed session after CA drop: err = %v, want bad_certificate", tls.VersionName(version), err)
+		}
+	}
+
 	replaceFile(t, m.caFile, []byte("not PEM"))
 	if !accepted(newCert) {
 		t.Error("after a change that does not parse: the last good bundle is not kept")
+	}
+	// A file that parses only in part (a valid CA plus a truncated PEM block)
+	// must keep the last good bundle rather than replacing it.
+	partial := append(append([]byte(nil), m.clientCA.PEM...), next.PEM[:len(next.PEM)/2]...)
+	replaceFile(t, m.caFile, partial)
+	if !accepted(newCert) || accepted(oldCert) {
+		t.Error("after a partial PEM bundle: want the last good bundle kept (new accepted, old refused)")
 	}
 }
 
@@ -700,6 +856,31 @@ func TestCA37SpanEnduserID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	collectEnduserIDs := func() []string {
+		var got []string
+		for _, s := range rec.Ended() {
+			if s.SpanKind().String() != "server" {
+				continue
+			}
+			for _, a := range s.Attributes() {
+				if a.Key == "enduser.id" {
+					got = append(got, a.Value.AsString())
+				}
+			}
+		}
+		rec.Reset()
+		return got
+	}
+	checkEnduserID := func(name, want string, got []string) {
+		t.Helper()
+		switch {
+		case want == "" && len(got) != 0:
+			t.Errorf("%s: enduser.id = %q, want none", name, got)
+		case want != "" && (len(got) != 1 || got[0] != want):
+			t.Errorf("%s: enduser.id = %q, want [%q]", name, got, want)
+		}
+	}
+
 	for name, tc := range map[string]struct {
 		auth          *apiservice.Authenticator
 		authorization string
@@ -727,24 +908,46 @@ func TestCA37SpanEnduserID(t *testing.T) {
 		_, _ = ateenvv1alpha.NewEnvironmentServiceClient(conn).GetEnvironment(ctx, &ateenvv1alpha.GetEnvironmentRequest{Id: "e1"})
 		conn.Close()
 		srv.Stop()
+		checkEnduserID(name, tc.want, collectEnduserIDs())
+	}
 
-		var got []string
-		for _, s := range rec.Ended() {
-			if s.SpanKind().String() != "server" {
-				continue
-			}
-			for _, a := range s.Attributes() {
-				if a.Key == "enduser.id" {
-					got = append(got, a.Value.AsString())
-				}
-			}
+	// Client certificate cases over TLS: authenticated call stamps
+	// mtls:<SPIFFE ID>, and a refused certificate stamps nothing.
+	serverCA := testcerts.NewAuthority(t, "server CA")
+	clientCA := testcerts.NewAuthority(t, "client CA")
+	dir := t.TempDir()
+	certFile, keyFile := writePair(t, dir, "serving", serverCA.Server(t, apiServerName))
+	caFile := testcerts.WriteFile(t, dir, "client-ca.pem", clientCA.PEM)
+	tlsCfg, err := routertls.ServingConfig(certFile, keyFile, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := routertls.VerifyClientCertificates(tlsCfg, caFile, t.Logf); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		bundle []byte
+		want   string
+	}{
+		"client certificate":         {clientCA.ClientBundle(t, trainerID), "mtls:" + trainerID},
+		"client certificate refused": {clientCA.ClientBundleURIs(t), ""},
+	} {
+		srv := grpc.NewServer(append(grpcServerOptions(apiservice.NewAuthenticator(nil, true), nil, true), grpc.Creds(credentials.NewTLS(tlsCfg)))...)
+		ateenvv1alpha.RegisterEnvironmentServiceServer(srv, stubEnvironments{})
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
 		}
-		rec.Reset()
-		switch {
-		case tc.want == "" && len(got) != 0:
-			t.Errorf("%s: enduser.id = %q, want none", name, got)
-		case tc.want != "" && (len(got) != 1 || got[0] != tc.want):
-			t.Errorf("%s: enduser.id = %q, want [%q]", name, got, tc.want)
+		go srv.Serve(lis)
+		cfg := clientTLS(serverCA)
+		cfg.Certificates = []tls.Certificate{clientCert(t, tc.bundle)}
+		conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(credentials.NewTLS(cfg)))
+		if err != nil {
+			t.Fatal(err)
 		}
+		_, _ = ateenvv1alpha.NewEnvironmentServiceClient(conn).GetEnvironment(context.Background(), &ateenvv1alpha.GetEnvironmentRequest{Id: "e1"})
+		conn.Close()
+		srv.Stop()
+		checkEnduserID(name, tc.want, collectEnduserIDs())
 	}
 }

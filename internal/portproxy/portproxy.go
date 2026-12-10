@@ -43,9 +43,10 @@
 // WebSocket client that cannot set headers presents a port capability instead
 // (see CapabilityUser). A request with a client certificate presents no other
 // API credential, and its Authorization belongs to the daemon. Either way, a
-// daemon behind it must authenticate its own clients. The path form and the hostname form refuse
-// requests that a browser sends from another origin (see Options.TrustedOrigins),
-// so a web page cannot drive a daemon through a port-forwarded listener.
+// daemon behind it must authenticate its own clients. The path form and the
+// hostname form refuse requests that a browser sends from another origin (see
+// Options.TrustedOrigins), so a web page cannot drive a daemon through a
+// port-forwarded listener.
 package portproxy
 
 import (
