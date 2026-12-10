@@ -27,7 +27,7 @@ What it does:
      Reads the securityContext back from the live ate-env-api pods (MH-5), and dry-runs the
      ate-env-api and ate-env-reporter Deployments into a fresh namespace under Pod Security
      restricted, failing on any warning (MH-4).
-     Probes the NetworkPolicy with curl (MH-13). A pod in ate-env-mh13-probe reaches the API port.
+     Probes the NetworkPolicy with curl (MH-13, MH-16). A pod in ate-env-mh13-probe reaches the API port.
      A pod in the API's namespace, and one labeled ate.dev/worker-pool, time out on it. A pod
      reaches the metrics port of CoreDNS, and an ephemeral container in ate-env-api times out on it.
   8. Builds the envd runtime layer (integrations/e2b/layer) and registers the E2B base template with it on the rootfs image.
@@ -91,9 +91,11 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -286,6 +288,21 @@ def deploy_manifests(
         raise RuntimeError(f"Decoded token from secret ate-env-api-token in namespace {ns} is empty")
 
     lib.step(f"Applying Kubernetes manifests (namespace/{ns}, WorkerPool, Deployment/ate-env-api)...")
+    kube_api = kube_api_endpoints(
+        json.loads(
+            lib.run(
+                "kubectl",
+                f"--context={target.context}",
+                "-n",
+                "default",
+                "get",
+                "endpointslice",
+                "kubernetes",
+                "-o",
+                "json",
+            ).stdout
+        )
+    )
     with tempfile.TemporaryDirectory() as tmp_dir:
         policy_file = Path(tmp_dir) / "default-egress-policy.json"
         policy_file.write_text(json.dumps(DEFAULT_EGRESS_POLICY))
@@ -316,6 +333,7 @@ def deploy_manifests(
                 "--network-policy",
                 "--network-policy-ingress-namespaces",
                 MH13_PROBE_NS,
+                *[arg for ep in kube_api for arg in ("--network-policy-kube-api", ep)],
             ],
             ["kubectl", f"--context={target.context}", "apply", "-f", "-"],
             check=True,
@@ -591,23 +609,73 @@ def check_mh5_security_context(target: KindTarget, ns: str, app: str) -> None:
 MH13_PROBE_NS = "ate-env-mh13-probe"
 # curl exit codes: 0 got an HTTP response, 28 timed out. Any other code (a DNS
 # failure, a refused connection) fails the check. Each timeout has a positive
-# probe to the same port, so a port that nothing serves fails too.
+# probe to the same port, so a port that nothing serves fails too. Negative
+# probes run CURL_NEGATIVE_ATTEMPTS attempts spaced 5 s apart and require
+# CURL_TIMEOUT_TEXT on every attempt, so CNI startup lag or a DNS timeout
+# cannot produce a false pass.
 CURL_OK, CURL_TIMEOUT = 0, 28
+CURL_POSITIVE_ATTEMPTS = 12
+CURL_NEGATIVE_ATTEMPTS = 3
+CURL_TIMEOUT_TEXT = "Connection timed out"
+# Worst-case positive probe loop is 12 * 10 s + 11 * 5 s = 175 s; give 65 s of
+# headroom for image pull and container startup.
+PROBE_WAIT_TIMEOUT = 240.0
 CURL_EXIT = re.compile(r"^curl-exit=(\d+)$", re.MULTILINE)
+
+
+def format_host_port(host: str, port: int) -> str:
+    """Formats host:port, bracketing IPv6 literals."""
+    try:
+        if isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address):
+            return f"[{host}]:{port}"
+    except ValueError:
+        pass
+    return f"{host}:{port}"
+
+
+def kube_api_endpoints(doc: dict) -> list[str]:
+    """Returns IP:port (or [IPv6]:port) TCP endpoints from a Kubernetes
+    EndpointSlice or EndpointSliceList."""
+    slices = doc.get("items") if "items" in doc else [doc]
+    endpoints: list[str] = []
+    for sl in slices or []:
+        ports = [
+            int(p["port"])
+            for p in (sl.get("ports") or [])
+            if p.get("port") and (p.get("protocol") or "TCP").upper() == "TCP"
+        ]
+        for ep in sl.get("endpoints") or []:
+            for addr in ep.get("addresses") or []:
+                for port in ports:
+                    hp = format_host_port(addr, port)
+                    if hp not in endpoints:
+                        endpoints.append(hp)
+    if not endpoints:
+        raise RuntimeError("MH-13: endpointslice default/kubernetes has no TCP API endpoints")
+    return endpoints
 
 
 def probe_container(name: str, image: str, url: str, want: int, linger: bool) -> dict:
     """Returns a container that fetches url with curl and prints
-    curl-exit=<code>. A probe that wants CURL_OK retries for a minute, since
-    the network plugin can drop a new pod's traffic until it has seen the pod.
-    With linger it then sleeps: Substrate deletes a terminated pod labeled
-    ate.dev/worker-pool. It runs as a numeric non-root user, so it also starts
-    in a pod with runAsNonRoot."""
-    curl = f'curl -sS -o /dev/null -w "%{{http_code}}\\n" --connect-timeout 5 --max-time 10 {url}'
+    curl-exit=<code>. A probe that wants CURL_OK retries up to
+    CURL_POSITIVE_ATTEMPTS times, since the network plugin can drop a new pod's
+    traffic until it has seen the pod. A probe that wants CURL_TIMEOUT runs
+    CURL_NEGATIVE_ATTEMPTS attempts spaced 5 s apart, stopping early on any
+    exit other than CURL_TIMEOUT so a CNI startup delay cannot pass for a
+    NetworkPolicy block. With linger it then sleeps: Substrate deletes a
+    terminated pod labeled ate.dev/worker-pool. It runs as a numeric non-root
+    user, so it also starts in a pod with runAsNonRoot."""
+    curl = f'curl -sS -o /dev/null -w "%{{http_code}}\\n" --connect-timeout 5 --max-time 10 {shlex.quote(url)}'
     if want == CURL_OK:
-        script = f'for i in $(seq 12); do {curl}; c=$?; [ "$c" = 0 ] && break; sleep 5; done; echo "curl-exit=$c"'
+        script = (
+            f'for i in $(seq {CURL_POSITIVE_ATTEMPTS}); do {curl}; c=$?; '
+            f'[ "$c" = 0 ] && break; [ "$i" = {CURL_POSITIVE_ATTEMPTS} ] || sleep 5; done; echo "curl-exit=$c"'
+        )
     else:
-        script = f'{curl}; echo "curl-exit=$?"'
+        script = (
+            f'for i in $(seq {CURL_NEGATIVE_ATTEMPTS}); do {curl}; c=$?; '
+            f'[ "$c" = {CURL_TIMEOUT} ] || break; [ "$i" = {CURL_NEGATIVE_ATTEMPTS} ] || sleep 5; done; echo "curl-exit=$c"'
+        )
     if linger:
         script += "; sleep 600"
     return {
@@ -638,6 +706,21 @@ def curl_exit(logs: str) -> int | None:
     """Returns the curl exit code a probe printed, or None before it printed one."""
     m = CURL_EXIT.search(logs)
     return int(m.group(1)) if m else None
+
+
+def probe_pod_state(kctl: list[str], ns: str, name: str, container: str) -> str:
+    """Returns a short summary of pod phase and container state for timeout diagnostics."""
+    res = lib.run(*kctl, "-n", ns, "get", "pod", name, "-o", "json", check=False)
+    if res.returncode != 0 or not res.stdout.strip():
+        return f"pod status unavailable ({res.stderr.strip() or f'exit {res.returncode}'})"
+    try:
+        status = json.loads(res.stdout).get("status") or {}
+    except json.JSONDecodeError:
+        return "pod status unreadable"
+    phase = status.get("phase") or "Unknown"
+    statuses = (status.get("containerStatuses") or []) + (status.get("ephemeralContainerStatuses") or [])
+    cstate = next((s.get("state") for s in statuses if s.get("name") == container), None)
+    return f"phase={phase}, container {container} state={json.dumps(cstate, sort_keys=True)}"
 
 
 def add_ephemeral_container(kctl: list[str], ns: str, name: str, container: dict) -> None:
@@ -671,24 +754,30 @@ def running_pod(kctl: list[str], ns: str, selector: str) -> dict:
 
 
 def check_mh13_network_policy(target: KindTarget, ns: str, image: str) -> None:
-    """MH-13: the NetworkPolicy of ate-env-api is enforced in Kind.
+    """MH-13 and MH-16: the NetworkPolicy of ate-env-api is enforced in Kind.
 
     curl probes, each with a positive and a negative side, so a cluster whose
     network plugin does not enforce NetworkPolicy fails the check:
-    - ingress: a pod in MH13_PROBE_NS connects to the API port of the Service;
-      a pod in the API's namespace times out, and so does a pod in
-      MH13_PROBE_NS labeled ate.dev/worker-pool (D9).
-    - egress: a pod in MH13_PROBE_NS reaches the metrics port of a CoreDNS
-      pod; an ephemeral container in an API pod times out on it, because the
-      policy admits egress to any destination only on port 53.
+    - ingress (MH-13): a pod in MH13_PROBE_NS connects to the API port of the
+      Service ClusterIP; a pod in the API's namespace times out across three
+      attempts, and so does a pod in MH13_PROBE_NS labeled ate.dev/worker-pool
+      (D9). Using the ClusterIP removes DNS timeouts from the ingress probes.
+    - egress (MH-16): a pod in MH13_PROBE_NS reaches the metrics port of a
+      CoreDNS pod; an ephemeral container in an API pod times out on it across
+      three attempts, because the policy admits egress to any destination only
+      on port 53.
     """
     lib.step(f"MH-13: probing the NetworkPolicy of ate-env-api from namespace/{MH13_PROBE_NS} and namespace/{ns}...")
     kctl = ["kubectl", f"--context={target.context}"]
     lib.run(*kctl, "-n", ns, "get", "networkpolicy", "ate-env-api")
+    svc = json.loads(lib.run(*kctl, "-n", ns, "get", "service", "ate-env-api", "-o", "json").stdout)
+    api_ip = (svc.get("spec") or {}).get("clusterIP") or ""
+    if not api_ip or api_ip == "None":
+        raise RuntimeError(f"MH-13: service/{ns}/ate-env-api has no ClusterIP")
     source = running_pod(kctl, ns, "app=ate-env-api")
     dest = running_pod(kctl, "kube-system", "k8s-app=kube-dns")
-    api_url = f"http://ate-env-api.{ns}.svc:7777/healthz"
-    metrics_url = f"http://{dest['status']['podIP']}:9153/metrics"
+    api_url = f"http://{format_host_port(api_ip, 7777)}/healthz"
+    metrics_url = f"http://{format_host_port(dest['status']['podIP'], 9153)}/metrics"
     # (namespace, pod, container, want, what)
     probes = [
         (MH13_PROBE_NS, "mh13-allowed", "curl", CURL_OK, f"a pod in namespace/{MH13_PROBE_NS} to the API port"),
@@ -704,11 +793,19 @@ def check_mh13_network_policy(target: KindTarget, ns: str, image: str) -> None:
         probe_pod("mh13-worker-pool", MH13_PROBE_NS, image, api_url, CURL_TIMEOUT, {"ate.dev/worker-pool": "mh13-probe"}),
         probe_pod("mh13-metrics", MH13_PROBE_NS, image, metrics_url, CURL_OK),
     ]
-    # A rerun on REUSE_CLUSTER can find the last run's probes.
+    # A rerun on REUSE_CLUSTER can find the last run's probes, either still
+    # terminating or left behind by an aborted run that skipped finally.
     lib.run(*kctl, "-n", ns, "delete", "pod", "mh13-other-ns", "--ignore-not-found", "--wait=true", check=False)
+    lib.run(*kctl, "delete", "namespace", MH13_PROBE_NS, "--ignore-not-found", "--wait=false", check=False)
     lib.run(*kctl, "wait", "--for=delete", f"namespace/{MH13_PROBE_NS}", "--timeout=120s", check=False)
     try:
         lib.pipe(["kubectl", "create", "namespace", MH13_PROBE_NS, "--dry-run=client", "-o", "yaml"], [*kctl, "apply", "-f", "-"])
+        lib.wait_until(
+            lambda: lib.run(*kctl, "-n", MH13_PROBE_NS, "get", "serviceaccount", "default", check=False).returncode == 0,
+            timeout=30.0,
+            interval=0.5,
+            what=f"serviceaccount/default in namespace/{MH13_PROBE_NS}",
+        )
         for pod in pods:
             lib.run(*kctl, "apply", "-f", "-", input=json.dumps(pod))
         # Ephemeral containers cannot be removed, so each run adds one with a
@@ -722,13 +819,23 @@ def check_mh13_network_policy(target: KindTarget, ns: str, image: str) -> None:
             def printed(pns=pns, name=name, container=container):
                 logs = lib.run(*kctl, "-n", pns, "logs", name, "-c", container, check=False).stdout
                 return logs.strip() if curl_exit(logs) is not None else None
-            logs = lib.wait_until(printed, timeout=180.0, interval=2.0, what=f"MH-13 probe {name}/{container}")
+            try:
+                logs = lib.wait_until(printed, timeout=PROBE_WAIT_TIMEOUT, interval=2.0, what=f"MH-13 probe {name}/{container}")
+            except TimeoutError as exc:
+                detail = probe_pod_state(kctl, pns, name, container)
+                raise RuntimeError(f"MH-13: {exc} ({detail})") from exc
             code = curl_exit(logs)
-            logs = " ".join(logs.splitlines())
-            verdict = "connects" if want == CURL_OK else "times out"
-            lib.step(f"  {what}: curl exit {code} ({logs or 'no output'}), want exit {want} ({verdict})")
+            timeout_count = logs.count(CURL_TIMEOUT_TEXT)
+            flat_logs = " ".join(logs.splitlines())
+            verdict = "connects" if want == CURL_OK else f"times out ({CURL_NEGATIVE_ATTEMPTS}x {CURL_TIMEOUT_TEXT})"
+            lib.step(f"  {what}: curl exit {code} ({flat_logs or 'no output'}), want exit {want} ({verdict})")
             if code != want:
-                failures.append(f"{what}: curl exit {code} ({logs}), want {want} ({verdict})")
+                failures.append(f"{what}: curl exit {code} ({flat_logs}), want {want} ({verdict})")
+            elif want == CURL_TIMEOUT and timeout_count < CURL_NEGATIVE_ATTEMPTS:
+                failures.append(
+                    f"{what}: curl exit {code} had {timeout_count}/{CURL_NEGATIVE_ATTEMPTS} "
+                    f"'{CURL_TIMEOUT_TEXT}' messages ({flat_logs}), want {CURL_NEGATIVE_ATTEMPTS}"
+                )
         if failures:
             raise RuntimeError(
                 "MH-13: the NetworkPolicy of ate-env-api is not enforced as written (does the CNI enforce NetworkPolicy?):\n"

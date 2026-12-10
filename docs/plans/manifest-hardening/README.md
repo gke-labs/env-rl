@@ -1,7 +1,7 @@
 # Plan: manifest hardening
 
 Status: proposal against `main` at `27f4031` and Substrate `v1.0.0`. The criteria are rows `MH-1` to
-`MH-15` of [acceptance-criteria.md](./acceptance-criteria.md). Decisions `D1` to `D9` are proposals
+`MH-16` of [acceptance-criteria.md](./acceptance-criteria.md). Decisions `D1` to `D9` are proposals
 until the review. The review settled `D2`, `D6`, `D7` and the metrics ingress (resolved questions).
 Issue: #44 (threat model gap 7).
 
@@ -288,11 +288,13 @@ that rollout runs the hardened pods (MH-5). A server-side dry run of both Deploy
 namespace with the `restricted` labels and no worker pods checks their pod templates (MH-4).
 
 PR 4 switches the e2e deploy to `--network-policy` with `--network-policy-ingress-namespaces` set to
-a probe namespace that is not the API's. Unit tests keep covering the manifest without a policy. The
-suites reach the API through `kubectl port-forward`, which policies do not filter, so they exercise
-the egress rules only. Probe pods check the ingress rule, and a container in the API pod checks that
-egress outside the rules times out (MH-13). Kind v0.24 and later enforce NetworkPolicy with kindnet.
-The Kind API server runs on the node itself, so the Kubernetes API rule cannot be checked there.
+a probe namespace that is not the API's (and `--network-policy-kube-api` read from
+`endpointslice/kubernetes` because the Kind deploy also sets `--environment-metadata`). Unit tests
+keep covering the manifest without a policy. The suites reach the API through
+`kubectl port-forward`, which policies do not filter, so they exercise the egress rules only. Probe
+pods check the ingress rule (MH-13), and a container in the API pod checks that egress outside the
+rules times out (MH-16). Kind v0.24 and later enforce NetworkPolicy with kindnet. The Kind API
+server runs on the node itself, so the Kubernetes API rule cannot be negatively checked there.
 `MH-14` is a manual run on a GKE cluster with Dataplane V2 and `--environment-metadata`, recorded in
 the pull request.
 
@@ -309,7 +311,7 @@ One change per pull request:
 3. `--network-policy`, `--network-policy-ingress-namespaces` and `--network-policy-kube-api`, a
    NetworkPolicy section in `README.md`, and the threat model rows. `MH-6` to `MH-12` and `MH-15`.
    Depends on 2, because both edit the same threat model rows and `README.md` section.
-4. The Kind e2e with `--network-policy` and the probe pods. `MH-13`. Depends on 3.
+4. The Kind e2e with `--network-policy` and the probe pods. `MH-13`, `MH-16`. Depends on 3.
 5. The GKE run, recorded in the pull request that marks `MH-14`. Depends on 3.
 
 None depends on EG-28.

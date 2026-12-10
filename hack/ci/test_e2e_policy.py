@@ -14,7 +14,7 @@
 
 """Unit tests for the helpers of hack/ci/e2e.py, without a cluster: the
 global viewer binding (the pure merge, and the read and the ensure over a
-scripted lib.run), and the manifest hardening checks MH-4 and MH-5."""
+scripted lib.run), and the manifest hardening checks MH-4, MH-5, MH-13 and MH-16."""
 
 import json
 import re
@@ -349,28 +349,49 @@ def test_mh5_reads_only_running_pods(monkeypatch):
 
 
 class _ProbeKubectl:
-    """Stands in for lib.run in the MH-13 check: one running ate-env-api pod
-    and one CoreDNS pod, and each probe prints the curl exit code codes gives
-    for its pod name ("egress" for the ephemeral container) on its second
-    read of the logs."""
+    """Stands in for lib.run in the MH-13/MH-16 check: one ate-env-api Service
+    with a ClusterIP, one running ate-env-api pod, one CoreDNS pod, and each
+    probe prints its log lines and curl exit code on its second log read."""
 
-    def __init__(self, codes: dict[str, int], pods: int = 1, conflicts: int = 0):
+    def __init__(
+        self,
+        codes: dict[str, int],
+        pods: int = 1,
+        conflicts: int = 0,
+        api_ip: str = "10.96.0.10",
+        dns_ip: str = "10.0.0.5",
+        sa_delay: int = 1,
+        log_overrides: dict[str, str] | None = None,
+        pod_status_override: dict[str, dict] | None = None,
+    ):
         self.codes, self.pods, self.conflicts = codes, pods, conflicts
+        self.api_ip, self.dns_ip = api_ip, dns_ip
+        self.sa_delay = sa_delay
+        self.log_overrides = log_overrides or {}
+        self.pod_status_override = pod_status_override or {}
         self.calls: list[tuple] = []
         self.egress = ""
         self.reads: dict[str, int] = {}
 
     def _pod(self, name: str, ip: str = "10.0.0.9") -> dict:
+        status = self.pod_status_override.get(name, {"phase": "Running", "podIP": ip})
         return {
             "metadata": {"name": name},
             "spec": {"containers": [{"name": "ate-env-api"}]},
-            "status": {"phase": "Running", "podIP": ip},
+            "status": status,
         }
 
     def __call__(self, *argv, input=None, check=True, **_kw):
         self.calls.append((argv, input))
         out = ""
-        if "replace" in argv:
+        if "serviceaccount" in argv:
+            if self.sa_delay > 0:
+                self.sa_delay -= 1
+                return subprocess.CompletedProcess(list(argv), 1, stdout="", stderr='serviceaccounts "default" not found')
+            return subprocess.CompletedProcess(list(argv), 0, stdout="NAME      SECRETS   AGE\ndefault   0         1s\n", stderr="")
+        if "service" in argv and "ate-env-api" in argv:
+            out = json.dumps({"spec": {"clusterIP": self.api_ip}})
+        elif "replace" in argv:
             if self.conflicts:
                 self.conflicts -= 1
                 err = 'Operation cannot be fulfilled on pods "ate-env-api-0": the object has been modified'
@@ -381,12 +402,18 @@ class _ProbeKubectl:
             key = "egress" if container == self.egress else name
             self.reads[key] = self.reads.get(key, 0) + 1
             if self.reads[key] > 1:
-                out = f"200\ncurl-exit={self.codes[key]}\n"
+                if key in self.log_overrides:
+                    out = self.log_overrides[key]
+                elif self.codes[key] == e2e.CURL_TIMEOUT:
+                    line = "curl: (28) Connection timed out after 5001 milliseconds\n000\n"
+                    out = line * e2e.CURL_NEGATIVE_ATTEMPTS + f"curl-exit={self.codes[key]}\n"
+                else:
+                    out = f"200\ncurl-exit={self.codes[key]}\n"
         elif argv[2:6] == ("-n", "ate-env", "get", "pods"):
             out = json.dumps({"items": [self._pod(f"ate-env-api-{i}") for i in range(self.pods)]})
         elif argv[2:6] == ("-n", "kube-system", "get", "pods"):
             assert argv[argv.index("-l") + 1] == "k8s-app=kube-dns"
-            out = json.dumps({"items": [self._pod("coredns-1", "10.0.0.5"), dict(self._pod("coredns-0", "10.0.0.3"), status={"phase": "Pending"})]})
+            out = json.dumps({"items": [self._pod("coredns-1", self.dns_ip), dict(self._pod("coredns-0", "10.0.0.3"), status={"phase": "Pending"})]})
         elif "get" in argv and "pod" in argv:
             out = json.dumps(self._pod(argv[argv.index("pod") + 1]))
         return subprocess.CompletedProcess(list(argv), 0, stdout=out, stderr="")
@@ -410,6 +437,18 @@ def _applied(fake: _ProbeKubectl) -> dict[str, dict]:
 def test_mh13_passes_when_the_policy_is_enforced(monkeypatch):
     fake = _ProbeKubectl(ENFORCED)
     _run_mh13(monkeypatch, fake)
+    argvs = [a for a, _ in fake.calls]
+    # NetworkPolicy existence check runs first.
+    assert argvs[0][2:] == ("-n", "ate-env", "get", "networkpolicy", "ate-env-api")
+    # Pre-run REUSE_CLUSTER cleanup deletes pod, deletes namespace, then waits for delete.
+    del_pod_idx = next(i for i, a in enumerate(argvs) if a[2:6] == ("-n", "ate-env", "delete", "pod") and "--wait=true" in a)
+    del_ns_idx = next(i for i, a in enumerate(argvs) if a[2:5] == ("delete", "namespace", e2e.MH13_PROBE_NS) and i < len(argvs) - 2)
+    wait_ns_idx = next(i for i, a in enumerate(argvs) if a[2:5] == ("wait", "--for=delete", f"namespace/{e2e.MH13_PROBE_NS}"))
+    sa_idxs = [i for i, a in enumerate(argvs) if a[2:6] == ("-n", e2e.MH13_PROBE_NS, "get", "serviceaccount")]
+    first_apply_idx = next(i for i, a in enumerate(argvs) if "apply" in a)
+    assert del_pod_idx < del_ns_idx < wait_ns_idx < sa_idxs[0] < sa_idxs[-1] < first_apply_idx
+    assert len(sa_idxs) == 2
+
     pods = _applied(fake)
     assert {n: p["metadata"]["namespace"] for n, p in pods.items()} == {
         "mh13-allowed": e2e.MH13_PROBE_NS,
@@ -419,23 +458,59 @@ def test_mh13_passes_when_the_policy_is_enforced(monkeypatch):
     }
     assert "ate.dev/worker-pool" in pods["mh13-worker-pool"]["metadata"]["labels"]
     assert all("ate.dev/worker-pool" not in p["metadata"]["labels"] for n, p in pods.items() if n != "mh13-worker-pool")
-    url = lambda p: re.search(r"--max-time 10 (\S+);", p["spec"]["containers"][0]["command"][-1]).group(1)
-    api_url = "http://ate-env-api.ate-env.svc:7777/healthz"
-    assert url(pods["mh13-allowed"]) == url(pods["mh13-other-ns"]) == url(pods["mh13-worker-pool"]) == api_url
-    # Only the probes that must connect retry.
     script = lambda p: p["spec"]["containers"][0]["command"][-1]
+    url = lambda s: re.search(r"--connect-timeout 5 --max-time 10 (\S+);", s).group(1)
+    api_url = "http://10.96.0.10:7777/healthz"
+    assert url(script(pods["mh13-allowed"])) == url(script(pods["mh13-other-ns"])) == url(script(pods["mh13-worker-pool"])) == api_url
+    # Positive probes retry 12 times; negative probes run 3 attempts 5 s apart.
     assert "seq 12" in script(pods["mh13-allowed"]) and "seq 12" in script(pods["mh13-metrics"])
-    assert "seq 12" not in script(pods["mh13-other-ns"]) and "seq 12" not in script(pods["mh13-worker-pool"])
-    assert url(pods["mh13-metrics"]) == "http://10.0.0.5:9153/metrics"
-    # The ephemeral container goes into the API pod, to the same URL.
+    assert "seq 3" in script(pods["mh13-other-ns"]) and "sleep 5" in script(pods["mh13-other-ns"])
+    assert "seq 3" in script(pods["mh13-worker-pool"]) and "sleep 5" in script(pods["mh13-worker-pool"])
+    assert url(script(pods["mh13-metrics"])) == "http://10.0.0.5:9153/metrics"
+    # Every probe uses --connect-timeout 5 and valid POSIX sh syntax.
+    for p in pods.values():
+        assert "--connect-timeout 5 " in script(p)
+        assert subprocess.run(["sh", "-n", "-c", script(p)], check=False).returncode == 0
+    # The ephemeral container goes into the API pod, to the same URL, with 3 attempts and no linger.
     replace = next(c for c in fake.calls if "replace" in c[0])
     assert replace[0][replace[0].index("--raw") + 1] == "/api/v1/namespaces/ate-env/pods/ate-env-api-0/ephemeralcontainers"
     eph = json.loads(replace[1])["spec"]["ephemeralContainers"][-1]
-    assert "http://10.0.0.5:9153/metrics;" in eph["command"][-1] and "sleep" not in eph["command"][-1] and "seq" not in eph["command"][-1]
+    eph_script = eph["command"][-1]
+    assert url(eph_script) == "http://10.0.0.5:9153/metrics"
+    assert "seq 3" in eph_script and "sleep 5" in eph_script and "sleep 600" not in eph_script
+    assert subprocess.run(["sh", "-n", "-c", eph_script], check=False).returncode == 0
     # Every probe pod lingers, so Substrate never deletes the worker-pool one.
-    assert all(p["spec"]["containers"][0]["command"][-1].endswith("; sleep 600") for p in pods.values())
+    assert all(script(p).endswith("; sleep 600") for p in pods.values())
     assert eph["securityContext"]["runAsUser"] == 100 and eph["securityContext"]["runAsNonRoot"] is True
-    assert fake.calls[-1][0][2:4] == ("delete", "namespace")
+    # Finally deletes both mh13-other-ns and the probe namespace.
+    assert argvs[-2][2:7] == ("-n", "ate-env", "delete", "pod", "mh13-other-ns")
+    assert argvs[-1][2:5] == ("delete", "namespace", e2e.MH13_PROBE_NS)
+
+
+def test_mh13_brackets_and_quotes_ipv6_urls(monkeypatch):
+    fake = _ProbeKubectl(ENFORCED, api_ip="fd00:10:96::10", dns_ip="fd00:10:244::5")
+    _run_mh13(monkeypatch, fake)
+    pods = _applied(fake)
+    for name in ("mh13-allowed", "mh13-other-ns", "mh13-worker-pool"):
+        s = pods[name]["spec"]["containers"][0]["command"][-1]
+        assert "'http://[fd00:10:96::10]:7777/healthz'" in s
+        assert subprocess.run(["sh", "-n", "-c", s], check=False).returncode == 0
+    assert "'http://[fd00:10:244::5]:9153/metrics'" in pods["mh13-metrics"]["spec"]["containers"][0]["command"][-1]
+    replace = next(c for c in fake.calls if "replace" in c[0])
+    eph_script = json.loads(replace[1])["spec"]["ephemeralContainers"][-1]["command"][-1]
+    assert "'http://[fd00:10:244::5]:9153/metrics'" in eph_script
+
+
+@pytest.mark.parametrize("probe", ["mh13-other-ns", "mh13-worker-pool", "egress"])
+def test_mh13_fails_when_negative_timeout_is_not_connect_timeout(monkeypatch, probe):
+    # Exit 28 from a DNS timeout ("Resolving timed out") or fewer than 3
+    # "Connection timed out" lines must not pass as NetworkPolicy enforcement.
+    dns_timeout = "curl: (28) Resolving timed out after 5000 milliseconds\n000\n" * 3 + "curl-exit=28\n"
+    with pytest.raises(RuntimeError, match="Connection timed out"):
+        _run_mh13(monkeypatch, _ProbeKubectl(ENFORCED, log_overrides={probe: dns_timeout}))
+    only_two = "curl: (28) Connection timed out after 5000 milliseconds\n000\n" * 2 + "curl-exit=28\n"
+    with pytest.raises(RuntimeError, match="2/3 'Connection timed out'"):
+        _run_mh13(monkeypatch, _ProbeKubectl(ENFORCED, log_overrides={probe: only_two}))
 
 
 @pytest.mark.parametrize("probe", ["mh13-other-ns", "mh13-worker-pool", "egress"])
@@ -443,7 +518,8 @@ def test_mh13_fails_when_a_negative_probe_connects(monkeypatch, probe):
     fake = _ProbeKubectl(dict(ENFORCED, **{probe: 0}))
     with pytest.raises(RuntimeError, match="MH-13.*\n.*curl exit 0"):
         _run_mh13(monkeypatch, fake)
-    assert fake.calls[-1][0][2:4] == ("delete", "namespace")
+    assert fake.calls[-2][0][2:7] == ("-n", "ate-env", "delete", "pod", "mh13-other-ns")
+    assert fake.calls[-1][0][2:5] == ("delete", "namespace", e2e.MH13_PROBE_NS)
 
 
 def test_mh13_fails_on_a_cluster_that_does_not_enforce(monkeypatch):
@@ -462,6 +538,33 @@ def test_mh13_fails_on_any_other_exit_code(monkeypatch, probe, code):
         _run_mh13(monkeypatch, _ProbeKubectl(dict(ENFORCED, **{probe: code})))
 
 
+def test_mh13_timeout_includes_pod_phase_and_container_state(monkeypatch):
+    pod_status = {
+        "phase": "Pending",
+        "containerStatuses": [{"name": "curl", "state": {"waiting": {"reason": "ImagePullBackOff"}}}],
+    }
+    fake = _ProbeKubectl(ENFORCED, pod_status_override={"mh13-allowed": pod_status})
+    monkeypatch.setattr(e2e.lib, "run", fake)
+    monkeypatch.setattr(e2e.lib, "pipe", lambda *a, **k: subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
+
+    real_wait = e2e.lib.wait_until
+    seen_timeouts: list[float] = []
+
+    def wait_or_timeout(pred, timeout=30.0, interval=0.5, what="condition"):
+        if "MH-13 probe" in what:
+            seen_timeouts.append(timeout)
+            raise TimeoutError(f"Timed out waiting for {what} after {timeout}s")
+        return real_wait(pred, timeout=timeout, interval=0.0, what=what)
+
+    monkeypatch.setattr(e2e.lib, "wait_until", wait_or_timeout)
+    with pytest.raises(RuntimeError, match="phase=Pending.*ImagePullBackOff"):
+        e2e.check_mh13_network_policy(SimpleNamespace(context="kind-test"), "ate-env", "curl-img")
+    assert seen_timeouts == [e2e.PROBE_WAIT_TIMEOUT] and e2e.PROBE_WAIT_TIMEOUT > 180.0
+    assert fake.calls[-2][0][2:7] == ("-n", "ate-env", "delete", "pod", "mh13-other-ns")
+    assert fake.calls[-1][0][2:5] == ("delete", "namespace", e2e.MH13_PROBE_NS)
+
+
 def test_mh13_retries_a_conflicting_ephemeral_container_update(monkeypatch):
     fake = _ProbeKubectl(ENFORCED, conflicts=2)
     _run_mh13(monkeypatch, fake)
@@ -473,6 +576,58 @@ def test_mh13_retries_a_conflicting_ephemeral_container_update(monkeypatch):
 def test_mh13_needs_a_running_api_pod(monkeypatch):
     with pytest.raises(RuntimeError, match="no running pod with app=ate-env-api"):
         _run_mh13(monkeypatch, _ProbeKubectl(ENFORCED, pods=0))
+
+
+def test_mh13_kube_api_endpoints_handles_ipv4_ipv6_and_empty():
+    v4 = {"endpoints": [{"addresses": ["172.18.0.2"]}], "ports": [{"name": "https", "port": 6443, "protocol": "TCP"}]}
+    assert e2e.kube_api_endpoints(v4) == ["172.18.0.2:6443"]
+    v6 = {"endpoints": [{"addresses": ["fc00:f853:ccd:e793::2"]}], "ports": [{"port": 6443}]}
+    assert e2e.kube_api_endpoints(v6) == ["[fc00:f853:ccd:e793::2]:6443"]
+    with pytest.raises(RuntimeError, match="no TCP API endpoints"):
+        e2e.kube_api_endpoints({"endpoints": [], "ports": []})
+
+
+def test_mh13_deploy_manifests_passes_network_policy_and_kube_api_flags(monkeypatch):
+    piped: list[list[str]] = []
+
+    def fake_run(*argv, **_kw):
+        out = ""
+        if "get" in argv and "secret" in argv:
+            out = "dG9rZW4="  # base64("token")
+        elif "get" in argv and "endpointslice" in argv:
+            out = json.dumps({
+                "endpoints": [{"addresses": ["172.18.0.2"]}],
+                "ports": [{"name": "https", "port": 6443, "protocol": "TCP"}],
+            })
+        elif "get" in argv and "actor-template" in argv:
+            out = json.dumps({"actorTemplates": []})
+        return subprocess.CompletedProcess(list(argv), 0, stdout=out, stderr="")
+
+    def fake_pipe(p_argv, c_argv, **_kw):
+        piped.append(list(p_argv))
+        return subprocess.CompletedProcess(list(c_argv), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(e2e.lib, "run", fake_run)
+    monkeypatch.setattr(e2e.lib, "pipe", fake_pipe)
+    monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
+    monkeypatch.setattr(e2e, "ensure_global_viewer_binding", lambda *_a, **_k: None)
+    monkeypatch.setattr(e2e, "wait_golden", lambda *_a, **_k: None)
+
+    target = SimpleNamespace(context="kind-test")
+    tok = e2e.deploy_manifests(
+        target,
+        Path("kubectl-ate"),
+        Path("ate-env"),
+        "ate-env",
+        "default-template",
+        {"api": "api:img", "worker": "worker:img", "guest": "guest:img"},
+    )
+    assert tok == "token"
+    manifest_cmd = next(c for c in piped if c[:2] == ["ate-env", "manifest"] and "--api-image" in c)
+    assert "--environment-metadata" in manifest_cmd
+    assert "--network-policy" in manifest_cmd
+    assert manifest_cmd[manifest_cmd.index("--network-policy-ingress-namespaces") + 1] == e2e.MH13_PROBE_NS
+    assert manifest_cmd[manifest_cmd.index("--network-policy-kube-api") + 1] == "172.18.0.2:6443"
 
 
 def test_mh13_curl_exit_reads_the_printed_code():
