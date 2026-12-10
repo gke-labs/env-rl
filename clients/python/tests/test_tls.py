@@ -524,9 +524,17 @@ async def test_ca42_tls_context_https(https_server, mtls_https_server, pki, monk
         _get_sync(https_server, ctx)
     with pytest.raises(ssl.SSLCertVerificationError):
         await _get_async(https_server, ctx)
+    # A server name the certificate does not hold fails on both paths.
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", "other.ate-env.svc")
+    ctx = tls_context_from_env(https_server.url)
+    with pytest.raises(ssl.SSLCertVerificationError):
+        _get_sync(https_server, ctx)
+    with pytest.raises(ssl.SSLCertVerificationError):
+        await _get_async(https_server, ctx)
     monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", _SERVER_NAME)
     ctx = tls_context_from_env(https_server.url)
     assert ctx.check_hostname and ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.verify_flags == ssl.create_default_context().verify_flags
     https_server.sni.clear()
     assert _get_sync(https_server, ctx) == "ok"
     assert await _get_async(https_server, ctx) == "ok"
@@ -546,6 +554,13 @@ async def test_ca42_tls_context_https(https_server, mtls_https_server, pki, monk
         _get_sync(mtls_https_server, ctx)
     ctx.check_hostname = False  # isolates the client certificate from the name check
     assert _get_sync(mtls_https_server, ctx) == "ok"
+    # With the server name and without the CA file, the system roots do not trust the test CA.
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_CA_FILE")
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", _SERVER_NAME)
+    ctx = tls_context_from_env(https_server.url)
+    assert ctx.get_ca_certs() == ssl.create_default_context().get_ca_certs()
+    with pytest.raises(ssl.SSLCertVerificationError):
+        _get_sync(https_server, ctx)
 
 
 @pytest.mark.parametrize(
@@ -580,3 +595,19 @@ def test_ca42_tls_context_files(pki, tmp_path, monkeypatch):
         with pytest.raises(ValueError, match=match):
             tls_context_from_env("https://127.0.0.1:1")
         monkeypatch.delenv(var)
+
+    # A bundle that stops loading after the check (a rotation) raises ValueError too.
+    loads = 0
+    real_load = ssl.SSLContext.load_cert_chain
+
+    def _second_load_fails(self, *args, **kwargs):
+        nonlocal loads
+        loads += 1
+        if loads > 1:
+            raise OSError("gone")
+        return real_load(self, *args, **kwargs)
+
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", str(pki[3]))
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", _second_load_fails)
+    with pytest.raises(ValueError, match="does not load: gone"):
+        tls_context_from_env("https://127.0.0.1:1")

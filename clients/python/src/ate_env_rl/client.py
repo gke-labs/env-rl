@@ -233,6 +233,13 @@ def _no_password() -> bytes:
     raise ValueError("the private key is encrypted")
 
 
+def _load_client_cert(ctx: ssl.SSLContext, cert_file: str) -> None:
+    try:
+        ctx.load_cert_chain(cert_file, password=_no_password)
+    except (ssl.SSLError, ValueError, OSError) as e:
+        raise ValueError(f"ate_env_rl: {_TLS_CLIENT_CERT_ENV} {cert_file} does not load: {e}") from e
+
+
 def _pem_blocks(data: bytes) -> list[tuple[bytes, bytes]]:
     return [(m.group(1), m.group(0)) for m in _PEM_BLOCK.finditer(data)]
 
@@ -296,14 +303,9 @@ def _tls_env(endpoint: str) -> _TLSEnv | None:
                 f"ate_env_rl: {_TLS_CLIENT_CERT_ENV} {cert_file} must hold one PEM private key "
                 "and its certificate chain"
             )
-        try:
-            # Checks that the key is not encrypted and matches the
-            # certificate, as the Go client does.
-            ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_cert_chain(cert_file, password=_no_password)
-        except (ssl.SSLError, ValueError, OSError) as e:
-            raise ValueError(
-                f"ate_env_rl: {_TLS_CLIENT_CERT_ENV} {cert_file} does not load: {e}"
-            ) from e
+        # Checks that the key is not encrypted and matches the certificate,
+        # as the Go client does.
+        _load_client_cert(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), cert_file)
         key, chain = keys[0], b"\n".join(certs)
     return _TLSEnv(
         root=root,
@@ -381,8 +383,8 @@ class _ServerNameContext(ssl.SSLContext):
 def tls_context_from_env(endpoint: str) -> ssl.SSLContext | None:
     """An ``ssl.SSLContext`` for HTTP clients of ate-env-api, from ``SUBSTRATE_ENV_TLS_*``.
 
-    For HTTP and WebSocket clients that reach ate-env-api's port proxy or MCP
-    endpoint at the address of a :class:`Client`. It reads the variables the
+    For HTTP and WebSocket clients that reach ate-env-api's port proxy at the
+    address of a :class:`Client`. It reads the variables the
     ``Client`` reads, with the same checks and errors:
 
     - An endpoint without ``https://`` returns None (plaintext). Any of the
@@ -392,31 +394,36 @@ def tls_context_from_env(endpoint: str) -> ssl.SSLContext | None:
       file) is the client certificate.
     - ``SUBSTRATE_ENV_TLS_SERVER_NAME`` is the name the server certificate
       must hold, sent as SNI, instead of the URL's host. The returned context
-      applies it to each connection it wraps, so a caller passes only the
+      applies it to each connection made with it, so a caller passes only the
       context: ``httpx.Client(verify=ctx)``, ``websockets.connect(url, ssl=ctx)``
       or ``aiohttp.TCPConnector(ssl=ctx)``.
 
-    The files are read here, not on later connections. Without any variable,
-    an ``https://`` endpoint gets the defaults of ``ssl.create_default_context()``,
-    the system roots.
+    Build one context for each client: httpx sets the ALPN protocols of the
+    context it gets. The files are read once, here; a rotated certificate
+    needs a new context. Without any variable, an ``https://`` endpoint gets
+    the defaults of ``ssl.create_default_context()``, the system roots.
     """
     _normalize_target(endpoint)
     tls = _tls_env(endpoint)
     if tls is None:
         return None
+    ctx: ssl.SSLContext
     if tls.server_name:
-        ctx: ssl.SSLContext = _ServerNameContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.server_name = tls.server_name  # type: ignore[attr-defined]
-        # The verify flags of create_default_context, which vary by Python version.
-        ctx.verify_flags = ssl.create_default_context().verify_flags
+        # create_default_context returns a plain SSLContext. This builds the
+        # subclass with its protocol, verify flags (they vary by Python
+        # version) and roots.
+        named = _ServerNameContext(ssl.PROTOCOL_TLS_CLIENT)
+        named.server_name = tls.server_name
+        named.verify_flags = ssl.create_default_context().verify_flags
         if tls.root is not None:
-            ctx.load_verify_locations(cadata=tls.root.decode())
+            named.load_verify_locations(cadata=tls.root.decode())
         else:
-            ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
+            named.load_default_certs(ssl.Purpose.SERVER_AUTH)
+        ctx = named
     else:
         ctx = ssl.create_default_context(cadata=tls.root.decode() if tls.root else None)
     if tls.cert_file:
-        ctx.load_cert_chain(tls.cert_file, password=_no_password)
+        _load_client_cert(ctx, tls.cert_file)
     return ctx
 
 
