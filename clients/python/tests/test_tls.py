@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Client(credentials=...): TLS to ate-env-api against a local gRPC server."""
+"""TLS to ate-env-api against a local gRPC server: https://, SUBSTRATE_ENV_TLS_* and credentials."""
 
 import shutil
+import ssl
 import subprocess
 
 import grpc
@@ -99,21 +100,218 @@ async def test_https_url_with_credentials_uses_tls(tls_server, cert):
         await client.close()
 
 
-async def test_default_is_plaintext_even_for_https_url(tls_server, plaintext_server):
-    # Plaintext to a TLS server fails, and an https:// URL alone does not
-    # turn TLS on: the same URL shape reaches a plaintext server.
-    client = Client(tls_server)
+async def _fails(client: Client) -> None:
     try:
         with pytest.raises(grpc.aio.AioRpcError) as err:
             await _server_info(client)
         assert err.value.code() == grpc.StatusCode.UNAVAILABLE
     finally:
         await client.close()
-    client = Client(f"https://{plaintext_server}")
+
+
+async def test_ca12_https_endpoint(tls_server, plaintext_server):
+    """CA-12: https:// dials TLS with the system roots; http:// and host:port dial plaintext."""
+    # The system roots do not trust the self-signed certificate, thus the
+    # handshake fails: the client spoke TLS.
+    await _fails(Client(f"https://{tls_server}"))
+    await _fails(Client(f"https://{plaintext_server}"))
+    for endpoint in (f"http://{plaintext_server}", plaintext_server, f"http://{plaintext_server}/"):
+        client = Client(endpoint)
+        try:
+            assert await _server_info(client) == "auth="
+        finally:
+            await client.close()
+    await _fails(Client(tls_server))
+    await _fails(Client(f"http://{tls_server}"))
+
+
+_SERVER_NAME = "ate-env-api.ate-env.svc"
+
+
+def _openssl(*args: str) -> None:
+    subprocess.run(["openssl", *args], check=True, capture_output=True)
+
+
+@pytest.fixture(scope="module")
+def pki(tmp_path_factory):
+    """A test CA, a server certificate for _SERVER_NAME only and a client credential bundle.
+
+    Returns the paths of ca.pem, server.pem, server.key and client-bundle.pem.
+    """
+    if shutil.which("openssl") is None:
+        pytest.skip("openssl is not installed")
+    d = tmp_path_factory.mktemp("pki")
+    _openssl(
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=test-ca", "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign",
+        "-keyout", str(d / "ca.key"), "-out", str(d / "ca.pem"),
+    )  # fmt: skip
+    for name, ext in (
+        ("server", f"subjectAltName=DNS:{_SERVER_NAME}\nextendedKeyUsage=serverAuth\n"),
+        ("client", "subjectAltName=URI:spiffe://cluster.local/ns/rl/sa/trainer\nextendedKeyUsage=clientAuth\n"),
+    ):
+        (d / f"{name}.ext").write_text(ext)
+        _openssl(
+            "req", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={name}",
+            "-keyout", str(d / f"{name}.key"), "-out", str(d / f"{name}.csr"),
+        )  # fmt: skip
+        _openssl(
+            "x509", "-req", "-in", str(d / f"{name}.csr"), "-CA", str(d / "ca.pem"),
+            "-CAkey", str(d / "ca.key"), "-CAcreateserial", "-days", "1",
+            "-extfile", str(d / f"{name}.ext"), "-out", str(d / f"{name}.pem"),
+        )  # fmt: skip
+    # The kubelet's credential bundle shape: the key, then the chain.
+    (d / "client-bundle.pem").write_bytes((d / "client.key").read_bytes() + (d / "client.pem").read_bytes())
+    return d / "ca.pem", d / "server.pem", d / "server.key", d / "client-bundle.pem"
+
+
+@pytest.fixture
+async def ca_server(pki):
+    """A TLS server with a certificate for _SERVER_NAME from the test CA; it requests no client certificate."""
+    ca, cert, key, _ = pki
+    creds = grpc.ssl_server_credentials(((key.read_bytes(), cert.read_bytes()),))
+    server, target = await _serve(lambda s: s.add_secure_port("localhost:0", creds))
+    yield target
+    await server.stop(0)
+
+
+@pytest.fixture
+async def mtls_server(pki):
+    """The server of ca_server, requiring a client certificate from the test CA."""
+    ca, cert, key, _ = pki
+    creds = grpc.ssl_server_credentials(
+        ((key.read_bytes(), cert.read_bytes()),),
+        root_certificates=ca.read_bytes(),
+        require_client_auth=True,
+    )
+    server, target = await _serve(lambda s: s.add_secure_port("localhost:0", creds))
+    yield target
+    await server.stop(0)
+
+
+async def test_ca12_tls_env_vars(ca_server, mtls_server, pki, cert, tmp_path, monkeypatch):
+    """CA-12: SUBSTRATE_ENV_TLS_* set the roots, the server name and the client certificate."""
+    ca, _, _, bundle = pki
+    # The certificate holds only _SERVER_NAME, the endpoint is localhost.
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(ca))
+    await _fails(Client(f"https://{ca_server}"))
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", _SERVER_NAME)
+    client = Client(f"https://{ca_server}", auth_token="tok")
+    try:
+        assert await _server_info(client) == "auth=Bearer tok"
+    finally:
+        await client.close()
+    # Two PEM certificates concatenated with no trailing newline between them still load and verify.
+    glued_ca = tmp_path / "glued-ca.pem"
+    glued_ca.write_bytes(cert[0].rstrip(b"\r\n") + ca.read_bytes())
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(glued_ca))
+    client = Client(f"https://{ca_server}")
     try:
         assert await _server_info(client) == "auth="
     finally:
         await client.close()
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(ca))
+    await _fails(Client(f"https://{mtls_server}"))
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", str(bundle))
+    client = Client(f"https://{mtls_server}")
+    try:
+        assert await _server_info(client) == "auth="
+    finally:
+        await client.close()
+    # Two PEM certificates in the client bundle where the first END line carries trailing
+    # whitespace (so _pem_blocks captures no newline) still load and authenticate when joined.
+    client_cert = (bundle.parent / "client.pem").read_bytes()
+    client_key = (bundle.parent / "client.key").read_bytes()
+    glued_bundle = tmp_path / "glued-client.pem"
+    glued_bundle.write_bytes(client_cert.rstrip(b"\r\n") + b" \n" + ca.read_bytes() + client_key)
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", str(glued_bundle))
+    client = Client(f"https://{mtls_server}")
+    try:
+        assert await _server_info(client) == "auth="
+    finally:
+        await client.close()
+    # Without the CA, the system roots do not trust the server.
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_CA_FILE")
+    await _fails(Client(f"https://{ca_server}"))
+
+
+async def test_ca12_tls_env_var_files(pki, tmp_path, monkeypatch):
+    """CA-12: a file that is missing or holds no PEM block of the right kind is an error at construction."""
+    ca, server_cert, _, _ = pki
+    not_pem = tmp_path / "not.pem"
+    not_pem.write_text("-----BEGIN CERTIFICATE-----\nbm90IGEgY2VydA==\n-----END CERTIFICATE-----\n")
+    empty = tmp_path / "empty.pem"
+    empty.write_text("")
+    text_only = tmp_path / "text.pem"
+    text_only.write_text("not a certificate\n")
+    # The client key with the server certificate, and the client key encrypted.
+    client_key = (pki[3].parent / "client.key").read_bytes()
+    key_only = tmp_path / "key-only.pem"
+    key_only.write_bytes(client_key)
+    mismatched = tmp_path / "mismatched.pem"
+    mismatched.write_bytes(client_key + server_cert.read_bytes())
+    encrypted = tmp_path / "encrypted.pem"
+    _openssl(
+        "pkey", "-in", str(pki[3].parent / "client.key"), "-aes256",
+        "-passout", "pass:x", "-out", str(tmp_path / "enc.key"),
+    )  # fmt: skip
+    encrypted.write_bytes((tmp_path / "enc.key").read_bytes() + (pki[3].parent / "client.pem").read_bytes())
+    for var, path, match in (
+        ("SUBSTRATE_ENV_TLS_CA_FILE", tmp_path / "missing.pem", "missing.pem"),
+        ("SUBSTRATE_ENV_TLS_CA_FILE", empty, "holds no PEM certificate"),
+        ("SUBSTRATE_ENV_TLS_CA_FILE", text_only, "holds no PEM certificate"),
+        ("SUBSTRATE_ENV_TLS_CA_FILE", key_only, "holds no PEM certificate"),
+        ("SUBSTRATE_ENV_TLS_CA_FILE", not_pem, "holds no PEM certificate"),
+        ("SUBSTRATE_ENV_TLS_CLIENT_CERT", server_cert, "one PEM private key"),
+        ("SUBSTRATE_ENV_TLS_CLIENT_CERT", tmp_path / "missing.pem", "missing.pem"),
+        ("SUBSTRATE_ENV_TLS_CLIENT_CERT", mismatched, "does not load"),
+        ("SUBSTRATE_ENV_TLS_CLIENT_CERT", encrypted, "does not load"),
+    ):
+        monkeypatch.setenv(var, str(path))
+        with pytest.raises(ValueError, match=match):
+            Client("https://127.0.0.1:1")
+        monkeypatch.delenv(var)
+
+    # An OSError from load_cert_chain (e.g. a file removed between read and load) raises ValueError.
+    def _raise_oserror(*_args, **_kwargs):
+        raise OSError("gone")
+
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", str(pki[3]))
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", _raise_oserror)
+    with pytest.raises(ValueError, match="does not load"):
+        Client("https://127.0.0.1:1")
+
+
+@pytest.mark.parametrize(
+    "var", ["SUBSTRATE_ENV_TLS_CA_FILE", "SUBSTRATE_ENV_TLS_SERVER_NAME", "SUBSTRATE_ENV_TLS_CLIENT_CERT"]
+)
+@pytest.mark.parametrize("endpoint", ["127.0.0.1:1", "http://127.0.0.1:1", "localhost:7777"])
+async def test_ca12_tls_with_plaintext_endpoint(var, endpoint, monkeypatch):
+    """CA-12: a SUBSTRATE_ENV_TLS_* variable with a plaintext endpoint is an error that names https://."""
+    monkeypatch.setenv(var, "set")
+    with pytest.raises(ValueError, match=rf"an https:// endpoint is required with {var}"):
+        Client(endpoint)
+
+
+async def test_ca12_credentials_take_precedence(ca_server, pki, monkeypatch):
+    """CA-12: explicit credentials win over the SUBSTRATE_ENV_TLS_* variables, also for a plaintext endpoint."""
+    ca, _, _, _ = pki
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", "/does/not/exist")
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", "/does/not/exist")
+    creds = grpc.ssl_channel_credentials(root_certificates=ca.read_bytes())
+    options = [("grpc.ssl_target_name_override", _SERVER_NAME)]
+    for endpoint in (f"https://{ca_server}", ca_server):
+        client = Client(endpoint, credentials=creds, channel_options=options)
+        try:
+            assert await _server_info(client) == "auth="
+        finally:
+            await client.close()
+    channel = grpc.aio.insecure_channel("127.0.0.1:1")
+    try:
+        Client(channel=channel)  # a caller-owned channel ignores them too
+    finally:
+        await channel.close()
 
 
 async def test_tls_client_to_plaintext_server_fails(plaintext_server, cert):
@@ -161,3 +359,75 @@ async def test_channel_options_reach_secure_channel(tls_server, cert):
 async def test_invalid_credentials_type_raises():
     with pytest.raises(TypeError, match="grpc.ChannelCredentials"):
         Client("localhost:1", credentials="invalid")
+
+
+async def test_ca12_channel_options_precedence(ca_server, pki, monkeypatch):
+    """CA-12: explicit channel_options win over SUBSTRATE_ENV_TLS_SERVER_NAME."""
+    ca, _, _, _ = pki
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(ca))
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", "wrong.example")
+    client = Client(
+        f"https://{ca_server}",
+        channel_options=[("grpc.ssl_target_name_override", _SERVER_NAME)],
+    )
+    try:
+        assert await _server_info(client) == "auth="
+    finally:
+        await client.close()
+
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", _SERVER_NAME)
+    await _fails(
+        Client(
+            f"https://{ca_server}",
+            channel_options=[("grpc.ssl_target_name_override", "wrong.example")],
+        )
+    )
+
+
+async def test_ca12_unsupported_endpoint_scheme(plaintext_server, monkeypatch):
+    """CA-12: unsupported schemes and empty targets fail at construction while C-core gRPC schemes work."""
+    for bad in (
+        "foo://",
+        "HTTPS://localhost:1",
+        "HTTP://localhost:1",
+        "Https://localhost:1",
+        "grpcs://localhost:1",
+        "tls://localhost:1",
+        " https://localhost:1",
+        "unknownscheme:///localhost:1",
+        "passthrough:///bufconn",
+    ):
+        with pytest.raises(ValueError, match="unsupported scheme") as err:
+            Client(bad)
+        assert "passthrough" not in str(err.value).split("(", 1)[1]
+
+    for empty in ("https://", "http://", "https:///", "http:///", "/"):
+        with pytest.raises(ValueError, match="empty target"):
+            Client(empty)
+
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", _SERVER_NAME)
+    with pytest.raises(ValueError, match="empty target"):
+        Client("https://")
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_SERVER_NAME")
+
+    # Upper-case gRPC resolver schemes still dial plaintext as gRPC accepts them.
+    client = Client(f"DNS:///{plaintext_server}")
+    try:
+        assert await _server_info(client) == "auth="
+    finally:
+        await client.close()
+
+    for ok in (
+        "dns:///localhost:1",
+        "DNS:///localhost:1",
+        "Dns:///localhost:1",
+        "unix:///tmp/ate-env-test.sock",
+        "unix-abstract:///ate-env-test",
+        "xds:///localhost:1",
+        "ipv4:///127.0.0.1:1",
+        "ipv6:///[::1]:1",
+        "google-c2p:///localhost:1",
+        "https://dns:///localhost:1",
+    ):
+        client = Client(ok)
+        await client.close()

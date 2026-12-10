@@ -24,7 +24,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/agent-substrate/env/internal/ate"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -336,4 +338,59 @@ func TestAwaitWakeLogNamesTheBoundThatCutTheRead(t *testing.T) {
 			}
 		})
 	}
+}
+
+type hangingGetActorClient struct {
+	ateapipb.ControlClient
+	onGetActor func(context.Context, *ateapipb.GetActorRequest, ...grpc.CallOption) (*ateapipb.Actor, error)
+}
+
+func (c *hangingGetActorClient) GetActor(ctx context.Context, req *ateapipb.GetActorRequest, opts ...grpc.CallOption) (*ateapipb.Actor, error) {
+	return c.onGetActor(ctx, req, opts...)
+}
+
+func assertFastPathStateReadBound(t *testing.T, budget, readCap, wantBound time.Duration, boundName string) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var gotDeadline time.Duration
+		ctrlClient := &hangingGetActorClient{
+			onGetActor: func(ctx context.Context, _ *ateapipb.GetActorRequest, _ ...grpc.CallOption) (*ateapipb.Actor, error) {
+				if d, ok := ctx.Deadline(); ok {
+					gotDeadline = d.Sub(start)
+				}
+				<-ctx.Done()
+				return nil, status.FromContextError(ctx.Err()).Err()
+			},
+		}
+		s := New(ate.NewControlClient(ctrlClient), "127.0.0.1:1", "")
+		s.WakeBudget = budget
+		s.WakeStateReadCap = readCap
+
+		err := s.fastPathUnavailableStateErr(context.Background(), DefaultAtespace, "env-1", status.Error(codes.Unavailable, "503"))
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("fastPathUnavailableStateErr = %v, want nil on timeout with live caller ctx", err)
+		}
+		if gotDeadline != wantBound {
+			t.Fatalf("GetActor deadline = %s, want %s %s", gotDeadline, boundName, wantBound)
+		}
+		if elapsed != wantBound {
+			t.Fatalf("elapsed = %s, want %s %s", elapsed, boundName, wantBound)
+		}
+	})
+}
+
+// TestFastPathUnavailableStateErrCappedByWakeBudget checks BC3: when
+// WakeBudget is shorter than WakeStateReadCap, fastPathUnavailableStateErr
+// cuts a hanging GetActor read at WakeBudget instead of WakeStateReadCap.
+func TestFastPathUnavailableStateErrCappedByWakeBudget(t *testing.T) {
+	assertFastPathStateReadBound(t, 500*time.Millisecond, 5*time.Second, 500*time.Millisecond, "WakeBudget")
+}
+
+// TestFastPathUnavailableStateErrCappedByStateReadCap checks that when
+// WakeStateReadCap is shorter than WakeBudget, fastPathUnavailableStateErr
+// cuts a hanging GetActor read at WakeStateReadCap instead of WakeBudget.
+func TestFastPathUnavailableStateErrCappedByStateReadCap(t *testing.T) {
+	assertFastPathStateReadBound(t, 5*time.Second, 500*time.Millisecond, 500*time.Millisecond, "WakeStateReadCap")
 }

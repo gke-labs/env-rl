@@ -38,7 +38,9 @@ land in ``ate_env_client_grade_seconds``.
 
 A Substrate actor has one container, thus the clean grading container of the
 MLPerf setup is a second environment from the same image: ``fresh_eval_env``
-acquires it from the warm pool and releases it after the grade.
+acquires it with a deny-all egress policy (from the image's deny-all pool when
+warm, or by a cold create) unless the caller passes an ``egress_policy``, and
+releases it after the grade.
 
 R2E-Gym is not on PyPI; install it from its checkout
 (``pip install -e path/to/R2E-Gym``). Importing this module is cheap and the
@@ -48,6 +50,7 @@ R2E-Gym subclasses are built on first use, so the package works without it.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import inspect
 import io
 import logging
@@ -59,6 +62,8 @@ import threading
 import uuid
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
+
+from ate_env_rl.types import EgressPolicy
 
 if TYPE_CHECKING:
     AteEnvRepoEnv: type[Any]
@@ -392,12 +397,35 @@ def make_fleet_repo_env(handle: Any, *, command_files=None, verbose: bool = Fals
 
 
 @contextlib.contextmanager
-def fresh_eval_env(fleet: Any, handle: Any, **repo_env_kwargs: Any) -> Iterator[tuple[Any, Any]]:
+def fresh_eval_env(
+    fleet: Any,
+    handle: Any,
+    *,
+    egress_policy: EgressPolicy | None = EgressPolicy(),
+    **repo_env_kwargs: Any,
+) -> Iterator[tuple[Any, Any]]:
     """A second environment from the same task image, for grading in a clean
     filesystem (the ``eval`` container of the MLPerf setup). Yields
     ``(eval_handle, repo_env)``; the handle is released on exit. Apply the
     agent's patch with ``repo_env.runtime.apply_patch(...)`` and grade with
     ``repo_env.compute_reward()``.
+
+    The grading environment is acquired with ``egress_policy``, deny-all by
+    default whatever the task's policy, so a grade cannot fetch a fix (FL-32).
+    The acquire comes from the image's deny-all pool when warm, and is a cold
+    create when that pool is empty. A trainer warms it with
+    ``fleet.warm_image(image, egress_policy=EgressPolicy())``, or, when using
+    ``LookaheadWarmer``, runs a second
+    ``LookaheadWarmer(fleet, egress_policy=EgressPolicy())`` and keeps the
+    grades out of the first warmer's demand. When ``FleetConfig.egress_policy``
+    is ``EgressPolicy()`` (deny-all), ``LookaheadWarmer(fleet)`` and
+    ``LookaheadWarmer(fleet, egress_policy=EgressPolicy())`` share one pool
+    key, so such a fleet uses a single warmer whose demand includes grades.
+    With a policy, ``handle.task`` must be a ``Task`` (a dataclass), as on a
+    ``SandboxHandle``; the ``ate-env-api`` server must list the feature
+    ``egress_policy``; and a custom ``BackendDriver`` must accept the
+    ``egress_policy`` keyword in ``acquire``. ``egress_policy=None`` acquires
+    ``handle.task`` as it is.
 
     ``fleet`` must be a ``SandboxFleet``: an ``AsyncSandboxFleet`` raises
     ``TypeError``. R2E-Gym and ``handle.task.metadata["ds"]`` are checked
@@ -411,7 +439,10 @@ def fresh_eval_env(fleet: Any, handle: Any, **repo_env_kwargs: Any) -> Iterator[
         )
     _build_classes()
     _dataset_row(handle)
-    eval_handle = fleet.acquire(handle.task)
+    task = handle.task
+    if egress_policy is not None:
+        task = dataclasses.replace(task, egress_policy=egress_policy)
+    eval_handle = fleet.acquire(task)
     try:
         env = make_fleet_repo_env(eval_handle, **repo_env_kwargs)
         try:

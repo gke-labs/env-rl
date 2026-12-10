@@ -3,14 +3,14 @@
 Status: proposal, 2026-11-13, checked against `main` at `456353fd` and Substrate at the pin
 (`274605f1`) and at its `main` (`cf5768a0`). Pull request 1, the store, is
 [0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3). Pull
-request 3, the time to live, is #36. Labels (2) and `ate_env_e2b` (4) are not built. Decided on
-2026-11-15: EM-E (the actor first) and EM-F (a read from the API server before each delete by
-deadline). Decided on 2026-11-16: EM-D (reads from the informer alone), EM-G (a list with a selector
-takes the ids from the informer), EM-H (one switch, and E2B's default lifetime with it) and EM-I
-(the sweep stops after 5 tries). Revised on 2026-12-09 (#75): EM-B and EM-H keep one switch, and
-`ate_env_e2b` gives a sandbox that names no `timeout` no deadline. Issues: #28 (time to live), #29
-(labels; its first part, `ListEnvironments`, is a pull request of its own). The criteria are in
-[acceptance-criteria.md](./acceptance-criteria.md), group `EM`.
+request 2, labels, is #144. Pull request 3, the time to live, is #36. `ate_env_e2b` (4) is not
+built. Decided on 2026-11-15: EM-E (the actor first) and EM-F (a read from the API server before
+each delete by deadline). Decided on 2026-11-16: EM-D (reads from the informer alone), EM-G (a list
+with a selector takes the ids from the informer), EM-H (one switch, and E2B's default lifetime with
+it) and EM-I (the sweep stops after 5 tries). Revised on 2026-12-09 (#75): EM-B and EM-H keep one
+switch, and `ate_env_e2b` gives a sandbox that names no `timeout` no deadline. Issues: #28 (time to
+live), #29 (labels; its first part, `ListEnvironments`, is a pull request of its own). The criteria
+are in [acceptance-criteria.md](./acceptance-criteria.md), group `EM`.
 
 ## 1. Goal
 
@@ -198,15 +198,15 @@ dropped.
 
 On `proto/ateenv/v1alpha`:
 
-| Change                                                 | Meaning                                                                                                                                                                                            |
-| ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `CreateEnvironmentRequest.labels`                      | Labels of the new environment.                                                                                                                                                                     |
-| `CreateEnvironmentRequest.time_to_live`                | A duration from the create. Unset: no deadline.                                                                                                                                                    |
-| `Environment.labels`, `Environment.expire_time`        | Returned by get, create and list.                                                                                                                                                                  |
-| `ListEnvironmentsRequest.label_selector`               | Equality on a set of labels. Applied with the status filter, on each page.                                                                                                                         |
-| `SetEnvironmentTimeToLive(id, atespace, time_to_live)` | A new deadline, counted from the call. Zero removes the deadline. This is E2B's `set_timeout`.                                                                                                     |
-| `SetEnvironmentTimeToLiveResponse.environment`         | The environment as `GetEnvironment` reports it, with the deadline that the call wrote in `expire_time` (unset when the call removed the deadline). The caller needs no read after the call (EM-D). |
-| `GetServerInfoResponse`                                | Says whether labels and the time to live are on.                                                                                                                                                   |
+| Change                                                 | Meaning                                                                                                                                                                                                                                    |
+| ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `CreateEnvironmentRequest.labels`                      | Labels of the new environment.                                                                                                                                                                                                             |
+| `CreateEnvironmentRequest.time_to_live`                | A duration from the create. Unset: no deadline.                                                                                                                                                                                            |
+| `Environment.labels`, `Environment.expire_time`        | Returned by get, create and list.                                                                                                                                                                                                          |
+| `ListEnvironmentsRequest.label_selector`               | Exact equality on a set of labels. When non-empty, takes matching IDs from the informer in sorted ID order, reads those actors from Substrate (with ID `page_token` and orphan skipping), and applies the status filter afterwards (EM-G). |
+| `SetEnvironmentTimeToLive(id, atespace, time_to_live)` | A new deadline, counted from the call. Zero removes the deadline. This is E2B's `set_timeout`.                                                                                                                                             |
+| `SetEnvironmentTimeToLiveResponse.environment`         | The environment as `GetEnvironment` reports it, with the deadline that the call wrote in `expire_time` (unset when the call removed the deadline). The caller needs no read after the call (EM-D).                                         |
+| `GetServerInfoResponse`                                | Says whether labels and the time to live are on.                                                                                                                                                                                           |
 
 Labels are set at create and not changed after it. No user needs an update yet; it is one more RPC
 when one does.
@@ -263,7 +263,7 @@ when one does.
 | ------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | --------------------- |
 | this                                                                                              | This plan and the `EM` criteria                                                                                       |                       |
 | 1 ([0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)) | The store: the flag, the manifest switch with the Role, the informer, the object for an environment, the orphan sweep | this                  |
-| 2                                                                                                 | Labels: the create field, get, the list filter; Go and Python clients                                                 | 1, `ListEnvironments` |
+| 2 (#144)                                                                                          | Labels: the create field, get, the list filter, `GetServerInfo` feature `"labels"`; Go and Python clients             | 1, `ListEnvironments` |
 | 3 (#36)                                                                                           | The time to live: the create field, `SetEnvironmentTimeToLive`, the deadline sweep; Go and Python clients             | 1                     |
 | 4                                                                                                 | `ate_env_e2b`: `metadata`, `Sandbox.list`, `timeout`, `set_timeout` (E2B-31, E2B-32)                                  | 2, 3                  |
 

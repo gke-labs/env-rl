@@ -119,8 +119,7 @@ You need a reachable `ate-env-api`. On a cluster deployed with
 kubectl -n ate-env port-forward svc/ate-env-api 7777:7777
 ```
 
-Then create a client. The connection is plain gRPC (no TLS), matching
-the Go client and CLI. A single `Client` multiplexes any number of
+Then create a client. A single `Client` multiplexes any number of
 concurrent operations over one HTTP/2 channel and is safe to share
 across tasks — for long-lived programs (servers, multi-agent
 orchestration), create one client, share it, and close it on shutdown:
@@ -136,7 +135,7 @@ finally:
     await client.close()
 ```
 
-`Client(...)` accepts `host:port` or an `http://` URL. To manage the
+`Client(...)` accepts `host:port`, an `http://` URL or an `https://` URL. To manage the
 channel yourself (e.g. custom gRPC options), pass
 `Client(channel=your_grpc_aio_channel)` — the client then never closes it.
 
@@ -145,12 +144,25 @@ channel yourself (e.g. custom gRPC options), pass
 CLI does, and strips surrounding whitespace from the value. Pass `auth_token=""`
 to send no token even when the variable is set.
 
-The client's channel is plaintext by default, even for an `https://` URL,
-as in the Go client. To use TLS, pass channel credentials:
-`Client("ate-env.example.com:443", credentials=grpc.ssl_channel_credentials())`.
-For a private CA, pass `grpc.ssl_channel_credentials(root_certificates=ca_pem)`.
-Fleet callers can use TLS by passing the configured `Client` to
-`SubstrateBackendDriver(client=...)`.
+An `https://` URL uses TLS with the system roots, and `host:port` or an
+`http://` URL is plaintext, as in the Go client and the CLI. For an
+`https://` URL, three variables, also read by the `ate-env` CLI, change the
+TLS. The client reads the files when it is created, not on later calls:
+
+- `SUBSTRATE_ENV_TLS_CA_FILE`: a PEM trust bundle that replaces the system
+  roots.
+- `SUBSTRATE_ENV_TLS_SERVER_NAME`: the name the server certificate must
+  hold instead of the URL's host (sent as `grpc.ssl_target_name_override`),
+  for example `ate-env-api.ate-env.svc` over a port-forward.
+- `SUBSTRATE_ENV_TLS_CLIENT_CERT`: a PEM credential bundle, the certificate
+  chain and the key in one file, that the client presents.
+
+One of them with `host:port` or an `http://` URL raises `ValueError`, so a
+forgotten scheme does not send the token in plaintext. Explicit channel
+credentials win over the variables:
+`Client("ate-env.example.com:443", credentials=grpc.ssl_channel_credentials(root_certificates=ca_pem))`.
+`FleetConfig` and `SubstrateBackendDriver` create their `Client` with the
+same variables, or take a configured one with `SubstrateBackendDriver(client=...)`.
 
 ### Create an environment
 
@@ -213,6 +225,27 @@ if "time_to_live" in (await client.server_info()).features:
     info = await env.set_time_to_live(3600)        # one hour from now
     info = await env.set_time_to_live(None)        # no deadline
 ```
+
+To attach immutable labels at creation and filter by exact key/value match, pass `labels` to
+`create` and `label_selector` to `list_environments` (when `server_info().features` lists
+`"labels"`, i.e. `--environment-store=configmaps`; without it, both raise
+`FailedPreconditionError`). `EnvironmentInfo.labels` returns the labels on `get`, `info`,
+`list_environments`, and `set_time_to_live`:
+
+```python
+if "labels" in (await client.server_info()).features:
+    env = await client.create("dev-labeled", labels={"run": "r1", "stage": "train"})
+    print((await env.info()).labels)
+    page = await client.list_environments(label_selector={"run": "r1"})
+    print([e.id for e in page.environments])
+```
+
+When an environment is `EnvironmentStatus.CRASHED`, `EnvironmentInfo.crash_reason` on `get`,
+`info`, and `list_environments` holds the control-plane crash message (empty in all other states
+or against an older server). `Client` sets `grpc.max_receive_message_length` to 32 MiB by default
+per message for every RPC on the connection (including streams) so a full 1,000-item page of
+crashed environments succeeds; a caller-supplied `channel` keeps its own receive limit (4 MiB by
+default in gRPC).
 
 To limit what an environment can reach, pass `egress_policy` (an
 `EgressPolicy`) to `create`. Each `EgressRule` allows `http`, `https`
@@ -572,8 +605,10 @@ is the run id of warm environments created by calling a driver's
 The run id stays in the client. It is not sent to ate-env-api, and environment
 names (`sb-…`, `warm-…`) don't contain it. So `teardown()` still releases only
 the environments that this process created and tracks. An orchestrator can't
-reap a crashed worker's environments by run id. Reaping across processes needs
-server-side labels in ate-env-api, which don't exist yet.
+reap a crashed worker's environments by run id: while server-side labels now
+exist on `ate-env-api` (when `--environment-store=configmaps` is enabled),
+fleet-level run labeling and cross-process reaping are not wired in the fleet
+SDK yet (#137).
 
 `teardown(verify=True)` returns a `TeardownReport`: of the environments that the
 reap targeted, the ones that still exist (`surviving`), counted per status
@@ -949,6 +984,18 @@ The warmer sizes pools with `fleet.set_pool_replicas(img, n)` (shrinking deletes
 idle paused actors only), reads them with `fleet.pool_size(img)` (None when the
 driver cannot tell) to trim recycled surplus, and counts claims with
 `fleet.acquired_count(img)`.
+
+`LookaheadWarmer(fleet, egress_policy=P)` sizes only the pools of `P` and
+counts only the acquires of `P`'s pools. With `egress_policy=None` or omitted
+it sizes and counts the pools of `FleetConfig.egress_policy` when the fleet
+has one, or of tasks without a policy otherwise. A trainer with several
+policies runs at most one warmer for each policy key. A trainer that grades
+with `fresh_eval_env` runs a second warmer with `egress_policy=EgressPolicy()`,
+and the first warmer's demand excludes the grades. When
+`FleetConfig.egress_policy` is `EgressPolicy()` (deny-all),
+`LookaheadWarmer(fleet)` and `LookaheadWarmer(fleet, egress_policy=EgressPolicy())`
+share one pool key, so that fleet uses a single warmer whose demand includes
+the grades.
 
 ### RL rollouts and benchmark adapters
 

@@ -20,21 +20,25 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/agent-substrate/env/internal/envstore"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 )
 
 func TestGetServerInfoFeaturesFollowConfig(t *testing.T) {
 	cases := []struct {
-		name string
-		info ServerInfo
-		want []string
+		name  string
+		info  ServerInfo
+		store *envstore.Store
+		want  []string
 	}{
-		{"defaults", ServerInfo{}, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment}},
-		{"port proxy", ServerInfo{PortProxy: true}, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeaturePortProxy}},
+		{"defaults", ServerInfo{}, nil, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment}},
+		{"port proxy", ServerInfo{PortProxy: true}, nil, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeaturePortProxy}},
+		{"store on", ServerInfo{}, &envstore.Store{}, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureTimeToLive, FeatureLabels}},
 	}
 	for _, tc := range cases {
 		s := New(nil, "", "")
 		s.Info = tc.info
+		s.Store = tc.store
 		resp, err := s.GetServerInfo(context.Background(), &ateenvv1alpha.GetServerInfoRequest{})
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)

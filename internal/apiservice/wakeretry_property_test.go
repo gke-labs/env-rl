@@ -20,13 +20,16 @@ import (
 	"io"
 	"log"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/agent-substrate/env/internal/internaltest/synctestrapid"
 	"github.com/agent-substrate/env/internal/telemetry"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"pgregory.net/rapid"
 )
@@ -34,14 +37,15 @@ import (
 // wakeAttempt records one probe of awaitWake and, when the probe found the
 // guest unreachable, the state the control plane reported after it.
 type wakeAttempt struct {
-	start, done  time.Time
-	answered     bool      // the guest answered the probe
-	unavailable  bool      // the probe answered Unavailable
-	noCapacity   bool      // ... with the router's "no worker has room" text
-	ctxEnded     bool      // caller ctx ended before or during the parked probe
-	readCtxEnded bool      // caller ctx ended before readStatus completed
-	readCut      bool      // readStatus ran out of the time awaitWake gave it (budget, grace or cap)
-	readDone     time.Time // when readStatus returned
+	start, done   time.Time
+	answered      bool      // the guest answered the probe
+	unavailable   bool      // the probe answered Unavailable
+	noCapacity    bool      // ... with the router's "no worker has room" text
+	routerCrashed bool      // ... with the router's ACTOR_STATE_CRASHED text
+	ctxEnded      bool      // caller ctx ended before or during the parked probe
+	readCtxEnded  bool      // caller ctx ended before readStatus completed
+	readCut       bool      // readStatus ran out of the time awaitWake gave it (budget, grace or cap)
+	readDone      time.Time // when readStatus returned
 	// readErr is the control plane's error for the state read (OK: none).
 	// With an error, or readCut, state stays UNSPECIFIED: unknown.
 	readErr codes.Code
@@ -64,7 +68,7 @@ const (
 // TestAwaitWakeProperties drives awaitWake (ensureAwake's loop) with generated
 // router answers, probe latencies, control-plane states, state-read latencies
 // and errors, budgets and caller cancellations/deadlines on synctest's fake
-// clock, checking WF-1 to WF-7
+// clock, checking WF-1 to WF-7 and WF-17
 // (docs/plans/ate-env-api/acceptance-criteria.md) after every run:
 //
 //   - WF-1: a probe the guest answers ends the wait at once, with no error.
@@ -95,6 +99,10 @@ const (
 //   - WF-7: caller cancellation or deadline expiry during a parked probe or
 //     backoff ends the wait at once with Canceled or DeadlineExceeded and
 //     never marks create_to_ready or wake_wait as ready.
+//   - WF-17: when the router's Unavailable carries ACTOR_STATE_CRASHED and the
+//     follow-up state read fails transiently (error or read timeout), the wait
+//     fails at once with FailedPrecondition and StartFailureCrashed carrying
+//     the router error text; non-matching Unavailable backs off per WF-5.
 func TestAwaitWakeProperties(t *testing.T) {
 	if f := flag.Lookup("rapid.checks"); f != nil && f.Value.String() == f.DefValue {
 		_ = f.Value.Set("2000")
@@ -108,7 +116,7 @@ func TestAwaitWakeProperties(t *testing.T) {
 }
 
 // wakeStep is what one probe meets: its latency, the router's answer
-// (0: the guest answers; 1-4: no room; 5-9: another Unavailable), and the
+// (0: the guest answers; 1-3: no room; 4-5: ACTOR_STATE_CRASHED; 6-9: another Unavailable), and the
 // state the control plane reports after an unreachable probe (an index into
 // wakeStateWeights), after readLatency, or the error it answers instead (an
 // index into wakeReadErrs).
@@ -207,9 +215,12 @@ func checkAwaitWake(_ *testing.T, rt *rapid.T) {
 		case step.answer == 0: // the guest answers (NotFound for the probe id, as in production)
 			a.answered = true
 			perr = status.Error(codes.NotFound, "no such process")
-		case step.answer <= 4:
+		case step.answer <= 3:
 			a.unavailable, a.noCapacity = true, true
 			perr = status.Error(codes.Unavailable, "503: "+routerNoCapacityText)
+		case step.answer <= 5:
+			a.unavailable, a.routerCrashed = true, true
+			perr = status.Error(codes.Unavailable, "503: actor ns/env unavailable: AssignWorker prerequisite not met for Actor: ns/env "+routerActorCrashedText+" want ACTOR_STATE_SUSPENDED)")
 		default:
 			a.unavailable = true
 			perr = status.Error(codes.Unavailable, "503: upstream connect error")
@@ -280,6 +291,8 @@ func checkAwaitWake(_ *testing.T, rt *rapid.T) {
 		wantCtxCode = codes.DeadlineExceeded
 	}
 	callerCtx = ctx
+	ts := &propTransportStream{}
+	ctx = grpc.NewContextWithServerTransportStream(ctx, ts)
 
 	err := s.awaitWake(ctx, "ns", "env", probe, readStatus)
 	now := time.Now()
@@ -298,8 +311,9 @@ func checkAwaitWake(_ *testing.T, rt *rapid.T) {
 	readyOK := histogramSampleCount(rt, metrics, telemetry.MetricCreateToReadySeconds, "status", telemetry.ReadyStatusOK)
 	readyCrashed := histogramSampleCount(rt, metrics, telemetry.MetricCreateToReadySeconds, "status", telemetry.ReadyStatusCrashed)
 	wakeWoke := histogramSampleCount(rt, metrics, telemetry.MetricWakeWaitSeconds, "outcome", telemetry.WakeOutcomeWoke)
+	startFailureTrailer := ts.startFailure()
 
-	// WF-1, WF-2, WF-7: what the last attempt saw decides the result.
+	// WF-1, WF-2, WF-7, WF-17: what the last attempt saw decides the result.
 	switch {
 	case last.answered:
 		if err != nil {
@@ -308,14 +322,46 @@ func checkAwaitWake(_ *testing.T, rt *rapid.T) {
 		if readyOK != 1 || readyCrashed != 0 {
 			rt.Fatalf("WF-1: create_to_ready ok=%d crashed=%d after guest answer", readyOK, readyCrashed)
 		}
+		if startFailureTrailer != "" {
+			rt.Fatalf("WF-8: successful wake attached trailer %q", startFailureTrailer)
+		}
 	case last.ctxEnded || last.readCtxEnded:
 		if code != wantCtxCode {
 			rt.Fatalf("WF-7: caller context ended during probe/read, got %v, want %v", err, wantCtxCode)
+		}
+		if startFailureTrailer != "" {
+			rt.Fatalf("WF-8: context-ended wake attached trailer %q", startFailureTrailer)
 		}
 	case readEndsWait(last.readErr):
 		// The caller's ctx may end at the instant the read answers.
 		if code != last.readErr && (ctxErr == nil || code != wantCtxCode) {
 			rt.Fatalf("WF-2: a state read that answered %v gave %v, want that code", last.readErr, err)
+		}
+		if startFailureTrailer != "" {
+			rt.Fatalf("WF-8: read-error wake attached trailer %q", startFailureTrailer)
+		}
+	case last.routerCrashed && (last.readCut || transientReadErr(last.readErr)):
+		// The caller's ctx may end at the exact instant readStatus returns.
+		if ctxErr != nil && code == wantCtxCode && last.readDone.Equal(start.Add(callerEndAt)) {
+			if startFailureTrailer != "" {
+				rt.Fatalf("WF-8: context-ended wake attached trailer %q", startFailureTrailer)
+			}
+			break
+		}
+		if code != codes.FailedPrecondition {
+			rt.Fatalf("WF-17: router crashed text + transient read err gave %v, want FailedPrecondition", err)
+		}
+		if !strings.Contains(err.Error(), routerActorCrashedText) {
+			rt.Fatalf("WF-17: %q does not carry router crashed text %q", err, routerActorCrashedText)
+		}
+		if startFailureTrailer != StartFailureCrashed {
+			rt.Fatalf("WF-17: trailer = %q, want %q", startFailureTrailer, StartFailureCrashed)
+		}
+		if !now.Equal(last.readDone) {
+			rt.Fatalf("WF-17: returned at %s, want readDone %s (zero post-read backoff)", now.Sub(start), last.readDone.Sub(start))
+		}
+		if readyCrashed != 1 || readyOK != 0 {
+			rt.Fatalf("WF-17: create_to_ready ok=%d crashed=%d after WF-17 crash", readyOK, readyCrashed)
 		}
 	case last.state == ateapipb.ActorState_ACTOR_STATE_CRASHED:
 		if code != codes.FailedPrecondition {
@@ -324,6 +370,9 @@ func checkAwaitWake(_ *testing.T, rt *rapid.T) {
 		if crashReason != "" && !strings.Contains(err.Error(), crashReason) {
 			rt.Fatalf("WF-2: %q does not name the crash reason %q", err, crashReason)
 		}
+		if startFailureTrailer != StartFailureCrashed {
+			rt.Fatalf("WF-8: trailer = %q, want %q", startFailureTrailer, StartFailureCrashed)
+		}
 		if readyCrashed != 1 || readyOK != 0 {
 			rt.Fatalf("WF-2: create_to_ready ok=%d crashed=%d after crash", readyOK, readyCrashed)
 		}
@@ -331,11 +380,24 @@ func checkAwaitWake(_ *testing.T, rt *rapid.T) {
 		if code != codes.NotFound {
 			rt.Fatalf("WF-2: deleting actor gave %v, want NotFound", err)
 		}
+		if startFailureTrailer != "" {
+			rt.Fatalf("WF-8: deleting wake attached trailer %q", startFailureTrailer)
+		}
 	default:
 		if ctxErr != nil && code == wantCtxCode {
 			// Ended during backoff select on <-ctx.Done().
 		} else if code != codes.ResourceExhausted && code != codes.Unavailable {
 			rt.Fatalf("WF-5: an unreachable %s actor gave %v, want ResourceExhausted or Unavailable", last.state, err)
+		}
+		switch code {
+		case codes.ResourceExhausted:
+			if startFailureTrailer != StartFailureNoCapacity {
+				rt.Fatalf("WF-8: trailer = %q, want %q", startFailureTrailer, StartFailureNoCapacity)
+			}
+		case codes.Unavailable:
+			if startFailureTrailer != "" {
+				rt.Fatalf("WF-8: timeout attached trailer %q, want empty", startFailureTrailer)
+			}
 		}
 	}
 	if err != nil && (readyOK != 0 || wakeWoke != 0) {
@@ -352,9 +414,10 @@ func checkAwaitWake(_ *testing.T, rt *rapid.T) {
 	for i, a := range attempts[:len(attempts)-1] {
 		if a.answered || a.ctxEnded || a.readCtxEnded || readEndsWait(a.readErr) ||
 			a.state == ateapipb.ActorState_ACTOR_STATE_CRASHED ||
-			a.state == ateapipb.ActorState_ACTOR_STATE_DELETING {
-			rt.Fatalf("WF-1/WF-2/WF-7: attempt %d of %d (answered=%t ctxEnded=%t state=%s) should have ended the wait",
-				i+1, len(attempts), a.answered, a.ctxEnded || a.readCtxEnded, a.state)
+			a.state == ateapipb.ActorState_ACTOR_STATE_DELETING ||
+			(a.routerCrashed && (a.readCut || transientReadErr(a.readErr))) {
+			rt.Fatalf("WF-1/WF-2/WF-7/WF-17: attempt %d of %d (answered=%t ctxEnded=%t state=%s routerCrashed=%t readCut=%t readErr=%v) should have ended the wait",
+				i+1, len(attempts), a.answered, a.ctxEnded || a.readCtxEnded, a.state, a.routerCrashed, a.readCut, a.readErr)
 		}
 	}
 
@@ -478,6 +541,34 @@ func checkAwaitWake(_ *testing.T, rt *rapid.T) {
 // but Unavailable, DeadlineExceeded and ResourceExhausted.
 func readEndsWait(c codes.Code) bool {
 	return c == codes.NotFound || c == codes.Internal
+}
+
+func transientReadErr(c codes.Code) bool {
+	return c == codes.Unavailable || c == codes.DeadlineExceeded || c == codes.ResourceExhausted
+}
+
+type propTransportStream struct {
+	mu      sync.Mutex
+	trailer metadata.MD
+}
+
+func (*propTransportStream) Method() string               { return "/test/AwaitWake" }
+func (*propTransportStream) SetHeader(metadata.MD) error  { return nil }
+func (*propTransportStream) SendHeader(metadata.MD) error { return nil }
+func (p *propTransportStream) SetTrailer(md metadata.MD) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.trailer = metadata.Join(p.trailer, md)
+	return nil
+}
+
+func (p *propTransportStream) startFailure() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if v := p.trailer.Get(StartFailureKey); len(v) > 0 {
+		return v[0]
+	}
+	return ""
 }
 
 func histogramSampleCount(rt *rapid.T, m *telemetry.Metrics, family, labelKey, labelVal string) uint64 {

@@ -65,15 +65,21 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   clears `caps` and bumps generation on `Remove`, and keeps `expiresAt` on `RecordCap`). Post-probe
   state reads get remaining `WakeBudget` (and `WakeNoCapacityGrace` in a no-room run), capped at
   `WakeStateReadCap` (`-wake-state-read-cap`, `DefaultWakeStateReadCap` = 5s; control dial has no
-  timeout). Read `Unavailable`, `DeadlineExceeded`, or `ResourceExhausted` (or deadline cut) leaves
-  state unknown and waits on; if all reads cut, it probes per `-wake-state-read-cap` plus backoff
-  and ends at `-wake-budget` with `Unavailable` "while UNKNOWN".
+  timeout). Read `Unavailable`, `DeadlineExceeded`, or `ResourceExhausted` (or deadline cut) fails
+  fast with `codes.FailedPrecondition` and `ate-env-start-failure: crashed` when the router
+  `Unavailable` text carries `"(got: ACTOR_STATE_CRASHED,"` (`WF-17`). Otherwise it leaves state
+  unknown and waits on. If all non-crashed reads cut, it probes per `-wake-state-read-cap` plus
+  backoff and ends at `-wake-budget` with `Unavailable` "while UNKNOWN".
 - **Fail-fast (`StartFailureKey`)**: `routertls.RejectedCertificate` returns
   `codes.FailedPrecondition` (`routertls.RejectionAdvice`, no trailer), `CRASHED` returns
-  `codes.FailedPrecondition` (`ActorStatus.Crash.Message`, `ate-env-start-failure: crashed`),
-  `DELETING` returns `codes.NotFound`, and `"no worker has room for the actor"` over
-  `WakeNoCapacityGrace` while not `RUNNING` (default `0` waits `WakeBudget`) returns
-  `codes.ResourceExhausted` (`ate-env-start-failure: no-capacity`).
+  `codes.FailedPrecondition` (`ActorStatus.Crash.Message` or router fallback,
+  `ate-env-start-failure: crashed`), `DELETING` (or `NotFound` on the state read) returns
+  `codes.NotFound`, and `"no worker has room for the actor"` over `WakeNoCapacityGrace` while not
+  `RUNNING` (default `0` waits `WakeBudget`) returns `codes.ResourceExhausted`
+  (`ate-env-start-failure: no-capacity`). Under `-reactive-wake`, a fast-path `Unavailable` runs a
+  bounded read-only actor-state check (`fastPathUnavailableStateErr`, capped at `WakeStateReadCap`
+  and `WakeBudget`) before any wake probe (`WF-15`). `CheckEnvironmentEgress` with non-empty
+  `hostnames` checks `CRASHED` on its initial `GetActor` read before `guestSession` (`WF-16`).
 - **Delete (`internal/ate/client.go`: `Delete`, `evictGuest`)**: `internal/ate.Client.Delete` calls
   `DeleteActor` directly in any state including `CRASHED` (stopping workloads/slots/snapshots
   without pre-suspending) and `evictGuest` to drop `guestPool`.

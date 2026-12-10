@@ -61,17 +61,17 @@ Non-goals:
 
 ### 2.2 What sandboxenv-rl has
 
-| E2B needs                          | sandboxenv-rl on `main`                                                                                                                                                                                                                                 |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| envd inside any image              | Runtime layers: an image volume plus a guest sidecar with a readiness URL                                                                                                                                                                               |
-| One URL, header routing to a port  | The port proxy's header form (`X-Env-Id`, `X-Env-Atespace`, `X-Env-Port`), streaming                                                                                                                                                                    |
-| A credential the daemon never sees | `X-Env-Authorization`; the proxy checks and removes it, and forwards `Authorization`                                                                                                                                                                    |
-| create, kill, pause, resume        | `CreateEnvironment`, `DeleteEnvironment`, `SuspendEnvironment`, wake on the next request                                                                                                                                                                |
-| Template ID to image               | A registered template by name, or `rootfs_image` on a base template (derived template)                                                                                                                                                                  |
-| List, metadata                     | `ListEnvironments` lists one atespace ([469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e)). Missing: no labels on an environment (follow-up 2, section 6.1)                                                  |
-| Timeout (kill after N seconds)     | `time_to_live` on create, `Environment.expire_time` and `SetEnvironmentTimeToLive` behind `--environment-store=configmaps` (#36, [6183240](https://github.com/gke-labs/env-rl/commit/6183240c51344569c1e34043a098ee3ed845b5e5); #6 covers auto-suspend) |
-| `get_host(port)` hostname          | The port proxy's hostname form, off unless `--port-proxy-host-suffix` is set (#30, [cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a)); the class does not use it yet                                        |
-| Egress rules                       | `CreateEnvironment.egress_policy` and `SetEnvironmentEgressPolicy` (#68, #71): allow-only rules by hostname, no IPs. The class maps its network arguments on them (section 6.2)                                                                         |
+| E2B needs                          | sandboxenv-rl on `main`                                                                                                                                                                                                                                                     |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| envd inside any image              | Runtime layers: an image volume plus a guest sidecar with a readiness URL                                                                                                                                                                                                   |
+| One URL, header routing to a port  | The port proxy's header form (`X-Env-Id`, `X-Env-Atespace`, `X-Env-Port`), streaming                                                                                                                                                                                        |
+| A credential the daemon never sees | `X-Env-Authorization`; the proxy checks and removes it, and forwards `Authorization`                                                                                                                                                                                        |
+| create, kill, pause, resume        | `CreateEnvironment`, `DeleteEnvironment`, `SuspendEnvironment`, wake on the next request                                                                                                                                                                                    |
+| Template ID to image               | A registered template by name, or `rootfs_image` on a base template (derived template)                                                                                                                                                                                      |
+| List, metadata                     | `ListEnvironments` ([469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e)) and `labels` / `label_selector` (#144) are merged; the `ate_env_e2b` class maps `metadata`, `get_info` and `Sandbox.list` on them (section 6.1, group M) |
+| Timeout (kill after N seconds)     | `time_to_live` on create, `Environment.expire_time` and `SetEnvironmentTimeToLive` behind `--environment-store=configmaps` (#36, [6183240](https://github.com/gke-labs/env-rl/commit/6183240c51344569c1e34043a098ee3ed845b5e5); #6 covers auto-suspend)                     |
+| `get_host(port)` hostname          | The port proxy's hostname form, off unless `--port-proxy-host-suffix` is set (#30, [cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a)); the class does not use it yet                                                            |
+| Egress rules                       | `CreateEnvironment.egress_policy` and `SetEnvironmentEgressPolicy` (#68, #71): allow-only rules by hostname, no IPs. The class maps its network arguments on them (section 6.2)                                                                                             |
 
 ## 3. Options
 
@@ -171,19 +171,19 @@ proxy's answer, and `integrations/e2b/README.md` documents which exception that 
 
 ### 4.3 Method mapping
 
-| E2B                                                         | ate-env                                                                                                                                                |
-| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `create`, `with Sandbox.create()`                           | `CreateEnvironment`, health wait, `/init`                                                                                                              |
-| `kill`                                                      | `DeleteEnvironment`                                                                                                                                    |
-| `pause`, `beta_pause`                                       | `GetEnvironment`, then `SuspendEnvironment`, durable (D-5)                                                                                             |
-| `connect` (resumes a paused sandbox)                        | `GetEnvironment`, then the health wait, which wakes it                                                                                                 |
-| `get_info`, `is_running`                                    | `GetEnvironment`; envd `/health` only on a running environment                                                                                         |
-| `commands.*`, `pty.*`, `files.*`, `git.*`                   | Inherited: envd through the port proxy                                                                                                                 |
-| `timeout`, `set_timeout`                                    | The environment time to live, on a server with it, and no default deadline (D-2 as revised, group T). Refused or warned until follow-up 1 lands        |
-| `metadata`, `Sandbox.list`                                  | Refused until environments have labels (the list RPC is [469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e)) |
-| `get_host`, `download_url`, `upload_url`                    | Refused until the class uses the port proxy's hostname form                                                                                            |
-| `allow_internet_access=False`, `network`, `update_network`  | The environment's egress policy, with the shapes Substrate cannot express still refused (section 6.2)                                                  |
-| Forks, snapshots, metrics, volumes, MCP, `iam`, `lifecycle` | Refused: no equivalent                                                                                                                                 |
+| E2B                                                         | ate-env                                                                                                                                         |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `create`, `with Sandbox.create()`                           | `CreateEnvironment`, health wait, `/init`                                                                                                       |
+| `kill`                                                      | `DeleteEnvironment`                                                                                                                             |
+| `pause`, `beta_pause`                                       | `GetEnvironment`, then `SuspendEnvironment`, durable (D-5)                                                                                      |
+| `connect` (resumes a paused sandbox)                        | `GetEnvironment`, then the health wait, which wakes it                                                                                          |
+| `get_info`, `is_running`                                    | `GetEnvironment`; envd `/health` only on a running environment                                                                                  |
+| `commands.*`, `pty.*`, `files.*`, `git.*`                   | Inherited: envd through the port proxy                                                                                                          |
+| `timeout`, `set_timeout`                                    | The environment time to live, on a server with it, and no default deadline (D-2 as revised, group T). Refused or warned until follow-up 1 lands |
+| `metadata`, `Sandbox.list`                                  | Environment labels and `ListEnvironments`, with `order`, `started_after` and `template` refused (section 6.1, group M)                          |
+| `get_host`, `download_url`, `upload_url`                    | Refused until the class uses the port proxy's hostname form                                                                                     |
+| `allow_internet_access=False`, `network`, `update_network`  | The environment's egress policy, with the shapes Substrate cannot express still refused (section 6.2)                                           |
+| Forks, snapshots, metrics, volumes, MCP, `iam`, `lifecycle` | Refused: no equivalent                                                                                                                          |
 
 Refusals are one table bound to the SDK's public signatures, and the default is to refuse: an
 argument that is not `None` and not on the allow-list, and a public callable of the SDK base that is
@@ -239,7 +239,7 @@ images that run as root. Group V of the criteria has the results that are criter
 | 2 ([dc509a6](https://github.com/gke-labs/env-rl/commit/dc509a63cde3362f8568157370fefef5c886873b))    | `ate_env_e2b.Sandbox`, `AsyncSandbox` if it stays thin, the Kind test of the class | 1         |
 | core ([8da515d](https://github.com/gke-labs/env-rl/commit/8da515d8ed0385d6ce1d193d7448661e12f2786f)) | The opt-in wake hold of the port proxy: a separate core pull request               |           |
 | follow-up 1                                                                                          | Environment time to live: `timeout` and `set_timeout` (section 6.1)                | 2         |
-| follow-up 2                                                                                          | Environment labels and the list: `metadata`, `Sandbox.list` (section 6.1)          | 2         |
+| follow-up 2 (#162)                                                                                   | Environment labels and the list: `metadata`, `Sandbox.list` (section 6.1)          | 2         |
 | follow-up 3                                                                                          | Hostname form on the port proxy: `get_host`, the file URLs (section 6.1)           | 2         |
 | network 1                                                                                            | `allow_internet_access` and `network` of `create` on egress policies (section 6.2) | 2         |
 | network 2                                                                                            | `update_network` on `SetEnvironmentEgressPolicy` with the wait (section 6.2)       | network 1 |
@@ -264,15 +264,16 @@ header is `X-Env-Wake-Wait: <seconds>`, capped by `-port-proxy-wake-wait-cap`.
 
 ### 6.1 Follow-ups
 
-Three parts of the E2B SDK are refused by the classes today, because ate-env had nothing behind
-them. Each follow-up has a server part, which any client can use, and a class part in
-`integrations/e2b`. State against `main` at `34fe0a9b`:
+Three parts of the E2B SDK were refused after phase 1, because ate-env had nothing behind them.
+Follow-up 2 is met (#162, group M, E2B-66 to E2B-82); follow-ups 1 and 3 remain refused. Each
+follow-up has a server part, which any client can use, and a class part in `integrations/e2b`. State
+of follow-ups 1 and 3 against `main` at `34fe0a9b`:
 
-| Follow-up                      | E2B surface                              | Issue | Criterion | Server part                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Class part                                |
-| ------------------------------ | ---------------------------------------- | ----- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| 1. Time to live                | `timeout`, `set_timeout`                 | #28   | E2B-31    | Merged (#36, [6183240](https://github.com/gke-labs/env-rl/commit/6183240c51344569c1e34043a098ee3ed845b5e5); decisions `EM-D`, `EM-G`, `EM-H`, `EM-I` and criteria `EM-15`, `EM-16` in #34, [ba690c9](https://github.com/gke-labs/env-rl/commit/ba690c92a11304a542b72626570f2eefc785dd1a); store in [0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)): `time_to_live` on create, `Environment.expire_time`, `SetEnvironmentTimeToLive`, `GetServerInfo` TTL capability and the deadline sweep ([environment-metadata.md](../ate-env-api/environment-metadata.md)). | Designed on #75 (group T of the criteria) |
-| 2. Labels and the list         | `metadata`, `Sandbox.list`               | #29   | E2B-32    | `ListEnvironments` and `Environment.create_time` are merged ([469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e), criteria `AE-6` to `AE-10`). The store is merged ([0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)). Open: `labels` on create and on an environment, and the list by label selector (pull request 2 of environment-metadata.md).                                                                                                                                                                      | Not started                               |
-| 3. Hostnames and the file URLs | `get_host`, `download_url`, `upload_url` | #30   | E2B-33    | The hostname form of the port proxy is merged ([cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a), criteria `PP-4` to `PP-13`): `--port-proxy-host-suffix`, with the caller token as its credential.                                                                                                                                                                                                                                                                                                                                                                | Not started                               |
+| Follow-up                      | E2B surface                              | Issue | Criterion | Server part                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Class part                            |
+| ------------------------------ | ---------------------------------------- | ----- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| 1. Time to live                | `timeout`, `set_timeout`                 | #28   | E2B-31    | Merged (#36, [6183240](https://github.com/gke-labs/env-rl/commit/6183240c51344569c1e34043a098ee3ed845b5e5); decisions `EM-D`, `EM-G`, `EM-H`, `EM-I` and criteria `EM-15`, `EM-16` in #34, [ba690c9](https://github.com/gke-labs/env-rl/commit/ba690c92a11304a542b72626570f2eefc785dd1a); store in [0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)): `time_to_live` on create, `Environment.expire_time`, `SetEnvironmentTimeToLive`, `GetServerInfo` TTL capability and the deadline sweep ([environment-metadata.md](../ate-env-api/environment-metadata.md)). | Not started                           |
+| 2. Labels and the list         | `metadata`, `Sandbox.list`               | #29   | E2B-32    | Merged: `ListEnvironments` and `Environment.create_time` ([469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e), criteria `AE-6` to `AE-10`), the store ([0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)), and `labels` / `label_selector` (#144, pull request 2 of [environment-metadata.md](../ate-env-api/environment-metadata.md), criteria `EM-1`, `EM-3` to `EM-5`, `EM-8`).                                                                                                                                       | Met (#162, group M, E2B-66 to E2B-82) |
+| 3. Hostnames and the file URLs | `get_host`, `download_url`, `upload_url` | #30   | E2B-33    | The hostname form of the port proxy is merged ([cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a), criteria `PP-4` to `PP-13`): `--port-proxy-host-suffix`, with the caller token as its credential.                                                                                                                                                                                                                                                                                                                                                                | Not started                           |
 
 What each class part does, and what it waits for:
 
@@ -288,12 +289,22 @@ What each class part does, and what it waits for:
    environment-metadata.md as revised, criterion `EM-16`). On a server without the time to live, a
    `timeout` warns as today, and `set_timeout` warns too, where it raises today. `get_info` reports
    `end_at` from `expire_time` and `started_at` from `create_time`. The server part is merged (#36).
-2. **Labels and the list.** `create(metadata=...)` stores the metadata as the labels of the
-   environment, `get_info` returns it, and `Sandbox.list` pages over the atespace with E2B's filters
-   by metadata and by state. Follow-up 1 maps `started_at` from `Environment.create_time` (E2B-61).
-   It waits for pull request 2 of environment-metadata.md. The limits of a label there (32 labels, a
-   key of 63 bytes, a value of 256 bytes) are narrower than E2B's metadata; a value outside them is
-   refused, not cut.
+2. **Labels and the list.** Criteria: group M (`E2B-66` to `E2B-82`). On a server with `labels`,
+   `create(metadata=...)` stores metadata as environment labels. On a server without `labels`,
+   non-empty `metadata` raises `SandboxException` naming `labels`. Both `metadata=None` and
+   `metadata={}` send no label from `metadata` and skip `GetServerInfo` for labels. Values outside
+   the limits (31 caller labels out of the server's 32 max with 1 reserved for `ate_env_e2b`, 1 to
+   63 byte printable ASCII keys, 256-byte valid UTF-8 values) raise `InvalidArgumentException`
+   before any RPC and are never truncated. Group M reserves keys starting with `ate-env.dev/e2b-`
+   for internal `ate_env_e2b` labels and decides `ate-env.dev/e2b-timeout` for timeout restore.
+   Those keys are refused on input and stripped from `SandboxInfo.metadata`. `get_info` returns
+   `metadata` from `EnvironmentInfo.labels` (`started_at` is E2B-61 of #157). `Sandbox.list` and
+   `AsyncSandbox.list` return paginator subclasses built on public SDK names only (`E2B-28`). Each
+   `next_items()` call makes one `ListEnvironments` RPC, excludes `CRASHED` and `DELETING`
+   environments, and returns short or empty pages as-is while `has_next` is `True`. Listing works
+   without `labels` when no metadata filter is set, supports
+   `SandboxQuery(state=..., metadata=...)`, `limit` and `next_token`, and refuses `order`,
+   `started_after` and `template`. The server part is merged (#144).
 3. **Hostnames and the file URLs.** `get_host(port)` returns `<port>-<sandbox_id>.<suffix>`, or the
    form with the atespace for an atespace that is not the default. The server part is merged, thus
    this part can start now. Two points are open:
@@ -307,9 +318,9 @@ What each class part does, and what it waits for:
      thus they have no signature to carry. They stay refused until a design for a URL that carries
      its own credential exists.
 
-Order: follow-ups 1 and 3 (`get_host`) can start now, because their server parts are merged.
-Follow-up 2 waits for pull request 2 of environment-metadata.md, and one class pull request can
-carry follow-ups 1 and 2 (pull request 4 of environment-metadata.md) or land follow-up 1 first.
+Order: follow-ups 1, 2 and 3 (`get_host`) can start now, because their server parts are merged. One
+class pull request can carry follow-ups 1 and 2 (pull request 4 of environment-metadata.md) or land
+them separately.
 
 ### 6.2 Network arguments on egress policies
 

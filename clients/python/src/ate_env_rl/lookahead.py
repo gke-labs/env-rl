@@ -40,6 +40,11 @@ remaining demand, oldest step first. A rollout that was served, from the pool
 or by a cold create, is then neither warmed for again nor kept for by a
 finished step; and finishing a step drops only what its rollouts did not
 acquire, never the replicas of steps that are still live.
+
+A warmer sizes the pools of one egress policy (``egress_policy``; ``None`` uses
+``FleetConfig.egress_policy`` when the fleet has one, or the pools of tasks
+without a policy otherwise) and counts only the acquires of those pools. A
+trainer with several policies runs at most one warmer for each policy key (FL-33).
 """
 
 from __future__ import annotations
@@ -53,6 +58,8 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
+
+from ate_env_rl.types import EgressPolicy, _egress_policy_key
 
 logger = logging.getLogger("ate_env_rl.lookahead")
 
@@ -86,22 +93,33 @@ class LookaheadWarmer:
         cap: per-image replica cap; None uses ``max_warmpool_replicas``.
         fail_fast: raise the first warm error after a call instead of only
             reporting it in ``WarmReport.errors``.
+        egress_policy: the policy whose pools the warmer sizes and whose
+            acquires it counts; None sizes and counts the pools of
+            ``FleetConfig.egress_policy`` when the fleet has one, or of tasks
+            without a policy otherwise (FL-33).
 
     Calls are serialized; ``add_async`` / ``finish_async`` / ``close_async``
     run them off the event loop.
     """
 
     def __init__(self, fleet: Any, *, keep_finished: int = 0, cap: int | None = None,
-                 fail_fast: bool = False):
+                 fail_fast: bool = False, egress_policy: EgressPolicy | None = None):
         if not isinstance(keep_finished, int) or isinstance(keep_finished, bool) or keep_finished < 0:
             raise ValueError(f"keep_finished must be an int >= 0, got {keep_finished!r}")
         if cap is not None and (not isinstance(cap, int) or isinstance(cap, bool) or cap < 0):
             raise ValueError(f"cap must be an int >= 0 or None, got {cap!r}")
+        if egress_policy is not None and not isinstance(egress_policy, EgressPolicy):
+            raise TypeError(
+                f"egress_policy must be an EgressPolicy or None, got {type(egress_policy).__name__}"
+            )
         # AsyncSandboxFleet wraps a SandboxFleet; the warmer drives the sync one.
         self._fleet = getattr(fleet, "_fleet", fleet)
         self.keep_finished = keep_finished
         self.cap = self._fleet.config.max_warmpool_replicas if cap is None else cap
         self.fail_fast = fail_fast
+        # The canonical key, computed once: it refuses a bad rule here, and a
+        # later change to the caller's policy object does not move the warmer.
+        self.egress_policy = _egress_policy_key(egress_policy)
         # Remaining (not yet claimed) demand per step, {image: replicas}.
         self._live: dict[int, dict[str, int]] = {}
         self._finished: collections.deque[tuple[int, dict[str, int]]] = collections.deque()
@@ -147,7 +165,9 @@ class LookaheadWarmer:
             self._observe_claims_locked()
             for img in demand:
                 # Acquires made before an image's first step are not its claims.
-                self._acquired_seen.setdefault(img, self._fleet.acquired_count(img))
+                self._acquired_seen.setdefault(
+                    img, self._fleet.acquired_count(img, egress_policy=self.egress_policy)
+                )
             self._live[step] = demand
             return self._apply_locked(wait)
 
@@ -205,7 +225,7 @@ class LookaheadWarmer:
         only to trim a pool that grew beyond its target (recycled actors).
         """
         for img, seen in list(self._acquired_seen.items()):
-            now = self._fleet.acquired_count(img)
+            now = self._fleet.acquired_count(img, egress_policy=self.egress_policy)
             self._acquired_seen[img] = now
             claimed = now - seen
             for _step, demand in self._steps_oldest_first_locked():
@@ -218,7 +238,7 @@ class LookaheadWarmer:
                         del demand[img]
                     claimed -= take
         for img in list(self._expected_idle):
-            idle = self._fleet.pool_size(img)
+            idle = self._fleet.pool_size(img, egress_policy=self.egress_policy)
             if idle is not None:
                 self._expected_idle[img] = idle
 
@@ -243,9 +263,9 @@ class LookaheadWarmer:
 
         def _apply_one(img: str, new: int) -> None:
             if new == 0:
-                self._fleet.unwarm_image(img)
+                self._fleet.unwarm_image(img, egress_policy=self.egress_policy)
             else:
-                self._fleet.set_pool_replicas(img, new, wait=wait)
+                self._fleet.set_pool_replicas(img, new, wait=wait, egress_policy=self.egress_policy)
 
         workers = min(self._fleet.config.warm_parallelism, len(todo))
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ate-env-lookahead") as ex:
@@ -258,7 +278,7 @@ class LookaheadWarmer:
                 old, new = todo[img]
                 # Whatever happened, the next call measures claims against
                 # the idle count as it is now, not as it was meant to be.
-                self._expected_idle[img] = self._fleet.pool_size(img)
+                self._expected_idle[img] = self._fleet.pool_size(img, egress_policy=self.egress_policy)
                 if err is None:
                     if old != new:
                         report.changes[img] = (old, new)

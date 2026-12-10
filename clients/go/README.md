@@ -36,12 +36,14 @@ import (
 ```
 
 A single `Client` multiplexes concurrent operations. Programs create one client, share it, and close
-it on shutdown. You provide `Endpoint` in `ClientOptions`. Other fields include `AuthToken`,
-`GRPCConn`, `Connections`, `DialOptions`, `TracerProvider`, `TraceServiceName`, and
-`MetricsRegisterer`. `Connections` dials that many connections to `Endpoint` and hands them out
-round robin; a Kubernetes Service balances per connection, so use at least as many as `ate-env-api`
-has replicas when many environments are in flight. `DialOptions` are added to every connection the
-client dials.
+it on shutdown. You provide `Endpoint` in `ClientOptions`: an `https://` endpoint dials TLS with the
+system roots, and an `http://` endpoint or a bare `host:port` dials plaintext. `TLSConfig` sets the
+roots, the expected server name and a client certificate of an `https://` endpoint, and is an error
+with a plaintext one. Other fields include `AuthToken`, `GRPCConn`, `Connections`, `DialOptions`,
+`TracerProvider`, `TraceServiceName`, and `MetricsRegisterer`. `Connections` dials that many
+connections to `Endpoint` and hands them out round robin; a Kubernetes Service balances per
+connection, so use at least as many as `ate-env-api` has replicas when many environments are in
+flight. `DialOptions` are added to every connection the client dials.
 
 ```go
 client, err := envclient.NewClient(envclient.ClientOptions{
@@ -59,6 +61,11 @@ The `Client` lifecycle methods operate on environments. You can `Create` an envi
 `Env` handle. The `Env` struct exposes `ID`, `Info`, and `Atespace` methods. Other lifecycle
 operations include `Get`, `List`, `SetTimeToLive`, `Fork`, `SetEgressPolicy`, `GetEgressPolicy`,
 `CheckEgress`, `ServerInfo`, `EnsureImageTemplate`, and `ListPlacementDomains`.
+`Environment.GetCrashReason()` returns the control-plane crash message when `Status` is
+`ENVIRONMENT_STATUS_CRASHED`, and an empty string otherwise. `NewClient` sets a 32 MiB per-message
+gRPC max receive size for every RPC on dialed connections (including streams) so a full 1,000-item
+`List` page of crashed environments succeeds; a caller-supplied `GRPCConn` keeps its own receive
+limit (4 MiB by default in gRPC).
 
 ```go
 env, err := client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "dev1"})
@@ -237,6 +244,46 @@ if err != nil {
 	panic(err)
 }
 fmt.Println(info.GetExpireTime().AsTime())
+```
+
+## Label and filter environments
+
+Set `Labels` in `CreateEnvironmentRequest` to attach up to 32 immutable key/value labels (keys 1–63
+bytes of printable ASCII `0x20..0x7e`, values at most 256 bytes of valid UTF-8), and pass
+`LabelSelector` to `List` to filter by exact equality in ascending environment ID order.
+`Environment.GetLabels()` returns the labels from `Create`, `Get`, `List`, and `SetTimeToLive`. The
+server must run with the environment store (`--environment-store=configmaps`, feature `labels` in
+`ServerInfo`); without it, setting `Labels` or `LabelSelector` fails with `ErrFailedPrecondition`.
+
+```go
+serverInfo, err := client.ServerInfo(ctx)
+if err != nil {
+	panic(err)
+}
+if !slices.Contains(serverInfo.GetFeatures(), "labels") {
+	panic("server does not support labels")
+}
+
+env, err := client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+	Id:     "dev-labeled",
+	Labels: map[string]string{"run": "r1", "stage": "train"},
+})
+if err != nil {
+	panic(err)
+}
+got, err := env.Info(ctx)
+if err != nil {
+	panic(err)
+}
+fmt.Println(got.GetLabels())
+
+page, err := client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{
+	LabelSelector: map[string]string{"run": "r1"},
+})
+if err != nil {
+	panic(err)
+}
+fmt.Println(len(page.GetEnvironments()), page.GetNextPageToken())
 ```
 
 ## Fork an environment

@@ -197,6 +197,18 @@ func TestServerSpansCarryEnvironmentIdentity(t *testing.T) {
 	te.srv.ListEnvironmentsAtespaces = nil
 	wantNames(t, "ListEnvironments (refused atespace)", got, map[string]string{"ate.atespace": "team-a"})
 
+	got = st.call(envService+"ListEnvironments", func() error {
+		_, err := te.envClient.ListEnvironments(ctx, &ateenvv1alpha.ListEnvironmentsRequest{
+			Atespace:      "team-a",
+			LabelSelector: map[string]string{"run": "r1"},
+		})
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Errorf("ListEnvironments(label_selector, store off): err = %v, want FailedPrecondition", err)
+		}
+		return err
+	})
+	wantNames(t, "ListEnvironments (label_selector, store off)", got, map[string]string{"ate.atespace": "team-a"})
+
 	got = st.call(envService+"GetServerInfo", func() error {
 		_, err := te.envClient.GetServerInfo(ctx, &ateenvv1alpha.GetServerInfoRequest{})
 		return err

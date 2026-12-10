@@ -560,3 +560,131 @@ func TestImageStatusCommandFlags(t *testing.T) {
 		t.Error("--json not set")
 	}
 }
+
+type getStub struct {
+	ateenvv1alpha.UnimplementedEnvironmentServiceServer
+	envs map[string]*ateenvv1alpha.Environment
+}
+
+func (s *getStub) GetEnvironment(_ context.Context, req *ateenvv1alpha.GetEnvironmentRequest) (*ateenvv1alpha.GetEnvironmentResponse, error) {
+	return &ateenvv1alpha.GetEnvironmentResponse{Environment: s.envs[req.GetId()]}, nil
+}
+
+// TestAE22GetCrashReasonCommand checks AE-22: `ate-env get` displays the crash
+// reason in human-readable output when CRASHED, omits it when not crashed,
+// and always prints crash_reason in `--json` output (empty when uncrashed).
+func TestAE22GetCrashReasonCommand(t *testing.T) {
+	stub := &getStub{
+		envs: map[string]*ateenvv1alpha.Environment{
+			"crashed-msg": {
+				Id:          "crashed-msg",
+				Atespace:    "ate-env",
+				Template:    &ateenvv1alpha.Template{Atespace: "ate-env", Name: "default-template"},
+				Status:      ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED,
+				CrashReason: "restore failed: snapshot missing",
+				Node:        "worker-1",
+			},
+			"crashed-empty": {
+				Id:       "crashed-empty",
+				Atespace: "ate-env",
+				Template: &ateenvv1alpha.Template{Atespace: "ate-env", Name: "default-template"},
+				Status:   ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED,
+				Node:     "worker-2",
+			},
+			"crashed-ctrl": {
+				Id:          "crashed-ctrl",
+				Atespace:    "ate-env",
+				Template:    &ateenvv1alpha.Template{Atespace: "ate-env", Name: "default-template"},
+				Status:      ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED,
+				CrashReason: "échec: \x1b[2J\x1b]0;title\x07boom\nnode: fake-node\r\nstatus: running",
+				Node:        "worker-4",
+			},
+			"running": {
+				Id:       "running",
+				Atespace: "ate-env",
+				Template: &ateenvv1alpha.Template{Atespace: "ate-env", Name: "default-template"},
+				Status:   ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING,
+				Node:     "worker-3",
+			},
+		},
+	}
+	grpcServer := grpc.NewServer()
+	ateenvv1alpha.RegisterEnvironmentServiceServer(grpcServer, stub)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go grpcServer.Serve(lis)
+	t.Cleanup(grpcServer.Stop)
+
+	out, err := runCLI(t, "get", "crashed-msg", "--api", lis.Addr().String())
+	if err != nil {
+		t.Fatalf("get crashed-msg: %v\n%s", err, out)
+	}
+	const wantMsgBlock = "template: ate-env/default-template\nstatus: crashed\ncrash reason: restore failed: snapshot missing\nnode: worker-1\n"
+	if !strings.Contains(out, wantMsgBlock) {
+		t.Errorf("get crashed-msg output = %q, want block %q", out, wantMsgBlock)
+	}
+
+	out, err = runCLI(t, "get", "crashed-empty", "--api", lis.Addr().String())
+	if err != nil {
+		t.Fatalf("get crashed-empty: %v\n%s", err, out)
+	}
+	const wantEmptyBlock = "template: ate-env/default-template\nstatus: crashed\ncrash reason: \nnode: worker-2\n"
+	if !strings.Contains(out, wantEmptyBlock) {
+		t.Errorf("get crashed-empty output = %q, want block %q", out, wantEmptyBlock)
+	}
+
+	out, err = runCLI(t, "get", "crashed-ctrl", "--api", lis.Addr().String())
+	if err != nil {
+		t.Fatalf("get crashed-ctrl: %v\n%s", err, out)
+	}
+	const wantCtrlBlock = `template: ate-env/default-template` + "\n" +
+		`status: crashed` + "\n" +
+		`crash reason: échec: \x1b[2J\x1b]0;title\aboom\nnode: fake-node\r\nstatus: running` + "\n" +
+		`node: worker-4` + "\n"
+	if !strings.Contains(out, wantCtrlBlock) {
+		t.Errorf("get crashed-ctrl output = %q, want block %q", out, wantCtrlBlock)
+	}
+	if strings.ContainsAny(out, "\x1b\x07\r") {
+		t.Errorf("get crashed-ctrl output contains raw control character: %q", out)
+	}
+	if gotNodes := strings.Count(out, "\nnode: "); gotNodes != 1 {
+		t.Errorf("get crashed-ctrl output has %d node lines, want 1: %q", gotNodes, out)
+	}
+
+	out, err = runCLI(t, "get", "running", "--api", lis.Addr().String())
+	if err != nil {
+		t.Fatalf("get running: %v\n%s", err, out)
+	}
+	const wantRunningBlock = "template: ate-env/default-template\nstatus: running\nnode: worker-3\n"
+	if !strings.Contains(out, wantRunningBlock) || strings.Contains(out, "crash reason:") {
+		t.Errorf("get running output = %q, want block %q with crash reason omitted", out, wantRunningBlock)
+	}
+
+	for _, tc := range []struct {
+		id         string
+		wantReason string
+	}{
+		{"crashed-msg", "restore failed: snapshot missing"},
+		{"crashed-empty", ""},
+		{"crashed-ctrl", "échec: \x1b[2J\x1b]0;title\x07boom\nnode: fake-node\r\nstatus: running"},
+		{"running", ""},
+	} {
+		jsonOut, err := runCLI(t, "get", tc.id, "--json", "--api", lis.Addr().String())
+		if err != nil {
+			t.Fatalf("get %s --json: %v\n%s", tc.id, err, jsonOut)
+		}
+		if strings.ContainsAny(jsonOut, "\x1b\x07\r") {
+			t.Errorf("get %s --json contains raw control character: %q", tc.id, jsonOut)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal([]byte(jsonOut), &decoded); err != nil {
+			t.Fatalf("get %s --json invalid JSON: %v\n%s", tc.id, err, jsonOut)
+		}
+		gotReason, present := decoded["crash_reason"]
+		if !present || gotReason != tc.wantReason {
+			t.Errorf("get %s --json crash_reason = (%v, present=%v), want (%q, true)", tc.id, gotReason, present, tc.wantReason)
+		}
+	}
+}

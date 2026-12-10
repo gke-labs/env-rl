@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"sync"
 	"time"
 
@@ -30,7 +31,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // The time to live of an environment: a deadline in the object of the
@@ -59,9 +59,9 @@ const (
 
 // errStoreOff is the answer to a request that needs the environment store on
 // a server that runs without it. The request changes nothing.
-func errStoreOff(what string) error {
+func errStoreOff(what, feature string) error {
 	return status.Errorf(codes.FailedPrecondition,
-		"%s needs the environment store, and this server runs without it (ate-env-api --environment-store=configmaps; GetServerInfo lists %q when it is on)", what, FeatureTimeToLive)
+		"%s needs the environment store, and this server runs without it (ate-env-api --environment-store=configmaps; GetServerInfo lists %q when it is on)", what, feature)
 }
 
 // timeToLive reads a time_to_live field. Unset is zero.
@@ -92,61 +92,95 @@ var errLateWrite = errors.New("the environment was deleted before its object was
 // when the actor of r still exists, the object is of an earlier environment
 // with the same id, and Replace writes over it; else the write is late, and
 // writeObject drops it with errLateWrite.
-func (s *Server) writeObject(ctx context.Context, r envstore.Record) error {
+func (s *Server) writeObject(ctx context.Context, r envstore.Record) (envstore.Record, error) {
 	var err error
 	for range storeWriteTries {
 		err = s.Store.Put(ctx, r)
 		var exists *envstore.ExistsError
 		if !errors.As(err, &exists) {
-			return err
+			if err != nil {
+				return envstore.Record{}, err
+			}
+			return r, nil
 		}
+		var written envstore.Record
 		if exists.Existing.UID == r.UID {
-			next := exists.Existing
-			next.ExpireTime, next.DeleteFailures, next.DeleteFailed, next.LastDeleteFailure = r.ExpireTime, 0, false, time.Time{}
-			err = s.Store.Update(ctx, next, exists.Existing)
+			written = exists.Existing
+			if !r.ExpireTime.IsZero() {
+				written.ExpireTime, written.DeleteFailures, written.DeleteFailed, written.LastDeleteFailure = r.ExpireTime, 0, false, time.Time{}
+			}
+			if len(r.Labels) > 0 {
+				written.Labels = maps.Clone(r.Labels)
+			}
+			err = s.Store.Update(ctx, written, exists.Existing)
 		} else {
 			actor, getErr := s.client.Get(ctx, r.Atespace, r.ID)
 			if errors.Is(getErr, ate.ErrNotFound) || (getErr == nil && actor.GetMetadata().GetUid() != r.UID) {
-				return errLateWrite
+				return envstore.Record{}, errLateWrite
 			}
 			if getErr != nil {
-				return fmt.Errorf("reading the actor again before a write over the object of another: %w", getErr)
+				return envstore.Record{}, fmt.Errorf("reading the actor again before a write over the object of another: %w", getErr)
 			}
-			err = s.Store.Replace(ctx, r, exists.Existing)
+			written = r
+			err = s.Store.Replace(ctx, written, exists.Existing)
+		}
+		if err == nil {
+			return written, nil
 		}
 		// The object changed between the read and the write, or another
 		// write came between the delete and the create of Replace: start
 		// again from what the API server has now.
 		if !errors.Is(err, envstore.ErrObjectChanged) && !errors.As(err, &exists) {
-			return err
+			return envstore.Record{}, err
 		}
 	}
-	return err
+	return envstore.Record{}, err
 }
 
-// writeCreateDeadline is the second write of a create with a time to live
-// (EM-E): the actor exists, and its object gets the deadline, the create
-// time of the actor plus ttl. When the object is not written, it deletes the
-// actor with its uid as the precondition, thus only the actor of this
-// create, and fails the create: no environment stays without the deadline
-// its caller asked for.
-func (s *Server) writeCreateDeadline(ctx context.Context, atespace string, actor *ateapipb.Actor, ttl time.Duration) (time.Time, error) {
+// writeCreateMetadata is the second write of a create with labels or a time
+// to live (EM-E): the actor exists, and its object gets the labels and/or the
+// deadline (the create time of the actor plus ttl). When the object is not
+// written, it deletes the actor with its uid as the precondition, thus only
+// the actor of this create, and fails the create: no environment stays without
+// the metadata its caller asked for.
+func (s *Server) writeCreateMetadata(ctx context.Context, atespace string, actor *ateapipb.Actor, ttl time.Duration, labels map[string]string) (envstore.Record, error) {
 	id, uid := actor.GetMetadata().GetName(), actor.GetMetadata().GetUid()
-	expire := actor.GetMetadata().GetCreateTime().AsTime().Add(ttl)
+	var expire time.Time
 	var err error
-	if actor.GetMetadata().GetCreateTime() == nil || uid == "" {
-		err = errors.New("the control plane returned the actor with no uid or no create time")
-	} else {
-		err = s.writeObject(ctx, envstore.Record{Atespace: atespace, ID: id, UID: uid, ExpireTime: expire})
+	if uid == "" {
+		err = errors.New("the control plane returned the actor with no uid")
+	} else if ttl > 0 {
+		if actor.GetMetadata().GetCreateTime() == nil {
+			err = errors.New("the control plane returned the actor with no create time")
+		} else {
+			expire = actor.GetMetadata().GetCreateTime().AsTime().Add(ttl)
+		}
+	}
+	what, verb := "the metadata", "was"
+	switch {
+	case ttl > 0 && len(labels) == 0:
+		what, verb = "the deadline", "was"
+	case ttl == 0 && len(labels) > 0:
+		what, verb = "the labels", "were"
 	}
 	if err == nil {
-		return expire, nil
+		var written envstore.Record
+		written, err = s.writeObject(ctx, envstore.Record{
+			Atespace:   atespace,
+			ID:         id,
+			UID:        uid,
+			Labels:     maps.Clone(labels),
+			ExpireTime: expire,
+		})
+		if err == nil {
+			return written, nil
+		}
 	}
 	if uid == "" {
 		// Without the uid, a delete would have no precondition, and could
 		// remove a later environment with the same id.
-		log.Printf("apiservice: CreateEnvironment %s/%s: %v; the environment stays with no deadline", atespace, id, err)
-		return time.Time{}, status.Errorf(codes.Internal, "the deadline of environment %q was not written (%v); the environment exists with no deadline: delete it", id, err)
+		log.Printf("apiservice: CreateEnvironment %s/%s: %v; the environment stays without %s", atespace, id, err, what)
+		return envstore.Record{}, status.Errorf(codes.Internal, "%s of environment %q %s not written (%v); the environment exists without %s: delete it", what, id, verb, err, what)
 	}
 	// The context of the caller can be the reason the write failed.
 	rollback, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeWriteTimeout)
@@ -155,26 +189,26 @@ func (s *Server) writeCreateDeadline(ctx context.Context, atespace string, actor
 	// An actor that is gone, or that is another one by now (Aborted), is not
 	// the environment of this create: nothing is left to roll back.
 	if delErr != nil && !errors.Is(delErr, ate.ErrNotFound) && status.Code(delErr) != codes.Aborted {
-		log.Printf("apiservice: CreateEnvironment %s/%s: the object was not written (%v) and the delete of the actor failed (%v); the environment stays with no deadline", atespace, id, err, delErr)
-		return time.Time{}, status.Errorf(codes.Internal, "the deadline of environment %q was not written (%v), and its delete failed (%v); the environment exists with no deadline: delete it", id, err, delErr)
+		log.Printf("apiservice: CreateEnvironment %s/%s: the object was not written (%v) and the delete of the actor failed (%v); the environment stays without %s", atespace, id, err, delErr, what)
+		return envstore.Record{}, status.Errorf(codes.Internal, "%s of environment %q %s not written (%v), and its delete failed (%v); the environment exists without %s: delete it", what, id, verb, err, delErr, what)
 	}
-	return time.Time{}, status.Errorf(codes.Unavailable, "the deadline of environment %q was not written, and the environment was deleted: %v", id, err)
+	return envstore.Record{}, status.Errorf(codes.Unavailable, "%s of environment %q %s not written, and the environment was deleted: %v", what, id, verb, err)
 }
 
-// withDeadline sets env.expire_time from the informer's copy of the object
-// of the environment, when that object is of the actor with this uid (EM-D:
-// a read makes no call to Kubernetes; EM-8: the object of an earlier
-// environment with the same id gives nothing). An object that cannot be read
-// gives nothing; the orphan sweep reports it.
-func (s *Server) withDeadline(env *ateenvv1alpha.Environment, uid string) *ateenvv1alpha.Environment {
+// withMetadata sets env.expire_time and env.labels from the informer's copy
+// of the object of the environment, when that object is of the actor with this
+// uid (EM-D: a read makes no call to Kubernetes; EM-8: the object of an
+// earlier environment with the same id gives nothing). An object that cannot
+// be read gives nothing; the orphan sweep reports it.
+func (s *Server) withMetadata(env *ateenvv1alpha.Environment, uid string) *ateenvv1alpha.Environment {
 	if s.Store == nil || env == nil {
 		return env
 	}
 	r, ok, err := s.Store.Get(env.GetAtespace(), env.GetId())
-	if err != nil || !ok || r.UID != uid || r.ExpireTime.IsZero() {
+	if err != nil || !ok || r.UID != uid {
 		return env
 	}
-	env.ExpireTime = timestamppb.New(r.ExpireTime)
+	attachRecord(env, r)
 	return env
 }
 
@@ -206,7 +240,7 @@ func (s *Server) SetEnvironmentTimeToLive(ctx context.Context, req *ateenvv1alph
 	}
 	setSpanEnvAttributes(ctx, atespace, req.GetId())
 	if s.Store == nil {
-		return nil, errStoreOff("SetEnvironmentTimeToLive")
+		return nil, errStoreOff("SetEnvironmentTimeToLive", FeatureTimeToLive)
 	}
 	var expire time.Time
 	if ttl > 0 {
@@ -232,13 +266,11 @@ func (s *Server) SetEnvironmentTimeToLive(ctx context.Context, req *ateenvv1alph
 				return nil, status.Errorf(codes.Unavailable, "%v", err)
 			}
 		}
-		err = s.setDeadline(ctx, actor, existing, found, expire)
+		written, err := s.setDeadline(ctx, actor, existing, found, expire)
 		switch {
 		case err == nil:
 			env := ActorToEnvironment(actor)
-			if !expire.IsZero() {
-				env.ExpireTime = timestamppb.New(expire)
-			}
+			attachRecord(env, written)
 			return &ateenvv1alpha.SetEnvironmentTimeToLiveResponse{Environment: env}, nil
 		case errors.Is(err, errLateWrite):
 			return nil, status.Errorf(codes.NotFound, "environment %q: %v", req.GetId(), err)
@@ -251,20 +283,20 @@ func (s *Server) SetEnvironmentTimeToLive(ctx context.Context, req *ateenvv1alph
 
 // setDeadline writes expire, or no deadline when it is zero, to the object
 // of the actor's environment. existing is the object the caller read.
-func (s *Server) setDeadline(ctx context.Context, actor *ateapipb.Actor, existing envstore.Record, found bool, expire time.Time) error {
+func (s *Server) setDeadline(ctx context.Context, actor *ateapipb.Actor, existing envstore.Record, found bool, expire time.Time) (envstore.Record, error) {
 	md := actor.GetMetadata()
 	switch {
 	case found && existing.UID == md.GetUid():
 		if expire.IsZero() && existing.ExpireTime.IsZero() {
-			return nil
+			return existing, nil
 		}
 		next := existing
 		next.ExpireTime, next.DeleteFailures, next.DeleteFailed, next.LastDeleteFailure = expire, 0, false, time.Time{}
-		return s.Store.Update(ctx, next, existing)
+		return next, s.Store.Update(ctx, next, existing)
 	case expire.IsZero():
 		// The environment has no object of its own, thus no deadline. An
 		// object of an earlier environment with this id is an orphan.
-		return nil
+		return envstore.Record{}, nil
 	default:
 		return s.writeObject(ctx, envstore.Record{Atespace: md.GetAtespace(), ID: md.GetName(), UID: md.GetUid(), ExpireTime: expire})
 	}

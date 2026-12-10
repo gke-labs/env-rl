@@ -20,6 +20,7 @@ package env
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -32,8 +33,10 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/resolver"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -47,8 +50,25 @@ const DefaultAtespace = "ate-env"
 // ClientOptions configures a Client.
 type ClientOptions struct {
 	// Endpoint is the address or base URL of the ate-env-api service, e.g.
-	// "http://localhost:7777" or "localhost:7777". Required if GRPCConn is nil.
+	// "https://ate-env-api.ate-env.svc:7777", "http://localhost:7777" or
+	// "localhost:7777". Accepted schemes are lowercase http:// and https://,
+	// and any gRPC resolver scheme registered via
+	// google.golang.org/grpc/resolver (such as dns:///, passthrough:/// or
+	// unix:///, matched case-insensitively). A resolver supplied only via
+	// grpc.WithResolvers in DialOptions is outside the global registry:
+	// prefix its target with http:// for plaintext or https:// for TLS. An
+	// endpoint with another scheme or an empty target fails NewClient. An
+	// https:// endpoint dials TLS, with the system roots unless TLSConfig
+	// sets others. An http:// endpoint, a bare host:port or a gRPC resolver
+	// target dials plaintext. Required if GRPCConn is nil.
 	Endpoint string
+
+	// TLSConfig sets the roots, the expected server name and a client
+	// certificate (Certificates or GetClientCertificate) of the TLS
+	// connection to an https:// endpoint. The client copies it. With an
+	// http:// endpoint, a bare host:port or GRPCConn, it is an error.
+	// grpc.WithTransportCredentials in DialOptions still replaces it.
+	TLSConfig *tls.Config
 
 	// GRPCConn overrides the grpc.ClientConn used for ate-env-api RPCs.
 	// Connections above one and DialOptions are errors with it.
@@ -117,8 +137,9 @@ type ClientOptions struct {
 	Connections int
 
 	// DialOptions are added to every connection the client dials, after
-	// its own (insecure transport credentials, the bearer token, the trace
-	// handler), thus an option that sets one value replaces the client's:
+	// its own (the transport credentials of the endpoint's scheme, the
+	// bearer token, the trace handler, 32 MiB max receive message size),
+	// thus an option that sets one value replaces the client's:
 	// grpc.WithTransportCredentials replaces the client's credentials,
 	// while grpc.WithCredentialsBundle is an error alongside them. Use
 	// them for keepalive, window sizes or the maximum message size, as the
@@ -162,6 +183,8 @@ func newConn(cc *grpc.ClientConn) *conn {
 	}
 }
 
+const maxClientRecvBytes = 32 << 20
+
 // NewClient returns a Client targeting endpoint.
 func NewClient(opts ClientOptions) (*Client, error) {
 	if opts.Endpoint == "" && opts.GRPCConn == nil {
@@ -176,9 +199,39 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	if opts.GRPCConn != nil && len(opts.DialOptions) > 0 {
 		return nil, errors.New("env: ClientOptions.DialOptions cannot be set with GRPCConn")
 	}
-	endpoint := strings.TrimRight(opts.Endpoint, "/")
-	if !strings.HasPrefix(endpoint, "http://") && !strings.HasPrefix(endpoint, "https://") && endpoint != "" {
-		endpoint = "http://" + endpoint
+	if opts.GRPCConn != nil && opts.TLSConfig != nil {
+		return nil, errors.New("env: ClientOptions.TLSConfig cannot be set with GRPCConn")
+	}
+	var (
+		useTLS   bool
+		target   string
+		endpoint = opts.Endpoint
+	)
+	if opts.GRPCConn == nil {
+		if scheme, _, ok := strings.Cut(opts.Endpoint, "://"); ok {
+			lower := strings.ToLower(scheme)
+			if scheme != "http" && scheme != "https" && (lower == "http" || lower == "https" || resolver.Get(lower) == nil) {
+				return nil, fmt.Errorf("env: endpoint %q has unsupported scheme %q (use http://, https://, host:port, or a registered gRPC resolver scheme)", opts.Endpoint, scheme)
+			}
+		}
+		switch {
+		case strings.HasPrefix(opts.Endpoint, "https://"):
+			useTLS = true
+			target = strings.TrimRight(strings.TrimPrefix(opts.Endpoint, "https://"), "/")
+			endpoint = "https://" + target
+		case strings.HasPrefix(opts.Endpoint, "http://"):
+			target = strings.TrimRight(strings.TrimPrefix(opts.Endpoint, "http://"), "/")
+			endpoint = "http://" + target
+		default:
+			target = strings.TrimRight(opts.Endpoint, "/")
+			endpoint = "http://" + target
+		}
+		if target == "" {
+			return nil, fmt.Errorf("env: endpoint %q has an empty target", opts.Endpoint)
+		}
+	}
+	if opts.TLSConfig != nil && !useTLS {
+		return nil, fmt.Errorf("env: ClientOptions.TLSConfig needs an https:// endpoint, got %q", opts.Endpoint)
 	}
 
 	c := &Client{
@@ -190,9 +243,16 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	if opts.GRPCConn != nil {
 		c.conns = []*conn{newConn(opts.GRPCConn)}
 	} else {
-		target := strings.TrimPrefix(endpoint, "http://")
-		target = strings.TrimPrefix(target, "https://")
-		dialOpts := []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}
+		transport := insecure.NewCredentials()
+		if useTLS {
+			// NewTLS copies the config; nil means the system roots and the
+			// host of the endpoint as the server name.
+			transport = credentials.NewTLS(opts.TLSConfig)
+		}
+		dialOpts := []grpc.DialOption{
+			grpc.WithTransportCredentials(transport),
+			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxClientRecvBytes)),
+		}
 		if opts.AuthToken != "" {
 			dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(bearerCredentials{token: opts.AuthToken}))
 		}
@@ -246,8 +306,8 @@ func (c *Client) Close() error {
 }
 
 // bearerCredentials sends the token on each RPC of the client's own
-// connection. That connection has no TLS (insecure credentials) unless
-// DialOptions replace them, thus it cannot require transport security.
+// connection. That connection is plaintext for an http:// endpoint, thus
+// it cannot require transport security.
 type bearerCredentials struct{ token string }
 
 func (b bearerCredentials) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
@@ -272,6 +332,15 @@ func (c *Client) withAuth(ctx context.Context) context.Context {
 // Create registers a new env with the parameters given in req and
 // starts it using the gRPC EnvironmentService. The returned Env keeps the
 // connection the call went on (see ClientOptions.Connections).
+//
+// req.Labels attaches caller-supplied labels (at most 32; keys 1–63 bytes of
+// printable ASCII 0x20..0x7e; values at most 256 bytes of valid UTF-8). Labels
+// are immutable after Create and require the server's environment store
+// (GetServerInfo lists "labels"; otherwise ErrFailedPrecondition). Non-UTF-8
+// label keys or values fail client-side during protobuf marshaling
+// (codes.Internal, not ErrInvalidArgument) before the RPC is sent; an older
+// server predating labels refuses a request that sets them with
+// ErrInvalidArgument.
 func (c *Client) Create(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (_ *Env, err error) {
 	asked := time.Now()
 	ctx, span := c.tracer.startRPC(ctx, opCreateEnvironment, "CreateEnvironment",
@@ -297,8 +366,9 @@ func (c *Client) Create(ctx context.Context, req *ateenvv1alpha.CreateEnvironmen
 	return e, nil
 }
 
-// Get returns the environment's current status and configuration using the
-// gRPC EnvironmentService.
+// Get returns the environment's current status and configuration (including
+// crash_reason, labels, and expire_time when present) using the gRPC
+// EnvironmentService.
 func (c *Client) Get(ctx context.Context, atespace, id string) (*ateenvv1alpha.Environment, error) {
 	return c.get(ctx, c.pick(), atespace, id)
 }
@@ -316,14 +386,21 @@ func (c *Client) get(ctx context.Context, cn *conn, atespace, id string) (_ *ate
 // List returns one page of the environments of one atespace: the
 // environments and the token of the next page, empty on the last one. A nil
 // or empty request reads the first page of the default atespace with the
-// server's page size. With req.Statuses, the server filters each page after
-// it reads it, thus a page can hold fewer environments than the page size,
-// or none, while the token is set: follow the token until it is empty.
-// ENVIRONMENT_STATUS_UNSPECIFIED in req.Statuses is a status like the others,
-// not "all": it keeps only the environments whose state the server cannot
-// name. The server lists only the atespaces its -list-environments-atespaces
-// flag names (the default atespace alone, by default) and answers
-// ErrPermissionDenied for another.
+// server's page size. With req.LabelSelector, the server reads matching
+// environments from its environment store informer in ascending ID order and
+// returns ErrFailedPrecondition when the store is off (GetServerInfo lists
+// "labels" when on); req.PageToken resumes strictly after that ID. Non-UTF-8
+// selector keys or values fail client-side during protobuf marshaling
+// (codes.Internal, not ErrInvalidArgument) before the RPC is sent; an older
+// server predating label_selector refuses a request that sets it with
+// ErrInvalidArgument. With
+// req.Statuses, the server filters each page after it reads it, thus a page
+// can hold fewer environments than the page size, or none, while the token is
+// set: follow the token until it is empty. ENVIRONMENT_STATUS_UNSPECIFIED in
+// req.Statuses is a status like the others, not "all": it keeps only the
+// environments whose state the server cannot name. The server lists only the
+// atespaces its -list-environments-atespaces flag names (the default atespace
+// alone, by default) and answers ErrPermissionDenied for another.
 func (c *Client) List(ctx context.Context, req *ateenvv1alpha.ListEnvironmentsRequest) (_ *ateenvv1alpha.ListEnvironmentsResponse, err error) {
 	if req == nil {
 		req = &ateenvv1alpha.ListEnvironmentsRequest{}
@@ -559,9 +636,10 @@ func (c *Client) checkEgress(ctx context.Context, cn *conn, atespace, id string,
 }
 
 // ServerInfo returns the server implementation, its version, the Substrate
-// version it was built against and its optional features. Check a feature
-// with slices.Contains(info.GetFeatures(), name) before depending on it. A
-// server that predates GetServerInfo returns an error with codes.Unimplemented.
+// version it was built against and its optional features (e.g. "time_to_live",
+// "labels", "default_egress_policy"). Check a feature with
+// slices.Contains(info.GetFeatures(), name) before depending on it. A server
+// that predates GetServerInfo returns an error with codes.Unimplemented.
 func (c *Client) ServerInfo(ctx context.Context) (_ *ateenvv1alpha.GetServerInfoResponse, err error) {
 	ctx, span := c.tracer.startRPC(ctx, opGetServerInfo, "GetServerInfo")
 	defer func() { endSpan(span, err) }()

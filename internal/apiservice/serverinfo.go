@@ -51,6 +51,11 @@ const (
 	// served, and the server deletes an environment after its deadline.
 	// Without the name, both are refused with FailedPrecondition.
 	FeatureTimeToLive = "time_to_live"
+	// FeatureLabels: the server runs with the environment store, thus
+	// CreateEnvironment accepts labels, Environment reports them, and
+	// ListEnvironments accepts label_selector. Without the name, setting labels
+	// or a label_selector is refused with FailedPrecondition.
+	FeatureLabels = "labels"
 	// FeatureEgressPolicy: CreateEnvironment accepts egress_policy and
 	// writes it as the actor's Substrate egress policy, and
 	// SetEnvironmentEgressPolicy and GetEnvironmentEgressPolicy are served.
@@ -101,7 +106,7 @@ func (s *Server) features() []string {
 		f = append(f, FeaturePortProxy)
 	}
 	if s.Store != nil {
-		f = append(f, FeatureTimeToLive)
+		f = append(f, FeatureTimeToLive, FeatureLabels)
 	}
 	if s.DefaultEgressPolicy != nil {
 		f = append(f, FeatureDefaultEgressPolicy)

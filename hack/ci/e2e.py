@@ -303,6 +303,7 @@ def deploy_manifests(
                 "9090",
                 "--port-proxy-atespaces",
                 ns,
+                "--environment-metadata",
                 "--default-egress-policy-file",
                 str(policy_file),
             ],

@@ -42,6 +42,21 @@ _WARM_RUN_ID = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 # A DNS label, as ate-env-api's CheckEnvironmentEgress checks it
 # (internal/apiservice/egresscheck.go).
 _DNS_LABEL = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+# A DNS-1123 label, matching internal/apiservice's shortName (63 chars max).
+_DNS_1123_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _truncate_for_error(value: str, max_bytes: int = 63) -> str:
+    raw = value.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return value
+    cut = 0
+    for ch in value:
+        size = len(ch.encode("utf-8"))
+        if cut + size > max_bytes:
+            break
+        cut += size
+    return raw[:cut].decode("utf-8") + "..."
 
 
 def _resolvable(host: str) -> bool:
@@ -102,9 +117,9 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.egress_wait_delay = 0.0
         self.server_info_calls = 0
         self.last_suspend_request: env_pb2.SuspendEnvironmentRequest | None = None
-        # Whether the server runs with the environment store, thus accepts a
-        # time to live. Off, as ate-env-api is by default.
-        self.time_to_live = False
+        # Whether the server runs with the environment store (EM-H: one switch
+        # enabling both time_to_live and labels). Off, as ate-env-api is by default.
+        self.environment_store = False
         self.last_fork_request: env_pb2.ForkEnvironmentRequest | None = None
         # Placement, for creates, ListPlacementDomains and WarmImage: the nodes
         # behind each value of the ate-env/domain selector label, the slots per node
@@ -168,9 +183,15 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         ttl = request.time_to_live.ToTimedelta()
         if ttl < timedelta(0):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"time_to_live {ttl} is negative")
-        if ttl > timedelta(0) and not self.time_to_live:
+        if request.labels:
+            await self._validate_labels("labels", request.labels, context)
+        if ttl > timedelta(0) and not self.environment_store:
             await context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION, "time_to_live needs the environment store"
+            )
+        if request.labels and not self.environment_store:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION, "labels needs the environment store"
             )
         egress_policy = None
         if request.HasField("egress_policy"):
@@ -194,6 +215,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             digest = request.rootfs_image.split("@sha256:", 1)[1]
             template.name = f"{template.name}-{digest[:12]}"
         environment = self._new_environment(key, template, request.worker_selector)
+        if request.labels:
+            environment.labels.update(request.labels)
         if egress_policy is not None:
             self.egress_policies[key] = egress_policy
         if ttl > timedelta(0):
@@ -301,7 +324,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         ttl = request.time_to_live.ToTimedelta()
         if ttl < timedelta(0):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"time_to_live {ttl} is negative")
-        if not self.time_to_live:
+        if not self.environment_store:
             await context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
                 "SetEnvironmentTimeToLive needs the environment store",
@@ -335,21 +358,111 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.environments[key] = environment
         return environment
 
+    def crash(self, env_id: str, reason: str = "", *, atespace: str = "ate-env") -> None:
+        """Move an existing environment to CRASHED with the given reason."""
+        env = self.environments[(atespace, env_id)]
+        env.status = env_pb2.ENVIRONMENT_STATUS_CRASHED
+        env.crash_reason = reason
+
     async def GetEnvironment(self, request, context):
         environment = await self._lookup(request, context)
         return env_pb2.GetEnvironmentResponse(environment=environment)
 
+    @property
+    def time_to_live(self) -> bool:
+        return self.environment_store
+
+    @time_to_live.setter
+    def time_to_live(self, value: bool) -> None:
+        self.environment_store = bool(value)
+
+    @property
+    def labels(self) -> bool:
+        return self.environment_store
+
+    @labels.setter
+    def labels(self, value: bool) -> None:
+        self.environment_store = bool(value)
+
+    @staticmethod
+    async def _validate_labels(field: str, labels, context) -> None:
+        if len(labels) > 32:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"{field} has {len(labels)} labels; at most 32 are allowed",
+            )
+        for k in sorted(labels):
+            if not k:
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT, f"{field} has an empty label key"
+                )
+            kb = k.encode("utf-8")
+            if len(kb) > 63:
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"{field} label {_truncate_for_error(k, 63)!r} key is {len(kb)} bytes; at most 63 bytes are allowed",
+                )
+            if any(b < 0x20 or b > 0x7E for b in kb):
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"{field} label {k!r} key must be printable ASCII (0x20..0x7e)",
+                )
+            vb = labels[k].encode("utf-8")
+            if len(vb) > 256:
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"{field} label {k!r} value is {len(vb)} bytes; at most 256 bytes are allowed",
+                )
+
     async def ListEnvironments(self, request, context):
-        # Mirror ate-env-api: one page of the atespace in id order, 100 per
-        # page unless asked, at most 1000; the status filter applies to the
-        # page after the read and leaves the token alone. The token is the
-        # offset of the next page.
+        # Mirror ate-env-api: validate page_size, statuses, label_selector,
+        # then store check; without label_selector, one page of the atespace
+        # in id order with offset token; with label_selector, sorted ID match
+        # and last taken ID token.
         if request.page_size < 0:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"page_size {request.page_size} is negative")
         for s in request.statuses:
             if s not in env_pb2.EnvironmentStatus.values():
                 await context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"status {s} is not an EnvironmentStatus")
+        if request.label_selector:
+            await self._validate_labels("label_selector", request.label_selector, context)
+            if not self.environment_store:
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "label_selector needs the environment store",
+                )
+            if request.page_token and not _DNS_1123_LABEL.fullmatch(request.page_token):
+                token_bytes = len(request.page_token.encode("utf-8"))
+                if token_bytes > 63:
+                    await context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        f"page_token {_truncate_for_error(request.page_token, 63)!r} ({token_bytes} bytes) is not a valid environment id",
+                    )
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"page_token {request.page_token!r} is not a valid environment id",
+                )
         atespace = request.atespace or "ate-env"
+        if request.label_selector:
+            ids = sorted(
+                env_id
+                for (space, env_id), env in self.environments.items()
+                if space == atespace
+                and all(
+                    k in env.labels and env.labels[k] == v
+                    for k, v in request.label_selector.items()
+                )
+            )
+            if request.page_token:
+                ids = [env_id for env_id in ids if env_id > request.page_token]
+            limit = min(request.page_size or 100, 1000)
+            taken = ids[:limit]
+            page = [self.environments[(atespace, env_id)] for env_id in taken]
+            next_token = taken[-1] if len(ids) > limit else ""
+            return env_pb2.ListEnvironmentsResponse(
+                environments=[e for e in page if not request.statuses or e.status in request.statuses],
+                next_page_token=next_token,
+            )
         ids = sorted(env_id for space, env_id in self.environments if space == atespace)
         start = 0
         if request.page_token:
@@ -387,6 +500,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             environment.status = env_pb2.ENVIRONMENT_STATUS_PAUSED
         else:
             environment.status = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
+        environment.crash_reason = ""
         return env_pb2.SuspendEnvironmentResponse()
 
     async def DeleteEnvironment(self, request, context):
@@ -663,7 +777,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             version="v0.0.0-fake",
             substrate_version="unknown",
             features=["rootfs_image", "pty", "suspend_mode", "image_status", "placement_domains", "warm_image", "egress_policy"]
-            + (["time_to_live"] if self.time_to_live else []),
+            + (["time_to_live", "labels"] if self.environment_store else []),
         )
 
     async def _lookup(self, request, context):

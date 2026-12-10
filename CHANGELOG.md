@@ -7,6 +7,59 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env-api -tls-client-ca-file` turns on the mTLS authenticator: the TLS
+  listener requests a client certificate, a client may send none, and one that
+  does not chain to the bundle fails the handshake. A certificate with exactly
+  one valid `spiffe://` URI SAN (standard SPIFFE trust domain and non-empty
+  path, at most 2,048 bytes, no port, user info, query or fragment)
+  authenticates gRPC, MCP and the port proxy as `mtls:<that URI>`. A request
+  with a certificate and an API credential is refused, and on the port proxy its
+  `Authorization` reaches the daemon. The bundle reloads on change for new and
+  resumed handshakes, keeping the last good bundle if a file does not parse
+  completely; open connections keep their principal until they close, with no
+  CRL or OCSP check. The server does not start with the flag until
+  `-authz-policy-file` exists, and the flag needs `-tls-cert-file`
+  (docs/plans/caller-auth, CA-5, CA-14, CA-32).
+- With `--enable-tracing`, the server span of each authenticated gRPC call
+  carries the caller's principal as `enduser.id`: `token:static`,
+  `mtls:<SPIFFE ID>` or `anonymous` (CA-37).
+- `Environment.crash_reason` (`proto/ateenv/v1alpha/env.proto`, field 10):
+  `GetEnvironment` and `ListEnvironments` return the control plane's
+  `status.crash.message` when the environment is `CRASHED`, and an empty string
+  in all other states. Both the Go client (`GetCrashReason()`) and Python
+  client (`EnvironmentInfo.crash_reason`) expose it, and `ate-env get` displays
+  the crash reason in human-readable output (with control characters escaped)
+  when crashed and includes `crash_reason` in `--json` output
+  (docs/plans/ate-env-api/acceptance-criteria.md, AE-20 to AE-22, #138).
+- Environment labels and `label_selector` behind `--environment-store=configmaps`:
+  `CreateEnvironmentRequest.labels` attaches up to 32 immutable labels (1–63
+  byte printable ASCII keys, <= 256 byte valid UTF-8 values), returned on
+  `Environment.labels` by `CreateEnvironment`, `GetEnvironment`,
+  `ListEnvironments`, and `SetEnvironmentTimeToLive` (and preserved across
+  deadline updates). `ListEnvironmentsRequest.label_selector` filters by exact
+  key/value match in ascending environment ID order with ID-based `page_token` /
+  `next_page_token`, skips missing or UID-mismatched orphans, and applies
+  `statuses` afterwards. `GetServerInfo` lists `labels` alongside
+  `time_to_live` when the store is on; without it, setting `labels` or
+  `label_selector` fails with `FailedPrecondition`. Includes Go client (`Labels`,
+  `LabelSelector`) and Python client (`labels`, `label_selector`,
+  `EnvironmentInfo.labels`) support
+  (docs/plans/ate-env-api/environment-metadata.md, EM-1, EM-3, EM-4, EM-5, EM-8,
+  #29).
+- E2B classes (`integrations/e2b`): `create(metadata=...)`, `get_info`
+  `metadata`, and `Sandbox.list` / `AsyncSandbox.list` (re-exporting
+  `SandboxQuery`, `SandboxPaginator` and `AsyncSandboxPaginator` from
+  `ate_env_e2b`). `metadata` stores up to 31 caller
+  labels (1 to 63 byte printable ASCII keys, <= 256 byte valid UTF-8 values,
+  never truncated), reserves the `ate-env.dev/e2b-` prefix (stripped on
+  reads) and requires a server advertising the `labels` feature. `list`
+  returns paginators built on public SDK names, filters by
+  `SandboxQuery(metadata=..., state=...)`, excludes `CRASHED` and `DELETING`,
+  supports `limit` and `next_token`, works without `labels` when unfiltered by
+  metadata, and refuses `order`, `SandboxQuery.started_after` and
+  `SandboxQuery.template`. Also enables `--environment-metadata` on the Kind
+  E2E deployment
+  (docs/plans/e2b-runtime-support, E2B-32, E2B-66 to E2B-82, #29).
 - `ate-env manifest --network-policy` adds a NetworkPolicy, `ate-env-api`,
   that admits only the flows its flags turn on: the API port from any source,
   or with `--network-policy-ingress-namespaces` from the non-worker pods of
@@ -18,6 +71,20 @@ user needs to know across them.
   `--otlp-endpoint` that names no port or that the trace exporter would ignore.
   Off by default, and effective only where the network plugin enforces
   NetworkPolicy (docs/plans/manifest-hardening, MH-6 to MH-12, MH-15).
+- Python fleet: `LookaheadWarmer(fleet, egress_policy=P)` sizes only the
+  image pools of `P` and counts only the acquires of those pools. With
+  `egress_policy=None` or omitted it sizes and counts the pools of
+  `FleetConfig.egress_policy` when the fleet has one, or of tasks without a
+  policy otherwise. A trainer with several policies runs at most one warmer
+  for each policy key (docs/plans/fleet-sdk/egress-policy.md, FL-33).
+- TLS options for the clients of `ate-env-api` (CA-12): Go
+  `ClientOptions.TLSConfig`; the Python variables `SUBSTRATE_ENV_TLS_CA_FILE`,
+  `SUBSTRATE_ENV_TLS_SERVER_NAME` and `SUBSTRATE_ENV_TLS_CLIENT_CERT`; the
+  CLI's `--tls-ca-file`, `--tls-server-name` and `--tls-client-cert`, with
+  those variables as defaults; `swebench-loader -tls-ca-file` and
+  `-tls-server-name`. Each sets the roots, the expected server name or the
+  client certificate of an `https://` endpoint, and is an error with a
+  plaintext one.
 - `ate-env manifest --default-egress-policy-file` deploys `ate-env-api` with
   a default egress policy. It reads a local file, checks it as `ate-env-api`
   does at start, and renders it into a ConfigMap that the Deployment mounts
@@ -267,11 +334,63 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- Guest calls and egress checks fail fast on crashed or deleting environments
+  ([docs/plans/ate-env-api/acceptance-criteria.md](docs/plans/ate-env-api/acceptance-criteria.md),
+  `WF-15` to `WF-17`): under `-reactive-wake`, a fast-path `Unavailable` runs a bounded read-only
+  actor-state check before any wake probe so `CRASHED` returns `FailedPrecondition` with
+  `ate-env-start-failure: crashed` and `DELETING` or deleted returns `NotFound` without a second
+  router probe (`SignalProcess` and old-guest `StartProcess` never replay on other states or read
+  failures). `CheckEnvironmentEgress` with non-empty `hostnames` fails fast when `CRASHED` or
+  `DELETING` from its initial actor read before calling `guestSession`, and `awaitWake` fails fast
+  with `FailedPrecondition` and `ate-env-start-failure: crashed` when the router returns
+  `ACTOR_STATE_CRASHED` and the follow-up state read fails transiently.
+- Clients of `ate-env-api` (breaking for callers using `https://` against a
+  plaintext server): the Go and Python clients, and the tools built on them
+  (`ate-env`, `swebench-loader`, `bench`), dial TLS for an `https://` endpoint,
+  with the system roots. They used plaintext for it before, thus a caller
+  that writes `https://` for a plaintext `ate-env-api` must switch to
+  `http://` or a bare `host:port`. Endpoints with an unknown scheme (for
+  example `HTTPS://` or `grpcs://`) or an empty target fail at construction.
+  `http://` and `https://` must be lowercase, while gRPC resolver schemes are
+  matched case-insensitively. Go accepts `http://`, `https://`, bare
+  `host:port` and globally registered gRPC resolver schemes (for a resolver
+  given only via `grpc.WithResolvers` in `DialOptions`, prefix the target with
+  `http://` for plaintext or `https://` for TLS). Python accepts `http://`,
+  `https://`, bare `host:port` and the C-core gRPC schemes (`dns`, `unix`,
+  `unix-abstract`, `xds`, `ipv4`, `ipv6`, `google-c2p`). Explicit transport
+  credentials (Go `DialOptions`, Python `credentials`) keep working (CA-12).
+- The port proxy answers 401 when an `Authorization` it would forward to a
+  daemon is the `-auth-token-file` token, for example next to
+  `X-Env-Authorization`. Before, it forwarded that token (CA-13).
+- Go and Python clients: raise the default gRPC max receive message size on
+  client-created connections to 32 MiB per message across all RPCs (including
+  streams) so a full 1,000-item `ListEnvironments` page of crashed environments
+  succeeds; callers can override the default via `DialOptions` in Go or
+  `channel_options` in Python (a caller-supplied `GRPCConn` or `channel` keeps
+  its own receive limit) (AE-21, #138).
 - `ate-env manifest` (breaking for an older `--api-image`): the generated
   Deployment passes `-insecure-plaintext` to `ate-env-api` unless `--api-tls` is
   `podcert` or `secret`, and `--insecure-no-auth` also passes
   `-insecure-no-auth`. Both silence the start warnings. An `ate-env-api` image
   older than this release exits at start on the unknown flag (CA-16).
+- R2E-Gym adapter (breaking): `fresh_eval_env` acquires the grading
+  environment with a deny-all egress policy, `EgressPolicy()`, whatever the
+  task's policy. It takes an `egress_policy` keyword: `egress_policy=P` grades
+  with `P`, and `egress_policy=None` acquires the task as it is, as before.
+  Because the default grade now sends a policy on create, it needs an
+  `ate-env-api` server that lists the feature `egress_policy` (an older server
+  refuses the create and the acquire raises `SandboxStartError`) and a custom
+  `BackendDriver` whose `acquire` accepts the `egress_policy` keyword
+  (`egress_policy=None` avoids both). When the image's deny-all pool is empty,
+  the acquire is a cold create: warm the pool with
+  `fleet.warm_image(image, egress_policy=EgressPolicy())`, or, for a trainer
+  that uses `LookaheadWarmer`, run a second
+  `LookaheadWarmer(fleet, egress_policy=EgressPolicy())` and exclude grades
+  from the first warmer's demand. When `FleetConfig.egress_policy` is
+  `EgressPolicy()` (deny-all), `LookaheadWarmer(fleet)` and
+  `LookaheadWarmer(fleet, egress_policy=EgressPolicy())` share one pool key,
+  so such a fleet uses a single warmer whose demand includes grades
+  (docs/plans/fleet-sdk/egress-policy.md, FL-32).
 - `ate-env manifest` and `ate-env manifest reporter` (breaking for images
   that run as root): the `ate-env-api` and `ate-env-reporter` pods run with
   `runAsNonRoot`, the `RuntimeDefault` seccomp profile, a read-only root

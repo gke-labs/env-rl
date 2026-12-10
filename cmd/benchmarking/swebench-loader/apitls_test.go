@@ -1,0 +1,234 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/agent-substrate/env/internal/internaltest/testcerts"
+	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
+)
+
+// countingListener counts the connections it accepts.
+type countingListener struct {
+	net.Listener
+	n *atomic.Int32
+}
+
+func (l countingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.n.Add(1)
+	}
+	return c, err
+}
+
+// countingCreates counts the CreateEnvironment calls and refuses them.
+type countingCreates struct {
+	ateenvv1alpha.UnimplementedEnvironmentServiceServer
+	n *atomic.Int32
+}
+
+func (c countingCreates) CreateEnvironment(context.Context, *ateenvv1alpha.CreateEnvironmentRequest) (*ateenvv1alpha.CreateEnvironmentResponse, error) {
+	c.n.Add(1)
+	return nil, status.Error(codes.InvalidArgument, "refused by the test")
+}
+
+func (c countingCreates) EnsureImageTemplate(context.Context, *ateenvv1alpha.EnsureImageTemplateRequest) (*ateenvv1alpha.ImageStatus, error) {
+	c.n.Add(1)
+	return nil, status.Error(codes.InvalidArgument, "refused by the test")
+}
+
+// TestCA12SWEBenchLoaderTLSFlags checks CA-12 for swebench-loader: with an
+// https:// -endpoint, -tls-ca-file and -tls-server-name set the roots and
+// the name the client of ate-env-api verifies: runCmd completes a handshake
+// with a gRPC server over TLS, and the configuration fails with another CA,
+// without the name (the client then checks the endpoint's host) and with
+// the system roots. The flags with a plaintext -endpoint, or with a driver
+// that does not dial ate-env-api, are an error before any dial, in run and
+// in preflight.
+func TestCA12SWEBenchLoaderTLSFlags(t *testing.T) {
+	const digest = "sha256:" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const name = "ate-env-api.ate-env.svc"
+	ca := testcerts.NewAuthority(t, "test servicedns")
+	other := testcerts.NewAuthority(t, "another CA")
+	dir := t.TempDir()
+	trust := testcerts.WriteFile(t, dir, "ca.pem", ca.PEM)
+	manifest := filepath.Join(dir, "cmd.jsonl")
+	if err := os.WriteFile(manifest, []byte(`{"kind":"command","instance_id":"a","image":"reg/a@`+digest+`","command":"true"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// run runs one eval task through ate-env-api at a gRPC server over TLS
+	// with cert, with -endpoint built by endpoint from its address. It
+	// returns how many CreateEnvironment calls reached the server, which
+	// needs a completed handshake, how many connections it accepted, and
+	// runCmd's error.
+	run := func(t *testing.T, cert tls.Certificate, endpoint func(addr string) string, flags ...string) (ok, accepted int32, runErr error) {
+		t.Helper()
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var nOK, nAccepted atomic.Int32
+		srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{cert}})))
+		ateenvv1alpha.RegisterEnvironmentServiceServer(srv, countingCreates{n: &nOK})
+		go srv.Serve(countingListener{lis, &nAccepted})
+		defer srv.Stop()
+		args := append([]string{
+			"-dataset", manifest, "-mode", "eval", "-width", "1",
+			"-run-id", "ca12", "-out", filepath.Join(t.TempDir(), "events.jsonl"),
+			"-endpoint", endpoint(lis.Addr().String()), "-connections", "1",
+			"-create-timeout", "1s", "-wake-budget", "1s",
+		}, flags...)
+		runErr = runCmd(args)
+		return nOK.Load(), nAccepted.Load(), runErr
+	}
+	https := func(addr string) string { return "https://" + addr }
+
+	if ok, _, err := run(t, ca.Server(t, name), https, "-tls-ca-file", trust, "-tls-server-name", name); ok == 0 {
+		t.Fatalf("no CreateEnvironment over TLS with a certificate the bundle verifies for -tls-server-name (runCmd: %v)", err)
+	}
+
+	// apiTLSConfig verifies against the bundle for the name, or for the
+	// host of the endpoint without -tls-server-name, or against the system
+	// roots without -tls-ca-file.
+	handshake := func(t *testing.T, cert tls.Certificate, cfg *tls.Config) error {
+		t.Helper()
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lis.Close()
+		go func() {
+			c, err := lis.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			_ = tls.Server(c, &tls.Config{Certificates: []tls.Certificate{cert}}).Handshake()
+		}()
+		conn, err := tls.Dial("tcp", lis.Addr().String(), cfg)
+		if err == nil {
+			conn.Close()
+		}
+		return err
+	}
+	for _, tc := range []struct {
+		name          string
+		cert          tls.Certificate
+		ca, server    string
+		wantHandshake bool
+	}{
+		{"trusted", ca.Server(t, name), trust, name, true},
+		{"another CA", other.Server(t, name), trust, name, false},
+		{"no server name", ca.Server(t, name), trust, "", false},
+		{"system roots", ca.Server(t, name), "", name, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := apiTLSConfig(tc.ca, tc.server, "https://127.0.0.1:7777")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.ServerName == "" {
+				cfg = cfg.Clone()
+				cfg.ServerName = "127.0.0.1" // as grpc does from the endpoint
+			}
+			if err := handshake(t, tc.cert, cfg); (err == nil) != tc.wantHandshake {
+				t.Fatalf("handshake = %v, want success %v", err, tc.wantHandshake)
+			}
+		})
+	}
+	if cfg, err := apiTLSConfig("", "", "127.0.0.1:7777"); cfg != nil || err != nil {
+		t.Errorf("apiTLSConfig with no flags = %v, %v; want nil, nil", cfg, err)
+	}
+	for _, tc := range []struct {
+		name     string
+		endpoint func(string) string
+		flags    []string
+		want     string
+	}{
+		{"http://", func(a string) string { return "http://" + a }, []string{"-tls-ca-file", trust}, "https://"},
+		{"host:port", func(a string) string { return a }, []string{"-tls-server-name", name}, "https://"},
+		{"missing bundle", https, []string{"-tls-ca-file", filepath.Join(dir, "missing.pem")}, "missing.pem"},
+		{"agent-sandbox", https, []string{"-tls-ca-file", trust, "-backend", "agent-sandbox"}, "apply only to ate-env-api"},
+		{"direct", https, []string{"-tls-ca-file", trust, "-access", "direct"}, "apply only to ate-env-api"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, accepted, err := run(t, ca.Server(t, name), tc.endpoint, tc.flags...)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("runCmd = %v, want an error containing %q", err, tc.want)
+			}
+			if accepted != 0 {
+				t.Fatalf("the listener accepted %d connection(s), want 0", accepted)
+			}
+		})
+	}
+
+	t.Run("preflight with a plaintext endpoint", func(t *testing.T) {
+		pdir, _, plan, _ := preflightRunFixture(t)
+		testPreflightBackend = nil
+		var stderr bytes.Buffer
+		err := preflightCmd([]string{"-plan", plan, "-events-dir", filepath.Join(pdir, "events"),
+			"-endpoint", "127.0.0.1:1", "-tls-ca-file", trust}, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "https://") {
+			t.Fatalf("preflight -tls-ca-file with a plaintext -endpoint = %v, want an error that names https://", err)
+		}
+	})
+
+	t.Run("preflight over TLS", func(t *testing.T) {
+		runPreflight := func(t *testing.T, flags ...string) (int32, error) {
+			t.Helper()
+			pdir, _, plan, _ := preflightRunFixture(t)
+			testPreflightBackend = nil
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var nOK atomic.Int32
+			srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{ca.Server(t, name)}})))
+			ateenvv1alpha.RegisterEnvironmentServiceServer(srv, countingCreates{n: &nOK})
+			go srv.Serve(lis)
+			defer srv.Stop()
+			var stderr bytes.Buffer
+			args := append([]string{
+				"-plan", plan,
+				"-events-dir", filepath.Join(pdir, "events"),
+				"-endpoint", "https://" + lis.Addr().String(),
+				"-golden", "fail",
+			}, flags...)
+			runErr := preflightCmd(args, &stderr)
+			return nOK.Load(), runErr
+		}
+		if ok, err := runPreflight(t, "-tls-ca-file", trust, "-tls-server-name", name); ok == 0 {
+			t.Fatalf("preflight reached %d RPCs over TLS with -tls-ca-file and -tls-server-name, want >= 1 (err: %v)", ok, err)
+		}
+		if ok, _ := runPreflight(t); ok != 0 {
+			t.Fatalf("preflight reached %d RPCs over TLS without TLS flags, want 0", ok)
+		}
+	})
+}

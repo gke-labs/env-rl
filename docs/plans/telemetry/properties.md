@@ -490,88 +490,155 @@ environment `acquire` returns is alive on Substrate when `acquire` returns.
   code before the fix and fails.
 - The stateful machine still never runs a reap during a claim; a rule for it is proposed.
 
+## Fault-tier accounting and closed labels (AC-23 to AC-27)
+
+### P-25: Fault-tier accounting, empty-run rate absence, text invariance and closed labels
+
+_For any_ sequence of `0..N` task outcomes mixing successes, legacy unclassified calls (`exc=None`),
+tier 1 before-episode failures (including `TimeoutError`, `asyncio.TimeoutError`, wrapped
+`SandboxStartError.__cause__`, `RpcError(RESOURCE_EXHAUSTED)`, `RpcError(UNIMPLEMENTED)`, and
+non-SDK exceptions in `before_episode`), tier 2 policy outcomes (`CommandExecutionError` including
+`exit_code=137`, `CommandTimeoutError`, `CommandStartError`, `FileNotFoundError`, handle-wrapped
+`InfrastructureError` with `__cause__=PermissionDeniedError`, non-SDK task exceptions such as
+`ValueError` in `during_episode`, `asyncio.CancelledError`, and `KeyboardInterrupt`), and tier 3
+during-episode typed errors with arbitrary error message strings (plus checking that `phase=None`
+with `exc` raises `ValueError`):
+
+1. `infra_dropped == tier1_dropped + tier3_dropped`.
+2. `tier1_dropped + tier2_policy + tier3_dropped <= tasks_err` (and `== tasks_err` when every failed
+   task passes `exc`), and `all_rollouts == tasks_ok + tasks_err`.
+3. `infra_fault_rate is None` and `meets_target is None` if and only if `all_rollouts == 0`.
+4. Replacing any `ok` task with any `tier2_policy` outcome leaves `infra_dropped`,
+   `infra_fault_rate`, and `meets_target` unchanged. A non-empty sequence with only `ok` and
+   `tier2_policy` outcomes yields `infra_fault_rate == 0.0` and `meets_target is True`.
+5. Mutating only exception message strings produces identical `(tier, category)` classifications,
+   report counts, and structured detail strings.
+6. Every emitted `(tier, category)` on `RunReport`, `ate_env_fleet_faults_total`, and
+   `ate_env_client_faults_total` belongs strictly to the thirteen Go pairs (`AC-23.2`). Tier 2
+   entries and spans never carry `example_err` or `ate_env.fault.detail`, and tier 1 and tier 3
+   details never include arbitrary exception message text.
+
+**Validates: AC-23.1, AC-23.2, AC-23.3, AC-24.1, AC-24.2, AC-24.3, AC-25.3, AC-26.2, AC-26.3**
+
+- Generators: `st.lists(task_outcome(), min_size=0, max_size=100)`, where `task_outcome()` draws
+  `"ok"`, legacy `exc=None` failures, before-episode failures (`InfrastructureError` subclasses,
+  `SandboxStartError` wrapping `TimeoutError`, `asyncio.TimeoutError`, or `RpcError`,
+  `RpcError(RESOURCE_EXHAUSTED)`, `RpcError(UNIMPLEMENTED)`, and non-SDK exceptions), during-episode
+  `InfrastructureError` subclasses, handle-wrapped `InfrastructureError` with
+  `__cause__=PermissionDeniedError`, `CommandExecutionError` (including `exit_code=137`),
+  `CommandTimeoutError`, `CommandStartError`, `FileNotFoundError`, non-SDK task exceptions
+  (`ValueError`, `RuntimeError`), `asyncio.CancelledError`, and `KeyboardInterrupt`, each paired
+  with arbitrary message strings including misleading keywords (`"no capacity"`, `"crashed"`,
+  `"OOM"`, `STDOUT`/`STDERR` fragments, and secret-like text), plus `target_rate` values in
+  `(0.0, 1.0]`.
+- Proposed test: Hypothesis `test_fault_tier_accounting_properties_ac27` in
+  `clients/python/tests/test_observability.py`.
+
 ## Requirement index
 
 The requirement numbers the properties validate. Each refines the criterion of the same number in
 [acceptance-criteria.md](./acceptance-criteria.md).
 
-| ID       | Requirement                                                                                                                         |
-| -------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| AC-1.1   | The base install depends only on `grpcio` and `protobuf` and offers the extras `tracing` and `metrics`.                             |
-| AC-1.2   | Importing `ate_env_rl`, `ate_env_rl.observability` or `ate_env_rl.telemetry` in the base install loads neither extra.               |
-| AC-2.1   | With a layer enabled and its extra missing, the run completes and `fleet.report` exists.                                            |
-| AC-2.2   | Each enabled layer missing its extra logs exactly one `ERROR` or `WARNING` naming the extra.                                        |
-| AC-2.3   | Telemetry code raises no exception.                                                                                                 |
-| AC-3.1   | One `ate_env_fleet.run` span per run, sync and async.                                                                               |
-| AC-3.2   | Every `ate_env_fleet.*` and `ate_env_client.*` span of a run descends from its `ate_env_fleet.run` span, across threads and loops.  |
-| AC-3.3   | Each task's exec and file spans are children of that task's `ate_env_fleet.process` span.                                           |
-| AC-3.4   | The first exec started on an acquired sandbox, and only that one, carries `ate_env.first_command=true`.                             |
-| AC-3.5   | Only span names and attribute keys documented in [interfaces.md](./interfaces.md).                                                  |
-| AC-4.1   | With tracing on, exactly one `traceparent` matching the current span on all four call kinds.                                        |
-| AC-4.2   | Caller metadata passes through unchanged and in order; a key the caller set is not added again (case-insensitive).                  |
-| AC-4.3   | No `baggage` header the caller did not send.                                                                                        |
-| AC-4.4   | With tracing off, the caller's metadata is sent unchanged.                                                                          |
-| AC-5.1   | `ate-env-api` with `-enable-tracing` records its span under the client's trace.                                                     |
-| AC-5.2   | `ate-env-api` exports to the configured OTLP endpoint.                                                                              |
-| AC-6.1   | `ate-env-api` serves exactly the documented `ate_env_api_*` families and labels.                                                    |
-| AC-6.2   | Calls move `ate_env_api_requests_total` and `ate_env_api_create_to_ready_seconds`.                                                  |
-| AC-7.1   | `to_dict()` keys and `phases` entry keys are exactly the documented ones.                                                           |
-| AC-7.2   | `add_phase(name, d)` adds 1 to `count`, `max(d, 0)` to `total_s`, and raises `max_s` to at least `max(d, 0)`.                       |
-| AC-7.3   | Every phase keeps `0 <= max_s <= total_s <= count * max_s`, including after negative durations.                                     |
-| AC-7.4   | `add_task("ok")` counts `tasks_ok`; any other status counts `tasks_err`.                                                            |
-| AC-7.5   | `summary()` rows follow `ORDER`, then other phases first-seen, then `TOTAL`; `to_dict()` survives a JSON round trip.                |
-| AC-7.6   | A mock run records the documented phase set.                                                                                        |
-| AC-7.7   | `add_release_error()` adds 1 to `release_errors`; `summary()` prints `release_errors=N` while it is nonzero.                        |
-| AC-8.1   | Importing `ate_env_rl` or `ate_env_rl.observability` registers nothing.                                                             |
-| AC-8.2   | The first metrics-enabled `Observer` or client timing registers each documented family once, with exactly its labels.               |
-| AC-8.3   | A second `Observer` or a module reload neither raises nor registers a family twice.                                                 |
-| AC-8.4   | `serve_metrics(port)` answers `/metrics`.                                                                                           |
-| AC-9.1   | At most `MAX_FAMILIES` (64) registered families and at most `MAX_FAMILIES + 2` distinct `family` values per process.                |
-| AC-9.2   | Repo families matching the reserved names (and their `_repo` forms) are escaped with `_repo`; bare reserved names never register.   |
-| AC-9.3   | `other` only when the registry is full and the family is new.                                                                       |
-| AC-9.4   | A registered family always gets the same label.                                                                                     |
-| AC-9.5   | No ids or image tags in label values; no label named `env_id`, `instance`, `image` or `run_id`.                                     |
-| AC-10.1  | With tracing off, the JSONL equals the golden file byte for byte.                                                                   |
-| AC-10.2  | The JSONL is the same with tracing on and off.                                                                                      |
-| AC-10.3  | One span per event, named `Event.Event`, from `ts - dur_ms` to `ts`, with the attribute and status rules in P-19.                   |
-| AC-11.1  | With a nil `TracerProvider`, no span and no exporter.                                                                               |
-| AC-11.2  | With a provider, one span per call named `<TraceServiceName>.<op>` with documented keys only.                                       |
-| AC-15.1  | The `ate_env_fleet_warm_replicas` gauge equals the driver's warm pool after every step of any interleaving.                         |
-| AC-15.2  | A recycle or `warm_pool` paused across teardown deletes its actor on resume; nothing from the run survives teardown.                |
-| AC-15.3  | Overlapping `warm_pool(template, replicas=R)` calls create at most `R` warm actors for one pool key.                                |
-| AC-15.4  | `unwarm_pool` and a shrinking `resize_pool` cancel the `warm_pool` calls in flight for that pool.                                   |
-| AC-15.5  | An actor whose delete fails after a teardown or a drain is deleted by the next `reap` of any run.                                   |
-| AC-15.6  | A direct `reap` leaves the gauge equal to the pool.                                                                                 |
-| AC-15.7  | A warm claim returns a live environment.                                                                                            |
-| AC-15.8  | A `warm_pool` cancelled during `create()` leaves no live actor untracked.                                                           |
-| AC-15.9  | A delete cancelled after a reap leaves the actor for any later reap; a release lost across a teardown deletes it in the background. |
-| AC-15.10 | An `acquire` that completes after its own run's reap leaves its environment for a later reap.                                       |
-| AC-16.1  | A test collects every span name and attribute key the client and driver operations emit.                                            |
-| AC-16.2  | The collected set equals the documented table; CI fails on a difference.                                                            |
-| AC-17.1  | Shared operations have the same span `<op>` in both clients.                                                                        |
-| AC-17.2  | Same inputs give the same `ate.*` and `ate_env.*` keys and values, except the Python-only keys.                                     |
-| AC-17.3  | Same `rpc.*` and `server.*` keys and values under each semconv value.                                                               |
-| AC-17.4  | `executable` and `executable_attr` agree on one shared table.                                                                       |
-| AC-18.1  | `ate_env.command.executable` never holds an argument or an assignment value.                                                        |
-| AC-18.2  | No attribute value holds file content, a token or an image tag.                                                                     |
-| AC-19.1  | The gauge is the sum of every `Observer`'s pool.                                                                                    |
-| AC-19.2  | `warm_reset` removes only that `Observer`'s share.                                                                                  |
+| ID       | Requirement                                                                                                                                                                              |
+| -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| AC-1.1   | The base install depends only on `grpcio` and `protobuf` and offers the extras `tracing` and `metrics`.                                                                                  |
+| AC-1.2   | Importing `ate_env_rl`, `ate_env_rl.observability` or `ate_env_rl.telemetry` in the base install loads neither extra.                                                                    |
+| AC-2.1   | With a layer enabled and its extra missing, the run completes and `fleet.report` exists.                                                                                                 |
+| AC-2.2   | Each enabled layer missing its extra logs exactly one `ERROR` or `WARNING` naming the extra.                                                                                             |
+| AC-2.3   | Telemetry code raises no exception.                                                                                                                                                      |
+| AC-3.1   | One `ate_env_fleet.run` span per run, sync and async.                                                                                                                                    |
+| AC-3.2   | Every `ate_env_fleet.*` and `ate_env_client.*` span of a run descends from its `ate_env_fleet.run` span, across threads and loops.                                                       |
+| AC-3.3   | Each task's exec and file spans are children of that task's `ate_env_fleet.process` span.                                                                                                |
+| AC-3.4   | The first exec started on an acquired sandbox, and only that one, carries `ate_env.first_command=true`.                                                                                  |
+| AC-3.5   | Only span names and attribute keys documented in [interfaces.md](./interfaces.md).                                                                                                       |
+| AC-4.1   | With tracing on, exactly one `traceparent` matching the current span on all four call kinds.                                                                                             |
+| AC-4.2   | Caller metadata passes through unchanged and in order; a key the caller set is not added again (case-insensitive).                                                                       |
+| AC-4.3   | No `baggage` header the caller did not send.                                                                                                                                             |
+| AC-4.4   | With tracing off, the caller's metadata is sent unchanged.                                                                                                                               |
+| AC-5.1   | `ate-env-api` with `-enable-tracing` records its span under the client's trace.                                                                                                          |
+| AC-5.2   | `ate-env-api` exports to the configured OTLP endpoint.                                                                                                                                   |
+| AC-6.1   | `ate-env-api` serves exactly the documented `ate_env_api_*` families and labels.                                                                                                         |
+| AC-6.2   | Calls move `ate_env_api_requests_total` and `ate_env_api_create_to_ready_seconds`.                                                                                                       |
+| AC-7.1   | `to_dict()` keys and `phases` entry keys are exactly the documented ones.                                                                                                                |
+| AC-7.2   | `add_phase(name, d)` adds 1 to `count`, `max(d, 0)` to `total_s`, and raises `max_s` to at least `max(d, 0)`.                                                                            |
+| AC-7.3   | Every phase keeps `0 <= max_s <= total_s <= count * max_s`, including after negative durations.                                                                                          |
+| AC-7.4   | `add_task("ok")` counts `tasks_ok`; any other status counts `tasks_err`.                                                                                                                 |
+| AC-7.5   | `summary()` rows follow `ORDER`, then other phases first-seen, then `TOTAL`; `to_dict()` survives a JSON round trip.                                                                     |
+| AC-7.6   | A mock run records the documented phase set.                                                                                                                                             |
+| AC-7.7   | `add_release_error()` adds 1 to `release_errors`; `summary()` prints `release_errors=N` while it is nonzero.                                                                             |
+| AC-8.1   | Importing `ate_env_rl` or `ate_env_rl.observability` registers nothing.                                                                                                                  |
+| AC-8.2   | The first metrics-enabled `Observer` or client timing registers each documented family once, with exactly its labels.                                                                    |
+| AC-8.3   | A second `Observer` or a module reload neither raises nor registers a family twice.                                                                                                      |
+| AC-8.4   | `serve_metrics(port)` answers `/metrics`.                                                                                                                                                |
+| AC-9.1   | At most `MAX_FAMILIES` (64) registered families and at most `MAX_FAMILIES + 2` distinct `family` values per process.                                                                     |
+| AC-9.2   | Repo families matching the reserved names (and their `_repo` forms) are escaped with `_repo`; bare reserved names never register.                                                        |
+| AC-9.3   | `other` only when the registry is full and the family is new.                                                                                                                            |
+| AC-9.4   | A registered family always gets the same label.                                                                                                                                          |
+| AC-9.5   | No ids or image tags in label values; no label named `env_id`, `instance`, `image` or `run_id`.                                                                                          |
+| AC-10.1  | With tracing off, the JSONL equals the golden file byte for byte.                                                                                                                        |
+| AC-10.2  | The JSONL is the same with tracing on and off.                                                                                                                                           |
+| AC-10.3  | One span per event, named `Event.Event`, from `ts - dur_ms` to `ts`, with the attribute and status rules in P-19.                                                                        |
+| AC-11.1  | With a nil `TracerProvider`, no span and no exporter.                                                                                                                                    |
+| AC-11.2  | With a provider, one span per call named `<TraceServiceName>.<op>` with documented keys only.                                                                                            |
+| AC-15.1  | The `ate_env_fleet_warm_replicas` gauge equals the driver's warm pool after every step of any interleaving.                                                                              |
+| AC-15.2  | A recycle or `warm_pool` paused across teardown deletes its actor on resume; nothing from the run survives teardown.                                                                     |
+| AC-15.3  | Overlapping `warm_pool(template, replicas=R)` calls create at most `R` warm actors for one pool key.                                                                                     |
+| AC-15.4  | `unwarm_pool` and a shrinking `resize_pool` cancel the `warm_pool` calls in flight for that pool.                                                                                        |
+| AC-15.5  | An actor whose delete fails after a teardown or a drain is deleted by the next `reap` of any run.                                                                                        |
+| AC-15.6  | A direct `reap` leaves the gauge equal to the pool.                                                                                                                                      |
+| AC-15.7  | A warm claim returns a live environment.                                                                                                                                                 |
+| AC-15.8  | A `warm_pool` cancelled during `create()` leaves no live actor untracked.                                                                                                                |
+| AC-15.9  | A delete cancelled after a reap leaves the actor for any later reap; a release lost across a teardown deletes it in the background.                                                      |
+| AC-15.10 | An `acquire` that completes after its own run's reap leaves its environment for a later reap.                                                                                            |
+| AC-16.1  | A test collects every span name and attribute key the client and driver operations emit.                                                                                                 |
+| AC-16.2  | The collected set equals the documented table; CI fails on a difference.                                                                                                                 |
+| AC-17.1  | Shared operations have the same span `<op>` in both clients.                                                                                                                             |
+| AC-17.2  | Same inputs give the same `ate.*` and `ate_env.*` keys and values, except the Python-only keys.                                                                                          |
+| AC-17.3  | Same `rpc.*` and `server.*` keys and values under each semconv value.                                                                                                                    |
+| AC-17.4  | `executable` and `executable_attr` agree on one shared table.                                                                                                                            |
+| AC-18.1  | `ate_env.command.executable` never holds an argument or an assignment value.                                                                                                             |
+| AC-18.2  | No attribute value holds file content, a token or an image tag.                                                                                                                          |
+| AC-19.1  | The gauge is the sum of every `Observer`'s pool.                                                                                                                                         |
+| AC-19.2  | `warm_reset` removes only that `Observer`'s share.                                                                                                                                       |
+| AC-23.1  | `RunReport.to_dict()` preserves all `AC-7` keys and adds `fault_classification` as a subset of Go's schema.                                                                              |
+| AC-23.2  | `fault_classification` emits only the thirteen Go `(tier, category)` pairs, with structured-only `example_err` for tier 1/3 and none for tier 2.                                         |
+| AC-23.3  | Fleet runs and direct callers passing `exc` with a valid `phase` match. Missing `phase` with `exc` raises `ValueError`, and legacy `exc=None` failures stay unclassified.                |
+| AC-23.4  | `release(handle)` runs outside task-status error handling, so `release`-only failures count in `tasks_ok` and `release_errors` only.                                                     |
+| AC-23.5  | `RunReport.summary()` includes a fault-tier line alongside phase and `release_errors` lines.                                                                                             |
+| AC-23.6  | `docs/glossary.md` updates **Trellis** to name both `report.json` and `RunReport`, including the empty-run `null` difference.                                                            |
+| AC-24.1  | Non-empty runs compute `infra_fault_rate` as `infra_dropped / all_rollouts` rounded to 6 decimal places, excluding `tier2_policy`.                                                       |
+| AC-24.2  | `target_rate` defaults to `0.02`, validates finite `(0.0, 1.0]`, and `meets_target` holds iff unrounded `infra_dropped / all_rollouts < target_rate`.                                    |
+| AC-24.3  | Empty runs (`all_rollouts == 0`) set `infra_fault_rate` and `meets_target` to `None` (`null` in JSON) and print `n/a` in `summary()`.                                                    |
+| AC-25.1  | Lazy `Observer` metrics add `ate_env_fleet_faults_total` matching error plus cancelled task totals when `exc` is passed.                                                                 |
+| AC-25.2  | Lazy client metrics add `ate_env_client_faults_total` over the closed `operation` set mapping every fleet, handle, `Client`, and `Env` method. Non-strict `ExecResult` records no fault. |
+| AC-25.3  | Fault metric `(tier, category)` pairs stay inside the thirteen Go pairs. Base installs without extras stay a logged no-op.                                                               |
+| AC-25.4  | Failing spans carry `ate_env.fault.tier` and `ate_env.fault.category`, plus structured-only `ate_env.fault.detail` on tier 1 and tier 3.                                                 |
+| AC-26.1  | Classifier accepts `(exc, phase)` only, requires `phase` in `{"before_episode", "during_episode"}`, and excludes teardown.                                                               |
+| AC-26.2  | A single 16-row ordered `isinstance` table assigns one `(tier, category)` by phase, error type, and structured field or `__cause__` (including handle-wrapped policy `__cause__`).       |
+| AC-26.3  | Mutating `str(exc)` leaves `(tier, category)` and detail unchanged. `SandboxStartError.__cause__` checks `TimeoutError`, `asyncio.TimeoutError`, and `RpcError.code`.                    |
+| AC-26.4  | Three Go categories stay unemitted today. Mid-episode `sandbox_crash` relies on `#138` and `#149`, and `NotFoundError` missing-environment limits wait on `#140`.                        |
+| AC-27.1  | Hypothesis generates mixed `0..N` task-outcome sequences across all tiers, legacy `exc=None` calls, and misleading error strings.                                                        |
+| AC-27.2  | Every generated sequence preserves fault-tier bounds, empty-run `null` rate, tier 2 invariance, text invariance, closed pairs, and tier 2 detail omission.                               |
 
 ## Requirements without a property
 
 These are checked by examples or on the cluster (see each criterion), because they describe one
 artifact or environment rather than a range of inputs:
 
-| Requirement         | Why not a property                                                   |
-| ------------------- | -------------------------------------------------------------------- |
-| AC-1.1, AC-1.2      | One dependency list and one import; a static lint covers regressions |
-| AC-5.1, AC-5.2      | Needs the cluster and a collector                                    |
-| AC-6.1, AC-6.2      | Needs the cluster; Go unit tests check the family and label sets     |
-| AC-7.6              | One mock run's phase set                                             |
-| AC-8.4              | One HTTP endpoint                                                    |
-| AC-10.1             | Byte-for-byte compatibility with a fixed output (golden file)        |
-| AC-12, AC-13, AC-14 | Docs, the CI configuration and timings                               |
-| AC-20               | A CI step                                                            |
+| Requirement               | Why not a property                                                                  |
+| ------------------------- | ----------------------------------------------------------------------------------- |
+| AC-1.1, AC-1.2            | One dependency list and one import; a static lint covers regressions                |
+| AC-5.1, AC-5.2            | Needs the cluster and a collector                                                   |
+| AC-6.1, AC-6.2            | Needs the cluster; Go unit tests check the family and label sets                    |
+| AC-7.6                    | One mock run's phase set                                                            |
+| AC-8.4                    | One HTTP endpoint                                                                   |
+| AC-10.1                   | Byte-for-byte compatibility with a fixed output (golden file)                       |
+| AC-12, AC-13, AC-14       | Docs, the CI configuration and timings                                              |
+| AC-20                     | A CI step                                                                           |
+| AC-23.4, AC-23.5, AC-23.6 | Release isolation, `RunReport.summary()` formatting, and `docs/glossary.md` wording |
+| AC-25.1, AC-25.2, AC-25.4 | Metric collector schemas, span attributes, and call-site wiring                     |
+| AC-26.1, AC-26.4          | Phase scoping, teardown exclusion, and unemitted Go category dependencies           |
+| AC-27.1, AC-27.2          | Defines the Hypothesis test for P-25 rather than a separate invariant               |
 
 ## Findings that changed the spec
 
