@@ -58,8 +58,9 @@ const trainerID = "spiffe://cluster.local/ns/rl/sa/trainer"
 // staticToken is the -auth-token-file token of the tests.
 const staticToken = "s3cret"
 
-// mtlsMain is main with -tls-client-ca-file in a child process, in front of
-// a daemon on port 8000 of env1 that records the Authorization it gets.
+// mtlsMain is main with TLS and an authenticator, such as
+// -tls-client-ca-file, in a child process, in front of a daemon on port 8000
+// of env1 that records the Authorization it gets.
 type mtlsMain struct {
 	addr     string
 	serverCA *testcerts.Authority
@@ -84,10 +85,33 @@ func startMTLSMain(t *testing.T, withToken bool) *mtlsMain {
 // policy, and with the start check of CA-32, when policy is set.
 func startMTLSMainWithPolicy(t *testing.T, withToken bool, policy string) *mtlsMain {
 	t.Helper()
-	m := &mtlsMain{serverCA: testcerts.NewAuthority(t, "server CA"), clientCA: testcerts.NewAuthority(t, "client CA")}
+	clientCA := testcerts.NewAuthority(t, "client CA")
+	dir := t.TempDir()
+	caFile := testcerts.WriteFile(t, dir, "client-ca.pem", clientCA.PEM)
+	args := []string{"-tls-client-ca-file=" + caFile}
+	if withToken {
+		args = append(args, "-auth-token-file="+testcerts.WriteFile(t, dir, "token", []byte(staticToken+"\n")))
+	}
+	m := startAuthMainWithPolicy(t, policy, args...)
+	m.clientCA, m.caFile = clientCA, caFile
+	return m
+}
+
+// startAuthMain starts main with TLS, the port proxy and its hostname form,
+// and args, in front of the daemon of mtlsMain. It skips the start checks
+// of CA-32 and CA-33.
+func startAuthMain(t *testing.T, args ...string) *mtlsMain {
+	t.Helper()
+	return startAuthMainWithPolicy(t, "", args...)
+}
+
+// startAuthMainWithPolicy is startAuthMain with -authz-policy-file holding
+// policy, and with the start checks of CA-32 and CA-33, when policy is set.
+func startAuthMainWithPolicy(t *testing.T, policy string, args ...string) *mtlsMain {
+	t.Helper()
+	m := &mtlsMain{serverCA: testcerts.NewAuthority(t, "server CA")}
 	dir := t.TempDir()
 	certFile, keyFile := writePair(t, dir, "serving", m.serverCA.Server(t, apiServerName))
-	m.caFile = testcerts.WriteFile(t, dir, "client-ca.pem", m.clientCA.PEM)
 	router := fakerouter.New()
 	m.router = router
 	router.RegisterPort("env1", 8000, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -98,7 +122,7 @@ func startMTLSMainWithPolicy(t *testing.T, withToken bool, policy string) *mtlsM
 	}))
 	routerAddr, stopRouter := router.Serve()
 	t.Cleanup(stopRouter)
-	args := []string{
+	full := append([]string{
 		"-listen=127.0.0.1:0",
 		"-ateapi=" + startControl(t),
 		"-atenet=" + routerAddr,
@@ -106,17 +130,13 @@ func startMTLSMainWithPolicy(t *testing.T, withToken bool, policy string) *mtlsM
 		"-port-proxy-host-suffix=ports.test",
 		"-tls-cert-file=" + certFile,
 		"-tls-key-file=" + keyFile,
-		"-tls-client-ca-file=" + m.caFile,
-	}
-	if withToken {
-		args = append(args, "-auth-token-file="+testcerts.WriteFile(t, dir, "token", []byte(staticToken+"\n")))
-	}
+	}, args...)
 	if policy == "" {
-		m.addr = startMainWithoutAuthzPolicyCheck(t, args...).addr
+		m.addr = startMainWithoutAuthzPolicyCheck(t, full...).addr
 		return m
 	}
-	args = append(args, "-authz-policy-file="+testcerts.WriteFile(t, dir, "policy.yaml", []byte(policy)))
-	m.addr = startMain(t, args...).addr
+	full = append(full, "-authz-policy-file="+testcerts.WriteFile(t, dir, "policy.yaml", []byte(policy)))
+	m.addr = startMain(t, full...).addr
 	return m
 }
 
@@ -347,7 +367,7 @@ func TestCA5MTLSPrincipal(t *testing.T) {
 	checkRoutes(t, "no certificate", callAuth(t, m.addr, m.tlsWith(t), nil), wantAll(codes.Unauthenticated, http.StatusUnauthorized))
 
 	ca := testcerts.NewAuthority(t, "client CA")
-	call, serverCA := principalServer(t, apiservice.NewAuthenticator(nil, true), testcerts.WriteFile(t, t.TempDir(), "ca.pem", ca.PEM))
+	call, serverCA := principalServer(t, apiservice.NewAuthenticator(nil, true, nil), testcerts.WriteFile(t, t.TempDir(), "ca.pem", ca.PEM))
 	cfg := clientTLS(serverCA)
 	cfg.Certificates = []tls.Certificate{clientCert(t, ca.ClientBundle(t, trainerID))}
 	want := "mtls:" + trainerID
@@ -647,7 +667,7 @@ func TestCA5MTLSAnyBundleCASignsAnyID(t *testing.T) {
 	}
 	a, b := testcerts.NewAuthority(t, "cluster a"), testcerts.NewAuthority(t, "cluster b")
 	bundle := testcerts.WriteFile(t, t.TempDir(), "ca.pem", append(append([]byte(nil), a.PEM...), b.PEM...))
-	call, serverCA := principalServer(t, apiservice.NewAuthenticator(nil, true), bundle)
+	call, serverCA := principalServer(t, apiservice.NewAuthenticator(nil, true, nil), bundle)
 	want := "mtls:" + trainerID
 	for name, ca := range map[string]*testcerts.Authority{"CA a": a, "CA b": b} {
 		cfg := clientTLS(serverCA)
@@ -674,7 +694,7 @@ func TestCA13StaticTokenPrincipal(t *testing.T) {
 	}
 	ca := testcerts.WriteFile(t, t.TempDir(), "ca.pem", testcerts.NewAuthority(t, "client CA").PEM)
 	for name, clientCerts := range map[string]bool{"token only": false, "token and client CAs": true} {
-		auth := apiservice.NewAuthenticator(token, clientCerts)
+		auth := apiservice.NewAuthenticator(token, clientCerts, nil)
 		caFile := ""
 		if clientCerts {
 			caFile = ca
@@ -901,9 +921,9 @@ func TestCA37SpanEnduserID(t *testing.T) {
 		authorization string
 		want          string
 	}{
-		"static token": {apiservice.NewAuthenticator(token, false), "Bearer " + staticToken, apiservice.PrincipalStaticToken},
-		"anonymous":    {apiservice.NewAuthenticator(nil, false), "", apiservice.PrincipalAnonymous},
-		"refused":      {apiservice.NewAuthenticator(token, false), "Bearer wrong", ""},
+		"static token": {apiservice.NewAuthenticator(token, false, nil), "Bearer " + staticToken, apiservice.PrincipalStaticToken},
+		"anonymous":    {apiservice.NewAuthenticator(nil, false, nil), "", apiservice.PrincipalAnonymous},
+		"refused":      {apiservice.NewAuthenticator(token, false, nil), "Bearer wrong", ""},
 	} {
 		srv := grpc.NewServer(grpcServerOptions(tc.auth, nil, nil, true)...)
 		ateenvv1alpha.RegisterEnvironmentServiceServer(srv, stubEnvironments{})
@@ -947,7 +967,7 @@ func TestCA37SpanEnduserID(t *testing.T) {
 		"client certificate":         {clientCA.ClientBundle(t, trainerID), "mtls:" + trainerID},
 		"client certificate refused": {clientCA.ClientBundleURIs(t), ""},
 	} {
-		srv := grpc.NewServer(append(grpcServerOptions(apiservice.NewAuthenticator(nil, true), nil, nil, true), grpc.Creds(credentials.NewTLS(tlsCfg)))...)
+		srv := grpc.NewServer(append(grpcServerOptions(apiservice.NewAuthenticator(nil, true, nil), nil, nil, true), grpc.Creds(credentials.NewTLS(tlsCfg)))...)
 		ateenvv1alpha.RegisterEnvironmentServiceServer(srv, stubEnvironments{})
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {

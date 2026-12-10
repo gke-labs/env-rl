@@ -157,6 +157,12 @@ func startMainEnv(t *testing.T, env []string, args ...string) *mainProcess {
 // plane first.
 func exitMain(t *testing.T, args ...string) string {
 	t.Helper()
+	return exitMainEnv(t, nil, args...)
+}
+
+// exitMainEnv is exitMain with env added to the child's environment.
+func exitMainEnv(t *testing.T, env []string, args ...string) string {
+	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -175,7 +181,7 @@ func exitMain(t *testing.T, args ...string) string {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := mainCommand(ctx, t, append([]string{"-ateapi=" + lis.Addr().String()}, args...))
+	cmd := mainCommand(ctx, t, append([]string{"-ateapi=" + lis.Addr().String()}, args...), env...)
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
 		t.Fatalf("main kept running with %q; output:\n%s", args, out)
@@ -720,8 +726,8 @@ func TestCA3PlaintextAndTLSConflict(t *testing.T) {
 }
 
 // TestCA4NoAuthAndAuthenticatorConflict checks the flag conflict of CA-4:
-// -insecure-no-auth with -auth-token-file or -tls-client-ca-file ends main
-// before it listens.
+// -insecure-no-auth with -auth-token-file, -tls-client-ca-file or
+// -oidc-config-file ends main before it listens.
 func TestCA4NoAuthAndAuthenticatorConflict(t *testing.T) {
 	if runAsMain() {
 		return
@@ -738,6 +744,10 @@ func TestCA4NoAuthAndAuthenticatorConflict(t *testing.T) {
 	const wantCA = "-insecure-no-auth cannot be set with -tls-client-ca-file"
 	if out := exitMain(t, "-listen=0.0.0.0:0", "-insecure-no-auth", "-tls-cert-file="+certFile, "-tls-key-file="+keyFile, "-tls-client-ca-file="+caFile); !strings.Contains(out, wantCA) {
 		t.Errorf("output lacks %q:\n%s", wantCA, out)
+	}
+	const wantOIDC = "-insecure-no-auth cannot be set with -oidc-config-file"
+	if out := exitMain(t, "-listen=0.0.0.0:0", "-insecure-no-auth", "-oidc-config-file="+testcerts.WriteFile(t, dir, "oidc.yaml", nil)); !strings.Contains(out, wantOIDC) {
+		t.Errorf("output lacks %q:\n%s", wantOIDC, out)
 	}
 }
 
@@ -784,10 +794,10 @@ func TestMainListenerWarnings(t *testing.T) {
 // the warnings of plan PR A1 without a process.
 func TestCheckListenerFlags(t *testing.T) {
 	for name, tc := range map[string]struct {
-		listen, cert, key, clientCA, token string
-		plaintext, noAuth                  bool
-		wantErr                            string
-		wantWarnings                       int
+		listen, cert, key, clientCA, token, oidc string
+		plaintext, noAuth                        bool
+		wantErr                                  string
+		wantWarnings                             int
 	}{
 		"defaults":           {listen: "0.0.0.0:7777", wantWarnings: 2},
 		"loopback":           {listen: "127.0.0.1:7777"},
@@ -806,8 +816,10 @@ func TestCheckListenerFlags(t *testing.T) {
 		"client CA":          {listen: ":7777", cert: "c", key: "k", clientCA: "ca"},
 		"client CA, no TLS":  {listen: "127.0.0.1:7777", clientCA: "ca", wantErr: "-tls-client-ca-file needs -tls-cert-file"},
 		"no-auth, client CA": {listen: "127.0.0.1:7777", cert: "c", key: "k", clientCA: "ca", noAuth: true, wantErr: "-insecure-no-auth cannot be set with -tls-client-ca-file"},
+		"OIDC":               {listen: ":7777", cert: "c", key: "k", oidc: "o"},
+		"no-auth, OIDC":      {listen: "127.0.0.1:7777", oidc: "o", noAuth: true, wantErr: "-insecure-no-auth cannot be set with -oidc-config-file"},
 	} {
-		warnings, err := checkListenerFlags(tc.listen, tc.cert, tc.key, tc.clientCA, tc.token, tc.plaintext, tc.noAuth)
+		warnings, err := checkListenerFlags(tc.listen, tc.cert, tc.key, tc.clientCA, tc.token, tc.oidc, tc.plaintext, tc.noAuth)
 		switch {
 		case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
 			t.Errorf("%s: err = %v, want %q", name, err, tc.wantErr)

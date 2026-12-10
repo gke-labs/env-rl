@@ -161,9 +161,10 @@ func (a *BearerAuth) CheckCapability(capability, atespace, id string, port int) 
 }
 
 // The principals of the callers that the static token or no authenticator
-// let in. A client certificate gives "mtls:" and its SPIFFE ID.
-// PrincipalAnonymous is used on gRPC and MCP; the port proxy leaves
-// Options.Authenticate unset when no authenticator is enabled.
+// let in. A client certificate gives "mtls:" and its SPIFFE ID, and an OIDC
+// ID token "oidc:<provider>:<sub>". PrincipalAnonymous is used on gRPC and
+// MCP; the port proxy leaves Options.Authenticate unset when no
+// authenticator is enabled.
 const (
 	PrincipalStaticToken = "token:static"
 	PrincipalAnonymous   = "anonymous"
@@ -194,37 +195,40 @@ func PrincipalFromContext(ctx context.Context) (string, bool) {
 
 // Authenticator is the authenticator chain of gRPC, MCP and the port proxy.
 // It returns the principal of a request: "mtls:<SPIFFE ID>" for a verified
-// client certificate, "token:static" for the static token, and "anonymous"
-// on gRPC and MCP without an authenticator.
+// client certificate, "token:static" for the static token,
+// "oidc:<provider>:<sub>" for an OIDC ID token, and "anonymous" on gRPC and
+// MCP without an authenticator.
 type Authenticator struct {
 	token       *BearerAuth // nil without -auth-token-file
 	clientCerts bool        // -tls-client-ca-file: the listener verifies client certificates
+	oidc        *OIDCAuth   // nil without -oidc-config-file
 	refusals    refusalLog
 }
 
 // NewAuthenticator returns the chain of token, nil without a static token,
-// and of the client certificates that the listener verifies when
-// clientCerts is set.
-func NewAuthenticator(token *BearerAuth, clientCerts bool) *Authenticator {
-	return &Authenticator{token: token, clientCerts: clientCerts}
+// of the client certificates that the listener verifies when clientCerts is
+// set, and of oidc, nil without OIDC providers.
+func NewAuthenticator(token *BearerAuth, clientCerts bool, oidc *OIDCAuth) *Authenticator {
+	return &Authenticator{token: token, clientCerts: clientCerts, oidc: oidc}
 }
 
 // Enabled reports whether a has an authenticator. Without one, each request
 // is "anonymous".
 func (a *Authenticator) Enabled() bool {
-	return a.token != nil || a.clientCerts
+	return a.token != nil || a.clientCerts || a.oidc != nil
 }
 
 // Authenticate returns the principal of a request. state is the TLS state of
 // its connection, nil in plaintext, and authorization holds the values of
 // its API credential (Authorization on gRPC and MCP). A client certificate
 // next to an API credential is refused (CA-14). Without a certificate the
-// first credential value goes to the static token.
-func (a *Authenticator) Authenticate(state *tls.ConnectionState, authorization []string) (string, error) {
-	return a.authenticate(state, authorization, "")
+// first credential value goes to the static token, then to the OIDC
+// providers (CA-13). ctx bounds the wait for an OIDC key refresh.
+func (a *Authenticator) Authenticate(ctx context.Context, state *tls.ConnectionState, authorization []string) (string, error) {
+	return a.authenticate(ctx, state, authorization, "")
 }
 
-func (a *Authenticator) authenticate(state *tls.ConnectionState, authorization []string, remoteAddr string) (string, error) {
+func (a *Authenticator) authenticate(ctx context.Context, state *tls.ConnectionState, authorization []string, remoteAddr string) (string, error) {
 	if a.clientCerts && state != nil && len(state.PeerCertificates) > 0 {
 		if len(authorization) > 0 {
 			a.refusals.log("a client certificate next to an API credential", remoteAddr)
@@ -240,17 +244,33 @@ func (a *Authenticator) authenticate(state *tls.ConnectionState, authorization [
 	if !a.Enabled() {
 		return PrincipalAnonymous, nil
 	}
-	if a.token == nil {
-		return "", errUnauthenticated
-	}
 	var value string
 	if len(authorization) > 0 {
 		value = authorization[0]
 	}
-	if err := a.token.checkHeader(value); err != nil {
-		return "", err
+	if a.token != nil {
+		// The static token comes first: it is never verified as a JWT.
+		err := a.token.checkHeader(value)
+		if err == nil {
+			return PrincipalStaticToken, nil
+		}
+		if a.oidc == nil || status.Code(err) == codes.Internal {
+			return "", err
+		}
 	}
-	return PrincipalStaticToken, nil
+	if a.oidc == nil {
+		return "", errUnauthenticated
+	}
+	bearer, ok := bearerToken(value)
+	if !ok {
+		return "", errUnauthenticated
+	}
+	principal, reason := a.oidc.verify(ctx, bearer)
+	if reason != "" {
+		a.refusals.log(reason, remoteAddr)
+		return "", errUnauthenticated
+	}
+	return principal, nil
 }
 
 // mtlsPrincipal returns "mtls:" and the SPIFFE ID of the verified leaf
@@ -350,7 +370,7 @@ func (a *Authenticator) AuthenticatePortProxy(r *http.Request, credential string
 	if credential != "" {
 		authorization = []string{credential}
 	}
-	return a.authenticate(r.TLS, authorization, r.RemoteAddr)
+	return a.authenticate(r.Context(), r.TLS, authorization, r.RemoteAddr)
 }
 
 // CheckCapability is portproxy.Options.AuthenticateCapability. A port
@@ -370,8 +390,12 @@ func (a *Authenticator) CheckCapability(capability, atespace, id string, port in
 // It refuses value, an Authorization credential the port proxy would forward
 // to a daemon, when it is the static token, as "Bearer <token>" or bare, so
 // that the token never reaches code in an environment (CA-13). The
-// comparisons run in constant time.
+// comparisons run in constant time. It also refuses a JWT whose iss and aud
+// match an OIDC provider, read without a signature check (CA-35).
 func (a *Authenticator) CheckForwardedAuthorization(value string) error {
+	if a.oidc != nil && a.oidc.isProviderToken(value) {
+		return errUnauthenticated
+	}
 	if a.token == nil {
 		return nil
 	}
@@ -412,7 +436,7 @@ func peerTLSAndAddr(ctx context.Context) (*tls.ConnectionState, string) {
 func (a *Authenticator) authenticateContext(ctx context.Context) (context.Context, error) {
 	md, _ := metadata.FromIncomingContext(ctx)
 	tlsState, remoteAddr := peerTLSAndAddr(ctx)
-	principal, err := a.authenticate(tlsState, md.Get("authorization"), remoteAddr)
+	principal, err := a.authenticate(ctx, tlsState, md.Get("authorization"), remoteAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -457,7 +481,7 @@ func (s *principalStream) Context() context.Context { return s.ctx }
 // context. A refused request gets 401.
 func (a *Authenticator) WrapHTTP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		principal, err := a.authenticate(r.TLS, r.Header.Values("Authorization"), r.RemoteAddr)
+		principal, err := a.authenticate(r.Context(), r.TLS, r.Header.Values("Authorization"), r.RemoteAddr)
 		if err != nil {
 			if status.Code(err) == codes.Internal {
 				http.Error(w, "internal error", http.StatusInternalServerError)

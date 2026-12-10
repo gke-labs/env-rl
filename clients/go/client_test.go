@@ -940,11 +940,11 @@ func TestClientAuthToken(t *testing.T) {
 		grpc.ChainUnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 			record(ctx, info.FullMethod)
 			return handler(ctx, req)
-		}, apiservice.NewAuthenticator(auth, false).UnaryInterceptor(), unknownfields.UnaryServerInterceptor()),
+		}, apiservice.NewAuthenticator(auth, false, nil).UnaryInterceptor(), unknownfields.UnaryServerInterceptor()),
 		grpc.ChainStreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 			record(ss.Context(), info.FullMethod)
 			return handler(srv, ss)
-		}, apiservice.NewAuthenticator(auth, false).StreamInterceptor(), unknownfields.StreamServerInterceptor()),
+		}, apiservice.NewAuthenticator(auth, false, nil).StreamInterceptor(), unknownfields.StreamServerInterceptor()),
 	)
 	ateenvv1alpha.RegisterEnvironmentServiceServer(grpcServer, service)
 	ateenvv1alpha.RegisterProcessServiceServer(grpcServer, service)

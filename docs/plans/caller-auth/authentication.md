@@ -159,12 +159,12 @@ A request that presents a client certificate and also an API credential gets `Un
   the static token in constant time, with or without a client certificate. A match gets `401`, so
   the static token never reaches a daemon (`CA-13`). This also covers a request that authenticates
   with `X-Env-Authorization` and carries the token in `Authorization` too.
-- With `-oidc-config-file`, the port proxy reads the `iss` and `aud` claims of each Bearer
-  `Authorization` value it would forward, without a signature check. It answers `401` when `iss`
-  equals a provider's issuer and `aud` holds one of that provider's audiences (`CA-35`). Thus code
-  in an environment never receives an `ate-env-api` ID token to replay. A daemon's own token, with
-  another issuer or audience, reaches the daemon unchanged. The check only refuses to forward, so it
-  needs no signature.
+- With `-oidc-config-file`, the port proxy reads the `iss` and `aud` claims of each `Authorization`
+  value it would forward, Bearer or bare as in `CA-13`, without a signature check. It answers `401`
+  when `iss` equals a provider's issuer and `aud` holds one of that provider's audiences (`CA-35`).
+  Thus code in an environment never receives an `ate-env-api` ID token to replay. A daemon's own
+  token, with another issuer or audience, reaches the daemon unchanged. The check only refuses to
+  forward, so it needs no signature.
 
 A silent choice would hide a misconfigured client, and on the port proxy it would decide whether a
 header reaches a daemon. Thus the server refuses. Today the port proxy treats `Authorization` as the
@@ -281,8 +281,8 @@ Threat-model rows this part changes, in the pull request that changes the behavi
 - New risks:
   - An OIDC provider with a broad audience lets in every workload that can mint such a token. The
     docs say to use an audience only `ate-env-api` accepts.
-  - The OIDC verifier is new attack surface: a JWT parser and an HTTPS client to the issuer. A6 adds
-    one dependency (open question 4).
+  - The OIDC verifier is new attack surface: a JWT parser and an HTTPS client to the issuer. A6
+    verifies with `github.com/go-jose/go-jose/v4`, already in the module graph (open question 4).
   - A7's discovery binding lets `ate-env-api` read the cluster's OIDC discovery document and keys.
     Both are public keys. A7 renders it only for a provider that names the discovery token path.
   - The port proxy forwards an `Authorization` that is not the API's credential to the daemon. It
@@ -372,7 +372,9 @@ One change per pull request, in this order:
 3. mTLS and OIDC callers cannot compute a port capability. Add a server RPC that mints one for the
    caller's principal, keyed with a server secret, in a follow-up plan?
 4. OIDC library: `github.com/coreos/go-oidc/v3` (well known, one new module), or a small verifier on
-   `github.com/go-jose/go-jose/v4`, which is already in `go.sum` as an indirect dependency?
+   `github.com/go-jose/go-jose/v4`, which is already in `go.sum` as an indirect dependency? A6 took
+   go-jose v4: no new module, and go-oidc's key cache has neither the hourly refresh nor the 24-hour
+   limit of `CA-25` and `CA-26`.
 5. Python's `ssl_channel_credentials` reads the client certificate once. A long-lived Python client
    with a podcert certificate fails after rotation. Document "recreate the client", or reload in the
    client?

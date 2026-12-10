@@ -21,6 +21,17 @@ user needs to know across them.
   endpoint. With `SUBSTRATE_ENV_TLS_SERVER_NAME`, the context sends and verifies
   that name on each connection, so httpx, websockets and aiohttp need only the
   context (docs/plans/caller-auth, CA-42).
+- `ate-env-api -oidc-config-file` turns on the OIDC authenticator, with
+  providers in Substrate's `jwtProviders` format read once at start. A bearer
+  token that is not the static token is verified as an RS256 or ES256 JWT of a
+  provider (issuer, audience, `exp`, `nbf` and `iat` with 60 s of skew, non-empty
+  `sub`) against the keys of the issuer's discovery `jwks_uri`, and
+  authenticates gRPC, MCP and the port proxy as `oidc:<provider>:<sub>`. Keys
+  refresh hourly and on an unknown `kid` at most once per minute, and the last
+  keys serve for 24 hours while refreshes fail. The port proxy answers 401 when
+  an `Authorization` it would forward is a JWT whose `iss` and `aud` match a
+  provider. The server does not start with the flag without `-authz-policy-file`
+  (docs/plans/caller-auth, CA-6, CA-13, CA-23 to CA-27, CA-33, CA-35).
 - `ate-env-api -tls-client-ca-file` turns on the mTLS authenticator: the TLS
   listener requests a client certificate, a client may send none, and one that
   does not chain to the bundle fails the handshake. A certificate with exactly

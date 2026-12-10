@@ -152,11 +152,12 @@ func checkPortProxyHostSuffix(suffix, atenetConnect string, serviceHosts, allowe
 // before the server starts and returns the start warnings to log. The TLS
 // files come as a pair (CA-1), -tls-client-ca-file needs them (CA-5),
 // -insecure-plaintext excludes -tls-cert-file (CA-3) and -insecure-no-auth
-// excludes -auth-token-file and -tls-client-ca-file (CA-4). A loopback
+// excludes -auth-token-file, -tls-client-ca-file and -oidc-config-file
+// (CA-4). A loopback
 // address gets no warning: nothing off the host reaches it. Elsewhere,
 // plaintext and no authentication each get a warning unless the matching
 // -insecure-* flag asks for them by name.
-func checkListenerFlags(listen, certFile, keyFile, clientCAFile, authTokenFile string, insecurePlaintext, insecureNoAuth bool) ([]string, error) {
+func checkListenerFlags(listen, certFile, keyFile, clientCAFile, authTokenFile, oidcConfigFile string, insecurePlaintext, insecureNoAuth bool) ([]string, error) {
 	switch {
 	case (certFile == "") != (keyFile == ""):
 		return nil, errors.New("-tls-cert-file and -tls-key-file must be set together")
@@ -168,6 +169,8 @@ func checkListenerFlags(listen, certFile, keyFile, clientCAFile, authTokenFile s
 		return nil, errors.New("-insecure-no-auth cannot be set with -auth-token-file")
 	case insecureNoAuth && clientCAFile != "":
 		return nil, errors.New("-insecure-no-auth cannot be set with -tls-client-ca-file")
+	case insecureNoAuth && oidcConfigFile != "":
+		return nil, errors.New("-insecure-no-auth cannot be set with -oidc-config-file")
 	}
 	if isLoopbackAddr(listen) {
 		return nil, nil
@@ -176,17 +179,21 @@ func checkListenerFlags(listen, certFile, keyFile, clientCAFile, authTokenFile s
 	if certFile == "" && !insecurePlaintext {
 		warnings = append(warnings, fmt.Sprintf("WARNING: listening on %s without -tls-cert-file; the caller token and all environment data travel in plaintext. Set -tls-cert-file and -tls-key-file, or -insecure-plaintext to serve plaintext on purpose", listen))
 	}
-	if authTokenFile == "" && clientCAFile == "" && !insecureNoAuth {
+	if authTokenFile == "" && clientCAFile == "" && oidcConfigFile == "" && !insecureNoAuth {
 		warnings = append(warnings, fmt.Sprintf("WARNING: listening on %s without -auth-token-file; all gRPC, MCP and port-proxy callers are unauthenticated. Set -auth-token-file, or -insecure-no-auth to serve them on purpose", listen))
 	}
 	return warnings, nil
 }
 
-// checkAuthzPolicy refuses -tls-client-ca-file without -authz-policy-file
-// (CA-32): without a policy, each mTLS caller could use every atespace.
-func checkAuthzPolicy(clientCAFile, policyFile string) error {
+// checkAuthzPolicy refuses -tls-client-ca-file (CA-32) and -oidc-config-file
+// (CA-33) without -authz-policy-file: without a policy, each mTLS or OIDC
+// caller could use every atespace.
+func checkAuthzPolicy(clientCAFile, oidcConfigFile, policyFile string) error {
 	if clientCAFile != "" && policyFile == "" {
 		return errors.New("-tls-client-ca-file needs -authz-policy-file: without a policy, each client certificate could use every atespace")
+	}
+	if oidcConfigFile != "" && policyFile == "" {
+		return errors.New("-oidc-config-file needs -authz-policy-file: without a policy, each OIDC caller could use every atespace")
 	}
 	return nil
 }
@@ -198,11 +205,12 @@ func main() {
 	serveAPI(true)
 }
 
-// serveAPI is main. requireAuthzPolicy turns on the start check of CA-32.
-// main always sets it; only tests clear it. The tests of the mTLS authenticator start the server
-// without it and without a policy, because under -authz-policy-file MCP and
-// the port proxy refuse mtls: principals (CA-41) until they check the policy
-// themselves (plan PR Z2).
+// serveAPI is main. requireAuthzPolicy turns on the start checks of CA-32
+// and CA-33. main always sets it; only tests clear it. The tests of the
+// mTLS and OIDC authenticators start the server without it and without a
+// policy, because under -authz-policy-file MCP and the port proxy refuse
+// mtls: and oidc: principals (CA-41) until they check the policy themselves
+// (plan PR Z2).
 func serveAPI(requireAuthzPolicy bool) {
 	var (
 		listen            = flag.String("listen", "0.0.0.0:7777", "address to serve the API on")
@@ -229,9 +237,10 @@ func serveAPI(requireAuthzPolicy bool) {
 		tlsCertFile       = flag.String("tls-cert-file", "", "PEM certificate chain the -listen listener presents; with -tls-key-file, gRPC, MCP, the port proxy and /healthz are served over TLS 1.2 or later. The files are checked at every handshake and parsed again when they change, so a rotation needs no restart; a change that does not load keeps the last good certificate. Empty (the default) serves plaintext")
 		tlsKeyFile        = flag.String("tls-key-file", "", "PEM private key of -tls-cert-file; it can be the same file when that file holds both. Required with -tls-cert-file")
 		tlsClientCAFile   = flag.String("tls-client-ca-file", "", "PEM trust bundle for client certificates; it turns on the mTLS authenticator and needs -tls-cert-file. The listener requests a client certificate, a client may send none, and one that does not chain to the bundle fails the handshake. A certificate with exactly one URI SAN, a valid spiffe:// ID, authenticates as mtls:<that URI>; a request with it must carry no other API credential. The file is checked at every handshake and parsed again when it changes, keeping the last good bundle on a parse error; open connections keep their principal until they close, with no CRL or OCSP check. Needs -authz-policy-file")
+		oidcConfigFile    = flag.String("oidc-config-file", "", "YAML file of OIDC providers, with the jwtProviders keys of Substrate's ateapi config (name, issuer, audiences, certificateAuthorityFile, discoveryTokenFile); it turns on the OIDC authenticator. A bearer token that is not the -auth-token-file token is verified as an RS256 or ES256 JWT from a provider's issuer, with one of its audiences and 60 s of clock skew, and authenticates as oidc:<name>:<sub>. Keys come from the issuer's discovery jwks_uri, refreshed hourly and on an unknown kid at most once per minute; the last keys serve for 24 hours while refreshes fail. Read once at start; a file that is missing or not valid ends the process. The port proxy refuses to forward a JWT whose iss and aud match a provider. Needs -authz-policy-file")
 		authzPolicyFile   = flag.String("authz-policy-file", "", "YAML or JSON file that binds principals to atespaces: bindings, each with members (token:static, anonymous, mtls:<SPIFFE ID>, oidc:<provider>:<sub>, where an mtls: or oidc: member may end in * after a : or / to match a prefix) and atespaces (DNS labels, or * for every atespace). With it, each gRPC call needs a binding of its principal and the atespace it acts in, else PermissionDenied; GetServerInfo, and ListPlacementDomains without a template or atespace, need a binding of the principal in any atespace. Until MCP and the port proxy check the policy, they answer 403 to each mtls: or oidc: principal. The file is checked on each call and parsed again when it changes; a change that fails to read or validate keeps the last valid policy and is logged. A file that is not valid at start ends the process. Empty (the default) lets each caller use every atespace, within -port-proxy-atespaces and -list-environments-atespaces")
 		insecurePlaintext = flag.Bool("insecure-plaintext", false, "serve plaintext on a non-loopback -listen address on purpose: silences the start warning. An error with -tls-cert-file")
-		insecureNoAuth    = flag.Bool("insecure-no-auth", false, "serve gRPC, MCP and port-proxy callers without authentication on a non-loopback -listen address on purpose: silences the start warning. An error with -auth-token-file or -tls-client-ca-file")
+		insecureNoAuth    = flag.Bool("insecure-no-auth", false, "serve gRPC, MCP and port-proxy callers without authentication on a non-loopback -listen address on purpose: silences the start warning. An error with -auth-token-file, -tls-client-ca-file or -oidc-config-file")
 		wakeBudget        = flag.Duration("wake-budget", apiservice.DefaultWakeBudget, "how long a guest gRPC call waits for a suspended environment to wake before failing; cold image pulls, cross-region snapshot reads and the template's wakeup probe exceed the router's own hold of about 10 s. A port-proxy request waits on the router instead and gets 503 with Retry-After while the wake goes on; this budget applies to it only when the router refuses the tunnel itself")
 		wakeRunningBudget = flag.Duration("wake-running-budget", apiservice.DefaultWakeRunningBudget, "how long a guest call waits when the environment is already RUNNING but the router still answers Unavailable (guest not yet listening vs. path down)")
 		wakeStateReadCap  = flag.Duration("wake-state-read-cap", apiservice.DefaultWakeStateReadCap, "how long a control-plane state read may take during a wake before being cut; slower reads leave the state unknown and the wait probes again; 0 or less means the default")
@@ -267,12 +276,12 @@ func serveAPI(requireAuthzPolicy bool) {
 	if err := checkEnvironmentStoreFlags(*environmentStore, *storeQPS, *storeBurst); err != nil {
 		log.Fatal(err)
 	}
-	listenerWarnings, err := checkListenerFlags(*listen, *tlsCertFile, *tlsKeyFile, *tlsClientCAFile, *authTokenFile, *insecurePlaintext, *insecureNoAuth)
+	listenerWarnings, err := checkListenerFlags(*listen, *tlsCertFile, *tlsKeyFile, *tlsClientCAFile, *authTokenFile, *oidcConfigFile, *insecurePlaintext, *insecureNoAuth)
 	if err != nil {
 		log.Fatal(err)
 	}
 	if requireAuthzPolicy {
-		if err := checkAuthzPolicy(*tlsClientCAFile, *authzPolicyFile); err != nil {
+		if err := checkAuthzPolicy(*tlsClientCAFile, *oidcConfigFile, *authzPolicyFile); err != nil {
 			log.Fatal(err)
 		}
 	}
@@ -329,7 +338,14 @@ func serveAPI(requireAuthzPolicy bool) {
 			log.Fatalf("loading --auth-token-file: %v", err)
 		}
 	}
-	callerAuth := apiservice.NewAuthenticator(staticToken, *tlsClientCAFile != "")
+	var oidcAuth *apiservice.OIDCAuth
+	if *oidcConfigFile != "" {
+		oidcAuth, err = apiservice.NewOIDCAuthFromFile(*oidcConfigFile)
+		if err != nil {
+			log.Fatalf("-oidc-config-file: %v", err)
+		}
+	}
+	callerAuth := apiservice.NewAuthenticator(staticToken, *tlsClientCAFile != "", oidcAuth)
 	var authz *apiservice.Authorizer
 	if *authzPolicyFile != "" {
 		if authz, err = apiservice.NewAuthorizer(*authzPolicyFile, log.Printf); err != nil {
@@ -765,8 +781,8 @@ func newHTTPServer(addr string, handler http.Handler, maxStreams int, tlsConfig 
 // base: the state read that makes a crashed or deleted environment fail at
 // once, the wake wait that holds a request with X-Env-Wake-Wait, and the
 // caller checks of callerAuth when it has an authenticator
-// (-auth-token-file or -tls-client-ca-file), with the refusal of mtls: and
-// oidc: principals of authz when it is set (CA-41).
+// (-auth-token-file, -tls-client-ca-file or -oidc-config-file), with the
+// refusal of mtls: and oidc: principals of authz when it is set (CA-41).
 func portProxyOptions(base portproxy.Options, apisvc *apiservice.Server, callerAuth *apiservice.Authenticator, authz *apiservice.Authorizer) portproxy.Options {
 	base.ActorState = apisvc.ActorState
 	base.Wake = apisvc.Wake

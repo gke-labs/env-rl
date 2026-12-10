@@ -73,8 +73,8 @@ func TestBearerAuthGRPCAndHTTP(t *testing.T) {
 
 	te := newFullTestEnv(t)
 	grpcServer := grpc.NewServer(
-		grpc.UnaryInterceptor(apiservice.NewAuthenticator(auth, false).UnaryInterceptor()),
-		grpc.StreamInterceptor(apiservice.NewAuthenticator(auth, false).StreamInterceptor()),
+		grpc.UnaryInterceptor(apiservice.NewAuthenticator(auth, false, nil).UnaryInterceptor()),
+		grpc.StreamInterceptor(apiservice.NewAuthenticator(auth, false, nil).StreamInterceptor()),
 	)
 	ateenvv1alpha.RegisterEnvironmentServiceServer(grpcServer, te.srv)
 	ateenvv1alpha.RegisterProcessServiceServer(grpcServer, te.srv)
@@ -140,7 +140,7 @@ func TestBearerAuthGRPCAndHTTP(t *testing.T) {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok\n")
 	})
-	mux.Handle("/v1alpha/envs/{id}/mcp", apiservice.NewAuthenticator(auth, false).WrapHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/v1alpha/envs/{id}/mcp", apiservice.NewAuthenticator(auth, false, nil).WrapHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "mcp-ok")
 	})))
 	httpSrv := httptest.NewServer(mux)
@@ -257,7 +257,7 @@ func TestBearerAuthTokenFileCache(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/v1alpha/envs/e/mcp", nil)
 	req.Header.Set("Authorization", "Bearer cccc")
-	apiservice.NewAuthenticator(auth, false).WrapHTTP(http.NotFoundHandler()).ServeHTTP(rec, req)
+	apiservice.NewAuthenticator(auth, false, nil).WrapHTTP(http.NotFoundHandler()).ServeHTTP(rec, req)
 	if body := rec.Body.String(); rec.Code != http.StatusInternalServerError || strings.TrimSpace(body) != "internal error" || strings.Contains(body, tokFile) {
 		t.Fatalf("missing token file over HTTP: %d %q, want 500 %q", rec.Code, body, "internal error")
 	}
@@ -299,7 +299,7 @@ func TestAuthenticatorStreamPrincipal(t *testing.T) {
 	}
 	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer tok"))
 	var got string
-	err = apiservice.NewAuthenticator(token, false).StreamInterceptor()(nil, fakeServerStream{ctx: ctx}, &grpc.StreamServerInfo{},
+	err = apiservice.NewAuthenticator(token, false, nil).StreamInterceptor()(nil, fakeServerStream{ctx: ctx}, &grpc.StreamServerInfo{},
 		func(_ any, ss grpc.ServerStream) error {
 			got, _ = apiservice.PrincipalFromContext(ss.Context())
 			return nil
@@ -320,7 +320,7 @@ func TestAuthenticatorRefusalLogNamesPeer(t *testing.T) {
 	req.RemoteAddr = "198.51.100.7:43210"
 	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{}}}
 	rec := httptest.NewRecorder()
-	apiservice.NewAuthenticator(nil, true).WrapHTTP(http.NotFoundHandler()).ServeHTTP(rec, req)
+	apiservice.NewAuthenticator(nil, true, nil).WrapHTTP(http.NotFoundHandler()).ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("HTTP status = %d, want 401", rec.Code)
 	}
@@ -341,7 +341,7 @@ func TestAuthenticatorRefusalLogNamesPeer(t *testing.T) {
 		}},
 	})
 	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs("authorization", "Bearer tok"))
-	_, err = apiservice.NewAuthenticator(nil, true).UnaryInterceptor()(ctx, nil, &grpc.UnaryServerInfo{}, func(context.Context, any) (any, error) {
+	_, err = apiservice.NewAuthenticator(nil, true, nil).UnaryInterceptor()(ctx, nil, &grpc.UnaryServerInfo{}, func(context.Context, any) (any, error) {
 		return nil, nil
 	})
 	if status.Code(err) != codes.Unauthenticated {

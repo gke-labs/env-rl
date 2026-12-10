@@ -606,7 +606,7 @@ func TestHostFormAuthenticates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := hostSetup(t, hostSuffix, portproxy.Options{Authenticate: apiservice.NewAuthenticator(auth, false).AuthenticatePortProxy, AuthenticateCapability: apiservice.NewAuthenticator(auth, false).CheckCapability})
+	f := hostSetup(t, hostSuffix, portproxy.Options{Authenticate: apiservice.NewAuthenticator(auth, false, nil).AuthenticatePortProxy, AuthenticateCapability: apiservice.NewAuthenticator(auth, false, nil).CheckCapability})
 	d := &recorder{}
 	f.s.router.RegisterPort("env1", 8000, d)
 	host := "8000-env1." + hostSuffix
@@ -665,7 +665,7 @@ func TestHostFormCapability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := hostSetup(t, hostSuffix, portproxy.Options{Authenticate: apiservice.NewAuthenticator(auth, false).AuthenticatePortProxy, AuthenticateCapability: apiservice.NewAuthenticator(auth, false).CheckCapability})
+	f := hostSetup(t, hostSuffix, portproxy.Options{Authenticate: apiservice.NewAuthenticator(auth, false, nil).AuthenticatePortProxy, AuthenticateCapability: apiservice.NewAuthenticator(auth, false, nil).CheckCapability})
 	d := &recorder{}
 	for _, id := range []string{"env1", "env2"} {
 		for _, port := range []int{8000, 9000} {
@@ -737,7 +737,7 @@ func TestHostFormAtespacesLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := hostSetup(t, hostSuffix, portproxy.Options{Authenticate: apiservice.NewAuthenticator(auth, false).AuthenticatePortProxy, Atespaces: []string{"team-a"}})
+	f := hostSetup(t, hostSuffix, portproxy.Options{Authenticate: apiservice.NewAuthenticator(auth, false, nil).AuthenticatePortProxy, Atespaces: []string{"team-a"}})
 	d := &recorder{}
 	f.s.router.RegisterPort("env1", 8000, d)
 	token := "Authorization: Bearer s3cret"

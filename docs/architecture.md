@@ -349,8 +349,9 @@ Key non-obvious points:
    DNS rebinding across HTTP endpoints (`/healthz`, MCP, port proxy). `apiservice.Authenticator`
    gives each gRPC, MCP and port-proxy request a principal: `token:static` for the constant-time
    checked token of `-auth-token-file`, `mtls:<SPIFFE ID>` for a client certificate of
-   `-tls-client-ca-file`, and `anonymous` on gRPC and MCP without either (`GET /healthz` is exempt
-   from auth).
+   `-tls-client-ca-file`, `oidc:<provider>:<sub>` for an ID token of a provider of
+   `-oidc-config-file` (`apiservice.OIDCAuth`), and `anonymous` on gRPC and MCP without an
+   authenticator (`GET /healthz` is exempt from auth).
 2. **`ate-env-api` to Substrate control plane**: Authenticated using optional Kubernetes
    ServiceAccount projected bearer tokens (`-ateapi-token-file`).
 3. **`ate-env-api` to actors**: Routed through `atenet` over mTLS using SPIFFE client certificates.

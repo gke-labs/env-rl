@@ -106,7 +106,7 @@ func capabilitySetup(t *testing.T) (*setup, string, func() []*http.Request) {
 	}
 	p := mustNew(t, portproxy.Options{
 		ConnectAddr: s.routerAddr, DefaultAtespace: "ate-env", HandshakeTimeout: 5 * time.Second,
-		Authenticate: apiservice.NewAuthenticator(auth, false).AuthenticatePortProxy, AuthenticateCapability: apiservice.NewAuthenticator(auth, false).CheckCapability,
+		Authenticate: apiservice.NewAuthenticator(auth, false, nil).AuthenticatePortProxy, AuthenticateCapability: apiservice.NewAuthenticator(auth, false, nil).CheckCapability,
 	})
 	srv := httptest.NewServer(portproxy.Dispatch(p, http.NotFoundHandler()))
 	t.Cleanup(srv.Close)

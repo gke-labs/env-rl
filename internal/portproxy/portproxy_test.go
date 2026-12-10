@@ -1189,7 +1189,7 @@ func TestAuthenticate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := mustNew(t, portproxy.Options{ConnectAddr: s.routerAddr, DefaultAtespace: "ate-env", HandshakeTimeout: 5 * time.Second, Authenticate: apiservice.NewAuthenticator(auth, false).AuthenticatePortProxy})
+	p := mustNew(t, portproxy.Options{ConnectAddr: s.routerAddr, DefaultAtespace: "ate-env", HandshakeTimeout: 5 * time.Second, Authenticate: apiservice.NewAuthenticator(auth, false, nil).AuthenticatePortProxy})
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "api") })
 	srv := httptest.NewServer(portproxy.Dispatch(p, mux))
@@ -1316,7 +1316,7 @@ func TestAtespacesLimitTheProxy(t *testing.T) {
 	}
 	p := mustNew(t, portproxy.Options{
 		ConnectAddr: s.routerAddr, DefaultAtespace: "ate-env", HandshakeTimeout: 5 * time.Second,
-		Authenticate: apiservice.NewAuthenticator(auth, false).AuthenticatePortProxy, Atespaces: []string{"ate-env", "team-b"},
+		Authenticate: apiservice.NewAuthenticator(auth, false, nil).AuthenticatePortProxy, Atespaces: []string{"ate-env", "team-b"},
 	})
 	srv := httptest.NewServer(portproxy.Dispatch(p, http.NotFoundHandler()))
 	t.Cleanup(srv.Close)
@@ -1372,7 +1372,7 @@ func TestAtespacesLimitTheProxy(t *testing.T) {
 	// atespace targets it and gets 403 when it is not listed.
 	onlyB := httptest.NewServer(portproxy.Dispatch(mustNew(t, portproxy.Options{
 		ConnectAddr: s.routerAddr, DefaultAtespace: "ate-env", HandshakeTimeout: 5 * time.Second,
-		Authenticate: apiservice.NewAuthenticator(auth, false).AuthenticatePortProxy, Atespaces: []string{"team-b"},
+		Authenticate: apiservice.NewAuthenticator(auth, false, nil).AuthenticatePortProxy, Atespaces: []string{"team-b"},
 	}), http.NotFoundHandler()))
 	t.Cleanup(onlyB.Close)
 	connects := s.router.connectCount()
