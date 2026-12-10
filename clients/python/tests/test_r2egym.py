@@ -189,6 +189,7 @@ def fake_r2egym(monkeypatch):
 
 
 def test_adapters_exposes_r2egym_without_openhands(monkeypatch):
+    """TX-1: the adapters package exposes the R2E-Gym adapter without OpenHands."""
     monkeypatch.setitem(sys.modules, "openhands", None)
     from ate_env_rl.adapters import r2egym
 
@@ -203,6 +204,7 @@ def test_adapters_exposes_r2egym_without_openhands(monkeypatch):
 
 
 def test_guard_without_r2egym(monkeypatch):
+    """TX-1: without R2E-Gym, a call that needs it raises RuntimeError and names the install."""
     adapter._CLASSES = None
     monkeypatch.setitem(sys.modules, "r2egym", None)
     with pytest.raises(RuntimeError, match=r"^ate_env_rl\.adapters\.r2egym .*not on PyPI"):
@@ -212,6 +214,7 @@ def test_guard_without_r2egym(monkeypatch):
 
 
 def test_star_import_works_without_r2egym(monkeypatch):
+    """TX-1: a star import works without R2E-Gym, and the lazy classes raise on access."""
     adapter._CLASSES = None
     monkeypatch.setitem(sys.modules, "r2egym", None)
     ns: dict[str, object] = {}
@@ -227,6 +230,7 @@ def test_star_import_works_without_r2egym(monkeypatch):
 
 
 def test_bind_without_kubernetes_and_no_op_teardown(fake_r2egym):
+    """TX-2, TX-20: the environment binds the handle without a Kubernetes client, and close() deletes nothing."""
     handle = _Handle()
     env = adapter.make_fleet_repo_env(handle)
     rt = env.runtime
@@ -243,7 +247,7 @@ def test_bind_without_kubernetes_and_no_op_teardown(fake_r2egym):
 
 
 def test_kubernetes_bypass_is_thread_local_and_holds_no_lock(fake_r2egym):
-    """While one thread builds a runtime, another thread still reaches the real
+    """TX-10: while one thread builds a runtime, another thread still reaches the real
     kubernetes names, and the build lock is free: rollouts set up in parallel."""
     seen: dict[str, object] = {}
     real_init = fake_r2egym.DockerRuntime.__init__
@@ -270,6 +274,7 @@ def test_kubernetes_bypass_is_thread_local_and_holds_no_lock(fake_r2egym):
 
 
 def test_run_maps_exit_codes_timeouts_and_errors(fake_r2egym):
+    """TX-3: a non-zero exit and a timeout return as R2E-Gym's (output, exit code) result."""
     handle = _Handle()
     handle.replies["ok"] = _ExecResult(0, stdout="\x1b[32mgreen\x1b[0m\r\n")
     handle.replies["fail"] = _ExecResult(2, stdout="out", stderr="err")
@@ -292,7 +297,7 @@ def test_run_maps_exit_codes_timeouts_and_errors(fake_r2egym):
 
 
 def test_compute_reward_execs_with_grade_phase(fake_r2egym):
-    """AC-21: the commands of compute_reward run with phase="grade"; setup and
+    """TX-7, AC-21: the commands of compute_reward run with phase="grade"; setup and
     the agent's commands, even one naming run_tests.sh, carry no phase."""
     handle = _Handle()
     env = adapter.make_fleet_repo_env(handle)
@@ -308,7 +313,7 @@ def test_compute_reward_execs_with_grade_phase(fake_r2egym):
 
 
 def test_compute_reward_failure_clears_the_grade_phase(fake_r2egym, monkeypatch):
-    """AC-21: a reward computation that raises leaves later commands unphased."""
+    """TX-7, AC-21: a reward computation that raises leaves later commands unphased."""
     def broken(self, get_test_output=False, timeout=300):
         self.run("bash /root/run_tests.sh", timeout=timeout)
         raise ValueError("unparsable test log")
@@ -323,6 +328,7 @@ def test_compute_reward_failure_clears_the_grade_phase(fake_r2egym, monkeypatch)
 
 
 def test_copy_stages_a_tar_and_extracts_into_the_destination(fake_r2egym, tmp_path):
+    """TX-5: a copy stages a tar archive and extracts it into the destination."""
     handle = _Handle()
     env = adapter.make_fleet_repo_env(handle)
     src = tmp_path / "tool.py"
@@ -340,6 +346,7 @@ def test_copy_stages_a_tar_and_extracts_into_the_destination(fake_r2egym, tmp_pa
 
 
 def test_copy_archives_members_as_root(fake_r2egym, tmp_path):
+    """TX-23: the members of the archive are owned by root."""
     # F-AC4-1: a sandbox root cannot chown to the host uid, thus tar must
     # neither carry the host owner nor try to restore it.
     handle = _Handle()
@@ -357,6 +364,7 @@ def test_copy_archives_members_as_root(fake_r2egym, tmp_path):
 
 
 def test_failed_copy_surfaces_the_tar_error(fake_r2egym, tmp_path):
+    """TX-24: a failed copy surfaces the error of the extract."""
     # The tar error must reach the caller, not a strict-mode exception that
     # carries stdout only.
     handle = _Handle()
@@ -371,6 +379,7 @@ def test_failed_copy_surfaces_the_tar_error(fake_r2egym, tmp_path):
 
 
 def test_copy_timeout_says_so_and_removes_the_staged_tar(fake_r2egym, tmp_path):
+    """TX-25: a copy that times out says so and removes the staged archive."""
     # A timeout kills the shell before its own rm -f runs. The error must name
     # the timeout, not "exit None", and a separate exec must remove the tar.
     handle = _Handle()
@@ -396,6 +405,7 @@ def test_copy_timeout_says_so_and_removes_the_staged_tar(fake_r2egym, tmp_path):
 
 
 def test_bind_failure_raises(fake_r2egym):
+    """TX-22: a failed bind raises."""
     handle = _Handle(sandbox_id="")  # an empty id cannot be what the hook bound
     handle.sandbox_id = None
     with pytest.raises(RuntimeError, match="failed to bind"):
@@ -403,6 +413,7 @@ def test_bind_failure_raises(fake_r2egym):
 
 
 def test_requires_the_dataset_row(fake_r2egym):
+    """TX-21: a handle whose task has no dataset row raises."""
     with pytest.raises(
         RuntimeError,
         match=(
@@ -414,6 +425,7 @@ def test_requires_the_dataset_row(fake_r2egym):
 
 
 def test_command_files_are_copied_in(fake_r2egym, tmp_path):
+    """TX-6: make_fleet_repo_env copies the command files into the environment."""
     files = []
     for name in ("a.py", "b.py"):
         p = tmp_path / name
@@ -425,6 +437,7 @@ def test_command_files_are_copied_in(fake_r2egym, tmp_path):
 
 
 def test_fresh_eval_env_acquires_a_second_environment_and_releases_it(fake_r2egym):
+    """TX-9: fresh_eval_env acquires a second environment for the task and releases it on exit."""
     first = _Handle(sandbox_id="sb-agent")
     second = _Handle(sandbox_id="sb-eval")
     fleet = SimpleNamespace(acquire=MagicMock(return_value=second), release=MagicMock())
@@ -472,6 +485,7 @@ def test_fl32_fresh_eval_env_takes_a_policy(fake_r2egym):
 
 
 def test_classes_are_built_once_under_concurrency(fake_r2egym):
+    """TX-10: rollouts on several threads build the adapter's classes once."""
     results = []
     threads = [threading.Thread(target=lambda: results.append(adapter._build_classes())) for _ in range(8)]
     for t in threads:
@@ -483,6 +497,7 @@ def test_classes_are_built_once_under_concurrency(fake_r2egym):
 
 
 def test_run_uses_the_r2e_path_and_docker_environment(fake_r2egym):
+    """TX-4: each command runs with R2E-Gym's PATH and docker_kwargs["environment"]."""
     # F-AC4-2: commands run with R2E-Gym's PATH (the testbed venv first) plus
     # docker_kwargs["environment"], which overrides PATH, as R2E-Gym's
     # kubernetes backends do.
@@ -499,6 +514,7 @@ def test_run_uses_the_r2e_path_and_docker_environment(fake_r2egym):
 
 
 def test_docker_environment_can_be_a_list_of_key_value_strings(fake_r2egym):
+    """TX-4: docker_kwargs["environment"] can be a mapping or a list of KEY=VALUE strings."""
     # The Docker SDK takes environment as a dict or as ["KEY=VALUE", ...].
     handle = _Handle()
     runtime_cls = adapter._build_classes()[0]
@@ -536,6 +552,7 @@ class _ShellHandle(_Handle):
 
 
 def test_copy_extracts_with_real_tar_and_mkdir(fake_r2egym, tmp_path):
+    """TX-5: the copy extracts with a real tar into the destination."""
     # The command runs in a real shell: a destination that ends with "/" is the
     # directory to copy into, and a directory whose name starts with "-" is
     # not read as an option of mkdir.
@@ -562,6 +579,7 @@ def test_copy_extracts_with_real_tar_and_mkdir(fake_r2egym, tmp_path):
 
 
 def test_reset_rebinds_and_detects_a_failed_rebind(fake_r2egym):
+    """TX-8: reset() binds the same handle again, and a bind that fails raises."""
     handle = _Handle()
     env = adapter.make_fleet_repo_env(handle)
     env.done = True
@@ -581,6 +599,7 @@ def test_reset_rebinds_and_detects_a_failed_rebind(fake_r2egym):
 
 
 def test_fresh_eval_env_rejects_an_async_fleet(fake_r2egym):
+    """TX-26: fresh_eval_env raises TypeError for an async fleet."""
     from ate_env_rl import AsyncSandboxFleet
 
     fleet = AsyncSandboxFleet.__new__(AsyncSandboxFleet)  # no client: nothing may be called
@@ -590,6 +609,7 @@ def test_fresh_eval_env_rejects_an_async_fleet(fake_r2egym):
 
 
 def test_fresh_eval_env_validates_before_it_acquires(fake_r2egym):
+    """TX-27: fresh_eval_env checks the dataset row before the acquire."""
     fleet = SimpleNamespace(acquire=MagicMock(), release=MagicMock())
     with pytest.raises(RuntimeError, match=r"metadata\['ds'\]"):
         with adapter.fresh_eval_env(fleet, _Handle(with_ds=False)):
@@ -599,6 +619,7 @@ def test_fresh_eval_env_validates_before_it_acquires(fake_r2egym):
 
 
 def test_fresh_eval_env_without_r2egym_acquires_nothing(monkeypatch):
+    """TX-27: fresh_eval_env without R2E-Gym acquires nothing."""
     adapter._CLASSES = None
     monkeypatch.setitem(sys.modules, "r2egym", None)
     fleet = SimpleNamespace(acquire=MagicMock(), release=MagicMock())
@@ -610,6 +631,7 @@ def test_fresh_eval_env_without_r2egym_acquires_nothing(monkeypatch):
 
 
 def test_invalid_docker_environment_runs_no_command(fake_r2egym):
+    """TX-4: an invalid docker_kwargs["environment"] raises before any command runs."""
     handle = _Handle()
     runtime_cls = adapter._build_classes()[0]
     with pytest.raises(TypeError, match="dict or a list"):
@@ -627,6 +649,7 @@ def test_invalid_docker_environment_runs_no_command(fake_r2egym):
 
 
 def test_command_files_come_from_the_package_directory(fake_r2egym, monkeypatch):
+    """TX-6: r2egym_command_files() returns the four tool files of the installed package."""
     pkg = sys.modules["r2egym"]
     tools = ["r2egym/file_editor.py", "search.py", "r2egym/execute_bash.py", "finish.py"]
     monkeypatch.setattr(pkg, "__file__", "/src/R2E-Gym/src/r2egym/__init__.py", raising=False)

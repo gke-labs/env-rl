@@ -169,6 +169,9 @@ class EnvironmentInfo:
     # server runs without the environment store. Left out of the hash so
     # EnvironmentInfo stays hashable.
     labels: Mapping[str, str] = field(default_factory=dict, hash=False)
+    # Control-plane crash message when status is EnvironmentStatus.CRASHED;
+    # "" in all other states or when talking to an older server.
+    crash_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -553,6 +556,7 @@ def _environment_info_from_pb(pb: env_pb2.Environment) -> EnvironmentInfo:
             pb.expire_time.ToDatetime(tzinfo=timezone.utc) if pb.HasField("expire_time") else None
         ),
         labels=dict(pb.labels),
+        crash_reason=pb.crash_reason,
     )
 
 

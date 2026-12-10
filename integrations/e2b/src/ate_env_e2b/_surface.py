@@ -29,12 +29,12 @@ from __future__ import annotations
 
 import inspect
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from e2b import SandboxException
 
-from ._core import DOC
+from ._settings import DOC
 
 ANY = object()
 
@@ -46,6 +46,7 @@ ALLOWED: dict[str, dict[str, Any]] = {
     "create": {
         "template": ANY,
         "timeout": ANY,  # warns: nothing enforces it
+        "metadata": ANY,
         "envs": ANY,
         "logger": ANY,
         # Mapped or refused by _network.plan, shape by shape.
@@ -58,9 +59,12 @@ ALLOWED: dict[str, dict[str, Any]] = {
     "kill": {},
     "get_info": {},
     "is_running": {"request_timeout": ANY},
+    "list": {"query": ANY, "limit": ANY, "next_token": ANY},
     # Mapped or refused by _network.plan_update, shape by shape.
     "update_network": {"network": ANY},
 }
+PAGINATOR_ALLOWED: dict[str, dict[str, Any]] = {"next_items": {}}
+PAGINATOR_INHERITED: frozenset[str] = frozenset()
 # The same for E2B's per-call options (``**opts``, the SDK's ApiParams).
 ALLOWED_OPTS: dict[str, Any] = {
     "request_timeout": ANY,
@@ -125,12 +129,18 @@ def sdk_base(cls: type) -> type:
     return next(c for c in cls.__mro__ if c.__module__.split(".")[0] == "e2b")
 
 
-def _shown(value: Any) -> str:
+def shown(value: Any) -> str:
     return repr(value) if isinstance(value, bool | int | str) and len(repr(value)) < 40 else "..."
 
 
 def bind(
-    base: type, name: str, args: tuple, kwargs: dict[str, Any], *, class_form: bool = False
+    base: type,
+    name: str,
+    args: tuple,
+    kwargs: dict[str, Any],
+    *,
+    class_form: bool = False,
+    allowed_args: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The arguments of a call by name, bound as the SDK's method binds them.
 
@@ -150,6 +160,7 @@ def bind(
     bound = inspect.Signature(params).bind(*args, **kwargs)
     bound.apply_defaults()
 
+    allowed_map = ALLOWED[name] if allowed_args is None else allowed_args
     values: dict[str, Any] = {}
     for param in params:
         value = bound.arguments[param.name]
@@ -158,10 +169,10 @@ def bind(
         elif param.name == "sandbox_id" and class_form:
             checks = [(param.name, value, value, ANY)]
         else:
-            checks = [(param.name, value, param.default, ALLOWED[name].get(param.name, ()))]
+            checks = [(param.name, value, param.default, allowed_map.get(param.name, ()))]
         for key, v, default, allowed in checks:
             if not (v is None or v == default or allowed is ANY or v in allowed):
-                raise unsupported(f"{name}({key}={_shown(v)})")
+                raise unsupported(f"{name}({key}={shown(v)})")
             values[key] = v
     return values
 
@@ -189,18 +200,24 @@ class dual:
         return call
 
 
-def _refused(name: str) -> staticmethod:
+def _refused(name: str, label: str = "Sandbox") -> staticmethod:
     """A method that raises in both its instance form and its class form."""
 
     def method(*args: Any, **kwargs: Any) -> Any:
-        raise unsupported(f"Sandbox.{name}")
+        raise unsupported(f"{label}.{name}")
 
     method.__name__ = name
     method.__doc__ = f"Not supported on ate-env: raises ``SandboxException``. See {DOC}."
     return staticmethod(method)
 
 
-def guard(cls: type, base: type) -> list[str]:
+def guard(
+    cls: type,
+    base: type,
+    *,
+    inherited: frozenset[str] = INHERITED,
+    label: str = "Sandbox",
+) -> list[str]:
     """Refuses each public callable of the SDK class that cls neither maps nor inherits on purpose.
 
     A method that a newer SDK adds is refused, not inherited: an inherited
@@ -208,13 +225,13 @@ def guard(cls: type, base: type) -> list[str]:
     """
     refused = []
     for name in dir(base):
-        if name in INHERITED or (name.startswith("_") and name not in ("__enter__", "__aenter__")):
+        if name in inherited or (name.startswith("_") and name not in ("__enter__", "__aenter__")):
             continue
         static = inspect.getattr_static(base, name)
         if inspect.getattr_static(cls, name) is not static:
             continue  # mapped: the class has its own
         if isinstance(static, property) or not (callable(static) or hasattr(static, "__get__")):
             continue  # data
-        setattr(cls, name, _refused(name))
+        setattr(cls, name, _refused(name, label))
         refused.append(name)
     return refused

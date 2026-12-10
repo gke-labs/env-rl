@@ -32,13 +32,23 @@ import datetime
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import e2b
 from ate_env_rl import EnvironmentInfo
 from e2b import ConnectionConfig, SandboxInfo, SandboxState
 from packaging.version import Version
 
-from . import _core, _network
+from . import _core, _metadata, _network
 from ._settings import Settings
-from ._surface import bind, dual, guard, sdk_base, warn_timeout
+from ._surface import (
+    ALLOWED_OPTS,
+    PAGINATOR_ALLOWED,
+    PAGINATOR_INHERITED,
+    bind,
+    dual,
+    guard,
+    sdk_base,
+    warn_timeout,
+)
 
 # The envd that integrations/e2b/layer builds. The SDK reads it only to pick
 # between old and new envd calls; its newest threshold is 0.6.4.
@@ -113,11 +123,17 @@ def create(cls: type, _sandbox: None, args: tuple, kwargs: dict[str, Any]) -> Aw
     warn_timeout(values["timeout"])
     settings = Settings.from_env(values.get("sandbox_url"))
     _config(settings, "", values)  # an option the SDK refuses creates nothing
+    labels = _metadata.validate_metadata(values["metadata"])
     egress = _network.plan(values["allow_internet_access"], values["network"])
 
     async def go() -> Any:
         env_id = await _core.create(
-            settings, values["template"], values["envs"], values.get("request_timeout"), egress
+            settings,
+            values["template"],
+            values["envs"],
+            values.get("request_timeout"),
+            egress,
+            labels,
         )
         try:
             return _attach(cls, settings, env_id, values)
@@ -147,7 +163,7 @@ def _sandbox_info(env_id: str, info: EnvironmentInfo) -> SandboxInfo:
     known = dict(
         sandbox_id=env_id,
         template_id=info.template.name if info.template else "",
-        metadata={},
+        metadata=_metadata.strip_internal_labels(info.labels),
         started_at=epoch,
         end_at=epoch,
         state=SandboxState.PAUSED if info.status in _core.PAUSED else SandboxState.RUNNING,
@@ -204,6 +220,103 @@ METHODS: dict[str, Callable[..., Awaitable[Any]]] = {
 }
 
 
+@dataclasses.dataclass
+class _ListState:
+    """Pagination state kept on ``paginator._ate`` without touching SDK private names."""
+
+    settings: Settings
+    opts: dict[str, Any]
+    run: Callable[[Awaitable[Any]], Any]
+    has_next: bool
+    next_token: str | None
+
+
+def _prepare_next_items(
+    paginator: Any, args: tuple, kwargs: dict[str, Any]
+) -> tuple[Settings, float | None, dict[str, str] | None, tuple, int, str]:
+    state: _ListState = paginator._ate
+    if not state.has_next:
+        raise Exception("No more items to fetch")
+    call_values = bind(
+        sdk_base(type(paginator)),
+        "next_items",
+        args,
+        kwargs,
+        allowed_args=PAGINATOR_ALLOWED["next_items"],
+    )
+    merged = dict(state.opts)
+    merged.update({k: v for k, v in call_values.items() if k in ALLOWED_OPTS and v is not None})
+    settings = state.settings.with_sandbox_url(merged.get("sandbox_url"))
+    _config(settings, "", merged)
+    request_timeout = merged.get("request_timeout")
+    _core.limit(request_timeout, _core.SHORT_TIMEOUT_S)
+    label_selector, statuses, page_size, page_token = _metadata.plan_list(
+        paginator.query, paginator.limit, state.next_token, paginator.order
+    )
+    return settings, request_timeout, label_selector, statuses, page_size, page_token
+
+
+async def _fetch_page(
+    paginator: Any,
+    settings: Settings,
+    request_timeout: float | None,
+    label_selector: dict[str, str] | None,
+    statuses: tuple,
+    page_size: int,
+    page_token: str,
+) -> list[SandboxInfo]:
+    page = await _core.list_environments(
+        settings,
+        request_timeout,
+        page_size=page_size,
+        page_token=page_token,
+        statuses=statuses,
+        label_selector=label_selector,
+    )
+    items = [_sandbox_info(env.id, env) for env in page.environments]
+    state: _ListState = paginator._ate
+    state.next_token = page.next_page_token or None
+    state.has_next = bool(page.next_page_token)
+    return items
+
+
+class _SandboxPaginator(e2b.SandboxPaginator):
+    @property
+    def has_next(self) -> bool:
+        return self._ate.has_next
+
+    @property
+    def next_token(self) -> str | None:
+        return self._ate.next_token
+
+    def next_items(self, *args: Any, **kwargs: Any) -> list[SandboxInfo]:
+        prepared = _prepare_next_items(self, args, kwargs)
+        return self._ate.run(_fetch_page(self, *prepared))
+
+
+class _AsyncSandboxPaginator(e2b.AsyncSandboxPaginator):
+    @property
+    def has_next(self) -> bool:
+        return self._ate.has_next
+
+    @property
+    def next_token(self) -> str | None:
+        return self._ate.next_token
+
+    async def next_items(self, *args: Any, **kwargs: Any) -> list[SandboxInfo]:
+        prepared = _prepare_next_items(self, args, kwargs)
+        return await _fetch_page(self, *prepared)
+
+
+guard(_SandboxPaginator, e2b.SandboxPaginator, inherited=PAGINATOR_INHERITED, label="SandboxPaginator")
+guard(
+    _AsyncSandboxPaginator,
+    e2b.AsyncSandboxPaginator,
+    inherited=PAGINATOR_INHERITED,
+    label="AsyncSandboxPaginator",
+)
+
+
 def install(run: Callable[[Awaitable[Any]], Any]) -> Callable[[type], type]:
     """A class decorator: the mapped methods, and a refusal for the rest."""
 
@@ -215,6 +328,37 @@ def install(run: Callable[[Awaitable[Any]], Any]) -> Callable[[type], type]:
 
         create_.__name__, create_.__doc__ = "create", base.create.__doc__
         cls.create = classmethod(create_)
+
+        def list_(c: type, *args: Any, **kwargs: Any) -> Any:
+            values = bind(sdk_base(c), "list", args, kwargs)
+            settings = Settings.from_env(values.get("sandbox_url"))
+            _config(settings, "", values)
+            _core.limit(values.get("request_timeout"), _core.SHORT_TIMEOUT_S)
+            _metadata.plan_list(
+                values["query"], values["limit"], values["next_token"], values.get("order")
+            )
+            pag_cls = (
+                _SandboxPaginator if issubclass(sdk_base(c), e2b.Sandbox) else _AsyncSandboxPaginator
+            )
+            pag = pag_cls(
+                query=values["query"],
+                limit=values["limit"],
+                next_token=values["next_token"],
+                order=values.get("order"),
+            )
+            creation_opts = {k: v for k, v in values.items() if k in ALLOWED_OPTS and v is not None}
+            pag._ate = _ListState(
+                settings=settings,
+                opts=creation_opts,
+                run=run,
+                has_next=True,
+                next_token=values["next_token"],
+            )
+            return pag
+
+        list_.__name__, list_.__doc__ = "list", base.list.__doc__
+        cls.list = classmethod(list_)
+
         for name, method in METHODS.items():
             setattr(cls, name, dual(name, method, run))
         guard(cls, base)

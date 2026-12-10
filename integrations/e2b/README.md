@@ -44,7 +44,7 @@ it builds the layer, registers the template and runs an E2B program on two image
 The cluster needs the base template first ([Register the base template](#register-the-base-template)).
 
 ```bash
-pip install ./clients/python -e integrations/e2b   # Python 3.11 or newer, e2b 2.63 to below 3
+pip install ./clients/python -e integrations/e2b   # Python 3.11 or newer, e2b 2.65 to below 3
 
 export SUBSTRATE_ENV_API=127.0.0.1:7777        # host:port, http://host:port or https://host
 export SUBSTRATE_ENV_AUTH_TOKEN=<caller token> # when ate-env-api has one
@@ -74,12 +74,13 @@ one address: a path, a query or a user in it is an error, and only `https` has a
 
 | E2B                                     | On ate-env                                                                                                                                                                                         |
 | --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `create`, `with Sandbox.create() as s:` | Creates the environment, waits for envd's `/health`, sends `envs` with `/init`, and starts one process through envd as the root check. A failure, a deadline or an interrupt deletes the environment. |
+| `create`, `with Sandbox.create() as s:` | Creates the environment, waits for envd's `/health`, sends `envs` with `/init`, stores `metadata` as environment labels (see [Metadata and listing](#metadata-and-listing)), and starts one process through envd as the root check. A failure, a deadline or an interrupt deletes the environment. |
 | `kill`                                  | Deletes the environment. `False` when it is gone.                                                                                                                                                  |
 | `pause`, `beta_pause`                   | A durable suspend, with memory. `False` when already suspended.                                                                                                                                    |
 | `connect`                               | Wakes a suspended environment and returns when envd answers. `Sandbox.connect(sandbox_id)` works from another process.                                                                             |
 | `is_running`                            | Reads the environment's status first: it never wakes a suspended environment. `False` for one that is gone.                                                                                        |
-| `get_info`                              | The state and the template. `started_at` and `end_at` are the Unix epoch, and `cpu_count` and `memory_mb` are 0: ate-env has none of them.                                                         |
+| `get_info`                              | The state, the template and `metadata` (from `EnvironmentInfo.labels`, without internal `ate-env.dev/e2b-*` keys). `started_at` and `end_at` are the Unix epoch, and `cpu_count` and `memory_mb` are 0: ate-env has none of them.                       |
+| `Sandbox.list`, `AsyncSandbox.list`     | Returns a paginator over the environments of the configured atespace, with optional `SandboxQuery(metadata=..., state=...)`, `limit` and `next_token`; see [Metadata and listing](#metadata-and-listing).                                                       |
 | `allow_internet_access`, `network`      | The environment's egress policy at create; see [Network](#network).                                                                                                                                |
 | `update_network`                        | Replaces the egress policy and returns once the change is enforced; see [Network](#network).                                                                                                       |
 | `commands`, `files`, `pty`, `git`       | The SDK's own code, on envd. Commands run as `root` in `/root`, which is envd's default; `user=` and `cwd=` on a call change them.                                                                 |
@@ -187,30 +188,77 @@ creates nothing.
   error `SandboxException` with the server's message. A paused sandbox is not woken: it wakes later
   with the new policy.
 
+### Metadata and listing
+
+`ate_env_e2b` re-exports `SandboxQuery`, `SandboxPaginator` and `AsyncSandboxPaginator` alongside
+`Sandbox` and `AsyncSandbox`. `create(metadata=...)` stores metadata as environment labels,
+`get_info()` returns them in `SandboxInfo.metadata`, and `Sandbox.list` and `AsyncSandbox.list`
+return paginators over the configured atespace.
+
+- **Limits.** Caller `metadata` (on `create` and on `SandboxQuery.metadata`) accepts at most 31
+  entries (out of the server's 32 max, leaving 1 reserved for `ate_env_e2b`). Each key must be 1 to
+  63 bytes of printable ASCII (`0x20..0x7e`). Each value must be at most 256 bytes of valid UTF-8
+  with no lone surrogates. Values outside these limits raise `InvalidArgumentException` before any
+  RPC and are never truncated.
+- **Reserved prefix.** Keys starting with `ate-env.dev/e2b-` (including `ate-env.dev/e2b-timeout`
+  for timeout restore) are reserved for internal `ate_env_e2b` labels. Caller keys with that prefix
+  are refused with `InvalidArgumentException`. Internal keys are stripped from
+  `SandboxInfo.metadata`.
+- **Immutability and informer delay.** Metadata is set once at `create` and cannot be updated later.
+  `get_info()` and `list()` read the replica's Kubernetes informer copy, so a read right after
+  `create` can briefly miss labels until the watch event reaches the replica.
+- **Filtering.** `SandboxQuery(metadata=...)` matches only environments carrying every entry by
+  exact key and value. A value `""` matches only a stored `""`, not a missing key.
+  `SandboxQuery(state=...)` accepts `SandboxState.RUNNING`, `SandboxState.PAUSED`, or the matching
+  strings `"running"` and `"paused"`.
+- **Paging and tokens.** Metadata-filtered lists page in ascending environment ID order with an ID
+  token. Unfiltered lists use Substrate's opaque cursor. Passing an unfiltered cursor to a
+  metadata-filtered list raises `InvalidArgumentException`, and passing an environment ID token
+  to an unfiltered list raises `InvalidArgumentException` when Substrate refuses it.
+- **Short pages and `limit`.** Status filtering runs after the server slices a page. A page can
+  therefore hold fewer items than `limit`, or zero items, while `has_next` is still `True`. Walk
+  pages with `while paginator.has_next:`. `limit=None` or `limit=0` uses the server default of 100,
+  and the server caps `limit` at 1000.
+- **Scope and excluded states.** `list` returns every matching environment in the configured
+  atespace, including environments not created by `ate_env_e2b`. A `list` and `kill` loop deletes
+  those non-E2B environments too. `CRASHED` and `DELETING` environments are excluded. To inspect
+  crashed environments, call `list_environments(statuses=[EnvironmentStatus.CRASHED])` in
+  `ate_env_rl`, and delete them with `ate-env delete` or `Client.delete`.
+- **Server features and flags.** Non-empty `metadata` on `create` and `SandboxQuery.metadata` on
+  `list` require an `ate-env-api` advertising `labels` (`-environment-store=configmaps`, enabled
+  by `ate-env manifest --environment-metadata`). Without `labels`, `metadata=None` and
+  `metadata={}` skip the feature check, and unfiltered listing works when `ListEnvironments` is
+  allowed for the atespace by `-list-environments-atespaces`
+  (`ate-env manifest --list-environments-atespaces`). Server features are cached once per process
+  and endpoint, so a running program must restart after the server gains `labels`.
+- **Refused arguments.** `order`, `SandboxQuery.started_after` and `SandboxQuery.template` raise
+  `SandboxException`.
+
 ### What is refused
 
 The classes override public names of the SDK only, and refuse by default. Each refusal is a
 `SandboxException` that names this document, and `create` then creates nothing.
 
 - Methods: each public method of the SDK class that is not in the table above, also one that a
-  newer SDK adds. At e2b 2.63: `set_timeout`, `list`, `get_host`, `download_url`, `upload_url`,
+  newer SDK adds. At e2b 2.65: `set_timeout`, `get_host`, `download_url`, `upload_url`,
   `fork`, `create_snapshot`, `list_snapshots`, `delete_snapshot`, `get_metrics`, `get_mcp_url`,
   `get_mcp_token`. At e2b 2.67 also `set_paused_retention`.
 - Arguments: each argument with a value that is not `None` and not the SDK's default, except the
-  ones below. An empty container is a value: `network={}` and `metadata={}` raise
-  (`update_network({})` is the allow-all update of [Network](#network)). At e2b 2.63 that
-  refuses `metadata`, `secure`, `mcp`, `iam`, `lifecycle`, `volume_mounts` and `idempotency_key`
+  ones below. An empty container is a value: `network={}` and `mcp={}` raise
+  (`update_network({})` is the allow-all update of [Network](#network)). At e2b 2.65 that
+  refuses `secure`, `mcp`, `iam`, `lifecycle`, `volume_mounts` and `idempotency_key`
   of `create`, and the shapes of `allow_internet_access`, `network` and `update_network` that
-  [Network](#network) does not map; `on_resume="reboot"` of `connect`;
+  [Network](#network) does not map; `order`, `SandboxQuery.started_after` and
+  `SandboxQuery.template` of `list`; `on_resume="reboot"` of `connect`;
   `mode="filesystem"`, `keep_memory=False` and `strict=True` of `pause`; and the options `domain`,
   `api_url`, `headers`, `api_headers`, `proxy`, `retries` and `debug=True`.
-- Accepted: `template`, `timeout`, `envs`, `logger`, and the mapped shapes of
-  `allow_internet_access` and `network` of `create`; the mapped shapes of `update_network`;
-  `timeout` and `logger` of `connect`; `keep_memory=True` and `mode="full"` of `pause`; and the
-  options `request_timeout`, `sandbox_url`, `http_version`, `debug=False`, `api_key` and
-  `validate_api_key`.
+- Accepted: `template`, `timeout`, `metadata`, `envs`, `logger`, and the mapped shapes of
+  `allow_internet_access` and `network` of `create`; `query` (`metadata` and `state`), `limit` and
+  `next_token` of `list`; the mapped shapes of `update_network`; `timeout` and `logger` of
+  `connect`; `keep_memory=True` and `mode="full"` of `pause`; and the options `request_timeout`,
+  `sandbox_url`, `http_version`, `debug=False`, `api_key` and `validate_api_key`.
 
-`e2b` is held to `>=2.63,<3`. A newer 2.x cannot widen what the classes do: a new method or a new
+`e2b` is held to `>=2.65,<3`. A newer 2.x cannot widen what the classes do: a new method or a new
 argument is refused, and the SDK object holds no API key and an API address that does not resolve
 (`ate-env-e2b.invalid`), thus an SDK code path that the classes do not map cannot reach E2B.
 A weekly job (`.github/workflows/e2b-drift.yaml`, `hack/ci/e2b-drift.sh`) runs these tests and the
@@ -221,10 +269,13 @@ a required check.
 
 - `make ci-e2b` runs the unit tests against a fake `ate-env-api` with a fake envd for `/health`,
   `/init` and one process start: the lifecycle, the cleanup, the deadlines, the refusals, the
-  egress policy of `create` and `update_network`, and the structure of the classes. No command, file or PTY call runs there.
+  egress policy of `create` and `update_network`, `metadata`, `Sandbox.list`, and the structure of
+  the classes and paginators. No command, file or PTY call runs there.
 - The Kind E2E job runs [`tests/test_sandbox_e2e.py`](./tests/test_sandbox_e2e.py) on a cluster,
   under gVisor, through the port proxy on plaintext HTTP/1.1, with the public SDK calls only:
   - `create` with `envs`, and the `with` block;
+  - `create` with `metadata`, `get_info` for `metadata`, and `Sandbox.list` paging by `metadata`
+    and `state`;
   - `commands.run` with its output, exit code, callbacks, `envs=`, `cwd=` and `user=`, also a user
     whose home is missing; a background command with `wait`, `list` and `kill`; streamed stdin;
   - a PTY with input, output and `kill`;

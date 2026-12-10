@@ -22,6 +22,7 @@ that one import line is the only change to a program.
 """
 
 from e2b import (
+    AsyncSandboxPaginator,
     AuthenticationException,
     CommandExitException,
     CommandHandle,
@@ -43,6 +44,8 @@ from e2b import (
     SandboxInfo,
     SandboxNotFoundException,
     SandboxNotRunningException,
+    SandboxPaginator,
+    SandboxQuery,
     SandboxState,
     SandboxUnreachableException,
     Stderr,
@@ -59,6 +62,7 @@ from .sandbox_async import AsyncSandbox
 
 __all__ = [
     "AsyncSandbox",
+    "AsyncSandboxPaginator",
     "AuthenticationException",
     "CommandExitException",
     "CommandHandle",
@@ -81,6 +85,8 @@ __all__ = [
     "SandboxInfo",
     "SandboxNotFoundException",
     "SandboxNotRunningException",
+    "SandboxPaginator",
+    "SandboxQuery",
     "SandboxState",
     "SandboxUnreachableException",
     "Stderr",

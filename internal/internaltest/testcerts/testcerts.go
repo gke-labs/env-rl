@@ -99,14 +99,25 @@ func (a *Authority) Server(t testing.TB, dnsNames ...string) tls.Certificate {
 // bundle the kubelet projects.
 func (a *Authority) ClientBundle(t testing.TB, spiffeID string) []byte {
 	t.Helper()
-	id, err := url.Parse(spiffeID)
-	if err != nil {
-		t.Fatal(err)
+	return a.ClientBundleURIs(t, spiffeID)
+}
+
+// ClientBundleURIs is ClientBundle with uris as the URI SANs, in order: none,
+// one or more.
+func (a *Authority) ClientBundleURIs(t testing.TB, uris ...string) []byte {
+	t.Helper()
+	var ids []*url.URL
+	for _, u := range uris {
+		id, err := url.Parse(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
 	}
 	key := newKey(t)
 	tmpl := &x509.Certificate{
 		SerialNumber: serial(t),
-		URIs:         []*url.URL{id},
+		URIs:         ids,
 		NotBefore:    time.Now().Add(-time.Minute),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,

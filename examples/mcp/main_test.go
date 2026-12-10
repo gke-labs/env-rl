@@ -42,7 +42,7 @@ func authedMCPServer(t *testing.T, token string) (*httptest.Server, func() []str
 		mu.Lock()
 		seen = append(seen, r.Header.Get("Authorization"))
 		mu.Unlock()
-		auth.WrapHTTP(handler).ServeHTTP(w, r)
+		apiservice.NewAuthenticator(auth, false).WrapHTTP(handler).ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
 	return srv, func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), seen...) }

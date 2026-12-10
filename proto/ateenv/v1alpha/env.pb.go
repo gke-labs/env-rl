@@ -342,7 +342,10 @@ type Environment struct {
 	// object (EM-D). GetEnvironment and ListEnvironments report the informer's
 	// copy of the replica that answers, which follows a write on another
 	// replica after a short delay.
-	Labels        map[string]string `protobuf:"bytes,9,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Labels map[string]string `protobuf:"bytes,9,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Control-plane crash message when status is ENVIRONMENT_STATUS_CRASHED;
+	// empty in all other states.
+	CrashReason   string `protobuf:"bytes,10,opt,name=crash_reason,json=crashReason,proto3" json:"crash_reason,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -438,6 +441,13 @@ func (x *Environment) GetLabels() map[string]string {
 		return x.Labels
 	}
 	return nil
+}
+
+func (x *Environment) GetCrashReason() string {
+	if x != nil {
+		return x.CrashReason
+	}
+	return ""
 }
 
 // Request to create and start a new environment.
@@ -3361,7 +3371,7 @@ const file_proto_ateenv_v1alpha_env_proto_rawDesc = "" +
 	"\x1eproto/ateenv/v1alpha/env.proto\x12\x0eateenv.v1alpha\x1a\x1egoogle/protobuf/duration.proto\x1a\x1bgoogle/protobuf/empty.proto\x1a\x1fgoogle/protobuf/timestamp.proto\":\n" +
 	"\bTemplate\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x1a\n" +
-	"\batespace\x18\x02 \x01(\tR\batespace\"\xd1\x04\n" +
+	"\batespace\x18\x02 \x01(\tR\batespace\"\xf4\x04\n" +
 	"\vEnvironment\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1a\n" +
 	"\batespace\x18\x02 \x01(\tR\batespace\x124\n" +
@@ -3373,7 +3383,9 @@ const file_proto_ateenv_v1alpha_env_proto_rawDesc = "" +
 	"createTime\x12;\n" +
 	"\vexpire_time\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"expireTime\x12?\n" +
-	"\x06labels\x18\t \x03(\v2'.ateenv.v1alpha.Environment.LabelsEntryR\x06labels\x1aA\n" +
+	"\x06labels\x18\t \x03(\v2'.ateenv.v1alpha.Environment.LabelsEntryR\x06labels\x12!\n" +
+	"\fcrash_reason\x18\n" +
+	" \x01(\tR\vcrashReason\x1aA\n" +
 	"\x13WorkerSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a9\n" +

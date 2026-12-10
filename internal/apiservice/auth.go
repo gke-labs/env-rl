@@ -17,6 +17,7 @@ package apiservice
 import (
 	"context"
 	"crypto/subtle"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
@@ -28,16 +29,20 @@ import (
 	"unicode"
 
 	"github.com/agent-substrate/env/internal/portproxy"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
-// BearerAuth authenticates incoming gRPC and HTTP callers against an expected
-// bearer token, loaded either from a static string or from a token file. The
-// file is read again when it changes, so rotated Secret mounts take effect
-// without a restart.
+// BearerAuth checks callers' bearer tokens against the static token, loaded
+// either from a static string or from a token file, for the Authenticator.
+// The file is read again when it changes, so rotated Secret mounts take
+// effect without a restart.
 type BearerAuth struct {
 	token     string
 	tokenFile string
@@ -155,44 +160,305 @@ func (a *BearerAuth) CheckCapability(capability, atespace, id string, port int) 
 	return nil
 }
 
-func (a *BearerAuth) authorizeContext(ctx context.Context) error {
-	md, ok := metadata.FromIncomingContext(ctx)
-	if !ok {
-		return status.Error(codes.Unauthenticated, "missing or invalid bearer token")
-	}
-	vals := md.Get("authorization")
-	if len(vals) == 0 {
-		return status.Error(codes.Unauthenticated, "missing or invalid bearer token")
-	}
-	return a.checkHeader(vals[0])
+// The principals of the callers that the static token or no authenticator
+// let in. A client certificate gives "mtls:" and its SPIFFE ID.
+// PrincipalAnonymous is used on gRPC and MCP; the port proxy leaves
+// Options.Authenticate unset when no authenticator is enabled.
+const (
+	PrincipalStaticToken = "token:static"
+	PrincipalAnonymous   = "anonymous"
+	mtlsPrincipalPrefix  = "mtls:"
+
+	spiffeSchemePrefix = "spiffe://"
+	maxSPIFFEIDLen     = 2048
+	maxTrustDomainLen  = 255
+)
+
+// attrEnduserID is the OpenTelemetry attribute of the caller's principal on
+// the server span (CA-37).
+const attrEnduserID = attribute.Key("enduser.id")
+
+// errUnauthenticated is what a caller gets for any credential that no
+// authenticator accepts. The message is the one of the static token check,
+// thus a caller learns nothing about which authenticators are on.
+var errUnauthenticated = status.Error(codes.Unauthenticated, "missing or invalid bearer token")
+
+type principalKey struct{}
+
+// PrincipalFromContext returns the principal that the Authenticator gave the
+// request of ctx.
+func PrincipalFromContext(ctx context.Context) (string, bool) {
+	p, ok := ctx.Value(principalKey{}).(string)
+	return p, ok
 }
 
-// UnaryInterceptor returns a gRPC UnaryServerInterceptor that enforces
-// Authorization: Bearer <token>.
-func (a *BearerAuth) UnaryInterceptor() grpc.UnaryServerInterceptor {
+// Authenticator is the authenticator chain of gRPC, MCP and the port proxy.
+// It returns the principal of a request: "mtls:<SPIFFE ID>" for a verified
+// client certificate, "token:static" for the static token, and "anonymous"
+// on gRPC and MCP without an authenticator.
+type Authenticator struct {
+	token       *BearerAuth // nil without -auth-token-file
+	clientCerts bool        // -tls-client-ca-file: the listener verifies client certificates
+	refusals    refusalLog
+}
+
+// NewAuthenticator returns the chain of token, nil without a static token,
+// and of the client certificates that the listener verifies when
+// clientCerts is set.
+func NewAuthenticator(token *BearerAuth, clientCerts bool) *Authenticator {
+	return &Authenticator{token: token, clientCerts: clientCerts}
+}
+
+// Enabled reports whether a has an authenticator. Without one, each request
+// is "anonymous".
+func (a *Authenticator) Enabled() bool {
+	return a.token != nil || a.clientCerts
+}
+
+// Authenticate returns the principal of a request. state is the TLS state of
+// its connection, nil in plaintext, and authorization holds the values of
+// its API credential (Authorization on gRPC and MCP). A client certificate
+// next to an API credential is refused (CA-14). Without a certificate the
+// first credential value goes to the static token.
+func (a *Authenticator) Authenticate(state *tls.ConnectionState, authorization []string) (string, error) {
+	return a.authenticate(state, authorization, "")
+}
+
+func (a *Authenticator) authenticate(state *tls.ConnectionState, authorization []string, remoteAddr string) (string, error) {
+	if a.clientCerts && state != nil && len(state.PeerCertificates) > 0 {
+		if len(authorization) > 0 {
+			a.refusals.log("a client certificate next to an API credential", remoteAddr)
+			return "", errUnauthenticated
+		}
+		p, ok := mtlsPrincipal(state)
+		if !ok {
+			a.refusals.log("a client certificate without exactly one URI SAN that is a SPIFFE ID", remoteAddr)
+			return "", errUnauthenticated
+		}
+		return p, nil
+	}
+	if !a.Enabled() {
+		return PrincipalAnonymous, nil
+	}
+	if a.token == nil {
+		return "", errUnauthenticated
+	}
+	var value string
+	if len(authorization) > 0 {
+		value = authorization[0]
+	}
+	if err := a.token.checkHeader(value); err != nil {
+		return "", err
+	}
+	return PrincipalStaticToken, nil
+}
+
+// mtlsPrincipal returns "mtls:" and the SPIFFE ID of the verified leaf
+// certificate of state. The leaf must have exactly one URI SAN, a valid
+// SPIFFE ID with a non-empty path (CA-5): spiffe://<trust-domain>/<path>, at
+// most 2,048 bytes, trust domain of 1 to 255 bytes using a-z, 0-9, ., - and
+// _ (no port or user info), non-empty path segments using ASCII letters,
+// digits, ., - and _ with no "." or ".." segment, and no query or fragment.
+// Thus one identity has one principal string. No other field names a
+// principal.
+func mtlsPrincipal(state *tls.ConnectionState) (string, bool) {
+	uris := state.PeerCertificates[0].URIs
+	if len(uris) != 1 {
+		return "", false
+	}
+	u := uris[0]
+	if u.Scheme != "spiffe" || u.Opaque != "" || u.User != nil ||
+		u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", false
+	}
+	s := u.String()
+	if !validSPIFFEID(s) {
+		return "", false
+	}
+	return mtlsPrincipalPrefix + s, true
+}
+
+func validSPIFFEID(id string) bool {
+	if len(id) > maxSPIFFEIDLen || !strings.HasPrefix(id, spiffeSchemePrefix) {
+		return false
+	}
+	rest := id[len(spiffeSchemePrefix):]
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 || slash > maxTrustDomainLen {
+		return false
+	}
+	td, path := rest[:slash], rest[slash:]
+	for i := 0; i < len(td); i++ {
+		if !isTrustDomainByte(td[i]) {
+			return false
+		}
+	}
+	segStart := 1
+	for i := 1; i <= len(path); i++ {
+		if i == len(path) || path[i] == '/' {
+			seg := path[segStart:i]
+			if seg == "" || seg == "." || seg == ".." {
+				return false
+			}
+			segStart = i + 1
+			continue
+		}
+		if !isPathSegmentByte(path[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isTrustDomainByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+}
+
+func isPathSegmentByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_'
+}
+
+// refusalLog logs why the Authenticator refused a request, at most once per
+// second per reason. The caller gets the same message for each reason.
+type refusalLog struct {
+	mu   sync.Mutex
+	last map[string]time.Time
+}
+
+func (l *refusalLog) log(reason, remoteAddr string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	if now.Sub(l.last[reason]) < time.Second {
+		return
+	}
+	if l.last == nil {
+		l.last = map[string]time.Time{}
+	}
+	l.last[reason] = now
+	if remoteAddr != "" {
+		log.Printf("apiservice: refused caller %s: %s", remoteAddr, reason)
+		return
+	}
+	log.Printf("apiservice: refused a caller: %s", reason)
+}
+
+// AuthenticatePortProxy is portproxy.Options.Authenticate: credential is the
+// API credential the proxy found in r, empty when it found none.
+func (a *Authenticator) AuthenticatePortProxy(r *http.Request, credential string) (string, error) {
+	var authorization []string
+	if credential != "" {
+		authorization = []string{credential}
+	}
+	return a.authenticate(r.TLS, authorization, r.RemoteAddr)
+}
+
+// CheckCapability is portproxy.Options.AuthenticateCapability. A port
+// capability is keyed with the static token and authenticates as
+// "token:static". Without a static token every capability is refused.
+func (a *Authenticator) CheckCapability(capability, atespace, id string, port int) (string, error) {
+	if a.token == nil {
+		return "", status.Error(codes.Unauthenticated, "invalid port capability")
+	}
+	if err := a.token.CheckCapability(capability, atespace, id, port); err != nil {
+		return "", err
+	}
+	return PrincipalStaticToken, nil
+}
+
+// CheckForwardedAuthorization is portproxy.Options.CheckForwardedAuthorization.
+// It refuses value, an Authorization credential the port proxy would forward
+// to a daemon, when it is the static token, as "Bearer <token>" or bare, so
+// that the token never reaches code in an environment (CA-13). The
+// comparisons run in constant time.
+func (a *Authenticator) CheckForwardedAuthorization(value string) error {
+	if a.token == nil {
+		return nil
+	}
+	want, err := a.token.expectedToken()
+	if err != nil {
+		log.Printf("apiservice: verifying a forwarded Authorization: %v", err)
+		return errVerify
+	}
+	bearer, _ := bearerToken(value)
+	if subtle.ConstantTimeCompare([]byte(bearer), []byte(want)) == 1 ||
+		subtle.ConstantTimeCompare([]byte(strings.TrimSpace(value)), []byte(want)) == 1 {
+		return errUnauthenticated
+	}
+	return nil
+}
+
+// peerTLSAndAddr returns the TLS state and remote address of the gRPC call
+// of ctx. grpc-go sets both for calls served through ServeHTTP too.
+func peerTLSAndAddr(ctx context.Context) (*tls.ConnectionState, string) {
+	p, ok := peer.FromContext(ctx)
+	if !ok {
+		return nil, ""
+	}
+	var addr string
+	if p.Addr != nil {
+		addr = p.Addr.String()
+	}
+	info, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok {
+		return nil, addr
+	}
+	return &info.State, addr
+}
+
+// authenticateContext authenticates the gRPC call of ctx and returns ctx
+// with its principal. The principal also goes on the server span as
+// enduser.id (CA-37).
+func (a *Authenticator) authenticateContext(ctx context.Context) (context.Context, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	tlsState, remoteAddr := peerTLSAndAddr(ctx)
+	principal, err := a.authenticate(tlsState, md.Get("authorization"), remoteAddr)
+	if err != nil {
+		return nil, err
+	}
+	trace.SpanFromContext(ctx).SetAttributes(attrEnduserID.String(principal))
+	return context.WithValue(ctx, principalKey{}, principal), nil
+}
+
+// UnaryInterceptor returns a gRPC UnaryServerInterceptor that authenticates
+// each call and puts its principal in the handler's context.
+func (a *Authenticator) UnaryInterceptor() grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		if err := a.authorizeContext(ctx); err != nil {
+		ctx, err := a.authenticateContext(ctx)
+		if err != nil {
 			return nil, err
 		}
 		return handler(ctx, req)
 	}
 }
 
-// StreamInterceptor returns a gRPC StreamServerInterceptor that enforces
-// Authorization: Bearer <token>.
-func (a *BearerAuth) StreamInterceptor() grpc.StreamServerInterceptor {
+// StreamInterceptor returns a gRPC StreamServerInterceptor that
+// authenticates each call and puts its principal in the handler's context.
+func (a *Authenticator) StreamInterceptor() grpc.StreamServerInterceptor {
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		if err := a.authorizeContext(ss.Context()); err != nil {
+		ctx, err := a.authenticateContext(ss.Context())
+		if err != nil {
 			return err
 		}
-		return handler(srv, ss)
+		return handler(srv, &principalStream{ServerStream: ss, ctx: ctx})
 	}
 }
 
-// WrapHTTP wraps next with HTTP middleware that enforces Authorization: Bearer <token>.
-func (a *BearerAuth) WrapHTTP(next http.Handler) http.Handler {
+// principalStream is a ServerStream whose context carries the principal.
+type principalStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *principalStream) Context() context.Context { return s.ctx }
+
+// WrapHTTP wraps next with HTTP middleware that authenticates each request
+// with its Authorization header and puts its principal in the request's
+// context. A refused request gets 401.
+func (a *Authenticator) WrapHTTP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := a.checkHeader(r.Header.Get("Authorization")); err != nil {
+		principal, err := a.authenticate(r.TLS, r.Header.Values("Authorization"), r.RemoteAddr)
+		if err != nil {
 			if status.Code(err) == codes.Internal {
 				http.Error(w, "internal error", http.StatusInternalServerError)
 				return
@@ -201,6 +467,6 @@ func (a *BearerAuth) WrapHTTP(next http.Handler) http.Handler {
 			http.Error(w, "missing or invalid bearer token", http.StatusUnauthorized)
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, principal)))
 	})
 }

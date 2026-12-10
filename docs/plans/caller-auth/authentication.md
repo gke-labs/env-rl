@@ -86,10 +86,11 @@ exits at start with an error that names both flags (`CA-32`, `CA-33`), as
 [authorization.md](./authorization.md#default-on-upgrade) explains.
 
 1. **Client certificate.** With `-tls-client-ca-file`, the TLS layer asks for a client certificate
-   and verifies one when the client sends it (`tls.VerifyClientCertIfGiven`). A client that sends no
-   certificate still completes the handshake, so token and OIDC callers share the listener. A
-   certificate that does not chain to the bundle fails the handshake. The server reloads the bundle
-   on change, as it reloads the serving certificate.
+   and verifies one when the client sends it, as `tls.VerifyClientCertIfGiven` does, against the
+   bundle as it is at the handshake. A client that sends no certificate still completes the
+   handshake, so token and OIDC callers share the listener. A certificate that does not chain to the
+   bundle fails the handshake. The server reloads the bundle on change, as it reloads the serving
+   certificate.
    - The principal is `mtls:` and the leaf's URI SAN, which must be one `spiffe://` URI. A verified
      certificate with no SPIFFE ID, or with more than one URI SAN, gets `Unauthenticated` (`CA-5`).
      The podidentity signer writes exactly one.

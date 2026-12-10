@@ -150,19 +150,24 @@ func checkPortProxyHostSuffix(suffix, atenetConnect string, serviceHosts, allowe
 
 // checkListenerFlags checks the TLS and opt-in flags of the -listen listener
 // before the server starts and returns the start warnings to log. The TLS
-// files come as a pair (CA-1), -insecure-plaintext excludes -tls-cert-file
-// (CA-3) and -insecure-no-auth excludes -auth-token-file (CA-4). A loopback
+// files come as a pair (CA-1), -tls-client-ca-file needs them (CA-5),
+// -insecure-plaintext excludes -tls-cert-file (CA-3) and -insecure-no-auth
+// excludes -auth-token-file and -tls-client-ca-file (CA-4). A loopback
 // address gets no warning: nothing off the host reaches it. Elsewhere,
 // plaintext and no authentication each get a warning unless the matching
 // -insecure-* flag asks for them by name.
-func checkListenerFlags(listen, certFile, keyFile, authTokenFile string, insecurePlaintext, insecureNoAuth bool) ([]string, error) {
+func checkListenerFlags(listen, certFile, keyFile, clientCAFile, authTokenFile string, insecurePlaintext, insecureNoAuth bool) ([]string, error) {
 	switch {
 	case (certFile == "") != (keyFile == ""):
 		return nil, errors.New("-tls-cert-file and -tls-key-file must be set together")
+	case clientCAFile != "" && certFile == "":
+		return nil, errors.New("-tls-client-ca-file needs -tls-cert-file and -tls-key-file")
 	case insecurePlaintext && certFile != "":
 		return nil, errors.New("-insecure-plaintext cannot be set with -tls-cert-file")
 	case insecureNoAuth && authTokenFile != "":
 		return nil, errors.New("-insecure-no-auth cannot be set with -auth-token-file")
+	case insecureNoAuth && clientCAFile != "":
+		return nil, errors.New("-insecure-no-auth cannot be set with -tls-client-ca-file")
 	}
 	if isLoopbackAddr(listen) {
 		return nil, nil
@@ -171,16 +176,33 @@ func checkListenerFlags(listen, certFile, keyFile, authTokenFile string, insecur
 	if certFile == "" && !insecurePlaintext {
 		warnings = append(warnings, fmt.Sprintf("WARNING: listening on %s without -tls-cert-file; the caller token and all environment data travel in plaintext. Set -tls-cert-file and -tls-key-file, or -insecure-plaintext to serve plaintext on purpose", listen))
 	}
-	if authTokenFile == "" && !insecureNoAuth {
+	if authTokenFile == "" && clientCAFile == "" && !insecureNoAuth {
 		warnings = append(warnings, fmt.Sprintf("WARNING: listening on %s without -auth-token-file; all gRPC, MCP and port-proxy callers are unauthenticated. Set -auth-token-file, or -insecure-no-auth to serve them on purpose", listen))
 	}
 	return warnings, nil
+}
+
+// checkAuthzPolicy refuses -tls-client-ca-file without -authz-policy-file
+// (CA-32): without a policy, each mTLS caller could use every atespace. This
+// release has no -authz-policy-file yet, thus it serves no mTLS callers.
+func checkAuthzPolicy(clientCAFile string) error {
+	if clientCAFile != "" {
+		return errors.New("-tls-client-ca-file needs -authz-policy-file, which this release does not have yet; remove -tls-client-ca-file")
+	}
+	return nil
 }
 
 // otelServiceName is the OpenTelemetry service.name of the API server's spans.
 const otelServiceName = "ate-env-api"
 
 func main() {
+	serveAPI(true)
+}
+
+// serveAPI is main. requireAuthzPolicy turns on the start check of CA-32.
+// main always sets it. The tests of the mTLS authenticator start the server
+// without it, until -authz-policy-file exists.
+func serveAPI(requireAuthzPolicy bool) {
 	var (
 		listen            = flag.String("listen", "0.0.0.0:7777", "address to serve the API on")
 		ateapi            = flag.String("ateapi", ate.DefaultControlAddr, "address of the ateapi gRPC control plane")
@@ -205,8 +227,9 @@ func main() {
 		authTokenFile     = flag.String("auth-token-file", "", "file with a bearer token required from gRPC, MCP and port-proxy callers; re-read when the file changes")
 		tlsCertFile       = flag.String("tls-cert-file", "", "PEM certificate chain the -listen listener presents; with -tls-key-file, gRPC, MCP, the port proxy and /healthz are served over TLS 1.2 or later. The files are checked at every handshake and parsed again when they change, so a rotation needs no restart; a change that does not load keeps the last good certificate. Empty (the default) serves plaintext")
 		tlsKeyFile        = flag.String("tls-key-file", "", "PEM private key of -tls-cert-file; it can be the same file when that file holds both. Required with -tls-cert-file")
+		tlsClientCAFile   = flag.String("tls-client-ca-file", "", "PEM trust bundle for client certificates; it turns on the mTLS authenticator and needs -tls-cert-file. The listener requests a client certificate, a client may send none, and one that does not chain to the bundle fails the handshake. A certificate with exactly one URI SAN, a valid spiffe:// ID, authenticates as mtls:<that URI>; a request with it must carry no other API credential. The file is checked at every handshake and parsed again when it changes, keeping the last good bundle on a parse error; open connections keep their principal until they close, with no CRL or OCSP check. Needs -authz-policy-file, which this release does not have yet, thus the server does not start with it")
 		insecurePlaintext = flag.Bool("insecure-plaintext", false, "serve plaintext on a non-loopback -listen address on purpose: silences the start warning. An error with -tls-cert-file")
-		insecureNoAuth    = flag.Bool("insecure-no-auth", false, "serve gRPC, MCP and port-proxy callers without authentication on a non-loopback -listen address on purpose: silences the start warning. An error with -auth-token-file")
+		insecureNoAuth    = flag.Bool("insecure-no-auth", false, "serve gRPC, MCP and port-proxy callers without authentication on a non-loopback -listen address on purpose: silences the start warning. An error with -auth-token-file or -tls-client-ca-file")
 		wakeBudget        = flag.Duration("wake-budget", apiservice.DefaultWakeBudget, "how long a guest gRPC call waits for a suspended environment to wake before failing; cold image pulls, cross-region snapshot reads and the template's wakeup probe exceed the router's own hold of about 10 s. A port-proxy request waits on the router instead and gets 503 with Retry-After while the wake goes on; this budget applies to it only when the router refuses the tunnel itself")
 		wakeRunningBudget = flag.Duration("wake-running-budget", apiservice.DefaultWakeRunningBudget, "how long a guest call waits when the environment is already RUNNING but the router still answers Unavailable (guest not yet listening vs. path down)")
 		wakeStateReadCap  = flag.Duration("wake-state-read-cap", apiservice.DefaultWakeStateReadCap, "how long a control-plane state read may take during a wake before being cut; slower reads leave the state unknown and the wait probes again; 0 or less means the default")
@@ -242,9 +265,14 @@ func main() {
 	if err := checkEnvironmentStoreFlags(*environmentStore, *storeQPS, *storeBurst); err != nil {
 		log.Fatal(err)
 	}
-	listenerWarnings, err := checkListenerFlags(*listen, *tlsCertFile, *tlsKeyFile, *authTokenFile, *insecurePlaintext, *insecureNoAuth)
+	listenerWarnings, err := checkListenerFlags(*listen, *tlsCertFile, *tlsKeyFile, *tlsClientCAFile, *authTokenFile, *insecurePlaintext, *insecureNoAuth)
 	if err != nil {
 		log.Fatal(err)
+	}
+	if requireAuthzPolicy {
+		if err := checkAuthzPolicy(*tlsClientCAFile); err != nil {
+			log.Fatal(err)
+		}
 	}
 	for _, w := range listenerWarnings {
 		log.Print(w)
@@ -253,6 +281,11 @@ func main() {
 	if *tlsCertFile != "" {
 		if listenerTLS, err = routertls.ServingConfig(*tlsCertFile, *tlsKeyFile, log.Printf); err != nil {
 			log.Fatalf("-tls-cert-file and -tls-key-file: %v", err)
+		}
+	}
+	if *tlsClientCAFile != "" {
+		if err := routertls.VerifyClientCertificates(listenerTLS, *tlsClientCAFile, log.Printf); err != nil {
+			log.Fatalf("-tls-client-ca-file: %v", err)
 		}
 	}
 	if *egressCacheTTL < 0 {
@@ -287,13 +320,14 @@ func main() {
 		log.Fatalf("%v", err)
 	}
 
-	var callerAuth *apiservice.BearerAuth
+	var staticToken *apiservice.BearerAuth
 	if *authTokenFile != "" {
-		callerAuth, err = apiservice.NewBearerAuthFromFile(*authTokenFile)
+		staticToken, err = apiservice.NewBearerAuthFromFile(*authTokenFile)
 		if err != nil {
 			log.Fatalf("loading --auth-token-file: %v", err)
 		}
 	}
+	callerAuth := apiservice.NewAuthenticator(staticToken, *tlsClientCAFile != "")
 	if *enableTracing {
 		shutdown, err := telemetry.SetupOTel(context.Background(), otelServiceName)
 		if err != nil {
@@ -400,10 +434,7 @@ func main() {
 	ateenvv1alpha.RegisterProcessServiceServer(grpcServer, apisvc)
 	ateenvv1alpha.RegisterFileSystemServiceServer(grpcServer, apisvc)
 
-	mcpHandler := mcp.NewHandler(client)
-	if callerAuth != nil {
-		mcpHandler = callerAuth.WrapHTTP(mcpHandler)
-	}
+	mcpHandler := callerAuth.WrapHTTP(mcp.NewHandler(client))
 
 	var metricsSrv *http.Server
 	var metricsErr <-chan error
@@ -651,8 +682,9 @@ func newEnvironmentStore(ctx context.Context, qps float64, burst int) (*envstore
 
 // grpcServerOptions returns the interceptor chain of the API's gRPC server.
 // Authentication runs first, so an unauthenticated caller learns nothing from
-// the unknown-field check. callerAuth is nil when no token is required.
-func grpcServerOptions(callerAuth *apiservice.BearerAuth, metrics *telemetry.Metrics, tracing bool) []grpc.ServerOption {
+// the unknown-field check. It puts the caller's principal in the context and
+// on the server span of tracing.
+func grpcServerOptions(callerAuth *apiservice.Authenticator, metrics *telemetry.Metrics, tracing bool) []grpc.ServerOption {
 	var opts []grpc.ServerOption
 	if tracing {
 		opts = append(opts, grpc.StatsHandler(otelgrpc.NewServerHandler()))
@@ -664,10 +696,8 @@ func grpcServerOptions(callerAuth *apiservice.BearerAuth, metrics *telemetry.Met
 		unary = append(unary, metrics.UnaryServerInterceptor())
 		stream = append(stream, metrics.StreamServerInterceptor())
 	}
-	if callerAuth != nil {
-		unary = append(unary, callerAuth.UnaryInterceptor())
-		stream = append(stream, callerAuth.StreamInterceptor())
-	}
+	unary = append(unary, callerAuth.UnaryInterceptor())
+	stream = append(stream, callerAuth.StreamInterceptor())
 	unary = append(unary, unknownfields.UnaryServerInterceptor())
 	stream = append(stream, unknownfields.StreamServerInterceptor())
 	return append(opts, grpc.ChainUnaryInterceptor(unary...), grpc.ChainStreamInterceptor(stream...))
@@ -717,13 +747,15 @@ func newHTTPServer(addr string, handler http.Handler, maxStreams int, tlsConfig 
 // portProxyOptions adds what the port proxy takes from the API server to
 // base: the state read that makes a crashed or deleted environment fail at
 // once, the wake wait that holds a request with X-Env-Wake-Wait, and the
-// caller check when -auth-token-file is set.
-func portProxyOptions(base portproxy.Options, apisvc *apiservice.Server, callerAuth *apiservice.BearerAuth) portproxy.Options {
+// caller checks of callerAuth when it has an authenticator
+// (-auth-token-file or -tls-client-ca-file).
+func portProxyOptions(base portproxy.Options, apisvc *apiservice.Server, callerAuth *apiservice.Authenticator) portproxy.Options {
 	base.ActorState = apisvc.ActorState
 	base.Wake = apisvc.Wake
-	if callerAuth != nil {
-		base.Authenticate = callerAuth.Check
+	if callerAuth.Enabled() {
+		base.Authenticate = callerAuth.AuthenticatePortProxy
 		base.AuthenticateCapability = callerAuth.CheckCapability
+		base.CheckForwardedAuthorization = callerAuth.CheckForwardedAuthorization
 	}
 	return base
 }

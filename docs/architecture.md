@@ -103,8 +103,8 @@ from inside the environment).
 ### HTTP surfaces on `ate-env-api` (`internal/mcp`, `internal/portproxy`, `internal/hostcheck`)
 
 - **`internal/hostcheck`**: Wraps `/healthz`, `/v1alpha/envs/{id}/mcp`, and the port proxy against
-  DNS-rebinding (`WrapFor` restricts port-proxy hostname routes to the proxy); gRPC uses
-  `BearerAuth` interceptors.
+  DNS-rebinding (`WrapFor` restricts port-proxy hostname routes to the proxy); gRPC uses the
+  `apiservice.Authenticator` interceptors.
 - **`internal/mcp`**: Serves the Model Context Protocol endpoint at `POST /v1alpha/envs/{id}/mcp`.
   Translates tool calls into guest RPCs using pooled `ate.Client.DialGuest` connections.
 - **`internal/portproxy`**: Forwards HTTP/1.1 and WebSocket requests to actor ports via `atenet`
@@ -259,13 +259,17 @@ Key non-obvious points:
   running `ensureAwake` unless in `boundedAwakeCache` (`defaultAwakeCapacity`, `defaultAwakeTTL`,
   `-reactive-wake`). `atenet` wakes actors as `ensureAwake` polls `GetProcess("ate-env-wake-probe")`
   (`DefaultWakeBudget` 5m, `DefaultWakeRunningBudget` 20s `RUNNING`, `DefaultWakeStateReadCap` 5s).
-  On `-reactive-wake` `codes.Unavailable`, `boundedAwakeCache` evicts, and idempotent RPCs plus
-  `StartProcess` (`x-ate-env-guest-caps: start-request-id`, `StartProcessRequest.request_id`) retry
-  once (`SignalProcess` and old-guest `StartProcess` do not; `WriteProcessInput`, `WriteFile`, and
-  `Server.Wake` probe).
-- `ensureAwake` fails fast on unrecoverable states: `routertls.RejectedCertificate` or `CRASHED`
-  returns `codes.FailedPrecondition`, `DELETING` returns `codes.NotFound`, and sustained no-capacity
-  responses over a positive `WakeNoCapacityGrace` (`-wake-no-capacity-grace`) return
+  On `-reactive-wake` `codes.Unavailable`, `boundedAwakeCache` evicts and runs a bounded read-only
+  actor-state check (`fastPathUnavailableStateErr`, capped at `WakeStateReadCap` and `WakeBudget`)
+  before any wake probe (`WF-15`). `CRASHED` returns `codes.FailedPrecondition`
+  (`ate-env-start-failure: crashed`), and `DELETING` or `NotFound` returns `codes.NotFound`.
+  Otherwise idempotent RPCs plus `StartProcess` (`x-ate-env-guest-caps: start-request-id`,
+  `StartProcessRequest.request_id`) wake and retry once, while `SignalProcess` and old-guest
+  `StartProcess` return `Unavailable` (`WriteProcessInput`, `WriteFile`, and `Server.Wake` probe).
+- `ensureAwake` fails fast on unrecoverable states: `routertls.RejectedCertificate`, `CRASHED`, or a
+  transient state-read failure when the router error carries `"(got: ACTOR_STATE_CRASHED,"`
+  (`WF-17`) returns `codes.FailedPrecondition`. `DELETING` returns `codes.NotFound`, and sustained
+  no-capacity responses over a positive `WakeNoCapacityGrace` (`-wake-no-capacity-grace`) return
   `codes.ResourceExhausted`. Crash and no-capacity failures attach trailing metadata
   `StartFailureKey` (`ate-env-start-failure`: `"crashed"` or `"no-capacity"`).
 
@@ -296,7 +300,11 @@ Key non-obvious points:
   hostnames and the time waited), or after 60 seconds (1 second before the caller's deadline when
   that comes first) `DeadlineExceeded`. A guest that predates `NetworkService` gives
   `FailedPrecondition` at once. The policy stays written.
-- **Check**: `CheckEnvironmentEgress` forwards hostnames to `ResolveHosts` through `s.guestSession`,
+- **Check**: `CheckEnvironmentEgress` with empty `hostnames` returns `{}` after its existence check
+  without checking actor status or waking (`EG-34`). With non-empty `hostnames`, it inspects the
+  initial `GetActor` status and fails fast without calling `s.guestSession` when `CRASHED`
+  (`codes.FailedPrecondition` and `ate-env-start-failure: crashed`, `WF-16`) or `DELETING`
+  (`codes.NotFound`). Otherwise it forwards hostnames to `ResolveHosts` through `s.guestSession`,
   which wakes the environment. It checks DNS only, and connections opened before a change stay open
   ([enforcement.md](./plans/egress-policy/enforcement.md)).
 
@@ -338,9 +346,11 @@ Key non-obvious points:
 `sandboxenv-rl` defines four trust boundaries:
 
 1. **Client to `ate-env-api`**: `internal/hostcheck` protects local browser port-forwarding against
-   DNS rebinding across HTTP endpoints (`/healthz`, MCP, port proxy). When `-auth-token-file` is
-   configured, `BearerAuth` enforces constant-time bearer token validation on gRPC services and
-   authenticated HTTP routes (`GET /healthz` is exempt from auth).
+   DNS rebinding across HTTP endpoints (`/healthz`, MCP, port proxy). `apiservice.Authenticator`
+   gives each gRPC, MCP and port-proxy request a principal: `token:static` for the constant-time
+   checked token of `-auth-token-file`, `mtls:<SPIFFE ID>` for a client certificate of
+   `-tls-client-ca-file`, and `anonymous` on gRPC and MCP without either (`GET /healthz` is exempt
+   from auth).
 2. **`ate-env-api` to Substrate control plane**: Authenticated using optional Kubernetes
    ServiceAccount projected bearer tokens (`-ateapi-token-file`).
 3. **`ate-env-api` to actors**: Routed through `atenet` over mTLS using SPIFFE client certificates.

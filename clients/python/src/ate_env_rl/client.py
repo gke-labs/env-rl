@@ -111,6 +111,10 @@ _ENVIRONMENT_SERVICE = "ateenv.v1alpha.EnvironmentService"
 _INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
 
+# Match the server's control-plane receive limit so a full 1,000-item
+# ListEnvironments page of 4,096-byte crash reasons fits.
+_MAX_GRPC_RECV_BYTES = 32 * 1024 * 1024
+
 
 def _as_timedelta(value: float | timedelta) -> timedelta:
     """A duration argument, seconds or a timedelta, as a timedelta.
@@ -346,9 +350,10 @@ class Client:
 
         channel_options are gRPC channel arguments for a channel the client
         creates (for example ``("grpc.use_local_subchannel_pool", 1)`` to
-        give the channel its own TCP connection). They are ignored when
-        channel is given. Explicit ``channel_options`` entries come before
-        options from ``SUBSTRATE_ENV_TLS_*``, so an explicit
+        give the channel its own TCP connection). By default the client sets
+        ``grpc.max_receive_message_length`` to 32 MiB unless overridden here.
+        They are ignored when channel is given. Explicit ``channel_options``
+        entries come before options from ``SUBSTRATE_ENV_TLS_*``, so an explicit
         ``grpc.ssl_target_name_override`` wins over
         ``SUBSTRATE_ENV_TLS_SERVER_NAME``.
 
@@ -414,7 +419,9 @@ class Client:
             tls_options: list[tuple[str, Any]] = []
             if credentials is None:
                 credentials, tls_options = _tls_from_env(endpoint)
-            options = list(channel_options or []) + tls_options or None
+            options = list(channel_options or []) + tls_options
+            if not any(k == "grpc.max_receive_message_length" for k, _ in options):
+                options.insert(0, ("grpc.max_receive_message_length", _MAX_GRPC_RECV_BYTES))
             if credentials is not None:
                 self._channel = grpc.aio.secure_channel(
                     target, credentials, options=options, interceptors=interceptors or None
@@ -583,7 +590,7 @@ class Client:
         return self.env(created.id, atespace=created.atespace)
 
     async def get(self, id: str, *, atespace: str = DEFAULT_ATESPACE) -> EnvironmentInfo:
-        """Retrieve the status and configuration of an environment."""
+        """Retrieve the status, crash_reason, and configuration of an environment."""
         req = env_pb2.GetEnvironmentRequest(id=id, atespace=atespace)
         with self._rpc_span(
             "get_environment",

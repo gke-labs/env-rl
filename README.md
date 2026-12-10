@@ -452,8 +452,10 @@ parking budget) and, once the control plane reports the environment RUNNING, up 
 `--wake-running-budget` (default 20s). Both are flags of the `ate-env-api` binary; `ate-env manifest`
 does not set them, thus add them to the Deployment's arguments to change them. Each control-plane
 state read inside that wait is cut at `--wake-state-read-cap` (default 5s; a flag of the same binary).
-When the control plane answers slower than that, the state stays unknown, the crash and no-capacity
-fail-fasts do not fire, and the call fails with `Unavailable` at `--wake-budget`; raise the cap then. `--wake-budget` must
+When the control plane answers slower than that, the state stays unknown, the running fail-fast and
+control-plane crash reads do not fire (a router error carrying `"(got: ACTOR_STATE_CRASHED,"` still
+fails fast with `FailedPrecondition` and `ate-env-start-failure: crashed`), and the call fails with
+`Unavailable` at `--wake-budget`. Raise the cap then. `--wake-budget` must
 be longer than the image pull plus the template's wakeup-probe timeout (`ate-env manifest template
 --wakeup-timeout`), because the control plane reports RUNNING only after the probe passes. The 5m
 default covers the 120 s timeout of a `--sidecar-readyz` template plus three minutes for the pull;
@@ -463,10 +465,15 @@ fails a guest call at once with `NotFound`. To pool router gRPC connections and 
 wake probe on environments cached as awake, set `-router-pool-size` and `-reactive-wake`:
 `ate-env manifest --router-pool-size` and `--reactive-wake` render them, and
 `ATE_ENV_ROUTER_POOL_SIZE` and `ATE_ENV_REACTIVE_WAKE` in the Deployment environment set them when
-the server flags are absent. With `-reactive-wake`, if an environment is suspended
-outside that `ate-env-api` replica, idempotent calls and `StartProcess` (to a guest with
-`start-request-id`) wake and retry, while the first `SignalProcess` (or `StartProcess` to an older
-guest) evicts the cache entry and returns `Unavailable`.
+the server flags are absent. With `-reactive-wake`, if an environment fails on a
+cached fast-path call (`Unavailable`), `ate-env-api` evicts the cache entry and runs a bounded
+read-only actor-state check before any wake probe. `CRASHED` fails at once with `FailedPrecondition`
+(`ate-env-start-failure: crashed`), and `DELETING` or a deleted actor fails at once with `NotFound`.
+Otherwise, idempotent calls and `StartProcess` (to a guest with `start-request-id`) wake and
+retry, while `SignalProcess` and `StartProcess` to an older guest return `Unavailable` without
+replaying. If the control plane is slow or hangs, that state check can add up to
+`--wake-state-read-cap` (default 5s, or `--wake-budget` when smaller) before a fast-path
+`Unavailable` proceeds to wake or returns `Unavailable`.
 
 Two start failures also end the wait at once, because waiting cannot fix them, and mark the call's
 trailing metadata with `ate-env-start-failure`, so a client can retry the work on a fresh
@@ -474,7 +481,7 @@ environment instead of scoring it:
 
 | Failure | Status | `ate-env-start-failure` | When |
 |---|---|---|---|
-| The control plane moved the environment to CRASHED while it was waking | `FailedPrecondition`, with the control plane's crash reason | `crashed` | always |
+| The environment is `CRASHED` (during wake, fast-path check, or `CheckEnvironmentEgress` with hostnames) | `FailedPrecondition`, with the crash reason or router error | `crashed` | always |
 | No worker has room to run the environment | `ResourceExhausted` | `no-capacity` | only with `--wake-no-capacity-grace`, after the router has said so for that long |
 
 `--wake-no-capacity-grace` defaults to 0: a full fleet keeps waiting for the whole `--wake-budget`,
@@ -670,7 +677,7 @@ ate-env create node1 --template layered --rootfs-image docker.io/library/node@sh
 # Or keep the environment on the worker pools that carry a label (for example
 # the pools that already hold the image); ANDed with the template's selector.
 ate-env create t1 --rootfs-image docker.io/library/python@sha256:<digest> --worker-selector ate-env/domain=d0
-ate-env get t1    # template, status, the node it is on, the selector
+ate-env get t1    # template, status, crash reason when crashed, node, selector
 
 # Execute a shell command inside the environment.
 ate-env dev1 shell 'echo hello > /note.txt'
@@ -1183,8 +1190,8 @@ Manages the lifecycle of isolated execution environments (defined in [`proto/ate
 | RPC | Description |
 | --- | ----------- |
 | `CreateEnvironment` | Creates and starts a new environment actor from an ActorTemplate, or from a digest-pinned `rootfs_image` on top of one: the template becomes the base, the image the container, and the guest is mounted in as a read-only image volume. Optional `labels` (immutable key/value pairs, feature `labels`) and `time_to_live` (feature `time_to_live`) are written to the environment store when `--environment-store=configmaps` is enabled. An optional `egress_policy` is written as the actor's Substrate egress policy before `CreateEnvironment` returns, while the actor is suspended: each rule allows `http`, `https` (intercepted, the image must trust the egress gateway CA) or `tls_passthrough` to a list of hostnames on a list of ports, and a policy with no rules denies all egress. Without it, the server writes its default policy when it runs with `--default-egress-policy-file`, and else Substrate denies all egress. Advertised as feature `egress_policy` |
-| `GetEnvironment` | Retrieves environment details and status, the node it is on, its worker selector, its create time, its labels (`labels`) and, when it has one, its deadline (`expire_time`) |
-| `ListEnvironments` | Returns the environments of one atespace, one page per call: `page_size` (default 100; the server asks Substrate for at most 1000) and `page_token`, which is Substrate's token without `label_selector`. With `label_selector` (requires `--environment-store=configmaps`, feature `labels`), the server matches labels in the replica's informer in ascending environment ID order, fetches those actors from Substrate, and sets `next_page_token` to the last taken ID. An optional `statuses` filter applies to each page after the read, thus a page can be shorter than `page_size`, or empty, while `next_page_token` is set. `ate-env-api` reads only the atespaces that `--list-environments-atespaces` names (default `ate-env`; `*` means any; an empty value is an error) and answers `PermissionDenied` for another. A request that names no atespace targets `ate-env`, thus list it to serve such requests |
+| `GetEnvironment` | Retrieves environment details and status, its crash reason (`crash_reason`) when `CRASHED`, the node it is on, its worker selector, its create time, its labels (`labels`) and, when it has one, its deadline (`expire_time`) |
+| `ListEnvironments` | Returns the environments of one atespace (including `crash_reason` when `CRASHED`), one page per call: `page_size` (default 100; the server asks Substrate for at most 1000) and `page_token`, which is Substrate's token without `label_selector`. With `label_selector` (requires `--environment-store=configmaps`, feature `labels`), the server matches labels in the replica's informer in ascending environment ID order, fetches those actors from Substrate, and sets `next_page_token` to the last taken ID. An optional `statuses` filter applies to each page after the read, thus a page can be shorter than `page_size`, or empty, while `next_page_token` is set. `ate-env-api` reads only the atespaces that `--list-environments-atespaces` names (default `ate-env`; `*` means any; an empty value is an error) and answers `PermissionDenied` for another. A request that names no atespace targets `ate-env`, thus list it to serve such requests |
 | `GetImageStatus` | Reports the ActorTemplate derived for a digest-pinned `rootfs_image` (whether it exists) and the state of its golden snapshot: `NONE` (no template), `PENDING` (baking; environments boot from the image), `READY` (with the golden tag), `FAILED` (with the reason). Reads only. `ate-env image-status <image>` |
 | `EnsureImageTemplate` | Creates the derived ActorTemplate when it is missing, which starts the golden bake, and reports it like `GetImageStatus`; no environment is created, and a template whose bake failed is recreated the way a create would. `ate-env image-status <image> --ensure`. Advertised as feature `image_status` |
 | `ListPlacementDomains` | Reports the worker pools a per-environment worker selector can address: the labels all their schedulable workers carry (the selector), their distinct nodes, workers and slots per node, read from Substrate's workers; with a `template`, only the pools that template's own worker selector matches (`ate-env placement-domains --template`); needs the global viewer role (`ate-env manifest access-policy --global`) |
@@ -1321,7 +1328,8 @@ workloads share the cluster, and make each daemon check its own credential.
 With `--auth-token-file`, each forwarded request, in each form, must carry the API's token, in
 `X-Env-Authorization: Bearer <token>` or in `Authorization: Bearer <token>`; the API answers 401
 otherwise. The token does not reach the daemon: the API strips `X-Env-Authorization`, and strips
-`Authorization` when it carried the token. Send the token in `X-Env-Authorization` when the daemon
+`Authorization` when it carried the token. A request whose forwarded `Authorization` is the token, as
+`Bearer <token>` or bare, next to `X-Env-Authorization` or a client certificate, gets 401. Send the token in `X-Env-Authorization` when the daemon
 needs its own `Authorization`, such as an OpenAI-compatible server. A browser cannot add either
 header to a page load or a WebSocket handshake, thus with the token on, the path form and the
 hostname form serve scripted clients only.
@@ -1392,7 +1400,8 @@ image keeps them. Add other names, such as an internal load balancer, with `--ap
 | `--tls-cert-file` | none | PEM certificate chain that the `--listen` listener presents. With `--tls-key-file`, gRPC, MCP, the port proxy and `/healthz` are served over TLS 1.2 or later, with ALPN `h2` and `http/1.1`, and a plaintext request fails. One of the two flags alone, or files that are missing, do not parse or do not match, end the process before it listens. Each handshake checks both files and parses them again after a change, so a rotation needs no restart. A change that does not load keeps the last good certificate and is logged. An expired or not yet valid certificate loads with a warning in the log, and a served certificate that expires while the server runs logs the warning once. A client has 10 s to finish the TLS handshake and the headers of each HTTP/1.1 request, with TLS and in plaintext. One certificate, without SNI selection. Empty serves plaintext, and the server logs a warning on a non-loopback address. `ate-env manifest --api-tls` sets it. |
 | `--tls-key-file` | none | PEM private key of `--tls-cert-file`. It can be the same file when that file holds both, as a podcert credential bundle does. |
 | `--insecure-plaintext` | `false` | Serve plaintext on a non-loopback address on purpose: silences the start warning. An error with `--tls-cert-file`. |
-| `--insecure-no-auth` | `false` | Serve callers without authentication on a non-loopback address on purpose: silences the start warning. An error with `--auth-token-file`. |
+| `--tls-client-ca-file` | none | PEM trust bundle for client certificates. It turns on the mTLS authenticator and needs `--tls-cert-file`. The listener requests a client certificate. A client may send none and go on to the token, and a certificate that does not chain to the bundle, is expired, or lacks the `clientAuth` EKU fails the handshake. A certificate with exactly one URI SAN, a valid SPIFFE ID (`spiffe://`, a trust domain of 1 to 255 bytes using `a-z`, `0-9`, `.`, `-` and `_` with no port or user info, a non-empty path whose segments use ASCII letters, digits, `.`, `-` and `_` and are neither `.` nor `..`, no query or fragment, and at most 2,048 bytes), authenticates gRPC, MCP and the port proxy as `mtls:<that URI>`. Another certificate gets `Unauthenticated` or 401, and the server logs why with the peer address, at most once per second per reason. A request with a certificate must carry no other API credential (`Authorization` on gRPC and MCP, `X-Env-Authorization` or a port capability on the port proxy), and on the port proxy its `Authorization` belongs to the daemon. Each CA in the bundle can sign each SPIFFE ID: use one bundle per trust domain. Each handshake (including resumed sessions) checks the file and parses it again after a change. A change that does not parse completely (including an incomplete, corrupt or non-certificate PEM block) or a removed file keeps the last good bundle and is logged. Verification runs only at a TLS handshake, with no revocation check (no CRL, no OCSP). Replacing the file revokes a CA for new handshakes only: an open connection, including a port-proxy WebSocket, keeps its principal until it closes, even after its certificate expires or the bundle drops its CA. It needs `--authz-policy-file`, which this release does not have yet, thus the server does not start with it. |
+| `--insecure-no-auth` | `false` | Serve callers without authentication on a non-loopback address on purpose: silences the start warning. An error with `--auth-token-file` or `--tls-client-ca-file`. |
 | `--allowed-hosts` | none | Comma-separated host names that HTTP callers may send in `Host`, next to IP addresses, `localhost`, names under `.localhost` and the names of `--service-name`, which are always allowed. A leading `*.` allows the names below it. Needed for a name such as an internal load balancer: `ate-env manifest --api-allowed-hosts` renders it. |
 | `--service-name` | `ate-env-api` | The Kubernetes Service in front of `ate-env-api`; its in-cluster names are allowed hosts. Empty allows none of them. |
 | `--atenet-connect` | `atenet-router.ate-system.svc.cluster.local:8081`, or `:8444` with `--atenet-client-cert` | The router's CONNECT listener. An empty value turns the forwarding off. |

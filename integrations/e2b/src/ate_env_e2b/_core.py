@@ -45,6 +45,7 @@ from ate_env_rl import (
     EgressPolicy,
     EnvError,
     EnvironmentInfo,
+    EnvironmentPage,
     EnvironmentStatus,
     InvalidArgumentError,
     NotFoundError,
@@ -60,6 +61,7 @@ from e2b import (
     TimeoutException,
 )
 
+from ._metadata import PAUSED_STATUSES
 from ._network import ALLOW_ALL, Ask
 from ._settings import DOC, ENV_INTERNET_ACCESS, INTERNET_ACCESS_ALLOW_ALL, Settings
 
@@ -77,14 +79,7 @@ HEALTH_TIMEOUT_S = 30.0
 # How long the lookup of the image's user has, when the root check fails.
 USER_LOOKUP_TIMEOUT_S = 10.0
 
-PAUSED = frozenset(
-    {
-        EnvironmentStatus.SUSPENDING,
-        EnvironmentStatus.SUSPENDED,
-        EnvironmentStatus.PAUSING,
-        EnvironmentStatus.PAUSED,
-    }
-)
+PAUSED = frozenset(PAUSED_STATUSES)
 
 # A create that the server refused with one of these made no environment.
 _REFUSED_CODES = frozenset({grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.ALREADY_EXISTS})
@@ -105,6 +100,7 @@ _features: dict[tuple[str, bool], frozenset[str]] = {}
 EGRESS_POLICY_FEATURE = "egress_policy"
 DEFAULT_EGRESS_POLICY_FEATURE = "default_egress_policy"
 EGRESS_POLICY_WAIT_FEATURE = "egress_policy_wait"
+LABELS_FEATURE = "labels"
 # Whether this process made a client or a background loop, and whether it is
 # a child of os.fork() of a process that had.
 _used = False
@@ -445,12 +441,24 @@ async def _egress_policy(settings: Settings, egress: EgressPolicy | Ask) -> Egre
     return egress
 
 
+async def _require_labels(settings: Settings, what: str) -> None:
+    """Requires GetServerInfo to list the labels capability."""
+    features = await _server_features(settings)
+    if LABELS_FEATURE not in features:
+        raise SandboxException(
+            f"{what} needs an ate-env-api that lists the feature {LABELS_FEATURE!r} "
+            f"(--environment-store=configmaps), and {settings.target} lists "
+            f"{sorted(features) or 'none'}: upgrade or enable the environment store; see {DOC}"
+        )
+
+
 async def create(
     settings: Settings,
     template: str | None,
     envs: Mapping[str, str] | None,
     request_timeout: float | None,
     egress: EgressPolicy | Ask,
+    labels: Mapping[str, str] | None = None,
 ) -> str:
     """Creates an environment that envd serves as root; returns its id.
 
@@ -465,6 +473,8 @@ async def create(
     try:
         async with _deadline(seconds, f"the create of environment {env_id}") as progress:
             egress_policy = await _egress_policy(settings, egress)
+            if labels:
+                await _require_labels(settings, "create(metadata=...)")
             rpc = asyncio.ensure_future(
                 _client(settings).create(
                     env_id,
@@ -472,6 +482,7 @@ async def create(
                     template_name=template_name,
                     rootfs_image=rootfs_image,
                     egress_policy=egress_policy,
+                    labels=labels,
                 )
             )
             # Shielded: the deadline or a cancellation must not hide a create
@@ -506,6 +517,36 @@ async def info(settings: Settings, env_id: str, request_timeout: float | None) -
     """The environment; raises for one that is gone or crashed."""
     async with _deadline(limit(request_timeout, SHORT_TIMEOUT_S), f"the read of {env_id}"):
         return await _serving(settings, env_id)
+
+
+async def list_environments(
+    settings: Settings,
+    request_timeout: float | None,
+    *,
+    page_size: int,
+    page_token: str,
+    statuses: tuple[EnvironmentStatus, ...],
+    label_selector: Mapping[str, str] | None,
+) -> EnvironmentPage:
+    """Reads one page of environments in settings.atespace."""
+    seconds = limit(request_timeout, SHORT_TIMEOUT_S)
+    async with _deadline(seconds, "the list of sandboxes") as progress:
+        try:
+            if label_selector:
+                progress.append("reading server features")
+                await _require_labels(settings, "list(query=SandboxQuery(metadata=...))")
+            progress.append(f"listing sandboxes in atespace {settings.atespace!r}")
+            return await _client(settings).list_environments(
+                atespace=settings.atespace,
+                page_size=page_size,
+                page_token=page_token,
+                statuses=statuses,
+                label_selector=label_selector,
+            )
+        except RpcError as e:
+            if e.code is grpc.StatusCode.DEADLINE_EXCEEDED:
+                raise TimeoutException(f"the list of sandboxes timed out: {e}; see {DOC}") from e
+            raise
 
 
 async def is_running(settings: Settings, env_id: str, request_timeout: float | None) -> bool:

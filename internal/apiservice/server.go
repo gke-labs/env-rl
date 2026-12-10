@@ -133,10 +133,12 @@ type Server struct {
 	RouterPoolSize int
 	// ReactiveWake, when true, skips the pre-flight ensureAwake probe for
 	// environments cached as awake since creation or suspend. On a fast-path
-	// Unavailable, the cache entry is evicted: idempotent calls and
-	// StartProcess to a guest that advertised start-request-id wake and retry,
-	// whereas SignalProcess and StartProcess to an older guest return
-	// Unavailable without replaying.
+	// Unavailable, the cache entry is evicted and a bounded actor-state check
+	// runs: CRASHED fails at once with FailedPrecondition (and the
+	// StartFailureCrashed trailer), DELETING fails at once with NotFound,
+	// idempotent calls and StartProcess to a guest that advertised
+	// start-request-id otherwise wake and retry, and SignalProcess and
+	// StartProcess to an older guest return Unavailable without replaying.
 	ReactiveWake bool
 
 	// Metrics, when set, receives the create_to_ready and wake_wait
@@ -756,15 +758,20 @@ func (s *Server) callProcessUnary(ctx context.Context, isIdempotent bool, fn fun
 	}
 	resp, err := fn(ateenvv1alpha.NewProcessServiceClient(conn), outCtx)
 	closeFn()
-	if s.evictOnGuestUnavailable(ctx, targetActor, err) && fastPath && isIdempotent {
-		conn2, outCtx2, closeFn2, _, werr := s.guestSession(ctx, atespace, envID, true)
-		if werr != nil {
-			return nil, werr
+	if s.evictOnGuestUnavailable(ctx, targetActor, err) && fastPath {
+		if stateErr := s.fastPathUnavailableStateErr(ctx, atespace, envID, err); stateErr != nil {
+			return nil, stateErr
 		}
-		defer closeFn2()
-		resp, err = fn(ateenvv1alpha.NewProcessServiceClient(conn2), outCtx2)
-		s.evictOnGuestUnavailable(ctx, targetActor, err)
-		return resp, err
+		if isIdempotent {
+			conn2, outCtx2, closeFn2, _, werr := s.guestSession(ctx, atespace, envID, true)
+			if werr != nil {
+				return nil, werr
+			}
+			defer closeFn2()
+			resp, err = fn(ateenvv1alpha.NewProcessServiceClient(conn2), outCtx2)
+			s.evictOnGuestUnavailable(ctx, targetActor, err)
+			return resp, err
+		}
 	}
 	return resp, err
 }
@@ -803,15 +810,20 @@ func (s *Server) StartProcess(ctx context.Context, req *ateenvv1alpha.StartProce
 	resp, err := ateenvv1alpha.NewProcessServiceClient(conn).StartProcess(outCtx, reqSend)
 	closeFn()
 
-	if s.evictOnGuestUnavailable(ctx, targetActor, err) && fastPath && isIdempotent {
-		conn2, outCtx2, closeFn2, _, werr := s.guestSession(ctx, atespace, envID, true)
-		if werr != nil {
-			return nil, werr
+	if s.evictOnGuestUnavailable(ctx, targetActor, err) && fastPath {
+		if stateErr := s.fastPathUnavailableStateErr(ctx, atespace, envID, err); stateErr != nil {
+			return nil, stateErr
 		}
-		defer closeFn2()
-		resp, err = ateenvv1alpha.NewProcessServiceClient(conn2).StartProcess(outCtx2, reqSend)
-		s.evictOnGuestUnavailable(ctx, targetActor, err)
-		return resp, err
+		if isIdempotent {
+			conn2, outCtx2, closeFn2, _, werr := s.guestSession(ctx, atespace, envID, true)
+			if werr != nil {
+				return nil, werr
+			}
+			defer closeFn2()
+			resp, err = ateenvv1alpha.NewProcessServiceClient(conn2).StartProcess(outCtx2, reqSend)
+			s.evictOnGuestUnavailable(ctx, targetActor, err)
+			return resp, err
+		}
 	}
 	return resp, err
 }
@@ -826,7 +838,8 @@ func (s *Server) GetProcess(ctx context.Context, req *ateenvv1alpha.GetProcessRe
 // SignalProcess delivers a signal to a process inside the environment.
 func (s *Server) SignalProcess(ctx context.Context, req *ateenvv1alpha.SignalProcessRequest) (*ateenvv1alpha.Process, error) {
 	// SignalProcess is not idempotent and carries no request_id, so a fast-path
-	// Unavailable evicts the awake cache without replaying.
+	// Unavailable evicts the awake cache, checks whether the actor is CRASHED
+	// or DELETING, and otherwise returns Unavailable without replaying.
 	return s.callProcessUnary(ctx, false, func(c ateenvv1alpha.ProcessServiceClient, outCtx context.Context, opts ...grpc.CallOption) (*ateenvv1alpha.Process, error) {
 		return c.SignalProcess(outCtx, req, opts...)
 	})
@@ -846,6 +859,9 @@ func (s *Server) ResizeProcess(ctx context.Context, req *ateenvv1alpha.ResizePro
 	resp, err := ateenvv1alpha.NewProcessServiceClient(conn).ResizeProcess(outCtx, req)
 	closeFn()
 	if s.evictOnGuestUnavailable(ctx, targetActor, err) && fastPath {
+		if stateErr := s.fastPathUnavailableStateErr(ctx, atespace, envID, err); stateErr != nil {
+			return nil, stateErr
+		}
 		conn2, outCtx2, closeFn2, _, werr := s.guestSession(ctx, atespace, envID, true)
 		if werr != nil {
 			return nil, werr
@@ -876,6 +892,9 @@ func (s *Server) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputReque
 	if s.evictOnGuestUnavailable(ctx, targetActor, err) && fastPath {
 		closeFn()
 		closeFn = noopClose
+		if stateErr := s.fastPathUnavailableStateErr(ctx, atespace, envID, err); stateErr != nil {
+			return stateErr
+		}
 		conn2, outCtx2, closeFn2, fastPath2, werr := s.guestSession(ctx, atespace, envID, true)
 		if werr != nil {
 			return werr
@@ -893,6 +912,9 @@ func (s *Server) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputReque
 		if s.evictOnGuestUnavailable(ctx, targetActor, err) && first && fastPath {
 			closeFn()
 			closeFn = noopClose
+			if stateErr := s.fastPathUnavailableStateErr(ctx, atespace, envID, err); stateErr != nil {
+				return stateErr
+			}
 			conn2, outCtx2, closeFn2, fastPath2, werr := s.guestSession(ctx, atespace, envID, true)
 			if werr != nil {
 				return werr
@@ -992,6 +1014,9 @@ func (s *Server) ReadFile(req *ateenvv1alpha.ReadFileRequest, stream grpc.Server
 	if s.evictOnGuestUnavailable(ctx, targetActor, err) && fastPath {
 		closeFn()
 		closeFn = noopClose
+		if stateErr := s.fastPathUnavailableStateErr(ctx, atespace, envID, err); stateErr != nil {
+			return stateErr
+		}
 		conn2, outCtx2, closeFn2, fastPath2, werr := s.guestSession(ctx, atespace, envID, true)
 		if werr != nil {
 			return werr
@@ -1010,6 +1035,9 @@ func (s *Server) ReadFile(req *ateenvv1alpha.ReadFileRequest, stream grpc.Server
 		if s.evictOnGuestUnavailable(ctx, targetActor, err) && first && fastPath {
 			closeFn()
 			closeFn = noopClose
+			if stateErr := s.fastPathUnavailableStateErr(ctx, atespace, envID, err); stateErr != nil {
+				return stateErr
+			}
 			conn2, outCtx2, closeFn2, fastPath2, werr := s.guestSession(ctx, atespace, envID, true)
 			if werr != nil {
 				return werr
@@ -1254,6 +1282,12 @@ func ActorToEnvironment(actor *ateapipb.Actor) *ateenvv1alpha.Environment {
 		templateName = tmpl.GetName()
 		templateAtespace = tmpl.GetAtespace()
 	}
+	// ate-env-api forwards status.crash.message verbatim and relies on
+	// Substrate (newActorCrash) to enforce valid UTF-8 and the 4,096-byte bound.
+	crashReason := ""
+	if actor.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_CRASHED {
+		crashReason = actor.GetStatus().GetCrash().GetMessage()
+	}
 	return &ateenvv1alpha.Environment{
 		Id:       actor.GetMetadata().GetName(),
 		Atespace: actor.GetMetadata().GetAtespace(),
@@ -1265,6 +1299,7 @@ func ActorToEnvironment(actor *ateapipb.Actor) *ateenvv1alpha.Environment {
 		Node:           actorNode(actor.GetStatus()),
 		WorkerSelector: actor.GetWorkerSelector().GetMatchLabels(),
 		CreateTime:     actor.GetMetadata().GetCreateTime(),
+		CrashReason:    crashReason,
 	}
 }
 

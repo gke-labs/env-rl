@@ -358,6 +358,12 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.environments[key] = environment
         return environment
 
+    def crash(self, env_id: str, reason: str = "", *, atespace: str = "ate-env") -> None:
+        """Move an existing environment to CRASHED with the given reason."""
+        env = self.environments[(atespace, env_id)]
+        env.status = env_pb2.ENVIRONMENT_STATUS_CRASHED
+        env.crash_reason = reason
+
     async def GetEnvironment(self, request, context):
         environment = await self._lookup(request, context)
         return env_pb2.GetEnvironmentResponse(environment=environment)
@@ -494,6 +500,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             environment.status = env_pb2.ENVIRONMENT_STATUS_PAUSED
         else:
             environment.status = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
+        environment.crash_reason = ""
         return env_pb2.SuspendEnvironmentResponse()
 
     async def DeleteEnvironment(self, request, context):

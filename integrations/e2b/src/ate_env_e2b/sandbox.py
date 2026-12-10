@@ -17,8 +17,9 @@
 The class keeps E2B's data plane and replaces its control plane. Commands,
 files and PTYs are the SDK's own code, talking to the real envd that the
 E2B base template runs in each environment, through ate-env-api's port
-proxy. ``create``, ``connect``, ``pause``, ``kill``, ``get_info`` and
-``is_running`` go to ate-env-api's EnvironmentService instead of E2B's API
+proxy. ``create``, ``connect``, ``pause``, ``kill``, ``get_info``,
+``is_running``, ``update_network`` and ``list`` go to ate-env-api's
+EnvironmentService instead of E2B's API
 (``_methods``, ``_core``). Each other public method of the SDK class raises
 ``SandboxException``; it never does nothing, and never calls E2B.
 

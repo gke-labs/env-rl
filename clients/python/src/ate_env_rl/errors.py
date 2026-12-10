@@ -104,10 +104,10 @@ def _start_failure_reason(err: grpc.RpcError) -> str | None:
 def map_rpc_error(err: BaseException) -> BaseException:
     """Convert a grpc.RpcError (including grpc.aio.AioRpcError) into an EnvError.
 
-    A call that ate-env-api marked with START_FAILURE_KEY (the environment
-    crashed while waking, or no worker had room for it) becomes a retryable
-    SandboxStartError carrying the reason, whatever its status code.
-    Non-RPC exceptions pass through unchanged.
+    A call that ate-env-api marked with START_FAILURE_KEY (the environment is
+    CRASHED, either before the call or while waking, or no worker had room for
+    it) becomes a retryable SandboxStartError carrying the reason, whatever its
+    status code. Non-RPC exceptions pass through unchanged.
     """
     if not isinstance(err, grpc.RpcError):
         return err

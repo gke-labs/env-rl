@@ -22,26 +22,36 @@ time; the tests here simulate both.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import inspect
 import pathlib
+import subprocess
+import sys
 
 import e2b
 import pytest
+from ate_env_rl import EnvironmentStatus
 from e2b import SandboxException
 
 import ate_env_e2b
-from ate_env_e2b import AsyncSandbox, Sandbox, _surface
-from ate_env_e2b._surface import ALLOWED, INHERITED, bind, guard
+from ate_env_e2b import AsyncSandbox, Sandbox, _metadata, _methods, _surface
+from ate_env_e2b._surface import (
+    ALLOWED,
+    INHERITED,
+    PAGINATOR_ALLOWED,
+    PAGINATOR_INHERITED,
+    bind,
+    guard,
+)
 
 CLASSES = [(Sandbox, e2b.Sandbox), (AsyncSandbox, e2b.AsyncSandbox)]
 REFUSED_DOC = r"not supported on ate-env; see integrations/e2b/README\.md"
 
 # The control plane is ate-env-api.
 MAPPED = set(ALLOWED)
-# Refused: what guard() finds at e2b 2.63.
+# Refused: what guard() finds at e2b 2.65.
 REFUSED = {
     "set_timeout",
-    "list",
     "get_host",
     "download_url",
     "upload_url",
@@ -90,15 +100,26 @@ def test_the_class_overrides_no_private_name_of_the_sdk(cls, base):
 
 
 def test_the_package_uses_public_names_of_the_sdk_only():
-    """Each import from e2b is `from e2b import <public name>` or `import e2b`,
+    """E2B-80: each import from e2b is `from e2b import <public name>` or `import e2b`,
     and no attribute that starts with `_` is read from an SDK object."""
-    private_of_the_sdk = {
+    paginator_privates = {
         name
-        for base in (e2b.Sandbox, e2b.AsyncSandbox, e2b.ConnectionConfig)
-        for name in dir(base)
+        for pag_cls in (e2b.SandboxPaginator, e2b.AsyncSandboxPaginator)
+        for name in (*dir(pag_cls), *vars(pag_cls()))
         if name.startswith("_") and not name.startswith("__")
-    } | {"class_method_variant", "_envd_api"}
+    }
+    private_of_the_sdk = (
+        {
+            name
+            for base in (e2b.Sandbox, e2b.AsyncSandbox, e2b.ConnectionConfig)
+            for name in dir(base)
+            if name.startswith("_") and not name.startswith("__")
+        }
+        | paginator_privates
+        | {"class_method_variant", "_envd_api"}
+    )
     assert {"_envd_api", "_resolve_api_params", "_cls_kill", "_create"} <= private_of_the_sdk
+    assert {"_update_pagination", "_has_next", "_next_token", "_opts"} <= private_of_the_sdk
     sources = sorted(pathlib.Path(ate_env_e2b.__file__).parent.glob("*.py"))
     assert len(sources) >= 6
     for source in sources:
@@ -174,7 +195,7 @@ def test_an_argument_that_a_newer_sdk_adds_is_refused_when_it_has_a_value(
         with pytest.raises(SandboxException, match=rf"{name}\((region|tier)=.*{REFUSED_DOC}"):
             bind(base, name, (), kwargs)
         if name != "is_running":  # it has no class form
-            args = () if name == "create" else ("e2b-0123456789ab",)
+            args = () if name in ("create", "list") else ("e2b-0123456789ab",)
             with pytest.raises(SandboxException, match=REFUSED_DOC):
                 getattr(cls, name)(*args, **kwargs)
 
@@ -207,3 +228,90 @@ def test_the_package_exports_exist_in_e2b():
     for name in ate_env_e2b.__all__:
         if name not in ("Sandbox", "AsyncSandbox", "TimeoutNotEnforcedWarning"):
             assert getattr(ate_env_e2b, name) is getattr(e2b, name), name
+
+
+def test_paginator_and_query_surface(monkeypatch):
+    """E2B-80: paginator public names, no private overrides, and query/state surface."""
+    assert "list" in ALLOWED and "metadata" in ALLOWED["create"]
+    assert set(e2b.SandboxState) == {e2b.SandboxState.RUNNING, e2b.SandboxState.PAUSED}
+    running = set(_metadata.RUNNING_STATUSES)
+    paused = set(_metadata.PAUSED_STATUSES)
+    excluded = {EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING}
+    assert running | paused | excluded == set(EnvironmentStatus)
+    assert running.isdisjoint(paused) and running.isdisjoint(excluded) and paused.isdisjoint(excluded)
+    assert {f.name for f in dataclasses.fields(e2b.SandboxQuery)} == {
+        "metadata",
+        "state",
+        "started_after",
+        "template",
+    }
+
+    for sub_cls, base_cls in (
+        (_methods._SandboxPaginator, e2b.SandboxPaginator),
+        (_methods._AsyncSandboxPaginator, e2b.AsyncSandboxPaginator),
+    ):
+        assert {n for n in dir(base_cls) if not n.startswith("_")} == {
+            "has_next",
+            "next_token",
+            "next_items",
+        }
+        assert set(vars(base_cls())) >= {"query", "limit", "order"}
+        assert {n for n in vars(base_cls()) if not n.startswith("_")} == {
+            "query",
+            "limit",
+            "order",
+        }
+        private = {n for n in dir(base_cls) if n.startswith("_") and not n.startswith("__")}
+        for name in private | {"__init__"}:
+            assert inspect.getattr_static(sub_cls, name) is inspect.getattr_static(base_cls, name), name
+        assert "_ate" not in dir(base_cls) and "_ate" not in vars(base_cls())
+
+        def added_method(self, *args, **kwargs):
+            raise AssertionError("SDK paginator method ran")
+
+        monkeypatch.setattr(base_cls, "extra_page", added_method, raising=False)
+        newer_cls = type(f"Newer{base_cls.__name__}", (sub_cls,), {})
+        assert guard(
+            newer_cls, base_cls, inherited=PAGINATOR_INHERITED, label=base_cls.__name__
+        ) == ["extra_page"]
+        with pytest.raises(SandboxException, match=rf"{base_cls.__name__}\.extra_page is {REFUSED_DOC}"):
+            newer_cls().extra_page()
+
+        sig = inspect.signature(base_cls.next_items)
+        params = list(sig.parameters.values())
+        kw = inspect.Parameter.KEYWORD_ONLY
+        vk = inspect.Parameter.VAR_KEYWORD
+        newer_sig = sig.replace(
+            parameters=[
+                *(p for p in params if p.kind is not vk),
+                inspect.Parameter("cursor_mode", kw, default=None),
+                *(p for p in params if p.kind is vk),
+            ]
+        )
+        monkeypatch.setattr(_surface.inspect, "signature", lambda _m: newer_sig)
+        with pytest.raises(SandboxException, match=rf"next_items\(cursor_mode='fast'\).*{REFUSED_DOC}"):
+            bind(base_cls, "next_items", (), {"cursor_mode": "fast"}, allowed_args=PAGINATOR_ALLOWED["next_items"])
+        monkeypatch.undo()
+
+    @dataclasses.dataclass
+    class NewerQuery(e2b.SandboxQuery):
+        region: str | None = None
+
+    monkeypatch.setenv("SUBSTRATE_ENV_API", "127.0.0.1:7777")
+    with pytest.raises(SandboxException, match=rf"SandboxQuery\.region='eu'.*{REFUSED_DOC}"):
+        Sandbox.list(query=NewerQuery(region="eu"))
+
+    script = (
+        "import e2b, pytest\n"
+        "def extra_page(self, *args, **kwargs):\n"
+        "    raise AssertionError('SDK paginator method ran')\n"
+        "e2b.SandboxPaginator.extra_page = extra_page\n"
+        "e2b.AsyncSandboxPaginator.extra_page = extra_page\n"
+        "from ate_env_e2b import _methods\n"
+        "for cls, label in ((_methods._SandboxPaginator, 'SandboxPaginator'), "
+        "(_methods._AsyncSandboxPaginator, 'AsyncSandboxPaginator')):\n"
+        "    with pytest.raises(e2b.SandboxException, "
+        "match=rf'{label}\\.extra_page is not supported on ate-env; see integrations/e2b/README\\.md'):\n"
+        "        cls().extra_page()\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)

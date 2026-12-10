@@ -30,10 +30,12 @@ import pytest
 from ate_env_rl import EgressPolicy, EnvironmentStatus
 from e2b import (
     ALL_TRAFFIC,
+    AsyncSandboxPaginator,
     InvalidArgumentException,
     NotFoundException,
     SandboxException,
     SandboxNotFoundException,
+    SandboxQuery,
     SandboxState,
     TimeoutException,
 )
@@ -83,8 +85,8 @@ async def test_the_async_with_block_deletes_the_environment(ate: Ate):
 
 @pytest.mark.asyncio
 async def test_refusals_and_the_timeout_warning(ate: Ate):
-    with pytest.raises(SandboxException, match=rf"create\(metadata=...\) {REFUSED}"):
-        await AsyncSandbox.create(sandbox_url=ate.url, metadata={})
+    with pytest.raises(SandboxException, match=rf"create\(lifecycle=\.\.\.\) {REFUSED}"):
+        await AsyncSandbox.create(sandbox_url=ate.url, lifecycle={})
     with pytest.raises(SandboxException, match=rf"Sandbox.set_timeout {REFUSED}"):
         await AsyncSandbox.set_timeout("e2b-0123456789ab", 60)
     assert ate.state.creates == []
@@ -231,3 +233,53 @@ def test_each_event_loop_gets_its_own_client(ate: Ate):
     assert asyncio.run(lifecycle()) is True
     assert asyncio.run(lifecycle()) is True
     assert ate.state.envs == {}
+
+
+@pytest.mark.asyncio
+async def test_group_m_metadata_and_list_for_async_sandbox(ate: Ate):
+    """E2B-66, E2B-67, E2B-70 to E2B-75, E2B-78, and E2B-79 with AsyncSandbox."""
+    # create(metadata=...) + get_info stripping internal prefix + class form.
+    s1 = await AsyncSandbox.create(sandbox_url=ate.url, metadata={"run": "r1", "stage": "eval"})
+    s2 = await AsyncSandbox.create(sandbox_url=ate.url, metadata={"run": "r1", "stage": "train"})
+    ate.state.envs[s1.sandbox_id]["labels"]["ate-env.dev/e2b-timeout"] = "600"
+    assert (await s1.get_info()).metadata == {"run": "r1", "stage": "eval"}
+    assert (await AsyncSandbox.get_info(s1.sandbox_id, sandbox_url=ate.url)).metadata == {
+        "run": "r1",
+        "stage": "eval",
+    }
+    await s2.pause()
+
+    # AsyncSandbox.list is a synchronous classmethod making no RPC until next_items().
+    pag = AsyncSandbox.list(
+        query=SandboxQuery(metadata={"run": "r1"}, state=[SandboxState.PAUSED]),
+        limit=1,
+        request_timeout=5,
+    )
+    assert isinstance(pag, AsyncSandboxPaginator)
+    assert pag.has_next is True and pag.next_token is None and ate.state.list_requests == []
+
+    seen = []
+    for _ in range(10):
+        if not pag.has_next:
+            break
+        seen.extend(await pag.next_items())
+    else:
+        pytest.fail("paginator exceeded max pages")
+    assert [info.sandbox_id for info in seen] == [s2.sandbox_id]
+    assert seen[0].metadata == {"run": "r1", "stage": "train"}
+    assert seen[0].state is SandboxState.PAUSED
+    with pytest.raises(Exception, match="No more items to fetch"):
+        await pag.next_items()
+
+    # Failed next_items preserves has_next / next_token and mutable attributes re-validate.
+    p_err = AsyncSandbox.list(limit=1)
+    first = await p_err.next_items()
+    assert len(first) == 1 and p_err.has_next is True
+    saved_tok = p_err.next_token
+    ate.state.fail_next_list = (grpc.StatusCode.DEADLINE_EXCEEDED, "boom")
+    with pytest.raises(TimeoutException):
+        await p_err.next_items(request_timeout=2)
+    assert p_err.has_next is True and p_err.next_token == saved_tok
+    p_err.order = "asc"
+    with pytest.raises(SandboxException, match=r"list\(order='asc'\)"):
+        await p_err.next_items()

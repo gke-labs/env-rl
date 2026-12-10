@@ -700,3 +700,93 @@ func TestServingConfigWarnsWhenServedCertificateExpires(t *testing.T) {
 		t.Errorf("logs = %q, want one line naming %s and %s", logs, path, want)
 	}
 }
+
+// TestVerifyClientCertificatesRejectsPartialBundle checks that a client CA
+// bundle with a truncated, corrupt, or non-certificate PEM block fails at
+// start and keeps the last good bundle on reload with one log line.
+func TestVerifyClientCertificatesRejectsPartialBundle(t *testing.T) {
+	ca1 := testcerts.NewAuthority(t, "client CA 1")
+	ca2 := testcerts.NewAuthority(t, "client CA 2")
+	serverCA := testcerts.NewAuthority(t, "server CA")
+	dir := t.TempDir()
+	serving := serverCA.ClientBundle(t, "spiffe://cluster.local/ns/ate/sa/api")
+	certPath := testcerts.WriteFile(t, dir, "serving.pem", serving)
+	caPath := filepath.Join(dir, "client-ca.pem")
+	stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+	writeCA := func(b []byte) {
+		t.Helper()
+		stamp = stamp.Add(time.Second)
+		if err := os.WriteFile(caPath, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(caPath, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	badDER := []byte("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+	badB64 := []byte("-----BEGIN CERTIFICATE-----\n!!!bad-base64!!!\n-----END CERTIFICATE-----\n")
+	keyBlock := ca2.ClientBundle(t, "spiffe://cluster.local/ns/rl/sa/x")
+	badCases := map[string][]byte{
+		"truncated trailing PEM": append(append([]byte(nil), ca2.PEM...), ca1.PEM[:len(ca1.PEM)/2]...),
+		"truncated leading PEM":  append(append([]byte(nil), ca1.PEM[:len(ca1.PEM)/2]...), ca2.PEM...),
+		"corrupt base64 before":  append(append([]byte(nil), badB64...), ca2.PEM...),
+		"corrupt base64 after":   append(append([]byte(nil), ca2.PEM...), badB64...),
+		"invalid DER cert":       append(append([]byte(nil), ca2.PEM...), badDER...),
+		"private key block":      keyBlock,
+	}
+
+	// At startup, each partially valid or corrupt bundle must fail.
+	for name, data := range badCases {
+		writeCA(data)
+		cfg, err := routertls.ServingConfig(certPath, certPath, t.Logf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := routertls.VerifyClientCertificates(cfg, caPath, t.Logf); err == nil {
+			t.Errorf("startup %s: want error, got nil", name)
+		}
+	}
+
+	// After starting with ca1, each bad reload keeps ca1 and logs once.
+	writeCA(ca1.PEM)
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	cfg, err := routertls.ServingConfig(certPath, certPath, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := routertls.VerifyClientCertificates(cfg, caPath, logf); err != nil {
+		t.Fatal(err)
+	}
+	parseLeaf := func(bundle []byte) *x509.Certificate {
+		t.Helper()
+		blk, _ := pem.Decode(bundle)
+		c, err := x509.ParseCertificate(blk.Bytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	leaf1 := parseLeaf(ca1.ClientBundle(t, "spiffe://cluster.local/ns/rl/sa/a"))
+	leaf2 := parseLeaf(ca2.ClientBundle(t, "spiffe://cluster.local/ns/rl/sa/a"))
+
+	for name, data := range badCases {
+		logs = nil
+		writeCA(data)
+		if err := cfg.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf1}}); err != nil {
+			t.Errorf("reload %s: ca1 leaf rejected (%v), want last good bundle kept", name, err)
+		}
+		if err := cfg.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf2}}); err == nil {
+			t.Errorf("reload %s: ca2 leaf accepted, want partial bundle rejected", name)
+		}
+		if len(logs) != 1 {
+			t.Errorf("reload %s: %d log lines, want 1: %q", name, len(logs), logs)
+		}
+		// Reset lastErr by reloading good ca1 so each case logs fresh.
+		writeCA(ca1.PEM)
+		if err := cfg.VerifyConnection(tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf1}}); err != nil {
+			t.Fatalf("restore ca1 after %s: %v", name, err)
+		}
+	}
+}

@@ -510,3 +510,25 @@ Append-only. Each entry: date, who, what, why.
   `bench report` now reads from the histograms are not all in the first bucket. The server's
   `internal/telemetry.SecondsBuckets` keeps its 50 ms floor; the 2026-10-21 "one bucket set" now
   holds per side (client, server).
+- 2026-12-09, #151 (Ref #141): Python fault-tier classification (`AC-23` to `AC-27`) sets five
+  contracts relative to Go's `internal/benchmarking/schema/report.go` and `swebench/faults.go`.
+  First, `RunReport.fault_classification` is a subset of `schema.FaultClassification` because each
+  task attempt is one rollout without retry recovery tracking (`recovered_retries`, `recovered`,
+  `events` omitted), and teardown errors stay in top-level `release_errors` while keeping
+  `release`-only task failures in `tasks_ok`. Second, empty runs (`all_rollouts == 0`) set
+  `infra_fault_rate` and `meets_target` to `None` (`null` in JSON) instead of Go's `0` and `false`
+  per #141, documented in `docs/glossary.md`. Third, Python emits only the thirteen
+  `(tier, category)` pairs Go's `ClassifyEventFault` emits, matching `CommandStartError` to
+  `(tier2_policy, nonzero_exit)`, `START_FAILURE_NO_CAPACITY` to
+  `(tier1_before_episode, no_capacity)`, pre-episode `SandboxUnavailableError` (non-deadline) and
+  `RpcError` with code `UNAVAILABLE` to `transport_error`, and pre-episode catch-all failures
+  (including non-`UNAVAILABLE` `RpcError` and non-SDK exceptions) to
+  `(tier1_before_episode, other)`. Fourth, passing `exc` to `Observer.task_done` or
+  `RunReport.add_task` requires `phase` in `{"before_episode", "during_episode"}` (matching Go's
+  required `inEpisode` flag), cancellations (`asyncio.CancelledError`, `KeyboardInterrupt`) keep
+  `status="cancelled"` on `ate_env_fleet_tasks_total` while counting as
+  `(tier2_policy, nonzero_exit)` in `RunReport` and `ate_env_fleet_faults_total`, and legacy direct
+  callers passing `exc=None` increment `tasks_err` while staying unclassified outside the three
+  tiers. Fifth, `ate_env.fault.*` span attributes are Python-only under `AC-17.2` (the Go client
+  stays out of scope for #141), and `example_err` and `ate_env.fault.detail` use structured fields
+  only on tier 1 and tier 3 and are omitted on tier 2.

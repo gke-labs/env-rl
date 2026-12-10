@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -34,7 +35,10 @@ const maxCheckHostnames = 256
 // CheckEnvironmentEgress resolves hostnames inside an environment with the
 // guest's ResolveHosts (EG-33). It checks the request before it reads the
 // actor or wakes the environment, so a bad request does not resume it, and
-// answers an empty list without a guest call (EG-34).
+// answers an empty list without checking the actor status or waking (EG-34).
+// For a non-empty list on a CRASHED or DELETING actor, it fails at once
+// without calling guestSession (FailedPrecondition with the
+// StartFailureCrashed trailer for CRASHED, NotFound for DELETING; WF-16).
 func (s *Server) CheckEnvironmentEgress(ctx context.Context, req *ateenvv1alpha.CheckEnvironmentEgressRequest) (*ateenvv1alpha.CheckEnvironmentEgressResponse, error) {
 	id := req.GetId()
 	if id == "" {
@@ -59,9 +63,21 @@ func (s *Server) CheckEnvironmentEgress(ctx context.Context, req *ateenvv1alpha.
 	if len(hosts) == 0 {
 		return &ateenvv1alpha.CheckEnvironmentEgressResponse{}, nil
 	}
+	targetActor := atespace + "/" + id
+	switch st := actor.GetStatus(); st.GetState() {
+	case ateapipb.ActorState_ACTOR_STATE_CRASHED:
+		if s.ReactiveWake && s.awakeEnvs != nil {
+			s.awakeEnvs.Remove(targetActor)
+		}
+		return nil, s.crashedError(ctx, atespace, id, "crashed", st, nil)
+	case ateapipb.ActorState_ACTOR_STATE_DELETING:
+		if s.ReactiveWake && s.awakeEnvs != nil {
+			s.awakeEnvs.Remove(targetActor)
+		}
+		return nil, status.Errorf(codes.NotFound, "environment %s/%s is being deleted", atespace, id)
+	}
 
 	guestReq := &ateenvv1alpha.ResolveHostsRequest{Hostnames: hosts}
-	targetActor := atespace + "/" + id
 	conn, outCtx, closeFn, fastPath, err := s.guestSession(ctx, atespace, id, false)
 	if err != nil {
 		return nil, err
@@ -71,6 +87,9 @@ func (s *Server) CheckEnvironmentEgress(ctx context.Context, req *ateenvv1alpha.
 	// ResolveHosts changes nothing, so a fast-path Unavailable replays it
 	// after a wake, as GetProcess does.
 	if s.evictOnGuestUnavailable(ctx, targetActor, err) && fastPath {
+		if stateErr := s.fastPathUnavailableStateErr(ctx, atespace, id, err); stateErr != nil {
+			return nil, stateErr
+		}
 		conn2, outCtx2, closeFn2, _, werr := s.guestSession(ctx, atespace, id, true)
 		if werr != nil {
 			return nil, werr

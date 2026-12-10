@@ -138,8 +138,8 @@ type ClientOptions struct {
 
 	// DialOptions are added to every connection the client dials, after
 	// its own (the transport credentials of the endpoint's scheme, the
-	// bearer token, the trace handler), thus an option that sets one value
-	// replaces the client's:
+	// bearer token, the trace handler, 32 MiB max receive message size),
+	// thus an option that sets one value replaces the client's:
 	// grpc.WithTransportCredentials replaces the client's credentials,
 	// while grpc.WithCredentialsBundle is an error alongside them. Use
 	// them for keepalive, window sizes or the maximum message size, as the
@@ -182,6 +182,8 @@ func newConn(cc *grpc.ClientConn) *conn {
 		filesystem: ateenvv1alpha.NewFileSystemServiceClient(trailerConn{cc}),
 	}
 }
+
+const maxClientRecvBytes = 32 << 20
 
 // NewClient returns a Client targeting endpoint.
 func NewClient(opts ClientOptions) (*Client, error) {
@@ -247,7 +249,10 @@ func NewClient(opts ClientOptions) (*Client, error) {
 			// host of the endpoint as the server name.
 			transport = credentials.NewTLS(opts.TLSConfig)
 		}
-		dialOpts := []grpc.DialOption{grpc.WithTransportCredentials(transport)}
+		dialOpts := []grpc.DialOption{
+			grpc.WithTransportCredentials(transport),
+			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxClientRecvBytes)),
+		}
 		if opts.AuthToken != "" {
 			dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(bearerCredentials{token: opts.AuthToken}))
 		}
@@ -362,7 +367,8 @@ func (c *Client) Create(ctx context.Context, req *ateenvv1alpha.CreateEnvironmen
 }
 
 // Get returns the environment's current status and configuration (including
-// labels and expire_time when present) using the gRPC EnvironmentService.
+// crash_reason, labels, and expire_time when present) using the gRPC
+// EnvironmentService.
 func (c *Client) Get(ctx context.Context, atespace, id string) (*ateenvv1alpha.Environment, error) {
 	return c.get(ctx, c.pick(), atespace, id)
 }

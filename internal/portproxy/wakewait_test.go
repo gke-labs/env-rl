@@ -547,11 +547,11 @@ func TestWakeWaitNeedsTheCredential(t *testing.T) {
 	k := &wake{}
 	srv := dispatchProxy(t, s, portproxy.Options{
 		Wake: k.Wake, WakeWaitCap: time.Minute,
-		Authenticate: func(credential string) error {
+		Authenticate: func(_ *http.Request, credential string) (string, error) {
 			if credential != "Bearer s3cret" {
-				return errors.New("wrong token")
+				return "", errors.New("wrong token")
 			}
-			return nil
+			return "token:static", nil
 		},
 	})
 	for _, pathForm := range []bool{false, true} {

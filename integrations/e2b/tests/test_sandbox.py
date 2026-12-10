@@ -466,7 +466,6 @@ def test_a_data_plane_call_on_an_environment_that_is_gone_or_crashed(ate: Ate):
 @pytest.mark.parametrize(
     "kwargs",
     [
-        {"metadata": {"run": "1"}},
         {"lifecycle": {"on_timeout": "pause"}},
         {"idempotency_key": "k"},
         {"iam": {"role": "reader"}},
@@ -477,7 +476,6 @@ def test_a_data_plane_call_on_an_environment_that_is_gone_or_crashed(ate: Ate):
         # is in test_network.py, with the other network shapes (E2B-43).
         {"mcp": {}},
         {"mcp": {}, "template": "base"},
-        {"metadata": {}},
         {"volume_mounts": {}},
         {"lifecycle": {}},
         {"iam": {}},
@@ -540,7 +538,6 @@ def test_refused_methods_raise_on_an_instance(ate: Ate):
         sandbox.get_metrics,
         sandbox.get_mcp_url,
         sandbox.get_mcp_token,
-        Sandbox.list,
     ):
         with pytest.raises(SandboxException, match=REFUSED):
             call()

@@ -38,13 +38,15 @@
 // allows (all of them when it is empty), including actors that ate-env did not
 // create: Substrate actors carry no label that tells them apart, thus a
 // dedicated atespace is the boundary. With Authenticate, a caller must present
-// the API's bearer token in EnvAuthorizationHeader or Authorization, and the
-// token does not reach the daemon. A WebSocket client that cannot set headers
-// presents a port capability instead (see CapabilityUser). Either way, a daemon
-// behind it must
-// authenticate its own clients. The path form and the hostname form refuse
-// requests that a browser sends from another origin (see Options.TrustedOrigins),
-// so a web page cannot drive a daemon through a port-forwarded listener.
+// the API's bearer token in EnvAuthorizationHeader or Authorization, or a
+// verified client certificate, and the token does not reach the daemon. A
+// WebSocket client that cannot set headers presents a port capability instead
+// (see CapabilityUser). A request with a client certificate presents no other
+// API credential, and its Authorization belongs to the daemon. Either way, a
+// daemon behind it must authenticate its own clients. The path form and the
+// hostname form refuse requests that a browser sends from another origin (see
+// Options.TrustedOrigins), so a web page cannot drive a daemon through a
+// port-forwarded listener.
 package portproxy
 
 import (
@@ -186,18 +188,27 @@ type Options struct {
 	// answer unchanged.
 	ActorState func(ctx context.Context, atespace, id string) (ateapipb.ActorState, error)
 	// Authenticate, when set, checks the caller before a request is
-	// forwarded. It gets the value of EnvAuthorizationHeader, or of
-	// Authorization when the request has no EnvAuthorizationHeader. An error
-	// refuses the request with 401. The credential does not reach the
-	// daemon: the proxy drops EnvAuthorizationHeader, and drops Authorization
-	// when it carried the credential.
-	Authenticate func(credential string) error
+	// forwarded and returns its principal. It gets the request, whose TLS
+	// state holds a verified client certificate, and the API credential:
+	// the value of EnvAuthorizationHeader, else of Authorization when the
+	// request has no client certificate, else empty. An error refuses the
+	// request with 401. The credential does not reach the daemon: the proxy
+	// drops EnvAuthorizationHeader, and drops Authorization when it carried
+	// the credential. With a client certificate, Authorization belongs to
+	// the daemon.
+	Authenticate func(r *http.Request, credential string) (string, error)
 	// AuthenticateCapability, when set next to Authenticate, checks a port
 	// capability (see CapabilityUser) for the environment port of the
-	// request. The proxy calls it only for a WebSocket upgrade request whose
-	// Authorization is Basic with the user CapabilityUser and that has no
-	// EnvAuthorizationHeader. An error refuses the request with 401.
-	AuthenticateCapability func(capability, atespace, id string, port int) error
+	// request and returns its principal. The proxy calls it only for a
+	// WebSocket upgrade request whose Authorization is Basic with the user
+	// CapabilityUser and that has no EnvAuthorizationHeader and no client
+	// certificate. An error refuses the request with 401.
+	AuthenticateCapability func(capability, atespace, id string, port int) (string, error)
+	// CheckForwardedAuthorization, when set next to Authenticate, checks
+	// each element of each Authorization value the proxy would forward to
+	// the daemon. An error refuses the request with 401, thus an API
+	// credential never reaches a daemon.
+	CheckForwardedAuthorization func(value string) error
 
 	// Wake, when set, wakes an environment and returns nil once its guest
 	// answers: ate-env-api's wait for guest calls
@@ -712,19 +723,28 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, t *target) 
 	if p.opts.Authenticate == nil {
 		return true
 	}
+	hasCert := r.TLS != nil && len(r.TLS.PeerCertificates) > 0
 	var err error
 	switch credential := r.Header.Get(EnvAuthorizationHeader); {
+	case hasCert && len(r.Header.Values(EnvAuthorizationHeader)) > 0:
+		// A client certificate is the request's only API credential.
+		err = errOneCredential
 	case credential != "":
-		err = p.opts.Authenticate(credential)
+		_, err = p.opts.Authenticate(r, credential)
 	case hasCapability:
-		if p.opts.AuthenticateCapability == nil || !isWebSocketUpgrade(r) {
+		if hasCert || p.opts.AuthenticateCapability == nil || !isWebSocketUpgrade(r) {
 			err = errCapability
 		} else {
-			err = p.opts.AuthenticateCapability(capability, t.atespace, t.id, t.port)
+			_, err = p.opts.AuthenticateCapability(capability, t.atespace, t.id, t.port)
 		}
+	case hasCert:
+		_, err = p.opts.Authenticate(r, "")
 	default:
 		t.dropAuthorization = true
-		err = p.opts.Authenticate(r.Header.Get("Authorization"))
+		_, err = p.opts.Authenticate(r, r.Header.Get("Authorization"))
+	}
+	if err == nil && !t.dropAuthorization && p.opts.CheckForwardedAuthorization != nil {
+		err = p.checkForwarded(r)
 	}
 	if err != nil {
 		if status.Code(err) == codes.Internal {
@@ -737,6 +757,27 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, t *target) 
 		return false
 	}
 	return true
+}
+
+// errOneCredential refuses a request with a client certificate and another
+// API credential.
+var errOneCredential = errors.New("a client certificate must be the only API credential")
+
+// checkForwarded calls Options.CheckForwardedAuthorization with each
+// Authorization value of r, which the proxy would forward, and with each
+// comma-separated element of it.
+func (p *Proxy) checkForwarded(r *http.Request) error {
+	for _, v := range r.Header.Values("Authorization") {
+		if err := p.opts.CheckForwardedAuthorization(v); err != nil {
+			return err
+		}
+		for e := range strings.SplitSeq(v, ",") {
+			if err := p.opts.CheckForwardedAuthorization(e); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (p *Proxy) rewrite(pr *httputil.ProxyRequest) {

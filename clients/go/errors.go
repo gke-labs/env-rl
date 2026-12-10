@@ -71,9 +71,9 @@ var errShortWrite = fmt.Errorf("env: stream ended before all data was sent: %w",
 const StartFailureKey = "ate-env-start-failure"
 
 const (
-	// StartFailureCrashed: the control plane moved the environment to
-	// CRASHED while it was waking. The error's message carries the control
-	// plane's crash reason.
+	// StartFailureCrashed: the environment is CRASHED (detected during wake,
+	// fast-path check, or CheckEgress with hostnames). The error's message
+	// carries the control plane's crash reason when set, or the router error.
 	StartFailureCrashed = "crashed"
 	// StartFailureNoCapacity: no worker had room to run the environment for
 	// ate-env-api's --wake-no-capacity-grace.
@@ -81,10 +81,10 @@ const (
 )
 
 // StartError is returned by a guest call (a process or file call), or by
-// CheckEgress, that failed because the environment cannot start: it crashed
-// while waking, or no worker had room for it. The work did not run, and
-// running it again on a fresh environment can succeed, so do not score it as
-// the work's failure.
+// CheckEgress, that failed because the environment cannot start: it is CRASHED
+// (already crashed or crashed while waking), or no worker had room for it. The
+// work did not run, and running it again on a fresh environment can succeed, so
+// do not score it as the work's failure.
 // It matches the Python client's SandboxStartError. ate-env-api marks such a
 // call with StartFailureKey, whatever its status code, and the client checks
 // the mark before any other rule, as map_rpc_error does.

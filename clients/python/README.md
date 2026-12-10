@@ -240,6 +240,13 @@ if "labels" in (await client.server_info()).features:
     print([e.id for e in page.environments])
 ```
 
+When an environment is `EnvironmentStatus.CRASHED`, `EnvironmentInfo.crash_reason` on `get`,
+`info`, and `list_environments` holds the control-plane crash message (empty in all other states
+or against an older server). `Client` sets `grpc.max_receive_message_length` to 32 MiB by default
+per message for every RPC on the connection (including streams) so a full 1,000-item page of
+crashed environments succeeds; a caller-supplied `channel` keeps its own receive limit (4 MiB by
+default in gRPC).
+
 To limit what an environment can reach, pass `egress_policy` (an
 `EgressPolicy`) to `create`. Each `EgressRule` allows `http`, `https`
 (intercepted, the image must trust the egress gateway CA) or `tls_passthrough`

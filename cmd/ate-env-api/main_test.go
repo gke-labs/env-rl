@@ -20,6 +20,8 @@ import (
 	"flag"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -111,15 +113,15 @@ func TestGRPCServerOptionsAuthenticateBeforeUnknownFieldCheck(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name    string
-		auth    *apiservice.BearerAuth
+		auth    *apiservice.Authenticator
 		token   string
 		unknown bool
 		want    codes.Code
 	}{
-		{"no token, unknown field", auth, "", true, codes.Unauthenticated},
-		{"token, unknown field", auth, "tok", true, codes.InvalidArgument},
-		{"token, clean request", auth, "tok", false, codes.OK},
-		{"auth off, unknown field", nil, "", true, codes.InvalidArgument},
+		{"no token, unknown field", apiservice.NewAuthenticator(auth, false), "", true, codes.Unauthenticated},
+		{"token, unknown field", apiservice.NewAuthenticator(auth, false), "tok", true, codes.InvalidArgument},
+		{"token, clean request", apiservice.NewAuthenticator(auth, false), "tok", false, codes.OK},
+		{"auth off, unknown field", apiservice.NewAuthenticator(nil, false), "", true, codes.InvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := grpc.NewServer(grpcServerOptions(tc.auth, nil, false)...)
@@ -207,7 +209,7 @@ func TestPortProxyOptionsWiresStateReadAndAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	opts := portProxyOptions(portproxy.Options{ConnectAddr: "router:8444"}, apiservice.New(client, "127.0.0.1:1", ""), auth)
+	opts := portProxyOptions(portproxy.Options{ConnectAddr: "router:8444"}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(auth, false))
 	if opts.ConnectAddr != "router:8444" {
 		t.Errorf("ConnectAddr = %q, want the base options kept", opts.ConnectAddr)
 	}
@@ -220,11 +222,22 @@ func TestPortProxyOptionsWiresStateReadAndAuth(t *testing.T) {
 	if opts.Wake == nil {
 		t.Fatal("Wake is not set: a request with X-Env-Wake-Wait would not be held")
 	}
-	if opts.Authenticate == nil || opts.Authenticate("Bearer s3cret") != nil || opts.Authenticate("Bearer wrong") == nil {
-		t.Error("Authenticate does not check the API's token")
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	if opts.Authenticate == nil {
+		t.Fatal("Authenticate is not set")
 	}
-	if noAuth := portProxyOptions(portproxy.Options{}, apiservice.New(client, "127.0.0.1:1", ""), nil); noAuth.Authenticate != nil {
-		t.Error("Authenticate set without -auth-token-file")
+	if p, err := opts.Authenticate(req, "Bearer s3cret"); err != nil || p != apiservice.PrincipalStaticToken {
+		t.Errorf("Authenticate with the token = %q, %v; want %q", p, err, apiservice.PrincipalStaticToken)
+	}
+	if _, err := opts.Authenticate(req, "Bearer wrong"); err == nil {
+		t.Error("Authenticate accepts a wrong token")
+	}
+	if opts.CheckForwardedAuthorization == nil || opts.CheckForwardedAuthorization("Bearer s3cret") == nil {
+		t.Error("CheckForwardedAuthorization does not refuse the API's token")
+	}
+	noAuth := portProxyOptions(portproxy.Options{}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(nil, false))
+	if noAuth.Authenticate != nil || noAuth.AuthenticateCapability != nil || noAuth.CheckForwardedAuthorization != nil {
+		t.Error("caller checks set without -auth-token-file and -tls-client-ca-file")
 	}
 }
 

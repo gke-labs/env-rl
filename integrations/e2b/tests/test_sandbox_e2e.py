@@ -34,6 +34,7 @@ import hashlib
 import os
 import re
 import time
+import uuid
 
 import pytest
 from e2b import (
@@ -44,6 +45,7 @@ from e2b import (
     PtySize,
     SandboxException,
     SandboxNotFoundException,
+    SandboxQuery,
     SandboxState,
 )
 
@@ -293,3 +295,58 @@ def test_e2b49_update_network_reaches_dns() -> None:
         assert _lookup(sandbox, ALLOWED_HOST) == "resolved"
         assert sandbox.update_network({"allow_internet_access": False}) is None
         assert _lookup(sandbox, ALLOWED_HOST) == "nxdomain"
+
+
+def _collect_pages(paginator, *, max_pages: int = 100) -> tuple[list, int]:
+    items = []
+    pages = 0
+    while paginator.has_next:
+        if pages >= max_pages:
+            raise AssertionError(f"paginator exceeded {max_pages} pages")
+        items.extend(paginator.next_items())
+        pages += 1
+    return items, pages
+
+
+def test_e2b82_metadata_and_list_end_to_end() -> None:
+    """E2B-82: metadata round-trips through get_info, and Sandbox.list pages by metadata and state.
+
+    Runs under ate-env-api's default ListEnvironments atespace scope (ate-env), matching AE-11.
+    """
+    meta = {"e2b_e2e_run": uuid.uuid4().hex[:12], "role": "worker"}
+    with Sandbox.create(metadata=meta) as running_sb, Sandbox.create(metadata=meta) as paused_sb:
+        assert paused_sb.pause() is True
+
+        deadline = time.monotonic() + 15
+        while True:
+            r_info = running_sb.get_info()
+            p_info = paused_sb.get_info()
+            if r_info.metadata == meta and p_info.metadata == meta:
+                break
+            assert time.monotonic() < deadline, (
+                f"metadata not visible in get_info within 15s: running={r_info.metadata}, paused={p_info.metadata}"
+            )
+            time.sleep(0.5)
+
+        while True:
+            running_items, running_pages = _collect_pages(
+                Sandbox.list(query=SandboxQuery(metadata=meta, state=[SandboxState.RUNNING]), limit=1)
+            )
+            paused_items, paused_pages = _collect_pages(
+                Sandbox.list(query=SandboxQuery(metadata=meta, state=[SandboxState.PAUSED]), limit=1)
+            )
+            if {s.sandbox_id for s in running_items} == {running_sb.sandbox_id} and {
+                s.sandbox_id for s in paused_items
+            } == {paused_sb.sandbox_id}:
+                assert running_pages >= 2 and paused_pages >= 2
+                assert running_items[0].metadata == meta and running_items[0].state is SandboxState.RUNNING
+                assert paused_items[0].metadata == meta and paused_items[0].state is SandboxState.PAUSED
+                break
+            assert time.monotonic() < deadline, (
+                f"filtered list did not converge within 15s: running={[s.sandbox_id for s in running_items]}, "
+                f"paused={[s.sandbox_id for s in paused_items]}"
+            )
+            time.sleep(0.5)
+
+        all_items, _ = _collect_pages(Sandbox.list())
+        assert {running_sb.sandbox_id, paused_sb.sandbox_id} <= {s.sandbox_id for s in all_items}
