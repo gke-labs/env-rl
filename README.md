@@ -902,8 +902,10 @@ without `egress_policy` the same rules, with no client change.
    default, and environments created after it is applied get none.
 
 3. Check that the server has the default. `ate-env server-info` then lists the feature
-   `default_egress_policy`. With `--api-tls` set to `podcert` or `secret`, check it with the Go
-   client (`ServerInfo`) or the Python client (`server_info`), because the CLI dials plaintext only.
+   `default_egress_policy`. With `--api-tls` set to `podcert` or `secret`, pass `--api https://...`
+   with `--tls-ca-file` and `--tls-server-name` (or set `SUBSTRATE_ENV_TLS_CA_FILE` and
+   `SUBSTRATE_ENV_TLS_SERVER_NAME`), or check it with the Go (`ServerInfo`) or Python
+   (`server_info`) client.
 
 To change the default, edit the file and run the command of step 2 of this section again. The pod
 template carries a hash of the file, so the Deployment restarts and reads the new default.

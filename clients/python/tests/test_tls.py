@@ -219,6 +219,18 @@ async def test_ca12_tls_env_vars(ca_server, mtls_server, pki, cert, tmp_path, mo
         assert await _server_info(client) == "auth="
     finally:
         await client.close()
+    # Two PEM certificates in the client bundle where the first END line carries trailing
+    # whitespace (so _pem_blocks captures no newline) still load and authenticate when joined.
+    client_cert = (bundle.parent / "client.pem").read_bytes()
+    client_key = (bundle.parent / "client.key").read_bytes()
+    glued_bundle = tmp_path / "glued-client.pem"
+    glued_bundle.write_bytes(client_cert.rstrip(b"\r\n") + b" \n" + ca.read_bytes() + client_key)
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", str(glued_bundle))
+    client = Client(f"https://{mtls_server}")
+    try:
+        assert await _server_info(client) == "auth="
+    finally:
+        await client.close()
     # Without the CA, the system roots do not trust the server.
     monkeypatch.delenv("SUBSTRATE_ENV_TLS_CA_FILE")
     await _fails(Client(f"https://{ca_server}"))
@@ -372,7 +384,7 @@ async def test_ca12_channel_options_precedence(ca_server, pki, monkeypatch):
     )
 
 
-async def test_ca12_unsupported_endpoint_scheme(monkeypatch):
+async def test_ca12_unsupported_endpoint_scheme(plaintext_server, monkeypatch):
     """CA-12: unsupported schemes and empty targets fail at construction while C-core gRPC schemes work."""
     for bad in (
         "foo://",
@@ -398,8 +410,17 @@ async def test_ca12_unsupported_endpoint_scheme(monkeypatch):
         Client("https://")
     monkeypatch.delenv("SUBSTRATE_ENV_TLS_SERVER_NAME")
 
+    # Upper-case gRPC resolver schemes still dial plaintext as gRPC accepts them.
+    client = Client(f"DNS:///{plaintext_server}")
+    try:
+        assert await _server_info(client) == "auth="
+    finally:
+        await client.close()
+
     for ok in (
         "dns:///localhost:1",
+        "DNS:///localhost:1",
+        "Dns:///localhost:1",
         "unix:///tmp/ate-env-test.sock",
         "unix-abstract:///ate-env-test",
         "xds:///localhost:1",

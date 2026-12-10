@@ -51,13 +51,16 @@ const DefaultAtespace = "ate-env"
 type ClientOptions struct {
 	// Endpoint is the address or base URL of the ate-env-api service, e.g.
 	// "https://ate-env-api.ate-env.svc:7777", "http://localhost:7777" or
-	// "localhost:7777". Accepted schemes are http://, https:// and any gRPC
-	// resolver scheme registered via google.golang.org/grpc/resolver (such
-	// as dns:///, passthrough:/// or unix:///). An endpoint with another
-	// scheme or an empty target fails NewClient. An https:// endpoint dials
-	// TLS, with the system roots unless TLSConfig sets others. An http://
-	// endpoint, a bare host:port or a gRPC resolver target dials plaintext.
-	// Required if GRPCConn is nil.
+	// "localhost:7777". Accepted schemes are lowercase http:// and https://,
+	// and any gRPC resolver scheme registered via
+	// google.golang.org/grpc/resolver (such as dns:///, passthrough:/// or
+	// unix:///, matched case-insensitively). A resolver supplied only via
+	// grpc.WithResolvers in DialOptions is outside the global registry:
+	// prefix its target with http:// for plaintext or https:// for TLS. An
+	// endpoint with another scheme or an empty target fails NewClient. An
+	// https:// endpoint dials TLS, with the system roots unless TLSConfig
+	// sets others. An http:// endpoint, a bare host:port or a gRPC resolver
+	// target dials plaintext. Required if GRPCConn is nil.
 	Endpoint string
 
 	// TLSConfig sets the roots, the expected server name and a client
@@ -204,7 +207,8 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	)
 	if opts.GRPCConn == nil {
 		if scheme, _, ok := strings.Cut(opts.Endpoint, "://"); ok {
-			if scheme != "http" && scheme != "https" && resolver.Get(scheme) == nil {
+			lower := strings.ToLower(scheme)
+			if scheme != "http" && scheme != "https" && (lower == "http" || lower == "https" || resolver.Get(lower) == nil) {
 				return nil, fmt.Errorf("env: endpoint %q has unsupported scheme %q (use http://, https://, host:port, or a registered gRPC resolver scheme)", opts.Endpoint, scheme)
 			}
 		}

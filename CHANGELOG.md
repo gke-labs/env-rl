@@ -303,11 +303,14 @@ user needs to know across them.
   that writes `https://` for a plaintext `ate-env-api` must switch to
   `http://` or a bare `host:port`. Endpoints with an unknown scheme (for
   example `HTTPS://` or `grpcs://`) or an empty target fail at construction.
-  Go accepts `http://`, `https://`, bare `host:port` and registered gRPC
-  resolver schemes. Python accepts `http://`, `https://`, bare `host:port`
-  and the C-core gRPC schemes (`dns`, `unix`, `unix-abstract`, `xds`, `ipv4`,
-  `ipv6`, `google-c2p`). Explicit transport credentials (Go `DialOptions`,
-  Python `credentials`) keep working (CA-12).
+  `http://` and `https://` must be lowercase, while gRPC resolver schemes are
+  matched case-insensitively. Go accepts `http://`, `https://`, bare
+  `host:port` and globally registered gRPC resolver schemes (for a resolver
+  given only via `grpc.WithResolvers` in `DialOptions`, prefix the target with
+  `http://` for plaintext or `https://` for TLS). Python accepts `http://`,
+  `https://`, bare `host:port` and the C-core gRPC schemes (`dns`, `unix`,
+  `unix-abstract`, `xds`, `ipv4`, `ipv6`, `google-c2p`). Explicit transport
+  credentials (Go `DialOptions`, Python `credentials`) keep working (CA-12).
 - `ate-env manifest` (breaking for an older `--api-image`): the generated
   Deployment passes `-insecure-plaintext` to `ate-env-api` unless `--api-tls` is
   `podcert` or `secret`, and `--insecure-no-auth` also passes

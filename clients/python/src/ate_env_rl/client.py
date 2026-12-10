@@ -80,15 +80,15 @@ __all__ = ["Client", "DEFAULT_ATESPACE"]
 DEFAULT_ATESPACE = "ate-env"
 
 
-_SUPPORTED_SCHEMES = frozenset(
-    {"http", "https", "dns", "unix", "unix-abstract", "xds", "ipv4", "ipv6", "google-c2p"}
+_GRPC_SCHEMES = frozenset(
+    {"dns", "unix", "unix-abstract", "xds", "ipv4", "ipv6", "google-c2p"}
 )
 
 
 def _normalize_target(endpoint: str) -> str:
     if "://" in endpoint:
         scheme = endpoint.split("://", 1)[0]
-        if scheme not in _SUPPORTED_SCHEMES:
+        if scheme not in ("http", "https") and scheme.lower() not in _GRPC_SCHEMES:
             raise ValueError(
                 f"ate_env_rl: endpoint {endpoint!r} has unsupported scheme {scheme!r} "
                 "(use http://, https://, host:port, or a gRPC scheme such as dns:/// or unix:///)"
@@ -337,12 +337,12 @@ class Client:
     ):
         """Create a client for the ate-env-api service at endpoint.
 
-        endpoint accepts a bare host:port, an http:// or https:// URL, or a
-        gRPC C-core target scheme (dns:///, unix:///, unix-abstract:///,
-        xds:///, ipv4:///, ipv6:/// or google-c2p:///). An endpoint with
-        another scheme or an empty target raises ValueError. Pass channel to
-        supply a caller-owned grpc.aio.Channel instead; the client then never
-        closes it.
+        endpoint accepts a bare host:port, a lowercase http:// or https:// URL,
+        or a gRPC C-core target scheme (dns:///, unix:///, unix-abstract:///,
+        xds:///, ipv4:///, ipv6:/// or google-c2p:///, matched
+        case-insensitively). An endpoint with another scheme or an empty target
+        raises ValueError. Pass channel to supply a caller-owned
+        grpc.aio.Channel instead; the client then never closes it.
 
         channel_options are gRPC channel arguments for a channel the client
         creates (for example ``("grpc.use_local_subchannel_pool", 1)`` to

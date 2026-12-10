@@ -153,8 +153,35 @@ func TestCA12GoClientHTTPS(t *testing.T) {
 			t.Errorf("%s to the plaintext server = %q, %v; want v-tls-test", endpoint, got, err)
 		}
 	}
-	if got, err := serverInfo(t, env.ClientOptions{Endpoint: customResolverScheme + ":///" + plainAddr}); err != nil || got != "v-tls-test" {
-		t.Errorf("%s:/// to the plaintext server = %q, %v; want v-tls-test", customResolverScheme, got, err)
+	for _, endpoint := range []string{
+		customResolverScheme + ":///" + plainAddr,
+		strings.ToUpper(customResolverScheme) + ":///" + plainAddr,
+		"DNS:///" + plainAddr,
+	} {
+		if got, err := serverInfo(t, env.ClientOptions{Endpoint: endpoint}); err != nil || got != "v-tls-test" {
+			t.Errorf("%s to the plaintext server = %q, %v; want v-tls-test", endpoint, got, err)
+		}
+	}
+	// A resolver passed only via grpc.WithResolvers is outside the global registry:
+	// bare scheme fails NewClient, while http:// and https:// prefixes reach it.
+	wr := staticResolverBuilder{scheme: "ca12wr"}
+	if _, err := env.NewClient(env.ClientOptions{
+		Endpoint:    wr.scheme + ":///" + plainAddr,
+		DialOptions: []grpc.DialOption{grpc.WithResolvers(wr)},
+	}); err == nil || !strings.Contains(err.Error(), "unsupported scheme") {
+		t.Errorf("NewClient(%q with WithResolvers) = %v, want unsupported scheme error", wr.scheme+":///"+plainAddr, err)
+	}
+	if got, err := serverInfo(t, env.ClientOptions{
+		Endpoint:    "http://" + wr.scheme + ":///" + plainAddr,
+		DialOptions: []grpc.DialOption{grpc.WithResolvers(wr)},
+	}); err != nil || got != "v-tls-test" {
+		t.Errorf("http://%s:/// with WithResolvers = %q, %v; want v-tls-test", wr.scheme, got, err)
+	}
+	if _, err := serverInfo(t, env.ClientOptions{
+		Endpoint:    "https://" + wr.scheme + ":///" + tlsAddr,
+		DialOptions: []grpc.DialOption{grpc.WithResolvers(wr)},
+	}); err == nil || !strings.Contains(err.Error(), "x509") {
+		t.Errorf("https://%s:/// with WithResolvers without CA = %v, want x509 error", wr.scheme, err)
 	}
 	for _, endpoint := range []string{"http://" + tlsAddr, tlsAddr} {
 		if _, err := serverInfo(t, env.ClientOptions{Endpoint: endpoint}); err == nil {
@@ -171,6 +198,7 @@ func TestCA12GoClientHTTPS(t *testing.T) {
 		"foo://",
 		"HTTPS://" + tlsAddr,
 		"HTTP://" + plainAddr,
+		"Https://" + tlsAddr,
 		"grpcs://" + tlsAddr,
 		"tls://" + tlsAddr,
 		" https://" + tlsAddr,
