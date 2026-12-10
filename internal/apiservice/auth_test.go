@@ -66,8 +66,8 @@ func TestBearerAuthGRPCAndHTTP(t *testing.T) {
 
 	te := newFullTestEnv(t)
 	grpcServer := grpc.NewServer(
-		grpc.UnaryInterceptor(auth.UnaryInterceptor()),
-		grpc.StreamInterceptor(auth.StreamInterceptor()),
+		grpc.UnaryInterceptor(apiservice.NewAuthenticator(auth, false).UnaryInterceptor()),
+		grpc.StreamInterceptor(apiservice.NewAuthenticator(auth, false).StreamInterceptor()),
 	)
 	ateenvv1alpha.RegisterEnvironmentServiceServer(grpcServer, te.srv)
 	ateenvv1alpha.RegisterProcessServiceServer(grpcServer, te.srv)
@@ -133,7 +133,7 @@ func TestBearerAuthGRPCAndHTTP(t *testing.T) {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "ok\n")
 	})
-	mux.Handle("/v1alpha/envs/{id}/mcp", auth.WrapHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/v1alpha/envs/{id}/mcp", apiservice.NewAuthenticator(auth, false).WrapHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, "mcp-ok")
 	})))
 	httpSrv := httptest.NewServer(mux)
@@ -250,7 +250,7 @@ func TestBearerAuthTokenFileCache(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/v1alpha/envs/e/mcp", nil)
 	req.Header.Set("Authorization", "Bearer cccc")
-	auth.WrapHTTP(http.NotFoundHandler()).ServeHTTP(rec, req)
+	apiservice.NewAuthenticator(auth, false).WrapHTTP(http.NotFoundHandler()).ServeHTTP(rec, req)
 	if body := rec.Body.String(); rec.Code != http.StatusInternalServerError || strings.TrimSpace(body) != "internal error" || strings.Contains(body, tokFile) {
 		t.Fatalf("missing token file over HTTP: %d %q, want 500 %q", rec.Code, body, "internal error")
 	}
@@ -270,5 +270,34 @@ func TestBearerAuthHeaderParsing(t *testing.T) {
 		if err := auth.Check(h); status.Code(err) != codes.Unauthenticated {
 			t.Errorf("Check(%q) = %v, want Unauthenticated", h, err)
 		}
+	}
+}
+
+// fakeServerStream is a ServerStream with a context, for an interceptor that
+// only reads it.
+type fakeServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s fakeServerStream) Context() context.Context { return s.ctx }
+
+// TestAuthenticatorStreamPrincipal checks CA-13 on a server-streaming call:
+// the stream interceptor gives the handler a stream whose context carries
+// the principal, token:static for the static token.
+func TestAuthenticatorStreamPrincipal(t *testing.T) {
+	token, err := apiservice.NewBearerAuth("tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", "Bearer tok"))
+	var got string
+	err = apiservice.NewAuthenticator(token, false).StreamInterceptor()(nil, fakeServerStream{ctx: ctx}, &grpc.StreamServerInfo{},
+		func(_ any, ss grpc.ServerStream) error {
+			got, _ = apiservice.PrincipalFromContext(ss.Context())
+			return nil
+		})
+	if err != nil || got != apiservice.PrincipalStaticToken {
+		t.Errorf("stream principal = %q, %v; want %q", got, err, apiservice.PrincipalStaticToken)
 	}
 }

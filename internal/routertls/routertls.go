@@ -25,7 +25,8 @@
 //
 // ServingConfig is the server side of ate-env-api's own listener: it presents
 // the certificate of -tls-cert-file and -tls-key-file and reloads them on
-// change in the same way.
+// change in the same way. VerifyClientCertificates adds the client CAs of
+// -tls-client-ca-file.
 package routertls
 
 import (
@@ -343,6 +344,96 @@ func ServingConfig(certFile, keyFile string, logf func(format string, args ...an
 			return sc.get()
 		},
 	}, nil
+}
+
+// VerifyClientCertificates makes cfg, a ServingConfig, request a client
+// certificate at each handshake and verify one that the client sends against
+// the CAs in clientCAFile, for client authentication. A client that sends
+// none completes the handshake, and one whose certificate does not verify
+// fails it. The file is parsed at once, so a missing file or one with no
+// certificate fails at startup. Each handshake checks the file and parses it
+// again after it changed, so a rotation needs no restart. A change that does
+// not parse keeps the last good bundle, and logf reports each new error once.
+func VerifyClientCertificates(cfg *tls.Config, clientCAFile string, logf func(format string, args ...any)) error {
+	if clientCAFile == "" {
+		return errors.New("routertls: the client CA file is required")
+	}
+	cas := &clientCAPool{path: clientCAFile, logf: logf}
+	if _, err := cas.get(); err != nil {
+		return err
+	}
+	// The chain is verified in VerifyConnection against the bundle as it is
+	// at that moment, as in Config; tls.VerifyClientCertIfGiven would use a
+	// pool fixed at startup. VerifyConnection also runs on a resumed
+	// session.
+	cfg.ClientAuth = tls.RequestClientCert
+	cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+		if len(cs.PeerCertificates) == 0 {
+			return nil
+		}
+		pool, err := cas.get()
+		if err != nil {
+			return err
+		}
+		intermediates := x509.NewCertPool()
+		for _, c := range cs.PeerCertificates[1:] {
+			intermediates.AddCert(c)
+		}
+		if _, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{
+			Roots:         pool,
+			Intermediates: intermediates,
+			KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}); err != nil {
+			return fmt.Errorf("routertls: verifying the client certificate: %w", err)
+		}
+		return nil
+	}
+	return nil
+}
+
+// clientCAPool is the bundle of VerifyClientCertificates, parsed again only
+// when the file changed (see unchanged), and kept when the new file does not
+// parse.
+type clientCAPool struct {
+	path string
+	logf func(format string, args ...any)
+
+	mu      sync.Mutex
+	info    os.FileInfo
+	pool    *x509.CertPool
+	lastErr string
+}
+
+func (c *clientCAPool) get() (*x509.CertPool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	st, err := os.Stat(c.path)
+	if err == nil && c.pool != nil && unchanged(st, c.info) {
+		return c.pool, nil
+	}
+	var pool *x509.CertPool
+	if err == nil {
+		var b []byte
+		if b, err = os.ReadFile(c.path); err == nil {
+			pool, err = parsePool(c.path, b)
+		}
+	}
+	if err != nil {
+		err = fmt.Errorf("routertls: client CA bundle: %w", err)
+		if c.pool == nil {
+			return nil, err
+		}
+		// A file that stats but does not parse is not parsed again until
+		// it changes once more.
+		c.info = st
+		if err.Error() != c.lastErr {
+			c.lastErr = err.Error()
+			c.logf("%v; keeping the last good bundle", err)
+		}
+		return c.pool, nil
+	}
+	c.info, c.pool, c.lastErr = st, pool, ""
+	return pool, nil
 }
 
 // servingCert is the certificate of ServingConfig, parsed again only when

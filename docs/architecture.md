@@ -103,8 +103,8 @@ from inside the environment).
 ### HTTP surfaces on `ate-env-api` (`internal/mcp`, `internal/portproxy`, `internal/hostcheck`)
 
 - **`internal/hostcheck`**: Wraps `/healthz`, `/v1alpha/envs/{id}/mcp`, and the port proxy against
-  DNS-rebinding (`WrapFor` restricts port-proxy hostname routes to the proxy); gRPC uses
-  `BearerAuth` interceptors.
+  DNS-rebinding (`WrapFor` restricts port-proxy hostname routes to the proxy); gRPC uses the
+  `apiservice.Authenticator` interceptors.
 - **`internal/mcp`**: Serves the Model Context Protocol endpoint at `POST /v1alpha/envs/{id}/mcp`.
   Translates tool calls into guest RPCs using pooled `ate.Client.DialGuest` connections.
 - **`internal/portproxy`**: Forwards HTTP/1.1 and WebSocket requests to actor ports via `atenet`
@@ -338,9 +338,11 @@ Key non-obvious points:
 `sandboxenv-rl` defines four trust boundaries:
 
 1. **Client to `ate-env-api`**: `internal/hostcheck` protects local browser port-forwarding against
-   DNS rebinding across HTTP endpoints (`/healthz`, MCP, port proxy). When `-auth-token-file` is
-   configured, `BearerAuth` enforces constant-time bearer token validation on gRPC services and
-   authenticated HTTP routes (`GET /healthz` is exempt from auth).
+   DNS rebinding across HTTP endpoints (`/healthz`, MCP, port proxy). `apiservice.Authenticator`
+   gives each gRPC, MCP and port-proxy request a principal: `token:static` for the constant-time
+   checked token of `-auth-token-file`, `mtls:<SPIFFE ID>` for a client certificate of
+   `-tls-client-ca-file`, and `anonymous` on gRPC and MCP without either (`GET /healthz` is exempt
+   from auth).
 2. **`ate-env-api` to Substrate control plane**: Authenticated using optional Kubernetes
    ServiceAccount projected bearer tokens (`-ateapi-token-file`).
 3. **`ate-env-api` to actors**: Routed through `atenet` over mTLS using SPIFFE client certificates.

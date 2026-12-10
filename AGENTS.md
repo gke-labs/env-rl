@@ -75,10 +75,11 @@ tools, and Python fleet scheduling. See [README.md](./README.md) and
 - `internal/mcp` and `internal/portproxy` own external protocol translation; `internal/mcp` dials
   `ate.Client.DialGuest` (outside `apiservice`) and `internal/portproxy` tunnels allowed atespaces;
   callers must not bypass them; because clients need translation and origin checks (not enforced).
-- `internal/hostcheck` owns Host header validation, and `internal/apiservice.BearerAuth` owns token
-  auth; HTTP handlers wrap with `hostcheck.(*Checker).Wrap`/`WrapFor` (and `BearerAuth` when
-  `-auth-token-file` is set) and must not re-implement checks; because browsers can DNS-rebind local
-  daemons (not enforced; `GET /healthz` is exempt from auth).
+- `internal/hostcheck` owns Host header validation, and `internal/apiservice.Authenticator` owns
+  caller authentication and the principal (`BearerAuth` checks the static token); HTTP handlers wrap
+  with `hostcheck.(*Checker).Wrap`/`WrapFor` and `Authenticator.WrapHTTP`, and must not re-implement
+  checks; because browsers can DNS-rebind local daemons (not enforced; `GET /healthz` is exempt from
+  auth).
 - `cmd/ate-env-guest` (`init_linux.go`, `sidecar.go`) owns PID 1 reaping and sidecars, and
   `guest/process.Tracker` owns subprocess lifecycle; callers invoke `Tracker` methods and must not
   manage children directly; because PID 1's `wait4(-1, WNOHANG)` loop reaps orphans, and non-PTY

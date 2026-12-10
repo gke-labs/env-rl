@@ -53,24 +53,26 @@ const apiServerName = "ate-env-api.test"
 
 // runAsMain runs main with the flags of GO_ATE_ENV_API_ARGS when the test
 // binary is the child that startMain or exitMain started, and reports
-// whether it did.
+// whether it did. With GO_ATE_ENV_API_NO_AUTHZ_POLICY_CHECK it runs main
+// without the start check of CA-32 (see startMainWithoutAuthzPolicyCheck).
 func runAsMain() bool {
 	if os.Getenv("GO_WANT_ATE_ENV_API_MAIN") != "1" {
 		return false
 	}
 	flag.CommandLine = flag.NewFlagSet("ate-env-api", flag.ExitOnError)
 	os.Args = strings.Split(os.Getenv("GO_ATE_ENV_API_ARGS"), "\n")
-	main()
+	serveAPI(os.Getenv("GO_ATE_ENV_API_NO_AUTHZ_POLICY_CHECK") != "1")
 	return true
 }
 
-func mainCommand(ctx context.Context, t *testing.T, args []string) *exec.Cmd {
+func mainCommand(ctx context.Context, t *testing.T, args []string, env ...string) *exec.Cmd {
 	t.Helper()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$")
 	cmd.Env = append(os.Environ(),
 		"GO_WANT_ATE_ENV_API_MAIN=1",
 		"GO_ATE_ENV_API_ARGS="+strings.Join(append([]string{"ate-env-api"}, args...), "\n"),
 	)
+	cmd.Env = append(cmd.Env, env...)
 	return cmd
 }
 
@@ -94,8 +96,23 @@ var listeningRE = regexp.MustCompile(`listening on (\S+) \(TLS`)
 // logs the address it listens on. The child is killed when the test ends.
 func startMain(t *testing.T, args ...string) *mainProcess {
 	t.Helper()
+	return startMainEnv(t, nil, args...)
+}
+
+// startMainWithoutAuthzPolicyCheck is startMain without the start check of
+// CA-32, which refuses -tls-client-ca-file until -authz-policy-file exists.
+// The plan builds the mTLS listener without that check in its tests
+// (docs/plans/caller-auth/authentication.md, PR A5).
+func startMainWithoutAuthzPolicyCheck(t *testing.T, args ...string) *mainProcess {
+	t.Helper()
+	return startMainEnv(t, []string{"GO_ATE_ENV_API_NO_AUTHZ_POLICY_CHECK=1"}, args...)
+}
+
+// startMainEnv is startMain with env added to the child's environment.
+func startMainEnv(t *testing.T, env []string, args ...string) *mainProcess {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	cmd := mainCommand(ctx, t, args)
+	cmd := mainCommand(ctx, t, args, env...)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -703,15 +720,24 @@ func TestCA3PlaintextAndTLSConflict(t *testing.T) {
 }
 
 // TestCA4NoAuthAndAuthenticatorConflict checks the flag conflict of CA-4:
-// -insecure-no-auth with -auth-token-file ends main before it listens.
+// -insecure-no-auth with -auth-token-file or -tls-client-ca-file ends main
+// before it listens.
 func TestCA4NoAuthAndAuthenticatorConflict(t *testing.T) {
 	if runAsMain() {
 		return
 	}
-	token := testcerts.WriteFile(t, t.TempDir(), "token", []byte("secret\n"))
+	dir := t.TempDir()
+	token := testcerts.WriteFile(t, dir, "token", []byte("secret\n"))
 	const want = "-insecure-no-auth cannot be set with -auth-token-file"
 	if out := exitMain(t, "-listen=0.0.0.0:0", "-insecure-no-auth", "-auth-token-file="+token); !strings.Contains(out, want) {
 		t.Errorf("output lacks %q:\n%s", want, out)
+	}
+	ca := testcerts.NewAuthority(t, "test CA")
+	certFile, keyFile := writePair(t, dir, "serving", ca.Server(t, apiServerName))
+	caFile := testcerts.WriteFile(t, dir, "ca.pem", ca.PEM)
+	const wantCA = "-insecure-no-auth cannot be set with -tls-client-ca-file"
+	if out := exitMain(t, "-listen=0.0.0.0:0", "-insecure-no-auth", "-tls-cert-file="+certFile, "-tls-key-file="+keyFile, "-tls-client-ca-file="+caFile); !strings.Contains(out, wantCA) {
+		t.Errorf("output lacks %q:\n%s", wantCA, out)
 	}
 }
 
@@ -758,27 +784,30 @@ func TestMainListenerWarnings(t *testing.T) {
 // the warnings of plan PR A1 without a process.
 func TestCheckListenerFlags(t *testing.T) {
 	for name, tc := range map[string]struct {
-		listen, cert, key, token string
-		plaintext, noAuth        bool
-		wantErr                  string
-		wantWarnings             int
+		listen, cert, key, clientCA, token string
+		plaintext, noAuth                  bool
+		wantErr                            string
+		wantWarnings                       int
 	}{
-		"defaults":          {listen: "0.0.0.0:7777", wantWarnings: 2},
-		"loopback":          {listen: "127.0.0.1:7777"},
-		"localhost":         {listen: "localhost:7777"},
-		"IPv6 loopback":     {listen: "[::1]:7777"},
-		"TLS and token":     {listen: ":7777", cert: "c", key: "k", token: "t"},
-		"opt-ins":           {listen: ":7777", plaintext: true, noAuth: true},
-		"plaintext opt-in":  {listen: ":7777", plaintext: true, wantWarnings: 1},
-		"no-auth opt-in":    {listen: ":7777", noAuth: true, wantWarnings: 1},
-		"TLS alone":         {listen: ":7777", cert: "c", key: "k", wantWarnings: 1},
-		"token alone":       {listen: ":7777", token: "t", wantWarnings: 1},
-		"cert alone":        {listen: ":7777", cert: "c", wantErr: "set together"},
-		"key alone":         {listen: "127.0.0.1:7777", key: "k", wantErr: "set together"},
-		"plaintext and TLS": {listen: "127.0.0.1:7777", cert: "c", key: "k", plaintext: true, wantErr: "-insecure-plaintext cannot be set with -tls-cert-file"},
-		"no-auth and token": {listen: "127.0.0.1:7777", token: "t", noAuth: true, wantErr: "-insecure-no-auth cannot be set with -auth-token-file"},
+		"defaults":           {listen: "0.0.0.0:7777", wantWarnings: 2},
+		"loopback":           {listen: "127.0.0.1:7777"},
+		"localhost":          {listen: "localhost:7777"},
+		"IPv6 loopback":      {listen: "[::1]:7777"},
+		"TLS and token":      {listen: ":7777", cert: "c", key: "k", token: "t"},
+		"opt-ins":            {listen: ":7777", plaintext: true, noAuth: true},
+		"plaintext opt-in":   {listen: ":7777", plaintext: true, wantWarnings: 1},
+		"no-auth opt-in":     {listen: ":7777", noAuth: true, wantWarnings: 1},
+		"TLS alone":          {listen: ":7777", cert: "c", key: "k", wantWarnings: 1},
+		"token alone":        {listen: ":7777", token: "t", wantWarnings: 1},
+		"cert alone":         {listen: ":7777", cert: "c", wantErr: "set together"},
+		"key alone":          {listen: "127.0.0.1:7777", key: "k", wantErr: "set together"},
+		"plaintext and TLS":  {listen: "127.0.0.1:7777", cert: "c", key: "k", plaintext: true, wantErr: "-insecure-plaintext cannot be set with -tls-cert-file"},
+		"no-auth and token":  {listen: "127.0.0.1:7777", token: "t", noAuth: true, wantErr: "-insecure-no-auth cannot be set with -auth-token-file"},
+		"client CA":          {listen: ":7777", cert: "c", key: "k", clientCA: "ca"},
+		"client CA, no TLS":  {listen: "127.0.0.1:7777", clientCA: "ca", wantErr: "-tls-client-ca-file needs -tls-cert-file"},
+		"no-auth, client CA": {listen: "127.0.0.1:7777", cert: "c", key: "k", clientCA: "ca", noAuth: true, wantErr: "-insecure-no-auth cannot be set with -tls-client-ca-file"},
 	} {
-		warnings, err := checkListenerFlags(tc.listen, tc.cert, tc.key, tc.token, tc.plaintext, tc.noAuth)
+		warnings, err := checkListenerFlags(tc.listen, tc.cert, tc.key, tc.clientCA, tc.token, tc.plaintext, tc.noAuth)
 		switch {
 		case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
 			t.Errorf("%s: err = %v, want %q", name, err, tc.wantErr)
