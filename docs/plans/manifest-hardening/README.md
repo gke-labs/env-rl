@@ -290,10 +290,11 @@ namespace with the `restricted` labels and no worker pods checks their pod templ
 PR 4 switches the e2e deploy to `--network-policy` with `--network-policy-ingress-namespaces` set to
 a probe namespace that is not the API's. Unit tests keep covering the manifest without a policy. The
 suites reach the API through `kubectl port-forward`, which policies do not filter, so they exercise
-the egress rules only. Two probe pods check the ingress rule (MH-13). Kind v0.24 and later enforce
-NetworkPolicy with kindnet. The Kind API server runs on the node itself, so the Kubernetes API rule
-cannot be checked there. `MH-14` is a manual run on a GKE cluster with Dataplane V2 and
-`--environment-metadata`, recorded in the pull request.
+the egress rules only. Probe pods check the ingress rule, and a container in the API pod checks that
+egress outside the rules times out (MH-13). Kind v0.24 and later enforce NetworkPolicy with kindnet.
+The Kind API server runs on the node itself, so the Kubernetes API rule cannot be checked there.
+`MH-14` is a manual run on a GKE cluster with Dataplane V2 and `--environment-metadata`, recorded in
+the pull request.
 
 The help text is not a criterion. MH-15 checks that the stderr note is printed.
 

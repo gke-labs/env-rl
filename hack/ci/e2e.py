@@ -21,11 +21,15 @@ What it does:
   3. Provisions target cluster (Kind by default with local registry, or reuses existing).
   4. Deploys Agent Substrate control plane components (if provisioning fresh cluster).
   5. Compiles container images (ateworker-gvisor, ate-env-api, ate-env-guest, ate-env-reporter) using ko to target registry.
-  6. Applies Kubernetes manifests (atespace, access policy, caller auth Secret, WorkerPool, and ate-env-api with metrics).
+  6. Applies Kubernetes manifests (atespace, access policy, caller auth Secret, WorkerPool, and ate-env-api with metrics
+     and its NetworkPolicy, whose API port admits only the namespace ate-env-mh13-probe).
   7. Registers the ActorTemplate (snapshots under the cluster snapshot location) with an environment marker, and waits for its golden snapshot.
      Reads the securityContext back from the live ate-env-api pods (MH-5), and dry-runs the
      ate-env-api and ate-env-reporter Deployments into a fresh namespace under Pod Security
      restricted, failing on any warning (MH-4).
+     Probes the NetworkPolicy with curl (MH-13). A pod in ate-env-mh13-probe reaches the API port.
+     A pod in the API's namespace, and one labeled ate.dev/worker-pool, time out on it. A pod
+     reaches the metrics port of CoreDNS, and an ephemeral container in ate-env-api times out on it.
   8. Builds the envd runtime layer (integrations/e2b/layer) and registers the E2B base template with it on the rootfs image.
   9. Forwards a free local port and runs portable smoke test, Python SDK full-stack tests, Go SDK full-stack tests, NeMo Gym provider live test, envd runtime layer live test, swebench-loader Go SDK smoke test, and Harbor provider live trial test.
   10. Grants ate-env-reporter the global viewer role, deploys it and waits for its first snapshot, then runs it on the host with -out-dir for three ticks and accepts the files with TestE2ESnapshotDir.
@@ -306,6 +310,12 @@ def deploy_manifests(
                 "--environment-metadata",
                 "--default-egress-policy-file",
                 str(policy_file),
+                # MH-13: the suites run under the NetworkPolicy. They reach
+                # the API through kubectl port-forward, which policies do not
+                # filter, so they exercise its egress rules.
+                "--network-policy",
+                "--network-policy-ingress-namespaces",
+                MH13_PROBE_NS,
             ],
             ["kubectl", f"--context={target.context}", "apply", "-f", "-"],
             check=True,
@@ -576,6 +586,157 @@ def check_mh5_security_context(target: KindTarget, ns: str, app: str) -> None:
     for pod in pods:
         if problems := security_context_problems(pod):
             raise RuntimeError(f"MH-5: pod {pod['metadata']['name']}: " + "; ".join(problems))
+
+
+MH13_PROBE_NS = "ate-env-mh13-probe"
+# curl exit codes: 0 got an HTTP response, 28 timed out. Any other code (a DNS
+# failure, a refused connection) fails the check. Each timeout has a positive
+# probe to the same port, so a port that nothing serves fails too.
+CURL_OK, CURL_TIMEOUT = 0, 28
+CURL_EXIT = re.compile(r"^curl-exit=(\d+)$", re.MULTILINE)
+
+
+def probe_container(name: str, image: str, url: str, want: int, linger: bool) -> dict:
+    """Returns a container that fetches url with curl and prints
+    curl-exit=<code>. A probe that wants CURL_OK retries for a minute, since
+    the network plugin can drop a new pod's traffic until it has seen the pod.
+    With linger it then sleeps: Substrate deletes a terminated pod labeled
+    ate.dev/worker-pool. It runs as a numeric non-root user, so it also starts
+    in a pod with runAsNonRoot."""
+    curl = f'curl -sS -o /dev/null -w "%{{http_code}}\\n" --connect-timeout 5 --max-time 10 {url}'
+    if want == CURL_OK:
+        script = f'for i in $(seq 12); do {curl}; c=$?; [ "$c" = 0 ] && break; sleep 5; done; echo "curl-exit=$c"'
+    else:
+        script = f'{curl}; echo "curl-exit=$?"'
+    if linger:
+        script += "; sleep 600"
+    return {
+        "name": name,
+        "image": image,
+        "command": ["sh", "-c", script],
+        "securityContext": {
+            "runAsUser": 100,
+            "runAsNonRoot": True,
+            "allowPrivilegeEscalation": False,
+            "capabilities": {"drop": ["ALL"]},
+            "seccompProfile": {"type": "RuntimeDefault"},
+        },
+    }
+
+
+def probe_pod(name: str, ns: str, image: str, url: str, want: int, labels: dict[str, str] | None = None) -> dict:
+    """Returns a Pod that runs probe_container once and lingers."""
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": name, "namespace": ns, "labels": {"app": "mh13-probe", **(labels or {})}},
+        "spec": {"restartPolicy": "Never", "containers": [probe_container("curl", image, url, want, linger=True)]},
+    }
+
+
+def curl_exit(logs: str) -> int | None:
+    """Returns the curl exit code a probe printed, or None before it printed one."""
+    m = CURL_EXIT.search(logs)
+    return int(m.group(1)) if m else None
+
+
+def add_ephemeral_container(kctl: list[str], ns: str, name: str, container: dict) -> None:
+    """Adds container to pod ns/name. A write to the pod between the read and
+    the update conflicts, so it tries three times."""
+    for attempt in range(3):
+        pod = json.loads(lib.run(*kctl, "-n", ns, "get", "pod", name, "-o", "json").stdout)
+        pod["spec"].setdefault("ephemeralContainers", []).append(container)
+        res = lib.run(
+            *kctl, "replace", "--raw", f"/api/v1/namespaces/{ns}/pods/{name}/ephemeralcontainers",
+            "-f", "-", input=json.dumps(pod), check=False,
+        )
+        if res.returncode == 0:
+            return
+        if attempt == 2 or ("Conflict" not in res.stderr and "modified" not in res.stderr):
+            raise RuntimeError(f"MH-13: adding ephemeral container {container['name']} to pod {ns}/{name}: {res.stderr.strip()}")
+
+
+def running_pod(kctl: list[str], ns: str, selector: str) -> dict:
+    """Returns the first running pod (by name) in ns that matches selector and
+    has an IP."""
+    out = lib.run(*kctl, "-n", ns, "get", "pods", "-l", selector, "-o", "json").stdout
+    pods = sorted(
+        (p for p in json.loads(out)["items"]
+         if not p["metadata"].get("deletionTimestamp") and p.get("status", {}).get("phase") == "Running" and p["status"].get("podIP")),
+        key=lambda p: p["metadata"]["name"],
+    )
+    if not pods:
+        raise RuntimeError(f"MH-13: no running pod with {selector} in namespace/{ns}")
+    return pods[0]
+
+
+def check_mh13_network_policy(target: KindTarget, ns: str, image: str) -> None:
+    """MH-13: the NetworkPolicy of ate-env-api is enforced in Kind.
+
+    curl probes, each with a positive and a negative side, so a cluster whose
+    network plugin does not enforce NetworkPolicy fails the check:
+    - ingress: a pod in MH13_PROBE_NS connects to the API port of the Service;
+      a pod in the API's namespace times out, and so does a pod in
+      MH13_PROBE_NS labeled ate.dev/worker-pool (D9).
+    - egress: a pod in MH13_PROBE_NS reaches the metrics port of a CoreDNS
+      pod; an ephemeral container in an API pod times out on it, because the
+      policy admits egress to any destination only on port 53.
+    """
+    lib.step(f"MH-13: probing the NetworkPolicy of ate-env-api from namespace/{MH13_PROBE_NS} and namespace/{ns}...")
+    kctl = ["kubectl", f"--context={target.context}"]
+    lib.run(*kctl, "-n", ns, "get", "networkpolicy", "ate-env-api")
+    source = running_pod(kctl, ns, "app=ate-env-api")
+    dest = running_pod(kctl, "kube-system", "k8s-app=kube-dns")
+    api_url = f"http://ate-env-api.{ns}.svc:7777/healthz"
+    metrics_url = f"http://{dest['status']['podIP']}:9153/metrics"
+    # (namespace, pod, container, want, what)
+    probes = [
+        (MH13_PROBE_NS, "mh13-allowed", "curl", CURL_OK, f"a pod in namespace/{MH13_PROBE_NS} to the API port"),
+        (ns, "mh13-other-ns", "curl", CURL_TIMEOUT, f"a pod in namespace/{ns} to the API port"),
+        (MH13_PROBE_NS, "mh13-worker-pool", "curl", CURL_TIMEOUT, f"a pod labeled ate.dev/worker-pool in namespace/{MH13_PROBE_NS} to the API port"),
+        (MH13_PROBE_NS, "mh13-metrics", "curl", CURL_OK, f"a pod in namespace/{MH13_PROBE_NS} to the metrics port of {dest['metadata']['name']}"),
+    ]
+    pods = [
+        probe_pod("mh13-allowed", MH13_PROBE_NS, image, api_url, CURL_OK),
+        probe_pod("mh13-other-ns", ns, image, api_url, CURL_TIMEOUT),
+        # Substrate leaves a running pod of an unknown pool alone while no
+        # Worker is registered for it.
+        probe_pod("mh13-worker-pool", MH13_PROBE_NS, image, api_url, CURL_TIMEOUT, {"ate.dev/worker-pool": "mh13-probe"}),
+        probe_pod("mh13-metrics", MH13_PROBE_NS, image, metrics_url, CURL_OK),
+    ]
+    # A rerun on REUSE_CLUSTER can find the last run's probes.
+    lib.run(*kctl, "-n", ns, "delete", "pod", "mh13-other-ns", "--ignore-not-found", "--wait=true", check=False)
+    lib.run(*kctl, "wait", "--for=delete", f"namespace/{MH13_PROBE_NS}", "--timeout=120s", check=False)
+    try:
+        lib.pipe(["kubectl", "create", "namespace", MH13_PROBE_NS, "--dry-run=client", "-o", "yaml"], [*kctl, "apply", "-f", "-"])
+        for pod in pods:
+            lib.run(*kctl, "apply", "-f", "-", input=json.dumps(pod))
+        # Ephemeral containers cannot be removed, so each run adds one with a
+        # new name; on REUSE_CLUSTER the terminated ones stay until the pod is
+        # replaced. It runs in the source pod's network namespace.
+        egress = f"mh13-egress-{os.urandom(3).hex()}"
+        add_ephemeral_container(kctl, ns, source["metadata"]["name"], probe_container(egress, image, metrics_url, CURL_TIMEOUT, linger=False))
+        probes.append((ns, source["metadata"]["name"], egress, CURL_TIMEOUT, f"ate-env-api pod {source['metadata']['name']} to the metrics port of {dest['metadata']['name']}"))
+        failures = []
+        for pns, name, container, want, what in probes:
+            def printed(pns=pns, name=name, container=container):
+                logs = lib.run(*kctl, "-n", pns, "logs", name, "-c", container, check=False).stdout
+                return logs.strip() if curl_exit(logs) is not None else None
+            logs = lib.wait_until(printed, timeout=180.0, interval=2.0, what=f"MH-13 probe {name}/{container}")
+            code = curl_exit(logs)
+            logs = " ".join(logs.splitlines())
+            verdict = "connects" if want == CURL_OK else "times out"
+            lib.step(f"  {what}: curl exit {code} ({logs or 'no output'}), want exit {want} ({verdict})")
+            if code != want:
+                failures.append(f"{what}: curl exit {code} ({logs}), want {want} ({verdict})")
+        if failures:
+            raise RuntimeError(
+                "MH-13: the NetworkPolicy of ate-env-api is not enforced as written (does the CNI enforce NetworkPolicy?):\n"
+                + "\n".join(failures)
+            )
+    finally:
+        lib.run(*kctl, "-n", ns, "delete", "pod", "mh13-other-ns", "--ignore-not-found", "--wait=false", check=False)
+        lib.run(*kctl, "delete", "namespace", MH13_PROBE_NS, "--ignore-not-found", "--wait=false", check=False)
 
 
 def grant_reporter_viewer(target: KindTarget, ate_ctl: Path, ate_env: Path) -> None:
@@ -990,6 +1151,7 @@ def main() -> None:
         imgs = build_images(root, sub_dir, target)
         auth_token = deploy_manifests(target, ate_ctl, ate_env, ns, tmpl, imgs)
         check_mh5_security_context(target, ns, "ate-env-api")
+        check_mh13_network_policy(target, ns, target.nonroot_image)
         check_mh4_pod_security_restricted(target, ate_env, imgs)
         if target.rootfs_image:
             register_e2b_template(root, target, ate_ctl, ate_env, ns, tmpl, imgs["guest"])

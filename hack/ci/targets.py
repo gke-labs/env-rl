@@ -52,7 +52,7 @@ DEFAULT_KIND_MUSL_IMAGE = (
     "docker.io/library/alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"
 )
 
-# Digest resolved 2026-11-12, the envd layer test needs an image with sh whose USER is not root (curl_user), refresh manually; see docs/chores/check-pins.md
+# Digest resolved 2026-11-12, the envd layer test needs an image with sh whose USER is not root (curl_user), refresh manually; see docs/chores/check-pins.md; the MH-13 probes of hack/ci/e2e.py run its curl
 DEFAULT_KIND_NONROOT_IMAGE = (
     "docker.io/curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93"
 )

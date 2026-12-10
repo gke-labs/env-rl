@@ -17,6 +17,7 @@ global viewer binding (the pure merge, and the read and the ensure over a
 scripted lib.run), and the manifest hardening checks MH-4 and MH-5."""
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -345,3 +346,137 @@ def test_mh5_reads_only_running_pods(monkeypatch):
     pods["items"] = [evicted]
     with pytest.raises(RuntimeError, match="no running"):
         e2e.check_mh5_security_context(target, "ate-env", "ate-env-api")
+
+
+class _ProbeKubectl:
+    """Stands in for lib.run in the MH-13 check: one running ate-env-api pod
+    and one CoreDNS pod, and each probe prints the curl exit code codes gives
+    for its pod name ("egress" for the ephemeral container) on its second
+    read of the logs."""
+
+    def __init__(self, codes: dict[str, int], pods: int = 1, conflicts: int = 0):
+        self.codes, self.pods, self.conflicts = codes, pods, conflicts
+        self.calls: list[tuple] = []
+        self.egress = ""
+        self.reads: dict[str, int] = {}
+
+    def _pod(self, name: str, ip: str = "10.0.0.9") -> dict:
+        return {
+            "metadata": {"name": name},
+            "spec": {"containers": [{"name": "ate-env-api"}]},
+            "status": {"phase": "Running", "podIP": ip},
+        }
+
+    def __call__(self, *argv, input=None, check=True, **_kw):
+        self.calls.append((argv, input))
+        out = ""
+        if "replace" in argv:
+            if self.conflicts:
+                self.conflicts -= 1
+                err = 'Operation cannot be fulfilled on pods "ate-env-api-0": the object has been modified'
+                return subprocess.CompletedProcess(list(argv), 1, stdout="", stderr=err)
+            self.egress = json.loads(input)["spec"]["ephemeralContainers"][-1]["name"]
+        elif "logs" in argv:
+            name, container = argv[argv.index("logs") + 1], argv[argv.index("-c") + 1]
+            key = "egress" if container == self.egress else name
+            self.reads[key] = self.reads.get(key, 0) + 1
+            if self.reads[key] > 1:
+                out = f"200\ncurl-exit={self.codes[key]}\n"
+        elif argv[2:6] == ("-n", "ate-env", "get", "pods"):
+            out = json.dumps({"items": [self._pod(f"ate-env-api-{i}") for i in range(self.pods)]})
+        elif argv[2:6] == ("-n", "kube-system", "get", "pods"):
+            assert argv[argv.index("-l") + 1] == "k8s-app=kube-dns"
+            out = json.dumps({"items": [self._pod("coredns-1", "10.0.0.5"), dict(self._pod("coredns-0", "10.0.0.3"), status={"phase": "Pending"})]})
+        elif "get" in argv and "pod" in argv:
+            out = json.dumps(self._pod(argv[argv.index("pod") + 1]))
+        return subprocess.CompletedProcess(list(argv), 0, stdout=out, stderr="")
+
+
+ENFORCED = {"mh13-allowed": 0, "mh13-other-ns": 28, "mh13-worker-pool": 28, "mh13-metrics": 0, "egress": 28}
+
+
+def _run_mh13(monkeypatch, fake: _ProbeKubectl):
+    monkeypatch.setattr(e2e.lib, "run", fake)
+    monkeypatch.setattr(e2e.lib, "pipe", lambda *a, **k: subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
+    monkeypatch.setattr(e2e.lib.time, "sleep", lambda *_a: None)
+    e2e.check_mh13_network_policy(SimpleNamespace(context="kind-test"), "ate-env", "curl-img")
+
+
+def _applied(fake: _ProbeKubectl) -> dict[str, dict]:
+    return {json.loads(i)["metadata"]["name"]: json.loads(i) for a, i in fake.calls if "apply" in a and i}
+
+
+def test_mh13_passes_when_the_policy_is_enforced(monkeypatch):
+    fake = _ProbeKubectl(ENFORCED)
+    _run_mh13(monkeypatch, fake)
+    pods = _applied(fake)
+    assert {n: p["metadata"]["namespace"] for n, p in pods.items()} == {
+        "mh13-allowed": e2e.MH13_PROBE_NS,
+        "mh13-other-ns": "ate-env",
+        "mh13-worker-pool": e2e.MH13_PROBE_NS,
+        "mh13-metrics": e2e.MH13_PROBE_NS,
+    }
+    assert "ate.dev/worker-pool" in pods["mh13-worker-pool"]["metadata"]["labels"]
+    assert all("ate.dev/worker-pool" not in p["metadata"]["labels"] for n, p in pods.items() if n != "mh13-worker-pool")
+    url = lambda p: re.search(r"--max-time 10 (\S+);", p["spec"]["containers"][0]["command"][-1]).group(1)
+    api_url = "http://ate-env-api.ate-env.svc:7777/healthz"
+    assert url(pods["mh13-allowed"]) == url(pods["mh13-other-ns"]) == url(pods["mh13-worker-pool"]) == api_url
+    # Only the probes that must connect retry.
+    script = lambda p: p["spec"]["containers"][0]["command"][-1]
+    assert "seq 12" in script(pods["mh13-allowed"]) and "seq 12" in script(pods["mh13-metrics"])
+    assert "seq 12" not in script(pods["mh13-other-ns"]) and "seq 12" not in script(pods["mh13-worker-pool"])
+    assert url(pods["mh13-metrics"]) == "http://10.0.0.5:9153/metrics"
+    # The ephemeral container goes into the API pod, to the same URL.
+    replace = next(c for c in fake.calls if "replace" in c[0])
+    assert replace[0][replace[0].index("--raw") + 1] == "/api/v1/namespaces/ate-env/pods/ate-env-api-0/ephemeralcontainers"
+    eph = json.loads(replace[1])["spec"]["ephemeralContainers"][-1]
+    assert "http://10.0.0.5:9153/metrics;" in eph["command"][-1] and "sleep" not in eph["command"][-1] and "seq" not in eph["command"][-1]
+    # Every probe pod lingers, so Substrate never deletes the worker-pool one.
+    assert all(p["spec"]["containers"][0]["command"][-1].endswith("; sleep 600") for p in pods.values())
+    assert eph["securityContext"]["runAsUser"] == 100 and eph["securityContext"]["runAsNonRoot"] is True
+    assert fake.calls[-1][0][2:4] == ("delete", "namespace")
+
+
+@pytest.mark.parametrize("probe", ["mh13-other-ns", "mh13-worker-pool", "egress"])
+def test_mh13_fails_when_a_negative_probe_connects(monkeypatch, probe):
+    fake = _ProbeKubectl(dict(ENFORCED, **{probe: 0}))
+    with pytest.raises(RuntimeError, match="MH-13.*\n.*curl exit 0"):
+        _run_mh13(monkeypatch, fake)
+    assert fake.calls[-1][0][2:4] == ("delete", "namespace")
+
+
+def test_mh13_fails_on_a_cluster_that_does_not_enforce(monkeypatch):
+    fake = _ProbeKubectl(dict.fromkeys(ENFORCED, 0))
+    with pytest.raises(RuntimeError) as err:
+        _run_mh13(monkeypatch, fake)
+    msg = str(err.value)
+    assert "does the CNI enforce NetworkPolicy" in msg
+    assert all(w in msg for w in ("namespace/ate-env to the API port", "ate.dev/worker-pool", "ate-env-api pod ate-env-api-0"))
+
+
+@pytest.mark.parametrize("probe,code", [("mh13-allowed", 28), ("mh13-metrics", 7), ("mh13-other-ns", 6), ("egress", 7)])
+def test_mh13_fails_on_any_other_exit_code(monkeypatch, probe, code):
+    # A DNS failure (6) or a refused connection (7) is neither outcome.
+    with pytest.raises(RuntimeError, match=f"curl exit {code}"):
+        _run_mh13(monkeypatch, _ProbeKubectl(dict(ENFORCED, **{probe: code})))
+
+
+def test_mh13_retries_a_conflicting_ephemeral_container_update(monkeypatch):
+    fake = _ProbeKubectl(ENFORCED, conflicts=2)
+    _run_mh13(monkeypatch, fake)
+    assert sum("replace" in c[0] for c in fake.calls) == 3
+    with pytest.raises(RuntimeError, match="adding ephemeral container"):
+        _run_mh13(monkeypatch, _ProbeKubectl(ENFORCED, conflicts=3))
+
+
+def test_mh13_needs_a_running_api_pod(monkeypatch):
+    with pytest.raises(RuntimeError, match="no running pod with app=ate-env-api"):
+        _run_mh13(monkeypatch, _ProbeKubectl(ENFORCED, pods=0))
+
+
+def test_mh13_curl_exit_reads_the_printed_code():
+    assert e2e.curl_exit("") is None
+    assert e2e.curl_exit("curl: (28) Connection timed out\n000\ncurl-exit=28\n") == 28
+    assert e2e.curl_exit("200\ncurl-exit=0") == 0
+    assert e2e.curl_exit("xcurl-exit=0\n") is None
