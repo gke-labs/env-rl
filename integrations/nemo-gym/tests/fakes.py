@@ -370,11 +370,17 @@ class _BearerCheck(grpc.aio.ServerInterceptor):
 
 
 @contextlib.asynccontextmanager
-async def serve(state: FakeAteEnv | None = None, *, max_streams: int | None = None):
+async def serve(
+    state: FakeAteEnv | None = None,
+    *,
+    max_streams: int | None = None,
+    credentials: grpc.ServerCredentials | None = None,
+):
     """Run the fake ate-env-api on a loopback port; yields ``(target, state)``.
 
     ``max_streams`` is the HTTP/2 stream limit per client connection, as
     ate-env-api's ``-max-concurrent-streams``; a call past it queues in the client.
+    ``credentials`` serves TLS instead of plaintext.
     """
     state = state or FakeAteEnv()
     options = [("grpc.max_concurrent_streams", max_streams)] if max_streams else None
@@ -382,7 +388,10 @@ async def serve(state: FakeAteEnv | None = None, *, max_streams: int | None = No
     env_pb2_grpc.add_EnvironmentServiceServicer_to_server(FakeEnvironmentService(state), server)
     guest_pb2_grpc.add_ProcessServiceServicer_to_server(FakeProcessService(state), server)
     guest_pb2_grpc.add_FileSystemServiceServicer_to_server(FakeFileSystemService(state), server)
-    port = server.add_insecure_port("127.0.0.1:0")
+    if credentials is None:
+        port = server.add_insecure_port("127.0.0.1:0")
+    else:
+        port = server.add_secure_port("127.0.0.1:0", credentials)
     await server.start()
     try:
         yield f"127.0.0.1:{port}", state

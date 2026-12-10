@@ -358,6 +358,12 @@ user needs to know across them.
   `DELETING` from its initial actor read before calling `guestSession`, and `awaitWake` fails fast
   with `FailedPrecondition` and `ate-env-start-failure: crashed` when the router returns
   `ACTOR_STATE_CRASHED` and the follow-up state read fails transiently.
+- `integrations/nemo-gym`: an `https://` `api_url` uses the
+  `SUBSTRATE_ENV_TLS_CA_FILE`, `SUBSTRATE_ENV_TLS_SERVER_NAME` and
+  `SUBSTRATE_ENV_TLS_CLIENT_CERT` variables on the provider's gRPC calls. It
+  trusted only the system roots before. With one of the variables set, a
+  plaintext `api_url` or `endpoint_url` fails when the provider is built
+  (docs/plans/nemo-gym, NG-35).
 - Clients of `ate-env-api` (breaking for callers using `https://` against a
   plaintext server): the Go and Python clients, and the tools built on them
   (`ate-env`, `swebench-loader`, `bench`), dial TLS for an `https://` endpoint,

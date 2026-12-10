@@ -39,10 +39,8 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import urlparse
 
 import grpc
-import grpc.aio
 from ate_env_rl import (
     Client,
     Env,
@@ -99,6 +97,13 @@ _ENV_PORT_HEADER = "X-Env-Port"
 _ENV_AUTHORIZATION_HEADER = "X-Env-Authorization"
 # Environment variable with the bearer token, the one the ate-env CLI reads.
 _AUTH_TOKEN_ENV = "SUBSTRATE_ENV_AUTH_TOKEN"
+# The TLS variables of ate_env_rl.Client and the ate-env CLI: the trust bundle,
+# the server name and the client certificate of an https:// ate-env-api.
+_TLS_ENVS = (
+    "SUBSTRATE_ENV_TLS_CA_FILE",
+    "SUBSTRATE_ENV_TLS_SERVER_NAME",
+    "SUBSTRATE_ENV_TLS_CLIENT_CERT",
+)
 # The ate-env guest's own port in every environment: not a daemon port, and
 # the port proxy refuses it too.
 _GUEST_PORT = 80
@@ -266,7 +271,9 @@ def _atespace_option(options: Mapping[str, Any], where: str) -> str | None:
 class ConnectionConfig:
     """`connection:` block of the provider config."""
 
-    # host:port or an http(s):// URL of ate-env-api. Plain gRPC (h2c) unless https.
+    # host:port or an http(s):// URL of ate-env-api, with a lowercase scheme and
+    # no path, as ate_env_rl.Client takes it. Plain gRPC (h2c) unless https,
+    # which uses TLS with the SUBSTRATE_ENV_TLS_* variables.
     api_url: str = "http://127.0.0.1:7777"
     # Deadline for each lifecycle RPC (create / get / delete).
     request_timeout_s: float = 30.0
@@ -320,6 +327,23 @@ class ConnectionConfig:
         because ``SandboxEndpoint`` rejects a bare ``host:port``."""
         base = self.endpoint_url or self.api_url
         return base if "://" in base else f"http://{base}"
+
+    def check_tls(self, *, check_api_url: bool) -> None:
+        """With a SUBSTRATE_ENV_TLS_* variable set, ``api_url`` (when the
+        provider opens the client) and the endpoint base must be https, so a
+        forgotten scheme does not send the token in plaintext."""
+        set_envs = [env for env in _TLS_ENVS if os.environ.get(env, "").strip()]
+        if not set_envs:
+            return
+        urls = {"endpoint_url" if self.endpoint_url else "api_url": self.endpoint_base()}
+        if check_api_url:
+            urls["api_url"] = self.api_url
+        for key, url in urls.items():
+            if not url.startswith("https://"):
+                raise ValueError(
+                    f"sandbox.substrate.connection.{key} {url!r}: an https:// URL is required "
+                    f"with {', '.join(set_envs)}"
+                )
 
 
 @dataclass(frozen=True)
@@ -469,6 +493,7 @@ class SubstrateSandboxProvider:
         # Sent on the gRPC calls of a client the provider opens and on each
         # endpoint() request; a caller-owned client keeps its own token.
         self._auth_token = self._connection.resolve_auth_token()
+        self._connection.check_tls(check_api_url=client is None)
         # Parking state per sandbox id, made on first use and dropped on close;
         # the park tasks, so aclose() can wait for them; the mode idle parks
         # use, None under the `never` policy. An ate-env-api that predates
@@ -482,15 +507,13 @@ class SubstrateSandboxProvider:
         # first execs share that one probe.
         self._user_switch: dict[str, _UserSwitch] = {}
         self._user_probe_lock: dict[str, asyncio.Lock] = {}
-        # The channel is opened lazily so constructing a provider never dials.
+        # The client is opened lazily so constructing a provider never dials.
         self._client: Client | None = client
         self._owns_client = client is None
-        self._channel: grpc.aio.Channel | None = None
         # File transfers of a client the provider opens, and the park calls a
         # transfer waits for, go over a connection of their own (see
         # uploads_independent_of_execs).
         self._file_client: Client | None = None
-        self._file_channel: grpc.aio.Channel | None = None
 
     # -- provider contract -------------------------------------------------
 
@@ -990,18 +1013,14 @@ class SubstrateSandboxProvider:
             await self._client.close()
         if self._file_client is not None:
             await self._file_client.close()
-        for channel in (self._channel, self._file_channel):
-            if channel is not None:
-                await channel.close()
         self._client = None if self._owns_client else self._client
         self._file_client = None
-        self._channel = self._file_channel = None
 
     # -- internals ----------------------------------------------------------
 
     def _ate(self) -> Client:
         if self._client is None:
-            self._client, self._channel = self._open_client(self._connection.api_url)
+            self._client = self._open_client()
         return self._client
 
     def _files(self) -> Client:
@@ -1012,27 +1031,17 @@ class SubstrateSandboxProvider:
         if not self._owns_client:
             return self._ate()
         if self._file_client is None:
-            self._file_client, self._file_channel = self._open_client(
-                self._connection.api_url, own_connection=True
-            )
+            self._file_client = self._open_client(own_connection=True)
         return self._file_client
 
-    def _open_client(
-        self, api_url: str, *, own_connection: bool = False
-    ) -> tuple[Client, grpc.aio.Channel | None]:
-        """A client for ``api_url`` and the channel to close after it, if the
-        provider made one. Channels to one target share a connection unless
-        ``own_connection`` gives this one a subchannel pool of its own."""
+    def _open_client(self, *, own_connection: bool = False) -> Client:
+        """A client for ``api_url``. Channels to one target share a connection
+        unless ``own_connection`` gives this one a subchannel pool of its own.
+        ``Client`` applies the SUBSTRATE_ENV_TLS_* variables to an https URL."""
         options = [("grpc.use_local_subchannel_pool", 1)] if own_connection else None
-        url = urlparse(api_url if "://" in api_url else f"//{api_url}")
-        if url.scheme == "https":
-            # Hand Client a TLS channel with default roots for https:// endpoints.
-            target = f"{url.hostname}:{url.port or 443}"
-            channel = grpc.aio.secure_channel(
-                target, grpc.ssl_channel_credentials(), options=options
-            )
-            return Client(channel=channel, auth_token=self._auth_token), channel
-        return Client(api_url, auth_token=self._auth_token, channel_options=options), None
+        return Client(
+            self._connection.api_url, auth_token=self._auth_token, channel_options=options
+        )
 
     def _atespace_of(self, raw: Mapping[str, Any]) -> str:
         return str(raw.get("atespace") or self._create.atespace)

@@ -62,9 +62,13 @@ async def stack(
     *,
     state: FakeAteEnv | None = None,
     connection: dict | None = None,
+    credentials: grpc.ServerCredentials | None = None,
 ):
-    """A provider dialing a fake ate-env-api; yields ``(provider, fake)``."""
-    async with serve(state) as (target, fake):
+    """A provider dialing a fake ate-env-api; yields ``(provider, fake)``.
+    With ``credentials`` the fake serves TLS and ``api_url`` is https."""
+    async with serve(state, credentials=credentials) as (target, fake):
+        if credentials is not None:
+            target = f"https://{target}"
         config = {
             "connection": {"api_url": target, "request_timeout_s": 5.0, **(connection or {})},
             "create": {
@@ -834,11 +838,166 @@ def test_https_api_url_uses_a_tls_channel():
             {"connection": {"api_url": "https://ate-env.example:443"}}
         )
         try:
-            assert provider._ate() is not None  # noqa: SLF001 - opens the channel, never dials
-            assert provider._channel is not None  # noqa: SLF001
+            # Opens the client, never dials. Client makes a TLS channel for https
+            # (test_ng35_tls_variables_reach_the_api_and_the_endpoint dials one).
+            assert provider._ate().endpoint == "https://ate-env.example:443"  # noqa: SLF001
         finally:
             await provider.aclose()
-        assert provider._channel is None  # noqa: SLF001
+        assert provider._client is None  # noqa: SLF001
+
+    run(t())
+
+
+# The only name on the test server's certificate, as on a podcert serving
+# certificate; the fake listens on 127.0.0.1.
+_TLS_SERVER_NAME = "ate-env-api.ate-env.svc"
+
+
+@pytest.fixture(scope="module")
+def pki(tmp_path_factory):
+    """A test CA, a server key pair for _TLS_SERVER_NAME and a client credential
+    bundle (the key, then the certificate, as the kubelet projects it)."""
+    if shutil.which("openssl") is None:
+        pytest.skip("openssl is not installed")
+    d = tmp_path_factory.mktemp("pki")
+
+    def openssl(*args: str) -> None:
+        subprocess.run(["openssl", *args], check=True, capture_output=True)
+
+    openssl(
+        "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=test-ca", "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign",
+        "-keyout", str(d / "ca.key"), "-out", str(d / "ca.pem"),
+    )  # fmt: skip
+    for name, ext in (
+        ("server", f"subjectAltName=DNS:{_TLS_SERVER_NAME}\nextendedKeyUsage=serverAuth\n"),
+        ("client", "subjectAltName=URI:spiffe://cluster.local/ns/rl/sa/gym\nextendedKeyUsage=clientAuth\n"),
+    ):
+        (d / f"{name}.ext").write_text(ext)
+        openssl(
+            "req", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={name}",
+            "-keyout", str(d / f"{name}.key"), "-out", str(d / f"{name}.csr"),
+        )  # fmt: skip
+        openssl(
+            "x509", "-req", "-in", str(d / f"{name}.csr"), "-CA", str(d / "ca.pem"),
+            "-CAkey", str(d / "ca.key"), "-CAcreateserial", "-days", "1",
+            "-extfile", str(d / f"{name}.ext"), "-out", str(d / f"{name}.pem"),
+        )  # fmt: skip
+    (d / "client-bundle.pem").write_bytes(
+        (d / "client.key").read_bytes() + (d / "client.pem").read_bytes()
+    )
+    return d
+
+
+def _mtls_credentials(pki: Path) -> grpc.ServerCredentials:
+    """Server credentials for _TLS_SERVER_NAME that require a client
+    certificate from the test CA."""
+    return grpc.ssl_server_credentials(
+        (((pki / "server.key").read_bytes(), (pki / "server.pem").read_bytes()),),
+        root_certificates=(pki / "ca.pem").read_bytes(),
+        require_client_auth=True,
+    )
+
+
+def _set_tls_envs(monkeypatch, pki: Path, *, omit: str | None = None) -> None:
+    envs = {
+        "SUBSTRATE_ENV_TLS_CA_FILE": str(pki / "ca.pem"),
+        "SUBSTRATE_ENV_TLS_SERVER_NAME": _TLS_SERVER_NAME,
+        "SUBSTRATE_ENV_TLS_CLIENT_CERT": str(pki / "client-bundle.pem"),
+    }
+    for env, value in envs.items():
+        if env == omit:
+            monkeypatch.delenv(env, raising=False)
+        else:
+            monkeypatch.setenv(env, value)
+
+
+def test_ng35_tls_variables_reach_the_api_and_the_endpoint(pki, tmp_path, monkeypatch):
+    """NG-35: with an https api_url, the SUBSTRATE_ENV_TLS_* variables set the
+    trust bundle, the server name and the client certificate of the provider's
+    gRPC calls, file transfers included, and endpoint() hands out the https URL."""
+    _set_tls_envs(monkeypatch, pki)
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "s3cret")
+
+    async def t():
+        state = FakeAteEnv(require_token="s3cret")
+        async with stack(state=state, credentials=_mtls_credentials(pki)) as (provider, fake):
+            handle = await provider.create(SandboxSpec(ports=(6000,)))
+            assert (await provider.exec(handle, "echo hi")).return_code == 0
+            src, dst = tmp_path / "src.bin", tmp_path / "dst.bin"
+            src.write_bytes(b"over tls")
+            await provider.upload_file(handle, src, "/data/up.bin")
+            await provider.download_file(handle, "/data/up.bin", dst)
+            assert dst.read_bytes() == b"over tls"
+            ep = await provider.endpoint(handle, 6000)
+            assert ep.endpoint == provider._connection.api_url  # noqa: SLF001
+            assert ep.endpoint.startswith("https://127.0.0.1:")
+            assert ep.headers["X-Env-Authorization"] == "Bearer s3cret"
+            await provider.close(handle)
+        assert {m.rsplit("/", 1)[-1] for m, _ in fake.auth_seen} >= {
+            "CreateEnvironment", "StartProcess", "WriteFile", "ReadFile", "DeleteEnvironment",
+        }
+
+    run(t())
+
+
+@pytest.mark.parametrize(
+    "omit",
+    ["SUBSTRATE_ENV_TLS_CA_FILE", "SUBSTRATE_ENV_TLS_SERVER_NAME", "SUBSTRATE_ENV_TLS_CLIENT_CERT"],
+)
+def test_ng35_each_tls_variable_is_needed(pki, monkeypatch, omit):
+    """NG-35: without the trust bundle, the server name or the client
+    certificate, the TLS handshake with the test server fails, so each variable
+    reaches the channel."""
+    _set_tls_envs(monkeypatch, pki, omit=omit)
+
+    async def t():
+        async with stack(
+            connection={"request_timeout_s": 2.0}, credentials=_mtls_credentials(pki)
+        ) as (provider, _fake):
+            with pytest.raises(SandboxCreateError):
+                await provider.create(SandboxSpec())
+
+    run(t())
+
+
+@pytest.mark.parametrize(
+    "connection, key",
+    [
+        ({"api_url": "127.0.0.1:7777"}, "api_url"),
+        ({"api_url": "http://127.0.0.1:7777"}, "api_url"),
+        ({"api_url": "https://ate-env.example", "endpoint_url": "http://ate-env.example"}, "endpoint_url"),
+        ({"api_url": "http://ate-env.example", "endpoint_url": "https://ate-env.example"}, "api_url"),
+    ],
+)
+def test_ng35_tls_variables_need_https_urls(monkeypatch, connection, key):
+    """NG-35: with a SUBSTRATE_ENV_TLS_* variable set, a plaintext api_url or
+    endpoint base is a config error at construction, before any call or
+    endpoint() could send the token in plaintext."""
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", _TLS_SERVER_NAME)
+    with pytest.raises(ValueError, match=rf"connection\.{key} .*SUBSTRATE_ENV_TLS_SERVER_NAME"):
+        SubstrateSandboxProvider({"connection": connection})
+
+
+def test_ng35_a_caller_owned_client_skips_the_api_url_check(monkeypatch):
+    """NG-35: a caller-owned client brings its own channel, so only the
+    endpoint base must be https."""
+
+    async def t():
+        client = Client("127.0.0.1:1", auth_token="")
+        monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", "/unused/ca.pem")
+        try:
+            provider = SubstrateSandboxProvider(
+                {"connection": {"endpoint_url": "https://ate-env.example"}}, client=client
+            )
+            assert provider._connection.endpoint_base() == "https://ate-env.example"
+            with pytest.raises(ValueError, match="endpoint_url"):
+                SubstrateSandboxProvider(
+                    {"connection": {"endpoint_url": "http://ate-env.example"}}, client=client
+                )
+        finally:
+            await client.close()
 
     run(t())
 

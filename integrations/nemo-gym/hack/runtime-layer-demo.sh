@@ -25,7 +25,10 @@
 #            (digest-pinned ate-env-guest), ROOTFS_IMAGE
 #            (digest-pinned task image, e.g. python:3.12-slim@sha256:...)
 # Optional:  TEMPLATE (gym-nemo), ATESPACE (ate-env), SUBSTRATE_ENV_API
-#            (127.0.0.1:7777, ate-env-api reached by port-forward), PORT
+#            (127.0.0.1:7777, ate-env-api reached by port-forward; an
+#            https:// URL uses TLS with SUBSTRATE_ENV_TLS_CA_FILE,
+#            SUBSTRATE_ENV_TLS_SERVER_NAME and SUBSTRATE_ENV_TLS_CLIENT_CERT
+#            for the CLI and curl alike), PORT
 #            (6000), EXEC_PORT (unset: no exec server), FORCE=1 (recreate the
 #            template), ATE_ENV, KUBECTL_ATE
 set -euo pipefail
@@ -86,27 +89,50 @@ echo "serving after $(( $(now) - t0 ))s (readiness waited for the sidecars' /hea
 step "inside the environment: POST /execute to 127.0.0.1:${PORT}"
 "${ATE_ENV}" "${ID}" shell "${PY} -c \"import json,urllib.request; r=urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:${PORT}/execute', data=json.dumps({'generated_code':'print(6*7)','language':'python','timeout':10}).encode(), headers={'Content-Type':'application/json'})); print(r.read().decode())\""
 
-api="http://${SUBSTRATE_ENV_API}"
-auth=()
+case "${SUBSTRATE_ENV_API}" in
+  *://*) api="${SUBSTRATE_ENV_API%/}" ;;
+  *) api="http://${SUBSTRATE_ENV_API}" ;;
+esac
+curl_args=()
+if [[ "${api}" == https://* ]]; then
+  if [ -n "${SUBSTRATE_ENV_TLS_CA_FILE:-}" ]; then
+    curl_args+=(--cacert "${SUBSTRATE_ENV_TLS_CA_FILE}")
+  fi
+  if [ -n "${SUBSTRATE_ENV_TLS_CLIENT_CERT:-}" ]; then
+    curl_args+=(--cert "${SUBSTRATE_ENV_TLS_CLIENT_CERT}")
+  fi
+  if [ -n "${SUBSTRATE_ENV_TLS_SERVER_NAME:-}" ]; then
+    # Ask for the certificate's name and connect to the address, as the CLI does
+    # (no IPv6 literal).
+    hostport=${api#https://}
+    hostport=${hostport%%/*}
+    port=443
+    if [[ "${hostport}" == *:* ]]; then
+      port=${hostport##*:}
+    fi
+    curl_args+=(--connect-to "${SUBSTRATE_ENV_TLS_SERVER_NAME}:${port}:${hostport%:*}:${port}")
+    api="https://${SUBSTRATE_ENV_TLS_SERVER_NAME}:${port}"
+  fi
+fi
 if [ -n "${SUBSTRATE_ENV_AUTH_TOKEN:-}" ]; then
-  auth=(-H "X-Env-Authorization: Bearer ${SUBSTRATE_ENV_AUTH_TOKEN}")
+  curl_args+=(-H "X-Env-Authorization: Bearer ${SUBSTRATE_ENV_AUTH_TOKEN}")
 fi
 body='{"generated_code":"import sys; print(sys.version.split()[0]); print(6*7)","language":"python","timeout":10}'
 step "outside, header form: ${api} with X-Env-Id/X-Env-Port"
 t1=$(now)
-curl -fsS -X POST "${api}/execute" "${auth[@]}" -H "X-Env-Id: ${ID}" -H "X-Env-Atespace: ${ATESPACE}" -H "X-Env-Port: ${PORT}" \
+curl -fsS -X POST "${api}/execute" "${curl_args[@]}" -H "X-Env-Id: ${ID}" -H "X-Env-Atespace: ${ATESPACE}" -H "X-Env-Port: ${PORT}" \
   -H 'Content-Type: application/json' -d "${body}"; echo " ($(( $(now) - t1 ))s)"
 
 step "outside, path form: ${api}/v1alpha/atespaces/${ATESPACE}/envs/${ID}/ports/${PORT}/execute"
-curl -fsS -X POST "${api}/v1alpha/atespaces/${ATESPACE}/envs/${ID}/ports/${PORT}/execute" "${auth[@]}" \
+curl -fsS -X POST "${api}/v1alpha/atespaces/${ATESPACE}/envs/${ID}/ports/${PORT}/execute" "${curl_args[@]}" \
   -H 'Content-Type: application/json' -d '{"generated_code":"print(\"ipython session\"); x = 40","language":"ipython","timeout":10}' -H 'X-Session-ID: demo'; echo
-curl -fsS -X POST "${api}/v1alpha/atespaces/${ATESPACE}/envs/${ID}/ports/${PORT}/execute" "${auth[@]}" \
+curl -fsS -X POST "${api}/v1alpha/atespaces/${ATESPACE}/envs/${ID}/ports/${PORT}/execute" "${curl_args[@]}" \
   -H 'Content-Type: application/json' -d '{"generated_code":"print(x + 2)","language":"ipython","timeout":10}' -H 'X-Session-ID: demo'; echo
 
 if [ -n "${EXEC_PORT}" ]; then
   step "NeMo Gym exec server on ${EXEC_PORT}: POST /exec"
   # shellcheck disable=SC2016  # $(hostname) expands inside the sandbox, not here
-  curl -fsS -X POST "${api}/exec" "${auth[@]}" -H "X-Env-Id: ${ID}" -H "X-Env-Atespace: ${ATESPACE}" -H "X-Env-Port: ${EXEC_PORT}" \
+  curl -fsS -X POST "${api}/exec" "${curl_args[@]}" -H "X-Env-Id: ${ID}" -H "X-Env-Atespace: ${ATESPACE}" -H "X-Env-Port: ${EXEC_PORT}" \
     -H 'Content-Type: application/json' -d '{"cmd":"echo hello from $(hostname); id -u","timeout":10}'; echo
 fi
 

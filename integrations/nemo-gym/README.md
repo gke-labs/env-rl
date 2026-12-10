@@ -172,6 +172,22 @@ sandbox:
 ate-env adopted substrate's vocabulary); setting both is an error. `api_url` is plain gRPC
 (h2c) like the Go client and CLI; an `https://` URL opens a TLS channel instead.
 
+For an ate-env-api that serves TLS (`-tls-cert-file`, or `ate-env manifest --api-tls`), write
+`https://` in `api_url` and set the variables of the Python client and the `ate-env` CLI:
+
+- `SUBSTRATE_ENV_TLS_CA_FILE`: the PEM trust bundle that signs the server certificate, instead of
+  the system roots.
+- `SUBSTRATE_ENV_TLS_SERVER_NAME`: the name the certificate must hold, instead of the host of
+  `api_url`, for example `ate-env-api.ate-env.svc` over a port-forward.
+- `SUBSTRATE_ENV_TLS_CLIENT_CERT`: a PEM credential bundle (the certificate chain and the key in
+  one file) to present as the client certificate.
+
+They apply to the provider's gRPC calls. With one of them set, a plaintext `api_url` or
+`endpoint_url` is a configuration error when the provider is built, so the provider never hands out
+the token for plaintext. A TLS file that is missing or does not parse fails the provider's first
+call with `ValueError`. A caller-owned `client` keeps its own channel, and then only the
+`endpoint()` URL is checked.
+
 When ate-env-api requires a bearer token (`-auth-token-file` on the API), point
 `connection.auth_token_file` at a file that holds it, or set `SUBSTRATE_ENV_AUTH_TOKEN`, the
 variable the `ate-env` CLI also reads; the file wins when both are set. The provider sends the
@@ -404,6 +420,16 @@ crane digest <registry>/nemo-runtime-layer:<tag>   # templates take the digest, 
    as in Gym's Docker provider; `create()` rejects a spec whose ports are outside 1-65535 or name
    the guest's port 80. Set `connection.endpoint_url` when the code that calls the daemon reaches
    ate-env-api at another address than the provider does.
+
+   Against a TLS ate-env-api, `ep.endpoint` is an `https://` URL, and the HTTP client of the code
+   that calls the daemon must trust the server certificate itself: `SandboxEndpoint` carries only
+   the URL and the headers. With httpx, pass
+   `verify=ssl.create_default_context(cafile=os.environ["SUBSTRATE_ENV_TLS_CA_FILE"])`, and call
+   `load_cert_chain(os.environ["SUBSTRATE_ENV_TLS_CLIENT_CERT"])` on that context when ate-env-api
+   asks for a client certificate. That client
+   checks the certificate against the host of the URL, and `SUBSTRATE_ENV_TLS_SERVER_NAME` does not
+   apply to it. Set `endpoint_url` to a name the certificate holds, such as
+   `https://ate-env-api.ate-env.svc:7777` in the cluster.
 
 Verified 2026-10-21 on a GKE cluster (gVisor pool, Substrate `ddb46651`, ate-env-api with the port
 proxy) with `hack/runtime-layer-demo.sh` and `tests/test_e2e.py -k runtime_layer`: environments from

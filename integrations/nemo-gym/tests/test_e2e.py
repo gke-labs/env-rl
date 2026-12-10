@@ -17,7 +17,10 @@
 Skipped unless SUBSTRATE_E2E_API_URL points at a reachable ate-env-api (e.g.
 `kubectl port-forward -n ate-env svc/ate-env-api 7777:7777` then
 `SUBSTRATE_E2E_API_URL=127.0.0.1:7777 pytest tests/test_e2e.py`; an http://
-URL works too). SUBSTRATE_E2E_TEMPLATE picks the ActorTemplate (default
+URL works too, and an https:// URL uses TLS with the SUBSTRATE_ENV_TLS_*
+variables). test_runtime_layer_endpoint calls the endpoint URL over HTTP,
+which ignores SUBSTRATE_ENV_TLS_SERVER_NAME, so over TLS the host of
+SUBSTRATE_E2E_API_URL must be on the server certificate. SUBSTRATE_E2E_TEMPLATE picks the ActorTemplate (default
 `default-template`, ate-env's own default). SUBSTRATE_E2E_ATESPACE optionally
 picks the target atespace.
 
@@ -206,16 +209,28 @@ RUNTIME_IMAGE = os.environ.get("SUBSTRATE_E2E_RUNTIME_IMAGE")
 
 
 def _post_json(url: str, headers: dict[str, str], body: dict, timeout: float = 120.0) -> dict:
+    """POST through the port proxy. An https URL trusts SUBSTRATE_ENV_TLS_CA_FILE
+    and presents SUBSTRATE_ENV_TLS_CLIENT_CERT, as the provider's gRPC calls do.
+    The URL's host must be on the server certificate: unlike gRPC, this client
+    has no SUBSTRATE_ENV_TLS_SERVER_NAME."""
     import json
+    import ssl
     import urllib.request
 
+    context = None
+    if url.startswith("https://"):
+        context = ssl.create_default_context(
+            cafile=os.environ.get("SUBSTRATE_ENV_TLS_CA_FILE", "").strip() or None
+        )
+        if cert := os.environ.get("SUBSTRATE_ENV_TLS_CLIENT_CERT", "").strip():
+            context.load_cert_chain(cert)
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode(),
         method="POST",
         headers={"Content-Type": "application/json", **headers},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
         return json.loads(resp.read())
 
 
