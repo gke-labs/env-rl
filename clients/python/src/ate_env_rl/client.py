@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import collections
+import dataclasses
 import math
 import numbers
 import os
@@ -236,12 +237,23 @@ def _pem_blocks(data: bytes) -> list[tuple[bytes, bytes]]:
     return [(m.group(1), m.group(0)) for m in _PEM_BLOCK.finditer(data)]
 
 
-def _tls_from_env(endpoint: str) -> tuple[grpc.ChannelCredentials | None, list[tuple[str, Any]]]:
-    """The channel credentials and options of the SUBSTRATE_ENV_TLS_* variables.
+@dataclasses.dataclass(frozen=True)
+class _TLSEnv:
+    """The validated SUBSTRATE_ENV_TLS_* variables of an https:// endpoint."""
 
-    An https:// endpoint gets TLS with the system roots unless the variables
-    set others. Any of the variables with another endpoint is an error, so a
-    forgotten scheme does not send the token in plaintext.
+    root: bytes | None  # the CERTIFICATE blocks of the CA file
+    cert_file: str | None  # the client credential bundle
+    key: bytes | None
+    chain: bytes | None
+    server_name: str | None
+
+
+def _tls_env(endpoint: str) -> _TLSEnv | None:
+    """The SUBSTRATE_ENV_TLS_* variables for endpoint, read and checked.
+
+    None for an endpoint without https://. Any of the variables with such an
+    endpoint is an error, so a forgotten scheme does not send the token in
+    plaintext.
     """
     values = {
         var: os.environ.get(var, "").strip()
@@ -254,7 +266,7 @@ def _tls_from_env(endpoint: str) -> tuple[grpc.ChannelCredentials | None, list[t
                 f"ate_env_rl: an https:// endpoint is required with {', '.join(set_vars)}, "
                 f"got {endpoint!r}"
             )
-        return None, []
+        return None
     root = None
     if ca_file := values[_TLS_CA_FILE_ENV]:
         ca_data = _read_tls_file(_TLS_CA_FILE_ENV, ca_file)
@@ -293,13 +305,119 @@ def _tls_from_env(endpoint: str) -> tuple[grpc.ChannelCredentials | None, list[t
                 f"ate_env_rl: {_TLS_CLIENT_CERT_ENV} {cert_file} does not load: {e}"
             ) from e
         key, chain = keys[0], b"\n".join(certs)
+    return _TLSEnv(
+        root=root,
+        cert_file=cert_file or None,
+        key=key,
+        chain=chain,
+        server_name=values[_TLS_SERVER_NAME_ENV] or None,
+    )
+
+
+def _tls_from_env(endpoint: str) -> tuple[grpc.ChannelCredentials | None, list[tuple[str, Any]]]:
+    """The channel credentials and options of the SUBSTRATE_ENV_TLS_* variables.
+
+    An https:// endpoint gets TLS with the system roots unless the variables
+    set others.
+    """
+    tls = _tls_env(endpoint)
+    if tls is None:
+        return None, []
     credentials = grpc.ssl_channel_credentials(
-        root_certificates=root, private_key=key, certificate_chain=chain
+        root_certificates=tls.root, private_key=tls.key, certificate_chain=tls.chain
     )
     options: list[tuple[str, Any]] = []
-    if server_name := values[_TLS_SERVER_NAME_ENV]:
-        options.append(("grpc.ssl_target_name_override", server_name))
+    if tls.server_name:
+        options.append(("grpc.ssl_target_name_override", tls.server_name))
     return credentials, options
+
+
+class _ServerNameContext(ssl.SSLContext):
+    """An SSLContext that sends and verifies one server name for every connection.
+
+    httpx (httpcore), websockets, aiohttp and asyncio all pass the URL's host
+    as server_hostname to wrap_socket or wrap_bio. This context replaces it
+    with server_name, for SNI and the certificate check, as
+    grpc.ssl_target_name_override and Go's tls.Config.ServerName do.
+    """
+
+    server_name: str
+
+    def wrap_socket(  # type: ignore[override]
+        self,
+        sock: Any,
+        server_side: bool = False,
+        do_handshake_on_connect: bool = True,
+        suppress_ragged_eofs: bool = True,
+        server_hostname: str | bytes | None = None,
+        session: ssl.SSLSession | None = None,
+    ) -> ssl.SSLSocket:
+        return super().wrap_socket(
+            sock,
+            server_side=server_side,
+            do_handshake_on_connect=do_handshake_on_connect,
+            suppress_ragged_eofs=suppress_ragged_eofs,
+            server_hostname=self.server_name,
+            session=session,
+        )
+
+    def wrap_bio(  # type: ignore[override]
+        self,
+        incoming: ssl.MemoryBIO,
+        outgoing: ssl.MemoryBIO,
+        server_side: bool = False,
+        server_hostname: str | bytes | None = None,
+        session: ssl.SSLSession | None = None,
+    ) -> ssl.SSLObject:
+        return super().wrap_bio(
+            incoming,
+            outgoing,
+            server_side=server_side,
+            server_hostname=self.server_name,
+            session=session,
+        )
+
+
+def tls_context_from_env(endpoint: str) -> ssl.SSLContext | None:
+    """An ``ssl.SSLContext`` for HTTP clients of ate-env-api, from ``SUBSTRATE_ENV_TLS_*``.
+
+    For HTTP and WebSocket clients that reach ate-env-api's port proxy or MCP
+    endpoint at the address of a :class:`Client`. It reads the variables the
+    ``Client`` reads, with the same checks and errors:
+
+    - An endpoint without ``https://`` returns None (plaintext). Any of the
+      variables with such an endpoint raises ValueError that names https://.
+    - ``SUBSTRATE_ENV_TLS_CA_FILE`` replaces the system roots.
+    - ``SUBSTRATE_ENV_TLS_CLIENT_CERT`` (the chain and the key in one PEM
+      file) is the client certificate.
+    - ``SUBSTRATE_ENV_TLS_SERVER_NAME`` is the name the server certificate
+      must hold, sent as SNI, instead of the URL's host. The returned context
+      applies it to each connection it wraps, so a caller passes only the
+      context: ``httpx.Client(verify=ctx)``, ``websockets.connect(url, ssl=ctx)``
+      or ``aiohttp.TCPConnector(ssl=ctx)``.
+
+    The files are read here, not on later connections. Without any variable,
+    an ``https://`` endpoint gets the defaults of ``ssl.create_default_context()``,
+    the system roots.
+    """
+    _normalize_target(endpoint)
+    tls = _tls_env(endpoint)
+    if tls is None:
+        return None
+    if tls.server_name:
+        ctx: ssl.SSLContext = _ServerNameContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.server_name = tls.server_name  # type: ignore[attr-defined]
+        # The verify flags of create_default_context, which vary by Python version.
+        ctx.verify_flags = ssl.create_default_context().verify_flags
+        if tls.root is not None:
+            ctx.load_verify_locations(cadata=tls.root.decode())
+        else:
+            ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
+    else:
+        ctx = ssl.create_default_context(cadata=tls.root.decode() if tls.root else None)
+    if tls.cert_file:
+        ctx.load_cert_chain(tls.cert_file, password=_no_password)
+    return ctx
 
 
 def _auth_interceptors(token: str) -> list[grpc.aio.ClientInterceptor]:

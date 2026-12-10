@@ -37,7 +37,7 @@ Quickstart:
 # Layer 3: Benchmark & RL Task Adapters
 from .adapters import BenchmarkAdapter, EvalResult, SweBenchAdapter
 from .async_fleet import AsyncSandboxFleet
-from .client import DEFAULT_ATESPACE, Client
+from .client import DEFAULT_ATESPACE, Client, tls_context_from_env
 from .config import FleetConfig, ObservabilityConfig, TracerConfig
 from .env import Env, Process
 
@@ -134,6 +134,7 @@ __all__ = [
     # Low-level API
     "Client",
     "DEFAULT_ATESPACE",
+    "tls_context_from_env",
     "Env",
     "Process",
     # High-level Fleet API
