@@ -2,11 +2,11 @@
 
 Status: describes `main` at `40d7ef88` (2026-11-12). Met: OH-1 to OH-4 and OH-6 to OH-9. Out of
 scope: OH-5 (D-5). Stretch, not started: OH-10, OH-11. Open, not run: OH-12, OH-13. Follow-up:
-OH-14. The live criteria were measured from 2026-10-26 to 2026-10-27 on the plan's branch heads,
-combined before they merged (the "combined states" below); merged `main` has not been run live since
-(OH-12). [test-plan.md](./test-plan.md) says how to re-run each criterion. Lost-sandbox criteria
-(`OH-15` to `OH-21`) describe `main` at `3d004b32` (2026-12-10) and are open (issue #139). Their
-unit tests live in `integrations/openhands/tests/test_workspace.py`.
+OH-14. Open: OH-22. The live criteria were measured from 2026-10-26 to 2026-10-27 on the plan's
+branch heads, combined before they merged (the "combined states" below); merged `main` has not been
+run live since (OH-12). [test-plan.md](./test-plan.md) says how to re-run each criterion.
+Lost-sandbox criteria (`OH-15` to `OH-21`) describe `main` at `3d004b32` (2026-12-10) and are open
+(issue #139). Their unit tests live in `integrations/openhands/tests/test_workspace.py`.
 
 Conventions:
 
@@ -47,6 +47,7 @@ Conventions:
 | OH-12 | Merged `main` passes the live regression on the test cluster                                                      | open, not run            | —                                                                                                                                                                   |
 | OH-13 | OH-2, OH-3, OH-4 and OH-12 pass on Substrate `274605f1`                                                           | open, not run            | —                                                                                                                                                                   |
 | OH-14 | Code in an environment cannot read the agent-server session key, also through `/proc`                             | follow-up                | #268 removed the key from commands; the `/proc` read remains                                                                                                        |
+| OH-22 | With an `https://` proxy URL, the workspace uses TLS to the port proxy with the `SUBSTRATE_ENV_TLS_*` settings    | open                     | `test_oh22_*` in `integrations/openhands/tests/test_tls.py` (see OH-22 below)                                                                                       |
 
 Lost-sandbox unit criteria (`OH-15` to `OH-21`) sit in the [Lost sandbox](#lost-sandbox) table
 below.
@@ -304,3 +305,25 @@ The implementing pull request adds `hypothesis` to the test extra of
 | OH-19 | `AteEnvWorkspace` overrides or guards `release_runtime` so a cleanup `DELETE` call on a lost sandbox is ignored instead of masking the original infrastructure error. A regression test verifies that `RemoteConversation.close()` (which already ignores `DELETE` exceptions in `openhands-sdk` 1.55.0) continues to ignore a lost sandbox.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | open (issue #139) | `test_oh19_release_runtime_ignores_lost_sandbox`, `test_oh19_remote_conversation_close_regression_ignores_lost_sandbox` in `test_workspace.py`                                                                                                                                            |
 | OH-20 | Across every combination of error type, HTTP status (including empty-body HTTP 500), `X-Env-State`, content-type, control-plane state, exit code, and timeout on workspace calls, every confirmed lost-sandbox fault raises `SandboxStartError` (with `reason == "crashed"` on `CRASHED`) or `SandboxUnavailableError` with zero retries on a crashed environment, while agent-server JSON errors, waking 503 responses, failed state reads, live agent-server read timeouts (`httpx.TimeoutException`), in-guest non-zero exits, and command timeouts stay non-infrastructure outcomes.                                                                                                                                                                                                                                    | open (issue #139) | `test_oh20_prop_error_classification_invariants` (Hypothesis) in `test_workspace.py`                                                                                                                                                                                                      |
 | OH-21 | `integrations/openhands/README.md` documents `SandboxStartError` and `SandboxUnavailableError`, notes that `RemoteConversation` surfaces them as `ConversationRunError.__cause__`, and states that in-guest command failures and timeouts stay results.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | open (issue #139) | docs: `integrations/openhands/README.md`                                                                                                                                                                                                                                                  |
+
+## OH-22: TLS to the port proxy
+
+- Plan: caller-auth PR I1 ([authentication.md](../caller-auth/authentication.md), "Pull requests"
+  item 4), before the manifest default turns TLS on (`CA-22`). It uses
+  `ate_env_rl.tls_context_from_env` (`CA-42`).
+- Pass rule: with `https://` in `proxy_url` (or `api_url`), the health wait, `alive` and the SDK's
+  REST client use the context of `tls_context_from_env`: `SUBSTRATE_ENV_TLS_CA_FILE` replaces the
+  system roots, `SUBSTRATE_ENV_TLS_SERVER_NAME` is the name the certificate must hold, and
+  `SUBSTRATE_ENV_TLS_CLIENT_CERT` is presented. A certificate that does not verify stops the health
+  wait at once with `ConnectionError`, and the workspace deletes the environment it created. One of
+  the variables with a plaintext proxy URL, or a TLS file that does not load, raises `ValueError`
+  before the create. Without `https://` and the variables, nothing changes.
+- Not covered: the SDK opens the event WebSocket with `websockets.connect(ws_url)` and no TLS
+  argument (openhands-sdk 1.55.0), thus with Python's default context. It trusts the system roots or
+  `SSL_CERT_FILE` and checks the URL's host; `SUBSTRATE_ENV_TLS_SERVER_NAME` and the client
+  certificate do not reach it.
+- Tests, against the fake ate-env-api and port proxy serving TLS with a test CA's certificate for
+  `ate-env-api.ate-env.svc` at `https://127.0.0.1:<port>`: `test_oh22_https_port_proxy`,
+  `test_oh22_certificate_that_does_not_verify_stops_the_wait`,
+  `test_oh22_tls_variable_with_a_plaintext_proxy_url`,
+  `test_oh22_bad_tls_file_fails_before_the_create`, `test_oh22_plaintext_stays_plaintext`.

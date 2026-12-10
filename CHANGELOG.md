@@ -63,6 +63,13 @@ user needs to know across them.
   settings stay off (#142). With `--api-replicas` above 1, read the limits
   of `-reactive-wake` for an environment that another replica suspends or
   recreates (docs/security/threat-model.md).
+- OpenHands: `AteEnvWorkspace` reaches the port proxy over TLS for an
+  `https://` `api_url` or `proxy_url`: the health wait, `alive` and the SDK's
+  REST client use `SUBSTRATE_ENV_TLS_CA_FILE`, `SUBSTRATE_ENV_TLS_SERVER_NAME`
+  and `SUBSTRATE_ENV_TLS_CLIENT_CERT`. One of them with a plaintext proxy URL
+  fails before the create, and a certificate that does not verify stops the
+  health wait at once. The SDK's event WebSocket keeps Python's default TLS
+  context (docs/plans/openhands, OH-22).
 - `ate_env_rl.tls_context_from_env(endpoint)` returns an `ssl.SSLContext` from
   the `SUBSTRATE_ENV_TLS_*` variables, with the checks and errors of `Client`,
   for HTTP and WebSocket clients of the port proxy, or `None` for a plaintext
