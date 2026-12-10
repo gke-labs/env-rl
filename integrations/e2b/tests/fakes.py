@@ -29,6 +29,7 @@ import base64
 import contextlib
 import json
 import re
+import ssl
 import struct
 import threading
 import time
@@ -490,10 +491,20 @@ def _proxy_handler(state: FakeAteEnv) -> type[BaseHTTPRequestHandler]:
 
 
 @contextlib.contextmanager
-def serve(state: FakeAteEnv | None = None) -> Iterator[tuple[str, str, FakeAteEnv]]:
-    """Runs both listeners; yields the gRPC target, the proxy's URL and the state."""
+def serve(
+    state: FakeAteEnv | None = None,
+    tls: grpc.ServerCredentials | None = None,
+    http_tls: ssl.SSLContext | None = None,
+) -> Iterator[tuple[str, str, FakeAteEnv]]:
+    """Runs both listeners; yields the gRPC target, the proxy's URL and the state.
+
+    With tls, the gRPC listener serves TLS on localhost; with http_tls, the
+    proxy serves https on localhost.
+    """
     state = state or FakeAteEnv()
     proxy = ThreadingHTTPServer(("127.0.0.1", 0), _proxy_handler(state))
+    if http_tls is not None:
+        proxy.socket = http_tls.wrap_socket(proxy.socket, server_side=True)
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
 
     loop = asyncio.new_event_loop()
@@ -503,13 +514,22 @@ def serve(state: FakeAteEnv | None = None) -> Iterator[tuple[str, str, FakeAteEn
         server = grpc.aio.server(interceptors=[_BearerCheck(state)])
         env_pb2_grpc.add_EnvironmentServiceServicer_to_server(_Environments(state), server)
         guest_pb2_grpc.add_ProcessServiceServicer_to_server(_Guest(state), server)
-        port = server.add_insecure_port("127.0.0.1:0")
+        if tls is None:
+            port = server.add_insecure_port("127.0.0.1:0")
+        else:
+            port = server.add_secure_port("localhost:0", tls)
         await server.start()
         return server, port
 
     server, port = asyncio.run_coroutine_threadsafe(start(), loop).result(10)
     try:
-        yield f"127.0.0.1:{port}", f"http://127.0.0.1:{proxy.server_address[1]}", state
+        host = "127.0.0.1" if tls is None else "localhost"
+        url = (
+            f"http://127.0.0.1:{proxy.server_address[1]}"
+            if http_tls is None
+            else f"https://localhost:{proxy.server_address[1]}"
+        )
+        yield f"{host}:{port}", url, state
     finally:
         asyncio.run_coroutine_threadsafe(server.stop(None), loop).result(10)
         loop.call_soon_threadsafe(loop.stop)

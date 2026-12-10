@@ -58,6 +58,16 @@ user needs to know across them.
   fails to validate keeps the last valid policy. Without the file nothing
   changes. `GET /healthz` needs no credential (docs/plans/caller-auth, CA-7,
   CA-8, CA-11, CA-20, CA-28 to CA-31, CA-36, CA-38, CA-40, CA-41).
+- `ate_env_e2b` works against an `ate-env-api` that serves TLS. For an
+  `https://` `SUBSTRATE_ENV_API`, its gRPC channel and its own envd requests
+  (`/health`, `/init`, the root check) read `SUBSTRATE_ENV_TLS_CA_FILE`,
+  `SUBSTRATE_ENV_TLS_SERVER_NAME` and `SUBSTRATE_ENV_TLS_CLIENT_CERT`. One of
+  them with a plaintext endpoint raises `InvalidArgumentException` and creates
+  nothing. Without them, its own envd requests verify against the system roots
+  instead of the `certifi` bundle. A TLS failure of an envd request raises
+  `SandboxException` at once. The SDK's data plane reads none of them: it needs the CA in the
+  system store (`SSL_CERT_FILE` on Linux) and a URL host on the certificate
+  (docs/plans/e2b-runtime-support, E2B-84 to E2B-86).
 - With `--enable-tracing`, the server span of each authenticated gRPC call
   carries the caller's principal as `enduser.id`: `token:static`,
   `mtls:<SPIFFE ID>` or `anonymous` (CA-37).

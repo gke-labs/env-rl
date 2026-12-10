@@ -23,11 +23,12 @@ from __future__ import annotations
 
 import os
 import re
+import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from urllib.parse import urlparse
 
-from ate_env_rl import DEFAULT_ATESPACE
+from ate_env_rl import DEFAULT_ATESPACE, tls_context_from_env
 from e2b import InvalidArgumentException, TemplateException
 
 # Where each refusal and limit is written down.
@@ -37,6 +38,12 @@ ENV_API = "SUBSTRATE_ENV_API"
 ENV_AUTH_TOKEN = "SUBSTRATE_ENV_AUTH_TOKEN"
 ENV_ATESPACE = "SUBSTRATE_ENV_ATESPACE"
 ENV_TEMPLATES = "SUBSTRATE_ENV_E2B_TEMPLATES"
+# What ate_env_rl reads for an https:// endpoint (caller-auth CA-12).
+ENV_TLS = (
+    "SUBSTRATE_ENV_TLS_CA_FILE",
+    "SUBSTRATE_ENV_TLS_SERVER_NAME",
+    "SUBSTRATE_ENV_TLS_CLIENT_CERT",
+)
 
 # The template that integrations/e2b/hack/base-template.sh prints.
 DEFAULT_BASE_TEMPLATE = "e2b-base"
@@ -87,6 +94,8 @@ class Settings:
     wake_wait: int = DEFAULT_WAKE_WAIT_S
     # SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all.
     allow_all: bool = False
+    # The values of ENV_TLS, which key the gRPC client.
+    tls_env: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, sandbox_url: str | None = None) -> Settings:
@@ -123,7 +132,7 @@ class Settings:
             raise bad
         host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
         target = f"{host}:{port or 443}"
-        return cls(
+        settings = cls(
             target=target,
             tls=tls,
             sandbox_url=sandbox_url or f"{'https' if tls else 'http'}://{target}",
@@ -132,7 +141,28 @@ class Settings:
             templates=_parse_templates(os.environ.get(ENV_TEMPLATES, "")),
             wake_wait=_parse_wake_wait(os.environ.get(ENV_WAKE_WAIT, "")),
             allow_all=_parse_internet_access(os.environ.get(ENV_INTERNET_ACCESS, "")),
+            tls_env=tuple(os.environ.get(name, "").strip() for name in ENV_TLS),
         )
+        # A TLS variable with a plaintext endpoint, or a file that does not
+        # load, creates nothing.
+        settings.ssl_context()
+        return settings
+
+    @property
+    def endpoint(self) -> str:
+        """The endpoint as ate_env_rl reads it: http:// or https://, then the target."""
+        return f"{'https' if self.tls else 'http'}://{self.target}"
+
+    def ssl_context(self) -> ssl.SSLContext | None:
+        """A new context for one HTTP client, from SUBSTRATE_ENV_TLS_*; None for plaintext.
+
+        New on each call: httpx sets its ALPN protocols on the context it gets.
+        Raises as ate_env_rl.Client does for the variables.
+        """
+        try:
+            return tls_context_from_env(self.endpoint)
+        except ValueError as e:
+            raise InvalidArgumentException(f"{e}; see {DOC}") from e
 
     def resolve_template(self, template: str | None) -> tuple[str, str | None]:
         """Returns the ActorTemplate and, for an image, the rootfs image.

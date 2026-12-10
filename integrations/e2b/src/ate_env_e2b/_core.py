@@ -32,6 +32,7 @@ import base64
 import contextlib
 import json
 import os
+import ssl
 import struct
 import threading
 import uuid
@@ -83,6 +84,27 @@ PAUSED = frozenset(PAUSED_STATUSES)
 
 # A create that the server refused with one of these made no environment.
 _REFUSED_CODES = frozenset({grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.ALREADY_EXISTS})
+
+# The errors of a request to envd that got no answer. httpx passes an alert
+# after the TLS 1.3 handshake through as ssl.SSLError: a port proxy that
+# refuses the client certificate sends one.
+_HTTP_ERRORS = (httpx.TransportError, ssl.SSLError)
+
+
+def _tls_failure(settings: Settings, env_id: str, e: BaseException) -> SandboxException | None:
+    """The error of a TLS failure that trying again does not mend: a server
+    certificate that does not verify, or an alert of the server. None for
+    another error, also for a connection closed during the handshake."""
+    cause: BaseException | None = e
+    while cause is not None and not isinstance(cause, ssl.SSLError):
+        cause = cause.__cause__ or cause.__context__
+    if cause is None or isinstance(cause, ssl.SSLEOFError | ssl.SSLZeroReturnError):
+        return None
+    return SandboxException(
+        f"envd of {env_id}: TLS to {settings.sandbox_url} failed: {cause}. Check "
+        f"SUBSTRATE_ENV_TLS_CA_FILE, SUBSTRATE_ENV_TLS_SERVER_NAME and "
+        f"SUBSTRATE_ENV_TLS_CLIENT_CERT; see {DOC}"
+    )
 
 # Prints the user of the process: "<uid> <name>".
 _WHOAMI = 'echo "$(id -u) $(id -un 2>/dev/null)"'
@@ -149,17 +171,15 @@ def _client(settings: Settings) -> Client:
     """The client of the running loop for one endpoint and token."""
     use()
     loop = asyncio.get_running_loop()
-    key = (settings.target, settings.tls, settings.token)
+    key = (settings.target, settings.tls, settings.token, settings.tls_env)
     with _lock:
         clients = _clients.setdefault(loop, {})
         if key not in clients:
-            # With credentials the client opens the secure channel itself, and
-            # the channel keeps the client's auth and trace interceptors.
-            # Without them the bare host:port target dials plaintext.
-            credentials = grpc.ssl_channel_credentials() if settings.tls else None
-            clients[key] = Client(
-                settings.target, auth_token=settings.token, credentials=credentials
-            )
+            # The client opens the channel itself and keeps its auth and trace
+            # interceptors. For https:// it reads SUBSTRATE_ENV_TLS_CA_FILE,
+            # SUBSTRATE_ENV_TLS_SERVER_NAME and SUBSTRATE_ENV_TLS_CLIENT_CERT
+            # here; Settings.from_env has checked them.
+            clients[key] = Client(settings.endpoint, auth_token=settings.token)
         return clients[key]
 
 
@@ -202,14 +222,15 @@ async def _deadline(seconds: float, what: str) -> AsyncIterator[list[str]]:
 def _http(settings: Settings, env_id: str) -> httpx.AsyncClient:
     """envd of one environment, through the port proxy.
 
-    TLS trust is httpx's default (the certifi bundle, or SSL_CERT_FILE and
-    SSL_CERT_DIR): the SDK has no public name for the trust of its own
-    transport.
+    For an https:// endpoint the TLS comes from SUBSTRATE_ENV_TLS_*, as for
+    the gRPC channel; without them it verifies against the system roots. A
+    sandbox_url gets the same TLS.
     """
     return httpx.AsyncClient(
         base_url=settings.sandbox_url,
         headers=settings.proxy_headers(env_id),
         timeout=HEALTH_TIMEOUT_S,
+        verify=settings.ssl_context() or True,
     )
 
 
@@ -237,8 +258,8 @@ async def _wait_ready(
     the request instead), and passes the router's 5xx through when the router
     has no answer yet; those and connection errors are tried again. A 404 is
     tried again only while the control plane still has the environment. The
-    caller token refused (401, 403) and a crashed environment (410) end the
-    wait at once.
+    caller token refused (401, 403), a crashed environment (410) and a TLS
+    failure that trying again does not mend end the wait at once.
     """
     while True:
         try:
@@ -252,7 +273,9 @@ async def _wait_ready(
                 raise SandboxException(f"envd of {env_id}: {last}")
             if response.status_code == 404:
                 await _serving(settings, env_id)  # raises when the environment is gone
-        except httpx.TransportError as e:
+        except _HTTP_ERRORS as e:
+            if failure := _tls_failure(settings, env_id, e):
+                raise failure from e
             last = f"{type(e).__name__}: {e}"
         progress.append(f"envd's /health answered last: {last}")
         await asyncio.sleep(0.5)
@@ -262,7 +285,7 @@ async def _init(http: httpx.AsyncClient, env_id: str, envs: Mapping[str, str]) -
     """Gives envd the environment variables of the sandbox."""
     try:
         response = await http.post("/init", json={"envVars": dict(envs)}, timeout=None)
-    except httpx.TransportError as e:
+    except _HTTP_ERRORS as e:
         raise SandboxException(
             f"envd of {env_id} did not answer /init: {type(e).__name__}: {e}"
         ) from e
@@ -282,7 +305,7 @@ async def _envd_whoami(http: httpx.AsyncClient) -> tuple[str | None, str]:
             headers={"Content-Type": "application/connect+json", "Connect-Protocol-Version": "1"},
             timeout=None,
         )
-    except httpx.TransportError as e:
+    except _HTTP_ERRORS as e:
         return None, f"{type(e).__name__}: {e}"
     body = response.content
     if not response.is_success:
@@ -563,7 +586,10 @@ async def is_running(settings: Settings, env_id: str, request_timeout: float | N
         try:
             async with _http(settings, env_id) as http:
                 response = await http.get("/health")
-        except httpx.TransportError:
+        except _HTTP_ERRORS as e:
+            # A TLS setup that fails is a wrong setup, as a refused token is.
+            if failure := _tls_failure(settings, env_id, e):
+                raise failure from e
             return False
         if response.status_code in (401, 403):
             # A refused caller token is a wrong setup, not a stopped sandbox.

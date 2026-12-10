@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-import grpc
 import pytest
 from ate_env_rl import Client
 
@@ -55,10 +54,13 @@ def _client(endpoint: str, monkeypatch: pytest.MonkeyPatch) -> _Recorder:
     return first
 
 
-def test_an_https_endpoint_gives_the_client_tls_credentials_and_no_channel(made, monkeypatch):
+def test_e2b84_an_https_endpoint_gives_the_client_the_https_endpoint_and_no_channel(
+    made, monkeypatch
+):
+    """E2B-84: the client gets https:// and no credentials, thus it reads SUBSTRATE_ENV_TLS_*."""
     client = _client("https://ate-env.example.com", monkeypatch)
-    assert client.args == ("ate-env.example.com:443",)
-    assert isinstance(client.kwargs["credentials"], grpc.ChannelCredentials)
+    assert client.args == ("https://ate-env.example.com:443",)
+    assert client.kwargs.get("credentials") is None
     assert client.kwargs["auth_token"] == "caller-token"
     # The client opens the secure channel itself, thus the channel has the
     # client's auth and trace interceptors.
@@ -67,11 +69,11 @@ def test_an_https_endpoint_gives_the_client_tls_credentials_and_no_channel(made,
 
 def test_a_plaintext_endpoint_gives_the_client_no_credentials(made, monkeypatch):
     client = _client("http://127.0.0.1:7777", monkeypatch)
-    assert client.args == ("127.0.0.1:7777",)
+    assert client.args == ("http://127.0.0.1:7777",)
     assert client.kwargs.get("credentials") is None and "channel" not in client.kwargs
 
 
 def test_each_loop_and_each_endpoint_has_its_own_client(made, monkeypatch):
     first = _client("https://ate-env.example.com", monkeypatch)
     assert _client("https://ate-env.example.com", monkeypatch) is not first  # another loop
-    assert _client("ate-env.example.com:443", monkeypatch).kwargs.get("credentials") is None
+    assert _client("ate-env.example.com:443", monkeypatch).args == ("http://ate-env.example.com:443",)
