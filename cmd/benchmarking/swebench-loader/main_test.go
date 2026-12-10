@@ -2843,3 +2843,29 @@ func TestSL23RunCmdScheduleTrajectorySetAndDryRun(t *testing.T) {
 		t.Fatalf("broken sibling template in -dry-run err = %v, want error naming NoSuchField", err)
 	}
 }
+
+func TestResolveTraceInputPaths(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.jsonl")
+	b := filepath.Join(dir, "b.jsonl")
+	ignored := filepath.Join(dir, "notes.txt")
+	for _, p := range []string{a, b, ignored} {
+		if err := os.WriteFile(p, []byte("{}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gotDir, err := resolveTraceInputPaths([]string{dir})
+	if err != nil {
+		t.Fatalf("resolve dir: %v", err)
+	}
+	if !reflect.DeepEqual(gotDir, []string{a, b}) {
+		t.Fatalf("resolve dir = %v, want [%s %s]", gotDir, a, b)
+	}
+	gotGlob, err := resolveTraceInputPaths([]string{filepath.Join(dir, "*.jsonl")})
+	if err != nil {
+		t.Fatalf("resolve glob: %v", err)
+	}
+	if !reflect.DeepEqual(gotGlob, []string{a, b}) {
+		t.Fatalf("resolve glob = %v, want [%s %s]", gotGlob, a, b)
+	}
+}

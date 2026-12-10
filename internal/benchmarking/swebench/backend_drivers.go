@@ -561,6 +561,29 @@ func (s *directSubstrateSandbox) WriteFile(ctx context.Context, path string, con
 	return err
 }
 
+func (s *directSubstrateSandbox) ReadFile(ctx context.Context, path string) ([]byte, error) {
+	conn, err := s.b.client.DialGuest(s.b.atespace, s.id)
+	if err != nil {
+		return nil, err
+	}
+	fsClient := ateenvv1alpha.NewFileSystemServiceClient(conn)
+	stream, err := fsClient.ReadFile(ctx, &ateenvv1alpha.ReadFileRequest{Path: path})
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	for {
+		resp, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return buf.Bytes(), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(resp.GetChunk())
+	}
+}
+
 func (s *directSubstrateSandbox) Suspend(ctx context.Context) error {
 	return s.SuspendWithMode(ctx, false)
 }

@@ -19,6 +19,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"slices"
@@ -55,6 +56,12 @@ type Sandbox interface {
 	WriteFile(ctx context.Context, path string, content []byte, mode fs.FileMode) error
 	Suspend(ctx context.Context) error
 	Delete(ctx context.Context) error
+}
+
+// FileReader is an optional interface implemented by Sandboxes that can read a
+// file directly from the guest filesystem (replaying traced read_file ops).
+type FileReader interface {
+	ReadFile(ctx context.Context, path string) ([]byte, error)
 }
 
 // ModeSuspender is an optional interface implemented by Sandboxes that can
@@ -637,6 +644,15 @@ func (s envSandbox) Run(ctx context.Context, command string, timeout time.Durati
 
 func (s envSandbox) WriteFile(ctx context.Context, path string, content []byte, mode fs.FileMode) error {
 	return s.e.WriteFile(ctx, path, bytes.NewReader(content), mode)
+}
+
+func (s envSandbox) ReadFile(ctx context.Context, path string) ([]byte, error) {
+	rc, err := s.e.ReadFile(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	defer rc.Close()
+	return io.ReadAll(rc)
 }
 
 // Suspend parks durably: the call returns once the snapshot is in object

@@ -93,12 +93,20 @@ func (w WriteSpec) FileMode() (fs.FileMode, error) {
 	return fs.FileMode(v), nil
 }
 
-// Step is one action of a trajectory: exactly one of Run or Write. Run and
-// Write.Content are text/template strings evaluated against the Instance.
+// ReadSpec reads a file from the sandbox (used when replaying traced read_file
+// operations). Path may be a text/template evaluated against the Instance.
+type ReadSpec struct {
+	Path string `json:"path"`
+}
+
+// Step is one action of a trajectory: exactly one of Run, Write, or Read. Run,
+// Write.Content, and Read.Path are text/template strings evaluated against the
+// Instance.
 type Step struct {
 	Name  string     `json:"name"`
 	Run   string     `json:"run,omitempty"`
 	Write *WriteSpec `json:"write,omitempty"`
+	Read  *ReadSpec  `json:"read,omitempty"`
 	// Think is the simulated model latency before the step (an RL rollout
 	// waits for the policy between commands).
 	Think Duration `json:"think,omitempty"`
@@ -169,6 +177,12 @@ type Trajectory struct {
 	// cannot be applied twice).
 	Reset []Step `json:"reset,omitempty"`
 	Steps []Step `json:"steps"`
+	// PaceStartToStart interprets each step's Think as the target start-to-start
+	// interval from the previous step's start rather than an unconditional
+	// post-completion sleep: replay subtracts the prior step's actual duration
+	// from Think (clamped at 0), preventing slow replay commands from inflating
+	// inter-step cadence.
+	PaceStartToStart bool `json:"pace_start_to_start,omitempty"`
 	// Vars are the operator's -set KEY=VALUE values, read by the var
 	// template function; not part of the YAML.
 	Vars map[string]string `json:"-"`
@@ -342,16 +356,28 @@ func (s Step) validate() error {
 	if s.Name == "" {
 		return errors.New("step without a name")
 	}
+	actions := 0
+	if s.Run != "" {
+		actions++
+	}
+	if s.Write != nil {
+		actions++
+	}
+	if s.Read != nil {
+		actions++
+	}
 	switch {
-	case s.Run != "" && s.Write != nil:
-		return fmt.Errorf("step %s: run and write are exclusive", s.Name)
-	case s.Run == "" && s.Write == nil:
-		return fmt.Errorf("step %s: one of run or write is required", s.Name)
+	case actions > 1:
+		return fmt.Errorf("step %s: run, write, and read are exclusive", s.Name)
+	case actions == 0:
+		return fmt.Errorf("step %s: one of run, write, or read is required", s.Name)
 	case s.Write != nil && s.Write.Path == "":
 		return fmt.Errorf("step %s: write.path is required", s.Name)
 	case s.Write != nil && s.Write.File != "" && s.Write.Content != "":
 		return fmt.Errorf("step %s: write.file and write.content are exclusive", s.Name)
-	case s.Write != nil && (s.Reward || s.ExpectExit != nil || s.Phase != ""):
+	case s.Read != nil && s.Read.Path == "":
+		return fmt.Errorf("step %s: read.path is required", s.Name)
+	case (s.Write != nil || s.Read != nil) && (s.Reward || s.ExpectExit != nil || s.Phase != ""):
 		return fmt.Errorf("step %s: reward, expect_exit and phase apply to run steps only", s.Name)
 	case s.Phase != "" && s.Phase != phaseGrade:
 		return fmt.Errorf("step %s: phase %q: want %q or none", s.Name, s.Phase, phaseGrade)
@@ -432,7 +458,7 @@ func (t *Trajectory) render(in Instance, used map[string]string) (*Trajectory, e
 	if err != nil {
 		return nil, fmt.Errorf("trajectory %s instance %s: %w", t.Name, in.InstanceID, err)
 	}
-	out := &Trajectory{Name: t.Name, Vars: t.Vars}
+	out := &Trajectory{Name: t.Name, PaceStartToStart: t.PaceStartToStart, Vars: t.Vars}
 	funcs := templateFuncs(t.Vars, used, true)
 	rawFuncs := templateFuncs(t.Vars, used, false)
 	if out.Setup, err = renderSteps(t.Name, t.Setup, data, funcs, rawFuncs); err != nil {
@@ -478,6 +504,13 @@ func renderSteps(tname string, steps []Step, data any, funcs, rawFuncs template.
 				}
 			}
 			r.Write = &w
+		}
+		if s.Read != nil {
+			rd := *s.Read
+			if rd.Path, err = renderText(s.Read.Path, data, rawFuncs); err != nil {
+				return nil, fmt.Errorf("trajectory %s step %s read: %w", tname, s.Name, err)
+			}
+			r.Read = &rd
 		}
 		out[i] = r
 	}

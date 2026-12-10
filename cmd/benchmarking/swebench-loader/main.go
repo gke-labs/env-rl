@@ -890,28 +890,32 @@ func convertTraceCmd(args []string) error {
 	files, rest := leadingFiles(args)
 	fs := flag.NewFlagSet("convert-trace", flag.ContinueOnError)
 	var (
-		in           = fs.String("in", "", "Input trace.jsonl path (or pass as first positional argument).")
-		traceFlag    = fs.String("convert-trace", "", "Alias for -in: input trace.jsonl path.")
-		outDir       = fs.String("out", "", "Output directory for schedule.json, placement.json, trajectory.yaml, and instances.jsonl.")
-		traceOutFlag = fs.String("trace-out", "", "Alias for -out: output directory for converted trace artifacts.")
-		scenarioName = fs.String("scenario", "", "Scenario name for converted schedule.json.")
-		defaultJob   = fs.String("job", "", "Default job name when trace events omit job.")
-		defaultImage = fs.String("default-image", "", "Default pinned digest image when trace events omit image.")
+		in               = fs.String("in", "", "Input trace.jsonl path, comma-separated paths, glob, or directory of *.jsonl shards (or pass positional arguments).")
+		traceFlag        = fs.String("convert-trace", "", "Alias for -in: input trace.jsonl path, glob, or directory.")
+		outDir           = fs.String("out", "", "Output directory for schedule.json, placement.json, trajectory.yaml, and instances.jsonl.")
+		traceOutFlag     = fs.String("trace-out", "", "Alias for -out: output directory for converted trace artifacts.")
+		scenarioName     = fs.String("scenario", "", "Scenario name for converted schedule.json.")
+		defaultJob       = fs.String("job", "", "Default job name when trace events omit job.")
+		defaultImage     = fs.String("default-image", "", "Default pinned digest image when trace events omit image.")
+		safeReplayWrites = fs.Bool("safe-replay-writes", false, "Redirect synthetic write_file payloads outside /tmp/ to /tmp/replay-write-<hash>.bin and preserve /r2e_tests for real test replay.")
+		paceStartToStart = fs.Bool("pace-start-to-start", false, "Record start-to-start inter-step intervals in Step.Think and enable Trajectory.PaceStartToStart so replay subtracts prior step execution duration.")
 	)
 	if err := fs.Parse(rest); err != nil {
 		return err
 	}
-	tracePath := *in
-	if tracePath == "" {
-		tracePath = *traceFlag
+	var specs []string
+	for _, flagVal := range []string{*in, *traceFlag} {
+		if flagVal != "" {
+			for _, part := range strings.Split(flagVal, ",") {
+				if trimmed := strings.TrimSpace(part); trimmed != "" {
+					specs = append(specs, trimmed)
+				}
+			}
+		}
 	}
-	if tracePath == "" && len(files) > 0 {
-		tracePath = files[0]
-	}
-	if tracePath == "" && fs.NArg() > 0 {
-		tracePath = fs.Arg(0)
-	}
-	if tracePath == "" {
+	specs = append(specs, files...)
+	specs = append(specs, fs.Args()...)
+	if len(specs) == 0 {
 		return fmt.Errorf("-in (or positional trace.jsonl) is required")
 	}
 	targetDir := *outDir
@@ -921,20 +925,72 @@ func convertTraceCmd(args []string) error {
 	if targetDir == "" {
 		return fmt.Errorf("-out (or -trace-out) directory is required")
 	}
-	f, err := os.Open(tracePath)
+	tracePaths, err := resolveTraceInputPaths(specs)
 	if err != nil {
-		return fmt.Errorf("open trace %s: %w", tracePath, err)
+		return err
 	}
-	defer f.Close()
-	conv, err := trace.ConvertTrace(f, trace.ConvertOptions{
-		ScenarioName: *scenarioName,
-		DefaultJob:   *defaultJob,
-		DefaultImage: *defaultImage,
+	conv, err := trace.ConvertTraceFiles(tracePaths, trace.ConvertOptions{
+		ScenarioName:     *scenarioName,
+		DefaultJob:       *defaultJob,
+		DefaultImage:     *defaultImage,
+		SafeReplayWrites: *safeReplayWrites,
+		PaceStartToStart: *paceStartToStart,
 	})
 	if err != nil {
 		return err
 	}
 	return trace.WriteConvertedArtifacts(targetDir, conv)
+}
+
+func resolveTraceInputPaths(specs []string) ([]string, error) {
+	var paths []string
+	seen := make(map[string]bool)
+	add := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			paths = append(paths, p)
+		}
+	}
+	for _, spec := range specs {
+		if strings.ContainsAny(spec, "*?[") {
+			matches, err := filepath.Glob(spec)
+			if err != nil {
+				return nil, fmt.Errorf("trace input glob %q: %w", spec, err)
+			}
+			if len(matches) == 0 {
+				return nil, fmt.Errorf("trace input glob %q matched no files", spec)
+			}
+			sort.Strings(matches)
+			for _, m := range matches {
+				add(m)
+			}
+			continue
+		}
+		info, err := os.Stat(spec)
+		if err != nil {
+			return nil, fmt.Errorf("open trace %s: %w", spec, err)
+		}
+		if info.IsDir() {
+			entries, err := os.ReadDir(spec)
+			if err != nil {
+				return nil, fmt.Errorf("read trace directory %s: %w", spec, err)
+			}
+			var found int
+			for _, e := range entries {
+				if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+					continue
+				}
+				add(filepath.Join(spec, e.Name()))
+				found++
+			}
+			if found == 0 {
+				return nil, fmt.Errorf("trace directory %s contains no .jsonl files", spec)
+			}
+			continue
+		}
+		add(spec)
+	}
+	return paths, nil
 }
 
 func resolveCmd(args []string) error {

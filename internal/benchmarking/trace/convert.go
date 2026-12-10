@@ -18,6 +18,8 @@ package trace
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,6 +50,17 @@ type ConvertOptions struct {
 	DefaultParkPolicy schema.ParkPolicy
 	EnvImages         map[string]string
 	EnvInstances      map[string]string
+	// SafeReplayWrites redirects synthetic ("x"*size) write_file operations
+	// targeting repository files outside /tmp/ to a deterministic /tmp/ path,
+	// skips destructive /r2e_tests hide/restore commands, and guards the
+	// /r2e_tests symlink before run_tests.sh so real test suites remain
+	// executable during trace replay.
+	SafeReplayWrites bool
+	// PaceStartToStart records start-to-start inter-step intervals in Step.Think
+	// and sets Trajectory.PaceStartToStart = true so replay subtracts prior step
+	// execution time rather than double-counting slow commands on top of think
+	// gaps.
+	PaceStartToStart bool
 }
 
 func (o *ConvertOptions) defaults() {
@@ -92,29 +105,83 @@ func eventEnd(ev schema.TraceEvent) time.Time {
 	return ev.TS
 }
 
-// ConvertTrace reads a JSONL trace stream via strict schema decoding and
+// ConvertTrace reads a single JSONL trace stream via strict schema decoding and
 // reconstructs a schema.Schedule, schema.PlacementPlan, and swebench.Trajectory
 // set preserving intra-trajectory think times, payload sizes, commands,
 // working-set reuse, and inter-step trainer pauses.
 func ConvertTrace(r io.Reader, opts ConvertOptions) (*ConvertedTrace, error) {
+	return ConvertTraceReaders([]io.Reader{r}, opts)
+}
+
+// ConvertTraceFiles reads and merges one or more JSONL trace shard files before
+// converting them into a unified schedule, placement plan, and trajectory set.
+func ConvertTraceFiles(paths []string, opts ConvertOptions) (*ConvertedTrace, error) {
+	if len(paths) == 0 {
+		return nil, errors.New("convert trace: no input trace files provided")
+	}
+	readers := make([]io.Reader, 0, len(paths))
+	closers := make([]io.Closer, 0, len(paths))
+	defer func() {
+		for _, c := range closers {
+			_ = c.Close()
+		}
+	}()
+	for _, p := range paths {
+		f, err := os.Open(p)
+		if err != nil {
+			return nil, fmt.Errorf("convert trace: open %s: %w", p, err)
+		}
+		closers = append(closers, f)
+		readers = append(readers, f)
+	}
+	return ConvertTraceReaders(readers, opts)
+}
+
+// ConvertTraceReaders reads, validates, and chronologically merges events across
+// one or more JSONL trace shards before converting them into replayable
+// artifacts.
+func ConvertTraceReaders(readers []io.Reader, opts ConvertOptions) (*ConvertedTrace, error) {
 	opts.defaults()
-	raw, err := io.ReadAll(r)
-	if err != nil {
-		return nil, fmt.Errorf("convert trace: read: %w", err)
+	if len(readers) == 0 {
+		return nil, errors.New("convert trace: no trace streams provided")
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil, errors.New("convert trace: trace contains no events")
-	}
-	if err := schema.ValidateJSONLAgainstJSONSchema("trace_event.schema.json", bytes.NewReader(raw)); err != nil {
-		return nil, fmt.Errorf("convert trace: schema validation: %w", err)
-	}
-	events, err := schema.DecodeJSONLStrict[schema.TraceEvent](bytes.NewReader(raw))
-	if err != nil {
-		return nil, fmt.Errorf("convert trace: %w", err)
+	var events []schema.TraceEvent
+	for idx, r := range readers {
+		raw, err := io.ReadAll(r)
+		if err != nil {
+			return nil, fmt.Errorf("convert trace: shard %d read: %w", idx, err)
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			continue
+		}
+		if err := schema.ValidateJSONLAgainstJSONSchema("trace_event.schema.json", bytes.NewReader(raw)); err != nil {
+			return nil, fmt.Errorf("convert trace: shard %d schema validation: %w", idx, err)
+		}
+		shardEvents, err := schema.DecodeJSONLStrict[schema.TraceEvent](bytes.NewReader(raw))
+		if err != nil {
+			return nil, fmt.Errorf("convert trace: shard %d: %w", idx, err)
+		}
+		events = append(events, shardEvents...)
 	}
 	if len(events) == 0 {
 		return nil, errors.New("convert trace: trace contains no events")
 	}
+	if len(readers) > 1 {
+		sort.SliceStable(events, func(i, j int) bool {
+			si, sj := eventStart(events[i]), eventStart(events[j])
+			if !si.Equal(sj) {
+				return si.Before(sj)
+			}
+			if !events[i].TS.Equal(events[j].TS) {
+				return events[i].TS.Before(events[j].TS)
+			}
+			return events[i].Env < events[j].Env
+		})
+	}
+	return convertEvents(events, opts)
+}
+
+func convertEvents(events []schema.TraceEvent, opts ConvertOptions) (*ConvertedTrace, error) {
 
 	type stepGroup struct {
 		stepNum  int
@@ -293,7 +360,7 @@ func ConvertTrace(r io.Reader, opts ConvertOptions) (*ConvertedTrace, error) {
 				}
 
 				trajName := fmt.Sprintf("%s-s%d-%s", job, idx+1, er.env)
-				traj := buildTrajectory(trajName, er.events)
+				traj := buildTrajectory(trajName, er.events, opts)
 				trajectories[trajName] = traj
 				if representative == nil || len(traj.Steps) > len(representative.Steps) {
 					cp := *traj
@@ -389,54 +456,162 @@ func defaultImageForEnv(envID, fallback string) string {
 	return fmt.Sprintf("%s@sha256:%x", repo, sum[:])
 }
 
-func buildTrajectory(name string, events []schema.TraceEvent) *swebench.Trajectory {
+// shellQuoteArg POSIX single-quotes s if it is empty or contains whitespace or
+// shell metacharacters, so replaying an argv slice through `sh -c` preserves
+// exact argument boundaries (e.g. `bash -c '<script>'`).
+func shellQuoteArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	needsQuote := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '/' || c == '.' || c == '_' || c == '-' || c == ':' || c == '@' || c == '+' || c == ',' || c == '=' {
+			continue
+		}
+		needsQuote = true
+		break
+	}
+	if !needsQuote {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// formatTraceCommand formats a traced exec argv slice into a shell command
+// string suitable for Step.Run (executed via sh -c). Plain `sh -c <cmd>` is
+// unwrapped directly; `bash -c <script>` and other multi-argument invocations
+// are POSIX-quoted per argument so quoting, pipes, and semicolons stay intact.
+func formatTraceCommand(argv []string) string {
+	if len(argv) == 0 {
+		return ""
+	}
+	if len(argv) == 1 {
+		return argv[0]
+	}
+	if len(argv) == 3 && (argv[0] == "sh" || argv[0] == "/bin/sh") && argv[1] == "-c" {
+		return argv[2]
+	}
+	quoted := make([]string, len(argv))
+	for i, a := range argv {
+		quoted[i] = shellQuoteArg(a)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func safeReplayWritePath(orig string) string {
+	if orig == "" || strings.HasPrefix(orig, "/tmp/") {
+		return orig
+	}
+	sum := sha256.Sum256([]byte(orig))
+	return fmt.Sprintf("/tmp/replay-write-%s.bin", hex.EncodeToString(sum[:6]))
+}
+
+func isDestructiveR2ETestsOp(cmd string) bool {
+	return strings.Contains(cmd, "r2e_tests.tar.gz") ||
+		strings.Contains(cmd, "r2e_tests.restore.tar.gz") ||
+		strings.Contains(cmd, "rm -rf /r2e_tests")
+}
+
+func guardR2ETestsCommand(cmd string) string {
+	if !strings.Contains(cmd, "run_tests.sh") {
+		return cmd
+	}
+	return "if [ ! -e /r2e_tests ] && [ -d /testbed/r2e_tests ]; then ln -s /testbed/r2e_tests /r2e_tests; fi && " + cmd
+}
+
+func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOptions) *swebench.Trajectory {
 	var steps []swebench.Step
+	var prevActionStart time.Time
 	var prevActionEnd time.Time
 	lastRunIdx := -1
+	redirected := make(map[string]string)
+
+	computeThink := func(st time.Time) time.Duration {
+		ref := prevActionEnd
+		if opts.PaceStartToStart {
+			ref = prevActionStart
+		}
+		if !ref.IsZero() {
+			if gap := st.Sub(ref); gap > 0 {
+				return gap.Round(time.Microsecond)
+			}
+		}
+		return 0
+	}
 
 	for _, ev := range events {
 		st := eventStart(ev)
 		et := eventEnd(ev)
-		var think time.Duration
-		if !prevActionEnd.IsZero() {
-			if gap := st.Sub(prevActionEnd); gap > 0 {
-				think = gap.Round(time.Microsecond)
-			}
-		}
 
 		switch ev.Op {
 		case "write_file", "write":
-			path := ev.Path
-			if path == "" {
-				path = "/tmp/traced-payload"
+			origPath := ev.Path
+			if origPath == "" {
+				origPath = "/tmp/traced-payload"
+			}
+			writePath := origPath
+			if opts.SafeReplayWrites {
+				writePath = safeReplayWritePath(origPath)
+				if writePath != origPath {
+					redirected[origPath] = writePath
+				}
 			}
 			size := int(ev.Bytes)
 			if size < 0 {
 				size = 0
 			}
+			think := computeThink(st)
 			steps = append(steps, swebench.Step{
 				Name:  fmt.Sprintf("step-%d-write", len(steps)+1),
 				Think: swebench.Duration(think),
 				Write: &swebench.WriteSpec{
-					Path:    path,
+					Path:    writePath,
 					Content: strings.Repeat("x", size),
 				},
 			})
+			prevActionStart = st
+			prevActionEnd = et
+		case "read_file", "read":
+			readPath := ev.Path
+			if readPath == "" {
+				continue
+			}
+			if opts.SafeReplayWrites {
+				if mapped, ok := redirected[readPath]; ok {
+					readPath = mapped
+				}
+			}
+			think := computeThink(st)
+			steps = append(steps, swebench.Step{
+				Name:  fmt.Sprintf("step-%d-read", len(steps)+1),
+				Think: swebench.Duration(think),
+				Read: &swebench.ReadSpec{
+					Path: readPath,
+				},
+			})
+			prevActionStart = st
 			prevActionEnd = et
 		case "shell", "start_process", "run", "exec":
-			cmd := strings.Join(ev.Command, " ")
-			if len(ev.Command) == 3 && (ev.Command[0] == "sh" || ev.Command[0] == "/bin/sh") && ev.Command[1] == "-c" {
-				cmd = ev.Command[2]
+			cmd := formatTraceCommand(ev.Command)
+			if opts.SafeReplayWrites {
+				if isDestructiveR2ETestsOp(cmd) {
+					continue
+				}
+				cmd = guardR2ETestsCommand(cmd)
 			}
 			if cmd == "" {
 				cmd = "true"
 			}
+			think := computeThink(st)
 			lastRunIdx = len(steps)
 			steps = append(steps, swebench.Step{
 				Name:  fmt.Sprintf("step-%d-run", len(steps)+1),
 				Think: swebench.Duration(think),
 				Run:   cmd,
 			})
+			prevActionStart = st
 			prevActionEnd = et
 		}
 	}
@@ -452,8 +627,9 @@ func buildTrajectory(name string, events []schema.TraceEvent) *swebench.Trajecto
 	}
 
 	return &swebench.Trajectory{
-		Name:  name,
-		Steps: steps,
+		Name:             name,
+		Steps:            steps,
+		PaceStartToStart: opts.PaceStartToStart,
 	}
 }
 
