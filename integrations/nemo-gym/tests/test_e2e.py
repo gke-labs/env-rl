@@ -217,13 +217,16 @@ def _post_json(url: str, headers: dict[str, str], body: dict, timeout: float = 1
     import ssl
     import urllib.request
 
+    def _no_password() -> bytes:
+        raise ValueError("the private key is encrypted")
+
     context = None
     if url.startswith("https://"):
         context = ssl.create_default_context(
             cafile=os.environ.get("SUBSTRATE_ENV_TLS_CA_FILE", "").strip() or None
         )
         if cert := os.environ.get("SUBSTRATE_ENV_TLS_CLIENT_CERT", "").strip():
-            context.load_cert_chain(cert)
+            context.load_cert_chain(cert, password=_no_password)
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode(),

@@ -89,9 +89,10 @@ def run(coro):
 
 
 @pytest.fixture(autouse=True)
-def _no_ambient_token(monkeypatch):
-    # A token in the developer's environment would change what the provider sends.
-    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+def _no_ambient_env(monkeypatch):
+    # Auth and TLS variables in the developer's environment would change what the provider sends.
+    for var in (provider_mod._AUTH_TOKEN_ENV, *provider_mod._TLS_ENVS):
+        monkeypatch.delenv(var, raising=False)
 
 
 def _probe_count(fake: FakeAteEnv) -> int:
@@ -803,14 +804,23 @@ def test_create_timeout_on_unreachable_api():
     run(t())
 
 
-def test_aclose_is_safe_to_repeat_and_drops_the_client():
+def test_aclose_is_safe_to_repeat_and_drops_the_client(tmp_path):
     async def t():
         async with stack() as (provider, _):
-            await provider.create(SandboxSpec())
-            assert provider._client is not None  # noqa: SLF001 - test seam
+            handle = await provider.create(SandboxSpec())
+            src = tmp_path / "seed.bin"
+            src.write_bytes(b"hi")
+            await provider.upload_file(handle, src, "/seed.bin")
+            main_client = provider._client  # noqa: SLF001 - test seam
+            file_client = provider._file_client  # noqa: SLF001
+            assert main_client is not None
+            assert file_client is not None
             await provider.aclose()
             await provider.aclose()
+            assert main_client._channel.get_state() is grpc.ChannelConnectivity.SHUTDOWN  # noqa: SLF001
+            assert file_client._channel.get_state() is grpc.ChannelConnectivity.SHUTDOWN  # noqa: SLF001
             assert provider._client is None  # noqa: SLF001
+            assert provider._file_client is None  # noqa: SLF001
 
     run(t())
 
@@ -834,16 +844,22 @@ def test_caller_owned_client_is_not_closed():
 
 def test_https_api_url_uses_a_tls_channel():
     async def t():
-        provider = SubstrateSandboxProvider(
-            {"connection": {"api_url": "https://ate-env.example:443"}}
-        )
-        try:
-            # Opens the client, never dials. Client makes a TLS channel for https
-            # (test_ng35_tls_variables_reach_the_api_and_the_endpoint dials one).
-            assert provider._ate().endpoint == "https://ate-env.example:443"  # noqa: SLF001
-        finally:
-            await provider.aclose()
-        assert provider._client is None  # noqa: SLF001
+        async with serve() as (target, _):
+            url = f"https://{target}"
+            provider = SubstrateSandboxProvider(
+                {"connection": {"api_url": url, "request_timeout_s": 2.0}}
+            )
+            client = None
+            try:
+                client = provider._ate()  # noqa: SLF001
+                assert client.endpoint == url
+                # Dialing TLS against the plaintext fake fails the handshake.
+                with pytest.raises(SandboxCreateError):
+                    await provider.create(SandboxSpec())
+            finally:
+                await provider.aclose()
+            assert client._channel.get_state() is grpc.ChannelConnectivity.SHUTDOWN  # noqa: SLF001
+            assert provider._client is None  # noqa: SLF001
 
     run(t())
 
@@ -967,6 +983,7 @@ def test_ng35_each_tls_variable_is_needed(pki, monkeypatch, omit):
     [
         ({"api_url": "127.0.0.1:7777"}, "api_url"),
         ({"api_url": "http://127.0.0.1:7777"}, "api_url"),
+        ({"api_url": "https://ate-env.example", "endpoint_url": "ate-env.example:7777"}, "endpoint_url"),
         ({"api_url": "https://ate-env.example", "endpoint_url": "http://ate-env.example"}, "endpoint_url"),
         ({"api_url": "http://ate-env.example", "endpoint_url": "https://ate-env.example"}, "api_url"),
     ],

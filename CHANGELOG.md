@@ -362,8 +362,11 @@ user needs to know across them.
   `SUBSTRATE_ENV_TLS_CA_FILE`, `SUBSTRATE_ENV_TLS_SERVER_NAME` and
   `SUBSTRATE_ENV_TLS_CLIENT_CERT` variables on the provider's gRPC calls. It
   trusted only the system roots before. With one of the variables set, a
-  plaintext `api_url` or `endpoint_url` fails when the provider is built
-  (docs/plans/nemo-gym, NG-35).
+  plaintext `api_url` or `endpoint_url` fails when the provider is built.
+  `api_url` now follows `ate_env_rl.Client`'s target rules: `http://` and
+  `https://` must be lowercase (an uppercase scheme such as `HTTPS://` raises
+  `ValueError` on the first call), and a path after `host:port` is no longer
+  stripped (docs/plans/nemo-gym, NG-35).
 - Clients of `ate-env-api` (breaking for callers using `https://` against a
   plaintext server): the Go and Python clients, and the tools built on them
   (`ate-env`, `swebench-loader`, `bench`), dial TLS for an `https://` endpoint,
