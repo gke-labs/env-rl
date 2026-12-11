@@ -123,7 +123,9 @@ one address: a path, a query or a user in it is an error, and only `https` has a
     (use `kill`, a `with` block or `set_timeout`), and `pause()` removes each deadline, also one
     that the class did not set.
   - **Pause, restore and recovery:** a `pause()` of a sandbox that is already paused removes its
-    deadline, also one that a `set_timeout` set after the pause. A suspend can end after `pause()`
+    deadline, also one that a `set_timeout` set after the pause. Because `pause()` removes each
+    deadline, a paused sandbox keeps its snapshot until `kill()` unless a caller sets a new
+    deadline. A suspend can end after `pause()`
     raised: one that completes after the restore leaves a paused sandbox with the old deadline, and
     one that fails later leaves a running sandbox with none. When a failed `pause()` restores after
     the old deadline has passed or has less than 1 s left, it writes 1 s and the next sweep deletes

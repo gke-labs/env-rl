@@ -152,6 +152,19 @@ def test_e2b52_a_timeout_shorter_than_the_start_is_in_the_error(ate: Ate, monkey
         with pytest.raises(exc_type) as exc_refused:
             _create(ate, timeout=10)
         assert "counts from the create" not in str(exc_refused.value)
+    ate.state.create_error = None
+
+    # 6) Step after CreateEnvironment fails after T seconds while env STILL EXISTS -> no timeout text.
+    monkeypatch.setattr(_core, "_monotonic", lambda: now_t[0])
+    ate.state.init_status = 500
+    ate.state.on_proxy = lambda _m, path, _eid: (
+        now_t.__setitem__(0, now_t[0] + 12.0) if path == "/init" else None
+    )
+    with pytest.raises(SandboxException, match="refused /init") as exc_still_there:
+        _create(ate, timeout=10, envs={"K": "V"})
+    assert "counts from the create" not in str(exc_still_there.value)
+    ate.state.init_status = None
+    ate.state.on_proxy = None
 
 
 # --- E2B-53 ---
@@ -470,13 +483,17 @@ def test_e2b55_a_failed_suspend_restores_the_deadline(ate: Ate):
 
 def test_e2b55_the_restore_has_time_of_its_own(ate: Ate):
     """E2B-55: restore gets its own 30 s budget after suspend request_timeout or cancellation."""
-    # 1) Suspend ends at request_timeout.
+    # 1) Suspend ends at request_timeout (generous 1.5 s margin so Get + remove never race).
     sb = _create(ate, timeout=600)
-    ate.state.delays["SuspendEnvironment"] = 0.6
+    ev_susp = threading.Event()
+    ate.state.entered["SuspendEnvironment"] = ev_susp
+    ate.state.delays["SuspendEnvironment"] = 4.0
     with pytest.raises(TimeoutException):
-        sb.pause(request_timeout=0.15)
+        sb.pause(request_timeout=1.5)
+    assert ev_susp.is_set()
     assert len(ate.state.ttl_sets) >= 2 and ate.state.ttl_sets[-1][2] > 590.0
     assert ate.state.envs[sb.sandbox_id]["expire_time"] is not None
+    ate.state.entered.clear()
     ate.state.delays.clear()
 
     # 2) Caller cancels during suspend (AsyncSandbox).
@@ -703,13 +720,13 @@ def test_e2b56_a_failed_resume_says_that_the_sandbox_can_wake(ate: Ate):
 
 
 def test_e2b56_the_write_after_the_resume_has_time_of_its_own(ate: Ate):
-    """E2B-56 (D4): slow resume near request_timeout still completes post-resume read/write."""
+    """E2B-56 (D4): slow resume within request_timeout still completes slow post-resume write."""
     sb = _create(ate, timeout=600)
     assert sb.pause() is True
     ate.state.delays["/health"] = 0.2
-    ate.state.delays["SetEnvironmentTimeToLive"] = 0.6
-    # Total ~0.8s > request_timeout=0.5s, yet resume takes 0.2s (<0.5s with headroom) and post-resume gets 30s.
-    sb.connect(timeout=240, request_timeout=0.5)
+    ate.state.delays["SetEnvironmentTimeToLive"] = 2.5
+    # Total ~2.7 s > request_timeout=1.5 s, while Get + /health has a generous 1.5 s budget and post-resume gets 30 s.
+    sb.connect(timeout=240, request_timeout=1.5)
     assert ate.state.envs[sb.sandbox_id]["expire_time"] is not None
     ate.state.delays.clear()
 

@@ -7,6 +7,21 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- E2B classes (`integrations/e2b`): map `create(timeout=...)`,
+  `connect(timeout=...)`, `set_timeout(...)`, `pause()`, and `get_info()` /
+  `list()` (`started_at`, `end_at`) onto `ate-env-api`'s environment time to
+  live (`time_to_live` feature, `-environment-store=configmaps`), with no
+  default deadline. On a server without `time_to_live`, `timeout` and
+  `set_timeout` emit `TimeoutNotEnforcedWarning` at the caller line before any
+  RPC; invalid `timeout` values raise `InvalidArgumentException` before any
+  RPC on every server. Changes for existing programs: `set_timeout` is now
+  mapped instead of raising `SandboxException`, `get_info()` / `list()` now
+  report `end_at` from `expire_time` (or `datetime.max` in UTC when there is no
+  deadline) and `started_at` from `create_time` instead of the Unix epoch, and
+  `pause()` makes one extra `SetEnvironmentTimeToLive(0)` call on a server with
+  `time_to_live` (plus `GetServerInfo` once per process and endpoint)
+  (docs/plans/e2b-runtime-support, E2B-31, E2B-51 to E2B-64, E2B-83, EM-16,
+  #75, #185).
 - `ate-env manifest` takes `--router-pool-size` and `--reactive-wake` and
   renders `ate-env-api`'s `-router-pool-size` and `-reactive-wake` from them.
   A deployment from the manifest can now pool its router connections and

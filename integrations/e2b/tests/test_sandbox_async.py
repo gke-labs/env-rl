@@ -290,12 +290,28 @@ async def test_group_m_metadata_and_list_for_async_sandbox(ate: Ate):
 
 
 @pytest.mark.asyncio
-async def test_group_t_timeout_for_async_sandbox(ate: Ate):
+async def test_group_t_timeout_for_async_sandbox(ate: Ate, monkeypatch):
     """E2B-51 to E2B-63 with AsyncSandbox: create, set_timeout, pause, restore, connect, get_info."""
-    # E2B-51: create() without timeout skips GetServerInfo and sets no deadline.
+    # E2B-51 & E2B-61 (epoch fallback): create() without timeout skips GetServerInfo and sets no deadline.
     s0 = await AsyncSandbox.create(sandbox_url=ate.url)
     assert ate.state.server_info_calls == 0
-    assert (await s0.get_info()).end_at == datetime.datetime.max.replace(tzinfo=datetime.UTC)
+    ate.state.envs[s0.sandbox_id]["create_time"] = None
+    info0 = await s0.get_info()
+    assert info0.started_at == datetime.datetime.fromtimestamp(0, datetime.UTC)
+    assert info0.end_at == datetime.datetime.max.replace(tzinfo=datetime.UTC)
+
+    # E2B-52 (late expiry hint in AsyncSandbox).
+    now_t = [100.0]
+    with monkeypatch.context() as mp:
+        mp.setattr(_core, "_monotonic", lambda: now_t[0])
+        ate.state.on_proxy = lambda _m, path, eid: (
+            (now_t.__setitem__(0, now_t[0] + 12.0), ate.state.envs.pop(eid, None))
+            if path == "/health"
+            else None
+        )
+        with pytest.raises(SandboxNotFoundException, match=r"timeout of 10 s counts from the create"):
+            await AsyncSandbox.create(sandbox_url=ate.url, timeout=10)
+    ate.state.on_proxy = None
 
     # E2B-52, E2B-61: create(timeout=T) sends time_to_live and get_info reports both times.
     s1 = await AsyncSandbox.create(sandbox_url=ate.url, timeout=600)

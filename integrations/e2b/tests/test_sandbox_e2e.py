@@ -355,7 +355,7 @@ def test_e2b82_metadata_and_list_end_to_end() -> None:
 
 def test_e2b83_timeout_end_to_end() -> None:
     """E2B-83: create(timeout=T), pause() clearing, and connect() restore on the shared Kind deployment."""
-    ttl_s = 600
+    ttl_s = 120  # below 300 s so connect() exercises the max(T, 300) floor
     no_deadline = datetime.datetime.max.replace(tzinfo=datetime.UTC)
     with Sandbox.create(timeout=ttl_s) as sandbox:
         # 1) Create sets end_at == started_at + T within 1 s (informer delay up to 15 s, EM-D).
@@ -390,8 +390,8 @@ def test_e2b83_timeout_end_to_end() -> None:
         sandbox.connect()
         after_connect = datetime.datetime.now(datetime.UTC)
         want_s = max(ttl_s, 300)
-        lo = before_connect + datetime.timedelta(seconds=want_s - 2)
-        hi = after_connect + datetime.timedelta(seconds=want_s + 2)
+        lo = before_connect + datetime.timedelta(seconds=want_s)
+        hi = after_connect + datetime.timedelta(seconds=want_s)
         deadline = time.monotonic() + 15
         while True:
             info = sandbox.get_info()
