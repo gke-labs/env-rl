@@ -2856,6 +2856,14 @@ func TestResolveTraceInputPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Subdirectories and symlinks to directories (even ending in .jsonl) must be skipped.
+	subDir := filepath.Join(dir, "nested")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(subDir, filepath.Join(dir, "dirlink.jsonl")); err != nil {
+		t.Fatal(err)
+	}
 	gotDir, err := resolveTraceInputPaths([]string{dir})
 	if err != nil {
 		t.Fatalf("resolve dir: %v", err)
@@ -2888,8 +2896,21 @@ func TestResolveTraceInputPaths(t *testing.T) {
 	if !reflect.DeepEqual(gotGlob, []string{a, b}) {
 		t.Fatalf("resolve glob = %v, want [%s %s]", gotGlob, a, b)
 	}
+	// Glob matching directories + files skips directories and symlinks to directories.
+	gotStar, err := resolveTraceInputPaths([]string{filepath.Join(dir, "*.jsonl")})
+	if err != nil {
+		t.Fatalf("resolve *.jsonl glob with dir symlink: %v", err)
+	}
+	if !reflect.DeepEqual(gotStar, wantAll) {
+		t.Fatalf("resolve *.jsonl glob = %v, want %v", gotStar, wantAll)
+	}
 }
 
+// TestConvertTraceAndRunCLIFlags checks SL-26 (run -dry-run with read steps
+// passes on default substrate and -access direct, while -backend agent-sandbox
+// refuses with "require -backend substrate"), repeatable -in shard flags,
+// -safe-replay-writes / -pace-start-to-start flag forwarding, and the compound
+// /r2e_tests warning naming trajectory and step.
 func TestConvertTraceAndRunCLIFlags(t *testing.T) {
 	dir := t.TempDir()
 	t0 := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
@@ -2913,13 +2934,28 @@ func TestConvertTraceAndRunCLIFlags(t *testing.T) {
 	trPath := writeTrace("trace,1[a].jsonl", []schema.TraceEvent{
 		{SchemaVersion: schema.SchemaVersion, TS: ms(5), Job: "j", Step: 1, Env: "e1", Op: "write_file", Path: "/testbed/x.py", Bytes: 16, DurMS: 5, OK: true},
 		{SchemaVersion: schema.SchemaVersion, TS: ms(35), Job: "j", Step: 1, Env: "e1", Op: "read_file", Path: "/testbed/x.py", Bytes: 16, DurMS: 5, OK: true},
-		{SchemaVersion: schema.SchemaVersion, TS: ms(75), Job: "j", Step: 1, Env: "e1", Op: "exec", Command: []string{"bash", "-c", "bash run_tests.sh"}, DurMS: 10, Exit: &exitZero, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(75), Job: "j", Step: 1, Env: "e1", Op: "exec", Command: []string{"bash", "-c", "tar czf /tmp/r2e_tests.tar.gz /r2e_tests && bash run_tests.sh"}, DurMS: 10, Exit: &exitZero, OK: true},
 	})
 
-	// 1. convert-trace with -safe-replay-writes and -pace-start-to-start.
+	// 1. convert-trace with -safe-replay-writes and -pace-start-to-start, verifying stderr names trajectory and step for kept compound command.
 	out1 := filepath.Join(dir, "out1")
-	if err := convertTraceCmd([]string{"-in", trPath, "-out", out1, "-safe-replay-writes", "-pace-start-to-start"}); err != nil {
-		t.Fatalf("convertTraceCmd: %v", err)
+	origStderr := os.Stderr
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = wPipe
+	convErr := convertTraceCmd([]string{"-in", trPath, "-out", out1, "-safe-replay-writes", "-pace-start-to-start"})
+	_ = wPipe.Close()
+	os.Stderr = origStderr
+	var stderrBuf bytes.Buffer
+	_, _ = stderrBuf.ReadFrom(rPipe)
+	_ = rPipe.Close()
+	if convErr != nil {
+		t.Fatalf("convertTraceCmd: %v", convErr)
+	}
+	if !strings.Contains(stderrBuf.String(), "j-s1-e1:step-3-run") {
+		t.Fatalf("stderr warning should name trajectory and step (j-s1-e1:step-3-run), got:\n%s", stderrBuf.String())
 	}
 	loaded, err := swebench.LoadTrajectory(filepath.Join(out1, "trajectory.yaml"))
 	if err != nil {
@@ -2932,7 +2968,23 @@ func TestConvertTraceAndRunCLIFlags(t *testing.T) {
 		t.Fatalf("expected redirected write path from -safe-replay-writes, got %+v", loaded.Steps[0].Write)
 	}
 
-	// 2. run -convert-trace accepts -safe-replay-writes and -pace-start-to-start.
+	// 2. Repeatable -in flags: passing two -in flags keeps both shards (not just the last).
+	trPath2 := writeTrace("shard2.jsonl", []schema.TraceEvent{
+		{SchemaVersion: schema.SchemaVersion, TS: ms(20), Job: "j", Step: 1, Env: "e2", Op: "exec", Command: []string{"sh", "-c", "echo two"}, DurMS: 5, Exit: &exitZero, OK: true},
+	})
+	outMulti := filepath.Join(dir, "out-multi")
+	if err := convertTraceCmd([]string{"-in", trPath, "-in", trPath2, "-out", outMulti}); err != nil {
+		t.Fatalf("convertTraceCmd two -in flags: %v", err)
+	}
+	multiInsts, err := swebench.LoadDataset(filepath.Join(outMulti, "instances.jsonl"))
+	if err != nil {
+		t.Fatalf("LoadDataset(out-multi): %v", err)
+	}
+	if len(multiInsts) != 2 {
+		t.Fatalf("two -in flags produced %d instances, want 2 (both shards kept)", len(multiInsts))
+	}
+
+	// 3. run -convert-trace accepts -safe-replay-writes and -pace-start-to-start.
 	out2 := filepath.Join(dir, "out2")
 	if err := runCmd([]string{"-convert-trace", trPath, "-trace-out", out2, "-safe-replay-writes", "-pace-start-to-start"}); err != nil {
 		t.Fatalf("runCmd -convert-trace with new flags: %v", err)
@@ -2945,14 +2997,48 @@ func TestConvertTraceAndRunCLIFlags(t *testing.T) {
 		t.Fatalf("runCmd -convert-trace did not forward flags: pace=%v write=%+v", loaded2.PaceStartToStart, loaded2.Steps[0].Write)
 	}
 
-	// 3. run -backend agent-sandbox -dry-run refuses a trajectory with read steps (SL-21).
+	// 4. run -dry-run with a read step and the default (substrate) backend MUST PASS (SL-26).
+	if err := runCmd([]string{
+		"-dataset", filepath.Join(out1, "instances.jsonl"),
+		"-trajectory", filepath.Join(out1, "trajectory.yaml"),
+		"-dry-run",
+	}); err != nil {
+		t.Fatalf("runCmd -dry-run (default substrate backend) with read step = %v, want nil", err)
+	}
+	if err := runCmd([]string{
+		"-dataset", filepath.Join(out1, "instances.jsonl"),
+		"-trajectory", filepath.Join(out1, "trajectory.yaml"),
+		"-access", "direct",
+		"-dry-run",
+	}); err != nil {
+		t.Fatalf("runCmd -dry-run (-access direct) with read step = %v, want nil", err)
+	}
+
+	// 5. run -backend agent-sandbox -dry-run refuses a trajectory with read steps (SL-26).
 	err = runCmd([]string{
 		"-dataset", filepath.Join(out1, "instances.jsonl"),
 		"-trajectory", filepath.Join(out1, "trajectory.yaml"),
 		"-backend", "agent-sandbox",
 		"-dry-run",
 	})
-	if err == nil || !strings.Contains(err.Error(), "ReadFile") {
-		t.Fatalf("runCmd -backend agent-sandbox with read step err = %v, want ReadFile refusal", err)
+	if err == nil || !strings.Contains(err.Error(), "require -backend substrate") {
+		t.Fatalf("runCmd -backend agent-sandbox with read step err = %v, want error containing %q", err, "require -backend substrate")
+	}
+
+	// 6. run -schedule with per-task read step in trajectories/ is also refused on -backend agent-sandbox.
+	plainTraj := filepath.Join(dir, "plain.yaml")
+	if err := os.WriteFile(plainTraj, []byte("name: plain\nsteps:\n  - name: s1\n    run: \"true\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = runCmd([]string{
+		"-dataset", filepath.Join(out1, "instances.jsonl"),
+		"-mode", "steps",
+		"-schedule", filepath.Join(out1, "schedule.json"),
+		"-trajectory", plainTraj,
+		"-backend", "agent-sandbox",
+		"-dry-run",
+	})
+	if err == nil || !strings.Contains(err.Error(), "require -backend substrate") {
+		t.Fatalf("runCmd -schedule -backend agent-sandbox with per-task read step err = %v, want error containing %q", err, "require -backend substrate")
 	}
 }

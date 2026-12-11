@@ -76,13 +76,22 @@ func (o *ConvertOptions) defaults() {
 	}
 }
 
+// KeptCompoundOp identifies a trajectory step whose compound /r2e_tests
+// command was kept under -safe-replay-writes so operators know which step to
+// inspect or edit.
+type KeptCompoundOp struct {
+	Trajectory string `json:"trajectory"`
+	Step       string `json:"step"`
+}
+
 // ConvertStats summarizes transformations applied during trace conversion
 // (such as -safe-replay-writes redirects, removals, and symlink guards).
 type ConvertStats struct {
-	RedirectedWrites      int `json:"redirected_writes"`
-	RemovedDestructiveOps int `json:"removed_destructive_ops"`
-	KeptCompoundR2EOps    int `json:"kept_compound_r2e_ops,omitempty"`
-	GuardedRunTestsOps    int `json:"guarded_run_tests_ops"`
+	RedirectedWrites      int              `json:"redirected_writes"`
+	RemovedDestructiveOps int              `json:"removed_destructive_ops"`
+	KeptCompoundR2EOps    int              `json:"kept_compound_r2e_ops"`
+	GuardedRunTestsOps    int              `json:"guarded_run_tests_ops"`
+	KeptCompoundOps       []KeptCompoundOp `json:"kept_compound_ops,omitempty"`
 }
 
 // Any reports whether any safe-replay transformation counter is non-zero.
@@ -93,12 +102,13 @@ func (s ConvertStats) Any() bool {
 // ConvertedTrace holds the resolved Schedule, PlacementPlan, Trajectories, and
 // Instances recovered from a trace.jsonl stream.
 type ConvertedTrace struct {
-	Schedule       *schema.Schedule
-	Placement      *schema.PlacementPlan
-	Trajectories   map[string]*swebench.Trajectory
-	Representative *swebench.Trajectory
-	Instances      []swebench.Instance
-	Stats          ConvertStats
+	Schedule         *schema.Schedule
+	Placement        *schema.PlacementPlan
+	Trajectories     map[string]*swebench.Trajectory
+	Representative   *swebench.Trajectory
+	Instances        []swebench.Instance
+	Stats            ConvertStats
+	SafeReplayWrites bool
 }
 
 type envRollout struct {
@@ -129,33 +139,33 @@ func ConvertTrace(r io.Reader, opts ConvertOptions) (*ConvertedTrace, error) {
 	return ConvertTraceReaders([]io.Reader{r}, opts)
 }
 
-type namedReader struct {
+type shardSource struct {
 	name string
-	r    io.Reader
+	open func() (io.ReadCloser, error)
 }
 
-// ConvertTraceFiles reads and merges one or more JSONL trace shard files before
-// converting them into a unified schedule, placement plan, and trajectory set.
+// ConvertTraceFiles reads and merges one or more JSONL trace shard files
+// sequentially (closing each file before opening the next) before converting
+// them into a unified schedule, placement plan, and trajectory set.
 func ConvertTraceFiles(paths []string, opts ConvertOptions) (*ConvertedTrace, error) {
 	if len(paths) == 0 {
 		return nil, errors.New("convert trace: no input trace files provided")
 	}
-	shards := make([]namedReader, 0, len(paths))
-	closers := make([]io.Closer, 0, len(paths))
-	defer func() {
-		for _, c := range closers {
-			_ = c.Close()
-		}
-	}()
+	shards := make([]shardSource, 0, len(paths))
 	for _, p := range paths {
-		f, err := os.Open(p)
-		if err != nil {
-			return nil, fmt.Errorf("convert trace: open %s: %w", p, err)
-		}
-		closers = append(closers, f)
-		shards = append(shards, namedReader{name: p, r: f})
+		pathCopy := p
+		shards = append(shards, shardSource{
+			name: pathCopy,
+			open: func() (io.ReadCloser, error) {
+				f, err := os.Open(pathCopy)
+				if err != nil {
+					return nil, fmt.Errorf("convert trace: open %s: %w", pathCopy, err)
+				}
+				return f, nil
+			},
+		})
 	}
-	return convertNamedReaders(shards, opts)
+	return convertShardSources(shards, opts)
 }
 
 // ConvertTraceReaders reads, validates, and chronologically merges events across
@@ -165,14 +175,20 @@ func ConvertTraceReaders(readers []io.Reader, opts ConvertOptions) (*ConvertedTr
 	if len(readers) == 0 {
 		return nil, errors.New("convert trace: no trace streams provided")
 	}
-	shards := make([]namedReader, len(readers))
+	shards := make([]shardSource, len(readers))
 	for i, r := range readers {
-		shards[i] = namedReader{name: fmt.Sprintf("shard %d", i), r: r}
+		readerCopy := r
+		shards[i] = shardSource{
+			name: fmt.Sprintf("shard %d", i),
+			open: func() (io.ReadCloser, error) {
+				return io.NopCloser(readerCopy), nil
+			},
+		}
 	}
-	return convertNamedReaders(shards, opts)
+	return convertShardSources(shards, opts)
 }
 
-func convertNamedReaders(shards []namedReader, opts ConvertOptions) (*ConvertedTrace, error) {
+func convertShardSources(shards []shardSource, opts ConvertOptions) (*ConvertedTrace, error) {
 	opts.defaults()
 	if len(shards) == 0 {
 		return nil, errors.New("convert trace: no trace streams provided")
@@ -180,9 +196,14 @@ func convertNamedReaders(shards []namedReader, opts ConvertOptions) (*ConvertedT
 	var events []schema.TraceEvent
 	seenAcrossShards := make(map[string]string)
 	for _, sh := range shards {
-		raw, err := io.ReadAll(sh.r)
+		rc, err := sh.open()
 		if err != nil {
-			return nil, fmt.Errorf("convert trace: %s read: %w", sh.name, err)
+			return nil, err
+		}
+		raw, rerr := io.ReadAll(rc)
+		_ = rc.Close()
+		if rerr != nil {
+			return nil, fmt.Errorf("convert trace: %s read: %w", sh.name, rerr)
 		}
 		if len(bytes.TrimSpace(raw)) == 0 {
 			continue
@@ -484,12 +505,13 @@ func convertEvents(events []schema.TraceEvent, opts ConvertOptions) (*ConvertedT
 	}
 
 	return &ConvertedTrace{
-		Schedule:       sched,
-		Placement:      placementPlan,
-		Trajectories:   trajectories,
-		Representative: representative,
-		Instances:      instances,
-		Stats:          stats,
+		Schedule:         sched,
+		Placement:        placementPlan,
+		Trajectories:     trajectories,
+		Representative:   representative,
+		Instances:        instances,
+		Stats:            stats,
+		SafeReplayWrites: opts.SafeReplayWrites,
 	}, nil
 }
 
@@ -535,8 +557,11 @@ func shellQuoteArg(s string) string {
 // string suitable for Step.Run (executed via sh -c). Plain `sh -c <cmd>` is
 // unwrapped directly; single-element paths with spaces, `bash -c <script>`,
 // and other multi-argument invocations are POSIX-quoted per argument so
-// quoting, pipes, and semicolons stay intact. Note: YAML serialization
-// replaces invalid non-UTF-8 byte sequences with U+FFFD.
+// quoting, pipes, and semicolons stay intact. Note: YAML serialization has
+// inherent character limits — invalid non-UTF-8 byte sequences are replaced
+// with U+FFFD, U+0085 (NEL) becomes a space, and YAML-disallowed control
+// characters (such as DEL / U+007F) cause yaml.Marshal to fail with
+// "yaml: control characters are not allowed" when writing trajectories.
 func formatTraceCommand(argv []string) string {
 	if len(argv) == 0 {
 		return ""
@@ -656,7 +681,7 @@ func guardR2ETestsCommand(cmd string) (string, bool) {
 	if !strings.Contains(cmd, "run_tests.sh") {
 		return cmd, false
 	}
-	return "if [ ! -e /r2e_tests ] && [ -d /testbed/r2e_tests ]; then ln -s /testbed/r2e_tests /r2e_tests; fi && " + cmd, true
+	return "if [ ! -e /r2e_tests ] && [ -d /testbed/r2e_tests ]; then ln -sfn /testbed/r2e_tests /r2e_tests; fi && " + cmd, true
 }
 
 func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOptions, stats *ConvertStats) *swebench.Trajectory {
@@ -710,7 +735,8 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 				Name:  fmt.Sprintf("step-%d-write", len(steps)+1),
 				Think: swebench.Duration(think),
 				Write: &swebench.WriteSpec{
-					Path:    escapeTemplateBraces(writePath),
+					// Write.Path is literal (not rendered via text/template), unlike Run and Read.Path.
+					Path:    writePath,
 					Content: strings.Repeat("x", size),
 				},
 			})
@@ -740,6 +766,7 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 			prevActionEnd = et
 		case "shell", "start_process", "run", "exec":
 			cmd := formatTraceCommand(ev.Command)
+			stepName := fmt.Sprintf("step-%d-run", len(steps)+1)
 			if opts.SafeReplayWrites {
 				standalone, compound := classifyR2ETestsOp(cmd)
 				if standalone {
@@ -750,6 +777,10 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 				}
 				if compound && stats != nil {
 					stats.KeptCompoundR2EOps++
+					stats.KeptCompoundOps = append(stats.KeptCompoundOps, KeptCompoundOp{
+						Trajectory: name,
+						Step:       stepName,
+					})
 				}
 				var guarded bool
 				cmd, guarded = guardR2ETestsCommand(cmd)
@@ -763,7 +794,7 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 			think := computeThink(st)
 			lastRunIdx = len(steps)
 			steps = append(steps, swebench.Step{
-				Name:  fmt.Sprintf("step-%d-run", len(steps)+1),
+				Name:  stepName,
 				Think: swebench.Duration(think),
 				Run:   escapeTemplateBraces(cmd),
 			})
@@ -863,7 +894,7 @@ func WriteConvertedArtifacts(dir string, conv *ConvertedTrace) error {
 		}
 	}
 
-	if conv.Stats.Any() {
+	if conv.SafeReplayWrites || conv.Stats.Any() {
 		statsBytes, err := json.MarshalIndent(conv.Stats, "", "  ")
 		if err != nil {
 			return fmt.Errorf("marshal convert-stats.json: %w", err)

@@ -15,8 +15,11 @@
 package swebench
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -784,22 +787,62 @@ func TestWorkloadRLCodingShellExecution(t *testing.T) {
 	})
 }
 
-// TestSL21ReadStepValidationAndRender checks SL-21: read.path is required,
-// read steps reject reward/expect_exit/phase, and read.path is rendered via
-// text/template.
-func TestSL21ReadStepValidationAndRender(t *testing.T) {
+// TestSL24ReadStepValidationAndRender checks SL-24: read.path is required,
+// read steps are mutually exclusive with run/write and reject
+// reward/expect_exit/phase, read.path is rendered via text/template, and
+// HasReadSteps detects read steps in Setup, Reset, and Steps.
+func TestSL24ReadStepValidationAndRender(t *testing.T) {
 	if _, err := ParseTrajectory([]byte("name: bad-empty\nsteps:\n  - name: r\n    read: {}\n")); err == nil || !strings.Contains(err.Error(), "read.path is required") {
 		t.Fatalf("empty read.path err = %v, want read.path is required", err)
 	}
+	if _, err := ParseTrajectory([]byte("name: bad-run-and-read\nsteps:\n  - name: r\n    run: \"true\"\n    read: {path: /tmp/a}\n")); err == nil || !strings.Contains(err.Error(), "exclusive") {
+		t.Fatalf("run+read err = %v, want exclusive error", err)
+	}
+	if _, err := ParseTrajectory([]byte("name: bad-write-and-read\nsteps:\n  - name: r\n    write: {path: /tmp/a, content: x}\n    read: {path: /tmp/a}\n")); err == nil || !strings.Contains(err.Error(), "exclusive") {
+		t.Fatalf("write+read err = %v, want exclusive error", err)
+	}
 	if _, err := ParseTrajectory([]byte("name: bad-reward\nsteps:\n  - name: r\n    read: {path: /tmp/a}\n    reward: true\n")); err == nil || !strings.Contains(err.Error(), "run steps only") {
 		t.Fatalf("read with reward err = %v, want run steps only", err)
+	}
+	if _, err := ParseTrajectory([]byte("name: bad-expect-exit\nsteps:\n  - name: r\n    read: {path: /tmp/a}\n    expect_exit: 0\n")); err == nil || !strings.Contains(err.Error(), "run steps only") {
+		t.Fatalf("read with expect_exit err = %v, want run steps only", err)
+	}
+	if _, err := ParseTrajectory([]byte("name: bad-phase\nsteps:\n  - name: r\n    read: {path: /tmp/a}\n    phase: grade\n")); err == nil || !strings.Contains(err.Error(), "run steps only") {
+		t.Fatalf("read with phase err = %v, want run steps only", err)
 	}
 	tr, err := ParseTrajectory([]byte("name: ok-read\nsteps:\n  - name: r\n    read: {path: \"/tmp/{{.InstanceID}}.txt\"}\n  - name: run\n    run: \"true\"\n    reward: true\n"))
 	if err != nil {
 		t.Fatalf("ParseTrajectory(ok-read): %v", err)
 	}
 	if !tr.HasReadSteps() {
-		t.Fatal("HasReadSteps() = false, want true")
+		t.Fatal("HasReadSteps() in Steps = false, want true")
+	}
+	setupRead := &Trajectory{
+		Name:  "setup-read",
+		Setup: []Step{{Name: "sr", Read: &ReadSpec{Path: "/tmp/s"}}},
+		Steps: []Step{{Name: "run", Run: "true"}},
+	}
+	if !setupRead.HasReadSteps() {
+		t.Fatal("HasReadSteps() in Setup = false, want true")
+	}
+	resetRead := &Trajectory{
+		Name:  "reset-read",
+		Reset: []Step{{Name: "rr", Read: &ReadSpec{Path: "/tmp/r"}}},
+		Steps: []Step{{Name: "run", Run: "true"}},
+	}
+	if !resetRead.HasReadSteps() {
+		t.Fatal("HasReadSteps() in Reset = false, want true")
+	}
+	noRead := &Trajectory{
+		Name:  "no-read",
+		Steps: []Step{{Name: "run", Run: "true"}},
+	}
+	if noRead.HasReadSteps() {
+		t.Fatal("HasReadSteps() without read steps = true, want false")
+	}
+	var nilTraj *Trajectory
+	if nilTraj.HasReadSteps() {
+		t.Fatal("nil.HasReadSteps() = true, want false")
 	}
 	rendered, err := tr.Render(Instance{InstanceID: "inst-42", Image: "reg/img@" + goodDigest})
 	if err != nil {
@@ -810,9 +853,190 @@ func TestSL21ReadStepValidationAndRender(t *testing.T) {
 	}
 }
 
-// TestSL21RenderPlanRefusesReadAndPaceStartToStart checks SL-21 and SL-22:
+type nonFileReaderSandbox struct{}
+
+func (nonFileReaderSandbox) Run(context.Context, string, time.Duration) (Result, error) {
+	return Result{}, nil
+}
+func (nonFileReaderSandbox) WriteFile(context.Context, string, []byte, fs.FileMode) error {
+	return nil
+}
+func (nonFileReaderSandbox) Suspend(context.Context) error { return nil }
+func (nonFileReaderSandbox) Delete(context.Context) error  { return nil }
+
+type claimingReadNoReaderBackend struct{}
+
+func (claimingReadNoReaderBackend) SupportsReadFile() bool { return true }
+func (claimingReadNoReaderBackend) Create(context.Context, string, string) (Sandbox, error) {
+	return nonFileReaderSandbox{}, nil
+}
+func (claimingReadNoReaderBackend) Delete(context.Context, string) error { return nil }
+
+// TestSL25SubstrateBackendsSupportReadFile checks SL-25: EnvBackend and
+// DirectSubstrateBackend advertise SupportsReadFile() == true, their sandboxes
+// implement FileReader, Config.validate accepts them for read trajectories,
+// and a sandbox missing FileReader fails the read step.
+func TestSL25SubstrateBackendsSupportReadFile(t *testing.T) {
+	var _ ReadFileCapability = (*EnvBackend)(nil)
+	var _ ReadFileCapability = (*DirectSubstrateBackend)(nil)
+	var _ ReadFileCapability = (*AgentSandboxBackend)(nil)
+	var _ FileReader = (*envSandbox)(nil)
+	var _ FileReader = (*directSubstrateSandbox)(nil)
+
+	if !((*EnvBackend)(nil)).SupportsReadFile() {
+		t.Fatal("(*EnvBackend).SupportsReadFile() = false, want true")
+	}
+	if !((*DirectSubstrateBackend)(nil)).SupportsReadFile() {
+		t.Fatal("(*DirectSubstrateBackend).SupportsReadFile() = false, want true")
+	}
+	if ((*AgentSandboxBackend)(nil)).SupportsReadFile() {
+		t.Fatal("(*AgentSandboxBackend).SupportsReadFile() = true, want false")
+	}
+
+	readTraj := &Trajectory{
+		Name:  "has-read",
+		Steps: []Step{{Name: "r", Read: &ReadSpec{Path: "/tmp/a"}}, {Name: "run", Run: "true", Reward: true}},
+	}
+	for _, tc := range []struct {
+		name string
+		be   Backend
+	}{
+		{"EnvBackend", &EnvBackend{}},
+		{"DirectSubstrateBackend", &DirectSubstrateBackend{}},
+	} {
+		cfg := Config{
+			RunID:         "read-ok",
+			Backend:       tc.be,
+			Instances:     []Instance{{InstanceID: "a", Image: "reg/a@" + goodDigest}},
+			Trajectory:    readTraj,
+			Mode:          ModeEval,
+			TasksPerImage: 1,
+			Width:         1,
+		}
+		if err := cfg.validate(); err != nil {
+			t.Fatalf("Config.validate(%s) with read step = %v, want nil", tc.name, err)
+		}
+	}
+
+	// If a backend passes validate() but hands back a Sandbox without FileReader,
+	// replay fails the step with an explicit error naming read_file.
+	var evBuf bytes.Buffer
+	sum, err := Run(context.Background(), Config{
+		RunID:         "no-reader-sb",
+		Backend:       claimingReadNoReaderBackend{},
+		Recorder:      NewRecorder(&evBuf),
+		Instances:     []Instance{{InstanceID: "a", Image: "reg/a@" + goodDigest}},
+		Trajectory:    readTraj,
+		Mode:          ModeEval,
+		TasksPerImage: 1,
+		Width:         1,
+	})
+	if err != nil {
+		t.Fatalf("Run unexpected fatal err = %v", err)
+	}
+	if sum.Failed != 1 {
+		t.Fatalf("sum.Failed = %d, want 1", sum.Failed)
+	}
+	if !strings.Contains(evBuf.String(), "does not support read_file") {
+		t.Fatalf("expected non-FileReader error in events, got:\n%s", evBuf.String())
+	}
+}
+
+// TestSL26ValidateReadFileDriverAndBackend checks SL-26: agent-sandbox and
+// Backends without ReadFileCapability are refused before any sandbox is created
+// when any trajectory (Trajectory, Trajectories, or TrajectoriesByName) has a
+// read step, while ValidateConfig with nil Backend (placeholder noBackend)
+// accepts read trajectories.
+func TestSL26ValidateReadFileDriverAndBackend(t *testing.T) {
+	if err := ValidateReadFileDriver("agent-sandbox", "sdk", true); err == nil || !strings.Contains(err.Error(), "require -backend substrate") {
+		t.Fatalf("ValidateReadFileDriver(agent-sandbox) = %v, want require -backend substrate error", err)
+	}
+	if err := ValidateReadFileDriver("substrate", "ate-env-api", true); err != nil {
+		t.Fatalf("ValidateReadFileDriver(substrate/ate-env-api) = %v, want nil", err)
+	}
+	if err := ValidateReadFileDriver("substrate", "direct", true); err != nil {
+		t.Fatalf("ValidateReadFileDriver(substrate/direct) = %v, want nil", err)
+	}
+	if err := ValidateReadFileDriver("agent-sandbox", "sdk", false); err != nil {
+		t.Fatalf("ValidateReadFileDriver(agent-sandbox, hasRead=false) = %v, want nil", err)
+	}
+
+	readTraj := &Trajectory{
+		Name:  "has-read",
+		Steps: []Step{{Name: "r", Read: &ReadSpec{Path: "/tmp/a"}}, {Name: "run", Run: "true", Reward: true}},
+	}
+	noReadTraj := &Trajectory{
+		Name:  "no-read",
+		Steps: []Step{{Name: "run", Run: "true", Reward: true}},
+	}
+
+	// ValidateConfig with nil Backend uses placeholder noBackend and must NOT fail on read steps.
+	dryCfg := Config{
+		RunID:         "read-dry",
+		Instances:     []Instance{{InstanceID: "a", Image: "reg/a@" + goodDigest}},
+		Trajectory:    readTraj,
+		Mode:          ModeEval,
+		TasksPerImage: 1,
+		Width:         1,
+	}
+	if err := ValidateConfig(dryCfg); err != nil {
+		t.Fatalf("ValidateConfig(nil Backend) with read step = %v, want nil", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{
+			name: "Trajectory",
+			cfg: Config{
+				RunID:         "read-check",
+				Backend:       &AgentSandboxBackend{},
+				Instances:     []Instance{{InstanceID: "a", Image: "reg/a@" + goodDigest}},
+				Trajectory:    readTraj,
+				Mode:          ModeEval,
+				TasksPerImage: 1,
+				Width:         1,
+			},
+		},
+		{
+			name: "Trajectories",
+			cfg: Config{
+				RunID:         "read-check",
+				Backend:       &AgentSandboxBackend{},
+				Instances:     []Instance{{InstanceID: "a", Image: "reg/a@" + goodDigest}},
+				Trajectory:    noReadTraj,
+				Trajectories:  []*Trajectory{noReadTraj, readTraj},
+				Mode:          ModeEval,
+				TasksPerImage: 1,
+				Width:         1,
+			},
+		},
+		{
+			name: "TrajectoriesByName",
+			cfg: Config{
+				RunID:              "read-check",
+				Backend:            &AgentSandboxBackend{},
+				Instances:          []Instance{{InstanceID: "a", Image: "reg/a@" + goodDigest}},
+				Trajectory:         noReadTraj,
+				TrajectoriesByName: map[string]*Trajectory{"task-read": readTraj},
+				Mode:               ModeEval,
+				TasksPerImage:      1,
+				Width:              1,
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.cfg.validate(); err == nil || !strings.Contains(err.Error(), "ReadFile") {
+				t.Fatalf("Config.validate(%s) with AgentSandboxBackend and read step = %v, want ReadFile error", tc.name, err)
+			}
+		})
+	}
+}
+
+// TestSL27RenderPlanRefusesReadAndPaceStartToStart checks SL-27 and SL-28:
 // BuildRenderedPlan refuses trajectories with Step.Read or PaceStartToStart.
-func TestSL21RenderPlanRefusesReadAndPaceStartToStart(t *testing.T) {
+func TestSL27RenderPlanRefusesReadAndPaceStartToStart(t *testing.T) {
 	inst := []Instance{{InstanceID: "a", Image: "reg/a@" + goodDigest}}
 	readTraj := &Trajectory{
 		Name:  "has-read",
@@ -831,33 +1055,53 @@ func TestSL21RenderPlanRefusesReadAndPaceStartToStart(t *testing.T) {
 	}
 }
 
-// TestSL21ValidateReadFileDriverAndBackend checks SL-21: agent-sandbox and
-// Backends without ReadFileCapability are refused before any sandbox is created.
-func TestSL21ValidateReadFileDriverAndBackend(t *testing.T) {
-	if err := ValidateReadFileDriver("agent-sandbox", "sdk", true); err == nil || !strings.Contains(err.Error(), "ReadFile") {
-		t.Fatalf("ValidateReadFileDriver(agent-sandbox) = %v, want ReadFile error", err)
-	}
-	if err := ValidateReadFileDriver("substrate", "ate-env-api", true); err != nil {
-		t.Fatalf("ValidateReadFileDriver(substrate/ate-env-api) = %v, want nil", err)
-	}
-	if err := ValidateReadFileDriver("agent-sandbox", "sdk", false); err != nil {
-		t.Fatalf("ValidateReadFileDriver(agent-sandbox, hasRead=false) = %v, want nil", err)
-	}
+type slowRunSandbox struct {
+	nonFileReaderSandbox
+	delay time.Duration
+}
 
-	readTraj := &Trajectory{
-		Name:  "has-read",
-		Steps: []Step{{Name: "r", Read: &ReadSpec{Path: "/tmp/a"}}, {Name: "run", Run: "true", Reward: true}},
+func (s slowRunSandbox) Run(context.Context, string, time.Duration) (Result, error) {
+	time.Sleep(s.delay)
+	return Result{}, nil
+}
+
+type slowRunBackend struct {
+	delay time.Duration
+}
+
+func (b slowRunBackend) Create(context.Context, string, string) (Sandbox, error) {
+	return slowRunSandbox{delay: b.delay}, nil
+}
+func (b slowRunBackend) Delete(context.Context, string) error { return nil }
+
+// TestSL28PaceStartToStartZeroClamp checks SL-28: when a prior step takes
+// longer than the next step's Think duration, PaceStartToStart clamps the
+// sleep to 0 rather than sleeping or bursting.
+func TestSL28PaceStartToStartZeroClamp(t *testing.T) {
+	traj := &Trajectory{
+		Name:             "slow-clamp",
+		PaceStartToStart: true,
+		Steps: []Step{
+			{Name: "s1", Run: "true"},
+			{Name: "s2", Run: "true", Think: Duration(20 * time.Millisecond), Reward: true},
+		},
 	}
-	cfg := Config{
-		RunID:         "read-check",
-		Backend:       &AgentSandboxBackend{},
+	var evBuf bytes.Buffer
+	sum, err := Run(context.Background(), Config{
+		RunID:         "pace-clamp",
+		Backend:       slowRunBackend{delay: 50 * time.Millisecond},
+		Recorder:      NewRecorder(&evBuf),
 		Instances:     []Instance{{InstanceID: "a", Image: "reg/a@" + goodDigest}},
-		Trajectory:    readTraj,
+		Trajectory:    traj,
 		Mode:          ModeEval,
 		TasksPerImage: 1,
 		Width:         1,
+	})
+	if err != nil || sum.Failed != 0 {
+		t.Fatalf("Run failed: err=%v sum=%+v", err, sum)
 	}
-	if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "ReadFile") {
-		t.Fatalf("Config.validate with AgentSandboxBackend and read step = %v, want ReadFile error", err)
+	// Since prior step (50ms) > Think (20ms), waitDur clamps to 0 and llm_think_ms is not recorded.
+	if strings.Contains(evBuf.String(), "llm_think_ms") {
+		t.Fatalf("expected 0 think sleep (no llm_think_ms) when prior step > Think, got:\n%s", evBuf.String())
 	}
 }

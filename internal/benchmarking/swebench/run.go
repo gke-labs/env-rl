@@ -243,6 +243,11 @@ func (c *Config) hasReadSteps() bool {
 			return true
 		}
 	}
+	for _, t := range c.TrajectoriesByName {
+		if t.HasReadSteps() {
+			return true
+		}
+	}
 	return false
 }
 
@@ -448,7 +453,7 @@ func (c *Config) validate() error {
 	if c.Trajectory == nil {
 		c.Trajectory = c.Trajectories[0]
 	}
-	if c.hasReadSteps() && c.Backend != nil {
+	if _, isPlaceholder := c.Backend.(noBackend); c.hasReadSteps() && c.Backend != nil && !isPlaceholder {
 		if rf, ok := c.Backend.(ReadFileCapability); !ok || !rf.SupportsReadFile() {
 			return fmt.Errorf("trajectory contains read steps, but backend %T does not support ReadFile", c.Backend)
 		}

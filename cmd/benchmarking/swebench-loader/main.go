@@ -952,8 +952,12 @@ func convertTraceCmd(args []string) error {
 		fmt.Fprintf(os.Stderr, "convert-trace safe-replay stats: redirected_writes=%d removed_destructive_ops=%d kept_compound_r2e_ops=%d guarded_run_tests_ops=%d\n",
 			conv.Stats.RedirectedWrites, conv.Stats.RemovedDestructiveOps, conv.Stats.KeptCompoundR2EOps, conv.Stats.GuardedRunTestsOps)
 		if conv.Stats.KeptCompoundR2EOps > 0 {
-			fmt.Fprintf(os.Stderr, "warning: %d compound command(s) mixed /r2e_tests hide/restore with other work and were kept (not removed)\n",
-				conv.Stats.KeptCompoundR2EOps)
+			locs := make([]string, 0, len(conv.Stats.KeptCompoundOps))
+			for _, op := range conv.Stats.KeptCompoundOps {
+				locs = append(locs, fmt.Sprintf("%s:%s", op.Trajectory, op.Step))
+			}
+			fmt.Fprintf(os.Stderr, "warning: %d compound command(s) mixed /r2e_tests hide/restore with other work and were kept (not removed): %s\n",
+				conv.Stats.KeptCompoundR2EOps, strings.Join(locs, ", "))
 		}
 	}
 	return nil
@@ -984,10 +988,14 @@ func resolveTraceInputPaths(specs []string) ([]string, error) {
 				}
 				var found int
 				for _, e := range entries {
-					if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+					if !strings.HasSuffix(e.Name(), ".jsonl") {
 						continue
 					}
-					add(filepath.Join(spec, e.Name()))
+					full := filepath.Join(spec, e.Name())
+					if fi, serr := os.Stat(full); serr != nil || fi.IsDir() {
+						continue
+					}
+					add(full)
 					found++
 				}
 				if found == 0 {
@@ -1003,12 +1011,17 @@ func resolveTraceInputPaths(specs []string) ([]string, error) {
 			if gerr != nil {
 				return nil, fmt.Errorf("trace input glob %q: %w", spec, gerr)
 			}
-			if len(matches) == 0 {
-				return nil, fmt.Errorf("trace input glob %q matched no files", spec)
-			}
 			sort.Strings(matches)
+			var matchedFiles int
 			for _, m := range matches {
+				if fi, serr := os.Stat(m); serr == nil && fi.IsDir() {
+					continue
+				}
 				add(m)
+				matchedFiles++
+			}
+			if matchedFiles == 0 {
+				return nil, fmt.Errorf("trace input glob %q matched no files", spec)
 			}
 			continue
 		}
@@ -1439,6 +1452,14 @@ func runCmd(args []string) (retErr error) {
 		if t.HasReadSteps() {
 			hasRead = true
 			break
+		}
+	}
+	if !hasRead {
+		for _, t := range trajsByName {
+			if t.HasReadSteps() {
+				hasRead = true
+				break
+			}
 		}
 	}
 	if err := swebench.ValidateReadFileDriver(*backendFlag, *accessFlag, hasRead); err != nil {

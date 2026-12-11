@@ -131,9 +131,10 @@ traces:
   (remapping subsequent `read_file` calls for the same path; note that this
   moves the write onto `/tmp`'s filesystem), removes standalone destructive
   `/r2e_tests` hide/restore commands while keeping compound commands that also
-  perform other work (logging a warning), and guards `/r2e_tests` symlink
-  restoration before `run_tests.sh`. Transformation counts are printed to
-  stderr and written to `convert-stats.json` in the output directory.
+  perform other work (logging a warning naming each trajectory and step), and
+  guards `/r2e_tests` symlink restoration (`ln -sfn`) before `run_tests.sh`.
+  Transformation counts are printed to stderr and always written to
+  `convert-stats.json` in the output directory (even when all counts are zero).
 - `-pace-start-to-start`: records start-to-start intervals in `Step.Think` and
   sets `pace_start_to_start: true` on emitted trajectories.
 
