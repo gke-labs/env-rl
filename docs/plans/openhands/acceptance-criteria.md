@@ -2,11 +2,11 @@
 
 Status: describes `main` at `40d7ef88` (2026-11-12). Met: OH-1 to OH-4 and OH-6 to OH-9. Out of
 scope: OH-5 (D-5). Stretch, not started: OH-10, OH-11. Open, not run: OH-12, OH-13. Follow-up:
-OH-14. OH-22 is met by #177. The live criteria were measured from 2026-10-26 to 2026-10-27 on the
-plan's branch heads, combined before they merged (the "combined states" below); merged `main` has
-not been run live since (OH-12). [test-plan.md](./test-plan.md) says how to re-run each criterion.
-Lost-sandbox criteria (`OH-15` to `OH-21`) describe `main` at `3d004b32` (2026-12-10) and are open
-(issue #139). Their unit tests live in `integrations/openhands/tests/test_workspace.py`.
+OH-14. OH-22 to OH-26 are met by #177. The live criteria were measured from 2026-10-26 to 2026-10-27
+on the plan's branch heads, combined before they merged (the "combined states" below); merged `main`
+has not been run live since (OH-12). [test-plan.md](./test-plan.md) says how to re-run each
+criterion. Lost-sandbox criteria (`OH-15` to `OH-21`) describe `main` at `3d004b32` (2026-12-10) and
+are open (issue #139). Their unit tests live in `integrations/openhands/tests/test_workspace.py`.
 
 Conventions:
 
@@ -29,7 +29,8 @@ Conventions:
   heads with `main`, built into the images under test. They were not pushed; the pull requests they
   combine are named with each result.
 - Table columns: the top table (`OH-1` to `OH-14`) records live-cluster `Evidence`, while the
-  `Lost sandbox` table (`OH-15` to `OH-21`) lists hermetic unit `Tests`.
+  `Lost sandbox` (`OH-15` to `OH-21`) and `TLS to the port proxy` (`OH-22` to `OH-26`) tables list
+  hermetic unit `Tests`.
 
 | ID    | Criterion                                                                                                         | Status                   | Evidence                                                                                                                                                            |
 | ----- | ----------------------------------------------------------------------------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -47,10 +48,10 @@ Conventions:
 | OH-12 | Merged `main` passes the live regression on the test cluster                                                      | open, not run            | —                                                                                                                                                                   |
 | OH-13 | OH-2, OH-3, OH-4 and OH-12 pass on Substrate `274605f1`                                                           | open, not run            | —                                                                                                                                                                   |
 | OH-14 | Code in an environment cannot read the agent-server session key, also through `/proc`                             | follow-up                | #268 removed the key from commands; the `/proc` read remains                                                                                                        |
-| OH-22 | With an `https://` proxy URL, the workspace uses TLS to the port proxy with the `SUBSTRATE_ENV_TLS_*` settings    | met by #177              | `test_oh22_*` in `integrations/openhands/tests/test_tls.py` (see OH-22 below)                                                                                       |
 
 Lost-sandbox unit criteria (`OH-15` to `OH-21`) sit in the [Lost sandbox](#lost-sandbox) table
-below.
+below. TLS unit criteria (`OH-22` to `OH-26`) sit in the
+[TLS to the port proxy](#tls-to-the-port-proxy) table below.
 
 ## Notes added 2026-11-09
 
@@ -306,27 +307,17 @@ The implementing pull request adds `hypothesis` to the test extra of
 | OH-20 | Across every combination of error type, HTTP status (including empty-body HTTP 500), `X-Env-State`, content-type, control-plane state, exit code, and timeout on workspace calls, every confirmed lost-sandbox fault raises `SandboxStartError` (with `reason == "crashed"` on `CRASHED`) or `SandboxUnavailableError` with zero retries on a crashed environment, while agent-server JSON errors, waking 503 responses, failed state reads, live agent-server read timeouts (`httpx.TimeoutException`), in-guest non-zero exits, and command timeouts stay non-infrastructure outcomes.                                                                                                                                                                                                                                    | open (issue #139) | `test_oh20_prop_error_classification_invariants` (Hypothesis) in `test_workspace.py`                                                                                                                                                                                                      |
 | OH-21 | `integrations/openhands/README.md` documents `SandboxStartError` and `SandboxUnavailableError`, notes that `RemoteConversation` surfaces them as `ConversationRunError.__cause__`, and states that in-guest command failures and timeouts stay results.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | open (issue #139) | docs: `integrations/openhands/README.md`                                                                                                                                                                                                                                                  |
 
-## OH-22: TLS to the port proxy
+## TLS to the port proxy
 
-- Plan: caller-auth PR I1 ([authentication.md](../caller-auth/authentication.md), "Pull requests"
-  item 4), before the manifest default turns TLS on (`CA-22`). It uses
-  `ate_env_rl.tls_context_from_env` (`CA-42`).
-- Pass rule: with `https://` in `proxy_url` (or `api_url`), the health wait, `alive` and the SDK's
-  REST client use contexts of `tls_context_from_env`: `SUBSTRATE_ENV_TLS_CA_FILE` replaces the
-  system roots, `SUBSTRATE_ENV_TLS_SERVER_NAME` is the name the certificate must hold, and
-  `SUBSTRATE_ENV_TLS_CLIENT_CERT` is presented. A TLS handshake that a retry cannot fix stops the
-  health wait at once with `ConnectionError`, and the workspace deletes the environment it created.
-  One of the variables with a plaintext proxy URL, a TLS file that does not load, or a client
-  certificate with `api_token` raises `ValueError` before the create. Without `https://` and the
-  variables, nothing changes.
-- Not covered: the SDK opens the event WebSocket with `websockets.connect(ws_url)` and no TLS
-  argument (openhands-sdk 1.55.0), thus with Python's default context (system roots or
-  `SSL_CERT_FILE`, the URL's host).
-- Tests, against the fake ate-env-api and port proxy serving TLS with a test CA's certificate for
-  `ate-env-api.ate-env.svc` at `https://127.0.0.1:<port>`: `test_oh22_https_port_proxy`,
-  `test_oh22_certificate_that_does_not_verify_stops_the_wait`,
-  `test_oh22_tls_variable_with_a_plaintext_proxy_url`,
-  `test_oh22_https_to_a_plaintext_proxy_stops_the_wait`,
-  `test_oh22_bad_tls_file_fails_before_the_create`, `test_oh22_client_certificate`,
-  `test_oh22_conversation_websocket_uses_the_default_context`,
-  `test_oh22_plaintext_stays_plaintext`, `test_oh22_rest_client_matches_the_sdk_client`.
+Plan: caller-auth PR I1 ([authentication.md](../caller-auth/authentication.md), "Pull requests" item
+4), before the manifest default turns TLS on (`CA-22`). It uses `ate_env_rl.tls_context_from_env`
+(`CA-42`). Tests run against the fake ate-env-api and port proxy serving TLS with a test CA's
+certificate for `ate-env-api.ate-env.svc` at `https://127.0.0.1:<port>`.
+
+| ID    | Criterion                                                                                                                                                                                                                                                                                                                                                            | Status      | Tests                                                                                                                                                                                                                                   |
+| ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| OH-22 | With `https://` in `proxy_url` (or `api_url`), the health wait, `alive` and the SDK's REST client use a fresh `tls_context_from_env` context per httpx client (`SUBSTRATE_ENV_TLS_CA_FILE`, `SUBSTRATE_ENV_TLS_SERVER_NAME`, `SUBSTRATE_ENV_TLS_CLIENT_CERT`); without `https://` and the variables, plaintext behavior is unchanged.                                | met by #177 | `test_oh22_https_port_proxy`, `test_oh22_client_certificate`, `test_oh22_plaintext_stays_plaintext`, `test_oh22_rest_client_matches_the_sdk_client` in `test_tls.py`                                                                    |
+| OH-23 | With `https://` and without `SUBSTRATE_ENV_TLS_*`, the health wait, `alive` and the SDK's REST client verify against Python's default system roots instead of `certifi`.                                                                                                                                                                                             | met by #177 | `test_oh23_https_without_vars_uses_system_roots` in `test_tls.py`                                                                                                                                                                       |
+| OH-24 | A TLS handshake that a retry cannot fix (unverified server certificate, `https://` to a plaintext listener, or a refused or expired client certificate alert) stops the health wait at once with `ConnectionError`, and the workspace deletes the environment it created.                                                                                            | met by #177 | `test_oh24_certificate_that_does_not_verify_stops_the_wait`, `test_oh24_https_to_a_plaintext_proxy_stops_the_wait`, `test_oh24_expired_client_certificate_stops_the_wait` in `test_tls.py`                                              |
+| OH-25 | A `SUBSTRATE_ENV_TLS_*` variable with a plaintext proxy URL, a TLS file that does not load (at construction or on `alive`), or `SUBSTRATE_ENV_TLS_CLIENT_CERT` together with `api_token` raises `ValueError`; checks at construction run before creating an environment.                                                                                             | met by #177 | `test_oh25_tls_variable_with_a_plaintext_proxy_url`, `test_oh25_bad_tls_file_fails_before_the_create`, `test_oh25_client_certificate_with_api_token_fails_before_create`, `test_oh25_alive_raises_on_missing_tls_file` in `test_tls.py` |
+| OH-26 | Known limit: the SDK's event WebSocket uses `websockets.connect(ws_url)` with Python's default TLS context (`SSL_CERT_FILE` / `NIX_SSL_CERT_FILE`, checks the URL's host, sends no client certificate), and `integrations/openhands/README.md` documents the TLS variables, system-roots default, certificate rotation, `port_url()` TLS setup, and WebSocket limit. | met by #177 | `test_oh26_conversation_websocket_uses_the_default_context` in `test_tls.py`; docs: `integrations/openhands/README.md`                                                                                                                  |

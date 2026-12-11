@@ -214,7 +214,11 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   `https://` in `proxy_url` means TLS for the port proxy. Both read `SUBSTRATE_ENV_TLS_CA_FILE`,
   `SUBSTRATE_ENV_TLS_SERVER_NAME` and `SUBSTRATE_ENV_TLS_CLIENT_CERT`, as `ate_env_rl.Client` does,
   thus the two endpoints share one CA and one name. The health wait, `alive` and the SDK's REST
-  client use them. The SDK's event WebSocket does not (see [Limits](#limits)), so for a
+  client use them. Without the variables, an `https://` proxy URL verifies against Python's default
+  system roots instead of `httpx`'s `certifi` bundle, matching gRPC and the event WebSocket. Each new
+  client (`alive`, each health-wait poll, and the REST client after `reset_client()` or
+  `model_copy()`) reads the TLS files again. An open REST client keeps the certificates it opened
+  with until `reset_client()`. The SDK's event WebSocket does not (see [Limits](#limits)), so for a
   `RemoteConversation` reach ate-env-api under a name its certificate holds. Over a port-forward to
   a podcert deployment, write the servicedns trust bundle to `ca.pem` as in the
   [top-level README](../../README.md), then:
@@ -222,7 +226,7 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   ```bash
   echo "127.0.0.1 ate-env-api.ate-env.svc" | sudo tee -a /etc/hosts
   kubectl port-forward -n ate-env svc/ate-env-api 7777:7777 &
-  export SUBSTRATE_ENV_TLS_CA_FILE=ca.pem
+  export SUBSTRATE_ENV_TLS_CA_FILE=$PWD/ca.pem
   # For the event WebSocket: the system roots plus the cluster CA.
   cat /etc/ssl/certs/ca-certificates.crt ca.pem > roots-and-cluster.pem
   export SSL_CERT_FILE=$PWD/roots-and-cluster.pem
@@ -230,7 +234,8 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
 
   ```python
   AteEnvWorkspace(template="oh-agent-server", image=TASK_IMAGE,
-                  api_url="https://ate-env-api.ate-env.svc:7777", api_key=SESSION_KEY)
+                  api_url="https://ate-env-api.ate-env.svc:7777",
+                  api_token=API_TOKEN, api_key=SESSION_KEY)
   ```
 
   `SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc` with `https://127.0.0.1:7777` also works
@@ -240,7 +245,8 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   (ate-env-api refuses a request with both). A TLS handshake that a retry cannot fix stops the
   health wait at once with `ConnectionError`.
 - `port_url(port)` is the proxy URL of another port in the same environment. A request to it from
-  outside the SDK adds `proxy_headers()` (empty without `api_token`).
+  outside the SDK adds `proxy_headers()` (empty without `api_token`), and over `https://` passes
+  `ate_env_rl.tls_context_from_env(ws.port_url(port))` as its TLS context.
 - `get_secrets()` returns `LookupSecret` references that the agent-server answers itself: each names
   `http://127.0.0.1:<server_port>/api/settings/secrets/<name>` and carries the session key only.
   Thus a lookup never goes through the port proxy, and `api_token` never enters the sandbox. The

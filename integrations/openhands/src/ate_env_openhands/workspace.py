@@ -237,13 +237,14 @@ def _strip_userinfo_from_request(request: httpx.Request) -> None:
 
 
 # TLS failures that waiting cannot change: https:// to a plaintext listener,
-# and a server that refuses the client certificate or its absence.
+# and a server that refuses the client certificate (missing, untrusted, or expired).
 _FINAL_TLS_REASONS = frozenset({
     "WRONG_VERSION_NUMBER",
     "TLSV13_ALERT_CERTIFICATE_REQUIRED",
     "TLSV1_ALERT_UNKNOWN_CA",
     "SSLV3_ALERT_BAD_CERTIFICATE",
     "SSLV3_ALERT_CERTIFICATE_UNKNOWN",
+    "SSLV3_ALERT_CERTIFICATE_EXPIRED",
 })
 
 
@@ -545,7 +546,11 @@ class AteEnvWorkspace(RemoteWorkspace):
 
     @property
     def alive(self) -> bool:
-        """Whether the agent-server answers /health, through the authenticated proxy."""
+        """Whether the agent-server answers /health, through the authenticated proxy.
+
+        Raises ``ValueError`` when a ``SUBSTRATE_ENV_TLS_*`` file fails to load
+        or one of those variables is set with a plaintext proxy URL.
+        """
         try:
             resp = httpx.get(f"{self._rest_host}/health", headers=dict(self._headers),
                              timeout=5.0, verify=self._verify())
@@ -704,7 +709,6 @@ class AteEnvWorkspace(RemoteWorkspace):
         deadline = time.monotonic() + timeout
         url = f"{self._rest_host}/health"
         headers = dict(self._headers)
-        verify = self._verify()  # one context for this thread's requests
         last = "no attempt"
         next_state_check = 0.0
         while True:
@@ -718,7 +722,7 @@ class AteEnvWorkspace(RemoteWorkspace):
             # client timeout would only cut that hold short.
             budget = max(remaining, 1.0)
             try:
-                resp = httpx.get(url, headers=headers, verify=verify,
+                resp = httpx.get(url, headers=headers, verify=self._verify(),
                                  timeout=httpx.Timeout(budget, connect=min(10.0, budget)))
             except httpx.HTTPError as exc:
                 last = f"{type(exc).__name__}: {exc}"
