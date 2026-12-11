@@ -119,6 +119,12 @@ func parseAuthzPolicy(data []byte) (*authzPolicy, error) {
 	return p, nil
 }
 
+// ValidateAuthzPolicy checks that data is a valid -authz-policy-file (CA-7).
+func ValidateAuthzPolicy(data []byte) error {
+	_, err := parseAuthzPolicy(data)
+	return err
+}
+
 // checkSingleYAMLDoc reports an error when data holds more than one YAML
 // document, because sigs.k8s.io/yaml reads only the first.
 func checkSingleYAMLDoc(data []byte) error {

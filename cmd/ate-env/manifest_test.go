@@ -2533,6 +2533,36 @@ func TestMH1ManifestAPISecurityContext(t *testing.T) {
 			checkRestrictedSecurityContext(t, manifestDeployment(t, extra...).Spec.Template.Spec)
 		})
 	}
+	t.Run("--api-authz-policy-file", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "policy.yaml")
+		if err := os.WriteFile(p, []byte("bindings:\n  - members: [token:static]\n    atespaces: [ate-env]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checkRestrictedSecurityContext(t, manifestDeployment(t, "--api-authz-policy-file="+p).Spec.Template.Spec)
+	})
+}
+
+// checkAPIMountsReadOnly checks the volume and mount invariants of MH-2 on pod.
+func checkAPIMountsReadOnly(t *testing.T, pod corev1.PodSpec) {
+	t.Helper()
+	if pod.HostNetwork || pod.HostPID || pod.HostIPC {
+		t.Errorf("pod hostNetwork %v hostPID %v hostIPC %v, want none", pod.HostNetwork, pod.HostPID, pod.HostIPC)
+	}
+	for _, v := range pod.Volumes {
+		if v.Projected == nil && v.Secret == nil && v.ConfigMap == nil {
+			t.Errorf("volume %s = %+v, want projected, Secret or ConfigMap", v.Name, v.VolumeSource)
+		}
+	}
+	for _, c := range pod.Containers {
+		if sc := c.SecurityContext; sc != nil && sc.Privileged != nil && *sc.Privileged {
+			t.Errorf("container %s is privileged", c.Name)
+		}
+		for _, m := range c.VolumeMounts {
+			if !m.ReadOnly {
+				t.Errorf("container %s mounts %s at %s writable", c.Name, m.Name, m.MountPath)
+			}
+		}
+	}
 }
 
 // TestMH2ManifestAPIMountsReadOnly: MH-2, in each case of MH-1 the ate-env-api
@@ -2541,27 +2571,16 @@ func TestMH1ManifestAPISecurityContext(t *testing.T) {
 func TestMH2ManifestAPIMountsReadOnly(t *testing.T) {
 	for name, extra := range mh1Cases {
 		t.Run(name, func(t *testing.T) {
-			pod := manifestDeployment(t, extra...).Spec.Template.Spec
-			if pod.HostNetwork || pod.HostPID || pod.HostIPC {
-				t.Errorf("pod hostNetwork %v hostPID %v hostIPC %v, want none", pod.HostNetwork, pod.HostPID, pod.HostIPC)
-			}
-			for _, v := range pod.Volumes {
-				if v.Projected == nil && v.Secret == nil && v.ConfigMap == nil {
-					t.Errorf("volume %s = %+v, want projected, Secret or ConfigMap", v.Name, v.VolumeSource)
-				}
-			}
-			for _, c := range pod.Containers {
-				if sc := c.SecurityContext; sc != nil && sc.Privileged != nil && *sc.Privileged {
-					t.Errorf("container %s is privileged", c.Name)
-				}
-				for _, m := range c.VolumeMounts {
-					if !m.ReadOnly {
-						t.Errorf("container %s mounts %s at %s writable", c.Name, m.Name, m.MountPath)
-					}
-				}
-			}
+			checkAPIMountsReadOnly(t, manifestDeployment(t, extra...).Spec.Template.Spec)
 		})
 	}
+	t.Run("--api-authz-policy-file", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "policy.yaml")
+		if err := os.WriteFile(p, []byte("bindings:\n  - members: [token:static]\n    atespaces: [ate-env]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		checkAPIMountsReadOnly(t, manifestDeployment(t, "--api-authz-policy-file="+p).Spec.Template.Spec)
+	})
 }
 
 // manifestNetworkPolicy runs "ate-env manifest --network-policy" with extra

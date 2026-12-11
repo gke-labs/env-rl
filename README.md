@@ -939,6 +939,89 @@ Limits:
 A deployment made without `ate-env manifest` mounts the file itself and sets
 `ate-env-api --default-egress-policy-file`.
 
+### 9. Optional: a per-caller authorization policy
+
+Without an authorization policy, every caller may act in every atespace (within
+`--list-environments-atespaces` and `--port-proxy-atespaces`). With
+`ate-env manifest --api-authz-policy-file`, `ate-env-api` denies by default and checks each caller's
+principal against a YAML or JSON policy file (see the `--authz-policy-file` flag row below for the
+routes enforced by this build).
+
+1. Write the policy file. Each binding lists `members` and `atespaces`. A member is `token:static`,
+   `anonymous`, `mtls:<SPIFFE ID>`, or `oidc:<provider>:<sub>`. An `mtls:` or `oidc:` member may end
+   in `*` after a `:` or `/` to match a prefix. An atespace is a DNS label, or `*` for every
+   atespace. Field names are case-sensitive, and the file holds one YAML document:
+
+   ```yaml
+   bindings:
+     - members:
+         - oidc:cluster:system:serviceaccount:team-a:*
+         - mtls:spiffe://cluster.local/ns/team-a/sa/trainer
+       atespaces: [team-a]
+     - members: [token:static]
+       atespaces: [ate-env, team-a]
+   ```
+
+2. Deploy `ate-env-api` with the file. Pass the flag next to the other flags of your deployment:
+
+   ```bash
+   ate-env manifest --api-authz-policy-file policy.yaml \
+     --list-environments-atespaces ate-env,team-a \
+     --port-proxy-atespaces ate-env,team-a ... | kubectl apply -f -
+   ```
+
+   `ate-env manifest` validates the file with the same rules `ate-env-api` runs at start, and fails
+   with no output for an invalid file, a non-UTF-8 file, or one larger than a ConfigMap holds
+   (1 MiB). A file larger than about 256 KiB needs `kubectl apply --server-side`, because
+   client-side apply copies the ConfigMap into an annotation limited to 256 KiB.
+
+   The manifest carries the file under key `policy.yaml` in the ConfigMap
+   `ate-env-api-authz-policy`, mounts it read-only as a directory at `/etc/ate-env/authz-policy`
+   without `subPath`, and passes `-authz-policy-file=/etc/ate-env/authz-policy/policy.yaml`. It adds
+   no pod annotation. Each later run of `ate-env manifest` must include the flag; without it, the
+   Deployment drops `-authz-policy-file` and serves without a policy.
+
+To change the policy, edit the file and apply the manifest again, or update key `policy.yaml` of the
+ConfigMap `ate-env-api-authz-policy`. The kubelet updates the mounted directory within its sync
+period, and `ate-env-api` reloads the file on the next request with no pod restart. A file that
+fails to read or validate keeps the last valid policy and logs the error once. Streams that are
+already open when a binding is removed stay open until they end; run
+`kubectl -n ate-env rollout restart deploy/ate-env-api` to end them at once.
+
+Upgrading an existing deployment to a policy:
+
+1. Start with a binding that lists `token:static` for the atespaces current callers use (for example
+   `ate-env`), so existing token holders keep working once default-deny turns on.
+2. For each additional atespace you bind, create it and grant `ate-env-api` the Substrate `editor`
+   role on it (`kubectl ate create atespace <name>` and
+   `ate-env manifest access-policy | kubectl ate create access-policy -a <name> -f -`).
+3. Widen `--list-environments-atespaces` and `--port-proxy-atespaces` to include those atespaces.
+   Both flags default to `ate-env` and remain server-wide ceilings that intersect with the policy;
+   without widening them, `ListEnvironments` and the port proxy refuse other atespaces. On a build
+   where the port proxy does not check the policy yet, widening `--port-proxy-atespaces` opens those
+   atespaces on the port proxy to `token:static` too.
+4. Move callers to mTLS or OIDC principals (with `-tls-client-ca-file` or `-oidc-config-file` on
+   `ate-env-api`), then narrow or remove the `token:static` binding.
+
+Limits:
+
+- Inside an allowed atespace, a bound principal reaches every environment, including environments of
+  other principals bound to that atespace and actors `ate-env` did not create. The atespace is the
+  unit of isolation.
+- `GetServerInfo`, and `ListPlacementDomains` without a template or atespace, require a principal
+  that at least one binding names (in any atespace). `GET /healthz` needs no credential and no
+  policy check.
+- Until MCP and the port proxy check the policy, those routes answer 403 to `mtls:` and `oidc:`
+  principals under the file, while `token:static` and `anonymous` pass there as without the file.
+- A binding with `*` grants every atespace to its members.
+- Whoever can edit ConfigMaps in `ate-env-api`'s namespace can change `ate-env-api-authz-policy`,
+  and the change takes effect on reload with no rollout. With `--environment-metadata`, the Role of
+  the environment store (`ate-env-api-environment-store`) covers all ConfigMaps in that namespace.
+  See [docs/security/threat-model.md](docs/security/threat-model.md).
+
+A deployment made without `ate-env manifest` mounts the file itself (as a directory without
+`subPath` for live reload) and sets `ate-env-api -authz-policy-file`.
+
 ### Upgrading a live deployment
 
 `ate-env manifest` sets this `securityContext` on the `ate-env-api` pod, and
@@ -1119,6 +1202,7 @@ Available Commands:
 
 Flags:
       --api-allowed-hosts strings                   extra host names that HTTP clients may use to reach ate-env-api, e.g. an internal load balancer name (a leading *. allows the names below it); the Service's in-cluster names, in the cluster's own DNS domain, IP addresses and localhost are always allowed
+      --api-authz-policy-file string                local YAML or JSON file with the per-caller authorization policy of ate-env-api (bindings of members to atespaces). The manifest checks it as ate-env-api does at start, carries it in the ConfigMap ate-env-api-authz-policy, mounts it read-only as a directory without subPath, and passes -authz-policy-file. It adds no pod annotation: ate-env-api reloads the file when the kubelet updates the ConfigMap. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. When binding other atespaces, also widen --list-environments-atespaces and --port-proxy-atespaces. Limits: docs/security/threat-model.md
       --api-image string                            digest-pinned ate-env-api image for the API service; it must run as a numeric non-root uid, or the pod fails at container create (runAsNonRoot) (required: this ate-env was built from source; release binaries default to the image published with the release, see docs/release.md)
       --api-port int32                              port the ate-env-api service listens on (default 7777)
       --api-replicas int32                          number of API service replicas (default 1)

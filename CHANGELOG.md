@@ -7,6 +7,18 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env manifest --api-authz-policy-file` deploys `ate-env-api` with a
+  per-caller authorization policy. It reads a local YAML or JSON file,
+  validates it as `ate-env-api` does at start (`CA-7`), fails with no output
+  when invalid or larger than a ConfigMap holds (1 MiB), renders it into
+  ConfigMap `ate-env-api-authz-policy`, mounts it read-only as a directory
+  without `subPath`, and passes `-authz-policy-file`. It adds no pod
+  annotation, so `ate-env-api` reloads kubelet updates to the ConfigMap without
+  a pod restart. A file larger than about 256 KiB needs
+  `kubectl apply --server-side`. When binding atespaces other than `ate-env`,
+  widen `--list-environments-atespaces` and `--port-proxy-atespaces` too.
+  Without the flag the manifest is unchanged
+  (docs/plans/caller-auth/authorization.md, CA-18).
 - `ate-env manifest` takes `--router-pool-size` and `--reactive-wake` and
   renders `ate-env-api`'s `-router-pool-size` and `-reactive-wake` from them.
   A deployment from the manifest can now pool its router connections and
