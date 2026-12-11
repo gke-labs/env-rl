@@ -135,9 +135,28 @@ finally:
     await client.close()
 ```
 
-`Client(...)` accepts `host:port`, an `http://` URL or an `https://` URL. To manage the
-channel yourself (e.g. custom gRPC options), pass
-`Client(channel=your_grpc_aio_channel)` — the client then never closes it.
+`Client(...)` accepts `host:port`, an `http://` URL, an `https://` URL, or a
+gRPC target scheme such as `dns:///`. To manage the channel yourself (e.g.
+custom gRPC options), pass `Client(channel=your_grpc_aio_channel)` — the client
+then never closes it.
+
+When the normalized target starts with the exact lowercase prefix `dns:///`
+(including `http://dns:///...` and `https://dns:///...`), `Client`
+automatically appends `("grpc.lb_policy_name", "round_robin")` so RPCs spread
+across all pods behind a Kubernetes headless Service instead of pinning to a
+single pod. `host:port`, `http://host:port`, `dns:host:port`, and uppercase
+`DNS:///` keep gRPC's default `pick_first`. To opt out, pass
+`channel_options=[("grpc.lb_policy_name", "pick_first")]` or pass a
+`grpc.service_config` (which suppresses the automatic `grpc.lb_policy_name` and
+whose `loadBalancingConfig` governs the policy). `ate-env manifest` renders a
+ClusterIP Service and no headless Service, so operators must create a headless
+`Service` (`clusterIP: None`) targeting `ate-env-api` to use `dns:///`. Each
+channel opens one connection per resolved pod (`O(clients × pods)` across
+client processes). When `ate-env-api` runs with `-reactive-wake`, each replica
+keeps its own `boundedAwakeCache`, so after a suspend a `round_robin` call can
+hit a different replica with a stale entry and return `Unavailable` on the
+first `SignalProcess` or on a `StartProcess` to an older guest (see the root
+`README.md`).
 
 `Client(..., auth_token=...)` sends a static bearer token on every call.
 `Client(..., auth_token_file=...)` reads the trimmed bearer token from a file at

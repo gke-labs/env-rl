@@ -474,6 +474,14 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- Python client (`ate_env_rl.Client`): targets whose normalized form starts
+  with the exact lowercase prefix `dns:///` (including `http://dns:///...` and
+  `https://dns:///...`) now automatically set
+  `("grpc.lb_policy_name", "round_robin")` unless `channel_options` already
+  specifies `grpc.lb_policy_name` or `grpc.service_config`. Bare `host:port`,
+  `http://host:port`, `dns:host:port`, and `DNS:///` keep `pick_first`. Each
+  `round_robin` channel opens one connection per resolved pod
+  (`O(clients * pods)` across processes) (#164).
 - Python fleet `release` error isolation and `Observer.task_done` keywords: in
   `SandboxFleet.run` and `AsyncSandboxFleet.run`, `release(handle)` now runs
   outside the task-status error handler so a task whose `process_fn` succeeds

@@ -38,7 +38,11 @@ from ate_env_rl import (
     SuspendMode,
 )
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2, env_pb2_grpc, guest_pb2_grpc
-from ate_env_rl.client import _auth_interceptors, _normalize_target
+from ate_env_rl.client import (
+    _MAX_GRPC_RECV_BYTES,
+    _auth_interceptors,
+    _normalize_target,
+)
 
 from .fakes import (
     FakeEnvironmentService,
@@ -725,8 +729,8 @@ async def test_eg16_empty_egress_policy_is_sent(fake_stack):
 
 
 async def test_dns_target_enables_round_robin_by_default(monkeypatch):
-    """A dns:/// target (e.g. Kubernetes headless Service) automatically adds
-    grpc.lb_policy_name=round_robin unless the caller specifies one explicitly."""
+    """Exact lowercase dns:/// targets automatically add grpc.lb_policy_name=round_robin
+    unless the caller sets grpc.lb_policy_name or grpc.service_config."""
     calls: list[tuple[str, str, object]] = []
     orig_insecure = grpc.aio.insecure_channel
 
@@ -741,12 +745,14 @@ async def test_dns_target_enables_round_robin_by_default(monkeypatch):
     monkeypatch.setattr(grpc.aio, "insecure_channel", fake_insecure)
     monkeypatch.setattr(grpc.aio, "secure_channel", fake_secure)
 
+    recv_default = ("grpc.max_receive_message_length", _MAX_GRPC_RECV_BYTES)
+
     c1 = Client("dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777")
     await c1.close()
     assert calls[-1] == (
         "insecure",
         "dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777",
-        [("grpc.lb_policy_name", "round_robin")],
+        [recv_default, ("grpc.lb_policy_name", "round_robin")],
     )
 
     c2 = Client(
@@ -764,6 +770,15 @@ async def test_dns_target_enables_round_robin_by_default(monkeypatch):
         ],
     )
 
+    # https://dns:/// strips https:// before the prefix check and gets TLS + round_robin.
+    c_https = Client("https://dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777")
+    await c_https.close()
+    assert calls[-1] == (
+        "secure",
+        "dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777",
+        [recv_default, ("grpc.lb_policy_name", "round_robin")],
+    )
+
     # Explicit caller lb_policy_name is respected and not overridden.
     c3 = Client(
         "dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777",
@@ -773,14 +788,76 @@ async def test_dns_target_enables_round_robin_by_default(monkeypatch):
     assert calls[-1] == (
         "insecure",
         "dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777",
-        [("grpc.lb_policy_name", "pick_first")],
+        [recv_default, ("grpc.lb_policy_name", "pick_first")],
     )
 
-    # Non-dns:/// targets keep options=None when no channel_options are passed.
-    c4 = Client("ate-env-api.ate-env.svc.cluster.local:7777")
-    await c4.close()
+    # Explicit caller grpc.service_config suppresses automatic grpc.lb_policy_name.
+    svc_cfg = '{"loadBalancingConfig":[{"pick_first":{}}]}'
+    c_sc = Client(
+        "dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777",
+        channel_options=[("grpc.service_config", svc_cfg)],
+    )
+    await c_sc.close()
     assert calls[-1] == (
         "insecure",
-        "ate-env-api.ate-env.svc.cluster.local:7777",
-        None,
+        "dns:///ate-env-api-headless.ate-env.svc.cluster.local:7777",
+        [recv_default, ("grpc.service_config", svc_cfg)],
     )
+
+    # Non-dns:/// targets, dns: without slashes, and uppercase DNS:/// keep pick_first.
+    for endpoint, expected_target in [
+        ("ate-env-api.ate-env.svc.cluster.local:7777", "ate-env-api.ate-env.svc.cluster.local:7777"),
+        ("dns:ate-env-api.ate-env.svc.cluster.local:7777", "dns:ate-env-api.ate-env.svc.cluster.local:7777"),
+        ("DNS:///ate-env-api-headless.ate-env.svc.cluster.local:7777", "DNS:///ate-env-api-headless.ate-env.svc.cluster.local:7777"),
+    ]:
+        c = Client(endpoint)
+        await c.close()
+        assert calls[-1] == ("insecure", expected_target, [recv_default])
+
+
+async def test_round_robin_spreads_calls_across_servers():
+    """Verify real gRPC round_robin spreads RPCs across endpoints while pick_first pins to one."""
+    servers = []
+    counts = [0, 0]
+
+    class _CountingEnvService(FakeEnvironmentService):
+        def __init__(self, idx: int):
+            super().__init__()
+            self._idx = idx
+
+        async def GetServerInfo(self, request, context):
+            counts[self._idx] += 1
+            return await super().GetServerInfo(request, context)
+
+    ports = []
+    for idx in range(2):
+        srv = grpc.aio.server()
+        env_pb2_grpc.add_EnvironmentServiceServicer_to_server(_CountingEnvService(idx), srv)
+        ports.append(srv.add_insecure_port("127.0.0.1:0"))
+        await srv.start()
+        servers.append(srv)
+
+    target = f"ipv4:127.0.0.1:{ports[0]},127.0.0.1:{ports[1]}"
+    try:
+        # Default pick_first pins all calls to a single backend.
+        c_pf = Client(target)
+        try:
+            for _ in range(10):
+                await c_pf.server_info()
+        finally:
+            await c_pf.close()
+        assert sorted(counts) == [0, 10]
+
+        # round_robin spreads calls across both backends.
+        counts[0] = counts[1] = 0
+        c_rr = Client(target, channel_options=[("grpc.lb_policy_name", "round_robin")])
+        try:
+            for _ in range(20):
+                await c_rr.server_info()
+        finally:
+            await c_rr.close()
+        assert counts[0] > 0 and counts[1] > 0
+        assert sum(counts) == 20
+    finally:
+        for srv in servers:
+            await srv.stop(None)

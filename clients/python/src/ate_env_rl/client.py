@@ -590,8 +590,19 @@ class Client:
         creates (for example ``("grpc.use_local_subchannel_pool", 1)`` to
         give the channel its own TCP connection). By default the client sets
         ``grpc.max_receive_message_length`` to 32 MiB unless overridden here.
-        They are ignored when channel is given. Explicit ``channel_options``
-        entries come before options from ``SUBSTRATE_ENV_TLS_*``, so an explicit
+        For targets whose normalized form starts with the exact lowercase
+        prefix ``dns:///`` (including ``http://dns:///...`` and
+        ``https://dns:///...``), the client also appends
+        ``("grpc.lb_policy_name", "round_robin")`` unless ``channel_options``
+        already sets ``grpc.lb_policy_name`` or ``grpc.service_config``.
+        Bare ``host:port``, ``http://host:port``, ``dns:host:port``, and
+        uppercase ``DNS:///`` keep gRPC's default ``pick_first``. Pass
+        ``("grpc.lb_policy_name", "pick_first")`` or a ``grpc.service_config``
+        with ``loadBalancingConfig`` to opt out. With ``round_robin``, each
+        channel opens one connection per resolved pod (``O(clients * pods)``
+        across processes). Options are ignored when channel is given. Explicit
+        ``channel_options`` entries come before options from
+        ``SUBSTRATE_ENV_TLS_*``, so an explicit
         ``grpc.ssl_target_name_override`` wins over
         ``SUBSTRATE_ENV_TLS_SERVER_NAME``.
 
@@ -674,8 +685,14 @@ class Client:
             options = list(channel_options or []) + tls_options
             if not any(k == "grpc.max_receive_message_length" for k, _ in options):
                 options.insert(0, ("grpc.max_receive_message_length", _MAX_GRPC_RECV_BYTES))
+            # A Kubernetes headless Service (dns:///) resolves to one address
+            # per pod; gRPC's default pick_first pins a long-lived channel to
+            # one pod. Use grpc.lb_policy_name (deprecated in favor of
+            # grpc.service_config, still supported in gRPC 1.86) rather than
+            # injecting a service_config JSON so it does not collide with
+            # caller configs; skip if the caller passed either option.
             if target.startswith("dns:///") and not any(
-                k == "grpc.lb_policy_name" for k, _ in options
+                k in ("grpc.lb_policy_name", "grpc.service_config") for k, _ in options
             ):
                 options.append(("grpc.lb_policy_name", "round_robin"))
             if credentials is not None:

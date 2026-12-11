@@ -427,8 +427,11 @@ class SubstrateBackendDriver(BackendDriver):
     def _client_for(self, actor_id: str) -> Client:
         """The client that carries every call for actor_id.
 
-        Actors are spread over the pool by a stable hash, so all calls for
-        one actor share a connection (and so one ate-env-api pod).
+        Actors are spread over the pool by a stable hash. With a ClusterIP
+        (pick_first) endpoint, all calls for one actor share one connection
+        (and so one ate-env-api pod). With a dns:/// endpoint, each Client
+        enables round_robin across all resolved pods, so calls spread across
+        pods and connections=K opens K * pods connections.
         """
         if self.connections == 1:
             return self.client
