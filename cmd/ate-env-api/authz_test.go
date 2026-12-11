@@ -374,27 +374,34 @@ func TestCA9MCPDenied(t *testing.T) {
 
 	for _, tc := range []struct {
 		name      string
+		method    string
 		tlsCfg    *tls.Config
 		auth      string
 		path      string
 		principal string
 		atespace  string
 	}{
-		{"mTLS default atespace", boundCertTLS, "", "/v1alpha/envs/env1/mcp", "mtls:" + trainerID, "ate-env"},
-		{"mTLS empty atespace", boundCertTLS, "", "/v1alpha/envs/env1/mcp?atespace=", "mtls:" + trainerID, "ate-env"},
-		{"mTLS other atespace", boundCertTLS, "", "/v1alpha/envs/env1/mcp?atespace=team-b", "mtls:" + trainerID, "team-b"},
-		{"mTLS unbound cert", unboundCertTLS, "", "/v1alpha/envs/env1/mcp?atespace=team-a", "mtls:" + unboundCertID, "team-a"},
-		{"OIDC default atespace", m.tlsWith(t), "Bearer " + boundOIDC, "/v1alpha/envs/env1/mcp", "oidc:cluster:" + oidcSubject, "ate-env"},
-		{"OIDC other atespace", m.tlsWith(t), "Bearer " + boundOIDC, "/v1alpha/envs/env1/mcp?atespace=team-b", "oidc:cluster:" + oidcSubject, "team-b"},
-		{"OIDC unbound sub", m.tlsWith(t), "Bearer " + unboundOIDC, "/v1alpha/envs/env1/mcp?atespace=team-a", "oidc:cluster:other", "team-a"},
-		{"static token default atespace", m.tlsWith(t), "Bearer " + staticToken, "/v1alpha/envs/env1/mcp", apiservice.PrincipalStaticToken, "ate-env"},
-		{"static token other atespace", m.tlsWith(t), "Bearer " + staticToken, "/v1alpha/envs/env1/mcp?atespace=team-a", apiservice.PrincipalStaticToken, "team-a"},
+		{"mTLS default atespace", http.MethodPost, boundCertTLS, "", "/v1alpha/envs/env1/mcp", "mtls:" + trainerID, "ate-env"},
+		{"mTLS empty atespace", http.MethodPost, boundCertTLS, "", "/v1alpha/envs/env1/mcp?atespace=", "mtls:" + trainerID, "ate-env"},
+		{"mTLS other atespace", http.MethodPost, boundCertTLS, "", "/v1alpha/envs/env1/mcp?atespace=team-b", "mtls:" + trainerID, "team-b"},
+		{"mTLS GET other atespace", http.MethodGet, boundCertTLS, "", "/v1alpha/envs/env1/mcp?atespace=team-b", "mtls:" + trainerID, "team-b"},
+		{"mTLS DELETE other atespace", http.MethodDelete, boundCertTLS, "", "/v1alpha/envs/env1/mcp?atespace=team-b", "mtls:" + trainerID, "team-b"},
+		{"mTLS unbound cert", http.MethodPost, unboundCertTLS, "", "/v1alpha/envs/env1/mcp?atespace=team-a", "mtls:" + unboundCertID, "team-a"},
+		{"OIDC default atespace", http.MethodPost, m.tlsWith(t), "Bearer " + boundOIDC, "/v1alpha/envs/env1/mcp", "oidc:cluster:" + oidcSubject, "ate-env"},
+		{"OIDC other atespace", http.MethodPost, m.tlsWith(t), "Bearer " + boundOIDC, "/v1alpha/envs/env1/mcp?atespace=team-b", "oidc:cluster:" + oidcSubject, "team-b"},
+		{"OIDC unbound sub", http.MethodPost, m.tlsWith(t), "Bearer " + unboundOIDC, "/v1alpha/envs/env1/mcp?atespace=team-a", "oidc:cluster:other", "team-a"},
+		{"static token default atespace", http.MethodPost, m.tlsWith(t), "Bearer " + staticToken, "/v1alpha/envs/env1/mcp", apiservice.PrincipalStaticToken, "ate-env"},
+		{"static token other atespace", http.MethodPost, m.tlsWith(t), "Bearer " + staticToken, "/v1alpha/envs/env1/mcp?atespace=team-a", apiservice.PrincipalStaticToken, "team-a"},
 	} {
 		extra := map[string]string{}
 		if tc.auth != "" {
 			extra["Authorization"] = tc.auth
 		}
-		code, _, body := m.httpDo(t, tc.tlsCfg, http.MethodPost, tc.path, "", mcpReadFile, mcpHeaders(extra))
+		reqBody := ""
+		if tc.method == http.MethodPost {
+			reqBody = mcpReadFile
+		}
+		code, _, body := m.httpDo(t, tc.tlsCfg, tc.method, tc.path, "", reqBody, mcpHeaders(extra))
 		want := fmt.Sprintf("principal %q may not use atespace %q", tc.principal, tc.atespace)
 		if code != http.StatusForbidden || strings.TrimSpace(body) != want {
 			t.Errorf("%s: got %d %q, want 403 %q", tc.name, code, strings.TrimSpace(body), want)

@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/agent-substrate/env/internal/ate"
+	"github.com/agent-substrate/env/internal/mcp"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -930,8 +931,13 @@ func TestCA38OpenStreamOutlivesBindingRemoval(t *testing.T) {
 func TestAuthorizerHTTPPolicyChecks(t *testing.T) {
 	a, path, logs := newTestAuthorizer(t, teamAPolicy)
 	var ran bool
+	var gotAtespace string
+	var hasAtespace bool
 	mux := http.NewServeMux()
-	mux.Handle("/v1alpha/envs/{id}/mcp", a.WrapMCP(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { ran = true })))
+	mux.Handle("/v1alpha/envs/{id}/mcp", a.WrapMCP(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		ran = true
+		gotAtespace, hasAtespace = mcp.AtespaceFromContext(r.Context())
+	})))
 
 	for principal, allowed := range map[string]bool{
 		"mtls:spiffe://td/ns/team-a/sa/trainer": true,
@@ -941,6 +947,7 @@ func TestAuthorizerHTTPPolicyChecks(t *testing.T) {
 		PrincipalAnonymous:                      false,
 	} {
 		ran = false
+		gotAtespace, hasAtespace = "", false
 		r := httptest.NewRequest(http.MethodPost, "/v1alpha/envs/e1/mcp?atespace=team-a", nil)
 		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal))
 		w := httptest.NewRecorder()
@@ -951,6 +958,9 @@ func TestAuthorizerHTTPPolicyChecks(t *testing.T) {
 		}
 		if w.Code != wantCode || ran != allowed {
 			t.Errorf("MCP %s on team-a: status %d, handler ran %v; want %d, %v", principal, w.Code, ran, wantCode, allowed)
+		}
+		if allowed && (!hasAtespace || gotAtespace != "team-a") {
+			t.Errorf("MCP %s context atespace = (%q, %v), want (%q, true)", principal, gotAtespace, hasAtespace, "team-a")
 		}
 		if !allowed {
 			want := fmt.Sprintf("principal %q may not use atespace %q", principal, "team-a")
@@ -1037,6 +1047,19 @@ func TestAuthorizerHTTPPolicyChecks(t *testing.T) {
 		if err := starAuthz.AuthorizePortProxy(PrincipalStaticToken, bad); err == nil {
 			t.Errorf("AuthorizePortProxy(* policy, %q) = nil, want error", bad)
 		}
+	}
+	// WrapMCP puts DefaultAtespace in context when the query omits it.
+	var starAtespace string
+	starMux := http.NewServeMux()
+	starMux.Handle("/v1alpha/envs/{id}/mcp", starAuthz.WrapMCP(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		starAtespace, _ = mcp.AtespaceFromContext(r.Context())
+	})))
+	sr := httptest.NewRequest(http.MethodPost, "/v1alpha/envs/e1/mcp", nil)
+	sr = sr.WithContext(context.WithValue(sr.Context(), principalKey{}, PrincipalStaticToken))
+	sw := httptest.NewRecorder()
+	starMux.ServeHTTP(sw, sr)
+	if sw.Code != http.StatusOK || starAtespace != DefaultAtespace {
+		t.Errorf("MCP default atespace under *: status %d, context atespace %q; want 200 and %q", sw.Code, starAtespace, DefaultAtespace)
 	}
 
 	// Reload applies to both WrapMCP and AuthorizePortProxy on the next request.

@@ -1415,11 +1415,12 @@ after caller authentication and before `--port-proxy-atespaces` and any wake or 
 `anonymous` when no authenticator is set). Substrate actors carry no label that marks the ones
 ate-env created, thus inside those atespaces it reaches any TCP port of any actor, and a dedicated
 atespace for ate-env is the boundary. Without an authenticator (`ate-env manifest
---insecure-no-auth`) or `--authz-policy-file`, whoever can reach the API's listener can reach those
-ports (with `--authz-policy-file` alone, callers are authorized as `anonymous`). The guest API already reaches each actor that runs the guest; the forwarding
-extends that reach to every port. Keep the listener inside the cluster (the manifest's Service is
-`ClusterIP`), restrict it with a NetworkPolicy where other workloads share the cluster, and make
-each daemon check its own credential.
+--insecure-no-auth`), whoever can reach the API's listener can reach those ports. With
+`--authz-policy-file`, such a caller is `anonymous` and needs a binding. The guest API already
+reaches each actor that runs the guest; the forwarding extends that reach to every port. Keep the
+listener inside the cluster (the manifest's Service is `ClusterIP`), restrict it with a
+NetworkPolicy where other workloads share the cluster, and make each daemon check its own
+credential.
 
 With `--auth-token-file`, each forwarded request, in each form, must carry the API's token, in
 `X-Env-Authorization: Bearer <token>` or in `Authorization: Bearer <token>`; the API answers 401
@@ -1442,15 +1443,16 @@ seconds, at most seven days ahead. It opens only WebSocket handshakes (a `GET` w
 that environment port, until it expires; a
 URL that lands in a log never shows the token. The capability must be the request's only
 `Authorization` credential: a second `Authorization` field or a comma-separated value next to it
-gets 400. The API never forwards a capability, also when it does not check it. Capabilities signed with a token stop working when the token rotates. With `--authz-policy-file`,
-each capability use is authorized as `token:static` against the target's atespace, so removing
-`token:static` from that atespace's bindings also revokes capabilities for that atespace on new
-handshakes (already-open WebSockets stay open until they end). Without a policy, a token rotation is
-the only way to revoke a leaked capability before it expires. The capability names an atespace, an
-id and a port, not one environment instance: when the caller deletes the environment and creates a
-new one with the same id, the capability opens the new environment too, until it expires. Give a
-capability the shortest expiry the client needs, and do not reuse an environment id while a
-capability for it can still be valid.
+gets 400. The API never forwards a capability, also when it does not check it. Capabilities signed
+with a token stop working when the token rotates. With `--authz-policy-file`, each capability use is
+authorized as `token:static` against the target's atespace, so removing `token:static` from that
+atespace's bindings also revokes capabilities for that atespace on new handshakes (already-open
+WebSockets stay open until they end). Without a policy, a token rotation is the only way to revoke a
+leaked capability before it expires. The capability names an atespace, an id and a port, not one
+environment instance: when the caller deletes the environment and creates a new one with the same
+id, the capability opens the new environment too, until it expires. Give a capability the shortest
+expiry the client needs, and do not reuse an environment id while a capability for it can still be
+valid.
 
 **Browsers.** The path form refuses a state-changing request or a WebSocket handshake that a browser
 sends from a page of another origin, so a web page cannot drive a daemon through a `kubectl

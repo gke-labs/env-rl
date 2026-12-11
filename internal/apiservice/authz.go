@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/agent-substrate/env/internal/mcp"
 	"github.com/agent-substrate/env/internal/portproxy"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
@@ -689,7 +690,8 @@ func mcpAtespace(r *http.Request) (string, error) {
 // policy, a path id or atespace query parameter that is not a DNS label
 // (also after %2F unescaping) gets 400 before the policy lookup, and a
 // principal not bound to the atespace (default ate-env) gets 403 before any
-// guest dial (CA-9).
+// guest dial (CA-9). On allow, it attaches the checked atespace to the
+// request context with mcp.WithAtespace.
 func (a *Authorizer) WrapMCP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		principal, ok := PrincipalFromContext(r.Context())
@@ -711,7 +713,7 @@ func (a *Authorizer) WrapMCP(next http.Handler) http.Handler {
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(mcp.WithAtespace(r.Context(), atespace)))
 	})
 }
 
