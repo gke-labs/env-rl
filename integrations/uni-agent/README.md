@@ -31,11 +31,17 @@ Task config entry:
     provider: ate_env
     runtime_timeout: 3600
     sandbox_kwargs:
-      endpoint: ate-env-api.ate-env.svc:7777
+      endpoint: https://ate-env-api.ate-env.svc:7777   # TLS; trust bundle below
       atespace: ate-env
       template: swe-2c6g              # base ActorTemplate; derived per rootfs image
       image_digests: /workspace/agent/images.json   # tag -> digest-pinned ref
 ```
+
+`ate-env manifest` deploys `ate-env-api` with TLS by default, for the name
+`ate-env-api.<namespace>.svc` only. Set `SUBSTRATE_ENV_TLS_CA_FILE` on the Ray
+workers to the servicedns trust bundle (the top-level README's `ca.pem`), and
+write `https://` in `endpoint`: the provider's default, without a scheme, dials
+plaintext and needs `--api-tls=off`.
 
 The row's `sandbox.image` must be digest-pinned or present in `image_digests`
 (Substrate rejects tags). Commands run through `Env.start_process` with output

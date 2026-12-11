@@ -15,8 +15,9 @@
 """Unit tests for the helpers of hack/ci/e2e.py, without a cluster: the
 global viewer binding (the pure merge, and the read and the ensure over a
 scripted lib.run), the manifest hardening checks MH-4, MH-5, MH-13 and MH-16,
-and the OIDC and policy check CA-21."""
+the TLS plumbing of CA-19, and the OIDC and policy check CA-21."""
 
+import contextlib
 import json
 import re
 import subprocess
@@ -461,8 +462,12 @@ def test_mh13_passes_when_the_policy_is_enforced(monkeypatch):
     assert all("ate.dev/worker-pool" not in p["metadata"]["labels"] for n, p in pods.items() if n != "mh13-worker-pool")
     script = lambda p: p["spec"]["containers"][0]["command"][-1]
     url = lambda s: re.search(r"--connect-timeout 5 --max-time 10 (\S+);", s).group(1)
-    api_url = "http://10.96.0.10:7777/healthz"
+    api_url = "https://10.96.0.10:7777/healthz"
     assert url(script(pods["mh13-allowed"])) == url(script(pods["mh13-other-ns"])) == url(script(pods["mh13-worker-pool"])) == api_url
+    # CA-19: the API serves TLS for the Service's name, so the API probes skip
+    # the certificate check and the metrics probes stay plain HTTP.
+    assert all("--insecure " in script(pods[n]) for n in ("mh13-allowed", "mh13-other-ns", "mh13-worker-pool"))
+    assert "--insecure" not in script(pods["mh13-metrics"])
     # Positive probes retry 12 times; negative probes run 3 attempts 5 s apart.
     assert "seq 12" in script(pods["mh13-allowed"]) and "seq 12" in script(pods["mh13-metrics"])
     assert "seq 3" in script(pods["mh13-other-ns"]) and "sleep 5" in script(pods["mh13-other-ns"])
@@ -494,7 +499,7 @@ def test_mh13_brackets_and_quotes_ipv6_urls(monkeypatch):
     pods = _applied(fake)
     for name in ("mh13-allowed", "mh13-other-ns", "mh13-worker-pool"):
         s = pods[name]["spec"]["containers"][0]["command"][-1]
-        assert "'http://[fd00:10:96::10]:7777/healthz'" in s
+        assert "'https://[fd00:10:96::10]:7777/healthz'" in s
         assert subprocess.run(["sh", "-n", "-c", s], check=False).returncode == 0
     assert "'http://[fd00:10:244::5]:9153/metrics'" in pods["mh13-metrics"]["spec"]["containers"][0]["command"][-1]
     replace = next(c for c in fake.calls if "replace" in c[0])
@@ -629,6 +634,92 @@ def test_mh13_deploy_manifests_passes_network_policy_and_kube_api_flags(monkeypa
     assert "--network-policy" in manifest_cmd
     assert manifest_cmd[manifest_cmd.index("--network-policy-ingress-namespaces") + 1] == e2e.MH13_PROBE_NS
     assert manifest_cmd[manifest_cmd.index("--network-policy-kube-api") + 1] == "172.18.0.2:6443"
+    # CA-19: the manifest defaults decide TLS.
+    assert not any(a.startswith(("--api-tls", "--api-router-tls")) for a in manifest_cmd)
+
+
+def test_ca19_servicedns_trust_bundle(monkeypatch):
+    calls = []
+    pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    out = {"bundle": pem}
+
+    def fake_run(*argv, **_kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(list(argv), 0, stdout=out["bundle"], stderr="")
+
+    monkeypatch.setattr(e2e.lib, "run", fake_run)
+    target = SimpleNamespace(context="kind-test")
+    assert e2e.servicedns_trust_bundle(target) == pem
+    argv = calls[0]
+    assert argv[:4] == ("kubectl", "--context=kind-test", "get", "clustertrustbundles")
+    assert argv[argv.index("--field-selector") + 1] == "spec.signerName=servicedns.podcert.ate.dev/identity"
+    assert argv[argv.index("-l") + 1] == "podcert.ate.dev/canarying=live"
+    out["bundle"] = ""
+    with pytest.raises(RuntimeError, match="CA-19"):
+        e2e.servicedns_trust_bundle(target)
+
+
+def test_ca19_run_tests_dial_tls(monkeypatch, tmp_path):
+    """CA-19: every suite of run_tests gets an https:// endpoint, the trust
+    bundle and the Service's name, and swebench-loader gets them as flags."""
+    pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    runs = []
+
+    def fake_run(*argv, env=None, **_kw):
+        argv = [str(a) for a in argv]
+        if env is not None:
+            ca_file = env.get("SUBSTRATE_ENV_TLS_CA_FILE")
+            runs.append((argv, env, Path(ca_file).read_text() if ca_file else None))
+            if any("test_sandbox_e2e.py" in a for a in argv):
+                assert Path(env["SSL_CERT_FILE"]).read_text().endswith(pem)
+        if "report" in argv:
+            Path(argv[argv.index("-json") + 1]).write_text(json.dumps({"tasks": 1, "failed": 0, "rewarded": 1}))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    @contextlib.contextmanager
+    def fake_forward(context, ns, svc, port, target_port=7777):
+        assert (context, ns, svc, port) == ("kind-test", "team-a", "svc/ate-env-api", 18080)
+        yield f"127.0.0.1:{port}"
+
+    hosts = []
+
+    @contextlib.contextmanager
+    def fake_hosts(name):
+        hosts.append(name)
+        yield
+
+    monkeypatch.setattr(e2e.lib, "run", fake_run)
+    monkeypatch.setattr(e2e.lib, "port_forward", fake_forward)
+    monkeypatch.setattr(e2e, "hosts_entry", fake_hosts)
+    monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
+    monkeypatch.delenv("E2B_PYTEST_BIN", raising=False)
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: f"/bin/{name}" if name == "pytest" else None)
+    target = SimpleNamespace(context="kind-test", rootfs_image="img@sha256:1", musl_image="m", nonroot_image="n")
+    e2e.run_tests(tmp_path, target, Path("ate-env"), "team-a", "tmpl", 18080, "tok", pem, ["pytest"], "/bin")
+
+    endpoint = "https://127.0.0.1:18080"
+    ran = " ".join(" ".join(argv) for argv, _, _ in runs)
+    for suite in ("hack/ci/test_smoke.py", "tests/e2e/test_full_stack.py", "./clients/go",
+                  "nemo-gym/tests/test_e2e.py", "e2b/tests/test_envd_e2e.py",
+                  "e2b/tests/test_sandbox_e2e.py", "harbor/tests/test_e2e.py"):
+        assert suite in ran, suite
+    sandbox = "e2b/tests/test_sandbox_e2e.py"
+    for argv, env, ca in runs:
+        assert env["SUBSTRATE_ENV_API"] == env["ATE_ENV_API_TARGET"] == endpoint, argv
+        assert env["SUBSTRATE_ENV_TLS_SERVER_NAME"] == "ate-env-api.team-a.svc", argv
+        assert ca == pem, argv
+        if not any(sandbox in a for a in argv):
+            assert env.get("SUBSTRATE_E2E_API_URL", endpoint) == endpoint, argv
+    # The E2B SDK's data plane dials the Service's name, mapped in the hosts
+    # file, and trusts SSL_CERT_FILE with the bundle (the E2B README).
+    _, env, _ = next(r for r in runs if any(sandbox in a for a in r[0]))
+    assert env["SUBSTRATE_E2E_API_URL"] == "https://ate-env-api.team-a.svc:18080"
+    assert env["SSL_CERT_FILE"] == env["NIX_SSL_CERT_FILE"]
+    assert hosts == ["ate-env-api.team-a.svc"]
+    loader = next(argv for argv, _, _ in runs if "run" in argv and "-endpoint" in argv)
+    assert loader[loader.index("-endpoint") + 1] == endpoint
+    assert loader[loader.index("-tls-server-name") + 1] == "ate-env-api.team-a.svc"
+    assert loader[loader.index("-tls-ca-file") + 1] == runs[0][1]["SUBSTRATE_ENV_TLS_CA_FILE"]
 
 
 def test_mh13_curl_exit_reads_the_printed_code():
@@ -805,3 +896,49 @@ def test_ca21_failure_reads_exit_code_and_logs():
     assert e2e.ca21_failure("w", ["A", "B"], 1, "A B") is None
     assert e2e.ca21_failure("w", ["A", "B"], 1, "A") == "w: exit 1 (A), missing ['B']"
     assert e2e.ca21_failure("w", ["A"], 0, "A") == "w: exit 0 (A), want an error with ['A']"
+
+
+def test_ca19_hosts_entry_adds_and_removes_the_line(tmp_path):
+    hosts = tmp_path / "hosts"
+    hosts.write_text("127.0.0.1 localhost")
+    with e2e.hosts_entry("ate-env-api.ns.svc", hosts):
+        assert hosts.read_text() == "127.0.0.1 localhost\n127.0.0.1 ate-env-api.ns.svc\n"
+    assert hosts.read_text() == "127.0.0.1 localhost\n"
+    # A line that is there already stays after the block.
+    hosts.write_text("127.0.0.1 ate-env-api.ns.svc\n")
+    with e2e.hosts_entry("ate-env-api.ns.svc", hosts):
+        pass
+    assert hosts.read_text() == "127.0.0.1 ate-env-api.ns.svc\n"
+
+
+def test_ca19_hosts_entry_uses_sudo_and_fails_loudly(monkeypatch, tmp_path):
+    hosts = tmp_path / "hosts"
+    hosts.write_text("")
+    real_write = Path.write_text
+
+    def denied(self, *a, **k):
+        if self == hosts:
+            raise PermissionError("denied")
+        return real_write(self, *a, **k)
+
+    calls = []
+
+    def fake_run(*argv, input=None, check=True, **_kw):
+        calls.append(argv)
+        real_write(hosts, input)
+        return subprocess.CompletedProcess(list(argv), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(Path, "write_text", denied)
+    monkeypatch.setattr(e2e.lib, "run", fake_run)
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/sudo")
+    with e2e.hosts_entry("ate-env-api.ns.svc", hosts):
+        assert "127.0.0.1 ate-env-api.ns.svc" in hosts.read_text()
+    assert hosts.read_text() == ""
+    assert calls[0][:4] == ("sudo", "-n", "tee", str(hosts))
+
+    monkeypatch.setattr(e2e.lib, "run", lambda *a, **k: subprocess.CompletedProcess(list(a), 1, stdout="", stderr="a password is required"))
+    with pytest.raises(RuntimeError, match="password is required"), e2e.hosts_entry("ate-env-api.ns.svc", hosts):
+        pass
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="no sudo"), e2e.hosts_entry("ate-env-api.ns.svc", hosts):
+        pass

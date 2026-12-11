@@ -22,7 +22,10 @@ then run:
 
     ATE_ENV_API_TARGET=127.0.0.1:17777 pytest tests/e2e/test_full_stack.py
 
-Set SUBSTRATE_ENV_AUTH_TOKEN when the API requires caller authentication.
+Set SUBSTRATE_ENV_AUTH_TOKEN when the API requires caller authentication. For
+an ate-env-api that serves TLS, set ATE_ENV_API_TARGET=https://127.0.0.1:17777
+with SUBSTRATE_ENV_TLS_CA_FILE and SUBSTRATE_ENV_TLS_SERVER_NAME, which the
+client and the port-proxy requests here read.
 
 Unlike test_guest_daemon.py, this exercises the whole path: environment
 lifecycle against the Substrate control plane, and guest operations proxied
@@ -64,6 +67,7 @@ from ate_env_rl import (
     SandboxFleet,
     Signal,
     Task,
+    tls_context_from_env,
 )
 
 TARGET = os.environ.get("ATE_ENV_API_TARGET")
@@ -79,6 +83,18 @@ pytestmark = pytest.mark.skipif(
     not TARGET,
     reason="set ATE_ENV_API_TARGET=host:port of a reachable ate-env-api",
 )
+
+
+def _host_port(target: str) -> str:
+    """The host:port of target, a host:port or an http:// or https:// URL."""
+    return target.partition("://")[2].rstrip("/") if "://" in target else target
+
+
+@pytest.fixture(autouse=True)
+def _no_auth_token_env():
+    """Keeps the SUBSTRATE_ENV_TLS_* variables of the run, which the
+    tests/conftest.py fixture of this name clears for the unit tests: the
+    clients here read them for an https:// ATE_ENV_API_TARGET."""
 
 
 @pytest.fixture
@@ -152,7 +168,8 @@ def _http_get(
     auth_header: str | None = None,
     timeout: float = 15.0,
 ) -> tuple[int, bytes]:
-    url = f"http://{target}{path}"
+    scheme = "https" if target.startswith("https://") else "http"
+    url = f"{scheme}://{_host_port(target)}{path}"
     headers = {}
     if auth_header:
         headers["Authorization"] = auth_header
@@ -160,7 +177,7 @@ def _http_get(
         headers["Authorization"] = f"Bearer {auth_token}"
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout, context=tls_context_from_env(target)) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
@@ -169,15 +186,22 @@ def _http_get(
 def _ws_connect(
     target: str, path: str, auth_header: str | None = None
 ) -> tuple[int, socket.socket]:
-    host, _, port_str = target.rpartition(":")
+    host_port = _host_port(target)
+    host, _, port_str = host_port.rpartition(":")
     host = host.strip("[]") or "127.0.0.1"
     port = int(port_str) if port_str else 80
     s = socket.create_connection((host, port), timeout=10)
+    if ctx := tls_context_from_env(target):
+        try:
+            s = ctx.wrap_socket(s, server_hostname=host)
+        except BaseException:
+            s.close()
+            raise
     try:
         key = base64.b64encode(os.urandom(16)).decode()
         headers = [
             f"GET {path} HTTP/1.1",
-            f"Host: {target}",
+            f"Host: {host_port}",
             "Upgrade: websocket",
             "Connection: Upgrade",
             f"Sec-WebSocket-Key: {key}",
