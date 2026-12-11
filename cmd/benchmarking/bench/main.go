@@ -306,7 +306,7 @@ func prewarmAuth(fs *flag.FlagSet, token, tokenFile string) (tok, file, source s
 	case set["auth-token-file"]:
 		return "", tokenFile, "-auth-token-file", nil
 	}
-	return "", tokenFile, "$" + authTokenFileEnv, nil
+	return "", tokenFile, authTokenFileEnv, nil
 }
 
 // distinctImages returns the first n distinct images of the dataset, in

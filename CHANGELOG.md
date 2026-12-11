@@ -9,9 +9,10 @@ user needs to know across them.
 ### Added
 - `bench prewarm -auth-token-file` sends the trimmed content of a token file
   as the bearer token of its client and reads it again when the file changes.
-  `SUBSTRATE_ENV_AUTH_TOKEN_FILE` is its default, an explicit `-token` or
-  `-auth-token-file` wins over it, and both flags together are an error
-  (CA-15).
+  `SUBSTRATE_ENV_AUTH_TOKEN_FILE` is its default (so a stale variable naming a
+  missing or invalid file now stops `bench prewarm` at start), an explicit
+  `-token` or `-auth-token-file` wins over it, and both flags together are an
+  error (CA-15, #193).
 - `bench measure -ate-endpoint` and `bench reap -ate-endpoint` take
   `-ateapi-ca-file`, `-ateapi-server-name` (default `api.ate-system.svc`) and
   `-ateapi-skip-verify` (default `true`), the flags of

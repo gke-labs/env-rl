@@ -204,8 +204,8 @@ callers is a follow-up (open question 3).
   - The CLI reads `--auth-token-file` and `SUBSTRATE_ENV_AUTH_TOKEN` today, and not
     `SUBSTRATE_ENV_AUTH_TOKEN_FILE` ([main.go:67](../../../cmd/ate-env/main.go#L67)). A8 adds the
     variable as the default of `--auth-token-file`, with the rules above.
-  - `bench prewarm` takes only a literal `-token`, which shows in `ps` and the shell history. It
-    gets `-auth-token-file`, with the default `SUBSTRATE_ENV_AUTH_TOKEN_FILE`, and passes it as
+  - `bench prewarm` takes only a literal `-token` today, which shows in `ps` and the shell history.
+    It gets `-auth-token-file`, with the default `SUBSTRATE_ENV_AUTH_TOKEN_FILE`, and passes it as
     `AuthTokenFile`. An explicit flag wins over the variable, and `-token` with `-auth-token-file`
     is an error (`CA-15`).
 - The SWE-bench loader builds its Go client in `NewEnvBackend` with no `TLSConfig`

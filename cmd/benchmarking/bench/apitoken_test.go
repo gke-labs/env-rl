@@ -34,16 +34,18 @@ import (
 )
 
 // recordingEnsures records the authorization header of each
-// EnsureImageTemplate call, runs onCall after the first one, and refuses
-// every call.
+// EnsureImageTemplate call, runs onCall after the first one, and either
+// refuses the call or (when pollAuth is non-nil) returns a pending golden so
+// GetImageStatus polls run and have their authorization headers recorded too.
 type recordingEnsures struct {
 	ateenvv1alpha.UnimplementedEnvironmentServiceServer
-	mu     *sync.Mutex
-	auth   *[]string
-	onCall func()
+	mu       *sync.Mutex
+	auth     *[]string
+	pollAuth *[]string
+	onCall   func()
 }
 
-func (r recordingEnsures) EnsureImageTemplate(ctx context.Context, _ *ateenvv1alpha.EnsureImageTemplateRequest) (*ateenvv1alpha.ImageStatus, error) {
+func (r recordingEnsures) EnsureImageTemplate(ctx context.Context, req *ateenvv1alpha.EnsureImageTemplateRequest) (*ateenvv1alpha.ImageStatus, error) {
 	md, _ := metadata.FromIncomingContext(ctx)
 	r.mu.Lock()
 	*r.auth = append(*r.auth, strings.Join(md.Get("authorization"), ","))
@@ -52,7 +54,31 @@ func (r recordingEnsures) EnsureImageTemplate(ctx context.Context, _ *ateenvv1al
 	if first && r.onCall != nil {
 		r.onCall()
 	}
+	if r.pollAuth != nil {
+		return &ateenvv1alpha.ImageStatus{
+			RootfsImage:    req.GetRootfsImage(),
+			Template:       &ateenvv1alpha.Template{Name: "derived-1", Atespace: req.GetAtespace()},
+			TemplateExists: true,
+			Golden:         ateenvv1alpha.GoldenSnapshotState_GOLDEN_SNAPSHOT_STATE_PENDING,
+		}, nil
+	}
 	return nil, status.Error(codes.InvalidArgument, "refused by the test")
+}
+
+func (r recordingEnsures) GetImageStatus(ctx context.Context, req *ateenvv1alpha.GetImageStatusRequest) (*ateenvv1alpha.ImageStatus, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	r.mu.Lock()
+	if r.pollAuth != nil {
+		*r.pollAuth = append(*r.pollAuth, strings.Join(md.Get("authorization"), ","))
+	}
+	r.mu.Unlock()
+	return &ateenvv1alpha.ImageStatus{
+		RootfsImage:    req.GetRootfsImage(),
+		Template:       &ateenvv1alpha.Template{Name: "derived-1", Atespace: req.GetAtespace()},
+		TemplateExists: true,
+		Golden:         ateenvv1alpha.GoldenSnapshotState_GOLDEN_SNAPSHOT_STATE_READY,
+		GoldenTag:      "golden-1",
+	}, nil
 }
 
 // replaceFile replaces path with content through a rename, as a kubelet
@@ -164,7 +190,7 @@ func TestCA15BenchPrewarmTokenFile(t *testing.T) {
 		{"missing file", envFile, []string{"-auth-token-file", filepath.Join(dir, "missing")}, "-auth-token-file: env: reading auth token file \"" + filepath.Join(dir, "missing")},
 		{"token and file before the dataset", "", []string{"-token", "lit-tok", "-auth-token-file", flagFile, "-dataset", filepath.Join(dir, "no-dataset")}, "-token and -auth-token-file cannot be used together"},
 		{"missing file before the dataset", "", []string{"-auth-token-file", filepath.Join(dir, "missing"), "-dataset", filepath.Join(dir, "no-dataset")}, "-auth-token-file: env: reading auth token file"},
-		{"missing env file", filepath.Join(dir, "missing"), nil, "$" + authTokenFileEnv + ": env: reading auth token file \"" + filepath.Join(dir, "missing")},
+		{"missing env file", filepath.Join(dir, "missing"), nil, authTokenFileEnv + ": env: reading auth token file \"" + filepath.Join(dir, "missing")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(authTokenFileEnv, tc.env)
@@ -177,4 +203,42 @@ func TestCA15BenchPrewarmTokenFile(t *testing.T) {
 			}
 		})
 	}
+	t.Run("golden poll carries token and rotation", func(t *testing.T) {
+		t.Setenv(authTokenFileEnv, "")
+		f := write("poll-rotating", "tok-ensure\n")
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		var ensureAuth, pollAuth []string
+		srv := grpc.NewServer()
+		ateenvv1alpha.RegisterEnvironmentServiceServer(srv, recordingEnsures{
+			mu:       &mu,
+			auth:     &ensureAuth,
+			pollAuth: &pollAuth,
+			onCall:   func() { replaceFile(t, f, "tok-poll\n") },
+		})
+		go srv.Serve(lis)
+		var stdout, stderr bytes.Buffer
+		code := execute([]string{
+			"prewarm", "-endpoint", lis.Addr().String(),
+			"-dataset", dataset, "-images", "1",
+			"-golden-wait=true", "-golden-poll", "10ms", "-timeout", "5s",
+			"-auth-token-file", f,
+		}, &stdout, &stderr)
+		srv.Stop()
+		out := stdout.String() + stderr.String()
+		if code != 0 {
+			t.Fatalf("prewarm exit %d, want 0:\n%s", code, out)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if want := []string{"Bearer tok-ensure"}; !slices.Equal(ensureAuth, want) {
+			t.Fatalf("EnsureImageTemplate authorization = %q, want %q:\n%s", ensureAuth, want, out)
+		}
+		if want := []string{"Bearer tok-poll"}; !slices.Equal(pollAuth, want) {
+			t.Fatalf("GetImageStatus authorization = %q, want %q:\n%s", pollAuth, want, out)
+		}
+	})
 }

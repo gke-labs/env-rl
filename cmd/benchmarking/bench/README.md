@@ -61,8 +61,9 @@ bare `host:port` `-endpoint` is an error that names `https://` (`CA-12`). Like
 
 `-auth-token-file PATH` sends the trimmed content of the file as the bearer
 token and reads it again when the file changes, so a kubelet-projected token
-keeps working. Replace the file atomically instead of truncating it in place.
-`SUBSTRATE_ENV_AUTH_TOKEN_FILE` is its default. `-token` sends a literal token
+keeps working. Replace the file atomically instead of truncating it in place: a
+failed reload (such as a truncated or missing file) fails each pending image
+permanently with `Unauthenticated`. `SUBSTRATE_ENV_AUTH_TOKEN_FILE` is its default. `-token` sends a literal token
 that shows in `ps` output and the shell history. An explicit `-token` or
 `-auth-token-file` wins over the variable, and both flags together are an error
 (`CA-15`). `bench prewarm` does not read `SUBSTRATE_ENV_AUTH_TOKEN`.
