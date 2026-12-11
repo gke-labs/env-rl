@@ -30,6 +30,7 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // oidcAudience is the audience of the test OIDC provider.
@@ -133,22 +134,31 @@ func TestCA6OIDCRejects(t *testing.T) {
 	}
 	none := b64(`{"alg":"none","typ":"JWT","kid":"`+fakeoidc.RSAKey+`"}`) + "." + parts[1] + "."
 	iss.AddKey(t, "unpublished", jose.RS256, false)
+	iss.AddKey(t, "rs384", jose.RS384, true)
+	oversized := sign(map[string]any{"pad": strings.Repeat("a", 16<<10)})
 
 	for name, tok := range map[string]string{
-		"other issuer":     other.Sign(t, fakeoidc.RSAKey, idClaims(other, nil)),
-		"other audience":   sign(map[string]any{"aud": "other"}),
-		"expired":          sign(map[string]any{"exp": now.Add(-2 * time.Minute).Unix()}),
-		"not yet valid":    sign(map[string]any{"nbf": now.Add(2 * time.Minute).Unix()}),
-		"issued in future": sign(map[string]any{"iat": now.Add(2 * time.Minute).Unix()}),
-		"no exp":           sign(map[string]any{"exp": nil}),
-		"no sub":           sign(map[string]any{"sub": nil}),
-		"empty sub":        sign(map[string]any{"sub": ""}),
-		"bad signature":    tampered,
-		"unpublished key":  iss.Sign(t, "unpublished", idClaims(iss, nil)),
-		"alg none":         none,
-		"HS256":            hmac,
-		"not a JWT":        "not-a-jwt",
-		"empty claims":     strings.Join([]string{parts[0], b64(`{}`), parts[2]}, "."),
+		"other issuer":            other.Sign(t, fakeoidc.RSAKey, idClaims(other, nil)),
+		"issuer trailing slash":   sign(map[string]any{"iss": iss.URL + "/"}),
+		"other audience":          sign(map[string]any{"aud": "other"}),
+		"expired":                 sign(map[string]any{"exp": now.Add(-2 * time.Minute).Unix()}),
+		"not yet valid":           sign(map[string]any{"nbf": now.Add(2 * time.Minute).Unix()}),
+		"issued in future":        sign(map[string]any{"iat": now.Add(2 * time.Minute).Unix()}),
+		"no exp":                  sign(map[string]any{"exp": nil}),
+		"no sub":                  sign(map[string]any{"sub": nil}),
+		"empty sub":               sign(map[string]any{"sub": ""}),
+		"sub with newline":        sign(map[string]any{"sub": "a\nb"}),
+		"sub with NUL":            sign(map[string]any{"sub": "a\x00b"}),
+		"sub with ESC":            sign(map[string]any{"sub": "a\x1bb"}),
+		"sub over 2048 bytes":     sign(map[string]any{"sub": strings.Repeat("a", 2049)}),
+		"bad signature":           tampered,
+		"unpublished key":         iss.Sign(t, "unpublished", idClaims(iss, nil)),
+		"RS384 with provider key": iss.Sign(t, "rs384", idClaims(iss, nil)),
+		"alg none":                none,
+		"HS256":                   hmac,
+		"oversized token":         oversized,
+		"not a JWT":               "not-a-jwt",
+		"empty claims":            strings.Join([]string{parts[0], b64(`{}`), parts[2]}, "."),
 	} {
 		for route, got := range call(clientTLS(serverCA), "Bearer "+tok) {
 			want := "401"
@@ -220,10 +230,14 @@ func TestCA13StaticTokenBeforeOIDC(t *testing.T) {
 	if err := os.Remove(tokenFile); err != nil {
 		t.Fatal(err)
 	}
-	call, serverCA = principalServer(t, apiservice.NewAuthenticator(fromFile, false, oidcAuth(t, iss)), "")
+	authBad := apiservice.NewAuthenticator(fromFile, false, oidcAuth(t, iss))
+	call, serverCA = principalServer(t, authBad, "")
 	got := call(clientTLS(serverCA), "Bearer "+tok)
 	if got["grpc"] != codes.Internal.String() || got["/mcp"] != "500" || got["/portproxy"] != "401" {
 		t.Errorf("unreadable token file and an ID token = %v, want Internal, 500 and a refused port proxy", got)
+	}
+	if err := authBad.CheckForwardedAuthorization("Bearer " + tok); status.Code(err) != codes.Internal {
+		t.Errorf("CheckForwardedAuthorization with unreadable token file = %v, want Internal", err)
 	}
 }
 
@@ -247,19 +261,30 @@ func TestCA27MainRefusesBadOIDCConfig(t *testing.T) {
 	}
 }
 
-// TestCA33OIDCNeedsPolicy checks CA-33: main with -oidc-config-file, and
-// without -authz-policy-file, which this release does not have, ends
-// before it listens with an error that names both flags.
+// TestCA33OIDCNeedsPolicy checks CA-33: main with -oidc-config-file and
+// without -authz-policy-file ends before it listens with an error that names
+// both flags, and starts with -authz-policy-file enforcing gRPC bindings and
+// CA-41's 403 on MCP and the port proxy.
 func TestCA33OIDCNeedsPolicy(t *testing.T) {
 	if runAsMain() {
 		return
 	}
-	out := exitMain(t, "-listen=127.0.0.1:0", "-oidc-config-file="+oidcConfigFile(t, fakeoidc.New(t)))
+	iss := fakeoidc.New(t)
+	cfg := oidcConfigFile(t, iss)
+	out := exitMain(t, "-listen=127.0.0.1:0", "-oidc-config-file="+cfg)
 	for _, want := range []string{"-oidc-config-file", "-authz-policy-file"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
 	}
+	policy := "bindings:\n- members: [oidc:cluster:" + oidcSubject + "]\n  atespaces: [ate-env]\n"
+	m := startAuthMainWithPolicy(t, policy, "-oidc-config-file="+cfg)
+	boundTok := iss.Sign(t, fakeoidc.RSAKey, idClaims(iss, nil))
+	checkRoutes(t, "bound OIDC with policy", callAuth(t, m.addr, m.tlsWith(t), map[string]string{"Authorization": "Bearer " + boundTok}),
+		map[string]string{"grpc": "OK", "mcp": "403", "port proxy header form": "403", "port proxy path form": "403", "port proxy hostname form": "403", "healthz": "200"})
+	unboundTok := iss.Sign(t, fakeoidc.RSAKey, idClaims(iss, map[string]any{"sub": "other"}))
+	checkRoutes(t, "unbound OIDC with policy", callAuth(t, m.addr, m.tlsWith(t), map[string]string{"Authorization": "Bearer " + unboundTok}),
+		map[string]string{"grpc": "PermissionDenied", "mcp": "403", "port proxy header form": "403", "port proxy path form": "403", "port proxy hostname form": "403", "healthz": "200"})
 }
 
 // startOIDCPortProxy starts main with -oidc-config-file for a new issuer,

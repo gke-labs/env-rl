@@ -16,10 +16,14 @@ package apiservice
 
 import (
 	"context"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -135,16 +139,31 @@ func TestCA23OIDCDiscoveryChecks(t *testing.T) {
 	for name, doc := range map[string][2]string{
 		"other issuer":      {"https://other.example.com", ""},
 		"issuer + slash":    {"", ""}, // set below to the issuer with a trailing slash
-		"http jwks_uri":     {"", "http://127.0.0.1:1/jwks"},
+		"http jwks_uri":     {"", ""}, // set below to a live plaintext server serving the issuer's keys
 		"relative jwks_uri": {"", "/jwks"},
 		"redirected JWKS":   {"", "moved"},
 		"jwks_uri userinfo": {"", "userinfo"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			o := newOIDCTest(t, nil)
+			var plaintextHits atomic.Int32
+			var edit func(*oidcProviderConfig)
+			if name == "http jwks_uri" {
+				tokFile := testcerts.WriteFile(t, t.TempDir(), "token", []byte("discovery-secret\n"))
+				edit = func(p *oidcProviderConfig) { p.DiscoveryTokenFile = tokFile }
+			}
+			o := newOIDCTest(t, edit)
 			switch name {
 			case "issuer + slash":
 				doc[0] = o.issuer.URL + "/"
+			case "http jwks_uri":
+				// Serve the issuer's real keys over plaintext so dropping the
+				// https check both hits this server and verifies the token.
+				plaintextJWKS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					plaintextHits.Add(1)
+					w.Write(o.issuer.JWKSJSON())
+				}))
+				defer plaintextJWKS.Close()
+				doc[1] = plaintextJWKS.URL + "/jwks"
 			case "redirected JWKS":
 				doc[1] = o.issuer.URL + "/moved"
 			case "jwks_uri userinfo":
@@ -155,10 +174,118 @@ func TestCA23OIDCDiscoveryChecks(t *testing.T) {
 			if _, jwks := o.issuer.Requests(); jwks != 0 {
 				t.Errorf("JWKS requests after a bad document = %d, want 0", jwks)
 			}
+			if name == "http jwks_uri" && plaintextHits.Load() != 0 {
+				t.Errorf("plaintext JWKS server got %d request(s), want 0", plaintextHits.Load())
+			}
 			o.issuer.SetDocument("", "")
 			o.clock.advance(time.Minute)
 			o.wantPass(t, "good document", fakeoidc.RSAKey)
 		})
+	}
+}
+
+// TestCA23OIDCFetchLimits checks the 1 MiB body limit, the 10 s fetch timeout,
+// and the bearer size cap before base64/JSON parsing.
+func TestCA23OIDCFetchLimits(t *testing.T) {
+	// 1. Oversized discovery response (> 1 MiB) is refused even when its
+	// issuer matches and jwks_uri points at the valid keys.
+	const oneMiB = 1 << 20
+	o := newOIDCTest(t, nil)
+	var bigURL string
+	bigSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/.well-known/openid-configuration") {
+			w.Write([]byte(`{"issuer":"` + bigURL + `","jwks_uri":"` + o.issuer.URL + `/jwks","pad":"` + strings.Repeat("a", oneMiB) + `"}`))
+			return
+		}
+		// Valid JWKS holding the issuer's real key, padded past 1 MiB.
+		jwks := strings.TrimSuffix(string(o.issuer.JWKSJSON()), "}")
+		w.Write([]byte(jwks + `,"pad":"` + strings.Repeat("a", oneMiB) + `"}`))
+	}))
+	defer bigSrv.Close()
+	bigURL = bigSrv.URL
+	bigPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: bigSrv.Certificate().Raw})
+	bothCA := testcerts.WriteFile(t, t.TempDir(), "ca.pem", append(append([]byte(nil), o.issuer.PEM...), bigPEM...))
+	bigAuth := newOIDCAuth(&oidcConfig{JWTProviders: []oidcProviderConfig{{
+		Name: "big", Issuer: bigSrv.URL, Audiences: []string{"ate-env-api"}, CertificateAuthorityFile: bothCA,
+	}}}, o.clock.now)
+	bigTok := o.issuer.Sign(t, fakeoidc.RSAKey, map[string]any{
+		"iss": bigSrv.URL, "aud": "ate-env-api", "sub": testSubject,
+		"iat": o.clock.now().Unix(), "exp": o.clock.now().Add(time.Hour).Unix(),
+	})
+	if p, _ := bigAuth.verify(context.Background(), bigTok); p != "" {
+		t.Errorf("oversized discovery verified as %q, want refusal", p)
+	}
+
+	// 2. Oversized JWKS (> 1 MiB) from a valid discovery document is refused
+	// even when it holds the valid signing key.
+	o.issuer.SetDocument("", bigSrv.URL+"/jwks")
+	o.auth = newOIDCAuth(&oidcConfig{JWTProviders: []oidcProviderConfig{{
+		Name: "cluster", Issuer: o.issuer.URL, Audiences: []string{"ate-env-api"}, CertificateAuthorityFile: bothCA,
+	}}}, o.clock.now)
+	o.wantRefused(t, "oversized JWKS", fakeoidc.RSAKey, "no keys yet")
+
+	// 3. Default fetch timeout is 10 s and bounds a slow discovery response.
+	release := make(chan struct{})
+	defer close(release)
+	var slowHits atomic.Int32
+	canceled := make(chan struct{}, 1)
+	slowSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		slowHits.Add(1)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			select {
+			case canceled <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	defer slowSrv.Close()
+	slowCA := testcerts.WriteFile(t, t.TempDir(), "slow-ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: slowSrv.Certificate().Raw}))
+	slowAuth := newOIDCAuth(&oidcConfig{JWTProviders: []oidcProviderConfig{{
+		Name: "slow", Issuer: slowSrv.URL, Audiences: []string{"ate-env-api"}, CertificateAuthorityFile: slowCA,
+	}}}, o.clock.now)
+	if got := slowAuth.providers[slowSrv.URL].fetchTimeout; got != 10*time.Second {
+		t.Fatalf("default fetchTimeout = %s, want 10s", got)
+	}
+	slowAuth.providers[slowSrv.URL].fetchTimeout = 50 * time.Millisecond
+	start := time.Now()
+	if p, _ := slowAuth.verify(context.Background(), o.issuer.Sign(t, fakeoidc.RSAKey, map[string]any{
+		"iss": slowSrv.URL, "aud": "ate-env-api", "sub": testSubject,
+		"iat": o.clock.now().Unix(), "exp": o.clock.now().Add(time.Hour).Unix(),
+	})); p != "" {
+		t.Errorf("timed-out discovery verified as %q, want refusal", p)
+	}
+	if slowHits.Load() != 1 {
+		t.Errorf("slow discovery hits = %d, want 1", slowHits.Load())
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("fetch timeout took %s, want ~50ms", d)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Error("slow server request context was not canceled by fetch timeout")
+	}
+
+	// 4. Validly signed oversized tokens (> 16 KiB) are refused before parsing
+	// in both verify and isProviderToken.
+	const sixteenKiB = 16 << 10
+	o2 := newOIDCTest(t, nil)
+	o2.wantPass(t, "warm keys", fakeoidc.RSAKey)
+	oversized := o2.issuer.Sign(t, fakeoidc.RSAKey, map[string]any{
+		"iss": o2.issuer.URL, "aud": "ate-env-api", "sub": testSubject,
+		"iat": o2.clock.now().Unix(), "exp": o2.clock.now().Add(time.Hour).Unix(),
+		"pad": strings.Repeat("a", sixteenKiB),
+	})
+	if len(oversized) <= sixteenKiB {
+		t.Fatalf("oversized token len = %d, want > %d", len(oversized), sixteenKiB)
+	}
+	if p, reason := o2.auth.verify(context.Background(), oversized); p != "" || !strings.Contains(reason, "size limit") {
+		t.Errorf("verify(oversized) = (%q, %q), want refusal with size limit", p, reason)
+	}
+	if o2.auth.isProviderToken("Bearer " + oversized) {
+		t.Error("isProviderToken accepted a validly signed oversized token")
 	}
 }
 
@@ -339,15 +466,21 @@ func TestCA27OIDCConfigValidation(t *testing.T) {
 		"no providers":           {`jwtProviders: []`, "at least one provider"},
 		"unknown top field":      {"jwtProviders: []\nextra: 1", "unknown field"},
 		"unknown provider field": {"jwtProviders:\n- {name: a, issuer: 'https://a', audiences: [x], claims: {}}", "unknown field"},
+		"case-wrong top field":   {"jwtproviders:\n- {name: a, issuer: 'https://a', audiences: [x]}", "unknown field"},
+		"case-wrong name field":  {"jwtProviders:\n- {name: a, Name: b, issuer: 'https://a', audiences: [x]}", "unknown field"},
+		"second YAML document":   {"jwtProviders:\n- {name: a, issuer: 'https://a', audiences: [x]}\n---\njwtProviders: []\n", "more than one YAML document"},
 		"no name":                {"jwtProviders:\n- {issuer: 'https://a', audiences: [x]}", "name is required"},
-		"colon in name":          {"jwtProviders:\n- {name: 'a:b', issuer: 'https://a', audiences: [x]}", "':' or '*'"},
-		"star in name":           {"jwtProviders:\n- {name: 'a*', issuer: 'https://a', audiences: [x]}", "':' or '*'"},
+		"colon in name":          {"jwtProviders:\n- {name: 'a:b', issuer: 'https://a', audiences: [x]}", "letters, digits"},
+		"star in name":           {"jwtProviders:\n- {name: 'a*', issuer: 'https://a', audiences: [x]}", "letters, digits"},
+		"slash in name":          {"jwtProviders:\n- {name: 'a/b', issuer: 'https://a', audiences: [x]}", "letters, digits"},
+		"space in name":          {"jwtProviders:\n- {name: 'a b', issuer: 'https://a', audiences: [x]}", "letters, digits"},
 		"duplicate name":         {"jwtProviders:\n- {name: a, issuer: 'https://a', audiences: [x]}\n- {name: a, issuer: 'https://b', audiences: [x]}", "not unique"},
 		"duplicate issuer":       {"jwtProviders:\n- {name: a, issuer: 'https://a', audiences: [x]}\n- {name: b, issuer: 'https://a', audiences: [x]}", "not unique"},
 		"http issuer":            {"jwtProviders:\n- {name: a, issuer: 'http://a', audiences: [x]}", "https URL"},
 		"issuer without host":    {"jwtProviders:\n- {name: a, issuer: 'https:///p', audiences: [x]}", "https URL"},
 		"issuer with query":      {"jwtProviders:\n- {name: a, issuer: 'https://a?x=1', audiences: [x]}", "https URL"},
 		"issuer with fragment":   {"jwtProviders:\n- {name: a, issuer: 'https://a#f', audiences: [x]}", "https URL"},
+		"issuer empty fragment":  {"jwtProviders:\n- {name: a, issuer: 'https://a/p#', audiences: [x]}", "https URL"},
 		"issuer with user":       {"jwtProviders:\n- {name: a, issuer: 'https://u@a', audiences: [x]}", "https URL"},
 		"no audiences":           {"jwtProviders:\n- {name: a, issuer: 'https://a'}", "at least one audience"},
 		"empty audience":         {"jwtProviders:\n- {name: a, issuer: 'https://a', audiences: ['']}", "empty audience"},
@@ -356,6 +489,9 @@ func TestCA27OIDCConfigValidation(t *testing.T) {
 		if _, err := parseOIDCConfig([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s: err = %v, want %q", name, err, tc.want)
 		}
+	}
+	if _, err := parseOIDCConfig([]byte("---\njwtProviders:\n- {name: cluster.1_a-b, issuer: 'https://a', audiences: [x]}\n")); err != nil {
+		t.Errorf("valid config with leading ---: %v", err)
 	}
 	if _, err := NewOIDCAuthFromFile(filepath.Join(t.TempDir(), "missing.yaml")); err == nil {
 		t.Errorf("missing file: no error")

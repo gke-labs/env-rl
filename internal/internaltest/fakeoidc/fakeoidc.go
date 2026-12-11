@@ -78,14 +78,14 @@ func New(t testing.TB) *Issuer {
 	return i
 }
 
-// AddKey makes a key for alg (RS256 or ES256) with kid, and publishes it in
+// AddKey makes a key for alg (RS256, RS384 or ES256) with kid, and publishes it in
 // the JWKS when publish is set.
 func (i *Issuer) AddKey(t testing.TB, kid string, alg jose.SignatureAlgorithm, publish bool) {
 	t.Helper()
 	var key any
 	var err error
 	switch alg {
-	case jose.RS256:
+	case jose.RS256, jose.RS384:
 		key, err = rsa.GenerateKey(rand.Reader, 2048)
 	case jose.ES256:
 		key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -204,6 +204,23 @@ func (i *Issuer) serveDiscovery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	json.NewEncoder(w).Encode(doc)
+}
+
+// JWKSJSON returns the current published JWKS document as JSON.
+func (i *Issuer) JWKSJSON() []byte {
+	i.mu.Lock()
+	var keys []any
+	for kid, k := range i.keys {
+		if i.published[kid] {
+			keys = append(keys, k.Public())
+		}
+	}
+	for _, raw := range i.extra {
+		keys = append(keys, raw)
+	}
+	i.mu.Unlock()
+	b, _ := json.Marshal(map[string]any{"keys": keys})
+	return b
 }
 
 func (i *Issuer) serveJWKS(w http.ResponseWriter, r *http.Request) {

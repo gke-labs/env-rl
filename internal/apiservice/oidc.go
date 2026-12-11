@@ -15,12 +15,15 @@
 package apiservice
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -35,6 +38,7 @@ import (
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/json"
 	"github.com/go-jose/go-jose/v4/jwt"
+	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
 )
 
@@ -57,6 +61,10 @@ const (
 	oidcSkew = 60 * time.Second
 	// oidcMaxBody bounds a discovery document and a JWKS.
 	oidcMaxBody = 1 << 20
+	// maxOIDCTokenBytes bounds a bearer JWT before base64 and JSON decoding.
+	maxOIDCTokenBytes = 16 << 10
+	// maxOIDCSubjectBytes bounds sub, matching maxSPIFFEIDLen.
+	maxOIDCSubjectBytes = 2048
 )
 
 // oidcAlgorithms are the signature algorithms a token may use. go-jose
@@ -86,6 +94,12 @@ type oidcProviderConfig struct {
 // parseOIDCConfig parses and checks an -oidc-config-file (CA-27). It does
 // no I/O.
 func parseOIDCConfig(b []byte) (*oidcConfig, error) {
+	if err := checkSingleOIDCYAMLDoc(b); err != nil {
+		return nil, err
+	}
+	if err := checkExactOIDCKeys(b); err != nil {
+		return nil, err
+	}
 	var cfg oidcConfig
 	if err := yaml.UnmarshalStrict(b, &cfg); err != nil {
 		return nil, fmt.Errorf("parsing: %w", err)
@@ -100,14 +114,14 @@ func parseOIDCConfig(b []byte) (*oidcConfig, error) {
 		switch {
 		case p.Name == "":
 			return nil, fmt.Errorf("%s.name is required", field)
-		case strings.ContainsAny(p.Name, ":*"):
-			return nil, fmt.Errorf("%s.name %q must not hold ':' or '*'", field, p.Name)
+		case !validOIDCProviderName(p.Name):
+			return nil, fmt.Errorf("%s.name %q must use only letters, digits, '.', '-' or '_'", field, p.Name)
 		case names[p.Name]:
 			return nil, fmt.Errorf("%s.name %q is not unique", field, p.Name)
 		}
 		names[p.Name] = true
 		u, err := url.Parse(p.Issuer)
-		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(p.Issuer, "?#") {
 			return nil, fmt.Errorf("%s.issuer %q must be an https URL without user info, query or fragment", field, p.Issuer)
 		}
 		if issuers[p.Issuer] {
@@ -127,6 +141,96 @@ func parseOIDCConfig(b []byte) (*oidcConfig, error) {
 		}
 	}
 	return &cfg, nil
+}
+
+func validOIDCProviderName(name string) bool {
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func validOIDCSubject(sub string) bool {
+	if sub == "" || len(sub) > maxOIDCSubjectBytes {
+		return false
+	}
+	for i := 0; i < len(sub); i++ {
+		if sub[i] < 0x20 || sub[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// checkSingleOIDCYAMLDoc reports an error when data holds more than one YAML
+// document, because sigs.k8s.io/yaml reads only the first.
+func checkSingleOIDCYAMLDoc(data []byte) error {
+	trimmed := bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	r := k8syaml.NewYAMLReader(bufio.NewReader(bytes.NewReader(trimmed)))
+	docs := 0
+	for {
+		doc, err := r.Read()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("parsing: %w", err)
+		}
+		j, err := yaml.YAMLToJSONStrict(doc)
+		if err != nil {
+			// Let yaml.UnmarshalStrict report syntax errors on the first document.
+			if docs == 0 {
+				return nil
+			}
+			return errors.New("config file holds more than one YAML document")
+		}
+		if string(bytes.TrimSpace(j)) == "null" {
+			continue
+		}
+		docs++
+		if docs > 1 {
+			return errors.New("config file holds more than one YAML document")
+		}
+	}
+}
+
+// checkExactOIDCKeys rejects keys whose case differs from the schema, which
+// encoding/json would otherwise match without case.
+func checkExactOIDCKeys(data []byte) error {
+	j, err := yaml.YAMLToJSONStrict(data)
+	if err != nil {
+		return fmt.Errorf("parsing: %w", err)
+	}
+	var raw map[string]any
+	if err := stdjson.Unmarshal(j, &raw); err != nil {
+		return nil
+	}
+	for k := range raw {
+		if k != "jwtProviders" {
+			return fmt.Errorf("parsing: unknown field %q", k)
+		}
+	}
+	providers, ok := raw["jwtProviders"].([]any)
+	if !ok {
+		return nil
+	}
+	for _, item := range providers {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		for k := range m {
+			switch k {
+			case "name", "issuer", "audiences", "certificateAuthorityFile", "discoveryTokenFile":
+			default:
+				return fmt.Errorf("parsing: unknown field %q", k)
+			}
+		}
+	}
+	return nil
 }
 
 // OIDCAuth verifies OIDC ID tokens for the Authenticator, with the
@@ -156,7 +260,7 @@ func NewOIDCAuthFromFile(path string) (*OIDCAuth, error) {
 func newOIDCAuth(cfg *oidcConfig, now func() time.Time) *OIDCAuth {
 	a := &OIDCAuth{providers: map[string]*oidcProvider{}, now: now}
 	for _, p := range cfg.JWTProviders {
-		a.providers[p.Issuer] = &oidcProvider{cfg: p, now: now}
+		a.providers[p.Issuer] = &oidcProvider{cfg: p, now: now, fetchTimeout: oidcFetchTimeout}
 	}
 	return a
 }
@@ -166,6 +270,9 @@ func newOIDCAuth(cfg *oidcConfig, now func() time.Time) *OIDCAuth {
 // holds no part of raw beyond a configured provider name, so the refusal
 // log's per-reason map stays small.
 func (a *OIDCAuth) verify(ctx context.Context, raw string) (principal, reason string) {
+	if len(raw) > maxOIDCTokenBytes {
+		return "", "a bearer token above the size limit"
+	}
 	tok, err := jwt.ParseSigned(raw, oidcAlgorithms)
 	if err != nil || len(tok.Headers) != 1 {
 		return "", "a bearer token that is not an RS256 or ES256 JWT"
@@ -208,8 +315,8 @@ func (a *OIDCAuth) verify(ctx context.Context, raw string) (principal, reason st
 	if err != nil {
 		return "", fmt.Sprintf("a JWT of OIDC provider %q: %v", p.cfg.Name, err)
 	}
-	if claims.Subject == "" {
-		return "", fmt.Sprintf("a JWT of OIDC provider %q without sub", p.cfg.Name)
+	if !validOIDCSubject(claims.Subject) {
+		return "", fmt.Sprintf("a JWT of OIDC provider %q with a missing or invalid sub", p.cfg.Name)
 	}
 	return oidcPrincipalPrefix + p.cfg.Name + ":" + claims.Subject, ""
 }
@@ -224,6 +331,11 @@ func (a *OIDCAuth) isProviderToken(value string) bool {
 	raw, ok := bearerToken(value)
 	if !ok {
 		raw = strings.TrimSpace(value)
+	}
+	// verify refuses tokens above maxOIDCTokenBytes too, so an oversized header
+	// cannot authenticate to ate-env-api.
+	if len(raw) > maxOIDCTokenBytes {
+		return false
 	}
 	parts := strings.Split(raw, ".")
 	if len(parts) != 3 {
@@ -254,8 +366,9 @@ func (a *OIDCAuth) isProviderToken(value string) bool {
 
 // oidcProvider holds the keys of one provider and refreshes them.
 type oidcProvider struct {
-	cfg oidcProviderConfig
-	now func() time.Time
+	cfg          oidcProviderConfig
+	now          func() time.Time
+	fetchTimeout time.Duration
 
 	mu        sync.Mutex
 	keys      []jose.JSONWebKey
@@ -418,7 +531,11 @@ func (p *oidcProvider) httpClient() (*http.Client, error) {
 // getJSON GETs u within 10 seconds, with the discovery token when the
 // provider has one, read now, and decodes the 200 answer into out.
 func (p *oidcProvider) getJSON(client *http.Client, u string, out any) error {
-	ctx, cancel := context.WithTimeout(context.Background(), oidcFetchTimeout)
+	timeout := p.fetchTimeout
+	if timeout <= 0 {
+		timeout = oidcFetchTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {

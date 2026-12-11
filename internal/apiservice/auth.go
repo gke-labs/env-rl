@@ -393,20 +393,19 @@ func (a *Authenticator) CheckCapability(capability, atespace, id string, port in
 // comparisons run in constant time. It also refuses a JWT whose iss and aud
 // match an OIDC provider, read without a signature check (CA-35).
 func (a *Authenticator) CheckForwardedAuthorization(value string) error {
+	if a.token != nil {
+		want, err := a.token.expectedToken()
+		if err != nil {
+			log.Printf("apiservice: verifying a forwarded Authorization: %v", err)
+			return errVerify
+		}
+		bearer, _ := bearerToken(value)
+		if subtle.ConstantTimeCompare([]byte(bearer), []byte(want)) == 1 ||
+			subtle.ConstantTimeCompare([]byte(strings.TrimSpace(value)), []byte(want)) == 1 {
+			return errUnauthenticated
+		}
+	}
 	if a.oidc != nil && a.oidc.isProviderToken(value) {
-		return errUnauthenticated
-	}
-	if a.token == nil {
-		return nil
-	}
-	want, err := a.token.expectedToken()
-	if err != nil {
-		log.Printf("apiservice: verifying a forwarded Authorization: %v", err)
-		return errVerify
-	}
-	bearer, _ := bearerToken(value)
-	if subtle.ConstantTimeCompare([]byte(bearer), []byte(want)) == 1 ||
-		subtle.ConstantTimeCompare([]byte(strings.TrimSpace(value)), []byte(want)) == 1 {
 		return errUnauthenticated
 	}
 	return nil

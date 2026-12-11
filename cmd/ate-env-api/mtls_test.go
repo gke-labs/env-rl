@@ -191,7 +191,7 @@ func callAuth(t *testing.T, addr string, tlsCfg *tls.Config, header map[string]s
 		gctx = metadata.AppendToOutgoingContext(ctx, "authorization", v)
 	}
 	_, err = ateenvv1alpha.NewEnvironmentServiceClient(conn).GetServerInfo(gctx, &ateenvv1alpha.GetServerInfoRequest{})
-	if c := status.Code(err); c != codes.OK && c != codes.Unauthenticated {
+	if c := status.Code(err); c != codes.OK && c != codes.Unauthenticated && c != codes.PermissionDenied {
 		t.Fatalf("gRPC GetServerInfo: %v", err)
 	}
 	out["grpc"] = status.Code(err).String()
