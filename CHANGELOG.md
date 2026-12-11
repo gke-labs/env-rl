@@ -471,7 +471,7 @@ user needs to know across them.
   `SUBSTRATE_ENV_TLS_CLIENT_CERT` file that is missing or does not parse
   raises `ValueError` when the provider is built, with the Python client's
   message. It failed the provider's first call before. A caller-owned
-  `client` is unchanged (docs/plans/nemo-gym, NG-36).
+  `client` is unchanged (docs/plans/nemo-gym, NG-36, NG-37).
 - Clients of `ate-env-api` (breaking for callers using `https://` against a
   plaintext server): the Go and Python clients, and the tools built on them
   (`ate-env`, `swebench-loader`, `bench`), dial TLS for an `https://` endpoint,

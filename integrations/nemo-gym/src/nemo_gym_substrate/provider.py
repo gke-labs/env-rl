@@ -329,7 +329,7 @@ class ConnectionConfig:
         base = self.endpoint_url or self.api_url
         return base if "://" in base else f"http://{base}"
 
-    def check_tls(self, *, check_api_url: bool) -> None:
+    def check_tls(self, *, owns_client: bool) -> None:
         """With a SUBSTRATE_ENV_TLS_* variable set, ``api_url`` (when the
         provider opens the client) and the endpoint base must be https, so a
         forgotten scheme does not send the token in plaintext. It also reads
@@ -339,7 +339,7 @@ class ConnectionConfig:
         if not set_envs:
             return
         urls = {"endpoint_url" if self.endpoint_url else "api_url": self.endpoint_base()}
-        if check_api_url:
+        if owns_client:
             urls["api_url"] = self.api_url
         for key, url in urls.items():
             if not url.startswith("https://"):
@@ -347,7 +347,7 @@ class ConnectionConfig:
                     f"sandbox.substrate.connection.{key} {url!r}: an https:// URL is required "
                     f"with {', '.join(set_envs)}"
                 )
-        if check_api_url:
+        if owns_client:
             # The checks and errors of Client, without a channel: the client
             # opens lazily, and a grpc.aio channel needs an event loop.
             tls_context_from_env(self.api_url)
@@ -500,7 +500,7 @@ class SubstrateSandboxProvider:
         # Sent on the gRPC calls of a client the provider opens and on each
         # endpoint() request; a caller-owned client keeps its own token.
         self._auth_token = self._connection.resolve_auth_token()
-        self._connection.check_tls(check_api_url=client is None)
+        self._connection.check_tls(owns_client=client is None)
         # Parking state per sandbox id, made on first use and dropped on close;
         # the park tasks, so aclose() can wait for them; the mode idle parks
         # use, None under the `never` policy. An ate-env-api that predates
