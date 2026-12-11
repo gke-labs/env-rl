@@ -38,12 +38,16 @@ ENV_API = "SUBSTRATE_ENV_API"
 ENV_AUTH_TOKEN = "SUBSTRATE_ENV_AUTH_TOKEN"
 ENV_ATESPACE = "SUBSTRATE_ENV_ATESPACE"
 ENV_TEMPLATES = "SUBSTRATE_ENV_E2B_TEMPLATES"
+ENV_TLS_CA_FILE = "SUBSTRATE_ENV_TLS_CA_FILE"
+ENV_TLS_SERVER_NAME = "SUBSTRATE_ENV_TLS_SERVER_NAME"
+ENV_TLS_CLIENT_CERT = "SUBSTRATE_ENV_TLS_CLIENT_CERT"
 # What ate_env_rl reads for an https:// endpoint (caller-auth CA-12).
 ENV_TLS = (
-    "SUBSTRATE_ENV_TLS_CA_FILE",
-    "SUBSTRATE_ENV_TLS_SERVER_NAME",
-    "SUBSTRATE_ENV_TLS_CLIENT_CERT",
+    ENV_TLS_CA_FILE,
+    ENV_TLS_SERVER_NAME,
+    ENV_TLS_CLIENT_CERT,
 )
+_PEM_BLOCK = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----.*?-----END \1-----\r?\n?", re.DOTALL)
 
 # The template that integrations/e2b/hack/base-template.sh prints.
 DEFAULT_BASE_TEMPLATE = "e2b-base"
@@ -143,9 +147,10 @@ class Settings:
             allow_all=_parse_internet_access(os.environ.get(ENV_INTERNET_ACCESS, "")),
             tls_env=tuple(os.environ.get(name, "").strip() for name in ENV_TLS),
         )
-        # A TLS variable with a plaintext endpoint, or a file that does not
-        # load, creates nothing.
-        settings.ssl_context()
+        # A TLS variable with a plaintext endpoint or sandbox_url, a client
+        # certificate with a caller token (CA-14), or a file that does not load
+        # raises before any call, without building a full SSLContext.
+        _validate_tls(settings.endpoint, settings.sandbox_url, settings.token, settings.tls_env)
         return settings
 
     @property
@@ -157,10 +162,13 @@ class Settings:
         """A new context for one HTTP client, from SUBSTRATE_ENV_TLS_*; None for plaintext.
 
         New on each call: httpx sets its ALPN protocols on the context it gets.
-        Raises as ate_env_rl.Client does for the variables.
+        Built from sandbox_url, so an https:// sandbox_url verifies against
+        the configured roots or system roots even when the API endpoint differs,
+        and a plaintext sandbox_url with TLS variables raises. Raises as
+        ate_env_rl.Client does for the variables.
         """
         try:
-            return tls_context_from_env(self.endpoint)
+            return tls_context_from_env(self.sandbox_url)
         except ValueError as e:
             raise InvalidArgumentException(f"{e}; see {DOC}") from e
 
@@ -190,7 +198,11 @@ class Settings:
         return self.templates.get(E2B_DEFAULT_TEMPLATE, DEFAULT_BASE_TEMPLATE)
 
     def with_sandbox_url(self, sandbox_url: str | None) -> Settings:
-        return replace(self, sandbox_url=sandbox_url) if sandbox_url else self
+        if not sandbox_url:
+            return self
+        updated = replace(self, sandbox_url=sandbox_url)
+        _validate_tls(updated.endpoint, updated.sandbox_url, updated.token, updated.tls_env)
+        return updated
 
     def proxy_headers(self, env_id: str) -> dict[str, str]:
         """The headers that route an envd request through the port proxy."""
@@ -205,6 +217,50 @@ class Settings:
             # The proxy checks and removes it; envd never sees the API token.
             headers["X-Env-Authorization"] = f"Bearer {self.token}"
         return headers
+
+
+def _read_tls_file(var: str, path: str) -> bytes:
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError as e:
+        raise InvalidArgumentException(f"ate_env_rl: reading {var} {path}: {e}; see {DOC}") from e
+
+
+def _validate_tls(
+    endpoint: str, sandbox_url: str, token: str | None, tls_env: tuple[str, ...]
+) -> None:
+    """Checks SUBSTRATE_ENV_TLS_* against the endpoints, the token, and the files."""
+    set_vars = [name for name, val in zip(ENV_TLS, tls_env, strict=True) if val]
+    if set_vars:
+        for url in (endpoint, sandbox_url):
+            if not url.startswith("https://"):
+                raise InvalidArgumentException(
+                    f"ate_env_rl: an https:// endpoint is required with {', '.join(set_vars)}, "
+                    f"got {url!r}; see {DOC}"
+                )
+    ca_file, _, client_cert = tls_env
+    if token and client_cert:
+        raise InvalidArgumentException(
+            f"{ENV_TLS_CLIENT_CERT} and {ENV_AUTH_TOKEN} cannot both be set: ate-env-api "
+            f"refuses a request with a client certificate and an API credential (CA-14); see {DOC}"
+        )
+    if ca_file:
+        data = _read_tls_file(ENV_TLS_CA_FILE, ca_file)
+        if not any(m.group(1) == b"CERTIFICATE" for m in _PEM_BLOCK.finditer(data)):
+            raise InvalidArgumentException(
+                f"ate_env_rl: {ENV_TLS_CA_FILE} {ca_file} holds no PEM certificate; see {DOC}"
+            )
+    if client_cert:
+        data = _read_tls_file(ENV_TLS_CLIENT_CERT, client_cert)
+        kinds = [m.group(1) for m in _PEM_BLOCK.finditer(data)]
+        keys = [k for k in kinds if k.endswith(b"PRIVATE KEY")]
+        certs = [k for k in kinds if k == b"CERTIFICATE"]
+        if len(keys) != 1 or not certs:
+            raise InvalidArgumentException(
+                f"ate_env_rl: {ENV_TLS_CLIENT_CERT} {client_cert} must hold one PEM private key "
+                f"and its certificate chain; see {DOC}"
+            )
 
 
 def _parse_wake_wait(raw: str) -> int:

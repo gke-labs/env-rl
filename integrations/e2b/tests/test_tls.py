@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import socket
 import ssl
 import subprocess
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,6 +72,7 @@ def pki(tmp_path_factory) -> dict[str, Path]:
     )  # fmt: skip
     for name, ext in (
         ("server", f"subjectAltName=DNS:{SERVER_NAME}\nextendedKeyUsage=serverAuth\n"),
+        ("localhost", "subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n"),
         ("other", f"subjectAltName=DNS:{OTHER_NAME}\nextendedKeyUsage=serverAuth\n"),
         ("client", "subjectAltName=URI:spiffe://cluster.local/ns/rl/sa/trainer\nextendedKeyUsage=clientAuth\n"),
     ):
@@ -87,8 +90,12 @@ def pki(tmp_path_factory) -> dict[str, Path]:
     (d / "client-bundle.pem").write_bytes(
         (d / "client.key").read_bytes() + (d / "client.pem").read_bytes()
     )
-    return {name: d / f"{name}.pem" for name in ("ca", "server", "other", "client-bundle")} | {
+    return {
+        name: d / f"{name}.pem"
+        for name in ("ca", "server", "localhost", "other", "client-bundle")
+    } | {
         "server.key": d / "server.key",
+        "localhost.key": d / "localhost.key",
         "other.key": d / "other.key",
     }
 
@@ -132,8 +139,10 @@ def tls_ate(pki, clean, request, monkeypatch) -> Iterator[TlsAte]:
     """A fake whose listeners serve TLS. The parameter: whether gRPC and the
     proxy require a client certificate, and the proxy's certificate."""
     grpc_mtls, http_mtls, http_cert = getattr(request, "param", (False, False, "server"))
+    # CA-14: ate-env-api refuses a client certificate with a caller token.
+    require_token = None if (grpc_mtls or http_mtls) else TOKEN
     with serve(
-        FakeAteEnv(require_token=TOKEN),
+        FakeAteEnv(require_token=require_token),
         _server_credentials(pki, grpc_mtls),
         _http_context(pki, http_mtls, http_cert),
     ) as (target, url, state):
@@ -165,12 +174,29 @@ def test_e2b84_https_grpc_uses_the_tls_ca_file_and_server_name(tls_ate, pki, mon
 @pytest.mark.parametrize("tls_ate", [(True, False, "server")], indirect=True, ids=["mtls"])
 def test_e2b84_https_grpc_presents_the_tls_client_cert(tls_ate, pki, monkeypatch):
     """E2B-84: SUBSTRATE_ENV_TLS_CLIENT_CERT is the client certificate of the gRPC channel."""
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
     monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(pki["ca"]))
     monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", SERVER_NAME)
     with pytest.raises(SandboxException):
         Sandbox.get_info(ENV_ID, request_timeout=10)
     monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", str(pki["client-bundle"]))
     assert Sandbox.get_info(ENV_ID, request_timeout=10).sandbox_id == ENV_ID
+
+
+def test_e2b84_client_cert_and_auth_token_together_are_refused(tls_ate, pki, monkeypatch):
+    """E2B-84: SUBSTRATE_ENV_TLS_CLIENT_CERT and SUBSTRATE_ENV_AUTH_TOKEN together fail before any call (CA-14)."""
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(pki["ca"]))
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", SERVER_NAME)
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", str(pki["client-bundle"]))
+    for call in (
+        lambda: Sandbox.create(sandbox_url=tls_ate.url, request_timeout=10),
+        lambda: Sandbox.get_info(ENV_ID, request_timeout=10),
+        lambda: Sandbox.kill(ENV_ID, request_timeout=10),
+    ):
+        with pytest.raises(InvalidArgumentException, match="CA-14"):
+            call()
+    assert tls_ate.state.creates == []
+    assert tls_ate.state.requests == []
 
 
 @pytest.mark.parametrize("var", TLS_VARS)
@@ -236,16 +262,118 @@ def test_e2b85_envd_requests_check_the_server_name(tls_ate, pki, monkeypatch):
 @pytest.mark.parametrize("tls_ate", [(False, True, "server")], indirect=True, ids=["mtls"])
 def test_e2b85_envd_requests_present_the_tls_client_cert(tls_ate, pki, monkeypatch):
     """E2B-85: SUBSTRATE_ENV_TLS_CLIENT_CERT is the client certificate of the envd requests."""
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
     _trust(pki, monkeypatch)
-    # Only the port proxy asks for a client certificate. Its TLS 1.3 alert
-    # can come after a reset of the connection, which the wait tries again.
-    with pytest.raises(SandboxException, match="CERTIFICATE_REQUIRED"):
-        Sandbox.create(sandbox_url=tls_ate.url, request_timeout=20)
+    # Only the port proxy asks for a client certificate. Its TLS 1.3 alert can
+    # arrive as a broken pipe/EOF after the handshake, which retries until the
+    # deadline and names the TLS variables in the TimeoutException.
+    with pytest.raises(SandboxException) as raised:
+        Sandbox.create(sandbox_url=tls_ate.url, request_timeout=2)
+    msg = str(raised.value)
+    assert "CERTIFICATE_REQUIRED" in msg or "SUBSTRATE_ENV_TLS_CLIENT_CERT" in msg
     assert tls_ate.state.requests == []
     assert len(tls_ate.state.deletes) == 1
     monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", str(pki["client-bundle"]))
     sandbox = Sandbox.create(sandbox_url=tls_ate.url, request_timeout=20)
     assert ("GET", "/health", sandbox.sandbox_id) in tls_ate.state.requests
+
+
+@pytest.mark.parametrize("var", TLS_VARS)
+def test_e2b85_a_plaintext_sandbox_url_with_a_tls_variable_is_refused(
+    tls_ate, pki, var, monkeypatch
+):
+    """E2B-85: a plaintext sandbox_url with a SUBSTRATE_ENV_TLS_* variable raises
+    InvalidArgumentException before any call and sends no token to the plaintext proxy."""
+    values = {
+        "SUBSTRATE_ENV_TLS_CA_FILE": str(pki["ca"]),
+        "SUBSTRATE_ENV_TLS_SERVER_NAME": SERVER_NAME,
+        "SUBSTRATE_ENV_TLS_CLIENT_CERT": str(pki["client-bundle"]),
+    }
+    if var == "SUBSTRATE_ENV_TLS_CLIENT_CERT":
+        monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    with serve(FakeAteEnv(require_token=TOKEN)) as (_plain_target, plain_url, plain_state):
+        monkeypatch.setenv(var, values[var])
+        with pytest.raises(InvalidArgumentException, match=rf"https:// endpoint is required with {var}"):
+            Sandbox.create(sandbox_url=plain_url, request_timeout=10)
+        assert plain_state.requests == []
+        assert plain_state.header_values == []
+        assert tls_ate.state.creates == []
+
+        # Per-call sandbox_url override on an existing TLS sandbox refuses too.
+        monkeypatch.delenv(var)
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", TOKEN)
+        _trust(pki, monkeypatch)
+        sandbox = Sandbox.create(sandbox_url=tls_ate.url, request_timeout=20)
+        with pytest.raises(
+            InvalidArgumentException,
+            match=r"https:// endpoint is required with SUBSTRATE_ENV_TLS_CA_FILE, SUBSTRATE_ENV_TLS_SERVER_NAME",
+        ):
+            sandbox.connect(sandbox_url=plain_url, request_timeout=10)
+        assert plain_state.requests == []
+        assert plain_state.header_values == []
+
+
+@pytest.mark.parametrize("tls_ate", [(False, False, "localhost")], indirect=True, ids=["localhost"])
+def test_e2b85_http_api_with_https_sandbox_url_uses_system_roots(tls_ate, pki, monkeypatch):
+    """E2B-85: with an http:// API endpoint and an https:// sandbox_url, envd
+    requests verify against Python's default store (system roots), not certifi."""
+    with serve(tls_ate.state) as (plain_target, _plain_url, _plain_state):
+        monkeypatch.setenv("SUBSTRATE_ENV_API", f"http://{plain_target}")
+        ctx = Settings.from_env(tls_ate.url).ssl_context()
+        assert isinstance(ctx, ssl.SSLContext)
+        with pytest.raises(SandboxException, match="CERTIFICATE_VERIFY_FAILED"):
+            Sandbox.create(sandbox_url=tls_ate.url, request_timeout=10)
+        # SSL_CERT_FILE works only because Python's default store reads it (certifi ignores it).
+        monkeypatch.delenv("NIX_SSL_CERT_FILE", raising=False)
+        monkeypatch.setenv("SSL_CERT_FILE", str(pki["ca"]))
+        sandbox = Sandbox.create(sandbox_url=tls_ate.url, request_timeout=20)
+        assert ("GET", "/health", sandbox.sandbox_id) in tls_ate.state.requests
+
+
+def test_e2b85_deadline_after_transport_error_names_tls_vars(tls_ate, pki, monkeypatch):
+    """E2B-85: when an https:// health wait fails with a transport error until the
+    deadline (such as a broken pipe on a refused cert), TimeoutException names the TLS vars."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(16)
+    port = sock.getsockname()[1]
+    stop = threading.Event()
+
+    def _drop_connections() -> None:
+        sock.settimeout(0.1)
+        while not stop.is_set():
+            try:
+                conn, _ = sock.accept()
+                conn.close()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+
+    thread = threading.Thread(target=_drop_connections, daemon=True)
+    thread.start()
+    try:
+        _trust(pki, monkeypatch)
+        with pytest.raises(TimeoutException) as raised:
+            Sandbox.create(sandbox_url=f"https://127.0.0.1:{port}", request_timeout=0.6)
+        msg = str(raised.value)
+        assert "envd's /health answered last:" in msg
+        assert "SUBSTRATE_ENV_TLS_CA_FILE" in msg
+        assert "SUBSTRATE_ENV_TLS_SERVER_NAME" in msg
+        assert "SUBSTRATE_ENV_TLS_CLIENT_CERT" in msg
+
+        # Control: plaintext sandbox_url does not add the TLS hint.
+        with serve(FakeAteEnv(require_token=TOKEN)) as (plain_target, _url, _state):
+            monkeypatch.delenv("SUBSTRATE_ENV_TLS_CA_FILE")
+            monkeypatch.delenv("SUBSTRATE_ENV_TLS_SERVER_NAME")
+            monkeypatch.setenv("SUBSTRATE_ENV_API", f"http://{plain_target}")
+            with pytest.raises(TimeoutException) as plain_raised:
+                Sandbox.create(sandbox_url=f"http://127.0.0.1:{port}", request_timeout=0.6)
+            assert "SUBSTRATE_ENV_TLS_CA_FILE" not in str(plain_raised.value)
+    finally:
+        stop.set()
+        sock.close()
+        thread.join(timeout=2)
 
 
 def test_e2b85_async_sandbox_over_tls(tls_ate, pki, monkeypatch):
@@ -279,6 +407,7 @@ def test_e2b84_an_upper_case_scheme_is_the_scheme(clean, monkeypatch):
 def test_e2b86_the_sdk_data_plane_keeps_its_own_transport(clean, pki, monkeypatch):
     """E2B-86: the SDK's data plane gets the https:// endpoint and the SDK's own
     transport; the class passes it no TLS variable and replaces no transport."""
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
     monkeypatch.setenv("SUBSTRATE_ENV_API", "https://127.0.0.1:7777")
     for var, value in zip(
         TLS_VARS, (pki["ca"], SERVER_NAME, pki["client-bundle"]), strict=True

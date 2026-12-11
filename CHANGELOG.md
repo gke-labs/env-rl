@@ -61,13 +61,19 @@ user needs to know across them.
 - `ate_env_e2b` works against an `ate-env-api` that serves TLS. For an
   `https://` `SUBSTRATE_ENV_API`, its gRPC channel and its own envd requests
   (`/health`, `/init`, the root check) read `SUBSTRATE_ENV_TLS_CA_FILE`,
-  `SUBSTRATE_ENV_TLS_SERVER_NAME` and `SUBSTRATE_ENV_TLS_CLIENT_CERT`. One of
-  them with a plaintext endpoint raises `InvalidArgumentException` and creates
-  nothing. Without them, its own envd requests verify against the system roots
-  instead of the `certifi` bundle. A TLS failure of an envd request raises
-  `SandboxException` at once. The SDK's data plane reads none of them: it needs the CA in the
-  system store (`SSL_CERT_FILE` on Linux) and a URL host on the certificate
-  (docs/plans/e2b-runtime-support, E2B-84 to E2B-86).
+  `SUBSTRATE_ENV_TLS_SERVER_NAME` and `SUBSTRATE_ENV_TLS_CLIENT_CERT`, as does
+  an `https://` `sandbox_url`. One of them with a plaintext endpoint or
+  `sandbox_url`, or `SUBSTRATE_ENV_TLS_CLIENT_CERT` with
+  `SUBSTRATE_ENV_AUTH_TOKEN` (`CA-14`), raises `InvalidArgumentException` and
+  creates nothing. Without them, its own envd requests verify against Python's
+  default store (system roots) instead of the `certifi` bundle. A server
+  certificate failure on an envd request raises `SandboxException` at once,
+  while a refused client certificate can fail either at once or at the deadline
+  (`TimeoutException`, naming the TLS variables on an `https://` URL after a
+  transport error). The SDK's data plane reads none of them and gets no access
+  from a client certificate: it needs the CA in the system store (system roots
+  plus the CA in `SSL_CERT_FILE` on Linux), the caller token, and a URL host
+  on the certificate (docs/plans/e2b-runtime-support, E2B-84 to E2B-86).
 - With `--enable-tracing`, the server span of each authenticated gRPC call
   carries the caller's principal as `enduser.id`: `token:static`,
   `mtls:<SPIFFE ID>` or `anonymous` (CA-37).

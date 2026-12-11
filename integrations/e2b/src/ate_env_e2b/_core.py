@@ -64,7 +64,15 @@ from e2b import (
 
 from ._metadata import PAUSED_STATUSES
 from ._network import ALLOW_ALL, Ask
-from ._settings import DOC, ENV_INTERNET_ACCESS, INTERNET_ACCESS_ALLOW_ALL, Settings
+from ._settings import (
+    DOC,
+    ENV_INTERNET_ACCESS,
+    ENV_TLS_CA_FILE,
+    ENV_TLS_CLIENT_CERT,
+    ENV_TLS_SERVER_NAME,
+    INTERNET_ACCESS_ALLOW_ALL,
+    Settings,
+)
 
 # The deadline of a call without a request_timeout. create, connect and pause
 # can pull an image, restore a snapshot or upload one; the others are one RPC,
@@ -102,14 +110,16 @@ def _tls_failure(settings: Settings, env_id: str, e: BaseException) -> SandboxEx
         return None
     return SandboxException(
         f"envd of {env_id}: TLS to {settings.sandbox_url} failed: {cause}. Check "
-        f"SUBSTRATE_ENV_TLS_CA_FILE, SUBSTRATE_ENV_TLS_SERVER_NAME and "
-        f"SUBSTRATE_ENV_TLS_CLIENT_CERT; see {DOC}"
+        f"{ENV_TLS_CA_FILE}, {ENV_TLS_SERVER_NAME} and {ENV_TLS_CLIENT_CERT}; see {DOC}"
     )
 
 # Prints the user of the process: "<uid> <name>".
 _WHOAMI = 'echo "$(id -u) $(id -un 2>/dev/null)"'
 
 _lock = threading.Lock()
+# Cached per loop and (target, tls, token, tls_env) with no eviction or close:
+# varying the token or SUBSTRATE_ENV_TLS_* in one process keeps each channel
+# open for the loop's lifetime, and an in-place cert rotation keeps old creds.
 _clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, Client]] = (
     weakref.WeakKeyDictionary()
 )
@@ -178,8 +188,11 @@ def _client(settings: Settings) -> Client:
             # The client opens the channel itself and keeps its auth and trace
             # interceptors. For https:// it reads SUBSTRATE_ENV_TLS_CA_FILE,
             # SUBSTRATE_ENV_TLS_SERVER_NAME and SUBSTRATE_ENV_TLS_CLIENT_CERT
-            # here; Settings.from_env has checked them.
-            clients[key] = Client(settings.endpoint, auth_token=settings.token)
+            # here; Settings.from_env checks the variables before any call.
+            try:
+                clients[key] = Client(settings.endpoint, auth_token=settings.token)
+            except ValueError as e:
+                raise InvalidArgumentException(f"{e}; see {DOC}") from e
         return clients[key]
 
 
@@ -222,9 +235,10 @@ async def _deadline(seconds: float, what: str) -> AsyncIterator[list[str]]:
 def _http(settings: Settings, env_id: str) -> httpx.AsyncClient:
     """envd of one environment, through the port proxy.
 
-    For an https:// endpoint the TLS comes from SUBSTRATE_ENV_TLS_*, as for
-    the gRPC channel; without them it verifies against the system roots. A
-    sandbox_url gets the same TLS.
+    The TLS context comes from ``tls_context_from_env(settings.sandbox_url)``:
+    for an ``https://`` ``sandbox_url`` it reads ``SUBSTRATE_ENV_TLS_*`` (or
+    verifies against Python's default store when none is set), and for
+    ``http://`` it is plaintext.
     """
     return httpx.AsyncClient(
         base_url=settings.sandbox_url,
@@ -262,6 +276,7 @@ async def _wait_ready(
     failure that trying again does not mend end the wait at once.
     """
     while True:
+        hint = ""
         try:
             response = await http.get("/health")
             if response.is_success:
@@ -277,7 +292,11 @@ async def _wait_ready(
             if failure := _tls_failure(settings, env_id, e):
                 raise failure from e
             last = f"{type(e).__name__}: {e}"
-        progress.append(f"envd's /health answered last: {last}")
+            if settings.sandbox_url.startswith("https://"):
+                hint = (
+                    f"; check {ENV_TLS_CA_FILE}, {ENV_TLS_SERVER_NAME} and {ENV_TLS_CLIENT_CERT}"
+                )
+        progress.append(f"envd's /health answered last: {last}{hint}")
         await asyncio.sleep(0.5)
 
 
