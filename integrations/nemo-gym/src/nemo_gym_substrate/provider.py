@@ -51,6 +51,7 @@ from ate_env_rl import (
     NotFoundError,
     Process,
     SuspendMode,
+    tls_context_from_env,
 )
 
 from ._compat import (
@@ -331,7 +332,9 @@ class ConnectionConfig:
     def check_tls(self, *, check_api_url: bool) -> None:
         """With a SUBSTRATE_ENV_TLS_* variable set, ``api_url`` (when the
         provider opens the client) and the endpoint base must be https, so a
-        forgotten scheme does not send the token in plaintext."""
+        forgotten scheme does not send the token in plaintext. It also reads
+        the TLS files of a client the provider opens, so a bad file fails the
+        construction."""
         set_envs = [env for env in _TLS_ENVS if os.environ.get(env, "").strip()]
         if not set_envs:
             return
@@ -344,6 +347,10 @@ class ConnectionConfig:
                     f"sandbox.substrate.connection.{key} {url!r}: an https:// URL is required "
                     f"with {', '.join(set_envs)}"
                 )
+        if check_api_url:
+            # The checks and errors of Client, without a channel: the client
+            # opens lazily, and a grpc.aio channel needs an event loop.
+            tls_context_from_env(self.api_url)
 
 
 @dataclass(frozen=True)

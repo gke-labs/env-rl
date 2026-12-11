@@ -467,6 +467,11 @@ user needs to know across them.
   `https://` must be lowercase (an uppercase scheme such as `HTTPS://` raises
   `ValueError` on the first call), and a path after `host:port` is no longer
   stripped (docs/plans/nemo-gym, NG-35).
+- `integrations/nemo-gym`: a `SUBSTRATE_ENV_TLS_CA_FILE` or
+  `SUBSTRATE_ENV_TLS_CLIENT_CERT` file that is missing or does not parse
+  raises `ValueError` when the provider is built, with the Python client's
+  message. It failed the provider's first call before. A caller-owned
+  `client` is unchanged (docs/plans/nemo-gym, NG-36).
 - Clients of `ate-env-api` (breaking for callers using `https://` against a
   plaintext server): the Go and Python clients, and the tools built on them
   (`ate-env`, `swebench-loader`, `bench`), dial TLS for an `https://` endpoint,

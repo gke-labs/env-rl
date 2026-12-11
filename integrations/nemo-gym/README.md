@@ -184,9 +184,9 @@ For an ate-env-api that serves TLS (`-tls-cert-file`, or `ate-env manifest --api
 
 They apply to the provider's gRPC calls. With one of them set, a plaintext `api_url` or
 `endpoint_url` is a configuration error when the provider is built, so the provider never hands out
-the token for plaintext. A TLS file that is missing or does not parse fails the provider's first
-call with `ValueError`. A caller-owned `client` keeps its own channel, and then only the
-`endpoint()` URL is checked.
+the token for plaintext. A TLS file that is missing or does not parse is a `ValueError` when the
+provider is built, with the message of the Python client. A caller-owned `client` keeps its own
+channel, and then only the `endpoint()` URL is checked.
 
 When ate-env-api requires a bearer token (`-auth-token-file` on the API), point
 `connection.auth_token_file` at a file that holds it, or set `SUBSTRATE_ENV_AUTH_TOKEN`, the

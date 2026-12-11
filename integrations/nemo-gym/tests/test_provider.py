@@ -1019,6 +1019,89 @@ def test_ng35_a_caller_owned_client_skips_the_api_url_check(monkeypatch):
     run(t())
 
 
+def _client_error(api_url: str) -> str:
+    """The ValueError message of ate_env_rl.Client for api_url."""
+
+    async def t() -> str:
+        with pytest.raises(ValueError) as exc:
+            await Client(api_url, auth_token="").close()
+        return str(exc.value)
+
+    return run(t())
+
+
+_NOT_PEM = b"not a certificate\n"
+_BAD_CERT = b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"
+
+
+@pytest.mark.parametrize(
+    "env, content, message",
+    [
+        ("SUBSTRATE_ENV_TLS_CA_FILE", None, "reading SUBSTRATE_ENV_TLS_CA_FILE"),
+        ("SUBSTRATE_ENV_TLS_CA_FILE", _NOT_PEM, "holds no PEM certificate"),
+        ("SUBSTRATE_ENV_TLS_CA_FILE", _BAD_CERT, "holds no PEM certificate: "),
+        ("SUBSTRATE_ENV_TLS_CLIENT_CERT", None, "reading SUBSTRATE_ENV_TLS_CLIENT_CERT"),
+        ("SUBSTRATE_ENV_TLS_CLIENT_CERT", _NOT_PEM, "must hold one PEM private key"),
+        ("SUBSTRATE_ENV_TLS_CLIENT_CERT", _BAD_CERT, "must hold one PEM private key"),
+    ],
+)
+def test_ng36_a_bad_tls_file_fails_at_construction(tmp_path, monkeypatch, env, content, message):
+    """NG-36: a missing CA file, a CA file without a PEM certificate, or a
+    client bundle that is missing or holds no key fails the construction with
+    the ValueError the client would raise on the first call."""
+    path = tmp_path / "tls.pem"
+    if content is not None:
+        path.write_bytes(content)
+    monkeypatch.setenv(env, str(path))
+    api_url = "https://127.0.0.1:7777"
+    with pytest.raises(ValueError, match=message) as exc:
+        SubstrateSandboxProvider({"connection": {"api_url": api_url}})
+    assert str(exc.value) == _client_error(api_url)
+
+
+def test_ng36_a_client_key_of_another_certificate_fails_at_construction(pki, tmp_path, monkeypatch):
+    """NG-36: a client bundle whose key does not match its certificate fails
+    the construction with the client's ValueError."""
+    bundle = tmp_path / "mismatch.pem"
+    bundle.write_bytes((pki / "server.key").read_bytes() + (pki / "client.pem").read_bytes())
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", str(bundle))
+    api_url = "https://127.0.0.1:7777"
+    with pytest.raises(ValueError, match="SUBSTRATE_ENV_TLS_CLIENT_CERT .* does not load") as exc:
+        SubstrateSandboxProvider({"connection": {"api_url": api_url}})
+    assert str(exc.value) == _client_error(api_url)
+
+
+@pytest.mark.parametrize("tls", ["valid-files", "server-name-only", "no-variables"])
+def test_ng36_valid_tls_files_build_without_dialing(request, monkeypatch, tls):
+    """NG-36: valid TLS files, a server name alone, or no SUBSTRATE_ENV_TLS_*
+    variable, build the provider as before: no client is opened until the
+    first call."""
+    if tls == "valid-files":
+        _set_tls_envs(monkeypatch, request.getfixturevalue("pki"))
+    elif tls == "server-name-only":
+        monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", _TLS_SERVER_NAME)
+    provider = SubstrateSandboxProvider({"connection": {"api_url": "https://127.0.0.1:7777"}})
+    assert provider._client is None  # noqa: SLF001
+    assert provider._file_client is None  # noqa: SLF001
+
+
+def test_ng36_a_caller_owned_client_skips_the_tls_files(tmp_path, monkeypatch):
+    """NG-36: a caller-owned client brings its own channel, so the provider
+    does not read the TLS files."""
+
+    async def t():
+        client = Client("127.0.0.1:1", auth_token="")
+        monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(tmp_path / "missing.pem"))
+        try:
+            SubstrateSandboxProvider(
+                {"connection": {"api_url": "https://127.0.0.1:7777"}}, client=client
+            )
+        finally:
+            await client.close()
+
+    run(t())
+
+
 # -- endpoint(): services inside the sandbox ---------------------------------
 
 
