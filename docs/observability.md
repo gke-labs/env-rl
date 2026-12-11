@@ -149,7 +149,8 @@ spans carry its own `run`, `env` and `instance`.
 - Trainer families (`ate_env_fleet_phase_latency_seconds`,
   `ate_env_fleet_task_latency_seconds`, `ate_env_fleet_run_latency_seconds`,
   `ate_env_fleet_claims_total`, `ate_env_fleet_tasks_total`,
-  `ate_env_fleet_release_failures_total`, `ate_env_fleet_warm_replicas`,
+  `ate_env_fleet_release_failures_total`, `ate_env_fleet_ttl_late_renewals_total`,
+  `ate_env_fleet_ttl_lost_environments_total`, `ate_env_fleet_warm_replicas`,
   `ate_env_client_{acquire,exec,suspend,warm_claim,release}_seconds`, the
   claim sub-phases `ate_env_client_{slot_wait,wire_claim,ready_to_first_command}_seconds`,
   `ate_env_client_ttfi_seconds` (time to first instruction: the ask for a
@@ -170,6 +171,12 @@ Collectors register on the first metrics-enabled `Observer`, never at import,
 and the NeMo Gym provider never creates one, so a provider process has no
 Prometheus side effects.
 
+During a fleet-wide renewal outage, `ate_env_fleet_ttl_late_renewals_total`
+(and `RunReport.ttl_late_renewals`) can lag behind the total number of overdue
+environments: shared outage backoff probes one environment at a time, so the
+remaining overdue environments record their late event when renewals resume
+after recovery.
+
 ### The cardinality rule
 
 Labels carry a bounded vocabulary only:
@@ -182,7 +189,7 @@ Labels carry a bounded vocabulary only:
 | `strategy`, `status` | the fleet strategy; `ok`, `error`, or `cancelled` (a cancelled or interrupted block) |
 | `source` | `warm_pool`, `cold_create`, `mock`, `direct` |
 | `method`, `code` | registered gRPC full method names and status codes |
-| `atespace`, `state`, `outcome`, `exit_class` | as documented in [metrics.md](metrics.md) |
+| `atespace`, `state`, `outcome`, `exit_class` | as documented in [metrics.md](metrics.md); on `ate_env_fleet_ttl_lost_environments_total`, `state` is `held` or `pooled` |
 
 An environment id, actor id, run id, command line, file path or image tag never
 becomes a metric label or a span name. They go in span attributes, where a
@@ -238,7 +245,8 @@ fleet.report.write(os.environ["REPORT_DIR"])   # <strategy>_<n>tasks_<YYYYMMDD-H
     "target_rate": 0.02,
     "meets_target": true,
     "categories": []
-  }
+  },
+  "ttl": {"late_renewals": 0, "lost_held": 0, "lost_pooled": 0}
 }
 ```
 
