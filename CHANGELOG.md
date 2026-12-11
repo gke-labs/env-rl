@@ -7,6 +7,13 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `clients/python`: `ate-env-fleet` CLI (`reap`, `reap-orphans`, `verify`,
+  `check`, `runs`, with `--deadline-s` and `SIGINT`/`SIGTERM` exits `130`/`143`
+  with verify guidance) plus server setup and reap/verify documentation for
+  fleet labeling and cross-process cleanup; `Client` also rejects control or
+  non-ASCII characters in `SUBSTRATE_ENV_AUTH_TOKEN` with `ValueError` at
+  construction, matching `auth_token_file` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE`
+  (`docs/plans/fleet-sdk/reap-by-label.md`, FL-75 to FL-77, FL-79, #137).
 - `bench prewarm -tls-ca-file` and `-tls-server-name` set the trust bundle
   and the expected server name of its client for an `https://` `-endpoint`, as
   in `swebench-loader`. Either flag with a plaintext `-endpoint` is an error

@@ -575,6 +575,32 @@ Past the cluster boundary, for example through an internal LoadBalancer, serve a
 that name with `--api-tls=secret` and add the name to `--api-allowed-hosts`, or put TLS termination
 or a mesh with mTLS in front of `ate-env-api`.
 
+#### Server setup for fleet labeling and reaping
+
+To enable `FleetConfig(label_environments=True)`, cross-process `reap_by_label` / `reap_orphans` /
+`verify_by_label`, and `ate-env-fleet`, deploy `ate-env-api` with the ConfigMap metadata store and
+allow-list the atespace(s) that launchers list:
+
+```bash
+ate-env manifest \
+  --api-image                 <registry>/ate-env-api@sha256:<digest> \
+  --worker-image              <registry>/ateworker-gvisor@sha256:<digest> \
+  --environment-metadata \
+  --list-environments-atespaces=ate-env \
+  --network-policy \
+  --network-policy-kube-api   <kube-api-ip>:<port> | kubectl apply -f -
+```
+
+With `--network-policy`, `--network-policy-kube-api` is required so `ate-env-api` can reach the
+Kubernetes API for the ConfigMap store. Omit it otherwise. Verify the deployment from any host with
+the caller token:
+
+```bash
+export ATE_ENV_API_TARGET=<host>:<port>
+export SUBSTRATE_ENV_AUTH_TOKEN=<bearer-token>
+ate-env-fleet check --atespace ate-env
+```
+
 ### 2. Register the ActorTemplate in Substrate
 
 Substrate manages ActorTemplates directly in its control plane rather than Kubernetes CRDs, and the

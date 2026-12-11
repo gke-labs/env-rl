@@ -313,6 +313,10 @@ def _resolve_auth_token_source(
     if env_token_file:
         return _TokenFile(env_token_file, source=_AUTH_TOKEN_FILE_ENV).get
     if env_token:
+        if any(ord(c) < 0x20 or ord(c) >= 0x7F for c in env_token):
+            raise ValueError(
+                f"ate_env_rl: {_AUTH_TOKEN_ENV} contains a control or non-ASCII character"
+            )
         return _static_token(env_token)
     return None
 
