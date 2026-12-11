@@ -130,5 +130,5 @@ volumes:
 ## Limits
 
 [`integrations/e2b`](../../integrations/e2b/README.md#limits) lists what differs from E2B's cloud:
-no time to live, the methods and arguments that are refused, and what a call gets on an
-environment that is gone or suspended.
+time to live behaviour (no default deadline), the methods and arguments that are refused, and what
+a call gets on an environment that is gone or suspended.

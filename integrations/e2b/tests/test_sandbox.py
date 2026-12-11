@@ -528,7 +528,6 @@ def test_an_argument_the_sdk_does_not_know_raises_and_is_never_dropped(ate: Ate)
 def test_refused_methods_raise_on_an_instance(ate: Ate):
     sandbox = _create(ate)
     for call in (
-        lambda: sandbox.set_timeout(60),
         lambda: sandbox.get_host(8080),
         lambda: sandbox.download_url("/tmp/a"),
         lambda: sandbox.upload_url("/tmp/a"),
@@ -544,6 +543,8 @@ def test_refused_methods_raise_on_an_instance(ate: Ate):
 
 
 def test_a_timeout_warns_that_no_server_enforces_it(ate: Ate):
+    ate.state.features = ["rootfs_image", "egress_policy", "egress_policy_wait"]
+    _core._features.clear()
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         _create(ate)  # the default program passes none: no warning
@@ -587,10 +588,12 @@ def test_an_option_the_sdk_refuses_raises_in_each_form_and_sends_nothing(ate: At
         lambda: sandbox.connect(**opts),
         lambda: sandbox.pause(**opts),
         lambda: sandbox.beta_pause(**opts),
+        lambda: sandbox.set_timeout(60, **opts),
         lambda: sandbox.kill(**opts),
         lambda: Sandbox.get_info(env_id, sandbox_url=ate.url, **opts),
         lambda: Sandbox.connect(env_id, sandbox_url=ate.url, **opts),
         lambda: Sandbox.pause(env_id, sandbox_url=ate.url, **opts),
+        lambda: Sandbox.set_timeout(env_id, 60, sandbox_url=ate.url, **opts),
         lambda: Sandbox.kill(env_id, sandbox_url=ate.url, **opts),
     ):
         with pytest.raises(e2b.InvalidArgumentException, match="http_version"):
@@ -605,12 +608,21 @@ def test_an_option_the_sdk_refuses_raises_in_each_form_and_sends_nothing(ate: At
 
 def test_request_timeout_bounds_each_control_plane_call(ate: Ate):
     sandbox = _create(ate)
-    ate.state.delays.update(GetEnvironment=3, DeleteEnvironment=3)
+    ate.state.delays.update(
+        GetEnvironment=3, DeleteEnvironment=3, SetEnvironmentTimeToLive=3
+    )
     for call, what in (
         (lambda: sandbox.is_running(request_timeout=0.3), "the check of"),
         (lambda: sandbox.get_info(request_timeout=0.3), "the read of"),
         (lambda: sandbox.pause(request_timeout=0.3), "the pause of"),
         (lambda: sandbox.connect(request_timeout=0.3), "the connect to"),
+        (lambda: sandbox.set_timeout(60, request_timeout=0.3), "the set_timeout of"),
+        (
+            lambda: Sandbox.set_timeout(
+                sandbox.sandbox_id, 60, sandbox_url=ate.url, request_timeout=0.3
+            ),
+            "the set_timeout of",
+        ),
         (lambda: sandbox.kill(request_timeout=0.3), "the kill of"),
         (lambda: Sandbox.kill(sandbox.sandbox_id, sandbox_url=ate.url, request_timeout=0.3),
          "the kill of"),

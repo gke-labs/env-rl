@@ -23,6 +23,7 @@ cancellation cleans up.
 from __future__ import annotations
 
 import asyncio
+import datetime
 import warnings
 
 import grpc
@@ -85,16 +86,19 @@ async def test_the_async_with_block_deletes_the_environment(ate: Ate):
 
 @pytest.mark.asyncio
 async def test_refusals_and_the_timeout_warning(ate: Ate):
+    ate.state.features = ["rootfs_image", "egress_policy", "egress_policy_wait"]
+    _core._features.clear()
     with pytest.raises(SandboxException, match=rf"create\(lifecycle=\.\.\.\) {REFUSED}"):
         await AsyncSandbox.create(sandbox_url=ate.url, lifecycle={})
-    with pytest.raises(SandboxException, match=rf"Sandbox.set_timeout {REFUSED}"):
-        await AsyncSandbox.set_timeout("e2b-0123456789ab", 60)
+    with pytest.raises(SandboxException, match=rf"Sandbox.get_host {REFUSED}"):
+        await AsyncSandbox.get_host("e2b-0123456789ab", 8080)
     assert ate.state.creates == []
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         sandbox = await AsyncSandbox.create(sandbox_url=ate.url, timeout=60)
         await sandbox.connect(timeout=60)
-    assert [w.category for w in caught] == [TimeoutNotEnforcedWarning] * 2
+        await sandbox.set_timeout(60)
+    assert [w.category for w in caught] == [TimeoutNotEnforcedWarning] * 3
     assert {w.filename for w in caught} == {__file__}
     with pytest.raises(SandboxException, match=rf"connect\(on_resume='reboot'\) {REFUSED}"):
         await sandbox.connect(on_resume="reboot")
@@ -283,3 +287,53 @@ async def test_group_m_metadata_and_list_for_async_sandbox(ate: Ate):
     p_err.order = "asc"
     with pytest.raises(SandboxException, match=r"list\(order='asc'\)"):
         await p_err.next_items()
+
+
+@pytest.mark.asyncio
+async def test_group_t_timeout_for_async_sandbox(ate: Ate):
+    """E2B-51 to E2B-63 with AsyncSandbox: create, set_timeout, pause, restore, connect, get_info."""
+    # E2B-51: create() without timeout skips GetServerInfo and sets no deadline.
+    s0 = await AsyncSandbox.create(sandbox_url=ate.url)
+    assert ate.state.server_info_calls == 0
+    assert (await s0.get_info()).end_at == datetime.datetime.max.replace(tzinfo=datetime.UTC)
+
+    # E2B-52, E2B-61: create(timeout=T) sends time_to_live and get_info reports both times.
+    s1 = await AsyncSandbox.create(sandbox_url=ate.url, timeout=600)
+    info1 = await s1.get_info()
+    assert info1.end_at == info1.started_at + datetime.timedelta(seconds=600)
+
+    # E2B-53: set_timeout in instance and class form.
+    assert await s1.set_timeout(120) is None
+    assert await AsyncSandbox.set_timeout(s1.sandbox_id, 240, sandbox_url=ate.url) is None
+
+    # E2B-54, E2B-58: pause removes deadline then suspends; already paused also removes; connect restores T.
+    assert await s1.pause() is True
+    assert ate.state.envs[s1.sandbox_id]["expire_time"] is None
+    assert await s1.set_timeout(90) is None
+    assert await s1.pause() is False
+    assert ate.state.envs[s1.sandbox_id]["expire_time"] is None
+    await s1.connect()
+    assert ate.state.ttl_sets[-1] == (s1.sandbox_id, "ate-env", 600.0)
+
+    # E2B-55: failed suspend restores remaining time.
+    ate.state.suspend_errors.append((grpc.StatusCode.UNAVAILABLE, "async suspend boom"))
+    with pytest.raises(SandboxException, match="async suspend boom"):
+        await s1.pause()
+    assert ate.state.envs[s1.sandbox_id]["expire_time"] is not None
+
+    # E2B-56, E2B-57, E2B-59, E2B-60: paused connect(timeout=T2), running extend-only, class connect().
+    assert await s1.pause() is True
+    await s1.set_timeout(30)
+    await s1.connect(timeout=180)
+    assert ate.state.envs[s1.sandbox_id]["expire_time"] is not None
+    ttl_before = len(ate.state.ttl_sets)
+    await s1.connect(timeout=60)  # running: shorter does not shorten
+    assert len(ate.state.ttl_sets) == ttl_before
+    other = await AsyncSandbox.connect(s1.sandbox_id, sandbox_url=ate.url)
+    assert ate.state.ttl_sets[-1] == (other.sandbox_id, "ate-env", 300.0)
+
+    # E2B-62: invalid timeout refused before RPC.
+    with pytest.raises(InvalidArgumentException):
+        await AsyncSandbox.create(sandbox_url=ate.url, timeout=0)
+    with pytest.raises(InvalidArgumentException):
+        await s1.set_timeout(None)

@@ -30,10 +30,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import datetime
 import json
 import os
 import struct
 import threading
+import time
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Mapping
@@ -61,6 +63,7 @@ from e2b import (
     TimeoutException,
 )
 
+from . import _timeout
 from ._metadata import PAUSED_STATUSES
 from ._network import ALLOW_ALL, Ask
 from ._settings import DOC, ENV_INTERNET_ACCESS, INTERNET_ACCESS_ALLOW_ALL, Settings
@@ -70,7 +73,8 @@ from ._settings import DOC, ENV_INTERNET_ACCESS, INTERNET_ACCESS_ALLOW_ALL, Sett
 # and get the SDK's own default.
 LONG_TIMEOUT_S = 300.0
 SHORT_TIMEOUT_S = 60.0
-# How long the cleanup of a failed create has, after the deadline of the create.
+# How long a cleanup or deadline repair step has of its own: failed create
+# cleanup, failed pause restore (E2B-55), and post-resume deadline update (E2B-56).
 CLEANUP_TIMEOUT_S = 30.0
 # How long one request of the wait for envd's /health has, before the wait
 # tries again. /init and the root check have no limit of their own: the
@@ -86,14 +90,18 @@ _REFUSED_CODES = frozenset({grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.ALR
 
 # Prints the user of the process: "<uid> <name>".
 _WHOAMI = 'echo "$(id -u) $(id -un 2>/dev/null)"'
+_monotonic = time.monotonic
 
 _lock = threading.Lock()
 _clients: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple, Client]] = (
     weakref.WeakKeyDictionary()
 )
-# The features of each server, by endpoint: read once per process, when the
-# policy of a create depends on them. A failed read is not kept.
+# The features of each server, by endpoint: read once per process when egress,
+# labels, or time_to_live depends on them. A failed read is not kept.
 _features: dict[tuple[str, bool], frozenset[str]] = {}
+_feature_locks: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[str, bool], asyncio.Lock]
+] = weakref.WeakKeyDictionary()
 # The server_info() feature that a create with egress_policy needs (#71), the
 # one of a server with a default policy for a create without one (#102), and
 # the one of SetEnvironmentEgressPolicy's wait that update_network needs.
@@ -101,6 +109,7 @@ EGRESS_POLICY_FEATURE = "egress_policy"
 DEFAULT_EGRESS_POLICY_FEATURE = "default_egress_policy"
 EGRESS_POLICY_WAIT_FEATURE = "egress_policy_wait"
 LABELS_FEATURE = "labels"
+TIME_TO_LIVE_FEATURE = "time_to_live"
 # Whether this process made a client or a background loop, and whether it is
 # a child of os.fork() of a process that had.
 _used = False
@@ -357,35 +366,61 @@ def _made_nothing(rpc: asyncio.Future) -> bool:
     return isinstance(e, RpcError) and e.code in _REFUSED_CODES
 
 
+def _append_note(error: BaseException, text: str) -> None:
+    """Attaches ``text`` to ``error``: in ``args[0]`` for Exceptions, else as a note."""
+    if isinstance(error, Exception) and error.args and isinstance(error.args[0], str):
+        error.args = (f"{error.args[0]}. {text}", *error.args[1:])
+    else:
+        error.add_note(text)
+
+
+def _ends_sooner(expire_time: datetime.datetime, seconds: int) -> bool:
+    """Whether ``expire_time`` ends before now (program clock) plus ``seconds``."""
+    return expire_time < datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=seconds)
+
+
 async def discard(
     settings: Settings, env_id: str, error: BaseException, rpc: asyncio.Future | None = None
-) -> None:
+) -> bool:
     """Deletes the environment of a failed create; says so on the error when it cannot.
 
     A create that is still in flight (rpc) is awaited first: a delete that
     arrives before it would find nothing, and the environment would remain.
+    Returns True when ``delete`` answered ``NotFound`` (the environment was
+    already gone).
     """
     try:
         async with asyncio.timeout(CLEANUP_TIMEOUT_S):
             if rpc is not None and not rpc.done():
                 await asyncio.wait([rpc])
             if rpc is not None and _made_nothing(rpc):
-                return
-            with contextlib.suppress(NotFoundError):
+                return False
+            try:
                 await _client(settings).delete(env_id, atespace=settings.atespace)
+            except NotFoundError:
+                return True
+            return False
     except BaseException as e:
         if rpc is not None:
             rpc.cancel()
         note = (
-            f"environment {env_id} in atespace {settings.atespace} may remain: "
+            f"The environment {env_id} in atespace {settings.atespace} may remain: "
             f"its cleanup failed: {type(e).__name__}: {e}"
         )
-        # In the message for the errors of this package, and as a note for
-        # the rest (an interrupt, a cancellation).
-        if isinstance(error, Exception) and error.args and isinstance(error.args[0], str):
-            error.args = (f"{error.args[0]}. The {note}", *error.args[1:])
-        else:
-            error.add_note(f"The {note}")
+        _append_note(error, note)
+        return False
+
+
+def _feature_lock(key: tuple[str, bool]) -> asyncio.Lock:
+    """Per-loop lock so concurrent cold calls share one GetServerInfo RPC."""
+    loop = asyncio.get_running_loop()
+    with _lock:
+        locks = _feature_locks.setdefault(loop, {})
+        lock = locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[key] = lock
+        return lock
 
 
 async def _server_features(settings: Settings) -> frozenset[str]:
@@ -398,15 +433,25 @@ async def _server_features(settings: Settings) -> frozenset[str]:
         known = _features.get(key)
     if known is not None:
         return known
-    try:
-        features = frozenset((await _client(settings).server_info()).features)
-    except RpcError as e:
-        if e.code is not grpc.StatusCode.UNIMPLEMENTED:
-            raise
-        features = frozenset()
-    with _lock:
-        _features[key] = features
-    return features
+    async with _feature_lock(key):
+        with _lock:
+            known = _features.get(key)
+        if known is not None:
+            return known
+        try:
+            features = frozenset((await _client(settings).server_info()).features)
+        except RpcError as e:
+            if e.code is not grpc.StatusCode.UNIMPLEMENTED:
+                raise
+            features = frozenset()
+        with _lock:
+            _features[key] = features
+        return features
+
+
+async def _has_time_to_live(settings: Settings) -> bool:
+    """Whether GetServerInfo lists ``time_to_live``."""
+    return TIME_TO_LIVE_FEATURE in await _server_features(settings)
 
 
 async def _egress_policy(settings: Settings, egress: EgressPolicy | Ask) -> EgressPolicy | None:
@@ -459,6 +504,8 @@ async def create(
     request_timeout: float | None,
     egress: EgressPolicy | Ask,
     labels: Mapping[str, str] | None = None,
+    timeout: int | None = None,
+    caller: _timeout.CallerLocation = _timeout.UNKNOWN_CALLER,
 ) -> str:
     """Creates an environment that envd serves as root; returns its id.
 
@@ -470,17 +517,27 @@ async def create(
     seconds = limit(request_timeout, LONG_TIMEOUT_S)
     env_id = f"e2b-{uuid.uuid4().hex[:12]}"
     rpc: asyncio.Future | None = None
+    ttl: int | None = None
+    created = False
+    req_started = 0.0
     try:
         async with _deadline(seconds, f"the create of environment {env_id}") as progress:
             egress_policy = await _egress_policy(settings, egress)
             if labels:
                 await _require_labels(settings, "create(metadata=...)")
+            if timeout is not None:
+                if await _has_time_to_live(settings):
+                    ttl = timeout
+                else:
+                    _timeout.warn_timeout(timeout, caller)
+            req_started = _monotonic()
             rpc = asyncio.ensure_future(
                 _client(settings).create(
                     env_id,
                     atespace=settings.atespace,
                     template_name=template_name,
                     rootfs_image=rootfs_image,
+                    time_to_live=ttl,
                     egress_policy=egress_policy,
                     labels=labels,
                 )
@@ -488,6 +545,7 @@ async def create(
             # Shielded: the deadline or a cancellation must not hide a create
             # that the server still completes.
             await asyncio.shield(rpc)
+            created = True
             async with _http(settings, env_id) as http:
                 await _wait_ready(http, settings, env_id, progress)
                 if envs:
@@ -495,22 +553,167 @@ async def create(
                 image = f"image {rootfs_image}" if rootfs_image else f"template {template_name}"
                 await _require_root(http, settings, env_id, image)
     except BaseException as e:
+        failed_at = _monotonic()
+        env_gone = isinstance(e, SandboxNotFoundException)
         if rpc is not None:
-            await discard(settings, env_id, e, rpc)
+            env_gone = (await discard(settings, env_id, e, rpc)) or env_gone
+        if ttl is not None and created and env_gone and (failed_at - req_started) >= ttl:
+            _append_note(
+                e,
+                f"The timeout of {ttl} s counts from the create and can have ended "
+                f"sandbox {env_id}",
+            )
         raise
     return env_id
 
 
-async def resume(settings: Settings, env_id: str, request_timeout: float | None) -> None:
-    """Wakes a suspended environment and waits for envd.
+async def _apply_post_resume_deadline(
+    settings: Settings, env_id: str, target_s: int, *, only_if_set: bool
+) -> None:
+    """Reads status/deadline after resume and extends if needed, under its own 30 s budget."""
+    crashed = False
+    try:
+        async with asyncio.timeout(CLEANUP_TIMEOUT_S):
+            with _mapped():
+                second = await _get(settings, env_id)
+                if second.status is EnvironmentStatus.DELETING:
+                    raise SandboxNotFoundException(f"environment {env_id} is being deleted")
+                if second.status is EnvironmentStatus.CRASHED:
+                    crashed = True
+                    raise SandboxException(
+                        f"environment {env_id} has crashed; kill it and create a new one"
+                    )
+                if second.status in PAUSED:
+                    return
+                if only_if_set and second.expire_time is None:
+                    return
+                if second.expire_time is None or _ends_sooner(second.expire_time, target_s):
+                    await _client(settings).set_time_to_live(
+                        env_id, target_s, atespace=settings.atespace
+                    )
+    except TimeoutError as e:
+        raise TimeoutException(
+            f"the post-resume deadline read and write of {env_id} did not end within "
+            f"{CLEANUP_TIMEOUT_S:g}s: sandbox {env_id} is resumed and can run without the new "
+            f"deadline; set_timeout sets it; see {DOC}"
+        ) from e
+    except SandboxNotFoundException:
+        raise
+    except BaseException as e:
+        if crashed:
+            raise
+        _append_note(
+            e,
+            f"Sandbox {env_id} is resumed and can run without the new deadline; "
+            "set_timeout sets it",
+        )
+        raise
+
+
+async def resume(
+    settings: Settings,
+    env_id: str,
+    request_timeout: float | None,
+    *,
+    timeout: int | None = None,
+    create_timeout: int | None = None,
+    caller: _timeout.CallerLocation = _timeout.UNKNOWN_CALLER,
+) -> None:
+    """Wakes a suspended environment, waits for envd, and applies group T deadline rules.
 
     A missing or crashed environment is an error at once, not a long wait.
     """
     seconds = limit(request_timeout, LONG_TIMEOUT_S)
-    async with _deadline(seconds, f"the connect to environment {env_id}") as progress:
-        await _serving(settings, env_id)
-        async with _http(settings, env_id) as http:
-            await _wait_ready(http, settings, env_id, progress)
+    post_resume_target: int | None = None
+    post_resume_only_if_set = False
+    had_no_deadline = False
+    phase = "init"
+    try:
+        async with _deadline(seconds, f"the connect to environment {env_id}") as progress:
+            if timeout is not None:
+                has_ttl = await _has_time_to_live(settings)
+                if not has_ttl:
+                    _timeout.warn_timeout(timeout, caller)
+                    await _serving(settings, env_id)
+                    async with _http(settings, env_id) as http:
+                        await _wait_ready(http, settings, env_id, progress)
+                    return
+                info = await _serving(settings, env_id)
+            else:
+                info = await _serving(settings, env_id)
+                is_paused = info.status in PAUSED
+                if info.expire_time is None and not (is_paused and create_timeout is not None):
+                    # E2B-59: no deadline can move, so skip GetServerInfo and any post-resume call.
+                    async with _http(settings, env_id) as http:
+                        await _wait_ready(http, settings, env_id, progress)
+                    return
+                has_ttl = await _has_time_to_live(settings)
+                if not has_ttl:
+                    async with _http(settings, env_id) as http:
+                        await _wait_ready(http, settings, env_id, progress)
+                    return
+
+            is_paused = info.status in PAUSED
+            if timeout is not None:
+                target_s = timeout
+            elif is_paused and create_timeout is not None:
+                target_s = max(create_timeout, _timeout.AUTO_RESUME_FLOOR_S)
+            else:
+                target_s = _timeout.AUTO_RESUME_FLOOR_S
+
+            if not is_paused:
+                # E2B-57 / E2B-59: running sandbox, extend-only before waiting for envd.
+                if info.expire_time is not None and _ends_sooner(info.expire_time, target_s):
+                    await _client(settings).set_time_to_live(
+                        env_id, target_s, atespace=settings.atespace
+                    )
+                async with _http(settings, env_id) as http:
+                    await _wait_ready(http, settings, env_id, progress)
+                return
+
+            # Paused sandbox (E2B-56, E2B-58, E2B-59, E2B-60).
+            if info.expire_time is not None and _ends_sooner(info.expire_time, target_s):
+                await _client(settings).set_time_to_live(
+                    env_id, target_s, atespace=settings.atespace
+                )
+            had_no_deadline = info.expire_time is None
+            phase = "wake"
+            async with _http(settings, env_id) as http:
+                await _wait_ready(http, settings, env_id, progress)
+            post_resume_target = target_s
+            post_resume_only_if_set = timeout is None and create_timeout is None
+    except BaseException as e:
+        if (
+            phase == "wake"
+            and had_no_deadline
+            and isinstance(e, TimeoutException | asyncio.CancelledError)
+        ):
+            _append_note(
+                e,
+                f"Sandbox {env_id} can still wake and run with no deadline; set_timeout sets one",
+            )
+        raise
+
+    if post_resume_target is not None:
+        await _apply_post_resume_deadline(
+            settings, env_id, post_resume_target, only_if_set=post_resume_only_if_set
+        )
+
+
+async def set_timeout(
+    settings: Settings,
+    env_id: str,
+    timeout: int,
+    request_timeout: float | None,
+    *,
+    caller: _timeout.CallerLocation = _timeout.UNKNOWN_CALLER,
+) -> None:
+    """Sets the environment's deadline to now plus ``timeout`` seconds (E2B-53, E2B-63)."""
+    async with _deadline(limit(request_timeout, SHORT_TIMEOUT_S), f"the set_timeout of {env_id}"):
+        if not await _has_time_to_live(settings):
+            _timeout.warn_timeout(timeout, caller)
+            return
+        await _client(settings).set_time_to_live(env_id, timeout, atespace=settings.atespace)
 
 
 async def info(settings: Settings, env_id: str, request_timeout: float | None) -> EnvironmentInfo:
@@ -573,15 +776,115 @@ async def is_running(settings: Settings, env_id: str, request_timeout: float | N
         return response.is_success
 
 
-async def pause(settings: Settings, env_id: str, request_timeout: float | None) -> bool:
-    """Suspends the environment durably; False when it is already suspended."""
-    async with _deadline(limit(request_timeout, LONG_TIMEOUT_S), f"the pause of {env_id}"):
-        if (await _serving(settings, env_id)).status in PAUSED:
-            return False
-        await _client(settings).suspend(
-            env_id, atespace=settings.atespace, mode=SuspendMode.DURABLE
+async def _restore_deadline(
+    settings: Settings, env_id: str, old_deadline: datetime.datetime, error: BaseException
+) -> None:
+    """Best-effort restore of ``old_deadline`` after a failed suspend, with 30 s of its own."""
+    try:
+        async with asyncio.timeout(CLEANUP_TIMEOUT_S):
+            try:
+                second = await _get(settings, env_id)
+            except NotFoundError:
+                return
+            if second.status is EnvironmentStatus.DELETING:
+                return
+            if second.status in PAUSED:
+                _append_note(
+                    error,
+                    f"Sandbox {env_id} is in state {second.status.name} and pause() removed its "
+                    f"deadline ({old_deadline.isoformat()})",
+                )
+                return
+            if second.expire_time is not None and second.expire_time != old_deadline:
+                _append_note(
+                    error,
+                    f"pause() did not restore the old deadline ({old_deadline.isoformat()}) "
+                    f"because the read showed another deadline ({second.expire_time.isoformat()}); "
+                    "get_info shows the current state",
+                )
+                return
+            remaining = (old_deadline - datetime.datetime.now(datetime.UTC)).total_seconds()
+            clamped = remaining < 1.0
+            ttl_s = 1.0 if clamped else remaining
+            try:
+                await _client(settings).set_time_to_live(env_id, ttl_s, atespace=settings.atespace)
+            except NotFoundError:
+                return
+            if clamped:
+                _append_note(
+                    error,
+                    f"The old deadline ({old_deadline.isoformat()}) passed or has less than 1 s "
+                    f"left and sandbox {env_id} expires in 1 s",
+                )
+    except BaseException as restore_err:
+        reason = (
+            f"{type(restore_err).__name__}: {restore_err}"
+            if str(restore_err)
+            else type(restore_err).__name__
         )
-        return True
+        _append_note(
+            error,
+            f"Sandbox {env_id} can run with no deadline (failed to restore previous deadline "
+            f"{old_deadline.isoformat()}: {reason}); set_timeout sets one",
+        )
+
+
+async def pause(settings: Settings, env_id: str, request_timeout: float | None) -> bool:
+    """Suspends the environment durably; False when it is already suspended (E2B-54, E2B-55)."""
+    phase = "init"
+    old_deadline: datetime.datetime | None = None
+    try:
+        async with _deadline(limit(request_timeout, LONG_TIMEOUT_S), f"the pause of {env_id}"):
+            info = await _serving(settings, env_id)
+            has_ttl = await _has_time_to_live(settings)
+            if not has_ttl:
+                if info.status in PAUSED:
+                    return False
+                await _client(settings).suspend(
+                    env_id, atespace=settings.atespace, mode=SuspendMode.DURABLE
+                )
+                return True
+            old_deadline = info.expire_time
+            if info.status in PAUSED:
+                phase = "remove_paused"
+                await _client(settings).set_time_to_live(env_id, 0, atespace=settings.atespace)
+                return False
+            phase = "remove_running"
+            await _client(settings).set_time_to_live(env_id, 0, atespace=settings.atespace)
+            phase = "suspend"
+            await _client(settings).suspend(
+                env_id, atespace=settings.atespace, mode=SuspendMode.DURABLE
+            )
+            return True
+    except BaseException as e:
+        if (
+            phase == "remove_paused"
+            and old_deadline is not None
+            and not isinstance(e, SandboxNotFoundException)
+        ):
+            _append_note(
+                e,
+                f"Sandbox {env_id} is paused and its deadline ({old_deadline.isoformat()}) can "
+                "still run; another pause() removes it",
+            )
+        elif (
+            phase == "remove_running"
+            and old_deadline is not None
+            and not isinstance(e, SandboxNotFoundException)
+        ):
+            _append_note(
+                e,
+                f"Sandbox {env_id} can run with no deadline (previous deadline "
+                f"{old_deadline.isoformat()} may have been removed while the answer was lost); "
+                "set_timeout sets one",
+            )
+        elif (
+            phase == "suspend"
+            and old_deadline is not None
+            and not isinstance(e, SandboxNotFoundException)
+        ):
+            await _restore_deadline(settings, env_id, old_deadline, e)
+        raise
 
 
 async def _update_policy(settings: Settings, egress: EgressPolicy | Ask) -> EgressPolicy:

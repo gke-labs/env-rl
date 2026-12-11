@@ -74,12 +74,13 @@ one address: a path, a query or a user in it is an error, and only `https` has a
 
 | E2B                                     | On ate-env                                                                                                                                                                                         |
 | --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `create`, `with Sandbox.create() as s:` | Creates the environment, waits for envd's `/health`, sends `envs` with `/init`, stores `metadata` as environment labels (see [Metadata and listing](#metadata-and-listing)), and starts one process through envd as the root check. A failure, a deadline or an interrupt deletes the environment. |
+| `create`, `with Sandbox.create() as s:` | Creates the environment (sending `time_to_live` when `timeout` is given on a server with `time_to_live`, with no default deadline), waits for envd's `/health`, sends `envs` with `/init`, stores `metadata` as environment labels (see [Metadata and listing](#metadata-and-listing)), and starts one process through envd as the root check. A failure, a deadline or an interrupt deletes the environment. |
 | `kill`                                  | Deletes the environment. `False` when it is gone.                                                                                                                                                  |
-| `pause`, `beta_pause`                   | A durable suspend, with memory. `False` when already suspended.                                                                                                                                    |
-| `connect`                               | Wakes a suspended environment and returns when envd answers. `Sandbox.connect(sandbox_id)` works from another process.                                                                             |
+| `pause`, `beta_pause`                   | On a server with `time_to_live`, removes the deadline (also when already paused) and then suspends durably, with memory; restores remaining time best effort if suspend fails. `False` when already suspended. |
+| `connect`                               | Wakes a suspended environment and returns when envd answers. On a server with `time_to_live`, extends or restores the deadline (never shortens on equal, current reads). `Sandbox.connect(sandbox_id)` works from another process. |
+| `set_timeout`                           | On a server with `time_to_live`, moves the deadline to now plus `timeout` seconds (earlier or later, also while paused). Warns on a server without `time_to_live`. |
 | `is_running`                            | Reads the environment's status first: it never wakes a suspended environment. `False` for one that is gone.                                                                                        |
-| `get_info`                              | The state, the template and `metadata` (from `EnvironmentInfo.labels`, without internal `ate-env.dev/e2b-*` keys). `started_at` and `end_at` are the Unix epoch, and `cpu_count` and `memory_mb` are 0: ate-env has none of them.                       |
+| `get_info`                              | The state, the template, `metadata` (from `EnvironmentInfo.labels`, without internal `ate-env.dev/e2b-*` keys), `started_at` (from `create_time`, or the Unix epoch when absent) and `end_at` (from `expire_time`, or `datetime.max` in UTC when there is no deadline). `cpu_count` and `memory_mb` are 0: ate-env has none of them. |
 | `Sandbox.list`, `AsyncSandbox.list`     | Returns a paginator over the environments of the configured atespace, with optional `SandboxQuery(metadata=..., state=...)`, `limit` and `next_token`; see [Metadata and listing](#metadata-and-listing).                                                       |
 | `allow_internet_access`, `network`      | The environment's egress policy at create; see [Network](#network).                                                                                                                                |
 | `update_network`                        | Replaces the egress policy and returns once the change is enforced; see [Network](#network).                                                                                                       |
@@ -91,17 +92,69 @@ one address: a path, a query or a user in it is an error, and only `https` has a
   `USER` is not root gives it no capability to do that. `create` refuses such an image with a
   `SandboxException` that names the user, and deletes the environment. A template without the
   capabilities of the base template is refused in the same step.
-- **No time to live.** Nothing ends an environment after a time. A program that relies on E2B's
-  default timeout of 300 s leaves its environments running unless it calls `kill` or uses the `with`
-  block. A `timeout` argument of `create` or `connect` emits a `TimeoutNotEnforcedWarning` on each
-  call.
+- **Time to live.** A sandbox created without `timeout` has no deadline, unlike E2B's 300 s
+  default ([Sandbox persistence](https://docs.e2b.dev/sandbox/persistence),
+  [Connect sandbox](https://docs.e2b.dev/api-reference/sandboxes/connect-sandbox-v2)): an RL
+  sandbox is idle while the model generates, and a 300 s default would end it mid-episode. On a
+  server with `time_to_live` (`-environment-store=configmaps`), a deadline deletes the environment
+  within one sweep interval (30 s) after it, or later when the sweep has a backlog, also while
+  paused (`EM-9`); an environment whose delete Substrate refuses stays (`EM-15`), and E2B's plan
+  limits of 1 h and 24 h ([Sandbox persistence](https://docs.e2b.dev/sandbox/persistence)) do not
+  apply. `timeout=T` on `create` counts from the create of the environment, so a `T` shorter than
+  the start can end the sandbox before `create` returns, or within one sweep interval after it.
+  `set_timeout(0)` raises `InvalidArgumentException` (zero removes a deadline in ate-env, where
+  E2B's `set_timeout(0)` makes the sandbox expire at once,
+  [Set sandbox timeout](https://docs.e2b.dev/api-reference/sandboxes/set-sandbox-timeout)).
+  `connect()` on a paused sandbox follows E2B's
+  [Auto-resume](https://docs.e2b.dev/sandbox/auto-resume) rule (`max(T, 300 s)` on the creator
+  object). On a server without `time_to_live`, `timeout` and `set_timeout` only emit
+  `TimeoutNotEnforcedWarning`; server features are read once per process and endpoint, so a program
+  must restart after the server gains or loses `time_to_live`.
+  - **Ways a running sandbox can have no deadline:** a data-plane call wakes a paused sandbox
+    without `connect()`, and the sandbox then runs with no deadline, also one created with a
+    `timeout`. Four more ways leave a running sandbox with no deadline: (1) the program ends inside
+    `pause()` after the deadline is removed, or `pause()` raises after the removal (lost answer,
+    timeout, cancellation or a failed restore); (2) the program ends, or the caller cancels, inside
+    `connect` after the resume and before the deadline is written; (3) a `connect` fails and the
+    sandbox still wakes; and (4) a sandbox created without `timeout` gets `set_timeout`, `pause()`
+    and `connect()`, where E2B gives 300 s. A `connect` gives a running sandbox without a deadline
+    none, with or without `timeout`: only `set_timeout` does. Issue #158 tracks a planned default
+    time to live of `ate-env-api` as the protection once built; no server default exists until then
+    (use `kill`, a `with` block or `set_timeout`), and `pause()` removes each deadline, also one
+    that the class did not set.
+  - **Pause, restore and recovery:** a `pause()` of a sandbox that is already paused removes its
+    deadline, also one that a `set_timeout` set after the pause. A suspend can end after `pause()`
+    raised: one that completes after the restore leaves a paused sandbox with the old deadline, and
+    one that fails later leaves a running sandbox with none. When a failed `pause()` restores after
+    the old deadline has passed or has less than 1 s left, it writes 1 s and the next sweep deletes
+    the sandbox. After a `pause()` or a `connect` that raised, `get_info` shows the state and the
+    deadline, a second `pause()` leaves a paused sandbox with no deadline, and a `set_timeout`
+    gives a running one a deadline. A `pause()` whose suspend fails, and a `connect` that resumes a
+    sandbox, can take 30 s longer than `request_timeout`.
+  - **Extra calls, rate limits and races:** on a server with `time_to_live`, each `pause()` makes
+    one more call to `ate-env-api` under the rate limit of the environment store, the restore of a
+    failed `pause()` waits under the same limit within its 30 s, each `connect` that moves a
+    deadline writes under the same limit (and concurrent deadline writes can fail with
+    `SandboxException` for `Aborted`), a `connect` that can move a deadline reads once more after
+    its resume, and each fails when its call fails. `Sandbox.connect(sandbox_id)` restores no
+    timeout of create until E2B-65 (step 2 of #75). The class compares with the deadline that a
+    read returns, on the clock of the program: two calls at once, a read behind a write, or a clock
+    that differs from the server's can keep a shorter deadline, set none, extend one that is
+    already removed, leave a paused sandbox with a running deadline when `connect` and `pause()`
+    race (`get_info` shows it and a second `pause()` removes it), or make a failed `pause()`
+    restore none or another deadline.
+  - **`get_info().end_at`:** `end_at` is `datetime.max` in UTC for a sandbox without a deadline;
+    converting it to a time zone east of UTC raises `OverflowError`, and `get_info` can show the
+    earlier `end_at` right after a write because reads use the informer (`EM-D`).
 - **No envd access token.** envd accepts each caller that the port proxy lets through: the caller
   token of `ate-env-api` is the guard.
 - **Deadlines.** Each call to `ate-env-api` has a deadline. `request_timeout` sets it for one call,
   and as an argument of `create` or `connect` for the later calls of that sandbox, as in E2B.
   Without it, `create`, `connect` and `pause` have 300 s and the other calls 60 s. E2B's
   `request_timeout=0` (no timeout) is 300 s here. The deadline of `create` covers the wait for envd;
-  the cleanup of a failed `create` has 30 s more, and the error says when the environment may remain.
+  the cleanup of a failed `create`, the restore of a failed `pause`, and the post-resume deadline
+  read and write of `connect` each have 30 s more, and the error says when the environment may
+  remain or run without the deadline.
 - **A gone environment.** A data-plane call gets the port proxy's answer through the SDK's own
   mapping, which expects E2B's proxy. For an environment that is deleted, a command or a PTY call
   raises `NotFoundException` and a file call `FileNotFoundException`; on E2B both raise
@@ -160,9 +213,10 @@ creates nothing.
   `egress_proxy`, `dns_servers`, `allow_public_traffic`, `mask_request_host` and `https_ports`.
 - **The server.** A create that sends a policy needs a server that lists the feature
   `egress_policy`, else it fails and creates nothing. The classes read the features of the server
-  once per process and endpoint, when a create sends a policy or its policy depends on the server:
-  restart the program after the server's default policy changes, and after an upgrade of
-  `ate-env-api` that adds a feature such as `egress_policy_wait`.
+  once per process and endpoint when a call depends on egress policy, `labels`, or `time_to_live`:
+  restart the program after the server's default policy changes, and after an upgrade or flag
+  change of `ate-env-api` that adds or removes a feature such as `egress_policy_wait`, `labels`, or
+  `time_to_live`.
 - **`update_network`** replaces the policy, in the instance form and the class form. Its dict maps
   as the arguments of `create` do, with `allow_internet_access` as a key, and the same shapes are
   refused. It calls `SetEnvironmentEgressPolicy` with `wait_for_enforcement` and returns `None` once
@@ -230,7 +284,7 @@ return paginators over the configured atespace.
   `metadata={}` skip the feature check, and unfiltered listing works when `ListEnvironments` is
   allowed for the atespace by `-list-environments-atespaces`
   (`ate-env manifest --list-environments-atespaces`). Server features are cached once per process
-  and endpoint, so a running program must restart after the server gains `labels`.
+  and endpoint, so a running program must restart after the server gains or loses `labels`.
 - **Refused arguments.** `order`, `SandboxQuery.started_after` and `SandboxQuery.template` raise
   `SandboxException`.
 
@@ -240,7 +294,7 @@ The classes override public names of the SDK only, and refuse by default. Each r
 `SandboxException` that names this document, and `create` then creates nothing.
 
 - Methods: each public method of the SDK class that is not in the table above, also one that a
-  newer SDK adds. At e2b 2.65: `set_timeout`, `get_host`, `download_url`, `upload_url`,
+  newer SDK adds. At e2b 2.65: `get_host`, `download_url`, `upload_url`,
   `fork`, `create_snapshot`, `list_snapshots`, `delete_snapshot`, `get_metrics`, `get_mcp_url`,
   `get_mcp_token`. At e2b 2.67 also `set_paused_retention`.
 - Arguments: each argument with a value that is not `None` and not the SDK's default, except the
@@ -255,8 +309,9 @@ The classes override public names of the SDK only, and refuse by default. Each r
 - Accepted: `template`, `timeout`, `metadata`, `envs`, `logger`, and the mapped shapes of
   `allow_internet_access` and `network` of `create`; `query` (`metadata` and `state`), `limit` and
   `next_token` of `list`; the mapped shapes of `update_network`; `timeout` and `logger` of
-  `connect`; `keep_memory=True` and `mode="full"` of `pause`; and the options `request_timeout`,
-  `sandbox_url`, `http_version`, `debug=False`, `api_key` and `validate_api_key`.
+  `connect`; `timeout` of `set_timeout`; `keep_memory=True` and `mode="full"` of `pause`; and the
+  options `request_timeout`, `sandbox_url`, `http_version`, `debug=False`, `api_key` and
+  `validate_api_key`.
 
 `e2b` is held to `>=2.65,<3`. A newer 2.x cannot widen what the classes do: a new method or a new
 argument is refused, and the SDK object holds no API key and an API address that does not resolve
@@ -268,12 +323,14 @@ a required check.
 ### How it is tested
 
 - `make ci-e2b` runs the unit tests against a fake `ate-env-api` with a fake envd for `/health`,
-  `/init` and one process start: the lifecycle, the cleanup, the deadlines, the refusals, the
-  egress policy of `create` and `update_network`, `metadata`, `Sandbox.list`, and the structure of
-  the classes and paginators. No command, file or PTY call runs there.
+  `/init` and one process start: the lifecycle, the cleanup, the deadlines, `timeout` and
+  `set_timeout` (`E2B-51` to `E2B-63`), the refusals, the egress policy of `create` and
+  `update_network`, `metadata`, `Sandbox.list`, and the structure of the classes and paginators. No
+  command, file or PTY call runs there.
 - The Kind E2E job runs [`tests/test_sandbox_e2e.py`](./tests/test_sandbox_e2e.py) on a cluster,
   under gVisor, through the port proxy on plaintext HTTP/1.1, with the public SDK calls only:
   - `create` with `envs`, and the `with` block;
+  - `create` with `timeout`, `pause`, and `connect` restoring the deadline (`E2B-83`);
   - `create` with `metadata`, `get_info` for `metadata`, and `Sandbox.list` paging by `metadata`
     and `state`;
   - `commands.run` with its output, exit code, callbacks, `envs=`, `cwd=` and `user=`, also a user
@@ -356,7 +413,7 @@ started survive a suspend; a file written for another user belongs to that user,
 template without `CHOWN`, `DAC_OVERRIDE` or `FOWNER`; a request without the API token gets `401`
 from the port proxy. One case records what envd does in an image with a non-root `USER`.
 
-## Limits
+## Layer limits
 
 - An image with a non-root `USER` is not supported (see [What the image needs](#what-the-image-needs)).
 - The image holds envd's own licence. It does not hold the notices of the Go modules that the

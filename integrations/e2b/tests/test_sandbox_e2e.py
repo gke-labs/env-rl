@@ -30,6 +30,7 @@ gVisor, through the port proxy.
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import os
 import re
@@ -350,3 +351,54 @@ def test_e2b82_metadata_and_list_end_to_end() -> None:
 
         all_items, _ = _collect_pages(Sandbox.list())
         assert {running_sb.sandbox_id, paused_sb.sandbox_id} <= {s.sandbox_id for s in all_items}
+
+
+def test_e2b83_timeout_end_to_end() -> None:
+    """E2B-83: create(timeout=T), pause() clearing, and connect() restore on the shared Kind deployment."""
+    ttl_s = 600
+    no_deadline = datetime.datetime.max.replace(tzinfo=datetime.UTC)
+    with Sandbox.create(timeout=ttl_s) as sandbox:
+        # 1) Create sets end_at == started_at + T within 1 s (informer delay up to 15 s, EM-D).
+        deadline = time.monotonic() + 15
+        while True:
+            info = sandbox.get_info()
+            if (
+                info.end_at != no_deadline
+                and abs((info.end_at - (info.started_at + datetime.timedelta(seconds=ttl_s))).total_seconds()) <= 1.0
+            ):
+                break
+            assert time.monotonic() < deadline, (
+                f"expected end_at ~= started_at + {ttl_s}s within 15s, got "
+                f"started_at={info.started_at}, end_at={info.end_at}"
+            )
+            time.sleep(0.5)
+
+        # 2) pause() clears the deadline and reports PAUSED with datetime.max UTC (E2B-61).
+        assert sandbox.pause() is True
+        deadline = time.monotonic() + 15
+        while True:
+            info = sandbox.get_info()
+            if info.state is SandboxState.PAUSED and info.end_at == no_deadline:
+                break
+            assert time.monotonic() < deadline, (
+                f"expected PAUSED with no deadline within 15s, got state={info.state}, end_at={info.end_at}"
+            )
+            time.sleep(0.5)
+
+        # 3) connect() on the same object restores max(T, 300) after that connect, within its duration.
+        before_connect = datetime.datetime.now(datetime.UTC)
+        sandbox.connect()
+        after_connect = datetime.datetime.now(datetime.UTC)
+        want_s = max(ttl_s, 300)
+        lo = before_connect + datetime.timedelta(seconds=want_s - 2)
+        hi = after_connect + datetime.timedelta(seconds=want_s + 2)
+        deadline = time.monotonic() + 15
+        while True:
+            info = sandbox.get_info()
+            if info.state is SandboxState.RUNNING and lo <= info.end_at <= hi:
+                break
+            assert time.monotonic() < deadline, (
+                f"expected RUNNING with end_at in [{lo}, {hi}] within 15s, got "
+                f"state={info.state}, end_at={info.end_at}"
+            )
+            time.sleep(0.5)

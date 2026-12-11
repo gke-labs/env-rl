@@ -16,10 +16,10 @@
 
 Each function here is one public method of the SDK class. It runs in the
 thread of the caller: it binds the arguments to the SDK's signature, refuses
-what the class cannot honour, warns, reads the settings, and returns a
-coroutine of ``_core``. ``install`` puts them on a class; the sync class
-passes a ``run`` that runs the coroutine on its background loop, and the
-async class returns the coroutine to ``await``.
+what the class cannot honour, captures caller location for warnings, reads the
+settings, and returns a coroutine of ``_core``. ``install`` puts them on a
+class; the sync class passes a ``run`` that runs the coroutine on its
+background loop, and the async class returns the coroutine to ``await``.
 
 The couplings to the SDK are here: its constructor, ``ConnectionConfig`` and
 ``SandboxInfo``. All are public names of ``e2b``.
@@ -37,7 +37,7 @@ from ate_env_rl import EnvironmentInfo
 from e2b import ConnectionConfig, SandboxInfo, SandboxState
 from packaging.version import Version
 
-from . import _core, _metadata, _network
+from . import _core, _metadata, _network, _timeout
 from ._settings import Settings
 from ._surface import (
     ALLOWED_OPTS,
@@ -47,7 +47,6 @@ from ._surface import (
     dual,
     guard,
     sdk_base,
-    warn_timeout,
 )
 
 # The envd that integrations/e2b/layer builds. The SDK reads it only to pick
@@ -67,6 +66,7 @@ class _State:
 
     settings: Settings
     request_timeout: float | None
+    create_timeout: int | None = None
 
 
 def _config(settings: Settings, env_id: str, values: dict[str, Any]) -> ConnectionConfig:
@@ -85,7 +85,14 @@ def _config(settings: Settings, env_id: str, values: dict[str, Any]) -> Connecti
     )
 
 
-def _attach(cls: type, settings: Settings, env_id: str, values: dict[str, Any]) -> Any:
+def _attach(
+    cls: type,
+    settings: Settings,
+    env_id: str,
+    values: dict[str, Any],
+    *,
+    create_timeout: int | None = None,
+) -> Any:
     """Builds the SDK object for an environment, with no call to it."""
     sandbox = cls(
         sandbox_id=env_id,
@@ -95,7 +102,7 @@ def _attach(cls: type, settings: Settings, env_id: str, values: dict[str, Any]) 
         traffic_access_token=None,
         connection_config=_config(settings, env_id, values),
     )
-    sandbox._ate = _State(settings, values.get("request_timeout"))
+    sandbox._ate = _State(settings, values.get("request_timeout"), create_timeout)
     return sandbox
 
 
@@ -120,7 +127,8 @@ def _target(sandbox: Any, values: dict[str, Any]) -> tuple[Settings, str, float 
 
 def create(cls: type, _sandbox: None, args: tuple, kwargs: dict[str, Any]) -> Awaitable[Any]:
     values = bind(sdk_base(cls), "create", args, kwargs)
-    warn_timeout(values["timeout"])
+    timeout = _timeout.validate_timeout(values["timeout"], allow_none=True, what="create")
+    caller = _timeout.caller_location() if timeout is not None else _timeout.UNKNOWN_CALLER
     settings = Settings.from_env(values.get("sandbox_url"))
     _config(settings, "", values)  # an option the SDK refuses creates nothing
     labels = _metadata.validate_metadata(values["metadata"])
@@ -134,9 +142,11 @@ def create(cls: type, _sandbox: None, args: tuple, kwargs: dict[str, Any]) -> Aw
             values.get("request_timeout"),
             egress,
             labels,
+            timeout=timeout,
+            caller=caller,
         )
         try:
-            return _attach(cls, settings, env_id, values)
+            return _attach(cls, settings, env_id, values, create_timeout=timeout)
         except BaseException as e:
             await _core.discard(settings, env_id, e)
             raise
@@ -146,26 +156,48 @@ def create(cls: type, _sandbox: None, args: tuple, kwargs: dict[str, Any]) -> Aw
 
 def connect(cls: type, sandbox: Any, args: tuple, kwargs: dict[str, Any]) -> Awaitable[Any]:
     values = bind(sdk_base(cls), "connect", args, kwargs, class_form=sandbox is None)
-    warn_timeout(values["timeout"])
+    timeout = _timeout.validate_timeout(values["timeout"], allow_none=True, what="connect")
+    caller = _timeout.caller_location() if timeout is not None else _timeout.UNKNOWN_CALLER
     settings, env_id, request_timeout = _target(sandbox, values)
+    create_timeout: int | None = None
     if sandbox is None:
         sandbox = _attach(cls, settings, env_id, values)
+    else:
+        state = getattr(sandbox, "_ate", None)
+        create_timeout = state.create_timeout if state is not None else None
 
     async def go() -> Any:
-        await _core.resume(settings, env_id, request_timeout)
+        await _core.resume(
+            settings,
+            env_id,
+            request_timeout,
+            timeout=timeout,
+            create_timeout=create_timeout,
+            caller=caller,
+        )
         return sandbox
 
     return go()
 
 
+def set_timeout(cls: type, sandbox: Any, args: tuple, kwargs: dict[str, Any]) -> Awaitable[None]:
+    values = bind(sdk_base(cls), "set_timeout", args, kwargs, class_form=sandbox is None)
+    timeout = _timeout.validate_timeout(values["timeout"], allow_none=False, what="set_timeout")
+    assert timeout is not None
+    caller = _timeout.caller_location()
+    settings, env_id, request_timeout = _target(sandbox, values)
+    return _core.set_timeout(settings, env_id, timeout, request_timeout, caller=caller)
+
+
 def _sandbox_info(env_id: str, info: EnvironmentInfo) -> SandboxInfo:
     epoch = datetime.datetime.fromtimestamp(0, datetime.UTC)
+    no_deadline = datetime.datetime.max.replace(tzinfo=datetime.UTC)
     known = dict(
         sandbox_id=env_id,
         template_id=info.template.name if info.template else "",
         metadata=_metadata.strip_internal_labels(info.labels),
-        started_at=epoch,
-        end_at=epoch,
+        started_at=info.create_time if info.create_time is not None else epoch,
+        end_at=info.expire_time if info.expire_time is not None else no_deadline,
         state=SandboxState.PAUSED if info.status in _core.PAUSED else SandboxState.RUNNING,
         cpu_count=0,
         memory_mb=0,
@@ -211,6 +243,7 @@ def _is_running(cls: type, sandbox: Any, args: tuple, kwargs: dict[str, Any]) ->
 
 METHODS: dict[str, Callable[..., Awaitable[Any]]] = {
     "connect": connect,
+    "set_timeout": set_timeout,
     "get_info": get_info,
     "is_running": _is_running,
     "pause": _simple("pause", _core.pause),

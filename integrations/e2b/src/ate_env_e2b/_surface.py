@@ -28,7 +28,6 @@ SDK cannot widen what the classes do:
 from __future__ import annotations
 
 import inspect
-import warnings
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -45,7 +44,7 @@ ANY = object()
 ALLOWED: dict[str, dict[str, Any]] = {
     "create": {
         "template": ANY,
-        "timeout": ANY,  # warns: nothing enforces it
+        "timeout": ANY,
         "metadata": ANY,
         "envs": ANY,
         "logger": ANY,
@@ -54,6 +53,7 @@ ALLOWED: dict[str, dict[str, Any]] = {
         "network": ANY,
     },
     "connect": {"timeout": ANY, "logger": ANY},
+    "set_timeout": {"timeout": ANY},
     "pause": {"keep_memory": (True,), "mode": ("full",)},
     "beta_pause": {"keep_memory": (True,), "mode": ("full",)},
     "kill": {},
@@ -106,22 +106,11 @@ INHERITED = frozenset(
 
 
 class TimeoutNotEnforcedWarning(UserWarning):
-    """A sandbox ``timeout`` was given, and no server ends the environment."""
+    """A sandbox ``timeout`` or ``set_timeout`` was given, and the server lacks ``time_to_live``."""
 
 
 def unsupported(what: str) -> SandboxException:
     return SandboxException(f"{what} is not supported on ate-env; see {DOC}")
-
-
-def warn_timeout(timeout: int | None) -> None:
-    """Warns at the line of the program: the caller of the method that called this."""
-    if timeout is not None:
-        warnings.warn(
-            f"timeout={timeout} is not enforced on ate-env: the environment runs until kill() "
-            f"or the end of the `with` block; see {DOC}",
-            TimeoutNotEnforcedWarning,
-            stacklevel=4,
-        )
 
 
 def sdk_base(cls: type) -> type:

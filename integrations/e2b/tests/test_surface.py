@@ -51,7 +51,6 @@ REFUSED_DOC = r"not supported on ate-env; see integrations/e2b/README\.md"
 MAPPED = set(ALLOWED)
 # Refused: what guard() finds at e2b 2.65.
 REFUSED = {
-    "set_timeout",
     "get_host",
     "download_url",
     "upload_url",
@@ -187,8 +186,12 @@ def test_an_argument_that_a_newer_sdk_adds_is_refused_when_it_has_a_value(
     # The public signature of the SDK's method is what bind() reads.
     monkeypatch.setattr(_surface.inspect, "signature", lambda method: newer)
 
-    # The arguments that the method requires: update_network's network.
-    required = {"network": {"allow_internet_access": False}} if name == "update_network" else {}
+    # The arguments that the method requires: update_network's network, set_timeout's timeout.
+    required: dict[str, object] = {}
+    if name == "update_network":
+        required = {"network": {"allow_internet_access": False}}
+    elif name == "set_timeout":
+        required = {"timeout": 60}
     assert bind(base, name, (), required)["tier"] == "standard"
     assert bind(base, name, (), {**required, "region": None, "tier": "standard"})["region"] is None
     for kwargs in ({**required, "region": "eu"}, {**required, "tier": "fast"}):

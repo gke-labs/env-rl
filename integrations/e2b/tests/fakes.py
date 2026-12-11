@@ -27,14 +27,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import datetime
 import json
 import re
 import struct
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 import grpc
 import grpc.aio
@@ -63,11 +65,37 @@ class FakeAteEnv:
     # What GetServerInfo lists (None: UNIMPLEMENTED, as a server from before
     # it), and how often it was called.
     features: list[str] | None = field(
-        default_factory=lambda: ["rootfs_image", "egress_policy", "egress_policy_wait", "labels"]
+        default_factory=lambda: [
+            "rootfs_image",
+            "egress_policy",
+            "egress_policy_wait",
+            "labels",
+            "time_to_live",
+        ]
     )
     server_info_calls: int = 0
     # GetServerInfo calls answered UNAVAILABLE before it answers.
     server_info_failures: int = 0
+    # time_to_live (seconds, or None) sent on each CreateEnvironment request.
+    create_ttls: list[float | None] = field(default_factory=list)
+    # When set, CreateEnvironment refuses BEFORE creating any environment.
+    create_error: tuple[grpc.StatusCode, str] | None = None
+    # SetEnvironmentTimeToLive requests: (id, atespace, seconds).
+    ttl_sets: list[tuple[str, str, float]] = field(default_factory=list)
+    # Queued SetEnvironmentTimeToLive faults: (code, message, apply_first).
+    ttl_set_errors: list[tuple[grpc.StatusCode, str, bool]] = field(default_factory=list)
+    # Recorded GetEnvironment ids, queued faults, and optional read-override hook
+    # (for simulating stale informer reads or state changes between reads).
+    get_calls: list[str] = field(default_factory=list)
+    get_errors: list[tuple[grpc.StatusCode, str]] = field(default_factory=list)
+    on_get: Callable[[str, dict[str, Any]], dict[str, Any] | None] | None = None
+    # Queued SuspendEnvironment faults and optional hook invoked during suspend.
+    suspend_errors: list[tuple[grpc.StatusCode, str]] = field(default_factory=list)
+    on_suspend: Callable[[str], None] | None = None
+    # Optional hook invoked on proxy HTTP requests: (method, path, env_id).
+    on_proxy: Callable[[str, str, str], None] | None = None
+    # Events signaled as soon as an RPC or proxy wake handler starts (before delays).
+    entered: dict[str, threading.Event] = field(default_factory=dict)
     # ListEnvironments requests: (atespace, page_size, page_token, statuses, label_selector).
     list_requests: list[tuple[str, int, str, list[int], dict[str, str]]] = field(default_factory=list)
     # Allowed atespaces for ListEnvironments (defaults to [DEFAULT_ATESPACE] like ate-env-api).
@@ -152,16 +180,23 @@ class _Environments(env_pb2_grpc.EnvironmentServiceServicer):
     def __init__(self, state: FakeAteEnv) -> None:
         self.state = state
 
-    def _pb(self, env_id: str) -> env_pb2.Environment:
-        e = self.state.envs[env_id]
+    def _pb(self, env_id: str, override: dict[str, Any] | None = None) -> env_pb2.Environment:
+        e = self.state.envs[env_id] if override is None else {**self.state.envs[env_id], **override}
         atespace = e.get("atespace", DEFAULT_ATESPACE)
-        return env_pb2.Environment(
+        pb = env_pb2.Environment(
             id=env_id,
             atespace=atespace,
             template=env_pb2.Template(name=e.get("template", "e2b-base"), atespace=atespace),
             status=e.get("status", int(EnvironmentStatus.RUNNING)),
             labels=e.get("labels", {}),
         )
+        create_time = e.get("create_time")
+        if create_time is not None:
+            pb.create_time.FromDatetime(create_time)
+        expire_time = e.get("expire_time")
+        if expire_time is not None:
+            pb.expire_time.FromDatetime(expire_time)
+        return pb
 
     async def CreateEnvironment(self, request, context):
         s = self.state
@@ -169,11 +204,26 @@ class _Environments(env_pb2_grpc.EnvironmentServiceServicer):
         s.creates.append(
             (request.id, request.atespace, request.template.name, request.rootfs_image)
         )
+        ttl_s: float | None = None
+        if request.HasField("time_to_live"):
+            td = request.time_to_live.ToTimedelta()
+            if td.total_seconds() != 0:
+                ttl_s = td.total_seconds()
+        s.create_ttls.append(ttl_s)
         s.egress_policies.append(
             _egress_policy_from_pb(request.egress_policy)
             if request.HasField("egress_policy")
             else None
         )
+        if s.create_error is not None:
+            await context.abort(*s.create_error)
+        if ttl_s is not None and ttl_s < 0:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "time_to_live must be >= 0")
+        if ttl_s is not None and "time_to_live" not in (s.features or ()):
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "time_to_live requires --environment-store=configmaps (feature time_to_live)",
+            )
         if err := _validate_labels("labels", request.labels):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
         if request.labels and "labels" not in (s.features or ()):
@@ -183,21 +233,32 @@ class _Environments(env_pb2_grpc.EnvironmentServiceServicer):
             )
         if request.id in s.envs:
             await context.abort(grpc.StatusCode.ALREADY_EXISTS, "exists")
+        now = datetime.datetime.now(datetime.UTC)
+        expire_time = now + datetime.timedelta(seconds=ttl_s) if ttl_s is not None else None
         s.envs[request.id] = {
             "atespace": request.atespace or DEFAULT_ATESPACE,
             "template": request.template.name,
             "status": int(EnvironmentStatus.RUNNING),
             "labels": dict(request.labels),
+            "create_time": now,
+            "expire_time": expire_time,
         }
         if s.create_code_after is not None:
             await context.abort(s.create_code_after, "the answer was lost")
         return env_pb2.CreateEnvironmentResponse(environment=self._pb(request.id))
 
     async def GetEnvironment(self, request, context):
-        await asyncio.sleep(self.state.delays.get("GetEnvironment", 0))
-        if request.id not in self.state.envs:
+        s = self.state
+        s.get_calls.append(request.id)
+        if ev := s.entered.get("GetEnvironment"):
+            ev.set()
+        await asyncio.sleep(s.delays.get("GetEnvironment", 0))
+        if s.get_errors:
+            await context.abort(*s.get_errors.pop(0))
+        if request.id not in s.envs:
             await context.abort(grpc.StatusCode.NOT_FOUND, f"environment {request.id} not found")
-        return env_pb2.GetEnvironmentResponse(environment=self._pb(request.id))
+        override = s.on_get(request.id, s.envs[request.id]) if s.on_get is not None else None
+        return env_pb2.GetEnvironmentResponse(environment=self._pb(request.id, override))
 
     async def ListEnvironments(self, request, context):
         s = self.state
@@ -297,13 +358,49 @@ class _Environments(env_pb2_grpc.EnvironmentServiceServicer):
 
     async def SuspendEnvironment(self, request, context):
         s = self.state
+        if ev := s.entered.get("SuspendEnvironment"):
+            ev.set()
+        await asyncio.sleep(s.delays.get("SuspendEnvironment", 0))
         if request.id not in s.envs:
             await context.abort(grpc.StatusCode.NOT_FOUND, f"environment {request.id} not found")
         s.suspends.append((request.id, int(request.mode)))
+        if s.on_suspend is not None:
+            s.on_suspend(request.id)
+        if s.suspend_errors:
+            await context.abort(*s.suspend_errors.pop(0))
         # Like ate-env-api: no change for an environment that is not running.
-        if s.status(request.id) is EnvironmentStatus.RUNNING:
+        if request.id in s.envs and s.status(request.id) is EnvironmentStatus.RUNNING:
             s.set_status(request.id, EnvironmentStatus.SUSPENDED)
         return env_pb2.SuspendEnvironmentResponse()
+
+    async def SetEnvironmentTimeToLive(self, request, context):
+        s = self.state
+        if ev := s.entered.get("SetEnvironmentTimeToLive"):
+            ev.set()
+        await asyncio.sleep(s.delays.get("SetEnvironmentTimeToLive", 0))
+        ttl_s = request.time_to_live.ToTimedelta().total_seconds() if request.HasField("time_to_live") else 0.0
+        s.ttl_sets.append((request.id, request.atespace or DEFAULT_ATESPACE, ttl_s))
+        if ttl_s < 0:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "time_to_live must be >= 0")
+        if "time_to_live" not in (s.features or ()):
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "SetEnvironmentTimeToLive requires --environment-store=configmaps (feature time_to_live)",
+            )
+        err = s.ttl_set_errors.pop(0) if s.ttl_set_errors else None
+        if err is not None and not err[2]:
+            await context.abort(err[0], err[1])
+        if request.id not in s.envs:
+            await context.abort(grpc.StatusCode.NOT_FOUND, f"environment {request.id} not found")
+        if ttl_s == 0:
+            s.envs[request.id]["expire_time"] = None
+        else:
+            s.envs[request.id]["expire_time"] = datetime.datetime.now(datetime.UTC) + datetime.timedelta(
+                seconds=ttl_s
+            )
+        if err is not None:
+            await context.abort(err[0], err[1])
+        return env_pb2.SetEnvironmentTimeToLiveResponse(environment=self._pb(request.id))
 
     async def DeleteEnvironment(self, request, context):
         await asyncio.sleep(self.state.delays.get("DeleteEnvironment", 0))
@@ -412,6 +509,8 @@ def _proxy_handler(state: FakeAteEnv) -> type[BaseHTTPRequestHandler]:
             state.requests.append((self.command, self.path, env_id))
             state.header_values.extend(self.headers.values())
             state.header_names.update(name.lower() for name in self.headers)
+            if state.on_proxy is not None:
+                state.on_proxy(self.command, self.path, env_id)
 
             # The port proxy: the caller token, then the environment's state.
             if state.require_token is not None and (
@@ -435,6 +534,8 @@ def _proxy_handler(state: FakeAteEnv) -> type[BaseHTTPRequestHandler]:
                 )
             if status is not EnvironmentStatus.RUNNING:
                 if state.wake_503s > 0:
+                    if ev := state.entered.get("wake"):
+                        ev.set()
                     state.wake_503s -= 1
                     return self._answer(
                         503, f"environment {env_id} is still waking; retry", {"Retry-After": "1"}
