@@ -21,9 +21,11 @@ import shutil
 import ssl
 import subprocess
 import time
+import uuid
 
+import httpx
 import pytest
-from ate_env_rl import RpcError
+from ate_env_rl import InfrastructureError, RpcError
 
 from .conftest import IMAGE, SESSION_KEY
 from .fakes import FakeAteEnv, serve
@@ -355,3 +357,59 @@ def test_oh22_rest_client_matches_the_sdk_client(stack, tmp_path):
             assert pool._max_connections == sdk_pool._max_connections
         finally:
             sdk.close()
+
+
+def test_oh24_fatal_tls_error_on_shared_client_is_not_misclassified(
+    agent_server, pki, tls_env, tmp_path, monkeypatch
+):
+    """OH-24: fatal TLS verification and mTLS client-certificate alerts on ws.client,
+    execute_command, and release_runtime propagate as non-infrastructure TLS errors."""
+    import ate_env_openhands.workspace as wsmod
+
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", pki["client-bundle"])
+    state = FakeAteEnv(upstreams={8000: agent_server})
+    with serve(state, tls=pki["server"], client_ca=pki["ca"]) as (api_url, state):
+        with make(api_url, state, tmp_path) as ws:
+            try:
+                # 1) Server certificate verification failure (wrong server name).
+                monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", "wrong.ate-env.svc")
+                ws.reset_client()
+                scoped = ws.model_copy(
+                    update={"runtime_conversation_id": uuid.uuid4()}, deep=True
+                )
+                try:
+                    for fn in (
+                        lambda: ws.client.get("/health"),
+                        lambda: ws.execute_command("echo hi", timeout=10),
+                        lambda: scoped.release_runtime(),
+                    ):
+                        with pytest.raises(httpx.NetworkError) as caught:
+                            fn()
+                        assert not isinstance(caught.value, InfrastructureError)
+                        assert wsmod._tls_failed(caught.value)
+                finally:
+                    scoped.cleanup()
+
+                # 2) TLS 1.3 mTLS alert on expired client certificate.
+                monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", SERVER_NAME)
+                monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", pki["expired-client-bundle"])
+                ws.reset_client()
+                scoped_expired = ws.model_copy(
+                    update={"runtime_conversation_id": uuid.uuid4()}, deep=True
+                )
+                try:
+                    for fn in (
+                        lambda: ws.client.get("/health"),
+                        lambda: ws.execute_command("echo hi", timeout=10),
+                        lambda: scoped_expired.release_runtime(),
+                    ):
+                        with pytest.raises(httpx.NetworkError) as caught:
+                            fn()
+                        assert not isinstance(caught.value, InfrastructureError)
+                        assert wsmod._tls_failed(caught.value)
+                finally:
+                    scoped_expired.cleanup()
+            finally:
+                # Restore valid TLS env so cleanup() deletes the environment over gRPC.
+                monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", SERVER_NAME)
+                monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", pki["client-bundle"])

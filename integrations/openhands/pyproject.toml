@@ -38,7 +38,7 @@ dependencies = [
 examples = ["openhands-tools==1.55.0"]
 # The integration tests start a real agent-server on localhost behind a fake
 # port proxy.
-test = ["pytest>=8", "openhands-agent-server==1.55.0", "openhands-tools==1.55.0"]
+test = ["pytest>=8", "hypothesis>=6.100", "openhands-agent-server==1.55.0", "openhands-tools==1.55.0"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -23,7 +23,8 @@ import json
 from types import SimpleNamespace
 
 import pytest
-from ate_env_rl import FleetConfig, SandboxFleet, Task
+from ate_env_rl import FleetConfig, SandboxFleet, SandboxStartError, Task
+from ate_env_rl.errors import START_FAILURE_CRASHED
 
 from ate_env_openhands import (
     AteEnvWorkspace,
@@ -157,8 +158,10 @@ def test_handle_workspace_stops_at_once_on_a_crashed_environment(stack, tmp_path
     fleet = _RegisteringFleet(state)
     handle = fleet.acquire(TASK)
     state.refuse = CRASHED
-    with pytest.raises(RuntimeError, match="has crashed.*create a new one"):
+    with pytest.raises(SandboxStartError, match="has crashed.*create a new one") as caught:
         make_handle_workspace(handle, **kw(api_url, state, tmp_path, health_check_timeout=30))
+    assert caught.value.reason == START_FAILURE_CRASHED
+    assert caught.value.retryable is True
     assert state.refusals == 1, "the health wait stopped after the first answer"
     assert state.deletes == [] and fleet.released == []  # the fleet still owns it
     fleet.release(handle)
@@ -168,8 +171,10 @@ def test_fleet_workspace_releases_at_once_on_a_crashed_environment(stack, tmp_pa
     api_url, state = stack
     fleet = _RegisteringFleet(state)
     state.refuse = CRASHED
-    with pytest.raises(RuntimeError, match="has crashed"):
+    with pytest.raises(SandboxStartError, match="has crashed") as caught:
         make_fleet_workspace(fleet, TASK, **kw(api_url, state, tmp_path, health_check_timeout=30))
+    assert caught.value.reason == START_FAILURE_CRASHED
+    assert caught.value.retryable is True
     assert state.refusals == 1, "the health wait stopped after the first answer"
     assert len(fleet.released) == 1 and state.deletes == []
 
@@ -180,8 +185,10 @@ def test_handle_workspace_reads_the_state_behind_a_proxy_without_the_rewrite(sta
     handle = fleet.acquire(TASK)
     state.envs[handle.sandbox_id]["status"] = 7  # CRASHED
     state.refuse = (503, "actor ate-env/x unavailable: AssignWorker prerequisite not met")
-    with pytest.raises(RuntimeError, match="has crashed.*create a new one"):
+    with pytest.raises(SandboxStartError, match="has crashed.*create a new one") as caught:
         make_handle_workspace(handle, **kw(api_url, state, tmp_path, health_check_timeout=30))
+    assert caught.value.reason == START_FAILURE_CRASHED
+    assert caught.value.retryable is True
     assert state.refusals == 1, "the health wait stopped after the first answer"
     assert state.deletes == [] and fleet.released == []
     fleet.release(handle)

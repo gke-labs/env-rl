@@ -68,10 +68,12 @@ class FakeAteEnv:
     new_status: int | None = None  # status of a created environment; RUNNING when unset
     gets: int = 0  # GetEnvironment calls
     get_delay: float = 0.0  # GetEnvironment answers this many seconds late
+    get_code: grpc.StatusCode | None = None  # abort GetEnvironment with this status
     api_token: str | None = None  # the proxy requires this bearer when set
     # answer every proxy request with this: (status, body) or (status, body, headers)
     refuse: tuple[int, str] | tuple[int, str, dict[str, str]] | None = None
-    refusals: int = 0  # proxy requests answered with refuse
+    drop_connection: bool = False  # close client socket immediately with no HTTP answer
+    refusals: int = 0  # proxy requests answered with refuse or dropped
     create_lands_after: float | None = None  # create succeeds this late, after the client gave up
     wakes: int = 0
     proxied: list[dict] = field(default_factory=list)
@@ -129,6 +131,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.state.gets += 1
         if self.state.get_delay:
             await asyncio.sleep(self.state.get_delay)
+        if self.state.get_code is not None:
+            await context.abort(self.state.get_code, "get failed")
         if request.id not in self.state.envs:
             await context.abort(grpc.StatusCode.NOT_FOUND, "no such env")
         return env_pb2.GetEnvironmentResponse(environment=self.state.env_pb(request.id))
@@ -203,6 +207,14 @@ def _handler(state: FakeAteEnv):
                     state.client_subjects.append(dict(x[0] for x in peer["subject"]))
                 state.received.append({"method": self.command, "path": self.path,
                                        "headers": dict(self.headers.items())})
+            if state.drop_connection:
+                state.refusals += 1
+                self.close_connection = True
+                with contextlib.suppress(OSError):
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                with contextlib.suppress(OSError):
+                    self.connection.close()
+                return None
             if state.refuse is not None:
                 state.refusals += 1
                 self._reply(*state.refuse)
@@ -263,10 +275,19 @@ def _handler(state: FakeAteEnv):
             return upstream, rest, drop, record
 
         def _reply(self, code: int, text: str, headers: dict[str, str] | None = None) -> None:
+            # _route can reply before reading a request body (e.g. POST);
+            # close the keep-alive socket so unread bytes do not frame as the
+            # next request line.
+            self.close_connection = True
             body = text.encode()
             self.send_response(code)
-            for k, v in (headers or {}).items():
+            hdrs = headers or {}
+            for k, v in hdrs.items():
                 self.send_header(k, v)
+            if text and not any(k.lower() == "content-type" for k in hdrs):
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+            if not any(k.lower() == "connection" for k in hdrs):
+                self.send_header("Connection", "close")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)

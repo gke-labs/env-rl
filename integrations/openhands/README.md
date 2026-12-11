@@ -265,14 +265,32 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
 - The health wait stops at once on an answer that waiting cannot change: 401 or 403 from the proxy
   (`PermissionError`: a missing or wrong `api_token`, or a refused origin), 400 (`ValueError`: the
   proxy refused the port or the id), and 404 when the environment no longer exists. While it
-  retries, it also reads the environment's state over gRPC, at most once every 5 s, and stops on
-  CRASHED (`RuntimeError`: delete it and create a new one), DELETING, or a deleted environment.
+  retries, it also reads the environment's state over gRPC, at most once every 5 s (plus once more
+  before timing out), and stops on CRASHED (`SandboxStartError` with `reason == "crashed"`),
+  DELETING (`SandboxUnavailableError`), or a deleted environment (`SandboxUnavailableError`).
   The Substrate router holds each request while the environment wakes, up to about 10 s; a longer
   wake gets 503 with `Retry-After` and `X-Env-State` from the port proxy, and the wait retries it.
   Thus, after `pause()`, call `resume()` before other requests. A direct call while the wake takes longer than about 10 s, usually only the first wake
   of an environment on a new image, gets that error: `execute_command` returns `exit_code -1` with
   it in `stderr`, `file_upload` and `file_download` return `success=False`, and `RemoteConversation`
   calls raise `httpx.HTTPStatusError` (openhands-sdk 1.55.0).
+- Requests through `workspace.client` classify a lost sandbox with zero retries. A crashed
+  environment (`410`, `X-Env-State: CRASHED`, or control-plane state `CRASHED`) raises
+  `SandboxStartError` (`reason == "crashed"`, `retryable=True`). A deleting or deleted environment
+  (`X-Env-State: DELETING`, control-plane state `DELETING` or `NotFound`, or a peer transport drop
+  such as `httpx.NetworkError` or `httpx.RemoteProtocolError`) raises `SandboxUnavailableError`
+  (`retryable=True`). Ambiguous proxy responses (`text/plain` `404`, `502`, `503`, `504`, or an
+  empty-body `500`) read the control-plane state; when a read fails or returns a non-final state
+  (`RUNNING` or waking), further control-plane reads are throttled to at most once per
+  `STATE_CHECK_INTERVAL` (5 s) so repeated ambiguous responses inside that window pass through
+  without blocking. All workspace methods propagate lost-sandbox errors (`execute_command`,
+  `file_upload`, `file_download`, `_get_secret_value`, `_call_skills_api`, and `_check_versions`
+  included). `RemoteConversation.run()` surfaces them as `ConversationRunError.__cause__`, and other
+  `RemoteConversation` calls raise them directly. Live agent-server read timeouts
+  (`httpx.TimeoutException`), fatal TLS errors, client protocol errors (`httpx.LocalProtocolError`,
+  `httpx.UnsupportedProtocol`), and agent-server JSON errors pass through unchanged. In-guest
+  command failures and timeouts stay `CommandResult` values. Cleanup calls (`release_runtime()` and
+  `RemoteConversation.close()`) ignore lost-sandbox errors so they never mask the original error.
 - A 401 or 403 from the port proxy in the session-key check names `api_token`, not the session key,
   for example when the token changes after the health wait.
 - Only the workspace that created or attached the environment deletes it. A failed constructor

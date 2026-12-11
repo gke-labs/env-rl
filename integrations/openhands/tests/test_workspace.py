@@ -19,15 +19,33 @@ from __future__ import annotations
 import gc
 import logging
 import os
+import ssl
 import sys
+import threading
 import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import grpc
 import httpx
 import pytest
-from ate_env_rl import EnvError, EnvironmentStatus, NotFoundError
+from ate_env_rl import (
+    EnvError,
+    EnvironmentInfo,
+    EnvironmentStatus,
+    InfrastructureError,
+    NotFoundError,
+    RpcError,
+    SandboxStartError,
+    SandboxUnavailableError,
+)
+from ate_env_rl.errors import START_FAILURE_CRASHED
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
+from openhands.sdk.conversation.exceptions import ConversationRunError
 from openhands.sdk.workspace import RemoteWorkspace
+from openhands.sdk.workspace.models import CommandResult
 
 from ate_env_openhands import AteEnvWorkspace, port_capability, port_url
 
@@ -623,9 +641,10 @@ def test_get_secrets_urls_carry_no_capability(monkeypatch, no_finalizer):
 
 def _fails_fast(exc_type, match, **kw):
     t0 = time.monotonic()
-    with pytest.raises(exc_type, match=match):
+    with pytest.raises(exc_type, match=match) as caught:
         make(**kw, health_check_timeout=30)
     assert time.monotonic() - t0 < 5, "the health wait stopped at once"
+    return caught
 
 
 def test_health_stops_at_once_when_the_proxy_wants_a_token(no_finalizer, stack, tmp_path):
@@ -667,8 +686,15 @@ CRASHED = (410, "environment ate-env/x port 8000 has crashed (actor state CRASHE
 def test_health_stops_at_once_on_a_crashed_environment(no_finalizer, stack, tmp_path):
     api_url, state = stack
     state.refuse = CRASHED
-    _fails_fast(RuntimeError, r"has crashed and will not recover \(HTTP 410.*delete it and create a new one",
-                api_url=api_url, state=state, tmp_path=tmp_path)
+    caught = _fails_fast(
+        SandboxStartError,
+        r"has crashed and will not recover \(HTTP 410.*delete it and create a new one",
+        api_url=api_url,
+        state=state,
+        tmp_path=tmp_path,
+    )
+    assert caught.value.reason == START_FAILURE_CRASHED
+    assert caught.value.retryable is True
     assert state.deletes == [state.creates[0]["id"]]
 
 
@@ -679,13 +705,28 @@ def test_health_stops_at_once_on_a_crashed_environment(no_finalizer, stack, tmp_
 def test_health_stops_at_once_on_any_crashed_answer(no_finalizer, stack, tmp_path, answer):
     api_url, state = stack
     state.refuse = answer
-    _fails_fast(RuntimeError, "has crashed", api_url=api_url, state=state, tmp_path=tmp_path)
+    caught = _fails_fast(
+        SandboxStartError,
+        "has crashed",
+        api_url=api_url,
+        state=state,
+        tmp_path=tmp_path,
+    )
+    assert caught.value.reason == START_FAILURE_CRASHED
+    assert caught.value.retryable is True
 
 
 def test_health_stops_at_once_on_a_deleting_environment(no_finalizer, stack, tmp_path):
     api_url, state = stack
     state.refuse = (404, "environment is being deleted (actor state DELETING)", {"X-Env-State": "DELETING"})
-    _fails_fast(RuntimeError, "is being deleted", api_url=api_url, state=state, tmp_path=tmp_path)
+    caught = _fails_fast(
+        SandboxUnavailableError,
+        "is being deleted",
+        api_url=api_url,
+        state=state,
+        tmp_path=tmp_path,
+    )
+    assert caught.value.retryable is True
 
 
 def test_resume_stops_at_once_when_the_environment_crashed(stack, tmp_path):
@@ -693,9 +734,11 @@ def test_resume_stops_at_once_when_the_environment_crashed(stack, tmp_path):
     with make(api_url, state, tmp_path) as ws:
         state.refuse = CRASHED
         t0 = time.monotonic()
-        with pytest.raises(RuntimeError, match="has crashed"):
+        with pytest.raises(SandboxStartError, match="has crashed") as caught:
             ws.resume()
         assert time.monotonic() - t0 < 5
+        assert caught.value.reason == START_FAILURE_CRASHED
+        assert caught.value.retryable is True
 
 
 # What an ate-env-api without the port-proxy rewrite passes through for a
@@ -704,28 +747,40 @@ ROUTER_503 = (503, "actor ate-env/x unavailable: AssignWorker prerequisite not m
                    "ate-env/x (got: ACTOR_STATE_CRASHED, want ACTOR_STATE_SUSPENDED)")
 
 
-@pytest.mark.parametrize("status,match", [
-    (EnvironmentStatus.CRASHED, r"has crashed and will not recover \(state CRASHED.*delete it and create a new one"),
-    (EnvironmentStatus.DELETING, r"is being deleted \(state DELETING"),
+@pytest.mark.parametrize("status,exc_type,match", [
+    (EnvironmentStatus.CRASHED, SandboxStartError, r"has crashed and will not recover \(state CRASHED.*delete it and create a new one"),
+    (EnvironmentStatus.DELETING, SandboxUnavailableError, r"is being deleted \(state DELETING"),
 ])
 def test_health_reads_the_state_behind_a_proxy_without_the_rewrite(no_finalizer, stack, tmp_path,
-                                                                   status, match):
+                                                                   status, exc_type, match):
     api_url, state = stack
     state.new_status = int(status)
     state.refuse = ROUTER_503
-    _fails_fast(RuntimeError, match, api_url=api_url, state=state, tmp_path=tmp_path)
+    caught = _fails_fast(
+        exc_type,
+        match,
+        api_url=api_url,
+        state=state,
+        tmp_path=tmp_path,
+    )
+    assert caught.value.retryable is True
+    if exc_type is SandboxStartError:
+        assert caught.value.reason == START_FAILURE_CRASHED
     assert state.refusals == 1, "the state check stopped the wait after the first 503"
     assert state.deletes == [state.creates[0]["id"]]
 
 
-@pytest.mark.parametrize("wait,reads", [(4, 1), (7, 2)])
+@pytest.mark.parametrize("wait,reads", [(4, 2), (7, 3)])
 def test_health_state_checks_are_spaced(no_finalizer, stack, tmp_path, wait, reads):
     api_url, state = stack
     state.refuse = ROUTER_503  # the environment itself stays RUNNING
     with pytest.raises(RuntimeError, match="did not answer /health"):
         make(api_url, state, tmp_path, health_check_timeout=wait)
     assert state.refusals >= 3
-    assert state.gets == reads, f"{state.gets} state reads in a {wait} s wait, want {reads} (one each 5 s)"
+    assert state.gets == reads, (
+        f"{state.gets} state reads in a {wait} s wait, want {reads} "
+        "(one each 5 s plus one final check before timeout)"
+    )
 
 
 def test_a_stalled_existence_check_cannot_hold_the_wait(no_finalizer, stack, tmp_path):
@@ -745,9 +800,11 @@ def test_resume_reads_the_state_behind_a_proxy_without_the_rewrite(stack, tmp_pa
         state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
         state.refuse = ROUTER_503
         t0 = time.monotonic()
-        with pytest.raises(RuntimeError, match="has crashed"):
+        with pytest.raises(SandboxStartError, match="has crashed") as caught:
             ws.resume()
         assert time.monotonic() - t0 < 5
+        assert caught.value.reason == START_FAILURE_CRASHED
+        assert caught.value.retryable is True
 
 
 def test_resume_stops_at_once_when_the_environment_is_gone(stack, tmp_path):
@@ -755,9 +812,10 @@ def test_resume_stops_at_once_when_the_environment_is_gone(stack, tmp_path):
     with make(api_url, state, tmp_path) as ws:
         state.envs.pop(ws.env_id)  # deleted by someone else
         t0 = time.monotonic()
-        with pytest.raises(RuntimeError, match="no longer exists"):
+        with pytest.raises(SandboxUnavailableError, match="no longer exists") as caught:
             ws.resume()
         assert time.monotonic() - t0 < 5
+        assert caught.value.retryable is True
 
 
 # -- ownership -------------------------------------------------------------------
@@ -946,3 +1004,1614 @@ def test_a_closed_conversation_lets_the_environment_stay_parked(stack, tmp_path)
             assert again.state.id == conversation_id
         finally:
             again.close()
+
+
+# -- lost sandbox (OH-15 to OH-20) ---------------------------------------------
+
+
+_DELETING = (404, "environment ate-env/x port 8000 is being deleted (actor state DELETING)",
+             {"X-Env-State": "DELETING"})
+
+
+def _assert_lost_error(exc: InfrastructureError, kind: str, env_id: str | None) -> None:
+    assert exc.retryable is True
+    assert exc.sandbox_id == env_id
+    if kind == "crashed":
+        assert isinstance(exc, SandboxStartError)
+        assert exc.reason == START_FAILURE_CRASHED
+    else:
+        assert isinstance(exc, SandboxUnavailableError)
+
+
+@pytest.mark.parametrize("kind,refuse", [
+    ("crashed", CRASHED),
+    ("deleting", _DELETING),
+])
+def test_oh15_shared_client_and_workspace_methods_raise_infrastructure_error(
+    stack, tmp_path, kind, refuse
+):
+    """OH-15: Every HTTP call through the workspace's shared client and every
+    catch-all method raises SandboxStartError or SandboxUnavailableError on a
+    lost sandbox with zero retries."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        local_src = tmp_path / "upload.txt"
+        local_src.write_bytes(b"hello")
+        scoped = ws.model_copy(update={"runtime_conversation_id": uuid.uuid4()})
+
+        state.refuse = refuse
+        calls = [
+            lambda: ws.client.get("/health"),
+            lambda: ws.execute_command("echo hi"),
+            lambda: ws.file_upload(local_src, str(tmp_path / "work" / "u.txt")),
+            lambda: ws.file_download(str(tmp_path / "work" / "u.txt"), tmp_path / "d.txt"),
+            lambda: ws._get_secret_value("GH_TOKEN"),
+            lambda: ws._call_skills_api(str(tmp_path / "work")),
+            lambda: ws.start_command("echo hi"),
+            lambda: ws.get_command_output("cmd-1"),
+            lambda: ws.stop_command("cmd-1"),
+            lambda: ws.git_changes("."),
+            lambda: ws.git_diff("README.md"),
+            lambda: ws.get_server_info(),
+            lambda: ws.get_llm(),
+            lambda: ws.get_secrets(),
+            lambda: ws.get_mcp_config(),
+            lambda: scoped.get_runtime_session_key(),
+        ]
+        try:
+            for fn in calls:
+                before = state.refusals
+                with pytest.raises(InfrastructureError) as caught:
+                    fn()
+                _assert_lost_error(caught.value, kind, ws.env_id)
+                assert state.refusals == before + 1
+        finally:
+            state.refuse = None
+            scoped.cleanup()
+
+
+def test_oh15_check_versions_propagates_infrastructure_error(stack, tmp_path):
+    """OH-15: _check_versions propagates InfrastructureError while still
+    suppressing non-infrastructure errors."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        state.refuse = CRASHED
+        try:
+            with pytest.raises(SandboxStartError) as crashed:
+                ws._check_versions()
+            assert crashed.value.reason == START_FAILURE_CRASHED
+
+            state.refuse = _DELETING
+            with pytest.raises(SandboxUnavailableError):
+                ws._check_versions()
+
+            state.refuse = (500, '{"detail":"server error"}', {"Content-Type": "application/json"})
+            ws._check_versions()  # non-infrastructure error stays suppressed
+        finally:
+            state.refuse = None
+
+
+@pytest.mark.parametrize("kind,refuse", [
+    ("crashed", CRASHED),
+    ("deleting", _DELETING),
+])
+def test_oh15_remote_conversation_attaches_infrastructure_error_cause(
+    stack, tmp_path, monkeypatch, kind, refuse
+):
+    """OH-15: RemoteConversation wraps lost-sandbox errors in ConversationRunError
+    with SandboxStartError or SandboxUnavailableError as __cause__, both on the
+    run trigger POST and during status polling."""
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "5")
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        conversation = _open_conversation(ws)
+        try:
+            # 1) Failure on POST /api/conversations/{id}/run
+            state.refuse = refuse
+            before = state.refusals
+            with pytest.raises(ConversationRunError) as run_err:
+                conversation.run(blocking=True, poll_interval=0.05, timeout=5)
+            assert isinstance(run_err.value.__cause__, InfrastructureError)
+            _assert_lost_error(run_err.value.__cause__, kind, ws.env_id)
+            assert run_err.value.original_exception is run_err.value.__cause__
+            assert state.refusals == before + 1
+
+            # 2) Failure during polling in _wait_for_run_completion
+            state.refuse = None
+            transport = ws.client._transport
+            inner = transport._inner
+
+            class _TriggerThenLose(httpx.BaseTransport):
+                def handle_request(self, request: httpx.Request) -> httpx.Response:
+                    if request.method == "POST" and request.url.path.endswith("/run"):
+                        state.refuse = refuse
+                        return httpx.Response(200, json={"status": "running"})
+                    return inner.handle_request(request)
+
+                def close(self) -> None:
+                    inner.close()
+
+            transport._inner = _TriggerThenLose()
+            try:
+                before = state.refusals
+                with pytest.raises(ConversationRunError) as poll_err:
+                    conversation.run(blocking=True, poll_interval=0.01, timeout=5)
+                assert isinstance(poll_err.value.__cause__, InfrastructureError)
+                _assert_lost_error(poll_err.value.__cause__, kind, ws.env_id)
+                assert poll_err.value.original_exception is poll_err.value.__cause__
+                assert state.refusals == before + 1
+            finally:
+                transport._inner = inner
+                state.refuse = None
+        finally:
+            state.refuse = None
+            conversation.close()
+
+
+def test_oh15_in_guest_failure_and_timeout_stay_results(stack, tmp_path):
+    """OH-15: In-guest non-zero exit codes and command timeouts stay CommandResult
+    values and never raise InfrastructureError."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        failed = ws.execute_command("exit 7", timeout=30)
+        assert isinstance(failed, CommandResult)
+        assert failed.exit_code == 7
+        assert failed.timeout_occurred is False
+
+        t0 = time.monotonic()
+        timed_out = ws.execute_command("sleep 10", timeout=1.0)
+        assert time.monotonic() - t0 < 8.0
+        assert isinstance(timed_out, CommandResult)
+        assert timed_out.exit_code == -1
+
+
+@pytest.mark.parametrize("kind,refuse", [
+    ("crashed", (410, "gone", {})),
+    ("crashed", (410, "crashed", {"X-Env-State": "CRASHED"})),
+    ("crashed", (502, "connection refused", {"X-Env-State": "CRASHED"})),
+    ("crashed", (503, "crashed", {"X-Env-State": "CRASHED"})),
+    ("deleting", (404, "deleting", {"X-Env-State": "DELETING"})),
+    ("deleting", (503, "deleting", {"X-Env-State": "DELETING"})),
+])
+def test_oh16_port_proxy_crashed_and_deleting_fail_fast(stack, tmp_path, kind, refuse):
+    """OH-16: 410 and X-Env-State CRASHED/DELETING fail immediately with zero
+    retries and zero control-plane GetEnvironment calls."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        gets_before = state.gets
+        refusals_before = state.refusals
+        state.refuse = refuse
+        try:
+            with pytest.raises(InfrastructureError) as caught:
+                ws.execute_command("echo hi")
+            _assert_lost_error(caught.value, kind, ws.env_id)
+            assert state.gets == gets_before
+            assert state.refusals == refusals_before + 1
+        finally:
+            state.refuse = None
+
+
+def test_oh16_dropped_connection_raises_sandbox_unavailable_immediately(stack, tmp_path):
+    """OH-16: Dropped HTTP connections and transport errors (excluding timeouts)
+    raise SandboxUnavailableError immediately without a control-plane read."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        gets_before = state.gets
+        state.get_delay = 30.0
+        state.drop_connection = True
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(SandboxUnavailableError) as caught:
+                ws.execute_command("echo hi")
+            assert time.monotonic() - t0 < 2.0
+            assert caught.value.retryable is True
+            assert caught.value.sandbox_id == ws.env_id
+            assert state.gets == gets_before
+            assert state.refusals == 1
+        finally:
+            state.drop_connection = False
+            state.get_delay = 0.0
+
+        transport = ws.client._transport
+        real_inner = transport._inner
+        try:
+            for exc_cls in (httpx.ConnectError, httpx.ReadError, httpx.RemoteProtocolError):
+                def _boom(request: httpx.Request, cls=exc_cls) -> httpx.Response:
+                    raise cls("socket broken", request=request)
+
+                transport._inner = httpx.MockTransport(_boom)
+                with pytest.raises(SandboxUnavailableError) as err:
+                    ws.client.get("/health")
+                assert err.value.retryable is True
+                assert err.value.status == exc_cls.__name__
+                assert state.gets == gets_before
+        finally:
+            transport._inner = real_inner
+
+
+def test_oh16_read_timeout_of_live_agent_server_stays_timeout(stack, tmp_path):
+    """OH-16: A read timeout of a live agent-server stays httpx.TimeoutException
+    and never becomes an InfrastructureError or triggers a control-plane read."""
+    import contextlib
+
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        class _SlowPathHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path == "/health":
+                    body = b'{"status":"ok"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                time.sleep(0.4)
+                body = b'{"status":"late"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                with contextlib.suppress(OSError):
+                    self.wfile.write(body)
+
+        slow2 = ThreadingHTTPServer(("127.0.0.1", 0), _SlowPathHandler)
+        slow2.daemon_threads = True
+        threading.Thread(target=slow2.serve_forever, daemon=True).start()
+        prev_upstream = state.upstreams[8000]
+        state.upstreams[8000] = f"127.0.0.1:{slow2.server_address[1]}"
+        gets_before = state.gets
+        try:
+            with pytest.raises(httpx.ReadTimeout) as exc_info:
+                ws.client.get("/slow", timeout=0.05)
+            assert not isinstance(exc_info.value, InfrastructureError)
+            assert state.gets == gets_before
+
+            transport = ws.client._transport
+            real_inner = transport._inner
+            try:
+                for timeout_cls in (httpx.ReadTimeout, httpx.ConnectTimeout):
+                    transport._inner = httpx.MockTransport(
+                        lambda req, cls=timeout_cls: (_ for _ in ()).throw(cls("timed out", request=req))
+                    )
+                    with pytest.raises(timeout_cls) as caught:
+                        ws.client.get("/slow")
+                    assert not isinstance(caught.value, InfrastructureError)
+                    assert state.gets == gets_before
+            finally:
+                transport._inner = real_inner
+        finally:
+            state.upstreams[8000] = prev_upstream
+            slow2.shutdown()
+            slow2.server_close()
+
+
+def test_oh17_ambiguous_statuses_and_empty_500_confirm_state_within_timeout(
+    stack, tmp_path, monkeypatch
+):
+    """OH-17: Ambiguous text/plain 404/502/503/504 and empty-body 500 check
+    GetEnvironment within STATE_READ_TIMEOUT and map CRASHED/DELETING/NotFound."""
+    import ate_env_openhands.workspace as wsmod
+
+    assert wsmod.STATE_READ_TIMEOUT == 5.0
+    ambiguous_responses = [
+        (404, "no actor", {"Content-Type": "text/plain"}),
+        (502, "bad gateway", {"Content-Type": "text/plain; charset=utf-8"}),
+        (503, "actor unavailable", {"Content-Type": "text/plain"}),
+        (504, "gateway timeout", {"Content-Type": "text/plain"}),
+        (500, "", {}),
+    ]
+
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        call_timeouts: list[float] = []
+        orig_call = ws._call
+
+        def _spy_call(coro, timeout=wsmod.CALL_TIMEOUT):
+            call_timeouts.append(timeout)
+            return orig_call(coro, timeout=timeout)
+
+        monkeypatch.setattr(ws, "_call", _spy_call)
+        try:
+            for refuse in ambiguous_responses:
+                for outcome in ("crashed", "deleting", "not_found"):
+                    if outcome == "crashed":
+                        state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+                        expected_cls = SandboxStartError
+                    elif outcome == "deleting":
+                        state.envs[ws.env_id]["status"] = int(EnvironmentStatus.DELETING)
+                        expected_cls = SandboxUnavailableError
+                    else:
+                        state.envs.pop(ws.env_id)
+                        expected_cls = SandboxUnavailableError
+
+                    state.refuse = refuse
+                    gets_before = state.gets
+                    call_timeouts.clear()
+                    try:
+                        with pytest.raises(expected_cls) as caught:
+                            ws.execute_command("echo hi")
+                        assert state.gets == gets_before + 1
+                        assert call_timeouts == [wsmod.STATE_READ_TIMEOUT]
+                        assert caught.value.retryable is True
+                        if outcome == "crashed":
+                            assert isinstance(caught.value, SandboxStartError)
+                            assert caught.value.reason == START_FAILURE_CRASHED
+                    finally:
+                        state.refuse = None
+                        state.envs[ws.env_id] = dict(orig_env)
+        finally:
+            monkeypatch.undo()
+
+        # Also cover chunked/streaming empty-body 500 without Content-Length and timeout bounding.
+        state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+        transport = ws.client._transport
+        real_inner = transport._inner
+        try:
+            class _EmptyStream(httpx.SyncByteStream):
+                def __iter__(self):
+                    return iter(())
+
+            transport._inner = httpx.MockTransport(
+                lambda req: httpx.Response(500, stream=_EmptyStream())
+            )
+            gets_before = state.gets
+            with pytest.raises(SandboxStartError) as caught:
+                ws.client.get("/health")
+            assert caught.value.reason == START_FAILURE_CRASHED
+            assert state.gets == gets_before + 1
+        finally:
+            transport._inner = real_inner
+            state.envs[ws.env_id] = dict(orig_env)
+
+        monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 0.2)
+        state.get_delay = 5.0
+        state.refuse = (503, "actor unavailable", {"Content-Type": "text/plain"})
+        try:
+            t0 = time.monotonic()
+            resp = ws.client.get("/health")
+            assert time.monotonic() - t0 < 2.0
+            assert resp.status_code == 503
+        finally:
+            state.get_delay = 0.0
+            state.refuse = None
+
+
+def test_oh17_state_read_failure_or_running_passes_response_through(stack, tmp_path, monkeypatch):
+    """OH-17: Ambiguous responses pass through when GetEnvironment returns
+    RUNNING, fails, or times out; JSON errors, non-empty 500s, and waking 503s
+    pass through with zero GetEnvironment calls."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        try:
+            # Ambiguous 503 / empty 500 while RUNNING -> pass through
+            for refuse in (
+                (503, "actor unavailable", {"Content-Type": "text/plain"}),
+                (500, "", {}),
+            ):
+                ws.client._transport._last_non_final_check = None
+                state.refuse = refuse
+                gets_before = state.gets
+                resp = ws.client.get("/health")
+                assert resp.status_code == refuse[0]
+                assert state.gets == gets_before + 1
+
+            # GetEnvironment RPC error -> pass through
+            ws.client._transport._last_non_final_check = None
+            state.refuse = (503, "actor unavailable", {"Content-Type": "text/plain"})
+            state.get_code = grpc.StatusCode.UNAVAILABLE
+            gets_before = state.gets
+            resp = ws.client.get("/health")
+            assert resp.status_code == 503
+            assert state.gets == gets_before + 1
+            state.get_code = None
+
+            # GetEnvironment timeout -> pass through
+            ws.client._transport._last_non_final_check = None
+            monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 0.1)
+            state.get_delay = 2.0
+            resp = ws.client.get("/health")
+            assert resp.status_code == 503
+            state.get_delay = 0.0
+
+            # Non-ambiguous responses must never trigger GetEnvironment, even when CRASHED
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+            non_ambiguous = [
+                (404, '{"detail":"not found"}', {"Content-Type": "application/json"}),
+                (500, '{"error":"boom"}', {"Content-Type": "application/json"}),
+                (500, '{"title":"err"}', {"Content-Type": "application/problem+json"}),
+                (502, '{"e":1}', {"Content-Type": "application/json"}),
+                (503, '{"e":1}', {"Content-Type": "application/json"}),
+                (504, '{"e":1}', {"Content-Type": "application/json"}),
+                (500, "internal server error", {"Content-Type": "text/plain"}),
+                (503, "waking", {"Content-Type": "text/plain", "X-Env-State": "SUSPENDED"}),
+                (503, "waking", {"Content-Type": "text/plain", "X-Env-State": "RESUMING"}),
+            ]
+            gets_before = state.gets
+            for refuse in non_ambiguous:
+                state.refuse = refuse
+                resp = ws.client.get("/health")
+                assert resp.status_code == refuse[0]
+                assert state.gets == gets_before
+        finally:
+            state.get_delay = 0.0
+            state.get_code = None
+            state.refuse = None
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.RUNNING)
+
+
+def test_oh18_health_wait_raises_infrastructure_error_on_lost_sandbox(
+    no_finalizer, stack, tmp_path
+):
+    """OH-18: Startup and resume _wait_for_health raise SandboxStartError or
+    SandboxUnavailableError on lost sandboxes and keep RuntimeError on timeout."""
+    api_url, state = stack
+
+    # Startup: crashed via proxy, deleting via proxy, crashed via state, deleting via state, 404 deleted
+    for refuse, status, exc_cls in (
+        (CRASHED, None, SandboxStartError),
+        (_DELETING, None, SandboxUnavailableError),
+        (ROUTER_503, int(EnvironmentStatus.CRASHED), SandboxStartError),
+        (ROUTER_503, int(EnvironmentStatus.DELETING), SandboxUnavailableError),
+    ):
+        state.refuse = refuse
+        state.new_status = status
+        try:
+            with pytest.raises(exc_cls) as caught:
+                make(api_url, state, tmp_path, health_check_timeout=10)
+            assert caught.value.retryable is True
+            if exc_cls is SandboxStartError:
+                assert caught.value.reason == START_FAILURE_CRASHED
+        finally:
+            state.refuse = None
+            state.new_status = None
+
+    # Startup 404 when environment does not exist (deleted concurrently)
+    with make(api_url, state, tmp_path) as ws:
+        state.envs.pop(ws.env_id)
+        with pytest.raises(SandboxUnavailableError, match="no longer exists"):
+            ws._wait_for_health(timeout=5)
+
+    # Resume: crashed, deleting, deleted
+    with make(api_url, state, tmp_path) as ws:
+        state.refuse = _DELETING
+        with pytest.raises(SandboxUnavailableError, match="is being deleted"):
+            ws.resume()
+        state.refuse = None
+
+        state.refuse = CRASHED
+        with pytest.raises(SandboxStartError, match="has crashed") as crashed:
+            ws.resume()
+        assert crashed.value.reason == START_FAILURE_CRASHED
+        state.refuse = None
+
+    # Genuine health timeout of a still-running environment keeps RuntimeError
+    state.refuse = (502, "connection refused")
+    try:
+        with pytest.raises(RuntimeError, match="did not answer /health"):
+            make(api_url, state, tmp_path, health_check_timeout=1.2)
+    finally:
+        state.refuse = None
+
+
+def test_oh19_release_runtime_ignores_lost_sandbox(stack, tmp_path):
+    """OH-19: release_runtime ignores lost-sandbox InfrastructureError so cleanup
+    does not mask the original error, while non-lost-sandbox errors still raise."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        scoped = ws.model_copy(update={"runtime_conversation_id": uuid.uuid4()})
+        try:
+            for action in (
+                lambda: setattr(state, "refuse", CRASHED),
+                lambda: setattr(state, "refuse", _DELETING),
+                lambda: setattr(state, "drop_connection", True),
+            ):
+                state.refuse = None
+                state.drop_connection = False
+                action()
+                scoped.release_runtime()  # must not raise
+
+            # Deleted environment (text/plain 404 -> NotFoundError -> SandboxUnavailableError)
+            state.refuse = (404, "no actor", {"Content-Type": "text/plain"})
+            state.drop_connection = False
+            state.envs.pop(ws.env_id)
+            gets_before = state.gets
+            try:
+                scoped.release_runtime()  # must not raise
+                assert state.gets == gets_before + 1
+            finally:
+                state.envs[ws.env_id] = dict(orig_env)
+
+            # In try/finally, original InfrastructureError is preserved unmasked
+            state.drop_connection = False
+            state.refuse = CRASHED
+            with pytest.raises(SandboxStartError) as caught:
+                try:
+                    scoped.execute_command("echo hi")
+                finally:
+                    scoped.release_runtime()
+            assert caught.value.reason == START_FAILURE_CRASHED
+
+            # Non-lost-sandbox HTTP errors (e.g. 401 or agent-server JSON 500) still raise
+            state.refuse = (401, "bad key", {"Content-Type": "text/plain"})
+            with pytest.raises(httpx.HTTPStatusError):
+                scoped.release_runtime()
+
+            state.refuse = (500, '{"detail":"boom"}', {"Content-Type": "application/json"})
+            with pytest.raises(httpx.HTTPStatusError):
+                scoped.release_runtime()
+        finally:
+            state.refuse = None
+            state.drop_connection = False
+            if ws.env_id not in state.envs:
+                state.envs[ws.env_id] = dict(orig_env)
+            scoped.cleanup()
+
+
+def test_oh19_remote_conversation_close_regression_ignores_lost_sandbox(
+    stack, tmp_path, monkeypatch
+):
+    """OH-19: RemoteConversation.close() ignores lost-sandbox errors even with
+    delete_on_close=True and does not mask an escaping ConversationRunError."""
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "5")
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        for mode, refuse, drop, expected_cause in (
+            ("crashed", CRASHED, False, SandboxStartError),
+            ("deleting", _DELETING, False, SandboxUnavailableError),
+            ("dropped", None, True, SandboxUnavailableError),
+        ):
+            conversation = _open_conversation(ws)
+            conversation.delete_on_close = True
+            state.refuse = refuse
+            state.drop_connection = drop
+            try:
+                with pytest.raises(ConversationRunError) as caught:
+                    try:
+                        conversation.run(blocking=True, poll_interval=0.05, timeout=5)
+                    finally:
+                        conversation.close()
+                assert isinstance(caught.value.__cause__, expected_cause)
+                if mode == "crashed":
+                    assert caught.value.__cause__.reason == START_FAILURE_CRASHED
+            finally:
+                state.refuse = None
+                state.drop_connection = False
+
+
+@settings(max_examples=250, deadline=None)
+@example(("http", 500, None, None, b"", "crashed"))
+@example(("http", 503, "SUSPENDED", "text/plain", b"proxy error", "crashed"))
+@example(("http", 404, None, "application/json", b'{"detail":"err"}', "crashed"))
+@example(("http", 500, None, "application/json", b'{"detail":"err"}', "crashed"))
+@example(("http", 410, None, "text/plain", b"proxy error", "running"))
+@example(("http", 502, "CRASHED", "text/plain", b"proxy error", "running"))
+@example(("transport", "ReadTimeout", None, None, None, None))
+@example(("transport", "ConnectError", None, None, None, None))
+@example(("guest", 1, False, None, None, None))
+@example(("guest", 1, True, None, None, None))
+@given(
+    scenario=st.one_of(
+        st.tuples(
+            st.just("http"),
+            st.sampled_from([200, 400, 401, 403, 404, 410, 500, 502, 503, 504]),
+            st.sampled_from([None, "", "CRASHED", "DELETING", "SUSPENDED", "RESUMING", "RUNNING"]),
+            st.sampled_from([
+                None,
+                "text/plain",
+                "text/plain; charset=utf-8",
+                "application/json",
+                "text/html",
+            ]),
+            st.sampled_from([b"", b'{"detail":"err"}', b"proxy error"]),
+            st.sampled_from(["running", "crashed", "deleting", "suspended", "not_found", "rpc_error", "timeout"]),
+        ),
+        st.tuples(
+            st.just("transport"),
+            st.sampled_from(["ConnectError", "ReadError", "RemoteProtocolError", "ReadTimeout", "ConnectTimeout"]),
+            st.none(),
+            st.none(),
+            st.none(),
+            st.none(),
+        ),
+        st.tuples(
+            st.just("guest"),
+            st.integers(min_value=1, max_value=255),
+            st.booleans(),
+            st.none(),
+            st.none(),
+            st.none(),
+        ),
+    )
+)
+def test_oh20_prop_error_classification_invariants(scenario):
+    """OH-20: Property test across HTTP status, X-Env-State, Content-Type, body,
+    control-plane outcome, transport errors, and in-guest results."""
+    kind = scenario[0]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(AteEnvWorkspace, "model_post_init", lambda self, ctx: None)
+        ws = AteEnvWorkspace.model_construct(
+            host="http://127.0.0.1:7777/v1alpha/atespaces/ate-env/envs/env-prop/ports/8000",
+            working_dir="/workspace",
+            atespace="ate-env",
+            env_id="env-prop",
+        )
+
+        try:
+            if kind == "guest":
+                _, exit_code, timed_out, _, _, _ = scenario
+
+                def _guest_handler(request: httpx.Request) -> httpx.Response:
+                    if request.url.path.endswith("/bash/start_bash_command"):
+                        return httpx.Response(200, json={"id": "cmd-1"})
+                    return httpx.Response(
+                        200,
+                        json={
+                            "items": [
+                                {
+                                    "kind": "BashOutput",
+                                    "id": "ev-1",
+                                    "order": 1,
+                                    "stdout": "",
+                                    "stderr": "Command timed out" if timed_out else "",
+                                    "exit_code": -1 if timed_out else exit_code,
+                                }
+                            ]
+                        },
+                    )
+
+                ws._client = httpx.Client(
+                    base_url=ws._rest_host,
+                    transport=httpx.MockTransport(_guest_handler),
+                )
+                res = ws.execute_command("cmd", timeout=5)
+                assert isinstance(res, CommandResult)
+                assert res.exit_code == (-1 if timed_out else exit_code)
+                return
+
+            counts = {"http": 0, "cp": 0}
+            cp_outcome = scenario[5]
+
+            class _FakeAte:
+                def get(self, env_id: str, *, atespace: str = "ate-env"):
+                    counts["cp"] += 1
+                    if cp_outcome == "not_found":
+                        raise NotFoundError("no such env")
+                    if cp_outcome == "rpc_error":
+                        raise RpcError("unavailable", grpc.StatusCode.UNAVAILABLE)
+                    if cp_outcome == "timeout":
+                        raise TimeoutError("timed out")
+                    status_map = {
+                        "running": EnvironmentStatus.RUNNING,
+                        "crashed": EnvironmentStatus.CRASHED,
+                        "deleting": EnvironmentStatus.DELETING,
+                        "suspended": EnvironmentStatus.SUSPENDED,
+                    }
+                    return EnvironmentInfo(
+                        id=env_id,
+                        atespace=atespace,
+                        template=None,
+                        status=status_map[cp_outcome],
+                    )
+
+            mp.setattr(ws, "_ate", lambda: _FakeAte())
+            mp.setattr(ws, "_call", lambda value, timeout=30.0: value)
+
+            if kind == "transport":
+                _, exc_name, _, _, _, _ = scenario
+                exc_cls = getattr(httpx, exc_name)
+
+                def _raise_transport(request: httpx.Request) -> httpx.Response:
+                    counts["http"] += 1
+                    raise exc_cls("boom", request=request)
+
+                ws._client = httpx.Client(
+                    base_url=ws._rest_host,
+                    transport=httpx.MockTransport(_raise_transport),
+                )
+                is_timeout = issubclass(exc_cls, httpx.TimeoutException)
+                if is_timeout:
+                    with pytest.raises(exc_cls) as caught_to:
+                        ws.client.get("/health")
+                    assert not isinstance(caught_to.value, InfrastructureError)
+                    with pytest.raises(exc_cls) as caught_cmd:
+                        ws.execute_command("echo hi")
+                    assert not isinstance(caught_cmd.value, InfrastructureError)
+                    assert counts["cp"] == 0
+                else:
+                    with pytest.raises(SandboxUnavailableError) as caught:
+                        ws.execute_command("echo hi")
+                    assert caught.value.retryable is True
+                    assert counts["http"] == 1
+                    assert counts["cp"] == 0
+                return
+
+            _, status, env_state, ctype, body, cp_outcome = scenario
+            headers: dict[str, str] = {}
+            if env_state is not None:
+                headers["X-Env-State"] = env_state
+            if ctype is not None:
+                headers["Content-Type"] = ctype
+
+            def _http_handler(request: httpx.Request) -> httpx.Response:
+                counts["http"] += 1
+                return httpx.Response(status, headers=headers, content=body)
+
+            ws._client = httpx.Client(
+                base_url=ws._rest_host,
+                transport=httpx.MockTransport(_http_handler),
+            )
+
+            norm_state = (env_state or "").strip().upper()
+            media = (ctype or "").split(";", 1)[0].strip().lower()
+            is_json = media == "application/json" or media.endswith("+json")
+            immediate_crash = status == 410 or norm_state == "CRASHED"
+            immediate_deleting = (not immediate_crash) and norm_state == "DELETING"
+            waking_503 = (
+                (not immediate_crash)
+                and (not immediate_deleting)
+                and status == 503
+                and norm_state in {"SUSPENDED", "RESUMING"}
+            )
+            ambiguous = (
+                (not immediate_crash)
+                and (not immediate_deleting)
+                and (not waking_503)
+                and (
+                    (status in {404, 502, 503, 504} and media == "text/plain")
+                    or (status == 500 and not is_json and len(body) == 0)
+                )
+            )
+
+            expected: str | None = None
+            if immediate_crash:
+                expected = "crashed"
+            elif immediate_deleting:
+                expected = "deleting"
+            elif ambiguous:
+                if cp_outcome == "crashed":
+                    expected = "crashed"
+                elif cp_outcome in ("deleting", "not_found"):
+                    expected = "deleting"
+
+            if expected == "crashed":
+                with pytest.raises(SandboxStartError) as caught:
+                    ws.execute_command("echo hi")
+                assert caught.value.reason == START_FAILURE_CRASHED
+                assert caught.value.retryable is True
+                assert counts["http"] == 1
+                assert counts["cp"] == (1 if ambiguous else 0)
+            elif expected == "deleting":
+                with pytest.raises(SandboxUnavailableError) as caught_u:
+                    ws.execute_command("echo hi")
+                assert caught_u.value.retryable is True
+                assert counts["http"] == 1
+                assert counts["cp"] == (1 if ambiguous else 0)
+            else:
+                resp = ws.client.get("/probe")
+                assert resp.status_code == status
+                assert counts["cp"] == (1 if ambiguous else 0)
+                counts["cp"] = 0
+                ws.client._transport._last_non_final_check = None
+                res = ws.execute_command("echo hi")
+                assert isinstance(res, CommandResult)
+                assert not isinstance(res, InfrastructureError)
+                assert counts["cp"] == (1 if ambiguous else 0)
+
+            if expected in ("crashed", "deleting"):
+                counts["http"] = 0
+                counts["cp"] = 0
+                expected_cls = (
+                    SandboxStartError if expected == "crashed" else SandboxUnavailableError
+                )
+                with pytest.raises(expected_cls):
+                    ws._get_secret_value("GH_TOKEN")
+                assert counts["http"] == 1
+                assert counts["cp"] == (1 if ambiguous else 0)
+        finally:
+            ws.reset_client()
+
+
+class _MidBodyErrorStream(httpx.SyncByteStream):
+    """Stream that yields an initial chunk, then raises during body iteration."""
+
+    def __init__(self, exc: Exception, chunk: bytes = b"partial") -> None:
+        self._exc = exc
+        self._chunk = chunk
+        self.closed = False
+
+    def __iter__(self):
+        if self._chunk:
+            yield self._chunk
+        raise self._exc
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _mid_body_transport(
+    exc_cls: type[httpx.RequestError],
+    *,
+    status_code: int = 200,
+    headers: dict[str, str] | None = None,
+    chunk: bytes = b"partial",
+    counter: list[int] | None = None,
+) -> httpx.MockTransport:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if counter is not None:
+            counter[0] += 1
+        return httpx.Response(
+            status_code,
+            headers=headers or {"Content-Type": "application/json"},
+            stream=_MidBodyErrorStream(exc_cls("mid-body drop", request=request), chunk=chunk),
+        )
+
+    return httpx.MockTransport(_handler)
+
+
+@pytest.mark.parametrize("exc_cls", [httpx.RemoteProtocolError, httpx.ReadError])
+def test_mid_body_drop_on_shared_client_and_stream_maps_to_sandbox_unavailable(
+    stack, tmp_path, exc_cls
+):
+    """Mid-body non-timeout RequestError on regular and streaming reads raises
+    SandboxUnavailableError, while ReadTimeout stays httpx.ReadTimeout."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        transport = ws.client._transport
+        real_inner = transport._inner
+        try:
+            transport._inner = _mid_body_transport(exc_cls)
+            with pytest.raises(SandboxUnavailableError) as caught:
+                ws.client.get("/health")
+            assert caught.value.retryable is True
+            assert caught.value.sandbox_id == ws.env_id
+            assert caught.value.status == exc_cls.__name__
+
+            with pytest.raises(SandboxUnavailableError) as stream_caught:
+                with ws.client.stream("GET", "/health") as resp:
+                    list(resp.iter_bytes())
+            assert stream_caught.value.retryable is True
+            assert stream_caught.value.sandbox_id == ws.env_id
+            assert stream_caught.value.status == exc_cls.__name__
+
+            transport._inner = _mid_body_transport(httpx.ReadTimeout)
+            with pytest.raises(httpx.ReadTimeout) as timeout_err:
+                ws.client.get("/health")
+            assert not isinstance(timeout_err.value, InfrastructureError)
+            with pytest.raises(httpx.ReadTimeout) as stream_timeout_err:
+                with ws.client.stream("GET", "/health") as resp:
+                    list(resp.iter_bytes())
+            assert not isinstance(stream_timeout_err.value, InfrastructureError)
+            assert ws._infra_stack() == []
+        finally:
+            transport._inner = real_inner
+
+
+def test_mid_body_drop_propagates_out_of_catch_all_methods(stack, tmp_path, monkeypatch):
+    """Mid-body RequestError propagates as SandboxUnavailableError from
+    execute_command, file_download, file_upload, _get_secret_value,
+    _call_skills_api, and clone_repos."""
+    monkeypatch.setattr(
+        "openhands.sdk.workspace.repo._clone_single_repo",
+        lambda repo, dest, token: False,
+    )
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        local_src = tmp_path / "upload.txt"
+        local_src.write_bytes(b"hello")
+        transport = ws.client._transport
+        real_inner = transport._inner
+        try:
+            calls = [
+                lambda: ws.execute_command("echo hi"),
+                lambda: ws.file_download(str(tmp_path / "work" / "u.txt"), tmp_path / "d.txt"),
+                lambda: ws.file_upload(local_src, str(tmp_path / "work" / "u.txt")),
+                lambda: ws._get_secret_value("GH_TOKEN"),
+                lambda: ws._call_skills_api(str(tmp_path / "work")),
+                lambda: ws.clone_repos(
+                    [{"url": "owner/repo", "provider": "github"}],
+                    target_dir=tmp_path / "repos",
+                ),
+            ]
+            for exc_cls in (httpx.RemoteProtocolError, httpx.ReadError):
+                for fn in calls:
+                    count = [0]
+                    transport._inner = _mid_body_transport(exc_cls, counter=count)
+                    with pytest.raises(SandboxUnavailableError) as caught:
+                        fn()
+                    assert caught.value.retryable is True
+                    assert caught.value.sandbox_id == ws.env_id
+                    assert caught.value.status == exc_cls.__name__
+                    assert count[0] == 1
+        finally:
+            transport._inner = real_inner
+
+
+def test_mid_body_drop_release_runtime_suppressed_and_isolated(stack, tmp_path):
+    """Mid-body drop inside release_runtime() is suppressed and does not leak
+    into an enclosing _propagate_infra_error() frame or subsequent calls."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        scoped = ws.model_copy(update={"runtime_conversation_id": uuid.uuid4()})
+        transport = scoped.client._transport
+        real_inner = transport._inner
+        try:
+            transport._inner = _mid_body_transport(httpx.RemoteProtocolError)
+            with scoped._propagate_infra_error():
+                scoped.release_runtime()  # must not raise or record into outer frame
+
+            # Normal calls work afterwards with clean infra stack.
+            transport._inner = real_inner
+            assert scoped._infra_stack() == []
+            assert scoped.get_server_info()
+            assert ws.execute_command("echo ok", timeout=30).stdout.strip() == "ok"
+        finally:
+            transport._inner = real_inner
+            scoped.cleanup()
+
+
+def test_mid_body_drop_remote_conversation_attaches_cause(stack, tmp_path, monkeypatch):
+    """RemoteConversation.run() hitting a mid-body drop on POST /run or status
+    polling wraps SandboxUnavailableError in ConversationRunError with 0 retries."""
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "5")
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        conversation = _open_conversation(ws)
+        transport = ws.client._transport
+        real_inner = transport._inner
+        try:
+            # 1) Mid-body drop on POST /run
+            count = [0]
+            transport._inner = _mid_body_transport(httpx.RemoteProtocolError, counter=count)
+            with pytest.raises(ConversationRunError) as run_err:
+                conversation.run(blocking=True, poll_interval=0.05, timeout=5)
+            assert isinstance(run_err.value.__cause__, SandboxUnavailableError)
+            assert run_err.value.original_exception is run_err.value.__cause__
+            assert run_err.value.__cause__.sandbox_id == ws.env_id
+            assert count[0] == 1
+
+            # 2) Mid-body drop during polling GET /api/conversations/{id}
+            poll_count = [0]
+
+            class _TriggerThenMidBodyDrop(httpx.BaseTransport):
+                def handle_request(self, request: httpx.Request) -> httpx.Response:
+                    if request.method == "POST" and request.url.path.endswith("/run"):
+                        return httpx.Response(200, json={"status": "running"})
+                    poll_count[0] += 1
+                    return httpx.Response(
+                        200,
+                        headers={"Content-Type": "application/json"},
+                        stream=_MidBodyErrorStream(
+                            httpx.ReadError("mid-body poll drop", request=request)
+                        ),
+                    )
+
+                def close(self) -> None:
+                    real_inner.close()
+
+            transport._inner = _TriggerThenMidBodyDrop()
+            with pytest.raises(ConversationRunError) as poll_err:
+                conversation.run(blocking=True, poll_interval=0.01, timeout=5)
+            assert isinstance(poll_err.value.__cause__, SandboxUnavailableError)
+            assert poll_err.value.original_exception is poll_err.value.__cause__
+            assert poll_err.value.__cause__.sandbox_id == ws.env_id
+            assert poll_count[0] == 1
+        finally:
+            transport._inner = real_inner
+            conversation.close()
+
+
+def test_model_copy_deep_resets_infra_local_and_client(stack, tmp_path):
+    """model_copy(deep=True) succeeds and isolates the copy's client and infra stack."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_client = ws.client
+        assert ws.execute_command("true", timeout=30).exit_code == 0
+
+        copy = ws.model_copy(deep=True)
+        assert copy._is_copy is True
+        assert copy._client is None
+        assert ws._client is orig_client
+        assert copy._infra_stack() == []
+
+        assert copy.execute_command("true", timeout=30).exit_code == 0
+        assert copy.client is not orig_client
+
+        copy2 = copy.model_copy(
+            update={"runtime_conversation_id": uuid.uuid4()}, deep=True
+        )
+        assert copy2._is_copy is True
+        assert copy2._client is None
+        assert copy2._infra_stack() == []
+
+        copy2.cleanup()
+        copy.cleanup()
+
+
+@pytest.mark.parametrize("kind,refuse", [
+    ("crashed", CRASHED),
+    ("deleting", _DELETING),
+])
+def test_clone_repos_propagates_lost_sandbox(stack, tmp_path, monkeypatch, kind, refuse):
+    """clone_repos propagates SandboxStartError / SandboxUnavailableError from
+    _get_secret_value instead of swallowing it into CloneResult.failed_repos."""
+    monkeypatch.setattr(
+        "openhands.sdk.workspace.repo._clone_single_repo",
+        lambda repo, dest, token: False,
+    )
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        state.refuse = refuse
+        before = state.refusals
+        try:
+            with pytest.raises(InfrastructureError) as caught:
+                ws.clone_repos(
+                    [{"url": "owner/repo", "provider": "github"}],
+                    target_dir=tmp_path / "repos",
+                )
+            _assert_lost_error(caught.value, kind, ws.env_id)
+            assert state.refusals == before + 1
+        finally:
+            state.refuse = None
+
+
+def test_nested_propagate_infra_error_and_release_runtime_boundary(stack, tmp_path, monkeypatch):
+    """Nested _propagate_infra_error frames bubble InfrastructureError across
+    intermediate catches, while release_runtime() acts as a suppression boundary."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        scoped = ws.model_copy(update={"runtime_conversation_id": uuid.uuid4()})
+        try:
+            # 1) Recorded-and-swallowed inside inner _propagate_infra_error(),
+            #    then caught between inner and outer frames -> outer still raises.
+            recorded_err = SandboxUnavailableError("recorded", sandbox_id=ws.env_id)
+            with pytest.raises(SandboxUnavailableError) as caught_recorded:
+                with ws._propagate_infra_error():
+                    try:
+                        with ws._propagate_infra_error():
+                            ws._record_infra_error(recorded_err)
+                    except InfrastructureError:
+                        pass
+            assert caught_recorded.value is recorded_err
+
+            # 2) Directly raised inside inner _propagate_infra_error() and caught
+            #    between inner and outer frames -> outer still raises.
+            direct_err = SandboxStartError(
+                "crashed", sandbox_id=ws.env_id, reason=START_FAILURE_CRASHED
+            )
+            with pytest.raises(SandboxStartError) as caught_direct:
+                with ws._propagate_infra_error():
+                    try:
+                        with ws._propagate_infra_error():
+                            raise direct_err
+                    except InfrastructureError:
+                        pass
+            assert caught_direct.value is direct_err
+
+            # 3) Suppression boundary: nested _propagate_infra_error() inside
+            #    release_runtime() must not leak into an enclosing outer frame.
+            def _nested_release(self) -> None:
+                with self._propagate_infra_error():
+                    self._record_infra_error(
+                        SandboxUnavailableError("during release", sandbox_id=self.env_id)
+                    )
+
+            monkeypatch.setattr(RemoteWorkspace, "release_runtime", _nested_release)
+            with scoped._propagate_infra_error():
+                scoped.release_runtime()  # suppressed; outer frame does not raise
+
+            # 4) Existing error in outer frame is preserved across release_runtime().
+            outer_err = SandboxStartError(
+                "outer crash", sandbox_id=scoped.env_id, reason=START_FAILURE_CRASHED
+            )
+            with pytest.raises(SandboxStartError) as preserved:
+                with scoped._propagate_infra_error():
+                    scoped._record_infra_error(outer_err)
+                    scoped.release_runtime()
+            assert preserved.value is outer_err
+
+            # 5) Secondary connection drop in the same frame must not overwrite
+            #    the first confirmed SandboxStartError(reason="crashed").
+            first_crash = SandboxStartError(
+                "first crash", sandbox_id=ws.env_id, reason=START_FAILURE_CRASHED
+            )
+            secondary_drop = SandboxUnavailableError("secondary drop", sandbox_id=ws.env_id)
+            with pytest.raises(SandboxStartError) as first_kept:
+                with ws._propagate_infra_error():
+                    ws._record_infra_error(first_crash)
+                    ws._record_infra_error(secondary_drop)
+            assert first_kept.value is first_crash
+        finally:
+            monkeypatch.undo()
+            scoped.cleanup()
+
+
+def test_chunked_500_closes_stream_on_non_request_error(stack, tmp_path):
+    """Chunked/no-Content-Length HTTP 500 closes its stream when _is_empty_body
+    raises a non-RequestError exception."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        stream = _MidBodyErrorStream(RuntimeError("decoder exploded"), chunk=b"")
+        transport = ws.client._transport
+        real_inner = transport._inner
+        try:
+            transport._inner = httpx.MockTransport(
+                lambda req: httpx.Response(
+                    500,
+                    headers={"Content-Type": "text/plain"},
+                    stream=stream,
+                )
+            )
+            with pytest.raises(RuntimeError, match="decoder exploded"):
+                ws.client.get("/health")
+            assert stream.closed is True
+        finally:
+            transport._inner = real_inner
+
+
+@pytest.mark.parametrize("exc_cls", [httpx.LocalProtocolError, httpx.UnsupportedProtocol])
+def test_client_protocol_errors_propagate_unwrapped(stack, tmp_path, exc_cls):
+    """Client/config protocol errors are not peer transport drops and propagate unwrapped."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        scoped = ws.model_copy(update={"runtime_conversation_id": uuid.uuid4()}, deep=True)
+        ws_transport = ws.client._transport
+        real_ws_inner = ws_transport._inner
+        scoped_transport = scoped.client._transport
+        real_scoped_inner = scoped_transport._inner
+        try:
+            def _raise(request: httpx.Request) -> httpx.Response:
+                raise exc_cls("bad client request", request=request)
+
+            ws_transport._inner = httpx.MockTransport(_raise)
+            scoped_transport._inner = httpx.MockTransport(_raise)
+            with pytest.raises(exc_cls, match="bad client request"):
+                ws.client.get("/health")
+            with pytest.raises(exc_cls, match="bad client request"):
+                ws.execute_command("echo hi")
+            with pytest.raises(exc_cls, match="bad client request"):
+                scoped.release_runtime()
+        finally:
+            ws_transport._inner = real_ws_inner
+            scoped_transport._inner = real_scoped_inner
+            scoped.cleanup()
+
+
+def test_release_runtime_logs_warning_on_network_drop_vs_debug_on_confirmed(
+    stack, tmp_path, caplog
+):
+    """release_runtime logs WARNING on an unconfirmed drop and DEBUG on confirmed loss."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        scoped = ws.model_copy(update={"runtime_conversation_id": uuid.uuid4()}, deep=True)
+        transport = scoped.client._transport
+        real_inner = transport._inner
+        try:
+            transport._inner = httpx.MockTransport(
+                lambda req: (_ for _ in ()).throw(
+                    httpx.ConnectError("connection dropped", request=req)
+                )
+            )
+            with caplog.at_level(logging.DEBUG, logger="ate_env_openhands.workspace"):
+                scoped.release_runtime()
+            warnings = [
+                r for r in caplog.records
+                if r.levelno == logging.WARNING and scoped.env_id in r.message
+            ]
+            assert len(warnings) == 1
+            assert scoped.atespace in warnings[0].message
+
+            caplog.clear()
+            transport._inner = real_inner
+            state.refuse = CRASHED
+            with caplog.at_level(logging.DEBUG, logger="ate_env_openhands.workspace"):
+                scoped.release_runtime()
+            assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+            assert any(
+                r.levelno == logging.DEBUG and scoped.env_id in r.message
+                for r in caplog.records
+            )
+        finally:
+            transport._inner = real_inner
+            state.refuse = None
+            scoped.cleanup()
+
+
+class _CountingChunkStream(httpx.SyncByteStream):
+    """Chunked stream that tracks pulled chunks and whether close() was called."""
+
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.pulled = 0
+        self.closed = False
+
+    def __iter__(self):
+        for chunk in self._chunks:
+            self.pulled += 1
+            yield chunk
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_response_detail_caps_read_sanitizes_control_chars_and_chunked_500_streams(
+    stack, tmp_path
+):
+    """Chunked non-empty 500 preserves the full stream via _PrefixedByteStream;
+    empty chunked 500 closes the original stream on both pass-through and error paths;
+    crashed 410 reads at most ~1 KiB and strips control characters."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        transport = ws.client._transport
+        real_inner = transport._inner
+        try:
+            full_chunks = [b"first-", b"second-line\r\nforged: header", b"X" * 5000]
+            state.new_status = int(EnvironmentStatus.RUNNING)
+            transport._inner = httpx.MockTransport(
+                lambda req: httpx.Response(
+                    500,
+                    headers={"Content-Type": "text/plain"},
+                    stream=_CountingChunkStream(full_chunks),
+                )
+            )
+            resp = ws.client.get("/health")
+            assert resp.status_code == 500
+            assert resp.content == b"".join(full_chunks)
+
+            empty_running_stream = _CountingChunkStream([b"", b""])
+            ws.client._transport._last_non_final_check = None
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.RUNNING)
+            transport._inner = httpx.MockTransport(
+                lambda req: httpx.Response(
+                    500,
+                    headers={"Content-Type": "text/plain"},
+                    stream=empty_running_stream,
+                )
+            )
+            resp = ws.client.get("/health")
+            assert resp.status_code == 500
+            assert resp.content == b""
+            assert empty_running_stream.closed is True
+
+            empty_crashed_stream = _CountingChunkStream([b""])
+            ws.client._transport._last_non_final_check = None
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+            transport._inner = httpx.MockTransport(
+                lambda req: httpx.Response(
+                    500,
+                    headers={"Content-Type": "text/plain"},
+                    stream=empty_crashed_stream,
+                )
+            )
+            with pytest.raises(SandboxStartError):
+                ws.client.get("/health")
+            assert empty_crashed_stream.closed is True
+
+            crashed_chunks = [b"err\r\nfake: log\t"] + [b"A" * 512 for _ in range(10)]
+            counting = _CountingChunkStream(crashed_chunks)
+            transport._inner = httpx.MockTransport(
+                lambda req: httpx.Response(
+                    410,
+                    headers={"Content-Type": "text/plain"},
+                    stream=counting,
+                )
+            )
+            with pytest.raises(SandboxStartError) as caught:
+                ws.client.get("/health")
+            msg = str(caught.value)
+            assert "\r" not in msg and "\n" not in msg and "\t" not in msg
+            assert "err fake: log " in msg
+            assert counting.pulled < len(crashed_chunks)
+        finally:
+            transport._inner = real_inner
+            state.new_status = int(EnvironmentStatus.RUNNING)
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.RUNNING)
+
+
+def test_state_read_bounds_timeout_and_throttles_non_final_checks(
+    stack, tmp_path, monkeypatch
+):
+    """GetEnvironment respects a shorter request timeout, arms throttling after
+    both failed and non-final reads, and throttles subsequent ambiguous responses."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        captured_timeouts: list[float] = []
+        orig_call = ws._call
+
+        def _spy_call(coro, timeout=wsmod.CALL_TIMEOUT):
+            captured_timeouts.append(timeout)
+            return orig_call(coro, timeout=timeout)
+
+        monkeypatch.setattr(ws, "_call", _spy_call)
+        try:
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.RUNNING)
+            state.refuse = ROUTER_503
+
+            ws.client._transport._last_non_final_check = None
+            resp = ws.client.get("/health", timeout=0.1)
+            assert resp.status_code == 503
+            assert captured_timeouts == [0.1]
+
+            ws.client._transport._last_non_final_check = None
+            captured_timeouts.clear()
+            resp = ws.client.get("/health", timeout=10.0)
+            assert resp.status_code == 503
+            assert captured_timeouts == [wsmod.STATE_READ_TIMEOUT]
+
+            # Failed GetEnvironment read (RPC error) arms the throttle so repeated
+            # ambiguous responses do not hammer the control plane on every request.
+            ws.client._transport._last_non_final_check = None
+            state.get_code = grpc.StatusCode.UNAVAILABLE
+            gets_before = state.gets
+            assert ws.client.get("/health").status_code == 503
+            assert state.gets == gets_before + 1
+            assert ws.client._transport._last_non_final_check is not None
+            assert ws.client.get("/health").status_code == 503
+            assert state.gets == gets_before + 1
+            assert ws.execute_command("echo hi").exit_code == -1
+            assert state.gets == gets_before + 1
+            state.get_code = None
+
+            # Timed-out GetEnvironment read also arms the throttle so subsequent
+            # ambiguous requests return immediately without blocking again.
+            ws.client._transport._last_non_final_check = None
+            monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 0.1)
+            state.get_delay = 2.0
+            gets_before = state.gets
+            assert ws.client.get("/health").status_code == 503
+            assert state.gets == gets_before + 1
+            t0 = time.monotonic()
+            assert ws.client.get("/health").status_code == 503
+            assert time.monotonic() - t0 < 0.5
+            assert state.gets == gets_before + 1
+            state.get_delay = 0.0
+            monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 5.0)
+
+            # Once STATE_CHECK_INTERVAL elapses, GetEnvironment runs again and
+            # throttles subsequent ambiguous calls after a RUNNING read.
+            ws.client._transport._last_non_final_check = (
+                time.monotonic() - wsmod.STATE_CHECK_INTERVAL - 1.0
+            )
+            gets_before = state.gets
+            assert ws.client.get("/health").status_code == 503
+            assert state.gets == gets_before + 1
+            assert ws.client._transport._last_non_final_check is not None
+            assert ws.client.get("/health").status_code == 503
+            assert state.gets == gets_before + 1
+            cmd_res = ws.execute_command("echo hi")
+            assert cmd_res.exit_code == -1
+            assert state.gets == gets_before + 1
+
+            state.refuse = CRASHED
+            with pytest.raises(SandboxStartError):
+                ws.client.get("/health")
+        finally:
+            state.get_delay = 0.0
+            state.get_code = None
+            state.refuse = None
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.RUNNING)
+
+
+def test_model_copy_concurrent_with_execute_command_is_thread_safe(stack, tmp_path):
+    """model_copy() running concurrently while another thread is inside
+    execute_command() preserves the active thread's infra stack."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        transport = ws.client._transport
+        real_inner = transport._inner
+        in_flight = threading.Event()
+        proceed = threading.Event()
+        thread_exc: list[BaseException] = []
+
+        def _blocking_410(request: httpx.Request) -> httpx.Response:
+            in_flight.set()
+            assert proceed.wait(timeout=5)
+            return httpx.Response(410, text="crashed")
+
+        transport._inner = httpx.MockTransport(_blocking_410)
+
+        def _worker() -> None:
+            try:
+                ws.execute_command("echo hi")
+            except BaseException as exc:  # noqa: BLE001
+                thread_exc.append(exc)
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        try:
+            assert in_flight.wait(timeout=5)
+            copy = ws.model_copy(deep=True)
+            proceed.set()
+            t.join(timeout=5)
+            assert not t.is_alive()
+            assert len(thread_exc) == 1
+            assert isinstance(thread_exc[0], SandboxStartError)
+            assert copy.execute_command("true", timeout=30).exit_code == 0
+            copy.cleanup()
+        finally:
+            proceed.set()
+            transport._inner = real_inner
+
+
+def test_client_raises_if_no_httpx_transport_wrapped(stack, tmp_path, monkeypatch):
+    """AteEnvWorkspace.client fails loudly if httpx internals lack transport hooks."""
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        copy = ws.model_copy(deep=True)
+        empty_client = httpx.Client()
+        orig_transport = empty_client._transport
+        empty_client._transport = None
+        empty_client._mounts = {}
+        monkeypatch.setattr(RemoteWorkspace, "client", property(lambda self: empty_client))
+        try:
+            with pytest.raises(RuntimeError, match="could not install lost-sandbox transport") as err:
+                _ = copy.client
+            assert httpx.__version__ in str(err.value)
+        finally:
+            copy._client = None
+            empty_client._transport = orig_transport
+            empty_client.close()
+
+
+@pytest.mark.parametrize(
+    "final_state,exc_cls",
+    [
+        ("crashed", SandboxStartError),
+        ("deleting", SandboxUnavailableError),
+        ("deleted", SandboxUnavailableError),
+    ],
+)
+def test_oh18_health_wait_checks_state_before_timeout(
+    stack, tmp_path, monkeypatch, final_state, exc_cls
+):
+    """OH-18: _wait_for_health runs a final state check before raising RuntimeError
+    so a sandbox lost inside the last STATE_CHECK_INTERVAL window behind a proxy
+    omitting X-Env-State still surfaces as SandboxStartError / SandboxUnavailableError."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        orig_call = ws._call
+        captured_timeouts: list[float] = []
+        transitioned = False
+
+        def _spy_call(coro, timeout=wsmod.CALL_TIMEOUT):
+            nonlocal transitioned
+            captured_timeouts.append(timeout)
+            result = orig_call(coro, timeout=timeout)
+            if not transitioned:
+                transitioned = True
+                if final_state == "crashed":
+                    state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+                elif final_state == "deleting":
+                    state.envs[ws.env_id]["status"] = int(EnvironmentStatus.DELETING)
+                else:
+                    state.envs.pop(ws.env_id, None)
+            return result
+
+        monkeypatch.setattr(ws, "_call", _spy_call)
+        state.envs[ws.env_id]["status"] = int(EnvironmentStatus.SUSPENDED)
+        state.refuse = ROUTER_503
+        gets_before = state.gets
+        try:
+            with pytest.raises(exc_cls) as caught:
+                ws._wait_for_health(timeout=1.5)
+            assert caught.value.retryable is True
+            if final_state == "crashed":
+                assert isinstance(caught.value, SandboxStartError)
+                assert caught.value.reason == START_FAILURE_CRASHED
+            assert state.gets == gets_before + 2
+            assert captured_timeouts[-1] == wsmod.STATE_READ_TIMEOUT
+        finally:
+            monkeypatch.undo()
+            state.refuse = None
+            state.envs[ws.env_id] = dict(orig_env)
+
+
+def _make_ssl_error(reason: str | None) -> ssl.SSLError:
+    if reason is None:
+        return ssl.SSLCertVerificationError(1, "certificate verify failed")
+    err = ssl.SSLError(1, f"[SSL: {reason}] tls failed")
+    err.reason = reason
+    return err
+
+
+@pytest.mark.parametrize(
+    "httpx_cls,ssl_reason",
+    [
+        (httpx.ConnectError, None),
+        (httpx.ConnectError, "WRONG_VERSION_NUMBER"),
+        (httpx.ReadError, "TLSV13_ALERT_CERTIFICATE_REQUIRED"),
+        (httpx.ReadError, "SSLV3_ALERT_CERTIFICATE_EXPIRED"),
+    ],
+)
+def test_oh24_fatal_tls_errors_propagate_unwrapped_on_shared_client(
+    stack, tmp_path, httpx_cls, ssl_reason
+):
+    """OH-24: Fatal TLS handshake and certificate errors propagate unwrapped across
+    ws.client, execute_command, release_runtime, mid-body streams, and chunked 500
+    body peeks instead of becoming retryable SandboxUnavailableError."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        scoped = ws.model_copy(update={"runtime_conversation_id": uuid.uuid4()}, deep=True)
+        ws_transport = ws.client._transport
+        real_ws_inner = ws_transport._inner
+        scoped_transport = scoped.client._transport
+        real_scoped_inner = scoped_transport._inner
+        try:
+            def _make_tls_exc(request: httpx.Request) -> httpx.RequestError:
+                err = httpx_cls("tls failed", request=request)
+                err.__cause__ = _make_ssl_error(ssl_reason)
+                return err
+
+            def _raise_tls(request: httpx.Request) -> httpx.Response:
+                raise _make_tls_exc(request)
+
+            # 1) Direct transport error during handle_request
+            ws_transport._inner = httpx.MockTransport(_raise_tls)
+            scoped_transport._inner = httpx.MockTransport(_raise_tls)
+            for fn in (
+                lambda: ws.client.get("/health"),
+                lambda: ws.execute_command("echo hi"),
+                lambda: scoped.release_runtime(),
+            ):
+                with pytest.raises(httpx_cls) as caught:
+                    fn()
+                assert not isinstance(caught.value, InfrastructureError)
+                assert wsmod._tls_failed(caught.value)
+
+            # 2) Mid-body TLS alert on _LostSandboxStream.__iter__
+            mid_stream: list[_MidBodyErrorStream] = []
+
+            def _mid_body_tls(request: httpx.Request) -> httpx.Response:
+                stream = _MidBodyErrorStream(_make_tls_exc(request), chunk=b"partial")
+                mid_stream.append(stream)
+                return httpx.Response(200, headers={"Content-Type": "text/plain"}, stream=stream)
+
+            ws_transport._inner = httpx.MockTransport(_mid_body_tls)
+            with pytest.raises(httpx_cls) as mid_caught:
+                ws.client.get("/health")
+            assert not isinstance(mid_caught.value, InfrastructureError)
+            assert wsmod._tls_failed(mid_caught.value)
+
+            # 3) Chunked 500 peek closes the response stream before re-raising
+            peek_stream: list[_MidBodyErrorStream] = []
+
+            def _chunked_500_tls(request: httpx.Request) -> httpx.Response:
+                stream = _MidBodyErrorStream(_make_tls_exc(request), chunk=b"")
+                peek_stream.append(stream)
+                return httpx.Response(500, headers={"Content-Type": "text/plain"}, stream=stream)
+
+            ws_transport._inner = httpx.MockTransport(_chunked_500_tls)
+            with pytest.raises(httpx_cls) as peek_caught:
+                ws.client.get("/health")
+            assert not isinstance(peek_caught.value, InfrastructureError)
+            assert wsmod._tls_failed(peek_caught.value)
+            assert peek_stream[0].closed is True
+
+            # 4) Non-fatal SSL EOF (peer dropped connection) still maps to SandboxUnavailableError
+            def _raise_eof(request: httpx.Request) -> httpx.Response:
+                err = httpx.ReadError("eof", request=request)
+                err.__cause__ = ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+                raise err
+
+            ws_transport._inner = httpx.MockTransport(_raise_eof)
+            with pytest.raises(SandboxUnavailableError) as eof_caught:
+                ws.client.get("/health")
+            assert eof_caught.value.retryable is True
+        finally:
+            ws_transport._inner = real_ws_inner
+            scoped_transport._inner = real_scoped_inner
+            scoped.cleanup()
