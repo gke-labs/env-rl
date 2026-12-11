@@ -39,7 +39,7 @@ from ate_env_rl.telemetry import metrics as client_metrics
 
 REPORT_KEYS = {
     "strategy", "total_s", "phases", "claims", "tasks_ok", "tasks_err", "release_errors",
-    "warm_replicas_total", "warm_replicas_peak", "environment", "fault_classification",
+    "warm_replicas_total", "warm_replicas_peak", "environment", "fault_classification", "ttl",
 }
 MOCK_RUN_PHASES = {
     "preflight", "plan", "ensure_template", "warm_pool", "acquire", "process", "release",
@@ -368,6 +368,8 @@ FLEET_LABELS = {
     "ate_env_fleet_tasks_total": ("strategy", "status"),
     "ate_env_fleet_warm_replicas": ("backend",),
     "ate_env_fleet_release_failures_total": ("backend",),
+    "ate_env_fleet_ttl_late_renewals_total": ("backend",),
+    "ate_env_fleet_ttl_lost_environments_total": ("backend", "state"),
 }
 CLIENT_FAMILIES = (
     "ate_env_client_acquire_seconds", "ate_env_client_exec_seconds",

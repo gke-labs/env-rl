@@ -249,6 +249,16 @@ def _unwarm_window(fleet: Any, tasks: list[Task]) -> None:
             fleet.unwarm_image(img, egress_policy=policy)
 
 
+def _warn_ttl_capacity(fleet: Any, concurrency: int, plan: Any = None) -> None:
+    warn = getattr(fleet, "_warn_ttl_capacity_for_plan", None)
+    if warn is None or not fleet.tasks:
+        return
+    if plan is None:
+        warn(concurrency)
+    else:
+        warn(concurrency, plan)
+
+
 def run_none(
     fleet: Any,
     process_fn: Callable[[Task, SandboxHandle], Any],
@@ -270,6 +280,7 @@ def run_naive(
     """Pre-warm every image up front, process all tasks in parallel, tear down."""
     with _torn_down(fleet, teardown):
         fleet.setup()
+        _warn_ttl_capacity(fleet, concurrency)
         # fleet.tasks is a snapshot: tasks added during the run are not run.
         return process_parallel(fleet, fleet.tasks, process_fn, concurrency)
 
@@ -282,7 +293,8 @@ def run_sliding(
 ) -> list[Any]:
     """Keep only a sliding window of image pools warm at a time (bounded footprint)."""
     fleet.preflight()
-    fleet.plan()
+    plan = fleet.plan()
+    _warn_ttl_capacity(fleet, concurrency, plan)
     window = fleet.config.window_size or fleet.config.batch_size
     # One snapshot for the whole run: tasks added meanwhile are not run.
     tasks = fleet.tasks
@@ -328,7 +340,8 @@ def run_pipelined(
     image pull or snapshot restore with GPU rollout time.
     """
     fleet.preflight()
-    fleet.plan()
+    plan = fleet.plan()
+    _warn_ttl_capacity(fleet, concurrency, plan)
     window = fleet.config.window_size or fleet.config.batch_size
     # One snapshot for the whole run: tasks added meanwhile are not run.
     tasks = fleet.tasks

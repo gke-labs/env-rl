@@ -18,6 +18,7 @@ import atexit
 import collections
 import contextvars
 import dataclasses
+import inspect
 import logging
 import os
 import signal
@@ -32,7 +33,7 @@ from .backend.base import BackendDriver
 from .backend.mock import MockBackendDriver
 from .backend.substrate import SubstrateBackendDriver
 from .config import ALLOWED_BACKENDS, FleetConfig, TracerConfig, ValidationError
-from .errors import PreflightError
+from .errors import PreflightError, SandboxStartError
 from .handle import SandboxHandle
 from .observability import Observer, RunReport, repo_family
 from .preflight import PreflightCoverage
@@ -64,6 +65,9 @@ from .types import (
 )
 
 logger = logging.getLogger("ate_env_rl.fleet")
+
+# Warn when 3 * N / time_to_live_s exceeds half the default single-replica 50 QPS store limit.
+TTL_WARN_WRITES_PER_SECOND: float = 25.0
 
 # A warm pool of the fleet: an image and an egress policy key (FL-22).
 _Pool = tuple[str, "EgressPolicy | None"]
@@ -269,7 +273,6 @@ class SandboxFleet:
             else None
         )
         self._labels_checked = False
-        self._labels_lock = threading.Lock()
         self._tasks: list[Task] = []
         # Task count per pool (image, policy key) of self._tasks, and each
         # pool's policy (the policy of its first task), kept by load_tasks
@@ -326,12 +329,16 @@ class SandboxFleet:
         self._preflight_for: frozenset[str] | None = None
 
         self._active_handles: dict[int, SandboxHandle] = {}
+        self._ttl_ready = False
+        self._feature_lock = threading.Lock()
+        self._in_run_ttl_scope = False
+        self._ttl_warned_in_run = False
 
         # Initialize Backend Driver
         if driver is not None:
             self.backend = driver
         elif self.config.backend == "mock":
-            self.backend = MockBackendDriver()
+            self.backend = MockBackendDriver(time_to_live_s=self.config.time_to_live_s)
         elif self.config.backend == "substrate":
             token = self.config.auth_token
             self.backend = SubstrateBackendDriver(
@@ -348,6 +355,7 @@ class SandboxFleet:
                 connections=self.config.connections or -(-self.config.max_concurrent // 200),
                 worker_selector=self.config.node_selector,
                 placement=self.config.placement,
+                time_to_live_s=self.config.time_to_live_s,
             )
         else:
             raise NotImplementedError(f"Backend '{self.config.backend}' is not yet supported or requires extras")
@@ -575,34 +583,131 @@ class SandboxFleet:
         with self._lock:
             return dict(self._pool_tally), dict(self._pool_policies)
 
-    def _ensure_labels_checked(self) -> None:
-        """Verify server label support and configure driver labels once when opted in."""
-        if not self.config.label_environments:
+    @staticmethod
+    def _accepts_timeout_s(fn: Any) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        return "timeout_s" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+
+    @classmethod
+    def _call_with_timeout(cls, fn: Any, *args: Any, timeout_s: float | None = None) -> Any:
+        if timeout_s is not None and cls._accepts_timeout_s(fn):
+            return fn(*args, timeout_s=timeout_s)
+        return fn(*args)
+
+    @staticmethod
+    def _feature_timeout_message(need_labels: bool, need_ttl: bool, timeout_s: float) -> str:
+        if need_ttl and need_labels:
+            what = "environment TTL and labels"
+        elif need_ttl:
+            what = "environment TTL"
+        else:
+            what = "environment labels"
+        return f"Timed out checking {what} support after {timeout_s:g}s"
+
+    def _backend_supports_labels(self) -> bool:
+        return hasattr(self.backend, "check_labels") and hasattr(self.backend, "configure_labels")
+
+    def _backend_supports_ttl(self) -> bool:
+        return hasattr(self.backend, "check_time_to_live") and hasattr(
+            self.backend, "configure_time_to_live"
+        )
+
+    def _ensure_server_features(self, *, timeout_s: float | None = None) -> None:
+        """Verify server support for enabled features (labels / TTL) in one RPC (FL-38, FL-61, FL-63)."""
+        need_labels = self.config.label_environments
+        ttl = self.config.time_to_live_s
+        need_ttl = ttl is not None
+        if not need_labels and not need_ttl:
             return
-        with self._labels_lock:
-            if self._labels_checked:
-                return
-            if not (
-                hasattr(self.backend, "check_labels") and hasattr(self.backend, "configure_labels")
-            ):
+        start = time.monotonic()
+        if timeout_s is not None:
+            if timeout_s <= 0 or not self._feature_lock.acquire(timeout=timeout_s):
+                raise PreflightError(
+                    self._feature_timeout_message(need_labels, need_ttl, timeout_s)
+                )
+        else:
+            self._feature_lock.acquire()
+        try:
+            if need_labels and not self._backend_supports_labels():
                 raise PreflightError(
                     f"{type(self.backend).__name__} does not support label_environments"
                 )
-            try:
-                self.backend.check_labels()
-                assert self._owner is not None
-                self.backend.configure_labels(self._run_id, self._owner, self.config.labels)
-            except NotImplementedError as e:
+            if need_ttl and not self._backend_supports_ttl():
                 raise PreflightError(
-                    f"{type(self.backend).__name__} does not support label_environments: {e}"
-                ) from e
-            self._labels_checked = True
+                    f"{type(self.backend).__name__} does not support time_to_live_s"
+                )
+
+            check_labels_now = need_labels and not self._labels_checked
+            check_ttl_now = need_ttl and not self._ttl_ready
+
+            def _remaining_budget(for_labels: bool, for_ttl: bool) -> float | None:
+                if timeout_s is None:
+                    return None
+                rem = timeout_s - (time.monotonic() - start)
+                if rem <= 0:
+                    raise PreflightError(
+                        self._feature_timeout_message(for_labels, for_ttl, timeout_s)
+                    )
+                return rem
+
+            try:
+                if (
+                    check_labels_now
+                    and check_ttl_now
+                    and hasattr(self.backend, "check_server_features")
+                ):
+                    rem = _remaining_budget(True, True)
+                    results = self._call_with_timeout(
+                        self.backend.check_server_features,
+                        ("labels", "time_to_live"),
+                        timeout_s=rem,
+                    )
+                    failed = [
+                        results[name]
+                        for name in ("labels", "time_to_live")
+                        if name in results and results[name].status != "ok"
+                    ]
+                    if failed:
+                        details = list(dict.fromkeys(c.detail for c in failed))
+                        raise PreflightError("; ".join(details))
+                else:
+                    if check_labels_now:
+                        rem = _remaining_budget(True, False)
+                        self._call_with_timeout(self.backend.check_labels, timeout_s=rem)
+                    if check_ttl_now:
+                        rem = _remaining_budget(False, True)
+                        self._call_with_timeout(self.backend.check_time_to_live, timeout_s=rem)
+            except NotImplementedError as e:
+                raise PreflightError(str(e)) from e
+
+            if check_ttl_now:
+                self._ttl_ready = True
+            if need_ttl:
+                assert ttl is not None
+                try:
+                    self.backend.configure_time_to_live(ttl)
+                except NotImplementedError as e:
+                    raise PreflightError(str(e)) from e
+            if check_labels_now:
+                assert self._owner is not None
+                try:
+                    self.backend.configure_labels(self._run_id, self._owner, self.config.labels)
+                except NotImplementedError as e:
+                    raise PreflightError(
+                        f"{type(self.backend).__name__} does not support label_environments: {e}"
+                    ) from e
+                self._labels_checked = True
+        finally:
+            self._feature_lock.release()
 
     def _labels_preflight_check(self) -> PreflightCheck:
         """Read-only ``labels`` check for ``preflight_report()`` (never mutates driver state)."""
-        if not (
-            hasattr(self.backend, "check_labels") and hasattr(self.backend, "configure_labels")
-        ):
+        if not self._backend_supports_labels():
             return PreflightCheck(
                 "labels",
                 "failed",
@@ -614,11 +719,92 @@ class SandboxFleet:
             return PreflightCheck("labels", "failed", f"{type(e).__name__}: {e}")
         return PreflightCheck("labels", "ok")
 
+    def _ttl_preflight_check(self) -> PreflightCheck:
+        """Read-only ``time_to_live`` check for ``preflight_report()`` (never mutates driver state)."""
+        if not self._backend_supports_ttl():
+            return PreflightCheck(
+                "time_to_live",
+                "failed",
+                f"{type(self.backend).__name__} does not support time_to_live_s",
+            )
+        try:
+            self.backend.check_time_to_live()
+        except Exception as e:  # noqa: BLE001 - reported, not raised unless strict=True
+            return PreflightCheck("time_to_live", "failed", str(e))
+        return PreflightCheck("time_to_live", "ok")
+
+    def _server_feature_preflight_checks(self, *, connectivity_ok: bool) -> list[PreflightCheck]:
+        """Read-only ``labels`` and ``time_to_live`` checks, sharing one ``GetServerInfo`` (FL-63)."""
+        need_labels = self.config.label_environments
+        need_ttl = self.config.time_to_live_s is not None
+        if not need_labels and not need_ttl:
+            return []
+        if not connectivity_ok:
+            skipped: list[PreflightCheck] = []
+            if need_labels:
+                skipped.append(
+                    PreflightCheck("labels", "skipped", "the connectivity check failed")
+                )
+            if need_ttl:
+                skipped.append(
+                    PreflightCheck("time_to_live", "skipped", "the connectivity check failed")
+                )
+            return skipped
+        if (
+            need_labels
+            and need_ttl
+            and self._backend_supports_labels()
+            and self._backend_supports_ttl()
+            and hasattr(self.backend, "check_server_features")
+        ):
+            try:
+                res = self.backend.check_server_features(("labels", "time_to_live"))
+            except Exception as e:  # noqa: BLE001 - reported, not raised unless strict=True
+                detail = f"{type(e).__name__}: {e}"
+                return [
+                    PreflightCheck("labels", "failed", detail),
+                    PreflightCheck("time_to_live", "failed", detail),
+                ]
+            return [res["labels"], res["time_to_live"]]
+        out: list[PreflightCheck] = []
+        if need_labels:
+            out.append(self._labels_preflight_check())
+        if need_ttl:
+            out.append(self._ttl_preflight_check())
+        return out
+
+    def _warn_ttl_capacity(self, n: int) -> None:
+        ttl = self.config.time_to_live_s
+        if ttl is None or n <= 0:
+            return
+        if self._in_run_ttl_scope and self._ttl_warned_in_run:
+            return
+        rate = 3.0 * n / ttl
+        if rate > TTL_WARN_WRITES_PER_SECOND:
+            if self._in_run_ttl_scope:
+                self._ttl_warned_in_run = True
+            logger.warning(
+                "Configured time_to_live_s=%.1fs across %d environments implies ~%.1f "
+                "renewal writes/s, exceeding the %.0f writes/s target (assuming one "
+                "default ate-env-api replica at 50 QPS). Increase time_to_live_s, "
+                "reduce concurrency/warm replicas, or scale ate-env-api",
+                ttl,
+                n,
+                rate,
+                TTL_WARN_WRITES_PER_SECOND,
+            )
+
+    def _warn_ttl_capacity_for_plan(
+        self, concurrency: int, plan: FleetPlan | None = None
+    ) -> None:
+        warm = sum(e.replicas for e in plan.entries) if plan is not None else 0
+        self._warn_ttl_capacity(max(concurrency, warm))
+
     def preflight(self) -> None:
         """Run backend connectivity, permissions, and capacity checks."""
         with self._obs.phase("preflight", backend=self.backend_label):
             self.backend.preflight()
-            self._ensure_labels_checked()
+            self._ensure_server_features()
 
     def preflight_report(self, strict: bool = False) -> PreflightReport:
         """Check the backend and return a PreflightReport (FL-1, FL-2).
@@ -627,11 +813,14 @@ class SandboxFleet:
         Substrate: ate-env-api answers, accepts the token and answers a get
         in the atespace). When it passes and the backend offers them, the
         checks of each loaded image's derived template and golden, and of
-        the placement domains, follow. A failed check is reported, not
-        raised; ``strict=True`` raises PreflightError naming the failed
-        checks. ``preflight()``, which ``setup()`` and ``run()`` call, stays
-        the connectivity check alone (plus the ``labels`` feature check when
-        ``label_environments=True``) and raises as before.
+        the placement domains, follow; when ``label_environments=True`` or
+        ``time_to_live_s`` is set, ``labels`` and/or ``time_to_live`` checks
+        verify ``GetServerInfo`` support as well (sharing one RPC when both
+        are enabled, FL-63). A failed check is reported, not raised;
+        ``strict=True`` raises PreflightError naming the failed checks.
+        ``preflight()``, which ``setup()`` and ``run()`` call, runs the
+        connectivity check and any configured server feature checks, raising
+        on failure.
 
         The observer records the call as the phase ``preflight_report``,
         apart from ``preflight()``'s ``preflight``: ``error`` when
@@ -645,13 +834,9 @@ class SandboxFleet:
                 checks += self.backend.preflight_checks(images)
             elif checks[0].status != "ok":
                 checks += _skipped_checks(images, "the connectivity check failed")
-            if self.config.label_environments:
-                if checks[0].status != "ok":
-                    checks.append(
-                        PreflightCheck("labels", "skipped", "the connectivity check failed")
-                    )
-                else:
-                    checks.append(self._labels_preflight_check())
+            checks += self._server_feature_preflight_checks(
+                connectivity_ok=(checks[0].status == "ok")
+            )
             return _report(checks, strict)
 
     def plan(self) -> FleetPlan:
@@ -719,6 +904,7 @@ class SandboxFleet:
         if self.config.preflight and self._tasks:
             self._preflight_images(None)
         plan = self.plan()
+        self._warn_ttl_capacity_for_plan(self.config.max_concurrent, plan)
         self._warm_many(
             [(e.image, e.egress_policy, e.template_id, e.rootfs_image, e.replicas)
              for e in plan.entries],
@@ -759,6 +945,8 @@ class SandboxFleet:
             sized = {pool: replicas for pool in keys}
         else:
             sized = self._size_pools(self._pool_counts()[0], keys)
+        if any(rep > 0 for rep in sized.values()):
+            self._ensure_server_features()
         self._set_warm_targets(sized)
         work = []
         for pool in keys:
@@ -771,13 +959,14 @@ class SandboxFleet:
     ) -> None:
         """Warm (image, egress policy, template, rootfs_image, replicas) items,
         warm_parallelism at a time."""
+        if any(w[4] > 0 for w in work):
+            self._ensure_server_features()
         self._set_warm_targets(
             {(img, _egress_policy_key(policy)): rep for img, policy, _, _, rep in work}
         )
         work = [w for w in work if w[4] > 0]
         if not work:
             return
-        self._ensure_labels_checked()
 
         def _warm_one(item: tuple[str, EgressPolicy | None, str, str | None, int]) -> None:
             img, policy, template_id, rootfs_image, rep = item
@@ -833,7 +1022,7 @@ class SandboxFleet:
         """
         replicas = max(0, int(replicas))
         if replicas > 0:
-            self._ensure_labels_checked()
+            self._ensure_server_features()
         egress_policy = self._effective_policy(egress_policy)
         self._set_warm_targets({(image, _egress_policy_key(egress_policy)): replicas})
         egress = _egress_kwargs(egress_policy)
@@ -968,6 +1157,17 @@ class SandboxFleet:
             return self._acquire_task(task_obj, timeout_s)
 
     def _acquire_task(self, task_obj: Task, timeout_s: float | None) -> SandboxHandle:
+        to_s = timeout_s or self.config.acquire_timeout_s
+        need_features = self.config.time_to_live_s is not None or self.config.label_environments
+        feature_check_start = time.monotonic()
+        self._ensure_server_features(timeout_s=to_s)
+        remaining_to_s = to_s
+        if need_features:
+            remaining_to_s = to_s - (time.monotonic() - feature_check_start)
+            if remaining_to_s <= 0:
+                raise SandboxStartError(
+                    f"Timed out acquiring sandbox for task {task_obj.id} after {to_s:g}s"
+                )
         # ttfi starts when the caller asked for a sandbox: before the strategy's
         # slot wait, which ran already and left its length in the context.
         acquire_started_at = time.monotonic() - (current_slot_wait_s.get() or 0.0)
@@ -978,13 +1178,11 @@ class SandboxFleet:
         else:
             template_id, rootfs_image = self._ensure_template_for_image(task_obj.image)
 
-        to_s = timeout_s or self.config.acquire_timeout_s
-        self._ensure_labels_checked()
         with task_context(
             run_id=self.run_id, instance=task_obj.id, image=task_obj.image
         ):
             raw_inst = self.backend.acquire(
-                template_id, self.run_id, timeout_s=to_s, rootfs_image=rootfs_image, **egress
+                template_id, self.run_id, timeout_s=remaining_to_s, rootfs_image=rootfs_image, **egress
             )
         register_env_meta(
             raw_inst.instance_id,
@@ -1150,14 +1348,24 @@ class SandboxFleet:
         with self._obs.run(self.config.strategy, backend=self.backend_label) as report:
             self.report = report
             report.environment = self.describe_environment(concurrency=max(1, c))
+            self._in_run_ttl_scope = True
+            self._ttl_warned_in_run = False
             try:
+                if self._tasks and (self.config.preflight or self.config.strategy == "none"):
+                    self._ensure_server_features()
                 if self.config.preflight:
                     self._preflight_images(report)
+                if self.config.strategy == "none" and self._tasks:
+                    with self._lock:
+                        warm = sum(self._warm_targets.values())
+                    self._warn_ttl_capacity(max(max(1, c), warm))
                 # The strategy can call setup() (naive does): the pass stays
                 # reusable until the strategy ends, so setup() does not make
                 # a second one when this one was short or had nothing to warm.
                 results = strat_fn(self, process_fn, max(1, c))
             finally:
+                self._in_run_ttl_scope = False
+                self._ttl_warned_in_run = False
                 if self.config.preflight:
                     self._preflight_spent()
         logger.debug("\n%s", report.summary())

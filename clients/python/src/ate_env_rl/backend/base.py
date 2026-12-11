@@ -69,6 +69,14 @@ class BackendDriver(ABC):
         if obs is not None:
             getattr(obs, event)(self.backend_name, *args)
 
+    def check_time_to_live(self) -> None:
+        """Verify that the backend and server support environment TTL."""
+        raise NotImplementedError(f"{type(self).__name__} does not support time_to_live_s")
+
+    def configure_time_to_live(self, time_to_live_s: float) -> None:
+        """Enable TTL creation and background renewal on this driver."""
+        raise NotImplementedError(f"{type(self).__name__} does not support time_to_live_s")
+
     def preflight_images(self, images: Sequence[str], **kwargs: Any) -> Any:
         """Put the images on the nodes their environments can land on before
         a run (``FleetConfig.preflight``); returns the coverage report, or

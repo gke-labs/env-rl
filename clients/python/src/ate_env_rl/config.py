@@ -94,9 +94,42 @@ _MAX_CUSTOM_FLEET_LABELS = _MAX_SERVER_LABELS - len(_RESERVED_FLEET_LABELS)
 _MAX_LABEL_KEY_BYTES = 63
 _MAX_LABEL_VALUE_BYTES = 256
 
+# Minimum environment time to live in seconds (3x envstore.SweepInterval, 30 s,
+# in internal/envstore/envstore.go). Both constants must change together.
+MIN_TIME_TO_LIVE_S: float = 90.0
+# Upper bound within Go's int64 nanosecond time.Duration range (math.MaxInt64 ns,
+# ~292 years), where ate-env-api's durationpb.Duration.AsDuration() saturates
+# and well within Python datetime.max.
+MAX_TIME_TO_LIVE_S: float = 9_223_372_036.0
+
 
 class ValidationError(ValueError):
     """Configuration validation error."""
+
+
+def validate_time_to_live_s(value: Any, *, allow_none: bool = True) -> float | None:
+    """Validate an environment time to live in seconds against [MIN_TIME_TO_LIVE_S, MAX_TIME_TO_LIVE_S]."""
+    if value is None:
+        if allow_none:
+            return None
+        raise ValidationError(
+            f"time_to_live_s must be a finite number between {MIN_TIME_TO_LIVE_S:g} and "
+            f"{MAX_TIME_TO_LIVE_S:g} seconds, got None"
+        )
+    msg = (
+        f"time_to_live_s must be a finite number between {MIN_TIME_TO_LIVE_S:g} and "
+        f"{MAX_TIME_TO_LIVE_S:g} seconds, got {value!r}"
+    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValidationError(msg)
+    try:
+        val = float(value)
+        finite = math.isfinite(val)
+    except OverflowError as err:
+        raise ValidationError(msg) from err
+    if not finite or val < MIN_TIME_TO_LIVE_S or val > MAX_TIME_TO_LIVE_S:
+        raise ValidationError(msg)
+    return val
 
 
 def validate_label_value(name: str, value: Any) -> str:
@@ -404,6 +437,7 @@ class FleetConfig:
     acquire_timeout_s: float = 180.0
     ready_timeout_s: float = 180.0
     step_timeout_s: float = 120.0
+    time_to_live_s: float | None = None
     auth_token: SecretStr | None = None
 
     # Telemetry
@@ -549,6 +583,10 @@ class FleetConfig:
         if self.step_timeout_s <= 0:
             raise ValidationError(f"step_timeout_s must be > 0, got {self.step_timeout_s}")
         object.__setattr__(self, "step_timeout_s", float(self.step_timeout_s))
+
+        object.__setattr__(
+            self, "time_to_live_s", validate_time_to_live_s(self.time_to_live_s, allow_none=True)
+        )
 
         if self.auth_token is not None and not isinstance(self.auth_token, SecretStr):
             object.__setattr__(self, "auth_token", SecretStr(str(self.auth_token)))
