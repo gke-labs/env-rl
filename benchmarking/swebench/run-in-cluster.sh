@@ -66,6 +66,13 @@
 # AUTH_TOKEN_SECRET names a Secret in NAMESPACE whose key `token` holds
 # ate-env-api's bearer token; the loader then reads it from
 # SUBSTRATE_ENV_AUTH_TOKEN. Leave it unset for an API without a token.
+# API_TLS names the --api-tls of the `ate-env manifest` that deployed
+# ate-env-api (api-tls.sh). With podcert, the default, the loader dials
+# https://ate-env-api.NAMESPACE.svc:7777 with -tls-ca-file set to the
+# servicedns trust bundle, which the Job projects into the loader container.
+# With off it dials ate-env-api.NAMESPACE.svc:7777 in plaintext. The loader
+# takes -tls-ca-file only for ate-env-api, so a run with -access direct or
+# -backend agent-sandbox needs API_TLS=off.
 # RESTORE_LOG, when set, is where atelet's restore records for the run are
 # collected: harvest-restore-timings.sh runs every HARVEST_INTERVAL_MIN
 # minutes (default 10) while the loader runs and once more at the end, and
@@ -214,6 +221,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "${ROOT}"
 # shellcheck source=benchmarking/swebench/bundle-telemetry.sh
 source "${ROOT}/benchmarking/swebench/bundle-telemetry.sh"
+# shellcheck source=benchmarking/swebench/api-tls.sh
+source "${ROOT}/benchmarking/swebench/api-tls.sh"
+API_TLS="${API_TLS:-podcert}"
+api_tls_check "${API_TLS}" || exit 2
 
 GCS_BENCHMARK_BUCKET="${GCS_BENCHMARK_BUCKET:-}"
 if [[ -n "${GCS_BENCHMARK_BUCKET}" ]]; then
@@ -446,10 +457,20 @@ release_kodata_lock
 echo "loader image ${IMAGE}"
 
 JOB="swebench-loader-${RUN_ID}"
+# API_VOLUME and API_MOUNT start with their own newline, so API_TLS=off adds
+# nothing to the manifest.
+API_ARGS=("-endpoint=$(api_endpoint ate-env-api "${NS}" "${API_TLS}")")
+API_VOLUME=""
+API_MOUNT=""
+if [[ "${API_TLS}" == "podcert" ]]; then
+  API_ARGS+=("-tls-ca-file=${API_TLS_CA_FILE}")
+  API_VOLUME=$'\n'"$(api_tls_volume)"
+  API_MOUNT=$'\n'"$(api_tls_mount)"
+fi
 # Every argument is encoded as a JSON string, so quotes and other YAML
 # metacharacters in a flag value cannot break the manifest.
 ARGS_JSON="$(python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' \
-  run "-endpoint=ate-env-api.${NS}.svc:7777" "-dataset=/var/run/ko/dataset.jsonl" \
+  run "${API_ARGS[@]}" "-dataset=/var/run/ko/dataset.jsonl" \
   "-exclude-file=/var/run/ko/offline-exclusions.txt" "-run-id=${RUN_ID}" "-out=/work/${RUN_ID}.jsonl" ${ARGS[@]+"${ARGS[@]}"})"
 
 KUBECTL_ERR="$(mktemp)"
@@ -562,7 +583,7 @@ spec:
           type: RuntimeDefault
       volumes:
         - name: work
-          emptyDir: {}
+          emptyDir: {}${API_VOLUME}
       containers:
         - name: loader
           image: ${IMAGE}
@@ -574,7 +595,7 @@ spec:
               drop: ["ALL"]
           volumeMounts:
             - name: work
-              mountPath: /work
+              mountPath: /work${API_MOUNT}
           resources:
             requests:
               cpu: "${LOADER_CPU_REQUEST}"

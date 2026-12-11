@@ -276,8 +276,9 @@ user needs to know across them.
   `ate-env-api`. `podcert` projects a servicedns PodCertificate (it needs
   `--api-router-tls`), and `secret` mounts the `kubernetes.io/tls` Secret of
   `--api-tls-secret`. Both mount it read-only, pass `-tls-cert-file` and
-  `-tls-key-file`, and switch the readiness probe to HTTPS. The default is
-  `off` (docs/plans/caller-auth, CA-16).
+  `-tls-key-file`, and switch the readiness probe to HTTPS. `off` serves
+  plaintext. The default is `podcert` (see Changed) (docs/plans/caller-auth,
+  CA-16).
 - Harbor provider: `--ek dynamic_network_policy=true` declares Harbor's
   `dynamic_network_policy`, so the network policy can change between the agent
   and verifier phases of one environment. `start` then needs a server that
@@ -495,6 +496,33 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `ate-env manifest` (breaking for clients): `--api-tls` defaults to
+  `podcert`, so `ate-env-api` serves TLS with a servicedns certificate for
+  `ate-env-api.<namespace>.svc` only. To upgrade, point clients at
+  `https://ate-env-api.<namespace>.svc:7777`, or at
+  `https://127.0.0.1:<port>` over a port-forward with
+  `SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.<namespace>.svc` (CLI
+  `--tls-server-name`). Unless the servicedns ClusterTrustBundle is in their
+  system roots, also set `SUBSTRATE_ENV_TLS_CA_FILE` to it (CLI
+  `--tls-ca-file`, `swebench-loader` and `bench prewarm` `-tls-ca-file`, Go
+  `ClientOptions.TLSConfig`). The README gives the `kubectl` command that
+  writes it. A plaintext client fails its first call. Pass `--api-tls=off` to
+  keep plaintext. `--api-router-tls=false` now needs `--api-tls=off` or
+  `--api-tls=secret`. The hostname form of `--port-proxy-host-suffix` needs
+  `--api-tls=secret` with a certificate for its names, or a TLS proxy in
+  front. The in-cluster Jobs of `benchmarking/swebench/run-in-cluster.sh` and
+  `run-r2e-swebench.sh` dial `https://` by default (see the next entry). The
+  Kind e2e job and `hack/ci/test_smoke.py` run over TLS
+  (docs/plans/caller-auth, CA-22, CA-19).
+- `benchmarking/swebench/run-in-cluster.sh` and `run-r2e-swebench.sh` (breaking
+  against a plaintext `ate-env-api`): their in-cluster loader Jobs dial
+  `https://<service>.<namespace>.svc:7777` and trust the servicedns
+  ClusterTrustBundle, which each Job projects at
+  `/run/servicedns-ca/trust-bundle.pem` (`swebench-loader -tls-ca-file`, or
+  `SUBSTRATE_ENV_TLS_CA_FILE` for the Python loader). Against a deployment
+  rendered with `ate-env manifest --api-tls=off`, set `API_TLS=off`
+  (`run-r2e-swebench.sh --api-tls off`) to keep plaintext
+  (docs/plans/swebench-loader, SL-31, SL-32).
 - `ate-env-api` `StartProcess` retries bounded pre-guest router `Unavailable`
   errors carrying `AssignWorker prerequisite not met` (when no
   `x-ate-env-guest-caps` guest trailer is present) up to three times with

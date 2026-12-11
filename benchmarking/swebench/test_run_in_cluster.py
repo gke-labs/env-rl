@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import pathlib
+import re
 import shutil
 import stat
 import subprocess
@@ -30,6 +32,7 @@ import pytest
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_SRC = REPO_ROOT / "benchmarking" / "swebench" / "run-in-cluster.sh"
 BUNDLE_SRC = REPO_ROOT / "benchmarking" / "swebench" / "bundle-telemetry.sh"
+API_TLS_SRC = REPO_ROOT / "benchmarking" / "swebench" / "api-tls.sh"
 EXCLUSIONS_SRC = REPO_ROOT / "benchmarking" / "swebench" / "offline-exclusions.txt"
 
 
@@ -47,6 +50,7 @@ def _setup_sandbox(
     sb_dir.mkdir(parents=True)
     shutil.copy2(SCRIPT_SRC, sb_dir / "run-in-cluster.sh")
     shutil.copy2(BUNDLE_SRC, sb_dir / "bundle-telemetry.sh")
+    shutil.copy2(API_TLS_SRC, sb_dir / "api-tls.sh")
     shutil.copy2(EXCLUSIONS_SRC, sb_dir / "offline-exclusions.txt")
     (fake_root / "cmd" / "benchmarking" / "swebench-loader").mkdir(parents=True)
 
@@ -218,6 +222,74 @@ def test_custom_resources_and_skip_report(tmp_path: pathlib.Path) -> None:
     assert 'memory: "16Gi"' in manifest
     assert (sb["work"] / "run-scaled.jsonl").is_file()
     assert not (sb["state"] / "go_calls.log").exists()
+
+
+def test_sl31_job_dials_ate_env_api_over_tls_by_default(tmp_path: pathlib.Path) -> None:
+    """SL-31: the loader dials https:// and trusts the servicedns bundle the Job projects."""
+    sb = _setup_sandbox(tmp_path)
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"t"}\n', encoding="utf-8")
+
+    res = _run_script(sb, "run-tls", ds, extra_env={"NAMESPACE": "bench"})
+    assert res.returncode == 0, res.stderr
+
+    manifest = (sb["state"] / "job-swebench-loader-run-tls.yaml").read_text(encoding="utf-8")
+    args = json.loads(re.search(r"^          args: (\[.*\])$", manifest, re.MULTILINE).group(1))
+    assert args[:3] == [
+        "run",
+        "-endpoint=https://ate-env-api.bench.svc:7777",
+        "-tls-ca-file=/run/servicedns-ca/trust-bundle.pem",
+    ]
+    assert (
+        "          emptyDir: {}\n"
+        "        - name: servicedns-ca\n"
+        "          projected:\n"
+        "            sources:\n"
+        "              - clusterTrustBundle:\n"
+        "                  signerName: servicedns.podcert.ate.dev/identity\n"
+        "                  labelSelector:\n"
+        "                    matchLabels:\n"
+        "                      podcert.ate.dev/canarying: live\n"
+        "                  path: trust-bundle.pem\n"
+    ) in manifest
+    loader, keep = manifest.split("        - name: keep\n", 1)
+    assert (
+        "              mountPath: /work\n"
+        "            - name: servicedns-ca\n"
+        "              mountPath: /run/servicedns-ca\n"
+        "              readOnly: true\n"
+    ) in loader
+    assert "servicedns" not in keep
+
+
+def test_sl32_api_tls_off_dials_plaintext(tmp_path: pathlib.Path) -> None:
+    """SL-32: API_TLS=off keeps the plaintext address and mounts no bundle."""
+    sb = _setup_sandbox(tmp_path)
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"p"}\n', encoding="utf-8")
+
+    res = _run_script(sb, "run-plain", ds, extra_env={"API_TLS": "off"})
+    assert res.returncode == 0, res.stderr
+
+    manifest = (sb["state"] / "job-swebench-loader-run-plain.yaml").read_text(encoding="utf-8")
+    args = json.loads(re.search(r"^          args: (\[.*\])$", manifest, re.MULTILINE).group(1))
+    assert args[:2] == ["run", "-endpoint=ate-env-api.ate-env.svc:7777"]
+    assert not any("tls" in a for a in args)
+    assert "servicedns" not in manifest
+
+
+@pytest.mark.parametrize("value", ["secret", "on", "PODCERT"])
+def test_sl32_rejects_other_api_tls_values(tmp_path: pathlib.Path, value: str) -> None:
+    """SL-32: an API_TLS other than podcert or off fails before the build."""
+    sb = _setup_sandbox(tmp_path)
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"x"}\n', encoding="utf-8")
+
+    res = _run_script(sb, "run-bad-tls", ds, extra_env={"API_TLS": value})
+    assert res.returncode == 2
+    assert f"API_TLS must be podcert or off (got '{value}')" in res.stderr
+    assert not (sb["state"] / "ko_seen.log").exists()
+    assert not list(sb["state"].glob("job-*.yaml"))
 
 
 @pytest.mark.parametrize(

@@ -297,7 +297,7 @@ From `AgentSandboxWorkspace`:
 -with AgentSandboxWorkspace(warmpool="openhands-pool", namespace="default",
 -                           shutdown_after_seconds=30 * 60) as workspace:
 +with AteEnvWorkspace(template="oh-agent-server", image=TASK_IMAGE,
-+                     api_url="ate-env-api.ate-env:7777", api_key=SESSION_KEY) as workspace:
++                     api_url="https://ate-env-api.ate-env.svc:7777", api_key=SESSION_KEY) as workspace:
      agent = get_default_agent(llm=llm, cli_mode=True)
      conversation = Conversation(agent=agent, workspace=workspace)
 ```
@@ -329,13 +329,13 @@ the workspace only binds one and never creates or deletes an environment.
 from ate_env_rl import FleetConfig, SandboxFleet, Task
 from ate_env_openhands import make_handle_workspace
 
-fleet = SandboxFleet(FleetConfig(backend="substrate", endpoint="127.0.0.1:7777",
+fleet = SandboxFleet(FleetConfig(backend="substrate", endpoint="https://ate-env-api.ate-env.svc:7777",
                                  template="oh-agent-server"))
 fleet.load_tasks([Task(id="t1", image="docker.io/library/python@sha256:...")])
 fleet.set_pool_replicas("docker.io/library/python@sha256:...", 4)   # idle sandboxes per image
 
 def rollout(task, handle):
-    workspace = make_handle_workspace(handle, api_key=SESSION_KEY, api_url="127.0.0.1:7777")
+    workspace = make_handle_workspace(handle, api_key=SESSION_KEY, api_url="https://ate-env-api.ate-env.svc:7777")
     try:
         return workspace.execute_command("python3 -m pytest -q", timeout=600).exit_code
     finally:

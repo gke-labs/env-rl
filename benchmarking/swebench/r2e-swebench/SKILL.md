@@ -253,6 +253,10 @@ Common parameter variations:
   `busybox:1.36` on Docker Hub, and `--client python` builds `FROM python:3.12-slim` unless
   `--python-image` supplies a prebuilt image in Artifact Registry. Enable Cloud NAT on the pool's
   subnet (and pass `--python-image` when the workstation cannot pull from Docker Hub).
+- **Plaintext `ate-env-api` (`ate-env manifest --api-tls=off`)**: pass `--api-tls off`. By default
+  the in-cluster `go` and `python` `Job`s dial `https://<API_SERVICE>.<NAMESPACE>.svc:7777` and
+  trust the servicedns ClusterTrustBundle that the `Job` projects, which matches the manifest's
+  default `--api-tls=podcert`.
 - **Local port-forward execution**: omit `KO_DOCKER_REPO` (or pass `--execution local`) with
   `ENDPOINT=localhost:7777` (pass `--auth-token-file` when `ate-env-api` requires bearer auth, and
   `--python-bin /tmp/swe-venv/bin/python3` when the host `python3` lacks `ate-env-rl` with
