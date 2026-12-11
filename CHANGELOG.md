@@ -22,6 +22,20 @@ user needs to know across them.
   `time_to_live` (plus `GetServerInfo` once per process and endpoint)
   (docs/plans/e2b-runtime-support, E2B-31, E2B-51 to E2B-64, E2B-83, EM-16,
   #75, #185).
+- `ate-env manifest --api-client-ca=podidentity` passes the podidentity
+  ClusterTrustBundle to `ate-env-api -tls-client-ca-file`, so caller pods
+  authenticate with their pod identity certificates, and
+  `--api-oidc-config-file` deploys OIDC providers: the manifest checks the
+  file as `ate-env-api` does at start, fetches no discovery document, renders
+  ConfigMap `ate-env-api-oidc-config`, passes `-oidc-config-file`, and puts the
+  file's SHA-256 in a pod annotation, so a changed file restarts the pods. A
+  provider whose `discoveryTokenFile` is `/var/run/secrets/ate-env-oidc/token`
+  also gets a projected ServiceAccount token, `kube-root-ca.crt`, and a
+  ClusterRoleBinding of `system:service-account-issuer-discovery`. Both flags
+  need `--api-authz-policy-file` and refuse `--insecure-no-auth`.
+  `--api-client-ca` needs `--api-tls` podcert or secret, and
+  `--api-oidc-config-file` refuses `--network-policy`
+  (docs/plans/caller-auth/authentication.md, CA-17, CA-34).
 - `clients/python`: opt-in `FleetConfig.label_environments` and `owner`,
   `SandboxFleet` and `AsyncSandboxFleet` `run_id` and `owner` properties,
   `reap_by_label`, `reap_orphans`, and `verify_by_label` (sync and async)

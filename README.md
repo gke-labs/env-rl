@@ -1005,9 +1005,8 @@ Upgrading an existing deployment to a policy:
 3. Widen `--list-environments-atespaces` and `--port-proxy-atespaces` to include those atespaces.
    Both flags default to `ate-env` and remain server-wide ceilings that intersect with the policy;
    without widening them, `ListEnvironments` and the port proxy refuse other atespaces.
-4. Move callers to mTLS or OIDC principals (add `-tls-client-ca-file` or `-oidc-config-file` and
-   their mounts to the `ate-env-api` Deployment by hand, because `ate-env manifest` has no flag for
-   them yet), then narrow or remove the `token:static` binding.
+4. Move callers to mTLS or OIDC principals (section 10), then narrow or remove the `token:static`
+   binding.
 
 Limits:
 
@@ -1025,6 +1024,90 @@ Limits:
 
 A deployment made without `ate-env manifest` mounts the file itself (as a directory without
 `subPath` for live reload) and sets `ate-env-api -authz-policy-file`.
+
+### 10. Optional: mTLS and OIDC callers
+
+By default each caller presents the one static token, and the policy sees it as `token:static`.
+Two flags give callers principals of their own. Each needs `--api-authz-policy-file` (section 9):
+without a policy, each such caller could use every atespace, and the command fails with no output.
+Neither works with `--insecure-no-auth`.
+
+**Pod identity certificates (mTLS).** `--api-client-ca=podidentity` projects the live
+`podidentity.podcert.ate.dev/identity` ClusterTrustBundle at
+`/run/podidentity-ca/trust-bundle.pem` and passes it to `-tls-client-ca-file`. It needs
+`--api-tls=podcert` or `--api-tls=secret`, because `ate-env-api` refuses `-tls-client-ca-file`
+without `-tls-cert-file` at start. A caller pod that presents its pod identity certificate authenticates as
+`mtls:<its SPIFFE ID>`, and the policy binds that ID:
+
+```bash
+ate-env manifest --api-tls podcert --api-client-ca podidentity \
+  --api-authz-policy-file policy.yaml ... | kubectl apply -f -
+```
+
+The kubelet rewrites the bundle on rotation, and `ate-env-api` reads it again at the next
+handshake.
+
+**OIDC ID tokens.** `--api-oidc-config-file oidc.yaml` deploys OIDC providers in the format of
+`ate-env-api --oidc-config-file` (the `--oidc-config-file` row of the server flags below):
+
+```yaml
+jwtProviders:
+  - name: google
+    issuer: https://accounts.google.com
+    audiences: [https://ate-env-api.example.com]
+```
+
+`ate-env manifest` checks the file with the start checks of `ate-env-api` and fetches no discovery
+document. It fails with no output for a file that `ate-env-api` would refuse, a non-UTF-8 file, or
+one larger than a ConfigMap holds (1 MiB). It carries the file under key `oidc.yaml` in the
+ConfigMap `ate-env-api-oidc-config`, mounts it read-only at `/etc/ate-env/oidc`, and passes
+`-oidc-config-file=/etc/ate-env/oidc/oidc.yaml`. `ate-env-api` reads the file once at start, so the
+pod template carries the SHA-256 of the file in the annotation `ate-env.dev/oidc-config-sha256`: a
+changed file restarts the pods when the manifest is applied. An edit of the ConfigMap alone does
+not reach a running pod.
+
+To trust the ServiceAccount tokens of the cluster itself, name the cluster's issuer
+(`kubectl get --raw /.well-known/openid-configuration` prints it) with the discovery paths of the
+manifest:
+
+```yaml
+jwtProviders:
+  - name: cluster
+    issuer: https://kubernetes.default.svc.cluster.local # Kind's issuer
+    audiences: [ate-env-api]
+    certificateAuthorityFile: /var/run/secrets/ate-env-oidc/ca.crt
+    discoveryTokenFile: /var/run/secrets/ate-env-oidc/token
+```
+
+For a provider whose `discoveryTokenFile` is `/var/run/secrets/ate-env-oidc/token`, the manifest
+also mounts a projected ServiceAccount token of `ate-env-api` there and the namespace's
+`kube-root-ca.crt` at `/var/run/secrets/ate-env-oidc/ca.crt`, and renders the ClusterRoleBinding
+`<namespace>:ate-env-api-issuer-discovery` of the built-in ClusterRole
+`system:service-account-issuer-discovery` to the `ate-env-api` ServiceAccount. The API server
+serves its discovery document and keys only to callers with that role. A file whose providers do
+not name that path gets neither the mounts nor the binding. A provider that names one of the two
+files without the other, or another file in that directory, is an error. On GKE the issuer is
+`https://container.googleapis.com/v1/projects/<project>/locations/<location>/clusters/<cluster>`,
+which serves its keys publicly: name it without `certificateAuthorityFile` or
+`discoveryTokenFile`.
+
+A caller pod sends a projected token with one of the provider's audiences, and the policy binds
+`oidc:<name>:<sub>`, for example `oidc:cluster:system:serviceaccount:team-a:trainer`. Use an
+audience that only `ate-env-api` accepts: each workload that can mint a token with it can call.
+
+Limits:
+
+- `--api-oidc-config-file` fails with `--network-policy`, because the NetworkPolicy of section 7 has
+  no egress to the issuers, and every OIDC token would fail.
+- `ate-env manifest` mounts only the discovery paths above. A provider that names another
+  `certificateAuthorityFile` or `discoveryTokenFile` needs that file mounted by hand, and its
+  tokens fail until it exists.
+- Turning `--api-oidc-config-file` off later leaves the objects:
+  `kubectl -n ate-env delete configmap ate-env-api-oidc-config` and
+  `kubectl delete clusterrolebinding ate-env:ate-env-api-issuer-discovery`.
+
+A deployment made without `ate-env manifest` mounts the files itself and sets `ate-env-api`
+`-tls-client-ca-file` or `-oidc-config-file`.
 
 ### Upgrading a live deployment
 
@@ -1207,7 +1290,9 @@ Available Commands:
 Flags:
       --api-allowed-hosts strings                   extra host names that HTTP clients may use to reach ate-env-api, e.g. an internal load balancer name (a leading *. allows the names below it); the Service's in-cluster names, in the cluster's own DNS domain, IP addresses and localhost are always allowed
       --api-authz-policy-file string                local YAML or JSON file with the per-caller authorization policy of ate-env-api (bindings of members to atespaces). The manifest checks it as ate-env-api does at start, carries it in the ConfigMap ate-env-api-authz-policy, mounts it read-only as a directory without subPath, and passes -authz-policy-file. It adds no pod annotation: ate-env-api reloads the file when the kubelet updates the ConfigMap. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. When binding other atespaces, also widen --list-environments-atespaces and --port-proxy-atespaces. Turning it off later leaves the object: kubectl -n <namespace> delete configmap ate-env-api-authz-policy. Limits: docs/security/threat-model.md
+      --api-client-ca string                        trust bundle for the client certificates of ate-env-api's callers: podidentity projects the podidentity.podcert.ate.dev/identity ClusterTrustBundle and passes it to -tls-client-ca-file, so a caller pod that presents its pod identity certificate authenticates as mtls:<its SPIFFE ID>. Needs --api-tls podcert or secret and --api-authz-policy-file. Empty (the default) turns mTLS off
       --api-image string                            digest-pinned ate-env-api image for the API service; it must run as a numeric non-root uid, or the pod fails at container create (runAsNonRoot) (required: this ate-env was built from source; release binaries default to the image published with the release, see docs/release.md)
+      --api-oidc-config-file string                 local YAML file of OIDC providers for ate-env-api (jwtProviders: name, issuer, audiences, certificateAuthorityFile, discoveryTokenFile). The manifest checks it as ate-env-api does at start, fetches no discovery document, carries it in the ConfigMap ate-env-api-oidc-config, mounts it read-only, passes -oidc-config-file, and puts its SHA-256 in the pod annotation ate-env.dev/oidc-config-sha256, because ate-env-api reads the file once at start: a changed file restarts the pods. A provider whose discoveryTokenFile is /var/run/secrets/ate-env-oidc/token also gets a projected ServiceAccount token there, the namespace's kube-root-ca.crt at /var/run/secrets/ate-env-oidc/ca.crt, and a ClusterRoleBinding of system:service-account-issuer-discovery to the ate-env-api ServiceAccount, for an issuer that the cluster's API server serves; such a provider must name both files. Needs --api-authz-policy-file, and refuses --insecure-no-auth and --network-policy. Turning it off later leaves the objects: kubectl -n <namespace> delete configmap ate-env-api-oidc-config, and kubectl delete clusterrolebinding <namespace>:ate-env-api-issuer-discovery
       --api-port int32                              port the ate-env-api service listens on (default 7777)
       --api-replicas int32                          number of API service replicas (default 1)
       --api-router-tls                              mount the pod identity certificate and the servicedns trust bundle into ate-env-api and dial the atenet router's TLS listeners, the only ones Substrate serves since v0.6.0; the API's SPIFFE ID must then be in the router's --ingress-allowed-spiffe-ids. It also passes -ateapi-ca-file with that bundle, so ate-env-api verifies the control plane's certificate. Off, the API dials the plaintext addresses, which only the test fakes serve, and does not verify the control plane's certificate (default true)
@@ -1499,7 +1584,7 @@ image keeps them. Add other names, such as an internal load balancer, with `--ap
 | `--tls-key-file` | none | PEM private key of `--tls-cert-file`. It can be the same file when that file holds both, as a podcert credential bundle does. |
 | `--insecure-plaintext` | `false` | Serve plaintext on a non-loopback address on purpose: silences the start warning. An error with `--tls-cert-file`. |
 | `--tls-client-ca-file` | none | PEM trust bundle for client certificates. It turns on the mTLS authenticator and needs `--tls-cert-file`. The listener requests a client certificate. A client may send none and go on to the token, and a certificate that does not chain to the bundle, is expired, or lacks the `clientAuth` EKU fails the handshake. A certificate with exactly one URI SAN, a valid SPIFFE ID (`spiffe://`, a trust domain of 1 to 255 bytes using `a-z`, `0-9`, `.`, `-` and `_` with no port or user info, a non-empty path whose segments use ASCII letters, digits, `.`, `-` and `_` and are neither `.` nor `..`, no query or fragment, and at most 2,048 bytes), authenticates gRPC, MCP and the port proxy as `mtls:<that URI>`. Another certificate gets `Unauthenticated` or 401, and the server logs why with the peer address, at most once per second per reason. A request with a certificate must carry no other API credential (`Authorization` on gRPC and MCP, `X-Env-Authorization` or a port capability on the port proxy), and on the port proxy its `Authorization` belongs to the daemon. Each CA in the bundle can sign each SPIFFE ID: use one bundle per trust domain. Each handshake (including resumed sessions) checks the file and parses it again after a change. A change that does not parse completely (including an incomplete, corrupt or non-certificate PEM block) or a removed file keeps the last good bundle and is logged. Verification runs only at a TLS handshake, with no revocation check (no CRL, no OCSP). Replacing the file revokes a CA for new handshakes only: an open connection, including a port-proxy WebSocket, keeps its principal until it closes, even after its certificate expires or the bundle drops its CA. It needs `--authz-policy-file`: the server does not start without it. |
-| `--oidc-config-file` | none | YAML file of OIDC providers under `jwtProviders`, with the keys of Substrate's `ateapi` config: `name`, `issuer`, `audiences`, and optional `certificateAuthorityFile` and `discoveryTokenFile`. It turns on the OIDC authenticator. A bearer token that is not the `--auth-token-file` token is verified as a JWT: its `iss` is a provider's issuer, its RS256 or ES256 signature verifies with a key from the issuer's discovery `jwks_uri`, its `aud` holds one of the provider's audiences, `exp` is in the future and `nbf` and `iat` are not, with 60 s of skew, and `sub` is not empty. It authenticates as `oidc:<name>:<sub>`. Other tokens get `Unauthenticated` or 401, and the server logs why. The discovery document's `issuer` must equal the provider's and its `jwks_uri` must be `https`. Each discovery and JWKS request has 10 s, follows no redirect, reads `discoveryTokenFile` (sent as a bearer) and `certificateAuthorityFile` (the only trust bundle when set) again. Keys refresh on the first token after an hour, and on an unknown `kid` at most once per minute per provider. A request waits for a refresh, at most 10 s, only when the current keys cannot verify its token. A JWKS key of a type the verifier does not know is skipped. A refresh that fails keeps the last keys for 24 hours. An issuer that is down does not stop the server. The file is read once at start, and a file with an unknown field, more than one YAML document, a duplicate name or issuer, a name outside letters, digits, `.`, `-` and `_`, a non-`https` issuer, no audiences, or `discoveryTokenFile` without `certificateAuthorityFile` ends the process. Give `discoveryTokenFile` a dedicated audience: the server sends it to the `jwks_uri` host that the discovery document selects, on any `https` host `certificateAuthorityFile` trusts. Use an audience only `ate-env-api` accepts. The port proxy answers 401 when an `Authorization` it would forward is a JWT whose `iss` and `aud` match a provider. It needs `--authz-policy-file`: the server does not start without it. |
+| `--oidc-config-file` | none | YAML file of OIDC providers under `jwtProviders`, with the keys of Substrate's `ateapi` config: `name`, `issuer`, `audiences`, and optional `certificateAuthorityFile` and `discoveryTokenFile`. It turns on the OIDC authenticator. A bearer token that is not the `--auth-token-file` token is verified as a JWT: its `iss` is a provider's issuer, its RS256 or ES256 signature verifies with a key from the issuer's discovery `jwks_uri`, its `aud` holds one of the provider's audiences, `exp` is in the future and `nbf` and `iat` are not, with 60 s of skew, and `sub` is not empty. It authenticates as `oidc:<name>:<sub>`. Other tokens get `Unauthenticated` or 401, and the server logs why. The discovery document's `issuer` must equal the provider's and its `jwks_uri` must be `https`. Each discovery and JWKS request has 10 s, follows no redirect, reads `discoveryTokenFile` (sent as a bearer) and `certificateAuthorityFile` (the only trust bundle when set) again. Keys refresh on the first token after an hour, and on an unknown `kid` at most once per minute per provider. A request waits for a refresh, at most 10 s, only when the current keys cannot verify its token. A JWKS key of a type the verifier does not know is skipped. A refresh that fails keeps the last keys for 24 hours. An issuer that is down does not stop the server. The file is read once at start, and a file with an unknown field, more than one YAML document, a duplicate name or issuer, a name outside letters, digits, `.`, `-` and `_`, a non-`https` issuer, no audiences, or `discoveryTokenFile` without `certificateAuthorityFile` ends the process. For an issuer other than the cluster's own, give `discoveryTokenFile` a dedicated audience: the server sends it to the `jwks_uri` host that the discovery document selects, on any `https` host `certificateAuthorityFile` trusts. Use an audience only `ate-env-api` accepts. The port proxy answers 401 when an `Authorization` it would forward is a JWT whose `iss` and `aud` match a provider. It needs `--authz-policy-file`: the server does not start without it. |
 | `--authz-policy-file` | none | YAML or JSON file that binds principals to atespaces: `bindings`, each with `members` and `atespaces`. A member is `token:static`, `anonymous`, `mtls:<SPIFFE ID>` or `oidc:<provider>:<sub>`, and an `mtls:` or `oidc:` member may end in `*` after a `:` or `/` to match a prefix (`oidc:cluster:system:serviceaccount:team-a:*`). Field names are case-sensitive, and the file holds one YAML document. An atespace is a DNS label, or `*` for every atespace. With the file, each gRPC call, MCP request and port-proxy request (header, path and hostname forms, with port capabilities authorized as `token:static` on each use) needs a binding of its principal and the atespace it acts in: the request's `atespace` (`ate-env` when empty), the template's atespace for `CreateEnvironment`, `GetImageStatus`, `EnsureImageTemplate`, `WarmImage` and `ListPlacementDomains`, `x-env-atespace` for guest calls, the `atespace` query parameter (`ate-env` when empty) for MCP, and the target's atespace for the port proxy. Otherwise it gets `PermissionDenied` or 403 with the principal and the atespace, before `--list-environments-atespaces`, `--port-proxy-atespaces`, any control-plane call, wake or router dial. `GetServerInfo`, and `ListPlacementDomains` without a template or atespace, need a binding of the principal in any atespace. An atespace, a guest `x-env-id`, or an MCP `id` or `atespace` (also after `%2F` unescaping) that is not a DNS label gets `InvalidArgument` or 400 before the policy lookup. `GET /healthz` needs no credential. The server checks the file on each request and parses it again after a change: a valid change applies to the next request, and open gRPC streams and port-proxy WebSockets keep running. A change that fails to read or validate keeps the last valid policy and is logged once. A file that is not valid at start ends the process. `--list-environments-atespaces` and `--port-proxy-atespaces` still apply as server-wide ceilings. Without the file, each caller may use every atespace. |
 | `--insecure-no-auth` | `false` | Serve callers without authentication on a non-loopback address on purpose: silences the start warning. An error with `--auth-token-file`, `--tls-client-ca-file` or `--oidc-config-file`. |
 | `--allowed-hosts` | none | Comma-separated host names that HTTP callers may send in `Host`, next to IP addresses, `localhost`, names under `.localhost` and the names of `--service-name`, which are always allowed. A leading `*.` allows the names below it. Needed for a name such as an internal load balancer: `ate-env manifest --api-allowed-hosts` renders it. |

@@ -2540,6 +2540,13 @@ func TestMH1ManifestAPISecurityContext(t *testing.T) {
 		}
 		checkRestrictedSecurityContext(t, manifestDeployment(t, "--api-authz-policy-file="+p).Spec.Template.Spec)
 	})
+	t.Run("--api-client-ca --api-oidc-config-file", func(t *testing.T) {
+		dir := t.TempDir()
+		policy := writeTestFile(t, dir, "policy.yaml", authnPolicy)
+		oidc := writeTestFile(t, dir, "oidc.yaml", discoveryOIDCConfig)
+		checkRestrictedSecurityContext(t, manifestDeployment(t, "--api-tls=podcert", "--api-client-ca=podidentity",
+			"--api-authz-policy-file="+policy, "--api-oidc-config-file="+oidc).Spec.Template.Spec)
+	})
 }
 
 // checkAPIMountsReadOnly checks the volume and mount invariants of MH-2 on pod.
@@ -2580,6 +2587,13 @@ func TestMH2ManifestAPIMountsReadOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkAPIMountsReadOnly(t, manifestDeployment(t, "--api-authz-policy-file="+p).Spec.Template.Spec)
+	})
+	t.Run("--api-client-ca --api-oidc-config-file", func(t *testing.T) {
+		dir := t.TempDir()
+		policy := writeTestFile(t, dir, "policy.yaml", authnPolicy)
+		oidc := writeTestFile(t, dir, "oidc.yaml", discoveryOIDCConfig)
+		checkAPIMountsReadOnly(t, manifestDeployment(t, "--api-tls=podcert", "--api-client-ca=podidentity",
+			"--api-authz-policy-file="+policy, "--api-oidc-config-file="+oidc).Spec.Template.Spec)
 	})
 }
 

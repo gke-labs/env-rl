@@ -143,6 +143,36 @@ func parseOIDCConfig(b []byte) (*oidcConfig, error) {
 	return &cfg, nil
 }
 
+// OIDCConfig is a checked -oidc-config-file (CA-27).
+type OIDCConfig struct {
+	inner *oidcConfig
+}
+
+// ParseOIDCConfig parses an -oidc-config-file and runs the start checks of
+// CA-27 on it. It does no I/O.
+func ParseOIDCConfig(data []byte) (*OIDCConfig, error) {
+	cfg, err := parseOIDCConfig(data)
+	if err != nil {
+		return nil, err
+	}
+	return &OIDCConfig{inner: cfg}, nil
+}
+
+// OIDCProviderFiles are the local files that a provider of an
+// -oidc-config-file reads; empty when unset.
+type OIDCProviderFiles struct {
+	Name, CertificateAuthorityFile, DiscoveryTokenFile string
+}
+
+// ProviderFiles returns the local files of each provider, in file order.
+func (c *OIDCConfig) ProviderFiles() []OIDCProviderFiles {
+	out := make([]OIDCProviderFiles, 0, len(c.inner.JWTProviders))
+	for _, p := range c.inner.JWTProviders {
+		out = append(out, OIDCProviderFiles{Name: p.Name, CertificateAuthorityFile: p.CertificateAuthorityFile, DiscoveryTokenFile: p.DiscoveryTokenFile})
+	}
+	return out
+}
+
 func validOIDCProviderName(name string) bool {
 	for i := 0; i < len(name); i++ {
 		c := name[i]

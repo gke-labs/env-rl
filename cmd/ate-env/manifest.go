@@ -91,19 +91,36 @@ const (
 
 // servicednsTrustBundle returns the mount and the volume that project the
 // servicedns trust bundle at routerTrustBundlePath. The bundle signs the
-// router's and ate-api-server's serving certificates, and the kubelet
-// rewrites it on rotation.
+// router's and ate-api-server's serving certificates.
 func servicednsTrustBundle() (corev1.VolumeMount, corev1.Volume) {
-	signer := "servicedns.podcert.ate.dev/identity"
-	return corev1.VolumeMount{Name: "servicedns-ca", MountPath: path.Dir(routerTrustBundlePath), ReadOnly: true},
-		corev1.Volume{Name: "servicedns-ca", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+	return clusterTrustBundle("servicedns.podcert.ate.dev/identity", routerTrustBundlePath)
+}
+
+// clusterTrustBundle returns the mount and the volume that project the live
+// ClusterTrustBundle of signer at bundlePath. The volume is named after the
+// directory of bundlePath, and the kubelet rewrites the file on rotation.
+func clusterTrustBundle(signer, bundlePath string) (corev1.VolumeMount, corev1.Volume) {
+	name := path.Base(path.Dir(bundlePath))
+	return corev1.VolumeMount{Name: name, MountPath: path.Dir(bundlePath), ReadOnly: true},
+		corev1.Volume{Name: name, VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
 			Sources: []corev1.VolumeProjection{{ClusterTrustBundle: &corev1.ClusterTrustBundleProjection{
 				SignerName:    &signer,
 				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"podcert.ate.dev/canarying": "live"}},
-				Path:          path.Base(routerTrustBundlePath),
+				Path:          path.Base(bundlePath),
 			}}},
 		}}}
 }
+
+// podidentitySigner signs the pod identity certificates of Substrate: one
+// SPIFFE ID of the pod's ServiceAccount in each.
+const podidentitySigner = "podidentity.podcert.ate.dev/identity"
+
+// Values of --api-client-ca, and where the API deployment mounts the client
+// CA bundle that it passes to -tls-client-ca-file (CA-17).
+const (
+	apiClientCAPodidentity     = "podidentity"
+	apiClientCATrustBundlePath = "/run/podidentity-ca/trust-bundle.pem"
+)
 
 // workerPoolLabel labels the WorkerPool with its own name, and templates
 // select their pool by it. Substrate copies a pool's labels to its workers and
@@ -220,6 +237,17 @@ type manifestConfig struct {
 	// that the Deployment mounts read-only as a directory without subPath
 	// (CA-18). Empty renders none.
 	authzPolicy []byte
+	// apiClientCA is --api-client-ca: empty, or podidentity to pass the
+	// podidentity trust bundle to -tls-client-ca-file (CA-17).
+	apiClientCA string
+	// oidcConfig is the content of --api-oidc-config-file, checked with the
+	// start checks of CA-27, rendered as a ConfigMap that the Deployment
+	// mounts (CA-17). Empty renders none. oidcDiscovery is set when a
+	// provider reads its discovery token from oidcDiscoveryTokenFile: the
+	// manifest then mounts that token and the cluster's CA, and binds the
+	// issuer discovery ClusterRole.
+	oidcConfig    []byte
+	oidcDiscovery bool
 	// portProxyHostSuffix is the domain of the port proxy's hostname form
 	// (ate-env-api's -port-proxy-host-suffix); empty leaves the form off.
 	portProxyHostSuffix string
@@ -740,6 +768,7 @@ func newManifestCommand() *cobra.Command {
 	var nodeSelector nodeSelectorFlag
 	var defaultEgressPolicyFile string
 	var apiAuthzPolicyFile string
+	var apiOIDCConfigFile string
 
 	cmd := &cobra.Command{
 		Use:   "manifest",
@@ -823,6 +852,14 @@ ate-env manifest workerpool`,
 				mCfg.authzPolicy = policy
 				authzHasAnonymous = hasAnon
 			}
+			if err := mCfg.checkAPIAuthn(cmd.Flags().Changed("api-client-ca"), cmd.Flags().Changed("api-oidc-config-file")); err != nil {
+				return err
+			}
+			if cmd.Flags().Changed("api-oidc-config-file") {
+				if err := mCfg.readOIDCConfig(apiOIDCConfigFile); err != nil {
+					return err
+				}
+			}
 			if err := writeManifests(cmd.OutOrStdout(), buildManifests(mCfg)); err != nil {
 				return err
 			}
@@ -853,6 +890,8 @@ ate-env manifest workerpool`,
 	cmd.Flags().StringVar(&mCfg.apiTLS, "api-tls", apiTLSOff, "where ate-env-api's serving certificate comes from: podcert projects a servicedns.podcert.ate.dev/identity certificate for <service>.<namespace>.svc (needs --api-router-tls), secret mounts the kubernetes.io/tls Secret of --api-tls-secret (cert-manager writes one), and off serves plaintext and passes -insecure-plaintext. With podcert or secret, clients must dial TLS and the readiness probe uses HTTPS")
 	cmd.Flags().StringVar(&mCfg.apiTLSSecret, "api-tls-secret", "", "kubernetes.io/tls Secret in --namespace whose tls.crt and tls.key ate-env-api serves with --api-tls=secret; ate-env-api reloads them when the kubelet updates the mounted files")
 	cmd.Flags().StringVar(&apiAuthzPolicyFile, "api-authz-policy-file", "", "local YAML or JSON file with the per-caller authorization policy of ate-env-api (bindings of members to atespaces). The manifest checks it as ate-env-api does at start, carries it in the ConfigMap "+authzPolicyConfigMap+", mounts it read-only as a directory without subPath, and passes -authz-policy-file. It adds no pod annotation: ate-env-api reloads the file when the kubelet updates the ConfigMap. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. When binding other atespaces, also widen --list-environments-atespaces and --port-proxy-atespaces. Turning it off later leaves the object: kubectl -n <namespace> delete configmap "+authzPolicyConfigMap+". Limits: docs/security/threat-model.md")
+	cmd.Flags().StringVar(&mCfg.apiClientCA, "api-client-ca", "", "trust bundle for the client certificates of ate-env-api's callers: podidentity projects the "+podidentitySigner+" ClusterTrustBundle and passes it to -tls-client-ca-file, so a caller pod that presents its pod identity certificate authenticates as mtls:<its SPIFFE ID>. Needs --api-tls podcert or secret and --api-authz-policy-file. Empty (the default) turns mTLS off")
+	cmd.Flags().StringVar(&apiOIDCConfigFile, "api-oidc-config-file", "", "local YAML file of OIDC providers for ate-env-api (jwtProviders: name, issuer, audiences, certificateAuthorityFile, discoveryTokenFile). The manifest checks it as ate-env-api does at start, fetches no discovery document, carries it in the ConfigMap "+oidcConfigMap+", mounts it read-only, passes -oidc-config-file, and puts its SHA-256 in the pod annotation "+oidcConfigHashAnnotation+", because ate-env-api reads the file once at start: a changed file restarts the pods. A provider whose discoveryTokenFile is "+oidcDiscoveryTokenFile+" also gets a projected ServiceAccount token there, the namespace's kube-root-ca.crt at "+oidcDiscoveryCAFile+", and a ClusterRoleBinding of "+issuerDiscoveryClusterRole+" to the ate-env-api ServiceAccount, for an issuer that the cluster's API server serves; such a provider must name both files. Needs --api-authz-policy-file, and refuses --insecure-no-auth and --network-policy. Turning it off later leaves the objects: kubectl -n <namespace> delete configmap "+oidcConfigMap+", and kubectl delete clusterrolebinding <namespace>:"+apiName+"-issuer-discovery")
 	cmd.Flags().StringVar(&mCfg.listAtespaces, "list-environments-atespaces", "", "comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)")
 	cmd.Flags().DurationVar(&mCfg.egressPolicyCacheTTL, "egress-policy-cache-ttl", 0, "render ate-env-api's --egress-policy-cache-ttl: the TTL of the egress gateway's policy cache (Substrate's --egress-policy-cache-ttl), which the wait of SetEnvironmentEgressPolicy uses. Unset leaves the server's default, 10s, Substrate's default")
 	cmd.Flags().IntVar(&mCfg.routerPoolSize, "router-pool-size", 0, "render ate-env-api's -router-pool-size: the number of gRPC connections it keeps to the atenet router and shares between guest calls; 0 opens one connection per guest call. Unset leaves the choice to the server: ATE_ENV_ROUTER_POOL_SIZE when set, else 0")
@@ -1141,11 +1180,17 @@ func buildManifests(cfg manifestConfig) []any {
 		role, binding := buildEnvironmentStoreRole(cfg)
 		objs = append(objs, role, binding)
 	}
+	if cfg.oidcDiscovery {
+		objs = append(objs, buildIssuerDiscoveryBinding(cfg))
+	}
 	if cfg.defaultEgressPolicy != nil {
 		objs = append(objs, buildDefaultEgressPolicyConfigMap(cfg))
 	}
 	if len(cfg.authzPolicy) > 0 {
 		objs = append(objs, buildAuthzPolicyConfigMap(cfg))
+	}
+	if len(cfg.oidcConfig) > 0 {
+		objs = append(objs, buildOIDCConfigMap(cfg))
 	}
 	objs = append(objs,
 		buildAPIDeployment(cfg),
@@ -1217,30 +1262,9 @@ const (
 // content and whether it binds anonymous when ate-env-api would accept it
 // (CA-7) and a ConfigMap can hold it (CA-18).
 func readAuthzPolicy(path string) ([]byte, bool, error) {
-	f, err := os.Open(path)
+	data, err := readConfigMapFile("--api-authz-policy-file", "-authz-policy-file", path, authzPolicyKey)
 	if err != nil {
-		return nil, false, fmt.Errorf("--api-authz-policy-file: %w", err)
-	}
-	defer f.Close()
-	if info, err := f.Stat(); err == nil && info.Mode().IsRegular() && info.Size() > maxConfigMapBytes {
-		return nil, false, tooLargeAuthzPolicyError(path, info.Size())
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxConfigMapBytes+1))
-	if err != nil {
-		return nil, false, fmt.Errorf("--api-authz-policy-file: %w", err)
-	}
-	if len(data) > maxConfigMapBytes {
-		var fileSize int64
-		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() && info.Size() > maxConfigMapBytes {
-			fileSize = info.Size()
-		}
-		return nil, false, tooLargeAuthzPolicyError(path, fileSize)
-	}
-	if size := len(authzPolicyKey) + len(data); size > maxConfigMapBytes {
-		return nil, false, fmt.Errorf("--api-authz-policy-file %s: %d bytes with key %q, and a ConfigMap holds at most %d (1 MiB); mount a larger file into ate-env-api another way and set its -authz-policy-file", path, size, authzPolicyKey, maxConfigMapBytes)
-	}
-	if !utf8.Valid(data) {
-		return nil, false, fmt.Errorf("--api-authz-policy-file %s: file is not valid UTF-8", path)
+		return nil, false, err
 	}
 	policy, err := apiservice.ParseAuthzPolicy(data)
 	if err != nil {
@@ -1249,11 +1273,43 @@ func readAuthzPolicy(path string) ([]byte, bool, error) {
 	return data, policy.Names(apiservice.PrincipalAnonymous), nil
 }
 
-func tooLargeAuthzPolicyError(path string, fileSize int64) error {
-	if fileSize > 0 {
-		return fmt.Errorf("--api-authz-policy-file %s: %d bytes, exceeds %d bytes (1 MiB), the most a ConfigMap holds; mount a larger file into ate-env-api another way and set its -authz-policy-file", path, fileSize, maxConfigMapBytes)
+// readConfigMapFile reads the local file of flag for a ConfigMap key with a
+// bounded read, and refuses one that with key exceeds what a ConfigMap holds
+// or is not valid UTF-8. serverFlag names the ate-env-api flag that the
+// errors suggest for a larger file.
+func readConfigMapFile(flag, serverFlag, path, key string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", flag, err)
 	}
-	return fmt.Errorf("--api-authz-policy-file %s: exceeds %d bytes (1 MiB), the most a ConfigMap holds; mount a larger file into ate-env-api another way and set its -authz-policy-file", path, maxConfigMapBytes)
+	defer f.Close()
+	tooLarge := func(fileSize int64) error {
+		if fileSize > 0 {
+			return fmt.Errorf("%s %s: %d bytes, exceeds %d bytes (1 MiB), the most a ConfigMap holds; mount a larger file into ate-env-api another way and set its %s", flag, path, fileSize, maxConfigMapBytes, serverFlag)
+		}
+		return fmt.Errorf("%s %s: exceeds %d bytes (1 MiB), the most a ConfigMap holds; mount a larger file into ate-env-api another way and set its %s", flag, path, maxConfigMapBytes, serverFlag)
+	}
+	if info, err := f.Stat(); err == nil && info.Mode().IsRegular() && info.Size() > maxConfigMapBytes {
+		return nil, tooLarge(info.Size())
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigMapBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", flag, err)
+	}
+	if len(data) > maxConfigMapBytes {
+		var fileSize int64
+		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() && info.Size() > maxConfigMapBytes {
+			fileSize = info.Size()
+		}
+		return nil, tooLarge(fileSize)
+	}
+	if size := len(key) + len(data); size > maxConfigMapBytes {
+		return nil, fmt.Errorf("%s %s: %d bytes with key %q, and a ConfigMap holds at most %d (1 MiB); mount a larger file into ate-env-api another way and set its %s", flag, path, size, key, maxConfigMapBytes, serverFlag)
+	}
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("%s %s: file is not valid UTF-8", flag, path)
+	}
+	return data, nil
 }
 
 // buildAuthzPolicyConfigMap returns the ConfigMap with the authorization
@@ -1263,6 +1319,124 @@ func buildAuthzPolicyConfigMap(cfg manifestConfig) *corev1.ConfigMap {
 		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
 		ObjectMeta: metav1.ObjectMeta{Name: authzPolicyConfigMap, Namespace: cfg.namespace, Labels: map[string]string{"app": apiName}},
 		Data:       map[string]string{authzPolicyKey: string(cfg.authzPolicy)},
+	}
+}
+
+// The OIDC providers of ate-env-api (CA-17): one ConfigMap with the
+// operator's file under one key, mounted read-only into the pod.
+const (
+	oidcConfigMap       = apiName + "-oidc-config"
+	oidcConfigKey       = "oidc.yaml"
+	oidcConfigMountPath = "/etc/ate-env/oidc"
+	// oidcConfigHashAnnotation is on the pod template, with the SHA-256 of
+	// the file: ate-env-api reads the file once at start, so a changed file
+	// must replace the pods, and a changed annotation does.
+	oidcConfigHashAnnotation = "ate-env.dev/oidc-config-sha256"
+	// A provider whose discoveryTokenFile is oidcDiscoveryTokenFile reads
+	// the discovery document and keys of the cluster's own issuer: the
+	// manifest mounts a ServiceAccount token there and the namespace's
+	// kube-root-ca.crt at oidcDiscoveryCAFile, and binds
+	// issuerDiscoveryClusterRole, which grants the discovery URLs only.
+	oidcDiscoveryDir           = "/var/run/secrets/ate-env-oidc"
+	oidcDiscoveryTokenFile     = oidcDiscoveryDir + "/token"
+	oidcDiscoveryCAFile        = oidcDiscoveryDir + "/ca.crt"
+	issuerDiscoveryClusterRole = "system:service-account-issuer-discovery"
+)
+
+// issuerDiscoveryBindingName names the ClusterRoleBinding of
+// issuerDiscoveryClusterRole. A ClusterRoleBinding has no namespace, so the
+// name carries the deployment's.
+func issuerDiscoveryBindingName(namespace string) string {
+	return namespace + ":" + apiName + "-issuer-discovery"
+}
+
+// checkAPIAuthn checks --api-client-ca and --api-oidc-config-file against
+// the flags they depend on (CA-17, CA-34). clientCASet and oidcSet report
+// whether each was set on the command line.
+func (c *manifestConfig) checkAPIAuthn(clientCASet, oidcSet bool) error {
+	if clientCASet && c.apiClientCA != apiClientCAPodidentity {
+		return fmt.Errorf("--api-client-ca %q: want %s", c.apiClientCA, apiClientCAPodidentity)
+	}
+	for _, f := range []struct {
+		set              bool
+		flag, serverFlag string
+		caller           string
+	}{
+		{clientCASet, "--api-client-ca", "-tls-client-ca-file", "each client certificate"},
+		{oidcSet, "--api-oidc-config-file", "-oidc-config-file", "each OIDC caller"},
+	} {
+		if !f.set {
+			continue
+		}
+		if len(c.authzPolicy) == 0 {
+			return fmt.Errorf("%s needs --api-authz-policy-file: without a policy, %s could use every atespace", f.flag, f.caller)
+		}
+		if c.insecureNoAuth {
+			return fmt.Errorf("%s cannot be set with --insecure-no-auth: ate-env-api refuses -insecure-no-auth with %s at start", f.flag, f.serverFlag)
+		}
+	}
+	if clientCASet && c.apiTLS == apiTLSOff {
+		return errors.New("--api-client-ca needs --api-tls=podcert or --api-tls=secret: ate-env-api refuses -tls-client-ca-file without -tls-cert-file at start")
+	}
+	if oidcSet && c.networkPolicy {
+		return errors.New("--api-oidc-config-file cannot be set with --network-policy: the NetworkPolicy has no egress to the issuers, which ate-env-api fetches discovery documents and keys from, so every OIDC token would fail")
+	}
+	return nil
+}
+
+// readOIDCConfig reads the file of --api-oidc-config-file into c when
+// ate-env-api would accept it at start (CA-27) and a ConfigMap can hold it.
+// It fetches no discovery document (CA-17).
+func (c *manifestConfig) readOIDCConfig(path string) error {
+	if path == "" {
+		return errors.New("--api-oidc-config-file is empty; omit it to deploy without OIDC")
+	}
+	data, err := readConfigMapFile("--api-oidc-config-file", "-oidc-config-file", path, oidcConfigKey)
+	if err != nil {
+		return err
+	}
+	cfg, err := apiservice.ParseOIDCConfig(data)
+	if err != nil {
+		return fmt.Errorf("--api-oidc-config-file %s: %w", path, err)
+	}
+	// A provider that names a file of the discovery directory must name
+	// both, because the manifest mounts both or neither.
+	c.oidcDiscovery = false
+	for _, p := range cfg.ProviderFiles() {
+		pair := p.DiscoveryTokenFile == oidcDiscoveryTokenFile && p.CertificateAuthorityFile == oidcDiscoveryCAFile
+		if pair {
+			c.oidcDiscovery = true
+			continue
+		}
+		for _, f := range []string{p.DiscoveryTokenFile, p.CertificateAuthorityFile} {
+			if f == oidcDiscoveryDir || strings.HasPrefix(f, oidcDiscoveryDir+"/") {
+				return fmt.Errorf("--api-oidc-config-file %s: provider %q names %s; a provider that uses %s must set discoveryTokenFile %s and certificateAuthorityFile %s", path, p.Name, f, oidcDiscoveryDir, oidcDiscoveryTokenFile, oidcDiscoveryCAFile)
+			}
+		}
+	}
+	c.oidcConfig = data
+	return nil
+}
+
+// buildOIDCConfigMap returns the ConfigMap with the OIDC providers, as the
+// operator's file has them.
+func buildOIDCConfigMap(cfg manifestConfig) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{Name: oidcConfigMap, Namespace: cfg.namespace, Labels: map[string]string{"app": apiName}},
+		Data:       map[string]string{oidcConfigKey: string(cfg.oidcConfig)},
+	}
+}
+
+// buildIssuerDiscoveryBinding returns the ClusterRoleBinding that lets
+// ate-env-api's ServiceAccount read the cluster's OIDC discovery document
+// and keys, which the API server serves only to callers with that role.
+func buildIssuerDiscoveryBinding(cfg manifestConfig) *rbacv1.ClusterRoleBinding {
+	return &rbacv1.ClusterRoleBinding{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "rbac.authorization.k8s.io/v1", Kind: "ClusterRoleBinding"},
+		ObjectMeta: metav1.ObjectMeta{Name: issuerDiscoveryBindingName(cfg.namespace), Labels: map[string]string{"app": apiName}},
+		RoleRef:    rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: issuerDiscoveryClusterRole},
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: apiName, Namespace: cfg.namespace}},
 	}
 }
 
@@ -1338,7 +1512,8 @@ func apiPrincipal(namespace string) string {
 // buildAPIServiceAccount returns the ServiceAccount ate-env-api runs as. A
 // dedicated account gives the control plane a stable principal to authorize;
 // the namespace's default account would be shared with anything else there.
-// ate-env-api never calls the Kubernetes API, thus no API token is mounted.
+// The account automounts no API token: the Deployment mounts one for the
+// environment store and for OIDC discovery.
 func buildAPIServiceAccount(cfg manifestConfig) *corev1.ServiceAccount {
 	automount := false
 	return &corev1.ServiceAccount{
@@ -1699,7 +1874,9 @@ func buildTemplate(cfg templateConfig) (*ateapipb.ActorTemplate, error) {
 // in-cluster Substrate endpoints.
 func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 	// The pod has no Kubernetes API token unless the environment store is
-	// on: the store is ate-env-api's only caller of the Kubernetes API.
+	// on. The discovery token of --api-oidc-config-file is a second
+	// projected token of the ServiceAccount, valid for the Kubernetes API
+	// with all the account's permissions.
 	automountAPIToken := cfg.environmentMetadata
 	labels := map[string]string{"app": apiName}
 	replicas := cfg.apiReplicas
@@ -1752,7 +1929,7 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 		volumes = append(volumes,
 			corev1.Volume{Name: "podidentity", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
 				Sources: []corev1.VolumeProjection{{PodCertificate: &corev1.PodCertificateProjection{
-					SignerName:           "podidentity.podcert.ate.dev/identity",
+					SignerName:           podidentitySigner,
 					KeyType:              "ECDSAP256",
 					CredentialBundlePath: "credential-bundle.pem",
 				}}},
@@ -1786,6 +1963,15 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 	default:
 		args = append(args, "-insecure-plaintext")
 		probeScheme = corev1.URISchemeHTTP
+	}
+	if cfg.apiClientCA == apiClientCAPodidentity {
+		// The podidentity bundle signs the pod identity certificates of
+		// caller pods, and the kubelet rewrites it on rotation, which
+		// ate-env-api picks up at the next handshake.
+		args = append(args, "-tls-client-ca-file="+apiClientCATrustBundlePath)
+		m, v := clusterTrustBundle(podidentitySigner, apiClientCATrustBundlePath)
+		mounts = append(mounts, m)
+		volumes = append(volumes, v)
 	}
 	if cfg.insecureNoAuth {
 		args = append(args, "-insecure-no-auth")
@@ -1876,6 +2062,40 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 				},
 			},
 		})
+	}
+	if len(cfg.oidcConfig) > 0 {
+		args = append(args, "-oidc-config-file="+oidcConfigMountPath+"/"+oidcConfigKey)
+		mounts = append(mounts, corev1.VolumeMount{Name: "oidc-config", MountPath: oidcConfigMountPath, ReadOnly: true})
+		volumes = append(volumes, corev1.Volume{
+			Name: "oidc-config",
+			VolumeSource: corev1.VolumeSource{
+				ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: oidcConfigMap},
+				},
+			},
+		})
+		if podAnnotations == nil {
+			podAnnotations = map[string]string{}
+		}
+		podAnnotations[oidcConfigHashAnnotation] = fmt.Sprintf("%x", sha256.Sum256(cfg.oidcConfig))
+	}
+	if cfg.oidcDiscovery {
+		// The token has the API server's default audience, which its
+		// discovery URLs accept, and the shortest lifetime Kubernetes
+		// allows, because it is a full API credential. ate-env-api reads
+		// both files again for each discovery and JWKS request, so the
+		// kubelet's rotation of the token reaches it.
+		discoveryTokenExpiration := int64(600)
+		mounts = append(mounts, corev1.VolumeMount{Name: "ate-env-oidc", MountPath: oidcDiscoveryDir, ReadOnly: true})
+		volumes = append(volumes, corev1.Volume{Name: "ate-env-oidc", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+			Sources: []corev1.VolumeProjection{
+				{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{ExpirationSeconds: &discoveryTokenExpiration, Path: path.Base(oidcDiscoveryTokenFile)}},
+				{ConfigMap: &corev1.ConfigMapProjection{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "kube-root-ca.crt"},
+					Items:                []corev1.KeyToPath{{Key: "ca.crt", Path: path.Base(oidcDiscoveryCAFile)}},
+				}},
+			},
+		}}})
 	}
 	// POD_NAMESPACE lets ate-env-api name its own Service for the Host
 	// check when /etc/resolv.conf has no search list.

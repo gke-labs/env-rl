@@ -1,0 +1,453 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/agent-substrate/env/internal/apiservice"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"sigs.k8s.io/yaml"
+)
+
+// authnPolicy is an authorization policy that binds an mTLS and an OIDC
+// principal, which --api-client-ca and --api-oidc-config-file need.
+const authnPolicy = `bindings:
+  - members:
+      - mtls:spiffe://cluster.local/ns/team-a/sa/trainer
+      - oidc:cluster:system:serviceaccount:team-a:trainer
+    atespaces: [team-a]
+`
+
+// externalOIDCConfig names issuers outside the cluster only, verbatim with a
+// comment so the test sees that the manifest copies the file unchanged.
+const externalOIDCConfig = `# Issuers outside the cluster.
+jwtProviders:
+  - name: google
+    issuer: https://accounts.google.com
+    audiences: [https://ate-env-api.example.com]
+  - name: gke
+    issuer: https://container.googleapis.com/v1/projects/p/locations/l/clusters/c
+    audiences: [ate-env-api]
+`
+
+// discoveryOIDCConfig names the cluster's own issuer with the discovery
+// token path of the manifest.
+const discoveryOIDCConfig = `jwtProviders:
+  - name: cluster
+    issuer: https://kubernetes.default.svc.cluster.local
+    audiences: [ate-env-api]
+    certificateAuthorityFile: /var/run/secrets/ate-env-oidc/ca.crt
+    discoveryTokenFile: /var/run/secrets/ate-env-oidc/token
+`
+
+// writeTestFile writes content to name under dir and returns its path.
+func writeTestFile(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// findVolume returns the volume and the container mount named name, or
+// nils.
+func findVolume(pod corev1.PodSpec, name string) (*corev1.Volume, *corev1.VolumeMount) {
+	var vol *corev1.Volume
+	var mount *corev1.VolumeMount
+	for i := range pod.Volumes {
+		if pod.Volumes[i].Name == name {
+			vol = &pod.Volumes[i]
+		}
+	}
+	for i := range pod.Containers[0].VolumeMounts {
+		if pod.Containers[0].VolumeMounts[i].Name == name {
+			mount = &pod.Containers[0].VolumeMounts[i]
+		}
+	}
+	return vol, mount
+}
+
+// checkPodInvariants checks the invariants of MH-1 and MH-2 and that the pod
+// uses each volume name and mount path once.
+func checkPodInvariants(t *testing.T, pod corev1.PodSpec) {
+	t.Helper()
+	checkUniqueVolumesAndMounts(t, pod)
+	checkRestrictedSecurityContext(t, pod)
+	checkAPIMountsReadOnly(t, pod)
+}
+
+// TestCA17ManifestClientCA: CA-17, --api-client-ca=podidentity projects the
+// podidentity ClusterTrustBundle and passes it to -tls-client-ca-file, with
+// either TLS source.
+func TestCA17ManifestClientCA(t *testing.T) {
+	policy := writeTestFile(t, t.TempDir(), "policy.yaml", authnPolicy)
+	for name, tls := range map[string][]string{
+		"podcert": {"--api-tls=podcert"},
+		"secret":  {"--api-tls=secret", "--api-tls-secret=api-cert"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			args := append([]string{"--api-client-ca=podidentity", "--api-authz-policy-file=" + policy}, tls...)
+			pod := manifestDeployment(t, args...).Spec.Template.Spec
+			c := pod.Containers[0]
+			if want := "-tls-client-ca-file=/run/podidentity-ca/trust-bundle.pem"; !slices.Contains(c.Args, want) {
+				t.Errorf("args %v lack %q", c.Args, want)
+			}
+			vol, mount := findVolume(pod, "podidentity-ca")
+			if vol == nil || mount == nil {
+				t.Fatalf("pod lacks the podidentity-ca volume or mount: %+v", pod.Volumes)
+			}
+			if mount.MountPath != "/run/podidentity-ca" || !mount.ReadOnly || mount.SubPath != "" {
+				t.Errorf("mount %+v, want /run/podidentity-ca read-only without subPath", mount)
+			}
+			if vol.Projected == nil || len(vol.Projected.Sources) != 1 || vol.Projected.Sources[0].ClusterTrustBundle == nil {
+				t.Fatalf("volume %+v, want one ClusterTrustBundle projection", vol.VolumeSource)
+			}
+			ctb := vol.Projected.Sources[0].ClusterTrustBundle
+			if ctb.SignerName == nil || *ctb.SignerName != "podidentity.podcert.ate.dev/identity" || ctb.Path != "trust-bundle.pem" ||
+				ctb.LabelSelector == nil || ctb.LabelSelector.MatchLabels["podcert.ate.dev/canarying"] != "live" {
+				t.Errorf("ClusterTrustBundle %+v, want the live podidentity bundle at trust-bundle.pem", ctb)
+			}
+			checkPodInvariants(t, pod)
+		})
+	}
+	t.Run("with --network-policy", func(t *testing.T) {
+		out, err := runManifest(t, "--api-client-ca=podidentity", "--api-authz-policy-file="+policy, "--api-tls=podcert", "--network-policy")
+		if err != nil {
+			t.Fatalf("manifest: %v", err)
+		}
+		if !strings.Contains(out, "-tls-client-ca-file=") {
+			t.Errorf("manifest lacks -tls-client-ca-file:\n%s", out)
+		}
+	})
+	t.Run("off by default", func(t *testing.T) {
+		pod := manifestDeployment(t, "--api-tls=podcert", "--api-authz-policy-file="+policy).Spec.Template.Spec
+		for _, a := range pod.Containers[0].Args {
+			if strings.HasPrefix(a, "-tls-client-ca-file") {
+				t.Errorf("args render %s without --api-client-ca", a)
+			}
+		}
+		if vol, mount := findVolume(pod, "podidentity-ca"); vol != nil || mount != nil {
+			t.Errorf("pod has the podidentity-ca volume without --api-client-ca")
+		}
+	})
+	t.Run("unknown value", func(t *testing.T) {
+		for _, v := range []string{"", "servicedns", "PodIdentity"} {
+			checkManifestFails(t, []string{"--api-client-ca=" + v, "--api-authz-policy-file=" + policy, "--api-tls=podcert"}, "--api-client-ca", "want podidentity")
+		}
+	})
+}
+
+// TestCA17ManifestOIDCConfig: CA-17, --api-oidc-config-file checks the file
+// with the start checks of CA-27, fetches no discovery document, fails with
+// no output when the file is not valid, renders it into a ConfigMap mounted
+// read-only, passes -oidc-config-file and puts the SHA-256 of the file in a
+// pod annotation.
+func TestCA17ManifestOIDCConfig(t *testing.T) {
+	dir := t.TempDir()
+	policy := writeTestFile(t, dir, "policy.yaml", authnPolicy)
+
+	t.Run("valid", func(t *testing.T) {
+		cfgPath := writeTestFile(t, dir, "oidc.yaml", externalOIDCConfig)
+		out, err := runManifest(t, "--namespace=custom-ns", "--api-authz-policy-file="+policy, "--api-oidc-config-file="+cfgPath)
+		if err != nil {
+			t.Fatalf("manifest: %v", err)
+		}
+		docs := decodeManifestDocs(t, out)
+		cm, dep := docs.cms["ate-env-api-oidc-config"], docs.dep
+		if cm == nil || dep == nil {
+			t.Fatalf("manifest has ConfigMap %v and Deployment %v, want both:\n%s", cm != nil, dep != nil, out)
+		}
+		if docs.order["ConfigMap/ate-env-api-oidc-config"] >= docs.order["Deployment/ate-env-api"] {
+			t.Error("the OIDC ConfigMap must precede the Deployment")
+		}
+		if cm.Namespace != "custom-ns" || cm.Labels["app"] != apiName {
+			t.Errorf("ConfigMap meta %+v, want namespace custom-ns and app=%s", cm.ObjectMeta, apiName)
+		}
+		if len(cm.Data) != 1 || cm.Data["oidc.yaml"] != externalOIDCConfig {
+			t.Errorf("ConfigMap data %q, want the file verbatim under oidc.yaml", cm.Data)
+		}
+		// The rendered content loads in ate-env-api.
+		if _, err := apiservice.NewOIDCAuthFromFile(writeTestFile(t, dir, "roundtrip.yaml", cm.Data["oidc.yaml"])); err != nil {
+			t.Errorf("NewOIDCAuthFromFile on the rendered ConfigMap: %v", err)
+		}
+		pod := dep.Spec.Template
+		c := pod.Spec.Containers[0]
+		if want := "-oidc-config-file=/etc/ate-env/oidc/oidc.yaml"; !slices.Contains(c.Args, want) {
+			t.Errorf("args %v lack %q", c.Args, want)
+		}
+		vol, mount := findVolume(pod.Spec, "oidc-config")
+		if vol == nil || mount == nil {
+			t.Fatalf("pod lacks the oidc-config volume or mount")
+		}
+		if mount.MountPath != "/etc/ate-env/oidc" || !mount.ReadOnly || mount.SubPath != "" {
+			t.Errorf("mount %+v, want /etc/ate-env/oidc read-only without subPath", mount)
+		}
+		if vol.ConfigMap == nil || vol.ConfigMap.Name != cm.Name || len(vol.ConfigMap.Items) != 0 {
+			t.Errorf("volume %+v, want the whole ConfigMap %s", vol.VolumeSource, cm.Name)
+		}
+		if got, want := pod.Annotations["ate-env.dev/oidc-config-sha256"], fmt.Sprintf("%x", sha256.Sum256([]byte(externalOIDCConfig))); got != want {
+			t.Errorf("annotation ate-env.dev/oidc-config-sha256 = %q, want %q", got, want)
+		}
+		checkPodInvariants(t, pod.Spec)
+	})
+
+	t.Run("changed file changes the annotation", func(t *testing.T) {
+		hash := func(content string) string {
+			p := writeTestFile(t, t.TempDir(), "oidc.yaml", content)
+			return manifestDeployment(t, "--api-authz-policy-file="+policy, "--api-oidc-config-file="+p).Spec.Template.Annotations["ate-env.dev/oidc-config-sha256"]
+		}
+		a, b := hash(externalOIDCConfig), hash(externalOIDCConfig+"# changed\n")
+		if a == "" || a == b {
+			t.Errorf("annotations %q and %q, want two different hashes", a, b)
+		}
+	})
+
+	t.Run("metrics annotations kept", func(t *testing.T) {
+		p := writeTestFile(t, t.TempDir(), "oidc.yaml", externalOIDCConfig)
+		ann := manifestDeployment(t, "--metrics-port=9090", "--api-authz-policy-file="+policy, "--api-oidc-config-file="+p).Spec.Template.Annotations
+		if ann["prometheus.io/scrape"] != "true" || ann["ate-env.dev/oidc-config-sha256"] == "" {
+			t.Errorf("annotations %v, want the scrape and the OIDC hash annotations", ann)
+		}
+	})
+
+	t.Run("no discovery fetch", func(t *testing.T) {
+		var hits atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			http.Error(w, "unexpected", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+		p := writeTestFile(t, t.TempDir(), "oidc.yaml", "jwtProviders:\n  - name: local\n    issuer: "+srv.URL+"\n    audiences: [ate-env-api]\n")
+		if _, err := runManifest(t, "--api-authz-policy-file="+policy, "--api-oidc-config-file="+p); err != nil {
+			t.Fatalf("manifest: %v", err)
+		}
+		if n := hits.Load(); n != 0 {
+			t.Errorf("the issuer got %d requests, want none", n)
+		}
+	})
+
+	t.Run("invalid", func(t *testing.T) {
+		for name, content := range map[string]string{
+			"unknown field":     "jwtProviders:\n  - name: a\n    issuer: https://a.example\n    audiences: [x]\n    jwksURI: https://a.example/keys\n",
+			"duplicate name":    "jwtProviders:\n  - name: a\n    issuer: https://a.example\n    audiences: [x]\n  - name: a\n    issuer: https://b.example\n    audiences: [x]\n",
+			"duplicate issuer":  "jwtProviders:\n  - name: a\n    issuer: https://a.example\n    audiences: [x]\n  - name: b\n    issuer: https://a.example\n    audiences: [x]\n",
+			"name with colon":   "jwtProviders:\n  - name: a:b\n    issuer: https://a.example\n    audiences: [x]\n",
+			"name with star":    "jwtProviders:\n  - name: a*\n    issuer: https://a.example\n    audiences: [x]\n",
+			"http issuer":       "jwtProviders:\n  - name: a\n    issuer: http://a.example\n    audiences: [x]\n",
+			"no audiences":      "jwtProviders:\n  - name: a\n    issuer: https://a.example\n",
+			"token without CA":  "jwtProviders:\n  - name: a\n    issuer: https://a.example\n    audiences: [x]\n    discoveryTokenFile: /var/run/secrets/ate-env-oidc/token\n",
+			"no providers":      "jwtProviders: []\n",
+			"empty file":        "",
+			"two YAML docs":     externalOIDCConfig + "---\n" + externalOIDCConfig,
+			"wrong key case":    "jwtproviders:\n  - name: a\n    issuer: https://a.example\n    audiences: [x]\n",
+			"not a YAML object": "- a\n",
+		} {
+			t.Run(name, func(t *testing.T) {
+				p := writeTestFile(t, t.TempDir(), "oidc.yaml", content)
+				checkManifestFails(t, []string{"--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + p}, "--api-oidc-config-file")
+			})
+		}
+		notUTF8 := writeTestFile(t, t.TempDir(), "oidc.yaml", "jwtProviders:\n  - name: \xff\n    issuer: https://a.example\n    audiences: [x]\n")
+		checkManifestFails(t, []string{"--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + notUTF8}, "--api-oidc-config-file", "UTF-8")
+		checkManifestFails(t, []string{"--api-authz-policy-file=" + policy, "--api-oidc-config-file="}, "--api-oidc-config-file", "empty")
+		checkManifestFails(t, []string{"--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + filepath.Join(dir, "missing.yaml")}, "--api-oidc-config-file")
+		checkManifestFails(t, []string{"--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + dir}, "--api-oidc-config-file")
+		big := writeTestFile(t, t.TempDir(), "big.yaml", externalOIDCConfig+"#"+strings.Repeat("x", maxConfigMapBytes)+"\n")
+		checkManifestFails(t, []string{"--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + big}, "--api-oidc-config-file", "1 MiB")
+	})
+}
+
+// manifestClusterRoleBinding decodes the ClusterRoleBinding of out, or
+// returns nil when it has none.
+func manifestClusterRoleBinding(t *testing.T, out string) *rbacv1.ClusterRoleBinding {
+	t.Helper()
+	doc, ok := reporterDocs(t, out)["ClusterRoleBinding"]
+	if !ok {
+		return nil
+	}
+	var crb rbacv1.ClusterRoleBinding
+	if err := yaml.Unmarshal([]byte(doc), &crb); err != nil {
+		t.Fatal(err)
+	}
+	return &crb
+}
+
+// TestCA17ManifestOIDCDiscoveryMounts: CA-17, a provider whose
+// discoveryTokenFile is /var/run/secrets/ate-env-oidc/token gets a projected
+// ServiceAccount token there, kube-root-ca.crt at
+// /var/run/secrets/ate-env-oidc/ca.crt, and a ClusterRoleBinding of
+// system:service-account-issuer-discovery to the ate-env-api ServiceAccount.
+func TestCA17ManifestOIDCDiscoveryMounts(t *testing.T) {
+	dir := t.TempDir()
+	policy := writeTestFile(t, dir, "policy.yaml", authnPolicy)
+	// One provider on the discovery path is enough, next to external ones.
+	content := discoveryOIDCConfig + "  - name: google\n    issuer: https://accounts.google.com\n    audiences: [https://ate-env-api.example.com]\n"
+	p := writeTestFile(t, dir, "oidc.yaml", content)
+	out, err := runManifest(t, "--namespace=custom-ns", "--api-authz-policy-file="+policy, "--api-oidc-config-file="+p)
+	if err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	docs := decodeManifestDocs(t, out)
+	pod := docs.dep.Spec.Template.Spec
+	vol, mount := findVolume(pod, "ate-env-oidc")
+	if vol == nil || mount == nil {
+		t.Fatalf("pod lacks the ate-env-oidc volume or mount: %+v", pod.Volumes)
+	}
+	if mount.MountPath != "/var/run/secrets/ate-env-oidc" || !mount.ReadOnly || mount.SubPath != "" {
+		t.Errorf("mount %+v, want /var/run/secrets/ate-env-oidc read-only without subPath", mount)
+	}
+	if vol.Projected == nil || len(vol.Projected.Sources) != 2 {
+		t.Fatalf("volume %+v, want a projection of two sources", vol.VolumeSource)
+	}
+	tok, ca := vol.Projected.Sources[0].ServiceAccountToken, vol.Projected.Sources[1].ConfigMap
+	if tok == nil || tok.Path != "token" || tok.Audience != "" || tok.ExpirationSeconds == nil || *tok.ExpirationSeconds != 600 {
+		t.Errorf("token projection %+v, want path token, the API server's default audience and 600 s", tok)
+	}
+	if ca == nil || ca.Name != "kube-root-ca.crt" || len(ca.Items) != 1 || ca.Items[0].Key != "ca.crt" || ca.Items[0].Path != "ca.crt" {
+		t.Errorf("CA projection %+v, want kube-root-ca.crt key ca.crt at ca.crt", ca)
+	}
+	// The pod still mounts no automatic Kubernetes API token.
+	if a := pod.AutomountServiceAccountToken; a == nil || *a {
+		t.Error("the pod automounts the Kubernetes API token")
+	}
+	checkPodInvariants(t, pod)
+
+	crb := manifestClusterRoleBinding(t, out)
+	if crb == nil {
+		t.Fatalf("manifest lacks a ClusterRoleBinding:\n%s", out)
+	}
+	if crb.Name != "custom-ns:ate-env-api-issuer-discovery" || crb.Namespace != "" {
+		t.Errorf("ClusterRoleBinding meta %+v, want name custom-ns:ate-env-api-issuer-discovery", crb.ObjectMeta)
+	}
+	if crb.RoleRef != (rbacv1.RoleRef{APIGroup: "rbac.authorization.k8s.io", Kind: "ClusterRole", Name: "system:service-account-issuer-discovery"}) {
+		t.Errorf("roleRef %+v, want ClusterRole system:service-account-issuer-discovery", crb.RoleRef)
+	}
+	if len(crb.Subjects) != 1 || crb.Subjects[0] != (rbacv1.Subject{Kind: "ServiceAccount", Name: apiName, Namespace: "custom-ns"}) {
+		t.Errorf("subjects %+v, want the ate-env-api ServiceAccount of custom-ns", crb.Subjects)
+	}
+	if docs.order["ClusterRoleBinding/"+crb.Name] >= docs.order["Deployment/ate-env-api"] {
+		t.Error("the ClusterRoleBinding must precede the Deployment")
+	}
+	for _, k := range docs.kinds {
+		if k == "ClusterRole" || k == "Role" {
+			t.Errorf("manifest renders a %s; the binding uses the built-in ClusterRole", k)
+		}
+	}
+}
+
+// TestCA17ManifestNoDiscoveryForExternalIssuers: CA-17, a file whose
+// providers do not name /var/run/secrets/ate-env-oidc/token gets neither the
+// discovery mounts nor the ClusterRoleBinding.
+func TestCA17ManifestNoDiscoveryForExternalIssuers(t *testing.T) {
+	dir := t.TempDir()
+	policy := writeTestFile(t, dir, "policy.yaml", authnPolicy)
+	for name, content := range map[string]string{
+		"external issuers": externalOIDCConfig,
+		"other token path": "jwtProviders:\n  - name: cluster\n    issuer: https://kubernetes.default.svc.cluster.local\n    audiences: [ate-env-api]\n    certificateAuthorityFile: /etc/oidc/ca.crt\n    discoveryTokenFile: /etc/oidc/token\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := writeTestFile(t, t.TempDir(), "oidc.yaml", content)
+			out, err := runManifest(t, "--api-authz-policy-file="+policy, "--api-oidc-config-file="+p)
+			if err != nil {
+				t.Fatalf("manifest: %v", err)
+			}
+			if crb := manifestClusterRoleBinding(t, out); crb != nil {
+				t.Errorf("manifest renders ClusterRoleBinding %s", crb.Name)
+			}
+			pod := decodeManifestDocs(t, out).dep.Spec.Template.Spec
+			if vol, mount := findVolume(pod, "ate-env-oidc"); vol != nil || mount != nil {
+				t.Error("pod has the ate-env-oidc volume")
+			}
+			for _, v := range pod.Volumes {
+				if v.Projected == nil || v.Name == "ateapi-token" {
+					continue
+				}
+				for _, s := range v.Projected.Sources {
+					if s.ServiceAccountToken != nil {
+						t.Errorf("volume %s projects a ServiceAccount token", v.Name)
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestCA17ManifestDiscoveryPathsTogether: CA-17, a provider that names one
+// file of /var/run/secrets/ate-env-oidc without the other, or another file
+// there, fails with no output, because the manifest mounts both or neither.
+func TestCA17ManifestDiscoveryPathsTogether(t *testing.T) {
+	policy := writeTestFile(t, t.TempDir(), "policy.yaml", authnPolicy)
+	const head = "jwtProviders:\n  - name: cluster\n    issuer: https://kubernetes.default.svc.cluster.local\n    audiences: [ate-env-api]\n"
+	for name, files := range map[string]string{
+		"token with another CA":   "    certificateAuthorityFile: /etc/oidc/ca.crt\n    discoveryTokenFile: /var/run/secrets/ate-env-oidc/token\n",
+		"CA without token":        "    certificateAuthorityFile: /var/run/secrets/ate-env-oidc/ca.crt\n",
+		"CA with another token":   "    certificateAuthorityFile: /var/run/secrets/ate-env-oidc/ca.crt\n    discoveryTokenFile: /etc/oidc/token\n",
+		"other file in directory": "    certificateAuthorityFile: /var/run/secrets/ate-env-oidc/other.pem\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := writeTestFile(t, t.TempDir(), "oidc.yaml", head+files)
+			checkManifestFails(t, []string{"--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + p}, "--api-oidc-config-file", "/var/run/secrets/ate-env-oidc/token")
+		})
+	}
+}
+
+// TestCA17ManifestFlagConflicts: CA-17, --api-client-ca with --api-tls=off,
+// either flag with --insecure-no-auth, and --api-oidc-config-file with
+// --network-policy fail with no output.
+func TestCA17ManifestFlagConflicts(t *testing.T) {
+	dir := t.TempDir()
+	policy := writeTestFile(t, dir, "policy.yaml", authnPolicy+"  - members: [anonymous]\n    atespaces: [ate-env]\n")
+	oidc := writeTestFile(t, dir, "oidc.yaml", externalOIDCConfig)
+	for _, tc := range []struct {
+		args  []string
+		flags []string
+	}{
+		{[]string{"--api-client-ca=podidentity", "--api-tls=off"}, []string{"--api-client-ca", "--api-tls", "-tls-cert-file"}},
+		{[]string{"--api-client-ca=podidentity", "--api-tls=podcert", "--insecure-no-auth"}, []string{"--api-client-ca", "--insecure-no-auth"}},
+		{[]string{"--api-oidc-config-file=" + oidc, "--insecure-no-auth"}, []string{"--api-oidc-config-file", "--insecure-no-auth"}},
+		{[]string{"--api-oidc-config-file=" + oidc, "--network-policy"}, []string{"--api-oidc-config-file", "--network-policy", "egress"}},
+	} {
+		checkManifestFails(t, append([]string{"--api-authz-policy-file=" + policy}, tc.args...), tc.flags...)
+	}
+}
+
+// TestCA34ManifestAuthnNeedsPolicy: CA-34, --api-client-ca or
+// --api-oidc-config-file without --api-authz-policy-file fails with no
+// output and an error that names --api-authz-policy-file.
+func TestCA34ManifestAuthnNeedsPolicy(t *testing.T) {
+	dir := t.TempDir()
+	oidc := writeTestFile(t, dir, "oidc.yaml", externalOIDCConfig)
+	bad := writeTestFile(t, dir, "bad.yaml", "jwtProviders: []\n")
+	for _, args := range [][]string{
+		{"--api-client-ca=podidentity", "--api-tls=podcert"},
+		{"--api-oidc-config-file=" + oidc},
+		{"--api-oidc-config-file=" + bad},
+		{"--api-client-ca=podidentity", "--api-tls=podcert", "--api-oidc-config-file=" + oidc},
+	} {
+		checkManifestFails(t, args, "--api-authz-policy-file")
+	}
+}
