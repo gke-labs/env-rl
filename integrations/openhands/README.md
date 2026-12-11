@@ -560,7 +560,8 @@ changes to this package. They do not test those changes.
 - Over TLS, the SDK opens the event WebSocket with `websockets.connect(ws_url)` and no TLS argument
   (openhands-sdk 1.55.0), thus with Python's default context. It trusts the system roots, or the
   bundle in `SSL_CERT_FILE`, and checks the URL's host. `SSL_CERT_FILE` applies to the whole
-  process, so point it at the system roots plus the cluster CA. `SUBSTRATE_ENV_TLS_SERVER_NAME` and
+  process, so point it at the system roots plus the cluster CA. A Python built by Nix reads
+  `NIX_SSL_CERT_FILE` before `SSL_CERT_FILE`, so set both there. `SUBSTRATE_ENV_TLS_SERVER_NAME` and
   the client certificate do not reach the WebSocket. Without `api_token`, the WebSocket also has no
   port capability, thus a `RemoteConversation` needs `api_token`, and with it no client
   certificate.

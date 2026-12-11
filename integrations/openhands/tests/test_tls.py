@@ -174,6 +174,8 @@ def test_oh22_conversation_websocket_uses_the_default_context(agent_server, pki,
 
     monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", pki["ca"])
     monkeypatch.setenv("SSL_CERT_FILE", pki["ca"])
+    # A Python built by Nix (the CI shell) reads NIX_SSL_CERT_FILE before SSL_CERT_FILE.
+    monkeypatch.setenv("NIX_SSL_CERT_FILE", pki["ca"])
     llm = LLM(usage_id="agent", model="openai/unused", api_key=SecretStr("x"),
               base_url="http://127.0.0.1:9")  # never called: the conversation is not run
     state = FakeAteEnv(upstreams={8000: agent_server}, api_token="tok")
