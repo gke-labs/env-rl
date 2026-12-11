@@ -228,7 +228,7 @@ func (c *Config) wakeWidth() int {
 // and on every -set value, recorded as set.KEY. An operator -label may not use
 // one of them, nor the set. prefix.
 var LoaderLabelKeys = []string{
-	"mode", "strategy", "window_size", "width", "images", "trajectory", "tasks_per_image", "rollouts", "steps", "park",
+	"mode", "strategy", "window_size", "width", "images", "trajectory", "schedule_trajectories", "tasks_per_image", "rollouts", "steps", "park",
 	"create_timeout", "step_timeout", "wake_budget", "wake_backoff",
 	"dataset", "connections", "delete_rate", "base_template", "exclude_file", "instances", "seed", "images_per_step",
 	"park_each", "placement", "task_order", "domain_width", "create_width", "adopt", "wake_width",
@@ -254,6 +254,9 @@ func (c *Config) labels() map[string]string {
 	}
 	if len(c.Trajectories) > 1 {
 		l["seed"] = strconv.FormatInt(c.Seed, 10)
+	}
+	if len(c.TrajectoriesByName) > 0 {
+		l["schedule_trajectories"] = strconv.Itoa(len(c.TrajectoriesByName))
 	}
 	switch c.Mode {
 	case ModeEval:
@@ -859,9 +862,11 @@ func (c *Config) buildRunLoadTags() map[string]string {
 // r.cfg.Seed when there is a mix) and caches rendered templates per
 // (source, instance).
 type trajectoryPicker struct {
-	r        *runner
-	pick     *rand.Rand
-	rendered map[*Trajectory]map[string]*Trajectory
+	r               *runner
+	pick            *rand.Rand
+	rendered        map[*Trajectory]map[string]*Trajectory
+	fallbackTasks   int
+	firstUnresolved string
 }
 
 func (r *runner) newTrajectoryPicker() *trajectoryPicker {
@@ -884,21 +889,31 @@ func (tp *trajectoryPicker) next(in Instance) (*Trajectory, error) {
 	return tp.render(source, in)
 }
 
-// forTask resolves a ScheduledTask's explicit Trajectory name against
-// TrajectoriesByName (and Trajectories by Name), falling back to next(in) when
-// name is empty or unmatched.
+// forTask resolves a ScheduledTask's explicit Trajectory name (trimmed) against
+// TrajectoriesByName, falling back to next(in) when name is empty or absent.
+// It does not match Trajectories by Name so a resolve schedule carrying a
+// built-in name still draws from a multi-trajectory -trajectory a,b mix.
 func (tp *trajectoryPicker) forTask(name string, in Instance) (*Trajectory, error) {
+	name = strings.TrimSpace(name)
 	if name != "" {
 		if source := tp.r.cfg.TrajectoriesByName[name]; source != nil {
 			return tp.render(source, in)
 		}
-		for _, t := range tp.r.cfg.Trajectories {
-			if t != nil && t.Name == name {
-				return tp.render(t, in)
-			}
+		if tp.firstUnresolved == "" {
+			tp.firstUnresolved = name
 		}
+		tp.fallbackTasks++
 	}
 	return tp.next(in)
+}
+
+func (tp *trajectoryPicker) warnFallbacks() {
+	if tp.fallbackTasks == 0 || tp.r.log == nil {
+		return
+	}
+	tp.r.log.Warn("scheduled tasks fell back to global -trajectory (no per-task trajectory loaded)",
+		slog.Int("tasks", tp.fallbackTasks),
+		slog.String("first_trajectory", tp.firstUnresolved))
 }
 
 func (tp *trajectoryPicker) render(source *Trajectory, in Instance) (*Trajectory, error) {
@@ -1506,6 +1521,7 @@ func (r *runner) runScheduledSteps(ctx context.Context) error {
 	}
 	instByID := InstancesByID(r.cfg.Instances)
 	tp := r.newTrajectoryPicker()
+	defer tp.warnFallbacks()
 
 	ws, err := NewWorkingSet(WorkingSetConfig{
 		JobID:      r.cfg.RunID,

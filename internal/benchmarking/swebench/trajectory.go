@@ -189,6 +189,20 @@ func Names() []string {
 	return names
 }
 
+// LoadTrajectoryFile reads and parses a trajectory YAML file from disk without
+// falling back to built-in trajectories, preserving OS errors such as EACCES
+// or ENOENT.
+func LoadTrajectoryFile(path string) (*Trajectory, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(path)
+	return parseWithAssets(data, func(name string) ([]byte, error) {
+		return os.ReadFile(filepath.Join(dir, name))
+	})
+}
+
 // LoadTrajectory returns a built-in trajectory by name or one read from a
 // file when source names an existing path. Empty means DefaultTrajectory.
 func LoadTrajectory(source string) (*Trajectory, error) {
@@ -200,6 +214,8 @@ func LoadTrajectory(source string) (*Trajectory, error) {
 		return parseWithAssets(data, func(name string) ([]byte, error) {
 			return os.ReadFile(filepath.Join(dir, name))
 		})
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read trajectory %q: %w", source, err)
 	}
 	if source == CommandTrajectoryName {
 		return ParseTrajectory([]byte(CommandAdapter{}.DefaultTrajectory()))

@@ -1046,7 +1046,7 @@ func runCmd(args []string) (retErr error) {
 		park             = fs.String("park", string(swebench.ParkSuspend), "steps: what happens between steps. suspend and suspend-sync are durable: the call returns once the snapshot is in object storage. suspend-async is local: the call returns once the snapshot is on the node and the upload goes on in the background. fork replaces each environment per step (through ate-env-api a new environment created from the image; with -access direct a fork of its base) and parks it locally. delete deletes, and the next step creates again. none keeps the fleet running. Through ate-env-api a local suspend needs a server that serves suspend_mode, which the run checks before it starts.")
 		imagesPerStep    = fs.Int("images-per-step", 0, "steps: each step takes the next N images (wrapping around the dataset) with fresh environments, retired after the step: the create-and-retire-pools-per-step shape; needs -park delete. 0 keeps one fleet across the steps.")
 		parkEach         = fs.Bool("park-each", false, "steps: park each environment as soon as its step ends instead of after the whole fleet's step, so at most -width are awake at once and the fleet can be larger than the running slots; the barrier then includes the parking.")
-		schedulePath     = fs.String("schedule", "", "steps: path to a pre-resolved schedule.json.")
+		schedulePath     = fs.String("schedule", "", "steps: path to a pre-resolved schedule.json. When a sibling trajectories/ directory exists next to schedule.json (the layout written by convert-trace), each task with a non-empty trajectory name loads trajectories/<name>.yaml (winning over -trajectory; a missing or mismatched file fails before the run). When trajectories/ is absent or a task's trajectory name is empty, -trajectory is used as the fallback (logging one warning if named tasks fell back).")
 		resolveOut       = fs.String("resolve-out", "", "steps: write the resolved schedule.json to this path before running.")
 		tasksPerStep     = fs.Int("tasks-per-step", 0, "steps: tasks sampled per step when resolving a schedule (0 means all selected instances).")
 		groupSize        = fs.Int("group-size", 0, "steps: group size per sampled task when resolving a schedule (0 uses -rollouts).")
@@ -1250,6 +1250,32 @@ func runCmd(args []string) (retErr error) {
 	if len(trajs) == 0 {
 		return fmt.Errorf("-trajectory names no trajectory")
 	}
+
+	var sched *schema.Schedule
+	var trajsByName map[string]*swebench.Trajectory
+	if *schedulePath != "" {
+		sched, err = swebench.ReadSchedule(*schedulePath)
+		if err != nil {
+			return err
+		}
+		trajsByName, err = loadScheduleTrajectories(*schedulePath, sched, vars, log)
+		if err != nil {
+			return err
+		}
+		if err := validateScheduleTrajectories(sched, selected, trajsByName); err != nil {
+			return err
+		}
+	} else if *resolveOut != "" {
+		gs := *groupSize
+		if gs <= 0 {
+			gs = *rollouts
+		}
+		sched, err = swebench.ResolveSingleJobSchedule(*runID, uint64(*seed), schema.ParkPolicy(*park), *steps, *tasksPerStep, gs, selected)
+		if err != nil {
+			return err
+		}
+	}
+
 	// The value each var resolved to, defaults included, goes on the run
 	// event as a set.KEY label, so a run on the defaults and a run that
 	// spelled the same values out pool together. A -set key no trajectory
@@ -1264,6 +1290,13 @@ func runCmd(args []string) (retErr error) {
 			}
 			maps.Copy(effective, u)
 		}
+		for _, name := range slices.Sorted(maps.Keys(trajsByName)) {
+			u, err := trajsByName[name].VarsUsed(selected[0])
+			if err != nil {
+				return err
+			}
+			maps.Copy(effective, u)
+		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(vars)) {
 		if _, ok := effective[k]; !ok {
@@ -1271,28 +1304,6 @@ func runCmd(args []string) (retErr error) {
 		}
 	}
 	traj := trajs[0]
-
-	var sched *schema.Schedule
-	var trajsByName map[string]*swebench.Trajectory
-	if *schedulePath != "" {
-		sched, err = swebench.ReadSchedule(*schedulePath)
-		if err != nil {
-			return err
-		}
-		trajsByName, err = loadScheduleTrajectories(*schedulePath, sched, vars)
-		if err != nil {
-			return err
-		}
-	} else if *resolveOut != "" {
-		gs := *groupSize
-		if gs <= 0 {
-			gs = *rollouts
-		}
-		sched, err = swebench.ResolveSingleJobSchedule(*runID, uint64(*seed), schema.ParkPolicy(*park), *steps, *tasksPerStep, gs, selected)
-		if err != nil {
-			return err
-		}
-	}
 
 	fanout := *tasksPerImage
 	if swebench.Mode(*mode) == swebench.ModeSteps {
@@ -1956,19 +1967,24 @@ func reportArms(arms armFlags, jsonOut string, w io.Writer) error {
 
 // loadScheduleTrajectories loads per-task trajectory YAML files referenced by
 // ScheduledTask.Trajectory from the sibling trajectories/ directory next to
-// schedulePath (the layout written by convert-trace). Missing sibling files
-// are skipped so schedules that rely on the global -trajectory flag continue
-// to work unchanged.
-func loadScheduleTrajectories(schedulePath string, sched *schema.Schedule, vars map[string]string) (map[string]*swebench.Trajectory, error) {
+// schedulePath (the layout written by convert-trace).
+//
+// Task trajectory names are always validated against path traversal characters
+// regardless of whether trajectories/ exists. When trajectories/ exists, every
+// named trajectory file must exist, be readable, and have a YAML name matching
+// its file name. When trajectories/ does not exist (for example schedules from
+// resolve), it logs a single warning if any tasks carried non-empty trajectory
+// names and returns nil so the global -trajectory flag acts as fallback.
+func loadScheduleTrajectories(schedulePath string, sched *schema.Schedule, vars map[string]string, log *slog.Logger) (map[string]*swebench.Trajectory, error) {
 	if sched == nil {
 		return nil, nil
 	}
-	trajDir := filepath.Join(filepath.Dir(schedulePath), "trajectories")
-	info, err := os.Stat(trajDir)
-	if err != nil || !info.IsDir() {
-		return nil, nil
-	}
-	out := make(map[string]*swebench.Trajectory)
+	var (
+		namedOrder []string
+		namedSeen  = make(map[string]bool)
+		namedTasks int
+		firstNamed string
+	)
 	for _, job := range sched.Jobs {
 		for _, st := range job.Steps {
 			for _, tk := range st.Tasks {
@@ -1976,30 +1992,105 @@ func loadScheduleTrajectories(schedulePath string, sched *schema.Schedule, vars 
 				if name == "" {
 					continue
 				}
-				if _, loaded := out[name]; loaded {
-					continue
-				}
 				if strings.Contains(name, "/") || strings.Contains(name, "\\") || strings.Contains(name, "..") {
 					return nil, fmt.Errorf("schedule task trajectory %q contains invalid path characters", name)
 				}
-				p := filepath.Join(trajDir, name+".yaml")
-				if _, statErr := os.Stat(p); statErr != nil {
-					if os.IsNotExist(statErr) {
-						continue
-					}
-					return nil, fmt.Errorf("stat schedule trajectory %s: %w", p, statErr)
+				namedTasks++
+				if firstNamed == "" {
+					firstNamed = name
 				}
-				t, loadErr := swebench.LoadTrajectory(p)
-				if loadErr != nil {
-					return nil, fmt.Errorf("load schedule trajectory %s: %w", p, loadErr)
+				if !namedSeen[name] {
+					namedSeen[name] = true
+					namedOrder = append(namedOrder, name)
 				}
-				t.Vars = vars
-				out[name] = t
 			}
 		}
 	}
-	if len(out) == 0 {
+	if len(namedOrder) == 0 {
 		return nil, nil
 	}
+
+	trajDir := filepath.Join(filepath.Dir(schedulePath), "trajectories")
+	info, err := os.Stat(trajDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if log != nil {
+				log.Warn("schedule sibling trajectories directory not found; falling back to global -trajectory",
+					slog.String("dir", trajDir),
+					slog.Int("tasks", namedTasks),
+					slog.String("first_trajectory", firstNamed))
+			}
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat schedule trajectories directory %s: %w", trajDir, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("schedule trajectories path %s is not a directory", trajDir)
+	}
+
+	out := make(map[string]*swebench.Trajectory, len(namedOrder))
+	for _, name := range namedOrder {
+		p := filepath.Join(trajDir, name+".yaml")
+		t, loadErr := swebench.LoadTrajectoryFile(p)
+		if loadErr != nil {
+			return nil, fmt.Errorf("load schedule trajectory %s: %w", p, loadErr)
+		}
+		if t.Name != name {
+			return nil, fmt.Errorf("schedule trajectory %s has name %q, want %q", p, t.Name, name)
+		}
+		t.Vars = vars
+		out[name] = t
+	}
 	return out, nil
+}
+
+// validateScheduleTrajectories runs RequireGrading and template Render checks
+// on every loaded per-task trajectory against the instances of the tasks that
+// reference it so errors fail before -dry-run exits or any sandbox is created.
+func validateScheduleTrajectories(sched *schema.Schedule, selected []swebench.Instance, trajsByName map[string]*swebench.Trajectory) error {
+	if sched == nil || len(trajsByName) == 0 {
+		return nil
+	}
+	instByID := swebench.InstancesByID(selected)
+	instsByTraj := make(map[string][]swebench.Instance, len(trajsByName))
+	seenInst := make(map[string]map[string]bool, len(trajsByName))
+	for _, job := range sched.Jobs {
+		for _, st := range job.Steps {
+			for _, tk := range st.Tasks {
+				name := strings.TrimSpace(tk.Trajectory)
+				if name == "" || trajsByName[name] == nil {
+					continue
+				}
+				inst, ok := instByID[tk.InstanceID]
+				if !ok {
+					inst = swebench.Instance{InstanceID: tk.InstanceID, Image: tk.Image}
+				}
+				key := inst.InstanceID + "\x00" + inst.Image
+				if seenInst[name] == nil {
+					seenInst[name] = make(map[string]bool)
+				}
+				if seenInst[name][key] {
+					continue
+				}
+				seenInst[name][key] = true
+				instsByTraj[name] = append(instsByTraj[name], inst)
+			}
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(trajsByName)) {
+		t := trajsByName[name]
+		insts := instsByTraj[name]
+		if len(insts) == 0 {
+			insts = selected
+		}
+		if err := swebench.RequireGrading(insts, t); err != nil {
+			return fmt.Errorf("schedule trajectory %q: %w", name, err)
+		}
+		for _, in := range insts {
+			if _, err := t.Render(in); err != nil {
+				return fmt.Errorf("schedule trajectory %q: %w", name, err)
+			}
+		}
+	}
+	return nil
 }

@@ -20,8 +20,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -250,7 +252,11 @@ func (b *cmdRecordingBackend) Create(_ context.Context, _, _ string) (Sandbox, e
 }
 func (b *cmdRecordingBackend) Delete(_ context.Context, _ string) error { return nil }
 
-func TestScheduledRunHonorsPerTaskTrajectory(t *testing.T) {
+// TestSL21ScheduledRunHonorsPerTaskTrajectory checks SL-21 and SL-22:
+// per-task ScheduledTask.Trajectory lookup (including trimmed whitespace),
+// schedule_trajectories run label, fallback for empty names, and warning on
+// unresolved non-empty names.
+func TestSL21ScheduledRunHonorsPerTaskTrajectory(t *testing.T) {
 	imgA := "us-docker.pkg.dev/proj/repo/img-a@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	imgB := "us-docker.pkg.dev/proj/repo/img-b@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
@@ -276,28 +282,32 @@ func TestScheduledRunHonorsPerTaskTrajectory(t *testing.T) {
 			Steps: []schema.ScheduledStep{{
 				Step: 1,
 				Tasks: []schema.ScheduledTask{
-					{InstanceID: "inst-a", Image: imgA, Trajectory: "job-s1-env-a", Rollout: 0},
+					{InstanceID: "inst-a", Image: imgA, Trajectory: " job-s1-env-a ", Rollout: 0},
 					{InstanceID: "inst-b", Image: imgB, Trajectory: "job-s1-env-b", Rollout: 1},
 					{InstanceID: "inst-c", Image: imgA, Trajectory: "", Rollout: 2},
+					{InstanceID: "inst-d", Image: imgB, Trajectory: "unresolved-name", Rollout: 3},
 				},
 			}},
 		}},
 	}
 
 	fb := &cmdRecordingBackend{}
-	rec := NewRecorder(new(bytes.Buffer))
+	var evBuf bytes.Buffer
+	var logBuf bytes.Buffer
+	rec := NewRecorder(&evBuf)
 	sum, err := Run(t.Context(), Config{
 		RunID:      "per-task-traj-run",
 		Backend:    fb,
-		Instances:  []Instance{{InstanceID: "inst-a", Image: imgA}, {InstanceID: "inst-b", Image: imgB}, {InstanceID: "inst-c", Image: imgA}},
+		Instances:  []Instance{{InstanceID: "inst-a", Image: imgA}, {InstanceID: "inst-b", Image: imgB}, {InstanceID: "inst-c", Image: imgA}, {InstanceID: "inst-d", Image: imgB}},
 		Trajectory: fallbackTraj,
 		TrajectoriesByName: map[string]*Trajectory{
 			"job-s1-env-a": trajA,
 			"job-s1-env-b": trajB,
 		},
+		Logger:   slog.New(slog.NewJSONHandler(&logBuf, nil)),
 		Recorder: rec,
 		Mode:     ModeSteps,
-		Width:    3,
+		Width:    4,
 		Rollouts: 1,
 		Steps:    1,
 		Park:     ParkDelete,
@@ -306,7 +316,7 @@ func TestScheduledRunHonorsPerTaskTrajectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
-	if sum.Tasks != 3 || sum.Failed != 0 {
+	if sum.Tasks != 4 || sum.Failed != 0 {
 		t.Fatalf("unexpected summary: %+v", sum)
 	}
 	got := map[string]int{}
@@ -315,7 +325,13 @@ func TestScheduledRunHonorsPerTaskTrajectory(t *testing.T) {
 		got[cmd]++
 	}
 	fb.mu.Unlock()
-	if got["echo from-traj-a"] != 1 || got["echo from-traj-b"] != 1 || got["echo fallback"] != 1 {
-		t.Fatalf("expected each task to execute its own trajectory, got commands: %v", got)
+	if got["echo from-traj-a"] != 1 || got["echo from-traj-b"] != 1 || got["echo fallback"] != 2 {
+		t.Fatalf("expected each task to execute its own trajectory (trimmed) or fallback, got commands: %v", got)
+	}
+	if !strings.Contains(evBuf.String(), `"schedule_trajectories":"2"`) {
+		t.Fatalf("run event missing schedule_trajectories=2 label:\n%s", evBuf.String())
+	}
+	if !strings.Contains(logBuf.String(), "unresolved-name") || !strings.Contains(logBuf.String(), "fell back to global -trajectory") {
+		t.Fatalf("expected fallback warning naming unresolved-name, got log:\n%s", logBuf.String())
 	}
 }

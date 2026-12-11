@@ -372,6 +372,14 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `swebench-loader run -schedule`: honor per-task `ScheduledTask.Trajectory`
+  YAML files from the sibling `trajectories/<name>.yaml` directory next to
+  `schedule.json` (precedence over `-trajectory`, trimmed lookup,
+  `schedule_trajectories` run label, fail-fast on missing/unreadable/mismatched
+  files when `trajectories/` exists, warning when falling back without
+  `trajectories/`, and inclusion in `-set`, grading, and `-dry-run` validation)
+  ([docs/plans/swebench-loader/acceptance-criteria.md](docs/plans/swebench-loader/acceptance-criteria.md),
+  `SL-21` to `SL-23`, #169).
 - Guest calls and egress checks fail fast on crashed or deleting environments
   ([docs/plans/ate-env-api/acceptance-criteria.md](docs/plans/ate-env-api/acceptance-criteria.md),
   `WF-15` to `WF-17`): under `-reactive-wake`, a fast-path `Unavailable` runs a bounded read-only
