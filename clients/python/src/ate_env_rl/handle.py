@@ -23,7 +23,11 @@ from datetime import timedelta
 from typing import Any
 
 from .backend.base import BackendDriver
-from .errors import CommandExecutionError, CommandTimeoutError
+from .errors import (
+    CommandExecutionError,
+    CommandTimeoutError,
+    _is_sandbox_loss_error,
+)
 from .runtime.base import RuntimeGuestHook
 from .telemetry import metrics
 from .telemetry.trace_recorder import (
@@ -92,6 +96,10 @@ class SandboxHandle:
     # Set before a set_egress_policy call: the sandbox no longer matches the
     # pool of its policy, so a recycle deletes it (FL-28).
     _egress_policy_changed: bool = field(default=False, init=False, repr=False, compare=False)
+    # Set when a guest call raises a sandbox-loss error: the sandbox may be
+    # crashed, deleted, or unreachable even when suspend would still succeed,
+    # so a recycle deletes it (FL-58).
+    _sandbox_lost: bool = field(default=False, init=False, repr=False, compare=False)
 
     # Substrings that mark a command as grading when the caller passes no
     # ``phase``. Empty: only ``exec(..., phase="grade")`` counts, since a
@@ -107,6 +115,15 @@ class SandboxHandle:
         if phase is not None:
             return phase or None
         return "grade" if self._is_grade_command(command) else None
+
+    def _note_guest_error(self, exc: BaseException, *, not_found_means_lost: bool = False) -> None:
+        """Mark this handle lost when a guest call raises a sandbox-loss error (FL-58)."""
+        if _is_sandbox_loss_error(exc, not_found_means_lost=not_found_means_lost):
+            self._sandbox_lost = True
+
+    @property
+    def _can_recycle(self) -> bool:
+        return not self._egress_policy_changed and not self._sandbox_lost
 
     def _span_ids(self) -> dict[str, Any]:
         return {
@@ -258,7 +275,8 @@ class SandboxHandle:
                 res = self.runtime.exec(command, cwd=cwd, env=env, timeout_s=to_s)
                 status = self._exec_status(res, check)
                 self._exec_result_attrs(span, res, check)
-        except BaseException:
+        except BaseException as exc:
+            self._note_guest_error(exc)
             status = "error"
             raise
         finally:
@@ -298,7 +316,8 @@ class SandboxHandle:
                 res = await self.runtime.exec_async(command, cwd=cwd, env=env, timeout_s=to_s)
                 status = self._exec_status(res, check)
                 self._exec_result_attrs(span, res, check)
-        except BaseException:
+        except BaseException as exc:
+            self._note_guest_error(exc)
             status = "error"
             raise
         finally:
@@ -325,7 +344,8 @@ class SandboxHandle:
                     run_id=self.run_id,
                 )
                 self.runtime.write_file(path, content)
-        except BaseException:
+        except BaseException as exc:
+            self._note_guest_error(exc)
             status = "error"
             raise
         finally:
@@ -355,7 +375,8 @@ class SandboxHandle:
                     run_id=self.run_id,
                 )
                 await self.runtime.write_file_async(path, content)
-        except BaseException:
+        except BaseException as exc:
+            self._note_guest_error(exc)
             status = "error"
             raise
         finally:
@@ -387,7 +408,8 @@ class SandboxHandle:
                 set_attributes(span, {"ate_env.file.size": len(data)})
                 annotate_span(span, bytes=len(data))
                 return data
-        except BaseException:
+        except BaseException as exc:
+            self._note_guest_error(exc)
             status = "error"
             raise
         finally:
@@ -419,7 +441,8 @@ class SandboxHandle:
                 set_attributes(span, {"ate_env.file.size": len(data)})
                 annotate_span(span, bytes=len(data))
                 return data
-        except BaseException:
+        except BaseException as exc:
+            self._note_guest_error(exc)
             status = "error"
             raise
         finally:
@@ -438,7 +461,11 @@ class SandboxHandle:
         timeout_s: float = 120.0,
     ) -> ExecResult:
         """Run post-boot initialization script inside the guest container."""
-        return self.runtime.initialize(init_script=init_script, cwd=cwd, timeout_s=timeout_s)
+        try:
+            return self.runtime.initialize(init_script=init_script, cwd=cwd, timeout_s=timeout_s)
+        except BaseException as exc:
+            self._note_guest_error(exc)
+            raise
 
     def set_egress_policy(
         self, policy: EgressPolicy, *, wait: bool = False, timeout: float | timedelta | None = None
@@ -497,13 +524,21 @@ class SandboxHandle:
         Raises the client's errors, and ``NotImplementedError`` on a runtime
         without egress support.
         """
-        return self.runtime.check_egress(hostnames, timeout=timeout)
+        try:
+            return self.runtime.check_egress(hostnames, timeout=timeout)
+        except BaseException as exc:
+            self._note_guest_error(exc, not_found_means_lost=True)
+            raise
 
     async def check_egress_async(
         self, hostnames: Sequence[str], *, timeout: float | timedelta | None = None
     ) -> list[EgressHostCheck]:
         """Asynchronously resolve hostnames; as ``check_egress``."""
-        return await self.runtime.check_egress_async(hostnames, timeout=timeout)
+        try:
+            return await self.runtime.check_egress_async(hostnames, timeout=timeout)
+        except BaseException as exc:
+            self._note_guest_error(exc, not_found_means_lost=True)
+            raise
 
     def _begin_release(self) -> bool:
         """Claim the release: False when it is done or another caller runs it."""
@@ -529,7 +564,7 @@ class SandboxHandle:
         """Release or recycle once; returns whether this call did it."""
         if not self._begin_release():
             return False
-        recycle = recycle and not self._egress_policy_changed
+        recycle = recycle and self._can_recycle
         ok = False
         try:
             try:
@@ -545,7 +580,7 @@ class SandboxHandle:
         """Release or recycle once; returns whether this call did it."""
         if not self._begin_release():
             return False
-        recycle = recycle and not self._egress_policy_changed
+        recycle = recycle and self._can_recycle
         ok = False
         try:
             try:
@@ -585,8 +620,18 @@ class SandboxHandle:
         the actor in the state left by the previous workload.
 
         The pool is the one of the policy the sandbox was created with
-        (FL-27). After ``set_egress_policy`` on this handle, the sandbox is
-        deleted instead (FL-28).
+        (FL-27). After ``set_egress_policy`` on this handle (FL-28) or a
+        sandbox-loss error from a guest call (FL-58), this method deletes the
+        sandbox rather than pooling it. Sandbox-loss errors include
+        ``SandboxUnavailableError`` (which also covers guest filesystem
+        ``INTERNAL`` errors such as reading a directory or a failed open),
+        ``SandboxStartError`` (including ``no-capacity``), and on
+        ``check_egress`` an environment ``NotFoundError`` or loss transport
+        ``RpcError``. The lost-sandbox flag is sticky for the lifetime of the
+        handle: a later successful call does not clear it. Command timeouts,
+        cancellations, missing guest files, ``CommandStartError``, and
+        ``SandboxProtocolError`` still pool, so callers that want to discard a
+        sandbox after those outcomes should call ``release()``.
 
         Runs once per handle, as ``release`` does.
         """
@@ -598,6 +643,20 @@ class SandboxHandle:
         Note: This suspends the actor and places it back in the pool without
         resetting filesystem or process state. The next claim will receive
         the actor in the state left by the previous workload.
+
+        The pool is the one of the policy the sandbox was created with
+        (FL-27). After ``set_egress_policy`` on this handle (FL-28) or a
+        sandbox-loss error from a guest call (FL-58), this method deletes the
+        sandbox rather than pooling it. Sandbox-loss errors include
+        ``SandboxUnavailableError`` (which also covers guest filesystem
+        ``INTERNAL`` errors such as reading a directory or a failed open),
+        ``SandboxStartError`` (including ``no-capacity``), and on
+        ``check_egress`` an environment ``NotFoundError`` or loss transport
+        ``RpcError``. The lost-sandbox flag is sticky for the lifetime of the
+        handle: a later successful call does not clear it. Command timeouts,
+        cancellations, missing guest files, ``CommandStartError``, and
+        ``SandboxProtocolError`` still pool, so callers that want to discard a
+        sandbox after those outcomes should call ``release()``.
 
         Runs once per handle, as ``release`` does.
         """

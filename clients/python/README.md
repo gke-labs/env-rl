@@ -398,6 +398,24 @@ handle, and a recycle pools that sandbox in the pool of its first policy:
 `Client.set_egress_policy` on the environment, and
 `handle.runtime.set_egress_policy`, which skips the handle.
 
+Recycling a handle (`SandboxFleet.recycle`, `AsyncSandboxFleet.recycle`,
+`SandboxHandle.recycle`, or `SandboxHandle.recycle_async`) also deletes the
+sandbox and records a `release` phase instead of pooling it after any guest
+call on the handle (`exec`, `write_file`, `read_file_bytes`, `initialize`,
+`check_egress`, and their `_async` forms) raises a sandbox-loss error:
+`SandboxUnavailableError` (including guest filesystem `INTERNAL` errors such
+as reading a directory or a failed open), `SandboxStartError` (including
+`no-capacity`), or on `check_egress` a `NotFoundError` or loss transport
+`RpcError` (`NOT_FOUND`, `UNAVAILABLE`, `INTERNAL`, `ABORTED`, `UNKNOWN`, or
+no status code; `DEADLINE_EXCEEDED` is excluded). The lost state is sticky for
+the lifetime of the handle: a later successful call does not clear it.
+`CommandStartError`, `SandboxProtocolError`, missing guest files
+(`FileNotFoundError`), command timeouts, and cancellations still allow pooling;
+call `release()` to discard a sandbox after those outcomes. Deleting a sandbox
+on recycle does not automatically refill the warm pool (call
+`set_pool_replicas` to restore target replicas), and a failed delete keeps the
+actor owned for teardown reap.
+
 `check_egress` resolves hostnames from inside the environment and returns one
 `EgressHostCheck` per hostname. `result == "nxdomain"` means that the policy
 blocks the name, or that the name does not exist. It checks DNS only, and it
