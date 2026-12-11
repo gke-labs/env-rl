@@ -218,7 +218,9 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   system roots instead of `httpx`'s `certifi` bundle, matching gRPC and the event WebSocket. Each new
   client (`alive`, each health-wait poll, and the REST client after `reset_client()` or
   `model_copy()`) reads the TLS files again. An open REST client keeps the certificates it opened
-  with until `reset_client()`. The SDK's event WebSocket does not (see [Limits](#limits)), so for a
+  with until `reset_client()`, and the shared gRPC client (cached per `(api_url, api_token,
+  SUBSTRATE_ENV_TLS_*)`) keeps the files it opened with until `_runtime.close_all()` or process
+  exit. The SDK's event WebSocket does not (see [Limits](#limits)), so for a
   `RemoteConversation` reach ate-env-api under a name its certificate holds. Over a port-forward to
   a podcert deployment, write the servicedns trust bundle to `ca.pem` as in the
   [top-level README](../../README.md), then:
@@ -241,9 +243,9 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   `SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc` with `https://127.0.0.1:7777` also works
   for gRPC and REST, but a `RemoteConversation` then fails to open its event WebSocket. The
   constructor fails with `ValueError` before the create on a TLS file that does not load, on one of
-  the variables with a plaintext proxy URL, and on `SUBSTRATE_ENV_TLS_CLIENT_CERT` with `api_token`
-  (ate-env-api refuses a request with both). A TLS handshake that a retry cannot fix stops the
-  health wait at once with `ConnectionError`.
+  the variables with a plaintext `api_url` or `proxy_url`, and on `SUBSTRATE_ENV_TLS_CLIENT_CERT`
+  with `api_token` (ate-env-api refuses a request with both). A TLS handshake that a retry cannot
+  fix stops the health wait at once with `ConnectionError`.
 - `port_url(port)` is the proxy URL of another port in the same environment. A request to it from
   outside the SDK adds `proxy_headers()` (empty without `api_token`), and over `https://` passes
   `ate_env_rl.tls_context_from_env(ws.port_url(port))` as its TLS context.

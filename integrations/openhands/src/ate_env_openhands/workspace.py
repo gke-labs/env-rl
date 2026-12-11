@@ -275,9 +275,10 @@ def _may_exist_after(exc: BaseException) -> bool:
     """Whether a failed create can still have made the environment."""
     if isinstance(exc, RpcError):
         return exc.code in _AMBIGUOUS_CODES
-    # NotFound, InvalidArgument, PermissionDenied and FailedPrecondition are
-    # definite refusals; a timeout, a cancel or a lost connection is not.
-    return not isinstance(exc, EnvError)
+    # ValueError (client construction / config refusal) and definite EnvErrors
+    # (NotFound, InvalidArgument, PermissionDenied, FailedPrecondition) fail
+    # before the server can create the environment.
+    return not isinstance(exc, (EnvError, ValueError))
 
 
 def _from_port_proxy(resp: httpx.Response) -> bool:
@@ -436,8 +437,10 @@ class AteEnvWorkspace(RemoteWorkspace):
                              "(repo@sha256:...); resolve a tag with "
                              "`crane digest --platform linux/amd64 <ref>`")
         # Before the create: a SUBSTRATE_ENV_TLS_* variable with a plaintext
-        # proxy URL, or a bad TLS file, fails here and leaves nothing behind.
+        # api_url or proxy_url, or a bad TLS file, fails here and leaves nothing behind.
         self._verify()
+        if self.proxy_url:
+            tls_context_from_env(_base_url(self.api_url))
         if self.api_token and os.environ.get(_TLS_CLIENT_CERT_ENV, "").strip():
             raise ValueError(
                 f"{_TLS_CLIENT_CERT_ENV} and api_token together: ate-env-api refuses a request "

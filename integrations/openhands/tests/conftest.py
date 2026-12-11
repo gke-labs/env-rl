@@ -67,6 +67,19 @@ def agent_server(tmp_path_factory):
         proc.kill()
 
 
+@pytest.fixture(autouse=True)
+def _no_ambient_tls_env():
+    """SUBSTRATE_ENV_TLS_* exported in the shell must not reach the tests."""
+    with pytest.MonkeyPatch.context() as mp:
+        for var in (
+            "SUBSTRATE_ENV_TLS_CA_FILE",
+            "SUBSTRATE_ENV_TLS_SERVER_NAME",
+            "SUBSTRATE_ENV_TLS_CLIENT_CERT",
+        ):
+            mp.delenv(var, raising=False)
+        yield
+
+
 @pytest.fixture
 def stack(agent_server):
     """(api_url, state): fake ate-env-api and port proxy, agent-server on port 8000."""

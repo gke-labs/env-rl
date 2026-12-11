@@ -46,7 +46,7 @@ def _let_closes_run():
 
 
 def test_a_client_that_loses_the_race_is_closed(monkeypatch):
-    key = ("localhost:1", "tok")
+    key = _runtime._client_key("localhost:1", "tok")
     winner = _FakeClient("localhost:1")
     monkeypatch.setattr(_runtime, "_clients", OrderedDict())
 
@@ -57,7 +57,7 @@ def test_a_client_that_loses_the_race_is_closed(monkeypatch):
             _runtime._clients[key] = winner
 
     monkeypatch.setattr(_runtime, "Client", Racing)
-    got = _runtime.client(*key)
+    got = _runtime.client("localhost:1", "tok")
     assert got is winner
     loser = _FakeClient.made[-1]
     assert loser is not winner and loser.closed
@@ -148,10 +148,25 @@ def test_run_times_out_and_cancels():
 
 
 def test_a_forked_child_starts_without_the_parents_loop(own_runtime):
-    _runtime._clients[("x", None)] = object()
+    _runtime._clients[_runtime._client_key("x", None)] = object()
     _runtime._get_runner()
     _runtime._forget_after_fork()  # what os.register_at_fork runs in the child
     assert _runtime._runner is None and _runtime._clients == {}
+
+
+def test_tls_env_vars_are_part_of_the_cache_key(monkeypatch):
+    monkeypatch.setattr(_runtime, "_clients", OrderedDict())
+    monkeypatch.setattr(_runtime, "Client", _FakeClient)
+    c0 = _runtime.client("https://localhost:7", "tok")
+    assert _runtime.client("https://localhost:7", "tok") is c0
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", "a.ate-env.svc")
+    c1 = _runtime.client("https://localhost:7", "tok")
+    assert c1 is not c0
+    assert _runtime.client("https://localhost:7", "tok") is c1
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", "b.ate-env.svc")
+    c2 = _runtime.client("https://localhost:7", "tok")
+    _let_closes_run()
+    assert c2 is not c1 and c0.closed and not c1.closed and not c2.closed
 
 
 def test_token_rotation_keeps_two_clients_per_endpoint(monkeypatch):
@@ -166,8 +181,11 @@ def test_token_rotation_keeps_two_clients_per_endpoint(monkeypatch):
     assert t1.closed, "the least recently used client of the endpoint is closed"
     assert t1.grace == _runtime.EVICTED_CLIENT_GRACE, "its calls in progress can finish"
     assert not t2.closed and not t3.closed and not other.closed
-    assert set(_runtime._clients) == {("localhost:4", "t2"), ("localhost:4", "t3"),
-                                      ("localhost:5", "t1")}
+    assert set(_runtime._clients) == {
+        _runtime._client_key("localhost:4", "t2"),
+        _runtime._client_key("localhost:4", "t3"),
+        _runtime._client_key("localhost:5", "t1"),
+    }
 
 
 def test_a_used_client_is_not_the_one_evicted(monkeypatch):
@@ -197,7 +215,7 @@ def test_eviction_lets_a_call_in_progress_finish(own_runtime):
         assert state.gets == 1, "the call is in progress"
         _runtime.client(api_url, "t2")
         _runtime.client(api_url, "t3")  # evicts t1; does not wait for its close
-        assert (api_url, "t1") not in _runtime._clients
+        assert _runtime._client_key(api_url, "t1") not in _runtime._clients
         assert oldest in _runtime._retired
         assert call.result(timeout=5).id == "e"
         for _ in range(500):  # the close ends when the call does

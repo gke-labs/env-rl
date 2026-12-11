@@ -16,7 +16,9 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
+import ssl
 import subprocess
 import time
 
@@ -230,8 +232,60 @@ def test_oh23_https_without_vars_uses_system_roots(agent_server, pki, tmp_path, 
     state = FakeAteEnv(upstreams={8000: agent_server})
     with serve(state, proxy_tls=pki["ip"]) as (api_url, state):
         with make(api_url, state, tmp_path) as ws:
+            assert isinstance(ws._verify(), ssl.SSLContext)
             assert ws.alive
             assert ws.execute_command("echo sysroots", timeout=30).stdout.strip() == "sysroots"
+
+
+def test_oh25_tls_variable_with_a_plaintext_api_url(agent_server, pki, tmp_path, monkeypatch, caplog):
+    """OH-25: a SUBSTRATE_ENV_TLS_* variable with a plaintext api_url and an https:// proxy_url
+    fails before the create with no orphan-delete warning, also when a plaintext gRPC client is
+    already cached for that (api_url, api_token)."""
+    from ate_env_openhands import _runtime
+
+    state = FakeAteEnv(upstreams={8000: agent_server}, api_token="tok")
+    with serve(state) as (api_url, state):
+        # Populate the shared gRPC client cache for the plaintext (api_url, "tok").
+        with make(api_url, state, tmp_path, api_token="tok") as ws:
+            assert ws.alive
+        creates_before = len(state.creates)
+        monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", pki["ca"])
+        monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", SERVER_NAME)
+        https_proxy = state.proxy_url.replace("http://", "https://")
+
+        # 1. With the plaintext client already cached in _runtime.
+        with caplog.at_level(logging.INFO):
+            caplog.clear()
+            with pytest.raises(ValueError, match="an https:// endpoint is required"):
+                make(api_url, state, tmp_path, api_token="tok", proxy_url=https_proxy)
+        assert len(state.creates) == creates_before
+        assert not [r for r in caplog.records if "Creating environment" in r.getMessage()]
+        assert not [r for r in caplog.records if "Error deleting environment" in r.getMessage()]
+
+        # 2. Without a cached client (fresh cache).
+        _runtime.close_all()
+        with caplog.at_level(logging.INFO):
+            caplog.clear()
+            with pytest.raises(ValueError, match="an https:// endpoint is required"):
+                make(api_url, state, tmp_path, api_token="tok", proxy_url=https_proxy)
+        assert len(state.creates) == creates_before
+        assert not [r for r in caplog.records if "Creating environment" in r.getMessage()]
+        assert not [r for r in caplog.records if "Error deleting environment" in r.getMessage()]
+
+
+def test_oh22_grpc_client_cache_respects_tls_env(agent_server, pki, tls_env, tmp_path, monkeypatch):
+    """OH-22: changing SUBSTRATE_ENV_TLS_SERVER_NAME does not reuse a cached gRPC channel opened
+    with the earlier value."""
+    state = FakeAteEnv(upstreams={8000: agent_server}, api_token="tok")
+    with serve(state, tls=pki["server"]) as (api_url, state):
+        with make(api_url, state, tmp_path, api_token="tok") as ws:
+            assert ws.alive
+        creates_before = len(state.creates)
+        # Switch to a server name the certificate does not hold, without close_all().
+        monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", "wrong.ate-env.svc")
+        with pytest.raises(Exception):
+            make(api_url, state, tmp_path, api_token="tok", create_timeout=5, health_check_timeout=5)
+        assert len(state.creates) == creates_before
 
 
 def test_oh25_alive_raises_on_missing_tls_file(agent_server, pki, tmp_path, monkeypatch):

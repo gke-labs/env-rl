@@ -16,8 +16,8 @@
 
 The OpenHands workspace API is synchronous and ``ate_env_rl.Client`` is asyncio
 gRPC. A fleet of workspaces shares one loop thread and one channel per
-(endpoint, token) instead of a thread and a channel each. ``close_all``,
-registered with ``atexit``, closes the channels and stops the thread.
+(endpoint, token, SUBSTRATE_ENV_TLS_*) instead of a thread and a channel each.
+``close_all``, registered with ``atexit``, closes the channels and stops the thread.
 """
 
 from __future__ import annotations
@@ -33,12 +33,19 @@ from typing import Any
 from ate_env_rl import Client
 from ate_env_rl.loop_runner import LoopRunner
 
+_TLS_ENVS = (
+    "SUBSTRATE_ENV_TLS_CA_FILE",
+    "SUBSTRATE_ENV_TLS_SERVER_NAME",
+    "SUBSTRATE_ENV_TLS_CLIENT_CERT",
+)
+_ClientKey = tuple[str, str | None, tuple[str, str, str]]
+
 _lock = threading.Lock()
 _runner: LoopRunner | None = None
-# Least recently used first. Each token rotation adds a client for the
-# endpoint; at most MAX_CLIENTS_PER_ENDPOINT stay open (the current token and
+# Least recently used first. Each token or TLS env rotation adds a client for
+# the endpoint; at most MAX_CLIENTS_PER_ENDPOINT stay open (the current one and
 # the previous one) and the least recently used one beyond that is closed.
-_clients: OrderedDict[tuple[str, str | None], Client] = OrderedDict()
+_clients: OrderedDict[_ClientKey, Client] = OrderedDict()
 MAX_CLIENTS_PER_ENDPOINT = 2
 # An evicted client can carry a call of a workspace still on its token. Its
 # channel refuses new calls at once and gives the calls in progress this long
@@ -90,9 +97,18 @@ def run[T](coro: Coroutine[Any, Any, T], timeout: float | None = None) -> T:
         raise TimeoutError(f"ate-env call did not finish within {timeout}s") from None
 
 
+def _client_key(endpoint: str, token: str | None) -> _ClientKey:
+    tls_env = (
+        os.environ.get(_TLS_ENVS[0], "").strip(),
+        os.environ.get(_TLS_ENVS[1], "").strip(),
+        os.environ.get(_TLS_ENVS[2], "").strip(),
+    )
+    return (endpoint, token, tls_env)
+
+
 def client(endpoint: str, token: str | None) -> Client:
-    """The shared client for an ate-env-api endpoint and bearer token."""
-    key = (endpoint, token)
+    """The shared client for an ate-env-api endpoint, bearer token and TLS env."""
+    key = _client_key(endpoint, token)
     with _lock:
         existing = _clients.get(key)
         if existing is not None:
