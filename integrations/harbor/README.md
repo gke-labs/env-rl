@@ -10,7 +10,11 @@ directories through tar over both, the way Harbor's cloud providers stage them.
 
 ```bash
 pip install -e clients/python -e integrations/harbor
-export SUBSTRATE_ENV_API=127.0.0.1:7777          # kubectl port-forward -n ate-env svc/ate-env-api 7777:7777
+# Over kubectl port-forward -n ate-env svc/ate-env-api 7777:7777; in the cluster,
+# https://ate-env-api.ate-env.svc:7777 without the server name.
+export SUBSTRATE_ENV_API=https://127.0.0.1:7777
+export SUBSTRATE_ENV_TLS_CA_FILE=$PWD/ca.pem      # the servicedns trust bundle (top-level README)
+export SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc
 export SUBSTRATE_ENV_AUTH_TOKEN=...               # the caller token, when the API requires one
 harbor run -p /path/to/task -a oracle -e ate_env_harbor:AteEnvEnvironment
 ```

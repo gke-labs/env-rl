@@ -109,10 +109,14 @@ func TestCA16ManifestAPITLSSecret(t *testing.T) {
 	}
 }
 
-// TestCA16ManifestAPITLSOff: CA-16, --api-tls=off, the default in A3a,
-// renders -insecure-plaintext, no TLS flag or mount and an HTTP probe.
+// TestCA16ManifestAPITLSOff: CA-16, --api-tls=off renders
+// -insecure-plaintext, no TLS flag or mount and an HTTP probe, also with
+// --api-router-tls=false.
 func TestCA16ManifestAPITLSOff(t *testing.T) {
-	for name, extra := range map[string][]string{"default": nil, "--api-tls=off": {"--api-tls=off"}} {
+	for name, extra := range map[string][]string{
+		"--api-tls=off":          {"--api-tls=off"},
+		"--api-router-tls=false": {"--api-tls=off", "--api-router-tls=false"},
+	} {
 		t.Run(name, func(t *testing.T) {
 			c := manifestDeployment(t, extra...).Spec.Template.Spec.Containers[0]
 			if !slices.Contains(c.Args, "-insecure-plaintext") {
@@ -133,6 +137,34 @@ func TestCA16ManifestAPITLSOff(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestCA22ManifestDefaultAPITLS: CA-22, "ate-env manifest" without --api-tls
+// renders what --api-tls=podcert renders. With --api-router-tls=false the
+// default fails with no output and names --api-tls=off, the explicit way to
+// plaintext.
+func TestCA22ManifestDefaultAPITLS(t *testing.T) {
+	for name, extra := range map[string][]string{
+		"defaults":               nil,
+		"--insecure-no-auth":     {"--insecure-no-auth"},
+		"--environment-metadata": {"--environment-metadata"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := runManifest(t, extra...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := runManifest(t, append([]string{"--api-tls=podcert"}, extra...)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Errorf("manifest without --api-tls differs from --api-tls=podcert:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+	checkAPITLS(t, nil, apiTLSCredentialBundlePath, apiTLSCredentialBundlePath, "servicedns-cert", "/run/servicedns.podcert.ate.dev")
+	checkManifestFails(t, []string{"--api-router-tls=false"}, "--api-router-tls", "--api-tls=off")
 }
 
 // TestCA16ManifestAPITLSErrors: CA-16, a TLS source the deployment cannot

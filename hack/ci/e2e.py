@@ -22,7 +22,8 @@ What it does:
   4. Deploys Agent Substrate control plane components (if provisioning fresh cluster).
   5. Compiles container images (ateworker-gvisor, ate-env-api, ate-env-guest, ate-env-reporter, ate-env) using ko to target registry.
   6. Applies Kubernetes manifests (atespace, access policy, caller auth Secret, WorkerPool, and ate-env-api with metrics
-     and its NetworkPolicy, whose API port admits only the namespace ate-env-mh13-probe).
+     and its NetworkPolicy, whose API port admits only the namespace ate-env-mh13-probe). ate-env-api keeps the
+     manifest's default --api-tls=podcert and serves TLS (CA-19).
   7. Registers the ActorTemplate (snapshots under the cluster snapshot location) with an environment marker, and waits for its golden snapshot.
      Reads the securityContext back from the live ate-env-api pods (MH-5), and dry-runs the
      ate-env-api and ate-env-reporter Deployments into a fresh namespace under Pod Security
@@ -31,7 +32,9 @@ What it does:
      A pod in the API's namespace, and one labeled ate.dev/worker-pool, time out on it. A pod
      reaches the metrics port of CoreDNS, and an ephemeral container in ate-env-api times out on it.
   8. Builds the envd runtime layer (integrations/e2b/layer) and registers the E2B base template with it on the rootfs image.
-  9. Forwards a free local port and runs portable smoke test, Python SDK full-stack tests, Go SDK full-stack tests, NeMo Gym provider live test, envd runtime layer live test, swebench-loader Go SDK smoke test, and Harbor provider live trial test.
+  9. Forwards a free local port and runs portable smoke test (with the CA-19 TLS check), Python SDK full-stack tests, Go SDK full-stack tests, NeMo Gym provider live test, envd runtime layer live test, swebench-loader Go SDK smoke test, and Harbor provider live trial test.
+     Each dials https://127.0.0.1:<port> and trusts the servicedns ClusterTrustBundle for ate-env-api.<namespace>.svc
+     (SUBSTRATE_ENV_TLS_CA_FILE, SUBSTRATE_ENV_TLS_SERVER_NAME).
   10. Grants ate-env-reporter the global viewer role, deploys it and waits for its first snapshot, then runs it on the host with -out-dir for three ticks and accepts the files with TestE2ESnapshotDir.
       Reads the securityContext back from the live ate-env-reporter pod (MH-5).
   11. Redeploys ate-env-api over TLS with an OIDC provider for the cluster's issuer and a policy, and without the
@@ -96,6 +99,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import contextlib
 import ipaddress
 import json
 import os
@@ -103,6 +107,7 @@ import re
 import shlex
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -127,6 +132,72 @@ DEFAULT_EGRESS_POLICY = {
     "rules": [{"tls_passthrough": {"hostnames": [DEFAULT_EGRESS_HOST], "ports": {"numbers": [443]}}}]
 }
 E2B_TEMPLATE = "e2b-base"
+# CA-19: ate-env-api runs with the manifest's default --api-tls=podcert. Its
+# certificate names only the Service, so the clients trust the servicedns
+# ClusterTrustBundle and expect that name over the port-forward.
+SERVICEDNS_SIGNER = "servicedns.podcert.ate.dev/identity"
+
+
+def api_server_name(ns: str) -> str:
+    """The one name on ate-env-api's podcert certificate."""
+    return f"ate-env-api.{ns}.svc"
+
+
+HOSTS_FILE = Path("/etc/hosts")
+
+
+def _write_hosts(hosts: Path, text: str) -> None:
+    """Writes the hosts file in place (Docker bind-mounts /etc/hosts), with
+    sudo -n when the file is not writable, as on a GitHub-hosted runner."""
+    try:
+        hosts.write_text(text)
+        return
+    except PermissionError as e:
+        denied = e
+    res = lib.run("sudo", "-n", "tee", str(hosts), input=text, check=False) if shutil.which("sudo") else None
+    if res is None or res.returncode != 0:
+        why = "no sudo on PATH" if res is None else (res.stderr or "").strip()
+        raise RuntimeError(f"CA-19: cannot write {hosts} ({denied}) and sudo -n failed: {why}")
+
+
+@contextlib.contextmanager
+def hosts_entry(name: str, hosts: Path = HOSTS_FILE):
+    """Maps name to 127.0.0.1 in hosts within the block and removes the line
+    after it, as the E2B integration's README tells users to do: the E2B
+    SDK's data plane checks the URL's host against the certificate and
+    resolves it with the system resolver. A line that is there already stays."""
+    line = f"127.0.0.1 {name}"
+    before = hosts.read_text()
+    if line in before.splitlines():
+        yield
+        return
+    _write_hosts(hosts, before + ("" if before.endswith("\n") or not before else "\n") + line + "\n")
+    try:
+        yield
+    finally:
+        _write_hosts(hosts, "".join(l for l in hosts.read_text().splitlines(keepends=True) if l.rstrip("\n") != line))
+
+
+def roots_and_bundle(ca_pem: str, out: Path) -> Path:
+    """Writes the system roots and ca_pem to out, the SSL_CERT_FILE of the
+    E2B README: the variable replaces the whole store of the process."""
+    paths = [os.environ.get("NIX_SSL_CERT_FILE"), os.environ.get("SSL_CERT_FILE"), ssl.get_default_verify_paths().cafile]
+    roots = next((Path(p).read_text() for p in paths if p and Path(p).is_file()), "")
+    out.write_text(roots + ("\n" if roots and not roots.endswith("\n") else "") + ca_pem)
+    return out
+
+
+def servicedns_trust_bundle(target: KindTarget) -> str:
+    """The servicedns trust bundle, as the README's port-forward loop writes
+    ca.pem."""
+    pem = lib.run(
+        "kubectl", f"--context={target.context}", "get", "clustertrustbundles",
+        "-l", "podcert.ate.dev/canarying=live", "--field-selector", f"spec.signerName={SERVICEDNS_SIGNER}",
+        "-o", "jsonpath={range .items[*]}{.spec.trustBundle}{end}",
+    ).stdout
+    if "-----BEGIN CERTIFICATE-----" not in pem:
+        raise RuntimeError(f"CA-19: no live ClusterTrustBundle for {SERVICEDNS_SIGNER}")
+    return pem
 
 
 def locate_substrate(root: Path) -> Path:
@@ -337,6 +408,8 @@ def deploy_manifests(
                 "--environment-metadata",
                 "--default-egress-policy-file",
                 str(policy_file),
+                # CA-19: no --api-tls, so ate-env-api serves TLS with the
+                # default podcert certificate.
                 # MH-13: the suites run under the NetworkPolicy. They reach
                 # the API through kubectl port-forward, which policies do not
                 # filter, so they exercise its egress rules.
@@ -674,8 +747,10 @@ def probe_container(name: str, image: str, url: str, want: int, linger: bool) ->
     exit other than CURL_TIMEOUT so a CNI startup delay cannot pass for a
     NetworkPolicy block. With linger it then sleeps: Substrate deletes a
     terminated pod labeled ate.dev/worker-pool. It runs as a numeric non-root
-    user, so it also starts in a pod with runAsNonRoot."""
-    curl = f'curl -sS -o /dev/null -w "%{{http_code}}\\n" --connect-timeout 5 --max-time 10 {shlex.quote(url)}'
+    user, so it also starts in a pod with runAsNonRoot. An https url skips
+    the certificate check: the probe asks whether the port answers."""
+    insecure = "--insecure " if url.startswith("https://") else ""
+    curl = f'curl -sS {insecure}-o /dev/null -w "%{{http_code}}\\n" --connect-timeout 5 --max-time 10 {shlex.quote(url)}'
     if want == CURL_OK:
         script = (
             f'for i in $(seq {CURL_POSITIVE_ATTEMPTS}); do {curl}; c=$?; '
@@ -786,7 +861,10 @@ def check_mh13_network_policy(target: KindTarget, ns: str, image: str) -> None:
         raise RuntimeError(f"MH-13: service/{ns}/ate-env-api has no ClusterIP")
     source = running_pod(kctl, ns, "app=ate-env-api")
     dest = running_pod(kctl, "kube-system", "k8s-app=kube-dns")
-    api_url = f"http://{format_host_port(api_ip, 7777)}/healthz"
+    # The API serves TLS (CA-19). Its certificate names only the Service, and
+    # these probes check reachability, so curl skips the certificate check
+    # (probe_container).
+    api_url = f"https://{format_host_port(api_ip, 7777)}/healthz"
     metrics_url = f"http://{format_host_port(dest['status']['podIP'], 9153)}/metrics"
     # (namespace, pod, container, want, what)
     probes = [
@@ -1289,18 +1367,28 @@ def run_tests(
     tmpl: str,
     port: int,
     auth_token: str,
+    ca_pem: str,
     harbor_py: list[str],
     harbor_bin_dir: str,
 ) -> None:
-    lib.step(f"Running test suites under port-forward on 127.0.0.1:{port}...")
-    with lib.port_forward(target.context, ns, "svc/ate-env-api", port):
+    lib.step(f"Running test suites under port-forward on 127.0.0.1:{port} over TLS...")
+    # CA-19: every suite dials https:// with the servicedns trust bundle and
+    # the Service's name from SUBSTRATE_ENV_TLS_*, which the Python client,
+    # the CLI, the integrations and clients/go/e2e_test.go read.
+    endpoint = f"https://127.0.0.1:{port}"
+    with tempfile.TemporaryDirectory() as ca_dir, lib.port_forward(target.context, ns, "svc/ate-env-api", port):
+        ca_file = Path(ca_dir) / "ca.pem"
+        ca_file.write_text(ca_pem)
         test_env = dict(
             os.environ,
             KUBECTL_CONTEXT=target.context,
             NAMESPACE=ns,
             LOCAL_PORT=str(port),
-            ATE_ENV_API_TARGET=f"127.0.0.1:{port}",
-            SUBSTRATE_ENV_API=f"127.0.0.1:{port}",
+            ATE_ENV_API_TARGET=endpoint,
+            SUBSTRATE_ENV_API=endpoint,
+            SUBSTRATE_ENV_TLS_CA_FILE=str(ca_file),
+            SUBSTRATE_ENV_TLS_SERVER_NAME=api_server_name(ns),
+            ATE_ENV_EXPECT_TLS="1",
             ATE_ENV_TEMPLATE=tmpl,
             ATE_ENV_BIN=str(ate_env),
             ATE_ENV_ROOTFS_IMAGE=target.rootfs_image or "",
@@ -1353,7 +1441,7 @@ def run_tests(
             "-v",
             env={
                 **test_env,
-                "SUBSTRATE_E2E_API_URL": f"127.0.0.1:{port}",
+                "SUBSTRATE_E2E_API_URL": endpoint,
                 "SUBSTRATE_E2E_TEMPLATE": tmpl,
                 "SUBSTRATE_E2E_ATESPACE": ns,
             },
@@ -1368,7 +1456,7 @@ def run_tests(
                 "-v",
                 env={
                     **test_env,
-                    "SUBSTRATE_E2E_API_URL": f"127.0.0.1:{port}",
+                    "SUBSTRATE_E2E_API_URL": endpoint,
                     "E2B_E2E_TEMPLATE": E2B_TEMPLATE,
                     "E2B_E2E_ATESPACE": ns,
                     "E2B_E2E_MUSL_IMAGE": target.musl_image,
@@ -1387,20 +1475,28 @@ def run_tests(
                     cwd=str(root),
                 ).stdout.strip().splitlines()[-1]
                 e2b_py = [f"{e2b_env}/bin/pytest"]
-            lib.run(
-                *e2b_py,
-                str(root / "integrations/e2b/tests/test_sandbox_e2e.py"),
-                "-v",
-                env={
-                    **test_env,
-                    "SUBSTRATE_E2E_API_URL": f"127.0.0.1:{port}",
-                    "E2B_E2E_TEMPLATE": E2B_TEMPLATE,
-                    "E2B_E2E_ATESPACE": ns,
-                    "E2B_E2E_MUSL_IMAGE": target.musl_image,
-                    "E2B_E2E_NONROOT_IMAGE": target.nonroot_image,
-                },
-                capture=False,
-            )
+            # The SDK's own data plane reads none of SUBSTRATE_ENV_TLS_*: as
+            # the E2B README says, it dials the Service's name, which the
+            # hosts file maps to the port-forward, and trusts SSL_CERT_FILE
+            # (NIX_SSL_CERT_FILE first in the Nix shell).
+            roots = roots_and_bundle(ca_pem, Path(ca_dir) / "roots-and-cluster.pem")
+            with hosts_entry(api_server_name(ns)):
+                lib.run(
+                    *e2b_py,
+                    str(root / "integrations/e2b/tests/test_sandbox_e2e.py"),
+                    "-v",
+                    env={
+                        **test_env,
+                        "SUBSTRATE_E2E_API_URL": f"https://{api_server_name(ns)}:{port}",
+                        "SSL_CERT_FILE": str(roots),
+                        "NIX_SSL_CERT_FILE": str(roots),
+                        "E2B_E2E_TEMPLATE": E2B_TEMPLATE,
+                        "E2B_E2E_ATESPACE": ns,
+                        "E2B_E2E_MUSL_IMAGE": target.musl_image,
+                        "E2B_E2E_NONROOT_IMAGE": target.nonroot_image,
+                    },
+                    capture=False,
+                )
 
             lib.step("Running swebench-loader Go SDK live smoke test...")
             with tempfile.TemporaryDirectory() as tmp_dir:
@@ -1432,7 +1528,11 @@ def run_tests(
                     "-dataset",
                     str(manifest),
                     "-endpoint",
-                    f"127.0.0.1:{port}",
+                    endpoint,
+                    "-tls-ca-file",
+                    str(ca_file),
+                    "-tls-server-name",
+                    api_server_name(ns),
                     "-atespace",
                     ns,
                     "-base-template",
@@ -1477,7 +1577,7 @@ def run_tests(
             "-v",
             env={
                 **test_env,
-                "SUBSTRATE_E2E_API_URL": f"127.0.0.1:{port}",
+                "SUBSTRATE_E2E_API_URL": endpoint,
                 "HB_E2E_TEMPLATE": tmpl,
                 "HB_E2E_ATESPACE": ns,
                 "PATH": harbor_path,
@@ -1518,6 +1618,7 @@ def main() -> None:
         ate_ctl, ate_env = build_cli_tools(root, sub_dir)
         imgs = build_images(root, sub_dir, target)
         auth_token = deploy_manifests(target, ate_ctl, ate_env, ns, tmpl, imgs)
+        ca_pem = servicedns_trust_bundle(target)
         check_mh5_security_context(target, ns, "ate-env-api")
         check_mh13_network_policy(target, ns, target.nonroot_image)
         check_mh4_pod_security_restricted(target, ate_env, imgs)
@@ -1525,7 +1626,7 @@ def main() -> None:
             register_e2b_template(root, target, ate_ctl, ate_env, ns, tmpl, imgs["guest"])
         if harbor_future is not None:
             harbor_py, harbor_bin_dir = harbor_future.result()
-        run_tests(root, target, ate_env, ns, tmpl, port, auth_token, harbor_py, harbor_bin_dir)
+        run_tests(root, target, ate_env, ns, tmpl, port, auth_token, ca_pem, harbor_py, harbor_bin_dir)
         run_reporter(root, target, ate_ctl, ate_env, imgs["reporter"])
         check_mh5_security_context(target, REPORTER_NS, "ate-env-reporter")
         # Last: it redeploys ate-env-api without the NetworkPolicy.
