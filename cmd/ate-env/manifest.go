@@ -890,7 +890,7 @@ ate-env manifest workerpool`,
 	cmd.Flags().StringVar(&mCfg.apiTLS, "api-tls", apiTLSOff, "where ate-env-api's serving certificate comes from: podcert projects a servicedns.podcert.ate.dev/identity certificate for <service>.<namespace>.svc (needs --api-router-tls), secret mounts the kubernetes.io/tls Secret of --api-tls-secret (cert-manager writes one), and off serves plaintext and passes -insecure-plaintext. With podcert or secret, clients must dial TLS and the readiness probe uses HTTPS")
 	cmd.Flags().StringVar(&mCfg.apiTLSSecret, "api-tls-secret", "", "kubernetes.io/tls Secret in --namespace whose tls.crt and tls.key ate-env-api serves with --api-tls=secret; ate-env-api reloads them when the kubelet updates the mounted files")
 	cmd.Flags().StringVar(&apiAuthzPolicyFile, "api-authz-policy-file", "", "local YAML or JSON file with the per-caller authorization policy of ate-env-api (bindings of members to atespaces). The manifest checks it as ate-env-api does at start, carries it in the ConfigMap "+authzPolicyConfigMap+", mounts it read-only as a directory without subPath, and passes -authz-policy-file. It adds no pod annotation: ate-env-api reloads the file when the kubelet updates the ConfigMap. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. When binding other atespaces, also widen --list-environments-atespaces and --port-proxy-atespaces. Turning it off later leaves the object: kubectl -n <namespace> delete configmap "+authzPolicyConfigMap+". Limits: docs/security/threat-model.md")
-	cmd.Flags().StringVar(&mCfg.apiClientCA, "api-client-ca", "", "trust bundle for the client certificates of ate-env-api's callers: podidentity projects the "+podidentitySigner+" ClusterTrustBundle and passes it to -tls-client-ca-file, so a caller pod that presents its pod identity certificate authenticates as mtls:<its SPIFFE ID>. Needs --api-tls podcert or secret and --api-authz-policy-file. Empty (the default) turns mTLS off")
+	cmd.Flags().StringVar(&mCfg.apiClientCA, "api-client-ca", "", "trust bundle for the client certificates of ate-env-api's callers: podidentity projects the "+podidentitySigner+" ClusterTrustBundle and passes it to -tls-client-ca-file, so a caller pod that presents its pod identity certificate authenticates as mtls:<its SPIFFE ID>. Needs --api-tls podcert or secret and --api-authz-policy-file. Omit it (the default) to leave mTLS off")
 	cmd.Flags().StringVar(&apiOIDCConfigFile, "api-oidc-config-file", "", "local YAML file of OIDC providers for ate-env-api (jwtProviders: name, issuer, audiences, certificateAuthorityFile, discoveryTokenFile). The manifest checks it as ate-env-api does at start, fetches no discovery document, carries it in the ConfigMap "+oidcConfigMap+", mounts it read-only, passes -oidc-config-file, and puts its SHA-256 in the pod annotation "+oidcConfigHashAnnotation+", because ate-env-api reads the file once at start: a changed file restarts the pods. A provider whose discoveryTokenFile is "+oidcDiscoveryTokenFile+" also gets a projected ServiceAccount token there, the namespace's kube-root-ca.crt at "+oidcDiscoveryCAFile+", and a ClusterRoleBinding of "+issuerDiscoveryClusterRole+" to the ate-env-api ServiceAccount, for an issuer that the cluster's API server serves; such a provider must name both files. Needs --api-authz-policy-file, and refuses --insecure-no-auth and --network-policy. Turning it off later leaves the objects: kubectl -n <namespace> delete configmap "+oidcConfigMap+", and kubectl delete clusterrolebinding <namespace>:"+apiName+"-issuer-discovery")
 	cmd.Flags().StringVar(&mCfg.listAtespaces, "list-environments-atespaces", "", "comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)")
 	cmd.Flags().DurationVar(&mCfg.egressPolicyCacheTTL, "egress-policy-cache-ttl", 0, "render ate-env-api's --egress-policy-cache-ttl: the TTL of the egress gateway's policy cache (Substrate's --egress-policy-cache-ttl), which the wait of SetEnvironmentEgressPolicy uses. Unset leaves the server's default, 10s, Substrate's default")
@@ -1387,30 +1387,37 @@ func (c *manifestConfig) checkAPIAuthn(clientCASet, oidcSet bool) error {
 // readOIDCConfig reads the file of --api-oidc-config-file into c when
 // ate-env-api would accept it at start (CA-27) and a ConfigMap can hold it.
 // It fetches no discovery document (CA-17).
-func (c *manifestConfig) readOIDCConfig(path string) error {
-	if path == "" {
+func (c *manifestConfig) readOIDCConfig(filePath string) error {
+	if filePath == "" {
 		return errors.New("--api-oidc-config-file is empty; omit it to deploy without OIDC")
 	}
-	data, err := readConfigMapFile("--api-oidc-config-file", "-oidc-config-file", path, oidcConfigKey)
+	data, err := readConfigMapFile("--api-oidc-config-file", "-oidc-config-file", filePath, oidcConfigKey)
 	if err != nil {
 		return err
 	}
 	cfg, err := apiservice.ParseOIDCConfig(data)
 	if err != nil {
-		return fmt.Errorf("--api-oidc-config-file %s: %w", path, err)
+		return fmt.Errorf("--api-oidc-config-file %s: %w", filePath, err)
 	}
 	// A provider that names a file of the discovery directory must name
-	// both, because the manifest mounts both or neither.
+	// both, because the manifest mounts both or neither. Clean paths before
+	// comparing so redundant slashes or dot segments match the canonical path.
+	cleanPath := func(s string) string {
+		if s == "" {
+			return ""
+		}
+		return path.Clean(s)
+	}
 	c.oidcDiscovery = false
 	for _, p := range cfg.ProviderFiles() {
-		pair := p.DiscoveryTokenFile == oidcDiscoveryTokenFile && p.CertificateAuthorityFile == oidcDiscoveryCAFile
-		if pair {
+		tok, ca := cleanPath(p.DiscoveryTokenFile), cleanPath(p.CertificateAuthorityFile)
+		if tok == oidcDiscoveryTokenFile && ca == oidcDiscoveryCAFile {
 			c.oidcDiscovery = true
 			continue
 		}
-		for _, f := range []string{p.DiscoveryTokenFile, p.CertificateAuthorityFile} {
+		for _, f := range []string{tok, ca} {
 			if f == oidcDiscoveryDir || strings.HasPrefix(f, oidcDiscoveryDir+"/") {
-				return fmt.Errorf("--api-oidc-config-file %s: provider %q names %s; a provider that uses %s must set discoveryTokenFile %s and certificateAuthorityFile %s", path, p.Name, f, oidcDiscoveryDir, oidcDiscoveryTokenFile, oidcDiscoveryCAFile)
+				return fmt.Errorf("--api-oidc-config-file %s: provider %q names %s; a provider that uses %s must set discoveryTokenFile %s and certificateAuthorityFile %s", filePath, p.Name, f, oidcDiscoveryDir, oidcDiscoveryTokenFile, oidcDiscoveryCAFile)
 			}
 		}
 	}

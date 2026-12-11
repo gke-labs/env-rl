@@ -357,6 +357,21 @@ func TestCA17ManifestOIDCDiscoveryMounts(t *testing.T) {
 			t.Errorf("manifest renders a %s; the binding uses the built-in ClusterRole", k)
 		}
 	}
+
+	// Unclean paths that clean to the discovery paths still trigger the mount and binding.
+	unclean := strings.ReplaceAll(discoveryOIDCConfig, "/var/run/secrets/ate-env-oidc/token", "/var/run/secrets//ate-env-oidc/token")
+	unclean = strings.ReplaceAll(unclean, "/var/run/secrets/ate-env-oidc/ca.crt", "/var/run/secrets/ate-env-oidc/../ate-env-oidc/ca.crt")
+	up := writeTestFile(t, dir, "oidc-unclean.yaml", unclean)
+	uout, err := runManifest(t, "--namespace=custom-ns", "--api-authz-policy-file="+policy, "--api-oidc-config-file="+up)
+	if err != nil {
+		t.Fatalf("manifest (unclean discovery paths): %v", err)
+	}
+	if vol, mount := findVolume(decodeManifestDocs(t, uout).dep.Spec.Template.Spec, "ate-env-oidc"); vol == nil || mount == nil {
+		t.Error("unclean discovery paths did not render the ate-env-oidc volume and mount")
+	}
+	if crb := manifestClusterRoleBinding(t, uout); crb == nil {
+		t.Error("unclean discovery paths did not render the ClusterRoleBinding")
+	}
 }
 
 // TestCA17ManifestNoDiscoveryForExternalIssuers: CA-17, a file whose
@@ -403,10 +418,12 @@ func TestCA17ManifestDiscoveryPathsTogether(t *testing.T) {
 	policy := writeTestFile(t, t.TempDir(), "policy.yaml", authnPolicy)
 	const head = "jwtProviders:\n  - name: cluster\n    issuer: https://kubernetes.default.svc.cluster.local\n    audiences: [ate-env-api]\n"
 	for name, files := range map[string]string{
-		"token with another CA":   "    certificateAuthorityFile: /etc/oidc/ca.crt\n    discoveryTokenFile: /var/run/secrets/ate-env-oidc/token\n",
-		"CA without token":        "    certificateAuthorityFile: /var/run/secrets/ate-env-oidc/ca.crt\n",
-		"CA with another token":   "    certificateAuthorityFile: /var/run/secrets/ate-env-oidc/ca.crt\n    discoveryTokenFile: /etc/oidc/token\n",
-		"other file in directory": "    certificateAuthorityFile: /var/run/secrets/ate-env-oidc/other.pem\n",
+		"token with another CA":         "    certificateAuthorityFile: /etc/oidc/ca.crt\n    discoveryTokenFile: /var/run/secrets/ate-env-oidc/token\n",
+		"CA without token":              "    certificateAuthorityFile: /var/run/secrets/ate-env-oidc/ca.crt\n",
+		"CA with another token":         "    certificateAuthorityFile: /var/run/secrets/ate-env-oidc/ca.crt\n    discoveryTokenFile: /etc/oidc/token\n",
+		"other file in directory":       "    certificateAuthorityFile: /var/run/secrets/ate-env-oidc/other.pem\n",
+		"unclean token with another CA": "    certificateAuthorityFile: /etc/oidc/ca.crt\n    discoveryTokenFile: /var/run/secrets//ate-env-oidc/token\n",
+		"unclean other file in dir":     "    certificateAuthorityFile: /var/run/secrets/ate-env-oidc/../ate-env-oidc/other.pem\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := writeTestFile(t, t.TempDir(), "oidc.yaml", head+files)

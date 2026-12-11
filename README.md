@@ -1084,9 +1084,11 @@ also mounts a projected ServiceAccount token of `ate-env-api` there and the name
 `kube-root-ca.crt` at `/var/run/secrets/ate-env-oidc/ca.crt`, and renders the ClusterRoleBinding
 `<namespace>:ate-env-api-issuer-discovery` of the built-in ClusterRole
 `system:service-account-issuer-discovery` to the `ate-env-api` ServiceAccount. The API server
-serves its discovery document and keys only to callers with that role. A file whose providers do
-not name that path gets neither the mounts nor the binding. A provider that names one of the two
-files without the other, or another file in that directory, is an error. On GKE the issuer is
+serves its discovery document and keys only to callers with that role; stock Kubernetes already
+binds it to `system:serviceaccounts`, and this binding covers clusters that removed that default
+binding. A file whose providers do not name that path gets neither the mounts nor the binding. A
+provider that names one of the two files without the other, or another file in that directory, is
+an error. On GKE the issuer is
 `https://container.googleapis.com/v1/projects/<project>/locations/<location>/clusters/<cluster>`,
 which serves its keys publicly: name it without `certificateAuthorityFile` or
 `discoveryTokenFile`.
@@ -1099,12 +1101,13 @@ Limits:
 
 - `--api-oidc-config-file` fails with `--network-policy`, because the NetworkPolicy of section 7 has
   no egress to the issuers, and every OIDC token would fail.
-- `ate-env manifest` mounts only the discovery paths above. A provider that names another
+- `ate-env manifest` mounts only the cleaned discovery paths under `/var/run/secrets/ate-env-oidc`
+  above (not the `/run/secrets/ate-env-oidc` symlink alias). A provider that names another
   `certificateAuthorityFile` or `discoveryTokenFile` needs that file mounted by hand, and its
   tokens fail until it exists.
 - Turning `--api-oidc-config-file` off later leaves the objects:
-  `kubectl -n ate-env delete configmap ate-env-api-oidc-config` and
-  `kubectl delete clusterrolebinding ate-env:ate-env-api-issuer-discovery`.
+  `kubectl -n <namespace> delete configmap ate-env-api-oidc-config` and
+  `kubectl delete clusterrolebinding <namespace>:ate-env-api-issuer-discovery`.
 
 A deployment made without `ate-env manifest` mounts the files itself and sets `ate-env-api`
 `-tls-client-ca-file` or `-oidc-config-file`.
@@ -1290,7 +1293,7 @@ Available Commands:
 Flags:
       --api-allowed-hosts strings                   extra host names that HTTP clients may use to reach ate-env-api, e.g. an internal load balancer name (a leading *. allows the names below it); the Service's in-cluster names, in the cluster's own DNS domain, IP addresses and localhost are always allowed
       --api-authz-policy-file string                local YAML or JSON file with the per-caller authorization policy of ate-env-api (bindings of members to atespaces). The manifest checks it as ate-env-api does at start, carries it in the ConfigMap ate-env-api-authz-policy, mounts it read-only as a directory without subPath, and passes -authz-policy-file. It adds no pod annotation: ate-env-api reloads the file when the kubelet updates the ConfigMap. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. When binding other atespaces, also widen --list-environments-atespaces and --port-proxy-atespaces. Turning it off later leaves the object: kubectl -n <namespace> delete configmap ate-env-api-authz-policy. Limits: docs/security/threat-model.md
-      --api-client-ca string                        trust bundle for the client certificates of ate-env-api's callers: podidentity projects the podidentity.podcert.ate.dev/identity ClusterTrustBundle and passes it to -tls-client-ca-file, so a caller pod that presents its pod identity certificate authenticates as mtls:<its SPIFFE ID>. Needs --api-tls podcert or secret and --api-authz-policy-file. Empty (the default) turns mTLS off
+      --api-client-ca string                        trust bundle for the client certificates of ate-env-api's callers: podidentity projects the podidentity.podcert.ate.dev/identity ClusterTrustBundle and passes it to -tls-client-ca-file, so a caller pod that presents its pod identity certificate authenticates as mtls:<its SPIFFE ID>. Needs --api-tls podcert or secret and --api-authz-policy-file. Omit it (the default) to leave mTLS off
       --api-image string                            digest-pinned ate-env-api image for the API service; it must run as a numeric non-root uid, or the pod fails at container create (runAsNonRoot) (required: this ate-env was built from source; release binaries default to the image published with the release, see docs/release.md)
       --api-oidc-config-file string                 local YAML file of OIDC providers for ate-env-api (jwtProviders: name, issuer, audiences, certificateAuthorityFile, discoveryTokenFile). The manifest checks it as ate-env-api does at start, fetches no discovery document, carries it in the ConfigMap ate-env-api-oidc-config, mounts it read-only, passes -oidc-config-file, and puts its SHA-256 in the pod annotation ate-env.dev/oidc-config-sha256, because ate-env-api reads the file once at start: a changed file restarts the pods. A provider whose discoveryTokenFile is /var/run/secrets/ate-env-oidc/token also gets a projected ServiceAccount token there, the namespace's kube-root-ca.crt at /var/run/secrets/ate-env-oidc/ca.crt, and a ClusterRoleBinding of system:service-account-issuer-discovery to the ate-env-api ServiceAccount, for an issuer that the cluster's API server serves; such a provider must name both files. Needs --api-authz-policy-file, and refuses --insecure-no-auth and --network-policy. Turning it off later leaves the objects: kubectl -n <namespace> delete configmap ate-env-api-oidc-config, and kubectl delete clusterrolebinding <namespace>:ate-env-api-issuer-discovery
       --api-port int32                              port the ate-env-api service listens on (default 7777)
