@@ -116,8 +116,9 @@ def _detect_kubectl_context() -> str:
 def _default_tls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, port: int) -> str:
     """The endpoint for the port-forward of an ate-env-api with no endpoint
     set: for a deployment that serves TLS (the manifest's default), https://
-    with the servicedns trust bundle and the Service's name in the
-    SUBSTRATE_ENV_TLS_* variables, which the CLI reads too."""
+    with the servicedns trust bundle and the Service's name in any unset
+    SUBSTRATE_ENV_TLS_* variables, preserving pre-set values (for example
+    against an --api-tls=secret deployment)."""
     ns = os.environ.get("NAMESPACE", "ate-env")
     ctx = _detect_kubectl_context()
     args = lib.run(
@@ -128,10 +129,12 @@ def _default_tls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, port: int) -> 
         return f"127.0.0.1:{port}"
     import e2e
 
-    ca = tmp_path / "ca.pem"
-    ca.write_text(e2e.servicedns_trust_bundle(SimpleNamespace(context=ctx)))
-    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(ca))
-    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", e2e.api_server_name(ns))
+    if not os.environ.get("SUBSTRATE_ENV_TLS_CA_FILE", "").strip():
+        ca = tmp_path / "ca.pem"
+        ca.write_text(e2e.servicedns_trust_bundle(SimpleNamespace(context=ctx)))
+        monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(ca))
+    if not os.environ.get("SUBSTRATE_ENV_TLS_SERVER_NAME", "").strip():
+        monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", e2e.api_server_name(ns))
     return f"https://127.0.0.1:{port}"
 
 

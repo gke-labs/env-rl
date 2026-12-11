@@ -19,6 +19,7 @@ the TLS plumbing of CA-19, and the OIDC and policy check CA-21."""
 
 import contextlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -942,3 +943,70 @@ def test_ca19_hosts_entry_uses_sudo_and_fails_loudly(monkeypatch, tmp_path):
     monkeypatch.setattr(e2e.shutil, "which", lambda name: None)
     with pytest.raises(RuntimeError, match="no sudo"), e2e.hosts_entry("ate-env-api.ns.svc", hosts):
         pass
+
+
+def test_ca19_smoke_default_tls_preserves_preset_env(monkeypatch, tmp_path):
+    import test_smoke as smoke
+
+    pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    deploy_args = {"stdout": "-tls-cert-file=/run/tls/tls.crt -tls-key-file=/run/tls/tls.key"}
+    bundle_calls = []
+
+    def fake_run(*argv, **_kw):
+        return subprocess.CompletedProcess(list(argv), 0, stdout=deploy_args["stdout"], stderr="")
+
+    def fake_bundle(target):
+        bundle_calls.append(target.context)
+        return pem
+
+    monkeypatch.setattr(smoke.lib, "run", fake_run)
+    monkeypatch.setattr(e2e, "servicedns_trust_bundle", fake_bundle)
+    monkeypatch.setenv("KUBECTL_CONTEXT", "kind-test")
+    monkeypatch.setenv("NAMESPACE", "team-a")
+
+    # Plaintext deployment: returns bare host:port without touching TLS vars.
+    deploy_args["stdout"] = "-insecure-plaintext"
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_CA_FILE", raising=False)
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_SERVER_NAME", raising=False)
+    assert smoke._default_tls(monkeypatch, tmp_path / "plain", 17777) == "127.0.0.1:17777"
+    assert "SUBSTRATE_ENV_TLS_CA_FILE" not in os.environ
+    assert "SUBSTRATE_ENV_TLS_SERVER_NAME" not in os.environ
+    assert bundle_calls == []
+
+    # TLS deployment with no pre-set TLS vars: populates both from servicedns.
+    deploy_args["stdout"] = "-tls-cert-file=/run/tls/tls.crt"
+    d1 = tmp_path / "defaults"
+    d1.mkdir()
+    assert smoke._default_tls(monkeypatch, d1, 17777) == "https://127.0.0.1:17777"
+    assert Path(os.environ["SUBSTRATE_ENV_TLS_CA_FILE"]).read_text() == pem
+    assert os.environ["SUBSTRATE_ENV_TLS_SERVER_NAME"] == "ate-env-api.team-a.svc"
+    assert bundle_calls == ["kind-test"]
+
+    # TLS deployment (--api-tls=secret) with both pre-set: keeps both and skips cluster bundle lookup.
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", "/custom/ca.pem")
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", "api.custom.example")
+    d2 = tmp_path / "preset-both"
+    d2.mkdir()
+    assert smoke._default_tls(monkeypatch, d2, 18888) == "https://127.0.0.1:18888"
+    assert os.environ["SUBSTRATE_ENV_TLS_CA_FILE"] == "/custom/ca.pem"
+    assert os.environ["SUBSTRATE_ENV_TLS_SERVER_NAME"] == "api.custom.example"
+    assert bundle_calls == ["kind-test"]
+
+    # Pre-set CA only: preserves CA (no bundle fetch) and defaults server name.
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_SERVER_NAME")
+    d3 = tmp_path / "preset-ca"
+    d3.mkdir()
+    assert smoke._default_tls(monkeypatch, d3, 18888) == "https://127.0.0.1:18888"
+    assert os.environ["SUBSTRATE_ENV_TLS_CA_FILE"] == "/custom/ca.pem"
+    assert os.environ["SUBSTRATE_ENV_TLS_SERVER_NAME"] == "ate-env-api.team-a.svc"
+    assert bundle_calls == ["kind-test"]
+
+    # Pre-set server name only: preserves server name and fetches servicedns bundle.
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_CA_FILE")
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", "api.custom.example")
+    d4 = tmp_path / "preset-name"
+    d4.mkdir()
+    assert smoke._default_tls(monkeypatch, d4, 18888) == "https://127.0.0.1:18888"
+    assert Path(os.environ["SUBSTRATE_ENV_TLS_CA_FILE"]).read_text() == pem
+    assert os.environ["SUBSTRATE_ENV_TLS_SERVER_NAME"] == "api.custom.example"
+    assert bundle_calls == ["kind-test", "kind-test"]

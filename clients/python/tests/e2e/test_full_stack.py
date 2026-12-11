@@ -47,6 +47,7 @@ import os
 import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -183,13 +184,19 @@ def _http_get(
         return e.code, e.read()
 
 
+def _ws_target(target: str) -> tuple[str, int, str]:
+    """Return (host, port, host_header) for target, a host:port or http(s):// URL."""
+    trimmed = target.strip()
+    parsed = urllib.parse.urlsplit(trimmed if "://" in trimmed else f"http://{trimmed}")
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    return host, port, parsed.netloc
+
+
 def _ws_connect(
     target: str, path: str, auth_header: str | None = None
 ) -> tuple[int, socket.socket]:
-    host_port = _host_port(target)
-    host, _, port_str = host_port.rpartition(":")
-    host = host.strip("[]") or "127.0.0.1"
-    port = int(port_str) if port_str else 80
+    host, port, host_port = _ws_target(target)
     s = socket.create_connection((host, port), timeout=10)
     if ctx := tls_context_from_env(target):
         try:
