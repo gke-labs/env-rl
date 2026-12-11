@@ -20,6 +20,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -37,6 +38,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/benchmarking/job"
 	"github.com/agent-substrate/env/internal/benchmarking/measure"
 	"github.com/agent-substrate/env/internal/benchmarking/schema"
@@ -591,6 +593,7 @@ func measureCmd(args []string, stderr io.Writer) error {
 	outPath := fs.String("out", "", "Output measurements.json path (defaults to <dest>/measurements.json or measurements.json).")
 	k8sCollect := fs.Bool("k8s", false, "Collect Kubernetes node/pod/metrics.k8s.io and Substrate telemetry.")
 	ateEndpoint := fs.String("ate-endpoint", "", "Optional Substrate ate-api gRPC endpoint for ListActors/GetActorTemplate.")
+	ateapiTLS := addAteapiTLSFlags(fs)
 	atespace := fs.String("atespace", "ate-env", "Substrate atespace for K8s/actor telemetry.")
 	baseTemplate := fs.String("base-template", "default-template", "Base actor template name.")
 	clusterName := fs.String("cluster", "", "Optional cluster name override for system_description.json.")
@@ -612,6 +615,13 @@ func measureCmd(args []string, stderr io.Writer) error {
 	fs.Var(&pluginCmds, "plugin-cmd", "Ad-hoc diagnostic command plugin in name=cmd format (repeatable).")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	var ateTLS *tls.Config
+	if *ateEndpoint != "" {
+		var err error
+		if ateTLS, err = ateapiTLS.config(fs); err != nil {
+			return err
+		}
 	}
 	if *restoreLog == "" && *restoreTimings != "" {
 		*restoreLog = *restoreTimings
@@ -735,6 +745,7 @@ func measureCmd(args []string, stderr io.Writer) error {
 			Atespace:     *atespace,
 			BaseTemplate: *baseTemplate,
 			ATEEndpoint:  *ateEndpoint,
+			ATETLSConfig: ateTLS,
 			Kube:         measureKubeRunner,
 		},
 		Plugins: plugins,
@@ -827,9 +838,39 @@ func measureWindow(destDir, startFlag, endFlag string) (time.Time, time.Time, er
 	return start, end, nil
 }
 
+// ateapiTLSFlags are the flags of bench measure and bench reap for the TLS
+// of their connection to Substrate's control plane. They match the flags of
+// swebench-loader run -access direct.
+type ateapiTLSFlags struct {
+	caFile, serverName *string
+	skipVerify         *bool
+}
+
+func addAteapiTLSFlags(fs *flag.FlagSet) ateapiTLSFlags {
+	return ateapiTLSFlags{
+		caFile:     fs.String("ateapi-ca-file", "", "PEM trust bundle that signs the control plane's serving certificate (the servicedns bundle), with -ate-endpoint. Set, the connection verifies that certificate for -ateapi-server-name instead of skipping verification. The file is re-read when it changes, so a rotated CA needs no restart."),
+		serverName: fs.String("ateapi-server-name", ate.DefaultControlServerName, "Name the control plane's serving certificate must carry, whatever address -ate-endpoint dials; used with -ateapi-ca-file."),
+		skipVerify: fs.Bool("ateapi-skip-verify", true, "Skip TLS certificate verification on the connection to -ate-endpoint; ignored with -ateapi-ca-file, and an error when set to true next to it."),
+	}
+}
+
+// config returns the TLS configuration of the connection to -ate-endpoint:
+// the one of ate.ControlTLSConfig with -ateapi-ca-file, and otherwise one
+// that follows -ateapi-skip-verify.
+func (f ateapiTLSFlags) config(fs *flag.FlagSet) (*tls.Config, error) {
+	cfg, err := ate.ControlTLSConfig(fs, "ateapi-skip-verify", *f.caFile, *f.serverName)
+	if err != nil {
+		return nil, fmt.Errorf("control plane TLS: %w", err)
+	}
+	if cfg == nil {
+		cfg = &tls.Config{InsecureSkipVerify: *f.skipVerify}
+	}
+	return cfg, nil
+}
+
 // dialReaper opens the server-queried reaper reapCmd uses; tests replace it.
-var dialReaper = func(endpoint string) (sut.LiveResourceListerDeleter, func() error, error) {
-	reaper, closeFn, err := sut.DialATEClusterReaper(endpoint)
+var dialReaper = func(endpoint string, tlsConfig *tls.Config) (sut.LiveResourceListerDeleter, func() error, error) {
+	reaper, closeFn, err := sut.DialATEClusterReaper(endpoint, tlsConfig)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -840,6 +881,7 @@ func reapCmd(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("reap", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	ateEndpoint := fs.String("ate-endpoint", "", "Substrate ate-api endpoint for server-queried reap.")
+	ateapiTLS := addAteapiTLSFlags(fs)
 	atespace := fs.String("atespace", "ate-env", "Atespace to reap.")
 	prefix := fs.String("prefix", "", "Run ID prefix to reap.")
 	timeout := fs.Duration("timeout", 2*time.Minute, "Reap timeout.")
@@ -852,7 +894,11 @@ func reapCmd(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "reap: no -ate-endpoint specified, 0 remaining\n")
 		return nil
 	}
-	reaper, closeFn, err := dialReaper(*ateEndpoint)
+	tlsConfig, err := ateapiTLS.config(fs)
+	if err != nil {
+		return err
+	}
+	reaper, closeFn, err := dialReaper(*ateEndpoint, tlsConfig)
 	if err != nil {
 		return err
 	}

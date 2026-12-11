@@ -198,6 +198,14 @@ count of worker pods and `parked_sandboxes` is `0`. `bench reap` exits `1` and w
 with `ok: false` to `events/reap.jsonl`. Thus the steps above do not pass `-ate-endpoint`, and step 4
 lists the leftover actors with `kubectl ate`.
 
+Both subcommands skip verification of the `ateapi` certificate by default.
+`-ateapi-ca-file PATH` verifies it against a PEM trust bundle (the servicedns bundle) for
+`-ateapi-server-name` (default `api.ate-system.svc`, the only name on that certificate), whatever
+address `-ate-endpoint` dials. The bundle is re-read when it changes. A bad bundle, or
+`-ateapi-skip-verify=true` next to it, fails before the dial. `-ateapi-skip-verify=false` without a
+bundle verifies against the system roots. The flags match `swebench-loader run -access direct`
+(`SL-24`, `SL-25`).
+
 `bench measure -interval` exits non-zero when every sample failed (a scrape
 that never answered), so a broken sampler does not pass as a quiet run; a
 sample that fails here and there is reported on stderr and skipped.

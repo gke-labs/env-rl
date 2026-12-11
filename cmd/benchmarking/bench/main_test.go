@@ -849,7 +849,7 @@ func TestReapCmdTrimsPrefixDashFromRunID(t *testing.T) {
 	dir := t.TempDir()
 	fake := &fakeLiveReaper{live: map[string]bool{"run-0": true, "run-1": true, "other-0": true}}
 	origDial := dialReaper
-	dialReaper = func(string) (sut.LiveResourceListerDeleter, func() error, error) {
+	dialReaper = func(string, *tls.Config) (sut.LiveResourceListerDeleter, func() error, error) {
 		return fake, func() error { return nil }, nil
 	}
 	t.Cleanup(func() { dialReaper = origDial })

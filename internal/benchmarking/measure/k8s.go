@@ -47,12 +47,15 @@ func (defaultKubeRunner) Run(ctx context.Context, args ...string) ([]byte, error
 
 // K8sCollectOptions configures Kubernetes and Substrate control-plane telemetry collection.
 type K8sCollectOptions struct {
-	Cluster          string
-	Backend          string
-	Access           string
-	Atespace         string
-	BaseTemplate     string
-	ATEEndpoint      string
+	Cluster      string
+	Backend      string
+	Access       string
+	Atespace     string
+	BaseTemplate string
+	ATEEndpoint  string
+	// ATETLSConfig is the TLS configuration of the connection to
+	// ATEEndpoint. Nil verifies the server against the system roots.
+	ATETLSConfig     *tls.Config
 	SubstrateVersion string
 	SDKVersion       string
 	GitSHA           string
@@ -172,7 +175,7 @@ func CollectSubstrateControlMeasurements(ctx context.Context, opts K8sCollectOpt
 	ctrl := opts.Control
 	var closeCtrl func() error
 	if ctrl == nil && opts.ATEEndpoint != "" {
-		conn, derr := grpc.NewClient(opts.ATEEndpoint, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{InsecureSkipVerify: true})))
+		conn, derr := grpc.NewClient(opts.ATEEndpoint, grpc.WithTransportCredentials(credentials.NewTLS(opts.ATETLSConfig)))
 		if derr == nil {
 			ctrl = ateapipb.NewControlClient(conn)
 			closeCtrl = conn.Close
@@ -689,7 +692,7 @@ func CollectK8sClusterMeasurements(ctx context.Context, opts K8sCollectOptions) 
 	ctrl := opts.Control
 	var closeCtrl func() error
 	if ctrl == nil && opts.ATEEndpoint != "" {
-		conn, derr := grpc.NewClient(opts.ATEEndpoint, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{InsecureSkipVerify: true})))
+		conn, derr := grpc.NewClient(opts.ATEEndpoint, grpc.WithTransportCredentials(credentials.NewTLS(opts.ATETLSConfig)))
 		if derr == nil {
 			ctrl = ateapipb.NewControlClient(conn)
 			closeCtrl = conn.Close

@@ -397,7 +397,8 @@ sets it.
    always sets it. Without it, `-skip-verify` (default `true`) decides, and both log a warning when
    they skip the check. `swebench-loader run -access direct` verifies it the same way with
    `-ateapi-ca-file` and `-ateapi-server-name`. Without the bundle, `-ateapi-skip-verify` (default
-   `true`) decides, and the loader logs no warning.
+   `true`) decides, and the loader logs no warning. `bench measure -ate-endpoint` and
+   `bench reap -ate-endpoint` take the same three flags and behave as the loader.
 5. Environment creation has no quota and no rate limit. The MCP server cache and the guest
    connection pool grow with each environment.
 6. ate-env does not check the access control, the encryption or the retention of the snapshots
