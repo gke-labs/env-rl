@@ -478,6 +478,14 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `ate-env-api` `StartProcess` retries bounded pre-guest router `Unavailable`
+  errors carrying `AssignWorker prerequisite not met` (when no
+  `x-ate-env-guest-caps` guest trailer is present) up to three times with
+  jittered context-aware backoff and a forced wake probe before each retry,
+  covering `-reactive-wake=false` as well as cold and older-guest calls under
+  `-reactive-wake=true`
+  ([docs/plans/ate-env-api/acceptance-criteria.md](docs/plans/ate-env-api/acceptance-criteria.md),
+  `WF-19`, #165).
 - Python client (`ate_env_rl.Client`): targets whose normalized form starts
   with the exact lowercase prefix `dns:///` (including `http://dns:///...` and
   `https://dns:///...`) now automatically set
