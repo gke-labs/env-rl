@@ -15,10 +15,14 @@
 package apiservice
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -30,6 +34,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
 )
 
@@ -66,6 +71,12 @@ type authzBinding struct {
 // the body, an atespace that is neither a DNS label nor "*", an empty list
 // and a file with no bindings are errors.
 func parseAuthzPolicy(data []byte) (*authzPolicy, error) {
+	if err := checkSingleYAMLDoc(data); err != nil {
+		return nil, err
+	}
+	if err := checkExactAuthzKeys(data); err != nil {
+		return nil, err
+	}
 	var f authzPolicyFile
 	if err := yaml.UnmarshalStrict(data, &f); err != nil {
 		return nil, err
@@ -108,6 +119,65 @@ func parseAuthzPolicy(data []byte) (*authzPolicy, error) {
 	return p, nil
 }
 
+// checkSingleYAMLDoc reports an error when data holds more than one YAML
+// document, because sigs.k8s.io/yaml reads only the first.
+func checkSingleYAMLDoc(data []byte) error {
+	trimmed := bytes.TrimPrefix(data, []byte("\xef\xbb\xbf"))
+	r := k8syaml.NewYAMLReader(bufio.NewReader(bytes.NewReader(trimmed)))
+	if _, err := r.Read(); err != nil {
+		if err == io.EOF {
+			return nil
+		}
+		return err
+	}
+	for {
+		extra, err := r.Read()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if j, err := yaml.YAMLToJSONStrict(extra); err != nil || string(bytes.TrimSpace(j)) != "null" {
+			return errors.New("policy file holds more than one YAML document")
+		}
+	}
+}
+
+// checkExactAuthzKeys rejects keys whose case differs from the schema,
+// which encoding/json would otherwise match without case.
+func checkExactAuthzKeys(data []byte) error {
+	j, err := yaml.YAMLToJSONStrict(data)
+	if err != nil {
+		return err
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(j, &raw); err != nil {
+		return nil // let yaml.UnmarshalStrict report the type error
+	}
+	for k := range raw {
+		if k != "bindings" {
+			return fmt.Errorf("unknown field %q", k)
+		}
+	}
+	bindings, ok := raw["bindings"].([]any)
+	if !ok {
+		return nil
+	}
+	for _, item := range bindings {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		for k := range m {
+			if k != "members" && k != "atespaces" {
+				return fmt.Errorf("unknown field %q", k)
+			}
+		}
+	}
+	return nil
+}
+
 // parseAuthzMember checks one member. A member that ends in "*" matches
 // each principal that starts with the rest, which ends in ":" or "/" after
 // a non-empty mtls: or oidc: body.
@@ -119,8 +189,15 @@ func parseAuthzMember(m string) (prefix string, isPrefix bool, err error) {
 	switch {
 	case strings.HasPrefix(m, mtlsPrincipalPrefix):
 		body = m[len(mtlsPrincipalPrefix):]
+		if !strings.HasPrefix(body, spiffeSchemePrefix) || len(body) == len(spiffeSchemePrefix) || body[len(spiffeSchemePrefix)] == '/' {
+			return "", false, fmt.Errorf("member %q must name a spiffe:// URI after mtls:", m)
+		}
 	case strings.HasPrefix(m, oidcPrincipalPrefix):
 		body = m[len(oidcPrincipalPrefix):]
+		colon := strings.IndexByte(body, ':')
+		if colon <= 0 || colon == len(body)-1 {
+			return "", false, fmt.Errorf("member %q must have the form oidc:<provider>:<sub>", m)
+		}
 	default:
 		return "", false, fmt.Errorf("member %q is not token:static, anonymous, mtls:<id> or oidc:<provider>:<sub>", m)
 	}
@@ -195,6 +272,9 @@ type Authorizer struct {
 // the process before it serves (CA-7). logf logs reload failures and
 // denials.
 func NewAuthorizer(path string, logf func(format string, args ...any)) (*Authorizer, error) {
+	if logf == nil {
+		logf = log.Printf
+	}
 	fi, err := os.Stat(path)
 	if err != nil {
 		return nil, err
@@ -236,6 +316,7 @@ func (a *Authorizer) current() *authzPolicy {
 	fi, statErr := os.Stat(a.path)
 	a.mu.Lock()
 	if statErr == nil && (sameStat(a.stat, fi) || sameStat(a.bad, fi)) {
+		a.badErr = ""
 		p := a.policy
 		a.mu.Unlock()
 		return p
@@ -563,7 +644,11 @@ func (a *Authorizer) refuseHTTPPrincipal(principal, route, atespace string) erro
 // mtls: or oidc: principal gets 403 before any guest dial (CA-41).
 func (a *Authorizer) WrapMCP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		principal, _ := PrincipalFromContext(r.Context())
+		principal, ok := PrincipalFromContext(r.Context())
+		if !ok {
+			http.Error(w, "internal error: the request has no principal", http.StatusInternalServerError)
+			return
+		}
 		atespace := r.URL.Query().Get("atespace")
 		if !portproxy.IsDNSLabel(atespace) {
 			atespace = "" // not a key for the denial log

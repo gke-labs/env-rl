@@ -158,6 +158,14 @@ func TestCA7PolicyFileValidation(t *testing.T) {
 		"star alone":               "bindings: [{members: ['oidc:*'], atespaces: [a]}]\n",
 		"two stars":                "bindings: [{members: ['oidc:c:*:*'], atespaces: [a]}]\n",
 		"star on token":            "bindings: [{members: ['token:*'], atespaces: [a]}]\n",
+		"mtls without spiffe":      "bindings: [{members: ['mtls:foo'], atespaces: [a]}]\n",
+		"mtls separator only":      "bindings: [{members: ['mtls:/*'], atespaces: [a]}]\n",
+		"mtls empty trust domain":  "bindings: [{members: ['mtls:spiffe:///*'], atespaces: [a]}]\n",
+		"oidc separator only":      "bindings: [{members: ['oidc::*'], atespaces: [a]}]\n",
+		"oidc missing sub":         "bindings: [{members: ['oidc:c'], atespaces: [a]}]\n",
+		"case-wrong top field":     "Bindings: [{members: [token:static], atespaces: [a]}]\n",
+		"case-wrong binding field": "bindings: [{MEMBERS: [token:static], atespaces: [a]}]\n",
+		"second YAML document":     "bindings: [{members: [token:static], atespaces: [a]}]\n---\nbindings: []\n",
 		"atespace not a DNS label": "bindings: [{members: [token:static], atespaces: [Team_A]}]\n",
 		"atespace pattern":         "bindings: [{members: [token:static], atespaces: ['team-*']}]\n",
 		"not YAML":                 "bindings: [\n",
@@ -167,9 +175,19 @@ func TestCA7PolicyFileValidation(t *testing.T) {
 			t.Errorf("%s: parseAuthzPolicy(%q) = nil, want an error", name, v)
 		}
 	}
+	if _, err := parseAuthzPolicy([]byte("---\nbindings: [{members: [token:static], atespaces: [a]}]\n")); err != nil {
+		t.Errorf("leading --- in single document = %v, want nil", err)
+	}
 	if _, err := NewAuthorizer(filepath.Join(t.TempDir(), "missing.yaml"), t.Logf); err == nil {
 		t.Error("NewAuthorizer of a missing file = nil error")
 	}
+	okPath := filepath.Join(t.TempDir(), "ok.yaml")
+	writePolicy(t, okPath, "bindings: [{members: [token:static], atespaces: [a]}]\n")
+	nilLogAuthz, err := NewAuthorizer(okPath, nil)
+	if err != nil {
+		t.Fatalf("NewAuthorizer with nil logf: %v", err)
+	}
+	nilLogAuthz.logDenial(PrincipalAnonymous, "m", "a")
 	path := filepath.Join(t.TempDir(), "bad.yaml")
 	writePolicy(t, path, invalid["star alone"])
 	if _, err := NewAuthorizer(path, t.Logf); err == nil {
@@ -183,6 +201,8 @@ func TestCA7PrefixMemberMatch(t *testing.T) {
 	p, err := parseAuthzPolicy([]byte(`bindings:
   - members: ["oidc:c:team-a:*", "mtls:spiffe://td/ns/a/*", "token:static"]
     atespaces: [team-a]
+  - members: ["oidc:d:team-a:*", anonymous]
+    atespaces: [team-a]
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -192,16 +212,19 @@ func TestCA7PrefixMemberMatch(t *testing.T) {
 		"oidc:c:team-a:x:y":              true,
 		"oidc:c:team-admin":              false,
 		"oidc:c:team-a":                  false,
-		"oidc:d:team-a:x":                false,
+		"oidc:d:team-a:x":                true,
 		"mtls:spiffe://td/ns/a/sa/train": true,
 		"mtls:spiffe://td/ns/ab/sa/x":    false,
 		"mtls:spiffe://td/ns/a":          false,
 		"token:static":                   true,
 		"token:staticx":                  false,
-		"anonymous":                      false,
+		"anonymous":                      true,
 	} {
 		if got := p.allows(principal, "team-a"); got != want {
 			t.Errorf("allows(%q, team-a) = %v, want %v", principal, got, want)
+		}
+		if got := p.names(principal); got != want {
+			t.Errorf("names(%q) = %v, want %v", principal, got, want)
 		}
 		if p.allows(principal, "team-b") {
 			t.Errorf("allows(%q, team-b) = true, want false", principal)
@@ -728,6 +751,32 @@ func TestCA40InvalidReloadLogsOncePerChange(t *testing.T) {
 	if n := logs.count(reload); n != 4 {
 		t.Errorf("after a change read by concurrent requests: %d log lines, want 4", n)
 	}
+	// Restoring the exact same file stat (e.g. symlink swap back) clears the
+	// remembered open error, so a second removal logs again.
+	writePolicy(t, path, "bindings: [{members: [token:static], atespaces: [team-a]}]\n")
+	calls()
+	saved := filepath.Join(filepath.Dir(path), "saved.yaml")
+	if err := os.Link(path, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	calls()
+	if n := logs.count(reload); n != 5 {
+		t.Errorf("after first removal: %d log lines, want 5", n)
+	}
+	if err := os.Link(saved, path); err != nil {
+		t.Fatal(err)
+	}
+	calls()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	calls()
+	if n := logs.count(reload); n != 6 {
+		t.Errorf("after removal, same-stat restore, and second removal: %d log lines, want 6", n)
+	}
 }
 
 // TestDenialLogBounded checks that the denial log keeps at most
@@ -747,10 +796,11 @@ func TestDenialLogBounded(t *testing.T) {
 	}
 }
 
-// streamStub serves StreamProcessOutput and WarmImage: each sends one
-// message, waits for release, and sends one more.
+// streamStub serves StreamProcessOutput, ReadFile and WarmImage: each sends
+// one message, waits for release, and sends one more.
 type streamStub struct {
 	ateenvv1alpha.UnimplementedProcessServiceServer
+	ateenvv1alpha.UnimplementedFileSystemServiceServer
 	ateenvv1alpha.UnimplementedEnvironmentServiceServer
 	release chan struct{}
 }
@@ -761,6 +811,18 @@ func (s *streamStub) StreamProcessOutput(_ *ateenvv1alpha.StreamProcessOutputReq
 			<-s.release
 		}
 		if err := stream.Send(&ateenvv1alpha.ProcessOutput{}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *streamStub) ReadFile(_ *ateenvv1alpha.ReadFileRequest, stream grpc.ServerStreamingServer[ateenvv1alpha.ReadFileResponse]) error {
+	for i := range 2 {
+		if i == 1 {
+			<-s.release
+		}
+		if err := stream.Send(&ateenvv1alpha.ReadFileResponse{}); err != nil {
 			return err
 		}
 	}
@@ -797,6 +859,14 @@ func TestCA38OpenStreamOutlivesBindingRemoval(t *testing.T) {
 			}
 			return func() error { _, err := s.Recv(); return err }, nil
 		}},
+		{"ReadFile", func(ctx context.Context, conn *grpc.ClientConn) (func() error, error) {
+			ctx = metadata.AppendToOutgoingContext(ctx, "x-env-id", "e1", "x-env-atespace", "team-a")
+			s, err := ateenvv1alpha.NewFileSystemServiceClient(conn).ReadFile(ctx, &ateenvv1alpha.ReadFileRequest{Path: "/x"})
+			if err != nil {
+				return nil, err
+			}
+			return func() error { _, err := s.Recv(); return err }, nil
+		}},
 		{"WarmImage", func(ctx context.Context, conn *grpc.ClientConn) (func() error, error) {
 			s, err := ateenvv1alpha.NewEnvironmentServiceClient(conn).WarmImage(ctx, &ateenvv1alpha.WarmImageRequest{Atespace: "team-a"})
 			if err != nil {
@@ -814,6 +884,7 @@ func TestCA38OpenStreamOutlivesBindingRemoval(t *testing.T) {
 				}, a.StreamInterceptor()),
 			)
 			ateenvv1alpha.RegisterProcessServiceServer(gs, stub)
+			ateenvv1alpha.RegisterFileSystemServiceServer(gs, stub)
 			ateenvv1alpha.RegisterEnvironmentServiceServer(gs, stub)
 			lis, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
@@ -881,5 +952,12 @@ func TestCA41RefusesCertAndOIDCPrincipals(t *testing.T) {
 		if err := a.AuthorizePortProxy(principal, "team-a"); (err != nil) != refused {
 			t.Errorf("AuthorizePortProxy(%s) = %v, refused = %v", principal, err, refused)
 		}
+	}
+	// WrapMCP fails closed (500) when no principal is in context.
+	ran = false
+	w := httptest.NewRecorder()
+	mcp.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1alpha/envs/e1/mcp?atespace=team-a", nil))
+	if w.Code != http.StatusInternalServerError || ran {
+		t.Errorf("MCP without principal: status %d, handler ran %v; want 500 and no handler", w.Code, ran)
 	}
 }

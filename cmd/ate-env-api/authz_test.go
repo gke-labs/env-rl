@@ -32,7 +32,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 // trainerPolicy binds the test certificate's principal and the static token
@@ -194,6 +196,31 @@ func TestCA41MCPRefusesCertAndOIDCBeforePolicyCheck(t *testing.T) {
 			t.Errorf("GetServerInfo as mtls:%s: %v, want %v", id, err, want)
 		}
 	}
+
+	// Stream interceptor through main denies an unbound certificate before
+	// dialing the router, and authz runs before unknown-field rejection.
+	unboundTLS := m.tlsWith(t, m.clientCA.ClientBundle(t, "spiffe://cluster.local/ns/rl/sa/x"))
+	uconn, err := grpc.NewClient(m.addr, grpc.WithTransportCredentials(credentials.NewTLS(unboundTLS)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uconn.Close()
+	rctx := metadata.AppendToOutgoingContext(context.Background(), "x-env-id", "env1")
+	stream, err := ateenvv1alpha.NewFileSystemServiceClient(uconn).ReadFile(rctx, &ateenvv1alpha.ReadFileRequest{Path: "/etc/hosts"})
+	if err == nil {
+		_, err = stream.Recv()
+	}
+	if status.Code(err) != codes.PermissionDenied {
+		t.Errorf("ReadFile as unbound cert: %v, want PermissionDenied", err)
+	}
+	unknownReq := &ateenvv1alpha.GetServerInfoRequest{}
+	unknownReq.ProtoReflect().SetUnknown(protowire.AppendVarint(protowire.AppendTag(nil, 99, protowire.VarintType), 1))
+	if _, err := ateenvv1alpha.NewEnvironmentServiceClient(uconn).GetServerInfo(context.Background(), unknownReq); status.Code(err) != codes.PermissionDenied {
+		t.Errorf("GetServerInfo with unknown field as unbound cert: %v, want PermissionDenied before unknownfields", err)
+	}
+	if n := m.router.AcceptedConns(); n != 0 {
+		t.Errorf("the router accepted %d connection(s), want 0", n)
+	}
 }
 
 // TestCA41PortProxyRefusesCertAndOIDCBeforePolicyCheck checks CA-41 for the
@@ -218,6 +245,13 @@ func TestCA41PortProxyRefusesCertAndOIDCBeforePolicyCheck(t *testing.T) {
 		if got := m.httpStatus(t, trainer, http.MethodGet, f.path, f.host, "", f.header); got != http.StatusForbidden {
 			t.Errorf("%s with a bound certificate = %d, want 403", f.name, got)
 		}
+		wsHeader := map[string]string{"Connection": "Upgrade", "Upgrade": "websocket"}
+		for k, v := range f.header {
+			wsHeader[k] = v
+		}
+		if got := m.httpStatus(t, trainer, http.MethodGet, f.path, f.host, "", wsHeader); got != http.StatusForbidden {
+			t.Errorf("%s WebSocket upgrade with a bound certificate = %d, want 403", f.name, got)
+		}
 	}
 	if n := m.router.AcceptedConns(); n != 0 {
 		t.Errorf("the router accepted %d connection(s) for refused requests, want 0", n)
@@ -236,5 +270,71 @@ func TestCA41PortProxyRefusesCertAndOIDCBeforePolicyCheck(t *testing.T) {
 	}
 	if n := len(m.daemonSaw()); n != len(forms) {
 		t.Errorf("the daemon got %d request(s) with the static token, want %d", n, len(forms))
+	}
+}
+
+// TestCA8ExtraServiceDeniedByServerOptions checks CA-8: a gRPC service
+// registered next to apisvc.Register on grpcServerOptions is denied when
+// authzRules has no entry for its methods.
+func TestCA8ExtraServiceDeniedByServerOptions(t *testing.T) {
+	policy := testcerts.WriteFile(t, t.TempDir(), "policy.yaml", []byte("bindings: [{members: [anonymous], atespaces: ['*']}]\n"))
+	authz, err := apiservice.NewAuthorizer(policy, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := grpc.NewServer(grpcServerOptions(apiservice.NewAuthenticator(nil, false), authz, nil, false)...)
+	type extraSvc interface{}
+	unaryRan, streamRan := false, false
+	srv.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "extra.v1.Health",
+		HandlerType: (*extraSvc)(nil),
+		Methods: []grpc.MethodDesc{{
+			MethodName: "Check",
+			Handler: func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
+				req := new(ateenvv1alpha.GetServerInfoRequest)
+				if err := dec(req); err != nil {
+					return nil, err
+				}
+				if interceptor != nil {
+					info := &grpc.UnaryServerInfo{Server: srv, FullMethod: "/extra.v1.Health/Check"}
+					return interceptor(ctx, req, info, func(context.Context, any) (any, error) {
+						unaryRan = true
+						return &ateenvv1alpha.GetServerInfoRequest{}, nil
+					})
+				}
+				unaryRan = true
+				return &ateenvv1alpha.GetServerInfoRequest{}, nil
+			},
+		}},
+		Streams: []grpc.StreamDesc{{
+			StreamName: "Watch",
+			Handler: func(any, grpc.ServerStream) error {
+				streamRan = true
+				return nil
+			},
+			ServerStreams: true,
+		}},
+	}, struct{}{})
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go srv.Serve(lis)
+	defer srv.Stop()
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	err = conn.Invoke(context.Background(), "/extra.v1.Health/Check", &ateenvv1alpha.GetServerInfoRequest{}, &ateenvv1alpha.GetServerInfoRequest{})
+	if status.Code(err) != codes.PermissionDenied || unaryRan {
+		t.Errorf("extra unary service: err = %v, ran = %v; want PermissionDenied and no handler", err, unaryRan)
+	}
+	s, err := conn.NewStream(context.Background(), &grpc.StreamDesc{StreamName: "Watch", ServerStreams: true}, "/extra.v1.Health/Watch")
+	if err == nil {
+		err = s.RecvMsg(&ateenvv1alpha.GetServerInfoRequest{})
+	}
+	if status.Code(err) != codes.PermissionDenied || streamRan {
+		t.Errorf("extra stream service: err = %v, ran = %v; want PermissionDenied and no handler", err, streamRan)
 	}
 }
