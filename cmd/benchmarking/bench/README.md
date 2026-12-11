@@ -51,6 +51,14 @@ subcommand communicates through a single artifact directory (`-dest "$ARTIFACT_D
 | `bench upload` | Validate, then copy `$ARTIFACT_DIR` to `gs://<bucket>/<folder>/` |
 | `bench compare` | Diff two or more `report.json` files or artifact directories side-by-side |
 
+`bench prewarm` is the one subcommand that calls `ate-env-api`. An `https://`
+`-endpoint` dials TLS with the system roots. `-tls-ca-file PATH` replaces them
+with a PEM trust bundle, and `-tls-server-name NAME` is the name the
+certificate must hold instead of the endpoint's host, for example
+`ate-env-api.ate-env.svc` over a port-forward. Either flag with an `http://` or
+bare `host:port` `-endpoint` is an error that names `https://` (`CA-12`). Like
+`swebench-loader`, it does not read the `SUBSTRATE_ENV_TLS_*` variables.
+
 ### 1. Synthetic / Scenario-Driven Run
 
 ```bash

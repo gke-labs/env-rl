@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/agent-substrate/env/internal/benchmarking/swebench"
 	"github.com/agent-substrate/env/internal/internaltest/testcerts"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
@@ -114,7 +115,7 @@ func TestCA12SWEBenchLoaderTLSFlags(t *testing.T) {
 		t.Fatalf("no CreateEnvironment over TLS with a certificate the bundle verifies for -tls-server-name (runCmd: %v)", err)
 	}
 
-	// apiTLSConfig verifies against the bundle for the name, or for the
+	// swebench.APITLSConfig verifies against the bundle for the name, or for the
 	// host of the endpoint without -tls-server-name, or against the system
 	// roots without -tls-ca-file.
 	handshake := func(t *testing.T, cert tls.Certificate, cfg *tls.Config) error {
@@ -150,7 +151,7 @@ func TestCA12SWEBenchLoaderTLSFlags(t *testing.T) {
 		{"system roots", ca.Server(t, name), "", name, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := apiTLSConfig(tc.ca, tc.server, "https://127.0.0.1:7777")
+			cfg, err := swebench.APITLSConfig(tc.ca, tc.server, "https://127.0.0.1:7777")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -163,8 +164,8 @@ func TestCA12SWEBenchLoaderTLSFlags(t *testing.T) {
 			}
 		})
 	}
-	if cfg, err := apiTLSConfig("", "", "127.0.0.1:7777"); cfg != nil || err != nil {
-		t.Errorf("apiTLSConfig with no flags = %v, %v; want nil, nil", cfg, err)
+	if cfg, err := swebench.APITLSConfig("", "", "127.0.0.1:7777"); cfg != nil || err != nil {
+		t.Errorf("swebench.APITLSConfig with no flags = %v, %v; want nil, nil", cfg, err)
 	}
 	for _, tc := range []struct {
 		name     string

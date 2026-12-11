@@ -28,6 +28,7 @@ import (
 	env "github.com/agent-substrate/env/clients/go"
 	"github.com/agent-substrate/env/internal/apiservice"
 	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/agent-substrate/env/internal/routertls"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"golang.org/x/time/rate"
 	"google.golang.org/grpc/codes"
@@ -208,6 +209,26 @@ type EnvBackendOption func(*EnvBackend)
 // endpoint (env.ClientOptions.TLSConfig).
 func WithTLSConfig(cfg *tls.Config) EnvBackendOption {
 	return func(b *EnvBackend) { b.tlsConfig = cfg }
+}
+
+// The usage of -tls-ca-file and -tls-server-name, the TLS flags of the
+// client of ate-env-api in swebench-loader and bench prewarm.
+const (
+	TLSCAFileUsage     = "PEM trust bundle that signs the certificate of an https:// -endpoint (ate-env-api), instead of the system roots."
+	TLSServerNameUsage = "Name the certificate of an https:// -endpoint (ate-env-api) must hold, instead of its host."
+)
+
+// APITLSConfig returns the TLS configuration of the client of ate-env-api
+// from -tls-ca-file and -tls-server-name, or nil when neither is set. The
+// flags need an https:// endpoint.
+func APITLSConfig(caFile, serverName, endpoint string) (*tls.Config, error) {
+	if caFile == "" && serverName == "" {
+		return nil, nil
+	}
+	if !strings.HasPrefix(endpoint, "https://") {
+		return nil, fmt.Errorf("-tls-ca-file and -tls-server-name need an https:// -endpoint, got %q", endpoint)
+	}
+	return routertls.APIClientConfig(caFile, serverName, "")
 }
 
 // WithPlacement makes Create steer each image's environments into the
