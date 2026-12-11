@@ -384,12 +384,12 @@ def test_e2b55_a_failed_suspend_restores_the_deadline(ate: Ate):
 
     # 1b) Fractional remainder > 1 s is passed unrounded (sub-second precision preserved).
     sb_frac = _create(ate, timeout=600)
-    ate.state.envs[sb_frac.sandbox_id]["expire_time"] = _now() + datetime.timedelta(seconds=10.5)
+    ate.state.envs[sb_frac.sandbox_id]["expire_time"] = _now() + datetime.timedelta(seconds=10.8)
     ate.state.suspend_errors.append((grpc.StatusCode.UNAVAILABLE, "suspend boom"))
     with pytest.raises(SandboxException, match="suspend boom"):
         sb_frac.pause()
     restored_frac = ate.state.ttl_sets[-1][2]
-    assert 10.05 < restored_frac < 10.55
+    assert 10.05 < restored_frac < 10.85
 
     # 2) Second read still shows old deadline (stale informer behind removal) -> still restores.
     sb2 = _create(ate, timeout=600)

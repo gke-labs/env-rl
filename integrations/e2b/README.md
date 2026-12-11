@@ -77,8 +77,8 @@ one address: a path, a query or a user in it is an error, and only `https` has a
 | `create`, `with Sandbox.create() as s:` | Creates the environment (sending `time_to_live` when `timeout` is given on a server with `time_to_live`, with no default deadline), waits for envd's `/health`, sends `envs` with `/init`, stores `metadata` as environment labels (see [Metadata and listing](#metadata-and-listing)), and starts one process through envd as the root check. A failure, a deadline or an interrupt deletes the environment. |
 | `kill`                                  | Deletes the environment. `False` when it is gone.                                                                                                                                                  |
 | `pause`, `beta_pause`                   | On a server with `time_to_live`, removes the deadline (also when already paused) and then suspends durably, with memory; restores remaining time best effort if suspend fails. `False` when already suspended. |
-| `connect`                               | Wakes a suspended environment and returns when envd answers. On a server with `time_to_live`, extends or restores the deadline (never shortens on equal, current reads). `Sandbox.connect(sandbox_id)` works from another process. |
-| `set_timeout`                           | On a server with `time_to_live`, moves the deadline to now plus `timeout` seconds (earlier or later, also while paused). Warns on a server without `time_to_live`. |
+| `connect`                               | Wakes a suspended environment and returns when envd answers. On a server with `time_to_live`, extends or restores the deadline (never shortens on equal clocks and current reads). `Sandbox.connect(sandbox_id)` works from another process. |
+| `set_timeout`                           | On a server with `time_to_live`, sets or moves the deadline to now plus `timeout` seconds (earlier or later, also while paused). Warns on a server without `time_to_live`. |
 | `is_running`                            | Reads the environment's status first: it never wakes a suspended environment. `False` for one that is gone.                                                                                        |
 | `get_info`                              | The state, the template, `metadata` (from `EnvironmentInfo.labels`, without internal `ate-env.dev/e2b-*` keys), `started_at` (from `create_time`, or the Unix epoch when absent) and `end_at` (from `expire_time`, or `datetime.max` in UTC when there is no deadline). `cpu_count` and `memory_mb` are 0: ate-env has none of them. |
 | `Sandbox.list`, `AsyncSandbox.list`     | Returns a paginator over the environments of the configured atespace, with optional `SandboxQuery(metadata=..., state=...)`, `limit` and `next_token`; see [Metadata and listing](#metadata-and-listing).                                                       |
@@ -141,8 +141,9 @@ one address: a path, a query or a user in it is an error, and only `https` has a
     read returns, on the clock of the program: two calls at once, a read behind a write, or a clock
     that differs from the server's can keep a shorter deadline, set none, extend one that is
     already removed, leave a paused sandbox with a running deadline when `connect` and `pause()`
-    race (`get_info` shows it and a second `pause()` removes it), or make a failed `pause()`
-    restore none or another deadline.
+    race (`get_info` shows it and a second `pause()` removes it), make a failed `pause()` restore
+    none or another deadline, or omit the failure note on `pause()` when an initial stale read
+    showed no deadline.
   - **`get_info().end_at`:** `end_at` is `datetime.max` in UTC for a sandbox without a deadline;
     converting it to a time zone east of UTC raises `OverflowError`, and `get_info` can show the
     earlier `end_at` right after a write because reads use the informer (`EM-D`).

@@ -3,14 +3,15 @@
 Status: proposal, 2026-11-13, checked against `main` at `456353fd` and Substrate at the pin
 (`274605f1`) and at its `main` (`cf5768a0`). Pull request 1, the store, is
 [0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3). Pull
-request 2, labels, is #144. Pull request 3, the time to live, is #36. `ate_env_e2b` (4) is not
-built. Decided on 2026-11-15: EM-E (the actor first) and EM-F (a read from the API server before
-each delete by deadline). Decided on 2026-11-16: EM-D (reads from the informer alone), EM-G (a list
-with a selector takes the ids from the informer), EM-H (one switch, and E2B's default lifetime with
-it) and EM-I (the sweep stops after 5 tries). Revised on 2026-12-09 (#75): EM-B and EM-H keep one
-switch, and `ate_env_e2b` gives a sandbox that names no `timeout` no deadline. Issues: #28 (time to
-live), #29 (labels; its first part, `ListEnvironments`, is a pull request of its own). The criteria
-are in [acceptance-criteria.md](./acceptance-criteria.md), group `EM`.
+request 2, labels, is #144. Pull request 3, the time to live, is #36. `ate_env_e2b` (4) is met by
+#162 (labels and list) and #185 (time to live step 1; E2B-65 open). Decided on 2026-11-15: EM-E (the
+actor first) and EM-F (a read from the API server before each delete by deadline). Decided on
+2026-11-16: EM-D (reads from the informer alone), EM-G (a list with a selector takes the ids from
+the informer), EM-H (one switch, and E2B's default lifetime with it) and EM-I (the sweep stops after
+5 tries). Revised on 2026-12-09 (#75): EM-B and EM-H keep one switch, and `ate_env_e2b` gives a
+sandbox that names no `timeout` no deadline. Issues: #28 (time to live), #29 (labels; its first
+part, `ListEnvironments`, is a pull request of its own). The criteria are in
+[acceptance-criteria.md](./acceptance-criteria.md), group `EM`.
 
 ## 1. Goal
 
