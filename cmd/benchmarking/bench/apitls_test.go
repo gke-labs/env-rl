@@ -131,16 +131,32 @@ func TestCA12BenchPrewarmTLSFlags(t *testing.T) {
 	}{
 		{"http://", func(a string) string { return "http://" + a }, []string{"-tls-ca-file", trust}, "-tls-server-name need an https:// -endpoint"},
 		{"host:port", func(a string) string { return a }, []string{"-tls-server-name", name}, "-tls-server-name need an https:// -endpoint"},
-		{"missing bundle", https, []string{"-tls-ca-file", filepath.Join(dir, "missing.pem")}, "missing.pem"},
+		{"missing bundle", https, []string{"-tls-ca-file", filepath.Join(dir, "missing.pem")}, "-tls-ca-file:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, accepted, code, out := prewarm(t, tc.endpoint, tc.flags...)
 			if code == 0 || !strings.Contains(out, tc.want) {
 				t.Fatalf("prewarm exit %d, want a failure containing %q:\n%s", code, tc.want, out)
 			}
+			if tc.name == "missing bundle" && !strings.Contains(out, "missing.pem") {
+				t.Fatalf("missing bundle error should name path:\n%s", out)
+			}
 			if accepted != 0 {
 				t.Fatalf("the listener accepted %d connection(s), want 0", accepted)
 			}
 		})
 	}
+	t.Run("tls flags checked before dataset load", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		missingCA := filepath.Join(dir, "missing.pem")
+		code := execute([]string{
+			"prewarm", "-endpoint", "https://127.0.0.1:1",
+			"-dataset", filepath.Join(dir, "no-such-dataset.jsonl"),
+			"-tls-ca-file", missingCA,
+		}, &stdout, &stderr)
+		out := stdout.String() + stderr.String()
+		if code == 0 || !strings.Contains(out, "-tls-ca-file:") || !strings.Contains(out, "missing.pem") {
+			t.Fatalf("prewarm exit %d, want -tls-ca-file error before dataset load:\n%s", code, out)
+		}
+	})
 }

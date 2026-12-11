@@ -228,7 +228,11 @@ func APITLSConfig(caFile, serverName, endpoint string) (*tls.Config, error) {
 	if !strings.HasPrefix(endpoint, "https://") {
 		return nil, fmt.Errorf("-tls-ca-file and -tls-server-name need an https:// -endpoint, got %q", endpoint)
 	}
-	return routertls.APIClientConfig(caFile, serverName, "")
+	cfg, err := routertls.APIClientConfig(caFile, serverName, "")
+	if err != nil {
+		return nil, fmt.Errorf("-tls-ca-file: %w", err)
+	}
+	return cfg, nil
 }
 
 // WithPlacement makes Create steer each image's environments into the

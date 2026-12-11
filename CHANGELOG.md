@@ -10,7 +10,7 @@ user needs to know across them.
 - `bench prewarm -tls-ca-file` and `-tls-server-name` set the trust bundle
   and the expected server name of its client for an `https://` `-endpoint`, as
   in `swebench-loader`. Either flag with a plaintext `-endpoint` is an error
-  that names `https://` (CA-12).
+  that names `https://` (CA-12, #187).
 - Python SDK fault tiers and `infra_fault_rate` reporting (`ate_env_rl.faults`,
   `RunReport.fault_classification`, `ObservabilityConfig.target_rate`):
   `RunReport.to_dict()` adds `fault_classification` with the three fault tiers

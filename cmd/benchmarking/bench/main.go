@@ -216,15 +216,15 @@ func prewarmCmd(args []string, stdout, stderr io.Writer) error {
 	if *images <= 0 {
 		return fmt.Errorf("-images must be greater than 0, got %d", *images)
 	}
+	tlsCfg, err := swebench.APITLSConfig(*tlsCAFile, *tlsServerName, *endpoint)
+	if err != nil {
+		return err
+	}
 	all, err := swebench.LoadDataset(*dataset)
 	if err != nil {
 		return err
 	}
 	refs := distinctImages(all, *images)
-	tlsCfg, err := swebench.APITLSConfig(*tlsCAFile, *tlsServerName, *endpoint)
-	if err != nil {
-		return err
-	}
 	backend, err := swebench.NewEnvBackend(*endpoint, *atespace, *baseTemplate, 1, *token, swebench.WithTLSConfig(tlsCfg))
 	if err != nil {
 		return err

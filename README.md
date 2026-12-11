@@ -546,7 +546,7 @@ another CA, expect another server name or present a client certificate, use `--t
 `--tls-server-name` and `--tls-client-cert` on the CLI (defaults `SUBSTRATE_ENV_TLS_CA_FILE`,
 `SUBSTRATE_ENV_TLS_SERVER_NAME` and `SUBSTRATE_ENV_TLS_CLIENT_CERT`), `ClientOptions.TLSConfig` in
 the Go SDK, the same three variables in the Python SDK, and `-tls-ca-file` and `-tls-server-name`
-on `swebench-loader`. A TLS option with a plaintext endpoint is an error. Explicit transport
+on `swebench-loader` and `bench prewarm`. A TLS option with a plaintext endpoint is an error. Explicit transport
 credentials (Go `DialOptions`, Python `credentials`) still win.
 
 For the port-forward dev loop with `podcert`, write the servicedns trust bundle to `ca.pem` and name
