@@ -224,7 +224,12 @@ class _TokenFile:
     """Reads a bearer token from a file and reloads it when its stat changes.
 
     Each call stats the file and reads it again only when its device/inode,
-    modification time or size changed, matching the Go client and server.
+    modification time or size changed, matching the Go client and server. An
+    in-place rewrite that keeps the size and the modification time is missed,
+    for example a token of the same length written within one second on a
+    filesystem with one-second timestamps; writers must replace the file
+    atomically rather than truncating in place. If a reload fails, the cached
+    token is cleared and ``ValueError`` is raised locally before any RPC.
     """
 
     def __init__(self, path: str, *, source: str):
@@ -263,6 +268,13 @@ class _TokenFile:
                 self._cached = None
                 self._stat = None
                 raise ValueError(f"ate_env_rl: {self._source} {self._path} is empty")
+            if any(ord(c) < 0x20 or ord(c) >= 0x7F for c in token):
+                self._cached = None
+                self._stat = None
+                raise ValueError(
+                    f"ate_env_rl: {self._source} {self._path} "
+                    "contains a control or non-ASCII character"
+                )
             self._cached = token
             self._stat = open_key
             return token
@@ -606,10 +618,14 @@ class Client:
         auth_token is the bearer token sent on every call, also on a
         caller-owned channel. auth_token_file names a file whose trimmed
         content is sent as the bearer token; the client reads the file during
-        construction (a missing, unreadable or empty file raises ValueError)
-        and reads it again when its stat changes, so rotated tokens such as
-        kubelet-projected ServiceAccount tokens take effect without recreating
-        the client. Passing both auth_token and auth_token_file raises
+        construction (a missing, unreadable, empty, or control/non-ASCII file
+        raises ValueError) and reads it again when its stat changes, so rotated
+        tokens such as kubelet-projected ServiceAccount tokens take effect
+        without recreating the client. An in-place rewrite that keeps both the
+        size and the modification time is missed; writers must replace the file
+        atomically rather than truncating in place. If a reload fails, the
+        cached token is cleared and the call raises ValueError locally before
+        any RPC. Passing both auth_token and auth_token_file raises
         ValueError. When both are None, the client reads
         ``SUBSTRATE_ENV_AUTH_TOKEN`` or ``SUBSTRATE_ENV_AUTH_TOKEN_FILE``, as
         the ate-env CLI does, and strips surrounding whitespace; having both

@@ -78,21 +78,32 @@ type ClientOptions struct {
 
 	// AuthToken, if non-empty, is sent as an "Authorization: Bearer <token>"
 	// metadata header on every RPC, matching the Python client's auth_token.
-	// On the client's own connection it is a per-RPC credential, thus each
-	// RPC carries it. With GRPCConn, each call attaches it unless the
-	// outgoing context already carries an authorization header. Setting both
-	// AuthToken and AuthTokenFile is an error at construction.
+	// On the client's own connection it is a per-RPC credential: it is
+	// attached alongside any caller-supplied authorization header on the
+	// context, placing the client token first (which ate-env-api reads).
+	// With GRPCConn, each call attaches it unless the outgoing context
+	// already carries an authorization header. Setting both AuthToken and
+	// AuthTokenFile is an error at construction.
 	AuthToken string
 
-	// AuthTokenFile, if non-empty, names a file whose trimmed content is sent
-	// as an "Authorization: Bearer <token>" metadata header on every RPC,
-	// matching the Python client's auth_token_file. NewClient reads the file
-	// at construction (a missing, unreadable or empty file fails NewClient),
-	// and later RPCs read it again when its stat changes (another file in its
-	// place, a new modification time or size), so rotated tokens such as
+	// AuthTokenFile, if non-empty, names a file whose trimmed printable-ASCII
+	// content is sent as an "Authorization: Bearer <token>" metadata header
+	// on every RPC, matching the Python client's auth_token_file. On dialed
+	// connections it is a per-RPC credential (sent before any caller-supplied
+	// authorization metadata on the context); with GRPCConn, an existing
+	// authorization header on the outgoing context takes precedence.
+	// NewClient reads the file at construction (a missing, unreadable, empty,
+	// or control/non-ASCII file fails NewClient), and later RPCs read it
+	// again when its stat changes (another file in its place, a new
+	// modification time or size), so rotated tokens such as
 	// kubelet-projected ServiceAccount tokens take effect without recreating
-	// the client. Setting both AuthToken and AuthTokenFile is an error at
-	// construction.
+	// the client. An in-place rewrite that keeps both the size and the
+	// modification time is missed; writers should replace the file
+	// atomically rather than truncating in place. If a reload fails, the
+	// cached token is cleared and the call fails locally (gRPC
+	// Unauthenticated wrapping the file error on a dialed connection, or the
+	// file error directly on GRPCConn). Setting both AuthToken and
+	// AuthTokenFile is an error at construction.
 	AuthTokenFile string
 
 	// TracerProvider, when set, makes the client emit OpenTelemetry spans
@@ -397,6 +408,12 @@ func (b *bearerCredentials) load() (string, error) {
 	if tok == "" {
 		b.cached, b.stat = "", nil
 		return "", fmt.Errorf("auth token file %q is empty", b.tokenFile)
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] < 0x20 || tok[i] >= 0x7f {
+			b.cached, b.stat = "", nil
+			return "", fmt.Errorf("auth token file %q contains a control or non-ASCII character", b.tokenFile)
+		}
 	}
 	b.cached, b.stat = tok, openFI
 	return tok, nil

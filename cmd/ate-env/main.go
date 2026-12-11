@@ -127,6 +127,10 @@ func (a *authFlags) newClient(cmd *cobra.Command, endpoint string) (*env.Client,
 	if err != nil {
 		return nil, err
 	}
+	tokenFileSource := authTokenFileEnv
+	if cmd.Flags().Changed("auth-token-file") {
+		tokenFileSource = "--auth-token-file"
+	}
 	opts := env.ClientOptions{Endpoint: endpoint, AuthToken: token, AuthTokenFile: tokenFile}
 	if a.tlsCAFile != "" || a.tlsServerName != "" || a.tlsClientCert != "" {
 		if !strings.HasPrefix(endpoint, "https://") {
@@ -137,7 +141,11 @@ func (a *authFlags) newClient(cmd *cobra.Command, endpoint string) (*env.Client,
 			return nil, err
 		}
 	}
-	return env.NewClient(opts)
+	c, err := env.NewClient(opts)
+	if err != nil && tokenFile != "" && strings.Contains(err.Error(), tokenFile) {
+		return nil, fmt.Errorf("%s: %w", tokenFileSource, err)
+	}
+	return c, err
 }
 
 func newGuestCommand(id string) *cobra.Command {

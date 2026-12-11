@@ -5,9 +5,9 @@ which also meets the flag conflicts of `CA-3` and `CA-4`. `CA-16` is met by #152
 #156. `CA-42` is met by #172. `CA-5`, `CA-14`, `CA-32` and `CA-37` are met by #163. `CA-13` is met
 by #163 and #175. `CA-6`, `CA-23` to `CA-27`, `CA-33` and `CA-35` are met by #175. `CA-7`, `CA-8`,
 `CA-11`, `CA-20`, `CA-28` to `CA-31`, `CA-36`, `CA-38`, `CA-40` and `CA-41` are met by #174. `CA-18`
-is met by #182. `CA-15` is met by #183. The other rows are open. The plan is in [README.md](./README.md), with part 1 in
-[authentication.md](./authentication.md) and part 2 in [authorization.md](./authorization.md). Each
-row names the tests a pull request adds to meet it.
+is met by #182. `CA-15` is met by #183. The other rows are open. The plan is in
+[README.md](./README.md), with part 1 in [authentication.md](./authentication.md) and part 2 in
+[authorization.md](./authorization.md). Each row names the tests a pull request adds to meet it.
 
 ## Scope
 

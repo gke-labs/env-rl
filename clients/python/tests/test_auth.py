@@ -202,15 +202,42 @@ async def test_ca15_token_file_reload(
             finally:
                 await sym_client.close()
 
-        # Emptying the file fails the next call loudly rather than sending a stale token.
-        tok_file.write_text(" \n", encoding="utf-8")
-        with pytest.raises(ValueError, match="is empty"):
-            await client.server_info()
+        # Refresh the client cache with the current file before testing deletion.
+        await client.server_info()
 
-        # Deleting the file fails the next call loudly and names the full path.
+        # Deleting the file directly after a live cached call fails locally and
+        # names the full path without sending the cached token to the server.
+        recorder.seen.clear()
         tok_file.unlink()
         with pytest.raises(ValueError, match=re.escape(str(tok_file))):
             await client.server_info()
+        assert recorder.seen == []
+
+        # Restore and call to repopulate the cache before testing an empty file.
+        tok_file.write_text("tok-mid\n", encoding="utf-8")
+        recorder.seen.clear()
+        await client.server_info()
+        assert recorder.seen == [
+            ("/ateenv.v1alpha.EnvironmentService/GetServerInfo", ["Bearer tok-mid"])
+        ]
+
+        # Emptying the file fails the next call locally without reaching the server.
+        tok_file.write_text(" \n", encoding="utf-8")
+        recorder.seen.clear()
+        with pytest.raises(ValueError, match="is empty"):
+            await client.server_info()
+        assert recorder.seen == []
+
+        # Writing a control character fails the next call locally without leaking
+        # the token or reaching the server.
+        tok_file.write_text("tok-ok\n", encoding="utf-8")
+        await client.server_info()
+        tok_file.write_text("bad\ntok\n", encoding="utf-8")
+        recorder.seen.clear()
+        with pytest.raises(ValueError, match=re.escape(str(tok_file))) as exc_info:
+            await client.server_info()
+        assert "bad" not in str(exc_info.value)
+        assert recorder.seen == []
 
         # Restoring the file makes subsequent calls succeed with the new token.
         tok_file.write_text("tok-back\n", encoding="utf-8")
@@ -328,6 +355,20 @@ async def test_ca15_token_precedence(tmp_path, monkeypatch, external_channel):
             ValueError, re.escape(str(bad_utf8)), auth_token_file=bad_utf8
         )
         await construct_expecting(ValueError, "must not be empty", auth_token_file="")
+        for name, content in (
+            ("newline", "a\nb\n"),
+            ("cr", "a\rb\n"),
+            ("nul", "a\x00b\n"),
+            ("utf8-bom", "\ufefftok\n"),
+            ("non-ascii", "toké\n"),
+        ):
+            bad_tok = tmp_path / f"bad-{name}"
+            bad_tok.write_text(content, encoding="utf-8")
+            await construct_expecting(
+                ValueError,
+                f"{re.escape(str(bad_tok))}.*control or non-ASCII",
+                auth_token_file=bad_tok,
+            )
 
         monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(missing_file))
         await construct_expecting(
@@ -335,6 +376,11 @@ async def test_ca15_token_precedence(tmp_path, monkeypatch, external_channel):
         )
         monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(empty_file))
         await construct_expecting(ValueError, "SUBSTRATE_ENV_AUTH_TOKEN_FILE.*is empty")
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tmp_path / "bad-newline"))
+        await construct_expecting(
+            ValueError,
+            f"SUBSTRATE_ENV_AUTH_TOKEN_FILE.*{re.escape(str(tmp_path / 'bad-newline'))}.*control or non-ASCII",
+        )
 
         # Wrong type for auth_token_file (including a PathLike returning bytes) raises TypeError.
         class _BytesPath:

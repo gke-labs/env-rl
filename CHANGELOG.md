@@ -21,10 +21,16 @@ user needs to know across them.
   (docs/plans/caller-auth/authorization.md, CA-18).
 - Bearer token files with reload for the clients of `ate-env-api`: Go
   `ClientOptions.AuthTokenFile`, Python `Client(..., auth_token_file=...)`, and
-  `SUBSTRATE_ENV_AUTH_TOKEN_FILE` (read by the Python client and as the default
-  of the `ate-env` CLI's `--auth-token-file`). Each reads the trimmed token at
-  construction and reloads it when the file's stat changes (for example a
-  kubelet-projected ServiceAccount token). Explicit arguments override both
+  `SUBSTRATE_ENV_AUTH_TOKEN_FILE` (read by Python `Client`, `FleetConfig`,
+  Harbor, and the `ate-env` CLI's `--auth-token-file` default; NeMo Gym and E2B
+  read it on gRPC only and send no `X-Env-Authorization` on port-proxy requests;
+  OpenHands, `uni-agent`, `swebench-loader`, `run_fleet_bench.py`, and
+  `examples/mcp` do not read it). Each reads the trimmed token at construction
+  and reloads it when the file's stat changes (for example a kubelet-projected
+  ServiceAccount token); writers must replace the file atomically rather than
+  truncating in place, and tokens containing control or non-ASCII characters are
+  rejected. The `ate-env` CLI now also trims surrounding whitespace from
+  `SUBSTRATE_ENV_AUTH_TOKEN`. Explicit arguments override both
   `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE`. Setting a
   token alongside a token file, or setting both environment variables with
   neither argument, fails at construction (docs/plans/caller-auth, CA-15).

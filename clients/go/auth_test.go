@@ -248,20 +248,51 @@ func TestCA15GoClientTokenFileReload(t *testing.T) {
 			}
 			checkToken(t, "tok-tw3")
 
-			// Empty file after construction fails the call loudly.
+			// Missing file directly after a live cached call fails locally without
+			// sending the cached token or reaching the server.
+			rec.reset()
+			if err := os.Remove(tokFile); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.ServerInfo(t.Context()); err == nil || !strings.Contains(err.Error(), tokFile) {
+				t.Fatalf("ServerInfo with removed token file = %v, want error naming %s", err, tokFile)
+			}
+			if calls := rec.all("GetServerInfo"); len(calls) != 0 {
+				t.Fatalf("removed token file reached server with %d call(s): %q", len(calls), calls)
+			}
+
+			// Restore and call to repopulate the cache before testing an empty file.
+			if err := os.WriteFile(tokFile, []byte("tok-mid\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			checkToken(t, "tok-mid")
+
+			// Empty file after a live cached call fails locally without reaching the server.
+			rec.reset()
 			if err := os.WriteFile(tokFile, []byte("  \n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := client.ServerInfo(t.Context()); err == nil || !strings.Contains(err.Error(), "is empty") {
 				t.Fatalf("ServerInfo with emptied token file = %v, want empty error", err)
 			}
+			if calls := rec.all("GetServerInfo"); len(calls) != 0 {
+				t.Fatalf("emptied token file reached server with %d call(s): %q", len(calls), calls)
+			}
 
-			// Missing file fails the call loudly.
-			if err := os.Remove(tokFile); err != nil {
+			// Control character in reloaded file fails locally without reaching the server.
+			if err := os.WriteFile(tokFile, []byte("tok-ok\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := client.ServerInfo(t.Context()); err == nil || !strings.Contains(err.Error(), tokFile) {
-				t.Fatalf("ServerInfo with removed token file = %v, want error naming %s", err, tokFile)
+			checkToken(t, "tok-ok")
+			rec.reset()
+			if err := os.WriteFile(tokFile, []byte("bad\ntok\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := client.ServerInfo(t.Context()); err == nil || !strings.Contains(err.Error(), tokFile) || strings.Contains(err.Error(), "bad") {
+				t.Fatalf("ServerInfo with control char in token file = %v, want error naming %s without secret", err, tokFile)
+			}
+			if calls := rec.all("GetServerInfo"); len(calls) != 0 {
+				t.Fatalf("invalid reloaded token file reached server with %d call(s): %q", len(calls), calls)
 			}
 
 			// Restoring the file makes subsequent calls succeed with the new token.
@@ -460,5 +491,25 @@ func TestCA15TokenAndFileConflict(t *testing.T) {
 		AuthTokenFile: emptyFile,
 	}); err == nil || !strings.Contains(err.Error(), emptyFile) || !strings.Contains(err.Error(), "is empty") {
 		t.Errorf("NewClient with empty AuthTokenFile = %v, want empty error naming file", err)
+	}
+
+	for name, content := range map[string][]byte{
+		"newline":      []byte("a\nb\n"),
+		"cr":           []byte("a\rb\n"),
+		"nul":          []byte("a\x00b\n"),
+		"utf8-bom":     []byte("\xef\xbb\xbftok\n"),
+		"non-ascii":    []byte("tok\xc3\xa9\n"),
+		"invalid-utf8": {0xff, 0xfe},
+	} {
+		badFile := filepath.Join(dir, "bad-"+name)
+		if err := os.WriteFile(badFile, content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := env.NewClient(env.ClientOptions{
+			Endpoint:      "127.0.0.1:7777",
+			AuthTokenFile: badFile,
+		}); err == nil || !strings.Contains(err.Error(), badFile) || !strings.Contains(err.Error(), "control or non-ASCII") {
+			t.Errorf("NewClient with %s AuthTokenFile = %v, want control/non-ASCII error naming %s", name, err, badFile)
+		}
 	}
 }

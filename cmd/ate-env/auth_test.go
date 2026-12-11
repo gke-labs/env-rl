@@ -206,15 +206,24 @@ func TestCA15CLITokenFileEnv(t *testing.T) {
 		t.Errorf("both flags = %v, want conflict error", err)
 	}
 
-	// Missing and empty files via SUBSTRATE_ENV_AUTH_TOKEN_FILE fail before dialing.
+	// Missing, empty and invalid files via SUBSTRATE_ENV_AUTH_TOKEN_FILE or
+	// --auth-token-file fail before dialing and name both the source and path.
 	t.Setenv(authTokenEnv, "")
 	t.Setenv(authTokenFileEnv, missingFile)
-	if _, err := runCLI(t, "server-info", "--api", api); err == nil || !strings.Contains(err.Error(), missingFile) {
-		t.Errorf("missing %s = %v, want error naming file", authTokenFileEnv, err)
+	if _, err := runCLI(t, "server-info", "--api", api); err == nil || !strings.Contains(err.Error(), missingFile) || !strings.Contains(err.Error(), authTokenFileEnv) {
+		t.Errorf("missing %s = %v, want error naming %s and file", authTokenFileEnv, err, authTokenFileEnv)
 	}
 	t.Setenv(authTokenFileEnv, emptyFile)
-	if _, err := runCLI(t, "server-info", "--api", api); err == nil || !strings.Contains(err.Error(), "is empty") {
-		t.Errorf("empty %s = %v, want empty error", authTokenFileEnv, err)
+	if _, err := runCLI(t, "server-info", "--api", api); err == nil || !strings.Contains(err.Error(), "is empty") || !strings.Contains(err.Error(), authTokenFileEnv) {
+		t.Errorf("empty %s = %v, want empty error naming %s", authTokenFileEnv, err, authTokenFileEnv)
+	}
+	badFile := filepath.Join(dir, "bad-token")
+	if err := os.WriteFile(badFile, []byte("bad\ntok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(authTokenFileEnv, "")
+	if _, err := runCLI(t, "server-info", "--api", api, "--auth-token-file", badFile); err == nil || !strings.Contains(err.Error(), badFile) || !strings.Contains(err.Error(), "--auth-token-file") {
+		t.Errorf("bad --auth-token-file = %v, want error naming --auth-token-file and file", err)
 	}
 
 	// DefValue reflects SUBSTRATE_ENV_AUTH_TOKEN_FILE trimmed, and a blank

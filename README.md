@@ -516,7 +516,8 @@ SDK, `Client(..., auth_token=...)`, `Client(..., auth_token_file=...)`, `FleetCo
 `SUBSTRATE_ENV_AUTH_TOKEN` or `SUBSTRATE_ENV_AUTH_TOKEN_FILE` in the Python SDK, or
 `Authorization: Bearer <token>` on MCP HTTP requests and port-proxy requests
 ([Reaching a service inside an environment](#reaching-a-service-inside-an-environment)). Token files
-reload automatically when their stat changes. Explicit flags and arguments override both environment
+reload automatically when their stat changes; writers must replace the file atomically rather than
+truncating in place. Explicit flags and arguments override both environment
 variables. Passing a token alongside a token file, or setting both environment variables with no
 argument, fails at construction. To rotate the static token, replace the Secret's value;
 `ate-env-api` reads it again once the kubelet updates the mounted file, within about a minute. One
