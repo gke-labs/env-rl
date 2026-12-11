@@ -30,7 +30,6 @@ import (
 	"time"
 
 	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/mcp"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -936,7 +935,7 @@ func TestAuthorizerHTTPPolicyChecks(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.Handle("/v1alpha/envs/{id}/mcp", a.WrapMCP(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		ran = true
-		gotAtespace, hasAtespace = mcp.AtespaceFromContext(r.Context())
+		gotAtespace, hasAtespace = ate.AtespaceFromContext(r.Context())
 	})))
 
 	for principal, allowed := range map[string]bool{
@@ -1052,7 +1051,7 @@ func TestAuthorizerHTTPPolicyChecks(t *testing.T) {
 	var starAtespace string
 	starMux := http.NewServeMux()
 	starMux.Handle("/v1alpha/envs/{id}/mcp", starAuthz.WrapMCP(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		starAtespace, _ = mcp.AtespaceFromContext(r.Context())
+		starAtespace, _ = ate.AtespaceFromContext(r.Context())
 	})))
 	sr := httptest.NewRequest(http.MethodPost, "/v1alpha/envs/e1/mcp", nil)
 	sr = sr.WithContext(context.WithValue(sr.Context(), principalKey{}, PrincipalStaticToken))

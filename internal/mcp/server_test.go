@@ -155,7 +155,7 @@ func TestMCPHandlerAtespaceFromContext(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
 		if tc.ctxSpace != "" {
-			req = req.WithContext(internalmcp.WithAtespace(req.Context(), tc.ctxSpace))
+			req = req.WithContext(ate.WithAtespace(req.Context(), tc.ctxSpace))
 		}
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)

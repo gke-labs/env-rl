@@ -950,8 +950,7 @@ A deployment made without `ate-env manifest` mounts the file itself and sets
 Without an authorization policy, every caller may act in every atespace (within
 `--list-environments-atespaces` and `--port-proxy-atespaces`). With
 `ate-env manifest --api-authz-policy-file`, `ate-env-api` denies by default and checks each caller's
-principal against a YAML or JSON policy file (see the `--authz-policy-file` flag row below for the
-routes enforced by this build).
+principal against a YAML or JSON policy file across gRPC, MCP, and the port proxy.
 
 1. Write the policy file. Each binding lists `members` and `atespaces`. A member is `token:static`,
    `anonymous`, `mtls:<SPIFFE ID>`, or `oidc:<provider>:<sub>`. An `mtls:` or `oidc:` member may end
@@ -1005,9 +1004,7 @@ Upgrading an existing deployment to a policy:
    `ate-env manifest access-policy | kubectl ate create access-policy -a <name> -f -`).
 3. Widen `--list-environments-atespaces` and `--port-proxy-atespaces` to include those atespaces.
    Both flags default to `ate-env` and remain server-wide ceilings that intersect with the policy;
-   without widening them, `ListEnvironments` and the port proxy refuse other atespaces. On a build
-   where the port proxy does not check the policy yet, widening `--port-proxy-atespaces` opens those
-   atespaces on the port proxy to `token:static` too.
+   without widening them, `ListEnvironments` and the port proxy refuse other atespaces.
 4. Move callers to mTLS or OIDC principals (add `-tls-client-ca-file` or `-oidc-config-file` and
    their mounts to the `ate-env-api` Deployment by hand, because `ate-env manifest` has no flag for
    them yet), then narrow or remove the `token:static` binding.
@@ -1020,8 +1017,6 @@ Limits:
 - `GetServerInfo`, and `ListPlacementDomains` without a template or atespace, require a principal
   that at least one binding names (in any atespace). `GET /healthz` needs no credential and no
   policy check.
-- Until MCP and the port proxy check the policy, those routes answer 403 to `mtls:` and `oidc:`
-  principals under the file, while `token:static` and `anonymous` pass there as without the file.
 - A binding with `*` grants every atespace to its members.
 - Whoever can edit ConfigMaps in `ate-env-api`'s namespace can change `ate-env-api-authz-policy`,
   and the change takes effect on reload with no rollout. With `--environment-metadata`, the Role of

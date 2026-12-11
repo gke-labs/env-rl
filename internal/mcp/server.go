@@ -65,22 +65,6 @@ func (s *Server) MCPServer() *mcp.Server {
 	return s.mcpServer
 }
 
-type atespaceKey struct{}
-
-// WithAtespace returns a copy of ctx carrying the checked atespace for
-// NewHandler. WrapMCP sets it after validating and authorizing the request so
-// the handler reads the same value without parsing the query again.
-func WithAtespace(ctx context.Context, atespace string) context.Context {
-	return context.WithValue(ctx, atespaceKey{}, atespace)
-}
-
-// AtespaceFromContext returns the atespace attached by WithAtespace, if
-// non-empty.
-func AtespaceFromContext(ctx context.Context) (string, bool) {
-	a, ok := ctx.Value(atespaceKey{}).(string)
-	return a, ok && a != ""
-}
-
 // NewHandler returns an http.Handler that dynamically serves MCP requests for
 // environment actors backed by client.
 func NewHandler(client *ate.Client) http.Handler {
@@ -112,7 +96,7 @@ func NewHandler(client *ate.Client) http.Handler {
 		if id == "" {
 			return nil
 		}
-		atespace, ok := AtespaceFromContext(r.Context())
+		atespace, ok := ate.AtespaceFromContext(r.Context())
 		if !ok {
 			atespace = r.URL.Query().Get("atespace")
 			if atespace == "" {
