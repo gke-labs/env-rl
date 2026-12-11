@@ -199,7 +199,8 @@ func prewarmCmd(args []string, stdout, stderr io.Writer) error {
 	endpoint := fs.String("endpoint", "localhost:7777", "ate-env API address.")
 	atespace := fs.String("atespace", "ate-env", "Atespace.")
 	baseTemplate := fs.String("base-template", "default-template", "Base template.")
-	token := fs.String("token", "", "Optional bearer token for ate-env-api.")
+	token := fs.String("token", "", "Optional bearer token for ate-env-api. The value shows in ps output and shell history, thus prefer -auth-token-file.")
+	tokenFile := fs.String("auth-token-file", strings.TrimSpace(os.Getenv(authTokenFileEnv)), "File that holds the bearer token for ate-env-api, read again when it changes; surrounding whitespace is ignored. Defaults to $"+authTokenFileEnv+".")
 	tlsCAFile := fs.String("tls-ca-file", "", swebench.TLSCAFileUsage)
 	tlsServerName := fs.String("tls-server-name", "", swebench.TLSServerNameUsage)
 	dataset := fs.String("dataset", "", "Dataset JSONL path. Required.")
@@ -222,16 +223,23 @@ func prewarmCmd(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	tok, file, source, err := prewarmAuth(fs, *token, *tokenFile)
+	if err != nil {
+		return err
+	}
+	backend, err := swebench.NewEnvBackend(*endpoint, *atespace, *baseTemplate, 1, tok, swebench.WithTLSConfig(tlsCfg), swebench.WithAuthTokenFile(file))
+	if err != nil {
+		if file != "" && strings.Contains(err.Error(), file) {
+			return fmt.Errorf("%s: %w", source, err)
+		}
+		return err
+	}
+	defer backend.Close()
 	all, err := swebench.LoadDataset(*dataset)
 	if err != nil {
 		return err
 	}
 	refs := distinctImages(all, *images)
-	backend, err := swebench.NewEnvBackend(*endpoint, *atespace, *baseTemplate, 1, *token, swebench.WithTLSConfig(tlsCfg))
-	if err != nil {
-		return err
-	}
-	defer backend.Close()
 
 	eventsFile := *outPath
 	if eventsFile == "" && *destDir != "" {
@@ -275,6 +283,30 @@ func prewarmCmd(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// authTokenFileEnv holds the default of bench prewarm's -auth-token-file, as
+// for the ate-env CLI's --auth-token-file.
+const authTokenFileEnv = "SUBSTRATE_ENV_AUTH_TOKEN_FILE"
+
+// prewarmAuth returns either the token or the token file of bench prewarm's
+// client, and the flag or variable that named the file. An explicit -token
+// or -auth-token-file wins over $SUBSTRATE_ENV_AUTH_TOKEN_FILE, and the two
+// flags together are an error.
+func prewarmAuth(fs *flag.FlagSet, token, tokenFile string) (tok, file, source string, err error) {
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	switch {
+	case set["token"] && set["auth-token-file"]:
+		return "", "", "", errors.New("-token and -auth-token-file cannot be used together")
+	case set["token"]:
+		return token, "", "", nil
+	case set["auth-token-file"] && tokenFile == "":
+		return "", "", "", errors.New("-auth-token-file must not be empty")
+	case set["auth-token-file"]:
+		return "", tokenFile, "-auth-token-file", nil
+	}
+	return "", tokenFile, "$" + authTokenFileEnv, nil
 }
 
 // distinctImages returns the first n distinct images of the dataset, in
