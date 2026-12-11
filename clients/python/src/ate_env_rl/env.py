@@ -26,6 +26,7 @@ import grpc
 
 from ._gen.ateenv.v1alpha import guest_pb2
 from .errors import ProcessExitedError, map_rpc_error
+from .faults import FAULT_PHASE_DURING_EPISODE
 from .telemetry import metrics
 from .telemetry.trace_recorder import (
     annotate_span,
@@ -37,6 +38,7 @@ from .telemetry.tracing import (
     CLIENT_SPAN_PREFIX,
     executable_attr,
     set_attributes,
+    set_fault_attributes,
     start_span,
 )
 from .types import (
@@ -196,6 +198,7 @@ class Env:
                 timeout if isinstance(timeout, timedelta) else timedelta(seconds=timeout)
             )
         outer = not in_handle_span.get() and not in_env_span.get()
+        fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
         tracer = self._client.tracer if outer else None
         first = self._record_first_command_if_needed() if outer else False
         span_cm = (
@@ -217,7 +220,8 @@ class Env:
             if outer and is_measure_mode()
             else nullcontext()
         )
-        with span_cm as span, metric_cm:
+        op_cm = metrics.track_fault_operation("start_process") if outer else nullcontext(False)
+        with span_cm as span, metric_cm, op_cm as outer_op:
             if span is not None:
                 annotate_span(
                     span,
@@ -226,11 +230,18 @@ class Env:
                     command=[str(c) for c in command],
                 )
             try:
-                proc = await self._client._processes.StartProcess(
-                    req, metadata=self._metadata()
-                )
-            except grpc.RpcError as e:
-                raise map_rpc_error(e) from e
+                try:
+                    proc = await self._client._processes.StartProcess(
+                        req, metadata=self._metadata()
+                    )
+                except grpc.RpcError as e:
+                    raise map_rpc_error(e) from e
+            except BaseException as exc:
+                if outer and not metrics.client_fault_suppressed(exc):
+                    set_fault_attributes(span, exc, fault_phase)
+                    if outer_op:
+                        metrics.record_client_fault("start_process", exc, fault_phase)
+                raise
         return Process(self, proc.process_id)
 
     def process(self, process_id: str) -> Process:
@@ -252,6 +263,7 @@ class Env:
         interactive input use start_process().
         """
         outer = not in_handle_span.get() and not in_env_span.get()
+        fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
         tracer = self._client.tracer if outer else None
         first = self._record_first_command_if_needed() if outer else False
         span_cm = (
@@ -273,77 +285,85 @@ class Env:
             if outer and is_measure_mode()
             else nullcontext()
         )
+        op_cm = metrics.track_fault_operation("shell") if outer else nullcontext(False)
         tok = in_env_span.set(True)
         try:
-            with span_cm as span, metric_cm:
-                if span is not None:
-                    annotate_span(
-                        span,
-                        op="shell",
-                        env=self._id,
-                        command=["sh", "-c", command_line],
-                    )
-                t0 = time.monotonic()
-                proc = await self.start_process(
-                    ["sh", "-c", command_line],
-                    cwd=cwd,
-                    env=env,
-                    stdin=stdin is not None,
-                    timeout=timeout,
-                )
-                if stdin is not None:
-                    await proc.write_input(
-                        stdin.encode() if isinstance(stdin, str) else stdin, close=True
-                    )
-
-                stdout = bytearray()
-                stderr = bytearray()
-                exit_info: ProcessInfo | None = None
-                async for out in proc.output(follow=True):
-                    if out.stdout is not None:
-                        stdout.extend(out.stdout)
-                    elif out.stderr is not None:
-                        stderr.extend(out.stderr)
-                    elif out.exit is not None:
-                        exit_info = out.exit
-                if exit_info is None:
-                    raise RuntimeError(
-                        "ate_env_rl: output stream ended before the process exited"
-                    )
-                duration = time.monotonic() - t0
-                if span is not None:
-                    if exit_info.timed_out is not None:
-                        timed_out = exit_info.timed_out
-                    else:
-                        # A guest that predates Process.timed_out: the
-                        # exit-code heuristic, as in ExecResult and Go's Run.
-                        to_s = timeout.total_seconds() if isinstance(timeout, timedelta) else timeout
-                        timed_out = (
-                            exit_info.exit_code == 137
-                            and to_s is not None
-                            and to_s > 0
-                            and duration >= to_s
+            with span_cm as span, metric_cm, op_cm as outer_op:
+                try:
+                    if span is not None:
+                        annotate_span(
+                            span,
+                            op="shell",
+                            env=self._id,
+                            command=["sh", "-c", command_line],
                         )
-                    set_attributes(
-                        span,
-                        {"ate_env.exit_code": exit_info.exit_code, "ate_env.timed_out": timed_out},
+                    t0 = time.monotonic()
+                    proc = await self.start_process(
+                        ["sh", "-c", command_line],
+                        cwd=cwd,
+                        env=env,
+                        stdin=stdin is not None,
+                        timeout=timeout,
                     )
-                    annotate_span(
-                        span,
-                        exit=exit_info.exit_code,
-                        ok=exit_info.exit_code == 0,
-                        err=(
-                            f"exit code {exit_info.exit_code}"
-                            if exit_info.exit_code != 0
-                            else None
-                        ),
+                    if stdin is not None:
+                        await proc.write_input(
+                            stdin.encode() if isinstance(stdin, str) else stdin, close=True
+                        )
+
+                    stdout = bytearray()
+                    stderr = bytearray()
+                    exit_info: ProcessInfo | None = None
+                    async for out in proc.output(follow=True):
+                        if out.stdout is not None:
+                            stdout.extend(out.stdout)
+                        elif out.stderr is not None:
+                            stderr.extend(out.stderr)
+                        elif out.exit is not None:
+                            exit_info = out.exit
+                    if exit_info is None:
+                        raise RuntimeError(
+                            "ate_env_rl: output stream ended before the process exited"
+                        )
+                    duration = time.monotonic() - t0
+                    if span is not None:
+                        if exit_info.timed_out is not None:
+                            timed_out = exit_info.timed_out
+                        else:
+                            # A guest that predates Process.timed_out: the
+                            # exit-code heuristic, as in ExecResult and Go's Run.
+                            to_s = timeout.total_seconds() if isinstance(timeout, timedelta) else timeout
+                            timed_out = (
+                                exit_info.exit_code == 137
+                                and to_s is not None
+                                and to_s > 0
+                                and duration >= to_s
+                            )
+                        set_attributes(
+                            span,
+                            {"ate_env.exit_code": exit_info.exit_code, "ate_env.timed_out": timed_out},
+                        )
+                        annotate_span(
+                            span,
+                            exit=exit_info.exit_code,
+                            ok=exit_info.exit_code == 0,
+                            err=(
+                                f"exit code {exit_info.exit_code}"
+                                if exit_info.exit_code != 0
+                                else None
+                            ),
+                        )
+                    return ShellResult(
+                        stdout=stdout.decode("utf-8", errors="replace"),
+                        stderr=stderr.decode("utf-8", errors="replace"),
+                        exit_code=exit_info.exit_code,
+                        timed_out=exit_info.timed_out,
                     )
-                return ShellResult(
-                    stdout=stdout.decode("utf-8", errors="replace"),
-                    stderr=stderr.decode("utf-8", errors="replace"),
-                    exit_code=exit_info.exit_code,
-                    timed_out=exit_info.timed_out,
-                )
+                except BaseException as exc:
+                    if outer and not metrics.client_fault_suppressed(exc):
+                        set_fault_attributes(span, exc, fault_phase)
+                        if outer_op:
+                            metrics.record_client_fault("shell", exc, fault_phase)
+                    raise
         finally:
             in_env_span.reset(tok)
 
@@ -355,6 +375,8 @@ class Env:
         Errors (e.g. NotFoundError) surface on the first iteration.
         """
         outer = not in_handle_span.get() and not in_env_span.get()
+        outer_op = outer and not metrics.is_fault_operation_active("read_file")
+        fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
         tracer = self._client.tracer if outer else None
         span_cm = (
             start_span(
@@ -379,19 +401,30 @@ class Env:
         with span_cm as span, metric_cm:
             if span is not None:
                 annotate_span(span, op="read_file", env=self._id, path=path)
-            call = self._client._filesystem.ReadFile(req, metadata=self._metadata())
+            call = None
             try:
-                async for msg in call:
-                    if msg.chunk:
-                        total_bytes += len(msg.chunk)
-                        yield msg.chunk
-                if span is not None:
-                    set_attributes(span, {"ate_env.file.size": total_bytes})
-                    annotate_span(span, bytes=total_bytes)
-            except grpc.RpcError as e:
-                raise map_rpc_error(e) from e
+                try:
+                    call = self._client._filesystem.ReadFile(req, metadata=self._metadata())
+                    async for msg in call:
+                        if msg.chunk:
+                            total_bytes += len(msg.chunk)
+                            yield msg.chunk
+                    if span is not None:
+                        set_attributes(span, {"ate_env.file.size": total_bytes})
+                        annotate_span(span, bytes=total_bytes)
+                except grpc.RpcError as e:
+                    raise map_rpc_error(e) from e
+            except GeneratorExit:
+                raise
+            except BaseException as exc:
+                if outer and not metrics.client_fault_suppressed(exc):
+                    set_fault_attributes(span, exc, fault_phase)
+                    if outer_op:
+                        metrics.record_client_fault("read_file", exc, fault_phase)
+                raise
             finally:
-                call.cancel()
+                if call is not None:
+                    call.cancel()
 
     async def read_file_bytes(self, path: str) -> bytes:
         """Read a whole file into memory."""
@@ -417,6 +450,7 @@ class Env:
         if seek_offset < 0:
             raise ValueError(f"ate_env_rl: seek_offset must be >= 0, got {seek_offset}")
         outer = not in_handle_span.get() and not in_env_span.get()
+        fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
         tracer = self._client.tracer if outer else None
         span_cm = (
             start_span(
@@ -436,21 +470,29 @@ class Env:
             if outer and is_measure_mode()
             else nullcontext()
         )
-        with span_cm as span, metric_cm:
+        op_cm = metrics.track_fault_operation("write_file") if outer else nullcontext(False)
+        with span_cm as span, metric_cm, op_cm as outer_op:
             if span is not None:
                 annotate_span(span, op="write_file", env=self._id, path=path)
             try:
-                resp = await self._client._filesystem.WriteFile(
-                    self._write_requests(path, data, mode, seek_offset),
-                    metadata=self._metadata(),
-                )
-            except grpc.RpcError as e:
-                raise map_rpc_error(e) from e
-            written = int(resp.bytes_written)
-            if span is not None:
-                set_attributes(span, {"ate_env.file.size": written})
-                annotate_span(span, bytes=written)
-            return written
+                try:
+                    resp = await self._client._filesystem.WriteFile(
+                        self._write_requests(path, data, mode, seek_offset),
+                        metadata=self._metadata(),
+                    )
+                except grpc.RpcError as e:
+                    raise map_rpc_error(e) from e
+                written = int(resp.bytes_written)
+                if span is not None:
+                    set_attributes(span, {"ate_env.file.size": written})
+                    annotate_span(span, bytes=written)
+                return written
+            except BaseException as exc:
+                if outer and not metrics.client_fault_suppressed(exc):
+                    set_fault_attributes(span, exc, fault_phase)
+                    if outer_op:
+                        metrics.record_client_fault("write_file", exc, fault_phase)
+                raise
 
     async def _write_requests(
         self, path: str, data: _ByteSource, mode: int, seek_offset: int

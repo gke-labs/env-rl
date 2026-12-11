@@ -33,6 +33,7 @@ from .backend.mock import MockBackendDriver
 from .backend.substrate import SubstrateBackendDriver
 from .config import ALLOWED_BACKENDS, FleetConfig, TracerConfig, ValidationError
 from .errors import PreflightError
+from .faults import FAULT_PHASE_BEFORE_EPISODE
 from .handle import SandboxHandle
 from .observability import Observer, RunReport, repo_family
 from .preflight import PreflightCoverage
@@ -40,6 +41,7 @@ from .runtime.base import RuntimeGuestHook
 from .sizing import plan_replicas
 from .sources import FieldSpec, TaskSource, to_tasks
 from .strategies import STRATEGIES
+from .telemetry import metrics
 from .telemetry.trace_recorder import (
     current_slot_wait_s,
     is_trace_mode,
@@ -964,8 +966,17 @@ class SandboxFleet:
         else:
             task_obj = task
 
-        with self._obs.phase("acquire", backend=self.backend_label, family=repo_family(task_obj)):
-            return self._acquire_task(task_obj, timeout_s)
+        with (
+            self._obs.phase("acquire", backend=self.backend_label, family=repo_family(task_obj)),
+            metrics.fault_phase_scope(FAULT_PHASE_BEFORE_EPISODE),
+            metrics.track_fault_operation("acquire") as outer_acquire,
+        ):
+            try:
+                return self._acquire_task(task_obj, timeout_s)
+            except BaseException as exc:
+                if outer_acquire:
+                    metrics.record_client_fault("acquire", exc, FAULT_PHASE_BEFORE_EPISODE)
+                raise
 
     def _acquire_task(self, task_obj: Task, timeout_s: float | None) -> SandboxHandle:
         # ttfi starts when the caller asked for a sandbox: before the strategy's

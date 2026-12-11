@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import os
@@ -36,6 +37,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..errors import NotFoundError
+from ..faults import classify_fault, validate_fault_phase
 from .trace_recorder import get_bench_context, is_measure_mode
 
 logger = logging.getLogger("ate_env_rl.telemetry.metrics")
@@ -217,9 +220,44 @@ SUBPHASE_FAMILIES: dict[str, tuple[str, str]] = {
 
 _ALLOWED_SOURCES = frozenset({"warm_pool", "cold_create", "mock", "direct"})
 
+# Closed operation label set for ate_env_client_faults_total (AC-25.2):
+# 1:1 with the 14 ate_env_client.<op> span suffixes for classified operations.
+CLIENT_FAULT_OPERATIONS: frozenset[str] = frozenset(
+    {
+        "acquire",
+        "create_environment",
+        "get_environment",
+        "suspend_environment",
+        "set_environment_time_to_live",
+        "fork_environment",
+        "set_environment_egress_policy",
+        "get_environment_egress_policy",
+        "check_environment_egress",
+        "exec",
+        "read_file",
+        "write_file",
+        "shell",
+        "start_process",
+    }
+)
+
+_ACTIVE_FAULT_OPS: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "ate_env_active_fault_ops", default=frozenset()
+)
+_FAULT_PHASE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "ate_env_fault_phase", default=None
+)
+_SUPPRESS_CLIENT_FAULTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ate_env_suppress_client_faults", default=False
+)
+_SUPPRESS_NOT_FOUND_FAULTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ate_env_suppress_not_found_faults", default=False
+)
+
 _ENABLED = False
 _HISTOGRAMS: dict[str, Any] = {}
 _SUBPHASE_HISTOGRAMS: dict[str, Any] = {}
+_CLIENT_FAULTS: Any = None
 # (family name) -> (max gauge, min gauge); see _observe_extremes.
 _EXTREMES: dict[str, tuple[Any, Any]] = {}
 _EXTREME_VALUES: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[float, float]] = {}
@@ -280,6 +318,117 @@ def _subphase_histogram(phase: str) -> Any:
                 )
                 _SUBPHASE_HISTOGRAMS[phase] = hist
     return hist
+
+
+def _client_faults_counter() -> Any:
+    global _CLIENT_FAULTS  # noqa: PLW0603
+    counter = _CLIENT_FAULTS
+    if counter is None:
+        prom = _load_prom()  # before _LOCK, as in _histogram
+        if prom is None:
+            return None
+        with _LOCK:
+            counter = _CLIENT_FAULTS
+            if counter is None:
+                counter = _metric(
+                    prom.Counter,
+                    "ate_env_client_faults_total",
+                    "Client and handle operations that failed, by operation, fault tier and category",
+                    ["operation", "tier", "category"],
+                )
+                _CLIENT_FAULTS = counter
+    return counter
+
+
+def is_fault_operation_active(operation: str) -> bool:
+    """Return True when an outer call already tracks fault counting for ``operation``."""
+    return operation in _ACTIVE_FAULT_OPS.get()
+
+
+@contextlib.contextmanager
+def fault_phase_scope(phase: str) -> Iterator[None]:
+    """Bind the active fault classification ``phase`` for nested client/handle calls (AC-26.1)."""
+    validate_fault_phase(phase)
+    token = _FAULT_PHASE.set(phase)
+    try:
+        yield
+    finally:
+        _FAULT_PHASE.reset(token)
+
+
+def current_fault_phase(default: str) -> str:
+    """Return the enclosing fault phase if active, otherwise ``default``."""
+    return _FAULT_PHASE.get() or default
+
+
+@contextlib.contextmanager
+def track_fault_operation(operation: str) -> Iterator[bool]:
+    """Track an active client fault ``operation`` to prevent same-op double-counting.
+
+    Yields ``True`` on the outermost entry for ``operation`` in the current
+    context and ``False`` when already nested inside the same ``operation``.
+    """
+    active = _ACTIVE_FAULT_OPS.get()
+    if operation in active:
+        yield False
+        return
+    token = _ACTIVE_FAULT_OPS.set(active | {operation})
+    try:
+        yield True
+    finally:
+        _ACTIVE_FAULT_OPS.reset(token)
+
+
+@contextlib.contextmanager
+def suppress_client_faults() -> Iterator[None]:
+    """Suppress client fault recording inside teardown operations (AC-26.1)."""
+    token = _SUPPRESS_CLIENT_FAULTS.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_CLIENT_FAULTS.reset(token)
+
+
+@contextlib.contextmanager
+def suppress_not_found_faults() -> Iterator[None]:
+    """Suppress ``NotFoundError`` client faults for expected-missing liveness probes."""
+    token = _SUPPRESS_NOT_FOUND_FAULTS.set(True)
+    try:
+        yield
+    finally:
+        _SUPPRESS_NOT_FOUND_FAULTS.reset(token)
+
+
+def client_fault_suppressed(exc: BaseException) -> bool:
+    """Return True when ``exc`` should not be recorded as a client fault in this context."""
+    if _SUPPRESS_CLIENT_FAULTS.get():
+        return True
+    return _SUPPRESS_NOT_FOUND_FAULTS.get() and isinstance(exc, NotFoundError)
+
+
+def record_client_fault(operation: str, exc: BaseException, phase: str) -> tuple[str, str]:
+    """Record one classified failing client or handle call in ``ate_env_client_faults_total``.
+
+    Validates ``operation`` against :data:`CLIENT_FAULT_OPERATIONS` and
+    classifies ``(exc, phase)`` via :func:`ate_env_rl.faults.classify_fault`.
+    A no-op for Prometheus until client metrics or measure mode are enabled,
+    and always a no-op without the ``metrics`` extra.
+    """
+    if operation not in CLIENT_FAULT_OPERATIONS:
+        raise ValueError(
+            f"operation must be one of {sorted(CLIENT_FAULT_OPERATIONS)}, got {operation!r}"
+        )
+    tier, category = classify_fault(exc, phase)
+    if client_fault_suppressed(exc):
+        return tier, category
+    measure = is_measure_mode()
+    if measure and not _ENABLED and _load_prom() is not None:
+        enable_client_metrics()
+    if _ENABLED:
+        counter = _client_faults_counter()
+        if counter is not None:
+            counter.labels(operation=operation, tier=tier, category=category).inc()
+    return tier, category
 
 
 def _observe_extremes(name: str, doc: str, labelnames: list[str], labels: dict[str, str], seconds: float) -> None:

@@ -860,6 +860,9 @@ _ALLOWED_ATTRIBUTE_KEYS = {
     "ate_env.file.size",
     "ate_env.replicas",
     "ate_env.rootfs_image",
+    "ate_env.fault.tier",
+    "ate_env.fault.category",
+    "ate_env.fault.detail",
     "rpc.system.name",
     "rpc.method",
     "server.address",
@@ -1075,3 +1078,1058 @@ def test_executable_never_records_assignments_prop(prefix, name, secret, value, 
     if got is not None:
         assert secret not in got
         assert "=" not in got
+
+
+# --- fault tier spans & client fault metrics (AC-25) --------------------- #
+
+
+def _isolated_client_faults(monkeypatch):
+    prom = pytest.importorskip("prometheus_client")
+    from ate_env_rl.telemetry import metrics
+
+    reg = prom.CollectorRegistry()
+    counter = prom.Counter(
+        "ate_env_client_faults_total",
+        "Client faults (isolated test registry)",
+        ["operation", "tier", "category"],
+        registry=reg,
+    )
+    monkeypatch.setattr(metrics, "_CLIENT_FAULTS", counter)
+    monkeypatch.setattr(metrics, "_ENABLED", True)
+    return reg
+
+
+def _client_fault_counts(reg) -> dict[tuple[str, str, str], float]:
+    out: dict[tuple[str, str, str], float] = {}
+    for family in reg.collect():
+        if family.name == "ate_env_client_faults":
+            for s in family.samples:
+                if s.name == "ate_env_client_faults_total" and s.value:
+                    key = (s.labels["operation"], s.labels["tier"], s.labels["category"])
+                    out[key] = s.value
+    return out
+
+
+async def test_direct_caller_acquire_and_handle_fault_spans_and_metrics_ac25(
+    spans, fake_stack, monkeypatch
+):
+    """AC-25.2 & AC-25.4: all 14 operations record fault spans & single-counted client metrics."""
+    import asyncio
+
+    from ate_env_rl import EgressPolicy
+    from ate_env_rl.backend.substrate import SubstrateBackendDriver
+    from ate_env_rl.config import ObservabilityConfig
+    from ate_env_rl.errors import (
+        START_FAILURE_CRASHED,
+        START_FAILURE_NO_CAPACITY,
+        CommandExecutionError,
+        NotFoundError,
+        RpcError,
+        SandboxProtocolError,
+        SandboxStartError,
+        SandboxUnavailableError,
+    )
+    from ate_env_rl.faults import PERMITTED_FAULT_PAIRS
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.runtime.substrate_env_client import SubstrateEnvClientRuntime
+    from ate_env_rl.telemetry import metrics
+
+    reg = _isolated_client_faults(monkeypatch)
+    client, fakes = fake_stack
+    tracer = tracing.tracer_from_config(TracerConfig(enable_tracing=True))
+    client.tracer = tracer
+
+    # Helper to inject one-shot gRPC errors on fake servicers.
+    class _FakeRpcError(grpc.RpcError):
+        def __init__(self, code: grpc.StatusCode, details: str, trailer: str | None = None):
+            self._code = code
+            self._details = details
+            self._trailer = (("ate-env-start-failure", trailer),) if trailer else ()
+
+        def code(self):
+            return self._code
+
+        def details(self):
+            return self._details
+
+        def trailing_metadata(self):
+            return self._trailer
+
+    # 1. Direct SandboxFleet.acquire (mock backend raising no_capacity)
+    mock_fleet = SandboxFleet(
+        FleetConfig(
+            backend="mock",
+            tracing=TracerConfig(enable_tracing=True),
+            observability=ObservabilityConfig(enable_metrics=False),
+        )
+    )
+    monkeypatch.setattr(
+        mock_fleet.backend,
+        "acquire",
+        lambda *a, **k: (_ for _ in ()).throw(
+            SandboxStartError("no room", reason=START_FAILURE_NO_CAPACITY)
+        ),
+    )
+    with pytest.raises(SandboxStartError):
+        mock_fleet.acquire(Task(id="t-acq", image="img"))
+
+    acq_spans = _by_name(spans.get_finished_spans())["ate_env_fleet.acquire"]
+    assert acq_spans[-1].attributes["ate_env.fault.tier"] == "tier1_before_episode"
+    assert acq_spans[-1].attributes["ate_env.fault.category"] == "no_capacity"
+    assert (
+        f"SandboxStartError(reason={START_FAILURE_NO_CAPACITY})"
+        in acq_spans[-1].attributes["ate_env.fault.detail"]
+    )
+    assert _client_fault_counts(reg)[("acquire", "tier1_before_episode", "no_capacity")] == 1.0
+
+    # 2. Nested AsyncSandboxFleet.acquire -> SubstrateBackendDriver.acquire_async -> Client.create:
+    # distinct ops (acquire + create_environment) each increment ONCE, never double-counting acquire.
+    spans.clear()
+    driver = SubstrateBackendDriver(client=client, tracer_config=TracerConfig(enable_tracing=True))
+    async_fleet = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            tracing=TracerConfig(enable_tracing=True),
+            observability=ObservabilityConfig(enable_metrics=False),
+        ),
+        driver=driver,
+    )
+
+    async def fail_create(req, metadata=None):
+        raise _FakeRpcError(grpc.StatusCode.NOT_FOUND, "template missing")
+
+    orig_create = client._environments.CreateEnvironment
+    monkeypatch.setattr(client._environments, "CreateEnvironment", fail_create)
+    with pytest.raises(SandboxStartError):
+        await async_fleet.acquire(Task(id="t-sub", image="img"))
+    monkeypatch.setattr(client._environments, "CreateEnvironment", orig_create)
+
+    nested_by_name = _by_name(spans.get_finished_spans())
+    for span_name in (
+        "ate_env_fleet.acquire",
+        "ate_env_client.acquire",
+        "ate_env_client.create_environment",
+    ):
+        (sp,) = nested_by_name[span_name]
+        assert sp.attributes["ate_env.fault.tier"] == "tier1_before_episode", span_name
+        assert sp.attributes["ate_env.fault.category"] == "other", span_name
+        assert "ate_env.fault.detail" in sp.attributes, span_name
+
+    counts = _client_fault_counts(reg)
+    assert counts[("acquire", "tier1_before_episode", "other")] == 1.0
+    assert counts[("create_environment", "tier1_before_episode", "other")] == 1.0
+
+    # Direct SubstrateBackendDriver.acquire_async timeout (without fleet wrapper) increments acquire once.
+    spans.clear()
+
+    async def slow_create(req, metadata=None):
+        await asyncio.sleep(5)
+
+    monkeypatch.setattr(client._environments, "CreateEnvironment", slow_create)
+    with pytest.raises(SandboxStartError):
+        await driver.acquire_async("tmpl", run_id="r-dir", timeout_s=0.05)
+    monkeypatch.setattr(client._environments, "CreateEnvironment", orig_create)
+    (dir_acq,) = _by_name(spans.get_finished_spans())["ate_env_client.acquire"]
+    assert dir_acq.attributes["ate_env.fault.tier"] == "tier1_before_episode"
+    assert dir_acq.attributes["ate_env.fault.category"] == "create_timeout"
+    assert "ate_env.fault.detail" in dir_acq.attributes
+    assert _client_fault_counts(reg)[("acquire", "tier1_before_episode", "create_timeout")] == 1.0
+
+    # 3. Direct Client (8 classified ops) and thin Env wrappers (single count per failure!).
+    env = await client.create("e-fault", atespace="a")
+    spans.clear()
+
+    async def fail_unavail(*args, **kwargs):
+        raise _FakeRpcError(grpc.StatusCode.UNAVAILABLE, "backend unavailable")
+
+    async def fail_not_found(*args, **kwargs):
+        raise _FakeRpcError(grpc.StatusCode.NOT_FOUND, "missing env")
+
+    async def fail_crashed(*args, **kwargs):
+        raise _FakeRpcError(grpc.StatusCode.UNAVAILABLE, "died", trailer=START_FAILURE_CRASHED)
+
+    client_ops = [
+        (
+            "create_environment",
+            "CreateEnvironment",
+            fail_unavail,
+            lambda: client.create("e-fail", atespace="a"),
+            "tier1_before_episode",
+            "transport_error",
+            True,
+        ),
+        (
+            "get_environment",
+            "GetEnvironment",
+            fail_unavail,
+            lambda: client.get("e-fault", atespace="a"),
+            "tier3_during_episode",
+            "other",
+            True,
+        ),
+        (
+            "suspend_environment",
+            "SuspendEnvironment",
+            fail_unavail,
+            lambda: client.suspend("e-fault", atespace="a"),
+            "tier3_during_episode",
+            "other",
+            True,
+        ),
+        (
+            "set_environment_time_to_live",
+            "SetEnvironmentTimeToLive",
+            fail_not_found,
+            lambda: client.set_time_to_live("e-fault", 60, atespace="a"),
+            "tier2_policy",
+            "nonzero_exit",
+            False,
+        ),
+        (
+            "fork_environment",
+            "ForkEnvironment",
+            fail_unavail,
+            lambda: client.fork("e-fault", 1, atespace="a"),
+            "tier3_during_episode",
+            "other",
+            True,
+        ),
+        (
+            "set_environment_egress_policy",
+            "SetEnvironmentEgressPolicy",
+            fail_not_found,
+            lambda: client.set_egress_policy("e-fault", EgressPolicy(), atespace="a"),
+            "tier2_policy",
+            "nonzero_exit",
+            False,
+        ),
+        (
+            "get_environment_egress_policy",
+            "GetEnvironmentEgressPolicy",
+            fail_not_found,
+            lambda: client.get_egress_policy("e-fault", atespace="a"),
+            "tier2_policy",
+            "nonzero_exit",
+            False,
+        ),
+        (
+            "check_environment_egress",
+            "CheckEnvironmentEgress",
+            fail_crashed,
+            lambda: client.check_egress("e-fault", ["example.com"], atespace="a"),
+            "tier3_during_episode",
+            "sandbox_crash",
+            True,
+        ),
+    ]
+    for op, rpc_attr, stub_fn, call_fn, exp_tier, exp_cat, want_detail in client_ops:
+        before = _client_fault_counts(reg).get((op, exp_tier, exp_cat), 0.0)
+        spans.clear()
+        orig = getattr(client._environments, rpc_attr)
+        monkeypatch.setattr(client._environments, rpc_attr, stub_fn)
+        with pytest.raises((RpcError, NotFoundError, SandboxStartError)):
+            await call_fn()
+        monkeypatch.setattr(client._environments, rpc_attr, orig)
+        (sp,) = _by_name(spans.get_finished_spans())[f"ate_env_client.{op}"]
+        assert sp.attributes["ate_env.fault.tier"] == exp_tier, op
+        assert sp.attributes["ate_env.fault.category"] == exp_cat, op
+        assert ("ate_env.fault.detail" in sp.attributes) is want_detail, op
+        assert _client_fault_counts(reg)[(op, exp_tier, exp_cat)] == before + 1.0
+
+    # Thin Env wrappers delegating to Client increment each operation ONCE (no double-counting).
+    env_wrapper_ops = [
+        ("get_environment", "GetEnvironment", fail_unavail, lambda: env.info(), "tier3_during_episode", "other"),
+        ("suspend_environment", "SuspendEnvironment", fail_unavail, lambda: env.suspend(), "tier3_during_episode", "other"),
+        ("set_environment_time_to_live", "SetEnvironmentTimeToLive", fail_not_found, lambda: env.set_time_to_live(60), "tier2_policy", "nonzero_exit"),
+        ("fork_environment", "ForkEnvironment", fail_unavail, lambda: env.fork(1), "tier3_during_episode", "other"),
+        ("set_environment_egress_policy", "SetEnvironmentEgressPolicy", fail_not_found, lambda: env.set_egress_policy(EgressPolicy()), "tier2_policy", "nonzero_exit"),
+        ("get_environment_egress_policy", "GetEnvironmentEgressPolicy", fail_not_found, lambda: env.egress_policy(), "tier2_policy", "nonzero_exit"),
+        ("check_environment_egress", "CheckEnvironmentEgress", fail_crashed, lambda: env.check_egress(["a.test"]), "tier3_during_episode", "sandbox_crash"),
+    ]
+    for op, rpc_attr, stub_fn, call_fn, exp_tier, exp_cat in env_wrapper_ops:
+        before = _client_fault_counts(reg).get((op, exp_tier, exp_cat), 0.0)
+        orig = getattr(client._environments, rpc_attr)
+        monkeypatch.setattr(client._environments, rpc_attr, stub_fn)
+        with pytest.raises((RpcError, NotFoundError, SandboxStartError)):
+            await call_fn()
+        monkeypatch.setattr(client._environments, rpc_attr, orig)
+        assert _client_fault_counts(reg)[(op, exp_tier, exp_cat)] == before + 1.0, op
+
+    # 4. Direct Env guest operations: start_process, shell, read_file, read_file_bytes, write_file.
+    orig_start = client._processes.StartProcess
+    monkeypatch.setattr(client._processes, "StartProcess", fail_unavail)
+    spans.clear()
+    with pytest.raises(RpcError):
+        await env.start_process(["echo", "hi"])
+    (sp_start,) = _by_name(spans.get_finished_spans())["ate_env_client.start_process"]
+    assert sp_start.attributes["ate_env.fault.tier"] == "tier3_during_episode"
+    assert sp_start.attributes["ate_env.fault.category"] == "other"
+    assert "ate_env.fault.detail" in sp_start.attributes
+    assert _client_fault_counts(reg)[("start_process", "tier3_during_episode", "other")] == 1.0
+
+    # Env.shell delegates to start_process internally, so failing shell increments shell=1, start_process unchanged!
+    spans.clear()
+    with pytest.raises(RpcError):
+        await env.shell("echo hi")
+    (sp_shell,) = _by_name(spans.get_finished_spans())["ate_env_client.shell"]
+    assert sp_shell.attributes["ate_env.fault.tier"] == "tier3_during_episode"
+    assert sp_shell.attributes["ate_env.fault.category"] == "other"
+    assert _client_fault_counts(reg)[("shell", "tier3_during_episode", "other")] == 1.0
+    assert _client_fault_counts(reg)[("start_process", "tier3_during_episode", "other")] == 1.0
+    monkeypatch.setattr(client._processes, "StartProcess", orig_start)
+
+    # Env.read_file and Env.read_file_bytes (single count each; early GeneratorExit records no fault).
+    import contextlib
+
+    fakes.filesystem.files["chunked.txt"] = b"chunk1" * 20
+    spans.clear()
+    before_rf = sum(v for k, v in _client_fault_counts(reg).items() if k[0] == "read_file")
+    async with contextlib.aclosing(env.read_file("chunked.txt")) as chunks:
+        async for _chunk in chunks:
+            break  # triggers GeneratorExit -> must NOT record a fault
+    (sp_ok_rf,) = _by_name(spans.get_finished_spans())["ate_env_client.read_file"]
+    assert "ate_env.fault.tier" not in sp_ok_rf.attributes
+    assert sum(v for k, v in _client_fault_counts(reg).items() if k[0] == "read_file") == before_rf
+
+    spans.clear()
+    with pytest.raises(NotFoundError):
+        await env.read_file_bytes("definitely-missing.txt")
+    (sp_rf_nf,) = _by_name(spans.get_finished_spans())["ate_env_client.read_file"]
+    assert sp_rf_nf.attributes["ate_env.fault.tier"] == "tier2_policy"
+    assert sp_rf_nf.attributes["ate_env.fault.category"] == "nonzero_exit"
+    assert "ate_env.fault.detail" not in sp_rf_nf.attributes
+    assert _client_fault_counts(reg)[("read_file", "tier2_policy", "nonzero_exit")] == 1.0
+
+    # Env.write_file failure
+    orig_write = client._filesystem.WriteFile
+    monkeypatch.setattr(client._filesystem, "WriteFile", fail_unavail)
+    spans.clear()
+    with pytest.raises(RpcError):
+        await env.write_file("/a.txt", b"hello")
+    (sp_wf,) = _by_name(spans.get_finished_spans())["ate_env_client.write_file"]
+    assert sp_wf.attributes["ate_env.fault.tier"] == "tier3_during_episode"
+    assert sp_wf.attributes["ate_env.fault.category"] == "other"
+    assert _client_fault_counts(reg)[("write_file", "tier3_during_episode", "other")] == 1.0
+    monkeypatch.setattr(client._filesystem, "WriteFile", orig_write)
+
+    # 5. SandboxHandle sync + async methods (exec, exec_async, read_file_bytes, read_file_bytes_async,
+    # write_file, write_file_async) via SubstrateEnvClientRuntime (zero double-counting with Env).
+    # Sync handle methods use a separate threaded_fake_server LoopRunner so run() doesn't block this loop.
+    sync_runner = LoopRunner(name="ac25-sync-handle")
+    sync_server, sync_port = sync_runner.run(_start_fake_server())
+    try:
+        # Async handle on fake_stack
+        async_rt = SubstrateEnvClientRuntime(
+            env_id=env.id, atespace="a", env=env, loop_runner=LoopRunner()
+        )
+        async_handle = SandboxHandle(
+            sandbox_id=env.id,
+            endpoint="",
+            task=Task(id="th-async", image="img"),
+            run_id="r-h",
+            backend=None,
+            runtime=async_rt,
+            tracer=tracer,
+        )
+
+        # exec_async: non-zero exit 137 -> guest_oom (tier 2, no detail), exec +1, shell/start_process unchanged
+        fakes.processes.next_procs.append(FakeProc(exit_code=137, timed_out=False))
+        spans.clear()
+        before_shell = sum(v for k, v in _client_fault_counts(reg).items() if k[0] == "shell")
+        with pytest.raises(CommandExecutionError):
+            await async_handle.exec_async("python oom.py")
+        (sp_ex_oom,) = _by_name(spans.get_finished_spans())["ate_env_client.exec"]
+        assert sp_ex_oom.attributes["ate_env.fault.tier"] == "tier2_policy"
+        assert sp_ex_oom.attributes["ate_env.fault.category"] == "guest_oom"
+        assert "ate_env.fault.detail" not in sp_ex_oom.attributes
+        assert _client_fault_counts(reg)[("exec", "tier2_policy", "guest_oom")] == 1.0
+        assert sum(v for k, v in _client_fault_counts(reg).items() if k[0] == "shell") == before_shell
+
+        # read_file_bytes_async: NotFoundError -> FileNotFoundError (tier 2, single count)
+        before_rf_t2 = _client_fault_counts(reg).get(("read_file", "tier2_policy", "nonzero_exit"), 0.0)
+        spans.clear()
+        with pytest.raises(FileNotFoundError):
+            await async_handle.read_file_bytes_async("/no-such-file.txt")
+        (sp_hrfa,) = _by_name(spans.get_finished_spans())["ate_env_client.read_file"]
+        assert sp_hrfa.attributes["ate_env.fault.tier"] == "tier2_policy"
+        assert sp_hrfa.attributes["ate_env.fault.category"] == "nonzero_exit"
+        assert "ate_env.fault.detail" not in sp_hrfa.attributes
+        assert _client_fault_counts(reg)[("read_file", "tier2_policy", "nonzero_exit")] == before_rf_t2 + 1.0
+
+        # write_file_async: UNAVAILABLE -> SandboxUnavailableError (tier 3, single count)
+        before_wf_t3 = _client_fault_counts(reg).get(("write_file", "tier3_during_episode", "other"), 0.0)
+        monkeypatch.setattr(client._filesystem, "WriteFile", fail_unavail)
+        spans.clear()
+        with pytest.raises(SandboxUnavailableError):
+            await async_handle.write_file_async("/fail-async.txt", b"payload")
+        monkeypatch.setattr(client._filesystem, "WriteFile", orig_write)
+        (sp_hwfa,) = _by_name(spans.get_finished_spans())["ate_env_client.write_file"]
+        assert sp_hwfa.attributes["ate_env.fault.tier"] == "tier3_during_episode"
+        assert sp_hwfa.attributes["ate_env.fault.category"] == "other"
+        assert "ate_env.fault.detail" in sp_hwfa.attributes
+        assert _client_fault_counts(reg)[("write_file", "tier3_during_episode", "other")] == before_wf_t3 + 1.0
+        await async_rt.close_async()
+
+        # Sync handle methods (exec, read_file_bytes, write_file) via SubstrateEnvClientRuntime
+        sync_rt = SubstrateEnvClientRuntime(
+            env_id="e-sync",
+            endpoint=f"127.0.0.1:{sync_port}",
+            atespace="ate-env",
+            tracer_config=TracerConfig(enable_tracing=True),
+        )
+        sync_handle = SandboxHandle(
+            sandbox_id="e-sync",
+            endpoint=f"127.0.0.1:{sync_port}",
+            task=Task(id="th-sync", image="img"),
+            run_id="r-s",
+            backend=None,
+            runtime=sync_rt,
+            tracer=tracer,
+        )
+
+        # sync read_file_bytes -> FileNotFoundError (tier 2, single count)
+        before_rf_t2 = _client_fault_counts(reg).get(("read_file", "tier2_policy", "nonzero_exit"), 0.0)
+        spans.clear()
+        with pytest.raises(FileNotFoundError):
+            sync_handle.read_file_bytes("/sync-missing.txt")
+        (sp_hrfs,) = _by_name(spans.get_finished_spans())["ate_env_client.read_file"]
+        assert sp_hrfs.attributes["ate_env.fault.tier"] == "tier2_policy"
+        assert sp_hrfs.attributes["ate_env.fault.category"] == "nonzero_exit"
+        assert _client_fault_counts(reg)[("read_file", "tier2_policy", "nonzero_exit")] == before_rf_t2 + 1.0
+
+        # sync write_file -> InvalidArgumentError wrapped in SandboxProtocolError (row 14 -> tier 2, single count)
+        async def fail_invalid(*args, **kwargs):
+            raise _FakeRpcError(grpc.StatusCode.INVALID_ARGUMENT, "bad path")
+
+        sync_env = sync_rt.env
+        orig_sync_write = sync_env._client._filesystem.WriteFile
+        monkeypatch.setattr(sync_env._client._filesystem, "WriteFile", fail_invalid)
+        spans.clear()
+        with pytest.raises(SandboxProtocolError):
+            sync_handle.write_file("/bad-sync.txt", b"data")
+        monkeypatch.setattr(sync_env._client._filesystem, "WriteFile", orig_sync_write)
+        (sp_hwfs,) = _by_name(spans.get_finished_spans())["ate_env_client.write_file"]
+        assert sp_hwfs.attributes["ate_env.fault.tier"] == "tier2_policy"
+        assert sp_hwfs.attributes["ate_env.fault.category"] == "nonzero_exit"
+        assert "ate_env.fault.detail" not in sp_hwfs.attributes
+        assert _client_fault_counts(reg)[("write_file", "tier2_policy", "nonzero_exit")] == 1.0
+
+        # sync exec -> UNAVAILABLE wrapped in SandboxUnavailableError (tier 3, single count)
+        orig_sync_start = sync_env._client._processes.StartProcess
+        monkeypatch.setattr(sync_env._client._processes, "StartProcess", fail_unavail)
+        spans.clear()
+        with pytest.raises(SandboxUnavailableError):
+            sync_handle.exec(["echo", "sync-fail"])
+        monkeypatch.setattr(sync_env._client._processes, "StartProcess", orig_sync_start)
+        (sp_exs,) = _by_name(spans.get_finished_spans())["ate_env_client.exec"]
+        assert sp_exs.attributes["ate_env.fault.tier"] == "tier3_during_episode"
+        assert sp_exs.attributes["ate_env.fault.category"] == "other"
+        assert "ate_env.fault.detail" in sp_exs.attributes
+        assert _client_fault_counts(reg)[("exec", "tier3_during_episode", "other")] == 1.0
+        sync_rt.close()
+    finally:
+        sync_runner.run(sync_server.stop(None))
+        sync_runner.stop()
+
+    # 6. Teardown (Client.delete, release/recycle) and healthy preflight probe record NO client faults.
+    before_all = dict(_client_fault_counts(reg))
+    spans.clear()
+    await driver.preflight_async()  # probe returns NotFoundError -> healthy, suppressed
+    for sp in spans.get_finished_spans():
+        assert "ate_env.fault.tier" not in sp.attributes
+    assert _client_fault_counts(reg) == before_all
+
+    orig_del = client._environments.DeleteEnvironment
+    monkeypatch.setattr(client._environments, "DeleteEnvironment", fail_unavail)
+    spans.clear()
+    with pytest.raises(RpcError):
+        await client.delete("e-fault", atespace="a")
+    monkeypatch.setattr(client._environments, "DeleteEnvironment", orig_del)
+    for sp in spans.get_finished_spans():
+        assert "ate_env.fault.tier" not in sp.attributes
+    assert _client_fault_counts(reg) == before_all
+
+    # Recycle suspend failure inside release_async stays outside fault classification (AC-26.1).
+    orig_susp = client._environments.SuspendEnvironment
+    monkeypatch.setattr(client._environments, "SuspendEnvironment", fail_unavail)
+    spans.clear()
+    inst = await driver.acquire_async("tmpl", run_id="r-rel")
+    spans.clear()
+    await driver.release_async(inst.instance_id, recycle=True)
+    monkeypatch.setattr(client._environments, "SuspendEnvironment", orig_susp)
+    for sp in spans.get_finished_spans():
+        assert "ate_env.fault.tier" not in sp.attributes
+    assert _client_fault_counts(reg) == before_all
+
+    # Every one of the 14 operations was exercised and every emitted pair is in Go's 13 pairs.
+    final_counts = _client_fault_counts(reg)
+    assert {op for op, _, _ in final_counts} == metrics.CLIENT_FAULT_OPERATIONS
+    for op, tier, cat in final_counts:
+        assert (tier, cat) in PERMITTED_FAULT_PAIRS, (op, tier, cat)
+
+
+async def test_nonstrict_exec_result_records_no_fault_ac25(spans, fake_stack, monkeypatch):
+    """AC-25.2 & AC-25.4: exec(check=False) returning ExecResult records no fault; infra errors do."""
+    from ate_env_rl.errors import SandboxUnavailableError
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.types import ExecResult
+
+    reg = _isolated_client_faults(monkeypatch)
+    tracer = tracing.tracer_from_config(TracerConfig(enable_tracing=True))
+
+    results_queue = [
+        ExecResult(exit_code=1, stdout="out", stderr="err", timed_out=False),
+        ExecResult(exit_code=137, stdout="", stderr="killed", timed_out=False),
+        ExecResult(exit_code=None, stdout="", stderr="", timed_out=True),
+    ]
+
+    class _StubRuntime:
+        def __init__(self):
+            self.idx = 0
+
+        def exec(self, *a, **k):
+            r = results_queue[self.idx]
+            self.idx += 1
+            return r
+
+        async def exec_async(self, *a, **k):
+            return self.exec(*a, **k)
+
+    rt = _StubRuntime()
+    handle = SandboxHandle(
+        sandbox_id="sb-ns",
+        endpoint="",
+        task=Task(id="t-ns", image="img"),
+        run_id="r-ns",
+        backend=None,
+        runtime=rt,
+        tracer=tracer,
+    )
+
+    # Sync check=False across non-zero, exit 137, and timed_out=True
+    for _ in range(3):
+        res = handle.exec("cmd", check=False)
+        assert isinstance(res, ExecResult)
+
+    # Async check=False across the same three results
+    rt.idx = 0
+    for _ in range(3):
+        res = await handle.exec_async("cmd", check=False)
+        assert isinstance(res, ExecResult)
+
+    # Direct Env.shell returning non-zero exit code without raising records no fault either.
+    client, fakes = fake_stack
+    client.tracer = tracer
+    fakes.processes.next_procs.append(FakeProc(exit_code=2, timed_out=False))
+    shell_res = await client.env("e-ns").shell("exit 2")
+    assert shell_res.exit_code == 2
+
+    finished = spans.get_finished_spans()
+    assert len(_by_name(finished)["ate_env_client.exec"]) == 6
+    assert len(_by_name(finished)["ate_env_client.shell"]) == 1
+    for sp in finished:
+        attrs = dict(sp.attributes)
+        assert "ate_env.fault.tier" not in attrs, sp.name
+        assert "ate_env.fault.category" not in attrs, sp.name
+        assert "ate_env.fault.detail" not in attrs, sp.name
+    assert _client_fault_counts(reg) == {}
+
+    # Contrast: infrastructure exception still raises and records fault even with check=False.
+    monkeypatch.setattr(
+        rt,
+        "exec",
+        lambda *a, **k: (_ for _ in ()).throw(
+            SandboxUnavailableError("transport down", status="grpc UNAVAILABLE")
+        ),
+    )
+    spans.clear()
+    with pytest.raises(SandboxUnavailableError):
+        handle.exec("cmd", check=False)
+    (sp_infra,) = _by_name(spans.get_finished_spans())["ate_env_client.exec"]
+    assert sp_infra.attributes["ate_env.fault.tier"] == "tier3_during_episode"
+    assert sp_infra.attributes["ate_env.fault.category"] == "other"
+    assert "ate_env.fault.detail" in sp_infra.attributes
+    assert _client_fault_counts(reg) == {("exec", "tier3_during_episode", "other"): 1.0}
+
+
+async def test_fault_detail_allowlist_and_tier2_omission_ac25(spans, monkeypatch):
+    """AC-25.4 & AC-18: tier 1/3 spans carry structured detail <=200 chars; tier 2 omits detail."""
+    import asyncio
+
+    from ate_env_rl.config import ObservabilityConfig
+    from ate_env_rl.errors import (
+        START_FAILURE_CRASHED,
+        CommandStartError,
+        PermissionDeniedError,
+        SandboxProtocolError,
+        SandboxStartError,
+        SandboxUnavailableError,
+    )
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.types import ExecResult
+
+    secret = "TOP_SECRET_BEARER_TOKEN_42"
+    long_multiline_err_cls = type(
+        "Long\nMultiline\rError" + "Z" * 260,
+        (SandboxUnavailableError,),
+        {},
+    )
+
+    cfg = FleetConfig(
+        backend="mock",
+        strategy="none",
+        tracing=TracerConfig(enable_tracing=True),
+        observability=ObservabilityConfig(enable_metrics=False),
+    )
+    fleet = SandboxFleet(cfg)
+    fleet.load_tasks(
+        [
+            Task(id="t1-acquire", image="img"),
+            Task(id="t2-timeout", image="img"),
+            Task(id="t2-exit", image="img"),
+            Task(id="t2-start", image="img"),
+            Task(id="t2-user", image="img"),
+            Task(id="t2-wrapped-policy", image="img"),
+            Task(id="t3-crash", image="img"),
+            Task(id="t3-secret-fields", image="img"),
+            Task(id="t3-unavail", image="img"),
+        ]
+    )
+
+    real_acq = fleet.backend.acquire
+
+    def flaky_acq(template_id, run_id, **kw):
+        # Fail only the first acquire (t1-acquire) with a long multiline subclass name
+        # and secret-laden caller-set status string.
+        if not getattr(flaky_acq, "_failed", False):
+            flaky_acq._failed = True
+            raise long_multiline_err_cls(
+                f"leaked {secret}\nline2",
+                status=f"custom_status_{secret}\nline2",
+            )
+        return real_acq(template_id, run_id, **kw)
+
+    monkeypatch.setattr(fleet.backend, "acquire", flaky_acq)
+
+    def process(task, handle):
+        if task.id == "t2-timeout":
+            handle.runtime.exec = lambda *a, **k: ExecResult(
+                exit_code=None, stdout=secret, stderr=secret, timed_out=True
+            )
+            handle.exec(f"TOKEN={secret} sleep 10")
+        elif task.id == "t2-exit":
+            handle.runtime.exec = lambda *a, **k: ExecResult(
+                exit_code=2, stdout=secret, stderr=secret, timed_out=False
+            )
+            handle.exec(f"TOKEN={secret} false")
+        elif task.id == "t2-start":
+            handle.runtime.exec = lambda *a, **k: (_ for _ in ()).throw(
+                CommandStartError(f"missing {secret}")
+            )
+            handle.exec("missing-cmd")
+        elif task.id == "t2-user":
+            raise ValueError(f"user boom {secret}\nSTDOUT: {secret}")
+        elif task.id == "t2-wrapped-policy":
+            cause = PermissionDeniedError(f"denied {secret}")
+            err = SandboxProtocolError(f"wrapped {secret}")
+            err.__cause__ = cause
+            raise err
+        elif task.id == "t3-crash":
+            handle.runtime.exec = lambda *a, **k: (_ for _ in ()).throw(
+                SandboxStartError(f"died {secret}\nSTDERR: {secret}", reason=START_FAILURE_CRASHED)
+            )
+            handle.exec("echo hi")
+        elif task.id == "t3-secret-fields":
+            handle.runtime.exec = lambda *a, **k: (_ for _ in ()).throw(
+                SandboxStartError(
+                    f"wake failed {secret}",
+                    reason=f"custom_reason_{secret}",
+                    status=f"custom_status_{secret}",
+                )
+            )
+            handle.exec("echo wake")
+        elif task.id == "t3-unavail":
+            handle.runtime.write_file = lambda *a, **k: (_ for _ in ()).throw(
+                SandboxUnavailableError(f"lost {secret}", status="grpc UNAVAILABLE")
+            )
+            handle.write_file("/a.txt", "data")
+        return "ok"
+
+    fleet.run(process, concurrency=1)
+
+    # Also test cancellation on handle.exec_async -> tier 2 without detail.
+    class _CancelRuntime:
+        async def exec_async(self, *a, **k):
+            raise asyncio.CancelledError(secret)
+
+    cancel_handle = SandboxHandle(
+        sandbox_id="sb-cancel",
+        endpoint="",
+        task=Task(id="tc", image="img"),
+        run_id="rc",
+        backend=None,
+        runtime=_CancelRuntime(),
+        tracer=tracing.tracer_from_config(TracerConfig(enable_tracing=True)),
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await cancel_handle.exec_async("sleep 10")
+
+    finished = spans.get_finished_spans()
+    client_keys = {k for s in finished if s.name.startswith("ate_env_client.") for k in s.attributes}
+    assert client_keys <= _ALLOWED_ATTRIBUTE_KEYS, client_keys - _ALLOWED_ATTRIBUTE_KEYS
+
+    fault_spans = [s for s in finished if "ate_env.fault.tier" in s.attributes]
+    assert fault_spans
+    tier1_spans = [s for s in fault_spans if s.attributes["ate_env.fault.tier"] == "tier1_before_episode"]
+    tier2_spans = [s for s in fault_spans if s.attributes["ate_env.fault.tier"] == "tier2_policy"]
+    tier3_spans = [s for s in fault_spans if s.attributes["ate_env.fault.tier"] == "tier3_during_episode"]
+    assert tier1_spans and tier2_spans and tier3_spans
+
+    # Verify both fleet spans and client spans are represented.
+    assert any(s.name == "ate_env_fleet.acquire" for s in tier1_spans)
+    assert any(s.name == "ate_env_fleet.process" for s in tier2_spans)
+    assert any(s.name == "ate_env_fleet.process" for s in tier3_spans)
+    assert any(s.name == "ate_env_client.exec" for s in tier2_spans)
+    assert any(s.name == "ate_env_client.exec" for s in tier3_spans)
+    assert any(s.name == "ate_env_client.write_file" for s in tier3_spans)
+
+    # Verify truncation and newline-stripping actually exercised on the long multiline subclass name.
+    t1_details = [sp.attributes["ate_env.fault.detail"] for sp in tier1_spans]
+    assert any(
+        len(d) == 200 and d.endswith("...") and d.startswith("Long Multiline Error")
+        for d in t1_details
+    ), t1_details
+
+    # Verify non-allowlisted caller-set reason and status on SandboxStartError are dropped.
+    wake_spans = [
+        sp
+        for sp in tier3_spans
+        if sp.attributes.get("ate_env.fault.category") == "wake_resume_failure"
+    ]
+    assert wake_spans
+    for sp in wake_spans:
+        assert sp.attributes["ate_env.fault.detail"] == "SandboxStartError"
+
+    for sp in tier1_spans + tier3_spans:
+        detail = sp.attributes.get("ate_env.fault.detail")
+        assert isinstance(detail, str) and detail, (sp.name, dict(sp.attributes))
+        assert len(detail) <= 200, (sp.name, len(detail))
+        assert "\n" not in detail and "\r" not in detail, (sp.name, detail)
+        assert secret not in detail, (sp.name, detail)
+        assert "custom_status_" not in detail, (sp.name, detail)
+        assert "custom_reason_" not in detail, (sp.name, detail)
+        assert secret not in str(dict(sp.attributes)), (sp.name, dict(sp.attributes))
+
+    for sp in tier2_spans:
+        attrs = dict(sp.attributes)
+        assert "ate_env.fault.detail" not in attrs, (sp.name, attrs)
+        assert secret not in str(attrs), (sp.name, attrs)
+
+
+def test_before_episode_scope_classifies_nested_client_faults_as_tier1_ac25(
+    spans, threaded_fake_server, monkeypatch
+):
+    """AC-26.1 / AC-25.2 / AC-25.4: nested client ops inherit before_episode across LoopRunner."""
+    from ate_env_rl.config import ObservabilityConfig
+    from ate_env_rl.errors import PreflightError, SandboxStartError
+
+    reg = _isolated_client_faults(monkeypatch)
+
+    class _FakeRpcError(grpc.RpcError):
+        def __init__(self, code: grpc.StatusCode, details: str):
+            self._code = code
+            self._details = details
+
+        def code(self):
+            return self._code
+
+        def details(self):
+            return self._details
+
+        def trailing_metadata(self):
+            return ()
+
+    async def fail_unavail(*args, **kwargs):
+        raise _FakeRpcError(grpc.StatusCode.UNAVAILABLE, "backend unavailable")
+
+    async def fail_not_found(*args, **kwargs):
+        raise _FakeRpcError(grpc.StatusCode.NOT_FOUND, "actor evicted")
+
+    fleet = SandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            endpoint=threaded_fake_server,
+            strategy="none",
+            tracing=TracerConfig(enable_tracing=True),
+            observability=ObservabilityConfig(enable_metrics=False),
+        )
+    )
+    try:
+        # 1. Warm-claim GetEnvironment UNAVAILABLE inside sync SandboxFleet.acquire (via LoopRunner):
+        # both get_environment and acquire classify as tier1_before_episode/transport_error.
+        fleet.warm_image(IMAGE, replicas=1)
+        client = fleet.backend.client
+        orig_get = client._environments.GetEnvironment
+        monkeypatch.setattr(client._environments, "GetEnvironment", fail_unavail)
+        spans.clear()
+        with pytest.raises(SandboxStartError):
+            fleet.acquire(Task(id="t-warm-unavail", image=IMAGE))
+        monkeypatch.setattr(client._environments, "GetEnvironment", orig_get)
+
+        by_name = _by_name(spans.get_finished_spans())
+        for span_name in (
+            "ate_env_fleet.acquire",
+            "ate_env_client.acquire",
+            "ate_env_client.get_environment",
+        ):
+            (sp,) = by_name[span_name]
+            assert sp.attributes["ate_env.fault.tier"] == "tier1_before_episode", span_name
+            assert sp.attributes["ate_env.fault.category"] == "transport_error", span_name
+            assert "ate_env.fault.detail" in sp.attributes, span_name
+
+        counts = _client_fault_counts(reg)
+        assert counts == {
+            ("get_environment", "tier1_before_episode", "transport_error"): 1.0,
+            ("acquire", "tier1_before_episode", "transport_error"): 1.0,
+        }
+
+        # 2. Warm-claim GetEnvironment NotFoundError drops stale actor and recovers via cold create:
+        # expected-missing probe is suppressed, so zero faults are recorded.
+        before_nf = dict(_client_fault_counts(reg))
+        monkeypatch.setattr(client._environments, "GetEnvironment", fail_not_found)
+        spans.clear()
+        handle = fleet.acquire(Task(id="t-warm-nf", image=IMAGE))
+        monkeypatch.setattr(client._environments, "GetEnvironment", orig_get)
+        handle.release()
+        for sp in spans.get_finished_spans():
+            assert "ate_env.fault.tier" not in sp.attributes, sp.name
+        assert _client_fault_counts(reg) == before_nf
+
+        # 3. SuspendEnvironment UNAVAILABLE inside warm_image (warm_pool scope):
+        # suspend_environment classifies as tier1_before_episode/transport_error (never tier 3).
+        orig_suspend = client._environments.SuspendEnvironment
+        monkeypatch.setattr(client._environments, "SuspendEnvironment", fail_unavail)
+        spans.clear()
+        fleet.warm_image(IMAGE, replicas=1)
+        monkeypatch.setattr(client._environments, "SuspendEnvironment", orig_suspend)
+        (sp_susp,) = _by_name(spans.get_finished_spans())["ate_env_client.suspend_environment"]
+        assert sp_susp.attributes["ate_env.fault.tier"] == "tier1_before_episode"
+        assert sp_susp.attributes["ate_env.fault.category"] == "transport_error"
+        assert "ate_env.fault.detail" in sp_susp.attributes
+        assert (
+            _client_fault_counts(reg)[
+                ("suspend_environment", "tier1_before_episode", "transport_error")
+            ]
+            == 1.0
+        )
+
+        # 4. Non-NotFound GetEnvironment failure inside preflight():
+        # get_environment classifies as tier1_before_episode/transport_error (never tier 3).
+        before_pre = _client_fault_counts(reg)[
+            ("get_environment", "tier1_before_episode", "transport_error")
+        ]
+        monkeypatch.setattr(client._environments, "GetEnvironment", fail_unavail)
+        spans.clear()
+        with pytest.raises(PreflightError):
+            fleet.preflight()
+        monkeypatch.setattr(client._environments, "GetEnvironment", orig_get)
+        (sp_pre_get,) = _by_name(spans.get_finished_spans())["ate_env_client.get_environment"]
+        assert sp_pre_get.attributes["ate_env.fault.tier"] == "tier1_before_episode"
+        assert sp_pre_get.attributes["ate_env.fault.category"] == "transport_error"
+        assert "ate_env.fault.detail" in sp_pre_get.attributes
+        assert (
+            _client_fault_counts(reg)[
+                ("get_environment", "tier1_before_episode", "transport_error")
+            ]
+            == before_pre + 1.0
+        )
+    finally:
+        fleet.close()
+
+
+async def test_verify_teardown_suppresses_all_client_faults_ac25(spans, fake_stack, monkeypatch):
+    """AC-25 / AC-26.1: verify_teardown_async fallback GetEnvironment suppresses UNAVAILABLE and NotFound."""
+    from ate_env_rl.backend.substrate import SubstrateBackendDriver
+    from ate_env_rl.errors import RpcError
+
+    reg = _isolated_client_faults(monkeypatch)
+    client, _fakes = fake_stack
+    tracer = tracing.tracer_from_config(TracerConfig(enable_tracing=True))
+    client.tracer = tracer
+
+    driver = SubstrateBackendDriver(
+        api_endpoint="127.0.0.1:0",
+        atespace="a",
+        client=client,
+        tracer_config=TracerConfig(enable_tracing=True),
+    )
+
+    class _FakeRpcError(grpc.RpcError):
+        def __init__(self, code: grpc.StatusCode, details: str):
+            self._code = code
+            self._details = details
+
+        def code(self):
+            return self._code
+
+        def details(self):
+            return self._details
+
+        def trailing_metadata(self):
+            return ()
+
+    async def fail_unimplemented(*args, **kwargs):
+        raise _FakeRpcError(grpc.StatusCode.UNIMPLEMENTED, "list unsupported")
+
+    async def fail_unavail(*args, **kwargs):
+        raise _FakeRpcError(grpc.StatusCode.UNAVAILABLE, "backend unavailable")
+
+    async def fail_not_found(*args, **kwargs):
+        raise _FakeRpcError(grpc.StatusCode.NOT_FOUND, "already gone")
+
+    inst = await driver.acquire_async("tmpl", run_id="r-vtd")
+    await driver.reap_async("r-vtd")
+
+    monkeypatch.setattr(client._environments, "ListEnvironments", fail_unimplemented)
+    monkeypatch.setattr(client._environments, "GetEnvironment", fail_unavail)
+    spans.clear()
+    with pytest.raises(RpcError):
+        await driver.verify_teardown_async("r-vtd")
+
+    finished = spans.get_finished_spans()
+    assert _by_name(finished)["ate_env_client.get_environment"]
+    for sp in finished:
+        attrs = dict(sp.attributes)
+        assert "ate_env.fault.tier" not in attrs, sp.name
+        assert "ate_env.fault.category" not in attrs, sp.name
+        assert "ate_env.fault.detail" not in attrs, sp.name
+    assert _client_fault_counts(reg) == {}
+
+    # Target stayed tracked after the UNAVAILABLE error; NotFoundError confirms it gone, still with 0 faults.
+    monkeypatch.setattr(client._environments, "GetEnvironment", fail_not_found)
+    spans.clear()
+    report = await driver.verify_teardown_async("r-vtd")
+    assert report.checked == 1
+    assert report.surviving == ()
+    assert inst.instance_id not in report.surviving
+    for sp in spans.get_finished_spans():
+        assert "ate_env.fault.tier" not in sp.attributes, sp.name
+    assert _client_fault_counts(reg) == {}
+
+
+async def test_suppressed_handle_acquire_and_sync_read_file_fault_ac25(
+    spans, fake_stack, monkeypatch
+):
+    """Suppressing client faults suppresses handle/acquire span attrs; sync ReadFile error records fault."""
+    from ate_env_rl.backend.substrate import SubstrateBackendDriver
+    from ate_env_rl.errors import (
+        CommandExecutionError,
+        RpcError,
+        SandboxStartError,
+        SandboxUnavailableError,
+    )
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.telemetry import metrics
+    from ate_env_rl.types import ExecResult
+
+    reg = _isolated_client_faults(monkeypatch)
+    client, _fakes = fake_stack
+    tracer = tracing.tracer_from_config(TracerConfig(enable_tracing=True))
+    client.tracer = tracer
+
+    class _FakeRpcError(grpc.RpcError):
+        def __init__(self, code: grpc.StatusCode, details: str):
+            self._code = code
+            self._details = details
+
+        def code(self):
+            return self._code
+
+        def details(self):
+            return self._details
+
+        def trailing_metadata(self):
+            return ()
+
+    class _FailingRuntime:
+        def exec(self, *a, **k):
+            return ExecResult(exit_code=1, stdout="", stderr="err", timed_out=False)
+
+        async def exec_async(self, *a, **k):
+            raise SandboxUnavailableError("down", status="grpc UNAVAILABLE")
+
+        def write_file(self, *a, **k):
+            raise SandboxUnavailableError("down", status="grpc UNAVAILABLE")
+
+        async def write_file_async(self, *a, **k):
+            raise SandboxUnavailableError("down", status="grpc UNAVAILABLE")
+
+        def read_file_bytes(self, *a, **k):
+            raise SandboxUnavailableError("down", status="grpc UNAVAILABLE")
+
+        async def read_file_bytes_async(self, *a, **k):
+            raise SandboxUnavailableError("down", status="grpc UNAVAILABLE")
+
+    handle = SandboxHandle(
+        sandbox_id="sb-sup",
+        endpoint="",
+        task=Task(id="t-sup", image="img"),
+        run_id="r-sup",
+        backend=None,
+        runtime=_FailingRuntime(),
+        tracer=tracer,
+    )
+    driver = SubstrateBackendDriver(
+        api_endpoint="127.0.0.1:0",
+        atespace="a",
+        client=client,
+        tracer_config=TracerConfig(enable_tracing=True),
+    )
+
+    async def fail_unavail(*args, **kwargs):
+        raise _FakeRpcError(grpc.StatusCode.UNAVAILABLE, "backend unavailable")
+
+    monkeypatch.setattr(client._environments, "CreateEnvironment", fail_unavail)
+    spans.clear()
+    with metrics.suppress_client_faults():
+        with pytest.raises(CommandExecutionError):
+            handle.exec("false", check=True)
+        with pytest.raises(SandboxUnavailableError):
+            await handle.exec_async("echo hi")
+        with pytest.raises(SandboxUnavailableError):
+            handle.write_file("/a", b"x")
+        with pytest.raises(SandboxUnavailableError):
+            await handle.write_file_async("/a", b"x")
+        with pytest.raises(SandboxUnavailableError):
+            handle.read_file_bytes("/a")
+        with pytest.raises(SandboxUnavailableError):
+            await handle.read_file_bytes_async("/a")
+        with pytest.raises(SandboxStartError):
+            await driver.acquire_async("tmpl", run_id="r-sup")
+
+    finished = spans.get_finished_spans()
+    assert _by_name(finished)["ate_env_client.exec"]
+    assert _by_name(finished)["ate_env_client.write_file"]
+    assert _by_name(finished)["ate_env_client.read_file"]
+    assert _by_name(finished)["ate_env_client.acquire"]
+    for sp in finished:
+        attrs = dict(sp.attributes)
+        assert "ate_env.fault.tier" not in attrs, sp.name
+        assert "ate_env.fault.category" not in attrs, sp.name
+        assert "ate_env.fault.detail" not in attrs, sp.name
+    assert _client_fault_counts(reg) == {}
+
+    # Synchronous exception raised by ReadFile stub still attaches fault attrs and records counter.
+    def sync_fail_read(*args, **kwargs):
+        raise _FakeRpcError(grpc.StatusCode.UNAVAILABLE, "sync stub error")
+
+    monkeypatch.setattr(client._filesystem, "ReadFile", sync_fail_read)
+    spans.clear()
+    with pytest.raises(RpcError):
+        await client.env("e-sync-rf", atespace="a").read_file_bytes("/a.txt")
+
+    (sp_rf,) = _by_name(spans.get_finished_spans())["ate_env_client.read_file"]
+    assert sp_rf.attributes["ate_env.fault.tier"] == "tier3_during_episode"
+    assert sp_rf.attributes["ate_env.fault.category"] == "other"
+    assert sp_rf.attributes["ate_env.fault.detail"] == "RpcError(code=UNAVAILABLE, cause=_FakeRpcError)"
+    assert _client_fault_counts(reg) == {("read_file", "tier3_during_episode", "other"): 1.0}

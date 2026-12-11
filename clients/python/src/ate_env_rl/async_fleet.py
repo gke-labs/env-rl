@@ -35,6 +35,7 @@ from .fleet import SandboxFleet, _egress_kwargs, _report, _skipped_checks, _wait
 from .handle import SandboxHandle
 from .observability import Observer, RunReport, repo_family
 from .sources import FieldSpec, TaskSource
+from .telemetry import metrics
 from .telemetry.metrics import status_of
 from .telemetry.trace_recorder import (
     current_slot_wait_s,
@@ -514,10 +515,19 @@ class AsyncSandboxFleet:
         else:
             task_obj = task
 
-        with self.observer.phase(
-            "acquire", backend=self._backend_label, family=repo_family(task_obj)
+        with (
+            self.observer.phase(
+                "acquire", backend=self._backend_label, family=repo_family(task_obj)
+            ),
+            metrics.fault_phase_scope(FAULT_PHASE_BEFORE_EPISODE),
+            metrics.track_fault_operation("acquire") as outer_acquire,
         ):
-            return await self._acquire_task(task_obj, timeout_s)
+            try:
+                return await self._acquire_task(task_obj, timeout_s)
+            except BaseException as exc:
+                if outer_acquire:
+                    metrics.record_client_fault("acquire", exc, FAULT_PHASE_BEFORE_EPISODE)
+                raise
 
     async def _acquire_task(self, task_obj: Task, timeout_s: float | None) -> SandboxHandle:
         # ttfi starts when the caller asked for a sandbox: before the slot

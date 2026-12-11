@@ -1175,9 +1175,12 @@ any fleet in the process enables metrics, the client histograms keep
 recording, even for a later fleet with `enable_metrics=False`. The fleet records
 `ate_env_fleet_phase_latency_seconds`, `ate_env_fleet_task_latency_seconds`,
 `ate_env_fleet_run_latency_seconds`, `ate_env_fleet_claims_total`,
-`ate_env_fleet_tasks_total`, `ate_env_fleet_warm_replicas` and
-`ate_env_fleet_release_failures_total`, and the client
-records `ate_env_client_{acquire,exec,suspend,warm_claim,release}_seconds`
+`ate_env_fleet_tasks_total`, `ate_env_fleet_warm_replicas`,
+`ate_env_fleet_release_failures_total` and `ate_env_fleet_faults_total`
+(`strategy, backend, tier, category`), and the client records
+`ate_env_client_faults_total` (`operation, tier, category`, lazily registered
+on first fault observation across the 14 classified client and handle
+operations) alongside `ate_env_client_{acquire,exec,suspend,warm_claim,release}_seconds`
 (`warm_claim` is the time to validate a warm claim; the resume itself
 happens on the first guest request, so it lands in the first `exec`).
 Each `SandboxHandle` also records, with `status` and `source` labels,
@@ -1202,9 +1205,11 @@ leaves them 0 otherwise.
 Collectors register on the first metrics-enabled `Observer`, never at
 import. Labels are limited to `phase`, `backend` (`substrate` or `mock`),
 `family` (the task's repo family, see `ate_env_rl.observability.repo_family`),
-`strategy` and `status` (`ok`, `error`, or `cancelled` for a cancelled or
-interrupted block); environment ids, run ids, commands, paths and image
-tags never become labels. `family` has at most
+`strategy`, `status` (`ok`, `error`, or `cancelled` for a cancelled or
+interrupted block), `tier`, `category` (the 13 closed fault-tier pairs),
+and `operation` (the 14 classified client and handle span suffixes);
+environment ids, run ids, commands, paths, error text and image tags never
+become labels. `family` has at most
 `ate_env_rl.observability.MAX_FAMILIES` (64) values per process: the first 64
 repo families keep their name and later ones are reported as `other`, so a
 dataset with thousands of repos does not grow the series without limit.
@@ -1290,7 +1295,11 @@ ate_env_fleet.run
   255 bytes, or for an argv list whose first item is an assignment. Quoted
   characters are never shell syntax. They
   never hold command arguments, file content or image tags. A command that
-  fails with `check=True` marks its `exec` span as an error.
+  fails with `check=True` marks its `exec` span as an error. Failing
+  `ate_env_fleet.acquire`, `ate_env_fleet.process`, and classified
+  `ate_env_client.<op>` spans also attach `ate_env.fault.tier` and
+  `ate_env.fault.category`, plus structured-only `ate_env.fault.detail` on
+  tier 1 and tier 3 spans (omitted on tier 2 spans).
 - **Propagation.** Every gRPC call on a channel the client creates carries
   the W3C `traceparent` / `tracestate` (never baggage), so `ate-env-api`
   can continue the trace. A caller-owned `Client(channel=...)` gets spans

@@ -55,6 +55,8 @@ from typing import Any
 from .config import ObservabilityConfig, TracerConfig
 from .faults import (
     DEFAULT_INFRA_FAULT_RATE_TARGET,
+    FAULT_PHASE_BEFORE_EPISODE,
+    FAULT_PHASE_DURING_EPISODE,
     FAULT_TIER_BEFORE_EPISODE,
     FAULT_TIER_DURING_EPISODE,
     FAULT_TIER_POLICY,
@@ -72,7 +74,12 @@ from .telemetry.metrics import (
     status_of,
 )
 from .telemetry.trace_recorder import is_measure_mode, should_auto_enable_tracing
-from .telemetry.tracing import set_attributes, start_span, tracer_from_config
+from .telemetry.tracing import (
+    set_attributes,
+    set_fault_attributes,
+    start_span,
+    tracer_from_config,
+)
 
 __all__ = ["MAX_FAMILIES", "Observer", "RunReport", "repo_family", "serve_metrics"]
 
@@ -83,7 +90,7 @@ FLEET_SPAN_PREFIX = "ate_env_fleet"
 # The ate_env_fleet_* collectors on the default registry, created by _ensure_metrics
 # on the first metrics-enabled Observer, never at import.
 PHASE_LATENCY = TASK_LATENCY = RUN_LATENCY = CLAIMS = TASKS = WARM_REPLICAS = None
-RELEASE_FAILURES = None
+RELEASE_FAILURES = FAULTS = None
 _METRICS_READY = False
 _METRICS_LOCK = threading.Lock()
 # Collector sets for caller-supplied registries, held weakly so that each set
@@ -141,6 +148,13 @@ def _build_collectors(prom: Any, registry: Any) -> SimpleNamespace:
             ["backend"],
             **reg,
         ),
+        faults=_metric(
+            prom.Counter,
+            "ate_env_fleet_faults_total",
+            "Classified failed fleet tasks by fault tier and category",
+            ["strategy", "backend", "tier", "category"],
+            **reg,
+        ),
         warm_replicas=_metric(
             prom.Gauge,
             "ate_env_fleet_warm_replicas",
@@ -158,7 +172,7 @@ def _ensure_metrics(registry: Any = None) -> SimpleNamespace | None:
     prometheus_client.
     """
     global _METRICS_READY, PHASE_LATENCY, TASK_LATENCY, RUN_LATENCY
-    global CLAIMS, TASKS, WARM_REPLICAS, RELEASE_FAILURES
+    global CLAIMS, TASKS, WARM_REPLICAS, RELEASE_FAILURES, FAULTS
     prom = _load_prom()
     if prom is None:
         log_missing_extra()
@@ -176,7 +190,7 @@ def _ensure_metrics(registry: Any = None) -> SimpleNamespace | None:
                 c.run_latency,
             )
             CLAIMS, TASKS, WARM_REPLICAS = c.claims, c.tasks, c.warm_replicas
-            RELEASE_FAILURES = c.release_failures
+            RELEASE_FAILURES, FAULTS = c.release_failures, c.faults
             _METRICS_READY = True
         return SimpleNamespace(
             phase_latency=PHASE_LATENCY,
@@ -186,6 +200,7 @@ def _ensure_metrics(registry: Any = None) -> SimpleNamespace | None:
             tasks=TASKS,
             warm_replicas=WARM_REPLICAS,
             release_failures=RELEASE_FAILURES,
+            faults=FAULTS,
         )
 
 
@@ -551,7 +566,7 @@ class Observer:
                 c.run_latency,
             )
             self._claims, self._tasks, self._warm_replicas = c.claims, c.tasks, c.warm_replicas
-            self._release_failures = c.release_failures
+            self._release_failures, self._faults = c.release_failures, c.faults
         if isinstance(self, _NullObserver):
             self.tracer = None
         else:
@@ -570,6 +585,20 @@ class Observer:
         self._lock = threading.Lock()
         self._warm: dict[str, int] = {}
 
+    _PHASE_FAULT_SCOPE: dict[str, str] = {
+        "acquire": FAULT_PHASE_BEFORE_EPISODE,
+        "process": FAULT_PHASE_DURING_EPISODE,
+    }
+    _PHASE_CONTEXT_SCOPE: dict[str, str] = {
+        "preflight": FAULT_PHASE_BEFORE_EPISODE,
+        "preflight_report": FAULT_PHASE_BEFORE_EPISODE,
+        "preflight_images": FAULT_PHASE_BEFORE_EPISODE,
+        "ensure_template": FAULT_PHASE_BEFORE_EPISODE,
+        "warm_pool": FAULT_PHASE_BEFORE_EPISODE,
+        "acquire": FAULT_PHASE_BEFORE_EPISODE,
+        "process": FAULT_PHASE_DURING_EPISODE,
+    }
+
     @contextlib.contextmanager
     def phase(self, name: str, *, backend: str = "-", family: str = "-") -> Iterator[Any]:
         """Time a phase.
@@ -580,7 +609,14 @@ class Observer:
         """
         start = time.monotonic()
         status = "ok"
-        with start_span(self.tracer, f"{FLEET_SPAN_PREFIX}.{name}") as span:
+        fault_phase = self._PHASE_FAULT_SCOPE.get(name)
+        ctx_phase = self._PHASE_CONTEXT_SCOPE.get(name)
+        phase_cm = (
+            _client_metrics.fault_phase_scope(ctx_phase)
+            if ctx_phase is not None
+            else contextlib.nullcontext()
+        )
+        with start_span(self.tracer, f"{FLEET_SPAN_PREFIX}.{name}") as span, phase_cm:
             set_attributes(
                 span, {"strategy": self._strategy, "backend": backend, "family": family}
             )
@@ -588,6 +624,8 @@ class Observer:
                 yield span
             except BaseException as e:
                 status = status_of(e)
+                if fault_phase is not None and span is not None:
+                    set_fault_attributes(span, e, fault_phase)
                 raise
             finally:
                 self.record_phase(
@@ -677,6 +715,7 @@ class Observer:
         be ``"before_episode"`` or ``"during_episode"``; invalid phases raise
         ``ValueError`` before modifying any counter or report field.
         """
+        fault: tuple[str, str] | None = None
         if status != "ok" and exc is not None:
             fault = classify_fault(exc, phase)  # type: ignore[arg-type]
             format_fault_detail(exc, fault[0])
@@ -686,6 +725,11 @@ class Observer:
                 strategy=self._strategy, backend=backend, family=family, status=status
             ).observe(seconds)
             self._tasks.labels(strategy=self._strategy, status=status).inc()
+            if fault is not None:
+                tier, category = fault
+                self._faults.labels(
+                    strategy=self._strategy, backend=backend, tier=tier, category=category
+                ).inc()
         if self._in_run and self.report is not None:
             with self._lock:
                 self.report.add_task(status, exc=exc, phase=phase)

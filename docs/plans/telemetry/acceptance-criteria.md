@@ -43,9 +43,9 @@ Conventions:
 | AC-22 | One post-run `bench measure` reads the histograms over the run window                                 | #108                               | met by #108: `TestMeasureWindow*`, `TestPrometheusScraperRange*`, `TestDefaultPromQueriesRange*`, `TestWithWindow*`                                   |
 | AC-23 | `RunReport` counts failed tasks by fault tier additively, with Go tier and category names             | #180                               | met by #180: 23.1 to 23.6 (`test_observability.py`, `test_release_errors.py`)                                                                         |
 | AC-24 | `RunReport` gives `infra_fault_rate`, `target_rate` and `meets_target`. Empty runs set rate to `null` | #180                               | met by #180: 24.1 to 24.3 (`test_observability.py`)                                                                                                   |
-| AC-25 | Fault tier and closed category appear on traces and metrics for fleet runs and direct callers         | follow-up                          | open                                                                                                                                                  |
+| AC-25 | Fault tier and closed category appear on traces and metrics for fleet runs and direct callers         | #181                               | met by #181: 25.1 to 25.4 (`test_observability.py`, `test_telemetry_metrics.py`, `test_telemetry_tracing.py`)                                         |
 | AC-26 | Ordered table classifies by phase and typed error only. Task user errors and cancels are tier 2       | #180                               | met by #180: 26.1 to 26.3 (`test_observability.py`)                                                                                                   |
-| AC-27 | Hypothesis property test checks fault-tier accounting and closed metric labels (`P-25`)               | follow-up                          | open                                                                                                                                                  |
+| AC-27 | Hypothesis property test checks fault-tier accounting and closed metric labels (`P-25`)               | #181                               | met by #181: 27.1 to 27.2 (`test_observability.py`)                                                                                                   |
 
 ## AC-1: Base install carries no telemetry dependency
 
@@ -606,7 +606,7 @@ Conventions:
   `test_tier2_omits_example_err_and_tier13_uses_structured_fields_ac23`,
   `test_release_errors_excluded_from_fault_tiers_ac23`,
   `test_fault_names_match_go_report_schema_ac23`.
-- Properties (proposed): P-25.
+- Properties: P-25.
 
 ## AC-24: Run report computes infra fault rate and target status, with null on empty runs
 
@@ -626,7 +626,7 @@ Conventions:
 - Command: `pytest clients/python/tests/test_observability.py -k ac24` in `$VENV_BASE`.
 - Status: met by #180: `test_infra_fault_rate_and_target_boundary_ac24`,
   `test_empty_run_report_has_null_infra_fault_rate_ac24`.
-- Properties (proposed): P-25.
+- Properties: P-25.
 
 ## AC-25: Fault tier and closed category appear on traces and metrics for fleet runs and direct callers (extending AC-8, AC-9, AC-18)
 
@@ -667,8 +667,11 @@ Conventions:
   `operation` values (for example `SandboxFleet.acquire` invoking `Client.create`) increment each
   distinct `operation` once, whereas thin `Env` wrappers delegating to `Client` with the same
   `operation` (for example `Env.fork` invoking `Client.fork`) increment that `operation` once only.
-  Calling `exec` with `check=False` that returns an `ExecResult` (non-zero exit or `timed_out=True`)
-  without raising records no fault.
+  Nested client and handle calls inherit `before_episode` from an enclosing before-episode scope
+  (`acquire`, `warm_pool`, `preflight`, or `ensure_template`), and default to `during_episode` for
+  direct or mid-episode calls (`create_environment` always uses `before_episode`). Calling `exec`
+  with `check=False` that returns an `ExecResult` (non-zero exit or `timed_out=True`) without
+  raising records no fault.
 
 - 25.3: On both `ate_env_fleet_faults_total` and `ate_env_client_faults_total`, `(tier, category)`
   stays strictly inside the thirteen permitted Go pairs (`AC-23.2`). Free-form error text never
@@ -690,12 +693,16 @@ Conventions:
 - Command:
   `pytest clients/python/tests/test_observability.py clients/python/tests/test_telemetry_metrics.py clients/python/tests/test_telemetry_tracing.py -k fault`
   in `$VENV_FULL`.
-- Status: open (follow-up). Planned tests: `test_fleet_and_client_fault_metrics_closed_labels_ac25`,
+- Status: met by #181: `test_fleet_and_client_fault_metrics_closed_labels_ac25`,
+  `test_fault_metrics_missing_extra_is_noop_ac25`,
   `test_direct_caller_acquire_and_handle_fault_spans_and_metrics_ac25` (covering `read_file_bytes`,
   `read_file_bytes_async`, `write_file`, and `write_file_async`),
+  `test_before_episode_scope_classifies_nested_client_faults_as_tier1_ac25`,
   `test_nonstrict_exec_result_records_no_fault_ac25`,
-  `test_fault_detail_allowlist_and_tier2_omission_ac25`.
-- Properties (proposed): P-25.
+  `test_fault_detail_allowlist_and_tier2_omission_ac25`,
+  `test_verify_teardown_suppresses_all_client_faults_ac25`,
+  `test_suppressed_handle_acquire_and_sync_read_file_fault_ac25`.
+- Properties: P-25.
 
 ## AC-26: Ordered table classifies faults from execution phase and typed error only
 
@@ -754,7 +761,7 @@ Conventions:
   `InfrastructureError` or `SandboxProtocolError` with `__cause__=PermissionDeniedError`),
   `test_classify_fault_ignores_error_message_text_ac26`,
   `test_user_exceptions_and_cancellations_are_tier2_policy_ac26`.
-- Properties (proposed): P-25.
+- Properties: P-25.
 
 ## AC-27: Hypothesis property-based test verifies fault-tier accounting and closed labels
 
@@ -786,5 +793,5 @@ Conventions:
 - Command:
   `pytest clients/python/tests/test_observability.py -k test_fault_tier_accounting_properties_ac27`
   in `$VENV_FULL`.
-- Status: open (follow-up). Planned test: `test_fault_tier_accounting_properties_ac27`.
-- Properties (proposed): P-25.
+- Status: met by #181: `test_fault_tier_accounting_properties_ac27`.
+- Properties: P-25.

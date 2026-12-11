@@ -47,6 +47,7 @@ from ..errors import (
     RpcError,
     SandboxStartError,
 )
+from ..faults import FAULT_PHASE_BEFORE_EPISODE
 from ..loop_runner import _STOP_ROUNDS, LoopRunner
 from ..preflight import (
     _DIGEST,
@@ -67,6 +68,7 @@ from ..telemetry.tracing import (
     CLIENT_SPAN_PREFIX,
     mark_error,
     set_attributes,
+    set_fault_attributes,
     start_span,
     tracer_from_config,
 )
@@ -648,9 +650,13 @@ class SubstrateBackendDriver(BackendDriver):
             self.api_endpoint,
         )
         try:
-            await self.client.get(
-                f"preflight-probe-{uuid.uuid4().hex[:6]}", atespace=self.atespace
-            )
+            with (
+                metrics.fault_phase_scope(FAULT_PHASE_BEFORE_EPISODE),
+                metrics.suppress_not_found_faults(),
+            ):
+                await self.client.get(
+                    f"preflight-probe-{uuid.uuid4().hex[:6]}", atespace=self.atespace
+                )
         except NotFoundError:
             # NotFoundError confirms the gRPC server is reachable and active.
             logger.debug("Preflight probe successfully reached ate-env-api")
@@ -1124,34 +1130,45 @@ class SubstrateBackendDriver(BackendDriver):
         slot_wait_s = current_slot_wait_s.get() or 0.0
         drv_token = in_driver_span.set(True)
         try:
-            with start_span(
-                self.tracer,
-                f"{CLIENT_SPAN_PREFIX}.acquire",
-                {"ate.template.name": template_id, "ate_env.run_id": run_id},
-            ) as span:
+            with (
+                start_span(
+                    self.tracer,
+                    f"{CLIENT_SPAN_PREFIX}.acquire",
+                    {"ate.template.name": template_id, "ate_env.run_id": run_id},
+                ) as span,
+                metrics.fault_phase_scope(FAULT_PHASE_BEFORE_EPISODE),
+                metrics.track_fault_operation("acquire") as outer_acquire,
+            ):
                 try:
-                    with metrics.timed("acquire"):
-                        instance = await asyncio.wait_for(
-                            self._acquire_internal(
-                                template_id,
-                                run_id,
-                                rootfs_image=rootfs_image,
-                                egress_policy=egress_policy,
-                            ),
-                            timeout=to_s,
+                    try:
+                        with metrics.timed("acquire"):
+                            instance = await asyncio.wait_for(
+                                self._acquire_internal(
+                                    template_id,
+                                    run_id,
+                                    rootfs_image=rootfs_image,
+                                    egress_policy=egress_policy,
+                                ),
+                                timeout=to_s,
+                            )
+                    except asyncio.TimeoutError as e:
+                        self._observe("claim", "error")
+                        metrics.observe_subphase(
+                            "slot_wait", slot_wait_s, status="error", source="direct"
                         )
-                except asyncio.TimeoutError as e:
-                    self._observe("claim", "error")
-                    metrics.observe_subphase(
-                        "slot_wait", slot_wait_s, status="error", source="direct"
-                    )
-                    raise SandboxStartError(
-                        f"Timed out acquiring sandbox for template {template_id} after {to_s:g}s"
-                    ) from e
-                except BaseException as e:
-                    st = metrics.status_of(e)
-                    self._observe("claim", st)
-                    metrics.observe_subphase("slot_wait", slot_wait_s, status=st, source="direct")
+                        raise SandboxStartError(
+                            f"Timed out acquiring sandbox for template {template_id} after {to_s:g}s"
+                        ) from e
+                    except BaseException as e:
+                        st = metrics.status_of(e)
+                        self._observe("claim", st)
+                        metrics.observe_subphase("slot_wait", slot_wait_s, status=st, source="direct")
+                        raise
+                except BaseException as exc:
+                    if not metrics.client_fault_suppressed(exc):
+                        set_fault_attributes(span, exc, FAULT_PHASE_BEFORE_EPISODE)
+                        if outer_acquire:
+                            metrics.record_client_fault("acquire", exc, FAULT_PHASE_BEFORE_EPISODE)
                     raise
                 self._observe("claim", "ok")
                 claim_source = str(instance.metadata.get("claim_source", "direct"))
@@ -1203,10 +1220,11 @@ class SubstrateBackendDriver(BackendDriver):
                 # Verify warm actor still exists on the server
                 wc_token = current_warm_claim.set(True)
                 try:
-                    await asyncio.wait_for(
-                        self._client_for(actor_id).get(actor_id, atespace=self.atespace),
-                        timeout=min(self.ready_timeout_s, 15.0),
-                    )
+                    with metrics.suppress_not_found_faults():
+                        await asyncio.wait_for(
+                            self._client_for(actor_id).get(actor_id, atespace=self.atespace),
+                            timeout=min(self.ready_timeout_s, 15.0),
+                        )
                 except NotFoundError:
                     logger.warning(
                         "Warm actor %s not found on server, dropping from pool", actor_id
@@ -1488,14 +1506,17 @@ class SubstrateBackendDriver(BackendDriver):
         still blocks until every ``create()`` returns, and the actors join the
         pool as their suspends finish.
         """
-        with start_span(
-            self.tracer,
-            f"{CLIENT_SPAN_PREFIX}.warm_pool",
-            {
-                "ate.template.name": template_id,
-                "ate_env.replicas": replicas,
-                "ate_env.run_id": run_id,
-            },
+        with (
+            start_span(
+                self.tracer,
+                f"{CLIENT_SPAN_PREFIX}.warm_pool",
+                {
+                    "ate.template.name": template_id,
+                    "ate_env.replicas": replicas,
+                    "ate_env.run_id": run_id,
+                },
+            ),
+            metrics.fault_phase_scope(FAULT_PHASE_BEFORE_EPISODE),
         ):
             await self._warm_pool_internal(
                 template_id,
@@ -2279,7 +2300,7 @@ class SubstrateBackendDriver(BackendDriver):
             self.tracer, f"{CLIENT_SPAN_PREFIX}.release", {"ate.actor.name": instance_id}
         ) as span:
             try:
-                with metrics.timed("release"):
+                with metrics.timed("release"), metrics.suppress_client_faults():
                     await self._release_internal(instance_id, recycle)
             # Exception, not BaseException: a cancellation (CancelledError)
             # must still propagate. _release_internal catches BaseException
@@ -2578,7 +2599,8 @@ class SubstrateBackendDriver(BackendDriver):
             async def _read(aid: str) -> None:
                 async with sem:
                     try:
-                        info = await self._client_for(aid).get(aid, atespace=self.atespace)
+                        with metrics.suppress_client_faults():
+                            info = await self._client_for(aid).get(aid, atespace=self.atespace)
                     except NotFoundError:
                         return
                     found[aid] = info.status

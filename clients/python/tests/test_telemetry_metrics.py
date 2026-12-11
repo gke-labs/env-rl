@@ -366,3 +366,276 @@ def test_extreme_gauges_track_each_label_set_independently():
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "ok"
+
+
+def test_fault_metrics_missing_extra_is_noop_ac25(monkeypatch, caplog):
+    """AC-25.3: without prometheus_client, client and fleet fault recording stays a logged no-op."""
+    from ate_env_rl import observability
+    from ate_env_rl.config import ObservabilityConfig
+    from ate_env_rl.errors import SandboxUnavailableError
+
+    monkeypatch.setattr(metrics, "_PROM", False)
+    monkeypatch.setattr(metrics, "_MISSING_LOGGED", False)
+    monkeypatch.setattr(metrics, "_ENABLED", False)
+    monkeypatch.setattr(metrics, "_CLIENT_FAULTS", None)
+    monkeypatch.setattr(observability, "_METRICS_READY", False)
+
+    caplog.set_level(logging.WARNING)
+    obs = observability.Observer(ObservabilityConfig(enable_metrics=True))
+    assert obs.metrics is False
+    with obs.run("naive") as rep:
+        obs.task_done(
+            "mock",
+            "fam",
+            "error",
+            0.1,
+            exc=SandboxUnavailableError("down", status="grpc UNAVAILABLE"),
+            phase="before_episode",
+        )
+    assert rep.to_dict()["fault_classification"]["tier1_dropped"] == 1
+    assert metrics.record_client_fault(
+        "exec", SandboxUnavailableError("down"), "during_episode"
+    ) == ("tier3_during_episode", "other")
+    assert metrics._CLIENT_FAULTS is None
+    warnings = [r for r in caplog.records if "ate-env-rl[metrics]" in r.getMessage()]
+    assert len(warnings) == 1
+
+
+async def test_fleet_and_client_fault_metrics_closed_labels_ac25(monkeypatch):
+    """AC-25.1, AC-25.2, AC-25.3: lazy fault counters, closed labels, and task-count invariants."""
+    prom = pytest.importorskip("prometheus_client")
+
+    import asyncio
+
+    import grpc
+
+    from ate_env_rl import AsyncSandboxFleet, FleetConfig, SandboxFleet, Task
+    from ate_env_rl.config import ObservabilityConfig
+    from ate_env_rl.errors import (
+        START_FAILURE_CRASHED,
+        START_FAILURE_NO_CAPACITY,
+        CommandExecutionError,
+        CommandTimeoutError,
+        RpcError,
+        SandboxStartError,
+        SandboxUnavailableError,
+    )
+    from ate_env_rl.faults import PERMITTED_FAULT_PAIRS
+    from ate_env_rl.observability import Observer
+    from ate_env_rl.types import ExecResult
+
+    expected_ops = frozenset(
+        {
+            "acquire",
+            "create_environment",
+            "get_environment",
+            "suspend_environment",
+            "set_environment_time_to_live",
+            "fork_environment",
+            "set_environment_egress_policy",
+            "get_environment_egress_policy",
+            "check_environment_egress",
+            "exec",
+            "read_file",
+            "write_file",
+            "shell",
+            "start_process",
+        }
+    )
+    assert metrics.CLIENT_FAULT_OPERATIONS == expected_ops
+    with pytest.raises(ValueError, match="operation"):
+        metrics.record_client_fault("not_an_op", RuntimeError("x"), "during_episode")
+
+    # Lazy registration in a fresh interpreter: nothing registered at import or on enable_client_metrics();
+    # ate_env_client_faults_total registers only on first fault observation without deadlock.
+    code = textwrap.dedent(
+        """
+        import prometheus_client
+        from ate_env_rl.telemetry import metrics
+        from ate_env_rl.errors import SandboxUnavailableError
+
+        def fault_names():
+            return {
+                n for n in prometheus_client.REGISTRY._names_to_collectors
+                if "faults" in n
+            }
+
+        assert fault_names() == set(), fault_names()
+        assert metrics._PROM is None
+        assert metrics.enable_client_metrics() is True
+        assert fault_names() == set(), fault_names()
+        metrics.record_client_fault("exec", SandboxUnavailableError("secret_text"), "during_episode")
+        c = prometheus_client.REGISTRY._names_to_collectors["ate_env_client_faults_total"]
+        assert tuple(c._labelnames) == ("operation", "tier", "category")
+        assert prometheus_client.REGISTRY.get_sample_value(
+            "ate_env_client_faults_total",
+            {"operation": "exec", "tier": "tier3_during_episode", "category": "other"},
+        ) == 1.0
+        print("ok")
+        """
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "ok"
+
+    # Fleet counter on an isolated registry: sum(faults) == tasks(error) + tasks(cancelled)
+    # when all failed tasks pass exc, and <= when legacy callers omit exc.
+    reg = prom.CollectorRegistry()
+    obs = Observer(ObservabilityConfig(enable_metrics=True), registry=reg)
+    secret = "SECRET_LABEL_LEAK_999"
+
+    with obs.run("naive", backend="mock"):
+        obs.task_done("mock", "fam", "ok", 0.1)
+        obs.task_done(
+            "mock",
+            "fam",
+            "error",
+            0.2,
+            exc=SandboxStartError(secret, reason=START_FAILURE_NO_CAPACITY),
+            phase="before_episode",
+        )
+        obs.task_done(
+            "mock",
+            "fam",
+            "error",
+            0.3,
+            exc=CommandTimeoutError(
+                secret,
+                result=ExecResult(exit_code=None, stdout=secret, stderr=secret, timed_out=True),
+            ),
+            phase="during_episode",
+        )
+        obs.task_done(
+            "mock",
+            "fam",
+            "error",
+            0.3,
+            exc=CommandExecutionError(
+                secret,
+                result=ExecResult(exit_code=137, stdout=secret, stderr=secret, timed_out=False),
+            ),
+            phase="during_episode",
+        )
+        obs.task_done(
+            "mock",
+            "fam",
+            "cancelled",
+            0.4,
+            exc=asyncio.CancelledError(secret),
+            phase="during_episode",
+        )
+        obs.task_done(
+            "mock",
+            "fam",
+            "error",
+            0.5,
+            exc=SandboxStartError(secret, reason=START_FAILURE_CRASHED),
+            phase="during_episode",
+        )
+
+    def _fleet_fault_samples(registry, strategy=None):
+        rows = []
+        for family in registry.collect():
+            if family.name == "ate_env_fleet_faults":
+                for s in family.samples:
+                    if s.name == "ate_env_fleet_faults_total":
+                        if strategy is None or s.labels["strategy"] == strategy:
+                            rows.append((s.labels, s.value))
+        return rows
+
+    naive_samples = _fleet_fault_samples(reg, "naive")
+    total_faults = sum(v for _, v in naive_samples)
+    err_tasks = reg.get_sample_value("ate_env_fleet_tasks_total", {"strategy": "naive", "status": "error"}) or 0.0
+    cancel_tasks = reg.get_sample_value("ate_env_fleet_tasks_total", {"strategy": "naive", "status": "cancelled"}) or 0.0
+    assert (err_tasks, cancel_tasks) == (4.0, 1.0)
+    assert total_faults == err_tasks + cancel_tasks == 5.0
+
+    # Every label set stays strictly closed and free of raw error strings.
+    for labels, _ in naive_samples:
+        assert set(labels) == {"strategy", "backend", "tier", "category"}
+        assert (labels["tier"], labels["category"]) in PERMITTED_FAULT_PAIRS
+        assert secret not in str(labels)
+
+    # Legacy caller omitting exc=None keeps sum(faults) < error + cancelled.
+    with obs.run("legacy", backend="mock"):
+        obs.task_done("mock", "fam", "error", 0.1)  # exc=None
+        obs.task_done(
+            "mock",
+            "fam",
+            "error",
+            0.2,
+            exc=RpcError(secret, grpc.StatusCode.UNAVAILABLE),
+            phase="before_episode",
+        )
+    legacy_faults = sum(v for _, v in _fleet_fault_samples(reg, "legacy"))
+    legacy_err = reg.get_sample_value("ate_env_fleet_tasks_total", {"strategy": "legacy", "status": "error"}) or 0.0
+    assert legacy_err == 2.0
+    assert legacy_faults == 1.0
+    assert legacy_faults <= legacy_err
+
+    # Sync and async fleet.run() populate ate_env_fleet_faults_total matching tasks(error)+tasks(cancelled).
+    fleet_reg = prom.CollectorRegistry()
+    sync_fleet = SandboxFleet(FleetConfig(backend="mock", strategy="none"))
+    sync_fleet._obs = Observer(ObservabilityConfig(enable_metrics=True), registry=fleet_reg)
+    sync_fleet.backend.observer = sync_fleet._obs
+    sync_fleet.load_tasks([Task(id="ok", image="img"), Task(id="boom", image="img")])
+    sync_fleet.run(
+        lambda task, handle: (
+            "ok"
+            if task.id == "ok"
+            else (_ for _ in ()).throw(SandboxUnavailableError(secret, status="grpc UNAVAILABLE"))
+        ),
+        concurrency=1,
+    )
+    sync_faults = sum(v for _, v in _fleet_fault_samples(fleet_reg, "none"))
+    sync_err = fleet_reg.get_sample_value("ate_env_fleet_tasks_total", {"strategy": "none", "status": "error"}) or 0.0
+    assert sync_faults == sync_err == 1.0
+
+    async_reg = prom.CollectorRegistry()
+    async_fleet = AsyncSandboxFleet(FleetConfig(backend="mock", strategy="sliding"))
+    async_fleet._fleet._obs = Observer(ObservabilityConfig(enable_metrics=True), registry=async_reg)
+    async_fleet.backend.observer = async_fleet._fleet._obs
+    async_fleet.load_tasks([Task(id="t0", image="img")])
+    started = asyncio.Event()
+
+    async def cancel_me(task, handle):
+        started.set()
+        await asyncio.sleep(10)
+
+    run_task = asyncio.ensure_future(async_fleet.run(cancel_me))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+    async_faults = sum(v for _, v in _fleet_fault_samples(async_reg, "sliding"))
+    async_cancel = async_reg.get_sample_value(
+        "ate_env_fleet_tasks_total", {"strategy": "sliding", "status": "cancelled"}
+    ) or 0.0
+    assert async_faults == async_cancel == 1.0
+
+    # Client fault counter records every one of the 14 operations strictly within Go's 13 pairs.
+    client_reg = prom.CollectorRegistry()
+    isolated_counter = prom.Counter(
+        "ate_env_client_faults_total",
+        "Client faults (isolated test registry)",
+        ["operation", "tier", "category"],
+        registry=client_reg,
+    )
+    monkeypatch.setattr(metrics, "_CLIENT_FAULTS", isolated_counter)
+    monkeypatch.setattr(metrics, "_ENABLED", True)
+
+    for op in sorted(expected_ops):
+        phase = "before_episode" if op in ("acquire", "create_environment") else "during_episode"
+        metrics.record_client_fault(op, SandboxUnavailableError(secret), phase)
+
+    seen_ops = set()
+    for family in client_reg.collect():
+        if family.name == "ate_env_client_faults":
+            for s in family.samples:
+                if s.name == "ate_env_client_faults_total":
+                    assert set(s.labels) == {"operation", "tier", "category"}
+                    assert s.labels["operation"] in expected_ops
+                    assert (s.labels["tier"], s.labels["category"]) in PERMITTED_FAULT_PAIRS
+                    assert secret not in str(s.labels)
+                    seen_ops.add(s.labels["operation"])
+    assert seen_ops == expected_ops

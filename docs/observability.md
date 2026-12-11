@@ -138,7 +138,9 @@ span status of a call that fails with `Unknown`, `DeadlineExceeded`,
 message (otelgrpc), which can hold caller-supplied text such as an
 `x-env-id`. Client-only fields use `ate_env.*` (`ate_env.rootfs_image`,
 `ate_env.command.executable`, `ate_env.first_command`, `ate_env.exit_code`,
-`ate_env.timed_out`, `ate_env.file.path`, `ate_env.file.size`). The loader's
+`ate_env.timed_out`, `ate_env.file.path`, `ate_env.file.size`, and on failing
+classified Python spans `ate_env.fault.tier`, `ate_env.fault.category`, and
+tier 1 or tier 3 structured `ate_env.fault.detail`, omitted on tier 2). The loader's
 spans carry its own `run`, `env` and `instance`.
 
 ## Metrics
@@ -149,7 +151,8 @@ spans carry its own `run`, `env` and `instance`.
 - Trainer families (`ate_env_fleet_phase_latency_seconds`,
   `ate_env_fleet_task_latency_seconds`, `ate_env_fleet_run_latency_seconds`,
   `ate_env_fleet_claims_total`, `ate_env_fleet_tasks_total`,
-  `ate_env_fleet_release_failures_total`, `ate_env_fleet_warm_replicas`,
+  `ate_env_fleet_release_failures_total`, `ate_env_fleet_faults_total`,
+  `ate_env_fleet_warm_replicas`, `ate_env_client_faults_total`,
   `ate_env_client_{acquire,exec,suspend,warm_claim,release}_seconds`, the
   claim sub-phases `ate_env_client_{slot_wait,wire_claim,ready_to_first_command}_seconds`,
   `ate_env_client_ttfi_seconds` (time to first instruction: the ask for a
@@ -181,6 +184,8 @@ Labels carry a bounded vocabulary only:
 | `family` | the task's repo family (`ate_env_rl.observability.repo_family`), never the image tag; at most `MAX_FAMILIES` (64) values per process, then `other` |
 | `strategy`, `status` | the fleet strategy; `ok`, `error`, or `cancelled` (a cancelled or interrupted block) |
 | `source` | `warm_pool`, `cold_create`, `mock`, `direct` |
+| `tier`, `category` | the 13 closed fault-tier pairs (`tier1_before_episode`, `tier2_policy`, `tier3_during_episode`) |
+| `operation` | the 14 classified `ate_env_client.<op>` span suffixes (`acquire`, `create_environment`, `get_environment`, `suspend_environment`, `set_environment_time_to_live`, `fork_environment`, `set_environment_egress_policy`, `get_environment_egress_policy`, `check_environment_egress`, `exec`, `read_file`, `write_file`, `shell`, `start_process`) |
 | `method`, `code` | registered gRPC full method names and status codes |
 | `atespace`, `state`, `outcome`, `exit_class` | as documented in [metrics.md](metrics.md) |
 
