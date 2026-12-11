@@ -510,11 +510,19 @@ user needs to know across them.
   keep plaintext. `--api-router-tls=false` now needs `--api-tls=off` or
   `--api-tls=secret`. The hostname form of `--port-proxy-host-suffix` needs
   `--api-tls=secret` with a certificate for its names, or a TLS proxy in
-  front. In-cluster Jobs that dial
-  `ate-env-api.<namespace>.svc:7777` in plaintext, such as those of
-  `benchmarking/swebench/run-in-cluster.sh` and `run-r2e-swebench.sh`, need
-  `--api-tls=off` until they move to `https://`. The Kind e2e job and
-  `hack/ci/test_smoke.py` run over TLS (docs/plans/caller-auth, CA-22, CA-19).
+  front. The in-cluster Jobs of `benchmarking/swebench/run-in-cluster.sh` and
+  `run-r2e-swebench.sh` dial `https://` by default (see the next entry). The
+  Kind e2e job and `hack/ci/test_smoke.py` run over TLS
+  (docs/plans/caller-auth, CA-22, CA-19).
+- `benchmarking/swebench/run-in-cluster.sh` and `run-r2e-swebench.sh` (breaking
+  against a plaintext `ate-env-api`): their in-cluster loader Jobs dial
+  `https://<service>.<namespace>.svc:7777` and trust the servicedns
+  ClusterTrustBundle, which each Job projects at
+  `/run/servicedns-ca/trust-bundle.pem` (`swebench-loader -tls-ca-file`, or
+  `SUBSTRATE_ENV_TLS_CA_FILE` for the Python loader). Against a deployment
+  rendered with `ate-env manifest --api-tls=off`, set `API_TLS=off`
+  (`run-r2e-swebench.sh --api-tls off`) to keep plaintext
+  (docs/plans/swebench-loader, SL-31, SL-32).
 - `ate-env-api` `StartProcess` retries bounded pre-guest router `Unavailable`
   errors carrying `AssignWorker prerequisite not met` (when no
   `x-ate-env-guest-caps` guest trailer is present) up to three times with
