@@ -236,8 +236,24 @@ func TestPortProxyOptionsWiresStateReadAndAuth(t *testing.T) {
 		t.Error("CheckForwardedAuthorization does not refuse the API's token")
 	}
 	noAuth := portProxyOptions(portproxy.Options{}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(nil, false, nil), nil)
-	if noAuth.Authenticate != nil || noAuth.AuthenticateCapability != nil || noAuth.CheckForwardedAuthorization != nil {
-		t.Error("caller checks set without -auth-token-file and -tls-client-ca-file")
+	if noAuth.Authenticate != nil || noAuth.AuthenticateCapability != nil || noAuth.CheckForwardedAuthorization != nil || noAuth.Authorize != nil {
+		t.Error("caller or policy checks set without authenticators or -authz-policy-file")
+	}
+	policy := testcerts.WriteFile(t, t.TempDir(), "policy.yaml", []byte("bindings: [{members: [anonymous], atespaces: [ate-env]}]\n"))
+	authz, err := apiservice.NewAuthorizer(policy, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noAuthWithPolicy := portProxyOptions(portproxy.Options{}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(nil, false, nil), authz)
+	if noAuthWithPolicy.Authenticate != nil || noAuthWithPolicy.AuthenticateCapability != nil || noAuthWithPolicy.CheckForwardedAuthorization != nil {
+		t.Error("caller checks set without an authenticator")
+	}
+	if noAuthWithPolicy.Authorize == nil {
+		t.Error("Authorize is not set when -authz-policy-file is set without an authenticator")
+	}
+	withAuthAndPolicy := portProxyOptions(portproxy.Options{}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(auth, false, nil), authz)
+	if withAuthAndPolicy.Authenticate == nil || withAuthAndPolicy.Authorize == nil {
+		t.Error("Authenticate and Authorize must both be set when an authenticator and -authz-policy-file are set")
 	}
 }
 

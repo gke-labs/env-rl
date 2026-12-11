@@ -88,6 +88,23 @@ const (
 // DefaultAtespace is the Substrate atespace every environment actor lives in.
 const DefaultAtespace = "ate-env"
 
+type atespaceKey struct{}
+
+// WithAtespace returns a copy of ctx carrying the checked atespace for
+// internal/mcp.NewHandler. apiservice.Authorizer.WrapMCP sets it after
+// validating and authorizing the request so the handler reads the same value
+// without parsing the query again.
+func WithAtespace(ctx context.Context, atespace string) context.Context {
+	return context.WithValue(ctx, atespaceKey{}, atespace)
+}
+
+// AtespaceFromContext returns the atespace attached by WithAtespace, if
+// non-empty.
+func AtespaceFromContext(ctx context.Context) (string, bool) {
+	a, ok := ctx.Value(atespaceKey{}).(string)
+	return a, ok && a != ""
+}
+
 // ErrNotFound is returned when an env, file, or directory does not exist.
 var ErrNotFound = errors.New("not found")
 

@@ -162,9 +162,10 @@ func (a *BearerAuth) CheckCapability(capability, atespace, id string, port int) 
 
 // The principals of the callers that the static token or no authenticator
 // let in. A client certificate gives "mtls:" and its SPIFFE ID, and an OIDC
-// ID token "oidc:<provider>:<sub>". PrincipalAnonymous is used on gRPC and
-// MCP; the port proxy leaves Options.Authenticate unset when no
-// authenticator is enabled.
+// ID token "oidc:<provider>:<sub>". Without an authenticator, gRPC and MCP
+// carry PrincipalAnonymous, and the port proxy leaves Options.Authenticate
+// unset while passing PrincipalAnonymous to Options.Authorize when a policy
+// is set.
 const (
 	PrincipalStaticToken = "token:static"
 	PrincipalAnonymous   = "anonymous"
@@ -196,8 +197,8 @@ func PrincipalFromContext(ctx context.Context) (string, bool) {
 // Authenticator is the authenticator chain of gRPC, MCP and the port proxy.
 // It returns the principal of a request: "mtls:<SPIFFE ID>" for a verified
 // client certificate, "token:static" for the static token,
-// "oidc:<provider>:<sub>" for an OIDC ID token, and "anonymous" on gRPC and
-// MCP without an authenticator.
+// "oidc:<provider>:<sub>" for an OIDC ID token, and "anonymous" without an
+// authenticator.
 type Authenticator struct {
 	token       *BearerAuth // nil without -auth-token-file
 	clientCerts bool        // -tls-client-ca-file: the listener verifies client certificates

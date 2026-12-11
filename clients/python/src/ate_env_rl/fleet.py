@@ -258,7 +258,18 @@ class SandboxFleet:
 
     def __init__(self, config: FleetConfig | None = None, driver: BackendDriver | None = None):
         self.config = config or FleetConfig()
-        self.run_id = self.config.run_id or uuid.uuid4().hex[:12]
+        self._run_id = self.config.run_id or uuid.uuid4().hex[:12]
+        self._owner: str | None = (
+            (
+                self.config.owner
+                if self.config.owner is not None
+                else f"owner-{uuid.uuid4().hex[:12]}"
+            )
+            if self.config.label_environments
+            else None
+        )
+        self._labels_checked = False
+        self._labels_lock = threading.Lock()
         self._tasks: list[Task] = []
         # Task count per pool (image, policy key) of self._tasks, and each
         # pool's policy (the policy of its first task), kept by load_tasks
@@ -366,6 +377,20 @@ class SandboxFleet:
             pass
 
         self._register_hooks()
+
+    @property
+    def run_id(self) -> str:
+        """Run identifier for this fleet."""
+        return self._run_id
+
+    @property
+    def owner(self) -> str | None:
+        """Owner identity for this fleet instance when ``label_environments=True``.
+
+        A child process created with ``os.fork()`` inherits the parent fleet's
+        ``owner`` and must construct its own fleet instance.
+        """
+        return self._owner
 
     @property
     def observer(self) -> Observer:
@@ -550,10 +575,50 @@ class SandboxFleet:
         with self._lock:
             return dict(self._pool_tally), dict(self._pool_policies)
 
+    def _ensure_labels_checked(self) -> None:
+        """Verify server label support and configure driver labels once when opted in."""
+        if not self.config.label_environments:
+            return
+        with self._labels_lock:
+            if self._labels_checked:
+                return
+            if not (
+                hasattr(self.backend, "check_labels") and hasattr(self.backend, "configure_labels")
+            ):
+                raise PreflightError(
+                    f"{type(self.backend).__name__} does not support label_environments"
+                )
+            try:
+                self.backend.check_labels()
+                assert self._owner is not None
+                self.backend.configure_labels(self._run_id, self._owner, self.config.labels)
+            except NotImplementedError as e:
+                raise PreflightError(
+                    f"{type(self.backend).__name__} does not support label_environments: {e}"
+                ) from e
+            self._labels_checked = True
+
+    def _labels_preflight_check(self) -> PreflightCheck:
+        """Read-only ``labels`` check for ``preflight_report()`` (never mutates driver state)."""
+        if not (
+            hasattr(self.backend, "check_labels") and hasattr(self.backend, "configure_labels")
+        ):
+            return PreflightCheck(
+                "labels",
+                "failed",
+                f"{type(self.backend).__name__} does not support label_environments",
+            )
+        try:
+            self.backend.check_labels()
+        except Exception as e:  # noqa: BLE001 - reported, not raised unless strict=True
+            return PreflightCheck("labels", "failed", f"{type(e).__name__}: {e}")
+        return PreflightCheck("labels", "ok")
+
     def preflight(self) -> None:
         """Run backend connectivity, permissions, and capacity checks."""
         with self._obs.phase("preflight", backend=self.backend_label):
             self.backend.preflight()
+            self._ensure_labels_checked()
 
     def preflight_report(self, strict: bool = False) -> PreflightReport:
         """Check the backend and return a PreflightReport (FL-1, FL-2).
@@ -565,7 +630,8 @@ class SandboxFleet:
         the placement domains, follow. A failed check is reported, not
         raised; ``strict=True`` raises PreflightError naming the failed
         checks. ``preflight()``, which ``setup()`` and ``run()`` call, stays
-        the connectivity check alone and raises as before.
+        the connectivity check alone (plus the ``labels`` feature check when
+        ``label_environments=True``) and raises as before.
 
         The observer records the call as the phase ``preflight_report``,
         apart from ``preflight()``'s ``preflight``: ``error`` when
@@ -579,6 +645,13 @@ class SandboxFleet:
                 checks += self.backend.preflight_checks(images)
             elif checks[0].status != "ok":
                 checks += _skipped_checks(images, "the connectivity check failed")
+            if self.config.label_environments:
+                if checks[0].status != "ok":
+                    checks.append(
+                        PreflightCheck("labels", "skipped", "the connectivity check failed")
+                    )
+                else:
+                    checks.append(self._labels_preflight_check())
             return _report(checks, strict)
 
     def plan(self) -> FleetPlan:
@@ -634,6 +707,13 @@ class SandboxFleet:
             self.load_tasks(tasks)
         self._register_hooks()
         self.preflight()
+        if self.config.label_environments:
+            logger.info(
+                "Fleet labeling enabled (run_id=%s, owner=%s, atespace=%s)",
+                self.run_id,
+                self.owner,
+                self.config.tenancy,
+            )
         # The image pre-flight comes before the pools: a pool filled first
         # would boot on cold nodes.
         if self.config.preflight and self._tasks:
@@ -697,6 +777,7 @@ class SandboxFleet:
         work = [w for w in work if w[4] > 0]
         if not work:
             return
+        self._ensure_labels_checked()
 
         def _warm_one(item: tuple[str, EgressPolicy | None, str, str | None, int]) -> None:
             img, policy, template_id, rootfs_image, rep = item
@@ -751,6 +832,8 @@ class SandboxFleet:
         policy or of tasks without one (FL-25, FL-31).
         """
         replicas = max(0, int(replicas))
+        if replicas > 0:
+            self._ensure_labels_checked()
         egress_policy = self._effective_policy(egress_policy)
         self._set_warm_targets({(image, _egress_policy_key(egress_policy)): replicas})
         egress = _egress_kwargs(egress_policy)
@@ -896,6 +979,7 @@ class SandboxFleet:
             template_id, rootfs_image = self._ensure_template_for_image(task_obj.image)
 
         to_s = timeout_s or self.config.acquire_timeout_s
+        self._ensure_labels_checked()
         with task_context(
             run_id=self.run_id, instance=task_obj.id, image=task_obj.image
         ):

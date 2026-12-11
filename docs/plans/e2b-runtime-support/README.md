@@ -142,7 +142,9 @@ the class does not map fails closed.
 
 **One async core.** The control-plane mapping is written once, as coroutines. `Sandbox` calls it
 through `LoopRunner`, never `asyncio.run()`, and `AsyncSandbox` awaits it. For an `https://`
-endpoint the core passes `credentials=grpc.ssl_channel_credentials()` to `ate_env_rl.Client`.
+endpoint the core passes the `https://` endpoint to `ate_env_rl.Client`, which reads the
+`SUBSTRATE_ENV_TLS_*` variables, and its own envd requests take `ate_env_rl.tls_context_from_env`
+(group S).
 
 **`create`.** Resolve the template (section 4.4) and call `CreateEnvironment`. Wait for envd's
 `/health` through the port proxy. `POST /init` with `envs` only: commands run as `root` in `/root`,
@@ -228,7 +230,8 @@ images that run as root. Group V of the criteria has the results that are criter
 7. `/bin/bash`. An image without it (Alpine) serves the file calls and fails each command. The class
    must say so in the error, not pass envd's `nice: can't execute '/bin/bash'` through.
 8. TLS trust. The SDK verifies an `https://` endpoint against the system certificate store only, and
-   on macOS it ignores `SSL_CERT_FILE`. A private CA must be in the system store of the client.
+   on macOS it ignores `SSL_CERT_FILE`. A private CA must be in the system store of the client. It
+   has no server name option and sends no client certificate (E2B-86).
 
 ## 6. Phases and pull requests
 

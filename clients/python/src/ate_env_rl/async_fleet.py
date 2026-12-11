@@ -24,6 +24,7 @@ import asyncio
 import inspect
 import logging
 import time
+import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
@@ -80,6 +81,9 @@ class AsyncSandboxFleet:
                 "loop.add_signal_handler installs"
             )
         self._fleet = sync_fleet or SandboxFleet(config, driver)
+        self._labels_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+            weakref.WeakKeyDictionary()
+        )
 
     def close(self, *, wait: bool = True) -> None:
         """Close fleet resources; blocks the calling thread.
@@ -107,6 +111,20 @@ class AsyncSandboxFleet:
             pass
 
     # --- Synchronous passthroughs ---
+    @property
+    def run_id(self) -> str:
+        """Run identifier for this fleet."""
+        return self._fleet.run_id
+
+    @property
+    def owner(self) -> str | None:
+        """Owner identity for this fleet instance when ``label_environments=True``.
+
+        A child process created with ``os.fork()`` inherits the parent fleet's
+        ``owner`` and must construct its own fleet instance.
+        """
+        return self._fleet.owner
+
     @property
     def config(self) -> FleetConfig:
         return self._fleet.config
@@ -154,11 +172,65 @@ class AsyncSandboxFleet:
         """The image pre-flight's coverage (``FleetConfig.preflight``), set by ``setup()`` or ``run()``."""
         return self._fleet.preflight_coverage
 
+    async def _ensure_labels_checked_async(self) -> None:
+        """Verify server label support and configure driver labels once when opted in."""
+        if not self.config.label_environments:
+            return
+        loop = asyncio.get_running_loop()
+        with self._fleet._lock:
+            lock = self._labels_locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._labels_locks[loop] = lock
+        async with lock:
+            if self._fleet._labels_checked:
+                return
+            has_check = hasattr(self.backend, "check_labels_async") or hasattr(
+                self.backend, "check_labels"
+            )
+            if not (has_check and hasattr(self.backend, "configure_labels")):
+                raise PreflightError(
+                    f"{type(self.backend).__name__} does not support label_environments"
+                )
+            try:
+                if hasattr(self.backend, "check_labels_async"):
+                    await self.backend.check_labels_async()
+                else:
+                    await asyncio.to_thread(self.backend.check_labels)
+                assert self.owner is not None
+                self.backend.configure_labels(self.run_id, self.owner, self.config.labels)
+            except NotImplementedError as e:
+                raise PreflightError(
+                    f"{type(self.backend).__name__} does not support label_environments: {e}"
+                ) from e
+            self._fleet._labels_checked = True
+
+    async def _labels_preflight_check_async(self) -> PreflightCheck:
+        """Read-only ``labels`` check for ``preflight_report()`` (never mutates driver state)."""
+        has_check = hasattr(self.backend, "check_labels_async") or hasattr(
+            self.backend, "check_labels"
+        )
+        if not (has_check and hasattr(self.backend, "configure_labels")):
+            return PreflightCheck(
+                "labels",
+                "failed",
+                f"{type(self.backend).__name__} does not support label_environments",
+            )
+        try:
+            if hasattr(self.backend, "check_labels_async"):
+                await self.backend.check_labels_async()
+            else:
+                await asyncio.to_thread(self.backend.check_labels)
+        except Exception as e:  # noqa: BLE001 - reported, not raised unless strict=True
+            return PreflightCheck("labels", "failed", f"{type(e).__name__}: {e}")
+        return PreflightCheck("labels", "ok")
+
     # --- Awaitable Lifecycle Methods ---
     async def preflight(self) -> None:
         if hasattr(self.backend, "preflight_async"):
             with self.observer.phase("preflight", backend=self._backend_label):
                 await self.backend.preflight_async()
+                await self._ensure_labels_checked_async()
         else:
             await asyncio.to_thread(self._fleet.preflight)
 
@@ -179,6 +251,13 @@ class AsyncSandboxFleet:
                 checks += await self.backend.preflight_checks_async(images)
             elif hasattr(self.backend, "preflight_checks"):
                 checks += await asyncio.to_thread(self.backend.preflight_checks, images)
+            if self.config.label_environments:
+                if checks[0].status != "ok":
+                    checks.append(
+                        PreflightCheck("labels", "skipped", "the connectivity check failed")
+                    )
+                else:
+                    checks.append(await self._labels_preflight_check_async())
             return _report(checks, strict)
 
     async def plan(self) -> FleetPlan:
@@ -214,6 +293,13 @@ class AsyncSandboxFleet:
         if tasks is not None:
             self._fleet.load_tasks(tasks)
         await self.preflight()
+        if self.config.label_environments:
+            logger.info(
+                "Fleet labeling enabled (run_id=%s, owner=%s, atespace=%s)",
+                self.run_id,
+                self.owner,
+                self.config.tenancy,
+            )
         # The image pre-flight comes before the pools: a pool filled first
         # would boot on cold nodes.
         if self.config.preflight and self._fleet.tasks:
@@ -294,6 +380,7 @@ class AsyncSandboxFleet:
         work = [w for w in work if w[4] > 0]
         if not work:
             return
+        await self._ensure_labels_checked_async()
         sem = asyncio.Semaphore(self.config.warm_parallelism)
 
         async def _warm_one(item: tuple[str, EgressPolicy | None, str, str | None, int]) -> None:
@@ -338,6 +425,8 @@ class AsyncSandboxFleet:
         Substrate backend, and the call still blocks until every ``create()``
         returns."""
         replicas = max(0, int(replicas))
+        if replicas > 0:
+            await self._ensure_labels_checked_async()
         egress_policy = self._fleet._effective_policy(egress_policy)
         self._fleet._set_warm_targets({(image, _egress_policy_key(egress_policy)): replicas})
         egress = _egress_kwargs(egress_policy)
@@ -440,6 +529,7 @@ class AsyncSandboxFleet:
         else:
             template_id, rootfs_image = await self._ensure_template_for_image_async(task_obj.image)
         to_s = timeout_s or self.config.acquire_timeout_s
+        await self._ensure_labels_checked_async()
 
         if hasattr(self.backend, "acquire_async"):
             with task_context(

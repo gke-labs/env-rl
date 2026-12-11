@@ -108,6 +108,63 @@ func TestMCPNewHandlerInvalidID(t *testing.T) {
 	}
 }
 
+func TestMCPHandlerAtespaceFromContext(t *testing.T) {
+	control := fakecontrol.New()
+	controlAddr, stopControl, err := control.Serve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stopControl)
+
+	router := fakerouter.New()
+	routerAddr, stopRouter := router.Serve()
+	t.Cleanup(stopRouter)
+
+	var gotTarget string
+	router.Register("web-1", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTarget = r.Header.Get(ate.TargetActorHeader)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+
+	client, err := ate.New(ate.Options{
+		ControlAddr: controlAddr,
+		RouterAddr:  routerAddr,
+		SkipVerify:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+
+	mux := http.NewServeMux()
+	mux.Handle("/v1alpha/envs/{id}/mcp", internalmcp.NewHandler(client))
+
+	const callBody = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/etc/hosts"}}}`
+	for _, tc := range []struct {
+		name       string
+		path       string
+		ctxSpace   string
+		wantTarget string
+	}{
+		{"context overrides query", "/v1alpha/envs/web-1/mcp?atespace=team-b", "team-a", "team-a/web-1"},
+		{"falls back to query without context", "/v1alpha/envs/web-1/mcp?atespace=team-b", "", "team-b/web-1"},
+		{"falls back to default without context or query", "/v1alpha/envs/web-1/mcp", "", "ate-env/web-1"},
+	} {
+		gotTarget = ""
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(callBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if tc.ctxSpace != "" {
+			req = req.WithContext(ate.WithAtespace(req.Context(), tc.ctxSpace))
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if gotTarget != tc.wantTarget {
+			t.Errorf("%s: target = %q, want %q (status %d)", tc.name, gotTarget, tc.wantTarget, rec.Code)
+		}
+	}
+}
+
 func TestGuestMCPProxy(t *testing.T) {
 	control := fakecontrol.New()
 	controlAddr, stopControl, err := control.Serve()

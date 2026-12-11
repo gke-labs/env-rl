@@ -59,6 +59,8 @@ __all__ = [
     "RawSandboxInstance",
     "PlanEntry",
     "FleetPlan",
+    "TeardownReport",
+    "ReapReport",
 ]
 
 
@@ -293,18 +295,20 @@ class EgressPolicyUpdate:
 
 @dataclass(frozen=True)
 class TeardownReport:
-    """What ``teardown(verify=True)`` found after the reap (FL-18, FL-19).
+    """What ``teardown(verify=True)`` or ``verify_by_label`` found (FL-18, FL-19, FL-73).
 
-    ``checked`` is how many environments the reaps of the run deleted or tried
-    to delete: the ones the fleet's backend created and tracked for the run,
-    warm-pool ones included, less the ones an earlier verify read as gone.
-    ``surviving`` lists those that still exist, and ``by_status`` counts them
-    per status. An environment that the fleet did not create is never checked.
-    Neither is one that the server made for a create that the backend stopped
-    (the acquire raised and the backend does not track it): the reap does not
-    delete it either. A backend keeps the targets of its last 64 reaped runs,
-    so a verify that comes more than 64 reaped runs later checks nothing and
-    reports ``clean``, even when an environment of the run is alive.
+    For ``teardown(verify=True)``, ``checked`` is how many environments the
+    reaps of the run deleted or tried to delete: the ones the fleet's backend
+    created and tracked for the run, warm-pool ones included, less the ones an
+    earlier verify read as gone. For ``verify_by_label`` /
+    ``verify_by_label_async``, ``checked`` is the number of matched surviving
+    environments (``len(surviving)``).
+
+    ``surviving`` lists the environments that still exist, and ``by_status``
+    counts them per status. In-process ``teardown(verify=True)`` never checks
+    environments that the fleet did not create (nor one whose create raised),
+    and a backend keeps targets for its last 64 reaped runs, so a verify past
+    that checks nothing and reports ``clean``.
     """
 
     checked: int
@@ -313,13 +317,34 @@ class TeardownReport:
 
     @property
     def clean(self) -> bool:
-        """True when nothing that the reap targeted still exists.
+        """True when no surviving environments remain.
 
-        Also true when ``checked`` is 0: no reap of the run was recorded (or
-        the backend dropped it, past its last 64 reaped runs), or an earlier
-        verify read every target as gone.
+        Also true when ``checked`` is 0 (for ``teardown(verify=True)``, no
+        reap of the run was recorded or all earlier targets were read as gone;
+        for ``verify_by_label``, no matching environments were found).
         """
         return not self.surviving
+
+
+@dataclass(frozen=True)
+class ReapReport:
+    """Result of cross-process ``reap_by_label`` or ``reap_orphans`` (FL-67 to FL-72).
+
+    ``matched`` lists the environment ids selected for deletion. When
+    ``dry_run`` is False, ``deleted``, ``already_gone``, and ``failed`` keys
+    partition ``matched``.
+    """
+
+    matched: tuple[str, ...] = ()
+    deleted: tuple[str, ...] = ()
+    already_gone: tuple[str, ...] = ()
+    failed: Mapping[str, str] = field(default_factory=dict)
+    dry_run: bool = False
+
+    @property
+    def ok(self) -> bool:
+        """True when no deletes failed."""
+        return not self.failed
 
 
 @dataclass(frozen=True)

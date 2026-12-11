@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -116,6 +117,14 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.egress_deadlines: list[float | None] = []
         self.egress_wait_delay = 0.0
         self.server_info_calls = 0
+        self.server_info_unimplemented = False
+        self.server_info_delay_s = 0.0
+        self.server_info_timeouts: list[float | None] = []
+        self.list_page_sizes: list[int] = []
+        self.list_selectors: list[dict[str, str]] = []
+        self.list_timeouts: list[float | None] = []
+        self.list_fail_code: grpc.StatusCode | None = None
+        self.list_override_envs: list[env_pb2.Environment] | None = None
         self.last_suspend_request: env_pb2.SuspendEnvironmentRequest | None = None
         # Whether the server runs with the environment store (EM-H: one switch
         # enabling both time_to_live and labels). Off, as ate-env-api is by default.
@@ -143,6 +152,12 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         # ids whose delete answers NOT_FOUND (gone already).
         self.delete_fail: set[str] = set()
         self.delete_not_found: set[str] = set()
+        self.deleted_call_ids: list[str] = []
+        self.delete_timeouts: list[float | None] = []
+        self.delete_fail_codes: dict[str, tuple[grpc.StatusCode, str]] = {}
+        self.delete_delay_s = 0.0
+        self._active_deletes = 0
+        self.max_concurrent_deletes = 0
         # Probe ids the next WarmImage reports undeleted, and the seconds it
         # reports waited for probe slots.
         self.warm_undeleted: list[str] = []
@@ -169,6 +184,32 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         # An environment created without a known domain reports no node, as
         # before its placement; creates hand the domain's nodes out round-robin.
         self.first_node_creates = 0
+
+    def seed_env(
+        self,
+        env_id: str,
+        *,
+        atespace: str = "ate-env",
+        labels: Mapping[str, str] | None = None,
+        create_time: datetime | None = None,
+        clear_create_time: bool = False,
+        status: int = env_pb2.ENVIRONMENT_STATUS_RUNNING,
+    ) -> env_pb2.Environment:
+        """Insert a raw Environment proto for label/reap/runs tests."""
+        env = env_pb2.Environment(
+            id=env_id,
+            atespace=atespace,
+            status=status,
+            template=env_pb2.Template(name="default-template", atespace=atespace),
+        )
+        if clear_create_time:
+            env.ClearField("create_time")
+        else:
+            env.create_time.FromDatetime(create_time or datetime.now(timezone.utc))
+        if labels:
+            env.labels.update(labels)
+        self.environments[(atespace, env_id)] = env
+        return env
 
     async def CreateEnvironment(self, request, context):
         self.call_log.append("create")
@@ -419,6 +460,12 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         # then store check; without label_selector, one page of the atespace
         # in id order with offset token; with label_selector, sorted ID match
         # and last taken ID token.
+        self.list_page_sizes.append(request.page_size)
+        self.list_selectors.append(dict(request.label_selector))
+        self.list_timeouts.append(context.time_remaining())
+        atespace = request.atespace or "ate-env"
+        if self.list_fail_code is not None:
+            await context.abort(self.list_fail_code, f"injected ListEnvironments failure: {self.list_fail_code.name}")
         if request.page_size < 0:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"page_size {request.page_size} is negative")
         for s in request.statuses:
@@ -442,7 +489,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
                     grpc.StatusCode.INVALID_ARGUMENT,
                     f"page_token {request.page_token!r} is not a valid environment id",
                 )
-        atespace = request.atespace or "ate-env"
+        if self.list_override_envs is not None:
+            return env_pb2.ListEnvironmentsResponse(environments=list(self.list_override_envs))
         if request.label_selector:
             ids = sorted(
                 env_id
@@ -504,16 +552,29 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         return env_pb2.SuspendEnvironmentResponse()
 
     async def DeleteEnvironment(self, request, context):
-        await self._lookup(request, context)
-        if request.id in self.delete_fail:
-            # As a CRASHED actor's delete fails today: the environment stays.
-            await context.abort(grpc.StatusCode.INTERNAL, f"DeleteVolumes prerequisite not met for {request.id}")
-        if request.id in self.delete_not_found:
-            self.environments.pop((request.atespace or "ate-env", request.id), None)
-            await context.abort(grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" not found')
-        del self.environments[(request.atespace or "ate-env", request.id)]
-        self.egress_policies.pop((request.atespace or "ate-env", request.id), None)
-        return env_pb2.DeleteEnvironmentResponse()
+        self.deleted_call_ids.append(request.id)
+        self.delete_timeouts.append(context.time_remaining())
+        self._active_deletes += 1
+        if self._active_deletes > self.max_concurrent_deletes:
+            self.max_concurrent_deletes = self._active_deletes
+        try:
+            if self.delete_delay_s > 0:
+                await asyncio.sleep(self.delete_delay_s)
+            await self._lookup(request, context)
+            if request.id in self.delete_fail_codes:
+                code, msg = self.delete_fail_codes[request.id]
+                await context.abort(code, msg)
+            if request.id in self.delete_fail:
+                # As a CRASHED actor's delete fails today: the environment stays.
+                await context.abort(grpc.StatusCode.INTERNAL, f"DeleteVolumes prerequisite not met for {request.id}")
+            if request.id in self.delete_not_found:
+                self.environments.pop((request.atespace or "ate-env", request.id), None)
+                await context.abort(grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" not found')
+            del self.environments[(request.atespace or "ate-env", request.id)]
+            self.egress_policies.pop((request.atespace or "ate-env", request.id), None)
+            return env_pb2.DeleteEnvironmentResponse()
+        finally:
+            self._active_deletes -= 1
 
     async def ForkEnvironment(self, request, context):
         # Mirror ate-env-api: validate count and ids, suspend the source
@@ -772,6 +833,11 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
 
     async def GetServerInfo(self, request, context):
         self.server_info_calls += 1
+        self.server_info_timeouts.append(context.time_remaining())
+        if self.server_info_delay_s > 0:
+            await asyncio.sleep(self.server_info_delay_s)
+        if self.server_info_unimplemented:
+            await context.abort(grpc.StatusCode.UNIMPLEMENTED, "GetServerInfo is unimplemented")
         return env_pb2.GetServerInfoResponse(
             server="sandboxenv-rl",
             version="v0.0.0-fake",

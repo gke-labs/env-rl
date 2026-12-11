@@ -96,9 +96,12 @@ func NewHandler(client *ate.Client) http.Handler {
 		if id == "" {
 			return nil
 		}
-		atespace := r.URL.Query().Get("atespace")
-		if atespace == "" {
-			atespace = ate.DefaultAtespace
+		atespace, ok := ate.AtespaceFromContext(r.Context())
+		if !ok {
+			atespace = r.URL.Query().Get("atespace")
+			if atespace == "" {
+				atespace = ate.DefaultAtespace
+			}
 		}
 		s, err := getServer(atespace, id)
 		if err != nil {

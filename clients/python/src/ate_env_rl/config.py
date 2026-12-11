@@ -81,9 +81,77 @@ def warm_knob_error(
 # environments never share an id with those.
 WARM_POOL_RUN_ID = "warm-pool"
 
+# Reserved label keys attached by a fleet with label_environments=True (RL-C).
+FLEET_RUN_ID_LABEL = "ate-env.dev/run-id"
+FLEET_OWNER_LABEL = "ate-env.dev/owner"
+_RESERVED_FLEET_LABELS = frozenset({FLEET_RUN_ID_LABEL, FLEET_OWNER_LABEL})
+
+# Server label limits (internal/apiservice/labels.go), leaving room for the
+# two reserved fleet labels inside the 32-label server cap.
+_MAX_SERVER_LABELS = 32
+_MAX_CUSTOM_FLEET_LABELS = _MAX_SERVER_LABELS - len(_RESERVED_FLEET_LABELS)
+_MAX_LABEL_KEY_BYTES = 63
+_MAX_LABEL_VALUE_BYTES = 256
+
 
 class ValidationError(ValueError):
     """Configuration validation error."""
+
+
+def validate_label_value(name: str, value: Any) -> str:
+    """Validate a non-empty label value (e.g. ``run_id``, ``owner``) <= 256 UTF-8 bytes."""
+    if not isinstance(value, str) or not value:
+        raise ValidationError(f"{name} must be a non-empty str, got {value!r}")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError as e:
+        raise ValidationError(f"{name} must be valid UTF-8: {e}") from e
+    if len(encoded) > _MAX_LABEL_VALUE_BYTES:
+        raise ValidationError(
+            f"{name} is {len(encoded)} UTF-8 bytes; at most {_MAX_LABEL_VALUE_BYTES} bytes are allowed"
+        )
+    return value
+
+
+def validate_custom_fleet_labels(labels: Mapping[Any, Any], *, check_limits: bool) -> None:
+    """Validate ``FleetConfig.labels`` for reserved keys and (when opted in) server limits."""
+    for key in labels:
+        if key in _RESERVED_FLEET_LABELS:
+            raise ValidationError(
+                f"labels key {key!r} is reserved for fleet labeling and cannot be set explicitly"
+            )
+    if not check_limits:
+        return
+    if len(labels) > _MAX_CUSTOM_FLEET_LABELS:
+        raise ValidationError(
+            f"labels has {len(labels)} entries; at most {_MAX_CUSTOM_FLEET_LABELS} custom labels "
+            f"are allowed with label_environments=True (server cap {_MAX_SERVER_LABELS})"
+        )
+    for key, value in labels.items():
+        if not isinstance(key, str) or not key:
+            raise ValidationError(f"label key must be a non-empty str, got {key!r}")
+        try:
+            key_bytes = key.encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise ValidationError(f"label key {key!r} must be valid UTF-8: {e}") from e
+        if len(key_bytes) > _MAX_LABEL_KEY_BYTES:
+            raise ValidationError(
+                f"label key {key!r} is {len(key_bytes)} bytes; at most {_MAX_LABEL_KEY_BYTES} bytes are allowed"
+            )
+        if any(b < 0x20 or b > 0x7E for b in key_bytes):
+            raise ValidationError(
+                f"label key {key!r} must be printable ASCII (0x20..0x7e)"
+            )
+        if not isinstance(value, str):
+            raise ValidationError(f"label {key!r} value must be a str, got {type(value).__name__}")
+        try:
+            val_bytes = value.encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise ValidationError(f"label {key!r} value must be valid UTF-8: {e}") from e
+        if len(val_bytes) > _MAX_LABEL_VALUE_BYTES:
+            raise ValidationError(
+                f"label {key!r} value is {len(val_bytes)} UTF-8 bytes; at most {_MAX_LABEL_VALUE_BYTES} bytes are allowed"
+            )
 
 
 class SecretStr:
@@ -302,9 +370,14 @@ class FleetConfig:
     # (a DNS-1123 label other than "warm-pool") so every process of one
     # training or eval job (an orchestrator that warms and the workers that
     # claim) reports the same run id on its handles, spans and run report.
-    # The id stays in the client: it is not sent to ate-env-api, and
-    # teardown still reaps only the environments this process created.
+    # Set label_environments=True to send ate-env.dev/run-id, ate-env.dev/owner,
+    # and custom labels to ate-env-api (requires --environment-store=configmaps).
+    # When owner is None with label_environments=True, each fleet generates a
+    # random owner-<12 hex> id. A child created with os.fork() keeps its
+    # parent fleet's owner and must construct its own fleet instance.
     run_id: str | None = None
+    label_environments: bool = False
+    owner: str | None = None
 
     # The egress policy of every task without its own Task.egress_policy
     # (FL-31). The fleet sends it on each create of such a task, and warm
@@ -417,7 +490,20 @@ class FleetConfig:
                 f"got {self.preflight_golden!r}"
             )
         object.__setattr__(self, "tolerations", list(self.tolerations))
-        object.__setattr__(self, "labels", dict(self.labels))
+        if not isinstance(self.label_environments, bool):
+            raise ValidationError(
+                f"label_environments must be a bool, got {self.label_environments!r}"
+            )
+        if self.owner is not None:
+            if not self.label_environments:
+                raise ValidationError("owner requires label_environments=True")
+            validate_label_value("owner", self.owner)
+        try:
+            labels = dict(self.labels)
+        except (TypeError, ValueError) as e:
+            raise ValidationError(f"labels must be a mapping or key/value iterable: {e}") from e
+        validate_custom_fleet_labels(labels, check_limits=self.label_environments)
+        object.__setattr__(self, "labels", labels)
 
         if self.run_id is not None and (
             not isinstance(self.run_id, str) or not _DNS1123_LABEL.match(self.run_id)

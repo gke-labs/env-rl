@@ -923,41 +923,166 @@ func TestCA38OpenStreamOutlivesBindingRemoval(t *testing.T) {
 	}
 }
 
-// TestCA41RefusesCertAndOIDCPrincipals checks CA-41 on the Authorizer's
-// HTTP checks: MCP and the port proxy answer 403 to each mtls: and oidc:
-// principal, also a bound one, before the next handler runs, and let
-// token:static and anonymous through.
-func TestCA41RefusesCertAndOIDCPrincipals(t *testing.T) {
-	a, _, _ := newTestAuthorizer(t, teamAPolicy)
-	ran := false
-	mcp := a.WrapMCP(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { ran = true }))
-	for principal, refused := range map[string]bool{
+// TestAuthorizerHTTPPolicyChecks checks Authorizer.WrapMCP (CA-9) and
+// Authorizer.AuthorizePortProxy (CA-10) directly: policy matching, default
+// atespace, DNS-label rejection before policy lookup, reload (CA-20), denial
+// logging, and failing closed when no principal is in context.
+func TestAuthorizerHTTPPolicyChecks(t *testing.T) {
+	a, path, logs := newTestAuthorizer(t, teamAPolicy)
+	var ran bool
+	var gotAtespace string
+	var hasAtespace bool
+	mux := http.NewServeMux()
+	mux.Handle("/v1alpha/envs/{id}/mcp", a.WrapMCP(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		ran = true
+		gotAtespace, hasAtespace = ate.AtespaceFromContext(r.Context())
+	})))
+
+	for principal, allowed := range map[string]bool{
 		"mtls:spiffe://td/ns/team-a/sa/trainer": true,
 		"oidc:c:team-a:x":                       true,
-		"oidc:c:team-b:x":                       true,
+		"oidc:c:team-b:x":                       false,
 		PrincipalStaticToken:                    false,
 		PrincipalAnonymous:                      false,
 	} {
 		ran = false
+		gotAtespace, hasAtespace = "", false
 		r := httptest.NewRequest(http.MethodPost, "/v1alpha/envs/e1/mcp?atespace=team-a", nil)
 		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal))
 		w := httptest.NewRecorder()
-		mcp.ServeHTTP(w, r)
-		if refused != (w.Code == http.StatusForbidden) || refused == ran {
-			t.Errorf("MCP %s: status %d, handler ran %v; refused = %v", principal, w.Code, ran, refused)
+		mux.ServeHTTP(w, r)
+		wantCode := http.StatusForbidden
+		if allowed {
+			wantCode = http.StatusOK
 		}
-		if refused && !strings.Contains(w.Body.String(), principal) {
-			t.Errorf("MCP %s: body %q does not name the principal", principal, w.Body.String())
+		if w.Code != wantCode || ran != allowed {
+			t.Errorf("MCP %s on team-a: status %d, handler ran %v; want %d, %v", principal, w.Code, ran, wantCode, allowed)
 		}
-		if err := a.AuthorizePortProxy(principal, "team-a"); (err != nil) != refused {
-			t.Errorf("AuthorizePortProxy(%s) = %v, refused = %v", principal, err, refused)
+		if allowed && (!hasAtespace || gotAtespace != "team-a") {
+			t.Errorf("MCP %s context atespace = (%q, %v), want (%q, true)", principal, gotAtespace, hasAtespace, "team-a")
+		}
+		if !allowed {
+			want := fmt.Sprintf("principal %q may not use atespace %q", principal, "team-a")
+			if strings.TrimSpace(w.Body.String()) != want {
+				t.Errorf("MCP %s body = %q, want %q", principal, strings.TrimSpace(w.Body.String()), want)
+			}
+		}
+		err := a.AuthorizePortProxy(principal, "team-a")
+		if allowed && err != nil {
+			t.Errorf("AuthorizePortProxy(%s, team-a) = %v, want nil", principal, err)
+		}
+		if !allowed {
+			want := fmt.Sprintf("principal %q may not use atespace %q", principal, "team-a")
+			if err == nil || err.Error() != want {
+				t.Errorf("AuthorizePortProxy(%s, team-a) = %v, want %q", principal, err, want)
+			}
 		}
 	}
+
+	// Default atespace when the query parameter is absent or empty.
+	for _, target := range []string{"/v1alpha/envs/e1/mcp", "/v1alpha/envs/e1/mcp?atespace="} {
+		ran = false
+		r := httptest.NewRequest(http.MethodPost, target, nil)
+		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, "oidc:c:team-a:x"))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		want := fmt.Sprintf("principal %q may not use atespace %q", "oidc:c:team-a:x", DefaultAtespace)
+		if w.Code != http.StatusForbidden || ran || strings.TrimSpace(w.Body.String()) != want {
+			t.Errorf("MCP %s: status %d, ran %v, body %q; want 403 %q", target, w.Code, ran, strings.TrimSpace(w.Body.String()), want)
+		}
+	}
+
+	// Denial logging covers both MCP and the port proxy (use a fresh
+	// principal+atespace pair so the 1 s rate limiter does not suppress it).
+	if err := a.AuthorizePortProxy("oidc:c:team-b:port", "team-c"); err == nil {
+		t.Error("AuthorizePortProxy(oidc:c:team-b:port, team-c) = nil, want error")
+	}
+	if logs.count("on MCP in atespace") == 0 {
+		t.Error("expected at least one MCP denial log line")
+	}
+	if logs.count("on the port proxy in atespace") == 0 {
+		t.Error("expected at least one port-proxy denial log line")
+	}
+
+	// Non-DNS-label id or atespace gets 400 before the policy lookup, also for
+	// an unbound principal, and logs no denial.
+	denialsBefore := logs.count("denied")
+	if denialsBefore == 0 {
+		t.Fatal("expected denialsBefore > 0 before bad-label check")
+	}
+	for _, target := range []string{
+		"/v1alpha/envs/a%2Fb/mcp?atespace=team-a",
+		"/v1alpha/envs/Bad_ID/mcp?atespace=team-a",
+		"/v1alpha/envs/e1/mcp?atespace=a%2Fb",
+		"/v1alpha/envs/e1/mcp?atespace=Team_A",
+		"/v1alpha/envs/e1/mcp?atespace=%ZZ",
+		"/v1alpha/envs/e1/mcp?atespace=team-a&atespace=team-b",
+		"/v1alpha/envs/e1/mcp?foo=1;atespace=team-a",
+	} {
+		ran = false
+		r := httptest.NewRequest(http.MethodPost, target, nil)
+		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, "oidc:c:nobody"))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != http.StatusBadRequest || ran {
+			t.Errorf("MCP %s as unbound principal: status %d, ran %v; want 400 and no handler", target, w.Code, ran)
+		}
+	}
+	if got := logs.count("denied"); got != denialsBefore {
+		t.Errorf("invalid MCP labels logged %d denial(s), want 0 (checked before policy lookup)", got-denialsBefore)
+	}
+
 	// WrapMCP fails closed (500) when no principal is in context.
 	ran = false
 	w := httptest.NewRecorder()
-	mcp.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1alpha/envs/e1/mcp?atespace=team-a", nil))
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1alpha/envs/e1/mcp?atespace=team-a", nil))
 	if w.Code != http.StatusInternalServerError || ran {
 		t.Errorf("MCP without principal: status %d, handler ran %v; want 500 and no handler", w.Code, ran)
+	}
+
+	// AuthorizePortProxy fails closed for a non-DNS-label atespace even under "*".
+	starAuthz, _, _ := newTestAuthorizer(t, "bindings: [{members: [token:static], atespaces: ['*']}]\n")
+	for _, bad := range []string{"", "Team_A", "a/b", "*"} {
+		if err := starAuthz.AuthorizePortProxy(PrincipalStaticToken, bad); err == nil {
+			t.Errorf("AuthorizePortProxy(* policy, %q) = nil, want error", bad)
+		}
+	}
+	// WrapMCP puts DefaultAtespace in context when the query omits it.
+	var starAtespace string
+	starMux := http.NewServeMux()
+	starMux.Handle("/v1alpha/envs/{id}/mcp", starAuthz.WrapMCP(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		starAtespace, _ = ate.AtespaceFromContext(r.Context())
+	})))
+	sr := httptest.NewRequest(http.MethodPost, "/v1alpha/envs/e1/mcp", nil)
+	sr = sr.WithContext(context.WithValue(sr.Context(), principalKey{}, PrincipalStaticToken))
+	sw := httptest.NewRecorder()
+	starMux.ServeHTTP(sw, sr)
+	if sw.Code != http.StatusOK || starAtespace != DefaultAtespace {
+		t.Errorf("MCP default atespace under *: status %d, context atespace %q; want 200 and %q", sw.Code, starAtespace, DefaultAtespace)
+	}
+
+	// Reload applies to both WrapMCP and AuthorizePortProxy on the next request.
+	writePolicy(t, path, "bindings: [{members: [token:static], atespaces: [team-a]}]\n")
+	if err := a.AuthorizePortProxy(PrincipalStaticToken, "team-a"); err != nil {
+		t.Errorf("AuthorizePortProxy after reload: %v, want nil", err)
+	}
+	if err := a.AuthorizePortProxy("oidc:c:team-a:x", "team-a"); err == nil {
+		t.Error("AuthorizePortProxy after reload: removed principal allowed")
+	}
+	ran = false
+	r := httptest.NewRequest(http.MethodPost, "/v1alpha/envs/e1/mcp?atespace=team-a", nil)
+	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, PrincipalStaticToken))
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !ran {
+		t.Errorf("MCP after reload (bound token:static): status %d, ran %v; want 200 and handler", w.Code, ran)
+	}
+	ran = false
+	r = httptest.NewRequest(http.MethodPost, "/v1alpha/envs/e1/mcp?atespace=team-a", nil)
+	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, "oidc:c:team-a:x"))
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, r)
+	if w.Code != http.StatusForbidden || ran {
+		t.Errorf("MCP after reload (removed oidc:c:team-a:x): status %d, ran %v; want 403 and no handler", w.Code, ran)
 	}
 }

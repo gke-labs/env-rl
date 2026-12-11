@@ -24,11 +24,13 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/portproxy"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
@@ -117,6 +119,28 @@ func parseAuthzPolicy(data []byte) (*authzPolicy, error) {
 		p.bindings = append(p.bindings, out)
 	}
 	return p, nil
+}
+
+// AuthzPolicy is a validated -authz-policy-file (CA-7).
+type AuthzPolicy struct {
+	inner *authzPolicy
+}
+
+// ParseAuthzPolicy parses and validates a -authz-policy-file (CA-7).
+func ParseAuthzPolicy(data []byte) (*AuthzPolicy, error) {
+	p, err := parseAuthzPolicy(data)
+	if err != nil {
+		return nil, err
+	}
+	return &AuthzPolicy{inner: p}, nil
+}
+
+// Names reports whether at least one binding in the policy names principal.
+func (p *AuthzPolicy) Names(principal string) bool {
+	if p == nil || p.inner == nil {
+		return false
+	}
+	return p.inner.names(principal)
 }
 
 // checkSingleYAMLDoc reports an error when data holds more than one YAML
@@ -251,8 +275,9 @@ func (p *authzPolicy) names(principal string) bool {
 // -authz-policy-file. It checks the file's stat on each request and parses
 // the file again when it changed: a valid file applies to the next request
 // (CA-20), and a file that fails to read or to validate keeps the last
-// valid policy and is logged once for that change (CA-40). A request that
-// passed the check keeps running when the policy changes (CA-38).
+// valid policy and is logged once for that change (CA-40). A gRPC stream
+// or port-proxy WebSocket that passed the check keeps running when the
+// policy changes (CA-38, CA-39).
 type Authorizer struct {
 	path string
 	logf func(format string, args ...any)
@@ -627,21 +652,46 @@ func (s *authzStream) RecvMsg(m any) error {
 	return nil
 }
 
-// refuseHTTPPrincipal refuses principal on MCP and the port proxy: until
-// they check the policy (plan PR Z2), they answer 403 to each mtls: and
-// oidc: principal, so that a certificate or token that no binding names
-// reaches neither (CA-41). token:static and anonymous pass as without a
-// policy.
-func (a *Authorizer) refuseHTTPPrincipal(principal, route, atespace string) error {
-	if !strings.HasPrefix(principal, mtlsPrincipalPrefix) && !strings.HasPrefix(principal, oidcPrincipalPrefix) {
+// authorizeHTTP checks principal on atespace for an HTTP route (MCP or the
+// port proxy). An unbound principal gets the denial text of
+// docs/plans/caller-auth/authorization.md (CA-9, CA-10).
+func (a *Authorizer) authorizeHTTP(principal, route, atespace string) error {
+	if a.current().allows(principal, atespace) {
 		return nil
 	}
 	a.logDenial(principal, route, atespace)
-	return fmt.Errorf("principal %q may not use MCP or the port proxy under -authz-policy-file", principal)
+	return fmt.Errorf("principal %q may not use atespace %q", principal, atespace)
 }
 
-// WrapMCP wraps the MCP handler next, inside Authenticator.WrapHTTP: an
-// mtls: or oidc: principal gets 403 before any guest dial (CA-41).
+// mcpAtespace reads and validates the atespace query parameter of an MCP
+// request (CA-9). An empty or absent value defaults to DefaultAtespace, as
+// internal/mcp does. A malformed query, a repeated atespace parameter, or a
+// value that is not a DNS label returns an error.
+func mcpAtespace(r *http.Request) (string, error) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("invalid query: %w", err)
+	}
+	vals := q["atespace"]
+	if len(vals) > 1 {
+		return "", errors.New("atespace appears more than once")
+	}
+	atespace := DefaultAtespace
+	if len(vals) == 1 && vals[0] != "" {
+		atespace = vals[0]
+	}
+	if !portproxy.IsDNSLabel(atespace) {
+		return "", fmt.Errorf("atespace %q is not a DNS label", atespace)
+	}
+	return atespace, nil
+}
+
+// WrapMCP wraps the MCP handler next, inside Authenticator.WrapHTTP: with a
+// policy, a path id or atespace query parameter that is not a DNS label
+// (also after %2F unescaping) gets 400 before the policy lookup, and a
+// principal not bound to the atespace (default ate-env) gets 403 before any
+// guest dial (CA-9). On allow, it attaches the checked atespace to the
+// request context with ate.WithAtespace.
 func (a *Authorizer) WrapMCP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		principal, ok := PrincipalFromContext(r.Context())
@@ -649,20 +699,30 @@ func (a *Authorizer) WrapMCP(next http.Handler) http.Handler {
 			http.Error(w, "internal error: the request has no principal", http.StatusInternalServerError)
 			return
 		}
-		atespace := r.URL.Query().Get("atespace")
-		if !portproxy.IsDNSLabel(atespace) {
-			atespace = "" // not a key for the denial log
+		id := r.PathValue("id")
+		if !portproxy.IsDNSLabel(id) {
+			http.Error(w, fmt.Sprintf("environment id %q is not a DNS label", id), http.StatusBadRequest)
+			return
 		}
-		if err := a.refuseHTTPPrincipal(principal, "MCP", atespace); err != nil {
+		atespace, err := mcpAtespace(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := a.authorizeHTTP(principal, "MCP", atespace); err != nil {
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
-		next.ServeHTTP(w, r)
+		next.ServeHTTP(w, r.WithContext(ate.WithAtespace(r.Context(), atespace)))
 	})
 }
 
-// AuthorizePortProxy is portproxy.Options.Authorize: an mtls: or oidc:
-// principal gets 403 before any wake or dial (CA-41).
+// AuthorizePortProxy is portproxy.Options.Authorize: a principal not bound
+// to atespace gets 403 before -port-proxy-atespaces, any wake or any dial
+// (CA-10).
 func (a *Authorizer) AuthorizePortProxy(principal, atespace string) error {
-	return a.refuseHTTPPrincipal(principal, "the port proxy", atespace)
+	if !portproxy.IsDNSLabel(atespace) {
+		return fmt.Errorf("atespace %q is not a DNS label", atespace)
+	}
+	return a.authorizeHTTP(principal, "the port proxy", atespace)
 }

@@ -66,11 +66,11 @@ func (a *authFlags) register(cmd *cobra.Command, persistent bool) {
 	if persistent {
 		fs = cmd.PersistentFlags()
 	}
-	// The default stays empty: cobra prints a flag default in --help, and a
-	// default read from SUBSTRATE_ENV_AUTH_TOKEN would print the token.
-	// resolve reads the variable at run time.
-	fs.StringVar(&a.token, "auth-token", "", "bearer token for ate-env-api (default: $"+authTokenEnv+"); the value shows in ps output and shell history, thus prefer "+authTokenEnv+" or --auth-token-file")
-	fs.StringVar(&a.file, "auth-token-file", "", "file that holds the bearer token for ate-env-api; surrounding whitespace is ignored")
+	// The default of --auth-token stays empty: cobra prints a flag default
+	// in --help, and a default read from SUBSTRATE_ENV_AUTH_TOKEN would
+	// print the token. resolve reads both variables at run time.
+	fs.StringVar(&a.token, "auth-token", "", "bearer token for ate-env-api (default: $"+authTokenEnv+"); the value shows in ps output and shell history, thus prefer "+authTokenEnv+", "+authTokenFileEnv+" or --auth-token-file")
+	fs.StringVar(&a.file, "auth-token-file", strings.TrimSpace(os.Getenv(authTokenFileEnv)), "file that holds the bearer token for ate-env-api, or $"+authTokenFileEnv+"; surrounding whitespace is ignored")
 	fs.StringVar(&a.tlsCAFile, "tls-ca-file", strings.TrimSpace(os.Getenv(tlsCAFileEnv)), "PEM trust bundle that signs the certificate of an https:// --api, instead of the system roots")
 	fs.StringVar(&a.tlsServerName, "tls-server-name", strings.TrimSpace(os.Getenv(tlsServerNameEnv)), "name the certificate of an https:// --api must hold, instead of its host (e.g. ate-env-api.ate-env.svc over a port-forward)")
 	fs.StringVar(&a.tlsClientCert, "tls-client-cert", strings.TrimSpace(os.Getenv(tlsClientCertEnv)), "PEM credential bundle (certificate chain and key in one file) presented to an https:// --api")
@@ -84,43 +84,54 @@ const (
 	tlsClientCertEnv = "SUBSTRATE_ENV_TLS_CLIENT_CERT"
 )
 
-// authTokenEnv holds the caller token when neither flag is set.
-const authTokenEnv = "SUBSTRATE_ENV_AUTH_TOKEN"
+// The variables that hold the caller token or its file when neither flag is
+// set, as in the Python client.
+const (
+	authTokenEnv     = "SUBSTRATE_ENV_AUTH_TOKEN"
+	authTokenFileEnv = "SUBSTRATE_ENV_AUTH_TOKEN_FILE"
+)
 
-// resolve returns the token from --auth-token-file when it is set, otherwise
-// from --auth-token, otherwise from SUBSTRATE_ENV_AUTH_TOKEN. The two flags
-// exclude each other; each flag takes precedence over the environment
-// variable.
-func (a *authFlags) resolve(cmd *cobra.Command) (string, error) {
+// resolve returns either the static token or the token file path from
+// --auth-token, --auth-token-file, SUBSTRATE_ENV_AUTH_TOKEN and
+// SUBSTRATE_ENV_AUTH_TOKEN_FILE. An explicit flag wins over both environment
+// variables. Both flags together, or both environment variables with neither
+// flag set, are an error.
+func (a *authFlags) resolve(cmd *cobra.Command) (token, tokenFile string, err error) {
 	tokenSet := cmd.Flags().Changed("auth-token")
-	if a.file == "" {
-		if tokenSet {
-			return a.token, nil
-		}
-		return os.Getenv(authTokenEnv), nil
+	fileSet := cmd.Flags().Changed("auth-token-file")
+	if tokenSet && fileSet {
+		return "", "", errors.New("--auth-token and --auth-token-file cannot be used together")
 	}
 	if tokenSet {
-		return "", errors.New("--auth-token and --auth-token-file cannot be used together")
+		return a.token, "", nil
 	}
-	b, err := os.ReadFile(a.file)
-	if err != nil {
-		return "", fmt.Errorf("reading --auth-token-file: %w", err)
+	if fileSet {
+		if a.file == "" {
+			return "", "", errors.New("--auth-token-file must not be empty")
+		}
+		return "", a.file, nil
 	}
-	token := strings.TrimSpace(string(b))
-	if token == "" {
-		return "", fmt.Errorf("--auth-token-file %s is empty", a.file)
+	envToken := strings.TrimSpace(os.Getenv(authTokenEnv))
+	envFile := strings.TrimSpace(os.Getenv(authTokenFileEnv))
+	if envToken != "" && envFile != "" {
+		return "", "", fmt.Errorf("%s and %s cannot both be set", authTokenEnv, authTokenFileEnv)
 	}
-	return token, nil
+	return envToken, envFile, nil
 }
 
-// newClient dials endpoint with the token of resolve and, for an https://
-// endpoint, the TLS flags. A TLS flag with a plaintext endpoint is an error.
+// newClient dials endpoint with the token or token file of resolve and, for
+// an https:// endpoint, the TLS flags. A TLS flag with a plaintext endpoint
+// is an error.
 func (a *authFlags) newClient(cmd *cobra.Command, endpoint string) (*env.Client, error) {
-	token, err := a.resolve(cmd)
+	token, tokenFile, err := a.resolve(cmd)
 	if err != nil {
 		return nil, err
 	}
-	opts := env.ClientOptions{Endpoint: endpoint, AuthToken: token}
+	tokenFileSource := authTokenFileEnv
+	if cmd.Flags().Changed("auth-token-file") {
+		tokenFileSource = "--auth-token-file"
+	}
+	opts := env.ClientOptions{Endpoint: endpoint, AuthToken: token, AuthTokenFile: tokenFile}
 	if a.tlsCAFile != "" || a.tlsServerName != "" || a.tlsClientCert != "" {
 		if !strings.HasPrefix(endpoint, "https://") {
 			return nil, fmt.Errorf("--tls-ca-file, --tls-server-name and --tls-client-cert (or $%s, $%s and $%s) need an https:// --api endpoint, got %q",
@@ -130,7 +141,11 @@ func (a *authFlags) newClient(cmd *cobra.Command, endpoint string) (*env.Client,
 			return nil, err
 		}
 	}
-	return env.NewClient(opts)
+	c, err := env.NewClient(opts)
+	if err != nil && tokenFile != "" && strings.Contains(err.Error(), tokenFile) {
+		return nil, fmt.Errorf("%s: %w", tokenFileSource, err)
+	}
+	return c, err
 }
 
 func newGuestCommand(id string) *cobra.Command {

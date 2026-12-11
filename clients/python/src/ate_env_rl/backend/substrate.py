@@ -31,7 +31,12 @@ from typing import Any
 import grpc
 
 from ..client import DEFAULT_ATESPACE, Client
-from ..config import WARM_POOL_RUN_ID, TracerConfig
+from ..config import (
+    FLEET_OWNER_LABEL,
+    FLEET_RUN_ID_LABEL,
+    WARM_POOL_RUN_ID,
+    TracerConfig,
+)
 from ..errors import (
     FailedPreconditionError,
     InfrastructureError,
@@ -80,6 +85,16 @@ from ..types import (
 from .base import BackendDriver, record_reap_targets, settle_reap_targets
 
 logger = logging.getLogger("ate_env_rl.backend.substrate")
+
+
+def _is_store_or_labels_error(err: FailedPreconditionError) -> bool:
+    """True when FailedPreconditionError is about the environment store or labels."""
+    msg = str(err).lower()
+    return (
+        "environment store" in msg
+        or "environment-store=configmaps" in msg
+        or "labels" in msg
+    )
 
 
 def _preflight_error_check(name: str, err: BaseException) -> PreflightCheck:
@@ -319,6 +334,7 @@ class SubstrateBackendDriver(BackendDriver):
 
         self._lock = threading.Lock()
         self._owned_actors: dict[str, RawSandboxInstance] = {}
+        self._environment_labels: dict[str, str] | None = None
         # run id -> the actors its reaps deleted or tried to delete, for
         # verify_teardown (FL-18). Each reap of the run adds to it; a verify
         # drops the ones it reads as gone. Kept for the last REAP_TARGET_RUNS
@@ -642,6 +658,40 @@ class SubstrateBackendDriver(BackendDriver):
 
     def preflight(self) -> None:
         self._sync(self.preflight_async())
+
+    async def check_labels_async(self) -> None:
+        """Verify the server advertises the ``labels`` feature (FL-61, FL-64)."""
+        try:
+            info = await self.client.server_info()
+        except RpcError as e:
+            if e.code == grpc.StatusCode.UNIMPLEMENTED:
+                raise PreflightError(
+                    "Server does not support environment labels "
+                    "(enable --environment-store=configmaps)"
+                ) from e
+            raise PreflightError(
+                f"Failed to check server labels support on {self.api_endpoint}: {e}"
+            ) from e
+        except Exception as e:
+            raise PreflightError(
+                f"Failed to check server labels support on {self.api_endpoint}: {e}"
+            ) from e
+        if "labels" not in info.features:
+            raise PreflightError(
+                "Server does not support environment labels "
+                "(enable --environment-store=configmaps)"
+            )
+
+    def check_labels(self) -> None:
+        self._sync(self.check_labels_async())
+
+    def configure_labels(self, run_id: str, owner: str, labels: Mapping[str, str]) -> None:
+        """Configure labels sent on every CreateEnvironment call (FL-60, FL-64)."""
+        self._environment_labels = {
+            **labels,
+            FLEET_RUN_ID_LABEL: run_id,
+            FLEET_OWNER_LABEL: owner,
+        }
 
     async def preflight_checks_async(self, images: Sequence[str]) -> list[PreflightCheck]:
         """The checks of ``SandboxFleet.preflight_report()`` after connectivity (FL-1).
@@ -1030,7 +1080,9 @@ class SubstrateBackendDriver(BackendDriver):
         }
         if rootfs_image:
             metadata["rootfs_image"] = rootfs_image
-        if self.labels:
+        if self._environment_labels is not None:
+            metadata["labels"] = dict(self._environment_labels)
+        elif self.labels:
             metadata["labels"] = dict(self.labels)
         return RawSandboxInstance(
             instance_id=actor_id,
@@ -1282,10 +1334,23 @@ class SubstrateBackendDriver(BackendDriver):
                                 rootfs_image=rootfs_image,
                                 worker_selector=self.worker_selector_for(rootfs_image),
                                 egress_policy=egress_policy,
+                                labels=self._environment_labels,
                             )
                             last_err = None
                             break
-                        except (NotFoundError, FailedPreconditionError) as e:
+                        except FailedPreconditionError as e:
+                            metrics.observe_subphase(
+                                "wire_claim",
+                                time.monotonic() - wire_start,
+                                status="error",
+                                source="cold_create",
+                            )
+                            if self._environment_labels is not None and _is_store_or_labels_error(e):
+                                raise SandboxStartError(str(e)) from e
+                            raise SandboxStartError(
+                                f"ActorTemplate '{template_id}' invalid or does not exist on Substrate server: {e}"
+                            ) from e
+                        except NotFoundError as e:
                             metrics.observe_subphase(
                                 "wire_claim",
                                 time.monotonic() - wire_start,
@@ -1594,10 +1659,17 @@ class SubstrateBackendDriver(BackendDriver):
                                 rootfs_image=rootfs_image,
                                 worker_selector=self.worker_selector_for(rootfs_image),
                                 egress_policy=egress_policy,
+                                labels=self._environment_labels,
                             )
                         finally:
                             in_driver_span.reset(drv_tok)
-                    except (NotFoundError, FailedPreconditionError) as e:
+                    except FailedPreconditionError as e:
+                        if self._environment_labels is not None and _is_store_or_labels_error(e):
+                            raise SandboxStartError(str(e)) from e
+                        raise SandboxStartError(
+                            f"ActorTemplate '{template_id}' invalid or does not exist on Substrate server: {e}"
+                        ) from e
+                    except NotFoundError as e:
                         raise SandboxStartError(
                             f"ActorTemplate '{template_id}' invalid or does not exist on Substrate server: {e}"
                         ) from e

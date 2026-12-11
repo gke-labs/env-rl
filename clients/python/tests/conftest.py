@@ -34,9 +34,10 @@ class Fakes:
 
 @pytest.fixture(autouse=True)
 def _no_auth_token_env(monkeypatch):
-    """Client reads SUBSTRATE_ENV_AUTH_TOKEN and SUBSTRATE_ENV_TLS_*; values exported in the shell must not reach the tests."""
+    """Client reads SUBSTRATE_ENV_AUTH_TOKEN*, and SUBSTRATE_ENV_TLS_*; values exported in the shell must not reach the tests."""
     for var in (
         "SUBSTRATE_ENV_AUTH_TOKEN",
+        "SUBSTRATE_ENV_AUTH_TOKEN_FILE",
         "SUBSTRATE_ENV_TLS_CA_FILE",
         "SUBSTRATE_ENV_TLS_SERVER_NAME",
         "SUBSTRATE_ENV_TLS_CLIENT_CERT",

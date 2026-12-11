@@ -17,15 +17,18 @@ import asyncio
 import pytest
 
 from ate_env_rl.async_fleet import AsyncSandboxFleet
+from ate_env_rl.backend.base import BackendDriver
 from ate_env_rl.backend.mock import MockBackendDriver
-from ate_env_rl.config import FleetConfig
-from ate_env_rl.errors import InvalidArgumentError, SandboxStartError
+from ate_env_rl.config import FLEET_OWNER_LABEL, FLEET_RUN_ID_LABEL, FleetConfig
+from ate_env_rl.errors import InvalidArgumentError, PreflightError, SandboxStartError
+from ate_env_rl.runtime.mock import MockRuntimeHook
 from ate_env_rl.types import (
     EgressPolicy,
     EgressRule,
     HttpRule,
     HttpsRule,
     PoolReadiness,
+    RawSandboxInstance,
     Task,
     _egress_policy_key,
     _egress_policy_to_pb,
@@ -492,3 +495,156 @@ async def test_fl35_async_fleet_default(fake_stack):
     finally:
         await fleet.teardown()
         await fleet.close_async()
+
+
+async def test_fl74_async_labels_create_and_warm(fake_stack):
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+    fleet = _async_fleet(
+        client,
+        run_id="async-run",
+        label_environments=True,
+        labels={"suite": "async"},
+        max_warmpool_replicas=1,
+    )
+    try:
+        assert isinstance(AsyncSandboxFleet.run_id, property)
+        assert isinstance(AsyncSandboxFleet.owner, property)
+        assert fleet.run_id == "async-run"
+        assert fleet.owner is not None and fleet.owner.startswith("owner-")
+        # __init__ makes no RPC.
+        assert fakes.environments.server_info_calls == 0
+
+        rep = await fleet.preflight_report()
+        assert rep.check("labels") is not None and rep.check("labels").status == "ok"
+        assert fakes.environments.server_info_calls == 1
+
+        await fleet.setup([Task(id="s1", image=POL_IMG)])
+        assert fakes.environments.server_info_calls == 2
+        await fleet.warm_images([POL_IMG2], replicas=1, egress_policy=PYPI)
+        await fleet.warm_image(POL_IMG, replicas=1, egress_policy=GITHUB)
+        await fleet.set_pool_replicas(POL_IMG2, 2)
+        h = await fleet.acquire(Task(id="cold", image=POL_IMG, egress_policy=EgressPolicy()))
+        # Subsequent warm/cold creates reuse cached server_info check.
+        assert fakes.environments.server_info_calls == 2
+
+        want = {
+            "suite": "async",
+            FLEET_RUN_ID_LABEL: "async-run",
+            FLEET_OWNER_LABEL: fleet.owner,
+        }
+        assert len(fakes.environments.environments) == 6
+        for env in fakes.environments.environments.values():
+            assert dict(env.labels) == want
+        await fleet.release(h)
+    finally:
+        await fleet.teardown()
+        await fleet.close_async()
+
+
+async def test_fl74_async_unsupported_server_fails(fake_stack):
+    client, fakes = fake_stack
+    fakes.environments.environment_store = False
+
+    fleet = _async_fleet(client, label_environments=True)
+    try:
+        assert fakes.environments.server_info_calls == 0
+        rep = await fleet.preflight_report()
+        assert rep.check("labels") is not None and rep.check("labels").status == "failed"
+        with pytest.raises(PreflightError):
+            await fleet.preflight_report(strict=True)
+        for coro in (
+            fleet.preflight(),
+            fleet.setup([Task(id="t1", image=POL_IMG)]),
+            fleet.acquire(Task(id="t1", image=POL_IMG)),
+            fleet.warm_image(POL_IMG, replicas=1),
+            fleet.set_pool_replicas(POL_IMG, 1),
+        ):
+            with pytest.raises(PreflightError) as err:
+                await coro
+            assert "--environment-store=configmaps" in str(err.value)
+        assert fakes.environments.environments == {}
+    finally:
+        await fleet.close_async()
+
+    class _DuckAsyncDriver:
+        backend_name = "mock"
+        def preflight(self): return None
+        def ensure_template(self, env): return "tmpl"
+        def warm_pool(self, template_id, replicas, wait=True, run_id=None, rootfs_image=None, **kw): return None
+        def unwarm_pool(self, template_id, rootfs_image=None, **kw): return None
+        def pool_size(self, template_id, rootfs_image=None, **kw): return 0
+        def acquire(self, template_id, run_id, timeout_s=180.0, rootfs_image=None, **kw):
+            return RawSandboxInstance("drv-1", "http://127.0.0.1:8000", template_id, run_id)
+        def release(self, instance_id, recycle=False): return None
+        def reap(self, run_id): return 0
+        def build_runtime(self, instance, data_plane="ate_env"): return MockRuntimeHook(), None
+
+    class _LegacyAsyncDriver(_DuckAsyncDriver, BackendDriver):
+        pass
+
+    for drv in (_LegacyAsyncDriver(), _DuckAsyncDriver()):
+        ok_fleet = AsyncSandboxFleet(FleetConfig(label_environments=False), driver=drv)  # type: ignore[arg-type]
+        try:
+            await ok_fleet.setup([Task(id="t1", image=POL_IMG)])
+            await ok_fleet.release(await ok_fleet.acquire(Task(id="t2", image=POL_IMG)))
+        finally:
+            await ok_fleet.close_async()
+
+        bad_fleet = AsyncSandboxFleet(FleetConfig(label_environments=True), driver=drv)  # type: ignore[arg-type]
+        try:
+            rep = await bad_fleet.preflight_report()
+            assert rep.check("labels") is not None and rep.check("labels").status == "failed"
+            with pytest.raises(PreflightError):
+                await bad_fleet.preflight_report(strict=True)
+            for coro in (
+                bad_fleet.preflight(),
+                bad_fleet.setup([Task(id="t1", image=POL_IMG)]),
+                bad_fleet.acquire(Task(id="t1", image=POL_IMG)),
+                bad_fleet.warm_image(POL_IMG, replicas=1),
+                bad_fleet.set_pool_replicas(POL_IMG, 1),
+            ):
+                with pytest.raises(PreflightError):
+                    await coro
+        finally:
+            await bad_fleet.close_async()
+
+
+async def test_fl74_async_teardown_spares_sibling_owner(fake_stack):
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+
+    fa = _async_fleet(
+        client,
+        run_id="async-shared",
+        owner="owner-a",
+        label_environments=True,
+        max_warmpool_replicas=1,
+    )
+    fb = _async_fleet(
+        client,
+        run_id="async-shared",
+        owner="owner-b",
+        label_environments=True,
+        max_warmpool_replicas=1,
+    )
+    try:
+        await fa.setup([Task(id="a-warm", image=POL_IMG)])
+        await fa.acquire(Task(id="a-cold", image=POL_IMG2))
+        await fb.setup([Task(id="b-warm", image=POL_IMG)])
+        await fb.acquire(Task(id="b-cold", image=POL_IMG2))
+
+        b_ids = {
+            e.id
+            for e in fakes.environments.environments.values()
+            if e.labels.get(FLEET_OWNER_LABEL) == "owner-b"
+        }
+        assert len(b_ids) == 2
+
+        rep = await fa.teardown(verify=True)
+        assert rep is not None and rep.clean and rep.checked == 2
+        assert {e.id for e in fakes.environments.environments.values()} == b_ids
+    finally:
+        await fb.teardown()
+        await fb.close_async()
+        await fa.close_async()

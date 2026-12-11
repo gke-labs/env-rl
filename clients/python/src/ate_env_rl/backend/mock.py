@@ -17,9 +17,10 @@ from __future__ import annotations
 import collections
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
+from ..config import FLEET_OWNER_LABEL, FLEET_RUN_ID_LABEL
 from ..errors import SandboxStartError
 from ..telemetry import metrics
 from ..telemetry.trace_recorder import current_slot_wait_s, is_measure_mode
@@ -47,11 +48,23 @@ class MockBackendDriver(BackendDriver):
         # Keyed by template, (template, image), or (template, image, policy
         # key) for a pool with an egress policy.
         self.warm_pools: dict[Any, int] = collections.defaultdict(int)
+        self.warm_pool_labels: dict[Any, dict[str, str]] = {}
         self.instances: dict[str, RawSandboxInstance] = {}
         self.reaped_runs: set[str] = set()
         # run id -> the instances its reaps targeted and no verify has read as
         # gone (verify_teardown), for the last REAP_TARGET_RUNS runs.
         self.reap_targets: dict[str, list[str]] = {}
+        self._environment_labels: dict[str, str] | None = None
+
+    def check_labels(self) -> None:
+        return None
+
+    def configure_labels(self, run_id: str, owner: str, labels: Mapping[str, str]) -> None:
+        self._environment_labels = {
+            **labels,
+            FLEET_RUN_ID_LABEL: run_id,
+            FLEET_OWNER_LABEL: owner,
+        }
 
     def preflight_checks(self, images: Sequence[str]) -> list[PreflightCheck]:
         """The mock serves every image and has room: each check is ok."""
@@ -112,10 +125,24 @@ class MockBackendDriver(BackendDriver):
             self._observe("warm_remove", -delta)
         if isinstance(key, tuple) and len(key) == 3:
             self.warm_pools[key] = replicas
+            if replicas > 0 and self._environment_labels is not None:
+                self.warm_pool_labels[key] = dict(self._environment_labels)
+            elif replicas <= 0:
+                self.warm_pool_labels.pop(key, None)
             return
         self.warm_pools[template_id] = replicas
+        if replicas > 0 and self._environment_labels is not None:
+            self.warm_pool_labels[template_id] = dict(self._environment_labels)
+        elif replicas <= 0:
+            self.warm_pool_labels.pop(template_id, None)
         if rootfs_image is not None:
             self.warm_pools[(template_id, rootfs_image)] = replicas
+            if replicas > 0 and self._environment_labels is not None:
+                self.warm_pool_labels[(template_id, rootfs_image)] = dict(
+                    self._environment_labels
+                )
+            elif replicas <= 0:
+                self.warm_pool_labels.pop((template_id, rootfs_image), None)
 
     def unwarm_pool(
         self,
@@ -127,10 +154,13 @@ class MockBackendDriver(BackendDriver):
         self._observe("warm_remove", self.warm_pools.get(key, 0))
         if isinstance(key, tuple) and len(key) == 3:
             self.warm_pools.pop(key, None)
+            self.warm_pool_labels.pop(key, None)
             return
         self.warm_pools[template_id] = 0
+        self.warm_pool_labels.pop(template_id, None)
         if rootfs_image is not None:
             self.warm_pools.pop((template_id, rootfs_image), None)
+            self.warm_pool_labels.pop((template_id, rootfs_image), None)
 
     def pool_size(
         self,
@@ -176,6 +206,8 @@ class MockBackendDriver(BackendDriver):
         }
         if rootfs_image is not None:
             metadata["rootfs_image"] = rootfs_image
+        if self._environment_labels is not None:
+            metadata["labels"] = dict(self._environment_labels)
         inst = RawSandboxInstance(
             instance_id=inst_id,
             endpoint=f"http://127.0.0.1:8000/{inst_id}",

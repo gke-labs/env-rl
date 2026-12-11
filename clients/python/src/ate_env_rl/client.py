@@ -23,6 +23,7 @@ import numbers
 import os
 import re
 import ssl
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from datetime import timedelta
@@ -169,14 +170,13 @@ class _ClientCallDetails(
 
 
 class _BaseAuthInterceptor:
-    def __init__(self, token: str):
-        self._token = token
+    def __init__(self, token_source: Callable[[], str]):
+        self._token_source = token_source
 
     def _inject(self, details: grpc.aio.ClientCallDetails) -> _ClientCallDetails:
-        header = ("authorization", f"Bearer {self._token}")
         md = list(details.metadata or [])
         if not any(k.lower() == "authorization" for k, _ in md):
-            md.append(header)
+            md.append(("authorization", f"Bearer {self._token_source()}"))
         return _ClientCallDetails(
             details.method,
             details.timeout,
@@ -206,9 +206,115 @@ class _StreamStreamAuthInterceptor(_BaseAuthInterceptor, grpc.aio.StreamStreamCl
         return await continuation(self._inject(client_call_details), request_iterator)
 
 
-# The environment variable that holds the bearer token when auth_token is
-# None. The ate-env CLI and swebench-loader read the same one.
+# The environment variables that hold the bearer token or its file when
+# neither auth_token nor auth_token_file is given. The ate-env CLI reads
+# the same ones.
 _AUTH_TOKEN_ENV = "SUBSTRATE_ENV_AUTH_TOKEN"
+_AUTH_TOKEN_FILE_ENV = "SUBSTRATE_ENV_AUTH_TOKEN_FILE"
+
+
+def _static_token(token: str) -> Callable[[], str]:
+    def _get() -> str:
+        return token
+
+    return _get
+
+
+class _TokenFile:
+    """Reads a bearer token from a file and reloads it when its stat changes.
+
+    Each call stats the file and reads it again only when its device/inode,
+    modification time or size changed, matching the Go client and server. An
+    in-place rewrite that keeps the size and the modification time is missed,
+    for example a token of the same length written within one second on a
+    filesystem with one-second timestamps; writers must replace the file
+    atomically rather than truncating in place. If a reload fails, the cached
+    token is cleared and ``ValueError`` is raised locally before any RPC.
+    """
+
+    def __init__(self, path: str, *, source: str):
+        self._path = path
+        self._source = source
+        self._lock = threading.Lock()
+        self._cached: str | None = None
+        self._stat: tuple[int, int, int, int] | None = None
+        self.get()
+
+    @staticmethod
+    def _key(st: os.stat_result) -> tuple[int, int, int, int]:
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def get(self) -> str:
+        try:
+            st = os.stat(self._path)
+        except OSError as e:
+            with self._lock:
+                self._cached = None
+                self._stat = None
+            raise ValueError(f"ate_env_rl: reading {self._source} {self._path}: {e}") from e
+        key = self._key(st)
+        with self._lock:
+            if self._stat == key and self._cached is not None:
+                return self._cached
+            try:
+                with open(self._path, encoding="utf-8") as f:
+                    open_key = self._key(os.fstat(f.fileno()))
+                    token = f.read().strip()
+            except (OSError, UnicodeDecodeError) as e:
+                self._cached = None
+                self._stat = None
+                raise ValueError(f"ate_env_rl: reading {self._source} {self._path}: {e}") from e
+            if not token:
+                self._cached = None
+                self._stat = None
+                raise ValueError(f"ate_env_rl: {self._source} {self._path} is empty")
+            if any(ord(c) < 0x20 or ord(c) >= 0x7F for c in token):
+                self._cached = None
+                self._stat = None
+                raise ValueError(
+                    f"ate_env_rl: {self._source} {self._path} "
+                    "contains a control or non-ASCII character"
+                )
+            self._cached = token
+            self._stat = open_key
+            return token
+
+
+def _resolve_auth_token_source(
+    auth_token: str | None,
+    auth_token_file: str | os.PathLike[str] | None,
+) -> Callable[[], str] | None:
+    if auth_token is not None and auth_token_file is not None:
+        raise ValueError("ate_env_rl: pass either auth_token or auth_token_file, not both")
+    if auth_token is not None:
+        return _static_token(auth_token) if auth_token else None
+    if auth_token_file is not None:
+        if not isinstance(auth_token_file, (str, os.PathLike)):
+            raise TypeError(
+                "ate_env_rl: auth_token_file must be a str or os.PathLike[str], "
+                f"not {type(auth_token_file).__name__}"
+            )
+        path = os.fspath(auth_token_file)
+        if not isinstance(path, str):
+            raise TypeError(
+                "ate_env_rl: auth_token_file must be a str or os.PathLike[str], "
+                f"not {type(auth_token_file).__name__}"
+            )
+        if not path:
+            raise ValueError("ate_env_rl: auth_token_file must not be empty")
+        return _TokenFile(path, source="auth_token_file").get
+    # Secrets often end in a newline, which gRPC refuses in metadata.
+    env_token = os.environ.get(_AUTH_TOKEN_ENV, "").strip()
+    env_token_file = os.environ.get(_AUTH_TOKEN_FILE_ENV, "").strip()
+    if env_token and env_token_file:
+        raise ValueError(
+            f"ate_env_rl: {_AUTH_TOKEN_ENV} and {_AUTH_TOKEN_FILE_ENV} cannot both be set"
+        )
+    if env_token_file:
+        return _TokenFile(env_token_file, source=_AUTH_TOKEN_FILE_ENV).get
+    if env_token:
+        return _static_token(env_token)
+    return None
 
 
 # The environment variables that make a channel the client creates for an
@@ -432,15 +538,16 @@ def tls_context_from_env(endpoint: str) -> ssl.SSLContext | None:
     return ctx
 
 
-def _auth_interceptors(token: str) -> list[grpc.aio.ClientInterceptor]:
+def _auth_interceptors(token: str | Callable[[], str]) -> list[grpc.aio.ClientInterceptor]:
     # grpc.aio.Channel.__init__ dispatches each interceptor with if/elif across
     # the four base classes, so a single multi-inheritance instance only
     # registers for UnaryUnary. Separate instances cover all four call shapes.
+    source = _static_token(token) if isinstance(token, str) else token
     return [
-        _UnaryUnaryAuthInterceptor(token),
-        _UnaryStreamAuthInterceptor(token),
-        _StreamUnaryAuthInterceptor(token),
-        _StreamStreamAuthInterceptor(token),
+        _UnaryUnaryAuthInterceptor(source),
+        _UnaryStreamAuthInterceptor(source),
+        _StreamUnaryAuthInterceptor(source),
+        _StreamStreamAuthInterceptor(source),
     ]
 
 
@@ -465,6 +572,7 @@ class Client:
         *,
         channel: grpc.aio.Channel | None = None,
         auth_token: str | None = None,
+        auth_token_file: str | os.PathLike[str] | None = None,
         tracer_config: TracerConfig | None = None,
         channel_options: Sequence[tuple[str, Any]] | None = None,
         credentials: grpc.ChannelCredentials | None = None,
@@ -504,13 +612,26 @@ class Client:
         ``SUBSTRATE_ENV_TLS_*`` variables, as it does with channel. Passing
         both channel and credentials raises ValueError: a caller-owned
         channel already has its credentials. Composite credentials that carry
-        call credentials send their authorization alongside auth_token.
+        call credentials send their authorization alongside auth_token or
+        auth_token_file.
 
         auth_token is the bearer token sent on every call, also on a
-        caller-owned channel. When it is None, the client reads
-        ``SUBSTRATE_ENV_AUTH_TOKEN``, as the ate-env CLI does, and strips
-        surrounding whitespace from the value. Pass ``auth_token=""`` to send
-        no token even when that variable is set.
+        caller-owned channel. auth_token_file names a file whose trimmed
+        content is sent as the bearer token; the client reads the file during
+        construction (a missing, unreadable, empty, or control/non-ASCII file
+        raises ValueError) and reads it again when its stat changes, so rotated
+        tokens such as kubelet-projected ServiceAccount tokens take effect
+        without recreating the client. An in-place rewrite that keeps both the
+        size and the modification time is missed; writers must replace the file
+        atomically rather than truncating in place. If a reload fails, the
+        cached token is cleared and the call raises ValueError locally before
+        any RPC. Passing both auth_token and auth_token_file raises
+        ValueError. When both are None, the client reads
+        ``SUBSTRATE_ENV_AUTH_TOKEN`` or ``SUBSTRATE_ENV_AUTH_TOKEN_FILE``, as
+        the ate-env CLI does, and strips surrounding whitespace; having both
+        variables set with neither argument raises ValueError. An explicit
+        argument wins over both variables: pass ``auth_token=""`` to send no
+        token even when either variable is set.
 
         tracer_config enables OpenTelemetry spans (``ate_env_client.<op>``)
         and, on a channel the client owns, the W3C trace context in the
@@ -518,10 +639,7 @@ class Client:
         logged no-op without it.
         """
         self.endpoint = endpoint
-        if auth_token is None:
-            # Secrets often end in a newline, which gRPC refuses in metadata.
-            auth_token = os.environ.get(_AUTH_TOKEN_ENV, "").strip()
-        self._auth_token = auth_token or None
+        self._auth_token_source = _resolve_auth_token_source(auth_token, auth_token_file)
         self.tracer_config = tracer_config or TracerConfig()
         self.tracer = tracer_from_config(self.tracer_config)
         if channel is not None and credentials is not None:
@@ -542,7 +660,11 @@ class Client:
                 raise ValueError("ate_env_rl: endpoint is required when channel is not given")
             target = _normalize_target(endpoint)
             self._target = target
-            interceptors = _auth_interceptors(self._auth_token) if self._auth_token else []
+            interceptors = (
+                _auth_interceptors(self._auth_token_source)
+                if self._auth_token_source is not None
+                else []
+            )
             if self.tracer:
                 # After auth, so the trace context rides on the final metadata.
                 interceptors += _trace_interceptors()
@@ -569,9 +691,9 @@ class Client:
         # Sent on each call as well as by the interceptors: a caller-owned
         # channel has no interceptors, and the interceptors skip a call that
         # already carries authorization, so the header is never doubled.
-        if not self._auth_token:
+        if self._auth_token_source is None:
             return ()
-        return (("authorization", f"Bearer {self._auth_token}"),)
+        return (("authorization", f"Bearer {self._auth_token_source()}"),)
 
     def _rpc_span(
         self, op: str, method: str, attributes: Callable[[], dict[str, Any]]
@@ -755,6 +877,7 @@ class Client:
         page_token: str = "",
         statuses: Iterable[EnvironmentStatus] = (),
         label_selector: Mapping[str, str] | None = None,
+        timeout: float | timedelta | None = None,
     ) -> EnvironmentPage:
         """One page of the environments of one atespace.
 
@@ -788,7 +911,10 @@ class Client:
         name. The server lists only the atespaces that its
         ``--list-environments-atespaces`` flag names (the default atespace
         alone, by default) and refuses another (``PermissionDeniedError``).
+
+        ``timeout`` (seconds or timedelta) bounds the RPC on the wire.
         """
+        rpc_timeout = _grpc_timeout(timeout)
         req = env_pb2.ListEnvironmentsRequest(
             atespace=atespace,
             page_size=max(_INT32_MIN, min(page_size, _INT32_MAX)),
@@ -804,7 +930,7 @@ class Client:
         ):
             try:
                 resp = await self._environments.ListEnvironments(
-                    req, metadata=self._auth_metadata()
+                    req, metadata=self._auth_metadata(), timeout=rpc_timeout
                 )
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
@@ -855,8 +981,18 @@ class Client:
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
 
-    async def delete(self, id: str, *, atespace: str = DEFAULT_ATESPACE) -> None:
-        """Remove the environment permanently."""
+    async def delete(
+        self,
+        id: str,
+        *,
+        atespace: str = DEFAULT_ATESPACE,
+        timeout: float | timedelta | None = None,
+    ) -> None:
+        """Remove the environment permanently.
+
+        ``timeout`` (seconds or timedelta) bounds the RPC on the wire.
+        """
+        rpc_timeout = _grpc_timeout(timeout)
         req = env_pb2.DeleteEnvironmentRequest(id=id, atespace=atespace)
         with self._rpc_span(
             "delete_environment",
@@ -869,11 +1005,11 @@ class Client:
                 if is_measure_mode() and not in_driver_span.get():
                     with metrics.timed("release"):
                         await self._environments.DeleteEnvironment(
-                            req, metadata=self._auth_metadata()
+                            req, metadata=self._auth_metadata(), timeout=rpc_timeout
                         )
                 else:
                     await self._environments.DeleteEnvironment(
-                        req, metadata=self._auth_metadata()
+                        req, metadata=self._auth_metadata(), timeout=rpc_timeout
                     )
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
@@ -1100,16 +1236,24 @@ class Client:
                 raise map_rpc_error(e) from e
         return [_egress_host_check_from_pb(r) for r in resp.results]
 
-    async def server_info(self) -> ServerInfo:
+    async def server_info(
+        self,
+        *,
+        timeout: float | timedelta | None = None,
+    ) -> ServerInfo:
         """Return the server's implementation, version and optional features.
 
         A server that predates GetServerInfo raises RpcError with code
-        UNIMPLEMENTED.
+        UNIMPLEMENTED. ``timeout`` (seconds or timedelta) bounds the RPC on
+        the wire.
         """
+        rpc_timeout = _grpc_timeout(timeout)
         with self._rpc_span("get_server_info", "GetServerInfo", dict):
             try:
                 resp = await self._environments.GetServerInfo(
-                    env_pb2.GetServerInfoRequest(), metadata=self._auth_metadata()
+                    env_pb2.GetServerInfoRequest(),
+                    metadata=self._auth_metadata(),
+                    timeout=rpc_timeout,
                 )
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e

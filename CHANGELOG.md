@@ -22,6 +22,39 @@ user needs to know across them.
   `time_to_live` (plus `GetServerInfo` once per process and endpoint)
   (docs/plans/e2b-runtime-support, E2B-31, E2B-51 to E2B-64, E2B-83, EM-16,
   #75, #185).
+- `clients/python`: opt-in `FleetConfig.label_environments` and `owner`,
+  `SandboxFleet` and `AsyncSandboxFleet` `run_id` and `owner` properties,
+  `reap_by_label`, `reap_orphans`, and `verify_by_label` (sync and async)
+  with `ReapReport`, and `timeout` on `Client.server_info`,
+  `Client.list_environments`, and `Client.delete`
+  (`docs/plans/fleet-sdk/reap-by-label.md`, #137).
+- `ate-env manifest --api-authz-policy-file` deploys `ate-env-api` with a
+  per-caller authorization policy. It reads a local YAML or JSON file,
+  validates it as `ate-env-api` does at start (`CA-7`), fails with no output
+  when invalid or larger than a ConfigMap holds (1 MiB), renders it into
+  ConfigMap `ate-env-api-authz-policy`, mounts it read-only as a directory
+  without `subPath`, and passes `-authz-policy-file`. It adds no pod
+  annotation, so `ate-env-api` reloads kubelet updates to the ConfigMap without
+  a pod restart. A file larger than about 256 KiB needs
+  `kubectl apply --server-side`. When binding atespaces other than `ate-env`,
+  widen `--list-environments-atespaces` and `--port-proxy-atespaces` too.
+  Without the flag the manifest is unchanged
+  (docs/plans/caller-auth/authorization.md, CA-18).
+- Bearer token files with reload for the clients of `ate-env-api`: Go
+  `ClientOptions.AuthTokenFile`, Python `Client(..., auth_token_file=...)`, and
+  `SUBSTRATE_ENV_AUTH_TOKEN_FILE` (read by Python `Client`, `FleetConfig`,
+  Harbor, and the `ate-env` CLI's `--auth-token-file` default; NeMo Gym and E2B
+  read it on gRPC only and send no `X-Env-Authorization` on port-proxy requests;
+  OpenHands, `uni-agent`, `swebench-loader`, `run_fleet_bench.py`, and
+  `examples/mcp` do not read it). Each reads the trimmed token at construction
+  and reloads it when the file's stat changes (for example a kubelet-projected
+  ServiceAccount token); writers must replace the file atomically rather than
+  truncating in place, and tokens containing control or non-ASCII characters are
+  rejected. The `ate-env` CLI now also trims surrounding whitespace from
+  `SUBSTRATE_ENV_AUTH_TOKEN`. Explicit arguments override both
+  `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE`. Setting a
+  token alongside a token file, or setting both environment variables with
+  neither argument, fails at construction (docs/plans/caller-auth, CA-15).
 - `ate-env manifest` takes `--router-pool-size` and `--reactive-wake` and
   renders `ate-env-api`'s `-router-pool-size` and `-reactive-wake` from them.
   A deployment from the manifest can now pool its router connections and
@@ -62,17 +95,37 @@ user needs to know across them.
   (docs/plans/caller-auth, CA-5, CA-14, CA-32).
 - `ate-env-api -authz-policy-file` binds principals (`token:static`,
   `anonymous`, `mtls:<SPIFFE ID>`, `oidc:<provider>:<sub>`, with a `*` prefix
-  form for `mtls:` and `oidc:`) to atespaces. With it, each gRPC call needs a
-  binding of its principal and the atespace its handler acts in, else
-  `PermissionDenied` before any control-plane or router call; `GetServerInfo`
-  and `ListPlacementDomains` without a template or atespace need a principal
-  that one binding names; an atespace or guest `x-env-id` that is not a DNS
-  label gets `InvalidArgument`; and a method missing from the check's table is
-  denied. MCP and the port proxy answer 403 to `mtls:` and `oidc:` principals
-  until they check the policy. The file reloads on change, and a change that
-  fails to validate keeps the last valid policy. Without the file nothing
-  changes. `GET /healthz` needs no credential (docs/plans/caller-auth, CA-7,
-  CA-8, CA-11, CA-20, CA-28 to CA-31, CA-36, CA-38, CA-40, CA-41).
+  form for `mtls:` and `oidc:`) to atespaces. With it, each gRPC call, MCP
+  request and port-proxy request (header, path and hostname forms, with port
+  capabilities authorized as `token:static` on each use and `anonymous` when no
+  authenticator is set) needs a binding of its principal and the atespace it
+  acts in, else `PermissionDenied` or 403 before `-port-proxy-atespaces`,
+  `-list-environments-atespaces`, any control-plane call, wake or router dial.
+  `GetServerInfo` and `ListPlacementDomains` without a template or atespace need
+  a principal that one binding names. An atespace, guest `x-env-id`, or MCP `id`
+  or `atespace` (also after `%2F` unescaping) that is not a DNS label gets
+  `InvalidArgument` or 400 before the policy lookup. A gRPC method missing from
+  the check's table is denied. The file reloads on change: open gRPC streams and
+  port-proxy WebSockets stay open until they end, and a change that fails to
+  validate keeps the last valid policy. Without the file nothing changes.
+  `GET /healthz` needs no credential (docs/plans/caller-auth, CA-7 to CA-11,
+  CA-20, CA-28 to CA-31, CA-36, CA-38 to CA-40; replaces CA-41).
+- `ate_env_e2b` works against an `ate-env-api` that serves TLS. For an
+  `https://` `SUBSTRATE_ENV_API`, its gRPC channel and its own envd requests
+  (`/health`, `/init`, the root check) read `SUBSTRATE_ENV_TLS_CA_FILE`,
+  `SUBSTRATE_ENV_TLS_SERVER_NAME` and `SUBSTRATE_ENV_TLS_CLIENT_CERT`, as does
+  an `https://` `sandbox_url`. One of them with a plaintext endpoint or
+  `sandbox_url`, or `SUBSTRATE_ENV_TLS_CLIENT_CERT` with
+  `SUBSTRATE_ENV_AUTH_TOKEN` (`CA-14`), raises `InvalidArgumentException` and
+  creates nothing. Without them, its own envd requests verify against Python's
+  default store (system roots) instead of the `certifi` bundle. A server
+  certificate failure on an envd request raises `SandboxException` at once,
+  while a refused client certificate can fail either at once or at the deadline
+  (`TimeoutException`, naming the TLS variables on an `https://` URL after a
+  transport error). The SDK's data plane reads none of them and gets no access
+  from a client certificate: it needs the CA in the system store (system roots
+  plus the CA in `SSL_CERT_FILE` on Linux), the caller token, and a URL host
+  on the certificate (docs/plans/e2b-runtime-support, E2B-84 to E2B-86).
 - With `--enable-tracing`, the server span of each authenticated gRPC call
   carries the caller's principal as `enduser.id`: `token:static`,
   `mtls:<SPIFFE ID>` or `anonymous` (CA-37).
@@ -387,6 +440,14 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `swebench-loader run -schedule`: honor per-task `ScheduledTask.Trajectory`
+  YAML files from the sibling `trajectories/<name>.yaml` directory next to
+  `schedule.json` (precedence over `-trajectory`, trimmed lookup,
+  `schedule_trajectories` run label, fail-fast on missing/unreadable/mismatched
+  files when `trajectories/` exists, warning when falling back without
+  `trajectories/`, and inclusion in `-set`, grading, and `-dry-run` validation)
+  ([docs/plans/swebench-loader/acceptance-criteria.md](docs/plans/swebench-loader/acceptance-criteria.md),
+  `SL-21` to `SL-23`, #169).
 - Guest calls and egress checks fail fast on crashed or deleting environments
   ([docs/plans/ate-env-api/acceptance-criteria.md](docs/plans/ate-env-api/acceptance-criteria.md),
   `WF-15` to `WF-17`): under `-reactive-wake`, a fast-path `Unavailable` runs a bounded read-only

@@ -547,6 +547,19 @@ the loader the same token: `-auth-token-file PATH`, or the
 reads. The file wins when both are set. Without either, the loader sends no
 token.
 
+With `-schedule schedule.json`, `swebench-loader run` checks for a sibling
+`trajectories/` directory next to `schedule.json` (the layout written by
+`convert-trace`). When `trajectories/` exists, every task with a non-empty
+`trajectory` name loads `trajectories/<name>.yaml` (per-task trajectory wins
+over `-trajectory`; a missing file, unreadable file, path-traversal name, or
+mismatched YAML `name:` fails before the run starts), and the `run` event
+records `schedule_trajectories` so `report -arm` does not pool per-task
+replays with single-trajectory runs. All loaded per-task trajectories are
+included in `-set` variable validation, grading checks, and `-dry-run` template
+rendering. When `trajectories/` does not exist (for example schedules from
+`resolve`) or a task's `trajectory` field is empty, `-trajectory` is used as
+the fallback (logging one warning if named tasks fell back).
+
 An `https://` `-endpoint` dials TLS with the system roots. `-tls-ca-file PATH`
 replaces them with a PEM trust bundle, and `-tls-server-name NAME` is the name
 the certificate must hold instead of the endpoint's host, for example

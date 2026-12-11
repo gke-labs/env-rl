@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ..types import EgressPolicy, EnvironmentSpec, RawSandboxInstance, TeardownReport
@@ -170,3 +170,11 @@ class BackendDriver(ABC):
     ) -> tuple[Any, Any | None]:
         """Construct runtime guest hook and data plane coordinates for this sandbox."""
         raise NotImplementedError
+
+    def check_labels(self) -> None:
+        """Verify that the backend and server support environment labels (FL-64)."""
+        raise NotImplementedError(f"{type(self).__name__} does not support label_environments")
+
+    def configure_labels(self, run_id: str, owner: str, labels: Mapping[str, str]) -> None:
+        """Configure server-side labels attached to environments created by this driver (FL-64)."""
+        raise NotImplementedError(f"{type(self).__name__} does not support label_environments")

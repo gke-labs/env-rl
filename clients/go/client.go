@@ -24,7 +24,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -76,9 +78,33 @@ type ClientOptions struct {
 
 	// AuthToken, if non-empty, is sent as an "Authorization: Bearer <token>"
 	// metadata header on every RPC, matching the Python client's auth_token.
-	// On the client's own connection it is a per-RPC credential, thus each
-	// RPC carries it. With GRPCConn, each Client method attaches it instead.
+	// On the client's own connection it is a per-RPC credential: it is
+	// attached alongside any caller-supplied authorization header on the
+	// context, placing the client token first (which ate-env-api reads).
+	// With GRPCConn, each call attaches it unless the outgoing context
+	// already carries an authorization header. Setting both AuthToken and
+	// AuthTokenFile is an error at construction.
 	AuthToken string
+
+	// AuthTokenFile, if non-empty, names a file whose trimmed printable-ASCII
+	// content is sent as an "Authorization: Bearer <token>" metadata header
+	// on every RPC, matching the Python client's auth_token_file. On dialed
+	// connections it is a per-RPC credential (sent before any caller-supplied
+	// authorization metadata on the context); with GRPCConn, an existing
+	// authorization header on the outgoing context takes precedence.
+	// NewClient reads the file at construction (a missing, unreadable, empty,
+	// or control/non-ASCII file fails NewClient), and later RPCs read it
+	// again when its stat changes (another file in its place, a new
+	// modification time or size), so rotated tokens such as
+	// kubelet-projected ServiceAccount tokens take effect without recreating
+	// the client. An in-place rewrite that keeps both the size and the
+	// modification time is missed; writers should replace the file
+	// atomically rather than truncating in place. If a reload fails, the
+	// cached token is cleared and the call fails locally (gRPC
+	// Unauthenticated wrapping the file error on a dialed connection, or the
+	// file error directly on GRPCConn). Setting both AuthToken and
+	// AuthTokenFile is an error at construction.
+	AuthTokenFile string
 
 	// TracerProvider, when set, makes the client emit OpenTelemetry spans
 	// named "<TraceServiceName>.<operation>" (create_environment,
@@ -152,7 +178,6 @@ type ClientOptions struct {
 type Client struct {
 	endpoint string
 	opts     ClientOptions
-	connAuth bool // the connection sends AuthToken itself
 	conns    []*conn
 	// nextEnv picks the connection of a new Env, nextCall that of a
 	// Client call, so neither skews the other's round robin.
@@ -172,14 +197,18 @@ type conn struct {
 	filesystem ateenvv1alpha.FileSystemServiceClient
 }
 
-func newConn(cc *grpc.ClientConn) *conn {
+func newConn(cc *grpc.ClientConn, auth *bearerCredentials) *conn {
+	var base grpc.ClientConnInterface = cc
+	if auth != nil {
+		base = authConn{ClientConnInterface: cc, auth: auth}
+	}
 	return &conn{
 		cc:  cc,
-		env: ateenvv1alpha.NewEnvironmentServiceClient(cc),
+		env: ateenvv1alpha.NewEnvironmentServiceClient(base),
 		// Guest calls read their trailer for a start failure (see
 		// StartError).
-		process:    ateenvv1alpha.NewProcessServiceClient(trailerConn{cc}),
-		filesystem: ateenvv1alpha.NewFileSystemServiceClient(trailerConn{cc}),
+		process:    ateenvv1alpha.NewProcessServiceClient(trailerConn{base}),
+		filesystem: ateenvv1alpha.NewFileSystemServiceClient(trailerConn{base}),
 	}
 }
 
@@ -201,6 +230,9 @@ func NewClient(opts ClientOptions) (*Client, error) {
 	}
 	if opts.GRPCConn != nil && opts.TLSConfig != nil {
 		return nil, errors.New("env: ClientOptions.TLSConfig cannot be set with GRPCConn")
+	}
+	if opts.AuthToken != "" && opts.AuthTokenFile != "" {
+		return nil, errors.New("env: ClientOptions.AuthToken and ClientOptions.AuthTokenFile cannot be set together")
 	}
 	var (
 		useTLS   bool
@@ -234,14 +266,25 @@ func NewClient(opts ClientOptions) (*Client, error) {
 		return nil, fmt.Errorf("env: ClientOptions.TLSConfig needs an https:// endpoint, got %q", opts.Endpoint)
 	}
 
+	var auth *bearerCredentials
+	switch {
+	case opts.AuthToken != "":
+		auth = &bearerCredentials{token: opts.AuthToken}
+	case opts.AuthTokenFile != "":
+		var err error
+		auth, err = newFileBearerCredentials(opts.AuthTokenFile)
+		if err != nil {
+			return nil, fmt.Errorf("env: %w", err)
+		}
+	}
+
 	c := &Client{
 		endpoint: endpoint,
 		opts:     opts,
-		connAuth: opts.GRPCConn == nil && opts.AuthToken != "",
 		tracer:   newClientTracer(opts),
 	}
 	if opts.GRPCConn != nil {
-		c.conns = []*conn{newConn(opts.GRPCConn)}
+		c.conns = []*conn{newConn(opts.GRPCConn, auth)}
 	} else {
 		transport := insecure.NewCredentials()
 		if useTLS {
@@ -253,8 +296,8 @@ func NewClient(opts ClientOptions) (*Client, error) {
 			grpc.WithTransportCredentials(transport),
 			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxClientRecvBytes)),
 		}
-		if opts.AuthToken != "" {
-			dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(bearerCredentials{token: opts.AuthToken}))
+		if auth != nil {
+			dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(auth))
 		}
 		if opts.TracerProvider != nil {
 			dialOpts = append(dialOpts, grpc.WithStatsHandler(otelgrpc.NewClientHandler(
@@ -268,7 +311,7 @@ func NewClient(opts ClientOptions) (*Client, error) {
 				_ = c.Close()
 				return nil, fmt.Errorf("env: connecting to gRPC %s: %w", target, err)
 			}
-			c.conns = append(c.conns, newConn(cc))
+			c.conns = append(c.conns, newConn(cc, nil))
 		}
 	}
 	metrics, err := newClientMetrics(opts.MetricsRegisterer)
@@ -305,28 +348,121 @@ func (c *Client) Close() error {
 	return errors.Join(errs...)
 }
 
-// bearerCredentials sends the token on each RPC of the client's own
-// connection. That connection is plaintext for an http:// endpoint, thus
-// it cannot require transport security.
-type bearerCredentials struct{ token string }
+// bearerCredentials sends a static token or the trimmed content of a token
+// file on each RPC. When backed by a file, each call stats it and reads it
+// again only when its stat changes (another file in its place, a new
+// modification time or a new size), matching the server's BearerAuth.
+// Because a client connection for an http:// endpoint is plaintext,
+// RequireTransportSecurity returns false.
+type bearerCredentials struct {
+	token     string
+	tokenFile string
 
-func (b bearerCredentials) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
-	return map[string]string{"authorization": "Bearer " + b.token}, nil
+	mu     sync.Mutex
+	cached string
+	stat   os.FileInfo
 }
 
-func (bearerCredentials) RequireTransportSecurity() bool { return false }
+func newFileBearerCredentials(path string) (*bearerCredentials, error) {
+	b := &bearerCredentials{tokenFile: path}
+	if _, err := b.load(); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
 
-// withAuth attaches the token for a caller-supplied GRPCConn. The client's
-// own connection sends it as a per-RPC credential, thus withAuth adds
-// nothing there, and the header is never sent twice.
-func (c *Client) withAuth(ctx context.Context) context.Context {
-	if c.opts.AuthToken == "" || c.connAuth {
-		return ctx
+func (b *bearerCredentials) load() (string, error) {
+	if b.tokenFile == "" {
+		return b.token, nil
 	}
+	fi, err := os.Stat(b.tokenFile)
+	if err != nil {
+		b.mu.Lock()
+		b.cached, b.stat = "", nil
+		b.mu.Unlock()
+		return "", fmt.Errorf("reading auth token file %q: %w", b.tokenFile, err)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stat != nil && os.SameFile(b.stat, fi) && b.stat.ModTime().Equal(fi.ModTime()) && b.stat.Size() == fi.Size() {
+		return b.cached, nil
+	}
+	f, err := os.Open(b.tokenFile)
+	if err != nil {
+		b.cached, b.stat = "", nil
+		return "", fmt.Errorf("reading auth token file %q: %w", b.tokenFile, err)
+	}
+	defer f.Close()
+	// Stat the open descriptor so the cached stat matches the bytes read.
+	openFI, err := f.Stat()
+	if err != nil {
+		b.cached, b.stat = "", nil
+		return "", fmt.Errorf("reading auth token file %q: %w", b.tokenFile, err)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil {
+		b.cached, b.stat = "", nil
+		return "", fmt.Errorf("reading auth token file %q: %w", b.tokenFile, err)
+	}
+	tok := strings.TrimSpace(string(data))
+	if tok == "" {
+		b.cached, b.stat = "", nil
+		return "", fmt.Errorf("auth token file %q is empty", b.tokenFile)
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] < 0x20 || tok[i] >= 0x7f {
+			b.cached, b.stat = "", nil
+			return "", fmt.Errorf("auth token file %q contains a control or non-ASCII character", b.tokenFile)
+		}
+	}
+	b.cached, b.stat = tok, openFI
+	return tok, nil
+}
+
+func (b *bearerCredentials) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	tok, err := b.load()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]string{"authorization": "Bearer " + tok}, nil
+}
+
+func (*bearerCredentials) RequireTransportSecurity() bool { return false }
+
+// authConn attaches the token on every call of a caller-supplied GRPCConn
+// unless the outgoing context already carries an authorization header. The
+// client's own connections send the token via grpc.WithPerRPCCredentials
+// instead, so the header is never sent twice.
+type authConn struct {
+	grpc.ClientConnInterface
+	auth *bearerCredentials
+}
+
+func (c authConn) withAuth(ctx context.Context) (context.Context, error) {
 	if md, ok := metadata.FromOutgoingContext(ctx); ok && len(md.Get("authorization")) > 0 {
-		return ctx
+		return ctx, nil
 	}
-	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+c.opts.AuthToken)
+	tok, err := c.auth.load()
+	if err != nil {
+		return nil, err
+	}
+	return metadata.AppendToOutgoingContext(ctx, "authorization", "Bearer "+tok), nil
+}
+
+func (c authConn) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
+	ctx, err := c.withAuth(ctx)
+	if err != nil {
+		return err
+	}
+	return c.ClientConnInterface.Invoke(ctx, method, args, reply, opts...)
+}
+
+func (c authConn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	ctx, err := c.withAuth(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.ClientConnInterface.NewStream(ctx, desc, method, opts...)
 }
 
 // Create registers a new env with the parameters given in req and
@@ -351,7 +487,7 @@ func (c *Client) Create(ctx context.Context, req *ateenvv1alpha.CreateEnvironmen
 		AttrRootfsImage.String(imageRefAttr(req.GetRootfsImage())))
 	defer func() { endSpan(span, err) }()
 	cn := c.pickEnv()
-	resp, err := cn.env.CreateEnvironment(c.withAuth(ctx), req)
+	resp, err := cn.env.CreateEnvironment(ctx, req)
 	if err != nil {
 		return nil, fromGRPCError(err)
 	}
@@ -376,7 +512,7 @@ func (c *Client) Get(ctx context.Context, atespace, id string) (*ateenvv1alpha.E
 func (c *Client) get(ctx context.Context, cn *conn, atespace, id string) (_ *ateenvv1alpha.Environment, err error) {
 	ctx, span := c.tracer.startRPC(ctx, opGetEnvironment, "GetEnvironment", AttrActorName.String(id), AttrAtespace.String(atespace))
 	defer func() { endSpan(span, err) }()
-	resp, err := cn.env.GetEnvironment(c.withAuth(ctx), &ateenvv1alpha.GetEnvironmentRequest{Id: id, Atespace: atespace})
+	resp, err := cn.env.GetEnvironment(ctx, &ateenvv1alpha.GetEnvironmentRequest{Id: id, Atespace: atespace})
 	if err != nil {
 		return nil, fromGRPCError(err)
 	}
@@ -407,7 +543,7 @@ func (c *Client) List(ctx context.Context, req *ateenvv1alpha.ListEnvironmentsRe
 	}
 	ctx, span := c.tracer.startRPC(ctx, opListEnvironments, "ListEnvironments", AttrAtespace.String(req.GetAtespace()))
 	defer func() { endSpan(span, err) }()
-	resp, err := c.pick().env.ListEnvironments(c.withAuth(ctx), req)
+	resp, err := c.pick().env.ListEnvironments(ctx, req)
 	if err != nil {
 		return nil, fromGRPCError(err)
 	}
@@ -449,7 +585,7 @@ func (c *Client) suspend(ctx context.Context, cn *conn, atespace, id string, mod
 		Atespace: atespace,
 		Mode:     mode,
 	}
-	_, err = cn.env.SuspendEnvironment(c.withAuth(ctx), req)
+	_, err = cn.env.SuspendEnvironment(ctx, req)
 	if err != nil {
 		return fromGRPCError(err)
 	}
@@ -468,7 +604,7 @@ func (c *Client) delete(ctx context.Context, cn *conn, atespace, id string) (err
 		Id:       id,
 		Atespace: atespace,
 	}
-	_, err = cn.env.DeleteEnvironment(c.withAuth(ctx), req)
+	_, err = cn.env.DeleteEnvironment(ctx, req)
 	if err != nil {
 		return fromGRPCError(err)
 	}
@@ -497,7 +633,7 @@ func (c *Client) setTimeToLive(ctx context.Context, cn *conn, atespace, id strin
 		Atespace:   atespace,
 		TimeToLive: durationpb.New(ttl),
 	}
-	resp, err := cn.env.SetEnvironmentTimeToLive(c.withAuth(ctx), req)
+	resp, err := cn.env.SetEnvironmentTimeToLive(ctx, req)
 	if err != nil {
 		return nil, fromGRPCError(err)
 	}
@@ -521,7 +657,7 @@ func (c *Client) fork(ctx context.Context, cn *conn, req *ateenvv1alpha.ForkEnvi
 	asked := time.Now()
 	ctx, span := c.tracer.startRPC(ctx, opForkEnvironment, "ForkEnvironment", AttrActorName.String(req.GetId()), AttrAtespace.String(req.GetAtespace()))
 	defer func() { endSpan(span, err) }()
-	resp, err := cn.env.ForkEnvironment(c.withAuth(ctx), req)
+	resp, err := cn.env.ForkEnvironment(ctx, req)
 	if err != nil {
 		return nil, fromGRPCError(err)
 	}
@@ -580,7 +716,7 @@ func (c *Client) setEgressPolicy(ctx context.Context, cn *conn, atespace, id str
 			opt(req)
 		}
 	}
-	resp, err := cn.env.SetEnvironmentEgressPolicy(c.withAuth(ctx), req)
+	resp, err := cn.env.SetEnvironmentEgressPolicy(ctx, req)
 	if err != nil {
 		return nil, fromGRPCError(err)
 	}
@@ -599,7 +735,7 @@ func (c *Client) GetEgressPolicy(ctx context.Context, atespace, id string) (*ate
 func (c *Client) getEgressPolicy(ctx context.Context, cn *conn, atespace, id string) (_ *ateenvv1alpha.EgressPolicy, err error) {
 	ctx, span := c.tracer.startRPC(ctx, opGetEnvironmentEgressPolicy, "GetEnvironmentEgressPolicy", AttrActorName.String(id), AttrAtespace.String(atespace))
 	defer func() { endSpan(span, err) }()
-	resp, err := cn.env.GetEnvironmentEgressPolicy(c.withAuth(ctx), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: id, Atespace: atespace})
+	resp, err := cn.env.GetEnvironmentEgressPolicy(ctx, &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: id, Atespace: atespace})
 	if err != nil {
 		return nil, fromGRPCError(err)
 	}
@@ -628,7 +764,7 @@ func (c *Client) checkEgress(ctx context.Context, cn *conn, atespace, id string,
 	// The call wakes the environment, so its trailer can carry a start
 	// failure (see StartError). cn.env reads no trailers: read it here.
 	var md metadata.MD
-	resp, err := cn.env.CheckEnvironmentEgress(c.withAuth(ctx), req, grpc.Trailer(&md))
+	resp, err := cn.env.CheckEnvironmentEgress(ctx, req, grpc.Trailer(&md))
 	if err != nil {
 		return nil, fromGRPCError(markEnv(err, md, atespace, id))
 	}
@@ -643,7 +779,7 @@ func (c *Client) checkEgress(ctx context.Context, cn *conn, atespace, id string,
 func (c *Client) ServerInfo(ctx context.Context) (_ *ateenvv1alpha.GetServerInfoResponse, err error) {
 	ctx, span := c.tracer.startRPC(ctx, opGetServerInfo, "GetServerInfo")
 	defer func() { endSpan(span, err) }()
-	resp, err := c.pick().env.GetServerInfo(c.withAuth(ctx), &ateenvv1alpha.GetServerInfoRequest{})
+	resp, err := c.pick().env.GetServerInfo(ctx, &ateenvv1alpha.GetServerInfoRequest{})
 	if err != nil {
 		return nil, fromGRPCError(err)
 	}
@@ -659,7 +795,7 @@ func (c *Client) ImageStatus(ctx context.Context, req *ateenvv1alpha.GetImageSta
 		AttrTemplateAtespace.String(req.GetTemplate().GetAtespace()),
 		AttrAtespace.String(req.GetAtespace()))
 	defer func() { endSpan(span, err) }()
-	resp, err := c.pick().env.GetImageStatus(c.withAuth(ctx), req)
+	resp, err := c.pick().env.GetImageStatus(ctx, req)
 	if err != nil {
 		return nil, fromGRPCError(err)
 	}
@@ -680,7 +816,7 @@ func (c *Client) EnsureImageTemplate(ctx context.Context, req *ateenvv1alpha.Ens
 		AttrTemplateAtespace.String(req.GetTemplate().GetAtespace()),
 		AttrAtespace.String(req.GetAtespace()))
 	defer func() { endSpan(span, err) }()
-	resp, err := c.pick().env.EnsureImageTemplate(c.withAuth(ctx), req)
+	resp, err := c.pick().env.EnsureImageTemplate(ctx, req)
 	if err != nil {
 		return nil, fromGRPCError(err)
 	}
@@ -705,7 +841,7 @@ func (c *Client) ListPlacementDomains(ctx context.Context, req *ateenvv1alpha.Li
 		AttrTemplateAtespace.String(req.GetTemplate().GetAtespace()),
 		AttrAtespace.String(req.GetAtespace()))
 	defer func() { endSpan(span, err) }()
-	resp, err := c.pick().env.ListPlacementDomains(c.withAuth(ctx), req)
+	resp, err := c.pick().env.ListPlacementDomains(ctx, req)
 	if err != nil {
 		return nil, fromGRPCError(err)
 	}
@@ -724,7 +860,7 @@ func (c *Client) WarmImage(ctx context.Context, req *ateenvv1alpha.WarmImageRequ
 		AttrTemplateAtespace.String(req.GetTemplate().GetAtespace()),
 		AttrAtespace.String(req.GetAtespace()))
 	defer func() { endSpan(span, err) }()
-	stream, err := c.pick().env.WarmImage(c.withAuth(ctx), req)
+	stream, err := c.pick().env.WarmImage(ctx, req)
 	if err != nil {
 		return nil, fromGRPCError(err)
 	}

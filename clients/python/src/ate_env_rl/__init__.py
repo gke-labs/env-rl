@@ -38,7 +38,13 @@ Quickstart:
 from .adapters import BenchmarkAdapter, EvalResult, SweBenchAdapter
 from .async_fleet import AsyncSandboxFleet
 from .client import DEFAULT_ATESPACE, Client, tls_context_from_env
-from .config import FleetConfig, ObservabilityConfig, TracerConfig
+from .config import (
+    FLEET_OWNER_LABEL,
+    FLEET_RUN_ID_LABEL,
+    FleetConfig,
+    ObservabilityConfig,
+    TracerConfig,
+)
 from .env import Env, Process
 
 # Exceptions
@@ -70,6 +76,14 @@ from .preflight import (
     PlacementEntry,
     PreflightCoverage,
     PreflightWarmer,
+)
+from .reap import (
+    reap_by_label,
+    reap_by_label_async,
+    reap_orphans,
+    reap_orphans_async,
+    verify_by_label,
+    verify_by_label_async,
 )
 from .sources import (
     DEFAULT_ID_FIELDS,
@@ -117,6 +131,7 @@ from .types import (
     ProcessOutput,
     ProcessState,
     RawSandboxInstance,
+    ReapReport,
     ResourceLimits,
     ServerInfo,
     ShellResult,
@@ -138,6 +153,8 @@ __all__ = [
     "Env",
     "Process",
     # High-level Fleet API
+    "FLEET_OWNER_LABEL",
+    "FLEET_RUN_ID_LABEL",
     "FleetConfig",
     "SandboxFleet",
     "AsyncSandboxFleet",
@@ -148,6 +165,12 @@ __all__ = [
     "PreflightCoverage",
     "ImagePlacement",
     "PlacementEntry",
+    "reap_by_label",
+    "reap_by_label_async",
+    "reap_orphans",
+    "reap_orphans_async",
+    "verify_by_label",
+    "verify_by_label_async",
     # Task sources
     "TaskSource",
     "ListSource",
@@ -225,6 +248,7 @@ __all__ = [
     "EnvironmentSpec",
     "Task",
     "TeardownReport",
+    "ReapReport",
     "ExecResult",
     "DataPlaneEndpoint",
     "RawSandboxInstance",

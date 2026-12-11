@@ -507,18 +507,24 @@ wait on the router unless `X-Env-Wake-Wait` asks the proxy to wait instead (see
 `ate-env-api` requires a bearer token from each caller: `ate-env manifest` mounts the Secret that
 `--auth-token-secret` names (default `ate-env-api-token`, key `token`) and sets `-auth-token-file`.
 The pod does not start until the Secret exists. Read the token back for clients with
-`kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d`; callers
-send it with `--auth-token-file`, `SUBSTRATE_ENV_AUTH_TOKEN` or `--auth-token` on the CLI
-(`--auth-token` shows the token in `ps` output and the shell history), `ClientOptions.AuthToken` in
-the Go SDK, `Client(..., auth_token=...)`, `FleetConfig(auth_token=...)` or
-`SUBSTRATE_ENV_AUTH_TOKEN` in the Python SDK, or `Authorization: Bearer <token>` on MCP HTTP
-requests and port-proxy requests
-([Reaching a service inside an environment](#reaching-a-service-inside-an-environment)). To
-rotate the token, replace the Secret's value; `ate-env-api` reads it again once the kubelet updates
-the mounted file, within about a minute. One token is valid at a time: from that moment, callers
-that still send the old one get 401, thus update the clients together with the Secret.
-`--insecure-no-auth` deploys `ate-env-api` without the token and passes it `-insecure-no-auth`, in
-which case anyone who can reach its Service can create environments and run commands in them.
+`kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d`. Callers
+send a static token or a rotating token file (such as a projected ServiceAccount token for
+`-oidc-config-file`) with `--auth-token-file` (default `SUBSTRATE_ENV_AUTH_TOKEN_FILE`),
+`SUBSTRATE_ENV_AUTH_TOKEN` or `--auth-token` on the CLI (`--auth-token` shows the token in `ps`
+output and the shell history), `ClientOptions.AuthToken` or `ClientOptions.AuthTokenFile` in the Go
+SDK, `Client(..., auth_token=...)`, `Client(..., auth_token_file=...)`, `FleetConfig(auth_token=...)`,
+`SUBSTRATE_ENV_AUTH_TOKEN` or `SUBSTRATE_ENV_AUTH_TOKEN_FILE` in the Python SDK, or
+`Authorization: Bearer <token>` on MCP HTTP requests and port-proxy requests
+([Reaching a service inside an environment](#reaching-a-service-inside-an-environment)). Token files
+reload automatically when their stat changes; writers must replace the file atomically rather than
+truncating in place. Explicit flags and arguments override both environment
+variables. Passing a token alongside a token file, or setting both environment variables with no
+argument, fails at construction. To rotate the static token, replace the Secret's value;
+`ate-env-api` reads it again once the kubelet updates the mounted file, within about a minute. One
+token is valid at a time: from that moment, callers that still send the old one get 401, thus update
+the clients together with the Secret. `--insecure-no-auth` deploys `ate-env-api` without the token
+and passes it `-insecure-no-auth`, in which case anyone who can reach its Service can create
+environments and run commands in them.
 
 `ate-env manifest --api-tls` picks where the serving certificate of `ate-env-api` comes from:
 
@@ -939,6 +945,87 @@ Limits:
 A deployment made without `ate-env manifest` mounts the file itself and sets
 `ate-env-api --default-egress-policy-file`.
 
+### 9. Optional: a per-caller authorization policy
+
+Without an authorization policy, every caller may act in every atespace (within
+`--list-environments-atespaces` and `--port-proxy-atespaces`). With
+`ate-env manifest --api-authz-policy-file`, `ate-env-api` denies by default and checks each caller's
+principal against a YAML or JSON policy file across gRPC, MCP, and the port proxy.
+
+1. Write the policy file. Each binding lists `members` and `atespaces`. A member is `token:static`,
+   `anonymous`, `mtls:<SPIFFE ID>`, or `oidc:<provider>:<sub>`. An `mtls:` or `oidc:` member may end
+   in `*` after a `:` or `/` to match a prefix. An atespace is a DNS label, or `*` for every
+   atespace. Field names are case-sensitive, and the file holds one YAML document:
+
+   ```yaml
+   bindings:
+     - members:
+         - oidc:cluster:system:serviceaccount:team-a:*
+         - mtls:spiffe://cluster.local/ns/team-a/sa/trainer
+       atespaces: [team-a]
+     - members: [token:static]
+       atespaces: [ate-env, team-a]
+   ```
+
+2. Deploy `ate-env-api` with the file. Pass the flag next to the other flags of your deployment:
+
+   ```bash
+   ate-env manifest --api-authz-policy-file policy.yaml \
+     --list-environments-atespaces ate-env,team-a \
+     --port-proxy-atespaces ate-env,team-a ... | kubectl apply -f -
+   ```
+
+   `ate-env manifest` validates the file with the same rules `ate-env-api` runs at start, and fails
+   with no output for an invalid file, a non-UTF-8 file, or one larger than a ConfigMap holds
+   (1 MiB). A file larger than about 256 KiB needs `kubectl apply --server-side`, because
+   client-side apply copies the ConfigMap into an annotation limited to 256 KiB.
+
+   The manifest carries the file under key `policy.yaml` in the ConfigMap
+   `ate-env-api-authz-policy`, mounts it read-only as a directory at `/etc/ate-env/authz-policy`
+   without `subPath`, and passes `-authz-policy-file=/etc/ate-env/authz-policy/policy.yaml`. It adds
+   no pod annotation. Each later run of `ate-env manifest` must include the flag; without it, the
+   Deployment drops `-authz-policy-file` and serves without a policy, while the ConfigMap stays in
+   the cluster (`kubectl -n ate-env delete configmap ate-env-api-authz-policy`).
+
+To change the policy, edit the file and apply the manifest again, or update key `policy.yaml` of the
+ConfigMap `ate-env-api-authz-policy`. Each replica reloads the file on the next request after its
+kubelet updates the mounted directory, with no pod restart. A file that fails to read or validate
+keeps the last valid policy and logs the error once. While replicas wait for their kubelet sync, a
+removed binding can stay in effect on some of them, and streams that are already open stay open
+until they end. Run `kubectl -n ate-env rollout restart deploy/ate-env-api` to apply a removal on
+all replicas at once and end open streams.
+
+Upgrading an existing deployment to a policy:
+
+1. Start with a binding that lists `token:static` for the atespaces current callers use (for example
+   `ate-env`), so existing token holders keep working once default-deny turns on.
+2. For each additional atespace you bind, create it and grant `ate-env-api` the Substrate `editor`
+   role on it (`kubectl ate create atespace <name>` and
+   `ate-env manifest access-policy | kubectl ate create access-policy -a <name> -f -`).
+3. Widen `--list-environments-atespaces` and `--port-proxy-atespaces` to include those atespaces.
+   Both flags default to `ate-env` and remain server-wide ceilings that intersect with the policy;
+   without widening them, `ListEnvironments` and the port proxy refuse other atespaces.
+4. Move callers to mTLS or OIDC principals (add `-tls-client-ca-file` or `-oidc-config-file` and
+   their mounts to the `ate-env-api` Deployment by hand, because `ate-env manifest` has no flag for
+   them yet), then narrow or remove the `token:static` binding.
+
+Limits:
+
+- Inside an allowed atespace, a bound principal reaches every environment, including environments of
+  other principals bound to that atespace and actors `ate-env` did not create. The atespace is the
+  unit of isolation.
+- `GetServerInfo`, and `ListPlacementDomains` without a template or atespace, require a principal
+  that at least one binding names (in any atespace). `GET /healthz` needs no credential and no
+  policy check.
+- A binding with `*` grants every atespace to its members.
+- Whoever can edit ConfigMaps in `ate-env-api`'s namespace can change `ate-env-api-authz-policy`,
+  and the change takes effect on reload with no rollout. With `--environment-metadata`, the Role of
+  the environment store (`ate-env-api-environment-store`) covers all ConfigMaps in that namespace.
+  See [docs/security/threat-model.md](docs/security/threat-model.md).
+
+A deployment made without `ate-env manifest` mounts the file itself (as a directory without
+`subPath` for live reload) and sets `ate-env-api -authz-policy-file`.
+
 ### Upgrading a live deployment
 
 `ate-env manifest` sets this `securityContext` on the `ate-env-api` pod, and
@@ -1119,6 +1206,7 @@ Available Commands:
 
 Flags:
       --api-allowed-hosts strings                   extra host names that HTTP clients may use to reach ate-env-api, e.g. an internal load balancer name (a leading *. allows the names below it); the Service's in-cluster names, in the cluster's own DNS domain, IP addresses and localhost are always allowed
+      --api-authz-policy-file string                local YAML or JSON file with the per-caller authorization policy of ate-env-api (bindings of members to atespaces). The manifest checks it as ate-env-api does at start, carries it in the ConfigMap ate-env-api-authz-policy, mounts it read-only as a directory without subPath, and passes -authz-policy-file. It adds no pod annotation: ate-env-api reloads the file when the kubelet updates the ConfigMap. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. When binding other atespaces, also widen --list-environments-atespaces and --port-proxy-atespaces. Turning it off later leaves the object: kubectl -n <namespace> delete configmap ate-env-api-authz-policy. Limits: docs/security/threat-model.md
       --api-image string                            digest-pinned ate-env-api image for the API service; it must run as a numeric non-root uid, or the pod fails at container create (runAsNonRoot) (required: this ate-env was built from source; release binaries default to the image published with the release, see docs/release.md)
       --api-port int32                              port the ate-env-api service listens on (default 7777)
       --api-replicas int32                          number of API service replicas (default 1)
@@ -1316,14 +1404,18 @@ form's shape. The first label of the name is a DNS label of at most 63 bytes, th
 than 57 characters cannot be named with a port of five figures; the other forms reach it.
 
 **Who can use it.** The forwarding reaches environments only in the atespaces
-`--port-proxy-atespaces` names (default `ate-env`); a request for another atespace gets 403.
-Substrate actors carry no label that marks the ones ate-env created, thus inside those atespaces it
-reaches any TCP port of any actor, and a dedicated atespace for ate-env is the boundary. Without
-`--auth-token-file` (`ate-env manifest --insecure-no-auth`), it does not authenticate callers:
-whoever can reach the API's listener can reach those ports. The guest API already reaches each
-actor that runs the guest; the forwarding extends that reach to every port. Keep the listener inside
-the cluster (the manifest's Service is `ClusterIP`), restrict it with a NetworkPolicy where other
-workloads share the cluster, and make each daemon check its own credential.
+`--port-proxy-atespaces` names (default `ate-env`); a request for another atespace gets 403. With
+`--authz-policy-file`, the caller's principal must also be bound to the target's atespace, checked
+after caller authentication and before `--port-proxy-atespaces` and any wake or dial (with
+`anonymous` when no authenticator is set). Substrate actors carry no label that marks the ones
+ate-env created, thus inside those atespaces it reaches any TCP port of any actor, and a dedicated
+atespace for ate-env is the boundary. Without an authenticator (`ate-env manifest
+--insecure-no-auth`), whoever can reach the API's listener can reach those ports. With
+`--authz-policy-file`, such a caller is `anonymous` and needs a binding. The guest API already
+reaches each actor that runs the guest; the forwarding extends that reach to every port. Keep the
+listener inside the cluster (the manifest's Service is `ClusterIP`), restrict it with a
+NetworkPolicy where other workloads share the cluster, and make each daemon check its own
+credential.
 
 With `--auth-token-file`, each forwarded request, in each form, must carry the API's token, in
 `X-Env-Authorization: Bearer <token>` or in `Authorization: Bearer <token>`; the API answers 401
@@ -1347,11 +1439,15 @@ that environment port, until it expires; a
 URL that lands in a log never shows the token. The capability must be the request's only
 `Authorization` credential: a second `Authorization` field or a comma-separated value next to it
 gets 400. The API never forwards a capability, also when it does not check it. Capabilities signed
-with a token stop working when the token rotates; a token rotation is also the only way to revoke a
+with a token stop working when the token rotates. With `--authz-policy-file`, each capability use is
+authorized as `token:static` against the target's atespace, so removing `token:static` from that
+atespace's bindings also revokes capabilities for that atespace on new handshakes (already-open
+WebSockets stay open until they end). Without a policy, a token rotation is the only way to revoke a
 leaked capability before it expires. The capability names an atespace, an id and a port, not one
-environment instance: when the caller deletes the environment and creates a new one with the same id,
-the capability opens the new environment too, until it expires. Give a capability the shortest expiry
-the client needs, and do not reuse an environment id while a capability for it can still be valid.
+environment instance: when the caller deletes the environment and creates a new one with the same
+id, the capability opens the new environment too, until it expires. Give a capability the shortest
+expiry the client needs, and do not reuse an environment id while a capability for it can still be
+valid.
 
 **Browsers.** The path form refuses a state-changing request or a WebSocket handshake that a browser
 sends from a page of another origin, so a web page cannot drive a daemon through a `kubectl
@@ -1404,7 +1500,7 @@ image keeps them. Add other names, such as an internal load balancer, with `--ap
 | `--insecure-plaintext` | `false` | Serve plaintext on a non-loopback address on purpose: silences the start warning. An error with `--tls-cert-file`. |
 | `--tls-client-ca-file` | none | PEM trust bundle for client certificates. It turns on the mTLS authenticator and needs `--tls-cert-file`. The listener requests a client certificate. A client may send none and go on to the token, and a certificate that does not chain to the bundle, is expired, or lacks the `clientAuth` EKU fails the handshake. A certificate with exactly one URI SAN, a valid SPIFFE ID (`spiffe://`, a trust domain of 1 to 255 bytes using `a-z`, `0-9`, `.`, `-` and `_` with no port or user info, a non-empty path whose segments use ASCII letters, digits, `.`, `-` and `_` and are neither `.` nor `..`, no query or fragment, and at most 2,048 bytes), authenticates gRPC, MCP and the port proxy as `mtls:<that URI>`. Another certificate gets `Unauthenticated` or 401, and the server logs why with the peer address, at most once per second per reason. A request with a certificate must carry no other API credential (`Authorization` on gRPC and MCP, `X-Env-Authorization` or a port capability on the port proxy), and on the port proxy its `Authorization` belongs to the daemon. Each CA in the bundle can sign each SPIFFE ID: use one bundle per trust domain. Each handshake (including resumed sessions) checks the file and parses it again after a change. A change that does not parse completely (including an incomplete, corrupt or non-certificate PEM block) or a removed file keeps the last good bundle and is logged. Verification runs only at a TLS handshake, with no revocation check (no CRL, no OCSP). Replacing the file revokes a CA for new handshakes only: an open connection, including a port-proxy WebSocket, keeps its principal until it closes, even after its certificate expires or the bundle drops its CA. It needs `--authz-policy-file`: the server does not start without it. |
 | `--oidc-config-file` | none | YAML file of OIDC providers under `jwtProviders`, with the keys of Substrate's `ateapi` config: `name`, `issuer`, `audiences`, and optional `certificateAuthorityFile` and `discoveryTokenFile`. It turns on the OIDC authenticator. A bearer token that is not the `--auth-token-file` token is verified as a JWT: its `iss` is a provider's issuer, its RS256 or ES256 signature verifies with a key from the issuer's discovery `jwks_uri`, its `aud` holds one of the provider's audiences, `exp` is in the future and `nbf` and `iat` are not, with 60 s of skew, and `sub` is not empty. It authenticates as `oidc:<name>:<sub>`. Other tokens get `Unauthenticated` or 401, and the server logs why. The discovery document's `issuer` must equal the provider's and its `jwks_uri` must be `https`. Each discovery and JWKS request has 10 s, follows no redirect, reads `discoveryTokenFile` (sent as a bearer) and `certificateAuthorityFile` (the only trust bundle when set) again. Keys refresh on the first token after an hour, and on an unknown `kid` at most once per minute per provider. A request waits for a refresh, at most 10 s, only when the current keys cannot verify its token. A JWKS key of a type the verifier does not know is skipped. A refresh that fails keeps the last keys for 24 hours. An issuer that is down does not stop the server. The file is read once at start, and a file with an unknown field, more than one YAML document, a duplicate name or issuer, a name outside letters, digits, `.`, `-` and `_`, a non-`https` issuer, no audiences, or `discoveryTokenFile` without `certificateAuthorityFile` ends the process. Give `discoveryTokenFile` a dedicated audience: the server sends it to the `jwks_uri` host that the discovery document selects, on any `https` host `certificateAuthorityFile` trusts. Use an audience only `ate-env-api` accepts. The port proxy answers 401 when an `Authorization` it would forward is a JWT whose `iss` and `aud` match a provider. It needs `--authz-policy-file`: the server does not start without it. |
-| `--authz-policy-file` | none | YAML or JSON file that binds principals to atespaces: `bindings`, each with `members` and `atespaces`. A member is `token:static`, `anonymous`, `mtls:<SPIFFE ID>` or `oidc:<provider>:<sub>`, and an `mtls:` or `oidc:` member may end in `*` after a `:` or `/` to match a prefix (`oidc:cluster:system:serviceaccount:team-a:*`). Field names are case-sensitive, and the file holds one YAML document. An atespace is a DNS label, or `*` for every atespace. With the file, each gRPC call needs a binding of its principal and the atespace it acts in: the request's `atespace` (`ate-env` when empty), the template's atespace for `CreateEnvironment`, `GetImageStatus`, `EnsureImageTemplate`, `WarmImage` and `ListPlacementDomains`, and `x-env-atespace` for guest calls. Otherwise it gets `PermissionDenied` with the principal and the atespace, before any call to the control plane or the router. `GetServerInfo`, and `ListPlacementDomains` without a template or atespace, need a binding of the principal in any atespace. An atespace, or the `x-env-id` of a guest call, that is not a DNS label gets `InvalidArgument`. Until MCP and the port proxy check the policy, they answer 403 to each `mtls:` or `oidc:` principal; `token:static` and `anonymous` pass there as without the file. `GET /healthz` needs no credential. The server checks the file on each call and parses it again after a change: a valid change applies to the next call, and open streams keep running. A change that fails to read or validate keeps the last valid policy and is logged once. A file that is not valid at start ends the process. `--list-environments-atespaces` and `--port-proxy-atespaces` still apply. Without the file, each caller may use every atespace. |
+| `--authz-policy-file` | none | YAML or JSON file that binds principals to atespaces: `bindings`, each with `members` and `atespaces`. A member is `token:static`, `anonymous`, `mtls:<SPIFFE ID>` or `oidc:<provider>:<sub>`, and an `mtls:` or `oidc:` member may end in `*` after a `:` or `/` to match a prefix (`oidc:cluster:system:serviceaccount:team-a:*`). Field names are case-sensitive, and the file holds one YAML document. An atespace is a DNS label, or `*` for every atespace. With the file, each gRPC call, MCP request and port-proxy request (header, path and hostname forms, with port capabilities authorized as `token:static` on each use) needs a binding of its principal and the atespace it acts in: the request's `atespace` (`ate-env` when empty), the template's atespace for `CreateEnvironment`, `GetImageStatus`, `EnsureImageTemplate`, `WarmImage` and `ListPlacementDomains`, `x-env-atespace` for guest calls, the `atespace` query parameter (`ate-env` when empty) for MCP, and the target's atespace for the port proxy. Otherwise it gets `PermissionDenied` or 403 with the principal and the atespace, before `--list-environments-atespaces`, `--port-proxy-atespaces`, any control-plane call, wake or router dial. `GetServerInfo`, and `ListPlacementDomains` without a template or atespace, need a binding of the principal in any atespace. An atespace, a guest `x-env-id`, or an MCP `id` or `atespace` (also after `%2F` unescaping) that is not a DNS label gets `InvalidArgument` or 400 before the policy lookup. `GET /healthz` needs no credential. The server checks the file on each request and parses it again after a change: a valid change applies to the next request, and open gRPC streams and port-proxy WebSockets keep running. A change that fails to read or validate keeps the last valid policy and is logged once. A file that is not valid at start ends the process. `--list-environments-atespaces` and `--port-proxy-atespaces` still apply as server-wide ceilings. Without the file, each caller may use every atespace. |
 | `--insecure-no-auth` | `false` | Serve callers without authentication on a non-loopback address on purpose: silences the start warning. An error with `--auth-token-file`, `--tls-client-ca-file` or `--oidc-config-file`. |
 | `--allowed-hosts` | none | Comma-separated host names that HTTP callers may send in `Host`, next to IP addresses, `localhost`, names under `.localhost` and the names of `--service-name`, which are always allowed. A leading `*.` allows the names below it. Needed for a name such as an internal load balancer: `ate-env manifest --api-allowed-hosts` renders it. |
 | `--service-name` | `ate-env-api` | The Kubernetes Service in front of `ate-env-api`; its in-cluster names are allowed hosts. Empty allows none of them. |
@@ -1427,9 +1523,12 @@ image keeps them. Add other names, such as an internal load balancer, with `--ap
 
 ## Built-in MCP Server
 
-The API exposes a streamable MCP endpoint at `POST /v1alpha/envs/{id}/mcp` serving built-in tools.
-Outside the `ate-env` atespace, add `?atespace=<name>` to the URL. Each request carries the caller
-token in `Authorization: Bearer <token>`; the examples read it from `SUBSTRATE_ENV_AUTH_TOKEN`. Leave
+The API exposes a stateless streamable MCP endpoint at `POST /v1alpha/envs/{id}/mcp` serving
+built-in tools. Outside the `ate-env` atespace, add `?atespace=<name>` to the URL. Each request
+carries the caller credential (`Authorization: Bearer <token>`, an OIDC ID token, or a client
+certificate); the examples read the static token from `SUBSTRATE_ENV_AUTH_TOKEN`. With
+`--authz-policy-file`, the caller's principal must be bound to the `atespace` query parameter
+(default `ate-env`), and a non-DNS-label `id` or `atespace` gets 400 before the policy lookup. Leave
 the header out for an `ate-env-api` deployed with `--insecure-no-auth`.
 
 ### Available Tools

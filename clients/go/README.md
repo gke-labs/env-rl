@@ -39,11 +39,19 @@ A single `Client` multiplexes concurrent operations. Programs create one client,
 it on shutdown. You provide `Endpoint` in `ClientOptions`: an `https://` endpoint dials TLS with the
 system roots, and an `http://` endpoint or a bare `host:port` dials plaintext. `TLSConfig` sets the
 roots, the expected server name and a client certificate of an `https://` endpoint, and is an error
-with a plaintext one. Other fields include `AuthToken`, `GRPCConn`, `Connections`, `DialOptions`,
-`TracerProvider`, `TraceServiceName`, and `MetricsRegisterer`. `Connections` dials that many
-connections to `Endpoint` and hands them out round robin; a Kubernetes Service balances per
-connection, so use at least as many as `ate-env-api` has replicas when many environments are in
-flight. `DialOptions` are added to every connection the client dials.
+with a plaintext one. `AuthToken` sends a static bearer token, and `AuthTokenFile` reads the trimmed
+token from a file at construction and reloads it when the file's stat changes (for example a
+kubelet-projected ServiceAccount token). Writers must replace the file atomically (as kubelet does)
+rather than truncating and rewriting in place: truncating in place can make concurrent RPCs fail
+with an empty-file error, and an in-place rewrite that keeps both the size and the modification time
+is missed. If a reload fails, the cached token is cleared and the RPC fails locally without reaching
+the server (gRPC `Unauthenticated` wrapping the file error on a dialed connection, or the file error
+directly on `GRPCConn`). Setting both `AuthToken` and `AuthTokenFile` is an error at construction.
+Other fields include `GRPCConn`, `Connections`, `DialOptions`, `TracerProvider`, `TraceServiceName`,
+and `MetricsRegisterer`. `Connections` dials that many connections to `Endpoint` and hands them out
+round robin; a Kubernetes Service balances per connection, so use at least as many as `ate-env-api`
+has replicas when many environments are in flight. `DialOptions` are added to every connection the
+client dials.
 
 ```go
 client, err := envclient.NewClient(envclient.ClientOptions{

@@ -58,6 +58,9 @@ export SUBSTRATE_ENV_AUTH_TOKEN=<caller token> # when ate-env-api has one
 | `SUBSTRATE_ENV_E2B_TEMPLATES`       | E2B template names for registered templates, as `name=template,...`.                      | none      |
 | `SUBSTRATE_ENV_E2B_WAKE_WAIT`       | Seconds that the port proxy holds a request to a waking environment.                      | `60`      |
 | `SUBSTRATE_ENV_E2B_INTERNET_ACCESS` | `allow-all`: the [internet access](#network) of a server without a default egress policy. | none      |
+| `SUBSTRATE_ENV_TLS_CA_FILE`         | For `https://`: the PEM roots that verify `ate-env-api`; see [TLS](#tls).                 | gRPC / system |
+| `SUBSTRATE_ENV_TLS_SERVER_NAME`     | For `https://`: the name the server certificate must hold, instead of the host.           | the host  |
+| `SUBSTRATE_ENV_TLS_CLIENT_CERT`     | For `https://`: a PEM credential bundle (the chain and the key) for a client certificate. | none      |
 
 `ate_env_e2b.Sandbox` is a subclass of `e2b.Sandbox`, and `ate_env_e2b.AsyncSandbox` of
 `e2b.AsyncSandbox`. `sandbox_id` is the environment id. The classes do not read `E2B_API_KEY` or
@@ -171,13 +174,64 @@ one address: a path, a query or a user in it is an error, and only `https` has a
   when it ends, the port proxy answers `503` while the environment wakes: a command, a PTY call or
   `files.list` then raises `SandboxUnreachableException`, and `files.read` or `files.write` raises
   `SandboxException`. `connect` waits in each case; call it after a `pause`.
-- **TLS.** For an `https://` endpoint the gRPC channel verifies against gRPC's default roots, the
-  SDK's data plane against the system certificate store and its built-in roots, and the class's own
-  requests (`/health`, `/init`, the root check) against `httpx`'s default, the `certifi` bundle or
-  `SSL_CERT_FILE`. A private CA must be in each of them.
+- **TLS.** The SDK's data plane reads none of the `SUBSTRATE_ENV_TLS_*` variables; see [TLS](#tls).
 - **`os.fork()`.** gRPC's asyncio channels do not survive a fork. In a child of a process that had
   used the classes, each call raises `SandboxException` at once. Make the first call after the fork,
   or start workers with the `spawn` or `forkserver` method.
+
+### TLS
+
+For an `https://` endpoint, the gRPC channel to `ate-env-api` and the class's own requests to envd
+(`/health`, `/init` and the root check of `create`, `connect` and `is_running`) take their TLS from
+the variables of the Python client (`ate_env_rl`): `SUBSTRATE_ENV_TLS_CA_FILE` replaces the default
+roots, `SUBSTRATE_ENV_TLS_SERVER_NAME` is the name the certificate must hold, and
+`SUBSTRATE_ENV_TLS_CLIENT_CERT` is the client certificate. A `sandbox_url` gets its TLS from the
+same variables via `tls_context_from_env(sandbox_url)`, so an `https://` `sandbox_url` uses TLS
+even when `SUBSTRATE_ENV_API` is `http://`. One of the variables with a plaintext `SUBSTRATE_ENV_API`
+or `sandbox_url`, a file that does not load, or `SUBSTRATE_ENV_TLS_CLIENT_CERT` together with
+`SUBSTRATE_ENV_AUTH_TOKEN` raises `InvalidArgumentException` and creates nothing (`ate-env-api`
+refuses requests that carry both a client certificate and an API credential). Without the
+variables, the gRPC channel verifies against gRPC's default roots, and the class's envd requests
+verify against Python's default certificate store (system roots) instead of `certifi`. On a
+python.org macOS build where `Install Certificates.command` was not run, Python's default store is
+empty, so `https://` envd requests fail with `CERTIFICATE_VERIFY_FAILED` until
+`SUBSTRATE_ENV_TLS_CA_FILE` or `SSL_CERT_FILE` is set (or the certificate installer is run). A
+server certificate that does not verify raises `SandboxException` at once. A missing or refused
+client certificate raises `SandboxException` either at once or as a `TimeoutException` at the
+deadline when the connection fails with a transport error such as a broken pipe; for an `https://`
+URL whose last error is a transport error, that deadline message names the TLS variables. A
+`sandbox_url` on another host gets the same roots, name and client certificate.
+
+The gRPC channel is cached per event loop and TLS variable values with no eviction, and `grpcio`
+reads the certificate files once when the channel opens. Rotating `SUBSTRATE_ENV_TLS_CLIENT_CERT` or
+`SUBSTRATE_ENV_TLS_CA_FILE` in place under one path reaches new envd requests (each `httpx` client
+builds a new context), while gRPC calls keep the credentials from channel creation until the
+process restarts.
+
+The SDK's own data plane (`commands`, `files`, `pty`, `git`) keeps the SDK's transport, and the
+classes replace no part of the SDK. That transport reads none of the variables:
+
+- It verifies against the system certificate store. On Linux, `SSL_CERT_FILE` replaces that store
+  (checked by hand with `e2b` 2.65); because it applies to the whole process, point it at the
+  system roots plus the cluster CA so public HTTPS calls (such as model APIs) keep working.
+  Elsewhere, add the CA to the system store.
+- It checks the host of the URL. With a certificate for `ate-env-api.<namespace>.svc` only, as
+  `ate-env manifest --api-tls=podcert` gives, use that name in `SUBSTRATE_ENV_API` (in the cluster,
+  or through a port-forward and an `/etc/hosts` line), not `SUBSTRATE_ENV_TLS_SERVER_NAME`.
+- It sends no client certificate. The caller token carries the credential of each data-plane call.
+  Because `SUBSTRATE_ENV_TLS_CLIENT_CERT` cannot be set alongside `SUBSTRATE_ENV_AUTH_TOKEN`, a
+  client certificate gives no data-plane access (use `SUBSTRATE_ENV_AUTH_TOKEN` when calling
+  `commands`, `files`, `pty` or `git`).
+
+```bash
+# The port-forward dev loop of the top-level README, with ca.pem from the servicedns trust bundle.
+kubectl port-forward -n ate-env svc/ate-env-api 7777:7777 &
+echo "127.0.0.1 ate-env-api.ate-env.svc" | sudo tee -a /etc/hosts
+export SUBSTRATE_ENV_API=https://ate-env-api.ate-env.svc:7777
+export SUBSTRATE_ENV_TLS_CA_FILE=$PWD/ca.pem
+cat /etc/ssl/certs/ca-certificates.crt ca.pem > roots-and-cluster.pem
+export SSL_CERT_FILE=$PWD/roots-and-cluster.pem  # the SDK's data plane on Linux (whole process)
+```
 
 ### Network
 
@@ -347,8 +401,11 @@ a required check.
   - one command and one file call with `AsyncSandbox`;
   - DNS lookups under the policy of `allow_internet_access=False` and of `network` with one allowed
     hostname, and after `update_network` removes that hostname.
-- Not tested: an `https://` endpoint, HTTP/2, a data-plane call on a suspended environment, and
-  the same program against E2B's cloud.
+- The unit tests also run the control plane and the class's own envd requests against a fake that
+  serves TLS from a test CA, with a server name and a client certificate
+  ([`tests/test_tls.py`](./tests/test_tls.py)).
+- Not tested: the SDK's data plane on an `https://` endpoint, HTTP/2, a data-plane call on a
+  suspended environment, and the same program against E2B's cloud.
 
 ## The runtime layer
 

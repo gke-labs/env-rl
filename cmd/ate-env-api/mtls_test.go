@@ -58,32 +58,43 @@ const trainerID = "spiffe://cluster.local/ns/rl/sa/trainer"
 // staticToken is the -auth-token-file token of the tests.
 const staticToken = "s3cret"
 
+// defaultTestAuthzPolicy binds the test mTLS, OIDC and static-token
+// principals of mtls_test.go and oidc_test.go to ate-env.
+const defaultTestAuthzPolicy = `bindings:
+  - members:
+      - "mtls:spiffe://cluster.local/*"
+      - "mtls:spiffe://cluster_1.local/*"
+      - "oidc:cluster:*"
+      - token:static
+    atespaces: [ate-env]
+`
+
 // mtlsMain is main with TLS and an authenticator, such as
 // -tls-client-ca-file, in a child process, in front of a daemon on port 8000
 // of env1 that records the Authorization it gets.
 type mtlsMain struct {
-	addr     string
-	serverCA *testcerts.Authority
-	clientCA *testcerts.Authority
-	caFile   string
-	router   *fakerouter.Router
+	addr       string
+	serverCA   *testcerts.Authority
+	clientCA   *testcerts.Authority
+	caFile     string
+	policyFile string
+	router     *fakerouter.Router
 
 	mu   sync.Mutex
 	seen []string // the Authorization of each request the daemon got
 }
 
 // startMTLSMain starts main with TLS, a client CA file that holds a new
-// authority, the port proxy and its hostname form, and the static token
-// when withToken is set. It skips the start check of CA-32 and runs without
-// a policy, thus MCP and the port proxy serve mtls: principals.
+// authority, the port proxy and its hostname form, defaultTestAuthzPolicy,
+// and the static token when withToken is set.
 func startMTLSMain(t *testing.T, withToken bool) *mtlsMain {
 	t.Helper()
-	return startMTLSMainWithPolicy(t, withToken, "")
+	return startMTLSMainWithPolicy(t, withToken, defaultTestAuthzPolicy)
 }
 
 // startMTLSMainWithPolicy is startMTLSMain with -authz-policy-file holding
-// policy, and with the start check of CA-32, when policy is set.
-func startMTLSMainWithPolicy(t *testing.T, withToken bool, policy string) *mtlsMain {
+// policy (when non-empty) and optional extra CLI flags.
+func startMTLSMainWithPolicy(t *testing.T, withToken bool, policy string, extraArgs ...string) *mtlsMain {
 	t.Helper()
 	clientCA := testcerts.NewAuthority(t, "client CA")
 	dir := t.TempDir()
@@ -92,21 +103,21 @@ func startMTLSMainWithPolicy(t *testing.T, withToken bool, policy string) *mtlsM
 	if withToken {
 		args = append(args, "-auth-token-file="+testcerts.WriteFile(t, dir, "token", []byte(staticToken+"\n")))
 	}
+	args = append(args, extraArgs...)
 	m := startAuthMainWithPolicy(t, policy, args...)
 	m.clientCA, m.caFile = clientCA, caFile
 	return m
 }
 
 // startAuthMain starts main with TLS, the port proxy and its hostname form,
-// and args, in front of the daemon of mtlsMain. It skips the start checks
-// of CA-32 and CA-33.
+// defaultTestAuthzPolicy, and args, in front of the daemon of mtlsMain.
 func startAuthMain(t *testing.T, args ...string) *mtlsMain {
 	t.Helper()
-	return startAuthMainWithPolicy(t, "", args...)
+	return startAuthMainWithPolicy(t, defaultTestAuthzPolicy, args...)
 }
 
 // startAuthMainWithPolicy is startAuthMain with -authz-policy-file holding
-// policy, and with the start checks of CA-32 and CA-33, when policy is set.
+// policy when non-empty.
 func startAuthMainWithPolicy(t *testing.T, policy string, args ...string) *mtlsMain {
 	t.Helper()
 	m := &mtlsMain{serverCA: testcerts.NewAuthority(t, "server CA")}
@@ -131,11 +142,10 @@ func startAuthMainWithPolicy(t *testing.T, policy string, args ...string) *mtlsM
 		"-tls-cert-file=" + certFile,
 		"-tls-key-file=" + keyFile,
 	}, args...)
-	if policy == "" {
-		m.addr = startMainWithoutAuthzPolicyCheck(t, full...).addr
-		return m
+	if policy != "" {
+		m.policyFile = testcerts.WriteFile(t, dir, "policy.yaml", []byte(policy))
+		full = append(full, "-authz-policy-file="+m.policyFile)
 	}
-	full = append(full, "-authz-policy-file="+testcerts.WriteFile(t, dir, "policy.yaml", []byte(policy)))
 	m.addr = startMain(t, full...).addr
 	return m
 }
@@ -861,7 +871,7 @@ func TestCA14PortProxyCertForwardsAuthorization(t *testing.T) {
 
 // TestCA32ClientCANeedsPolicy checks CA-32: main with -tls-client-ca-file
 // and without -authz-policy-file ends before it listens with an error that
-// names both flags. With the policy flag it starts (TestCA41*).
+// names both flags. With the policy flag it starts (TestCA5MTLSPrincipal).
 func TestCA32ClientCANeedsPolicy(t *testing.T) {
 	if runAsMain() {
 		return

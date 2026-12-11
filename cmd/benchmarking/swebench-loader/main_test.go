@@ -25,6 +25,7 @@ import (
 	"google.golang.org/grpc"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -2536,5 +2537,309 @@ func TestRunCmdWakeWidthFlags(t *testing.T) {
 				t.Fatalf("runCmd(%v) = %v, want error containing %q", tc.args, err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// TestSL22LoadScheduleTrajectories checks SL-22: loading sibling trajectories,
+// failing when trajectories/ exists and a named file is missing, unreadable,
+// or name-mismatched, rejecting path traversal even without trajectories/, and
+// logging one warning when falling back without trajectories/.
+func TestSL22LoadScheduleTrajectories(t *testing.T) {
+	dir := t.TempDir()
+	trajDir := filepath.Join(dir, "trajectories")
+	if err := os.MkdirAll(trajDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	yamlA := "name: traj_a\nsteps:\n  - name: s1\n    run: echo a\n"
+	if err := os.WriteFile(filepath.Join(trajDir, "traj_a.yaml"), []byte(yamlA), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	schedPath := filepath.Join(dir, "schedule.json")
+
+	// Valid load (with padded name trimmed).
+	schedOK := &schema.Schedule{
+		Jobs: []schema.ScheduledJob{{
+			Job: "job1",
+			Steps: []schema.ScheduledStep{{
+				Step: 1,
+				Tasks: []schema.ScheduledTask{
+					{InstanceID: "inst-a", Image: "img:a", Trajectory: " traj_a "},
+					{InstanceID: "inst-c", Image: "img:c"},
+				},
+			}},
+		}},
+	}
+	got, err := loadScheduleTrajectories(schedPath, schedOK, map[string]string{"K": "V"}, nil)
+	if err != nil {
+		t.Fatalf("loadScheduleTrajectories() error = %v", err)
+	}
+	if len(got) != 1 || got["traj_a"] == nil {
+		t.Fatalf("got = %v, want only traj_a", got)
+	}
+	if got["traj_a"].Vars["K"] != "V" {
+		t.Fatalf("Vars[K] = %q, want V", got["traj_a"].Vars["K"])
+	}
+
+	// Missing file when trajectories/ exists must fail loudly.
+	schedMissing := &schema.Schedule{
+		Jobs: []schema.ScheduledJob{{
+			Job: "job1",
+			Steps: []schema.ScheduledStep{{
+				Step: 1,
+				Tasks: []schema.ScheduledTask{
+					{InstanceID: "inst-a", Image: "img:a", Trajectory: "traj_a"},
+					{InstanceID: "inst-b", Image: "img:b", Trajectory: "missing_traj"},
+				},
+			}},
+		}},
+	}
+	if _, err := loadScheduleTrajectories(schedPath, schedMissing, nil, nil); err == nil || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing sibling file err = %v, want os.ErrNotExist", err)
+	}
+
+	// Mismatched YAML name field must fail loudly.
+	yamlBadName := "name: other_name\nsteps:\n  - name: s1\n    run: echo other\n"
+	if err := os.WriteFile(filepath.Join(trajDir, "mismatch.yaml"), []byte(yamlBadName), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	schedMismatch := &schema.Schedule{
+		Jobs: []schema.ScheduledJob{{
+			Job: "job1",
+			Steps: []schema.ScheduledStep{{
+				Step:  1,
+				Tasks: []schema.ScheduledTask{{InstanceID: "inst-m", Image: "img:m", Trajectory: "mismatch"}},
+			}},
+		}},
+	}
+	if _, err := loadScheduleTrajectories(schedPath, schedMismatch, nil, nil); err == nil || !strings.Contains(err.Error(), `has name "other_name", want "mismatch"`) {
+		t.Fatalf("mismatched name err = %v, want name mismatch error", err)
+	}
+
+	// Unreadable file must preserve permission denied (not "no file or built-in trajectory").
+	if os.Geteuid() != 0 {
+		noReadPath := filepath.Join(trajDir, "secret.yaml")
+		if err := os.WriteFile(noReadPath, []byte("name: secret\nsteps:\n  - name: s1\n    run: echo s\n"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(noReadPath, 0o644) })
+		schedNoRead := &schema.Schedule{
+			Jobs: []schema.ScheduledJob{{
+				Job: "job1",
+				Steps: []schema.ScheduledStep{{
+					Step:  1,
+					Tasks: []schema.ScheduledTask{{InstanceID: "inst-s", Image: "img:s", Trajectory: "secret"}},
+				}},
+			}},
+		}
+		if _, err := loadScheduleTrajectories(schedPath, schedNoRead, nil, nil); err == nil || !strings.Contains(strings.ToLower(err.Error()), "permission denied") {
+			t.Fatalf("unreadable file err = %v, want permission denied", err)
+		}
+	}
+
+	// Reject path traversal even when trajectories/ directory does NOT exist.
+	noDir := t.TempDir()
+	noDirSchedPath := filepath.Join(noDir, "schedule.json")
+	badSched := &schema.Schedule{
+		Jobs: []schema.ScheduledJob{{
+			Job: "job1",
+			Steps: []schema.ScheduledStep{{
+				Step:  1,
+				Tasks: []schema.ScheduledTask{{InstanceID: "inst-x", Image: "img:x", Trajectory: "../escape"}},
+			}},
+		}},
+	}
+	if _, err := loadScheduleTrajectories(noDirSchedPath, badSched, nil, nil); err == nil || !strings.Contains(err.Error(), "invalid path") {
+		t.Fatalf("bad trajectory name without trajectories/ dir err = %v, want invalid path error", err)
+	}
+
+	// Missing trajectories/ directory logs one warning and returns nil.
+	var warnBuf bytes.Buffer
+	warnLog := slog.New(slog.NewJSONHandler(&warnBuf, nil))
+	resolveSched := &schema.Schedule{
+		Jobs: []schema.ScheduledJob{{
+			Job: "job1",
+			Steps: []schema.ScheduledStep{{
+				Step: 1,
+				Tasks: []schema.ScheduledTask{
+					{InstanceID: "inst-1", Image: "img:1", Trajectory: "swebench-gold"},
+					{InstanceID: "inst-2", Image: "img:2", Trajectory: "swebench-gold"},
+				},
+			}},
+		}},
+	}
+	gotNil, err := loadScheduleTrajectories(noDirSchedPath, resolveSched, nil, warnLog)
+	if err != nil {
+		t.Fatalf("missing trajectories/ dir err = %v, want nil", err)
+	}
+	if gotNil != nil {
+		t.Fatalf("missing trajectories/ dir map = %v, want nil", gotNil)
+	}
+	if !strings.Contains(warnBuf.String(), "swebench-gold") || !strings.Contains(warnBuf.String(), `"tasks":2`) {
+		t.Fatalf("expected warning with tasks=2 and first_trajectory=swebench-gold, got:\n%s", warnBuf.String())
+	}
+}
+
+type recordingRunBackend struct {
+	mu   sync.Mutex
+	runs []string
+}
+
+func (b *recordingRunBackend) Create(_ context.Context, _, _ string) (swebench.Sandbox, error) {
+	return &recordingRunSandbox{b: b}, nil
+}
+func (b *recordingRunBackend) Delete(_ context.Context, _ string) error { return nil }
+
+type recordingRunSandbox struct {
+	b *recordingRunBackend
+}
+
+func (s *recordingRunSandbox) Run(_ context.Context, command string, _ time.Duration) (swebench.Result, error) {
+	s.b.mu.Lock()
+	s.b.runs = append(s.b.runs, command)
+	s.b.mu.Unlock()
+	return swebench.Result{ExitCode: 0, Stdout: "ok\n"}, nil
+}
+func (s *recordingRunSandbox) WriteFile(_ context.Context, _ string, _ []byte, _ fs.FileMode) error {
+	return nil
+}
+func (s *recordingRunSandbox) Suspend(_ context.Context) error { return nil }
+func (s *recordingRunSandbox) Delete(_ context.Context) error  { return nil }
+
+// TestSL21RunCmdConvertTracePerTaskReplay checks SL-21 end-to-end through the
+// CLI: convert-trace writes schedule.json + trajectories/*.yaml, and runCmd
+// with -schedule replays each task's own commands.
+func TestSL21RunCmdConvertTracePerTaskReplay(t *testing.T) {
+	const digestA = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const digestB = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	dir := t.TempDir()
+	tracePath := filepath.Join(dir, "trace.jsonl")
+	outDir := filepath.Join(dir, "converted")
+	t0 := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	exitZero := 0
+	rawEvents := []schema.TraceEvent{
+		{SchemaVersion: schema.SchemaVersion, TS: t0, Job: "j", Step: 1, Env: "env-a", Image: "reg/img-a@" + digestA, Op: "create", DurMS: 10, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: t0.Add(time.Second), Job: "j", Step: 1, Env: "env-a", Op: "exec", Command: []string{"sh", "-c", "echo task-a-cmd"}, DurMS: 5, Exit: &exitZero, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: t0.Add(2 * time.Second), Job: "j", Step: 1, Env: "env-b", Image: "reg/img-b@" + digestB, Op: "create", DurMS: 10, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: t0.Add(3 * time.Second), Job: "j", Step: 1, Env: "env-b", Op: "exec", Command: []string{"sh", "-c", "echo task-b-cmd"}, DurMS: 5, Exit: &exitZero, OK: true},
+	}
+	var traceBuf bytes.Buffer
+	enc := json.NewEncoder(&traceBuf)
+	for _, ev := range rawEvents {
+		if err := enc.Encode(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(tracePath, traceBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := convertTraceCmd([]string{"-in", tracePath, "-out", outDir, "-job", "j"}); err != nil {
+		t.Fatalf("convertTraceCmd: %v", err)
+	}
+
+	rb := &recordingRunBackend{}
+	testBackendOverride = rb
+	t.Cleanup(func() { testBackendOverride = nil })
+
+	eventsPath := filepath.Join(dir, "events.jsonl")
+	err := runCmd([]string{
+		"-dataset", filepath.Join(outDir, "instances.jsonl"),
+		"-mode", "steps",
+		"-schedule", filepath.Join(outDir, "schedule.json"),
+		"-trajectory", filepath.Join(outDir, "trajectory.yaml"),
+		"-width", "2",
+		"-run-id", "sl21-e2e",
+		"-out", eventsPath,
+	})
+	if err != nil {
+		t.Fatalf("runCmd: %v", err)
+	}
+	counts := map[string]int{}
+	for _, cmd := range rb.runs {
+		counts[cmd]++
+	}
+	if counts["echo task-a-cmd"] != 1 || counts["echo task-b-cmd"] != 1 {
+		t.Fatalf("expected task-a-cmd and task-b-cmd once each, got %v", counts)
+	}
+	raw, err := os.ReadFile(eventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"schedule_trajectories":"2"`) {
+		t.Fatalf("run event missing schedule_trajectories=2:\n%s", raw)
+	}
+}
+
+// TestSL23RunCmdScheduleTrajectorySetAndDryRun checks SL-23: -set keys read
+// only by per-task trajectories are accepted, and broken templates in per-task
+// trajectories fail -dry-run.
+func TestSL23RunCmdScheduleTrajectorySetAndDryRun(t *testing.T) {
+	const digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, "instances.jsonl")
+	if err := os.WriteFile(manifest, []byte(`{"kind":"command","instance_id":"inst-a","image":"reg/a@`+digest+`","command":"true"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	globalTraj := filepath.Join(dir, "global.yaml")
+	if err := os.WriteFile(globalTraj, []byte("name: global\nsteps:\n  - name: s1\n    run: echo global\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	trajDir := filepath.Join(dir, "trajectories")
+	if err := os.MkdirAll(trajDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sched := schema.Schedule{
+		SchemaVersion: schema.SchemaVersion,
+		ScenarioName:  "sl23",
+		Jobs: []schema.ScheduledJob{{
+			Job:        "j",
+			ParkPolicy: schema.ParkDelete,
+			Steps: []schema.ScheduledStep{{
+				Step: 1,
+				Tasks: []schema.ScheduledTask{{
+					InstanceID: "inst-a",
+					Image:      "reg/a@" + digest,
+					Trajectory: "task-a",
+				}},
+			}},
+		}},
+	}
+	schedBytes, err := json.Marshal(sched)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schedPath := filepath.Join(dir, "schedule.json")
+	if err := os.WriteFile(schedPath, schedBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. -set WHO=me used only by sibling trajectories/task-a.yaml succeeds in -dry-run.
+	goodPerTask := "name: task-a\nsteps:\n  - name: s1\n    run: echo {{var \"WHO\" \"dflt\"}}\n"
+	if err := os.WriteFile(filepath.Join(trajDir, "task-a.yaml"), []byte(goodPerTask), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runCmd([]string{
+		"-dataset", manifest,
+		"-mode", "steps",
+		"-schedule", schedPath,
+		"-trajectory", globalTraj,
+		"-set", "WHO=me",
+		"-dry-run",
+	}); err != nil {
+		t.Fatalf("-set WHO=me on sibling trajectory failed -dry-run: %v", err)
+	}
+
+	// 2. Broken template {{.NoSuchField}} in sibling trajectories/task-a.yaml fails -dry-run.
+	badPerTask := "name: task-a\nsteps:\n  - name: s1\n    run: echo {{.NoSuchField}}\n"
+	if err := os.WriteFile(filepath.Join(trajDir, "task-a.yaml"), []byte(badPerTask), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runCmd([]string{
+		"-dataset", manifest,
+		"-mode", "steps",
+		"-schedule", schedPath,
+		"-trajectory", globalTraj,
+		"-dry-run",
+	}); err == nil || !strings.Contains(err.Error(), "NoSuchField") {
+		t.Fatalf("broken sibling template in -dry-run err = %v, want error naming NoSuchField", err)
 	}
 }

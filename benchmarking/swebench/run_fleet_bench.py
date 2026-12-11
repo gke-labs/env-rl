@@ -79,6 +79,7 @@ LOADER_LABEL_KEYS = frozenset({
     "width",
     "images",
     "trajectory",
+    "schedule_trajectories",
     "tasks_per_image",
     "rollouts",
     "steps",

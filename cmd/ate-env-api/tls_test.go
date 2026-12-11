@@ -53,26 +53,24 @@ const apiServerName = "ate-env-api.test"
 
 // runAsMain runs main with the flags of GO_ATE_ENV_API_ARGS when the test
 // binary is the child that startMain or exitMain started, and reports
-// whether it did. With GO_ATE_ENV_API_NO_AUTHZ_POLICY_CHECK it runs main
-// without the start check of CA-32 (see startMainWithoutAuthzPolicyCheck).
+// whether it did.
 func runAsMain() bool {
 	if os.Getenv("GO_WANT_ATE_ENV_API_MAIN") != "1" {
 		return false
 	}
 	flag.CommandLine = flag.NewFlagSet("ate-env-api", flag.ExitOnError)
 	os.Args = strings.Split(os.Getenv("GO_ATE_ENV_API_ARGS"), "\n")
-	serveAPI(os.Getenv("GO_ATE_ENV_API_NO_AUTHZ_POLICY_CHECK") != "1")
+	main()
 	return true
 }
 
-func mainCommand(ctx context.Context, t *testing.T, args []string, env ...string) *exec.Cmd {
+func mainCommand(ctx context.Context, t *testing.T, args []string) *exec.Cmd {
 	t.Helper()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+t.Name()+"$")
 	cmd.Env = append(os.Environ(),
 		"GO_WANT_ATE_ENV_API_MAIN=1",
 		"GO_ATE_ENV_API_ARGS="+strings.Join(append([]string{"ate-env-api"}, args...), "\n"),
 	)
-	cmd.Env = append(cmd.Env, env...)
 	return cmd
 }
 
@@ -96,23 +94,8 @@ var listeningRE = regexp.MustCompile(`listening on (\S+) \(TLS`)
 // logs the address it listens on. The child is killed when the test ends.
 func startMain(t *testing.T, args ...string) *mainProcess {
 	t.Helper()
-	return startMainEnv(t, nil, args...)
-}
-
-// startMainWithoutAuthzPolicyCheck is startMain without the start check of
-// CA-32, which refuses -tls-client-ca-file without -authz-policy-file. The
-// tests of the mTLS authenticator use it to reach MCP and the port proxy as
-// an mtls: principal, which a policy refuses until plan PR Z2 (CA-41).
-func startMainWithoutAuthzPolicyCheck(t *testing.T, args ...string) *mainProcess {
-	t.Helper()
-	return startMainEnv(t, []string{"GO_ATE_ENV_API_NO_AUTHZ_POLICY_CHECK=1"}, args...)
-}
-
-// startMainEnv is startMain with env added to the child's environment.
-func startMainEnv(t *testing.T, env []string, args ...string) *mainProcess {
-	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	cmd := mainCommand(ctx, t, args, env...)
+	cmd := mainCommand(ctx, t, args)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -157,12 +140,6 @@ func startMainEnv(t *testing.T, env []string, args ...string) *mainProcess {
 // plane first.
 func exitMain(t *testing.T, args ...string) string {
 	t.Helper()
-	return exitMainEnv(t, nil, args...)
-}
-
-// exitMainEnv is exitMain with env added to the child's environment.
-func exitMainEnv(t *testing.T, env []string, args ...string) string {
-	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +158,7 @@ func exitMainEnv(t *testing.T, env []string, args ...string) string {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	cmd := mainCommand(ctx, t, append([]string{"-ateapi=" + lis.Addr().String()}, args...), env...)
+	cmd := mainCommand(ctx, t, append([]string{"-ateapi=" + lis.Addr().String()}, args...))
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() != nil {
 		t.Fatalf("main kept running with %q; output:\n%s", args, out)
