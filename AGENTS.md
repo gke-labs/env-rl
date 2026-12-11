@@ -82,7 +82,8 @@ tools, and Python fleet scheduling. See [README.md](./README.md) and
   daemons (not enforced; `GET /healthz` is exempt from auth). `apiservice.Authorizer` owns the
   `-authz-policy-file` check; each gRPC method served by `(*Server).Register` needs an entry in
   `authzRules` (enforced by `TestCA8EveryMethodHasAuthzEntry`) that reuses its handler's atespace
-  resolver (not enforced).
+  resolver (not enforced), and `WrapMCP` and `AuthorizePortProxy` enforce the policy on MCP and the
+  port proxy.
 - `cmd/ate-env-guest` (`init_linux.go`, `sidecar.go`) owns PID 1 reaping and sidecars, and
   `guest/process.Tracker` owns subprocess lifecycle; callers invoke `Tracker` methods and must not
   manage children directly; because PID 1's `wait4(-1, WNOHANG)` loop reaps orphans, and non-PTY

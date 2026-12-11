@@ -33,17 +33,18 @@
 // port.
 //
 // Trust model: without Options.Authenticate, the proxy does not authenticate
-// callers. Whoever can reach the listener it is served on can reach any TCP
-// port of any actor the router serves in the atespaces Options.Atespaces
-// allows (all of them when it is empty), including actors that ate-env did not
-// create: Substrate actors carry no label that tells them apart, thus a
-// dedicated atespace is the boundary. With Authenticate, a caller must present
-// the API's bearer token in EnvAuthorizationHeader or Authorization, or a
-// verified client certificate, and the token does not reach the daemon. A
-// WebSocket client that cannot set headers presents a port capability instead
-// (see CapabilityUser). A request with a client certificate presents no other
-// API credential, and its Authorization belongs to the daemon. Either way, a
-// daemon behind it must authenticate its own clients. The path form and the
+// callers (when Options.Authorize is set, it authorizes them as "anonymous").
+// Without Authorize, whoever can reach the listener it is served on can reach
+// any TCP port of any actor the router serves in the atespaces
+// Options.Atespaces allows (all of them when it is empty), including actors
+// that ate-env did not create: Substrate actors carry no label that tells them
+// apart, thus a dedicated atespace is the boundary. With Authenticate, a caller
+// must present the API's bearer token in EnvAuthorizationHeader or
+// Authorization, or a verified client certificate, and the token does not reach
+// the daemon. A WebSocket client that cannot set headers presents a port
+// capability instead (see CapabilityUser). A request with a client certificate
+// presents no other API credential, and its Authorization belongs to the
+// daemon. Either way, a daemon behind it must authenticate its own clients. The path form and the
 // hostname form refuse requests that a browser sends from another origin (see
 // Options.TrustedOrigins), so a web page cannot drive a daemon through a
 // port-forwarded listener.
@@ -209,10 +210,11 @@ type Options struct {
 	// the daemon. An error refuses the request with 401, thus an API
 	// credential never reaches a daemon.
 	CheckForwardedAuthorization func(value string) error
-	// Authorize, when set next to Authenticate, checks the principal that
-	// Authenticate or AuthenticateCapability returned on the target's
-	// atespace, after the caller check and before Atespaces, any wake and
-	// any dial. An error refuses the request with 403 and its message.
+	// Authorize, when set, checks the principal that Authenticate or
+	// AuthenticateCapability returned (or "anonymous" when Authenticate is
+	// nil) on the target's atespace, after the caller check and before
+	// Atespaces, any wake and any dial. An error refuses the request with
+	// 403 and its message.
 	Authorize func(principal, atespace string) error
 
 	// Wake, when set, wakes an environment and returns nil once its guest
@@ -230,7 +232,7 @@ type Options struct {
 
 	// Atespaces, when set, are the only atespaces whose environments the
 	// proxy forwards to; a request that names another gets 403, after
-	// Authenticate. Empty means any atespace the router serves.
+	// Authenticate and Authorize. Empty means any atespace the router serves.
 	// DefaultAtespace is not implied: list it to serve requests that name
 	// no atespace.
 	Atespaces []string
@@ -707,10 +709,15 @@ func (p *Proxy) inScope(w http.ResponseWriter, t target) bool {
 	return false
 }
 
+// principalAnonymous is the principal passed to Options.Authorize when
+// Options.Authenticate is nil (matching apiservice.PrincipalAnonymous).
+const principalAnonymous = "anonymous"
+
 // authenticate checks the caller with Options.Authenticate, or a port
 // capability with Options.AuthenticateCapability, and records in t which
 // header to drop upstream. It answers 401 and returns false when the check
-// fails, and 403 when Options.Authorize refuses the caller's principal.
+// fails, and 403 when Options.Authorize refuses the caller's principal
+// (using principalAnonymous when Options.Authenticate is nil).
 func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, t *target) bool {
 	capability, hasCapability, ambiguous := capabilityCredential(r)
 	if ambiguous {
@@ -725,42 +732,41 @@ func (p *Proxy) authenticate(w http.ResponseWriter, r *http.Request, t *target) 
 		// whether or not the proxy checks it.
 		t.dropAuthorization = true
 	}
-	if p.opts.Authenticate == nil {
-		return true
-	}
-	hasCert := r.TLS != nil && len(r.TLS.PeerCertificates) > 0
-	var principal string
-	var err error
-	switch credential := r.Header.Get(EnvAuthorizationHeader); {
-	case hasCert && len(r.Header.Values(EnvAuthorizationHeader)) > 0:
-		// A client certificate is the request's only API credential.
-		err = errOneCredential
-	case credential != "":
-		principal, err = p.opts.Authenticate(r, credential)
-	case hasCapability:
-		if hasCert || p.opts.AuthenticateCapability == nil || !isWebSocketUpgrade(r) {
-			err = errCapability
-		} else {
-			principal, err = p.opts.AuthenticateCapability(capability, t.atespace, t.id, t.port)
+	principal := principalAnonymous
+	if p.opts.Authenticate != nil {
+		hasCert := r.TLS != nil && len(r.TLS.PeerCertificates) > 0
+		var err error
+		switch credential := r.Header.Get(EnvAuthorizationHeader); {
+		case hasCert && len(r.Header.Values(EnvAuthorizationHeader)) > 0:
+			// A client certificate is the request's only API credential.
+			err = errOneCredential
+		case credential != "":
+			principal, err = p.opts.Authenticate(r, credential)
+		case hasCapability:
+			if hasCert || p.opts.AuthenticateCapability == nil || !isWebSocketUpgrade(r) {
+				err = errCapability
+			} else {
+				principal, err = p.opts.AuthenticateCapability(capability, t.atespace, t.id, t.port)
+			}
+		case hasCert:
+			principal, err = p.opts.Authenticate(r, "")
+		default:
+			t.dropAuthorization = true
+			principal, err = p.opts.Authenticate(r, r.Header.Get("Authorization"))
 		}
-	case hasCert:
-		principal, err = p.opts.Authenticate(r, "")
-	default:
-		t.dropAuthorization = true
-		principal, err = p.opts.Authenticate(r, r.Header.Get("Authorization"))
-	}
-	if err == nil && !t.dropAuthorization && p.opts.CheckForwardedAuthorization != nil {
-		err = p.checkForwarded(r)
-	}
-	if err != nil {
-		if status.Code(err) == codes.Internal {
-			http.Error(w, status.Convert(err).Message(), http.StatusInternalServerError)
+		if err == nil && !t.dropAuthorization && p.opts.CheckForwardedAuthorization != nil {
+			err = p.checkForwarded(r)
+		}
+		if err != nil {
+			if status.Code(err) == codes.Internal {
+				http.Error(w, status.Convert(err).Message(), http.StatusInternalServerError)
+				return false
+			}
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "missing or invalid bearer token; send it in "+EnvAuthorizationHeader+
+				" or Authorization", http.StatusUnauthorized)
 			return false
 		}
-		w.Header().Set("WWW-Authenticate", "Bearer")
-		http.Error(w, "missing or invalid bearer token; send it in "+EnvAuthorizationHeader+
-			" or Authorization", http.StatusUnauthorized)
-		return false
 	}
 	if p.opts.Authorize != nil {
 		if err := p.opts.Authorize(principal, t.atespace); err != nil {

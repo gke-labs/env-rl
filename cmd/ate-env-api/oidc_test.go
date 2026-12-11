@@ -250,12 +250,12 @@ func TestCA27MainRefusesBadOIDCConfig(t *testing.T) {
 		return
 	}
 	dir := t.TempDir()
-	env := []string{"GO_ATE_ENV_API_NO_AUTHZ_POLICY_CHECK=1"}
+	policy := testcerts.WriteFile(t, dir, "policy.yaml", []byte(defaultTestAuthzPolicy))
 	for name, path := range map[string]string{
 		"missing":     dir + "/missing.yaml",
 		"http issuer": testcerts.WriteFile(t, dir, "bad.yaml", []byte("jwtProviders:\n- {name: a, issuer: 'http://a', audiences: [x]}\n")),
 	} {
-		if out := exitMainEnv(t, env, "-listen=127.0.0.1:0", "-oidc-config-file="+path); !strings.Contains(out, "-oidc-config-file") {
+		if out := exitMain(t, "-listen=127.0.0.1:0", "-authz-policy-file="+policy, "-oidc-config-file="+path); !strings.Contains(out, "-oidc-config-file") {
 			t.Errorf("%s: output lacks -oidc-config-file:\n%s", name, out)
 		}
 	}
@@ -263,8 +263,8 @@ func TestCA27MainRefusesBadOIDCConfig(t *testing.T) {
 
 // TestCA33OIDCNeedsPolicy checks CA-33: main with -oidc-config-file and
 // without -authz-policy-file ends before it listens with an error that names
-// both flags, and starts with -authz-policy-file enforcing gRPC bindings and
-// CA-41's 403 on MCP and the port proxy.
+// both flags, and starts with -authz-policy-file enforcing bindings across
+// gRPC, MCP and the port proxy.
 func TestCA33OIDCNeedsPolicy(t *testing.T) {
 	if runAsMain() {
 		return
@@ -281,10 +281,10 @@ func TestCA33OIDCNeedsPolicy(t *testing.T) {
 	m := startAuthMainWithPolicy(t, policy, "-oidc-config-file="+cfg)
 	boundTok := iss.Sign(t, fakeoidc.RSAKey, idClaims(iss, nil))
 	checkRoutes(t, "bound OIDC with policy", callAuth(t, m.addr, m.tlsWith(t), map[string]string{"Authorization": "Bearer " + boundTok}),
-		map[string]string{"grpc": "OK", "mcp": "403", "port proxy header form": "403", "port proxy path form": "403", "port proxy hostname form": "403", "healthz": "200"})
+		wantAll(codes.OK, http.StatusOK))
 	unboundTok := iss.Sign(t, fakeoidc.RSAKey, idClaims(iss, map[string]any{"sub": "other"}))
 	checkRoutes(t, "unbound OIDC with policy", callAuth(t, m.addr, m.tlsWith(t), map[string]string{"Authorization": "Bearer " + unboundTok}),
-		map[string]string{"grpc": "PermissionDenied", "mcp": "403", "port proxy header form": "403", "port proxy path form": "403", "port proxy hostname form": "403", "healthz": "200"})
+		wantAll(codes.PermissionDenied, http.StatusForbidden))
 }
 
 // startOIDCPortProxy starts main with -oidc-config-file for a new issuer,

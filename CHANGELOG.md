@@ -80,17 +80,21 @@ user needs to know across them.
   (docs/plans/caller-auth, CA-5, CA-14, CA-32).
 - `ate-env-api -authz-policy-file` binds principals (`token:static`,
   `anonymous`, `mtls:<SPIFFE ID>`, `oidc:<provider>:<sub>`, with a `*` prefix
-  form for `mtls:` and `oidc:`) to atespaces. With it, each gRPC call needs a
-  binding of its principal and the atespace its handler acts in, else
-  `PermissionDenied` before any control-plane or router call; `GetServerInfo`
-  and `ListPlacementDomains` without a template or atespace need a principal
-  that one binding names; an atespace or guest `x-env-id` that is not a DNS
-  label gets `InvalidArgument`; and a method missing from the check's table is
-  denied. MCP and the port proxy answer 403 to `mtls:` and `oidc:` principals
-  until they check the policy. The file reloads on change, and a change that
-  fails to validate keeps the last valid policy. Without the file nothing
-  changes. `GET /healthz` needs no credential (docs/plans/caller-auth, CA-7,
-  CA-8, CA-11, CA-20, CA-28 to CA-31, CA-36, CA-38, CA-40, CA-41).
+  form for `mtls:` and `oidc:`) to atespaces. With it, each gRPC call, MCP
+  request and port-proxy request (header, path and hostname forms, with port
+  capabilities authorized as `token:static` on each use and `anonymous` when no
+  authenticator is set) needs a binding of its principal and the atespace it
+  acts in, else `PermissionDenied` or 403 before `-port-proxy-atespaces`,
+  `-list-environments-atespaces`, any control-plane call, wake or router dial.
+  `GetServerInfo` and `ListPlacementDomains` without a template or atespace need
+  a principal that one binding names. An atespace, guest `x-env-id`, or MCP `id`
+  or `atespace` (also after `%2F` unescaping) that is not a DNS label gets
+  `InvalidArgument` or 400 before the policy lookup. A gRPC method missing from
+  the check's table is denied. The file reloads on change: open gRPC streams and
+  port-proxy WebSockets stay open until they end, and a change that fails to
+  validate keeps the last valid policy. Without the file nothing changes.
+  `GET /healthz` needs no credential (docs/plans/caller-auth, CA-7 to CA-11,
+  CA-20, CA-28 to CA-31, CA-36, CA-38 to CA-40; replaces CA-41).
 - `ate_env_e2b` works against an `ate-env-api` that serves TLS. For an
   `https://` `SUBSTRATE_ENV_API`, its gRPC channel and its own envd requests
   (`/health`, `/init`, the root check) read `SUBSTRATE_ENV_TLS_CA_FILE`,

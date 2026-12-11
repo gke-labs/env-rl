@@ -348,10 +348,12 @@ Key non-obvious points:
 1. **Client to `ate-env-api`**: `internal/hostcheck` protects local browser port-forwarding against
    DNS rebinding across HTTP endpoints (`/healthz`, MCP, port proxy). `apiservice.Authenticator`
    gives each gRPC, MCP and port-proxy request a principal: `token:static` for the constant-time
-   checked token of `-auth-token-file`, `mtls:<SPIFFE ID>` for a client certificate of
-   `-tls-client-ca-file`, `oidc:<provider>:<sub>` for an ID token of a provider of
-   `-oidc-config-file` (`apiservice.OIDCAuth`), and `anonymous` on gRPC and MCP without an
-   authenticator (`GET /healthz` is exempt from auth).
+   checked token of `-auth-token-file` (and port capabilities), `mtls:<SPIFFE ID>` for a client
+   certificate of `-tls-client-ca-file`, `oidc:<provider>:<sub>` for an ID token of a provider of
+   `-oidc-config-file` (`apiservice.OIDCAuth`), and `anonymous` without an authenticator
+   (`GET /healthz` is exempt from auth). With `-authz-policy-file`, `apiservice.Authorizer` checks
+   principal-to-atespace bindings across gRPC, MCP and the port proxy before any control-plane call,
+   wake or router dial.
 2. **`ate-env-api` to Substrate control plane**: Authenticated using optional Kubernetes
    ServiceAccount projected bearer tokens (`-ateapi-token-file`).
 3. **`ate-env-api` to actors**: Routed through `atenet` over mTLS using SPIFFE client certificates.
