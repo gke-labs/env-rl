@@ -234,6 +234,18 @@ var LoaderLabelKeys = []string{
 	"park_each", "placement", "task_order", "domain_width", "create_width", "adopt", "wake_width",
 }
 
+func (c *Config) hasReadSteps() bool {
+	if c.Trajectory.HasReadSteps() {
+		return true
+	}
+	for _, t := range c.Trajectories {
+		if t.HasReadSteps() {
+			return true
+		}
+	}
+	return false
+}
+
 // labels describes the run for its run event.
 func (c *Config) labels() map[string]string {
 	l := map[string]string{
@@ -435,6 +447,11 @@ func (c *Config) validate() error {
 	}
 	if c.Trajectory == nil {
 		c.Trajectory = c.Trajectories[0]
+	}
+	if c.hasReadSteps() && c.Backend != nil {
+		if rf, ok := c.Backend.(ReadFileCapability); !ok || !rf.SupportsReadFile() {
+			return fmt.Errorf("trajectory contains read steps, but backend %T does not support ReadFile", c.Backend)
+		}
 	}
 	switch c.TaskOrder {
 	case "", TaskOrderImage, TaskOrderRound:

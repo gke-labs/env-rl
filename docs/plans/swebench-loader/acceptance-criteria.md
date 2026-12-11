@@ -3,8 +3,8 @@
 Status: describes `main` at `1fce588c`. `SL-1` to `SL-4` are met (#401). `SL-5` to `SL-7` are met
 (#52). `SL-8` to `SL-10` are met (#54). `SL-11` to `SL-12` are met (#53). `SL-13` to `SL-15` are met
 (#66). `SL-16` is met (#81). `SL-17` is met (#82). `SL-18` is met (#100). `SL-19` to `SL-20` are met
-(#112). `SL-21` to `SL-23` are met (#169). Each criterion names the tests that check it on every
-pull request (the Go job's `go test -race ./...`).
+(#112). `SL-21` to `SL-23` are met (#169). `SL-24` to `SL-25` are met (#170). Each criterion names
+the tests that check it on every pull request (the Go job's `go test -race ./...`).
 
 Status values: **open** (planned, no pull request), **PR** (an open pull request meets it), **met**
 (on `main`, with the tests named).
@@ -14,7 +14,7 @@ Status values: **open** (planned, no pull request), **PR** (an open pull request
 `swebench-loader run`
 ([internal/benchmarking/swebench/run.go](../../../internal/benchmarking/swebench/run.go)) drives
 simulated evaluation and reinforcement-learning step workloads against `ate-env-api` or Substrate.
-This file covers ten behaviors:
+This file covers eleven behaviors:
 
 1. Retrying a failed suspend during the step loop's park (`SL-1` to `SL-4`).
 2. Capping concurrent cold starts in the step loop with `-create-width` (`SL-5` to `SL-7`).
@@ -35,6 +35,8 @@ This file covers ten behaviors:
    (`SL-19` to `SL-20`, gap 4 of the [threat model](../../security/threat-model.md)).
 10. Loading and honoring per-task `ScheduledTask.Trajectory` files from sibling
     `trajectories/<name>.yaml` in `-schedule` runs (`SL-21` to `SL-23`).
+11. Replaying traced `read` steps (`Step.Read`) and start-to-start step pacing
+    (`Trajectory.PaceStartToStart`) (`SL-24` to `SL-25`).
 
 `SL-1` to `SL-10` and `SL-13` to `SL-15` apply to the step loop: `-mode steps` without `-strategy`
 and without the working-set flags (`-schedule`, `-tasks-per-step`, `-group-size`, `-step-pause`,
@@ -72,3 +74,5 @@ of a task (`isTransient`).
 | SL-21 | In `swebench-loader run -schedule schedule.json`, when a sibling `trajectories/` directory exists next to `schedule.json`, each task with a non-empty `ScheduledTask.Trajectory` (trimmed of surrounding whitespace) runs `trajectories/<name>.yaml` instead of the global `-trajectory`, while tasks with an empty name fall back to `-trajectory`. When per-task trajectories are loaded, the `run` event records `schedule_trajectories` in `Labels` (`LoaderLabelKeys` includes it so `report -arm` keeps per-task replays apart from single-trajectory runs).                                                                                                                                                                                                                                                | met (#169) | `TestSL21ScheduledRunHonorsPerTaskTrajectory`, `TestSL21RunCmdConvertTracePerTaskReplay`                                                                                                                                                               |
 | SL-22 | Schedule task trajectory names containing `/`, `\`, or `..` fail before the run whether or not `trajectories/` exists. When `trajectories/` exists, a missing sibling `<name>.yaml`, an unreadable file (preserving OS errors such as `EACCES`), or a YAML whose `name:` differs from `<name>` fails before the run. When `trajectories/` does not exist (such as `resolve` schedules) or a task's named trajectory is not in `TrajectoriesByName`, execution falls back to `-trajectory` and logs one warning naming the task count and first unresolved trajectory name.                                                                                                                                                                                                                                        | met (#169) | `TestSL21ScheduledRunHonorsPerTaskTrajectory`, `TestSL22LoadScheduleTrajectories`                                                                                                                                                                      |
 | SL-23 | `swebench-loader run -schedule` loads sibling per-task trajectories before `-set` variable validation, grading checks (`RequireGrading`), and `-dry-run` template rendering, so `-set` keys read only by per-task trajectories are accepted and broken per-task templates fail `-dry-run`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | met (#169) | `TestSL23RunCmdScheduleTrajectorySetAndDryRun`                                                                                                                                                                                                         |
+| SL-24 | A trajectory step may set `read: {path: ...}` (mutually exclusive with `run` and `write`; `read.path` is required and rendered through `text/template`; `reward`, `expect_exit`, and `phase` are refused). `EnvBackend` and `DirectSubstrateBackend` execute `read` steps via `FileReader.ReadFile`. `swebench-loader run` (`-backend agent-sandbox` or any `Backend` without `ReadFileCapability`) and `swebench-loader render-plan` refuse trajectories with `read` steps before starting any sandbox. | met (#170) | `TestSL21ReadStepValidationAndRender`, `TestSL21RenderPlanRefusesReadAndPaceStartToStart`, `TestSL21ValidateReadFileDriverAndBackend`, `TestConvertTraceSafeReplayWritesAndReadFile` |
+| SL-25 | When `Trajectory.PaceStartToStart` is `true`, `replay` subtracts the prior step's actual execution duration from `Step.Think` (clamping at `0` so slow commands do not double-count think sleeps or burst), recording actual slept time in `llm_think_ms`. When `false` (default), `Step.Think` sleeps unchanged. `swebench-loader render-plan` refuses trajectories with `pace_start_to_start: true`. | met (#170) | `TestSL21RenderPlanRefusesReadAndPaceStartToStart`, `TestSL22ConvertTracePaceStartToStart` |

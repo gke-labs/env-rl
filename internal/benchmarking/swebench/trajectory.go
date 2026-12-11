@@ -432,6 +432,22 @@ func (t *Trajectory) HasReward() bool {
 	return false
 }
 
+// HasReadSteps reports whether t contains any Step.Read action in Setup,
+// Reset, or Steps.
+func (t *Trajectory) HasReadSteps() bool {
+	if t == nil {
+		return false
+	}
+	for _, list := range [][]Step{t.Setup, t.Reset, t.Steps} {
+		for _, s := range list {
+			if s.Read != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Render evaluates every template in the trajectory against in and returns
 // the concrete copy to replay. The original is not modified.
 func (t *Trajectory) Render(in Instance) (*Trajectory, error) {

@@ -104,11 +104,38 @@ instance's FAIL_TO_PASS and PASS_TO_PASS tests, the same rules the harness
 applies. Neither the script's nor the test command's exit code is the
 verdict: unrelated tests in the same files fail routinely. A healthy run
 rewards every task and a drop in reward rate is a correctness regression.
-`python3 -m pytest benchmarking/swebench/tests` covers the grader. Steps carry think times, the
-simulated policy latency between commands. A run step may set `phase: grade` (the only value) to
-mark the test run: `run_fleet_bench.py` passes it to `SandboxHandle.exec`, which records the step
-in `ate_env_client_grade_seconds`. `swebench-gold` sets it on `run_tests`, not on the log parser
-that decides the reward. A trajectory that names no phase records its reward step as grade.
+`python3 -m pytest benchmarking/swebench/tests` covers the grader. Steps carry think times, the simulated policy latency between commands, and
+may be `run`, `write`, or `read` (`read: {path: ...}`, requiring a Substrate
+backend that implements `FileReader`; `-backend agent-sandbox` and
+`render-plan` refuse `read` steps before the run starts). A trajectory may
+also set `pace_start_to_start: true` (refused by `render-plan`) so replay
+subtracts the prior step's wall duration from `think` (clamped at 0) instead
+of sleeping unconditionally after slow commands; under `pace_start_to_start`,
+the `llm_think_ms` metric on `task` events records the actual time slept
+rather than the raw trace think interval. A run step may set `phase: grade`
+(the only value) to mark the test run: `run_fleet_bench.py` passes it to
+`SandboxHandle.exec`, which records the step in
+`ate_env_client_grade_seconds`. `swebench-gold` sets it on `run_tests`, not on
+the log parser that decides the reward. A trajectory that names no phase
+records its reward step as grade.
+
+`swebench-loader convert-trace` accepts one or more trace shards via
+repeatable `-in` flags, positional file arguments, directories of `*.jsonl`
+shards, or globs (trying literal paths first, deduplicating by cleaned
+absolute path, and rejecting duplicate events across shards). Two opt-in flags
+(also accepted on `run -convert-trace`) improve replayability of real RL
+traces:
+
+- `-safe-replay-writes`: redirects synthetic `write_file` payloads whose
+  cleaned path is outside `/tmp/` to `/tmp/replay-write-<sha256[:12]>.bin`
+  (remapping subsequent `read_file` calls for the same path; note that this
+  moves the write onto `/tmp`'s filesystem), removes standalone destructive
+  `/r2e_tests` hide/restore commands while keeping compound commands that also
+  perform other work (logging a warning), and guards `/r2e_tests` symlink
+  restoration before `run_tests.sh`. Transformation counts are printed to
+  stderr and written to `convert-stats.json` in the output directory.
+- `-pace-start-to-start`: records start-to-start intervals in `Step.Think` and
+  sets `pace_start_to_start: true` on emitted trajectories.
 
 ## What is measured
 

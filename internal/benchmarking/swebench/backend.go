@@ -64,6 +64,16 @@ type FileReader interface {
 	ReadFile(ctx context.Context, path string) ([]byte, error)
 }
 
+// ReadFileCapability is an optional interface implemented by Backends whose
+// Sandboxes implement FileReader. Backends that do not advertise true are
+// refused before a run starts when any trajectory contains Step.Read actions.
+type ReadFileCapability interface {
+	SupportsReadFile() bool
+}
+
+// SupportsReadFile reports that EnvBackend sandboxes implement FileReader.
+func (*EnvBackend) SupportsReadFile() bool { return true }
+
 // ModeSuspender is an optional interface implemented by Sandboxes that can
 // choose between synchronous and asynchronous checkpoint durability.
 type ModeSuspender interface {

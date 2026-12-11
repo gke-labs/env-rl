@@ -2848,8 +2848,10 @@ func TestResolveTraceInputPaths(t *testing.T) {
 	dir := t.TempDir()
 	a := filepath.Join(dir, "a.jsonl")
 	b := filepath.Join(dir, "b.jsonl")
+	withComma := filepath.Join(dir, "with,comma.jsonl")
+	withBracket := filepath.Join(dir, "with[1].jsonl")
 	ignored := filepath.Join(dir, "notes.txt")
-	for _, p := range []string{a, b, ignored} {
+	for _, p := range []string{a, b, withComma, withBracket, ignored} {
 		if err := os.WriteFile(p, []byte("{}\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -2858,14 +2860,99 @@ func TestResolveTraceInputPaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve dir: %v", err)
 	}
-	if !reflect.DeepEqual(gotDir, []string{a, b}) {
-		t.Fatalf("resolve dir = %v, want [%s %s]", gotDir, a, b)
+	wantAll := []string{a, b, withComma, withBracket}
+	sort.Strings(wantAll)
+	if !reflect.DeepEqual(gotDir, wantAll) {
+		t.Fatalf("resolve dir = %v, want %v", gotDir, wantAll)
 	}
-	gotGlob, err := resolveTraceInputPaths([]string{filepath.Join(dir, "*.jsonl")})
+	// Literal paths with commas or brackets work directly.
+	gotLit, err := resolveTraceInputPaths([]string{withComma, withBracket})
+	if err != nil {
+		t.Fatalf("resolve literal comma/bracket paths: %v", err)
+	}
+	if !reflect.DeepEqual(gotLit, []string{withComma, withBracket}) {
+		t.Fatalf("resolve literal = %v, want [%s %s]", gotLit, withComma, withBracket)
+	}
+	// Dedup normalizes paths (dir//a.jsonl == dir/a.jsonl).
+	gotDedup, err := resolveTraceInputPaths([]string{a, dir + "//a.jsonl"})
+	if err != nil {
+		t.Fatalf("resolve dedup: %v", err)
+	}
+	if !reflect.DeepEqual(gotDedup, []string{a}) {
+		t.Fatalf("resolve dedup = %v, want [%s]", gotDedup, a)
+	}
+	gotGlob, err := resolveTraceInputPaths([]string{filepath.Join(dir, "?.jsonl")})
 	if err != nil {
 		t.Fatalf("resolve glob: %v", err)
 	}
 	if !reflect.DeepEqual(gotGlob, []string{a, b}) {
 		t.Fatalf("resolve glob = %v, want [%s %s]", gotGlob, a, b)
+	}
+}
+
+func TestConvertTraceAndRunCLIFlags(t *testing.T) {
+	dir := t.TempDir()
+	t0 := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
+	exitZero := 0
+	ms := func(d int) time.Time { return t0.Add(time.Duration(d) * time.Millisecond) }
+
+	writeTrace := func(name string, evs []schema.TraceEvent) string {
+		p := filepath.Join(dir, name)
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		for _, ev := range evs {
+			if err := enc.Encode(ev); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	trPath := writeTrace("trace,1[a].jsonl", []schema.TraceEvent{
+		{SchemaVersion: schema.SchemaVersion, TS: ms(5), Job: "j", Step: 1, Env: "e1", Op: "write_file", Path: "/testbed/x.py", Bytes: 16, DurMS: 5, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(35), Job: "j", Step: 1, Env: "e1", Op: "read_file", Path: "/testbed/x.py", Bytes: 16, DurMS: 5, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(75), Job: "j", Step: 1, Env: "e1", Op: "exec", Command: []string{"bash", "-c", "bash run_tests.sh"}, DurMS: 10, Exit: &exitZero, OK: true},
+	})
+
+	// 1. convert-trace with -safe-replay-writes and -pace-start-to-start.
+	out1 := filepath.Join(dir, "out1")
+	if err := convertTraceCmd([]string{"-in", trPath, "-out", out1, "-safe-replay-writes", "-pace-start-to-start"}); err != nil {
+		t.Fatalf("convertTraceCmd: %v", err)
+	}
+	loaded, err := swebench.LoadTrajectory(filepath.Join(out1, "trajectory.yaml"))
+	if err != nil {
+		t.Fatalf("LoadTrajectory: %v", err)
+	}
+	if !loaded.PaceStartToStart {
+		t.Fatal("expected PaceStartToStart=true from -pace-start-to-start flag")
+	}
+	if loaded.Steps[0].Write == nil || !strings.HasPrefix(loaded.Steps[0].Write.Path, "/tmp/replay-write-") {
+		t.Fatalf("expected redirected write path from -safe-replay-writes, got %+v", loaded.Steps[0].Write)
+	}
+
+	// 2. run -convert-trace accepts -safe-replay-writes and -pace-start-to-start.
+	out2 := filepath.Join(dir, "out2")
+	if err := runCmd([]string{"-convert-trace", trPath, "-trace-out", out2, "-safe-replay-writes", "-pace-start-to-start"}); err != nil {
+		t.Fatalf("runCmd -convert-trace with new flags: %v", err)
+	}
+	loaded2, err := swebench.LoadTrajectory(filepath.Join(out2, "trajectory.yaml"))
+	if err != nil {
+		t.Fatalf("LoadTrajectory(out2): %v", err)
+	}
+	if !loaded2.PaceStartToStart || !strings.HasPrefix(loaded2.Steps[0].Write.Path, "/tmp/replay-write-") {
+		t.Fatalf("runCmd -convert-trace did not forward flags: pace=%v write=%+v", loaded2.PaceStartToStart, loaded2.Steps[0].Write)
+	}
+
+	// 3. run -backend agent-sandbox -dry-run refuses a trajectory with read steps (SL-21).
+	err = runCmd([]string{
+		"-dataset", filepath.Join(out1, "instances.jsonl"),
+		"-trajectory", filepath.Join(out1, "trajectory.yaml"),
+		"-backend", "agent-sandbox",
+		"-dry-run",
+	})
+	if err == nil || !strings.Contains(err.Error(), "ReadFile") {
+		t.Fatalf("runCmd -backend agent-sandbox with read step err = %v, want ReadFile refusal", err)
 	}
 }

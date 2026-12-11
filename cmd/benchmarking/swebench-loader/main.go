@@ -886,33 +886,39 @@ func assetsCmd(args []string, w io.Writer) error {
 	return nil
 }
 
+type stringListFlag []string
+
+func (f *stringListFlag) String() string { return strings.Join(*f, ",") }
+
+func (f *stringListFlag) Set(v string) error {
+	if v != "" {
+		*f = append(*f, v)
+	}
+	return nil
+}
+
 func convertTraceCmd(args []string) error {
 	files, rest := leadingFiles(args)
 	fs := flag.NewFlagSet("convert-trace", flag.ContinueOnError)
 	var (
-		in               = fs.String("in", "", "Input trace.jsonl path, comma-separated paths, glob, or directory of *.jsonl shards (or pass positional arguments).")
-		traceFlag        = fs.String("convert-trace", "", "Alias for -in: input trace.jsonl path, glob, or directory.")
+		inFlags          stringListFlag
+		traceFlags       stringListFlag
 		outDir           = fs.String("out", "", "Output directory for schedule.json, placement.json, trajectory.yaml, and instances.jsonl.")
 		traceOutFlag     = fs.String("trace-out", "", "Alias for -out: output directory for converted trace artifacts.")
 		scenarioName     = fs.String("scenario", "", "Scenario name for converted schedule.json.")
 		defaultJob       = fs.String("job", "", "Default job name when trace events omit job.")
 		defaultImage     = fs.String("default-image", "", "Default pinned digest image when trace events omit image.")
-		safeReplayWrites = fs.Bool("safe-replay-writes", false, "Redirect synthetic write_file payloads outside /tmp/ to /tmp/replay-write-<hash>.bin and preserve /r2e_tests for real test replay.")
+		safeReplayWrites = fs.Bool("safe-replay-writes", false, "Redirect synthetic write_file payloads outside /tmp/ to /tmp/replay-write-<hash>.bin, remove standalone destructive /r2e_tests hide/restore commands (preserving compound commands), and guard the /r2e_tests symlink before run_tests.sh.")
 		paceStartToStart = fs.Bool("pace-start-to-start", false, "Record start-to-start inter-step intervals in Step.Think and enable Trajectory.PaceStartToStart so replay subtracts prior step execution duration.")
 	)
+	fs.Var(&inFlags, "in", "Input trace.jsonl path, directory of *.jsonl shards, or glob (repeatable; or pass positional arguments).")
+	fs.Var(&traceFlags, "convert-trace", "Alias for -in (repeatable).")
 	if err := fs.Parse(rest); err != nil {
 		return err
 	}
 	var specs []string
-	for _, flagVal := range []string{*in, *traceFlag} {
-		if flagVal != "" {
-			for _, part := range strings.Split(flagVal, ",") {
-				if trimmed := strings.TrimSpace(part); trimmed != "" {
-					specs = append(specs, trimmed)
-				}
-			}
-		}
-	}
+	specs = append(specs, inFlags...)
+	specs = append(specs, traceFlags...)
 	specs = append(specs, files...)
 	specs = append(specs, fs.Args()...)
 	if len(specs) == 0 {
@@ -939,23 +945,63 @@ func convertTraceCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	return trace.WriteConvertedArtifacts(targetDir, conv)
+	if err := trace.WriteConvertedArtifacts(targetDir, conv); err != nil {
+		return err
+	}
+	if *safeReplayWrites || conv.Stats.Any() {
+		fmt.Fprintf(os.Stderr, "convert-trace safe-replay stats: redirected_writes=%d removed_destructive_ops=%d kept_compound_r2e_ops=%d guarded_run_tests_ops=%d\n",
+			conv.Stats.RedirectedWrites, conv.Stats.RemovedDestructiveOps, conv.Stats.KeptCompoundR2EOps, conv.Stats.GuardedRunTestsOps)
+		if conv.Stats.KeptCompoundR2EOps > 0 {
+			fmt.Fprintf(os.Stderr, "warning: %d compound command(s) mixed /r2e_tests hide/restore with other work and were kept (not removed)\n",
+				conv.Stats.KeptCompoundR2EOps)
+		}
+	}
+	return nil
 }
 
 func resolveTraceInputPaths(specs []string) ([]string, error) {
 	var paths []string
 	seen := make(map[string]bool)
 	add := func(p string) {
-		if !seen[p] {
-			seen[p] = true
-			paths = append(paths, p)
+		key := filepath.Clean(p)
+		if abs, err := filepath.Abs(key); err == nil {
+			key = abs
+		}
+		if !seen[key] {
+			seen[key] = true
+			paths = append(paths, filepath.Clean(p))
 		}
 	}
 	for _, spec := range specs {
-		if strings.ContainsAny(spec, "*?[") {
-			matches, err := filepath.Glob(spec)
-			if err != nil {
-				return nil, fmt.Errorf("trace input glob %q: %w", spec, err)
+		// Always try the literal path first so filenames containing commas or
+		// glob metacharacters (e.g. with,comma.jsonl or with[1].jsonl) work.
+		info, err := os.Stat(spec)
+		if err == nil {
+			if info.IsDir() {
+				entries, rerr := os.ReadDir(spec)
+				if rerr != nil {
+					return nil, fmt.Errorf("read trace directory %s: %w", spec, rerr)
+				}
+				var found int
+				for _, e := range entries {
+					if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
+						continue
+					}
+					add(filepath.Join(spec, e.Name()))
+					found++
+				}
+				if found == 0 {
+					return nil, fmt.Errorf("trace directory %s contains no .jsonl files", spec)
+				}
+				continue
+			}
+			add(spec)
+			continue
+		}
+		if errors.Is(err, os.ErrNotExist) && strings.ContainsAny(spec, "*?[") {
+			matches, gerr := filepath.Glob(spec)
+			if gerr != nil {
+				return nil, fmt.Errorf("trace input glob %q: %w", spec, gerr)
 			}
 			if len(matches) == 0 {
 				return nil, fmt.Errorf("trace input glob %q matched no files", spec)
@@ -966,29 +1012,7 @@ func resolveTraceInputPaths(specs []string) ([]string, error) {
 			}
 			continue
 		}
-		info, err := os.Stat(spec)
-		if err != nil {
-			return nil, fmt.Errorf("open trace %s: %w", spec, err)
-		}
-		if info.IsDir() {
-			entries, err := os.ReadDir(spec)
-			if err != nil {
-				return nil, fmt.Errorf("read trace directory %s: %w", spec, err)
-			}
-			var found int
-			for _, e := range entries {
-				if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
-					continue
-				}
-				add(filepath.Join(spec, e.Name()))
-				found++
-			}
-			if found == 0 {
-				return nil, fmt.Errorf("trace directory %s contains no .jsonl files", spec)
-			}
-			continue
-		}
-		add(spec)
+		return nil, fmt.Errorf("open trace %s: %w", spec, err)
 	}
 	return paths, nil
 }
@@ -1111,6 +1135,8 @@ func runCmd(args []string) (retErr error) {
 		validate         = fs.Bool("validate", false, "Evaluate Validity Rules 1-7 after the run and fail if invalid.")
 		convertTrace     = fs.String("convert-trace", "", "Convert a trace.jsonl file into schedule.json and trajectory.yaml before running (or exit if -dataset is omitted).")
 		traceOut         = fs.String("trace-out", "", "Output directory for -convert-trace artifacts.")
+		safeReplayWrites = fs.Bool("safe-replay-writes", false, "With -convert-trace: redirect synthetic write_file payloads outside /tmp/ to /tmp/replay-write-<hash>.bin, remove standalone destructive /r2e_tests ops, and guard run_tests.sh.")
+		paceStartToStart = fs.Bool("pace-start-to-start", false, "With -convert-trace: record start-to-start inter-step intervals and enable Trajectory.PaceStartToStart.")
 		keep             = fs.Bool("keep", false, "Leave the environments in place when the run ends.")
 		adopt            = fs.Bool("adopt", false, "steps: start on the parked environments a previous run of the same -run-id left behind with -keep (ate-env-api only). Existing environments wake on step 1 and missing ones are created. Needs a suspend park.")
 		dryRun           = fs.Bool("dry-run", false, "Load and render everything, print the plan and exit without touching the API.")
@@ -1202,7 +1228,14 @@ func runCmd(args []string) (retErr error) {
 		if targetDir == "" {
 			return fmt.Errorf("-trace-out is required with -convert-trace")
 		}
-		if err := convertTraceCmd([]string{"-in", *convertTrace, "-out", targetDir, "-job", *jobName}); err != nil {
+		ctArgs := []string{"-in", *convertTrace, "-out", targetDir, "-job", *jobName}
+		if *safeReplayWrites {
+			ctArgs = append(ctArgs, "-safe-replay-writes")
+		}
+		if *paceStartToStart {
+			ctArgs = append(ctArgs, "-pace-start-to-start")
+		}
+		if err := convertTraceCmd(ctArgs); err != nil {
 			return err
 		}
 		if *dataset == "" {
@@ -1399,6 +1432,16 @@ func runCmd(args []string) (retErr error) {
 		return err
 	}
 	if err := swebench.ValidateAdoptDriver(*backendFlag, *accessFlag, *adopt); err != nil {
+		return err
+	}
+	hasRead := false
+	for _, t := range trajs {
+		if t.HasReadSteps() {
+			hasRead = true
+			break
+		}
+	}
+	if err := swebench.ValidateReadFileDriver(*backendFlag, *accessFlag, hasRead); err != nil {
 		return err
 	}
 	// The placement plan is read and checked before -dry-run returns and

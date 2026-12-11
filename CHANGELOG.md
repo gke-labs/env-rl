@@ -7,6 +7,20 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `swebench-loader convert-trace` and trajectory replayability improvements
+  ([docs/plans/swebench-loader/acceptance-criteria.md](docs/plans/swebench-loader/acceptance-criteria.md),
+  `SL-24` to `SL-28`, #170): preserve POSIX `argv` quoting (including
+  single-element paths with spaces and empty args) and escape literal `{{`
+  braces for `text/template` rendering; support `Step.Read` (`read: {path}`)
+  over `FileReader` on Substrate backends (refused up front on
+  `-backend agent-sandbox` and `render-plan`); add opt-in `-safe-replay-writes`
+  (cleaning paths before `/tmp/` checks, preserving compound `/r2e_tests`
+  commands with warnings, and reporting stats to stderr and
+  `convert-stats.json`) and `-pace-start-to-start` (also available on
+  `run -convert-trace`, refused by `render-plan`); and accept multi-shard
+  inputs via repeatable `-in`, positional arguments, directories, or globs
+  (checking literal paths first, deduplicating by cleaned absolute path, naming
+  files on schema errors, and rejecting duplicate events across shards).
 - `bench prewarm -tls-ca-file` and `-tls-server-name` set the trust bundle
   and the expected server name of its client for an `https://` `-endpoint`, as
   in `swebench-loader`. Either flag with a plaintext `-endpoint` is an error
