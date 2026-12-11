@@ -23,6 +23,7 @@ import subprocess
 import time
 
 import pytest
+from ate_env_rl import RpcError
 
 from .conftest import IMAGE, SESSION_KEY
 from .fakes import FakeAteEnv, serve
@@ -273,8 +274,15 @@ def test_oh25_tls_variable_with_a_plaintext_api_url(agent_server, pki, tmp_path,
         assert not [r for r in caplog.records if "Error deleting environment" in r.getMessage()]
 
 
-def test_oh22_grpc_client_cache_respects_tls_env(agent_server, pki, tls_env, tmp_path, monkeypatch):
-    """OH-22: changing SUBSTRATE_ENV_TLS_SERVER_NAME does not reuse a cached gRPC channel opened
+def test_may_exist_after_excludes_value_error():
+    """ValueError (client-construction / TLS config refusal) fails before any server create."""
+    from ate_env_openhands.workspace import _may_exist_after
+
+    assert _may_exist_after(ValueError("bad tls")) is False
+
+
+def test_oh27_grpc_client_cache_respects_tls_env(agent_server, pki, tls_env, tmp_path, monkeypatch):
+    """OH-27: changing SUBSTRATE_ENV_TLS_SERVER_NAME does not reuse a cached gRPC channel opened
     with the earlier value."""
     state = FakeAteEnv(upstreams={8000: agent_server}, api_token="tok")
     with serve(state, tls=pki["server"]) as (api_url, state):
@@ -283,7 +291,7 @@ def test_oh22_grpc_client_cache_respects_tls_env(agent_server, pki, tls_env, tmp
         creates_before = len(state.creates)
         # Switch to a server name the certificate does not hold, without close_all().
         monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", "wrong.ate-env.svc")
-        with pytest.raises(Exception):
+        with pytest.raises(RpcError):
             make(api_url, state, tmp_path, api_token="tok", create_timeout=5, health_check_timeout=5)
         assert len(state.creates) == creates_before
 

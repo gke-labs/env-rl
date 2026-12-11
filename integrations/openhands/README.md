@@ -220,7 +220,10 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   `model_copy()`) reads the TLS files again. An open REST client keeps the certificates it opened
   with until `reset_client()`, and the shared gRPC client (cached per `(api_url, api_token,
   SUBSTRATE_ENV_TLS_*)`) keeps the files it opened with until `_runtime.close_all()` or process
-  exit. The SDK's event WebSocket does not (see [Limits](#limits)), so for a
+  exit. Each gRPC call looks up the shared client for the current `SUBSTRATE_ENV_TLS_*` values, so
+  changing them to an invalid configuration (or setting one on a plaintext `api_url`) while a
+  workspace is open causes later calls such as `cleanup()` to fail rather than reusing the old
+  channel. The SDK's event WebSocket does not read the variables (see [Limits](#limits)), so for a
   `RemoteConversation` reach ate-env-api under a name its certificate holds. Over a port-forward to
   a podcert deployment, write the servicedns trust bundle to `ca.pem` as in the
   [top-level README](../../README.md), then:
