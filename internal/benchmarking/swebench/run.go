@@ -234,6 +234,23 @@ var LoaderLabelKeys = []string{
 	"park_each", "placement", "task_order", "domain_width", "create_width", "adopt", "wake_width",
 }
 
+func (c *Config) hasReadSteps() bool {
+	if c.Trajectory.HasReadSteps() {
+		return true
+	}
+	for _, t := range c.Trajectories {
+		if t.HasReadSteps() {
+			return true
+		}
+	}
+	for _, t := range c.TrajectoriesByName {
+		if t.HasReadSteps() {
+			return true
+		}
+	}
+	return false
+}
+
 // labels describes the run for its run event.
 func (c *Config) labels() map[string]string {
 	l := map[string]string{
@@ -435,6 +452,11 @@ func (c *Config) validate() error {
 	}
 	if c.Trajectory == nil {
 		c.Trajectory = c.Trajectories[0]
+	}
+	if _, isPlaceholder := c.Backend.(noBackend); c.hasReadSteps() && c.Backend != nil && !isPlaceholder {
+		if rf, ok := c.Backend.(ReadFileCapability); !ok || !rf.SupportsReadFile() {
+			return fmt.Errorf("trajectory contains read steps, but backend %T does not support ReadFile", c.Backend)
+		}
 	}
 	switch c.TaskOrder {
 	case "", TaskOrderImage, TaskOrderRound:
@@ -1906,20 +1928,27 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 	ok := true
 	var reward *int
 	var totalThinkMS float64
+	var lastStepDur time.Duration
 	for _, s := range steps {
 		// No think time before the first command: it would land in the
 		// ttfi or wake measurement, and the "model" has nothing to think
 		// about before it has seen the environment.
 		if s.Think > 0 && !first {
-			thinkStart := time.Now()
-			select {
-			case <-ctx.Done():
-				ok = false
-			case <-time.After(time.Duration(s.Think)):
+			waitDur := time.Duration(s.Think)
+			if e.traj.PaceStartToStart && lastStepDur > 0 {
+				waitDur -= lastStepDur
 			}
-			totalThinkMS += ms(time.Since(thinkStart))
-			if !ok {
-				break
+			if waitDur > 0 {
+				thinkStart := time.Now()
+				select {
+				case <-ctx.Done():
+					ok = false
+				case <-time.After(waitDur):
+				}
+				totalThinkMS += ms(time.Since(thinkStart))
+				if !ok {
+					break
+				}
 			}
 		}
 		if first && fresh && r.createSem != nil && e.releaseCreateSem == nil {
@@ -1954,6 +1983,7 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 		}
 		res, attempts, err := r.doStep(ctx, e, s, first)
 		dur := time.Since(stepStart)
+		lastStepDur = dur
 		if first {
 			// ttfi: from the ask for a sandbox (the slot wait, then the
 			// claim) until the first command is issued; the command's own
@@ -2133,6 +2163,12 @@ func (r *runner) doStep(ctx context.Context, e *environment, s Step, first bool)
 		if s.Write != nil {
 			mode, _ := s.Write.FileMode()
 			err = e.sb.WriteFile(ctx, s.Write.Path, []byte(s.Write.Content), mode)
+		} else if s.Read != nil {
+			fr, ok := e.sb.(FileReader)
+			if !ok {
+				return Result{}, attempt, fmt.Errorf("sandbox backend does not support read_file step %q (%s)", s.Name, s.Read.Path)
+			}
+			_, err = fr.ReadFile(ctx, s.Read.Path)
 		} else {
 			timeout := time.Duration(s.Timeout)
 			if timeout <= 0 {

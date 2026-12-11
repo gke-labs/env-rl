@@ -296,3 +296,352 @@ func TestConvertTraceRejectsUnknownFieldsAndEmpty(t *testing.T) {
 		t.Fatal("expected DisallowUnknownFields error on unknown field in trace.jsonl")
 	}
 }
+
+func TestFormatTraceCommandPreservesBashCQuoting(t *testing.T) {
+	if got := formatTraceCommand([]string{"sh", "-c", "pytest -q"}); got != "pytest -q" {
+		t.Fatalf("sh -c unwrap = %q, want %q", got, "pytest -q")
+	}
+	got := formatTraceCommand([]string{"bash", "-c", "cd /testbed && pytest -k 'a b' | head -n 5"})
+	want := `bash -c 'cd /testbed && pytest -k '\''a b'\'' | head -n 5'`
+	if got != want {
+		t.Fatalf("bash -c format = %q, want %q", got, want)
+	}
+	// Single-element argv with spaces must be quoted for sh -c.
+	if got1 := formatTraceCommand([]string{"/dir with space/tool.sh"}); got1 != "'/dir with space/tool.sh'" {
+		t.Fatalf("1-element argv with space = %q, want quoted", got1)
+	}
+	// Empty argument must be preserved as ''.
+	if gotEmpty := formatTraceCommand([]string{"cmd", "", "arg"}); gotEmpty != "cmd '' arg" {
+		t.Fatalf("empty arg = %q, want %q", gotEmpty, "cmd '' arg")
+	}
+}
+
+func TestConvertTraceEscapesTemplateBraces(t *testing.T) {
+	t0 := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
+	exitZero := 0
+	rawEvents := []schema.TraceEvent{
+		{SchemaVersion: schema.SchemaVersion, TS: t0, Job: "j", Step: 1, Env: "e1", Op: "write_file", Path: "/tmp/{{.Foo}}/w.txt", Bytes: 4, DurMS: 1, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: t0.Add(2 * time.Millisecond), Job: "j", Step: 1, Env: "e1", Op: "read_file", Path: "/tmp/{{.Foo}}/w.txt", Bytes: 4, DurMS: 1, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: t0.Add(5 * time.Millisecond), Job: "j", Step: 1, Env: "e1", Op: "exec", Command: []string{"bash", "-c", "echo '{{.Foo}}' && python3 -c 'print(f\"{{x}}\")'"}, DurMS: 2, Exit: &exitZero, OK: true},
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	for _, ev := range rawEvents {
+		if err := enc.Encode(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	conv, err := ConvertTrace(&buf, ConvertOptions{})
+	if err != nil {
+		t.Fatalf("ConvertTrace: %v", err)
+	}
+	artDir := t.TempDir()
+	if err := WriteConvertedArtifacts(artDir, conv); err != nil {
+		t.Fatalf("WriteConvertedArtifacts: %v", err)
+	}
+	loaded, err := swebench.LoadTrajectory(filepath.Join(artDir, "trajectory.yaml"))
+	if err != nil {
+		t.Fatalf("LoadTrajectory: %v", err)
+	}
+	rendered, err := loaded.Render(conv.Instances[0])
+	if err != nil {
+		t.Fatalf("Render trajectory with {{ braces failed: %v", err)
+	}
+	if rendered.Steps[0].Write == nil || rendered.Steps[0].Write.Path != "/tmp/{{.Foo}}/w.txt" {
+		t.Fatalf("rendered Write.Path = %+v, want /tmp/{{.Foo}}/w.txt", rendered.Steps[0].Write)
+	}
+	if rendered.Steps[1].Read == nil || rendered.Steps[1].Read.Path != "/tmp/{{.Foo}}/w.txt" {
+		t.Fatalf("rendered Read.Path = %+v, want /tmp/{{.Foo}}/w.txt", rendered.Steps[1].Read)
+	}
+	want := formatTraceCommand(rawEvents[2].Command)
+	if rendered.Steps[2].Run != want {
+		t.Fatalf("rendered Run = %q, want %q", rendered.Steps[2].Run, want)
+	}
+}
+
+type readTrackingSandbox struct {
+	chainFakeSandbox
+	readPaths []string
+	stepDelay time.Duration
+}
+
+func (s *readTrackingSandbox) ReadFile(_ context.Context, path string) ([]byte, error) {
+	s.backend.mu.Lock()
+	s.readPaths = append(s.readPaths, path)
+	s.backend.mu.Unlock()
+	return []byte("ok"), nil
+}
+
+func (s *readTrackingSandbox) Run(ctx context.Context, command string, timeout time.Duration) (swebench.Result, error) {
+	if s.stepDelay > 0 {
+		time.Sleep(s.stepDelay)
+	}
+	return s.chainFakeSandbox.Run(ctx, command, timeout)
+}
+
+type readTrackingBackend struct {
+	*chainFakeBackend
+	stepDelay time.Duration
+	lastSB    *readTrackingSandbox
+}
+
+func (*readTrackingBackend) SupportsReadFile() bool { return true }
+
+func (b *readTrackingBackend) Create(_ context.Context, id, image string) (swebench.Sandbox, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	sb := &readTrackingSandbox{
+		chainFakeSandbox: chainFakeSandbox{id: id, image: image, backend: b.chainFakeBackend},
+		stepDelay:        b.stepDelay,
+	}
+	b.live[id] = &sb.chainFakeSandbox
+	b.lastSB = sb
+	return sb, nil
+}
+
+// TestConvertTraceSafeReplayWritesAndReadFile checks SL-25 (execution of
+// Step.Read via FileReader) as well as -safe-replay-writes redirection,
+// cleaned-path read remapping, compound /r2e_tests preservation, symlink
+// guarding, and convert-stats.json writing (including zero-count overwrites).
+func TestConvertTraceSafeReplayWritesAndReadFile(t *testing.T) {
+	t0 := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
+	exitZero := 0
+	ms := func(d int) time.Time { return t0.Add(time.Duration(d) * time.Millisecond) }
+
+	rawEvents := []schema.TraceEvent{
+		{SchemaVersion: schema.SchemaVersion, TS: ms(5), Job: "qwen", Step: 1, Env: "env-1", Op: "create", DurMS: 5, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(10), Job: "qwen", Step: 1, Env: "env-1", Op: "exec", Command: []string{"bash", "-c", "tar -czf /tmp/r2e_tests.tar.gz /r2e_tests && rm -rf /r2e_tests"}, DurMS: 5, Exit: &exitZero, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(20), Job: "qwen", Step: 1, Env: "env-1", Op: "write_file", Path: "/tmp/../testbed/app.py", Bytes: 32, DurMS: 5, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(30), Job: "qwen", Step: 1, Env: "env-1", Op: "read_file", Path: "/testbed/app.py", Bytes: 32, DurMS: 5, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(31), Job: "qwen", Step: 1, Env: "env-1", Op: "read_file", Path: "/testbed/sub/../app.py", Bytes: 32, DurMS: 2, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(35), Job: "qwen", Step: 1, Env: "env-1", Op: "exec", Command: []string{"bash", "-c", "tar czf /tmp/r2e_tests.tar.gz /r2e_tests && bash run_tests.sh"}, DurMS: 5, Exit: &exitZero, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(40), Job: "qwen", Step: 1, Env: "env-1", Op: "exec", Command: []string{"bash", "-c", "bash /testbed/run_tests.sh"}, DurMS: 5, Exit: &exitZero, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(45), Job: "qwen", Step: 1, Env: "env-1", Op: "delete", DurMS: 5, OK: true},
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	for _, ev := range rawEvents {
+		if err := enc.Encode(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	conv, err := ConvertTrace(&buf, ConvertOptions{
+		ScenarioName:     "qwen-safe",
+		SafeReplayWrites: true,
+	})
+	if err != nil {
+		t.Fatalf("ConvertTrace failed: %v", err)
+	}
+	if conv.Stats.RedirectedWrites != 1 || conv.Stats.RemovedDestructiveOps != 1 || conv.Stats.KeptCompoundR2EOps != 1 || conv.Stats.GuardedRunTestsOps != 2 {
+		t.Fatalf("unexpected stats: %+v", conv.Stats)
+	}
+	if len(conv.Stats.KeptCompoundOps) != 1 || conv.Stats.KeptCompoundOps[0].Trajectory != "qwen-s1-env-1" || conv.Stats.KeptCompoundOps[0].Step != "step-4-run" {
+		t.Fatalf("KeptCompoundOps = %+v, want [{qwen-s1-env-1 step-4-run}]", conv.Stats.KeptCompoundOps)
+	}
+	// Verify convert-stats.json is written by WriteConvertedArtifacts.
+	artDir := t.TempDir()
+	if err := WriteConvertedArtifacts(artDir, conv); err != nil {
+		t.Fatalf("WriteConvertedArtifacts: %v", err)
+	}
+	statsRaw, err := os.ReadFile(filepath.Join(artDir, "convert-stats.json"))
+	if err != nil || !strings.Contains(string(statsRaw), `"removed_destructive_ops": 1`) {
+		t.Fatalf("convert-stats.json err=%v content=%s", err, string(statsRaw))
+	}
+
+	// Verify -safe-replay-writes with all counts at zero still writes (and overwrites) convert-stats.json.
+	var zeroBuf bytes.Buffer
+	_ = json.NewEncoder(&zeroBuf).Encode(schema.TraceEvent{
+		SchemaVersion: schema.SchemaVersion, TS: ms(10), Job: "qwen", Step: 1, Env: "env-z", Op: "exec", Command: []string{"sh", "-c", "true"}, DurMS: 5, Exit: &exitZero, OK: true,
+	})
+	zeroConv, err := ConvertTrace(&zeroBuf, ConvertOptions{SafeReplayWrites: true})
+	if err != nil {
+		t.Fatalf("ConvertTrace(zero safe stats): %v", err)
+	}
+	if err := WriteConvertedArtifacts(artDir, zeroConv); err != nil {
+		t.Fatalf("WriteConvertedArtifacts(zero safe stats): %v", err)
+	}
+	zeroStatsRaw, err := os.ReadFile(filepath.Join(artDir, "convert-stats.json"))
+	if err != nil {
+		t.Fatalf("read overwritten convert-stats.json: %v", err)
+	}
+	var decodedStats ConvertStats
+	if err := json.Unmarshal(zeroStatsRaw, &decodedStats); err != nil {
+		t.Fatalf("unmarshal zero convert-stats.json: %v", err)
+	}
+	if decodedStats.Any() {
+		t.Fatalf("expected all-zero convert-stats.json overwriting stale file, got %+v", decodedStats)
+	}
+
+	traj := conv.Representative
+	// Standalone destructive r2e_tests command skipped; compound tar+run_tests kept; total 5 steps: write, read, cleaned read, compound run, run.
+	if len(traj.Steps) != 5 {
+		t.Fatalf("got %d steps, want 5 (write, read, cleaned read, compound run, run): %+v", len(traj.Steps), traj.Steps)
+	}
+	if traj.Steps[0].Write == nil || !strings.HasPrefix(traj.Steps[0].Write.Path, "/tmp/replay-write-") {
+		t.Fatalf("step 0 write path = %+v, want /tmp/replay-write-* (cleaned from /tmp/../testbed/app.py)", traj.Steps[0].Write)
+	}
+	if traj.Steps[1].Read == nil || traj.Steps[1].Read.Path != traj.Steps[0].Write.Path {
+		t.Fatalf("step 1 read = %+v, want redirected path %s", traj.Steps[1].Read, traj.Steps[0].Write.Path)
+	}
+	if traj.Steps[2].Read == nil || traj.Steps[2].Read.Path != traj.Steps[0].Write.Path {
+		t.Fatalf("step 2 cleaned read = %+v, want redirected path %s", traj.Steps[2].Read, traj.Steps[0].Write.Path)
+	}
+	if !strings.Contains(traj.Steps[3].Run, "run_tests.sh") {
+		t.Fatalf("step 3 compound command should be preserved, got %q", traj.Steps[3].Run)
+	}
+	if !strings.Contains(traj.Steps[4].Run, "ln -sfn /testbed/r2e_tests /r2e_tests") || !strings.Contains(traj.Steps[4].Run, "bash -c 'bash /testbed/run_tests.sh'") {
+		t.Fatalf("step 4 run = %q, want /r2e_tests symlink guard (ln -sfn) + quoted bash -c", traj.Steps[4].Run)
+	}
+
+	// Execute end-to-end through swebench.Run to confirm ReadFile steps execute cleanly.
+	be := &readTrackingBackend{chainFakeBackend: newChainFakeBackend()}
+	var evBuf bytes.Buffer
+	sum, err := swebench.Run(context.Background(), swebench.Config{
+		RunID:         "safe-read-test",
+		Instances:     conv.Instances,
+		Trajectory:    traj,
+		Backend:       be,
+		Recorder:      swebench.NewRecorder(&evBuf),
+		Mode:          swebench.ModeEval,
+		TasksPerImage: 1,
+		Width:         1,
+	})
+	if err != nil || sum.Failed != 0 || sum.Rewarded != 1 {
+		t.Fatalf("swebench.Run failed: err=%v sum=%+v", err, sum)
+	}
+	if be.lastSB == nil || len(be.lastSB.readPaths) != 2 || be.lastSB.readPaths[0] != traj.Steps[0].Write.Path || be.lastSB.readPaths[1] != traj.Steps[0].Write.Path {
+		t.Fatalf("readPaths = %v, want [%s %s]", be.lastSB.readPaths, traj.Steps[0].Write.Path, traj.Steps[0].Write.Path)
+	}
+}
+
+// TestSL28ConvertTracePaceStartToStart checks SL-28.
+func TestSL28ConvertTracePaceStartToStart(t *testing.T) {
+	t0 := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
+	exitZero := 0
+	ms := func(d int) time.Time { return t0.Add(time.Duration(d) * time.Millisecond) }
+
+	// Step 1: starts at 0ms, ends at 10ms (dur=10ms).
+	// Step 2: starts at 60ms, ends at 70ms (dur=10ms). Start-to-start interval = 60ms.
+	rawEvents := []schema.TraceEvent{
+		{SchemaVersion: schema.SchemaVersion, TS: ms(10), Job: "j", Step: 1, Env: "e1", Op: "exec", Command: []string{"sh", "-c", "echo 1"}, DurMS: 10, Exit: &exitZero, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(70), Job: "j", Step: 1, Env: "e1", Op: "exec", Command: []string{"sh", "-c", "echo 2"}, DurMS: 10, Exit: &exitZero, OK: true},
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	for _, ev := range rawEvents {
+		_ = enc.Encode(ev)
+	}
+	conv, err := ConvertTrace(&buf, ConvertOptions{PaceStartToStart: true})
+	if err != nil {
+		t.Fatalf("ConvertTrace failed: %v", err)
+	}
+	if !conv.Representative.PaceStartToStart {
+		t.Fatal("expected PaceStartToStart=true on converted trajectory")
+	}
+	if got := time.Duration(conv.Representative.Steps[1].Think); got != 60*time.Millisecond {
+		t.Fatalf("step 2 Think = %v, want 60ms start-to-start", got)
+	}
+
+	// Simulate slow step execution (50ms per Run): with PaceStartToStart, sleep is
+	// max(0, 60ms - 50ms) = 10ms, so total task wall time is ~110ms rather than 160ms.
+	be := &readTrackingBackend{chainFakeBackend: newChainFakeBackend(), stepDelay: 50 * time.Millisecond}
+	var evBuf bytes.Buffer
+	start := time.Now()
+	sum, err := swebench.Run(context.Background(), swebench.Config{
+		RunID:         "pace-s2s",
+		Instances:     conv.Instances,
+		Trajectory:    conv.Representative,
+		Backend:       be,
+		Recorder:      swebench.NewRecorder(&evBuf),
+		Mode:          swebench.ModeEval,
+		TasksPerImage: 1,
+		Width:         1,
+	})
+	elapsed := time.Since(start)
+	if err != nil || sum.Failed != 0 {
+		t.Fatalf("Run failed: err=%v sum=%+v", err, sum)
+	}
+	if elapsed >= 150*time.Millisecond {
+		t.Fatalf("elapsed = %v, expected <150ms (start-to-start pacing should subtract prior step duration)", elapsed)
+	}
+}
+
+func TestConvertTraceFilesMergesShards(t *testing.T) {
+	t0 := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC)
+	exitZero := 0
+	ms := func(d int) time.Time { return t0.Add(time.Duration(d) * time.Millisecond) }
+
+	dir := t.TempDir()
+	writeShard := func(name string, evs []schema.TraceEvent) string {
+		p := filepath.Join(dir, name)
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		for _, ev := range evs {
+			if err := enc.Encode(ev); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// Shard 1 has later event for env-1 (same eventStart=ms(5) as shard 2's
+	// write, but later end TS=ms(20)) + later job "job-late"; Shard 2 has
+	// earlier event for env-1 (TS=ms(10), DurMS=5 -> eventStart=ms(5)) +
+	// earlier job "job-early" at TS=ms(4).
+	s1 := writeShard("shard-1.jsonl", []schema.TraceEvent{
+		{SchemaVersion: schema.SchemaVersion, TS: ms(40), Job: "qwen", Step: 1, Env: "env-1", Op: "exec", Command: []string{"sh", "-c", "pytest"}, DurMS: 10, Exit: &exitZero, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(20), Job: "qwen", Step: 1, Env: "env-1", Op: "exec", Command: []string{"sh", "-c", "echo second"}, DurMS: 15, Exit: &exitZero, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(50), Job: "job-late", Step: 1, Env: "env-2", Op: "exec", Command: []string{"sh", "-c", "echo hi"}, DurMS: 5, Exit: &exitZero, OK: true},
+	})
+	s2 := writeShard("shard-2.jsonl", []schema.TraceEvent{
+		{SchemaVersion: schema.SchemaVersion, TS: ms(10), Job: "qwen", Step: 1, Env: "env-1", Op: "write_file", Path: "/tmp/a.txt", Bytes: 12, DurMS: 5, OK: true},
+		{SchemaVersion: schema.SchemaVersion, TS: ms(4), Job: "job-early", Step: 1, Env: "env-0", Op: "exec", Command: []string{"sh", "-c", "echo early"}, DurMS: 1, Exit: &exitZero, OK: true},
+	})
+	emptyShard := filepath.Join(dir, "empty.jsonl")
+	if err := os.WriteFile(emptyShard, []byte(" \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	conv, err := ConvertTraceFiles([]string{s1, emptyShard, s2}, ConvertOptions{ScenarioName: "merged"})
+	if err != nil {
+		t.Fatalf("ConvertTraceFiles failed: %v", err)
+	}
+	if len(conv.Instances) != 3 {
+		t.Fatalf("got %d instances, want 3 across shards", len(conv.Instances))
+	}
+	// Cross-shard merge sort must order jobs chronologically (job-early before qwen before job-late).
+	if len(conv.Schedule.Jobs) != 3 || conv.Schedule.Jobs[0].Job != "job-early" || conv.Schedule.Jobs[1].Job != "qwen" || conv.Schedule.Jobs[2].Job != "job-late" {
+		t.Fatalf("Schedule.Jobs order = %+v, want [job-early, qwen, job-late]", conv.Schedule.Jobs)
+	}
+	traj1 := conv.Trajectories["qwen-s1-env-1"]
+	if traj1 == nil || len(traj1.Steps) != 3 {
+		t.Fatalf("env-1 merged trajectory = %+v, want 3 steps (write, echo second, pytest)", traj1)
+	}
+	// When two events share the exact same eventStart (ms(5)), merge sort orders earlier end TS (ms(10) write) before later end TS (ms(20) echo second).
+	if traj1.Steps[0].Write == nil || traj1.Steps[1].Run != "echo second" || traj1.Steps[2].Run != "pytest" {
+		t.Fatalf("env-1 steps out of chronological order: %+v", traj1.Steps)
+	}
+	if got := time.Duration(traj1.Steps[2].Think); got != 10*time.Millisecond {
+		t.Fatalf("env-1 step 3 think = %v, want 10ms", got)
+	}
+
+	// Duplicate event across two shards must be rejected naming the file.
+	dupShard := writeShard("dup.jsonl", []schema.TraceEvent{
+		{SchemaVersion: schema.SchemaVersion, TS: ms(10), Job: "qwen", Step: 1, Env: "env-1", Op: "write_file", Path: "/tmp/a.txt", Bytes: 12, DurMS: 5, OK: true},
+	})
+	if _, err := ConvertTraceFiles([]string{s2, dupShard}, ConvertOptions{}); err == nil || !strings.Contains(err.Error(), "duplicate event") || !strings.Contains(err.Error(), dupShard) {
+		t.Fatalf("duplicate event err = %v, want duplicate event naming %s", err, dupShard)
+	}
+
+	// Invalid shard error must name the file path (not "shard 1").
+	badShard := filepath.Join(dir, "bad.jsonl")
+	if err := os.WriteFile(badShard, []byte(`{"schema_version":"v1","ts":"2026-10-22T12:00:00Z","env":"e1","op":"badop","dur_ms":1,"ok":true}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ConvertTraceFiles([]string{s1, badShard}, ConvertOptions{}); err == nil || !strings.Contains(err.Error(), badShard) {
+		t.Fatalf("invalid shard err = %v, want error naming %s", err, badShard)
+	}
+}

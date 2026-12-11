@@ -128,6 +128,17 @@ func BuildRenderedPlan(
 	if len(trajs) == 0 {
 		return nil, fmt.Errorf("render plan: at least one trajectory is required")
 	}
+	for _, t := range trajs {
+		if t == nil {
+			continue
+		}
+		if t.HasReadSteps() {
+			return nil, fmt.Errorf("render plan: trajectory %q contains read steps, which are not supported by render-plan / run_fleet_bench.py", t.Name)
+		}
+		if t.PaceStartToStart {
+			return nil, fmt.Errorf("render plan: trajectory %q sets pace_start_to_start, which is not supported by render-plan / run_fleet_bench.py", t.Name)
+		}
+	}
 	if fanout < 1 {
 		fanout = 1
 	}

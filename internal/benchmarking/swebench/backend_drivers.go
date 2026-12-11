@@ -130,6 +130,18 @@ func ValidateAdoptDriver(backend, access string, adopt bool) error {
 	return nil
 }
 
+// ValidateReadFileDriver refuses trajectories with Step.Read actions on
+// drivers whose sandboxes do not implement FileReader (such as agent-sandbox).
+func ValidateReadFileDriver(backend, access string, hasRead bool) error {
+	if !hasRead {
+		return nil
+	}
+	if backend == "agent-sandbox" {
+		return fmt.Errorf("trajectory contains read steps, which require -backend substrate (-backend %s/%s does not support ReadFile)", backend, access)
+	}
+	return nil
+}
+
 // NewBackendDriver constructs the requested Backend implementation and an
 // io.Closer for releasing its underlying connections.
 func NewBackendDriver(opts BackendDriverOptions) (Backend, io.Closer, error) {
@@ -561,6 +573,29 @@ func (s *directSubstrateSandbox) WriteFile(ctx context.Context, path string, con
 	return err
 }
 
+func (s *directSubstrateSandbox) ReadFile(ctx context.Context, path string) ([]byte, error) {
+	conn, err := s.b.client.DialGuest(s.b.atespace, s.id)
+	if err != nil {
+		return nil, err
+	}
+	fsClient := ateenvv1alpha.NewFileSystemServiceClient(conn)
+	stream, err := fsClient.ReadFile(ctx, &ateenvv1alpha.ReadFileRequest{Path: path})
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	for {
+		resp, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return buf.Bytes(), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(resp.GetChunk())
+	}
+}
+
 func (s *directSubstrateSandbox) Suspend(ctx context.Context) error {
 	return s.SuspendWithMode(ctx, false)
 }
@@ -782,3 +817,9 @@ func (s *agentSandbox) Fork(ctx context.Context, newID string) (Sandbox, error) 
 func (s *agentSandbox) Delete(ctx context.Context) error {
 	return s.b.Delete(ctx, s.id)
 }
+
+// SupportsReadFile reports that DirectSubstrateBackend sandboxes implement FileReader.
+func (*DirectSubstrateBackend) SupportsReadFile() bool { return true }
+
+// SupportsReadFile reports that AgentSandboxBackend sandboxes do not implement FileReader.
+func (*AgentSandboxBackend) SupportsReadFile() bool { return false }
