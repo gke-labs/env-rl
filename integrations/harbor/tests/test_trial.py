@@ -23,6 +23,7 @@ the verifier's root-only steps run as the image's root.
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import json
 import os
 import shutil
@@ -32,6 +33,7 @@ from pathlib import Path
 
 import grpc
 import pytest
+from harbor.models.trial.result import TrialResult
 
 from .conftest import ALPINE, ECHO_TASK, docker_available
 
@@ -163,3 +165,77 @@ async def test_failed_restore_after_the_agent_phase_gives_no_reward(docker_fake,
     assert all(reward(p) == set() for p in parts), diagnose(state, text)
     assert not any("test.sh" in e["command"][-1] for e in state.execs), diagnose(state, text)
     assert state.envs == {}
+
+
+def _harbor_minor() -> tuple[int, int]:
+    parts = importlib.metadata.version("harbor").split(".")
+    return (int(parts[0]), int(parts[1]))
+
+
+@pytest.mark.parametrize(
+    ("fault", "want_type"),
+    [
+        ("crashed", "SandboxStartError"),
+        ("unavailable", "SandboxUnavailableError"),
+    ],
+)
+async def test_hb52_trial_lost_sandbox_has_no_valid_reward_on_025(
+    docker_fake, tmp_path, fault, want_type
+):
+    """HB-52: on Harbor 0.25, a trial that hits a lost sandbox has reward_valid=False."""
+    if _harbor_minor() != (0, 25):
+        pytest.skip("Harbor 0.25-specific behavior")
+    state = docker_fake.state
+    if fault == "crashed":
+        state.crash_on_exec_containing = "solve.sh"
+    else:
+        state.fail_exec_containing = "solve.sh"
+    [(result, _)], text = await run_harbor(docker_fake.addr, tmp_path / "jobs", "oracle")
+    exc = result.get("exception_info") or {}
+    assert exc.get("exception_type") == want_type, diagnose(state, text)
+    assert result.get("verifier_result") is None, diagnose(state, text)
+    assert reward(result) == set(), diagnose(state, text)
+    assert TrialResult.model_validate(result).reward_valid is False, diagnose(state, text)
+    assert not any("test.sh" in e["command"][-1] for e in state.execs), diagnose(state, text)
+    assert state.envs == {}, diagnose(state, text)
+
+
+@pytest.mark.parametrize(
+    ("fault", "want_type"),
+    [
+        ("crashed", "SandboxStartError"),
+        ("unavailable", "SandboxUnavailableError"),
+    ],
+)
+async def test_hb52_trial_lost_sandbox_skips_grading_with_override_on_026(
+    docker_fake, tmp_path, fault, want_type
+):
+    """HB-52: on Harbor 0.26, override_error_policy skips grading and sets reward_valid=False."""
+    if _harbor_minor() < (0, 26):
+        pytest.skip("override_error_policy requires Harbor >= 0.26")
+    override_yaml = tmp_path / "override.yaml"
+    override_yaml.write_text(
+        "override_error_policy:\n"
+        "  SandboxStartError:\n"
+        "    should_grade: false\n"
+        "    has_valid_reward: false\n"
+        "  SandboxUnavailableError:\n"
+        "    should_grade: false\n"
+        "    has_valid_reward: false\n"
+    )
+    state = docker_fake.state
+    if fault == "crashed":
+        state.crash_on_exec_containing = "solve.sh"
+    else:
+        state.fail_exec_containing = "solve.sh"
+    [(result, _)], text = await run_harbor(
+        docker_fake.addr, tmp_path / "jobs", "oracle", "-c", str(override_yaml)
+    )
+    exc = result.get("exception_info") or {}
+    assert exc.get("exception_type") == want_type, diagnose(state, text)
+    assert result.get("verifier_result") is None, diagnose(state, text)
+    assert reward(result) == set(), diagnose(state, text)
+    assert TrialResult.model_validate(result).reward_valid is False, diagnose(state, text)
+    assert result.get("reward_valid") is False, diagnose(state, text)
+    assert not any("test.sh" in e["command"][-1] for e in state.execs), diagnose(state, text)
+    assert state.envs == {}, diagnose(state, text)

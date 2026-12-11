@@ -39,24 +39,32 @@ import tarfile
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import grpc
 from ate_env_rl import (
     Client,
+    CommandStartError,
     EgressPolicy,
     EgressRule,
     Env,
     EnvError,
+    EnvironmentStatus,
     FailedPreconditionError,
     HttpRule,
     InvalidArgumentError,
     NotFoundError,
     PermissionDeniedError,
     Ports,
+    ProcessExitedError,
     RpcError,
+    SandboxStartError,
+    SandboxUnavailableError,
+    ShellResult,
     TlsPassthroughRule,
 )
+from ate_env_rl.errors import START_FAILURE_CRASHED
+from ate_env_rl.runtime.substrate_env_client import guest_infra_error
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.capabilities import (
     EnvironmentCapabilities,
@@ -131,6 +139,26 @@ _PUBLIC_PHASE_ERROR = (
 # One DNS-1123 label: lowercase alphanumerics and inner hyphens. The server's
 # check (k8s content.IsDNS1123Subdomain) sets no per-label length limit.
 _DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?")
+# Guest missing-file NotFoundError format from guest/filesystem/service.go.
+_GUEST_MISSING_FILE_RE = re.compile(r'^file "(?:[^"\\]|\\.)*" not found\Z')
+# Guest ReadFile and WriteFile filesystem INTERNAL formats from guest/filesystem/service.go.
+_GUEST_FS_INTERNAL_RE = re.compile(
+    r'^failed to (?:open file|read file|create parent directories for|'
+    r'create file|seek in file|write to file|close file) '
+    r'"(?:[^"\\]|\\.)*": '
+)
+# Guest Tracker.Start command-start INTERNAL format from guest/process/tracker.go.
+# Only cmd.Start() ("starting process: ...") is a caller command-start failure; the
+# other Tracker.Start errors (log creation, PTY allocation, stdin pipe) are guest
+# OS/resource faults and map through guest_infra_error to SandboxUnavailableError.
+# Known limit (shared with integrations/uni-agent): cmd.Start() resource errors such
+# as EAGAIN ("starting process: fork/exec ...: resource temporarily unavailable")
+# carry the same prefix and also map to CommandStartError.
+_GUEST_PROCESS_START_INTERNAL_RE = re.compile(r"^starting process: ")
+# Minimum interval between best-effort env.info() polls during _wait_ready.
+_STATE_CHECK_INTERVAL = 5.0
+# Bound on one control-plane env.info() lookup during readiness wait and suspend error confirmation.
+_STATE_LOOKUP_TIMEOUT = 5.0
 # gRPC statuses a guest call answers with while the actor is still coming up.
 _RETRY_CODES = frozenset(
     {
@@ -167,7 +195,8 @@ class AteEnvEnvironment(BaseEnvironment):
       (gcloud builds submit) or ``none`` (prebuilt ``docker_image`` only).
     - ``platform``: build platform, the worker nodes' architecture; default
       ``linux/amd64``.
-    - ``create_timeout_sec``: create plus the first guest answer; default 600.
+    - ``create_timeout_sec``: create plus the first guest answer; default 600 (a
+      final control-plane state lookup at the deadline can add up to 5 seconds).
     - ``exec_timeout_sec``: the bound on a command Harbor runs without a
       timeout (the verifier's test command, for one); default 24 hours. The
       guest would apply its own default of one hour otherwise.
@@ -462,7 +491,10 @@ class AteEnvEnvironment(BaseEnvironment):
             if self._dynamic_network_policy and egress_policy is None:
                 # HB-43: the server default applied. SetEnvironmentEgressPolicy
                 # needs explicit rules, thus a switch back to public writes these.
-                self._public_rules = await env.egress_policy()
+                try:
+                    self._public_rules = await env.egress_policy()
+                except EnvError as exc:
+                    self._raise_mapped(exc)
             await self._probe_user(env)
             await self._probe_shell(env)
             await self._check_tool_paths(env)
@@ -503,15 +535,27 @@ class AteEnvEnvironment(BaseEnvironment):
 
     async def _create(self, client: Client, image: str, egress_policy: EgressPolicy | None) -> Env:
         template = self._class_template() or self._template
+
+        async def do_create(template_name: str) -> Env:
+            try:
+                return await client.create(
+                    self._env_id,
+                    atespace=self._atespace,
+                    template_name=template_name,
+                    rootfs_image=image,
+                    worker_selector=self._worker_selector or None,
+                    egress_policy=egress_policy,
+                )
+            except RpcError as exc:
+                if exc.code in _RETRY_CODES:
+                    status = f"grpc {exc.code.name}" if exc.code else "grpc RpcError"
+                    raise SandboxUnavailableError(
+                        str(exc), sandbox_id=self._env_id, status=status
+                    ) from exc
+                raise
+
         try:
-            env = await client.create(
-                self._env_id,
-                atespace=self._atespace,
-                template_name=template,
-                rootfs_image=image,
-                worker_selector=self._worker_selector or None,
-                egress_policy=egress_policy,
-            )
+            env = await do_create(template)
         except FailedPreconditionError as e:
             if template == self._template or not (
                 "base actor template" in str(e) and "not found" in str(e)
@@ -529,14 +573,7 @@ class AteEnvEnvironment(BaseEnvironment):
                 hint,
             )
             template = self._template
-            env = await client.create(
-                self._env_id,
-                atespace=self._atespace,
-                template_name=template,
-                rootfs_image=image,
-                worker_selector=self._worker_selector or None,
-                egress_policy=egress_policy,
-            )
+            env = await do_create(template)
         self._template_used = template
         self._image_ref = image
         return env
@@ -568,12 +605,70 @@ class AteEnvEnvironment(BaseEnvironment):
         )
         return f"{command} (integrations/harbor/hack/register-templates.sh prints these)"
 
+    async def _check_start_state(
+        self,
+        env: Env,
+        last: BaseException | None,
+        *,
+        at_deadline: bool,
+        deadline: float | None = None,
+    ) -> None:
+        detail = f": {last}" if last else ""
+        lookup_timeout = (
+            _STATE_LOOKUP_TIMEOUT
+            if (at_deadline or deadline is None)
+            else min(_STATE_LOOKUP_TIMEOUT, max(0.5, deadline - time.monotonic()))
+        )
+        try:
+            info = await asyncio.wait_for(env.info(), timeout=lookup_timeout)
+        except NotFoundError as exc:
+            raise SandboxUnavailableError(
+                f"environment {self._env_id} not found before becoming ready: {exc}",
+                sandbox_id=self._env_id,
+            ) from exc
+        except TimeoutError as exc:
+            if not at_deadline:
+                return
+            raise SandboxUnavailableError(
+                f"environment {self._env_id} did not become ready and state lookup failed: {exc}",
+                sandbox_id=self._env_id,
+            ) from exc
+        except RpcError as exc:
+            if not at_deadline and exc.code in _RETRY_CODES:
+                return
+            self._raise_mapped(exc)
+        except EnvError as exc:
+            self._raise_mapped(exc)
+
+        if info.status == EnvironmentStatus.CRASHED:
+            reason_detail = f": {info.crash_reason}" if info.crash_reason else detail
+            raise SandboxStartError(
+                f"environment {self._env_id} crashed before becoming ready{reason_detail}",
+                sandbox_id=self._env_id,
+                reason=START_FAILURE_CRASHED,
+            )
+        if info.status == EnvironmentStatus.DELETING:
+            raise SandboxUnavailableError(
+                f"environment {self._env_id} is being deleted before becoming ready{detail}",
+                sandbox_id=self._env_id,
+            )
+
     async def _wait_ready(self, env: Env, deadline: float) -> None:
         """Wait for the first guest answer until ``deadline`` (``time.monotonic``)."""
         last: BaseException | None = None
+        last_state_check: float | None = None
+
+        async def maybe_check_state(err: BaseException) -> None:
+            nonlocal last_state_check
+            now = time.monotonic()
+            if last_state_check is None or (now - last_state_check) >= _STATE_CHECK_INTERVAL:
+                last_state_check = now
+                await self._check_start_state(env, err, at_deadline=False, deadline=deadline)
+
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                await self._check_start_state(env, last, at_deadline=True, deadline=deadline)
                 detail = f": {last}" if last else ""
                 raise TimeoutError(
                     f"environment {self._env_id} did not answer within "
@@ -585,19 +680,29 @@ class AteEnvEnvironment(BaseEnvironment):
                 if result.exit_code == 0:
                     return
                 last = RuntimeError(f"probe exited {result.exit_code}: {result.stderr.strip()}")
-            except (NotFoundError, PermissionDeniedError, InvalidArgumentError):
-                raise
+            except (SandboxStartError, NotFoundError, PermissionDeniedError, InvalidArgumentError) as e:
+                self._raise_mapped(e)
+            except FailedPreconditionError as e:
+                if isinstance(e, ProcessExitedError):
+                    raise
+                await self._check_start_state(env, e, at_deadline=False, deadline=deadline)
+                self._raise_mapped(e)
             except TimeoutError as e:
                 last = e
+                await maybe_check_state(last)
             except RpcError as e:
                 if e.code not in _RETRY_CODES:
-                    raise
+                    await self._check_start_state(env, e, at_deadline=False, deadline=deadline)
+                    self._raise_mapped(e)
                 last = e
+                await maybe_check_state(last)
             await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
 
     async def _probe_user(self, env: Env) -> None:
         try:
-            result = await env.shell(WHOAMI_COMMAND, timeout=30)
+            result = await self._run_shell(env, WHOAMI_COMMAND, timeout=30)
+        except (SandboxStartError, SandboxUnavailableError):
+            raise
         except EnvError as e:
             self.logger.debug("user probe failed: %s", e)
             return
@@ -607,7 +712,9 @@ class AteEnvEnvironment(BaseEnvironment):
     async def _probe_shell(self, env: Env) -> None:
         """HB-30: bash runs the commands when the image has it, else sh."""
         try:
-            result = await env.shell("command -v bash >/dev/null 2>&1", timeout=30)
+            result = await self._run_shell(env, "command -v bash >/dev/null 2>&1", timeout=30)
+        except (SandboxStartError, SandboxUnavailableError):
+            raise
         except EnvError as e:
             self.logger.debug("shell probe failed, commands run under sh: %s", e)
             self._exec_shell = "sh"
@@ -623,7 +730,7 @@ class AteEnvEnvironment(BaseEnvironment):
     async def _check_tool_paths(self, env: Env) -> None:
         """Fail early when the layer the tool paths come from is not mounted."""
         for path in self._tool_paths:
-            result = await env.shell(f"test -d {shlex.quote(path)}", timeout=30)
+            result = await self._run_shell(env, f"test -d {shlex.quote(path)}", timeout=30)
             if result.exit_code != 0:
                 raise RuntimeError(
                     f"tool path {path} is not in environment {self._env_id}: the base template "
@@ -641,7 +748,9 @@ class AteEnvEnvironment(BaseEnvironment):
             f"PATH={_path_prefix(self._tool_paths)}; export PATH\n"
         )
         try:
-            await env.write_file(self._tool_paths_profile, content.encode(), mode=0o644)
+            await self._write_file(env, self._tool_paths_profile, content.encode(), mode=0o644)
+        except (SandboxStartError, SandboxUnavailableError):
+            raise
         except EnvError as e:
             self.logger.warning(
                 "could not write %s (%s); login shells in this environment will not see "
@@ -713,6 +822,36 @@ class AteEnvEnvironment(BaseEnvironment):
             await env.suspend()
         except NotFoundError:
             return
+        except FailedPreconditionError as exc:
+            if delete:
+                raise
+            try:
+                info = await asyncio.wait_for(env.info(), timeout=_STATE_LOOKUP_TIMEOUT)
+            except NotFoundError:
+                return
+            except Exception as info_exc:  # noqa: BLE001 - confirm state before ignoring suspend failure
+                self.logger.warning(
+                    "suspend failed on environment %s (%s) and state lookup failed (%s)",
+                    self._env_id,
+                    exc,
+                    info_exc,
+                )
+                raise exc
+            if info.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING):
+                self.logger.info(
+                    "environment %s is %s and was not suspended: %s",
+                    self._env_id,
+                    info.status.name.lower(),
+                    exc,
+                )
+                return
+            self.logger.warning(
+                "suspend failed on environment %s in state %s: %s",
+                self._env_id,
+                info.status.name,
+                exc,
+            )
+            raise exc
         self.logger.info(
             "environment %s is kept suspended; it wakes on the next call. Inspect it with: "
             "ate-env %s shell --api %s --atespace %s 'cat /logs/verifier/reward.txt'",
@@ -844,6 +983,73 @@ class AteEnvEnvironment(BaseEnvironment):
 
     # --- commands ---
 
+    def _map_env_error(self, exc: EnvError, *, file_op: bool = False) -> EnvError:
+        """Classify a lower-level EnvError through ``guest_infra_error``.
+
+        ``ProcessExitedError`` stays excluded from lost-sandbox mapping, a guest
+        missing-file ``NotFoundError`` or guest ReadFile/WriteFile ``INTERNAL``
+        filesystem error stays unmapped without running the lost-sandbox
+        heuristic, and a guest ``Tracker.Start`` ``starting process: `` ``INTERNAL``
+        failure maps to non-retryable ``CommandStartError``.
+        """
+        if isinstance(exc, ProcessExitedError):
+            return exc
+        if file_op:
+            if isinstance(exc, NotFoundError) and _GUEST_MISSING_FILE_RE.match(str(exc)):
+                return exc
+            if (
+                isinstance(exc, RpcError)
+                and exc.code == grpc.StatusCode.INTERNAL
+                and _GUEST_FS_INTERNAL_RE.match(str(exc))
+            ):
+                return exc
+        elif (
+            isinstance(exc, RpcError)
+            and exc.code == grpc.StatusCode.INTERNAL
+            and _GUEST_PROCESS_START_INTERNAL_RE.match(str(exc))
+        ):
+            return CommandStartError(str(exc), sandbox_id=self._env_id)
+        return guest_infra_error(exc, self._env_id)
+
+    def _raise_mapped(self, exc: EnvError, *, file_op: bool = False) -> NoReturn:
+        mapped = self._map_env_error(exc, file_op=file_op)
+        if mapped is exc:
+            raise exc
+        raise mapped from exc
+
+    async def _run_shell(
+        self,
+        handle: Env,
+        command: str,
+        *,
+        cwd: str = "",
+        env: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> ShellResult:
+        try:
+            return await handle.shell(command, cwd=cwd, env=env, timeout=timeout)
+        except EnvError as exc:
+            self._raise_mapped(exc)
+
+    async def _write_file(
+        self,
+        handle: Env,
+        path: str,
+        data: bytes,
+        *,
+        mode: int = 0o644,
+    ) -> int:
+        try:
+            return await handle.write_file(path, data, mode=mode)
+        except EnvError as exc:
+            self._raise_mapped(exc, file_op=True)
+
+    async def _read_file_bytes(self, handle: Env, path: str) -> bytes:
+        try:
+            return await handle.read_file_bytes(path)
+        except EnvError as exc:
+            self._raise_mapped(exc, file_op=True)
+
     def _require_started(self) -> Env:
         if self._env is None:
             raise RuntimeError(f"environment {self._env_id} is not started (or already stopped)")
@@ -871,7 +1077,7 @@ class AteEnvEnvironment(BaseEnvironment):
             self._tooled(command), resolved_user, merged, await self._switch_tool_for(resolved_user)
         )
         timeout = float(timeout_sec) if timeout_sec is not None else self._exec_timeout
-        result = await handle.shell(command, cwd=workdir or "", env=merged, timeout=timeout)
+        result = await self._run_shell(handle, command, cwd=workdir or "", env=merged, timeout=timeout)
         return ExecResult(stdout=result.stdout, stderr=result.stderr, return_code=result.exit_code)
 
     def _needs_switch(self, user: str | int | None) -> bool:
@@ -917,7 +1123,8 @@ class AteEnvEnvironment(BaseEnvironment):
     async def _user_switch_tool(self) -> str:
         if self._switch_tool is None:
             handle = self._require_started()
-            result = await handle.shell(
+            result = await self._run_shell(
+                handle,
                 "if command -v sudo >/dev/null 2>&1; then echo sudo; "
                 "elif command -v su >/dev/null 2>&1; then echo su; fi",
                 timeout=30,
@@ -933,7 +1140,7 @@ class AteEnvEnvironment(BaseEnvironment):
     async def _mkdir(self, handle: Env, directory: str) -> None:
         if directory in ("", "/", "."):
             return
-        result = await handle.shell(self._tooled(f"mkdir -p {shlex.quote(directory)}"))
+        result = await self._run_shell(handle, self._tooled(f"mkdir -p {shlex.quote(directory)}"))
         if result.exit_code != 0:
             raise RuntimeError(
                 f"mkdir -p {directory} failed ({result.exit_code}): {result.stderr.strip()}"
@@ -945,25 +1152,29 @@ class AteEnvEnvironment(BaseEnvironment):
         source = Path(source_path)
         mode = stat.S_IMODE(source.stat().st_mode)
         await self._mkdir(handle, posixpath.dirname(target_path))
-        await handle.write_file(target_path, source.read_bytes(), mode=mode)
+        await self._write_file(handle, target_path, source.read_bytes(), mode=mode)
 
     async def upload_dir(self, source_dir: Path | str, target_dir: str) -> None:
         handle = self._require_started()
         self._require_network()
         archive = self._scratch_path("upload")
         payload = pack_dir_as_root(source_dir)
-        await handle.write_file(archive, payload)
+        await self._write_file(handle, archive, payload)
         unpack = remote_unpack_command(archive, target_dir)
         try:
-            result = await handle.shell(
-                self._tooled(f"{unpack}; rc=$?; rm -f {shlex.quote(archive)}; exit $rc")
+            result = await self._run_shell(
+                handle,
+                self._tooled(f"{unpack}; rc=$?; rm -f {shlex.quote(archive)}; exit $rc"),
             )
-        except BaseException:
+        except BaseException as exc:
             # The shell command removes the archive itself; when the call
             # does not come back (a transport error, a cancellation), remove
             # it from here so a failed upload leaves nothing in scratch_dir.
-            with contextlib.suppress(Exception):
-                await handle.shell(self._tooled(f"rm -f {shlex.quote(archive)}"))
+            # Skip cleanup when the sandbox is confirmed crashed, unstartable,
+            # or missing so no extra RPC goes to a dead actor.
+            if not _skip_scratch_cleanup(exc):
+                with contextlib.suppress(Exception):
+                    await handle.shell(self._tooled(f"rm -f {shlex.quote(archive)}"))
             raise
         if result.exit_code != 0:
             raise RuntimeError(
@@ -973,7 +1184,7 @@ class AteEnvEnvironment(BaseEnvironment):
 
     async def download_file(self, source_path: str, target_path: Path | str) -> None:
         handle = self._require_started()
-        data = await handle.read_file_bytes(source_path)
+        data = await self._read_file_bytes(handle, source_path)
         target = Path(target_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
@@ -981,18 +1192,31 @@ class AteEnvEnvironment(BaseEnvironment):
     async def download_dir(self, source_dir: str, target_dir: Path | str) -> None:
         handle = self._require_started()
         archive = self._scratch_path("download")
-        result = await handle.shell(self._tooled(remote_pack_command(source_dir, archive)))
+        result = await self._run_shell(handle, self._tooled(remote_pack_command(source_dir, archive)))
         if result.exit_code != 0:
             raise RuntimeError(
                 f"packing {source_dir} failed ({result.exit_code}): "
                 f"{result.stderr.strip() or result.stdout.strip()}"
             )
+        remove_archive = True
         try:
-            data = await handle.read_file_bytes(archive)
+            data = await self._read_file_bytes(handle, archive)
+        except BaseException as exc:
+            if _skip_scratch_cleanup(exc):
+                remove_archive = False
+            raise
         finally:
-            with contextlib.suppress(EnvError):
-                await handle.shell(self._tooled(f"rm -f {shlex.quote(archive)}"))
+            if remove_archive:
+                with contextlib.suppress(Exception):
+                    await handle.shell(self._tooled(f"rm -f {shlex.quote(archive)}"))
         extract_dir_from_bytes(data, target_dir)
+
+
+def _skip_scratch_cleanup(exc: BaseException) -> bool:
+    """True when the sandbox is confirmed crashed, unstartable, or missing."""
+    return isinstance(exc, SandboxStartError) or (
+        isinstance(exc, SandboxUnavailableError) and isinstance(exc.__cause__, NotFoundError)
+    )
 
 
 def pack_dir_as_root(source_dir: Path | str) -> bytes:
