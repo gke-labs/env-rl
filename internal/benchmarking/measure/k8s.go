@@ -55,7 +55,10 @@ type K8sCollectOptions struct {
 	ATEEndpoint  string
 	// ATETLSConfig is the TLS configuration of the connection to
 	// ATEEndpoint. Nil verifies the server against the system roots.
-	ATETLSConfig     *tls.Config
+	ATETLSConfig *tls.Config
+	// OnATEError is called when dialing ATEEndpoint or calling ListActors
+	// fails; collection continues with pod-count values. Nil ignores.
+	OnATEError       func(err error)
 	SubstrateVersion string
 	SDKVersion       string
 	GitSHA           string
@@ -176,7 +179,11 @@ func CollectSubstrateControlMeasurements(ctx context.Context, opts K8sCollectOpt
 	var closeCtrl func() error
 	if ctrl == nil && opts.ATEEndpoint != "" {
 		conn, derr := grpc.NewClient(opts.ATEEndpoint, grpc.WithTransportCredentials(credentials.NewTLS(opts.ATETLSConfig)))
-		if derr == nil {
+		if derr != nil {
+			if opts.OnATEError != nil {
+				opts.OnATEError(fmt.Errorf("dial %s: %w", opts.ATEEndpoint, derr))
+			}
+		} else {
 			ctrl = ateapipb.NewControlClient(conn)
 			closeCtrl = conn.Close
 		}
@@ -195,7 +202,12 @@ func CollectSubstrateControlMeasurements(ctx context.Context, opts K8sCollectOpt
 	if baseTemplate == "" {
 		baseTemplate = "default-template"
 	}
-	if resp, lerr := ctrl.ListActors(ctx, &ateapipb.ListActorsRequest{Atespace: atespace}); lerr == nil {
+	resp, lerr := ctrl.ListActors(ctx, &ateapipb.ListActorsRequest{Atespace: atespace})
+	if lerr != nil {
+		if opts.OnATEError != nil {
+			opts.OnATEError(fmt.Errorf("ListActors: %w", lerr))
+		}
+	} else {
 		var totalActors, activeActors, parkedActors int
 		for _, a := range resp.GetActors() {
 			totalActors++
@@ -693,7 +705,11 @@ func CollectK8sClusterMeasurements(ctx context.Context, opts K8sCollectOptions) 
 	var closeCtrl func() error
 	if ctrl == nil && opts.ATEEndpoint != "" {
 		conn, derr := grpc.NewClient(opts.ATEEndpoint, grpc.WithTransportCredentials(credentials.NewTLS(opts.ATETLSConfig)))
-		if derr == nil {
+		if derr != nil {
+			if opts.OnATEError != nil {
+				opts.OnATEError(fmt.Errorf("dial %s: %w", opts.ATEEndpoint, derr))
+			}
+		} else {
 			ctrl = ateapipb.NewControlClient(conn)
 			closeCtrl = conn.Close
 		}
@@ -706,7 +722,12 @@ func CollectK8sClusterMeasurements(ctx context.Context, opts K8sCollectOptions) 
 	var totalActors, activeActors, parkedActors int
 	hasActorList := false
 	if ctrl != nil {
-		if resp, lerr := ctrl.ListActors(ctx, &ateapipb.ListActorsRequest{Atespace: atespace}); lerr == nil {
+		resp, lerr := ctrl.ListActors(ctx, &ateapipb.ListActorsRequest{Atespace: atespace})
+		if lerr != nil {
+			if opts.OnATEError != nil {
+				opts.OnATEError(fmt.Errorf("ListActors: %w", lerr))
+			}
+		} else {
 			hasActorList = true
 			for _, a := range resp.GetActors() {
 				totalActors++

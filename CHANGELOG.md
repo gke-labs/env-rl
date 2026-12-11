@@ -7,6 +7,17 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `bench measure -ate-endpoint` and `bench reap -ate-endpoint` take
+  `-ateapi-ca-file`, `-ateapi-server-name` (default `api.ate-system.svc`) and
+  `-ateapi-skip-verify` (default `true`), the flags of
+  `swebench-loader run -access direct`. With `-ateapi-ca-file` they verify the
+  control plane's certificate for `-ateapi-server-name` and re-read the bundle
+  when it changes. A bad bundle, `-ateapi-skip-verify=true` next to it, or any
+  of the three flags without `-ate-endpoint` fails before the dial. Without the
+  bundle they skip verification as before, and `-ateapi-skip-verify=false`
+  verifies against the system roots for the host of `-ate-endpoint`. When
+  verification is on, `bench measure` prints `ListActors` errors to stderr and
+  continues with pod-count values while `bench reap` exits `1` (SL-29, SL-30).
 - `bench prewarm -tls-ca-file` and `-tls-server-name` set the trust bundle
   and the expected server name of its client for an `https://` `-endpoint`, as
   in `swebench-loader`. Either flag with a plaintext `-endpoint` is an error
@@ -486,15 +497,6 @@ user needs to know across them.
   `http://host:port`, `dns:host:port`, and `DNS:///` keep `pick_first`. Each
   `round_robin` channel opens one connection per resolved pod
   (`O(clients * pods)` across processes) (#164).
-- `bench measure -ate-endpoint` and `bench reap -ate-endpoint` take
-  `-ateapi-ca-file`, `-ateapi-server-name` (default `api.ate-system.svc`) and
-  `-ateapi-skip-verify` (default `true`), the flags of
-  `swebench-loader run -access direct`. With `-ateapi-ca-file` they verify the
-  control plane's certificate for `-ateapi-server-name` and re-read the bundle
-  when it changes. A bad bundle, or `-ateapi-skip-verify=true` next to it,
-  fails before the dial. Without the bundle they skip verification as before,
-  and `-ateapi-skip-verify=false` verifies against the system roots (SL-24,
-  SL-25).
 - Python fleet `release` error isolation and `Observer.task_done` keywords: in
   `SandboxFleet.run` and `AsyncSandboxFleet.run`, `release(handle)` now runs
   outside the task-status error handler so a task whose `process_fn` succeeds

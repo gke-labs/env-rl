@@ -616,12 +616,9 @@ func measureCmd(args []string, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	var ateTLS *tls.Config
-	if *ateEndpoint != "" {
-		var err error
-		if ateTLS, err = ateapiTLS.config(fs); err != nil {
-			return err
-		}
+	ateTLS, err := ateapiTLS.config(fs, *ateEndpoint)
+	if err != nil {
+		return err
 	}
 	if *restoreLog == "" && *restoreTimings != "" {
 		*restoreLog = *restoreTimings
@@ -728,6 +725,10 @@ func measureCmd(args []string, stderr io.Writer) error {
 	} else if *windowStart != "" || *windowEnd != "" {
 		return errors.New("-window-start and -window-end require -prom-url")
 	}
+	var onATEError func(error)
+	if *ateEndpoint != "" && ateapiTLS.verifies() {
+		onATEError = func(err error) { fmt.Fprintf(stderr, "measure: ate-endpoint: %v\n", err) }
+	}
 	req := measure.CollectRequest{
 		RunID:             *runID,
 		DestDir:           *destDir,
@@ -746,6 +747,7 @@ func measureCmd(args []string, stderr io.Writer) error {
 			BaseTemplate: *baseTemplate,
 			ATEEndpoint:  *ateEndpoint,
 			ATETLSConfig: ateTLS,
+			OnATEError:   onATEError,
 			Kube:         measureKubeRunner,
 		},
 		Plugins: plugins,
@@ -854,10 +856,32 @@ func addAteapiTLSFlags(fs *flag.FlagSet) ateapiTLSFlags {
 	}
 }
 
-// config returns the TLS configuration of the connection to -ate-endpoint:
-// the one of ate.ControlTLSConfig with -ateapi-ca-file, and otherwise one
-// that follows -ateapi-skip-verify.
-func (f ateapiTLSFlags) config(fs *flag.FlagSet) (*tls.Config, error) {
+// verifies reports whether the flags enable TLS certificate verification
+// against a trust bundle or the system roots.
+func (f ateapiTLSFlags) verifies() bool {
+	return *f.caFile != "" || !*f.skipVerify
+}
+
+// config returns the TLS configuration of the connection to endpoint: the one
+// of ate.ControlTLSConfig with -ateapi-ca-file, and otherwise one that follows
+// -ateapi-skip-verify. When endpoint is empty, any explicit -ateapi-* flag is
+// an error, and otherwise config returns nil.
+func (f ateapiTLSFlags) config(fs *flag.FlagSet, endpoint string) (*tls.Config, error) {
+	if endpoint == "" {
+		var set string
+		fs.Visit(func(fl *flag.Flag) {
+			switch fl.Name {
+			case "ateapi-ca-file", "ateapi-server-name", "ateapi-skip-verify":
+				if set == "" {
+					set = "-" + fl.Name
+				}
+			}
+		})
+		if set != "" {
+			return nil, fmt.Errorf("control plane TLS: %s requires -ate-endpoint", set)
+		}
+		return nil, nil
+	}
 	cfg, err := ate.ControlTLSConfig(fs, "ateapi-skip-verify", *f.caFile, *f.serverName)
 	if err != nil {
 		return nil, fmt.Errorf("control plane TLS: %w", err)
@@ -890,13 +914,13 @@ func reapCmd(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	tlsConfig, err := ateapiTLS.config(fs, *ateEndpoint)
+	if err != nil {
+		return err
+	}
 	if *ateEndpoint == "" {
 		fmt.Fprintf(stdout, "reap: no -ate-endpoint specified, 0 remaining\n")
 		return nil
-	}
-	tlsConfig, err := ateapiTLS.config(fs)
-	if err != nil {
-		return err
 	}
 	reaper, closeFn, err := dialReaper(*ateEndpoint, tlsConfig)
 	if err != nil {
