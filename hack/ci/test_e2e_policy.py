@@ -14,7 +14,8 @@
 
 """Unit tests for the helpers of hack/ci/e2e.py, without a cluster: the
 global viewer binding (the pure merge, and the read and the ensure over a
-scripted lib.run), and the manifest hardening checks MH-4, MH-5, MH-13 and MH-16."""
+scripted lib.run), the manifest hardening checks MH-4, MH-5, MH-13 and MH-16,
+and the OIDC and policy check CA-21."""
 
 import json
 import re
@@ -635,3 +636,172 @@ def test_mh13_curl_exit_reads_the_printed_code():
     assert e2e.curl_exit("curl: (28) Connection timed out\n000\ncurl-exit=28\n") == 28
     assert e2e.curl_exit("200\ncurl-exit=0") == 0
     assert e2e.curl_exit("xcurl-exit=0\n") is None
+
+
+ISSUER = "https://kubernetes.default.svc.cluster.local"
+CA21_IMGS = {"api": "api:img", "worker": "worker:img", "cli": "cli:img"}
+CA21_OK = {
+    "ca21-create": (0, ""),
+    # The output of the ate-env CLI in the live run.
+    "ca21-other-atespace": (1, 'ate-env: env: permission denied: principal "oidc:cluster:system:serviceaccount:ate-env-ca21:ca21-bound" may not use atespace "ca21-other"\n'),
+    "ca21-unbound": (1, 'ate-env: env: permission denied: principal "oidc:cluster:system:serviceaccount:ate-env-ca21:ca21-unbound" may not use atespace "ate-env"\n'),
+    "ca21-wrong-audience": (1, "ate-env: env: rpc error: code = Unauthenticated desc = missing or invalid bearer token\n"),
+    "ca21-delete": (0, ""),
+}
+
+
+class _CA21Kubectl:
+    """Scripts lib.run for check_ca21_oidc_policy: the issuer, the manifest
+    render, and a terminated caller pod per name with results[name]."""
+
+    def __init__(self, results: dict[str, tuple[int, str]]):
+        self.results = results
+        self.calls: list[tuple[tuple[str, ...], str | None]] = []
+        self.files: dict[str, str] = {}
+
+    def __call__(self, *argv, input=None, **_kw):
+        argv = tuple(str(a) for a in argv)
+        self.calls.append((argv, input))
+        out = ""
+        if argv[-1] == "/.well-known/openid-configuration":
+            out = json.dumps({"issuer": ISSUER, "jwks_uri": "https://172.18.0.2:6443/openid/v1/jwks"})
+        elif argv[:2] == ("ate-env", "manifest"):
+            for flag in ("--api-oidc-config-file", "--api-authz-policy-file"):
+                self.files[flag] = Path(argv[argv.index(flag) + 1]).read_text()
+            out = "rendered-manifest"
+        elif "logs" in argv and "deploy/ate-env-api" in argv:
+            out = "apiservice: OIDC provider \"cluster\": refreshing keys: x\n"
+        elif "logs" in argv:
+            out = self.results[argv[-1]][1]
+        elif "get" in argv and "pod" in argv:
+            code = self.results[argv[argv.index("pod") + 1]][0]
+            out = json.dumps({"status": {"containerStatuses": [{"state": {"terminated": {"exitCode": code}}}]}})
+        return subprocess.CompletedProcess(list(argv), 0, stdout=out, stderr="")
+
+    def pods(self) -> dict[str, dict]:
+        return {
+            json.loads(i)["metadata"]["name"]: json.loads(i)
+            for a, i in self.calls
+            if "apply" in a and i and '"kind": "Pod"' in i
+        }
+
+
+def _run_ca21(monkeypatch, fake: _CA21Kubectl):
+    monkeypatch.setattr(e2e.lib, "run", fake)
+    monkeypatch.setattr(e2e.lib, "pipe", lambda *a, **k: subprocess.CompletedProcess([], 0))
+    monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
+    monkeypatch.setattr(e2e.lib.time, "sleep", lambda *_a: None)
+    e2e.check_ca21_oidc_policy(SimpleNamespace(context="kind-test"), Path("ate-env"), "ate-env", "default-template", CA21_IMGS)
+
+
+def test_ca21_passes_and_deploys_oidc_without_the_network_policy(monkeypatch):
+    fake = _CA21Kubectl(CA21_OK)
+    _run_ca21(monkeypatch, fake)
+    argvs = [a for a, _ in fake.calls]
+    manifest = next(a for a in argvs if a[:2] == ("ate-env", "manifest"))
+    assert manifest[manifest.index("--api-tls") + 1] == "podcert"
+    assert manifest[manifest.index("--replicas") + 1] == e2e.WORKER_REPLICAS
+    assert not any(a.startswith("--network-policy") for a in manifest)
+    # The OIDC provider is the cluster's issuer, with the manifest's discovery paths (CA-17).
+    oidc = json.loads(fake.files["--api-oidc-config-file"])
+    assert oidc == e2e.ca21_oidc_config(ISSUER)
+    assert oidc["jwtProviders"][0]["discoveryTokenFile"] == "/var/run/secrets/ate-env-oidc/token"
+    assert oidc["jwtProviders"][0]["certificateAuthorityFile"] == "/var/run/secrets/ate-env-oidc/ca.crt"
+    assert json.loads(fake.files["--api-authz-policy-file"]) == {
+        "bindings": [
+            {"members": ["oidc:cluster:system:serviceaccount:ate-env-ca21:ca21-bound"], "atespaces": ["ate-env"]},
+            {"members": ["token:static"], "atespaces": ["ate-env"]},
+        ]
+    }
+    # The NetworkPolicy goes before the OIDC deployment is applied and rolled out.
+    del_np = argvs.index(("kubectl", "--context=kind-test", "-n", "ate-env", "delete", "networkpolicy", "ate-env-api", "--ignore-not-found"))
+    apply_manifest = next(i for i, (a, inp) in enumerate(fake.calls) if "apply" in a and inp == "rendered-manifest")
+    rollout = argvs.index(("kubectl", "--context=kind-test", "-n", "ate-env", "rollout", "status", "deploy/ate-env-api", "--timeout=180s"))
+    first_pod = next(i for i, (a, inp) in enumerate(fake.calls) if "apply" in a and inp and '"kind": "Pod"' in inp)
+    assert del_np < apply_manifest < rollout < first_pod
+
+    pods = fake.pods()
+    assert list(pods) == ["ca21-create", "ca21-other-atespace", "ca21-unbound", "ca21-wrong-audience", "ca21-delete"]
+    sa = {n: p["spec"]["serviceAccountName"] for n, p in pods.items()}
+    assert sa == {
+        "ca21-create": "ca21-bound",
+        "ca21-other-atespace": "ca21-bound",
+        "ca21-unbound": "ca21-unbound",
+        "ca21-wrong-audience": "ca21-bound",
+        "ca21-delete": "ca21-bound",
+    }
+    audience = lambda p: p["spec"]["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"]["audience"]
+    assert {n: audience(p) for n, p in pods.items()} == {
+        "ca21-create": "ate-env-api",
+        "ca21-other-atespace": "ate-env-api",
+        "ca21-unbound": "ate-env-api",
+        "ca21-wrong-audience": "not-ate-env-api",
+        "ca21-delete": "ate-env-api",
+    }
+    args = {n: p["spec"]["containers"][0]["args"] for n, p in pods.items()}
+    flag = lambda n, f: args[n][args[n].index(f) + 1]
+    assert {n: flag(n, "--atespace") for n in pods} == {
+        "ca21-create": "ate-env",
+        "ca21-other-atespace": "ca21-other",
+        "ca21-unbound": "ate-env",
+        "ca21-wrong-audience": "ate-env",
+        "ca21-delete": "ate-env",
+    }
+    env_id = args["ca21-create"][1]
+    assert args["ca21-create"][0] == "create" and args["ca21-delete"][:2] == ["delete", env_id]
+    for n in pods:
+        assert flag(n, "--api") == "https://ate-env-api.ate-env.svc:7777"
+        assert flag(n, "--auth-token-file") == e2e.CA21_TOKEN_PATH
+        assert flag(n, "--tls-ca-file") == e2e.CA21_CA_PATH
+        assert pods[n]["spec"]["containers"][0]["image"] == "cli:img"
+        assert pods[n]["metadata"]["namespace"] == e2e.CA21_NS
+    # The namespace goes at the end.
+    assert argvs[-1][2:5] == ("delete", "namespace", e2e.CA21_NS)
+
+
+def test_ca21_caller_pod_mounts_only_the_projected_token_and_the_trust_bundle():
+    pod = e2e.ca21_caller_pod("p", "cli:img", "ca21-bound", "ate-env-api", ["server-info"])
+    spec = pod["spec"]
+    assert spec["automountServiceAccountToken"] is False
+    mounts = {m["name"]: m["mountPath"] for m in spec["containers"][0]["volumeMounts"]}
+    assert mounts == {"token": "/var/run/secrets/ca21", "servicedns-ca": "/run/servicedns-ca"}
+    token = spec["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"]
+    assert token == {"audience": "ate-env-api", "expirationSeconds": 600, "path": "token"}
+    bundle = spec["volumes"][1]["projected"]["sources"][0]["clusterTrustBundle"]
+    assert bundle["signerName"] == "servicedns.podcert.ate.dev/identity" and bundle["path"] == "trust-bundle.pem"
+
+
+@pytest.mark.parametrize(
+    "name, result, want",
+    [
+        ("ca21-create", (1, "ate-env: env: permission denied: x\n"), "want 0"),
+        ("ca21-other-atespace", (0, ""), "want an error"),
+        ("ca21-other-atespace", (1, "ate-env: env: rpc error: code = Unauthenticated desc = x\n"), "missing"),
+        # Denied in the other atespace, the bound principal's own: a policy bound to "*" would not say this.
+        ("ca21-other-atespace", (1, 'ate-env: env: permission denied: principal "oidc:cluster:system:serviceaccount:ate-env-ca21:ca21-bound" may not use atespace "ate-env"\n'), "missing"),
+        ("ca21-unbound", (1, 'ate-env: env: permission denied: principal "token:static" may not use atespace "ate-env"\n'), "missing"),
+        ("ca21-wrong-audience", (0, ""), "want an error"),
+        ("ca21-wrong-audience", (1, "ate-env: env: permission denied: x\n"), "missing"),
+    ],
+)
+def test_ca21_fails_on_a_wrong_result(monkeypatch, name, result, want):
+    fake = _CA21Kubectl({**CA21_OK, name: result})
+    with pytest.raises(RuntimeError, match=f"CA-21: OIDC callers under the policy:\n.*{want}(.|\n)*ate-env-api logs:"):
+        _run_ca21(monkeypatch, fake)
+    # The delete pod runs whenever the create passed; the namespace still goes.
+    assert ("ca21-delete" in fake.pods()) == (name != "ca21-create")
+    assert [a for a, _ in fake.calls][-1][2:5] == ("delete", "namespace", e2e.CA21_NS)
+
+
+def test_ca21_fails_when_the_delete_fails(monkeypatch):
+    fake = _CA21Kubectl({**CA21_OK, "ca21-delete": (1, "ate-env: env: not found: x\n")})
+    with pytest.raises(RuntimeError, match="deletes .* want 0"):
+        _run_ca21(monkeypatch, fake)
+
+
+def test_ca21_failure_reads_exit_code_and_logs():
+    assert e2e.ca21_failure("w", None, 0, "") is None
+    assert e2e.ca21_failure("w", None, 1, "boom\n") == "w: exit 1 (boom), want 0"
+    assert e2e.ca21_failure("w", ["A", "B"], 1, "A B") is None
+    assert e2e.ca21_failure("w", ["A", "B"], 1, "A") == "w: exit 1 (A), missing ['B']"
+    assert e2e.ca21_failure("w", ["A"], 0, "A") == "w: exit 0 (A), want an error with ['A']"

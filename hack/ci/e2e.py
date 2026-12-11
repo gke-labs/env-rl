@@ -20,7 +20,7 @@ What it does:
   2. Builds kubectl-ate and ate-env CLI binaries and places them in bin/.
   3. Provisions target cluster (Kind by default with local registry, or reuses existing).
   4. Deploys Agent Substrate control plane components (if provisioning fresh cluster).
-  5. Compiles container images (ateworker-gvisor, ate-env-api, ate-env-guest, ate-env-reporter) using ko to target registry.
+  5. Compiles container images (ateworker-gvisor, ate-env-api, ate-env-guest, ate-env-reporter, ate-env) using ko to target registry.
   6. Applies Kubernetes manifests (atespace, access policy, caller auth Secret, WorkerPool, and ate-env-api with metrics
      and its NetworkPolicy, whose API port admits only the namespace ate-env-mh13-probe).
   7. Registers the ActorTemplate (snapshots under the cluster snapshot location) with an environment marker, and waits for its golden snapshot.
@@ -34,6 +34,11 @@ What it does:
   9. Forwards a free local port and runs portable smoke test, Python SDK full-stack tests, Go SDK full-stack tests, NeMo Gym provider live test, envd runtime layer live test, swebench-loader Go SDK smoke test, and Harbor provider live trial test.
   10. Grants ate-env-reporter the global viewer role, deploys it and waits for its first snapshot, then runs it on the host with -out-dir for three ticks and accepts the files with TestE2ESnapshotDir.
       Reads the securityContext back from the live ate-env-reporter pod (MH-5).
+  11. Redeploys ate-env-api over TLS with an OIDC provider for the cluster's issuer and a policy, and without the
+      NetworkPolicy, which the OIDC flag refuses. Caller pods in ate-env-ca21 run the ate-env CLI with projected
+      ServiceAccount tokens: the bound one creates an environment in the namespace's atespace and gets
+      PermissionDenied in another, an unbound one gets PermissionDenied, and another audience Unauthenticated (CA-21).
+      A KEEP_CLUSTER cluster ends with this deployment.
 
 When it runs:
   - CI: .github/workflows/ci.yaml in job `e2e-kind` on PR and push to main.
@@ -108,6 +113,9 @@ import lib
 from targets import KindTarget
 
 TEMPLATE_MARKER = "injected"
+# The WorkerPool replicas of every `ate-env manifest` render of ate-env-api in
+# NAMESPACE, so a later render leaves the pool as it is.
+WORKER_REPLICAS = "2"
 
 # EG-29: ate-env-api runs with a default egress policy that allows this name
 # and nothing else. It is the allowed name of the egress tests
@@ -146,6 +154,8 @@ def build_images(root: Path, sub_dir: Path, target: KindTarget) -> dict[str, str
         ("api", root, "./cmd/ate-env-api"),
         ("guest", root, "./cmd/ate-env-guest"),
         ("reporter", root, "./cmd/ate-env-reporter"),
+        # CA-21: the ate-env CLI in the caller pods.
+        ("cli", root, "./cmd/ate-env"),
     ]:
         ko_env = dict(
             os.environ,
@@ -319,7 +329,7 @@ def deploy_manifests(
                 "--worker-image",
                 imgs["worker"],
                 "--replicas",
-                "2",
+                WORKER_REPLICAS,
                 "--metrics-port",
                 "9090",
                 "--port-proxy-atespaces",
@@ -966,6 +976,257 @@ def run_reporter(root: Path, target: KindTarget, ate_ctl: Path, ate_env: Path, i
         )
 
 
+# CA-21 (docs/plans/caller-auth): the last phase redeploys ate-env-api with an
+# OIDC provider for the Kind cluster's own issuer and a policy, then caller pods
+# in CA21_NS call it with projected ServiceAccount tokens.
+CA21_NS = "ate-env-ca21"
+CA21_PROVIDER = "cluster"
+CA21_AUDIENCE = "ate-env-api"
+CA21_BOUND_SA = "ca21-bound"
+CA21_UNBOUND_SA = "ca21-unbound"
+CA21_OTHER_ATESPACE = "ca21-other"
+CA21_TOKEN_PATH = "/var/run/secrets/ca21/token"
+CA21_CA_PATH = "/run/servicedns-ca/trust-bundle.pem"
+CA21_POD_TIMEOUT = 180.0
+
+
+def ca21_principal(sa: str) -> str:
+    """The principal ate-env-api gives a projected token of sa in CA21_NS."""
+    return f"oidc:{CA21_PROVIDER}:system:serviceaccount:{CA21_NS}:{sa}"
+
+
+def ca21_oidc_config(issuer: str) -> dict:
+    """One provider for the cluster's issuer, with the discovery paths that
+    make `ate-env manifest` mount the discovery token and kube-root-ca.crt
+    (CA-17)."""
+    return {
+        "jwtProviders": [
+            {
+                "name": CA21_PROVIDER,
+                "issuer": issuer,
+                "audiences": [CA21_AUDIENCE],
+                "certificateAuthorityFile": "/var/run/secrets/ate-env-oidc/ca.crt",
+                "discoveryTokenFile": "/var/run/secrets/ate-env-oidc/token",
+            }
+        ]
+    }
+
+
+def ca21_policy(ns: str) -> dict:
+    """Binds the bound ServiceAccount to the atespace ns alone, and keeps the
+    static token on ns. CA21_UNBOUND_SA is in no binding."""
+    return {
+        "bindings": [
+            {"members": [ca21_principal(CA21_BOUND_SA)], "atespaces": [ns]},
+            {"members": ["token:static"], "atespaces": [ns]},
+        ]
+    }
+
+
+def ca21_caller_pod(name: str, image: str, sa: str, audience: str, args: list[str]) -> dict:
+    """A Pod in CA21_NS that runs the ate-env CLI once with args. It reads a
+    projected token of sa with audience at CA21_TOKEN_PATH, and the servicedns
+    trust bundle at CA21_CA_PATH. It mounts no other ServiceAccount token."""
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": name, "namespace": CA21_NS, "labels": {"app": "ca21-caller"}},
+        "spec": {
+            "restartPolicy": "Never",
+            "serviceAccountName": sa,
+            "automountServiceAccountToken": False,
+            "securityContext": {"runAsNonRoot": True, "seccompProfile": {"type": "RuntimeDefault"}},
+            "containers": [
+                {
+                    "name": "ate-env",
+                    "image": image,
+                    "args": args,
+                    "securityContext": {
+                        "readOnlyRootFilesystem": True,
+                        "allowPrivilegeEscalation": False,
+                        "capabilities": {"drop": ["ALL"]},
+                    },
+                    "volumeMounts": [
+                        {"name": "token", "mountPath": os.path.dirname(CA21_TOKEN_PATH), "readOnly": True},
+                        {"name": "servicedns-ca", "mountPath": os.path.dirname(CA21_CA_PATH), "readOnly": True},
+                    ],
+                }
+            ],
+            "volumes": [
+                {
+                    "name": "token",
+                    "projected": {
+                        "sources": [
+                            {
+                                "serviceAccountToken": {
+                                    "audience": audience,
+                                    "expirationSeconds": 600,
+                                    "path": os.path.basename(CA21_TOKEN_PATH),
+                                }
+                            }
+                        ]
+                    },
+                },
+                {
+                    "name": "servicedns-ca",
+                    "projected": {
+                        "sources": [
+                            {
+                                "clusterTrustBundle": {
+                                    "signerName": "servicedns.podcert.ate.dev/identity",
+                                    "labelSelector": {"matchLabels": {"podcert.ate.dev/canarying": "live"}},
+                                    "path": os.path.basename(CA21_CA_PATH),
+                                }
+                            }
+                        ]
+                    },
+                },
+            ],
+        },
+    }
+
+
+def ca21_cli_args(ns: str, command: list[str]) -> list[str]:
+    """The ate-env CLI arguments of a caller pod: command, then the TLS
+    endpoint of the Service, the token file and the trust bundle."""
+    return [
+        *command,
+        "--api", f"https://ate-env-api.{ns}.svc:7777",
+        "--auth-token-file", CA21_TOKEN_PATH,
+        "--tls-ca-file", CA21_CA_PATH,
+    ]
+
+
+def ca21_failure(what: str, want: list[str] | None, code: int, logs: str) -> str | None:
+    """Returns why a caller pod's result is wrong, or None. want None means
+    exit 0; a list means a non-zero exit with each string in the logs."""
+    flat = " ".join(logs.split())
+    if want is None:
+        return None if code == 0 else f"{what}: exit {code} ({flat}), want 0"
+    if code == 0:
+        return f"{what}: exit 0 ({flat}), want an error with {want}"
+    missing = [w for w in want if w not in logs]
+    return f"{what}: exit {code} ({flat}), missing {missing}" if missing else None
+
+
+def ca21_pod_result(kctl: list[str], name: str) -> tuple[int, str] | None:
+    """Returns the exit code and logs of a terminated caller pod, or None
+    while it runs."""
+    pod = json.loads(lib.run(*kctl, "-n", CA21_NS, "get", "pod", name, "-o", "json").stdout)
+    statuses = (pod.get("status") or {}).get("containerStatuses") or []
+    terminated = ((statuses[0].get("state") or {}).get("terminated") if statuses else None)
+    if terminated is None:
+        return None
+    logs = lib.run(*kctl, "-n", CA21_NS, "logs", name, check=False).stdout
+    return int(terminated.get("exitCode", -1)), logs
+
+
+def ca21_run_callers(kctl: list[str], cases: list[tuple[str, dict, list[str] | None, str]]) -> tuple[list[str], dict[str, int]]:
+    """Starts each (name, pod, want, what) caller pod, waits for all to
+    finish, and returns the failures of ca21_failure and each exit code."""
+    for _, pod, _, _ in cases:
+        lib.run(*kctl, "apply", "-f", "-", input=json.dumps(pod))
+    failures, codes = [], {}
+    for name, _, want, what in cases:
+        try:
+            code, logs = lib.wait_until(
+                lambda name=name: ca21_pod_result(kctl, name), timeout=CA21_POD_TIMEOUT, interval=2.0, what=f"CA-21 caller pod {name}"
+            )
+        except TimeoutError as exc:
+            raise RuntimeError(f"CA-21: {exc} ({probe_pod_state(kctl, CA21_NS, name, 'ate-env')})") from exc
+        codes[name] = code
+        lib.step(f"  {what}: exit {code} ({' '.join(logs.split()) or 'no output'})")
+        if failure := ca21_failure(what, want, code, logs):
+            failures.append(failure)
+    return failures, codes
+
+
+def check_ca21_oidc_policy(target: KindTarget, ate_env: Path, ns: str, tmpl: str, imgs: dict[str, str]) -> None:
+    """CA-21: OIDC with the cluster's issuer and a policy, in Kind.
+
+    It redeploys ate-env-api in ns with --api-tls podcert,
+    --api-oidc-config-file for the cluster's own issuer and
+    --api-authz-policy-file (ca21_policy). The render keeps the template, the
+    images and WORKER_REPLICAS of deploy_manifests and drops its other flags
+    (metrics, port proxy, environment metadata, default egress policy), which
+    the create does not need. `ate-env manifest` refuses the OIDC flag with
+    --network-policy, so this phase renders no NetworkPolicy and deletes the
+    one of MH-13. It runs after every other check for that reason, and a
+    KEEP_CLUSTER cluster ends with this deployment.
+    Caller pods in CA21_NS run the ate-env CLI against the Service over TLS
+    with projected ServiceAccount tokens:
+    - the bound ServiceAccount creates an environment in ns, and gets
+      PermissionDenied in CA21_OTHER_ATESPACE;
+    - an unbound ServiceAccount gets PermissionDenied in ns;
+    - a token of the bound ServiceAccount with another audience gets
+      Unauthenticated.
+    The bound ServiceAccount then deletes its environment when it created one.
+    """
+    lib.step("CA-21: redeploying ate-env-api with an OIDC provider for the cluster's issuer and a policy...")
+    kctl = ["kubectl", f"--context={target.context}"]
+    issuer = json.loads(lib.run(*kctl, "get", "--raw", "/.well-known/openid-configuration").stdout)["issuer"]
+    lib.step(f"  cluster issuer: {issuer}")
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        oidc_file, policy_file = Path(tmp_dir) / "oidc.yaml", Path(tmp_dir) / "policy.yaml"
+        # JSON is valid YAML.
+        oidc_file.write_text(json.dumps(ca21_oidc_config(issuer)))
+        policy_file.write_text(json.dumps(ca21_policy(ns)))
+        manifest = lib.run(
+            str(ate_env), "manifest", "--namespace", ns, "--template", tmpl,
+            "--api-image", imgs["api"], "--worker-image", imgs["worker"], "--replicas", WORKER_REPLICAS,
+            "--api-tls", "podcert",
+            "--api-oidc-config-file", str(oidc_file),
+            "--api-authz-policy-file", str(policy_file),
+        ).stdout
+    lib.run(*kctl, "-n", ns, "delete", "networkpolicy", "ate-env-api", "--ignore-not-found")
+    lib.run(*kctl, "apply", "-f", "-", input=manifest)
+    lib.run(*kctl, "-n", ns, "rollout", "status", "deploy/ate-env-api", "--timeout=180s", capture=False)
+
+    env_id = f"ca21-{os.urandom(3).hex()}"
+    bound, unbound = ca21_principal(CA21_BOUND_SA), ca21_principal(CA21_UNBOUND_SA)
+
+    def create(atespace: str) -> list[str]:
+        return ca21_cli_args(ns, ["create", env_id, "--atespace", atespace, "--template", tmpl, "--template-atespace", ns])
+
+    def denied(principal: str, atespace: str) -> str:
+        # The Go client maps PermissionDenied to ErrPermissionDenied, whose
+        # text the CLI prints before the server's message (CA-28).
+        return f'permission denied: principal "{principal}" may not use atespace "{atespace}"'
+
+    # A rerun on REUSE_CLUSTER can find the last run's namespace terminating.
+    lib.run(*kctl, "delete", "namespace", CA21_NS, "--ignore-not-found", "--wait=false", check=False)
+    lib.run(*kctl, "wait", "--for=delete", f"namespace/{CA21_NS}", "--timeout=120s", check=False)
+    try:
+        lib.pipe(["kubectl", "create", "namespace", CA21_NS, "--dry-run=client", "-o", "yaml"], [*kctl, "apply", "-f", "-"])
+        for sa in (CA21_BOUND_SA, CA21_UNBOUND_SA):
+            lib.run(*kctl, "apply", "-f", "-", input=json.dumps(
+                {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": sa, "namespace": CA21_NS}}
+            ))
+        failures, codes = ca21_run_callers(kctl, [
+            ("ca21-create", ca21_caller_pod("ca21-create", imgs["cli"], CA21_BOUND_SA, CA21_AUDIENCE, create(ns)),
+             None, f"{bound} creates {env_id} in atespace {ns}"),
+            ("ca21-other-atespace", ca21_caller_pod("ca21-other-atespace", imgs["cli"], CA21_BOUND_SA, CA21_AUDIENCE, create(CA21_OTHER_ATESPACE)),
+             [denied(bound, CA21_OTHER_ATESPACE)], f"{bound} in atespace {CA21_OTHER_ATESPACE}"),
+            ("ca21-unbound", ca21_caller_pod("ca21-unbound", imgs["cli"], CA21_UNBOUND_SA, CA21_AUDIENCE, create(ns)),
+             [denied(unbound, ns)], f"{unbound} in atespace {ns}"),
+            ("ca21-wrong-audience", ca21_caller_pod("ca21-wrong-audience", imgs["cli"], CA21_BOUND_SA, "not-" + CA21_AUDIENCE, create(ns)),
+             ["code = Unauthenticated"], f"{bound} with audience not-{CA21_AUDIENCE}"),
+        ])
+        # The environment holds a worker of the pool until it is deleted.
+        if codes["ca21-create"] == 0:
+            failures += ca21_run_callers(kctl, [
+                ("ca21-delete", ca21_caller_pod("ca21-delete", imgs["cli"], CA21_BOUND_SA, CA21_AUDIENCE,
+                                                ca21_cli_args(ns, ["delete", env_id, "--atespace", ns])),
+                 None, f"{bound} deletes {env_id} in atespace {ns}"),
+            ])[0]
+        if failures:
+            # ate-env-api logs why it refused a token, e.g. a failed key fetch.
+            api_logs = lib.run(*kctl, "-n", ns, "logs", "deploy/ate-env-api", "--tail=100", check=False).stdout
+            raise RuntimeError("CA-21: OIDC callers under the policy:\n" + "\n".join(failures) + "\nate-env-api logs:\n" + api_logs)
+    finally:
+        lib.run(*kctl, "delete", "namespace", CA21_NS, "--ignore-not-found", "--wait=false", check=False)
+
+
 def pick_port() -> int:
     if raw := os.environ.get("LOCAL_PORT"):
         port = int(raw)
@@ -1267,6 +1528,8 @@ def main() -> None:
         run_tests(root, target, ate_env, ns, tmpl, port, auth_token, harbor_py, harbor_bin_dir)
         run_reporter(root, target, ate_ctl, ate_env, imgs["reporter"])
         check_mh5_security_context(target, REPORTER_NS, "ate-env-reporter")
+        # Last: it redeploys ate-env-api without the NetworkPolicy.
+        check_ca21_oidc_policy(target, ate_env, ns, tmpl, imgs)
         lib.step("PASS: E2E Kind pipeline succeeded!")
     finally:
         try:
