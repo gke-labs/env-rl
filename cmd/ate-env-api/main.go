@@ -246,7 +246,7 @@ func main() {
 		storeBurst        = flag.Int("environment-store-burst", defaultEnvironmentStoreBurst, "with --environment-store=configmaps, how many requests to the Kubernetes API this process can send at once before --environment-store-qps applies")
 		environmentsTTL   = flag.Duration("metrics-environments-ttl", telemetry.DefaultEnvironmentsCacheTTL, "how long ate_env_api_environments serves one read of the control plane (a ListActors per atespace) before a scrape reads it again")
 		routerPoolSize    = flag.Int("router-pool-size", 0, "number of persistent round_robin gRPC connections pooled to the atenet router; 0 opens one connection per guest call (defaults to ATE_ENV_ROUTER_POOL_SIZE when the flag is not set)")
-		reactiveWake      = flag.Bool("reactive-wake", false, "skip the pre-flight ensureAwake probe for environments cached as awake (defaults to ATE_ENV_REACTIVE_WAKE when the flag is not set); on an environment suspended outside this server, idempotent calls and StartProcess to a guest with start-request-id wake and retry, while SignalProcess and StartProcess to an older guest evict the cache entry and return Unavailable")
+		reactiveWake      = flag.Bool("reactive-wake", false, "skip the pre-flight ensureAwake probe for environments cached as awake (defaults to ATE_ENV_REACTIVE_WAKE when the flag is not set); on an environment suspended outside this server, idempotent calls and StartProcess to a guest with start-request-id wake and retry, while SignalProcess and StartProcess to an older guest evict the cache entry and return Unavailable (except StartProcess on pre-guest AssignWorker prerequisite errors, which wake and retry)")
 	)
 	flag.Parse()
 

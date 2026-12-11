@@ -814,7 +814,8 @@ func (s *Server) StartProcess(ctx context.Context, req *ateenvv1alpha.StartProce
 	// actually came back from a current guest. For a transient state like
 	// SUSPENDING, the follow-up guestSession -> ensureAwake waits for the
 	// transition and resumes the environment (which can take up to WakeBudget
-	// per retry), while CRASHED and DELETING fail fast per WF-2/WF-15. Scoped
+	// per retry, so up to four wake budgets across the initial call and three
+	// retries), while CRASHED and DELETING fail fast per WF-2/WF-15. Scoped
 	// to StartProcess here; extending to other guest RPCs is a follow-up.
 	const maxStartAssignRetries = 3
 	var (

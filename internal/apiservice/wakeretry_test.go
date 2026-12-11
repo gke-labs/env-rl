@@ -464,11 +464,48 @@ func TestWF19StartProcessAssignWorkerRetryBoundsAndFilter(t *testing.T) {
 			t.Errorf("router checks = %d, want 2 (1 probe + 1 StartProcess, no retry after cancel)", got)
 		}
 	})
+
+	t.Run("stops when caller deadline expires during retry backoff", func(t *testing.T) {
+		te := newFullTestEnv(t)
+		te.srv.ReactiveWake = false
+		te.srv.RouterPoolSize = 1
+		envCtx := registerGuest(t, te, "assign-backoff-deadline")
+		te.control.SetState("assign-backoff-deadline", ateapipb.ActorState_ACTOR_STATE_RUNNING)
+
+		// Warm the pooled router connection so loopback RPC latency is tiny
+		// relative to the 20ms deadline (strictly shorter than the 25ms
+		// minimum first retry backoff).
+		_, _ = te.procClient.GetProcess(envCtx, &ateenvv1alpha.GetProcessRequest{ProcessId: "warm"})
+
+		var calls atomic.Int32
+		te.router.NotRunningBody = func(string) string {
+			return assignWorkerRouterBody("assign-backoff-deadline", "SUSPENDING")
+		}
+		te.router.Running = func(string) bool {
+			// Probe (1) succeeds; first StartProcess (2) fails with AssignWorker
+			// prerequisite error and enters backoff.
+			return calls.Add(1) == 1
+		}
+
+		deadlineCtx, cancel := context.WithTimeout(envCtx, 20*time.Millisecond)
+		defer cancel()
+
+		_, err := te.procClient.StartProcess(deadlineCtx, &ateenvv1alpha.StartProcessRequest{Command: []string{"true"}})
+		if status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("code = %v (%v), want DeadlineExceeded", status.Code(err), err)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Errorf("router checks = %d, want 2 (1 probe + 1 StartProcess, canceled during backoff)", got)
+		}
+		if _, got := te.router.GuestRequests("/ateenv.v1alpha.ProcessService/StartProcess"); got != 0 {
+			t.Errorf("guest StartProcess deliveries = %d, want 0", got)
+		}
+	})
 }
 
 // TestWF19StartProcessReactiveWakeAssignWorkerRetry checks WF-19 under
-// ReactiveWake=true for cold calls (fastPath == false) and older guests
-// without start-request-id.
+// ReactiveWake=true for cold calls (fastPath == false), fast-path current
+// guests (with start-request-id), and older guests without start-request-id.
 func TestWF19StartProcessReactiveWakeAssignWorkerRetry(t *testing.T) {
 	t.Run("cold call retries pre-guest AssignWorker error", func(t *testing.T) {
 		te := newFullTestEnv(t)
@@ -553,6 +590,162 @@ func TestWF19StartProcessReactiveWakeAssignWorkerRetry(t *testing.T) {
 		}
 		if got := deliveries.Load(); got != 1 {
 			t.Errorf("old guest StartProcess deliveries = %d, want 1", got)
+		}
+	})
+
+	t.Run("fast-path current guest caps AssignWorker retries at 4 attempts", func(t *testing.T) {
+		te := newFullTestEnv(t)
+		te.srv.RouterPoolSize = 2
+		te.srv.ReactiveWake = true
+		t.Cleanup(te.srv.Close)
+
+		envID := "rw-fast-current-cap"
+		envCtx := registerGuest(t, te, envID)
+		te.control.SetState(envID, ateapipb.ActorState_ACTOR_STATE_RUNNING)
+
+		// Warm awake cache and record x-ate-env-guest-caps: start-request-id.
+		if _, err := te.procClient.GetProcess(envCtx, &ateenvv1alpha.GetProcessRequest{ProcessId: "warm"}); status.Code(err) != codes.NotFound {
+			t.Fatalf("warmup GetProcess = %v, want NotFound", err)
+		}
+		getsBefore := te.control.Gets()
+
+		var calls atomic.Int32
+		te.router.NotRunningBody = func(string) string {
+			return assignWorkerRouterBody(envID, "SUSPENDING")
+		}
+		te.router.Running = func(string) bool {
+			// Odd calls (1, 3, 5, 7) are the 4 StartProcess attempts (refused);
+			// even calls (2, 4, 6) are the 3 wake probes (succeed).
+			return calls.Add(1)%2 == 0
+		}
+
+		_, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{Command: []string{"true"}})
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("code = %v (%v), want Unavailable", status.Code(err), err)
+		}
+		if !strings.Contains(err.Error(), "AssignWorker prerequisite not met") {
+			t.Errorf("final err = %v, want router AssignWorker text", err)
+		}
+		if got := calls.Load(); got != 7 {
+			t.Errorf("router checks = %d, want 7 (4 StartProcess attempts + 3 wake probes)", got)
+		}
+		if _, got := te.router.GuestRequests("/ateenv.v1alpha.ProcessService/StartProcess"); got != 0 {
+			t.Errorf("guest StartProcess deliveries = %d, want 0", got)
+		}
+		if got := te.control.Gets() - getsBefore; got != 1 {
+			t.Errorf("control plane GetActor reads = %d, want 1 (initial fast-path check only)", got)
+		}
+	})
+
+	t.Run("fast-path current guest stops when WF-11 replay carries guest trailer", func(t *testing.T) {
+		te := newFullTestEnv(t)
+		te.srv.RouterPoolSize = 2
+		te.srv.ReactiveWake = true
+		t.Cleanup(te.srv.Close)
+
+		ctx := context.Background()
+		envID := "rw-fast-replay-trailer"
+		if _, err := te.envClient.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: envID}); err != nil {
+			t.Fatalf("CreateEnvironment: %v", err)
+		}
+		te.control.SetState(envID, ateapipb.ActorState_ACTOR_STATE_RUNNING)
+
+		var deliveries atomic.Int32
+		stub := &inspectingGuestServer{
+			onGet: func(gctx context.Context, _ *ateenvv1alpha.GetProcessRequest) (*ateenvv1alpha.Process, error) {
+				_ = grpc.SetTrailer(gctx, metadata.Pairs("x-ate-env-guest-caps", "start-request-id"))
+				return nil, status.Error(codes.NotFound, "not found")
+			},
+			onStart: func(gctx context.Context, _ *ateenvv1alpha.StartProcessRequest) (*ateenvv1alpha.Process, error) {
+				deliveries.Add(1)
+				_ = grpc.SetTrailer(gctx, metadata.Pairs("x-ate-env-guest-caps", "start-request-id"))
+				return nil, status.Error(codes.Unavailable, assignWorkerRouterBody(envID, "SUSPENDING"))
+			},
+		}
+		grpcSrv := grpc.NewServer()
+		ateenvv1alpha.RegisterProcessServiceServer(grpcSrv, stub)
+		t.Cleanup(grpcSrv.Stop)
+		te.router.Register(envID, grpcSrv)
+
+		envCtx := metadata.AppendToOutgoingContext(ctx, "x-env-id", envID, "x-env-atespace", "ate-env")
+		if _, err := te.procClient.GetProcess(envCtx, &ateenvv1alpha.GetProcessRequest{ProcessId: "warm"}); status.Code(err) != codes.NotFound {
+			t.Fatalf("warmup GetProcess = %v, want NotFound", err)
+		}
+
+		var calls atomic.Int32
+		te.router.NotRunningBody = func(string) string {
+			return assignWorkerRouterBody(envID, "SUSPENDING")
+		}
+		te.router.Running = func(string) bool {
+			// Call 1 is the fast-path StartProcess (refused pre-guest);
+			// Call 2 is the WF-11 wake probe; Call 3 is the WF-11 replay StartProcess
+			// which reaches the guest and returns Unavailable + guest-caps trailer.
+			return calls.Add(1) != 1
+		}
+
+		_, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{Command: []string{"true"}})
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("code = %v (%v), want Unavailable", status.Code(err), err)
+		}
+		if got := deliveries.Load(); got != 1 {
+			t.Errorf("guest StartProcess deliveries = %d, want 1 (must not retry replay with guest trailer)", got)
+		}
+		if got := calls.Load(); got != 3 {
+			t.Errorf("router checks = %d, want 3 (fast-path refusal + WF-11 probe + replay)", got)
+		}
+	})
+
+	t.Run("fast-path old guest stops at 4 attempts with single fast-path actor read", func(t *testing.T) {
+		te := newFullTestEnv(t)
+		te.srv.RouterPoolSize = 2
+		te.srv.ReactiveWake = true
+		t.Cleanup(te.srv.Close)
+
+		ctx := context.Background()
+		envID := "rw-fast-old-cap"
+		if _, err := te.envClient.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: envID}); err != nil {
+			t.Fatalf("CreateEnvironment: %v", err)
+		}
+		te.control.SetState(envID, ateapipb.ActorState_ACTOR_STATE_RUNNING)
+
+		var deliveries atomic.Int32
+		oldGuest := &inspectingGuestServer{
+			onStart: func(_ context.Context, _ *ateenvv1alpha.StartProcessRequest) (*ateenvv1alpha.Process, error) {
+				deliveries.Add(1)
+				return &ateenvv1alpha.Process{ProcessId: "p-old-ok"}, nil
+			},
+		}
+		grpcSrv := grpc.NewServer()
+		ateenvv1alpha.RegisterProcessServiceServer(grpcSrv, oldGuest)
+		t.Cleanup(grpcSrv.Stop)
+		te.router.Register(envID, grpcSrv)
+
+		envCtx := metadata.AppendToOutgoingContext(ctx, "x-env-id", envID, "x-env-atespace", "ate-env")
+		_, _ = te.procClient.GetProcess(envCtx, &ateenvv1alpha.GetProcessRequest{ProcessId: "warm"})
+		getsBefore := te.control.Gets()
+
+		var calls atomic.Int32
+		te.router.NotRunningBody = func(string) string {
+			return assignWorkerRouterBody(envID, "SUSPENDING")
+		}
+		te.router.Running = func(string) bool {
+			// Odd calls (1, 3, 5, 7) are StartProcess attempts (refused);
+			// even calls (2, 4, 6) are forced wake probes (succeed).
+			return calls.Add(1)%2 == 0
+		}
+
+		_, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{Command: []string{"true"}})
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("code = %v (%v), want Unavailable", status.Code(err), err)
+		}
+		if got := calls.Load(); got != 7 {
+			t.Errorf("router checks = %d, want 7 (4 StartProcess attempts + 3 wake probes)", got)
+		}
+		if got := deliveries.Load(); got != 0 {
+			t.Errorf("old guest StartProcess deliveries = %d, want 0", got)
+		}
+		if got := te.control.Gets() - getsBefore; got != 1 {
+			t.Errorf("control plane GetActor reads = %d, want 1 (fastPath cleared after first attempt)", got)
 		}
 	})
 }

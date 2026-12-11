@@ -530,6 +530,10 @@ func (s *Server) noCapacityLeft(since time.Time) time.Duration {
 // Current ate-env-guest builds attach guestCapsHeader (x-ate-env-guest-caps) on
 // every StartProcess response (guest/process/service.go); if that trailer is
 // present, the request reached the guest and must not be retried.
+// Limitation: the trailer check does not protect an older guest that sends no
+// x-ate-env-guest-caps trailer if that guest itself ever returned Unavailable
+// with routerAssignWorkerPrereqText (current repository guest builds do not
+// return this error).
 func isTransientAssignWorkerUnavailable(err error, trailer metadata.MD) bool {
 	if status.Code(err) != codes.Unavailable {
 		return false
