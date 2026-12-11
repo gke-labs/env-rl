@@ -979,14 +979,16 @@ routes enforced by this build).
    `ate-env-api-authz-policy`, mounts it read-only as a directory at `/etc/ate-env/authz-policy`
    without `subPath`, and passes `-authz-policy-file=/etc/ate-env/authz-policy/policy.yaml`. It adds
    no pod annotation. Each later run of `ate-env manifest` must include the flag; without it, the
-   Deployment drops `-authz-policy-file` and serves without a policy.
+   Deployment drops `-authz-policy-file` and serves without a policy, while the ConfigMap stays in
+   the cluster (`kubectl -n ate-env delete configmap ate-env-api-authz-policy`).
 
 To change the policy, edit the file and apply the manifest again, or update key `policy.yaml` of the
-ConfigMap `ate-env-api-authz-policy`. The kubelet updates the mounted directory within its sync
-period, and `ate-env-api` reloads the file on the next request with no pod restart. A file that
-fails to read or validate keeps the last valid policy and logs the error once. Streams that are
-already open when a binding is removed stay open until they end; run
-`kubectl -n ate-env rollout restart deploy/ate-env-api` to end them at once.
+ConfigMap `ate-env-api-authz-policy`. Each replica reloads the file on the next request after its
+kubelet updates the mounted directory, with no pod restart. A file that fails to read or validate
+keeps the last valid policy and logs the error once. While replicas wait for their kubelet sync, a
+removed binding can stay in effect on some of them, and streams that are already open stay open
+until they end. Run `kubectl -n ate-env rollout restart deploy/ate-env-api` to apply a removal on
+all replicas at once and end open streams.
 
 Upgrading an existing deployment to a policy:
 
@@ -1000,8 +1002,9 @@ Upgrading an existing deployment to a policy:
    without widening them, `ListEnvironments` and the port proxy refuse other atespaces. On a build
    where the port proxy does not check the policy yet, widening `--port-proxy-atespaces` opens those
    atespaces on the port proxy to `token:static` too.
-4. Move callers to mTLS or OIDC principals (with `-tls-client-ca-file` or `-oidc-config-file` on
-   `ate-env-api`), then narrow or remove the `token:static` binding.
+4. Move callers to mTLS or OIDC principals (add `-tls-client-ca-file` or `-oidc-config-file` and
+   their mounts to the `ate-env-api` Deployment by hand, because `ate-env manifest` has no flag for
+   them yet), then narrow or remove the `token:static` binding.
 
 Limits:
 
@@ -1202,7 +1205,7 @@ Available Commands:
 
 Flags:
       --api-allowed-hosts strings                   extra host names that HTTP clients may use to reach ate-env-api, e.g. an internal load balancer name (a leading *. allows the names below it); the Service's in-cluster names, in the cluster's own DNS domain, IP addresses and localhost are always allowed
-      --api-authz-policy-file string                local YAML or JSON file with the per-caller authorization policy of ate-env-api (bindings of members to atespaces). The manifest checks it as ate-env-api does at start, carries it in the ConfigMap ate-env-api-authz-policy, mounts it read-only as a directory without subPath, and passes -authz-policy-file. It adds no pod annotation: ate-env-api reloads the file when the kubelet updates the ConfigMap. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. When binding other atespaces, also widen --list-environments-atespaces and --port-proxy-atespaces. Limits: docs/security/threat-model.md
+      --api-authz-policy-file string                local YAML or JSON file with the per-caller authorization policy of ate-env-api (bindings of members to atespaces). The manifest checks it as ate-env-api does at start, carries it in the ConfigMap ate-env-api-authz-policy, mounts it read-only as a directory without subPath, and passes -authz-policy-file. It adds no pod annotation: ate-env-api reloads the file when the kubelet updates the ConfigMap. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. When binding other atespaces, also widen --list-environments-atespaces and --port-proxy-atespaces. Turning it off later leaves the object: kubectl -n <namespace> delete configmap ate-env-api-authz-policy. Limits: docs/security/threat-model.md
       --api-image string                            digest-pinned ate-env-api image for the API service; it must run as a numeric non-root uid, or the pod fails at container create (runAsNonRoot) (required: this ate-env was built from source; release binaries default to the image published with the release, see docs/release.md)
       --api-port int32                              port the ate-env-api service listens on (default 7777)
       --api-replicas int32                          number of API service replicas (default 1)

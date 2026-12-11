@@ -119,10 +119,26 @@ func parseAuthzPolicy(data []byte) (*authzPolicy, error) {
 	return p, nil
 }
 
-// ValidateAuthzPolicy checks that data is a valid -authz-policy-file (CA-7).
-func ValidateAuthzPolicy(data []byte) error {
-	_, err := parseAuthzPolicy(data)
-	return err
+// AuthzPolicy is a validated -authz-policy-file (CA-7).
+type AuthzPolicy struct {
+	inner *authzPolicy
+}
+
+// ParseAuthzPolicy parses and validates a -authz-policy-file (CA-7).
+func ParseAuthzPolicy(data []byte) (*AuthzPolicy, error) {
+	p, err := parseAuthzPolicy(data)
+	if err != nil {
+		return nil, err
+	}
+	return &AuthzPolicy{inner: p}, nil
+}
+
+// Names reports whether at least one binding in the policy names principal.
+func (p *AuthzPolicy) Names(principal string) bool {
+	if p == nil || p.inner == nil {
+		return false
+	}
+	return p.inner.names(principal)
 }
 
 // checkSingleYAMLDoc reports an error when data holds more than one YAML

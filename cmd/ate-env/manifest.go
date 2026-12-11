@@ -811,15 +811,17 @@ ate-env manifest workerpool`,
 				}
 				mCfg.defaultEgressPolicy = policy
 			}
+			var authzHasAnonymous bool
 			if cmd.Flags().Changed("api-authz-policy-file") {
 				if apiAuthzPolicyFile == "" {
 					return errors.New("--api-authz-policy-file is empty; omit it to deploy without an authorization policy")
 				}
-				policy, err := readAuthzPolicy(apiAuthzPolicyFile)
+				policy, hasAnon, err := readAuthzPolicy(apiAuthzPolicyFile)
 				if err != nil {
 					return err
 				}
 				mCfg.authzPolicy = policy
+				authzHasAnonymous = hasAnon
 			}
 			if err := writeManifests(cmd.OutOrStdout(), buildManifests(mCfg)); err != nil {
 				return err
@@ -830,6 +832,10 @@ ate-env manifest workerpool`,
 			}
 			if mCfg.networkPolicy {
 				fmt.Fprint(cmd.ErrOrStderr(), networkPolicyNote)
+			}
+			if mCfg.insecureNoAuth && len(mCfg.authzPolicy) > 0 && !authzHasAnonymous {
+				fmt.Fprintf(cmd.ErrOrStderr(), "note: --insecure-no-auth authenticates every caller as %s, and --api-authz-policy-file does not bind %s; every gRPC call to this deployment gets PermissionDenied until the policy binds %s\n",
+					apiservice.PrincipalAnonymous, apiservice.PrincipalAnonymous, apiservice.PrincipalAnonymous)
 			}
 			return nil
 		},
@@ -846,7 +852,7 @@ ate-env manifest workerpool`,
 	cmd.Flags().BoolVar(&mCfg.insecureNoAuth, "insecure-no-auth", false, "deploy ate-env-api without a caller token, and pass it -insecure-no-auth: anyone who can reach its Service can create environments, run commands in them and reach their ports")
 	cmd.Flags().StringVar(&mCfg.apiTLS, "api-tls", apiTLSOff, "where ate-env-api's serving certificate comes from: podcert projects a servicedns.podcert.ate.dev/identity certificate for <service>.<namespace>.svc (needs --api-router-tls), secret mounts the kubernetes.io/tls Secret of --api-tls-secret (cert-manager writes one), and off serves plaintext and passes -insecure-plaintext. With podcert or secret, clients must dial TLS and the readiness probe uses HTTPS")
 	cmd.Flags().StringVar(&mCfg.apiTLSSecret, "api-tls-secret", "", "kubernetes.io/tls Secret in --namespace whose tls.crt and tls.key ate-env-api serves with --api-tls=secret; ate-env-api reloads them when the kubelet updates the mounted files")
-	cmd.Flags().StringVar(&apiAuthzPolicyFile, "api-authz-policy-file", "", "local YAML or JSON file with the per-caller authorization policy of ate-env-api (bindings of members to atespaces). The manifest checks it as ate-env-api does at start, carries it in the ConfigMap "+authzPolicyConfigMap+", mounts it read-only as a directory without subPath, and passes -authz-policy-file. It adds no pod annotation: ate-env-api reloads the file when the kubelet updates the ConfigMap. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. When binding other atespaces, also widen --list-environments-atespaces and --port-proxy-atespaces. Limits: docs/security/threat-model.md")
+	cmd.Flags().StringVar(&apiAuthzPolicyFile, "api-authz-policy-file", "", "local YAML or JSON file with the per-caller authorization policy of ate-env-api (bindings of members to atespaces). The manifest checks it as ate-env-api does at start, carries it in the ConfigMap "+authzPolicyConfigMap+", mounts it read-only as a directory without subPath, and passes -authz-policy-file. It adds no pod annotation: ate-env-api reloads the file when the kubelet updates the ConfigMap. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. When binding other atespaces, also widen --list-environments-atespaces and --port-proxy-atespaces. Turning it off later leaves the object: kubectl -n <namespace> delete configmap "+authzPolicyConfigMap+". Limits: docs/security/threat-model.md")
 	cmd.Flags().StringVar(&mCfg.listAtespaces, "list-environments-atespaces", "", "comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)")
 	cmd.Flags().DurationVar(&mCfg.egressPolicyCacheTTL, "egress-policy-cache-ttl", 0, "render ate-env-api's --egress-policy-cache-ttl: the TTL of the egress gateway's policy cache (Substrate's --egress-policy-cache-ttl), which the wait of SetEnvironmentEgressPolicy uses. Unset leaves the server's default, 10s, Substrate's default")
 	cmd.Flags().IntVar(&mCfg.routerPoolSize, "router-pool-size", 0, "render ate-env-api's -router-pool-size: the number of gRPC connections it keeps to the atenet router and shares between guest calls; 0 opens one connection per guest call. Unset leaves the choice to the server: ATE_ENV_ROUTER_POOL_SIZE when set, else 0")
@@ -1208,31 +1214,46 @@ const (
 )
 
 // readAuthzPolicy reads the file of --api-authz-policy-file and returns its
-// content when ate-env-api would accept it (CA-7) and a ConfigMap can hold
-// it (CA-18).
-func readAuthzPolicy(path string) ([]byte, error) {
+// content and whether it binds anonymous when ate-env-api would accept it
+// (CA-7) and a ConfigMap can hold it (CA-18).
+func readAuthzPolicy(path string) ([]byte, bool, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("--api-authz-policy-file: %w", err)
+		return nil, false, fmt.Errorf("--api-authz-policy-file: %w", err)
 	}
 	defer f.Close()
+	if info, err := f.Stat(); err == nil && info.Mode().IsRegular() && info.Size() > maxConfigMapBytes {
+		return nil, false, tooLargeAuthzPolicyError(path, info.Size())
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxConfigMapBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("--api-authz-policy-file: %w", err)
+		return nil, false, fmt.Errorf("--api-authz-policy-file: %w", err)
 	}
 	if len(data) > maxConfigMapBytes {
-		return nil, fmt.Errorf("--api-authz-policy-file %s: exceeds %d bytes (1 MiB), the most a ConfigMap holds; mount a larger file into ate-env-api another way and set its -authz-policy-file", path, maxConfigMapBytes)
+		var fileSize int64
+		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() && info.Size() > maxConfigMapBytes {
+			fileSize = info.Size()
+		}
+		return nil, false, tooLargeAuthzPolicyError(path, fileSize)
 	}
 	if size := len(authzPolicyKey) + len(data); size > maxConfigMapBytes {
-		return nil, fmt.Errorf("--api-authz-policy-file %s: %d bytes with key %q, and a ConfigMap holds at most %d (1 MiB); mount a larger file into ate-env-api another way and set its -authz-policy-file", path, size, authzPolicyKey, maxConfigMapBytes)
+		return nil, false, fmt.Errorf("--api-authz-policy-file %s: %d bytes with key %q, and a ConfigMap holds at most %d (1 MiB); mount a larger file into ate-env-api another way and set its -authz-policy-file", path, size, authzPolicyKey, maxConfigMapBytes)
 	}
 	if !utf8.Valid(data) {
-		return nil, fmt.Errorf("--api-authz-policy-file %s: file is not valid UTF-8", path)
+		return nil, false, fmt.Errorf("--api-authz-policy-file %s: file is not valid UTF-8", path)
 	}
-	if err := apiservice.ValidateAuthzPolicy(data); err != nil {
-		return nil, fmt.Errorf("--api-authz-policy-file %s: %w", path, err)
+	policy, err := apiservice.ParseAuthzPolicy(data)
+	if err != nil {
+		return nil, false, fmt.Errorf("--api-authz-policy-file %s: %w", path, err)
 	}
-	return data, nil
+	return data, policy.Names(apiservice.PrincipalAnonymous), nil
+}
+
+func tooLargeAuthzPolicyError(path string, fileSize int64) error {
+	if fileSize > 0 {
+		return fmt.Errorf("--api-authz-policy-file %s: %d bytes, exceeds %d bytes (1 MiB), the most a ConfigMap holds; mount a larger file into ate-env-api another way and set its -authz-policy-file", path, fileSize, maxConfigMapBytes)
+	}
+	return fmt.Errorf("--api-authz-policy-file %s: exceeds %d bytes (1 MiB), the most a ConfigMap holds; mount a larger file into ate-env-api another way and set its -authz-policy-file", path, maxConfigMapBytes)
 }
 
 // buildAuthzPolicyConfigMap returns the ConfigMap with the authorization

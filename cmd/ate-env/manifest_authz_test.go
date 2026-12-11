@@ -322,8 +322,8 @@ bindings:
 		}
 		out, err = runManifest(t, "--api-authz-policy-file="+write("over-raw-mib.yaml", overRawMiB))
 		if err == nil || !strings.Contains(err.Error(), "--api-authz-policy-file") ||
-			!strings.Contains(err.Error(), "exceeds 1048576 bytes (1 MiB)") {
-			t.Errorf("over raw 1 MiB limit: err = %v, want flag name and exceeds 1048576 bytes (1 MiB)", err)
+			!strings.Contains(err.Error(), "1048676 bytes, exceeds 1048576 bytes (1 MiB)") {
+			t.Errorf("over raw 1 MiB limit: err = %v, want flag name, file size and exceeds 1048576 bytes (1 MiB)", err)
 		}
 		if strings.Contains(out, "apiVersion:") || strings.Contains(out, "kind:") {
 			t.Errorf("over raw 1 MiB limit printed a manifest:\n%s", out)
@@ -491,6 +491,43 @@ bindings:
 			if !slices.Contains(args, want) {
 				t.Errorf("args %v lack %q", args, want)
 			}
+		}
+	})
+
+	t.Run("insecure-no-auth without anonymous writes stderr note", func(t *testing.T) {
+		anonPath := write("with-anon.yaml", "bindings:\n  - members: [token:static]\n    atespaces: [ate-env]\n  - members: [anonymous]\n    atespaces: [team-a]\n")
+		for name, tc := range map[string]struct {
+			extra    []string
+			wantNote bool
+		}{
+			"insecure-no-auth without anonymous": {[]string{"--insecure-no-auth", "--api-authz-policy-file=" + policyPath}, true},
+			"insecure-no-auth with anonymous":    {[]string{"--insecure-no-auth", "--api-authz-policy-file=" + anonPath}, false},
+			"token auth without anonymous":       {[]string{"--api-authz-policy-file=" + policyPath}, false},
+			"insecure-no-auth without policy":    {[]string{"--insecure-no-auth"}, false},
+		} {
+			t.Run(name, func(t *testing.T) {
+				cmd := newManifestCommand()
+				var stdout, stderr bytes.Buffer
+				cmd.SetOut(&stdout)
+				cmd.SetErr(&stderr)
+				args := append([]string{
+					"--api-image=example.com/api@sha256:cccc",
+					"--worker-image=example.com/worker@sha256:bbbb",
+				}, tc.extra...)
+				cmd.SetArgs(args)
+				if err := cmd.Execute(); err != nil {
+					t.Fatal(err)
+				}
+				hasNote := strings.Contains(stderr.String(), "PermissionDenied") &&
+					strings.Contains(stderr.String(), "does not bind anonymous")
+				if hasNote != tc.wantNote {
+					t.Errorf("stderr note = %v, want %v:\n%s", hasNote, tc.wantNote, stderr.String())
+				}
+				if strings.Contains(stdout.String(), "PermissionDenied") || strings.Contains(stdout.String(), "note:") {
+					t.Errorf("stdout contains stderr note:\n%s", stdout.String())
+				}
+				decodeManifestDocs(t, stdout.String())
+			})
 		}
 	})
 }
