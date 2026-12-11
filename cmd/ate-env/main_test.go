@@ -271,6 +271,9 @@ func TestHelpDoesNotPrintAuthToken(t *testing.T) {
 			if !strings.Contains(out, "--auth-token") || !strings.Contains(out, "$SUBSTRATE_ENV_AUTH_TOKEN") {
 				t.Errorf("help output must list --auth-token and name $SUBSTRATE_ENV_AUTH_TOKEN:\n%s", out)
 			}
+			if !strings.Contains(out, "--auth-token-file") || !strings.Contains(out, "$SUBSTRATE_ENV_AUTH_TOKEN_FILE") {
+				t.Errorf("help output must list --auth-token-file and name $SUBSTRATE_ENV_AUTH_TOKEN_FILE:\n%s", out)
+			}
 		})
 	}
 }
@@ -318,39 +321,73 @@ func TestAuthFlagsResolve(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name, env string
-		args      []string
-		want      string
-		wantErr   string
+		name, envTok, envFile string
+		args                  []string
+		wantTok, wantFile     string
+		wantErr               string
 	}{
-		{name: "token flag", args: []string{"--auth-token", "flag-tok"}, want: "flag-tok"},
-		{name: "environment variable", env: "env-tok", want: "env-tok"},
-		{name: "token flag over environment variable", env: "env-tok", args: []string{"--auth-token", "flag-tok"}, want: "flag-tok"},
-		{name: "file", args: []string{"--auth-token-file", file}, want: "from-file"},
-		{name: "file over environment variable", env: "env-tok", args: []string{"--auth-token-file", file}, want: "from-file"},
+		{name: "token flag", args: []string{"--auth-token", "flag-tok"}, wantTok: "flag-tok"},
+		{name: "token env", envTok: "env-tok", wantTok: "env-tok"},
+		{name: "token env trimmed", envTok: "  env-tok\n", wantTok: "env-tok"},
+		{name: "file env", envFile: file, wantFile: file},
+		{name: "file env trimmed", envFile: "  " + file + "\n", wantFile: file},
+		{name: "token flag over token env", envTok: "env-tok", args: []string{"--auth-token", "flag-tok"}, wantTok: "flag-tok"},
+		{name: "token flag over file env", envFile: file, args: []string{"--auth-token", "flag-tok"}, wantTok: "flag-tok"},
+		{name: "token flag over both envs", envTok: "env-tok", envFile: file, args: []string{"--auth-token", "flag-tok"}, wantTok: "flag-tok"},
+		{name: "empty token flag clears envs", envTok: "env-tok", envFile: file, args: []string{"--auth-token", ""}},
+		{name: "file flag", args: []string{"--auth-token-file", file}, wantFile: file},
+		{name: "file flag over token env", envTok: "env-tok", args: []string{"--auth-token-file", file}, wantFile: file},
+		{name: "file flag over both envs", envTok: "env-tok", envFile: file + ".other", args: []string{"--auth-token-file", file}, wantFile: file},
 		{name: "both flags", args: []string{"--auth-token", "x", "--auth-token-file", file}, wantErr: "cannot be used together"},
-		{name: "empty file", args: []string{"--auth-token-file", empty}, wantErr: "is empty"},
-		{name: "missing file", args: []string{"--auth-token-file", file + ".missing"}, wantErr: "reading --auth-token-file"},
+		{name: "both envs", envTok: "env-tok", envFile: file, wantErr: "cannot both be set"},
+		{name: "blank token env with file env", envTok: " \n", envFile: file, wantFile: file},
+		{name: "blank file env with token env", envTok: "env-tok", envFile: " \n", wantTok: "env-tok"},
+		{name: "empty file flag", args: []string{"--auth-token-file", ""}, wantErr: "must not be empty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(authTokenEnv, "")
+			t.Setenv(authTokenFileEnv, "")
 			var a authFlags
 			cmd := &cobra.Command{Use: "x"}
 			a.register(cmd, false)
-			// Set after the flags are registered: the variable is read when
-			// the command runs, not when it is built.
-			t.Setenv("SUBSTRATE_ENV_AUTH_TOKEN", tc.env)
+			// Set after the flags are registered: resolve reads both variables
+			// at run time.
+			t.Setenv(authTokenEnv, tc.envTok)
+			t.Setenv(authTokenFileEnv, tc.envFile)
 			if err := cmd.ParseFlags(tc.args); err != nil {
 				t.Fatal(err)
 			}
-			got, err := a.resolve(cmd)
+			gotTok, gotFile, err := a.resolve(cmd)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("resolve = %q, %v; want error containing %q", got, err, tc.wantErr)
+					t.Fatalf("resolve = %q, %q, %v; want error containing %q", gotTok, gotFile, err, tc.wantErr)
 				}
 				return
 			}
-			if err != nil || got != tc.want {
-				t.Fatalf("resolve = %q, %v; want %q", got, err, tc.want)
+			if err != nil || gotTok != tc.wantTok || gotFile != tc.wantFile {
+				t.Fatalf("resolve = %q, %q, %v; want %q, %q", gotTok, gotFile, err, tc.wantTok, tc.wantFile)
+			}
+		})
+	}
+
+	// Empty and missing token files fail client construction before dialing.
+	for _, tc := range []struct {
+		name, path, wantErr string
+	}{
+		{name: "empty file", path: empty, wantErr: "is empty"},
+		{name: "missing file", path: file + ".missing", wantErr: "reading auth token file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(authTokenEnv, "")
+			t.Setenv(authTokenFileEnv, "")
+			var a authFlags
+			cmd := &cobra.Command{Use: "x"}
+			a.register(cmd, false)
+			if err := cmd.ParseFlags([]string{"--auth-token-file", tc.path}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.newClient(cmd, "127.0.0.1:1"); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("newClient(%s) = %v, want error containing %q", tc.path, err, tc.wantErr)
 			}
 		})
 	}

@@ -89,7 +89,7 @@ func (e *Env) Info(ctx context.Context) (*ateenvv1alpha.Environment, error) {
 }
 
 func (e *Env) withEnv(ctx context.Context) context.Context {
-	return e.client.withAuth(metadata.AppendToOutgoingContext(ctx, "x-env-id", e.id, "x-env-atespace", e.atespace))
+	return metadata.AppendToOutgoingContext(ctx, "x-env-id", e.id, "x-env-atespace", e.atespace)
 }
 
 // Suspend checkpoints and stops the environment using gRPC; it returns once

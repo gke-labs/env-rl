@@ -507,18 +507,23 @@ wait on the router unless `X-Env-Wake-Wait` asks the proxy to wait instead (see
 `ate-env-api` requires a bearer token from each caller: `ate-env manifest` mounts the Secret that
 `--auth-token-secret` names (default `ate-env-api-token`, key `token`) and sets `-auth-token-file`.
 The pod does not start until the Secret exists. Read the token back for clients with
-`kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d`; callers
-send it with `--auth-token-file`, `SUBSTRATE_ENV_AUTH_TOKEN` or `--auth-token` on the CLI
-(`--auth-token` shows the token in `ps` output and the shell history), `ClientOptions.AuthToken` in
-the Go SDK, `Client(..., auth_token=...)`, `FleetConfig(auth_token=...)` or
-`SUBSTRATE_ENV_AUTH_TOKEN` in the Python SDK, or `Authorization: Bearer <token>` on MCP HTTP
-requests and port-proxy requests
-([Reaching a service inside an environment](#reaching-a-service-inside-an-environment)). To
-rotate the token, replace the Secret's value; `ate-env-api` reads it again once the kubelet updates
-the mounted file, within about a minute. One token is valid at a time: from that moment, callers
-that still send the old one get 401, thus update the clients together with the Secret.
-`--insecure-no-auth` deploys `ate-env-api` without the token and passes it `-insecure-no-auth`, in
-which case anyone who can reach its Service can create environments and run commands in them.
+`kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d`. Callers
+send a static token or a rotating token file (such as a projected ServiceAccount token for
+`-oidc-config-file`) with `--auth-token-file` (default `SUBSTRATE_ENV_AUTH_TOKEN_FILE`),
+`SUBSTRATE_ENV_AUTH_TOKEN` or `--auth-token` on the CLI (`--auth-token` shows the token in `ps`
+output and the shell history), `ClientOptions.AuthToken` or `ClientOptions.AuthTokenFile` in the Go
+SDK, `Client(..., auth_token=...)`, `Client(..., auth_token_file=...)`, `FleetConfig(auth_token=...)`,
+`SUBSTRATE_ENV_AUTH_TOKEN` or `SUBSTRATE_ENV_AUTH_TOKEN_FILE` in the Python SDK, or
+`Authorization: Bearer <token>` on MCP HTTP requests and port-proxy requests
+([Reaching a service inside an environment](#reaching-a-service-inside-an-environment)). Token files
+reload automatically when their stat changes. Explicit flags and arguments override both environment
+variables. Passing a token alongside a token file, or setting both environment variables with no
+argument, fails at construction. To rotate the static token, replace the Secret's value;
+`ate-env-api` reads it again once the kubelet updates the mounted file, within about a minute. One
+token is valid at a time: from that moment, callers that still send the old one get 401, thus update
+the clients together with the Secret. `--insecure-no-auth` deploys `ate-env-api` without the token
+and passes it `-insecure-no-auth`, in which case anyone who can reach its Service can create
+environments and run commands in them.
 
 `ate-env manifest --api-tls` picks where the serving certificate of `ate-env-api` comes from:
 

@@ -19,6 +19,15 @@ user needs to know across them.
   widen `--list-environments-atespaces` and `--port-proxy-atespaces` too.
   Without the flag the manifest is unchanged
   (docs/plans/caller-auth/authorization.md, CA-18).
+- Bearer token files with reload for the clients of `ate-env-api`: Go
+  `ClientOptions.AuthTokenFile`, Python `Client(..., auth_token_file=...)`, and
+  `SUBSTRATE_ENV_AUTH_TOKEN_FILE` (read by the Python client and as the default
+  of the `ate-env` CLI's `--auth-token-file`). Each reads the trimmed token at
+  construction and reloads it when the file's stat changes (for example a
+  kubelet-projected ServiceAccount token). Explicit arguments override both
+  `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE`. Setting a
+  token alongside a token file, or setting both environment variables with
+  neither argument, fails at construction (docs/plans/caller-auth, CA-15).
 - `ate-env manifest` takes `--router-pool-size` and `--reactive-wake` and
   renders `ate-env-api`'s `-router-pool-size` and `-reactive-wake` from them.
   A deployment from the manifest can now pool its router connections and
