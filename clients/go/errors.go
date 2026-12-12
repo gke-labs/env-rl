@@ -117,13 +117,44 @@ func (e *StartError) Error() string {
 
 func (e *StartError) Unwrap() error { return e.err }
 
+// ProcessLostError is returned by Run, Process.Wait and Process.Kill when
+// the guest no longer has the process whose output they follow: the guest
+// answered NotFound for it, after a resume that cold-booted the environment
+// or after the guest pruned the exited process. The exit status is unknown,
+// so Run returns no partial output. Running the command again on a fresh
+// environment can succeed, thus Retryable is true for it.
+//
+// ProcessLostError unwraps to the not-found error the call would return
+// otherwise, so errors.Is(err, ErrNotFound) and status.Code still work.
+type ProcessLostError struct {
+	// ProcessID is the process the guest no longer has.
+	ProcessID string
+	// Received is how many output bytes, stdout and stderr together, the
+	// call received before the loss.
+	Received int64
+
+	err error // the mapped not-found error
+}
+
+func (e *ProcessLostError) Error() string {
+	msg := e.err.Error()
+	var gs interface{ GRPCStatus() *status.Status }
+	if errors.As(e.err, &gs) {
+		msg = gs.GRPCStatus().Message()
+	}
+	return fmt.Sprintf("env: process %s lost after %d output bytes: %s", e.ProcessID, e.Received, msg)
+}
+
+func (e *ProcessLostError) Unwrap() error { return e.err }
+
 // Retryable reports whether running the same work again on a fresh
-// environment can succeed: true for a StartError and for the codes of an
-// unavailable environment (Unavailable, DeadlineExceeded, Internal, Aborted,
-// and NotFound on the environment itself), false for every other error
-// (InvalidArgument, PermissionDenied, a missing file or process, ...). It is
-// the classification the Python client's SubstrateEnvClientRuntime gives
-// SandboxStartError, SandboxUnavailableError and SandboxProtocolError.
+// environment can succeed: true for a StartError, a ProcessLostError and
+// for the codes of an unavailable environment (Unavailable,
+// DeadlineExceeded, Internal, Aborted, and NotFound on the environment
+// itself), false for every other error (InvalidArgument, PermissionDenied,
+// a missing file or process, ...). It is the classification the Python
+// client's SubstrateEnvClientRuntime gives SandboxStartError,
+// SandboxUnavailableError and SandboxProtocolError.
 func Retryable(err error) bool {
 	if err == nil {
 		return false
@@ -132,18 +163,27 @@ func Retryable(err error) bool {
 	if errors.As(err, &se) {
 		return true
 	}
+	var pl *ProcessLostError
+	if errors.As(err, &pl) {
+		return true
+	}
 	switch st := status.Convert(err); st.Code() {
 	case codes.Unavailable, codes.DeadlineExceeded, codes.Internal, codes.Aborted:
 		return true
 	case codes.NotFound:
-		// The environment is gone, not a file or process inside it. The
-		// rule reads the server's message, as the Python client does, thus
-		// a change of that message flips the result in both clients; the
-		// error mapping vector of PR 7 of docs/plans/go-client-parity pins it.
-		msg := strings.ToLower(st.Message())
-		return strings.Contains(msg, "environment") || strings.Contains(msg, "actor")
+		return namesEnvironment(st.Message())
 	}
 	return false
+}
+
+// namesEnvironment reports whether a NotFound message names the
+// environment or its actor. A missing file or process gives false. The rule reads the
+// server's message, as the Python client does, thus a change of that
+// message flips the result in both clients; the error mapping vector of PR
+// 7 of docs/plans/go-client-parity pins it.
+func namesEnvironment(msg string) bool {
+	msg = strings.ToLower(msg)
+	return strings.Contains(msg, "environment") || strings.Contains(msg, "actor")
 }
 
 // rpcError is a failed call whose status code has a sentinel. Its message

@@ -32,7 +32,7 @@ import (
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
@@ -73,6 +73,161 @@ type fakeProcesses struct {
 	exited     map[string]bool
 	killed     []string
 	outputReqs []*ateenvv1alpha.StreamProcessOutputRequest
+
+	// script, when set, answers each StreamProcessOutput with its next
+	// attempt instead of the fields above. A call past its end fails with
+	// FailedPrecondition. onHold, when set, runs once an attempt that ends
+	// with Cancel or Close has sent its messages, to cancel the caller or
+	// close the client.
+	script      []outputAttempt
+	onHold      func(outputEnd)
+	outputTimes []time.Time   // when each StreamProcessOutput arrived
+	holds       []attemptHold // one per attempt that ends with Hold
+}
+
+// outputAttempt scripts one StreamProcessOutput call of fakeProcesses: its
+// messages, then its end. The vectors of
+// proto/testdata/client-parity/output_resume.json have the same shape.
+type outputAttempt struct {
+	Messages []outputMessage `json:"messages"`
+	End      outputEnd       `json:"end"`
+	// Repeat plays the attempt this many times in a row; 0 means once.
+	Repeat int `json:"repeat"`
+}
+
+// outputMessage is one stdout, stderr or exit message.
+type outputMessage struct {
+	Stdout   *string `json:"stdout"`
+	Stderr   *string `json:"stderr"`
+	ExitCode *int32  `json:"exit_code"`
+	TimedOut *bool   `json:"timed_out"`
+}
+
+// outputEnd is how an attempt ends after its messages: a status (Code and
+// Message, with the start-failure trailer when Trailer is set), EOF when
+// Code is OK, or held open until the call ends: Cancel and Close make the
+// test cancel the caller or close the client, and Hold waits for the client
+// to end it, with the response headers sent first, after HeaderDelay, when
+// Header is set. Delay waits that long before a status, with no headers.
+type outputEnd struct {
+	Code    codes.Code `json:"code"`
+	Message string     `json:"message"`
+	Trailer string     `json:"trailer"`
+	EOF     bool       `json:"eof"`
+	Cancel  bool       `json:"cancel"`
+	Close   bool       `json:"close"`
+
+	Hold        bool          `json:"-"`
+	Header      bool          `json:"-"`
+	HeaderDelay time.Duration `json:"-"`
+	Delay       time.Duration `json:"-"`
+}
+
+// attemptHold records a held attempt: when its headers went out and when
+// the client ended it, and whether the client ended it before the headers.
+type attemptHold struct {
+	headerSent, ended time.Time
+	endedBeforeHeader bool
+}
+
+func str(s string) *string { return &s }
+func code(c int32) *int32  { return &c }
+
+// stdoutThen is an attempt that sends stdout and then ends with end.
+func stdoutThen(stdout string, end outputEnd) outputAttempt {
+	return outputAttempt{Messages: []outputMessage{{Stdout: str(stdout)}}, End: end}
+}
+
+// exitWith is an attempt that sends stdout, then the exit message.
+func exitWith(stdout string, exitCode int32) outputAttempt {
+	var msgs []outputMessage
+	if stdout != "" {
+		msgs = append(msgs, outputMessage{Stdout: str(stdout)})
+	}
+	return outputAttempt{Messages: append(msgs, outputMessage{ExitCode: code(exitCode)}), End: outputEnd{EOF: true}}
+}
+
+var unavailable = outputEnd{Code: codes.Unavailable, Message: "router: upstream reset"}
+
+// expand plays each attempt Repeat times.
+func expand(script []outputAttempt) []outputAttempt {
+	var out []outputAttempt
+	for _, a := range script {
+		for range max(a.Repeat, 1) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (f *fakeProcesses) playScript(req *ateenvv1alpha.StreamProcessOutputRequest, stream grpc.ServerStreamingServer[ateenvv1alpha.ProcessOutput]) error {
+	f.mu.Lock()
+	if len(f.script) == 0 {
+		f.mu.Unlock()
+		return status.Error(codes.FailedPrecondition, "fake: output script exhausted")
+	}
+	a := f.script[0]
+	f.script = f.script[1:]
+	onHold := f.onHold
+	f.mu.Unlock()
+	for _, m := range a.Messages {
+		var out ateenvv1alpha.ProcessOutput
+		switch {
+		case m.Stdout != nil:
+			out.Output = &ateenvv1alpha.ProcessOutput_Stdout{Stdout: []byte(*m.Stdout)}
+		case m.Stderr != nil:
+			out.Output = &ateenvv1alpha.ProcessOutput_Stderr{Stderr: []byte(*m.Stderr)}
+		case m.ExitCode != nil:
+			out.Output = &ateenvv1alpha.ProcessOutput_Exit{Exit: &ateenvv1alpha.Process{
+				ProcessId: req.GetProcessId(), State: ateenvv1alpha.ProcessState_PROCESS_STATE_EXITED, ExitCode: *m.ExitCode, TimedOut: m.TimedOut}}
+		}
+		if err := stream.Send(&out); err != nil {
+			return err
+		}
+	}
+	ctx := stream.Context()
+	end := a.End
+	switch {
+	case end.Cancel || end.Close:
+		if onHold != nil {
+			onHold(end)
+		}
+		<-ctx.Done()
+		return status.FromContextError(ctx.Err()).Err()
+	case end.Hold:
+		var h attemptHold
+		switch {
+		case end.Header && len(a.Messages) > 0:
+			h.headerSent = time.Now() // with the first message
+		case end.Header:
+			select {
+			case <-ctx.Done():
+				h.endedBeforeHeader = true
+			case <-time.After(end.HeaderDelay):
+				h.headerSent = time.Now()
+				if err := stream.SendHeader(nil); err != nil {
+					return err
+				}
+			}
+		}
+		<-ctx.Done()
+		h.ended = time.Now()
+		f.mu.Lock()
+		f.holds = append(f.holds, h)
+		f.mu.Unlock()
+		return status.FromContextError(ctx.Err()).Err()
+	case end.Code != codes.OK:
+		select {
+		case <-ctx.Done():
+			return status.FromContextError(ctx.Err()).Err()
+		case <-time.After(end.Delay):
+		}
+		if end.Trailer != "" {
+			stream.SetTrailer(metadata.Pairs(env.StartFailureKey, end.Trailer))
+		}
+		return status.Error(end.Code, end.Message)
+	}
+	return nil
 }
 
 func (f *fakeProcesses) StartProcess(ctx context.Context, _ *ateenvv1alpha.StartProcessRequest) (*ateenvv1alpha.Process, error) {
@@ -131,6 +286,11 @@ func (f *fakeProcesses) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutp
 	}
 	f.mu.Lock()
 	f.outputReqs = append(f.outputReqs, req)
+	f.outputTimes = append(f.outputTimes, time.Now())
+	if f.script != nil {
+		f.mu.Unlock()
+		return f.playScript(req, stream)
+	}
 	stdout, stderr, exited, code, delay, tOut := f.stdout, f.stderr, f.exited[req.GetProcessId()], f.exitCode, f.outputDelay, f.timedOut
 	outputCode := f.outputCode
 	f.mu.Unlock()
@@ -165,28 +325,34 @@ func (f *fakeProcesses) SignalProcess(_ context.Context, req *ateenvv1alpha.Sign
 }
 
 // newFakeProcessEnv serves f over an in-memory connection and returns an
-// Env on it whose polls run 1 ms apart, backing off to 5 ms.
+// Env on it whose polls and output reopens wait 1 ms at first, backing off
+// to 5 ms.
 func newFakeProcessEnv(t *testing.T, f *fakeProcesses) *env.Env {
+	t.Helper()
+	return newFakeProcessClient(t, f, env.ClientOptions{}).Env("ate-env", "e1")
+}
+
+// newFakeProcessClient serves f over an in-memory connection and returns a
+// Client with opts that dials it on a connection of its own.
+func newFakeProcessClient(t *testing.T, f *fakeProcesses, opts env.ClientOptions) *env.Client {
 	t.Helper()
 	f.polls = map[string]int{}
 	f.exited = map[string]bool{}
+	f.script = expand(f.script)
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer()
 	ateenvv1alpha.RegisterProcessServiceServer(srv, f)
 	go func() { _ = srv.Serve(lis) }()
-	conn, err := grpc.NewClient("passthrough:///bufconn",
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
-		grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	c, err := env.NewClient(env.ClientOptions{GRPCConn: conn})
+	opts.Endpoint = "passthrough:///bufconn"
+	opts.DialOptions = append(opts.DialOptions,
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }))
+	c, err := env.NewClient(opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	env.SetPollBoundsForTest(c, time.Millisecond, 5*time.Millisecond)
-	t.Cleanup(func() { _ = c.Close(); _ = conn.Close(); srv.Stop() })
-	return c.Env("ate-env", "e1")
+	t.Cleanup(func() { _ = c.Close(); srv.Stop() })
+	return c
 }
 
 func (f *fakeProcesses) snapshot() (killed []string, outputReqs []*ateenvv1alpha.StreamProcessOutputRequest) {
@@ -360,8 +526,10 @@ func TestRunPollStdinFailureKills(t *testing.T) {
 	}
 }
 
-// A polled Run whose output read fails after the exit returns that error
-// mapped once: one "env:" prefix, the code readable with status.Code.
+// A polled Run whose output read fails after the exit with Unavailable on
+// every attempt exhausts the reopen budget and returns the last failure
+// mapped once: one "env:" prefix, the code readable with status.Code,
+// retryable.
 func TestRunPollOutputReadErrorMappedOnce(t *testing.T) {
 	f := &fakeProcesses{pollsUntilExit: 1, outputCode: codes.Unavailable}
 	e := newFakeProcessEnv(t, f)
@@ -374,6 +542,9 @@ func TestRunPollOutputReadErrorMappedOnce(t *testing.T) {
 	}
 	if status.Code(err) != codes.Unavailable || !env.Retryable(err) {
 		t.Fatalf("status.Code = %v, Retryable = %v; want Unavailable and true", status.Code(err), env.Retryable(err))
+	}
+	if _, reqs := f.snapshot(); len(reqs) != env.OutputAttempts {
+		t.Fatalf("%d output reads, want %d", len(reqs), env.OutputAttempts)
 	}
 }
 
