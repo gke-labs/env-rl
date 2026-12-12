@@ -11,13 +11,18 @@ user needs to know across them.
   and `Process.Wait` (and `Process.Kill` through it) reopen a broken
   `StreamProcessOutput` from the bytes received per stream, so the router's
   route timeout, a suspend and resume or an `ate-env-api` restart no longer
-  fail the call. They retry `Unavailable`, `DeadlineExceeded`, `Internal`,
-  `Aborted`, `Canceled`, `Unknown` and a follow stream without an exit
-  message, at most 11 attempts in a row without a message with a 50 ms to 2 s
-  jittered backoff, and end each follow stream themselves after 4 minutes. A
-  `StartError`, a closed `Client` and the caller's cancel or deadline are not
-  retried, and `StartProcess` is still sent once. A reopen wakes a suspended
-  environment, so a caller without a deadline can wait up to 11 wake budgets.
+  fail the call while the stream delivers output or response headers. They
+  retry `Unavailable`, `DeadlineExceeded`, `Internal`, `Aborted`, `Canceled`,
+  `Unknown` and a follow stream without an exit message, at most 11 attempts
+  in a row without a message with a 50 ms to 2 s jittered backoff, and end
+  each follow stream themselves 4 minutes after its response headers arrive.
+  Until `ate-env-api` sends response headers on open, a stream with no
+  output receives no headers and has no 4-minute window, so a silent command
+  or `Process.Wait` fails after 11 route timeouts (55 minutes by default);
+  `ShellRequest.Poll` has no such limit. A `StartError`, a closed `Client`
+  and the caller's cancel or deadline are not retried, and `StartProcess` is
+  still sent once. A reopen wakes a suspended environment, so a caller
+  without a deadline can wait up to 11 wake budgets.
   A guest `NotFound` for the process returns the new `*ProcessLostError`,
   which matches `ErrNotFound` and is `Retryable`. The exec span adds
   `ate_env.output_resumes`. `Process.Wait` and `Process.Kill` now return

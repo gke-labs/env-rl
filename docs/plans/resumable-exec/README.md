@@ -1,9 +1,11 @@
 # Plan: resumable exec streams
 
 Status: proposal, 2026-12-07, checked against `main` at `27f4031` and Substrate `v1.0.0`. The
-criteria are rows `RS-1` to `RS-46` of [acceptance-criteria.md](./acceptance-criteria.md), all open.
-Decisions `RS-A` to `RS-I` are proposals until the review, and `RS-J` is decided. Issue: the
-"Resumable exec streams" item of the production-readiness issue #44.
+criteria are rows `RS-1` to `RS-46` of [acceptance-criteria.md](./acceptance-criteria.md): `RS-1`,
+`RS-2` and `RS-46` are met by #129; `RS-3` to `RS-17`, `RS-28` and `RS-39` are met by #203, and the
+Go halves of `RS-29`, `RS-38` and `RS-42` are met by #203; the other rows are open. Decisions `RS-A`
+to `RS-I` are proposals until the review, and `RS-J` is decided. Issue: the "Resumable exec streams"
+item of the production-readiness issue #44.
 
 ## Goal
 
