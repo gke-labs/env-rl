@@ -129,7 +129,7 @@ from inside the environment).
   Identity-Aware Proxy: the Fleet and Cluster pages and a JSON API over every cluster's snapshot,
   and actor events from BigQuery. It holds no cluster credential.
 - **`clients/go`**: Public Go SDK (`Client` with `List`, `ClientOptions` with `Connections`,
-  `DialOptions`, and `MetricsRegisterer`, `Env`, `Process`, `StartError`).
+  `DialOptions`, and `MetricsRegisterer`, `Env`, `Process`, `StartError`, `ProcessLostError`).
 - **`clients/python`**: `ate-env-rl` (`ate_env_rl`): async `Client` (`credentials`,
   `list_environments`/`EnvironmentPage`), `Env`, `SandboxFleet` (`LoopRunner`), `AsyncSandboxFleet`
   (`recycle`), `release_all`, `teardown(verify=True)` (`TeardownReport`), `preflight_report`
@@ -272,6 +272,15 @@ Key non-obvious points:
   no-capacity responses over a positive `WakeNoCapacityGrace` (`-wake-no-capacity-grace`) return
   `codes.ResourceExhausted`. Crash and no-capacity failures attach trailing metadata
   `StartFailureKey` (`ate-env-start-failure`: `"crashed"` or `"no-capacity"`).
+- Go `Env.Run` (streamed and the `Poll` output read) and `Process.Wait` resume a broken output
+  stream on the client (`clients/go/follow.go`, plan `docs/plans/resumable-exec`): they reopen
+  `StreamProcessOutput` with the bytes received per stream as offsets after `Unavailable`,
+  `DeadlineExceeded`, `Internal`, `Aborted`, `Canceled`, `Unknown` or a follow stream without an
+  exit message, at most 11 attempts in a row without a message, and end a follow stream themselves 4
+  minutes after the open, once its headers arrived, below the router's five-minute route timeout.
+  Each reopen is a new call, so it goes through `guestSession` and `ensureAwake` and wakes a
+  suspended environment. A guest `NotFound` for the process returns `ProcessLostError`. The raw
+  `Process.Output` stream does not resume.
 
 ### 3. Suspend and delete an environment
 

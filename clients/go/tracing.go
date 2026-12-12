@@ -55,6 +55,9 @@ const (
 	AttrTimedOut          = attribute.Key("ate_env.timed_out")
 	AttrFilePath          = attribute.Key("ate_env.file.path")
 	AttrFileSize          = attribute.Key("ate_env.file.size")
+	// AttrOutputResumes is how many times Run reopened the output stream
+	// after a failure, set on the exec span when above zero.
+	AttrOutputResumes = attribute.Key("ate_env.output_resumes")
 )
 
 // Operations, the part of each span name after "<TraceServiceName>.".

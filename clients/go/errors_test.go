@@ -182,6 +182,11 @@ func failingClients(t *testing.T, g failingGuest) map[string]*env.Client {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Process.Wait reopens its stream after a resumable failure; short
+	// waits keep a run through the whole budget fast.
+	for _, c := range []*env.Client{own, supplied} {
+		env.SetPollBoundsForTest(c, time.Millisecond, 5*time.Millisecond)
+	}
 	return map[string]*env.Client{"own connection": own, "GRPCConn": supplied}
 }
 
@@ -338,8 +343,14 @@ func TestUnmarkedGuestCallsKeepTheirMapping(t *testing.T) {
 					if errors.As(err, &se) {
 						t.Errorf("err %v: an unmarked call is not a StartError", err)
 					}
-					if got := env.Retryable(err); got != tc.retryable {
-						t.Errorf("Retryable(%v) = %v, want %v", err, got, tc.retryable)
+					// Wait follows the output: a NotFound for the process
+					// there is a lost process, retryable (RS-16).
+					retryable := tc.retryable
+					if name == "Wait (server streaming)" && tc.code == codes.NotFound {
+						retryable = true
+					}
+					if got := env.Retryable(err); got != retryable {
+						t.Errorf("Retryable(%v) = %v, want %v", err, got, retryable)
 					}
 					if got := status.Code(err); got != tc.code {
 						t.Errorf("status.Code = %v, want %v", got, tc.code)
