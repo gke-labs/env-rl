@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -91,7 +92,9 @@ func newTracingFixture(t *testing.T) *tracingFixture {
 	return &tracingFixture{router: router, control: control, service: service, addr: lis.Addr().String(), server: serverRec}
 }
 
-func (f *tracingFixture) serveGuest(t *testing.T, id string) {
+// serveGuest registers a guest for id with the router and returns its
+// handler.
+func (f *tracingFixture) serveGuest(t *testing.T, id string) http.Handler {
 	t.Helper()
 	srv, cleanup, err := guest.NewServer(guest.Config{Workspace: t.TempDir(), EnableProcess: true, EnableFileSystem: true})
 	if err != nil {
@@ -99,6 +102,7 @@ func (f *tracingFixture) serveGuest(t *testing.T, id string) {
 	}
 	t.Cleanup(cleanup)
 	f.router.Register(id, srv)
+	return srv
 }
 
 func (f *tracingFixture) client(t *testing.T, opts env.ClientOptions) *env.Client {

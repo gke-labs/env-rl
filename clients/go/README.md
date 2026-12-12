@@ -100,6 +100,18 @@ fmt.Println(status.GetGolden())
 The `Shell` method executes a shell command. The `Run` method accepts a `ShellRequest` with options
 like `Poll`. The response includes `Duration` and `TimedOut`.
 
+When the output stream breaks while the command runs (the router's five-minute route timeout, a
+suspend and resume, an `ate-env-api` restart), `Run` reopens it from the bytes it has received, so
+the output has no gap and no repeated byte. It retries `Unavailable`, `DeadlineExceeded`,
+`Internal`, `Aborted`, `Canceled` and `Unknown` up to 11 attempts in a row that deliver no message,
+waiting 50 ms doubling to 2 s with ±20% jitter, and ends each stream itself after 4 minutes. It
+never resumes a `StartError`, a closed `Client` or your own cancel or deadline, and never resends
+`StartProcess`. A reopen wakes a suspended environment, so cancel the `Run` before you suspend on
+purpose, and bound the call with a context deadline. If the guest no longer has the process (a cold
+boot on resume, or the retention of exited processes ran out), `Run` returns a `*ProcessLostError`
+that matches `ErrNotFound` and is `Retryable`. The exec span records the reopens after a failure as
+`ate_env.output_resumes`.
+
 ```go
 resp, err := env.Shell(ctx, "ls -l")
 if err != nil {
@@ -112,9 +124,10 @@ fmt.Println(resp.Stdout)
 
 You can start a background process with `StartProcess`. `Env.Process` and `Env.FindProcess` retrieve
 an existing process. The `Process` handle exposes `Wait`, `Info`, `Kill`, `Signal`, `Resize`,
-`Output`, and `Stdin`. For a PTY, set `Tty` in the `StartProcessRequest` (an
-`&ateenvv1alpha.TTY{Rows: 24, Cols: 80}` gives the initial size), then call `Resize` when the
-terminal changes size.
+`Output`, and `Stdin`. `Wait`, and `Kill` through it, resume a broken stream as `Run` does. `Output`
+returns every failure to you: pass the bytes you received as the offsets of a new call to resume it.
+For a PTY, set `Tty` in the `StartProcessRequest` (an `&ateenvv1alpha.TTY{Rows: 24, Cols: 80}` gives
+the initial size), then call `Resize` when the terminal changes size.
 
 ```go
 proc, err := env.StartProcess(ctx, &ateenvv1alpha.StartProcessRequest{

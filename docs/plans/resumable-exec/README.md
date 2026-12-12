@@ -32,9 +32,9 @@ Paths below are relative to the module `go.ate.dev/substrate@v1.0.0`.
 - The router's Envoy route has an end-to-end timeout of five minutes by default
   (`cmd/atenet/internal/router/xds.go:140-158`, flag `--route-timeout` in
   `cmd/atenet/internal/router/cmd.go:104`). It bounds one request, so it also bounds a
-  server-streaming call such as `StreamProcessOutput`. Which gRPC status `ate-env-api` sees when
-  Envoy cuts a stream that already sent messages is not recorded anywhere. A manual run on a GKE dev
-  cluster records it before pull request 2 (see "Pull requests").
+  server-streaming call such as `StreamProcessOutput`. When Envoy cuts a stream, the client sees
+  `Internal` if the stream already sent a message and `Unavailable` if it sent none (see "Testing",
+  route-timeout status). Both are resumable under `RS-C`.
 - Under gVisor, suspend and resume checkpoint and restore the sandboxed process tree
   (`docs/concepts/architecture.md:345`). A running command and the guest's spool survive a suspend
   in memory and on the rootfs. A resume can cold-boot without memory instead: after a template
@@ -177,11 +177,11 @@ that waits in `ensureAwake` before its headers.
 **Older servers** (`RS-H`): an `ate-env-api` without eager headers sends them with the first
 message. The helper keeps the same rule: it does not end a stream before the headers. Against an
 older server a stream that has delivered no message has no window, so the route timeout cuts it.
-That cut is a resumable failure when its status is in `RS-C` (the manual run before pull request 2
-records the status), and it counts against the budget. A wake wait never loops and `WF-5` holds. The
-cost is that on an older server a command silent from the start for about 11 route timeouts (55
-minutes by default) fails with the budget error. Starting the window at the open against older
-servers was rejected, because the helper cannot tell a wake wait from a silent command.
+That cut is a resumable failure (`Unavailable`, as the manual run in "Testing" recorded), and it
+counts against the budget. A wake wait never loops and `WF-5` holds. The cost is that on an older
+server a command silent from the start for about 11 route timeouts (55 minutes by default) fails
+with the budget error. Starting the window at the open against older servers was rejected, because
+the helper cannot tell a wake wait from a silent command.
 
 **Resumable failures** (`RS-C`): checked in this order.
 
@@ -428,7 +428,15 @@ Decided in the review (2026-12-07):
 - Python: `clients/python/tests/fakes.py` gains the same script. Tests in `test_env_process.py` and
   `test_substrate_env_client.py`.
 - Parity: one vector file `proto/testdata/client-parity/output_resume.json` drives both SDKs, as
-  `error_mapping.json` does. It covers the exit-then-failure case and each rule of `RS-C`.
+  `error_mapping.json` does. It covers the exit-then-failure case and each rule of `RS-C`. Each
+  vector lists `attempts` (`messages` of `stdout`, `stderr` or `exit_code`, then an `end`: a `code`
+  with an optional start-failure `trailer`, `eof`, or `cancel` and `close`, where the test cancels
+  the call or closes the client while the attempt is open; `repeat` plays an attempt again) and
+  `want`: the `offsets` of each open, then `stdout`, `stderr` and `exit_code`, or an `error`. Its
+  `kind` is `start_error`, `cancelled` (Go `context.Canceled`, Python `asyncio.CancelledError`, so
+  its `code` is not checked), `client_closed` (the close's `CANCELLED` status error), `not_found`,
+  `process_lost` (with `received` bytes), `invalid_argument` or `rpc` (no sentinel, as in
+  `error_mapping.json`).
 - Spans: pull request 2 adds a `spans.json` vector `exec/output_resumes` whose input breaks the
   stream once, with `ate_env.output_resumes` under `go_only`, so the Python parity test still passes
   on the base attributes. Pull request 3 moves the attribute to `expected_attributes` and drives the
@@ -440,9 +448,15 @@ Decided in the review (2026-12-07):
   `SUSPENDED` before the second print. Both SDKs return the output once and exit 0. If the Kind job
   can set the router's `--route-timeout`, a third test lowers it to 30 s and checks the resume
   across the cuts. Otherwise pull request 4 runs it on a GKE dev cluster and records the run.
-- Route-timeout status: before pull request 2, a manual run on a GKE dev cluster lowers
-  `--route-timeout`, streams a command that outlives it, and records in this plan the gRPC status
-  that `ate-env-api` and the client see for the cut. `RS-C` depends on that status.
+- Route-timeout status: recorded on 2026-12-12 on a Kind cluster (`hack/ci/e2e.py` with
+  `KEEP_CLUSTER=1`, env-rl `7260f11`, Substrate `v1.0.0`), with the router's `--route-timeout`
+  lowered to 30 s (`kubectl -n ate-system patch deploy atenet-router` adding the flag to its args).
+  Two `Process.Output` follow streams of the Go client through `ate-env-api` ran `sleep 75`. The
+  stream of `echo a; sleep 75; echo b`, which had delivered `a`, failed at 30.0 s with `Internal`
+  `stream terminated by RST_STREAM with error code: INTERNAL_ERROR`. The silent stream failed at
+  30.0 s with `Unavailable` `upstream request timeout`. The router's Envoy access log shows both as
+  `200 UT` (upstream timeout) after 30 s, and `ate-env-api` logged nothing for the guest leg. Both
+  codes are resumable under `RS-C`, and the parity vectors carry both messages.
 
 ## Pull requests
 
@@ -453,8 +467,8 @@ One change per pull request:
 2. Go SDK: the resume helper in `Run`, the `Poll` output read and `Process.Wait`, the
    `ProcessLostError` type and its `Retryable` rule, the span attribute, the parity vector file and
    its Go test, and the `go_only` span vector (`RS-3` to `RS-17`, `RS-28`, `RS-39`, the Go halves of
-   `RS-29` and `RS-38`, the Go half of `RS-42`). Independent of 1. Before it starts, the manual run
-   of "Testing" records the gRPC status of a route-timeout cut in this plan.
+   `RS-29` and `RS-38`, the Go half of `RS-42`). Independent of 1. The manual run of "Testing"
+   recorded the gRPC status of a route-timeout cut before it.
 3. Python SDK: the resume helper in `shell()`, `Process.wait()` and the argv path of `exec_async`,
    the `ProcessLostError` class and its `guest_infra_error` mapping, the `process_lost` row of
    `error_mapping.json` with the kind in both parity tests, the span attribute, the Python parity

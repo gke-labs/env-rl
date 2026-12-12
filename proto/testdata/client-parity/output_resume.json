@@ -1,0 +1,334 @@
+[
+  {
+    "name": "unavailable_after_output",
+    "rule": "4: a resumable code reopens from the bytes received per stream",
+    "attempts": [
+      {
+        "messages": [{ "stdout": "ab" }, { "stderr": "e" }],
+        "end": { "code": 14, "message": "upstream request timeout" }
+      },
+      {
+        "messages": [{ "stdout": "c" }, { "exit_code": 0 }],
+        "end": { "eof": true }
+      }
+    ],
+    "want": {
+      "offsets": [
+        [0, 0],
+        [2, 1]
+      ],
+      "stdout": "abc",
+      "stderr": "e",
+      "exit_code": 0
+    }
+  },
+  {
+    "name": "internal_rst_stream",
+    "rule": "4: resumable, the status of a route-timeout cut after output",
+    "attempts": [
+      {
+        "messages": [{ "stdout": "a\n" }],
+        "end": {
+          "code": 13,
+          "message": "stream terminated by RST_STREAM with error code: INTERNAL_ERROR"
+        }
+      },
+      {
+        "messages": [{ "stdout": "b\n" }, { "exit_code": 0 }],
+        "end": { "eof": true }
+      }
+    ],
+    "want": {
+      "offsets": [
+        [0, 0],
+        [2, 0]
+      ],
+      "stdout": "a\nb\n",
+      "stderr": "",
+      "exit_code": 0
+    }
+  },
+  {
+    "name": "deadline_exceeded",
+    "rule": "4: a resumable code",
+    "attempts": [
+      { "messages": [{ "stdout": "a" }], "end": { "code": 4, "message": "deadline" } },
+      { "messages": [{ "exit_code": 1 }], "end": { "eof": true } }
+    ],
+    "want": {
+      "offsets": [
+        [0, 0],
+        [1, 0]
+      ],
+      "stdout": "a",
+      "stderr": "",
+      "exit_code": 1
+    }
+  },
+  {
+    "name": "aborted",
+    "rule": "4: a resumable code",
+    "attempts": [
+      { "messages": [{ "stderr": "x" }], "end": { "code": 10, "message": "aborted" } },
+      { "messages": [{ "exit_code": 0 }], "end": { "eof": true } }
+    ],
+    "want": {
+      "offsets": [
+        [0, 0],
+        [0, 1]
+      ],
+      "stdout": "",
+      "stderr": "x",
+      "exit_code": 0
+    }
+  },
+  {
+    "name": "cancelled_by_server",
+    "rule": "4: resumable, CANCELLED while the caller and the client are live",
+    "attempts": [
+      { "messages": [{ "stdout": "a" }], "end": { "code": 1, "message": "reset" } },
+      { "messages": [{ "exit_code": 0 }], "end": { "eof": true } }
+    ],
+    "want": {
+      "offsets": [
+        [0, 0],
+        [1, 0]
+      ],
+      "stdout": "a",
+      "stderr": "",
+      "exit_code": 0
+    }
+  },
+  {
+    "name": "unknown",
+    "rule": "4: a resumable code",
+    "attempts": [
+      { "messages": [{ "stdout": "a" }], "end": { "code": 2, "message": "unknown" } },
+      { "messages": [{ "exit_code": 0 }], "end": { "eof": true } }
+    ],
+    "want": {
+      "offsets": [
+        [0, 0],
+        [1, 0]
+      ],
+      "stdout": "a",
+      "stderr": "",
+      "exit_code": 0
+    }
+  },
+  {
+    "name": "eof_without_exit",
+    "rule": "4: a follow stream that ends without an exit message is resumable",
+    "attempts": [
+      { "messages": [{ "stdout": "a" }], "end": { "eof": true } },
+      { "messages": [{ "stdout": "b" }, { "exit_code": 0 }], "end": { "eof": true } }
+    ],
+    "want": {
+      "offsets": [
+        [0, 0],
+        [1, 0]
+      ],
+      "stdout": "ab",
+      "stderr": "",
+      "exit_code": 0
+    }
+  },
+  {
+    "name": "first_open_fails",
+    "rule": "4: the first open goes through the same loop",
+    "attempts": [
+      { "messages": [], "end": { "code": 14, "message": "no healthy upstream" } },
+      { "messages": [{ "stdout": "a" }, { "exit_code": 0 }], "end": { "eof": true } }
+    ],
+    "want": {
+      "offsets": [
+        [0, 0],
+        [0, 0]
+      ],
+      "stdout": "a",
+      "stderr": "",
+      "exit_code": 0
+    }
+  },
+  {
+    "name": "exit_then_failure",
+    "rule": "exit: a failure after the exit message is ignored",
+    "attempts": [
+      {
+        "messages": [{ "stdout": "a" }, { "exit_code": 3 }],
+        "end": { "code": 14, "message": "reset" }
+      }
+    ],
+    "want": {
+      "offsets": [[0, 0]],
+      "stdout": "a",
+      "stderr": "",
+      "exit_code": 3
+    }
+  },
+  {
+    "name": "start_error_unavailable",
+    "rule": "1: a start error is never resumed, whatever its code",
+    "attempts": [
+      {
+        "messages": [],
+        "end": { "code": 14, "message": "environment cannot start", "trailer": "crashed" }
+      }
+    ],
+    "want": {
+      "offsets": [[0, 0]],
+      "error": { "kind": "start_error", "code": 14, "retryable": true }
+    }
+  },
+  {
+    "name": "caller_cancel",
+    "rule": "2: the caller's cancel is never resumed",
+    "attempts": [{ "messages": [{ "stdout": "a" }], "end": { "cancel": true } }],
+    "want": {
+      "offsets": [[0, 0]],
+      "error": { "kind": "cancelled", "code": 1, "retryable": false }
+    }
+  },
+  {
+    "name": "client_closed",
+    "rule": "2: a closed client is never resumed, though its calls fail with CANCELLED",
+    "attempts": [{ "messages": [{ "stdout": "a" }], "end": { "close": true } }],
+    "want": {
+      "offsets": [[0, 0]],
+      "error": { "kind": "client_closed", "code": 1, "retryable": false }
+    }
+  },
+  {
+    "name": "environment_not_found",
+    "rule": "3: NOT_FOUND naming the environment returns the environment error",
+    "attempts": [
+      {
+        "messages": [{ "stdout": "a" }],
+        "end": { "code": 5, "message": "environment ate-env/e1 not found" }
+      }
+    ],
+    "want": {
+      "offsets": [[0, 0]],
+      "error": { "kind": "not_found", "code": 5, "retryable": true }
+    }
+  },
+  {
+    "name": "actor_not_found",
+    "rule": "3: NOT_FOUND naming the actor returns the environment error",
+    "attempts": [
+      {
+        "messages": [],
+        "end": { "code": 5, "message": "actor ate-env/e1 not found" }
+      }
+    ],
+    "want": {
+      "offsets": [[0, 0]],
+      "error": { "kind": "not_found", "code": 5, "retryable": true }
+    }
+  },
+  {
+    "name": "process_lost",
+    "rule": "3: any other NOT_FOUND is a lost process, with the bytes received",
+    "attempts": [
+      {
+        "messages": [{ "stdout": "abc" }, { "stderr": "de" }],
+        "end": { "code": 14, "message": "reset" }
+      },
+      { "messages": [], "end": { "code": 5, "message": "process \"p1\" not found" } }
+    ],
+    "want": {
+      "offsets": [
+        [0, 0],
+        [3, 2]
+      ],
+      "error": { "kind": "process_lost", "code": 5, "retryable": true, "received": 5 }
+    }
+  },
+  {
+    "name": "invalid_argument",
+    "rule": "5: every other code ends the call with its mapped error",
+    "attempts": [
+      { "messages": [{ "stdout": "a" }], "end": { "code": 3, "message": "bad offset" } }
+    ],
+    "want": {
+      "offsets": [[0, 0]],
+      "error": { "kind": "invalid_argument", "code": 3, "retryable": false }
+    }
+  },
+  {
+    "name": "resource_exhausted",
+    "rule": "5: every other code ends the call with its mapped error",
+    "attempts": [
+      {
+        "messages": [],
+        "end": { "code": 8, "message": "grpc: received message larger than max" }
+      }
+    ],
+    "want": {
+      "offsets": [[0, 0]],
+      "error": { "kind": "rpc", "code": 8, "retryable": false }
+    }
+  },
+  {
+    "name": "budget",
+    "rule": "4: 11 attempts in a row that deliver no message end the call with the last failure",
+    "attempts": [
+      { "messages": [], "end": { "code": 14, "message": "no healthy upstream" }, "repeat": 11 }
+    ],
+    "want": {
+      "offsets": [
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0]
+      ],
+      "error": { "kind": "rpc", "code": 14, "retryable": true }
+    }
+  },
+  {
+    "name": "budget_resets_on_message",
+    "rule": "4: a delivered message resets the count",
+    "attempts": [
+      { "messages": [], "end": { "code": 14, "message": "reset" }, "repeat": 10 },
+      { "messages": [{ "stdout": "a" }], "end": { "code": 14, "message": "reset" } },
+      { "messages": [], "end": { "code": 14, "message": "reset" }, "repeat": 10 },
+      { "messages": [{ "exit_code": 0 }], "end": { "eof": true } }
+    ],
+    "want": {
+      "offsets": [
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [0, 0],
+        [1, 0],
+        [1, 0],
+        [1, 0],
+        [1, 0],
+        [1, 0],
+        [1, 0],
+        [1, 0],
+        [1, 0],
+        [1, 0],
+        [1, 0],
+        [1, 0]
+      ],
+      "stdout": "a",
+      "stderr": "",
+      "exit_code": 0
+    }
+  }
+]

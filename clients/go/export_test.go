@@ -33,6 +33,20 @@ func SetPollBoundsForTest(c *Client, minPoll, maxPoll time.Duration) {
 // ShellRequest.Poll run tolerates.
 const PollRetries = pollRetries
 
+// OutputAttempts is how many StreamProcessOutput attempts in a row may
+// deliver no message before a follow of the output fails.
+const OutputAttempts = outputAttempts
+
+// SetOutputWindowForTest sets how long a follow stream of c stays open
+// before the client ends it and reopens it, so a test of the window runs
+// fast.
+func SetOutputWindowForTest(c *Client, window time.Duration) {
+	c.outputWindow = window
+}
+
+// JitteredForTest is the backoff jitter of an output reopen.
+func JitteredForTest(d time.Duration) time.Duration { return jittered(d) }
+
 // SetRPCSemconvModeForTest sets the rpc.* convention of rpcAttrs ("new",
 // "old" or "dup") for the rest of t, so that a test does not depend on the
 // OTEL_SEMCONV_STABILITY_OPT_IN of the process that runs it.

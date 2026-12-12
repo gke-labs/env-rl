@@ -185,8 +185,27 @@ type Client struct {
 	tracer            clientTracer
 	metrics           clientMetrics
 	// pollMin and pollMax override the polling bounds of ShellRequest.Poll
-	// in tests (SetPollBoundsForTest); zero uses the defaults.
+	// and the backoff of an output reopen in tests (SetPollBoundsForTest);
+	// zero uses the defaults.
 	pollMin, pollMax time.Duration
+	// outputWindow overrides how long a follow stream stays open before
+	// the client reopens it, in tests (SetOutputWindowForTest); zero uses
+	// defaultOutputWindow.
+	outputWindow time.Duration
+}
+
+// pollBounds returns the first and the largest wait between the polls of
+// ShellRequest.Poll, also the bounds of the backoff before an output
+// reopen.
+func (c *Client) pollBounds() (time.Duration, time.Duration) {
+	pMin, pMax := c.pollMin, c.pollMax
+	if pMin <= 0 {
+		pMin = defaultPollMin
+	}
+	if pMax <= 0 {
+		pMax = defaultPollMax
+	}
+	return pMin, pMax
 }
 
 // conn is one connection of a Client and the service clients on it.
