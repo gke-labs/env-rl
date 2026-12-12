@@ -151,6 +151,8 @@ def _parse_api_addr(addr: str) -> tuple[str, str, int]:
     trimmed = addr.strip()
     has_scheme = "://" in trimmed
     parsed = urllib.parse.urlsplit(trimmed if has_scheme else f"http://{trimmed}")
+    if has_scheme and parsed.scheme not in ("http", "https"):
+        raise ValueError(f"unsupported API address scheme {parsed.scheme!r} in {addr!r}; want http or https")
     scheme_prefix = f"{parsed.scheme}://" if has_scheme else ""
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)

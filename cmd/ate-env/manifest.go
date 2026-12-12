@@ -874,8 +874,8 @@ ate-env manifest workerpool`,
 				fmt.Fprint(cmd.ErrOrStderr(), networkPolicyNote)
 			}
 			if suffix := strings.TrimSpace(mCfg.portProxyHostSuffix); suffix != "" && mCfg.apiTLS == apiTLSPodcert {
-				fmt.Fprintf(cmd.ErrOrStderr(), "note: --port-proxy-host-suffix %s with --api-tls=podcert serves a certificate for %s.%s.svc only; hostname requests for *.%s fail TLS name checks unless you pass --api-tls=secret with a certificate for *.%s or terminate TLS at a proxy in front\n",
-					suffix, apiName, mCfg.namespace, suffix, suffix)
+				fmt.Fprintf(cmd.ErrOrStderr(), "note: --port-proxy-host-suffix %s with --api-tls=podcert serves a certificate for %s.%s.svc only; hostname requests for *.%s fail TLS name checks unless you pass --api-tls=secret with a certificate for its names or terminate TLS at a proxy in front\n",
+					suffix, apiName, mCfg.namespace, suffix)
 			}
 			if mCfg.insecureNoAuth && len(mCfg.authzPolicy) > 0 && !authzHasAnonymous {
 				fmt.Fprintf(cmd.ErrOrStderr(), "note: --insecure-no-auth authenticates every caller as %s, and --api-authz-policy-file does not bind %s; every gRPC call to this deployment gets PermissionDenied until the policy binds %s\n",

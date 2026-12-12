@@ -1051,6 +1051,14 @@ def test_ca19_smoke_parse_api_addr(addr, want):
     assert smoke._parse_api_addr(addr) == want
 
 
+@pytest.mark.parametrize("addr", ["dns:///host:7777", "ftp://host:7777"])
+def test_ca19_smoke_parse_api_addr_rejects_other_schemes(addr):
+    import test_smoke as smoke
+
+    with pytest.raises(ValueError, match="unsupported API address scheme"):
+        smoke._parse_api_addr(addr)
+
+
 def test_ca19_roots_and_bundle_keeps_system_roots(monkeypatch, tmp_path):
     """CA-19: roots_and_bundle concatenates the system roots and the servicedns
     bundle so SSL_CERT_FILE still trusts public HTTPS endpoints."""

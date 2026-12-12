@@ -172,10 +172,10 @@ func TestCA43ManifestRouterTLSFalseNeedsExplicitAPITLS(t *testing.T) {
 	checkManifestFails(t, []string{"--api-router-tls=false"}, "--api-router-tls", "--api-tls=off", "--api-tls=secret")
 }
 
-// TestCA22ManifestPortProxyHostSuffixStderrNote checks that combining
+// TestManifestPortProxyHostSuffixStderrNote checks that combining
 // --port-proxy-host-suffix with the default --api-tls=podcert writes a note
 // to stderr (and not stdout), while --api-tls=secret and --api-tls=off do not.
-func TestCA22ManifestPortProxyHostSuffixStderrNote(t *testing.T) {
+func TestManifestPortProxyHostSuffixStderrNote(t *testing.T) {
 	const wantNote = "--port-proxy-host-suffix ports.example with --api-tls=podcert"
 	for _, tc := range []struct {
 		name     string
