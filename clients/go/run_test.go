@@ -226,6 +226,12 @@ func (f *fakeProcesses) playScript(req *ateenvv1alpha.StreamProcessOutputRequest
 			stream.SetTrailer(metadata.Pairs(env.StartFailureKey, end.Trailer))
 		}
 		return status.Error(end.Code, end.Message)
+	case end.Delay > 0:
+		select {
+		case <-ctx.Done():
+			return status.FromContextError(ctx.Err()).Err()
+		case <-time.After(end.Delay):
+		}
 	}
 	return nil
 }

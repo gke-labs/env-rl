@@ -244,9 +244,11 @@ func TestRunStreamResumeBudget(t *testing.T) {
 	}
 }
 
-// RS-11: an attempt that delivers a message resets the budget, so 20
-// breaks, each after a message, do not fail the Run.
+// RS-11: an attempt that delivers a message resets the budget and the
+// wait, so 20 breaks, each after a message, do not fail the Run and every
+// gap stays at the initial wait rather than doubling.
 func TestRunStreamResumeBudgetResetsOnProgress(t *testing.T) {
+	const minWait, maxWait = 20 * time.Millisecond, time.Second
 	var script []outputAttempt
 	var want strings.Builder
 	for i := range 20 {
@@ -255,8 +257,9 @@ func TestRunStreamResumeBudgetResetsOnProgress(t *testing.T) {
 		want.WriteString(s)
 	}
 	f := &fakeProcesses{script: append(script, exitWith("end", 0))}
-	e := newFakeProcessEnv(t, f)
-	res, err := e.Run(t.Context(), env.ShellRequest{Command: "x"})
+	c := newFakeProcessClient(t, f, env.ClientOptions{})
+	env.SetPollBoundsForTest(c, minWait, maxWait)
+	res, err := c.Env("ate-env", "e1").Run(t.Context(), env.ShellRequest{Command: "x"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,6 +268,17 @@ func TestRunStreamResumeBudgetResetsOnProgress(t *testing.T) {
 	}
 	if _, reqs := f.snapshot(); len(reqs) != 21 {
 		t.Fatalf("%d output requests, want 21", len(reqs))
+	}
+	f.mu.Lock()
+	times := append([]time.Time(nil), f.outputTimes...)
+	f.mu.Unlock()
+	if len(times) != 21 {
+		t.Fatalf("%d output times, want 21", len(times))
+	}
+	for i := range times[1:] {
+		if gap := times[i+1].Sub(times[i]); gap > minWait*12/10+150*time.Millisecond {
+			t.Fatalf("wait before reopen %d = %v, want reset to ~%v", i+1, gap, minWait)
+		}
 	}
 }
 
@@ -473,6 +487,26 @@ func TestRunPollOutputReadProcessLost(t *testing.T) {
 	}
 }
 
+// RS-15, RS-14: the window applies only to follow streams; a slow output
+// read without follow outlives the window without being canceled or reopened.
+func TestRunPollOutputReadIgnoresWindow(t *testing.T) {
+	f := &fakeProcesses{pollsUntilExit: 1, exitCode: 0, script: []outputAttempt{
+		stdoutThen("a", outputEnd{EOF: true, Delay: 60 * time.Millisecond}),
+	}}
+	c := newFakeProcessClient(t, f, env.ClientOptions{})
+	env.SetOutputWindowForTest(c, 10*time.Millisecond)
+	res, err := c.Env("ate-env", "e1").Run(t.Context(), env.ShellRequest{Command: "x", Poll: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Stdout != "a" {
+		t.Fatalf("stdout %q, want a", res.Stdout)
+	}
+	if _, reqs := f.snapshot(); len(reqs) != 1 {
+		t.Fatalf("%d output requests, want 1", len(reqs))
+	}
+}
+
 // RS-16: Wait reopens with both offsets at MaxInt64 and returns the exit
 // message's Process; a process NotFound returns a ProcessLostError.
 func TestWaitResumes(t *testing.T) {
@@ -576,20 +610,25 @@ func TestProcessOutputDoesNotResume(t *testing.T) {
 func TestRunSpanOutputResumes(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
+		poll   bool
 		script []outputAttempt
 		want   int64 // 0: absent
 		fails  bool
 	}{
-		{"no break", []outputAttempt{exitWith("a", 0)}, 0, false},
-		{"two breaks", []outputAttempt{{End: unavailable}, stdoutThen("a", unavailable), exitWith("b", 0)}, 2, false},
-		{"budget", []outputAttempt{{End: unavailable, Repeat: env.OutputAttempts}}, env.OutputAttempts - 1, true},
-		{"lost", []outputAttempt{{End: unavailable}, {End: outputEnd{Code: codes.NotFound, Message: `process "p1" not found`}}}, 1, true},
+		{"no break", false, []outputAttempt{exitWith("a", 0)}, 0, false},
+		{"two breaks", false, []outputAttempt{{End: unavailable}, stdoutThen("a", unavailable), exitWith("b", 0)}, 2, false},
+		{"poll break", true, []outputAttempt{stdoutThen("a", unavailable), exitWith("b", 0)}, 1, false},
+		{"budget", false, []outputAttempt{{End: unavailable, Repeat: env.OutputAttempts}}, env.OutputAttempts - 1, true},
+		{"lost", false, []outputAttempt{{End: unavailable}, {End: outputEnd{Code: codes.NotFound, Message: `process "p1" not found`}}}, 1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeProcesses{script: tc.script}
+			if tc.poll {
+				f.pollsUntilExit = 1
+			}
 			rec := tracetest.NewSpanRecorder()
 			c := newFakeProcessClient(t, f, env.ClientOptions{TracerProvider: sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))})
-			_, err := c.Env("ate-env", "e1").Run(t.Context(), env.ShellRequest{Command: "x"})
+			_, err := c.Env("ate-env", "e1").Run(t.Context(), env.ShellRequest{Command: "x", Poll: tc.poll})
 			if (err != nil) != tc.fails {
 				t.Fatalf("Run error = %v, want failure %v", err, tc.fails)
 			}

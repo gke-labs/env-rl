@@ -117,11 +117,13 @@ func (e *StartError) Error() string {
 
 func (e *StartError) Unwrap() error { return e.err }
 
-// ProcessLostError is returned by Run, Process.Wait and Process.Kill when
-// the guest no longer has the process whose output they follow: the guest
-// answered NotFound for it, after a resume that cold-booted the environment
-// or after the guest pruned the exited process. The exit status is unknown,
-// so Run returns no partial output. Running the command again on a fresh
+// ProcessLostError is returned by Run, Process.Wait and Process.Kill (from
+// its wait after signaling) when the guest no longer has the process whose
+// output they follow: the guest answered NotFound for it, after a resume
+// that cold-booted the environment or after the guest pruned the exited
+// process. When SignalProcess itself answers NotFound, Process.Kill
+// returns the plain ErrNotFound error. The exit status is unknown, so Run
+// returns no partial output. Running the command again on a fresh
 // environment can succeed, thus Retryable is true for it.
 //
 // ProcessLostError unwraps to the not-found error the call would return
@@ -152,8 +154,9 @@ func (e *ProcessLostError) Unwrap() error { return e.err }
 // for the codes of an unavailable environment (Unavailable,
 // DeadlineExceeded, Internal, Aborted, and NotFound on the environment
 // itself), false for every other error (InvalidArgument, PermissionDenied,
-// a missing file or process, ...). It is the classification the Python
-// client's SubstrateEnvClientRuntime gives SandboxStartError,
+// a missing file or process, ...). Except for ProcessLostError (which the
+// Python client does not mark retryable yet), it is the classification the
+// Python client's SubstrateEnvClientRuntime gives SandboxStartError,
 // SandboxUnavailableError and SandboxProtocolError.
 func Retryable(err error) bool {
 	if err == nil {
@@ -177,10 +180,10 @@ func Retryable(err error) bool {
 }
 
 // namesEnvironment reports whether a NotFound message names the
-// environment or its actor. A missing file or process gives false. The rule reads the
-// server's message, as the Python client does, thus a change of that
-// message flips the result in both clients; the error mapping vector of PR
-// 7 of docs/plans/go-client-parity pins it.
+// environment or its actor. A missing file or process gives false. The
+// rule reads the server's message, as the Python client does, thus a
+// change of that message flips the result in both clients; the error
+// mapping vector of PR 7 of docs/plans/go-client-parity pins it.
 func namesEnvironment(msg string) bool {
 	msg = strings.ToLower(msg)
 	return strings.Contains(msg, "environment") || strings.Contains(msg, "actor")

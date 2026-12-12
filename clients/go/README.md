@@ -104,12 +104,15 @@ When the output stream breaks while the command runs (the router's five-minute r
 suspend and resume, an `ate-env-api` restart), `Run` reopens it from the bytes it has received, so
 the output has no gap and no repeated byte. It retries `Unavailable`, `DeadlineExceeded`,
 `Internal`, `Aborted`, `Canceled` and `Unknown` up to 11 attempts in a row that deliver no message,
-waiting 50 ms doubling to 2 s with ±20% jitter, and ends each stream itself after 4 minutes. It
-never resumes a `StartError`, a closed `Client` or your own cancel or deadline, and never resends
-`StartProcess`. A reopen wakes a suspended environment, so cancel the `Run` before you suspend on
-purpose, and bound the call with a context deadline. If the guest no longer has the process (a cold
-boot on resume, or the retention of exited processes ran out), `Run` returns a `*ProcessLostError`
-that matches `ErrNotFound` and is `Retryable`. The exec span records the reopens after a failure as
+waiting 50 ms doubling to 2 s with ±20% jitter, and ends each stream itself 4 minutes after its
+response headers arrive. Until `ate-env-api` sends response headers on open, a silent stream has no
+headers and no 4-minute window, so a silent command (or `Process.Wait`) fails after 11 route
+timeouts (55 minutes by default). `ShellRequest.Poll` has no such limit. It never resumes a
+`StartError`, a closed `Client` or your own cancel or deadline, and never resends `StartProcess`. A
+reopen wakes a suspended environment, so cancel the `Run` before you suspend on purpose, and bound
+the call with a context deadline. If the guest no longer has the process (a cold boot on resume, or
+the retention of exited processes ran out), `Run` returns a `*ProcessLostError` that matches
+`ErrNotFound` and is `Retryable`. The exec span records the reopens after a failure as
 `ate_env.output_resumes`.
 
 ```go
