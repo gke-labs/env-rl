@@ -15,9 +15,11 @@
 """Unit tests for the helpers of hack/ci/e2e.py, without a cluster: the
 global viewer binding (the pure merge, and the read and the ensure over a
 scripted lib.run), the manifest hardening checks MH-4, MH-5, MH-13 and MH-16,
-and the OIDC and policy check CA-21."""
+the TLS plumbing of CA-19, and the OIDC and policy check CA-21."""
 
+import contextlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -461,8 +463,12 @@ def test_mh13_passes_when_the_policy_is_enforced(monkeypatch):
     assert all("ate.dev/worker-pool" not in p["metadata"]["labels"] for n, p in pods.items() if n != "mh13-worker-pool")
     script = lambda p: p["spec"]["containers"][0]["command"][-1]
     url = lambda s: re.search(r"--connect-timeout 5 --max-time 10 (\S+);", s).group(1)
-    api_url = "http://10.96.0.10:7777/healthz"
+    api_url = "https://10.96.0.10:7777/healthz"
     assert url(script(pods["mh13-allowed"])) == url(script(pods["mh13-other-ns"])) == url(script(pods["mh13-worker-pool"])) == api_url
+    # CA-19: the API serves TLS for the Service's name, so the API probes skip
+    # the certificate check and the metrics probes stay plain HTTP.
+    assert all("--insecure " in script(pods[n]) for n in ("mh13-allowed", "mh13-other-ns", "mh13-worker-pool"))
+    assert "--insecure" not in script(pods["mh13-metrics"])
     # Positive probes retry 12 times; negative probes run 3 attempts 5 s apart.
     assert "seq 12" in script(pods["mh13-allowed"]) and "seq 12" in script(pods["mh13-metrics"])
     assert "seq 3" in script(pods["mh13-other-ns"]) and "sleep 5" in script(pods["mh13-other-ns"])
@@ -494,7 +500,7 @@ def test_mh13_brackets_and_quotes_ipv6_urls(monkeypatch):
     pods = _applied(fake)
     for name in ("mh13-allowed", "mh13-other-ns", "mh13-worker-pool"):
         s = pods[name]["spec"]["containers"][0]["command"][-1]
-        assert "'http://[fd00:10:96::10]:7777/healthz'" in s
+        assert "'https://[fd00:10:96::10]:7777/healthz'" in s
         assert subprocess.run(["sh", "-n", "-c", s], check=False).returncode == 0
     assert "'http://[fd00:10:244::5]:9153/metrics'" in pods["mh13-metrics"]["spec"]["containers"][0]["command"][-1]
     replace = next(c for c in fake.calls if "replace" in c[0])
@@ -629,6 +635,103 @@ def test_mh13_deploy_manifests_passes_network_policy_and_kube_api_flags(monkeypa
     assert "--network-policy" in manifest_cmd
     assert manifest_cmd[manifest_cmd.index("--network-policy-ingress-namespaces") + 1] == e2e.MH13_PROBE_NS
     assert manifest_cmd[manifest_cmd.index("--network-policy-kube-api") + 1] == "172.18.0.2:6443"
+    # CA-19: the manifest defaults decide TLS.
+    assert not any(a.startswith(("--api-tls", "--api-router-tls")) for a in manifest_cmd)
+
+
+def test_ca19_servicedns_trust_bundle(monkeypatch):
+    calls = []
+    pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    out = {"bundle": pem}
+
+    def fake_run(*argv, **_kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(list(argv), 0, stdout=out["bundle"], stderr="")
+
+    monkeypatch.setattr(e2e.lib, "run", fake_run)
+    target = SimpleNamespace(context="kind-test")
+    assert e2e.servicedns_trust_bundle(target) == pem
+    argv = calls[0]
+    assert argv[:4] == ("kubectl", "--context=kind-test", "get", "clustertrustbundles")
+    assert argv[argv.index("--field-selector") + 1] == "spec.signerName=servicedns.podcert.ate.dev/identity"
+    assert argv[argv.index("-l") + 1] == "podcert.ate.dev/canarying=live"
+    out["bundle"] = ""
+    with pytest.raises(RuntimeError, match="CA-19"):
+        e2e.servicedns_trust_bundle(target)
+
+
+def test_ca19_run_tests_dial_tls(monkeypatch, tmp_path):
+    """CA-19: every suite of run_tests gets an https:// endpoint, the trust
+    bundle and the Service's name, and swebench-loader gets them as flags."""
+    sys_roots = tmp_path / "system-roots.pem"
+    sys_roots_pem = "-----BEGIN CERTIFICATE-----\nSYSROOT\n-----END CERTIFICATE-----\n"
+    sys_roots.write_text(sys_roots_pem)
+    monkeypatch.delenv("NIX_SSL_CERT_FILE", raising=False)
+    monkeypatch.setenv("SSL_CERT_FILE", str(sys_roots))
+
+    pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    runs = []
+
+    def fake_run(*argv, env=None, **_kw):
+        argv = [str(a) for a in argv]
+        if env is not None:
+            ca_file = env.get("SUBSTRATE_ENV_TLS_CA_FILE")
+            runs.append((argv, env, Path(ca_file).read_text() if ca_file else None))
+            if any("test_sandbox_e2e.py" in a for a in argv):
+                combined = Path(env["SSL_CERT_FILE"]).read_text()
+                assert combined.startswith(sys_roots_pem)
+                assert combined.endswith(pem)
+        if "report" in argv:
+            Path(argv[argv.index("-json") + 1]).write_text(json.dumps({"tasks": 1, "failed": 0, "rewarded": 1}))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    @contextlib.contextmanager
+    def fake_forward(context, ns, svc, port, target_port=7777):
+        assert (context, ns, svc, port) == ("kind-test", "team-a", "svc/ate-env-api", 18080)
+        yield f"127.0.0.1:{port}"
+
+    hosts = []
+
+    @contextlib.contextmanager
+    def fake_hosts(name):
+        hosts.append(name)
+        yield
+
+    monkeypatch.setattr(e2e.lib, "run", fake_run)
+    monkeypatch.setattr(e2e.lib, "port_forward", fake_forward)
+    monkeypatch.setattr(e2e, "hosts_entry", fake_hosts)
+    monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
+    monkeypatch.delenv("E2B_PYTEST_BIN", raising=False)
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: f"/bin/{name}" if name == "pytest" else None)
+    target = SimpleNamespace(context="kind-test", rootfs_image="img@sha256:1", musl_image="m", nonroot_image="n")
+    e2e.run_tests(tmp_path, target, Path("ate-env"), "team-a", "tmpl", 18080, "tok", pem, ["pytest"], "/bin")
+
+    endpoint = "https://127.0.0.1:18080"
+    ran = " ".join(" ".join(argv) for argv, _, _ in runs)
+    for suite in ("hack/ci/test_smoke.py", "tests/e2e/test_full_stack.py", "./clients/go",
+                  "nemo-gym/tests/test_e2e.py", "e2b/tests/test_envd_e2e.py",
+                  "e2b/tests/test_sandbox_e2e.py", "harbor/tests/test_e2e.py"):
+        assert suite in ran, suite
+    sandbox = "e2b/tests/test_sandbox_e2e.py"
+    for argv, env, ca in runs:
+        assert env["SUBSTRATE_ENV_API"] == env["ATE_ENV_API_TARGET"] == endpoint, argv
+        assert env["SUBSTRATE_ENV_TLS_SERVER_NAME"] == "ate-env-api.team-a.svc", argv
+        assert ca == pem, argv
+        if not any(sandbox in a for a in argv):
+            assert env.get("SUBSTRATE_E2E_API_URL", endpoint) == endpoint, argv
+    # The smoke test run must require TLS so test_ca19_tls_static_token cannot skip silently.
+    _, smoke_env, _ = next(r for r in runs if any("hack/ci/test_smoke.py" in a for a in r[0]))
+    assert smoke_env["ATE_ENV_EXPECT_TLS"] == "1"
+    # The E2B SDK's data plane dials the Service's name, mapped in the hosts
+    # file, and trusts SSL_CERT_FILE with the bundle (the E2B README).
+    _, env, _ = next(r for r in runs if any(sandbox in a for a in r[0]))
+    assert env["SUBSTRATE_E2E_API_URL"] == "https://ate-env-api.team-a.svc:18080"
+    assert env["SSL_CERT_FILE"] == env["NIX_SSL_CERT_FILE"]
+    assert hosts == ["ate-env-api.team-a.svc"]
+    loader = next(argv for argv, _, _ in runs if "run" in argv and "-endpoint" in argv)
+    assert loader[loader.index("-endpoint") + 1] == endpoint
+    assert loader[loader.index("-tls-server-name") + 1] == "ate-env-api.team-a.svc"
+    assert loader[loader.index("-tls-ca-file") + 1] == runs[0][1]["SUBSTRATE_ENV_TLS_CA_FILE"]
 
 
 def test_mh13_curl_exit_reads_the_printed_code():
@@ -805,3 +908,178 @@ def test_ca21_failure_reads_exit_code_and_logs():
     assert e2e.ca21_failure("w", ["A", "B"], 1, "A B") is None
     assert e2e.ca21_failure("w", ["A", "B"], 1, "A") == "w: exit 1 (A), missing ['B']"
     assert e2e.ca21_failure("w", ["A"], 0, "A") == "w: exit 0 (A), want an error with ['A']"
+
+
+def test_ca19_hosts_entry_adds_and_removes_the_line(tmp_path):
+    hosts = tmp_path / "hosts"
+    hosts.write_text("127.0.0.1 localhost")
+    with e2e.hosts_entry("ate-env-api.ns.svc", hosts):
+        assert hosts.read_text() == "127.0.0.1 localhost\n127.0.0.1 ate-env-api.ns.svc\n"
+    assert hosts.read_text() == "127.0.0.1 localhost\n"
+    # A line that is there already stays after the block.
+    hosts.write_text("127.0.0.1 ate-env-api.ns.svc\n")
+    with e2e.hosts_entry("ate-env-api.ns.svc", hosts):
+        pass
+    assert hosts.read_text() == "127.0.0.1 ate-env-api.ns.svc\n"
+
+
+def test_ca19_hosts_entry_uses_sudo_and_fails_loudly(monkeypatch, tmp_path):
+    hosts = tmp_path / "hosts"
+    hosts.write_text("")
+    real_write = Path.write_text
+
+    def denied(self, *a, **k):
+        if self == hosts:
+            raise PermissionError("denied")
+        return real_write(self, *a, **k)
+
+    calls = []
+
+    def fake_run(*argv, input=None, check=True, **_kw):
+        calls.append(argv)
+        real_write(hosts, input)
+        return subprocess.CompletedProcess(list(argv), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(Path, "write_text", denied)
+    monkeypatch.setattr(e2e.lib, "run", fake_run)
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/usr/bin/sudo")
+    with e2e.hosts_entry("ate-env-api.ns.svc", hosts):
+        assert "127.0.0.1 ate-env-api.ns.svc" in hosts.read_text()
+    assert hosts.read_text() == ""
+    assert calls[0][:4] == ("sudo", "-n", "tee", str(hosts))
+
+    monkeypatch.setattr(e2e.lib, "run", lambda *a, **k: subprocess.CompletedProcess(list(a), 1, stdout="", stderr="a password is required"))
+    with pytest.raises(RuntimeError, match="password is required"), e2e.hosts_entry("ate-env-api.ns.svc", hosts):
+        pass
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: None)
+    with pytest.raises(RuntimeError, match="no sudo"), e2e.hosts_entry("ate-env-api.ns.svc", hosts):
+        pass
+
+
+def test_ca19_smoke_default_tls_preserves_preset_env(monkeypatch, tmp_path, capsys):
+    import test_smoke as smoke
+
+    pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
+    deploy_res = {"returncode": 0, "stdout": "-tls-cert-file=/run/tls/tls.crt -tls-key-file=/run/tls/tls.key", "stderr": ""}
+    bundle_calls = []
+
+    def fake_run(*argv, **_kw):
+        return subprocess.CompletedProcess(
+            list(argv), deploy_res["returncode"], stdout=deploy_res["stdout"], stderr=deploy_res["stderr"]
+        )
+
+    def fake_bundle(target):
+        bundle_calls.append(target.context)
+        return pem
+
+    monkeypatch.setattr(smoke.lib, "run", fake_run)
+    monkeypatch.setattr(e2e, "servicedns_trust_bundle", fake_bundle)
+    monkeypatch.setenv("KUBECTL_CONTEXT", "kind-test")
+    monkeypatch.setenv("NAMESPACE", "team-a")
+
+    # Plaintext deployment: returns bare host:port without touching TLS vars.
+    deploy_res.update(returncode=0, stdout="-insecure-plaintext", stderr="")
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_CA_FILE", raising=False)
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_SERVER_NAME", raising=False)
+    assert smoke._default_tls(monkeypatch, tmp_path / "plain", 17777) == "127.0.0.1:17777"
+    assert "SUBSTRATE_ENV_TLS_CA_FILE" not in os.environ
+    assert "SUBSTRATE_ENV_TLS_SERVER_NAME" not in os.environ
+    assert bundle_calls == []
+    assert capsys.readouterr().err == ""
+
+    # Failing kubectl lookup: falls back to plaintext and prints the reason to stderr.
+    deploy_res.update(returncode=1, stdout="", stderr='deployments.apps "ate-env-api" not found')
+    assert smoke._default_tls(monkeypatch, tmp_path / "err", 17777) == "127.0.0.1:17777"
+    assert 'deployments.apps "ate-env-api" not found' in capsys.readouterr().err
+    assert bundle_calls == []
+
+    # TLS deployment with no pre-set TLS vars: populates both from servicedns.
+    deploy_res.update(returncode=0, stdout="-tls-cert-file=/run/tls/tls.crt", stderr="")
+    d1 = tmp_path / "defaults"
+    d1.mkdir()
+    assert smoke._default_tls(monkeypatch, d1, 17777) == "https://127.0.0.1:17777"
+    assert Path(os.environ["SUBSTRATE_ENV_TLS_CA_FILE"]).read_text() == pem
+    assert os.environ["SUBSTRATE_ENV_TLS_SERVER_NAME"] == "ate-env-api.team-a.svc"
+    assert bundle_calls == ["kind-test"]
+
+    # TLS deployment (--api-tls=secret) with both pre-set: keeps both and skips cluster bundle lookup.
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", "/custom/ca.pem")
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", "api.custom.example")
+    d2 = tmp_path / "preset-both"
+    d2.mkdir()
+    assert smoke._default_tls(monkeypatch, d2, 18888) == "https://127.0.0.1:18888"
+    assert os.environ["SUBSTRATE_ENV_TLS_CA_FILE"] == "/custom/ca.pem"
+    assert os.environ["SUBSTRATE_ENV_TLS_SERVER_NAME"] == "api.custom.example"
+    assert bundle_calls == ["kind-test"]
+
+    # Pre-set CA only: preserves CA (no bundle fetch) and defaults server name.
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_SERVER_NAME")
+    d3 = tmp_path / "preset-ca"
+    d3.mkdir()
+    assert smoke._default_tls(monkeypatch, d3, 18888) == "https://127.0.0.1:18888"
+    assert os.environ["SUBSTRATE_ENV_TLS_CA_FILE"] == "/custom/ca.pem"
+    assert os.environ["SUBSTRATE_ENV_TLS_SERVER_NAME"] == "ate-env-api.team-a.svc"
+    assert bundle_calls == ["kind-test"]
+
+    # Pre-set server name only: preserves server name and fetches servicedns bundle.
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_CA_FILE")
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", "api.custom.example")
+    d4 = tmp_path / "preset-name"
+    d4.mkdir()
+    assert smoke._default_tls(monkeypatch, d4, 18888) == "https://127.0.0.1:18888"
+    assert Path(os.environ["SUBSTRATE_ENV_TLS_CA_FILE"]).read_text() == pem
+    assert os.environ["SUBSTRATE_ENV_TLS_SERVER_NAME"] == "api.custom.example"
+    assert bundle_calls == ["kind-test", "kind-test"]
+
+
+@pytest.mark.parametrize(
+    "addr, want",
+    [
+        ("127.0.0.1:17777", ("", "127.0.0.1", 17777)),
+        ("https://127.0.0.1:17777", ("https://", "127.0.0.1", 17777)),
+        ("https://ate-env-api.ate-env.svc", ("https://", "ate-env-api.ate-env.svc", 443)),
+        ("https://ate-env-api.ate-env.svc/", ("https://", "ate-env-api.ate-env.svc", 443)),
+        ("http://ate-env-api.ate-env.svc", ("http://", "ate-env-api.ate-env.svc", 80)),
+        ("ate-env-api.ate-env.svc", ("", "ate-env-api.ate-env.svc", 80)),
+        ("https://[::1]", ("https://", "::1", 443)),
+        ("[::1]:17777", ("", "::1", 17777)),
+    ],
+)
+def test_ca19_smoke_parse_api_addr(addr, want):
+    import test_smoke as smoke
+
+    assert smoke._parse_api_addr(addr) == want
+
+
+@pytest.mark.parametrize("addr", ["dns:///host:7777", "ftp://host:7777"])
+def test_ca19_smoke_parse_api_addr_rejects_other_schemes(addr):
+    import test_smoke as smoke
+
+    with pytest.raises(ValueError, match="unsupported API address scheme"):
+        smoke._parse_api_addr(addr)
+
+
+def test_ca19_roots_and_bundle_keeps_system_roots(monkeypatch, tmp_path):
+    """CA-19: roots_and_bundle concatenates the system roots and the servicedns
+    bundle so SSL_CERT_FILE still trusts public HTTPS endpoints."""
+    nix_roots = tmp_path / "nix-roots.pem"
+    nix_roots.write_text("-----BEGIN CERTIFICATE-----\nNIX\n-----END CERTIFICATE-----")
+    ssl_roots = tmp_path / "ssl-roots.pem"
+    ssl_roots.write_text("-----BEGIN CERTIFICATE-----\nSSL\n-----END CERTIFICATE-----\n")
+    default_roots = tmp_path / "default-roots.pem"
+    default_roots.write_text("-----BEGIN CERTIFICATE-----\nDEF\n-----END CERTIFICATE-----\n")
+    bundle = "-----BEGIN CERTIFICATE-----\nSERVICEDNS\n-----END CERTIFICATE-----\n"
+
+    monkeypatch.setenv("NIX_SSL_CERT_FILE", str(nix_roots))
+    monkeypatch.setenv("SSL_CERT_FILE", str(ssl_roots))
+    out1 = e2e.roots_and_bundle(bundle, tmp_path / "out1.pem")
+    assert out1.read_text() == "-----BEGIN CERTIFICATE-----\nNIX\n-----END CERTIFICATE-----\n" + bundle
+
+    monkeypatch.delenv("NIX_SSL_CERT_FILE")
+    out2 = e2e.roots_and_bundle(bundle, tmp_path / "out2.pem")
+    assert out2.read_text() == ssl_roots.read_text() + bundle
+
+    monkeypatch.delenv("SSL_CERT_FILE")
+    monkeypatch.setattr(e2e.ssl, "get_default_verify_paths", lambda: SimpleNamespace(cafile=str(default_roots)))
+    out3 = e2e.roots_and_bundle(bundle, tmp_path / "out3.pem")
+    assert out3.read_text() == default_roots.read_text() + bundle

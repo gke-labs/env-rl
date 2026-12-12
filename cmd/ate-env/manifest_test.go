@@ -2468,7 +2468,8 @@ func TestEG28ManifestDefaultEgressPolicy(t *testing.T) {
 var mh1Cases = map[string][]string{
 	"defaults":                         nil,
 	"--insecure-no-auth":               {"--insecure-no-auth"},
-	"--api-router-tls=false":           {"--api-router-tls=false"},
+	"--api-tls=off":                    {"--api-tls=off"},
+	"--api-router-tls=false":           {"--api-router-tls=false", "--api-tls=off"},
 	"--environment-metadata":           {"--environment-metadata"},
 	"--metrics-port":                   {"--metrics-port=9090"},
 	"--enable-tracing --otlp-endpoint": {"--enable-tracing", "--otlp-endpoint=http://collector.ns:4317"},
@@ -2861,7 +2862,10 @@ func TestMH11NetworkPolicyOTLP(t *testing.T) {
 
 // TestMH12NetworkPolicyNeedsRouterTLS: MH-12.
 func TestMH12NetworkPolicyNeedsRouterTLS(t *testing.T) {
+	// Without --api-tls=off, the --network-policy check runs before --api-tls so
+	// the error does not advise --api-tls=off (which would still fail MH-12).
 	checkManifestFails(t, []string{"--network-policy", "--api-router-tls=false"}, "--network-policy", "--api-router-tls")
+	checkManifestFails(t, []string{"--network-policy", "--api-router-tls=false", "--api-tls=off"}, "--network-policy", "--api-router-tls")
 }
 
 // TestMH15NetworkPolicyStderrNote: MH-15, the enforcement note goes to

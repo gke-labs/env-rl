@@ -455,7 +455,7 @@ func (c *manifestConfig) validateAPITLS() error {
 	case apiTLSOff:
 	case apiTLSPodcert:
 		if !c.routerTLS {
-			return errors.New("--api-tls=podcert needs --api-router-tls: both use the podcert signers of Substrate")
+			return errors.New("--api-tls=podcert, the default, needs --api-router-tls: both use the podcert signers of Substrate. With --api-router-tls=false, pass --api-tls=off or --api-tls=secret")
 		}
 	case apiTLSSecret:
 		if c.apiTLSSecret == "" {
@@ -785,8 +785,11 @@ namespace this manifest creates, with
 "ate-env manifest auth-secret | kubectl create -f -"; ate-env-api starts when
 the Secret exists. --insecure-no-auth deploys without the token.
 
-ate-env-api serves plaintext unless --api-tls is podcert or secret. Both
-serve TLS on --api-port, and the readiness probe uses HTTPS.
+ate-env-api serves TLS on --api-port with a podcert certificate for
+ate-env-api.<namespace>.svc (--api-tls=podcert, the default), or with a
+kubernetes.io/tls Secret (--api-tls=secret). Clients dial https:// and trust
+the servicedns ClusterTrustBundle or the Secret's CA. --api-tls=off serves
+plaintext.
 
 To generate the Substrate ActorTemplate manifest (for kubectl-ate), use
 the "template" subcommand: ate-env manifest template. To render WorkerPool
@@ -800,9 +803,6 @@ ate-env manifest workerpool`,
 			if err := mCfg.validateTelemetry(); err != nil {
 				return err
 			}
-			if err := mCfg.validateAPITLS(); err != nil {
-				return err
-			}
 			if err := mCfg.resolveWorkerPools(cmd, nodeSelector); err != nil {
 				return err
 			}
@@ -810,6 +810,9 @@ ate-env manifest workerpool`,
 				return err
 			}
 			if err := mCfg.validateNetworkPolicy(cmd.Flags().Changed); err != nil {
+				return err
+			}
+			if err := mCfg.validateAPITLS(); err != nil {
 				return err
 			}
 			mCfg.egressPolicyCacheTTLSet = cmd.Flags().Changed("egress-policy-cache-ttl")
@@ -870,6 +873,10 @@ ate-env manifest workerpool`,
 			if mCfg.networkPolicy {
 				fmt.Fprint(cmd.ErrOrStderr(), networkPolicyNote)
 			}
+			if suffix := strings.TrimSpace(mCfg.portProxyHostSuffix); suffix != "" && mCfg.apiTLS == apiTLSPodcert {
+				fmt.Fprintf(cmd.ErrOrStderr(), "note: --port-proxy-host-suffix %s with --api-tls=podcert serves a certificate for %s.%s.svc only; hostname requests for *.%s fail TLS name checks unless you pass --api-tls=secret with a certificate for its names or terminate TLS at a proxy in front\n",
+					suffix, apiName, mCfg.namespace, suffix)
+			}
 			if mCfg.insecureNoAuth && len(mCfg.authzPolicy) > 0 && !authzHasAnonymous {
 				fmt.Fprintf(cmd.ErrOrStderr(), "note: --insecure-no-auth authenticates every caller as %s, and --api-authz-policy-file does not bind %s; every gRPC call to this deployment gets PermissionDenied until the policy binds %s\n",
 					apiservice.PrincipalAnonymous, apiservice.PrincipalAnonymous, apiservice.PrincipalAnonymous)
@@ -887,7 +894,7 @@ ate-env manifest workerpool`,
 	cmd.Flags().Int32Var(&mCfg.apiPort, "api-port", 7777, "port the ate-env-api service listens on")
 	cmd.Flags().StringVar(&mCfg.authTokenSecret, "auth-token-secret", defaultAuthTokenSecret, "Kubernetes Secret (key 'token') mounted into ate-env-api; its value is the bearer token ate-env-api requires from callers. Create it with 'ate-env manifest auth-secret'")
 	cmd.Flags().BoolVar(&mCfg.insecureNoAuth, "insecure-no-auth", false, "deploy ate-env-api without a caller token, and pass it -insecure-no-auth: anyone who can reach its Service can create environments, run commands in them and reach their ports")
-	cmd.Flags().StringVar(&mCfg.apiTLS, "api-tls", apiTLSOff, "where ate-env-api's serving certificate comes from: podcert projects a servicedns.podcert.ate.dev/identity certificate for <service>.<namespace>.svc (needs --api-router-tls), secret mounts the kubernetes.io/tls Secret of --api-tls-secret (cert-manager writes one), and off serves plaintext and passes -insecure-plaintext. With podcert or secret, clients must dial TLS and the readiness probe uses HTTPS")
+	cmd.Flags().StringVar(&mCfg.apiTLS, "api-tls", apiTLSPodcert, "where ate-env-api's serving certificate comes from: podcert (the default) projects a servicedns.podcert.ate.dev/identity certificate for <service>.<namespace>.svc (needs --api-router-tls), secret mounts the kubernetes.io/tls Secret of --api-tls-secret (cert-manager writes one), and off serves plaintext and passes -insecure-plaintext. With podcert or secret, clients must dial TLS and the readiness probe uses HTTPS")
 	cmd.Flags().StringVar(&mCfg.apiTLSSecret, "api-tls-secret", "", "kubernetes.io/tls Secret in --namespace whose tls.crt and tls.key ate-env-api serves with --api-tls=secret; ate-env-api reloads them when the kubelet updates the mounted files")
 	cmd.Flags().StringVar(&apiAuthzPolicyFile, "api-authz-policy-file", "", "local YAML or JSON file with the per-caller authorization policy of ate-env-api (bindings of members to atespaces). The manifest checks it as ate-env-api does at start, carries it in the ConfigMap "+authzPolicyConfigMap+", mounts it read-only as a directory without subPath, and passes -authz-policy-file. It adds no pod annotation: ate-env-api reloads the file when the kubelet updates the ConfigMap. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. When binding other atespaces, also widen --list-environments-atespaces and --port-proxy-atespaces. Turning it off later leaves the object: kubectl -n <namespace> delete configmap "+authzPolicyConfigMap+". Limits: docs/security/threat-model.md")
 	cmd.Flags().StringVar(&mCfg.apiClientCA, "api-client-ca", "", "trust bundle for the client certificates of ate-env-api's callers: podidentity projects the "+podidentitySigner+" ClusterTrustBundle and passes it to -tls-client-ca-file, so a caller pod that presents its pod identity certificate authenticates as mtls:<its SPIFFE ID>. Needs --api-tls podcert or secret and --api-authz-policy-file. Omit it (the default) to leave mTLS off")

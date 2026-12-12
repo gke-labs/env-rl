@@ -15,6 +15,7 @@
 package main
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 	"testing"
@@ -109,10 +110,14 @@ func TestCA16ManifestAPITLSSecret(t *testing.T) {
 	}
 }
 
-// TestCA16ManifestAPITLSOff: CA-16, --api-tls=off, the default in A3a,
-// renders -insecure-plaintext, no TLS flag or mount and an HTTP probe.
+// TestCA16ManifestAPITLSOff: CA-16, --api-tls=off renders
+// -insecure-plaintext, no TLS flag or mount and an HTTP probe, also with
+// --api-router-tls=false.
 func TestCA16ManifestAPITLSOff(t *testing.T) {
-	for name, extra := range map[string][]string{"default": nil, "--api-tls=off": {"--api-tls=off"}} {
+	for name, extra := range map[string][]string{
+		"--api-tls=off":          {"--api-tls=off"},
+		"--api-router-tls=false": {"--api-tls=off", "--api-router-tls=false"},
+	} {
 		t.Run(name, func(t *testing.T) {
 			c := manifestDeployment(t, extra...).Spec.Template.Spec.Containers[0]
 			if !slices.Contains(c.Args, "-insecure-plaintext") {
@@ -130,6 +135,73 @@ func TestCA16ManifestAPITLSOff(t *testing.T) {
 			}
 			if p := c.ReadinessProbe; p == nil || p.HTTPGet == nil || p.HTTPGet.Scheme != corev1.URISchemeHTTP {
 				t.Errorf("readiness probe %+v, want HTTP", p)
+			}
+		})
+	}
+}
+
+// TestCA22ManifestDefaultAPITLS: CA-22, "ate-env manifest" without --api-tls
+// renders what --api-tls=podcert renders.
+func TestCA22ManifestDefaultAPITLS(t *testing.T) {
+	for name, extra := range map[string][]string{
+		"defaults":               nil,
+		"--insecure-no-auth":     {"--insecure-no-auth"},
+		"--environment-metadata": {"--environment-metadata"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := runManifest(t, extra...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, err := runManifest(t, append([]string{"--api-tls=podcert"}, extra...)...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != want {
+				t.Errorf("manifest without --api-tls differs from --api-tls=podcert:\n%s\nwant:\n%s", got, want)
+			}
+		})
+	}
+	checkAPITLS(t, nil, apiTLSCredentialBundlePath, apiTLSCredentialBundlePath, "servicedns-cert", "/run/servicedns.podcert.ate.dev")
+}
+
+// TestCA43ManifestRouterTLSFalseNeedsExplicitAPITLS: CA-43, with
+// --api-router-tls=false and no --api-tls, "ate-env manifest" fails with no
+// output and an error that names --api-tls=off (and --api-tls=secret).
+func TestCA43ManifestRouterTLSFalseNeedsExplicitAPITLS(t *testing.T) {
+	checkManifestFails(t, []string{"--api-router-tls=false"}, "--api-router-tls", "--api-tls=off", "--api-tls=secret")
+}
+
+// TestManifestPortProxyHostSuffixStderrNote checks that combining
+// --port-proxy-host-suffix with the default --api-tls=podcert writes a note
+// to stderr (and not stdout), while --api-tls=secret and --api-tls=off do not.
+func TestManifestPortProxyHostSuffixStderrNote(t *testing.T) {
+	const wantNote = "--port-proxy-host-suffix ports.example with --api-tls=podcert"
+	for _, tc := range []struct {
+		name     string
+		extra    []string
+		wantNote bool
+	}{
+		{name: "default podcert", extra: []string{"--port-proxy-host-suffix=ports.example"}, wantNote: true},
+		{name: "secret", extra: []string{"--port-proxy-host-suffix=ports.example", "--api-tls=secret", "--api-tls-secret=api-cert"}, wantNote: false},
+		{name: "off", extra: []string{"--port-proxy-host-suffix=ports.example", "--api-tls=off"}, wantNote: false},
+		{name: "no suffix", extra: nil, wantNote: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newManifestCommand()
+			var stdout, stderr bytes.Buffer
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			args := append([]string{"--api-image=example.com/api@sha256:cccc", "--worker-image=example.com/worker@sha256:bbbb"}, tc.extra...)
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(stderr.String(), wantNote); got != tc.wantNote {
+				t.Errorf("stderr has note = %v, want %v:\n%s", got, tc.wantNote, stderr.String())
+			}
+			if strings.Contains(stdout.String(), "note:") {
+				t.Errorf("stdout contains a note:\n%s", stdout.String())
 			}
 		})
 	}

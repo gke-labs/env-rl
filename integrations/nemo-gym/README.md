@@ -81,7 +81,9 @@ On the cluster:
    > times out with `SandboxCreateVerificationError`. Images must be digest-pinned
    > (`repo@sha256:…`); the API rejects tags.
 4. **Network path from wherever Gym's rollout workers run** to `ate-env-api`: in-cluster DNS
-   (`ate-env-api.ate-env:7777`) or, for a workstation, a port-forward:
+   (`https://ate-env-api.ate-env.svc:7777`, the one name on the certificate that `ate-env manifest`
+   deploys by default) or, for a workstation, a port-forward to `https://127.0.0.1:7777` with
+   `SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc` (see the TLS variables under How to use):
 
    ```bash
    kubectl port-forward -n ate-env svc/ate-env-api 7777:7777
@@ -138,7 +140,7 @@ The entry point makes the provider discoverable immediately:
 
 ```python
 from nemo_gym.sandbox.providers.registry import create_provider
-provider = create_provider({"substrate": {"connection": {"api_url": "127.0.0.1:7777"}}})
+provider = create_provider({"substrate": {"connection": {"api_url": "https://127.0.0.1:7777"}}})
 ```
 
 ## How to use
@@ -154,7 +156,7 @@ sandbox:
     sandbox-api: substrate
   substrate:
     connection:
-      api_url: ate-env-api.ate-env:7777    # host:port or http(s):// URL; port-forward for dev
+      api_url: https://ate-env-api.ate-env.svc:7777  # host:port or http(s):// URL; port-forward for dev
       request_timeout_s: 30                # deadline per lifecycle RPC (create/get/delete)
       # auth_token_file: /var/run/secrets/ate-env/token   # ate-env-api bearer token; see below
     create:
@@ -172,8 +174,11 @@ sandbox:
 ate-env adopted substrate's vocabulary); setting both is an error. `api_url` is plain gRPC
 (h2c) like the Go client and CLI; an `https://` URL opens a TLS channel instead.
 
-For an ate-env-api that serves TLS (`-tls-cert-file`, or `ate-env manifest --api-tls`), write
-`https://` in `api_url` and set the variables of the Python client and the `ate-env` CLI:
+For an ate-env-api that serves TLS (`-tls-cert-file`, or `ate-env manifest` unless
+`--api-tls=off`), write `https://` in `api_url` and set the variables of the Python client and the
+`ate-env` CLI. The certificate of `ate-env manifest` names only `ate-env-api.<namespace>.svc`, and
+the servicedns ClusterTrustBundle signs it (the repository README's quickstart writes it to
+`ca.pem`):
 
 - `SUBSTRATE_ENV_TLS_CA_FILE`: the PEM trust bundle that signs the server certificate, instead of
   the system roots.
@@ -206,7 +211,7 @@ from nemo_gym_substrate import SubstrateSandboxProvider
 from nemo_gym.sandbox.providers.base import SandboxSpec   # or nemo_gym_substrate._compat
 
 async def main():
-    provider = SubstrateSandboxProvider({"connection": {"api_url": "127.0.0.1:7777"}})
+    provider = SubstrateSandboxProvider({"connection": {"api_url": "https://127.0.0.1:7777"}})
     handle = await provider.create(SandboxSpec(
         files={"/task/hello.sh": "echo hello from substrate"},
         workdir="/task",
@@ -391,8 +396,8 @@ crane digest <registry>/nemo-runtime-layer:<tag>   # templates take the digest, 
    sandbox:
      substrate:
        connection:
-         api_url: ate-env-api.ate-env:7777
-         # endpoint_url: http://ate-env-api.ate-env:7777   # default: api_url
+         api_url: https://ate-env-api.ate-env.svc:7777
+         # endpoint_url: https://ate-env-api.ate-env.svc:7777   # default: api_url
        create:
          template: gym-nemo
    ```
@@ -483,14 +488,18 @@ python3 -m venv .venv
 .venv/bin/python -m pytest tests/test_provider.py -q      # or: make nemo-gym-test (repo root)
 
 # End-to-end against a live cluster (full lifecycle on a real actor):
+# ate-env-api serves TLS: set SUBSTRATE_ENV_TLS_CA_FILE and SUBSTRATE_ENV_TLS_SERVER_NAME as in
+# the repository README's quickstart.
 kubectl port-forward -n ate-env svc/ate-env-api 7777:7777 &
-SUBSTRATE_E2E_API_URL=127.0.0.1:7777 .venv/bin/python -m pytest tests/test_e2e.py -q
+SUBSTRATE_E2E_API_URL=https://127.0.0.1:7777 .venv/bin/python -m pytest tests/test_e2e.py -q
 # SUBSTRATE_E2E_TEMPLATE=<name> picks the ActorTemplate (default: default-template)
 
 # The runtime-layer test needs a base template with the NeMo runtime layer (register one
 # with hack/runtime-layer-demo.sh); it creates a sandbox on it, resolves endpoint() and
 # calls NeMo Skills' sandbox server through ate-env-api's port proxy:
-SUBSTRATE_E2E_API_URL=127.0.0.1:7777 SUBSTRATE_E2E_RUNTIME_TEMPLATE=gym-nemo \
+# Its port-proxy client checks the host of the URL, so map the Service's name to
+# 127.0.0.1 in /etc/hosts and use https://ate-env-api.ate-env.svc:7777.
+SUBSTRATE_E2E_API_URL=https://ate-env-api.ate-env.svc:7777 SUBSTRATE_E2E_RUNTIME_TEMPLATE=gym-nemo \
   SUBSTRATE_E2E_RUNTIME_IMAGE=docker.io/library/python@sha256:<digest> \
   .venv/bin/python -m pytest tests/test_e2e.py -q -k runtime_layer
 ```
@@ -502,7 +511,7 @@ each *create → seed task file → T agent turns (exec + mocked model think tim
 actors:
 
 ```bash
-python benchmarks/rollout_bench.py --api-url 127.0.0.1:7777 --rollouts 5 --turns 3 --think-s 2
+python benchmarks/rollout_bench.py --api-url https://127.0.0.1:7777 --rollouts 5 --turns 3 --think-s 2
 ```
 
 `benchmarks/driver_sim.py` is the start-time / time-to-first-exec probe over a list of templates
