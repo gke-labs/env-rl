@@ -11,6 +11,16 @@
   },
   {
     "code": 5,
+    "message": "process \"p1\" not found",
+    "trailer": "",
+    "want": {
+      "kind": "process_lost",
+      "code": 5,
+      "retryable": true
+    }
+  },
+  {
+    "code": 5,
     "message": "environment ate-env/dev1 not found",
     "trailer": "",
     "want": {

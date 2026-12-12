@@ -154,10 +154,9 @@ func (e *ProcessLostError) Unwrap() error { return e.err }
 // for the codes of an unavailable environment (Unavailable,
 // DeadlineExceeded, Internal, Aborted, and NotFound on the environment
 // itself), false for every other error (InvalidArgument, PermissionDenied,
-// a missing file or process, ...). Except for ProcessLostError (which the
-// Python client does not mark retryable yet), it is the classification the
-// Python client's SubstrateEnvClientRuntime gives SandboxStartError,
-// SandboxUnavailableError and SandboxProtocolError.
+// a missing file or process, ...). It is the classification the Python
+// client's SubstrateEnvClientRuntime gives SandboxStartError,
+// ProcessLostError, SandboxUnavailableError and SandboxProtocolError.
 func Retryable(err error) bool {
 	if err == nil {
 		return false

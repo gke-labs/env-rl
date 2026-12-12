@@ -501,6 +501,27 @@ exits. `stdin` (bytes or str) is fed to the command and then closed;
 it elapses. For long-running, chatty, or interactive commands, use the
 process API instead.
 
+When the output stream breaks while the command runs (the router's
+five-minute route timeout, a suspend and resume, an `ate-env-api`
+restart), `shell()` reopens it from the bytes it has received, so the
+output has no gap and no repeated byte. It retries `UNAVAILABLE`,
+`DEADLINE_EXCEEDED`, `INTERNAL`, `ABORTED`, `CANCELLED` and `UNKNOWN` up
+to 11 attempts in a row that deliver no message, waiting 50 ms doubling
+to 2 s with ±20% jitter. It ends each stream itself 4 minutes after the
+open, once its response headers have arrived, and reopens it. Until
+`ate-env-api` sends response headers on open, a silent stream has no
+headers and no 4-minute window, so a silent
+command (or `Process.wait()`) fails after 11 route timeouts (55 minutes
+by default). It never resumes a `SandboxStartError` or a closed client,
+your cancel always propagates, and it never resends `StartProcess`. A
+reopen wakes a suspended environment, so cancel the call before you
+suspend on purpose, and bound it with `asyncio.timeout()`. If the guest
+no longer has the process (a cold boot on resume, or the retention of
+exited processes ran out), `shell()` raises `ProcessLostError`, a
+retryable `InfrastructureError` and a `NotFoundError`. The `shell` span,
+or the handle's `exec` span inside `SandboxHandle.exec`, records the
+reopens after a failure as `ate_env.output_resumes`.
+
 ### Run background processes and stream output
 
 ```python
@@ -528,7 +549,12 @@ Notes:
 
 - `output(follow=True)` blocks until the process exits — consume it
   under `asyncio.timeout()` or in a task you can cancel. Breaking out of
-  the `async for` cancels the underlying RPC cleanly.
+  the `async for` cancels the underlying RPC cleanly. It raises every
+  stream failure to you: pass the bytes you received as the offsets of a
+  new call to resume it.
+- `wait()`, and `kill()` through it, resume a broken stream as `shell()`
+  does and raise `ProcessLostError` when the guest no longer has the
+  process.
 - Replay from a byte offset with `stdout_offset=` / `stderr_offset=`;
   without `follow` you get the output written so far and the stream ends
   (with an `exit` message only if the process has already exited).
@@ -651,6 +677,7 @@ All failures raise subclasses of `ate_env_rl.EnvError`:
 | `PermissionDeniedError` | `PERMISSION_DENIED` | file path escapes the workspace sandbox |
 | `FailedPreconditionError` | `FAILED_PRECONDITION` | stdin not opened or already closed |
 | `ProcessExitedError` | `FAILED_PRECONDITION` | signal or stdin write to a process that has exited (subclass of `FailedPreconditionError`) |
+| `ProcessLostError` | `NOT_FOUND` | `shell()`, `wait()` or `SandboxHandle.exec` followed a process the guest no longer has (`.process_id`, `.received` output bytes); subclass of `NotFoundError` and `InfrastructureError`, retryable on a fresh environment |
 | `SandboxStartError` | any, with the `ate-env-start-failure` trailer | the environment cannot start: it crashed while waking (`.reason == "crashed"`, `FAILED_PRECONDITION`) or no worker had room for it (`"no-capacity"`, `RESOURCE_EXHAUSTED`); retryable, on a fresh environment |
 | `RpcError` | anything else | transport failures, `ALREADY_EXISTS`, actor still waking, … (`.code` holds the status) |
 

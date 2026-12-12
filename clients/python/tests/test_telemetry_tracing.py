@@ -858,6 +858,7 @@ _ALLOWED_ATTRIBUTE_KEYS = {
     "ate_env.first_command",
     "ate_env.file.path",
     "ate_env.file.size",
+    "ate_env.output_resumes",
     "ate_env.replicas",
     "ate_env.rootfs_image",
     "ate_env.fault.tier",
@@ -2268,3 +2269,112 @@ async def test_fault_classification_error_never_replaces_caller_exception_ac25(
     with pytest.raises(_BrokenCodeRpcError, match="original rpc err"):
         with obs.phase("process", backend="mock", family="fam"):
             raise _BrokenCodeRpcError("original rpc err")
+
+
+# --- ate_env.output_resumes (docs/plans/resumable-exec) ------------------- #
+
+_UNAVAILABLE = {"code": 14, "message": "router: upstream reset"}
+_LOST = {"code": 5, "message": 'process "proc-1" not found'}
+
+
+def _exit_with(stdout: str) -> dict:
+    return {"messages": [{"stdout": stdout}, {"exit_code": 0}], "end": {"eof": True}}
+
+
+# (name, script, want resumes or None for absent, whether the call fails)
+_RESUME_CASES = [
+    ("no break", [_exit_with("a")], None, False),
+    (
+        "two breaks",
+        [{"end": _UNAVAILABLE}, {"messages": [{"stdout": "a"}], "end": _UNAVAILABLE}, _exit_with("b")],
+        2,
+        False,
+    ),
+    ("budget", [{"end": _UNAVAILABLE, "repeat": 11}], 10, True),
+    ("lost", [{"end": _UNAVAILABLE}, {"end": _LOST}], 1, True),
+    (
+        "window",
+        [{"messages": [{"stdout": "a"}], "end": {"hold": True, "header": True}}, _exit_with("b")],
+        None,
+        False,
+    ),
+]
+
+
+@pytest.fixture
+def fast_resume(monkeypatch):
+    """Reopens wait 1 ms at first, backing off to 5 ms, and a 20 ms window."""
+    from ate_env_rl import follow
+
+    monkeypatch.setattr(follow, "_BACKOFF_S", (0.001, 0.005))
+    monkeypatch.setattr(follow, "_OUTPUT_WINDOW_S", 0.02)
+
+
+@pytest.mark.parametrize("name, script, want, fails", _RESUME_CASES, ids=[c[0] for c in _RESUME_CASES])
+async def test_shell_span_output_resumes(spans, fake_stack, fast_resume, name, script, want, fails):
+    """RS-40: the shell span carries ate_env.output_resumes when the output
+    reopened after a failure, also when the call then fails, and omits it
+    otherwise, also after a window reopen."""
+    client, fakes = fake_stack
+    client.tracer = tracing.tracer_from_config(TracerConfig(enable_tracing=True))
+    fakes.processes.output_script = [dict(a) for a in script]
+    if fails:
+        with pytest.raises(Exception):
+            await client.env("dev1").shell("x")
+    else:
+        await client.env("dev1").shell("x")
+    (span,) = _by_name(spans.get_finished_spans())["ate_env_client.shell"]
+    assert span.attributes.get("ate_env.output_resumes") == want
+
+
+@pytest.mark.parametrize("command", ["echo a", ["echo", "a"]], ids=["string", "argv"])
+@pytest.mark.parametrize("sync", [False, True], ids=["exec_async", "exec"])
+@pytest.mark.parametrize("name, script, want, fails", _RESUME_CASES, ids=[c[0] for c in _RESUME_CASES])
+async def test_handle_exec_span_output_resumes(
+    spans, fake_stack, fast_resume, name, script, want, fails, command, sync
+):
+    """RS-41: the exec span of SandboxHandle.exec and exec_async, which
+    suppress the shell span, carries ate_env.output_resumes when it is above
+    zero, also when the call fails and for the argv path, and omits it
+    otherwise."""
+    import asyncio
+
+    from ate_env_rl import InfrastructureError
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.runtime.substrate_env_client import SubstrateEnvClientRuntime
+
+    client, fakes = fake_stack
+    fakes.processes.output_script = [dict(a) for a in script]
+    # The sync exec runs on the runtime's own loop, with a client of its own.
+    if sync:
+        runtime = SubstrateEnvClientRuntime("dev1", endpoint=client.endpoint)
+    else:
+        runtime = SubstrateEnvClientRuntime(env_id="dev1", env=client.env("dev1"))
+    handle = SandboxHandle(
+        sandbox_id="dev1",
+        endpoint="",
+        task=Task(id="t", image="img"),
+        run_id="r",
+        backend=None,
+        runtime=runtime,
+        tracer=tracing.tracer_from_config(TracerConfig(enable_tracing=True)),
+    )
+
+    async def run():
+        if sync:
+            return await asyncio.to_thread(handle.exec, command, check=False)
+        return await handle.exec_async(command, check=False)
+
+    try:
+        if fails:
+            with pytest.raises(InfrastructureError):
+                await run()
+        else:
+            await run()
+    finally:
+        if sync:
+            await asyncio.to_thread(runtime.close)
+    names = _by_name(spans.get_finished_spans())
+    assert "ate_env_client.shell" not in names
+    (span,) = names["ate_env_client.exec"]
+    assert span.attributes.get("ate_env.output_resumes") == want

@@ -79,6 +79,11 @@ in_handle_span: contextvars.ContextVar[bool] = contextvars.ContextVar(
 in_env_span: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "ate_env_in_env_span", default=False
 )
+# The exec span of SandboxHandle.exec / exec_async, which suppresses the shell
+# span: the output follow of the command records ate_env.output_resumes on it.
+handle_exec_span: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "ate_env_handle_exec_span", default=None
+)
 in_driver_span: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "ate_env_in_driver_span", default=False
 )

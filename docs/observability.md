@@ -138,11 +138,13 @@ span status of a call that fails with `Unknown`, `DeadlineExceeded`,
 message (otelgrpc), which can hold caller-supplied text such as an
 `x-env-id`. Client-only fields use `ate_env.*` (`ate_env.rootfs_image`,
 `ate_env.command.executable`, `ate_env.first_command`, `ate_env.exit_code`,
-`ate_env.timed_out`, `ate_env.file.path`, `ate_env.file.size`, on Go's `exec` span
-`ate_env.output_resumes`, the reopens of a broken output stream, and on failing
-classified Python spans `ate_env.fault.tier`, `ate_env.fault.category`, and
-tier 1 or tier 3 structured `ate_env.fault.detail`, omitted on tier 2). The loader's
-spans carry its own `run`, `env` and `instance`.
+`ate_env.timed_out`, `ate_env.file.path`, `ate_env.file.size`,
+`ate_env.output_resumes`, the reopens of a broken output stream, on Go's
+`exec` span, Python's `shell` span and the `exec` span of
+`SandboxHandle.exec`, and on failing classified Python spans
+`ate_env.fault.tier`, `ate_env.fault.category`, and tier 1 or tier 3 structured
+`ate_env.fault.detail`, omitted on tier 2). The loader's spans carry its own
+`run`, `env` and `instance`.
 
 ## Metrics
 

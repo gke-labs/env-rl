@@ -28,9 +28,11 @@ import grpc
 from ._gen.ateenv.v1alpha import guest_pb2
 from .errors import ProcessExitedError, map_rpc_error
 from .faults import FAULT_PHASE_DURING_EPISODE
+from .follow import follow_output
 from .telemetry import metrics
 from .telemetry.trace_recorder import (
     annotate_span,
+    handle_exec_span,
     in_env_span,
     in_handle_span,
     is_measure_mode,
@@ -283,7 +285,12 @@ class Env:
         """Run `sh -c command_line`, feed it stdin, and capture output and exit status.
 
         Output is buffered fully in memory; for incremental output or
-        interactive input use start_process().
+        interactive input use start_process(). When the output stream breaks
+        with a transient failure, shell() reopens it from the bytes it has
+        received, so the output has no gap and no repeated byte. It sends
+        StartProcess once and never retries it. If the guest no longer has
+        the process, it raises ProcessLostError. Bound the call with an
+        asyncio timeout: a reopen wakes a suspended environment.
         """
         outer = not in_handle_span.get() and not in_env_span.get()
         fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
@@ -333,20 +340,13 @@ class Env:
                             stdin.encode() if isinstance(stdin, str) else stdin, close=True
                         )
 
-                    stdout = bytearray()
-                    stderr = bytearray()
-                    exit_info: ProcessInfo | None = None
-                    async for out in proc.output(follow=True):
-                        if out.stdout is not None:
-                            stdout.extend(out.stdout)
-                        elif out.stderr is not None:
-                            stderr.extend(out.stderr)
-                        elif out.exit is not None:
-                            exit_info = out.exit
-                    if exit_info is None:
-                        raise RuntimeError(
-                            "ate_env_rl: output stream ended before the process exited"
-                        )
+                    # Inside SandboxHandle.exec the handle's exec span records
+                    # the resumes in place of the suppressed shell span.
+                    out = await follow_output(
+                        proc, offset=0, span=span if span is not None else handle_exec_span.get()
+                    )
+                    stdout, stderr, exit_info = out.stdout, out.stderr, out.exit
+                    assert exit_info is not None
                     duration = time.monotonic() - t0
                     if span is not None:
                         if exit_info.timed_out is not None:
@@ -582,6 +582,8 @@ class Process:
         or cancel the task. Without follow, the output spooled so far is
         returned and the exit message is present only if the process has
         already exited. Breaking out of the loop cancels the underlying RPC.
+        The stream raises every failure and does not reopen: pass the bytes
+        received so far as the offsets of a new call to resume it.
         """
         req = guest_pb2.StreamProcessOutputRequest(
             process_id=self._id,
@@ -602,14 +604,13 @@ class Process:
         """Block until the process exits and return its final state.
 
         Follows the output stream with offsets past the end of the spool, so
-        no output is transferred.
+        no output is transferred, and reopens the stream after a transient
+        failure, as Env.shell() does. If the guest no longer has the process,
+        it raises ProcessLostError.
         """
-        async for out in self.output(
-            follow=True, stdout_offset=_SKIP_ALL, stderr_offset=_SKIP_ALL
-        ):
-            if out.exit is not None:
-                return out.exit
-        raise RuntimeError("ate_env_rl: output stream ended before the process exited")
+        out = await follow_output(self, offset=_SKIP_ALL)
+        assert out.exit is not None
+        return out.exit
 
     async def write_input(self, data: _ByteSource, *, close: bool = False) -> int:
         """Write to the process's stdin; returns the number of bytes written.

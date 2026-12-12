@@ -422,13 +422,8 @@
       "ate_env.command.executable": "echo",
       "ate_env.exit_code": 0,
       "ate_env.first_command": true,
+      "ate_env.output_resumes": 1,
       "ate_env.timed_out": false
-    },
-    "go_only": {
-      "attributes": {
-        "ate_env.output_resumes": 1
-      },
-      "reason": "Go Env.Run resumes a broken output stream (docs/plans/resumable-exec, RS-42); the Python pull request moves the attribute to expected_attributes and breaks the stream through SandboxHandle.exec_async"
     },
     "python_only": {
       "attributes": {

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -25,8 +26,10 @@ from ate_env_rl import (
     NotFoundError,
     PermissionDeniedError,
     ProcessExitedError,
+    ProcessLostError,
     RpcError,
     SandboxStartError,
+    follow,
 )
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2
 from ate_env_rl.client import Client
@@ -101,17 +104,31 @@ class _FakeRpcError(grpc.RpcError):
 
 
 @pytest.mark.parametrize("vector", load_vector("error_mapping.json"))
-def test_error_mapping(vector):
+async def test_error_mapping(vector, fake_stack):
     code_enum = [c for c in grpc.StatusCode if c.value[0] == vector["code"]][0]
     trailing = (
         (("ate-env-start-failure", vector["trailer"]),) if vector["trailer"] else ()
     )
     err = _FakeRpcError(code_enum, vector["message"], trailing)
 
-    mapped = map_rpc_error(err)
-
     want = vector["want"]
     kind = want["kind"]
+    if kind == "process_lost":
+        # A process NOT_FOUND during an output follow (RS-22): Process.wait()
+        # gets the status from the guest. Go: TestErrorMappingParity.
+        client, fakes = fake_stack
+        fakes.processes.output_script = [
+            {"end": {"code": vector["code"], "message": vector["message"]}}
+        ]
+        with pytest.raises(ProcessLostError) as exc_info:
+            await client.env("dev1").process("p1").wait()
+        mapped = exc_info.value
+        assert isinstance(mapped, NotFoundError)
+        assert mapped.status == f"grpc {code_enum.name}"
+        assert guest_infra_error(mapped, "dev1").retryable == want["retryable"]
+        return
+
+    mapped = map_rpc_error(err)
     expected_class = {
         "not_found": NotFoundError,
         "invalid_argument": InvalidArgumentError,
@@ -132,6 +149,73 @@ def test_error_mapping(vector):
     # retryable is the runtime's call: exec_async turns each guest error into
     # an InfrastructureError, as the Go client's Retryable classifies it.
     assert guest_infra_error(mapped, "dev1").retryable == want["retryable"]
+
+
+def _error_code(err: BaseException) -> int:
+    """The gRPC status code number an SDK error carries."""
+    if isinstance(err, RpcError):
+        return err.code.value[0]
+    if isinstance(err, (SandboxStartError, ProcessLostError)):
+        return grpc.StatusCode[err.status.removeprefix("grpc ")].value[0]
+    if isinstance(err, NotFoundError):
+        return grpc.StatusCode.NOT_FOUND.value[0]
+    if isinstance(err, InvalidArgumentError):
+        return grpc.StatusCode.INVALID_ARGUMENT.value[0]
+    raise AssertionError(f"no code for {err!r}")
+
+
+@pytest.mark.parametrize("v", load_vector("output_resume.json"), ids=lambda v: v["name"])
+async def test_parity_output_resume(v, fake_stack, monkeypatch):
+    """RS-29: Env.shell() against each scripted vector of output_resume.json
+    opens StreamProcessOutput at the listed offsets and returns the output
+    and exit code, or raises an error of the listed kind. The Go client reads
+    the same file (TestParityOutputResume)."""
+    monkeypatch.setattr(follow, "_BACKOFF_S", (0.001, 0.005))
+    client, fakes = fake_stack
+    fakes.processes.output_script = [dict(a) for a in v["attempts"]]
+    task = asyncio.ensure_future(client.env("dev1").shell("x"))
+
+    def on_hold(end):
+        if end.get("cancel"):
+            task.cancel()
+        if end.get("close"):
+            asyncio.ensure_future(client.close())
+
+    fakes.processes.on_hold = on_hold
+    want = v["want"]
+    w = want.get("error")
+    try:
+        result = await task
+        err = None
+    except BaseException as e:  # asyncio.CancelledError is the kind "cancelled"
+        result, err = None, e
+    assert fakes.processes.output_offsets() == want["offsets"]
+    if w is None:
+        assert err is None, err
+        assert (result.stdout, result.stderr, result.exit_code) == (
+            want["stdout"],
+            want["stderr"],
+            want["exit_code"],
+        )
+        return
+    assert err is not None, f"shell() = {result}, want a {w['kind']} error"
+    kind = w["kind"]
+    if kind == "cancelled":
+        # Python's cancel is asyncio.CancelledError, which has no code.
+        assert isinstance(err, asyncio.CancelledError)
+        return
+    ok = {
+        "start_error": isinstance(err, SandboxStartError),
+        "client_closed": isinstance(err, RpcError),
+        "not_found": isinstance(err, NotFoundError) and not isinstance(err, ProcessLostError),
+        "process_lost": isinstance(err, ProcessLostError)
+        and err.received == w.get("received"),
+        "invalid_argument": isinstance(err, InvalidArgumentError),
+        "rpc": isinstance(err, RpcError),
+    }[kind]
+    assert ok, f"shell() raised {err!r}, not of kind {kind}"
+    assert _error_code(err) == w["code"]
+    assert guest_infra_error(err, "dev1").retryable == w["retryable"]
 
 
 def test_metric_families(monkeypatch):
@@ -345,6 +429,9 @@ async def test_spans_parity(v, spans, fake_stack):
     elif op == "start_process":
         await env.start_process(command)
     elif op == "exec":
+        # output_breaks fails that many StreamProcessOutput calls with
+        # UNAVAILABLE before they reach the process (RS-42).
+        fakes.processes.output_breaks = inputs.get("output_breaks", 0)
         if timeout_ms is not None:
             fakes.processes.next_procs.append(
                 FakeProc(signal=guest_pb2.SIGNAL_KILL, timed_out=True)

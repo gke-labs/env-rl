@@ -34,6 +34,7 @@ from .runtime.base import RuntimeGuestHook
 from .telemetry import metrics
 from .telemetry.trace_recorder import (
     annotate_span,
+    handle_exec_span,
     in_handle_span,
     normalize_command_list,
 )
@@ -305,7 +306,12 @@ class SandboxHandle:
                         run_id=self.run_id,
                         phase=exec_phase,
                     )
-                    res = self.runtime.exec(command, cwd=cwd, env=env, timeout_s=to_s)
+                    # The runtime's output follow records its resumes on this span.
+                    span_token = handle_exec_span.set(span)
+                    try:
+                        res = self.runtime.exec(command, cwd=cwd, env=env, timeout_s=to_s)
+                    finally:
+                        handle_exec_span.reset(span_token)
                     status = self._exec_status(res, check)
                     self._exec_result_attrs(span, res, check)
                     result_err = self._error_for_result(command, res, to_s, check)
@@ -360,7 +366,14 @@ class SandboxHandle:
                         run_id=self.run_id,
                         phase=exec_phase,
                     )
-                    res = await self.runtime.exec_async(command, cwd=cwd, env=env, timeout_s=to_s)
+                    # The runtime's output follow records its resumes on this span.
+                    span_token = handle_exec_span.set(span)
+                    try:
+                        res = await self.runtime.exec_async(
+                            command, cwd=cwd, env=env, timeout_s=to_s
+                        )
+                    finally:
+                        handle_exec_span.reset(span_token)
                     status = self._exec_status(res, check)
                     self._exec_result_attrs(span, res, check)
                     result_err = self._error_for_result(command, res, to_s, check)

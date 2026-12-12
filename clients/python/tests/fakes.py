@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
@@ -38,6 +38,8 @@ from ate_env_rl._gen.ateenv.v1alpha import (
 )
 
 CHUNK_SIZE = 64 * 1024
+# The status codes by number, as output_resume.json writes them.
+_STATUS_CODES = {c.value[0]: c for c in grpc.StatusCode}
 # ate-env-api's warmRunIDPattern (internal/apiservice/placement.go).
 _WARM_RUN_ID = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 # A DNS label, as ate-env-api's CheckEnvironmentEgress checks it
@@ -932,6 +934,28 @@ class FakeProcessService(guest_pb2_grpc.ProcessServiceServicer):
         self.procs: dict[str, FakeProc] = {}
         self.last_env: tuple[str, str] | None = None
         self._counter = 0
+        # output_script, when set, answers each StreamProcessOutput with its
+        # next attempt instead of the process's chunks: the attempts of
+        # proto/testdata/client-parity/output_resume.json, as the Go fake's
+        # script (clients/go/run_test.go). An attempt is {"messages": [...],
+        # "end": {...}, "repeat": n}; a message is {"stdout": s},
+        # {"stderr": s} or {"exit_code": c, "timed_out": b}. The end is a
+        # "code" (an int, with "message" and an optional start-failure
+        # "trailer"), "eof", or held open until the client ends the call:
+        # "cancel" and "close" call on_hold(end) so the test cancels the
+        # caller or closes the client, and "hold" waits, sending the
+        # response headers first, after "header_delay" seconds, when
+        # "header" is set. "delay" waits that long before a status, with no
+        # headers. A call past the script's end fails FAILED_PRECONDITION.
+        self.output_script: list[dict] | None = None
+        self.on_hold: Callable[[dict], None] | None = None
+        # output_breaks fails that many StreamProcessOutput calls with
+        # UNAVAILABLE before they reach the process.
+        self.output_breaks = 0
+        self.output_reqs: list[guest_pb2.StreamProcessOutputRequest] = []
+        self.output_times: list[float] = []  # loop time of each StreamProcessOutput
+        self.holds: list[dict] = []  # one per held attempt: header_sent, ended, ended_before_header
+        self.start_calls = 0
 
     def _to_pb(self, process_id: str, proc: FakeProc, *, exited: bool) -> guest_pb2.Process:
         pb = guest_pb2.Process(
@@ -949,6 +973,7 @@ class FakeProcessService(guest_pb2_grpc.ProcessServiceServicer):
         return pb
 
     async def StartProcess(self, request, context):
+        self.start_calls += 1
         self.last_env = await _require_env(context)
         if self.start_failure:
             await _start_failure(context, self.start_failure)
@@ -977,6 +1002,15 @@ class FakeProcessService(guest_pb2_grpc.ProcessServiceServicer):
 
     async def StreamProcessOutput(self, request, context):
         self.last_env = await _require_env(context)
+        self.output_reqs.append(request)
+        self.output_times.append(asyncio.get_running_loop().time())
+        if self.output_script is not None:
+            async for msg in self._play_script(request, context):
+                yield msg
+            return
+        if self.output_breaks > 0:
+            self.output_breaks -= 1
+            await context.abort(grpc.StatusCode.UNAVAILABLE, "injected break")
         proc = await self._lookup(request.process_id, context)
         stdout_skip = request.stdout_offset
         stderr_skip = request.stderr_offset
@@ -1000,6 +1034,58 @@ class FakeProcessService(guest_pb2_grpc.ProcessServiceServicer):
         if proc.exited or proc.running_polls == 0:
             proc.exited = True
             yield guest_pb2.ProcessOutput(exit=self._to_pb(request.process_id, proc, exited=True))
+
+    async def _play_script(self, request, context):
+        if not self.output_script:
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, "fake: output script exhausted")
+        attempt = self.output_script[0]
+        if attempt.get("repeat", 1) > 1:
+            self.output_script[0] = {**attempt, "repeat": attempt["repeat"] - 1}
+        else:
+            self.output_script.pop(0)
+        loop = asyncio.get_running_loop()
+        # The first message carries the response headers.
+        header_sent = loop.time() if attempt.get("messages") else None
+        for m in attempt.get("messages", []):
+            if "stdout" in m:
+                yield guest_pb2.ProcessOutput(stdout=m["stdout"].encode())
+            elif "stderr" in m:
+                yield guest_pb2.ProcessOutput(stderr=m["stderr"].encode())
+            else:
+                exit_pb = guest_pb2.Process(
+                    process_id=request.process_id,
+                    state=guest_pb2.PROCESS_STATE_EXITED,
+                    exit_code=m["exit_code"],
+                )
+                if "timed_out" in m:
+                    exit_pb.timed_out = m["timed_out"]
+                yield guest_pb2.ProcessOutput(exit=exit_pb)
+        end = attempt.get("end", {})
+        if end.get("cancel") or end.get("close") or end.get("hold"):
+            hold = {"header_sent": header_sent, "ended": None, "ended_before_header": False}
+            try:
+                if end.get("header") and header_sent is None:
+                    hold["ended_before_header"] = True
+                    await asyncio.sleep(end.get("header_delay", 0))
+                    await context.send_initial_metadata(())
+                    hold["header_sent"] = loop.time()
+                    hold["ended_before_header"] = False
+                if self.on_hold is not None and (end.get("cancel") or end.get("close")):
+                    self.on_hold(end)
+                await asyncio.Event().wait()
+            finally:
+                hold["ended"] = loop.time()
+                self.holds.append(hold)
+        if end.get("delay"):
+            await asyncio.sleep(end["delay"])
+        if end.get("code"):
+            if end.get("trailer"):
+                context.set_trailing_metadata((("ate-env-start-failure", end["trailer"]),))
+            await context.abort(_STATUS_CODES[end["code"]], end.get("message", ""))
+
+    def output_offsets(self) -> list[list[int]]:
+        """The (stdout, stderr) offsets of each StreamProcessOutput so far."""
+        return [[r.stdout_offset, r.stderr_offset] for r in self.output_reqs]
 
     async def WriteProcessInput(self, request_iterator, context):
         self.last_env = await _require_env(context)

@@ -33,6 +33,27 @@ user needs to know across them.
   `fault_phase_scope`, `current_fault_phase`, and `ate_env_rl.telemetry.tracing`
   exports `set_fault_attributes` (docs/plans/telemetry/acceptance-criteria.md,
   AC-25, AC-27, #141, #181).
+- Python client: `Env.shell()`, `Process.wait()` (and `Process.kill()`
+  through it) and the argv path of `SubstrateEnvClientRuntime.exec_async`
+  (so `SandboxHandle.exec` with a list) reopen a broken
+  `StreamProcessOutput` from the bytes received per stream, as the Go
+  client does: the same retried codes, budget of 11 attempts in a row
+  without a message, 50 ms to 2 s jittered backoff and 4-minute window that
+  ends a stream only once its response headers arrived. A
+  `SandboxStartError` and a closed client are not retried,
+  `asyncio.CancelledError` always propagates, `exec_async` keeps its outer
+  `timeout_s + 5` deadline, and `StartProcess` is still sent once. The
+  `kill()` that `exec_async` sends when that deadline fires has no timeout,
+  and its wait now resumes too. A reopen wakes a suspended environment, so a call without a
+  deadline can wait up to 11 wake budgets. A guest `NOT_FOUND` for the
+  process raises the new `ProcessLostError`, a retryable
+  `InfrastructureError` and `NotFoundError`, where `shell()` and `wait()`
+  raised `NotFoundError` and `SandboxHandle.exec` the non-retryable
+  `CommandStartError`. A client closed during the call now raises its
+  `CANCELLED` `RpcError` where it raised `asyncio.CancelledError`. The
+  `shell` span, or the handle's `exec` span, adds `ate_env.output_resumes`.
+  `Process.output()` is unchanged (RS-18 to RS-27, RS-29, RS-38, RS-40 to
+  RS-42, RS-45, Ref #44).
 - Go client: `Env.Run` (streamed, and the output read of `ShellRequest.Poll`)
   and `Process.Wait` (and `Process.Kill` through it) reopen a broken
   `StreamProcessOutput` from the bytes received per stream, so the router's

@@ -34,6 +34,7 @@ __all__ = [
     "SandboxUnavailableError",
     "SandboxProtocolError",
     "CommandStartError",
+    "ProcessLostError",
     "SandboxStartError",
     "START_FAILURE_CRASHED",
     "START_FAILURE_KEY",
@@ -208,6 +209,70 @@ class CommandStartError(InfrastructureError):
     """The guest could not start the command (missing executable or cwd inside guest)."""
 
     default_retryable = False
+
+
+class ProcessLostError(InfrastructureError, NotFoundError):
+    """The guest no longer has a process whose output the SDK was following.
+
+    ``Env.shell()``, ``Process.wait()`` and ``SandboxHandle.exec`` raise it
+    when the guest answers ``NOT_FOUND`` for the process (a cold boot on
+    resume, or the retention of exited processes ran out). The exit status
+    is unknown, so no partial result comes with it. Retrying the command on
+    a fresh sandbox can succeed. It is a ``NotFoundError``, as the Go
+    client's ``ProcessLostError`` matches ``ErrNotFound``.
+
+    Attributes:
+        process_id: The process the guest no longer has.
+        received: How many output bytes, stdout and stderr together, the
+            call received before the loss.
+    """
+
+    default_retryable = True
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        sandbox_id: str | None = None,
+        status: str | None = None,
+        retryable: bool | None = None,
+        process_id: str = "",
+        received: int = 0,
+    ):
+        super().__init__(message, sandbox_id=sandbox_id, status=status, retryable=retryable)
+        self.process_id = process_id
+        self.received = received
+
+    def __reduce__(self):
+        return (
+            _rebuild_process_lost_error,
+            (
+                str(self),
+                self.sandbox_id,
+                self.status,
+                self.retryable,
+                self.process_id,
+                self.received,
+            ),
+        )
+
+
+def _rebuild_process_lost_error(
+    message: str,
+    sandbox_id: str | None,
+    status: str | None,
+    retryable: bool,
+    process_id: str,
+    received: int,
+) -> ProcessLostError:
+    return ProcessLostError(
+        message,
+        sandbox_id=sandbox_id,
+        status=status,
+        retryable=retryable,
+        process_id=process_id,
+        received=received,
+    )
 
 
 class SandboxStartError(InfrastructureError):

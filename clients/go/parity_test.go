@@ -186,6 +186,11 @@ func TestErrorMappingParity(t *testing.T) {
 	allSentinels := []error{env.ErrNotFound, env.ErrInvalidArgument, env.ErrPermissionDenied, env.ErrFailedPrecondition, env.ErrProcessExited}
 
 	for _, v := range vectors {
+		if v.Want.Kind == "process_lost" {
+			// A process NotFound during an output follow (RS-12): the Wait
+			// subtests below check it.
+			continue
+		}
 		st := status.New(v.Code, v.Message)
 		var err error = st.Err()
 		if v.Trailer != "" {
@@ -257,6 +262,12 @@ func TestErrorMappingParity(t *testing.T) {
 				_, err := e.Process("p1").Wait(context.Background())
 				if err == nil {
 					t.Fatalf("expected error")
+				}
+				if v.Want.Kind == "process_lost" {
+					var lost *env.ProcessLostError
+					if !errors.As(err, &lost) || env.Retryable(err) != v.Want.Retryable {
+						t.Errorf("err = %v (%T), Retryable %v; want a ProcessLostError, Retryable %v", err, err, env.Retryable(err), v.Want.Retryable)
+					}
 				}
 				if v.Want.Kind == "start_error" {
 					var se *env.StartError

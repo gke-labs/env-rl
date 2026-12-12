@@ -212,8 +212,7 @@ the count and the wait. Two signals count as progress: the attempt delivers a me
 open until its window end. When the budget runs out, the call fails with an error that wraps the
 last failure, so the SDK's error mapping and `Retryable` read it as before, and that names the
 process and the attempt count. Python raises the last failure's mapped type with its `code`. The
-Python helper bounds the window with `asyncio.wait_for` or the `hasattr(asyncio, "timeout")` check
-that `exec_async` uses, because the SDK supports Python 3.10.
+Python helper bounds the window with `asyncio.wait(..., timeout=)`, which Python 3.10 has.
 
 The window-end signal covers a silent stream. `Process.Wait` follows with offsets at `MaxInt64`
 (`clients/go/process.go:81-85`), so it receives no message before the exit, and a command that

@@ -17,17 +17,24 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 
+import grpc
 import pytest
 
 from ate_env_rl import (
     FailedPreconditionError,
+    InfrastructureError,
     InvalidArgumentError,
     NotFoundError,
+    PermissionDeniedError,
     Process,
     ProcessExitedError,
+    ProcessLostError,
     ProcessState,
+    RpcError,
+    SandboxStartError,
     ShellResult,
     Signal,
+    follow,
 )
 from ate_env_rl._gen.ateenv.v1alpha import guest_pb2
 
@@ -380,3 +387,397 @@ async def test_wait_cancellable(fake_stack):
     with pytest.raises(TimeoutError):
         async with asyncio.timeout(0.05):
             await proc.wait()
+
+
+# --- resume of a broken output stream (docs/plans/resumable-exec) ---
+
+_MAX_OFFSET = 2**63 - 1
+UNAVAILABLE = {"code": 14, "message": "router: upstream reset"}
+NOT_FOUND_PROC = {"code": 5, "message": 'process "proc-1" not found'}
+HOLD_WITH_HEADER = {"hold": True, "header": True}
+
+
+def stdout_then(stdout: str, end: dict) -> dict:
+    """An attempt that sends stdout and then ends with end."""
+    return {"messages": [{"stdout": stdout}], "end": end}
+
+
+def exit_with(stdout: str, exit_code: int) -> dict:
+    """An attempt that sends stdout, then the exit message."""
+    msgs = [{"stdout": stdout}] if stdout else []
+    return {"messages": [*msgs, {"exit_code": exit_code}], "end": {"eof": True}}
+
+
+@pytest.fixture
+def fast_resume(monkeypatch):
+    """Reopens wait 1 ms at first, backing off to 5 ms."""
+    monkeypatch.setattr(follow, "_BACKOFF_S", (0.001, 0.005))
+
+
+async def test_shell_resumes_from_offsets(fake_stack, fast_resume):
+    """RS-18: a break after output reopens with follow and the bytes received
+    per stream as offsets, and the result is that of one unbroken stream."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [
+        {"messages": [{"stdout": "ab"}, {"stderr": "e"}], "end": UNAVAILABLE},
+        {"messages": [{"stdout": "c"}, {"exit_code": 2, "timed_out": False}], "end": {"eof": True}},
+    ]
+    result = await client.env("dev1").shell("x")
+    assert result == ShellResult(stdout="abc", stderr="e", exit_code=2, timed_out=False)
+    assert fakes.processes.output_offsets() == [[0, 0], [2, 1]]
+    assert all(r.follow and r.process_id == "proc-1" for r in fakes.processes.output_reqs)
+
+
+async def test_shell_first_open_resumes(fake_stack, fast_resume):
+    """RS-18: a failed first open reopens with both offsets at 0."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [{"end": UNAVAILABLE}, exit_with("a", 0)]
+    result = await client.env("dev1").shell("x")
+    assert result.stdout == "a" and result.exit_code == 0
+    assert fakes.processes.output_offsets() == [[0, 0], [0, 0]]
+
+
+@pytest.mark.parametrize(
+    "end",
+    [
+        {"code": 14, "message": "upstream request timeout"},
+        {"code": 4, "message": "deadline"},
+        {"code": 13, "message": "stream terminated by RST_STREAM with error code: INTERNAL_ERROR"},
+        {"code": 10, "message": "aborted"},
+        {"code": 1, "message": "reset"},
+        {"code": 2, "message": "unknown"},
+        {"eof": True},
+    ],
+    ids=["unavailable", "deadline_exceeded", "internal", "aborted", "cancelled", "unknown", "eof"],
+)
+async def test_shell_resumable_codes(fake_stack, fast_resume, end):
+    """RS-19: each resumable code, and a stream without an exit, reopens."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [stdout_then("a", end), exit_with("b", 0)]
+    result = await client.env("dev1").shell("x")
+    assert result.stdout == "ab"
+    assert fakes.processes.output_offsets() == [[0, 0], [1, 0]]
+
+
+@pytest.mark.parametrize(
+    "code, want",
+    [
+        (3, InvalidArgumentError),
+        (7, PermissionDeniedError),
+        (16, RpcError),
+        (9, FailedPreconditionError),
+        (8, RpcError),
+        (12, RpcError),
+        (11, RpcError),
+        (15, RpcError),
+    ],
+)
+async def test_shell_non_resumable_codes(fake_stack, fast_resume, code, want):
+    """RS-19: every other code raises its mapped error at once."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [stdout_then("a", {"code": code, "message": "no"}), exit_with("b", 0)]
+    with pytest.raises(want) as exc_info:
+        await client.env("dev1").shell("x")
+    if want is RpcError:
+        assert exc_info.value.code.value[0] == code
+    assert len(fakes.processes.output_reqs) == 1
+
+
+@pytest.mark.parametrize("code", [14, 9])
+async def test_shell_start_error_not_resumed(fake_stack, fast_resume, code):
+    """RS-19: a SandboxStartError raises at once, whatever its code."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [
+        {"end": {"code": code, "message": "environment cannot start", "trailer": "crashed"}},
+        exit_with("b", 0),
+    ]
+    with pytest.raises(SandboxStartError) as exc_info:
+        await client.env("dev1").shell("x")
+    assert exc_info.value.reason == "crashed"
+    assert len(fakes.processes.output_reqs) == 1
+
+
+async def test_shell_cancel_during_resume(fake_stack, monkeypatch):
+    """RS-20: asyncio.CancelledError propagates during a stream and during a
+    backoff, with no further call."""
+    client, fakes = fake_stack
+    env = client.env("dev1")
+    monkeypatch.setattr(follow, "_BACKOFF_S", (0.001, 0.005))
+    fakes.processes.output_script = [
+        stdout_then("a", UNAVAILABLE),
+        stdout_then("b", {"cancel": True}),
+        exit_with("c", 0),
+    ]
+    task = asyncio.ensure_future(env.shell("x"))
+    fakes.processes.on_hold = lambda end: task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0.02)
+    assert len(fakes.processes.output_reqs) == 2
+
+    # A timeout that fires inside a one-second backoff.
+    monkeypatch.setattr(follow, "_BACKOFF_S", (1.0, 1.0))
+    fakes.processes.output_reqs.clear()
+    fakes.processes.output_script = [{"end": UNAVAILABLE}, exit_with("b", 0)]
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    with pytest.raises((TimeoutError, asyncio.TimeoutError)):
+        await asyncio.wait_for(env.shell("x"), 0.1)
+    assert loop.time() - began < 0.5
+    await asyncio.sleep(0.02)
+    assert len(fakes.processes.output_reqs) == 1
+
+
+async def test_shell_closed_channel_not_resumed(fake_stack, fast_resume):
+    """RS-20: a client closed during the stream raises the close's CANCELLED
+    error with no reopen."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [stdout_then("a", {"close": True}), exit_with("b", 0)]
+    fakes.processes.on_hold = lambda end: asyncio.ensure_future(client.close())
+    with pytest.raises(RpcError) as exc_info:
+        await client.env("dev1").shell("x")
+    assert exc_info.value.code == grpc.StatusCode.CANCELLED
+    assert "attempts" not in str(exc_info.value)
+    assert len(fakes.processes.output_reqs) == 1
+
+
+async def test_shell_resume_budget(fake_stack, fast_resume):
+    """RS-21: 11 attempts without a message raise the last failure's mapped
+    type with its code, naming the process and the attempts."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [{"end": UNAVAILABLE, "repeat": 11}, exit_with("never", 0)]
+    with pytest.raises(RpcError) as exc_info:
+        await client.env("dev1").shell("x")
+    assert exc_info.value.code == grpc.StatusCode.UNAVAILABLE
+    msg = str(exc_info.value)
+    assert "proc-1" in msg and "11 " in msg and "router: upstream reset" in msg
+    assert len(fakes.processes.output_reqs) == 11
+
+
+async def test_shell_resume_budget_resets_on_progress(fake_stack, monkeypatch):
+    """RS-21: a delivered message resets the count and the wait, so 20 breaks
+    each after a message succeed and every gap stays at the first wait."""
+    client, fakes = fake_stack
+    monkeypatch.setattr(follow, "_BACKOFF_S", (0.02, 1.0))
+    script = [stdout_then(f"{i},", UNAVAILABLE) for i in range(20)]
+    fakes.processes.output_script = [*script, exit_with("end", 0)]
+    result = await client.env("dev1").shell("x")
+    assert result.stdout == "".join(f"{i}," for i in range(20)) + "end"
+    times = fakes.processes.output_times
+    assert len(times) == 21
+    for i, (a, b) in enumerate(zip(times, times[1:]), 1):
+        assert b - a <= 0.02 * 1.2 + 0.15, f"wait before reopen {i} = {b - a:.3f}s"
+
+
+async def test_shell_resume_backoff_jitter(fake_stack, monkeypatch):
+    """RS-45: each wait before a reopen lies within ±20% of the doubling
+    sequence: the jitter's bounds and spread, and the gaps between reopens
+    against the sequence 50, 100, 200, 200 ms."""
+    draws = [follow._jittered(0.1) for _ in range(1000)]
+    assert all(0.08 <= d <= 0.12 for d in draws)
+    assert min(draws) <= 0.085 and max(draws) >= 0.115
+
+    client, fakes = fake_stack
+    monkeypatch.setattr(follow, "_BACKOFF_S", (0.05, 0.2))
+    fakes.processes.output_script = [{"end": UNAVAILABLE, "repeat": 4}, exit_with("", 0)]
+    await client.env("dev1").shell("x")
+    times = fakes.processes.output_times
+    assert len(times) == 5
+    for i, want in enumerate([0.05, 0.1, 0.2, 0.2]):
+        gap = times[i + 1] - times[i]
+        # The gap holds the wait plus one failed call.
+        assert want * 0.8 <= gap <= want * 1.2 + 0.05, f"wait {i + 1} = {gap:.3f}s, want ~{want}"
+
+
+async def test_shell_process_lost(fake_stack, fast_resume):
+    """RS-22: a NOT_FOUND for the process raises a retryable ProcessLostError
+    with the bytes received, whose message names neither environment nor actor."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [
+        {"messages": [{"stdout": "abc"}, {"stderr": "de"}], "end": UNAVAILABLE},
+        {"end": NOT_FOUND_PROC},
+    ]
+    with pytest.raises(ProcessLostError) as exc_info:
+        await client.env("dev1").shell("x")
+    err = exc_info.value
+    assert isinstance(err, InfrastructureError) and isinstance(err, NotFoundError)
+    assert err.retryable is True
+    assert err.received == 5 and err.process_id == "proc-1" and err.sandbox_id == "dev1"
+    assert "5 output bytes" in str(err)
+    assert "environment" not in str(err).lower() and "actor" not in str(err).lower()
+    assert fakes.processes.output_offsets() == [[0, 0], [3, 2]]
+
+
+@pytest.mark.parametrize(
+    "message", ["environment ate-env/dev1 not found", "actor ate-env/dev1 not found"]
+)
+async def test_shell_environment_not_found(fake_stack, fast_resume, message):
+    """RS-22: a NOT_FOUND naming the environment or the actor raises the
+    existing environment error with no reopen."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [stdout_then("a", {"code": 5, "message": message})]
+    with pytest.raises(NotFoundError, match=message) as exc_info:
+        await client.env("dev1").shell("x")
+    assert not isinstance(exc_info.value, ProcessLostError)
+    assert len(fakes.processes.output_reqs) == 1
+
+
+async def test_shell_exit_then_failure(fake_stack, fast_resume):
+    """RS-23: a failure after the exit message is ignored, with no reopen."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [
+        {"messages": [{"stdout": "a"}, {"exit_code": 3}], "end": UNAVAILABLE}
+    ]
+    result = await client.env("dev1").shell("x")
+    assert result.stdout == "a" and result.exit_code == 3
+    assert len(fakes.processes.output_reqs) == 1
+
+
+async def test_shell_window_reopens(fake_stack, fast_resume, monkeypatch):
+    """RS-24: a follow stream still open once the window has passed is ended
+    by the client and reopened at once from the received offsets, outside
+    the budget."""
+    client, fakes = fake_stack
+    window = 0.03
+    monkeypatch.setattr(follow, "_OUTPUT_WINDOW_S", window)
+    fakes.processes.output_script = [
+        stdout_then("a", HOLD_WITH_HEADER),
+        {"end": HOLD_WITH_HEADER, "repeat": 12},
+        exit_with("b", 0),
+    ]
+    result = await client.env("dev1").shell("x")
+    assert result.stdout == "ab"
+    assert fakes.processes.output_offsets() == [[0, 0]] + [[1, 0]] * 13
+    await asyncio.sleep(0.01)
+    holds = fakes.processes.holds
+    assert len(holds) == 13
+    for i, h in enumerate(holds):
+        assert h["ended"] - h["header_sent"] >= window / 2, f"attempt {i} ended early"
+
+
+async def test_shell_window_waits_for_headers(fake_stack, fast_resume, monkeypatch):
+    """RS-24: the client never ends a stream before its response headers;
+    when they arrive after the window, it ends the stream once they arrive."""
+    client, fakes = fake_stack
+    monkeypatch.setattr(follow, "_OUTPUT_WINDOW_S", 0.02)
+    fakes.processes.output_script = [
+        {"end": {"hold": True, "header": True, "header_delay": 0.2}},
+        exit_with("a", 0),
+    ]
+    await client.env("dev1").shell("x")
+    await asyncio.sleep(0.01)
+    holds = fakes.processes.holds
+    assert len(holds) == 1 and not holds[0]["ended_before_header"]
+    lag = holds[0]["ended"] - holds[0]["header_sent"]
+    assert lag <= 0.1, f"ended {lag:.3f}s after the headers, want at once"
+
+
+async def test_shell_headerless_failure_after_window_counts(fake_stack, fast_resume, monkeypatch):
+    """RS-24, RS-21: an attempt that outlives the window and then fails before
+    its headers (the route timeout of a silent stream on an older ate-env-api)
+    counts against the budget."""
+    client, fakes = fake_stack
+    monkeypatch.setattr(follow, "_OUTPUT_WINDOW_S", 0.01)
+    fakes.processes.output_script = [
+        {"end": {"code": 14, "message": "upstream request timeout", "delay": 0.04}, "repeat": 11},
+        exit_with("never", 0),
+    ]
+    with pytest.raises(RpcError) as exc_info:
+        await client.env("dev1").shell("x")
+    assert exc_info.value.code == grpc.StatusCode.UNAVAILABLE
+    assert len(fakes.processes.output_reqs) == 11
+
+
+async def test_wait_resumes(fake_stack, fast_resume):
+    """RS-25, RS-18: wait() reopens with both offsets at 2**63 - 1, where they
+    stay (clamped) when output arrives anyway, and returns the exit state."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [
+        stdout_then("x", UNAVAILABLE),
+        {"end": {"eof": True}},
+        exit_with("", 4),
+    ]
+    info = await client.env("dev1").process("p9").wait()
+    assert info.exit_code == 4 and info.state == ProcessState.EXITED
+    assert fakes.processes.output_offsets() == [[_MAX_OFFSET, _MAX_OFFSET]] * 3
+    assert all(r.process_id == "p9" for r in fakes.processes.output_reqs)
+
+
+async def test_kill_wait_resumes(fake_stack, fast_resume):
+    """RS-25: kill() waits through the same resume."""
+    client, fakes = fake_stack
+    fakes.processes.next_procs.append(FakeProc(running_polls=10**9))
+    proc = await client.env("dev1").start_process(["sleep", "infinity"])
+    fakes.processes.output_script = [{"end": UNAVAILABLE}, exit_with("", 137)]
+    info = await proc.kill()
+    assert info.exit_code == 137
+    assert fakes.processes.procs[proc.id].signals == [guest_pb2.SIGNAL_KILL]
+    assert len(fakes.processes.output_reqs) == 2
+
+
+async def test_wait_process_lost(fake_stack, fast_resume):
+    """RS-25: a NOT_FOUND for the process raises ProcessLostError."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [
+        {"end": UNAVAILABLE},
+        {"end": {"code": 5, "message": 'process "p9" not found'}},
+    ]
+    with pytest.raises(ProcessLostError) as exc_info:
+        await client.env("dev1").process("p9").wait()
+    assert exc_info.value.process_id == "p9" and exc_info.value.received == 0
+
+
+async def test_wait_silent_stream_survives_spaced_breaks(fake_stack, fast_resume, monkeypatch):
+    """RS-38: a silent wait survives 15 breaks when each comes after a
+    reopened attempt that reached its window end, which resets the budget."""
+    client, fakes = fake_stack
+    monkeypatch.setattr(follow, "_OUTPUT_WINDOW_S", 0.01)
+    script = []
+    for _ in range(15):
+        script += [{"end": HOLD_WITH_HEADER}, {"end": UNAVAILABLE}]
+    fakes.processes.output_script = [*script, exit_with("", 0)]
+    info = await client.env("dev1").process("p1").wait()
+    assert info.exit_code == 0
+    assert len(fakes.processes.output_reqs) == 31
+
+
+async def test_shell_does_not_retry_start_process(fake_stack, fast_resume):
+    """RS-27: shell() sends one StartProcess while the output reopens."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [
+        {"end": UNAVAILABLE},
+        stdout_then("a", UNAVAILABLE),
+        exit_with("b", 0),
+    ]
+    result = await client.env("dev1").shell("x")
+    assert result.stdout == "ab"
+    assert fakes.processes.start_calls == 1
+    assert len(fakes.processes.output_reqs) == 3
+
+
+async def test_output_does_not_resume(fake_stack, fast_resume):
+    """RS-27: the raw output() stream raises a failure with no reopen."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [stdout_then("a", UNAVAILABLE), exit_with("b", 0)]
+    seen = []
+    with pytest.raises(RpcError) as exc_info:
+        async for out in client.env("dev1").process("p1").output(follow=True):
+            seen.append(out.stdout)
+    assert seen == [b"a"]
+    assert exc_info.value.code == grpc.StatusCode.UNAVAILABLE
+    assert len(fakes.processes.output_reqs) == 1
+
+
+async def test_shell_closed_channel_during_backoff_not_resumed(fake_stack, monkeypatch):
+    """RS-20: a client closed during a backoff raises the close's CANCELLED
+    error with no further call."""
+    client, fakes = fake_stack
+    monkeypatch.setattr(follow, "_BACKOFF_S", (0.2, 0.2))
+    fakes.processes.output_script = [{"end": UNAVAILABLE}, exit_with("b", 0)]
+    task = asyncio.ensure_future(client.env("dev1").shell("x"))
+    await asyncio.sleep(0.1)
+    await client.close()
+    with pytest.raises(RpcError) as exc_info:
+        await task
+    assert exc_info.value.code == grpc.StatusCode.CANCELLED
+    assert len(fakes.processes.output_reqs) == 1
