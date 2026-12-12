@@ -15,6 +15,7 @@
 package main
 
 import (
+	"bytes"
 	"slices"
 	"strings"
 	"testing"
@@ -140,9 +141,7 @@ func TestCA16ManifestAPITLSOff(t *testing.T) {
 }
 
 // TestCA22ManifestDefaultAPITLS: CA-22, "ate-env manifest" without --api-tls
-// renders what --api-tls=podcert renders. With --api-router-tls=false the
-// default fails with no output and names --api-tls=off, the explicit way to
-// plaintext.
+// renders what --api-tls=podcert renders.
 func TestCA22ManifestDefaultAPITLS(t *testing.T) {
 	for name, extra := range map[string][]string{
 		"defaults":               nil,
@@ -164,7 +163,48 @@ func TestCA22ManifestDefaultAPITLS(t *testing.T) {
 		})
 	}
 	checkAPITLS(t, nil, apiTLSCredentialBundlePath, apiTLSCredentialBundlePath, "servicedns-cert", "/run/servicedns.podcert.ate.dev")
-	checkManifestFails(t, []string{"--api-router-tls=false"}, "--api-router-tls", "--api-tls=off")
+}
+
+// TestCA43ManifestRouterTLSFalseNeedsExplicitAPITLS: CA-43, with
+// --api-router-tls=false and no --api-tls, "ate-env manifest" fails with no
+// output and an error that names --api-tls=off (and --api-tls=secret).
+func TestCA43ManifestRouterTLSFalseNeedsExplicitAPITLS(t *testing.T) {
+	checkManifestFails(t, []string{"--api-router-tls=false"}, "--api-router-tls", "--api-tls=off", "--api-tls=secret")
+}
+
+// TestCA22ManifestPortProxyHostSuffixStderrNote checks that combining
+// --port-proxy-host-suffix with the default --api-tls=podcert writes a note
+// to stderr (and not stdout), while --api-tls=secret and --api-tls=off do not.
+func TestCA22ManifestPortProxyHostSuffixStderrNote(t *testing.T) {
+	const wantNote = "--port-proxy-host-suffix ports.example with --api-tls=podcert"
+	for _, tc := range []struct {
+		name     string
+		extra    []string
+		wantNote bool
+	}{
+		{name: "default podcert", extra: []string{"--port-proxy-host-suffix=ports.example"}, wantNote: true},
+		{name: "secret", extra: []string{"--port-proxy-host-suffix=ports.example", "--api-tls=secret", "--api-tls-secret=api-cert"}, wantNote: false},
+		{name: "off", extra: []string{"--port-proxy-host-suffix=ports.example", "--api-tls=off"}, wantNote: false},
+		{name: "no suffix", extra: nil, wantNote: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newManifestCommand()
+			var stdout, stderr bytes.Buffer
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			args := append([]string{"--api-image=example.com/api@sha256:cccc", "--worker-image=example.com/worker@sha256:bbbb"}, tc.extra...)
+			cmd.SetArgs(args)
+			if err := cmd.Execute(); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(stderr.String(), wantNote); got != tc.wantNote {
+				t.Errorf("stderr has note = %v, want %v:\n%s", got, tc.wantNote, stderr.String())
+			}
+			if strings.Contains(stdout.String(), "note:") {
+				t.Errorf("stdout contains a note:\n%s", stdout.String())
+			}
+		})
+	}
 }
 
 // TestCA16ManifestAPITLSErrors: CA-16, a TLS source the deployment cannot

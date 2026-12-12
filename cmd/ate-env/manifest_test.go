@@ -2862,6 +2862,9 @@ func TestMH11NetworkPolicyOTLP(t *testing.T) {
 
 // TestMH12NetworkPolicyNeedsRouterTLS: MH-12.
 func TestMH12NetworkPolicyNeedsRouterTLS(t *testing.T) {
+	// Without --api-tls=off, the --network-policy check runs before --api-tls so
+	// the error does not advise --api-tls=off (which would still fail MH-12).
+	checkManifestFails(t, []string{"--network-policy", "--api-router-tls=false"}, "--network-policy", "--api-router-tls")
 	checkManifestFails(t, []string{"--network-policy", "--api-router-tls=false", "--api-tls=off"}, "--network-policy", "--api-router-tls")
 }
 

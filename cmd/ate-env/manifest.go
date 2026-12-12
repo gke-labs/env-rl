@@ -803,9 +803,6 @@ ate-env manifest workerpool`,
 			if err := mCfg.validateTelemetry(); err != nil {
 				return err
 			}
-			if err := mCfg.validateAPITLS(); err != nil {
-				return err
-			}
 			if err := mCfg.resolveWorkerPools(cmd, nodeSelector); err != nil {
 				return err
 			}
@@ -813,6 +810,9 @@ ate-env manifest workerpool`,
 				return err
 			}
 			if err := mCfg.validateNetworkPolicy(cmd.Flags().Changed); err != nil {
+				return err
+			}
+			if err := mCfg.validateAPITLS(); err != nil {
 				return err
 			}
 			mCfg.egressPolicyCacheTTLSet = cmd.Flags().Changed("egress-policy-cache-ttl")
@@ -872,6 +872,10 @@ ate-env manifest workerpool`,
 			}
 			if mCfg.networkPolicy {
 				fmt.Fprint(cmd.ErrOrStderr(), networkPolicyNote)
+			}
+			if suffix := strings.TrimSpace(mCfg.portProxyHostSuffix); suffix != "" && mCfg.apiTLS == apiTLSPodcert {
+				fmt.Fprintf(cmd.ErrOrStderr(), "note: --port-proxy-host-suffix %s with --api-tls=podcert serves a certificate for %s.%s.svc only; hostname requests for *.%s fail TLS name checks unless you pass --api-tls=secret with a certificate for *.%s or terminate TLS at a proxy in front\n",
+					suffix, apiName, mCfg.namespace, suffix, suffix)
 			}
 			if mCfg.insecureNoAuth && len(mCfg.authzPolicy) > 0 && !authzHasAnonymous {
 				fmt.Fprintf(cmd.ErrOrStderr(), "note: --insecure-no-auth authenticates every caller as %s, and --api-authz-policy-file does not bind %s; every gRPC call to this deployment gets PermissionDenied until the policy binds %s\n",

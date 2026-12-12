@@ -93,9 +93,10 @@ def _host_port(target: str) -> str:
 
 @pytest.fixture(autouse=True)
 def _no_auth_token_env():
-    """Keeps the SUBSTRATE_ENV_TLS_* variables of the run, which the
-    tests/conftest.py fixture of this name clears for the unit tests: the
-    clients here read them for an https:// ATE_ENV_API_TARGET."""
+    """Keeps the SUBSTRATE_ENV_AUTH_TOKEN, SUBSTRATE_ENV_AUTH_TOKEN_FILE and
+    SUBSTRATE_ENV_TLS_* variables of the run, which the tests/conftest.py
+    fixture of this name clears for the unit tests: the clients here read them
+    for an authenticated or https:// ATE_ENV_API_TARGET."""
 
 
 @pytest.fixture

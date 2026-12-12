@@ -11,8 +11,10 @@ kubectl port-forward -n ate-env svc/ate-env-api 7777:7777
 go run ./examples/env-lifecycle -addr localhost:7777
 ```
 
-The program sends no bearer token, and `ate-env manifest` deploys `ate-env-api` with a required
-token by default. Deploy a test instance with `ate-env manifest --insecure-no-auth`; against the
-default deployment each call fails with `Unauthenticated`.
+The program dials plaintext with no bearer token, while `ate-env manifest` deploys `ate-env-api`
+with TLS (`--api-tls=podcert`) and a required token by default. Deploy a test instance with
+`ate-env manifest --api-tls=off --insecure-no-auth`; against the default deployment plaintext calls
+fail with `Unavailable` (`error reading server preface: EOF`) and unauthenticated calls fail with
+`Unauthenticated`.
 
 Run `go run ./examples/env-lifecycle -h` for the flags (address, atespace, template).

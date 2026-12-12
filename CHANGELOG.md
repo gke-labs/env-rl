@@ -506,15 +506,23 @@ user needs to know across them.
   system roots, also set `SUBSTRATE_ENV_TLS_CA_FILE` to it (CLI
   `--tls-ca-file`, `swebench-loader` and `bench prewarm` `-tls-ca-file`, Go
   `ClientOptions.TLSConfig`). The README gives the `kubectl` command that
-  writes it. A plaintext client fails its first call. Pass `--api-tls=off` to
+  writes it. A plaintext client fails its first call (with `Unavailable ...
+  error reading server preface: EOF` on gRPC). Pass `--api-tls=off` to
   keep plaintext. `--api-router-tls=false` now needs `--api-tls=off` or
   `--api-tls=secret`. The hostname form of `--port-proxy-host-suffix` needs
   `--api-tls=secret` with a certificate for its names, or a TLS proxy in
-  front. In-cluster Jobs that dial
-  `ate-env-api.<namespace>.svc:7777` in plaintext, such as those of
-  `benchmarking/swebench/run-in-cluster.sh` and `run-r2e-swebench.sh`, need
-  `--api-tls=off` until they move to `https://`. The Kind e2e job and
-  `hack/ci/test_smoke.py` run over TLS (docs/plans/caller-auth, CA-22, CA-19).
+  front (and `ate-env manifest` prints a stderr note when combined with
+  `--api-tls=podcert`). In-cluster Jobs and defaults that dial
+  `ate-env-api.<namespace>.svc:7777` or `.svc.cluster.local:7777` in
+  plaintext (including `benchmarking/swebench/run-in-cluster.sh`,
+  `run-r2e-swebench.sh`, `benchmarking/scenarios/qwen3-1.7b-verl.yaml`,
+  `examples/Qwen3.5-*/job-fully-async.yaml`, `examples/verl_swebench`
+  with default `ate-env-api.ate-env.svc.cluster.local:7777`, and
+  `integrations/uni-agent` with default `ate-env-api.ate-env.svc:7777`) need
+  `--api-tls=off` or an explicit `https://` endpoint with the trust bundle
+  until they move to `https://`. The Kind e2e job and
+  `hack/ci/test_smoke.py` run over TLS (docs/plans/caller-auth, CA-22, CA-43,
+  CA-19).
 - `clients/python`: recycling a fleet handle (`SandboxFleet.recycle`,
   `AsyncSandboxFleet.recycle`, `SandboxHandle.recycle`,
   `SandboxHandle.recycle_async`) now deletes the sandbox instead of pooling it

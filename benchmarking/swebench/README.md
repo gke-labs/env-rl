@@ -54,13 +54,20 @@ step and a parked fleet woken every step; the image-delivery standard is a
 nodes, 30 on hundreds), a start arm and a read arm. A quick run is:
 
 ```bash
+kubectl get clustertrustbundles -l podcert.ate.dev/canarying=live \
+  --field-selector spec.signerName=servicedns.podcert.ate.dev/identity \
+  -o jsonpath='{range .items[*]}{.spec.trustBundle}{end}' > ca.pem
 kubectl -n ate-env port-forward svc/ate-env-api 7777:7777 &
 export SUBSTRATE_ENV_AUTH_TOKEN="$(kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d)"
-go run ./cmd/benchmarking/swebench-loader run -dataset /tmp/swebench-verified.jsonl \
+go run ./cmd/benchmarking/swebench-loader run \
+  -endpoint https://127.0.0.1:7777 -tls-ca-file ca.pem -tls-server-name ate-env-api.ate-env.svc \
+  -dataset /tmp/swebench-verified.jsonl \
   -exclude-file benchmarking/swebench/offline-exclusions.txt \
   -images 5 -tasks-per-image 1 -width 5 -run-id smoke -out /tmp/smoke.jsonl
 go run ./cmd/benchmarking/swebench-loader report /tmp/smoke.jsonl
 ```
+
+(Against an `--api-tls=off` deployment, omit `-endpoint`, `-tls-ca-file`, and `-tls-server-name` to use the plaintext default `127.0.0.1:7777`.)
 
 ## Where things are
 
@@ -491,13 +498,20 @@ From a machine with a port-forward (fine for the smoke test and the step
 loop):
 
 ```bash
+kubectl get clustertrustbundles -l podcert.ate.dev/canarying=live \
+  --field-selector spec.signerName=servicedns.podcert.ate.dev/identity \
+  -o jsonpath='{range .items[*]}{.spec.trustBundle}{end}' > ca.pem
 kubectl -n ate-env port-forward svc/ate-env-api 7777:7777 &
 export SUBSTRATE_ENV_AUTH_TOKEN="$(kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d)"
-go run ./cmd/benchmarking/swebench-loader run -dataset /tmp/swebench-verified.jsonl \
+go run ./cmd/benchmarking/swebench-loader run \
+  -endpoint https://127.0.0.1:7777 -tls-ca-file ca.pem -tls-server-name ate-env-api.ate-env.svc \
+  -dataset /tmp/swebench-verified.jsonl \
   -exclude-file benchmarking/swebench/offline-exclusions.txt \
   -images 5 -tasks-per-image 1 -width 5 -run-id smoke -out /tmp/smoke.jsonl
 go run ./cmd/benchmarking/swebench-loader report /tmp/smoke.jsonl
 ```
+
+(Against an `--api-tls=off` deployment, omit `-endpoint`, `-tls-ca-file`, and `-tls-server-name` to use the plaintext default `127.0.0.1:7777`.)
 
 `-dry-run` loads and renders everything and prints the plan without touching
 the API. `-keep` leaves the fleet in place for inspection.

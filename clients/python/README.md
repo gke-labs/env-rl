@@ -113,10 +113,18 @@ The distribution is named `ate-env-rl`; the import package is
 ### Connect
 
 You need a reachable `ate-env-api`. On a cluster deployed with
-`ate-env manifest`, port-forward it:
+`ate-env manifest` (which serves TLS with a `servicedns` certificate and
+requires a bearer token by default), export the trust bundle, server name,
+and token and port-forward the Service:
 
 ```bash
-kubectl -n ate-env port-forward svc/ate-env-api 7777:7777
+kubectl get clustertrustbundles -l podcert.ate.dev/canarying=live \
+  --field-selector spec.signerName=servicedns.podcert.ate.dev/identity \
+  -o jsonpath='{range .items[*]}{.spec.trustBundle}{end}' > ca.pem
+kubectl -n ate-env port-forward svc/ate-env-api 7777:7777 &
+export SUBSTRATE_ENV_TLS_CA_FILE="${PWD}/ca.pem"
+export SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc
+export SUBSTRATE_ENV_AUTH_TOKEN="$(kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d)"
 ```
 
 Then create a client. A single `Client` multiplexes any number of
@@ -127,13 +135,16 @@ orchestration), create one client, share it, and close it on shutdown:
 ```python
 from ate_env_rl import Client
 
-client = Client("localhost:7777")
+client = Client("https://127.0.0.1:7777")
 try:
     env = await client.create("dev1")
     ...
 finally:
     await client.close()
 ```
+
+Against a plaintext deployment (`ate-env manifest --api-tls=off`), pass
+`Client("localhost:7777")` without the `SUBSTRATE_ENV_TLS_*` variables.
 
 `Client(...)` accepts `host:port`, an `http://` URL, an `https://` URL, or a
 gRPC target scheme such as `dns:///`. To manage the channel yourself (e.g.

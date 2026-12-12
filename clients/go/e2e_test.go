@@ -1659,30 +1659,6 @@ func e2eWSDialAddr(target e2eHTTPTarget) string {
 	return dialAddr
 }
 
-func TestE2EWSDialAddr(t *testing.T) {
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	cases := []struct {
-		name   string
-		target e2eHTTPTarget
-		want   string
-	}{
-		{name: "http_with_port", target: e2eHTTPTarget{hostPort: "127.0.0.1:17777"}, want: "127.0.0.1:17777"},
-		{name: "https_with_port", target: e2eHTTPTarget{hostPort: "127.0.0.1:17777", tls: tlsCfg}, want: "127.0.0.1:17777"},
-		{name: "http_portless", target: e2eHTTPTarget{hostPort: "api.example.com"}, want: "api.example.com:80"},
-		{name: "https_portless", target: e2eHTTPTarget{hostPort: "api.example.com", tls: tlsCfg}, want: "api.example.com:443"},
-		{name: "http_ipv6_portless", target: e2eHTTPTarget{hostPort: "[::1]"}, want: "[::1]:80"},
-		{name: "https_ipv6_portless", target: e2eHTTPTarget{hostPort: "[::1]", tls: tlsCfg}, want: "[::1]:443"},
-		{name: "https_ipv6_with_port", target: e2eHTTPTarget{hostPort: "[::1]:8443", tls: tlsCfg}, want: "[::1]:8443"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := e2eWSDialAddr(tc.target); got != tc.want {
-				t.Errorf("e2eWSDialAddr(%+v) = %q, want %q", tc.target, got, tc.want)
-			}
-		})
-	}
-}
-
 func e2eWSConnect(ctx context.Context, target e2eHTTPTarget, path, authHeader string) (int, *bufio.Reader, net.Conn, error) {
 	hostPort := target.hostPort
 	dialAddr := e2eWSDialAddr(target)
@@ -1978,5 +1954,29 @@ func TestEG47E2EWaitThenCheckDNS(t *testing.T) {
 	}
 	if len(checks) != 1 || checks[0].GetNxdomain() == nil {
 		t.Fatalf("CheckEgress of %s right after the wait = %v, want nxdomain", e2eEgressAllowedHost, checks)
+	}
+}
+
+func TestE2EWSDialAddr(t *testing.T) {
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	cases := []struct {
+		name   string
+		target e2eHTTPTarget
+		want   string
+	}{
+		{name: "http_with_port", target: e2eHTTPTarget{hostPort: "127.0.0.1:17777"}, want: "127.0.0.1:17777"},
+		{name: "https_with_port", target: e2eHTTPTarget{hostPort: "127.0.0.1:17777", tls: tlsCfg}, want: "127.0.0.1:17777"},
+		{name: "http_portless", target: e2eHTTPTarget{hostPort: "api.example.com"}, want: "api.example.com:80"},
+		{name: "https_portless", target: e2eHTTPTarget{hostPort: "api.example.com", tls: tlsCfg}, want: "api.example.com:443"},
+		{name: "http_ipv6_portless", target: e2eHTTPTarget{hostPort: "[::1]"}, want: "[::1]:80"},
+		{name: "https_ipv6_portless", target: e2eHTTPTarget{hostPort: "[::1]", tls: tlsCfg}, want: "[::1]:443"},
+		{name: "https_ipv6_with_port", target: e2eHTTPTarget{hostPort: "[::1]:8443", tls: tlsCfg}, want: "[::1]:8443"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := e2eWSDialAddr(tc.target); got != tc.want {
+				t.Errorf("e2eWSDialAddr(%+v) = %q, want %q", tc.target, got, tc.want)
+			}
+		})
 	}
 }

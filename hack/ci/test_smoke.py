@@ -121,10 +121,18 @@ def _default_tls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, port: int) -> 
     against an --api-tls=secret deployment)."""
     ns = os.environ.get("NAMESPACE", "ate-env")
     ctx = _detect_kubectl_context()
-    args = lib.run(
+    res = lib.run(
         "kubectl", f"--context={ctx}", "-n", ns, "get", "deploy/ate-env-api",
         "-o", "jsonpath={.spec.template.spec.containers[0].args[*]}", check=False,
-    ).stdout.split()
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "").strip() or f"exit {res.returncode}"
+        print(
+            f"test_smoke: kubectl get deploy/ate-env-api in {ns} failed ({detail}); assuming plaintext endpoint",
+            file=sys.stderr,
+        )
+        return f"127.0.0.1:{port}"
+    args = res.stdout.split()
     if not any(a.startswith("-tls-cert-file=") for a in args):
         return f"127.0.0.1:{port}"
     import e2e
@@ -138,20 +146,29 @@ def _default_tls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, port: int) -> 
     return f"https://127.0.0.1:{port}"
 
 
+def _parse_api_addr(addr: str) -> tuple[str, str, int]:
+    """Return (scheme_prefix, host, port) for a host:port or http(s):// URL."""
+    trimmed = addr.strip()
+    has_scheme = "://" in trimmed
+    parsed = urllib.parse.urlsplit(trimmed if has_scheme else f"http://{trimmed}")
+    scheme_prefix = f"{parsed.scheme}://" if has_scheme else ""
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    return scheme_prefix, host, port
+
+
 @pytest.fixture
 def api_addr(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """The endpoint for `ate-env --api`: host:port, or a URL with its scheme."""
     addr = os.environ.get("SUBSTRATE_ENV_API") or os.environ.get("ATE_ENV_API_TARGET")
     if not addr:
         addr = _default_tls(monkeypatch, tmp_path, int(os.environ.get("LOCAL_PORT", "17777")))
-    scheme, sep, host_port = addr.rpartition("://")
-    host, _, port_str = host_port.rstrip("/").rpartition(":")
-    port = int(port_str) if port_str else 17777
-    if lib.port_open(host.strip("[]") or "127.0.0.1", port):
+    scheme_prefix, host, port = _parse_api_addr(addr)
+    if lib.port_open(host, port):
         yield addr
     else:
         with lib.port_forward(_detect_kubectl_context(), os.environ.get("NAMESPACE", "ate-env"), "svc/ate-env-api", port) as fwd:
-            yield f"{scheme}{sep}{fwd}"
+            yield f"{scheme_prefix}{fwd}"
 
 
 def _http_base(api_addr: str) -> str:

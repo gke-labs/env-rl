@@ -134,9 +134,18 @@ reason for each.
   environment and port.
 
   ```bash
-  curl -H "X-Env-Authorization: Bearer $SUBSTRATE_ENV_AUTH_TOKEN" -H 'X-Env-Id: py1' -H 'X-Env-Port: 44772' localhost:7777/ready
-  curl -H "Authorization: Bearer $SUBSTRATE_ENV_AUTH_TOKEN" localhost:7777/v1alpha/envs/py1/ports/44772/ready   # the same, for clients without routing headers
+  curl --resolve ate-env-api.ate-env.svc:7777:127.0.0.1 --cacert ca.pem \
+    -H "X-Env-Authorization: Bearer $SUBSTRATE_ENV_AUTH_TOKEN" -H 'X-Env-Id: py1' -H 'X-Env-Port: 44772' \
+    https://ate-env-api.ate-env.svc:7777/ready
+  curl --resolve ate-env-api.ate-env.svc:7777:127.0.0.1 --cacert ca.pem \
+    -H "Authorization: Bearer $SUBSTRATE_ENV_AUTH_TOKEN" \
+    https://ate-env-api.ate-env.svc:7777/v1alpha/envs/py1/ports/44772/ready   # the same, for clients without routing headers
   ```
+
+  Here `ca.pem` is the `servicedns` trust bundle exported from the cluster (see
+  the root `README.md`) over a `kubectl -n ate-env port-forward svc/ate-env-api 7777:7777`;
+  against an `--api-tls=off` deployment, dial `http://localhost:7777` without
+  `--resolve` or `--cacert`.
 
   The runtime must listen on all interfaces, not 127.0.0.1: the router
   delivers to the actor's address, and a loopback-only listener answers
