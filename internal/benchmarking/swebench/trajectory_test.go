@@ -24,8 +24,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestBuiltinTrajectoriesLoadAndRender(t *testing.T) {
@@ -872,10 +876,35 @@ func (claimingReadNoReaderBackend) Create(context.Context, string, string) (Sand
 }
 func (claimingReadNoReaderBackend) Delete(context.Context, string) error { return nil }
 
+type flakyReadSandbox struct {
+	nonFileReaderSandbox
+	firstErr error
+	reads    atomic.Int32
+}
+
+func (s *flakyReadSandbox) ReadFile(_ context.Context, _ string) ([]byte, error) {
+	if s.reads.Add(1) == 1 && s.firstErr != nil {
+		return nil, s.firstErr
+	}
+	return []byte("ok"), nil
+}
+
+type flakyReadBackend struct {
+	sb *flakyReadSandbox
+}
+
+func (flakyReadBackend) SupportsReadFile() bool { return true }
+func (b flakyReadBackend) Create(context.Context, string, string) (Sandbox, error) {
+	return b.sb, nil
+}
+func (flakyReadBackend) Delete(context.Context, string) error { return nil }
+
 // TestSL25SubstrateBackendsSupportReadFile checks SL-25: EnvBackend and
 // DirectSubstrateBackend advertise SupportsReadFile() == true, their sandboxes
 // implement FileReader, Config.validate accepts them for read trajectories,
-// and a sandbox missing FileReader fails the read step.
+// first-step read retries transient errors (e.g. codes.Unavailable) without
+// retrying non-transient errors, and a sandbox missing FileReader fails the
+// read step.
 func TestSL25SubstrateBackendsSupportReadFile(t *testing.T) {
 	var _ ReadFileCapability = (*EnvBackend)(nil)
 	var _ ReadFileCapability = (*DirectSubstrateBackend)(nil)
@@ -939,6 +968,56 @@ func TestSL25SubstrateBackendsSupportReadFile(t *testing.T) {
 	}
 	if !strings.Contains(evBuf.String(), "does not support read_file") {
 		t.Fatalf("expected non-FileReader error in events, got:\n%s", evBuf.String())
+	}
+
+	// First-step read retries transient errors (e.g. codes.Unavailable) and succeeds.
+	transientSB := &flakyReadSandbox{firstErr: status.Error(codes.Unavailable, "worker waking")}
+	var transientBuf bytes.Buffer
+	sum, err = Run(context.Background(), Config{
+		RunID:         "read-retry",
+		Backend:       flakyReadBackend{sb: transientSB},
+		Recorder:      NewRecorder(&transientBuf),
+		Instances:     []Instance{{InstanceID: "a", Image: "reg/a@" + goodDigest}},
+		Trajectory:    readTraj,
+		Mode:          ModeEval,
+		TasksPerImage: 1,
+		Width:         1,
+		WakeBackoff:   time.Millisecond,
+		WakeBudget:    time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Run(transient read) unexpected fatal err = %v", err)
+	}
+	if sum.Tasks != 1 || sum.Failed != 0 || sum.Rewarded != 1 {
+		t.Fatalf("Run(transient read) tasks=%d failed=%d rewarded=%d, want 1/0/1; events:\n%s", sum.Tasks, sum.Failed, sum.Rewarded, transientBuf.String())
+	}
+	if got := transientSB.reads.Load(); got != 2 {
+		t.Fatalf("transient read attempts = %d, want 2", got)
+	}
+
+	// Non-transient first-step read errors (e.g. codes.NotFound) are not retried.
+	permSB := &flakyReadSandbox{firstErr: status.Error(codes.NotFound, "missing file")}
+	var permBuf bytes.Buffer
+	sum, err = Run(context.Background(), Config{
+		RunID:         "read-notfound",
+		Backend:       flakyReadBackend{sb: permSB},
+		Recorder:      NewRecorder(&permBuf),
+		Instances:     []Instance{{InstanceID: "a", Image: "reg/a@" + goodDigest}},
+		Trajectory:    readTraj,
+		Mode:          ModeEval,
+		TasksPerImage: 1,
+		Width:         1,
+		WakeBackoff:   time.Millisecond,
+		WakeBudget:    time.Second,
+	})
+	if err != nil {
+		t.Fatalf("Run(non-transient read) unexpected fatal err = %v", err)
+	}
+	if sum.Failed != 1 {
+		t.Fatalf("Run(non-transient read) failed=%d, want 1", sum.Failed)
+	}
+	if got := permSB.reads.Load(); got != 1 {
+		t.Fatalf("non-transient read attempts = %d, want 1", got)
 	}
 }
 
