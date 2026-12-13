@@ -67,6 +67,10 @@ When `ate-env-api` requires a bearer token (`-auth-token-file`), export it first
 `Authorization: Bearer <token>` on each MCP request. Add the same header to the `curl` commands
 below.
 
+`examples/mcp/main.go` and the `curl` commands below dial plaintext `http://localhost:7777`, while
+`ate-env manifest` deploys TLS (`--api-tls=podcert`) by default; deploy a plaintext test instance
+with `ate-env manifest --api-tls=off` to run this example as written.
+
 The example will:
 1. Create a sandbox environment (`mcp-demo`).
 2. Initialize an MCP client via `github.com/modelcontextprotocol/go-sdk/mcp`.

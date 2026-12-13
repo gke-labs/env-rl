@@ -29,6 +29,11 @@
 //	kubectl -n ate-env port-forward svc/ate-env-api 17777:7777
 //	ATE_ENV_API_TARGET=127.0.0.1:17777 go test ./clients/go -run TestE2E
 //
+// For an ate-env-api that serves TLS, as the manifest deploys it by default,
+// set ATE_ENV_API_TARGET=https://127.0.0.1:17777 with
+// SUBSTRATE_ENV_TLS_CA_FILE (the servicedns trust bundle) and
+// SUBSTRATE_ENV_TLS_SERVER_NAME (ate-env-api.<namespace>.svc).
+//
 // Optional variables for TestE2EFullStack match test_full_stack.py:
 // SUBSTRATE_ENV_AUTH_TOKEN, ATE_ENV_TEMPLATE, ATE_ENV_ROOTFS_IMAGE,
 // ATE_ENV_READY_TIMEOUT, ATE_ENV_EXPECTED_MARKER, and NAMESPACE.
@@ -41,6 +46,8 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -734,10 +741,7 @@ func TestE2EFullStack(t *testing.T) {
 
 	newAPIClient := func(t *testing.T) *env.Client {
 		t.Helper()
-		c, err := env.NewClient(env.ClientOptions{
-			Endpoint:  target,
-			AuthToken: authToken,
-		})
+		c, err := e2eAPIClient(t, target)
 		if err != nil {
 			t.Fatalf("NewClient(%q): %v", target, err)
 		}
@@ -1458,20 +1462,68 @@ func e2eParseReadyTimeout(t *testing.T) time.Duration {
 	return 0
 }
 
-func e2eNormalizeHTTPTarget(t *testing.T, raw string) string {
+// e2eHTTPTarget is where the HTTP requests of the e2e tests go: host:port,
+// with tls set for an https:// ATE_ENV_API_TARGET.
+type e2eHTTPTarget struct {
+	hostPort string
+	tls      *tls.Config
+}
+
+func e2eNormalizeHTTPTarget(t *testing.T, raw string) e2eHTTPTarget {
 	t.Helper()
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if strings.HasPrefix(trimmed, "https://") {
-		t.Fatalf("ATE_ENV_API_TARGET %q uses https; TestE2EFullStack expects plaintext host:port or http://host:port", raw)
-	}
-	if strings.HasPrefix(trimmed, "http://") {
+	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
 		u, err := url.Parse(trimmed)
 		if err != nil || u.Host == "" {
 			t.Fatalf("invalid ATE_ENV_API_TARGET %q: %v", raw, err)
 		}
-		return u.Host
+		return e2eHTTPTarget{hostPort: u.Host, tls: e2eAPITLS(t, u)}
 	}
-	return trimmed
+	e2eAPITLS(t, &url.URL{Scheme: "http", Host: trimmed})
+	return e2eHTTPTarget{hostPort: trimmed}
+}
+
+// e2eAPITLS returns the TLS config of an https:// endpoint: the roots of
+// SUBSTRATE_ENV_TLS_CA_FILE (the system roots when unset) and the name of
+// SUBSTRATE_ENV_TLS_SERVER_NAME (the URL's host when unset). It returns nil
+// for http://, and fails the test when a variable is set then, as the CLI
+// and the Python client refuse it.
+func e2eAPITLS(t *testing.T, u *url.URL) *tls.Config {
+	t.Helper()
+	if u.Scheme != "https" {
+		for _, v := range []string{"SUBSTRATE_ENV_TLS_CA_FILE", "SUBSTRATE_ENV_TLS_SERVER_NAME"} {
+			if strings.TrimSpace(os.Getenv(v)) != "" {
+				t.Fatalf("%s is set with the plaintext ATE_ENV_API_TARGET %s: want https://", v, u)
+			}
+		}
+		return nil
+	}
+	cfg := &tls.Config{MinVersion: tls.VersionTLS12, ServerName: strings.TrimSpace(os.Getenv("SUBSTRATE_ENV_TLS_SERVER_NAME"))}
+	if cfg.ServerName == "" {
+		cfg.ServerName = u.Hostname()
+	}
+	if caFile := strings.TrimSpace(os.Getenv("SUBSTRATE_ENV_TLS_CA_FILE")); caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			t.Fatalf("SUBSTRATE_ENV_TLS_CA_FILE: %v", err)
+		}
+		cfg.RootCAs = x509.NewCertPool()
+		if !cfg.RootCAs.AppendCertsFromPEM(pem) {
+			t.Fatalf("SUBSTRATE_ENV_TLS_CA_FILE %s holds no PEM certificate", caFile)
+		}
+	}
+	return cfg
+}
+
+// e2eAPIClient returns a client of ATE_ENV_API_TARGET with the TLS config of
+// e2eAPITLS.
+func e2eAPIClient(t *testing.T, target string) (*env.Client, error) {
+	t.Helper()
+	return env.NewClient(env.ClientOptions{
+		Endpoint:  target,
+		AuthToken: os.Getenv("SUBSTRATE_ENV_AUTH_TOKEN"),
+		TLSConfig: e2eNormalizeHTTPTarget(t, target).tls,
+	})
 }
 
 func e2eSleep(ctx context.Context, d time.Duration) error {
@@ -1559,10 +1611,14 @@ func e2eCapabilityAuthHeader(capability string) string {
 	return "Basic " + base64.StdEncoding.EncodeToString([]byte(raw))
 }
 
-func e2eHTTPGet(ctx context.Context, hostPort, path, authToken, authHeader string, timeout time.Duration) (int, []byte, error) {
+func e2eHTTPGet(ctx context.Context, target e2eHTTPTarget, path, authToken, authHeader string, timeout time.Duration) (int, []byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://"+hostPort+path, nil)
+	scheme := "http://"
+	if target.tls != nil {
+		scheme = "https://"
+	}
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, scheme+target.hostPort+path, nil)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -1571,7 +1627,7 @@ func e2eHTTPGet(ctx context.Context, hostPort, path, authToken, authHeader strin
 	} else if authToken != "" {
 		req.Header.Set("Authorization", "Bearer "+authToken)
 	}
-	tr := &http.Transport{DisableKeepAlives: true}
+	tr := &http.Transport{DisableKeepAlives: true, TLSClientConfig: target.tls}
 	defer tr.CloseIdleConnections()
 	hc := &http.Client{
 		Transport: tr,
@@ -1591,15 +1647,33 @@ func e2eHTTPGet(ctx context.Context, hostPort, path, authToken, authHeader strin
 	return resp.StatusCode, body, nil
 }
 
-func e2eWSConnect(ctx context.Context, hostPort, path, authHeader string) (int, *bufio.Reader, net.Conn, error) {
-	dialAddr := hostPort
+func e2eWSDialAddr(target e2eHTTPTarget) string {
+	dialAddr := target.hostPort
 	if _, _, err := net.SplitHostPort(dialAddr); err != nil {
-		dialAddr = net.JoinHostPort(strings.Trim(dialAddr, "[]"), "80")
+		defaultPort := "80"
+		if target.tls != nil {
+			defaultPort = "443"
+		}
+		dialAddr = net.JoinHostPort(strings.Trim(dialAddr, "[]"), defaultPort)
 	}
-	var d net.Dialer
+	return dialAddr
+}
+
+func e2eWSConnect(ctx context.Context, target e2eHTTPTarget, path, authHeader string) (int, *bufio.Reader, net.Conn, error) {
+	hostPort := target.hostPort
+	dialAddr := e2eWSDialAddr(target)
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	conn, err := d.DialContext(dialCtx, "tcp", dialAddr)
+	var conn net.Conn
+	var err error
+	if target.tls != nil {
+		// The upgrade needs HTTP/1.1: without ALPN the server speaks it.
+		d := tls.Dialer{Config: target.tls}
+		conn, err = d.DialContext(dialCtx, "tcp", dialAddr)
+	} else {
+		var d net.Dialer
+		conn, err = d.DialContext(dialCtx, "tcp", dialAddr)
+	}
 	if err != nil {
 		return 0, nil, nil, err
 	}
@@ -1675,7 +1749,7 @@ func e2eEgressEnv(t *testing.T, policy *ateenvv1alpha.EgressPolicy, features ...
 	if ns := strings.TrimSpace(os.Getenv("NAMESPACE")); ns != env.DefaultAtespace {
 		atespace = ns
 	}
-	c, err := env.NewClient(env.ClientOptions{Endpoint: target, AuthToken: os.Getenv("SUBSTRATE_ENV_AUTH_TOKEN")})
+	c, err := e2eAPIClient(t, target)
 	if err != nil {
 		t.Fatalf("NewClient(%q): %v", target, err)
 	}
@@ -1880,5 +1954,29 @@ func TestEG47E2EWaitThenCheckDNS(t *testing.T) {
 	}
 	if len(checks) != 1 || checks[0].GetNxdomain() == nil {
 		t.Fatalf("CheckEgress of %s right after the wait = %v, want nxdomain", e2eEgressAllowedHost, checks)
+	}
+}
+
+func TestE2EWSDialAddr(t *testing.T) {
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+	cases := []struct {
+		name   string
+		target e2eHTTPTarget
+		want   string
+	}{
+		{name: "http_with_port", target: e2eHTTPTarget{hostPort: "127.0.0.1:17777"}, want: "127.0.0.1:17777"},
+		{name: "https_with_port", target: e2eHTTPTarget{hostPort: "127.0.0.1:17777", tls: tlsCfg}, want: "127.0.0.1:17777"},
+		{name: "http_portless", target: e2eHTTPTarget{hostPort: "api.example.com"}, want: "api.example.com:80"},
+		{name: "https_portless", target: e2eHTTPTarget{hostPort: "api.example.com", tls: tlsCfg}, want: "api.example.com:443"},
+		{name: "http_ipv6_portless", target: e2eHTTPTarget{hostPort: "[::1]"}, want: "[::1]:80"},
+		{name: "https_ipv6_portless", target: e2eHTTPTarget{hostPort: "[::1]", tls: tlsCfg}, want: "[::1]:443"},
+		{name: "https_ipv6_with_port", target: e2eHTTPTarget{hostPort: "[::1]:8443", tls: tlsCfg}, want: "[::1]:8443"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := e2eWSDialAddr(tc.target); got != tc.want {
+				t.Errorf("e2eWSDialAddr(%+v) = %q, want %q", tc.target, got, tc.want)
+			}
+		})
 	}
 }

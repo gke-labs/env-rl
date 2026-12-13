@@ -91,3 +91,42 @@ def spans():
     exporter.clear()
     yield exporter
     exporter.clear()
+
+
+@pytest.fixture
+def lifecycle_rpc_spy(monkeypatch):
+    """Spy on Client.suspend and Client.delete while forwarding to real RPCs."""
+    suspends: list[str] = []
+    deletes: list[str] = []
+    orig_suspend = Client.suspend
+    orig_delete = Client.delete
+
+    async def suspend(self, id, *args, **kwargs):
+        suspends.append(id)
+        return await orig_suspend(self, id, *args, **kwargs)
+
+    async def delete(self, id, *args, **kwargs):
+        deletes.append(id)
+        return await orig_delete(self, id, *args, **kwargs)
+
+    monkeypatch.setattr(Client, "suspend", suspend)
+    monkeypatch.setattr(Client, "delete", delete)
+    return suspends, deletes
+
+
+@pytest.fixture
+def phase_recorder(monkeypatch):
+    """Return a helper that records observer phase names transparently."""
+
+    def record_on(observer) -> list[str]:
+        phases: list[str] = []
+        orig = observer.record_phase
+
+        def record(name, *args, **kwargs):
+            phases.append(name)
+            return orig(name, *args, **kwargs)
+
+        monkeypatch.setattr(observer, "record_phase", record)
+        return phases
+
+    return record_on

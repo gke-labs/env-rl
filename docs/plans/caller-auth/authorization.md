@@ -220,7 +220,10 @@ Proposed, to be decided in the review:
 - MCP and port-proxy tests run in `internal/mcp`, `internal/portproxy` and `cmd/ate-env-api` with a
   fake router, and assert `403` before any dial or wake.
 - `CA-21` deploys a policy in the Kind E2E job that binds a test pod's OIDC principal to one
-  atespace, and checks that a create in another atespace gets `PermissionDenied`.
+  atespace, and checks that a create in another atespace gets `PermissionDenied`. The job's last
+  phase redeploys `ate-env-api` over TLS with the OIDC provider and the policy, and without the
+  NetworkPolicy of `MH-13`, which `--api-oidc-config-file` refuses. The checks of `MH-13` run before
+  it.
 
 ## Pull requests
 

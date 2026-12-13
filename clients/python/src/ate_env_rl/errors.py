@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import grpc
@@ -301,3 +302,72 @@ class CommandExecutionError(EnvError):
 
 class CommandTimeoutError(CommandExecutionError, TimeoutError):
     """Raised in strict mode (check=True) when a command hit its deadline."""
+
+
+_CORE_SANDBOX_LOSS_GRPC_CODES = frozenset(
+    {
+        grpc.StatusCode.NOT_FOUND,
+        grpc.StatusCode.UNAVAILABLE,
+        grpc.StatusCode.INTERNAL,
+        grpc.StatusCode.ABORTED,
+    }
+)
+
+_GUEST_RETRYABLE_GRPC_CODES = _CORE_SANDBOX_LOSS_GRPC_CODES | {
+    grpc.StatusCode.DEADLINE_EXCEEDED,
+}
+
+_SANDBOX_LOSS_GRPC_CODES = _CORE_SANDBOX_LOSS_GRPC_CODES | {
+    grpc.StatusCode.UNKNOWN,
+    None,
+}
+
+# Guest missing-file NotFoundError formats: real guest/filesystem/service.go
+# (`file "<path>" not found`) and FakeFileSystemService / os.Open
+# (`open <path>: no such file or directory`). Excluded before substring checks
+# so paths containing "actor" or "environment" stay FileNotFoundError.
+_GUEST_MISSING_FILE_RE = re.compile(
+    r'^(?:file "(?:[^"\\]|\\.)*" not found|open [\s\S]+: no such file or directory)\Z'
+)
+
+
+def _is_environment_not_found(exc: NotFoundError) -> bool:
+    """Whether a ``NotFoundError`` names a missing environment or actor."""
+    raw = str(exc)
+    if _GUEST_MISSING_FILE_RE.match(raw):
+        return False
+    msg = raw.lower()
+    return "environment" in msg or "actor" in msg
+
+
+def _rpc_infra_error(exc: RpcError, env_id: str) -> InfrastructureError:
+    """Map an ``RpcError`` from a guest call to a retryable or protocol error."""
+    status_name = f"grpc {exc.code.name}" if exc.code else "grpc RpcError"
+    if exc.code in _GUEST_RETRYABLE_GRPC_CODES:
+        return SandboxUnavailableError(str(exc), sandbox_id=env_id, status=status_name)
+    return SandboxProtocolError(str(exc), sandbox_id=env_id, status=status_name)
+
+
+def _is_sandbox_loss_error(exc: BaseException, *, not_found_means_lost: bool = False) -> bool:
+    """Whether ``exc`` from a guest call signals a lost sandbox (FL-58).
+
+    Returns True for ``SandboxUnavailableError``, ``SandboxStartError``, and
+    unmapped raw ``RpcError`` or ``NotFoundError`` values (such as from
+    ``check_egress``) whose status or message indicates the sandbox or data
+    plane is gone or unreachable. Raw ``DEADLINE_EXCEEDED`` on unmapped calls
+    like ``check_egress`` stays excluded because ``check_egress``'s ``timeout``
+    is a caller-chosen gRPC deadline on a potentially healthy or waking
+    sandbox.
+
+    ``CommandTimeoutError``, ``asyncio.CancelledError``, bare
+    ``InfrastructureError``, ``CommandStartError``, ``SandboxProtocolError``,
+    and ``ProcessExitedError`` return False; callers that want to discard a
+    sandbox after timeouts or cancellations should call ``release()``.
+    """
+    if isinstance(exc, (SandboxUnavailableError, SandboxStartError)):
+        return True
+    if isinstance(exc, RpcError):
+        return exc.code in _SANDBOX_LOSS_GRPC_CODES
+    if isinstance(exc, NotFoundError):
+        return True if not_found_means_lost else _is_environment_not_found(exc)
+    return False

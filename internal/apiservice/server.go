@@ -788,44 +788,102 @@ func (s *Server) StartProcess(ctx context.Context, req *ateenvv1alpha.StartProce
 	if err != nil {
 		return nil, err
 	}
-	if !s.ReactiveWake {
-		defer closeFn()
-		return ateenvv1alpha.NewProcessServiceClient(conn).StartProcess(outCtx, req)
-	}
 
-	reqSend := proto.Clone(req).(*ateenvv1alpha.StartProcessRequest)
+	reqSend := req
 	isIdempotent := false
-	if s.hasGuestCap(targetActor, guestCapStartRequestID) {
-		if reqSend.GetRequestId() == "" {
-			reqSend.RequestId = uuid.NewString()
+	if s.ReactiveWake {
+		reqSend = proto.Clone(req).(*ateenvv1alpha.StartProcessRequest)
+		if s.hasGuestCap(targetActor, guestCapStartRequestID) {
+			if reqSend.GetRequestId() == "" {
+				reqSend.RequestId = uuid.NewString()
+			}
+			isIdempotent = true
+		} else {
+			// Without observed guest support, clear any client-supplied request_id
+			// and never treat the call as idempotent, preventing double execution on
+			// older guests.
+			reqSend.RequestId = ""
 		}
-		isIdempotent = true
-	} else {
-		// Without observed guest support, clear any client-supplied request_id
-		// and never treat the call as idempotent, preventing double execution on
-		// older guests.
-		reqSend.RequestId = ""
 	}
 
-	resp, err := ateenvv1alpha.NewProcessServiceClient(conn).StartProcess(outCtx, reqSend)
-	closeFn()
+	// Retry bounded pre-guest router/control-plane AssignWorker prerequisite
+	// errors (WF-19). Substrate v1.0.0 returns this 503/Unavailable before
+	// forwarding to the worker when the actor is in SUSPENDING, REVERTING,
+	// CRASHED, DELETING, or UNSPECIFIED. Checking that x-ate-env-guest-caps is
+	// absent from the response trailers guards against replaying an error that
+	// actually came back from a current guest. For a transient state like
+	// SUSPENDING, the follow-up guestSession -> ensureAwake waits for the
+	// transition and resumes the environment (which can take up to WakeBudget
+	// per retry, so up to four wake budgets across the initial call and three
+	// retries), while CRASHED and DELETING fail fast per WF-2/WF-15. Scoped
+	// to StartProcess here; extending to other guest RPCs is a follow-up.
+	const maxStartAssignRetries = 3
+	var (
+		resp          *ateenvv1alpha.Process
+		assignRetries int
+	)
+	for {
+		var trailer metadata.MD
+		resp, err = ateenvv1alpha.NewProcessServiceClient(conn).StartProcess(outCtx, reqSend, grpc.Trailer(&trailer))
+		closeFn()
 
-	if s.evictOnGuestUnavailable(ctx, targetActor, err) && fastPath {
-		if stateErr := s.fastPathUnavailableStateErr(ctx, atespace, envID, err); stateErr != nil {
-			return nil, stateErr
-		}
-		if isIdempotent {
-			conn2, outCtx2, closeFn2, _, werr := s.guestSession(ctx, atespace, envID, true)
-			if werr != nil {
-				return nil, werr
+		suppressAssignRetry := false
+		if s.ReactiveWake {
+			evicted := s.evictOnGuestUnavailable(ctx, targetActor, err)
+			if evicted && fastPath {
+				if stateErr := s.fastPathUnavailableStateErr(ctx, atespace, envID, err); stateErr != nil {
+					return nil, stateErr
+				}
+				if isIdempotent {
+					// WF-11: idempotent fast-path call wakes and retries once
+					// immediately without backoff.
+					fastPath = false
+					conn, outCtx, closeFn, _, err = s.guestSession(ctx, atespace, envID, true)
+					if err != nil {
+						return nil, err
+					}
+					var replayTrailer metadata.MD
+					resp, err = ateenvv1alpha.NewProcessServiceClient(conn).StartProcess(outCtx, reqSend, grpc.Trailer(&replayTrailer))
+					closeFn()
+					s.evictOnGuestUnavailable(ctx, targetActor, err)
+					trailer = replayTrailer
+					// Count the WF-11 replay toward the 4-attempt bound if it
+					// also hits a pre-guest AssignWorker error.
+					if err != nil && isTransientAssignWorkerUnavailable(err, trailer) {
+						assignRetries++
+					} else {
+						return resp, err
+					}
+				} else if routerActorCrashed(err) {
+					// WF-15: on a fast-path non-idempotent call whose actor read
+					// failed transiently while the router reported CRASHED,
+					// return the original Unavailable without replaying.
+					suppressAssignRetry = true
+				}
 			}
-			defer closeFn2()
-			resp, err = ateenvv1alpha.NewProcessServiceClient(conn2).StartProcess(outCtx2, reqSend)
-			s.evictOnGuestUnavailable(ctx, targetActor, err)
+		}
+
+		if err == nil || ctx.Err() != nil || suppressAssignRetry || assignRetries >= maxStartAssignRetries || !isTransientAssignWorkerUnavailable(err, trailer) {
+			if assignRetries > 0 {
+				log.Printf("StartProcess %s/%s: retried %d time(s) on transient AssignWorker prerequisite error (err=%v)", atespace, envID, assignRetries, err)
+			}
 			return resp, err
 		}
+
+		if waitErr := waitWithContext(ctx, assignWorkerRetryDelay(assignRetries)); waitErr != nil {
+			log.Printf("StartProcess %s/%s: canceled during AssignWorker retry backoff after %d retry attempt(s): %v", atespace, envID, assignRetries, waitErr)
+			return nil, waitErr
+		}
+		assignRetries++
+		fastPath = false
+		// forceWake=true forces a live ensureAwake probe under ReactiveWake
+		// (when ReactiveWake is false, guestSession always probes regardless).
+		conn, outCtx, closeFn, _, err = s.guestSession(ctx, atespace, envID, true)
+		if err != nil {
+			log.Printf("StartProcess %s/%s: aborted after %d AssignWorker retry attempt(s): %v", atespace, envID, assignRetries, err)
+			return nil, err
+		}
 	}
-	return resp, err
 }
 
 // GetProcess retrieves the state of a process inside the environment.

@@ -17,6 +17,7 @@ package apiservice
 import (
 	"context"
 	"log"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -96,6 +97,42 @@ const (
 // "no worker has room for the actor", in the 503 body that reaches a gRPC
 // caller as an Unavailable message.
 const routerNoCapacityText = "no worker has room for the actor"
+
+// routerAssignWorkerPrereqText is the substring emitted by Substrate v1.0.0's
+// control plane (cmd/ateapi/internal/controlapi/workflow_resume.go:251) and
+// translated into an immediate 503/Unavailable response by the atenet router
+// (cmd/atenet/internal/router/ingress/errors.go:114) before forwarding to a
+// worker when ResumeActor's AssignWorker step sees an actor state other than
+// RUNNING, RESUMING, or SUSPENDED (SUSPENDING, REVERTING, CRASHED, DELETING,
+// or UNSPECIFIED).
+const routerAssignWorkerPrereqText = "AssignWorker prerequisite not met"
+
+const (
+	assignWorkerRetryBaseBackoff = 50 * time.Millisecond
+	assignWorkerRetryMaxBackoff  = 400 * time.Millisecond
+)
+
+// assignWorkerRetryDelay returns a short exponential backoff with [0.5x, 1.5x)
+// jitter for 0-indexed retry attempt so retries do not burn all attempts in a
+// few milliseconds when guestSession's probe passes immediately.
+func assignWorkerRetryDelay(attempt int) time.Duration {
+	base := min(assignWorkerRetryBaseBackoff<<attempt, assignWorkerRetryMaxBackoff)
+	return base/2 + rand.N(base)
+}
+
+func waitWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return status.FromContextError(ctx.Err()).Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return status.FromContextError(ctx.Err()).Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
 // routerNoCapacity reports whether err is the router saying that no worker
 // has room for the actor.
@@ -485,6 +522,26 @@ func (s *Server) noCapacityLeft(since time.Time) time.Duration {
 		return wakeRetryMaxBackoff
 	}
 	return max(s.WakeNoCapacityGrace-time.Since(since), time.Millisecond)
+}
+
+// isTransientAssignWorkerUnavailable reports whether err is a pre-guest
+// router/control-plane AssignWorker prerequisite 503/Unavailable response
+// (actor in SUSPENDING, REVERTING, CRASHED, DELETING, or UNSPECIFIED).
+// Current ate-env-guest builds attach guestCapsHeader (x-ate-env-guest-caps) on
+// every StartProcess response (guest/process/service.go); if that trailer is
+// present, the request reached the guest and must not be retried.
+// Limitation: the trailer check does not protect an older guest that sends no
+// x-ate-env-guest-caps trailer if that guest itself ever returned Unavailable
+// with routerAssignWorkerPrereqText (current repository guest builds do not
+// return this error).
+func isTransientAssignWorkerUnavailable(err error, trailer metadata.MD) bool {
+	if status.Code(err) != codes.Unavailable {
+		return false
+	}
+	if len(trailer.Get(guestCapsHeader)) > 0 {
+		return false
+	}
+	return strings.Contains(err.Error(), routerAssignWorkerPrereqText)
 }
 
 func shortState(st ateapipb.ActorState) string {

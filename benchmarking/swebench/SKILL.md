@@ -87,6 +87,9 @@ go -C "${ENV_REPO}" build -o "${PWD}/swebench-loader" ./cmd/benchmarking/swebenc
 "${PWD}/swebench-loader" report RUN.jsonl -restore-log restores-RUN.jsonl -cache-before before-RUN.txt -cache-after after-RUN.txt -unresolved unresolved-RUN.txt
 ```
 
+- `run-in-cluster.sh` dials `https://ate-env-api.<NAMESPACE>.svc:7777` with the servicedns trust
+  bundle, which matches the default `ate-env manifest --api-tls=podcert`. Set `API_TLS=off` for an
+  `--api-tls=off` deployment.
 - `AUTH_TOKEN_SECRET` names the Secret with ate-env-api's caller token; without it every create
   fails with `Unauthenticated`. `arm` is the only label to pass: the loader records its own flags,
   and the `bench measure -k8s` line records the cluster, node pools, Kubernetes version,

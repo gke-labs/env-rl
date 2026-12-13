@@ -52,10 +52,11 @@ func NewATEClusterReaper(client ateapipb.ControlClient) *ATEClusterReaper {
 	return &ATEClusterReaper{Client: client}
 }
 
-// DialATEClusterReaper dials an ate-api gRPC control endpoint and returns an
-// ATEClusterReaper along with its connection close function.
-func DialATEClusterReaper(endpoint string) (*ATEClusterReaper, func() error, error) {
-	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{InsecureSkipVerify: true})))
+// DialATEClusterReaper dials an ate-api gRPC control endpoint over TLS with
+// tlsConfig and returns an ATEClusterReaper along with its connection close
+// function. A nil tlsConfig verifies the server against the system roots.
+func DialATEClusterReaper(endpoint string, tlsConfig *tls.Config) (*ATEClusterReaper, func() error, error) {
+	conn, err := grpc.NewClient(endpoint, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))
 	if err != nil {
 		return nil, nil, err
 	}

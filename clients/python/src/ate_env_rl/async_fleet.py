@@ -659,8 +659,8 @@ class AsyncSandboxFleet:
         """
         if h._release_started():
             return False
-        # A handle whose policy changed deletes on recycle (FL-28).
-        recycle = recycle and not h._egress_policy_changed
+        # Delete instead of pooling after a policy change (FL-28) or sandbox-loss error (FL-58).
+        recycle = recycle and h._can_recycle
         phase, event = ("recycle", "suspend") if recycle else ("release", "delete")
         with self.observer.phase(phase, backend=self._backend_label, family=repo_family(h.task)):
             if not await h._release_async(recycle=recycle):

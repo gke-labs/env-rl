@@ -46,7 +46,7 @@ The cluster needs the base template first ([Register the base template](#registe
 ```bash
 pip install ./clients/python -e integrations/e2b   # Python 3.11 or newer, e2b 2.65 to below 3
 
-export SUBSTRATE_ENV_API=127.0.0.1:7777        # host:port, http://host:port or https://host
+export SUBSTRATE_ENV_API=https://ate-env-api.ate-env.svc:7777  # in the cluster; TLS below
 export SUBSTRATE_ENV_AUTH_TOKEN=<caller token> # when ate-env-api has one
 ```
 
@@ -216,7 +216,7 @@ classes replace no part of the SDK. That transport reads none of the variables:
   system roots plus the cluster CA so public HTTPS calls (such as model APIs) keep working.
   Elsewhere, add the CA to the system store.
 - It checks the host of the URL. With a certificate for `ate-env-api.<namespace>.svc` only, as
-  `ate-env manifest --api-tls=podcert` gives, use that name in `SUBSTRATE_ENV_API` (in the cluster,
+  `ate-env manifest` gives by default (`--api-tls=podcert`), use that name in `SUBSTRATE_ENV_API` (in the cluster,
   or through a port-forward and an `/etc/hosts` line), not `SUBSTRATE_ENV_TLS_SERVER_NAME`.
 - It sends no client certificate. The caller token carries the credential of each data-plane call.
   Because `SUBSTRATE_ENV_TLS_CLIENT_CERT` cannot be set alongside `SUBSTRATE_ENV_AUTH_TOKEN`, a

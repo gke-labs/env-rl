@@ -646,3 +646,24 @@ def test_ca42_tls_context_files(pki, tmp_path, monkeypatch):
     monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", _second_load_fails)
     with pytest.raises(ValueError, match="does not load: gone"):
         tls_context_from_env("https://127.0.0.1:1")
+
+
+@pytest.mark.parametrize(
+    "target, want",
+    [
+        ("127.0.0.1:17777", ("127.0.0.1", 17777, "127.0.0.1:17777")),
+        ("https://127.0.0.1:17777", ("127.0.0.1", 17777, "127.0.0.1:17777")),
+        ("http://api.example.com", ("api.example.com", 80, "api.example.com")),
+        ("https://api.example.com", ("api.example.com", 443, "api.example.com")),
+        ("https://api.example.com/", ("api.example.com", 443, "api.example.com")),
+        ("api.example.com", ("api.example.com", 80, "api.example.com")),
+        ("http://[::1]", ("::1", 80, "[::1]")),
+        ("https://[::1]", ("::1", 443, "[::1]")),
+        ("https://[::1]:8443", ("::1", 8443, "[::1]:8443")),
+        ("[::1]:17777", ("::1", 17777, "[::1]:17777")),
+    ],
+)
+def test_e2e_ws_target_default_ports(target, want):
+    from .e2e.test_full_stack import _ws_target
+
+    assert _ws_target(target) == want

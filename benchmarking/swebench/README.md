@@ -54,13 +54,20 @@ step and a parked fleet woken every step; the image-delivery standard is a
 nodes, 30 on hundreds), a start arm and a read arm. A quick run is:
 
 ```bash
+kubectl get clustertrustbundles -l podcert.ate.dev/canarying=live \
+  --field-selector spec.signerName=servicedns.podcert.ate.dev/identity \
+  -o jsonpath='{range .items[*]}{.spec.trustBundle}{end}' > ca.pem
 kubectl -n ate-env port-forward svc/ate-env-api 7777:7777 &
 export SUBSTRATE_ENV_AUTH_TOKEN="$(kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d)"
-go run ./cmd/benchmarking/swebench-loader run -dataset /tmp/swebench-verified.jsonl \
+go run ./cmd/benchmarking/swebench-loader run \
+  -endpoint https://127.0.0.1:7777 -tls-ca-file ca.pem -tls-server-name ate-env-api.ate-env.svc \
+  -dataset /tmp/swebench-verified.jsonl \
   -exclude-file benchmarking/swebench/offline-exclusions.txt \
   -images 5 -tasks-per-image 1 -width 5 -run-id smoke -out /tmp/smoke.jsonl
 go run ./cmd/benchmarking/swebench-loader report /tmp/smoke.jsonl
 ```
+
+(Against an `--api-tls=off` deployment, omit `-endpoint`, `-tls-ca-file`, and `-tls-server-name` to use the plaintext default `127.0.0.1:7777`.)
 
 ## Where things are
 
@@ -519,13 +526,20 @@ From a machine with a port-forward (fine for the smoke test and the step
 loop):
 
 ```bash
+kubectl get clustertrustbundles -l podcert.ate.dev/canarying=live \
+  --field-selector spec.signerName=servicedns.podcert.ate.dev/identity \
+  -o jsonpath='{range .items[*]}{.spec.trustBundle}{end}' > ca.pem
 kubectl -n ate-env port-forward svc/ate-env-api 7777:7777 &
 export SUBSTRATE_ENV_AUTH_TOKEN="$(kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d)"
-go run ./cmd/benchmarking/swebench-loader run -dataset /tmp/swebench-verified.jsonl \
+go run ./cmd/benchmarking/swebench-loader run \
+  -endpoint https://127.0.0.1:7777 -tls-ca-file ca.pem -tls-server-name ate-env-api.ate-env.svc \
+  -dataset /tmp/swebench-verified.jsonl \
   -exclude-file benchmarking/swebench/offline-exclusions.txt \
   -images 5 -tasks-per-image 1 -width 5 -run-id smoke -out /tmp/smoke.jsonl
 go run ./cmd/benchmarking/swebench-loader report /tmp/smoke.jsonl
 ```
+
+(Against an `--api-tls=off` deployment, omit `-endpoint`, `-tls-ca-file`, and `-tls-server-name` to use the plaintext default `127.0.0.1:7777`.)
 
 `-dry-run` loads and renders everything and prints the plan without touching
 the API. `-keep` leaves the fleet in place for inspection.
@@ -620,6 +634,16 @@ the same command with a different context and run id is how two clusters are
 compared. For an API with a token, set `AUTH_TOKEN_SECRET`
 to a Secret in the namespace whose key `token` holds it; the Job passes it to
 the loader as `SUBSTRATE_ENV_AUTH_TOKEN`.
+`API_TLS` names the `--api-tls` of the `ate-env manifest` that deployed
+ate-env-api. With `podcert`, the default, the loader dials
+`https://ate-env-api.<NAMESPACE>.svc:7777`, the name on the servicedns
+certificate. The Job projects the servicedns ClusterTrustBundle into the loader
+at `/run/servicedns-ca/trust-bundle.pem` and passes it as `-tls-ca-file`.
+`API_TLS=off` dials `ate-env-api.<NAMESPACE>.svc:7777` in plaintext, for an
+`--api-tls=off` deployment. Runs with `-access direct` or
+`-backend agent-sandbox` need `API_TLS=off` too, since the loader takes
+`-tls-ca-file` only for ate-env-api. The scripts do not mount the CA of
+`--api-tls=secret`.
 `LOADER_NODEPOOL=<gke node pool>` pins the loader pod to a node pool and
 `LOADER_TOLERATION_KEY=<taint key>` lets it tolerate that key's taint, any
 effect (each may be set alone; both are checked before the build); without it several
@@ -927,6 +951,7 @@ forward to `--client python`).
 | `--artifact-dir DIR` | `ARTIFACT_DIR` | `/tmp/<RUN_ID>` | Output directory outside the git checkout for `events/`, `arms/`, `report.{json,md}`, and `comparison.{txt,json,md}`. |
 | `--run-id ID` | `RUN_ID` | `r2eswe` | DNS-label prefix (`<= 14` characters) for `Job` and actor names. |
 | `--api-service NAME` | `API_SERVICE` | `ate-env-api` | In-cluster `ate-env-api` Kubernetes `Service` name (`<API_SERVICE>.<NAMESPACE>.svc:7777`). |
+| `--api-tls MODE` | `API_TLS` | `podcert` | The `--api-tls` of the `ate-env manifest` behind the in-cluster `Job`s of the `go` and `python` chains. `podcert` dials `https://<API_SERVICE>.<NAMESPACE>.svc:7777` and projects the servicedns ClusterTrustBundle at `/run/servicedns-ca/trust-bundle.pem`: the Go loader gets `-tls-ca-file` and the Python loader `SUBSTRATE_ENV_TLS_CA_FILE`. The certificate names only the Service that `ate-env manifest` rendered, so `API_SERVICE` must name it, and a `--python-image` needs an `ate-env-rl` that reads `SUBSTRATE_ENV_TLS_CA_FILE` (#156 or later). `off` dials the same address in plaintext. `go-direct` and `--execution local` ignore it. |
 | `--auth-token-file PATH` | `AUTH_TOKEN_FILE` | unset | Bearer token file for `ate-env-api` in `--execution local` mode (in-cluster `Job`s use `AUTH_TOKEN_SECRET`). |
 | `--python-bin PATH` | `PYTHON_BIN` | `python3` | Python interpreter for `dry-run` and `--execution local --client python` (`grpcio>=1.85.1`, `protobuf>=7.35`). |
 | `--python-image IMAGE` | `PYTHON_LOADER_IMAGE` | built via `KO_DOCKER_REPO` | Prebuilt container image for in-cluster `--client python` `Job`s. |

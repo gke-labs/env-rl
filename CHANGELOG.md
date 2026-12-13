@@ -21,6 +21,23 @@ user needs to know across them.
   inputs via repeatable `-in`, positional arguments, directories, or globs
   (checking literal paths first, deduplicating by cleaned absolute path, naming
   files on schema errors, and rejecting duplicate events across shards).
+- `bench prewarm -auth-token-file` sends the trimmed content of a token file
+  as the bearer token of its client and reads it again when the file changes.
+  `SUBSTRATE_ENV_AUTH_TOKEN_FILE` is its default (so a stale variable naming a
+  missing or invalid file now stops `bench prewarm` at start), an explicit
+  `-token` or `-auth-token-file` wins over it, and both flags together are an
+  error (CA-15, #193).
+- `bench measure -ate-endpoint` and `bench reap -ate-endpoint` take
+  `-ateapi-ca-file`, `-ateapi-server-name` (default `api.ate-system.svc`) and
+  `-ateapi-skip-verify` (default `true`), the flags of
+  `swebench-loader run -access direct`. With `-ateapi-ca-file` they verify the
+  control plane's certificate for `-ateapi-server-name` and re-read the bundle
+  when it changes. A bad bundle, `-ateapi-skip-verify=true` next to it, or any
+  of the three flags without `-ate-endpoint` fails before the dial. Without the
+  bundle they skip verification as before, and `-ateapi-skip-verify=false`
+  verifies against the system roots for the host of `-ate-endpoint`. When
+  verification is on, `bench measure` prints `ListActors` errors to stderr and
+  continues with pod-count values while `bench reap` exits `1` (SL-29, SL-30).
 - `bench prewarm -tls-ca-file` and `-tls-server-name` set the trust bundle
   and the expected server name of its client for an `https://` `-endpoint`, as
   in `swebench-loader`. Either flag with a plaintext `-endpoint` is an error
@@ -273,8 +290,9 @@ user needs to know across them.
   `ate-env-api`. `podcert` projects a servicedns PodCertificate (it needs
   `--api-router-tls`), and `secret` mounts the `kubernetes.io/tls` Secret of
   `--api-tls-secret`. Both mount it read-only, pass `-tls-cert-file` and
-  `-tls-key-file`, and switch the readiness probe to HTTPS. The default is
-  `off` (docs/plans/caller-auth, CA-16).
+  `-tls-key-file`, and switch the readiness probe to HTTPS. `off` serves
+  plaintext. The default is `podcert` (see Changed) (docs/plans/caller-auth,
+  CA-16).
 - Harbor provider: `--ek dynamic_network_policy=true` declares Harbor's
   `dynamic_network_policy`, so the network policy can change between the agent
   and verifier phases of one environment. `start` then needs a server that
@@ -492,6 +510,69 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `ate-env manifest` (breaking for clients): `--api-tls` defaults to
+  `podcert`, so `ate-env-api` serves TLS with a servicedns certificate for
+  `ate-env-api.<namespace>.svc` only. To upgrade, point clients at
+  `https://ate-env-api.<namespace>.svc:7777`, or at
+  `https://127.0.0.1:<port>` over a port-forward with
+  `SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.<namespace>.svc` (CLI
+  `--tls-server-name`). Unless the servicedns ClusterTrustBundle is in their
+  system roots, also set `SUBSTRATE_ENV_TLS_CA_FILE` to it (CLI
+  `--tls-ca-file`, `swebench-loader` and `bench prewarm` `-tls-ca-file`, Go
+  `ClientOptions.TLSConfig`). The README gives the `kubectl` command that
+  writes it. A plaintext client fails its first call (with `Unavailable ...
+  error reading server preface: EOF` on gRPC). Pass `--api-tls=off` to
+  keep plaintext. `--api-router-tls=false` now needs `--api-tls=off` or
+  `--api-tls=secret`. The hostname form of `--port-proxy-host-suffix` needs
+  `--api-tls=secret` with a certificate for its names, or a TLS proxy in
+  front (and `ate-env manifest` prints a stderr note when combined with
+  `--api-tls=podcert`). In-cluster Jobs and defaults that dial
+  `ate-env-api.<namespace>.svc:7777` or `.svc.cluster.local:7777` in
+  plaintext (including `benchmarking/scenarios/qwen3-1.7b-verl.yaml`,
+  `examples/Qwen3.5-*/job-fully-async.yaml`, `examples/verl_swebench`
+  with default `ate-env-api.ate-env.svc.cluster.local:7777`, and
+  `integrations/uni-agent` with default `ate-env-api.ate-env.svc:7777`) need
+  `--api-tls=off` or an explicit `https://` endpoint with the trust bundle
+  until they move to `https://`. The in-cluster Jobs of
+  `benchmarking/swebench/run-in-cluster.sh` and `run-r2e-swebench.sh` dial
+  `https://` by default (see their entry below). The Kind e2e job and
+  `hack/ci/test_smoke.py` run over TLS (docs/plans/caller-auth, CA-22, CA-43,
+  CA-19).
+- `clients/python`: recycling a fleet handle (`SandboxFleet.recycle`,
+  `AsyncSandboxFleet.recycle`, `SandboxHandle.recycle`,
+  `SandboxHandle.recycle_async`) now deletes the sandbox instead of pooling it
+  and records a `release` phase after any guest call raises a sandbox-loss
+  error (`SandboxUnavailableError`, `SandboxStartError`, or an unmapped
+  `check_egress` `NotFoundError` or loss transport `RpcError`), even when
+  `suspend` would still succeed. The lost state stays sticky across later
+  successful calls on the handle. `read_file_bytes` and `read_file_bytes_async`
+  now raise `SandboxUnavailableError` instead of `FileNotFoundError` when
+  `ate-env-api` returns `NotFoundError` for a deleted or deleting environment
+  or actor, while missing guest files (including paths containing `actor` or
+  `environment`) keep raising `FileNotFoundError` and pooling. `write_file` and
+  `read_file_bytes` now map `RpcError` status codes with the same retryable
+  code set as `exec` (`SandboxUnavailableError` vs `SandboxProtocolError`).
+  `CommandStartError`, `SandboxProtocolError`, timeouts, and cancellations
+  still pool, and a failed delete keeps the actor owned for reap
+  ([docs/plans/fleet-sdk/acceptance-criteria.md](docs/plans/fleet-sdk/acceptance-criteria.md),
+  `FL-58`, #139, #194).
+- `benchmarking/swebench/run-in-cluster.sh` and `run-r2e-swebench.sh` (breaking
+  against a plaintext `ate-env-api`): their in-cluster loader Jobs dial
+  `https://<service>.<namespace>.svc:7777` and trust the servicedns
+  ClusterTrustBundle, which each Job projects at
+  `/run/servicedns-ca/trust-bundle.pem` (`swebench-loader -tls-ca-file`, or
+  `SUBSTRATE_ENV_TLS_CA_FILE` for the Python loader). Against a deployment
+  rendered with `ate-env manifest --api-tls=off`, set `API_TLS=off`
+  (`run-r2e-swebench.sh --api-tls off`) to keep plaintext
+  (docs/plans/swebench-loader, SL-31, SL-32).
+- `ate-env-api` `StartProcess` retries bounded pre-guest router `Unavailable`
+  errors carrying `AssignWorker prerequisite not met` (when no
+  `x-ate-env-guest-caps` guest trailer is present) up to three times with
+  jittered context-aware backoff and a forced wake probe before each retry,
+  covering `-reactive-wake=false` as well as cold and older-guest calls under
+  `-reactive-wake=true`
+  ([docs/plans/ate-env-api/acceptance-criteria.md](docs/plans/ate-env-api/acceptance-criteria.md),
+  `WF-19`, #165).
 - Python client (`ate_env_rl.Client`): targets whose normalized form starts
   with the exact lowercase prefix `dns:///` (including `http://dns:///...` and
   `https://dns:///...`) now automatically set

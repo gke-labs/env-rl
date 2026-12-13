@@ -29,7 +29,9 @@ the template's capabilities let envd give a file to another user, and the port
 proxy asks for the API token. One case records what envd does in an image
 with a non-root USER, which the integration does not support. The requests
 are envd's own (Connect with JSON bodies, and its HTTP routes) through the
-port proxy's header form, with the standard library only.
+port proxy's header form, with the standard library only. An https://
+SUBSTRATE_E2E_API_URL uses TLS with the SUBSTRATE_ENV_TLS_* variables, for the
+client and for these requests.
 """
 
 from __future__ import annotations
@@ -49,7 +51,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from ate_env_rl import Client, Env, EnvError, EnvironmentStatus
+from ate_env_rl import Client, Env, EnvError, EnvironmentStatus, tls_context_from_env
 
 API_URL = os.environ.get("SUBSTRATE_E2E_API_URL")
 TEMPLATE = os.environ.get("E2B_E2E_TEMPLATE")
@@ -95,7 +97,7 @@ class Envd:
             headers["Content-Type"] = content_type
         base = API_URL if "://" in (API_URL or "") else f"http://{API_URL}"
         req = urllib.request.Request(base + path, data=body, headers=headers, method=method)
-        return urllib.request.urlopen(req, timeout=READY_TIMEOUT)
+        return urllib.request.urlopen(req, timeout=READY_TIMEOUT, context=tls_context_from_env(base))
 
     def health(self) -> int:
         try:

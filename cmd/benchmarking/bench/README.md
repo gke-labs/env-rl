@@ -59,6 +59,15 @@ certificate must hold instead of the endpoint's host, for example
 bare `host:port` `-endpoint` is an error that names `https://` (`CA-12`). Like
 `swebench-loader`, it does not read the `SUBSTRATE_ENV_TLS_*` variables.
 
+`-auth-token-file PATH` sends the trimmed content of the file as the bearer
+token and reads it again when the file changes, so a kubelet-projected token
+keeps working. Replace the file atomically instead of truncating it in place: a
+failed reload (such as a truncated or missing file) fails each pending image
+permanently with `Unauthenticated`. `SUBSTRATE_ENV_AUTH_TOKEN_FILE` is its default. `-token` sends a literal token
+that shows in `ps` output and the shell history. An explicit `-token` or
+`-auth-token-file` wins over the variable, and both flags together are an error
+(`CA-15`). `bench prewarm` does not read `SUBSTRATE_ENV_AUTH_TOKEN`.
+
 ### 1. Synthetic / Scenario-Driven Run
 
 ```bash
@@ -197,6 +206,18 @@ token on each call and rejects them. `bench measure` ignores the
 count of worker pods and `parked_sandboxes` is `0`. `bench reap` exits `1` and writes a `reap` event
 with `ok: false` to `events/reap.jsonl`. Thus the steps above do not pass `-ate-endpoint`, and step 4
 lists the leftover actors with `kubectl ate`.
+
+Both subcommands skip verification of the `ateapi` certificate by default.
+`-ateapi-ca-file PATH` verifies it against a PEM trust bundle (the servicedns bundle) for
+`-ateapi-server-name` (default `api.ate-system.svc`, the only name on that certificate), whatever
+address `-ate-endpoint` dials. The bundle is re-read when it changes. A bad bundle,
+`-ateapi-skip-verify=true` next to it, or any of the three flags without `-ate-endpoint` fails
+before the dial. `-ateapi-skip-verify=false` without a bundle verifies against the system roots for
+the host of `-ate-endpoint` and ignores `-ateapi-server-name`, so a port-forward address fails the
+name check. When verification is on (`-ateapi-ca-file` or `-ateapi-skip-verify=false`),
+`bench measure` prints a failed `ListActors` error to stderr and keeps the pod-count values, while
+`bench reap` exits `1` with the error. The flags match `swebench-loader run -access direct`
+(`SL-29`, `SL-30`).
 
 `bench measure -interval` exits non-zero when every sample failed (a scrape
 that never answered), so a broken sampler does not pass as a quiet run; a

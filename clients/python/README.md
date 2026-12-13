@@ -113,10 +113,18 @@ The distribution is named `ate-env-rl`; the import package is
 ### Connect
 
 You need a reachable `ate-env-api`. On a cluster deployed with
-`ate-env manifest`, port-forward it:
+`ate-env manifest` (which serves TLS with a `servicedns` certificate and
+requires a bearer token by default), export the trust bundle, server name,
+and token and port-forward the Service:
 
 ```bash
-kubectl -n ate-env port-forward svc/ate-env-api 7777:7777
+kubectl get clustertrustbundles -l podcert.ate.dev/canarying=live \
+  --field-selector spec.signerName=servicedns.podcert.ate.dev/identity \
+  -o jsonpath='{range .items[*]}{.spec.trustBundle}{end}' > ca.pem
+kubectl -n ate-env port-forward svc/ate-env-api 7777:7777 &
+export SUBSTRATE_ENV_TLS_CA_FILE="${PWD}/ca.pem"
+export SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc
+export SUBSTRATE_ENV_AUTH_TOKEN="$(kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d)"
 ```
 
 Then create a client. A single `Client` multiplexes any number of
@@ -127,13 +135,16 @@ orchestration), create one client, share it, and close it on shutdown:
 ```python
 from ate_env_rl import Client
 
-client = Client("localhost:7777")
+client = Client("https://127.0.0.1:7777")
 try:
     env = await client.create("dev1")
     ...
 finally:
     await client.close()
 ```
+
+Against a plaintext deployment (`ate-env manifest --api-tls=off`), pass
+`Client("localhost:7777")` without the `SUBSTRATE_ENV_TLS_*` variables.
 
 `Client(...)` accepts `host:port`, an `http://` URL, an `https://` URL, or a
 gRPC target scheme such as `dns:///`. To manage the channel yourself (e.g.
@@ -397,6 +408,24 @@ instead of pooling it. A change made outside these methods is not seen by the
 handle, and a recycle pools that sandbox in the pool of its first policy:
 `Client.set_egress_policy` on the environment, and
 `handle.runtime.set_egress_policy`, which skips the handle.
+
+Recycling a handle (`SandboxFleet.recycle`, `AsyncSandboxFleet.recycle`,
+`SandboxHandle.recycle`, or `SandboxHandle.recycle_async`) also deletes the
+sandbox and records a `release` phase instead of pooling it after any guest
+call on the handle (`exec`, `write_file`, `read_file_bytes`, `initialize`,
+`check_egress`, and their `_async` forms) raises a sandbox-loss error:
+`SandboxUnavailableError` (including guest filesystem `INTERNAL` errors such
+as reading a directory or a failed open), `SandboxStartError` (including
+`no-capacity`), or on `check_egress` a `NotFoundError` or loss transport
+`RpcError` (`NOT_FOUND`, `UNAVAILABLE`, `INTERNAL`, `ABORTED`, `UNKNOWN`, or
+no status code; `DEADLINE_EXCEEDED` is excluded). The lost state is sticky for
+the lifetime of the handle: a later successful call does not clear it.
+`CommandStartError`, `SandboxProtocolError`, missing guest files
+(`FileNotFoundError`), command timeouts, and cancellations still allow pooling;
+call `release()` to discard a sandbox after those outcomes. Deleting a sandbox
+on recycle does not automatically refill the warm pool (call
+`set_pool_replicas` to restore target replicas), and a failed delete keeps the
+actor owned for teardown reap.
 
 `check_egress` resolves hostnames from inside the environment and returns one
 `EgressHostCheck` per hostname. `result == "nxdomain"` means that the policy

@@ -20,6 +20,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -37,6 +38,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/benchmarking/job"
 	"github.com/agent-substrate/env/internal/benchmarking/measure"
 	"github.com/agent-substrate/env/internal/benchmarking/schema"
@@ -197,7 +199,8 @@ func prewarmCmd(args []string, stdout, stderr io.Writer) error {
 	endpoint := fs.String("endpoint", "localhost:7777", "ate-env API address.")
 	atespace := fs.String("atespace", "ate-env", "Atespace.")
 	baseTemplate := fs.String("base-template", "default-template", "Base template.")
-	token := fs.String("token", "", "Optional bearer token for ate-env-api.")
+	token := fs.String("token", "", "Optional bearer token for ate-env-api. The value shows in ps output and shell history, thus prefer -auth-token-file.")
+	tokenFile := fs.String("auth-token-file", strings.TrimSpace(os.Getenv(authTokenFileEnv)), "File that holds the bearer token for ate-env-api, read again when it changes; surrounding whitespace is ignored. Defaults to $"+authTokenFileEnv+".")
 	tlsCAFile := fs.String("tls-ca-file", "", swebench.TLSCAFileUsage)
 	tlsServerName := fs.String("tls-server-name", "", swebench.TLSServerNameUsage)
 	dataset := fs.String("dataset", "", "Dataset JSONL path. Required.")
@@ -220,16 +223,23 @@ func prewarmCmd(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	tok, file, source, err := prewarmAuth(fs, *token, *tokenFile)
+	if err != nil {
+		return err
+	}
+	backend, err := swebench.NewEnvBackend(*endpoint, *atespace, *baseTemplate, 1, tok, swebench.WithTLSConfig(tlsCfg), swebench.WithAuthTokenFile(file))
+	if err != nil {
+		if file != "" && strings.Contains(err.Error(), file) {
+			return fmt.Errorf("%s: %w", source, err)
+		}
+		return err
+	}
+	defer backend.Close()
 	all, err := swebench.LoadDataset(*dataset)
 	if err != nil {
 		return err
 	}
 	refs := distinctImages(all, *images)
-	backend, err := swebench.NewEnvBackend(*endpoint, *atespace, *baseTemplate, 1, *token, swebench.WithTLSConfig(tlsCfg))
-	if err != nil {
-		return err
-	}
-	defer backend.Close()
 
 	eventsFile := *outPath
 	if eventsFile == "" && *destDir != "" {
@@ -273,6 +283,30 @@ func prewarmCmd(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// authTokenFileEnv holds the default of bench prewarm's -auth-token-file, as
+// for the ate-env CLI's --auth-token-file.
+const authTokenFileEnv = "SUBSTRATE_ENV_AUTH_TOKEN_FILE"
+
+// prewarmAuth returns either the token or the token file of bench prewarm's
+// client, and the flag or variable that named the file. An explicit -token
+// or -auth-token-file wins over $SUBSTRATE_ENV_AUTH_TOKEN_FILE, and the two
+// flags together are an error.
+func prewarmAuth(fs *flag.FlagSet, token, tokenFile string) (tok, file, source string, err error) {
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	switch {
+	case set["token"] && set["auth-token-file"]:
+		return "", "", "", errors.New("-token and -auth-token-file cannot be used together")
+	case set["token"]:
+		return token, "", "", nil
+	case set["auth-token-file"] && tokenFile == "":
+		return "", "", "", errors.New("-auth-token-file must not be empty")
+	case set["auth-token-file"]:
+		return "", tokenFile, "-auth-token-file", nil
+	}
+	return "", tokenFile, authTokenFileEnv, nil
 }
 
 // distinctImages returns the first n distinct images of the dataset, in
@@ -591,6 +625,7 @@ func measureCmd(args []string, stderr io.Writer) error {
 	outPath := fs.String("out", "", "Output measurements.json path (defaults to <dest>/measurements.json or measurements.json).")
 	k8sCollect := fs.Bool("k8s", false, "Collect Kubernetes node/pod/metrics.k8s.io and Substrate telemetry.")
 	ateEndpoint := fs.String("ate-endpoint", "", "Optional Substrate ate-api gRPC endpoint for ListActors/GetActorTemplate.")
+	ateapiTLS := addAteapiTLSFlags(fs)
 	atespace := fs.String("atespace", "ate-env", "Substrate atespace for K8s/actor telemetry.")
 	baseTemplate := fs.String("base-template", "default-template", "Base actor template name.")
 	clusterName := fs.String("cluster", "", "Optional cluster name override for system_description.json.")
@@ -611,6 +646,10 @@ func measureCmd(args []string, stderr io.Writer) error {
 	fs.Var(&pluginMetrics, "plugin-metric", "Ad-hoc log/JSONL regex metric extractor in name=glob:regex format (repeatable).")
 	fs.Var(&pluginCmds, "plugin-cmd", "Ad-hoc diagnostic command plugin in name=cmd format (repeatable).")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	ateTLS, err := ateapiTLS.config(fs, *ateEndpoint)
+	if err != nil {
 		return err
 	}
 	if *restoreLog == "" && *restoreTimings != "" {
@@ -718,6 +757,10 @@ func measureCmd(args []string, stderr io.Writer) error {
 	} else if *windowStart != "" || *windowEnd != "" {
 		return errors.New("-window-start and -window-end require -prom-url")
 	}
+	var onATEError func(error)
+	if *ateEndpoint != "" && ateapiTLS.verifies() {
+		onATEError = func(err error) { fmt.Fprintf(stderr, "measure: ate-endpoint: %v\n", err) }
+	}
 	req := measure.CollectRequest{
 		RunID:             *runID,
 		DestDir:           *destDir,
@@ -735,6 +778,8 @@ func measureCmd(args []string, stderr io.Writer) error {
 			Atespace:     *atespace,
 			BaseTemplate: *baseTemplate,
 			ATEEndpoint:  *ateEndpoint,
+			ATETLSConfig: ateTLS,
+			OnATEError:   onATEError,
 			Kube:         measureKubeRunner,
 		},
 		Plugins: plugins,
@@ -827,9 +872,61 @@ func measureWindow(destDir, startFlag, endFlag string) (time.Time, time.Time, er
 	return start, end, nil
 }
 
+// ateapiTLSFlags are the flags of bench measure and bench reap for the TLS
+// of their connection to Substrate's control plane. They match the flags of
+// swebench-loader run -access direct.
+type ateapiTLSFlags struct {
+	caFile, serverName *string
+	skipVerify         *bool
+}
+
+func addAteapiTLSFlags(fs *flag.FlagSet) ateapiTLSFlags {
+	return ateapiTLSFlags{
+		caFile:     fs.String("ateapi-ca-file", "", "PEM trust bundle that signs the control plane's serving certificate (the servicedns bundle), with -ate-endpoint. Set, the connection verifies that certificate for -ateapi-server-name instead of skipping verification. The file is re-read when it changes, so a rotated CA needs no restart."),
+		serverName: fs.String("ateapi-server-name", ate.DefaultControlServerName, "Name the control plane's serving certificate must carry, whatever address -ate-endpoint dials; used with -ateapi-ca-file."),
+		skipVerify: fs.Bool("ateapi-skip-verify", true, "Skip TLS certificate verification on the connection to -ate-endpoint; ignored with -ateapi-ca-file, and an error when set to true next to it."),
+	}
+}
+
+// verifies reports whether the flags enable TLS certificate verification
+// against a trust bundle or the system roots.
+func (f ateapiTLSFlags) verifies() bool {
+	return *f.caFile != "" || !*f.skipVerify
+}
+
+// config returns the TLS configuration of the connection to endpoint: the one
+// of ate.ControlTLSConfig with -ateapi-ca-file, and otherwise one that follows
+// -ateapi-skip-verify. When endpoint is empty, any explicit -ateapi-* flag is
+// an error, and otherwise config returns nil.
+func (f ateapiTLSFlags) config(fs *flag.FlagSet, endpoint string) (*tls.Config, error) {
+	if endpoint == "" {
+		var set string
+		fs.Visit(func(fl *flag.Flag) {
+			switch fl.Name {
+			case "ateapi-ca-file", "ateapi-server-name", "ateapi-skip-verify":
+				if set == "" {
+					set = "-" + fl.Name
+				}
+			}
+		})
+		if set != "" {
+			return nil, fmt.Errorf("control plane TLS: %s requires -ate-endpoint", set)
+		}
+		return nil, nil
+	}
+	cfg, err := ate.ControlTLSConfig(fs, "ateapi-skip-verify", *f.caFile, *f.serverName)
+	if err != nil {
+		return nil, fmt.Errorf("control plane TLS: %w", err)
+	}
+	if cfg == nil {
+		cfg = &tls.Config{InsecureSkipVerify: *f.skipVerify}
+	}
+	return cfg, nil
+}
+
 // dialReaper opens the server-queried reaper reapCmd uses; tests replace it.
-var dialReaper = func(endpoint string) (sut.LiveResourceListerDeleter, func() error, error) {
-	reaper, closeFn, err := sut.DialATEClusterReaper(endpoint)
+var dialReaper = func(endpoint string, tlsConfig *tls.Config) (sut.LiveResourceListerDeleter, func() error, error) {
+	reaper, closeFn, err := sut.DialATEClusterReaper(endpoint, tlsConfig)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -840,6 +937,7 @@ func reapCmd(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("reap", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	ateEndpoint := fs.String("ate-endpoint", "", "Substrate ate-api endpoint for server-queried reap.")
+	ateapiTLS := addAteapiTLSFlags(fs)
 	atespace := fs.String("atespace", "ate-env", "Atespace to reap.")
 	prefix := fs.String("prefix", "", "Run ID prefix to reap.")
 	timeout := fs.Duration("timeout", 2*time.Minute, "Reap timeout.")
@@ -848,11 +946,15 @@ func reapCmd(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	tlsConfig, err := ateapiTLS.config(fs, *ateEndpoint)
+	if err != nil {
+		return err
+	}
 	if *ateEndpoint == "" {
 		fmt.Fprintf(stdout, "reap: no -ate-endpoint specified, 0 remaining\n")
 		return nil
 	}
-	reaper, closeFn, err := dialReaper(*ateEndpoint)
+	reaper, closeFn, err := dialReaper(*ateEndpoint, tlsConfig)
 	if err != nil {
 		return err
 	}

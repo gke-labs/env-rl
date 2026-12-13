@@ -50,6 +50,7 @@
 #       --ateapi-ca-file P       CA PEM bundle verifying ateapi TLS for api.ate-system.svc in --client go-direct (env: ATEAPI_CA_FILE)
 #       --auth-token-file P      Bearer token file for ate-env-api in local mode (env: AUTH_TOKEN_FILE)
 #       --api-service NAME       In-cluster ate-env-api Service name (env: API_SERVICE; default: ate-env-api)
+#       --api-tls MODE           --api-tls of the ate-env manifest behind in-cluster Jobs: podcert (https:// + servicedns bundle) or off (plaintext) (env: API_TLS; default: podcert)
 #       --python-bin PATH        Python interpreter for local --client python runs (env: PYTHON_BIN; default: python3)
 #       --python-image IMAGE     Prebuilt image for in-cluster --client python Jobs (env: PYTHON_LOADER_IMAGE)
 #       --r2e-dataset PATH       R2E-Gym JSONL manifest path (env: R2E_DATASET; required)
@@ -90,7 +91,7 @@
 set -o errexit -o nounset -o pipefail
 
 usage() {
-  sed -n '17,89p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '17,90p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 require_arg() {
@@ -146,6 +147,7 @@ CLI_ATEAPI_TOKEN_FILE=""
 CLI_ATEAPI_CA_FILE=""
 CLI_AUTH_TOKEN_FILE=""
 CLI_API_SERVICE=""
+CLI_API_TLS=""
 CLI_PYTHON_BIN=""
 CLI_PYTHON_IMAGE=""
 CLI_COLLECT_TELEMETRY=""
@@ -364,6 +366,15 @@ while (( $# > 0 )); do
       ;;
     --api-service=*)
       CLI_API_SERVICE="${1#*=}"
+      shift
+      ;;
+    --api-tls)
+      require_arg "$1" "${2:-}"
+      CLI_API_TLS="$2"
+      shift 2
+      ;;
+    --api-tls=*)
+      CLI_API_TLS="${1#*=}"
       shift
       ;;
     --python-bin)
@@ -947,6 +958,10 @@ MAX_API_ERRORS="${MAX_API_ERRORS:-30}"
 
 # shellcheck source=benchmarking/swebench/bundle-telemetry.sh
 source "${ROOT}/benchmarking/swebench/bundle-telemetry.sh"
+# shellcheck source=benchmarking/swebench/api-tls.sh
+source "${ROOT}/benchmarking/swebench/api-tls.sh"
+API_TLS="${CLI_API_TLS:-${API_TLS:-podcert}}"
+api_tls_check "${API_TLS}" || exit 2
 
 GCS_BENCHMARK_BUCKET="${CLI_GCS_BUCKET:-${GCS_BENCHMARK_BUCKET:-}}"
 if [[ -n "${GCS_BENCHMARK_BUCKET}" ]]; then
@@ -1763,6 +1778,10 @@ apply_loader_job() {
   local args_json="$3"
   local command_json="$4"
   local creds_secret="$5"
+  # api_ca: empty mounts no trust bundle; mount projects the servicedns bundle
+  # at API_TLS_CA_FILE for the Go loader's -tls-ca-file; env also points
+  # SUBSTRATE_ENV_TLS_CA_FILE at it for the Python client of run_fleet_bench.py.
+  local api_ca="${6:-}"
   local loader_env=""
   local cmd_line=""
   local extra_volumes=""
@@ -1781,6 +1800,10 @@ apply_loader_job() {
                 secretKeyRef:
                   name: ${auth_sec_json}
                   key: token")
+  fi
+  if [[ "${api_ca}" == "env" ]]; then
+    env_lines+=("            - name: SUBSTRATE_ENV_TLS_CA_FILE
+              value: $(json_encode_str "${API_TLS_CA_FILE}")")
   fi
   if [[ "${ENABLE_TRACING}" == "1" && -n "${OTEL_EXPORTER_OTLP_ENDPOINT}" ]]; then
     local otlp_ep_json
@@ -1811,6 +1834,11 @@ ${env_lines[*]}"
     extra_mounts="            - name: direct-creds
               mountPath: /var/run/ate-direct-creds
               readOnly: true"
+  fi
+  if [[ -n "${api_ca}" ]]; then
+    local nl=$'\n'
+    extra_volumes+="${extra_volumes:+${nl}}$(api_tls_volume)"
+    extra_mounts+="${extra_mounts:+${nl}}$(api_tls_mount)"
   fi
 
   kc -n "${NAMESPACE}" delete job "${job_name}" --ignore-not-found --wait=true >/dev/null
@@ -2190,11 +2218,16 @@ run_in_cluster_arm_shards() {
   local image=""
   local command_json=""
   local creds_secret=""
+  local api_ep api_ca=""
+  api_ep="$(api_endpoint "${API_SERVICE}" "${NAMESPACE}" "${API_TLS}")"
   local swe_json=""
   local r2e_json=""
 
   if [[ "${arm_client}" == "python" ]]; then
     ensure_python_loader_image
+    if [[ "${API_TLS}" == "podcert" ]]; then
+      api_ca="env"
+    fi
     image="${BUILT_PYTHON_IMAGE}"
     render_python_plans "${arm_dir}/plans" "${swe_traj}" "${r2e_traj}" "${swe_fanout}" "${r2e_fanout}"
 
@@ -2205,7 +2238,7 @@ run_in_cluster_arm_shards() {
     arm_label_args_python "${arm_client}" "${arm_name}"
 
     local -a swe_args=(
-      "--endpoint=${API_SERVICE}.${NAMESPACE}.svc:7777"
+      "--endpoint=${api_ep}"
       "--rendered-plan=/work/plan.json"
       "--run-id=${swe_run}"
       "--width=${swe_width}"
@@ -2229,7 +2262,7 @@ run_in_cluster_arm_shards() {
     fi
 
     local -a r2e_args=(
-      "--endpoint=${API_SERVICE}.${NAMESPACE}.svc:7777"
+      "--endpoint=${api_ep}"
       "--rendered-plan=/work/plan.json"
       "--run-id=${r2e_run}"
       "--width=${r2e_width}"
@@ -2297,7 +2330,11 @@ run_in_cluster_arm_shards() {
         creds_secret="${DIRECT_CREDS_SECRET}"
       fi
     else
-      cluster_backend_args+=("-access=ate-env-api" "-endpoint=${API_SERVICE}.${NAMESPACE}.svc:7777")
+      cluster_backend_args+=("-access=ate-env-api" "-endpoint=${api_ep}")
+      if [[ "${API_TLS}" == "podcert" ]]; then
+        cluster_backend_args+=("-tls-ca-file=${API_TLS_CA_FILE}")
+        api_ca="mount"
+      fi
     fi
 
     mode_args_for_go "${cur_mode}" "${swe_fanout}" "${SWE_IMAGES}" "${swe_width}" "${arm_strategy}"
@@ -2366,8 +2403,8 @@ run_in_cluster_arm_shards() {
     r2e_json="$(json_encode_args "${r2e_args[@]}")"
   fi
 
-  apply_loader_job "${SWE_JOB}" "${image}" "${swe_json}" "${command_json}" "${creds_secret}"
-  apply_loader_job "${R2E_JOB}" "${image}" "${r2e_json}" "${command_json}" "${creds_secret}"
+  apply_loader_job "${SWE_JOB}" "${image}" "${swe_json}" "${command_json}" "${creds_secret}" "${api_ca}"
+  apply_loader_job "${R2E_JOB}" "${image}" "${r2e_json}" "${command_json}" "${creds_secret}" "${api_ca}"
 
   # Each plan goes in as soon as its own pod is up: the loader's wait for it
   # must not also cover the other pod's start.

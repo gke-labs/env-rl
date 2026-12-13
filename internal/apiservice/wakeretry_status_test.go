@@ -394,3 +394,21 @@ func TestFastPathUnavailableStateErrCappedByWakeBudget(t *testing.T) {
 func TestFastPathUnavailableStateErrCappedByStateReadCap(t *testing.T) {
 	assertFastPathStateReadBound(t, 5*time.Second, 500*time.Millisecond, 500*time.Millisecond, "WakeStateReadCap")
 }
+
+// TestWF19WaitWithContextCancelsImmediately checks WF-19: waitWithContext
+// unblocks as soon as the caller context ends rather than sleeping for the
+// full backoff duration.
+func TestWF19WaitWithContextCancelsImmediately(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		err := waitWithContext(ctx, time.Hour)
+		if status.Code(err) != codes.DeadlineExceeded {
+			t.Fatalf("waitWithContext = %v, want DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(start); elapsed != 5*time.Millisecond {
+			t.Fatalf("elapsed = %s, want 5ms", elapsed)
+		}
+	})
+}

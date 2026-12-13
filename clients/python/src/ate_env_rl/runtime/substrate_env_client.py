@@ -24,8 +24,6 @@ from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import timedelta
 from typing import Any
 
-import grpc
-
 from ..client import Client as AteClient
 from ..config import TracerConfig
 from ..env import Env as AteEnv
@@ -40,6 +38,8 @@ from ..errors import (
     SandboxProtocolError,
     SandboxStartError,
     SandboxUnavailableError,
+    _is_environment_not_found,
+    _rpc_infra_error,
 )
 from ..loop_runner import LoopRunner
 from ..types import (
@@ -75,21 +75,11 @@ def guest_infra_error(e: Exception, env_id: str) -> InfrastructureError:
         # FailedPreconditionError.
         return SandboxProtocolError(str(e), sandbox_id=env_id)
     if isinstance(e, NotFoundError):
-        msg = str(e).lower()
-        if "environment" in msg or "actor" in msg:
+        if _is_environment_not_found(e):
             return SandboxUnavailableError(str(e), sandbox_id=env_id)
         return CommandStartError(str(e), sandbox_id=env_id)
     if isinstance(e, RpcError):
-        status_name = f"grpc {e.code.name}" if e.code else "grpc RpcError"
-        if e.code in (
-            grpc.StatusCode.NOT_FOUND,
-            grpc.StatusCode.UNAVAILABLE,
-            grpc.StatusCode.DEADLINE_EXCEEDED,
-            grpc.StatusCode.INTERNAL,
-            grpc.StatusCode.ABORTED,
-        ):
-            return SandboxUnavailableError(str(e), sandbox_id=env_id, status=status_name)
-        return SandboxProtocolError(str(e), sandbox_id=env_id, status=status_name)
+        return _rpc_infra_error(e, env_id)
     return InfrastructureError(str(e), sandbox_id=env_id)
 
 
@@ -369,8 +359,10 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
             raise self._own(e)
         except InvalidArgumentError as e:
             raise SandboxProtocolError(str(e), sandbox_id=self.env_id) from e
-        except (NotFoundError, RpcError) as e:
+        except NotFoundError as e:
             raise SandboxUnavailableError(str(e), sandbox_id=self.env_id) from e
+        except RpcError as e:
+            raise _rpc_infra_error(e, self.env_id) from e
         except Exception as e:
             raise InfrastructureError(str(e), sandbox_id=self.env_id) from e
 
@@ -384,12 +376,14 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
             return await self.env.read_file_bytes(path)
         except SandboxStartError as e:
             raise self._own(e)
-        except NotFoundError:
-            raise FileNotFoundError(f"File not found in sandbox: {path}")
+        except NotFoundError as e:
+            if _is_environment_not_found(e):
+                raise SandboxUnavailableError(str(e), sandbox_id=self.env_id) from e
+            raise FileNotFoundError(f"File not found in sandbox: {path}") from e
         except InvalidArgumentError as e:
             raise SandboxProtocolError(str(e), sandbox_id=self.env_id) from e
         except RpcError as e:
-            raise SandboxUnavailableError(str(e), sandbox_id=self.env_id) from e
+            raise _rpc_infra_error(e, self.env_id) from e
         except Exception as e:
             raise InfrastructureError(str(e), sandbox_id=self.env_id) from e
 

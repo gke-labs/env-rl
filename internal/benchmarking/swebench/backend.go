@@ -228,6 +228,13 @@ func WithTLSConfig(cfg *tls.Config) EnvBackendOption {
 	return func(b *EnvBackend) { b.tlsConfig = cfg }
 }
 
+// WithAuthTokenFile sends the trimmed content of path as the bearer token
+// and reads it again when the file changes (env.ClientOptions.AuthTokenFile).
+// With a non-empty authToken it is an error at construction.
+func WithAuthTokenFile(path string) EnvBackendOption {
+	return func(b *EnvBackend) { b.authTokenFile = path }
+}
+
 // The usage of -tls-ca-file and -tls-server-name, the TLS flags of the
 // client of ate-env-api in swebench-loader and bench prewarm.
 const (
@@ -270,11 +277,12 @@ func WithPlacement(plan *schema.ImagePlacement) EnvBackendOption {
 // balances per connection, so one connection would put every task on one
 // API replica, and gRPC caps the concurrent streams on a connection.
 type EnvBackend struct {
-	client       *env.Client
-	atespace     string
-	baseTemplate string
-	deletes      deleteLimits
-	tlsConfig    *tls.Config
+	client        *env.Client
+	atespace      string
+	baseTemplate  string
+	deletes       deleteLimits
+	tlsConfig     *tls.Config
+	authTokenFile string
 
 	placement *schema.ImagePlacement
 	placeMu   sync.Mutex
@@ -443,7 +451,8 @@ func isRetryableDelete(err error) bool {
 // the task image as rootfs; the API derives and bakes one template per
 // distinct image on first use. A non-empty authToken is sent as the bearer
 // token on each call, for an ate-env-api that runs with -auth-token-file.
-// An https:// endpoint dials TLS (WithTLSConfig).
+// WithAuthTokenFile sends a token file instead. An https:// endpoint dials
+// TLS (WithTLSConfig).
 // Deletes retry the errors a rate-limited bucket surfaces and, with
 // WithDeleteRate, are capped per second.
 func NewEnvBackend(endpoint, atespace, baseTemplate string, connections int, authToken string, opts ...EnvBackendOption) (*EnvBackend, error) {
@@ -454,7 +463,7 @@ func NewEnvBackend(endpoint, atespace, baseTemplate string, connections int, aut
 	for _, opt := range opts {
 		opt(b)
 	}
-	c, err := env.NewClient(env.ClientOptions{Endpoint: endpoint, AuthToken: authToken, Connections: connections, TLSConfig: b.tlsConfig})
+	c, err := env.NewClient(env.ClientOptions{Endpoint: endpoint, AuthToken: authToken, AuthTokenFile: b.authTokenFile, Connections: connections, TLSConfig: b.tlsConfig})
 	if err != nil {
 		return nil, err
 	}

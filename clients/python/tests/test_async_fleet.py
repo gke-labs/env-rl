@@ -14,13 +14,26 @@
 
 import asyncio
 
+import grpc
 import pytest
 
 from ate_env_rl.async_fleet import AsyncSandboxFleet
 from ate_env_rl.backend.base import BackendDriver
 from ate_env_rl.backend.mock import MockBackendDriver
 from ate_env_rl.config import FLEET_OWNER_LABEL, FLEET_RUN_ID_LABEL, FleetConfig
-from ate_env_rl.errors import InvalidArgumentError, PreflightError, SandboxStartError
+from ate_env_rl.errors import (
+    START_FAILURE_CRASHED,
+    START_FAILURE_NO_CAPACITY,
+    CommandStartError,
+    InfrastructureError,
+    InvalidArgumentError,
+    NotFoundError,
+    PreflightError,
+    RpcError,
+    SandboxProtocolError,
+    SandboxStartError,
+    SandboxUnavailableError,
+)
 from ate_env_rl.runtime.mock import MockRuntimeHook
 from ate_env_rl.types import (
     EgressPolicy,
@@ -648,3 +661,345 @@ async def test_fl74_async_teardown_spares_sibling_owner(fake_stack):
         await fb.teardown()
         await fb.close_async()
         await fa.close_async()
+
+
+async def test_fl58_async_recycle_deletes_after_sandbox_loss_error(
+    fake_stack, monkeypatch, lifecycle_rpc_spy, phase_recorder
+):
+    """FL-58: AsyncSandboxFleet.recycle and recycle_async delete after loss; healthy errors pool."""
+    client, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+    fleet = _async_fleet(client)
+    phases = phase_recorder(fleet.observer)
+
+    try:
+        # 1. exec_async -> SandboxUnavailableError while actor is RUNNING, via fleet.recycle.
+        h1 = await fleet.acquire(Task(id="a-exec", image=POL_IMG))
+        fakes.processes.start_failure = (grpc.StatusCode.UNAVAILABLE, "guest unreachable", "")
+        with pytest.raises(SandboxUnavailableError):
+            await h1.exec_async("echo hi")
+        fakes.processes.start_failure = None
+
+        suspends.clear()
+        deletes.clear()
+        phases.clear()
+        await fleet.recycle(h1)
+        assert phases == ["release"]
+        assert suspends == []
+        assert deletes == [h1.sandbox_id]
+        assert ("ate-env", h1.sandbox_id) not in fakes.environments.environments
+        assert fleet.pool_size(POL_IMG) == 0
+
+        # 2. write_file_async -> SandboxStartError while actor is RUNNING, via h.recycle_async.
+        h2 = await fleet.acquire(Task(id="a-write", image=POL_IMG))
+        fakes.filesystem.start_failure = (
+            grpc.StatusCode.UNAVAILABLE,
+            "guest crashed",
+            START_FAILURE_CRASHED,
+        )
+        with pytest.raises(SandboxStartError):
+            await h2.write_file_async("/x", "data")
+        fakes.filesystem.start_failure = None
+
+        suspends.clear()
+        deletes.clear()
+        await h2.recycle_async()
+        assert suspends == []
+        assert deletes == [h2.sandbox_id]
+        assert ("ate-env", h2.sandbox_id) not in fakes.environments.environments
+        assert fleet.pool_size(POL_IMG) == 0
+
+        # 3. read_file_bytes_async -> SandboxStartError via fleet.recycle.
+        h3 = await fleet.acquire(Task(id="a-read", image=POL_IMG))
+        fakes.filesystem.start_failure = (
+            grpc.StatusCode.RESOURCE_EXHAUSTED,
+            "no capacity",
+            START_FAILURE_NO_CAPACITY,
+        )
+        with pytest.raises(SandboxStartError):
+            await h3.read_file_bytes_async("/x")
+        fakes.filesystem.start_failure = None
+
+        suspends.clear()
+        deletes.clear()
+        phases.clear()
+        await fleet.recycle(h3)
+        assert phases == ["release"]
+        assert suspends == []
+        assert deletes == [h3.sandbox_id]
+        assert ("ate-env", h3.sandbox_id) not in fakes.environments.environments
+        assert fleet.pool_size(POL_IMG) == 0
+
+        # 4. check_egress_async -> SandboxStartError, raw RpcError, and NotFoundError.
+        h4 = await fleet.acquire(Task(id="a-egress", image=POL_IMG))
+        fakes.environments.egress_start_failure = (
+            grpc.StatusCode.UNAVAILABLE,
+            "guest crashed",
+            START_FAILURE_CRASHED,
+        )
+        with pytest.raises(SandboxStartError):
+            await h4.check_egress_async(["pypi.org"])
+        fakes.environments.egress_start_failure = None
+
+        h4_unavail = await fleet.acquire(Task(id="a-egress-unavail", image=POL_IMG))
+        fakes.environments.egress_start_failure = (
+            grpc.StatusCode.UNAVAILABLE,
+            "guest unreachable",
+            "",
+        )
+        with pytest.raises(RpcError):
+            await h4_unavail.check_egress_async(["pypi.org"])
+
+        h4_unknown = await fleet.acquire(Task(id="a-egress-unknown", image=POL_IMG))
+        fakes.environments.egress_start_failure = (
+            grpc.StatusCode.UNKNOWN,
+            "unknown transport error",
+            "",
+        )
+        with pytest.raises(RpcError):
+            await h4_unknown.check_egress_async(["pypi.org"])
+        fakes.environments.egress_start_failure = None
+
+        h4_none = await fleet.acquire(Task(id="a-egress-none", image=POL_IMG))
+
+        async def _fail_none(*a, **kw):
+            raise RpcError("no code", None)
+
+        monkeypatch.setattr(h4_none.runtime, "check_egress_async", _fail_none)
+        with pytest.raises(RpcError):
+            await h4_none.check_egress_async(["pypi.org"])
+
+        h4_gone = await fleet.acquire(Task(id="a-egress-gone", image=POL_IMG))
+        fakes.environments.environments.pop(("ate-env", h4_gone.sandbox_id))
+        with pytest.raises(NotFoundError):
+            await h4_gone.check_egress_async(["pypi.org"])
+
+        h4_reworded = await fleet.acquire(Task(id="a-egress-reworded", image=POL_IMG))
+
+        async def _fail_reworded(*a, **kw):
+            raise NotFoundError("env x missing")
+
+        monkeypatch.setattr(h4_reworded.runtime, "check_egress_async", _fail_reworded)
+        with pytest.raises(NotFoundError):
+            await h4_reworded.check_egress_async(["pypi.org"])
+
+        egress_lost = (h4, h4_unavail, h4_unknown, h4_none, h4_gone, h4_reworded)
+        suspends.clear()
+        deletes.clear()
+        phases.clear()
+        await h4.recycle_async()
+        await fleet.recycle(h4_unavail)
+        await h4_unknown.recycle_async()
+        await fleet.recycle(h4_none)
+        await h4_gone.recycle_async()
+        await fleet.recycle(h4_reworded)
+        assert phases == ["release", "release", "release"]
+        assert suspends == []
+        assert deletes == [h.sandbox_id for h in egress_lost]
+        for h in egress_lost:
+            assert ("ate-env", h.sandbox_id) not in fakes.environments.environments
+        assert fleet.pool_size(POL_IMG) == 0
+
+        # 5. Healthy-sandbox errors, permission denied, deadlines, and cancellations still recycle.
+        h_cmd = await fleet.acquire(Task(id="a-cmd", image=POL_IMG))
+
+        async def _fail_cmd(*a, **kw):
+            raise CommandStartError("missing binary", sandbox_id=h_cmd.sandbox_id)
+
+        monkeypatch.setattr(h_cmd.runtime, "exec_async", _fail_cmd)
+        with pytest.raises(CommandStartError):
+            await h_cmd.exec_async(["missing-bin"])
+
+        h_proto = await fleet.acquire(Task(id="a-proto", image=POL_IMG))
+        with pytest.raises(SandboxProtocolError):
+            await h_proto.write_file_async("", "x")
+
+        h_perm = await fleet.acquire(Task(id="a-perm", image=POL_IMG))
+        with pytest.raises(InfrastructureError):
+            await h_perm.read_file_bytes_async("../x")
+
+        h_egress_deadline = await fleet.acquire(Task(id="a-egress-deadline", image=POL_IMG))
+        fakes.environments.egress_start_failure = (
+            grpc.StatusCode.DEADLINE_EXCEEDED,
+            "deadline exceeded",
+            "",
+        )
+        with pytest.raises(RpcError):
+            await h_egress_deadline.check_egress_async(["pypi.org"])
+        fakes.environments.egress_start_failure = None
+
+        h_cancel = await fleet.acquire(Task(id="a-cancel", image=POL_IMG))
+
+        async def _fail_cancel(*a, **kw):
+            raise asyncio.CancelledError("cancelled")
+
+        monkeypatch.setattr(h_cancel.runtime, "read_file_bytes_async", _fail_cancel)
+        with pytest.raises(asyncio.CancelledError):
+            await h_cancel.read_file_bytes_async("/x")
+
+        suspends.clear()
+        deletes.clear()
+        phases.clear()
+        await fleet.recycle(h_cmd)
+        await h_proto.recycle_async()
+        await fleet.recycle(h_perm)
+        await h_egress_deadline.recycle_async()
+        await fleet.recycle(h_cancel)
+        expected = [
+            h_cmd.sandbox_id,
+            h_proto.sandbox_id,
+            h_perm.sandbox_id,
+            h_egress_deadline.sandbox_id,
+            h_cancel.sandbox_id,
+        ]
+        assert phases == ["recycle", "recycle", "recycle"]
+        assert suspends == expected
+        assert deletes == []
+        assert fleet.pool_size(POL_IMG) == len(expected)
+        for sid in expected:
+            assert ("ate-env", sid) in fakes.environments.environments
+    finally:
+        await fleet.teardown()
+        await fleet.close_async()
+
+
+async def test_fl58_async_read_file_bytes_env_not_found_deletes_and_missing_file_recycles(
+    fake_stack, lifecycle_rpc_spy, phase_recorder
+):
+    """FL-58: read_file_bytes_async maps env NotFoundError to SandboxUnavailableError and deletes on recycle, while missing guest files (including paths containing actor or environment) still raise FileNotFoundError and recycle."""
+    client, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+    fleet = _async_fleet(client)
+    phases = phase_recorder(fleet.observer)
+
+    try:
+        h_deleting = await fleet.acquire(Task(id="a-read-deleting", image=POL_IMG))
+        h_deleted = await fleet.acquire(Task(id="a-read-deleted", image=POL_IMG))
+        h_actor = await fleet.acquire(Task(id="a-read-actor", image=POL_IMG))
+        h_prefixed = await fleet.acquire(Task(id="a-read-prefixed", image=POL_IMG))
+        h_missing = await fleet.acquire(Task(id="a-read-missing", image=POL_IMG))
+        h_missing_handle = await fleet.acquire(Task(id="a-read-missing-h", image=POL_IMG))
+        h_actor_path_fake = await fleet.acquire(Task(id="a-read-actor-fake", image=POL_IMG))
+        h_env_path_fake = await fleet.acquire(Task(id="a-read-env-fake", image=POL_IMG))
+        h_actor_path_guest = await fleet.acquire(Task(id="a-read-actor-guest", image=POL_IMG))
+        h_env_path_guest = await fleet.acquire(Task(id="a-read-env-guest", image=POL_IMG))
+
+        fakes.filesystem.start_failure = (
+            grpc.StatusCode.NOT_FOUND,
+            f"environment ate-env/{h_deleting.sandbox_id} is being deleted",
+            "",
+        )
+        with pytest.raises(SandboxUnavailableError) as deleting_exc:
+            await h_deleting.read_file_bytes_async("/a.txt")
+        assert deleting_exc.value.sandbox_id == h_deleting.sandbox_id
+        assert deleting_exc.value.retryable is True
+        assert isinstance(deleting_exc.value.__cause__, NotFoundError)
+
+        fakes.filesystem.start_failure = (
+            grpc.StatusCode.NOT_FOUND,
+            f'environment "{h_deleted.sandbox_id}" not found',
+            "",
+        )
+        with pytest.raises(SandboxUnavailableError) as deleted_exc:
+            await h_deleted.read_file_bytes_async("/a.txt")
+        assert deleted_exc.value.sandbox_id == h_deleted.sandbox_id
+        assert deleted_exc.value.retryable is True
+        assert isinstance(deleted_exc.value.__cause__, NotFoundError)
+
+        fakes.filesystem.start_failure = (
+            grpc.StatusCode.NOT_FOUND,
+            f"actor ate-env/{h_actor.sandbox_id} not found",
+            "",
+        )
+        with pytest.raises(SandboxUnavailableError) as actor_exc:
+            await h_actor.read_file_bytes_async("/a.txt")
+        assert actor_exc.value.sandbox_id == h_actor.sandbox_id
+        assert actor_exc.value.retryable is True
+        assert isinstance(actor_exc.value.__cause__, NotFoundError)
+
+        fakes.filesystem.start_failure = (
+            grpc.StatusCode.NOT_FOUND,
+            f'not found: actor "{h_prefixed.sandbox_id}" not found',
+            "",
+        )
+        with pytest.raises(SandboxUnavailableError) as prefixed_exc:
+            await h_prefixed.read_file_bytes_async("/a.txt")
+        assert prefixed_exc.value.sandbox_id == h_prefixed.sandbox_id
+        assert prefixed_exc.value.retryable is True
+        assert isinstance(prefixed_exc.value.__cause__, NotFoundError)
+
+        # Real guest format (guest/filesystem/service.go) with actor/environment in path.
+        fakes.filesystem.start_failure = (
+            grpc.StatusCode.NOT_FOUND,
+            'file "/src/actor_critic.py" not found',
+            "",
+        )
+        with pytest.raises(FileNotFoundError):
+            await h_actor_path_guest.read_file_bytes_async("/src/actor_critic.py")
+
+        fakes.filesystem.start_failure = (
+            grpc.StatusCode.NOT_FOUND,
+            'file "/app/environment.yml" not found',
+            "",
+        )
+        with pytest.raises(FileNotFoundError):
+            await h_env_path_guest.read_file_bytes_async("/app/environment.yml")
+        fakes.filesystem.start_failure = None
+
+        # FakeFileSystemService format (open <path>: no such file or directory).
+        with pytest.raises(FileNotFoundError):
+            await h_missing.read_file_bytes_async("/no-such-file.txt")
+        with pytest.raises(FileNotFoundError):
+            await h_missing_handle.read_file_bytes_async("/no-such-file.txt")
+        with pytest.raises(FileNotFoundError):
+            await h_actor_path_fake.read_file_bytes_async("/src/actor_critic.py")
+        with pytest.raises(FileNotFoundError):
+            await h_env_path_fake.read_file_bytes_async("/app/environment.yml")
+
+        suspends.clear()
+        deletes.clear()
+        phases.clear()
+
+        await fleet.recycle(h_deleting)
+        await h_deleted.recycle_async()
+        await fleet.recycle(h_actor)
+        await fleet.recycle(h_prefixed)
+        assert phases == ["release", "release", "release"]
+        assert suspends == []
+        assert deletes == [
+            h_deleting.sandbox_id,
+            h_deleted.sandbox_id,
+            h_actor.sandbox_id,
+            h_prefixed.sandbox_id,
+        ]
+        for h in (h_deleting, h_deleted, h_actor, h_prefixed):
+            assert ("ate-env", h.sandbox_id) not in fakes.environments.environments
+        assert fleet.pool_size(POL_IMG) == 0
+
+        suspends.clear()
+        deletes.clear()
+        phases.clear()
+
+        healthy_missing = (
+            h_missing,
+            h_missing_handle,
+            h_actor_path_fake,
+            h_env_path_fake,
+            h_actor_path_guest,
+            h_env_path_guest,
+        )
+        await fleet.recycle(h_missing)
+        await h_missing_handle.recycle_async()
+        await fleet.recycle(h_actor_path_fake)
+        await fleet.recycle(h_env_path_fake)
+        await fleet.recycle(h_actor_path_guest)
+        await fleet.recycle(h_env_path_guest)
+        assert phases == ["recycle", "recycle", "recycle", "recycle", "recycle"]
+        assert suspends == [h.sandbox_id for h in healthy_missing]
+        assert deletes == []
+        assert fleet.pool_size(POL_IMG) == len(healthy_missing)
+        for h in healthy_missing:
+            assert ("ate-env", h.sandbox_id) in fakes.environments.environments
+    finally:
+        await fleet.teardown()
+        await fleet.close_async()

@@ -215,11 +215,17 @@ ate-env manifest auth-secret | kubectl create -f -   # the caller token; create 
 ate-env manifest template --guest-image <guest-image> | kubectl-ate create actor-template -f -
 ```
 
-Try an environment. `ate-env-api` requires the token from the Secret:
+Try an environment. `ate-env-api` requires the token from the Secret, and serves TLS with a
+certificate for `ate-env-api.ate-env.svc` that the servicedns trust bundle signs:
 
 ```bash
 kubectl port-forward -n ate-env svc/ate-env-api 7777:7777 &
 export SUBSTRATE_ENV_AUTH_TOKEN="$(kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d)"
+kubectl get clustertrustbundles -l podcert.ate.dev/canarying=live \
+  --field-selector spec.signerName=servicedns.podcert.ate.dev/identity \
+  -o jsonpath='{range .items[*]}{.spec.trustBundle}{end}' > ca.pem
+export SUBSTRATE_ENV_API=https://127.0.0.1:7777 SUBSTRATE_ENV_TLS_CA_FILE="$PWD/ca.pem" \
+  SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc
 ate-env create dev1
 ate-env dev1 shell 'echo hello from $(hostname)'
 ate-env delete dev1
@@ -234,7 +240,8 @@ import os
 
 from ate_env_rl import FleetConfig, SandboxFleet, Task
 
-config = FleetConfig(endpoint="127.0.0.1:7777", auth_token=os.environ["SUBSTRATE_ENV_AUTH_TOKEN"])
+# The SUBSTRATE_ENV_TLS_* variables above set the trust bundle and the name.
+config = FleetConfig(endpoint="https://127.0.0.1:7777", auth_token=os.environ["SUBSTRATE_ENV_AUTH_TOKEN"])
 with SandboxFleet(config) as fleet:
     handle = fleet.acquire(Task(id="t1", image="docker.io/library/python@sha256:<digest>"))
     print(handle.exec(["python3", "-c", "print(6 * 7)"]).stdout)
@@ -528,17 +535,20 @@ environments and run commands in them.
 
 `ate-env manifest --api-tls` picks where the serving certificate of `ate-env-api` comes from:
 
-- `off` (the default) serves plaintext and passes `-insecure-plaintext`. The token travels in
-  clear text.
-- `podcert` projects a `servicedns.podcert.ate.dev/identity` PodCertificate for
+- `podcert` (the default) projects a `servicedns.podcert.ate.dev/identity` PodCertificate for
   `ate-env-api.<namespace>.svc` and passes it to `-tls-cert-file` and `-tls-key-file`. The kubelet
-  rotates it in place. It needs `--api-router-tls`, the default. The certificate names only
-  `ate-env-api.<namespace>.svc`: dial that name, or set the TLS server name to it. The hostname
-  form (`--port-proxy-host-suffix`) needs `--api-tls=secret` with a certificate for `*.<domain>`, or
-  a proxy in front.
+  rotates it in place. It needs `--api-router-tls`, the default: with `--api-router-tls=false`,
+  pass `--api-tls=off` or `secret`. The certificate names only `ate-env-api.<namespace>.svc`: in the
+  cluster, dial `https://ate-env-api.<namespace>.svc:7777`, or set the TLS server name to that name.
+  `ate-env-api.<namespace>:7777` fails the name check. The hostname form
+  (`--port-proxy-host-suffix`) needs `--api-tls=secret` with a certificate for `*.<domain>`, or a
+  proxy in front.
 - `secret` mounts the `kubernetes.io/tls` Secret that `--api-tls-secret` names, for example one that
   cert-manager writes, and passes `tls.crt` and `tls.key`. `ate-env-api` reloads them once the
   kubelet updates the files, within about a minute.
+- `off` serves plaintext and passes `-insecure-plaintext`. The token travels in clear text.
+  Plaintext clients (a bare `host:port` or `http://`) need it. Before this release, it was the
+  default.
 
 With `podcert` or `secret`, the readiness probe uses HTTPS. The clients dial TLS for an `https://`
 endpoint, with the system roots, and plaintext for `http://` or a bare `host:port`. To trust
@@ -550,7 +560,7 @@ on `swebench-loader` and `bench prewarm`. A TLS option with a plaintext endpoint
 credentials (Go `DialOptions`, Python `credentials`) still win.
 
 For the port-forward dev loop with `podcert`, write the servicedns trust bundle to `ca.pem` and name
-the Service in the TLS handshake:
+the Service in the TLS handshake, as the [quickstart](#quickstart) does:
 
 ```bash
 kubectl get clustertrustbundles -l podcert.ate.dev/canarying=live \
@@ -700,10 +710,13 @@ ate-env suspend dev1
 ate-env delete dev1
 ```
 
-Alternatively, interact with the environment over MCP:
+Alternatively, interact with the environment over MCP. The `curl` examples in this README reach the
+port-forward over TLS with the quickstart's `ca.pem`, and `--resolve` sends the Service's name. With
+`--api-tls=off`, use `localhost:7777` instead:
 
 ```bash
-curl -X POST localhost:7777/v1alpha/envs/dev1/mcp \
+curl --cacert ca.pem --resolve ate-env-api.ate-env.svc:7777:127.0.0.1 \
+     -X POST https://ate-env-api.ate-env.svc:7777/v1alpha/envs/dev1/mcp \
      -H "Authorization: Bearer $SUBSTRATE_ENV_AUTH_TOKEN" \
      -H "Content-Type: application/json" \
      -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell","arguments":{"command":"echo hi"}}}'
@@ -859,9 +872,9 @@ ate-env manifest --network-policy --network-policy-ingress-namespaces trainers \
 ate-env create np-check && ate-env delete np-check
 ```
 
-With `--api-tls` set to `podcert` or `secret`, pass `--api https://...` with `--tls-ca-file` and
-`--tls-server-name` (or set `SUBSTRATE_ENV_TLS_CA_FILE` and `SUBSTRATE_ENV_TLS_SERVER_NAME`), or run
-that create-and-delete check with the Go or Python client.
+`ate-env-api` serves TLS unless `--api-tls=off`: pass `--api https://...` with `--tls-ca-file` and
+`--tls-server-name` (or set `SUBSTRATE_ENV_TLS_CA_FILE` and `SUBSTRATE_ENV_TLS_SERVER_NAME`, as the
+[quickstart](#quickstart) does), or run that create-and-delete check with the Go or Python client.
 
 The command fails with `--api-router-tls=false`, whose plaintext router ports only the test fakes
 serve. The policy takes effect only where the network plugin enforces NetworkPolicy (for example GKE
@@ -916,7 +929,7 @@ without `egress_policy` the same rules, with no client change.
    default, and environments created after it is applied get none.
 
 3. Check that the server has the default. `ate-env server-info` then lists the feature
-   `default_egress_policy`. With `--api-tls` set to `podcert` or `secret`, pass `--api https://...`
+   `default_egress_policy`. Unless `--api-tls=off`, pass `--api https://...`
    with `--tls-ca-file` and `--tls-server-name` (or set `SUBSTRATE_ENV_TLS_CA_FILE` and
    `SUBSTRATE_ENV_TLS_SERVER_NAME`), or check it with the Go (`ServerInfo`) or Python
    (`server_info`) client.
@@ -1270,8 +1283,11 @@ namespace this manifest creates, with
 "ate-env manifest auth-secret | kubectl create -f -"; ate-env-api starts when
 the Secret exists. --insecure-no-auth deploys without the token.
 
-ate-env-api serves plaintext unless --api-tls is podcert or secret. Both
-serve TLS on --api-port, and the readiness probe uses HTTPS.
+ate-env-api serves TLS on --api-port with a podcert certificate for
+ate-env-api.<namespace>.svc (--api-tls=podcert, the default), or with a
+kubernetes.io/tls Secret (--api-tls=secret). Clients dial https:// and trust
+the servicedns ClusterTrustBundle or the Secret's CA. --api-tls=off serves
+plaintext.
 
 To generate the Substrate ActorTemplate manifest (for kubectl-ate), use
 the "template" subcommand: ate-env manifest template. To render WorkerPool
@@ -1299,7 +1315,7 @@ Flags:
       --api-port int32                              port the ate-env-api service listens on (default 7777)
       --api-replicas int32                          number of API service replicas (default 1)
       --api-router-tls                              mount the pod identity certificate and the servicedns trust bundle into ate-env-api and dial the atenet router's TLS listeners, the only ones Substrate serves since v0.6.0; the API's SPIFFE ID must then be in the router's --ingress-allowed-spiffe-ids. It also passes -ateapi-ca-file with that bundle, so ate-env-api verifies the control plane's certificate. Off, the API dials the plaintext addresses, which only the test fakes serve, and does not verify the control plane's certificate (default true)
-      --api-tls string                              where ate-env-api's serving certificate comes from: podcert projects a servicedns.podcert.ate.dev/identity certificate for <service>.<namespace>.svc (needs --api-router-tls), secret mounts the kubernetes.io/tls Secret of --api-tls-secret (cert-manager writes one), and off serves plaintext and passes -insecure-plaintext. With podcert or secret, clients must dial TLS and the readiness probe uses HTTPS (default "off")
+      --api-tls string                              where ate-env-api's serving certificate comes from: podcert (the default) projects a servicedns.podcert.ate.dev/identity certificate for <service>.<namespace>.svc (needs --api-router-tls), secret mounts the kubernetes.io/tls Secret of --api-tls-secret (cert-manager writes one), and off serves plaintext and passes -insecure-plaintext. With podcert or secret, clients must dial TLS and the readiness probe uses HTTPS (default "podcert")
       --api-tls-secret string                       kubernetes.io/tls Secret in --namespace whose tls.crt and tls.key ate-env-api serves with --api-tls=secret; ate-env-api reloads them when the kubelet updates the mounted files
       --ateom-image string                          alias for --worker-image, kept from before Substrate renamed ateom to ateworker
       --auth-token-secret string                    Kubernetes Secret (key 'token') mounted into ate-env-api; its value is the bearer token ate-env-api requires from callers. Create it with 'ate-env manifest auth-secret' (default "ate-env-api-token")
@@ -1439,18 +1455,20 @@ to 64 KiB, which it reads into memory first; behind a longer or chunked body the
 end. HTTP/2 has no such limit.
 
 ```bash
-curl -H 'X-Env-Id: dev1' -H 'X-Env-Port: 6000' \
-     -H "X-Env-Authorization: Bearer $SUBSTRATE_ENV_AUTH_TOKEN" localhost:7777/health
+curl --cacert ca.pem --resolve ate-env-api.ate-env.svc:7777:127.0.0.1 \
+     -H 'X-Env-Id: dev1' -H 'X-Env-Port: 6000' \
+     -H "X-Env-Authorization: Bearer $SUBSTRATE_ENV_AUTH_TOKEN" https://ate-env-api.ate-env.svc:7777/health
 ```
 
 Clients that cannot set headers, such as WebSocket clients and browsers, put the target in the path
 instead: `/v1alpha/envs/{id}/ports/{port}/...`, or `/v1alpha/atespaces/{atespace}/envs/{id}/ports/{port}/...`
 outside `ate-env`. The API strips that prefix and forwards the rest, so a client given
-`http://localhost:7777/v1alpha/envs/dev1/ports/6000` as its base URL works unchanged. WebSocket upgrades pass
+`https://ate-env-api.ate-env.svc:7777/v1alpha/envs/dev1/ports/6000` as its base URL works unchanged. WebSocket upgrades pass
 through each form; gRPC to the daemon is not supported yet.
 
 ```bash
-curl -H "Authorization: Bearer $SUBSTRATE_ENV_AUTH_TOKEN" localhost:7777/v1alpha/envs/dev1/ports/6000/health
+curl --cacert ca.pem --resolve ate-env-api.ate-env.svc:7777:127.0.0.1 \
+     -H "Authorization: Bearer $SUBSTRATE_ENV_AUTH_TOKEN" https://ate-env-api.ate-env.svc:7777/v1alpha/envs/dev1/ports/6000/health
 ```
 
 The path form reaches the daemon exactly as sent: a path without the trailing slash is the daemon's
@@ -1463,6 +1481,8 @@ goes to that port of that environment in `ate-env`, and `<port>-<id>.<atespace>.
 environment in another atespace. The API forwards the whole path and the query as sent. The port
 is the part before the first `-`, thus an id can hold `-`. The `Host` is read without its port and
 without regard to case. This is the shape of E2B's sandbox hosts.
+
+With `--api-tls=off` (or a TLS proxy in front), over the port-forward:
 
 ```bash
 curl -H "Authorization: Bearer $SUBSTRATE_ENV_AUTH_TOKEN" -H 'Host: 6000-dev1.ports.example' localhost:7777/health
@@ -1634,7 +1654,8 @@ Clients communicate with the MCP server at `/v1alpha/envs/{id}/mcp` using JSON-R
 #### Initialize
 
 ```bash
-curl -X POST localhost:7777/v1alpha/envs/dev1/mcp \
+curl --cacert ca.pem --resolve ate-env-api.ate-env.svc:7777:127.0.0.1 \
+     -X POST https://ate-env-api.ate-env.svc:7777/v1alpha/envs/dev1/mcp \
      -H "Authorization: Bearer $SUBSTRATE_ENV_AUTH_TOKEN" \
      -H "Content-Type: application/json" \
      -H "Accept: application/json, text/event-stream" \
@@ -1653,7 +1674,8 @@ curl -X POST localhost:7777/v1alpha/envs/dev1/mcp \
 #### List Tools (`tools/list`)
 
 ```bash
-curl -X POST localhost:7777/v1alpha/envs/dev1/mcp \
+curl --cacert ca.pem --resolve ate-env-api.ate-env.svc:7777:127.0.0.1 \
+     -X POST https://ate-env-api.ate-env.svc:7777/v1alpha/envs/dev1/mcp \
      -H "Authorization: Bearer $SUBSTRATE_ENV_AUTH_TOKEN" \
      -H "Content-Type: application/json" \
      -H "Accept: application/json, text/event-stream" \
@@ -1667,7 +1689,8 @@ curl -X POST localhost:7777/v1alpha/envs/dev1/mcp \
 #### Call Tool (`tools/call`)
 
 ```bash
-curl -X POST localhost:7777/v1alpha/envs/dev1/mcp \
+curl --cacert ca.pem --resolve ate-env-api.ate-env.svc:7777:127.0.0.1 \
+     -X POST https://ate-env-api.ate-env.svc:7777/v1alpha/envs/dev1/mcp \
      -H "Authorization: Bearer $SUBSTRATE_ENV_AUTH_TOKEN" \
      -H "Content-Type: application/json" \
      -H "Accept: application/json, text/event-stream" \
