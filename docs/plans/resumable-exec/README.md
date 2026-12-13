@@ -272,8 +272,10 @@ span through `in_handle_span`, also for the argv path of `exec_async`.
 failure to their caller, who passes offsets in (`RS-F`). The streamed `Run` still does not kill the
 process on a caller cancel. `exec_async` keeps its outer `timeout_s + 5` deadline: a suspend and
 wake that push the command past it still return `timed_out=True`, and only the argv path kills the
-process, with no timeout on the `kill()`. The resume makes `SandboxHandle.exec` survive a break, and
-the deadline still bounds it.
+process. That `kill()` waits through the same resume, so `exec_async` bounds it at 30 s: when the
+bound expires, it logs a warning and still returns `timed_out=True` (changed with #204, approved in
+its review). The resume makes `SandboxHandle.exec` survive a break, and the deadline still bounds
+it.
 
 ### Guest: bounded reads
 

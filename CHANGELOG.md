@@ -43,8 +43,9 @@ user needs to know across them.
   `SandboxStartError` and a closed client are not retried,
   `asyncio.CancelledError` always propagates, `exec_async` keeps its outer
   `timeout_s + 5` deadline, and `StartProcess` is still sent once. The
-  `kill()` that `exec_async` sends when that deadline fires has no timeout,
-  and its wait now resumes too. A reopen wakes a suspended environment, so a call without a
+  `kill()` that `exec_async` sends when that deadline fires now waits at
+  most 30 s, resumes included, then logs a warning and still returns
+  `timed_out=True`. A reopen wakes a suspended environment, so a call without a
   deadline can wait up to 11 wake budgets. A guest `NOT_FOUND` for the
   process raises the new `ProcessLostError`, a retryable
   `InfrastructureError` and `NotFoundError`, where `shell()` and `wait()`

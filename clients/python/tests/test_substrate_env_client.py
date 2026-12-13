@@ -290,3 +290,30 @@ async def test_exec_does_not_retry_start_process(fake_stack, fast_resume, comman
     assert res.stdout == "ab"
     assert fakes.processes.start_calls == 1
     assert len(fakes.processes.output_reqs) == 2
+
+
+async def test_exec_deadline_kill_is_bounded(fake_stack, monkeypatch, caplog):
+    """RS-26: when the outer deadline fires, the wait of the argv path's kill
+    is bounded, so exec_async returns timed_out with a warning even if the
+    kill's wait never answers."""
+    from ate_env_rl.runtime import substrate_env_client
+
+    client, fakes = fake_stack
+    await client.create("dev1")
+    monkeypatch.setattr(follow, "_BACKOFF_S", (10.0, 10.0))
+    monkeypatch.setattr(substrate_env_client, "_DEADLINE_KILL_BOUND_S", 0.2)
+    fakes.processes.next_procs.append(FakeProc(running_polls=10**9))
+    # The run's stream breaks; the kill's wait is held open with no headers.
+    fakes.processes.output_script = [{"end": _UNAVAILABLE}, {"end": {"hold": True}}]
+    rt = SubstrateEnvClientRuntime(client=client, env_id="dev1")
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    with caplog.at_level("WARNING", logger="ate_env_rl.runtime.substrate_env_client"):
+        # timeout_s=-4.9 leaves an outer deadline of 0.1 s. Without the bound
+        # the kill would wait forever; the test gives up after 5 s.
+        res = await asyncio.wait_for(rt.exec_async(["sleep", "100"], timeout_s=-4.9), 5)
+    assert res.timed_out and res.exit_code is None
+    assert loop.time() - began < 1.0
+    assert fakes.processes.procs["proc-1"].signals == [9]
+    assert len(fakes.processes.output_reqs) == 2
+    assert "gave up waiting for the kill" in caplog.text

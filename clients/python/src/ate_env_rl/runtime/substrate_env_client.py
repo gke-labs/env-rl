@@ -55,6 +55,10 @@ from .base import RuntimeGuestHook
 
 logger = logging.getLogger("ate_env_rl.runtime.substrate_env_client")
 
+# How long exec_async waits for the kill it sends once its outer deadline
+# fired, resumes of the kill's wait included, so it cannot run far past it.
+_DEADLINE_KILL_BOUND_S = 30.0
+
 
 def guest_infra_error(e: Exception, env_id: str) -> InfrastructureError:
     """The InfrastructureError exec_async raises for e, a failed guest call.
@@ -242,7 +246,15 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
             except (builtins.TimeoutError, asyncio.TimeoutError):
                 if active_proc is not None:
                     try:
-                        await active_proc.kill()
+                        await asyncio.wait_for(active_proc.kill(), _DEADLINE_KILL_BOUND_S)
+                    except (builtins.TimeoutError, asyncio.TimeoutError):
+                        logger.warning(
+                            "environment %s: gave up waiting for the kill of process %s "
+                            "after %gs past the exec deadline",
+                            self.env_id,
+                            active_proc.id,
+                            _DEADLINE_KILL_BOUND_S,
+                        )
                     except Exception:
                         pass
                 duration = time.monotonic() - t0
