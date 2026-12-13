@@ -42,9 +42,10 @@ type ShellRequest struct {
 
 	// Poll runs the command without holding a stream open while it runs:
 	// Run starts the process, polls its state with short calls (50 ms at
-	// first, doubling to 2 s), and reads its output in one call once it has
-	// exited. Use it for commands that can outlive the router's route
-	// timeout (five minutes by default). Ten consecutive Unavailable or
+	// first, doubling to 2 s), and reads its output once it has exited,
+	// reopening the read after a break as the streamed Run does. Use it
+	// for commands that can outlive the router's route timeout (five
+	// minutes by default). Ten consecutive Unavailable or
 	// DeadlineExceeded polls are tolerated; the eleventh fails the Run. If
 	// Run returns before the process has exited (ctx ends, a poll fails),
 	// it kills the process. False streams the output while the process
@@ -68,9 +69,10 @@ type ShellResponse struct {
 	ExitCode int `json:"exit_code"`
 
 	// Duration is the time from the start request to the process's exit,
-	// as the client measured it. With Poll it also holds the time until the
-	// poll that saw the exit, at most one poll interval (2 s), and not the
-	// read of the output after it.
+	// as the client measured it, including any time spent in a suspend, a
+	// wake or a reopen of the output stream. With Poll it also holds the
+	// time until the poll that saw the exit, at most one poll interval
+	// (2 s), and not the read of the output after it.
 	Duration time.Duration `json:"duration"`
 
 	// TimedOut reports that the guest killed the process because Timeout,

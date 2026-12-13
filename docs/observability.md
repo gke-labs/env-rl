@@ -138,7 +138,8 @@ span status of a call that fails with `Unknown`, `DeadlineExceeded`,
 message (otelgrpc), which can hold caller-supplied text such as an
 `x-env-id`. Client-only fields use `ate_env.*` (`ate_env.rootfs_image`,
 `ate_env.command.executable`, `ate_env.first_command`, `ate_env.exit_code`,
-`ate_env.timed_out`, `ate_env.file.path`, `ate_env.file.size`). The loader's
+`ate_env.timed_out`, `ate_env.file.path`, `ate_env.file.size`, and, on Go's `exec` span,
+`ate_env.output_resumes`, the reopens of a broken output stream). The loader's
 spans carry its own `run`, `env` and `instance`.
 
 ## Metrics

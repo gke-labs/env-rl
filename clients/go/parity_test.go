@@ -19,11 +19,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -289,6 +291,97 @@ func TestErrorMappingParity(t *testing.T) {
 	}
 }
 
+// RS-29: a streamed Run against each scripted vector of output_resume.json
+// opens StreamProcessOutput at the listed offsets and returns the output
+// and exit code, or an error of the listed kind. The Python client reads
+// the same file.
+func TestParityOutputResume(t *testing.T) {
+	var vectors []struct {
+		Name     string          `json:"name"`
+		Attempts []outputAttempt `json:"attempts"`
+		Want     struct {
+			Offsets  [][2]int64 `json:"offsets"`
+			Stdout   string     `json:"stdout"`
+			Stderr   string     `json:"stderr"`
+			ExitCode int        `json:"exit_code"`
+			Error    *struct {
+				Kind      string     `json:"kind"`
+				Code      codes.Code `json:"code"`
+				Retryable bool       `json:"retryable"`
+				Received  int64      `json:"received"`
+			} `json:"error"`
+		} `json:"want"`
+	}
+	readJSON(t, "output_resume.json", &vectors)
+	for _, v := range vectors {
+		t.Run(v.Name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f := &fakeProcesses{script: v.Attempts}
+			c := newFakeProcessClient(t, f, env.ClientOptions{})
+			f.mu.Lock()
+			f.onHold = func(end outputEnd) {
+				if end.Cancel {
+					cancel()
+				}
+				if end.Close {
+					_ = c.Close()
+				}
+			}
+			f.mu.Unlock()
+			res, err := c.Env("ate-env", "e1").Run(ctx, env.ShellRequest{Command: "x"})
+			_, reqs := f.snapshot()
+			wantOffsets(t, reqs, v.Want.Offsets...)
+
+			w := v.Want.Error
+			if w == nil {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if res.Stdout != v.Want.Stdout || res.Stderr != v.Want.Stderr || res.ExitCode != v.Want.ExitCode {
+					t.Fatalf("result %+v, want stdout %q, stderr %q, exit %d", res, v.Want.Stdout, v.Want.Stderr, v.Want.ExitCode)
+				}
+				return
+			}
+			if err == nil || res != nil {
+				t.Fatalf("Run = %+v, %v; want a %s error", res, err, w.Kind)
+			}
+			var se *env.StartError
+			var lost *env.ProcessLostError
+			isStart, isLost := errors.As(err, &se), errors.As(err, &lost)
+			var ok bool
+			switch w.Kind {
+			case "start_error":
+				ok = isStart
+			case "cancelled":
+				ok = errors.Is(err, context.Canceled)
+			case "client_closed":
+				ok = !errors.Is(err, context.Canceled) && !isStart
+			case "not_found":
+				ok = errors.Is(err, env.ErrNotFound) && !isLost
+			case "process_lost":
+				ok = isLost && lost.Received == w.Received && errors.Is(err, env.ErrNotFound)
+			case "invalid_argument":
+				ok = errors.Is(err, env.ErrInvalidArgument)
+			case "rpc":
+				ok = !isStart && !isLost && !errors.Is(err, env.ErrNotFound) && !errors.Is(err, env.ErrInvalidArgument)
+			default:
+				t.Fatalf("unknown error kind %q", w.Kind)
+			}
+			if !ok {
+				t.Errorf("Run error %v (%T) is not of kind %s", err, err, w.Kind)
+			}
+			// A cancel returns context.Canceled, which has no status.
+			if w.Kind != "cancelled" && status.Code(err) != w.Code {
+				t.Errorf("status.Code(%v) = %v, want %v", err, status.Code(err), w.Code)
+			}
+			if env.Retryable(err) != w.Retryable {
+				t.Errorf("Retryable(%v) = %v, want %v", err, env.Retryable(err), w.Retryable)
+			}
+		})
+	}
+}
+
 // AC-G7, AC-G10: the client registers every family of metric_families.json
 // with its help, labels in order and, for a histogram, buckets.
 func TestMetricFamiliesParity(t *testing.T) {
@@ -482,7 +575,8 @@ func TestSpansParity(t *testing.T) {
 
 	f := newTracingFixture(t)
 	storeOn(t, f.service) // set_environment_time_to_live needs the store
-	f.serveGuest(t, "traced")
+	breaker := &outputBreaker{Handler: f.serveGuest(t, "traced")}
+	f.router.Register("traced", breaker)
 	labels := map[string]string{"workload": "default-env", "ate-env/domain": "d0"}
 	f.control.AddWorker(fakecontrol.Worker("ate-system", "pool-d0", "node-1", labels, 8))
 	for _, space := range []string{"t-space", "x-space"} {
@@ -522,6 +616,10 @@ func TestSpansParity(t *testing.T) {
 			if ms, ok := v.Inputs["timeout_ms"].(float64); ok && ms > 0 {
 				timeout = time.Duration(ms) * time.Millisecond
 			}
+			// output_breaks fails that many StreamProcessOutput calls with
+			// Unavailable before they reach the guest (RS-42).
+			breaks, _ := v.Inputs["output_breaks"].(float64)
+			breaker.n.Store(int32(breaks))
 			var command []string
 			if val, ok := v.Inputs["command"].([]any); ok {
 				for _, c := range val {
@@ -669,4 +767,23 @@ func TestSpansParity(t *testing.T) {
 			}
 		})
 	}
+}
+
+// outputBreaker fails the next n StreamProcessOutput calls with a
+// trailers-only Unavailable, as Envoy answers a cut stream, before they
+// reach the guest Handler.
+type outputBreaker struct {
+	http.Handler
+	n atomic.Int32
+}
+
+func (b *outputBreaker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == ateenvv1alpha.ProcessService_StreamProcessOutput_FullMethodName && b.n.Add(-1) >= 0 {
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Grpc-Status", "14")
+		w.Header().Set("Grpc-Message", "injected%20break")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	b.Handler.ServeHTTP(w, r)
 }

@@ -76,28 +76,15 @@ func (e *Env) FindProcess(ctx context.Context, id string) (*ateenvv1alpha.Proces
 
 // Wait blocks until the process exits or ctx is done, and returns its final
 // state. It follows the output stream with offsets past the end of the
-// spool, so no output is transferred.
+// spool, so no output is transferred, and reopens the stream after a
+// transient failure, as Run does. If the guest no longer has the process,
+// it returns a *ProcessLostError. When ctx ends, it returns ctx.Err().
 func (p *Process) Wait(ctx context.Context) (*ateenvv1alpha.Process, error) {
-	stream, err := p.Output(ctx, &ateenvv1alpha.StreamProcessOutputRequest{
-		Follow:       true,
-		StdoutOffset: math.MaxInt64,
-		StderrOffset: math.MaxInt64,
-	})
-	if err != nil {
+	var out followedOutput
+	if err := p.followOutput(ctx, true, math.MaxInt64, &out); err != nil {
 		return nil, err
 	}
-	for {
-		msg, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			return nil, errors.New("env: output stream ended before the process exited")
-		}
-		if err != nil {
-			return nil, err
-		}
-		if exit := msg.GetExit(); exit != nil {
-			return exit, nil
-		}
-	}
+	return out.exit, nil
 }
 
 // Signal delivers sig to the process and its process group.
@@ -133,7 +120,9 @@ func (p *Process) Kill(ctx context.Context) (*ateenvv1alpha.Process, error) {
 // with an exit message once the process has exited and all output has been
 // delivered. Cancel ctx to stop early. Recv (and RecvMsg) returns io.EOF at
 // the end of the stream and otherwise the errors of every other call: a StartError when
-// the environment cannot start, an error wrapping a sentinel, ...
+// the environment cannot start, an error wrapping a sentinel, ... Output
+// does not reopen a broken stream: pass the bytes received so far as the
+// offsets of a new call to resume it.
 func (p *Process) Output(ctx context.Context, req *ateenvv1alpha.StreamProcessOutputRequest) (grpc.ServerStreamingClient[ateenvv1alpha.ProcessOutput], error) {
 	if req == nil {
 		req = &ateenvv1alpha.StreamProcessOutputRequest{}

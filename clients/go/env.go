@@ -149,17 +149,25 @@ func (e *Env) Shell(ctx context.Context, commandLine string) (*ShellResponse, er
 
 // Run executes `sh -c req.Command` inside the environment, feeds it
 // req.Stdin, and returns its buffered output and exit status once it exits.
-// By default it follows the output in one stream while the process runs;
-// with req.Poll it polls instead (see ShellRequest.Poll). For incremental
-// output or interactive input use StartProcess.
+// By default it follows the output while the process runs; with req.Poll it
+// polls instead (see ShellRequest.Poll). When the output stream breaks with
+// a transient failure, Run reopens it from the bytes it has received, so
+// the output has no gap and no repeated byte. It sends StartProcess once
+// and never retries it. If the guest no longer has the process, Run
+// returns a *ProcessLostError. For incremental output or interactive input
+// use StartProcess.
 func (e *Env) Run(ctx context.Context, req ShellRequest) (resp *ShellResponse, err error) {
 	ctx, span := e.startCommandSpan(ctx, opExec, executable(req.Command))
 	began := time.Now()
+	var resumes int
 	defer func() {
 		d := time.Since(began)
 		e.client.metrics.observeExec(ctx, d, err)
 		if req.Phase == phaseGrade {
 			observeDirect(e.client.metrics.grade, d, err != nil || (resp != nil && resp.TimedOut))
+		}
+		if resumes > 0 {
+			span.SetAttributes(AttrOutputResumes.Int(resumes))
 		}
 		endSpan(span, err)
 	}()
@@ -182,9 +190,9 @@ func (e *Env) Run(ctx context.Context, req ShellRequest) (resp *ShellResponse, e
 	var res *ShellResponse
 	var guestTimedOut *bool
 	if req.Poll {
-		res, guestTimedOut, err = e.runPolled(ctx, proc, req.Stdin, began)
+		res, guestTimedOut, err = e.runPolled(ctx, proc, req.Stdin, began, &resumes)
 	} else {
-		res, guestTimedOut, err = runStreamed(ctx, proc, req.Stdin, began)
+		res, guestTimedOut, err = runStreamed(ctx, proc, req.Stdin, began, &resumes)
 	}
 	if err != nil {
 		return nil, ctxErr(ctx, err)
@@ -233,47 +241,26 @@ func writeStdin(ctx context.Context, proc *Process, data []byte) error {
 	return w.Close()
 }
 
-// runStreamed follows the process's output in one stream until it exits. It
-// also returns the guest's Process.timed_out, nil when the guest does not
-// report it.
-func runStreamed(ctx context.Context, proc *Process, stdin []byte, began time.Time) (*ShellResponse, *bool, error) {
+// runStreamed follows the process's output until it exits, resuming it
+// after a break. It also returns the guest's Process.timed_out, nil when
+// the guest does not report it, and counts the reopens after a failure in
+// resumes.
+func runStreamed(ctx context.Context, proc *Process, stdin []byte, began time.Time, resumes *int) (*ShellResponse, *bool, error) {
 	if err := writeStdin(ctx, proc, stdin); err != nil {
 		return nil, nil, err
 	}
-	stream, err := proc.Output(ctx, &ateenvv1alpha.StreamProcessOutputRequest{Follow: true})
+	var out followedOutput
+	err := proc.followOutput(ctx, true, 0, &out)
+	*resumes = out.resumes
 	if err != nil {
 		return nil, nil, err
 	}
-	var stdoutBuf, stderrBuf bytes.Buffer
-	var exit *ateenvv1alpha.Process
-	var exited time.Time
-	for {
-		msg, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		switch out := msg.GetOutput().(type) {
-		case *ateenvv1alpha.ProcessOutput_Stdout:
-			stdoutBuf.Write(out.Stdout)
-		case *ateenvv1alpha.ProcessOutput_Stderr:
-			stderrBuf.Write(out.Stderr)
-		case *ateenvv1alpha.ProcessOutput_Exit:
-			exit = out.Exit
-			exited = time.Now()
-		}
-	}
-	if exit == nil {
-		return nil, nil, errors.New("env: output stream ended before the process exited")
-	}
 	return &ShellResponse{
-		Stdout:   stdoutBuf.String(),
-		Stderr:   stderrBuf.String(),
-		ExitCode: int(exit.GetExitCode()),
-		Duration: exited.Sub(began),
-	}, exit.TimedOut, nil
+		Stdout:   out.stdout.String(),
+		Stderr:   out.stderr.String(),
+		ExitCode: int(out.exit.GetExitCode()),
+		Duration: out.exited.Sub(began),
+	}, out.exit.TimedOut, nil
 }
 
 const (
@@ -290,11 +277,10 @@ const (
 )
 
 // runPolled polls the process's state until it exits, then reads its
-// buffered output in one non-following stream, so no call stays open while
-// the process runs. If it returns before the process has exited, it kills
-// the process, so a retry of the same command never runs beside the first
-// copy.
-func (e *Env) runPolled(ctx context.Context, proc *Process, stdin []byte, began time.Time) (_ *ShellResponse, _ *bool, err error) {
+// buffered output without follow, so no call stays open while the process
+// runs. If it returns before the process has exited, it kills the process,
+// so a retry of the same command never runs beside the first copy.
+func (e *Env) runPolled(ctx context.Context, proc *Process, stdin []byte, began time.Time, resumes *int) (_ *ShellResponse, _ *bool, err error) {
 	exited := false
 	defer func() {
 		if exited {
@@ -310,13 +296,7 @@ func (e *Env) runPolled(ctx context.Context, proc *Process, stdin []byte, began 
 		return nil, nil, err
 	}
 
-	pMin, pMax := e.client.pollMin, e.client.pollMax
-	if pMin <= 0 {
-		pMin = defaultPollMin
-	}
-	if pMax <= 0 {
-		pMax = defaultPollMax
-	}
+	pMin, pMax := e.client.pollBounds()
 	wait := pMin
 	failures := 0
 	for {
@@ -338,7 +318,7 @@ func (e *Env) runPolled(ctx context.Context, proc *Process, stdin []byte, began 
 				// Measured before the output read, which a large
 				// output over a slow link can stretch.
 				d := time.Since(began)
-				res, timedOut, err := collectOutput(ctx, proc, int(p.GetExitCode()), p.TimedOut)
+				res, timedOut, err := collectOutput(ctx, proc, int(p.GetExitCode()), p.TimedOut, resumes)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -364,37 +344,25 @@ func (e *Env) runPolled(ctx context.Context, proc *Process, stdin []byte, began 
 	}
 }
 
-// collectOutput reads an exited process's buffered output in one
-// non-following stream until EOF. It returns the guest's Process.timed_out
-// (timedOut, or the exit message's when it carries one), nil when the guest
-// does not report it.
-func collectOutput(ctx context.Context, proc *Process, exitCode int, timedOut *bool) (*ShellResponse, *bool, error) {
-	stream, err := proc.Output(ctx, &ateenvv1alpha.StreamProcessOutputRequest{})
+// collectOutput reads an exited process's buffered output without follow,
+// until the exit message or the end of the stream, resuming it after a
+// break. It returns the guest's Process.timed_out (timedOut, or the exit
+// message's when it carries one), nil when the guest does not report it,
+// and counts the reopens after a failure in resumes.
+func collectOutput(ctx context.Context, proc *Process, exitCode int, timedOut *bool, resumes *int) (*ShellResponse, *bool, error) {
+	var out followedOutput
+	err := proc.followOutput(ctx, false, 0, &out)
+	*resumes = out.resumes
 	if err != nil {
 		return nil, nil, err
 	}
-	var stdout, stderr bytes.Buffer
-	for {
-		msg, err := stream.Recv()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return nil, nil, err // Output's Recv maps it already
-		}
-		switch out := msg.GetOutput().(type) {
-		case *ateenvv1alpha.ProcessOutput_Stdout:
-			stdout.Write(out.Stdout)
-		case *ateenvv1alpha.ProcessOutput_Stderr:
-			stderr.Write(out.Stderr)
-		case *ateenvv1alpha.ProcessOutput_Exit:
-			exitCode = int(out.Exit.GetExitCode())
-			if out.Exit.TimedOut != nil {
-				timedOut = out.Exit.TimedOut
-			}
+	if out.exit != nil {
+		exitCode = int(out.exit.GetExitCode())
+		if out.exit.TimedOut != nil {
+			timedOut = out.exit.TimedOut
 		}
 	}
-	return &ShellResponse{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: exitCode}, timedOut, nil
+	return &ShellResponse{Stdout: out.stdout.String(), Stderr: out.stderr.String(), ExitCode: exitCode}, timedOut, nil
 }
 
 // ReadFile streams the contents of the file at path inside the environment using FileSystemService.
