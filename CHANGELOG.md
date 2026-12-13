@@ -15,7 +15,8 @@ user needs to know across them.
   retry `Unavailable`, `DeadlineExceeded`, `Internal`, `Aborted`, `Canceled`,
   `Unknown` and a follow stream without an exit message, at most 11 attempts
   in a row without a message with a 50 ms to 2 s jittered backoff, and end
-  each follow stream themselves 4 minutes after its response headers arrive.
+  each follow stream themselves 4 minutes after the open, once its response
+  headers have arrived.
   Until `ate-env-api` sends response headers on open, a stream with no
   output receives no headers and has no 4-minute window, so a silent command
   or `Process.Wait` fails after 11 route timeouts (55 minutes by default);
@@ -25,9 +26,11 @@ user needs to know across them.
   without a deadline can wait up to 11 wake budgets.
   A guest `NotFound` for the process returns the new `*ProcessLostError`,
   which matches `ErrNotFound` and is `Retryable`. The exec span adds
-  `ate_env.output_resumes`. `Process.Wait` and `Process.Kill` now return
-  `ctx.Err()` when the caller's context ends, as `Run` does, where they
-  returned the mapped `Canceled` or `DeadlineExceeded` status error.
+  `ate_env.output_resumes`. `Process.Wait`, and `Process.Kill` during its
+  wait, now return `ctx.Err()` when the caller's context ends, as `Run` does,
+  where they returned the mapped `Canceled` or `DeadlineExceeded` status
+  error. The `SignalProcess` call of `Process.Kill` still returns the mapped
+  status error.
   `Process.Output` is unchanged (RS-3 to RS-17,
   RS-28, RS-38, RS-39, Ref #44).
 - `bench prewarm -auth-token-file` sends the trimmed content of a token file
