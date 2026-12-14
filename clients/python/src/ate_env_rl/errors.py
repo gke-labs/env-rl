@@ -428,7 +428,16 @@ def _is_sandbox_loss_error(exc: BaseException, *, not_found_means_lost: bool = F
     ``InfrastructureError``, ``CommandStartError``, ``SandboxProtocolError``,
     and ``ProcessExitedError`` return False; callers that want to discard a
     sandbox after timeouts or cancellations should call ``release()``.
+
+    ``ProcessLostError`` returns False, so the handle goes back to the pool
+    on recycle. The guest answered, so the sandbox runs: after the retention
+    of exited processes ran out nothing is wrong with it, and after a cold
+    boot on resume the guest started again with an empty process table, as
+    a fresh sandbox does. Only the lost command's state is gone, and the
+    caller retries the command.
     """
+    if isinstance(exc, ProcessLostError):
+        return False
     if isinstance(exc, (SandboxUnavailableError, SandboxStartError)):
         return True
     if isinstance(exc, RpcError):

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import pickle
 from datetime import timedelta
 
 import grpc
@@ -611,8 +612,55 @@ async def test_shell_process_lost(fake_stack, fast_resume):
     assert fakes.processes.output_offsets() == [[0, 0], [3, 2]]
 
 
+async def test_shell_process_lost_empty_details(fake_stack, fast_resume):
+    """RS-22: a NOT_FOUND with empty details names neither the environment
+    nor the actor, so it raises ProcessLostError."""
+    client, fakes = fake_stack
+    fakes.processes.output_script = [{"end": {"code": 5, "message": ""}}]
+    with pytest.raises(ProcessLostError) as exc_info:
+        await client.env("dev1").shell("x")
+    assert exc_info.value.process_id == "proc-1" and exc_info.value.received == 0
+    assert len(fakes.processes.output_reqs) == 1
+
+
+async def test_unresumable_not_found_without_details(fake_stack):
+    """RS-22: a NOT_FOUND whose details() is None is a lost process."""
+    client, _ = fake_stack
+    err = grpc.aio.AioRpcError(
+        grpc.StatusCode.NOT_FOUND, grpc.aio.Metadata(), grpc.aio.Metadata(), details=None
+    )
+    got = follow._unresumable(client.env("dev1").process("proc-1"), err, 0)
+    assert isinstance(got, ProcessLostError) and got.process_id == "proc-1"
+
+
+def test_process_lost_error_pickles():
+    """RS-22: ProcessLostError keeps its fields across pickle."""
+    err = ProcessLostError(
+        "process proc-1 lost after 5 output bytes",
+        sandbox_id="dev1",
+        status="grpc NOT_FOUND",
+        process_id="proc-1",
+        received=5,
+    )
+    got = pickle.loads(pickle.dumps(err))
+    assert type(got) is ProcessLostError and str(got) == str(err)
+    assert (got.sandbox_id, got.status, got.retryable, got.process_id, got.received) == (
+        "dev1",
+        "grpc NOT_FOUND",
+        True,
+        "proc-1",
+        5,
+    )
+
+
 @pytest.mark.parametrize(
-    "message", ["environment ate-env/dev1 not found", "actor ate-env/dev1 not found"]
+    "message",
+    [
+        "environment ate-env/dev1 not found",
+        "actor ate-env/dev1 not found",
+        "Environment ate-env/dev1 not found",
+        "ACTOR ate-env/dev1 not found",
+    ],
 )
 async def test_shell_environment_not_found(fake_stack, fast_resume, message):
     """RS-22: a NOT_FOUND naming the environment or the actor raises the
@@ -641,7 +689,7 @@ async def test_shell_window_reopens(fake_stack, fast_resume, monkeypatch):
     by the client and reopened at once from the received offsets, outside
     the budget."""
     client, fakes = fake_stack
-    window = 0.03
+    window = 0.1
     monkeypatch.setattr(follow, "_OUTPUT_WINDOW_S", window)
     fakes.processes.output_script = [
         stdout_then("a", HOLD_WITH_HEADER),
@@ -654,8 +702,10 @@ async def test_shell_window_reopens(fake_stack, fast_resume, monkeypatch):
     await asyncio.sleep(0.01)
     holds = fakes.processes.holds
     assert len(holds) == 13
+    # Measured from the arrival of each call: the window starts at the open.
+    times = fakes.processes.output_times
     for i, h in enumerate(holds):
-        assert h["ended"] - h["header_sent"] >= window / 2, f"attempt {i} ended early"
+        assert h["ended"] - times[i] >= window / 2, f"attempt {i} ended early"
 
 
 async def test_shell_window_waits_for_headers(fake_stack, fast_resume, monkeypatch):

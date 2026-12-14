@@ -335,10 +335,11 @@ infrastructure error subclasses:
 | `SandboxStartError` | `true` | The environment crashed (`reason == "crashed"` from `ate-env-start-failure: crashed` or control-plane state `CRASHED`) or failed to start. `exec` sends one call with zero retries on `SandboxStartError(reason="crashed")`. |
 | `SandboxUnavailableError` | `true` | The environment or actor is missing (`NOT_FOUND` naming the environment or actor), being deleted (`DELETING`), or unreachable (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, `ABORTED`; during `start` create, also `UNKNOWN` and `CANCELLED`). |
 | `SandboxProtocolError` | `false` | After create (during readiness wait, `exec`, and file operations), the server rejected the request (`InvalidArgumentError`, `PermissionDeniedError` including guest filesystem permission errors, non-exit `FailedPreconditionError`, or another non-retryable gRPC status such as `UNAUTHENTICATED` or `RESOURCE_EXHAUSTED`). |
-| `CommandStartError` | `false` | A command or file call returned a `NotFoundError` that neither names the environment/actor nor matches the guest missing-file format (for example, `process "<id>" not found`), or a command call returned a guest process-start `INTERNAL` error (`starting process: ...`, such as a missing working directory or executable). |
+| `CommandStartError` | `false` | A command or file call returned a `NotFoundError` other than `ProcessLostError` that neither names the environment/actor nor matches the guest missing-file format, or a command call returned a guest process-start `INTERNAL` error (`starting process: ...`, such as a missing working directory or executable). |
+| `ProcessLostError` | `true` | `exec` followed a command whose process the guest no longer has (`NOT_FOUND` such as `process "<id>" not found`, after a cold boot on resume or after the retention of exited processes ran out). The exit status is unknown. |
 
 Harbor does not read `ate_env_rl`'s `retryable` attribute. Harbor classifies exceptions by class
-name alone, and retries all four classes above when `max_retries` is greater than zero unless
+name alone, and retries all five classes above when `max_retries` is greater than zero unless
 overridden.
 
 Other `start` and `stop` infrastructure outcomes:

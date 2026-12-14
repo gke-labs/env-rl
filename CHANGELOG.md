@@ -39,7 +39,9 @@ user needs to know across them.
   `StreamProcessOutput` from the bytes received per stream, as the Go
   client does: the same retried codes, budget of 11 attempts in a row
   without a message, 50 ms to 2 s jittered backoff and 4-minute window that
-  ends a stream only once its response headers arrived. A
+  ends a stream only once its response headers arrived. Until `ate-env-api`
+  sends response headers on open, a silent command or `wait()` has no
+  window and fails after 11 route timeouts (55 minutes by default). A
   `SandboxStartError` and a closed client are not retried,
   `asyncio.CancelledError` always propagates, `exec_async` keeps its outer
   `timeout_s + 5` deadline, and `StartProcess` is still sent once. The
@@ -50,7 +52,10 @@ user needs to know across them.
   process raises the new `ProcessLostError`, a retryable
   `InfrastructureError` and `NotFoundError`, where `shell()` and `wait()`
   raised `NotFoundError` and `SandboxHandle.exec` the non-retryable
-  `CommandStartError`. A client closed during the call now raises its
+  `CommandStartError`. `classify_fault` thus puts a lost process during an
+  episode in `tier3_during_episode`, `other` (an infrastructure fault in
+  `ate_env.fault.tier` and the fault counters) where it was
+  `tier2_policy`, `nonzero_exit`. A client closed during the call now raises its
   `CANCELLED` `RpcError` where it raised `asyncio.CancelledError`. The
   `shell` span, or the handle's `exec` span, adds `ate_env.output_resumes`.
   `Process.output()` is unchanged (RS-18 to RS-27, RS-29, RS-38, RS-40 to

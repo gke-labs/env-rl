@@ -554,7 +554,8 @@ Notes:
   new call to resume it.
 - `wait()`, and `kill()` through it, resume a broken stream as `shell()`
   does and raise `ProcessLostError` when the guest no longer has the
-  process.
+  process. `kill()` raises it only from its wait: when `SignalProcess`
+  itself answers `NOT_FOUND`, `kill()` raises a plain `NotFoundError`.
 - Replay from a byte offset with `stdout_offset=` / `stderr_offset=`;
   without `follow` you get the output written so far and the stream ends
   (with an `exit` message only if the process has already exited).

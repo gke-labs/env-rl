@@ -44,6 +44,7 @@ from ate_env_rl.errors import (
     InvalidArgumentError,
     NotFoundError,
     ProcessExitedError,
+    ProcessLostError,
     RpcError,
     SandboxProtocolError,
     SandboxStartError,
@@ -489,6 +490,18 @@ class _SubStart(SandboxStartError):
         pytest.param(NotFoundError("no such file"), False, False, id="nf-file-default"),
         pytest.param(NotFoundError("no such file"), True, True, id="nf-file-check-egress"),
         pytest.param(CommandStartError("cs"), False, False, id="command-start"),
+        pytest.param(
+            ProcessLostError('process proc-1 lost after 0 output bytes: process "proc-1" not found'),
+            False,
+            False,
+            id="process-lost",
+        ),
+        pytest.param(
+            ProcessLostError('process proc-1 lost after 0 output bytes: process "proc-1" not found'),
+            True,
+            False,
+            id="process-lost-not-found-means-lost",
+        ),
         pytest.param(SandboxProtocolError("sp"), False, False, id="sandbox-protocol"),
         pytest.param(ProcessExitedError("pe"), False, False, id="process-exited"),
         pytest.param(InfrastructureError("bare"), False, False, id="bare-infra"),
@@ -860,7 +873,7 @@ async def test_fl58_recycle_deletes_when_suspend_would_succeed(
 async def test_fl58_healthy_sandbox_errors_still_recycle(
     fake_stack, monkeypatch, lifecycle_rpc_spy, phase_recorder
 ):
-    """FL-58: healthy-sandbox errors, permission denied, deadlines, and cancellations still pool."""
+    """FL-58: healthy-sandbox errors, permission denied, deadlines, cancellations and a lost process still pool."""
     client, fakes = fake_stack
     suspends, deletes = lifecycle_rpc_spy
 
@@ -878,6 +891,22 @@ async def test_fl58_healthy_sandbox_errors_still_recycle(
             monkeypatch.setattr(h_cmd_start.runtime, "exec", _fail_cmd_start)
             with pytest.raises(CommandStartError):
                 h_cmd_start.exec(["missing-bin"])
+
+            # A lost process (a cold boot on resume, or the guest pruned the
+            # exited process) leaves a running sandbox, so it pools.
+            h_lost_proc = fleet.acquire(Task(id="t-lost-proc", image=IMG))
+
+            def _fail_lost_proc(*args, **kwargs):
+                raise ProcessLostError(
+                    "process proc-9 lost after 0 output bytes: process \"proc-9\" not found",
+                    sandbox_id=h_lost_proc.sandbox_id,
+                    status="grpc NOT_FOUND",
+                    process_id="proc-9",
+                )
+
+            monkeypatch.setattr(h_lost_proc.runtime, "exec", _fail_lost_proc)
+            with pytest.raises(ProcessLostError):
+                h_lost_proc.exec("sleep 600")
 
             h_proto = fleet.acquire(Task(id="t-proto", image=IMG))
             with pytest.raises(SandboxProtocolError):
@@ -938,6 +967,7 @@ async def test_fl58_healthy_sandbox_errors_still_recycle(
             h_bad_egress.recycle()
             h_egress_deadline.recycle()
             h_cancel.recycle()
+            h_lost_proc.recycle()
 
             expected = [
                 h_cmd_start.sandbox_id,
@@ -949,6 +979,7 @@ async def test_fl58_healthy_sandbox_errors_still_recycle(
                 h_bad_egress.sandbox_id,
                 h_egress_deadline.sandbox_id,
                 h_cancel.sandbox_id,
+                h_lost_proc.sandbox_id,
             ]
             assert suspends == expected
             assert deletes == []
