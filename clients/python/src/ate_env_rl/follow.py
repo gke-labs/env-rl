@@ -141,6 +141,13 @@ async def follow_output(proc: Process, *, offset: int, span: Any = None) -> Foll
             set_attributes(span, {"ate_env.output_resumes": out.resumes})
 
 
+def _closed_channel_error(err: grpc.aio.UsageError | str) -> grpc.aio.AioRpcError:
+    """Status a closed channel leaves on an attempt, matching Go."""
+    return grpc.aio.AioRpcError(
+        grpc.StatusCode.CANCELLED, grpc.aio.Metadata(), grpc.aio.Metadata(), details=str(err)
+    )
+
+
 async def _attempt(
     proc: Process,
     req: guest_pb2.StreamProcessOutputRequest,
@@ -156,15 +163,15 @@ async def _attempt(
     resolves, with the call done, for a status without headers: that is the
     call's failure, which the read then reports.
     """
+    if proc._env._client._channel.get_state() == grpc.ChannelConnectivity.SHUTDOWN:
+        return False, False, _closed_channel_error("Channel is closed.")
     loop = asyncio.get_running_loop()
     try:
         call = proc._stub.StreamProcessOutput(req, metadata=proc._env._metadata())
     except grpc.aio.UsageError as e:
         # The channel closed before the open, as during a backoff: its
         # status, as Go's open of a closed connection reports it.
-        return False, False, grpc.aio.AioRpcError(
-            grpc.StatusCode.CANCELLED, grpc.aio.Metadata(), grpc.aio.Metadata(), details=str(e)
-        )
+        return False, False, _closed_channel_error(e)
     window_end = loop.time() + _OUTPUT_WINDOW_S
     headers = asyncio.create_task(call.initial_metadata())
     read: asyncio.Future | None = None
@@ -190,6 +197,11 @@ async def _attempt(
             except asyncio.CancelledError:
                 # Only the read was cancelled: the channel closed under it.
                 return progress, False, await _call_error(call)
+            except grpc.aio.UsageError as e:
+                # Intercepted channels (auth or tracing) run the interceptor
+                # chain inside the call task, so a closed channel surfaces here
+                # rather than on StreamProcessOutput().
+                return progress, False, _closed_channel_error(e)
             except grpc.RpcError as e:
                 return progress, False, e
             read = None

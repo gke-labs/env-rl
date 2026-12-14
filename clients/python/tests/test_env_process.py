@@ -21,6 +21,7 @@ import grpc
 import pytest
 
 from ate_env_rl import (
+    Client,
     FailedPreconditionError,
     InfrastructureError,
     InvalidArgumentError,
@@ -31,12 +32,14 @@ from ate_env_rl import (
     ProcessLostError,
     ProcessState,
     RpcError,
+    SandboxProtocolError,
     SandboxStartError,
     ShellResult,
     Signal,
     follow,
 )
 from ate_env_rl._gen.ateenv.v1alpha import guest_pb2
+from ate_env_rl.runtime.substrate_env_client import SubstrateEnvClientRuntime
 
 from .fakes import FakeProc
 
@@ -781,3 +784,69 @@ async def test_shell_closed_channel_during_backoff_not_resumed(fake_stack, monke
         await task
     assert exc_info.value.code == grpc.StatusCode.CANCELLED
     assert len(fakes.processes.output_reqs) == 1
+
+
+@pytest.mark.parametrize("kind", ["shell", "wait", "exec_async_string", "exec_async_argv"])
+async def test_authenticated_client_closed_during_backoff_not_resumed(
+    fake_stack, monkeypatch, kind
+):
+    """RS-20: an authenticated Client (intercepted channel) closed during a
+    backoff raises CANCELLED RpcError in shell/wait and non-retryable
+    SandboxProtocolError in exec_async, never raw grpc.aio.UsageError."""
+    base_client, fakes = fake_stack
+    monkeypatch.setattr(follow, "_BACKOFF_S", (0.2, 0.2))
+    auth_client = Client(base_client.endpoint, auth_token="tok")
+    try:
+        fakes.processes.output_script = [{"end": UNAVAILABLE}, exit_with("b", 0)]
+        if kind == "shell":
+            coro = auth_client.env("dev1").shell("x")
+        elif kind == "wait":
+            proc = await auth_client.env("dev1").start_process(["x"])
+            coro = proc.wait()
+        elif kind == "exec_async_string":
+            rt = SubstrateEnvClientRuntime(client=auth_client, env_id="dev1")
+            coro = rt.exec_async("x")
+        else:
+            rt = SubstrateEnvClientRuntime(client=auth_client, env_id="dev1")
+            coro = rt.exec_async(["x"])
+
+        task = asyncio.ensure_future(coro)
+        await asyncio.sleep(0.1)
+        await auth_client.close()
+        if kind in ("shell", "wait"):
+            with pytest.raises(RpcError) as exc_info:
+                await task
+            assert exc_info.value.code == grpc.StatusCode.CANCELLED
+        else:
+            with pytest.raises(SandboxProtocolError) as exc_info:
+                await task
+            assert exc_info.value.retryable is False
+            assert exc_info.value.status == "grpc CANCELLED"
+        assert len(fakes.processes.output_reqs) == 1
+    finally:
+        await auth_client.close()
+
+
+async def test_intercepted_channel_close_race_during_open_raises_cancelled(fake_stack):
+    """RS-20: if an intercepted channel closes after StreamProcessOutput()
+    returns and before the interceptor opens the RPC, read.result() catches
+    grpc.aio.UsageError and converts it to CANCELLED RpcError."""
+    base_client, fakes = fake_stack
+    channel_ref: list[grpc.aio.Channel] = []
+
+    class _CloseOnOpen(grpc.aio.UnaryStreamClientInterceptor):
+        async def intercept_unary_stream(self, continuation, client_call_details, request):
+            await channel_ref[0].close()
+            return await continuation(client_call_details, request)
+
+    channel = grpc.aio.insecure_channel(base_client.endpoint, interceptors=[_CloseOnOpen()])
+    channel_ref.append(channel)
+    client = Client(base_client.endpoint, channel=channel)
+    try:
+        fakes.processes.output_script = [exit_with("ok", 0)]
+        with pytest.raises(RpcError) as exc_info:
+            await client.env("dev1").process("proc-1").wait()
+        assert exc_info.value.code == grpc.StatusCode.CANCELLED
+        assert len(fakes.processes.output_reqs) == 0
+    finally:
+        await channel.close()
