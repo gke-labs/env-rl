@@ -21,6 +21,32 @@ user needs to know across them.
   inputs via repeatable `-in`, positional arguments, directories, or globs
   (checking literal paths first, deduplicating by cleaned absolute path, naming
   files on schema errors, and rejecting duplicate events across shards).
+- `clients/python`: `ate-env-fleet` CLI (`reap`, `reap-orphans`, `verify`,
+  `check`, `runs`, with `--deadline-s` and `SIGINT`/`SIGTERM` exits `130`/`143`
+  with verify guidance) plus server setup and reap/verify documentation for
+  fleet labeling and cross-process cleanup; `Client` also rejects control or
+  non-ASCII characters in `SUBSTRATE_ENV_AUTH_TOKEN` with `ValueError` at
+  construction, matching `auth_token_file` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE`
+  (`docs/plans/fleet-sdk/reap-by-label.md`, FL-75 to FL-77, FL-79, #137).
+- Python SDK fault-tier Prometheus counters and OpenTelemetry span attributes
+  (`ate_env_fleet_faults_total`, `ate_env_client_faults_total`,
+  `ate_env.fault.{tier,category,detail}`): `Observer` registers lazy
+  `ate_env_fleet_faults_total{strategy,backend,tier,category}`, and
+  `ate_env_rl.telemetry.metrics` registers lazy
+  `ate_env_client_faults_total{operation,tier,category}` across the 14
+  classified `ate_env_client.<op>` operations (`CLIENT_FAULT_OPERATIONS`),
+  recording at most one increment per operation per failure. Failing
+  `ate_env_fleet.{acquire,process}` and classified `ate_env_client.<op>` spans
+  attach Python-only `ate_env.fault.tier`, `ate_env.fault.category`, and
+  tier 1/3 structured-only `ate_env.fault.detail` (omitted on tier 2), with
+  `before_episode` phase scopes (`fault_phase_scope`) propagated across
+  `LoopRunner` via contextvars. Non-strict `exec(check=False)` results without
+  raising, teardown and teardown verification, and expected `NotFoundError`
+  liveness probes stay outside fault counting; `ate_env_rl.telemetry.metrics`
+  also exports `CLIENT_FAULT_OPERATIONS`, `record_client_fault`,
+  `fault_phase_scope`, `current_fault_phase`, and `ate_env_rl.telemetry.tracing`
+  exports `set_fault_attributes` (docs/plans/telemetry/acceptance-criteria.md,
+  AC-25, AC-27, #141, #181).
 - Go client: `Env.Run` (streamed, and the output read of `ShellRequest.Poll`)
   and `Process.Wait` (and `Process.Kill` through it) reopen a broken
   `StreamProcessOutput` from the bytes received per stream, so the router's

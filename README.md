@@ -585,6 +585,38 @@ Past the cluster boundary, for example through an internal LoadBalancer, serve a
 that name with `--api-tls=secret` and add the name to `--api-allowed-hosts`, or put TLS termination
 or a mesh with mTLS in front of `ate-env-api`.
 
+#### Server setup for fleet labeling and reaping
+
+To enable `FleetConfig(label_environments=True)`, cross-process `reap_by_label` / `reap_orphans` /
+`verify_by_label`, and `ate-env-fleet`, deploy `ate-env-api` with the ConfigMap metadata store and
+allow-list the atespace(s) that launchers list:
+
+```bash
+ate-env manifest \
+  --api-image                 <registry>/ate-env-api@sha256:<digest> \
+  --worker-image              <registry>/ateworker-gvisor@sha256:<digest> \
+  --environment-metadata \
+  --list-environments-atespaces=ate-env \
+  --network-policy \
+  --network-policy-kube-api   <kube-api-ip>:<port> | kubectl apply -f -
+```
+
+With `--network-policy`, `--network-policy-kube-api` is required so `ate-env-api` can reach the
+Kubernetes API for the ConfigMap store. Omit it otherwise. `ate-env manifest` defaults to
+`--api-tls=podcert`, so verify the deployment over TLS using the `ca.pem` trust bundle from the
+port-forward section above (or pass `--api-tls=off` to `ate-env manifest` for plaintext
+`host:port`):
+
+```bash
+# Over port-forward; inside the cluster use https://ate-env-api.ate-env.svc:7777
+# and omit SUBSTRATE_ENV_TLS_SERVER_NAME.
+export ATE_ENV_API_TARGET=https://127.0.0.1:7777
+export SUBSTRATE_ENV_TLS_CA_FILE=ca.pem
+export SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc
+export SUBSTRATE_ENV_AUTH_TOKEN=<bearer-token>
+ate-env-fleet check --atespace ate-env
+```
+
 ### 2. Register the ActorTemplate in Substrate
 
 Substrate manages ActorTemplates directly in its control plane rather than Kubernetes CRDs, and the

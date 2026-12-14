@@ -58,6 +58,9 @@ metrics = [
 [project.urls]
 Homepage = "https://github.com/gke-labs/env-rl"
 
+[project.scripts]
+ate-env-fleet = "ate_env_rl.cli:main"
+
 [tool.setuptools_scm]
 root = "../.."
 fallback_version = "0.1.0"

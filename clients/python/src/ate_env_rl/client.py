@@ -17,15 +17,17 @@
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
+import logging
 import math
 import numbers
 import os
 import re
 import ssl
 import threading
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import nullcontext
 from datetime import timedelta
 from typing import Any
 
@@ -36,6 +38,7 @@ from ._gen.ateenv.v1alpha import env_pb2, env_pb2_grpc, guest_pb2_grpc
 from .config import TracerConfig
 from .env import Env
 from .errors import SandboxProtocolError, map_rpc_error
+from .faults import FAULT_PHASE_BEFORE_EPISODE, FAULT_PHASE_DURING_EPISODE
 from .telemetry import metrics
 from .telemetry.trace_recorder import (
     annotate_span,
@@ -49,6 +52,7 @@ from .telemetry.tracing import (
     _trace_interceptors,
     image_ref_attr,
     rpc_attrs,
+    set_fault_attributes,
     start_span,
     tracer_from_config,
 )
@@ -107,6 +111,19 @@ def _normalize_target(endpoint: str) -> str:
 
 
 _ENVIRONMENT_SERVICE = "ateenv.v1alpha.EnvironmentService"
+
+# Classified Client operations -> fault classification phase (AC-25.2, AC-26.1).
+# Teardown (delete_environment) and discovery/warm helpers stay outside fault classification.
+_CLIENT_FAULT_PHASES: dict[str, str] = {
+    "create_environment": FAULT_PHASE_BEFORE_EPISODE,
+    "get_environment": FAULT_PHASE_DURING_EPISODE,
+    "suspend_environment": FAULT_PHASE_DURING_EPISODE,
+    "set_environment_time_to_live": FAULT_PHASE_DURING_EPISODE,
+    "fork_environment": FAULT_PHASE_DURING_EPISODE,
+    "set_environment_egress_policy": FAULT_PHASE_DURING_EPISODE,
+    "get_environment_egress_policy": FAULT_PHASE_DURING_EPISODE,
+    "check_environment_egress": FAULT_PHASE_DURING_EPISODE,
+}
 
 # The range of an int32 proto field. protobuf raises ValueError for a value
 # outside it when the message is built, before any RPC.
@@ -313,6 +330,10 @@ def _resolve_auth_token_source(
     if env_token_file:
         return _TokenFile(env_token_file, source=_AUTH_TOKEN_FILE_ENV).get
     if env_token:
+        if any(ord(c) < 0x20 or ord(c) >= 0x7F for c in env_token):
+            raise ValueError(
+                f"ate_env_rl: {_AUTH_TOKEN_ENV} contains a control or non-ASCII character"
+            )
         return _static_token(env_token)
     return None
 
@@ -716,22 +737,51 @@ class Client:
             return ()
         return (("authorization", f"Bearer {self._auth_token_source()}"),)
 
+    @contextlib.contextmanager
     def _rpc_span(
         self, op: str, method: str, attributes: Callable[[], dict[str, Any]]
-    ) -> AbstractContextManager[Any]:
+    ) -> Iterator[Any]:
         """The ``ate_env_client.<op>`` CLIENT span of one EnvironmentService call.
 
         attributes is called only when tracing is on, so with tracing off no
         attribute dict, image reference or rpc.* value is built.
         """
-        if not self.tracer:
-            return nullcontext()
-        return start_span(
-            self.tracer,
-            f"{CLIENT_SPAN_PREFIX}.{op}",
-            {**attributes(), **_env_rpc_attrs(method, self._target)},
-            client_kind=True,
+        default_phase = _CLIENT_FAULT_PHASES.get(op)
+        fault_phase = (
+            FAULT_PHASE_BEFORE_EPISODE
+            if default_phase == FAULT_PHASE_BEFORE_EPISODE
+            else (
+                metrics.current_fault_phase(default_phase)
+                if default_phase is not None
+                else None
+            )
         )
+        span_cm = (
+            start_span(
+                self.tracer,
+                f"{CLIENT_SPAN_PREFIX}.{op}",
+                {**attributes(), **_env_rpc_attrs(method, self._target)},
+                client_kind=True,
+            )
+            if self.tracer
+            else nullcontext()
+        )
+        op_cm = metrics.track_fault_operation(op) if fault_phase is not None else nullcontext(False)
+        with span_cm as span, op_cm as outer_op:
+            try:
+                yield span
+            except BaseException as exc:
+                if fault_phase is not None:
+                    try:
+                        if not metrics.client_fault_suppressed(exc):
+                            set_fault_attributes(span, exc, fault_phase)
+                            if outer_op:
+                                metrics.record_client_fault(op, exc, fault_phase)
+                    except Exception:
+                        logging.getLogger(__name__).debug(
+                            "Failed to record fault telemetry for %s", op, exc_info=True
+                        )
+                raise
 
     async def close(self, grace: float | None = None) -> None:
         """Release the client's resources (closes the channel if owned).

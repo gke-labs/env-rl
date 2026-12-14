@@ -414,6 +414,7 @@ async def reap_orphans_async(
     deadline_s: float | None = None,
     _clock: Callable[[], float] | None = None,
     _now: Callable[[], datetime] | None = None,
+    _on_unmatched_alive: Callable[[tuple[str, ...]], None] | None = None,
 ) -> ReapReport:
     """Async counterpart to :func:`reap_orphans` accepting an endpoint or existing ``Client``.
 
@@ -474,6 +475,7 @@ async def reap_orphans_async(
             clock=clock,
         )
         matched_ids: list[str] = []
+        seen_alive: set[str] = set()
         for env in envs:
             env_run = env.labels.get(FLEET_RUN_ID_LABEL, "")
             env_owner = env.labels.get(FLEET_OWNER_LABEL, "")
@@ -481,9 +483,13 @@ async def reap_orphans_async(
                 continue
             if run_mode:
                 if env_run in alive_set:
+                    seen_alive.add(env_run)
                     continue
             else:
-                if env_run != run_id or env_owner in alive_set:
+                if env_run != run_id:
+                    continue
+                if env_owner in alive_set:
+                    seen_alive.add(env_owner)
                     continue
             if env.create_time is None:
                 continue
@@ -496,6 +502,11 @@ async def reap_orphans_async(
                 if now - create_time < min_age:
                     continue
             matched_ids.append(env.id)
+
+        if _on_unmatched_alive is not None:
+            unmatched = tuple(sorted(alive_set - seen_alive))
+            if unmatched:
+                _on_unmatched_alive(unmatched)
 
         matched_ids = list(dict.fromkeys(matched_ids))
         return await _delete_matched(

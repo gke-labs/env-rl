@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections.abc import Sequence
@@ -28,6 +29,7 @@ from .errors import (
     CommandTimeoutError,
     _is_sandbox_loss_error,
 )
+from .faults import FAULT_PHASE_DURING_EPISODE
 from .runtime.base import RuntimeGuestHook
 from .telemetry import metrics
 from .telemetry.trace_recorder import (
@@ -40,6 +42,7 @@ from .telemetry.tracing import (
     executable_attr,
     mark_error,
     set_attributes,
+    set_fault_attributes,
     start_span,
 )
 from .types import (
@@ -50,6 +53,26 @@ from .types import (
     ExecResult,
     Task,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _record_handle_fault(
+    span: Any,
+    operation: str,
+    exc: BaseException,
+    phase: str,
+    *,
+    outer_op: bool,
+) -> None:
+    """Attach span fault attributes and record client fault without replacing caller errors."""
+    try:
+        if not metrics.client_fault_suppressed(exc):
+            set_fault_attributes(span, exc, phase)
+            if outer_op:
+                metrics.record_client_fault(operation, exc, phase)
+    except Exception:
+        logger.debug("Failed to record fault telemetry for %s", operation, exc_info=True)
 
 
 @dataclass
@@ -177,19 +200,22 @@ class SandboxHandle:
                 "grade", max(0.0, time.monotonic() - started), status=status, source=self.claim_source
             )
 
-    def _raise_for_result(self, command: str | list[str], res: ExecResult, to_s: float, check: bool) -> None:
+    def _error_for_result(
+        self, command: str | list[str], res: ExecResult, to_s: float, check: bool
+    ) -> CommandExecutionError | None:
         if check and res.timed_out:
-            raise CommandTimeoutError(
+            return CommandTimeoutError(
                 f"Command '{command}' timed out after {to_s:g}s:\n"
                 f"STDOUT: {res.stdout}\nSTDERR: {res.stderr}",
                 result=res,
             )
         if check and res.exit_code != 0:
-            raise CommandExecutionError(
+            return CommandExecutionError(
                 f"Command '{command}' failed with exit code {res.exit_code}:\n"
                 f"STDOUT: {res.stdout}\nSTDERR: {res.stderr}",
                 result=res,
             )
+        return None
 
     def _exec_span(self, command: str | list[str], *, first: bool) -> Any:
         if not self.tracer:
@@ -260,29 +286,43 @@ class SandboxHandle:
         token = in_handle_span.set(True)
         cmd_t0 = time.monotonic()
         status = "ok"
+        fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
+        result_err: CommandExecutionError | None = None
         try:
-            with self._exec_span(command, first=first) as span, metrics.timed("exec"):
-                annotate_span(
-                    span,
-                    op="exec",
-                    env=self.sandbox_id,
-                    command=normalize_command_list(command, is_shell=True),
-                    instance=self.task.id if self.task else None,
-                    image=self.task.image if self.task else None,
-                    run_id=self.run_id,
-                    phase=exec_phase,
-                )
-                res = self.runtime.exec(command, cwd=cwd, env=env, timeout_s=to_s)
-                status = self._exec_status(res, check)
-                self._exec_result_attrs(span, res, check)
-        except BaseException as exc:
-            self._note_guest_error(exc)
-            status = "error"
-            raise
+            with (
+                self._exec_span(command, first=first) as span,
+                metrics.timed("exec"),
+                metrics.track_fault_operation("exec") as outer_exec,
+            ):
+                try:
+                    annotate_span(
+                        span,
+                        op="exec",
+                        env=self.sandbox_id,
+                        command=normalize_command_list(command, is_shell=True),
+                        instance=self.task.id if self.task else None,
+                        image=self.task.image if self.task else None,
+                        run_id=self.run_id,
+                        phase=exec_phase,
+                    )
+                    res = self.runtime.exec(command, cwd=cwd, env=env, timeout_s=to_s)
+                    status = self._exec_status(res, check)
+                    self._exec_result_attrs(span, res, check)
+                    result_err = self._error_for_result(command, res, to_s, check)
+                    if result_err is not None:
+                        _record_handle_fault(
+                            span, "exec", result_err, fault_phase, outer_op=outer_exec
+                        )
+                except BaseException as exc:
+                    self._note_guest_error(exc)
+                    status = "error"
+                    _record_handle_fault(span, "exec", exc, fault_phase, outer_op=outer_exec)
+                    raise
         finally:
             in_handle_span.reset(token)
             self._record_exec_phases(exec_phase, cmd_t0, status)
-        self._raise_for_result(command, res, to_s, check)
+        if result_err is not None:
+            raise result_err
         return res
 
     async def exec_async(
@@ -301,29 +341,43 @@ class SandboxHandle:
         token = in_handle_span.set(True)
         cmd_t0 = time.monotonic()
         status = "ok"
+        fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
+        result_err: CommandExecutionError | None = None
         try:
-            with self._exec_span(command, first=first) as span, metrics.timed("exec"):
-                annotate_span(
-                    span,
-                    op="exec",
-                    env=self.sandbox_id,
-                    command=normalize_command_list(command, is_shell=True),
-                    instance=self.task.id if self.task else None,
-                    image=self.task.image if self.task else None,
-                    run_id=self.run_id,
-                    phase=exec_phase,
-                )
-                res = await self.runtime.exec_async(command, cwd=cwd, env=env, timeout_s=to_s)
-                status = self._exec_status(res, check)
-                self._exec_result_attrs(span, res, check)
-        except BaseException as exc:
-            self._note_guest_error(exc)
-            status = "error"
-            raise
+            with (
+                self._exec_span(command, first=first) as span,
+                metrics.timed("exec"),
+                metrics.track_fault_operation("exec") as outer_exec,
+            ):
+                try:
+                    annotate_span(
+                        span,
+                        op="exec",
+                        env=self.sandbox_id,
+                        command=normalize_command_list(command, is_shell=True),
+                        instance=self.task.id if self.task else None,
+                        image=self.task.image if self.task else None,
+                        run_id=self.run_id,
+                        phase=exec_phase,
+                    )
+                    res = await self.runtime.exec_async(command, cwd=cwd, env=env, timeout_s=to_s)
+                    status = self._exec_status(res, check)
+                    self._exec_result_attrs(span, res, check)
+                    result_err = self._error_for_result(command, res, to_s, check)
+                    if result_err is not None:
+                        _record_handle_fault(
+                            span, "exec", result_err, fault_phase, outer_op=outer_exec
+                        )
+                except BaseException as exc:
+                    self._note_guest_error(exc)
+                    status = "error"
+                    _record_handle_fault(span, "exec", exc, fault_phase, outer_op=outer_exec)
+                    raise
         finally:
             in_handle_span.reset(token)
             self._record_exec_phases(exec_phase, cmd_t0, status)
-        self._raise_for_result(command, res, to_s, check)
+        if result_err is not None:
+            raise result_err
         return res
 
     def write_file(self, path: str, content: bytes | str) -> None:
@@ -331,23 +385,29 @@ class SandboxHandle:
         token = in_handle_span.set(True)
         t0 = time.monotonic()
         status = "ok"
+        fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
         try:
-            with self._file_span("write_file", path, content) as span:
-                annotate_span(
-                    span,
-                    op="write_file",
-                    env=self.sandbox_id,
-                    path=path,
-                    bytes=_size(content),
-                    instance=self.task.id if self.task else None,
-                    image=self.task.image if self.task else None,
-                    run_id=self.run_id,
-                )
-                self.runtime.write_file(path, content)
-        except BaseException as exc:
-            self._note_guest_error(exc)
-            status = "error"
-            raise
+            with (
+                self._file_span("write_file", path, content) as span,
+                metrics.track_fault_operation("write_file") as outer_op,
+            ):
+                try:
+                    annotate_span(
+                        span,
+                        op="write_file",
+                        env=self.sandbox_id,
+                        path=path,
+                        bytes=_size(content),
+                        instance=self.task.id if self.task else None,
+                        image=self.task.image if self.task else None,
+                        run_id=self.run_id,
+                    )
+                    self.runtime.write_file(path, content)
+                except BaseException as exc:
+                    self._note_guest_error(exc)
+                    status = "error"
+                    _record_handle_fault(span, "write_file", exc, fault_phase, outer_op=outer_op)
+                    raise
         finally:
             metrics.observe_subphase(
                 "write_file",
@@ -362,23 +422,29 @@ class SandboxHandle:
         token = in_handle_span.set(True)
         t0 = time.monotonic()
         status = "ok"
+        fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
         try:
-            with self._file_span("write_file", path, content) as span:
-                annotate_span(
-                    span,
-                    op="write_file",
-                    env=self.sandbox_id,
-                    path=path,
-                    bytes=_size(content),
-                    instance=self.task.id if self.task else None,
-                    image=self.task.image if self.task else None,
-                    run_id=self.run_id,
-                )
-                await self.runtime.write_file_async(path, content)
-        except BaseException as exc:
-            self._note_guest_error(exc)
-            status = "error"
-            raise
+            with (
+                self._file_span("write_file", path, content) as span,
+                metrics.track_fault_operation("write_file") as outer_op,
+            ):
+                try:
+                    annotate_span(
+                        span,
+                        op="write_file",
+                        env=self.sandbox_id,
+                        path=path,
+                        bytes=_size(content),
+                        instance=self.task.id if self.task else None,
+                        image=self.task.image if self.task else None,
+                        run_id=self.run_id,
+                    )
+                    await self.runtime.write_file_async(path, content)
+                except BaseException as exc:
+                    self._note_guest_error(exc)
+                    status = "error"
+                    _record_handle_fault(span, "write_file", exc, fault_phase, outer_op=outer_op)
+                    raise
         finally:
             metrics.observe_subphase(
                 "write_file",
@@ -393,25 +459,31 @@ class SandboxHandle:
         token = in_handle_span.set(True)
         t0 = time.monotonic()
         status = "ok"
+        fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
         try:
-            with self._file_span("read_file", path) as span:
-                annotate_span(
-                    span,
-                    op="read_file",
-                    env=self.sandbox_id,
-                    path=path,
-                    instance=self.task.id if self.task else None,
-                    image=self.task.image if self.task else None,
-                    run_id=self.run_id,
-                )
-                data = self.runtime.read_file_bytes(path)
-                set_attributes(span, {"ate_env.file.size": len(data)})
-                annotate_span(span, bytes=len(data))
-                return data
-        except BaseException as exc:
-            self._note_guest_error(exc)
-            status = "error"
-            raise
+            with (
+                self._file_span("read_file", path) as span,
+                metrics.track_fault_operation("read_file") as outer_op,
+            ):
+                try:
+                    annotate_span(
+                        span,
+                        op="read_file",
+                        env=self.sandbox_id,
+                        path=path,
+                        instance=self.task.id if self.task else None,
+                        image=self.task.image if self.task else None,
+                        run_id=self.run_id,
+                    )
+                    data = self.runtime.read_file_bytes(path)
+                    set_attributes(span, {"ate_env.file.size": len(data)})
+                    annotate_span(span, bytes=len(data))
+                    return data
+                except BaseException as exc:
+                    self._note_guest_error(exc)
+                    status = "error"
+                    _record_handle_fault(span, "read_file", exc, fault_phase, outer_op=outer_op)
+                    raise
         finally:
             metrics.observe_subphase(
                 "read_file",
@@ -426,25 +498,31 @@ class SandboxHandle:
         token = in_handle_span.set(True)
         t0 = time.monotonic()
         status = "ok"
+        fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
         try:
-            with self._file_span("read_file", path) as span:
-                annotate_span(
-                    span,
-                    op="read_file",
-                    env=self.sandbox_id,
-                    path=path,
-                    instance=self.task.id if self.task else None,
-                    image=self.task.image if self.task else None,
-                    run_id=self.run_id,
-                )
-                data = await self.runtime.read_file_bytes_async(path)
-                set_attributes(span, {"ate_env.file.size": len(data)})
-                annotate_span(span, bytes=len(data))
-                return data
-        except BaseException as exc:
-            self._note_guest_error(exc)
-            status = "error"
-            raise
+            with (
+                self._file_span("read_file", path) as span,
+                metrics.track_fault_operation("read_file") as outer_op,
+            ):
+                try:
+                    annotate_span(
+                        span,
+                        op="read_file",
+                        env=self.sandbox_id,
+                        path=path,
+                        instance=self.task.id if self.task else None,
+                        image=self.task.image if self.task else None,
+                        run_id=self.run_id,
+                    )
+                    data = await self.runtime.read_file_bytes_async(path)
+                    set_attributes(span, {"ate_env.file.size": len(data)})
+                    annotate_span(span, bytes=len(data))
+                    return data
+                except BaseException as exc:
+                    self._note_guest_error(exc)
+                    status = "error"
+                    _record_handle_fault(span, "read_file", exc, fault_phase, outer_op=outer_op)
+                    raise
         finally:
             metrics.observe_subphase(
                 "read_file",

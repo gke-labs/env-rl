@@ -667,26 +667,19 @@ except NotFoundError:
 
 Each `SandboxFleet` gets a random `run_id`. A training or eval job usually has
 several processes (an orchestrator that plans and warms, workers that claim and
-step), so give them all the job's id:
+step). Set `FleetConfig.run_id` explicitly to the job's id (any DNS-1123 label
+other than `"warm-pool"`, which is reserved for warm environments created by a
+direct driver `warm_pool()` call without a `run_id`). Every process then
+reports the same run id on handles, warm-pool environments, `ate_env.run_id`
+spans, and `RunReport`, and recovery tooling knows the run id without listing:
 
 ```python
-cfg = FleetConfig(run_id=os.environ["JOB_PREFIX"])   # a DNS-1123 label
-fleet = SandboxFleet(cfg)                             # same run_id in every process
+cfg = FleetConfig(
+    run_id=os.environ["JOB_PREFIX"],   # explicit DNS-1123 run id
+    label_environments=True,           # attach ate-env.dev/run-id + ate-env.dev/owner on server
+)
+fleet = SandboxFleet(cfg)              # generates unique fleet.owner (owner-<12 hex>)
 ```
-
-Handles (`handle.run_id`), the warm-pool environments that `setup()` and
-`warm_images()` create, `ate_env.run_id` on spans, and the run report's
-`environment` block then all carry the job's id. `"warm-pool"` is reserved: it
-is the run id of warm environments created by calling a driver's
-`warm_pool()` without one.
-
-The run id stays in the client. It is not sent to ate-env-api, and environment
-names (`sb-…`, `warm-…`) don't contain it. So `teardown()` still releases only
-the environments that this process created and tracks. An orchestrator can't
-reap a crashed worker's environments by run id: while server-side labels now
-exist on `ate-env-api` (when `--environment-store=configmaps` is enabled),
-fleet-level run labeling and cross-process reaping are not wired in the fleet
-SDK yet (#137).
 
 `teardown(verify=True)` returns a `TeardownReport`: of the environments that the
 reap targeted, the ones that still exist (`surviving`), counted per status
@@ -703,6 +696,123 @@ it as gone. The backend keeps these targets for the 64 most recently reaped
 runs. `report.clean` is also true when `checked` is 0: no reap of the run was
 recorded. A backend that cannot verify raises `NotImplementedError` after the
 reap, which is then complete.
+
+#### Server-side labeling and cross-process reap / verify
+
+By default (`label_environments=False`), `run_id` stays in the client, no
+`GetServerInfo` check runs for `"labels"`, and `teardown()` cleans up only what
+this process created. To enable cross-process cleanup across hard kills
+(`SIGKILL` or node preemption), enable the metadata store on `ate-env-api` (see
+[Server setup for fleet labeling and reaping](../../README.md#server-setup-for-fleet-labeling-and-reaping))
+and set `label_environments=True`:
+
+- **Per-start `owner` uniqueness:** Leaving `owner=None` generates a fresh
+  random `owner-<12 lowercase hex>` per fleet instance (`fleet.owner` on both
+  `SandboxFleet` and `AsyncSandboxFleet`). When setting `FleetConfig.owner`
+  explicitly (for example `<pod-name>-<start-id>`), give every process start its
+  own unique value. Reusing a bare pod name across container restarts gives both
+  the dead and restarted processes the same labels, so `reap_by_label(owner=...)`
+  deletes the live worker's sandboxes and `reap_orphans(alive_owners=...)`
+  misses the dead worker's sandboxes. A child process created with `os.fork()`
+  inherits the parent fleet's `owner` and must construct its own fleet instance.
+- **In-process vs cross-process teardown:** `fleet.teardown()` remains scoped to
+  the environments created by that fleet instance (`owner`), leaving sibling
+  owners sharing the same `run_id` untouched. To reap a dead worker or an aborted
+  run from another process, call `reap_by_label` or `reap_by_label_async`:
+
+  ```python
+  from ate_env_rl import reap_by_label, verify_by_label
+
+  # Reap one dead worker (or omit owner= to reap the whole run), then verify across
+  # informer propagation (recommended settle_s=5.0) and re-reap on survivors.
+  for _ in range(3):
+      reap_report = reap_by_label(endpoint, run_id="job-1", owner="worker-a-1")
+      if not reap_report.ok:
+          raise RuntimeError(f"Reap failed for {reap_report.failed}")
+      report = verify_by_label(endpoint, run_id="job-1", owner="worker-a-1", settle_s=5.0)
+      if report.clean:
+          break
+  else:
+      raise RuntimeError(f"Environments still surviving after retries: {report.surviving}")
+  ```
+
+- **Sweeping orphans (`reap_orphans` / `reap_orphans_async`):** Sweeps only
+  environments carrying both `ate-env.dev/run-id` and `ate-env.dev/owner`
+  (unlabeled and non-fleet-labeled environments, as well as any environment with
+  `create_time is None`, are never touched). Pass either `alive_runs=[...]` (run
+  mode) or both `run_id=...` and `alive_owners=[...]` (owner mode). `min_age_s`
+  defaults to `60.0` s so newly started workers are spared. Age is checked
+  against the caller's UTC clock, so protection is lost if clock skew exceeds
+  `min_age_s`. Callers must also build their alive list less than `min_age_s`
+  before calling `reap_orphans`. Pass `dry_run=True` to preview matches without
+  deleting.
+- **CLI (`ate-env-fleet` / `python -m ate_env_rl.cli`):** Exposes five
+  subcommands using `--endpoint` (default `$ATE_ENV_API_TARGET` or
+  `127.0.0.1:7777`), `--atespace` (default `ate-env`), `--auth-token-file`
+  (default `$SUBSTRATE_ENV_AUTH_TOKEN_FILE` or `$SUBSTRATE_ENV_AUTH_TOKEN`),
+  and optional `--deadline-s` (without `--deadline-s`, cleanup jobs should set
+  their own timeout). Flag abbreviations are disabled; `--run-id` and
+  `--alive-run` require a DNS-1123 label, and `--owner` and `--alive-owner`
+  reject commas and whitespace (even though `FleetConfig.owner` accepts
+  arbitrary label values):
+  - `ate-env-fleet reap --run-id <id> [--owner <owner>] [--dry-run] [--json]`
+  - `ate-env-fleet reap-orphans (--alive-run <id> [--alive-run <id> ...] | --run-id <id> --alive-owner <owner> [--alive-owner <owner> ...]) [--min-age-s <sec>] [--dry-run] [--json]`
+    (`--alive-run` and `--alive-owner` each take one id; repeat the flag once
+    per id rather than comma-separating, and watch stderr for warnings when an
+    alive value matches no listed environment)
+  - `ate-env-fleet verify --run-id <id> [--owner <owner>] [--settle-s <sec>] [--json]`
+  - `ate-env-fleet check --atespace <a>` (checks both `"labels"` on
+    `GetServerInfo` and `ListEnvironments` permission independently)
+  - `ate-env-fleet runs --atespace <a> [--json]` (groups fleet-labeled
+    environments by `(run_id, owner)` with count and oldest `create_time`;
+    text output escapes `\`, `\t`, `\r`, and `\n`, and `--json` is recommended
+    for machine parsing)
+  - Exit codes: `0` on success (including `--dry-run`), `1` on delete failures
+    or surviving environments, `2` on invalid arguments, unsupported server, or
+    RPC errors, `130` on `SIGINT`, and `143` on `SIGTERM` (on `SIGINT` or
+    `SIGTERM`, some deletes may have completed without a report; run
+    `ate-env-fleet verify` to check remaining environments).
+  - Exit `0` from `reap` only means every listed environment was deleted and
+    does not guarantee the run is clean under informer eventual consistency.
+    Run `verify --settle-s 5` and re-reap on exit `1`:
+
+    ```bash
+    for _ in 1 2 3; do
+      ate-env-fleet reap --run-id job-1 --owner worker-a-1 || exit $?
+      ate-env-fleet verify --run-id job-1 --owner worker-a-1 --settle-s 5 && exit 0
+      rc=$?; [ "$rc" -eq 1 ] || exit "$rc"
+    done
+    exit 1
+    ```
+
+- **Security and operational limits:**
+  - **Attribution rather than authorization:** The atespace and bearer token are
+    the authorization boundary. Any caller with a valid token for an atespace
+    can supply any label or reap any run in that atespace. `reap_by_label` does
+    not check owner liveness. Stop the owner first, or the live owner sees
+    `NotFoundError` on deleted sandboxes and keeps creating new ones.
+  - **No UID precondition on delete:** The pre-delete label check inspects the
+    labels returned by `ListEnvironments`, and `DeleteEnvironment` has no UID
+    precondition. An environment ID recreated by another run between list and
+    delete is deleted.
+  - **Informer eventual consistency (`EM-D`, `EM-G`):** `ListEnvironments` with
+    `label_selector` reads from each `ate-env-api` replica's ConfigMap informer,
+    so newly created environments can take a moment to appear across replicas.
+    Use `verify_by_label(..., settle_s=5.0)` and re-reap on survivors.
+  - **Crash-between-writes (`EM-E`) and `ForkEnvironment`:** If `ate-env-api`
+    crashes between creating the Substrate actor and writing its ConfigMap, or
+    when `ForkEnvironment` creates copies (`proto/ateenv/v1alpha/env.proto`),
+    those environments carry no labels and are invisible to label reap/verify.
+  - **Read-only `kubectl` fallback:** `envstore` stores caller labels as JSON
+    in ConfigMap `data["labels"]`, rather than Kubernetes labels, so
+    `kubectl get -l` on custom/fleet keys returns nothing. Operators without an
+    API token can inspect ConfigMaps directly (note `.metadata.name` is
+    `ate-env.<atespace>.<id>`, rather than the raw environment id):
+
+    ```bash
+    kubectl -n <ate-env-api-namespace> get configmaps -l ate-env.dev/atespace=<atespace> -o json \
+      | jq -r '.items[] | (.data.labels // "{}" | fromjson) as $l | select($l["ate-env.dev/run-id"] == "<run-id>") | [.metadata.name, ($l["ate-env.dev/owner"] // "")] | @tsv'
+    ```
 
 ### Concurrency
 
@@ -1204,9 +1314,12 @@ any fleet in the process enables metrics, the client histograms keep
 recording, even for a later fleet with `enable_metrics=False`. The fleet records
 `ate_env_fleet_phase_latency_seconds`, `ate_env_fleet_task_latency_seconds`,
 `ate_env_fleet_run_latency_seconds`, `ate_env_fleet_claims_total`,
-`ate_env_fleet_tasks_total`, `ate_env_fleet_warm_replicas` and
-`ate_env_fleet_release_failures_total`, and the client
-records `ate_env_client_{acquire,exec,suspend,warm_claim,release}_seconds`
+`ate_env_fleet_tasks_total`, `ate_env_fleet_warm_replicas`,
+`ate_env_fleet_release_failures_total` and `ate_env_fleet_faults_total`
+(`strategy, backend, tier, category`), and the client records
+`ate_env_client_faults_total` (`operation, tier, category`, lazily registered
+on first fault observation across the 14 classified client and handle
+operations) alongside `ate_env_client_{acquire,exec,suspend,warm_claim,release}_seconds`
 (`warm_claim` is the time to validate a warm claim; the resume itself
 happens on the first guest request, so it lands in the first `exec`).
 Each `SandboxHandle` also records, with `status` and `source` labels,
@@ -1231,9 +1344,11 @@ leaves them 0 otherwise.
 Collectors register on the first metrics-enabled `Observer`, never at
 import. Labels are limited to `phase`, `backend` (`substrate` or `mock`),
 `family` (the task's repo family, see `ate_env_rl.observability.repo_family`),
-`strategy` and `status` (`ok`, `error`, or `cancelled` for a cancelled or
-interrupted block); environment ids, run ids, commands, paths and image
-tags never become labels. `family` has at most
+`strategy`, `status` (`ok`, `error`, or `cancelled` for a cancelled or
+interrupted block), `tier`, `category` (the 13 closed fault-tier pairs),
+and `operation` (the 14 classified client and handle span suffixes);
+environment ids, run ids, commands, paths, error text and image tags never
+become labels. `family` has at most
 `ate_env_rl.observability.MAX_FAMILIES` (64) values per process: the first 64
 repo families keep their name and later ones are reported as `other`, so a
 dataset with thousands of repos does not grow the series without limit.
@@ -1319,7 +1434,11 @@ ate_env_fleet.run
   255 bytes, or for an argv list whose first item is an assignment. Quoted
   characters are never shell syntax. They
   never hold command arguments, file content or image tags. A command that
-  fails with `check=True` marks its `exec` span as an error.
+  fails with `check=True` marks its `exec` span as an error. Failing
+  `ate_env_fleet.acquire`, `ate_env_fleet.process`, and classified
+  `ate_env_client.<op>` spans also attach `ate_env.fault.tier` and
+  `ate_env.fault.category`, plus structured-only `ate_env.fault.detail` on
+  tier 1 and tier 3 spans (omitted on tier 2 spans).
 - **Propagation.** Every gRPC call on a channel the client creates carries
   the W3C `traceparent` / `tracestate` (never baggage), so `ate-env-api`
   can continue the trace. A caller-owned `Client(channel=...)` gets spans

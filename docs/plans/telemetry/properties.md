@@ -10,7 +10,8 @@ and the Hypothesis tests named "Proposed test" do not exist. Three parts exist:
 - [verify/](./verify/README.md): hand-written Dafny models of P-1 to P-11 and of the two bugs review
   found in #221's first version. CI checks their results (AC-20).
 - `clients/python/tests/test_observability.py` (#279): the P-8 Hypothesis test
-  `test_phase_stats_consistent`.
+  `test_phase_stats_consistent`, and the P-25 Hypothesis test
+  `test_fault_tier_accounting_properties_ac27` (#181).
 
 The tests named as "example coverage on `main`" exist and run in CI.
 
@@ -22,17 +23,18 @@ a minimal counter-example, which then becomes an `@example` regression.
 
 State on `main` with #221:
 
-| Item            | Requirement | State                                                                                                                                                                                                                                                                   |
-| --------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| P-9, P-10, P-11 | AC-15       | Fixed by #221. Before it, a recycle or `warm_pool` that awaited across a reap pooled its actor after the teardown, and overlapping `warm_pool` calls each provisioned the full shortfall.                                                                               |
-| P-14            | AC-3.4      | Open. `SandboxHandle.exec` and `exec_async` (`clients/python/src/ate_env_rl/handle.py`) call `_note_first_command()` before `_exec_span` starts the span, so another thread's exec span can start first.                                                                |
-| P-24            | AC-15.7     | Fixed by #239. Before it, a warm claim whose `get()` succeeded after an overlapping reap deleted the actor returned a deleted environment.                                                                                                                              |
-| P-10            | AC-15.8     | Fixed by #240. Before it, a `warm_pool` call cancelled during its `create()` calls leaked the actors already created: they were neither pooled nor tracked.                                                                                                             |
-| P-10            | AC-15.9     | Fixed by #238. Before it, a delete cancelled after the run's reap, or a `release` whose delete failed or was cancelled while a reap ran, left the actor under the reaped run id, so no later reap deleted it.                                                           |
-| P-10            | AC-15.2     | Fixed by #276. Before it, a cold `acquire` cancelled while its `create()` was in flight (by its own `timeout_s` or its caller) left an actor whose create landed alive and untracked, so no reap deleted it.                                                            |
-| P-10            | AC-15.10    | Fixed by #242. Before it, an `acquire` whose cold create overlapped its own run's reap returned an environment owned under the reaped run id; unless the caller released it, no later reap deleted it.                                                                  |
-| P-21            | AC-18       | AC-18 closed by #368: `TestExecutableNeverRecordsAssignments` (Go `rapid`) and `test_executable_never_records_assignments_prop` (Python Hypothesis) cover 18.1 alongside `executable.json`, with example tests for 18.2; generative coverage for 18.2 remains proposed. |
-| P-22            | AC-17       | Partial (AC-17 closed by #329, #362). Shared vectors in `proto/testdata/client-parity/` replace the hand-copied tables; no property test yet for P-22.                                                                                                                  |
+| Item            | Requirement    | State                                                                                                                                                                                                                                                                   |
+| --------------- | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P-9, P-10, P-11 | AC-15          | Fixed by #221. Before it, a recycle or `warm_pool` that awaited across a reap pooled its actor after the teardown, and overlapping `warm_pool` calls each provisioned the full shortfall.                                                                               |
+| P-14            | AC-3.4         | Open. `SandboxHandle.exec` and `exec_async` (`clients/python/src/ate_env_rl/handle.py`) call `_note_first_command()` before `_exec_span` starts the span, so another thread's exec span can start first.                                                                |
+| P-24            | AC-15.7        | Fixed by #239. Before it, a warm claim whose `get()` succeeded after an overlapping reap deleted the actor returned a deleted environment.                                                                                                                              |
+| P-10            | AC-15.8        | Fixed by #240. Before it, a `warm_pool` call cancelled during its `create()` calls leaked the actors already created: they were neither pooled nor tracked.                                                                                                             |
+| P-10            | AC-15.9        | Fixed by #238. Before it, a delete cancelled after the run's reap, or a `release` whose delete failed or was cancelled while a reap ran, left the actor under the reaped run id, so no later reap deleted it.                                                           |
+| P-10            | AC-15.2        | Fixed by #276. Before it, a cold `acquire` cancelled while its `create()` was in flight (by its own `timeout_s` or its caller) left an actor whose create landed alive and untracked, so no reap deleted it.                                                            |
+| P-10            | AC-15.10       | Fixed by #242. Before it, an `acquire` whose cold create overlapped its own run's reap returned an environment owned under the reaped run id; unless the caller released it, no later reap deleted it.                                                                  |
+| P-21            | AC-18          | AC-18 closed by #368: `TestExecutableNeverRecordsAssignments` (Go `rapid`) and `test_executable_never_records_assignments_prop` (Python Hypothesis) cover 18.1 alongside `executable.json`, with example tests for 18.2; generative coverage for 18.2 remains proposed. |
+| P-22            | AC-17          | Partial (AC-17 closed by #329, #362). Shared vectors in `proto/testdata/client-parity/` replace the hand-copied tables; no property test yet for P-22.                                                                                                                  |
+| P-25            | AC-23 to AC-27 | Met by #181: `test_fault_tier_accounting_properties_ac27` in `clients/python/tests/test_observability.py`.                                                                                                                                                              |
 
 ## Labels and cardinality (AC-9)
 
@@ -214,14 +216,17 @@ rounded `to_dict()` values.
 ### P-16: The report matches its operations
 
 _For any_ sequence of report operations (`add_phase`, `add_task("ok" | other)`, `add_claim`,
-`add_release_error`, warm add and remove), `to_dict()` has exactly the documented keys
-(`strategy, total_s, phases, claims, tasks_ok, tasks_err, release_errors, warm_replicas_total, warm_replicas_peak, environment, fault_classification`).
-Each phase's `count` equals the number of `add_phase` calls for it and its `total_s` equals the sum
-of the clamped durations. `tasks_ok + tasks_err` equals the number of `add_task` calls.
-`release_errors` equals the number of `add_release_error` calls, and `summary()` has a
-`release_errors=` line exactly when it is nonzero. The `summary()` rows follow `RunReport.ORDER`,
-then other phases in first-seen order, then `TOTAL`. `json.loads(json.dumps(to_dict()))` equals
-`to_dict()`.
+`add_release_error`, `add_ttl_late_renewal`, `add_ttl_lost("held" | "pooled")`, warm add and
+remove), `to_dict()` has exactly the documented keys
+(`strategy, total_s, phases, claims, tasks_ok, tasks_err, release_errors, warm_replicas_total, warm_replicas_peak, environment, fault_classification, ttl`),
+where `ttl` has keys `late_renewals, lost_held, lost_pooled`. Each phase's `count` equals the number
+of `add_phase` calls for it and its `total_s` equals the sum of the clamped durations.
+`tasks_ok + tasks_err` equals the number of `add_task` calls. `release_errors` equals the number of
+`add_release_error` calls, and `summary()` has a `release_errors=` line exactly when it is nonzero.
+`ttl.late_renewals`, `ttl.lost_held`, and `ttl.lost_pooled` equal their respective calls, and
+`summary()` has a `ttl:` line exactly when any of the three is nonzero. The `summary()` rows follow
+`RunReport.ORDER`, then other phases in first-seen order, then `TOTAL`.
+`json.loads(json.dumps(to_dict()))` equals `to_dict()`.
 
 **Validates: AC-7.1, AC-7.2, AC-7.4, AC-7.5, AC-7.7**
 
@@ -231,7 +236,8 @@ then other phases in first-seen order, then `TOTAL`. `json.loads(json.dumps(to_d
   dict that replays the same operations).
 - Example coverage on `main`: `test_report_shape_and_summary_order`,
   `test_report_summary_order_has_reap`, `test_run_report_defaults_have_no_release_errors`,
-  `test_fleet_run_report_and_metric_show_failed_releases`.
+  `test_fleet_run_report_and_metric_show_failed_releases`,
+  `test_ttl_observability_counters_and_report`.
 
 ## Metrics registry (AC-8)
 
@@ -240,8 +246,9 @@ then other phases in first-seen order, then `TOTAL`. `json.loads(json.dumps(to_d
 _For any_ sequence of operations from {import, reload `ate_env_rl.observability`, create
 `Observer(enable_metrics=b)`, record a client timing}, nothing is registered before the first
 metrics-enabled `Observer` or client timing. After it, each documented family (including
-`ate_env_fleet_release_failures_total{backend}`) is registered exactly once with exactly its
-documented label names. No operation raises.
+`ate_env_fleet_release_failures_total{backend}`, `ate_env_fleet_ttl_late_renewals_total{backend}`,
+and `ate_env_fleet_ttl_lost_environments_total{backend, state}`) is registered exactly once with
+exactly its documented label names. No operation raises.
 
 **Validates: AC-8.1, AC-8.2, AC-8.3**
 
@@ -520,19 +527,21 @@ with `exc` raises `ValueError`):
 
 **Validates: AC-23.1, AC-23.2, AC-23.3, AC-24.1, AC-24.2, AC-24.3, AC-25.3, AC-26.2, AC-26.3**
 
-- Generators: `st.lists(task_outcome(), min_size=0, max_size=100)`, where `task_outcome()` draws
-  `"ok"`, legacy `exc=None` failures, before-episode failures (`InfrastructureError` subclasses,
-  `SandboxStartError` wrapping `TimeoutError`, `asyncio.TimeoutError`, or `RpcError`,
-  `RpcError(RESOURCE_EXHAUSTED)`, `RpcError(UNIMPLEMENTED)`, and non-SDK exceptions), during-episode
-  `InfrastructureError` subclasses, handle-wrapped `InfrastructureError` with
+- Generators: `st.lists(task_outcome(), min_size=0, max_size=100)`, where `task_outcome()` weights
+  `"ok"` alongside legacy `exc=None` failures, before-episode failures (`InfrastructureError`
+  subclasses, `SandboxStartError` wrapping `TimeoutError`, `asyncio.TimeoutError`,
+  `concurrent.futures.TimeoutError`, or `RpcError`, `RpcError(RESOURCE_EXHAUSTED)`,
+  `RpcError(UNIMPLEMENTED)`, `concurrent.futures.CancelledError`, and non-SDK exceptions),
+  during-episode `InfrastructureError` subclasses, handle-wrapped `InfrastructureError` with
   `__cause__=PermissionDeniedError`, `CommandExecutionError` (including `exit_code=137`),
   `CommandTimeoutError`, `CommandStartError`, `FileNotFoundError`, non-SDK task exceptions
-  (`ValueError`, `RuntimeError`), `asyncio.CancelledError`, and `KeyboardInterrupt`, each paired
-  with arbitrary message strings including misleading keywords (`"no capacity"`, `"crashed"`,
-  `"OOM"`, `STDOUT`/`STDERR` fragments, and secret-like text), plus `target_rate` values in
-  `(0.0, 1.0]`.
-- Proposed test: Hypothesis `test_fault_tier_accounting_properties_ac27` in
-  `clients/python/tests/test_observability.py`.
+  (`ValueError`, `RuntimeError`), and `asyncio.CancelledError` / `KeyboardInterrupt` in both
+  `before_episode` and `during_episode`, covering all 14 `CLIENT_FAULT_OPERATIONS` and paired with
+  arbitrary message strings including misleading keywords (`"no capacity"`, `"crashed"`, `"OOM"`,
+  `STDOUT`/`STDERR` fragments, and secret-like text), plus `target_rate` values in `(0.0, 1.0]`
+  including forced `exact_rate == target_rate` boundary draws.
+- Test: Hypothesis `test_fault_tier_accounting_properties_ac27` in
+  `clients/python/tests/test_observability.py` (#181).
 
 ## Requirement index
 

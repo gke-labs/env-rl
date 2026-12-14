@@ -49,6 +49,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import grpc
 import grpc.aio
 
+from ..faults import classify_fault, format_fault_detail
 from .trace_recorder import (
     TraceTapTracer,
     get_default_trace_processor,
@@ -371,6 +372,28 @@ def set_attributes(span: Any, attributes: Mapping[str, Any]) -> None:
             span.set_attribute(key, value)
         except Exception:  # pragma: no cover - attribute type errors never fail a call
             pass
+
+
+def set_fault_attributes(span: Any, exc: BaseException, phase: str) -> tuple[str, str]:
+    """Attach ``ate_env.fault.*`` attributes to ``span`` for a classified failure (AC-25.4).
+
+    Sets ``ate_env.fault.tier`` and ``ate_env.fault.category`` on all failing
+    spans, plus structured-only ``ate_env.fault.detail`` on tier 1 and tier 3
+    (omitted on tier 2). A None span is ignored after classifying ``(exc, phase)``.
+    """
+    tier, category = classify_fault(exc, phase)
+    if span is None:
+        return tier, category
+    detail = format_fault_detail(exc, tier)
+    set_attributes(
+        span,
+        {
+            "ate_env.fault.tier": tier,
+            "ate_env.fault.category": category,
+            "ate_env.fault.detail": detail,
+        },
+    )
+    return tier, category
 
 
 def image_ref_attr(ref: str | None) -> str | None:

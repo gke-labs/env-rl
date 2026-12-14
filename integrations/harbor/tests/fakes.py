@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import shutil
 import signal
@@ -57,6 +58,8 @@ WARM_MAX_ROUNDS = 10
 WARM_MAX_PROBES = 256
 RUNNING = env_pb2.ENVIRONMENT_STATUS_RUNNING
 SUSPENDED = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
+CRASHED = env_pb2.ENVIRONMENT_STATUS_CRASHED
+DELETING = env_pb2.ENVIRONMENT_STATUS_DELETING
 
 
 class Executor(Protocol):
@@ -229,6 +232,13 @@ class FakeState:
     create_delay: float = 0.0  # answer the create this late, after the server registered it
     unavailable_calls: int = 0  # guest calls answered UNAVAILABLE first, as a cold actor
     fail_exec_containing: str | None = None  # the next exec with this text answers UNAVAILABLE
+    crash_on_exec_containing: str | None = None  # the next exec with this text crashes the actor
+    start_process_attempts: list[str] = field(default_factory=list)
+    suppress_crashed_trailer: bool = False
+    guest_error: tuple[grpc.StatusCode, str, tuple[tuple[str, str], ...]] | None = None
+    get_env_error: tuple[grpc.StatusCode, str] | None = None
+    create_status: int | None = None
+    drop_after_create: bool = False
     required_token: str | None = None  # every call needs "authorization: Bearer <token>"
     wakes: int = 0
     counter: int = 0
@@ -297,6 +307,7 @@ class FakeState:
             atespace=rec["atespace"],
             template=env_pb2.Template(name=rec["template"], atespace=rec["atespace"]),
             status=rec["status"],
+            crash_reason=rec.get("crash_reason", ""),
         )
 
 
@@ -314,9 +325,25 @@ async def _require_env(state: FakeState, context: grpc.aio.ServicerContext) -> d
     env_id = md.get("x-env-id", "")
     if not env_id:
         await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "x-env-id header is required")
+    if state.guest_error is not None:
+        code, message, trailers = state.guest_error
+        if trailers:
+            context.set_trailing_metadata(trailers)
+        await context.abort(code, message)
     rec = state.envs.get(env_id)
     if rec is None:
         await context.abort(grpc.StatusCode.NOT_FOUND, f'environment "{env_id}" not found')
+    if rec["status"] == CRASHED:
+        if not state.suppress_crashed_trailer:
+            context.set_trailing_metadata((("ate-env-start-failure", "crashed"),))
+            reason = rec.get("crash_reason", "oom")
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f'environment "{rec["atespace"]}/{env_id}" crashed: {reason}',
+            )
+        await context.abort(grpc.StatusCode.UNAVAILABLE, f"actor {env_id} is CRASHED")
+    if rec["status"] == DELETING:
+        await context.abort(grpc.StatusCode.UNAVAILABLE, f"actor {env_id} is DELETING")
     if state.unavailable_calls > 0:
         state.unavailable_calls -= 1
         await context.abort(grpc.StatusCode.UNAVAILABLE, f"actor {env_id} is not running")
@@ -377,7 +404,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         s.envs[request.id] = {
             "atespace": atespace,
             "template": derived,
-            "status": RUNNING,
+            "status": s.create_status if s.create_status is not None else RUNNING,
             "executor": executor,
             "image": image,
         }
@@ -387,10 +414,17 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             s.egress_policies[request.id] = s.default_egress_policy
         if s.create_delay:
             await asyncio.sleep(s.create_delay)
-        return env_pb2.CreateEnvironmentResponse(environment=s.env_pb(request.id))
+        resp = env_pb2.CreateEnvironmentResponse(environment=s.env_pb(request.id))
+        if s.drop_after_create:
+            rec = s.envs.pop(request.id)
+            await rec["executor"].close()
+        return resp
 
     async def GetEnvironment(self, request, context):
         await _check_token(self.state, context)
+        if self.state.get_env_error is not None:
+            code, msg = self.state.get_env_error
+            await context.abort(code, msg)
         if request.id not in self.state.envs:
             await context.abort(grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" not found')
         return env_pb2.GetEnvironmentResponse(environment=self.state.env_pb(request.id))
@@ -400,6 +434,12 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         rec = self.state.envs.get(request.id)
         if rec is None:
             await context.abort(grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" not found')
+        if rec["status"] not in (RUNNING, SUSPENDED):
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"MarkSuspending prerequisite not met for Actor: {request.id} "
+                f"(got: {rec['status']}, want ACTOR_STATE_RUNNING)",
+            )
         self.state.suspends.append(request.id)
         rec["status"] = SUSPENDED
         await rec["executor"].pause()
@@ -725,11 +765,22 @@ class FakeProcessService(guest_pb2_grpc.ProcessServiceServicer):
 
     async def StartProcess(self, request, context):
         s = self.state
+        md = {k: v for k, v in (context.invocation_metadata() or ())}
+        s.start_process_attempts.append(md.get("x-env-id", ""))
         rec = await _require_env(s, context)
         command = list(request.command)
         if not command:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "command cannot be empty")
         timeout = request.timeout.ToTimedelta().total_seconds() if request.HasField("timeout") else None
+        if s.crash_on_exec_containing and s.crash_on_exec_containing in command[-1]:
+            s.crash_on_exec_containing = None
+            rec["status"] = CRASHED
+            rec["crash_reason"] = "oom"
+            context.set_trailing_metadata((("ate-env-start-failure", "crashed"),))
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f'environment "{rec["atespace"]}/{md.get("x-env-id", "")}" crashed: oom',
+            )
         if s.fail_exec_containing and s.fail_exec_containing in command[-1]:
             s.fail_exec_containing = None
             await context.abort(grpc.StatusCode.UNAVAILABLE, "transport failed mid-command")
@@ -785,7 +836,7 @@ class FakeFileSystemService(guest_pb2_grpc.FileSystemServiceServicer):
         data = await rec["executor"].read(request.path)
         if data is None:
             await context.abort(
-                grpc.StatusCode.NOT_FOUND, f"open {request.path}: no such file or directory"
+                grpc.StatusCode.NOT_FOUND, f"file {json.dumps(request.path)} not found"
             )
         for i in range(0, len(data), CHUNK):
             yield guest_pb2.ReadFileResponse(chunk=data[i : i + CHUNK])

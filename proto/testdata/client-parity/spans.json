@@ -399,9 +399,11 @@
     },
     "python_only": {
       "attributes": {
-        "ate_env.run_id": "r1"
+        "ate_env.run_id": "r1",
+        "ate_env.fault.tier": "tier2_policy",
+        "ate_env.fault.category": "command_timeout"
       },
-      "reason": "Python fleet SandboxHandle.exec supplies run_id (docs/plans/go-client-parity/README.md D6; docs/plans/telemetry/decisions.md, 2026-11-10)"
+      "reason": "Python fleet SandboxHandle.exec supplies run_id (docs/plans/go-client-parity/README.md D6; docs/plans/telemetry/decisions.md, 2026-11-10) and attaches ate_env.fault.* attributes on failing spans (docs/plans/telemetry/decisions.md, 2026-12-09, #151)"
     }
   },
   {

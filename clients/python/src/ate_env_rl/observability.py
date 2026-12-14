@@ -30,9 +30,10 @@ both stacks compare side by side:
 
 Labels are bounded: ``phase``, ``backend`` (``substrate`` or ``mock``),
 ``family`` (from :func:`repo_family`, at most :data:`MAX_FAMILIES` distinct
-values per process), ``strategy`` and ``status`` (``ok``, ``error`` or
-``cancelled``). Environment ids, run ids, commands, paths and image tags never
-become labels.
+values per process), ``strategy``, ``status`` (``ok``, ``error`` or
+``cancelled``) and ``state`` (``held`` or ``pooled`` on
+``ate_env_fleet_ttl_lost_environments_total``). Environment ids, run ids,
+commands, paths and image tags never become labels.
 """
 
 from __future__ import annotations
@@ -55,6 +56,8 @@ from typing import Any
 from .config import ObservabilityConfig, TracerConfig
 from .faults import (
     DEFAULT_INFRA_FAULT_RATE_TARGET,
+    FAULT_PHASE_BEFORE_EPISODE,
+    FAULT_PHASE_DURING_EPISODE,
     FAULT_TIER_BEFORE_EPISODE,
     FAULT_TIER_DURING_EPISODE,
     FAULT_TIER_POLICY,
@@ -72,7 +75,12 @@ from .telemetry.metrics import (
     status_of,
 )
 from .telemetry.trace_recorder import is_measure_mode, should_auto_enable_tracing
-from .telemetry.tracing import set_attributes, start_span, tracer_from_config
+from .telemetry.tracing import (
+    set_attributes,
+    set_fault_attributes,
+    start_span,
+    tracer_from_config,
+)
 
 __all__ = ["MAX_FAMILIES", "Observer", "RunReport", "repo_family", "serve_metrics"]
 
@@ -83,7 +91,7 @@ FLEET_SPAN_PREFIX = "ate_env_fleet"
 # The ate_env_fleet_* collectors on the default registry, created by _ensure_metrics
 # on the first metrics-enabled Observer, never at import.
 PHASE_LATENCY = TASK_LATENCY = RUN_LATENCY = CLAIMS = TASKS = WARM_REPLICAS = None
-RELEASE_FAILURES = None
+RELEASE_FAILURES = FAULTS = TTL_LATE_RENEWALS = TTL_LOST_ENVIRONMENTS = None
 _METRICS_READY = False
 _METRICS_LOCK = threading.Lock()
 # Collector sets for caller-supplied registries, held weakly so that each set
@@ -141,11 +149,32 @@ def _build_collectors(prom: Any, registry: Any) -> SimpleNamespace:
             ["backend"],
             **reg,
         ),
+        faults=_metric(
+            prom.Counter,
+            "ate_env_fleet_faults_total",
+            "Classified failed fleet tasks by fault tier and category",
+            ["strategy", "backend", "tier", "category"],
+            **reg,
+        ),
         warm_replicas=_metric(
             prom.Gauge,
             "ate_env_fleet_warm_replicas",
             "Current warm replicas",
             ["backend"],
+            **reg,
+        ),
+        ttl_late_renewals=_metric(
+            prom.Counter,
+            "ate_env_fleet_ttl_late_renewals_total",
+            "Environment TTL renewals that started or finished past 2*TTL/3",
+            ["backend"],
+            **reg,
+        ),
+        ttl_lost_environments=_metric(
+            prom.Counter,
+            "ate_env_fleet_ttl_lost_environments_total",
+            "Owned environments reported NotFound while tracked for TTL renewal",
+            ["backend", "state"],
             **reg,
         ),
     )
@@ -158,7 +187,8 @@ def _ensure_metrics(registry: Any = None) -> SimpleNamespace | None:
     prometheus_client.
     """
     global _METRICS_READY, PHASE_LATENCY, TASK_LATENCY, RUN_LATENCY
-    global CLAIMS, TASKS, WARM_REPLICAS, RELEASE_FAILURES
+    global CLAIMS, TASKS, WARM_REPLICAS, RELEASE_FAILURES, FAULTS
+    global TTL_LATE_RENEWALS, TTL_LOST_ENVIRONMENTS
     prom = _load_prom()
     if prom is None:
         log_missing_extra()
@@ -176,7 +206,9 @@ def _ensure_metrics(registry: Any = None) -> SimpleNamespace | None:
                 c.run_latency,
             )
             CLAIMS, TASKS, WARM_REPLICAS = c.claims, c.tasks, c.warm_replicas
-            RELEASE_FAILURES = c.release_failures
+            RELEASE_FAILURES, FAULTS = c.release_failures, c.faults
+            TTL_LATE_RENEWALS = c.ttl_late_renewals
+            TTL_LOST_ENVIRONMENTS = c.ttl_lost_environments
             _METRICS_READY = True
         return SimpleNamespace(
             phase_latency=PHASE_LATENCY,
@@ -186,6 +218,9 @@ def _ensure_metrics(registry: Any = None) -> SimpleNamespace | None:
             tasks=TASKS,
             warm_replicas=WARM_REPLICAS,
             release_failures=RELEASE_FAILURES,
+            faults=FAULTS,
+            ttl_late_renewals=TTL_LATE_RENEWALS,
+            ttl_lost_environments=TTL_LOST_ENVIRONMENTS,
         )
 
 
@@ -274,6 +309,9 @@ class RunReport:
     release_errors: int = 0
     warm_total: int = 0
     peak_warm: int = 0
+    ttl_late_renewals: int = 0
+    ttl_lost_held: int = 0
+    ttl_lost_pooled: int = 0
     environment: dict[str, dict[str, Any]] = field(default_factory=dict)
     target_rate: float = DEFAULT_INFRA_FAULT_RATE_TARGET
     _fault_counts: dict[tuple[str, str], int] = field(default_factory=dict, init=False, repr=False)
@@ -342,6 +380,17 @@ class RunReport:
 
     def add_release_error(self) -> None:
         self.release_errors += 1
+
+    def add_ttl_late_renewal(self) -> None:
+        self.ttl_late_renewals += 1
+
+    def add_ttl_lost(self, state: str) -> None:
+        if state == "held":
+            self.ttl_lost_held += 1
+        elif state == "pooled":
+            self.ttl_lost_pooled += 1
+        else:
+            raise ValueError(f"TTL lost state must be 'held' or 'pooled', got {state!r}")
 
     @property
     def fault_classification(self) -> dict[str, Any]:
@@ -429,6 +478,11 @@ class RunReport:
             "warm_replicas_peak": self.peak_warm,
             "environment": self.environment,
             "fault_classification": self.fault_classification,
+            "ttl": {
+                "late_renewals": self.ttl_late_renewals,
+                "lost_held": self.ttl_lost_held,
+                "lost_pooled": self.ttl_lost_pooled,
+            },
         }
 
     @staticmethod
@@ -487,6 +541,11 @@ class RunReport:
             lines.append(
                 f"  release_errors={self.release_errors}  (failed deletes; "
                 "environments may have leaked)"
+            )
+        if self.ttl_late_renewals or self.ttl_lost_held or self.ttl_lost_pooled:
+            lines.append(
+                f"  ttl: late_renewals={self.ttl_late_renewals}  "
+                f"lost_held={self.ttl_lost_held}  lost_pooled={self.ttl_lost_pooled}"
             )
         return "\n".join(lines)
 
@@ -551,7 +610,9 @@ class Observer:
                 c.run_latency,
             )
             self._claims, self._tasks, self._warm_replicas = c.claims, c.tasks, c.warm_replicas
-            self._release_failures = c.release_failures
+            self._release_failures, self._faults = c.release_failures, c.faults
+            self._ttl_late_renewals = c.ttl_late_renewals
+            self._ttl_lost_environments = c.ttl_lost_environments
         if isinstance(self, _NullObserver):
             self.tracer = None
         else:
@@ -570,6 +631,20 @@ class Observer:
         self._lock = threading.Lock()
         self._warm: dict[str, int] = {}
 
+    _PHASE_FAULT_SCOPE: dict[str, str] = {
+        "acquire": FAULT_PHASE_BEFORE_EPISODE,
+        "process": FAULT_PHASE_DURING_EPISODE,
+    }
+    _PHASE_CONTEXT_SCOPE: dict[str, str] = {
+        "preflight": FAULT_PHASE_BEFORE_EPISODE,
+        "preflight_report": FAULT_PHASE_BEFORE_EPISODE,
+        "preflight_images": FAULT_PHASE_BEFORE_EPISODE,
+        "ensure_template": FAULT_PHASE_BEFORE_EPISODE,
+        "warm_pool": FAULT_PHASE_BEFORE_EPISODE,
+        "acquire": FAULT_PHASE_BEFORE_EPISODE,
+        "process": FAULT_PHASE_DURING_EPISODE,
+    }
+
     @contextlib.contextmanager
     def phase(self, name: str, *, backend: str = "-", family: str = "-") -> Iterator[Any]:
         """Time a phase.
@@ -580,7 +655,14 @@ class Observer:
         """
         start = time.monotonic()
         status = "ok"
-        with start_span(self.tracer, f"{FLEET_SPAN_PREFIX}.{name}") as span:
+        fault_phase = self._PHASE_FAULT_SCOPE.get(name)
+        ctx_phase = self._PHASE_CONTEXT_SCOPE.get(name)
+        phase_cm = (
+            _client_metrics.fault_phase_scope(ctx_phase)
+            if ctx_phase is not None
+            else contextlib.nullcontext()
+        )
+        with start_span(self.tracer, f"{FLEET_SPAN_PREFIX}.{name}") as span, phase_cm:
             set_attributes(
                 span, {"strategy": self._strategy, "backend": backend, "family": family}
             )
@@ -588,6 +670,13 @@ class Observer:
                 yield span
             except BaseException as e:
                 status = status_of(e)
+                if fault_phase is not None and span is not None:
+                    try:
+                        set_fault_attributes(span, e, fault_phase)
+                    except Exception:
+                        logger.debug(
+                            "Failed to set fault attributes on phase %s", name, exc_info=True
+                        )
                 raise
             finally:
                 self.record_phase(
@@ -677,18 +766,24 @@ class Observer:
         be ``"before_episode"`` or ``"during_episode"``; invalid phases raise
         ``ValueError`` before modifying any counter or report field.
         """
+        fault: tuple[str, str] | None = None
         if status != "ok" and exc is not None:
             fault = classify_fault(exc, phase)  # type: ignore[arg-type]
             format_fault_detail(exc, fault[0])
         seconds = max(0.0, seconds)
+        if self._in_run and self.report is not None:
+            with self._lock:
+                self.report.add_task(status, exc=exc, phase=phase)
         if self.metrics:
             self._task_latency.labels(
                 strategy=self._strategy, backend=backend, family=family, status=status
             ).observe(seconds)
             self._tasks.labels(strategy=self._strategy, status=status).inc()
-        if self._in_run and self.report is not None:
-            with self._lock:
-                self.report.add_task(status, exc=exc, phase=phase)
+            if fault is not None:
+                tier, category = fault
+                self._faults.labels(
+                    strategy=self._strategy, backend=backend, tier=tier, category=category
+                ).inc()
 
     def claim(self, backend: str, status: str = "ok") -> None:
         if self.metrics:
@@ -704,6 +799,24 @@ class Observer:
         if self._in_run and self.report is not None:
             with self._lock:
                 self.report.add_release_error()
+
+    def ttl_late_renewal(self, backend: str) -> None:
+        """Record a TTL renewal that started or completed past 2*TTL/3."""
+        if self.metrics:
+            self._ttl_late_renewals.labels(backend=backend).inc()
+        with self._lock:
+            if self._in_run and self.report is not None:
+                self.report.add_ttl_late_renewal()
+
+    def ttl_lost(self, backend: str, state: str) -> None:
+        """Record an owned environment reported NotFound while tracked for TTL."""
+        if state not in ("held", "pooled"):
+            raise ValueError(f"TTL lost state must be 'held' or 'pooled', got {state!r}")
+        if self.metrics:
+            self._ttl_lost_environments.labels(backend=backend, state=state).inc()
+        with self._lock:
+            if self._in_run and self.report is not None:
+                self.report.add_ttl_lost(state)
 
     # The warm-replica gauge is shared by every Observer in the process, so
     # each one moves it by its own deltas (inc/dec) instead of setting it to

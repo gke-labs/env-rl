@@ -381,6 +381,13 @@ async def test_ca15_token_precedence(tmp_path, monkeypatch, external_channel):
             ValueError,
             f"SUBSTRATE_ENV_AUTH_TOKEN_FILE.*{re.escape(str(tmp_path / 'bad-newline'))}.*control or non-ASCII",
         )
+        monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+        for bad_env in ("a\nb", "a\tb", "toké"):
+            monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", bad_env)
+            await construct_expecting(
+                ValueError, "SUBSTRATE_ENV_AUTH_TOKEN.*control or non-ASCII"
+            )
+        monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
 
         # Wrong type for auth_token_file (including a PathLike returning bytes) raises TypeError.
         class _BytesPath:
