@@ -68,6 +68,7 @@ from ate_env_rl import (
     SandboxFleet,
     Signal,
     Task,
+    TracerConfig,
     tls_context_from_env,
 )
 
@@ -79,6 +80,8 @@ TEMPLATE = os.environ.get("ATE_ENV_TEMPLATE")
 ROOTFS_IMAGE = os.environ.get("ATE_ENV_ROOTFS_IMAGE")
 AUTH_TOKEN = os.environ.get("SUBSTRATE_ENV_AUTH_TOKEN")
 EXPECTED_MARKER = os.environ.get("ATE_ENV_EXPECTED_MARKER")
+# The --route-timeout that hack/ci/e2e.py set on the router for RS-32.
+ROUTE_TIMEOUT = os.environ.get("ATE_ENV_ROUTE_TIMEOUT")
 
 pytestmark = pytest.mark.skipif(
     not TARGET,
@@ -136,6 +139,47 @@ async def _wait_for_status(client, env, want: EnvironmentStatus, timeout: float 
             return
         await asyncio.sleep(2)
     raise AssertionError(f"environment {env.id} stuck in {status!r}, wanted {want!r}")
+
+
+async def _wait_suspended(env, timeout: float = 180) -> None:
+    """Poll env.info() every 0.25 s until SUSPENDED. A reopen of a follow
+    wakes the environment again (RS-J), so a slower poll can miss the state."""
+    deadline = time.monotonic() + timeout
+    seen: list[EnvironmentStatus] = []
+    while time.monotonic() < deadline:
+        status = (await env.info()).status
+        if status == EnvironmentStatus.SUSPENDED:
+            return
+        if not seen or seen[-1] != status:
+            seen.append(status)
+        await asyncio.sleep(0.25)
+    raise AssertionError(f"environment {env.id} not SUSPENDED within {timeout} s (statuses {seen})")
+
+
+class _RecordingProcesses:
+    """Wraps the ProcessService stub of a client and records the process ID
+    of each StreamProcessOutput call, so a test can follow a shell()'s
+    process from another client."""
+
+    def __init__(self, stub):
+        self._stub = stub
+        self.process_ids: list[str] = []
+
+    def __getattr__(self, name):
+        return getattr(self._stub, name)
+
+    def StreamProcessOutput(self, request, **kwargs):  # noqa: N802 (gRPC method name)
+        self.process_ids.append(request.process_id)
+        return self._stub.StreamProcessOutput(request, **kwargs)
+
+
+def _shell_resumes(spans, env_id: str) -> list:
+    """The ate_env.output_resumes of each finished shell span of env_id."""
+    return [
+        s.attributes.get("ate_env.output_resumes")
+        for s in spans.get_finished_spans()
+        if s.name == "ate_env_client.shell" and s.attributes.get("ate.actor.name") == env_id
+    ]
 
 
 async def _wait_until_deleted(env, timeout: float = 60) -> None:
@@ -395,6 +439,79 @@ async def test_full_lifecycle(client):
 
     # Deletion is reflected in the control plane.
     await _wait_until_deleted(env)
+
+
+async def test_shell_resumes_across_suspend(client, spans):
+    """RS-31: shell() of `echo a; sleep 60; echo b`, whose environment a
+    second client suspends once a arrived, returns the whole output and exit
+    code 0 after the reopen woke the environment (RS-J), and its shell span
+    records the resume."""
+    env_id = f"pye2e-rs-{uuid.uuid4().hex[:8]}"
+    env = await client.create(env_id, template_name=TEMPLATE)
+    traced = Client(TARGET, auth_token=AUTH_TOKEN, tracer_config=TracerConfig(enable_tracing=True))
+    task = None
+    try:
+        await _wait_until_serving(env)
+        # The Python client takes no interceptors beside its own, so the test
+        # wraps its private stub to learn the process ID of shell().
+        recorder = _RecordingProcesses(traced._processes)
+        traced._processes = recorder
+        spans.clear()
+        task = asyncio.create_task(
+            traced.env(env_id, atespace=env.atespace).shell("echo a; sleep 60; echo b")
+        )
+        deadline = time.monotonic() + 120
+        out = b""
+        while b"a\n" not in out:
+            assert not task.done(), f"shell() returned before the suspend: {task.result()!r}"
+            assert time.monotonic() < deadline, f"no a from shell() within 120 s (output {out!r})"
+            await asyncio.sleep(0.5)
+            if recorder.process_ids:
+                proc = env.process(recorder.process_ids[0])
+                out = b"".join([o.stdout async for o in proc.output() if o.stdout])
+        await env.suspend()
+        await _wait_suspended(env)
+        assert not task.done(), f"shell() returned before SUSPENDED was seen: {task.result()!r}"
+        result = await asyncio.wait_for(task, 600)
+        assert (result.stdout, result.stderr, result.exit_code) == ("a\nb\n", "", 0)
+        resumes = _shell_resumes(spans, env_id)
+        assert len(resumes) == 1 and (resumes[0] or 0) >= 1, f"output_resumes of the shell spans: {resumes}"
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+        await traced.close()
+        try:
+            await env.delete()
+        except EnvError as e:
+            pytest.fail(f"cleanup delete of {env_id} failed: {e}")
+
+
+@pytest.mark.skipif(
+    not ROUTE_TIMEOUT,
+    reason="set ATE_ENV_ROUTE_TIMEOUT to the --route-timeout of the router (hack/ci/e2e.py lowers it to 30s)",
+)
+async def test_shell_resumes_across_route_timeout(client, spans):
+    """RS-32: with the router's --route-timeout lowered to
+    ATE_ENV_ROUTE_TIMEOUT, shell() of a command silent for 75 s returns its
+    output and exit code 0, and its shell span counts a resume for each cut."""
+    env_id = f"pye2e-rs-{uuid.uuid4().hex[:8]}"
+    env = await client.create(env_id, template_name=TEMPLATE)
+    traced = Client(TARGET, auth_token=AUTH_TOKEN, tracer_config=TracerConfig(enable_tracing=True))
+    try:
+        await _wait_until_serving(env)
+        spans.clear()
+        result = await asyncio.wait_for(
+            traced.env(env_id, atespace=env.atespace).shell("sleep 75; echo done"), 600
+        )
+        assert (result.stdout, result.stderr, result.exit_code) == ("done\n", "", 0)
+        resumes = _shell_resumes(spans, env_id)
+        assert len(resumes) == 1 and (resumes[0] or 0) >= 2, f"output_resumes of the shell spans: {resumes}"
+    finally:
+        await traced.close()
+        try:
+            await env.delete()
+        except EnvError as e:
+            pytest.fail(f"cleanup delete of {env_id} failed: {e}")
 
 
 async def _list_all(client, **kwargs) -> list:

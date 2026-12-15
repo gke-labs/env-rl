@@ -1515,15 +1515,22 @@ func e2eAPITLS(t *testing.T, u *url.URL) *tls.Config {
 	return cfg
 }
 
-// e2eAPIClient returns a client of ATE_ENV_API_TARGET with the TLS config of
-// e2eAPITLS.
+// e2eAPIClient returns a client of ATE_ENV_API_TARGET with the options of
+// e2eClientOptions.
 func e2eAPIClient(t *testing.T, target string) (*env.Client, error) {
 	t.Helper()
-	return env.NewClient(env.ClientOptions{
+	return env.NewClient(e2eClientOptions(t, target))
+}
+
+// e2eClientOptions returns the options of a client of ATE_ENV_API_TARGET:
+// SUBSTRATE_ENV_AUTH_TOKEN and the TLS config of e2eAPITLS.
+func e2eClientOptions(t *testing.T, target string) env.ClientOptions {
+	t.Helper()
+	return env.ClientOptions{
 		Endpoint:  target,
 		AuthToken: os.Getenv("SUBSTRATE_ENV_AUTH_TOKEN"),
 		TLSConfig: e2eNormalizeHTTPTarget(t, target).tls,
-	})
+	}
 }
 
 func e2eSleep(ctx context.Context, d time.Duration) error {

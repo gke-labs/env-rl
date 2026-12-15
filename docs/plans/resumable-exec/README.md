@@ -449,9 +449,11 @@ Decided in the review (2026-12-07):
 - ate-env-api (optional pull request): the fake router breaks the guest leg after N messages.
 - Kind e2e: first a running process survives a suspend and resume. Then a command prints, sleeps 60
   s and prints again while a second client suspends the environment, and the test waits for
-  `SUSPENDED` before the second print. Both SDKs return the output once and exit 0. If the Kind job
-  can set the router's `--route-timeout`, a third test lowers it to 30 s and checks the resume
-  across the cuts. Otherwise pull request 4 runs it on a GKE dev cluster and records the run.
+  `SUSPENDED` before the second print. Both SDKs return the output once and exit 0. A phase of
+  `hack/ci/e2e.py` after the suites runs them. With `RS32_ROUTE_TIMEOUT=1` the phase then lowers the
+  router's `--route-timeout` to 30 s, as the manual run below did, runs the route-timeout tests and
+  restores the router. That part is opt-in because it adds two router rollouts and about four
+  minutes of commands to the job.
 - Route-timeout status: recorded on 2026-12-12 on a Kind cluster (`hack/ci/e2e.py` with
   `KEEP_CLUSTER=1`, env-rl `7260f11`, Substrate `v1.0.0`), with the router's `--route-timeout`
   lowered to 30 s (`kubectl -n ate-system patch deploy atenet-router` adding the flag to its args).
@@ -460,7 +462,21 @@ Decided in the review (2026-12-07):
   `stream terminated by RST_STREAM with error code: INTERNAL_ERROR`. The silent stream failed at
   30.0 s with `Unavailable` `upstream request timeout`. The router's Envoy access log shows both as
   `200 UT` (upstream timeout) after 30 s, and `ate-env-api` logged nothing for the guest leg. Both
-  codes are resumable under `RS-C`, and the parity vectors carry both messages.
+  codes are resumable under `RS-C`, and the parity vectors carry both messages. The Kind e2e of pull
+  request 4 (2026-12-15, `RS32_ROUTE_TIMEOUT=1`) saw the same codes inside `Run`: a command that
+  printed every second for 90 s was cut three times with `Internal` after 30 s and 29 or 30 messages
+  each, and `sleep 75; echo done` twice with `Unavailable` `upstream request timeout` after 30 s and
+  no message. Both returned the whole output.
+- Suspend and resume: recorded by the Kind e2e of pull request 4 on 2026-12-15 (env-rl `3f52af7`
+  plus the pull request, Substrate `v1.0.0`). A suspend cuts an open follow stream at once: the
+  stream failed with `Internal` `stream terminated by RST_STREAM with error code: INTERNAL_ERROR` as
+  the suspend began, and `Suspend` returned 0.4 s later. It does not drain the stream. The guest's
+  process timeout does not count the time suspended: a `sleep 600` with a 60 s timeout, started
+  before a suspend of about 31 s, was killed 91 s after its start. An earlier run with a 90 s
+  timeout saw 121 s. A process keeps its pid across the suspend, and a counter that prints every
+  second prints no line while the environment is suspended. `Run` of `echo a; sleep 60; echo b`
+  across a suspend returned after 65 s. `TestE2EProcessSurvivesSuspend` asserts the timeout and the
+  counter.
 
 ## Pull requests
 
@@ -498,7 +514,10 @@ Each code pull request updates the docs it touches: `clients/go/README.md`, the 
 3. Is the server option worth doing after the client one? It helps raw `Process.Output` callers and
    older SDKs only.
 4. Is a fixed 4-minute window right, or should it follow a client option for operators that lower
-   `--route-timeout`? The plan adds no option until someone needs it.
-5. Does a suspend wait for the open stream to drain, or cut it at once? Does the guest's process
-   timeout (`time.AfterFunc`, `tracker.go:487-491`) count the time an environment spent suspended?
-   Pull request 4 records both.
+   `--route-timeout`? The plan adds no option until someone needs it. Until `RS-37` is deployed, a
+   silent attempt under a 30 s route timeout ends with `Unavailable` before its headers and counts
+   against the budget, so a command silent for more than about 11 route timeouts fails (see "Older
+   servers").
+5. Answered by pull request 4 (see "Testing", suspend and resume): a suspend cuts an open stream at
+   once with `Internal`, and the guest's process timeout (`time.AfterFunc`, `tracker.go:487-491`)
+   does not count the time an environment spent suspended.

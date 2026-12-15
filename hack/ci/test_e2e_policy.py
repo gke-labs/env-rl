@@ -722,6 +722,9 @@ def test_ca19_run_tests_dial_tls(monkeypatch, tmp_path):
     # The smoke test run must require TLS so test_ca19_tls_static_token cannot skip silently.
     _, smoke_env, _ = next(r for r in runs if any("hack/ci/test_smoke.py" in a for a in r[0]))
     assert smoke_env["ATE_ENV_EXPECT_TLS"] == "1"
+    # The resume tests of test_full_stack.py run in check_rs_resumable_exec.
+    full_stack, _, _ = next(r for r in runs if any("tests/e2e/test_full_stack.py" in a for a in r[0]))
+    assert full_stack[full_stack.index("-k") + 1] == f"not {e2e.RS_PY_TESTS}"
     # The E2B SDK's data plane dials the Service's name, mapped in the hosts
     # file, and trusts SSL_CERT_FILE with the bundle (the E2B README).
     _, env, _ = next(r for r in runs if any(sandbox in a for a in r[0]))
@@ -1083,3 +1086,146 @@ def test_ca19_roots_and_bundle_keeps_system_roots(monkeypatch, tmp_path):
     monkeypatch.setattr(e2e.ssl, "get_default_verify_paths", lambda: SimpleNamespace(cafile=str(default_roots)))
     out3 = e2e.roots_and_bundle(bundle, tmp_path / "out3.pem")
     assert out3.read_text() == default_roots.read_text() + bundle
+
+
+@pytest.mark.parametrize(
+    "args, want",
+    [
+        (["router", "--mode=ingress"], ["router", "--mode=ingress", "--route-timeout=30s"]),
+        (["router", "--route-timeout=5m", "--mode=ingress"], ["router", "--mode=ingress", "--route-timeout=30s"]),
+        (["router", "--route-timeout", "5m", "--mode=ingress"], ["router", "--mode=ingress", "--route-timeout=30s"]),
+        ([], ["--route-timeout=30s"]),
+    ],
+)
+def test_rs32_with_route_timeout_replaces_either_form(args, want):
+    """RS-32: the router gets one --route-timeout, in place of any it had."""
+    assert e2e.with_route_timeout(args, "30s") == want
+
+
+def _router_deploy(args: list[str]) -> dict:
+    return {"spec": {"template": {"spec": {"containers": [{"name": "envoy", "args": ["-c", "x"]}, {"name": "atenet-router", "args": list(args)}]}}}}
+
+
+def test_rs32_router_args_patch_tests_and_sets_the_router_container():
+    """RS-32: the patch names the router's container by index and fails on
+    the server when its args changed since the read."""
+    deploy = _router_deploy(["router"])
+    path = "/spec/template/spec/containers/1/args"
+    assert e2e.router_args_patch(deploy, ["router", "--route-timeout=30s"]) == [
+        {"op": "test", "path": path, "value": ["router"]},
+        {"op": "add", "path": path, "value": ["router", "--route-timeout=30s"]},
+    ]
+    with pytest.raises(RuntimeError, match="no container atenet-router"):
+        e2e.router_args({"spec": {"template": {"spec": {"containers": [{"name": "envoy"}]}}}})
+
+
+class _RSKubectl:
+    """Scripted lib.run for check_rs_resumable_exec: the router Deployment
+    with args that patches change, the test runs, and the logs. The first
+    command that contains fail fails."""
+
+    def __init__(self, fail: str | None = None, args: list[str] | None = None):
+        self.args = args or ["router", "--mode=ingress"]
+        self.calls: list[tuple[list[str], dict | None]] = []
+        self.fail = fail
+
+    def __call__(self, *argv, env=None, check=True, **_kw):
+        argv = [str(a) for a in argv]
+        self.calls.append((argv, env))
+        out = ""
+        if argv[:1] == ["kubectl"] and "get" in argv and "deploy" in argv:
+            out = json.dumps(_router_deploy(self.args))
+        elif argv[:1] == ["kubectl"] and "patch" in argv:
+            test, add = json.loads(argv[argv.index("-p") + 1])
+            assert test["value"] == self.args
+            self.args = add["value"]
+        elif self.fail and any(self.fail in a for a in argv):
+            self.fail = None
+            raise RuntimeError(f"Command failed: {' '.join(argv)}")
+        return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
+
+    def runs(self, what: str) -> list[tuple[list[str], dict | None]]:
+        return [(a, e) for a, e in self.calls if any(what in x for x in a)]
+
+
+def _run_rs_phase(monkeypatch, tmp_path, kubectl, rs32: bool):
+    @contextlib.contextmanager
+    def fake_forward(context, ns, svc, port, target_port=7777):
+        assert (context, ns, svc, port) == ("kind-test", "team-a", "svc/ate-env-api", 18080)
+        yield f"127.0.0.1:{port}"
+
+    monkeypatch.setattr(e2e.lib, "run", kubectl)
+    monkeypatch.setattr(e2e.lib, "port_forward", fake_forward)
+    monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: f"/bin/{name}" if name == "pytest" else None)
+    monkeypatch.delenv("PYTEST_BIN", raising=False)
+    if rs32:
+        monkeypatch.setenv("RS32_ROUTE_TIMEOUT", "1")
+    else:
+        monkeypatch.delenv("RS32_ROUTE_TIMEOUT", raising=False)
+    target = SimpleNamespace(context="kind-test")
+    e2e.check_rs_resumable_exec(tmp_path, target, "team-a", "tmpl", 18080, "tok", "PEM")
+
+
+def test_rs_phase_runs_the_resume_tests_over_tls_and_restores_the_router(monkeypatch, tmp_path):
+    """RS-30 to RS-32: the phase runs the Go and Python resume tests over the
+    TLS port-forward, then the RS-32 tests with the router's --route-timeout
+    at 30s, and gives the router its args back."""
+    kubectl = _RSKubectl()
+    _run_rs_phase(monkeypatch, tmp_path, kubectl, rs32=True)
+    tests = [(a, e) for a, e in kubectl.calls if e is not None]
+    assert [next(x for x in a if x.startswith(("^", "test_"))) for a, _ in tests] == [
+        e2e.RS_GO_TESTS, e2e.RS_PY_SUSPEND, e2e.RS32_GO_TEST, e2e.RS32_PY_TEST,
+    ]
+    for argv, env in tests:
+        assert env["ATE_ENV_API_TARGET"] == "https://127.0.0.1:18080", argv
+        assert env["SUBSTRATE_ENV_TLS_SERVER_NAME"] == "ate-env-api.team-a.svc", argv
+        assert env["SUBSTRATE_ENV_AUTH_TOKEN"] == "tok", argv
+        assert ("ATE_ENV_ROUTE_TIMEOUT" in env) == any("RouteTimeout" in a or "route_timeout" in a for a in argv), argv
+    patches = kubectl.runs("--type=json")
+    assert len(patches) == 2
+    names = [a for a, _ in kubectl.calls]
+    assert names.index(patches[0][0]) < names.index(tests[2][0]) < names.index(tests[3][0]) < names.index(patches[1][0])
+    assert kubectl.args == ["router", "--mode=ingress"]
+    assert len(kubectl.runs("rollout")) == 2
+
+
+def test_rs_phase_skips_rs32_without_the_variable(monkeypatch, tmp_path):
+    """RS-32 is opt-in: without RS32_ROUTE_TIMEOUT=1 the phase runs the RS-30
+    and RS-31 tests and leaves the router alone."""
+    kubectl = _RSKubectl()
+    _run_rs_phase(monkeypatch, tmp_path, kubectl, rs32=False)
+    assert not kubectl.runs("patch") and not kubectl.runs("RouteTimeout") and not kubectl.runs("route_timeout")
+    assert len(kubectl.runs(e2e.RS_GO_TESTS)) == len(kubectl.runs(e2e.RS_PY_SUSPEND)) == 1
+
+
+def test_rs_phase_restores_the_router_and_prints_logs_on_a_failure(monkeypatch, tmp_path):
+    kubectl = _RSKubectl(fail=e2e.RS32_GO_TEST)
+    with pytest.raises(RuntimeError, match="RouteTimeout"):
+        _run_rs_phase(monkeypatch, tmp_path, kubectl, rs32=True)
+    assert kubectl.args == ["router", "--mode=ingress"]
+    assert not kubectl.runs(e2e.RS32_PY_TEST)
+    names = [a for a, _ in kubectl.calls]
+    router_logs = next(a for a in names if "logs" in a and "deploy/atenet-router" in a)
+    # The router's logs come from the pod that served the failed test, before
+    # the restore replaces it.
+    assert names.index(router_logs) < names.index(kubectl.runs("--type=json")[1][0])
+    assert kubectl.runs("deploy/ate-env-api")
+
+
+def test_rs32_restores_the_router_when_its_rollout_fails(monkeypatch, tmp_path):
+    """RS-32: a rollout that fails after the patch still gets the args back."""
+    kubectl = _RSKubectl(fail="rollout")
+    with pytest.raises(RuntimeError, match="rollout"):
+        _run_rs_phase(monkeypatch, tmp_path, kubectl, rs32=True)
+    assert kubectl.args == ["router", "--mode=ingress"]
+    assert not kubectl.runs(e2e.RS32_GO_TEST)
+
+
+def test_rs32_refuses_a_router_that_sets_a_route_timeout(monkeypatch, tmp_path):
+    """RS-32: a router left with --route-timeout by a killed run fails the
+    phase, since restoring those args would keep the lowered timeout."""
+    kubectl = _RSKubectl(args=["router", "--route-timeout=30s"])
+    with pytest.raises(RuntimeError, match="already sets --route-timeout"):
+        _run_rs_phase(monkeypatch, tmp_path, kubectl, rs32=True)
+    assert not kubectl.runs("--type=json")

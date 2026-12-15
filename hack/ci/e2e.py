@@ -35,6 +35,9 @@ What it does:
   9. Forwards a free local port and runs portable smoke test (with the CA-19 TLS check), Python SDK full-stack tests, Go SDK full-stack tests, NeMo Gym provider live test, envd runtime layer live test, swebench-loader Go SDK smoke test, and Harbor provider live trial test.
      Each dials https://127.0.0.1:<port> and trusts the servicedns ClusterTrustBundle for ate-env-api.<namespace>.svc
      (SUBSTRATE_ENV_TLS_CA_FILE, SUBSTRATE_ENV_TLS_SERVER_NAME).
+     Then runs the resume tests (RS-30, RS-31): a process survives a suspend, and Go Run and Python shell() return
+     the whole output of a command that a second client suspends. With RS32_ROUTE_TIMEOUT=1 it lowers the router's
+     --route-timeout to 30s, runs the RS-32 tests, and restores the router.
   10. Grants ate-env-reporter the global viewer role, deploys it and waits for its first snapshot, then runs it on the host with -out-dir for three ticks and accepts the files with TestE2ESnapshotDir.
       Reads the securityContext back from the live ate-env-reporter pod (MH-5).
   11. Redeploys ate-env-api over TLS with an OIDC provider for the cluster's issuer and a policy, and without the
@@ -74,6 +77,7 @@ Environment variables:
   ATE_INGRESS_ALLOWED_SPIFFE_IDS  (auto)              Allowed SPIFFE IDs for router TLS ingress
   PYTEST_BIN                      (auto)              Path to pytest binary or python test runner
   HARBOR_PYTEST_BIN               (auto)              Path to pytest binary with harbor installed (defaults to .#python-env-harbor or host PATH)
+  RS32_ROUTE_TIMEOUT              0                   Set to 1 to run RS-32 with the router's --route-timeout lowered to 30s
 
 Outputs / exit codes:
   - Provisions test cluster and Docker containers; publishes images to target registry.
@@ -1305,6 +1309,141 @@ def check_ca21_oidc_policy(target: KindTarget, ate_env: Path, ns: str, tmpl: str
         lib.run(*kctl, "delete", "namespace", CA21_NS, "--ignore-not-found", "--wait=false", check=False)
 
 
+# RS-30 to RS-32 (docs/plans/resumable-exec): a phase after the suites runs
+# the resume tests of both SDKs, then, with RS32_ROUTE_TIMEOUT_ENV set, lowers
+# the router's --route-timeout and runs the route-timeout tests.
+RS_GO_TESTS = "^(TestE2EProcessSurvivesSuspend|TestE2ERunResumesAcrossSuspend)$"
+RS32_GO_TEST = "^TestE2ERunResumesAcrossRouteTimeout$"
+# The keyword of the Python resume tests in test_full_stack.py, which the
+# suite of run_tests leaves to this phase.
+RS_PY_TESTS = "resumes_across"
+RS_PY_SUSPEND = "test_shell_resumes_across_suspend"
+RS32_PY_TEST = "test_shell_resumes_across_route_timeout"
+# RS-32 adds two router rollouts and about four minutes of commands, so it is
+# opt-in: set this variable to 1 to run it.
+RS32_ROUTE_TIMEOUT_ENV = "RS32_ROUTE_TIMEOUT"
+RS32_ROUTE_TIMEOUT = "30s"
+ROUTER_NS = "ate-system"
+ROUTER = "atenet-router"
+
+
+def with_route_timeout(args: list[str], timeout: str) -> list[str]:
+    """Returns args with --route-timeout=timeout in place of any
+    --route-timeout they have, in either form."""
+    kept, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg == "--route-timeout":
+            skip = True
+        elif not arg.startswith("--route-timeout="):
+            kept.append(arg)
+    return [*kept, f"--route-timeout={timeout}"]
+
+
+def router_args(deploy: dict) -> tuple[int, list[str]]:
+    """Returns the index and the args of the ROUTER container of deploy."""
+    for i, c in enumerate(deploy["spec"]["template"]["spec"]["containers"]):
+        if c.get("name") == ROUTER:
+            return i, list(c.get("args") or [])
+    raise RuntimeError(f"RS-32: deploy/{ROUTER} has no container {ROUTER}")
+
+
+def router_args_patch(deploy: dict, args: list[str]) -> list[dict]:
+    """Returns a JSON patch that sets the args of the ROUTER container of
+    deploy to args, if the container still has the args read from deploy."""
+    i, current = router_args(deploy)
+    path = f"/spec/template/spec/containers/{i}/args"
+    return [{"op": "test", "path": path, "value": current}, {"op": "add", "path": path, "value": args}]
+
+
+@contextlib.contextmanager
+def router_route_timeout(target: KindTarget, timeout: str):
+    """Runs the block with the router's --route-timeout at timeout, as the
+    plan's manual run did, and restores the router's args after it. It waits
+    for each rollout. A router that already sets --route-timeout fails it,
+    since that is what a run killed inside the block leaves on
+    REUSE_CLUSTER. On a failure it prints the router's logs before the
+    restore replaces its pod."""
+    kctl = ["kubectl", f"--context={target.context}", "-n", ROUTER_NS]
+
+    def patch(args: list[str]) -> None:
+        deploy = json.loads(lib.run(*kctl, "get", "deploy", ROUTER, "-o", "json").stdout)
+        lib.run(*kctl, "patch", "deploy", ROUTER, "--type=json", "-p", json.dumps(router_args_patch(deploy, args)))
+
+    def rollout() -> None:
+        lib.run(*kctl, "rollout", "status", f"deploy/{ROUTER}", "--timeout=300s", capture=False)
+
+    original = router_args(json.loads(lib.run(*kctl, "get", "deploy", ROUTER, "-o", "json").stdout))[1]
+    if any(a == "--route-timeout" or a.startswith("--route-timeout=") for a in original):
+        raise RuntimeError(f"RS-32: deploy/{ROUTER} already sets --route-timeout ({original}); restore its args first")
+    lib.step(f"RS-32: setting --route-timeout={timeout} on deploy/{ROUTER}...")
+    patch(with_route_timeout(original, timeout))
+    try:
+        rollout()
+        yield
+    except BaseException:
+        lib.step(f"RS-32: the logs of deploy/{ROUTER} after the failure:")
+        lib.run(*kctl, "logs", f"deploy/{ROUTER}", "--all-containers", "--tail=100", check=False, capture=False)
+        raise
+    finally:
+        lib.step(f"RS-32: restoring the args of deploy/{ROUTER}...")
+        patch(original)
+        rollout()
+
+
+def check_rs_resumable_exec(
+    root: Path, target: KindTarget, ns: str, tmpl: str, port: int, auth_token: str, ca_pem: str
+) -> None:
+    """RS-30 to RS-32: Run and shell() across a suspend and route timeouts.
+
+    Under the same port-forward and TLS as run_tests, it runs the Go tests
+    of RS-30 and RS-31 and the Python test of RS-31. With
+    RS32_ROUTE_TIMEOUT_ENV=1 it then lowers the router's --route-timeout to
+    RS32_ROUTE_TIMEOUT and runs the Go and Python tests of RS-32, and
+    restores the router after them. The logs of ate-env-api, and of the
+    router for an RS-32 failure, end the output of a failure.
+    """
+    lib.step("RS-30, RS-31: running the resume tests across a suspend...")
+    endpoint = f"https://127.0.0.1:{port}"
+    kctl = ["kubectl", f"--context={target.context}"]
+    with tempfile.TemporaryDirectory() as ca_dir, lib.port_forward(target.context, ns, "svc/ate-env-api", port):
+        ca_file = Path(ca_dir) / "ca.pem"
+        ca_file.write_text(ca_pem)
+        test_env = dict(
+            os.environ,
+            NAMESPACE=ns,
+            ATE_ENV_API_TARGET=endpoint,
+            ATE_ENV_GUEST_TARGET="",
+            SUBSTRATE_ENV_TLS_CA_FILE=str(ca_file),
+            SUBSTRATE_ENV_TLS_SERVER_NAME=api_server_name(ns),
+            SUBSTRATE_ENV_AUTH_TOKEN=auth_token,
+            ATE_ENV_TEMPLATE=tmpl,
+            REPO_ROOT=str(root),
+        )
+
+        def go_test(run: str, env: dict[str, str]) -> None:
+            lib.run("go", "-C", str(root), "test", "-v", "-race", "-count=1", "-timeout", "20m", "./clients/go", "-run", run, env=env, capture=False)
+
+        def py_test(name: str, env: dict[str, str]) -> None:
+            lib.run(*pytest_cmd(), str(root / "clients/python/tests/e2e/test_full_stack.py"), "-v", "-k", name, env=env, capture=False)
+
+        try:
+            go_test(RS_GO_TESTS, test_env)
+            py_test(RS_PY_SUSPEND, test_env)
+            if os.environ.get(RS32_ROUTE_TIMEOUT_ENV) == "1":
+                rs32_env = {**test_env, "ATE_ENV_ROUTE_TIMEOUT": RS32_ROUTE_TIMEOUT}
+                with router_route_timeout(target, RS32_ROUTE_TIMEOUT):
+                    go_test(RS32_GO_TEST, rs32_env)
+                    py_test(RS32_PY_TEST, rs32_env)
+            else:
+                lib.step(f"RS-32: skipped; set {RS32_ROUTE_TIMEOUT_ENV}=1 to run it")
+        except RuntimeError:
+            lib.step("RS: the logs of ate-env-api after the failure:")
+            lib.run(*kctl, "-n", ns, "logs", "deploy/ate-env-api", "--tail=200", check=False, capture=False)
+            raise
+
+
 def pick_port() -> int:
     if raw := os.environ.get("LOCAL_PORT"):
         port = int(raw)
@@ -1359,6 +1498,13 @@ def resolve_harbor_runner(root: Path) -> tuple[list[str], str]:
     )
 
 
+def pytest_cmd() -> list[str]:
+    """The pytest of PYTEST_BIN, else of PATH, else of this Python."""
+    if pytest_bin := os.environ.get("PYTEST_BIN") or shutil.which("pytest"):
+        return [pytest_bin]
+    return [sys.executable, "-m", "pytest"]
+
+
 def run_tests(
     root: Path,
     target: KindTarget,
@@ -1401,14 +1547,15 @@ def run_tests(
             # $REPO_ROOT at run time, and only pureEnvSetup exports it.
             REPO_ROOT=str(root),
         )
-        py = [
-            os.environ.get("PYTEST_BIN") or shutil.which("pytest") or sys.executable,
-            *([] if os.environ.get("PYTEST_BIN") or shutil.which("pytest") else ["-m", "pytest"]),
-        ]
+        py = pytest_cmd()
         lib.step("Running portable smoke test (9 subtests)...")
         lib.run(*py, str(root / "hack/ci/test_smoke.py"), "-v", env=test_env, capture=False)
         lib.step("Running live Python SDK integration tests...")
-        lib.run(*py, str(root / "clients/python/tests/e2e/test_full_stack.py"), "-v", env=test_env, capture=False)
+        # The resume tests run in check_rs_resumable_exec.
+        lib.run(
+            *py, str(root / "clients/python/tests/e2e/test_full_stack.py"), "-v", "-k", f"not {RS_PY_TESTS}",
+            env=test_env, capture=False,
+        )
         lib.step("Running live Go SDK integration tests...")
         lib.run(
             "go",
@@ -1627,6 +1774,7 @@ def main() -> None:
         if harbor_future is not None:
             harbor_py, harbor_bin_dir = harbor_future.result()
         run_tests(root, target, ate_env, ns, tmpl, port, auth_token, ca_pem, harbor_py, harbor_bin_dir)
+        check_rs_resumable_exec(root, target, ns, tmpl, port, auth_token, ca_pem)
         run_reporter(root, target, ate_ctl, ate_env, imgs["reporter"])
         check_mh5_security_context(target, REPORTER_NS, "ate-env-reporter")
         # Last: it redeploys ate-env-api without the NetworkPolicy.
