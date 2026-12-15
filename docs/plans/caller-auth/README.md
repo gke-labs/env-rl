@@ -124,12 +124,13 @@ Paths below are relative to the module `go.ate.dev/substrate@v1.0.0`.
 
 Each authenticated request carries one principal, a string with the authenticator as its prefix:
 
-| Authenticator                     | Principal                   | Example                                         |
-| --------------------------------- | --------------------------- | ----------------------------------------------- |
-| Static token (`-auth-token-file`) | `token:static`              | `token:static`                                  |
-| Client certificate (mTLS)         | `mtls:<SPIFFE ID>`          | `mtls:spiffe://cluster.local/ns/rl/sa/trainer`  |
-| OIDC ID token                     | `oidc:<provider>:<subject>` | `oidc:cluster:system:serviceaccount:rl:trainer` |
-| None configured                   | `anonymous`                 | `anonymous`                                     |
+| Authenticator                            | Principal                   | Example                                         |
+| ---------------------------------------- | --------------------------- | ----------------------------------------------- |
+| Static token (`-auth-token-file`)        | `token:static`              | `token:static`                                  |
+| Named static token (`-auth-tokens-file`) | `token:<name>`              | `token:alice`                                   |
+| Client certificate (mTLS)                | `mtls:<SPIFFE ID>`          | `mtls:spiffe://cluster.local/ns/rl/sa/trainer`  |
+| OIDC ID token                            | `oidc:<provider>:<subject>` | `oidc:cluster:system:serviceaccount:rl:trainer` |
+| None configured                          | `anonymous`                 | `anonymous`                                     |
 
 - The prefix keeps two authenticators from producing one name. The provider name in the OIDC form
   keeps two issuers apart. Substrate uses the bare subject and rejects two providers with one issuer
@@ -184,5 +185,4 @@ flowchart LR
   owns that hop.
 - The metrics listener (gap 10).
 - A quota or a rate limit per principal (gap 5). The principal makes it possible later.
-- Per-caller static tokens. See open question 2 of [authentication.md](./authentication.md).
 - Roles inside an atespace (read-only callers). See [authorization.md](./authorization.md).

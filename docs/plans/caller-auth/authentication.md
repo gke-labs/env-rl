@@ -2,8 +2,8 @@
 
 Status: proposal against `main` at `27f4031` and Substrate `v1.0.0`. Part 1 of the
 [caller-auth plan](./README.md), which has the findings on `main` and the principal model. Rows
-`CA-1` to `CA-6`, `CA-12` to `CA-17`, `CA-19`, `CA-22` to `CA-27`, `CA-32` to `CA-35`, `CA-37` and
-`CA-42` of [acceptance-criteria.md](./acceptance-criteria.md). Issue: #44.
+`CA-1` to `CA-6`, `CA-12` to `CA-17`, `CA-19`, `CA-22` to `CA-27`, `CA-32` to `CA-35`, `CA-37`,
+`CA-42` and `CA-44` to `CA-50` of [acceptance-criteria.md](./acceptance-criteria.md). Issue: #44.
 
 ## Goal
 
@@ -177,6 +177,56 @@ Capabilities stay keyed with the static token, and only a server with `-auth-tok
 them. A capability authenticates as `token:static`. A server-minted capability for mTLS and OIDC
 callers is a follow-up (open question 3).
 
+### Named static tokens
+
+Callers without a client certificate or an OIDC issuer share `token:static`, so the policy cannot
+tell them apart. `-auth-tokens-file` gives each such caller a token and a principal of its own (open
+question 2).
+
+```text
+# <name>: <token>
+alice: 3q2-7wzXH0rJb9kVY1uPm4
+bob: 9fT.k2LmQx8sZ0aWe7_Rg6
+```
+
+- **Format.** One `<name>: <token>` per line, split at the first `:`, with blank lines and `#` lines
+  skipped. A name is a DNS label other than `static`, the principal is `token:<name>`. A token has
+  at least 16 characters of the RFC 6750 `b64token` set, so it fits a `Bearer` header and has no
+  `:`. The file is not YAML, so a token of digits stays a string. A bad line, a repeated name, a
+  token two names share, or a file with no token ends the process at start. The error names the line
+  and neither the name nor the token, because a line written token first would show the token as its
+  name (`CA-44`).
+- **Reload.** As `-auth-token-file`, each authentication checks the file's stat and parses it again
+  when it changed. A Secret update swaps the file. A change that fails the checks, or a missing
+  file, keeps the last good tokens and logs why. Removing a line revokes its token from the next
+  request on, and a changed file with no token revokes every token. A missing file keeps the tokens,
+  because a Secret update swaps the file and never removes it (`CA-46`).
+- **Order.** The static token is compared first and stays `token:static`. The named tokens come
+  next, then OIDC. Each request compares the SHA-256 of its credential with that of every named
+  token in constant time, with no early exit, so the time shows no token length. A named token equal
+  to the static token authenticates as `token:static`. An unreadable `-auth-token-file` gives every
+  request `internal error`, as on `main`, before the named tokens run. Both token flags can be set,
+  and a migration adds named tokens next to the static one (`CA-45`).
+- **Flags.** `-insecure-no-auth` with `-auth-tokens-file` is an error at start, and the flag counts
+  as an authenticator for the warning and for `CA-4`. It does not need `-authz-policy-file`: an
+  operator issues each named token, as the static one, and without a policy each named caller can
+  use every atespace, as `token:static` can (`CA-47`).
+- **One credential.** A named token is an API credential. Next to a client certificate it is
+  refused, as the static token is (`CA-14`).
+- **Policy.** A member can be `token:<name>`, matched exactly. `token:*` is not a member: it would
+  also match `token:static` (`CA-48`).
+- **Port proxy.** A named token in `X-Env-Authorization`, or in `Authorization` without it,
+  authenticates the request. Each `Authorization` value the proxy would forward is compared with
+  every named token, as with the static token in `CA-13`, and a match gets `401` (`CA-49`).
+- **Port capabilities.** They stay keyed with the static token and authenticate as `token:static`. A
+  named-token caller does not hold the static token, so it cannot compute one, and a capability
+  keyed with a named token gets `401` (`CA-49`). It sends its token in `X-Env-Authorization` or
+  `Authorization`. A capability per principal belongs to the port-capabilities plan.
+- **Spans.** `enduser.id` carries `token:<name>`, never the token (`CA-45`, `CA-37`).
+- **Manifest.** As A3a and A7 follow their server flags, `ate-env manifest --auth-tokens-secret`
+  follows in its own pull request (`CA-50`). It mounts key `tokens` of the Secret as a directory and
+  passes `-auth-tokens-file`.
+
 ### Clients
 
 - **Go** (`clients/go`): an `https://` endpoint dials TLS with the system roots. A new
@@ -328,6 +378,8 @@ Proposed, to be decided in the review:
 - **CA-F:** A client certificate plus an API credential is refused.
 - **CA-G:** Port capabilities stay keyed with the static token and authenticate as `token:static`.
 - **CA-H:** An `https://` endpoint means TLS in the Go and Python clients.
+- **CA-O:** Named static tokens come from a line file with reload, give `token:<name>`, and need no
+  policy. Port capabilities stay `token:static`.
 
 ## Testing
 
@@ -370,6 +422,11 @@ One change per pull request, in this order:
    `--api-authz-policy-file` (`CA-17`, `CA-34`). Depends on A3a, A6 and Z3, which follows Z1.
 10. **A8** Clients' token files and the CLI's `SUBSTRATE_ENV_AUTH_TOKEN_FILE` (`CA-15`). It does not
     need the server. It is useful after A6.
+11. **A9** Named static tokens: `-auth-tokens-file`, the `token:<name>` policy member and the port
+    proxy's refusal to forward a named token (`CA-44` to `CA-49`). Threat model: "Unauthenticated
+    use of the API" and "One caller acts on the environments of another caller". Depends on A6 and
+    Z2.
+12. **A10** Manifest `--auth-tokens-secret` (`CA-50`). Depends on A9.
 
 ## Open questions
 
@@ -377,7 +434,8 @@ One change per pull request, in this order:
    (proposed)?
 2. Per-caller static tokens (`-auth-tokens-file` with `name: token` lines, principals
    `token:<name>`) would give distinct principals without OIDC or certificates. Add them in this
-   plan, or wait for a user?
+   plan, or wait for a user? Added in this plan: callers without mTLS or OIDC share `token:static`
+   otherwise. See [Named static tokens](#named-static-tokens) and A9.
 3. mTLS and OIDC callers cannot compute a port capability. Add a server RPC that mints one for the
    caller's principal, keyed with a server secret, in a follow-up plan?
 4. OIDC library: `github.com/coreos/go-oidc/v3` (well known, one new module), or a small verifier on

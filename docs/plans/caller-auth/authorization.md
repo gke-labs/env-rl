@@ -30,10 +30,11 @@ bindings:
 ```
 
 - A member is a principal of the [principal model](./README.md#the-principal-model), matched
-  exactly. `anonymous` is valid. An `mtls:` or `oidc:` member may end in `*` to match a prefix, for
-  example `oidc:cluster:system:serviceaccount:team-a:*`. The `*` is the last character and follows a
-  `:` or `/` after `mtls:` or `oidc:`, so `team-a:*` never matches `team-admin`. No other pattern
-  exists.
+  exactly. `anonymous` is valid, and so is `token:<name>` for a named static token
+  ([authentication.md](./authentication.md#named-static-tokens), `CA-48`). An `mtls:` or `oidc:`
+  member may end in `*` to match a prefix, for example
+  `oidc:cluster:system:serviceaccount:team-a:*`. The `*` is the last character and follows a `:` or
+  `/` after `mtls:` or `oidc:`, so `team-a:*` never matches `team-admin`. No other pattern exists.
 - An atespace is a DNS label, or `*` for every atespace.
 - A principal may act in an atespace when one binding lists both. There is one level of access: a
   bound principal may call every method on that atespace (decision `CA-I`).
@@ -169,7 +170,8 @@ What stays open:
 - Inside an allowed atespace, a principal reaches every environment, including actors that ate-env
   did not create and environments of other principals bound to the same atespace. The atespace is
   the unit of isolation.
-- `token:static` is one principal for every holder of the token.
+- `token:static` is one principal for every holder of the token. Named static tokens give each
+  holder its own (`CA-48`).
 - A binding with `*` restores today's reach for its members.
 - Without a policy file, `token:static` or `anonymous` reads the server info and the worker pools of
   the whole cluster, as on `main`.
