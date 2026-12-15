@@ -149,7 +149,7 @@ func TestCA7PolicyFileValidation(t *testing.T) {
 		"empty members":            "bindings: [{members: [], atespaces: [a]}]\n",
 		"no members":               "bindings: [{atespaces: [a]}]\n",
 		"empty atespaces":          "bindings: [{members: [token:static], atespaces: []}]\n",
-		"unknown prefix":           "bindings: [{members: [token:other], atespaces: [a]}]\n",
+		"unknown prefix":           "bindings: [{members: [user:other], atespaces: [a]}]\n",
 		"bare name":                "bindings: [{members: [trainer], atespaces: [a]}]\n",
 		"empty mtls body":          "bindings: [{members: ['mtls:'], atespaces: [a]}]\n",
 		"empty oidc body":          "bindings: [{members: ['oidc:'], atespaces: [a]}]\n",
@@ -228,6 +228,43 @@ func TestCA7PrefixMemberMatch(t *testing.T) {
 		}
 		if p.allows(principal, "team-b") {
 			t.Errorf("allows(%q, team-b) = true, want false", principal)
+		}
+	}
+}
+
+// TestCA48PolicyTokenMember checks CA-48: token:<name> with a DNS label name
+// is a member that matches exactly, and other token: forms end the parse.
+func TestCA48PolicyTokenMember(t *testing.T) {
+	p, err := parseAuthzPolicy([]byte(`bindings:
+  - members: [token:alice]
+    atespaces: [team-a]
+  - members: [token:bob, token:static]
+    atespaces: [team-b]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		principal, atespace string
+		want                bool
+	}{
+		{"token:alice", "team-a", true},
+		{"token:alice", "team-b", false},
+		{"token:bob", "team-b", true},
+		{"token:bob", "team-a", false},
+		{"token:static", "team-b", true},
+		{"token:static", "team-a", false},
+		{"token:alicex", "team-a", false},
+		{"token:alic", "team-a", false},
+	} {
+		if got := p.allows(tc.principal, tc.atespace); got != tc.want {
+			t.Errorf("allows(%q, %q) = %v, want %v", tc.principal, tc.atespace, got, tc.want)
+		}
+	}
+	for _, m := range []string{"token:", "token:*", "token:a*", "token:Alice", "token:a.b", "token:a:b", "'token: a'"} {
+		v := "bindings: [{members: [" + m + "], atespaces: [a]}]\n"
+		if _, err := parseAuthzPolicy([]byte(v)); err == nil {
+			t.Errorf("parseAuthzPolicy(%q) = nil, want an error", v)
 		}
 	}
 }

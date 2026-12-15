@@ -152,12 +152,12 @@ func checkPortProxyHostSuffix(suffix, atenetConnect string, serviceHosts, allowe
 // before the server starts and returns the start warnings to log. The TLS
 // files come as a pair (CA-1), -tls-client-ca-file needs them (CA-5),
 // -insecure-plaintext excludes -tls-cert-file (CA-3) and -insecure-no-auth
-// excludes -auth-token-file, -tls-client-ca-file and -oidc-config-file
-// (CA-4). A loopback
+// excludes -auth-token-file, -auth-tokens-file (CA-47), -tls-client-ca-file
+// and -oidc-config-file (CA-4). A loopback
 // address gets no warning: nothing off the host reaches it. Elsewhere,
 // plaintext and no authentication each get a warning unless the matching
 // -insecure-* flag asks for them by name.
-func checkListenerFlags(listen, certFile, keyFile, clientCAFile, authTokenFile, oidcConfigFile string, insecurePlaintext, insecureNoAuth bool) ([]string, error) {
+func checkListenerFlags(listen, certFile, keyFile, clientCAFile, authTokenFile, authTokensFile, oidcConfigFile string, insecurePlaintext, insecureNoAuth bool) ([]string, error) {
 	switch {
 	case (certFile == "") != (keyFile == ""):
 		return nil, errors.New("-tls-cert-file and -tls-key-file must be set together")
@@ -167,6 +167,8 @@ func checkListenerFlags(listen, certFile, keyFile, clientCAFile, authTokenFile, 
 		return nil, errors.New("-insecure-plaintext cannot be set with -tls-cert-file")
 	case insecureNoAuth && authTokenFile != "":
 		return nil, errors.New("-insecure-no-auth cannot be set with -auth-token-file")
+	case insecureNoAuth && authTokensFile != "":
+		return nil, errors.New("-insecure-no-auth cannot be set with -auth-tokens-file")
 	case insecureNoAuth && clientCAFile != "":
 		return nil, errors.New("-insecure-no-auth cannot be set with -tls-client-ca-file")
 	case insecureNoAuth && oidcConfigFile != "":
@@ -179,7 +181,7 @@ func checkListenerFlags(listen, certFile, keyFile, clientCAFile, authTokenFile, 
 	if certFile == "" && !insecurePlaintext {
 		warnings = append(warnings, fmt.Sprintf("WARNING: listening on %s without -tls-cert-file; the caller token and all environment data travel in plaintext. Set -tls-cert-file and -tls-key-file, or -insecure-plaintext to serve plaintext on purpose", listen))
 	}
-	if authTokenFile == "" && clientCAFile == "" && oidcConfigFile == "" && !insecureNoAuth {
+	if authTokenFile == "" && authTokensFile == "" && clientCAFile == "" && oidcConfigFile == "" && !insecureNoAuth {
 		warnings = append(warnings, fmt.Sprintf("WARNING: listening on %s without -auth-token-file; all gRPC, MCP and port-proxy callers are unauthenticated. Set -auth-token-file, or -insecure-no-auth to serve them on purpose", listen))
 	}
 	return warnings, nil
@@ -224,13 +226,14 @@ func main() {
 		ateapiServerName  = flag.String("ateapi-server-name", ate.DefaultControlServerName, "name the control plane's serving certificate must carry; used with -ateapi-ca-file")
 		tokenFile         = flag.String("ateapi-token-file", "", "file with a bearer token for the control plane, e.g. a projected ServiceAccount token with the ateapi audience")
 		authTokenFile     = flag.String("auth-token-file", "", "file with a bearer token required from gRPC, MCP and port-proxy callers; re-read when the file changes")
+		authTokensFile    = flag.String("auth-tokens-file", "", "file of '<name>: <token>' lines, one bearer token per caller; a token authenticates as token:<name>. A name is a DNS label other than static, a token 16 or more characters of letters, digits, -._~+/ and trailing =. Re-read when the file changes, keeping the last good tokens on an error. Works next to -auth-token-file, whose token is checked first and stays token:static; port capabilities stay keyed with that token. An error with -insecure-no-auth")
 		tlsCertFile       = flag.String("tls-cert-file", "", "PEM certificate chain the -listen listener presents; with -tls-key-file, gRPC, MCP, the port proxy and /healthz are served over TLS 1.2 or later. The files are checked at every handshake and parsed again when they change, so a rotation needs no restart; a change that does not load keeps the last good certificate. Empty (the default) serves plaintext")
 		tlsKeyFile        = flag.String("tls-key-file", "", "PEM private key of -tls-cert-file; it can be the same file when that file holds both. Required with -tls-cert-file")
 		tlsClientCAFile   = flag.String("tls-client-ca-file", "", "PEM trust bundle for client certificates; it turns on the mTLS authenticator and needs -tls-cert-file. The listener requests a client certificate, a client may send none, and one that does not chain to the bundle fails the handshake. A certificate with exactly one URI SAN, a valid spiffe:// ID, authenticates as mtls:<that URI>; a request with it must carry no other API credential. The file is checked at every handshake and parsed again when it changes, keeping the last good bundle on a parse error; open connections keep their principal until they close, with no CRL or OCSP check. Needs -authz-policy-file")
 		oidcConfigFile    = flag.String("oidc-config-file", "", "YAML file of OIDC providers, with the jwtProviders keys of Substrate's ateapi config (name, issuer, audiences, certificateAuthorityFile, discoveryTokenFile); it turns on the OIDC authenticator. A bearer token that is not the -auth-token-file token is verified as an RS256 or ES256 JWT from a provider's issuer, with one of its audiences and 60 s of clock skew, and authenticates as oidc:<name>:<sub>. Keys come from the issuer's discovery jwks_uri, refreshed hourly and on an unknown kid at most once per minute; the last keys serve for 24 hours while refreshes fail. Read once at start; a file that is missing or not valid ends the process. The port proxy refuses to forward a JWT whose iss and aud match a provider. Needs -authz-policy-file")
 		authzPolicyFile   = flag.String("authz-policy-file", "", "YAML or JSON file that binds principals to atespaces: bindings, each with members (token:static, anonymous, mtls:<SPIFFE ID>, oidc:<provider>:<sub>, where an mtls: or oidc: member may end in * after a : or / to match a prefix) and atespaces (DNS labels, or * for every atespace). With it, each gRPC call, MCP request and port-proxy request (all three forms, with port capabilities authorized as token:static on each use) needs a binding of its principal and the atespace it acts in, else PermissionDenied or 403 before -port-proxy-atespaces, -list-environments-atespaces, any wake or any dial; GetServerInfo, and ListPlacementDomains without a template or atespace, need a binding of the principal in any atespace. MCP also refuses a non-DNS-label id or atespace with 400 before the lookup. The file is checked on each request and parsed again when it changes; open streams and port-proxy WebSockets stay open, and a change that fails to read or validate keeps the last valid policy and is logged. A file that is not valid at start ends the process. Empty (the default) lets each caller use every atespace, within -port-proxy-atespaces and -list-environments-atespaces")
 		insecurePlaintext = flag.Bool("insecure-plaintext", false, "serve plaintext on a non-loopback -listen address on purpose: silences the start warning. An error with -tls-cert-file")
-		insecureNoAuth    = flag.Bool("insecure-no-auth", false, "serve gRPC, MCP and port-proxy callers without authentication on a non-loopback -listen address on purpose: silences the start warning. An error with -auth-token-file, -tls-client-ca-file or -oidc-config-file")
+		insecureNoAuth    = flag.Bool("insecure-no-auth", false, "serve gRPC, MCP and port-proxy callers without authentication on a non-loopback -listen address on purpose: silences the start warning. An error with -auth-token-file, -auth-tokens-file, -tls-client-ca-file or -oidc-config-file")
 		wakeBudget        = flag.Duration("wake-budget", apiservice.DefaultWakeBudget, "how long a guest gRPC call waits for a suspended environment to wake before failing; cold image pulls, cross-region snapshot reads and the template's wakeup probe exceed the router's own hold of about 10 s. A port-proxy request waits on the router instead and gets 503 with Retry-After while the wake goes on; this budget applies to it only when the router refuses the tunnel itself")
 		wakeRunningBudget = flag.Duration("wake-running-budget", apiservice.DefaultWakeRunningBudget, "how long a guest call waits when the environment is already RUNNING but the router still answers Unavailable (guest not yet listening vs. path down)")
 		wakeStateReadCap  = flag.Duration("wake-state-read-cap", apiservice.DefaultWakeStateReadCap, "how long a control-plane state read may take during a wake before being cut; slower reads leave the state unknown and the wait probes again; 0 or less means the default")
@@ -266,7 +269,7 @@ func main() {
 	if err := checkEnvironmentStoreFlags(*environmentStore, *storeQPS, *storeBurst); err != nil {
 		log.Fatal(err)
 	}
-	listenerWarnings, err := checkListenerFlags(*listen, *tlsCertFile, *tlsKeyFile, *tlsClientCAFile, *authTokenFile, *oidcConfigFile, *insecurePlaintext, *insecureNoAuth)
+	listenerWarnings, err := checkListenerFlags(*listen, *tlsCertFile, *tlsKeyFile, *tlsClientCAFile, *authTokenFile, *authTokensFile, *oidcConfigFile, *insecurePlaintext, *insecureNoAuth)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -326,6 +329,13 @@ func main() {
 			log.Fatalf("loading --auth-token-file: %v", err)
 		}
 	}
+	var namedTokens *apiservice.NamedTokens
+	if *authTokensFile != "" {
+		namedTokens, err = apiservice.NewNamedTokensFromFile(*authTokensFile, log.Printf)
+		if err != nil {
+			log.Fatalf("-auth-tokens-file: %v", err)
+		}
+	}
 	var oidcAuth *apiservice.OIDCAuth
 	if *oidcConfigFile != "" {
 		oidcAuth, err = apiservice.NewOIDCAuthFromFile(*oidcConfigFile)
@@ -333,7 +343,7 @@ func main() {
 			log.Fatalf("-oidc-config-file: %v", err)
 		}
 	}
-	callerAuth := apiservice.NewAuthenticator(staticToken, *tlsClientCAFile != "", oidcAuth)
+	callerAuth := apiservice.NewAuthenticator(staticToken, namedTokens, *tlsClientCAFile != "", oidcAuth)
 	var authz *apiservice.Authorizer
 	if *authzPolicyFile != "" {
 		if authz, err = apiservice.NewAuthorizer(*authzPolicyFile, log.Printf); err != nil {
@@ -769,7 +779,7 @@ func newHTTPServer(addr string, handler http.Handler, maxStreams int, tlsConfig 
 // base: the state read that makes a crashed or deleted environment fail at
 // once, the wake wait that holds a request with X-Env-Wake-Wait, the caller
 // checks of callerAuth when it has an authenticator (-auth-token-file,
-// -tls-client-ca-file or -oidc-config-file), and the policy check of authz
+// -auth-tokens-file, -tls-client-ca-file or -oidc-config-file), and the policy check of authz
 // when -authz-policy-file is set (CA-10).
 func portProxyOptions(base portproxy.Options, apisvc *apiservice.Server, callerAuth *apiservice.Authenticator, authz *apiservice.Authorizer) portproxy.Options {
 	base.ActorState = apisvc.ActorState

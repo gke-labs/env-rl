@@ -767,14 +767,14 @@ func TestMainListenerWarnings(t *testing.T) {
 	}
 }
 
-// TestCheckListenerFlags checks the flag checks of CA-1, CA-3 and CA-4 and
-// the warnings of plan PR A1 without a process.
+// TestCheckListenerFlags checks the flag checks of CA-1, CA-3, CA-4 and
+// CA-47 and the warnings of plan PR A1 without a process.
 func TestCheckListenerFlags(t *testing.T) {
 	for name, tc := range map[string]struct {
-		listen, cert, key, clientCA, token, oidc string
-		plaintext, noAuth                        bool
-		wantErr                                  string
-		wantWarnings                             int
+		listen, cert, key, clientCA, token, tokens, oidc string
+		plaintext, noAuth                                bool
+		wantErr                                          string
+		wantWarnings                                     int
 	}{
 		"defaults":           {listen: "0.0.0.0:7777", wantWarnings: 2},
 		"loopback":           {listen: "127.0.0.1:7777"},
@@ -795,8 +795,11 @@ func TestCheckListenerFlags(t *testing.T) {
 		"no-auth, client CA": {listen: "127.0.0.1:7777", cert: "c", key: "k", clientCA: "ca", noAuth: true, wantErr: "-insecure-no-auth cannot be set with -tls-client-ca-file"},
 		"OIDC":               {listen: ":7777", cert: "c", key: "k", oidc: "o"},
 		"no-auth, OIDC":      {listen: "127.0.0.1:7777", oidc: "o", noAuth: true, wantErr: "-insecure-no-auth cannot be set with -oidc-config-file"},
+		"named tokens":       {listen: ":7777", cert: "c", key: "k", tokens: "n"},
+		"named tokens alone": {listen: ":7777", tokens: "n", wantWarnings: 1},
+		"no-auth, tokens":    {listen: "127.0.0.1:7777", tokens: "n", noAuth: true, wantErr: "-insecure-no-auth cannot be set with -auth-tokens-file"},
 	} {
-		warnings, err := checkListenerFlags(tc.listen, tc.cert, tc.key, tc.clientCA, tc.token, tc.oidc, tc.plaintext, tc.noAuth)
+		warnings, err := checkListenerFlags(tc.listen, tc.cert, tc.key, tc.clientCA, tc.token, tc.tokens, tc.oidc, tc.plaintext, tc.noAuth)
 		switch {
 		case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
 			t.Errorf("%s: err = %v, want %q", name, err, tc.wantErr)

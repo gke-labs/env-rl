@@ -68,8 +68,8 @@ type authzBinding struct {
 }
 
 // parseAuthzPolicy parses and validates a policy file (CA-7). Unknown
-// fields, a member that is not token:static, anonymous or a non-empty
-// mtls: or oidc: body, a "*" that is not last or follows no ":" or "/" of
+// fields, a member that is not token:static, token:<name>, anonymous or a
+// non-empty mtls: or oidc: body, a "*" that is not last or follows no ":" or "/" of
 // the body, an atespace that is neither a DNS label nor "*", an empty list
 // and a file with no bindings are errors.
 func parseAuthzPolicy(data []byte) (*authzPolicy, error) {
@@ -204,9 +204,16 @@ func checkExactAuthzKeys(data []byte) error {
 
 // parseAuthzMember checks one member. A member that ends in "*" matches
 // each principal that starts with the rest, which ends in ":" or "/" after
-// a non-empty mtls: or oidc: body.
+// a non-empty mtls: or oidc: body. token:<name> names a named token and
+// matches exactly (CA-48).
 func parseAuthzMember(m string) (prefix string, isPrefix bool, err error) {
 	if m == PrincipalStaticToken || m == PrincipalAnonymous {
+		return "", false, nil
+	}
+	if name, ok := strings.CutPrefix(m, tokenPrincipalPrefix); ok {
+		if !portproxy.IsDNSLabel(name) {
+			return "", false, fmt.Errorf("member %q must have the form token:<name> with a DNS label name", m)
+		}
 		return "", false, nil
 	}
 	var body string
@@ -223,7 +230,7 @@ func parseAuthzMember(m string) (prefix string, isPrefix bool, err error) {
 			return "", false, fmt.Errorf("member %q must have the form oidc:<provider>:<sub>", m)
 		}
 	default:
-		return "", false, fmt.Errorf("member %q is not token:static, anonymous, mtls:<id> or oidc:<provider>:<sub>", m)
+		return "", false, fmt.Errorf("member %q is not token:static, token:<name>, anonymous, mtls:<id> or oidc:<provider>:<sub>", m)
 	}
 	if body == "" {
 		return "", false, fmt.Errorf("member %q has an empty body", m)

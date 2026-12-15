@@ -161,8 +161,9 @@ func (a *BearerAuth) CheckCapability(capability, atespace, id string, port int) 
 }
 
 // The principals of the callers that the static token or no authenticator
-// let in. A client certificate gives "mtls:" and its SPIFFE ID, and an OIDC
-// ID token "oidc:<provider>:<sub>". Without an authenticator, gRPC and MCP
+// let in. A named token of -auth-tokens-file gives "token:<name>", a client
+// certificate "mtls:" and its SPIFFE ID, and an OIDC ID token
+// "oidc:<provider>:<sub>". Without an authenticator, gRPC and MCP
 // carry PrincipalAnonymous, and the port proxy leaves Options.Authenticate
 // unset while passing PrincipalAnonymous to Options.Authorize when a policy
 // is set.
@@ -196,35 +197,38 @@ func PrincipalFromContext(ctx context.Context) (string, bool) {
 
 // Authenticator is the authenticator chain of gRPC, MCP and the port proxy.
 // It returns the principal of a request: "mtls:<SPIFFE ID>" for a verified
-// client certificate, "token:static" for the static token,
-// "oidc:<provider>:<sub>" for an OIDC ID token, and "anonymous" without an
-// authenticator.
+// client certificate, "token:static" for the static token, "token:<name>"
+// for a named token, "oidc:<provider>:<sub>" for an OIDC ID token, and
+// "anonymous" without an authenticator.
 type Authenticator struct {
-	token       *BearerAuth // nil without -auth-token-file
-	clientCerts bool        // -tls-client-ca-file: the listener verifies client certificates
-	oidc        *OIDCAuth   // nil without -oidc-config-file
+	token       *BearerAuth  // nil without -auth-token-file
+	named       *NamedTokens // nil without -auth-tokens-file
+	clientCerts bool         // -tls-client-ca-file: the listener verifies client certificates
+	oidc        *OIDCAuth    // nil without -oidc-config-file
 	refusals    refusalLog
 }
 
 // NewAuthenticator returns the chain of token, nil without a static token,
-// of the client certificates that the listener verifies when clientCerts is
-// set, and of oidc, nil without OIDC providers.
-func NewAuthenticator(token *BearerAuth, clientCerts bool, oidc *OIDCAuth) *Authenticator {
-	return &Authenticator{token: token, clientCerts: clientCerts, oidc: oidc}
+// of named, nil without named tokens, of the client certificates that the
+// listener verifies when clientCerts is set, and of oidc, nil without OIDC
+// providers.
+func NewAuthenticator(token *BearerAuth, named *NamedTokens, clientCerts bool, oidc *OIDCAuth) *Authenticator {
+	return &Authenticator{token: token, named: named, clientCerts: clientCerts, oidc: oidc}
 }
 
 // Enabled reports whether a has an authenticator. Without one, each request
 // is "anonymous".
 func (a *Authenticator) Enabled() bool {
-	return a.token != nil || a.clientCerts || a.oidc != nil
+	return a.token != nil || a.named != nil || a.clientCerts || a.oidc != nil
 }
 
 // Authenticate returns the principal of a request. state is the TLS state of
 // its connection, nil in plaintext, and authorization holds the values of
 // its API credential (Authorization on gRPC and MCP). A client certificate
 // next to an API credential is refused (CA-14). Without a certificate the
-// first credential value goes to the static token, then to the OIDC
-// providers (CA-13). ctx bounds the wait for an OIDC key refresh.
+// first credential value goes to the static token, then to the named tokens
+// (CA-45), then to the OIDC providers (CA-13). ctx bounds the wait for an
+// OIDC key refresh.
 func (a *Authenticator) Authenticate(ctx context.Context, state *tls.ConnectionState, authorization []string) (string, error) {
 	return a.authenticate(ctx, state, authorization, "")
 }
@@ -255,15 +259,20 @@ func (a *Authenticator) authenticate(ctx context.Context, state *tls.ConnectionS
 		if err == nil {
 			return PrincipalStaticToken, nil
 		}
-		if a.oidc == nil || status.Code(err) == codes.Internal {
+		if status.Code(err) == codes.Internal {
 			return "", err
 		}
 	}
-	if a.oidc == nil {
-		return "", errUnauthenticated
-	}
 	bearer, ok := bearerToken(value)
 	if !ok {
+		return "", errUnauthenticated
+	}
+	if a.named != nil {
+		if p, ok := a.named.lookup(bearer); ok {
+			return p, nil
+		}
+	}
+	if a.oidc == nil {
 		return "", errUnauthenticated
 	}
 	principal, reason := a.oidc.verify(ctx, bearer)
@@ -376,7 +385,8 @@ func (a *Authenticator) AuthenticatePortProxy(r *http.Request, credential string
 
 // CheckCapability is portproxy.Options.AuthenticateCapability. A port
 // capability is keyed with the static token and authenticates as
-// "token:static". Without a static token every capability is refused.
+// "token:static", also on a server with named tokens (CA-49). Without a
+// static token every capability is refused.
 func (a *Authenticator) CheckCapability(capability, atespace, id string, port int) (string, error) {
 	if a.token == nil {
 		return "", status.Error(codes.Unauthenticated, "invalid port capability")
@@ -390,9 +400,10 @@ func (a *Authenticator) CheckCapability(capability, atespace, id string, port in
 // CheckForwardedAuthorization is portproxy.Options.CheckForwardedAuthorization.
 // It refuses value, an Authorization credential the port proxy would forward
 // to a daemon, when it is the static token, as "Bearer <token>" or bare, so
-// that the token never reaches code in an environment (CA-13). The
-// comparisons run in constant time. It also refuses a JWT whose iss and aud
-// match an OIDC provider, read without a signature check (CA-35).
+// that the token never reaches code in an environment (CA-13), and when it
+// is a named token in either form (CA-49). The comparisons run in constant
+// time. It also refuses a JWT whose iss and aud match an OIDC provider, read
+// without a signature check (CA-35).
 func (a *Authenticator) CheckForwardedAuthorization(value string) error {
 	if a.token != nil {
 		want, err := a.token.expectedToken()
@@ -403,6 +414,14 @@ func (a *Authenticator) CheckForwardedAuthorization(value string) error {
 		bearer, _ := bearerToken(value)
 		if subtle.ConstantTimeCompare([]byte(bearer), []byte(want)) == 1 ||
 			subtle.ConstantTimeCompare([]byte(strings.TrimSpace(value)), []byte(want)) == 1 {
+			return errUnauthenticated
+		}
+	}
+	if a.named != nil {
+		bearer, _ := bearerToken(value)
+		_, isBearer := a.named.lookup(bearer)
+		_, isBare := a.named.lookup(strings.TrimSpace(value))
+		if isBearer || isBare {
 			return errUnauthenticated
 		}
 	}

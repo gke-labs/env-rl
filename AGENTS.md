@@ -76,10 +76,10 @@ tools, and Python fleet scheduling. See [README.md](./README.md) and
   `ate.Client.DialGuest` (outside `apiservice`) and `internal/portproxy` tunnels allowed atespaces;
   callers must not bypass them; because clients need translation and origin checks (not enforced).
 - `internal/hostcheck` owns Host header validation, and `internal/apiservice.Authenticator` owns
-  caller authentication and the principal (`BearerAuth` checks the static token, `OIDCAuth` ID
-  tokens); HTTP handlers wrap with `hostcheck.(*Checker).Wrap`/`WrapFor` and
-  `Authenticator.WrapHTTP`, and must not re-implement checks; because browsers can DNS-rebind local
-  daemons (not enforced; `GET /healthz` is exempt from auth). `apiservice.Authorizer` owns the
+  caller authentication and the principal (`BearerAuth` checks the static token, `NamedTokens` the
+  named tokens, `OIDCAuth` ID tokens); HTTP handlers wrap with `hostcheck.(*Checker).Wrap`/`WrapFor`
+  and `Authenticator.WrapHTTP`, and must not re-implement checks; because browsers can DNS-rebind
+  local daemons (not enforced; `GET /healthz` is exempt from auth). `apiservice.Authorizer` owns the
   `-authz-policy-file` check; each gRPC method served by `(*Server).Register` needs an entry in
   `authzRules` (enforced by `TestCA8EveryMethodHasAuthzEntry`) that reuses its handler's atespace
   resolver (not enforced), and `WrapMCP` and `AuthorizePortProxy` enforce the policy on MCP and the

@@ -16,7 +16,7 @@ Steps:
 7. [Optional: a NetworkPolicy for ate-env-api](#7-optional-a-networkpolicy-for-ate-env-api)
 8. [Optional: a default egress policy](#8-optional-a-default-egress-policy)
 9. [Optional: a per-caller authorization policy](#9-optional-a-per-caller-authorization-policy)
-10. [Optional: mTLS and OIDC callers](#10-optional-mtls-and-oidc-callers)
+10. [Optional: mTLS, OIDC and named-token callers](#10-optional-mtls-oidc-and-named-token-callers)
 
 Then: [Upgrading a live deployment](#upgrading-a-live-deployment) and [Cleanup](#cleanup).
 
@@ -820,7 +820,7 @@ Upgrading an existing deployment to a policy:
 3. Widen `--list-environments-atespaces` and `--port-proxy-atespaces` to include those atespaces.
    Both flags default to `ate-env` and remain server-wide ceilings that intersect with the policy;
    without widening them, `ListEnvironments` and the port proxy refuse other atespaces.
-4. Move callers to mTLS or OIDC principals (section 10), then narrow or remove the `token:static`
+4. Move callers to mTLS, OIDC or named-token principals (section 10), then narrow or remove the `token:static`
    binding.
 
 Limits:
@@ -840,10 +840,11 @@ Limits:
 A deployment made without `ate-env manifest` mounts the file itself (as a directory without
 `subPath` for live reload) and sets `ate-env-api -authz-policy-file`.
 
-## 10. Optional: mTLS and OIDC callers
+## 10. Optional: mTLS, OIDC and named-token callers
 
 By default each caller presents the one static token, and the policy sees it as `token:static`.
-Two flags give callers principals of their own. Each needs `--api-authz-policy-file` (section 9):
+Named tokens (below) give each caller a token of its own without certificates or an issuer. Two
+manifest flags give callers principals of their own. Each needs `--api-authz-policy-file` (section 9):
 without a policy, each such caller could use every atespace, and the command fails with no output.
 Neither works with `--insecure-no-auth`.
 
@@ -926,6 +927,31 @@ Limits:
 
 A deployment made without `ate-env manifest` mounts the files itself and sets `ate-env-api`
 `-tls-client-ca-file` or `-oidc-config-file`.
+
+**Named tokens.** `ate-env-api --auth-tokens-file` reads one token per caller:
+
+```text
+# <name>: <token>
+alice: 3q2-7wzXH0rJb9kVY1uPm4
+bob: 9fT.k2LmQx8sZ0aWe7_Rg6
+```
+
+A caller sends its token as it sends the static one (`SUBSTRATE_ENV_AUTH_TOKEN`, `--auth-token-file`
+or the clients' token options) and authenticates as `token:<name>`. The policy binds that principal:
+
+```yaml
+bindings:
+  - members: [token:alice]
+    atespaces: [team-a]
+  - members: [token:bob]
+    atespaces: [team-b]
+```
+
+Generate each token with `openssl rand -base64 24`. Mount the file from a Secret as a directory
+without `subPath`, so an update reaches the pod: removing a line revokes that token at the next
+request. Port capabilities stay keyed with the static token, so a named caller sends its token in
+`X-Env-Authorization` instead. `ate-env manifest` does not render the flag yet (`CA-50` of
+[the caller-auth criteria](plans/caller-auth/acceptance-criteria.md)).
 
 ## Upgrading a live deployment
 

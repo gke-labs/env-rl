@@ -359,8 +359,9 @@ Key non-obvious points:
 1. **Client to `ate-env-api`**: `internal/hostcheck` protects local browser port-forwarding against
    DNS rebinding across HTTP endpoints (`/healthz`, MCP, port proxy). `apiservice.Authenticator`
    gives each gRPC, MCP and port-proxy request a principal: `token:static` for the constant-time
-   checked token of `-auth-token-file` (and port capabilities), `mtls:<SPIFFE ID>` for a client
-   certificate of `-tls-client-ca-file`, `oidc:<provider>:<sub>` for an ID token of a provider of
+   checked token of `-auth-token-file` (and port capabilities), `token:<name>` for a token of
+   `-auth-tokens-file` (`apiservice.NamedTokens`), `mtls:<SPIFFE ID>` for a client certificate of
+   `-tls-client-ca-file`, `oidc:<provider>:<sub>` for an ID token of a provider of
    `-oidc-config-file` (`apiservice.OIDCAuth`), and `anonymous` without an authenticator
    (`GET /healthz` is exempt from auth). With `-authz-policy-file`, `apiservice.Authorizer` checks
    principal-to-atespace bindings across gRPC, MCP and the port proxy before any control-plane call,

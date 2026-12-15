@@ -222,7 +222,7 @@ versions, each step with its flags and failure modes, upgrades, and cleanup.
 | [7. NetworkPolicy](./docs/deployment.md#7-optional-a-networkpolicy-for-ate-env-api) | Optional. A NetworkPolicy for `ate-env-api`. |
 | [8. Default egress policy](./docs/deployment.md#8-optional-a-default-egress-policy) | Optional. The egress policy of each environment created without one. |
 | [9. Per-caller authorization](./docs/deployment.md#9-optional-a-per-caller-authorization-policy) | Optional. Bindings of callers to atespaces. |
-| [10. mTLS and OIDC callers](./docs/deployment.md#10-optional-mtls-and-oidc-callers) | Optional. Client certificates and OIDC ID tokens as caller credentials. |
+| [10. mTLS, OIDC and named-token callers](./docs/deployment.md#10-optional-mtls-oidc-and-named-token-callers) | Optional. Client certificates, OIDC ID tokens and named tokens as caller credentials. |
 | [Upgrading a live deployment](./docs/deployment.md#upgrading-a-live-deployment) | How to apply a new manifest over a running install. |
 | [Cleanup](./docs/deployment.md#cleanup) | How to remove the environments, the namespace, the templates and the atespace. |
 

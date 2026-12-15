@@ -98,7 +98,7 @@ func TestCA6OIDCPrincipal(t *testing.T) {
 	}
 	checkRoutes(t, "no token", callAuth(t, m.addr, m.tlsWith(t), nil), wantAll(codes.Unauthenticated, http.StatusUnauthorized))
 
-	call, serverCA := principalServer(t, apiservice.NewAuthenticator(nil, false, oidcAuth(t, iss)), "")
+	call, serverCA := principalServer(t, apiservice.NewAuthenticator(nil, nil, false, oidcAuth(t, iss)), "")
 	want := "oidc:cluster:" + oidcSubject
 	for _, kid := range []string{fakeoidc.RSAKey, fakeoidc.ECKey} {
 		for route, got := range call(clientTLS(serverCA), "Bearer "+iss.Sign(t, kid, idClaims(iss, nil))) {
@@ -116,7 +116,7 @@ func TestCA6OIDCPrincipal(t *testing.T) {
 func TestCA6OIDCRejects(t *testing.T) {
 	iss := fakeoidc.New(t)
 	other := fakeoidc.New(t)
-	call, serverCA := principalServer(t, apiservice.NewAuthenticator(nil, false, oidcAuth(t, iss)), "")
+	call, serverCA := principalServer(t, apiservice.NewAuthenticator(nil, nil, false, oidcAuth(t, iss)), "")
 	now := time.Now()
 	sign := func(edit map[string]any) string { return iss.Sign(t, fakeoidc.RSAKey, idClaims(iss, edit)) }
 	b64 := func(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
@@ -204,7 +204,7 @@ func TestCA13StaticTokenBeforeOIDC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	call, serverCA := principalServer(t, apiservice.NewAuthenticator(static, false, oidcAuth(t, iss)), "")
+	call, serverCA := principalServer(t, apiservice.NewAuthenticator(static, nil, false, oidcAuth(t, iss)), "")
 	for route, got := range call(clientTLS(serverCA), "Bearer "+tok) {
 		if got != apiservice.PrincipalStaticToken {
 			t.Errorf("principal of %s = %q, want %q", route, got, apiservice.PrincipalStaticToken)
@@ -230,7 +230,7 @@ func TestCA13StaticTokenBeforeOIDC(t *testing.T) {
 	if err := os.Remove(tokenFile); err != nil {
 		t.Fatal(err)
 	}
-	authBad := apiservice.NewAuthenticator(fromFile, false, oidcAuth(t, iss))
+	authBad := apiservice.NewAuthenticator(fromFile, nil, false, oidcAuth(t, iss))
 	call, serverCA = principalServer(t, authBad, "")
 	got := call(clientTLS(serverCA), "Bearer "+tok)
 	if got["grpc"] != codes.Internal.String() || got["/mcp"] != "500" || got["/portproxy"] != "401" {

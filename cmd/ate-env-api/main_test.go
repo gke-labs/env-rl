@@ -118,10 +118,10 @@ func TestGRPCServerOptionsAuthenticateBeforeUnknownFieldCheck(t *testing.T) {
 		unknown bool
 		want    codes.Code
 	}{
-		{"no token, unknown field", apiservice.NewAuthenticator(auth, false, nil), "", true, codes.Unauthenticated},
-		{"token, unknown field", apiservice.NewAuthenticator(auth, false, nil), "tok", true, codes.InvalidArgument},
-		{"token, clean request", apiservice.NewAuthenticator(auth, false, nil), "tok", false, codes.OK},
-		{"auth off, unknown field", apiservice.NewAuthenticator(nil, false, nil), "", true, codes.InvalidArgument},
+		{"no token, unknown field", apiservice.NewAuthenticator(auth, nil, false, nil), "", true, codes.Unauthenticated},
+		{"token, unknown field", apiservice.NewAuthenticator(auth, nil, false, nil), "tok", true, codes.InvalidArgument},
+		{"token, clean request", apiservice.NewAuthenticator(auth, nil, false, nil), "tok", false, codes.OK},
+		{"auth off, unknown field", apiservice.NewAuthenticator(nil, nil, false, nil), "", true, codes.InvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := grpc.NewServer(grpcServerOptions(tc.auth, nil, nil, false)...)
@@ -209,7 +209,7 @@ func TestPortProxyOptionsWiresStateReadAndAuth(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	opts := portProxyOptions(portproxy.Options{ConnectAddr: "router:8444"}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(auth, false, nil), nil)
+	opts := portProxyOptions(portproxy.Options{ConnectAddr: "router:8444"}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(auth, nil, false, nil), nil)
 	if opts.ConnectAddr != "router:8444" {
 		t.Errorf("ConnectAddr = %q, want the base options kept", opts.ConnectAddr)
 	}
@@ -235,7 +235,7 @@ func TestPortProxyOptionsWiresStateReadAndAuth(t *testing.T) {
 	if opts.CheckForwardedAuthorization == nil || opts.CheckForwardedAuthorization("Bearer s3cret") == nil {
 		t.Error("CheckForwardedAuthorization does not refuse the API's token")
 	}
-	noAuth := portProxyOptions(portproxy.Options{}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(nil, false, nil), nil)
+	noAuth := portProxyOptions(portproxy.Options{}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(nil, nil, false, nil), nil)
 	if noAuth.Authenticate != nil || noAuth.AuthenticateCapability != nil || noAuth.CheckForwardedAuthorization != nil || noAuth.Authorize != nil {
 		t.Error("caller or policy checks set without authenticators or -authz-policy-file")
 	}
@@ -244,14 +244,14 @@ func TestPortProxyOptionsWiresStateReadAndAuth(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	noAuthWithPolicy := portProxyOptions(portproxy.Options{}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(nil, false, nil), authz)
+	noAuthWithPolicy := portProxyOptions(portproxy.Options{}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(nil, nil, false, nil), authz)
 	if noAuthWithPolicy.Authenticate != nil || noAuthWithPolicy.AuthenticateCapability != nil || noAuthWithPolicy.CheckForwardedAuthorization != nil {
 		t.Error("caller checks set without an authenticator")
 	}
 	if noAuthWithPolicy.Authorize == nil {
 		t.Error("Authorize is not set when -authz-policy-file is set without an authenticator")
 	}
-	withAuthAndPolicy := portProxyOptions(portproxy.Options{}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(auth, false, nil), authz)
+	withAuthAndPolicy := portProxyOptions(portproxy.Options{}, apiservice.New(client, "127.0.0.1:1", ""), apiservice.NewAuthenticator(auth, nil, false, nil), authz)
 	if withAuthAndPolicy.Authenticate == nil || withAuthAndPolicy.Authorize == nil {
 		t.Error("Authenticate and Authorize must both be set when an authenticator and -authz-policy-file are set")
 	}

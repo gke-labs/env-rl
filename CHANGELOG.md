@@ -7,6 +7,13 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env-api -auth-tokens-file`: one bearer token per caller in
+  `<name>: <token>` lines, each authenticating as `token:<name>`, alone or next
+  to `-auth-token-file` (whose token stays `token:static`). The file reloads on
+  change and keeps the last good tokens on an error. `-authz-policy-file`
+  accepts `token:<name>` members, the port proxy refuses to forward a named
+  token, and port capabilities stay keyed with the static token
+  (docs/plans/caller-auth/authentication.md, CA-44 to CA-49).
 - `FleetConfig.time_to_live_s` (`clients/python`): sets an environment time to
   live (minimum 90 s, `ate_env_rl.config.MIN_TIME_TO_LIVE_S`, up to
   `ate_env_rl.config.MAX_TIME_TO_LIVE_S`) on every cold and warm create and

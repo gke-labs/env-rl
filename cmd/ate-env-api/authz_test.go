@@ -235,7 +235,7 @@ func TestCA11NoPolicyAllowsAll(t *testing.T) {
 		return
 	}
 	{
-		srv := grpc.NewServer(grpcServerOptions(apiservice.NewAuthenticator(nil, false, nil), nil, nil, false)...)
+		srv := grpc.NewServer(grpcServerOptions(apiservice.NewAuthenticator(nil, nil, false, nil), nil, nil, false)...)
 		ateenvv1alpha.RegisterEnvironmentServiceServer(srv, stubEnvironments{})
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -258,7 +258,7 @@ func TestCA11NoPolicyAllowsAll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if opts := portProxyOptions(portproxy.Options{}, apiservice.New(nil, "127.0.0.1:1", ""), apiservice.NewAuthenticator(tok, false, nil), nil); opts.Authorize != nil {
+	if opts := portProxyOptions(portproxy.Options{}, apiservice.New(nil, "127.0.0.1:1", ""), apiservice.NewAuthenticator(tok, nil, false, nil), nil); opts.Authorize != nil {
 		t.Error("without a policy the port proxy has an Authorize")
 	}
 	// Without -authz-policy-file, MCP does not run CA-9's DNS-label check.
@@ -958,7 +958,7 @@ func TestCA8ExtraServiceDeniedByServerOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := grpc.NewServer(grpcServerOptions(apiservice.NewAuthenticator(nil, false, nil), authz, nil, false)...)
+	srv := grpc.NewServer(grpcServerOptions(apiservice.NewAuthenticator(nil, nil, false, nil), authz, nil, false)...)
 	type extraSvc interface{}
 	unaryRan, streamRan := false, false
 	srv.RegisterService(&grpc.ServiceDesc{

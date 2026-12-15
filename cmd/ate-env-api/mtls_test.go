@@ -377,7 +377,7 @@ func TestCA5MTLSPrincipal(t *testing.T) {
 	checkRoutes(t, "no certificate", callAuth(t, m.addr, m.tlsWith(t), nil), wantAll(codes.Unauthenticated, http.StatusUnauthorized))
 
 	ca := testcerts.NewAuthority(t, "client CA")
-	call, serverCA := principalServer(t, apiservice.NewAuthenticator(nil, true, nil), testcerts.WriteFile(t, t.TempDir(), "ca.pem", ca.PEM))
+	call, serverCA := principalServer(t, apiservice.NewAuthenticator(nil, nil, true, nil), testcerts.WriteFile(t, t.TempDir(), "ca.pem", ca.PEM))
 	cfg := clientTLS(serverCA)
 	cfg.Certificates = []tls.Certificate{clientCert(t, ca.ClientBundle(t, trainerID))}
 	want := "mtls:" + trainerID
@@ -677,7 +677,7 @@ func TestCA5MTLSAnyBundleCASignsAnyID(t *testing.T) {
 	}
 	a, b := testcerts.NewAuthority(t, "cluster a"), testcerts.NewAuthority(t, "cluster b")
 	bundle := testcerts.WriteFile(t, t.TempDir(), "ca.pem", append(append([]byte(nil), a.PEM...), b.PEM...))
-	call, serverCA := principalServer(t, apiservice.NewAuthenticator(nil, true, nil), bundle)
+	call, serverCA := principalServer(t, apiservice.NewAuthenticator(nil, nil, true, nil), bundle)
 	want := "mtls:" + trainerID
 	for name, ca := range map[string]*testcerts.Authority{"CA a": a, "CA b": b} {
 		cfg := clientTLS(serverCA)
@@ -704,7 +704,7 @@ func TestCA13StaticTokenPrincipal(t *testing.T) {
 	}
 	ca := testcerts.WriteFile(t, t.TempDir(), "ca.pem", testcerts.NewAuthority(t, "client CA").PEM)
 	for name, clientCerts := range map[string]bool{"token only": false, "token and client CAs": true} {
-		auth := apiservice.NewAuthenticator(token, clientCerts, nil)
+		auth := apiservice.NewAuthenticator(token, nil, clientCerts, nil)
 		caFile := ""
 		if clientCerts {
 			caFile = ca
@@ -931,9 +931,9 @@ func TestCA37SpanEnduserID(t *testing.T) {
 		authorization string
 		want          string
 	}{
-		"static token": {apiservice.NewAuthenticator(token, false, nil), "Bearer " + staticToken, apiservice.PrincipalStaticToken},
-		"anonymous":    {apiservice.NewAuthenticator(nil, false, nil), "", apiservice.PrincipalAnonymous},
-		"refused":      {apiservice.NewAuthenticator(token, false, nil), "Bearer wrong", ""},
+		"static token": {apiservice.NewAuthenticator(token, nil, false, nil), "Bearer " + staticToken, apiservice.PrincipalStaticToken},
+		"anonymous":    {apiservice.NewAuthenticator(nil, nil, false, nil), "", apiservice.PrincipalAnonymous},
+		"refused":      {apiservice.NewAuthenticator(token, nil, false, nil), "Bearer wrong", ""},
 	} {
 		srv := grpc.NewServer(grpcServerOptions(tc.auth, nil, nil, true)...)
 		ateenvv1alpha.RegisterEnvironmentServiceServer(srv, stubEnvironments{})
@@ -977,7 +977,7 @@ func TestCA37SpanEnduserID(t *testing.T) {
 		"client certificate":         {clientCA.ClientBundle(t, trainerID), "mtls:" + trainerID},
 		"client certificate refused": {clientCA.ClientBundleURIs(t), ""},
 	} {
-		srv := grpc.NewServer(append(grpcServerOptions(apiservice.NewAuthenticator(nil, true, nil), nil, nil, true), grpc.Creds(credentials.NewTLS(tlsCfg)))...)
+		srv := grpc.NewServer(append(grpcServerOptions(apiservice.NewAuthenticator(nil, nil, true, nil), nil, nil, true), grpc.Creds(credentials.NewTLS(tlsCfg)))...)
 		ateenvv1alpha.RegisterEnvironmentServiceServer(srv, stubEnvironments{})
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
