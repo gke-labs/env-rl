@@ -1088,20 +1088,6 @@ def test_ca19_roots_and_bundle_keeps_system_roots(monkeypatch, tmp_path):
     assert out3.read_text() == default_roots.read_text() + bundle
 
 
-@pytest.mark.parametrize(
-    "args, want",
-    [
-        (["router", "--mode=ingress"], ["router", "--mode=ingress", "--route-timeout=30s"]),
-        (["router", "--route-timeout=5m", "--mode=ingress"], ["router", "--mode=ingress", "--route-timeout=30s"]),
-        (["router", "--route-timeout", "5m", "--mode=ingress"], ["router", "--mode=ingress", "--route-timeout=30s"]),
-        ([], ["--route-timeout=30s"]),
-    ],
-)
-def test_rs32_with_route_timeout_replaces_either_form(args, want):
-    """RS-32: the router gets one --route-timeout, in place of any it had."""
-    assert e2e.with_route_timeout(args, "30s") == want
-
-
 def _router_deploy(args: list[str]) -> dict:
     return {"spec": {"template": {"spec": {"containers": [{"name": "envoy", "args": ["-c", "x"]}, {"name": "atenet-router", "args": list(args)}]}}}}
 
@@ -1122,12 +1108,15 @@ def test_rs32_router_args_patch_tests_and_sets_the_router_container():
 class _RSKubectl:
     """Scripted lib.run for check_rs_resumable_exec: the router Deployment
     with args that patches change, the test runs, and the logs. The first
-    command that contains fail fails."""
+    command that contains fail fails. A pytest run writes a JUnit report with
+    one test, skipped when skip names it."""
 
-    def __init__(self, fail: str | None = None, args: list[str] | None = None):
+    def __init__(self, fail: str | None = None, args: list[str] | None = None, skip: str | None = None):
         self.args = args or ["router", "--mode=ingress"]
+        self.patched: list[list[str]] = []
         self.calls: list[tuple[list[str], dict | None]] = []
         self.fail = fail
+        self.skip = skip
 
     def __call__(self, *argv, env=None, check=True, **_kw):
         argv = [str(a) for a in argv]
@@ -1139,9 +1128,13 @@ class _RSKubectl:
             test, add = json.loads(argv[argv.index("-p") + 1])
             assert test["value"] == self.args
             self.args = add["value"]
+            self.patched.append(self.args)
         elif self.fail and any(self.fail in a for a in argv):
             self.fail = None
             raise RuntimeError(f"Command failed: {' '.join(argv)}")
+        elif junit := next((a.removeprefix("--junitxml=") for a in argv if a.startswith("--junitxml=")), None):
+            skipped = int(bool(self.skip) and self.skip in argv)
+            Path(junit).write_text(f'<testsuites><testsuite name="pytest" tests="1" skipped="{skipped}"/></testsuites>')
         return subprocess.CompletedProcess(argv, 0, stdout=out, stderr="")
 
     def runs(self, what: str) -> list[tuple[list[str], dict | None]]:
@@ -1186,8 +1179,36 @@ def test_rs_phase_runs_the_resume_tests_over_tls_and_restores_the_router(monkeyp
     assert len(patches) == 2
     names = [a for a, _ in kubectl.calls]
     assert names.index(patches[0][0]) < names.index(tests[2][0]) < names.index(tests[3][0]) < names.index(patches[1][0])
+    assert kubectl.patched[0] == ["router", "--mode=ingress", "--route-timeout=30s"]
     assert kubectl.args == ["router", "--mode=ingress"]
     assert len(kubectl.runs("rollout")) == 2
+
+
+def test_rs_phase_fails_when_a_python_test_skips(monkeypatch, tmp_path):
+    """RS-31: a Python resume test that skips (no OpenTelemetry SDK for its
+    span) fails the phase, though pytest exits 0."""
+    kubectl = _RSKubectl(skip=e2e.RS_PY_SUSPEND)
+    with pytest.raises(RuntimeError, match="skipped 1"):
+        _run_rs_phase(monkeypatch, tmp_path, kubectl, rs32=False)
+    assert kubectl.runs("deploy/ate-env-api")
+
+
+def test_rs_go_test_patterns_name_tests_that_exist():
+    """RS-30 to RS-32: each name in the phase's -run patterns is a test of
+    clients/go/resume_e2e_test.go, since go test exits 0 when -run matches
+    nothing."""
+    src = (Path(__file__).resolve().parents[2] / "clients/go/resume_e2e_test.go").read_text()
+    names = [n for p in (e2e.RS_GO_TESTS, e2e.RS32_GO_TEST) for n in p.strip("^$()").split("|")]
+    assert len(names) == 3
+    for name in names:
+        assert re.search(rf"^func {name}\(t \*testing\.T\)", src, re.MULTILINE), name
+
+
+def test_rs_python_test_names_exist():
+    """RS-31, RS-32: the phase's -k names are tests of test_full_stack.py."""
+    src = (Path(__file__).resolve().parents[2] / "clients/python/tests/e2e/test_full_stack.py").read_text()
+    for name in (e2e.RS_PY_SUSPEND, e2e.RS32_PY_TEST):
+        assert re.search(rf"^(async )?def {name}\(", src, re.MULTILINE), name
 
 
 def test_rs_phase_skips_rs32_without_the_variable(monkeypatch, tmp_path):

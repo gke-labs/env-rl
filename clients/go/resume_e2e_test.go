@@ -56,10 +56,12 @@ const (
 )
 
 // e2eAttempts records the StreamProcessOutput attempts of one client
-// through a stream interceptor.
+// through a stream interceptor, and counts its StartProcess calls through a
+// unary interceptor.
 type e2eAttempts struct {
-	mu   sync.Mutex
-	ends []e2eAttemptEnd
+	mu     sync.Mutex
+	ends   []e2eAttemptEnd
+	starts int
 	// stdout is closed when an attempt delivers its first stdout message.
 	stdout chan struct{}
 	once   sync.Once
@@ -83,8 +85,16 @@ func newE2EAttempts() *e2eAttempts {
 	return &e2eAttempts{stdout: make(chan struct{})}
 }
 
-func (a *e2eAttempts) dialOption() grpc.DialOption {
-	return grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+func (a *e2eAttempts) dialOptions() []grpc.DialOption {
+	unary := grpc.WithChainUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		if method == ateenvv1alpha.ProcessService_StartProcess_FullMethodName {
+			a.mu.Lock()
+			a.starts++
+			a.mu.Unlock()
+		}
+		return invoker(ctx, method, req, reply, cc, opts...)
+	})
+	stream := grpc.WithChainStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 		cs, err := streamer(ctx, desc, cc, method, opts...)
 		if method != ateenvv1alpha.ProcessService_StreamProcessOutput_FullMethodName {
 			return cs, err
@@ -95,6 +105,22 @@ func (a *e2eAttempts) dialOption() grpc.DialOption {
 		}
 		return &e2eRecordedStream{ClientStream: cs, attempts: a, opened: time.Now()}, nil
 	})
+	return []grpc.DialOption{unary, stream}
+}
+
+// startCount returns how many StartProcess calls the client sent.
+func (a *e2eAttempts) startCount() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.starts
+}
+
+// all returns every recorded attempt end. Run counts a resume for each of
+// them: a cut, and an EOF before the exit message.
+func (a *e2eAttempts) all() []e2eAttemptEnd {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.ends)
 }
 
 func (a *e2eAttempts) record(err error, msgs int, open time.Duration) {
@@ -156,7 +182,7 @@ func e2eTracedClient(t *testing.T, target string) (*env.Client, *e2eAttempts, *t
 	t.Helper()
 	attempts, rec := newE2EAttempts(), tracetest.NewSpanRecorder()
 	opts := e2eClientOptions(t, target)
-	opts.DialOptions = []grpc.DialOption{attempts.dialOption()}
+	opts.DialOptions = attempts.dialOptions()
 	opts.TracerProvider = sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
 	c, err := env.NewClient(opts)
 	if err != nil {
@@ -392,7 +418,11 @@ func TestE2ERunResumesAcrossSuspend(t *testing.T) {
 	if err := sb.Suspend(ctx); err != nil {
 		t.Fatalf("Suspend: %v", err)
 	}
-	e2eWaitSuspended(t, ctx, sb)
+	suspendReturned := time.Now()
+	seen := e2eWaitSuspended(t, ctx, sb)
+	// The first reopen comes 50 ms after the cut and wakes the environment
+	// (RS-J), so a small margin here shows that the poll nearly missed it.
+	t.Logf("SUSPENDED seen %v after Suspend returned", seen.Sub(suspendReturned).Round(10*time.Millisecond))
 	select {
 	case r := <-done:
 		t.Fatalf("Run returned before SUSPENDED was seen: %+v, %v", r.res, r.err)
@@ -413,6 +443,10 @@ func TestE2ERunResumesAcrossSuspend(t *testing.T) {
 	}
 	if r.res.Stdout != "a\nb\n" || r.res.Stderr != "" || r.res.ExitCode != 0 {
 		t.Fatalf("Run = stdout %q stderr %q exit %d, want %q, empty and 0", r.res.Stdout, r.res.Stderr, r.res.ExitCode, "a\nb\n")
+	}
+	// A second start would print the same output, so count the starts.
+	if n := attempts.startCount(); n != 1 {
+		t.Fatalf("%d StartProcess calls, want 1", n)
 	}
 	if got, ok := execSpanAttr(t, rec, env.AttrOutputResumes); !ok || got.AsInt64() < 1 {
 		t.Fatalf("ate_env.output_resumes = %v (present %v), want at least 1", got.Emit(), ok)
@@ -471,8 +505,13 @@ func TestE2ERunResumesAcrossRouteTimeout(t *testing.T) {
 					t.Errorf("cut %d: %v, want Internal or Unavailable after the %v route timeout", i+1, cut, routeTimeout)
 				}
 			}
-			if got, ok := execSpanAttr(t, rec, env.AttrOutputResumes); !ok || got.AsInt64() != int64(len(cuts)) {
-				t.Errorf("ate_env.output_resumes = %v (present %v), want %d", got.Emit(), ok, len(cuts))
+			if n := attempts.startCount(); n != 1 {
+				t.Errorf("%d StartProcess calls, want 1", n)
+			}
+			// Run counts a resume for every attempt that ended before the
+			// exit message, an EOF included, which cuts leaves out.
+			if got, ok := execSpanAttr(t, rec, env.AttrOutputResumes); !ok || got.AsInt64() != int64(len(attempts.all())) {
+				t.Errorf("ate_env.output_resumes = %v (present %v), want %d (attempt ends %v)", got.Emit(), ok, len(attempts.all()), attempts.all())
 			}
 		})
 	}

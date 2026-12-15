@@ -452,8 +452,8 @@ Decided in the review (2026-12-07):
   `SUSPENDED` before the second print. Both SDKs return the output once and exit 0. A phase of
   `hack/ci/e2e.py` after the suites runs them. With `RS32_ROUTE_TIMEOUT=1` the phase then lowers the
   router's `--route-timeout` to 30 s, as the manual run below did, runs the route-timeout tests and
-  restores the router. That part is opt-in because it adds two router rollouts and about four
-  minutes of commands to the job.
+  restores the router. That part adds two router rollouts and about four minutes of commands, so it
+  is opt-in for a local run, and the CI job sets the variable.
 - Route-timeout status: recorded on 2026-12-12 on a Kind cluster (`hack/ci/e2e.py` with
   `KEEP_CLUSTER=1`, env-rl `7260f11`, Substrate `v1.0.0`), with the router's `--route-timeout`
   lowered to 30 s (`kubectl -n ate-system patch deploy atenet-router` adding the flag to its args).

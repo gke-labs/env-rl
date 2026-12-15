@@ -133,6 +133,9 @@ jobs:
           scope: e2e
       - name: Run E2E Kind and Smoke Test via Nix
         shell: nix develop -c bash -eo pipefail {0}
+        # RS-32 lowers the router's --route-timeout for its tests (about 5 min).
+        env:
+          RS32_ROUTE_TIMEOUT: "1"
         run: ci-e2e
       - uses: ./.github/actions/cache-go-and-substrate
         with:

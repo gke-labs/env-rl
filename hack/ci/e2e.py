@@ -115,6 +115,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1320,25 +1321,12 @@ RS_PY_TESTS = "resumes_across"
 RS_PY_SUSPEND = "test_shell_resumes_across_suspend"
 RS32_PY_TEST = "test_shell_resumes_across_route_timeout"
 # RS-32 adds two router rollouts and about four minutes of commands, so it is
-# opt-in: set this variable to 1 to run it.
+# opt-in for a local run: set this variable to 1 to run it. The Kind E2E job
+# of .github/workflows/ci.yaml sets it.
 RS32_ROUTE_TIMEOUT_ENV = "RS32_ROUTE_TIMEOUT"
 RS32_ROUTE_TIMEOUT = "30s"
 ROUTER_NS = "ate-system"
 ROUTER = "atenet-router"
-
-
-def with_route_timeout(args: list[str], timeout: str) -> list[str]:
-    """Returns args with --route-timeout=timeout in place of any
-    --route-timeout they have, in either form."""
-    kept, skip = [], False
-    for arg in args:
-        if skip:
-            skip = False
-        elif arg == "--route-timeout":
-            skip = True
-        elif not arg.startswith("--route-timeout="):
-            kept.append(arg)
-    return [*kept, f"--route-timeout={timeout}"]
 
 
 def router_args(deploy: dict) -> tuple[int, list[str]]:
@@ -1378,7 +1366,7 @@ def router_route_timeout(target: KindTarget, timeout: str):
     if any(a == "--route-timeout" or a.startswith("--route-timeout=") for a in original):
         raise RuntimeError(f"RS-32: deploy/{ROUTER} already sets --route-timeout ({original}); restore its args first")
     lib.step(f"RS-32: setting --route-timeout={timeout} on deploy/{ROUTER}...")
-    patch(with_route_timeout(original, timeout))
+    patch([*original, f"--route-timeout={timeout}"])
     try:
         rollout()
         yield
@@ -1426,7 +1414,11 @@ def check_rs_resumable_exec(
             lib.run("go", "-C", str(root), "test", "-v", "-race", "-count=1", "-timeout", "20m", "./clients/go", "-run", run, env=env, capture=False)
 
         def py_test(name: str, env: dict[str, str]) -> None:
-            lib.run(*pytest_cmd(), str(root / "clients/python/tests/e2e/test_full_stack.py"), "-v", "-k", name, env=env, capture=False)
+            # A missing OpenTelemetry SDK skips the span tests and pytest
+            # exits 0, so the phase requires that the test ran and passed.
+            junit = Path(ca_dir) / f"{name}.xml"
+            lib.run(*pytest_cmd(), str(root / "clients/python/tests/e2e/test_full_stack.py"), "-v", "-rs", "-k", name, f"--junitxml={junit}", env=env, capture=False)
+            require_ran(junit, name)
 
         try:
             go_test(RS_GO_TESTS, test_env)
@@ -1442,6 +1434,18 @@ def check_rs_resumable_exec(
             lib.step("RS: the logs of ate-env-api after the failure:")
             lib.run(*kctl, "-n", ns, "logs", "deploy/ate-env-api", "--tail=200", check=False, capture=False)
             raise
+
+
+def require_ran(junit: Path, name: str) -> None:
+    """Fails unless the JUnit report of a pytest run has at least one test
+    and no skipped one."""
+    suites = ET.parse(junit).getroot()
+    tests = skipped = 0
+    for suite in suites.iter("testsuite"):
+        tests += int(suite.get("tests", 0))
+        skipped += int(suite.get("skipped", 0))
+    if tests == 0 or skipped:
+        raise RuntimeError(f"RS: pytest -k {name} ran {tests} tests and skipped {skipped}; want each to run")
 
 
 def pick_port() -> int:

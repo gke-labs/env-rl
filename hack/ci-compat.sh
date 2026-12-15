@@ -186,6 +186,12 @@ if [[ "${RUNNER}" == "docker" ]]; then
     DOCKER_RUN_ARGS+=(
       -v /var/run/docker.sock:/var/run/docker.sock
     )
+    # ci-e2e runs RS-32 only with RS32_ROUTE_TIMEOUT=1 (hack/ci/e2e.py).
+    if [[ -n "${RS32_ROUTE_TIMEOUT:-}" ]]; then
+      DOCKER_RUN_ARGS+=(
+        -e "RS32_ROUTE_TIMEOUT=${RS32_ROUTE_TIMEOUT}"
+      )
+    fi
   fi
   if [[ "${DOCKER_SOCKET}" -eq 1 || "${HOST_NETWORK}" -eq 1 ]]; then
     DOCKER_RUN_ARGS+=(
