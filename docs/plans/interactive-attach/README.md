@@ -1,7 +1,7 @@
 # Plan: interactive attach over ate-env
 
 Status: proposal, 2026-12-15, checked against `main` at `d6099f01`, Substrate `v1.0.0` and Harbor
-`0.25.0` (the version in `uv.lock`). The criteria are rows `AT-1` to `AT-34` of
+`0.25.0` (the version in `uv.lock`). The criteria are rows `AT-1` to `AT-37` of
 [acceptance-criteria.md](./acceptance-criteria.md), all open. Decisions `AT-A` to `AT-J` are
 proposals until the review. Issue: the "Interactive shell / attach (PTY)" item of the
 production-readiness issue #44.
@@ -57,7 +57,7 @@ the clients.
   `authzRules` entry with `guestRule` (`internal/apiservice/authz.go:541-546`), and `GetServerInfo`
   lists the `pty` feature (`internal/apiservice/serverinfo.go:35-36`). Under `-reactive-wake`,
   `ResizeProcess` is replayed on a fast-path `Unavailable` as an idempotent call, and
-  `WriteProcessInput` is never replayed (`docs/security/threat-model.md:106`).
+  `WriteProcessInput` is never replayed (`internal/apiservice/server.go:1026-1049`).
 - **Router.** Substrate's router cuts any request after its route timeout, five minutes by default
   (resumable-exec, "Substrate `v1.0.0`"). That bound applies to the input stream as much as to the
   output stream. A suspend cuts open streams at once with `Internal`.
@@ -116,7 +116,7 @@ ate-env `RuntimeError` escapes that `except` and prints a traceback.
 The Go SDK gets one helper, `Process.Attach`, that owns the three pumps and the reconnects. The CLI
 owns the terminal: raw mode, signals and the exit code. Harbor's provider runs the CLI.
 
-### Go SDK: `Process.Attach` (`AT-1` to `AT-14`)
+### Go SDK: `Process.Attach` (`AT-1` to `AT-14`, `AT-35`)
 
 ```go
 // TerminalSize is a window size in character cells.
@@ -136,9 +136,11 @@ func (p *Process) Attach(ctx context.Context, opts AttachOptions) (*ateenvv1alph
 
 - **Output.** Attach follows the output with the #203 loop from offset 0: the same window, failure
   classification (`RS-C`) and budget (`RS-D`). A refactor PR first turns `followedOutput`'s two
-  buffers into writers, so `Run` keeps its buffers and Attach passes `opts.Stdout`, and adds a
-  callback that the loop calls before each reopen after a failure (`AT-5`, `AT-9`). A lost process
-  returns `ProcessLostError`, as in `Run` (`AT-10`).
+  buffers into writers, so `Run` keeps its buffers and Attach passes `opts.Stdout`, and adds a hook
+  that the loop calls after a stream reopened following a failure delivers its response headers or
+  its first message (`AT-5`, `AT-9`). A lost process returns `ProcessLostError`, as in `Run`
+  (`AT-10`), and a `NotFound` naming the environment returns the environment error at once
+  (`AT-11`).
 - **Silent sessions.** A shell at an idle prompt prints nothing. With `RS-37` deployed, its stream
   gets headers at once, ends at each window and reopens without counting a failure (`AT-6`). Without
   `RS-37`, the route timeout cuts each silent stream before any header, which counts against the
@@ -149,39 +151,43 @@ func (p *Process) Attach(ctx context.Context, opts AttachOptions) (*ateenvv1alph
   `CloseAndRecv` (ignoring its error) and opens a new one. It opens streams lazily: `ate-env-api`
   wakes the guest only after the first message (`server.go:1016-1021`), so an idle session holds no
   input stream through the router. A send that fails drops that stream. Its bytes are not sent
-  again, and the next read opens a new stream (`AT-7`, `AT-8`, decision `AT-C`). This matches
-  `-reactive-wake`, which never replays `WriteProcessInput`. At `io.EOF` from `opts.Stdin` it sends
-  `close` (`AT-14`). Each new stream runs `ensureAwake`, so a keystroke during a suspend wakes the
-  environment.
+  again, and the next read opens a new stream (`AT-7`, `AT-35`, `AT-8`, decision `AT-C`). This
+  matches `-reactive-wake`, which never replays `WriteProcessInput`. At `io.EOF` from `opts.Stdin`
+  it sends `close` (`AT-14`). Each new stream runs `ensureAwake`, so a keystroke during a suspend
+  wakes the environment.
 - **Resize.** Each value from `opts.Resize` calls `ResizeProcess`, clamped to 65535 so a huge
-  terminal cannot fail the call (`AT-2`, `AT-3`). After each reopen that follows a failure, Attach
-  sends the latest size again, since a resize can be lost in the outage (`AT-9`). A replay of
-  `ResizeProcess` is harmless, so the resend is too. A `FailedPrecondition` is ignored: the exit
-  message ends the session (`AT-4`).
+  terminal cannot fail the call (`AT-2`, `AT-3`). Attach sets the hook so that after a stream
+  reopened following a failure delivers its response headers or its first message, it sends the
+  latest size again, since a resize can be lost in the outage (`AT-9`). A replay of `ResizeProcess`
+  is harmless, so the resend is too. A `FailedPrecondition` is ignored: the exit message ends the
+  session (`AT-4`).
 - **End.** Attach returns when the exit message arrives, with the exit `Process`. Input and resize
   errors alone never end it. Cancelling `ctx` stops all three pumps (`AT-12`). A `Read` on
   `opts.Stdin` that blocks can outlive Attach, as with `io.Copy` on a terminal. The doc comment says
   so. Attach opens one span like `Run`, with `ate_env.output_resumes`.
 
-### CLI: `ate-env <id> attach [flags] [-- command...]` (`AT-15` to `AT-28`)
+### CLI: `ate-env <id> attach [flags] [-- command...]` (`AT-15` to `AT-28`, `AT-36`, `AT-37`)
 
 - **Command.** Without `--`, it runs
   `/bin/sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi'` (decision
   `AT-E`). After `--`, it runs that argv as is, with no shell joining (`AT-15`, `AT-16`). `TERM`
-  comes from the local environment, `xterm-256color` when unset. The start size is the local
-  terminal's.
+  comes from the local environment, `xterm-256color` when unset. The start size is read from stdin's
+  descriptor, so it works even when stdout is not a terminal.
 - **Flags.** `--timeout` sets `StartProcessRequest.timeout`. 0 (the default) leaves the guest's one
   hour (`AT-17`, decision `AT-H`). The per-id command already supplies `--api`, `--atespace`,
   `--auth-token-file` and the TLS flags, so attach uses the same credentials and TLS rules as
   `shell`.
 - **Checks before start.** stdin must be a terminal, or the command fails and names `shell -i` for
-  scripts (`AT-18`). `GetServerInfo` must list `pty`, or the command fails and names the server
-  version (`AT-19`). When `StartProcess` fails (`ResourceExhausted` with 10 busy slots, a missing
-  environment), the command prints the error and exits 1 before raw mode (`AT-20`).
+  scripts (`AT-18`). Stdin's descriptor also supplies the terminal size when stdout is not a
+  terminal. `GetServerInfo` must list `pty`, or the command fails and names the server version, and
+  against a server that predates `GetServerInfo` (`Unimplemented`, `clients/go/client.go:797`) it
+  fails and names `GetServerInfo` and `pty` (`AT-19`). When `StartProcess` fails
+  (`ResourceExhausted` with 10 busy slots, a missing environment), the command prints the error and
+  exits 1 before raw mode (`AT-20`).
 - **Terminal.** It puts stdin in raw mode with `golang.org/x/term` (already in `go.mod` as an
-  indirect dependency) and restores the saved state on each way out (`AT-21`, `AT-22`). Ctrl-C,
-  Ctrl-Z and Ctrl-D reach the remote shell as bytes. On `SIGWINCH` it reads the new size and sends
-  it on `AttachOptions.Resize` (`AT-23`).
+  indirect dependency) and restores the saved state on each way out (`AT-21`, `AT-22`, `AT-37`).
+  Ctrl-C, Ctrl-Z and Ctrl-D reach the remote shell as bytes. On `SIGWINCH` it reads the new size
+  from stdin's descriptor and sends it on `AttachOptions.Resize` (`AT-23`).
 - **Signals.** `main` calls `signal.Notify` for `SIGWINCH`, `SIGINT`, `SIGTERM` and `SIGHUP` and
   passes the channel to `newRootCommand`, which hands it to the attach command. Tests pass their own
   channel. This follows the constructor rule of AGENTS.md and lets a test raise `SIGWINCH` or
@@ -190,11 +196,11 @@ func (p *Process) Attach(ctx context.Context, opts AttachOptions) (*ateenvv1alph
   error value that `main` turns into `os.Exit`, so a test can read it. `shell` keeps its own
   `os.Exit` (`main.go:229-231`). When `Process.timed_out` is set, stderr says that the guest timeout
   ended the shell and names `--timeout` (`AT-25`). On `SIGINT`, `SIGTERM` or `SIGHUP` it sends
-  `SIGHUP` to the remote process, bounded by 5 seconds, restores the terminal and exits with 128
-  plus the signal number, as closing an SSH session hangs up its shell (`AT-26`, decision `AT-I`).
-  When Attach fails (a lost process, a lost environment, a spent budget), it restores the terminal,
-  prints the process ID and the error on stderr, and exits 1. For a spent budget, the message says
-  that the process can still run until its timeout (`AT-27`).
+  `SIGHUP` to the remote process, waiting at most 5 seconds for the call, restores the terminal and
+  exits with 128 plus the signal number, as closing an SSH session hangs up its shell (`AT-26`,
+  `AT-36`, `AT-37`, decision `AT-I`). When Attach fails (a lost process, a lost environment, a spent
+  budget), it restores the terminal, prints the process ID and the error on stderr, and exits 1. For
+  a spent budget, the message says that the process can still run until its timeout (`AT-27`).
 - **Help.** The root help lists `ate-env <id> attach` next to `shell` (`AT-28`).
 
 ### Harbor: `attach()` runs the CLI (`AT-29` to `AT-32`)
@@ -216,16 +222,16 @@ row of the Harbor plan (`docs/plans/harbor/README.md:61`).
 
 With `RS-37` deployed:
 
-| Event during a session                      | Behavior                                                                                                                                                                                               |
-| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Output window end (4 minutes)               | The output stream reopens from its offset at once, silent or not. No byte is lost or repeated (`AT-5`, `AT-6`).                                                                                        |
-| Input window end (4 minutes)                | The next read closes the old input stream and opens a new one. No byte is lost or repeated (`AT-7`).                                                                                                   |
-| Idle input stream cut by the route timeout  | The next read finds the window passed and opens a new stream, so no later byte is lost (`AT-8`).                                                                                                       |
-| Suspend (explicit, another replica, idle)   | Both streams break with `Internal`. The output reopen wakes the environment in `ensureAwake` and resumes from its offset. The shell survives a suspend with memory, and the session goes on (`AT-34`). |
-| Cold boot (resume without memory)           | The guest answers `NotFound` for the process. Attach returns `ProcessLostError`, and the CLI says that the shell is gone (`AT-10`, `AT-27`).                                                           |
-| Dropped connection or `ate-env-api` rollout | The output stream reopens within the `RS-D` budget. Input typed while the input stream was failing may be lost. Attach never sends it twice (`AT-8`).                                                  |
-| 11 failed reopens in a row                  | Attach fails with the budget error. The CLI prints the process ID (`AT-13`, `AT-27`).                                                                                                                  |
-| Guest timeout (one hour by default)         | The guest kills the shell. The CLI exits 137 and says why (`AT-24`, `AT-25`).                                                                                                                          |
+| Event during a session                      | Behavior                                                                                                                                                                                                                                                                                              |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Output window end (4 minutes)               | The output stream reopens from its offset at once, silent or not. No byte is lost or repeated (`AT-5`, `AT-6`).                                                                                                                                                                                       |
+| Input window end (4 minutes)                | The next read closes the old input stream and opens a new one. No byte is lost or repeated (`AT-7`, `AT-35`).                                                                                                                                                                                         |
+| Idle input stream cut by the route timeout  | The next read finds the window passed and opens a new stream, so no later byte is lost (`AT-8`).                                                                                                                                                                                                      |
+| Suspend (explicit, another replica, idle)   | Both streams break with `Internal`. The output reopen wakes the environment at once in `ensureAwake` (`RS-J`) and resumes from its offset, so a suspend by a different caller does not hold while a session is attached. The shell survives a suspend with memory, and the session goes on (`AT-34`). |
+| Cold boot (resume without memory)           | The guest answers `NotFound` for the process. Attach returns `ProcessLostError`, and the CLI says that the shell is gone (`AT-10`, `AT-27`).                                                                                                                                                          |
+| Dropped connection or `ate-env-api` rollout | The output stream reopens within the `RS-D` budget. Input typed while the input stream was failing may be lost. Attach never sends it twice (`AT-8`).                                                                                                                                                 |
+| 11 failed reopens in a row                  | Attach fails with the budget error. The CLI prints the process ID (`AT-13`, `AT-27`).                                                                                                                                                                                                                 |
+| Guest timeout (one hour by default)         | The guest kills the shell. The CLI exits 137 and says why (`AT-24`, `AT-25`).                                                                                                                                                                                                                         |
 
 ## Compatibility
 
@@ -254,6 +260,8 @@ adds an "Interactive attach" section to `docs/security/threat-model.md` with:
   terminal echoed.
 - **A client that vanishes without a hang-up** (`kill -9`, a laptop that sleeps) leaves its shell
   holding one of the 10 process slots until the guest timeout.
+- **A suspend by a different caller does not hold while a session is attached.** The output reopen
+  wakes the environment at once (`RS-J`), until the attached client exits or cancels.
 - **Clear text.** With a plaintext `--api`, keystrokes travel in clear text like the token (the
   "Token theft on the network" row, `threat-model.md:79`). The TLS default of #200 covers the
   manifest path.
@@ -304,15 +312,16 @@ Proposed, to be decided in the review:
 ## Testing
 
 - **Go SDK unit tests** (`clients/go`): `AT-1` to `AT-4` and `AT-14` run against the unit fixture
-  with a real guest PTY on Linux, as `TestProcessTTYAndResize` does. `AT-5` to `AT-13` run against
-  the `fakeProcesses` server of `run_test.go`, extended to send headers at once, to cut output and
-  input streams after N bytes, and to record each input stream's bytes. They use the existing
-  `outputWindow` override (`clients/go/export_test.go:44`).
-- **CLI unit tests** (`cmd/ate-env`): `AT-15` to `AT-20`, `AT-24`, `AT-25`, `AT-27` and `AT-28` run
-  the command against a recording fake `ProcessService` and `EnvironmentService` on a local gRPC
-  server, as `TestServerInfoCommand` does (`cmd/ate-env/main_test.go:406-436`). `AT-21` to `AT-23`
-  and `AT-26` are Linux-only. They give the command a PTY pair opened through `/dev/ptmx` with
-  `golang.org/x/sys/unix` (already in `go.mod`), compare the terminal state before and after, and
+  with a real guest PTY on Linux, as `TestProcessTTYAndResize` does. `AT-5` to `AT-13` and `AT-35`
+  run against the `fakeProcesses` server of `run_test.go`, extended to send headers at once, to cut
+  output and input streams after N bytes, and to record each input stream's bytes. They use the
+  existing `outputWindow` override (`clients/go/export_test.go:44`).
+- **CLI unit tests** (`cmd/ate-env`): `AT-18` and `AT-28` run without a terminal against a recording
+  fake `ProcessService` and `EnvironmentService` on a local gRPC server, as `TestServerInfoCommand`
+  does (`cmd/ate-env/main_test.go:406-436`). `AT-15` to `AT-17`, `AT-19` to `AT-27`, `AT-36` and
+  `AT-37` are Linux-only against the same local gRPC fakes: they give the command a PTY pair opened
+  through `/dev/ptmx` with `golang.org/x/sys/unix` (already in `go.mod`) so stdin passes the
+  terminal check, supplies the terminal size, and has termios state to compare before and after, and
   send `SIGWINCH`, `SIGINT`, `SIGTERM` and `SIGHUP` on the command's signal channel.
 - **Harbor unit tests** (`integrations/harbor/tests`): `AT-29` to `AT-32` patch the child-process
   call, `shutil.which` and `signal.signal`, and check argv, the child environment, the handlers and
@@ -324,15 +333,15 @@ Proposed, to be decided in the review:
 
 ## Pull requests
 
-1. This plan and the criteria (`AT-1` to `AT-34`, all open). Docs only.
-2. `clients/go`: `followOutput` writes into writers and calls a hook before each reopen after a
-   failure. A refactor with no behavior change, guarded by the `Run`, `Poll` and resume tests.
-   Criteria: none. Depends on 1.
-3. `clients/go`: `Process.Attach`, `AttachOptions` and `TerminalSize` (`AT-1` to `AT-14`). Updates
-   `clients/go/README.md` and the parity matrix (an "Attach" row, "ahead: Python follow-up").
-   Depends on 2 and on the `RS-37` eager headers PR.
-4. `cmd/ate-env`: `ate-env <id> attach` (`AT-15` to `AT-28`), `golang.org/x/term` and
-   `golang.org/x/sys` as direct dependencies, and the "Interactive attach" section of the threat
+1. This plan and the criteria (`AT-1` to `AT-37`, all open). Docs only.
+2. `clients/go`: `followOutput` writes into writers and calls a hook after a stream reopened
+   following a failure delivers its response headers or its first message. A refactor with no
+   behavior change, guarded by the `Run`, `Poll` and resume tests. Criteria: none. Depends on 1.
+3. `clients/go`: `Process.Attach`, `AttachOptions` and `TerminalSize` (`AT-1` to `AT-14`, `AT-35`).
+   Updates `clients/go/README.md` and the parity matrix (an "Attach" row, "ahead: Python
+   follow-up"). Depends on 2 and on the `RS-37` eager headers PR.
+4. `cmd/ate-env`: `ate-env <id> attach` (`AT-15` to `AT-28`, `AT-36`, `AT-37`), `golang.org/x/term`
+   and `golang.org/x/sys` as direct dependencies, and the "Interactive attach" section of the threat
    model. Depends on 3.
 5. `hack/ci`: the Kind e2e of `AT-33` and `AT-34`. Depends on 4.
 6. `integrations/harbor`: `attach()` runs the CLI (`AT-29` to `AT-32`), the `HB-5` update, the
