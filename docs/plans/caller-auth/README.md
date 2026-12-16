@@ -4,7 +4,7 @@ Status: proposal against `main` at `27f4031` and Substrate `v1.0.0`. No pull req
 The criteria are rows `CA-1` to `CA-42` of [acceptance-criteria.md](./acceptance-criteria.md).
 Decisions `CA-A` to `CA-N` are proposals until the review. Issue: #44.
 
-The plan has two parts, which land in this order:
+The plan has three parts, which land in this order:
 
 1. [authentication.md](./authentication.md): TLS on the API listener, plaintext only by explicit
    opt-in, and mTLS and OIDC authenticators next to the static token. It closes known gap 1 and the
