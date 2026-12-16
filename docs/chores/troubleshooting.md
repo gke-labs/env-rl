@@ -72,9 +72,9 @@ This document is the canonical reference for common failure modes, diagnostic st
 ### Substrate module resolution and git fetches
 - **Symptom:** `hack/ci/ensure-substrate.sh` fails with `ERROR: Commit <hash> for substrate version <ver> is not reachable from origin's branches or tags.`
 - **Cause:** The pinned Substrate commit SHA in `go.mod` is not reachable from origin's advertised branches or tags. GitHub's git server rejects fetching arbitrary unadvertised commit SHAs directly, so `ensure-substrate.sh` refuses to perform fallback SHA fetches.
-- **Fix:** Ensure the commit is pushed to an origin branch or tag in `agent-substrate/substrate`, or bump `go.mod` to a reachable tag or pseudo-version.
-- **Atomic cache population:** [`hack/ci/ensure-substrate.sh`](../../hack/ci/ensure-substrate.sh) clones bloblessly (`--filter=blob:none`) into an atomic temporary directory (`${CACHE_DIR}.tmp.XXXXXX`) before moving it to `${CACHE_DIR}`, guaranteeing an interrupted clone never corrupts the cache or blocks future runs.
-- **Strict hash check:** When checking out a remote pin into `${XDG_CACHE_HOME}/sandboxenv-rl/substrate-<ref>`, `ensure-substrate.sh` resolves the full 40-character commit hash via `go mod download -json` and strictly asserts that `git rev-parse HEAD` matches the expected hash. If the cache directory was modified or corrupted, delete the cached directory to force a fresh clone:
+- **Fix:** Ensure the commit is pushed to an origin branch or tag in the pinned Substrate repository (`agent-substrate/substrate` or a replaced fork such as `gke-labs/substrate-rl`), or bump `go.mod` to a reachable tag or pseudo-version.
+- **Atomic cache population:** [`hack/ci/ensure-substrate.sh`](../../hack/ci/ensure-substrate.sh) clones `Origin.URL` bloblessly (`--filter=blob:none`) into an atomic temporary directory (`${CACHE_DIR}.tmp.XXXXXX`) before moving it to `${CACHE_DIR}`, guaranteeing an interrupted clone never corrupts the cache or blocks future runs.
+- **Strict hash check:** When checking out a remote pin into `${XDG_CACHE_HOME}/sandboxenv-rl/substrate-<repo-slug>-<ref>`, `ensure-substrate.sh` resolves the full 40-character commit hash and origin URL via `GOWORK=off go mod download -json go.ate.dev/substrate` (falling back to the returned `.Info` file on Go 1.27) and strictly asserts that `git rev-parse HEAD` matches the expected hash. If the cache directory was modified or corrupted, delete the cached directory to force a fresh clone:
   ```bash
   rm -rf "${XDG_CACHE_HOME:-~/.cache}/sandboxenv-rl/substrate-*"
   ```
@@ -90,7 +90,7 @@ This document is the canonical reference for common failure modes, diagnostic st
 
 ### Working tree restoration guarantees in `check-substrate-head.sh`
 - **Symptom:** Aborting a `check-substrate-head` run (via `Ctrl-C` or early test failure) leaves modified `go.mod` or leftover `go.work` files.
-- **Cause:** Testing compatibility against a remote Substrate ref (`release-1.0` by default, or an explicit ref such as `main`) or a local checkout temporarily mutates `go.mod` or creates a temporary `go.work`.
+- **Cause:** Testing compatibility against a remote Substrate ref (`release-1.0` upstream, `substrate-1.1` when `go.mod` replaces `go.ate.dev/substrate` with `github.com/gke-labs/substrate-rl`, or an explicit ref / `<module>@<ref>`) or a local checkout temporarily mutates `go.mod` or creates a temporary `go.work`.
 - **Protection:** [`hack/ci/check-substrate-head.sh`](../../hack/ci/check-substrate-head.sh) backs up `go.mod`, `go.sum`, and workspace state before modification and registers a bash `EXIT` trap that guarantees the working tree is restored cleanly even on crash or abort.
 
 ---

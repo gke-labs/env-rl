@@ -14,14 +14,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Verifies sandboxenv-rl build, vet, and race tests against substrate@release-1.0 or a custom ref/dir.
+# Verifies sandboxenv-rl build, vet, and race tests against upstream Substrate, a replaced fork,
+# or a custom ref/module@ref/local dir.
 #
 # What it does:
 #   1. Backs up go.mod, go.sum, and any active go.work to a temporary directory.
 #   2. Installs an EXIT trap ensuring original module and workspace files are restored on exit.
 #   3. For local directories: initializes a temporary go.work pointing to the local checkout.
-#   4. For remote references: updates go.mod via `go get go.ate.dev/substrate@<ref>` (with GOWORK=off),
-#      defaulting to `release-1.0` to match the v1.0.x release branch tracked in go.mod.
+#   4. For remote references:
+#      - When go.mod has no module-to-module replace (and no <module>@<ref> override is passed):
+#        updates go.mod via `go get go.ate.dev/substrate@<ref>` (defaulting to `release-1.0`).
+#      - When go.mod replaces go.ate.dev/substrate with a fork (or <module>@<ref> is passed, e.g.
+#        `github.com/gke-labs/substrate-rl@substrate-1.1`): resolves non-semver branch/tag refs
+#        to a Go pseudo-version, runs `go mod edit -replace` and `go mod tidy` (with GOWORK=off).
 #   5. Executes `go build ./...`, `go vet ./...`, and `go test -race ./...`.
 #   6. Restores original go.mod, go.sum, and workspace state cleanly.
 #
@@ -30,13 +35,14 @@
 #   and flake app `nix run .#check-substrate-head`.
 #
 # How to run:
-#   - `make check-substrate-head` (preferred; auto-selects Nix or Docker, defaults to release-1.0)
+#   - `make check-substrate-head` (preferred; auto-selects Nix or Docker)
 #   - `nix run .#check-substrate-head -- [args]`
 #   - Direct: `./hack/ci/check-substrate-head.sh [PATH_OR_REF]`
 #   Examples:
 #     make check-substrate-head
 #     make check-substrate-head ARGS=release-1.0
 #     make check-substrate-head ARGS=main
+#     make check-substrate-head ARGS=github.com/gke-labs/substrate-rl@substrate-1.1
 #     make check-substrate-head ARGS=../substrate
 #     ./hack/ci/check-substrate-head.sh /path/to/substrate
 #
@@ -61,14 +67,14 @@
 
 set -euo pipefail
 
-# Currently tracks Agent Substrate's release-1.0 branch (v1.0.x tags and backports);
-# future sandboxenv-rl releases are not locked to release-1.0 and may move ahead if needed.
+# Defaults when go.mod tracks upstream go.ate.dev/substrate vs. gke-labs/substrate-rl.
 DEFAULT_SUBSTRATE_REF="release-1.0"
+DEFAULT_FORK_REF="substrate-1.1"
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   echo "Usage: $0 [PATH_OR_REF]"
-  echo "Verifies sandboxenv-rl compatibility against substrate@${DEFAULT_SUBSTRATE_REF} (or specified path/ref)."
-  echo "Defaults to checking remote go.ate.dev/substrate@${DEFAULT_SUBSTRATE_REF}."
+  echo "Verifies sandboxenv-rl compatibility against Substrate (local path, ref, or <module>@<ref>)."
+  echo "Defaults to ${DEFAULT_SUBSTRATE_REF} for upstream go.ate.dev/substrate, or ${DEFAULT_FORK_REF} when replaced with github.com/gke-labs/substrate-rl."
   exit 0
 fi
 
@@ -111,6 +117,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
+resolve_pseudo_version() {
+  local mod_path="$1"
+  local ref="$2"
+  if [[ "${ref}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+    echo "${ref}"
+    return 0
+  fi
+  local repo_url="https://${mod_path}.git"
+  local scratch="${TMP_DIR}/ref-resolve"
+  rm -rf "${scratch}"
+  git init -q "${scratch}"
+  git -C "${scratch}" fetch -q --depth=1 "${repo_url}" "${ref}"
+  local sha ts
+  sha="$(git -C "${scratch}" rev-parse FETCH_HEAD)"
+  ts="$(TZ=UTC0 git -C "${scratch}" show -s --format='%cd' --date='format-local:%Y%m%d%H%M%S' FETCH_HEAD)"
+  echo "v0.0.0-${ts}-${sha:0:12}"
+}
+
 SUBSTRATE_TARGET="${1:-}"
 
 if [[ -n "${SUBSTRATE_TARGET}" && -d "${SUBSTRATE_TARGET}" ]]; then
@@ -121,16 +145,47 @@ if [[ -n "${SUBSTRATE_TARGET}" && -d "${SUBSTRATE_TARGET}" ]]; then
   rm -f go.work go.work.sum
   go work init . "${TARGET_PATH}"
 else
-  TARGET_REF="${SUBSTRATE_TARGET:-${DEFAULT_SUBSTRATE_REF}}"
-  PINNED_VERSION="$(GOWORK=off go list -m -f '{{.Version}}' go.ate.dev/substrate)"
-  echo "==> Checking against remote substrate@${TARGET_REF}..."
-  # Disable workspace mode so go get updates go.mod directly
+  # Disable workspace mode so go list / go get / go mod edit operate on go.mod directly
   export GOWORK=off
-  go get "go.ate.dev/substrate@${TARGET_REF}"
-  RESOLVED_VERSION="$(go list -m -f '{{.Version}}' go.ate.dev/substrate)"
-  echo "==> Resolved go.ate.dev/substrate@${TARGET_REF} to ${RESOLVED_VERSION} (go.mod pin: ${PINNED_VERSION})"
-  if [[ "${TARGET_REF}" != "${DEFAULT_SUBSTRATE_REF}" ]]; then
-    echo "NOTE: go.mod tracks ${DEFAULT_SUBSTRATE_REF} (pinned at ${PINNED_VERSION}); substrate@${TARGET_REF} resolved to ${RESOLVED_VERSION}." >&2
+  REPLACE_PATH="$(go list -m -f '{{if .Replace}}{{.Replace.Path}}{{end}}' go.ate.dev/substrate)"
+  REPLACE_VER="$(go list -m -f '{{if .Replace}}{{.Replace.Version}}{{end}}' go.ate.dev/substrate)"
+  PINNED_VERSION="$(go list -m -f '{{if .Replace}}{{.Replace.Path}}@{{.Replace.Version}}{{else}}go.ate.dev/substrate@{{.Version}}{{end}}' go.ate.dev/substrate)"
+
+  TARGET_MOD=""
+  TARGET_REF=""
+  if [[ "${SUBSTRATE_TARGET}" == *@* ]]; then
+    TARGET_MOD="${SUBSTRATE_TARGET%%@*}"
+    TARGET_REF="${SUBSTRATE_TARGET#*@}"
+  elif [[ -n "${REPLACE_PATH}" && -n "${REPLACE_VER}" ]]; then
+    TARGET_MOD="${REPLACE_PATH}"
+    if [[ "${REPLACE_PATH}" == "github.com/gke-labs/substrate-rl" ]]; then
+      TARGET_REF="${SUBSTRATE_TARGET:-${DEFAULT_FORK_REF}}"
+    else
+      TARGET_REF="${SUBSTRATE_TARGET:-HEAD}"
+    fi
+  else
+    TARGET_MOD="go.ate.dev/substrate"
+    TARGET_REF="${SUBSTRATE_TARGET:-${DEFAULT_SUBSTRATE_REF}}"
+  fi
+
+  if [[ "${TARGET_MOD}" == "go.ate.dev/substrate" ]]; then
+    if [[ -n "${REPLACE_PATH}" ]]; then
+      go mod edit -dropreplace=go.ate.dev/substrate
+    fi
+    echo "==> Checking against remote go.ate.dev/substrate@${TARGET_REF}..."
+    go get "go.ate.dev/substrate@${TARGET_REF}"
+    RESOLVED_VERSION="$(go list -m -f '{{.Version}}' go.ate.dev/substrate)"
+    echo "==> Resolved go.ate.dev/substrate@${TARGET_REF} to ${RESOLVED_VERSION} (go.mod pin: ${PINNED_VERSION})"
+    if [[ "${TARGET_REF}" != "${DEFAULT_SUBSTRATE_REF}" ]]; then
+      echo "NOTE: go.mod pin is ${PINNED_VERSION}; substrate@${TARGET_REF} resolved to ${RESOLVED_VERSION}." >&2
+    fi
+  else
+    echo "==> Checking against replaced substrate ${TARGET_MOD}@${TARGET_REF}..."
+    RESOLVED_VER="$(resolve_pseudo_version "${TARGET_MOD}" "${TARGET_REF}")"
+    go mod edit -replace "go.ate.dev/substrate=${TARGET_MOD}@${RESOLVED_VER}"
+    go mod tidy
+    RESOLVED_VERSION="$(go list -m -f '{{if .Replace}}{{.Replace.Path}}@{{.Replace.Version}}{{else}}{{.Version}}{{end}}' go.ate.dev/substrate)"
+    echo "==> Resolved ${TARGET_MOD}@${TARGET_REF} to ${RESOLVED_VERSION} (go.mod pin: ${PINNED_VERSION})"
   fi
 fi
 

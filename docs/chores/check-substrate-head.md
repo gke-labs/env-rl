@@ -4,7 +4,7 @@ This repository builds on [Agent Substrate](https://github.com/agent-substrate/s
 
 ## Why Substrate bumps are manual
 
-Automated tools like Dependabot are configured in [`.github/dependabot.yml`](../../.github/dependabot.yml) to ignore `go.ate.dev/substrate`. Substrate version bumps frequently update core protobuf definitions, alter CRD schemas, change actor limits or resource representations, and update networking security requirements (such as mTLS and SPIFFE ID policies). Consequently, a Substrate bump requires coordinated changes across manifest generation, CLI flags, unit tests, E2E fixtures, and documentation, followed by validation on a live cluster.
+Automated tools like Dependabot are configured in [`.github/dependabot.yml`](../../.github/dependabot.yml) to ignore `go.ate.dev/substrate` and `github.com/gke-labs/substrate-rl`. Substrate version bumps frequently update core protobuf definitions, alter CRD schemas, change actor limits or resource representations, and update networking security requirements (such as mTLS and SPIFFE ID policies). Consequently, a Substrate bump requires coordinated changes across manifest generation, CLI flags, unit tests, E2E fixtures, and documentation, followed by validation on a live cluster.
 
 ## Bump procedure
 
@@ -12,18 +12,21 @@ Automated tools like Dependabot are configured in [`.github/dependabot.yml`](../
 
 Follow these numbered steps to upgrade `go.ate.dev/substrate`:
 
-1. Preview compatibility against `substrate@release-1.0` or a specific ref:
+1. Preview compatibility against upstream `substrate@release-1.0`, a replaced fork branch (such as `gke-labs/substrate-rl`), or a local checkout:
    ```bash
-   # Test against remote substrate@release-1.0 (default)
+   # Test against remote default (release-1.0 upstream, or substrate-1.1 when replaced with gke-labs/substrate-rl)
    make check-substrate-head
 
    # Preview against remote substrate@main (prints the version go list -m resolves)
    make check-substrate-head ARGS=main
 
+   # Preview against a fork branch (e.g. gke-labs/substrate-rl@substrate-1.1 or @dev)
+   make check-substrate-head ARGS=github.com/gke-labs/substrate-rl@substrate-1.1
+
    # Or test against a local substrate repository checkout
    make check-substrate-head ARGS=../substrate
    ```
-   [`hack/ci/check-substrate-head.sh`](../../hack/ci/check-substrate-head.sh) backs up [`go.mod`](../../go.mod), [`go.sum`](../../go.sum), and any active workspace files to a temporary directory, registers an `EXIT` trap guaranteeing they are restored even on failure or abort, initializes a temporary `go.work` for local checkout paths or updates `go.mod` via `go get` for remote refs (defaulting to `release-1.0`), and runs `go build ./...`, `go vet ./...`, and `go test -race ./...`. For day-to-day multi-repo development against a local Substrate checkout, use `go work init . ../substrate` (see [Developing against a local Substrate checkout](../../README.md#developing-against-a-local-substrate-checkout); `go.work` and `go.work.sum` are gitignored).
+   [`hack/ci/check-substrate-head.sh`](../../hack/ci/check-substrate-head.sh) backs up [`go.mod`](../../go.mod), [`go.sum`](../../go.sum), and any active workspace files to a temporary directory, registers an `EXIT` trap guaranteeing they are restored even on failure or abort, initializes a temporary `go.work` for local checkout paths or updates `go.mod` via `go get` (upstream) or `go mod edit -replace` + `go mod tidy` (when `go.mod` replaces `go.ate.dev/substrate` or `<module>@<ref>` is passed), and runs `go build ./...`, `go vet ./...`, and `go test -race ./...`. For day-to-day multi-repo development against a local Substrate checkout, use `go work init . ../substrate` (see [Developing against a local Substrate checkout](../../README.md#developing-against-a-local-substrate-checkout); `go.work` and `go.work.sum` are gitignored).
 
 2. Inspect Substrate release notes and git log for breaking changes:
    Review changes between the current pin and target version. Watch for:
@@ -32,9 +35,15 @@ Follow these numbered steps to upgrade `go.ate.dev/substrate`:
    - Ingress and networking authentication (e.g. v0.6.0 dropped plaintext HTTP router listeners, requiring TLS and client certificates authorized via `ATE_INGRESS_ALLOWED_SPIFFE_IDS`).
    - Resource limit units (e.g. converting Kubernetes quantity strings to integer millicores and bytes in `ResourceRequirements`).
 
-3. Bump the Go module dependency (prefer a `v1.0.x` tag or `release-1.0` commit):
+3. Bump the Go module dependency (prefer a published `v1.0.x` tag, `release-1.0` commit, or a tagged `gke-labs/substrate-rl` checkpoint pseudo-version via `replace`):
    ```bash
+   # Upstream Substrate:
    go get go.ate.dev/substrate@release-1.0   # or go.ate.dev/substrate@v1.0.x once tagged
+   go mod tidy
+
+   # Or gke-labs/substrate-rl checkpoint (keep `require go.ate.dev/substrate` on a published upstream tag
+   # so external `clients/go` importers do not need to mirror the replace directive):
+   go mod edit -replace "go.ate.dev/substrate=github.com/gke-labs/substrate-rl@v0.0.0-<YYYYMMDDHHMMSS>-<12-char-sha>"
    go mod tidy
    ```
 
@@ -58,7 +67,7 @@ Follow these numbered steps to upgrade `go.ate.dev/substrate`:
    # Run Kind-based end-to-end integration tests
    make ci-e2e
    ```
-   [`hack/ci/ensure-substrate.sh`](../../hack/ci/ensure-substrate.sh) resolves Substrate via the Go module graph. When developing against a local checkout with `go.work` or a `replace` directive, the local tree is used directly without hash checks. Without an override, it clones or checks out the exact pin into `${XDG_CACHE_HOME}/sandboxenv-rl/substrate-<ref>` and strictly validates that HEAD matches the expected hash.
+   [`hack/ci/ensure-substrate.sh`](../../hack/ci/ensure-substrate.sh) resolves Substrate via the Go module graph. When developing against a local checkout with `go.work` or a local `replace` directive, the local tree is used directly without hash checks. Without a local override, it honors any module-to-module `replace` directive (reading `.Origin.URL` and `.Origin.Hash` via `go mod download -json go.ate.dev/substrate`), clones or checks out the exact pin into `${XDG_CACHE_HOME}/sandboxenv-rl/substrate-<repo-slug>-<ref>`, and strictly validates that HEAD matches the expected hash.
 
    If Substrate changes the flags of `ate-setup --kind deploy ate-system`, update [`hack/ci/targets.py`](../../hack/ci/targets.py) when bumping.
 

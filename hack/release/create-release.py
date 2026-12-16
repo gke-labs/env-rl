@@ -34,6 +34,7 @@ import tempfile
 from pathlib import Path
 
 SEMVER_REGEX = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-(?:alpha|a|beta|b|rc|c|dev)\.?[0-9]+)?$")
+SUBSTRATE_RL_TAG_REGEX = re.compile(r"^substrate-rl-[0-9]+\.[0-9]+-[0-9]{4}-[0-9]{2}-[0-9]{2}(?:-[0-9]+)?$")
 RELEASE_NOTE_BLOCK_REGEX = re.compile(
     r"(?i)##\s*Release\s*note\s*[\r\n]+(?:<!--[\s\S]*?-->\s*)*```(?:release-note)?\s*([\s\S]*?)\s*```"
 )
@@ -112,37 +113,119 @@ def detect_guest_base_image(repo_root: Path) -> str | None:
     return None
 
 
-def resolve_substrate_pin(sub_ver: str | None) -> tuple[str, str]:
-    """Resolves a go.ate.dev/substrate version string to (short_ref, github_markdown_link)."""
+def inspect_substrate_module(repo_root: Path) -> tuple[str | None, str | None]:
+    """Resolves the effective go.ate.dev/substrate module (path, version) via `go list -m -json`."""
+    env = {**os.environ, "GOWORK": "off"}
+    proc = run_cmd(
+        ["go", "list", "-m", "-json", "go.ate.dev/substrate"],
+        check=False,
+        cwd=repo_root,
+        env=env,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        try:
+            data = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            replace = data.get("Replace")
+            if isinstance(replace, dict) and replace.get("Path") and replace.get("Version"):
+                return str(replace["Path"]), str(replace["Version"])
+            if data.get("Version"):
+                return str(data.get("Path") or "go.ate.dev/substrate"), str(data["Version"])
+    _, reqs = parse_go_mod(repo_root)
+    sub_ver = reqs.get("go.ate.dev/substrate")
+    return ("go.ate.dev/substrate", sub_ver) if sub_ver else (None, None)
+
+
+def substrate_github_repo(mod_path: str | None) -> str:
+    """Maps a Substrate module path to its GitHub owner/repo slug."""
+    if mod_path:
+        match = re.match(r"^github\.com/([^/]+/[^/]+)(?:/.*)?$", mod_path)
+        if match:
+            return match.group(1)
+    return "agent-substrate/substrate"
+
+
+def find_substrate_release_tag(gh_repo: str, full_sha: str) -> str | None:
+    """Finds a matching substrate-rl-X.Y-YYYY-MM-DD[-N] tag pointing at full_sha on gh_repo."""
+    proc = run_cmd(
+        ["gh", "api", f"/repos/{gh_repo}/tags", "--paginate", "--jq", r'.[] | "\(.name) \(.commit.sha)"'],
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split()
+        if len(parts) == 2 and parts[1] == full_sha and SUBSTRATE_RL_TAG_REGEX.match(parts[0]):
+            return parts[0]
+    return None
+
+
+def resolve_substrate_pin(
+    sub_ver: str | None,
+    mod_path: str | None = None,
+) -> tuple[str, str, str | None]:
+    """Resolves a Substrate pin to (short_ref, github_markdown_link, release_tag)."""
     if not sub_ver:
-        return "unknown", "`unknown`"
+        return "unknown", "`unknown`", None
+    gh_repo = substrate_github_repo(mod_path)
+    is_fork = gh_repo != "agent-substrate/substrate"
     pseudo_match = re.search(r"(?:^|-|\.)\d{14}-([0-9a-f]{12,40})$", sub_ver)
     ref = pseudo_match.group(1) if pseudo_match else sub_ver
     proc = run_cmd(
-        ["gh", "api", f"/repos/agent-substrate/substrate/commits/{ref}", "--jq", ".sha"],
+        ["gh", "api", f"/repos/{gh_repo}/commits/{ref}", "--jq", ".sha"],
         check=False,
     )
     full_sha = proc.stdout.strip() if proc.returncode == 0 else ""
     if re.fullmatch(r"[0-9a-f]{40}", full_sha):
         short_sha = full_sha[:12]
-        return short_sha, f"`{sub_ver}` ([`{short_sha}`](https://github.com/agent-substrate/substrate/commit/{full_sha}))"
+        release_tag = find_substrate_release_tag(gh_repo, full_sha) if is_fork else None
+        if release_tag:
+            return (
+                short_sha,
+                (
+                    f"`{sub_ver}` ([`{release_tag}`](https://github.com/{gh_repo}/releases/tag/{release_tag}), "
+                    f"[`{short_sha}`](https://github.com/{gh_repo}/commit/{full_sha}))"
+                ),
+                release_tag,
+            )
+        return (
+            short_sha,
+            f"`{sub_ver}` ([`{short_sha}`](https://github.com/{gh_repo}/commit/{full_sha}))",
+            None,
+        )
     if pseudo_match:
-        return ref, f"`{sub_ver}` ([`{ref}`](https://github.com/agent-substrate/substrate/commit/{ref}))"
-    return sub_ver, f"[`{sub_ver}`](https://github.com/agent-substrate/substrate/releases/tag/{sub_ver})"
+        return ref, f"`{sub_ver}` ([`{ref}`](https://github.com/{gh_repo}/commit/{ref}))", None
+    return sub_ver, f"[`{sub_ver}`](https://github.com/{gh_repo}/releases/tag/{sub_ver})", None
 
 
 def build_server_dependencies_table(repo_root: Path, oh_ver: str | None) -> str:
     """Builds a Markdown table of server, cluster, and image dependencies for release notes."""
     go_ver, reqs = parse_go_mod(repo_root)
-    _, sub_cell = resolve_substrate_pin(reqs.get("go.ate.dev/substrate"))
+    sub_path, sub_ver = inspect_substrate_module(repo_root)
+    _, sub_cell, sub_release_tag = resolve_substrate_pin(sub_ver, sub_path)
+    gh_repo = substrate_github_repo(sub_path)
+    is_fork = gh_repo != "agent-substrate/substrate"
+    if is_fork:
+        sub_dep_label = f"**Agent Substrate (`go.ate.dev/substrate` -> [`{gh_repo}`](https://github.com/{gh_repo}))**"
+        if sub_release_tag:
+            sub_scope = (
+                f"Required cluster control plane (`ate-system`) & `--worker-image` "
+                f"(`ghcr.io/{gh_repo}/ateworker-gvisor:{sub_release_tag}`)"
+            )
+        else:
+            sub_scope = (
+                f"Required cluster control plane (`ate-system`) & `--worker-image` "
+                f"(`ghcr.io/{gh_repo}/ateworker-gvisor`)"
+            )
+    else:
+        sub_dep_label = "**Agent Substrate (`go.ate.dev/substrate`)**"
+        sub_scope = "Required cluster control plane (`ate-system`) & `--worker-image` (`ateworker-gvisor`)"
     guest_base = detect_guest_base_image(repo_root)
 
     rows: list[tuple[str, str, str]] = [
-        (
-            "**Agent Substrate (`go.ate.dev/substrate`)**",
-            sub_cell,
-            "Required cluster control plane (`ate-system`) & `--worker-image` (`ateworker-gvisor`)",
-        ),
+        (sub_dep_label, sub_cell, sub_scope),
     ]
     if "k8s.io/api" in reqs:
         rows.append((
@@ -268,11 +351,17 @@ def detect_pypi_publish_status(repo: str, skip_pypi: bool = False) -> tuple[bool
     )
 
 
-def run_cmd(cmd: list[str], check: bool = True, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+def run_cmd(
+    cmd: list[str],
+    check: bool = True,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     """Runs a command and returns CompletedProcess with captured text output."""
     return subprocess.run(
         cmd,
         cwd=cwd,
+        env=env,
         capture_output=True,
         text=True,
         check=check,

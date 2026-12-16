@@ -101,8 +101,9 @@ This command:
    blocks from PR descriptions.
 3. Computes the PEP 440 Python version (`$VERSION`, e.g. `0.1.0` or `0.1.0rc1`), checks whether
    `vars.PYPI_PUBLISH_ENABLED` is enabled on the repository, extracts the `## Unreleased` section
-   from `CHANGELOG.md`, and builds the `$SERVER_DEPENDENCIES` Markdown table from `go.mod`
-   (including the resolved `go.ate.dev/substrate` commit link), `.ko.yaml`, and
+   from `CHANGELOG.md`, and builds the `$SERVER_DEPENDENCIES` Markdown table from `go.mod` (using
+   `GOWORK=off go list -m -json go.ate.dev/substrate` to resolve upstream or replaced
+   `gke-labs/substrate-rl` commit and `substrate-rl-*` tag links), `.ko.yaml`, and
    `integrations/openhands/layer/requirements.in`.
 4. Compiles a deduplicated list of non-bot contributors and outputs
    `hack/release/release-context.md`.
@@ -133,9 +134,10 @@ This command:
        removing the HTML comments.
    - **Server & Runtime Dependencies**: Copy the pre-rendered `$SERVER_DEPENDENCIES` table from
      `release-context.md` verbatim so cluster operators have the exact `go.ate.dev/substrate`
-     revision and server build pins, and keep the **Substrate Version Tracking** note beneath the
-     table accurate to the branch/revision policy of the release (noting that later releases may
-     advance beyond `release-1.0` if upstream changes require it).
+     revision (or `gke-labs/substrate-rl` checkpoint tag and `ghcr.io/gke-labs/substrate-rl` image
+     reference) and server build pins. Keep the **Substrate Version Tracking** note beneath the
+     table accurate to the release's Substrate pin (including the `ate-setup deploy --config`
+     redeploy caveat on non-semver `substrate-rl-*` tags).
    - **Contributors**: List all contributor `@handles`.
 3. Validate with a dry run:
 

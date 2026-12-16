@@ -202,6 +202,14 @@ go install ./cmd/ate-env
 make images ATE_ENV_IMAGE_REPO=<registry>   # prints --guest-image and --api-image
 ```
 
+> [!NOTE]
+> When `go.mod` carries a `replace` directive for `go.ate.dev/substrate` (such as
+> `github.com/gke-labs/substrate-rl`), Go does not allow remote
+> `go install github.com/agent-substrate/env/cmd/ate-env@<version>`. Download a prebuilt GitHub
+> Release binary or build from a local checkout (`go install ./cmd/ate-env` or `make build-cli`).
+> External Go modules importing `clients/go` do not need to copy the `go.ate.dev/substrate` replace
+> as long as `require go.ate.dev/substrate` stays on a published upstream tag.
+
 Deploy, and register a template ([deployment guide](#deployment-guide) explains each step, including
 publishing `<ateworker-gvisor-image>` with `go run ./cmd/ate-setup publish worker-images` in the
 Substrate checkout and merging `ate-env manifest access-policy --global` for `ListPlacementDomains`
@@ -255,7 +263,12 @@ Then pick an [example](#examples) or an [integration](#integrations).
 ## Deployment guide
 
 Prerequisites: a cluster with [Agent Substrate](https://github.com/agent-substrate/substrate)
-installed, with its cluster snapshot location (`ate-setup --snapshot-location`). ate-env is built
+(or a [gke-labs/substrate-rl](https://github.com/gke-labs/substrate-rl) checkpoint release)
+installed, with its cluster snapshot location (`ate-setup --snapshot-location`). When deploying a
+prebuilt `gke-labs/substrate-rl` release (`substrate-rl-X.Y-YYYY-MM-DD[-N]`), pass
+`--image-repo ghcr.io/gke-labs/substrate-rl --image-tag <tag>` to `ate-setup deploy`; record-based
+`ate-setup deploy --config` redeploys are unsupported on non-semver `substrate-rl-*` tags, so re-run
+`ate-setup deploy` with flags directly. ate-env is built
 against and tested in CI on Substrate
 [`v1.0.0`](https://github.com/agent-substrate/substrate/releases/tag/v1.0.0)
 ([`b34fbee7`](https://github.com/agent-substrate/substrate/commit/b34fbee742906494b5eb4f1f36987176bf8770a4),

@@ -206,3 +206,137 @@ def test_main_reports_called_process_error_stderr(capsys: pytest.CaptureFixture[
     captured_err = capsys.readouterr().err
     assert "gh release create" in captured_err
     assert "HTTP 422: Validation Failed" in captured_err
+
+
+def test_inspect_substrate_module_variants(tmp_path: Path) -> None:
+    (tmp_path / "go.mod").write_text(
+        "module github.com/agent-substrate/env\n\ngo 1.27.5\n\nrequire go.ate.dev/substrate v1.0.0\n",
+        encoding="utf-8",
+    )
+
+    # Module-to-module replace returns the replacement path and version.
+    replaced_json = (
+        '{"Path":"go.ate.dev/substrate","Version":"v1.0.0",'
+        '"Replace":{"Path":"github.com/gke-labs/substrate-rl","Version":"v0.0.0-20261216000000-abcdef012345"}}'
+    )
+    with patch.object(cr, "run_cmd", return_value=subprocess.CompletedProcess(["go"], 0, replaced_json, "")) as mock_run:
+        assert cr.inspect_substrate_module(tmp_path) == (
+            "github.com/gke-labs/substrate-rl",
+            "v0.0.0-20261216000000-abcdef012345",
+        )
+        assert mock_run.call_args.kwargs["env"]["GOWORK"] == "off"
+
+    # Unreplaced module returns upstream path and version.
+    upstream_json = '{"Path":"go.ate.dev/substrate","Version":"v1.0.0"}'
+    with patch.object(cr, "run_cmd", return_value=subprocess.CompletedProcess(["go"], 0, upstream_json, "")):
+        assert cr.inspect_substrate_module(tmp_path) == ("go.ate.dev/substrate", "v1.0.0")
+
+    # Local directory replace (no Replace.Version) falls back to the module version.
+    local_json = '{"Path":"go.ate.dev/substrate","Version":"v1.0.0","Replace":{"Path":"../substrate","Dir":"/tmp/substrate"}}'
+    with patch.object(cr, "run_cmd", return_value=subprocess.CompletedProcess(["go"], 0, local_json, "")):
+        assert cr.inspect_substrate_module(tmp_path) == ("go.ate.dev/substrate", "v1.0.0")
+
+    # go list failure falls back to parse_go_mod.
+    with patch.object(cr, "run_cmd", return_value=subprocess.CompletedProcess(["go"], 1, "", "err")):
+        assert cr.inspect_substrate_module(tmp_path) == ("go.ate.dev/substrate", "v1.0.0")
+
+
+def test_build_server_dependencies_table_replaced_fork_with_tag(tmp_path: Path) -> None:
+    (tmp_path / "go.mod").write_text(
+        "module github.com/agent-substrate/env\n\ngo 1.27.5\n\nrequire go.ate.dev/substrate v1.0.0\n",
+        encoding="utf-8",
+    )
+    full_sha = "abcdef012345" + "0" * 28
+    pseudo = "v0.0.0-20261216000000-abcdef012345"
+
+    def fake_run_cmd(
+        cmd: list[str],
+        check: bool = True,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["go", "list", "-m"]:
+            payload = (
+                '{"Path":"go.ate.dev/substrate","Version":"v1.0.0",'
+                f'"Replace":{{"Path":"github.com/gke-labs/substrate-rl","Version":"{pseudo}"}}}}'
+            )
+            return subprocess.CompletedProcess(cmd, 0, payload, "")
+        if cmd[:3] == ["gh", "api", "/repos/gke-labs/substrate-rl/commits/abcdef012345"]:
+            return subprocess.CompletedProcess(cmd, 0, full_sha + "\n", "")
+        if cmd[:3] == ["gh", "api", "/repos/gke-labs/substrate-rl/tags"]:
+            tags_out = (
+                f"checkpoint/substrate-1.1/2026-12-16 {full_sha}\n"
+                f"substrate-rl-1.1-2026-12-16 {full_sha}\n"
+            )
+            return subprocess.CompletedProcess(cmd, 0, tags_out, "")
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    with patch.object(cr, "run_cmd", side_effect=fake_run_cmd):
+        table = cr.build_server_dependencies_table(tmp_path, None)
+
+    assert "[`gke-labs/substrate-rl`](https://github.com/gke-labs/substrate-rl)" in table
+    assert "[`substrate-rl-1.1-2026-12-16`](https://github.com/gke-labs/substrate-rl/releases/tag/substrate-rl-1.1-2026-12-16)" in table
+    assert f"[`abcdef012345`](https://github.com/gke-labs/substrate-rl/commit/{full_sha})" in table
+    assert "`ghcr.io/gke-labs/substrate-rl/ateworker-gvisor:substrate-rl-1.1-2026-12-16`" in table
+
+
+def test_build_server_dependencies_table_replaced_fork_without_tag(tmp_path: Path) -> None:
+    (tmp_path / "go.mod").write_text(
+        "module github.com/agent-substrate/env\n\ngo 1.27.5\n\nrequire go.ate.dev/substrate v1.0.0\n",
+        encoding="utf-8",
+    )
+    full_sha = "123456789abc" + "f" * 28
+    pseudo = "v0.0.0-20261216000000-123456789abc"
+
+    def fake_run_cmd(
+        cmd: list[str],
+        check: bool = True,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["go", "list", "-m"]:
+            payload = (
+                '{"Path":"go.ate.dev/substrate","Version":"v1.0.0",'
+                f'"Replace":{{"Path":"github.com/gke-labs/substrate-rl","Version":"{pseudo}"}}}}'
+            )
+            return subprocess.CompletedProcess(cmd, 0, payload, "")
+        if cmd[:3] == ["gh", "api", "/repos/gke-labs/substrate-rl/commits/123456789abc"]:
+            return subprocess.CompletedProcess(cmd, 0, full_sha + "\n", "")
+        if cmd[:3] == ["gh", "api", "/repos/gke-labs/substrate-rl/tags"]:
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    with patch.object(cr, "run_cmd", side_effect=fake_run_cmd):
+        table = cr.build_server_dependencies_table(tmp_path, None)
+
+    assert "[`gke-labs/substrate-rl`](https://github.com/gke-labs/substrate-rl)" in table
+    assert f"[`123456789abc`](https://github.com/gke-labs/substrate-rl/commit/{full_sha})" in table
+    assert "`ghcr.io/gke-labs/substrate-rl/ateworker-gvisor`" in table
+
+
+def test_build_server_dependencies_table_upstream(tmp_path: Path) -> None:
+    (tmp_path / "go.mod").write_text(
+        "module github.com/agent-substrate/env\n\ngo 1.27.5\n\nrequire go.ate.dev/substrate v1.0.0\n",
+        encoding="utf-8",
+    )
+    full_sha = "b34fbee74290" + "a" * 28
+
+    def fake_run_cmd(
+        cmd: list[str],
+        check: bool = True,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd[:3] == ["go", "list", "-m"]:
+            return subprocess.CompletedProcess(cmd, 0, '{"Path":"go.ate.dev/substrate","Version":"v1.0.0"}', "")
+        if cmd[:3] == ["gh", "api", "/repos/agent-substrate/substrate/commits/v1.0.0"]:
+            return subprocess.CompletedProcess(cmd, 0, full_sha + "\n", "")
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    with patch.object(cr, "run_cmd", side_effect=fake_run_cmd):
+        table = cr.build_server_dependencies_table(tmp_path, None)
+
+    assert "**Agent Substrate (`go.ate.dev/substrate`)**" in table
+    assert f"[`b34fbee74290`](https://github.com/agent-substrate/substrate/commit/{full_sha})" in table
+    assert "`ateworker-gvisor`" in table
+    assert "ghcr.io/gke-labs/substrate-rl" not in table

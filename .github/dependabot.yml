@@ -23,9 +23,12 @@ updates:
     groups:
       go-deps:
         patterns: ["*"]
-        exclude-patterns: ["go.ate.dev/substrate"]
+        exclude-patterns:
+          - "go.ate.dev/substrate"
+          - "github.com/gke-labs/substrate-rl"
     ignore:
       - dependency-name: go.ate.dev/substrate
+      - dependency-name: github.com/gke-labs/substrate-rl
   # uv.lock, which the Nix devShell's Python envs are built from (nix/python.nix).
   - package-ecosystem: uv
     directory: /

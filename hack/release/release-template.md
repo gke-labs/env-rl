@@ -70,7 +70,7 @@ pip install "git+https://github.com/gke-labs/env-rl.git@$TAG#subdirectory=client
 ### Server & Runtime Dependencies
 $SERVER_DEPENDENCIES
 
-> **Substrate Version Tracking:** This release is pinned against the Agent Substrate revision listed above. We do not promise to always track stable Substrate versions, so later releases may drift beyond a stable Substrate release; always cross-check each sandboxenv-rl release's notes for its pinned Substrate revision.
+> **Substrate Version Tracking:** This release is pinned against the Agent Substrate revision listed above. We do not promise to always track stable Substrate versions, so later releases may drift beyond a stable Substrate release; always cross-check each sandboxenv-rl release's notes for its pinned Substrate revision. When pinned to a `gke-labs/substrate-rl` checkpoint release (`substrate-rl-X.Y-YYYY-MM-DD[-N]`), deploy with `ate-setup deploy --image-repo ghcr.io/gke-labs/substrate-rl --image-tag <tag>` (record-based `ate-setup deploy --config` redeploys are unsupported on non-semver tags; re-run `ate-setup deploy` with flags directly).
 
 ### Contributors
 $CONTRIBUTORS

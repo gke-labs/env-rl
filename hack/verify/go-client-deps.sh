@@ -32,7 +32,7 @@ cd "$(git rev-parse --show-toplevel)"
 deps="$(go list -deps ./clients/go/...)"
 
 repo='github.com/agent-substrate/env'
-bad="$(grep -E '^(github\.com/agent-substrate/env/|go\.ate\.dev/|k8s\.io/)' <<<"$deps" |
+bad="$(grep -E '^(github\.com/agent-substrate/env/|github\.com/gke-labs/substrate-rl/|go\.ate\.dev/|k8s\.io/)' <<<"$deps" |
   grep -v -E "^${repo//./\\.}/(proto/ateenv/|clients/go(/|$))" || true)"
 if [[ -n "$bad" ]]; then
   echo "clients/go depends on packages it must not import (outside tests):" >&2

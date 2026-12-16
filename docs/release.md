@@ -16,11 +16,17 @@ The `ate-env` binaries attached to a release are built after container images ha
 - `ate-env manifest template` defaults `--guest-image` to the release's `ate-env-guest` digest.
 - `ate-env --version` prints the release tag.
 
-A build from source (`go install ...@latest`, `go build`) has no baked-in defaults and requires both flags. Running `make build-cli` locally reproduces a release-style binary using `ATE_ENV_API_IMAGE` and `ATE_ENV_GUEST_IMAGE`.
+A build from source (`go build`, local `go install ./cmd/ate-env`) has no baked-in defaults and requires both flags. Running `make build-cli` locally reproduces a release-style binary using `ATE_ENV_API_IMAGE` and `ATE_ENV_GUEST_IMAGE`.
 
 > [!NOTE]
 >
-> The worker image (`--worker-image`) is not published from this repository: it is `ateworker-gvisor` from the [Substrate repository](https://github.com/agent-substrate/substrate) and must match the `go.ate.dev/substrate` revision stamped in the release notes (`Server & Runtime Dependencies` and `## Images`). From a Substrate checkout at that commit, run `go run ./cmd/ate-setup publish worker-images` to build and push it and print its digest-pinned reference. Always use the digest: a registry's `:latest` is whatever was built last, and a stale worker image makes workers register with no capacity so no actor finds room.
+> **Remote `go install ...@<version>` and Go module consumers:** While `go.mod` carries a module-to-module `replace` directive for `go.ate.dev/substrate` (such as `github.com/gke-labs/substrate-rl`), Go rejects remote `go install github.com/agent-substrate/env/cmd/ate-env@<version>`. Download the prebuilt GitHub Release binary or clone the repository and run `go install ./cmd/ate-env` or `make build-cli`.
+>
+> External Go modules importing `clients/go` do **not** need to mirror a `go.ate.dev/substrate` `replace` directive as long as `require go.ate.dev/substrate` stays on a published upstream tag (`clients/go` has zero non-test dependencies on `go.ate.dev/substrate`, enforced by `hack/verify/go-client-deps.sh`). Only external modules importing packages under `cmd/` or `internal/` need to copy the `replace` directive.
+
+> [!NOTE]
+>
+> The worker image (`--worker-image`) is not published from this repository. It is `ateworker-gvisor` from the Substrate revision stamped in the release notes (`Server & Runtime Dependencies` and `## Images`). For upstream [Agent Substrate](https://github.com/agent-substrate/substrate), run `go run ./cmd/ate-setup publish worker-images` from a checkout at that commit to build and push it and print its digest-pinned reference. For [gke-labs/substrate-rl](https://github.com/gke-labs/substrate-rl) checkpoint releases (`substrate-rl-X.Y-YYYY-MM-DD[-N]`), prebuilt multi-arch images are published under `ghcr.io/gke-labs/substrate-rl` and can be deployed with `ate-setup deploy --image-repo ghcr.io/gke-labs/substrate-rl --image-tag <tag>` (record-based `ate-setup deploy --config` redeploys are unsupported on non-semver `substrate-rl-*` tags; re-run `ate-setup deploy` with flags directly). Always use the digest: a registry's `:latest` is whatever was built last, and a stale worker image makes workers register with no capacity so no actor finds room.
 
 ## The OpenHands Runtime Layer
 

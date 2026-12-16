@@ -193,7 +193,7 @@ jobs:
           existing=$(gh release view "$TAG" --json body --jq .body | tr -d '\r')
           # Replace a previous images block (republish) rather than append twice.
           existing=$(printf '%s\n' "$existing" | awk '/^## Images$/{skip=1} skip&&/^## /&&!/^## Images$/{skip=0} !skip')
-          sub_ver=$(awk '$1 == "go.ate.dev/substrate" {print $2; exit}' go.mod)
+          sub_mod=$(GOWORK=off nix develop -c go list -m -f '{{if .Replace}}{{.Replace.Path}} {{.Replace.Version}}{{else}}{{.Path}} {{.Version}}{{end}}' go.ate.dev/substrate)
           {
             printf '%s\n\n' "$existing"
             echo "## Images"
@@ -204,8 +204,13 @@ jobs:
             echo "- \`${GUEST_IMAGE}\`"
             echo
             echo "The \`ate-env\` binaries attached to this release default \`manifest --api-image\` and \`manifest template --guest-image\` to these digests."
-            if [[ -n "${sub_ver}" ]]; then
-              echo "Built against \`go.ate.dev/substrate ${sub_ver}\`; deploy \`ate-system\` and \`--worker-image\` (\`ateworker-gvisor\`) from the matching Substrate revision."
+            if [[ -n "${sub_mod}" ]]; then
+              read -r sub_path sub_ver <<<"${sub_mod}"
+              if [[ "${sub_path}" == "github.com/gke-labs/substrate-rl" ]]; then
+                echo "Built against \`${sub_path} ${sub_ver}\` (replacing \`go.ate.dev/substrate\`); deploy \`ate-system\` and \`--worker-image\` from \`ghcr.io/gke-labs/substrate-rl\` at the matching \`substrate-rl-*\` release tag."
+              else
+                echo "Built against \`${sub_path} ${sub_ver}\`; deploy \`ate-system\` and \`--worker-image\` (\`ateworker-gvisor\`) from the matching Substrate revision."
+              fi
             fi
             echo
             echo '```bash'
