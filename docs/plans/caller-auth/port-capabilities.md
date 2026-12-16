@@ -161,14 +161,15 @@ mac = hex HMAC-SHA256(key[key id],
   ```yaml
   keys:
     - id: k2
-      secret: <base64 of at least 32 random bytes>
+      secret: <standard base64 with padding, at least 32 random bytes>
     - id: k1
-      secret: <base64>
+      secret: <standard base64 with padding>
   ```
 
 - The first key signs new capabilities. Each listed key verifies (`CA-66`). The file is checked at
   start: a missing or unreadable file, unknown fields, no key, a duplicate id, an id outside the
-  charset, a secret that is not base64 or is shorter than 32 bytes each end the process (`CA-65`).
+  charset, a secret that is not standard base64 with padding or is shorter than 32 bytes each end
+  the process (`CA-65`).
 - The flag needs an authenticator (`-auth-token-file`, `-tls-client-ca-file` or
   `-oidc-config-file`). With `-insecure-no-auth` alone the binary refuses to start, because the
   proxy checks no capability there.
@@ -348,7 +349,9 @@ One change per pull request:
 
 1. **P1** Accept v2 at the port proxy: the format in `internal/portproxy`, the key file and
    `-port-capability-key-file`, the dispatch and principal check in `CheckCapability` (`CA-63` to
-   `CA-67`, `CA-69`, `CA-70`). Threat model: Boundary 1 rows and known gap 2. Depends on nothing.
+   `CA-67`, `CA-69`, `CA-70`), and update `CA-10` and decision `CA-N` to specify a v1 capability
+   (`CA-63` covers v2, and `CA-69` replaces the old v1-only rule alongside the key file). Threat
+   model: Boundary 1 rows and known gap 2. Depends on nothing.
 2. **P2** `MintPortCapability`, its `authzRules` entry, the `port_capability_mint` feature, and the
    generated Python protos (`CA-60` to `CA-62`, `CA-68`, `CA-72`, `CA-77`). Depends on P1.
 3. **P3** Go and Python client methods and the parity test (`CA-73`). Depends on P2.
@@ -357,8 +360,9 @@ One change per pull request:
 5. **P5** OpenHands mints through the client, with the v1 fallback (`CA-74`). Threat model: the
    OpenHands row. Depends on P3.
 6. **P6** Kind e2e (`CA-76`). Depends on P2, P3 and P4.
-7. **P7** The `token:<name>` branch of the principal check (`CA-71`). Depends on P2 and the named
-   static tokens pull request. Whichever of the two lands second carries it.
+7. **P7** The `token:<name>` branch of the principal check (`CA-71`), and `-auth-tokens-file` in the
+   list of authenticator flags accepted with `-port-capability-key-file` (`CA-65`). Depends on P2
+   and the named static tokens pull request. Whichever of the two lands second carries it.
 
 ```mermaid
 flowchart LR
