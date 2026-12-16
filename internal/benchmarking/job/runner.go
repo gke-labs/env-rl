@@ -230,6 +230,11 @@ func (sr *ScenarioRunner) Run(ctx context.Context) error {
 		sleepFn = defaultSleep
 	}
 
+	scenSpeed := scen.SpeedMultiplier
+	if scenSpeed <= 0 {
+		scenSpeed = 1.0
+	}
+
 	var wg sync.WaitGroup
 	errCh := make(chan error, len(scen.Jobs))
 
@@ -243,7 +248,8 @@ func (sr *ScenarioRunner) Run(ctx context.Context) error {
 		go func(spec schema.JobSpec, drv JobDriver) {
 			defer wg.Done()
 			if spec.StartOffsetMS > 0 {
-				if err := sleepFn(ctx, time.Duration(spec.StartOffsetMS*float64(time.Millisecond))); err != nil {
+				offsetDur := time.Duration((spec.StartOffsetMS / scenSpeed) * float64(time.Millisecond))
+				if err := sleepFn(ctx, offsetDur); err != nil {
 					errCh <- err
 					return
 				}
@@ -293,13 +299,21 @@ func (sr *ScenarioRunner) buildDriver(idx int, spec schema.JobSpec, sj schema.Sc
 		if sr.Scenario != nil && sr.Scenario.Seed != 0 {
 			seed = sr.Scenario.Seed + int64(idx)*1000
 		}
+		speed := 1.0
+		if sr.Scenario != nil && sr.Scenario.SpeedMultiplier > 0 {
+			speed = sr.Scenario.SpeedMultiplier
+		}
+		if spec.SpeedMultiplier > 0 {
+			speed = spec.SpeedMultiplier
+		}
 		return &SimulatedJobDriver{
-			RunID:     runID,
-			Spec:      spec,
-			Scheduled: sj,
-			Client:    client,
-			Seed:      seed,
-			SleepFunc: sr.SleepFunc,
+			RunID:           runID,
+			Spec:            spec,
+			Scheduled:       sj,
+			Client:          client,
+			Seed:            seed,
+			SpeedMultiplier: speed,
+			SleepFunc:       sr.SleepFunc,
 		}, nil
 	case schema.JobModeReal:
 		ns := "ate-bench"

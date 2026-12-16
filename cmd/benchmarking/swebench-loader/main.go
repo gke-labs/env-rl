@@ -36,6 +36,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"math"
 	"net/url"
 	"os"
 	"os/signal"
@@ -1112,6 +1113,7 @@ func runCmd(args []string) (retErr error) {
 		createWidth      = fs.Int("create-width", 0, "steps: most environments starting cold at once (create through first command, released before Step.Think); 0 means -width.")
 		wakeWidth        = fs.Int("wake-width", 0, "steps: most suspended environments waking at once (first command of a woken step, released before Step.Think). 0 uses -width.")
 		arrivalRate      = fs.Float64("arrival-rate", 0, "open-loop: Poisson task arrival rate in tasks/sec.")
+		speed            = fs.Float64("speed", 1.0, "replay speed multiplier (> 0; scales think times, step pauses, and open-loop arrival rate/duration).")
 		tasksPerImage    = fs.Int("tasks-per-image", 1, "eval: replays per image.")
 		taskOrder        = fs.String("task-order", "image", "eval: the order of the (image, replay) pairs. image runs an image's replays back to back (with -placement and no -domain-width they all land on one node at once); round runs replay k of every image before replay k+1, which spreads one image's creates over the run (not with -strategy). With -domain-width the order applies in each domain's queue.")
 		domainWidth      = fs.Int("domain-width", 0, "eval with -placement: run this many tasks at once in each placement domain, a closed loop per domain, instead of -width across the run; replay k of an image goes to the k-th of its domains. 0 disables.")
@@ -1239,6 +1241,9 @@ func runCmd(args []string) (retErr error) {
 		if *placementPath == "" {
 			return fmt.Errorf("-preflight needs -placement, the plan to warm the nodes from")
 		}
+	}
+	if *speed <= 0 || math.IsNaN(*speed) || math.IsInf(*speed, 0) {
+		return fmt.Errorf("-speed must be > 0, got %v", *speed)
 	}
 	if *convertTrace != "" {
 		targetDir := *traceOut
@@ -1423,6 +1428,7 @@ func runCmd(args []string) (retErr error) {
 		CreateWidth:        *createWidth,
 		WakeWidth:          *wakeWidth,
 		ArrivalRate:        *arrivalRate,
+		SpeedMultiplier:    *speed,
 		TasksPerImage:      *tasksPerImage,
 		TaskOrder:          *taskOrder,
 		DomainWidth:        *domainWidth,

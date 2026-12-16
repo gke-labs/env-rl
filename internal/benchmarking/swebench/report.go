@@ -360,6 +360,8 @@ type Report struct {
 	Jobs map[string]schema.JobReportSummary `json:"jobs,omitempty"`
 	// Interference summarizes cross-job contention when >1 job is active.
 	Interference *InterferenceSummary `json:"interference,omitempty"`
+	// SpeedMultiplier records the configured replay speed multiplier (> 0) for provenance.
+	SpeedMultiplier float64 `json:"speed_multiplier,omitempty"`
 	// AcquisitionSources counts how environments were acquired (warm_pool, cold_create, resume, etc.).
 	AcquisitionSources map[string]int `json:"acquisition_sources,omitempty"`
 	// Validity holds the result of evaluating Validity Rules 1-7.

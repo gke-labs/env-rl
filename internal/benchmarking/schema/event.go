@@ -136,17 +136,18 @@ func (e *Event) Validate() error {
 // RunWindow is the run_window.json artifact describing the active and
 // steady-state time window of a benchmark run.
 type RunWindow struct {
-	SchemaVersion string            `json:"schema_version"`
-	RunID         string            `json:"run_id"`
-	TestName      string            `json:"test_name,omitempty"`
-	Tag           string            `json:"tag,omitempty"`
-	StartTS       string            `json:"start_ts"`
-	EndTS         string            `json:"end_ts"`
-	SteadyStartTS string            `json:"steady_start_ts,omitempty"`
-	SteadyEndTS   string            `json:"steady_end_ts,omitempty"`
-	Cluster       string            `json:"cluster,omitempty"`
-	SUTEndpoint   string            `json:"sut_endpoint,omitempty"`
-	Metadata      map[string]string `json:"metadata,omitempty"`
+	SchemaVersion   string            `json:"schema_version"`
+	RunID           string            `json:"run_id"`
+	TestName        string            `json:"test_name,omitempty"`
+	Tag             string            `json:"tag,omitempty"`
+	StartTS         string            `json:"start_ts"`
+	EndTS           string            `json:"end_ts"`
+	SteadyStartTS   string            `json:"steady_start_ts,omitempty"`
+	SteadyEndTS     string            `json:"steady_end_ts,omitempty"`
+	Cluster         string            `json:"cluster,omitempty"`
+	SUTEndpoint     string            `json:"sut_endpoint,omitempty"`
+	SpeedMultiplier float64           `json:"speed_multiplier,omitempty"`
+	Metadata        map[string]string `json:"metadata,omitempty"`
 }
 
 // Validate checks RunWindow invariants.
@@ -180,6 +181,9 @@ func (w *RunWindow) Validate() error {
 		if sEnd.Before(sStart) {
 			return fmt.Errorf("run_window: steady_end_ts (%s) is before steady_start_ts (%s)", w.SteadyEndTS, w.SteadyStartTS)
 		}
+	}
+	if w.SpeedMultiplier < 0 || math.IsNaN(w.SpeedMultiplier) || math.IsInf(w.SpeedMultiplier, 0) {
+		return fmt.Errorf("run_window: speed_multiplier must be > 0, got %v", w.SpeedMultiplier)
 	}
 	return nil
 }

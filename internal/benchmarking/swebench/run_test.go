@@ -1647,3 +1647,100 @@ func TestRunnerScheduledTaskReplaysTrajectory(t *testing.T) {
 		t.Fatalf("unexpected EventTask: %+v", taskEv)
 	}
 }
+
+func TestSpeedMultiplierThinkPaceAndStepPause(t *testing.T) {
+	// Unit checks for computeThinkWait:
+	// 1. Without PaceStartToStart: 100ms / 2.0 = 50ms.
+	if got := computeThinkWait(100*time.Millisecond, false, 30*time.Millisecond, 2.0); got != 50*time.Millisecond {
+		t.Fatalf("computeThinkWait(no pace) = %v, want 50ms", got)
+	}
+	// 2. With PaceStartToStart: (100ms / 2.0) - 20ms = 30ms.
+	if got := computeThinkWait(100*time.Millisecond, true, 20*time.Millisecond, 2.0); got != 30*time.Millisecond {
+		t.Fatalf("computeThinkWait(pace, 20ms) = %v, want 30ms", got)
+	}
+	// 3. Clamped at 0 when lastStepDur exceeds scaled think.
+	if got := computeThinkWait(100*time.Millisecond, true, 80*time.Millisecond, 2.0); got != 0 {
+		t.Fatalf("computeThinkWait(pace, clamp) = %v, want 0", got)
+	}
+
+	// Integration check via Runner.Run with fake SleepFunc:
+	// 2 steps with StepPauseMS=100, and 2 commands with Think=200ms on step 2.
+	// At speed_multiplier=2.0, SleepFunc should receive 100ms (for Think) and 50ms (for StepPauseMS).
+	client := &recordingEnvClient{}
+	var slept []time.Duration
+	var out bytes.Buffer
+	rec := NewRecorder(&out)
+
+	runner := &Runner{
+		Config: Config{
+			RunID:           "speed-test",
+			JobName:         "j1",
+			Mode:            ModeSteps,
+			Concurrency:     1,
+			SpeedMultiplier: 2.0,
+			Trajectory: &Trajectory{
+				Name: "think-traj",
+				Steps: []Step{
+					{Name: "s1", Run: "echo 1"},
+					{Name: "s2", Think: Duration(200 * time.Millisecond), Run: "echo 2"},
+				},
+			},
+		},
+		Client:   client,
+		Recorder: rec,
+		Scheduled: schema.ScheduledJob{
+			Job: "j1",
+			Steps: []schema.ScheduledStep{
+				{Step: 1, StepPauseMS: 100, Tasks: []schema.ScheduledTask{{InstanceID: "i1", Image: "img:1"}}},
+				{Step: 2, StepPauseMS: 100, Tasks: []schema.ScheduledTask{{InstanceID: "i2", Image: "img:1"}}},
+			},
+		},
+		SleepFunc: func(_ context.Context, d time.Duration) error {
+			slept = append(slept, d)
+			return nil
+		},
+	}
+	if err := runner.Run(context.Background()); err != nil {
+		t.Fatalf("Runner.Run: %v", err)
+	}
+	// Expected sleeps: step 1 think (100ms), step 1->2 pause (50ms), step 2 think (100ms).
+	want := []time.Duration{100 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond}
+	if !slices.Equal(slept, want) {
+		t.Fatalf("slept = %v, want %v", slept, want)
+	}
+}
+
+func TestSpeedMultiplierOpenLoop(t *testing.T) {
+	// Verify open-loop scales ArrivalRate up and Duration down by SpeedMultiplier.
+	if got := scaleDuration(100*time.Millisecond, 2.0); got != 50*time.Millisecond {
+		t.Fatalf("scaleDuration = %v, want 50ms", got)
+	}
+	if got := effectiveSpeed(0); got != 1.0 {
+		t.Fatalf("effectiveSpeed(0) = %v, want 1.0", got)
+	}
+	var out bytes.Buffer
+	rec := NewRecorder(&out)
+	runner := &Runner{
+		Config: Config{
+			RunID:           "open-loop-speed",
+			JobName:         "j-ol",
+			Mode:            ModeOpenLoop,
+			Concurrency:     4,
+			ArrivalRate:     50,
+			Duration:        60 * time.Millisecond,
+			SpeedMultiplier: 2.0,
+			Seed:            1,
+			Instances:       SyntheticInstances(2, ""),
+		},
+		Client:   &recordingEnvClient{},
+		Recorder: rec,
+	}
+	start := time.Now()
+	if err := runner.Run(context.Background()); err != nil {
+		t.Fatalf("Runner.Run(open-loop): %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("open-loop with 60ms/2.0 took %v, expected ~30ms", elapsed)
+	}
+}

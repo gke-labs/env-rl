@@ -779,3 +779,62 @@ func TestNamespacedEnvClientPreservesRunPrefixedActorID(t *testing.T) {
 		t.Fatalf("plain Event.Env = %q, want %q", h2.Name, "job-a-env-1")
 	}
 }
+
+func TestScenarioRunnerSpeedMultiplierScalesStartOffset(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var slept []time.Duration
+
+	scen := &schema.Scenario{
+		SchemaVersion:   schema.SchemaVersion,
+		Name:            "speed-offset",
+		SpeedMultiplier: 2.0,
+		SUT:             schema.SUTSpec{Backend: "substrate"},
+		Jobs: []schema.JobSpec{
+			{
+				Name:          "job-a",
+				Mode:          schema.JobModeClosedLoop,
+				StartOffsetMS: 200,
+				Steps:         1,
+				TasksPerStep:  1,
+				GroupSize:     1,
+				MaxConcurrent: 1,
+			},
+		},
+	}
+	sched := &schema.Schedule{
+		SchemaVersion: schema.SchemaVersion,
+		ScenarioName:  "speed-offset",
+		Jobs: []schema.ScheduledJob{
+			{
+				Job:           "job-a",
+				StartOffsetMS: 200,
+				Steps: []schema.ScheduledStep{
+					{Step: 1, Tasks: []schema.ScheduledTask{{InstanceID: "inst-1", Image: "img:1"}}},
+				},
+			},
+		},
+	}
+
+	sr := &ScenarioRunner{
+		RunID:    "run-speed-1",
+		Scenario: scen,
+		Schedule: sched,
+		OutDir:   dir,
+		ClientFunc: func(schema.JobSpec) swebench.EnvClient {
+			return &fakeEnvClient{}
+		},
+		SleepFunc: func(_ context.Context, d time.Duration) error {
+			mu.Lock()
+			slept = append(slept, d)
+			mu.Unlock()
+			return nil
+		},
+	}
+	if err := sr.Run(context.Background()); err != nil {
+		t.Fatalf("ScenarioRunner.Run: %v", err)
+	}
+	if len(slept) == 0 || slept[0] != 100*time.Millisecond {
+		t.Fatalf("expected scaled StartOffsetMS 100ms (200ms / 2.0), got %v", slept)
+	}
+}

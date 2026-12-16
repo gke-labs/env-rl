@@ -583,6 +583,9 @@ func executeScenarioRunWithOptions(
 		return nil, err
 	}
 	rep.AttachClusterTelemetry(&sysDesc, meas)
+	if runScen.SpeedMultiplier > 0 {
+		rep.SpeedMultiplier = runScen.SpeedMultiplier
+	}
 	if clientSummary, cerr := swebench.LoadClientMetricsSummaries(outDir); cerr != nil {
 		return nil, fmt.Errorf("loading client metrics summary: %w", cerr)
 	} else if clientSummary != nil {
@@ -629,7 +632,7 @@ func executeScenarioRunWithOptions(
 	if err := os.WriteFile(filepath.Join(outDir, "report.md"), mdBuf.Bytes(), 0o644); err != nil {
 		return nil, err
 	}
-	if err := ensureRunWindowFile(outDir, runID, cluster, time.Time{}, time.Time{}, rep.TraceMetadata()); err != nil {
+	if err := ensureRunWindowFileWithSpeed(outDir, runID, cluster, time.Time{}, time.Time{}, rep.TraceMetadata(), runScen.SpeedMultiplier); err != nil {
 		return nil, err
 	}
 

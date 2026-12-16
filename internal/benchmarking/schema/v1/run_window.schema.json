@@ -16,6 +16,7 @@
     "steady_end_ts": { "type": "string", "minLength": 1 },
     "cluster": { "type": "string" },
     "sut_endpoint": { "type": "string" },
+    "speed_multiplier": { "type": "number", "exclusiveMinimum": 0 },
     "metadata": {
       "type": "object",
       "additionalProperties": { "type": "string" }

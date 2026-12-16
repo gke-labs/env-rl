@@ -413,6 +413,7 @@ type Report struct {
 	ScenarioName        string                      `json:"scenario_name"`
 	Tag                 string                      `json:"tag,omitempty"`
 	GeneratedAt         string                      `json:"generated_at"`
+	SpeedMultiplier     float64                     `json:"speed_multiplier,omitempty"`
 	SystemDescription   *SystemDescription          `json:"system_description,omitempty"`
 	MeasurementsRef     string                      `json:"measurements_ref,omitempty"`
 	Validity            ReportValidity              `json:"validity"`

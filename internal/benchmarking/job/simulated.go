@@ -32,12 +32,13 @@ import (
 // lookahead prefetch) or open-loop (Poisson arrival rate) simulated RL job
 // by delegating to swebench.Runner.
 type SimulatedJobDriver struct {
-	RunID     string
-	Spec      schema.JobSpec
-	Scheduled schema.ScheduledJob
-	Client    swebench.EnvClient
-	Seed      int64
-	SleepFunc func(ctx context.Context, d time.Duration) error
+	RunID           string
+	Spec            schema.JobSpec
+	Scheduled       schema.ScheduledJob
+	Client          swebench.EnvClient
+	Seed            int64
+	SpeedMultiplier float64
+	SleepFunc       func(ctx context.Context, d time.Duration) error
 }
 
 // Name returns the job's unique name.
@@ -122,6 +123,14 @@ func (d *SimulatedJobDriver) Run(ctx context.Context, rec *swebench.Recorder) er
 			rate = 10.0
 		}
 
+		speed := d.SpeedMultiplier
+		if speed <= 0 {
+			speed = d.Spec.SpeedMultiplier
+		}
+		if speed <= 0 {
+			speed = 1.0
+		}
+
 		runner := &swebench.Runner{
 			Config: swebench.Config{
 				RunID:              d.RunID,
@@ -130,6 +139,7 @@ func (d *SimulatedJobDriver) Run(ctx context.Context, rec *swebench.Recorder) er
 				Concurrency:        concurrency,
 				ArrivalRate:        rate,
 				Duration:           dur,
+				SpeedMultiplier:    speed,
 				Seed:               d.Seed,
 				SnapshotLoop:       d.Spec.SnapshotLoop,
 				Instances:          instances,
@@ -144,12 +154,21 @@ func (d *SimulatedJobDriver) Run(ctx context.Context, rec *swebench.Recorder) er
 		return runner.Run(ctx)
 	}
 
+	speed := d.SpeedMultiplier
+	if speed <= 0 {
+		speed = d.Spec.SpeedMultiplier
+	}
+	if speed <= 0 {
+		speed = 1.0
+	}
+
 	runner := &swebench.Runner{
 		Config: swebench.Config{
 			RunID:              d.RunID,
 			JobName:            d.Spec.Name,
 			Mode:               swebench.ModeSteps,
 			Concurrency:        concurrency,
+			SpeedMultiplier:    speed,
 			Seed:               d.Seed,
 			SnapshotLoop:       d.Spec.SnapshotLoop,
 			Labels:             labels,

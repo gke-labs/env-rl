@@ -11,6 +11,7 @@
     "description": { "type": "string" },
     "seed": { "type": "integer" },
     "repeat": { "type": "integer", "minimum": 0 },
+    "speed_multiplier": { "type": "number", "exclusiveMinimum": 0 },
     "footing": { "type": "string", "enum": ["warm", "cold"] },
     "sut": { "$ref": "#/$defs/SUTSpec" },
     "jobs": {
@@ -138,6 +139,7 @@
         "priority": { "type": "integer" },
         "weight": { "type": "number" },
         "start_offset_ms": { "type": "number", "minimum": 0 },
+        "speed_multiplier": { "type": "number", "exclusiveMinimum": 0 },
         "dataset": { "type": "string" },
         "dataset_path": { "type": "string" },
         "trajectory": { "type": "string" },
