@@ -19,6 +19,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"sync"
@@ -44,8 +45,9 @@ type NamedTokens struct {
 
 	mu      sync.Mutex
 	tokens  []namedToken
-	stat    os.FileInfo // the stat of the last read, good or bad
-	statErr bool        // the last stat failed; logged once until it works
+	stat    os.FileInfo // the stat of the last good read
+	bad     os.FileInfo // the stat of the last read that failed to parse
+	lastErr string      // the last error logged, cleared on a good read
 }
 
 type namedToken struct {
@@ -59,11 +61,16 @@ func NewNamedTokensFromFile(path string, logf func(format string, args ...any)) 
 	if path == "" {
 		return nil, errors.New("apiservice: named tokens file path is required")
 	}
-	fi, err := os.Stat(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	b, err := os.ReadFile(path)
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	b, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}
@@ -99,7 +106,7 @@ func parseNamedTokens(data []byte) ([]namedToken, error) {
 			return nil, fmt.Errorf("line %d: the name is not a DNS label other than static", n)
 		}
 		if !validNamedToken(token) {
-			return nil, fmt.Errorf("line %d: the token is not %d or more characters of letters, digits, -._~+/ and trailing =", n, minNamedTokenLen)
+			return nil, fmt.Errorf("line %d: the token is not %d or more characters of letters, digits, -._~+/ before optional trailing =", n, minNamedTokenLen)
 		}
 		if prev, ok := names[name]; ok {
 			return nil, fmt.Errorf("line %d: the name repeats line %d", n, prev)
@@ -114,13 +121,11 @@ func parseNamedTokens(data []byte) ([]namedToken, error) {
 }
 
 // validNamedToken reports whether t is an RFC 6750 b64token of at least
-// minNamedTokenLen characters: letters, digits, -._~+/, then optional "=".
+// minNamedTokenLen characters before optional trailing "=": letters, digits,
+// -._~+/, then optional "=".
 func validNamedToken(t string) bool {
-	if len(t) < minNamedTokenLen {
-		return false
-	}
 	body := strings.TrimRight(t, "=")
-	if body == "" {
+	if len(body) < minNamedTokenLen {
 		return false
 	}
 	for i := 0; i < len(body); i++ {
@@ -136,36 +141,68 @@ func validNamedToken(t string) bool {
 }
 
 // current returns the tokens, parsing the file again when its stat changed
-// (CA-46). It compares the stat as BearerAuth.expectedToken does. A changed
-// file with no token revokes every token. A missing file keeps the last
-// tokens: a Secret update swaps the file and never removes it.
+// (CA-46). It compares the stat as BearerAuth.expectedToken does and stores
+// the new stat only after a good read (and the bad stat only after a read
+// that failed to parse, so an unreadable file is retried). Like BearerAuth,
+// an in-place rewrite that keeps the size and the modification time is
+// missed, and a partial write can be read mid-write; a writer replaces the
+// file atomically, as a Secret swap does. A changed file with no token revokes
+// every token. A missing file keeps the last tokens: a Secret update swaps
+// the file and never removes it.
 func (n *NamedTokens) current() []namedToken {
 	fi, err := os.Stat(n.path)
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if err != nil {
-		if !n.statErr {
-			n.logf("apiservice: -auth-tokens-file: %v; keeping the last %d tokens", err, len(n.tokens))
-			n.statErr = true
-		}
+		n.logReloadErr(err)
 		return n.tokens
 	}
-	n.statErr = false
-	if os.SameFile(n.stat, fi) && n.stat.ModTime().Equal(fi.ModTime()) && n.stat.Size() == fi.Size() {
+	if sameStat(n.stat, fi) {
+		n.bad, n.lastErr = nil, ""
 		return n.tokens
 	}
-	n.stat = fi
-	b, err := os.ReadFile(n.path)
-	if err == nil {
-		var tokens []namedToken
-		if tokens, err = parseNamedTokens(b); err == nil {
-			n.tokens = tokens
-			n.logf("apiservice: -auth-tokens-file: loaded %d tokens", len(tokens))
-			return n.tokens
-		}
+	if sameStat(n.bad, fi) {
+		return n.tokens
 	}
-	n.logf("apiservice: -auth-tokens-file: %v; keeping the last %d tokens", err, len(n.tokens))
+	f, err := os.Open(n.path)
+	if err != nil {
+		n.logReloadErr(err)
+		return n.tokens
+	}
+	defer f.Close()
+	fi, err = f.Stat()
+	if err != nil {
+		n.logReloadErr(err)
+		return n.tokens
+	}
+	if sameStat(n.stat, fi) {
+		n.bad, n.lastErr = nil, ""
+		return n.tokens
+	}
+	if sameStat(n.bad, fi) {
+		return n.tokens
+	}
+	b, err := io.ReadAll(f)
+	if err != nil {
+		n.logReloadErr(err)
+		return n.tokens
+	}
+	tokens, err := parseNamedTokens(b)
+	if err != nil {
+		n.bad = fi
+		n.logReloadErr(err)
+		return n.tokens
+	}
+	n.tokens, n.stat, n.bad, n.lastErr = tokens, fi, nil, ""
+	n.logf("apiservice: -auth-tokens-file: loaded %d tokens", len(tokens))
 	return n.tokens
+}
+
+func (n *NamedTokens) logReloadErr(err error) {
+	if msg := err.Error(); msg != n.lastErr {
+		n.lastErr = msg
+		n.logf("apiservice: -auth-tokens-file: %v; keeping the last %d tokens", err, len(n.tokens))
+	}
 }
 
 // lookup returns the principal of token. It compares the SHA-256 of token

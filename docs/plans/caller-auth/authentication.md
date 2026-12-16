@@ -191,11 +191,11 @@ bob: 9fT.k2LmQx8sZ0aWe7_Rg6
 
 - **Format.** One `<name>: <token>` per line, split at the first `:`, with blank lines and `#` lines
   skipped. A name is a DNS label other than `static`, the principal is `token:<name>`. A token has
-  at least 16 characters of the RFC 6750 `b64token` set, so it fits a `Bearer` header and has no
-  `:`. The file is not YAML, so a token of digits stays a string. A bad line, a repeated name, a
-  token two names share, or a file with no token ends the process at start. The error names the line
-  and neither the name nor the token, because a line written token first would show the token as its
-  name (`CA-44`).
+  at least 16 characters of the RFC 6750 `b64token` set before optional trailing `=`, so it fits a
+  `Bearer` header and has no `:`. The file is not YAML, so a token of digits stays a string. A bad
+  line, a repeated name, a token two names share, or a file with no token ends the process at start.
+  The error names the line and neither the name nor the token, because a line written token first
+  would show the token as its name (`CA-44`).
 - **Reload.** As `-auth-token-file`, each authentication checks the file's stat and parses it again
   when it changed. A Secret update swaps the file. A change that fails the checks, or a missing
   file, keeps the last good tokens and logs why. Removing a line revokes its token from the next

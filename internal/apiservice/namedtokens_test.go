@@ -94,27 +94,29 @@ func TestCA44NamedTokensFileValidation(t *testing.T) {
 
 	const secret = "S3cretS3cretS3cret"
 	for name, tc := range map[string]struct{ data, want string }{
-		"no colon":         {"alice " + secret + "\n", "line 1"},
-		"bare token":       {"# x\n" + secret + "\n", "line 2"},
-		"token first":      {secret + ": alice\n", "line 1"},
-		"hex token first":  {"0123456789abcdef0123: alice\n", "line 1"},
-		"hex token twice":  {"0123456789abcdef0123: aliceAliceAliceAlice\n0123456789abcdef0123: bobBobBobBobBobBob\n", "line 2"},
-		"empty name":       {": " + secret + "\n", "line 1"},
-		"upper-case name":  {"Alice: " + secret + "\n", "line 1"},
-		"dotted name":      {"a.b: " + secret + "\n", "line 1"},
-		"name static":      {"static: " + secret + "\n", "line 1"},
-		"empty token":      {"alice:\n", "line 1"},
-		"short token":      {"alice: " + secret[:15] + "\n", "line 1"},
-		"space in token":   {"alice: S3cret S3cretS3cret\n", "line 1"},
-		"colon in token":   {"alice: S3cret:S3cretS3cret\n", "line 1"},
-		"inner =":          {"alice: S3cret=S3cretS3cret\n", "line 1"},
-		"only =":           {"alice: " + strings.Repeat("=", 16) + "\n", "line 1"},
-		"repeated name":    {"alice: " + secret + "\nalice: " + secret + "x\n", "line 2"},
-		"shared token":     {"alice: " + secret + "\n\nbob: " + secret + "\n", "line 3"},
-		"comments only":    {"# alice: " + secret + "\n\n", "no token"},
-		"empty file":       {"", "no token"},
-		"non-ASCII token":  {"alice: S3cretS3cretS3cr\u00e9t\n", "line 1"},
-		"tab in the token": {"alice: S3cretS3c\tretS3cret\n", "line 1"},
+		"no colon":           {"alice " + secret + "\n", "line 1"},
+		"bare token":         {"# x\n" + secret + "\n", "line 2"},
+		"token first":        {secret + ": alice\n", "line 1"},
+		"hex token first":    {"0123456789abcdef0123: alice\n", "line 1"},
+		"hex token twice":    {"0123456789abcdef0123: aliceAliceAliceAlice\n0123456789abcdef0123: bobBobBobBobBobBob\n", "line 2"},
+		"empty name":         {": " + secret + "\n", "line 1"},
+		"upper-case name":    {"Alice: " + secret + "\n", "line 1"},
+		"dotted name":        {"a.b: " + secret + "\n", "line 1"},
+		"name static":        {"static: " + secret + "\n", "line 1"},
+		"empty token":        {"alice:\n", "line 1"},
+		"short token":        {"alice: " + secret[:15] + "\n", "line 1"},
+		"padded short token": {"alice: a" + strings.Repeat("=", 15) + "\n", "line 1"},
+		"15 chars plus =":    {"alice: " + strings.Repeat("A", 15) + "=\n", "line 1"},
+		"space in token":     {"alice: S3cret S3cretS3cret\n", "line 1"},
+		"colon in token":     {"alice: S3cret:S3cretS3cret\n", "line 1"},
+		"inner =":            {"alice: S3cret=S3cretS3cret\n", "line 1"},
+		"only =":             {"alice: " + strings.Repeat("=", 16) + "\n", "line 1"},
+		"repeated name":      {"alice: " + secret + "\nalice: " + secret + "x\n", "line 2"},
+		"shared token":       {"alice: " + secret + "\n\nbob: " + secret + "\n", "line 3"},
+		"comments only":      {"# alice: " + secret + "\n\n", "no token"},
+		"empty file":         {"", "no token"},
+		"non-ASCII token":    {"alice: S3cretS3cretS3cr\u00e9t\n", "line 1"},
+		"tab in the token":   {"alice: S3cretS3c\tretS3cret\n", "line 1"},
 	} {
 		p := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
 		writeTokens(t, p, tc.data)
@@ -257,6 +259,35 @@ func TestCA46BadReloadKeepsLastGood(t *testing.T) {
 	writeTokens(t, path, "bob: "+bobToken+"\n")
 	if got, err := principalOf(auth, bobToken); err != nil || got != "token:bob" {
 		t.Errorf("a good change after a bad one = %q, %v; want token:bob", got, err)
+	}
+	// A read that fails (mode 0) logs once, keeps the last tokens, and
+	// recovers when the file becomes readable with the same stat.
+	if os.Geteuid() != 0 {
+		writeTokens(t, path, "alice: "+aliceToken+"\n")
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+		for range 2 {
+			if got, err := principalOf(auth, bobToken); err != nil || got != "token:bob" {
+				t.Errorf("unreadable file: bob = %q, %v; want token:bob", got, err)
+			}
+			if _, err := principalOf(auth, aliceToken); status.Code(err) != codes.Unauthenticated {
+				t.Errorf("unreadable file: alice = %v, want Unauthenticated", err)
+			}
+		}
+		if n := strings.Count(logs.all(), "permission denied"); n != 1 {
+			t.Errorf("an unreadable file was logged %d times, want once:\n%s", n, logs.all())
+		}
+		if err := os.Chmod(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := principalOf(auth, bobToken); status.Code(err) != codes.Unauthenticated {
+			t.Errorf("after chmod 0600 with the same stat: bob = %v, want Unauthenticated", err)
+		}
+		if got, err := principalOf(auth, aliceToken); err != nil || got != "token:alice" {
+			t.Errorf("after chmod 0600 with the same stat: alice = %q, %v; want token:alice", got, err)
+		}
 	}
 	if out := logs.all(); strings.Contains(out, aliceToken) || strings.Contains(out, bobToken) {
 		t.Errorf("the log names a token:\n%s", out)

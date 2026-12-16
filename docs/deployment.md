@@ -949,9 +949,11 @@ bindings:
 
 Generate each token with `openssl rand -base64 24`. Mount the file from a Secret as a directory
 without `subPath`, so an update reaches the pod: removing a line revokes that token at the next
-request. Port capabilities stay keyed with the static token, so a named caller sends its token in
-`X-Env-Authorization` instead. `ate-env manifest` does not render the flag yet (`CA-50` of
-[the caller-auth criteria](plans/caller-auth/acceptance-criteria.md)).
+request. A writer must replace the file atomically (as a Secret swap does) and must not write it in
+place: a partial write can load a prefix of a token, and an in-place write with the same size and
+modification time is missed. Port capabilities stay keyed with the static token, so a named caller
+sends its token in `X-Env-Authorization` instead. `ate-env manifest` does not render the flag yet
+(`CA-50` of [the caller-auth criteria](plans/caller-auth/acceptance-criteria.md)).
 
 ## Upgrading a live deployment
 
