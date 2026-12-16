@@ -214,7 +214,7 @@ sequenceDiagram
 
 #### 4.3.1 Multi-Job Trace Replay (planned for `#379`; `SL-41`–`SL-52`)
 - Planned for `#379` across `job/runner.go` (`StageJobInputs`, `GenerateScheduleWithDatasets`), `job/simulated.go` (`loadJobSchedule`, `namespacedEnvClient`, `SimulatedJobDriver`), `schema/scenario.go` (`TrajectoriesDir`, `SchedulePath`), `schema/report.go` (`InterferenceSummary.Buckets`), `schema/v1/scenario.schema.json`, `schema/v1/report.schema.json`, `cmd/benchmarking/bench/{main,run}.go` (`resolve` staging, live `ate-env-api` dialing), `cmd/benchmarking/bench/README.md`, `internal/benchmarking/swebench/{run,report}.go` (`EnvFileWriter`/`EnvFileReader`, `Builder.Finish` per-job metrics + `InterferenceSummary.Buckets`, `WriteMarkdown`/`WriteText` `Per-Job Breakdown`), `internal/benchmarking/trace/convert.go`, and `cmd/benchmarking/swebench-loader/main.go`.
-- See `DESIGN.md` (Section 4 & 5.4) for `concurrency`, `gs://` staging, `run_id`-first actor naming (`Event.Env` matching `RestoreWindows.Join`), and deferred `speed_multiplier` (`#380`/`#381`).
+- **Replay Speed Scaling (`#380`/`#381`)**: `speed_multiplier` (`> 0`, default `1.0`) on `Scenario`, `JobSpec`, and `swebench-loader -speed` scales `Step.Think` (with `PaceStartToStart` subtracting `lastStepDur` *after* scaling `Step.Think`, clamped at `0`), `step_pause_ms`, and `open-loop` `arrival_rate` / `duration_sec`, recorded as provenance in `run_window.json` and `report.json`.
 
 ### 4.4 Streaming Reporter, Validator & Comparator (`swebench/report.go`, `validate.go`, `compare.go`)
 - **Streaming Aggregation**:

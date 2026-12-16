@@ -140,9 +140,11 @@ fields; note that `scenario.schema.json` and `report.schema.json` set
   underlying backend control plane (`ateapi` on Substrate or Kubernetes CRDs on
   Agent Sandbox, to isolate and price each abstraction layer).
 - **Scenario**: one benchmark run against a single SUT. SUT config, repeat count
-  (independent experiment repeats), optional `variants` (e.g., `baseline` vs.
-  `feature` overlays), and a list of jobs. Its hash is recorded in the system
-  description.
+  (independent experiment repeats), optional `speed_multiplier` (`> 0`, default
+  `1.0`, scaling the shared virtual clock for `start_offset_ms`, `Step.Think`,
+  `step_pause_ms`, and `open-loop` `arrival_rate` / `duration_sec`), optional
+  `variants` (e.g., `baseline` vs. `feature` overlays), and a list of jobs. Its
+  hash is recorded in the system description.
 - **Feature overlay (Variant)**: a self-contained YAML bundle layered onto a
   base `Scenario` (`--overlay feature.yaml` or `variants:`) to benchmark a new
   feature against a baseline on the **exact same resolved `schedule.json`**
@@ -162,7 +164,9 @@ fields; note that `scenario.schema.json` and `report.schema.json` set
      `compare` regression bounds.
 - **Job**: one RL loop (`JobSpec`). Fields: `name` (`JobSpec.Name`), kind
   (`simulated` | `real`), mode for real jobs (`measure` | `trace`), start offset
-  (`start_offset_ms`), steps, tasks per step (batch size), group size
+  (`start_offset_ms`), optional per-job `speed_multiplier` (`> 0`, default
+  `1.0`, scaling `Step.Think`, `step_pause_ms`, and `open-loop` `arrival_rate` /
+  `duration_sec`), steps, tasks per step (batch size), group size
   (rollouts/trajectories per task; `trajectories_per_step = group_size *`
   `tasks_per_step`), `max_concurrent` (active for real jobs; ignored by
   `SimulatedJobDriver`), `concurrency` (optional on `SimulatedJobDriver`,
@@ -332,8 +336,13 @@ populates per-job `error_count`, `wake_ms`, `ops_per_s` (rendered by
 `len(stepJobTasks[step])` fallback clamped `>= 1`; `active_jobs`, sample `count`
 filtered by `OK: true`/`Job`/`SlotWaitMS > 0`, and `omitempty` latency fields;
 `nil` on single-job runs) in `report.json` (`WriteText`, `WriteMarkdown`,
-`WriteStatsJSONL`, and `Compare` omit `Interference`). (`speed_multiplier` is
-deferred to follow-up PRs `#380` and `#381`.)
+`WriteStatsJSONL`, and `Compare` omit `Interference`).
+- **Replay `speed_multiplier`**:
+  - `speed_multiplier` (`number`, `> 0`, optional, default `1.0`) on `Scenario`
+    and `JobSpec` (and CLI `-speed` flag on `swebench-loader`):
+    - Scenario-level `speed_multiplier` scales `start_offset_ms` (`effective_offset = start_offset_ms / speed_multiplier`) to preserve a shared virtual clock across all jobs.
+    - Effective job `speed_multiplier` (job-level override if set, else scenario-level, else `1.0`) scales `Step.Think` (`scaled_think = Step.Think / speed_multiplier`; when `PaceStartToStart` is enabled, `lastStepDur` is subtracted *after* scaling `Step.Think`, clamped at `0`), `step_pause_ms` (`step_pause_ms / speed_multiplier`), and `open-loop` `arrival_rate` (`arrival_rate * speed_multiplier`) and `duration_sec` (`duration_sec / speed_multiplier`).
+    - Recorded as `speed_multiplier` provenance in `run_window.json` (`RunWindow`) and `report.json` (`Report`).
 
 ### 5.5 SDK instrumentation
 In `measure` mode, the SDK exports in-memory Prometheus metrics (counters and
