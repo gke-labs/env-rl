@@ -145,7 +145,16 @@ func resolveCmd(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	_ = *runID
-	sched, err := swebench.ResolveScenarioSchedule(scen, *datasetPath, datasets)
+	stageDir := *destDir
+	if stageDir == "" {
+		stageDir = filepath.Dir(*outPath)
+	}
+	for i := range scen.Jobs {
+		if err := job.StageJobInputs(context.Background(), stageDir, &scen.Jobs[i], nil); err != nil {
+			return err
+		}
+	}
+	sched, err := job.GenerateScheduleWithDatasets(&scen, *datasetPath, datasets)
 	if err != nil {
 		return err
 	}
