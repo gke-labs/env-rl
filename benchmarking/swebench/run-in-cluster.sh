@@ -70,7 +70,10 @@
 # LOADER_IMAGE=<image> skips kodata staging and ko build (KO_DOCKER_REPO is not
 # required) and launches the Job with the pre-built image, while still
 # rewriting -placement and local -trajectory flags to their baked /var/run/ko
-# paths. Combining BUILD_ONLY=1 with LOADER_IMAGE is an error.
+# paths. Pass the same -placement and local -trajectory flags in the same order
+# as the BUILD_ONLY=1 call, and keep DATASET and local -trajectory files on
+# disk at launch (unless passing already-baked /var/run/ko/traj/<N>/<basename>
+# paths). Combining BUILD_ONLY=1 with LOADER_IMAGE is an error.
 # AUTH_TOKEN_SECRET names a Secret in NAMESPACE whose key `token` holds
 # ate-env-api's bearer token; the loader then reads it from
 # SUBSTRATE_ENV_AUTH_TOKEN. Leave it unset for an API without a token.
@@ -409,13 +412,24 @@ fi
 # mix is handled element by element. The result is left in BAKED, not
 # printed, so the counter survives.
 TRAJ_N=0
+TRAJ_LOCAL_INDICES=" "
 BAKED=""
 bake_trajectory() {
   local -a parts out=()
-  local el path dir base asset
+  local el path dir base asset baked_n
   IFS=',' read -r -a parts <<< "$1"
   for el in "${parts[@]}"; do
     if [[ -n "${LOADER_IMAGE}" && "${el}" == /var/run/ko/* ]]; then
+      if [[ "${el}" =~ ^/var/run/ko/traj/([0-9]+)/ ]]; then
+        baked_n=$((10#${BASH_REMATCH[1]}))
+        if [[ "${TRAJ_LOCAL_INDICES}" == *" ${baked_n} "* ]]; then
+          echo "-trajectory: baked path ${el} collides with local trajectory index ${baked_n}" >&2
+          exit 2
+        fi
+        if (( baked_n > TRAJ_N )); then
+          TRAJ_N="${baked_n}"
+        fi
+      fi
       out+=("${el}")
       continue
     fi
@@ -425,6 +439,7 @@ bake_trajectory() {
       dir="$(cd "$(dirname -- "${path}")" && pwd)"
       base="$(basename -- "${path}")"
       TRAJ_N=$((TRAJ_N + 1))
+      TRAJ_LOCAL_INDICES+="${TRAJ_N} "
       if [[ -z "${LOADER_IMAGE}" ]]; then
         mkdir -p "${KODATA}/traj/${TRAJ_N}"
         cp "${dir}/${base}" "${KODATA}/traj/${TRAJ_N}/"
@@ -457,17 +472,17 @@ bake_trajectory() {
 bake_placement() {
   local path="$1"
   if [[ -n "${LOADER_IMAGE}" ]]; then
+    if [[ -z "${path}" || "${path}" == */ ]]; then
+      echo "-placement needs a file name: $1" >&2
+      exit 2
+    fi
     if [[ "${path}" == /var/run/ko/* ]]; then
       BAKED="${path}"
       return
     fi
-    if [[ -z "${path}" ]]; then
-      echo "-placement needs a file name: $1" >&2
-      exit 2
-    fi
     local base
     base="$(basename -- "${path}")"
-    if [[ -z "${base}" || "${base}" == "." || "${base}" == ".." ]]; then
+    if [[ -z "${base}" || "${base}" == "/" || "${base}" == "." || "${base}" == ".." ]]; then
       echo "-placement needs a file name: $1" >&2
       exit 2
     fi
@@ -505,6 +520,10 @@ if [[ -n "${LOADER_IMAGE}" ]]; then
 else
   IMAGE="$(KO_DOCKER_REPO="${KO_DOCKER_REPO}/swebench-loader" ko build --bare ./cmd/benchmarking/swebench-loader)"
   release_kodata_lock
+  if [[ -z "${IMAGE}" ]]; then
+    echo "ko build returned an empty image reference" >&2
+    exit 1
+  fi
 fi
 if [[ "${BUILD_ONLY}" == "1" ]]; then
   echo "${IMAGE}"
@@ -649,7 +668,7 @@ spec:
           emptyDir: {}${API_VOLUME}
       containers:
         - name: loader
-          image: ${IMAGE}
+          image: "${IMAGE}"
           args: ${ARGS_JSON}
           ${LOADER_ENV}
           securityContext:
