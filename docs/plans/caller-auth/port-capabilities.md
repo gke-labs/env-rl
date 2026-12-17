@@ -1,8 +1,8 @@
 # Plan: per-principal port capabilities
 
-Status: proposal against `main` at `ffef3d11` and Substrate `v1.0.0`. Part 3 of the
+Status: proposal against `main` at `9d4c6f68` and Substrate `v1.1.0`. Part 3 of the
 [caller-auth plan](./README.md). It answers open question 3 of
-[authentication.md](./authentication.md#open-questions). Rows `CA-60` to `CA-77` of
+[authentication.md](./authentication.md#open-questions). Rows `CA-60` to `CA-78` of
 [acceptance-criteria.md](./acceptance-criteria.md). Decisions `CA-T` to `CA-Z` are proposals until
 the review. No pull request is implemented. Issue: #44, the item "Per-principal port capabilities".
 
@@ -55,11 +55,11 @@ the review. No pull request is implemented. Issue: #44, the item "Per-principal 
   `_set_host()` puts it in the URL user info of `host`, and `renew_ws_capability()` makes a new one
   (`:895-916`). The SDK's `RemoteConversation` opens the event WebSocket with
   `websockets.connect(ws_url)`: no headers, no TLS context, and the query string dropped
-  ([README.md:577-603](../../../integrations/openhands/README.md#limits)).
+  ([README.md:586-612](../../../integrations/openhands/README.md#limits)).
 - The workspace refuses `api_token` together with `SUBSTRATE_ENV_TLS_CLIENT_CERT` (`CA-14`,
   [workspace.py:848-851](../../../integrations/openhands/src/ate_env_openhands/workspace.py#L848-L851)).
   The event WebSocket presents no client certificate. Thus a `RemoteConversation` needs `api_token`,
-  and the README says so (`:599-603`).
+  and the README says so (`:608-612`).
 - An OIDC caller that sets `api_token` to its ID token passes REST requests, but its v1 capability
   is keyed with the ID token and fails verification. An mTLS caller has no `api_token`. Thus neither
   can open the event WebSocket.
@@ -105,7 +105,7 @@ message MintPortCapabilityRequest {
   string id = 1;        // environment id, required, a DNS label
   string atespace = 2;  // defaults to "ate-env"
   int32 port = 3;       // 1 to 65535
-  google.protobuf.Duration time_to_live = 4;  // unset or zero: one hour; at most 604500 s
+  google.protobuf.Duration time_to_live = 4;  // unset or zero: one hour; whole seconds, 60 to 604500
 }
 
 message MintPortCapabilityResponse {
@@ -119,6 +119,12 @@ message MintPortCapabilityResponse {
 - The expiry is the call's time in whole seconds plus `time_to_live` (`CA-60`). The largest
   `time_to_live` is 604500 seconds, seven days less five minutes, as the OpenHands workspace allows.
   The margin keeps a replica whose clock runs behind from refusing a fresh capability (`CA-62`).
+- `time_to_live` is whole seconds. A value with a fraction of a second (`nanos` not zero), or one of
+  1 to 59 seconds, gets `InvalidArgument` (`CA-62`). The capability carries its expiry in whole
+  seconds and the proxy refuses an expiry that is not in the future
+  ([capability.go:85](../../../internal/portproxy/capability.go#L85)), thus the 60-second minimum
+  leaves at least 59 seconds after the truncation of the call's time, and no TTL is rounded in
+  silence.
 - A principal longer than 1024 bytes gets `FailedPrecondition`, which bounds the URL user info.
   SPIFFE IDs can reach 2048 bytes.
 - The handler makes no control-plane call and no router call. It does not check that the environment
@@ -129,7 +135,8 @@ message MintPortCapabilityResponse {
   learns it at once (`CA-72`).
 - The caller's principal is the one its credential gives: `token:static`, `token:<name>`,
   `mtls:<SPIFFE ID>` or `oidc:<provider>:<sub>`. The key file needs an authenticator, thus the
-  minting server never sees `anonymous`.
+  minting server never sees `anonymous`. For a `token:` principal the server binds the capability to
+  the token the principal has at the mint (see the v2 format).
 - Without `-port-capability-key-file` the RPC answers `FailedPrecondition` with a message that names
   the flag. With it, `GetServerInfo` lists the feature `port_capability_mint` (`CA-68`).
 - The server never logs a minted capability, and no span attribute carries it (`CA-77`).
@@ -141,8 +148,16 @@ message MintPortCapabilityResponse {
 v2.<expiry>.<key id>.<principal>.<mac>
 mac = hex HMAC-SHA256(key[key id],
   "ate-env port capability v2\n" + key id + "\n" + principal + "\n" +
-  atespace + "\n" + id + "\n" + port + "\n" + expiry)
+  atespace + "\n" + id + "\n" + port + "\n" + expiry + "\n" + token binding)
 ```
+
+- `<token binding>` is the hex SHA-256 of the principal's current token for `token:static` (the
+  content of `-auth-token-file`) and `token:<name>` (that name's token in `-auth-tokens-file`), and
+  empty for `mtls:` and `oidc:`. It is never in the capability text. Verification computes it from
+  the token the server has at that moment, thus a rotation of the static token, or a new value for a
+  named token under the same name, revokes every v2 capability minted under the old token, as a
+  rotation revokes every v1 capability today ([threat-model.md:78](../../security/threat-model.md))
+  (`CA-78`, decision `CA-Z`). `CA-45` already compares named tokens by their SHA-256.
 
 - `<principal>` is the principal in unpadded base64url. A principal holds `:` and `/`, which the URL
   user info cannot carry. base64url has no `:`, `@`, `/` or `.`.
@@ -173,12 +188,16 @@ mac = hex HMAC-SHA256(key[key id],
   start: a missing or unreadable file, unknown fields, no key, a duplicate id, an id outside the
   charset, a secret that is not standard base64 with padding or is shorter than 32 bytes each end
   the process (`CA-65`).
-- The flag needs an authenticator (`-auth-token-file`, `-tls-client-ca-file` or
+- The flag needs an authenticator (`-auth-token-file`, `-auth-tokens-file`, `-tls-client-ca-file` or
   `-oidc-config-file`). With `-insecure-no-auth` alone the binary refuses to start, because the
   proxy checks no capability there.
 - The server stats the file on each mint and each v2 check, as `BearerAuth` does, and parses it
   again when it changed. A file that fails to read or to validate after start keeps the last valid
   keys and logs once per change, as the policy does (`CA-40`, `CA-67`).
+- After start, a changed file with an empty `keys` list is valid: the server then holds no key,
+  every v2 capability gets `401`, and `MintPortCapability` answers `FailedPrecondition` that names
+  the empty key file, until a key is added (`CA-67`). A file with no key still ends the process at
+  start. This matches `CA-46`, where a changed named tokens file with no token revokes every token.
 - Every replica mounts the same Secret, thus every replica verifies what another minted. The kubelet
   updates a mounted Secret within its sync period, so replicas see a change at different times.
   Rotation takes three edits:
@@ -189,8 +208,10 @@ mac = hex HMAC-SHA256(key[key id],
   Each step is `kubectl edit secret` on `keys.yaml`, or a new Secret applied over the old one. The
   deployment docs give the recipe.
 
-- Removing a key at once revokes every capability it signed, on the next request. This is the
-  emergency revocation (CUJ 3).
+- Removing a key at once revokes every capability it signed, on the next request, also when it is
+  the only key in the file. This is the emergency revocation (CUJ 3). With one key, as
+  `ate-env manifest port-capability-secret` prints, the operator can remove it, which stops all v2
+  use and minting, or replace it with a new key, which also lets callers mint again.
 
 ### Use at the port proxy
 
@@ -200,9 +221,10 @@ mac = hex HMAC-SHA256(key[key id],
   `token:static` (`CA-10`). Without it, `401`.
 - `v2.`: without the key file, `401`. With it, verify against the keys, then check that the server
   could still authenticate the principal it carries:
-  - `token:static` needs `-auth-token-file`.
+  - `token:static` needs `-auth-token-file`, and the token binding of its current content (`CA-78`).
   - `token:<name>` needs the name in the named tokens file (`-auth-tokens-file`, #224), read again
-    on change. Removing a name thus revokes its capabilities. This branch lands in P7 (`CA-71`).
+    on change, and the token binding of that name's current token. Removing a name, or giving it a
+    new token, thus revokes its capabilities (`CA-71`, `CA-78`).
   - `mtls:` needs `-tls-client-ca-file`.
   - `oidc:<provider>:` needs that provider in `-oidc-config-file`.
   - `anonymous` and any other prefix get `401`.
@@ -232,12 +254,13 @@ mac = hex HMAC-SHA256(key[key id],
   gets the row.
 - **OpenHands** (`CA-74`): `_set_host()` and `renew_ws_capability()` call `mint_port_capability`
   when the server lists `port_capability_mint`. This works with any `api_token` (the static token,
-  an ID token, or a named token once P7 lands) and with a client certificate and no `api_token`.
-  When `GetServerInfo` lists `port_capability_mint` and `MintPortCapability` answers
-  `FailedPrecondition` or `Unimplemented`, the workspace raises that error rather than falling back
-  to `v1`. On an older server that does not list the feature, the workspace computes a v1 capability
-  from `api_token` as today, and a client certificate without `api_token` keeps today's error.
-  `ws_capability_ttl` becomes the requested TTL. `port_capability()` stays for WebSocket clients
+  an ID token, or a named token) and with a client certificate and no `api_token`. When
+  `GetServerInfo` lists `port_capability_mint` and `MintPortCapability` answers `FailedPrecondition`
+  or `Unimplemented`, the workspace raises that error rather than falling back to `v1`. On an older
+  server that does not list the feature, the workspace computes a v1 capability from `api_token` as
+  today, and a client certificate without `api_token` keeps today's error. `ws_capability_ttl`
+  becomes the requested TTL, rounded up to whole seconds. A value below 60 seconds gets the server's
+  `InvalidArgument`, which the workspace raises. `port_capability()` stays for WebSocket clients
   outside the SDK, and the README names the mint call as the replacement.
 - E2B, NeMo Gym, uni-agent and Harbor need no change (see the findings).
 
@@ -298,10 +321,11 @@ New risks:
   in the namespace, and to remove a leaked key at once (step 3 of the rotation without waiting).
 - A stolen credential mints capabilities that outlive it. A one-hour ID token can mint a capability
   for nearly seven days, for any id in each bound atespace, including ids not created yet. Removing
-  the principal's bindings revokes them. Removing the OIDC provider or turning off
-  `-tls-client-ca-file` and a restart revokes all of one prefix (`-oidc-config-file` is read once at
-  start, [main.go:233](../../../cmd/ate-env-api/main.go#L233), and `-tls-client-ca-file` is a flag).
-  A change to the CA bundle or a deleted ServiceAccount revokes nothing (open question 3).
+  the principal's bindings revokes them. For a stolen static or named token, the token rotation
+  revokes them too, because of the token binding (`CA-78`). Removing the OIDC provider or turning
+  off `-tls-client-ca-file` and a restart revokes all of one prefix (`-oidc-config-file` is read
+  once at start, [main.go:233](../../../cmd/ate-env-api/main.go#L233), and `-tls-client-ca-file` is
+  a flag). A change to the CA bundle or a deleted ServiceAccount revokes nothing (open question 3).
 - A leaked v2 capability acts as its principal on one port until it expires, as v1 does for
   `token:static`. It also names the principal.
 - Stateless verification has no per-capability revocation. The levers are the expiry, the policy,
@@ -321,6 +345,10 @@ New risks:
 - **Asymmetric signatures (ES256 JWT).** Lets a third party verify, which nobody needs, and makes
   the capability longer than the URL user info should carry.
 - **Derive the key from the static token.** mTLS and OIDC deployments may have no static token.
+- **Keep `token:` capabilities valid across a token rotation.** The operator would then have to
+  rotate the capability key with each token, which also revokes every other principal's
+  capabilities. The token binding keeps today's rule: a token rotation revokes the capabilities of
+  that token only.
 
 ## Decisions
 
@@ -335,7 +363,8 @@ Proposed, to be decided in the review:
 - **CA-X:** The expiry bound stays seven days and does not depend on the caller's credential.
 - **CA-Y:** v1 stays accepted as `token:static` while `-auth-token-file` exists.
 - **CA-Z:** A v2 capability passes only while the server could still authenticate its principal's
-  prefix (and name, for `token:<name>` and `oidc:<provider>`).
+  prefix (and name, for `token:<name>` and `oidc:<provider>`), and, for a `token:` principal, only
+  while the token it was minted under is current.
 
 ## Testing
 
@@ -356,13 +385,17 @@ Proposed, to be decided in the review:
 
 One change per pull request:
 
-1. **P1** Accept v2 at the port proxy: the format in `internal/portproxy`, the key file and
-   `-port-capability-key-file`, the dispatch and principal check in `CheckCapability` (`CA-63` to
-   `CA-67`, `CA-69`, `CA-70`), update `CA-10` and decision `CA-N` to specify a v1 capability
-   (`CA-63` covers v2, and `CA-69` replaces the old v1-only rule alongside the key file), and update
-   the `-authz-policy-file` help text ([main.go:234](../../../cmd/ate-env-api/main.go#L234), which
-   says "port capabilities authorized as `token:static` on each use"). Threat model: Boundary 1 rows
-   and known gap 2. Depends on nothing.
+1. **P1** Accept v2 at the port proxy: the format in `internal/portproxy` with the token binding,
+   the key file and `-port-capability-key-file`, the dispatch and principal check in
+   `CheckCapability` for every principal form, `token:<name>` included (`CA-63` to `CA-67`, `CA-69`
+   to `CA-71`, `CA-78`), update `CA-10` and decision `CA-N` to specify a v1 capability (`CA-63`
+   covers v2, and `CA-69` replaces the old v1-only rule alongside the key file), update `CA-49` the
+   same way (a v1 capability stays keyed with the static token, and `CA-71` covers v2 for
+   `token:<name>`), and update the `-authz-policy-file` help text
+   ([main.go:234](../../../cmd/ate-env-api/main.go#L234), which says "port capabilities authorized
+   as `token:static` on each use") and the `-auth-tokens-file` help text (`:229`, "port capabilities
+   stay keyed with that token"). Threat model: Boundary 1 rows and known gap 2. Depends on nothing:
+   named static tokens (#224) are on `main`.
 2. **P2** `MintPortCapability`, its `authzRules` entry, the `port_capability_mint` feature, and the
    generated Python protos (`CA-60` to `CA-62`, `CA-68`, `CA-72`, `CA-77`). Depends on P1.
 3. **P3** Go and Python client methods and the parity test (`CA-73`). Depends on P2.
@@ -371,11 +404,6 @@ One change per pull request:
 5. **P5** OpenHands mints through the client, with the v1 fallback (`CA-74`). Threat model: the
    OpenHands row. Depends on P3.
 6. **P6** Kind e2e (`CA-76`). Depends on P2, P3 and P4.
-7. **P7** The `token:<name>` branch of the principal check in `CheckCapability` (`CA-71`),
-   `-auth-tokens-file` in the list of authenticator flags accepted with `-port-capability-key-file`
-   (`CA-65`), and update `CA-49` to specify a v1 capability (leaving `CA-49`'s v1 rule alongside
-   `CA-71` for v2, as P1 updates `CA-10` and `CA-N`). Depends on P2 (named static tokens, #224, are
-   on `main`).
 
 ```mermaid
 flowchart LR
@@ -384,7 +412,6 @@ flowchart LR
   P2 --> P6["P6 Kind e2e"]
   P3 --> P6
   P4 --> P6
-  P2 --> P7["P7 token:name branch"]
 ```
 
 ## Open questions
