@@ -1,8 +1,9 @@
 # Plan: TLS, caller authentication and per-caller authorization
 
 Status: proposal against `main` at `27f4031` and Substrate `v1.0.0`. No pull request is implemented.
-The criteria are rows `CA-1` to `CA-42` of [acceptance-criteria.md](./acceptance-criteria.md).
-Decisions `CA-A` to `CA-N` are proposals until the review. Issue: #44.
+The criteria are rows `CA-1` to `CA-42` and `CA-60` to `CA-77` of
+[acceptance-criteria.md](./acceptance-criteria.md). Decisions `CA-A` to `CA-N` and `CA-T` to `CA-Z`
+are proposals until the review. Issue: #44.
 
 The plan has three parts, which land in this order:
 
