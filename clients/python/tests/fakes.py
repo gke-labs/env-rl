@@ -445,11 +445,11 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.probe_deadlines.append(context.time_remaining())
         if self.probe_unimplemented:
             await context.abort(grpc.StatusCode.UNIMPLEMENTED, "ProbeEnvironment not implemented")
+        if self.probe_delay_s > 0:
+            await asyncio.sleep(self.probe_delay_s)
         if self.probe_fail is not None:
             code, msg = self.probe_fail
             await context.abort(code, msg)
-        if self.probe_delay_s > 0:
-            await asyncio.sleep(self.probe_delay_s)
         if not request.id:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "id is required")
         environment = await self._lookup(request, context)

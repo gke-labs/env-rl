@@ -117,6 +117,7 @@ class Env:
         self._identity_lock = threading.Lock()
         self._uid: str = ""
         self._guest_boot_id: str = ""
+        self._guest_reached: bool = False
 
     def _record_first_command_if_needed(self) -> bool:
         first = not self._first_command_sent
@@ -205,13 +206,21 @@ class Env:
             self._id, hostnames, atespace=self._atespace, timeout=timeout
         )
 
-    def _record_and_compare_identity(self, uid: str, guest_boot_id: str) -> tuple[bool, bool]:
+    def _record_and_compare_identity(
+        self,
+        uid: str,
+        guest_boot_id: str,
+        *,
+        guest: GuestProbe = GuestProbe.UNSPECIFIED,
+    ) -> tuple[bool, bool]:
         with self._identity_lock:
             if not self._uid and uid:
                 self._uid = uid
             uid_mismatch = bool(self._uid and uid and uid != self._uid)
             if not self._guest_boot_id and guest_boot_id and (not self._uid or uid == self._uid):
                 self._guest_boot_id = guest_boot_id
+            if guest == GuestProbe.REACHABLE and (not self._uid or uid == self._uid):
+                self._guest_reached = True
             boot_mismatch = bool(
                 self._guest_boot_id and guest_boot_id and guest_boot_id != self._guest_boot_id
             )
@@ -234,7 +243,7 @@ class Env:
         kept yet or ``uid`` matches the kept one.
         """
         result = await self._client.probe(self._id, atespace=self._atespace, timeout=timeout)
-        self._record_and_compare_identity(result.uid, result.guest_boot_id)
+        self._record_and_compare_identity(result.uid, result.guest_boot_id, guest=result.guest)
         return result
 
     async def is_alive(self, timeout: float | timedelta | None = None) -> bool:
@@ -253,7 +262,7 @@ class Env:
         except NotFoundError:
             return False
         uid_mismatch, boot_mismatch = self._record_and_compare_identity(
-            result.uid, result.guest_boot_id
+            result.uid, result.guest_boot_id, guest=result.guest
         )
         if uid_mismatch or boot_mismatch:
             return False

@@ -29,6 +29,7 @@ from .client import DEFAULT_ATESPACE, Client
 from .config import (
     FLEET_OWNER_LABEL,
     FLEET_RUN_ID_LABEL,
+    SecretStr,
     ValidationError,
     validate_label_value,
 )
@@ -53,7 +54,7 @@ _DEFAULT_VERIFY_SETTLE_S = 0.0
 _DEFAULT_VERIFY_POLL_S = 0.5
 
 
-def _validate_endpoint(endpoint: Any, auth_token: str | None = None) -> None:
+def _validate_endpoint(endpoint: Any, auth_token: str | SecretStr | None = None) -> None:
     if isinstance(endpoint, Client):
         if auth_token is not None:
             raise ValidationError("auth_token cannot be combined with an existing Client")
@@ -273,7 +274,7 @@ async def _delete_matched(
 
 async def _with_client(
     endpoint: str | Client,
-    auth_token: str | None,
+    auth_token: str | SecretStr | None,
     fn: Callable[[Client], Awaitable[Any]],
 ) -> Any:
     if isinstance(endpoint, Client):
@@ -291,7 +292,7 @@ async def reap_by_label_async(
     *,
     atespace: str = DEFAULT_ATESPACE,
     owner: str | None = None,
-    auth_token: str | None = None,
+    auth_token: str | SecretStr | None = None,
     dry_run: bool = False,
     concurrency: int = _DEFAULT_REAP_CONCURRENCY,
     delete_timeout_s: float = _DEFAULT_DELETE_TIMEOUT_S,
@@ -362,7 +363,7 @@ def reap_by_label(
     *,
     atespace: str = DEFAULT_ATESPACE,
     owner: str | None = None,
-    auth_token: str | None = None,
+    auth_token: str | SecretStr | None = None,
     dry_run: bool = False,
     concurrency: int = _DEFAULT_REAP_CONCURRENCY,
     delete_timeout_s: float = _DEFAULT_DELETE_TIMEOUT_S,
@@ -407,7 +408,7 @@ async def reap_orphans_async(
     run_id: str | None = None,
     alive_owners: Iterable[str] | None = None,
     min_age_s: float = _DEFAULT_MIN_AGE_S,
-    auth_token: str | None = None,
+    auth_token: str | SecretStr | None = None,
     dry_run: bool = False,
     concurrency: int = _DEFAULT_REAP_CONCURRENCY,
     delete_timeout_s: float = _DEFAULT_DELETE_TIMEOUT_S,
@@ -531,7 +532,7 @@ def reap_orphans(
     run_id: str | None = None,
     alive_owners: Iterable[str] | None = None,
     min_age_s: float = _DEFAULT_MIN_AGE_S,
-    auth_token: str | None = None,
+    auth_token: str | SecretStr | None = None,
     dry_run: bool = False,
     concurrency: int = _DEFAULT_REAP_CONCURRENCY,
     delete_timeout_s: float = _DEFAULT_DELETE_TIMEOUT_S,
@@ -577,7 +578,7 @@ async def verify_by_label_async(
     *,
     atespace: str = DEFAULT_ATESPACE,
     owner: str | None = None,
-    auth_token: str | None = None,
+    auth_token: str | SecretStr | None = None,
     settle_s: float = _DEFAULT_VERIFY_SETTLE_S,
     poll_s: float = _DEFAULT_VERIFY_POLL_S,
     _clock: Callable[[], float] | None = None,
@@ -653,7 +654,7 @@ def verify_by_label(
     *,
     atespace: str = DEFAULT_ATESPACE,
     owner: str | None = None,
-    auth_token: str | None = None,
+    auth_token: str | SecretStr | None = None,
     settle_s: float = _DEFAULT_VERIFY_SETTLE_S,
     poll_s: float = _DEFAULT_VERIFY_POLL_S,
 ) -> TeardownReport:

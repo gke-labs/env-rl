@@ -2687,3 +2687,99 @@ def test_fault_tier_accounting_properties_ac27(
     finally:
         client_metrics._CLIENT_FAULTS = prev_client_faults
         client_metrics._ENABLED = prev_enabled
+
+
+def test_fl94_classify_fault_sandbox_lost():
+    """FL-94: classify_fault classifies SandboxLostError across during_episode and before_episode."""
+    from ate_env_rl.errors import PermissionDeniedError, SandboxLostError
+    from ate_env_rl.faults import PERMITTED_FAULT_PAIRS, classify_fault
+
+    all_reasons = ("crashed", "deleted", "unreachable", "replaced", "restarted")
+
+    # during_episode: crashed -> sandbox_crash; other four reasons (and None/unknown) -> other.
+    crashed_pair = classify_fault(
+        SandboxLostError("arbitrary text no capacity", reason="crashed", crash_reason="oom"),
+        "during_episode",
+    )
+    assert crashed_pair == ("tier3_during_episode", "sandbox_crash")
+    assert crashed_pair in PERMITTED_FAULT_PAIRS
+
+    for reason in ("deleted", "unreachable", "replaced", "restarted", None, "other"):
+        pair = classify_fault(
+            SandboxLostError("crashed text ignored", reason=reason),
+            "during_episode",
+        )
+        assert pair == ("tier3_during_episode", "other"), reason
+        assert pair in PERMITTED_FAULT_PAIRS
+
+    # Even with a policy __cause__, SandboxLostError subclasses SandboxUnavailableError and stays tier 3.
+    wrapped = SandboxLostError("lost", reason="deleted")
+    wrapped.__cause__ = PermissionDeniedError("denied")
+    assert classify_fault(wrapped, "during_episode") == ("tier3_during_episode", "other")
+
+    # before_episode: follows SandboxUnavailableError across all five reasons.
+    for reason in all_reasons:
+        timeout_pair = classify_fault(
+            SandboxLostError("lost", reason=reason, status="grpc DEADLINE_EXCEEDED"),
+            "before_episode",
+        )
+        assert timeout_pair == ("tier1_before_episode", "create_timeout"), reason
+        assert timeout_pair in PERMITTED_FAULT_PAIRS
+
+        for status in (None, "grpc UNAVAILABLE", "grpc INTERNAL"):
+            transport_pair = classify_fault(
+                SandboxLostError("lost", reason=reason, status=status),
+                "before_episode",
+            )
+            assert transport_pair == ("tier1_before_episode", "transport_error"), (reason, status)
+            assert transport_pair in PERMITTED_FAULT_PAIRS
+
+
+def test_fl94_fault_detail_keeps_reason():
+    """FL-94: format_fault_detail writes reason=<reason> for FL-88 reasons and omits others."""
+    from ate_env_rl.errors import SandboxLostError, SandboxStartError
+    from ate_env_rl.faults import format_fault_detail
+
+    secret = "SECRET_CRASH_DETAIL_99"
+    for reason in ("crashed", "deleted", "unreachable", "replaced", "restarted"):
+        exc = SandboxLostError(
+            f"message {secret}",
+            reason=reason,
+            crash_reason=f"crash {secret}",
+            status="grpc UNAVAILABLE",
+        )
+        detail = format_fault_detail(exc, "tier3_during_episode")
+        assert detail == f"SandboxLostError(reason={reason}, status=grpc UNAVAILABLE)"
+        assert secret not in detail
+
+        detail_t1 = format_fault_detail(
+            SandboxLostError(f"msg {secret}", reason=reason), "tier1_before_episode"
+        )
+        assert detail_t1 == f"SandboxLostError(reason={reason})"
+        assert format_fault_detail(exc, "tier2_policy") is None
+
+    # Chained cause from FL-93 keeps structured fields only.
+    chained = SandboxLostError(
+        f"msg {secret}",
+        reason="crashed",
+        crash_reason=secret,
+        status="grpc FAILED_PRECONDITION",
+    )
+    chained.__cause__ = SandboxStartError(f"inner {secret}", reason="crashed")
+    detail_chained = format_fault_detail(chained, "tier3_during_episode")
+    assert (
+        detail_chained
+        == "SandboxLostError(reason=crashed, status=grpc FAILED_PRECONDITION, cause=SandboxStartError)"
+    )
+    assert secret not in detail_chained
+
+    # Any other reason value (unknown str, None, non-str, str subclass) is omitted.
+    class _CustomStr(str):
+        def __format__(self, spec: str) -> str:
+            return f"CUSTOM_{secret}"
+
+    for bad_reason in ("custom", f"bad {secret}", "", None, ["crashed"], _CustomStr("crashed")):
+        exc = SandboxLostError(f"msg {secret}", reason=bad_reason)  # type: ignore[arg-type]
+        detail = format_fault_detail(exc, "tier3_during_episode")
+        assert detail == "SandboxLostError", bad_reason
+        assert secret not in detail

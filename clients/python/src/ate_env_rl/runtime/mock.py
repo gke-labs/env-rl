@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from datetime import timedelta
 
+from ..errors import SandboxLostError
 from ..types import ExecResult
 from .base import RuntimeGuestHook
 
@@ -23,10 +25,37 @@ from .base import RuntimeGuestHook
 class MockRuntimeHook(RuntimeGuestHook):
     """In-memory mock guest hook implementing file operations and command responses."""
 
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        sandbox_id: str | None = None,
+        liveness_state: Callable[[], str | None] | None = None,
+    ):
+        self._sandbox_id = sandbox_id
+        self._liveness_state = liveness_state
         self.files: dict[str, bytes] = {}
         self.executed_commands: list[str] = []
         self.custom_responses: dict[str, ExecResult | BaseException] = {}
+
+    def _check_not_lost(self) -> None:
+        if self._liveness_state is not None and self._liveness_state() == "lost":
+            msg = (
+                f"mock sandbox {self._sandbox_id} is unreachable"
+                if self._sandbox_id
+                else "mock sandbox is unreachable"
+            )
+            raise SandboxLostError(
+                msg,
+                sandbox_id=self._sandbox_id,
+                reason="unreachable",
+                crash_reason="",
+            )
+
+    def is_alive(self, timeout: float | timedelta | None = None) -> bool:
+        """Return False after MockBackendDriver.lose or .replace; True otherwise (FL-96)."""
+        if self._liveness_state is not None and self._liveness_state() in ("lost", "replaced"):
+            return False
+        return True
 
     def set_response(self, command_substring: str,
                      result: ExecResult | BaseException) -> None:
@@ -35,6 +64,7 @@ class MockRuntimeHook(RuntimeGuestHook):
 
     def exec(self, command: str | list[str], cwd: str = "",
              env: dict[str, str] | None = None, timeout_s: float = 120.0) -> ExecResult:
+        self._check_not_lost()
         cmd_str = command if isinstance(command, str) else " ".join(command)
         self.executed_commands.append(cmd_str)
 
@@ -66,10 +96,12 @@ class MockRuntimeHook(RuntimeGuestHook):
         yield "Process completed.\n"
 
     def write_file(self, path: str, content: bytes | str) -> None:
+        self._check_not_lost()
         raw = content.encode("utf-8") if isinstance(content, str) else content
         self.files[path] = raw
 
     def read_file_bytes(self, path: str) -> bytes:
+        self._check_not_lost()
         if path not in self.files:
             raise FileNotFoundError(f"Mock file not found: {path}")
         return self.files[path]

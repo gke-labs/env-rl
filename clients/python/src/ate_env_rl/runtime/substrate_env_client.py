@@ -20,7 +20,9 @@ import logging
 import queue
 import threading
 import time
+import weakref
 from collections.abc import AsyncIterator, Iterator, Sequence
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
@@ -31,12 +33,14 @@ from ..client import _grpc_timeout
 from ..config import TracerConfig
 from ..env import Env as AteEnv
 from ..errors import (
+    START_FAILURE_CRASHED,
     CommandStartError,
     FailedPreconditionError,
     InfrastructureError,
     InvalidArgumentError,
     NotFoundError,
     PermissionDeniedError,
+    ProcessLostError,
     RpcError,
     SandboxLostError,
     SandboxProtocolError,
@@ -64,6 +68,23 @@ logger = logging.getLogger("ate_env_rl.runtime.substrate_env_client")
 # How long exec_async waits for the kill it sends once its outer deadline
 # fired, resumes of the kill's wait included, so it cannot run far past it.
 _DEADLINE_KILL_BOUND_S = 30.0
+
+# Deadline for internal liveness probes at acquire, after a guest call wakes
+# a suspended sandbox, and after a failed guest call (FL-91, FL-92, FL-93, FL-97).
+_PROBE_DEADLINE_S = 10.0
+
+
+@dataclass
+class _FillProbeState:
+    task: asyncio.Task[None]
+    waiters: int = 0
+
+
+def _should_probe_lost(err: InfrastructureError) -> bool:
+    """Whether a failed guest-call error triggers a lost-sandbox probe (FL-92)."""
+    return isinstance(err, (SandboxUnavailableError, ProcessLostError)) and not isinstance(
+        err, SandboxLostError
+    )
 
 
 def guest_infra_error(e: Exception, env_id: str) -> InfrastructureError:
@@ -237,6 +258,11 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
             self._env = None
             self._owns_client = True
         self._closed = False
+        self._guest_reached = False
+        self._probe_unimplemented = False
+        self._fill_probes: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, _FillProbeState
+        ] = weakref.WeakKeyDictionary()
 
     @property
     def env(self) -> AteEnv:
@@ -291,6 +317,124 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
 
     def _sync(self, coro: Any) -> Any:
         return self._get_loop_runner().run(coro)
+
+    def _has_guest_reached(self) -> bool:
+        if self._guest_reached:
+            return True
+        if self._env is not None and getattr(self._env, "_guest_reached", False):
+            self._guest_reached = True
+            return True
+        return False
+
+    async def _probe_initial_async(self) -> None:
+        """Probe once at acquire to seed Env identity without failing acquire (FL-91, FL-99)."""
+        if self._closed or self._probe_unimplemented:
+            return
+        try:
+            result = await self.env.probe(timeout=_PROBE_DEADLINE_S)
+            if result.guest == GuestProbe.REACHABLE:
+                self._guest_reached = True
+        except RpcError as e:
+            if e.code == grpc.StatusCode.UNIMPLEMENTED:
+                self._probe_unimplemented = True
+        except Exception:
+            pass
+
+    def _probe_initial(self) -> None:
+        """Synchronous acquire probe via LoopRunner (FL-91, FL-99)."""
+        if self._closed or self._probe_unimplemented:
+            return
+        self._sync(self._probe_initial_async())
+
+    async def _run_fill_probe(self) -> None:
+        if self._closed or self._probe_unimplemented or self._has_guest_reached():
+            return
+        try:
+            result = await self.env.probe(timeout=_PROBE_DEADLINE_S)
+            if result.guest == GuestProbe.REACHABLE:
+                self._guest_reached = True
+        except RpcError as e:
+            if e.code == grpc.StatusCode.UNIMPLEMENTED:
+                self._probe_unimplemented = True
+        except Exception:
+            pass
+
+    async def _maybe_fill_boot_id_async(self) -> None:
+        """Send one coalesced fill probe after a successful guest call until GUEST_PROBE_REACHABLE (FL-97, FL-98, FL-99)."""
+        if self._closed or self._probe_unimplemented or self._has_guest_reached():
+            return
+        loop = asyncio.get_running_loop()
+        state = self._fill_probes.get(loop)
+        if state is None or state.task.done():
+            task = loop.create_task(self._run_fill_probe())
+            state = _FillProbeState(task=task)
+            self._fill_probes[loop] = state
+        state.waiters += 1
+        try:
+            await asyncio.shield(state.task)
+        finally:
+            state.waiters -= 1
+            if state.waiters == 0 and not state.task.done():
+                if self._fill_probes.get(loop) is state:
+                    self._fill_probes.pop(loop, None)
+                state.task.cancel()
+            elif state.task.done() and self._fill_probes.get(loop) is state:
+                self._fill_probes.pop(loop, None)
+
+    async def _probe_lost_async(self, cause: InfrastructureError) -> SandboxLostError | None:
+        """Probe once via shared lost_sandbox_error (AE-33, FL-92, FL-93, FL-99)."""
+        if self._closed or self._probe_unimplemented:
+            return None
+        try:
+            return await lost_sandbox_error(
+                self.env, cause=cause, timeout=_PROBE_DEADLINE_S
+            )
+        except RpcError as e:
+            if e.code == grpc.StatusCode.UNIMPLEMENTED:
+                self._probe_unimplemented = True
+            return None
+        except Exception:
+            return None
+
+    async def _crashed_lost_error_async(self, err: SandboxStartError) -> SandboxLostError:
+        """Convert a crashed SandboxStartError into SandboxLostError(reason='crashed') (FL-93, AE-33)."""
+        lost = await self._probe_lost_async(err)
+        if lost is not None and lost.reason == START_FAILURE_CRASHED and lost.crash_reason:
+            return lost
+        return SandboxLostError(
+            str(err) or f"sandbox {self.env_id} crashed",
+            sandbox_id=self.env_id,
+            status=err.status,
+            reason=START_FAILURE_CRASHED,
+            crash_reason="",
+        )
+
+    async def is_alive_async(self, timeout: float | timedelta | None = None) -> bool:
+        """Probe via ``Env.is_alive`` without waking (FL-90); False when closed."""
+        if self._closed:
+            return False
+        _grpc_timeout(timeout)
+        try:
+            active_env = self.env
+        except RuntimeError:
+            if self._closed:
+                return False
+            raise
+        try:
+            return bool(await active_env.is_alive(timeout=timeout))
+        except SandboxStartError as e:
+            raise self._own(e)
+        except InfrastructureError:
+            raise
+        except Exception as e:
+            raise self._infra_error(e) from e
+
+    def is_alive(self, timeout: float | timedelta | None = None) -> bool:
+        """Synchronously probe via ``LoopRunner`` (FL-90); False when closed."""
+        if self._closed:
+            return False
+        _grpc_timeout(timeout)
+        return self._sync(self.is_alive_async(timeout=timeout))
 
     async def exec_async(
         self,
@@ -376,7 +520,7 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
                 # (128 + SIGKILL, what the guest sends at the timeout) at or
                 # past the deadline. An OOM kill that late reads as one too.
                 timed_out = shell_res.exit_code == 137 and duration >= timeout_s
-            return ExecResult(
+            result = ExecResult(
                 exit_code=None if timed_out else shell_res.exit_code,
                 stdout=shell_res.stdout,
                 stderr=shell_res.stderr,
@@ -384,11 +528,27 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
                 timed_out=timed_out,
             )
         except SandboxStartError as e:
-            raise self._own(e)
-        except InfrastructureError:
+            err = self._own(e)
+            if err.reason == START_FAILURE_CRASHED:
+                raise await self._crashed_lost_error_async(err) from err
+            raise err
+        except InfrastructureError as e:
+            if _should_probe_lost(e):
+                lost = await self._probe_lost_async(e)
+                if lost is not None:
+                    raise lost from e
             raise
         except Exception as e:
-            raise self._infra_error(e) from e
+            infra = self._infra_error(e)
+            if isinstance(infra, SandboxUnavailableError) and not isinstance(infra, SandboxLostError):
+                infra.__cause__ = e
+                lost = await self._probe_lost_async(infra)
+                if lost is not None:
+                    raise lost from infra
+            raise infra from e
+        if not result.timed_out and result.exit_code == 0:
+            await self._maybe_fill_boot_id_async()
+        return result
 
     def _infra_error(self, e: Exception) -> InfrastructureError:
         """The InfrastructureError exec_async raises for e (see guest_infra_error)."""
@@ -465,15 +625,36 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
         try:
             await self.env.write_file(path, raw)
         except SandboxStartError as e:
-            raise self._own(e)
+            err = self._own(e)
+            if err.reason == START_FAILURE_CRASHED:
+                raise await self._crashed_lost_error_async(err) from err
+            raise err
         except InvalidArgumentError as e:
             raise SandboxProtocolError(str(e), sandbox_id=self.env_id) from e
+        except InfrastructureError as e:
+            if _should_probe_lost(e):
+                lost = await self._probe_lost_async(e)
+                if lost is not None:
+                    raise lost from e
+            raise
         except NotFoundError as e:
-            raise SandboxUnavailableError(str(e), sandbox_id=self.env_id) from e
+            infra = SandboxUnavailableError(str(e), sandbox_id=self.env_id)
+            infra.__cause__ = e
+            lost = await self._probe_lost_async(infra)
+            if lost is not None:
+                raise lost from infra
+            raise infra from e
         except RpcError as e:
-            raise _rpc_infra_error(e, self.env_id) from e
+            infra = _rpc_infra_error(e, self.env_id)
+            if isinstance(infra, SandboxUnavailableError):
+                infra.__cause__ = e
+                lost = await self._probe_lost_async(infra)
+                if lost is not None:
+                    raise lost from infra
+            raise infra from e
         except Exception as e:
             raise InfrastructureError(str(e), sandbox_id=self.env_id) from e
+        await self._maybe_fill_boot_id_async()
 
     def write_file(self, path: str, content: bytes | str) -> None:
         self._sync(self.write_file_async(path, content))
@@ -482,19 +663,41 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
         """Read binary file content from guest filesystem via FileSystemService."""
         self._check_open()
         try:
-            return await self.env.read_file_bytes(path)
+            data = await self.env.read_file_bytes(path)
         except SandboxStartError as e:
-            raise self._own(e)
+            err = self._own(e)
+            if err.reason == START_FAILURE_CRASHED:
+                raise await self._crashed_lost_error_async(err) from err
+            raise err
+        except InfrastructureError as e:
+            if _should_probe_lost(e):
+                lost = await self._probe_lost_async(e)
+                if lost is not None:
+                    raise lost from e
+            raise
         except NotFoundError as e:
             if _is_environment_not_found(e):
-                raise SandboxUnavailableError(str(e), sandbox_id=self.env_id) from e
+                infra = SandboxUnavailableError(str(e), sandbox_id=self.env_id)
+                infra.__cause__ = e
+                lost = await self._probe_lost_async(infra)
+                if lost is not None:
+                    raise lost from infra
+                raise infra from e
             raise FileNotFoundError(f"File not found in sandbox: {path}") from e
         except InvalidArgumentError as e:
             raise SandboxProtocolError(str(e), sandbox_id=self.env_id) from e
         except RpcError as e:
-            raise _rpc_infra_error(e, self.env_id) from e
+            infra = _rpc_infra_error(e, self.env_id)
+            if isinstance(infra, SandboxUnavailableError):
+                infra.__cause__ = e
+                lost = await self._probe_lost_async(infra)
+                if lost is not None:
+                    raise lost from infra
+            raise infra from e
         except Exception as e:
             raise InfrastructureError(str(e), sandbox_id=self.env_id) from e
+        await self._maybe_fill_boot_id_async()
+        return data
 
     def read_file_bytes(self, path: str) -> bytes:
         return self._sync(self.read_file_bytes_async(path))

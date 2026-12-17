@@ -58,6 +58,7 @@ WARM_MAX_ROUNDS = 10
 WARM_MAX_PROBES = 256
 RUNNING = env_pb2.ENVIRONMENT_STATUS_RUNNING
 SUSPENDED = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
+PAUSED = env_pb2.ENVIRONMENT_STATUS_PAUSED
 CRASHED = env_pb2.ENVIRONMENT_STATUS_CRASHED
 DELETING = env_pb2.ENVIRONMENT_STATUS_DELETING
 
@@ -242,6 +243,15 @@ class FakeState:
     required_token: str | None = None  # every call needs "authorization: Bearer <token>"
     wakes: int = 0
     counter: int = 0
+    uid_seq: int = 0
+    # ProbeEnvironment state (HB-55, HB-56): recorded calls, per-env GuestProbe
+    # overrides, one-shot or persistent errors, unimplemented toggle, and delay.
+    probe_calls: list[dict[str, Any]] = field(default_factory=list)
+    probe_guest: dict[str, int] = field(default_factory=dict)
+    probe_errors: list[tuple[grpc.StatusCode, str] | None] = field(default_factory=list)
+    probe_error: tuple[grpc.StatusCode, str] | None = None
+    probe_unimplemented: bool = False
+    probe_delay: float = 0.0
     # What GetServerInfo lists (None: UNIMPLEMENTED, as an old server), and how
     # often it was called. The default is a server with a default egress
     # policy, on which public tasks start (HB-37).
@@ -401,13 +411,17 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         executor = s.executor_factory(image, request.id)
         if hasattr(executor, "start"):
             await executor.start()
+        s.uid_seq += 1
         s.envs[request.id] = {
             "atespace": atespace,
             "template": derived,
             "status": s.create_status if s.create_status is not None else RUNNING,
             "executor": executor,
             "image": image,
+            "uid": f"uid-{s.uid_seq}",
+            "guest_boot_id": f"{s.uid_seq:032x}",
         }
+        s.probe_guest.pop(request.id, None)
         if request.HasField("egress_policy"):
             s.egress_policies[request.id] = _egress_policy_from_pb(request.egress_policy)
         elif s.features and "default_egress_policy" in s.features:
@@ -429,6 +443,54 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             await context.abort(grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" not found')
         return env_pb2.GetEnvironmentResponse(environment=self.state.env_pb(request.id))
 
+    async def ProbeEnvironment(self, request, context):
+        s = self.state
+        await _check_token(s, context)
+        atespace = request.atespace or DEFAULT_ATESPACE
+        s.probe_calls.append(
+            {
+                "id": request.id,
+                "atespace": atespace,
+                "deadline": context.time_remaining(),
+                "execs_seen": [e["command"][-1] for e in s.execs],
+            }
+        )
+        if s.probe_unimplemented:
+            await context.abort(grpc.StatusCode.UNIMPLEMENTED, "ProbeEnvironment not implemented")
+        if s.probe_errors:
+            err = s.probe_errors.pop(0)
+            if err is not None:
+                await context.abort(*err)
+        if s.probe_error is not None:
+            await context.abort(*s.probe_error)
+        if s.probe_delay:
+            await asyncio.sleep(s.probe_delay)
+        if not request.id:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "id is required")
+        rec = s.envs.get(request.id)
+        if rec is None or rec["atespace"] != atespace:
+            await context.abort(grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" not found')
+        status = rec["status"]
+        crash_reason = rec.get("crash_reason", "") if status == CRASHED else ""
+        if request.id in s.probe_guest:
+            guest = s.probe_guest[request.id]
+        elif status == RUNNING:
+            guest = env_pb2.GUEST_PROBE_REACHABLE
+        else:
+            guest = env_pb2.GUEST_PROBE_NOT_PROBED
+        boot_id = (
+            rec.get("guest_boot_id", "")
+            if guest == env_pb2.GUEST_PROBE_REACHABLE
+            else ""
+        )
+        return env_pb2.ProbeEnvironmentResponse(
+            status=status,
+            crash_reason=crash_reason,
+            guest=guest,
+            uid=rec.get("uid", ""),
+            guest_boot_id=boot_id,
+        )
+
     async def SuspendEnvironment(self, request, context):
         await _check_token(self.state, context)
         rec = self.state.envs.get(request.id)
@@ -448,6 +510,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
     async def DeleteEnvironment(self, request, context):
         await _check_token(self.state, context)
         self.state.deletes.append(request.id)
+        self.state.probe_guest.pop(request.id, None)
         rec = self.state.envs.pop(request.id, None)
         if rec is None:
             await context.abort(grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" not found')

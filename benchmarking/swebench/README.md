@@ -325,12 +325,14 @@ configured by `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_INSECURE`.
    memory limits. Per task image, `ate-env-api` derives one template from that
    base on first use and bakes its golden snapshot.
 
-2. Set up an image mirror source in the cluster's region. Worker nodes pull
-   task images under their node service account. Public Docker Hub rate-limits
-   unauthenticated pulls, and cross-region pulls add latency to cold starts and
-   golden bakes. Store or proxy task images in a regional Artifact Registry
-   repository and grant the node service account
-   `roles/artifactregistry.reader`:
+2. Set up an image mirror source in the cluster's region. Substrate requires
+   digest-pinned image references (`<repo>@sha256:<64 hex>`) in `ActorTemplate`
+   objects and rejects mutable tags because changing an image invalidates
+   snapshots. Every dataset needs a tag-to-digest map before actors start.
+   Public Docker Hub rate-limits unauthenticated pulls, and cross-region pulls
+   add latency to cold starts and golden bakes. Store or proxy task images in a
+   regional Artifact Registry repository using one of the options below, then
+   grant pull access to it:
    - **Existing single-repository mirror**: when a source repository already
      stores every instance as a `sweb.eval.x86_64.<instance_id>` tag in one
      repository, list its tags to `/tmp/tags.txt` (excluding `-zran` variants)
@@ -343,6 +345,13 @@ configured by `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_INSECURE`.
      crane ls "${SRC}" | grep -v -- '-zran$' > /tmp/tags.txt
      benchmarking/swebench/mirror-images.sh "${SRC}" "${DST}" /tmp/tags.txt 8
      ```
+
+     Both `mirror-images.sh` and `resolve_images.sh` (`mirror` and `proxy`
+     modes) share one `gcloud` OAuth token in a private temporary
+     `DOCKER_CONFIG` (refreshed every `CRANE_TOKEN_TTL` seconds and on HTTP 401)
+     so parallel `crane` workers do not race on `docker-credential-gcloud`, and
+     retry transient `crane` errors with exponential backoff
+     (`CRANE_MAX_ATTEMPTS`, `CRANE_RETRY_BASE_SEC`).
 
    - **Public Docker Hub source**: upstream SWE-bench Verified publishes 500
      separate repositories
@@ -362,12 +371,70 @@ configured by `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_INSECURE`.
      Attach upstream Docker Hub credentials (`--remote-username` and
      `--remote-password-secret-version`) before pulling hundreds of distinct
      images. The remote repository resolves digests on demand and caches layers
-     in the region on first pull. For R2E-Gym tags,
+     in the region on first pull.
+
+   - **Artifact Registry pull access**: grant `roles/artifactregistry.reader` on
+     each repository the cluster pulls from (for example, `swebench` or
+     `dockerhub-remote`). On Workload Identity clusters, plain pulls by `atelet`
+     run on the pod network as `ns/ate-system/sa/atelet`. Host-network streaming
+     plugins (such as the GKE Image Streaming plugin) and nodes without Workload
+     Identity use the node service account. Without the `atelet` grant on a
+     Workload Identity cluster, pulls and golden bakes fail with a denied error
+     for `artifactregistry.repositories.downloadArtifacts`. Run both bindings to
+     cover both paths, or run only the `atelet` binding on Workload Identity
+     clusters without host-network streaming plugins (skip the `atelet` binding
+     on clusters where Workload Identity is disabled):
+
+     ```bash
+     CLUSTER_PROJECT=YOUR_CLUSTER_PROJECT
+     REPO_PROJECT="${CLUSTER_PROJECT}"   # change if the repository is in another project
+     REGION=us-central1
+     REPO=dockerhub-remote               # repeat for each repository (e.g. swebench)
+     CLUSTER_PROJECT_NUMBER="$(gcloud projects describe "${CLUSTER_PROJECT}" --format='value(projectNumber)')"
+
+     # 1. Workload Identity clusters (plain pulls by atelet):
+     gcloud artifacts repositories add-iam-policy-binding "${REPO}" \
+       --project="${REPO_PROJECT}" \
+       --location="${REGION}" \
+       --member="principal://iam.googleapis.com/projects/${CLUSTER_PROJECT_NUMBER}/locations/global/workloadIdentityPools/${CLUSTER_PROJECT}.svc.id.goog/subject/ns/ate-system/sa/atelet" \
+       --role="roles/artifactregistry.reader"
+
+     # 2. Host-network streaming plugins (e.g. GKE Image Streaming) and non-WI nodes.
+     # Replace NODE_SA if your node pool uses a custom service account.
+     NODE_SA="${CLUSTER_PROJECT_NUMBER}-compute@developer.gserviceaccount.com"
+     gcloud artifacts repositories add-iam-policy-binding "${REPO}" \
+       --project="${REPO_PROJECT}" \
+       --location="${REGION}" \
+       --member="serviceAccount:${NODE_SA}" \
+       --role="roles/artifactregistry.reader"
+     ```
+
+   - **Tag-to-digest resolution for R2E-Gym (`resolve_images.sh`)**:
      [`../../integrations/uni-agent/scripts/resolve_images.sh`](../../integrations/uni-agent/scripts/resolve_images.sh)
-     supports default `MODE=proxy` (resolves digests through the remote
-     repository), `MODE=hubapi` (queries Docker Hub's tags API directly and
-     prefixes the remote repository path), and `MODE=mirror` (copies images by
-     digest into a standard Artifact Registry repository).
+     builds the required `{tag_ref: digest_ref}` JSON map using `MODE` (and
+     optional `MIRROR_NAME_SEP`, default `/`):
+     - `MODE=proxy` (default): resolves each digest through the remote
+       repository or mirror with `crane digest`. Requires `crane` and registry
+       credentials (`gcloud auth configure-docker <region>-docker.pkg.dev`).
+     - `MODE=hubapi`: queries Docker Hub's tags API directly and rewrites
+       output references to the target repository path. It avoids Docker Hub
+       pull quota during resolution and requires neither `crane` nor registry
+       credentials. Later node pulls still count against Docker Hub limits, so
+       attach upstream credentials to the remote repository before pulling many
+       images.
+     - `MODE=arapi`: lists a pre-mirrored Artifact Registry standard repository
+       through the Artifact Registry API (`gcloud artifacts docker images list
+       --include-tags`) and maps tags to digests with zero image pulls and no
+       `*-docker.pkg.dev` data-plane traffic. Requires `gcloud` with repository
+       read access, without `crane`.
+     - `MODE=mirror`: copies images by digest into a standard Artifact Registry
+       repository with `crane`, accepts `MIRROR_SOURCE_PREFIX` such as
+       `mirror.gcr.io`, skips tags whose digest already matches, and
+       checkpoints `images.json` atomically every `CHECKPOINT_INTERVAL` images.
+     - `MIRROR_NAME_SEP`: replaces `/` between the Docker Hub namespace and
+       repository in the target path across all four modes (for example,
+       `MIRROR_NAME_SEP=-` for mirrors that flatten `org/repo` into
+       `<registry>/org-repo`).
    - **In-cluster loader helper images**:
      [`./run-in-cluster.sh`](./run-in-cluster.sh) and
      [`./run-r2e-swebench.sh`](./run-r2e-swebench.sh) start a `keep` sidecar
@@ -477,7 +544,12 @@ configured by `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_INSECURE`.
    round. Across calls `ate-env-api` caps the probes in flight per node of
    one worker selector (`-warm-max-probes-per-node`, default 2, also the
    most it takes for `-probes-per-node`): calls beyond the cap wait for
-   slots on the server, and the coverage's `waited_ms` sums the wait. A
+   slots on the server, and the coverage's `waited_ms` sums the wait. Keep the
+   default on small or busy nodes, or raise `-warm-max-probes-per-node` on the
+   `ate-env-api` Deployment so the cap times the `ate-env-api` replica count
+   fits within the real sandbox slots per node while leaving room for concurrent
+   golden bakes (see
+   [`docs/deployment.md`](../../docs/deployment.md#1-deploy-the-kubernetes-resources)). A
    call the control plane cuts off is repeated with its own run id, for
    up to `-probe-timeout` and nine attempts, unless its stream showed
    every node already; a pair's coverage is the sum of its attempts. The

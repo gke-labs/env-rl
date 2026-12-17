@@ -140,6 +140,21 @@ one limit; a request whose `nodes` is above it is refused. Only the missing glob
 leaves a request's `nodes` trusted; a selector no active worker carries, or a listing the control
 plane keeps failing after the transient failures are retried, fails the call.
 
+Keep the default `-warm-max-probes-per-node` of `2` on small or busy pools. For faster pre-flight
+warming on larger pools, size `-warm-max-probes-per-node` times the `ate-env-api` replica count
+(`--api-replicas`, default `1`) against the real sandbox slots per node, leaving room for concurrent
+golden bakes (plus any other active environments and image-unpack headroom on the same nodes). Each
+`ate-env-api` replica tracks warm slots in memory and enforces the cap independently across
+concurrent `WarmImage` calls. For example, with one replica on 8 nodes with 15 sandbox slots each,
+the default of `2` caps warming at 16 probes and leaves 104 slots idle, serializing concurrent
+`WarmImage` calls; raising `-warm-max-probes-per-node` to `8` allows 64 probes in flight while
+leaving 7 slots per node for concurrent golden bakes (with two replicas, set `4` per replica for the
+same total). `ate-env manifest` does not expose `-warm-max-probes-per-node`, so add it to the
+`ate-env-api` Deployment's container arguments to change it (values of `0` or less fall back to `2`).
+The flag has no separate upper bound of its own, so you can set it above `8` to let more concurrent
+`WarmImage` calls overlap on a selector, while each single request remains capped at `8` probes per
+node (`MaxWarmProbesPerNode`) and `256` probes per round (`MaxWarmProbes`).
+
 Since Substrate v0.6.0 the atenet router serves only TLS listeners and admits
 only clients whose SPIFFE ID is on its allow-list. The manifest mounts the pod
 identity certificate and the servicedns trust bundle into `ate-env-api` for

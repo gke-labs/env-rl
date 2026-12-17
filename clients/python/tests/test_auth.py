@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Bearer token files and precedence for ate_env_rl.Client (CA-15)."""
+"""Bearer token files, precedence, and SecretStr handling for ate_env_rl (CA-15, CA-51)."""
 
 from __future__ import annotations
 
@@ -25,8 +25,24 @@ import grpc
 import grpc.aio
 import pytest
 
-from ate_env_rl import Client
+from ate_env_rl import (
+    Client,
+    FleetConfig,
+    reap_by_label,
+    reap_by_label_async,
+    reap_orphans,
+    reap_orphans_async,
+    verify_by_label,
+    verify_by_label_async,
+)
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2, env_pb2_grpc, guest_pb2_grpc
+from ate_env_rl.backend.substrate import SubstrateBackendDriver
+from ate_env_rl.config import (
+    FLEET_OWNER_LABEL,
+    FLEET_RUN_ID_LABEL,
+    SecretStr,
+    ValidationError,
+)
 from ate_env_rl.runtime.substrate_env_client import SubstrateEnvClientRuntime
 
 from .fakes import (
@@ -51,10 +67,11 @@ class _RecordAuthInterceptor(grpc.aio.ServerInterceptor):
         return await continuation(handler_call_details)
 
 
-async def _start_auth_server():
+async def _start_auth_server(*, environment_store: bool = False):
     recorder = _RecordAuthInterceptor()
     server = grpc.aio.server(interceptors=[recorder])
     fakes_env = FakeEnvironmentService()
+    fakes_env.environment_store = environment_store
     fakes_proc = FakeProcessService()
     fakes_fs = FakeFileSystemService()
     env_pb2_grpc.add_EnvironmentServiceServicer_to_server(fakes_env, server)
@@ -398,4 +415,365 @@ async def test_ca15_token_precedence(tmp_path, monkeypatch, external_channel):
         for bad in (123, b"/tmp/token", _BytesPath()):
             await construct_expecting(TypeError, "auth_token_file", auth_token_file=bad)
     finally:
+        await server.stop(None)
+
+
+def _make_foreign_secret(value: str) -> object:
+    class SecretStr:
+        def __init__(self, v: str) -> None:
+            self._v = v
+
+        def get_secret_value(self) -> str:
+            return self._v
+
+        def __str__(self) -> str:
+            return "**********"
+
+    return SecretStr(value)
+
+
+def _invalid_auth_tokens() -> list[tuple[str, object, str | None, str | None]]:
+    """(id, value, leaked_substring, expected_type_fragment)."""
+
+    class _NoneSecret(SecretStr):
+        def get_secret_value(self):  # type: ignore[override]
+            return None
+
+    class _NonStrSecret(SecretStr):
+        def get_secret_value(self):  # type: ignore[override]
+            return b"nested-secret-bytes"
+
+    class _NestedSecret(SecretStr):
+        def get_secret_value(self):  # type: ignore[override]
+            return SecretStr("inner-secret")
+
+    foreign = _make_foreign_secret("foreign-secret-val")
+    foreign_name = f"{type(foreign).__module__}.{type(foreign).__qualname__}"
+    return [
+        ("int", 123, "123", "not int"),
+        ("bool", True, "True", "not bool"),
+        ("bytes", b"super-secret-bytes", "super-secret-bytes", "not bytes"),
+        ("bytearray", bytearray(b"arr-secret"), "arr-secret", "not bytearray"),
+        ("path", Path("/tmp/path-secret"), "path-secret", f"not {type(Path()).__name__}"),
+        ("object", object(), None, "not object"),
+        ("foreign-secret", foreign, "foreign-secret-val", f"not {foreign_name}"),
+        ("subclass-none", _NoneSecret("x"), None, "get_secret_value() must return a str, not NoneType"),
+        (
+            "subclass-non-str",
+            _NonStrSecret("x"),
+            "nested-secret-bytes",
+            "get_secret_value() must return a str, not bytes",
+        ),
+        (
+            "subclass-nested-secret",
+            _NestedSecret("x"),
+            "inner-secret",
+            "get_secret_value() must return a str, not ate_env_rl.config.SecretStr",
+        ),
+    ]
+
+
+@pytest.mark.parametrize("external_channel", [False, True], ids=["owned", "external"])
+async def test_ca51_client_secretstr_auth_token(tmp_path, monkeypatch, external_channel):
+    """CA-51: Client unwraps SecretStr tokens, treats SecretStr('') as '', and rejects conflicts."""
+    server, target, recorder, fakes_proc = await _start_auth_server()
+    arg_file = tmp_path / "tok"
+    arg_file.write_text("from-file\n", encoding="utf-8")
+    cfg = FleetConfig(endpoint=target, auth_token="s3cr3t-tok")
+    assert isinstance(cfg.auth_token, SecretStr)
+
+    try:
+        ch = grpc.aio.insecure_channel(target) if external_channel else None
+        client = Client(target, channel=ch, auth_token=cfg.auth_token)
+        try:
+            recorder.seen.clear()
+            env = await client.create("dev1")
+            await client.server_info()
+            await env.write_file("/workspace/a.txt", b"hi")
+            assert await env.read_file_bytes("/workspace/a.txt") == b"hi"
+            fakes_proc.next_procs.append(
+                FakeProc(chunks=[("stdout", b"ok\n")], exit_code=0, echo_stdin=True)
+            )
+            assert (await env.shell("cat", stdin=b"in")).exit_code == 0
+            await env.delete()
+            if not external_channel:
+                stub = env_pb2_grpc.EnvironmentServiceStub(client._channel)
+                await stub.GetServerInfo(env_pb2.GetServerInfoRequest())
+            assert recorder.seen
+            for method, vals in recorder.seen:
+                assert vals == ["Bearer s3cr3t-tok"], f"unexpected auth on {method}: {vals}"
+        finally:
+            await client.close()
+            if ch is not None:
+                await ch.close()
+
+        # Non-empty SecretStr overrides both env vars (even when the env file is missing).
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "env-tok")
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tmp_path / "missing"))
+        for token, want in (
+            (SecretStr("override-tok"), ["Bearer override-tok"]),
+            (SecretStr(""), []),
+        ):
+            recorder.seen.clear()
+            ch = grpc.aio.insecure_channel(target) if external_channel else None
+            c = Client(target, channel=ch, auth_token=token)
+            try:
+                await c.server_info()
+            finally:
+                await c.close()
+                if ch is not None:
+                    await ch.close()
+            assert recorder.seen == [("/ateenv.v1alpha.EnvironmentService/GetServerInfo", want)]
+
+        # SecretStr("") with no env vars sends no header, and whitespace inside SecretStr is preserved like str.
+        monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+        monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+        recorder.seen.clear()
+        ch = grpc.aio.insecure_channel(target) if external_channel else None
+        c = Client(target, channel=ch, auth_token=SecretStr(""))
+        try:
+            await c.server_info()
+        finally:
+            await c.close()
+            if ch is not None:
+                await ch.close()
+        assert recorder.seen == [("/ateenv.v1alpha.EnvironmentService/GetServerInfo", [])]
+
+        ch = grpc.aio.insecure_channel(target) if external_channel else None
+        c = Client(target, channel=ch, auth_token=SecretStr("  tok  "))
+        try:
+            assert c._auth_metadata() == (("authorization", "Bearer   tok  "),)
+        finally:
+            await c.close()
+            if ch is not None:
+                await ch.close()
+
+        # Any non-None auth_token (including SecretStr, empty SecretStr, and invalid types)
+        # combined with auth_token_file raises ValueError before type validation.
+        for tok in (SecretStr("tok"), SecretStr(""), 123, b"bad"):
+            ch = grpc.aio.insecure_channel(target) if external_channel else None
+            try:
+                with pytest.raises(ValueError, match="auth_token.*auth_token_file"):
+                    Client(target, channel=ch, auth_token=tok, auth_token_file=arg_file)  # type: ignore[arg-type]
+            finally:
+                if ch is not None:
+                    await ch.close()
+    finally:
+        await server.stop(None)
+
+
+def _forbid_channel_creation(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fail(*args, **kwargs):
+        raise AssertionError("grpc channel must not be created for invalid auth_token")
+
+    monkeypatch.setattr(grpc.aio, "insecure_channel", _fail)
+    monkeypatch.setattr(grpc.aio, "secure_channel", _fail)
+
+
+@pytest.mark.parametrize("external_channel", [False, True], ids=["owned", "external"])
+async def test_ca51_client_rejects_invalid_auth_token_type(monkeypatch, external_channel):
+    """CA-51: Client rejects non-str, non-SecretStr auth_token with TypeError before creating a channel."""
+    # Keep env vars set so a SecretStr subclass returning None cannot silently fall back to them.
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "env-tok")
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", "/nonexistent/token")
+    if not external_channel:
+        _forbid_channel_creation(monkeypatch)
+    targets = ("127.0.0.1:1",) if external_channel else ("127.0.0.1:1", "https://example.invalid:443")
+    for label, bad, leaked, expected_type in _invalid_auth_tokens():
+        for target in targets:
+            ch = grpc.aio.insecure_channel(target) if external_channel else None
+            try:
+                with pytest.raises(TypeError) as exc_info:
+                    Client(target, channel=ch, auth_token=bad)  # type: ignore[arg-type]
+            finally:
+                if ch is not None:
+                    await ch.close()
+            msg = str(exc_info.value)
+            assert "auth_token" in msg, f"{label}: {msg}"
+            if expected_type is not None:
+                assert expected_type in msg, f"{label}: {msg}"
+            if leaked is not None:
+                assert leaked not in msg, f"{label} leaked token value: {msg}"
+
+
+async def test_ca51_substrate_driver_secretstr_auth_token(tmp_path, monkeypatch):
+    """CA-51: SubstrateBackendDriver unwraps SecretStr at construction and rejects invalid types."""
+    server, target, recorder, _ = await _start_auth_server()
+    cfg = FleetConfig(endpoint=target, auth_token="driver-secret")
+    assert isinstance(cfg.auth_token, SecretStr)
+    try:
+        driver = SubstrateBackendDriver(target, auth_token=cfg.auth_token)
+        assert driver.auth_token == "driver-secret"
+        assert isinstance(driver.auth_token, str)
+        try:
+            recorder.seen.clear()
+            await driver.client.server_info()
+            assert recorder.seen == [
+                ("/ateenv.v1alpha.EnvironmentService/GetServerInfo", ["Bearer driver-secret"])
+            ]
+
+            renewal = driver._new_renewal_client()
+            try:
+                recorder.seen.clear()
+                await renewal.server_info()
+                assert recorder.seen == [
+                    ("/ateenv.v1alpha.EnvironmentService/GetServerInfo", ["Bearer driver-secret"])
+                ]
+            finally:
+                await renewal.close()
+        finally:
+            await driver.close_async()
+
+        # SecretStr("") unwraps to "" and opts out of both auth env vars.
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "env-tok")
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tmp_path / "missing"))
+        opt_out = SubstrateBackendDriver(target, auth_token=SecretStr(""))
+        assert opt_out.auth_token == ""
+        try:
+            recorder.seen.clear()
+            await opt_out.client.server_info()
+            assert recorder.seen == [("/ateenv.v1alpha.EnvironmentService/GetServerInfo", [])]
+        finally:
+            await opt_out.close_async()
+
+        # Invalid types fail at construction even before accessing .client or when client is given.
+        injected = Client(target, auth_token="")
+        try:
+            for label, bad, leaked, expected_type in _invalid_auth_tokens():
+                for kwargs in ({}, {"client": injected}):
+                    with pytest.raises(TypeError) as exc_info:
+                        SubstrateBackendDriver(target, auth_token=bad, **kwargs)  # type: ignore[arg-type]
+                    msg = str(exc_info.value)
+                    assert "auth_token" in msg, f"{label}: {msg}"
+                    if expected_type is not None:
+                        assert expected_type in msg, f"{label}: {msg}"
+                    if leaked is not None:
+                        assert leaked not in msg, f"{label} leaked token value: {msg}"
+        finally:
+            await injected.close()
+    finally:
+        await server.stop(None)
+
+
+async def test_ca51_reap_helpers_secretstr_auth_token(tmp_path, monkeypatch):
+    """CA-51: reap, orphan-reap, and verify helpers unwrap SecretStr on every RPC and reject bad types."""
+    server, target, recorder, _ = await _start_auth_server(environment_store=True)
+    cfg = FleetConfig(endpoint=target, auth_token="reap-secret")
+    assert isinstance(cfg.auth_token, SecretStr)
+    seed_client = Client(target, auth_token=cfg.auth_token)
+    try:
+        async def _seed(env_id: str, run_id: str, owner: str = "owner-1") -> None:
+            await seed_client.create(
+                env_id,
+                labels={FLEET_RUN_ID_LABEL: run_id, FLEET_OWNER_LABEL: owner},
+            )
+
+        # Async helpers: every RPC (GetServerInfo, ListEnvironments, DeleteEnvironment) carries the unwrapped token.
+        await _seed("env-r1", "run-1")
+        recorder.seen.clear()
+        rep = await reap_by_label_async(target, "run-1", auth_token=cfg.auth_token)
+        assert rep.deleted == ("env-r1",)
+        methods = {m for m, _ in recorder.seen}
+        assert "/ateenv.v1alpha.EnvironmentService/GetServerInfo" in methods
+        assert "/ateenv.v1alpha.EnvironmentService/ListEnvironments" in methods
+        assert "/ateenv.v1alpha.EnvironmentService/DeleteEnvironment" in methods
+        assert all(vals == ["Bearer reap-secret"] for _, vals in recorder.seen), recorder.seen
+
+        recorder.seen.clear()
+        ver = await verify_by_label_async(target, "run-1", auth_token=cfg.auth_token)
+        assert ver.checked == 0
+        methods = {m for m, _ in recorder.seen}
+        assert "/ateenv.v1alpha.EnvironmentService/GetServerInfo" in methods
+        assert "/ateenv.v1alpha.EnvironmentService/ListEnvironments" in methods
+        assert all(vals == ["Bearer reap-secret"] for _, vals in recorder.seen), recorder.seen
+
+        await _seed("env-o1", "orphan-run")
+        recorder.seen.clear()
+        orep = await reap_orphans_async(
+            target, alive_runs=["live-run"], min_age_s=0.0, auth_token=cfg.auth_token
+        )
+        assert orep.deleted == ("env-o1",)
+        methods = {m for m, _ in recorder.seen}
+        assert "/ateenv.v1alpha.EnvironmentService/GetServerInfo" in methods
+        assert "/ateenv.v1alpha.EnvironmentService/ListEnvironments" in methods
+        assert "/ateenv.v1alpha.EnvironmentService/DeleteEnvironment" in methods
+        assert all(vals == ["Bearer reap-secret"] for _, vals in recorder.seen), recorder.seen
+
+        # Sync wrappers forward SecretStr the same way.
+        await _seed("env-r2", "run-2")
+        recorder.seen.clear()
+        srep = await asyncio.to_thread(reap_by_label, target, "run-2", auth_token=cfg.auth_token)
+        assert srep.deleted == ("env-r2",)
+        assert recorder.seen and all(vals == ["Bearer reap-secret"] for _, vals in recorder.seen), recorder.seen
+
+        recorder.seen.clear()
+        sver = await asyncio.to_thread(verify_by_label, target, "run-2", auth_token=cfg.auth_token)
+        assert sver.checked == 0
+        assert recorder.seen and all(vals == ["Bearer reap-secret"] for _, vals in recorder.seen), recorder.seen
+
+        await _seed("env-o2", "orphan-run-2")
+        recorder.seen.clear()
+        sorep = await asyncio.to_thread(
+            reap_orphans,
+            target,
+            alive_runs=["live-run"],
+            min_age_s=0.0,
+            auth_token=cfg.auth_token,
+        )
+        assert sorep.deleted == ("env-o2",)
+        assert recorder.seen and all(vals == ["Bearer reap-secret"] for _, vals in recorder.seen), recorder.seen
+
+        # SecretStr("") opts out of auth env vars across async and sync helpers.
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "env-tok")
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tmp_path / "missing"))
+        for call in (
+            lambda: reap_by_label_async(target, "run-2", auth_token=SecretStr("")),
+            lambda: verify_by_label_async(target, "run-2", auth_token=SecretStr("")),
+            lambda: reap_orphans_async(target, alive_runs=["live-run"], auth_token=SecretStr("")),
+            lambda: asyncio.to_thread(reap_by_label, target, "run-2", auth_token=SecretStr("")),
+            lambda: asyncio.to_thread(verify_by_label, target, "run-2", auth_token=SecretStr("")),
+            lambda: asyncio.to_thread(
+                reap_orphans, target, alive_runs=["live-run"], auth_token=SecretStr("")
+            ),
+        ):
+            recorder.seen.clear()
+            await call()
+            assert recorder.seen and all(vals == [] for _, vals in recorder.seen), recorder.seen
+
+        # Combining SecretStr (non-empty or empty) or a bad type with an existing Client still raises ValidationError.
+        for tok in (SecretStr("tok"), SecretStr(""), 123):
+            for call in (
+                lambda t=tok: reap_by_label_async(seed_client, "run-2", auth_token=t),
+                lambda t=tok: verify_by_label_async(seed_client, "run-2", auth_token=t),
+                lambda t=tok: reap_orphans_async(seed_client, alive_runs=["live-run"], auth_token=t),
+            ):
+                with pytest.raises(ValidationError, match="existing Client"):
+                    await call()
+
+        # Invalid auth_token types raise TypeError before creating a channel or sending RPCs,
+        # without leaking the value.
+        monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+        monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+        _forbid_channel_creation(monkeypatch)
+        recorder.seen.clear()
+        for label, bad, leaked, expected_type in _invalid_auth_tokens():
+            for call in (
+                lambda b=bad: reap_by_label_async(target, "run-2", auth_token=b),  # type: ignore[arg-type]
+                lambda b=bad: verify_by_label_async(target, "run-2", auth_token=b),  # type: ignore[arg-type]
+                lambda b=bad: reap_orphans_async(target, alive_runs=["live-run"], auth_token=b),  # type: ignore[arg-type]
+                lambda b=bad: asyncio.to_thread(reap_by_label, target, "run-2", auth_token=b),  # type: ignore[arg-type]
+                lambda b=bad: asyncio.to_thread(verify_by_label, target, "run-2", auth_token=b),  # type: ignore[arg-type]
+                lambda b=bad: asyncio.to_thread(reap_orphans, target, alive_runs=["live-run"], auth_token=b),  # type: ignore[arg-type]
+            ):
+                with pytest.raises(TypeError) as exc_info:
+                    await call()
+                msg = str(exc_info.value)
+                assert "auth_token" in msg, f"{label}: {msg}"
+                if expected_type is not None:
+                    assert expected_type in msg, f"{label}: {msg}"
+                if leaked is not None:
+                    assert leaked not in msg, f"{label} leaked token value: {msg}"
+        assert recorder.seen == []
+    finally:
+        await seed_client.close()
         await server.stop(None)

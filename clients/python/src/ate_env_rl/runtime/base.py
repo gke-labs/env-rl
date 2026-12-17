@@ -127,5 +127,17 @@ class RuntimeGuestHook(ABC):
         import asyncio
         return await asyncio.to_thread(self.check_egress, hostnames, timeout=timeout)
 
+    def is_alive(self, timeout: float | timedelta | None = None) -> bool:
+        """Return whether the sandbox is still usable without running a command (FL-89).
+
+        Defaults to True so a runtime without a liveness check does not read as dead.
+        """
+        return True
+
+    async def is_alive_async(self, timeout: float | timedelta | None = None) -> bool:
+        """Asynchronously return whether the sandbox is still usable (FL-89)."""
+        import asyncio
+        return await asyncio.to_thread(self.is_alive, timeout=timeout)
+
     def close(self) -> None:
         """Release client-side resources (connections, channels). Idempotent."""

@@ -7,6 +7,64 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `integrations/uni-agent/scripts/resolve_images.sh` and
+  `benchmarking/swebench/mirror-images.sh` now share
+  `hack/util/crane-mirror.sh` to mint one `gcloud` OAuth token into a private
+  temporary `DOCKER_CONFIG` for target Google registries (refreshed every
+  `CRANE_TOKEN_TTL` seconds and on HTTP 401, stripping `gcloud` helpers to avoid
+  concurrent `docker-credential-gcloud` races) and retry transient `crane`
+  errors with exponential backoff (`CRANE_MAX_ATTEMPTS`, `CRANE_RETRY_BASE_SEC`).
+  `resolve_images.sh` adds `MIRROR_SOURCE_PREFIX` (preserving original trimmed
+  references as keys in `OUT_JSON`) and skip-if-present digest checks across
+  multi-repository lists in `MODE=mirror`, deduplicates inputs in `proxy` and
+  `mirror` modes while preserving order, writes `OUT_JSON` atomically in all
+  modes, and checkpoints `OUT_JSON` every `CHECKPOINT_INTERVAL` resolved images
+  and on `INT`/`TERM` in `mirror` and `proxy` modes (#260, issue #227).
+- `integrations/openhands/hack/setup.sh`: single-command OpenHands setup helper
+  that builds and pushes `integrations/openhands/layer` (with `--layer-repo`,
+  defaulting to `linux/amd64,linux/arm64` and supporting single-arch
+  `--platform linux/amd64` or `linux/arm64`) or reuses an existing digest-pinned
+  image (`--layer-image`), reads the session key from `OH_SESSION_KEY` or
+  `--session-key-file`, and registers (or prints with `--print-manifest`) the
+  `oh-agent-server` base `ActorTemplate` via `ate-env manifest template` and
+  `kubectl-ate`. Decision D-5 (no published layer image) is unchanged
+  (`docs/plans/openhands/acceptance-criteria.md`, OH-32 to OH-36; Ref #230).
+- `clients/python`: fleet liveness checks, identity tracking, and lost-sandbox
+  detection (`SandboxHandle.is_alive`, `SandboxHandle.is_alive_async`,
+  `RuntimeGuestHook.is_alive` / `is_alive_async`,
+  `SubstrateEnvClientRuntime.is_alive` / `is_alive_async`,
+  `MockBackendDriver.lose`, `MockBackendDriver.replace`). `SandboxFleet.acquire`
+  and `AsyncSandboxFleet.acquire` on Substrate probe once (10 s deadline) to
+  record the sandbox's initial identity without waking suspended sandboxes, and
+  successful guest calls run one coalesced fill probe until a probe answers
+  `GUEST_PROBE_REACHABLE`. Failed guest calls hitting `SandboxUnavailableError`
+  or `ProcessLostError` probe once via `lost_sandbox_error` and raise
+  `SandboxLostError` from the first error when the sandbox is confirmed lost;
+  after any automatic probe gets `UNIMPLEMENTED`, the runtime stops automatic probes while explicit `is_alive`
+  calls still probe. Recycling a handle after `is_alive` / `is_alive_async`
+  returns `False` deletes the sandbox instead of pooling it (sticky for the
+  handle's lifetime). `classify_fault` maps `SandboxLostError(reason="crashed")`
+  in `during_episode` to `(tier3_during_episode, sandbox_crash)` (extending
+  `AC-26.2`), `format_fault_detail` emits allowlisted `reason=<reason>`, and the
+  R2E-Gym adapter latches `SandboxLostError` of any reason
+  (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-89 to FL-99;
+  `docs/plans/ate-env-api/acceptance-criteria.md`, AE-33;
+  `docs/plans/telemetry/acceptance-criteria.md`, AC-26.2; Ref #140).
+- Harbor provider (`integrations/harbor`): `start` runs a best-effort 10 s
+  liveness probe after readiness (outside `create_timeout_sec`) so `Env` records
+  the sandbox's `uid` and guest boot ID. If that probe fails, the first later
+  probe records the identity instead. `await AteEnvEnvironment.lost(timeout=10.0)`
+  delegates to `lost_sandbox_error` without waking a suspended sandbox. It
+  returns `SandboxLostError` (`reason`, `crash_reason`) when the sandbox is
+  lost, and `None` when it is alive, on a transient probe failure, or before
+  `start` and after `stop` (with no RPC). Permanent client errors
+  (`UNIMPLEMENTED`, `UNAUTHENTICATED`, `PermissionDeniedError`,
+  `FailedPreconditionError`, `InvalidArgumentError`, and other non-transient
+  errors) raise `SandboxProtocolError`. Cancellation and invalid `timeout`
+  values propagate unchanged. The provider's raised error classes and Harbor
+  0.26 `override_error_policy` names stay unchanged, and it never raises
+  `SandboxLostError` (`docs/plans/harbor/acceptance-criteria.md`, HB-55 to
+  HB-57; Ref #140).
 - `ate-env-api` serves `ProbeEnvironment`, which reports whether the guest of an
   environment answers and returns an identity (the actor `uid` and a guest boot
   ID) without resuming a suspended environment (unless a suspend races between
@@ -621,6 +679,34 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `clients/python`: guest calls on a Substrate `SandboxHandle` /
+  `SubstrateEnvClientRuntime` (`exec`, `exec_async`, `write_file`,
+  `write_file_async`, `read_file_bytes`, `read_file_bytes_async`, and
+  `initialize` with a script) now raise `SandboxLostError` (`reason="crashed"`,
+  a subclass of `SandboxUnavailableError`) instead of `SandboxStartError` when
+  the environment crashes, chaining the original `SandboxStartError` as
+  `__cause__` and probing once (10 s deadline) to populate `crash_reason`.
+  Direct `Env` and `Client` calls and `acquire` still raise `SandboxStartError`
+  (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-93; Ref #140).
+- `integrations/uni-agent` (breaking for callers catching `SandboxStartError`
+  after `start`): `AteEnvSandbox.is_alive()` calls `Env.is_alive(timeout=10.0)`
+  instead of reading actor status alone. It detects a dead guest behind a
+  `RUNNING` actor and a replaced or restarted sandbox without waking a
+  suspended environment. On `Unimplemented`, it falls back to reading status
+  with the same 10 s deadline. `AteEnvSandbox.start()` probes once with a 10 s
+  deadline after readiness succeeds and after releasing the startup slot,
+  outside `start_wait_s`, so `SANDBOX_STARTUP_TIMEOUT` must cover `start_wait_s`
+  plus 10 s. On post-start `exec`, `AteEnvShell.run`, `read_file`,
+  `write_file`, `upload_file`, and `download_file`, `SandboxUnavailableError`
+  (after retries) and a lost-process `CommandStartError` on an output stream
+  probe once with `lost_sandbox_error` and raise `SandboxLostError` when the
+  sandbox is lost. Transient and permanent probe errors keep the first error
+  unchanged. A crashed environment (`ate-env-start-failure: crashed`) after
+  `start` raises `SandboxLostError(reason="crashed")` with `crash_reason` from
+  one probe instead of `SandboxStartError`. `start()` keeps `SandboxStartError`
+  and sends no lost-sandbox probe. To upgrade, update callers that catch
+  `SandboxStartError` for a crash after `start` to catch `SandboxLostError`
+  (`docs/plans/uni-agent/acceptance-criteria.md`, `UA-7` to `UA-11`, Ref #140).
 - Built against Agent Substrate `v1.1.0` (`16a64bfc`, released 2026-12-15), from
   `v1.0.0` (`b34fbee7`), and updated `make check-substrate-head` to track
   `release-1.1` by default (`ARGS=main` checks upstream `main`). Upgrading also
@@ -1825,6 +1911,16 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `clients/python`: `Client`, `SubstrateBackendDriver`, and the `reap_by_label`,
+  `reap_orphans`, and `verify_by_label` helpers (sync and async) now unwrap
+  `ate_env_rl.config.SecretStr` bearer tokens (such as `FleetConfig.auth_token`)
+  instead of sending `Bearer **********`, and `SubstrateBackendDriver` stores
+  the unwrapped `str` on `auth_token`. `SecretStr("")` opts out of
+  `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` like `""`, and
+  other non-`None`, non-`str` `auth_token` values (including foreign `SecretStr`
+  types or a `SecretStr` whose `get_secret_value()` does not return a `str`) now
+  raise `TypeError` without including the value in the error message
+  (docs/plans/caller-auth/acceptance-criteria.md, CA-51, Ref #226).
 - `clients/python`: simultaneous `SIGINT` signals to `ate-env-fleet` now cancel
   in-flight RPCs, print `ate-env-fleet verify` guidance on stderr, and exit
   `130` without stalling in shutdown or printing teardown tracebacks; repeated

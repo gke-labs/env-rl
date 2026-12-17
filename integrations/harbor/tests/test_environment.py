@@ -27,6 +27,7 @@ import shutil
 import stat
 import tarfile
 import time
+from datetime import timedelta
 from pathlib import Path
 
 import grpc
@@ -43,10 +44,12 @@ from ate_env_rl import (
     PermissionDeniedError,
     ProcessExitedError,
     RpcError,
+    SandboxLostError,
     SandboxProtocolError,
     SandboxStartError,
     SandboxUnavailableError,
 )
+from ate_env_rl._gen.ateenv.v1alpha import env_pb2
 from ate_env_rl.types import ShellResult
 from harbor.environments.base import BaseEnvironment
 from harbor.models.task.config import EnvironmentConfig
@@ -58,7 +61,16 @@ from ate_env_harbor import AteEnvEnvironment, parse_worker_selector
 from ate_env_harbor.environment import RECORD_FILE, WHOAMI_COMMAND, pack_dir_as_root
 
 from .conftest import ALPINE, docker_available
-from .fakes import CRASHED, DELETING, DockerExecutor, FakeState, serve
+from .fakes import (
+    CRASHED,
+    DELETING,
+    PAUSED,
+    RUNNING,
+    SUSPENDED,
+    DockerExecutor,
+    FakeState,
+    serve,
+)
 
 
 def commands(fake) -> list[str]:
@@ -2560,3 +2572,409 @@ def test_hb48_guest_process_start_regex_matches_tracker_go(make_env):
     quota_mapped = env._map_env_error(RpcError("quota exceeded", grpc.StatusCode.RESOURCE_EXHAUSTED))
     assert type(quota_mapped) is SandboxProtocolError
     assert quota_mapped.retryable is False
+
+
+# ---------------------------------------------------------------------------
+# Liveness (HB-55, HB-56)
+# ---------------------------------------------------------------------------
+
+
+async def test_hb55_start_records_identity(fake, make_env):
+    """HB-55: start probes once after _wait_ready with a 10 s deadline outside create_timeout_sec."""
+    env = make_env(create_timeout_sec=1.0)
+    await env.start(force_build=False)
+    try:
+        assert len(fake.state.probe_calls) == 1
+        call = fake.state.probe_calls[0]
+        assert call["id"] == env.env_id
+        assert call["atespace"] == "ate-env"
+        assert call["deadline"] is not None
+        assert 5.0 < call["deadline"] <= 10.5
+        assert "true" in call["execs_seen"]
+        assert WHOAMI_COMMAND not in call["execs_seen"]
+
+        # Identity from start detects a cold boot (guest_boot_id change) immediately.
+        orig_boot = fake.state.envs[env.env_id]["guest_boot_id"]
+        fake.state.envs[env.env_id]["guest_boot_id"] = "deadbeef" * 4
+        restarted = await env.lost()
+        assert type(restarted) is SandboxLostError
+        assert restarted.reason == "restarted"
+        assert restarted.crash_reason == ""
+
+        # Identity from start detects a replacement (uid change) immediately.
+        fake.state.envs[env.env_id]["guest_boot_id"] = orig_boot
+        fake.state.envs[env.env_id]["uid"] = "uid-replaced"
+        replaced = await env.lost()
+        assert type(replaced) is SandboxLostError
+        assert replaced.reason == "replaced"
+        assert replaced.crash_reason == ""
+    finally:
+        await env.stop(delete=True)
+
+    # Probe runs outside create_timeout_sec: a probe slower than create_timeout_sec still succeeds.
+    fake.state.probe_delay = 0.6
+    env2 = make_env(create_timeout_sec=0.4)
+    try:
+        t0 = time.monotonic()
+        await env2.start(force_build=False)
+        assert time.monotonic() - t0 >= 0.55
+        probe_call = fake.state.probe_calls[-1]
+        assert probe_call["id"] == env2.env_id
+        assert probe_call["deadline"] is not None
+        assert 5.0 < probe_call["deadline"] <= 10.5
+        fake.state.probe_delay = 0.0
+        fake.state.envs[env2.env_id]["uid"] = "uid-replaced-2"
+        replaced2 = await env2.lost()
+        assert type(replaced2) is SandboxLostError
+        assert replaced2.reason == "replaced"
+    finally:
+        fake.state.probe_delay = 0.0
+        await env2.stop(delete=True)
+
+    # When _wait_ready fails, no identity probe runs.
+    calls_before = len(fake.state.probe_calls)
+    fake.state.unavailable_calls = 10**6
+    env3 = make_env(create_timeout_sec=0.3)
+    try:
+        with pytest.raises(TimeoutError):
+            await env3.start(force_build=False)
+        assert len(fake.state.probe_calls) == calls_before
+    finally:
+        fake.state.unavailable_calls = 0
+
+
+async def test_hb55_start_ignores_probe_failure(fake, make_env, caplog):
+    """HB-55: a failed start probe does not fail start, and the first later probe records identity."""
+    for code, msg in (
+        (grpc.StatusCode.UNAVAILABLE, "probe unavailable"),
+        (grpc.StatusCode.DEADLINE_EXCEEDED, "probe timed out"),
+        (grpc.StatusCode.UNIMPLEMENTED, "older server"),
+        (grpc.StatusCode.INTERNAL, "probe internal error"),
+        (grpc.StatusCode.PERMISSION_DENIED, "probe denied"),
+    ):
+        calls_before = len(fake.state.probe_calls)
+        fake.state.probe_errors = [(code, msg)]
+        env = make_env()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            await env.start(force_build=False)
+        probe_warnings = [
+            r for r in caplog.records if r.levelno == logging.WARNING and "identity probe" in r.message
+        ]
+        if code == grpc.StatusCode.UNIMPLEMENTED:
+            assert len(probe_warnings) == 1
+        else:
+            assert probe_warnings == []
+        try:
+            assert len(fake.state.probe_calls) == calls_before + 1
+            assert env.env_id in fake.state.envs
+            assert (env.trial_paths.trial_dir / RECORD_FILE).exists()
+
+            # First later probe succeeds and records the sandbox identity.
+            assert await env.lost() is None
+
+            orig_boot = fake.state.envs[env.env_id]["guest_boot_id"]
+            fake.state.envs[env.env_id]["guest_boot_id"] = "cafebabe" * 4
+            restarted = await env.lost()
+            assert type(restarted) is SandboxLostError
+            assert restarted.reason == "restarted"
+
+            fake.state.envs[env.env_id]["guest_boot_id"] = orig_boot
+            fake.state.envs[env.env_id]["uid"] = "uid-after-first-probe"
+            replaced = await env.lost()
+            assert type(replaced) is SandboxLostError
+            assert replaced.reason == "replaced"
+        finally:
+            await env.stop(delete=True)
+
+    # Task cancellation during the start probe still cancels start and deletes the environment.
+    fake.state.probe_delay = 5.0
+    env_cancel = make_env()
+    calls_before = len(fake.state.probe_calls)
+    task = asyncio.create_task(env_cancel.start(force_build=False))
+    try:
+        while len(fake.state.probe_calls) == calls_before:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert env_cancel._env is None
+        assert env_cancel.env_id in fake.state.deletes
+        assert env_cancel.env_id not in fake.state.envs
+    finally:
+        fake.state.probe_delay = 0.0
+
+
+async def test_hb56_lost_returns_reason(fake, make_env):
+    """HB-56: lost() returns SandboxLostError with reason and crash_reason for every lost case."""
+    env = make_env()
+    await env.start(force_build=False)
+    try:
+        rec = fake.state.envs[env.env_id]
+        orig_uid = rec["uid"]
+        orig_boot = rec["guest_boot_id"]
+
+        # Crashed with crash_reason.
+        rec["status"] = CRASHED
+        rec["crash_reason"] = "oom killed"
+        err = await env.lost()
+        assert type(err) is SandboxLostError
+        assert err.sandbox_id == env.env_id
+        assert err.reason == "crashed"
+        assert err.crash_reason == "oom killed"
+        assert err.retryable is True
+
+        # Crashed with empty crash_reason.
+        rec["crash_reason"] = ""
+        err = await env.lost()
+        assert type(err) is SandboxLostError
+        assert err.reason == "crashed"
+        assert err.crash_reason == ""
+
+        # Deleting status -> deleted.
+        rec["status"] = DELETING
+        err = await env.lost()
+        assert type(err) is SandboxLostError
+        assert err.sandbox_id == env.env_id
+        assert err.reason == "deleted"
+        assert err.crash_reason == ""
+
+        # Running with unreachable guest -> unreachable.
+        rec["status"] = RUNNING
+        fake.state.probe_guest[env.env_id] = env_pb2.GUEST_PROBE_UNREACHABLE
+        err = await env.lost()
+        assert type(err) is SandboxLostError
+        assert err.sandbox_id == env.env_id
+        assert err.reason == "unreachable"
+        assert err.crash_reason == ""
+        fake.state.probe_guest.pop(env.env_id, None)
+
+        # Guest boot ID changed (same uid) -> restarted.
+        rec["guest_boot_id"] = "11223344" * 4
+        err = await env.lost()
+        assert type(err) is SandboxLostError
+        assert err.sandbox_id == env.env_id
+        assert err.reason == "restarted"
+        assert err.crash_reason == ""
+        rec["guest_boot_id"] = orig_boot
+
+        # UID changed -> replaced (even if the replacement actor is crashed).
+        rec["uid"] = "uid-replacement"
+        err = await env.lost()
+        assert type(err) is SandboxLostError
+        assert err.sandbox_id == env.env_id
+        assert err.reason == "replaced"
+        assert err.crash_reason == ""
+
+        rec["status"] = CRASHED
+        rec["crash_reason"] = "replacement crashed"
+        err = await env.lost()
+        assert type(err) is SandboxLostError
+        assert err.reason == "replaced"
+        assert err.crash_reason == ""
+
+        # Restore healthy state and verify default and explicit timeouts reach gRPC.
+        rec["uid"] = orig_uid
+        rec["status"] = RUNNING
+        rec["crash_reason"] = ""
+        fake.state.probe_calls.clear()
+        assert await env.lost() is None
+        assert await env.lost(25.0) is None
+        assert await env.lost(timeout=timedelta(seconds=35)) is None
+        assert await env.lost(timeout=None) is None
+        dl_default, dl_sec, dl_td, dl_none = [c["deadline"] for c in fake.state.probe_calls]
+        assert dl_default is not None and 5.0 < dl_default <= 10.5
+        assert dl_sec is not None and 20.0 < dl_sec <= 25.5
+        assert dl_td is not None and 30.0 < dl_td <= 35.5
+        assert dl_none is None
+
+        # Environment deleted on server (NotFound) -> deleted.
+        removed = fake.state.envs.pop(env.env_id)
+        await removed["executor"].close()
+        err = await env.lost()
+        assert type(err) is SandboxLostError
+        assert err.sandbox_id == env.env_id
+        assert err.reason == "deleted"
+        assert err.crash_reason == ""
+    finally:
+        await env.stop(delete=True)
+
+
+async def test_hb56_lost_none_when_alive_or_suspended(fake, make_env):
+    """HB-56: lost() returns None when alive or suspended while started, and does not wake it."""
+    env = make_env()
+    await env.start(force_build=False)
+    try:
+        assert await env.lost() is None
+
+        wakes_before = fake.state.wakes
+        for status in (
+            SUSPENDED,
+            PAUSED,
+            env_pb2.ENVIRONMENT_STATUS_RESUMING,
+            env_pb2.ENVIRONMENT_STATUS_SUSPENDING,
+            env_pb2.ENVIRONMENT_STATUS_UNSPECIFIED,
+        ):
+            fake.state.envs[env.env_id]["status"] = status
+            assert await env.lost() is None
+            assert fake.state.envs[env.env_id]["status"] == status
+            assert fake.state.wakes == wakes_before
+
+        # Resuming with the same identity still reads as alive.
+        fake.state.envs[env.env_id]["status"] = RUNNING
+        assert await env.lost() is None
+    finally:
+        await env.stop(delete=True)
+
+
+async def test_hb56_lost_none_on_probe_failure(fake, make_env):
+    """HB-56: transient probe failures (AE-33) return None."""
+    env = make_env()
+    await env.start(force_build=False)
+    try:
+        for code in (
+            grpc.StatusCode.UNAVAILABLE,
+            grpc.StatusCode.DEADLINE_EXCEEDED,
+            grpc.StatusCode.INTERNAL,
+            grpc.StatusCode.ABORTED,
+            grpc.StatusCode.RESOURCE_EXHAUSTED,
+        ):
+            fake.state.probe_error = (code, f"injected {code.name}")
+            assert await env.lost() is None
+
+        # After the fault clears, lost() reports real sandbox state again.
+        fake.state.probe_error = None
+        assert await env.lost() is None
+        fake.state.envs[env.env_id]["status"] = CRASHED
+        fake.state.envs[env.env_id]["crash_reason"] = "segfault"
+        err = await env.lost()
+        assert type(err) is SandboxLostError
+        assert err.reason == "crashed"
+        assert err.crash_reason == "segfault"
+    finally:
+        fake.state.probe_error = None
+        await env.stop(delete=True)
+
+
+async def test_hb56_lost_none_when_not_started(fake, make_env):
+    """HB-56: lost() returns None with no RPC before start and after stop."""
+    env = make_env()
+    assert await env.lost() is None
+    assert fake.state.probe_calls == []
+
+    # Invalid timeout still raises before start and makes no call.
+    with pytest.raises(ValueError, match="timeout"):
+        await env.lost(timeout=-1)
+    with pytest.raises(TypeError, match="timeout"):
+        await env.lost(timeout="10")
+    assert fake.state.probe_calls == []
+
+    # After stop(delete=True), lost() returns None and makes no call.
+    await env.start(force_build=False)
+    await env.stop(delete=True)
+    calls_after_delete = len(fake.state.probe_calls)
+    assert await env.lost() is None
+    assert len(fake.state.probe_calls) == calls_after_delete
+
+    # After stop(delete=False), lost() returns None and makes no call.
+    env2 = make_env()
+    await env2.start(force_build=False)
+    await env2.stop(delete=False)
+    calls_after_suspend = len(fake.state.probe_calls)
+    assert await env2.lost() is None
+    assert len(fake.state.probe_calls) == calls_after_suspend
+
+    # Invalid timeout still raises after stop and makes no call.
+    with pytest.raises(ValueError, match="timeout"):
+        await env2.lost(timeout=float("nan"))
+    with pytest.raises(TypeError, match="timeout"):
+        await env2.lost(timeout=True)
+    assert len(fake.state.probe_calls) == calls_after_suspend
+
+
+async def test_hb56_lost_unimplemented_raises(fake, make_env):
+    """HB-56: UNIMPLEMENTED raises SandboxProtocolError; cancel and bad timeout propagate."""
+    env = make_env()
+    await env.start(force_build=False)
+    try:
+        # Server without ProbeEnvironment raises SandboxProtocolError.
+        fake.state.probe_unimplemented = True
+        with pytest.raises(SandboxProtocolError) as exc_info:
+            await env.lost()
+        err = exc_info.value
+        assert type(err) is SandboxProtocolError
+        assert err.retryable is False
+        assert err.sandbox_id == env.env_id
+        assert err.status == "grpc UNIMPLEMENTED"
+        assert isinstance(err.__cause__, RpcError)
+        assert err.__cause__.code == grpc.StatusCode.UNIMPLEMENTED
+        fake.state.probe_unimplemented = False
+
+        # Bad timeout values raise before sending any RPC.
+        calls_before = len(fake.state.probe_calls)
+        for bad, exc_type in (
+            (-1, ValueError),
+            (-0.5, ValueError),
+            (float("nan"), ValueError),
+            (float("-inf"), ValueError),
+            (timedelta(seconds=-1), ValueError),
+            ("10", TypeError),
+            (True, TypeError),
+        ):
+            with pytest.raises(exc_type, match="timeout"):
+                await env.lost(timeout=bad)  # type: ignore[arg-type]
+        assert len(fake.state.probe_calls) == calls_before
+
+        # Task cancellation propagates CancelledError.
+        fake.state.probe_delay = 5.0
+        task = asyncio.create_task(env.lost(timeout=10.0))
+        while len(fake.state.probe_calls) == calls_before:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        fake.state.probe_unimplemented = False
+        fake.state.probe_delay = 0.0
+        await env.stop(delete=True)
+
+
+async def test_hb56_lost_permission_denied_raises(fake, make_env):
+    """HB-56: permanent client errors from the probe raise SandboxProtocolError."""
+    env = make_env()
+    await env.start(force_build=False)
+    try:
+        # Even when the sandbox is crashed, a permanent refusal raises instead of returning None.
+        fake.state.envs[env.env_id]["status"] = CRASHED
+        fake.state.envs[env.env_id]["crash_reason"] = "oom killed"
+        for code, msg, cause_type, expected_status in (
+            (grpc.StatusCode.PERMISSION_DENIED, "probe denied", PermissionDeniedError, None),
+            (
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "invalid state",
+                FailedPreconditionError,
+                None,
+            ),
+            (
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "process has exited",
+                ProcessExitedError,
+                None,
+            ),
+            (grpc.StatusCode.INVALID_ARGUMENT, "bad id", InvalidArgumentError, None),
+            (grpc.StatusCode.UNAUTHENTICATED, "bad token", RpcError, "grpc UNAUTHENTICATED"),
+            (grpc.StatusCode.DATA_LOSS, "corrupt state", RpcError, "grpc DATA_LOSS"),
+        ):
+            fake.state.probe_error = (code, msg)
+            with pytest.raises(SandboxProtocolError) as exc_info:
+                await env.lost()
+            err = exc_info.value
+            assert type(err) is SandboxProtocolError
+            assert err.retryable is False
+            assert err.sandbox_id == env.env_id
+            assert err.status == expected_status
+            assert type(err.__cause__) is cause_type
+    finally:
+        fake.state.probe_error = None
+        await env.stop(delete=True)
+

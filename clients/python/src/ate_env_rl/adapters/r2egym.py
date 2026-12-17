@@ -66,6 +66,7 @@ from typing import TYPE_CHECKING, Any
 from ate_env_rl.errors import (
     START_FAILURE_CRASHED,
     InfrastructureError,
+    SandboxLostError,
     SandboxStartError,
 )
 from ate_env_rl.types import EgressPolicy
@@ -316,9 +317,14 @@ def _build_classes() -> tuple[type, type]:
             # TX-13 latches crashed environments (retryable on a fresh sandbox)
             # and every retryable == False InfrastructureError (including
             # CommandStartError and SandboxProtocolError) so the episode stops
-            # issuing calls on this runtime. Trainers classify per-call errors
-            # separately from lost-sandbox faults.
-            if (isinstance(err, SandboxStartError) and err.reason == START_FAILURE_CRASHED) or not err.retryable:
+            # issuing calls on this runtime. FL-94 also latches SandboxLostError
+            # of any reason. Trainers classify per-call errors separately from
+            # lost-sandbox faults.
+            if (
+                isinstance(err, SandboxLostError)
+                or (isinstance(err, SandboxStartError) and err.reason == START_FAILURE_CRASHED)
+                or not err.retryable
+            ):
                 self._fatal_error = err
                 self._fatal_tb = err.__traceback__
 

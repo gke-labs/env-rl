@@ -46,6 +46,7 @@ from ate_env_rl.errors import (
     ProcessExitedError,
     ProcessLostError,
     RpcError,
+    SandboxLostError,
     SandboxProtocolError,
     SandboxStartError,
     SandboxUnavailableError,
@@ -782,8 +783,10 @@ async def test_fl58_recycle_deletes_when_suspend_would_succeed(
                 "guest crashed",
                 START_FAILURE_CRASHED,
             )
-            with pytest.raises(SandboxStartError):
+            with pytest.raises(SandboxLostError) as exc_start:
                 h_start.exec("echo hi")
+            assert exc_start.value.reason == START_FAILURE_CRASHED
+            assert isinstance(exc_start.value.__cause__, SandboxStartError)
             assert (
                 fakes.environments.environments[("ate-env", h_start.sandbox_id)].status
                 == env_pb2.ENVIRONMENT_STATUS_RUNNING
@@ -1041,8 +1044,10 @@ async def test_fl58_failed_delete_keeps_actor_owned_for_reap(
                 "guest crashed",
                 START_FAILURE_CRASHED,
             )
-            with pytest.raises(SandboxStartError):
+            with pytest.raises(SandboxLostError) as exc_h2:
                 h2.exec("echo hi")
+            assert exc_h2.value.reason == START_FAILURE_CRASHED
+            assert isinstance(exc_h2.value.__cause__, SandboxStartError)
             fakes.processes.start_failure = None
 
             calls2, real_delete2 = _failing_delete(

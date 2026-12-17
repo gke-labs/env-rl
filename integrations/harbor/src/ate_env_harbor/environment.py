@@ -38,6 +38,7 @@ import stat
 import tarfile
 import time
 from collections.abc import Mapping
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -58,13 +59,19 @@ from ate_env_rl import (
     Ports,
     ProcessExitedError,
     RpcError,
+    SandboxLostError,
+    SandboxProtocolError,
     SandboxStartError,
     SandboxUnavailableError,
     ShellResult,
     TlsPassthroughRule,
 )
+from ate_env_rl.client import _grpc_timeout
 from ate_env_rl.errors import START_FAILURE_CRASHED
-from ate_env_rl.runtime.substrate_env_client import guest_infra_error
+from ate_env_rl.runtime.substrate_env_client import (
+    guest_infra_error,
+    lost_sandbox_error,
+)
 from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.capabilities import (
     EnvironmentCapabilities,
@@ -170,6 +177,8 @@ _GUEST_PROCESS_CAP_RE = re.compile(r"^maximum concurrent processes limit reached
 _STATE_CHECK_INTERVAL = 5.0
 # Bound on one control-plane env.info() lookup during readiness wait and suspend error confirmation.
 _STATE_LOOKUP_TIMEOUT = 5.0
+# Deadline of the identity probe at start (HB-55) and default deadline of lost() (HB-56).
+_LIVENESS_PROBE_TIMEOUT = 10.0
 # gRPC statuses a guest call answers with while the actor is still coming up.
 _RETRY_CODES = frozenset(
     {
@@ -499,6 +508,7 @@ class AteEnvEnvironment(BaseEnvironment):
         try:
             env = await self._create(client, image, egress_policy)
             await self._wait_ready(env, deadline)
+            await self._probe_identity(env)
             if self._dynamic_network_policy and egress_policy is None:
                 # HB-43: the server default applied. SetEnvironmentEgressPolicy
                 # needs explicit rules, thus a switch back to public writes these.
@@ -709,6 +719,20 @@ class AteEnvEnvironment(BaseEnvironment):
                 await maybe_check_state(last)
             await asyncio.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
 
+    async def _probe_identity(self, env: Env) -> None:
+        """HB-55: probe once after readiness so Env records uid and guest boot ID."""
+        try:
+            await env.probe(timeout=_LIVENESS_PROBE_TIMEOUT)
+        except RpcError as exc:
+            if exc.code == grpc.StatusCode.UNIMPLEMENTED:
+                self.logger.warning(
+                    "identity probe after readiness is unsupported by server: %s", exc
+                )
+                return
+            self.logger.debug("identity probe failed after readiness: %s", exc)
+        except Exception as exc:  # noqa: BLE001 - best-effort identity capture (HB-55)
+            self.logger.debug("identity probe failed after readiness: %s", exc)
+
     async def _probe_user(self, env: Env) -> None:
         try:
             result = await self._run_shell(env, WHOAMI_COMMAND, timeout=30)
@@ -871,6 +895,45 @@ class AteEnvEnvironment(BaseEnvironment):
             self._api_url,
             self._atespace,
         )
+
+    async def lost(
+        self, timeout: float | timedelta | None = _LIVENESS_PROBE_TIMEOUT
+    ) -> SandboxLostError | None:
+        """Probe once without waking and return why the sandbox is lost, or None (HB-56).
+
+        Validates ``timeout`` (seconds, ``timedelta``, or ``None``) with
+        ``_grpc_timeout`` first, so invalid values raise ``TypeError`` or
+        ``ValueError`` before ``start`` and after ``stop``. A ``timeout`` of
+        ``0`` sends a zero gRPC deadline, which expires with
+        ``DEADLINE_EXCEEDED`` and returns ``None``.
+
+        With a valid ``timeout``, returns ``None`` with no call before ``start``
+        and after ``stop``. Otherwise returns what ``lost_sandbox_error``
+        (AE-33) returns: a ``SandboxLostError`` with ``reason`` and
+        ``crash_reason`` when the sandbox is crashed, deleted, unreachable,
+        replaced, or restarted, and ``None`` when it is alive (including
+        suspended while started, without waking it) or when the probe fails
+        transiently. Raises ``SandboxProtocolError`` for ``UNIMPLEMENTED`` and
+        any other permanent client error that ``lost_sandbox_error`` raises
+        (``PermissionDeniedError``, ``FailedPreconditionError``,
+        ``InvalidArgumentError``, ``UNAUTHENTICATED``, or another non-transient
+        error). Propagates ``asyncio.CancelledError`` unchanged.
+        """
+        _grpc_timeout(timeout)
+        env = self._env
+        if env is None:
+            return None
+        try:
+            return await lost_sandbox_error(env, timeout=timeout)
+        except EnvError as exc:
+            mapped = guest_infra_error(exc, self._env_id)
+            if not isinstance(mapped, SandboxProtocolError):
+                mapped = SandboxProtocolError(
+                    str(exc), sandbox_id=self._env_id, status=mapped.status
+                )
+            if mapped is exc:
+                raise
+            raise mapped from exc
 
     async def attach(self) -> None:
         raise RuntimeError(

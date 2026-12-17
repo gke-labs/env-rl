@@ -40,6 +40,7 @@ from .faults import FAULT_PHASE_BEFORE_EPISODE, FAULT_PHASE_DURING_EPISODE
 from .fleet import SandboxFleet, _egress_kwargs, _report, _skipped_checks, _wait_args
 from .handle import SandboxHandle
 from .observability import Observer, RunReport, repo_family
+from .runtime.substrate_env_client import SubstrateEnvClientRuntime
 from .sources import FieldSpec, TaskSource
 from .telemetry import metrics
 from .telemetry.metrics import status_of
@@ -958,9 +959,21 @@ class AsyncSandboxFleet:
             )
         self._fleet._count_acquire(task_obj)
 
+        runtime = None
         try:
             runtime, data_plane = self._fleet._build_runtime(raw_inst)
-        except Exception:
+            if isinstance(runtime, SubstrateEnvClientRuntime):
+                await runtime._probe_initial_async()
+        except BaseException:
+            if runtime is not None:
+                try:
+                    await runtime.close_async()
+                except Exception:
+                    logger.warning(
+                        "Failed to close runtime for %s after acquire setup error",
+                        raw_inst.instance_id,
+                        exc_info=True,
+                    )
             try:
                 if hasattr(self.backend, "release_async"):
                     await self.backend.release_async(raw_inst.instance_id, recycle=False)

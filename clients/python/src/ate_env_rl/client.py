@@ -35,7 +35,7 @@ import grpc
 import grpc.aio
 
 from ._gen.ateenv.v1alpha import env_pb2, env_pb2_grpc, guest_pb2_grpc
-from .config import TracerConfig
+from .config import SecretStr, TracerConfig
 from .env import Env
 from .errors import SandboxProtocolError, map_rpc_error
 from .faults import FAULT_PHASE_BEFORE_EPISODE, FAULT_PHASE_DURING_EPISODE
@@ -299,14 +299,43 @@ class _TokenFile:
             return token
 
 
+def _auth_token_type_name(value: object) -> str:
+    cls = type(value)
+    return (
+        f"{cls.__module__}.{cls.__qualname__}"
+        if cls.__name__ == "SecretStr"
+        else cls.__name__
+    )
+
+
+def _unwrap_auth_token(auth_token: str | SecretStr | None) -> str | None:
+    if auth_token is None:
+        return None
+    if isinstance(auth_token, SecretStr):
+        unwrapped = auth_token.get_secret_value()
+        if not isinstance(unwrapped, str):
+            raise TypeError(
+                "ate_env_rl: auth_token.get_secret_value() must return a str, "
+                f"not {_auth_token_type_name(unwrapped)}"
+            )
+        return unwrapped
+    if not isinstance(auth_token, str):
+        raise TypeError(
+            "ate_env_rl: auth_token must be a str or ate_env_rl.config.SecretStr, "
+            f"not {_auth_token_type_name(auth_token)}"
+        )
+    return auth_token
+
+
 def _resolve_auth_token_source(
-    auth_token: str | None,
+    auth_token: str | SecretStr | None,
     auth_token_file: str | os.PathLike[str] | None,
 ) -> Callable[[], str] | None:
     if auth_token is not None and auth_token_file is not None:
         raise ValueError("ate_env_rl: pass either auth_token or auth_token_file, not both")
-    if auth_token is not None:
-        return _static_token(auth_token) if auth_token else None
+    token = _unwrap_auth_token(auth_token)
+    if token is not None:
+        return _static_token(token) if token else None
     if auth_token_file is not None:
         if not isinstance(auth_token_file, (str, os.PathLike)):
             raise TypeError(
@@ -594,7 +623,7 @@ class Client:
         endpoint: str = "localhost:7777",
         *,
         channel: grpc.aio.Channel | None = None,
-        auth_token: str | None = None,
+        auth_token: str | SecretStr | None = None,
         auth_token_file: str | os.PathLike[str] | None = None,
         tracer_config: TracerConfig | None = None,
         channel_options: Sequence[tuple[str, Any]] | None = None,
@@ -650,7 +679,10 @@ class Client:
         auth_token_file.
 
         auth_token is the bearer token sent on every call, also on a
-        caller-owned channel. auth_token_file names a file whose trimmed
+        caller-owned channel. It accepts a ``str`` or
+        ``ate_env_rl.config.SecretStr`` (such as ``FleetConfig.auth_token``),
+        unwrapping ``SecretStr`` with ``get_secret_value()``; any other
+        non-None type raises TypeError. auth_token_file names a file whose trimmed
         content is sent as the bearer token; the client reads the file during
         construction (a missing, unreadable, empty, or control/non-ASCII file
         raises ValueError) and reads it again when its stat changes, so rotated
@@ -664,8 +696,8 @@ class Client:
         ``SUBSTRATE_ENV_AUTH_TOKEN`` or ``SUBSTRATE_ENV_AUTH_TOKEN_FILE``, as
         the ate-env CLI does, and strips surrounding whitespace; having both
         variables set with neither argument raises ValueError. An explicit
-        argument wins over both variables: pass ``auth_token=""`` to send no
-        token even when either variable is set.
+        argument wins over both variables: pass ``auth_token=""`` (or
+        ``SecretStr("")``) to send no token even when either variable is set.
 
         tracer_config enables OpenTelemetry spans (``ate_env_client.<op>``)
         and, on a channel the client owns, the W3C trace context in the

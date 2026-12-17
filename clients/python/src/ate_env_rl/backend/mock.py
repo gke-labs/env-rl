@@ -63,6 +63,8 @@ class MockBackendDriver(BackendDriver):
         # gone (verify_teardown), for the last REAP_TARGET_RUNS runs.
         self.reap_targets: dict[str, list[str]] = {}
         self._environment_labels: dict[str, str] | None = None
+        # Per-sandbox liveness override ("lost" or "replaced"), set by lose() / replace() (FL-96).
+        self._liveness: dict[str, str] = {}
 
     def check_labels(self) -> None:
         return None
@@ -266,11 +268,24 @@ class MockBackendDriver(BackendDriver):
             metrics.observe("acquire", dur, status="ok")
         return inst
 
+    def lose(self, sandbox_id: str) -> None:
+        """Mark a held mock sandbox lost (FL-96): is_alive is False and guest calls raise SandboxLostError('unreachable')."""
+        if sandbox_id not in self.instances:
+            raise KeyError(sandbox_id)
+        self._liveness[sandbox_id] = "lost"
+
+    def replace(self, sandbox_id: str) -> None:
+        """Mark a held mock sandbox replaced (FL-96): guest calls succeed and is_alive is False."""
+        if sandbox_id not in self.instances:
+            raise KeyError(sandbox_id)
+        self._liveness[sandbox_id] = "replaced"
+
     def release(self, instance_id: str, recycle: bool = False) -> None:
         start = time.monotonic()
         if instance_id in self.instances:
             if not recycle:
                 del self.instances[instance_id]
+                self._liveness.pop(instance_id, None)
         if is_measure_mode():
             metrics.observe("release", time.monotonic() - start, status="ok")
 
@@ -280,6 +295,7 @@ class MockBackendDriver(BackendDriver):
         record_reap_targets(self.reap_targets, run_id, to_del)
         for iid in to_del:
             del self.instances[iid]
+            self._liveness.pop(iid, None)
         return len(to_del)
 
     def verify_teardown(self, run_id: str) -> TeardownReport:
@@ -297,4 +313,7 @@ class MockBackendDriver(BackendDriver):
     ) -> tuple[Any, Any | None]:
         from ..runtime.mock import MockRuntimeHook
 
-        return MockRuntimeHook(), None
+        return MockRuntimeHook(
+            sandbox_id=instance.instance_id,
+            liveness_state=lambda: self._liveness.get(instance.instance_id),
+        ), None

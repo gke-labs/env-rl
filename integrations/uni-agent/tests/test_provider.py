@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import tempfile
@@ -24,6 +25,7 @@ from types import SimpleNamespace
 
 import grpc
 import pytest
+from ate_env_rl._gen.ateenv.v1alpha import env_pb2
 from ate_env_rl.errors import (
     CommandStartError,
     FailedPreconditionError,
@@ -33,6 +35,7 @@ from ate_env_rl.errors import (
     PermissionDeniedError,
     ProcessExitedError,
     RpcError,
+    SandboxLostError,
     SandboxProtocolError,
     SandboxStartError,
     SandboxUnavailableError,
@@ -41,6 +44,8 @@ from ate_env_rl.errors import (
 from ate_env_rl.types import (
     EnvironmentInfo,
     EnvironmentStatus,
+    GuestProbe,
+    ProbeResult,
     ProcessInfo,
     ProcessOutput,
     ProcessState,
@@ -568,10 +573,26 @@ def _make_stub_env(*, start_process, read_file_bytes, write_file, status=Environ
     async def _info():
         return EnvironmentInfo(id="ua-running1", atespace="ate-env", template=None, status=status)
 
+    async def _probe(timeout=None):
+        guest = GuestProbe.REACHABLE if status == EnvironmentStatus.RUNNING else GuestProbe.NOT_PROBED
+        return ProbeResult(
+            status=status,
+            crash_reason="",
+            guest=guest,
+            uid="uid-stub-1",
+            guest_boot_id="0" * 32 if guest == GuestProbe.REACHABLE else "",
+        )
+
+    async def _is_alive(timeout=None):
+        return status not in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING)
+
     return SimpleNamespace(
         id="ua-running1",
         atespace="ate-env",
         info=_info,
+        probe=_probe,
+        is_alive=_is_alive,
+        _identity_mismatch=lambda _uid, _boot: (False, False),
         start_process=start_process,
         read_file_bytes=read_file_bytes,
         write_file=write_file,
@@ -590,15 +611,17 @@ async def test_ua1_public_exec_and_shell_run_raise_when_actor_running(fake_stack
     fakes.processes.start_failure = (grpc.StatusCode.FAILED_PRECONDITION, "environment crashed", "crashed")
     assert await sb.is_alive() is True
 
-    with pytest.raises(SandboxStartError) as exc_exec:
+    with pytest.raises(SandboxLostError) as exc_exec:
         await sb.exec(["echo", "hi"])
     assert exc_exec.value.reason == "crashed" and exc_exec.value.retryable is True
     assert exc_exec.value.sandbox_id == sb.env_id
+    assert isinstance(exc_exec.value.__cause__, SandboxStartError)
 
-    with pytest.raises(SandboxStartError) as exc_shell:
+    with pytest.raises(SandboxLostError) as exc_shell:
         await shell.run("echo hi")
     assert exc_shell.value.reason == "crashed" and exc_shell.value.retryable is True
     assert exc_shell.value.sandbox_id == sb.env_id
+    assert isinstance(exc_shell.value.__cause__, SandboxStartError)
 
     fakes.processes.start_failure = None
     env = sb._env
@@ -660,7 +683,7 @@ async def test_ua1_exec_maps_lost_sandbox_via_guest_infra_error(fake_stack, monk
         (RpcError("not found", grpc.StatusCode.NOT_FOUND), SandboxUnavailableError, True),
         (
             map_rpc_error(_StubRpcError(grpc.StatusCode.FAILED_PRECONDITION, "crashed", (("ate-env-start-failure", "crashed"),))),
-            SandboxStartError,
+            SandboxLostError,
             True,
         ),
         (InvalidArgumentError("bad cmd"), SandboxProtocolError, False),
@@ -678,7 +701,7 @@ async def test_ua1_exec_maps_lost_sandbox_via_guest_infra_error(fake_stack, monk
             await sb.exec(["echo", "hi"])
         assert exc_info.value.retryable is expected_retryable
         assert exc_info.value.sandbox_id == sb.env_id
-        if expected_cls is SandboxStartError:
+        if expected_cls is SandboxLostError:
             assert exc_info.value.reason == "crashed"
 
     async def fail_exited(*_a, **_kw):
@@ -778,31 +801,31 @@ async def test_ua2_file_ops_map_lost_sandbox_via_guest_infra_error(fake_stack, t
 
     # Crashed trailer through the real gRPC stack across all four file operations.
     fakes.filesystem.start_failure = (grpc.StatusCode.FAILED_PRECONDITION, "environment crashed", "crashed")
-    with pytest.raises(SandboxStartError) as e_read:
+    with pytest.raises(SandboxLostError) as e_read:
         await sb.read_file("/tmp/a.txt")
     assert e_read.value.reason == "crashed" and e_read.value.sandbox_id == sb.env_id
-    with pytest.raises(SandboxStartError) as e_dl:
+    with pytest.raises(SandboxLostError) as e_dl:
         await sb.download_file("/tmp/a.txt", local_out)
     assert e_dl.value.reason == "crashed" and e_dl.value.sandbox_id == sb.env_id
-    with pytest.raises(SandboxStartError) as e_write_root:
+    with pytest.raises(SandboxLostError) as e_write_root:
         await sb.write_file("/a.txt", "data")
     assert e_write_root.value.reason == "crashed" and e_write_root.value.sandbox_id == sb.env_id
     fakes.processes.next_procs.append(FakeProc(exit_code=0))
-    with pytest.raises(SandboxStartError) as e_write_nested:
+    with pytest.raises(SandboxLostError) as e_write_nested:
         await sb.write_file("/tmp/dir/a.txt", "data")
     assert e_write_nested.value.reason == "crashed" and e_write_nested.value.sandbox_id == sb.env_id
     fakes.processes.next_procs.append(FakeProc(exit_code=0))
-    with pytest.raises(SandboxStartError) as e_ul:
+    with pytest.raises(SandboxLostError) as e_ul:
         await sb.upload_file(local_in, "/tmp/dir/a.txt")
     assert e_ul.value.reason == "crashed" and e_ul.value.sandbox_id == sb.env_id
     fakes.filesystem.start_failure = None
 
     # Crashed on mkdir inside write_file / upload_file with a nested parent.
     fakes.processes.start_failure = (grpc.StatusCode.FAILED_PRECONDITION, "environment crashed", "crashed")
-    with pytest.raises(SandboxStartError) as e_mk_write:
+    with pytest.raises(SandboxLostError) as e_mk_write:
         await sb.write_file("/tmp/dir/a.txt", "data")
     assert e_mk_write.value.reason == "crashed"
-    with pytest.raises(SandboxStartError) as e_mk_ul:
+    with pytest.raises(SandboxLostError) as e_mk_ul:
         await sb.upload_file(local_in, "/tmp/dir/a.txt")
     assert e_mk_ul.value.reason == "crashed"
     fakes.processes.start_failure = None
@@ -985,7 +1008,7 @@ async def test_ua3_no_second_call_after_crashed_start_error(fake_stack, monkeypa
         return await real_start_process(*a, **kw)
 
     monkeypatch.setattr(env, "start_process", counted_start)
-    with pytest.raises(SandboxStartError) as exc_start:
+    with pytest.raises(SandboxLostError) as exc_start:
         await sb.exec(["echo", "hi"])
     assert exc_start.value.reason == "crashed"
     assert start_calls["n"] == 1
@@ -1005,7 +1028,7 @@ async def test_ua3_no_second_call_after_crashed_start_error(fake_stack, monkeypa
         return SimpleNamespace(output=_output, signal=_noop)
 
     monkeypatch.setattr(env, "start_process", stream_crashes)
-    with pytest.raises(SandboxStartError) as exc_stream:
+    with pytest.raises(SandboxLostError) as exc_stream:
         await sb.exec(["echo", "hi"])
     assert exc_stream.value.reason == "crashed"
     assert stream_calls["n"] == 1
@@ -1523,9 +1546,11 @@ def test_ua5_prop_error_classification_invariants(
             is_file_op = not is_cmd_op
 
             if fault_kind == "crashed":
-                with pytest.raises(SandboxStartError) as exc_info:
+                with pytest.raises(SandboxLostError) as exc_info:
                     await _invoke()
                 assert exc_info.value.reason == "crashed" and exc_info.value.retryable is True
+                assert exc_info.value.crash_reason == ""
+                assert isinstance(exc_info.value.__cause__, SandboxStartError)
                 assert exc_info.value.sandbox_id == "ua-running1"
                 assert calls["n"] == 1
             elif fault_kind in ("transport_unavailable", "missing_env"):
@@ -1672,3 +1697,1059 @@ def test_ua1_guest_process_start_regex_matches_tracker_go():
     cap_msg = cap_match.group(1).replace("%v", f"{err_match.group(1)} (10)")
     assert prov._GUEST_PROCESS_CAP_RE.match(cap_msg)
     assert not prov._GUEST_PROCESS_CAP_RE.match("quota exceeded")
+
+
+# ---------------------------------------------------------------------------
+# UA-7 to UA-10: Liveness probe, identity recording, and SandboxLostError
+# ---------------------------------------------------------------------------
+
+
+async def test_ua7_is_alive_uses_probe(fake_stack, monkeypatch):
+    """UA-7: is_alive calls Env.is_alive with a 10 s deadline, handles suspended without waking, and returns False before start and after stop."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    sb = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+
+    # Before start: False without sending a probe.
+    assert await sb.is_alive() is False
+    assert server.probe_calls == 0
+
+    fakes.processes.next_procs.append(FakeProc(exit_code=0))
+    await sb.start()
+    key = ("ate-env", sb.env_id)
+
+    # Ensure is_alive uses Env.is_alive (ProbeEnvironment), not env.info (GetEnvironment).
+    async def fail_info():
+        raise AssertionError("is_alive should not call env.info when ProbeEnvironment works")
+
+    monkeypatch.setattr(sb._env, "info", fail_info)
+    server.probe_calls = 0
+    server.probe_deadlines.clear()
+
+    assert await sb.is_alive() is True
+    assert server.probe_calls == 1
+    assert 5.0 < server.probe_deadlines[-1] <= 10.5
+
+    # Suspended and paused answer True without waking the sandbox or starting a guest process.
+    procs_before = len(fakes.processes.procs)
+    for st_val in (env_pb2.ENVIRONMENT_STATUS_SUSPENDED, env_pb2.ENVIRONMENT_STATUS_PAUSED):
+        server.environments[key].status = st_val
+        assert await sb.is_alive() is True
+        assert server.environments[key].status == st_val
+        assert len(fakes.processes.procs) == procs_before
+
+    # CRASHED, DELETING, and missing (NotFound) answer False.
+    server.crash(sb.env_id, "oom")
+    assert await sb.is_alive() is False
+
+    server.environments[key].status = env_pb2.ENVIRONMENT_STATUS_DELETING
+    assert await sb.is_alive() is False
+
+    server.environments[key].status = env_pb2.ENVIRONMENT_STATUS_RUNNING
+    await sb.stop()
+
+    calls_after_stop = server.probe_calls
+    assert await sb.is_alive() is False
+    assert server.probe_calls == calls_after_stop
+
+    # Out-of-band deletion (NotFound) while handle is still started answers False.
+    sb2 = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+    fakes.processes.next_procs.append(FakeProc(exit_code=0))
+    await sb2.start()
+    await client.delete(sb2.env_id, atespace="ate-env")
+    assert await sb2.is_alive() is False
+    await sb2.stop()
+
+
+async def test_ua7_is_alive_dead_guest_and_identity(fake_stack):
+    """UA-7: is_alive answers False for a dead guest behind a RUNNING actor and for a replaced or restarted sandbox."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    sb = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+    fakes.processes.next_procs.append(FakeProc(exit_code=0))
+    await sb.start()
+    key = ("ate-env", sb.env_id)
+    orig_boot = server.guest_boot_ids[key]
+
+    # Dead guest behind RUNNING actor.
+    server.probe_guest[key] = env_pb2.GUEST_PROBE_UNREACHABLE
+    assert server.environments[key].status == env_pb2.ENVIRONMENT_STATUS_RUNNING
+    assert await sb.is_alive() is False
+
+    server.probe_guest.pop(key, None)
+    assert await sb.is_alive() is True
+
+    # Restarted guest (same uid, new guest_boot_id).
+    server.guest_boot_ids[key] = "ffffffffffffffffffffffffffffffff"
+    assert await sb.is_alive() is False
+
+    # Replaced sandbox (delete and recreate under the same id -> new uid, even with the original boot ID).
+    server.guest_boot_ids[key] = orig_boot
+    assert await sb.is_alive() is True
+    await client.delete(sb.env_id, atespace="ate-env")
+    await client.create(sb.env_id, atespace="ate-env", template_name="swe-2c6g")
+    server.guest_boot_ids[key] = orig_boot
+    assert await sb.is_alive() is False
+    await sb.stop()
+
+
+async def test_ua7_is_alive_false_on_probe_error(fake_stack):
+    """UA-7: is_alive returns False when the probe fails with an RPC or client error."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    sb = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+    fakes.processes.next_procs.append(FakeProc(exit_code=0))
+    await sb.start()
+
+    for code in (
+        grpc.StatusCode.UNAVAILABLE,
+        grpc.StatusCode.DEADLINE_EXCEEDED,
+        grpc.StatusCode.INTERNAL,
+        grpc.StatusCode.PERMISSION_DENIED,
+        grpc.StatusCode.INVALID_ARGUMENT,
+    ):
+        server.probe_fail = (code, f"injected {code.name}")
+        assert await sb.is_alive() is False
+
+    server.probe_fail = None
+    assert await sb.is_alive() is True
+    await sb.stop()
+
+
+async def test_ua7_is_alive_unimplemented_reads_status(fake_stack, monkeypatch):
+    """UA-7: when ProbeEnvironment answers Unimplemented, is_alive reads environment status with the 10 s deadline."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    sb = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+    fakes.processes.next_procs.append(FakeProc(exit_code=0))
+    await sb.start()
+    key = ("ate-env", sb.env_id)
+
+    server.probe_unimplemented = True
+    wait_timeouts: list[float | None] = []
+    real_wait_for = asyncio.wait_for
+
+    async def recording_wait_for(aw, timeout):
+        wait_timeouts.append(timeout)
+        return await real_wait_for(aw, timeout)
+
+    monkeypatch.setattr(prov.asyncio, "wait_for", recording_wait_for)
+
+    assert await sb.is_alive() is True
+    assert wait_timeouts[-1] == 10.0
+
+    server.environments[key].status = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
+    assert await sb.is_alive() is True
+
+    server.crash(sb.env_id, "oom")
+    assert await sb.is_alive() is False
+
+    server.environments[key].status = env_pb2.ENVIRONMENT_STATUS_DELETING
+    assert await sb.is_alive() is False
+
+    # Status read error answers False.
+    async def fail_info():
+        raise RpcError("control plane down", grpc.StatusCode.UNAVAILABLE)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sb._env, "info", fail_info)
+        assert await sb.is_alive() is False
+
+    # Hanging status read is cut at the deadline and answers False.
+    async def hanging_info():
+        await asyncio.sleep(60.0)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(prov, "_PROBE_TIMEOUT_S", 0.05)
+        mp.setattr(sb._env, "info", hanging_info)
+        assert await asyncio.wait_for(sb.is_alive(), 2.0) is False
+        assert wait_timeouts[-1] == 0.05
+
+    # Missing environment on status read answers False.
+    await client.delete(sb.env_id, atespace="ate-env")
+    assert await sb.is_alive() is False
+    await sb.stop()
+
+
+def _local_coordinator_proxy(gate: prov._SandboxCoordinator):
+    """Expose a ``_SandboxCoordinator`` via the ``.remote(...)`` call shape used by Ray."""
+
+    class _RemoteMethod:
+        def __init__(self, fn):
+            self._fn = fn
+
+        def remote(self, *args):
+            result = self._fn(*args)
+            if asyncio.iscoroutine(result):
+                return result
+            fut = asyncio.get_running_loop().create_future()
+            fut.set_result(result)
+            return fut
+
+    class _Proxy:
+        def __getattr__(self, name: str):
+            return _RemoteMethod(getattr(gate, name))
+
+    return _Proxy()
+
+
+async def test_ua8_start_records_identity(fake_stack, monkeypatch):
+    """UA-8: start probes once with a 10 s deadline after readiness succeeds, outside _startup_slot and start_wait_s."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    gate = prov._SandboxCoordinator(limit=1, lease_s=60.0, sweep_s=3600.0)
+    held_during_readiness: list[int] = []
+    held_during_probe: list[int] = []
+
+    real_probe = client.probe
+
+    async def recording_probe(*a, **kw):
+        held_during_probe.append(gate.held())
+        return await real_probe(*a, **kw)
+
+    monkeypatch.setattr(client, "probe", recording_probe)
+    monkeypatch.setattr(server, "probe_delay_s", 0.05)
+
+    try:
+        sb = _sandbox(client, template="swe-2c6g", atespace="ate-env", startup_concurrency=1, start_wait_s=0)
+        monkeypatch.setattr(sb, "_coord", _local_coordinator_proxy(gate))
+        real_exec = sb._exec
+
+        async def recording_exec(*a, **kw):
+            held_during_readiness.append(gate.held())
+            return await real_exec(*a, **kw)
+
+        monkeypatch.setattr(sb, "_exec", recording_exec)
+        fakes.processes.next_procs.append(FakeProc(exit_code=0))
+        await sb.start()
+        key = ("ate-env", sb.env_id)
+
+        assert held_during_readiness == [1]
+        assert held_during_probe == [0]
+        assert gate.held() == 0
+        assert server.probe_calls == 1
+        assert len(server.probe_deadlines) == 1
+        assert 5.0 < server.probe_deadlines[0] <= 10.5
+        assert sb._env._uid == server.env_uids[key] and sb._env._uid
+        assert sb._env._guest_boot_id == server.guest_boot_ids[key] and sb._env._guest_boot_id
+
+        # Cold boot before any other probe is detected immediately by the first is_alive().
+        server.guest_boot_ids[key] = "11111111111111111111111111111111"
+        assert await sb.is_alive() is False
+        await sb.stop()
+
+        # Replacement before any other probe is detected immediately by the first is_alive().
+        server.probe_calls = 0
+        server.probe_deadlines.clear()
+        sb2 = _sandbox(client, template="swe-2c6g", atespace="ate-env", start_wait_s=0)
+        fakes.processes.next_procs.append(FakeProc(exit_code=0))
+        await sb2.start()
+        key2 = ("ate-env", sb2.env_id)
+        orig_boot2 = server.guest_boot_ids[key2]
+        assert server.probe_calls == 1
+
+        await client.delete(sb2.env_id, atespace="ate-env")
+        await client.create(sb2.env_id, atespace="ate-env", template_name="swe-2c6g")
+        server.guest_boot_ids[key2] = orig_boot2
+        assert await sb2.is_alive() is False
+        await sb2.stop()
+
+        # If stop() runs while _startup_slot() yields in release(), start() returns without probing.
+        server.probe_calls = 0
+        sb3 = _sandbox(client, template="swe-2c6g", atespace="ate-env", startup_concurrency=1, start_wait_s=0)
+        real_release = gate.release
+
+        async def release_then_stop(token: str) -> None:
+            await real_release(token)
+            await sb3.stop()
+
+        monkeypatch.setattr(gate, "release", release_then_stop)
+        monkeypatch.setattr(sb3, "_coord", _local_coordinator_proxy(gate))
+        fakes.processes.next_procs.append(FakeProc(exit_code=0))
+        await sb3.start()
+        assert sb3._env is None
+        assert server.probe_calls == 0
+    finally:
+        if gate._sweeper is not None:
+            gate._sweeper.cancel()
+
+
+async def test_ua8_start_cancel_during_probe_stops_env(fake_stack, monkeypatch):
+    """UA-8: cancelling start while the identity probe blocks deletes the environment, clears _env, and holds no startup slot."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    gate = prov._SandboxCoordinator(limit=1, lease_s=60.0, sweep_s=3600.0)
+    probe_started = asyncio.Event()
+    held_during_probe: list[int] = []
+    held_during_stop: list[int] = []
+
+    real_probe = client.probe
+
+    async def blocking_probe(*a, **kw):
+        held_during_probe.append(gate.held())
+        probe_started.set()
+        return await real_probe(*a, **kw)
+
+    monkeypatch.setattr(client, "probe", blocking_probe)
+    monkeypatch.setattr(server, "probe_delay_s", 10.0)
+
+    try:
+        sb = _sandbox(client, template="swe-2c6g", atespace="ate-env", startup_concurrency=1, start_wait_s=0)
+        monkeypatch.setattr(sb, "_coord", _local_coordinator_proxy(gate))
+        real_stop = sb.stop
+
+        async def recording_stop():
+            held_during_stop.append(gate.held())
+            await real_stop()
+
+        monkeypatch.setattr(sb, "stop", recording_stop)
+        fakes.processes.next_procs.append(FakeProc(exit_code=0))
+
+        task = asyncio.create_task(sb.start())
+        await asyncio.wait_for(probe_started.wait(), 5.0)
+        async def _wait_for_probe_rpc():
+            while server.probe_calls == 0:
+                await asyncio.sleep(0.005)
+        await asyncio.wait_for(_wait_for_probe_rpc(), 5.0)
+        created_id = sb.env_id
+        assert created_id is not None
+        assert ("ate-env", created_id) in server.environments
+        assert gate.held() == 0
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert sb._env is None
+        assert ("ate-env", created_id) not in server.environments
+        assert held_during_probe == [0]
+        assert held_during_stop == [0]
+        assert gate.held() == 0
+    finally:
+        if gate._sweeper is not None:
+            gate._sweeper.cancel()
+
+
+async def test_ua8_start_ignores_probe_failure(fake_stack):
+    """UA-8: a failed identity probe does not fail start, and the first later probe records the identity."""
+    client, fakes = fake_stack
+    server = fakes.environments
+
+    # Transient probe failure during start.
+    server.probe_fail = (grpc.StatusCode.UNAVAILABLE, "probe unavailable")
+    sb = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+    fakes.processes.next_procs.append(FakeProc(exit_code=0))
+    await sb.start()
+    key = ("ate-env", sb.env_id)
+    assert server.probe_calls == 1
+    assert sb._env._uid == "" and sb._env._guest_boot_id == ""
+
+    # First later probe records uid and guest_boot_id, and later changes are then detected.
+    server.probe_fail = None
+    assert await sb.is_alive() is True
+    assert sb._env._uid == server.env_uids[key]
+    assert sb._env._guest_boot_id == server.guest_boot_ids[key]
+
+    server.guest_boot_ids[key] = "22222222222222222222222222222222"
+    assert await sb.is_alive() is False
+    await sb.stop()
+
+    # Unimplemented probe during start also succeeds, and a later probe records identity once supported.
+    server.probe_calls = 0
+    server.probe_unimplemented = True
+    sb2 = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+    fakes.processes.next_procs.append(FakeProc(exit_code=0))
+    await sb2.start()
+    key2 = ("ate-env", sb2.env_id)
+    assert server.probe_calls == 1
+    assert sb2._env._uid == "" and sb2._env._guest_boot_id == ""
+
+    server.probe_unimplemented = False
+    assert await sb2.is_alive() is True
+    orig_boot2 = server.guest_boot_ids[key2]
+    assert sb2._env._uid == server.env_uids[key2]
+    assert sb2._env._guest_boot_id == orig_boot2
+
+    await client.delete(sb2.env_id, atespace="ate-env")
+    await client.create(sb2.env_id, atespace="ate-env", template_name="swe-2c6g")
+    server.guest_boot_ids[key2] = orig_boot2
+    assert await sb2.is_alive() is False
+    await sb2.stop()
+
+
+async def test_ua9_unavailable_becomes_lost_by_reason(fake_stack, monkeypatch):
+    """UA-9: post-start SandboxUnavailableError (after UA-3 retries) probes once and raises SandboxLostError for each reason."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    monkeypatch.setattr(prov.asyncio, "sleep", _noop)
+
+    async def _setup_reason(reason_case: str):
+        sb = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+        fakes.processes.next_procs.append(FakeProc(exit_code=0))
+        await sb.start()
+        key = ("ate-env", sb.env_id)
+        if reason_case == "crashed":
+            server.crash(sb.env_id, "oom kill")
+            want_reason, want_crash = "crashed", "oom kill"
+        elif reason_case == "deleting":
+            server.environments[key].status = env_pb2.ENVIRONMENT_STATUS_DELETING
+            want_reason, want_crash = "deleted", ""
+        elif reason_case == "not_found":
+            await client.delete(sb.env_id, atespace="ate-env")
+            want_reason, want_crash = "deleted", ""
+        elif reason_case == "unreachable":
+            server.probe_guest[key] = env_pb2.GUEST_PROBE_UNREACHABLE
+            want_reason, want_crash = "unreachable", ""
+        elif reason_case == "replaced":
+            orig_boot = server.guest_boot_ids[key]
+            await client.delete(sb.env_id, atespace="ate-env")
+            await client.create(sb.env_id, atespace="ate-env", template_name="swe-2c6g")
+            server.guest_boot_ids[key] = orig_boot
+            want_reason, want_crash = "replaced", ""
+        elif reason_case == "restarted":
+            server.guest_boot_ids[key] = "33333333333333333333333333333333"
+            want_reason, want_crash = "restarted", ""
+        else:
+            raise AssertionError(reason_case)
+        return sb, want_reason, want_crash
+
+    for reason_case in ("crashed", "deleting", "not_found", "unreachable", "replaced", "restarted"):
+        sb, want_reason, want_crash = await _setup_reason(reason_case)
+        shell = await sb.open_shell(cwd="/testbed")
+        env = sb._env
+
+        # 1. Transient route error on start_process: retries 3 times (UA-3), then probes once.
+        start_calls = {"n": 0}
+
+        async def route_fail(*_a, **_kw):
+            start_calls["n"] += 1
+            raise _route_error()
+
+        monkeypatch.setattr(env, "start_process", route_fail)
+        server.probe_calls = 0
+        server.probe_deadlines.clear()
+        with pytest.raises(SandboxLostError) as exc_exec:
+            await sb.exec(["echo", "hi"])
+        assert start_calls["n"] == 3
+        assert server.probe_calls == 1
+        assert 5.0 < server.probe_deadlines[-1] <= 10.5
+        err = exc_exec.value
+        assert err.reason == want_reason
+        assert err.crash_reason == want_crash
+        assert err.sandbox_id == sb.env_id
+        assert err.status == "grpc UNAVAILABLE"
+        assert err.retryable is True
+        assert isinstance(err.__cause__, SandboxUnavailableError)
+
+        # 2. AteEnvShell.run hits the same path.
+        server.probe_calls = 0
+        with pytest.raises(SandboxLostError) as exc_shell:
+            await shell.run("echo hi")
+        assert server.probe_calls == 1
+        assert exc_shell.value.reason == want_reason
+        assert exc_shell.value.crash_reason == want_crash
+        assert exc_shell.value.status == "grpc UNAVAILABLE"
+        assert isinstance(exc_shell.value.__cause__, SandboxUnavailableError)
+
+        # 3. Output stream RpcError: retries 3 times (4 stream calls, UA-3), then probes once.
+        stream_calls = {"n": 0}
+
+        async def stream_fail(*_a, **_kw):
+            async def _output(**_okw):
+                stream_calls["n"] += 1
+                if False:
+                    yield None
+                raise RpcError("stream reset", grpc.StatusCode.UNAVAILABLE)
+
+            return SimpleNamespace(output=_output, signal=_noop)
+
+        monkeypatch.setattr(env, "start_process", stream_fail)
+        server.probe_calls = 0
+        with pytest.raises(SandboxLostError) as exc_stream:
+            await sb.exec(["echo", "hi"])
+        assert stream_calls["n"] == 4
+        assert server.probe_calls == 1
+        assert exc_stream.value.reason == want_reason
+        assert exc_stream.value.crash_reason == want_crash
+        assert exc_stream.value.status == "grpc UNAVAILABLE"
+        assert isinstance(exc_stream.value.__cause__, SandboxUnavailableError)
+
+        await sb.stop()
+
+    # Non-qualifying errors (protocol error, ordinary start_process NotFound, non-zero exit) send zero probes.
+    sb_ok = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+    fakes.processes.next_procs.append(FakeProc(exit_code=0))
+    await sb_ok.start()
+    server.probe_calls = 0
+
+    fakes.processes.next_procs.append(FakeProc(exit_code=2))
+    res = await sb_ok.exec(["false"])
+    assert res.exit_code == 2 and server.probe_calls == 0
+
+    for raw_exc, want_cls in (
+        (InvalidArgumentError("bad cmd"), SandboxProtocolError),
+        (PermissionDeniedError("denied"), SandboxProtocolError),
+        (NotFoundError('binary "missing" not found'), CommandStartError),
+    ):
+        async def fail_other(*_a, _exc=raw_exc, **_kw):
+            raise _exc
+
+        monkeypatch.setattr(sb_ok._env, "start_process", fail_other)
+        with pytest.raises(want_cls):
+            await sb_ok.exec(["echo", "hi"])
+        assert server.probe_calls == 0
+    await sb_ok.stop()
+
+
+async def test_ua9_unknown_process_becomes_lost_when_restarted(fake_stack, monkeypatch):
+    """UA-9: output stream NotFound for a started process probes once and raises SandboxLostError(reason='restarted') on cold boot."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    sb = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+    fakes.processes.next_procs.append(FakeProc(exit_code=0))
+    await sb.start()
+    key = ("ate-env", sb.env_id)
+    orig_boot = server.guest_boot_ids[key]
+    real_start_process = sb._env.start_process
+
+    # Cold boot right after start_process: guest process table is empty and boot ID changes.
+    async def cold_boot_after_start(*a, **kw):
+        proc = await real_start_process(*a, **kw)
+        fakes.processes.procs.clear()
+        server.guest_boot_ids[key] = "44444444444444444444444444444444"
+        return proc
+
+    monkeypatch.setattr(sb._env, "start_process", cold_boot_after_start)
+    server.probe_calls = 0
+    server.probe_deadlines.clear()
+    with pytest.raises(SandboxLostError) as exc_exec:
+        await sb.exec(["echo", "hi"])
+    assert server.probe_calls == 1
+    assert 5.0 < server.probe_deadlines[-1] <= 10.5
+    assert exc_exec.value.reason == "restarted"
+    assert exc_exec.value.crash_reason == ""
+    assert exc_exec.value.sandbox_id == sb.env_id
+    assert exc_exec.value.retryable is True
+    assert isinstance(exc_exec.value.__cause__, CommandStartError)
+
+    # Same through AteEnvShell.run.
+    shell = await sb.open_shell(cwd="/testbed")
+    server.probe_calls = 0
+    with pytest.raises(SandboxLostError) as exc_shell:
+        await shell.run("echo hi")
+    assert server.probe_calls == 1
+    assert exc_shell.value.reason == "restarted"
+    assert isinstance(exc_shell.value.__cause__, CommandStartError)
+
+    # When the process is missing on the stream but the guest kept its identity, CommandStartError stays unchanged.
+    server.guest_boot_ids[key] = orig_boot
+
+    async def vanish_without_restart(*a, **kw):
+        proc = await real_start_process(*a, **kw)
+        fakes.processes.procs.clear()
+        return proc
+
+    monkeypatch.setattr(sb._env, "start_process", vanish_without_restart)
+    server.probe_calls = 0
+    with pytest.raises(CommandStartError):
+        await sb.exec(["echo", "hi"])
+    assert server.probe_calls == 1
+
+    # Ordinary CommandStartError on start_process (process never started) sends zero probes.
+    async def start_not_found(*_a, **_kw):
+        raise NotFoundError('process "p1" not found')
+
+    monkeypatch.setattr(sb._env, "start_process", start_not_found)
+    server.probe_calls = 0
+    with pytest.raises(CommandStartError):
+        await sb.exec(["echo", "hi"])
+    assert server.probe_calls == 0
+    await sb.stop()
+
+
+async def test_ua9_none_or_unimplemented_keeps_first_error(fake_stack, monkeypatch):
+    """UA-9: when lost_sandbox_error returns None or raises Unimplemented or another permanent probe error, the first error is raised unchanged."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    monkeypatch.setattr(prov.asyncio, "sleep", _noop)
+    sb = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+    fakes.processes.next_procs.append(FakeProc(exit_code=0))
+    await sb.start()
+    real_start_process = sb._env.start_process
+
+    modes: list[tuple[str, tuple[grpc.StatusCode, str] | None, bool]] = [
+        ("alive", None, False),
+        ("probe_fail", (grpc.StatusCode.UNAVAILABLE, "probe error"), False),
+        ("unimplemented", None, True),
+        ("permission_denied", (grpc.StatusCode.PERMISSION_DENIED, "denied"), False),
+        ("failed_precondition", (grpc.StatusCode.FAILED_PRECONDITION, "bad state"), False),
+        ("invalid_argument", (grpc.StatusCode.INVALID_ARGUMENT, "bad arg"), False),
+        ("unauthenticated", (grpc.StatusCode.UNAUTHENTICATED, "no auth"), False),
+    ]
+    for mode, probe_fail, unimplemented in modes:
+        server.probe_fail = probe_fail
+        server.probe_unimplemented = unimplemented
+
+        # SandboxUnavailableError from RpcError stays exact SandboxUnavailableError (not SandboxLostError).
+        async def fail_unavail(*_a, **_kw):
+            raise RpcError("transient down", grpc.StatusCode.UNAVAILABLE)
+
+        monkeypatch.setattr(sb._env, "start_process", fail_unavail)
+        server.probe_calls = 0
+        with pytest.raises(SandboxUnavailableError) as exc_unavail:
+            await sb.exec(["echo", "hi"])
+        assert type(exc_unavail.value) is SandboxUnavailableError, mode
+        assert server.probe_calls == 1, mode
+
+        # Stream CommandStartError stays CommandStartError.
+        async def vanish_proc(*a, **kw):
+            proc = await real_start_process(*a, **kw)
+            fakes.processes.procs.clear()
+            return proc
+
+        monkeypatch.setattr(sb._env, "start_process", vanish_proc)
+        server.probe_calls = 0
+        with pytest.raises(CommandStartError) as exc_cmd:
+            await sb.exec(["echo", "hi"])
+        assert type(exc_cmd.value) is CommandStartError, mode
+        assert server.probe_calls == 1, mode
+
+    # Cancellation and non-EnvError programming/timeout errors stay visible.
+    for non_env_exc in (
+        asyncio.CancelledError(),
+        TypeError("bad timeout type"),
+        ValueError("bad timeout value"),
+        AttributeError("missing _identity_mismatch"),
+    ):
+        async def raise_non_env(_env, *, cause=None, timeout=None, _exc=non_env_exc):
+            raise _exc
+
+        with monkeypatch.context() as mp:
+            mp.setattr(prov, "lost_sandbox_error", raise_non_env)
+            with pytest.raises(type(non_env_exc)):
+                await prov._probe_lost_sandbox(sb._env, RuntimeError("cause"))
+
+    server.probe_fail = None
+    server.probe_unimplemented = False
+    await sb.stop()
+
+
+async def test_ua9_file_calls_probe_once(fake_stack, tmp_path, monkeypatch):
+    """UA-9: read_file, write_file, upload_file, and download_file probe once on SandboxUnavailableError and raise SandboxLostError."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    monkeypatch.setattr(prov.asyncio, "sleep", _noop)
+    sb = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+    fakes.processes.next_procs.append(FakeProc(exit_code=0))
+    await sb.start()
+    key = ("ate-env", sb.env_id)
+
+    local_in = tmp_path / "in.txt"
+    local_in.write_bytes(b"payload")
+    local_out = tmp_path / "out.txt"
+
+    server.probe_guest[key] = env_pb2.GUEST_PROBE_UNREACHABLE
+
+    async def fail_read(_path):
+        raise RpcError("stream reset", grpc.StatusCode.UNAVAILABLE)
+
+    async def fail_write(_path, _data):
+        raise RpcError("stream reset", grpc.StatusCode.UNAVAILABLE)
+
+    monkeypatch.setattr(sb._env, "read_file_bytes", fail_read)
+    monkeypatch.setattr(sb._env, "write_file", fail_write)
+
+    for label, call in (
+        ("read_file", lambda: sb.read_file("/tmp/a.txt")),
+        ("download_file", lambda: sb.download_file("/tmp/a.txt", local_out)),
+        ("write_file_root", lambda: sb.write_file("/a.txt", "data")),
+        ("write_file_nested", lambda: sb.write_file("/tmp/dir/a.txt", "data")),
+        ("upload_file", lambda: sb.upload_file(local_in, "/tmp/dir/a.txt")),
+    ):
+        if label in ("write_file_nested", "upload_file"):
+            fakes.processes.next_procs.append(FakeProc(exit_code=0))
+        server.probe_calls = 0
+        server.probe_deadlines.clear()
+        with pytest.raises(SandboxLostError) as exc_info:
+            await call()
+        assert server.probe_calls == 1, label
+        assert 5.0 < server.probe_deadlines[-1] <= 10.5, label
+        assert exc_info.value.reason == "unreachable", label
+        assert exc_info.value.status == "grpc UNAVAILABLE", label
+        assert exc_info.value.sandbox_id == sb.env_id, label
+        assert isinstance(exc_info.value.__cause__, SandboxUnavailableError), label
+
+    # Nested write_file / upload_file failing in mkdir also probes once and skips env.write_file.
+    async def fail_mkdir(*_a, **_kw):
+        raise NotFoundError(f'environment "{sb.env_id}" not found')
+
+    server.environments[key].status = env_pb2.ENVIRONMENT_STATUS_DELETING
+    server.probe_guest.pop(key, None)
+    monkeypatch.setattr(sb._env, "start_process", fail_mkdir)
+    for call in (
+        lambda: sb.write_file("/tmp/dir/a.txt", "data"),
+        lambda: sb.upload_file(local_in, "/tmp/dir/a.txt"),
+    ):
+        server.probe_calls = 0
+        with pytest.raises(SandboxLostError) as exc_mk:
+            await call()
+        assert server.probe_calls == 1
+        assert exc_mk.value.reason == "deleted"
+        assert isinstance(exc_mk.value.__cause__, SandboxUnavailableError)
+
+    # Missing file, guest FS error, protocol error, and non-env NotFound on file ops send zero probes.
+    for exc_obj, want_cls in (
+        (NotFoundError('file "/tmp/missing.txt" not found'), NotFoundError),
+        (RpcError('failed to open file "/tmp": is a directory', grpc.StatusCode.INTERNAL), RpcError),
+        (InvalidArgumentError("bad env id"), SandboxProtocolError),
+        (NotFoundError('process "p1" not found'), CommandStartError),
+    ):
+        async def fail_file(*_a, _exc=exc_obj, **_kw):
+            raise _exc
+
+        monkeypatch.setattr(sb._env, "read_file_bytes", fail_file)
+        monkeypatch.setattr(sb._env, "write_file", fail_file)
+        server.probe_calls = 0
+        with pytest.raises(want_cls):
+            await sb.read_file("/tmp/missing.txt")
+        assert server.probe_calls == 0
+        if want_cls is not NotFoundError:
+            with pytest.raises(want_cls):
+                await sb.write_file("/a.txt", "data")
+            assert server.probe_calls == 0
+    await sb.stop()
+
+
+async def test_ua9_start_sends_no_probe(fake_stack, monkeypatch):
+    """UA-9: start sends no lost-sandbox probe on failure or on capacity retries."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    monkeypatch.setattr(prov.asyncio, "sleep", _noop)
+    real_create = client.create
+
+    # 1. Pool-full capacity retries: zero probes during retries, then 1 UA-8 probe once ready.
+    attempts = {"n": 0}
+    probes_during_retries: list[int] = []
+
+    async def create_pool_full_then_ok(*a, **kw):
+        env = await real_create(*a, **kw)
+        real_sp = env.start_process
+
+        async def sp(*sa, **skw):
+            probes_during_retries.append(server.probe_calls)
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise _capacity_error()
+            return await real_sp(*sa, **skw)
+
+        monkeypatch.setattr(env, "start_process", sp)
+        return env
+
+    server.probe_calls = 0
+    sb = _sandbox(client, template="swe-2c6g", atespace="ate-env", start_wait_s=60)
+    with monkeypatch.context() as mp:
+        mp.setattr(client, "create", create_pool_full_then_ok)
+        fakes.processes.next_procs.append(FakeProc(exit_code=0))
+        await sb.start()
+    assert attempts["n"] == 3
+    assert probes_during_retries == [0, 0, 0]
+    assert server.probe_calls == 1  # only the UA-8 identity probe after readiness succeeded
+    await sb.stop()
+
+    # 2. Slow-wake capacity retries: zero probes during retries, then 1 UA-8 probe once ready.
+    attempts["n"] = 0
+    probes_during_retries.clear()
+
+    async def create_slow_wake_then_ok(*a, **kw):
+        env = await real_create(*a, **kw)
+        real_sp = env.start_process
+
+        async def sp(*sa, **skw):
+            probes_during_retries.append(server.probe_calls)
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise _slow_wake_error()
+            return await real_sp(*sa, **skw)
+
+        monkeypatch.setattr(env, "start_process", sp)
+        return env
+
+    server.probe_calls = 0
+    sb_wake = _sandbox(client, template="swe-2c6g", atespace="ate-env", start_wait_s=60)
+    with monkeypatch.context() as mp:
+        mp.setattr(client, "create", create_slow_wake_then_ok)
+        fakes.processes.next_procs.append(FakeProc(exit_code=0))
+        await sb_wake.start()
+    assert attempts["n"] == 3
+    assert probes_during_retries == [0, 0, 0]
+    assert server.probe_calls == 1
+    await sb_wake.stop()
+
+    # 3. Exhausted capacity retries and lost-sandbox readiness failures send zero probes and never raise SandboxLostError.
+    for raw_exc in (
+        _capacity_error(),
+        _slow_wake_error(),
+        RpcError("unavailable", grpc.StatusCode.UNAVAILABLE),
+        NotFoundError('environment "ua-x" not found'),
+    ):
+        server.probe_calls = 0
+        sb_fail = _sandbox(client, template="swe-2c6g", atespace="ate-env", start_wait_s=0)
+
+        async def create_failing(*a, _exc=raw_exc, **kw):
+            env = await real_create(*a, **kw)
+            server.probe_guest[("ate-env", env.id)] = env_pb2.GUEST_PROBE_UNREACHABLE
+
+            async def fail_sp(*_sa, **_skw):
+                raise _exc
+
+            monkeypatch.setattr(env, "start_process", fail_sp)
+            return env
+
+        with monkeypatch.context() as mp:
+            mp.setattr(client, "create", create_failing)
+            with pytest.raises(SandboxUnavailableError) as exc_info:
+                await sb_fail.start()
+        assert type(exc_info.value) is SandboxUnavailableError
+        assert server.probe_calls == 0
+
+    # 4. Non-zero readiness exit code sends zero probes.
+    server.probe_calls = 0
+    sb_nz = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+    fakes.processes.next_procs.append(FakeProc(exit_code=1))
+    with pytest.raises(RuntimeError):
+        await sb_nz.start()
+    assert server.probe_calls == 0
+
+
+async def test_ua10_crashed_start_error_becomes_lost(fake_stack, tmp_path, monkeypatch):
+    """UA-10: post-start SandboxStartError(reason='crashed') raises SandboxLostError(reason='crashed') with crash_reason from one probe and zero retries."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    sb = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+    fakes.processes.next_procs.append(FakeProc(exit_code=0))
+    await sb.start()
+    shell = await sb.open_shell(cwd="/testbed")
+
+    sleeps: list[float] = []
+
+    async def record_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(prov.asyncio, "sleep", record_sleep)
+    server.crash(sb.env_id, "oom killed container")
+
+    local_in = tmp_path / "in.txt"
+    local_in.write_bytes(b"hello")
+    local_out = tmp_path / "out.txt"
+
+    # Process start crashed via real gRPC stack (exec, shell.run, nested write_file mkdir, upload_file mkdir).
+    fakes.processes.start_failure = (grpc.StatusCode.FAILED_PRECONDITION, "environment crashed", "crashed")
+    for call in (
+        lambda: sb.exec(["echo", "hi"]),
+        lambda: shell.run("echo hi"),
+        lambda: sb.write_file("/tmp/dir/a.txt", "data"),
+        lambda: sb.upload_file(local_in, "/tmp/dir/a.txt"),
+    ):
+        server.probe_calls = 0
+        server.probe_deadlines.clear()
+        with pytest.raises(SandboxLostError) as exc_info:
+            await call()
+        err = exc_info.value
+        assert err.reason == "crashed"
+        assert err.crash_reason == "oom killed container"
+        assert err.sandbox_id == sb.env_id
+        assert err.status == "grpc FAILED_PRECONDITION"
+        assert err.retryable is True
+        assert isinstance(err.__cause__, SandboxStartError)
+        assert err.__cause__.reason == "crashed"
+        assert server.probe_calls == 1
+        assert 5.0 < server.probe_deadlines[-1] <= 10.5
+        assert sleeps == []
+    fakes.processes.start_failure = None
+
+    # Output stream crashed with zero retries.
+    stream_calls = {"n": 0}
+
+    async def stream_crashes(*_a, **_kw):
+        async def _output(**_okw):
+            stream_calls["n"] += 1
+            if False:
+                yield None
+            raise SandboxStartError("environment crashed", status="grpc FAILED_PRECONDITION", reason="crashed")
+
+        return SimpleNamespace(output=_output, signal=_noop)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sb._env, "start_process", stream_crashes)
+        server.probe_calls = 0
+        with pytest.raises(SandboxLostError) as exc_stream:
+            await sb.exec(["echo", "hi"])
+    assert stream_calls["n"] == 1
+    assert server.probe_calls == 1
+    assert sleeps == []
+    assert exc_stream.value.reason == "crashed"
+    assert exc_stream.value.crash_reason == "oom killed container"
+    assert isinstance(exc_stream.value.__cause__, SandboxStartError)
+
+    # Filesystem crashed via real gRPC stack (read_file, download_file, write_file root/nested, upload_file).
+    fakes.filesystem.start_failure = (grpc.StatusCode.FAILED_PRECONDITION, "environment crashed", "crashed")
+    for needs_mkdir, call in (
+        (False, lambda: sb.read_file("/tmp/a.txt")),
+        (False, lambda: sb.download_file("/tmp/a.txt", local_out)),
+        (False, lambda: sb.write_file("/a.txt", "data")),
+        (True, lambda: sb.write_file("/tmp/dir/a.txt", "data")),
+        (True, lambda: sb.upload_file(local_in, "/tmp/dir/a.txt")),
+    ):
+        if needs_mkdir:
+            fakes.processes.next_procs.append(FakeProc(exit_code=0))
+        server.probe_calls = 0
+        with pytest.raises(SandboxLostError) as exc_fs:
+            await call()
+        assert server.probe_calls == 1
+        assert exc_fs.value.reason == "crashed"
+        assert exc_fs.value.crash_reason == "oom killed container"
+        assert exc_fs.value.status == "grpc FAILED_PRECONDITION"
+        assert isinstance(exc_fs.value.__cause__, SandboxStartError)
+    fakes.filesystem.start_failure = None
+    await sb.stop()
+
+
+async def test_ua10_crash_reason_empty_when_probe_fails(fake_stack):
+    """UA-10: crash_reason stays empty when the probe fails, answers Unimplemented or another permanent error, or returns a non-crashed result."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    sb = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+    fakes.processes.next_procs.append(FakeProc(exit_code=0))
+    await sb.start()
+    key = ("ate-env", sb.env_id)
+
+    fakes.processes.start_failure = (grpc.StatusCode.FAILED_PRECONDITION, "environment crashed", "crashed")
+    fakes.filesystem.start_failure = (grpc.StatusCode.FAILED_PRECONDITION, "environment crashed", "crashed")
+
+    modes: list[tuple[str, tuple[grpc.StatusCode, str] | None, bool, int]] = [
+        ("probe_fail", (grpc.StatusCode.UNAVAILABLE, "probe failed"), False, env_pb2.ENVIRONMENT_STATUS_RUNNING),
+        ("unimplemented", None, True, env_pb2.ENVIRONMENT_STATUS_RUNNING),
+        ("permission_denied", (grpc.StatusCode.PERMISSION_DENIED, "denied"), False, env_pb2.ENVIRONMENT_STATUS_RUNNING),
+        (
+            "failed_precondition",
+            (grpc.StatusCode.FAILED_PRECONDITION, "bad state"),
+            False,
+            env_pb2.ENVIRONMENT_STATUS_RUNNING,
+        ),
+        ("invalid_argument", (grpc.StatusCode.INVALID_ARGUMENT, "bad arg"), False, env_pb2.ENVIRONMENT_STATUS_RUNNING),
+        ("unauthenticated", (grpc.StatusCode.UNAUTHENTICATED, "no auth"), False, env_pb2.ENVIRONMENT_STATUS_RUNNING),
+        ("still_running", None, False, env_pb2.ENVIRONMENT_STATUS_RUNNING),
+        ("deleting", None, False, env_pb2.ENVIRONMENT_STATUS_DELETING),
+    ]
+    for mode, probe_fail, unimplemented, status in modes:
+        server.probe_fail = probe_fail
+        server.probe_unimplemented = unimplemented
+        server.environments[key].status = status
+
+        for call in (
+            lambda: sb.exec(["echo", "hi"]),
+            lambda: sb.read_file("/a.txt"),
+            lambda: sb.write_file("/a.txt", "data"),
+        ):
+            server.probe_calls = 0
+            with pytest.raises(SandboxLostError) as exc_info:
+                await call()
+            err = exc_info.value
+            assert server.probe_calls == 1, mode
+            assert str(err) == f"sandbox {sb.env_id} crashed", mode
+            assert err.reason == "crashed", mode
+            assert err.crash_reason == "", mode
+            assert err.sandbox_id == sb.env_id, mode
+            assert err.status == "grpc FAILED_PRECONDITION", mode
+            assert err.retryable is True, mode
+            assert isinstance(err.__cause__, SandboxStartError), mode
+            assert err.__cause__.reason == "crashed", mode
+
+    server.probe_fail = None
+    server.probe_unimplemented = False
+    fakes.processes.start_failure = None
+    fakes.filesystem.start_failure = None
+    await sb.stop()
+
+
+async def test_ua10_no_capacity_start_error_unchanged(fake_stack, monkeypatch):
+    """UA-10: a SandboxStartError with a reason other than 'crashed' is raised unchanged with zero probes."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    sb = _sandbox(client, template="swe-2c6g", atespace="ate-env")
+    fakes.processes.next_procs.append(FakeProc(exit_code=0))
+    await sb.start()
+    shell = await sb.open_shell(cwd="/testbed")
+
+    # Real gRPC trailer ate-env-start-failure: no-capacity on exec, shell.run, read_file, write_file.
+    fakes.processes.start_failure = (grpc.StatusCode.RESOURCE_EXHAUSTED, "no worker has room", "no-capacity")
+    fakes.filesystem.start_failure = (grpc.StatusCode.RESOURCE_EXHAUSTED, "no worker has room", "no-capacity")
+    for call in (
+        lambda: sb.exec(["echo", "hi"]),
+        lambda: shell.run("echo hi"),
+        lambda: sb.read_file("/a.txt"),
+        lambda: sb.write_file("/a.txt", "data"),
+    ):
+        server.probe_calls = 0
+        with pytest.raises(SandboxStartError) as exc_info:
+            await call()
+        assert type(exc_info.value) is SandboxStartError
+        assert exc_info.value.reason == "no-capacity"
+        assert server.probe_calls == 0
+    fakes.processes.start_failure = None
+    fakes.filesystem.start_failure = None
+
+    # SandboxStartError with reason=None also stays unchanged with zero probes.
+    async def fail_other_start(*_a, **_kw):
+        raise SandboxStartError("other start error", reason=None)
+
+    monkeypatch.setattr(sb._env, "start_process", fail_other_start)
+    server.probe_calls = 0
+    with pytest.raises(SandboxStartError) as exc_none:
+        await sb.exec(["echo", "hi"])
+    assert type(exc_none.value) is SandboxStartError
+    assert exc_none.value.reason is None
+    assert server.probe_calls == 0
+    await sb.stop()
+
+
+async def test_ua10_start_still_raises_start_error(fake_stack, monkeypatch):
+    """UA-10: during start, a crashed environment still raises SandboxStartError(reason='crashed') with zero probes."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    real_create = client.create
+
+    # 1. Crashed during readiness probe.
+    server.probe_calls = 0
+    sb = _sandbox(client, template="swe-2c6g", atespace="ate-env", start_wait_s=60)
+    fakes.processes.start_failure = (grpc.StatusCode.FAILED_PRECONDITION, "environment crashed", "crashed")
+
+    async def create_and_crash(*a, **kw):
+        env = await real_create(*a, **kw)
+        server.crash(env.id, "oom during boot")
+        return env
+
+    with monkeypatch.context() as mp:
+        mp.setattr(client, "create", create_and_crash)
+        with pytest.raises(SandboxStartError) as exc_info:
+            await sb.start()
+    assert type(exc_info.value) is SandboxStartError
+    assert exc_info.value.reason == "crashed"
+    assert server.probe_calls == 0
+    assert sb._env is None
+    fakes.processes.start_failure = None
+
+    # 2. Crashed during client.create.
+    server.probe_calls = 0
+    sb2 = _sandbox(client, template="swe-2c6g", atespace="ate-env", start_wait_s=60)
+
+    async def fail_create(*_a, **_kw):
+        raise SandboxStartError("crashed on create", reason="crashed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(client, "create", fail_create)
+        with pytest.raises(SandboxStartError) as exc_create:
+            await sb2.start()
+    assert type(exc_create.value) is SandboxStartError
+    assert exc_create.value.reason == "crashed"
+    assert server.probe_calls == 0

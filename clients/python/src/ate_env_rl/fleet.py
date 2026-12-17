@@ -42,6 +42,7 @@ from .handle import SandboxHandle
 from .observability import Observer, RunReport, repo_family
 from .preflight import PreflightCoverage
 from .runtime.base import RuntimeGuestHook
+from .runtime.substrate_env_client import SubstrateEnvClientRuntime
 from .sizing import plan_replicas
 from .sources import FieldSpec, TaskSource, to_tasks
 from .strategies import STRATEGIES
@@ -1245,9 +1246,21 @@ class SandboxFleet:
             )
         self._count_acquire(task_obj)
 
+        runtime = None
         try:
             runtime, data_plane = self._build_runtime(raw_inst)
-        except Exception:
+            if isinstance(runtime, SubstrateEnvClientRuntime):
+                runtime._probe_initial()
+        except BaseException:
+            if runtime is not None:
+                try:
+                    runtime.close()
+                except Exception:
+                    logger.warning(
+                        "Failed to close runtime for %s after acquire setup error",
+                        raw_inst.instance_id,
+                        exc_info=True,
+                    )
             try:
                 self.backend.release(raw_inst.instance_id, recycle=False)
             except Exception:
@@ -1288,8 +1301,6 @@ class SandboxFleet:
         """Build the RuntimeGuestHook from this sandbox's own data-plane coordinates."""
         if hasattr(self.backend, "build_runtime"):
             return self.backend.build_runtime(raw_inst, data_plane=self.config.data_plane)
-
-        from .runtime.substrate_env_client import SubstrateEnvClientRuntime
 
         name = self.config.data_plane
         ep = raw_inst.data_planes.get(name) or raw_inst.data_planes.get("ate_env")

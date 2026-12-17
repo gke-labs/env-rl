@@ -16,10 +16,17 @@ works the same way.
   export SUBSTRATE_ENV_AUTH_TOKEN=$(kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d)
   ```
 
-- A registry the worker nodes can pull from, for the task images. With Artifact
-  Registry, the node pool's service account needs `roles/artifactregistry.reader`
-  on the repository, and your machine a login (`gcloud auth configure-docker
-  <region>-docker.pkg.dev`):
+- A registry the cluster can pull task images from. With Artifact Registry on
+  GKE, grant `roles/artifactregistry.reader` to both pull identities (or to the
+  `atelet` principal alone on Workload Identity clusters without host-network
+  streaming plugins). Plain pulls on Workload Identity clusters use
+  `principal://iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/<project>.svc.id.goog/subject/ns/ate-system/sa/atelet`
+  (`ns/ate-system/sa/atelet`), while host-network streaming plugins (such as the
+  GKE Image Streaming plugin) and non-Workload-Identity nodes use the node
+  pool's service account. Without the `atelet` grant on a Workload Identity
+  cluster, pulls fail with a denied error for
+  `artifactregistry.repositories.downloadArtifacts`. Your machine also needs a
+  registry login (`gcloud auth configure-docker <region>-docker.pkg.dev`):
 
   ```bash
   export SUBSTRATE_ENV_HARBOR_REGISTRY=us-central1-docker.pkg.dev/<project>/harbor

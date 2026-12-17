@@ -39,6 +39,7 @@ How it fits together:
 |---|---|
 | [`src/ate_env_openhands/`](src/ate_env_openhands) | `AteEnvWorkspace`, `port_url`, the fleet adapters, the `r2egym` re-export, `agent_sandbox_rl` |
 | [`layer/`](layer) | the runtime layer: Dockerfile, hash-locked dependencies, `lock.sh` |
+| [`hack/setup.sh`](hack/setup.sh) | builds and pushes the layer (optional) and registers or prints the `oh-agent-server` base template |
 | [`../../examples/openhands`](../../examples/openhands) | the examples: OpenHands' agent-sandbox example 17, CodeAct, trajectory execution, a plain-HTTP demo, a fleet rollout |
 | [`tests/`](tests) | unit and integration tests: a fake ate-env-api and port proxy in front of a real agent-server |
 
@@ -55,7 +56,31 @@ The package pins `openhands-sdk` to the agent-server version in the layer (see
 
 ## 2. Build the layer
 
-Releases after v0.1.0 do not publish a layer image. Build it from
+To build the layer, pin its digest, and register the `oh-agent-server` base template in one command
+(combining sections 2 and 3), run [`hack/setup.sh`](hack/setup.sh):
+
+```bash
+OH_SESSION_KEY="$(openssl rand -hex 32)"
+export OH_SESSION_KEY
+integrations/openhands/hack/setup.sh \
+  --layer-repo <registry>/oh-agent-server-layer \
+  --guest-image <registry>/ate-env-guest@sha256:<digest>
+```
+
+Pass `--platform linux/amd64` on an `amd64`-only host (the default is `linux/amd64,linux/arm64`),
+`--layer-image <registry>/oh-agent-server-layer@sha256:<digest>` to reuse a layer you already built,
+`--session-key-file <path>` instead of `OH_SESSION_KEY` (the flag takes precedence), or
+`--print-manifest` to write the YAML to stdout instead of calling `kubectl-ate` (for example, to
+pipe to `kubectl-ate --context=... create actor-template -f -` or
+`kubectl-ate --preview create actor-template -f -`). Release binaries of `ate-env` carry a default
+`--guest-image`. Put `setup.sh` options before `--` or the first unrecognized flag; remaining
+arguments pass through to `ate-env manifest template` after the OpenHands defaults, so single-value
+flags override and repeatable flags append. `hack/setup.sh` refuses `--session-key` on its own
+command line and unsets `OH_SESSION_KEY` before spawning child processes; note that it still passes
+the key as an argument to `ate-env manifest template --sidecar-env` while rendering. Run
+`integrations/openhands/hack/setup.sh --help` for all options.
+
+The rest of this section and section 3 show the manual steps. Releases after v0.1.0 do not publish a layer image. Build it from
 [`integrations/openhands/layer`](layer) and push it to your own registry, then use its digest in
 section 3. v0.1.0 published `ghcr.io/ai-on-gke/sandboxenv-rl/oh-agent-server-layer:1.55.0-v0.1.0`;
 that image gets no updates (it predates the #267 security re-lock of the layer's dependencies), and
@@ -63,6 +88,15 @@ an org admin can delete the package.
 
 ```bash
 docker buildx build --platform linux/amd64,linux/arm64 \
+  -t <registry>/oh-agent-server-layer:1.55.0 --push integrations/openhands/layer
+crane digest --platform linux/amd64 <registry>/oh-agent-server-layer:1.55.0
+```
+
+On an `amd64` workstation without an `arm64` builder (or when all worker nodes are `linux/amd64`),
+build only `linux/amd64`:
+
+```bash
+docker buildx build --platform linux/amd64 \
   -t <registry>/oh-agent-server-layer:1.55.0 --push integrations/openhands/layer
 crane digest --platform linux/amd64 <registry>/oh-agent-server-layer:1.55.0
 ```
@@ -107,6 +141,10 @@ arguments go to `uv pip compile`: `./lock.sh --upgrade-package <name>` moves one
 `./lock.sh --upgrade` moves all of them to their latest releases.
 
 ## 3. Register the base template
+
+If you ran [`hack/setup.sh`](hack/setup.sh) above without `--print-manifest`, the base template is
+already registered; otherwise pass `--layer-image` to that script or run `ate-env manifest template`
+directly as below.
 
 This needs ate-env installed as in the [root README](../../README.md#get-started): a Substrate version that the
 [deployment guide](../../docs/deployment.md#prerequisites) names, and ate-env-api's SPIFFE ID (`spiffe://cluster.local/ns/<namespace>/sa/ate-env-api`, namespace

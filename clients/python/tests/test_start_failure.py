@@ -29,6 +29,7 @@ from ate_env_rl.errors import (
     START_FAILURE_NO_CAPACITY,
     FailedPreconditionError,
     RpcError,
+    SandboxLostError,
     SandboxStartError,
     map_rpc_error,
 )
@@ -96,12 +97,14 @@ async def test_exec_on_an_environment_that_crashed_while_waking(fake_stack):
         START_FAILURE_CRASHED,
     )
     rt = SubstrateEnvClientRuntime(client=client, env_id="dev1")
-    with pytest.raises(SandboxStartError) as exc:
+    with pytest.raises(SandboxLostError) as exc:
         await rt.exec_async("true")
     assert exc.value.reason == START_FAILURE_CRASHED
     assert exc.value.sandbox_id == "dev1"
     assert exc.value.retryable
     assert "assigned worker is draining" in str(exc.value)
+    assert isinstance(exc.value.__cause__, SandboxStartError)
+    assert exc.value.__cause__.reason == START_FAILURE_CRASHED
 
 
 async def test_read_file_when_no_worker_has_room(fake_stack):

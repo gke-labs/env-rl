@@ -41,6 +41,7 @@ from .errors import (
     PermissionDeniedError,
     PreflightError,
     RpcError,
+    SandboxLostError,
     SandboxStartError,
     SandboxUnavailableError,
 )
@@ -110,6 +111,9 @@ MAX_FAULT_DETAIL_LEN = 200
 _TIMEOUT_ERRORS = (TimeoutError, asyncio.TimeoutError, concurrent.futures.TimeoutError)
 _ALLOWED_START_REASONS: frozenset[str] = frozenset(
     {START_FAILURE_CRASHED, START_FAILURE_NO_CAPACITY}
+)
+_ALLOWED_LOST_REASONS: frozenset[str] = frozenset(
+    {"crashed", "deleted", "unreachable", "replaced", "restarted"}
 )
 _ALLOWED_STATUS_VALUES: frozenset[str] = frozenset(
     {f"grpc {code.name}" for code in grpc.StatusCode} | {"grpc RpcError"}
@@ -197,9 +201,9 @@ def _single_line(text: str) -> str:
 def classify_fault(exc: BaseException, phase: str) -> tuple[str, str]:
     """Classify ``exc`` into one of the 13 permitted ``(tier, category)`` pairs.
 
-    Implements the 16-row priority table in ``AC-26.2`` using ``phase``,
-    ``isinstance`` checks, structured attributes, and ``__cause__`` only. Never
-    inspects ``str(exc)``.
+    Implements the priority table in ``AC-26.2`` (including the FL-94
+    ``SandboxLostError`` crash row) using ``phase``, ``isinstance`` checks,
+    structured attributes, and ``__cause__`` only. Never inspects ``str(exc)``.
     """
     valid_phase = validate_fault_phase(phase)
     if not isinstance(exc, BaseException):
@@ -278,6 +282,10 @@ def classify_fault(exc: BaseException, phase: str) -> tuple[str, str]:
             return FAULT_TIER_DURING_EPISODE, FAULT_CAT_SANDBOX_CRASH
         return FAULT_TIER_DURING_EPISODE, FAULT_CAT_WAKE_RESUME_FAILURE
 
+    # Row 12a (FL-94): crashed SandboxLostError during episode.
+    if isinstance(exc, SandboxLostError) and exc.reason == START_FAILURE_CRASHED:
+        return FAULT_TIER_DURING_EPISODE, FAULT_CAT_SANDBOX_CRASH
+
     # Row 14: handle-wrapped InfrastructureError / SandboxProtocolError with policy __cause__.
     if (
         isinstance(exc, InfrastructureError)
@@ -298,10 +306,11 @@ def format_fault_detail(exc: BaseException, tier: str) -> str | None:
     """Return a single-line structured fault summary (<= 200 chars), or None for tier 2.
 
     Uses only the exception class name, allowlisted SDK structured fields
-    (``reason`` in ``START_FAILURE_*``, ``status`` in ``grpc <CODE>`` /
-    ``grpc RpcError``), gRPC ``code``, and ``__cause__`` class and gRPC ``code``.
-    Never reads ``str(exc)``, ``str(exc.__cause__)``, or arbitrary caller-set
-    ``reason`` / ``status`` strings.
+    (``reason`` in ``START_FAILURE_*`` or FL-88 ``SandboxLostError`` reasons,
+    ``status`` in ``grpc <CODE>`` / ``grpc RpcError``), gRPC ``code``, and
+    ``__cause__`` class and gRPC ``code``. Never reads ``str(exc)``,
+    ``str(exc.__cause__)``, or arbitrary caller-set ``reason`` / ``status``
+    strings.
     """
     if tier not in FAULT_TIERS:
         raise ValueError(f"tier must be one of {FAULT_TIERS}, got {tier!r}")
@@ -317,6 +326,13 @@ def format_fault_detail(exc: BaseException, tier: str) -> str | None:
         isinstance(exc, SandboxStartError)
         and type(exc.reason) is str
         and exc.reason in _ALLOWED_START_REASONS
+    ):
+        parts.append(f"reason={exc.reason}")
+
+    if (
+        isinstance(exc, SandboxLostError)
+        and type(exc.reason) is str
+        and exc.reason in _ALLOWED_LOST_REASONS
     ):
         parts.append(f"reason={exc.reason}")
 

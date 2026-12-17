@@ -114,15 +114,17 @@ SETUPTOOLS_SCM_PRETEND_VERSION=0.1.0 /tmp/swe-venv/bin/pip install \
 export PYTHON_BIN=/tmp/swe-venv/bin/python3
 ```
 
-Set `R2E_LIMIT` to at least your chosen `--r2e-images` count. Build the digest-pinned R2E-Gym
-`CommandAdapter` manifest with [`../make-r2e-dataset.py`](../make-r2e-dataset.py) and
+Set `R2E_LIMIT` to at least your chosen `--r2e-images` count. Substrate rejects mutable tags and
+requires digest-pinned references (`<repo>@sha256:<64 hex>`) in `ActorTemplate` objects because
+changing an image invalidates snapshots, so the tag-to-digest map (`r2e-images.json`) is required.
+Build the digest-pinned R2E-Gym `CommandAdapter` manifest with
+[`../make-r2e-dataset.py`](../make-r2e-dataset.py) and
 [`../../../integrations/uni-agent/scripts/resolve_images.sh`](../../../integrations/uni-agent/scripts/resolve_images.sh).
 The first pass lists every candidate image because the manifest pass skips any tag whose digest an
 earlier tag already uses, so it reads past the first `R2E_LIMIT` candidates and expects every read
-tag in `r2e-images.json`. Set `MODE=hubapi` on `resolve_images.sh` to query Docker Hub's tags API
-directly and rewrite output references to an Artifact Registry Docker Hub remote repository
-(`DOCKERHUB_REMOTE`, configured with upstream Docker Hub credentials for node pulls). That mapping
-serves any later `R2E_LIMIT`:
+tag in `r2e-images.json`. The example below uses `MODE=hubapi` to write references against a Docker
+Hub remote repository (`DOCKERHUB_REMOTE`), or `MODE=arapi` for a pre-mirrored Artifact Registry
+standard repository. That mapping serves any later `R2E_LIMIT`:
 
 ```bash
 R2E_LIMIT=20
@@ -136,6 +138,12 @@ MODE=hubapi "${ENV_REPO}/integrations/uni-agent/scripts/resolve_images.sh" \
   "${DOCKERHUB_REMOTE}" \
   "${MANIFEST_DIR}/r2e-images.json"
 
+# Or resolve from a pre-mirrored Artifact Registry standard repository with zero image pulls:
+# MODE=arapi "${ENV_REPO}/integrations/uni-agent/scripts/resolve_images.sh" \
+#   "${MANIFEST_DIR}/r2e-images.txt" \
+#   "${REGION}-docker.pkg.dev/${PROJECT}/r2e-gym" \
+#   "${MANIFEST_DIR}/r2e-images.json"
+
 "${PYTHON_BIN}" "${ENV_REPO}/benchmarking/swebench/make-r2e-dataset.py" \
   --source r2e_gym_easy \
   --limit "${R2E_LIMIT}" \
@@ -143,8 +151,21 @@ MODE=hubapi "${ENV_REPO}/integrations/uni-agent/scripts/resolve_images.sh" \
   --out "${MANIFEST_DIR}/r2e.jsonl"
 ```
 
-Default `MODE=proxy` resolves digests through `DOCKERHUB_REMOTE` (`crane digest`). Set `MODE=mirror`
-on `resolve_images.sh` when copying images by digest into a standard Artifact Registry repository.
+Supported `resolve_images.sh` modes and path options:
+
+- `MODE=proxy` (default): resolves digests through `DOCKERHUB_REMOTE` (or a mirror) with
+  `crane digest`. Needs `crane` and registry credentials.
+- `MODE=hubapi`: queries Docker Hub's tags API and rewrites output references to the target
+  repository. Avoids Docker Hub pull quota during resolution and needs neither `crane` nor registry
+  credentials (later node pulls still count against Docker Hub limits, so configure upstream Docker
+  Hub credentials on the remote repository).
+- `MODE=arapi`: lists a pre-mirrored Artifact Registry standard repository through the Artifact
+  Registry API (`gcloud artifacts docker images list --include-tags`) with zero image pulls and no
+  `*-docker.pkg.dev` data-plane traffic. Needs `gcloud` with repository read access, without `crane`.
+- `MODE=mirror`: copies images by digest into a standard Artifact Registry repository with `crane`.
+- `MIRROR_NAME_SEP` (default `/`): replaces `/` between the Docker Hub namespace and repository in
+  the target path across all four modes (for example, `MIRROR_NAME_SEP=-` for mirrors that flatten
+  `org/repo` into `<registry>/org-repo`).
 
 Build the SWE-bench Verified manifest with [`../make-dataset.py`](../make-dataset.py). Request extra
 rows above `--swe-images` (for example `SWE_IMAGES + 10`, up to `500`) because

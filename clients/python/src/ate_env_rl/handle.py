@@ -120,9 +120,8 @@ class SandboxHandle:
     # Set before a set_egress_policy call: the sandbox no longer matches the
     # pool of its policy, so a recycle deletes it (FL-28).
     _egress_policy_changed: bool = field(default=False, init=False, repr=False, compare=False)
-    # Set when a guest call raises a sandbox-loss error: the sandbox may be
-    # crashed, deleted, or unreachable even when suspend would still succeed,
-    # so a recycle deletes it (FL-58).
+    # Set when a guest call raises a sandbox-loss error (FL-58) or is_alive
+    # returns False (FL-95): a recycle deletes the sandbox instead of pooling it.
     _sandbox_lost: bool = field(default=False, init=False, repr=False, compare=False)
 
     # Substrings that mark a command as grading when the caller passes no
@@ -631,6 +630,32 @@ class SandboxHandle:
             self._note_guest_error(exc, not_found_means_lost=True)
             raise
 
+    def is_alive(self, timeout: float | timedelta | None = None) -> bool:
+        """Return whether the sandbox is still usable without running a command (FL-89).
+
+        Returns what the runtime's ``is_alive(timeout=timeout)`` returns, where
+        ``timeout`` (seconds or a ``timedelta``) is the gRPC deadline of the
+        probe. On a handle whose release or recycle has begun or succeeded,
+        returns False and makes no call. Once this returns False, a later
+        recycle deletes the sandbox instead of pooling it, even if a later
+        ``is_alive`` returns True (FL-95).
+        """
+        if self._release_started():
+            return False
+        alive = bool(self.runtime.is_alive(timeout=timeout))
+        if not alive:
+            self._sandbox_lost = True
+        return alive
+
+    async def is_alive_async(self, timeout: float | timedelta | None = None) -> bool:
+        """Asynchronously return whether the sandbox is still usable; as ``is_alive`` (FL-89, FL-95)."""
+        if self._release_started():
+            return False
+        alive = bool(await self.runtime.is_alive_async(timeout=timeout))
+        if not alive:
+            self._sandbox_lost = True
+        return alive
+
     def _begin_release(self) -> bool:
         """Claim the release: False when it is done or another caller runs it."""
         with self._release_lock:
@@ -649,7 +674,8 @@ class SandboxHandle:
             self._on_release(self)
 
     def _release_started(self) -> bool:
-        return self._released or self._releasing
+        with self._release_lock:
+            return self._released or self._releasing
 
     def _release_sync(self, recycle: bool) -> bool:
         """Release or recycle once; returns whether this call did it."""
@@ -711,18 +737,20 @@ class SandboxHandle:
         the actor in the state left by the previous workload.
 
         The pool is the one of the policy the sandbox was created with
-        (FL-27). After ``set_egress_policy`` on this handle (FL-28) or a
+        (FL-27). After ``set_egress_policy`` on this handle (FL-28),
+        ``is_alive`` / ``is_alive_async`` returning False (FL-95), or a
         sandbox-loss error from a guest call (FL-58), this method deletes the
         sandbox rather than pooling it. Sandbox-loss errors include
-        ``SandboxUnavailableError`` (which also covers guest filesystem
-        ``INTERNAL`` errors such as reading a directory or a failed open),
-        ``SandboxStartError`` (including ``no-capacity``), and on
+        ``SandboxUnavailableError`` (which also covers ``SandboxLostError`` and
+        guest filesystem ``INTERNAL`` errors such as reading a directory or a
+        failed open), ``SandboxStartError`` (including ``no-capacity``), and on
         ``check_egress`` an environment ``NotFoundError`` or loss transport
         ``RpcError``. The lost-sandbox flag is sticky for the lifetime of the
-        handle: a later successful call does not clear it. Command timeouts,
-        cancellations, missing guest files, ``CommandStartError``, and
-        ``SandboxProtocolError`` still pool, so callers that want to discard a
-        sandbox after those outcomes should call ``release()``.
+        handle: a later successful call or a later ``is_alive`` returning True
+        does not clear it. Command timeouts, cancellations, missing guest
+        files, ``CommandStartError``, and ``SandboxProtocolError`` still pool,
+        so callers that want to discard a sandbox after those outcomes should
+        call ``release()``.
 
         Runs once per handle, as ``release`` does.
         """
@@ -736,18 +764,20 @@ class SandboxHandle:
         the actor in the state left by the previous workload.
 
         The pool is the one of the policy the sandbox was created with
-        (FL-27). After ``set_egress_policy`` on this handle (FL-28) or a
+        (FL-27). After ``set_egress_policy`` on this handle (FL-28),
+        ``is_alive`` / ``is_alive_async`` returning False (FL-95), or a
         sandbox-loss error from a guest call (FL-58), this method deletes the
         sandbox rather than pooling it. Sandbox-loss errors include
-        ``SandboxUnavailableError`` (which also covers guest filesystem
-        ``INTERNAL`` errors such as reading a directory or a failed open),
-        ``SandboxStartError`` (including ``no-capacity``), and on
+        ``SandboxUnavailableError`` (which also covers ``SandboxLostError`` and
+        guest filesystem ``INTERNAL`` errors such as reading a directory or a
+        failed open), ``SandboxStartError`` (including ``no-capacity``), and on
         ``check_egress`` an environment ``NotFoundError`` or loss transport
         ``RpcError``. The lost-sandbox flag is sticky for the lifetime of the
-        handle: a later successful call does not clear it. Command timeouts,
-        cancellations, missing guest files, ``CommandStartError``, and
-        ``SandboxProtocolError`` still pool, so callers that want to discard a
-        sandbox after those outcomes should call ``release()``.
+        handle: a later successful call or a later ``is_alive`` returning True
+        does not clear it. Command timeouts, cancellations, missing guest
+        files, ``CommandStartError``, and ``SandboxProtocolError`` still pool,
+        so callers that want to discard a sandbox after those outcomes should
+        call ``release()``.
 
         Runs once per handle, as ``release`` does.
         """

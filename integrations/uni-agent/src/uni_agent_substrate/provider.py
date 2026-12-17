@@ -57,6 +57,7 @@ from typing import Any, NoReturn
 from ate_env_rl import Client, Env
 from ate_env_rl.errors import (
     START_FAILURE_CRASHED,
+    CommandStartError,
     EnvError,
     FailedPreconditionError,
     InfrastructureError,
@@ -65,10 +66,14 @@ from ate_env_rl.errors import (
     PermissionDeniedError,
     ProcessExitedError,
     RpcError,
+    SandboxLostError,
     SandboxStartError,
     SandboxUnavailableError,
 )
-from ate_env_rl.runtime.substrate_env_client import guest_infra_error
+from ate_env_rl.runtime.substrate_env_client import (
+    guest_infra_error,
+    lost_sandbox_error,
+)
 from ate_env_rl.types import EnvironmentStatus, Signal
 from uni_agent.sandbox.base import ExecResult, Sandbox, SandboxConfig
 from uni_agent.sandbox.registry import register_sandbox
@@ -86,6 +91,7 @@ _ALIVE = {
     EnvironmentStatus.PAUSED,
 }
 _STREAM_RETRIES = 3
+_PROBE_TIMEOUT_S = 10.0
 
 # One client per (event loop, endpoint, token): uni-agent runs tasks in Ray task processes, each with
 # its own loop, and grpc.aio channels are bound to a loop. Keyed on the loop object itself (weakly) so
@@ -466,14 +472,18 @@ class AteEnvSandbox(Sandbox):
     async def start(self) -> None:
         """Create an environment and wake it, waiting for the pool instead of failing.
 
-        Two wait conditions, both bounded by ``start_wait_s`` (uni-agent's ``SANDBOX_STARTUP_TIMEOUT`` must
-        cover it): the pool is full ("no worker has room": the environment is unplaced, delete it and queue
-        a new one with backoff) or the wake missed the server's budget under a startup wave ("did not answer
-        within the wake budget" while RESUMING: keep the same environment and probe again; deleting it
-        mid-resume is rejected and would leave an orphan holding the booking). Start-ups are also gated
-        job-wide by ``startup_concurrency`` (``SANDBOX_STARTUP_CONCURRENCY``), so a step of thousands of
-        sessions does not hit the control plane with every create and wake at once. Treating any of this as
-        fatal would make ``max_concurrent_sessions`` a hard cap on the sandbox pool.
+        Two wait conditions, both bounded by ``start_wait_s``: the pool is full ("no worker has
+        room": the environment is unplaced, delete it and queue a new one with backoff) or the wake
+        missed the server's budget under a startup wave ("did not answer within the wake budget"
+        while RESUMING: keep the same environment and probe again; deleting it mid-resume is rejected
+        and would leave an orphan holding the booking). Start-ups are also gated job-wide by
+        ``startup_concurrency`` (``SANDBOX_STARTUP_CONCURRENCY``), so a step of thousands of
+        sessions does not hit the control plane with every create and wake at once. Treating any of
+        this as fatal would make ``max_concurrent_sessions`` a hard cap on the sandbox pool.
+
+        After the readiness probe succeeds and the startup slot is released, ``start`` probes once
+        with a 10 s deadline outside ``start_wait_s`` to record the sandbox ``uid`` and guest boot
+        ID (UA-8). Set uni-agent's ``SANDBOX_STARTUP_TIMEOUT`` to cover ``start_wait_s`` plus 10 s.
         """
         client = _client_for(self.endpoint, self._token)
         rootfs = resolve_image(self.image, self._digests)
@@ -500,7 +510,11 @@ class AteEnvSandbox(Sandbox):
                     self.env_id = env_id
                 try:
                     # First command wakes the environment (cold images pay the template derivation and pull).
-                    res = await self._exec(["true"], timeout=min(300.0, self.runtime_timeout))
+                    res = await self._exec(
+                        ["true"],
+                        timeout=min(300.0, self.runtime_timeout),
+                        probe_on_loss=False,
+                    )
                     if res.exit_code != 0:
                         raise RuntimeError(
                             f"environment {self.env_id} did not become ready: exit {res.exit_code} {res.stderr[-300:]}"
@@ -531,10 +545,21 @@ class AteEnvSandbox(Sandbox):
                         last_log = time.monotonic()
                     await asyncio.sleep(min(30.0, 5.0 * attempt) * (0.75 + 0.5 * random.random()))
                     continue
-                logger.info("ate_env sandbox %s ready in %.1fs after %d attempt(s) (image %s)",
-                            self.env_id, time.monotonic() - t0, attempt, rootfs)
-                await self._registry("heartbeat", self.env_id, self._lease_s(), wait=False)
-                return
+                break
+        env = self._env
+        if env is None:
+            return
+        try:
+            # Record uid and guest boot ID once the environment is running (UA-8).
+            await env.probe(timeout=_PROBE_TIMEOUT_S)
+        except Exception as exc:
+            logger.debug("ate_env sandbox %s identity probe failed: %s", self.env_id, exc)
+        except BaseException:
+            await self.stop()
+            raise
+        logger.info("ate_env sandbox %s ready in %.1fs after %d attempt(s) (image %s)",
+                    self.env_id, time.monotonic() - t0, attempt, rootfs)
+        await self._registry("heartbeat", self.env_id, self._lease_s(), wait=False)
 
     def _lease_s(self) -> float:
         """Registry lease for a running environment: the whole session budget plus margin, renewed on every
@@ -571,10 +596,19 @@ class AteEnvSandbox(Sandbox):
             return
 
     async def is_alive(self) -> bool:
-        if self._env is None:
+        env = self._env
+        if env is None:
             return False
         try:
-            return (await self._env.info()).status in _ALIVE
+            return await env.is_alive(timeout=_PROBE_TIMEOUT_S)
+        except RpcError as exc:
+            if getattr(exc.code, "name", "") == "UNIMPLEMENTED":
+                try:
+                    info = await asyncio.wait_for(env.info(), timeout=_PROBE_TIMEOUT_S)
+                except Exception:
+                    return False
+                return info.status in _ALIVE
+            return False
         except Exception:
             return False
 
@@ -583,13 +617,16 @@ class AteEnvSandbox(Sandbox):
             raise RuntimeError("ate_env sandbox is not started")
         return self._env
 
-    def _raise_mapped_guest_error(
+    async def _raise_mapped_guest_error(
         self,
         exc: EnvError,
         *,
+        env: Env | None = None,
         file_op: bool = False,
         allow_missing_file: bool = False,
         allow_process_start_passthrough: bool = False,
+        probe_on_loss: bool = True,
+        probe_on_command_start: bool = False,
     ) -> NoReturn:
         """Classify a guest-call ``EnvError`` while preserving live-guest rejections.
 
@@ -599,7 +636,10 @@ class AteEnvSandbox(Sandbox):
         ``file_op`` is True), guest process-start ``INTERNAL`` (``starting
         process: ``) and process-cap ``RESOURCE_EXHAUSTED`` (when
         ``allow_process_start_passthrough`` is True on command calls), and
-        finally ``guest_infra_error``.
+        finally ``guest_infra_error``. When ``probe_on_loss`` is True (post-start
+        calls), ``SandboxUnavailableError``, ``CommandStartError`` from an output
+        stream (``probe_on_command_start``), and crashed ``SandboxStartError``
+        probe once via ``lost_sandbox_error`` (UA-9, UA-10).
         """
         if isinstance(exc, ProcessExitedError):
             raise exc
@@ -619,6 +659,29 @@ class AteEnvSandbox(Sandbox):
             if code_name == "RESOURCE_EXHAUSTED" and _GUEST_PROCESS_CAP_RE.match(str(exc)):
                 raise exc
         mapped = guest_infra_error(exc, self.env_id or "")
+        if mapped is not exc:
+            mapped.__cause__ = exc
+        probe_env = env if env is not None else self._env
+        if probe_on_loss and probe_env is not None:
+            if isinstance(mapped, SandboxStartError) and mapped.reason == START_FAILURE_CRASHED:
+                lost = await _probe_lost_sandbox(probe_env, mapped)
+                if lost is not None and lost.reason == START_FAILURE_CRASHED:
+                    raise lost from mapped
+                sandbox_id = mapped.sandbox_id or self.env_id
+                raise SandboxLostError(
+                    f"sandbox {sandbox_id} crashed" if sandbox_id else "sandbox crashed",
+                    sandbox_id=sandbox_id,
+                    status=mapped.status,
+                    reason=START_FAILURE_CRASHED,
+                    crash_reason="",
+                ) from mapped
+            if (
+                isinstance(mapped, SandboxUnavailableError)
+                and not isinstance(mapped, SandboxLostError)
+            ) or (probe_on_command_start and isinstance(mapped, CommandStartError)):
+                lost = await _probe_lost_sandbox(probe_env, mapped)
+                if lost is not None:
+                    raise lost from mapped
         if mapped is exc:
             raise exc
         raise mapped from exc
@@ -669,25 +732,31 @@ class AteEnvSandbox(Sandbox):
         workdir: str | None = None,
         env: dict[str, str] | None = None,
         allow_process_start_passthrough: bool = False,
+        probe_on_loss: bool = True,
     ) -> ExecResult:
+        env_handle = self._require_env()
         limit = float(timeout) if timeout else self.runtime_timeout
         for attempt in range(1, _START_RETRIES + 1):
             try:
-                proc = await self._require_env().start_process(list(argv), cwd=workdir or "", env=env, timeout=limit)
+                proc = await env_handle.start_process(list(argv), cwd=workdir or "", env=env, timeout=limit)
                 break
             except RpcError as exc:
                 if attempt == _START_RETRIES or not _is_transient_route_error(exc):
-                    self._raise_mapped_guest_error(
+                    await self._raise_mapped_guest_error(
                         exc,
+                        env=env_handle,
                         allow_process_start_passthrough=allow_process_start_passthrough,
+                        probe_on_loss=probe_on_loss,
                     )
                 logger.warning("ate_env start_process for %s did not get through (%s); retrying in %ds",
                                self.env_id, str(exc)[:160], 5 * attempt)
                 await asyncio.sleep(5.0 * attempt)
             except EnvError as exc:
-                self._raise_mapped_guest_error(
+                await self._raise_mapped_guest_error(
                     exc,
+                    env=env_handle,
                     allow_process_start_passthrough=allow_process_start_passthrough,
+                    probe_on_loss=probe_on_loss,
                 )
         deadline = time.monotonic() + limit + 5.0
         out, err = bytearray(), bytearray()
@@ -718,31 +787,40 @@ class AteEnvSandbox(Sandbox):
             except RpcError as exc:
                 retries += 1
                 if retries > _STREAM_RETRIES:
-                    self._raise_mapped_guest_error(exc)
+                    await self._raise_mapped_guest_error(exc, env=env_handle, probe_on_loss=probe_on_loss)
                 logger.warning("ate_env output stream for %s interrupted (%s); re-attaching", self.env_id, exc)
                 await asyncio.sleep(min(2.0 * retries, 10.0))
             except EnvError as exc:
-                self._raise_mapped_guest_error(exc)
+                await self._raise_mapped_guest_error(
+                    exc,
+                    env=env_handle,
+                    probe_on_loss=probe_on_loss,
+                    probe_on_command_start=True,
+                )
         code = exit_info.exit_code
         if code == 137 and time.monotonic() >= deadline - 5.0 - 1.0:
             raise TimeoutError(f"command killed at its {limit:g}s timeout: {argv[:3]}")
         return ExecResult(exit_code=code, stdout=_text(out), stderr=_text(err))
 
     async def read_file(self, path: str) -> bytes:
+        env_handle = self._require_env()
         try:
-            return await self._require_env().read_file_bytes(path)
+            return await env_handle.read_file_bytes(path)
         except EnvError as exc:
-            self._raise_mapped_guest_error(exc, file_op=True, allow_missing_file=True)
+            await self._raise_mapped_guest_error(
+                exc, env=env_handle, file_op=True, allow_missing_file=True
+            )
 
     async def write_file(self, path: str, content: bytes | str) -> None:
         data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
         parent = posixpath.dirname(path)
         if parent and parent != "/":
             await self._exec(["mkdir", "-p", parent], timeout=30)   # awaited: write_file must not race the mkdir
+        env_handle = self._require_env()
         try:
-            await self._require_env().write_file(path, data)
+            await env_handle.write_file(path, data)
         except EnvError as exc:
-            self._raise_mapped_guest_error(exc, file_op=True)
+            await self._raise_mapped_guest_error(exc, env=env_handle, file_op=True)
 
     async def upload_file(self, local_file: Path | str, remote_file: str) -> None:
         await self.write_file(remote_file, Path(local_file).read_bytes())
@@ -797,6 +875,14 @@ class AteEnvShell:
             await self._sandbox.exec(["rm", "-rf", self._state], timeout=30)
         except Exception:  # best effort; the environment is deleted at stop()
             pass
+
+
+async def _probe_lost_sandbox(env: Env, cause: BaseException) -> SandboxLostError | None:
+    """Call ``lost_sandbox_error`` once with the liveness deadline, treating client errors as None."""
+    try:
+        return await lost_sandbox_error(env, cause=cause, timeout=_PROBE_TIMEOUT_S)
+    except EnvError:
+        return None
 
 
 def _text(data: bytearray) -> str:

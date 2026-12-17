@@ -31,11 +31,12 @@ from typing import Any
 
 import grpc
 
-from ..client import DEFAULT_ATESPACE, Client
+from ..client import DEFAULT_ATESPACE, Client, _unwrap_auth_token
 from ..config import (
     FLEET_OWNER_LABEL,
     FLEET_RUN_ID_LABEL,
     WARM_POOL_RUN_ID,
+    SecretStr,
     TracerConfig,
     validate_time_to_live_s,
 )
@@ -280,7 +281,7 @@ class SubstrateBackendDriver(BackendDriver):
         api_endpoint: str | None = None,
         atespace: str = DEFAULT_ATESPACE,
         worker_family: str = "c2",
-        auth_token: str | None = None,
+        auth_token: str | SecretStr | None = None,
         *,
         client: Client | None = None,
         image_templates: Mapping[str, str] | None = None,
@@ -331,7 +332,7 @@ class SubstrateBackendDriver(BackendDriver):
         self.api_endpoint = target
         self.atespace = atespace or DEFAULT_ATESPACE
         self.worker_family = worker_family
-        self.auth_token = auth_token
+        self.auth_token: str | None = _unwrap_auth_token(auth_token)
         self.image_templates = dict(image_templates or {})
         self.default_template = default_template
         self.labels = dict(labels or {})

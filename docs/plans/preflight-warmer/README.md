@@ -207,7 +207,10 @@ domain that carries N concurrent environments needs about N / 3 workers, the pla
 worker count per domain as an input next to the node count and the cache budget
 (`ListPlacementDomains`, #235, merged, reports `workers` per domain next to `nodes` and
 `node_slots`; the planner reads it since #312, row 21). The server caps probes per node, not per
-worker, at `-warm-max-probes-per-node` (default 2), across `WarmImage` calls on one selector.
+worker, at `-warm-max-probes-per-node` (default 2), across `WarmImage` calls on one selector. Size
+`-warm-max-probes-per-node` times the `ate-env-api` replica count against the real sandbox slots per
+node, leaving room for concurrent golden bakes (keep the default of 2 on small or busy pools; see
+[docs/deployment.md](../../deployment.md#1-deploy-the-kubernetes-resources)).
 
 ### The pre-flight pass
 
@@ -689,7 +692,10 @@ the `-preflight-*` flags set the knobs of the pass since #405), and have Validit
 coverage file; the report's `validity.evidence` says which evidence held. `bench prewarm` ensures
 the templates and waits for the goldens, and puts no image on a node. `ate-env warm-image` drives
 `WarmImage` for one image and one domain and does not wait for the golden. Keep `probes_per_node` at
-2 unless `ate-env-api` runs with a higher `-warm-max-probes-per-node`.
+2 unless `ate-env-api` runs with a higher `-warm-max-probes-per-node` (add it to the `ate-env-api`
+Deployment arguments; size the cap times the replica count against real sandbox slots per node,
+leaving room for concurrent golden bakes, as in
+[docs/deployment.md](../../deployment.md#1-deploy-the-kubernetes-resources)).
 
 In Python, `FleetConfig(preflight=True)` runs the pass from `setup()` and from `run()` of both
 fleets, with five `preflight_*` knobs and a `preflight` summary in the run report;

@@ -34,9 +34,19 @@ a follow-up.
   `kubectl -n ate-env get pods` restarts; 10 per node still did that in validation).
   With other worker sizes, capacity = replicas x floor(worker CPU / 2); 10 workers of
   27 CPU (13 environments each) carried 128 sessions.
-- Per-instance task images reachable by the nodes as digest-pinned references: an
-  Artifact Registry remote repository proxying Docker Hub (no copying) or a mirror that
-  the node service account can read. Resolving a digest from the prep machine proves
+- Per-instance task images reachable by the cluster as digest-pinned references:
+  an Artifact Registry remote repository proxying Docker Hub (no copying) or a
+  mirror with `roles/artifactregistry.reader` granted to both GKE pull
+  identities (or to the `atelet` principal alone on Workload Identity clusters
+  without host-network streaming plugins). Plain pulls on Workload Identity
+  clusters use
+  `principal://iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/<project>.svc.id.goog/subject/ns/ate-system/sa/atelet`
+  (`ns/ate-system/sa/atelet`), while host-network streaming plugins (such as the
+  GKE Image Streaming plugin) and non-Workload-Identity nodes use the node
+  service account. Without the `atelet` grant on a Workload Identity cluster,
+  pulls fail with a denied error for
+  `artifactregistry.repositories.downloadArtifacts`. Resolving a digest from the
+  prep machine proves
   nothing about the nodes: an image they cannot pull fails only at actor start, as
   `ACTOR_STATE_CRASHED` with `imageCache.EnsureImage ... token` in the actor's crash message
   and `UNAVAILABLE ... AssignWorker prerequisite not met` in the agent log; the provider
