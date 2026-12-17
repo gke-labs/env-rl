@@ -1,7 +1,7 @@
 # Plan: a quota and garbage collection for derived templates
 
-Status: proposal, 2026-12-15, checked against `main` at `d6099f01` and Substrate at the pin
-(`go.ate.dev/substrate v1.0.0`). The criteria are rows `TG-1` to `TG-39` of
+Status: proposal, 2026-12-15, checked against `main` at `ffef3d11` and Substrate at the pin
+(`go.ate.dev/substrate v1.0.0`). The criteria are rows `TG-1` to `TG-41` of
 [acceptance-criteria.md](./acceptance-criteria.md), group `TG`. Decisions `TG-A` to `TG-I` are
 proposals until the review. Issue: #44 (gap 9 of the threat model, the last open part of the
 lifecycle item). This plan touches the fleet lifecycle area;
@@ -103,10 +103,13 @@ their own.
 
 A template is derived when it has an image volume named `guest` and its name equals
 `ImageTemplateName(prefix, image)`, where `image` is its first container's image and `prefix` is its
-name without the last `-<12 hex>`. This is the reporter's rule, moved into `apiservice` as is, so
-both use one function. A base that `ate-env manifest template` writes runs the guest as its
-container image and never matches. An operator's own template of the same shape matches too; the dry
-run shows it before any delete (open question 4).
+name without the last `-<12 hex>`. This is the reporter's rule (`templateOf`,
+`internal/reporter/convert.go:70-96`), moved into `internal/ate` (already imported by both
+`internal/apiservice` and `internal/reporter`, and permitted by `hack/verify/layers.py`) so both use
+one function without `internal/reporter` importing `internal/apiservice`. A base that
+`ate-env manifest template` writes runs the guest as its container image and never matches. An
+operator's own template of the same shape matches too; the dry run shows it before any delete (open
+question 4).
 
 ### The quota (TG-B)
 
@@ -175,25 +178,40 @@ an empty atespace returns. As in the deadline sweep (EM-F), there is no leader: 
 idempotent, and the record serializes the replicas. One sweep runs these steps:
 
 1. Candidates: the derived templates whose effective last use is older than their threshold (`D`, or
-   the failed threshold below), with no `delete_time`.
-2. For each candidate, read the record from the Kubernetes API server, and drop it when that copy is
-   fresh (EM-F).
-3. Mark each remaining record `gc=deleting` with an update on the resource version of step 2. A
-   conflict means a create wrote `last_used` since: drop it.
+   the failed threshold below) and that have no `delete_time`, plus any derived template with
+   `delete_time` set whose record is not marked `gc=failed` and has no fresh `gc=deleting` mark (so
+   a later sweep runs `DeleteActorTemplate` again to finish an interrupted or earlier failed
+   delete).
+2. For each candidate, read the record from the Kubernetes API server. For a template without
+   `delete_time`, drop it when that copy is fresh (EM-F), or is marked `gc=failed` or has a fresh
+   `gc=deleting` mark; for a template with `delete_time`, drop it when that copy is marked
+   `gc=failed` or has a fresh `gc=deleting` mark.
+3. Mark each remaining record `gc=deleting` with `gc_time = now` via an update on the resource
+   version of step 2 (or a create when a template with `delete_time` has no record). A conflict
+   means a create wrote `last_used` or another sweep took the mark since: drop it. From step 3 until
+   step 8, a background loop renews `gc_time` every 30 s for each remaining marked record using its
+   latest resource version; a conflict drops that template from the sweep.
 4. Once per atespace, after all marks: `ListTags` with an empty atespace (once per sweep, before the
    actor lists so an actor started from a tag cannot slip past if the tag is deleted before the tag
    list, which matters for `source_snapshot` in #202), `ListActors` for each atespace, and the
    template list of step 1. Decide each marked template from these (TG-E). In use, or any list
-   failed: write `last_used = now` (in use only), clear the mark, and drop it.
+   failed: write `last_used = now` (in use only, when `delete_time` is unset), clear the mark, and
+   drop it.
 5. Take the template's in-process write lock with a bounded `TryLock` (30 s). On a timeout, clear
    the mark and drop it until the next sweep.
 6. With `--template-gc-dry-run`: release the lock, clear the mark, log the template, count it as
    `dry_run="true"`, and stop here.
-7. `DeleteActorTemplate` with the uid as the precondition, renewing `gc_time` while the call runs.
-   Substrate deletes the golden actor, the golden tag and its snapshot, then the row. `NotFound` is
-   success. On `Aborted`, read the template: another uid (a recreate on another replica) clears the
-   mark and refreshes the record; the same uid (the reconciler holds the lease) keeps the mark for
-   the next sweep. `FailedPrecondition`: see refused deletes.
+7. Immediately before deleting, update the marked record's `gc_time` with the mark's current
+   resource version; on a conflict (another replica cleared a stale mark or replaced the record),
+   drop the template without calling `DeleteActorTemplate` (`TG-40`). Then call
+   `DeleteActorTemplate` with the uid as the precondition and a 60 s call timeout (shorter than the
+   2-minute stale limit), continuing the 30 s `gc_time` renewal until step 8. For a template that
+   already has `delete_time` set, `DeleteActorTemplate` resumes and completes deleting the golden
+   actor, golden tag, and template row. `NotFound` is success. On `Aborted`, read the template:
+   another uid (a recreate on another replica) clears the mark and refreshes the record; the same
+   uid (the reconciler holds the lease) keeps the mark for the next sweep. `FailedPrecondition`: see
+   refused deletes; on any other non-terminal failure, clear `gc=deleting` (keeping
+   `delete_failures`) and drop it until the next sweep.
 8. Delete the record, with its uid and resource version as the precondition.
 
 The sweep also deletes records whose template is gone or has another uid, after a grace of 1 minute,
@@ -231,7 +249,10 @@ and again after:
   `DeleteActorTemplate` sets `delete_time` and then fails or leaves the template past 30 s, the
   create returns `Unavailable` instead of cold-booting on the deleting template.
 - A mark whose `gc_time` is older than 2 minutes is stale (its replica died). The next sweep or use
-  clears it, unless the template has `delete_time` set.
+  clears it, unless the template has `delete_time` set (in which case a later sweep takes over the
+  stale mark in step 3 and completes the delete). With the pre-step-7 mark update, the 60 s
+  `DeleteActorTemplate` call timeout, and up to 30 s of renewal or scheduling slack, the 2-minute
+  stale limit permits a clock difference between replicas of up to 30 s.
 - `gc=failed` is cleared only by an operator's delete of the template or the record, or by a
   template with another uid. A use never clears it.
 
@@ -247,6 +268,10 @@ minutes in each create path; a create past the cap returns `DeadlineExceeded`.
   `D`) passed since that check. The 10-minute cap ends the use first.
 - An actor that already exists is caught by step 4, and a use on this replica in flight holds the
   read lock that step 5 waits for.
+- A live sweep renews `gc_time` every 30 s from step 3 until step 8, updates `gc_time` on the mark's
+  resource version immediately before step 7, and caps `DeleteActorTemplate` at 60 s, so a live
+  sweep's mark stays fresh and any conflict with a use that cleared a stale mark drops the delete
+  before `DeleteActorTemplate` runs.
 - Substrate's `delete_time` stops any use that comes after step 7 starts.
 
 What this does not cover: actors made outside `ate-env-api` (`bench`'s direct mode, direct calls to
@@ -275,8 +300,10 @@ Substrate deletes the golden actor first, whatever its state (`ensureGoldenActor
 refuse that delete for a `CRASHED` actor after a failed resume (`FailedPrecondition`, the case of
 EM-I), and the template then stays with `delete_time` set. The sweep treats this as the deadline
 sweep does (EM-I). A `FailedPrecondition` counts in `delete_failures`, and refusals less than 15 s
-apart count once. Other failures are tried again and not counted. After 5 counted tries, the record
-is marked `gc=failed`, the sweep stops for that template, and one log line and one sample of
+apart count once; before 5 counted tries, the sweep clears `gc=deleting` so the next sweep picks up
+the template again via its `delete_time`. Other failures clear `gc=deleting`, are tried again on the
+next sweep, and are not counted. After 5 counted tries, the record is marked `gc=failed`, the sweep
+stops for that template, and one log line and one sample of
 `ate_env_api_template_gc_delete_failed_total` report it. Creates of that image return `Unavailable`
 (TG-F) until an operator removes the template. A template with `delete_time` does not count toward
 the quota.
@@ -301,7 +328,7 @@ refusal logs the template's atespace, name, uid, image, effective last use and r
 - Write on use: at most one write per template per `G` on each replica, fewer when the informers
   share writes. These writes are in the create path. Worst case at `D = 1h` (`G = 6 min`): 5000
   templates in active use cost 14 writes a second on each replica, which is 28% of the default
-  `--environment-store-qps` (50, `cmd/ate-env-api/main.go:609`). At `D = 24h` (`G = 1h`): 1.4 writes
+  `--environment-store-qps` (50, `cmd/ate-env-api/main.go:619`). At `D = 24h` (`G = 1h`): 1.4 writes
   a second (2.8%).
 - Sweep: per atespace, one `ListActors`; per sweep, one `ListActorTemplates` and one `ListTags`
   across atespaces; one Kubernetes read and two writes per candidate.
@@ -322,14 +349,14 @@ verb. The Substrate token needs the global `ListActorTemplates` and `ListTags` p
 
 ## Failure modes
 
-| Failure                                            | What happens                                                                                                    |
-| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| Kubernetes API down                                | The sweep cannot mark, so it deletes nothing. Uses with a fresh record go on; uses that must write fail (TG-C). |
-| Substrate list fails or is denied                  | The sweep deletes nothing in that atespace or sweep.                                                            |
-| A use hits a template during step 4's in-use lists | The record is marked `gc=deleting` before step 4; the use waits up to 30 s (or its deadline) while step 4 runs. |
-| A replica dies mid-delete                          | The mark goes stale after 2 minutes; Substrate's `delete_time` keeps uses off until a later sweep finishes.     |
-| Substrate refuses the golden delete                | `gc=failed` after 5 tries; creates of that image get `Unavailable`; an operator cleans up.                      |
-| The sweep is turned off and on again               | The epoch gives each template a full idle period again.                                                         |
+| Failure                                            | What happens                                                                                                                                                                                                                                                                                  |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Kubernetes API down                                | The sweep cannot mark, so it deletes nothing. Uses with a fresh record go on; uses that must write fail (TG-C).                                                                                                                                                                               |
+| Substrate list fails or is denied                  | The sweep deletes nothing in that atespace or sweep.                                                                                                                                                                                                                                          |
+| A use hits a template during step 4's in-use lists | The record is marked `gc=deleting` before step 4; the use waits up to 30 s (or its deadline) while step 4 runs.                                                                                                                                                                               |
+| A replica dies mid-delete                          | After 2 minutes the mark is stale: if `delete_time` was not set, the next sweep or use clears it; if `delete_time` was set, `TG-8` keeps uses off and the next sweep includes the template in step 1, takes over the mark in step 3, and completes `DeleteActorTemplate` in step 7 (`TG-41`). |
+| Substrate refuses the golden delete                | `gc=failed` after 5 tries; creates of that image get `Unavailable`; an operator cleans up.                                                                                                                                                                                                    |
+| The sweep is turned off and on again               | The epoch gives each template a full idle period again.                                                                                                                                                                                                                                       |
 
 ## Compatibility and upgrade
 
@@ -367,9 +394,11 @@ The threat model's gap 9 and the "Template growth" row of "On-demand rootfs imag
   The multi-replica rows use two `Server`s on one control plane and one store, as
   `TestTwoReplicasSweepTheSameEnvironment` and `recreate_replicas_test.go` do.
 - A property test (`rapid`) for `TG-30`: random interleavings of uses on two replicas, sweeps on
-  both, and informer delays, within the 10-minute cap.
-- A Kind e2e for `TG-39`. The PR pins the failure mode that Kind shows for a missing image
-  (`CRASHED` golden or a stuck bake); both are candidates after the failed threshold.
+  both (including slow sweeps across many candidates or slow steps), and informer delays, within the
+  10-minute cap.
+- A Kind e2e check (`check_tg39_template_gc` in `hack/ci/e2e.py`) for `TG-39`, waiting `F` plus up
+  to one jittered sweep interval (5 min 30 s). The PR pins the failure mode that Kind shows for a
+  missing image (`CRASHED` golden or a stuck bake); both are candidates after the failed threshold.
 
 ## Overlaps with the fleet lifecycle plans
 
@@ -384,12 +413,12 @@ The threat model's gap 9 and the "Template growth" row of "On-demand rootfs imag
 
 | Pull request | Content                                                                                                                                                                                                  | After |
 | ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
-| this         | This plan and `TG-1` to `TG-39`                                                                                                                                                                          |       |
-| 1            | The shared "is derived" function, used by the reporter (no behavior change)                                                                                                                              | this  |
+| this         | This plan and `TG-1` to `TG-41`                                                                                                                                                                          |       |
+| 1            | The shared "is derived" function in `internal/ate`, used by `internal/apiservice` and `internal/reporter` (no behavior change)                                                                           | this  |
 | 2            | The quota: the flag, the cached count, the `replace` bypass, the error, the metric, the manifest flag, the threat model row (`TG-1` to `TG-7`)                                                           | 1     |
 | 3            | A use never creates an actor on a template with `delete_time` (`TG-8`), a fix that stands alone; updates `recreateFailedImageTemplate`'s cold-boot fallback when `delete_time` is set and revises `AE-5` | this  |
 | 4            | Template records and the epoch: the second informer, the write on use on all paths, adoption, the record sweep, the create side of the mark, the cap (`TG-9` to `TG-22`)                                 | 1, 3  |
-| 5            | The sweep: thresholds, the mark, the in-use rule, dry run, refused deletes, metrics, the manifest flags, the threat model (`TG-23` to `TG-38`)                                                           | 4     |
+| 5            | The sweep: thresholds, the mark, the in-use rule, dry run, refused deletes, metrics, the manifest flags, the threat model (`TG-23` to `TG-38`, `TG-40`, `TG-41`)                                         | 4     |
 | 6            | Kind e2e of the missing-image leftovers (`TG-39`)                                                                                                                                                        | 5     |
 
 Pull requests 2 and 3 are independent of each other.
