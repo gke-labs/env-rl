@@ -10,6 +10,7 @@ the report JSON is called out in the PR description.
 | Path | What it is |
 |---|---|
 | [`swebench/`](./swebench/README.md) | The simulated RL benchmark: `swebench-loader` plays a trainer against the ate-env API with real task images and no model, and isolates cold restore, warm restore, park and wake, and image delivery, each by a run shape. No Ray, and the loader never calls Kubernetes. `swebench/README.md` opens with what each run tests, then dataset building, image mirroring and in-cluster runs. |
+| [`swebench/REPRODUCING_1M.md`](./swebench/REPRODUCING_1M.md) | End-to-end cluster setup, pacing flags, verification script, and teardown steps for running the 1M-scale multi-turn RL benchmark on GKE. |
 | [`scenarios/`](./scenarios) | Scenario files for the `bench` harness (`schema_version: v1`): `multi-job-swebench.yaml` (a closed-loop step-barrier job and an open-loop rollout stream on one cluster) and `qwen3-1.7b-verl.yaml` (the real Qwen3-1.7B verl recipe of [`examples/Qwen3-1.7B-verl`](../examples/Qwen3-1.7B-verl/README.md) as a benchmark). |
 | [`telemetry_report/`](./telemetry_report) | `build_report.py` (standard library only) builds a self-contained `report.html` and `run.json` from run reports, OTLP/JSON spans and Prometheus scrapes: one page for one run ([docs/observability.md](../docs/observability.md)). |
 | [`SKILL.md`](./SKILL.md) | The agent skill for the `bench` harness: hook a recipe up, run a scale ladder or a real RL benchmark, read the bundles. |

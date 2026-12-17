@@ -10,6 +10,8 @@ writes one event per operation with the time it took. It never talks to
 Kubernetes and it does not use Ray. The real-RL benchmark, which `bench`
 measures around a verl trainer that runs on Ray, is a different page:
 [`cmd/benchmarking/bench/README.md`](../../cmd/benchmarking/bench/README.md).
+For the full 1M-scale multi-turn RL reproduction recipe on GKE, see
+[`REPRODUCING_1M.md`](./REPRODUCING_1M.md).
 
 ## What this benchmark tests
 

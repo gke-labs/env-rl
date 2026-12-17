@@ -320,6 +320,8 @@ The [`bench`](./cmd/benchmarking/bench) harness runs the scenarios in
 report, spans and scrapes as one HTML page.
 [`internal/benchmarking/DESIGN.md`](./internal/benchmarking/DESIGN.md) specifies the benchmark
 system; [`benchmarking/README.md`](./benchmarking/README.md) lists the scripts and tools.
+For the full 1M-scale multi-turn RL cluster setup and run procedure, see
+[`benchmarking/swebench/REPRODUCING_1M.md`](./benchmarking/swebench/REPRODUCING_1M.md).
 
 ## Development
 
