@@ -16,7 +16,7 @@ This guide uses `gke-labs/env-rl` together with a pinned commit of [`gke-labs/su
 | `gke-labs/env-rl` (this repo) | `12c50c2f3b419291ee3a409df16825dc189f0a76` | `ate-env` CLI, `ate-env-api`, `ate-env-guest`, and `swebench-loader` (`run-in-cluster.sh`, `plan-placement`, built-in `workload-rl-think`) |
 | [`gke-labs/substrate-rl`](https://github.com/gke-labs/substrate-rl) | `4093d80e67f357434394dfff039ef98fd12dc15f` | Substrate control plane, `atelet`, `ateworker-gvisor`, and the RL scale components listed below |
 
-The full 1M-scale run relies on these components carried in `gke-labs/substrate-rl` at `${SUBSTRATE_RL_SHA}`:
+The full 1M-scale run relies on these components carried in `gke-labs/substrate-rl` at the pinned commit above:
 
 - **Bundled image provider plugin for GKE Image Streaming** (`_fork/extern/image-provider-plugin-riptide/`): streams container image layers on demand through GKE's `gcfsd-v2` and `containerd-gcfs-grpc`.
 - **Worker overcommit via `ActorTemplate` `resources.requests`** (`substrate-rl#23`): books active resource requests during scheduling while enforcing higher burst `limits`.
@@ -339,7 +339,7 @@ kubectl -n ate-system rollout status ds/rl-worker-node-prep --timeout=300s
 
 ### 3.1 Install the control plane and `atelet`
 
-From the `substrate-rl` checkout (`${SUBSTRATE_RL_SHA}`), run `ate-setup`:
+From the `substrate-rl` checkout (at the pinned commit from Step 0), run `ate-setup`:
 
 - `--cluster-size="${CLUSTER_SIZE}"` (`size10` for full scale; `size0` for the 4-node smoke test on `c3-standard-44`). `size10` applies the large PostgreSQL config (`80 vCPU` request, `140 GiB` RAM on `c3-standard-88`, `max_wal_size=16GB`, `autovacuum_max_workers=6`, `random_page_cost=1.1`), pins `ATE_API_POSTGRES_POOL_MAX_CONNS=64`, and raises `podcertificate-controller` rate limits.
 - `--cordon-system-infra-components` schedules control-plane pods onto `ate-control-plane` (`ate.dev/workloadType=ate-system-infra`) and PostgreSQL onto `ate-postgres` (`ate.dev/workloadType=ate-postgres`).
@@ -620,8 +620,13 @@ Label worker nodes evenly across `NUM_DOMAINS` placement domains, then generate 
 - **Smoke-test scale (4 worker nodes):** `NUM_DOMAINS=4`, `REPLICAS_PER_DOMAIN=16` (`4 × 16 = 64` worker pods, 16 per node).
 
 ```bash
+# Full-scale preset (536 workers):
 export NUM_DOMAINS=64
 export REPLICAS_PER_DOMAIN=160
+
+# Smoke-test preset (uncomment instead of the 2 lines above for a 4-node test):
+# export NUM_DOMAINS=4
+# export REPLICAS_PER_DOMAIN=16
 
 # Label worker nodes evenly across d0 .. d(NUM_DOMAINS-1)
 i=0
