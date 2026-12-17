@@ -19,7 +19,7 @@ This guide uses `gke-labs/env-rl` together with a pinned commit of [`gke-labs/su
 The full 1M-scale run relies on these components carried in `gke-labs/substrate-rl` at the pinned commit above:
 
 - **Bundled image provider plugin for GKE Image Streaming** (`_fork/extern/image-provider-plugin-riptide/`): streams container image layers on demand through GKE's `gcfsd-v2` and `containerd-gcfs-grpc`.
-- **Worker overcommit via `ActorTemplate` `resources.requests`** (`substrate-rl#23`): books active resource requests during scheduling while enforcing higher burst `limits`.
+- **Worker overcommit via `ActorTemplate` `resources.requests`** (`substrate-rl#23`): lets operators who set `WorkerPool` `spec.template.resources.limits` book smaller active requests during scheduling while enforcing higher burst `limits` (optional when `WorkerPool` leaves limits unset, as in Step 4.2).
 - **Scope-level authz cache and worker cache indices** (`substrate-rl#22`): caches authorization checks per atespace with `--authz-cache-ttl=5m`.
 - **`ActorTemplateReconciler` leader election** (`substrate-rl#36`): runs template reconciliation on a single elected `ate-api-server` replica instead of every replica scanning 36,000+ derived templates.
 - **Router idle timeouts** (`substrate-rl#24`) and **`atelet` `tmpfs` high-watermark snapshot detach** (`substrate-rl#49`): bound router memory and prevent `tmpfs` exhaustion during parked-snapshot bursts.
@@ -79,7 +79,7 @@ Install these tools on your workstation and ensure `${HOME}/go/bin` is on your `
 Before creating the cluster, verify your GCP project has:
 
 - **Enabled APIs:** `container.googleapis.com`, `artifactregistry.googleapis.com`, `storage.googleapis.com`, `compute.googleapis.com`, and `iam.googleapis.com`.
-- **Quotas in your target region/zones:** ~12,250 C3 vCPUs (spread across zones if needed), 2,144 local NVMe SSDs (4 × `375 GB` = 1.5 TB per `c3-standard-22-lssd` node), 2+ TiB `pd-balanced` disk, and a `/15` secondary Pod CIDR.
+- **Quotas in your target region/zones:** ~12,250 C3 vCPUs (spread across zones if needed), 804,000 GB of C3 Local SSD quota (`LOCAL_SSD_TOTAL_GB_PER_VM_FAMILY`: 536 nodes × 4 × 375 GB = 2,144 disks), 2+ TiB `pd-balanced` disk, and a `/15` secondary Pod CIDR.
 - **IAM permissions:** The GKE node service account needs `roles/artifactregistry.reader` on your Artifact Registry repository so `gcfsd-v2` and `kubelet` can pull images. On GKE, `ate-api-server` impersonates a dedicated snapshot-transfer Google service account (`ate-snapshot-transfer`), which needs `roles/storage.objectAdmin` and `roles/storage.legacyBucketReader` on `${BUCKET}` (Step 1 creates and binds this account).
 
 Export your shared variables and check out the pinned commits:
@@ -196,8 +196,9 @@ for member in "serviceAccount:${TRANSFER_SA}" "${API_WI_MEMBER}"; do
 done
 
 # 2. Create the GKE cluster (omit --enable-kubernetes-unstable-apis on GKE 1.37+)
-#    A /15 secondary Pod CIDR (131,072 IPs) with --max-pods-per-node=32 (/26 = 64 IPs/node)
-#    leaves plenty of headroom across 536+ worker nodes plus control-plane pools.
+#    A /15 secondary Pod CIDR (131,072 IPs) with --max-pods-per-node=64 (/25 = 128 IPs/node)
+#    uses ~71,424 IPs across 536 worker nodes plus control-plane pools and leaves safe headroom
+#    above the ~30 pods per worker node (up to 20 workers + 3 Substrate + 6-8 GKE system pods).
 gcloud container clusters create "${CLUSTER}" \
   --project="${PROJECT_ID}" \
   --zone="${ZONE}" \
@@ -238,7 +239,7 @@ gcloud container node-pools create ate-postgres \
   --node-taints=ate.dev/workloadType=ate-postgres:NoSchedule
 
 # 5. Create the gVisor worker node pool (c3-standard-22-lssd has 4 fixed local NVMe SSDs;
-#    GKE infers count=4 automatically on C3 -lssd if count is omitted)
+#    verified localSsdCount: 4 on GKE)
 gcloud container node-pools create rl-workers \
   --project="${PROJECT_ID}" \
   --cluster="${CLUSTER}" \
@@ -247,7 +248,7 @@ gcloud container node-pools create rl-workers \
   --machine-type=c3-standard-22-lssd \
   --ephemeral-storage-local-ssd=count=4 \
   --num-nodes="${WORKER_NODES}" \
-  --max-pods-per-node=32 \
+  --max-pods-per-node=64 \
   --node-labels=ate.dev/sandboxClass=gvisor,rl-pool=workers \
   --node-taints=ate.dev/sandboxClass=gvisor:NoSchedule
 ```
@@ -387,9 +388,9 @@ Both `ate-api-server` and `atelet` run `objectstore-plugin` as a native sidecar 
 
 | Component | Container | Full scale (replicas / CPU req-lim) | Smoke test (replicas / CPU req-lim) | Key settings |
 | :--- | :--- | :--- | :--- | :--- |
-| `ate-api-server` | `ate-api-server` | `10` / `4`–`8` | `2` / `2`–`4` | `ATE_API_POSTGRES_POOL_MAX_CONNS=64` (set by `ate-setup`), `--authz-cache-ttl=5m`, `--template-reconciler-workers=20` |
-| `atenet-router` | `atenet-router` / `envoy` | `12` / `2`–`8` and `6`–`16` | `2` / `1`–`2` and `2`–`4` | `--ingress-allowed-spiffe-ids` (set by `ate-setup`) |
-| `ate-env-api` (Step 4.1) | `ate-env-api` | `14` / `4`–`4` | `2` / `2`–`4` | `-router-pool-size=16`, `-wake-budget=5m`, `-reactive-wake=false` |
+| `ate-api-server` | `ate-api-server` | `10` / `4-8` | `2` / `2-4` | `ATE_API_POSTGRES_POOL_MAX_CONNS=64` (set by `ate-setup`), `--authz-cache-ttl=5m`, `--template-reconciler-workers=20` |
+| `atenet-router` | `atenet-router` / `envoy` | `12` / `2-8` and `6-16` | `2` / `1-2` and `2-4` | `--ingress-allowed-spiffe-ids` (set by `ate-setup`) |
+| `ate-env-api` (Step 4.1) | `ate-env-api` | `14` / `4-4` | `2` / `2-4` | `-router-pool-size=16`, `-wake-budget=5m`, `-reactive-wake=false` |
 | `ate-controller` | `ate-controller` | `1` / default | `1` / default | default |
 | `postgres` | `postgres` | `1` / `80` req (`140 GiB` from `size10`) | `1` / default (`size0`) | `2 TiB` (full) or `500 GiB` (smoke), `max_connections=1000`, `max_wal_size=16GB`, `synchronous_commit=on`, `autovacuum=on` |
 | `atelet` | `atelet` | DaemonSet / default | DaemonSet / default | `--preview=ImageProviderPlugin` (set by `ate-setup`), `--snapshot-upload-delay=30m` |
@@ -447,8 +448,8 @@ for c in d["spec"]["template"]["spec"]["containers"]:
 print(json.dumps(d))
 ' | kubectl apply -f -
 
-# 3. Raise PostgreSQL max_connections to 1000 (10 API pods x 64 pool + overhead + headroom)
-#    and expand the Postgres PVC to PG_PVC_SIZE if smaller.
+# 3. Raise PostgreSQL max_connections to 1000 (covers full-scale 10 API pods x 64 pool + overhead,
+#    as well as the 2-pod smoke preset) and expand the Postgres PVC to PG_PVC_SIZE if smaller.
 kubectl -n ate-system get cm postgres-config -o json \
   | python3 -c '
 import json, re, sys
@@ -616,7 +617,7 @@ kubectl -n ate-env rollout status deploy/ate-env-api --timeout=180s
 
 Label worker nodes evenly across `NUM_DOMAINS` placement domains, then generate one `WorkerPool` per domain (`ate-controller` automatically adds the `ate.dev/sandboxClass=gvisor:NoSchedule` toleration onto each worker pod). Use matching values in both commands:
 
-- **Full scale (536 worker nodes):** `NUM_DOMAINS=64`, `REPLICAS_PER_DOMAIN=160` (`64 × 160 = 10,240` worker pods, ~19 worker pods per `c3-standard-22-lssd` node).
+- **Full scale (536 worker nodes):** `NUM_DOMAINS=64`, `REPLICAS_PER_DOMAIN=160` (`64 × 160 = 10,240` worker pods, 18–20 worker pods per `c3-standard-22-lssd` node).
 - **Smoke-test scale (4 worker nodes):** `NUM_DOMAINS=4`, `REPLICAS_PER_DOMAIN=16` (`4 × 16 = 64` worker pods, 16 per node).
 
 ```bash
@@ -648,9 +649,9 @@ ate-env manifest workerpool \
 
 #### How worker capacity and overcommit work at 1M scale
 
-`ate-env manifest workerpool` leaves `spec.template.resources.limits` unset (`{}`). Per `docs/reference/api-guide.md` in `substrate-rl`, a worker pod with no declared CPU/memory limits reports `0` capacity for those dimensions, which the scheduler treats as unconstrained. Placement is bounded by `swebench-loader`'s `-width` slot pool, `ateworker`'s `--max-actors` (default `1000`), and the host node's actual CPU and memory. If you add `spec.template.resources.limits` to your `WorkerPool`s to enforce a per-worker scheduling budget, set `ActorTemplate` `resources.requests` (`substrate-rl#23`, for example `cpuMillicores: "150"` and `memoryBytes: "335544320"`) below the `1 vCPU / 2 GiB` burst `limits` so active requests fit inside each worker's envelope while gVisor still enforces the burst limit. Multi-turn RL sandboxes spend most of each turn idle during simulated model `THINK` time, and `/var/lib/ate/snapshots` `tmpfs size=55%` (~48 GiB per 88 GiB `c3-standard-22-lssd` node) holds locally parked checkpoints; if parked checkpoints ever approach that cap, `atelet`'s `--snapshot-detach-high-watermark` flag (`substrate-rl#49`) detaches the oldest parked snapshots early.
+`ate-env manifest workerpool` leaves `spec.template.resources.limits` unset (`{}`). Per `docs/reference/api-guide.md` in `substrate-rl`, a worker pod with no declared CPU/memory limits reports `0` capacity for those dimensions, which the scheduler treats as unconstrained. Placement is bounded by `swebench-loader`'s `-width` slot pool, `ateworker`'s `--max-actors` (default `1000`), and the host node's actual CPU and memory. In this default layout, adding `resources.requests` to the `ActorTemplate` is optional and does not restrict placement. Only if you add explicit `spec.template.resources.limits` to your `WorkerPool`s to enforce a per-worker scheduling envelope do you need `ActorTemplate` `resources.requests` (`substrate-rl#23`) sized to `worker_limit / target_active_per_worker` (below the `1 vCPU / 2 GiB` burst `limits`). Multi-turn RL sandboxes spend most of each turn idle during simulated model `THINK` time, and `/var/lib/ate/snapshots` `tmpfs size=55%` (~48 GiB per 88 GiB `c3-standard-22-lssd` node) holds locally parked checkpoints; if parked checkpoints ever approach that cap, `atelet`'s `--snapshot-detach-high-watermark` flag (`substrate-rl#49`) detaches the oldest parked snapshots early.
 
-Generate the base `ActorTemplate` (`rl-base`), add your `resources.requests` block under `resources`, and register it (`kubectl ate create actor-template` reads `metadata.atespace` from the manifest and does not take `-a`):
+Generate and register the base `ActorTemplate` (`rl-base`, `kubectl ate create actor-template` reads `metadata.atespace` from the manifest and does not take `-a`):
 
 ```bash
 ate-env manifest template \
@@ -659,18 +660,7 @@ ate-env manifest template \
   --atespace ate-env \
   --guest-image "${ATE_ENV_GUEST_IMAGE}" \
   --cpu 1 \
-  --memory 2Gi > /tmp/rl-base-template.yaml
-
-# Edit /tmp/rl-base-template.yaml so `resources` includes your `requests` block, for example:
-#   resources:
-#     limits:
-#       cpuMillicores: "1000"
-#       memoryBytes: "2147483648"
-#     requests:
-#       cpuMillicores: "150"
-#       memoryBytes: "335544320"
-# Then create the template:
-kubectl ate create actor-template -f /tmp/rl-base-template.yaml
+  --memory 2Gi | kubectl ate create actor-template -f -
 ```
 
 Wait until all worker pods are `Running` and registered in PostgreSQL (`10,240` for full scale, `64` for smoke-test scale):
@@ -722,7 +712,7 @@ for _ in range(30):
     except OSError:
         time.sleep(0.5)
 raise SystemExit("Timed out waiting for kubectl port-forward on 127.0.0.1:7777")
-'
+' || exit 1
 
   ate-env placement-domains \
     --api https://127.0.0.1:7777 \
@@ -836,7 +826,7 @@ kubectl -n ate-system logs "${RPOD}" -c image-provider-riptide --tail=10
 
 ### Launch all 16 shards
 
-`sleep 6` spaces out the shell launches, and `run-in-cluster.sh` serializes `ko build` + push behind its `kodata` lock, so actual shard start times are spaced roughly 8–10 seconds apart (~2 minutes from shard 1 to shard 16).
+`run-in-cluster.sh` serializes `ko build` and image push behind its `kodata` lock, so `sleep 2` preserves launch order while keeping shard start times tightly spaced (~8–10 seconds apart, ~140 seconds from shard 1 to shard 16 on a warm build cache). Run Step 6 first so Go and base-image caches are warm, and run Step 7 from a machine with fast upload to `${REPO}` (such as a same-region GCE VM) so all 16 shards start within `THINK=180s` and overlap at full `-width`:
 
 ```bash
 mkdir -p /tmp/run-1m && cd /tmp/run-1m
@@ -864,7 +854,7 @@ for i in $(seq -w 1 16); do
     -trajectory workload-rl-think -set THINK=180s \
     > "rl1m-s${i}.log" 2>&1 &
   PIDS+=($!)
-  sleep 6
+  sleep 2
 done
 
 FAILED=0
@@ -1051,9 +1041,13 @@ actors=0 assigns=0
 Delete the GKE cluster, Artifact Registry repository, Cloud Storage snapshot bucket, and any leftover Persistent Disks once you have copied your results off the cluster:
 
 ```bash
-# 1. Delete the PostgreSQL StatefulSet and PVC first so GKE releases the 2 TiB Persistent Disk cleanly
-kubectl -n ate-system delete sts postgres --ignore-not-found
-kubectl -n ate-system delete pvc -l app=postgres --ignore-not-found
+# 1. Delete the PostgreSQL StatefulSet and PVC first and wait for GKE to release the PersistentVolume
+PG_PV="$(kubectl -n ate-system get pvc -l app=postgres -o jsonpath='{.items[0].spec.volumeName}' 2>/dev/null || true)"
+kubectl -n ate-system delete sts postgres --ignore-not-found --wait=true
+kubectl -n ate-system delete pvc -l app=postgres --ignore-not-found --wait=true
+if [[ -n "${PG_PV}" ]]; then
+  kubectl wait --for=delete "pv/${PG_PV}" --timeout=180s || true
+fi
 
 # 2. Delete the GKE cluster (removes all worker, control-plane, and Postgres node pools)
 gcloud container clusters delete "${CLUSTER}" \
@@ -1098,4 +1092,4 @@ gcloud compute disks list \
 | `tls: first record does not look like a TLS handshake` | `ate-env-api` runs plaintext (`--api-tls=off`) while `run-in-cluster.sh` defaults to `API_TLS=podcert` | Keep the default `--api-tls=podcert` on `ate-env-api`, or export `API_TLS=off` when launching `run-in-cluster.sh`. |
 | `FailedPrecondition` or `connection refused` on first guest command | `ate-env-api` SPIFFE ID is missing from `atenet-router` | Confirm `atenet-router` has `--ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/ate-env/sa/ate-env-api`. |
 | Loader pod OOMKills at `-width 66000` | Loader memory limit is too low for high-width shards | Keep `LOADER_MEM_REQUEST=6Gi` and `LOADER_MEM_LIMIT=16Gi` exported before launching `run-in-cluster.sh`. |
-| Peak active stays below 1M or 5-minute throughput sits below 5,000/s with spare control-plane CPU | `-create-width` is too low, or `THINK` is too short for all 16 shards to fill their `-width` slot pools together | Keep `-create-width 250`, `-wake-width 150`, and `-set THINK=180s` (shorter `THINK` caps active sandboxes at `create_rate × THINK`; much longer `THINK` leaves an idle gap as slots recycle). |
+| Peak active stays below 1M or 5-minute throughput sits below 5,000/s with spare control-plane CPU | `-create-width` is too low, `THINK` is too short, or slow sequential `ko` pushes spread shard 1 to shard 16 past `THINK=180s` | Keep `-create-width 250`, `-wake-width 150`, and `-set THINK=180s`; warm caches with Step 6 and launch from a same-region host so all 16 shards start within ~150s (if pushes still take longer than `180s`, early shards start parking before late shards ramp up). |
