@@ -44,7 +44,7 @@ RS32_ROUTE_TIMEOUT=1 make ci-e2e
 # Fast iteration: reuse an existing cluster without re-creating or deleting it
 REUSE_CLUSTER=sbx-e2e-abc123 make ci-e2e
 
-# Verify compatibility against substrate@release-1.0 (or custom git ref / local path)
+# Verify compatibility against substrate@release-1.1 (or custom git ref / local path)
 make check-substrate-head
 make check-substrate-head ARGS=main
 make check-substrate-head ARGS=../substrate

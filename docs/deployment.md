@@ -25,9 +25,9 @@ Then: [Upgrading a live deployment](#upgrading-a-live-deployment) and [Cleanup](
 A cluster with [Agent Substrate](https://github.com/agent-substrate/substrate)
 installed, with its cluster snapshot location (`ate-setup --snapshot-location`). ate-env is built
 against and tested in CI on Substrate
-[`v1.0.0`](https://github.com/agent-substrate/substrate/releases/tag/v1.0.0)
-([`b34fbee7`](https://github.com/agent-substrate/substrate/commit/b34fbee742906494b5eb4f1f36987176bf8770a4),
-2026-11-05, Go module `go.ate.dev/substrate`, currently tracking `release-1.0`; we do not promise
+[`v1.1.0`](https://github.com/agent-substrate/substrate/releases/tag/v1.1.0)
+([`16a64bfc`](https://github.com/agent-substrate/substrate/commit/16a64bfcacc70d0c151d3a4be810fe87632f34a5),
+2026-12-15, Go module `go.ate.dev/substrate`, currently tracking `release-1.1`; we do not promise
 to always track stable Substrate versions, so cross-check each Env-RL release's notes).
 Deployed clusters running Substrate at or after
 [`48f5744c`](https://github.com/agent-substrate/substrate/commit/48f5744c) (2026-10-22) are

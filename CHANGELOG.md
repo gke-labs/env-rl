@@ -610,6 +610,16 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- Built against Agent Substrate `v1.1.0` (`16a64bfc`, 2026-12-15), from `v1.0.0`
+  (`b34fbee7`), and updated `make check-substrate-head` to track `release-1.1`
+  by default (`ARGS=main` checks upstream `main`). Upgrading also pulls
+  `k8s.io/{api,apimachinery,client-go}` to `v0.38.0-beta.0` in `go.mod`
+  (required by `go.ate.dev/substrate@v1.1.0`). In Substrate `v1.1.0`, each
+  WorkerPool's NetworkPolicy restricts egress to `atenet-egress` (TCP 443 and
+  8443) and DNS (port 53), default `SandboxConfig` versions move to
+  `gvisor-default` `v9` and `microvm` `v3` (suspended actors on `v2`/`v6`/`v7`
+  resume without memory, keeping files), and `gs://` `storage_location`
+  bucket-plus-path length is capped at 338 characters.
 - `integrations/harbor`: guest filesystem `PermissionDeniedError` and
   `InvalidArgumentError` rejections on file operations and guest
   concurrent-process limit `RESOURCE_EXHAUSTED` rejections on command calls now
