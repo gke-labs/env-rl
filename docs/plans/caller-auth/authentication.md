@@ -439,7 +439,7 @@ One change per pull request, in this order:
    otherwise. See [Named static tokens](#named-static-tokens) and A9.
 3. mTLS and OIDC callers cannot compute a port capability. Add a server RPC that mints one for the
    caller's principal, keyed with a server secret, in a follow-up plan? Planned in
-   [port-capabilities.md](./port-capabilities.md) (`CA-60` to `CA-77`).
+   [port-capabilities.md](./port-capabilities.md) (`CA-60` to `CA-78`).
 4. OIDC library: `github.com/coreos/go-oidc/v3` (well known, one new module), or a small verifier on
    `github.com/go-jose/go-jose/v4`, which is already in `go.sum` as an indirect dependency? A6 took
    go-jose v4: no new module, and go-oidc's key cache has neither the hourly refresh nor the 24-hour
