@@ -73,14 +73,14 @@ Install these tools on your workstation and ensure `${HOME}/go/bin` is on your `
 | `kubectl` | 1.31+ | Apply manifests, check DaemonSets, and query PostgreSQL |
 | `kustomize` | 5.x | Render bundled Riptide manifests |
 | `ko` | 0.17+ | Build and push Substrate, Riptide, `ate-env-api`, and `swebench-loader` images |
-| `go` | 1.24+ | Run `ate-setup`, `ate-env`, `kubectl-ate`, and `swebench-loader` |
-| `python3` | **3.11+** | Split shards and run the verifier (3.11+ is required for `datetime.fromisoformat` on Go nanosecond timestamps) |
+| `go` | 1.27+ | Run `ate-setup`, `ate-env`, `kubectl-ate`, and `swebench-loader` |
+| `python3` | **3.11+** | Patch manifests, split shards, and run the verifier (3.11+ is required for `datetime.fromisoformat` on Go nanosecond timestamps) |
 
 Before creating the cluster, verify your GCP project has:
 
-- **Enabled APIs:** `container.googleapis.com`, `artifactregistry.googleapis.com`, `storage.googleapis.com`, and `compute.googleapis.com`.
+- **Enabled APIs:** `container.googleapis.com`, `artifactregistry.googleapis.com`, `storage.googleapis.com`, `compute.googleapis.com`, and `iam.googleapis.com`.
 - **Quotas in your target region/zones:** ~12,250 C3 vCPUs (spread across zones if needed), 536 local NVMe SSDs (`375 GB` each), 2+ TiB `pd-balanced` disk, and a `/16` secondary Pod CIDR.
-- **IAM permissions:** The GKE node service account must hold `roles/artifactregistry.reader` on your Artifact Registry repository so `gcfsd-v2` and `kubelet` can pull images, and the Workload Identity / node service account used by `ate-api-server` and `atelet` must have `roles/storage.objectAdmin` on `${BUCKET}`.
+- **IAM permissions:** The GKE node service account needs `roles/artifactregistry.reader` on your Artifact Registry repository so `gcfsd-v2` and `kubelet` can pull images. On GKE, `ate-api-server` impersonates a dedicated snapshot-transfer Google service account (`ate-snapshot-transfer`), which needs `roles/storage.objectAdmin` and `roles/storage.legacyBucketReader` on `${BUCKET}` (Step 1 creates and binds this account).
 
 Export your shared variables and check out the pinned commits:
 
@@ -100,6 +100,7 @@ gcloud services enable \
   artifactregistry.googleapis.com \
   storage.googleapis.com \
   compute.googleapis.com \
+  iam.googleapis.com \
   --project="${PROJECT_ID}"
 
 # Clone both repositories and check out the tested commits
@@ -108,6 +109,9 @@ git -C substrate-rl checkout 4093d80e
 
 git clone https://github.com/gke-labs/env-rl.git
 git -C env-rl checkout 12c50c2
+
+export SUBSTRATE_RL_DIR="$(pwd)/substrate-rl"
+export ENV_RL_DIR="$(pwd)/env-rl"
 ```
 
 ---
@@ -133,17 +137,19 @@ Create the registry, snapshot bucket, cluster, and node pools (adjust `WORKER_NO
 export WORKER_NODES=536
 export CP_NODES=8
 
-# 1. Create the Artifact Registry repo and snapshot bucket
+# 1. Create the Artifact Registry repo, configure Docker/ko push auth, and create the snapshot bucket
 gcloud artifacts repositories create substrate-rl \
   --project="${PROJECT_ID}" \
   --location="${REGION}" \
   --repository-format=docker
 
+gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+
 gcloud storage buckets create "gs://${BUCKET}" \
   --project="${PROJECT_ID}" \
   --location="${REGION}"
 
-# Grant the default Compute Engine node service account pull and bucket access
+# Grant the default Compute Engine node service account Artifact Registry pull access
 # (replace with your custom node service account if you pass --service-account).
 PROJECT_NUM="$(gcloud projects describe "${PROJECT_ID}" --format='value(projectNumber)')"
 NODE_SA="${PROJECT_NUM}-compute@developer.gserviceaccount.com"
@@ -154,9 +160,28 @@ gcloud artifacts repositories add-iam-policy-binding substrate-rl \
   --member="serviceAccount:${NODE_SA}" \
   --role="roles/artifactregistry.reader"
 
-gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
-  --member="serviceAccount:${NODE_SA}" \
-  --role="roles/storage.objectAdmin"
+# Create the snapshot-transfer Google service account required by ate-setup on GKE,
+# allow ate-api-server's Workload Identity to impersonate it, and grant bucket access.
+export SNAPSHOT_TRANSFER_GSA="ate-snapshot-transfer"
+TRANSFER_SA="${SNAPSHOT_TRANSFER_GSA}@${PROJECT_ID}.iam.gserviceaccount.com"
+API_WI_MEMBER="principal://iam.googleapis.com/projects/${PROJECT_NUM}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/ate-system/sa/ate-api-server"
+
+gcloud iam service-accounts create "${SNAPSHOT_TRANSFER_GSA}" \
+  --project="${PROJECT_ID}" \
+  --display-name="Agent Substrate snapshot transfer"
+
+gcloud iam service-accounts add-iam-policy-binding "${TRANSFER_SA}" \
+  --project="${PROJECT_ID}" \
+  --member="${API_WI_MEMBER}" \
+  --role="roles/iam.serviceAccountTokenCreator"
+
+for member in "serviceAccount:${TRANSFER_SA}" "${API_WI_MEMBER}"; do
+  for role in "roles/storage.objectAdmin" "roles/storage.legacyBucketReader"; do
+    gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
+      --member="${member}" \
+      --role="${role}"
+  done
+done
 
 # 2. Create the GKE cluster (omit --enable-kubernetes-unstable-apis on GKE 1.37+)
 gcloud container clusters create "${CLUSTER}" \
@@ -301,16 +326,21 @@ kubectl -n ate-system rollout status ds/rl-worker-node-prep --timeout=300s
 
 From the `substrate-rl` checkout (`4093d80e`), run `ate-setup`:
 
-- `--cluster-size=size10` applies the large PostgreSQL config (`max_wal_size=16GB`, `autovacuum_max_workers=6`, `random_page_cost=1.1`), pins `ATE_API_POSTGRES_POOL_MAX_CONNS=64`, and raises `podcertificate-controller` rate limits.
+- `--cluster-size=size10` applies the large PostgreSQL config (`80 vCPU` request, `140 GiB` RAM on `c3-standard-88`, `max_wal_size=16GB`, `autovacuum_max_workers=6`, `random_page_cost=1.1`), pins `ATE_API_POSTGRES_POOL_MAX_CONNS=64`, and raises `podcertificate-controller` rate limits. On a 4-node smoke-test cluster with a `c3-standard-44` Postgres node, pass `--cluster-size=size0` instead.
 - `--cordon-system-infra-components` schedules control-plane pods onto `ate-control-plane` (`ate.dev/workloadType=ate-system-infra`) and PostgreSQL onto `ate-postgres` (`ate.dev/workloadType=ate-postgres`).
 - `--preview=ImageProviderPlugin` tells `atelet` to prepare images via `/run/ate/image-provider.sock` whenever Riptide is running.
+- `--sandbox-classes=gvisor` skips microVM guest asset staging (`gs://<bucket>-assets`) on this gVisor-only cluster.
+- `--gcp-project-id`, `--snapshot-location`, and `--snapshot-transfer-gsa-name` wire GCS snapshot storage and credential exchange (all three are required by `ate-setup` on GKE).
 - `--ingress-allowed-spiffe-ids` puts `ate-env-api` on `atenet-router`'s mTLS allow-list.
 - `--credential-provider='{"enabled":false}'` disables egress credential injection (required by `ate-setup` unless you pass a credential provider or `--no-atenet-egress`).
 
 ```bash
-cd substrate-rl
+cd "${SUBSTRATE_RL_DIR}"
 
 go run ./cmd/ate-setup \
+  --gcp-project-id="${PROJECT_ID}" \
+  --snapshot-location="gs://${BUCKET}/ate-system/" \
+  --snapshot-transfer-gsa-name="${SNAPSHOT_TRANSFER_GSA:-ate-snapshot-transfer}" \
   --cluster-size=size10 \
   --ateapi-postgres-pool-max-conns=64 \
   --cordon-system-infra-components \
@@ -319,7 +349,7 @@ go run ./cmd/ate-setup \
   --credential-provider='{"enabled":false}' \
   --rollout-timeout=300s \
   deploy ate-system \
-  --storage-bucket-name="${BUCKET}"
+  --sandbox-classes=gvisor
 ```
 
 Publish `ateworker-gvisor` and record the digest-pinned image reference it prints (used in Step 4):
@@ -328,55 +358,63 @@ Publish `ateworker-gvisor` and record the digest-pinned image reference it print
 go run ./cmd/ate-setup publish worker-images
 ```
 
-Confirm that `ate-setup` wired `--preview=ImageProviderPlugin` onto `atelet`, `--ingress-allowed-spiffe-ids` onto `atenet-router`, and `ATE_API_POSTGRES_POOL_MAX_CONNS=64` into `ate-api-server-envvars`:
+Confirm that `ate-setup` wired `--preview=ImageProviderPlugin` onto the `atelet` container (not `objectstore-plugin`), `--ingress-allowed-spiffe-ids` onto `atenet-router`, and `ATE_API_POSTGRES_POOL_MAX_CONNS=64` into `ate-api-server-envvars`:
 
 ```bash
-kubectl -n ate-system get ds atelet -o jsonpath='{.spec.template.spec.containers[0].args}{"\n"}'
-kubectl -n ate-system get deploy atenet-router -o jsonpath='{.spec.template.spec.containers[0].args}{"\n"}'
+kubectl -n ate-system get ds atelet -o jsonpath='{.spec.template.spec.containers[?(@.name=="atelet")].args}{"\n"}'
+kubectl -n ate-system get deploy atenet-router -o jsonpath='{.spec.template.spec.containers[?(@.name=="atenet-router")].args}{"\n"}'
 kubectl -n ate-system get cm ate-api-server-envvars -o jsonpath='{.data.ATE_API_POSTGRES_POOL_MAX_CONNS}{"\n"}'
 ```
 
 ### 3.2 Size the control plane and tune flags for 1M scale
 
-This tested control-plane sizing leaves generous CPU headroom at 1M active sandboxes:
+This tested control-plane sizing leaves generous CPU headroom at 1M active sandboxes. Both `ate-api-server` and `atelet` run an `objectstore-plugin` sidecar ahead of the main container, and `atenet-router` runs both `atenet-router` and `envoy`, so the commands below always match containers by name:
 
-| Component | Namespace | Replicas | CPU req / limit | Key settings |
+| Component | Container | Replicas | CPU req / limit | Key settings |
 | :--- | :--- | ---: | :--- | :--- |
-| `ate-api-server` | `ate-system` | 10 | `4` / `8` | `ATE_API_POSTGRES_POOL_MAX_CONNS=64` (set by `ate-setup`), `--authz-cache-ttl=5m`, `--template-reconciler-workers=20` |
-| `atenet-router` | `ate-system` | 12 | `8` / `14` | `--ingress-allowed-spiffe-ids` (set by `ate-setup`) |
-| `ate-controller` | `ate-system` | 1 | default | default |
-| `postgres` | `ate-system` | 1 | `44` / `44` | `2 TiB pd-balanced`, `max_connections=1000`, `max_wal_size=16GB`, `synchronous_commit=on`, `autovacuum=on` |
-| `atelet` | `ate-system` | DaemonSet | default | `--preview=ImageProviderPlugin` (set by `ate-setup`), `--snapshot-upload-delay=30m` |
+| `ate-api-server` | `ate-api-server` | 10 | `4` / `8` | `ATE_API_POSTGRES_POOL_MAX_CONNS=64` (set by `ate-setup`), `--authz-cache-ttl=5m`, `--template-reconciler-workers=20` |
+| `atenet-router` | `atenet-router` / `envoy` | 12 | `2` / `8` and `6` / `16` | `--ingress-allowed-spiffe-ids` (set by `ate-setup`) |
+| `ate-controller` | `ate-controller` | 1 | default | default |
+| `postgres` | `postgres` | 1 | `80` / none (`140 GiB` RAM from `size10`) | `2 TiB pd-balanced`, `max_connections=1000`, `max_wal_size=16GB`, `synchronous_commit=on`, `autovacuum=on` |
+| `atelet` | `atelet` | DaemonSet | default | `--preview=ImageProviderPlugin` (set by `ate-setup`), `--snapshot-upload-delay=30m` |
 
-Apply the sizing and tuning patches (re-apply these if you re-run `ate-setup deploy` later, because `ate-setup` overwrites Deployment and ConfigMap specs):
+Apply the sizing and tuning updates (re-apply these if you re-run `ate-setup deploy` later, because `ate-setup` overwrites Deployment and ConfigMap specs):
 
 ```bash
-# 1. Size ate-api-server and add --authz-cache-ttl=5m and --template-reconciler-workers=20
-kubectl -n ate-system patch deploy ate-api-server --type json -p '[
-  {"op":"replace","path":"/spec/replicas","value":10},
-  {"op":"replace","path":"/spec/template/spec/containers/0/resources/requests/cpu","value":"4"},
-  {"op":"replace","path":"/spec/template/spec/containers/0/resources/limits/cpu","value":"8"}
-]'
-
+# 1. Size ate-api-server (10 replicas, 4/8 vCPU) and add authz cache + reconciler flags
 kubectl -n ate-system get deploy ate-api-server -o json \
   | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-args = d["spec"]["template"]["spec"]["containers"][0].setdefault("args", [])
+d["spec"]["replicas"] = 10
+c = next(c for c in d["spec"]["template"]["spec"]["containers"] if c["name"] == "ate-api-server")
+res = c.setdefault("resources", {})
+res.setdefault("requests", {})["cpu"] = "4"
+res.setdefault("limits", {})["cpu"] = "8"
+args = c.setdefault("args", [])
 for flag in ("--authz-cache-ttl=5m", "--template-reconciler-workers=20"):
     key = flag.split("=")[0]
     args = [a for a in args if not a.startswith(key + "=")]
     args.append(flag)
-d["spec"]["template"]["spec"]["containers"][0]["args"] = args
+c["args"] = args
 print(json.dumps(d))
 ' | kubectl apply -f -
 
-# 2. Scale atenet-router to 12 replicas
-kubectl -n ate-system patch deploy atenet-router --type json -p '[
-  {"op":"replace","path":"/spec/replicas","value":12},
-  {"op":"replace","path":"/spec/template/spec/containers/0/resources/requests/cpu","value":"8"},
-  {"op":"replace","path":"/spec/template/spec/containers/0/resources/limits/cpu","value":"14"}
-]'
+# 2. Scale atenet-router to 12 replicas and size both atenet-router and envoy containers
+kubectl -n ate-system get deploy atenet-router -o json \
+  | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+d["spec"]["replicas"] = 12
+sizing = {"atenet-router": ("2", "8"), "envoy": ("6", "16")}
+for c in d["spec"]["template"]["spec"]["containers"]:
+    if c["name"] in sizing:
+        req, lim = sizing[c["name"]]
+        res = c.setdefault("resources", {})
+        res.setdefault("requests", {})["cpu"] = req
+        res.setdefault("limits", {})["cpu"] = lim
+print(json.dumps(d))
+' | kubectl apply -f -
 
 # 3. Raise PostgreSQL max_connections to 1000 (10 API pods x 64 pool + overhead + headroom)
 #    and expand the Postgres PVC to 2 TiB if smaller.
@@ -385,7 +423,10 @@ kubectl -n ate-system get cm postgres-config -o json \
 import json, re, sys
 cm = json.load(sys.stdin)
 conf = cm["data"]["postgresql.conf"]
-conf = re.sub(r"max_connections\s*=\s*\d+", "max_connections = 1000", conf)
+if re.search(r"^\s*max_connections\s*=", conf, re.MULTILINE):
+    conf = re.sub(r"max_connections\s*=\s*\d+", "max_connections = 1000", conf)
+else:
+    conf = conf.rstrip() + "\nmax_connections = 1000\n"
 cm["data"]["postgresql.conf"] = conf
 print(json.dumps(cm))
 ' | kubectl apply -f -
@@ -395,15 +436,17 @@ kubectl -n ate-system patch pvc "${PG_PVC}" --type merge -p '{"spec":{"resources
 kubectl -n ate-system rollout restart sts/postgres
 kubectl -n ate-system rollout status sts/postgres --timeout=300s
 
-# 4. Delay background snapshot uploads on atelet so local suspend stays in tmpfs during active steps
+# 4. Delay background snapshot uploads on the atelet container so local suspend stays in tmpfs during active steps
+#    (keep --snapshot-upload-delay <= --snapshot-detach-delay, which defaults to 30m).
 kubectl -n ate-system get ds atelet -o json \
   | python3 -c '
 import json, sys
 ds = json.load(sys.stdin)
-args = ds["spec"]["template"]["spec"]["containers"][0].setdefault("args", [])
+c = next(c for c in ds["spec"]["template"]["spec"]["containers"] if c["name"] == "atelet")
+args = c.setdefault("args", [])
 args = [a for a in args if not a.startswith("--snapshot-upload-delay=")]
 args.append("--snapshot-upload-delay=30m")
-ds["spec"]["template"]["spec"]["containers"][0]["args"] = args
+c["args"] = args
 print(json.dumps(ds))
 ' | kubectl apply -f -
 
@@ -423,7 +466,7 @@ Each `image-provider-riptide` pod runs two containers:
 
 ```bash
 (
-  cd _fork/extern/image-provider-plugin-riptide
+  cd "${SUBSTRATE_RL_DIR}/_fork/extern/image-provider-plugin-riptide"
   kustomize build manifests \
     | ko resolve -f - \
     | kubectl apply -f -
@@ -460,9 +503,9 @@ kubectl -n ate-system get ds image-provider-riptide atelet
 Install `kubectl-ate` from `substrate-rl`, then install `ate-env` and build `ate-env-api` and `ate-env-guest` from `env-rl`:
 
 ```bash
-(cd substrate-rl && go install ./cmd/kubectl-ate)
+(cd "${SUBSTRATE_RL_DIR}" && go install ./cmd/kubectl-ate)
 
-cd env-rl
+cd "${ENV_RL_DIR}"
 go install ./cmd/ate-env
 make images
 ```
@@ -481,50 +524,48 @@ export WORKER_IMAGE="${REPO}/ateworker-gvisor@sha256:<digest>"
 kubectl ate create atespace ate-env
 ate-env manifest access-policy | kubectl ate create access-policy -a ate-env -f -
 
-# Print the global viewer binding required by `ate-env placement-domains` and merge it
-# into your cluster's global access policy (see docs/deployment.md).
-ate-env manifest access-policy --global
+# Grant ate-env-api global viewer access so `ate-env placement-domains` can list workers.
+# On a fresh Substrate install (no global policy yet), create it once:
+ate-env manifest access-policy --global | kubectl ate create access-policy --global -f -
+# If a global policy already exists, inspect it with `kubectl ate get access-policy --global -o yaml`,
+# merge the binding from `ate-env manifest access-policy --global`, and apply with
+# `kubectl ate update access-policy --global -f <file>` (see docs/deployment.md).
 
 # Deploy ate-env namespace, service account, service, and ate-env-api
+# (--replicas 0 avoids scheduling untolerated default-template-workerpool pods; we delete
+# that unused pool immediately so placement-domains only sees rl-workers-d* below).
 ate-env manifest \
   --api-image "${ATE_ENV_API_IMAGE}" \
-  --worker-image "${WORKER_IMAGE}" | kubectl apply -f -
+  --worker-image "${WORKER_IMAGE}" \
+  --replicas 0 \
+  --router-pool-size 16 | kubectl apply -f -
+
+kubectl -n ate-env delete workerpool default-template-workerpool --ignore-not-found
 
 # Create the bearer token secret (creates Secret/ate-env-api-token)
 ate-env manifest auth-secret | kubectl create -f -
 ```
 
-Place `ate-env-api` onto the `ate-control-plane` pool (because `ate-env manifest` renders no nodeSelector or tolerations), scale to 14 replicas (4 vCPU each), and set `-router-pool-size=16`, `-wake-budget=5m`, and `-reactive-wake=false`:
+Place `ate-env-api` onto the `ate-control-plane` pool (because `ate-env manifest` renders no nodeSelector or tolerations), scale to 14 replicas (4 vCPU each), and set `-wake-budget=5m` and `-reactive-wake=false`:
 
 ```bash
-kubectl -n ate-env patch deploy ate-env-api --type merge -p '{
-  "spec": {
-    "replicas": 14,
-    "template": {
-      "spec": {
-        "nodeSelector": {
-          "ate.dev/workloadType": "ate-system-infra"
-        },
-        "tolerations": [
-          {
-            "key": "ate.dev/workloadType",
-            "operator": "Equal",
-            "value": "ate-system-infra",
-            "effect": "NoSchedule"
-          }
-        ]
-      }
-    }
-  }
-}'
-
 kubectl -n ate-env get deploy ate-env-api -o json \
   | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
-c = d["spec"]["template"]["spec"]["containers"][0]
-c.setdefault("resources", {})["requests"] = {"cpu": "4"}
-c["resources"]["limits"] = {"cpu": "4"}
+d["spec"]["replicas"] = 14
+pod = d["spec"]["template"]["spec"]
+pod["nodeSelector"] = {"ate.dev/workloadType": "ate-system-infra"}
+pod["tolerations"] = [{
+    "key": "ate.dev/workloadType",
+    "operator": "Equal",
+    "value": "ate-system-infra",
+    "effect": "NoSchedule",
+}]
+c = next(c for c in pod["containers"] if c["name"] == "ate-env-api")
+res = c.setdefault("resources", {})
+res.setdefault("requests", {})["cpu"] = "4"
+res.setdefault("limits", {})["cpu"] = "4"
 args = c.setdefault("args", [])
 for flag in ("-router-pool-size=16", "-wake-budget=5m", "-reactive-wake=false"):
     key = flag.split("=")[0]
@@ -542,7 +583,7 @@ kubectl -n ate-env rollout status deploy/ate-env-api --timeout=180s
 
 ### 4.2 Label placement domains, create WorkerPools, and register the base ActorTemplate
 
-Label worker nodes evenly across `NUM_DOMAINS` placement domains, then generate one `WorkerPool` per domain. Use matching values in both commands:
+Label worker nodes evenly across `NUM_DOMAINS` placement domains, then generate one `WorkerPool` per domain. Because `rl-workers` nodes carry the `ate.dev/sandboxClass=gvisor:NoSchedule` taint and `ate-env manifest workerpool` emits no `tolerations`, the Python snippet below adds the toleration to every rendered `WorkerPool` before applying it. Use matching values in both commands:
 
 - **Full scale (536 worker nodes):** `NUM_DOMAINS=64`, `REPLICAS_PER_DOMAIN=160` (`64 × 160 = 10,240` worker pods, ~19 worker pods per `c3-standard-22-lssd` node).
 - **Smoke-test scale (4 worker nodes):** `NUM_DOMAINS=4`, `REPLICAS_PER_DOMAIN=16` (`4 × 16 = 64` worker pods, 16 per node).
@@ -560,20 +601,33 @@ for node in $(kubectl get nodes -l ate.dev/sandboxClass=gvisor -o jsonpath='{.it
 done
 echo "Labeled ${i} worker nodes across ${NUM_DOMAINS} domains"
 
-# Deploy NUM_DOMAINS placement-domain WorkerPools sharing ate-env/workerpool=rl-workers
+# Deploy NUM_DOMAINS placement-domain WorkerPools with the gVisor pool toleration
 ate-env manifest workerpool \
   --workerpool rl-workers \
   --worker-image "${WORKER_IMAGE}" \
   --domains "${NUM_DOMAINS}" \
   --replicas "${REPLICAS_PER_DOMAIN}" \
-  --node-selector ate.dev/sandboxClass=gvisor | kubectl apply -f -
+  --node-selector ate.dev/sandboxClass=gvisor \
+  | python3 -c '
+import sys
+tol = (
+    "    tolerations:\n"
+    "    - key: ate.dev/sandboxClass\n"
+    "      operator: Exists\n"
+    "      effect: NoSchedule\n"
+)
+for line in sys.stdin:
+    sys.stdout.write(line)
+    if line == "      ate.dev/sandboxClass: gvisor\n":
+        sys.stdout.write(tol)
+' | kubectl apply -f -
 ```
 
 #### How worker overcommit fits >1M active sandboxes on 536 nodes
 
-`ate-env manifest workerpool` leaves `spec.template.resources.limits` unset (`{}`), so each `ateworker-gvisor` pod reports its host node's allocatable CPU and memory (minus worker overhead) as its scheduling capacity. With ~19 worker pods per `c3-standard-22-lssd` node, setting `ActorTemplate` `resources.requests` (`substrate-rl#23`) to the active fraction of a sandbox (for example `cpuMillicores: 150` and `memoryBytes` set to `worker_memory_capacity / target_active_sandboxes_per_worker`) while keeping `resources.limits` at `1 vCPU / 2 GiB` lets each worker pod schedule ~100 active sandboxes (~1,900 active sandboxes per 22-vCPU node). Because multi-turn RL sandboxes spend most of each turn idle during simulated model `THINK` time, the node hosts them cleanly while gVisor enforces each sandbox's burst limit. If parked checkpoints ever approach the `tmpfs` `size=55%` cap, `atelet`'s `--snapshot-detach-high-watermark` flag (`substrate-rl#49`) detaches the oldest parked snapshots early.
+`ate-env manifest workerpool` leaves `spec.template.resources.limits` unset (`{}`), so each `ateworker-gvisor` pod reports its host node's allocatable CPU and memory (minus worker overhead) as its scheduling capacity. With ~19 worker pods per `c3-standard-22-lssd` node, setting `ActorTemplate` `resources.requests` (`substrate-rl#23`) to the active fraction of a sandbox (for example `cpuMillicores: "150"` and `memoryBytes` set to `worker_memory_capacity / target_active_sandboxes_per_worker`) while keeping `resources.limits` at `1 vCPU / 2 GiB` lets each worker pod schedule ~100 active sandboxes (~1,900 active sandboxes per 22-vCPU node). Because multi-turn RL sandboxes spend most of each turn idle during simulated model `THINK` time, the node hosts them cleanly while gVisor enforces each sandbox's burst limit. If parked checkpoints ever approach the `tmpfs` `size=55%` cap, `atelet`'s `--snapshot-detach-high-watermark` flag (`substrate-rl#49`) detaches the oldest parked snapshots early.
 
-Generate the base `ActorTemplate` (`rl-base`), add your `resources.requests` block under `resources`, and register it:
+Generate the base `ActorTemplate` (`rl-base`), add your `resources.requests` block under `resources`, and register it (`kubectl ate create actor-template` reads `metadata.atespace` from the manifest and does not take `-a`):
 
 ```bash
 ate-env manifest template \
@@ -584,8 +638,16 @@ ate-env manifest template \
   --cpu 1 \
   --memory 2Gi > /tmp/rl-base-template.yaml
 
-# Edit /tmp/rl-base-template.yaml to add resources.requests under resources, then create it:
-kubectl ate create actor-template -a ate-env -f /tmp/rl-base-template.yaml
+# Edit /tmp/rl-base-template.yaml so `resources` includes your `requests` block, for example:
+#   resources:
+#     limits:
+#       cpuMillicores: "1000"
+#       memoryBytes: "2147483648"
+#     requests:
+#       cpuMillicores: "150"
+#       memoryBytes: "<bytes>"
+# Then create the template:
+kubectl ate create actor-template -f /tmp/rl-base-template.yaml
 ```
 
 Wait until all worker pods are `Running` and registered in PostgreSQL (`10,240` for full scale, `64` for smoke-test scale):
@@ -611,12 +673,31 @@ Every image reference must be pinned by digest (`repo/name@sha256:...`). Tag-onl
 
 ### 5.2 Generate the placement plan
 
-Export your placement domains and build `/tmp/image-placement.json`. **Omit `-node-cache-bytes`** for Riptide streaming runs: `-node-cache-bytes` caps unpacked disk budget per node and silently leaves most images in `unplaced` (where they receive no domain selector at runtime) when the dataset totals ~55 TB.
+Export your placement domains through a temporary port-forward to `ate-env-api` (with the `servicedns` CA bundle and bearer token from Step 4.1) and build `/tmp/image-placement.json`. **Omit `-node-cache-bytes`** for Riptide streaming runs: `-node-cache-bytes` caps unpacked disk budget per node and silently leaves most images in `unplaced` (where they receive no domain selector at runtime) when the dataset totals ~55 TB.
 
 ```bash
-cd env-rl
+cd "${ENV_RL_DIR}"
 
-ate-env placement-domains --template rl-base --json > /tmp/domains.json
+# Export the servicedns CA bundle and query placement domains over TLS port-forward
+(
+  kubectl get clustertrustbundles -l podcert.ate.dev/canarying=live \
+    --field-selector spec.signerName=servicedns.podcert.ate.dev/identity \
+    -o jsonpath='{range .items[*]}{.spec.trustBundle}{end}' > /tmp/servicedns-ca.pem
+
+  export SUBSTRATE_ENV_AUTH_TOKEN="$(kubectl -n ate-env get secret ate-env-api-token -o jsonpath='{.data.token}' | base64 -d)"
+
+  kubectl -n ate-env port-forward svc/ate-env-api 7777:7777 >/dev/null 2>&1 &
+  PF_PID=$!
+  trap 'kill "${PF_PID}" 2>/dev/null || true' EXIT
+  sleep 2
+
+  ate-env placement-domains \
+    --api https://127.0.0.1:7777 \
+    --tls-server-name ate-env-api.ate-env.svc \
+    --tls-ca-file /tmp/servicedns-ca.pem \
+    --template rl-base \
+    --json > /tmp/domains.json
+)
 
 go run ./cmd/benchmarking/swebench-loader plan-placement \
   -dataset /tmp/rl-36k.jsonl \
@@ -680,7 +761,7 @@ mkdir -p /tmp/smoke-out && cd /tmp/smoke-out
 AUTH_TOKEN_SECRET=ate-env-api-token \
 LOADER_NODEPOOL=ate-control-plane \
 LOADER_TOLERATION_KEY=ate.dev/workloadType \
-  /path/to/env-rl/benchmarking/swebench/run-in-cluster.sh \
+  "${ENV_RL_DIR}/benchmarking/swebench/run-in-cluster.sh" \
     repro-smoke /tmp/smoke-100.jsonl \
     -mode steps -park suspend-async -park-each \
     -steps 3 -rollouts 1 \
@@ -739,7 +820,7 @@ export KODATA_LOCK_TIMEOUT=900
 
 PIDS=()
 for i in $(seq -w 1 16); do
-  /path/to/env-rl/benchmarking/swebench/run-in-cluster.sh \
+  "${ENV_RL_DIR}/benchmarking/swebench/run-in-cluster.sh" \
     "rl1m-s${i}" "/tmp/shards/shard-${i}.jsonl" \
     -mode steps -park suspend-async -park-each \
     -steps 3 -rollouts 1 \
@@ -850,14 +931,15 @@ def pct(xs: list[float], p: float) -> float:
 def main() -> None:
     if sys.version_info < (3, 11):
         raise SystemExit("Python 3.11+ is required to parse nanosecond RFC 3339 timestamps")
-    if len(sys.argv) != 3:
-        raise SystemExit("Usage: python3 /tmp/verify_1m.py <run_dir> <worker_vcpus>")
+    if len(sys.argv) not in (3, 4):
+        raise SystemExit("Usage: python3 /tmp/verify_1m.py <run_dir> <worker_vcpus> [file_glob]")
 
     run_dir = sys.argv[1]
     worker_vcpus = int(sys.argv[2])
-    files = sorted(glob.glob(os.path.join(run_dir, "rl1m-s*.jsonl")))
+    pattern = sys.argv[3] if len(sys.argv) == 4 else "rl1m-s*.jsonl"
+    files = sorted(glob.glob(os.path.join(run_dir, pattern)))
     if not files:
-        raise SystemExit(f"No shard JSONL files found in {run_dir}")
+        raise SystemExit(f"No shard JSONL files matching {pattern} found in {run_dir}")
 
     totals = {}
     total_failed = 0
@@ -944,7 +1026,13 @@ gcloud artifacts repositories delete substrate-rl \
 # 3. Delete all objects and remove the snapshot bucket
 gcloud storage rm -r "gs://${BUCKET}" --quiet
 
-# 4. Check for any orphaned Persistent Disks (such as the 2 TiB Postgres volume) and delete them
+# 4. Delete the snapshot-transfer Google service account
+gcloud iam service-accounts delete \
+  "${SNAPSHOT_TRANSFER_GSA:-ate-snapshot-transfer}@${PROJECT_ID}.iam.gserviceaccount.com" \
+  --project="${PROJECT_ID}" \
+  --quiet
+
+# 5. Check for any orphaned Persistent Disks (such as the 2 TiB Postgres volume) and delete them
 gcloud compute disks list \
   --project="${PROJECT_ID}" \
   --filter="zone:(${ZONE}) AND -users:*"
