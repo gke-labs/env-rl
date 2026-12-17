@@ -27,7 +27,7 @@ installed, with its cluster snapshot location (`ate-setup --snapshot-location`).
 against and tested in CI on Substrate
 [`v1.1.0`](https://github.com/agent-substrate/substrate/releases/tag/v1.1.0)
 ([`16a64bfc`](https://github.com/agent-substrate/substrate/commit/16a64bfcacc70d0c151d3a4be810fe87632f34a5),
-2026-12-15, Go module `go.ate.dev/substrate`, currently tracking `release-1.1`; we do not promise
+released 2026-12-15, Go module `go.ate.dev/substrate`, currently tracking `release-1.1`; we do not promise
 to always track stable Substrate versions, so cross-check each Env-RL release's notes).
 Deployed clusters running Substrate at or after
 [`48f5744c`](https://github.com/agent-substrate/substrate/commit/48f5744c) (2026-10-22) are
@@ -35,7 +35,8 @@ supported: that commit moved the Kubernetes CRDs (`WorkerPool`, `SandboxConfig`)
 `ate.dev/v1alpha1` to `ate.dev/v1` and the control-plane gRPC service from `/ateapi.Control` to
 `/substrate.ateapi.v1.Control`. When upgrading a cluster from pre-`274605f1` Substrate to `v1.0.0`,
 recreate pre-upgrade gVisor snapshots and register templates without `--snapshots-bucket` unless
-`PerTemplateSnapshotLocation` is enabled. With an older Substrate (`v0.6.0`), use ate-env from
+`PerTemplateSnapshotLocation` is enabled. When upgrading from Substrate `v1.0.x` to `v1.1.0`,
+follow the [Substrate `v1.1.0` upgrade notes](https://github.com/agent-substrate/substrate/releases/tag/v1.1.0). With an older Substrate (`v0.6.0`), use ate-env from
 before `#163`. The WorkerPool alone chooses the sandbox
 (`spec.sandboxClasses`) and the ActorTemplate names none. Because the template no
 longer names a class, an actor booting without a snapshot can land on any pool whose labels its

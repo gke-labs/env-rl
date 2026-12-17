@@ -610,16 +610,21 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
-- Built against Agent Substrate `v1.1.0` (`16a64bfc`, 2026-12-15), from `v1.0.0`
-  (`b34fbee7`), and updated `make check-substrate-head` to track `release-1.1`
-  by default (`ARGS=main` checks upstream `main`). Upgrading also pulls
-  `k8s.io/{api,apimachinery,client-go}` to `v0.38.0-beta.0` in `go.mod`
-  (required by `go.ate.dev/substrate@v1.1.0`). In Substrate `v1.1.0`, each
-  WorkerPool's NetworkPolicy restricts egress to `atenet-egress` (TCP 443 and
-  8443) and DNS (port 53), default `SandboxConfig` versions move to
-  `gvisor-default` `v9` and `microvm` `v3` (suspended actors on `v2`/`v6`/`v7`
-  resume without memory, keeping files), and `gs://` `storage_location`
-  bucket-plus-path length is capped at 338 characters.
+- Built against Agent Substrate `v1.1.0` (`16a64bfc`, released 2026-12-15), from
+  `v1.0.0` (`b34fbee7`), and updated `make check-substrate-head` to track
+  `release-1.1` by default (`ARGS=main` checks upstream `main`). Upgrading also
+  raises `k8s.io/{api,apimachinery,client-go}` to `v0.38.0` in `go.mod` (above
+  the `v0.38.0-beta.0` minimum set by `go.ate.dev/substrate@v1.1.0`, alongside
+  `go.yaml.in/yaml/v3` `v3.0.6`). In Substrate `v1.1.0`, each WorkerPool's
+  NetworkPolicy restricts egress to `atenet-egress` (TCP 443 and 8443) and DNS
+  (port 53), default `SandboxConfig` versions move to `gvisor-default` `v9` and
+  `microvm` `v3` (suspended actors on `v2`/`v6`/`v7` resume without memory,
+  keeping files), and `gs://` `storage_location` bucket-plus-path length is
+  capped at 338 characters. Known limitation: when an actor is larger than every
+  eligible worker, Substrate `v1.1.0` returns `the actor is larger than every
+  eligible worker` instead of `no worker has room for the actor`;
+  `routerNoCapacity` does not match that new string yet, so the call waits for
+  the wake budget and omits the `ate-env-start-failure: no-capacity` trailer.
 - `integrations/harbor`: guest filesystem `PermissionDeniedError` and
   `InvalidArgumentError` rejections on file operations and guest
   concurrent-process limit `RESOURCE_EXHAUSTED` rejections on command calls now
