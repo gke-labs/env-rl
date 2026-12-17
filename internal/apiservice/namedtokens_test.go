@@ -223,8 +223,8 @@ func TestCA46NamedTokensReload(t *testing.T) {
 }
 
 // TestCA46BadReloadKeepsLastGood checks CA-46: a change that fails the
-// checks of CA-44, and a missing file, keep the last good tokens and log
-// why, without a token; a later good change is read.
+// checks of CA-44, a missing file and an unreadable file keep the last good
+// tokens and log why, without a token; a later good change is read.
 func TestCA46BadReloadKeepsLastGood(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "tokens")
 	writeTokens(t, path, "alice: "+aliceToken+"\n")
@@ -248,6 +248,23 @@ func TestCA46BadReloadKeepsLastGood(t *testing.T) {
 	if !strings.Contains(logs.all(), "line 2") {
 		t.Errorf("the log lacks the refused line:\n%s", logs.all())
 	}
+	// A refused file is parsed once: valid content written in place with the
+	// same size and modification time has the stat of the refused file, so
+	// it does not load.
+	refused, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("bob: "+bobToken+"\ncat: "+aliceToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, refused.ModTime(), refused.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	keeps("a refused file with the same stat")
+	if _, err := principalOf(auth, bobToken); status.Code(err) != codes.Unauthenticated {
+		t.Errorf("a refused file with the same stat was read again: bob = %v, want Unauthenticated", err)
+	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
@@ -259,6 +276,30 @@ func TestCA46BadReloadKeepsLastGood(t *testing.T) {
 	writeTokens(t, path, "bob: "+bobToken+"\n")
 	if got, err := principalOf(auth, bobToken); err != nil || got != "token:bob" {
 		t.Errorf("a good change after a bad one = %q, %v; want token:bob", got, err)
+	}
+	// The loaded file coming back clears the logged error: a file that goes
+	// missing a second time is logged a second time.
+	kept := path + ".kept"
+	if err := os.Link(path, kept); err != nil {
+		t.Fatal(err)
+	}
+	before := strings.Count(logs.all(), "no such file")
+	for range 2 {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := principalOf(auth, bobToken); err != nil || got != "token:bob" {
+			t.Errorf("a missing file: bob = %q, %v; want token:bob", got, err)
+		}
+		if err := os.Link(kept, path); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := principalOf(auth, bobToken); err != nil || got != "token:bob" {
+			t.Errorf("the same file put back: bob = %q, %v; want token:bob", got, err)
+		}
+	}
+	if n := strings.Count(logs.all(), "no such file") - before; n != 2 {
+		t.Errorf("a file that went missing two times was logged %d times, want 2:\n%s", n, logs.all())
 	}
 	// A read that fails (mode 0) logs once, keeps the last tokens, and
 	// recovers when the file becomes readable with the same stat.

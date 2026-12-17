@@ -197,10 +197,11 @@ bob: 9fT.k2LmQx8sZ0aWe7_Rg6
   The error names the line and neither the name nor the token, because a line written token first
   would show the token as its name (`CA-44`).
 - **Reload.** As `-auth-token-file`, each authentication checks the file's stat and parses it again
-  when it changed. A Secret update swaps the file. A change that fails the checks, or a missing
-  file, keeps the last good tokens and logs why. Removing a line revokes its token from the next
-  request on, and a changed file with no token revokes every token. A missing file keeps the tokens,
-  because a Secret update swaps the file and never removes it (`CA-46`).
+  when it changed. A Secret update swaps the file. A change that fails the checks, a missing file or
+  an unreadable file keeps the last good tokens and logs why. Removing a line revokes its token from
+  the next request on, and a changed file with no token revokes every token. A missing file keeps
+  the tokens, because a Secret update swaps the file and never removes it, and an unreadable file
+  keeps them until the server can read it (`CA-46`).
 - **Order.** The static token is compared first and stays `token:static`. The named tokens come
   next, then OIDC. Each request compares the SHA-256 of its credential with that of every named
   token in constant time, with no early exit, so the time shows no token length. A named token equal
