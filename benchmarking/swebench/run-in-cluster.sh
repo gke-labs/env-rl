@@ -63,6 +63,14 @@
 # warm the cache with one shard first. The lock directory records the holder PID
 # and reclaims stale locks automatically if a holder dies without its EXIT trap
 # (SIGKILL/OOM).
+# BUILD_ONLY=1 stages kodata (dataset, exclusions, -placement, and local
+# -trajectory files), builds and pushes the loader image with ko, prints only
+# the resulting image reference to stdout, and exits without creating a Job or
+# calling kubectl.
+# LOADER_IMAGE=<image> skips kodata staging and ko build (KO_DOCKER_REPO is not
+# required) and launches the Job with the pre-built image, while still
+# rewriting -placement and local -trajectory flags to their baked /var/run/ko
+# paths. Combining BUILD_ONLY=1 with LOADER_IMAGE is an error.
 # AUTH_TOKEN_SECRET names a Secret in NAMESPACE whose key `token` holds
 # ate-env-api's bearer token; the loader then reads it from
 # SUBSTRATE_ENV_AUTH_TOKEN. Leave it unset for an API without a token.
@@ -116,10 +124,30 @@ NS="${NAMESPACE:-ate-env}"
 CONTEXT="${CONTEXT:-}"
 START_TIMEOUT="${START_TIMEOUT:-600}"
 # Every kubectl call goes through kc so CONTEXT applies to all of them. The
-# context in use is logged so each run's log names its cluster.
+# context in use is logged when launching a Job so each run's log names its cluster.
 kc() { kubectl ${CONTEXT:+--context "${CONTEXT}"} "$@"; }
-echo "kubectl context ${CONTEXT:-$(kubectl config current-context 2>/dev/null || echo unknown)}"
-: "${KO_DOCKER_REPO:?set KO_DOCKER_REPO to the registry path the cluster can pull from}"
+BUILD_ONLY="${BUILD_ONLY:-0}"
+if [[ "${BUILD_ONLY}" != "0" && "${BUILD_ONLY}" != "1" ]]; then
+  echo "BUILD_ONLY must be 0 or 1 (got '${BUILD_ONLY}')" >&2
+  exit 2
+fi
+LOADER_IMAGE="${LOADER_IMAGE:-}"
+if [[ "${BUILD_ONLY}" == "1" && -n "${LOADER_IMAGE}" ]]; then
+  echo "BUILD_ONLY=1 and LOADER_IMAGE cannot be set together" >&2
+  exit 2
+fi
+if [[ -n "${LOADER_IMAGE}" ]]; then
+  if [[ ! "${LOADER_IMAGE}" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,511}$ || "${LOADER_IMAGE}" == *".."* ]]; then
+    echo "LOADER_IMAGE must be a valid container image reference (got '${LOADER_IMAGE}')" >&2
+    exit 2
+  fi
+fi
+if [[ "${BUILD_ONLY}" != "1" ]]; then
+  echo "kubectl context ${CONTEXT:-$(kubectl config current-context 2>/dev/null || echo unknown)}"
+fi
+if [[ -z "${LOADER_IMAGE}" ]]; then
+  : "${KO_DOCKER_REPO:?set KO_DOCKER_REPO to the registry path the cluster can pull from}"
+fi
 [[ "${RUN_ID}" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ && ${#RUN_ID} -le 20 ]] || { echo "RUN_ID must be a DNS label of at most 20 characters" >&2; exit 2; }
 [[ -f "${DATASET}" ]] || { echo "dataset ${DATASET} not found" >&2; exit 2; }
 AUTH_TOKEN_SECRET="${AUTH_TOKEN_SECRET:-}"
@@ -129,7 +157,7 @@ LOADER_NODEPOOL="${LOADER_NODEPOOL:-}"
 LOADER_TOLERATION_KEY="${LOADER_TOLERATION_KEY:-}"
 [[ -z "${LOADER_NODEPOOL}" || "${LOADER_NODEPOOL}" =~ ^[a-z]([-a-z0-9]{0,38}[a-z0-9])?$ ]] || { echo "LOADER_NODEPOOL must be a GKE node pool name" >&2; exit 2; }
 [[ -z "${LOADER_TOLERATION_KEY}" || "${LOADER_TOLERATION_KEY}" =~ ^([a-z0-9]([-a-z0-9.]*[a-z0-9])?/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$ ]] || { echo "LOADER_TOLERATION_KEY must be a Kubernetes taint key" >&2; exit 2; }
-if [[ -n "${LOADER_NODEPOOL}" ]] && [[ -z "$(kc get nodes -l "cloud.google.com/gke-nodepool=${LOADER_NODEPOOL}" -o name 2>/dev/null | head -1)" ]]; then
+if [[ "${BUILD_ONLY}" != "1" && -n "${LOADER_NODEPOOL}" ]] && [[ -z "$(kc get nodes -l "cloud.google.com/gke-nodepool=${LOADER_NODEPOOL}" -o name 2>/dev/null | head -1)" ]]; then
   echo "LOADER_NODEPOOL=${LOADER_NODEPOOL}: no node carries cloud.google.com/gke-nodepool=${LOADER_NODEPOOL}" >&2; exit 2
 fi
 command -v python3 >/dev/null || { echo "python3 is needed to validate inputs and encode the loader arguments" >&2; exit 2; }
@@ -289,14 +317,8 @@ if [[ -n "${FOOTING}" && "${FOOTING}" != "warm" && "${FOOTING}" != "cold" ]]; th
   echo "FOOTING must be 'warm' or 'cold'" >&2
   exit 2
 fi
-if (( BUNDLE_MODE == 1 )); then
-  mkdir -p "${BUNDLE_DIR}/events"
-  if [[ "${COLLECT_TELEMETRY}" == "1" && -z "${RESTORE_LOG}" ]]; then
-    RESTORE_LOG="${BUNDLE_DIR}/atelet_restores.jsonl"
-  fi
-fi
 HARVEST="${ROOT}/benchmarking/swebench/harvest-restore-timings.sh"
-HARVEST_DIR="$(mktemp -d)"
+HARVEST_DIR=""
 HARVEST_PID=""
 # The lock spans staging cmd/benchmarking/swebench-loader/kodata, running
 # `go run ... trajectory-assets` per trajectory file, and `ko build` (which
@@ -372,10 +394,12 @@ trap release_kodata_lock EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-acquire_kodata_lock
-rm -rf "${KODATA}" && mkdir -p "${KODATA}"
-cp "${DATASET}" "${KODATA}/dataset.jsonl"
-cp benchmarking/swebench/offline-exclusions.txt "${KODATA}/offline-exclusions.txt"
+if [[ -z "${LOADER_IMAGE}" ]]; then
+  acquire_kodata_lock
+  rm -rf "${KODATA}" && mkdir -p "${KODATA}"
+  cp "${DATASET}" "${KODATA}/dataset.jsonl"
+  cp benchmarking/swebench/offline-exclusions.txt "${KODATA}/offline-exclusions.txt"
+fi
 
 # A -trajectory value that names a file on this machine, by an absolute path
 # or one relative to the directory the script was invoked in, is baked into
@@ -391,27 +415,33 @@ bake_trajectory() {
   local el path dir base asset
   IFS=',' read -r -a parts <<< "$1"
   for el in "${parts[@]}"; do
+    if [[ -n "${LOADER_IMAGE}" && "${el}" == /var/run/ko/* ]]; then
+      out+=("${el}")
+      continue
+    fi
     path="${el}"
     [[ "${path}" = /* ]] || path="${OUT_DIR}/${path}"
     if [[ -f "${path}" ]]; then
-      dir="$(cd "$(dirname "${path}")" && pwd)"
-      base="$(basename "${path}")"
+      dir="$(cd "$(dirname -- "${path}")" && pwd)"
+      base="$(basename -- "${path}")"
       TRAJ_N=$((TRAJ_N + 1))
-      mkdir -p "${KODATA}/traj/${TRAJ_N}"
-      cp "${dir}/${base}" "${KODATA}/traj/${TRAJ_N}/"
-      # The loader's own parser names the files the write steps need, so a
-      # flow-style step or a "file:" inside a script cannot mislead this; it
-      # allows plain file names only. A symlink is refused here, because cp
-      # would follow it out of the directory.
-      assets="$(go run ./cmd/benchmarking/swebench-loader trajectory-assets "${dir}/${base}")" || exit 2
-      while IFS= read -r asset; do
-        [[ -n "${asset}" ]] || continue
-        case "${asset}" in
-          */*|..) echo "${base}: write.file ${asset} must be a plain file name" >&2; exit 2 ;;
-        esac
-        [[ -f "${dir}/${asset}" && ! -L "${dir}/${asset}" ]] || { echo "${base}: write.file ${asset} is not a regular file next to the trajectory" >&2; exit 2; }
-        cp "${dir}/${asset}" "${KODATA}/traj/${TRAJ_N}/${asset}"
-      done <<< "${assets}"
+      if [[ -z "${LOADER_IMAGE}" ]]; then
+        mkdir -p "${KODATA}/traj/${TRAJ_N}"
+        cp "${dir}/${base}" "${KODATA}/traj/${TRAJ_N}/"
+        # The loader's own parser names the files the write steps need, so a
+        # flow-style step or a "file:" inside a script cannot mislead this; it
+        # allows plain file names only. A symlink is refused here, because cp
+        # would follow it out of the directory.
+        assets="$(go run ./cmd/benchmarking/swebench-loader trajectory-assets "${dir}/${base}")" || exit 2
+        while IFS= read -r asset; do
+          [[ -n "${asset}" ]] || continue
+          case "${asset}" in
+            */*|..) echo "${base}: write.file ${asset} must be a plain file name" >&2; exit 2 ;;
+          esac
+          [[ -f "${dir}/${asset}" && ! -L "${dir}/${asset}" ]] || { echo "${base}: write.file ${asset} is not a regular file next to the trajectory" >&2; exit 2; }
+          cp "${dir}/${asset}" "${KODATA}/traj/${TRAJ_N}/${asset}"
+        done <<< "${assets}"
+      fi
       el="/var/run/ko/traj/${TRAJ_N}/${base}"
     fi
     out+=("${el}")
@@ -426,6 +456,24 @@ bake_trajectory() {
 # caller's directory, like the dataset and the trajectories.
 bake_placement() {
   local path="$1"
+  if [[ -n "${LOADER_IMAGE}" ]]; then
+    if [[ "${path}" == /var/run/ko/* ]]; then
+      BAKED="${path}"
+      return
+    fi
+    if [[ -z "${path}" ]]; then
+      echo "-placement needs a file name: $1" >&2
+      exit 2
+    fi
+    local base
+    base="$(basename -- "${path}")"
+    if [[ -z "${base}" || "${base}" == "." || "${base}" == ".." ]]; then
+      echo "-placement needs a file name: $1" >&2
+      exit 2
+    fi
+    BAKED="/var/run/ko/placement/${base}"
+    return
+  fi
   [[ "${path}" = /* ]] || path="${OUT_DIR}/${path}"
   [[ -f "${path}" ]] || { echo "-placement needs an existing file: $1" >&2; exit 2; }
   mkdir -p "${KODATA}/placement"
@@ -452,9 +500,24 @@ done
 if [[ "${ENABLE_TRACING}" == "1" ]]; then
   ARGS+=("-enable-tracing")
 fi
-IMAGE="$(KO_DOCKER_REPO="${KO_DOCKER_REPO}/swebench-loader" ko build --bare ./cmd/benchmarking/swebench-loader)"
-release_kodata_lock
+if [[ -n "${LOADER_IMAGE}" ]]; then
+  IMAGE="${LOADER_IMAGE}"
+else
+  IMAGE="$(KO_DOCKER_REPO="${KO_DOCKER_REPO}/swebench-loader" ko build --bare ./cmd/benchmarking/swebench-loader)"
+  release_kodata_lock
+fi
+if [[ "${BUILD_ONLY}" == "1" ]]; then
+  echo "${IMAGE}"
+  exit 0
+fi
 echo "loader image ${IMAGE}"
+if (( BUNDLE_MODE == 1 )); then
+  mkdir -p "${BUNDLE_DIR}/events"
+  if [[ "${COLLECT_TELEMETRY}" == "1" && -z "${RESTORE_LOG}" ]]; then
+    RESTORE_LOG="${BUNDLE_DIR}/atelet_restores.jsonl"
+  fi
+fi
+HARVEST_DIR="$(mktemp -d)"
 
 JOB="swebench-loader-${RUN_ID}"
 # API_VOLUME and API_MOUNT start with their own newline, so API_TLS=off adds
