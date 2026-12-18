@@ -68,7 +68,9 @@ type ProcessServiceClient interface {
 	// process has exited and all output has been delivered, the stream ends
 	// with a final exit message carrying the finished Process. Following with
 	// no interest in output (offsets past the end of the spool) is the way to
-	// wait for a process to exit.
+	// wait for a process to exit. When the guest prunes an exited process
+	// before the stream reads all its output, the stream fails with NOT_FOUND
+	// and sends no exit message, as a new stream for that process does.
 	StreamProcessOutput(ctx context.Context, in *StreamProcessOutputRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ProcessOutput], error)
 	// WriteProcessInput feeds bytes to the stdin of a process started with
 	// stdin enabled. Multiple calls may be made over the life of a process;
@@ -185,7 +187,9 @@ type ProcessServiceServer interface {
 	// process has exited and all output has been delivered, the stream ends
 	// with a final exit message carrying the finished Process. Following with
 	// no interest in output (offsets past the end of the spool) is the way to
-	// wait for a process to exit.
+	// wait for a process to exit. When the guest prunes an exited process
+	// before the stream reads all its output, the stream fails with NOT_FOUND
+	// and sends no exit message, as a new stream for that process does.
 	StreamProcessOutput(*StreamProcessOutputRequest, grpc.ServerStreamingServer[ProcessOutput]) error
 	// WriteProcessInput feeds bytes to the stdin of a process started with
 	// stdin enabled. Multiple calls may be made over the life of a process;

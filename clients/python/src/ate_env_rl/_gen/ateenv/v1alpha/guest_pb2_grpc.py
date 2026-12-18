@@ -125,7 +125,9 @@ class ProcessServiceServicer:
         process has exited and all output has been delivered, the stream ends
         with a final exit message carrying the finished Process. Following with
         no interest in output (offsets past the end of the spool) is the way to
-        wait for a process to exit.
+        wait for a process to exit. When the guest prunes an exited process
+        before the stream reads all its output, the stream fails with NOT_FOUND
+        and sends no exit message, as a new stream for that process does.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

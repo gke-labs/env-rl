@@ -630,12 +630,17 @@ func TestStreamProcessOutputReadsAfterExit(t *testing.T) {
 }
 
 // TestRS48StreamProcessOutputPrunedDuringStream prunes an exited process
-// during the first Send of a stream that has more than 2 MiB left to read.
-// Both a follow stream and a follow=false stream fail with NotFound, as a new
-// stream after the prune does, and send no exit message (RS-48, #244).
+// during the first Send of a stream that has more than 2 MiB left to read,
+// on stdout or on stderr. Both a follow stream and a follow=false stream fail
+// with NotFound, as a new stream after the prune does, and send no exit
+// message (RS-48, #244).
 func TestRS48StreamProcessOutputPrunedDuringStream(t *testing.T) {
-	for _, follow := range []bool{true, false} {
-		t.Run(fmt.Sprintf("follow=%v", follow), func(t *testing.T) {
+	for _, tc := range []struct {
+		follow bool
+		spool  string // the spool that the process writes: "stdout" or "stderr"
+	}{{true, "stdout"}, {false, "stdout"}, {true, "stderr"}, {false, "stderr"}} {
+		follow := tc.follow
+		t.Run(fmt.Sprintf("follow=%v/%s", follow, tc.spool), func(t *testing.T) {
 			cfg := DefaultConfig(t.TempDir())
 			cfg.RetentionPeriod = time.Nanosecond
 			tracker, err := NewTracker(cfg)
@@ -645,7 +650,7 @@ func TestRS48StreamProcessOutputPrunedDuringStream(t *testing.T) {
 			t.Cleanup(tracker.Close)
 			size := 2*maxSpoolRead + 1000
 			state, err := tracker.Start(StartOptions{Command: []string{
-				"sh", "-c", fmt.Sprintf("head -c %d /dev/zero", size),
+				"sh", "-c", fmt.Sprintf("head -c %d /dev/zero >&%d", size, map[string]int{"stdout": 1, "stderr": 2}[tc.spool]),
 			}})
 			if err != nil {
 				t.Fatal(err)
@@ -668,13 +673,15 @@ func TestRS48StreamProcessOutputPrunedDuringStream(t *testing.T) {
 			if status.Code(err) != codes.NotFound {
 				t.Errorf("got %v, want NotFound", err)
 			}
-			var stdout int
+			var got int
 			for _, msg := range stream.got {
 				switch out := msg.GetOutput().(type) {
 				case *ateenvv1alpha.ProcessOutput_Stdout:
-					stdout += len(out.Stdout)
+					got += len(out.Stdout)
+				case *ateenvv1alpha.ProcessOutput_Stderr:
+					got += len(out.Stderr)
 				case *ateenvv1alpha.ProcessOutput_Exit:
-					t.Errorf("exit message after %d of %d stdout bytes", stdout, size)
+					t.Errorf("exit message after %d of %d %s bytes", got, size, tc.spool)
 				}
 			}
 			if _, err := NewService(tracker).GetProcess(ctx, &ateenvv1alpha.GetProcessRequest{ProcessId: state.ProcessID}); status.Code(err) != codes.NotFound {
