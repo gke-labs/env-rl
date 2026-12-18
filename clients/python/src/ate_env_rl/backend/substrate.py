@@ -2420,7 +2420,10 @@ class SubstrateBackendDriver(BackendDriver):
         removed_ttl = None
         try:
             removed_ttl = await self._ttl.remove_for_delete_async(
-                actor_id, cancel_if_empty=background
+                actor_id,
+                cancel_if_empty=background,
+                restore_on_cancel=not background,
+                teardown_gen=delete_seq,
             )
             await self._client_for(actor_id).delete(actor_id, atespace=self.atespace)
         except NotFoundError:
@@ -2836,7 +2839,9 @@ class SubstrateBackendDriver(BackendDriver):
 
             removed_ttl = None
             try:
-                removed_ttl = await self._ttl.remove_for_delete_async(instance_id)
+                removed_ttl = await self._ttl.remove_for_delete_async(
+                    instance_id, restore_on_cancel=instance is not None, teardown_gen=delete_seq
+                )
                 await self._client_for(instance_id).delete(instance_id, atespace=self.atespace)
             except NotFoundError:
                 logger.info("Environment %s was already deleted", instance_id)

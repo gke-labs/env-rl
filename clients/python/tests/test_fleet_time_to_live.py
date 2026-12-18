@@ -3189,6 +3189,115 @@ async def test_fl42_unwarm_cancel_during_restore_keeps_ttl() -> None:
         assert not driver._ttl._pending_calls
 
 
+@pytest.mark.parametrize("op", ["release", "unwarm"])
+@pytest.mark.parametrize("when", ["before_pop", "during_pop", "after_pop", "after_resume"])
+async def test_fl42_cancel_during_remove_for_delete_keeps_ttl(
+    monkeypatch: pytest.MonkeyPatch, op: str, when: str
+) -> None:
+    """FL-42 (#277): a two-loop release(recycle=False) or unwarm cancelled while
+    awaiting remove_for_delete_async keeps the actor owned and renewed, also
+    when the controller loop already took the entry."""
+    async with _owned_ttl_driver() as (driver, client, clock):
+        if op == "release":
+            aid = (await driver.acquire_async("default-template", "run-1")).instance_id
+            state, run_id = "held", "run-1"
+        else:
+            await driver.warm_pool_async("default-template", 1)
+            aid = next(iter(driver._owned_actors))
+            state, run_id = "pooled", None
+        runner = driver._ttl._runner
+        assert runner is not None
+        client.delete_entered = asyncio.Event()
+
+        pop_gate = threading.Event()
+        orig_remove = driver._ttl._remove_for_delete_on_loop
+
+        def _remove_on_loop(actor_id: str, cancel_if_empty: bool) -> Any:
+            entry = orig_remove(actor_id, cancel_if_empty)
+            if when == "during_pop":
+                assert pop_gate.wait(timeout=5.0)
+            return entry
+
+        monkeypatch.setattr(driver._ttl, "_remove_for_delete_on_loop", _remove_on_loop)
+
+        def _drain_controller() -> None:
+            # Blocks the caller loop until the controller loop ran what it had queued.
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), runner.loop).result(timeout=5.0)
+
+        if op == "release":
+            coro = driver.release_async(aid, recycle=False)
+        else:
+            coro = driver.unwarm_pool_async("default-template")
+        async with _pause_loop_thread(runner.loop) as resume:
+            task = asyncio.create_task(coro)
+            await _wait_until(lambda: len(driver._ttl._pending_calls) == 1)
+            if when == "before_pop":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            resume.set()
+            if when == "after_pop":
+                _drain_controller()
+                assert aid not in driver._ttl._entries
+                task.cancel()
+            elif when == "after_resume":
+                _drain_controller()
+                assert aid not in driver._ttl._entries
+                # The result reaches the caller loop first, then the cancel.
+                await asyncio.sleep(0)
+                task.cancel()
+            elif when == "during_pop":
+                await asyncio.to_thread(_wait_until_sync, lambda: aid not in driver._ttl._entries)
+                task.cancel()
+            if when != "before_pop":
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        pop_gate.set()
+
+        await asyncio.to_thread(runner.run, asyncio.sleep(0))
+        await _wait_until(lambda: aid in driver._ttl._entries)
+        assert not client.delete_entered.is_set()
+        assert aid in client.environments
+        assert aid in driver._owned_actors
+        entry = driver._ttl._entries[aid]
+        assert entry.state == state
+        assert entry.run_id == run_id
+        clock.advance(120.0)
+        await _wait_until(lambda: any(call[0] == aid for call in client.ttl_calls))
+
+
+async def test_fl42_fl48_release_cancel_after_pop_then_reap_stops_renewal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FL-42, FL-48 (#277): a release cancelled after the controller took the
+    entry, then a reap of its run: the entry the cancel put back leaves renewal
+    and the actor is deleted, not renewed."""
+    async with _owned_ttl_driver() as (driver, client, clock):
+        aid = (await driver.acquire_async("default-template", "run-1")).instance_id
+        runner = driver._ttl._runner
+        assert runner is not None
+
+        async with _pause_loop_thread(runner.loop) as resume:
+            task = asyncio.create_task(driver.release_async(aid, recycle=False))
+            await _wait_until(lambda: len(driver._ttl._pending_calls) == 1)
+            resume.set()
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), runner.loop).result(timeout=5.0)
+            assert aid not in driver._ttl._entries
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        await driver.reap_async("run-1")
+        await asyncio.to_thread(runner.run, asyncio.sleep(0))
+        assert aid not in driver._owned_actors
+        assert aid not in client.environments
+        assert aid not in driver._ttl._entries
+        calls = len(client.ttl_calls)
+        clock.advance(120.0)
+        await asyncio.sleep(0.05)
+        assert all(call[0] != aid for call in client.ttl_calls[calls:])
+
+
 async def test_fl42_fl45_acquire_cancel_during_warm_claim_not_found_drops_actor(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

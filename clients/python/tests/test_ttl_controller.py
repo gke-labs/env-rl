@@ -2803,3 +2803,76 @@ async def test_fl41_is_tracked_async_observes_queued_remove_nowait_fifo() -> Non
     finally:
         release.set()
         await ctrl.close_async()
+
+
+@pytest.mark.parametrize("gate", ["none", "teardown", "closing", "not_requested"])
+def test_fl42_remove_for_delete_cancel_after_pop_restores_entry(gate: str) -> None:
+    """FL-42 (#277): a caller cancelled after the controller loop took the entry
+    gets it put back in renewal, except while closing, after a newer teardown,
+    or without restore_on_cancel."""
+    clock = _FakeClock(1000.0)
+    ctrl, cli, _ = _controller(clock)
+    ctrl_loop = asyncio.new_event_loop()
+    ctrl._owns_client = True
+    ctrl._loop = ctrl_loop
+    ctrl_queue: list[tuple[Any, tuple[Any, ...]]] = []
+
+    def _capture_cst(cb: Any, *args: Any) -> None:
+        ctrl_queue.append((cb, args))
+
+    ctrl_loop.call_soon_threadsafe = _capture_cst  # type: ignore[method-assign]
+
+    def _drain_ctrl() -> None:
+        while ctrl_queue:
+            cb, args = ctrl_queue.pop(0)
+            ctrl_loop.call_soon(cb, *args)
+        ctrl_loop.run_until_complete(asyncio.sleep(0))
+
+    async def _track() -> None:
+        ctrl._track_on_loop("e", 90.0, "held", "r1", 3, None)
+
+    caller_loop = asyncio.new_event_loop()
+    try:
+        ctrl_loop.run_until_complete(_track())
+        task = caller_loop.create_task(
+            ctrl.remove_for_delete_async(
+                "e", restore_on_cancel=gate != "not_requested", teardown_gen=3
+            )
+        )
+        caller_loop.run_until_complete(asyncio.sleep(0))
+        assert len(ctrl_queue) == 1
+        _drain_ctrl()
+        assert "e" not in ctrl._entries
+        if gate == "teardown":
+            ctrl._record_teardown_gen("r1", 4)
+        elif gate == "closing":
+            ctrl.begin_close()
+        # The result is queued on the caller loop; the cancel lands first.
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            caller_loop.run_until_complete(task)
+        _drain_ctrl()
+        if gate == "none":
+            entry = ctrl._entries["e"]
+            assert (entry.state, entry.run_id) == ("held", "r1")
+            # Restored as due now, so the drain above renewed it at once.
+            assert [call[0] for call in cli.calls] == ["e"]
+        else:
+            assert "e" not in ctrl._entries
+            assert cli.calls == []
+        assert not ctrl._pending_calls
+    finally:
+        if gate == "closing":
+            ctrl.end_close()
+        caller_loop.close()
+
+        async def _stop() -> None:
+            ctrl._entries.clear()
+            task = ctrl._cancel_task_if_empty_on_loop()
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+
+        ctrl_loop.run_until_complete(_stop())
+        ctrl._owns_client = False
+        ctrl._loop = None
+        ctrl_loop.close()

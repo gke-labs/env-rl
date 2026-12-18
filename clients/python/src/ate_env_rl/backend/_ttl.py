@@ -1163,8 +1163,20 @@ class _TtlRenewalController:
         return entry
 
     async def remove_for_delete_async(
-        self, actor_id: str, *, cancel_if_empty: bool = False
+        self,
+        actor_id: str,
+        *,
+        cancel_if_empty: bool = False,
+        restore_on_cancel: bool = False,
+        teardown_gen: int = 0,
     ) -> _RenewalEntry | None:
+        """Stop renewing ``actor_id`` before a delete and return its entry.
+
+        With ``restore_on_cancel``, a caller cancelled after the controller loop
+        took the entry never receives it, so the entry goes back into renewal
+        instead, refused while closing or after a teardown newer than
+        ``teardown_gen`` (FL-42).
+        """
         loop = self._loop
         if self._is_dead_injected_loop(loop):
             entry = self._remove_for_delete_on_loop(actor_id, cancel_if_empty)
@@ -1172,10 +1184,37 @@ class _TtlRenewalController:
                 self._clear_heaps_on_loop()
             self._maybe_recover_injected_loop()
             return entry
-        return await self._call_on_loop(
-            lambda: self._remove_for_delete_on_loop(actor_id, cancel_if_empty),
-            allow_while_closing=True,
-        )
+        if not restore_on_cancel:
+            return await self._call_on_loop(
+                lambda: self._remove_for_delete_on_loop(actor_id, cancel_if_empty),
+                allow_while_closing=True,
+            )
+        # Whichever side sees the other first restores: the controller loop if
+        # the caller was cancelled before the removal finished, else the caller.
+        taken: list[_RenewalEntry | None] = []
+        abandoned = False
+
+        def _remove() -> _RenewalEntry | None:
+            entry = self._remove_for_delete_on_loop(actor_id, cancel_if_empty)
+            with self._pending_calls_lock:
+                taken.append(entry)
+                restore = abandoned
+            if restore and entry is not None:
+                self._restore_on_loop(actor_id, entry, entry.run_id, teardown_gen)
+                return None
+            return entry
+
+        try:
+            return await self._call_on_loop(_remove, allow_while_closing=True)
+        except BaseException:
+            with self._pending_calls_lock:
+                abandoned = True
+                entry = taken[0] if taken else None
+            if entry is not None:
+                self.restore_after_failed_delete_nowait(
+                    actor_id, entry, run_id=entry.run_id, teardown_gen=teardown_gen
+                )
+            raise
 
     def remove_nowait(self, actor_id: str) -> None:
         loop = self._loop

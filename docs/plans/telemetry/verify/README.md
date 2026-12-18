@@ -255,8 +255,12 @@ entry too.
   cancel of `_delete_abandoned`, `_delete_unpooled_after_teardown` or `_delete_unpooled` while it
   awaits its removal outside `close()`, after which no `remove_nowait` and no background delete
   follows. In both cases the code keeps the actor in renewal until the next reap or `close()`. A
-  reap ends only after its removal landed: a reap cancelled before that is outside the model. So is
-  the `is_tracked_async` check of a recycle, which deletes an actor whose entry such a reap removed
+  cancel of `release` or `_delete_unpooled` after its removal ran on the controller but before the
+  caller received the entry is outside it too (#277): `remove_for_delete_async` puts the entry back
+  itself, as a restore with the `_ttl_reap_seq` the driver read, but without the driver's
+  `_may_pool` check, as a cancel before the removal leaves the entry in renewal. A reap ends only
+  after its removal landed: a reap cancelled before that is outside the model. So is the
+  `is_tracked_async` check of a recycle, which deletes an actor whose entry such a reap removed
   (#287): `RecycleDone` pools an actor with or without an entry. A `track_async` that raises or is
   cancelled (`CancelledError`, which the handler takes as a `BaseException`) is outside it too:
   `WarmCommit` and `WarmAbandoned` need the track to have landed, and the handler's `remove_nowait`
