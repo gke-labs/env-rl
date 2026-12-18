@@ -106,8 +106,15 @@ register_one() {
     cmd+=("$@")
   fi
 
-  local rendered
-  rendered="$("${cmd[@]}" | "${PYTHON}" "${SCRIPT_DIR}/_gpu_rl_common.py")"
+  # Capture ate-env's output first, so an ate-env error (for example a
+  # missing --guest-image) stops here with ate-env's own message instead of
+  # reaching the snapshotConfig patcher with empty input.
+  local manifest rendered
+  if ! manifest="$("${cmd[@]}")"; then
+    echo "error: ${ATE_ENV} manifest template failed for ${name}; see the message above" >&2
+    exit 1
+  fi
+  rendered="$(printf '%s\n' "${manifest}" | "${PYTHON}" "${SCRIPT_DIR}/_gpu_rl_common.py")"
 
   if [ "${DRY_RUN}" -eq 1 ]; then
     if [ "${printed}" -eq 1 ]; then

@@ -47,6 +47,11 @@ user needs to know across them.
   six sync and async `reap_by_label`, `reap_orphans`, and `verify_by_label`
   helpers (`docs/plans/caller-auth/acceptance-criteria.md`, CA-52 to CA-55;
   Ref #226).
+- `examples/gpu-rl-eval`: two-episode GPU RL evaluation loops that run the
+  unmodified RSI-bench `tasks/improve-pdhg` and MLE-bench images through
+  `ate_env_rl` on a single-GPU `gvisor` `WorkerPool`, with a script that
+  registers `ROOTFS` `ActorTemplate`s. It needs a Substrate build with the
+  `ActorGPUs` preview gate (#272).
 - `ate-env manifest` takes `--wake-no-capacity-grace` and renders
   `ate-env-api`'s `-wake-no-capacity-grace` from it. With it, a guest call to
   an environment that no worker has room for fails after the grace with

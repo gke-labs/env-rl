@@ -49,12 +49,18 @@ checkpoint an actor that holds an open CUDA context.
 
 Build either or both upstream images for your GPU node architecture, push them to a registry your
 cluster can pull from, and record their `repo@sha256:...` digests (see
-[docs/rootfs-images/README.md](../../docs/rootfs-images/README.md)).
+[docs/rootfs-images/README.md](../../docs/rootfs-images/README.md)). The reference run below used
+`scaleapi/rsi-benchmark` at commit `a7c98366fae813151ea5bf70065f978d68447daa` and `openai/mle-bench`
+at commit `3f3a50b15ed3a7362562dd3153bae373dde8f4d5`. The scripts depend on exact upstream paths
+(`/workspace/validation/val.sh`, `/private/grading_server.py`) and on exact source lines in
+`solver.py` that `SOLVER_PATCHES` in [`rsi_bench_pdhg.py`](./rsi_bench_pdhg.py) matches, so check out
+these commits, or confirm that the patch still applies before you move to a newer revision.
 
 RSI-bench (`tasks/improve-pdhg`):
 
 ```bash
 git clone https://github.com/scaleapi/rsi-benchmark.git
+git -C rsi-benchmark checkout a7c98366fae813151ea5bf70065f978d68447daa
 docker buildx build --platform linux/amd64 --push \
   -t "${IMAGE_REPO}/rsi-improve-pdhg:latest" \
   rsi-benchmark/tasks/improve-pdhg/environment
@@ -64,6 +70,7 @@ MLE-bench (`environment/Dockerfile`):
 
 ```bash
 git clone https://github.com/openai/mle-bench.git
+git -C mle-bench checkout 3f3a50b15ed3a7362562dd3153bae373dde8f4d5
 docker buildx build --platform linux/amd64 --push \
   -f mle-bench/environment/Dockerfile \
   -t "${IMAGE_REPO}/mlebench-env:latest" \
@@ -138,12 +145,13 @@ kubectl port-forward -n ate-env svc/ate-env-api 7777:7777
 Both scripts default `--endpoint` to `SUBSTRATE_ENV_API` or `127.0.0.1:7777`. `ate-env manifest`
 enables TLS (`--api-tls=podcert`) and a required bearer token by default (see
 [`examples/python-quickstart/README.md`](../python-quickstart/README.md)). Against a default
-deployment, pass `https://127.0.0.1:7777` and export the trust bundle, server name, and bearer
-token:
+deployment, pass `https://127.0.0.1:7777` and export the servicedns trust bundle, server name, and
+bearer token, as the [quickstart](../../README.md#get-started) does:
 
 ```bash
-kubectl get clustertrustbundle servicedns.podcert.ate.dev:identity:primary-bundle \
-  -o jsonpath='{.spec.trustBundle}' > /tmp/ate-servicedns-ca.pem
+kubectl get clustertrustbundles -l podcert.ate.dev/canarying=live \
+  --field-selector spec.signerName=servicedns.podcert.ate.dev/identity \
+  -o jsonpath='{range .items[*]}{.spec.trustBundle}{end}' > /tmp/ate-servicedns-ca.pem
 export SUBSTRATE_ENV_TLS_CA_FILE=/tmp/ate-servicedns-ca.pem
 export SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc
 export SUBSTRATE_ENV_AUTH_TOKEN="$(kubectl -n ate-env get secret ate-env-api-token \
@@ -162,8 +170,13 @@ to confirm a second environment blocks while the first holds the worker. By defa
 sets `-wake-no-capacity-grace` to `0` and retries across `apiservice.DefaultWakeBudget` (5 minutes)
 when no GPU worker has room ([issue #217](https://github.com/gke-labs/env-rl/issues/217)).
 `--check-concurrency` bounds that probe on the client with `--concurrency-timeout` (default 15 s).
-When `-wake-no-capacity-grace` stays at `0` and the client timeout fires first, the check confirms
-only that the probe did not become ready within `--concurrency-timeout`.
+The check records `conclusive: true, blocked: true` only when the server reports no capacity
+(`START_FAILURE_NO_CAPACITY`, `RESOURCE_EXHAUSTED`, or the router's "no worker has room for the
+actor"). A client timeout or `DEADLINE_EXCEEDED` cannot tell a full pool from a slow cold pull on
+another worker, so it records `conclusive: false, blocked: null` and prints a warning. To get a
+conclusive result, deploy with `ate-env manifest --wake-no-capacity-grace` set below
+`--concurrency-timeout` (for example `5s`), so `ate-env-api` reports no capacity before the client
+gives up.
 
 Run the MLE-bench loop:
 
@@ -179,32 +192,39 @@ suspends the environment with `SuspendMode.DURABLE`, resumes it, checks that
 `/proc/sys/kernel/random/boot_id` changed while `/home/resnet18_cactus.pt` stayed intact, runs GPU
 inference, and grades the result.
 
-Pass `--output path/to/results.json` to either script to save timings and outputs.
+Pass `--output path/to/results.json` to either script to save timings and outputs. The scripts
+write the file atomically, and also when a run fails, with the finished and partial episodes and an
+`error` field.
 
 ## Reference run
 
-We also verified the packaged scripts end to end on 2026-12-18 against `gke-labs/substrate-rl`
-`substrate-rl-1.1-2026-12-16` and `gke-labs/env-rl` `v0.3.0` (`--api-tls=podcert`,
-`ate-env-rl==0.3.0`) on the same L4 hardware with cached images (warm wakes `0.28s` to `1.53s`).
-We measured the cold-pull table below with the initial prototype scripts before extracting them into
-this example, on a single NVIDIA L4 GPU (`23034 MiB` VRAM, driver `580.178.04`, one 8 vCPU / 32 GiB
-node, `WorkerPool` `replicas: 1`, `nvidia.com/gpu: 1`). Timings vary with GPU model, driver
-version, and image registry bandwidth.
+We ran the packaged scripts end to end on 2026-12-18 against a `gke-labs/substrate-rl`
+`substrate-rl-1.1-2026-12-16` build with `ActorGPUs` on and `ate-env-rl==0.3.0`, on a single NVIDIA
+L4 GPU (`23034 MiB` VRAM, driver `580.178.04`, one 8 vCPU / 32 GiB node, `WorkerPool`
+`replicas: 1`, `nvidia.com/gpu: 1`), with `rsi_bench_pdhg.py --run-nvcc --check-concurrency` and
+`mle_bench_eval.py`. The images were already cached on the node, so the warm wake, suspend, and
+score columns come from that run. The cold pull column comes from the earlier prototype run on the
+same hardware, which is the only run that measured it. Timings vary with GPU model, driver version,
+and image registry bandwidth, and the RSI-bench rewards vary from run to run because the solver
+races a per-case wall-clock limit.
 
-| Workload | Cold pull and wake | Warm wake | `ROOTFS` suspend / wake | Observed score |
+| Workload | Cold pull and wake (prototype) | Warm wake | `ROOTFS` suspend / wake | Observed score |
 | --- | --- | --- | --- | --- |
-| RSI-bench `improve-pdhg` (8.84 GiB compressed) | 148 s | 0.25 to 0.32 s | 0.46 s / 0.25 s | 0.3066 baseline, 0.2693 candidate (6/6 cases, 12 s/case) |
-| MLE-bench `aerial-cactus-identification` (12.49 GiB compressed, synthetic) | 243 s | 0.26 to 0.31 s | 0.97 s / 0.31 s | 0.50 baseline, 1.00 trained (`auc-roc`) |
+| RSI-bench `improve-pdhg` (8.84 GiB compressed) | 148 s | 0.28 to 0.34 s | 0.97 s / 0.30 s | 0.2846 baseline, 0.2638 candidate (6/6 cases, 12 s/case) |
+| MLE-bench `aerial-cactus-identification` (12.49 GiB compressed, synthetic) | 243 s | 0.25 s | 1.01 s / 0.27 s | 0.50 baseline, 1.00 trained (`auc-roc`) |
 
-In the same run, the optional `nvcc` kernel compiled in 75.0 s and ran 50 iterations over 16M
-`float64` elements in 0.124 s. The MLE-bench framework check measured 1316 to 1334 img/s on PyTorch
-ResNet-18 AMP (batch 64, 224x224), 0.88 to 0.90 s on XGBoost `hist` (50k x 64, 100 trees), and
-5.11 to 5.14 s on TensorFlow Keras Conv2D (2048 samples, 5 epochs).
+In the same run, the optional `nvcc` kernel compiled in 76.7 s and ran 50 iterations over 16M
+`float64` elements in 0.124 s. The MLE-bench framework check measured 1300 img/s on PyTorch
+ResNet-18 AMP (batch 64, 224x224), 1.10 s on XGBoost `hist` (50k x 64, 100 trees), and 5.43 s on
+TensorFlow Keras Conv2D (2048 samples, 5 epochs). `--check-concurrency` recorded
+`conclusive: false` (client timeout after 15 s), because that deployment kept
+`-wake-no-capacity-grace` at `0`.
 
 ## Cleanup
 
-Both scripts delete the environments they create in `finally` blocks. Remove the `ActorTemplate`
-objects and the `WorkerPool` when finished:
+Both scripts delete the environments they create in `finally` blocks, including an environment
+whose `CreateEnvironment` call timed out on the client. Remove the `ActorTemplate` objects and the
+`WorkerPool` when finished:
 
 ```bash
 kubectl-ate delete actor-template gpu-rsi-pdhg -a ate-env

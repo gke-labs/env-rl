@@ -342,6 +342,53 @@ def test_register_templates_aborts_before_kubectl_on_patch_failure(tmp_path: Pat
     )
     assert proc.returncode != 0
     assert not k_marker.exists()
+    assert "Traceback" not in proc.stderr
+    assert "error: cannot patch ActorTemplate snapshotConfig" in proc.stderr
+
+
+def test_register_templates_reports_ate_env_failure_without_traceback(tmp_path: Path) -> None:
+    k_marker = tmp_path / "kubectl-called"
+    ate_stub = _write_executable(
+        tmp_path / "ate-env",
+        "#!/usr/bin/env bash\necho 'Error: --guest-image is required' >&2\nexit 1\n",
+    )
+    k_stub = _write_executable(
+        tmp_path / "kubectl-ate",
+        f"#!/usr/bin/env bash\ntouch {shlex.quote(str(k_marker))}\n",
+    )
+    proc = subprocess.run(
+        ["bash", str(EXAMPLE_DIR / "register-templates.sh")],
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "RSI_IMAGE": SAMPLE_RSI_DIGEST,
+            "ATE_ENV": str(ate_stub),
+            "KUBECTL_ATE": str(k_stub),
+            "PYTHON": sys.executable,
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1
+    assert not k_marker.exists()
+    assert "--guest-image is required" in proc.stderr
+    assert "manifest template failed for gpu-rsi-pdhg" in proc.stderr
+    assert "Traceback" not in proc.stderr
+    assert "preferredFidelity" not in proc.stderr
+
+
+def test_write_results_is_atomic_and_skips_none(tmp_path: Path) -> None:
+    _gpu_rl_common.write_results(None, {"ignored": True})
+    out = tmp_path / "nested" / "results.json"
+    _gpu_rl_common.write_results(out, {"a": 1})
+    _gpu_rl_common.write_results(out, {"a": 2})
+    assert out.read_text(encoding="utf-8") == '{\n  "a": 2\n}\n'
+    assert sorted(p.name for p in out.parent.iterdir()) == ["results.json"]
+
+    with pytest.raises(TypeError):
+        _gpu_rl_common.write_results(out, {"bad": object()})
+    # A failed write leaves the previous file and no temporary file.
+    assert out.read_text(encoding="utf-8") == '{\n  "a": 2\n}\n'
+    assert sorted(p.name for p in out.parent.iterdir()) == ["results.json"]
 
 
 @pytest.mark.parametrize("argv", [["--dry-run"], ["--unknown"]])
@@ -589,20 +636,47 @@ def test_delete_if_exists_and_cleanup_env(capsys: pytest.CaptureFixture[str]) ->
     [
         (SandboxStartError("full", reason=START_FAILURE_NO_CAPACITY), 0.0),
         (RpcError("full", grpc.StatusCode.RESOURCE_EXHAUSTED), 0.0),
-        (RpcError("deadline", grpc.StatusCode.DEADLINE_EXCEEDED), 0.0),
         (RpcError("did not answer: no worker has room for the actor", grpc.StatusCode.UNAVAILABLE), 0.0),
-        (SimpleNamespace(exit_code=0, stdout="late", stderr=""), 1.0),
     ],
 )
-def test_check_second_env_blocked_accepts_capacity_signals(exc: object, sleep_s: float) -> None:
+def test_check_second_env_blocked_reports_conclusive_capacity_signals(
+    exc: object, sleep_s: float, capsys: pytest.CaptureFixture[str]
+) -> None:
     client = _FakeClient(delete_exc=NotFoundError("missing"), probe_env=_FakeEnv([exc], sleep_s=sleep_s))
     result = asyncio.run(
         rsi_bench_pdhg._check_second_env_blocked(
             client, probe_id="probe-1", atespace="ate-env", template="gpu-rsi-pdhg", timeout_s=0.05
         )
     )
+    assert result["conclusive"] is True
     assert result["blocked"] is True
     assert len(client.deleted) == 2
+    assert "WARNING" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("exc", "sleep_s", "reason"),
+    [
+        (RpcError("deadline", grpc.StatusCode.DEADLINE_EXCEEDED), 0.0, "DEADLINE_EXCEEDED"),
+        # A probe that would become ready after the client timeout (for example a
+        # second worker still pulling the image) is not proof of a full pool.
+        (SimpleNamespace(exit_code=0, stdout="late", stderr=""), 1.0, "client timeout"),
+    ],
+)
+def test_check_second_env_blocked_reports_timeouts_as_inconclusive(
+    exc: object, sleep_s: float, reason: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    client = _FakeClient(delete_exc=NotFoundError("missing"), probe_env=_FakeEnv([exc], sleep_s=sleep_s))
+    result = asyncio.run(
+        rsi_bench_pdhg._check_second_env_blocked(
+            client, probe_id="probe-1", atespace="ate-env", template="gpu-rsi-pdhg", timeout_s=0.05
+        )
+    )
+    assert result["conclusive"] is False
+    assert result["blocked"] is None
+    assert reason in result["reason"]
+    assert len(client.deleted) == 2
+    assert "WARNING: concurrency check is not conclusive" in capsys.readouterr().out
 
 
 def test_check_second_env_blocked_rejects_unrelated_unavailable_or_ready() -> None:
@@ -655,3 +729,213 @@ def test_parse_args_rejects_invalid_values() -> None:
             rsi_bench_pdhg.parse_args(bad)
     assert rsi_bench_pdhg.parse_args(["--run-id", "gpu-test-1"]).run_id == "gpu-test-1"
     assert mle_bench_eval.parse_args(["--run-id", "gpu-test-1"]).run_id == "gpu-test-1"
+
+
+# --- run() orchestration with a fake client -------------------------------------
+
+
+class _RunEnv:
+    """Minimal Env for run(): the guest-side helpers are monkeypatched."""
+
+    def __init__(self, env_id: str) -> None:
+        self.id = env_id
+        self.suspended = 0
+
+    async def write_file(self, path: str, data: bytes, *, mode: int = 0o644) -> int:
+        return len(data)
+
+    async def read_file_bytes(self, path: str) -> bytes:
+        return b"solver source\n"
+
+    async def suspend(self, *, mode: object = None) -> None:
+        self.suspended += 1
+
+
+class _RunClient:
+    """Tracks which environments exist on the fake server.
+
+    create registers the environment before it returns, like the server. With
+    hang_on, create registers the environment and then never returns, as when
+    CreateEnvironment completes on the server after the client gave up.
+    """
+
+    def __init__(self, *, hang_on: str | None = None) -> None:
+        self.hang_on = hang_on
+        self.live: set[str] = set()
+        self.created: list[str] = []
+        self.closed = False
+
+    async def create(self, env_id: str, *, atespace: str, template_name: str) -> _RunEnv:
+        self.live.add(env_id)
+        self.created.append(env_id)
+        if env_id == self.hang_on:
+            await asyncio.sleep(3600)
+        return _RunEnv(env_id)
+
+    async def delete(self, env_id: str, *, atespace: str, timeout: float | None = None) -> None:
+        if env_id not in self.live:
+            raise NotFoundError(f"{env_id} not found")
+        self.live.discard(env_id)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _patch_guest_helpers(
+    monkeypatch: pytest.MonkeyPatch, module: object, client: _RunClient, *, fail_script: str | None = None
+) -> None:
+    boots = iter(f"boot-{i}" for i in range(100))
+
+    async def fake_wait_ready(env: object, *, timeout_s: float, poll_interval_s: float = 1.0) -> tuple:
+        return 0.1, 1, next(boots)
+
+    async def fake_bash_run(env: object, script: str, script_path: str, **_: object) -> dict:
+        if script_path == fail_script:
+            raise RuntimeError(f"{script_path} failed")
+        return {"rc": 0, "timed_out": False, "stdout": "", "stderr": "", "elapsed_s": 0.0}
+
+    monkeypatch.setattr(module, "Client", lambda endpoint: client)
+    monkeypatch.setattr(module, "wait_ready", fake_wait_ready)
+    monkeypatch.setattr(module, "bash_run", fake_bash_run)
+    monkeypatch.setattr(module, "RPC_TIMEOUT_S", 0.05)
+
+
+def _patch_rsi(monkeypatch: pytest.MonkeyPatch, *, fail_script: str | None = None) -> None:
+    async def fake_validation(env: object, *, script_path: str, timeout_per_case: int) -> tuple:
+        if script_path == fail_script:
+            raise RuntimeError(f"{script_path}: validation reported failed or invalid cases")
+        return {"elapsed_s": 0.0}, {"reward": 0.25, "failed_cases": 0, "invalid": 0}
+
+    async def fake_concurrency(client: object, **_: object) -> dict:
+        return {"conclusive": False, "blocked": None, "elapsed_s": 0.0, "reason": "client timeout"}
+
+    monkeypatch.setattr(rsi_bench_pdhg, "_run_validation", fake_validation)
+    monkeypatch.setattr(rsi_bench_pdhg, "_check_second_env_blocked", fake_concurrency)
+    monkeypatch.setattr(rsi_bench_pdhg, "patch_solver", lambda src: src)
+
+
+def _patch_mle(monkeypatch: pytest.MonkeyPatch, *, fail_script: str | None = None) -> None:
+    async def fake_grade(env: object, *, prefix: str, script_path: str, timeout: float = 0.0) -> tuple:
+        if script_path == fail_script:
+            raise RuntimeError(f"{script_path}: grade.json invalid")
+        return {"elapsed_s": 0.0}, {"valid": True, "metric": "auc-roc", "score": 0.5}
+
+    monkeypatch.setattr(mle_bench_eval, "_validate_and_grade", fake_grade)
+
+
+def _read_results(path: Path) -> dict:
+    import json
+
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_rsi_run_deletes_every_environment_on_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _RunClient()
+    _patch_guest_helpers(monkeypatch, rsi_bench_pdhg, client)
+    _patch_rsi(monkeypatch)
+    out = tmp_path / "rsi.json"
+    args = rsi_bench_pdhg.parse_args(["--run-id", "t-rsi", "--check-concurrency", "--output", str(out)])
+    results = asyncio.run(rsi_bench_pdhg.run(args))
+    assert client.created == ["t-rsi-ep1", "t-rsi-ep2"]
+    assert client.live == set()
+    assert client.closed
+    assert [ep["id"] for ep in results["episodes"]] == ["t-rsi-ep1", "t-rsi-ep2"]
+    assert results["episodes"][0]["concurrency_check"]["conclusive"] is False
+    saved = _read_results(out)
+    assert "error" not in saved
+    assert saved["episodes"][1]["reward"]["reward"] == 0.25
+
+
+def test_rsi_run_writes_partial_results_and_deletes_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _RunClient()
+    _patch_guest_helpers(monkeypatch, rsi_bench_pdhg, client)
+    _patch_rsi(monkeypatch, fail_script="/workspace/run_val2.sh")
+    out = tmp_path / "rsi.json"
+    args = rsi_bench_pdhg.parse_args(["--run-id", "t-rsi", "--output", str(out)])
+    with pytest.raises(RuntimeError, match="run_val2.sh"):
+        asyncio.run(rsi_bench_pdhg.run(args))
+    assert client.live == set()
+    assert client.closed
+    saved = _read_results(out)
+    assert saved["error"].startswith("RuntimeError: /workspace/run_val2.sh")
+    assert saved["episodes"][0]["suspend_s"] >= 0
+    assert saved["episodes"][1]["id"] == "t-rsi-ep2"
+    assert "reward" not in saved["episodes"][1]
+
+
+@pytest.mark.parametrize("hang_on", ["t-rsi-ep1", "t-rsi-ep2"])
+def test_rsi_run_deletes_environment_when_create_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hang_on: str
+) -> None:
+    client = _RunClient(hang_on=hang_on)
+    _patch_guest_helpers(monkeypatch, rsi_bench_pdhg, client)
+    _patch_rsi(monkeypatch)
+    out = tmp_path / "rsi.json"
+    args = rsi_bench_pdhg.parse_args(["--run-id", "t-rsi", "--output", str(out)])
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(rsi_bench_pdhg.run(args))
+    assert hang_on in client.created
+    assert client.live == set()
+    assert "TimeoutError" in _read_results(out)["error"]
+
+
+def test_mle_run_deletes_every_environment_on_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _RunClient()
+    _patch_guest_helpers(monkeypatch, mle_bench_eval, client)
+    _patch_mle(monkeypatch)
+    out = tmp_path / "mle.json"
+    args = mle_bench_eval.parse_args(["--run-id", "t-mle", "--output", str(out)])
+    results = asyncio.run(mle_bench_eval.run(args))
+    assert client.created == ["t-mle-ep1", "t-mle-ep2"]
+    assert client.live == set()
+    assert client.closed
+    assert [ep["id"] for ep in results["episodes"]] == ["t-mle-ep1", "t-mle-ep2"]
+    assert "error" not in _read_results(out)
+
+
+def test_mle_run_writes_partial_results_and_deletes_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _RunClient()
+    _patch_guest_helpers(monkeypatch, mle_bench_eval, client)
+    _patch_mle(monkeypatch, fail_script="/home/run_infer.sh")
+    out = tmp_path / "mle.json"
+    args = mle_bench_eval.parse_args(["--run-id", "t-mle", "--output", str(out)])
+    with pytest.raises(RuntimeError, match="run_infer.sh"):
+        asyncio.run(mle_bench_eval.run(args))
+    assert client.live == set()
+    saved = _read_results(out)
+    assert saved["error"].startswith("RuntimeError: /home/run_infer.sh")
+    assert saved["episodes"][0]["grade"]["score"] == 0.5
+    assert saved["episodes"][1]["suspend_s"] >= 0
+    assert "grade" not in saved["episodes"][1]
+
+
+@pytest.mark.parametrize("hang_on", ["t-mle-ep1", "t-mle-ep2"])
+def test_mle_run_deletes_environment_when_create_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hang_on: str
+) -> None:
+    client = _RunClient(hang_on=hang_on)
+    _patch_guest_helpers(monkeypatch, mle_bench_eval, client)
+    _patch_mle(monkeypatch)
+    out = tmp_path / "mle.json"
+    args = mle_bench_eval.parse_args(["--run-id", "t-mle", "--output", str(out)])
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(mle_bench_eval.run(args))
+    assert hang_on in client.created
+    assert client.live == set()
+    assert "TimeoutError" in _read_results(out)["error"]
+
+
+def test_check_second_env_blocked_deletes_probe_when_create_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = _RunClient(hang_on="probe-1")
+    monkeypatch.setattr(rsi_bench_pdhg, "RPC_TIMEOUT_S", 0.05)
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(
+            rsi_bench_pdhg._check_second_env_blocked(
+                client, probe_id="probe-1", atespace="ate-env", template="gpu-rsi-pdhg", timeout_s=0.05
+            )
+        )
+    assert client.live == set()

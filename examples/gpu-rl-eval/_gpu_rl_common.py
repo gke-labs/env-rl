@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import math
 import os
 import re
 import shlex
 import sys
+import tempfile
 import textwrap
 import time
 from pathlib import Path
@@ -407,14 +409,42 @@ def patch_template_snapshot_config(yaml_text: str) -> str:
 
 
 def write_results(path: Path | None, results: dict[str, Any]) -> None:
-    """Write JSON results when an output path was provided."""
+    """Write JSON results atomically when an output path was provided.
+
+    The record goes to a temporary file in the same directory first, then
+    os.replace moves it into place, so a reader never sees a partial file.
+    """
     if path is None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(results, indent=2) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     print(f"[results] wrote {path}", flush=True)
 
 
+def main_patch_template(stdin: Any = None, stdout: Any = None, stderr: Any = None) -> int:
+    """Stdlib-only entry point used by register-templates.sh.
+
+    Prints a one-line error instead of a traceback when the input is not a
+    rendered ActorTemplate (for example, when ate-env failed and wrote nothing).
+    """
+    stdin = stdin or sys.stdin
+    stdout = stdout or sys.stdout
+    stderr = stderr or sys.stderr
+    try:
+        stdout.write(patch_template_snapshot_config(stdin.read()))
+    except ValueError as exc:
+        stderr.write(f"error: cannot patch ActorTemplate snapshotConfig: {exc}\n")
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
-    # Stdlib-only entry point used by register-templates.sh.
-    sys.stdout.write(patch_template_snapshot_config(sys.stdin.read()))
+    sys.exit(main_patch_template())

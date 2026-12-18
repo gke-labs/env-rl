@@ -224,14 +224,46 @@ async def _check_second_env_blocked(
     template: str,
     timeout_s: float,
 ) -> dict[str, Any]:
-    """Verify a second environment does not acquire the single-GPU worker."""
+    """Check whether a second environment acquires the single-GPU worker.
+
+    Returns ``conclusive: True`` with ``blocked: True`` only when the server
+    reports no capacity (START_FAILURE_NO_CAPACITY, RESOURCE_EXHAUSTED, or the
+    router's "no worker has room for the actor"). A client timeout or a
+    DEADLINE_EXCEEDED status cannot tell a full pool from a slow cold pull on
+    another worker, so those return ``conclusive: False`` and ``blocked: None``
+    and print a warning.
+    """
+
+    def _blocked(reason: str) -> dict[str, Any]:
+        return {
+            "conclusive": True,
+            "blocked": True,
+            "elapsed_s": round(time.monotonic() - t0, 3),
+            "reason": reason,
+        }
+
+    def _inconclusive(reason: str) -> dict[str, Any]:
+        result = {
+            "conclusive": False,
+            "blocked": None,
+            "elapsed_s": round(time.monotonic() - t0, 3),
+            "reason": reason,
+        }
+        print(
+            f"[rsi-ep1] WARNING: concurrency check is not conclusive ({reason}); "
+            "the probe neither started nor reported no capacity",
+            flush=True,
+        )
+        return result
+
     await delete_if_exists(client, probe_id, atespace)
-    probe = await asyncio.wait_for(
-        client.create(probe_id, atespace=atespace, template_name=template),
-        timeout=RPC_TIMEOUT_S,
-    )
     t0 = time.monotonic()
     try:
+        probe = await asyncio.wait_for(
+            client.create(probe_id, atespace=atespace, template_name=template),
+            timeout=RPC_TIMEOUT_S,
+        )
+        t0 = time.monotonic()
         try:
             res = await asyncio.wait_for(
                 probe.shell("echo UNEXPECTED_READY", timeout=timeout_s),
@@ -240,31 +272,17 @@ async def _check_second_env_blocked(
         except SandboxStartError as exc:
             if exc.reason != START_FAILURE_NO_CAPACITY:
                 raise
-            return {
-                "blocked": True,
-                "elapsed_s": round(time.monotonic() - t0, 3),
-                "reason": f"SandboxStartError({exc.reason})",
-            }
+            return _blocked(f"SandboxStartError({exc.reason})")
         except RpcError as exc:
-            is_capacity_unavailable = (
+            if exc.code == grpc.StatusCode.RESOURCE_EXHAUSTED or (
                 exc.code == grpc.StatusCode.UNAVAILABLE and ROUTER_NO_CAPACITY_TEXT in str(exc)
-            )
-            if (
-                exc.code not in (grpc.StatusCode.RESOURCE_EXHAUSTED, grpc.StatusCode.DEADLINE_EXCEEDED)
-                and not is_capacity_unavailable
             ):
-                raise
-            return {
-                "blocked": True,
-                "elapsed_s": round(time.monotonic() - t0, 3),
-                "reason": f"RpcError({exc.code})",
-            }
+                return _blocked(f"RpcError({exc.code})")
+            if exc.code == grpc.StatusCode.DEADLINE_EXCEEDED:
+                return _inconclusive(f"RpcError({exc.code})")
+            raise
         except asyncio.TimeoutError:
-            return {
-                "blocked": True,
-                "elapsed_s": round(time.monotonic() - t0, 3),
-                "reason": f"client timeout after {timeout_s}s",
-            }
+            return _inconclusive(f"client timeout after {timeout_s}s")
         raise RuntimeError(
             f"expected {probe_id} to block on a 1-GPU worker, "
             f"got rc={res.exit_code} stdout={res.stdout!r}"
@@ -284,150 +302,166 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     }
     client = Client(args.endpoint)
     try:
-        # Episode 1: unmodified baseline, optional nvcc and concurrency probes,
-        # then ROOTFS suspend/resume.
-        ep1_id = f"{args.run_id}-ep1"
-        await delete_if_exists(client, ep1_id, args.atespace)
+        await _run_episodes(client, args, results)
+        r1 = results["episodes"][0]["reward"]["reward"]
+        r2 = results["episodes"][1]["reward"]["reward"]
+        print(f"[rsi] baseline_reward={r1:.6f} candidate_reward={r2:.6f}", flush=True)
+    except BaseException as exc:
+        results["error"] = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        try:
+            await client.close()
+        finally:
+            results["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            write_results(args.output, results)
+    return results
+
+
+async def _run_episodes(client: Client, args: argparse.Namespace, results: dict[str, Any]) -> None:
+    """Run both episodes, appending each finished episode to results.
+
+    Each client.create call is inside the try block whose finally deletes the
+    environment by ID, so a create that times out on the client after the
+    server registered the environment is still cleaned up.
+    """
+    # Episode 1: unmodified baseline, optional nvcc and concurrency probes,
+    # then ROOTFS suspend/resume.
+    ep1_id = f"{args.run_id}-ep1"
+    await delete_if_exists(client, ep1_id, args.atespace)
+    try:
         t_c = time.monotonic()
         env1 = await asyncio.wait_for(
             client.create(ep1_id, atespace=args.atespace, template_name=args.template),
             timeout=RPC_TIMEOUT_S,
         )
         create_s = round(time.monotonic() - t_c, 3)
-        try:
-            wake_s, attempts, boot_before = await wait_ready(env1, timeout_s=args.wake_timeout)
-            print(f"[rsi-ep1] create={create_s}s wake={wake_s}s (attempts={attempts})", flush=True)
-            ep1: dict[str, Any] = {
-                "id": ep1_id,
-                "create_s": create_s,
-                "wake_s": wake_s,
-                "wake_attempts": attempts,
-                "boot_before": boot_before,
-            }
+        wake_s, attempts, boot_before = await wait_ready(env1, timeout_s=args.wake_timeout)
+        print(f"[rsi-ep1] create={create_s}s wake={wake_s}s (attempts={attempts})", flush=True)
+        ep1: dict[str, Any] = {
+            "id": ep1_id,
+            "create_s": create_s,
+            "wake_s": wake_s,
+            "wake_attempts": attempts,
+            "boot_before": boot_before,
+        }
+        # Record the episode now so a later failure still writes its timings.
+        results["episodes"].append(ep1)
 
-            if args.run_nvcc:
-                nv = await bash_run(env1, NVCC_SCRIPT, "/workspace/run_nvcc.sh", cwd="/workspace", timeout=300.0)
-                ep1["nvcc_kernel"] = nv
-                print(f"[rsi-ep1] nvcc ({nv['elapsed_s']}s):\n{nv['stdout'].strip()}", flush=True)
+        if args.run_nvcc:
+            nv = await bash_run(env1, NVCC_SCRIPT, "/workspace/run_nvcc.sh", cwd="/workspace", timeout=300.0)
+            ep1["nvcc_kernel"] = nv
+            print(f"[rsi-ep1] nvcc ({nv['elapsed_s']}s):\n{nv['stdout'].strip()}", flush=True)
 
-            await bash_run(
-                env1,
-                "nvidia-smi --query-gpu=name,driver_version,memory.used,memory.total --format=csv,noheader\n"
-                "bash /workspace/baseline/baseline.sh\n",
-                "/workspace/run_prep.sh",
-                cwd="/workspace",
-                timeout=120.0,
-            )
-            ev1, reward1 = await _run_validation(
-                env1,
-                script_path="/workspace/run_val.sh",
-                timeout_per_case=args.timeout_per_case,
-            )
-            ep1["validation"] = ev1
-            ep1["reward"] = reward1
-            print(f"[rsi-ep1] reward={reward1['reward']:.6f} ({ev1['elapsed_s']}s)", flush=True)
+        await bash_run(
+            env1,
+            "nvidia-smi --query-gpu=name,driver_version,memory.used,memory.total --format=csv,noheader\n"
+            "bash /workspace/baseline/baseline.sh\n",
+            "/workspace/run_prep.sh",
+            cwd="/workspace",
+            timeout=120.0,
+        )
+        ev1, reward1 = await _run_validation(
+            env1,
+            script_path="/workspace/run_val.sh",
+            timeout_per_case=args.timeout_per_case,
+        )
+        ep1["validation"] = ev1
+        ep1["reward"] = reward1
+        print(f"[rsi-ep1] reward={reward1['reward']:.6f} ({ev1['elapsed_s']}s)", flush=True)
 
-            if args.check_concurrency:
-                conc = await _check_second_env_blocked(
-                    client,
-                    probe_id=f"{args.run_id}-probe",
-                    atespace=args.atespace,
-                    template=args.template,
-                    timeout_s=args.concurrency_timeout,
-                )
-                ep1["concurrency_check"] = conc
-                print(f"[rsi-ep1] concurrency check: {conc}", flush=True)
+        if args.check_concurrency:
+            conc = await _check_second_env_blocked(
+                client,
+                probe_id=f"{args.run_id}-probe",
+                atespace=args.atespace,
+                template=args.template,
+                timeout_s=args.concurrency_timeout,
+            )
+            ep1["concurrency_check"] = conc
+            print(f"[rsi-ep1] concurrency check: {conc}", flush=True)
 
-            await asyncio.wait_for(
-                env1.write_file(MARKER_PATH, (MARKER_CONTENT + "\n").encode("utf-8")),
-                timeout=RPC_TIMEOUT_S,
-            )
-            t_s = time.monotonic()
-            await asyncio.wait_for(env1.suspend(mode=SuspendMode.DURABLE), timeout=SUSPEND_TIMEOUT_S)
-            ep1["suspend_s"] = round(time.monotonic() - t_s, 3)
-            wake_after_s, _, boot_after = await wait_ready(env1, timeout_s=WARM_WAKE_TIMEOUT_S)
-            if boot_after == boot_before:
-                raise RuntimeError(f"expected boot_id to change after ROOTFS resume, stayed {boot_after}")
-            ep1["wake_after_suspend_s"] = wake_after_s
-            ep1["boot_after"] = boot_after
-            post = await bash_run(
-                env1,
-                f'marker="$(cat {MARKER_PATH})"\n'
-                f'test "${{marker}}" = "{MARKER_CONTENT}"\n'
-                "nvidia-smi --query-gpu=name,memory.used --format=csv,noheader\n"
-                "python3 -c 'import torch; assert torch.cuda.is_available(); "
-                "a = torch.randn(2048, 2048, device=\"cuda\"); torch.cuda.synchronize(); "
-                "print(\"POST_CUDA_OK\", float((a @ a).sum()))'\n",
-                "/workspace/run_post.sh",
-                cwd="/workspace",
-                timeout=120.0,
-            )
-            ep1["after_suspend"] = post
-            print(
-                f"[rsi-ep1] suspend={ep1['suspend_s']}s wake={wake_after_s}s\n{post['stdout'].strip()}",
-                flush=True,
-            )
-            results["episodes"].append(ep1)
-        finally:
-            await cleanup_env(client, ep1_id, args.atespace)
+        await asyncio.wait_for(
+            env1.write_file(MARKER_PATH, (MARKER_CONTENT + "\n").encode("utf-8")),
+            timeout=RPC_TIMEOUT_S,
+        )
+        t_s = time.monotonic()
+        await asyncio.wait_for(env1.suspend(mode=SuspendMode.DURABLE), timeout=SUSPEND_TIMEOUT_S)
+        ep1["suspend_s"] = round(time.monotonic() - t_s, 3)
+        wake_after_s, _, boot_after = await wait_ready(env1, timeout_s=WARM_WAKE_TIMEOUT_S)
+        if boot_after == boot_before:
+            raise RuntimeError(f"expected boot_id to change after ROOTFS resume, stayed {boot_after}")
+        ep1["wake_after_suspend_s"] = wake_after_s
+        ep1["boot_after"] = boot_after
+        post = await bash_run(
+            env1,
+            f'marker="$(cat {MARKER_PATH})"\n'
+            f'test "${{marker}}" = "{MARKER_CONTENT}"\n'
+            "nvidia-smi --query-gpu=name,memory.used --format=csv,noheader\n"
+            "python3 -c 'import torch; assert torch.cuda.is_available(); "
+            "a = torch.randn(2048, 2048, device=\"cuda\"); torch.cuda.synchronize(); "
+            "print(\"POST_CUDA_OK\", float((a @ a).sum()))'\n",
+            "/workspace/run_post.sh",
+            cwd="/workspace",
+            timeout=120.0,
+        )
+        ep1["after_suspend"] = post
+        print(
+            f"[rsi-ep1] suspend={ep1['suspend_s']}s wake={wake_after_s}s\n{post['stdout'].strip()}",
+            flush=True,
+        )
+    finally:
+        await cleanup_env(client, ep1_id, args.atespace)
 
-        # Episode 2: fresh sandbox, candidate patch to solver.py, re-run val.sh.
-        ep2_id = f"{args.run_id}-ep2"
-        await delete_if_exists(client, ep2_id, args.atespace)
+    # Episode 2: fresh sandbox, candidate patch to solver.py, re-run val.sh.
+    ep2_id = f"{args.run_id}-ep2"
+    await delete_if_exists(client, ep2_id, args.atespace)
+    try:
         t_c = time.monotonic()
         env2 = await asyncio.wait_for(
             client.create(ep2_id, atespace=args.atespace, template_name=args.template),
             timeout=RPC_TIMEOUT_S,
         )
         create2_s = round(time.monotonic() - t_c, 3)
-        try:
-            wake2_s, attempts2, _ = await wait_ready(env2, timeout_s=WARM_WAKE_TIMEOUT_S)
-            print(f"[rsi-ep2] create={create2_s}s wake={wake2_s}s (attempts={attempts2})", flush=True)
-            ep2: dict[str, Any] = {
-                "id": ep2_id,
-                "create_s": create2_s,
-                "wake_s": wake2_s,
-                "wake_attempts": attempts2,
-            }
-            prep = await bash_run(
-                env2,
-                f"test ! -f {MARKER_PATH}\n"
-                "nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader\n"
-                "bash /workspace/baseline/baseline.sh\n",
-                "/workspace/run_prep.sh",
-                cwd="/workspace",
-                timeout=120.0,
-            )
-            ep2["prep"] = prep
-            raw_src = await asyncio.wait_for(
-                env2.read_file_bytes("/workspace/submission/solver.py"),
-                timeout=RPC_TIMEOUT_S,
-            )
-            patched_src = patch_solver(raw_src.decode("utf-8"))
-            await asyncio.wait_for(
-                env2.write_file("/workspace/submission/solver.py", patched_src.encode("utf-8")),
-                timeout=RPC_TIMEOUT_S,
-            )
+        wake2_s, attempts2, _ = await wait_ready(env2, timeout_s=WARM_WAKE_TIMEOUT_S)
+        print(f"[rsi-ep2] create={create2_s}s wake={wake2_s}s (attempts={attempts2})", flush=True)
+        ep2: dict[str, Any] = {
+            "id": ep2_id,
+            "create_s": create2_s,
+            "wake_s": wake2_s,
+            "wake_attempts": attempts2,
+        }
+        results["episodes"].append(ep2)
+        prep = await bash_run(
+            env2,
+            f"test ! -f {MARKER_PATH}\n"
+            "nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv,noheader\n"
+            "bash /workspace/baseline/baseline.sh\n",
+            "/workspace/run_prep.sh",
+            cwd="/workspace",
+            timeout=120.0,
+        )
+        ep2["prep"] = prep
+        raw_src = await asyncio.wait_for(
+            env2.read_file_bytes("/workspace/submission/solver.py"),
+            timeout=RPC_TIMEOUT_S,
+        )
+        patched_src = patch_solver(raw_src.decode("utf-8"))
+        await asyncio.wait_for(
+            env2.write_file("/workspace/submission/solver.py", patched_src.encode("utf-8")),
+            timeout=RPC_TIMEOUT_S,
+        )
 
-            ev2, reward2 = await _run_validation(
-                env2,
-                script_path="/workspace/run_val2.sh",
-                timeout_per_case=args.timeout_per_case,
-            )
-            ep2["validation"] = ev2
-            ep2["reward"] = reward2
-            print(f"[rsi-ep2] reward={reward2['reward']:.6f} ({ev2['elapsed_s']}s)", flush=True)
-            results["episodes"].append(ep2)
-        finally:
-            await cleanup_env(client, ep2_id, args.atespace)
+        ev2, reward2 = await _run_validation(
+            env2,
+            script_path="/workspace/run_val2.sh",
+            timeout_per_case=args.timeout_per_case,
+        )
+        ep2["validation"] = ev2
+        ep2["reward"] = reward2
+        print(f"[rsi-ep2] reward={reward2['reward']:.6f} ({ev2['elapsed_s']}s)", flush=True)
     finally:
-        await client.close()
-
-    r1 = results["episodes"][0]["reward"]["reward"]
-    r2 = results["episodes"][1]["reward"]["reward"]
-    print(f"[rsi] baseline_reward={r1:.6f} candidate_reward={r2:.6f}", flush=True)
-    write_results(args.output, results)
-    return results
+        await cleanup_env(client, ep2_id, args.atespace)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

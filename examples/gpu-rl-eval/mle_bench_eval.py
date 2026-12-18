@@ -356,7 +356,10 @@ async def _validate_and_grade(
 
 
 async def run(args: argparse.Namespace) -> dict[str, Any]:
-    """Execute the two-episode MLE-bench GPU evaluation loop."""
+    """Execute the two-episode MLE-bench GPU evaluation loop.
+
+    The --output record is written even when a run fails, with an error field.
+    """
     results: dict[str, Any] = {
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "atespace": args.atespace,
@@ -366,73 +369,98 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
     }
     client = Client(args.endpoint)
     try:
-        # Episode 1: framework checks and baseline sample submission grade.
-        ep1_id = f"{args.run_id}-ep1"
-        await delete_if_exists(client, ep1_id, args.atespace)
+        await _run_episodes(client, args, results)
+        g1 = results["episodes"][0]["grade"]
+        g2 = results["episodes"][1]["grade"]
+        print(f"[mle] {g1['metric']}: baseline={g1['score']:.4f} trained={g2['score']:.4f}", flush=True)
+    except BaseException as exc:
+        results["error"] = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        try:
+            await client.close()
+        finally:
+            results["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            write_results(args.output, results)
+    return results
+
+
+async def _run_episodes(client: Client, args: argparse.Namespace, results: dict[str, Any]) -> None:
+    """Run both episodes, appending each started episode to results.
+
+    Each client.create call is inside the try block whose finally deletes the
+    environment by ID, so a create that times out on the client after the
+    server registered the environment is still cleaned up.
+    """
+    # Episode 1: framework checks and baseline sample submission grade.
+    ep1_id = f"{args.run_id}-ep1"
+    await delete_if_exists(client, ep1_id, args.atespace)
+    try:
         t_c = time.monotonic()
         env1 = await asyncio.wait_for(
             client.create(ep1_id, atespace=args.atespace, template_name=args.template),
             timeout=RPC_TIMEOUT_S,
         )
         create_s = round(time.monotonic() - t_c, 3)
-        try:
-            wake_s, attempts, _ = await wait_ready(env1, timeout_s=args.wake_timeout)
-            print(f"[mle-ep1] create={create_s}s wake={wake_s}s (attempts={attempts})", flush=True)
-            ep1: dict[str, Any] = {
-                "id": ep1_id,
-                "create_s": create_s,
-                "wake_s": wake_s,
-                "wake_attempts": attempts,
-            }
-            bench = await bash_run(env1, FRAMEWORK_BENCH_SCRIPT, "/home/run_stack.sh", cwd="/home", timeout=360.0)
-            ep1["framework_bench"] = bench
-            print(f"[mle-ep1] frameworks ({bench['elapsed_s']}s):\n{bench['stdout'].strip()}", flush=True)
+        wake_s, attempts, _ = await wait_ready(env1, timeout_s=args.wake_timeout)
+        print(f"[mle-ep1] create={create_s}s wake={wake_s}s (attempts={attempts})", flush=True)
+        ep1: dict[str, Any] = {
+            "id": ep1_id,
+            "create_s": create_s,
+            "wake_s": wake_s,
+            "wake_attempts": attempts,
+        }
+        # Record the episode now so a later failure still writes its timings.
+        results["episodes"].append(ep1)
+        bench = await bash_run(env1, FRAMEWORK_BENCH_SCRIPT, "/home/run_stack.sh", cwd="/home", timeout=360.0)
+        ep1["framework_bench"] = bench
+        print(f"[mle-ep1] frameworks ({bench['elapsed_s']}s):\n{bench['stdout'].strip()}", flush=True)
 
-            await asyncio.wait_for(env1.write_file("/home/gen_data.py", GEN_DATA_PY), timeout=RPC_TIMEOUT_S)
-            base_run, base_grade = await _validate_and_grade(
-                env1,
-                prefix=(
-                    "/opt/conda/envs/agent/bin/python /home/gen_data.py\n"
-                    f"cp /home/data/{COMPETITION_ID}/prepared/public/sample_submission.csv "
-                    "/home/submission/submission.csv"
-                ),
-                script_path="/home/run_base.sh",
-                timeout=180.0,
-            )
-            ep1["baseline_eval"] = base_run
-            ep1["grade"] = base_grade
-            print(f"[mle-ep1] baseline grade={base_grade}", flush=True)
-            results["episodes"].append(ep1)
-        finally:
-            await cleanup_env(client, ep1_id, args.atespace)
+        await asyncio.wait_for(env1.write_file("/home/gen_data.py", GEN_DATA_PY), timeout=RPC_TIMEOUT_S)
+        base_run, base_grade = await _validate_and_grade(
+            env1,
+            prefix=(
+                "/opt/conda/envs/agent/bin/python /home/gen_data.py\n"
+                f"cp /home/data/{COMPETITION_ID}/prepared/public/sample_submission.csv "
+                "/home/submission/submission.csv"
+            ),
+            script_path="/home/run_base.sh",
+            timeout=180.0,
+        )
+        ep1["baseline_eval"] = base_run
+        ep1["grade"] = base_grade
+        print(f"[mle-ep1] baseline grade={base_grade}", flush=True)
+    finally:
+        await cleanup_env(client, ep1_id, args.atespace)
 
-        # Episode 2: train ResNet-18 on CUDA, ROOTFS suspend/resume, infer, grade.
-        ep2_id = f"{args.run_id}-ep2"
-        await delete_if_exists(client, ep2_id, args.atespace)
+    # Episode 2: train ResNet-18 on CUDA, ROOTFS suspend/resume, infer, grade.
+    ep2_id = f"{args.run_id}-ep2"
+    await delete_if_exists(client, ep2_id, args.atespace)
+    try:
         t_c = time.monotonic()
         env2 = await asyncio.wait_for(
             client.create(ep2_id, atespace=args.atespace, template_name=args.template),
             timeout=RPC_TIMEOUT_S,
         )
         create2_s = round(time.monotonic() - t_c, 3)
-        try:
-            wake2_s, attempts2, boot_before = await wait_ready(env2, timeout_s=WARM_WAKE_TIMEOUT_S)
-            print(f"[mle-ep2] create={create2_s}s wake={wake2_s}s (attempts={attempts2})", flush=True)
-            ep2: dict[str, Any] = {
-                "id": ep2_id,
-                "create_s": create2_s,
-                "wake_s": wake2_s,
-                "wake_attempts": attempts2,
-                "boot_before": boot_before,
-            }
-            await asyncio.wait_for(env2.write_file("/home/gen_data.py", GEN_DATA_PY), timeout=RPC_TIMEOUT_S)
-            await asyncio.wait_for(env2.write_file("/home/train.py", TRAIN_PY), timeout=RPC_TIMEOUT_S)
-            await asyncio.wait_for(env2.write_file("/home/infer.py", INFER_PY), timeout=RPC_TIMEOUT_S)
+        wake2_s, attempts2, boot_before = await wait_ready(env2, timeout_s=WARM_WAKE_TIMEOUT_S)
+        print(f"[mle-ep2] create={create2_s}s wake={wake2_s}s (attempts={attempts2})", flush=True)
+        ep2: dict[str, Any] = {
+            "id": ep2_id,
+            "create_s": create2_s,
+            "wake_s": wake2_s,
+            "wake_attempts": attempts2,
+            "boot_before": boot_before,
+        }
+        results["episodes"].append(ep2)
+        await asyncio.wait_for(env2.write_file("/home/gen_data.py", GEN_DATA_PY), timeout=RPC_TIMEOUT_S)
+        await asyncio.wait_for(env2.write_file("/home/train.py", TRAIN_PY), timeout=RPC_TIMEOUT_S)
+        await asyncio.wait_for(env2.write_file("/home/infer.py", INFER_PY), timeout=RPC_TIMEOUT_S)
 
-            train_run = await bash_run(
-                env2,
-                NVSMI_HELPER
-                + f"""
+        train_run = await bash_run(
+            env2,
+            NVSMI_HELPER
+            + f"""
 test ! -f {CHECKPOINT_PATH}
 nvidia-smi --query-gpu=memory.used --format=csv,noheader
 /opt/conda/envs/agent/bin/python /home/gen_data.py
@@ -440,48 +468,39 @@ start_nvsmi
 /opt/conda/envs/agent/bin/python /home/train.py
 stop_nvsmi /opt/conda/envs/agent/bin/python
 """,
-                "/home/run_train.sh",
-                cwd="/home",
-                timeout=240.0,
-            )
-            ep2["train"] = train_run
-            print(f"[mle-ep2] train ({train_run['elapsed_s']}s):\n{train_run['stdout'].strip()}", flush=True)
+            "/home/run_train.sh",
+            cwd="/home",
+            timeout=240.0,
+        )
+        ep2["train"] = train_run
+        print(f"[mle-ep2] train ({train_run['elapsed_s']}s):\n{train_run['stdout'].strip()}", flush=True)
 
-            t_s = time.monotonic()
-            await asyncio.wait_for(env2.suspend(mode=SuspendMode.DURABLE), timeout=SUSPEND_TIMEOUT_S)
-            ep2["suspend_s"] = round(time.monotonic() - t_s, 3)
-            wake_after_s, _, boot_after = await wait_ready(env2, timeout_s=WARM_WAKE_TIMEOUT_S)
-            if boot_after == boot_before:
-                raise RuntimeError(f"expected boot_id to change after ROOTFS resume, stayed {boot_after}")
-            ep2["wake_after_suspend_s"] = wake_after_s
-            ep2["boot_after"] = boot_after
+        t_s = time.monotonic()
+        await asyncio.wait_for(env2.suspend(mode=SuspendMode.DURABLE), timeout=SUSPEND_TIMEOUT_S)
+        ep2["suspend_s"] = round(time.monotonic() - t_s, 3)
+        wake_after_s, _, boot_after = await wait_ready(env2, timeout_s=WARM_WAKE_TIMEOUT_S)
+        if boot_after == boot_before:
+            raise RuntimeError(f"expected boot_id to change after ROOTFS resume, stayed {boot_after}")
+        ep2["wake_after_suspend_s"] = wake_after_s
+        ep2["boot_after"] = boot_after
 
-            infer_run, infer_grade = await _validate_and_grade(
-                env2,
-                prefix=(
-                    f"ls -lh {CHECKPOINT_PATH}\n"
-                    "/opt/conda/envs/agent/bin/python /home/infer.py"
-                ),
-                script_path="/home/run_infer.sh",
-                timeout=240.0,
-            )
-            ep2["infer_and_grade"] = infer_run
-            ep2["grade"] = infer_grade
-            print(
-                f"[mle-ep2] suspend={ep2['suspend_s']}s wake={wake_after_s}s grade={infer_grade}",
-                flush=True,
-            )
-            results["episodes"].append(ep2)
-        finally:
-            await cleanup_env(client, ep2_id, args.atespace)
+        infer_run, infer_grade = await _validate_and_grade(
+            env2,
+            prefix=(
+                f"ls -lh {CHECKPOINT_PATH}\n"
+                "/opt/conda/envs/agent/bin/python /home/infer.py"
+            ),
+            script_path="/home/run_infer.sh",
+            timeout=240.0,
+        )
+        ep2["infer_and_grade"] = infer_run
+        ep2["grade"] = infer_grade
+        print(
+            f"[mle-ep2] suspend={ep2['suspend_s']}s wake={wake_after_s}s grade={infer_grade}",
+            flush=True,
+        )
     finally:
-        await client.close()
-
-    g1 = results["episodes"][0]["grade"]
-    g2 = results["episodes"][1]["grade"]
-    print(f"[mle] {g1['metric']}: baseline={g1['score']:.4f} trained={g2['score']:.4f}", flush=True)
-    write_results(args.output, results)
-    return results
+        await cleanup_env(client, ep2_id, args.atespace)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
