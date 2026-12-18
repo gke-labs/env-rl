@@ -1945,6 +1945,14 @@ user needs to know across them.
   arrives as the output window ends. It returns the failure from that attempt,
   as the Python client does. A resumable failure there, such as `Unavailable`,
   now counts against the reopen budget and `ate_env.output_resumes` (#245).
+- `ate-env-guest`: a `StreamProcessOutput` stream of an exited process that the
+  pruner forgets before the stream reads all its output now fails with
+  `NotFound` and the message `process "<id>" not found`, as a new stream after
+  the prune does. Before, the stream read the removed spool as its end and sent
+  the `exit` message with the rest of the output missing. The Go and Python
+  clients report it as a lost process (`ProcessLostError`). A stream that has
+  already read all the output still ends with the `exit` message
+  (docs/plans/resumable-exec/acceptance-criteria.md, RS-48, issue #244).
 - `clients/python`: a `timeout` of `float("inf")`, or a number too large for a
   float such as `10**400`, now raises `ValueError` before any RPC. This covers
   `Client.list_environments`, `delete`, `set_egress_policy`, `check_egress`,
