@@ -275,13 +275,23 @@ environment instead of scoring it:
 | Failure | Status | `ate-env-start-failure` | When |
 |---|---|---|---|
 | The environment is `CRASHED` (during wake, fast-path check, or `CheckEnvironmentEgress` with hostnames) | `FailedPrecondition`, with the crash reason or router error | `crashed` | always |
-| No worker has room to run the environment | `ResourceExhausted` | `no-capacity` | only with `--wake-no-capacity-grace`, after the router has said so for that long |
+| No worker has room to run the environment, or the environment is larger than every eligible worker | `ResourceExhausted` | `no-capacity` | only with `--wake-no-capacity-grace`, after the router has said so for that long |
 
 `--wake-no-capacity-grace` defaults to 0: a full fleet keeps waiting for the whole `--wake-budget`,
-since capacity can come back as nodes scale up or other environments stop. The Python SDK turns
+since capacity can come back as nodes scale up or other environments stop. An environment that is
+larger than every eligible worker waits the same way, until a larger worker comes or the budget
+ends. The Python SDK turns
 both into a retryable `SandboxStartError` whose `reason` is the trailer's value. Port-proxy requests
 wait on the router unless `X-Env-Wake-Wait` asks the proxy to wait instead (see
 [Reaching a service inside an environment](./port-proxy.md)).
+
+`ate-env manifest --wake-no-capacity-grace` renders the server flag. Set it on a pool where a full
+pool is a normal state, for example one actor per worker. `create` on a full pool still succeeds,
+and without the grace the first guest call waits the whole budget. On a GKE run with 5 CPU workers
+that each hold one actor, the first call to a 6th environment failed after 302 s by default and
+after 5.5 s with `--wake-no-capacity-grace=5s` (#217). A longer grace rides out a short full period,
+and a shorter one fails sooner. It must be shorter than `ate-env-api`'s `--wake-budget` (a server
+flag, not an `ate-env manifest` flag) to have an effect.
 
 `ate-env-api` can export traces and serve Prometheus metrics; both are off by default:
 
@@ -305,19 +315,19 @@ send a static token or a rotating token file (such as a projected ServiceAccount
 `-oidc-config-file`) with `--auth-token-file` (default `SUBSTRATE_ENV_AUTH_TOKEN_FILE`),
 `SUBSTRATE_ENV_AUTH_TOKEN` or `--auth-token` on the CLI (`--auth-token` shows the token in `ps`
 output and the shell history), `ClientOptions.AuthToken` or `ClientOptions.AuthTokenFile` in the Go
-SDK, `Client(..., auth_token=...)`, `Client(..., auth_token_file=...)`, `FleetConfig(auth_token=...)`,
-`SUBSTRATE_ENV_AUTH_TOKEN` or `SUBSTRATE_ENV_AUTH_TOKEN_FILE` in the Python SDK, or
-`Authorization: Bearer <token>` on MCP HTTP requests and port-proxy requests
-([Reaching a service inside an environment](./port-proxy.md)). Token files
-reload automatically when their stat changes; writers must replace the file atomically rather than
-truncating in place. Explicit flags and arguments override both environment
-variables. Passing a token alongside a token file, or setting both environment variables with no
-argument, fails at construction. To rotate the static token, replace the Secret's value;
-`ate-env-api` reads it again once the kubelet updates the mounted file, within about a minute. One
-token is valid at a time: from that moment, callers that still send the old one get 401, thus update
-the clients together with the Secret. `--insecure-no-auth` deploys `ate-env-api` without the token
-and passes it `-insecure-no-auth`, in which case anyone who can reach its Service can create
-environments and run commands in them.
+SDK, `Client(..., auth_token=...)`, `Client(..., auth_token_file=...)`,
+`FleetConfig(auth_token=...)`, `FleetConfig(auth_token_file=...)`, `SUBSTRATE_ENV_AUTH_TOKEN` or
+`SUBSTRATE_ENV_AUTH_TOKEN_FILE` in the Python SDK, or `Authorization: Bearer <token>` on MCP HTTP
+requests and port-proxy requests ([Reaching a service inside an environment](./port-proxy.md)).
+Token files reload automatically when their stat changes; writers must replace the file atomically
+rather than truncating in place. Explicit flags and arguments override both environment variables.
+Passing a token alongside a token file, or setting both environment variables with no argument,
+fails at construction. To rotate the static token, replace the Secret's value; `ate-env-api` reads
+it again once the kubelet updates the mounted file, within about a minute. One token is valid at a
+time: from that moment, callers that still send the old one get 401, thus update the clients
+together with the Secret. `--insecure-no-auth` deploys `ate-env-api` without the token and passes it
+`-insecure-no-auth`, in which case anyone who can reach its Service can create environments and run
+commands in them.
 
 `ate-env manifest --api-tls` picks where the serving certificate of `ate-env-api` comes from:
 

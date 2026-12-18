@@ -7,7 +7,8 @@ by #397, rows 32 and 31 (FL-5 to FL-9) by #395, rows 17 and 15 (FL-14 to FL-17) 
 FL-35, #44, #48) have their own plan in [egress-policy.md](./egress-policy.md). Environment time to
 live and renewal (FL-36 to FL-52, #132) have their own plan in [time-to-live.md](./time-to-live.md).
 Cross-process reap and verify by label (FL-59 to FL-79, #137) have their own plan in
-[reap-by-label.md](./reap-by-label.md).
+[reap-by-label.md](./reap-by-label.md). Preflight pull-permission and disk-headroom checks (FL-101
+to FL-109, #230) have their own plan in [preflight-checks.md](./preflight-checks.md).
 
 ## 1. Scope
 
@@ -15,18 +16,19 @@ The Python fleet (`clients/python/src/ate_env_rl`: `fleet.py`, `async_fleet.py`,
 `backend/substrate.py`) gaps from #123 that need no server change. The Go client has no fleet (the
 Go client parity plan defers it), so no row here has a Go counterpart.
 
-| #123 row | Gap                                              | Criteria       |
-| -------- | ------------------------------------------------ | -------------- |
-| 10       | Preflight checks with a report                   | FL-1 to FL-4   |
-| 32       | Teardown at interpreter exit or signal           | FL-5 to FL-7   |
-| 31       | `recycle` and `release_all`, both kinds of fleet | FL-8, FL-9     |
-| 29       | Recycle with a verified reset                    | FL-10 to FL-13 |
-| 17       | `wait_pools_ready`                               | FL-14, FL-15   |
-| 15       | Staged warm-up                                   | FL-16, FL-17   |
-| 35       | `teardown(verify=True)`                          | FL-18, FL-19   |
-| #44, #48 | Per-task egress policies                         | FL-20 to FL-35 |
-| #132     | Environment time to live and renewal             | FL-36 to FL-52 |
-| #137     | Reap and verify by label                         | FL-59 to FL-79 |
+| #123 row | Gap                                                | Criteria         |
+| -------- | -------------------------------------------------- | ---------------- |
+| 10       | Preflight checks with a report                     | FL-1 to FL-4     |
+| 32       | Teardown at interpreter exit or signal             | FL-5 to FL-7     |
+| 31       | `recycle` and `release_all`, both kinds of fleet   | FL-8, FL-9       |
+| 29       | Recycle with a verified reset                      | FL-10 to FL-13   |
+| 17       | `wait_pools_ready`                                 | FL-14, FL-15     |
+| 15       | Staged warm-up                                     | FL-16, FL-17     |
+| 35       | `teardown(verify=True)`                            | FL-18, FL-19     |
+| #44, #48 | Per-task egress policies                           | FL-20 to FL-35   |
+| #132     | Environment time to live and renewal               | FL-36 to FL-52   |
+| #137     | Reap and verify by label                           | FL-59 to FL-79   |
+| #230     | Preflight pull-permission and disk-headroom checks | FL-101 to FL-109 |
 
 This plan takes the client-only rows that #123 lists before GA (#10, #15, #17), the rows its
 suggested order names next (#32, #31, #29), and #35, which `ListEnvironments` (#392) unblocks. The
@@ -38,7 +40,10 @@ exists on `SandboxFleet` and `AsyncSandboxFleet`, so only `wait_pools_ready` is 
 
 Out of scope: the server rows of #123 (#22, #23, #26). Fleet time to live builds on the server time
 to live (#36) in [time-to-live.md](./time-to-live.md), and fleet reap and verify by label build on
-server-side labels (#29, merged in #144) in [reap-by-label.md](./reap-by-label.md).
+server-side labels (#29, merged in #144) in [reap-by-label.md](./reap-by-label.md). Preflight
+pull-permission and disk-headroom checks build on `CheckImagePull` (`AE-34` to `AE-39`, `AE-44`) and
+`PlacementDomain.node_cache_bytes` (`PW-53` to `PW-55`) in
+[preflight-checks.md](./preflight-checks.md).
 
 ## 2. What the code does today
 

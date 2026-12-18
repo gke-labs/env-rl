@@ -87,7 +87,8 @@ type Server struct {
 	ProbeRunningBudget time.Duration
 	// WakeNoCapacityGrace, when positive, fails a guest call with
 	// ResourceExhausted once the router has said for this long that no
-	// worker has room for the environment; see ensureAwake. Zero (the
+	// worker has room for the environment, or that the environment is
+	// larger than every eligible worker; see ensureAwake. Zero (the
 	// default) keeps waiting for the whole WakeBudget.
 	WakeNoCapacityGrace time.Duration
 	// WarmMaxProbesPerNode caps the WarmImage probes in flight per node of

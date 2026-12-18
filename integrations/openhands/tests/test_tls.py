@@ -413,3 +413,72 @@ def test_oh24_fatal_tls_error_on_shared_client_is_not_misclassified(
                 # Restore valid TLS env so cleanup() deletes the environment over gRPC.
                 monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", SERVER_NAME)
                 monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", pki["client-bundle"])
+
+
+def test_oh28_alive_tls_error_raised_before_probe(agent_server, pki, tmp_path, monkeypatch):
+    """OH-28: alive checks TLS settings first and raises ValueError before probing or calling /health."""
+    # 1) Missing TLS CA file on an https:// workspace fails before any probe or /health.
+    ca_copy = tmp_path / "ca.pem"
+    shutil.copyfile(pki["ca"], ca_copy)
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", str(ca_copy))
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", SERVER_NAME)
+    state = FakeAteEnv(upstreams={8000: agent_server})
+    with serve(state, tls=pki["server"]) as (api_url, state):
+        with make(api_url, state, tmp_path) as ws:
+            assert ws.alive
+            ca_copy.unlink()
+            probes_before = state.probes
+            received_before = len(state.received)
+            with pytest.raises(ValueError, match="ca.pem"):
+                _ = ws.alive
+            assert state.probes == probes_before
+            assert len(state.received) == received_before
+
+    # 2) Setting a SUBSTRATE_ENV_TLS_* variable with a plaintext proxy_url fails before any probe.
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_CA_FILE", raising=False)
+    monkeypatch.delenv("SUBSTRATE_ENV_TLS_SERVER_NAME", raising=False)
+    plain_state = FakeAteEnv(upstreams={8000: agent_server})
+    with serve(plain_state) as (api_url, plain_state):
+        with make(api_url, plain_state, tmp_path) as ws:
+            assert ws.alive
+            monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", pki["ca"])
+            probes_before = plain_state.probes
+            received_before = len(plain_state.received)
+            try:
+                with pytest.raises(ValueError, match="an https:// endpoint is required"):
+                    _ = ws.alive
+                assert plain_state.probes == probes_before
+                assert len(plain_state.received) == received_before
+            finally:
+                monkeypatch.delenv("SUBSTRATE_ENV_TLS_CA_FILE", raising=False)
+
+
+def test_oh28_alive_api_url_tls_error_is_raised(agent_server, pki, tmp_path, monkeypatch):
+    """OH-28: a ValueError from invalid TLS settings for api_url during alive's probe is raised, not False."""
+    for var in (
+        "SUBSTRATE_ENV_TLS_CA_FILE",
+        "SUBSTRATE_ENV_TLS_SERVER_NAME",
+        "SUBSTRATE_ENV_TLS_CLIENT_CERT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("SSL_CERT_FILE", pki["ca"])
+    monkeypatch.setenv("NIX_SSL_CERT_FILE", pki["ca"])
+    state = FakeAteEnv(upstreams={8000: agent_server})
+    # Plaintext api_url (gRPC) + https:// proxy_url verified via system roots.
+    with serve(state, proxy_tls=pki["ip"]) as (api_url, state):
+        assert not api_url.startswith("https://")
+        assert state.proxy_url.startswith("https://")
+        with make(api_url, state, tmp_path) as ws:
+            assert ws.alive
+            # Valid CA file passes _verify() for the https:// proxy_url, then fails
+            # _ate() because api_url is plaintext.
+            monkeypatch.setenv("SUBSTRATE_ENV_TLS_CA_FILE", pki["ca"])
+            probes_before = state.probes
+            received_before = len(state.received)
+            try:
+                with pytest.raises(ValueError, match="an https:// endpoint is required"):
+                    _ = ws.alive
+                assert state.probes == probes_before
+                assert len(state.received) == received_before
+            finally:
+                monkeypatch.delenv("SUBSTRATE_ENV_TLS_CA_FILE", raising=False)

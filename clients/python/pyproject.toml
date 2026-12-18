@@ -25,7 +25,7 @@ requires-python = ">=3.10"
 license = "Apache-2.0"
 dependencies = [
     "grpcio>=1.86.0",
-    "protobuf>=7.35",
+    "protobuf>=7.37.0",
 ]
 
 [project.optional-dependencies]

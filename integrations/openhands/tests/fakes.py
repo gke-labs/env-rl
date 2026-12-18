@@ -69,6 +69,12 @@ class FakeAteEnv:
     gets: int = 0  # GetEnvironment calls
     get_delay: float = 0.0  # GetEnvironment answers this many seconds late
     get_code: grpc.StatusCode | None = None  # abort GetEnvironment with this status
+    probes: int = 0  # ProbeEnvironment calls
+    probe_deadlines: list[float | None] = field(default_factory=list)
+    probe_delay: float = 0.0  # ProbeEnvironment answers this many seconds late
+    probe_code: grpc.StatusCode | None = None  # abort ProbeEnvironment with this status
+    probe_unimplemented: bool = False  # abort ProbeEnvironment with UNIMPLEMENTED
+    _uid_seq: int = 0  # monotonic counter for generated uid and guest_boot_id
     api_token: str | None = None  # the proxy requires this bearer when set
     # answer every proxy request with this: (status, body) or (status, body, headers)
     refuse: tuple[int, str] | tuple[int, str, dict[str, str]] | None = None
@@ -119,12 +125,16 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         return env_pb2.CreateEnvironmentResponse(environment=s.env_pb(request.id))
 
     def _register(self, request) -> None:
+        self.state._uid_seq += 1
+        seq = self.state._uid_seq
         self.state.envs[request.id] = {
             "atespace": request.atespace or DEFAULT_ATESPACE,
             "template": request.template.name or DEFAULT_TEMPLATE,
             "template_atespace": request.template.atespace or DEFAULT_ATESPACE,
             "status": self.state.new_status if self.state.new_status is not None
             else int(EnvironmentStatus.RUNNING),
+            "uid": f"uid-{seq}",
+            "guest_boot_id": f"{seq:032x}",
         }
 
     async def GetEnvironment(self, request, context):
@@ -136,6 +146,42 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         if request.id not in self.state.envs:
             await context.abort(grpc.StatusCode.NOT_FOUND, "no such env")
         return env_pb2.GetEnvironmentResponse(environment=self.state.env_pb(request.id))
+
+    async def ProbeEnvironment(self, request, context):
+        self.state.probes += 1
+        self.state.probe_deadlines.append(context.time_remaining())
+        if self.state.probe_delay:
+            await asyncio.sleep(self.state.probe_delay)
+        if self.state.probe_unimplemented:
+            await context.abort(grpc.StatusCode.UNIMPLEMENTED, "ProbeEnvironment not implemented")
+        if self.state.probe_code is not None:
+            await context.abort(self.state.probe_code, "probe failed")
+        if not request.id:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "id is required")
+        e = self.state.envs.get(request.id)
+        if e is None or (request.atespace and e["atespace"] != request.atespace):
+            await context.abort(grpc.StatusCode.NOT_FOUND, "no such env")
+        status = e["status"]
+        crash_reason = e.get("crash_reason", "") if status == int(EnvironmentStatus.CRASHED) else ""
+        guest = e.get("guest_probe")
+        if guest is None:
+            guest = (
+                env_pb2.GUEST_PROBE_REACHABLE
+                if status == int(EnvironmentStatus.RUNNING)
+                else env_pb2.GUEST_PROBE_NOT_PROBED
+            )
+        boot_id = (
+            e.get("guest_boot_id", "")
+            if guest == env_pb2.GUEST_PROBE_REACHABLE
+            else ""
+        )
+        return env_pb2.ProbeEnvironmentResponse(
+            status=status,
+            crash_reason=crash_reason,
+            guest=guest,
+            uid=e.get("uid", ""),
+            guest_boot_id=boot_id,
+        )
 
     async def SuspendEnvironment(self, request, context):
         if request.id not in self.state.envs:

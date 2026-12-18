@@ -263,10 +263,11 @@ entry too.
   Which failure is resumable is an input of the model: `unresumable` and `_unresumable` are not
   modelled, and `ProcessLostError`, a closed channel and the caller's cancel are one `Stopped`
   state. The window end is an input too. Thus the rule that a stream never ends before its response
-  headers is not covered, and neither is the order in which the Go client reads a window end and a
-  failure that arrive together. Offsets and the received count are unbounded: the clamp at
-  `2**63 - 1` (offsets in both clients, the received count in Go only) is not modelled. Waits have
-  no jitter.
+  headers is not covered, and neither is the order in which a client reads a window end and a
+  failure that arrive together. Both clients take that failure as the attempt's end, not as a window
+  end (`RS-14`); in Go a `Canceled` status from the server at that instant still reads as the window
+  end. Offsets and the received count are unbounded: the clamp at `2**63 - 1` (offsets in both
+  clients, the received count in Go only) is not modelled. Waits have no jitter.
 - In `output_resume.dfy` the spools only grow. The guest's pruner (`Tracker.pruneExpired`) removes
   the spools of an exited process after the retention period or past the retained count, and
   `ReadSpool` reads a removed spool as an end with no bytes. A follow that still reads then gets the

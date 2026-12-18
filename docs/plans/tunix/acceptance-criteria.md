@@ -1,11 +1,12 @@
 # Tunix integration: acceptance criteria
 
-Status: describes `main` at `3d004b3` plus the lost-sandbox change (#139, #195), and `google/tunix`
-`main` at `60bf6fc` as checked on 2026-12-08. The plan is in [README.md](./README.md). `TX-1` to
-`TX-13`, `TX-20` to `TX-27`, and `TX-32` to `TX-34` are met. `TX-28` to `TX-31` are open and tracked
-in #146. `TX-14` to `TX-19` need a cluster and the Substrate backend in Tunix, and are tracked in
-#146. The tests of the open rows do not exist yet. The pull request that meets a row adds its tests
-and marks it met.
+Status: describes `main` at `3d004b3` plus the crash-reason (#138: #160, #161, checked 2026-12-18)
+and lost-sandbox (#139: #194 to #198, #228, checked 2026-12-17) work, and `google/tunix` `main` at
+`60bf6fc` as checked on 2026-12-08. The plan is in [README.md](./README.md). `TX-1` to `TX-13`,
+`TX-20` to `TX-27`, and `TX-32` to `TX-34` are met. `TX-28` to `TX-31` are open and tracked in #146.
+`TX-14` to `TX-19` need a cluster and the Substrate backend in Tunix, and are tracked in #146. The
+tests of the open rows do not exist yet. The pull request that meets a row adds its tests and marks
+it met.
 
 Status values: **met** (on `main`, with the tests named), **open** (planned, no pull request),
 **ongoing** (a recurring task with no end state).
@@ -88,24 +89,26 @@ its date and versions.
 Tunix depends on the rows below. This plan does not restate them. The status is the one in the
 owning plan.
 
-| Tunix need                                                      | Owner rows                                                                                                | Status                                                      |
-| --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| A default egress policy on the service                          | `EG-20` to `EG-29`                                                                                        | met                                                         |
-| Deny-all egress for the grading environment                     | `FL-32`                                                                                                   | met                                                         |
-| Teardown at exit and on `SIGTERM`, with the fleet's exit hooks  | `FL-5` to `FL-7`                                                                                          | met. Tunix installs its own handlers and does not use them. |
-| Verify after a teardown                                         | `FL-18`, `FL-19`                                                                                          | met                                                         |
-| Acquire and release of a sandbox                                | None. The fleet plan lists the gaps of the fleet only.                                                    | no row                                                      |
-| Node warming before step 0, with `PreflightWarmer`              | The rows of the preflight warmer plan that name the Python pass (e.g, `PW-20`, `PW-21`, `PW-27`, `PW-28`) | met                                                         |
-| Warming ahead of the rollouts, with `LookaheadWarmer`           | None for the warmer itself. `FL-33` covers its pools per egress policy.                                   | met                                                         |
-| Tools on `PATH` from a runtime layer, for Harbor tasks          | `HB-18`                                                                                                   | met                                                         |
-| The OpenHands workspace on a fleet handle, and its caller token | `OH-3`, `OH-4`, `OH-6`                                                                                    | met                                                         |
-| A time to live that the fleet renews                            | New fleet rows, from #132. Their criteria are in review (#145).                                           | not written                                                 |
-| Labels on an environment, and the label filter on the list call | `EM-4`, `EM-5`, and the label parts of `EM-1`, `EM-3` and `EM-8`                                          | met                                                         |
-| A reap and verify by label                                      | New fleet rows, from #137. Their criteria are in review (#148).                                           | not written                                                 |
-| The crash reason, and the fail-fast on a crashed environment    | `AE-20` to `AE-22`, `WF-15` to `WF-17`                                                                    | open. `AE-20` to `AE-22` are in review (#160).              |
-| Fleet deletes instead of recycling a lost sandbox               | `FL-58`                                                                                                   | open (issue #139)                                           |
-| A liveness check                                                | New API and fleet rows, from #140                                                                         | not written                                                 |
-| Fault tiers in the run report                                   | New telemetry rows, from #141                                                                             | not written                                                 |
+| Tunix need                                                           | Owner rows                                                                                                | Status                                                      |
+| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| A default egress policy on the service                               | `EG-20` to `EG-29`                                                                                        | met                                                         |
+| Deny-all egress for the grading environment                          | `FL-32`                                                                                                   | met                                                         |
+| Teardown at exit and on `SIGTERM`, with the fleet's exit hooks       | `FL-5` to `FL-7`                                                                                          | met. Tunix installs its own handlers and does not use them. |
+| Verify after a teardown                                              | `FL-18`, `FL-19`                                                                                          | met                                                         |
+| Acquire and release of a sandbox                                     | None. The fleet plan lists the gaps of the fleet only.                                                    | no row                                                      |
+| Node warming before step 0, with `PreflightWarmer`                   | The rows of the preflight warmer plan that name the Python pass (e.g, `PW-20`, `PW-21`, `PW-27`, `PW-28`) | met                                                         |
+| Warming ahead of the rollouts, with `LookaheadWarmer`                | None for the warmer itself. `FL-33` covers its pools per egress policy.                                   | met                                                         |
+| Tools on `PATH` from a runtime layer, for Harbor tasks               | `HB-18`                                                                                                   | met                                                         |
+| The OpenHands workspace on a fleet handle, and its caller token      | `OH-3`, `OH-4`, `OH-6`                                                                                    | met                                                         |
+| A time to live that the fleet renews                                 | New fleet rows, from #132. Their criteria are in review (#145).                                           | not written                                                 |
+| Labels on an environment, and the label filter on the list call      | `EM-4`, `EM-5`, and the label parts of `EM-1`, `EM-3` and `EM-8`                                          | met                                                         |
+| A reap and verify by label                                           | New fleet rows, from #137. Their criteria are in review (#148).                                           | not written                                                 |
+| The crash reason, and the fail-fast on a crashed environment         | `AE-20` to `AE-22`, `WF-15` to `WF-17`                                                                    | met (#160, #161)                                            |
+| Fleet deletes instead of recycling a lost sandbox                    | `FL-58`                                                                                                   | met (#194)                                                  |
+| Harbor provider raises an infrastructure error on a lost sandbox     | `HB-48` to `HB-54`                                                                                        | met (#196, #228)                                            |
+| OpenHands workspace raises an infrastructure error on a lost sandbox | `OH-15` to `OH-21`                                                                                        | met (#198)                                                  |
+| A liveness check                                                     | New API and fleet rows, from #140                                                                         | not written                                                 |
+| Fault tiers in the run report                                        | New telemetry rows, from #141                                                                             | not written                                                 |
 
-The asks of [README.md](./README.md) section 2.4 become `HB-` rows of the Harbor plan when each gets
-its issue.
+The open asks of [README.md](./README.md) section 2.4 become `HB-` rows of the Harbor plan when each
+gets its issue.

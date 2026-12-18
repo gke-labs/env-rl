@@ -67,9 +67,11 @@ import httpx
 from ate_env_rl import (
     EnvError,
     EnvironmentStatus,
+    GuestProbe,
     InfrastructureError,
     NotFoundError,
     RpcError,
+    SandboxLostError,
     SandboxStartError,
     SandboxUnavailableError,
     tls_context_from_env,
@@ -135,11 +137,18 @@ ENV_STATE_HEADER = "X-Env-State"
 # port proxy passes the router's 503 unchanged.
 STATE_CHECK_INTERVAL = 5.0
 # Deadline of that read, or the time left in the wait if less (at least 1 s).
+# Also bounds the liveness probe on ambiguous HTTP responses (OH-30), above
+# the server's 3 s ProbeRunningBudget.
 STATE_READ_TIMEOUT = 5.0
+# Deadline of the liveness probe in AteEnvWorkspace.alive (OH-28).
+ALIVE_PROBE_TIMEOUT = 5.0
+# Deadline of the initial identity probe after the first health wait (OH-29).
+START_PROBE_TIMEOUT = 10.0
 
 # HTTP statuses that may come from either the proxy/router on a lost sandbox
 # or from the agent-server itself; text/plain answers (or empty 500s) are
-# disambiguated against GetEnvironment.
+# disambiguated against ProbeEnvironment (falling back to GetEnvironment on
+# Unimplemented).
 _AMBIGUOUS_STATUSES = frozenset({404, 502, 503, 504})
 # Proxy X-Env-State values for a waking environment.
 _WAKING_STATES = frozenset({"SUSPENDED", "RESUMING"})
@@ -147,6 +156,16 @@ _MAX_DETAIL_READ = 1024
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _PEER_TRANSPORT_ERRORS = (httpx.NetworkError, httpx.RemoteProtocolError)
 _INFRA_LOCAL = threading.local()
+# Guards _uid/_guest_boot_id on workspace instances without storing a Lock in
+# __pydantic_private__ (so model_copy(deep=True) works).
+_IDENTITY_LOCK = threading.Lock()
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """Whether an RPC failure came from a deadline/timeout expiring."""
+    return isinstance(exc, TimeoutError) or (
+        isinstance(exc, RpcError) and exc.code == grpc.StatusCode.DEADLINE_EXCEEDED
+    )
 
 
 def _infra_stacks() -> dict[int, list[_InfraFrame]]:
@@ -440,7 +459,7 @@ class _LostSandboxStream(httpx.SyncByteStream):
 
 
 class _StateRead:
-    """One in-flight control-plane GetEnvironment read shared across callers."""
+    """One in-flight control-plane ProbeEnvironment check (or GetEnvironment fallback) shared across callers."""
 
     __slots__ = ("done", "budget", "final", "short_timeout")
 
@@ -527,21 +546,53 @@ class _LostSandboxTransport(httpx.BaseTransport):
             completed = False
             short_timeout = False
             try:
-                info = ws._call(
-                    ws._ate().get(env_id, atespace=atespace),
-                    timeout=call_timeout,
-                )
-                completed = True
-                if info.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING):
-                    final = info.status
+                client = ws._ate()
+                attempt_deadline = min(deadline, time.monotonic() + call_timeout)
+                try:
+                    probe = ws._call(
+                        client.probe(env_id, atespace=atespace, timeout=call_timeout),
+                        timeout=call_timeout,
+                    )
+                except RpcError as exc:
+                    if exc.code != grpc.StatusCode.UNIMPLEMENTED:
+                        raise
+                    fallback_timeout = attempt_deadline - time.monotonic()
+                    if fallback_timeout <= 0:
+                        raise TimeoutError(
+                            f"state check budget ({state_timeout}s) exhausted before GetEnvironment"
+                        ) from None
+                    # OH-30: older server without ProbeEnvironment falls back to
+                    # GetEnvironment within the remaining OH-17 budget. Each state
+                    # check sends two RPCs (probe then get) against that server.
+                    info = ws._call(
+                        client.get(env_id, atespace=atespace),
+                        timeout=fallback_timeout,
+                    )
+                    completed = True
+                    if info.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING):
+                        final = info.status
+                else:
+                    completed = True
+                    uid_mismatch, boot_mismatch = ws._record_and_compare_identity(
+                        probe.uid, probe.guest_boot_id
+                    )
+                    if probe.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING):
+                        final = probe.status
+                    elif uid_mismatch:
+                        final = "replaced"
+                    elif boot_mismatch:
+                        final = "restarted"
+                    elif (
+                        probe.status == EnvironmentStatus.RUNNING
+                        and probe.guest == GuestProbe.UNREACHABLE
+                    ):
+                        final = "unreachable"
             except NotFoundError:
                 completed = True
                 final = "not_found"
             except Exception as exc:
                 completed = True
-                short_timeout = state_timeout < STATE_READ_TIMEOUT and isinstance(
-                    exc, TimeoutError
-                )
+                short_timeout = state_timeout < STATE_READ_TIMEOUT and _is_timeout_error(exc)
                 logger.debug("state check of %s skipped: %s", where, exc)
             finally:
                 read.final = final
@@ -680,6 +731,25 @@ class _LostSandboxTransport(httpx.BaseTransport):
                 f"{where} is being deleted (state DELETING; {detail})",
                 sandbox_id=env_id,
                 status=f"HTTP {code}",
+            )
+            ws._record_infra_error(err)
+            raise err
+
+        if final in ("replaced", "restarted", "unreachable"):
+            try:
+                detail = _response_detail(resp)
+            finally:
+                resp.close()
+            reason_msg = {
+                "replaced": "was replaced under the same ID",
+                "restarted": "guest restarted",
+                "unreachable": "guest is unreachable",
+            }[final]
+            err = SandboxLostError(
+                f"{where} {reason_msg} ({detail})",
+                sandbox_id=env_id,
+                status=f"HTTP {code}",
+                reason=final,
             )
             ws._record_infra_error(err)
             raise err
@@ -824,6 +894,10 @@ class AteEnvWorkspace(RemoteWorkspace):
     _created: bool = PrivateAttr(default=False)
     _attached: bool = PrivateAttr(default=False)
     _deleted: bool = PrivateAttr(default=False)
+    # First non-empty control-plane UID and guest boot ID returned by probes
+    # (OH-29). Plain strings so model_copy(deep=True) preserves them.
+    _uid: str = PrivateAttr(default="")
+    _guest_boot_id: str = PrivateAttr(default="")
 
     def model_post_init(self, context: Any) -> None:
         """Create or attach the environment, wait for the agent-server, initialize."""
@@ -862,6 +936,7 @@ class AteEnvWorkspace(RemoteWorkspace):
         try:
             self._set_host()
             self._wait_for_health(timeout=self.health_check_timeout)
+            self._record_initial_identity()
             super().model_post_init(context)
             self._check_session_key()
             self._ensure_working_dir()
@@ -1067,16 +1142,97 @@ class AteEnvWorkspace(RemoteWorkspace):
             if not stack:
                 stacks.pop(key, None)
 
+    def _record_and_compare_identity(self, uid: str, guest_boot_id: str) -> tuple[bool, bool]:
+        """Record the first non-empty uid and guest_boot_id and report mismatches (OH-29, AE-29)."""
+        with _IDENTITY_LOCK:
+            kept_uid = getattr(self, "_uid", "")
+            if not kept_uid and uid:
+                self._uid = uid
+                kept_uid = uid
+            uid_mismatch = bool(kept_uid and uid and uid != kept_uid)
+            kept_boot = getattr(self, "_guest_boot_id", "")
+            if not kept_boot and guest_boot_id and (not kept_uid or uid == kept_uid):
+                self._guest_boot_id = guest_boot_id
+                kept_boot = guest_boot_id
+            boot_mismatch = bool(kept_boot and guest_boot_id and guest_boot_id != kept_boot)
+            return uid_mismatch, boot_mismatch
+
+    def _record_initial_identity(self) -> None:
+        """Probe once after the first health wait to record sandbox identity (OH-29).
+
+        A probe failure does not fail workspace start; the first later probe records it.
+        """
+        if self.env_id is None:
+            return
+        try:
+            result = self._call(
+                self._ate().probe(
+                    self.env_id,
+                    atespace=self.atespace,
+                    timeout=START_PROBE_TIMEOUT,
+                ),
+                timeout=START_PROBE_TIMEOUT,
+            )
+        except Exception as exc:
+            logger.debug(
+                "initial liveness probe of %s/%s skipped: %s",
+                self.atespace,
+                self.env_id,
+                exc,
+            )
+            return
+        self._record_and_compare_identity(result.uid, result.guest_boot_id)
+
     @property
     def alive(self) -> bool:
-        """Whether the agent-server answers /health, through the authenticated proxy.
+        """Whether the sandbox is usable and the agent-server answers /health (OH-28).
 
-        Raises ``ValueError`` when a ``SUBSTRATE_ENV_TLS_*`` file fails to load
-        or one of those variables is set with a plaintext proxy URL.
+        Checks the port proxy's TLS settings first, then probes ``ate-env-api``
+        (5 s deadline) for state, guest reachability and identity (``uid`` and
+        ``guest_boot_id``), and finally queries ``/health`` through the port
+        proxy (5 s timeout, waking a suspended workspace). Raises ``ValueError``
+        when ``SUBSTRATE_ENV_TLS_*`` settings are invalid for ``proxy_url`` or
+        ``api_url``, and raises ``RuntimeError`` when called on the shared loop
+        thread. Falls back to ``/health`` alone on ``Unimplemented``.
         """
+        verify = self._verify()
+        if self.env_id is None:
+            return False
+        client = self._ate()
         try:
-            resp = httpx.get(f"{self._rest_host}/health", headers=dict(self._headers),
-                             timeout=5.0, verify=self._verify())
+            result = self._call(
+                client.probe(
+                    self.env_id,
+                    atespace=self.atespace,
+                    timeout=ALIVE_PROBE_TIMEOUT,
+                ),
+                timeout=ALIVE_PROBE_TIMEOUT,
+            )
+        except NotFoundError:
+            return False
+        except RpcError as exc:
+            if exc.code != grpc.StatusCode.UNIMPLEMENTED:
+                return False
+        except (EnvError, TimeoutError):
+            return False
+        else:
+            uid_mismatch, boot_mismatch = self._record_and_compare_identity(
+                result.uid, result.guest_boot_id
+            )
+            if (
+                result.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING)
+                or result.guest == GuestProbe.UNREACHABLE
+                or uid_mismatch
+                or boot_mismatch
+            ):
+                return False
+        try:
+            resp = httpx.get(
+                f"{self._rest_host}/health",
+                headers=dict(self._headers),
+                timeout=5.0,
+                verify=verify,
+            )
         except httpx.HTTPError:
             return False
         return 200 <= resp.status_code < 300
@@ -1148,6 +1304,10 @@ class AteEnvWorkspace(RemoteWorkspace):
         return _runtime.client(self.api_url, self.api_token)
 
     def _call[T](self, coro: Coroutine[Any, Any, T], timeout: float = CALL_TIMEOUT) -> T:
+        if _runtime.on_loop_thread():
+            # Pass coro directly so _runtime.run closes it before raising RuntimeError,
+            # instead of closing an unstarted asyncio.wait_for wrapper and leaking coro.
+            return _runtime.run(coro, timeout=timeout)
         return _runtime.run(asyncio.wait_for(coro, timeout))
 
     def _owns(self) -> bool:

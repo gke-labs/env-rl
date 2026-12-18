@@ -150,6 +150,11 @@ async def test_ae28_probe_timeout(fake_stack):
         (True, TypeError),
         (-1, ValueError),
         (float("nan"), ValueError),
+        (float("inf"), ValueError),
+        (float("-inf"), ValueError),
+        (10**400, ValueError),
+        (3_153_600_001, ValueError),
+        (timedelta.max, ValueError),
         (timedelta(seconds=-1), ValueError),
     ]
     calls_before = server.probe_calls
@@ -369,10 +374,18 @@ async def test_ae29_is_alive_probe_error_raises(fake_stack):
             await env.is_alive()
 
     server.probe_fail = None
+    calls_before = server.probe_calls
     with pytest.raises(ValueError, match="timeout"):
         await env.is_alive(timeout=-1)
+    with pytest.raises(ValueError, match="timeout"):
+        await env.is_alive(timeout=float("inf"))
+    with pytest.raises(ValueError, match="timeout"):
+        await env.is_alive(timeout=10**400)
+    with pytest.raises(ValueError, match="timeout"):
+        await env.is_alive(timeout=1e12)
     with pytest.raises(TypeError, match="timeout"):
         await env.is_alive(timeout="bad")
+    assert server.probe_calls == calls_before
 
 
 # ---------------------------------------------------------------------------
@@ -665,6 +678,17 @@ async def test_ae33_unimplemented_and_cancel_are_raised(fake_stack):
         await lost_sandbox_error(env, timeout=-1.0)
     with pytest.raises(ValueError, match="timeout"):
         await lost_sandbox_error(env, timeout=float("nan"))
+    # An infinite timeout and one above 100 years are refused too. Before,
+    # grpc failed the call with DEADLINE_EXCEEDED and lost_sandbox_error
+    # returned None with no probe.
+    with pytest.raises(ValueError, match="timeout"):
+        await lost_sandbox_error(env, timeout=float("inf"))
+    with pytest.raises(ValueError, match="timeout"):
+        await lost_sandbox_error(env, timeout=10**400)
+    with pytest.raises(ValueError, match="timeout"):
+        await lost_sandbox_error(env, timeout=1e12)
+    with pytest.raises(ValueError, match="timeout"):
+        await lost_sandbox_error(env, timeout=timedelta.max)
     with pytest.raises(TypeError, match="timeout"):
         await lost_sandbox_error(env, timeout="10")
     assert server.probe_calls == calls_before

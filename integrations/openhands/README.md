@@ -315,22 +315,55 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   of an environment on a new image, gets that error: `execute_command` returns `exit_code -1` with
   it in `stderr`, `file_upload` and `file_download` return `success=False`, and `RemoteConversation`
   calls raise `httpx.HTTPStatusError` (openhands-sdk 1.55.0).
+- `alive` runs two checks and can take up to 10 s. First it checks TLS settings and raises
+  `ValueError` if they are invalid for `proxy_url` or `api_url`. Calling `alive` on the shared loop
+  thread raises `RuntimeError`. Next it calls `Client.probe` (5 s deadline) against `ate-env-api`.
+  The probe checks control-plane state (`CRASHED`, `DELETING`, `NotFound`), guest reachability
+  (`GUEST_PROBE_UNREACHABLE`), and sandbox identity (`uid` and `guest_boot_id`). If the probe
+  reports a lost, replaced, or restarted sandbox, or fails with a client error or `TimeoutError`,
+  `alive` returns `False` without calling `/health`. If the server answers `Unimplemented`, `alive`
+  falls back to `/health` alone. Otherwise `alive` requests `/health` from the agent-server through
+  the port proxy (5 s timeout) to confirm the agent-server itself answers. A `SUSPENDED` workspace
+  passes the probe, so that `/health` request wakes it. After the first health wait succeeds, the
+  workspace probes once (10 s deadline) to record its initial `uid` and first non-empty
+  `guest_boot_id`. It records `guest_boot_id` only when no `uid` is kept yet or `uid` matches the
+  kept one. Both `model_copy()` and `model_copy(deep=True)` keep those values. If the start probe
+  fails, construction still succeeds and the first later probe records the identity. A copy made
+  before the workspace records an identity records its own identity on its first later probe.
+  `resume()` does not probe or record identity again, so a cold boot during resume shows in `alive`.
+  For fleet callers, `alive` does not mark a `SandboxHandle` for deletion on recycle. Call
+  `handle.is_alive()` or `handle.is_alive_async()` to mark an unhealthy handle so
+  `fleet.recycle(handle)` deletes it instead of pooling it.
 - Requests through `workspace.client` classify a lost sandbox with zero retries. A crashed
   environment (`410`, `X-Env-State: CRASHED`, or control-plane state `CRASHED`) raises
   `SandboxStartError` (`reason == "crashed"`, `retryable=True`). A deleting or deleted environment
   (`X-Env-State: DELETING`, control-plane state `DELETING` or `NotFound`, or a peer transport drop
   such as `httpx.NetworkError` or `httpx.RemoteProtocolError`) raises `SandboxUnavailableError`
   (`retryable=True`). Ambiguous proxy responses (`text/plain` `404`, `502`, `503`, `504`, or an
-  empty-body `500`) read the control-plane state, sharing one in-flight read across concurrent
-  callers and caching confirmed final states on the transport; when a read fails, times out at the
-  full `STATE_READ_TIMEOUT` (5 s) budget, or returns a non-final state (`RUNNING` or waking),
-  further control-plane reads are throttled to at most once per `STATE_CHECK_INTERVAL` (5 s) so
-  repeated ambiguous responses inside that window pass through without blocking. A timeout under a
-  caller-shortened read timeout (`< STATE_READ_TIMEOUT`) does not arm the 5 s throttle, and a
-  concurrent waiter with a larger budget retries the read once within its remaining time. All
-  workspace methods propagate lost-sandbox errors (`execute_command`,
-  `file_upload`, `file_download`, `_get_secret_value`, `_call_skills_api`, and `_check_versions`
-  included). `RemoteConversation.run()` surfaces them as `ConversationRunError.__cause__`, and other
+  empty-body `500`) probe the environment with `Client.probe` within `STATE_READ_TIMEOUT` (5 s), or
+  the request's read timeout when shorter. Concurrent callers share one in-flight probe. Confirmed
+  lost states (including `"unreachable"`) stay cached on the transport for its lifetime, so later
+  ambiguous responses raise the cached error without probing again even if the guest recovers and
+  `alive` returns `True`. Non-ambiguous responses still pass through, and `410` or
+  `X-Env-State: CRASHED`/`DELETING` take precedence. `CRASHED`, `DELETING`, and `NotFound` keep the
+  errors above and take precedence over identity changes. Otherwise, a changed `uid` raises
+  `SandboxLostError` (`reason == "replaced"`), even when `guest_boot_id` also changed. A changed
+  `guest_boot_id` (when `uid` matches or is empty) raises `SandboxLostError`
+  (`reason == "restarted"`). A `RUNNING` actor with `GUEST_PROBE_UNREACHABLE`
+  raises `SandboxLostError` (`reason == "unreachable"`). Against an older server that answers
+  `Unimplemented`, the check falls back to `GetEnvironment` within the remaining `STATE_READ_TIMEOUT`
+  (or shorter request read timeout) budget, sending two RPCs per state check. When the check fails,
+  times out at the full `STATE_READ_TIMEOUT` budget, or returns a non-final state (`RUNNING` with a
+  reachable guest, or waking), further checks on ambiguous responses are throttled to at most once
+  per `STATE_CHECK_INTERVAL` (5 s) so repeated ambiguous responses inside that window pass through
+  without blocking. A request read timeout below `ProbeRunningBudget` (3 s) times out the probe
+  before the server answers `GUEST_PROBE_UNREACHABLE`, so a dead guest behind a `RUNNING` actor is
+  hidden and the response passes through. A timeout under a caller-shortened read timeout
+  (`< STATE_READ_TIMEOUT`) does not arm the 5 s throttle, and a concurrent waiter with a larger
+  budget retries once within its remaining time. All workspace methods propagate lost-sandbox errors
+  (including `SandboxLostError`, a subclass of `SandboxUnavailableError`) across `execute_command`,
+  `file_upload`, `file_download`, `_get_secret_value`, `_call_skills_api`, and `_check_versions`.
+  `RemoteConversation.run()` surfaces them as `ConversationRunError.__cause__`, and other
   `RemoteConversation` calls raise them directly. Live agent-server read timeouts
   (`httpx.TimeoutException`), fatal TLS errors, client protocol errors (`httpx.LocalProtocolError`,
   `httpx.UnsupportedProtocol`), and agent-server JSON errors pass through unchanged. In-guest
@@ -410,7 +443,9 @@ results = fleet.run(rollout)
 - `make_handle_workspace(handle, **kw)`: an `AteEnvWorkspace` on `handle.sandbox_id`,
   `delete_on_exit=False`. `api_url`, `atespace` and `api_token` default from the handle (its data
   plane, its backend's atespace and the fleet's `auth_token`); `api_key`, `proxy_url`, the
-  timeouts and an explicit `api_token` pass through.
+  timeouts and an explicit `api_token` pass through. Checking `workspace.alive` does not mark
+  `handle` for deletion on recycle. Call `handle.is_alive()` (or `handle.is_alive_async()`) when
+  using `fleet.recycle(handle)`.
 - `make_fleet_workspace(fleet, task, **kw)`: acquires on construction and calls
   `fleet.release(handle)` from `cleanup()`, so `with make_fleet_workspace(...) as ws:` owns one
   episode; a failed start (health, session key) releases the handle before the error is raised.

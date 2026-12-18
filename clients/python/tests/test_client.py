@@ -14,7 +14,9 @@
 
 from __future__ import annotations
 
+import math
 from datetime import timedelta
+from fractions import Fraction
 
 import grpc.aio
 import pytest
@@ -40,7 +42,9 @@ from ate_env_rl import (
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2, env_pb2_grpc, guest_pb2_grpc
 from ate_env_rl.client import (
     _MAX_GRPC_RECV_BYTES,
+    _MAX_TIMEOUT_S,
     _auth_interceptors,
+    _grpc_timeout,
     _normalize_target,
 )
 
@@ -689,8 +693,9 @@ async def test_eg46_timeout_is_the_grpc_deadline(fake_stack):
 
 async def test_eg46_timeout_takes_seconds_or_timedelta(fake_stack):
     """EG-46, timeout= values: a timedelta is sent as its seconds. A value of
-    another type is TypeError, and a negative or NaN one ValueError, both
-    naming timeout and raised before any RPC."""
+    another type is TypeError. A negative, NaN or infinite one, a number too
+    large for a float, or one above 100 years is ValueError. Both errors name
+    timeout and are raised before any RPC."""
     client, fakes = fake_stack
     server = fakes.environments
     env = await client.create("dev1")
@@ -705,6 +710,13 @@ async def test_eg46_timeout_takes_seconds_or_timedelta(fake_stack):
         (True, TypeError),
         (-1, ValueError),
         (float("nan"), ValueError),
+        (float("inf"), ValueError),
+        (float("-inf"), ValueError),
+        (10**400, ValueError),
+        (_MAX_TIMEOUT_S + 1, ValueError),
+        (1e12, ValueError),
+        (1e308, ValueError),
+        (timedelta.max, ValueError),
         (timedelta(seconds=-1), ValueError),
     ]
     for bad, error in bad_values:
@@ -714,6 +726,157 @@ async def test_eg46_timeout_takes_seconds_or_timedelta(fake_stack):
             await client.check_egress("dev1", ["pypi.org"], timeout=bad)
     assert len(server.egress_deadlines) == 2
     assert server.egress_waits == [False]
+
+
+def test_eg46_grpc_timeout_accepted_values():
+    """EG-46: None sets no deadline. A number of seconds or a timedelta from
+    zero to 100 years (3,153,600,000 s), both ends included, comes back as
+    float seconds."""
+    assert _MAX_TIMEOUT_S == 3_153_600_000
+    assert _grpc_timeout(None) is None
+    accepted = [
+        (0, 0.0),
+        (1.5, 1.5),
+        (30, 30.0),
+        (Fraction(1, 4), 0.25),
+        (timedelta(0), 0.0),
+        (timedelta(seconds=2), 2.0),
+        (timedelta(milliseconds=1500), 1.5),
+        (3_153_600_000, 3_153_600_000.0),
+        (3_153_600_000.0, 3_153_600_000.0),
+        (math.nextafter(3_153_600_000.0, 0.0), 3_153_599_999.9999995),
+        (timedelta(days=36500), 3_153_600_000.0),
+    ]
+    for value, seconds in accepted:
+        got = _grpc_timeout(value)
+        assert isinstance(got, float) and got == seconds, value
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        10**400,
+        -(10**400),
+        Fraction(10**400),
+        10**5000,
+        -(10**5000),
+        -1,
+        -0.5,
+        Fraction(-1, 10**400),
+        Fraction(-1, 10**5000),
+        timedelta(seconds=-1),
+    ],
+    ids=[
+        "inf",
+        "-inf",
+        "nan",
+        "10**400",
+        "-10**400",
+        "Fraction(10**400)",
+        "10**5000",
+        "-10**5000",
+        "-1",
+        "-0.5",
+        "Fraction(-1, 10**400)",
+        "Fraction(-1, 10**5000)",
+        "-1s",
+    ],
+)
+def test_eg46_grpc_timeout_rejected_values(bad):
+    """EG-46: a negative, NaN or infinite timeout, or a number too large for a
+    float, is ValueError with the message of the other timeout errors. A
+    negative number that a float rounds to -0.0 is refused too. The message
+    is short: it does not print a number of hundreds of digits (10**400), or
+    one above the 4300-digit limit of int to str (10**5000)."""
+    message = "^ate_env_rl: timeout must be a finite number of seconds, zero or more, not .{1,60}$"
+    with pytest.raises(ValueError, match=message):
+        _grpc_timeout(bad)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        3_153_600_001,
+        math.nextafter(3_153_600_000.0, math.inf),
+        1e12,
+        1e308,
+        10**300,
+        Fraction(10**5000 + 1, 10**4990),
+        timedelta(days=36500, microseconds=1),
+        timedelta.max,
+    ],
+    ids=[
+        "100y+1s",
+        "next float above 100y",
+        "1e12",
+        "1e308",
+        "10**300",
+        "Fraction of 5000 digits",
+        "100y+1us",
+        "timedelta.max",
+    ],
+)
+def test_eg46_grpc_timeout_rejects_above_100_years(bad):
+    """EG-46: a finite timeout above 100 years (3,153,600,000 s), as a number
+    or a timedelta, is ValueError. The message names the bound and prints the
+    value as float seconds, so it stays short for a number of many digits."""
+    with pytest.raises(ValueError) as excinfo:
+        _grpc_timeout(bad)
+    message = str(excinfo.value)
+    assert message.startswith(
+        "ate_env_rl: timeout must be at most 3153600000 seconds (100 years), not "
+    )
+    assert len(message) < 120
+
+
+async def test_eg46_timeout_of_100_years_reaches_the_server(fake_stack):
+    """EG-46: a call with the largest accepted timeout, 100 years, reaches the
+    server with a deadline that has not expired. grpc fails a call with
+    DEADLINE_EXCEEDED, and does not send it, when the deadline is after 11
+    April 2262, so this test also holds the bound below that limit."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    env = await client.create("dev1")
+
+    await client.check_egress("dev1", ["pypi.org"], timeout=_MAX_TIMEOUT_S)
+    await env.set_egress_policy(EgressPolicy(), wait=True, timeout=timedelta(days=36500))
+    await env.probe(timeout=3_153_600_000.0)
+    assert len(server.egress_deadlines) == 2 and server.probe_calls == 1
+    for remaining in (*server.egress_deadlines, *server.probe_deadlines):
+        assert remaining > 3600
+
+
+async def test_eg46_timeout_above_100_years_sends_no_rpc(fake_stack):
+    """EG-46: every Client call that takes timeout refuses one above 100 years
+    with ValueError and sends nothing."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    env = await client.create("dev1")
+    info_calls = server.server_info_calls
+
+    for bad in (_MAX_TIMEOUT_S + 1, 1e12, 1e308, timedelta.max):
+        calls = [
+            lambda: client.list_environments(timeout=bad),
+            lambda: client.delete("dev1", timeout=bad),
+            lambda: client.set_egress_policy("dev1", EgressPolicy(), wait=True, timeout=bad),
+            lambda: client.check_egress("dev1", ["pypi.org"], timeout=bad),
+            lambda: client.probe("dev1", timeout=bad),
+            lambda: client.server_info(timeout=bad),
+            lambda: env.set_egress_policy(EgressPolicy(), timeout=bad),
+            lambda: env.check_egress(["pypi.org"], timeout=bad),
+            lambda: env.probe(timeout=bad),
+            lambda: env.is_alive(timeout=bad),
+        ]
+        for call in calls:
+            with pytest.raises(ValueError, match="timeout must be at most 3153600000 seconds"):
+                await call()
+    assert server.egress_deadlines == [] and server.egress_waits == []
+    assert server.probe_calls == 0 and server.server_info_calls == info_calls
+    assert server.list_timeouts == [] and server.deleted_call_ids == []
+    assert ("ate-env", "dev1") in server.environments
 
 
 async def test_eg16_empty_egress_policy_is_sent(fake_stack):

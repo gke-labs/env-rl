@@ -31,7 +31,13 @@ from typing import Any
 
 import grpc
 
-from ..client import DEFAULT_ATESPACE, Client, _unwrap_auth_token
+from ..client import (
+    DEFAULT_ATESPACE,
+    Client,
+    _normalize_auth_token_file,
+    _unwrap_auth_token,
+    resolve_auth_token_source,
+)
 from ..config import (
     FLEET_OWNER_LABEL,
     FLEET_RUN_ID_LABEL,
@@ -283,6 +289,7 @@ class SubstrateBackendDriver(BackendDriver):
         worker_family: str = "c2",
         auth_token: str | SecretStr | None = None,
         *,
+        auth_token_file: str | os.PathLike[str] | None = None,
         client: Client | None = None,
         image_templates: Mapping[str, str] | None = None,
         default_template: str | None = None,
@@ -332,7 +339,12 @@ class SubstrateBackendDriver(BackendDriver):
         self.api_endpoint = target
         self.atespace = atespace or DEFAULT_ATESPACE
         self.worker_family = worker_family
+        if auth_token is not None and auth_token_file is not None:
+            raise ValueError("ate_env_rl: pass either auth_token or auth_token_file, not both")
         self.auth_token: str | None = _unwrap_auth_token(auth_token)
+        self.auth_token_file: str | None = _normalize_auth_token_file(auth_token_file)
+        if client is None and self.auth_token_file is not None:
+            resolve_auth_token_source(auth_token_file=self.auth_token_file)
         self.image_templates = dict(image_templates or {})
         self.default_template = default_template
         self.labels = dict(labels or {})
@@ -458,6 +470,7 @@ class SubstrateBackendDriver(BackendDriver):
         return Client(
             self.api_endpoint,
             auth_token=self.auth_token,
+            auth_token_file=self.auth_token_file,
             tracer_config=self.tracer_config,
             channel_options=[("grpc.use_local_subchannel_pool", 1)],
         )
@@ -658,6 +671,7 @@ class SubstrateBackendDriver(BackendDriver):
         return Client(
             self.api_endpoint,
             auth_token=self.auth_token,
+            auth_token_file=self.auth_token_file,
             tracer_config=self.tracer_config,
             channel_options=options,
         )

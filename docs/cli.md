@@ -123,6 +123,7 @@ Flags:
       --replicas int32                              number of pre-warmed worker pods (per domain pool when --domains is set) (default 5)
       --router-pool-size int                        render ate-env-api's -router-pool-size: the number of gRPC connections it keeps to the atenet router and shares between guest calls; 0 opens one connection per guest call. Unset leaves the choice to the server: ATE_ENV_ROUTER_POOL_SIZE when set, else 0
       --template string                             ActorTemplate name (default "default-template")
+      --wake-no-capacity-grace duration             render ate-env-api's -wake-no-capacity-grace: fail a guest call with ResourceExhausted (trailer ate-env-start-failure: no-capacity) once the router has said for this long that no worker has room for the environment, instead of waiting the whole wake budget. Set it on a pool where a full pool is a normal state, for example one actor per worker, and keep it shorter than the wake budget. Unset or 0 renders nothing, which leaves the server's default: keep waiting
       --worker-image string                         digest-pinned worker image for the worker pool, e.g. ateworker-gvisor built from the Substrate repo
       --workerpool string                           WorkerPool name (defaults to <template>-workerpool)
 

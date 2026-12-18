@@ -75,8 +75,9 @@ const (
 	// fast-path check, or CheckEgress with hostnames). The error's message
 	// carries the control plane's crash reason when set, or the router error.
 	StartFailureCrashed = "crashed"
-	// StartFailureNoCapacity: no worker had room to run the environment for
-	// ate-env-api's --wake-no-capacity-grace.
+	// StartFailureNoCapacity: for ate-env-api's --wake-no-capacity-grace, no
+	// worker had room to run the environment, or the environment was larger
+	// than every eligible worker.
 	StartFailureNoCapacity = "no-capacity"
 )
 

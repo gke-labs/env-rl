@@ -29,6 +29,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -446,6 +447,67 @@ func TestRunStreamWindowWaitsForHeaders(t *testing.T) {
 	if lag := holds[0].ended.Sub(holds[0].headerSent); lag > 100*time.Millisecond {
 		t.Fatalf("the client ended the stream %v after its late headers, want at once", lag)
 	}
+}
+
+// RS-14: a server failure that reaches the client as the window passes is
+// the attempt's failure, not a window end. Run returns a PermissionDenied
+// with no reopen, and reopens after an Unavailable as a failure that adds to
+// ate_env.output_resumes. The interceptor holds the failed Recv until the
+// window has ended the attempt, so the order is the same in every run.
+func TestRunStreamFailureAtWindowEndIsNotWindowEnd(t *testing.T) {
+	holdFailure := func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+		cs, err := streamer(ctx, desc, cc, method, opts...)
+		return failureAfterCancel{cs, ctx}, err
+	}
+	for _, tc := range []struct {
+		code    codes.Code
+		reqs    int
+		resumes int64
+	}{
+		{code: codes.PermissionDenied, reqs: 1},
+		{code: codes.Unavailable, reqs: 2, resumes: 1},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			f := &fakeProcesses{script: []outputAttempt{
+				stdoutThen("a", outputEnd{Code: tc.code, Message: "at the window end"}),
+				exitWith("b", 0),
+			}}
+			rec := tracetest.NewSpanRecorder()
+			c := newFakeProcessClient(t, f, env.ClientOptions{
+				TracerProvider: sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)),
+				DialOptions:    []grpc.DialOption{grpc.WithStreamInterceptor(holdFailure)},
+			})
+			env.SetOutputWindowForTest(c, 10*time.Millisecond)
+			_, err := c.Env("ate-env", "e1").Run(t.Context(), env.ShellRequest{Command: "x"})
+			if tc.reqs == 1 && status.Code(err) != tc.code {
+				t.Fatalf("Run = %v, want %v", err, tc.code)
+			}
+			if tc.reqs > 1 && err != nil {
+				t.Fatalf("Run = %v, want the reopen to succeed", err)
+			}
+			if _, reqs := f.snapshot(); len(reqs) != tc.reqs {
+				t.Fatalf("%d output requests, want %d", len(reqs), tc.reqs)
+			}
+			if got, ok := execSpanAttr(t, rec, env.AttrOutputResumes); got.AsInt64() != tc.resumes || ok != (tc.resumes > 0) {
+				t.Fatalf("ate_env.output_resumes = %v (present %v), want %d", got.Emit(), ok, tc.resumes)
+			}
+		})
+	}
+}
+
+// failureAfterCancel returns a failed RecvMsg only once ctx, the context
+// the stream was opened with, has ended.
+type failureAfterCancel struct {
+	grpc.ClientStream
+	ctx context.Context
+}
+
+func (s failureAfterCancel) RecvMsg(m any) error {
+	err := s.ClientStream.RecvMsg(m)
+	if err != nil && !errors.Is(err, io.EOF) {
+		<-s.ctx.Done()
+	}
+	return err
 }
 
 // RS-15: the output read of a polled Run resumes without follow; an EOF

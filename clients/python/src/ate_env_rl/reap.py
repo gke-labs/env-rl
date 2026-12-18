@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import os
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
@@ -54,10 +55,20 @@ _DEFAULT_VERIFY_SETTLE_S = 0.0
 _DEFAULT_VERIFY_POLL_S = 0.5
 
 
-def _validate_endpoint(endpoint: Any, auth_token: str | SecretStr | None = None) -> None:
+def _validate_endpoint(
+    endpoint: Any,
+    auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
+) -> None:
     if isinstance(endpoint, Client):
+        if auth_token is not None and auth_token_file is not None:
+            raise ValidationError(
+                "auth_token and auth_token_file cannot be combined with an existing Client"
+            )
         if auth_token is not None:
             raise ValidationError("auth_token cannot be combined with an existing Client")
+        if auth_token_file is not None:
+            raise ValidationError("auth_token_file cannot be combined with an existing Client")
         return
     if not isinstance(endpoint, str) or not endpoint.strip():
         raise ValidationError(f"endpoint must be a non-empty str or Client, got {endpoint!r}")
@@ -276,10 +287,12 @@ async def _with_client(
     endpoint: str | Client,
     auth_token: str | SecretStr | None,
     fn: Callable[[Client], Awaitable[Any]],
+    *,
+    auth_token_file: str | os.PathLike[str] | None = None,
 ) -> Any:
     if isinstance(endpoint, Client):
         return await fn(endpoint)
-    client = Client(endpoint, auth_token=auth_token)
+    client = Client(endpoint, auth_token=auth_token, auth_token_file=auth_token_file)
     try:
         return await fn(client)
     finally:
@@ -293,6 +306,7 @@ async def reap_by_label_async(
     atespace: str = DEFAULT_ATESPACE,
     owner: str | None = None,
     auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
     dry_run: bool = False,
     concurrency: int = _DEFAULT_REAP_CONCURRENCY,
     delete_timeout_s: float = _DEFAULT_DELETE_TIMEOUT_S,
@@ -301,7 +315,7 @@ async def reap_by_label_async(
 ) -> ReapReport:
     """Async counterpart to :func:`reap_by_label` accepting an endpoint or existing ``Client``.
 
-    Do not pass ``auth_token`` when ``endpoint`` is already a ``Client``.
+    Do not pass ``auth_token`` or ``auth_token_file`` when ``endpoint`` is already a ``Client``.
 
     The pre-delete label check inspects the labels returned by ``ListEnvironments``.
     ``DeleteEnvironment`` has no UID precondition, so an environment recreated with the
@@ -313,7 +327,7 @@ async def reap_by_label_async(
     :func:`verify_by_label_async` with ``settle_s`` (recommended ``5.0`` s), and reap
     again if late environments appear.
     """
-    _validate_endpoint(endpoint, auth_token)
+    _validate_endpoint(endpoint, auth_token, auth_token_file)
     _validate_atespace(atespace)
     _validate_run_id("run_id", run_id)
     if owner is not None:
@@ -354,7 +368,7 @@ async def reap_by_label_async(
             clock=clock,
         )
 
-    return await _with_client(endpoint, auth_token, _run)
+    return await _with_client(endpoint, auth_token, _run, auth_token_file=auth_token_file)
 
 
 def reap_by_label(
@@ -364,6 +378,7 @@ def reap_by_label(
     atespace: str = DEFAULT_ATESPACE,
     owner: str | None = None,
     auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
     dry_run: bool = False,
     concurrency: int = _DEFAULT_REAP_CONCURRENCY,
     delete_timeout_s: float = _DEFAULT_DELETE_TIMEOUT_S,
@@ -392,6 +407,7 @@ def reap_by_label(
             atespace=atespace,
             owner=owner,
             auth_token=auth_token,
+            auth_token_file=auth_token_file,
             dry_run=dry_run,
             concurrency=concurrency,
             delete_timeout_s=delete_timeout_s,
@@ -409,6 +425,7 @@ async def reap_orphans_async(
     alive_owners: Iterable[str] | None = None,
     min_age_s: float = _DEFAULT_MIN_AGE_S,
     auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
     dry_run: bool = False,
     concurrency: int = _DEFAULT_REAP_CONCURRENCY,
     delete_timeout_s: float = _DEFAULT_DELETE_TIMEOUT_S,
@@ -419,7 +436,7 @@ async def reap_orphans_async(
 ) -> ReapReport:
     """Async counterpart to :func:`reap_orphans` accepting an endpoint or existing ``Client``.
 
-    Do not pass ``auth_token`` when ``endpoint`` is already a ``Client``.
+    Do not pass ``auth_token`` or ``auth_token_file`` when ``endpoint`` is already a ``Client``.
 
     The pre-delete label check inspects the labels returned by ``ListEnvironments``.
     ``DeleteEnvironment`` has no UID precondition, so an environment recreated with the
@@ -432,7 +449,7 @@ async def reap_orphans_async(
     recovery after a hard kill, reap, call :func:`verify_by_label_async` with
     ``settle_s`` (recommended ``5.0`` s), and reap again if late environments appear.
     """
-    _validate_endpoint(endpoint, auth_token)
+    _validate_endpoint(endpoint, auth_token, auth_token_file)
     _validate_atespace(atespace)
     run_mode = alive_runs is not None and run_id is None and alive_owners is None
     owner_mode = alive_runs is None and run_id is not None and alive_owners is not None
@@ -521,7 +538,7 @@ async def reap_orphans_async(
             clock=clock,
         )
 
-    return await _with_client(endpoint, auth_token, _run)
+    return await _with_client(endpoint, auth_token, _run, auth_token_file=auth_token_file)
 
 
 def reap_orphans(
@@ -533,6 +550,7 @@ def reap_orphans(
     alive_owners: Iterable[str] | None = None,
     min_age_s: float = _DEFAULT_MIN_AGE_S,
     auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
     dry_run: bool = False,
     concurrency: int = _DEFAULT_REAP_CONCURRENCY,
     delete_timeout_s: float = _DEFAULT_DELETE_TIMEOUT_S,
@@ -564,6 +582,7 @@ def reap_orphans(
             alive_owners=alive_owners,
             min_age_s=min_age_s,
             auth_token=auth_token,
+            auth_token_file=auth_token_file,
             dry_run=dry_run,
             concurrency=concurrency,
             delete_timeout_s=delete_timeout_s,
@@ -579,6 +598,7 @@ async def verify_by_label_async(
     atespace: str = DEFAULT_ATESPACE,
     owner: str | None = None,
     auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
     settle_s: float = _DEFAULT_VERIFY_SETTLE_S,
     poll_s: float = _DEFAULT_VERIFY_POLL_S,
     _clock: Callable[[], float] | None = None,
@@ -586,7 +606,7 @@ async def verify_by_label_async(
 ) -> TeardownReport:
     """Async counterpart to :func:`verify_by_label` accepting an endpoint or existing ``Client``.
 
-    Do not pass ``auth_token`` when ``endpoint`` is already a ``Client``.
+    Do not pass ``auth_token`` or ``auth_token_file`` when ``endpoint`` is already a ``Client``.
 
     Returned environments are filtered against the selector labels before reporting
     survivors. For recovery after a hard kill, run :func:`reap_by_label_async`, call
@@ -595,7 +615,7 @@ async def verify_by_label_async(
     no built-in RPC timeout. Wrap this coroutine in ``asyncio.wait_for`` to bound an
     unresponsive server.
     """
-    _validate_endpoint(endpoint, auth_token)
+    _validate_endpoint(endpoint, auth_token, auth_token_file)
     _validate_atespace(atespace)
     _validate_run_id("run_id", run_id)
     if owner is not None:
@@ -645,7 +665,7 @@ async def verify_by_label_async(
             if remaining > 0.0:
                 await sleep(min(poll_s, remaining))
 
-    return await _with_client(endpoint, auth_token, _run)
+    return await _with_client(endpoint, auth_token, _run, auth_token_file=auth_token_file)
 
 
 def verify_by_label(
@@ -655,6 +675,7 @@ def verify_by_label(
     atespace: str = DEFAULT_ATESPACE,
     owner: str | None = None,
     auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
     settle_s: float = _DEFAULT_VERIFY_SETTLE_S,
     poll_s: float = _DEFAULT_VERIFY_POLL_S,
 ) -> TeardownReport:
@@ -678,6 +699,7 @@ def verify_by_label(
             atespace=atespace,
             owner=owner,
             auth_token=auth_token,
+            auth_token_file=auth_token_file,
             settle_s=settle_s,
             poll_s=poll_s,
         )

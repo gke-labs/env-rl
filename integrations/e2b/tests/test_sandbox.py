@@ -27,8 +27,10 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import select
 import signal
+import socket
 import threading
 import time
 import warnings
@@ -458,6 +460,34 @@ def test_a_data_plane_call_on_an_environment_that_is_gone_or_crashed(ate: Ate):
     for call in (lambda: sandbox.files.read("/etc/hostname"), lambda: sandbox.files.list("/")):
         with pytest.raises(FileNotFoundException, match="was not found"):
             call()
+
+
+def test_the_fake_proxy_reads_a_chunked_body_before_the_next_request(ate: Ate):
+    """The SDK can send a process start with a chunked body. A body that the
+    fake leaves in the connection is read as the next request, and the next
+    call of the test gets a 400 page in place of the proxy's answer."""
+    sandbox = _create(ate)
+    ate.state.set_status(sandbox.sandbox_id, EnvironmentStatus.CRASHED)
+    host, port = ate.url.removeprefix("http://").split(":")
+    head = (
+        f"Host: {host}\r\nX-Env-Id: {sandbox.sandbox_id}\r\nX-Env-Port: 49983\r\n"
+        f"X-Env-Authorization: Bearer {TOKEN}\r\n"
+    )
+    chunk = b"x" * 0x4C
+    first = (
+        f"POST /process.Process/Start HTTP/1.1\r\n{head}Transfer-Encoding: chunked\r\n\r\n".encode()
+        + b"4C\r\n"
+        + chunk
+        + b"\r\n0\r\n\r\n"
+    )
+    second = f"GET /files?path=%2Fetc%2Fhostname HTTP/1.1\r\n{head}Connection: close\r\n\r\n".encode()
+    with socket.create_connection((host, int(port)), timeout=10) as conn:
+        conn.sendall(first + second)
+        answer = b""
+        while data := conn.recv(65536):
+            answer += data
+    # A body has no line end, thus the second status line follows it directly.
+    assert re.findall(rb"HTTP/1\.1 (\d{3})", answer) == [b"410", b"410"], answer
 
 
 # --- refusals ---
