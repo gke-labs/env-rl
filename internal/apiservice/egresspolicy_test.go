@@ -107,20 +107,32 @@ func TestEG1CreateEnvironmentWritesEgressPolicyBeforeWake(t *testing.T) {
 }
 
 // TestEG2CreateEnvironmentEmptyRulesStoresDenyAll checks EG-2: a policy with
-// no rules is stored as a Substrate policy with no rules.
+// no rules skips CreateActorEgressPolicy (Substrate denies all egress when an
+// actor has no policy row) while GetEnvironmentEgressPolicy returns an empty
+// deny-all policy.
 func TestEG2CreateEnvironmentEmptyRulesStoresDenyAll(t *testing.T) {
 	te := newFullTestEnv(t)
+	te.control.OnCreateEgressPolicy = func(context.Context) error {
+		t.Error("CreateEnvironment with empty egress_policy must not call CreateActorEgressPolicy")
+		return nil
+	}
 	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{
 		Id: "eg-2", EgressPolicy: &ateenvv1alpha.EgressPolicy{},
 	}); err != nil {
 		t.Fatalf("CreateEnvironment: %v", err)
 	}
-	got, err := storedPolicy(t, te, "eg-2")
-	if err != nil {
-		t.Fatalf("stored policy: %v (want a policy with no rules)", err)
+	if _, err := storedPolicy(t, te, "eg-2"); status.Code(err) != codes.NotFound {
+		t.Errorf("stored policy = %v, want NotFound (empty policy write skipped)", err)
 	}
-	if n := len(got.GetRules()); n != 0 {
-		t.Errorf("stored rules = %d, want 0", n)
+	resp, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "eg-2"})
+	if err != nil {
+		t.Fatalf("GetEnvironmentEgressPolicy: %v", err)
+	}
+	if n := len(resp.GetEgressPolicy().GetRules()); n != 0 {
+		t.Errorf("GetEnvironmentEgressPolicy rules = %d, want 0", n)
+	}
+	if resp.GetMatchesServerDefault() {
+		t.Errorf("MatchesServerDefault = true, want false when server has no default")
 	}
 }
 
@@ -497,8 +509,8 @@ func TestEG11SetEgressPolicyInvalidRule(t *testing.T) {
 }
 
 // TestEG12EgressPolicyUnknownEnvironment checks EG-12: Set and Get on an
-// unknown environment are NotFound, and Get on an environment with no policy
-// is NotFound with a message that names the policy.
+// unknown environment are NotFound, while Get on an existing environment with
+// no stored policy row returns an empty deny-all EgressPolicy.
 func TestEG12EgressPolicyUnknownEnvironment(t *testing.T) {
 	te := newFullTestEnv(t)
 	if _, err := setPolicy(t, te, "absent", &ateenvv1alpha.EgressPolicy{}); status.Code(err) != codes.NotFound {
@@ -511,9 +523,15 @@ func TestEG12EgressPolicyUnknownEnvironment(t *testing.T) {
 	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-12"}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "eg-12"})
-	if status.Code(err) != codes.NotFound || !strings.Contains(status.Convert(err).Message(), "no egress policy") {
-		t.Errorf("Get on an environment with no policy = %v, want NotFound that names the policy", err)
+	resp, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "eg-12"})
+	if err != nil {
+		t.Fatalf("Get on an environment with no stored policy = %v, want empty deny-all policy", err)
+	}
+	if n := len(resp.GetEgressPolicy().GetRules()); n != 0 {
+		t.Errorf("Get on an environment with no stored policy: rules = %d, want 0", n)
+	}
+	if resp.GetMatchesServerDefault() {
+		t.Errorf("Get on an environment with no stored policy: matches_server_default = true, want false")
 	}
 }
 
@@ -717,15 +735,44 @@ func TestEG21ExplicitEgressPolicyReplacesDefault(t *testing.T) {
 		t.Errorf("policy = %v, want the request's %v with none of the default's rules", got.GetEgressPolicy(), want)
 	}
 
+	// Explicit deny-all replaces the permissive default without writing a
+	// Substrate egress policy row (Substrate fails closed with no row).
+	te.control.OnCreateEgressPolicy = func(context.Context) error {
+		t.Error("CreateEnvironment with empty egress_policy must not call CreateActorEgressPolicy even when server has a default")
+		return nil
+	}
 	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-21-deny", EgressPolicy: egPolicy()}); err != nil {
 		t.Fatalf("CreateEnvironment with no rules: %v", err)
 	}
-	stored, err := storedPolicy(t, te, "eg-21-deny")
-	if err != nil {
-		t.Fatalf("stored policy: %v, want a policy with no rules", err)
+	if _, err := storedPolicy(t, te, "eg-21-deny"); status.Code(err) != codes.NotFound {
+		t.Errorf("stored policy = %v, want NotFound (empty policy write skipped, not the default's)", err)
 	}
-	if n := len(stored.GetRules()); n != 0 {
-		t.Errorf("stored rules = %d, want 0 (deny all), not the default's", n)
+	gotDeny, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "eg-21-deny"})
+	if err != nil {
+		t.Fatalf("GetEnvironmentEgressPolicy(eg-21-deny): %v", err)
+	}
+	if n := len(gotDeny.GetEgressPolicy().GetRules()); n != 0 {
+		t.Errorf("eg-21-deny rules = %d, want 0 (deny all), not the default's", n)
+	}
+	if gotDeny.GetMatchesServerDefault() {
+		t.Errorf("eg-21-deny matches_server_default = true, want false against permissive default")
+	}
+
+	// An empty server default also skips CreateActorEgressPolicy while
+	// GetEnvironmentEgressPolicy reports matches_server_default = true.
+	te.srv.DefaultEgressPolicy = egPolicy()
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-21-empty-default"}); err != nil {
+		t.Fatalf("CreateEnvironment under empty default: %v", err)
+	}
+	if _, err := storedPolicy(t, te, "eg-21-empty-default"); status.Code(err) != codes.NotFound {
+		t.Errorf("stored policy under empty default = %v, want NotFound", err)
+	}
+	gotEmptyDef, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "eg-21-empty-default"})
+	if err != nil {
+		t.Fatalf("GetEnvironmentEgressPolicy(eg-21-empty-default): %v", err)
+	}
+	if len(gotEmptyDef.GetEgressPolicy().GetRules()) != 0 || !gotEmptyDef.GetMatchesServerDefault() {
+		t.Errorf("under empty default: got %v, want empty rules and matches_server_default=true", gotEmptyDef)
 	}
 }
 
