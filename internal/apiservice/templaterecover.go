@@ -102,18 +102,27 @@ func (l *imageTemplateLocks) get(atespace, name string) *imageTemplateLock {
 // failedTemplateRecreateAfter ago, and was not kept for its actors in that
 // interval. A template that is baking or ready is never due. The caller holds
 // l.mu, in either mode.
-func (l *imageTemplateLock) recreateDue(tmpl *ateapipb.ActorTemplate, now time.Time) bool {
+//
+// A failed template that runs image's digest from another repository is due
+// at once, unless it was kept: the build may have failed because the nodes
+// can't reach that repository, and image names a source that may work. The
+// derived name keeps only the digest, so without this a create naming a
+// reachable repository would wait out the interval on the old one's failure.
+func (l *imageTemplateLock) recreateDue(tmpl *ateapipb.ActorTemplate, image string, now time.Time) bool {
 	if tmpl.GetStatus().GetGoldenSnapshotStatus().GetErrorMessage() == "" {
 		return false
+	}
+	if l.keptUID == tmpl.GetMetadata().GetUid() && now.Sub(l.keptAt) < failedTemplateRecreateAfter {
+		return false
+	}
+	if got := firstContainerImage(tmpl); got != image && sameImageDigest(got, image) {
+		return true
 	}
 	failedAt := tmpl.GetMetadata().GetUpdateTime()
 	if failedAt == nil {
 		failedAt = tmpl.GetMetadata().GetCreateTime()
 	}
-	if failedAt == nil || now.Sub(failedAt.AsTime()) < failedTemplateRecreateAfter {
-		return false
-	}
-	return l.keptUID != tmpl.GetMetadata().GetUid() || now.Sub(l.keptAt) >= failedTemplateRecreateAfter
+	return failedAt != nil && now.Sub(failedAt.AsTime()) >= failedTemplateRecreateAfter
 }
 
 // recreateFailedImageTemplate deletes the derived template name, whose golden
@@ -146,7 +155,7 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 		return toGRPCError(err)
 	}
 	now := time.Now()
-	if !lock.recreateDue(failed, now) {
+	if !lock.recreateDue(failed, image, now) {
 		return nil
 	}
 	uid := failed.GetMetadata().GetUid()

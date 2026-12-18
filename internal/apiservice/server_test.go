@@ -876,6 +876,52 @@ func TestCreateFromImageRecreatesFailedTemplate(t *testing.T) {
 	}
 }
 
+// A derived template whose golden snapshot failed is recreated at once, inside
+// the backoff, when a create names its digest from another repository: the
+// bake may have failed on a repository the nodes can't reach. The recreated
+// template runs the repository the create named. A baking template, or a
+// failed one under the same reference, is used as is.
+func TestCreateFromImageRecreatesFailedTemplateFromAnotherRepository(t *testing.T) {
+	mirror := "mirror.example.com/library/python@sha256:" + strings.SplitN(testRootfsImage, "@sha256:", 2)[1]
+	cases := []struct {
+		name      string
+		golden    *ateapipb.GoldenSnapshotStatus
+		image     string
+		recreate  bool
+		wantImage string
+	}{
+		{"failed, other repository", failedGolden(), mirror, true, mirror},
+		{"failed, same reference", failedGolden(), testRootfsImage, false, testRootfsImage},
+		{"baking, other repository", nil, mirror, false, testRootfsImage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			envClient, control := newTestEnv(t)
+			// Failed a minute ago: inside failedTemplateRecreateAfter.
+			seedDerivedTemplate(t, control, tc.golden, time.Minute)
+			control.RequireTemplate = true
+
+			resp, err := envClient.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "img", RootfsImage: tc.image})
+			if err != nil {
+				t.Fatalf("CreateEnvironment: %v", err)
+			}
+			if got := resp.GetEnvironment().GetTemplate().GetName(); got != testDerivedTemplate {
+				t.Errorf("response template = %q, want %q", got, testDerivedTemplate)
+			}
+			tmpl := control.Template("ate-env", testDerivedTemplate)
+			if tmpl == nil {
+				t.Fatalf("derived template %q is gone", testDerivedTemplate)
+			}
+			if recreated := tmpl.GetMetadata().GetUid() != "seeded"; recreated != tc.recreate {
+				t.Errorf("derived template recreated = %v (uid %q), want %v", recreated, tmpl.GetMetadata().GetUid(), tc.recreate)
+			}
+			if got := tmpl.GetContainers()[0].GetImage(); got != tc.wantImage {
+				t.Errorf("derived container image = %q, want %q", got, tc.wantImage)
+			}
+		})
+	}
+}
+
 // A failed template that an environment can lose state on is kept: a
 // recreate gives it a new uid, and a suspended environment would resume
 // without its rootfs. Creates on a kept template still succeed. A crashed
