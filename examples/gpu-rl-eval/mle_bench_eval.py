@@ -30,18 +30,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
+import math
 import textwrap
 import time
 from typing import Any
 
 from _gpu_rl_common import (
     NVSMI_HELPER,
+    RPC_TIMEOUT_S,
+    SUSPEND_TIMEOUT_S,
     add_common_args,
     bash_run,
     cleanup_env,
     delete_if_exists,
-    require_positive_finite,
+    read_json_file,
+    validate_common_args,
     wait_ready,
     write_results,
 )
@@ -343,9 +346,12 @@ async def _validate_and_grade(
     timeout: float = 240.0,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     run = await bash_run(env, prefix + "\n" + VALIDATE_AND_GRADE_SCRIPT, script_path, cwd="/home", timeout=timeout)
-    grade = json.loads((await env.read_file_bytes("/home/grade.json")).decode("utf-8"))
-    if not grade.get("valid"):
-        raise RuntimeError(f"submission failed validation: {grade}")
+    grade = await read_json_file(env, "/home/grade.json")
+    if grade.get("valid") is not True:
+        raise RuntimeError(f"{env.id}: submission failed validation: {grade}")
+    score = grade.get("score")
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+        raise RuntimeError(f"{env.id}: /home/grade.json has invalid score: {grade}")
     return run, grade
 
 
@@ -364,7 +370,10 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         ep1_id = f"{args.run_id}-ep1"
         await delete_if_exists(client, ep1_id, args.atespace)
         t_c = time.monotonic()
-        env1 = await client.create(ep1_id, atespace=args.atespace, template_name=args.template)
+        env1 = await asyncio.wait_for(
+            client.create(ep1_id, atespace=args.atespace, template_name=args.template),
+            timeout=RPC_TIMEOUT_S,
+        )
         create_s = round(time.monotonic() - t_c, 3)
         try:
             wake_s, attempts, _ = await wait_ready(env1, timeout_s=args.wake_timeout)
@@ -379,7 +388,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
             ep1["framework_bench"] = bench
             print(f"[mle-ep1] frameworks ({bench['elapsed_s']}s):\n{bench['stdout'].strip()}", flush=True)
 
-            await env1.write_file("/home/gen_data.py", GEN_DATA_PY)
+            await asyncio.wait_for(env1.write_file("/home/gen_data.py", GEN_DATA_PY), timeout=RPC_TIMEOUT_S)
             base_run, base_grade = await _validate_and_grade(
                 env1,
                 prefix=(
@@ -401,7 +410,10 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         ep2_id = f"{args.run_id}-ep2"
         await delete_if_exists(client, ep2_id, args.atespace)
         t_c = time.monotonic()
-        env2 = await client.create(ep2_id, atespace=args.atespace, template_name=args.template)
+        env2 = await asyncio.wait_for(
+            client.create(ep2_id, atespace=args.atespace, template_name=args.template),
+            timeout=RPC_TIMEOUT_S,
+        )
         create2_s = round(time.monotonic() - t_c, 3)
         try:
             wake2_s, attempts2, boot_before = await wait_ready(env2, timeout_s=WARM_WAKE_TIMEOUT_S)
@@ -413,9 +425,9 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                 "wake_attempts": attempts2,
                 "boot_before": boot_before,
             }
-            await env2.write_file("/home/gen_data.py", GEN_DATA_PY)
-            await env2.write_file("/home/train.py", TRAIN_PY)
-            await env2.write_file("/home/infer.py", INFER_PY)
+            await asyncio.wait_for(env2.write_file("/home/gen_data.py", GEN_DATA_PY), timeout=RPC_TIMEOUT_S)
+            await asyncio.wait_for(env2.write_file("/home/train.py", TRAIN_PY), timeout=RPC_TIMEOUT_S)
+            await asyncio.wait_for(env2.write_file("/home/infer.py", INFER_PY), timeout=RPC_TIMEOUT_S)
 
             train_run = await bash_run(
                 env2,
@@ -436,7 +448,7 @@ stop_nvsmi /opt/conda/envs/agent/bin/python
             print(f"[mle-ep2] train ({train_run['elapsed_s']}s):\n{train_run['stdout'].strip()}", flush=True)
 
             t_s = time.monotonic()
-            await env2.suspend(mode=SuspendMode.DURABLE)
+            await asyncio.wait_for(env2.suspend(mode=SuspendMode.DURABLE), timeout=SUSPEND_TIMEOUT_S)
             ep2["suspend_s"] = round(time.monotonic() - t_s, 3)
             wake_after_s, _, boot_after = await wait_ready(env2, timeout_s=WARM_WAKE_TIMEOUT_S)
             if boot_after == boot_before:
@@ -476,7 +488,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     add_common_args(parser, default_template=DEFAULT_TEMPLATE, default_run_prefix="gpu-mle")
     args = parser.parse_args(argv)
-    require_positive_finite(parser, "--wake-timeout", args.wake_timeout)
+    validate_common_args(parser, args)
     return args
 
 

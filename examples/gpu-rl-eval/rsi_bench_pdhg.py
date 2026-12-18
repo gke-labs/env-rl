@@ -30,18 +30,23 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import json
+import math
 import time
 from typing import Any
 
 import grpc
 from _gpu_rl_common import (
+    MAX_TIMEOUT_S,
     NVSMI_HELPER,
+    RPC_TIMEOUT_S,
+    SUSPEND_TIMEOUT_S,
     add_common_args,
     bash_run,
     cleanup_env,
     delete_if_exists,
+    read_json_file,
     require_positive_finite,
+    validate_common_args,
     wait_ready,
     write_results,
 )
@@ -54,20 +59,23 @@ ROUTER_NO_CAPACITY_TEXT = "no worker has room for the actor"
 MARKER_PATH = "/workspace/rl_marker.txt"
 MARKER_CONTENT = "PERSIST_BEFORE_SUSPEND"
 
-# Candidate edit to reduce host-device syncs and residual-check frequency.
-SOLVER_PATCHES: tuple[tuple[str, str], ...] = (
-    ("step_sum = 0.0", "step_sum = cost.new_tensor(0.0)"),
+# Candidate edit as (old, new, expected_count) anchored to trailing newlines.
+SOLVER_PATCHES: tuple[tuple[str, str, int], ...] = (
+    ("step_sum = 0.0\n", "step_sum = cost.new_tensor(0.0)\n", 1),
     (
-        "step_sum += used_step.item()\n            fraction = used_step.item() / step_sum",
-        "step_sum = step_sum + used_step\n            fraction = used_step / step_sum",
+        "step_sum += used_step.item()\n            fraction = used_step.item() / step_sum\n",
+        "step_sum = step_sum + used_step\n            fraction = used_step / step_sum\n",
+        1,
     ),
     (
-        "if iteration <= 10 or iteration % 50 == 0:",
-        "if iteration <= 10 or iteration % 200 == 0:",
+        "if iteration <= 10 or iteration % 50 == 0:\n",
+        "if iteration <= 10 or iteration % 200 == 0:\n",
+        1,
     ),
     (
-        "next_checkpoint = time.monotonic() + 1",
-        "next_checkpoint = time.monotonic() + 2",
+        "next_checkpoint = time.monotonic() + 1\n",
+        "next_checkpoint = time.monotonic() + 2\n",
+        2,
     ),
 )
 
@@ -160,12 +168,15 @@ stop_nvsmi python3
 
 
 def patch_solver(src: str) -> str:
-    """Apply the candidate RL edit to solver.py, failing if any hunk is missing."""
+    """Apply the candidate RL edit to solver.py, failing on unexpected hunk counts."""
     patched = src
-    for idx, (old, new) in enumerate(SOLVER_PATCHES, start=1):
-        if old not in patched:
-            raise ValueError(f"solver.py patch hunk {idx} did not match: {old!r}")
-        patched = patched.replace(old, new)
+    for idx, (old, new, expected) in enumerate(SOLVER_PATCHES, start=1):
+        count = patched.count(old)
+        if count != expected:
+            raise ValueError(
+                f"solver.py patch hunk {idx} matched {count} times (expected {expected}): {old!r}"
+            )
+        patched = patched.replace(old, new, expected)
     return patched
 
 
@@ -191,11 +202,17 @@ echo ""
         script,
         script_path,
         cwd="/workspace",
-        timeout=max(300.0, float(timeout_per_case) * 20.0),
+        timeout=min(MAX_TIMEOUT_S, max(300.0, float(timeout_per_case) * 20.0)),
     )
-    reward = json.loads((await env.read_file_bytes("/workspace/reward.json")).decode("utf-8"))
-    if reward.get("failed_cases", 0) != 0 or reward.get("invalid", 0) != 0:
-        raise RuntimeError(f"validation reported failed or invalid cases: {reward}")
+    reward = await read_json_file(env, "/workspace/reward.json")
+    for key in ("reward", "failed_cases", "invalid"):
+        if key not in reward:
+            raise RuntimeError(f"{env.id}: /workspace/reward.json missing {key!r}: {reward}")
+    score = reward["reward"]
+    if isinstance(score, bool) or not isinstance(score, (int, float)) or not math.isfinite(score):
+        raise RuntimeError(f"{env.id}: /workspace/reward.json has invalid reward: {reward}")
+    if reward["failed_cases"] != 0 or reward["invalid"] != 0:
+        raise RuntimeError(f"{env.id}: validation reported failed or invalid cases: {reward}")
     return run, reward
 
 
@@ -209,7 +226,10 @@ async def _check_second_env_blocked(
 ) -> dict[str, Any]:
     """Verify a second environment does not acquire the single-GPU worker."""
     await delete_if_exists(client, probe_id, atespace)
-    probe = await client.create(probe_id, atespace=atespace, template_name=template)
+    probe = await asyncio.wait_for(
+        client.create(probe_id, atespace=atespace, template_name=template),
+        timeout=RPC_TIMEOUT_S,
+    )
     t0 = time.monotonic()
     try:
         try:
@@ -269,7 +289,10 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         ep1_id = f"{args.run_id}-ep1"
         await delete_if_exists(client, ep1_id, args.atespace)
         t_c = time.monotonic()
-        env1 = await client.create(ep1_id, atespace=args.atespace, template_name=args.template)
+        env1 = await asyncio.wait_for(
+            client.create(ep1_id, atespace=args.atespace, template_name=args.template),
+            timeout=RPC_TIMEOUT_S,
+        )
         create_s = round(time.monotonic() - t_c, 3)
         try:
             wake_s, attempts, boot_before = await wait_ready(env1, timeout_s=args.wake_timeout)
@@ -315,9 +338,12 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                 ep1["concurrency_check"] = conc
                 print(f"[rsi-ep1] concurrency check: {conc}", flush=True)
 
-            await env1.write_file(MARKER_PATH, (MARKER_CONTENT + "\n").encode("utf-8"))
+            await asyncio.wait_for(
+                env1.write_file(MARKER_PATH, (MARKER_CONTENT + "\n").encode("utf-8")),
+                timeout=RPC_TIMEOUT_S,
+            )
             t_s = time.monotonic()
-            await env1.suspend(mode=SuspendMode.DURABLE)
+            await asyncio.wait_for(env1.suspend(mode=SuspendMode.DURABLE), timeout=SUSPEND_TIMEOUT_S)
             ep1["suspend_s"] = round(time.monotonic() - t_s, 3)
             wake_after_s, _, boot_after = await wait_ready(env1, timeout_s=WARM_WAKE_TIMEOUT_S)
             if boot_after == boot_before:
@@ -349,7 +375,10 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         ep2_id = f"{args.run_id}-ep2"
         await delete_if_exists(client, ep2_id, args.atespace)
         t_c = time.monotonic()
-        env2 = await client.create(ep2_id, atespace=args.atespace, template_name=args.template)
+        env2 = await asyncio.wait_for(
+            client.create(ep2_id, atespace=args.atespace, template_name=args.template),
+            timeout=RPC_TIMEOUT_S,
+        )
         create2_s = round(time.monotonic() - t_c, 3)
         try:
             wake2_s, attempts2, _ = await wait_ready(env2, timeout_s=WARM_WAKE_TIMEOUT_S)
@@ -370,9 +399,15 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
                 timeout=120.0,
             )
             ep2["prep"] = prep
-            orig_src = (await env2.read_file_bytes("/workspace/submission/solver.py")).decode("utf-8")
-            patched_src = patch_solver(orig_src)
-            await env2.write_file("/workspace/submission/solver.py", patched_src.encode("utf-8"))
+            raw_src = await asyncio.wait_for(
+                env2.read_file_bytes("/workspace/submission/solver.py"),
+                timeout=RPC_TIMEOUT_S,
+            )
+            patched_src = patch_solver(raw_src.decode("utf-8"))
+            await asyncio.wait_for(
+                env2.write_file("/workspace/submission/solver.py", patched_src.encode("utf-8")),
+                timeout=RPC_TIMEOUT_S,
+            )
 
             ev2, reward2 = await _run_validation(
                 env2,
@@ -421,10 +456,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Client-side timeout in seconds for --check-concurrency (default: 15).",
     )
     args = parser.parse_args(argv)
-    if args.timeout_per_case < 1:
-        parser.error("--timeout-per-case must be at least 1")
+    if args.timeout_per_case < 1 or args.timeout_per_case > int(MAX_TIMEOUT_S):
+        parser.error(f"--timeout-per-case must be between 1 and {int(MAX_TIMEOUT_S)}")
     require_positive_finite(parser, "--concurrency-timeout", args.concurrency_timeout)
-    require_positive_finite(parser, "--wake-timeout", args.wake_timeout)
+    validate_common_args(parser, args)
     return args
 
 

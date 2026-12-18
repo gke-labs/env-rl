@@ -21,6 +21,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import shlex
 import sys
 import textwrap
@@ -32,9 +33,15 @@ if TYPE_CHECKING:
     from ate_env_rl import Client, Env
 
 DEFAULT_ENDPOINT = "127.0.0.1:7777"
+RPC_TIMEOUT_S = 120.0
+SUSPEND_TIMEOUT_S = 300.0
+MAX_TIMEOUT_S = 86400.0
 _DELETE_TIMEOUT_S = 30.0
 _SHELL_TIMEOUT_SLACK_S = 30.0
 _TAIL_BYTES = 65536
+_RUN_ID_RE = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+_MAX_RUN_ID_LEN = 56
+_TERMINAL_LOST_REASONS = frozenset({"crashed", "deleted", "replaced"})
 
 # 1 Hz nvidia-smi sampler embedded into guest bash scripts.
 NVSMI_HELPER = r"""
@@ -59,28 +66,34 @@ if not p.exists():
     print("NVSMI_SUMMARY: no samples")
     raise SystemExit(0)
 rows = []
+pwr = []
 for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
     parts = [x.strip() for x in line.split(",")]
-    if len(parts) == 5:
-        try:
-            rows.append([float(x) for x in parts])
-        except ValueError:
-            # Skip rows with [N/A] fields on GPUs that omit a counter.
-            continue
+    if len(parts) != 5:
+        continue
+    try:
+        rows.append([float(x) for x in parts[:4]])
+    except ValueError:
+        continue
+    try:
+        pwr.append(float(parts[4]))
+    except ValueError:
+        # Some virtualized GPUs report [N/A] for power.draw while utilization is valid.
+        continue
 if not rows:
     print("NVSMI_SUMMARY: 0 valid samples")
     raise SystemExit(0)
 gpu = [r[0] for r in rows]
 mem_u = [r[1] for r in rows]
 vram = [r[2] for r in rows]
-pwr = [r[4] for r in rows]
+power_text = f"{max(pwr):.1f}W" if pwr else "N/A"
 print(
     f"NVSMI_SUMMARY: samples={len(rows)} "
     f"peak_gpu_util={max(gpu):.0f}% "
     f"avg_gpu_util={sum(gpu) / len(gpu):.1f}% "
     f"peak_mem_util={max(mem_u):.0f}% "
     f"peak_vram={max(vram):.0f}/{rows[0][3]:.0f}MiB "
-    f"peak_power={max(pwr):.1f}W"
+    f"peak_power={power_text}"
 )
 PY
 }
@@ -118,7 +131,7 @@ def add_common_args(
     parser.add_argument(
         "--run-id",
         default=f"{default_run_prefix}-{int(time.time())}",
-        help="Prefix for environment IDs created by this run.",
+        help="Lowercase RFC 1123 prefix for environment IDs created by this run.",
     )
     parser.add_argument(
         "--wake-timeout",
@@ -134,10 +147,26 @@ def add_common_args(
     )
 
 
-def require_positive_finite(parser: argparse.ArgumentParser, flag: str, value: float) -> None:
-    """Reject non-finite or non-positive float CLI flags."""
-    if not math.isfinite(value) or value <= 0:
-        parser.error(f"{flag} must be finite and positive")
+def require_positive_finite(
+    parser: argparse.ArgumentParser,
+    flag: str,
+    value: float,
+    *,
+    max_value: float = MAX_TIMEOUT_S,
+) -> None:
+    """Reject non-finite, non-positive, or overly large float CLI flags."""
+    if not math.isfinite(value) or value <= 0 or value > max_value:
+        parser.error(f"{flag} must be finite, positive, and at most {max_value:g}")
+
+
+def validate_common_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Validate CLI flags added by add_common_args."""
+    require_positive_finite(parser, "--wake-timeout", args.wake_timeout)
+    if len(args.run_id) > _MAX_RUN_ID_LEN or not _RUN_ID_RE.match(args.run_id):
+        parser.error(
+            f"--run-id must be 1 to {_MAX_RUN_ID_LEN} lowercase RFC 1123 characters "
+            "(a-z, 0-9, '-')"
+        )
 
 
 def parse_boot_id(stdout: str) -> str:
@@ -184,13 +213,39 @@ async def cleanup_env(
         print(f"[cleanup] failed to delete {atespace}/{env_id}: {exc}", file=sys.stderr, flush=True)
 
 
+async def read_json_file(
+    env: Env,
+    path: str,
+    *,
+    timeout: float = RPC_TIMEOUT_S,
+) -> dict[str, Any]:
+    """Read a JSON object from an environment, raising ValueError with path context."""
+    raw = await asyncio.wait_for(env.read_file_bytes(path), timeout=timeout)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{env.id}: invalid JSON in {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{env.id}: expected JSON object in {path}, got {type(data).__name__}")
+    return data
+
+
 async def wait_ready(
     env: Env,
     *,
     timeout_s: float = 900.0,
     poll_interval_s: float = 3.0,
 ) -> tuple[float, int, str]:
-    """Wait until the guest executes a shell probe and return (elapsed_s, attempts, boot_id)."""
+    """Wait until the guest runs a shell probe and return (elapsed_s, attempts, boot_id).
+
+    Raises ValueError for non-finite or out-of-range bounds, and built-in
+    TimeoutError if the environment does not answer within timeout_s.
+    """
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError(f"timeout_s must be finite and positive, got {timeout_s!r}")
+    if not math.isfinite(poll_interval_s) or poll_interval_s < 0:
+        raise ValueError(f"poll_interval_s must be finite and non-negative, got {poll_interval_s!r}")
+
     import grpc
     from ate_env_rl import InfrastructureError, RpcError, SandboxStartError
     from ate_env_rl.errors import START_FAILURE_CRASHED
@@ -227,7 +282,7 @@ async def wait_ready(
                 raise
             last_err = f"{type(exc).__name__}({exc.reason}): {exc}"
         except InfrastructureError as exc:
-            if not exc.retryable:
+            if not exc.retryable or getattr(exc, "reason", None) in _TERMINAL_LOST_REASONS:
                 raise
             last_err = f"{type(exc).__name__}: {exc}"
         except RpcError as exc:
@@ -251,10 +306,10 @@ async def wait_ready(
         elapsed = time.monotonic() - t0
         if attempts in (1, 3, 6) or attempts % 10 == 0:
             print(f"  [wake] {env.id} attempt={attempts} ({elapsed:.1f}s): {last_err[:200]}", flush=True)
-        sleep_for = min(poll_interval_s, timeout_s - elapsed)
-        if sleep_for <= 0:
+        remaining_after = timeout_s - elapsed
+        if remaining_after <= 0:
             break
-        await asyncio.sleep(sleep_for)
+        await asyncio.sleep(min(poll_interval_s, remaining_after))
 
     raise TimeoutError(
         f"timed out waking {env.id} after {timeout_s}s ({attempts} attempts); last_err={last_err}"
@@ -275,8 +330,13 @@ async def bash_run(
     Env.shell runs `sh -c` (dash on Ubuntu), so writing a script with
     #!/usr/bin/env bash and running bash explicitly avoids POSIX sh differences.
     """
+    if not math.isfinite(timeout) or timeout <= 0 or timeout > MAX_TIMEOUT_S:
+        raise ValueError(f"timeout must be finite, positive, and at most {MAX_TIMEOUT_S:g}")
     full = "#!/usr/bin/env bash\nset -euo pipefail\n" + textwrap.dedent(script).lstrip()
-    await env.write_file(script_path, full.encode("utf-8"), mode=0o755)
+    await asyncio.wait_for(
+        env.write_file(script_path, full.encode("utf-8"), mode=0o755),
+        timeout=RPC_TIMEOUT_S,
+    )
     t0 = time.monotonic()
     res = await asyncio.wait_for(
         env.shell(f"bash {shlex.quote(script_path)}", cwd=cwd, timeout=timeout),
@@ -331,9 +391,10 @@ def patch_template_snapshot_config(yaml_text: str) -> str:
                     raise ValueError("snapshotConfig already defines goldenSnapshotConfig")
                 if stripped.rstrip("\r\n") == "preferredFidelity: SNAPSHOT_FIDELITY_MEMORY":
                     pad = " " * indent
-                    out.append(f"{pad}goldenSnapshotConfig:\n")
-                    out.append(f"{pad}  mode: GOLDEN_SNAPSHOT_MODE_DISABLED\n")
-                    out.append(f"{pad}preferredFidelity: SNAPSHOT_FIDELITY_ROOTFS\n")
+                    eol = "\r\n" if line.endswith("\r\n") else "\n"
+                    out.append(f"{pad}goldenSnapshotConfig:{eol}")
+                    out.append(f"{pad}  mode: GOLDEN_SNAPSHOT_MODE_DISABLED{eol}")
+                    out.append(f"{pad}preferredFidelity: SNAPSHOT_FIDELITY_ROOTFS{eol}")
                     replaced += 1
                     continue
         out.append(line)

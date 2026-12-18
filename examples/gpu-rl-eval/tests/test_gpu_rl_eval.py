@@ -27,6 +27,7 @@ import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 
+import ate_env_rl
 import grpc
 import pytest
 from ate_env_rl import (
@@ -159,6 +160,18 @@ def test_patch_template_snapshot_config_rejects_unexpected_input(bad_yaml: str) 
         _gpu_rl_common.patch_template_snapshot_config(bad_yaml)
 
 
+def test_patch_template_snapshot_config_preserves_crlf() -> None:
+    rendered = "snapshotConfig:\r\n  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY\r\n"
+    patched = _gpu_rl_common.patch_template_snapshot_config(rendered)
+    assert patched == (
+        "snapshotConfig:\r\n"
+        "  goldenSnapshotConfig:\r\n"
+        "    mode: GOLDEN_SNAPSHOT_MODE_DISABLED\r\n"
+        "  preferredFidelity: SNAPSHOT_FIDELITY_ROOTFS\r\n"
+    )
+    assert "\n" not in patched.replace("\r\n", "")
+
+
 def test_patch_solver_applies_all_hunks() -> None:
     src = textwrap.dedent(
         """\
@@ -183,9 +196,32 @@ def test_patch_solver_applies_all_hunks() -> None:
     assert patched.count("next_checkpoint = time.monotonic() + 2") == 2
 
 
-def test_patch_solver_fails_when_hunk_missing() -> None:
+def test_patch_solver_rejects_missing_duplicate_or_prefix_hunks() -> None:
     with pytest.raises(ValueError, match="hunk 1"):
         rsi_bench_pdhg.patch_solver("step_sum = 1.0\n")
+
+    # + 10 must not match the + 1 hunk and turn into + 20.
+    prefix_src = (
+        "step_sum = 0.0\n"
+        "            step_sum += used_step.item()\n"
+        "            fraction = used_step.item() / step_sum\n"
+        "if iteration <= 10 or iteration % 50 == 0:\n"
+        "next_checkpoint = time.monotonic() + 1\n"
+        "next_checkpoint = time.monotonic() + 10\n"
+    )
+    with pytest.raises(ValueError, match="hunk 4"):
+        rsi_bench_pdhg.patch_solver(prefix_src)
+
+    dup_src = (
+        "step_sum = 0.0\nstep_sum = 0.0\n"
+        "            step_sum += used_step.item()\n"
+        "            fraction = used_step.item() / step_sum\n"
+        "if iteration <= 10 or iteration % 50 == 0:\n"
+        "next_checkpoint = time.monotonic() + 1\n"
+        "next_checkpoint = time.monotonic() + 1\n"
+    )
+    with pytest.raises(ValueError, match="hunk 1"):
+        rsi_bench_pdhg.patch_solver(dup_src)
 
 
 def test_parse_boot_id() -> None:
@@ -320,17 +356,35 @@ def test_register_templates_rejects_bad_invocation(argv: list[str]) -> None:
 
 
 class _FakeEnv:
-    def __init__(self, responses: list[object], *, sleep_s: float = 0.0) -> None:
+    def __init__(
+        self,
+        responses: list[object],
+        *,
+        sleep_s: float = 0.0,
+        write_sleep_s: float = 0.0,
+        read_sleep_s: float = 0.0,
+        files: dict[str, bytes] | None = None,
+    ) -> None:
         self.id = "env-test"
         self._responses = list(responses)
         self._sleep_s = sleep_s
+        self._write_sleep_s = write_sleep_s
+        self._read_sleep_s = read_sleep_s
+        self._files = dict(files or {})
         self.calls = 0
         self.written: list[tuple[str, bytes, int]] = []
         self.commands: list[tuple[str, str, float | None]] = []
 
     async def write_file(self, path: str, data: bytes, *, mode: int = 0o644) -> int:
+        if self._write_sleep_s:
+            await asyncio.sleep(self._write_sleep_s)
         self.written.append((path, data, mode))
         return len(data)
+
+    async def read_file_bytes(self, path: str) -> bytes:
+        if self._read_sleep_s:
+            await asyncio.sleep(self._read_sleep_s)
+        return self._files[path]
 
     async def shell(
         self, command_line: str, *, cwd: str = "", timeout: float | None = None
@@ -361,10 +415,23 @@ def test_wait_ready_retries_transient_errors_and_bad_stdout() -> None:
     assert boot_id == "boot-123"
 
 
+def _make_lost_error(reason: str) -> SandboxUnavailableError:
+    """Build SandboxLostError when present (post-v0.3.0), else an equivalent subclass."""
+    lost_cls = getattr(ate_env_rl, "SandboxLostError", None)
+    if lost_cls is not None:
+        return lost_cls("lost", reason=reason)
+    err = SandboxUnavailableError("lost")
+    err.reason = reason  # type: ignore[attr-defined]
+    return err
+
+
 @pytest.mark.parametrize(
     "exc",
     [
         SandboxStartError("crashed", reason=START_FAILURE_CRASHED),
+        _make_lost_error("crashed"),
+        _make_lost_error("deleted"),
+        _make_lost_error("replaced"),
         SandboxProtocolError("bad request"),
         PermissionDeniedError("denied"),
         InvalidArgumentError("invalid"),
@@ -377,6 +444,74 @@ def test_wait_ready_fails_immediately_on_terminal_errors(exc: BaseException) -> 
     with pytest.raises(type(exc)):
         asyncio.run(_gpu_rl_common.wait_ready(env, timeout_s=5.0, poll_interval_s=0.01))
     assert env.calls == 1
+
+
+def test_wait_ready_validates_bounds_and_allows_zero_poll_interval() -> None:
+    env = _FakeEnv([])
+    for bad_timeout in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="timeout_s"):
+            asyncio.run(_gpu_rl_common.wait_ready(env, timeout_s=bad_timeout))
+    for bad_poll in (-0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="poll_interval_s"):
+            asyncio.run(_gpu_rl_common.wait_ready(env, timeout_s=1.0, poll_interval_s=bad_poll))
+
+    retrying = _FakeEnv(
+        [
+            RpcError("transient", grpc.StatusCode.UNAVAILABLE),
+            SimpleNamespace(exit_code=0, stdout="READY\nboot-zero\n", stderr=""),
+        ]
+    )
+    _, attempts, boot_id = asyncio.run(_gpu_rl_common.wait_ready(retrying, timeout_s=2.0, poll_interval_s=0.0))
+    assert attempts == 2
+    assert boot_id == "boot-zero"
+
+
+def test_read_json_file_and_result_validation() -> None:
+    ok_env = _FakeEnv([], files={"/a.json": b'{"k": 1}'})
+    assert asyncio.run(_gpu_rl_common.read_json_file(ok_env, "/a.json")) == {"k": 1}
+
+    for raw in (b"{bad", b"\xff\xfe", b"[1, 2]"):
+        bad_env = _FakeEnv([], files={"/a.json": raw})
+        with pytest.raises(ValueError, match="env-test.*/a.json"):
+            asyncio.run(_gpu_rl_common.read_json_file(bad_env, "/a.json"))
+
+    slow_env = _FakeEnv([], read_sleep_s=1.0, files={"/a.json": b"{}"})
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(_gpu_rl_common.read_json_file(slow_env, "/a.json", timeout=0.02))
+
+    for payload in (
+        b"{}",
+        b'{"reward": 0.5}',
+        b'{"reward": 0.5, "failed_cases": 0}',
+        b'{"reward": true, "failed_cases": 0, "invalid": 0}',
+        b'{"reward": 0.5, "failed_cases": 1, "invalid": 0}',
+    ):
+        env = _FakeEnv(
+            [SimpleNamespace(exit_code=0, timed_out=False, stdout="", stderr="")],
+            files={"/workspace/reward.json": payload},
+        )
+        with pytest.raises(RuntimeError):
+            asyncio.run(rsi_bench_pdhg._run_validation(env, script_path="/workspace/v.sh", timeout_per_case=1))
+
+    for payload in (b"{}", b'{"valid": false, "score": null}', b'{"valid": true, "score": true}'):
+        env = _FakeEnv(
+            [SimpleNamespace(exit_code=0, timed_out=False, stdout="", stderr="")],
+            files={"/home/grade.json": payload},
+        )
+        with pytest.raises(RuntimeError):
+            asyncio.run(mle_bench_eval._validate_and_grade(env, prefix="true", script_path="/home/g.sh"))
+
+
+def test_nvsmi_helper_keeps_utilization_when_power_is_na(tmp_path: Path) -> None:
+    match = re.search(r"<<'PY'\n(.*?)\nPY\b", _gpu_rl_common.NVSMI_HELPER, re.S)
+    assert match is not None
+    csv_path = tmp_path / "nvsmi.csv"
+    csv_path.write_text("55, 20, 1024, 23034, [N/A]\n60, 25, 1100, 23034, [N/A]\n", encoding="utf-8")
+    snippet = match.group(1).replace('Path("/tmp/nvsmi.csv")', f"Path({str(csv_path)!r})")
+    proc = subprocess.run([sys.executable, "-c", snippet], capture_output=True, text=True, check=True)
+    assert "samples=2" in proc.stdout
+    assert "peak_gpu_util=60%" in proc.stdout
+    assert "peak_power=N/A" in proc.stdout
 
 
 def test_bash_run_writes_script_and_enforces_status_and_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -397,6 +532,15 @@ def test_bash_run_writes_script_and_enforces_status_and_deadline(monkeypatch: py
     stalled = _FakeEnv([SimpleNamespace(exit_code=0, timed_out=False, stdout="", stderr="")], sleep_s=1.0)
     with pytest.raises(asyncio.TimeoutError):
         asyncio.run(_gpu_rl_common.bash_run(stalled, "sleep 10", "/workspace/hang.sh", timeout=0.02))
+
+    monkeypatch.setattr(_gpu_rl_common, "RPC_TIMEOUT_S", 0.02)
+    stalled_write = _FakeEnv([], write_sleep_s=1.0)
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(_gpu_rl_common.bash_run(stalled_write, "true", "/workspace/hang.sh", timeout=1.0))
+
+    for bad_timeout in (0, -1, float("nan"), _gpu_rl_common.MAX_TIMEOUT_S + 1):
+        with pytest.raises(ValueError, match="timeout"):
+            asyncio.run(_gpu_rl_common.bash_run(env, "true", "/workspace/x.sh", timeout=bad_timeout))
 
 
 class _FakeClient:
@@ -486,11 +630,28 @@ def test_check_second_env_blocked_rejects_unrelated_unavailable_or_ready() -> No
 
 
 def test_parse_args_rejects_invalid_values() -> None:
-    for bad in (["--wake-timeout", "0"], ["--wake-timeout", "nan"], ["--wake-timeout", "inf"]):
+    for bad in (
+        ["--wake-timeout", "0"],
+        ["--wake-timeout", "nan"],
+        ["--wake-timeout", "inf"],
+        ["--wake-timeout", "1e308"],
+        ["--run-id", ""],
+        ["--run-id", "BAD_ID"],
+        ["--run-id", "-bad"],
+        ["--run-id", "a" * 57],
+    ):
         with pytest.raises(SystemExit):
             mle_bench_eval.parse_args(bad)
         with pytest.raises(SystemExit):
             rsi_bench_pdhg.parse_args(bad)
-    for bad in (["--timeout-per-case", "0"], ["--concurrency-timeout", "nan"], ["--concurrency-timeout", "-1"]):
+    for bad in (
+        ["--timeout-per-case", "0"],
+        ["--timeout-per-case", "100000000000000"],
+        ["--concurrency-timeout", "nan"],
+        ["--concurrency-timeout", "-1"],
+        ["--concurrency-timeout", "1e308"],
+    ):
         with pytest.raises(SystemExit):
             rsi_bench_pdhg.parse_args(bad)
+    assert rsi_bench_pdhg.parse_args(["--run-id", "gpu-test-1"]).run_id == "gpu-test-1"
+    assert mle_bench_eval.parse_args(["--run-id", "gpu-test-1"]).run_id == "gpu-test-1"

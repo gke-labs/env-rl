@@ -17,12 +17,16 @@ without modifying the upstream Dockerfile.
 
 1. A cluster running [Agent Substrate](https://github.com/agent-substrate/substrate) and
    `ate-env-api` ([deployment guide](../../docs/deployment.md)).
-2. A Substrate build that includes the `ActorGPUs` preview gate. That gate is not yet in Substrate
-   `v1.1.0` (the release pinned in [`go.mod`](../../go.mod)). Start `atecontroller` with
-   `--preview=ActorGPUs`, install a `WorkerPool` CRD that allows `nvidia.com/gpu` on `gvisor`
-   pools, and update `atelet` to tolerate `nvidia.com/gpu:NoSchedule`. Because `atecontroller`
-   forwards `--preview=ActorGPUs` to every `WorkerPool` and workers exit on unknown gates, upgrade
-   every pool's worker image to a build that recognizes `ActorGPUs` before turning the gate on.
+2. A Substrate build that includes the `ActorGPUs` preview gate. That gate is not yet in mainline
+   Substrate `v1.1.0` (the release pinned in [`go.mod`](../../go.mod)). It is available in
+   [`gke-labs/substrate-rl`](https://github.com/gke-labs/substrate-rl/releases/tag/substrate-rl-1.1-2026-12-16)
+   starting with checkpoint release `substrate-rl-1.1-2026-12-16` (the same RL frontier stream
+   referenced by [`REPRODUCING_1M.md`](../../benchmarking/swebench/REPRODUCING_1M.md)). Start
+   `atecontroller` with `--preview=ActorGPUs`, install a `WorkerPool` CRD that allows
+   `nvidia.com/gpu` on `gvisor` pools, and update `atelet` to tolerate `nvidia.com/gpu:NoSchedule`.
+   Because `atecontroller` forwards `--preview=ActorGPUs` to every `WorkerPool` and workers exit on
+   unknown gates, upgrade every pool's worker image to a build that recognizes `ActorGPUs` before
+   turning the gate on.
 3. At least one GPU node that fits [`workerpool.yaml`](./workerpool.yaml) (6 CPU, 24 GiB memory,
    1 `nvidia.com/gpu` limit). The node needs an NVIDIA driver listed by
    `runsc nvproxy list-supported-drivers` and mounted into the worker pod by the device plugin
@@ -134,9 +138,17 @@ kubectl port-forward -n ate-env svc/ate-env-api 7777:7777
 Both scripts default `--endpoint` to `SUBSTRATE_ENV_API` or `127.0.0.1:7777`. `ate-env manifest`
 enables TLS (`--api-tls=podcert`) and a required bearer token by default (see
 [`examples/python-quickstart/README.md`](../python-quickstart/README.md)). Against a default
-deployment, pass `https://127.0.0.1:7777` and set `SUBSTRATE_ENV_TLS_CA_FILE`,
-`SUBSTRATE_ENV_TLS_SERVER_NAME`, and `SUBSTRATE_ENV_AUTH_TOKEN` (or
-`SUBSTRATE_ENV_AUTH_TOKEN_FILE`).
+deployment, pass `https://127.0.0.1:7777` and export the trust bundle, server name, and bearer
+token:
+
+```bash
+kubectl get clustertrustbundle servicedns.podcert.ate.dev:identity:primary-bundle \
+  -o jsonpath='{.spec.trustBundle}' > /tmp/ate-servicedns-ca.pem
+export SUBSTRATE_ENV_TLS_CA_FILE=/tmp/ate-servicedns-ca.pem
+export SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc
+export SUBSTRATE_ENV_AUTH_TOKEN="$(kubectl -n ate-env get secret ate-env-api-token \
+  -o jsonpath='{.data.token}' | base64 -d)"
+```
 
 Run the RSI-bench loop:
 
@@ -171,8 +183,11 @@ Pass `--output path/to/results.json` to either script to save timings and output
 
 ## Reference run
 
-We measured the values below with the initial prototype scripts before extracting them into this
-example, on a single NVIDIA L4 GPU (`23034 MiB` VRAM, driver `580.178.04`, one 8 vCPU / 32 GiB
+We also verified the packaged scripts end to end on 2026-12-18 against `gke-labs/substrate-rl`
+`substrate-rl-1.1-2026-12-16` and `gke-labs/env-rl` `v0.3.0` (`--api-tls=podcert`,
+`ate-env-rl==0.3.0`) on the same L4 hardware with cached images (warm wakes `0.28s` to `1.53s`).
+We measured the cold-pull table below with the initial prototype scripts before extracting them into
+this example, on a single NVIDIA L4 GPU (`23034 MiB` VRAM, driver `580.178.04`, one 8 vCPU / 32 GiB
 node, `WorkerPool` `replicas: 1`, `nvidia.com/gpu: 1`). Timings vary with GPU model, driver
 version, and image registry bandwidth.
 
