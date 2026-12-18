@@ -41,21 +41,19 @@ import logging
 import math
 import os
 import sys
-import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import grpc
 from ate_env_rl import (
     Client,
     EnvError,
-    GoldenSnapshotState,
-    ImageStatus,
+    ImagePlacement,
     PermissionDeniedError,
     PlacementDomain,
-    RpcError,
+    PlacementEntry,
+    PreflightWarmer,
     WarmImageCoverage,
     WarmProbe,
 )
@@ -91,9 +89,6 @@ MAX_PROBES = 256  # nodes x probes_per_node, what one round starts
 # end is Duration's (10000 years).
 MIN_PROBE_TIMEOUT = 1e-6
 MAX_PROBE_TIMEOUT = 315_576_000_000.0
-# The codes a golden poll outlives: the transport, not an answer. A 30 minute
-# bake sees an api server restart; the poll goes on until its deadline.
-_TRANSIENT_CODES = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED})
 _VIEWER_ROLE_HINT = (
     "takes the global viewer role (ate-env manifest access-policy --global); "
     "without it pass the node count and the selector"
@@ -340,47 +335,6 @@ def check_warm_options(
         )
 
 
-def _golden_settled(status: ImageStatus) -> bool:
-    if status.golden in (GoldenSnapshotState.READY, GoldenSnapshotState.FAILED):
-        return True
-    # NONE with the template: it bakes no golden snapshot; nothing to wait for.
-    return status.golden == GoldenSnapshotState.NONE and status.template_exists
-
-
-async def wait_for_golden(
-    client: Client,
-    image: str,
-    *,
-    first: ImageStatus,
-    atespace: str,
-    template_name: str,
-    timeout: float,
-    poll_interval: float,
-) -> ImageStatus:
-    """From ``first`` (the ensure's answer), poll until the golden is READY, FAILED or disabled."""
-    status = first
-    deadline = time.monotonic() + timeout
-    while not _golden_settled(status):
-        if status.golden == GoldenSnapshotState.NONE and not status.template_exists:
-            raise WarmError(f"derived template {status.template.name} was not created")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(
-                f"golden snapshot of {status.template.name} still {status.golden.name} "
-                f"after {timeout:g}s"
-            )
-        await asyncio.sleep(min(poll_interval, remaining))
-        try:
-            status = await client.image_status(
-                image, atespace=atespace, template_name=template_name
-            )
-        except RpcError as e:
-            if e.code not in _TRANSIENT_CODES:
-                raise
-            _logger.warning("%s: image status failed, polling again: %s", status.template.name, e)
-    return status
-
-
 async def warm_dataset(
     client: Client,
     targets: Mapping[Target, Sequence[str]],
@@ -398,22 +352,8 @@ async def warm_dataset(
     not_prebuilt: Sequence[str] = (),
     on_probe: Callable[[Target, WarmProbe], None] | None = None,
 ) -> WarmReport:
-    """Ensure, wait for the golden and warm every target ((base template, digest) to tasks).
-
-    ``domain`` names a placement domain (``ListPlacementDomains``, which takes
-    the global viewer role) and its selector is used; ``selector`` gives the
-    labels directly; neither warms the base templates' own pools. ``nodes`` 0
-    makes the server count the nodes the selector matches, which takes the
-    global viewer role too and is checked before anything is ensured, as are
-    ``WarmImage``'s limits on the knobs (``check_warm_options``); the
-    count is not taken from the domain, because a pool whose workers carry
-    the same labels is matched as well, and the run lands there too. Every
-    target is ensured first, so the bakes start together; then ``parallel``
-    targets at a time wait for their golden and warm. A target's failure (a
-    FAILED or late golden, an API error, a short coverage, probe environments
-    the server could not delete) is recorded in its ``ImageWarmth`` and the
-    others go on; ``WarmReport.ok`` sums it up. A FAILED golden is still
-    warmed: the environments boot from the image, and the nodes then have it.
+    """Ensure, wait for the golden and warm every target ((base template, digest) to tasks)
+    through ``ate_env_rl.PreflightWarmer`` (PW-45).
     """
     if domain and selector:
         raise ValueError("pass a domain name or a selector, not both")
@@ -433,84 +373,102 @@ async def warm_dataset(
         # The same permission WarmImage needs to count the nodes: found out
         # now, as a usage error, not per target after the goldens baked.
         await list_domains(client)
-    results = {
-        target: ImageWarmth(image=target[1], base_template=target[0], tasks=list(tasks))
-        for target, tasks in targets.items()
-    }
-    first: dict[Target, ImageStatus] = {}
-    ensure_slots = asyncio.Semaphore(_ENSURE_PARALLEL)
-    slots = asyncio.Semaphore(max(1, parallel))
+    if not targets:
+        return WarmReport(
+            domain=domain, selector=chosen, images=[], not_prebuilt=list(not_prebuilt)
+        )
 
-    async def ensure(target: Target) -> None:
+    dom_name = domain or "default"
+    plan = ImagePlacement(
+        domains=(PlacementDomain(name=dom_name, selector=chosen, nodes=nodes),),
+        images=tuple(
+            PlacementEntry(image=image, domains=(dom_name,), template=base)
+            for base, image in targets
+        ),
+    )
+
+    def _forward_probe(pair: tuple[str | None, str], probe: WarmProbe) -> None:
+        if on_probe is not None:
+            on_probe((pair[0] or "", pair[1]), probe)
+
+    warmer = PreflightWarmer(
+        client,
+        plan,
+        atespace=atespace,
+        probes_per_node=probes_per_node,
+        image_concurrency=max(1, parallel),
+        max_rounds=max_rounds,
+        golden_timeout=golden_timeout,
+        golden_poll=poll_interval,
+        probe_timeout=probe_timeout,
+        ensure_width=_ENSURE_PARALLEL,
+        on_probe=_forward_probe if on_probe is not None else None,
+        allow_server_defaults=True,
+        probe_on_ensure_error=False,
+        probe_on_golden_timeout=False,
+        fail_poll_on_non_transient=True,
+        retry_transient=False,
+    )
+    pf = await warmer.run()
+    dom_cov = pf.domains[0]
+    images_out: list[ImageWarmth] = []
+    for (target, tasks), g_rec, ic in zip(targets.items(), pf.goldens, dom_cov.images, strict=True):
         base, image = target
-        try:
-            async with ensure_slots:
-                first[target] = await client.image_status(
-                    image, ensure=True, atespace=atespace, template_name=base
+        g_state = warmer._goldens[target]
+        warmth = ImageWarmth(
+            image=image,
+            base_template=base,
+            tasks=list(tasks),
+            template=g_rec.template,
+        )
+        if g_state.skip_probe:
+            if g_rec.state == "pending":
+                warmth.golden = "TIMEOUT"
+                warmth.error = (
+                    f"golden snapshot of {g_rec.template} still PENDING after {golden_timeout:g}s"
                 )
-        except EnvError as e:
-            results[target].error = f"{type(e).__name__}: {e}"
+            else:
+                warmth.error = g_state.raw_error or g_rec.error
+            images_out.append(warmth)
+            continue
 
-    async def finish(target: Target) -> None:
-        base, image = target
-        result = results[target]
-        async with slots:
-            try:
-                status = await wait_for_golden(
-                    client,
-                    image,
-                    first=first[target],
-                    atespace=atespace,
-                    template_name=base,
-                    timeout=golden_timeout,
-                    poll_interval=poll_interval,
-                )
-                result.template = status.template.name
-                result.golden = status.golden.name
-                result.golden_error = status.golden_error
-                problems: list[str] = []
-                if status.golden == GoldenSnapshotState.FAILED:
-                    problems.append(f"golden snapshot failed: {status.golden_error}")
-                coverage = await client.warm_image(
-                    image,
-                    worker_selector=chosen or None,
-                    nodes=nodes,
-                    probes_per_node=probes_per_node,
-                    max_rounds=max_rounds,
-                    probe_timeout=probe_timeout,
-                    atespace=atespace,
-                    template_name=base,
-                    on_probe=(lambda probe: on_probe(target, probe)) if on_probe else None,
-                )
-                result.coverage = coverage
-                if not coverage.complete:
-                    short = f"{len(coverage.nodes)} of {coverage.wanted} nodes warmed"
-                    problems.append(f"{short}: {coverage.error}" if coverage.error else short)
-                if coverage.undeleted_probes:
-                    problems.append(
-                        f"{len(coverage.undeleted_probes)} probe environment(s) not deleted: "
-                        + ", ".join(coverage.undeleted_probes)
-                    )
-                result.error = "; ".join(problems)
-            except TimeoutError as e:
-                result.golden = "TIMEOUT"
-                result.error = str(e)
-            except WarmError as e:
-                result.error = str(e)
-            except EnvError as e:
-                result.error = f"{type(e).__name__}: {e}"
+        warmth.golden = g_rec.state.upper()
+        problems: list[str] = []
+        if g_rec.state == "failed":
+            warmth.golden_error = g_state.raw_error or g_rec.error
+            problems.append(f"golden snapshot failed: {warmth.golden_error}")
 
-    async with asyncio.TaskGroup() as group:
-        for target in targets:
-            group.create_task(ensure(target))
-    async with asyncio.TaskGroup() as group:
-        for target in targets:
-            if target in first:
-                group.create_task(finish(target))
+        if ic.wanted == 0 and ic.probes == 0 and ic.error:
+            # WarmImage RPC failed before returning a coverage summary.
+            problems.append(ic.error)
+        else:
+            cov = WarmImageCoverage(
+                nodes=tuple(ic.nodes),
+                wanted=ic.wanted,
+                probes=ic.probes,
+                failed=ic.failed,
+                rounds=ic.rounds,
+                complete=ic.complete,
+                error=ic.error,
+                undeleted_probes=tuple(ic.undeleted_probes),
+                waited=ic.waited_ms / 1000.0,
+            )
+            warmth.coverage = cov
+            if not cov.complete:
+                short = f"{len(cov.nodes)} of {cov.wanted} nodes warmed"
+                problems.append(f"{short}: {cov.error}" if cov.error else short)
+            if cov.undeleted_probes:
+                problems.append(
+                    f"{len(cov.undeleted_probes)} probe environment(s) not deleted: "
+                    + ", ".join(cov.undeleted_probes)
+                )
+        warmth.error = "; ".join(problems)
+        images_out.append(warmth)
+
     return WarmReport(
         domain=domain,
         selector=chosen,
-        images=[results[target] for target in targets],
+        images=images_out,
         not_prebuilt=list(not_prebuilt),
     )
 
