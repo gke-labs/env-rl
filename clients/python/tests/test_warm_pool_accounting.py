@@ -582,10 +582,19 @@ async def test_warm_pool_cancelled_before_its_deletes_start_leaves_actors_for_an
     client = GatedClient()
     driver, obs = _driver(client)
     client.create_gate = asyncio.Event()
+    client.delete_failures = R  # background retries after cancel fail once; later reap cleans up
+    orig_delete_unpooled = driver._delete_unpooled
 
-    async def never_runs(actor_id: str, why: str) -> None:
+    async def never_runs(
+        actor_id: str, why: str, *, background: bool = False, torn_down: bool = False
+    ) -> bool:
+        if background:
+            return await orig_delete_unpooled(
+                actor_id, why, background=background, torn_down=torn_down
+            )
         # Stands for a cancel that lands before any _delete_unpooled starts.
         await asyncio.Event().wait()
+        return False
 
     driver._delete_unpooled = never_runs  # type: ignore[method-assign]
     warm = asyncio.create_task(driver.warm_pool_async("tmpl", R, run_id="run-1"))
