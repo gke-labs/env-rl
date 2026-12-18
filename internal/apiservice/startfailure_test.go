@@ -32,6 +32,10 @@ import (
 
 const noRoom = "actor ate-env/%s unavailable: no worker has room for the actor"
 
+// doesNotFit is the router's answer for an actor that is larger than each
+// eligible worker (Substrate v1.1.0 and newer).
+const doesNotFit = "actor ate-env/%s unavailable: the actor is larger than every eligible worker"
+
 // routerFull makes the fake router answer every gRPC request to an actor
 // that is not running the way the real router does while the scheduler
 // cannot place it.
@@ -180,6 +184,100 @@ func TestNoCapacityThatClearsWithinTheGraceWakes(t *testing.T) {
 
 	if _, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{Command: []string{"true"}}); err != nil {
 		t.Fatalf("StartProcess after room freed up: %v", err)
+	}
+}
+
+// TestWF25ActorLargerThanEveryWorkerFailsAfterTheGrace checks WF-25: with a
+// no-capacity grace, a router that says for that long that the actor is
+// larger than every eligible worker fails the call with ResourceExhausted
+// and the no-capacity trailer, as a full fleet does.
+func TestWF25ActorLargerThanEveryWorkerFailsAfterTheGrace(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.srv.WakeNoCapacityGrace = 500 * time.Millisecond
+	te.srv.WakeBudget = 10 * time.Second // a text that does not count fails at this budget
+	te.router.NotRunningBody = func(id string) string {
+		return strings.Replace(doesNotFit, "%s", id, 1)
+	}
+	envCtx := registerGuest(t, te, "too-large")
+	te.control.SetState("too-large", ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
+
+	var trailer metadata.MD
+	start := time.Now()
+	_, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{Command: []string{"true"}}, grpc.Trailer(&trailer))
+	elapsed := time.Since(start)
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("code %v (%v), want ResourceExhausted", status.Code(err), err)
+	}
+	if msg := status.Convert(err).Message(); !strings.Contains(msg, "the actor is larger than every eligible worker") {
+		t.Errorf("message %q should carry the router's reason", msg)
+	}
+	if got := startFailure(trailer); got != apiservice.StartFailureNoCapacity {
+		t.Errorf("trailer = %q, want %q", got, apiservice.StartFailureNoCapacity)
+	}
+	if elapsed < 500*time.Millisecond || elapsed > 3*time.Second {
+		t.Errorf("took %s, want about the 500ms grace", elapsed)
+	}
+}
+
+// TestWF25BothNoCapacityTextsContinueOneRun checks WF-25: the two router
+// texts count toward the same contiguous run, so a router that alternates
+// between them still fails the call at the grace.
+func TestWF25BothNoCapacityTextsContinueOneRun(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.srv.WakeNoCapacityGrace = time.Second
+	te.srv.WakeBudget = 10 * time.Second
+	var probes atomic.Int32
+	te.router.NotRunningBody = func(id string) string {
+		body := noRoom
+		if probes.Add(1)%2 == 0 {
+			body = doesNotFit
+		}
+		return strings.Replace(body, "%s", id, 1)
+	}
+	envCtx := registerGuest(t, te, "mixed")
+	te.control.SetState("mixed", ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
+
+	var trailer metadata.MD
+	start := time.Now()
+	_, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{Command: []string{"true"}}, grpc.Trailer(&trailer))
+	elapsed := time.Since(start)
+	if status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("code %v (%v), want ResourceExhausted", status.Code(err), err)
+	}
+	if got := startFailure(trailer); got != apiservice.StartFailureNoCapacity {
+		t.Errorf("trailer = %q, want %q", got, apiservice.StartFailureNoCapacity)
+	}
+	if n := probes.Load(); n < 2 {
+		t.Fatalf("%d probes: the run must hold both texts for this test to mean something", n)
+	}
+	if elapsed < time.Second || elapsed > 5*time.Second {
+		t.Errorf("took %s, want about the 1s grace: a change of text must not restart the run", elapsed)
+	}
+}
+
+// TestWF25ActorLargerThanEveryWorkerWaitsWithoutAGrace checks WF-25: without
+// a grace the answer ends the call like a full fleet, with the wake budget's
+// Unavailable and no start-failure trailer.
+func TestWF25ActorLargerThanEveryWorkerWaitsWithoutAGrace(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.srv.WakeBudget = 1500 * time.Millisecond
+	te.router.NotRunningBody = func(id string) string {
+		return strings.Replace(doesNotFit, "%s", id, 1)
+	}
+	envCtx := registerGuest(t, te, "too-large-default")
+	te.control.SetState("too-large-default", ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
+
+	var trailer metadata.MD
+	start := time.Now()
+	_, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{Command: []string{"true"}}, grpc.Trailer(&trailer))
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("code %v (%v), want Unavailable after the wake budget", status.Code(err), err)
+	}
+	if elapsed := time.Since(start); elapsed < 1500*time.Millisecond {
+		t.Errorf("returned after %s, before the wake budget", elapsed)
+	}
+	if got := startFailure(trailer); got != "" {
+		t.Errorf("a timeout is not a start failure; trailer = %q", got)
 	}
 }
 

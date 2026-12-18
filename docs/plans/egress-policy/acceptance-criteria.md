@@ -3,8 +3,9 @@
 Status: describes `main` at `cb19421` and Substrate `v1.0.0`. Rows `EG-1` to `EG-6` and `EG-14` are
 met by #68, `EG-7` to `EG-13`, `EG-15` and `EG-16` by #71, `EG-17` and `EG-18` by #84, `EG-31` and
 `EG-32` by #85, `EG-33`, `EG-34` and `EG-45` by #94, `EG-35` to `EG-43`, `EG-49` and `EG-50` by
-#114, `EG-44` by #124, `EG-46` by #94 and #125, and `EG-47` by #128. The others are open. The plan
-is in [README.md](./README.md). Each row names the tests a pull request adds to meet it.
+#114, `EG-44` by #124, `EG-46` by #94, #125, #274 and #282, and `EG-47` by #128. The others are
+open. The plan is in [README.md](./README.md). Each row names the tests a pull request adds to meet
+it.
 
 ## Scope
 

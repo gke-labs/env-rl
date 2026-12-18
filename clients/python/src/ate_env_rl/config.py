@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import MISSING, asdict, dataclass, field, fields
@@ -186,6 +187,36 @@ def validate_custom_fleet_labels(labels: Mapping[Any, Any], *, check_limits: boo
             raise ValidationError(
                 f"label {key!r} value is {len(val_bytes)} UTF-8 bytes; at most {_MAX_LABEL_VALUE_BYTES} bytes are allowed"
             )
+
+
+def _normalize_auth_token_file_path(
+    auth_token_file: Any, *, prefix: str = ""
+) -> str | None:
+    """Validate and normalize an ``auth_token_file`` argument to a plain ``str``."""
+    if auth_token_file is None:
+        return None
+    if not isinstance(auth_token_file, (str, os.PathLike)):
+        raise TypeError(
+            f"{prefix}auth_token_file must be a str or os.PathLike[str], "
+            f"not {type(auth_token_file).__name__}"
+        )
+    try:
+        path = os.fspath(auth_token_file)
+    except TypeError as e:
+        raise TypeError(
+            f"{prefix}auth_token_file must be a str or os.PathLike[str], "
+            f"not {type(auth_token_file).__name__}"
+        ) from e
+    if not isinstance(path, str):
+        raise TypeError(
+            f"{prefix}auth_token_file must be a str or os.PathLike[str], "
+            f"not {type(auth_token_file).__name__}"
+        )
+    if type(path) is not str:
+        path = str.__str__(path)
+    if not path:
+        raise ValueError(f"{prefix}auth_token_file must not be empty")
+    return path
 
 
 class SecretStr:
@@ -439,6 +470,7 @@ class FleetConfig:
     step_timeout_s: float = 120.0
     time_to_live_s: float | None = None
     auth_token: SecretStr | None = None
+    auth_token_file: str | None = None
 
     # Telemetry
     tracing: TracerConfig = field(default_factory=TracerConfig)
@@ -588,8 +620,18 @@ class FleetConfig:
             self, "time_to_live_s", validate_time_to_live_s(self.time_to_live_s, allow_none=True)
         )
 
+        if self.auth_token is not None and self.auth_token_file is not None:
+            raise ValidationError("Pass either auth_token or auth_token_file, not both")
+
         if self.auth_token is not None and not isinstance(self.auth_token, SecretStr):
             object.__setattr__(self, "auth_token", SecretStr(str(self.auth_token)))
+
+        if self.auth_token_file is not None:
+            try:
+                path = _normalize_auth_token_file_path(self.auth_token_file)
+            except (TypeError, ValueError) as e:
+                raise ValidationError(str(e)) from e
+            object.__setattr__(self, "auth_token_file", path)
 
         object.__setattr__(self, "tracing", _nested(TracerConfig, "tracing", self.tracing))
         object.__setattr__(

@@ -87,8 +87,9 @@ const (
 	// or fast-path check (FailedPrecondition; the message carries the control
 	// plane's crash reason or router error).
 	StartFailureCrashed = "crashed"
-	// StartFailureNoCapacity: no worker had room to run the environment for
-	// the whole WakeNoCapacityGrace (ResourceExhausted).
+	// StartFailureNoCapacity: for the whole WakeNoCapacityGrace, no worker
+	// had room to run the environment, or the environment was larger than
+	// every eligible worker (ResourceExhausted).
 	StartFailureNoCapacity = "no-capacity"
 )
 
@@ -97,6 +98,14 @@ const (
 // "no worker has room for the actor", in the 503 body that reaches a gRPC
 // caller as an Unavailable message.
 const routerNoCapacityText = "no worker has room for the actor"
+
+// routerActorDoesNotFitText is how Substrate v1.1.0 and newer describe a
+// resume of an actor that is larger than each eligible worker
+// (errActorDoesNotFit in cmd/ateapi/internal/controlapi/workflow_resume.go).
+// The control plane returns it as FailedPrecondition, and the router keeps
+// the description in its 503 body, as it does for routerNoCapacityText.
+// Substrate v1.0.0 answered routerNoCapacityText for that actor.
+const routerActorDoesNotFitText = "the actor is larger than every eligible worker"
 
 // routerAssignWorkerPrereqText is the substring emitted by Substrate v1.0.0's
 // control plane (cmd/ateapi/internal/controlapi/workflow_resume.go:251) and
@@ -135,9 +144,14 @@ func waitWithContext(ctx context.Context, d time.Duration) error {
 }
 
 // routerNoCapacity reports whether err is the router saying that no worker
-// has room for the actor.
+// has room for the actor: the fleet is full (routerNoCapacityText), or the
+// actor is larger than each eligible worker (routerActorDoesNotFitText).
 func routerNoCapacity(err error) bool {
-	return err != nil && strings.Contains(err.Error(), routerNoCapacityText)
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, routerNoCapacityText) || strings.Contains(msg, routerActorDoesNotFitText)
 }
 
 // routerActorCrashedText is the substring in Substrate's atenet router 503
@@ -259,9 +273,10 @@ const wakeProbeProcessID = "ate-env-wake-probe"
 // to CRASHED (or a router Unavailable carrying ACTOR_STATE_CRASHED when the
 // state read fails transiently; FailedPrecondition with the crash reason or
 // router error), and, when WakeNoCapacityGrace is set, a router that has
-// said for that long that no worker has room for the actor
-// (ResourceExhausted). Without the grace a fleet that is full waits the
-// whole WakeBudget, as capacity can come back.
+// said for that long that no worker has room for the actor, or that the
+// actor is larger than each eligible worker (routerNoCapacity;
+// ResourceExhausted). Without the grace both wait the whole WakeBudget, as
+// room, or a larger worker, can come.
 //
 // With Metrics set, a wait (a first probe that found the guest unreachable)
 // is observed in ate_env_api_wake_wait_seconds with its outcome, and the
@@ -309,9 +324,10 @@ func (s *Server) awaitWake(ctx context.Context, atespace, id string,
 		runningBudget = DefaultWakeRunningBudget
 	}
 	var runningSince time.Time // first attempt that saw the actor RUNNING
-	// When the first probe of the current run of no-room answers started:
-	// the router parks a probe for its parking budget before it answers
-	// no-room, so that wait counts toward the grace.
+	// When the first probe of the current run of no-capacity answers
+	// started: the router parks a probe for its parking budget before it
+	// answers no-room, so that wait counts toward the grace. The router
+	// does not park an actor that is larger than each eligible worker.
 	var noCapacitySince time.Time
 	lastStateText := ""    // the last state the control plane reported, for errors
 	loggedReadErr := false // a transient state-read error was logged

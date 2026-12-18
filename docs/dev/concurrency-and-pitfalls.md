@@ -74,7 +74,8 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   `codes.FailedPrecondition` (`routertls.RejectionAdvice`, no trailer), `CRASHED` returns
   `codes.FailedPrecondition` (`ActorStatus.Crash.Message` or router fallback,
   `ate-env-start-failure: crashed`), `DELETING` (or `NotFound` on the state read) returns
-  `codes.NotFound`, and `"no worker has room for the actor"` over `WakeNoCapacityGrace` while not
+  `codes.NotFound`, and `"no worker has room for the actor"` or
+  `"the actor is larger than every eligible worker"` (`WF-25`) over `WakeNoCapacityGrace` while not
   `RUNNING` (default `0` waits `WakeBudget`) returns `codes.ResourceExhausted`
   (`ate-env-start-failure: no-capacity`). Under `-reactive-wake`, a fast-path `Unavailable` runs a
   bounded read-only actor-state check (`fastPathUnavailableStateErr`, capped at `WakeStateReadCap`

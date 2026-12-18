@@ -190,6 +190,33 @@ with neither argument raises `ValueError`. An explicit argument wins over both
 variables. Pass `auth_token=""` (or `SecretStr("")`) to send no token even when
 either variable is set.
 
+`FleetConfig(auth_token_file=...)`, `SubstrateBackendDriver(..., auth_token_file=...)`,
+and all six reap, orphan-reap, and verify helpers (`reap_by_label`,
+`reap_by_label_async`, `reap_orphans`, `reap_orphans_async`, `verify_by_label`,
+`verify_by_label_async`) expose the same `auth_token_file` option with the same
+`CA-15` precedence and atomic-replace reload rules. `FleetConfig` normalizes
+`os.PathLike[str]` values via `os.fspath` without doing filesystem I/O at
+construction so configs serialize cleanly across processes. `SubstrateBackendDriver`
+validates and reads an explicit `auth_token_file` eagerly at construction when
+`client` is omitted, and forwards it to both main and TTL-renewal clients. The
+async reap and verify helpers reject `auth_token` or `auth_token_file` when
+combined with an existing `Client`.
+
+Integrations and custom callers can share the same resolver directly through
+`resolve_auth_token_source(*, auth_token=None, auth_token_file=None)` and
+`AuthTokenSource` (exported from `ate_env_rl` and `ate_env_rl.client`):
+
+```python
+from ate_env_rl import AuthTokenSource, resolve_auth_token_source
+
+source: AuthTokenSource | None = resolve_auth_token_source(auth_token_file="/var/run/secrets/token")
+if source is not None:
+    token = source()  # reloads on atomic replace; source.path is the str path (or None if static)
+```
+
+`AuthTokenSource` is thread-safe for file-backed reloads, redacts static and
+cached tokens in `repr` and `str`, and returns `self` from `copy.deepcopy`.
+
 An `https://` URL uses TLS with the system roots, and `host:port` or an
 `http://` URL is plaintext, as in the Go client and the CLI. For an
 `https://` URL, three variables, also read by the `ate-env` CLI, change the

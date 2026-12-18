@@ -1,8 +1,9 @@
 # Plan: Tunix integration
 
-Status: draft, checked against `env-rl` `main` at `3d004b3` plus the lost-sandbox work (#139: #194
-to #198, #228, checked 2026-12-17), and against `google/tunix` `main` at `60bf6fc` on 2026-12-08.
-The criteria are in [acceptance-criteria.md](./acceptance-criteria.md); issue #146.
+Status: draft, checked against `env-rl` `main` at `3d004b3` plus the crash-reason (#138: #160, #161,
+checked 2026-12-18) and lost-sandbox (#139: #194 to #198, #228, checked 2026-12-17) work, and
+against `google/tunix` `main` at `60bf6fc` on 2026-12-08. The criteria are in
+[acceptance-criteria.md](./acceptance-criteria.md); issue #146.
 
 ## 1. Goal
 
@@ -145,7 +146,7 @@ points at those.
 | A time to live that the fleet renews             | A hard-killed rollout worker leaves its environments behind                        | #132, fleet plan                                                                                                                                 |
 | Labels on an environment                         | A reap has to tell one run, and one worker, from another                           | API plan, on `main` (EM-4, EM-5). The fleet does not set them yet (#137).                                                                        |
 | Reap and verify by label, from any process       | The launcher cleans up after a dead worker while the run continues                 | #137, fleet plan                                                                                                                                 |
-| The crash reason on an environment               | A lost rollout is classified by the reason                                         | #138, API plan                                                                                                                                   |
+| The crash reason on an environment               | A lost rollout is classified by the reason                                         | API plan, on `main` (#138: `AE-20` to `AE-22`, `WF-15` to `WF-17`)                                                                               |
 | A lost sandbox raised as an infrastructure error | A lost sandbox must not enter a policy update as a failed command with reward 0    | On `main` (#139): R2E-Gym (`TX-11` to `TX-13`, `TX-32` to `TX-34`), fleet (`FL-58`), Harbor (`HB-48` to `HB-54`), OpenHands (`OH-15` to `OH-21`) |
 | A liveness check                                 | An episode must not continue on a dead or replaced sandbox                         | #140, API and fleet plans                                                                                                                        |
 | Fault tiers in the run report                    | A run reports its infra fault rate apart from the agent's failures                 | #141, telemetry plan                                                                                                                             |
@@ -190,7 +191,7 @@ before Tunix moves a pin.
 2. The tests of TX-28 to TX-31, for the keyword arguments that Tunix passes (#146).
 3. The time to live on the fleet (#132), then the reap by label (#137). The labels that the reap
    needs are on `main`.
-4. The crash reason (#138) and the liveness check (#140).
+4. The liveness check (#140).
 5. The fault tiers in the run report (#141).
 6. The Substrate backend merged in Tunix, and the recipe published there. Tunix also warms the
    deny-all pool of the grading environment, with a second `LookaheadWarmer` or with `warm_image`.
@@ -199,5 +200,6 @@ before Tunix moves a pin.
 7. The cluster runs of TX-14 to TX-18 (#146).
 8. The open asks of section 2.4 moved into the Harbor provider, one issue for each.
 
-The default egress policy and the lost-sandbox infrastructure error work (#139) are on `main`. What
-is left for egress is the operator's policy file on the cluster, and the run of TX-17.
+The default egress policy, the crash reason (#138), and the lost-sandbox infrastructure error work
+(#139) are on `main`. What is left for egress is the operator's policy file on the cluster, and the
+run of TX-17.

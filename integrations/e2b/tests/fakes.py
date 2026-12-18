@@ -503,9 +503,26 @@ def _proxy_handler(state: FakeAteEnv) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
+        def _body(self) -> bytes:
+            """The whole request body. A body that stays in the connection is
+            read as the next request, and the client gets a 400 for a request
+            that it sent correctly."""
+            if "chunked" not in (self.headers.get("Transfer-Encoding") or "").lower():
+                length = int(self.headers.get("Content-Length") or 0)
+                return self.rfile.read(length) if length else b""
+            body = b""
+            while True:
+                size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                if size == 0:
+                    break
+                body += self.rfile.read(size)
+                self.rfile.readline()  # the CRLF after the chunk
+            while self.rfile.readline() not in (b"\r\n", b"\n", b""):  # trailers
+                pass
+            return body
+
         def _serve(self) -> None:
-            length = int(self.headers.get("Content-Length") or 0)
-            body = self.rfile.read(length) if length else b""
+            body = self._body()
             env_id = self.headers.get("X-Env-Id", "")
             state.requests.append((self.command, self.path, env_id))
             state.header_values.extend(self.headers.values())

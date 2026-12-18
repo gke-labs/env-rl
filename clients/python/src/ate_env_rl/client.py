@@ -35,7 +35,7 @@ import grpc
 import grpc.aio
 
 from ._gen.ateenv.v1alpha import env_pb2, env_pb2_grpc, guest_pb2_grpc
-from .config import SecretStr, TracerConfig
+from .config import SecretStr, TracerConfig, _normalize_auth_token_file_path
 from .env import Env
 from .errors import SandboxProtocolError, map_rpc_error
 from .faults import FAULT_PHASE_BEFORE_EPISODE, FAULT_PHASE_DURING_EPISODE
@@ -83,7 +83,13 @@ from .types import (
     _warm_probe_from_pb,
 )
 
-__all__ = ["Client", "DEFAULT_ATESPACE", "tls_context_from_env"]
+__all__ = [
+    "AuthTokenSource",
+    "Client",
+    "DEFAULT_ATESPACE",
+    "resolve_auth_token_source",
+    "tls_context_from_env",
+]
 
 DEFAULT_ATESPACE = "ate-env"
 
@@ -136,6 +142,14 @@ _INT32_MAX = 2**31 - 1
 # ListEnvironments page of 4,096-byte crash reasons fits.
 _MAX_GRPC_RECV_BYTES = 32 * 1024 * 1024
 
+# The largest timeout the SDK accepts: 100 years of 365 days, which is
+# 3,153,600,000 seconds. The bound is fixed, so the same value passes or
+# fails on every day. grpc fails a call with DEADLINE_EXCEEDED, and does not
+# send it, when time.time() + timeout reaches 2**63 nanoseconds, which is
+# 11 April 2262 (measured with grpcio 1.85.0 and 1.86.0). 100 years stays
+# below that until 2162.
+_MAX_TIMEOUT_S = 100 * 365 * 24 * 60 * 60
+
 
 def _as_timedelta(value: float | timedelta) -> timedelta:
     """A duration argument, seconds or a timedelta, as a timedelta.
@@ -156,21 +170,48 @@ def _grpc_timeout(timeout: float | timedelta | None) -> float | None:
     """A ``timeout`` argument, seconds or a timedelta, as gRPC deadline seconds.
 
     None sets no deadline. A value that is neither a number nor a timedelta
-    is refused with TypeError, and a negative or NaN one with ValueError,
-    before any RPC, rather than failing inside grpc.
+    is refused with TypeError. A negative, NaN or infinite one is refused with
+    ValueError, and so is a number too large for a float. A finite one above
+    100 years (``_MAX_TIMEOUT_S``, 3,153,600,000 seconds) is refused with
+    ValueError too, and exactly 100 years is accepted. Each error is raised
+    before any RPC. grpc does not send a call whose timeout is infinite or
+    ends after 11 April 2262: it fails it with DEADLINE_EXCEEDED.
     """
     if timeout is None:
         return None
     if isinstance(timeout, timedelta):
         seconds = timeout.total_seconds()
     elif isinstance(timeout, numbers.Real) and not isinstance(timeout, bool):
-        seconds = float(timeout)
+        try:
+            seconds = float(timeout)
+        except OverflowError:
+            # The value is not printed: it can have thousands of digits.
+            raise ValueError(
+                "ate_env_rl: timeout must be a finite number of seconds, zero or more,"
+                " not a number that a float cannot hold"
+            ) from None
+        if seconds == 0 and timeout < 0:
+            # A negative number too small for a float becomes -0.0, and
+            # -0.0 < 0 is false. The value is not printed: it can have
+            # thousands of digits.
+            raise ValueError(
+                "ate_env_rl: timeout must be a finite number of seconds, zero or more,"
+                " not a negative number that a float rounds to zero"
+            )
     else:
         raise TypeError(
             f"ate_env_rl: timeout takes seconds or a timedelta, not {type(timeout).__name__}"
         )
-    if math.isnan(seconds) or seconds < 0:
-        raise ValueError(f"ate_env_rl: timeout must be zero or more seconds, not {timeout!r}")
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(
+            f"ate_env_rl: timeout must be a finite number of seconds, zero or more, not {timeout!r}"
+        )
+    if seconds > _MAX_TIMEOUT_S:
+        # The float is printed: the value itself can have thousands of digits.
+        raise ValueError(
+            f"ate_env_rl: timeout must be at most {_MAX_TIMEOUT_S} seconds (100 years),"
+            f" not {seconds!r} seconds"
+        )
     return seconds
 
 
@@ -232,13 +273,6 @@ _AUTH_TOKEN_ENV = "SUBSTRATE_ENV_AUTH_TOKEN"
 _AUTH_TOKEN_FILE_ENV = "SUBSTRATE_ENV_AUTH_TOKEN_FILE"
 
 
-def _static_token(token: str) -> Callable[[], str]:
-    def _get() -> str:
-        return token
-
-    return _get
-
-
 class _TokenFile:
     """Reads a bearer token from a file and reloads it when its stat changes.
 
@@ -259,27 +293,29 @@ class _TokenFile:
         self._stat: tuple[int, int, int, int] | None = None
         self.get()
 
+    def __repr__(self) -> str:
+        return f"_TokenFile(path={self._path!r})"
+
     @staticmethod
     def _key(st: os.stat_result) -> tuple[int, int, int, int]:
         return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
     def get(self) -> str:
-        try:
-            st = os.stat(self._path)
-        except OSError as e:
-            with self._lock:
+        with self._lock:
+            try:
+                st = os.stat(self._path)
+            except (OSError, ValueError) as e:
                 self._cached = None
                 self._stat = None
-            raise ValueError(f"ate_env_rl: reading {self._source} {self._path}: {e}") from e
-        key = self._key(st)
-        with self._lock:
+                raise ValueError(f"ate_env_rl: reading {self._source} {self._path}: {e}") from e
+            key = self._key(st)
             if self._stat == key and self._cached is not None:
                 return self._cached
             try:
                 with open(self._path, encoding="utf-8") as f:
                     open_key = self._key(os.fstat(f.fileno()))
                     token = f.read().strip()
-            except (OSError, UnicodeDecodeError) as e:
+            except (OSError, ValueError) as e:
                 self._cached = None
                 self._stat = None
                 raise ValueError(f"ate_env_rl: reading {self._source} {self._path}: {e}") from e
@@ -297,6 +333,69 @@ class _TokenFile:
             self._cached = token
             self._stat = open_key
             return token
+
+
+class AuthTokenSource:
+    """Resolved bearer token source returned by :func:`resolve_auth_token_source`.
+
+    Calling an instance returns the current bearer token. File-backed sources
+    expose the normalized ``str`` path on :attr:`path` and reload the file
+    thread-safely when ``(st_dev, st_ino, st_mtime_ns, st_size)`` changes.
+    Static sources have ``path is None``.
+
+    ``repr`` and ``str`` redact both static and cached tokens, and
+    ``copy.deepcopy`` returns ``self`` so callers can copy models holding a
+    file-backed source without pickling its lock.
+    """
+
+    __slots__ = ("_static", "_file")
+
+    def __init__(
+        self,
+        *,
+        _static: str | None = None,
+        _file: _TokenFile | None = None,
+    ) -> None:
+        if (_static is None) == (_file is None):
+            raise ValueError(
+                "ate_env_rl: construct AuthTokenSource via resolve_auth_token_source()"
+            )
+        self._static = _static
+        self._file = _file
+
+    @classmethod
+    def _from_static(cls, token: str) -> AuthTokenSource:
+        return cls(_static=token)
+
+    @classmethod
+    def _from_file(cls, token_file: _TokenFile) -> AuthTokenSource:
+        return cls(_file=token_file)
+
+    @property
+    def path(self) -> str | None:
+        """Normalized file path for a file-backed source, or ``None`` when static."""
+        return self._file._path if self._file is not None else None
+
+    def __call__(self) -> str:
+        """Return the current bearer token, reloading from disk when its stat changed."""
+        if self._file is not None:
+            return self._file.get()
+        assert self._static is not None
+        return self._static
+
+    def __repr__(self) -> str:
+        if self._file is not None:
+            return f"AuthTokenSource(path={self._file._path!r})"
+        return "AuthTokenSource(token='**********')"
+
+    def __str__(self) -> str:
+        return repr(self)
+
+    def __copy__(self) -> AuthTokenSource:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> AuthTokenSource:
+        return self
 
 
 def _auth_token_type_name(value: object) -> str:
@@ -318,39 +417,49 @@ def _unwrap_auth_token(auth_token: str | SecretStr | None) -> str | None:
                 "ate_env_rl: auth_token.get_secret_value() must return a str, "
                 f"not {_auth_token_type_name(unwrapped)}"
             )
-        return unwrapped
+        return unwrapped if type(unwrapped) is str else str.__str__(unwrapped)
     if not isinstance(auth_token, str):
         raise TypeError(
             "ate_env_rl: auth_token must be a str or ate_env_rl.config.SecretStr, "
             f"not {_auth_token_type_name(auth_token)}"
         )
-    return auth_token
+    return auth_token if type(auth_token) is str else str.__str__(auth_token)
 
 
-def _resolve_auth_token_source(
-    auth_token: str | SecretStr | None,
+def _normalize_auth_token_file(
     auth_token_file: str | os.PathLike[str] | None,
-) -> Callable[[], str] | None:
+) -> str | None:
+    return _normalize_auth_token_file_path(auth_token_file, prefix="ate_env_rl: ")
+
+
+def resolve_auth_token_source(
+    *,
+    auth_token: str | SecretStr | None = None,
+    auth_token_file: str | os.PathLike[str] | None = None,
+) -> AuthTokenSource | None:
+    """Resolve explicit auth arguments or ``SUBSTRATE_ENV_AUTH_TOKEN*`` into a token source.
+
+    Passing both ``auth_token`` and ``auth_token_file`` as non-``None`` raises
+    ``ValueError`` before type checks. An explicit ``auth_token`` unwraps
+    ``ate_env_rl.config.SecretStr`` (returning ``None`` for ``""`` or
+    ``SecretStr("")`` to opt out of environment fallback) and keeps plain
+    ``str`` values verbatim. An explicit ``auth_token_file`` accepts ``str`` or
+    ``os.PathLike[str]``, rejects ``""``, and validates and reads the trimmed
+    file immediately.
+
+    When both arguments are ``None``, this reads stripped
+    ``SUBSTRATE_ENV_AUTH_TOKEN`` and ``SUBSTRATE_ENV_AUTH_TOKEN_FILE`` (raising
+    ``ValueError`` if both are non-empty) and returns ``None`` when both are
+    unset or whitespace-only.
+    """
     if auth_token is not None and auth_token_file is not None:
         raise ValueError("ate_env_rl: pass either auth_token or auth_token_file, not both")
     token = _unwrap_auth_token(auth_token)
     if token is not None:
-        return _static_token(token) if token else None
-    if auth_token_file is not None:
-        if not isinstance(auth_token_file, (str, os.PathLike)):
-            raise TypeError(
-                "ate_env_rl: auth_token_file must be a str or os.PathLike[str], "
-                f"not {type(auth_token_file).__name__}"
-            )
-        path = os.fspath(auth_token_file)
-        if not isinstance(path, str):
-            raise TypeError(
-                "ate_env_rl: auth_token_file must be a str or os.PathLike[str], "
-                f"not {type(auth_token_file).__name__}"
-            )
-        if not path:
-            raise ValueError("ate_env_rl: auth_token_file must not be empty")
-        return _TokenFile(path, source="auth_token_file").get
+        return AuthTokenSource._from_static(token) if token else None
+    path = _normalize_auth_token_file(auth_token_file)
+    if path is not None:
+        return AuthTokenSource._from_file(_TokenFile(path, source="auth_token_file"))
     # Secrets often end in a newline, which gRPC refuses in metadata.
     env_token = os.environ.get(_AUTH_TOKEN_ENV, "").strip()
     env_token_file = os.environ.get(_AUTH_TOKEN_FILE_ENV, "").strip()
@@ -359,13 +468,15 @@ def _resolve_auth_token_source(
             f"ate_env_rl: {_AUTH_TOKEN_ENV} and {_AUTH_TOKEN_FILE_ENV} cannot both be set"
         )
     if env_token_file:
-        return _TokenFile(env_token_file, source=_AUTH_TOKEN_FILE_ENV).get
+        return AuthTokenSource._from_file(
+            _TokenFile(env_token_file, source=_AUTH_TOKEN_FILE_ENV)
+        )
     if env_token:
         if any(ord(c) < 0x20 or ord(c) >= 0x7F for c in env_token):
             raise ValueError(
                 f"ate_env_rl: {_AUTH_TOKEN_ENV} contains a control or non-ASCII character"
             )
-        return _static_token(env_token)
+        return AuthTokenSource._from_static(env_token)
     return None
 
 
@@ -594,7 +705,7 @@ def _auth_interceptors(token: str | Callable[[], str]) -> list[grpc.aio.ClientIn
     # grpc.aio.Channel.__init__ dispatches each interceptor with if/elif across
     # the four base classes, so a single multi-inheritance instance only
     # registers for UnaryUnary. Separate instances cover all four call shapes.
-    source = _static_token(token) if isinstance(token, str) else token
+    source = AuthTokenSource._from_static(token) if isinstance(token, str) else token
     return [
         _UnaryUnaryAuthInterceptor(source),
         _UnaryStreamAuthInterceptor(source),
@@ -705,7 +816,9 @@ class Client:
         logged no-op without it.
         """
         self.endpoint = endpoint
-        self._auth_token_source = _resolve_auth_token_source(auth_token, auth_token_file)
+        self._auth_token_source = resolve_auth_token_source(
+            auth_token=auth_token, auth_token_file=auth_token_file
+        )
         self.tracer_config = tracer_config or TracerConfig()
         self.tracer = tracer_from_config(self.tracer_config)
         if channel is not None and credentials is not None:
@@ -1237,9 +1350,10 @@ class Client:
         for the feature ``egress_policy_wait`` first.
 
         ``timeout`` (seconds or a ``timedelta``) is the gRPC deadline of the
-        call. None, the default, sets none. A negative or NaN value is
-        ``ValueError`` and a value of another type is ``TypeError``, before
-        any RPC.
+        call. None, the default, sets none. A negative, NaN or infinite value,
+        a number too large for a float, or a value above 100 years
+        (3,153,600,000 seconds) is ``ValueError`` and a value of another type
+        is ``TypeError``, before any RPC.
 
         A rule Substrate would refuse is ``InvalidArgumentError`` and changes
         nothing, and an environment that does not exist is

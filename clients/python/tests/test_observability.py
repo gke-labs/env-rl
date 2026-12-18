@@ -20,6 +20,7 @@ Prometheus tests skip cleanly in a venv without the metrics extra.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import importlib
 import json
 import logging
@@ -28,6 +29,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import types
 import urllib.request
 
 import pytest
@@ -2069,6 +2071,8 @@ _OUTCOME_KINDS = (
     "t1_rpc_unimplemented",
     "t1_unavail_deadline_status",
     "t1_unavail",
+    "t1_lost_deadline_status",
+    "t1_lost_unavail",
     "t1_preflight",
     "t1_protocol",
     "t1_non_sdk_value_error",
@@ -2095,6 +2099,11 @@ _OUTCOME_KINDS = (
     "t3_wake_resume_none",
     "t3_infra_other",
     "t3_unavail",
+    "t3_lost_crashed",
+    "t3_lost_deleted",
+    "t3_lost_unreachable",
+    "t3_lost_replaced",
+    "t3_lost_restarted",
     "t3_protocol",
     "t3_rpc_unavail",
     "t3_rpc_internal",
@@ -2121,11 +2130,13 @@ _P25_EXPECTED_PAIRS: dict[str, tuple[str, str] | None] = {
     "t1_futures_timeout": ("tier1_before_episode", "create_timeout"),
     "t1_rpc_deadline": ("tier1_before_episode", "create_timeout"),
     "t1_unavail_deadline_status": ("tier1_before_episode", "create_timeout"),
+    "t1_lost_deadline_status": ("tier1_before_episode", "create_timeout"),
     # Row 9 & Row 10 (before_episode transport)
     "t1_start_cause_unavail_rpc": ("tier1_before_episode", "transport_error"),
     "t1_rpc_unavail": ("tier1_before_episode", "transport_error"),
     "t1_suspend_unavail_before": ("tier1_before_episode", "transport_error"),
     "t1_unavail": ("tier1_before_episode", "transport_error"),
+    "t1_lost_unavail": ("tier1_before_episode", "transport_error"),
     # Row 11 (before_episode catch-all)
     "t1_start_crashed_before": ("tier1_before_episode", "other"),
     "t1_rpc_resource_exhausted": ("tier1_before_episode", "other"),
@@ -2151,8 +2162,13 @@ _P25_EXPECTED_PAIRS: dict[str, tuple[str, str] | None] = {
     "t2_cancelled_before": ("tier2_policy", "nonzero_exit"),
     "t2_keyboard_interrupt": ("tier2_policy", "nonzero_exit"),
     "t2_keyboard_interrupt_before": ("tier2_policy", "nonzero_exit"),
-    # Rows 12, 13, 15 (tier 3 during_episode)
+    # Rows 12, 12a, 13, 15 (tier 3 during_episode)
     "t3_sandbox_crash": ("tier3_during_episode", "sandbox_crash"),
+    "t3_lost_crashed": ("tier3_during_episode", "sandbox_crash"),
+    "t3_lost_deleted": ("tier3_during_episode", "other"),
+    "t3_lost_unreachable": ("tier3_during_episode", "other"),
+    "t3_lost_replaced": ("tier3_during_episode", "other"),
+    "t3_lost_restarted": ("tier3_during_episode", "other"),
     "t3_wake_resume_none": ("tier3_during_episode", "wake_resume_failure"),
     "t3_infra_other": ("tier3_during_episode", "other"),
     "t3_unavail": ("tier3_during_episode", "other"),
@@ -2184,6 +2200,7 @@ def _build_p25_outcome(kind: str, msg: str) -> tuple[str, BaseException | None, 
         PermissionDeniedError,
         PreflightError,
         RpcError,
+        SandboxLostError,
         SandboxProtocolError,
         SandboxStartError,
         SandboxUnavailableError,
@@ -2239,6 +2256,24 @@ def _build_p25_outcome(kind: str, msg: str) -> tuple[str, BaseException | None, 
         return ("error", SandboxUnavailableError(msg, status="grpc DEADLINE_EXCEEDED"), "before_episode", "acquire")
     if kind == "t1_unavail":
         return ("error", SandboxUnavailableError(msg, status="grpc UNAVAILABLE"), "before_episode", "acquire")
+    if kind == "t1_lost_deadline_status":
+        return (
+            "error",
+            SandboxLostError(
+                msg, reason="crashed", status="grpc DEADLINE_EXCEEDED", crash_reason=msg
+            ),
+            "before_episode",
+            "acquire",
+        )
+    if kind == "t1_lost_unavail":
+        return (
+            "error",
+            SandboxLostError(
+                msg, reason="crashed", status="grpc UNAVAILABLE", crash_reason=msg
+            ),
+            "before_episode",
+            "acquire",
+        )
     if kind == "t1_preflight":
         return ("error", PreflightError(msg), "before_episode", "acquire")
     if kind == "t1_protocol":
@@ -2300,6 +2335,16 @@ def _build_p25_outcome(kind: str, msg: str) -> tuple[str, BaseException | None, 
     # Tier 3 (during_episode)
     if kind == "t3_sandbox_crash":
         return ("error", SandboxStartError(msg, reason=START_FAILURE_CRASHED), "during_episode", "exec")
+    if kind == "t3_lost_crashed":
+        return ("error", SandboxLostError(msg, reason="crashed", crash_reason=msg), "during_episode", "exec")
+    if kind == "t3_lost_deleted":
+        return ("error", SandboxLostError(msg, reason="deleted", crash_reason=msg), "during_episode", "exec")
+    if kind == "t3_lost_unreachable":
+        return ("error", SandboxLostError(msg, reason="unreachable", crash_reason=msg), "during_episode", "exec")
+    if kind == "t3_lost_replaced":
+        return ("error", SandboxLostError(msg, reason="replaced", crash_reason=msg), "during_episode", "exec")
+    if kind == "t3_lost_restarted":
+        return ("error", SandboxLostError(msg, reason="restarted", crash_reason=msg), "during_episode", "exec")
     if kind == "t3_wake_resume_none":
         return ("error", SandboxStartError(msg), "during_episode", "exec")
     if kind == "t3_infra_other":
@@ -2360,6 +2405,45 @@ _p25_outcome_st = st.tuples(
 )
 
 
+@contextlib.contextmanager
+def _isolated_client_faults_registry(prom):
+    """Enable ate_env_client_faults_total on a fresh CollectorRegistry and restore globals."""
+    prev_client_faults = client_metrics._CLIENT_FAULTS
+    prev_enabled = client_metrics._ENABLED
+    if prom is None:
+        try:
+            yield None
+        finally:
+            client_metrics._CLIENT_FAULTS = prev_client_faults
+            client_metrics._ENABLED = prev_enabled
+        return
+    client_reg = prom.CollectorRegistry()
+    client_metrics._CLIENT_FAULTS = prom.Counter(
+        "ate_env_client_faults_total",
+        "Client faults (isolated test)",
+        ["operation", "tier", "category"],
+        registry=client_reg,
+    )
+    client_metrics._ENABLED = True
+    try:
+        yield client_reg
+    finally:
+        client_metrics._CLIENT_FAULTS = prev_client_faults
+        client_metrics._ENABLED = prev_enabled
+
+
+def _collect_client_fault_counts(client_reg) -> dict[tuple[str, str, str], float]:
+    """Return {(operation, tier, category): total} from an isolated CollectorRegistry."""
+    counts: dict[tuple[str, str, str], float] = {}
+    for fam in client_reg.collect():
+        if fam.name == "ate_env_client_faults":
+            for s in fam.samples:
+                if s.name == "ate_env_client_faults_total":
+                    key = (s.labels["operation"], s.labels["tier"], s.labels["category"])
+                    counts[key] = counts.get(key, 0.0) + s.value
+    return counts
+
+
 @settings(max_examples=120, deadline=None)
 @given(
     outcomes=st.lists(_p25_outcome_st, min_size=0, max_size=100),
@@ -2403,6 +2487,22 @@ _p25_outcome_st = st.tuples(
     tier2_replacement="t2_cancelled_before",
     alt_suffix="alt",
 )
+@example(
+    # Exercise all seven FL-94 SandboxLostError outcome kinds together on every seed.
+    outcomes=[
+        ("t1_lost_deadline_status", "DEADLINE_EXCEEDED"),
+        ("t1_lost_unavail", "no capacity"),
+        ("t3_lost_crashed", "oom"),
+        ("t3_lost_deleted", "crashed"),
+        ("t3_lost_unreachable", "crashed"),
+        ("t3_lost_replaced", "crashed"),
+        ("t3_lost_restarted", "crashed"),
+    ],
+    target_rate=0.02,
+    target_mode="random",
+    tier2_replacement="t2_cmd_exit1",
+    alt_suffix="alt",
+)
 def test_fault_tier_accounting_properties_ac27(
     outcomes, target_rate, target_mode, tier2_replacement, alt_suffix
 ):
@@ -2418,6 +2518,7 @@ def test_fault_tier_accounting_properties_ac27(
     from ate_env_rl.telemetry import tracing as client_tracing
 
     assert set(_P25_EXPECTED_PAIRS) == set(_OUTCOME_KINDS)
+    assert PERMITTED_FAULT_PAIRS == _FL94_GO_PERMITTED_PAIRS
     assert {
         _build_p25_outcome(k, "")[3]
         for k in _OUTCOME_KINDS
@@ -2455,20 +2556,9 @@ def test_fault_tier_accounting_properties_ac27(
     )
     obs.tracer = tracer
 
-    prev_client_faults = client_metrics._CLIENT_FAULTS
-    prev_enabled = client_metrics._ENABLED
-    client_reg = None
-    if prom is not None:
-        client_reg = prom.CollectorRegistry()
-        client_metrics._CLIENT_FAULTS = prom.Counter(
-            "ate_env_client_faults_total",
-            "Client faults (P-25 isolated)",
-            ["operation", "tier", "category"],
-            registry=client_reg,
-        )
-        client_metrics._ENABLED = True
-
-    try:
+    orig_client_faults = client_metrics._CLIENT_FAULTS
+    orig_enabled = client_metrics._ENABLED
+    with _isolated_client_faults_registry(prom) as client_reg:
         # AC-27.1: phase=None with exc always raises ValueError with zero side effects.
         with obs.run("p25", backend="mock") as rep:
             with pytest.raises(ValueError, match="phase"):
@@ -2530,7 +2620,7 @@ def test_fault_tier_accounting_properties_ac27(
                     pair_b = classify_fault(exc_b, phase)
                     assert pair_a == expected_pair, (kind, phase, pair_a, expected_pair)
                     assert pair_b == expected_pair
-                    assert pair_a in PERMITTED_FAULT_PAIRS
+                    assert pair_a in _FL94_GO_PERMITTED_PAIRS
                     if expected_pair[0] == FAULT_TIER_BEFORE_EPISODE:
                         expected_t1 += 1
                     elif expected_pair[0] == FAULT_TIER_POLICY:
@@ -2615,10 +2705,12 @@ def test_fault_tier_accounting_properties_ac27(
         assert fc == alt_fc
 
         # 6. Closed Go pairs, oracle counts & detail omission/allowlist on RunReport
+        assert [(c["tier"], c["category"]) for c in fc["categories"]] == sorted(expected_pair_counts)
+        assert all(c["dropped"] > 0 for c in fc["categories"])
         assert sum(c["dropped"] for c in fc["categories"]) == tier_sum
         assert {(c["tier"], c["category"]): c["dropped"] for c in fc["categories"]} == expected_pair_counts
         for cat in fc["categories"]:
-            assert (cat["tier"], cat["category"]) in PERMITTED_FAULT_PAIRS
+            assert (cat["tier"], cat["category"]) in _FL94_GO_PERMITTED_PAIRS
             if cat["tier"] == FAULT_TIER_POLICY:
                 assert "example_err" not in cat
             elif "example_err" in cat:
@@ -2635,7 +2727,7 @@ def test_fault_tier_accounting_properties_ac27(
                     for s in fam.samples:
                         if s.name == "ate_env_fleet_faults_total":
                             pair = (s.labels["tier"], s.labels["category"])
-                            assert pair in PERMITTED_FAULT_PAIRS
+                            assert pair in _FL94_GO_PERMITTED_PAIRS
                             fleet_counts[pair] = fleet_counts.get(pair, 0.0) + s.value
             fleet_total = sum(fleet_counts.values())
             assert fleet_counts == {k: float(v) for k, v in expected_pair_counts.items()}
@@ -2651,16 +2743,10 @@ def test_fault_tier_accounting_properties_ac27(
             else:
                 assert fleet_total < err_c + can_c
 
-            client_counts: dict[tuple[str, str, str], float] = {}
-            for fam in client_reg.collect():
-                if fam.name == "ate_env_client_faults":
-                    for s in fam.samples:
-                        if s.name == "ate_env_client_faults_total":
-                            assert s.labels["operation"] in client_metrics.CLIENT_FAULT_OPERATIONS
-                            pair = (s.labels["tier"], s.labels["category"])
-                            assert pair in PERMITTED_FAULT_PAIRS
-                            key = (s.labels["operation"], pair[0], pair[1])
-                            client_counts[key] = client_counts.get(key, 0.0) + s.value
+            client_counts = _collect_client_fault_counts(client_reg)
+            for op, tier, cat in client_counts:
+                assert op in client_metrics.CLIENT_FAULT_OPERATIONS
+                assert (tier, cat) in _FL94_GO_PERMITTED_PAIRS
             client_total = sum(client_counts.values())
             assert client_counts == {k: float(v) for k, v in expected_client_counts.items()}
             assert client_total == tier_sum
@@ -2674,7 +2760,7 @@ def test_fault_tier_accounting_properties_ac27(
                 attrs = dict(sp.attributes)
                 pair = (attrs["ate_env.fault.tier"], attrs["ate_env.fault.category"])
                 observed_span_pairs.append(pair)
-                assert pair in PERMITTED_FAULT_PAIRS
+                assert pair in _FL94_GO_PERMITTED_PAIRS
                 if pair[0] == FAULT_TIER_POLICY:
                     assert "ate_env.fault.detail" not in attrs
                 else:
@@ -2684,9 +2770,9 @@ def test_fault_tier_accounting_properties_ac27(
                     for s in sentinels:
                         assert s not in detail
             assert observed_span_pairs == expected_span_pairs
-    finally:
-        client_metrics._CLIENT_FAULTS = prev_client_faults
-        client_metrics._ENABLED = prev_enabled
+
+    assert client_metrics._CLIENT_FAULTS is orig_client_faults
+    assert client_metrics._ENABLED is orig_enabled
 
 
 def test_fl94_classify_fault_sandbox_lost():
@@ -2783,3 +2869,889 @@ def test_fl94_fault_detail_keeps_reason():
         detail = format_fault_detail(exc, "tier3_during_episode")
         assert detail == "SandboxLostError", bad_reason
         assert secret not in detail
+
+
+# --- Hypothesis property-based tests for SandboxLostError (FL-94) ---------- #
+
+# Independent literal copy of Go's 13 permitted (tier, category) pairs from
+# internal/benchmarking/schema/report.go and ClassifyEventFault in
+# internal/benchmarking/swebench/faults.go. The FL-94 oracle checks against this
+# literal set directly rather than trusting PERMITTED_FAULT_PAIRS.
+_FL94_GO_PERMITTED_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("tier1_before_episode", "create_timeout"),
+        ("tier1_before_episode", "no_capacity"),
+        ("tier1_before_episode", "image_pull_unpack"),
+        ("tier1_before_episode", "transport_error"),
+        ("tier1_before_episode", "other"),
+        ("tier2_policy", "nonzero_exit"),
+        ("tier2_policy", "command_timeout"),
+        ("tier2_policy", "guest_oom"),
+        ("tier3_during_episode", "wake_resume_failure"),
+        ("tier3_during_episode", "sandbox_crash"),
+        ("tier3_during_episode", "snapshot_restore_failure"),
+        ("tier3_during_episode", "eviction_preemption"),
+        ("tier3_during_episode", "other"),
+    }
+)
+_FL94_VALID_REASONS = ("crashed", "deleted", "unreachable", "replaced", "restarted")
+# Independent literal copy of all 17 gRPC status code names.
+_FL94_GRPC_CODE_NAMES: tuple[str, ...] = (
+    "OK",
+    "CANCELLED",
+    "UNKNOWN",
+    "INVALID_ARGUMENT",
+    "DEADLINE_EXCEEDED",
+    "NOT_FOUND",
+    "ALREADY_EXISTS",
+    "PERMISSION_DENIED",
+    "RESOURCE_EXHAUSTED",
+    "FAILED_PRECONDITION",
+    "ABORTED",
+    "OUT_OF_RANGE",
+    "UNIMPLEMENTED",
+    "INTERNAL",
+    "UNAVAILABLE",
+    "DATA_LOSS",
+    "UNAUTHENTICATED",
+)
+# Independent literal copy of all 18 allowlisted status strings in faults.py.
+_FL94_ALLOWED_STATUSES: tuple[str, ...] = tuple(
+    f"grpc {name}" for name in _FL94_GRPC_CODE_NAMES
+) + ("grpc RpcError",)
+_FL94_ALLOWED_STATUS_SET: frozenset[str] = frozenset(_FL94_ALLOWED_STATUSES)
+_FL94_OPERATIONS = ("acquire", "exec", "read_file", "write_file")
+_FL94_MISLEADING_TEXT = _MISLEADING_FRAGMENTS + (
+    "no capacity",
+    "DEADLINE_EXCEEDED",
+    "crashed",
+    "oom",
+)
+_FL94_INVALID_REASON_KINDS = (
+    "none",
+    "int",
+    "object",
+    "list",
+    "str_subclass_crashed",
+    "str_subclass_deleted",
+    "no_capacity",
+    "trailing_space_crashed",
+    "leading_space_crashed",
+    "upper_crashed",
+    "newline_crashed",
+    "empty",
+    "random_secret",
+)
+_FL94_INVALID_STATUS_KINDS = (
+    "none",
+    "bare_deadline",
+    "trailing_space_deadline",
+    "leading_space_deadline",
+    "lower_grpc_deadline",
+    "str_subclass_unavail",
+    "str_subclass_deadline",
+    "int_status",
+    "list_status",
+    "object_status",
+    "random_secret",
+)
+_FL94_OTHER_CAUSE_KINDS = (
+    "none",
+    "timeout",
+    "rpc_none_code",
+    "rpc_str_code",
+    "rpc_leaking_str_code",
+    "rpc_fake_enum_code",
+    "start_no_capacity",
+    "perm_denied",
+    "invalid_arg",
+    "failed_precond",
+)
+_FL94_CLASSIFICATION_CAUSE_SPECS: tuple[tuple[str, str], ...] = tuple(
+    ("rpc_code", code) for code in _FL94_GRPC_CODE_NAMES
+) + tuple(("other", kind) for kind in _FL94_OTHER_CAUSE_KINDS)
+_FL94_REDACTION_CAUSE_SPECS: tuple[tuple[str, str], ...] = (
+    _FL94_CLASSIFICATION_CAUSE_SPECS
+    + tuple(
+        ("other", kind)
+        for kind in (
+            "len_199",
+            "len_200",
+            "len_201",
+            "len_240",
+            "newline_name",
+            "whitespace_name",
+            "implicit_context",
+        )
+    )
+)
+
+
+class _FL94LeakingStr(str):
+    """str subclass equal to its base string whose formatting exposes a secret token."""
+
+    def __new__(cls, value: str, secret: str):
+        obj = super().__new__(cls, value)
+        obj._secret = secret  # type: ignore[attr-defined]
+        return obj
+
+    def __format__(self, spec: str) -> str:
+        return f"LEAK_{self._secret}"  # type: ignore[attr-defined]
+
+    def __str__(self) -> str:
+        return f"LEAK_{self._secret}"  # type: ignore[attr-defined]
+
+    def __repr__(self) -> str:
+        return f"LEAK_{self._secret}"  # type: ignore[attr-defined]
+
+
+class _FL94SecretObject:
+    """Non-str object whose string forms expose a secret token."""
+
+    def __init__(self, secret: str) -> None:
+        self._secret = secret
+
+    def __str__(self) -> str:
+        return self._secret
+
+    def __repr__(self) -> str:
+        return self._secret
+
+
+_FL94_SIZED_CAUSE_CLASSES: dict[int, type[Exception]] = {}
+_FL94NewlineCauseError = type("FL94Line1\nLine2\rError", (Exception,), {})
+_FL94WhitespaceCauseError = type(" \n\t ", (Exception,), {})
+
+
+def _build_fl94_sized_cause(
+    target_len: int, base_parts: list[str], cause_msg: str
+) -> Exception:
+    prefix = (
+        f"SandboxLostError({', '.join(base_parts)}, cause="
+        if base_parts
+        else "SandboxLostError(cause="
+    )
+    name_len = target_len - len(prefix) - 1
+    cls = _FL94_SIZED_CAUSE_CLASSES.get(name_len)
+    if cls is None:
+        pad = name_len - len("FL94CauseError")
+        assert pad >= 1, (target_len, len(prefix), name_len)
+        cls = type(f"FL94Cause{'X' * pad}Error", (Exception,), {})
+        _FL94_SIZED_CAUSE_CLASSES[name_len] = cls
+    return cls(cause_msg)
+
+
+def _build_fl94_reason(group: str, kind: str, secret: str, noise: str):
+    if group == "valid":
+        return kind
+    if kind == "none":
+        return None
+    if kind == "int":
+        return 123
+    if kind == "object":
+        return _FL94SecretObject(secret)
+    if kind == "list":
+        return [secret]
+    if kind == "str_subclass_crashed":
+        return _FL94LeakingStr("crashed", secret)
+    if kind == "str_subclass_deleted":
+        return _FL94LeakingStr("deleted", secret)
+    if kind == "no_capacity":
+        return "no-capacity"
+    if kind == "trailing_space_crashed":
+        return "crashed "
+    if kind == "leading_space_crashed":
+        return " crashed"
+    if kind == "upper_crashed":
+        return "CRASHED"
+    if kind == "newline_crashed":
+        return "crashed\nx"
+    if kind == "empty":
+        return ""
+    if kind == "random_secret":
+        return f"bad_{secret}_{noise}"
+    raise AssertionError(f"unexpected reason kind: {kind}")
+
+
+def _build_fl94_status(group: str, kind: str, secret: str, noise: str):
+    if group == "allowed":
+        return kind
+    if kind == "none":
+        return None
+    if kind == "bare_deadline":
+        return "DEADLINE_EXCEEDED"
+    if kind == "trailing_space_deadline":
+        return "grpc DEADLINE_EXCEEDED "
+    if kind == "leading_space_deadline":
+        return " grpc DEADLINE_EXCEEDED"
+    if kind == "lower_grpc_deadline":
+        return "grpc deadline_exceeded"
+    if kind == "str_subclass_unavail":
+        return _FL94LeakingStr("grpc UNAVAILABLE", secret)
+    if kind == "str_subclass_deadline":
+        return _FL94LeakingStr("grpc DEADLINE_EXCEEDED", secret)
+    if kind == "int_status":
+        return 123
+    if kind == "list_status":
+        return [secret]
+    if kind == "object_status":
+        return _FL94SecretObject(secret)
+    if kind == "random_secret":
+        return f"grpc {secret}_{noise}"
+    raise AssertionError(f"unexpected status kind: {kind}")
+
+
+def _build_fl94_cause(
+    group: str,
+    kind: str,
+    cause_msg: str,
+    secret: str,
+    base_parts: list[str] | None = None,
+) -> tuple[BaseException | None, BaseException | None]:
+    """Return ``(explicit_cause, implicit_context)`` for a generated cause spec."""
+    import grpc
+
+    from ate_env_rl.errors import (
+        FailedPreconditionError,
+        InvalidArgumentError,
+        PermissionDeniedError,
+        RpcError,
+        SandboxStartError,
+    )
+
+    if group == "rpc_code":
+        return RpcError(cause_msg, getattr(grpc.StatusCode, kind)), None
+    if kind == "none":
+        return None, None
+    if kind == "timeout":
+        return TimeoutError(cause_msg), None
+    if kind == "rpc_none_code":
+        return RpcError(cause_msg, None), None
+    if kind == "rpc_str_code":
+        return RpcError(cause_msg, f"BAD_{secret}"), None  # type: ignore[arg-type]
+    if kind == "rpc_leaking_str_code":
+        return RpcError(cause_msg, _FL94LeakingStr("UNAVAILABLE", secret)), None  # type: ignore[arg-type]
+    if kind == "rpc_fake_enum_code":
+        return RpcError(cause_msg, types.SimpleNamespace(name=secret)), None  # type: ignore[arg-type]
+    if kind == "start_no_capacity":
+        return SandboxStartError(cause_msg, reason="no-capacity"), None
+    if kind == "perm_denied":
+        return PermissionDeniedError(cause_msg), None
+    if kind == "invalid_arg":
+        return InvalidArgumentError(cause_msg), None
+    if kind == "failed_precond":
+        return FailedPreconditionError(cause_msg), None
+    if kind in ("len_199", "len_200", "len_201", "len_240"):
+        target_len = int(kind.removeprefix("len_"))
+        return _build_fl94_sized_cause(target_len, base_parts or [], cause_msg), None
+    if kind == "newline_name":
+        return _FL94NewlineCauseError(cause_msg), None
+    if kind == "whitespace_name":
+        return _FL94WhitespaceCauseError(cause_msg), None
+    if kind == "implicit_context":
+        return None, RuntimeError(cause_msg)
+    raise AssertionError(f"unexpected cause spec: {(group, kind)!r}")
+
+
+def _fl94_expected_pair(phase: str, reason: object, status: object) -> tuple[str, str]:
+    """Independent FL-94 oracle; matches classify_fault's == comparisons."""
+    if phase == "before_episode":
+        if status == "grpc DEADLINE_EXCEEDED":
+            return ("tier1_before_episode", "create_timeout")
+        return ("tier1_before_episode", "transport_error")
+    if reason == "crashed":
+        return ("tier3_during_episode", "sandbox_crash")
+    return ("tier3_during_episode", "other")
+
+
+_fl94_reason_spec_st = st.one_of(
+    st.tuples(st.just("valid"), st.sampled_from(_FL94_VALID_REASONS)),
+    st.tuples(st.just("invalid"), st.sampled_from(_FL94_INVALID_REASON_KINDS)),
+)
+_FL94_REDACTION_REASON_SPECS: tuple[tuple[str, str], ...] = tuple(
+    ("valid", r) for r in _FL94_VALID_REASONS
+) + tuple(("invalid", r) for r in _FL94_INVALID_REASON_KINDS)
+_fl94_status_spec_st = st.one_of(
+    st.just(("allowed", "grpc DEADLINE_EXCEEDED")),
+    st.tuples(st.just("allowed"), st.sampled_from(_FL94_ALLOWED_STATUSES)),
+    st.tuples(st.just("invalid"), st.sampled_from(_FL94_INVALID_STATUS_KINDS)),
+)
+_FL94_REDACTION_STATUS_SPECS: tuple[tuple[str, str], ...] = tuple(
+    ("allowed", s) for s in _FL94_ALLOWED_STATUSES
+) + tuple(("invalid", s) for s in _FL94_INVALID_STATUS_KINDS)
+# Put st.text first so Hypothesis shrinks counterexample noise toward "".
+_fl94_noise_st = st.one_of(
+    st.text(min_size=0, max_size=24),
+    st.sampled_from(_FL94_MISLEADING_TEXT),
+)
+_fl94_hex48_st = st.integers(min_value=0, max_value=0xFFFFFFFFFFFF)
+_fl94_event_st = st.tuples(
+    st.sampled_from(("before_episode", "during_episode")),
+    st.sampled_from(_FL94_OPERATIONS),
+    _fl94_reason_spec_st,
+    _fl94_status_spec_st,
+    st.sampled_from(_FL94_CLASSIFICATION_CAUSE_SPECS),
+    _fl94_noise_st,
+    _fl94_noise_st,
+    _fl94_hex48_st,
+)
+
+
+@settings(max_examples=500, deadline=None)
+@given(events=st.lists(_fl94_event_st, min_size=1, max_size=12))
+@example(
+    events=[
+        (
+            "during_episode",
+            "exec",
+            ("invalid", "str_subclass_crashed"),
+            ("allowed", "grpc UNAVAILABLE"),
+            ("other", "none"),
+            "crashed",
+            "oom",
+            1,
+        ),
+        (
+            "before_episode",
+            "acquire",
+            ("valid", "crashed"),
+            ("invalid", "trailing_space_deadline"),
+            ("other", "none"),
+            "DEADLINE_EXCEEDED",
+            "oom",
+            2,
+        ),
+        (
+            "during_episode",
+            "exec",
+            ("invalid", "no_capacity"),
+            ("invalid", "list_status"),
+            ("other", "rpc_str_code"),
+            "no capacity",
+            "oom",
+            3,
+        ),
+        (
+            "during_episode",
+            "exec",
+            ("invalid", "trailing_space_crashed"),
+            ("invalid", "object_status"),
+            ("other", "rpc_fake_enum_code"),
+            "crashed",
+            "oom",
+            4,
+        ),
+        (
+            "before_episode",
+            "acquire",
+            ("valid", "crashed"),
+            ("invalid", "leading_space_deadline"),
+            ("other", "rpc_leaking_str_code"),
+            "DEADLINE_EXCEEDED",
+            "oom",
+            5,
+        ),
+        (
+            "before_episode",
+            "acquire",
+            ("invalid", "leading_space_crashed"),
+            ("invalid", "lower_grpc_deadline"),
+            ("rpc_code", "DEADLINE_EXCEEDED"),
+            "DEADLINE_EXCEEDED",
+            "oom",
+            6,
+        ),
+    ]
+)
+def test_fl94_prop_sandbox_lost_classification(events):
+    """FL-94: SandboxLostError classification and exact count parity across RunReport and metrics.
+
+    Verifies isolated CollectorRegistry increments and global restoration when
+    prometheus_client is installed, and verifies a clean no-op without it.
+    """
+    from ate_env_rl.errors import SandboxLostError
+    from ate_env_rl.faults import (
+        PERMITTED_FAULT_PAIRS,
+        classify_fault,
+        format_fault_detail,
+    )
+
+    assert len(_FL94_GO_PERMITTED_PAIRS) == 13
+    assert PERMITTED_FAULT_PAIRS == _FL94_GO_PERMITTED_PAIRS
+
+    try:
+        import prometheus_client as prom
+    except ImportError:
+        prom = None
+
+    orig_client_faults = client_metrics._CLIENT_FAULTS
+    orig_enabled = client_metrics._ENABLED
+    with _isolated_client_faults_registry(prom) as client_reg:
+        if client_reg is None:
+            assert "prometheus_client" not in sys.modules
+            assert not client_metrics.client_metrics_enabled()
+            assert client_metrics._CLIENT_FAULTS is None
+        else:
+            assert client_metrics.client_metrics_enabled() is True
+
+        rep = RunReport("fl94")
+        expected_pair_counts: dict[tuple[str, str], int] = {}
+        expected_first_examples: dict[tuple[str, str], str] = {}
+        expected_client_counts: dict[tuple[str, str, str], int] = {}
+        expected_t1 = 0
+        expected_t3 = 0
+        secrets: list[str] = []
+
+        for idx, (
+            phase,
+            op,
+            (r_group, r_kind),
+            (s_group, s_kind),
+            (c_group, c_kind),
+            msg_noise,
+            crash_noise,
+            tok_int,
+        ) in enumerate(events):
+            suffix = f"{idx}_{tok_int:012x}"
+            tok_msg = f"sec_msg_{suffix}"
+            tok_crash = f"sec_crash_{suffix}"
+            tok_sandbox = f"sec_sandbox_{suffix}"
+            tok_status = f"sec_status_{suffix}"
+            tok_reason = f"sec_reason_{suffix}"
+            tok_cause = f"sec_cause_{suffix}"
+            secrets.extend((tok_msg, tok_crash, tok_sandbox, tok_status, tok_reason, tok_cause))
+
+            reason_a = _build_fl94_reason(r_group, r_kind, tok_reason, msg_noise)
+            reason_b = _build_fl94_reason(r_group, r_kind, "benign", "")
+            status_a = _build_fl94_status(s_group, s_kind, tok_status, msg_noise)
+            status_b = _build_fl94_status(s_group, s_kind, "benign", "")
+            cause_a, _ = _build_fl94_cause(c_group, c_kind, f"{msg_noise} {tok_cause}", tok_cause)
+            cause_b, _ = _build_fl94_cause(c_group, c_kind, "benign", "benign")
+
+            exc_a = SandboxLostError(
+                f"{msg_noise} {tok_msg}",
+                sandbox_id=f"sb-{tok_sandbox}",
+                status=status_a,
+                reason=reason_a,  # type: ignore[arg-type]
+                crash_reason=f"{crash_noise} {tok_crash}",
+            )
+            if cause_a is not None:
+                exc_a.__cause__ = cause_a
+
+            exc_b = SandboxLostError(
+                "benign",
+                sandbox_id=None,
+                status=status_b,
+                reason=reason_b,  # type: ignore[arg-type]
+                crash_reason="",
+            )
+            if cause_b is not None:
+                exc_b.__cause__ = cause_b
+
+            expected_pair = _fl94_expected_pair(phase, reason_a, status_a)
+            assert expected_pair in _FL94_GO_PERMITTED_PAIRS
+            if phase == "before_episode" and s_group == "invalid" and s_kind in (
+                "bare_deadline",
+                "trailing_space_deadline",
+                "leading_space_deadline",
+                "lower_grpc_deadline",
+            ):
+                assert expected_pair == ("tier1_before_episode", "transport_error")
+
+            pair_a = classify_fault(exc_a, phase)
+            pair_b = classify_fault(exc_b, phase)
+            assert pair_a == expected_pair
+            assert pair_b == expected_pair
+            assert pair_a in _FL94_GO_PERMITTED_PAIRS
+
+            detail_a = format_fault_detail(exc_a, pair_a[0])
+            detail_b = format_fault_detail(exc_b, pair_b[0])
+            assert isinstance(detail_a, str) and detail_a
+            assert detail_a == detail_b
+            expected_first_examples.setdefault(expected_pair, detail_a)
+
+            if idx == 0 and client_reg is not None:
+                orig_is_measure = client_metrics.is_measure_mode
+                client_metrics.is_measure_mode = lambda: False
+                client_metrics._ENABLED = False
+                try:
+                    assert client_metrics.record_client_fault(op, exc_a, phase) == expected_pair
+                finally:
+                    client_metrics._ENABLED = True
+                    client_metrics.is_measure_mode = orig_is_measure
+                assert client_metrics.is_measure_mode is orig_is_measure
+                with client_metrics.suppress_client_faults():
+                    assert client_metrics.record_client_fault(op, exc_a, phase) == expected_pair
+
+            rep.add_task("error", exc=exc_a, phase=phase)
+            assert client_metrics.record_client_fault(op, exc_a, phase) == expected_pair
+
+            if expected_pair[0] == "tier1_before_episode":
+                expected_t1 += 1
+            else:
+                assert expected_pair[0] == "tier3_during_episode"
+                expected_t3 += 1
+            expected_pair_counts[expected_pair] = expected_pair_counts.get(expected_pair, 0) + 1
+            client_key = (op, expected_pair[0], expected_pair[1])
+            expected_client_counts[client_key] = expected_client_counts.get(client_key, 0) + 1
+
+        report_dict = rep.to_dict()
+        fc = report_dict["fault_classification"]
+        assert rep.tasks_ok == 0
+        assert rep.tasks_err == len(events)
+        assert fc["all_rollouts"] == len(events)
+        assert fc["tier1_dropped"] == expected_t1
+        assert fc["tier2_policy"] == 0
+        assert fc["tier3_dropped"] == expected_t3
+        assert fc["infra_dropped"] == expected_t1 + expected_t3 == len(events)
+        assert [(c["tier"], c["category"]) for c in fc["categories"]] == sorted(expected_pair_counts)
+        assert all(c["dropped"] > 0 for c in fc["categories"])
+        assert {(c["tier"], c["category"]): c["dropped"] for c in fc["categories"]} == expected_pair_counts
+        assert sum(c["dropped"] for c in fc["categories"]) == len(events)
+        assert rep._fault_examples == expected_first_examples
+        for cat in fc["categories"]:
+            cat_pair = (cat["tier"], cat["category"])
+            assert cat_pair in _FL94_GO_PERMITTED_PAIRS
+            assert cat["example_err"] == expected_first_examples[cat_pair]
+
+        serialized = json.dumps(report_dict)
+        for tok in secrets:
+            assert tok not in serialized
+        for example_text in rep._fault_examples.values():
+            for tok in secrets:
+                assert tok not in example_text
+
+        if client_reg is not None:
+            client_counts = _collect_client_fault_counts(client_reg)
+            assert client_counts == {k: float(v) for k, v in expected_client_counts.items()}
+            assert sum(client_counts.values()) == float(len(events))
+            for _, tier, cat in client_counts:
+                assert (tier, cat) in _FL94_GO_PERMITTED_PAIRS
+        else:
+            assert "prometheus_client" not in sys.modules
+            assert not client_metrics.client_metrics_enabled()
+            assert client_metrics._CLIENT_FAULTS is None
+
+    assert client_metrics._CLIENT_FAULTS is orig_client_faults
+    assert client_metrics._ENABLED is orig_enabled
+
+
+@settings(max_examples=1200, deadline=None)
+@given(
+    phase=st.sampled_from(("before_episode", "during_episode")),
+    reason_spec=st.sampled_from(_FL94_REDACTION_REASON_SPECS),
+    status_spec=st.sampled_from(_FL94_REDACTION_STATUS_SPECS),
+    cause_spec=st.sampled_from(_FL94_REDACTION_CAUSE_SPECS),
+    msg_noise=_fl94_noise_st,
+    crash_noise=_fl94_noise_st,
+    sandbox_noise=_fl94_noise_st,
+    status_noise=_fl94_noise_st,
+    reason_noise=_fl94_noise_st,
+    cause_noise=_fl94_noise_st,
+    token_seeds=st.tuples(
+        _fl94_hex48_st,
+        _fl94_hex48_st,
+        _fl94_hex48_st,
+        _fl94_hex48_st,
+        _fl94_hex48_st,
+        _fl94_hex48_st,
+    ),
+)
+@example(
+    # str subclass equal to "crashed" classifies as sandbox_crash but omits reason=.
+    phase="during_episode",
+    reason_spec=("invalid", "str_subclass_crashed"),
+    status_spec=("allowed", "grpc UNAVAILABLE"),
+    cause_spec=("other", "none"),
+    msg_noise="crashed",
+    crash_noise="oom",
+    sandbox_noise="",
+    status_noise="",
+    reason_noise="",
+    cause_noise="",
+    token_seeds=(1, 2, 3, 4, 5, 6),
+)
+@example(
+    # Trailing-space deadline before episode classifies as transport_error and omits status=.
+    phase="before_episode",
+    reason_spec=("valid", "crashed"),
+    status_spec=("invalid", "trailing_space_deadline"),
+    cause_spec=("other", "none"),
+    msg_noise="DEADLINE_EXCEEDED",
+    crash_noise="",
+    sandbox_noise="",
+    status_noise="",
+    reason_noise="",
+    cause_noise="",
+    token_seeds=(11, 12, 13, 14, 15, 16),
+)
+@example(
+    # Combined 4-part case: valid reason + allowlisted status + RpcError(DEADLINE_EXCEEDED).
+    phase="during_episode",
+    reason_spec=("valid", "deleted"),
+    status_spec=("allowed", "grpc NOT_FOUND"),
+    cause_spec=("rpc_code", "DEADLINE_EXCEEDED"),
+    msg_noise="",
+    crash_noise="",
+    sandbox_noise="",
+    status_noise="",
+    reason_noise="",
+    cause_noise="",
+    token_seeds=(21, 22, 23, 24, 25, 26),
+)
+@example(
+    # Exact 199-char boundary (no truncation).
+    phase="during_episode",
+    reason_spec=("valid", "crashed"),
+    status_spec=("allowed", "grpc UNAVAILABLE"),
+    cause_spec=("other", "len_199"),
+    msg_noise="",
+    crash_noise="",
+    sandbox_noise="",
+    status_noise="",
+    reason_noise="",
+    cause_noise="",
+    token_seeds=(31, 32, 33, 34, 35, 36),
+)
+@example(
+    # Exact 200-char boundary (no truncation; kills >= MAX_FAULT_DETAIL_LEN).
+    phase="during_episode",
+    reason_spec=("valid", "crashed"),
+    status_spec=("allowed", "grpc UNAVAILABLE"),
+    cause_spec=("other", "len_200"),
+    msg_noise="",
+    crash_noise="",
+    sandbox_noise="",
+    status_noise="",
+    reason_noise="",
+    cause_noise="",
+    token_seeds=(41, 42, 43, 44, 45, 46),
+)
+@example(
+    # Exact 201-char boundary (truncates to 197 + "...").
+    phase="during_episode",
+    reason_spec=("valid", "crashed"),
+    status_spec=("allowed", "grpc UNAVAILABLE"),
+    cause_spec=("other", "len_201"),
+    msg_noise="",
+    crash_noise="",
+    sandbox_noise="",
+    status_noise="",
+    reason_noise="",
+    cause_noise="",
+    token_seeds=(51, 52, 53, 54, 55, 56),
+)
+@example(
+    # Non-enum leaking RpcError code + "no-capacity" reason must both be redacted.
+    phase="during_episode",
+    reason_spec=("invalid", "no_capacity"),
+    status_spec=("invalid", "list_status"),
+    cause_spec=("other", "rpc_leaking_str_code"),
+    msg_noise="",
+    crash_noise="",
+    sandbox_noise="",
+    status_noise="",
+    reason_noise="",
+    cause_noise="",
+    token_seeds=(61, 62, 63, 64, 65, 66),
+)
+@example(
+    # Whitespace-only cause class name falls back to BaseException.
+    phase="during_episode",
+    reason_spec=("invalid", "trailing_space_crashed"),
+    status_spec=("invalid", "lower_grpc_deadline"),
+    cause_spec=("other", "whitespace_name"),
+    msg_noise="",
+    crash_noise="",
+    sandbox_noise="",
+    status_noise="",
+    reason_noise="",
+    cause_noise="",
+    token_seeds=(71, 72, 73, 74, 75, 76),
+)
+@example(
+    # Implicit __context__ without explicit __cause__ is ignored and redacted.
+    phase="during_episode",
+    reason_spec=("valid", "restarted"),
+    status_spec=("allowed", "grpc RpcError"),
+    cause_spec=("other", "implicit_context"),
+    msg_noise="",
+    crash_noise="",
+    sandbox_noise="",
+    status_noise="",
+    reason_noise="",
+    cause_noise="",
+    token_seeds=(81, 82, 83, 84, 85, 86),
+)
+@example(
+    # Uppercase reason, leading-space deadline, and fake enum .name code must all be redacted.
+    phase="before_episode",
+    reason_spec=("invalid", "upper_crashed"),
+    status_spec=("invalid", "leading_space_deadline"),
+    cause_spec=("other", "rpc_fake_enum_code"),
+    msg_noise="",
+    crash_noise="",
+    sandbox_noise="",
+    status_noise="",
+    reason_noise="",
+    cause_noise="",
+    token_seeds=(91, 92, 93, 94, 95, 96),
+)
+@example(
+    # Leading-space reason, int status, and RpcError(UNAVAILABLE) cause_code.
+    phase="during_episode",
+    reason_spec=("invalid", "leading_space_crashed"),
+    status_spec=("invalid", "int_status"),
+    cause_spec=("rpc_code", "UNAVAILABLE"),
+    msg_noise="",
+    crash_noise="",
+    sandbox_noise="",
+    status_noise="",
+    reason_noise="",
+    cause_noise="",
+    token_seeds=(101, 102, 103, 104, 105, 106),
+)
+@example(
+    # Multiline reason, non-str object status, and RpcError(None) omit reason/status/cause_code.
+    phase="during_episode",
+    reason_spec=("invalid", "newline_crashed"),
+    status_spec=("invalid", "object_status"),
+    cause_spec=("other", "rpc_none_code"),
+    msg_noise="",
+    crash_noise="",
+    sandbox_noise="",
+    status_noise="",
+    reason_noise="",
+    cause_noise="",
+    token_seeds=(111, 112, 113, 114, 115, 116),
+)
+@example(
+    # Random secret reason/status and string RpcError code must all be redacted.
+    phase="during_episode",
+    reason_spec=("invalid", "random_secret"),
+    status_spec=("invalid", "random_secret"),
+    cause_spec=("other", "rpc_str_code"),
+    msg_noise="",
+    crash_noise="",
+    sandbox_noise="",
+    status_noise="",
+    reason_noise="",
+    cause_noise="",
+    token_seeds=(121, 122, 123, 124, 125, 126),
+)
+@example(
+    # str subclass deleted, bare deadline, and multiline cause class name.
+    phase="before_episode",
+    reason_spec=("invalid", "str_subclass_deleted"),
+    status_spec=("invalid", "bare_deadline"),
+    cause_spec=("other", "newline_name"),
+    msg_noise="",
+    crash_noise="",
+    sandbox_noise="",
+    status_noise="",
+    reason_noise="",
+    cause_noise="",
+    token_seeds=(131, 132, 133, 134, 135, 136),
+)
+def test_fl94_prop_sandbox_lost_detail_redaction(
+    phase,
+    reason_spec,
+    status_spec,
+    cause_spec,
+    msg_noise,
+    crash_noise,
+    sandbox_noise,
+    status_noise,
+    reason_noise,
+    cause_noise,
+    token_seeds,
+):
+    """FL-94: format_fault_detail and RunReport._fault_examples redact all untrusted fields."""
+    from ate_env_rl.errors import SandboxLostError
+    from ate_env_rl.faults import format_fault_detail
+
+    tok_msg = f"sec_message_{token_seeds[0]:012x}"
+    tok_crash = f"sec_crash_reason_{token_seeds[1]:012x}"
+    tok_sandbox = f"sec_sandbox_id_{token_seeds[2]:012x}"
+    tok_status = f"sec_status_{token_seeds[3]:012x}"
+    tok_reason = f"sec_reason_{token_seeds[4]:012x}"
+    tok_cause = f"sec_cause_{token_seeds[5]:012x}"
+    tokens = (tok_msg, tok_crash, tok_sandbox, tok_status, tok_reason, tok_cause)
+    assert len(set(tokens)) == 6
+
+    r_group, r_kind = reason_spec
+    s_group, s_kind = status_spec
+    c_group, c_kind = cause_spec
+    reason = _build_fl94_reason(r_group, r_kind, tok_reason, reason_noise)
+    status = _build_fl94_status(s_group, s_kind, tok_status, status_noise)
+
+    is_valid_reason = type(reason) is str and reason in _FL94_VALID_REASONS
+    is_valid_status = type(status) is str and status in _FL94_ALLOWED_STATUS_SET
+    base_parts: list[str] = []
+    if is_valid_reason:
+        base_parts.append(f"reason={reason}")
+    if is_valid_status:
+        base_parts.append(f"status={status}")
+
+    cause, implicit_ctx = _build_fl94_cause(
+        c_group, c_kind, f"{cause_noise} {tok_cause}", tok_cause, base_parts=base_parts
+    )
+
+    exc = SandboxLostError(
+        f"{msg_noise} {tok_msg}",
+        sandbox_id=f"sb-{tok_sandbox}-{sandbox_noise}",
+        status=status,
+        reason=reason,  # type: ignore[arg-type]
+        crash_reason=f"{crash_noise} {tok_crash}",
+    )
+    if cause is not None:
+        exc.__cause__ = cause
+    elif implicit_ctx is not None:
+        exc.__context__ = implicit_ctx
+
+    tier = "tier1_before_episode" if phase == "before_episode" else "tier3_during_episode"
+    detail = format_fault_detail(exc, tier)
+    assert isinstance(detail, str) and detail
+    assert "\n" not in detail and "\r" not in detail
+    assert len(detail) <= 200
+
+    parts = list(base_parts)
+    if cause is not None:
+        cause_name = " ".join(type(cause).__name__.split()) or "BaseException"
+        parts.append(f"cause={cause_name}")
+        if c_group == "rpc_code":
+            parts.append(f"cause_code={c_kind}")
+    raw = f"SandboxLostError({', '.join(parts)})" if parts else "SandboxLostError"
+    if c_group == "other" and c_kind in ("len_199", "len_200", "len_201", "len_240"):
+        assert len(raw) == int(c_kind.removeprefix("len_"))
+    expected_detail = raw[:197] + "..." if len(raw) > 200 else raw
+
+    assert detail == expected_detail
+    if len(raw) > 200:
+        assert len(detail) == 200 and detail.endswith("...")
+    else:
+        assert detail == raw
+    if is_valid_reason:
+        assert f"reason={reason}" in detail
+    else:
+        assert "reason=" not in detail
+    if c_group == "rpc_code":
+        assert f"cause_code={c_kind}" in detail
+    else:
+        assert "cause_code=" not in detail
+    for tok in tokens:
+        assert tok not in detail
+
+    assert format_fault_detail(exc, "tier2_policy") is None
+
+    rep = RunReport("fl94")
+    rep.add_task("error", exc=exc, phase=phase)
+    expected_pair = _fl94_expected_pair(phase, reason, status)
+    assert rep._fault_examples == {expected_pair: detail}
+    report_dict = rep.to_dict()
+    cats = report_dict["fault_classification"]["categories"]
+    assert len(cats) == 1
+    assert cats[0]["example_err"] == detail
+    serialized = json.dumps(report_dict)
+    for tok in tokens:
+        assert tok not in serialized

@@ -2318,6 +2318,48 @@ func TestWF18ManifestRouterPoolAndReactiveWake(t *testing.T) {
 	}
 }
 
+// TestWF21ManifestWakeNoCapacityGrace checks WF-21: a positive
+// --wake-no-capacity-grace renders ate-env-api's -wake-no-capacity-grace with
+// the same duration, in a form that the server's flag parses. 0 and an unset
+// flag render nothing. A negative value fails the command and prints no
+// manifest.
+func TestWF21ManifestWakeNoCapacityGrace(t *testing.T) {
+	const grace = "-wake-no-capacity-grace"
+	for _, tc := range []struct {
+		flags []string
+		want  []string
+	}{
+		{flags: nil},
+		{flags: []string{"--wake-no-capacity-grace=5s"}, want: []string{grace + "=5s"}},
+		{flags: []string{"--wake-no-capacity-grace=1m30s"}, want: []string{grace + "=1m30s"}},
+		{flags: []string{"--wake-no-capacity-grace=1500ms"}, want: []string{grace + "=1.5s"}},
+		{flags: []string{"--wake-no-capacity-grace=0"}},
+	} {
+		var got []string
+		for _, arg := range apiArgs(t, tc.flags...) {
+			if strings.HasPrefix(arg, grace) {
+				got = append(got, arg)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("manifest %v: ate-env-api args for the grace = %v, want %v", tc.flags, got, tc.want)
+		}
+		for _, arg := range got {
+			// ate-env-api declares the flag with flag.Duration.
+			if _, err := time.ParseDuration(strings.TrimPrefix(arg, grace+"=")); err != nil {
+				t.Errorf("manifest %v: %s does not parse as a duration: %v", tc.flags, arg, err)
+			}
+		}
+	}
+	out, err := runManifest(t, "--wake-no-capacity-grace=-1s")
+	if err == nil || !strings.Contains(err.Error(), "--wake-no-capacity-grace") {
+		t.Errorf("--wake-no-capacity-grace=-1s: err %v, want one that names the flag", err)
+	}
+	if strings.Contains(out, "kind:") {
+		t.Errorf("--wake-no-capacity-grace=-1s printed a manifest:\n%s", out)
+	}
+}
+
 // TestEG28ManifestDefaultEgressPolicy checks EG-28: with
 // --default-egress-policy-file, the manifest carries the file in a ConfigMap,
 // mounts it read-only into ate-env-api, passes its path to the server and

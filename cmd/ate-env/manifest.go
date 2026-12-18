@@ -263,6 +263,10 @@ type manifestConfig struct {
 	routerPoolSizeSet bool
 	reactiveWake      bool
 	reactiveWakeSet   bool
+	// wakeNoCapacityGrace is ate-env-api's -wake-no-capacity-grace, rendered
+	// only when positive. The server has no environment variable for it, and
+	// 0 is its default (wait the whole wake budget), so 0 needs no flag.
+	wakeNoCapacityGrace time.Duration
 	// environmentMetadata turns on ate-env-api's store for the labels and
 	// the deadline of an environment: the server flag, a Role and a
 	// RoleBinding on ConfigMaps in the namespace, and the Kubernetes API
@@ -824,6 +828,9 @@ ate-env manifest workerpool`,
 				return fmt.Errorf("--router-pool-size %d: want 0 or more", mCfg.routerPoolSize)
 			}
 			mCfg.reactiveWakeSet = cmd.Flags().Changed("reactive-wake")
+			if mCfg.wakeNoCapacityGrace < 0 {
+				return fmt.Errorf("--wake-no-capacity-grace %s: want 0 or more", mCfg.wakeNoCapacityGrace)
+			}
 			if _, err := hostcheck.New(mCfg.allowedHosts); err != nil {
 				return fmt.Errorf("--api-allowed-hosts: %w", err)
 			}
@@ -903,6 +910,7 @@ ate-env manifest workerpool`,
 	cmd.Flags().DurationVar(&mCfg.egressPolicyCacheTTL, "egress-policy-cache-ttl", 0, "render ate-env-api's --egress-policy-cache-ttl: the TTL of the egress gateway's policy cache (Substrate's --egress-policy-cache-ttl), which the wait of SetEnvironmentEgressPolicy uses. Unset leaves the server's default, 10s, Substrate's default")
 	cmd.Flags().IntVar(&mCfg.routerPoolSize, "router-pool-size", 0, "render ate-env-api's -router-pool-size: the number of gRPC connections it keeps to the atenet router and shares between guest calls; 0 opens one connection per guest call. Unset leaves the choice to the server: ATE_ENV_ROUTER_POOL_SIZE when set, else 0")
 	cmd.Flags().BoolVar(&mCfg.reactiveWake, "reactive-wake", false, "render ate-env-api's -reactive-wake: skip the wake probe before most guest calls to an environment that ate-env-api has cached as awake. After a suspend outside that ate-env-api replica, the first SignalProcess, or StartProcess to an older guest (except pre-guest AssignWorker prerequisite errors, which wake and retry), returns Unavailable. Unset leaves the choice to the server: ATE_ENV_REACTIVE_WAKE when set, else false. Limits: docs/security/threat-model.md")
+	cmd.Flags().DurationVar(&mCfg.wakeNoCapacityGrace, "wake-no-capacity-grace", 0, "render ate-env-api's -wake-no-capacity-grace: fail a guest call with ResourceExhausted (trailer ate-env-start-failure: no-capacity) once the router has said for this long that no worker has room for the environment, instead of waiting the whole wake budget. Set it on a pool where a full pool is a normal state, for example one actor per worker, and keep it shorter than the wake budget. Unset or 0 renders nothing, which leaves the server's default: keep waiting")
 	cmd.Flags().StringVar(&defaultEgressPolicyFile, "default-egress-policy-file", "", "local file with the default egress policy of ate-env-api, as the protobuf JSON of an EgressPolicy: the policy of each environment created without egress_policy. The manifest carries the file in a ConfigMap, mounts it into ate-env-api and passes it as --default-egress-policy-file; a changed file restarts the Deployment when the manifest is applied. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md")
 	cmd.Flags().BoolVar(&mCfg.environmentMetadata, "environment-metadata", false, "let ate-env-api keep the labels and the deadline of an environment, which Substrate has no field for, in one ConfigMap for each such environment in its namespace (--environment-store=configmaps). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md")
 	cmd.Flags().StringVar(&mCfg.portProxyAtespaces, "port-proxy-atespaces", "", "comma-separated atespaces whose environments ate-env-api's port proxy forwards to, or * for any (defaults to ate-env)")
@@ -2026,6 +2034,9 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 	}
 	if cfg.reactiveWakeSet {
 		args = append(args, fmt.Sprintf("-reactive-wake=%t", cfg.reactiveWake))
+	}
+	if cfg.wakeNoCapacityGrace > 0 {
+		args = append(args, "-wake-no-capacity-grace="+cfg.wakeNoCapacityGrace.String())
 	}
 	ports := []corev1.ContainerPort{{ContainerPort: cfg.apiPort}}
 	var podAnnotations map[string]string

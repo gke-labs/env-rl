@@ -7,6 +7,24 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `clients/python`: export `resolve_auth_token_source` and `AuthTokenSource`
+  from `ate_env_rl` and `ate_env_rl.client` to back `Client` and downstream
+  integrations with one bearer-token and token-file resolution path (thread-safe
+  atomic-replace reload, redacted `repr`/`str`, and `deepcopy` returning `self`),
+  and add `auth_token_file` support to `FleetConfig` (validated and normalized
+  to `str` without disk I/O), `SandboxFleet` / `AsyncSandboxFleet`,
+  `SubstrateBackendDriver` (eager validation when `client` is omitted), and all
+  six sync and async `reap_by_label`, `reap_orphans`, and `verify_by_label`
+  helpers (`docs/plans/caller-auth/acceptance-criteria.md`, CA-52 to CA-55;
+  Ref #226).
+- `ate-env manifest` takes `--wake-no-capacity-grace` and renders
+  `ate-env-api`'s `-wake-no-capacity-grace` from it. With it, a guest call to
+  an environment that no worker has room for fails after the grace with
+  `ResourceExhausted` and `ate-env-start-failure: no-capacity`. Before, the
+  operator had to add the flag to the Deployment by hand. Use it on a pool
+  where a full pool is a normal state, for example one actor per worker.
+  Without the flag, or with `0`, the manifest is unchanged and the server
+  waits the whole wake budget (#217).
 - `integrations/uni-agent/scripts/resolve_images.sh` and
   `benchmarking/swebench/mirror-images.sh` now share
   `hack/util/crane-mirror.sh` to mint one `gcloud` OAuth token into a private
@@ -740,11 +758,9 @@ user needs to know across them.
   (port 53), default `SandboxConfig` versions move to `gvisor-default` `v9` and
   `microvm` `v3` (suspended actors on `v2`/`v6`/`v7` resume without memory,
   keeping files), and `gs://` `storage_location` bucket-plus-path length is
-  capped at 338 characters. Known limitation: when an actor is larger than every
-  eligible worker, Substrate `v1.1.0` returns `the actor is larger than every
-  eligible worker` instead of `no worker has room for the actor`;
-  `routerNoCapacity` does not match that new string yet, so the call waits for
-  the wake budget and omits the `ate-env-start-failure: no-capacity` trailer.
+  capped at 338 characters. When an actor is larger than every eligible worker,
+  Substrate `v1.1.0` returns `the actor is larger than every eligible worker`
+  instead of `no worker has room for the actor`.
 - `integrations/harbor`: guest filesystem `PermissionDeniedError` and
   `InvalidArgumentError` rejections on file operations and guest
   concurrent-process limit `RESOURCE_EXHAUSTED` rejections on command calls now
@@ -1934,6 +1950,50 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `clients/go`: a follow of the output (`Run` without `Poll`, `Wait`) no
+  longer reopens the stream when a server failure such as `PermissionDenied`
+  arrives as the output window ends. It returns the failure from that attempt,
+  as the Python client does. A resumable failure there, such as `Unavailable`,
+  now counts against the reopen budget and `ate_env.output_resumes` (#245).
+- `clients/python`: a `timeout` of `float("inf")`, or a number too large for a
+  float such as `10**400`, now raises `ValueError` before any RPC. This covers
+  `Client.list_environments`, `delete`, `set_egress_policy`, `check_egress`,
+  `probe` and `server_info`, `lost_sandbox_error`, and the `Env`,
+  `SandboxHandle`, `SubstrateEnvClientRuntime` and Harbor calls that pass their
+  `timeout` to them. Before, grpc did not send a call with an infinite
+  `timeout`. It failed the call with `DEADLINE_EXCEEDED`, so
+  `lost_sandbox_error` returned `None` with no probe. `10**400` raised
+  `OverflowError`. A negative number that a float rounds to `-0.0`, such as
+  `Fraction(-1, 10**400)`, now raises `ValueError` too. Before, it was
+  accepted as a `timeout` of zero. The `ValueError` message now starts with
+  `ate_env_rl: timeout must be a finite number of seconds, zero or more`. A
+  caller that forwards an infinite budget to these calls, such as Harbor with
+  `network_policy_timeout_sec=float("inf")`, now gets this `ValueError`.
+  Before, it got the error of the failed call
+  (docs/plans/egress-policy/acceptance-criteria.md, EG-46, #239).
+- `clients/python`: a finite `timeout` above 100 years (3,153,600,000 s), as
+  seconds or as a `timedelta` such as `timedelta.max`, now raises `ValueError`
+  before any RPC in the same calls. A `timeout` of exactly 100 years is
+  accepted. Before, grpc did not send a call when `time.time() + timeout`
+  reached 11 April 2262, about 235 years from 2026. It failed the call with
+  `DEADLINE_EXCEEDED`, so `lost_sandbox_error` returned `None` with no probe.
+  A `timeout` between 100 years and that limit worked before and is now
+  refused. For no deadline, pass `None`. Code that forwards a budget above 100
+  years to these calls fails in a new way. `reap_by_label` and `reap_orphans`
+  (`deadline_s`), Harbor `set_network_policy` (`network_policy_timeout_sec`)
+  and the E2B `update_network` (`request_timeout`) raise the `ValueError`.
+  `ate-env-fleet reap --deadline-s` exits 2 with its text. Without a
+  `deadline_s`, a `delete_timeout_s` above 100 years reports each delete as
+  failed with its text. The fleet feature check wraps it in `PreflightError`
+  (docs/plans/egress-policy/acceptance-criteria.md, EG-46, #239).
+- `ate-env-api`: a guest call to an environment that is larger than every
+  eligible worker now counts as no-capacity. Substrate `v1.1.0` answers `the
+  actor is larger than every eligible worker` for it, and `ate-env-api` matched
+  only `no worker has room for the actor`. With `-wake-no-capacity-grace`, the
+  call now fails after the grace with `ResourceExhausted` and the
+  `ate-env-start-failure: no-capacity` trailer. Before, it waited the whole
+  `-wake-budget` and had no trailer. Without the grace the call still waits the
+  wake budget (`docs/plans/ate-env-api/acceptance-criteria.md`, `WF-25`, issue #255).
 - `clients/python`: `Client`, `SubstrateBackendDriver`, and the `reap_by_label`,
   `reap_orphans`, and `verify_by_label` helpers (sync and async) now unwrap
   `ate_env_rl.config.SecretStr` bearer tokens (such as `FleetConfig.auth_token`)
