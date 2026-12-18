@@ -97,8 +97,8 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   `sameImageDigest`, fails with `codes.FailedPrecondition` on mismatch, and treats
   `codes.AlreadyExists` as success after the winner's digest check. If a golden failed
   `>= failedTemplateRecreateAfter` (10m) ago, or the request names its digest from another
-  repository, `ensureImageTemplate` write-locks and calls `recreateFailedImageTemplate` (by UID at
-  0 `templateUsers`).
+  repository, `ensureImageTemplate` write-locks and calls `recreateFailedImageTemplate` (by UID at 0
+  `templateUsers`).
 
 ## Client connection pooling and event loops
 
