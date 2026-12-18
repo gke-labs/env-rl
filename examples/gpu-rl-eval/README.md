@@ -1,0 +1,200 @@
+# GPU RL evaluation loops
+
+This directory runs unmodified GPU benchmark images through `ate_env_rl` on a single-GPU Agent
+Substrate `WorkerPool`. `ate-env-guest` mounts read-only at `/ate` and runs each environment
+without modifying the upstream Dockerfile.
+
+| File | Purpose |
+| --- | --- |
+| [`workerpool.yaml`](./workerpool.yaml) | Single-replica `gvisor` `WorkerPool` requesting one `nvidia.com/gpu` |
+| [`register-templates.sh`](./register-templates.sh) | Renders and registers `ROOTFS` `ActorTemplate` manifests |
+| [`rsi_bench_pdhg.py`](./rsi_bench_pdhg.py) | Two-episode RSI-bench `tasks/improve-pdhg` CUDA evaluation loop |
+| [`mle_bench_eval.py`](./mle_bench_eval.py) | Two-episode MLE-bench framework check, training, and grading loop |
+| [`_gpu_rl_common.py`](./_gpu_rl_common.py) | Shared CLI flags, readiness polling, `bash` runner, and `snapshotConfig` patcher |
+| [`tests/test_gpu_rl_eval.py`](./tests/test_gpu_rl_eval.py) | Offline unit tests (no GPU or cluster required) |
+
+## Prerequisites
+
+1. A cluster running [Agent Substrate](https://github.com/agent-substrate/substrate) and
+   `ate-env-api` ([deployment guide](../../docs/deployment.md)).
+2. A Substrate build that includes the `ActorGPUs` preview gate. That gate is not yet in Substrate
+   `v1.1.0` (the release pinned in [`go.mod`](../../go.mod)). Start `atecontroller` with
+   `--preview=ActorGPUs`, install a `WorkerPool` CRD that allows `nvidia.com/gpu` on `gvisor`
+   pools, and update `atelet` to tolerate `nvidia.com/gpu:NoSchedule`. Because `atecontroller`
+   forwards `--preview=ActorGPUs` to every `WorkerPool` and workers exit on unknown gates, upgrade
+   every pool's worker image to a build that recognizes `ActorGPUs` before turning the gate on.
+3. At least one GPU node that fits [`workerpool.yaml`](./workerpool.yaml) (6 CPU, 24 GiB memory,
+   1 `nvidia.com/gpu` limit). The node needs an NVIDIA driver listed by
+   `runsc nvproxy list-supported-drivers` and mounted into the worker pod by the device plugin
+   (default root `/usr/local/nvidia`, overridable via `--worker-nvidia-driver-root` or
+   `ATE_NVIDIA_DRIVER_ROOT`).
+4. `ate-env`, `kubectl-ate`, and `envsubst` on `PATH`.
+5. Python 3.10 or newer with `ate-env-rl` installed:
+
+```bash
+pip install ./clients/python
+```
+
+Each GPU `WorkerPool` pod hosts one active actor at a time. `SNAPSHOT_FIDELITY_MEMORY` fails to
+checkpoint an actor that holds an open CUDA context.
+[`register-templates.sh`](./register-templates.sh) therefore sets
+`snapshotConfig.preferredFidelity` to `SNAPSHOT_FIDELITY_ROOTFS` and sets
+`snapshotConfig.goldenSnapshotConfig.mode` to `GOLDEN_SNAPSHOT_MODE_DISABLED`.
+
+## Build and pin the benchmark images
+
+Build either or both upstream images for your GPU node architecture, push them to a registry your
+cluster can pull from, and record their `repo@sha256:...` digests (see
+[docs/rootfs-images/README.md](../../docs/rootfs-images/README.md)).
+
+RSI-bench (`tasks/improve-pdhg`):
+
+```bash
+git clone https://github.com/scaleapi/rsi-benchmark.git
+docker buildx build --platform linux/amd64 --push \
+  -t "${IMAGE_REPO}/rsi-improve-pdhg:latest" \
+  rsi-benchmark/tasks/improve-pdhg/environment
+```
+
+MLE-bench (`environment/Dockerfile`):
+
+```bash
+git clone https://github.com/openai/mle-bench.git
+docker buildx build --platform linux/amd64 --push \
+  -f mle-bench/environment/Dockerfile \
+  -t "${IMAGE_REPO}/mlebench-env:latest" \
+  mle-bench
+```
+
+[`mle_bench_eval.py`](./mle_bench_eval.py) calls `validate_submission` and `comp.grader` directly
+instead of `mlebench.grade.grade_csv`. If you switch to `grade_csv`, pull Git LFS objects in the
+`mle-bench` checkout first so `leaderboard.csv` contains real scores instead of a pointer file.
+
+## Create the GPU WorkerPool
+
+Render [`workerpool.yaml`](./workerpool.yaml) with `envsubst` and apply it:
+
+```bash
+export WORKERPOOL=gpu-rl-eval
+export NAMESPACE=ate-env
+export WORKER_IMAGE="<registry>/ateworker-gvisor@sha256:<digest>"
+
+envsubst '$WORKERPOOL $NAMESPACE $WORKER_IMAGE' \
+  < examples/gpu-rl-eval/workerpool.yaml | kubectl apply -f -
+```
+
+Uncomment `spec.template.nodeSelector` in [`workerpool.yaml`](./workerpool.yaml) to pin worker pods
+to a specific GPU node label.
+
+Keep the GPU pool's `ate-env/workerpool` label disjoint from non-GPU pools, and keep a
+`workerSelector` on other templates. Placement does not filter on GPU usage, so a template without
+a selector can land on the GPU pool. An actor placed on a GPU worker also receives every GPU on
+that pod, and `runsc --nvproxy` forwards ioctls to the host NVIDIA driver, which widens the host
+attack surface compared to CPU-only gVisor. Review
+[docs/security/threat-model.md](../../docs/security/threat-model.md) before sharing GPU pools across
+untrusted workloads.
+
+## Register the ActorTemplates
+
+[`ate-env manifest template`](../../cmd/ate-env/manifest.go) currently emits
+`preferredFidelity: SNAPSHOT_FIDELITY_MEMORY` and omits `goldenSnapshotConfig`
+([issue #216](https://github.com/gke-labs/env-rl/issues/216)).
+[`register-templates.sh`](./register-templates.sh) calls `ate-env manifest template`, patches
+`snapshotConfig` through [`_gpu_rl_common.py`](./_gpu_rl_common.py), and registers each template
+with `kubectl-ate`. `apiservice.DeriveImageTemplate` clones the base template with `proto.Clone`,
+so derived templates created with `rootfs_image` keep the patched `snapshotConfig`.
+
+```bash
+RSI_IMAGE="${IMAGE_REPO}/rsi-improve-pdhg@sha256:<digest>" \
+MLE_IMAGE="${IMAGE_REPO}/mlebench-env@sha256:<digest>" \
+GUEST_IMAGE="<registry>/ate-env-guest@sha256:<digest>" \
+  ./examples/gpu-rl-eval/register-templates.sh
+```
+
+Set only `RSI_IMAGE` or only `MLE_IMAGE` to register one template. Omit `GUEST_IMAGE` when using a
+release `ate-env` binary that already bakes in a default guest image. Set `SNAPSHOTS_BUCKET` to an
+object-storage URI such as `gs://bucket/prefix/` when Substrate enables
+`PerTemplateSnapshotLocation`. When `SNAPSHOTS_BUCKET` is non-empty,
+[`register-templates.sh`](./register-templates.sh) passes `--preview` to `kubectl-ate`. Pass
+`--dry-run` to inspect the YAML without calling `kubectl-ate`.
+
+For `RSI_IMAGE`, [`register-templates.sh`](./register-templates.sh) passes `--add-capability` for
+`SETUID`, `SETGID`, `CHOWN`, `DAC_OVERRIDE`, and `FOWNER`. The unmodified evaluator in
+`improve-pdhg` calls `os.chown` on staged temporary directories and drops privileges via
+`setpriv --no-new-privs` to `pdhg-solver` (uid `10001`).
+
+## Connect and run the evaluation loops
+
+Port-forward `ate-env-api` from the `ate-env` namespace:
+
+```bash
+kubectl port-forward -n ate-env svc/ate-env-api 7777:7777
+```
+
+Both scripts default `--endpoint` to `SUBSTRATE_ENV_API` or `127.0.0.1:7777`. `ate-env manifest`
+enables TLS (`--api-tls=podcert`) and a required bearer token by default (see
+[`examples/python-quickstart/README.md`](../python-quickstart/README.md)). Against a default
+deployment, pass `https://127.0.0.1:7777` and set `SUBSTRATE_ENV_TLS_CA_FILE`,
+`SUBSTRATE_ENV_TLS_SERVER_NAME`, and `SUBSTRATE_ENV_AUTH_TOKEN` (or
+`SUBSTRATE_ENV_AUTH_TOKEN_FILE`).
+
+Run the RSI-bench loop:
+
+```bash
+python3 examples/gpu-rl-eval/rsi_bench_pdhg.py --endpoint https://127.0.0.1:7777
+```
+
+Add `--run-nvcc` to also compile and run a custom `float64` CUDA extension with `nvcc` and
+`torch.utils.cpp_extension.load_inline`. Add `--check-concurrency` on a single-replica, 1-GPU pool
+to confirm a second environment blocks while the first holds the worker. By default `ate-env-api`
+sets `-wake-no-capacity-grace` to `0` and retries across `apiservice.DefaultWakeBudget` (5 minutes)
+when no GPU worker has room ([issue #217](https://github.com/gke-labs/env-rl/issues/217)).
+`--check-concurrency` bounds that probe on the client with `--concurrency-timeout` (default 15 s).
+When `-wake-no-capacity-grace` stays at `0` and the client timeout fires first, the check confirms
+only that the probe did not become ready within `--concurrency-timeout`.
+
+Run the MLE-bench loop:
+
+```bash
+python3 examples/gpu-rl-eval/mle_bench_eval.py --endpoint https://127.0.0.1:7777
+```
+
+Episode 1 exercises PyTorch ResNet-18 AMP, XGBoost `hist`, and TensorFlow Keras Conv2D on the GPU,
+generates 1024 train and 256 test synthetic `aerial-cactus-identification` images, validates the
+sample submission through `/private/grading_server.py` and `/home/validate_submission.sh`, and
+scores it with `validate_submission` and `comp.grader`. Episode 2 trains a ResNet-18 model on CUDA,
+suspends the environment with `SuspendMode.DURABLE`, resumes it, checks that
+`/proc/sys/kernel/random/boot_id` changed while `/home/resnet18_cactus.pt` stayed intact, runs GPU
+inference, and grades the result.
+
+Pass `--output path/to/results.json` to either script to save timings and outputs.
+
+## Reference run
+
+We measured the values below with the initial prototype scripts before extracting them into this
+example, on a single NVIDIA L4 GPU (`23034 MiB` VRAM, driver `580.178.04`, one 8 vCPU / 32 GiB
+node, `WorkerPool` `replicas: 1`, `nvidia.com/gpu: 1`). Timings vary with GPU model, driver
+version, and image registry bandwidth.
+
+| Workload | Cold pull and wake | Warm wake | `ROOTFS` suspend / wake | Observed score |
+| --- | --- | --- | --- | --- |
+| RSI-bench `improve-pdhg` (8.84 GiB compressed) | 148 s | 0.25 to 0.32 s | 0.46 s / 0.25 s | 0.3066 baseline, 0.2693 candidate (6/6 cases, 12 s/case) |
+| MLE-bench `aerial-cactus-identification` (12.49 GiB compressed, synthetic) | 243 s | 0.26 to 0.31 s | 0.97 s / 0.31 s | 0.50 baseline, 1.00 trained (`auc-roc`) |
+
+In the same run, the optional `nvcc` kernel compiled in 75.0 s and ran 50 iterations over 16M
+`float64` elements in 0.124 s. The MLE-bench framework check measured 1316 to 1334 img/s on PyTorch
+ResNet-18 AMP (batch 64, 224x224), 0.88 to 0.90 s on XGBoost `hist` (50k x 64, 100 trees), and
+5.11 to 5.14 s on TensorFlow Keras Conv2D (2048 samples, 5 epochs).
+
+## Cleanup
+
+Both scripts delete the environments they create in `finally` blocks. Remove the `ActorTemplate`
+objects and the `WorkerPool` when finished:
+
+```bash
+kubectl-ate delete actor-template gpu-rsi-pdhg -a ate-env
+kubectl-ate delete actor-template gpu-mle-bench -a ate-env
+kubectl -n ate-env delete workerpool gpu-rl-eval
+```
+
+The example is provided as is ([docs/support.md](../../docs/support.md)).

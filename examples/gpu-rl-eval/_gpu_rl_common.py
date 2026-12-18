@@ -1,0 +1,359 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Shared helpers for the GPU RL evaluation examples."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import math
+import os
+import shlex
+import sys
+import textwrap
+import time
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from ate_env_rl import Client, Env
+
+DEFAULT_ENDPOINT = "127.0.0.1:7777"
+_DELETE_TIMEOUT_S = 30.0
+_SHELL_TIMEOUT_SLACK_S = 30.0
+_TAIL_BYTES = 65536
+
+# 1 Hz nvidia-smi sampler embedded into guest bash scripts.
+NVSMI_HELPER = r"""
+start_nvsmi() {
+  rm -f /tmp/nvsmi.csv
+  nvidia-smi \
+    --query-gpu=utilization.gpu,utilization.memory,memory.used,memory.total,power.draw \
+    --format=csv,noheader,nounits -l 1 </dev/null >/tmp/nvsmi.csv 2>/dev/null &
+  NVSMI_PID=$!
+}
+stop_nvsmi() {
+  if [ -n "${NVSMI_PID:-}" ]; then
+    kill "${NVSMI_PID}" 2>/dev/null || true
+    wait "${NVSMI_PID}" 2>/dev/null || true
+    NVSMI_PID=""
+  fi
+  "$1" - <<'PY'
+from pathlib import Path
+
+p = Path("/tmp/nvsmi.csv")
+if not p.exists():
+    print("NVSMI_SUMMARY: no samples")
+    raise SystemExit(0)
+rows = []
+for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+    parts = [x.strip() for x in line.split(",")]
+    if len(parts) == 5:
+        try:
+            rows.append([float(x) for x in parts])
+        except ValueError:
+            # Skip rows with [N/A] fields on GPUs that omit a counter.
+            continue
+if not rows:
+    print("NVSMI_SUMMARY: 0 valid samples")
+    raise SystemExit(0)
+gpu = [r[0] for r in rows]
+mem_u = [r[1] for r in rows]
+vram = [r[2] for r in rows]
+pwr = [r[4] for r in rows]
+print(
+    f"NVSMI_SUMMARY: samples={len(rows)} "
+    f"peak_gpu_util={max(gpu):.0f}% "
+    f"avg_gpu_util={sum(gpu) / len(gpu):.1f}% "
+    f"peak_mem_util={max(mem_u):.0f}% "
+    f"peak_vram={max(vram):.0f}/{rows[0][3]:.0f}MiB "
+    f"peak_power={max(pwr):.1f}W"
+)
+PY
+}
+trap 'kill "${NVSMI_PID:-}" 2>/dev/null || true' EXIT
+"""
+
+
+def add_common_args(
+    parser: argparse.ArgumentParser,
+    *,
+    default_template: str,
+    default_run_prefix: str,
+) -> None:
+    """Register CLI flags shared by the GPU evaluation scripts."""
+    from ate_env_rl import DEFAULT_ATESPACE
+
+    parser.add_argument(
+        "--endpoint",
+        default=os.environ.get("SUBSTRATE_ENV_API") or DEFAULT_ENDPOINT,
+        help=(
+            f"ate-env-api address (default: SUBSTRATE_ENV_API or {DEFAULT_ENDPOINT}). "
+            "Auth and TLS read SUBSTRATE_ENV_AUTH_TOKEN(_FILE) and SUBSTRATE_ENV_TLS_*."
+        ),
+    )
+    parser.add_argument(
+        "--atespace",
+        default=DEFAULT_ATESPACE,
+        help=f"Substrate atespace (default: {DEFAULT_ATESPACE}).",
+    )
+    parser.add_argument(
+        "--template",
+        default=default_template,
+        help=f"ActorTemplate name registered by register-templates.sh (default: {default_template}).",
+    )
+    parser.add_argument(
+        "--run-id",
+        default=f"{default_run_prefix}-{int(time.time())}",
+        help="Prefix for environment IDs created by this run.",
+    )
+    parser.add_argument(
+        "--wake-timeout",
+        type=float,
+        default=900.0,
+        help="Seconds to wait for the initial cold image pull and wake (default: 900).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional path to write the JSON run summary.",
+    )
+
+
+def require_positive_finite(parser: argparse.ArgumentParser, flag: str, value: float) -> None:
+    """Reject non-finite or non-positive float CLI flags."""
+    if not math.isfinite(value) or value <= 0:
+        parser.error(f"{flag} must be finite and positive")
+
+
+def parse_boot_id(stdout: str) -> str:
+    """Extract the kernel boot_id emitted by the wait_ready shell probe."""
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if len(lines) < 2 or lines[0] != "READY":
+        raise ValueError(f"unexpected readiness output: {stdout!r}")
+    return lines[1]
+
+
+async def delete_if_exists(
+    client: Client,
+    env_id: str,
+    atespace: str,
+    *,
+    timeout: float = _DELETE_TIMEOUT_S,
+) -> None:
+    """Delete an environment, ignoring only NotFoundError."""
+    from ate_env_rl import NotFoundError
+
+    try:
+        await asyncio.wait_for(
+            client.delete(env_id, atespace=atespace, timeout=timeout),
+            timeout=timeout + 5.0,
+        )
+    except NotFoundError:
+        return
+
+
+async def cleanup_env(
+    client: Client,
+    env_id: str,
+    atespace: str,
+    *,
+    timeout: float = _DELETE_TIMEOUT_S,
+) -> None:
+    """Delete an environment in a finally block without masking an active error."""
+    if sys.exc_info()[0] is None:
+        await delete_if_exists(client, env_id, atespace, timeout=timeout)
+        return
+    try:
+        await delete_if_exists(client, env_id, atespace, timeout=timeout)
+    except Exception as exc:
+        print(f"[cleanup] failed to delete {atespace}/{env_id}: {exc}", file=sys.stderr, flush=True)
+
+
+async def wait_ready(
+    env: Env,
+    *,
+    timeout_s: float = 900.0,
+    poll_interval_s: float = 3.0,
+) -> tuple[float, int, str]:
+    """Wait until the guest executes a shell probe and return (elapsed_s, attempts, boot_id)."""
+    import grpc
+    from ate_env_rl import InfrastructureError, RpcError, SandboxStartError
+    from ate_env_rl.errors import START_FAILURE_CRASHED
+
+    retryable_codes = frozenset(
+        {
+            grpc.StatusCode.UNAVAILABLE,
+            grpc.StatusCode.DEADLINE_EXCEEDED,
+            grpc.StatusCode.RESOURCE_EXHAUSTED,
+            grpc.StatusCode.ABORTED,
+            grpc.StatusCode.INTERNAL,
+            grpc.StatusCode.UNKNOWN,
+            None,
+        }
+    )
+
+    t0 = time.monotonic()
+    attempts = 0
+    last_err = "no attempts completed before timeout"
+    while True:
+        remaining = timeout_s - (time.monotonic() - t0)
+        if remaining <= 0:
+            break
+        attempts += 1
+        call_timeout = min(120.0, remaining)
+        res = None
+        try:
+            res = await asyncio.wait_for(
+                env.shell("echo READY && cat /proc/sys/kernel/random/boot_id", timeout=call_timeout),
+                timeout=call_timeout,
+            )
+        except SandboxStartError as exc:
+            if exc.reason == START_FAILURE_CRASHED or not exc.retryable:
+                raise
+            last_err = f"{type(exc).__name__}({exc.reason}): {exc}"
+        except InfrastructureError as exc:
+            if not exc.retryable:
+                raise
+            last_err = f"{type(exc).__name__}: {exc}"
+        except RpcError as exc:
+            if exc.code not in retryable_codes:
+                raise
+            last_err = f"RpcError({exc.code}): {exc}"
+        except asyncio.TimeoutError:
+            last_err = f"probe timed out after {call_timeout:.1f}s"
+
+        if res is not None:
+            if res.exit_code == 0:
+                try:
+                    boot_id = parse_boot_id(res.stdout)
+                except ValueError as exc:
+                    last_err = str(exc)
+                else:
+                    return round(time.monotonic() - t0, 3), attempts, boot_id
+            else:
+                last_err = f"rc={res.exit_code} out={res.stdout!r} err={res.stderr!r}"
+
+        elapsed = time.monotonic() - t0
+        if attempts in (1, 3, 6) or attempts % 10 == 0:
+            print(f"  [wake] {env.id} attempt={attempts} ({elapsed:.1f}s): {last_err[:200]}", flush=True)
+        sleep_for = min(poll_interval_s, timeout_s - elapsed)
+        if sleep_for <= 0:
+            break
+        await asyncio.sleep(sleep_for)
+
+    raise TimeoutError(
+        f"timed out waking {env.id} after {timeout_s}s ({attempts} attempts); last_err={last_err}"
+    )
+
+
+async def bash_run(
+    env: Env,
+    script: str,
+    script_path: str,
+    *,
+    cwd: str = "",
+    timeout: float = 600.0,
+    check: bool = True,
+) -> dict[str, Any]:
+    """Write a bash script via FileSystemService and execute it via Env.shell.
+
+    Env.shell runs `sh -c` (dash on Ubuntu), so writing a script with
+    #!/usr/bin/env bash and running bash explicitly avoids POSIX sh differences.
+    """
+    full = "#!/usr/bin/env bash\nset -euo pipefail\n" + textwrap.dedent(script).lstrip()
+    await env.write_file(script_path, full.encode("utf-8"), mode=0o755)
+    t0 = time.monotonic()
+    res = await asyncio.wait_for(
+        env.shell(f"bash {shlex.quote(script_path)}", cwd=cwd, timeout=timeout),
+        timeout=timeout + _SHELL_TIMEOUT_SLACK_S,
+    )
+    out = {
+        "rc": res.exit_code,
+        "timed_out": res.timed_out,
+        "stdout": res.stdout[-_TAIL_BYTES:],
+        "stderr": res.stderr[-_TAIL_BYTES:],
+        "elapsed_s": round(time.monotonic() - t0, 3),
+    }
+    if check and (out["rc"] != 0 or out["timed_out"] is True):
+        raise RuntimeError(
+            f"{script_path} failed (rc={out['rc']}, timed_out={out['timed_out']}, "
+            f"elapsed={out['elapsed_s']}s)\n"
+            f"stdout tail:\n{out['stdout'][-2000:]}\n"
+            f"stderr tail:\n{out['stderr'][-2000:]}"
+        )
+    return out
+
+
+def patch_template_snapshot_config(yaml_text: str) -> str:
+    """Switch top-level snapshotConfig from MEMORY to ROOTFS without golden snapshots.
+
+    Works with or without optional sibling keys such as storageLocation. Raises
+    ValueError if preferredFidelity: SNAPSHOT_FIDELITY_MEMORY is missing or
+    appears more than once, or if goldenSnapshotConfig is already set.
+    """
+    lines = yaml_text.splitlines(keepends=True)
+    in_snapshot = False
+    child_indent: int | None = None
+    replaced = 0
+    out: list[str] = []
+    for line in lines:
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        is_content = bool(stripped.strip()) and not stripped.startswith("#")
+        if in_snapshot and is_content and indent == 0:
+            in_snapshot = False
+            child_indent = None
+        if not in_snapshot and indent == 0 and stripped.rstrip("\r\n") == "snapshotConfig:":
+            in_snapshot = True
+            child_indent = None
+            out.append(line)
+            continue
+        if in_snapshot and is_content:
+            if child_indent is None:
+                child_indent = indent
+            if indent == child_indent:
+                if stripped.startswith("goldenSnapshotConfig:"):
+                    raise ValueError("snapshotConfig already defines goldenSnapshotConfig")
+                if stripped.rstrip("\r\n") == "preferredFidelity: SNAPSHOT_FIDELITY_MEMORY":
+                    pad = " " * indent
+                    out.append(f"{pad}goldenSnapshotConfig:\n")
+                    out.append(f"{pad}  mode: GOLDEN_SNAPSHOT_MODE_DISABLED\n")
+                    out.append(f"{pad}preferredFidelity: SNAPSHOT_FIDELITY_ROOTFS\n")
+                    replaced += 1
+                    continue
+        out.append(line)
+    if replaced != 1:
+        raise ValueError(
+            "expected 1 preferredFidelity: SNAPSHOT_FIDELITY_MEMORY entry under "
+            f"snapshotConfig, found {replaced}"
+        )
+    return "".join(out)
+
+
+def write_results(path: Path | None, results: dict[str, Any]) -> None:
+    """Write JSON results when an output path was provided."""
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    print(f"[results] wrote {path}", flush=True)
+
+
+if __name__ == "__main__":
+    # Stdlib-only entry point used by register-templates.sh.
+    sys.stdout.write(patch_template_snapshot_config(sys.stdin.read()))
