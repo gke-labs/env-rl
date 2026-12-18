@@ -1,6 +1,6 @@
 # Plan: per-principal port capabilities
 
-Status: proposal against `main` at `9d4c6f68` and Substrate `v1.1.0`. Part 3 of the
+Status: proposal against `main` at `3fef899f` and Substrate `v1.1.0`. Part 3 of the
 [caller-auth plan](./README.md). It answers open question 3 of
 [authentication.md](./authentication.md#open-questions). Rows `CA-60` to `CA-78` of
 [acceptance-criteria.md](./acceptance-criteria.md). Decisions `CA-T` to `CA-Z` are proposals until
@@ -55,11 +55,11 @@ the review. No pull request is implemented. Issue: #44, the item "Per-principal 
   `_set_host()` puts it in the URL user info of `host`, and `renew_ws_capability()` makes a new one
   (`:895-916`). The SDK's `RemoteConversation` opens the event WebSocket with
   `websockets.connect(ws_url)`: no headers, no TLS context, and the query string dropped
-  ([README.md:586-612](../../../integrations/openhands/README.md#limits)).
+  ([README.md:615-641](../../../integrations/openhands/README.md#limits)).
 - The workspace refuses `api_token` together with `SUBSTRATE_ENV_TLS_CLIENT_CERT` (`CA-14`,
   [workspace.py:848-851](../../../integrations/openhands/src/ate_env_openhands/workspace.py#L848-L851)).
   The event WebSocket presents no client certificate. Thus a `RemoteConversation` needs `api_token`,
-  and the README says so (`:608-612`).
+  and the README says so (`:639-641`).
 - An OIDC caller that sets `api_token` to its ID token passes REST requests, but its v1 capability
   is keyed with the ID token and fails verification. An mTLS caller has no `api_token`. Thus neither
   can open the event WebSocket.
@@ -136,7 +136,9 @@ message MintPortCapabilityResponse {
 - The caller's principal is the one its credential gives: `token:static`, `token:<name>`,
   `mtls:<SPIFFE ID>` or `oidc:<provider>:<sub>`. The key file needs an authenticator, thus the
   minting server never sees `anonymous`. For a `token:` principal the server binds the capability to
-  the token the principal has at the mint (see the v2 format).
+  the bearer token that authenticated the `MintPortCapability` call (not a re-read of the token file
+  inside the handler, so a concurrent reload cannot bind a caller of the old token to the new token;
+  see the v2 format).
 - Without `-port-capability-key-file` the RPC answers `FailedPrecondition` with a message that names
   the flag. With it, `GetServerInfo` lists the feature `port_capability_mint` (`CA-68`).
 - The server never logs a minted capability, and no span attribute carries it (`CA-77`).
@@ -151,10 +153,11 @@ mac = hex HMAC-SHA256(key[key id],
   atespace + "\n" + id + "\n" + port + "\n" + expiry + "\n" + token binding)
 ```
 
-- `<token binding>` is the hex SHA-256 of the principal's current token for `token:static` (the
-  content of `-auth-token-file`) and `token:<name>` (that name's token in `-auth-tokens-file`), and
-  empty for `mtls:` and `oidc:`. It is never in the capability text. Verification computes it from
-  the token the server has at that moment, thus a rotation of the static token, or a new value for a
+- `<token binding>` is the hex SHA-256 of the bearer token that authenticated the
+  `MintPortCapability` call for `token:static` and `token:<name>`, and empty for `mtls:` and
+  `oidc:`. It is never in the capability text. Verification computes it from the token the server
+  currently holds for that principal (`-auth-token-file` for `token:static`, or that name's token in
+  `-auth-tokens-file` for `token:<name>`), thus a rotation of the static token, or a new value for a
   named token under the same name, revokes every v2 capability minted under the old token, as a
   rotation revokes every v1 capability today ([threat-model.md:78](../../security/threat-model.md))
   (`CA-78`, decision `CA-Z`). `CA-45` already compares named tokens by their SHA-256.
@@ -247,7 +250,9 @@ mac = hex HMAC-SHA256(key[key id],
   `(*Client).MintPortCapability(ctx, atespace, id string, port int, ttl time.Duration) (capability string, expiry time.Time, err error)`.
 - **Python** (`ate_env_rl.Client`):
   `async mint_port_capability(id, port, *, atespace=..., ttl: float | timedelta | None = None)`
-  (seconds as a `float` or a `timedelta`) returning `PortCapability(capability, expire_time)`, and
+  (seconds as a `float` or a `timedelta`, sent in the protobuf `Duration` as given without rounding,
+  mapping a server `InvalidArgument` such as fractional seconds or 1 to 59 s to its existing error)
+  returning `PortCapability(capability, expire_time)`, and
   `Env.mint_port_capability(port, ttl: float | timedelta | None = None)`.
 - One parity test runs both against the same fake server and checks the request fields, the default
   TTL and the error mapping (`CA-73`). The [parity matrix](../go-client-parity/parity-matrix.md)
@@ -401,8 +406,12 @@ One change per pull request:
 3. **P3** Go and Python client methods and the parity test (`CA-73`). Depends on P2.
 4. **P4** Manifest `--api-port-capability-secret` and `port-capability-secret` (`CA-75`). Depends on
    P1.
-5. **P5** OpenHands mints through the client, with the v1 fallback (`CA-74`). Threat model: the
-   OpenHands row. Depends on P3.
+5. **P5** OpenHands mints through the client, with the v1 fallback only on a server without the
+   feature (`CA-74`), updates `integrations/openhands/README.md` for the 60-second
+   `ws_capability_ttl` minimum on v2, and updates
+   `integrations/openhands/tests/test_workspace.py:459` and `:540` (which pass
+   `ws_capability_ttl=1`, valid on v1 and an error on v2). Threat model: the OpenHands row. Depends
+   on P3.
 6. **P6** Kind e2e (`CA-76`). Depends on P2, P3 and P4.
 
 ```mermaid
