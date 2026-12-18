@@ -1973,10 +1973,12 @@ user needs to know across them.
   wake budget (`docs/plans/ate-env-api/acceptance-criteria.md`, `WF-25`, issue #255).
 - `CreateEnvironment`, `EnsureImageTemplate` and `WarmImage` with a
   `rootfs_image` now rebake, at once, a derived template whose golden snapshot
-  failed when the request names the same digest from another repository. The
-  derived name keeps only the digest, so a create that named a reachable
-  registry used to wait out the 10-minute backoff on a template that failed on
-  an unreachable one. A template that environments use is still kept.
+  failed when the request names the same digest from another repository
+  (compared without tag or digest). The derived name keeps only the digest, so a
+  create that named a reachable registry used to wait out the 10-minute backoff
+  on a template that failed on an unreachable one. Within one replica, each
+  failing repository triggers an immediate rebake at most once per 10-minute
+  backoff, and a template that environments use is still kept.
 - `clients/python`: `Client`, `SubstrateBackendDriver`, and the `reap_by_label`,
   `reap_orphans`, and `verify_by_label` helpers (sync and async) now unwrap
   `ate_env_rl.config.SecretStr` bearer tokens (such as `FleetConfig.auth_token`)

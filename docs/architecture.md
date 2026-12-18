@@ -183,7 +183,7 @@ sequenceDiagram
   API->>ATE: GetActorTemplate(atespace, derived_name)
   alt Derived template exists
     Note over API: Return FailedPrecondition if digest mismatches (sameImageDigest)
-    Note over API,Control: recreateFailedImageTemplate if golden snapshot failed >= failedTemplateRecreateAfter (or at once for another repository) and unused
+    Note over API,Control: recreateFailedImageTemplate if golden snapshot failed >= failedTemplateRecreateAfter (or at once for another repository not yet failed in that window) and unused
   else Derived template missing (ErrNotFound)
     API->>ATE: GetActorTemplate(atespace, base)
     Note over API,ATE: Returns FailedPrecondition if base template missing
@@ -208,8 +208,10 @@ Key non-obvious points:
   `ensureImageTemplate` also takes the write lock and calls `recreateFailedImageTemplate` when a
   golden bake failed at least `failedTemplateRecreateAfter` (10m) ago, recreating at zero
   `templateUsers`. A failed template is due at once when the request names its digest from another
-  repository than the one it runs (`recreateDue`): the bake may have failed on a repository the
-  nodes can't reach, and the derived name keeps only the digest. `GetImageStatus` reads only.
+  repository than the one it runs (compared without tag or digest) and that repository has not
+  already failed on this replica within `failedTemplateRecreateAfter` (`recreateDue`): the bake may
+  have failed on a repository the nodes can't reach, and the derived name keeps only the digest.
+  `GetImageStatus` reads only.
 - When the derived template is missing, `getOrCreateImageTemplate` reads the base template, failing
   with `codes.FailedPrecondition` if missing or `codes.InvalidArgument` if `DeriveImageTemplate`
   finds neither free `"guest"`/`GuestMountPath` (`/ate`) (`checkGuestSlotFree`) nor one
