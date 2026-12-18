@@ -3492,3 +3492,64 @@ async def test_fl48_close_async_clears_cancelled_commit_on_cancel_call() -> None
         assert driver._ttl._entries == {}
         assert driver._ttl._task is None
         assert not driver._ttl._pending_calls
+
+async def test_issue246_cancelled_delete_unpooled_after_teardown_retries_in_background() -> None:
+    """Issue #246: cancelling _delete_unpooled_after_teardown(torn_down=True) outside close()
+    spawns a background delete so the actor does not stay live on the server."""
+    async with _ttl_driver() as (driver, client, clock):
+        inst = await driver.acquire_async("default-template", "run-1")
+        aid = inst.instance_id
+        client.delete_entered = asyncio.Event()
+        client.delete_gate = asyncio.Event()
+
+        task = asyncio.create_task(
+            driver._delete_unpooled_after_teardown(aid, "test-teardown", torn_down=True)
+        )
+        await asyncio.wait_for(client.delete_entered.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Outside close(), a single background delete must be queued to finish deletion.
+        assert not driver._closing
+        assert list(driver._background_deletes.values()) == [aid]
+        assert aid not in driver._ttl._entries
+
+        # Unblock delete so the background retry deletes the actor on the server.
+        client.delete_gate.set()
+        await _wait_until(lambda: not driver._background_tasks)
+        assert aid not in driver._owned_actors
+        assert aid not in client.environments
+        clock.advance(120.0)
+        await asyncio.sleep(0.02)
+        assert client.ttl_calls == []
+
+
+async def test_issue246_cancelled_warm_pool_abandoned_delete_retries_in_background() -> None:
+    """Issue #246: cancelling warm_pool while _delete_abandoned deletes post-teardown actors
+    outside close() retries deletion in the background."""
+    async with _ttl_driver() as (driver, client, _clock):
+        client.suspend_entered = asyncio.Event()
+        client.suspend_gate = asyncio.Event()
+        warm_task = asyncio.create_task(
+            driver.warm_pool_async("default-template", 1, wait=True, run_id="run-1")
+        )
+        await asyncio.wait_for(client.suspend_entered.wait(), timeout=2.0)
+        aid = next(iter(driver._ttl._entries))
+
+        await driver.reap_async("run-1")
+
+        client.delete_entered = asyncio.Event()
+        client.delete_gate = asyncio.Event()
+        client.suspend_gate.set()
+        await asyncio.wait_for(client.delete_entered.wait(), timeout=2.0)
+
+        warm_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await warm_task
+
+        assert list(driver._background_deletes.values()) == [aid]
+        client.delete_gate.set()
+        await _wait_until(lambda: not driver._background_tasks)
+        assert aid not in driver._owned_actors
+        assert aid not in client.environments
