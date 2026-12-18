@@ -3492,3 +3492,67 @@ async def test_fl48_close_async_clears_cancelled_commit_on_cancel_call() -> None
         assert driver._ttl._entries == {}
         assert driver._ttl._task is None
         assert not driver._ttl._pending_calls
+
+async def test_issue236_cancelled_recycle_keeps_ttl_when_other_run_reaps_after_return_popped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #236: a concurrent other-run teardown after _return_popped must not drop TTL renewal."""
+    async with _ttl_driver() as (driver, client, clock):
+        inst = await driver.acquire_async("default-template", "run-A")
+        aid = inst.instance_id
+        client.suspend_entered = asyncio.Event()
+        client.suspend_gate = asyncio.Event()
+
+        orig_return_popped = driver._return_popped
+
+        def _return_popped_then_other_run_teardown(
+            actor_id: str, instance: Any, teardowns: int
+        ) -> bool:
+            torn_down = orig_return_popped(actor_id, instance, teardowns)
+            # Simulate a reap of another run starting on another thread right after
+            # _return_popped releases self._lock.
+            with driver._lock:
+                driver._teardowns += 1
+            return torn_down
+
+        monkeypatch.setattr(driver, "_return_popped", _return_popped_then_other_run_teardown)
+
+        rel_task = asyncio.create_task(driver.release_async(aid, recycle=True))
+        await asyncio.wait_for(client.suspend_entered.wait(), timeout=2.0)
+        rel_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await rel_task
+
+        assert driver._owned_actors[aid].run_id == "run-A"
+        assert aid in driver._ttl._entries
+        clock.advance(60.0)
+        await _wait_until(lambda: any(c[0] == aid for c in client.ttl_calls))
+
+
+async def test_issue236_failed_delete_restores_ttl_when_other_run_reaps_after_return_popped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #236 sibling: a concurrent other-run teardown after _return_popped must not skip TTL restore."""
+    async with _ttl_driver() as (driver, client, clock):
+        inst = await driver.acquire_async("default-template", "run-A")
+        aid = inst.instance_id
+        client.delete_fail_ids.add(aid)
+
+        orig_return_popped = driver._return_popped
+
+        def _return_popped_then_other_run_teardown(
+            actor_id: str, instance: Any, teardowns: int
+        ) -> bool:
+            torn_down = orig_return_popped(actor_id, instance, teardowns)
+            with driver._lock:
+                driver._teardowns += 1
+            return torn_down
+
+        monkeypatch.setattr(driver, "_return_popped", _return_popped_then_other_run_teardown)
+
+        await driver.release_async(aid, recycle=False)
+
+        assert driver._owned_actors[aid].run_id == "run-A"
+        assert aid in driver._ttl._entries
+        clock.advance(60.0)
+        await _wait_until(lambda: any(c[0] == aid for c in client.ttl_calls))
