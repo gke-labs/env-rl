@@ -7,6 +7,10 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `benchmarking/swebench/run-in-cluster.sh`: `BUILD_ONLY=1` and
+  `LOADER_IMAGE=<image>` flags to separate per-shard `ko build` image
+  preparation from Job launch, removing build-lock delays during multi-shard
+  rollouts (#254).
 - `integrations/uni-agent/scripts/resolve_images.sh` and
   `benchmarking/swebench/mirror-images.sh` now share
   `hack/util/crane-mirror.sh` to mint one `gcloud` OAuth token into a private

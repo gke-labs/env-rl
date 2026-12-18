@@ -739,7 +739,8 @@ push, the last of `N` simultaneous shards waits for `N - 1` builds; size
 `KODATA_LOCK_TIMEOUT` to at least `(N - 1)` times one build+push (for example
 `600`–`900` on a cold build cache), or warm the cache with one shard first. The
 lock records the holder's PID and automatically removes stale locks if a
-previous holder died without running its `EXIT` trap (`SIGKILL` or OOM). Set `SKIP_REPORT=1` (default `0`) to skip the per-shard local
+previous holder died without running its `EXIT` trap (`SIGKILL` or OOM).
+Set `SKIP_REPORT=1` (default `0`) to skip the per-shard local
 `swebench-loader report` build when aggregating all shard `.jsonl` files
 afterward.
 

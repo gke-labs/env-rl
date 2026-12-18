@@ -796,6 +796,62 @@ def test_sl33_fails_on_empty_ko_build_output(tmp_path: pathlib.Path) -> None:
     assert "empty image reference" in res.stderr
 
 
+def test_sl33_fails_on_whitespace_only_ko_build_output(tmp_path: pathlib.Path) -> None:
+    """SL-33: BUILD_ONLY=1 fails non-zero if ko build prints only whitespace."""
+    sb = _setup_sandbox(tmp_path)
+    _make_executable(sb["bin"] / "ko", "#!/usr/bin/env bash\nprintf '   \\t  \\n'\n")
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"wsko"}\n', encoding="utf-8")
+
+    res = _run_script(sb, "run-ws-ko", ds, extra_env={"BUILD_ONLY": "1"})
+    assert res.returncode == 1
+    assert "empty image reference" in res.stderr
+
+
+def test_sl34_accepts_512_char_loader_image(tmp_path: pathlib.Path) -> None:
+    """SL-34: valid 512-char LOADER_IMAGE passes validation (without POSIX RE_DUP_MAX overflow)."""
+    sb = _setup_sandbox(tmp_path)
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"img512"}\n', encoding="utf-8")
+    prefix = "gcr.io/fake/"
+    suffix = "@sha256:" + ("a" * 64)
+    img512 = prefix + ("b" * (512 - len(prefix) - len(suffix))) + suffix
+    assert len(img512) == 512
+
+    res = _run_script(
+        sb,
+        "run-img512",
+        ds,
+        extra_env={"LOADER_IMAGE": img512, "SKIP_REPORT": "1"},
+        unset_env=["KO_DOCKER_REPO"],
+    )
+    assert res.returncode == 0, res.stderr
+    jobs = list(sb["state"].glob("job-*.yaml"))
+    assert len(jobs) == 1
+    assert f'image: "{img512}"' in jobs[0].read_text(encoding="utf-8")
+
+
+def test_sl34_warns_on_missing_trajectory_path_with_slash(tmp_path: pathlib.Path) -> None:
+    """SL-34: missing -trajectory path containing '/' warns on stderr under LOADER_IMAGE."""
+    sb = _setup_sandbox(tmp_path)
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"misstraj"}\n', encoding="utf-8")
+
+    res = _run_script(
+        sb,
+        "run-miss-traj",
+        ds,
+        extra_env={
+            "LOADER_IMAGE": "gcr.io/fake/swebench-loader@sha256:0123456789abcdef",
+            "SKIP_REPORT": "1",
+        },
+        extra_args=["-trajectory", "./missing-dir/custom.yaml"],
+        unset_env=["KO_DOCKER_REPO"],
+    )
+    assert res.returncode == 0, res.stderr
+    assert "warning: -trajectory './missing-dir/custom.yaml' contains '/'" in res.stderr
+
+
 def test_pod_wait_uses_controller_uid_to_avoid_stale_pod(
     tmp_path: pathlib.Path,
 ) -> None:

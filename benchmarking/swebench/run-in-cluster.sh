@@ -140,7 +140,7 @@ if [[ "${BUILD_ONLY}" == "1" && -n "${LOADER_IMAGE}" ]]; then
   exit 2
 fi
 if [[ -n "${LOADER_IMAGE}" ]]; then
-  if [[ ! "${LOADER_IMAGE}" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,511}$ || "${LOADER_IMAGE}" == *".."* ]]; then
+  if [[ ! "${LOADER_IMAGE}" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ || ${#LOADER_IMAGE} -gt 512 || "${LOADER_IMAGE}" == *".."* ]]; then
     echo "LOADER_IMAGE must be a valid container image reference (got '${LOADER_IMAGE}')" >&2
     exit 2
   fi
@@ -458,6 +458,8 @@ bake_trajectory() {
         done <<< "${assets}"
       fi
       el="/var/run/ko/traj/${TRAJ_N}/${base}"
+    elif [[ "${el}" == */* && "${el}" != /var/run/ko/* ]]; then
+      echo "warning: -trajectory '${el}' contains '/' but is not a file on disk; passing through unchanged" >&2
     fi
     out+=("${el}")
   done
@@ -520,7 +522,7 @@ if [[ -n "${LOADER_IMAGE}" ]]; then
 else
   IMAGE="$(KO_DOCKER_REPO="${KO_DOCKER_REPO}/swebench-loader" ko build --bare ./cmd/benchmarking/swebench-loader)"
   release_kodata_lock
-  if [[ -z "${IMAGE}" ]]; then
+  if [[ -z "${IMAGE//[[:space:]]/}" ]]; then
     echo "ko build returned an empty image reference" >&2
     exit 1
   fi
