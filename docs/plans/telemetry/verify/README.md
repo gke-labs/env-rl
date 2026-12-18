@@ -255,10 +255,12 @@ entry too.
   cancel of `_delete_abandoned`, `_delete_unpooled_after_teardown` or `_delete_unpooled` while it
   awaits its removal outside `close()`, after which no `remove_nowait` and no background delete
   follows. In both cases the code keeps the actor in renewal until the next reap or `close()`. A
-  reap ends only after its removal landed: a reap cancelled before that is outside the model. A
-  `track_async` that raises or is cancelled (`CancelledError`, which the handler takes as a
-  `BaseException`) is outside it too: `WarmCommit` and `WarmAbandoned` need the track to have
-  landed, and the handler's `remove_nowait` is not modelled.
+  reap ends only after its removal landed: a reap cancelled before that is outside the model. So is
+  the `is_tracked_async` check of a recycle, which deletes an actor whose entry such a reap removed
+  (#287): `RecycleDone` pools an actor with or without an entry. A `track_async` that raises or is
+  cancelled (`CancelledError`, which the handler takes as a `BaseException`) is outside it too:
+  `WarmCommit` and `WarmAbandoned` need the track to have landed, and the handler's `remove_nowait`
+  is not modelled.
 - `output_resume.dfy` covers a follow only. The Go read without `follow` (`RS-15`) is outside it.
   Which failure is resumable is an input of the model: `unresumable` and `_unresumable` are not
   modelled, and `ProcessLostError`, a closed channel and the caller's cancel are one `Stopped`

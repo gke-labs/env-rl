@@ -1932,6 +1932,40 @@ async def test_fl41_renews_pooled_and_recycled_environments(wait_flag: bool) -> 
         await _wait_until(lambda: len(client.ttl_calls) > before_repool)
 
 
+@pytest.mark.parametrize("two_loops", [False, True], ids=["one_loop", "two_loops"])
+async def test_fl41_recycle_after_cancelled_reap_deletes_untracked_actor(two_loops: bool) -> None:
+    """FL-41 (#287): a recycle after a reap cancelled in delete() does not pool an unrenewed actor."""
+    make_driver = _owned_ttl_driver if two_loops else _ttl_driver
+    async with make_driver() as (driver, client, clock):
+        inst = await driver.acquire_async("default-template", "run-1")
+        aid = inst.instance_id
+        client.delete_entered = asyncio.Event()
+        client.delete_gate = asyncio.Event()
+        reap_task = asyncio.create_task(driver.reap_async("run-1"))
+        await asyncio.wait_for(client.delete_entered.wait(), timeout=2.0)
+        reap_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reap_task
+        client.delete_entered = None
+        client.delete_gate = None
+        assert aid in driver._owned_actors
+        await _wait_until(lambda: aid not in driver._ttl._entries)
+
+        await driver.release_async(aid, recycle=True)
+        assert driver.pool_size("default-template") == 0
+        assert aid not in driver._owned_actors
+        assert aid not in client.environments
+
+        run2 = await driver.acquire_async("default-template", "run-2")
+        assert run2.instance_id != aid
+        await _wait_until(lambda: run2.instance_id in driver._ttl._entries)
+        before = len(client.ttl_calls)
+        clock.advance(60.0)
+        await _wait_until(
+            lambda: any(c[0] == run2.instance_id for c in client.ttl_calls[before:])
+        )
+
+
 # ---------------------------------------------------------------------------
 # FL-42: Pre-delete removal, failed-delete immediate restore, vanished warm actor
 # ---------------------------------------------------------------------------

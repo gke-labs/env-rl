@@ -2793,8 +2793,14 @@ class SubstrateBackendDriver(BackendDriver):
                         instance.rootfs_image,
                         instance.egress_policy_key,
                     )
+                    # A reap cancelled after its TTL removal leaves the actor
+                    # owned and unrenewed: pooling it would hand a later run an
+                    # actor that can expire mid-rollout (FL-41), so delete it.
+                    tracked = self._time_to_live_s is None or await self._ttl.is_tracked_async(
+                        instance_id
+                    )
                     with self._lock:
-                        pooled = self._may_pool(teardowns)
+                        pooled = tracked and self._may_pool(teardowns)
                         if pooled:
                             if self._time_to_live_s is not None:
                                 self._ttl.set_state_nowait(instance_id, "pooled")
@@ -2804,9 +2810,16 @@ class SubstrateBackendDriver(BackendDriver):
                         self._observe("warm_add", 1)
                         logger.info("Recycled actor %s to paused warm pool", instance_id)
                         return
-                    # The reap could not see this actor (it was popped above), so
-                    # pooling it now would outlive the teardown: delete it below.
-                    logger.info("Teardown ran while recycling actor %s; deleting it", instance_id)
+                    if not tracked:
+                        logger.info(
+                            "Actor %s left TTL renewal before its recycle; deleting it", instance_id
+                        )
+                    else:
+                        # The reap could not see this actor (it was popped above), so
+                        # pooling it now would outlive the teardown: delete it below.
+                        logger.info(
+                            "Teardown ran while recycling actor %s; deleting it", instance_id
+                        )
                 except Exception as e:
                     logger.warning(
                         "Failed to suspend actor %s for recycle, deleting: %s", instance_id, e

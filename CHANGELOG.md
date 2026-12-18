@@ -2050,6 +2050,13 @@ user needs to know across them.
   both the non-empty and empty-entries paths
   (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-42, FL-45, FL-48, FL-49,
   Ref #132).
+- `clients/python`: with `time_to_live_s` set, `SubstrateBackendDriver`
+  `release_async(recycle=True)` now deletes an actor that left TTL renewal
+  instead of pooling it. A reap cancelled after its TTL removal leaves its
+  actors owned and unrenewed. Before, recycling one of them put it back in the
+  warm pool, and the next run that claimed it got no renewal and could see it
+  expire mid-rollout (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-41,
+  issue #287).
 - `clients/go`: a follow of the output (`Run` without `Poll`, `Wait`) no
   longer reopens the stream when a server failure such as `PermissionDenied`
   arrives as the output window ends. It returns the failure from that attempt,
