@@ -129,7 +129,8 @@ func (p *Process) followOutput(ctx context.Context, follow bool, offset int64, o
 // onMsg until onMsg reports the exit, the stream ends or it fails. It
 // reports whether a message arrived. A follow stream that is still open
 // once window has passed since the open and its response headers have
-// arrived is ended by the client, and windowEnded is then true.
+// arrived is ended by the client, and windowEnded is then true when Recv
+// fails with that cancel.
 func (p *Process) outputAttempt(ctx context.Context, req *ateenvv1alpha.StreamProcessOutputRequest, window time.Duration, onMsg func(*ateenvv1alpha.ProcessOutput) bool) (progress, windowEnded bool, err error) {
 	actx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -166,7 +167,9 @@ func (p *Process) outputAttempt(ctx context.Context, req *ateenvv1alpha.StreamPr
 			return progress, false, nil
 		}
 		if err != nil {
-			return progress, ended.Load() && ctx.Err() == nil, err
+			// Only the client's cancel is a window end: a server status
+			// that arrives as the window passes is the attempt's failure.
+			return progress, ended.Load() && ctx.Err() == nil && status.Code(err) == codes.Canceled, err
 		}
 		progress = true
 		if onMsg(msg) {
