@@ -1,7 +1,7 @@
 # Plan: interactive attach over ate-env
 
-Status: proposal, 2026-12-15, checked against `main` at `ffef3d11`, Substrate `v1.0.0` and Harbor
-`0.25.0` (the version in `uv.lock`). The criteria are rows `AT-1` to `AT-38` of
+Status: proposal, 2026-12-15, checked against `main` at `ffef3d11`, Substrate `v1.1.0` and Harbor
+`0.25.0` (the version in `uv.lock`). The criteria are rows `AT-1` to `AT-39` of
 [acceptance-criteria.md](./acceptance-criteria.md), all open. Decisions `AT-A` to `AT-J` are
 proposals until the review. Issue: the "Interactive shell / attach (PTY)" item of the
 production-readiness issue #44.
@@ -116,7 +116,7 @@ ate-env `RuntimeError` escapes that `except` and prints a traceback.
 The Go SDK gets one helper, `Process.Attach`, that owns the three pumps and the reconnects. The CLI
 owns the terminal: raw mode, signals and the exit code. Harbor's provider runs the CLI.
 
-### Go SDK: `Process.Attach` (`AT-1` to `AT-14`, `AT-35`, `AT-38`)
+### Go SDK: `Process.Attach` (`AT-1` to `AT-14`, `AT-35`, `AT-38`, `AT-39`)
 
 ```go
 // TerminalSize is a window size in character cells.
@@ -132,7 +132,8 @@ type AttachOptions struct {
 // Attach copies opts.Stdin to the process, writes its output to opts.Stdout and
 // forwards sizes from opts.Resize until the process exits, and returns the exit.
 // If writing to opts.Stdout returns an error, Attach stops and returns that error.
-// Two concurrent Attach calls on the same Process are not permitted.
+// Two concurrent Attach calls on the same Process (or process ID) are undefined
+// behavior; callers must serialize Attach per process.
 func (p *Process) Attach(ctx context.Context, opts AttachOptions) (*ateenvv1alpha.Process, error)
 ```
 
@@ -141,8 +142,9 @@ func (p *Process) Attach(ctx context.Context, opts AttachOptions) (*ateenvv1alph
   buffers into writers, so `Run` keeps its buffers and Attach passes `opts.Stdout`, and adds a hook
   that the loop calls after a stream reopened following a failure delivers its response headers or
   its first message (`AT-5`, `AT-9`). If writing to `opts.Stdout` returns an error, Attach stops and
-  returns it without resuming. A lost process returns `ProcessLostError`, as in `Run` (`AT-10`), and
-  a `NotFound` naming the environment returns the environment error at once (`AT-11`).
+  returns it without resuming (`AT-39`). A lost process returns `ProcessLostError`, as in `Run`
+  (`AT-10`), and a `NotFound` naming the environment returns the environment error at once
+  (`AT-11`).
 - **Silent sessions.** A shell at an idle prompt prints nothing. With `RS-37` deployed, its stream
   gets headers at once, ends at each window and reopens without counting a failure (`AT-6`). Without
   `RS-37`, the route timeout cuts each silent stream before any header, which counts against the
@@ -154,12 +156,11 @@ func (p *Process) Attach(ctx context.Context, opts AttachOptions) (*ateenvv1alph
   wakes the guest only after the first message (`server.go:1016-1021`), so an idle session holds no
   input stream through the router. A send that fails drops that stream; its bytes are not sent again
   (`AT-7`, `AT-35`, `AT-8`, decision `AT-C`). When the output stream fails with a resumable failure,
-  or when the open input stream's context ends, Attach also drops the open input stream so the next
-  read opens a new stream instead of sending on the broken pre-failure stream (`AT-38`). This
-  matches `-reactive-wake`, which never replays `WriteProcessInput`. A blocked send on the input
-  stream does not delay the output pump or the return of `Attach`. At `io.EOF` from `opts.Stdin` it
-  sends `close` (`AT-14`). Each new stream runs `ensureAwake`, so a keystroke during a suspend wakes
-  the environment.
+  Attach drops any open input stream so the next read opens a new stream instead of sending on the
+  broken pre-failure stream (`AT-38`). This matches `-reactive-wake`, which never replays
+  `WriteProcessInput`. A blocked send on the input stream does not delay the output pump or the
+  return of `Attach`. At `io.EOF` from `opts.Stdin` it sends `close` (`AT-14`). Each new stream runs
+  `ensureAwake`, so a keystroke during a suspend wakes the environment.
 - **Resize.** Each value from `opts.Resize` calls `ResizeProcess`, clamped to 65535 so a huge
   terminal cannot fail the call (`AT-2`, `AT-3`). Attach sets the hook so that after a stream
   reopened following a failure delivers its response headers or its first message, it sends the
@@ -318,10 +319,10 @@ Proposed, to be decided in the review:
 ## Testing
 
 - **Go SDK unit tests** (`clients/go`): `AT-1` to `AT-4` and `AT-14` run against the unit fixture
-  with a real guest PTY on Linux, as `TestProcessTTYAndResize` does. `AT-5` to `AT-13`, `AT-35` and
-  `AT-38` run against the `fakeProcesses` server of `run_test.go`, extended to send headers at once,
-  to cut output and input streams after N bytes, and to record each input stream's bytes. They use
-  the existing `outputWindow` override (`clients/go/export_test.go:44`).
+  with a real guest PTY on Linux, as `TestProcessTTYAndResize` does. `AT-5` to `AT-13`, `AT-35`,
+  `AT-38` and `AT-39` run against the `fakeProcesses` server of `run_test.go`, extended to send
+  headers at once, to cut output and input streams after N bytes, and to record each input stream's
+  bytes. They use the existing `outputWindow` override (`clients/go/export_test.go:44`).
 - **CLI unit tests** (`cmd/ate-env`): `AT-18` and `AT-28` run without a terminal against a recording
   fake `ProcessService` and `EnvironmentService` on a local gRPC server, as `TestServerInfoCommand`
   does (`cmd/ate-env/main_test.go:406-436`). `AT-15` to `AT-17`, `AT-19` to `AT-27`, `AT-36` and
@@ -340,13 +341,13 @@ Proposed, to be decided in the review:
 
 ## Pull requests
 
-1. This plan and the criteria (`AT-1` to `AT-38`, all open). Docs only.
+1. This plan and the criteria (`AT-1` to `AT-39`, all open). Docs only.
 2. `clients/go`: `followOutput` writes into writers and calls a hook after a stream reopened
    following a failure delivers its response headers or its first message. A refactor with no
    behavior change, guarded by the `Run`, `Poll` and resume tests. Criteria: none. Depends on 1.
 3. `clients/go`: `Process.Attach`, `AttachOptions` and `TerminalSize` (`AT-1` to `AT-14`, `AT-35`,
-   `AT-38`). Updates `clients/go/README.md` and the parity matrix (an "Attach" row, "ahead: Python
-   follow-up"). Depends on 2 and on the `RS-37` eager headers PR.
+   `AT-38`, `AT-39`). Updates `clients/go/README.md` and the parity matrix (an "Attach" row, "ahead:
+   Python follow-up"). Depends on 2 and on the `RS-37` eager headers PR.
 4. `cmd/ate-env`: `ate-env <id> attach` (`AT-15` to `AT-28`, `AT-36`, `AT-37`), `golang.org/x/term`
    and `golang.org/x/sys` as direct dependencies, and the "Interactive attach" section of the threat
    model. Depends on 3.
