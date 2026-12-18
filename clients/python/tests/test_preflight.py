@@ -856,3 +856,60 @@ def test_pw53_image_placement_reads_node_cache_bytes():
         bad_plan["domains"][0]["node_cache_bytes"] = bad
         with pytest.raises(ValueError, match="node_cache_bytes"):
             ImagePlacement.from_dict(bad_plan)
+
+async def test_pairs_of_two_templates_are_warmed_from_their_own_template(fake_stack):
+    """PW-44: PreflightWarmer warms (base template, image) pairs from each pair's own template."""
+    client, fakes = fake_stack
+    fakes.environments.domain_nodes = dict(NODES)
+    for tmpl, img in (("tmpl-small", IMG_A), ("tmpl-large", IMG_A), ("tmpl-large", IMG_B)):
+        digest = img.split("@sha256:", 1)[1]
+        fakes.environments.image_templates[("ate-env", f"{tmpl}-{digest[:12]}")] = (
+            env_pb2.ImageStatus(golden=env_pb2.GOLDEN_SNAPSHOT_STATE_READY)
+        )
+    plan = {
+        "schema_version": "v1",
+        "domains": [
+            {"name": "d0", "selector": {"ate-env/domain": "d0"}, "nodes": 2, "node_slots": 4},
+        ],
+        "images": [
+            {"image": IMG_A, "domains": ["d0"], "template": "tmpl-small"},
+            {"image": IMG_A, "domains": ["d0"], "template": "tmpl-large"},
+            {"image": IMG_B, "domains": ["d0"], "template": "tmpl-large"},
+        ],
+    }
+    warmer = PreflightWarmer(
+        client,
+        plan,
+        run_id="pf-pairs",
+        probes_per_node=1,
+        max_rounds=2,
+        golden_timeout=2.0,
+        golden_poll=0.01,
+    )
+    coverage = await warmer.run()
+    assert coverage.complete and coverage.clean
+    assert [(g.base_template, g.image) for g in coverage.goldens] == [
+        ("tmpl-small", IMG_A),
+        ("tmpl-large", IMG_A),
+        ("tmpl-large", IMG_B),
+    ]
+    assert [(ic.template, ic.image) for ic in coverage.domains[0].images] == [
+        ("tmpl-small", IMG_A),
+        ("tmpl-large", IMG_A),
+        ("tmpl-large", IMG_B),
+    ]
+    warm_pairs = sorted((r.template.name, r.rootfs_image) for r in fakes.environments.warm_requests)
+    assert warm_pairs == sorted(
+        [("tmpl-small", IMG_A), ("tmpl-large", IMG_A), ("tmpl-large", IMG_B)]
+    )
+    as_json = coverage.to_dict()
+    assert [g["base_template"] for g in as_json["goldens"]] == [
+        "tmpl-small",
+        "tmpl-large",
+        "tmpl-large",
+    ]
+    assert [ic["template"] for ic in as_json["domains"][0]["images"]] == [
+        "tmpl-small",
+        "tmpl-large",
+        "tmpl-large",
+    ]
