@@ -90,8 +90,9 @@ server flag has no such limit, so an operator with a larger policy mounts the fi
 
 - `GetServerInfo` lists the feature `default_egress_policy` when the flag is set.
 - The response of `GetEnvironmentEgressPolicy` gains a boolean, `matches_server_default`.
-- `GetEnvironmentEgressPolicy` on an environment with no policy still returns `NotFound` (`EG-12`).
-  Such an environment was created before the default was configured.
+- `GetEnvironmentEgressPolicy` on an existing environment with no stored policy returns an empty
+  deny-all `EgressPolicy` (`EG-12`); an unknown environment still returns `NotFound`. Such an
+  environment was created before the default was configured.
 
 How does the server know that a policy is the default? Substrate's `EgressPolicy` has rules and the
 common metadata. It has no labels and no annotations, so the policy itself cannot carry a mark.

@@ -460,9 +460,10 @@ func sameEgressAccess(a, b *ateenvv1alpha.EgressPolicy) bool {
 }
 
 // GetEnvironmentEgressPolicy returns the egress policy of an environment, and
-// whether it matches the server's default egress policy (EG-26). NotFound
-// tells a missing environment from an environment with no policy in its
-// message (EG-12).
+// whether it matches the server's default egress policy (EG-26). NotFound is
+// returned only when the environment itself does not exist; an existing
+// environment with no stored policy row denies all egress in Substrate and
+// returns an empty EgressPolicy.
 func (s *Server) GetEnvironmentEgressPolicy(ctx context.Context, req *ateenvv1alpha.GetEnvironmentEgressPolicyRequest) (*ateenvv1alpha.GetEnvironmentEgressPolicyResponse, error) {
 	if req.GetId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
@@ -488,7 +489,11 @@ func (s *Server) GetEnvironmentEgressPolicy(ctx context.Context, req *ateenvv1al
 		return nil, toGRPCError(err)
 	}
 	setSpanActorAttributes(ctx, actor)
-	return nil, status.Errorf(codes.NotFound, "environment %q has no egress policy; Substrate denies all its egress", req.GetId())
+	empty := &ateenvv1alpha.EgressPolicy{}
+	return &ateenvv1alpha.GetEnvironmentEgressPolicyResponse{
+		EgressPolicy:         empty,
+		MatchesServerDefault: s.DefaultEgressPolicy != nil && sameEgressAccess(empty, s.DefaultEgressPolicy),
+	}, nil
 }
 
 // envEgressPolicy converts a Substrate egress policy to the API's. Rules

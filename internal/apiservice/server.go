@@ -336,12 +336,17 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 	// actor, and Substrate deletes its policy with it.
 	// A request's policy replaces the server's default and is never merged
 	// with it, also when it has no rules (EG-21).
+	// Skip CreateActorEgressPolicy when the resolved policy has no rules:
+	// Substrate denies all egress when an actor has no policy row (and
+	// golden-snapshot restores do not inherit golden_egress_policy, EG-E),
+	// and GetEnvironmentEgressPolicy returns an empty deny-all policy for
+	// existing actors with no stored row.
 	p := req.GetEgressPolicy()
 	serverDefault := p == nil
 	if serverDefault {
 		p = s.DefaultEgressPolicy
 	}
-	if p != nil {
+	if p != nil && len(p.GetRules()) > 0 {
 		if err := s.writeCreateEgressPolicy(ctx, atespace, actor, p, serverDefault); err != nil {
 			return nil, err
 		}

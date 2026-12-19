@@ -1162,9 +1162,12 @@ func TestEG15GoClientEgressPolicy(t *testing.T) {
 	if _, err := f.client.SetEgressPolicy(ctx, "envs", "absent", &ateenvv1alpha.EgressPolicy{}); !errors.Is(err, env.ErrNotFound) {
 		t.Errorf("SetEgressPolicy on an unknown environment: got %v, want ErrNotFound", err)
 	}
+	if _, err := f.client.GetEgressPolicy(ctx, "envs", "absent"); !errors.Is(err, env.ErrNotFound) {
+		t.Errorf("GetEgressPolicy on an unknown environment: got %v, want ErrNotFound", err)
+	}
 	plain := f.create(t, "sb-noeg")
-	if _, err := plain.EgressPolicy(ctx); !errors.Is(err, env.ErrNotFound) {
-		t.Errorf("EgressPolicy with no policy: got %v, want ErrNotFound", err)
+	if got, err := plain.EgressPolicy(ctx); err != nil || len(got.GetRules()) != 0 {
+		t.Errorf("EgressPolicy with no policy: got %v, %v; want empty policy and nil error", got, err)
 	}
 }
 

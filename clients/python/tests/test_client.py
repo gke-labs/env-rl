@@ -599,8 +599,9 @@ async def test_eg16_egress_policy(fake_stack):
     with pytest.raises(NotFoundError):
         await client.set_egress_policy("absent", EgressPolicy())
     await client.create("plain")
+    assert await client.get_egress_policy("plain") == EgressPolicy()
     with pytest.raises(NotFoundError):
-        await client.get_egress_policy("plain")
+        await client.get_egress_policy("absent")
 
 
 async def test_eg46_check_egress(fake_stack):
