@@ -81,6 +81,7 @@ if [[ "$before" != "$after" ]]; then
   exit 99
 fi
 echo "$before" >> "{state_dir}/ko_seen.log"
+(cd cmd/benchmarking/swebench-loader/kodata && find . -type f | sed 's|^\\./||' | sort) > "{state_dir}/ko_staged.log"
 echo "gcr.io/fake/swebench-loader@sha256:deadbeef"
 """,
     )
@@ -159,6 +160,9 @@ def _run_script(
     run_id: str,
     dataset: pathlib.Path,
     extra_env: dict[str, str] | None = None,
+    extra_args: list[str] | None = None,
+    *,
+    unset_env: list[str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["PATH"] = f"{sandbox['bin']}:{env.get('PATH', '')}"
@@ -167,8 +171,14 @@ def _run_script(
     (sandbox["state"] / "tmp").mkdir(exist_ok=True)
     if extra_env:
         env.update(extra_env)
+    if unset_env:
+        for key in unset_env:
+            env.pop(key, None)
+    cmd = ["bash", str(sandbox["script"]), run_id, str(dataset), "-mode", "steps"]
+    if extra_args:
+        cmd.extend(extra_args)
     return subprocess.run(
-        ["bash", str(sandbox["script"]), run_id, str(dataset), "-mode", "steps"],
+        cmd,
         cwd=sandbox["work"],
         env=env,
         capture_output=True,
@@ -500,3 +510,341 @@ def test_recovers_stale_reclaim_dir(tmp_path: pathlib.Path) -> None:
     assert "removing stale kodata lock" in res.stderr
     assert not lock_dir.exists()
     assert not reclaim_dir.exists()
+
+
+def test_sl33_build_only_builds_image_and_skips_job(tmp_path: pathlib.Path) -> None:
+    """SL-33: BUILD_ONLY=1 builds the image, prints only the ref, and skips kubectl/Job/telemetry."""
+    sb = _setup_sandbox(tmp_path)
+    # Fail loudly if kubectl is invoked at all during BUILD_ONLY=1.
+    _make_executable(
+        sb["bin"] / "kubectl",
+        "#!/usr/bin/env bash\necho 'kubectl should not run in BUILD_ONLY=1' >&2\nexit 99\n",
+    )
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"prebuild"}\n', encoding="utf-8")
+    placement = tmp_path / "plan.json"
+    placement.write_text('{"images":[]}\n', encoding="utf-8")
+    traj = tmp_path / "custom.yaml"
+    traj.write_text("name: custom\nsteps: []\n", encoding="utf-8")
+    bundle_dir = tmp_path / "should-not-exist-bundle"
+
+    res = _run_script(
+        sb,
+        "run-build-only",
+        ds,
+        extra_env={
+            "BUILD_ONLY": "1",
+            "LOADER_NODEPOOL": "unused-pool",
+            "COLLECT_TELEMETRY": "1",
+            "ARTIFACT_DIR": str(bundle_dir),
+        },
+        extra_args=["-placement", str(placement), "-trajectory", str(traj)],
+    )
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+    assert res.stdout.strip() == "gcr.io/fake/swebench-loader@sha256:deadbeef"
+    assert res.stdout.splitlines() == ["gcr.io/fake/swebench-loader@sha256:deadbeef"]
+    assert (sb["state"] / "ko_seen.log").read_text(encoding="utf-8").splitlines() == [
+        '{"id":"prebuild"}'
+    ]
+    assert (sb["state"] / "ko_staged.log").read_text(encoding="utf-8").splitlines() == [
+        "dataset.jsonl",
+        "offline-exclusions.txt",
+        "placement/plan.json",
+        "traj/1/custom.yaml",
+    ]
+    assert "trajectory-assets" in (sb["state"] / "go_calls.log").read_text(
+        encoding="utf-8"
+    )
+    assert not list(sb["state"].glob("job-*.yaml"))
+    assert not bundle_dir.exists()
+    assert not (
+        sb["root"] / "cmd" / "benchmarking" / "swebench-loader" / "kodata"
+    ).exists()
+    root_hash = hashlib.sha256(str(sb["root"]).encode()).hexdigest()[:16]
+    assert not (
+        sb["state"] / "tmp" / f"swebench-loader-kodata-{root_hash}.lock"
+    ).exists()
+
+
+@pytest.mark.parametrize(
+    ("extra_env", "expected"),
+    [
+        ({"BUILD_ONLY": "yes"}, "BUILD_ONLY must be 0 or 1"),
+        ({"BUILD_ONLY": "2"}, "BUILD_ONLY must be 0 or 1"),
+        (
+            {
+                "BUILD_ONLY": "1",
+                "LOADER_IMAGE": "gcr.io/fake/swebench-loader@sha256:deadbeef",
+            },
+            "BUILD_ONLY=1 and LOADER_IMAGE cannot be set together",
+        ),
+    ],
+)
+def test_sl33_rejects_invalid_build_only_and_conflict(
+    tmp_path: pathlib.Path, extra_env: dict[str, str], expected: str
+) -> None:
+    """SL-33: invalid BUILD_ONLY or combining BUILD_ONLY=1 with LOADER_IMAGE exits 2 before build."""
+    sb = _setup_sandbox(tmp_path)
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"bad"}\n', encoding="utf-8")
+
+    res = _run_script(sb, "run-bad-bo", ds, extra_env=extra_env)
+    assert res.returncode == 2
+    assert expected in res.stderr
+    assert not (sb["state"] / "ko_seen.log").exists()
+    assert not list(sb["state"].glob("job-*.yaml"))
+
+
+def test_sl34_loader_image_skips_ko_and_rewrites_baked_paths(
+    tmp_path: pathlib.Path,
+) -> None:
+    """SL-34: LOADER_IMAGE skips ko/kodata/KO_DOCKER_REPO and rewrites -placement and -trajectory."""
+    sb = _setup_sandbox(tmp_path)
+    # Fail loudly if ko is called when LOADER_IMAGE is supplied.
+    _make_executable(
+        sb["bin"] / "ko",
+        "#!/usr/bin/env bash\necho 'ko should not run with LOADER_IMAGE' >&2\nexit 99\n",
+    )
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"prebuilt"}\n', encoding="utf-8")
+    placement = tmp_path / "image-placement.json"
+    placement.write_text('{"images":[]}\n', encoding="utf-8")
+    traj = tmp_path / "custom.yaml"
+    traj.write_text("name: custom\nsteps: []\n", encoding="utf-8")
+
+    # Hold a live kodata lock and pre-existing kodata file to verify LOADER_IMAGE
+    # neither waits on the lock nor modifies/removes kodata/.
+    kodata_dir = sb["root"] / "cmd" / "benchmarking" / "swebench-loader" / "kodata"
+    kodata_dir.mkdir(parents=True, exist_ok=True)
+    kodata_sentinel = kodata_dir / "preexisting.txt"
+    kodata_sentinel.write_text("keep-me\n", encoding="utf-8")
+    tmp_dir = sb["state"] / "tmp"
+    tmp_dir.mkdir(exist_ok=True)
+    root_hash = hashlib.sha256(str(sb["root"]).encode()).hexdigest()[:16]
+    lock_dir = tmp_dir / f"swebench-loader-kodata-{root_hash}.lock"
+    lock_dir.mkdir()
+    (lock_dir / "pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+    img = "us-central1-docker.pkg.dev/proj/repo/swebench-loader@sha256:0123456789abcdef"
+    res = _run_script(
+        sb,
+        "run-prebuilt",
+        ds,
+        extra_env={
+            "LOADER_IMAGE": img,
+            "SKIP_REPORT": "1",
+            "KODATA_LOCK_TIMEOUT": "1",
+        },
+        extra_args=[
+            "-placement",
+            str(placement),
+            "-trajectory",
+            f"{traj},workload-rl-think",
+        ],
+        unset_env=["KO_DOCKER_REPO"],
+    )
+    assert res.returncode == 0, f"stderr={res.stderr}\nstdout={res.stdout}"
+    manifest = (sb["state"] / "job-swebench-loader-run-prebuilt.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert f'          image: "{img}"\n' in manifest
+    args = json.loads(
+        re.search(r"^          args: (\[.*\])$", manifest, re.MULTILINE).group(1)
+    )
+    assert "-placement" in args
+    assert args[args.index("-placement") + 1] == "/var/run/ko/placement/image-placement.json"
+    assert "-trajectory" in args
+    assert (
+        args[args.index("-trajectory") + 1]
+        == "/var/run/ko/traj/1/custom.yaml,workload-rl-think"
+    )
+    assert not (sb["state"] / "ko_seen.log").exists()
+    assert not (sb["state"] / "go_calls.log").exists()
+    assert kodata_sentinel.read_text(encoding="utf-8") == "keep-me\n"
+    assert lock_dir.is_dir(), "live kodata lock must remain untouched"
+
+    # Already-baked /var/run/ko paths pass through unchanged.
+    res_baked = _run_script(
+        sb,
+        "run-baked-paths",
+        ds,
+        extra_env={"LOADER_IMAGE": img, "SKIP_REPORT": "1"},
+        extra_args=[
+            "-placement=/var/run/ko/placement/image-placement.json",
+            "-trajectory=/var/run/ko/traj/1/custom.yaml",
+        ],
+        unset_env=["KO_DOCKER_REPO"],
+    )
+    assert res_baked.returncode == 0, res_baked.stderr
+    manifest2 = (
+        sb["state"] / "job-swebench-loader-run-baked-paths.yaml"
+    ).read_text(encoding="utf-8")
+    args2 = json.loads(
+        re.search(r"^          args: (\[.*\])$", manifest2, re.MULTILINE).group(1)
+    )
+    assert "-placement=/var/run/ko/placement/image-placement.json" in args2
+    assert "-trajectory=/var/run/ko/traj/1/custom.yaml" in args2
+
+    # Mixed baked + local trajectory paths advance TRAJ_N past the baked index.
+    traj_b = tmp_path / "b.yaml"
+    traj_b.write_text("name: b\nsteps: []\n", encoding="utf-8")
+    res_mixed = _run_script(
+        sb,
+        "run-mixed-traj",
+        ds,
+        extra_env={"LOADER_IMAGE": img, "SKIP_REPORT": "1"},
+        extra_args=[
+            "-trajectory",
+            f"/var/run/ko/traj/1/a.yaml,{traj_b}",
+        ],
+        unset_env=["KO_DOCKER_REPO"],
+    )
+    assert res_mixed.returncode == 0, res_mixed.stderr
+    manifest3 = (
+        sb["state"] / "job-swebench-loader-run-mixed-traj.yaml"
+    ).read_text(encoding="utf-8")
+    args3 = json.loads(
+        re.search(r"^          args: (\[.*\])$", manifest3, re.MULTILINE).group(1)
+    )
+    assert (
+        args3[args3.index("-trajectory") + 1]
+        == "/var/run/ko/traj/1/a.yaml,/var/run/ko/traj/2/b.yaml"
+    )
+
+    # Local trajectory followed by a baked path reusing the same index fails fast.
+    res_collide = _run_script(
+        sb,
+        "run-collide-traj",
+        ds,
+        extra_env={"LOADER_IMAGE": img, "SKIP_REPORT": "1"},
+        extra_args=[
+            "-trajectory",
+            f"{traj_b},/var/run/ko/traj/1/a.yaml",
+        ],
+        unset_env=["KO_DOCKER_REPO"],
+    )
+    assert res_collide.returncode == 2
+    assert "collides with local trajectory index 1" in res_collide.stderr
+
+
+@pytest.mark.parametrize(
+    "bad_image",
+    [
+        "gcr.io/fake/img\n          command: [sh]",
+        "gcr.io/fake/img with space",
+        "gcr.io/fake/../escape:latest",
+        "-leading-dash",
+        "gcr.io/fake/img;rm",
+        "a" * 513,
+    ],
+)
+def test_sl34_rejects_invalid_loader_image(
+    tmp_path: pathlib.Path, bad_image: str
+) -> None:
+    """SL-34: malformed LOADER_IMAGE values fail with exit code 2 before kubectl."""
+    sb = _setup_sandbox(tmp_path)
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"badimg"}\n', encoding="utf-8")
+
+    res = _run_script(
+        sb,
+        "run-bad-img",
+        ds,
+        extra_env={"LOADER_IMAGE": bad_image},
+        unset_env=["KO_DOCKER_REPO"],
+    )
+    assert res.returncode == 2
+    assert "LOADER_IMAGE" in res.stderr
+    assert not (sb["state"] / "ko_seen.log").exists()
+    assert not list(sb["state"].glob("job-*.yaml"))
+
+
+@pytest.mark.parametrize("bad_placement", ["/", "///", "/tmp/dir/", ".", "..", ""])
+def test_sl34_rejects_directory_or_empty_placement(
+    tmp_path: pathlib.Path, bad_placement: str
+) -> None:
+    """SL-34: -placement values without a file name fail with exit code 2 under LOADER_IMAGE."""
+    sb = _setup_sandbox(tmp_path)
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"badplace"}\n', encoding="utf-8")
+
+    res = _run_script(
+        sb,
+        "run-bad-place",
+        ds,
+        extra_env={
+            "LOADER_IMAGE": "gcr.io/fake/swebench-loader@sha256:0123456789abcdef",
+            "SKIP_REPORT": "1",
+        },
+        extra_args=["-placement", bad_placement],
+        unset_env=["KO_DOCKER_REPO"],
+    )
+    assert res.returncode == 2
+    assert "-placement needs a file name" in res.stderr
+    assert not list(sb["state"].glob("job-*.yaml"))
+
+
+def test_sl33_fails_on_empty_ko_build_output(tmp_path: pathlib.Path) -> None:
+    """SL-33: BUILD_ONLY=1 fails non-zero if ko build exits 0 with empty stdout."""
+    sb = _setup_sandbox(tmp_path)
+    _make_executable(sb["bin"] / "ko", "#!/usr/bin/env bash\nexit 0\n")
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"emptyko"}\n', encoding="utf-8")
+
+    res = _run_script(sb, "run-empty-ko", ds, extra_env={"BUILD_ONLY": "1"})
+    assert res.returncode == 1
+    assert "empty image reference" in res.stderr
+def test_sl33_fails_on_whitespace_only_ko_build_output(tmp_path: pathlib.Path) -> None:
+    """SL-33: BUILD_ONLY=1 fails non-zero if ko build prints only whitespace."""
+    sb = _setup_sandbox(tmp_path)
+    _make_executable(sb["bin"] / "ko", "#!/usr/bin/env bash\nprintf '   \\t  \\n'\n")
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"wsko"}\n', encoding="utf-8")
+
+    res = _run_script(sb, "run-ws-ko", ds, extra_env={"BUILD_ONLY": "1"})
+    assert res.returncode == 1
+    assert "empty image reference" in res.stderr
+
+
+def test_sl34_accepts_512_char_loader_image(tmp_path: pathlib.Path) -> None:
+    """SL-34: valid 512-char LOADER_IMAGE passes validation (without POSIX RE_DUP_MAX overflow)."""
+    sb = _setup_sandbox(tmp_path)
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"img512"}\n', encoding="utf-8")
+    prefix = "gcr.io/fake/"
+    suffix = "@sha256:" + ("a" * 64)
+    img512 = prefix + ("b" * (512 - len(prefix) - len(suffix))) + suffix
+    assert len(img512) == 512
+
+    res = _run_script(
+        sb,
+        "run-img512",
+        ds,
+        extra_env={"LOADER_IMAGE": img512, "SKIP_REPORT": "1"},
+        unset_env=["KO_DOCKER_REPO"],
+    )
+    assert res.returncode == 0, res.stderr
+    jobs = list(sb["state"].glob("job-*.yaml"))
+    assert len(jobs) == 1
+    assert f'image: "{img512}"' in jobs[0].read_text(encoding="utf-8")
+
+
+def test_sl34_warns_on_missing_trajectory_path_with_slash(tmp_path: pathlib.Path) -> None:
+    """SL-34: missing -trajectory path containing '/' warns on stderr under LOADER_IMAGE."""
+    sb = _setup_sandbox(tmp_path)
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"misstraj"}\n', encoding="utf-8")
+
+    res = _run_script(
+        sb,
+        "run-miss-traj",
+        ds,
+        extra_env={
+            "LOADER_IMAGE": "gcr.io/fake/swebench-loader@sha256:0123456789abcdef",
+            "SKIP_REPORT": "1",
+        },
+        extra_args=["-trajectory", "./missing-dir/custom.yaml"],
+        unset_env=["KO_DOCKER_REPO"],
+    )
+    assert res.returncode == 0, res.stderr
+    assert "warning: -trajectory './missing-dir/custom.yaml' contains '/'" in res.stderr
