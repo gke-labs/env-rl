@@ -1,6 +1,6 @@
 # Plan: a quota and garbage collection for derived templates
 
-Status: proposal, 2026-12-15, checked against `main` at `ffef3d11` and Substrate `v1.1.0`
+Status: proposal, 2026-12-15, checked against `main` at `235ebc03` and Substrate `v1.1.0`
 (missing-image leftovers observed on `go.ate.dev/substrate v1.0.0`). The criteria are rows `TG-1` to
 `TG-42` of [acceptance-criteria.md](./acceptance-criteria.md), group `TG`. Decisions `TG-A` to
 `TG-I` are proposals until the review. Issue: #44 (gap 9 of the threat model, the last open part of
@@ -32,25 +32,26 @@ of creates that failed. Both are off by default, and a server without the flags 
 ### How a derived template is made and named
 
 - `CreateEnvironment` with `rootfs_image`, `EnsureImageTemplate` and `WarmImage` all go through
-  `ensureImageTemplate` (`internal/apiservice/server.go:295`, `:402`,
-  `internal/apiservice/placement.go:341`). It names the template
+  `ensureImageTemplate` (`internal/apiservice/server.go:301`, `:408`,
+  `internal/apiservice/placement.go:342`). It names the template
   `<base>-<first 12 hex digits of the digest>` (`ImageTemplateName`,
-  `internal/apiservice/imagetemplate.go:67-83`) and creates it from the base on first use
-  (`getOrCreateImageTemplate`, `server.go:491-534`; the create branch is `server.go:503-515`).
+  `internal/apiservice/imagetemplate.go:69-83`) and creates it from the base on first use
+  (`getOrCreateImageTemplate`, `server.go:497-540`; the create branch is `server.go:509-521`).
   `ensureImageTemplate` holds a per-template read lock from before the get until `release()`, after
-  the caller's `CreateActor` (`server.go:457-485`).
+  the caller's `CreateActor` (`server.go:463-491`).
 - A caller can also name a derived template directly, as `CreateEnvironment.template` with no
   `rootfs_image` (the name `ImageStatus` returns). That path skips `ensureImageTemplate`.
 - `DeriveImageTemplate` copies the base and sets only the atespace and the name in its metadata
-  (`imagetemplate.go:119-122`). Substrate's `ResourceMetadata` has no labels or annotations at the
+  (`imagetemplate.go:118-123`). Substrate's `ResourceMetadata` has no labels or annotations at the
   pin (`api/ateapi/v1/ateapi.proto:412-476`), so a derived template carries no mark of who made it.
   The reporter recognizes one by shape: a `guest` image volume, and a name that ends in the first 12
   hex digits of its container image's digest (`templateOf`, `internal/reporter/convert.go:70-96`).
 - A template whose golden snapshot failed is deleted and created again, within one replica, on the
-  next create that comes 10 minutes or more after the failure and finds no actor that the recreate
-  harms (`AE-5`; `recreateDue` and `recreateFailedImageTemplate`,
-  `internal/apiservice/templaterecover.go:105-206`; `templateUsers`, `:222-238`). Across replicas
-  this is a known gap (#26).
+  next create that comes 10 minutes or more after the failure — or at once when the create names the
+  digest from another repository that has not already failed on this replica within 10 minutes — and
+  finds no actor that the recreate harms (`AE-5`; `recreateDue`, `failedRepos`, and
+  `recreateFailedImageTemplate`, `internal/apiservice/templaterecover.go:121-283`; `templateUsers`,
+  `:299-315`). Across replicas this is a known gap (#26).
 - `bench`'s direct mode derives templates itself, outside `ate-env-api`
   (`DirectSubstrateBackend.ensureImageTemplate`,
   `internal/benchmarking/swebench/backend_drivers.go:325-347`).
@@ -65,7 +66,7 @@ of creates that failed. Both are off by default, and a server without the flags 
 | The golden actor and the golden tag                                                                        | Named after the template's uid, in its atespace (Substrate `template_reconciler.go:209-216`). `DeleteActorTemplate` sets the template's `delete_time`, deletes both, then the row (`workflow_template_delete.go:33-58`).                                                                                                                                                            |
 | `EnsureImageTemplate` from the pre-flight warmer, `bench prewarm`, the `ate-env` CLI and the Harbor warmer | No actor. They bake the golden snapshot ahead of a run (`internal/benchmarking/swebench/preflight.go:513`, `prewarm.go:97`, `cmd/ate-env/main.go:409`), so the template sits idle until the run starts.                                                                                                                                                                             |
 | `WarmImage` probes                                                                                         | Actors created by name in rounds after `release()` (`placement.go:341` onward), deleted by the call.                                                                                                                                                                                                                                                                                |
-| A template derived from a derived template (a derived name used as base)                                   | Nothing on the template itself. A create that names the inner template as base fails with `FailedPrecondition` once it is gone (`server.go:503-509`).                                                                                                                                                                                                                               |
+| A template derived from a derived template (a derived name used as base)                                   | Nothing on the template itself. A create that names the inner template as base fails with `FailedPrecondition` once it is gone (`server.go:509-515`).                                                                                                                                                                                                                               |
 
 ### Substrate's delete is one way
 
@@ -74,7 +75,7 @@ tag, then the row (`workflow_template_delete.go:44`, `:62-90`). When a step fail
 with `delete_time` set, and a retry resumes from there. The reconciler never bakes a template with
 `delete_time` (`template_reconciler.go:202-204`). `CreateActor` checks only that the template exists
 (`actor.go:74-83`, a FIXME at the pin), and `getOrCreateImageTemplate` returns such a template as
-existing (`server.go:493-500`). A create can thus land on a template that Substrate is deleting.
+existing (`server.go:498-505`). A create can thus land on a template that Substrate is deleting.
 
 ### Leftovers of a failed create
 
@@ -85,9 +86,9 @@ stays, named by the template's uid, until the template is deleted. `ListActors` 
 shows it as a sandbox with a UUID for a name (agent-substrate/substrate#3788). A golden actor whose
 resume keeps failing is retried by the workqueue with no cap (`template_reconciler.go:316-321`) and
 holds a worker, the case of agent-substrate/substrate#2039; its template stays baking. Today nothing
-deletes either one unless a later create asks for the same image after 10 minutes. The fleet
-time-to-live plan lists this as out of scope (`docs/plans/fleet-sdk/time-to-live.md:511`), from the
-Trellis run notes.
+deletes either one unless a later create asks for the same digest from another repository or asks
+for the same image after 10 minutes. The fleet time-to-live plan lists this as out of scope
+(`docs/plans/fleet-sdk/time-to-live.md:511`), from the Trellis run notes.
 
 ### The environment store
 
@@ -130,13 +131,14 @@ turn on --template-gc-idle". Nothing is created.
 - The limit is soft. Each replica, and each create within the cache window, can pass the check at
   once: an atespace can end above `N` by the new images created in one window across replicas.
 - The refusal sets no `ate-env-start-failure` trailer. The Go client returns it as an error that is
-  not a `StartError` and that `Retryable` rejects (`clients/go/errors.go:85-110`, `:172-178`). The
-  Python `Client.create` raises `RpcError` with `RESOURCE_EXHAUSTED`, never a `SandboxStartError`
-  (`map_rpc_error`, `clients/python/src/ate_env_rl/errors.py:106-132`). In the Python fleet
-  (`SubstrateBackendDriver` in `clients/python/src/ate_env_rl/backend/substrate.py:1611-1709`), the
-  create loop currently retries unknown exceptions 4 times and raises `SandboxStartError`
-  (`default_retryable=True`); PR 7 stops retrying `ResourceExhaustedError` on create and raises a
-  non-retryable error (`retryable=False`).
+  not a `StartError` and that `Retryable` rejects (`clients/go/errors.go:96-110`, `:161-180`). The
+  Python `Client.create` raises `RpcError` with code `RESOURCE_EXHAUSTED`, never a
+  `SandboxStartError` (`map_rpc_error`, `clients/python/src/ate_env_rl/errors.py:107-133`). In the
+  Python fleet (`SubstrateBackendDriver` in
+  `clients/python/src/ate_env_rl/backend/substrate.py:1659-1757`), the create loop currently retries
+  unknown exceptions 4 times and raises `SandboxStartError` (`default_retryable=True`); PR 7 stops
+  retrying `RpcError` with code `RESOURCE_EXHAUSTED` on create and raises a non-retryable error
+  (`retryable=False`).
 - Lowering `N` below the count deletes nothing. It refuses new images until the count drops.
 - The quota reads Substrate only and needs no store. `bench`'s direct mode is outside it.
 
@@ -259,14 +261,14 @@ and again after:
   `DeadlineExceeded` or `Canceled`. If the record's `gc=deleting` mark names another `uid` (for
   example, kept after `Aborted` while another replica recreated the template), the use ignores and
   replaces the stale-`uid` mark without waiting. In the Python fleet (`SubstrateBackendDriver` in
-  `substrate.py:1611-1709`), the 4-attempt create loop retries `Unavailable` across up to four 30 s
+  `substrate.py:1659-1757`), the 4-attempt create loop retries `Unavailable` across up to four 30 s
   server waits (~2 minutes per acquire) before failing with `SandboxStartError` (recorded as a
   `transport_error` before the episode against the infrastructure fault rate); PR 7 covers this
   behavior with a fleet criterion.
 - A template with `delete_time` set in Substrate is being deleted whatever the record says. The use
   waits the same way. When the template is still there after the wait, the call returns
   `Unavailable` and names the template. It never creates an actor on it. This changes `AE-5`'s
-  fallback in `recreateFailedImageTemplate` (`internal/apiservice/templaterecover.go:178-196`): when
+  fallback in `recreateFailedImageTemplate` (`internal/apiservice/templaterecover.go:250-282`): when
   `DeleteActorTemplate` sets `delete_time` and then fails or leaves the template past 30 s, the
   create returns `Unavailable` instead of cold-booting on the deleting template.
 - A mark whose `gc_time` is older than 2 minutes is stale (its replica died, or stopped renewing
@@ -298,9 +300,14 @@ minutes in each create path; a create past the cap returns `DeadlineExceeded`.
 - Substrate's `delete_time` stops any use that comes after step 7 starts.
 
 What this does not cover: actors made outside `ate-env-api` (`bench`'s direct mode, direct calls to
-Substrate), and replicas that run without the sweep flags. Step 4 still finds such actors that
-exist, but one created between step 4 and step 7 can land on a deleted template. The upgrade notes
-say when to turn the sweep on (open question 3).
+Substrate), replicas that run without the sweep flags, and a `recreateFailedImageTemplate` race
+across replicas. Step 4 still finds actors made outside `ate-env-api` that exist, but one created
+between step 4 and step 7 can land on a deleted template. Similarly, when one replica starts
+`recreateFailedImageTemplate` for a different repository (#281) while another replica creates a
+`RUNNING` actor on the same template, and that recreate stops after `delete_time` is set, the sweep
+completes the delete with a `RUNNING` actor on the template; the cause is #26, and the sweep only
+completes a delete that Substrate cannot stop. The upgrade notes say when to turn the sweep on (open
+question 3).
 
 ### Failed and stuck templates (TG-G)
 
@@ -331,7 +338,7 @@ next sweep, and are not counted. After 5 counted tries, the record is marked `gc
 stops for that template, and one log line and one sample of
 `ate_env_api_template_gc_delete_failed_total` report it. Creates of that image return `Unavailable`
 (TG-F) until an operator removes the template. If a non-retryable `FailedPrecondition` is chosen for
-`gc=failed` instead of `Unavailable`, `SubstrateBackendDriver` (`substrate.py:1643-1645`) must
+`gc=failed` instead of `Unavailable`, `SubstrateBackendDriver` (`substrate.py:1691-1703`) must
 preserve the server message rather than rewriting it to
 `"ActorTemplate '...' invalid or does not exist"` (PR 7). A template with `delete_time` does not
 count toward the quota.
@@ -355,7 +362,7 @@ refusal logs the template's atespace, name, uid, image, effective last use and r
 
 Template store writes (write-on-use, mark, 30 s mark renewals, pre-delete mark update, and record
 delete) share the same `--environment-store-qps` rate limiter (default 50, burst 100,
-`cmd/ate-env-api/main.go:619`) as environment deadline/TTL writes. Per
+`cmd/ate-env-api/main.go:721-722`) as environment deadline/TTL writes. Per
 [time-to-live.md](../fleet-sdk/time-to-live.md#capacity-limits-store-write-cost-and-documentation),
 `N` fleet environments with lifetime `T` send `3N / T` mean renewal writes/s (e.g. `2,304 * 3 / 120`
 = 57.6 writes/s at `N = 2,304`, `T = 120` s, already above 50 QPS on one replica before any template
