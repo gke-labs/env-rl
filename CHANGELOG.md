@@ -758,6 +758,32 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `ate-env-guest` reports the exit of a process when the process itself has
+  ended, and no longer waits for a child that still holds its stdout or
+  stderr (`server &` with no redirection). Before, `StreamProcessOutput` and
+  `shell` returned only when that child ended or the timeout killed it, and
+  the process kept its concurrency slot until then. Now the guest waits for
+  the output for at most 250 ms after the exit, which covers a short-lived
+  child such as the reader of `exec > >(tee log) 2>&1`. It drops what a
+  child writes to that stdout or stderr later: redirect the output of a
+  background service to a file. Once the exit is reported, the timeout of
+  the command is stopped and `SignalProcess` returns `FailedPrecondition`,
+  so neither kills such a child: run a command that kills it. A PTY process
+  is unchanged. Output that a child carries for longer than the 250 ms is
+  thus missing from a result with exit code 0: the reader of
+  `exec > >(slow-filter)`, or the child of a command that forks and exits
+  (`setsid` as the command). The guest makes that visible. For each stdout
+  or stderr that is still open when it reports the exit, it logs the process
+  ID, the stream and the reason, and with `--enable-metrics` it counts the
+  stream in the new `ate_env_guest_process_output_detached_total{reason}`
+  (`grace`, or `drain_limit` when the last read stopped at 1 MiB). A stream
+  that a background service holds and never writes to counts too.
+  The new `ate-env-guest` flag `--output-exit-grace` sets the 250 ms on a
+  deployed guest (`guest.Config.ProcessOutputExitGrace`, which sets
+  `TrackerConfig.OutputExitGrace` in `guest/process`); a process keeps its
+  concurrency slot during the wait. Environments get this with a guest
+  image from this release; a golden snapshot keeps the guest it was baked
+  with (`WF-22` to `WF-24`, `WF-26`, `WF-27`, #43).
 - `ate-env-api`: `WarmImage` and `CheckImagePull` probe polling (`waitRunning`)
   now stops immediately on control-plane `PermissionDenied` or `Unauthenticated`
   errors instead of retrying until the probe timeout (#285).

@@ -157,7 +157,7 @@ and an `ate_env_client_wake_seconds` histogram.
 | `SetupOTel(ctx, serviceName string) (func(), error)`                   | OTLP/gRPC exporter from `OTEL_EXPORTER_OTLP_ENDPOINT` (default `localhost:4317`; an `http://` endpoint also means plaintext) and `OTEL_EXPORTER_OTLP_INSECURE`; resource `service.name`; W3C propagator only; returns the shutdown func |
 | `Untraced(ctx) context.Context`                                        | a context whose calls start no span; used for the scrape-time `ListActors`                                                                                                                                                              |
 | `Metrics`, `NewMetrics()`                                              | the `ate_env_api_*` families on a private registry (no Go runtime or process collectors)                                                                                                                                                |
-| `GuestMetrics`, `NewGuestMetrics()`                                    | `ate_env_guest_process_duration_seconds` on a private registry                                                                                                                                                                          |
+| `GuestMetrics`, `NewGuestMetrics()`                                    | `ate_env_guest_process_duration_seconds` and `ate_env_guest_process_output_detached_total` on a private registry                                                                                                                        |
 | `Definition`, `Definitions`                                            | the metric definitions `hack/metrics-docs` renders into `docs/metrics.md`                                                                                                                                                               |
 | `RequestedAtHeader`                                                    | `"x-ate-env-requested-at"`; a client may send it (RFC 3339) on `CreateEnvironment`; the server uses it as the start of `create_to_ready` when present, else its receipt time                                                            |
 | `EnvironmentSource`, `EnvironmentCount`, `DefaultEnvironmentsCacheTTL` | the control-plane read behind `ate_env_api_environments`, cached for 60 s                                                                                                                                                               |
@@ -211,10 +211,10 @@ none was added.
 
 ## Guest (#150)
 
-| Flag              | Meaning                                                                                                                                                                         |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-enable-tracing` | otelgrpc server handler after the unknown-field interceptors; exports over OTLP configured by `OTEL_EXPORTER_OTLP_*`                                                            |
-| `-enable-metrics` | serves `ate_env_guest_process_duration_seconds{exit_class}` at `/metrics` on the guest listener, without authentication; `exit_class` in `zero`, `nonzero`, `signal`, `timeout` |
+| Flag              | Meaning                                                                                                                                                                                                                                                                           |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-enable-tracing` | otelgrpc server handler after the unknown-field interceptors; exports over OTLP configured by `OTEL_EXPORTER_OTLP_*`                                                                                                                                                              |
+| `-enable-metrics` | serves `ate_env_guest_process_duration_seconds{exit_class}` and `ate_env_guest_process_output_detached_total{reason}` at `/metrics` on the guest listener, without authentication. `exit_class` is `zero`, `nonzero`, `signal` or `timeout`. `reason` is `grace` or `drain_limit` |
 
 Notes: the plan had one flag for both. The stripped binary grew by 2.6 MiB.
 

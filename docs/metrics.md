@@ -29,7 +29,7 @@ instead of the server's receipt of the call.
 
 ## ate-env-guest
 
-With `--enable-metrics`, ate-env-guest serves this family at `/metrics` on its
+With `--enable-metrics`, ate-env-guest serves these families at `/metrics` on its
 own listener, next to `/readyz`, on a private registry.
 
 Who can scrape it: the guest listener has no authentication, like the guest
@@ -44,6 +44,7 @@ router.
 | Name | Type | Labels | Description |
 |---|---|---|---|
 | `ate_env_guest_process_duration_seconds` | histogram | `exit_class` | Seconds from a process starting in the environment to its exit, by exit_class: zero, nonzero, signal (killed by a signal) or timeout (killed by the process timeout). The command is never a label. |
+| `ate_env_guest_process_output_detached_total` | counter | `reason` | Output streams (stdout and stderr count separately) that had not reached end of file when the guest reported the exit of their process, for a process started without a PTY. The guest drops what is written to such a stream later, so the output of the command can lack its end. reason is grace (the stream was still open at the end of the output grace, 250 ms unless --output-exit-grace sets another one, which a descendant of the process causes when it holds the stream) or drain_limit (the read of the stream at the exit copied its limit of 1 MiB and stopped). A stream that a descendant holds and never writes to counts too. The guest logs each one with the process id. The command is never a label. |
 
 ## ate-env-reporter
 

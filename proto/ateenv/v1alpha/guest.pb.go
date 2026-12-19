@@ -725,7 +725,10 @@ type ProcessOutput_Stderr struct {
 }
 
 type ProcessOutput_Exit struct {
-	// Final message: the process has exited and all output has been delivered.
+	// Final message: the process has exited and the output the guest spooled
+	// has been delivered. Output that a descendant of the process writes
+	// after the guest recorded the exit is not part of it (see
+	// StreamProcessOutput).
 	// Absent if the stream ends while the process is still running (follow=false).
 	Exit *Process `protobuf:"bytes,3,opt,name=exit,proto3,oneof"`
 }

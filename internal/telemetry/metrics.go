@@ -433,8 +433,11 @@ func (c *environmentsCollector) refresh(src EnvironmentSource) {
 	c.refreshing = false
 }
 
-// MetricGuestProcessDurationSeconds is the one family ate-env-guest serves.
-const MetricGuestProcessDurationSeconds = "ate_env_guest_process_duration_seconds"
+// The families ate-env-guest serves.
+const (
+	MetricGuestProcessDurationSeconds     = "ate_env_guest_process_duration_seconds"
+	MetricGuestProcessOutputDetachedTotal = "ate_env_guest_process_output_detached_total"
+)
 
 // GuestDefinitions lists the families ate-env-guest serves with
 // --enable-metrics, in documentation order.
@@ -447,6 +450,15 @@ var GuestDefinitions = []Definition{
 		Labels:  []string{"exit_class"},
 		Buckets: SecondsBuckets,
 	},
+	{
+		Name: MetricGuestProcessOutputDetachedTotal,
+		Type: TypeCounter,
+		Help: "Output streams (stdout and stderr count separately) that had not reached end of file when the guest reported the exit of their process, for a process started without a PTY. " +
+			"The guest drops what is written to such a stream later, so the output of the command can lack its end. " +
+			"reason is grace (the stream was still open at the end of the output grace, 250 ms unless --output-exit-grace sets another one, which a descendant of the process causes when it holds the stream) or drain_limit (the read of the stream at the exit copied its limit of 1 MiB and stopped). " +
+			"A stream that a descendant holds and never writes to counts too. The guest logs each one with the process id. The command is never a label.",
+		Labels: []string{"reason"},
+	},
 }
 
 // GuestMetrics holds the ate-env-guest collectors on a private registry. A
@@ -454,20 +466,27 @@ var GuestDefinitions = []Definition{
 type GuestMetrics struct {
 	registry        *prometheus.Registry
 	processDuration *prometheus.HistogramVec
+	outputDetached  *prometheus.CounterVec
 }
 
-// NewGuestMetrics creates the ate-env-guest family on a new private registry,
-// with a series per exit class so all four show before the first exit.
+// NewGuestMetrics creates the ate-env-guest families on a new private
+// registry, with a series per exit class and per reason so all show before
+// the first exit.
 func NewGuestMetrics() *GuestMetrics {
-	d := GuestDefinitions[0]
+	d, o := GuestDefinitions[0], GuestDefinitions[1]
 	m := &GuestMetrics{
 		registry:        prometheus.NewRegistry(),
 		processDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: d.Name, Help: d.Help, Buckets: d.Buckets}, d.Labels),
+		outputDetached:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: o.Name, Help: o.Help}, o.Labels),
 	}
-	m.registry.MustRegister(m.processDuration)
+	m.registry.MustRegister(m.processDuration, m.outputDetached)
 	// The exit classes of guest/process (ExitClassZero and siblings).
 	for _, c := range []string{"zero", "nonzero", "signal", "timeout"} {
 		m.processDuration.WithLabelValues(c)
+	}
+	// The reasons of guest/process (OutputDetachGrace and sibling).
+	for _, r := range []string{"grace", "drain_limit"} {
+		m.outputDetached.WithLabelValues(r)
 	}
 	return m
 }
@@ -486,6 +505,15 @@ func (m *GuestMetrics) ObserveProcess(d time.Duration, exitClass string) {
 		return
 	}
 	m.processDuration.WithLabelValues(exitClass).Observe(d.Seconds())
+}
+
+// CountOutputDetached records one output stream that the guest left before
+// its end of file; it fits guest.Config.OnProcessOutputDetached.
+func (m *GuestMetrics) CountOutputDetached(reason string) {
+	if m == nil {
+		return
+	}
+	m.outputDetached.WithLabelValues(reason).Inc()
 }
 
 // MetricReporterPollDurationSeconds is the one family ate-env-reporter serves.

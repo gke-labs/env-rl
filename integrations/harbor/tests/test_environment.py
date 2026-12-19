@@ -2253,6 +2253,8 @@ _MISSING_FILE_PATH = st.one_of(
                     "creating stdout log",
                     "creating stderr log",
                     "allocating pty",
+                    "opening stdout pipe",
+                    "opening stderr pipe",
                     "opening stdin pipe",
                     "starting process",
                 ]
@@ -2528,6 +2530,8 @@ def test_hb48_guest_process_start_regex_matches_tracker_go(make_env):
         "creating stdout log",
         "creating stderr log",
         "allocating pty",
+        "opening stdout pipe",
+        "opening stderr pipe",
         "opening stdin pipe",
         "starting process",
     ]

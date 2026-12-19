@@ -227,7 +227,8 @@ module OutputResume {
 
   // ------------------------------------------------------------ the process
   // The process writes to a spool. Spools are append-only (the guest's
-  // reaper flushes them before it marks the process exited).
+  // reaper brings the output into them and closes them to its writers
+  // before it marks the process exited).
   function Write(s: State, d: seq<Byte>, stdout: bool): State
     requires !s.exited
   {

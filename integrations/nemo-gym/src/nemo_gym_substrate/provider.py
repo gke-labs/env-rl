@@ -598,8 +598,9 @@ class SubstrateSandboxProvider:
 
         argv = ["sh", "-c", command]
         # The guest enforces the deadline itself and kills the process group
-        # with SIGKILL when it elapses, so a runaway process never outlives the
-        # call that started it and the image needs no `timeout` binary. `is not
+        # with SIGKILL when it elapses, so a command that runs on never
+        # outlives its call and the image needs no `timeout` binary. A child
+        # that the command left in the background does outlive it. `is not
         # None` so an explicit 0 means "shortest deadline", not "unlimited".
         guest_timeout = (
             None if timeout_s is None else max(_MIN_GUEST_TIMEOUT_S, float(timeout_s))

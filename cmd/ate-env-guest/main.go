@@ -57,8 +57,12 @@ func main() {
 	flag.Var(&sidecarReadyz, "sidecar-readyz", "URL that must answer 2xx before /readyz reports ready, e.g. http://127.0.0.1:44772/ready (repeatable)")
 	sidecarEnvRequired := flag.Bool(sidecarenv.RequiredFlag, false, "exit unless the container has at least one "+sidecarenv.Prefix+"NAME variable for the sidecars; ate-env manifest template --sidecar-env sets it, thus a guest without sidecar-only variable support fails at flag parse instead of starting sidecars without them")
 	enableTracing := flag.Bool("enable-tracing", false, "export OpenTelemetry traces over OTLP/gRPC, configured by OTEL_EXPORTER_OTLP_ENDPOINT and OTEL_EXPORTER_OTLP_INSECURE; continues the trace context ate-env-api sends")
-	enableMetrics := flag.Bool("enable-metrics", false, "serve Prometheus metrics (ate_env_guest_process_duration_seconds) at /metrics on the guest listener, without authentication, like the guest API on the same listener. The listener is reachable only inside the environment and through the atenet router (a request that names the environment in the ate-target-actor header); ate-env-api's port proxy refuses port 80 and ate-env manifest configures no scraper, so scrape it from inside the environment or from a client that can reach the router")
+	enableMetrics := flag.Bool("enable-metrics", false, "serve Prometheus metrics (ate_env_guest_process_duration_seconds, ate_env_guest_process_output_detached_total) at /metrics on the guest listener, without authentication, like the guest API on the same listener. The listener is reachable only inside the environment and through the atenet router (a request that names the environment in the ate-target-actor header); ate-env-api's port proxy refuses port 80 and ate-env manifest configures no scraper, so scrape it from inside the environment or from a client that can reach the router")
+	outputExitGrace := flag.Duration("output-exit-grace", 0, "how long the guest waits, after a process started without a PTY exited, for a child that still holds its stdout or stderr, before it reports the exit and drops what the child writes later; the process keeps its concurrency slot during the wait. 0 means 250ms. Raise it when the guest logs output streams left open with the reason grace")
 	flag.Parse()
+	if *outputExitGrace < 0 {
+		log.Fatalf("-output-exit-grace is negative: %v", *outputExitGrace)
+	}
 	if *sidecarEnvRequired && len(sidecarEnv) == 0 {
 		log.Fatalf("-%s is set, but the container has no %sNAME variable: the sidecars would start without their sidecar-only environment", sidecarenv.RequiredFlag, sidecarenv.Prefix)
 	}
@@ -87,6 +91,8 @@ func main() {
 		EnableProcess:    true,
 		EnableFileSystem: true,
 		EnableNetwork:    true,
+
+		ProcessOutputExitGrace: *outputExitGrace,
 	}
 	if *enableTracing {
 		shutdown, err := telemetry.SetupOTel(context.Background(), "ate-env-guest")
@@ -100,6 +106,7 @@ func main() {
 	if *enableMetrics {
 		metrics = telemetry.NewGuestMetrics()
 		cfg.OnProcessExit = metrics.ObserveProcess
+		cfg.OnProcessOutputDetached = metrics.CountOutputDetached
 	}
 
 	grpcServer, cleanup, err := guest.NewServer(cfg)

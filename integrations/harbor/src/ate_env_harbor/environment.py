@@ -165,7 +165,7 @@ _GUEST_FS_INVALID_ARG_RE = re.compile(
 )
 # Guest Tracker.Start command-start INTERNAL format from guest/process/tracker.go.
 # Only cmd.Start() ("starting process: ...") is a caller command-start failure; the
-# other Tracker.Start errors (log creation, PTY allocation, stdin pipe) are guest
+# other Tracker.Start errors (log creation, PTY allocation, output and stdin pipes) are guest
 # OS/resource faults and map through guest_infra_error to SandboxUnavailableError.
 # Known limit (shared with integrations/uni-agent): cmd.Start() resource errors such
 # as EAGAIN ("starting process: fork/exec ...: resource temporarily unavailable")
