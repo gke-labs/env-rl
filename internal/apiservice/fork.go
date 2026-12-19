@@ -54,7 +54,7 @@ const forkCleanupWorkers = 16
 // Each copy gets the rules of the source's egress policy, as read once at
 // the start of the call and written right after the copy's actor is
 // created. A source with no policy or an empty policy gives copies with no
-// stored policy row, so Substrate denies all their egress without an extra
+// stored policy row, thus Substrate denies all their egress without an extra
 // policy write.
 //
 // All or nothing: when a copy fails, its policy write included, the copies

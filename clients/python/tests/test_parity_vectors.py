@@ -385,10 +385,7 @@ async def test_spans_parity(v, spans, fake_stack):
     elif op == "set_environment_egress_policy":
         await client.set_egress_policy(id_val, EgressPolicy(), **atespace_kw)
     elif op == "get_environment_egress_policy":
-        # The environment needs a policy, or the server answers NOT_FOUND.
-        fake_stack[1].environments.egress_policies[(atespace or "ate-env", id_val)] = (
-            env_pb2.EgressPolicy()
-        )
+        # An existing environment with no stored policy returns an empty deny-all policy.
         await client.get_egress_policy(id_val, **atespace_kw)
     elif op == "check_environment_egress":
         # No hostnames: the server answers without a guest.

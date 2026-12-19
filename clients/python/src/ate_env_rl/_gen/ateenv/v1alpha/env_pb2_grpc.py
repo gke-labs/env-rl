@@ -241,9 +241,10 @@ class EnvironmentServiceServicer:
     def GetEnvironmentEgressPolicy(self, request, context):
         """GetEnvironmentEgressPolicy returns the egress policy of an environment,
         with the port defaults applied. NOT_FOUND for an environment that does
-        not exist, and for one that has no policy (the message says which):
-        Substrate then denies all its egress. The response says whether the
-        policy matches the server's default egress policy.
+        not exist. An existing environment with no stored policy returns an empty
+        deny-all EgressPolicy, because Substrate denies all egress when no policy
+        row is stored. The response says whether the policy matches the server's
+        default egress policy.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

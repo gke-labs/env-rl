@@ -601,15 +601,17 @@ type CreateEnvironmentRequest struct {
 	// this field refuses a request that sets it (INVALID_ARGUMENT), because it
 	// rejects fields it does not know.
 	TimeToLive *durationpb.Duration `protobuf:"bytes,6,opt,name=time_to_live,json=timeToLive,proto3" json:"time_to_live,omitempty"`
-	// The environment's egress policy. Optional. The server writes it as the
-	// actor's Substrate egress policy before it responds, while the actor is
-	// still suspended, thus it applies from the first boot unless a caller
-	// wakes the environment before the create returns (it has no policy and
-	// no egress until then). A policy with no rules denies all egress. Unset
-	// writes the server's default policy, in the same way, when the server
-	// has one (GetServerInfo lists "default_egress_policy"). A policy in the
-	// request replaces that default and is never merged with it. Unset on a
-	// server with no default writes no policy: Substrate then denies all
+	// The environment's egress policy. Optional. When the policy has rules, the
+	// server writes it as the actor's Substrate egress policy before it
+	// responds, while the actor is still suspended, thus it applies from the
+	// first boot unless a caller wakes the environment before the create
+	// returns (it has no policy and no egress until then). A policy with no
+	// rules denies all egress and skips the Substrate policy write, because
+	// Substrate denies all egress when no policy row is stored. Unset applies
+	// the server's default policy, in the same way, when the server has one
+	// (GetServerInfo lists "default_egress_policy"). A policy in the request
+	// replaces that default and is never merged with it. Unset on a server with
+	// no default writes no policy: Substrate then denies all
 	// egress too. A rule that Substrate would refuse is INVALID_ARGUMENT and
 	// creates nothing. When the write fails, the server deletes the actor and
 	// returns the write's error; when that delete fails too, INTERNAL, and

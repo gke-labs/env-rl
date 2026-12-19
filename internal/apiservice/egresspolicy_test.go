@@ -106,11 +106,11 @@ func TestEG1CreateEnvironmentWritesEgressPolicyBeforeWake(t *testing.T) {
 	}
 }
 
-// TestEG2CreateEnvironmentEmptyRulesStoresDenyAll checks EG-2: a policy with
+// TestEG2CreateEnvironmentEmptyRulesSkipsPolicyRow checks EG-2: a policy with
 // no rules skips CreateActorEgressPolicy (Substrate denies all egress when an
 // actor has no policy row) while GetEnvironmentEgressPolicy returns an empty
 // deny-all policy.
-func TestEG2CreateEnvironmentEmptyRulesStoresDenyAll(t *testing.T) {
+func TestEG2CreateEnvironmentEmptyRulesSkipsPolicyRow(t *testing.T) {
 	te := newFullTestEnv(t)
 	te.control.OnCreateEgressPolicy = func(context.Context) error {
 		t.Error("CreateEnvironment with empty egress_policy must not call CreateActorEgressPolicy")

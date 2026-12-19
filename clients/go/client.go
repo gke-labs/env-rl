@@ -744,9 +744,9 @@ func (c *Client) setEgressPolicy(ctx context.Context, cn *conn, atespace, id str
 
 // GetEgressPolicy returns the egress policy of the environment, with the
 // port defaults applied. It wraps ErrNotFound for an environment that does
-// not exist, and for one that has no policy, whose egress Substrate denies;
-// the message says which. A server that predates the RPC answers
-// codes.Unimplemented.
+// not exist, and returns an empty deny-all EgressPolicy for an existing
+// environment with no stored policy row. A server that predates the RPC
+// answers codes.Unimplemented.
 func (c *Client) GetEgressPolicy(ctx context.Context, atespace, id string) (*ateenvv1alpha.EgressPolicy, error) {
 	return c.getEgressPolicy(ctx, c.pick(), atespace, id)
 }

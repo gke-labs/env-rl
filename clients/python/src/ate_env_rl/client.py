@@ -1400,10 +1400,10 @@ class Client:
     ) -> EgressPolicy:
         """Return an environment's egress policy, with the port defaults.
 
-        ``NotFoundError`` for an environment that does not exist, and for one
-        that has no policy, whose egress Substrate denies; the message says
-        which. A server that predates the RPC answers ``RpcError`` with the
-        code ``UNIMPLEMENTED``.
+        ``NotFoundError`` for an environment that does not exist. An existing
+        environment with no stored policy row returns an empty deny-all
+        ``EgressPolicy``. A server that predates the RPC answers ``RpcError``
+        with the code ``UNIMPLEMENTED``.
         """
         req = env_pb2.GetEnvironmentEgressPolicyRequest(id=id, atespace=atespace)
         with self._rpc_span(
