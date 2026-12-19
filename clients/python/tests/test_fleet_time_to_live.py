@@ -3601,30 +3601,35 @@ async def test_fl42_cancelled_delete_restores_ttl_when_other_run_reaps_after_ret
         await _wait_until(lambda: any(c[0] == aid for c in client.ttl_calls))
 
 
-async def test_issue246_cancelled_delete_unpooled_after_teardown_retries_in_background() -> None:
-    """Issue #246: cancelling _delete_unpooled_after_teardown(torn_down=True) outside close()
-    spawns a background delete so the actor does not stay live on the server."""
+async def test_ac15_9_cancelled_delete_unpooled_after_teardown_retries_in_background() -> None:
+    """AC-15.9 (#246): cancelling _delete_unpooled_after_teardown(torn_down=True) outside
+    close() spawns a background delete so the actor does not stay live on the server."""
     async with _ttl_driver() as (driver, client, clock):
         inst = await driver.acquire_async("default-template", "run-1")
         aid = inst.instance_id
         client.delete_entered = asyncio.Event()
         client.delete_gate = asyncio.Event()
 
-        task = asyncio.create_task(
-            driver._delete_unpooled_after_teardown(aid, "test-teardown", torn_down=True)
-        )
-        await asyncio.wait_for(client.delete_entered.wait(), timeout=2.0)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        try:
+            task = asyncio.create_task(
+                driver._delete_unpooled_after_teardown(aid, "test-teardown", torn_down=True)
+            )
+            await asyncio.wait_for(client.delete_entered.wait(), timeout=2.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            closing = driver._closing
+            bg_ids = list(driver._background_deletes.values())
+            in_ttl = aid in driver._ttl._entries
+        finally:
+            client.delete_gate.set()
 
         # Outside close(), a single background delete must be queued to finish deletion.
-        assert not driver._closing
-        assert list(driver._background_deletes.values()) == [aid]
-        assert aid not in driver._ttl._entries
+        assert not closing
+        assert bg_ids == [aid]
+        assert not in_ttl
 
-        # Unblock delete so the background retry deletes the actor on the server.
-        client.delete_gate.set()
         await _wait_until(lambda: not driver._background_tasks)
         assert aid not in driver._owned_actors
         assert aid not in client.environments
@@ -3633,8 +3638,46 @@ async def test_issue246_cancelled_delete_unpooled_after_teardown_retries_in_back
         assert client.ttl_calls == []
 
 
-async def test_issue246_cancelled_warm_pool_abandoned_delete_retries_in_background() -> None:
-    """Issue #246: cancelling warm_pool while _delete_abandoned deletes post-teardown actors
+async def test_ac15_9_cancelled_delete_unpooled_after_teardown_in_ttl_removal_retries_in_background(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC-15.9 (#246): cancelling _delete_unpooled_after_teardown(torn_down=True) while
+    awaiting remove_for_delete_async (before _delete_unpooled starts) spawns a background delete."""
+    async with _ttl_driver() as (driver, client, _clock):
+        inst = await driver.acquire_async("default-template", "run-1")
+        aid = inst.instance_id
+        removal_entered = asyncio.Event()
+        removal_gate = asyncio.Event()
+        orig_remove = driver._ttl.remove_for_delete_async
+
+        async def gated_remove(actor_id: str, *, cancel_if_empty: bool = False) -> Any:
+            if not removal_entered.is_set():
+                removal_entered.set()
+                await removal_gate.wait()
+            return await orig_remove(actor_id, cancel_if_empty=cancel_if_empty)
+
+        monkeypatch.setattr(driver._ttl, "remove_for_delete_async", gated_remove)
+
+        try:
+            task = asyncio.create_task(
+                driver._delete_unpooled_after_teardown(aid, "test-removal-cancel", torn_down=True)
+            )
+            await asyncio.wait_for(removal_entered.wait(), timeout=2.0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            bg_ids = list(driver._background_deletes.values())
+        finally:
+            removal_gate.set()
+
+        assert bg_ids == [aid]
+        await _wait_until(lambda: not driver._background_tasks)
+        assert aid not in driver._owned_actors
+        assert aid not in client.environments
+
+
+async def test_ac15_9_cancelled_warm_pool_abandoned_delete_retries_in_background() -> None:
+    """AC-15.9 (#246): cancelling warm_pool while _delete_abandoned deletes post-teardown actors
     outside close() retries deletion in the background."""
     async with _ttl_driver() as (driver, client, _clock):
         client.suspend_entered = asyncio.Event()
@@ -3649,15 +3692,54 @@ async def test_issue246_cancelled_warm_pool_abandoned_delete_retries_in_backgrou
 
         client.delete_entered = asyncio.Event()
         client.delete_gate = asyncio.Event()
-        client.suspend_gate.set()
-        await asyncio.wait_for(client.delete_entered.wait(), timeout=2.0)
+        try:
+            client.suspend_gate.set()
+            await asyncio.wait_for(client.delete_entered.wait(), timeout=2.0)
 
-        warm_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await warm_task
+            warm_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await warm_task
 
-        assert list(driver._background_deletes.values()) == [aid]
-        client.delete_gate.set()
+            bg_ids = list(driver._background_deletes.values())
+        finally:
+            client.delete_gate.set()
+
+        assert bg_ids == [aid]
+        await _wait_until(lambda: not driver._background_tasks)
+        assert aid not in driver._owned_actors
+        assert aid not in client.environments
+
+
+async def test_ac15_9_warm_pool_failed_suspend_cancelled_delete_spawns_single_background_delete() -> None:
+    """AC-15.9 (#246): warm_pool_async(wait=True) with a reap during a failing suspend() and
+    a cancel in delete() must queue at most one background delete for the actor."""
+    async with _ttl_driver() as (driver, client, _clock):
+        client.suspend_entered = asyncio.Event()
+        client.suspend_gate = asyncio.Event()
+        warm_task = asyncio.create_task(
+            driver.warm_pool_async("default-template", 1, wait=True, run_id="run-1")
+        )
+        await asyncio.wait_for(client.suspend_entered.wait(), timeout=2.0)
+        aid = next(iter(driver._ttl._entries))
+        client.suspend_fail_ids.add(aid)
+
+        await driver.reap_async("run-1")
+
+        client.delete_entered = asyncio.Event()
+        client.delete_gate = asyncio.Event()
+        try:
+            client.suspend_gate.set()
+            await asyncio.wait_for(client.delete_entered.wait(), timeout=2.0)
+
+            warm_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await warm_task
+
+            bg_ids = list(driver._background_deletes.values())
+        finally:
+            client.delete_gate.set()
+
+        assert bg_ids == [aid], f"expected 1 background delete, got {bg_ids}"
         await _wait_until(lambda: not driver._background_tasks)
         assert aid not in driver._owned_actors
         assert aid not in client.environments

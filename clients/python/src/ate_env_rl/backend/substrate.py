@@ -1942,7 +1942,12 @@ class SubstrateBackendDriver(BackendDriver):
                 for aid in actors:
                     if torn_down:
                         if self._keep_for_any_reap(aid, torn_down=True) and _loop_running():
-                            self._spawn_background_delete(aid, f"{why}, cancelled")
+                            suffix = (
+                                "cancelled by close"
+                                if self._closing
+                                else "cancelled after teardown"
+                            )
+                            self._spawn_background_delete(aid, f"{why}, {suffix}")
                     else:
                         self._delete_unreaped_in_close(aid)
                 raise
@@ -2269,18 +2274,29 @@ class SubstrateBackendDriver(BackendDriver):
             if isinstance(res, Exception):
                 logger.warning("Error provisioning warm actor: %s", res)
 
+    def _has_pending_background_delete_locked(self, actor_id: str) -> bool:
+        """Return whether a background delete task for ``actor_id`` is still pending.
+
+        Caller must hold ``self._lock``.
+        """
+        return any(
+            aid == actor_id and not t.done() for t, aid in self._background_deletes.items()
+        )
+
     def _spawn_background_delete(self, actor_id: str, why: str) -> None:
         """Delete ``actor_id`` in a background task that a reap can join.
 
         A cancel handler calls it: the delete must not delay the cancel, and
         the reap that is running, or the next one, waits for it
-        (_wait_background_deletes). A delete that fails, or is cancelled,
-        leaves the actor owned under WARM_POOL_RUN_ID and its id in
-        _failed_background_deletes, so that join reports it; one that never
-        runs leaves the actor for any later reap.
+        (_wait_background_deletes). At most one pending background delete runs
+        per actor. A delete that fails, or is cancelled, leaves the actor owned
+        under WARM_POOL_RUN_ID and its id in _failed_background_deletes, so that
+        join reports it; one that never runs leaves the actor for any later reap.
         """
-        task = asyncio.create_task(self._background_delete(actor_id, why))
         with self._lock:
+            if self._has_pending_background_delete_locked(actor_id):
+                return
+            task = asyncio.create_task(self._background_delete(actor_id, why))
             self._background_tasks.add(task)
             self._background_deletes[task] = actor_id
 
@@ -2437,7 +2453,8 @@ class SubstrateBackendDriver(BackendDriver):
                 and self._keep_for_any_reap(actor_id, torn_down=True)
                 and _loop_running()
             ):
-                self._spawn_background_delete(actor_id, f"{why}, cancelled")
+                suffix = "cancelled by close" if self._closing else "cancelled after teardown"
+                self._spawn_background_delete(actor_id, f"{why}, {suffix}")
             raise
 
     async def _delete_unpooled(
@@ -2552,9 +2569,7 @@ class SubstrateBackendDriver(BackendDriver):
             inst = self._owned_actors.get(actor_id)
             if not self._closing or inst is None:
                 return
-            if any(
-                aid == actor_id and not t.done() for t, aid in self._background_deletes.items()
-            ):
+            if self._has_pending_background_delete_locked(actor_id):
                 return
             self._own_for_any_reap(actor_id, inst)
         if _loop_running():
@@ -2576,9 +2591,7 @@ class SubstrateBackendDriver(BackendDriver):
             self._own_for_any_reap(actor_id, inst)
             if not (self._closing or torn_down):
                 return False
-            return not any(
-                aid == actor_id and not t.done() for t, aid in self._background_deletes.items()
-            )
+            return not self._has_pending_background_delete_locked(actor_id)
 
     def _own_for_any_reap(self, actor_id: str, instance: RawSandboxInstance) -> None:
         """Own ``instance`` under WARM_POOL_RUN_ID. Caller holds self._lock.

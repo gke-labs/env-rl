@@ -2023,6 +2023,10 @@ user needs to know across them.
 - `ate-env-rl` (`SubstrateBackendDriver`): `_return_popped` now returns whether the actor was torn down
   under the same lock hold so a concurrent reap of another run cannot cause cancelled recycles or
   failed/cancelled unpooled releases to drop TTL renewal for a held environment (#236).
+- `ate-env-rl` (`SubstrateBackendDriver`): cancelling a post-teardown unpooled delete outside `close()`
+  now retries deletion in a deduplicated background task instead of leaving the environment live
+  until another run reaps (which previously leaked indefinitely when `time_to_live_s=None`)
+  (#246).
 - `ate-env-api`: on `SIGTERM` or an interrupt, the server lets the requests in
   flight end before it exits. It closes the listener, sends GOAWAY on each
   HTTP/2 connection and waits up to 20 s. After that it closes the connections

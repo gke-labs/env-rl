@@ -532,3 +532,9 @@ Append-only. Each entry: date, who, what, why.
   tiers. Fifth, `ate_env.fault.*` span attributes are Python-only under `AC-17.2` (the Go client
   stays out of scope for #141), and `example_err` and `ate_env.fault.detail` use structured fields
   only on tier 1 and tier 3 and are omitted on tier 2.
+- 2026-12-18, #297 (Ref #246, AC-15.9): cancelling `_delete_unpooled`,
+  `_delete_unpooled_after_teardown`, or `_delete_abandoned` with `torn_down=True` outside
+  `close()` now spawns a deduplicated background delete (at most one pending per actor) instead of
+  leaving the environment live until another run's `reap()` arrives. With `time_to_live_s=None`
+  the environment previously had no expiry if no other run reaped; if the background delete fails,
+  the actor still stays under `WARM_POOL_RUN_ID` for any later reap.
