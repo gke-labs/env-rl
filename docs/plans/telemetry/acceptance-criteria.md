@@ -276,12 +276,12 @@ Conventions:
 - 15.9: a post-teardown unpooled delete that is cancelled outside `close()` (in `_delete_unpooled`,
   `_delete_unpooled_after_teardown`, or `_delete_abandoned`) starts a deduplicated background delete
   (at most one pending per actor) and leaves the actor for the next `reap` of any run if that
-  background delete fails. A `release` that is cancelled (in its `suspend()` or its `delete()`), or whose delete
-  fails, after a teardown began since it started (a reap of any run that ran or still runs, or a
-  close) deletes the actor in a background task, which a reap still running, `close()` and
-  `close_async()` join; if that delete fails too, the actor stays tracked for the next `reap` of any
-  run. With no teardown since the release started, the actor stays tracked under its run id and no
-  delete starts. Met by #238 for the tracking; before it both kept the reaped run id, so no later
+  background delete fails. A `release` that is cancelled (in its `suspend()` or its `delete()`), or
+  whose delete fails, after a teardown began since it started (a reap of any run that ran or still
+  runs, or a close) deletes the actor in a background task, which a reap still running, `close()`
+  and `close_async()` join; if that delete fails too, the actor stays tracked for the next `reap` of
+  any run. With no teardown since the release started, the actor stays tracked under its run id and
+  no delete starts. Met by #238 for the tracking; before it both kept the reaped run id, so no later
   reap deleted the actor (`DeleteCancelledSafe`, `ReleaseDeleteFailSafe`). The background delete is
   #320's: before it, a `release` lost across a reap left the actor live until a later reap, where a
   cancelled `acquire` in the same window deleted at once. No reap follows `close()` or
