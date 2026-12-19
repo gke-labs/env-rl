@@ -273,8 +273,10 @@ Conventions:
   and `close()` join those background deletes up to `background_delete_timeout_s`, and a reap names
   one that failed or still runs), and an actor whose `suspend()` fails is owned the same way and
   deleted at once; before it, those actors leaked.
-- 15.9: a delete that is cancelled after the run's reap also leaves the actor for the next `reap` of
-  any run. A `release` that is cancelled (in its `suspend()` or its `delete()`), or whose delete
+- 15.9: a post-teardown unpooled delete that is cancelled outside `close()` (in `_delete_unpooled`,
+  `_delete_unpooled_after_teardown`, or `_delete_abandoned`) starts a deduplicated background delete
+  (at most one pending per actor) and leaves the actor for the next `reap` of any run if that
+  background delete fails. A `release` that is cancelled (in its `suspend()` or its `delete()`), or whose delete
   fails, after a teardown began since it started (a reap of any run that ran or still runs, or a
   close) deletes the actor in a background task, which a reap still running, `close()` and
   `close_async()` join; if that delete fails too, the actor stays tracked for the next `reap` of any
@@ -364,7 +366,12 @@ Conventions:
   (cancelled and failed),
   `test_release_cancelled_without_a_teardown_keeps_the_run_id_and_starts_no_delete` (recycling or
   not), the machine's `cancel_recycle` rule,
-  `test_warm_pool_cancelled_before_its_deletes_start_leaves_actors_for_any_later_reap`, on the
+  `test_warm_pool_cancelled_before_its_deletes_start_leaves_actors_for_any_later_reap`,
+  `test_warm_pool_cancelled_before_its_deletes_start_deletes_actors_in_background`,
+  `test_ac15_9_cancelled_delete_unpooled_after_teardown_retries_in_background`,
+  `test_ac15_9_cancelled_delete_unpooled_after_teardown_in_ttl_removal_retries_in_background`,
+  `test_ac15_9_cancelled_warm_pool_abandoned_delete_retries_in_background`,
+  `test_ac15_9_warm_pool_failed_suspend_cancelled_delete_spawns_single_background_delete`, on the
   in-process `grpc.aio` server with the driver owning its channel,
   `test_sync_close_during_a_release_on_an_owned_channel_deletes_its_actor` and
   `test_close_async_during_a_release_on_an_owned_channel_deletes_its_actor` (held in

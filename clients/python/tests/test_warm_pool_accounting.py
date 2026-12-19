@@ -435,8 +435,8 @@ async def test_failed_recycle_delete_after_teardown_leaves_the_actor_for_any_lat
     assert driver._owned_actors == {}
 
 
-# AC-15.9: a cancelled cleanup delete leaves the actor where a later run's reap
-# finds it.
+# AC-15.9: a cancelled post-teardown cleanup delete starts a background delete,
+# and leaves the actor for any later reap if that delete fails.
 async def test_cancelled_delete_after_reap_leaves_warm_actors_for_any_later_reap() -> None:
     client = GatedClient()
     driver, obs = _driver(client)
@@ -610,6 +610,42 @@ async def test_warm_pool_cancelled_before_its_deletes_start_leaves_actors_for_an
     assert {i.run_id for i in driver._owned_actors.values()} == {WARM_POOL_RUN_ID}
 
     await driver.reap_async("run-2")
+    assert client.live == set()
+    assert driver._owned_actors == {}
+
+
+async def test_warm_pool_cancelled_before_its_deletes_start_deletes_actors_in_background() -> None:
+    """AC-15.9 (#246): when deletes succeed, cancelling warm_pool before its post-teardown
+    deletes start cleans up the actors via background deletes without a later reap."""
+    client = GatedClient()
+    driver, obs = _driver(client)
+    client.create_gate = asyncio.Event()
+    orig_delete_unpooled = driver._delete_unpooled
+
+    async def never_runs(
+        actor_id: str, why: str, *, background: bool = False, torn_down: bool = False
+    ) -> bool:
+        if background:
+            return await orig_delete_unpooled(
+                actor_id, why, background=background, torn_down=torn_down
+            )
+        await asyncio.Event().wait()
+        return False
+
+    driver._delete_unpooled = never_runs  # type: ignore[method-assign]
+    warm = asyncio.create_task(driver.warm_pool_async("tmpl", R, run_id="run-1"))
+    await _spin()
+    await driver.reap_async("run-1")
+    obs.warm_reset()
+    client.create_gate.set()
+    await _spin()
+    warm.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await warm
+    for _ in range(20):
+        if not driver._background_tasks:
+            break
+        await asyncio.sleep(0.01)
     assert client.live == set()
     assert driver._owned_actors == {}
 
