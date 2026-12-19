@@ -3542,11 +3542,11 @@ async def test_ac15_9_cancelled_delete_unpooled_after_teardown_in_ttl_removal_re
         removal_gate = asyncio.Event()
         orig_remove = driver._ttl.remove_for_delete_async
 
-        async def gated_remove(actor_id: str, *, cancel_if_empty: bool = False) -> Any:
+        async def gated_remove(actor_id: str, *args: Any, **kwargs: Any) -> Any:
             if not removal_entered.is_set():
                 removal_entered.set()
                 await removal_gate.wait()
-            return await orig_remove(actor_id, cancel_if_empty=cancel_if_empty)
+            return await orig_remove(actor_id, *args, **kwargs)
 
         monkeypatch.setattr(driver._ttl, "remove_for_delete_async", gated_remove)
 
