@@ -794,8 +794,6 @@ def test_sl33_fails_on_empty_ko_build_output(tmp_path: pathlib.Path) -> None:
     res = _run_script(sb, "run-empty-ko", ds, extra_env={"BUILD_ONLY": "1"})
     assert res.returncode == 1
     assert "empty image reference" in res.stderr
-
-
 def test_sl33_fails_on_whitespace_only_ko_build_output(tmp_path: pathlib.Path) -> None:
     """SL-33: BUILD_ONLY=1 fails non-zero if ko build prints only whitespace."""
     sb = _setup_sandbox(tmp_path)
@@ -850,78 +848,3 @@ def test_sl34_warns_on_missing_trajectory_path_with_slash(tmp_path: pathlib.Path
     )
     assert res.returncode == 0, res.stderr
     assert "warning: -trajectory './missing-dir/custom.yaml' contains '/'" in res.stderr
-
-
-def test_pod_wait_uses_controller_uid_to_avoid_stale_pod(
-    tmp_path: pathlib.Path,
-) -> None:
-    """When kubectl returns the Job UID, pod discovery selects by controller-uid so a
-    stale Terminating pod from an earlier run with the same RUN_ID is ignored."""
-    sb = _setup_sandbox(tmp_path)
-    state_dir = sb["state"]
-    _make_executable(
-        sb["bin"] / "kubectl",
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-args=("$@")
-i=0
-while (( i < ${{#args[@]}} )); do
-  case "${{args[$i]}}" in
-    --context|-n) i=$((i + 2)) ;;
-    *) break ;;
-  esac
-done
-cmd="${{args[$i]:-}}"
-case "$cmd" in
-  config)
-    echo "fake-context"
-    ;;
-  apply)
-    cat >/dev/null
-    ;;
-  get)
-    sub="${{args[$((i+1))]:-}}"
-    if [[ "$sub" == "job" ]]; then
-      echo "uid-new-999"
-    elif [[ "$sub" == "pod" ]]; then
-      if [[ "$*" == *"controller-uid=uid-new-999"* ]]; then
-        echo "fresh-pod-1"
-      elif [[ "$*" == *"job-name="* ]]; then
-        echo "stale-terminating-pod-0"
-      elif [[ "$*" == *"containerStatuses"* && "$*" == *"exitCode"* ]]; then
-        echo "0"
-      elif [[ "$*" == *"containerStatuses"* && "$*" == *".state"* ]]; then
-        echo '{{"terminated":{{"exitCode":0}}}}'
-      elif [[ "$*" == *".status.phase"* ]]; then
-        echo "Succeeded"
-      fi
-    fi
-    ;;
-  logs)
-    echo "logs for ${{args[$((i+2))]:-}}" > "{state_dir}/logged_pod.txt"
-    ;;
-  cp)
-    dest="${{args[${{#args[@]}}-1]}}"
-    echo '{{"event":"run","ok":true}}' > "$dest"
-    ;;
-  delete)
-    ;;
-esac
-""",
-    )
-    ds = tmp_path / "ds.jsonl"
-    ds.write_text('{"id":"uidtest"}\n', encoding="utf-8")
-
-    res = _run_script(
-        sb,
-        "run-reuse-id",
-        ds,
-        extra_env={
-            "LOADER_IMAGE": "gcr.io/fake/swebench-loader@sha256:0123456789abcdef",
-            "SKIP_REPORT": "1",
-        },
-        unset_env=["KO_DOCKER_REPO"],
-    )
-    assert res.returncode == 0, res.stderr
-    assert "pod fresh-pod-1;" in res.stdout
-    assert "stale-terminating-pod-0" not in res.stdout

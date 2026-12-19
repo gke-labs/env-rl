@@ -704,17 +704,11 @@ spec:
               memory: 64Mi
 EOF_JOB
 
-JOB_UID="$(kc -n "${NS}" get job "${JOB}" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
-POD_SELECTOR="job-name=${JOB}"
-if [[ -n "${JOB_UID}" ]]; then
-  POD_SELECTOR="controller-uid=${JOB_UID}"
-fi
-
 echo "waiting up to ${START_TIMEOUT}s for the pod"
 POD=""
 deadline=$((SECONDS + START_TIMEOUT))
 while (( SECONDS < deadline )); do
-  POD="$(kc -n "${NS}" get pod -l "${POD_SELECTOR}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+  POD="$(kc -n "${NS}" get pod -l "job-name=${JOB}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
   if [[ -n "${POD}" ]] && kc -n "${NS}" get pod "${POD}" -o jsonpath='{.status.containerStatuses[?(@.name=="loader")].state}' 2>/dev/null | grep -q 'running\|terminated'; then
     break
   fi
