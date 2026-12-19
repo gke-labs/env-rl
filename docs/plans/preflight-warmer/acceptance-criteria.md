@@ -3,11 +3,12 @@
 Status: describes `main` at `ea1f160d`. `PW-1` to `PW-38` are met on `main`; each names the pull
 request that met it and the tests that check it. `PW-39` to `PW-43` are met by #405, `PW-46` by
 #406, `PW-48` to `PW-51` by #420, and `PW-52` by #436. #405, #406 and #427 (the test of `PW-6` for
-the limit of 256 probes) were merged into the branch of #404 and reach `main` with it. `PW-44` and `PW-45` are met by #298. `PW-47` is open; its tests do not exist yet, and the pull
-request that meets a row adds its tests and marks it met. The plan is in [README.md](./README.md); issue #205. `PW-53` and
-`PW-54` (`PlacementDomain.node_cache_bytes` and `ate-env placement-domains` output, #230) are met by
-#285, and `PW-55` is open (blocked on upstream Substrate worker image-cache reporting); their plan
-is [preflight-checks.md](../fleet-sdk/preflight-checks.md).
+the limit of 256 probes) were merged into the branch of #404 and reach `main` with it. `PW-44` and
+`PW-45` are met by #298. `PW-47` is open; its tests do not exist yet, and the pull request that
+meets a row adds its tests and marks it met. The plan is in [README.md](./README.md); issue #205.
+`PW-53` and `PW-54` (`PlacementDomain.node_cache_bytes` and `ate-env placement-domains` output,
+#230) are met by #285, and `PW-55` is open (blocked on upstream Substrate worker image-cache
+reporting); their plan is [preflight-checks.md](../fleet-sdk/preflight-checks.md).
 
 ## Scope
 
