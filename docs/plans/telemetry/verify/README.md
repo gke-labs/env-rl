@@ -19,7 +19,7 @@ changes (see [Drift check](#drift-check)).
 | `warm_pool_generations.dfy` | Teardowns that bump a generation (`_teardowns`) and do not end the driver, a warm claim in two steps, ghost current and stale reservations, and the generation each pooled actor entered in                                                                                                                                                                                            | 32 verified, 3 errors  |
 | `warm_pool_drain.dfy`       | #221's third review round and AC-15.8 to AC-15.10. Module `WarmPoolDrain`: `unwarm_pool` and a shrinking `resize_pool` that start a pool generation (`_pool_gens`), P-9, P-11 and DRAIN. Module `WarmPoolRunIds`: run ids, `reap(run)`, failed and cancelled deletes, `release`, a cancelled `warm_pool`, a cold `acquire` (ORPHAN, TRACKED)                                           | 65 verified, 10 errors |
 | `output_resume.dfy`         | The follow loop of `clients/go/follow.go` and `clients/python/src/ate_env_rl/follow.py` with the guest's `StreamProcessOutput` as the server: spools that only grow, messages lost when a stream breaks, reopens from the received offsets, the budget of 11 attempts, the wait, the resume count and the window (RS-3, RS-10, RS-11, RS-13, RS-14, RS-18, RS-21, RS-23, RS-24, RS-38) | 76 verified, 0 errors  |
-| `warm_pool_ttl.dfy`         | The time-to-live renewal state of #189 and #190: which actors `_TtlRenewalController` renews and in which state, across acquire, `warm_pool`, a warm claim, release, recycle, a failed delete, a reap and an expiry on the server, with each awaited controller call as a step that lands later (FL-41, FL-42, FL-45, FL-48)                                                           | 104 verified, 0 errors |
+| `warm_pool_ttl.dfy`         | The time-to-live renewal state of #189 and #190: which actors `_TtlRenewalController` renews and in which state, across acquire, `warm_pool`, a warm claim, release, recycle, a failed delete, a reap and an expiry on the server, with each awaited controller call as a step that lands later (FL-41, FL-42, FL-45, FL-48)                                                           | 103 verified, 0 errors |
 
 Each piece of code between two `await`s is one atomic action on a shared state. Proving that every
 action keeps the invariant proves it for every interleaving of any number of concurrent calls.
@@ -153,7 +153,7 @@ dafny verify warm_pool.dfy                # 16 verified, 3 errors, all in WarmPo
 dafny verify warm_pool_generations.dfy    # 32 verified, 3 errors: the three lemmas above
 dafny verify warm_pool_drain.dfy          # 65 verified, 10 errors: the ten lemmas above
 dafny verify output_resume.dfy            # 76 verified, 0 errors
-dafny verify warm_pool_ttl.dfy            # 104 verified, 0 errors
+dafny verify warm_pool_ttl.dfy            # 103 verified, 0 errors
 ```
 
 ## CI
