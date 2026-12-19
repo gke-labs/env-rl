@@ -197,6 +197,13 @@ func (s *Service) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputRequ
 			if err := cursor.flush(); err != nil {
 				return err
 			}
+			// The pruner may have removed the spool before the stream read
+			// all of it, and ReadSpool reads a removed spool as an end. Fail
+			// as a new stream would rather than send an exit after missing
+			// output (RS-48).
+			if state.lostOutput(cursor.stdout, cursor.stderr) {
+				return rpcError(ErrNotFound, state.ProcessID)
+			}
 			return stream.Send(&ateenvv1alpha.ProcessOutput{
 				Output: &ateenvv1alpha.ProcessOutput_Exit{Exit: state.ToProto()},
 			})

@@ -143,10 +143,15 @@ class ImagePlacement:
             # the wrong type (false, "", [], 0.0) into "absent".
             workers = d.get("workers", 0)
             namespace = d.get("worker_namespace", "")
+            cache_bytes = d.get("node_cache_bytes", 0)
             if not isinstance(workers, int) or isinstance(workers, bool) or workers < 0:
                 raise ValueError(f"image placement: domain {name!r}: workers must be an int >= 0")
             if not isinstance(namespace, str):
                 raise ValueError(f"image placement: domain {name!r}: worker_namespace must be a string")
+            if not isinstance(cache_bytes, int) or isinstance(cache_bytes, bool) or cache_bytes < 0:
+                raise ValueError(
+                    f"image placement: domain {name!r}: node_cache_bytes must be an int >= 0"
+                )
             names.add(name)
             domains.append(
                 PlacementDomain(
@@ -156,6 +161,7 @@ class ImagePlacement:
                     nodes=nodes,
                     workers=workers,
                     node_slots=slots,
+                    node_cache_bytes=cache_bytes,
                 )
             )
         if not domains:

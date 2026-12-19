@@ -29,10 +29,11 @@ How it fits together:
   `/health` answers.
 - The workspace reaches it through ate-env-api's port proxy, at
   `/v1alpha/atespaces/<atespace>/envs/<env>/ports/<port>/...`, with the agent-server's own session
-  key, and with `api_token` in `X-Env-Authorization` when ate-env-api requires its bearer token.
+  key, and with the caller bearer token (`api_token`, `api_token_file`, or `SUBSTRATE_ENV_AUTH_TOKEN`
+  / `SUBSTRATE_ENV_AUTH_TOKEN_FILE`) in `X-Env-Authorization` when ate-env-api requires one.
   The SDK uses that URL as its workspace host, so commands, files and `RemoteConversation`
-  (the agent loop and its event WebSocket) work unchanged. With `api_token`, the event WebSocket
-  carries a port capability instead of the token, because the SDK sends no headers on it.
+  (the agent loop and its event WebSocket) work unchanged. When a bearer token is active, the event
+  WebSocket carries a port capability instead of the token, because the SDK sends no headers on it.
   No `kubectl port-forward`.
 
 | path | what it is |
@@ -220,8 +221,9 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
 | `template_atespace` | the server default | atespace of `template` | none |
 | `api_url` | `127.0.0.1:7777` | ate-env-api, host:port or URL; `https://` means TLS (see below) | `host` in `direct` mode |
 | `proxy_url` | `api_url` | port proxy base URL, when it differs; `https://` means TLS | none |
-| `api_token` | none | ate-env-api's bearer token: on gRPC calls, and in `X-Env-Authorization` on proxy requests, which ate-env-api removes before it forwards them | none |
-| `ws_capability_ttl` | `86400` | with `api_token`: seconds the port capability in `host` stays valid, at most `604500` (seven days less five minutes) | none |
+| `api_token` | none (env fallback) | ate-env-api's bearer token on gRPC calls and in `X-Env-Authorization` on proxy requests (stripped before forwarding); pass `""` to opt out of `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` | none |
+| `api_token_file` | none (env fallback) | path (`str` or `Path`) to a file whose trimmed content is sent as ate-env-api's bearer token. Reloads on atomic replace without recreating the workspace or HTTP client. Mutually exclusive with `api_token` | none |
+| `ws_capability_ttl` | `86400` | with a bearer token: seconds the port capability in `host` stays valid, at most `604500` (seven days less five minutes) | none |
 | `env_id` | generated | attach to this environment instead of creating one | none |
 | `server_port` | `8000` | agent-server port | `server_port` |
 | `working_dir` | `/workspace` (created) | where commands run; `/testbed` on SWE-bench images | `working_dir` |
@@ -232,8 +234,8 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
 
 - `pause()` suspends the environment; its filesystem stays in Substrate's snapshot.
   `resume()` waits for `/health`, which also wakes it; any request wakes it as well. The address
-  does not change, unlike a port-forward; with `api_token`, `resume()` puts a new port capability
-  in `host`. To park an environment between agent turns, close the
+  does not change, unlike a port-forward; with a bearer token, `resume()` puts a new port capability
+  in `host` derived from the current token. To park an environment between agent turns, close the
   conversation first and reattach it after `resume()`; the agent-server keeps the conversation:
 
   ```python
@@ -248,6 +250,17 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   `pause()` and `resume()` keep the HTTP client open, thus a conversation that stays open across
   them can still send messages after `resume()`. The environment then does not stay suspended (see
   [Limits](#limits)).
+- Bearer tokens and rotation: when both `api_token` and `api_token_file` are `None`, `AteEnvWorkspace`
+  falls back to `SUBSTRATE_ENV_AUTH_TOKEN` or `SUBSTRATE_ENV_AUTH_TOKEN_FILE` (resolved via
+  `ate_env_rl.resolve_auth_token_source`, rejecting both set together). Pass `api_token=""` to opt
+  out of both variables. Combining any active bearer token source (`api_token`, `api_token_file`,
+  `SUBSTRATE_ENV_AUTH_TOKEN`, or `SUBSTRATE_ENV_AUTH_TOKEN_FILE`) with
+  `SUBSTRATE_ENV_TLS_CLIENT_CERT` raises `ValueError` before creating or attaching (`CA-14`). With a
+  token file, atomic replacement takes effect on the next HTTP request (`workspace.client`,
+  `proxy_headers()`, each `_wait_for_health` poll, and `alive`), on the next gRPC call (reusing the
+  cached `_runtime.client`), and on the next `renew_ws_capability()` or `resume()`, without
+  recreating the workspace or `httpx.Client`. A broken token file raises `ValueError` before the
+  request is sent.
 - TLS: `https://` in `api_url` means TLS for gRPC, and for the port proxy unless `proxy_url` is set;
   `https://` in `proxy_url` means TLS for the port proxy. Both read `SUBSTRATE_ENV_TLS_CA_FILE`,
   `SUBSTRATE_ENV_TLS_SERVER_NAME` and `SUBSTRATE_ENV_TLS_CLIENT_CERT`, as `ate_env_rl.Client` does,
@@ -257,8 +270,9 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   client (`alive`, each health-wait poll, and the REST client after `reset_client()` or
   `model_copy()`) reads the TLS files again. An open REST client keeps the certificates it opened
   with until `reset_client()`, and the shared gRPC client (cached per `(api_url, api_token,
-  SUBSTRATE_ENV_TLS_*)`) keeps the files it opened with until `_runtime.close_all()` or process
-  exit. Each gRPC call looks up the shared client for the current `SUBSTRATE_ENV_TLS_*` values, so
+  api_token_file, SUBSTRATE_ENV_TLS_*)`) keeps the TLS files it opened with until
+  `_runtime.close_all()` or process exit (file-backed bearer tokens reload on each RPC without
+  evicting the cached client). Each gRPC call looks up the shared client for the current `SUBSTRATE_ENV_TLS_*` values, so
   changing them to an invalid configuration (or setting one on a plaintext `api_url`) while a
   workspace is open causes later calls such as `cleanup()` to fail rather than reusing the old
   channel. The SDK's event WebSocket does not read the variables (see [Limits](#limits)), so for a
@@ -285,11 +299,13 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   for gRPC and REST, but a `RemoteConversation` then fails to open its event WebSocket. The
   constructor fails with `ValueError` before the create on a TLS file that does not load, on one of
   the variables with a plaintext `api_url` or `proxy_url`, and on `SUBSTRATE_ENV_TLS_CLIENT_CERT`
-  with `api_token` (ate-env-api refuses a request with both). A TLS handshake that a retry cannot
-  fix stops the health wait at once with `ConnectionError`.
+  with any active bearer token source (`api_token`, `api_token_file`, `SUBSTRATE_ENV_AUTH_TOKEN`, or
+  `SUBSTRATE_ENV_AUTH_TOKEN_FILE`; ate-env-api refuses a request with both, `CA-14`). A TLS
+  handshake that a retry cannot fix stops the health wait at once with `ConnectionError`.
 - `port_url(port)` is the proxy URL of another port in the same environment. A request to it from
-  outside the SDK adds `proxy_headers()` (empty without `api_token`), and over `https://` passes
-  `ate_env_rl.tls_context_from_env(ws.port_url(port))` as its TLS context.
+  outside the SDK adds `proxy_headers()` (empty without a bearer token; reloads on rotation when
+  file-backed), and over `https://` passes `ate_env_rl.tls_context_from_env(ws.port_url(port))` as
+  its TLS context.
 - `get_secrets()` returns `LookupSecret` references that the agent-server answers itself: each names
   `http://127.0.0.1:<server_port>/api/settings/secrets/<name>` and carries the session key only.
   Thus a lookup never goes through the port proxy, and `api_token` never enters the sandbox. The
@@ -381,9 +397,10 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   a lost answer) deletes the environment by name and retries for 10 s, because the server can still
   be creating it. Get, suspend and delete have a 30 s deadline.
 - `renew_ws_capability()` puts a new port capability, valid `ws_capability_ttl` from now, in
-  `host`; without `api_token` it does nothing. Only a conversation opened or reattached after it
-  uses the new capability (see [Limits](#limits)). `port_capability(token, atespace, env_id, port,
-  expiry)` makes a capability for any port, for a WebSocket client outside the SDK.
+  `host` (reading the current token when file-backed); without an active bearer token source it does
+  nothing. Only a conversation opened or reattached after it uses the new capability (see
+  [Limits](#limits)). `port_capability(token, atespace, env_id, port, expiry)` makes a capability
+  for any port, for a WebSocket client outside the SDK.
 
 From `AgentSandboxWorkspace`:
 
@@ -441,9 +458,11 @@ results = fleet.run(rollout)
 ```
 
 - `make_handle_workspace(handle, **kw)`: an `AteEnvWorkspace` on `handle.sandbox_id`,
-  `delete_on_exit=False`. `api_url`, `atespace` and `api_token` default from the handle (its data
-  plane, its backend's atespace and the fleet's `auth_token`); `api_key`, `proxy_url`, the
-  timeouts and an explicit `api_token` pass through. Checking `workspace.alive` does not mark
+  `delete_on_exit=False`. `api_url`, `atespace`, and caller auth (`api_token` or `api_token_file`,
+  including `""` opt-out) default from the handle (its data plane, its backend's atespace, and the
+  fleet's `auth_token` or `auth_token_file`). Passing either `api_token` or `api_token_file` in
+  `kw` overrides both handle-derived auth defaults cleanly without a conflict; `api_key`,
+  `proxy_url`, and the timeouts also pass through. Checking `workspace.alive` does not mark
   `handle` for deletion on recycle. Call `handle.is_alive()` (or `handle.is_alive_async()`) when
   using `fleet.recycle(handle)`.
 - `make_fleet_workspace(fleet, task, **kw)`: acquires on construction and calls
@@ -513,13 +532,21 @@ environment:
 |---|---|---|
 | `SUBSTRATE_ENV_API` | ate-env-api address (the `ate-env` CLI reads it too) | `127.0.0.1:7777` |
 | `SUBSTRATE_ENV_AUTH_TOKEN` | ate-env-api's bearer token (the `ate-env` CLI reads it too) | none |
+| `SUBSTRATE_ENV_AUTH_TOKEN_FILE` | path to a file with ate-env-api's bearer token (reloads on atomic replace) | none |
 | `SUBSTRATE_ENV_TEMPLATE` | the base template, for OpenHands the one from section 3 | `default-template` |
 | `SUBSTRATE_ENV_ATESPACE` | the atespace when `ClusterConfig.namespace` is `"default"` | `ate-env` |
 
-`ClusterConfig(endpoint=..., auth_token=...)` and `TemplateSpec(name=...)` set the same values in
-code; they exist only here, not in agent-sandbox-rl. `auth_token` is a `SecretStr`: `repr`,
-`model_dump()`, `model_dump_json()` and validation errors do not show it. Prefer the variable for
-the token, so that it is not in the program; surrounding white space is removed from it.
+`ClusterConfig(endpoint=..., auth_token=..., auth_token_file=...)` and `TemplateSpec(name=...)` set
+the same values in code; they exist only here, not in agent-sandbox-rl. `auth_token` is a
+`SecretStr` (`repr`, `model_dump()`, `model_dump_json()` and validation errors do not show it), and
+`auth_token_file` accepts a `str` or `Path` (mutually exclusive with `auth_token`, normalized to
+`str` without filesystem I/O at construction). When both are `None`, `ClusterConfig.ate_auth_token()`
+and `FleetConfig.to_ate_env()` fall back to `SUBSTRATE_ENV_AUTH_TOKEN` or
+`SUBSTRATE_ENV_AUTH_TOKEN_FILE` (rejecting both set together), preserving file-backed auth for
+rotation. Pass `ClusterConfig(auth_token=SecretStr(""))` to opt out of both environment variables
+(`to_ate_env()` forwards `ate_env_rl.config.SecretStr("")`). Prefer `SUBSTRATE_ENV_AUTH_TOKEN_FILE` or
+`SUBSTRATE_ENV_AUTH_TOKEN` over embedding tokens in code; surrounding whitespace is trimmed from
+environment and file tokens.
 `FleetConfig(preflight=True)` also exists only here: `run()` then puts the tasks' images on the
 nodes of the pools once, before its first pass, as `ate_env_rl.FleetConfig.preflight` does (the
 token needs the global viewer role; the coverage is in `fleet.preflight_coverage` and in the
@@ -643,27 +670,30 @@ changes to this package. They do not test those changes.
 
 ## Limits
 
-- `api_token` needs an ate-env-api whose port proxy checks `X-Env-Authorization` and removes it
-  (ate-env-api with `-auth-token-file`). An older ate-env-api forwards the header to the
-  agent-server: do not set `api_token` with it. Without `-auth-token-file`, whoever reaches
-  ate-env-api reaches the agent-server port and needs only the session key.
-- With `api_token`, the workspace host carries a port capability in its user info, because
-  `RemoteConversation` opens the event WebSocket with `websockets.connect(ws_url)`: no extra headers,
-  and the host's query string is dropped. The capability is an HMAC of this environment port and an
-  expiry, keyed with the token, and ate-env-api accepts it on WebSocket upgrades only. Only the event
-  WebSocket sends it: the workspace's REST client uses the host without user info, thus no REST
-  request carries the capability. `repr`, `str` and the model dumps mask the capability and leave
-  out `api_token`; error messages show the host without the capability; the workspace masks it in
-  the `httpx`, `httpcore`, `websockets` and OpenHands workspace and conversation loggers, including
-  the `Authorization: Basic` header that `websockets` logs at DEBUG level. The token itself is never
-  in a URL. A leaked capability opens this port until it expires (`ws_capability_ttl`, default one
-  day, at most seven days less five minutes for clock skew).
-- A conversation keeps the capability it opened with. Its event WebSocket gets 401 when it
-  reconnects after `ws_capability_ttl`, or after a token rotation. `resume()` and
-  `renew_ws_capability()` put a new capability in the host; reattach the conversation after them
+- Bearer token auth (`api_token`, `api_token_file`, or env fallback) needs an ate-env-api whose port
+  proxy checks `X-Env-Authorization` and removes it (ate-env-api with `-auth-token-file`). An older
+  ate-env-api forwards the header to the agent-server: do not set a bearer token with it. Without
+  `-auth-token-file`, whoever reaches ate-env-api reaches the agent-server port and needs only the
+  session key.
+- With an active bearer token source, the workspace host carries a port capability in its user info,
+  because `RemoteConversation` opens the event WebSocket with `websockets.connect(ws_url)`: no extra
+  headers, and the host's query string is dropped. The capability is an HMAC of this environment port
+  and an expiry, keyed with the static token (`-auth-token-file`, `CA-10`, `CA-49`), and ate-env-api
+  accepts it on WebSocket upgrades only. Named tokens from `-auth-tokens-file` cannot derive v1 port
+  capabilities (per-principal capabilities are tracked in #221). Only the event WebSocket sends it:
+  the workspace's REST client uses the host without user info, thus no REST request carries the
+  capability. `repr`, `str` and the model dumps mask the capability and never expose a resolved
+  token; error messages show the host without the capability; the workspace masks it in the `httpx`,
+  `httpcore`, `websockets` and OpenHands workspace and conversation loggers, including the
+  `Authorization: Basic` header that `websockets` logs at DEBUG level. The token itself is never in a
+  URL. A leaked capability opens this port until it expires (`ws_capability_ttl`, default one day, at
+  most seven days less five minutes for clock skew).
+- An already-open event WebSocket keeps the capability from its URL until reopened. It gets 401
+  when it reconnects after `ws_capability_ttl`, or after a token-file rotation. `resume()` and `renew_ws_capability()` derive a fresh capability from the current token and update
+  `host`; reattach the conversation after them
   (`Conversation(agent=..., workspace=..., conversation_id=...)`) so its event WebSocket uses it.
   `renew_ws_capability()` keeps the HTTP client open, thus a live conversation can still send
-  messages. The capability needs an
+  messages (and HTTP requests pick up a rotated token file automatically). The capability needs an
   ate-env-api whose port proxy checks port capabilities; an older one answers the event WebSocket
   401.
 - Over TLS, the SDK opens the event WebSocket with `websockets.connect(ws_url)` and no TLS argument
@@ -671,9 +701,9 @@ changes to this package. They do not test those changes.
   bundle in `SSL_CERT_FILE`, and checks the URL's host. `SSL_CERT_FILE` applies to the whole
   process, so point it at the system roots plus the cluster CA. A Python built by Nix reads
   `NIX_SSL_CERT_FILE` before `SSL_CERT_FILE`, so set both there. `SUBSTRATE_ENV_TLS_SERVER_NAME` and
-  the client certificate do not reach the WebSocket. Without `api_token`, the WebSocket also has no
-  port capability, thus a `RemoteConversation` needs `api_token`, and with it no client
-  certificate.
+  the client certificate do not reach the WebSocket. Without a bearer token, the WebSocket also has
+  no port capability, thus a `RemoteConversation` needs a bearer token (and therefore no client
+  certificate, `CA-14`).
 - With a live `RemoteConversation`, `pause()` does not keep the environment suspended: the suspend
   breaks the event WebSocket, the SDK reconnects after about a second, and the proxy wakes the
   environment for that request. Thus a paused environment with a live conversation is a running

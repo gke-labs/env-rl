@@ -308,6 +308,62 @@ func (GoldenSnapshotState) EnumDescriptor() ([]byte, []int) {
 	return file_proto_ateenv_v1alpha_env_proto_rawDescGZIP(), []int{3}
 }
 
+// Outcome of CheckImagePull.
+type PullCheckStatus int32
+
+const (
+	PullCheckStatus_PULL_CHECK_STATUS_UNSPECIFIED PullCheckStatus = 0
+	PullCheckStatus_PULL_CHECK_STATUS_OK          PullCheckStatus = 1
+	PullCheckStatus_PULL_CHECK_STATUS_DENIED      PullCheckStatus = 2
+	PullCheckStatus_PULL_CHECK_STATUS_NOT_FOUND   PullCheckStatus = 3
+	PullCheckStatus_PULL_CHECK_STATUS_ERROR       PullCheckStatus = 4
+)
+
+// Enum value maps for PullCheckStatus.
+var (
+	PullCheckStatus_name = map[int32]string{
+		0: "PULL_CHECK_STATUS_UNSPECIFIED",
+		1: "PULL_CHECK_STATUS_OK",
+		2: "PULL_CHECK_STATUS_DENIED",
+		3: "PULL_CHECK_STATUS_NOT_FOUND",
+		4: "PULL_CHECK_STATUS_ERROR",
+	}
+	PullCheckStatus_value = map[string]int32{
+		"PULL_CHECK_STATUS_UNSPECIFIED": 0,
+		"PULL_CHECK_STATUS_OK":          1,
+		"PULL_CHECK_STATUS_DENIED":      2,
+		"PULL_CHECK_STATUS_NOT_FOUND":   3,
+		"PULL_CHECK_STATUS_ERROR":       4,
+	}
+)
+
+func (x PullCheckStatus) Enum() *PullCheckStatus {
+	p := new(PullCheckStatus)
+	*p = x
+	return p
+}
+
+func (x PullCheckStatus) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (PullCheckStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_proto_ateenv_v1alpha_env_proto_enumTypes[4].Descriptor()
+}
+
+func (PullCheckStatus) Type() protoreflect.EnumType {
+	return &file_proto_ateenv_v1alpha_env_proto_enumTypes[4]
+}
+
+func (x PullCheckStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use PullCheckStatus.Descriptor instead.
+func (PullCheckStatus) EnumDescriptor() ([]byte, []int) {
+	return file_proto_ateenv_v1alpha_env_proto_rawDescGZIP(), []int{4}
+}
+
 // Template represents an ActorTemplate used to instantiate environments.
 type Template struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -3025,9 +3081,13 @@ type PlacementDomain struct {
 	Workers int32 `protobuf:"varint,5,opt,name=workers,proto3" json:"workers,omitempty"`
 	// Environments one node runs at once: the smallest actor capacity of the
 	// pool's schedulable workers.
-	NodeSlots     int32 `protobuf:"varint,6,opt,name=node_slots,json=nodeSlots,proto3" json:"node_slots,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	NodeSlots int32 `protobuf:"varint,6,opt,name=node_slots,json=nodeSlots,proto3" json:"node_slots,omitempty"`
+	// Usable unpacked image-cache bytes per node (after atelet watermarks and
+	// any --image-cache-max-bytes cap): the smallest positive value among the
+	// pool's schedulable workers. 0 when unknown or unreported by the server.
+	NodeCacheBytes int64 `protobuf:"varint,7,opt,name=node_cache_bytes,json=nodeCacheBytes,proto3" json:"node_cache_bytes,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *PlacementDomain) Reset() {
@@ -3098,6 +3158,13 @@ func (x *PlacementDomain) GetWorkers() int32 {
 func (x *PlacementDomain) GetNodeSlots() int32 {
 	if x != nil {
 		return x.NodeSlots
+	}
+	return 0
+}
+
+func (x *PlacementDomain) GetNodeCacheBytes() int64 {
+	if x != nil {
+		return x.NodeCacheBytes
 	}
 	return 0
 }
@@ -3564,6 +3631,179 @@ func (x *WarmImageCoverage) GetWaited() *durationpb.Duration {
 	return nil
 }
 
+// Request to verify that worker nodes can pull one digest-pinned rootfs image.
+type CheckImagePullRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Rootfs image, pinned by digest (repo@sha256:...). Required.
+	RootfsImage string `protobuf:"bytes,1,opt,name=rootfs_image,json=rootfsImage,proto3" json:"rootfs_image,omitempty"`
+	// Base ActorTemplate (defaults as in CreateEnvironmentRequest.template).
+	Template *Template `protobuf:"bytes,2,opt,name=template,proto3" json:"template,omitempty"`
+	// Atespace of the probe and template (defaults as in CreateEnvironmentRequest).
+	Atespace string `protobuf:"bytes,3,opt,name=atespace,proto3" json:"atespace,omitempty"`
+	// Worker selector ANDed with the base template's selector.
+	WorkerSelector map[string]string `protobuf:"bytes,4,rep,name=worker_selector,json=workerSelector,proto3" json:"worker_selector,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// Bound on slot wait, create, and resume; positive when set. Default 2m, max 10m.
+	ProbeTimeout  *durationpb.Duration `protobuf:"bytes,5,opt,name=probe_timeout,json=probeTimeout,proto3" json:"probe_timeout,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CheckImagePullRequest) Reset() {
+	*x = CheckImagePullRequest{}
+	mi := &file_proto_ateenv_v1alpha_env_proto_msgTypes[46]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CheckImagePullRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CheckImagePullRequest) ProtoMessage() {}
+
+func (x *CheckImagePullRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_ateenv_v1alpha_env_proto_msgTypes[46]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CheckImagePullRequest.ProtoReflect.Descriptor instead.
+func (*CheckImagePullRequest) Descriptor() ([]byte, []int) {
+	return file_proto_ateenv_v1alpha_env_proto_rawDescGZIP(), []int{46}
+}
+
+func (x *CheckImagePullRequest) GetRootfsImage() string {
+	if x != nil {
+		return x.RootfsImage
+	}
+	return ""
+}
+
+func (x *CheckImagePullRequest) GetTemplate() *Template {
+	if x != nil {
+		return x.Template
+	}
+	return nil
+}
+
+func (x *CheckImagePullRequest) GetAtespace() string {
+	if x != nil {
+		return x.Atespace
+	}
+	return ""
+}
+
+func (x *CheckImagePullRequest) GetWorkerSelector() map[string]string {
+	if x != nil {
+		return x.WorkerSelector
+	}
+	return nil
+}
+
+func (x *CheckImagePullRequest) GetProbeTimeout() *durationpb.Duration {
+	if x != nil {
+		return x.ProbeTimeout
+	}
+	return nil
+}
+
+// Result of CheckImagePull.
+type CheckImagePullResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Outcome of the probe; never PULL_CHECK_STATUS_UNSPECIFIED.
+	Status PullCheckStatus `protobuf:"varint,1,opt,name=status,proto3,enum=ateenv.v1alpha.PullCheckStatus" json:"status,omitempty"`
+	// Diagnostic detail on failure (at most 4,096 UTF-8 bytes), or empty on OK.
+	Detail string `protobuf:"bytes,2,opt,name=detail,proto3" json:"detail,omitempty"`
+	// Node the probe ran on when placed, empty otherwise.
+	Node string `protobuf:"bytes,3,opt,name=node,proto3" json:"node,omitempty"`
+	// Elapsed time of the probe.
+	Duration *durationpb.Duration `protobuf:"bytes,4,opt,name=duration,proto3" json:"duration,omitempty"`
+	// Probe actor ID left behind when cleanup failed, empty when deleted.
+	UndeletedActor string `protobuf:"bytes,5,opt,name=undeleted_actor,json=undeletedActor,proto3" json:"undeleted_actor,omitempty"`
+	// Ephemeral template name left behind when cleanup failed, empty when deleted.
+	UndeletedTemplate string `protobuf:"bytes,6,opt,name=undeleted_template,json=undeletedTemplate,proto3" json:"undeleted_template,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *CheckImagePullResponse) Reset() {
+	*x = CheckImagePullResponse{}
+	mi := &file_proto_ateenv_v1alpha_env_proto_msgTypes[47]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CheckImagePullResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CheckImagePullResponse) ProtoMessage() {}
+
+func (x *CheckImagePullResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_ateenv_v1alpha_env_proto_msgTypes[47]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CheckImagePullResponse.ProtoReflect.Descriptor instead.
+func (*CheckImagePullResponse) Descriptor() ([]byte, []int) {
+	return file_proto_ateenv_v1alpha_env_proto_rawDescGZIP(), []int{47}
+}
+
+func (x *CheckImagePullResponse) GetStatus() PullCheckStatus {
+	if x != nil {
+		return x.Status
+	}
+	return PullCheckStatus_PULL_CHECK_STATUS_UNSPECIFIED
+}
+
+func (x *CheckImagePullResponse) GetDetail() string {
+	if x != nil {
+		return x.Detail
+	}
+	return ""
+}
+
+func (x *CheckImagePullResponse) GetNode() string {
+	if x != nil {
+		return x.Node
+	}
+	return ""
+}
+
+func (x *CheckImagePullResponse) GetDuration() *durationpb.Duration {
+	if x != nil {
+		return x.Duration
+	}
+	return nil
+}
+
+func (x *CheckImagePullResponse) GetUndeletedActor() string {
+	if x != nil {
+		return x.UndeletedActor
+	}
+	return ""
+}
+
+func (x *CheckImagePullResponse) GetUndeletedTemplate() string {
+	if x != nil {
+		return x.UndeletedTemplate
+	}
+	return ""
+}
+
 var File_proto_ateenv_v1alpha_env_proto protoreflect.FileDescriptor
 
 const file_proto_ateenv_v1alpha_env_proto_rawDesc = "" +
@@ -3747,7 +3987,7 @@ const file_proto_ateenv_v1alpha_env_proto_rawDesc = "" +
 	"\bfeatures\x18\x04 \x03(\tR\bfeatures\"o\n" +
 	"\x1bListPlacementDomainsRequest\x124\n" +
 	"\btemplate\x18\x01 \x01(\v2\x18.ateenv.v1alpha.TemplateR\btemplate\x12\x1a\n" +
-	"\batespace\x18\x02 \x01(\tR\batespace\"\xa7\x02\n" +
+	"\batespace\x18\x02 \x01(\tR\batespace\"\xd1\x02\n" +
 	"\x0fPlacementDomain\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12)\n" +
 	"\x10worker_namespace\x18\x02 \x01(\tR\x0fworkerNamespace\x12I\n" +
@@ -3755,7 +3995,8 @@ const file_proto_ateenv_v1alpha_env_proto_rawDesc = "" +
 	"\x05nodes\x18\x04 \x01(\x05R\x05nodes\x12\x18\n" +
 	"\aworkers\x18\x05 \x01(\x05R\aworkers\x12\x1d\n" +
 	"\n" +
-	"node_slots\x18\x06 \x01(\x05R\tnodeSlots\x1a;\n" +
+	"node_slots\x18\x06 \x01(\x05R\tnodeSlots\x12(\n" +
+	"\x10node_cache_bytes\x18\a \x01(\x03R\x0enodeCacheBytes\x1a;\n" +
 	"\rSelectorEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"Y\n" +
@@ -3794,7 +4035,23 @@ const file_proto_ateenv_v1alpha_env_proto_rawDesc = "" +
 	"\bcomplete\x18\x06 \x01(\bR\bcomplete\x12\x14\n" +
 	"\x05error\x18\a \x01(\tR\x05error\x12)\n" +
 	"\x10undeleted_probes\x18\b \x03(\tR\x0fundeletedProbes\x121\n" +
-	"\x06waited\x18\t \x01(\v2\x19.google.protobuf.DurationR\x06waited*\xbd\x02\n" +
+	"\x06waited\x18\t \x01(\v2\x19.google.protobuf.DurationR\x06waited\"\xf3\x02\n" +
+	"\x15CheckImagePullRequest\x12!\n" +
+	"\frootfs_image\x18\x01 \x01(\tR\vrootfsImage\x124\n" +
+	"\btemplate\x18\x02 \x01(\v2\x18.ateenv.v1alpha.TemplateR\btemplate\x12\x1a\n" +
+	"\batespace\x18\x03 \x01(\tR\batespace\x12b\n" +
+	"\x0fworker_selector\x18\x04 \x03(\v29.ateenv.v1alpha.CheckImagePullRequest.WorkerSelectorEntryR\x0eworkerSelector\x12>\n" +
+	"\rprobe_timeout\x18\x05 \x01(\v2\x19.google.protobuf.DurationR\fprobeTimeout\x1aA\n" +
+	"\x13WorkerSelectorEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8c\x02\n" +
+	"\x16CheckImagePullResponse\x127\n" +
+	"\x06status\x18\x01 \x01(\x0e2\x1f.ateenv.v1alpha.PullCheckStatusR\x06status\x12\x16\n" +
+	"\x06detail\x18\x02 \x01(\tR\x06detail\x12\x12\n" +
+	"\x04node\x18\x03 \x01(\tR\x04node\x125\n" +
+	"\bduration\x18\x04 \x01(\v2\x19.google.protobuf.DurationR\bduration\x12'\n" +
+	"\x0fundeleted_actor\x18\x05 \x01(\tR\x0eundeletedActor\x12-\n" +
+	"\x12undeleted_template\x18\x06 \x01(\tR\x11undeletedTemplate*\xbd\x02\n" +
 	"\x11EnvironmentStatus\x12\"\n" +
 	"\x1eENVIRONMENT_STATUS_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bENVIRONMENT_STATUS_RESUMING\x10\x01\x12\x1e\n" +
@@ -3820,7 +4077,13 @@ const file_proto_ateenv_v1alpha_env_proto_rawDesc = "" +
 	"\x1aGOLDEN_SNAPSHOT_STATE_NONE\x10\x01\x12!\n" +
 	"\x1dGOLDEN_SNAPSHOT_STATE_PENDING\x10\x02\x12\x1f\n" +
 	"\x1bGOLDEN_SNAPSHOT_STATE_READY\x10\x03\x12 \n" +
-	"\x1cGOLDEN_SNAPSHOT_STATE_FAILED\x10\x042\xc4\r\n" +
+	"\x1cGOLDEN_SNAPSHOT_STATE_FAILED\x10\x04*\xaa\x01\n" +
+	"\x0fPullCheckStatus\x12!\n" +
+	"\x1dPULL_CHECK_STATUS_UNSPECIFIED\x10\x00\x12\x18\n" +
+	"\x14PULL_CHECK_STATUS_OK\x10\x01\x12\x1c\n" +
+	"\x18PULL_CHECK_STATUS_DENIED\x10\x02\x12\x1f\n" +
+	"\x1bPULL_CHECK_STATUS_NOT_FOUND\x10\x03\x12\x1b\n" +
+	"\x17PULL_CHECK_STATUS_ERROR\x10\x042\xa5\x0e\n" +
 	"\x12EnvironmentService\x12h\n" +
 	"\x11CreateEnvironment\x12(.ateenv.v1alpha.CreateEnvironmentRequest\x1a).ateenv.v1alpha.CreateEnvironmentResponse\x12_\n" +
 	"\x0eGetEnvironment\x12%.ateenv.v1alpha.GetEnvironmentRequest\x1a&.ateenv.v1alpha.GetEnvironmentResponse\x12e\n" +
@@ -3837,7 +4100,8 @@ const file_proto_ateenv_v1alpha_env_proto_rawDesc = "" +
 	"\x0eGetImageStatus\x12%.ateenv.v1alpha.GetImageStatusRequest\x1a\x1b.ateenv.v1alpha.ImageStatus\x12^\n" +
 	"\x13EnsureImageTemplate\x12*.ateenv.v1alpha.EnsureImageTemplateRequest\x1a\x1b.ateenv.v1alpha.ImageStatus\x12q\n" +
 	"\x14ListPlacementDomains\x12+.ateenv.v1alpha.ListPlacementDomainsRequest\x1a,.ateenv.v1alpha.ListPlacementDomainsResponse\x12O\n" +
-	"\tWarmImage\x12 .ateenv.v1alpha.WarmImageRequest\x1a\x1e.ateenv.v1alpha.WarmImageEvent0\x01BCZAgithub.com/agent-substrate/env/proto/ateenv/v1alpha;ateenvv1alphab\x06proto3"
+	"\tWarmImage\x12 .ateenv.v1alpha.WarmImageRequest\x1a\x1e.ateenv.v1alpha.WarmImageEvent0\x01\x12_\n" +
+	"\x0eCheckImagePull\x12%.ateenv.v1alpha.CheckImagePullRequest\x1a&.ateenv.v1alpha.CheckImagePullResponseBCZAgithub.com/agent-substrate/env/proto/ateenv/v1alpha;ateenvv1alphab\x06proto3"
 
 var (
 	file_proto_ateenv_v1alpha_env_proto_rawDescOnce sync.Once
@@ -3851,163 +4115,174 @@ func file_proto_ateenv_v1alpha_env_proto_rawDescGZIP() []byte {
 	return file_proto_ateenv_v1alpha_env_proto_rawDescData
 }
 
-var file_proto_ateenv_v1alpha_env_proto_enumTypes = make([]protoimpl.EnumInfo, 4)
-var file_proto_ateenv_v1alpha_env_proto_msgTypes = make([]protoimpl.MessageInfo, 54)
+var file_proto_ateenv_v1alpha_env_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
+var file_proto_ateenv_v1alpha_env_proto_msgTypes = make([]protoimpl.MessageInfo, 57)
 var file_proto_ateenv_v1alpha_env_proto_goTypes = []any{
 	(EnvironmentStatus)(0),                     // 0: ateenv.v1alpha.EnvironmentStatus
 	(SuspendMode)(0),                           // 1: ateenv.v1alpha.SuspendMode
 	(GuestProbe)(0),                            // 2: ateenv.v1alpha.GuestProbe
 	(GoldenSnapshotState)(0),                   // 3: ateenv.v1alpha.GoldenSnapshotState
-	(*Template)(nil),                           // 4: ateenv.v1alpha.Template
-	(*Environment)(nil),                        // 5: ateenv.v1alpha.Environment
-	(*CreateEnvironmentRequest)(nil),           // 6: ateenv.v1alpha.CreateEnvironmentRequest
-	(*EgressPolicy)(nil),                       // 7: ateenv.v1alpha.EgressPolicy
-	(*EgressRule)(nil),                         // 8: ateenv.v1alpha.EgressRule
-	(*HttpRule)(nil),                           // 9: ateenv.v1alpha.HttpRule
-	(*HttpsRule)(nil),                          // 10: ateenv.v1alpha.HttpsRule
-	(*TlsPassthroughRule)(nil),                 // 11: ateenv.v1alpha.TlsPassthroughRule
-	(*Ports)(nil),                              // 12: ateenv.v1alpha.Ports
-	(*AllPorts)(nil),                           // 13: ateenv.v1alpha.AllPorts
-	(*CreateEnvironmentResponse)(nil),          // 14: ateenv.v1alpha.CreateEnvironmentResponse
-	(*GetImageStatusRequest)(nil),              // 15: ateenv.v1alpha.GetImageStatusRequest
-	(*EnsureImageTemplateRequest)(nil),         // 16: ateenv.v1alpha.EnsureImageTemplateRequest
-	(*ImageStatus)(nil),                        // 17: ateenv.v1alpha.ImageStatus
-	(*GetEnvironmentRequest)(nil),              // 18: ateenv.v1alpha.GetEnvironmentRequest
-	(*GetEnvironmentResponse)(nil),             // 19: ateenv.v1alpha.GetEnvironmentResponse
-	(*ListEnvironmentsRequest)(nil),            // 20: ateenv.v1alpha.ListEnvironmentsRequest
-	(*ListEnvironmentsResponse)(nil),           // 21: ateenv.v1alpha.ListEnvironmentsResponse
-	(*SuspendEnvironmentRequest)(nil),          // 22: ateenv.v1alpha.SuspendEnvironmentRequest
-	(*SuspendEnvironmentResponse)(nil),         // 23: ateenv.v1alpha.SuspendEnvironmentResponse
-	(*DeleteEnvironmentRequest)(nil),           // 24: ateenv.v1alpha.DeleteEnvironmentRequest
-	(*DeleteEnvironmentResponse)(nil),          // 25: ateenv.v1alpha.DeleteEnvironmentResponse
-	(*SetEnvironmentTimeToLiveRequest)(nil),    // 26: ateenv.v1alpha.SetEnvironmentTimeToLiveRequest
-	(*SetEnvironmentTimeToLiveResponse)(nil),   // 27: ateenv.v1alpha.SetEnvironmentTimeToLiveResponse
-	(*ForkEnvironmentRequest)(nil),             // 28: ateenv.v1alpha.ForkEnvironmentRequest
-	(*ForkEnvironmentResponse)(nil),            // 29: ateenv.v1alpha.ForkEnvironmentResponse
-	(*SetEnvironmentEgressPolicyRequest)(nil),  // 30: ateenv.v1alpha.SetEnvironmentEgressPolicyRequest
-	(*SetEnvironmentEgressPolicyResponse)(nil), // 31: ateenv.v1alpha.SetEnvironmentEgressPolicyResponse
-	(*EgressEnforcement)(nil),                  // 32: ateenv.v1alpha.EgressEnforcement
-	(*GetEnvironmentEgressPolicyRequest)(nil),  // 33: ateenv.v1alpha.GetEnvironmentEgressPolicyRequest
-	(*GetEnvironmentEgressPolicyResponse)(nil), // 34: ateenv.v1alpha.GetEnvironmentEgressPolicyResponse
-	(*CheckEnvironmentEgressRequest)(nil),      // 35: ateenv.v1alpha.CheckEnvironmentEgressRequest
-	(*CheckEnvironmentEgressResponse)(nil),     // 36: ateenv.v1alpha.CheckEnvironmentEgressResponse
-	(*EgressHostCheck)(nil),                    // 37: ateenv.v1alpha.EgressHostCheck
-	(*EgressHostAddresses)(nil),                // 38: ateenv.v1alpha.EgressHostAddresses
-	(*ProbeEnvironmentRequest)(nil),            // 39: ateenv.v1alpha.ProbeEnvironmentRequest
-	(*ProbeEnvironmentResponse)(nil),           // 40: ateenv.v1alpha.ProbeEnvironmentResponse
-	(*GetServerInfoRequest)(nil),               // 41: ateenv.v1alpha.GetServerInfoRequest
-	(*GetServerInfoResponse)(nil),              // 42: ateenv.v1alpha.GetServerInfoResponse
-	(*ListPlacementDomainsRequest)(nil),        // 43: ateenv.v1alpha.ListPlacementDomainsRequest
-	(*PlacementDomain)(nil),                    // 44: ateenv.v1alpha.PlacementDomain
-	(*ListPlacementDomainsResponse)(nil),       // 45: ateenv.v1alpha.ListPlacementDomainsResponse
-	(*WarmImageRequest)(nil),                   // 46: ateenv.v1alpha.WarmImageRequest
-	(*WarmImageEvent)(nil),                     // 47: ateenv.v1alpha.WarmImageEvent
-	(*WarmProbe)(nil),                          // 48: ateenv.v1alpha.WarmProbe
-	(*WarmImageCoverage)(nil),                  // 49: ateenv.v1alpha.WarmImageCoverage
-	nil,                                        // 50: ateenv.v1alpha.Environment.WorkerSelectorEntry
-	nil,                                        // 51: ateenv.v1alpha.Environment.LabelsEntry
-	nil,                                        // 52: ateenv.v1alpha.CreateEnvironmentRequest.WorkerSelectorEntry
-	nil,                                        // 53: ateenv.v1alpha.CreateEnvironmentRequest.LabelsEntry
-	nil,                                        // 54: ateenv.v1alpha.ListEnvironmentsRequest.LabelSelectorEntry
-	nil,                                        // 55: ateenv.v1alpha.ForkEnvironmentRequest.WorkerSelectorEntry
-	nil,                                        // 56: ateenv.v1alpha.PlacementDomain.SelectorEntry
-	nil,                                        // 57: ateenv.v1alpha.WarmImageRequest.WorkerSelectorEntry
-	(*timestamppb.Timestamp)(nil),              // 58: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),                // 59: google.protobuf.Duration
-	(*emptypb.Empty)(nil),                      // 60: google.protobuf.Empty
+	(PullCheckStatus)(0),                       // 4: ateenv.v1alpha.PullCheckStatus
+	(*Template)(nil),                           // 5: ateenv.v1alpha.Template
+	(*Environment)(nil),                        // 6: ateenv.v1alpha.Environment
+	(*CreateEnvironmentRequest)(nil),           // 7: ateenv.v1alpha.CreateEnvironmentRequest
+	(*EgressPolicy)(nil),                       // 8: ateenv.v1alpha.EgressPolicy
+	(*EgressRule)(nil),                         // 9: ateenv.v1alpha.EgressRule
+	(*HttpRule)(nil),                           // 10: ateenv.v1alpha.HttpRule
+	(*HttpsRule)(nil),                          // 11: ateenv.v1alpha.HttpsRule
+	(*TlsPassthroughRule)(nil),                 // 12: ateenv.v1alpha.TlsPassthroughRule
+	(*Ports)(nil),                              // 13: ateenv.v1alpha.Ports
+	(*AllPorts)(nil),                           // 14: ateenv.v1alpha.AllPorts
+	(*CreateEnvironmentResponse)(nil),          // 15: ateenv.v1alpha.CreateEnvironmentResponse
+	(*GetImageStatusRequest)(nil),              // 16: ateenv.v1alpha.GetImageStatusRequest
+	(*EnsureImageTemplateRequest)(nil),         // 17: ateenv.v1alpha.EnsureImageTemplateRequest
+	(*ImageStatus)(nil),                        // 18: ateenv.v1alpha.ImageStatus
+	(*GetEnvironmentRequest)(nil),              // 19: ateenv.v1alpha.GetEnvironmentRequest
+	(*GetEnvironmentResponse)(nil),             // 20: ateenv.v1alpha.GetEnvironmentResponse
+	(*ListEnvironmentsRequest)(nil),            // 21: ateenv.v1alpha.ListEnvironmentsRequest
+	(*ListEnvironmentsResponse)(nil),           // 22: ateenv.v1alpha.ListEnvironmentsResponse
+	(*SuspendEnvironmentRequest)(nil),          // 23: ateenv.v1alpha.SuspendEnvironmentRequest
+	(*SuspendEnvironmentResponse)(nil),         // 24: ateenv.v1alpha.SuspendEnvironmentResponse
+	(*DeleteEnvironmentRequest)(nil),           // 25: ateenv.v1alpha.DeleteEnvironmentRequest
+	(*DeleteEnvironmentResponse)(nil),          // 26: ateenv.v1alpha.DeleteEnvironmentResponse
+	(*SetEnvironmentTimeToLiveRequest)(nil),    // 27: ateenv.v1alpha.SetEnvironmentTimeToLiveRequest
+	(*SetEnvironmentTimeToLiveResponse)(nil),   // 28: ateenv.v1alpha.SetEnvironmentTimeToLiveResponse
+	(*ForkEnvironmentRequest)(nil),             // 29: ateenv.v1alpha.ForkEnvironmentRequest
+	(*ForkEnvironmentResponse)(nil),            // 30: ateenv.v1alpha.ForkEnvironmentResponse
+	(*SetEnvironmentEgressPolicyRequest)(nil),  // 31: ateenv.v1alpha.SetEnvironmentEgressPolicyRequest
+	(*SetEnvironmentEgressPolicyResponse)(nil), // 32: ateenv.v1alpha.SetEnvironmentEgressPolicyResponse
+	(*EgressEnforcement)(nil),                  // 33: ateenv.v1alpha.EgressEnforcement
+	(*GetEnvironmentEgressPolicyRequest)(nil),  // 34: ateenv.v1alpha.GetEnvironmentEgressPolicyRequest
+	(*GetEnvironmentEgressPolicyResponse)(nil), // 35: ateenv.v1alpha.GetEnvironmentEgressPolicyResponse
+	(*CheckEnvironmentEgressRequest)(nil),      // 36: ateenv.v1alpha.CheckEnvironmentEgressRequest
+	(*CheckEnvironmentEgressResponse)(nil),     // 37: ateenv.v1alpha.CheckEnvironmentEgressResponse
+	(*EgressHostCheck)(nil),                    // 38: ateenv.v1alpha.EgressHostCheck
+	(*EgressHostAddresses)(nil),                // 39: ateenv.v1alpha.EgressHostAddresses
+	(*ProbeEnvironmentRequest)(nil),            // 40: ateenv.v1alpha.ProbeEnvironmentRequest
+	(*ProbeEnvironmentResponse)(nil),           // 41: ateenv.v1alpha.ProbeEnvironmentResponse
+	(*GetServerInfoRequest)(nil),               // 42: ateenv.v1alpha.GetServerInfoRequest
+	(*GetServerInfoResponse)(nil),              // 43: ateenv.v1alpha.GetServerInfoResponse
+	(*ListPlacementDomainsRequest)(nil),        // 44: ateenv.v1alpha.ListPlacementDomainsRequest
+	(*PlacementDomain)(nil),                    // 45: ateenv.v1alpha.PlacementDomain
+	(*ListPlacementDomainsResponse)(nil),       // 46: ateenv.v1alpha.ListPlacementDomainsResponse
+	(*WarmImageRequest)(nil),                   // 47: ateenv.v1alpha.WarmImageRequest
+	(*WarmImageEvent)(nil),                     // 48: ateenv.v1alpha.WarmImageEvent
+	(*WarmProbe)(nil),                          // 49: ateenv.v1alpha.WarmProbe
+	(*WarmImageCoverage)(nil),                  // 50: ateenv.v1alpha.WarmImageCoverage
+	(*CheckImagePullRequest)(nil),              // 51: ateenv.v1alpha.CheckImagePullRequest
+	(*CheckImagePullResponse)(nil),             // 52: ateenv.v1alpha.CheckImagePullResponse
+	nil,                                        // 53: ateenv.v1alpha.Environment.WorkerSelectorEntry
+	nil,                                        // 54: ateenv.v1alpha.Environment.LabelsEntry
+	nil,                                        // 55: ateenv.v1alpha.CreateEnvironmentRequest.WorkerSelectorEntry
+	nil,                                        // 56: ateenv.v1alpha.CreateEnvironmentRequest.LabelsEntry
+	nil,                                        // 57: ateenv.v1alpha.ListEnvironmentsRequest.LabelSelectorEntry
+	nil,                                        // 58: ateenv.v1alpha.ForkEnvironmentRequest.WorkerSelectorEntry
+	nil,                                        // 59: ateenv.v1alpha.PlacementDomain.SelectorEntry
+	nil,                                        // 60: ateenv.v1alpha.WarmImageRequest.WorkerSelectorEntry
+	nil,                                        // 61: ateenv.v1alpha.CheckImagePullRequest.WorkerSelectorEntry
+	(*timestamppb.Timestamp)(nil),              // 62: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),                // 63: google.protobuf.Duration
+	(*emptypb.Empty)(nil),                      // 64: google.protobuf.Empty
 }
 var file_proto_ateenv_v1alpha_env_proto_depIdxs = []int32{
-	4,  // 0: ateenv.v1alpha.Environment.template:type_name -> ateenv.v1alpha.Template
+	5,  // 0: ateenv.v1alpha.Environment.template:type_name -> ateenv.v1alpha.Template
 	0,  // 1: ateenv.v1alpha.Environment.status:type_name -> ateenv.v1alpha.EnvironmentStatus
-	50, // 2: ateenv.v1alpha.Environment.worker_selector:type_name -> ateenv.v1alpha.Environment.WorkerSelectorEntry
-	58, // 3: ateenv.v1alpha.Environment.create_time:type_name -> google.protobuf.Timestamp
-	58, // 4: ateenv.v1alpha.Environment.expire_time:type_name -> google.protobuf.Timestamp
-	51, // 5: ateenv.v1alpha.Environment.labels:type_name -> ateenv.v1alpha.Environment.LabelsEntry
-	4,  // 6: ateenv.v1alpha.CreateEnvironmentRequest.template:type_name -> ateenv.v1alpha.Template
-	52, // 7: ateenv.v1alpha.CreateEnvironmentRequest.worker_selector:type_name -> ateenv.v1alpha.CreateEnvironmentRequest.WorkerSelectorEntry
-	59, // 8: ateenv.v1alpha.CreateEnvironmentRequest.time_to_live:type_name -> google.protobuf.Duration
-	7,  // 9: ateenv.v1alpha.CreateEnvironmentRequest.egress_policy:type_name -> ateenv.v1alpha.EgressPolicy
-	53, // 10: ateenv.v1alpha.CreateEnvironmentRequest.labels:type_name -> ateenv.v1alpha.CreateEnvironmentRequest.LabelsEntry
-	8,  // 11: ateenv.v1alpha.EgressPolicy.rules:type_name -> ateenv.v1alpha.EgressRule
-	9,  // 12: ateenv.v1alpha.EgressRule.http:type_name -> ateenv.v1alpha.HttpRule
-	10, // 13: ateenv.v1alpha.EgressRule.https:type_name -> ateenv.v1alpha.HttpsRule
-	11, // 14: ateenv.v1alpha.EgressRule.tls_passthrough:type_name -> ateenv.v1alpha.TlsPassthroughRule
-	12, // 15: ateenv.v1alpha.HttpRule.ports:type_name -> ateenv.v1alpha.Ports
-	12, // 16: ateenv.v1alpha.HttpsRule.ports:type_name -> ateenv.v1alpha.Ports
-	12, // 17: ateenv.v1alpha.TlsPassthroughRule.ports:type_name -> ateenv.v1alpha.Ports
-	13, // 18: ateenv.v1alpha.Ports.all:type_name -> ateenv.v1alpha.AllPorts
-	5,  // 19: ateenv.v1alpha.CreateEnvironmentResponse.environment:type_name -> ateenv.v1alpha.Environment
-	4,  // 20: ateenv.v1alpha.GetImageStatusRequest.template:type_name -> ateenv.v1alpha.Template
-	4,  // 21: ateenv.v1alpha.EnsureImageTemplateRequest.template:type_name -> ateenv.v1alpha.Template
-	4,  // 22: ateenv.v1alpha.ImageStatus.template:type_name -> ateenv.v1alpha.Template
+	53, // 2: ateenv.v1alpha.Environment.worker_selector:type_name -> ateenv.v1alpha.Environment.WorkerSelectorEntry
+	62, // 3: ateenv.v1alpha.Environment.create_time:type_name -> google.protobuf.Timestamp
+	62, // 4: ateenv.v1alpha.Environment.expire_time:type_name -> google.protobuf.Timestamp
+	54, // 5: ateenv.v1alpha.Environment.labels:type_name -> ateenv.v1alpha.Environment.LabelsEntry
+	5,  // 6: ateenv.v1alpha.CreateEnvironmentRequest.template:type_name -> ateenv.v1alpha.Template
+	55, // 7: ateenv.v1alpha.CreateEnvironmentRequest.worker_selector:type_name -> ateenv.v1alpha.CreateEnvironmentRequest.WorkerSelectorEntry
+	63, // 8: ateenv.v1alpha.CreateEnvironmentRequest.time_to_live:type_name -> google.protobuf.Duration
+	8,  // 9: ateenv.v1alpha.CreateEnvironmentRequest.egress_policy:type_name -> ateenv.v1alpha.EgressPolicy
+	56, // 10: ateenv.v1alpha.CreateEnvironmentRequest.labels:type_name -> ateenv.v1alpha.CreateEnvironmentRequest.LabelsEntry
+	9,  // 11: ateenv.v1alpha.EgressPolicy.rules:type_name -> ateenv.v1alpha.EgressRule
+	10, // 12: ateenv.v1alpha.EgressRule.http:type_name -> ateenv.v1alpha.HttpRule
+	11, // 13: ateenv.v1alpha.EgressRule.https:type_name -> ateenv.v1alpha.HttpsRule
+	12, // 14: ateenv.v1alpha.EgressRule.tls_passthrough:type_name -> ateenv.v1alpha.TlsPassthroughRule
+	13, // 15: ateenv.v1alpha.HttpRule.ports:type_name -> ateenv.v1alpha.Ports
+	13, // 16: ateenv.v1alpha.HttpsRule.ports:type_name -> ateenv.v1alpha.Ports
+	13, // 17: ateenv.v1alpha.TlsPassthroughRule.ports:type_name -> ateenv.v1alpha.Ports
+	14, // 18: ateenv.v1alpha.Ports.all:type_name -> ateenv.v1alpha.AllPorts
+	6,  // 19: ateenv.v1alpha.CreateEnvironmentResponse.environment:type_name -> ateenv.v1alpha.Environment
+	5,  // 20: ateenv.v1alpha.GetImageStatusRequest.template:type_name -> ateenv.v1alpha.Template
+	5,  // 21: ateenv.v1alpha.EnsureImageTemplateRequest.template:type_name -> ateenv.v1alpha.Template
+	5,  // 22: ateenv.v1alpha.ImageStatus.template:type_name -> ateenv.v1alpha.Template
 	3,  // 23: ateenv.v1alpha.ImageStatus.golden:type_name -> ateenv.v1alpha.GoldenSnapshotState
-	5,  // 24: ateenv.v1alpha.GetEnvironmentResponse.environment:type_name -> ateenv.v1alpha.Environment
+	6,  // 24: ateenv.v1alpha.GetEnvironmentResponse.environment:type_name -> ateenv.v1alpha.Environment
 	0,  // 25: ateenv.v1alpha.ListEnvironmentsRequest.statuses:type_name -> ateenv.v1alpha.EnvironmentStatus
-	54, // 26: ateenv.v1alpha.ListEnvironmentsRequest.label_selector:type_name -> ateenv.v1alpha.ListEnvironmentsRequest.LabelSelectorEntry
-	5,  // 27: ateenv.v1alpha.ListEnvironmentsResponse.environments:type_name -> ateenv.v1alpha.Environment
+	57, // 26: ateenv.v1alpha.ListEnvironmentsRequest.label_selector:type_name -> ateenv.v1alpha.ListEnvironmentsRequest.LabelSelectorEntry
+	6,  // 27: ateenv.v1alpha.ListEnvironmentsResponse.environments:type_name -> ateenv.v1alpha.Environment
 	1,  // 28: ateenv.v1alpha.SuspendEnvironmentRequest.mode:type_name -> ateenv.v1alpha.SuspendMode
-	59, // 29: ateenv.v1alpha.SetEnvironmentTimeToLiveRequest.time_to_live:type_name -> google.protobuf.Duration
-	5,  // 30: ateenv.v1alpha.SetEnvironmentTimeToLiveResponse.environment:type_name -> ateenv.v1alpha.Environment
-	55, // 31: ateenv.v1alpha.ForkEnvironmentRequest.worker_selector:type_name -> ateenv.v1alpha.ForkEnvironmentRequest.WorkerSelectorEntry
-	5,  // 32: ateenv.v1alpha.ForkEnvironmentResponse.environments:type_name -> ateenv.v1alpha.Environment
-	7,  // 33: ateenv.v1alpha.SetEnvironmentEgressPolicyRequest.egress_policy:type_name -> ateenv.v1alpha.EgressPolicy
-	7,  // 34: ateenv.v1alpha.SetEnvironmentEgressPolicyResponse.egress_policy:type_name -> ateenv.v1alpha.EgressPolicy
-	32, // 35: ateenv.v1alpha.SetEnvironmentEgressPolicyResponse.enforcement:type_name -> ateenv.v1alpha.EgressEnforcement
-	59, // 36: ateenv.v1alpha.EgressEnforcement.waited:type_name -> google.protobuf.Duration
-	7,  // 37: ateenv.v1alpha.GetEnvironmentEgressPolicyResponse.egress_policy:type_name -> ateenv.v1alpha.EgressPolicy
-	37, // 38: ateenv.v1alpha.CheckEnvironmentEgressResponse.results:type_name -> ateenv.v1alpha.EgressHostCheck
-	38, // 39: ateenv.v1alpha.EgressHostCheck.addresses:type_name -> ateenv.v1alpha.EgressHostAddresses
-	60, // 40: ateenv.v1alpha.EgressHostCheck.nxdomain:type_name -> google.protobuf.Empty
-	60, // 41: ateenv.v1alpha.EgressHostCheck.no_records:type_name -> google.protobuf.Empty
+	63, // 29: ateenv.v1alpha.SetEnvironmentTimeToLiveRequest.time_to_live:type_name -> google.protobuf.Duration
+	6,  // 30: ateenv.v1alpha.SetEnvironmentTimeToLiveResponse.environment:type_name -> ateenv.v1alpha.Environment
+	58, // 31: ateenv.v1alpha.ForkEnvironmentRequest.worker_selector:type_name -> ateenv.v1alpha.ForkEnvironmentRequest.WorkerSelectorEntry
+	6,  // 32: ateenv.v1alpha.ForkEnvironmentResponse.environments:type_name -> ateenv.v1alpha.Environment
+	8,  // 33: ateenv.v1alpha.SetEnvironmentEgressPolicyRequest.egress_policy:type_name -> ateenv.v1alpha.EgressPolicy
+	8,  // 34: ateenv.v1alpha.SetEnvironmentEgressPolicyResponse.egress_policy:type_name -> ateenv.v1alpha.EgressPolicy
+	33, // 35: ateenv.v1alpha.SetEnvironmentEgressPolicyResponse.enforcement:type_name -> ateenv.v1alpha.EgressEnforcement
+	63, // 36: ateenv.v1alpha.EgressEnforcement.waited:type_name -> google.protobuf.Duration
+	8,  // 37: ateenv.v1alpha.GetEnvironmentEgressPolicyResponse.egress_policy:type_name -> ateenv.v1alpha.EgressPolicy
+	38, // 38: ateenv.v1alpha.CheckEnvironmentEgressResponse.results:type_name -> ateenv.v1alpha.EgressHostCheck
+	39, // 39: ateenv.v1alpha.EgressHostCheck.addresses:type_name -> ateenv.v1alpha.EgressHostAddresses
+	64, // 40: ateenv.v1alpha.EgressHostCheck.nxdomain:type_name -> google.protobuf.Empty
+	64, // 41: ateenv.v1alpha.EgressHostCheck.no_records:type_name -> google.protobuf.Empty
 	0,  // 42: ateenv.v1alpha.ProbeEnvironmentResponse.status:type_name -> ateenv.v1alpha.EnvironmentStatus
 	2,  // 43: ateenv.v1alpha.ProbeEnvironmentResponse.guest:type_name -> ateenv.v1alpha.GuestProbe
-	4,  // 44: ateenv.v1alpha.ListPlacementDomainsRequest.template:type_name -> ateenv.v1alpha.Template
-	56, // 45: ateenv.v1alpha.PlacementDomain.selector:type_name -> ateenv.v1alpha.PlacementDomain.SelectorEntry
-	44, // 46: ateenv.v1alpha.ListPlacementDomainsResponse.domains:type_name -> ateenv.v1alpha.PlacementDomain
-	4,  // 47: ateenv.v1alpha.WarmImageRequest.template:type_name -> ateenv.v1alpha.Template
-	57, // 48: ateenv.v1alpha.WarmImageRequest.worker_selector:type_name -> ateenv.v1alpha.WarmImageRequest.WorkerSelectorEntry
-	59, // 49: ateenv.v1alpha.WarmImageRequest.probe_timeout:type_name -> google.protobuf.Duration
-	48, // 50: ateenv.v1alpha.WarmImageEvent.probe:type_name -> ateenv.v1alpha.WarmProbe
-	49, // 51: ateenv.v1alpha.WarmImageEvent.coverage:type_name -> ateenv.v1alpha.WarmImageCoverage
-	59, // 52: ateenv.v1alpha.WarmProbe.duration:type_name -> google.protobuf.Duration
-	59, // 53: ateenv.v1alpha.WarmImageCoverage.waited:type_name -> google.protobuf.Duration
-	6,  // 54: ateenv.v1alpha.EnvironmentService.CreateEnvironment:input_type -> ateenv.v1alpha.CreateEnvironmentRequest
-	18, // 55: ateenv.v1alpha.EnvironmentService.GetEnvironment:input_type -> ateenv.v1alpha.GetEnvironmentRequest
-	20, // 56: ateenv.v1alpha.EnvironmentService.ListEnvironments:input_type -> ateenv.v1alpha.ListEnvironmentsRequest
-	22, // 57: ateenv.v1alpha.EnvironmentService.SuspendEnvironment:input_type -> ateenv.v1alpha.SuspendEnvironmentRequest
-	24, // 58: ateenv.v1alpha.EnvironmentService.DeleteEnvironment:input_type -> ateenv.v1alpha.DeleteEnvironmentRequest
-	26, // 59: ateenv.v1alpha.EnvironmentService.SetEnvironmentTimeToLive:input_type -> ateenv.v1alpha.SetEnvironmentTimeToLiveRequest
-	28, // 60: ateenv.v1alpha.EnvironmentService.ForkEnvironment:input_type -> ateenv.v1alpha.ForkEnvironmentRequest
-	30, // 61: ateenv.v1alpha.EnvironmentService.SetEnvironmentEgressPolicy:input_type -> ateenv.v1alpha.SetEnvironmentEgressPolicyRequest
-	33, // 62: ateenv.v1alpha.EnvironmentService.GetEnvironmentEgressPolicy:input_type -> ateenv.v1alpha.GetEnvironmentEgressPolicyRequest
-	35, // 63: ateenv.v1alpha.EnvironmentService.CheckEnvironmentEgress:input_type -> ateenv.v1alpha.CheckEnvironmentEgressRequest
-	39, // 64: ateenv.v1alpha.EnvironmentService.ProbeEnvironment:input_type -> ateenv.v1alpha.ProbeEnvironmentRequest
-	41, // 65: ateenv.v1alpha.EnvironmentService.GetServerInfo:input_type -> ateenv.v1alpha.GetServerInfoRequest
-	15, // 66: ateenv.v1alpha.EnvironmentService.GetImageStatus:input_type -> ateenv.v1alpha.GetImageStatusRequest
-	16, // 67: ateenv.v1alpha.EnvironmentService.EnsureImageTemplate:input_type -> ateenv.v1alpha.EnsureImageTemplateRequest
-	43, // 68: ateenv.v1alpha.EnvironmentService.ListPlacementDomains:input_type -> ateenv.v1alpha.ListPlacementDomainsRequest
-	46, // 69: ateenv.v1alpha.EnvironmentService.WarmImage:input_type -> ateenv.v1alpha.WarmImageRequest
-	14, // 70: ateenv.v1alpha.EnvironmentService.CreateEnvironment:output_type -> ateenv.v1alpha.CreateEnvironmentResponse
-	19, // 71: ateenv.v1alpha.EnvironmentService.GetEnvironment:output_type -> ateenv.v1alpha.GetEnvironmentResponse
-	21, // 72: ateenv.v1alpha.EnvironmentService.ListEnvironments:output_type -> ateenv.v1alpha.ListEnvironmentsResponse
-	23, // 73: ateenv.v1alpha.EnvironmentService.SuspendEnvironment:output_type -> ateenv.v1alpha.SuspendEnvironmentResponse
-	25, // 74: ateenv.v1alpha.EnvironmentService.DeleteEnvironment:output_type -> ateenv.v1alpha.DeleteEnvironmentResponse
-	27, // 75: ateenv.v1alpha.EnvironmentService.SetEnvironmentTimeToLive:output_type -> ateenv.v1alpha.SetEnvironmentTimeToLiveResponse
-	29, // 76: ateenv.v1alpha.EnvironmentService.ForkEnvironment:output_type -> ateenv.v1alpha.ForkEnvironmentResponse
-	31, // 77: ateenv.v1alpha.EnvironmentService.SetEnvironmentEgressPolicy:output_type -> ateenv.v1alpha.SetEnvironmentEgressPolicyResponse
-	34, // 78: ateenv.v1alpha.EnvironmentService.GetEnvironmentEgressPolicy:output_type -> ateenv.v1alpha.GetEnvironmentEgressPolicyResponse
-	36, // 79: ateenv.v1alpha.EnvironmentService.CheckEnvironmentEgress:output_type -> ateenv.v1alpha.CheckEnvironmentEgressResponse
-	40, // 80: ateenv.v1alpha.EnvironmentService.ProbeEnvironment:output_type -> ateenv.v1alpha.ProbeEnvironmentResponse
-	42, // 81: ateenv.v1alpha.EnvironmentService.GetServerInfo:output_type -> ateenv.v1alpha.GetServerInfoResponse
-	17, // 82: ateenv.v1alpha.EnvironmentService.GetImageStatus:output_type -> ateenv.v1alpha.ImageStatus
-	17, // 83: ateenv.v1alpha.EnvironmentService.EnsureImageTemplate:output_type -> ateenv.v1alpha.ImageStatus
-	45, // 84: ateenv.v1alpha.EnvironmentService.ListPlacementDomains:output_type -> ateenv.v1alpha.ListPlacementDomainsResponse
-	47, // 85: ateenv.v1alpha.EnvironmentService.WarmImage:output_type -> ateenv.v1alpha.WarmImageEvent
-	70, // [70:86] is the sub-list for method output_type
-	54, // [54:70] is the sub-list for method input_type
-	54, // [54:54] is the sub-list for extension type_name
-	54, // [54:54] is the sub-list for extension extendee
-	0,  // [0:54] is the sub-list for field type_name
+	5,  // 44: ateenv.v1alpha.ListPlacementDomainsRequest.template:type_name -> ateenv.v1alpha.Template
+	59, // 45: ateenv.v1alpha.PlacementDomain.selector:type_name -> ateenv.v1alpha.PlacementDomain.SelectorEntry
+	45, // 46: ateenv.v1alpha.ListPlacementDomainsResponse.domains:type_name -> ateenv.v1alpha.PlacementDomain
+	5,  // 47: ateenv.v1alpha.WarmImageRequest.template:type_name -> ateenv.v1alpha.Template
+	60, // 48: ateenv.v1alpha.WarmImageRequest.worker_selector:type_name -> ateenv.v1alpha.WarmImageRequest.WorkerSelectorEntry
+	63, // 49: ateenv.v1alpha.WarmImageRequest.probe_timeout:type_name -> google.protobuf.Duration
+	49, // 50: ateenv.v1alpha.WarmImageEvent.probe:type_name -> ateenv.v1alpha.WarmProbe
+	50, // 51: ateenv.v1alpha.WarmImageEvent.coverage:type_name -> ateenv.v1alpha.WarmImageCoverage
+	63, // 52: ateenv.v1alpha.WarmProbe.duration:type_name -> google.protobuf.Duration
+	63, // 53: ateenv.v1alpha.WarmImageCoverage.waited:type_name -> google.protobuf.Duration
+	5,  // 54: ateenv.v1alpha.CheckImagePullRequest.template:type_name -> ateenv.v1alpha.Template
+	61, // 55: ateenv.v1alpha.CheckImagePullRequest.worker_selector:type_name -> ateenv.v1alpha.CheckImagePullRequest.WorkerSelectorEntry
+	63, // 56: ateenv.v1alpha.CheckImagePullRequest.probe_timeout:type_name -> google.protobuf.Duration
+	4,  // 57: ateenv.v1alpha.CheckImagePullResponse.status:type_name -> ateenv.v1alpha.PullCheckStatus
+	63, // 58: ateenv.v1alpha.CheckImagePullResponse.duration:type_name -> google.protobuf.Duration
+	7,  // 59: ateenv.v1alpha.EnvironmentService.CreateEnvironment:input_type -> ateenv.v1alpha.CreateEnvironmentRequest
+	19, // 60: ateenv.v1alpha.EnvironmentService.GetEnvironment:input_type -> ateenv.v1alpha.GetEnvironmentRequest
+	21, // 61: ateenv.v1alpha.EnvironmentService.ListEnvironments:input_type -> ateenv.v1alpha.ListEnvironmentsRequest
+	23, // 62: ateenv.v1alpha.EnvironmentService.SuspendEnvironment:input_type -> ateenv.v1alpha.SuspendEnvironmentRequest
+	25, // 63: ateenv.v1alpha.EnvironmentService.DeleteEnvironment:input_type -> ateenv.v1alpha.DeleteEnvironmentRequest
+	27, // 64: ateenv.v1alpha.EnvironmentService.SetEnvironmentTimeToLive:input_type -> ateenv.v1alpha.SetEnvironmentTimeToLiveRequest
+	29, // 65: ateenv.v1alpha.EnvironmentService.ForkEnvironment:input_type -> ateenv.v1alpha.ForkEnvironmentRequest
+	31, // 66: ateenv.v1alpha.EnvironmentService.SetEnvironmentEgressPolicy:input_type -> ateenv.v1alpha.SetEnvironmentEgressPolicyRequest
+	34, // 67: ateenv.v1alpha.EnvironmentService.GetEnvironmentEgressPolicy:input_type -> ateenv.v1alpha.GetEnvironmentEgressPolicyRequest
+	36, // 68: ateenv.v1alpha.EnvironmentService.CheckEnvironmentEgress:input_type -> ateenv.v1alpha.CheckEnvironmentEgressRequest
+	40, // 69: ateenv.v1alpha.EnvironmentService.ProbeEnvironment:input_type -> ateenv.v1alpha.ProbeEnvironmentRequest
+	42, // 70: ateenv.v1alpha.EnvironmentService.GetServerInfo:input_type -> ateenv.v1alpha.GetServerInfoRequest
+	16, // 71: ateenv.v1alpha.EnvironmentService.GetImageStatus:input_type -> ateenv.v1alpha.GetImageStatusRequest
+	17, // 72: ateenv.v1alpha.EnvironmentService.EnsureImageTemplate:input_type -> ateenv.v1alpha.EnsureImageTemplateRequest
+	44, // 73: ateenv.v1alpha.EnvironmentService.ListPlacementDomains:input_type -> ateenv.v1alpha.ListPlacementDomainsRequest
+	47, // 74: ateenv.v1alpha.EnvironmentService.WarmImage:input_type -> ateenv.v1alpha.WarmImageRequest
+	51, // 75: ateenv.v1alpha.EnvironmentService.CheckImagePull:input_type -> ateenv.v1alpha.CheckImagePullRequest
+	15, // 76: ateenv.v1alpha.EnvironmentService.CreateEnvironment:output_type -> ateenv.v1alpha.CreateEnvironmentResponse
+	20, // 77: ateenv.v1alpha.EnvironmentService.GetEnvironment:output_type -> ateenv.v1alpha.GetEnvironmentResponse
+	22, // 78: ateenv.v1alpha.EnvironmentService.ListEnvironments:output_type -> ateenv.v1alpha.ListEnvironmentsResponse
+	24, // 79: ateenv.v1alpha.EnvironmentService.SuspendEnvironment:output_type -> ateenv.v1alpha.SuspendEnvironmentResponse
+	26, // 80: ateenv.v1alpha.EnvironmentService.DeleteEnvironment:output_type -> ateenv.v1alpha.DeleteEnvironmentResponse
+	28, // 81: ateenv.v1alpha.EnvironmentService.SetEnvironmentTimeToLive:output_type -> ateenv.v1alpha.SetEnvironmentTimeToLiveResponse
+	30, // 82: ateenv.v1alpha.EnvironmentService.ForkEnvironment:output_type -> ateenv.v1alpha.ForkEnvironmentResponse
+	32, // 83: ateenv.v1alpha.EnvironmentService.SetEnvironmentEgressPolicy:output_type -> ateenv.v1alpha.SetEnvironmentEgressPolicyResponse
+	35, // 84: ateenv.v1alpha.EnvironmentService.GetEnvironmentEgressPolicy:output_type -> ateenv.v1alpha.GetEnvironmentEgressPolicyResponse
+	37, // 85: ateenv.v1alpha.EnvironmentService.CheckEnvironmentEgress:output_type -> ateenv.v1alpha.CheckEnvironmentEgressResponse
+	41, // 86: ateenv.v1alpha.EnvironmentService.ProbeEnvironment:output_type -> ateenv.v1alpha.ProbeEnvironmentResponse
+	43, // 87: ateenv.v1alpha.EnvironmentService.GetServerInfo:output_type -> ateenv.v1alpha.GetServerInfoResponse
+	18, // 88: ateenv.v1alpha.EnvironmentService.GetImageStatus:output_type -> ateenv.v1alpha.ImageStatus
+	18, // 89: ateenv.v1alpha.EnvironmentService.EnsureImageTemplate:output_type -> ateenv.v1alpha.ImageStatus
+	46, // 90: ateenv.v1alpha.EnvironmentService.ListPlacementDomains:output_type -> ateenv.v1alpha.ListPlacementDomainsResponse
+	48, // 91: ateenv.v1alpha.EnvironmentService.WarmImage:output_type -> ateenv.v1alpha.WarmImageEvent
+	52, // 92: ateenv.v1alpha.EnvironmentService.CheckImagePull:output_type -> ateenv.v1alpha.CheckImagePullResponse
+	76, // [76:93] is the sub-list for method output_type
+	59, // [59:76] is the sub-list for method input_type
+	59, // [59:59] is the sub-list for extension type_name
+	59, // [59:59] is the sub-list for extension extendee
+	0,  // [0:59] is the sub-list for field type_name
 }
 
 func init() { file_proto_ateenv_v1alpha_env_proto_init() }
@@ -4035,8 +4310,8 @@ func file_proto_ateenv_v1alpha_env_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_ateenv_v1alpha_env_proto_rawDesc), len(file_proto_ateenv_v1alpha_env_proto_rawDesc)),
-			NumEnums:      4,
-			NumMessages:   54,
+			NumEnums:      5,
+			NumMessages:   57,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -291,9 +291,10 @@ func parseWarmOptions(req *ateenvv1alpha.WarmImageRequest, maxPerNode int) (warm
 // database queues, a create a few seconds after the derived template was
 // made) are retried within the probe's timeout, so one api-server restart
 // does not fail every probe of a round, and with it the call. A probe's
-// delete is retried too; a probe still there when the budget ends, which a
-// CRASHED probe is because Substrate cannot delete one today, is listed in
-// the coverage's undeleted_probes for the caller to sweep. A probe with a
+// delete is retried too; a probe still there when the budget ends (for example
+// on an older control plane that refuses to delete a CRASHED probe, though
+// Substrate v1.1.0 accepts CRASHED deletes) is listed in the coverage's
+// undeleted_probes for the caller to sweep. A probe with a
 // create attempt that was cut off can still be committed by the control
 // plane after its delete, even when a later attempt was confirmed: its
 // delete is repeated for a short settle window, and before the round gives
@@ -766,18 +767,21 @@ func grpcCode(err error) codes.Code {
 	return status.Code(errors.Unwrap(err))
 }
 
-// createMayHaveLanded reports whether a CreateActor that failed with err may
-// have made the actor all the same: the call was cut off (an api server
-// restarting, the attempt's deadline, the probe's budget or the stream
-// ending) rather than refused, and the control plane may have kept the
-// actor. A refusal (InvalidArgument, FailedPrecondition, AlreadyExists,
-// ResourceExhausted, PermissionDenied, ...) made nothing.
+// createMayHaveLanded reports whether a CreateActor or CreateActorTemplate
+// that failed with err may have stored the resource all the same: the call was
+// cut off (an api server restarting, the attempt's deadline, the probe's budget
+// or the stream ending) rather than refused, and the control plane may have
+// kept the resource. A refusal (InvalidArgument, FailedPrecondition,
+// AlreadyExists, ResourceExhausted, PermissionDenied, ...) made nothing.
 func createMayHaveLanded(err error) bool {
-	switch grpcCode(err) {
+	if err == nil {
+		return false
+	}
+	switch grpcStatus(err).Code() {
 	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
 		return true
 	}
-	return false
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 
 // warmRetryable reports whether err is one of the transient failures a
@@ -852,13 +856,28 @@ func withAttempts(err error, attempts int) error {
 
 // waitRunning polls the actor until the control plane reports it RUNNING on
 // a node, it crashes or ends up in a state a fresh actor never reaches, or
-// ctx ends. A failed read is retried until then.
+// ctx ends. Transient reads are retried until then; control-plane auth errors
+// (PermissionDenied, Unauthenticated) fail immediately.
 func (s *Server) waitRunning(ctx context.Context, atespace, id string, timeout time.Duration) (string, error) {
+	node, err := s.waitRunningActor(ctx, atespace, id, timeout)
+	if err != nil {
+		return "", err
+	}
+	return node, nil
+}
+
+// waitRunningActor is waitRunning returning the actor's placed node on crash
+// (when available) so CheckImagePull can report the node a crashed probe ran on.
+func (s *Server) waitRunningActor(ctx context.Context, atespace, id string, timeout time.Duration) (string, error) {
 	wait := warmPollInitial
 	last := "unread"
 	for {
 		actor, err := s.client.Get(ctx, atespace, id)
-		if err == nil {
+		if err != nil {
+			if isAuthGRPCError(err) {
+				return "", err
+			}
+		} else {
 			st := actor.GetStatus()
 			last = st.GetState().String()
 			switch st.GetState() {
@@ -868,9 +887,9 @@ func (s *Server) waitRunning(ctx context.Context, atespace, id string, timeout t
 				}
 				last = "RUNNING without a node"
 			case ateapipb.ActorState_ACTOR_STATE_CRASHED:
-				return "", fmt.Errorf("crashed: %s", st.GetCrash().GetMessage())
+				return actorNode(st), fmt.Errorf("crashed: %s", st.GetCrash().GetMessage())
 			case ateapipb.ActorState_ACTOR_STATE_SUSPENDING, ateapipb.ActorState_ACTOR_STATE_SUSPENDED, ateapipb.ActorState_ACTOR_STATE_DELETING:
-				return "", fmt.Errorf("unexpected state %s", st.GetState())
+				return actorNode(st), fmt.Errorf("unexpected state %s", st.GetState())
 			}
 		}
 		select {
@@ -886,9 +905,9 @@ func (s *Server) waitRunning(ctx context.Context, atespace, id string, timeout t
 // within warmDeleteTimeout. Aborted, Unavailable and ResourceExhausted, the
 // failures a control plane under load hands 3 to 13% of deletes, are retried
 // with backoff; a probe that never existed is fine. The error returned is a
-// probe still there, logged here and listed in the coverage for a sweep. A
-// CRASHED probe (a resume that failed) is one: Substrate refuses to delete it
-// today (its DeleteVolumes prerequisite is not met), and that refusal is
+// probe still there, logged here and listed in the coverage for a sweep.
+// Substrate v1.1.0 accepts DeleteActor on CRASHED probes, though older control
+// planes may still refuse it with FailedPrecondition, and that refusal is
 // final.
 //
 // For an uncertain probe (a create attempt was cut off), a probe that is gone
@@ -901,6 +920,14 @@ func (s *Server) waitRunning(ctx context.Context, atespace, id string, timeout t
 func (s *Server) deleteWarmProbe(ctx context.Context, atespace, id string, uncertain bool) error {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), warmDeleteTimeout.Load())
 	defer cancel()
+	return s.deleteWarmProbeWithContext(dctx, atespace, id, uncertain)
+}
+
+// deleteWarmProbeWithContext runs deleteWarmProbe's retry and late-create
+// settle logic within the caller-provided detached context dctx so callers
+// such as CheckImagePull can share one warmDeleteTimeout budget across actor
+// and template cleanup.
+func (s *Server) deleteWarmProbeWithContext(dctx context.Context, atespace, id string, uncertain bool) error {
 	wait, retryMax := warmRetryInitial.Load(), warmRetryMax.Load()
 	rechecks := 0
 	settle := warmLateCreateSettle.Load()

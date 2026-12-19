@@ -31,6 +31,16 @@ from typing import Any
 
 import grpc
 
+from .._preflight_checks import (
+    PREFLIGHT_PULL_CONCURRENCY,
+    PREFLIGHT_PULL_TIMEOUT_S,
+    PullTarget,
+    format_pull_check,
+    record_preflight_domains,
+)
+from .._preflight_checks import (
+    pools_with_nodes as _pools_with_nodes,
+)
 from ..client import (
     DEFAULT_ATESPACE,
     Client,
@@ -128,17 +138,6 @@ def _preflight_error_check(name: str, err: BaseException) -> PreflightCheck:
     if isinstance(err, RpcError) and err.code == grpc.StatusCode.UNIMPLEMENTED:
         return PreflightCheck(name, "skipped", f"the server does not serve it: {err}")
     return PreflightCheck(name, "failed", f"{type(err).__name__}: {err}")
-
-
-def _pools_with_nodes(
-    pools: Sequence[PlacementDomain], selector: Mapping[str, str]
-) -> list[PlacementDomain]:
-    """The pools with active nodes whose labels match ``selector``: where a
-    create that sends that worker selector can land."""
-    return [
-        p for p in pools
-        if p.nodes > 0 and all(p.selector.get(k) == v for k, v in selector.items())
-    ]
 
 
 # How many GetImageStatus calls preflight_report() keeps in flight. The
@@ -958,7 +957,10 @@ class SubstrateBackendDriver(BackendDriver):
         ``placement`` labels over it, as ``worker_selector_for`` builds it),
         a pool with nodes matches; with no image, the ``node_selector``
         alone. An image routed through ``image_templates`` creates from
-        another template and adds no selector.
+        another template and adds no selector. The returned domains are also
+        shared with the enclosing ``preflight_report()`` call for disk
+        headroom checks without issuing a second ``ListPlacementDomains`` RPC
+        (FL-106).
 
         One ``image:<image>`` check per digest-pinned image that creates
         derive a template for (``GetImageStatus``, at most
@@ -970,6 +972,7 @@ class SubstrateBackendDriver(BackendDriver):
         """
         template = self.default_template or "default-template"
         base_missing = False
+        domains: list[PlacementDomain] | None = None
         try:
             domains = await self.client.list_placement_domains(
                 template_name=template, atespace=self.atespace
@@ -979,6 +982,7 @@ class SubstrateBackendDriver(BackendDriver):
             placement = _preflight_error_check("placement", e)
         else:
             placement = self._placement_check(images, domains)
+        record_preflight_domains(self, domains)
 
         derived = [i for i in images if i not in self.image_templates and _DIGEST.search(i)]
         slots = asyncio.Semaphore(_PREFLIGHT_STATUS_CONCURRENCY)
@@ -1037,6 +1041,34 @@ class SubstrateBackendDriver(BackendDriver):
 
     def preflight_checks(self, images: Sequence[str]) -> list[PreflightCheck]:
         return self._sync(self.preflight_checks_async(images))
+
+    async def preflight_pull_checks_async(
+        self, targets: Sequence[PullTarget]
+    ) -> list[PreflightCheck]:
+        """Run bounded ``CheckImagePull`` probes for deduplicated pull targets (FL-102, FL-103)."""
+        if not targets:
+            return []
+        template = self.default_template or "default-template"
+        slots = asyncio.Semaphore(PREFLIGHT_PULL_CONCURRENCY)
+
+        async def _probe(target: PullTarget) -> Any:
+            async with slots:
+                return await self.client.check_image_pull(
+                    target.image,
+                    template_name=template,
+                    atespace=self.atespace,
+                    worker_selector=target.worker_selector or None,
+                    timeout=PREFLIGHT_PULL_TIMEOUT_S,
+                )
+
+        outcomes = await asyncio.gather(*(_probe(t) for t in targets), return_exceptions=True)
+        return [
+            format_pull_check(t.name, t.image, outcome)
+            for t, outcome in zip(targets, outcomes, strict=True)
+        ]
+
+    def preflight_pull_checks(self, targets: Sequence[PullTarget]) -> list[PreflightCheck]:
+        return self._sync(self.preflight_pull_checks_async(targets))
 
     async def preflight_images_async(
         self,
@@ -1485,9 +1517,11 @@ class SubstrateBackendDriver(BackendDriver):
                     logger.warning(
                         "Warm actor %s not found on server, dropping from pool", actor_id
                     )
-                    await self._ttl.report_warm_claim_not_found_async(actor_id)
-                    with self._lock:
-                        self._owned_actors.pop(actor_id, None)
+                    try:
+                        await self._ttl.report_warm_claim_not_found_async(actor_id)
+                    finally:
+                        with self._lock:
+                            self._owned_actors.pop(actor_id, None)
                     continue
                 except Exception as e:
                     # Put back on unexpected error and raise; the claim above

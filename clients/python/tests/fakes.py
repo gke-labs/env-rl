@@ -142,6 +142,11 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.domain_nodes: dict[str, list[str]] = {}
         self._domain_counter: dict[str, int] = {}
         self.node_slots: dict[str, int] = {}
+        self.node_cache_bytes: dict[str, int] = {}
+        self.custom_domains: list[env_pb2.PlacementDomain] | None = None
+        self.list_domains_calls = 0
+        self.list_domains_unimplemented = False
+        self.list_domains_fail: tuple[grpc.StatusCode, str] | None = None
         self.deny_list_workers = False
         # How many ListPlacementDomains calls answer UNAVAILABLE first.
         self.list_unavailable_first = 0
@@ -200,6 +205,16 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.probe_unimplemented = False
         self.probe_fail: tuple[grpc.StatusCode, str] | None = None
         self.probe_delay_s = 0.0
+        # CheckImagePull state: recorded requests/deadlines, concurrency, and scripted replies.
+        self.pull_requests: list[env_pb2.CheckImagePullRequest] = []
+        self.pull_deadlines: list[float | None] = []
+        self.pull_unimplemented = False
+        self.pull_fail: tuple[grpc.StatusCode, str] | None = None
+        self.pull_fail_by_image: dict[str, tuple[grpc.StatusCode, str]] = {}
+        self.pull_responses: dict[str, env_pb2.CheckImagePullResponse] = {}
+        self.pull_delay_s = 0.0
+        self._active_pulls = 0
+        self.max_concurrent_pulls = 0
 
     async def _check_auth(self, context) -> None:
         if self.required_auth_token is None:
@@ -737,6 +752,11 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
     async def ListPlacementDomains(self, request, context):
         # Mirror ate-env-api: one domain per value of the ate-env/domain label
         # with the nodes behind it; PermissionDenied without the global role.
+        self.list_domains_calls += 1
+        if self.list_domains_unimplemented:
+            await context.abort(grpc.StatusCode.UNIMPLEMENTED, "ListPlacementDomains is unimplemented")
+        if self.list_domains_fail is not None:
+            await context.abort(*self.list_domains_fail)
         selector = None
         if request.HasField("template") or request.atespace:
             name = request.template.name or "default-template"
@@ -750,6 +770,15 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             self.list_unavailable_first -= 1
             await context.abort(grpc.StatusCode.UNAVAILABLE, "api server restarting")
         resp = env_pb2.ListPlacementDomainsResponse()
+        if self.custom_domains is not None:
+            for cd in self.custom_domains:
+                if selector is not None and (
+                    not cd.selector
+                    or any(cd.selector.get(k) != v for k, v in selector.items())
+                ):
+                    continue
+                resp.domains.append(cd)
+            return resp
         for name in sorted(self.domain_nodes):
             labels = {"ate-env/domain": name}
             if selector is not None and any(labels.get(k) != v for k, v in selector.items()):
@@ -758,6 +787,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
                 name=f"pool-{name}", worker_namespace="ate-system",
                 nodes=len(set(self.domain_nodes[name])), workers=len(self.domain_nodes[name]),
                 node_slots=self.node_slots.get(name, 0),
+                node_cache_bytes=self.node_cache_bytes.get(name, 0),
             )
             d.selector["ate-env/domain"] = name
         return resp
@@ -916,6 +946,34 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         if self.warm_waited:
             coverage.waited.FromTimedelta(timedelta(seconds=self.warm_waited))
         yield env_pb2.WarmImageEvent(coverage=coverage)
+
+    async def CheckImagePull(self, request, context):
+        await self._check_auth(context)
+        self.pull_requests.append(request)
+        rem = context.time_remaining()
+        self.pull_deadlines.append(rem if rem is not None and rem < 1e9 else None)
+        self._active_pulls += 1
+        if self._active_pulls > self.max_concurrent_pulls:
+            self.max_concurrent_pulls = self._active_pulls
+        try:
+            if self.pull_delay_s > 0:
+                await asyncio.sleep(self.pull_delay_s)
+            if self.pull_unimplemented:
+                await context.abort(grpc.StatusCode.UNIMPLEMENTED, "CheckImagePull is unimplemented")
+            if request.rootfs_image in self.pull_fail_by_image:
+                await context.abort(*self.pull_fail_by_image[request.rootfs_image])
+            if self.pull_fail is not None:
+                await context.abort(*self.pull_fail)
+            if request.rootfs_image in self.pull_responses:
+                return self.pull_responses[request.rootfs_image]
+            resp = env_pb2.CheckImagePullResponse(
+                status=env_pb2.PULL_CHECK_STATUS_OK,
+                node="node-1",
+            )
+            resp.duration.FromTimedelta(timedelta(milliseconds=50))
+            return resp
+        finally:
+            self._active_pulls -= 1
 
     async def GetServerInfo(self, request, context):
         await self._check_auth(context)

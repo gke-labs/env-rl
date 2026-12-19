@@ -1,0 +1,59 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Single-replica gVisor WorkerPool with one NVIDIA GPU for examples/gpu-rl-eval.
+#
+# Render with envsubst before applying:
+#   WORKERPOOL    WorkerPool name and ate-env/workerpool label (e.g. gpu-rl-eval).
+#   NAMESPACE     Kubernetes namespace for the WorkerPool (e.g. ate-env).
+#   WORKER_IMAGE  Digest-pinned ateworker-gvisor image with the ActorGPUs preview gate.
+#
+# Example:
+#   WORKERPOOL=gpu-rl-eval NAMESPACE=ate-env WORKER_IMAGE=<repo>@sha256:<digest> \
+#     envsubst '$WORKERPOOL $NAMESPACE $WORKER_IMAGE' \
+#     < examples/gpu-rl-eval/workerpool.yaml | kubectl apply -f -
+
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: ${WORKERPOOL}
+  namespace: ${NAMESPACE}
+  labels:
+    ate-env/workerpool: ${WORKERPOOL}
+spec:
+  replicas: 1
+  workerImage: ${WORKER_IMAGE}
+  sandboxClasses:
+    - name: gvisor
+      # Matches ate-env manifest workerpool; omit to select the newest
+      # class-default gvisor SandboxConfig.
+      configRef:
+        name: gvisor-default
+  template:
+    tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
+    # Optional: pin worker pods to a specific GPU node label.
+    # nodeSelector:
+    #   nvidia.com/gpu.present: "true"
+    resources:
+      requests:
+        cpu: "2"
+        memory: 8Gi
+        nvidia.com/gpu: "1"
+      limits:
+        cpu: "6"
+        memory: 24Gi
+        nvidia.com/gpu: "1"

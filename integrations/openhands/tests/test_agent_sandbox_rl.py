@@ -56,8 +56,8 @@ from ate_env_openhands.agent_sandbox_rl import (
 
 from .conftest import IMAGE, SESSION_KEY
 
-ENV_VARS = ("SUBSTRATE_ENV_API", "SUBSTRATE_ENV_AUTH_TOKEN", "SUBSTRATE_ENV_TEMPLATE",
-            "SUBSTRATE_ENV_ATESPACE")
+ENV_VARS = ("SUBSTRATE_ENV_API", "SUBSTRATE_ENV_AUTH_TOKEN", "SUBSTRATE_ENV_AUTH_TOKEN_FILE",
+            "SUBSTRATE_ENV_TEMPLATE", "SUBSTRATE_ENV_ATESPACE")
 PROGRAM = Path(__file__).with_name("agent_sandbox_rl_program.py")
 TOKEN = "caller-token"
 
@@ -542,3 +542,127 @@ def test_the_upstream_example_runs_with_only_its_imports_changed(ate_env_from_en
     report = json.loads(out.getvalue())
     assert report["conversations"] == 4
     _check_smoke_run(report["results"], ate_env_from_environment)
+
+
+def test_oh41_cluster_config_auth_token_file_and_to_ate_env(tmp_path, monkeypatch):
+    """OH-41: ClusterConfig.auth_token_file, ate_auth_token(), and FleetConfig.to_ate_env()."""
+    import builtins
+    import os
+    from enum import Enum
+
+    from pydantic import SecretStr
+
+    # Intentionally inherit (str, Enum) rather than StrEnum to verify str.__str__ coercion.
+    class _PathEnum(str, Enum):  # noqa: UP042
+        P = "/nonexistent/cluster/tok"
+
+    class _StrPathLike:
+        def __init__(self, p: str) -> None:
+            self._p = p
+
+        def __fspath__(self) -> str:
+            return self._p
+
+    class _BytesPathLike:
+        def __fspath__(self) -> bytes:
+            return b"/tmp/tok"
+
+    class _RaisingPathLike:
+        def __fspath__(self):
+            raise TypeError("bad fspath")
+
+    # 1) ClusterConfig normalizes str/Path/PathLike/str-subclass without filesystem I/O.
+    def _forbid_io(*args, **kwargs):
+        raise AssertionError("ClusterConfig construction / explicit to_ate_env must not read disk")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "stat", _forbid_io)
+        mp.setattr(builtins, "open", _forbid_io)
+        for raw in (
+            "/nonexistent/cluster/tok",
+            Path("/nonexistent/cluster/tok"),
+            _StrPathLike("/nonexistent/cluster/tok"),
+            _PathEnum.P,
+        ):
+            c = ClusterConfig(auth_token_file=raw)
+            assert c.auth_token_file == "/nonexistent/cluster/tok"
+            assert type(c.auth_token_file) is str
+            ate = FleetConfig(clusters=[c]).to_ate_env()
+            assert ate.auth_token is None
+            assert ate.auth_token_file == "/nonexistent/cluster/tok"
+
+    # 2) Rejects bytes, bytearray, invalid types, "", and conflicts with auth_token (including SecretStr("")).
+    for bad in (b"/tmp/tok", bytearray(b"/tmp/tok"), 123, _BytesPathLike(), _RaisingPathLike(), ""):
+        with pytest.raises(ValueError, match="auth_token_file"):
+            ClusterConfig(auth_token_file=bad)  # type: ignore[arg-type]
+    for tok in (SecretStr("tok"), SecretStr("")):
+        with pytest.raises(ValueError, match="auth_token.*auth_token_file"):
+            ClusterConfig(auth_token=tok, auth_token_file="/tmp/tok")
+
+    # 3) ate_auth_token() resolves via CA-52: verbatim explicit token, SecretStr("") opt-out,
+    #    file-backed trimmed token, env fallback, and ValueError on conflicts/bad files/bad env.
+    tok_file = tmp_path / "tok"
+    tok_file.write_text("  file-secret \n", encoding="utf-8")
+    assert ClusterConfig().ate_auth_token() is None
+    assert ClusterConfig(auth_token=SecretStr("  keep-spaces  ")).ate_auth_token() == "  keep-spaces  "
+    assert ClusterConfig(auth_token_file=tok_file).ate_auth_token() == "file-secret"
+    with pytest.raises(ValueError, match="missing"):
+        ClusterConfig(auth_token_file=tmp_path / "missing").ate_auth_token()
+
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "env-tok")
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tmp_path / "missing"))
+    assert ClusterConfig(auth_token=SecretStr("")).ate_auth_token() is None
+    assert ClusterConfig(auth_token_file=tok_file).ate_auth_token() == "file-secret"
+    with pytest.raises(ValueError, match="SUBSTRATE_ENV_AUTH_TOKEN.*SUBSTRATE_ENV_AUTH_TOKEN_FILE"):
+        ClusterConfig().ate_auth_token()
+
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", f"  {tok_file}\n")
+    assert ClusterConfig().ate_auth_token() == "file-secret"
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tmp_path / "missing"))
+    with pytest.raises(ValueError, match="SUBSTRATE_ENV_AUTH_TOKEN_FILE"):
+        ClusterConfig().ate_auth_token()
+
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "bad\ntok")
+    with pytest.raises(ValueError, match="control or non-ASCII"):
+        ClusterConfig().ate_auth_token()
+
+    # 4) FleetConfig.to_ate_env() preserves explicit SecretStr(""), explicit non-empty auth_token,
+    #    and ambient SUBSTRATE_ENV_AUTH_TOKEN_FILE vs SUBSTRATE_ENV_AUTH_TOKEN vs neither.
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "env-tok")
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tok_file))
+    with pytest.raises(ValueError, match="SUBSTRATE_ENV_AUTH_TOKEN.*SUBSTRATE_ENV_AUTH_TOKEN_FILE"):
+        FleetConfig().to_ate_env()
+    opt_out = FleetConfig(clusters=[ClusterConfig(auth_token=SecretStr(""))]).to_ate_env()
+    assert opt_out.auth_token is not None and opt_out.auth_token.get_secret_value() == ""
+    assert opt_out.auth_token_file is None
+
+    explicit_tok = FleetConfig(clusters=[ClusterConfig(auth_token=SecretStr("x"))]).to_ate_env()
+    assert explicit_tok.auth_token is not None and explicit_tok.auth_token.get_secret_value() == "x"
+    assert explicit_tok.auth_token_file is None
+
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    from_env_file = FleetConfig().to_ate_env()
+    assert from_env_file.auth_token is None
+    assert from_env_file.auth_token_file == str(tok_file)
+
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tmp_path / "missing"))
+    with pytest.raises(ValueError, match="SUBSTRATE_ENV_AUTH_TOKEN_FILE"):
+        FleetConfig().to_ate_env()
+
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "  env-static \n")
+    from_env_tok = FleetConfig().to_ate_env()
+    assert from_env_tok.auth_token is not None and from_env_tok.auth_token.get_secret_value() == "env-static"
+    assert from_env_tok.auth_token_file is None
+
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    neither = FleetConfig().to_ate_env()
+    assert neither.auth_token is None and neither.auth_token_file is None
+
+    # Mutating a ClusterConfig post-construction to set both fields fails loudly in to_ate_env().
+    mutated = ClusterConfig(auth_token_file=tok_file)
+    mutated.auth_token = SecretStr("conflict")
+    with pytest.raises(ValueError, match="not both"):
+        FleetConfig(clusters=[mutated]).to_ate_env()

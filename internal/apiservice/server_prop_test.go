@@ -19,6 +19,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -237,7 +238,8 @@ func TestConcurrentCreateOnCollidingDigestFailsPrecondition(t *testing.T) {
 
 // AE-5 (docs/plans/ate-env-api/acceptance-criteria.md). Rule (recreateFailedImageTemplate and imageTemplateLock docs): concurrent
 // creates in one process (one replica; see "Known limitations" in that file)
-// on a derived template whose golden snapshot failed long enough ago all
+// on a derived template whose golden snapshot failed long enough ago, or that
+// a create names from another repository, all
 // succeed; the template is recreated at most once (one delete, one create)
 // and only when no actor that a recreate harms uses it; afterwards
 // exactly one derived template exists, and every actor the creates made
@@ -349,13 +351,25 @@ func TestPropConcurrentRecreate(t *testing.T) {
 		}
 		deletes, creates := env.control.TemplateCalls()
 		creates -= createsBefore
-		due := failed && failedAgo >= 10*time.Minute
-		wantRecreate := due && blocking == 0
+		// Due when the failure is old enough, or when a caller names the
+		// digest from another repository than the failed template's. A
+		// recreate due only to another repository must happen when every
+		// caller names another repository; with a caller of the seeded
+		// repository it may not, as that caller (not due) can create its
+		// actor on the failed template first, and that actor then blocks
+		// the recreate.
+		seededRepo, _, _ := strings.Cut(testRootfsImage, "@sha256:")
+		isOther := func(r string) bool { return r != seededRepo }
+		dueByAge := failed && failedAgo >= 10*time.Minute
+		dueByRepo := failed && slices.ContainsFunc(repos, isOther)
+		allOther := !slices.ContainsFunc(repos, func(r string) bool { return !isOther(r) })
+		mustRecreate := blocking == 0 && (dueByAge || (dueByRepo && allOther))
+		mayRecreate := blocking == 0 && (dueByAge || dueByRepo)
 		recreated := tmpl.GetMetadata().GetUid() != "seeded"
-		if recreated != wantRecreate {
-			rt.Fatalf("recreated=%v want %v (due=%v blocking=%d)", recreated, wantRecreate, due, blocking)
+		if (mustRecreate && !recreated) || (!mayRecreate && recreated) {
+			rt.Fatalf("recreated=%v want must=%v may=%v (dueByAge=%v dueByRepo=%v blocking=%d)", recreated, mustRecreate, mayRecreate, dueByAge, dueByRepo, blocking)
 		}
-		if deletes > 1 || creates > 1 || (wantRecreate && (deletes != 1 || creates != 1)) {
+		if deletes > 1 || creates > 1 || (recreated && (deletes != 1 || creates != 1)) {
 			rt.Fatalf("deletes=%d creates=%d", deletes, creates)
 		}
 	})

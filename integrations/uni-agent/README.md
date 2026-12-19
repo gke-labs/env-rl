@@ -55,6 +55,28 @@ owner never got ready, died, or could not delete them are deleted by its sweep, 
 booking. `start_wait_s` bounds how long a session waits for the pool (full pool: recreate; slow wake:
 same environment); `stop_retry_s` (120) retries deletes while the actor is mid-operation.
 
+### Caller authentication
+
+By default, `auth_token_env` is `"SUBSTRATE_ENV_AUTH_TOKEN"`. With that default, `AteEnvSandbox`
+calls `ate_env_rl.resolve_auth_token_source()` at construction, so workers can authenticate with
+either `SUBSTRATE_ENV_AUTH_TOKEN` or `SUBSTRATE_ENV_AUTH_TOKEN_FILE` (reloaded on atomic file
+replacement by the cached `Client` and coordinator `Client`). Construction raises `ValueError` if
+both `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` are set, or if
+`SUBSTRATE_ENV_AUTH_TOKEN` contains control or non-ASCII characters. It also raises `ValueError`
+when `SUBSTRATE_ENV_AUTH_TOKEN_FILE` points to a missing, unreadable, empty, non-UTF-8,
+control-character, or non-ASCII file.
+
+When `auth_token_env` names any other environment variable, `AteEnvSandbox` reads only that variable
+(trimmed, with empty or whitespace-only treated as no token) and ignores both
+`SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE`.
+
+Known limit: `<actor_prefix>-sandbox-coordinator` is a detached Ray actor created with
+`get_if_exists=True`. It receives the token-file path as a plain string and reads that path inside
+its own process, so the path must exist on the node where the coordinator actor runs (for example,
+a projected Secret volume mounted at the same path across Ray workers). Because
+`get_if_exists=True` reuses an already running coordinator, the actor keeps the token source from
+when it was first created until it is restarted.
+
 ### Lost-sandbox errors
 
 Data-plane and startup failures from a crashed, deleted, unreachable, replaced, or restarted

@@ -94,7 +94,11 @@ What happens on the server:
 2. `ate-env-api` looks for a template named `<base>-<first 12 hex digits of the
    digest>` next to the base. If it exists and runs an image with the same
    `@sha256:...` digest, even under another repository path, it is reused as is,
-   keeping the existing template's image reference.
+   keeping the existing template's image reference. If its golden snapshot
+   failed and no active environment uses it, a request naming the same digest
+   from another repository (without tag or digest) that has not already failed
+   within the 10-minute backoff on that replica recreates it at once under the
+   requested reference.
 3. Otherwise the server derives it from the base and creates it: same worker
    selector, snapshot and sandbox settings, env and readiness; the rootfs image as
    the container; the base's guest image as a volume at `/ate`; the command

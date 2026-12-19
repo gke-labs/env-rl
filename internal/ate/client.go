@@ -703,14 +703,17 @@ func (c *Client) CreateActorTemplate(ctx context.Context, tmpl *ateapipb.ActorTe
 	return created, nil
 }
 
-// DeleteActorTemplate deletes the ActorTemplate name in atespace, but only
-// while it still has uid: a template that a concurrent caller created
-// under the same name since is kept, and Substrate answers Aborted. A
-// missing template is ErrNotFound.
+// DeleteActorTemplate deletes the ActorTemplate name in atespace, and when
+// uid is non-empty only while it still has that uid: a template that a
+// concurrent caller created under the same name since is kept, and Substrate
+// answers Aborted. An empty uid sends no precondition. A missing template is
+// ErrNotFound.
 func (c *Client) DeleteActorTemplate(ctx context.Context, atespace, name, uid string) error {
 	req := &ateapipb.DeleteActorTemplateRequest{
 		ActorTemplate: c.ref(atespace, name),
-		Options:       &ateapipb.DeleteOptions{Uid: uid},
+	}
+	if uid != "" {
+		req.Options = &ateapipb.DeleteOptions{Uid: uid}
 	}
 	if _, err := c.control.DeleteActorTemplate(ctx, req); err != nil {
 		return fmt.Errorf("ate: deleting template %q: %w", name, wrapGRPCError(err))

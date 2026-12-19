@@ -495,6 +495,44 @@ func TestRunStreamFailureAtWindowEndIsNotWindowEnd(t *testing.T) {
 	}
 }
 
+// RS-14: Process.Wait follows with the same attempt as Run. A server failure
+// that arrives as the output window ends is that failure, not a window end:
+// PermissionDenied returns with one open, and Unavailable reopens once.
+func TestWaitStreamFailureAtWindowEndIsNotWindowEnd(t *testing.T) {
+	holdFailure := func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+		cs, err := streamer(ctx, desc, cc, method, opts...)
+		return failureAfterCancel{cs, ctx}, err
+	}
+	for _, tc := range []struct {
+		code codes.Code
+		reqs int
+	}{
+		{code: codes.PermissionDenied, reqs: 1},
+		{code: codes.Unavailable, reqs: 2},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			f := &fakeProcesses{script: []outputAttempt{
+				stdoutThen("a", outputEnd{Code: tc.code, Message: "at the window end"}),
+				exitWith("", 0),
+			}}
+			c := newFakeProcessClient(t, f, env.ClientOptions{
+				DialOptions: []grpc.DialOption{grpc.WithStreamInterceptor(holdFailure)},
+			})
+			env.SetOutputWindowForTest(c, 10*time.Millisecond)
+			_, err := c.Env("ate-env", "e1").Process("p1").Wait(t.Context())
+			if tc.reqs == 1 && status.Code(err) != tc.code {
+				t.Fatalf("Wait = %v, want %v", err, tc.code)
+			}
+			if tc.reqs > 1 && err != nil {
+				t.Fatalf("Wait = %v, want the reopen to succeed", err)
+			}
+			if _, reqs := f.snapshot(); len(reqs) != tc.reqs {
+				t.Fatalf("%d output requests, want %d", len(reqs), tc.reqs)
+			}
+		})
+	}
+}
+
 // failureAfterCancel returns a failed RecvMsg only once ctx, the context
 // the stream was opened with, has ended.
 type failureAfterCancel struct {

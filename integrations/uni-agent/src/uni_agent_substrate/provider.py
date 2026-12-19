@@ -33,7 +33,9 @@ Config (``sandbox_kwargs`` in the task config, all optional):
                    ``$ATE_ENV_IMAGE_DIGESTS``); images already pinned pass through
   actor_prefix     environment id prefix (default ``ua``)
   stream_window_s  max seconds one output stream stays open (default 240)
-  auth_token_env   env var holding a bearer token for ate-env-api (default ``SUBSTRATE_ENV_AUTH_TOKEN``, the repo's name)
+  auth_token_env   env var holding a bearer token for ate-env-api (default ``SUBSTRATE_ENV_AUTH_TOKEN``;
+                   with the default name, also resolves ``SUBSTRATE_ENV_AUTH_TOKEN_FILE`` via
+                   ``ate_env_rl.resolve_auth_token_source``)
 """
 
 from __future__ import annotations
@@ -54,7 +56,7 @@ import weakref
 from pathlib import Path
 from typing import Any, NoReturn
 
-from ate_env_rl import Client, Env
+from ate_env_rl import Client, Env, resolve_auth_token_source
 from ate_env_rl.errors import (
     START_FAILURE_CRASHED,
     CommandStartError,
@@ -82,6 +84,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_ENDPOINT = "ate-env-api.ate-env.svc:7777"
 DEFAULT_ATESPACE = "ate-env"
+DEFAULT_AUTH_TOKEN_ENV = "SUBSTRATE_ENV_AUTH_TOKEN"
 _ALIVE = {
     EnvironmentStatus.RESUMING,
     EnvironmentStatus.RUNNING,
@@ -93,20 +96,43 @@ _ALIVE = {
 _STREAM_RETRIES = 3
 _PROBE_TIMEOUT_S = 10.0
 
-# One client per (event loop, endpoint, token): uni-agent runs tasks in Ray task processes, each with
-# its own loop, and grpc.aio channels are bound to a loop. Keyed on the loop object itself (weakly) so
-# a garbage-collected loop takes its clients with it instead of leaving a closed client under a reused id.
-_CLIENTS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, str], Client]] = weakref.WeakKeyDictionary()
+# One client per (event loop, endpoint, token, token_file): uni-agent runs tasks in Ray task
+# processes, each with its own loop, and grpc.aio channels are bound to a loop. Keyed on the loop
+# object itself (weakly) so a garbage-collected loop takes its clients with it instead of leaving a
+# closed client under a reused id.
+_CLIENTS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[str, str, str | None], Client]
+] = weakref.WeakKeyDictionary()
 
 
-def _client_for(endpoint: str, token: str | None) -> Client:
-    per_loop = _CLIENTS.setdefault(asyncio.get_running_loop(), {})
-    key = (endpoint, token or "")
-    client = per_loop.get(key)
-    if client is None:
-        # "" keeps Client from reading SUBSTRATE_ENV_AUTH_TOKEN when auth_token_env names another variable.
+def _validate_auth_args(token: str | None, token_file: str | None) -> str | None:
+    if token is not None and token_file is not None:
+        raise ValueError("ate_env_rl: pass either token or token_file, not both")
+    if token_file is None:
+        return None
+    if not isinstance(token_file, str):
+        raise TypeError(f"ate_env_rl: token_file must be a str, not {type(token_file).__name__}")
+    if type(token_file) is not str:
+        token_file = str.__str__(token_file)
+    if not token_file:
+        raise ValueError("ate_env_rl: token_file must not be empty")
+    return token_file
+
+
+def _client_for(endpoint: str, token: str | None, token_file: str | None = None) -> Client:
+    token_file = _validate_auth_args(token, token_file)
+    loop = asyncio.get_running_loop()
+    per_loop = _CLIENTS.get(loop)
+    key = (endpoint, token or "", token_file)
+    if per_loop is not None and key in per_loop:
+        return per_loop[key]
+    if token_file is not None:
+        client = Client(endpoint, auth_token_file=token_file)
+    else:
+        # "" keeps Client from reading SUBSTRATE_ENV_AUTH_TOKEN or SUBSTRATE_ENV_AUTH_TOKEN_FILE
+        # when auth_token_env names another variable.
         client = Client(endpoint, auth_token=token or "")
-        per_loop[key] = client
+    _CLIENTS.setdefault(loop, {})[key] = client
     return client
 
 
@@ -244,13 +270,14 @@ class _SandboxCoordinator:
 
     def __init__(self, limit: int, lease_s: float, endpoint: str = "", atespace: str = DEFAULT_ATESPACE,
                  token: str | None = None, recheck_s: float = 5.0, sweep_s: float = 60.0,
-                 delete_timeout_s: float = 30.0) -> None:
+                 delete_timeout_s: float = 30.0, *, token_file: str | None = None) -> None:
+        token_file = _validate_auth_args(token, token_file)
         self._limit = int(limit)
         self._lease = float(lease_s)
         self._recheck = float(recheck_s)
         self._sweep_s = float(sweep_s)
         self._delete_timeout = float(delete_timeout_s)
-        self._endpoint, self._atespace, self._token = endpoint, atespace, token
+        self._endpoint, self._atespace, self._token, self._token_file = endpoint, atespace, token, token_file
         self._held: dict[str, float] = {}
         self._cond = asyncio.Condition()
         self._tracked: dict[str, float] = {}   # env id -> lease expiry
@@ -327,7 +354,10 @@ class _SandboxCoordinator:
         if not self._due:
             return 0
         if self._client is None:
-            self._client = Client(self._endpoint, auth_token=self._token or "")
+            if self._token_file is not None:
+                self._client = Client(self._endpoint, auth_token_file=self._token_file)
+            else:
+                self._client = Client(self._endpoint, auth_token=self._token or "")
         done = 0
         for env_id in list(self._due):
             try:
@@ -363,8 +393,18 @@ def _warn_no_coordinator(reason: str) -> None:  # once per process and reason
     logger.warning("sandbox coordinator unavailable (%s): the startup gate and the orphan sweep are off", reason)
 
 
-def _coordinator(prefix: str, limit: int, lease_s: float, endpoint: str, atespace: str, token: str | None):
+def _coordinator(
+    prefix: str,
+    limit: int,
+    lease_s: float,
+    endpoint: str,
+    atespace: str,
+    token: str | None,
+    *,
+    token_file: str | None = None,
+):
     """Handle to the job-wide coordinator actor, or None outside a Ray worker (then nothing is gated or swept)."""
+    token_file = _validate_auth_args(token, token_file)
     try:
         import ray
     except ImportError:
@@ -379,7 +419,7 @@ def _coordinator(prefix: str, limit: int, lease_s: float, endpoint: str, atespac
         handle = (
             ray.remote(num_cpus=0, max_concurrency=4096)(_SandboxCoordinator)
             .options(name=name, namespace="uni_agent_substrate", lifetime="detached", get_if_exists=True)
-            .remote(limit, lease_s, endpoint, atespace, token)
+            .remote(limit, lease_s, endpoint, atespace, token, token_file=token_file)
         )
         _COORDINATORS[name] = handle
     return handle
@@ -405,7 +445,7 @@ class AteEnvSandbox(Sandbox):
         start_wait_s: float = 1800.0,
         startup_concurrency: int | None = None,
         stop_retry_s: float = 120.0,
-        auth_token_env: str = "SUBSTRATE_ENV_AUTH_TOKEN",
+        auth_token_env: str = DEFAULT_AUTH_TOKEN_ENV,
         **ignored: Any,
     ) -> None:
         if not image:
@@ -425,7 +465,17 @@ class AteEnvSandbox(Sandbox):
             startup_concurrency = int(os.environ.get("SANDBOX_STARTUP_CONCURRENCY", "0") or 0)
         self.startup_concurrency = int(startup_concurrency)
         self.stop_retry_s = float(stop_retry_s)
-        self._token = os.environ.get(auth_token_env, "").strip() or None
+        self._token: str | None = None
+        self._token_file: str | None = None
+        if auth_token_env == DEFAULT_AUTH_TOKEN_ENV:
+            source = resolve_auth_token_source()
+            if source is not None:
+                if source.path is not None:
+                    self._token_file = source.path
+                else:
+                    self._token = source()
+        else:
+            self._token = os.environ.get(auth_token_env, "").strip() or None
         self._env: Env | None = None
         self.env_id: str | None = None
         self._coord: Any = None
@@ -441,8 +491,15 @@ class AteEnvSandbox(Sandbox):
 
     def _coordinator(self):
         if self._coord is None:
-            self._coord = _coordinator(self.actor_prefix, self.startup_concurrency, self.start_wait_s + 600.0,
-                                       self.endpoint, self.atespace, self._token)
+            self._coord = _coordinator(
+                self.actor_prefix,
+                self.startup_concurrency,
+                self.start_wait_s + 600.0,
+                self.endpoint,
+                self.atespace,
+                self._token,
+                token_file=self._token_file,
+            )
         return self._coord
 
     async def _registry(self, method: str, *args: Any, wait: bool = True) -> None:
@@ -485,7 +542,7 @@ class AteEnvSandbox(Sandbox):
         with a 10 s deadline outside ``start_wait_s`` to record the sandbox ``uid`` and guest boot
         ID (UA-8). Set uni-agent's ``SANDBOX_STARTUP_TIMEOUT`` to cover ``start_wait_s`` plus 10 s.
         """
-        client = _client_for(self.endpoint, self._token)
+        client = _client_for(self.endpoint, self._token, token_file=self._token_file)
         rootfs = resolve_image(self.image, self._digests)
         deadline = time.monotonic() + self.start_wait_s
         t0 = time.monotonic()

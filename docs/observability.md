@@ -92,7 +92,7 @@ A Go client's spans take the place of the `ate_env_client.*` ones, named
 `list_environments`, `suspend_environment`, `delete_environment`,
 `set_environment_time_to_live`, `fork_environment`, `set_environment_egress_policy`,
 `get_environment_egress_policy`, `check_environment_egress`, `probe_environment`, `get_server_info`, `get_image_status`,
-`ensure_image_template`, `list_placement_domains`, `warm_image`, `start_process`, `exec`, `read_file`, `write_file`), as children
+`ensure_image_template`, `list_placement_domains`, `warm_image`, `check_image_pull`, `start_process`, `exec`, `read_file`, `write_file`), as children
 of whatever span the caller's context carries.
 
 The swebench loader writes each event when its operation finishes (the
@@ -128,9 +128,10 @@ ateapi's spans of its actor RPCs do: `ate.atespace` and `ate.actor.name` on the
 environment and guest calls, with `ate.actor.uid`, `ate.actor.version`,
 `ate.template.name` and `ate.template.atespace` once `CreateEnvironment`,
 `GetEnvironment`, or `ProbeEnvironment` has the actor; `ate.atespace` on `ListEnvironments`; and
-`ate.atespace`, `ate.template.name` and `ate.template.atespace` on the image
-and warm calls, naming the derived template once it is known, and on a
-`ListPlacementDomains` that names a template or an atespace. A name Substrate
+`ate.atespace`, `ate.template.name` and `ate.template.atespace` on the image,
+warm, and `CheckImagePull` calls (naming the derived template on image and warm
+calls once it is known), and on a `ListPlacementDomains` that names a template
+or an atespace. A name Substrate
 would refuse (over 63 characters, or not a lowercase DNS label) goes in no
 `ate.*` attribute. They carry no caller identity: callers share one token. The
 span status of a call that fails with `Unknown`, `DeadlineExceeded`,

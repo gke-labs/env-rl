@@ -20,6 +20,7 @@ import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from .._preflight_checks import PullTarget
 from ..config import FLEET_OWNER_LABEL, FLEET_RUN_ID_LABEL, validate_time_to_live_s
 from ..errors import PreflightError, SandboxStartError
 from ..telemetry import metrics
@@ -47,9 +48,11 @@ class MockBackendDriver(BackendDriver):
         fail_acquire: bool = False,
         *,
         time_to_live_s: float | None = None,
+        fail_pull: bool = False,
     ):
         self.fail_preflight = fail_preflight
         self.fail_acquire = fail_acquire
+        self.fail_pull = fail_pull
         self._time_to_live_s = validate_time_to_live_s(time_to_live_s, allow_none=True)
         self.templates: dict[str, EnvironmentSpec] = {}
         # Keyed by template, (template, image), or (template, image, policy
@@ -105,6 +108,22 @@ class MockBackendDriver(BackendDriver):
         """The mock serves every image and has room: each check is ok."""
         checks = [PreflightCheck(f"image:{image}", "ok", "mock") for image in images]
         return [*checks, PreflightCheck("placement", "ok", "mock")]
+
+    def preflight_pull_checks(self, targets: Sequence[PullTarget]) -> list[PreflightCheck]:
+        """Optional pull-check hook for ``preflight_report(check_pull=True)`` (FL-108)."""
+        if self.fail_pull:
+            return [
+                PreflightCheck(t.name, "failed", f"mock pull check failed for {t.image}")
+                for t in targets
+            ]
+        return [
+            PreflightCheck(
+                t.name,
+                "ok",
+                f"mock probed {t.image} (note: an already-cached digest on the node skips the registry)",
+            )
+            for t in targets
+        ]
 
     def preflight(self) -> None:
         if self.fail_preflight:

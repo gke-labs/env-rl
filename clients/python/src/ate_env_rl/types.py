@@ -33,12 +33,14 @@ from .errors import SandboxProtocolError
 __all__ = [
     "EnvironmentStatus",
     "GuestProbe",
+    "PullCheckStatus",
     "SuspendMode",
     "ProcessState",
     "Signal",
     "Template",
     "EnvironmentInfo",
     "ProbeResult",
+    "PullCheckResult",
     "EgressPolicy",
     "EgressRule",
     "EgressHostCheck",
@@ -88,6 +90,16 @@ class GuestProbe(enum.IntEnum):
     NOT_PROBED = env_pb2.GUEST_PROBE_NOT_PROBED
     REACHABLE = env_pb2.GUEST_PROBE_REACHABLE
     UNREACHABLE = env_pb2.GUEST_PROBE_UNREACHABLE
+
+
+class PullCheckStatus(enum.IntEnum):
+    """Outcome of ``Client.check_image_pull()`` (ateenv.v1alpha.PullCheckStatus)."""
+
+    UNSPECIFIED = env_pb2.PULL_CHECK_STATUS_UNSPECIFIED
+    OK = env_pb2.PULL_CHECK_STATUS_OK
+    DENIED = env_pb2.PULL_CHECK_STATUS_DENIED
+    NOT_FOUND = env_pb2.PULL_CHECK_STATUS_NOT_FOUND
+    ERROR = env_pb2.PULL_CHECK_STATUS_ERROR
 
 
 class SuspendMode(enum.IntEnum):
@@ -427,9 +439,11 @@ PreflightStatus = Literal["ok", "failed", "skipped"]
 class PreflightCheck:
     """One check of ``preflight_report()`` (FL-1).
 
-    ``name`` is ``connectivity``, ``placement``, or ``image:<image>``.
-    ``status`` is ``ok``, ``failed``, or ``skipped`` (the server lacks the
-    RPC, or the connectivity check failed); ``detail`` says what was seen.
+    ``name`` is ``connectivity``, ``placement``, ``image:<image>``,
+    ``labels``, ``time_to_live``, ``disk`` / ``disk:*``, or ``pull`` /
+    ``pull:*``. ``status`` is ``ok``, ``failed``, or ``skipped`` (the server
+    lacks the RPC, or the connectivity check failed); ``detail`` says what
+    was seen.
     """
 
     name: str
@@ -482,7 +496,8 @@ class PlacementDomain:
     ``selector`` is the labels the pool's workers carry: a ``worker_selector``
     equal to them keeps an environment in the pool. ``nodes`` and ``workers``
     count the active ones; ``node_slots`` is the environments one node runs
-    at once, 0 when unknown.
+    at once, 0 when unknown. ``node_cache_bytes`` is usable unpacked
+    image-cache bytes per node, 0 when unknown or unreported by the server.
 
     An ``ImagePlacement`` plan's domains are this type too: the plan file
     carries ``name``, ``selector``, ``nodes`` and ``node_slots``, and
@@ -496,6 +511,24 @@ class PlacementDomain:
     nodes: int = 0
     workers: int = 0
     node_slots: int = 0
+    node_cache_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class PullCheckResult:
+    """Result of ``Client.check_image_pull()`` (ateenv.v1alpha.CheckImagePullResponse).
+
+    ``duration`` is elapsed seconds (matching ``WarmProbe.duration``).
+    ``undeleted_actor`` and ``undeleted_template`` are non-empty only when
+    cleanup left a probe resource behind.
+    """
+
+    status: PullCheckStatus
+    detail: str = ""
+    node: str = ""
+    duration: float = 0.0
+    undeleted_actor: str = ""
+    undeleted_template: str = ""
 
 
 @dataclass(frozen=True)
@@ -516,8 +549,8 @@ class WarmImageCoverage:
     ``complete`` is True when ``nodes`` reached ``wanted``; ``error`` is the
     last probe error when the call stopped short. ``undeleted_probes`` are the
     probe environments the server could not delete (the delete failed after
-    its retries, or the probe ended CRASHED, which Substrate cannot delete
-    today): ids in the call's atespace, for the caller to sweep with
+    its retries, or an older control plane refused deleting a CRASHED probe):
+    ids in the call's atespace, for the caller to sweep with
     ``delete()``. ``waited`` is the time, in seconds, the rounds waited for
     probe slots on the worker selector held by other ``warm_image`` calls.
     """
@@ -1005,6 +1038,22 @@ def _placement_domain_from_pb(pb: env_pb2.PlacementDomain) -> PlacementDomain:
         nodes=pb.nodes,
         workers=pb.workers,
         node_slots=pb.node_slots,
+        node_cache_bytes=pb.node_cache_bytes,
+    )
+
+
+def _pull_check_result_from_pb(pb: env_pb2.CheckImagePullResponse) -> PullCheckResult:
+    try:
+        status = PullCheckStatus(pb.status)
+    except ValueError:
+        status = PullCheckStatus.UNSPECIFIED
+    return PullCheckResult(
+        status=status,
+        detail=pb.detail,
+        node=pb.node,
+        duration=pb.duration.ToTimedelta().total_seconds() if pb.HasField("duration") else 0.0,
+        undeleted_actor=pb.undeleted_actor,
+        undeleted_template=pb.undeleted_template,
     )
 
 

@@ -121,8 +121,8 @@ from inside the environment).
   warming (`server-info`, `newServerInfoCommand`; `image-status`, `newImageStatusCommand`;
   `placement-domains`, `newPlacementDomainsCommand`; `warm-image`, `newWarmImageCommand`), `shell`,
   `read`/`write`, and `ate-env manifest` (`--environment-metadata`, `--network-policy`,
-  `--port-proxy-host-suffix`, `--pod-monitoring`, `template --add-capability`, `reporter`,
-  `collector`).
+  `--port-proxy-host-suffix`, `--pod-monitoring`, `template --add-capability`,
+  `template --snapshot-fidelity`, `template --golden-snapshot`, `reporter`, `collector`).
 - **`cmd/ate-env-reporter`**: Daemon (`internal/reporter`) writing cluster fleet inventory snapshots
   (`internal/inventory`) on an interval to a bucket or directory, with optional tick spans
   (`-enable-tracing`) and tick durations (`-metrics-listen-addr`).
@@ -183,7 +183,7 @@ sequenceDiagram
   API->>ATE: GetActorTemplate(atespace, derived_name)
   alt Derived template exists
     Note over API: Return FailedPrecondition if digest mismatches (sameImageDigest)
-    Note over API,Control: recreateFailedImageTemplate if golden snapshot failed >= failedTemplateRecreateAfter and unused
+    Note over API,Control: recreateFailedImageTemplate if golden snapshot failed >= failedTemplateRecreateAfter (or at once for another repository not yet failed in that window) and unused
   else Derived template missing (ErrNotFound)
     API->>ATE: GetActorTemplate(atespace, base)
     Note over API,ATE: Returns FailedPrecondition if base template missing
@@ -207,7 +207,11 @@ Key non-obvious points:
   [known limitations](plans/ate-env-api/acceptance-criteria.md#known-limitations)).
   `ensureImageTemplate` also takes the write lock and calls `recreateFailedImageTemplate` when a
   golden bake failed at least `failedTemplateRecreateAfter` (10m) ago, recreating at zero
-  `templateUsers`. `GetImageStatus` reads only.
+  `templateUsers`. A failed template is due at once when the request names its digest from another
+  repository than the one it runs (compared without tag or digest) and that repository has not
+  already failed on this replica within `failedTemplateRecreateAfter` (`recreateDue`): the bake may
+  have failed on a repository the nodes can't reach, and the derived name keeps only the digest.
+  `GetImageStatus` reads only.
 - When the derived template is missing, `getOrCreateImageTemplate` reads the base template, failing
   with `codes.FailedPrecondition` if missing or `codes.InvalidArgument` if `DeriveImageTemplate`
   finds neither free `"guest"`/`GuestMountPath` (`/ate`) (`checkGuestSlotFree`) nor one

@@ -502,6 +502,11 @@ func TestServerSpansCarryTemplateIdentity(t *testing.T) {
 		return err
 	})
 	wantNames(t, "ListPlacementDomains (all)", got, nil)
+	got = st.call(envService+"CheckImagePull", func() error {
+		_, err := te.envClient.CheckImagePull(ctx, &ateenvv1alpha.CheckImagePullRequest{RootfsImage: testRootfsImage})
+		return err
+	})
+	wantNames(t, "CheckImagePull", got, base)
 
 	// A create whose image template cannot be derived keeps the base.
 	got = st.call(envService+"CreateEnvironment", func() error {

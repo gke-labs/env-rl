@@ -84,6 +84,7 @@ class FakeAteEnv:
     wakes: int = 0
     proxied: list[dict] = field(default_factory=list)
     received: list[dict] = field(default_factory=list)  # each request as the proxy got it
+    grpc_auth: list[tuple[str, list[str]]] = field(default_factory=list)
     client_subjects: list[dict] = field(default_factory=list)  # client certificates, with client_ca
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -390,6 +391,20 @@ class _QuietServer(ThreadingHTTPServer):
         pass  # a failed TLS handshake is a test's expected outcome
 
 
+class _RecordGrpcAuthInterceptor(grpc.aio.ServerInterceptor):
+    def __init__(self, state: FakeAteEnv) -> None:
+        self._state = state
+
+    async def intercept_service(self, continuation, handler_call_details):
+        vals = [
+            v
+            for k, v in (handler_call_details.invocation_metadata or ())
+            if k == "authorization"
+        ]
+        self._state.grpc_auth.append((handler_call_details.method, vals))
+        return await continuation(handler_call_details)
+
+
 @contextlib.contextmanager
 def serve(
     state: FakeAteEnv | None = None,
@@ -410,7 +425,7 @@ def serve(
     runner = LoopRunner(name="fake-ate-env")
 
     async def start():
-        server = grpc.aio.server()
+        server = grpc.aio.server(interceptors=[_RecordGrpcAuthInterceptor(state)])
         env_pb2_grpc.add_EnvironmentServiceServicer_to_server(FakeEnvironmentService(state), server)
         if tls is None:
             port = server.add_insecure_port("127.0.0.1:0")

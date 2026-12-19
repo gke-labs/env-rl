@@ -58,6 +58,14 @@ class GoldenSnapshotState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     GOLDEN_SNAPSHOT_STATE_PENDING: _ClassVar[GoldenSnapshotState]
     GOLDEN_SNAPSHOT_STATE_READY: _ClassVar[GoldenSnapshotState]
     GOLDEN_SNAPSHOT_STATE_FAILED: _ClassVar[GoldenSnapshotState]
+
+class PullCheckStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    PULL_CHECK_STATUS_UNSPECIFIED: _ClassVar[PullCheckStatus]
+    PULL_CHECK_STATUS_OK: _ClassVar[PullCheckStatus]
+    PULL_CHECK_STATUS_DENIED: _ClassVar[PullCheckStatus]
+    PULL_CHECK_STATUS_NOT_FOUND: _ClassVar[PullCheckStatus]
+    PULL_CHECK_STATUS_ERROR: _ClassVar[PullCheckStatus]
 ENVIRONMENT_STATUS_UNSPECIFIED: EnvironmentStatus
 ENVIRONMENT_STATUS_RESUMING: EnvironmentStatus
 ENVIRONMENT_STATUS_RUNNING: EnvironmentStatus
@@ -79,6 +87,11 @@ GOLDEN_SNAPSHOT_STATE_NONE: GoldenSnapshotState
 GOLDEN_SNAPSHOT_STATE_PENDING: GoldenSnapshotState
 GOLDEN_SNAPSHOT_STATE_READY: GoldenSnapshotState
 GOLDEN_SNAPSHOT_STATE_FAILED: GoldenSnapshotState
+PULL_CHECK_STATUS_UNSPECIFIED: PullCheckStatus
+PULL_CHECK_STATUS_OK: PullCheckStatus
+PULL_CHECK_STATUS_DENIED: PullCheckStatus
+PULL_CHECK_STATUS_NOT_FOUND: PullCheckStatus
+PULL_CHECK_STATUS_ERROR: PullCheckStatus
 
 class Template(_message.Message):
     __slots__ = ("name", "atespace")
@@ -497,7 +510,7 @@ class ListPlacementDomainsRequest(_message.Message):
     def __init__(self, template: _Optional[_Union[Template, _Mapping]] = ..., atespace: _Optional[str] = ...) -> None: ...
 
 class PlacementDomain(_message.Message):
-    __slots__ = ("name", "worker_namespace", "selector", "nodes", "workers", "node_slots")
+    __slots__ = ("name", "worker_namespace", "selector", "nodes", "workers", "node_slots", "node_cache_bytes")
     class SelectorEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -511,13 +524,15 @@ class PlacementDomain(_message.Message):
     NODES_FIELD_NUMBER: _ClassVar[int]
     WORKERS_FIELD_NUMBER: _ClassVar[int]
     NODE_SLOTS_FIELD_NUMBER: _ClassVar[int]
+    NODE_CACHE_BYTES_FIELD_NUMBER: _ClassVar[int]
     name: str
     worker_namespace: str
     selector: _containers.ScalarMap[str, str]
     nodes: int
     workers: int
     node_slots: int
-    def __init__(self, name: _Optional[str] = ..., worker_namespace: _Optional[str] = ..., selector: _Optional[_Mapping[str, str]] = ..., nodes: _Optional[int] = ..., workers: _Optional[int] = ..., node_slots: _Optional[int] = ...) -> None: ...
+    node_cache_bytes: int
+    def __init__(self, name: _Optional[str] = ..., worker_namespace: _Optional[str] = ..., selector: _Optional[_Mapping[str, str]] = ..., nodes: _Optional[int] = ..., workers: _Optional[int] = ..., node_slots: _Optional[int] = ..., node_cache_bytes: _Optional[int] = ...) -> None: ...
 
 class ListPlacementDomainsResponse(_message.Message):
     __slots__ = ("domains",)
@@ -597,3 +612,40 @@ class WarmImageCoverage(_message.Message):
     undeleted_probes: _containers.RepeatedScalarFieldContainer[str]
     waited: _duration_pb2.Duration
     def __init__(self, nodes: _Optional[_Iterable[str]] = ..., wanted: _Optional[int] = ..., probes: _Optional[int] = ..., failed: _Optional[int] = ..., rounds: _Optional[int] = ..., complete: _Optional[bool] = ..., error: _Optional[str] = ..., undeleted_probes: _Optional[_Iterable[str]] = ..., waited: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+
+class CheckImagePullRequest(_message.Message):
+    __slots__ = ("rootfs_image", "template", "atespace", "worker_selector", "probe_timeout")
+    class WorkerSelectorEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    ROOTFS_IMAGE_FIELD_NUMBER: _ClassVar[int]
+    TEMPLATE_FIELD_NUMBER: _ClassVar[int]
+    ATESPACE_FIELD_NUMBER: _ClassVar[int]
+    WORKER_SELECTOR_FIELD_NUMBER: _ClassVar[int]
+    PROBE_TIMEOUT_FIELD_NUMBER: _ClassVar[int]
+    rootfs_image: str
+    template: Template
+    atespace: str
+    worker_selector: _containers.ScalarMap[str, str]
+    probe_timeout: _duration_pb2.Duration
+    def __init__(self, rootfs_image: _Optional[str] = ..., template: _Optional[_Union[Template, _Mapping]] = ..., atespace: _Optional[str] = ..., worker_selector: _Optional[_Mapping[str, str]] = ..., probe_timeout: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+
+class CheckImagePullResponse(_message.Message):
+    __slots__ = ("status", "detail", "node", "duration", "undeleted_actor", "undeleted_template")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    DETAIL_FIELD_NUMBER: _ClassVar[int]
+    NODE_FIELD_NUMBER: _ClassVar[int]
+    DURATION_FIELD_NUMBER: _ClassVar[int]
+    UNDELETED_ACTOR_FIELD_NUMBER: _ClassVar[int]
+    UNDELETED_TEMPLATE_FIELD_NUMBER: _ClassVar[int]
+    status: PullCheckStatus
+    detail: str
+    node: str
+    duration: _duration_pb2.Duration
+    undeleted_actor: str
+    undeleted_template: str
+    def __init__(self, status: _Optional[_Union[PullCheckStatus, str]] = ..., detail: _Optional[str] = ..., node: _Optional[str] = ..., duration: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., undeleted_actor: _Optional[str] = ..., undeleted_template: _Optional[str] = ...) -> None: ...

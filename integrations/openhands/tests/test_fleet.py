@@ -240,3 +240,178 @@ def test_defaults_come_from_the_handle_and_yield_to_kwargs():
     assert _defaults_from_handle(no_token) == {"atespace": "team-a"}
     bare = SimpleNamespace(sandbox_id="sb-2", data_plane=None, backend=None)
     assert _defaults_from_handle(bare) == {}
+
+
+def test_oh40_defaults_from_handle_forwards_token_file_and_empty_opt_out(stack, tmp_path, monkeypatch):
+    """OH-40: _defaults_from_handle forwards auth_token_file and explicit '' opt-out."""
+    file_handle = SimpleNamespace(
+        sandbox_id="sb-f",
+        data_plane=SimpleNamespace(address="api:7777"),
+        backend=SimpleNamespace(atespace="team-a", auth_token=None, auth_token_file="/var/run/tok"),
+    )
+    assert _defaults_from_handle(file_handle) == {
+        "api_url": "api:7777",
+        "atespace": "team-a",
+        "api_token_file": "/var/run/tok",
+    }
+
+    opt_out_handle = SimpleNamespace(
+        sandbox_id="sb-empty",
+        data_plane=None,
+        backend=SimpleNamespace(atespace="team-a", auth_token="", auth_token_file=None),
+    )
+    assert _defaults_from_handle(opt_out_handle) == {"atespace": "team-a", "api_token": ""}
+
+    neither_handle = SimpleNamespace(
+        sandbox_id="sb-none",
+        data_plane=None,
+        backend=SimpleNamespace(atespace="team-a", auth_token=None, auth_token_file=None),
+    )
+    assert _defaults_from_handle(neither_handle) == {"atespace": "team-a"}
+
+    # Live check: file-backed fleet authenticates via api_token_file; '' opt-out overrides ambient env.
+    api_url, state = stack
+    tok_file = tmp_path / "fleet-tok"
+    tok_file.write_text("file-caller-tok\n", encoding="utf-8")
+    state.api_token = "file-caller-tok"
+    fleet = _RegisteringFleet(state)
+    fleet.backend.auth_token = None
+    fleet.backend.auth_token_file = str(tok_file)
+    try:
+        with make_fleet_workspace(fleet, TASK, **kw(api_url, state, tmp_path / "f1")) as ws:
+            assert ws.api_token_file == str(tok_file)
+            assert ws.api_token is None
+            assert ws.execute_command("echo ok", timeout=30).stdout.strip() == "ok"
+
+        # Empty-string fleet opt-out blocks ambient SUBSTRATE_ENV_AUTH_TOKEN_FILE.
+        state.api_token = None
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tmp_path / "missing-ambient"))
+        fleet.backend.auth_token = ""
+        fleet.backend.auth_token_file = None
+        with make_fleet_workspace(fleet, Task(id="t2", image=IMAGE),
+                                  **kw(api_url, state, tmp_path / "f2")) as ws:
+            assert ws.api_token == ""
+            assert ws.api_token_file is None
+            assert ws.proxy_headers() == {}
+    finally:
+        state.api_token = None
+
+
+def test_oh40_workspace_adapters_override_handle_auth_without_conflict(stack, tmp_path):
+    """OH-40: Passing api_token or api_token_file drops both handle auth defaults cleanly."""
+    api_url, state = stack
+    tok_file = tmp_path / "tok"
+    tok_file.write_text("file-tok\n", encoding="utf-8")
+    fleet = _RegisteringFleet(state)
+    try:
+        # 1) File-backed fleet overridden by api_token="..." (both adapters).
+        state.api_token = "override-tok"
+        fleet.backend.auth_token = None
+        fleet.backend.auth_token_file = str(tok_file)
+        handle = fleet.acquire(TASK)
+        try:
+            ws = make_handle_workspace(
+                handle, **kw(api_url, state, tmp_path / "h1", api_token="override-tok")
+            )
+            try:
+                assert ws.api_token == "override-tok"
+                assert ws.api_token_file is None
+                assert ws.execute_command("echo h1", timeout=30).stdout.strip() == "h1"
+            finally:
+                ws.cleanup()
+        finally:
+            fleet.release(handle)
+
+        with make_fleet_workspace(
+            fleet, Task(id="t2", image=IMAGE),
+            **kw(api_url, state, tmp_path / "f1", api_token="override-tok"),
+        ) as ws:
+            assert ws.api_token == "override-tok"
+            assert ws.api_token_file is None
+
+        # 2) Static-token fleet overridden by api_token_file=tok_file (both adapters).
+        state.api_token = "file-tok"
+        fleet.backend.auth_token = "old-static-tok"
+        fleet.backend.auth_token_file = None
+        handle = fleet.acquire(Task(id="t3", image=IMAGE))
+        try:
+            ws = make_handle_workspace(
+                handle, **kw(api_url, state, tmp_path / "h2", api_token_file=tok_file)
+            )
+            try:
+                assert ws.api_token is None
+                assert ws.api_token_file == str(tok_file)
+                assert ws.execute_command("echo h2", timeout=30).stdout.strip() == "h2"
+            finally:
+                ws.cleanup()
+        finally:
+            fleet.release(handle)
+
+        with make_fleet_workspace(
+            fleet, Task(id="t4", image=IMAGE),
+            **kw(api_url, state, tmp_path / "f2", api_token_file=tok_file),
+        ) as ws:
+            assert ws.api_token is None
+            assert ws.api_token_file == str(tok_file)
+
+        # 3) Explicit None or "" in workspace_kwargs drops both handle defaults symmetrically
+        #    for both static-token and file-backed fleets, across both adapters.
+        state.api_token = None
+        for backend_tok, backend_file in (
+            ("old-static-tok", None),
+            (None, str(tok_file)),
+        ):
+            fleet.backend.auth_token = backend_tok
+            fleet.backend.auth_token_file = backend_file
+            for override_kw in ({"api_token": None}, {"api_token": ""}, {"api_token_file": None}):
+                handle = fleet.acquire(Task(id="t5", image=IMAGE))
+                try:
+                    ws = make_handle_workspace(
+                        handle, **kw(api_url, state, tmp_path / "h3", **override_kw)
+                    )
+                    try:
+                        assert ws.proxy_headers() == {}
+                    finally:
+                        ws.cleanup()
+                finally:
+                    fleet.release(handle)
+                with make_fleet_workspace(
+                    fleet, Task(id="t5f", image=IMAGE),
+                    **kw(api_url, state, tmp_path / "f3", **override_kw),
+                ) as ws:
+                    assert ws.proxy_headers() == {}
+
+        # 4) Passing BOTH api_token and api_token_file as non-None in workspace_kwargs still raises ValueError.
+        handle = fleet.acquire(Task(id="t6", image=IMAGE))
+        try:
+            with pytest.raises(ValueError, match="auth_token.*auth_token_file"):
+                make_handle_workspace(
+                    handle, **kw(api_url, state, tmp_path / "h4", api_token="a", api_token_file=tok_file)
+                )
+        finally:
+            fleet.release(handle)
+        with pytest.raises(ValueError, match="auth_token.*auth_token_file"):
+            make_fleet_workspace(
+                fleet, Task(id="t7", image=IMAGE),
+                **kw(api_url, state, tmp_path / "f4", api_token="a", api_token_file=tok_file),
+            )
+
+        # 5) A failing FleetWorkspace.model_copy(update=...) must never release the live handle.
+        state.api_token = "file-tok"
+        fleet.backend.auth_token = None
+        fleet.backend.auth_token_file = str(tok_file)
+        released_before = len(fleet.released)
+        with make_fleet_workspace(
+            fleet, Task(id="t8", image=IMAGE),
+            **kw(api_url, state, tmp_path / "f5"),
+        ) as ws:
+            for deep in (False, True):
+                with pytest.raises(ValueError, match="not both"):
+                    ws.model_copy(update={"api_token": "conflict"}, deep=deep)
+                with pytest.raises(ValueError, match="api_token_file"):
+                    ws.model_copy(update={"api_token_file": b"/bad"}, deep=deep)
+            assert len(fleet.released) == released_before
+            assert ws.execute_command("echo still-owned", timeout=30).stdout.strip() == "still-owned"
+        assert len(fleet.released) == released_before + 1
+    finally:
+        state.api_token = None

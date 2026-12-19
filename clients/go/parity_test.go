@@ -699,6 +699,8 @@ func TestSpansParity(t *testing.T) {
 				_, err = c.ListPlacementDomains(ctx, &ateenvv1alpha.ListPlacementDomainsRequest{Atespace: atespace, Template: tmpl})
 			case "warm_image":
 				_, err = c.WarmImage(ctx, &ateenvv1alpha.WarmImageRequest{RootfsImage: rootfsImage, Atespace: atespace, Template: tmpl}, nil)
+			case "check_image_pull":
+				_, err = c.CheckImagePull(ctx, &ateenvv1alpha.CheckImagePullRequest{RootfsImage: rootfsImage, Atespace: atespace, Template: tmpl})
 			case "start_process":
 				_, err = e.StartProcess(ctx, &ateenvv1alpha.StartProcessRequest{Command: command})
 			case "exec":

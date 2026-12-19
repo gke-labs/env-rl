@@ -3039,3 +3039,192 @@ async def test_fl48_failed_delete_of_warm_create_after_teardown_is_not_renewed(
         clock.advance(120.0)
         await asyncio.sleep(0.02)
         assert client.ttl_calls == []
+
+
+def _ttl_thread_names() -> list[str]:
+    return [
+        t.name
+        for t in threading.enumerate()
+        if t.is_alive() and t.name in ("ate-substrate-driver-ttl", "ate-ttl-runner-stop")
+    ]
+
+
+@contextlib.asynccontextmanager
+async def _owned_ttl_driver(
+    *,
+    ttl: float = 90.0,
+    seed: int = 0,
+) -> AsyncIterator[tuple[SubstrateBackendDriver, _FakeTtlClient, _FakeClock]]:
+    clock = _FakeClock(1000.0)
+    shared_client = _FakeTtlClient(environment_store=True, clock=clock)
+    driver = clock.attach(
+        SubstrateBackendDriver(
+            api_endpoint="127.0.0.1:0",
+            clock=clock.now,
+            rng=random.Random(seed),
+            time_to_live_s=ttl,
+        )
+    )
+    driver._new_client = lambda: shared_client  # type: ignore[method-assign]
+    driver._ttl._client_factory = lambda: shared_client  # type: ignore[assignment]
+    driver._ttl_needs_lazy_check = False
+    try:
+        yield driver, shared_client, clock
+    finally:
+        shared_client.delete_fail_ids.clear()
+        shared_client.delete_gate = None
+        await driver.close_async()
+        await _wait_until(lambda: _ttl_thread_names() == [], timeout_s=5.0)
+
+
+@contextlib.asynccontextmanager
+async def _pause_loop_thread(loop: asyncio.AbstractEventLoop) -> AsyncIterator[threading.Event]:
+    entered = threading.Event()
+    release = threading.Event()
+    loop.call_soon_threadsafe(lambda: (entered.set(), release.wait(timeout=5.0)))
+    assert await asyncio.to_thread(entered.wait, 5.0)
+    try:
+        yield release
+    finally:
+        release.set()
+
+
+async def test_fl42_release_cancel_during_restore_keeps_ttl() -> None:
+    """FL-42: cancelling release_async while awaiting two-loop restore still restores TTL."""
+    async with _owned_ttl_driver() as (driver, client, clock):
+        inst = await driver.acquire_async("default-template", "run-1")
+        aid = inst.instance_id
+        runner = driver._ttl._runner
+        assert runner is not None
+
+        client.delete_fail_ids.add(aid)
+        client.delete_entered = asyncio.Event()
+        client.delete_gate = asyncio.Event()
+        rel_task = asyncio.create_task(driver.release_async(aid, recycle=False))
+        await asyncio.wait_for(client.delete_entered.wait(), timeout=2.0)
+        assert aid not in driver._ttl._entries
+
+        now = clock.now()
+        async with _pause_loop_thread(runner.loop):
+            client.delete_gate.set()
+            await _wait_until(lambda: len(driver._ttl._pending_calls) == 1)
+            rel_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await rel_task
+
+        await asyncio.to_thread(runner.run, asyncio.sleep(0))
+        await _wait_until(lambda: aid in driver._ttl._entries)
+        assert aid in driver._owned_actors
+        entry = driver._ttl._entries[aid]
+        assert entry.state == "held"
+        assert entry.run_id == "run-1"
+        assert entry.next_due_at <= now or len(client.ttl_calls) >= 1
+        assert not driver._ttl._pending_calls
+
+
+async def test_fl42_unwarm_cancel_during_restore_keeps_ttl() -> None:
+    """FL-42: cancelling unwarm_pool_async while awaiting two-loop restore still restores TTL."""
+    async with _owned_ttl_driver() as (driver, client, clock):
+        await driver.warm_pool_async("default-template", 1)
+        aid = next(iter(driver._owned_actors))
+        runner = driver._ttl._runner
+        assert runner is not None
+
+        client.delete_fail_ids.add(aid)
+        client.delete_entered = asyncio.Event()
+        client.delete_gate = asyncio.Event()
+        unwarm_task = asyncio.create_task(driver.unwarm_pool_async("default-template"))
+        await asyncio.wait_for(client.delete_entered.wait(), timeout=2.0)
+        assert aid not in driver._ttl._entries
+
+        now = clock.now()
+        async with _pause_loop_thread(runner.loop):
+            client.delete_gate.set()
+            await _wait_until(lambda: len(driver._ttl._pending_calls) == 1)
+            unwarm_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await unwarm_task
+
+        await asyncio.to_thread(runner.run, asyncio.sleep(0))
+        await _wait_until(lambda: aid in driver._ttl._entries)
+        assert aid in driver._owned_actors
+        entry = driver._ttl._entries[aid]
+        assert entry.state == "pooled"
+        assert entry.run_id is None
+        assert entry.next_due_at <= now or len(client.ttl_calls) >= 1
+        assert not driver._ttl._pending_calls
+
+
+async def test_fl42_fl45_acquire_cancel_during_warm_claim_not_found_drops_actor(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """FL-42, FL-45: cancelling acquire_async during warm-claim NotFound drops actor and counts once."""
+    caplog.set_level(logging.WARNING, logger="ate_env_rl.backend.substrate.ttl")
+    obs = Observer(ObservabilityConfig(enable_metrics=False))
+    async with _owned_ttl_driver() as (driver, client, _clock):
+        driver.observer = obs
+        with obs.run("none", backend="substrate") as report:
+            await driver.warm_pool_async("default-template", 1, run_id="run-0")
+            aid = next(iter(driver._owned_actors))
+            runner = driver._ttl._runner
+            assert runner is not None
+
+            # Expire the pooled actor on the server so warm-claim get() raises NotFoundError.
+            client.environments.pop(aid, None)
+            async with _pause_loop_thread(runner.loop):
+                acq_task = asyncio.create_task(driver.acquire_async("default-template", "run-1"))
+                await _wait_until(lambda: len(driver._ttl._pending_calls) == 1)
+                acq_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await acq_task
+                # try/finally popped _owned_actors even though acquire_async was cancelled.
+                assert aid not in driver._owned_actors
+
+            await asyncio.to_thread(runner.run, asyncio.sleep(0))
+            await _wait_until(lambda: aid not in driver._ttl._entries)
+            assert aid not in driver._owned_actors
+            assert driver._ttl._entries == {}
+            assert not driver._ttl._pending_calls
+            assert report.ttl_lost_pooled == 1
+            assert report.ttl_lost_held == 0
+            warnings = [
+                r.getMessage()
+                for r in caplog.records
+                if r.name == "ate_env_rl.backend.substrate.ttl"
+                and r.levelno == logging.WARNING
+                and "expired on the server" in r.getMessage()
+            ]
+            assert len(warnings) == 1
+            assert "warm-pool" in warnings[0].lower()
+
+
+async def test_fl48_close_async_clears_cancelled_commit_on_cancel_call() -> None:
+    """FL-48: close_async resolves and drops a queued commit_on_cancel call without reviving TTL."""
+    async with _owned_ttl_driver() as (driver, client, _clock):
+        inst = await driver.acquire_async("default-template", "run-1")
+        aid = inst.instance_id
+        runner = driver._ttl._runner
+        assert runner is not None
+
+        client.delete_fail_ids.add(aid)
+        client.delete_entered = asyncio.Event()
+        client.delete_gate = asyncio.Event()
+        rel_task = asyncio.create_task(driver.release_async(aid, recycle=False))
+        await asyncio.wait_for(client.delete_entered.wait(), timeout=2.0)
+
+        async with _pause_loop_thread(runner.loop) as release:
+            client.delete_gate.set()
+            await _wait_until(lambda: len(driver._ttl._pending_calls) == 1)
+            rel_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await rel_task
+            assert len(driver._ttl._pending_calls) == 1
+
+            close_task = asyncio.create_task(driver.close_async())
+            await _wait_until(lambda: driver._ttl._closing and driver._ttl._loop is None)
+            release.set()
+            await close_task
+
+        assert driver._ttl._entries == {}
+        assert driver._ttl._task is None
+        assert not driver._ttl._pending_calls

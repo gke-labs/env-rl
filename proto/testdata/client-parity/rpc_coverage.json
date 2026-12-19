@@ -62,5 +62,9 @@
   "WarmImage": {
     "go": "WarmImage",
     "python": "warm_image"
+  },
+  "CheckImagePull": {
+    "go": "CheckImagePull",
+    "python": "check_image_pull"
   }
 }

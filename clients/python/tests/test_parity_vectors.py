@@ -292,6 +292,7 @@ SHARED_SPAN_OPERATIONS = {
     "ensure_image_template",
     "list_placement_domains",
     "warm_image",
+    "check_image_pull",
     "start_process",
     "exec",
     "read_file",
@@ -429,6 +430,15 @@ async def test_spans_parity(v, spans, fake_stack):
         if template_atespace is not None:
             kwargs["template_atespace"] = template_atespace
         await client.warm_image(rootfs, nodes=1, **kwargs)
+    elif op == "check_image_pull":
+        kwargs = {}
+        if template is not None:
+            kwargs["template_name"] = template
+        if atespace is not None:
+            kwargs["atespace"] = atespace
+        if template_atespace is not None:
+            kwargs["template_atespace"] = template_atespace
+        await client.check_image_pull(rootfs, **kwargs)
     elif op == "start_process":
         await env.start_process(command)
     elif op == "exec":

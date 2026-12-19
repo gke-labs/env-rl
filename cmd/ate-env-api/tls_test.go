@@ -77,8 +77,11 @@ func mainCommand(ctx context.Context, t *testing.T, args []string) *exec.Cmd {
 // mainProcess is main running in a child process.
 type mainProcess struct {
 	addr string
-	mu   sync.Mutex
-	out  bytes.Buffer
+	cmd  *exec.Cmd
+	// exited is closed once the child has exited and all its output is read.
+	exited <-chan struct{}
+	mu     sync.Mutex
+	out    bytes.Buffer
 }
 
 // logs returns what the child has logged so far.
@@ -104,9 +107,9 @@ func startMain(t *testing.T, args ...string) *mainProcess {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	p := &mainProcess{}
 	listening := make(chan string, 1)
 	done := make(chan struct{})
+	p := &mainProcess{cmd: cmd, exited: done}
 	go func() {
 		defer close(done)
 		sc := bufio.NewScanner(stderr)

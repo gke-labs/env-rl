@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import FrozenInstanceError
 from datetime import timedelta
 from fractions import Fraction
 
@@ -35,6 +36,8 @@ from ate_env_rl import (
     InvalidArgumentError,
     NotFoundError,
     Ports,
+    PullCheckResult,
+    PullCheckStatus,
     RpcError,
     ServerInfo,
     SuspendMode,
@@ -67,6 +70,11 @@ def test_enum_values_match_proto():
         assert env_pb2.EnvironmentStatus.Value(f"ENVIRONMENT_STATUS_{member.name}") == member
     for member in SuspendMode:
         assert env_pb2.SuspendMode.Value(f"SUSPEND_MODE_{member.name}") == member
+    for member in PullCheckStatus:
+        assert env_pb2.PullCheckStatus.Value(f"PULL_CHECK_STATUS_{member.name}") == member
+    assert {
+        name.removeprefix("PULL_CHECK_STATUS_") for name in env_pb2.PullCheckStatus.keys()
+    } == {member.name for member in PullCheckStatus}
 
 
 async def test_create_uses_server_defaults(fake_stack):
@@ -1024,3 +1032,165 @@ async def test_round_robin_spreads_calls_across_servers():
     finally:
         for srv in servers:
             await srv.stop(None)
+
+
+async def test_ae37_check_image_pull_result(fake_stack):
+    client, fakes = fake_stack
+    img = "us-central1-docker.pkg.dev/proj/repo/img@sha256:" + "0123456789abcdef" * 4
+
+    # Default OK response plus request field forwarding (float probe_timeout).
+    res = await client.check_image_pull(
+        img,
+        template_name="custom",
+        template_atespace="t-space",
+        atespace="run-space",
+        worker_selector={"ate-env/domain": "d0"},
+        probe_timeout=45.5,
+    )
+    assert isinstance(res, PullCheckResult)
+    assert res.status is PullCheckStatus.OK
+    assert res.node == "node-1"
+    assert res.detail == ""
+    assert res.duration == pytest.approx(0.05)
+    assert res.undeleted_actor == ""
+    assert res.undeleted_template == ""
+    assert hash(res) == hash(
+        PullCheckResult(
+            status=PullCheckStatus.OK,
+            node="node-1",
+            duration=res.duration,
+        )
+    )
+    with pytest.raises(FrozenInstanceError):
+        res.node = "mutated"  # type: ignore[misc]
+
+    req = fakes.environments.pull_requests[-1]
+    assert req.rootfs_image == img
+    assert req.template.name == "custom"
+    assert req.template.atespace == "t-space"
+    assert req.atespace == "run-space"
+    assert dict(req.worker_selector) == {"ate-env/domain": "d0"}
+    assert req.probe_timeout.ToTimedelta() == timedelta(seconds=45.5)
+
+    # Failure statuses (DENIED, NOT_FOUND, ERROR), timedelta probe_timeout, and leftover fields.
+    for pb_status, want_status in (
+        (env_pb2.PULL_CHECK_STATUS_DENIED, PullCheckStatus.DENIED),
+        (env_pb2.PULL_CHECK_STATUS_NOT_FOUND, PullCheckStatus.NOT_FOUND),
+        (env_pb2.PULL_CHECK_STATUS_ERROR, PullCheckStatus.ERROR),
+    ):
+        pb_resp = env_pb2.CheckImagePullResponse(
+            status=pb_status,
+            detail=f"detail for {want_status.name}",
+            node="node-x",
+            undeleted_actor="pull-probe-0123456789abcdef",
+            undeleted_template="pull-probe-0123456789abcdef",
+        )
+        pb_resp.duration.FromTimedelta(timedelta(milliseconds=1250))
+        fakes.environments.pull_responses[img] = pb_resp
+        got = await client.check_image_pull(img, probe_timeout=timedelta(seconds=30))
+        assert got.status is want_status
+        assert got.detail == f"detail for {want_status.name}"
+        assert got.node == "node-x"
+        assert got.duration == pytest.approx(1.25)
+        assert got.undeleted_actor == "pull-probe-0123456789abcdef"
+        assert got.undeleted_template == "pull-probe-0123456789abcdef"
+        assert fakes.environments.pull_requests[-1].probe_timeout.ToTimedelta() == timedelta(seconds=30)
+
+    # Non-positive probe_timeout values are sent on the wire so the server rejects them (matching Go).
+    for non_positive, want_delta in (
+        (0, timedelta(0)),
+        (-1, timedelta(seconds=-1)),
+        (timedelta(0), timedelta(0)),
+        (timedelta(seconds=-1), timedelta(seconds=-1)),
+    ):
+        await client.check_image_pull(img, probe_timeout=non_positive)
+        assert fakes.environments.pull_requests[-1].probe_timeout.ToTimedelta() == want_delta
+
+    # Invalid probe_timeout values are rejected locally before any RPC.
+    before = len(fakes.environments.pull_requests)
+    for bad, exc_type in (
+        (True, TypeError),
+        (False, TypeError),
+        ("10", TypeError),
+        (float("inf"), ValueError),
+        (float("-inf"), ValueError),
+        (float("nan"), ValueError),
+        (1e20, ValueError),
+        (-1e20, ValueError),
+        (1e308, ValueError),
+        (10**400, ValueError),
+        (-(10**400), ValueError),
+        (1e-9, ValueError),
+        (-1e-9, ValueError),
+        (Fraction(1, 10**400), ValueError),
+        (Fraction(-1, 10**400), ValueError),
+    ):
+        with pytest.raises(exc_type, match="probe_timeout"):
+            await client.check_image_pull(img, probe_timeout=bad)  # type: ignore[arg-type]
+    assert len(fakes.environments.pull_requests) == before
+
+    # gRPC error mapping (InvalidArgument, FailedPrecondition).
+    fakes.environments.pull_fail = (grpc.StatusCode.INVALID_ARGUMENT, "bad image")
+    with pytest.raises(InvalidArgumentError, match="bad image"):
+        await client.check_image_pull(img)
+    fakes.environments.pull_fail = (grpc.StatusCode.FAILED_PRECONDITION, "no active worker")
+    with pytest.raises(FailedPreconditionError, match="no active worker"):
+        await client.check_image_pull(img)
+    fakes.environments.pull_fail = None
+
+
+async def test_ae37_check_image_pull_timeout(fake_stack):
+    client, fakes = fake_stack
+    img = "docker.io/library/python@sha256:" + "0123456789abcdef" * 4
+
+    # Invalid timeout types/values fail before any RPC.
+    for bad, exc_type in (
+        (-1.0, ValueError),
+        (timedelta(seconds=-1), ValueError),
+        (float("nan"), ValueError),
+        (True, TypeError),
+        ("10", TypeError),
+    ):
+        with pytest.raises(exc_type):
+            await client.check_image_pull(img, timeout=bad)  # type: ignore[arg-type]
+    assert fakes.environments.pull_requests == []
+
+    # Valid float and timedelta timeouts are passed as gRPC call deadlines.
+    await client.check_image_pull(img, timeout=15.0)
+    assert fakes.environments.pull_deadlines[-1] is not None
+    assert 10 < fakes.environments.pull_deadlines[-1] < 16
+
+    await client.check_image_pull(img, timeout=timedelta(seconds=20))
+    assert fakes.environments.pull_deadlines[-1] is not None
+    assert 15 < fakes.environments.pull_deadlines[-1] < 21
+
+    # None leaves no deadline on the call.
+    await client.check_image_pull(img, timeout=None)
+    assert fakes.environments.pull_deadlines[-1] is None
+
+
+async def test_ae37_check_image_pull_unimplemented(fake_stack):
+    client, fakes = fake_stack
+    img = "docker.io/library/python@sha256:" + "0123456789abcdef" * 4
+
+    # Simulated older server via fake hook.
+    fakes.environments.pull_unimplemented = True
+    with pytest.raises(RpcError) as exc_info:
+        await client.check_image_pull(img)
+    assert exc_info.value.code == grpc.StatusCode.UNIMPLEMENTED
+
+    # Bare generated servicer without CheckImagePull implemented.
+    server = grpc.aio.server()
+    env_pb2_grpc.add_EnvironmentServiceServicer_to_server(
+        env_pb2_grpc.EnvironmentServiceServicer(), server
+    )
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    old_client = Client(f"127.0.0.1:{port}")
+    try:
+        with pytest.raises(RpcError) as bare_exc:
+            await old_client.check_image_pull(img)
+        assert bare_exc.value.code == grpc.StatusCode.UNIMPLEMENTED
+    finally:
+        await old_client.close()
+        await server.stop(None)

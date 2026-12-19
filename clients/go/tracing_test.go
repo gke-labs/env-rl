@@ -468,6 +468,7 @@ func TestTracingCallerConnSpansMatchPythonClient(t *testing.T) {
 	_, _ = c.CheckEgress(t.Context(), "t-space", "traced", nil)
 	_, _ = c.Probe(t.Context(), "t-space", "traced")
 	_, _ = c.WarmImage(t.Context(), &ateenvv1alpha.WarmImageRequest{RootfsImage: "registry.example/repo@" + digest, Nodes: 1, Template: &ateenvv1alpha.Template{Name: "layered", Atespace: "t-space"}}, nil)
+	_, _ = c.CheckImagePull(t.Context(), &ateenvv1alpha.CheckImagePullRequest{RootfsImage: "registry.example/repo@" + digest, Template: &ateenvv1alpha.Template{Name: "layered", Atespace: "t-space"}})
 
 	spans := map[string][]sdktrace.ReadOnlySpan{}
 	for _, s := range rec.Ended() {
@@ -481,6 +482,7 @@ func TestTracingCallerConnSpansMatchPythonClient(t *testing.T) {
 		"get_server_info":  "GetServerInfo",
 		"get_image_status": "GetImageStatus", "ensure_image_template": "EnsureImageTemplate",
 		"list_placement_domains": "ListPlacementDomains", "warm_image": "WarmImage",
+		"check_image_pull":              "CheckImagePull",
 		"list_environments":             "ListEnvironments",
 		"set_environment_time_to_live":  "SetEnvironmentTimeToLive",
 		"set_environment_egress_policy": "SetEnvironmentEgressPolicy",
@@ -523,8 +525,9 @@ func TestTracingCallerConnSpansMatchPythonClient(t *testing.T) {
 		t.Error("get_environment records an empty ate.atespace")
 	}
 	// The template RPCs record the template they were asked about, as the
-	// Python client's image_status, list_placement_domains and warm_image do.
-	for _, op := range []string{"list_placement_domains", "warm_image"} {
+	// Python client's image_status, list_placement_domains, warm_image and
+	// check_image_pull do.
+	for _, op := range []string{"list_placement_domains", "warm_image", "check_image_pull"} {
 		a := attrs(spans[prefix+op][0])
 		if a[env.AttrTemplateName].AsString() != "layered" || a[env.AttrTemplateAtespace].AsString() != "t-space" {
 			t.Errorf("%s template attributes = %v, want ate.template.name=layered ate.template.atespace=t-space", op, a)

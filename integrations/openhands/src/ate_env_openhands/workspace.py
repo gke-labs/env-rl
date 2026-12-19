@@ -20,11 +20,12 @@ agent-server next to itself (see this package's README and ``layer/``).
 ate-env-api's port proxy forwards ``/v1alpha/atespaces/<a>/envs/<id>/ports/<p>/...``
 to that port in the environment, so the proxy URL is the workspace host: the
 SDK appends its ``/api/...`` paths to it, and ``RemoteConversation`` builds
-its event WebSocket from it. With ``api_token``, each request carries it in
-``X-Env-Authorization``, which ate-env-api checks and removes before it
+its event WebSocket from it. With a bearer token (``api_token``,
+``api_token_file``, or ``SUBSTRATE_ENV_AUTH_TOKEN*``), each request carries it
+in ``X-Env-Authorization``, which ate-env-api checks and removes before it
 forwards the request. The SDK opens the event WebSocket without extra headers
 and drops the host's query string, but keeps its user info, which the
-WebSocket client sends as ``Authorization: Basic``. Thus with ``api_token`` the
+WebSocket client sends as ``Authorization: Basic``. Thus with a bearer token the
 host carries a port capability in its user info: an HMAC of this environment
 port and an expiry, keyed with the token. ate-env-api accepts it on WebSocket
 upgrades only and never forwards it; the token itself is never in a URL. Only
@@ -58,13 +59,14 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Coroutine, Iterator, Mapping
+from collections.abc import Callable, Coroutine, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import grpc
 import httpx
 from ate_env_rl import (
+    AuthTokenSource,
     EnvError,
     EnvironmentStatus,
     GuestProbe,
@@ -74,12 +76,13 @@ from ate_env_rl import (
     SandboxLostError,
     SandboxStartError,
     SandboxUnavailableError,
+    resolve_auth_token_source,
     tls_context_from_env,
 )
 from ate_env_rl.errors import START_FAILURE_CRASHED
 from openhands.sdk.logger import get_logger
 from openhands.sdk.workspace import RemoteWorkspace
-from pydantic import Field, PrivateAttr, field_serializer
+from pydantic import Field, PrivateAttr, field_serializer, field_validator
 
 from . import _runtime
 
@@ -166,6 +169,38 @@ def _is_timeout_error(exc: BaseException) -> bool:
     return isinstance(exc, TimeoutError) or (
         isinstance(exc, RpcError) and exc.code == grpc.StatusCode.DEADLINE_EXCEEDED
     )
+
+
+def _normalize_token_file_value(value: Any, field_name: str) -> str | None:
+    """Validate and normalize a token-file field to plain ``str`` before Pydantic coercion."""
+    if value is None:
+        return None
+    if not isinstance(value, (str, os.PathLike)):
+        raise ValueError(
+            f"{field_name} must be a str or os.PathLike[str], not {type(value).__name__}"
+        )
+    try:
+        path = os.fspath(value)
+    except TypeError as exc:
+        raise ValueError(
+            f"{field_name} must be a str or os.PathLike[str], not {type(value).__name__}"
+        ) from exc
+    if not isinstance(path, str):
+        raise ValueError(
+            f"{field_name} must be a str or os.PathLike[str], not {type(value).__name__}"
+        )
+    if type(path) is not str:
+        path = str.__str__(path)
+    return path
+
+
+def _make_auth_request_hook(source: AuthTokenSource) -> Callable[[httpx.Request], None]:
+    """Build an httpx request hook capturing only ``source`` (no workspace reference cycle)."""
+
+    def _inject_proxy_auth(request: httpx.Request) -> None:
+        request.headers[ENV_AUTHORIZATION_HEADER] = f"Bearer {source()}"
+
+    return _inject_proxy_auth
 
 
 def _infra_stacks() -> dict[int, list[_InfraFrame]]:
@@ -843,13 +878,21 @@ class AteEnvWorkspace(RemoteWorkspace):
         "calls, and on port-proxy requests in X-Env-Authorization, which ate-env-api "
         "checks and removes before it forwards a request. The conversation event "
         "WebSocket carries a port capability derived from it instead (see "
-        "ws_capability_ttl); the token is never in a URL.",
+        "ws_capability_ttl); the token is never in a URL. Pass '' to opt out of "
+        "SUBSTRATE_ENV_AUTH_TOKEN and SUBSTRATE_ENV_AUTH_TOKEN_FILE.",
+    )
+    api_token_file: str | Path | None = Field(
+        default=None,
+        description="Path to a file whose trimmed content is sent as the bearer token for "
+        "ate-env-api. Reloaded on atomic replace without recreating the workspace or HTTP "
+        "client. Mutually exclusive with api_token; when both are None, falls back to "
+        "SUBSTRATE_ENV_AUTH_TOKEN or SUBSTRATE_ENV_AUTH_TOKEN_FILE.",
     )
     ws_capability_ttl: float = Field(
         default=86400.0,
         gt=0.0,
         le=MAX_CAPABILITY_TTL - CAPABILITY_CLOCK_MARGIN,
-        description="Seconds the port capability in host stays valid, with api_token. "
+        description="Seconds the port capability in host stays valid, with a bearer token. "
         "A conversation's event WebSocket keeps the capability it opened with and "
         "reconnects with it, thus a conversation that lives longer needs a longer value "
         "(at most seven days less five minutes), or a reattach after "
@@ -898,6 +941,36 @@ class AteEnvWorkspace(RemoteWorkspace):
     # (OH-29). Plain strings so model_copy(deep=True) preserves them.
     _uid: str = PrivateAttr(default="")
     _guest_boot_id: str = PrivateAttr(default="")
+    # Resolved bearer token source (OH-37): PrivateAttr so dumps and repr never expose tokens.
+    _auth_token_source: AuthTokenSource | None = PrivateAttr(default=None)
+    _resolved_token: str | None = PrivateAttr(default=None)
+    _resolved_token_file: str | None = PrivateAttr(default=None)
+
+    @field_validator("api_token_file", mode="before")
+    @classmethod
+    def _validate_api_token_file(cls, value: Any) -> str | None:
+        return _normalize_token_file_value(value, "api_token_file")
+
+    def _resolve_auth(self) -> None:
+        source = resolve_auth_token_source(
+            auth_token=self.api_token,
+            auth_token_file=self.api_token_file,
+        )
+        if source is not None and os.environ.get(_TLS_CLIENT_CERT_ENV, "").strip():
+            raise ValueError(
+                f"{_TLS_CLIENT_CERT_ENV} and bearer token auth together: ate-env-api refuses "
+                "a request with a client certificate and an API credential (caller-auth CA-14)"
+            )
+        self._auth_token_source = source
+        if source is None:
+            self._resolved_token = None
+            self._resolved_token_file = None
+        elif source.path is not None:
+            self._resolved_token = None
+            self._resolved_token_file = source.path
+        else:
+            self._resolved_token = source()
+            self._resolved_token_file = None
 
     def model_post_init(self, context: Any) -> None:
         """Create or attach the environment, wait for the agent-server, initialize."""
@@ -919,10 +992,7 @@ class AteEnvWorkspace(RemoteWorkspace):
         self._verify()
         if self.proxy_url:
             tls_context_from_env(_base_url(self.api_url))
-        if self.api_token and os.environ.get(_TLS_CLIENT_CERT_ENV, "").strip():
-            raise ValueError(
-                f"{_TLS_CLIENT_CERT_ENV} and api_token together: ate-env-api refuses a request "
-                "with a client certificate and an API credential (caller-auth CA-14)")
+        self._resolve_auth()
 
         if self.env_id is None:
             self._create()
@@ -955,6 +1025,17 @@ class AteEnvWorkspace(RemoteWorkspace):
         finally:
             self._client = client
         copy._is_copy = True
+        if update and ("api_token" in update or "api_token_file" in update):
+            if copy.api_token is not None and copy.api_token_file is not None:
+                raise ValueError(
+                    "ate_env_openhands: pass either api_token or api_token_file, not both"
+                )
+            if "api_token_file" in update:
+                normalized = _normalize_token_file_value(copy.api_token_file, "api_token_file")
+                object.__setattr__(copy, "api_token_file", normalized)
+            copy._resolve_auth()
+            if copy.env_id is not None and "host" not in update:
+                copy._set_host()
         return copy
 
     def __repr_args__(self):  # type: ignore[no-untyped-def]
@@ -968,11 +1049,12 @@ class AteEnvWorkspace(RemoteWorkspace):
         return _redact(host)
 
     def _set_host(self) -> None:
-        """Set host from the proxy URL, with a new port capability when api_token is set."""
+        """Set host from the proxy URL, with a new port capability when a bearer source is active."""
         host = self.port_url(self.server_port)
-        if self.api_token:
+        source = getattr(self, "_auth_token_source", None)
+        if source is not None:
             expiry = int(time.time() + self.ws_capability_ttl)
-            capability = port_capability(self.api_token, self.atespace, self.env_id,
+            capability = port_capability(source(), self.atespace, self.env_id,
                                          self.server_port, expiry)
             host = _with_capability(host, capability)
             _redact_capabilities_in_logs()
@@ -985,9 +1067,9 @@ class AteEnvWorkspace(RemoteWorkspace):
         conversation opened or reattached after this call uses the new
         capability for its event WebSocket. The HTTP client stays open: REST
         requests do not use the capability, thus a live conversation can still
-        send messages. No-op without ``api_token``.
+        send messages. No-op when no bearer source is active.
         """
-        if self.api_token:
+        if getattr(self, "_auth_token_source", None) is not None:
             self._set_host()
 
     @property
@@ -1007,10 +1089,12 @@ class AteEnvWorkspace(RemoteWorkspace):
         if self._client is None:
             # The SDK's client (openhands-sdk 1.55.0 RemoteWorkspace.client),
             # with the port proxy's TLS: httpx fixes verify at construction.
+            # Omit X-Env-Authorization here; the request hook below reads the
+            # live token from _auth_token_source on every outgoing request.
             self._client = httpx.Client(
                 base_url=self._rest_host,
                 timeout=httpx.Timeout(connect=10.0, read=self.read_timeout, write=10.0, pool=10.0),
-                headers=self._headers,
+                headers=super()._headers,
                 limits=httpx.Limits(max_connections=self.max_connections),
                 verify=self._verify(),
             )
@@ -1019,8 +1103,12 @@ class AteEnvWorkspace(RemoteWorkspace):
             client.base_url = httpx.URL(self._rest_host)
             client.auth = httpx.Auth()
             hooks = client.event_hooks
+            request_hooks = [*hooks.get("request", []), _strip_userinfo_from_request]
+            source = getattr(self, "_auth_token_source", None)
+            if source is not None:
+                request_hooks.append(_make_auth_request_hook(source))
             client.event_hooks = {
-                "request": [*hooks.get("request", []), _strip_userinfo_from_request],
+                "request": request_hooks,
                 "response": list(hooks.get("response", [])),
             }
             # _transport and _mounts are private httpx attributes verified on httpx 0.27-0.28.
@@ -1192,7 +1280,8 @@ class AteEnvWorkspace(RemoteWorkspace):
         ``guest_boot_id``), and finally queries ``/health`` through the port
         proxy (5 s timeout, waking a suspended workspace). Raises ``ValueError``
         when ``SUBSTRATE_ENV_TLS_*`` settings are invalid for ``proxy_url`` or
-        ``api_url``, and raises ``RuntimeError`` when called on the shared loop
+        ``api_url`` or when a file-backed bearer token fails to reload, and
+        raises ``RuntimeError`` when called on the shared loop
         thread. Falls back to ``/health`` alone on ``Unimplemented``.
         """
         verify = self._verify()
@@ -1294,14 +1383,19 @@ class AteEnvWorkspace(RemoteWorkspace):
         """Headers that authenticate a request to the port proxy itself.
 
         Add them to a request that goes to ``port_url(...)`` outside the SDK.
-        Empty when ``api_token`` is unset.
+        Empty when no bearer token source is active.
         """
-        if not self.api_token:
+        source = getattr(self, "_auth_token_source", None)
+        if source is None:
             return {}
-        return {ENV_AUTHORIZATION_HEADER: f"Bearer {self.api_token}"}
+        return {ENV_AUTHORIZATION_HEADER: f"Bearer {source()}"}
 
     def _ate(self):
-        return _runtime.client(self.api_url, self.api_token)
+        return _runtime.client(
+            self.api_url,
+            getattr(self, "_resolved_token", None),
+            token_file=getattr(self, "_resolved_token_file", None),
+        )
 
     def _call[T](self, coro: Coroutine[Any, Any, T], timeout: float = CALL_TIMEOUT) -> T:
         if _runtime.on_loop_thread():
@@ -1393,7 +1487,6 @@ class AteEnvWorkspace(RemoteWorkspace):
         """
         deadline = time.monotonic() + timeout
         url = f"{self._rest_host}/health"
-        headers = dict(self._headers)
         last = "no attempt"
         next_state_check = 0.0
         checked_at_deadline = False
@@ -1408,6 +1501,7 @@ class AteEnvWorkspace(RemoteWorkspace):
             # proxy with the state check), which the loop retries. A shorter
             # client timeout would only cut that hold short.
             budget = max(remaining, 1.0)
+            headers = dict(self._headers)
             try:
                 resp = httpx.get(url, headers=headers, verify=self._verify(),
                                  timeout=httpx.Timeout(budget, connect=min(10.0, budget)))
@@ -1426,7 +1520,7 @@ class AteEnvWorkspace(RemoteWorkspace):
                 if code in (401, 403):
                     raise PermissionError(
                         f"the port proxy refused the request for {self.atespace}/{self.env_id} "
-                        f"({last}); api_token must be ate-env-api's bearer token")
+                        f"({last}); api_token / api_token_file must provide ate-env-api's bearer token")
                 if code == 400:
                     raise ValueError(f"the port proxy rejected {url} ({last})")
                 if code == 404:
@@ -1521,7 +1615,7 @@ class AteEnvWorkspace(RemoteWorkspace):
                 # The token can change after the health wait, e.g. a rotation.
                 raise PermissionError(
                     f"the port proxy refused the request for {self.atespace}/{self.env_id} "
-                    f"({detail}); api_token must be ate-env-api's current bearer token")
+                    f"({detail}); api_token / api_token_file must provide ate-env-api's current bearer token")
             raise PermissionError(
                 f"agent-server in {self.atespace}/{self.env_id} rejected the session key "
                 f"({detail}); api_key must match the template's OH_SESSION_API_KEYS_0")
@@ -1580,7 +1674,7 @@ class AteEnvWorkspace(RemoteWorkspace):
         """Wake the environment and wait for the agent-server.
 
         Any request wakes a suspended environment; this one makes the wait
-        explicit. With ``api_token``, host gets a new port capability first
+        explicit. With an active bearer token source, host gets a new port capability first
         (``renew_ws_capability()``), thus a conversation reattached after the
         resume can open its event WebSocket however long the pause was. The
         HTTP client does not change, thus a ``RemoteConversation`` created
@@ -1589,7 +1683,7 @@ class AteEnvWorkspace(RemoteWorkspace):
         if self.env_id is None or self._deleted:
             raise RuntimeError("Cannot resume: no active environment")
         logger.info("Resuming environment %s/%s", self.atespace, self.env_id)
-        if self.api_token:
+        if getattr(self, "_auth_token_source", None) is not None:
             self._set_host()
         self._wait_for_health(timeout=self.health_check_timeout)
 

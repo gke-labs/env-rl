@@ -2411,3 +2411,252 @@ def test_ttl_observability_counters_and_report() -> None:
             )
             == 6.0
         )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["non-empty", "empty", "emptied-by-teardown"],
+)
+def test_fl49_recover_if_loop_closed_clears_pending_calls(
+    mode: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FL-49: recover_if_loop_closed resolves stale _pending_calls and _pending_teardown_futs."""
+    caplog.set_level(logging.ERROR, logger="ate_env_rl.backend.substrate.ttl")
+    clock = _FakeClock(1000.0)
+    ctrl, client, _ = _controller(clock)
+    stale_fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+    stub_td_futs: list[concurrent.futures.Future[Any]] = []
+
+    def _never_run_rcts(
+        coro: Any, _loop: asyncio.AbstractEventLoop
+    ) -> concurrent.futures.Future[Any]:
+        coro.close()
+        fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        stub_td_futs.append(fut)
+        return fut
+
+    runner1 = LoopRunner("fl49-recover-loop1")
+    loop1 = runner1.loop
+    try:
+        runner1.run(ctrl.track_async("x1", 90.0, "held", run_id="r1"))
+        if mode == "non-empty":
+            runner1.run(ctrl.track_async("x-td", 90.0, "held", run_id="r-td"))
+            td_ids = ("x-td",)
+            td_run = "r-td"
+        elif mode == "empty":
+            runner1.run(ctrl.remove_for_delete_async("x1", cancel_if_empty=True))
+            assert ctrl._entries == {}
+            td_ids = ("x-td",)
+            td_run = "r-td"
+        else:
+            # Emptied by the queued teardown itself: x1 is the only tracked actor.
+            td_ids = ("x1",)
+            td_run = "r1"
+        assert ctrl._loop is loop1
+    except BaseException:
+        runner1.stop()
+        raise
+
+    monkeypatch.setattr(_ttl_mod, "_run_coroutine_threadsafe", _never_run_rcts)
+    loop2 = asyncio.new_event_loop()
+    try:
+        async def _run_recovery() -> None:
+            td_task = asyncio.create_task(
+                ctrl.remove_for_teardown_async(list(td_ids), run_id=td_run, teardown_gen=7)
+            )
+            await _wait_until(
+                lambda: len(stub_td_futs) == 1 and bool(ctrl._pending_teardown_futs)
+            )
+            with ctrl._pending_calls_lock:
+                ctrl._pending_calls[stale_fut] = loop1
+            await asyncio.to_thread(runner1.stop)
+            assert loop1.is_closed()
+            assert not td_task.done()
+
+            ctrl.recover_if_loop_closed(asyncio.get_running_loop())
+            await asyncio.wait_for(td_task, timeout=2.0)
+
+        loop2.run_until_complete(_run_recovery())
+        assert ctrl._loop is loop2
+        assert stale_fut.done() and stale_fut.result() is None
+        assert len(stub_td_futs) == 1
+        assert stub_td_futs[0].done() and stub_td_futs[0].result() is False
+        assert not ctrl._pending_calls
+        assert not ctrl._pending_teardown_futs
+        assert ctrl._is_stale_teardown("held", td_run, 6)
+        assert not ctrl._is_stale_teardown("held", td_run, 7)
+        for aid in td_ids:
+            assert aid not in ctrl._entries
+        ttl_errors = [
+            r
+            for r in caplog.records
+            if r.name == "ate_env_rl.backend.substrate.ttl" and r.levelno >= logging.ERROR
+        ]
+        if mode == "non-empty":
+            assert len(ttl_errors) == 1
+            assert set(ctrl._entries) == {"x1"}
+            assert ctrl._task is not None and not ctrl._task.done()
+            clock.advance(30.0)
+            loop2.run_until_complete(_wait_until(lambda: {c[0] for c in client.calls} == {"x1"}))
+            assert all(c[0] != "x-td" for c in client.calls)
+        else:
+            assert ttl_errors == []
+            assert ctrl._entries == {}
+            assert ctrl._task is None
+            clock.advance(30.0)
+            loop2.run_until_complete(asyncio.sleep(0))
+            assert client.calls == []
+        loop2.run_until_complete(ctrl.close_async())
+    finally:
+        if not loop1.is_closed():
+            runner1.stop()
+        loop2.close()
+
+
+async def test_fl48_fl49_injected_close_async_resolves_pending_calls() -> None:
+    """FL-48, FL-49: injected-loop close_async resolves stale _pending_calls during _shutdown_on_loop."""
+    clock = _FakeClock(1000.0)
+    ctrl, _, _ = _controller(clock)
+    await ctrl.track_async("inj-1", 90.0, "held", run_id="r1")
+    loop = asyncio.get_running_loop()
+    assert ctrl._loop is loop
+    stale_fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+    with ctrl._pending_calls_lock:
+        ctrl._pending_calls[stale_fut] = loop
+
+    await ctrl.close_async()
+    assert stale_fut.done() and stale_fut.result() is None
+    assert not ctrl._pending_calls
+    assert ctrl._entries == {}
+    assert ctrl._task is None
+
+
+def test_fl42_commit_on_cancel_post_resolve_cancel_and_closed_caller_loop(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """FL-42: commit_on_cancel handles pre/post-deliver cancel and closed caller loop cleanly."""
+    caplog.set_level(logging.WARNING, logger="concurrent.futures")
+    caplog.set_level(logging.WARNING, logger="ate_env_rl.backend.substrate.ttl")
+    clock = _FakeClock(1000.0)
+    ctrl, _, _ = _controller(clock)
+    ctrl_loop = asyncio.new_event_loop()
+    ctrl_errors: list[dict[str, Any]] = []
+    ctrl_loop.set_exception_handler(lambda _loop, ctx: ctrl_errors.append(ctx))
+    ctrl._owns_client = True
+    ctrl._loop = ctrl_loop
+    ctrl_queue: list[tuple[Any, tuple[Any, ...]]] = []
+
+    def _capture_cst(cb: Any, *args: Any) -> None:
+        ctrl_queue.append((cb, args))
+
+    ctrl_loop.call_soon_threadsafe = _capture_cst  # type: ignore[method-assign]
+
+    def _drain_ctrl() -> None:
+        while ctrl_queue:
+            cb, args = ctrl_queue.pop(0)
+            ctrl_loop.call_soon(cb, *args)
+        ctrl_loop.run_until_complete(asyncio.sleep(0))
+
+    try:
+        # Cases 1 & 2 (pre-deliver and post-deliver cancel): controller resolves fut
+        # (result and exception); caller cancels either before _deliver runs or right
+        # after _deliver sets waiter's result/exception and before task.__wakeup runs.
+        for cancel_after_deliver in (False, True):
+            for raise_err in (False, True):
+                caplog.clear()
+                caller_loop = asyncio.new_event_loop()
+                caller_errors: list[dict[str, Any]] = []
+                caller_loop.set_exception_handler(
+                    lambda _loop, ctx, errs=caller_errors: errs.append(ctx)
+                )
+                called = 0
+
+                def _fn(should_raise: bool = raise_err) -> str:
+                    nonlocal called
+                    called += 1
+                    if should_raise:
+                        raise RuntimeError("boom")
+                    return "ok"
+
+                try:
+                    task = caller_loop.create_task(ctrl._call_on_loop(_fn, commit_on_cancel=True))
+                    caller_loop.run_until_complete(asyncio.sleep(0))
+                    assert len(ctrl_queue) == 1
+                    _drain_ctrl()
+                    assert called == 1
+                    assert not ctrl._pending_calls
+                    if cancel_after_deliver:
+                        # _drain_ctrl() already queued _deliver on caller_loop; queuing
+                        # task.cancel() behind it cancels task after _deliver sets waiter
+                        # and before task.__wakeup resumes.
+                        caller_loop.call_soon(task.cancel)
+                    else:
+                        task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        caller_loop.run_until_complete(task)
+                    caller_loop.run_until_complete(asyncio.sleep(0))
+                    del task
+                    gc.collect()
+                    assert caller_errors == []
+                    cf_records = [r for r in caplog.records if r.name == "concurrent.futures"]
+                    assert cf_records == []
+                    ttl_warnings = [
+                        r
+                        for r in caplog.records
+                        if r.name == "ate_env_rl.backend.substrate.ttl"
+                        and r.levelno == logging.WARNING
+                    ]
+                    if raise_err:
+                        assert len(ttl_warnings) == 1
+                        assert "boom" in ttl_warnings[0].getMessage()
+                    else:
+                        assert ttl_warnings == []
+                finally:
+                    caller_loop.close()
+
+        # Cases 3 & 4: caller cancels and closes caller_loop before controller resolves fut
+        # (both result and exception paths).
+        for raise_err in (False, True):
+            caplog.clear()
+            caller_loop = asyncio.new_event_loop()
+            called = 0
+
+            def _fn_closed(should_raise: bool = raise_err) -> str:
+                nonlocal called
+                called += 1
+                if should_raise:
+                    raise RuntimeError("boom-closed")
+                return "ok-closed"
+
+            task = caller_loop.create_task(ctrl._call_on_loop(_fn_closed, commit_on_cancel=True))
+            caller_loop.run_until_complete(asyncio.sleep(0))
+            assert len(ctrl_queue) == 1
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                caller_loop.run_until_complete(task)
+            caller_loop.close()
+
+            _drain_ctrl()
+            assert called == 1
+            assert not ctrl._pending_calls
+            cf_records = [r for r in caplog.records if r.name == "concurrent.futures"]
+            assert cf_records == []
+            ttl_warnings = [
+                r
+                for r in caplog.records
+                if r.name == "ate_env_rl.backend.substrate.ttl"
+                and r.levelno == logging.WARNING
+            ]
+            if raise_err:
+                assert len(ttl_warnings) == 1
+                assert "boom-closed" in ttl_warnings[0].getMessage()
+            else:
+                assert ttl_warnings == []
+        gc.collect()
+        assert ctrl_errors == []
+    finally:
+        ctrl._owns_client = False
+        ctrl._loop = None
+        ctrl_loop.close()

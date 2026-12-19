@@ -293,6 +293,16 @@ async def test_ae29_is_alive_identity(fake_stack):
     assert server.env_uids[key] != saved_uid
     assert await env.is_alive() is False
 
+    # Boot-only mismatch before any uid latches: empty uid latches guest_boot_id,
+    # and a different guest_boot_id with empty uid returns False.
+    env_boot_only = await client.create("ident-boot-only")
+    boot_only_key = ("ate-env", "ident-boot-only")
+    server.env_uids[boot_only_key] = ""
+    server.guest_boot_ids[boot_only_key] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert await env_boot_only.is_alive() is True
+    server.guest_boot_ids[boot_only_key] = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    assert await env_boot_only.is_alive() is False
+
     # Replacement after SUSPENDED: initial SUSPENDED probe records uid only
     # (empty guest_boot_id); a RUNNING probe on a replacement sandbox returns
     # False and must NOT record the replacement's guest_boot_id.
@@ -386,6 +396,79 @@ async def test_ae29_is_alive_probe_error_raises(fake_stack):
     with pytest.raises(TypeError, match="timeout"):
         await env.is_alive(timeout="bad")
     assert server.probe_calls == calls_before
+
+
+async def test_ae29_guest_reached_tracking(fake_stack):
+    """AE-29 / FL-97 / FL-98: Env._guest_reached latches on REACHABLE only when uid matches or is unset."""
+    client, fakes = fake_stack
+    server = fakes.environments
+
+    env = await client.create("guest-reached-1")
+    key = ("ate-env", "guest-reached-1")
+    orig_uid = server.env_uids[key]
+    assert env._guest_reached is False
+
+    # Suspended/NOT_PROBED latches uid without setting _guest_reached.
+    server.environments[key].status = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
+    assert await env.is_alive() is True
+    assert env._uid == orig_uid
+    assert env._guest_reached is False
+
+    # UNREACHABLE and UNSPECIFIED leave _guest_reached False.
+    server.environments[key].status = env_pb2.ENVIRONMENT_STATUS_RUNNING
+    server.probe_guest[key] = env_pb2.GUEST_PROBE_UNREACHABLE
+    assert await env.is_alive() is False
+    assert env._guest_reached is False
+    server.probe_guest[key] = env_pb2.GUEST_PROBE_UNSPECIFIED
+    assert await env.is_alive() is True
+    assert env._guest_reached is False
+
+    # REACHABLE with empty uid or mismatched uid must NOT set _guest_reached while uid is kept.
+    server.probe_guest[key] = env_pb2.GUEST_PROBE_REACHABLE
+    server.env_uids[key] = ""
+    assert await env.is_alive() is True
+    assert env._guest_reached is False
+
+    server.env_uids[key] = "uid-replacement"
+    assert await env.is_alive() is False
+    assert env._guest_reached is False
+
+    # _identity_mismatch is read-only and never modifies latched state.
+    assert env._identity_mismatch("uid-replacement", "boot-other") == (True, False)
+    assert env._uid == orig_uid
+    assert env._guest_boot_id == ""
+    assert env._guest_reached is False
+
+    # Matching uid with REACHABLE sets _guest_reached even with empty guest_boot_id (FL-97 older guest).
+    server.env_uids[key] = orig_uid
+    server.guest_boot_ids[key] = ""
+    await env.probe()
+    assert env._guest_boot_id == ""
+    assert env._guest_reached is True
+
+    # _guest_reached stays True across later NOT_PROBED, mismatched uid, and probe errors.
+    server.environments[key].status = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
+    await env.probe()
+    assert env._guest_reached is True
+    server.environments[key].status = env_pb2.ENVIRONMENT_STATUS_RUNNING
+    server.env_uids[key] = "uid-replacement-after-reach"
+    assert await env.is_alive() is False
+    assert env._guest_reached is True
+    server.env_uids[key] = orig_uid
+    server.probe_fail = (grpc.StatusCode.UNAVAILABLE, "transient")
+    with pytest.raises(RpcError):
+        await env.probe()
+    server.probe_fail = None
+    assert env._guest_reached is True
+
+    # When no uid is kept yet, REACHABLE with empty uid sets _guest_reached (FL-97).
+    env_no_uid = await client.create("guest-reached-no-uid")
+    no_uid_key = ("ate-env", "guest-reached-no-uid")
+    server.env_uids[no_uid_key] = ""
+    server.guest_boot_ids[no_uid_key] = ""
+    assert await env_no_uid.is_alive() is True
+    assert env_no_uid._uid == ""
+    assert env_no_uid._guest_reached is True
 
 
 # ---------------------------------------------------------------------------
