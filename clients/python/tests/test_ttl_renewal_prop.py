@@ -1883,8 +1883,10 @@ class TtlRenewalMachine(RuleBasedStateMachine):
         and not self._driver_spin_pending
         and bool(self._releasable_held())
     )
-    @rule(data=st.data())
-    def release_delete_fail_mid_run(self, data: st.DataObject) -> None:
+    @rule(data=st.data(), cancel_during_restore=st.booleans())
+    def release_delete_fail_mid_run(
+        self, data: st.DataObject, cancel_during_restore: bool
+    ) -> None:
         assert self.h is not None
         h = self.h
         aid = data.draw(st.sampled_from(self._releasable_held()))
@@ -1901,12 +1903,59 @@ class TtlRenewalMachine(RuleBasedStateMachine):
             self.restore_queued.add(aid)
         pd.event.set()
         h.spin_driver()
-        h.deliver_all()
-        assert task.done(), "release_delete_fail_mid_run did not finish"
-        task.result()
+        if h.two_loop and cancel_during_restore and pd.removed_entry is not None:
+            # Cancel while restore_after_failed_delete_async is queued on ctrl_queue (#278).
+            task.cancel()
+            h.spin_driver()
+            assert task.cancelled(), "expected release_async cancel while restore was queued"
+            h.deliver_all()
+        else:
+            h.deliver_all()
+            assert task.done(), "release_delete_fail_mid_run did not finish"
+            task.result()
         self.restore_queued.discard(aid)
         if aid in h.driver._owned_actors and aid not in self.expired_ids:
             self.held.add(aid)
+        self._settle_and_collect()
+
+    @precondition(
+        lambda self: self.h is not None
+        and self.h.two_loop
+        and not self.reap_ops
+        and not self.h.ctrl_queue
+        and not self._driver_spin_pending
+        and bool(_pool(self.h.driver))
+    )
+    @rule(data=st.data(), run_id=RUN_IDS)
+    def cancel_warm_claim_during_not_found(self, data: st.DataObject, run_id: str) -> None:
+        assert self.h is not None
+        h = self.h
+        templates = [t for t in TEMPLATES if h.driver._warm_paused_pool.get((t, None, None))]
+        template = data.draw(st.sampled_from(templates))
+        gate = _AcquireGate(slot=self._alloc(), get_outcome="not_found")
+
+        async def _claim() -> Any:
+            _current_acquire.set(gate)
+            return await h.driver.acquire_async(template, run_id)
+
+        task = h.driver_loop.create_task(_claim())
+        h.spin_driver()
+        claiming = gate.claiming
+        assert claiming is not None, "expected warm claim to pause in get()"
+        self.warm_claim_nf_seen.add(claiming)
+        if (
+            claiming not in self.expired_ids
+            and claiming not in self.must_stay_untracked
+            and claiming not in self.closed_out
+        ):
+            self.warm_claim_nf_expected.add(claiming)
+        gate.get_event.set()
+        h.spin_driver()
+        # Cancel while report_warm_claim_not_found_async is queued on ctrl_queue (#278).
+        task.cancel()
+        h.spin_driver()
+        assert task.cancelled(), "expected acquire_async cancel while warm-claim report was queued"
+        h.deliver_all()
         self._settle_and_collect()
 
     @precondition(
