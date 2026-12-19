@@ -2805,11 +2805,15 @@ async def test_fl41_is_tracked_async_observes_queued_remove_nowait_fifo() -> Non
         await ctrl.close_async()
 
 
+@pytest.mark.parametrize("when", ["after_pop", "during_pop"])
 @pytest.mark.parametrize("gate", ["none", "teardown", "closing", "not_requested"])
-def test_fl42_remove_for_delete_cancel_after_pop_restores_entry(gate: str) -> None:
-    """FL-42 (#277): a caller cancelled after the controller loop took the entry
-    gets it put back in renewal, except while closing, after a newer teardown,
-    or without restore_on_cancel."""
+def test_fl42_remove_for_delete_cancel_after_pop_restores_entry(
+    monkeypatch: pytest.MonkeyPatch, when: str, gate: str
+) -> None:
+    """FL-42 (#277): a caller cancelled during or after the controller loop took
+    the entry gets it put back in renewal (via the controller-side or caller-side
+    restore), except while closing, after a newer teardown, or without
+    restore_on_cancel."""
     clock = _FakeClock(1000.0)
     ctrl, cli, _ = _controller(clock)
     ctrl_loop = asyncio.new_event_loop()
@@ -2841,17 +2845,51 @@ def test_fl42_remove_for_delete_cancel_after_pop_restores_entry(gate: str) -> No
         )
         caller_loop.run_until_complete(asyncio.sleep(0))
         assert len(ctrl_queue) == 1
-        _drain_ctrl()
-        assert "e" not in ctrl._entries
-        if gate == "teardown":
-            ctrl._record_teardown_gen("r1", 4)
-        elif gate == "closing":
-            ctrl.begin_close()
-        # The result is queued on the caller loop; the cancel lands first.
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            caller_loop.run_until_complete(task)
-        _drain_ctrl()
+        if when == "after_pop":
+            _drain_ctrl()
+            assert "e" not in ctrl._entries
+            if gate == "teardown":
+                ctrl._record_teardown_gen("r1", 4)
+            elif gate == "closing":
+                ctrl.begin_close()
+            # The result is queued on the caller loop; the cancel lands first.
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                caller_loop.run_until_complete(task)
+            _drain_ctrl()
+        else:
+            orig_remove = ctrl._remove_for_delete_on_loop
+
+            def _remove_during_pop(actor_id: str, cancel_if_empty: bool) -> Any:
+                entry = orig_remove(actor_id, cancel_if_empty)
+                assert "e" not in ctrl._entries
+                if gate == "teardown":
+                    ctrl._record_teardown_gen("r1", 4)
+                elif gate == "closing":
+                    ctrl.begin_close()
+                # Cancel while the removal is mid-flight on ctrl_loop so the
+                # controller-side restore path (and its teardown/closing fence)
+                # runs directly with ctrl_loop.is_running() == True.
+                cancel_exc: list[BaseException] = []
+
+                def _cancel_caller() -> None:
+                    task.cancel()
+                    try:
+                        caller_loop.run_until_complete(task)
+                    except BaseException as exc:
+                        cancel_exc.append(exc)
+
+                cancel_thread = threading.Thread(target=_cancel_caller)
+                cancel_thread.start()
+                cancel_thread.join(timeout=5.0)
+                assert not cancel_thread.is_alive()
+                assert len(cancel_exc) == 1
+                assert isinstance(cancel_exc[0], asyncio.CancelledError)
+                return entry
+
+            monkeypatch.setattr(ctrl, "_remove_for_delete_on_loop", _remove_during_pop)
+            _drain_ctrl()
+            _drain_ctrl()
         if gate == "none":
             entry = ctrl._entries["e"]
             assert (entry.state, entry.run_id) == ("held", "r1")

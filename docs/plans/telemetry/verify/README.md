@@ -257,14 +257,15 @@ entry too.
   follows. In both cases the code keeps the actor in renewal until the next reap or `close()`. A
   cancel of `release` or `_delete_unpooled` after its removal ran on the controller but before the
   caller received the entry is outside it too (#277): `remove_for_delete_async` puts the entry back
-  itself, as a restore with the `_ttl_reap_seq` the driver read, but without the driver's
-  `_may_pool` check, as a cancel before the removal leaves the entry in renewal. A reap ends only
-  after its removal landed: a reap cancelled before that is outside the model. So is the
-  `is_tracked_async` check of a recycle, which deletes an actor whose entry such a reap removed
-  (#287): `RecycleDone` pools an actor with or without an entry. A `track_async` that raises or is
-  cancelled (`CancelledError`, which the handler takes as a `BaseException`) is outside it too:
-  `WarmCommit` and `WarmAbandoned` need the track to have landed, and the handler's `remove_nowait`
-  is not modelled.
+  itself with the `_ttl_reap_seq` the driver read when the driver saw no closing and no active or
+  prior teardown before the removal (`_may_pool(teardowns)` in `_release_internal`; `not _reaping`
+  and the actor still owned in `_delete_unpooled`), and refuses the restore on the controller while
+  closing or after a newer teardown generation. A reap ends only after its removal landed: a reap
+  cancelled before that is outside the model. So is the `is_tracked_async` check of a recycle, which
+  deletes an actor whose entry such a reap removed (#287): `RecycleDone` pools an actor with or
+  without an entry. A `track_async` that raises or is cancelled (`CancelledError`, which the handler
+  takes as a `BaseException`) is outside it too: `WarmCommit` and `WarmAbandoned` need the track to
+  have landed, and the handler's `remove_nowait` is not modelled.
 - `output_resume.dfy` covers a follow only. The Go read without `follow` (`RS-15`) is outside it.
   Which failure is resumable is an input of the model: `unresumable` and `_unresumable` are not
   modelled, and `ProcessLostError`, a closed channel and the caller's cancel are one `Stopped`

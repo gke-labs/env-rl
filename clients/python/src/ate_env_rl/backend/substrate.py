@@ -2417,12 +2417,18 @@ class SubstrateBackendDriver(BackendDriver):
         with self._lock:
             delete_teardowns = self._teardowns
             delete_seq = self._ttl_reap_seq
+            can_restore_on_cancel = (
+                not background
+                and not self._closing
+                and self._reaping == 0
+                and actor_id in self._owned_actors
+            )
         removed_ttl = None
         try:
             removed_ttl = await self._ttl.remove_for_delete_async(
                 actor_id,
                 cancel_if_empty=background,
-                restore_on_cancel=not background,
+                restore_on_cancel=can_restore_on_cancel,
                 teardown_gen=delete_seq,
             )
             await self._client_for(actor_id).delete(actor_id, atespace=self.atespace)
@@ -2837,10 +2843,18 @@ class SubstrateBackendDriver(BackendDriver):
                         self._ttl.remove_nowait(instance_id)
                     raise
 
+            with self._lock:
+                can_restore_on_cancel = (
+                    instance is not None
+                    and not self._closing
+                    and self._may_pool(teardowns)
+                )
             removed_ttl = None
             try:
                 removed_ttl = await self._ttl.remove_for_delete_async(
-                    instance_id, restore_on_cancel=instance is not None, teardown_gen=delete_seq
+                    instance_id,
+                    restore_on_cancel=can_restore_on_cancel,
+                    teardown_gen=delete_seq,
                 )
                 await self._client_for(instance_id).delete(instance_id, atespace=self.atespace)
             except NotFoundError:

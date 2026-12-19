@@ -3298,6 +3298,127 @@ async def test_fl42_fl48_release_cancel_after_pop_then_reap_stops_renewal(
         assert all(call[0] != aid for call in client.ttl_calls[calls:])
 
 
+@pytest.mark.parametrize("reap_delete_fails", [False, True])
+async def test_fl42_fl48_unwarm_cancel_during_concurrent_reap_does_not_restore_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    reap_delete_fails: bool,
+) -> None:
+    """FL-42, FL-48 (#277): when a second thread's reap increments _ttl_reap_seq
+    before _delete_unpooled reads it, cancelling unwarm_pool_async after the
+    controller took the entry must not restore the actor into renewal."""
+    caplog.set_level(logging.WARNING, logger="ate_env_rl.backend.substrate.ttl")
+    async with _owned_ttl_driver() as (driver, client, clock):
+        await driver.warm_pool_async("default-template", 1)
+        aid = next(iter(driver._owned_actors))
+        runner = driver._ttl._runner
+        assert runner is not None
+        if reap_delete_fails:
+            client.delete_fail_ids.add(aid)
+
+        unwarm_before_delete = asyncio.Event()
+        allow_delete_unpooled = asyncio.Event()
+        orig_delete_unpooled = driver._delete_unpooled
+        gated_unwarm = False
+
+        async def _gated_delete_unpooled(
+            actor_id: str, why: str, *, background: bool = False
+        ) -> bool:
+            nonlocal gated_unwarm
+            if not gated_unwarm and actor_id == aid and not background:
+                gated_unwarm = True
+                unwarm_before_delete.set()
+                await allow_delete_unpooled.wait()
+            return await orig_delete_unpooled(actor_id, why, background=background)
+
+        reap_before_ttl_remove = threading.Event()
+        allow_reap_ttl_remove = threading.Event()
+        orig_remove_for_teardown = driver._ttl.remove_for_teardown_async
+        gated_reap = False
+
+        async def _gated_remove_for_teardown(*args: Any, **kwargs: Any) -> None:
+            nonlocal gated_reap
+            if not gated_reap:
+                gated_reap = True
+                reap_before_ttl_remove.set()
+                assert await asyncio.to_thread(allow_reap_ttl_remove.wait, 5.0)
+            await orig_remove_for_teardown(*args, **kwargs)
+
+        monkeypatch.setattr(driver, "_delete_unpooled", _gated_delete_unpooled)
+        monkeypatch.setattr(driver._ttl, "remove_for_teardown_async", _gated_remove_for_teardown)
+
+        reap_done = threading.Event()
+        reap_exc: list[BaseException] = []
+
+        def _run_reap_thread() -> None:
+            try:
+                asyncio.run(driver.reap_async("run-other"))
+            except BaseException as exc:
+                reap_exc.append(exc)
+            finally:
+                reap_done.set()
+
+        reap_thread = threading.Thread(target=_run_reap_thread, daemon=True)
+        try:
+            # 1. unwarm pops the actor from the pool and pauses before _delete_unpooled.
+            unwarm_task = asyncio.create_task(driver.unwarm_pool_async("default-template"))
+            await asyncio.wait_for(unwarm_before_delete.wait(), timeout=5.0)
+
+            # 2. A second thread's reap takes to_reap, increments _reaping and
+            # _ttl_reap_seq, and pauses before remove_for_teardown_async.
+            reap_thread.start()
+            assert await asyncio.to_thread(reap_before_ttl_remove.wait, 5.0)
+            assert driver._reaping == 1
+
+            # 3. _delete_unpooled reads the same _ttl_reap_seq while _reaping > 0
+            # and queues remove_for_delete_async on the controller loop.
+            async with _pause_loop_thread(runner.loop) as resume:
+                allow_delete_unpooled.set()
+                await _wait_until(lambda: len(driver._ttl._pending_calls) == 1)
+                resume.set()
+                # Drain controller synchronously so the entry is popped, while the
+                # result callback has not run on this caller loop yet.
+                asyncio.run_coroutine_threadsafe(asyncio.sleep(0), runner.loop).result(timeout=5.0)
+                assert aid not in driver._ttl._entries
+
+                # 4. Let the reap finish removing TTL and deleting the actor before
+                # this caller loop resumes unwarm_task.
+                allow_reap_ttl_remove.set()
+                assert reap_done.wait(timeout=5.0)
+
+                # 5. Cancel unwarm_task before it receives the removed entry.
+                unwarm_task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await unwarm_task
+        finally:
+            allow_delete_unpooled.set()
+            allow_reap_ttl_remove.set()
+            if reap_thread.is_alive():
+                reap_thread.join(timeout=5.0)
+
+        if reap_delete_fails:
+            assert len(reap_exc) == 1
+            assert isinstance(reap_exc[0], InfrastructureError)
+        else:
+            assert reap_exc == []
+
+        await asyncio.to_thread(runner.run, asyncio.sleep(0))
+        assert aid not in driver._owned_actors
+        assert aid not in driver._ttl._entries
+        calls = len(client.ttl_calls)
+        clock.advance(120.0)
+        await asyncio.to_thread(runner.run, asyncio.sleep(0.05))
+        assert all(call[0] != aid for call in client.ttl_calls[calls:])
+        not_found_warnings = [
+            r.getMessage()
+            for r in caplog.records
+            if r.name == "ate_env_rl.backend.substrate.ttl"
+            and r.levelno == logging.WARNING
+            and "expired on the server" in r.getMessage()
+        ]
+        assert not_found_warnings == []
+
+
 async def test_fl42_fl45_acquire_cancel_during_warm_claim_not_found_drops_actor(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
