@@ -666,10 +666,10 @@ schema (#344) and the docs (#311).
 
 Open:
 
-- Medium. Harbor's warm step carries its own golden wait and `WarmImage` loop per (class template,
-  image) pair; `ate_env_rl.PreflightWarmer` takes one base template per pass and cannot take
-  Harbor's pairs. The fleet of `ate_env_openhands.agent_sandbox_rl` gets the fleet flag's pass in
-  #406 (`PW-46`). nemo-gym has no pre-flight (row 26; `PW-44` and `PW-45`).
+- Medium. `ate_env_rl.PreflightWarmer` now warms `(base template, image)` pairs and Harbor's warm
+  step runs through it (#298; `PW-44` and `PW-45`); the fleet of
+  `ate_env_openhands.agent_sandbox_rl` gets the fleet flag's pass in #406 (`PW-46`). Only nemo-gym
+  still has no pre-flight (row 26).
 - Medium. No measured before/after exists (rows 0 and 6; `PW-47`), and the numbers of the
   `m2-density-b` runs are in the bodies of #285, #287 and #367 only (row 25).
 - Low. The probes that an api server restart leaves behind in the middle of a call are swept by

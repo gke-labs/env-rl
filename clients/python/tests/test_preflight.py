@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 
 import grpc
@@ -857,15 +858,47 @@ def test_pw53_image_placement_reads_node_cache_bytes():
         with pytest.raises(ValueError, match="node_cache_bytes"):
             ImagePlacement.from_dict(bad_plan)
 
-async def test_pairs_of_two_templates_are_warmed_from_their_own_template(fake_stack):
-    """PW-44: PreflightWarmer warms (base template, image) pairs from each pair's own template."""
+async def test_pairs_of_two_templates_are_warmed_from_their_own_template(
+    fake_stack, monkeypatch: pytest.MonkeyPatch
+):
+    """PW-44: PreflightWarmer ensures, polls, and warms each (base template, image) pair from
+    its own base template, deduplicates ``images``, and names ``base_template`` in coverage."""
     client, fakes = fake_stack
     fakes.environments.domain_nodes = dict(NODES)
-    for tmpl, img in (("tmpl-small", IMG_A), ("tmpl-large", IMG_A), ("tmpl-large", IMG_B)):
-        digest = img.split("@sha256:", 1)[1]
-        fakes.environments.image_templates[("ate-env", f"{tmpl}-{digest[:12]}")] = (
-            env_pb2.ImageStatus(golden=env_pb2.GOLDEN_SNAPSHOT_STATE_READY)
-        )
+    # Seed tmpl-small/IMG_A as PENDING so polling runs and switches to READY on the first poll.
+    digest_a = IMG_A.split("@sha256:", 1)[1]
+    digest_b = IMG_B.split("@sha256:", 1)[1]
+    small_a_key = ("ate-env", f"tmpl-small-{digest_a[:12]}")
+    large_a_key = ("ate-env", f"tmpl-large-{digest_a[:12]}")
+    large_b_key = ("ate-env", f"tmpl-large-{digest_b[:12]}")
+    fakes.environments.image_templates[small_a_key] = env_pb2.ImageStatus(
+        golden=env_pb2.GOLDEN_SNAPSHOT_STATE_PENDING
+    )
+    fakes.environments.image_templates[large_a_key] = env_pb2.ImageStatus(
+        golden=env_pb2.GOLDEN_SNAPSHOT_STATE_READY
+    )
+    fakes.environments.image_templates[large_b_key] = env_pb2.ImageStatus(
+        golden=env_pb2.GOLDEN_SNAPSHOT_STATE_READY
+    )
+
+    ensure_calls: list[tuple[str | None, str]] = []
+    poll_calls: list[tuple[str | None, str]] = []
+    orig_image_status = client.image_status
+
+    async def spy_image_status(image: str, **kwargs):
+        base = kwargs.get("template_name")
+        if kwargs.get("ensure"):
+            ensure_calls.append((base, image))
+        else:
+            poll_calls.append((base, image))
+            if (base, image) == ("tmpl-small", IMG_A):
+                fakes.environments.image_templates[small_a_key] = env_pb2.ImageStatus(
+                    golden=env_pb2.GOLDEN_SNAPSHOT_STATE_READY
+                )
+        return await orig_image_status(image, **kwargs)
+
+    monkeypatch.setattr(client, "image_status", spy_image_status)
+
     plan = {
         "schema_version": "v1",
         "domains": [
@@ -886,14 +919,25 @@ async def test_pairs_of_two_templates_are_warmed_from_their_own_template(fake_st
         golden_timeout=2.0,
         golden_poll=0.01,
     )
+    assert warmer.pairs == [
+        ("tmpl-small", IMG_A),
+        ("tmpl-large", IMG_A),
+        ("tmpl-large", IMG_B),
+    ]
+    assert warmer.images == [IMG_A, IMG_B]
+
     coverage = await warmer.run()
     assert coverage.complete and coverage.clean
+    assert sorted(ensure_calls) == sorted(
+        [("tmpl-small", IMG_A), ("tmpl-large", IMG_A), ("tmpl-large", IMG_B)]
+    )
+    assert ("tmpl-small", IMG_A) in poll_calls
     assert [(g.base_template, g.image) for g in coverage.goldens] == [
         ("tmpl-small", IMG_A),
         ("tmpl-large", IMG_A),
         ("tmpl-large", IMG_B),
     ]
-    assert [(ic.template, ic.image) for ic in coverage.domains[0].images] == [
+    assert [(ic.base_template, ic.image) for ic in coverage.domains[0].images] == [
         ("tmpl-small", IMG_A),
         ("tmpl-large", IMG_A),
         ("tmpl-large", IMG_B),
@@ -908,8 +952,308 @@ async def test_pairs_of_two_templates_are_warmed_from_their_own_template(fake_st
         "tmpl-large",
         "tmpl-large",
     ]
-    assert [ic["template"] for ic in as_json["domains"][0]["images"]] == [
+    assert [ic["base_template"] for ic in as_json["domains"][0]["images"]] == [
         "tmpl-small",
         "tmpl-large",
         "tmpl-large",
     ]
+
+
+def _validate_against_v1_schema(schema_name: str, instance: dict) -> None:
+    """Validate ``instance`` against ``internal/benchmarking/schema/v1/<schema_name>``."""
+    from pathlib import Path
+    repo_root = Path(__file__).resolve().parents[3]
+    schema_path = repo_root / "internal" / "benchmarking" / "schema" / "v1" / schema_name
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    try:
+        import jsonschema  # type: ignore[import-not-found]
+    except ImportError:
+        # Lightweight structural check if jsonschema is absent in a minimal env.
+        def _check_obj(obj: dict, def_schema: dict, defs: dict) -> None:
+            props = def_schema.get("properties", {})
+            for req in def_schema.get("required", ()):
+                assert req in obj, f"missing required key {req!r}"
+            if def_schema.get("additionalProperties") is False:
+                extra = set(obj) - set(props)
+                assert not extra, f"unexpected properties {extra!r}"
+            for k, v in obj.items():
+                ps = props.get(k, {})
+                if ps.get("type") == "array" and isinstance(v, list):
+                    item_s = ps.get("items", {})
+                    if "$ref" in item_s:
+                        ref_name = item_s["$ref"].rsplit("/", 1)[-1]
+                        for el in v:
+                            _check_obj(el, defs[ref_name], defs)
+        _check_obj(instance, schema, schema.get("$defs", {}))
+    else:
+        jsonschema.Draft202012Validator(schema).validate(instance)
+
+
+async def test_preflight_coverage_matches_v1_json_schema(fake_stack):
+    """PW-44: both multi-template pair plans/coverages and template_name-only coverages
+    validate against the v1 JSON schemas in internal/benchmarking/schema/v1/."""
+    client, fakes = fake_stack
+    fakes.environments.domain_nodes = dict(NODES)
+    for tmpl, img in (("tmpl-a", IMG_A), ("tmpl-b", IMG_A), ("default-template", IMG_A)):
+        digest = img.split("@sha256:", 1)[1]
+        fakes.environments.image_templates[("ate-env", f"{tmpl}-{digest[:12]}")] = (
+            env_pb2.ImageStatus(golden=env_pb2.GOLDEN_SNAPSHOT_STATE_READY)
+        )
+
+    # 1. Multi-template pairs plan and its coverage
+    pairs_plan = {
+        "schema_version": "v1",
+        "unpack_factor": 2.0,
+        "replication": 1,
+        "domains": [
+            {
+                "name": "d0",
+                "selector": {"ate-env/domain": "d0"},
+                "nodes": 2,
+                "node_cache_bytes": 1000,
+                "assigned_bytes": 500,
+                "image_count": 2,
+            }
+        ],
+        "images": [
+            {
+                "image": IMG_A,
+                "template": "tmpl-a",
+                "domains": ["d0"],
+                "bytes_compressed": 100,
+                "bytes_unpacked": 200,
+            },
+            {
+                "image": IMG_A,
+                "template": "tmpl-b",
+                "domains": ["d0"],
+                "bytes_compressed": 100,
+                "bytes_unpacked": 200,
+            },
+        ],
+    }
+    _validate_against_v1_schema("image_placement.schema.json", pairs_plan)
+    cov_pairs = await PreflightWarmer(
+        client, pairs_plan, run_id="pf-sch1", probes_per_node=1, golden_timeout=2.0, golden_poll=0.01
+    ).run()
+    _validate_against_v1_schema("preflight_coverage.schema.json", cov_pairs.to_dict())
+
+    # 2. Single-template plan with template_name set on the warmer (the fleet flag path)
+    single_plan = {
+        "schema_version": "v1",
+        "unpack_factor": 2.0,
+        "replication": 1,
+        "domains": [
+            {
+                "name": "d0",
+                "selector": {"ate-env/domain": "d0"},
+                "nodes": 2,
+                "node_cache_bytes": 1000,
+                "assigned_bytes": 500,
+                "image_count": 1,
+            }
+        ],
+        "images": [
+            {
+                "image": IMG_A,
+                "domains": ["d0"],
+                "bytes_compressed": 100,
+                "bytes_unpacked": 200,
+            }
+        ],
+    }
+    _validate_against_v1_schema("image_placement.schema.json", single_plan)
+    cov_single = await PreflightWarmer(
+        client,
+        single_plan,
+        template_name="default-template",
+        run_id="pf-sch2",
+        probes_per_node=1,
+        golden_timeout=2.0,
+        golden_poll=0.01,
+    ).run()
+    _validate_against_v1_schema("preflight_coverage.schema.json", cov_single.to_dict())
+
+
+def test_warmer_rejects_duplicate_effective_template_image_pair(fake_stack):
+    """PW-44: an image listed once without ``template`` and again with ``template == template_name``
+    resolves to the same effective pair and is refused."""
+    client, _fakes = fake_stack
+    plan = {
+        "schema_version": "v1",
+        "domains": [{"name": "d0", "selector": {"ate-env/domain": "d0"}, "nodes": 1}],
+        "images": [
+            {"image": IMG_A, "domains": ["d0"]},
+            {"image": IMG_A, "domains": ["d0"], "template": "default-template"},
+        ],
+    }
+    with pytest.raises(ValueError, match="listed twice"):
+        PreflightWarmer(client, plan, template_name="default-template", run_id="pf-dup")
+
+
+async def test_warmer_options_for_harbor_and_multi_template_passes(
+    fake_stack, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    """PW-44: verify probe_on_ensure_error, probe_on_golden_timeout, fail_poll_on_non_transient,
+    retry_transient=False, allow_server_defaults (including probe_timeout=None), on_probe,
+    golden_timeout_resets_on_progress=False, and str(e) preservation in records."""
+    from ate_env_rl.errors import FailedPreconditionError, RpcError
+    from ate_env_rl.types import GoldenSnapshotState, ImageStatus, Template, WarmProbe
+
+    client, fakes = fake_stack
+    fakes.environments.domain_nodes = dict(NODES)
+    plan_one = {
+        "schema_version": "v1",
+        "domains": [{"name": "d0", "selector": {"ate-env/domain": "d0"}, "nodes": 2}],
+        "images": [{"image": IMG_A, "domains": ["d0"], "template": "tmpl-a"}],
+    }
+
+    # 1. probe_on_ensure_error=False skips WarmImage and keeps str(e) in GoldenRecord.error
+    async def fail_ensure(*_a, **_kw):
+        raise FailedPreconditionError("no base template")
+
+    monkeypatch.setattr(client, "image_status", fail_ensure)
+    w1 = PreflightWarmer(
+        client,
+        plan_one,
+        run_id="pf-opt1",
+        probes_per_node=1,
+        probe_on_ensure_error=False,
+    )
+    c1 = await w1.run()
+    assert not c1.complete
+    assert c1.goldens[0].error == "no base template"
+    assert w1.golden_outcomes[("tmpl-a", IMG_A)].skip_probe is True
+    assert w1.golden_outcomes[("tmpl-a", IMG_A)].raw_error == "FailedPreconditionError: no base template"
+    assert fakes.environments.warm_requests == []
+
+    # 2. fail_poll_on_non_transient=True settles on non-transient poll error without waiting golden_timeout
+    calls = {"n": 0}
+
+    async def pending_then_non_transient(*_a, **kw):
+        calls["n"] += 1
+        if kw.get("ensure"):
+            return ImageStatus(
+                rootfs_image=IMG_A,
+                template=Template(name="tmpl-a-der", atespace="ate-env"),
+                template_exists=True,
+                golden=GoldenSnapshotState.PENDING,
+            )
+        raise FailedPreconditionError("poll denied")
+
+    monkeypatch.setattr(client, "image_status", pending_then_non_transient)
+    w2 = PreflightWarmer(
+        client,
+        plan_one,
+        run_id="pf-opt2",
+        probes_per_node=1,
+        golden_timeout=30.0,
+        golden_poll=0.01,
+        fail_poll_on_non_transient=True,
+        probe_on_ensure_error=False,
+    )
+    c2 = await w2.run()
+    assert c2.goldens[0].state == "failed"
+    assert c2.goldens[0].error == "poll denied"
+    assert w2.golden_outcomes[("tmpl-a", IMG_A)].raw_error == "FailedPreconditionError: poll denied"
+    assert calls["n"] == 2
+
+    # 3. probe_on_golden_timeout=False + golden_timeout_resets_on_progress=False
+    async def always_pending(*_a, **_kw):
+        return ImageStatus(
+            rootfs_image=IMG_A,
+            template=Template(name="tmpl-a-der", atespace="ate-env"),
+            template_exists=True,
+            golden=GoldenSnapshotState.PENDING,
+        )
+
+    monkeypatch.setattr(client, "image_status", always_pending)
+    w3 = PreflightWarmer(
+        client,
+        plan_one,
+        run_id="pf-opt3",
+        probes_per_node=1,
+        golden_timeout=0.05,
+        golden_poll=0.01,
+        probe_on_golden_timeout=False,
+        golden_timeout_resets_on_progress=False,
+    )
+    c3 = await w3.run()
+    assert c3.goldens[0].state == "pending"
+    assert w3.golden_outcomes[("tmpl-a", IMG_A)].skip_probe is True
+    assert fakes.environments.warm_requests == []
+
+    # 4. retry_transient=False + allow_server_defaults=True (empty run_id, nodes=0, probe_timeout=None)
+    #    + on_probe + str(e) in ImageCoverage.error + no "-0-0-1" in warning log
+    async def ready_status(*_a, **_kw):
+        return ImageStatus(
+            rootfs_image=IMG_A,
+            template=Template(name="tmpl-a-der", atespace="ate-env"),
+            template_exists=True,
+            golden=GoldenSnapshotState.READY,
+        )
+
+    monkeypatch.setattr(client, "image_status", ready_status)
+    warm_attempts = {"n": 0}
+    seen_probes: list[tuple[tuple[str | None, str], str]] = []
+
+    async def transient_warm(*_a, **kw):
+        warm_attempts["n"] += 1
+        cb = kw.get("on_probe")
+        if cb is not None:
+            cb(WarmProbe(id="p-1", round=1, node="n0", duration=0.01))
+        raise RpcError("cut off", code=grpc.StatusCode.UNAVAILABLE)
+
+    monkeypatch.setattr(client, "warm_image", transient_warm)
+    from ate_env_rl.preflight import PlacementDomain, PlacementEntry
+
+    plan_defaults = ImagePlacement(
+        domains=(PlacementDomain(name="d0", selector={"ate-env/domain": "d0"}, nodes=0),),
+        images=(PlacementEntry(image=IMG_A, domains=("d0",), template="tmpl-a"),),
+    )
+    w4 = PreflightWarmer(
+        client,
+        plan_defaults,
+        run_id="",
+        probes_per_node=0,
+        max_rounds=0,
+        probe_timeout=None,
+        allow_server_defaults=True,
+        retry_transient=False,
+        on_probe=lambda pair, probe: seen_probes.append((pair, probe.node)),
+    )
+    with caplog.at_level(logging.WARNING, logger="ate_env_rl.preflight"):
+        c4 = await w4.run()
+    assert warm_attempts["n"] == 1
+    assert seen_probes == [(("tmpl-a", IMG_A), "n0")]
+    assert c4.domains[0].images[0].error == "cut off"
+    rpc_err = w4.warm_rpc_errors[("d0", "tmpl-a", IMG_A)]
+    assert rpc_err.error == "RpcError: cut off" and rpc_err.had_probes is True
+    assert "-0-0-1" not in caplog.text
+
+    # 5. allow_server_defaults=True with probe_timeout=None and retry_transient=True DOES retry
+    retry_attempts = {"n": 0}
+
+    async def fail_once_then_ok(*_a, **_kw):
+        retry_attempts["n"] += 1
+        if retry_attempts["n"] == 1:
+            raise RpcError("blip", code=grpc.StatusCode.UNAVAILABLE)
+        from ate_env_rl.types import WarmImageCoverage
+        return WarmImageCoverage(nodes=("n0",), wanted=1, probes=1, failed=0, rounds=1, complete=True)
+
+    monkeypatch.setattr(client, "warm_image", fail_once_then_ok)
+    w5 = PreflightWarmer(
+        client,
+        plan_defaults,
+        run_id="",
+        probes_per_node=0,
+        max_rounds=0,
+        probe_timeout=None,
+        allow_server_defaults=True,
+        retry_transient=True,
+    )
+    w5._retry_backoff = 0.01
+    c5 = await w5.run()
+    assert retry_attempts["n"] == 2
+    assert c5.domains[0].images[0].complete is True
+    assert ("d0", "tmpl-a", IMG_A) not in w5.warm_rpc_errors

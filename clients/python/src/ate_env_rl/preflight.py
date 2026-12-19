@@ -248,7 +248,7 @@ class ImageCoverage:
     # when the warmer reports it (ate-env-api's WarmImage does).
     waited_ms: float = 0.0
     # Base template name for multi-template passes (PW-44); empty when unset.
-    template: str = ""
+    base_template: str = ""
 
 
 @dataclass
@@ -326,7 +326,7 @@ class PreflightCoverage:
                 "nodes_seen": list(d.nodes_seen),
                 "images": [
                     _drop_empty(
-                        asdict(ic), ("error", "undeleted_probes", "waited_ms", "template")
+                        asdict(ic), ("error", "undeleted_probes", "waited_ms", "base_template")
                     )
                     for ic in d.images
                 ],
@@ -360,6 +360,26 @@ def _drop_empty(d: dict[str, Any], keys: Iterable[str]) -> dict[str, Any]:
 
 # ---------------------------------------------------------------------------
 # The warmer
+
+
+_DEFAULT_RETRY_WINDOW_S = 10 * 60.0
+
+
+@dataclass(frozen=True)
+class GoldenOutcome:
+    """Public per-pair golden outcome exposed on :attr:`PreflightWarmer.golden_outcomes`."""
+
+    record: GoldenRecord
+    skip_probe: bool = False
+    raw_error: str = ""
+
+
+@dataclass(frozen=True)
+class WarmRpcError:
+    """Public RPC error metadata exposed on :attr:`PreflightWarmer.warm_rpc_errors`."""
+
+    error: str
+    had_probes: bool
 
 
 class _Golden:
@@ -434,6 +454,23 @@ class PreflightWarmer:
             and ``preflight_probe``; None records nothing.
         backend: the ``backend`` label those phases carry (``substrate`` when
             a fleet runs the pass; ``-`` for a pass of its own).
+        on_probe: optional callback invoked with ``((base_template, image), probe)``
+            for every streamed :class:`WarmProbe`.
+        allow_server_defaults: True lets ``run_id`` stay empty, ``nodes``/``probes_per_node``/
+            ``max_rounds`` be ``0``, and ``probe_timeout`` be ``None`` so the server applies its
+            own defaults.
+        probe_on_ensure_error: False skips ``WarmImage`` probes for a pair whose
+            ``EnsureImageTemplate`` call failed or did not create the derived template.
+        probe_on_golden_timeout: False skips ``WarmImage`` probes for a pair whose golden
+            snapshot timed out while still pending.
+        fail_poll_on_non_transient: True immediately settles a pair as failed when a status poll
+            raises a non-transient error or reports a missing derived template (``NONE`` with
+            ``template_exists=False``), instead of retrying until ``golden_timeout``.
+        retry_transient: False disables repeating a cut-off ``WarmImage`` call on transient RPC
+            errors.
+        golden_timeout_resets_on_progress: True (default) resets the ``golden_timeout`` window
+            whenever any golden settles; False enforces ``golden_timeout`` as a fixed total
+            deadline for the poll phase.
     """
 
     def __init__(
@@ -465,6 +502,7 @@ class PreflightWarmer:
         probe_on_golden_timeout: bool = True,
         fail_poll_on_non_transient: bool = False,
         retry_transient: bool = True,
+        golden_timeout_resets_on_progress: bool = True,
     ):
         self.client = client
         self.plan = plan if isinstance(plan, ImagePlacement) else ImagePlacement.from_dict(plan)
@@ -533,6 +571,7 @@ class PreflightWarmer:
         self._probe_on_golden_timeout = probe_on_golden_timeout
         self._fail_poll_on_non_transient = fail_poll_on_non_transient
         self._retry_transient = retry_transient
+        self._golden_timeout_resets_on_progress = golden_timeout_resets_on_progress
         for name in domains or ():
             if self.plan.domain(name) is None:
                 raise ValueError(f"the plan has no domain {name!r}")
@@ -544,12 +583,21 @@ class PreflightWarmer:
         ]
         wanted = set(images or ())
         held = {d.name for d in self._domains}
+        # Refuse duplicate (effective base template, image) pairs after applying template_name.
+        seen_effective: set[tuple[str | None, str]] = set()
+        for e in self.plan.images:
+            eff_pair = (self._entry_template(e), e.image)
+            if eff_pair in seen_effective:
+                raise ValueError(
+                    f"image placement: {e.image!r} (template {eff_pair[0]!r}) is listed twice"
+                )
+            seen_effective.add(eff_pair)
         self._pairs: list[tuple[str | None, str]] = [
             (self._entry_template(e), e.image)
             for e in self.plan.images
             if (not wanted or e.image in wanted) and any(d in held for d in e.domains)
         ]
-        self._images = [img for _, img in self._pairs]
+        self._images = list(dict.fromkeys(img for _, img in self._pairs))
         if not self._pairs:
             raise ValueError("no image of the pass is placed in its domains")
         # The longest run id a call of this pass sends: the highest plan
@@ -573,6 +621,7 @@ class PreflightWarmer:
                     f"({longest}) exceeds the {_MAX_RUN_ID} characters ate-env-api takes; use a shorter one"
                 )
         self._goldens: dict[tuple[str | None, str], _Golden] = {}
+        self._warm_rpc_errors: dict[tuple[str, str | None, str], WarmRpcError] = {}
         self._changed = asyncio.Event()
         self._progress = 0.0
         # The domains a cancelled run left part-way, by name (see run()).
@@ -590,13 +639,30 @@ class PreflightWarmer:
 
     @property
     def images(self) -> list[str]:
-        """The images of the pass, in plan order."""
+        """The unique images of the pass, in first-seen plan order."""
         return list(self._images)
 
     @property
     def domains(self) -> list[PlacementDomain]:
         """The domains of the pass, in plan order."""
         return list(self._domains)
+
+    @property
+    def golden_outcomes(self) -> dict[tuple[str | None, str], GoldenOutcome]:
+        """Per-pair golden outcomes from the last run, keyed by ``(base_template, image)``."""
+        return {
+            pair: GoldenOutcome(
+                record=g.record,
+                skip_probe=g.skip_probe,
+                raw_error=g.raw_error,
+            )
+            for pair, g in self._goldens.items()
+        }
+
+    @property
+    def warm_rpc_errors(self) -> dict[tuple[str, str | None, str], WarmRpcError]:
+        """Per-call ``WarmImage`` RPC exceptions from the last run, keyed by ``(domain, base_template, image)``."""
+        return dict(self._warm_rpc_errors)
 
     # -- run ---------------------------------------------------------------
 
@@ -623,6 +689,7 @@ class PreflightWarmer:
         self._goldens = {
             pair: _Golden(pair[1], now, base_template=pair[0]) for pair in self._pairs
         }
+        self._warm_rpc_errors = {}
         self._changed = asyncio.Event()
         self._progress = now
         self._partial = {}
@@ -712,7 +779,7 @@ class PreflightWarmer:
                             image=img,
                             base_template=base or "",
                             state="failed",
-                            error=f"{type(e).__name__}: {e}",
+                            error=str(e),
                         ),
                         False,
                     )
@@ -750,8 +817,14 @@ class PreflightWarmer:
                 # cold and still fill the layer caches.
                 rec.state = "none"
                 self._settle(pair, rec, True)
-            elif ensured:
+            elif ensured or self._fail_poll_on_non_transient:
                 self._goldens[pair].skip_probe = not self._probe_on_ensure_error
+                if st.template.name:
+                    self._goldens[pair].raw_error = (
+                        f"derived template {st.template.name} was not created"
+                    )
+                else:
+                    self._goldens[pair].raw_error = "the template was not created"
                 rec.state, rec.error = "failed", "the template was not created"
                 self._settle(pair, rec, False)
 
@@ -788,7 +861,8 @@ class PreflightWarmer:
         """Poll the baking goldens until all settle, none has settled for
         ``golden_timeout``, or the run is cancelled."""
         sem = asyncio.Semaphore(self.ensure_width)
-        self._progress = time.monotonic()
+        poll_started = time.monotonic()
+        self._progress = poll_started
 
         async def poll(pair: tuple[str | None, str]) -> None:
             base, img = pair
@@ -810,7 +884,7 @@ class PreflightWarmer:
                                 image=img,
                                 base_template=base or "",
                                 state="failed",
-                                error=f"{type(e).__name__}: {e}",
+                                error=str(e),
                             ),
                             False,
                         )
@@ -823,10 +897,12 @@ class PreflightWarmer:
             while pending := self._pending():
                 # No sleep beyond the deadline: with golden_timeout below
                 # golden_poll the wait ends at the timeout, after one last poll.
-                left = self._progress + self.golden_timeout - time.monotonic()
+                anchor = self._progress if self._golden_timeout_resets_on_progress else poll_started
+                left = anchor + self.golden_timeout - time.monotonic()
                 await asyncio.sleep(max(0.0, min(self.golden_poll, left)))
                 await asyncio.gather(*(poll(pair) for pair in pending))
-                if time.monotonic() - self._progress >= self.golden_timeout:
+                anchor = self._progress if self._golden_timeout_resets_on_progress else poll_started
+                if time.monotonic() - anchor >= self.golden_timeout:
                     for pair in self._pending():
                         self._goldens[pair].skip_probe = not self._probe_on_golden_timeout
                         self._settle(
@@ -891,7 +967,7 @@ class PreflightWarmer:
             async with sem:
                 # The coverage object is registered before the call, so a
                 # cancel leaves what the image covered until then in place.
-                ic = ImageCoverage(image=image, wanted=d.nodes, template=base or "")
+                ic = ImageCoverage(image=image, wanted=d.nodes, base_template=base or "")
                 covs[k] = ic
                 golden = self._goldens[pair]
                 if golden.skip_probe:
@@ -952,7 +1028,7 @@ class PreflightWarmer:
                 dc.complete = False
                 dc.images.append(
                     ImageCoverage(
-                        image=image, wanted=d.nodes, error="not started", template=base or ""
+                        image=image, wanted=d.nodes, error="not started", base_template=base or ""
                     )
                 )
                 continue
@@ -980,7 +1056,15 @@ class PreflightWarmer:
         ic: ImageCoverage,
     ) -> None:
         """One ``warm_image`` call for the (base template, image) pair in the
-        domain, filling ``ic``."""
+        domain, filling ``ic``.
+
+        The server runs the rounds and deletes the probes of each round. A
+        call the control plane cuts off (``UNAVAILABLE``, ``DEADLINE_EXCEEDED``,
+        ``INTERNAL``) is repeated, with a new run id, for ``probe_timeout``
+        (at most nine attempts); every probe the cut-off call streamed is
+        listed in ``undeleted_probes`` because the pass cannot tell whether
+        the server deleted it before dying.
+        """
         base, image = pair
         di = self.plan.domains.index(d)
         seen: set[str] = set()
@@ -1046,35 +1130,58 @@ class PreflightWarmer:
                 fill()
                 raise
             except Exception as e:
+                # The server deletes a round's probes after it streamed them
+                # and names the ones it could not delete in the coverage this
+                # call never sent; an api server that restarted left them
+                # all. The pass cannot tell, so every probe the call streamed
+                # is listed.
                 undeleted.extend(att["ids"])
                 fill()
-                ic.error = f"{type(e).__name__}: {e}"
-                call = (image, d.name, _warm_run_id(self.run_id, di, ii, attempt), attempt)
+                ic.error = str(e)
+                self._warm_rpc_errors[(d.name, base, image)] = WarmRpcError(
+                    error=f"{type(e).__name__}: {e}",
+                    had_probes=ic.probes > 0,
+                )
+                # The stream can have shown every node before the call broke:
+                # the pair is covered, and a repeat would only boot the image
+                # again. Every line about a cut-off call names the call's run
+                # id when set: its probes are <run id>-<round>-<slot>, and when
+                # the api server restarted nothing else records them.
+                rid_part = (
+                    f"run id {_warm_run_id(self.run_id, di, ii, attempt)}, "
+                    if self.run_id
+                    else ""
+                )
                 if ic.complete:
                     logger.warning(
-                        "preflight: warm call for %s in %s (run id %s, attempt %d) cut off after "
+                        "preflight: warm call for %s in %s (%sattempt %d) cut off after "
                         "its stream showed every node, not repeated; its probes may be left: %s",
-                        *call, e,
+                        image, d.name, rid_part, attempt, e,
                     )
                     return
                 if not self._retry_transient or not _transient(e):
                     return
                 now = time.monotonic()
                 if give_up is None:
-                    give_up = now + (self.probe_timeout or 0.0)
+                    window = (
+                        self.probe_timeout
+                        if self.probe_timeout is not None
+                        else _DEFAULT_RETRY_WINDOW_S
+                    )
+                    give_up = now + window
                 if attempt >= _MAX_WARM_ATTEMPTS or now >= give_up:
                     logger.warning(
-                        "preflight: warm call for %s in %s (run id %s, attempt %d) cut off, giving "
+                        "preflight: warm call for %s in %s (%sattempt %d) cut off, giving "
                         "up; the probes of the cut-off calls may be left: %s",
-                        *call, e,
+                        image, d.name, rid_part, attempt, e,
                     )
                     return
                 for key in done:
                     done[key] += att[key]
                 att.update(ids=[], probes=0, failed=0, rounds=0)
                 logger.warning(
-                    "preflight: warm call for %s in %s (run id %s, attempt %d) cut off, repeating: %s",
-                    *call, e,
+                    "preflight: warm call for %s in %s (%sattempt %d) cut off, repeating: %s",
+                    image, d.name, rid_part, attempt, e,
                 )
                 await asyncio.sleep(min(wait, give_up - now))
                 wait = min(wait * 2, 5 * self._retry_backoff)
@@ -1089,6 +1196,7 @@ class PreflightWarmer:
             if attempt == 1:
                 # A clean call alone is complete when the server says so.
                 ic.complete = cov.complete and ic.complete
+            self._warm_rpc_errors.pop((d.name, base, image), None)
             ic.error = cov.error
             return
 
