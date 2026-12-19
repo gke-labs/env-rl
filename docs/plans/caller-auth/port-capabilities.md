@@ -1,6 +1,6 @@
 # Plan: per-principal port capabilities
 
-Status: proposal against `main` at `3fef899f` and Substrate `v1.1.0`. Part 3 of the
+Status: proposal against `main` at `235ebc03` and Substrate `v1.1.0`. Part 3 of the
 [caller-auth plan](./README.md). It answers open question 3 of
 [authentication.md](./authentication.md#open-questions). Rows `CA-60` to `CA-78` of
 [acceptance-criteria.md](./acceptance-criteria.md). Decisions `CA-T` to `CA-Z` are proposals until
@@ -50,19 +50,22 @@ the review. No pull request is implemented. Issue: #44, the item "Per-principal 
 
 ### Who computes capabilities
 
-- Only the OpenHands workspace. `port_capability()` computes a v1 capability from `api_token`
-  ([workspace.py:177-188](../../../integrations/openhands/src/ate_env_openhands/workspace.py#L177-L188)).
-  `_set_host()` puts it in the URL user info of `host`, and `renew_ws_capability()` makes a new one
-  (`:895-916`). The SDK's `RemoteConversation` opens the event WebSocket with
-  `websockets.connect(ws_url)`: no headers, no TLS context, and the query string dropped
-  ([README.md:615-641](../../../integrations/openhands/README.md#limits)).
-- The workspace refuses `api_token` together with `SUBSTRATE_ENV_TLS_CLIENT_CERT` (`CA-14`,
-  [workspace.py:848-851](../../../integrations/openhands/src/ate_env_openhands/workspace.py#L848-L851)).
-  The event WebSocket presents no client certificate. Thus a `RemoteConversation` needs `api_token`,
-  and the README says so (`:639-641`).
-- An OIDC caller that sets `api_token` to its ID token passes REST requests, but its v1 capability
-  is keyed with the ID token and fails verification. An mTLS caller has no `api_token`. Thus neither
-  can open the event WebSocket.
+- Only the OpenHands workspace. `port_capability()` computes a v1 capability from a bearer token
+  ([workspace.py:231-242](../../../integrations/openhands/src/ate_env_openhands/workspace.py#L231-L242)).
+  `_set_host()` reads the active bearer token source (`api_token`, `api_token_file`, or
+  `SUBSTRATE_ENV_AUTH_TOKEN*` via `resolve_auth_token_source`, `:954-970`) and puts the capability
+  in the URL user info of `host`, and `renew_ws_capability()` makes a new one (`:1051-1075`). The
+  SDK's `RemoteConversation` opens the event WebSocket with `websockets.connect(ws_url)`: no
+  headers, no TLS context, and the query string dropped
+  ([README.md:671-698](../../../integrations/openhands/README.md#limits)).
+- The workspace refuses any active bearer token source together with `SUBSTRATE_ENV_TLS_CLIENT_CERT`
+  (`CA-14`,
+  [workspace.py:959-963](../../../integrations/openhands/src/ate_env_openhands/workspace.py#L959-L963)).
+  The event WebSocket presents no client certificate. Thus a `RemoteConversation` needs a bearer
+  token source, and the README says so (`:704-706`).
+- An OIDC caller that passes its ID token via a bearer token source passes REST requests, but its v1
+  capability is keyed with the ID token and fails verification. An mTLS caller has no bearer token.
+  Thus neither can open the event WebSocket.
 - E2B and NeMo Gym send the caller credential in `X-Env-Authorization` on each port-proxy request
   ([\_settings.py:218](../../../integrations/e2b/src/ate_env_e2b/_settings.py#L218),
   [provider.py:995](../../../integrations/nemo-gym/src/nemo_gym_substrate/provider.py#L995)), or
@@ -76,9 +79,9 @@ the review. No pull request is implemented. Issue: #44, the item "Per-principal 
 
 - The static token is a file read again when its stat changes
   ([auth.go:79-105](../../../internal/apiservice/auth.go#L79-L105)). The manifest mounts its Secret
-  as a directory without `subPath` ([manifest.go:1993-2008](../../../cmd/ate-env/manifest.go#L1993))
-  and `ate-env manifest auth-secret` prints a new one (`:998-1010`).
-- `--api-replicas` sets the replica count (default 1, `:893`). The replicas share no state. Each
+  as a directory without `subPath` ([manifest.go:2077-2092](../../../cmd/ate-env/manifest.go#L2077))
+  and `ate-env manifest auth-secret` prints a new one (`:1070-1090`).
+- `--api-replicas` sets the replica count (default 1, `:968`). The replicas share no state. Each
   replica must verify a capability that another replica minted.
 - Each gRPC method needs an `authzRules` entry, else it is denied
   ([authz.go:528-531](../../../internal/apiservice/authz.go#L528-L531), `CA-8`).
@@ -406,10 +409,15 @@ One change per pull request:
 3. **P3** Go and Python client methods and the parity test (`CA-73`). Depends on P2.
 4. **P4** Manifest `--api-port-capability-secret` and `port-capability-secret` (`CA-75`). Depends on
    P1.
-5. **P5** OpenHands mints through the client, with the v1 fallback only on a server without the
-   feature (`CA-74`), updates `integrations/openhands/README.md` for the 60-second
-   `ws_capability_ttl` minimum on v2, and updates
-   `integrations/openhands/tests/test_workspace.py:459` and `:540` (which pass
+5. **P5** OpenHands mints through the client for every active bearer token source (`api_token`,
+   `api_token_file`, or `SUBSTRATE_ENV_AUTH_TOKEN*` fallback) and for
+   `SUBSTRATE_ENV_TLS_CLIENT_CERT` without a bearer source, with the v1 fallback using the same
+   bearer source only on a server without the feature (`CA-74`). Because `CA-78` revokes the old
+   capability after a token file rotation, `renew_ws_capability()` and `resume()` mint again against
+   the current bearer source as they compute a fresh v1 capability today. Updates
+   `integrations/openhands/README.md` for the 60-second `ws_capability_ttl` minimum on v2 and
+   replaces the "per-principal capabilities are tracked in #221" note (`README.md:683`), and updates
+   `integrations/openhands/tests/test_workspace.py:468` and `:549` (which pass
    `ws_capability_ttl=1`, valid on v1 and an error on v2). Threat model: the OpenHands row. Depends
    on P3.
 6. **P6** Kind e2e (`CA-76`). Depends on P2, P3 and P4.
