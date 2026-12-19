@@ -22,6 +22,7 @@
       "required": ["image", "state", "wait_ms"],
       "properties": {
         "image": { "type": "string", "minLength": 1 },
+        "base_template": { "type": "string", "minLength": 1 },
         "template": { "type": "string" },
         "state": { "type": "string", "enum": ["none", "pending", "ready", "failed"] },
         "tag": { "type": "string" },
@@ -47,6 +48,7 @@
       "required": ["image", "nodes", "wanted", "probes", "failed", "rounds", "complete"],
       "properties": {
         "image": { "type": "string", "minLength": 1 },
+        "base_template": { "type": "string", "minLength": 1 },
         "nodes": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "wanted": { "type": "integer", "minimum": 1 },
         "probes": { "type": "integer", "minimum": 0 },
