@@ -360,20 +360,10 @@ module WarmPoolTtl {
   // on its way (RemovalLands). With no teardown the caller holds the actor
   // again, under its run, and the entry stays.
   //
-  // The handler does not take the answer of _return_popped: it reads
-  // _may_pool again in a second lock hold, and calls remove_nowait when
-  // that says a teardown ran. A reap on another thread can start between
-  // the two lock holds, after the actor is owned again under its run:
-  //   - a reap of the actor's run (any reap, for an actor under
-  //     WARM_POOL_RUN_ID) takes the actor in its snapshot. The actor is
-  //     torn, and remove_nowait is one more removal of its entry;
-  //   - a reap of another run does not take it. The actor stays owned under
-  //     its run and the caller holds it, and remove_nowait drops its entry.
-  // In both cases the step after RecycleCancelled is Expire: an entry that
-  // leaves renewal while the driver still lists the actor. STOPPED, OWNED
-  // and STATE hold. In the second case the driver no longer renews an actor
-  // that it owns and did not tear down; the model does not prove that each
-  // owned actor is renewed (RecycleCancelledOtherRunReapWitness).
+  // The handler uses the boolean returned by _return_popped under the same
+  // lock hold (fixed in #296): when no teardown ran, it does not re-read
+  // _may_pool and does not call remove_nowait, so a concurrent reap of
+  // another run cannot drop the held actor's renewal entry.
   function RecycleCancelled(s: State, a: Actor): State
     requires a in s.releasing && !s.releasing[a].landed
   {
@@ -998,27 +988,6 @@ module WarmPoolTtl {
   }
 
   // A recycle of actor 5 of run 1 is cancelled in suspend() with no
-  // teardown, and the reap of run 2 starts before the handler reads
-  // _may_pool again. The reap does not take actor 5. The remove_nowait of
-  // the handler drops the entry (Expire): actor 5 is owned by run 1, held,
-  // not torn, and not renewed.
-  lemma RecycleCancelledOtherRunReapWitness()
-  {
-    var op := TrackOp(5, Held, Some(1), 0);
-    var s1 := AcquireOwn(Empty(), 5, 1, false);
-    assert s1.tracks == {op};
-    var s2 := TrackLands(s1, op);
-    assert s2.tracks == {} && !HasOp(s2, 5);
-    var s3 := ReleaseStart(s2, 5);
-    var s4 := RecycleCancelled(s3, 5);
-    assert s4.owned[5] == 1 && s4.entries[5] == Entry(Held, Some(1)) && s4.removing == {};
-    var s5 := ReapSnapshot(s4, 2);
-    assert s5.reaps[1].targets == {} && !MayPool(s5, 0);
-    var s6 := Expire(s5, 5);
-    assert 5 !in s6.entries && s6.owned[5] == 1 && 5 in s6.held && 5 !in s6.torn;
-  }
-
-  // A recycle of actor 5 of run 1 is cancelled in suspend() with no
   // teardown since the release popped it. The caller holds the actor again
   // under run 1, the entry stays, and no removal is on its way.
   lemma RecycleCancelledNoTeardownWitness()
@@ -1131,5 +1100,19 @@ module WarmPoolTtl {
     assert s7.owned[5] == WARM && 5 in s7.torn && 5 in s7.removing && 5 in s7.entries;
     var s8 := RemovalLands(s7, 5);
     assert 5 !in s8.entries && s8.removing == {};
+  }
+
+  // An actor owned by run 1 expires on the server: the renewal controller
+  // drops the entry while the driver still lists the actor until a later
+  // release or reap observes it gone.
+  lemma ExpireHeldWitness()
+  {
+    var op := TrackOp(5, Held, Some(1), 0);
+    var s1 := AcquireOwn(Empty(), 5, 1, false);
+    assert s1.tracks == {op};
+    var s2 := TrackLands(s1, op);
+    assert s2.entries == map[5 := Entry(Held, Some(1))] && s2.tracks == {};
+    var s3 := Expire(s2, 5);
+    assert 5 !in s3.entries && s3.owned[5] == 1 && 5 in s3.held;
   }
 }

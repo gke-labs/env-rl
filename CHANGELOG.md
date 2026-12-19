@@ -2020,6 +2020,9 @@ user needs to know across them.
   before switching selectors) so reusing a `RUN_ID` does not attach to a still-terminating pod
   from an earlier run (falling back to `job-name=<job>` with a stderr warning if the Job UID
   cannot be read).
+- `ate-env-rl` (`SubstrateBackendDriver`): `_return_popped` now returns whether the actor was torn down
+  under the same lock hold so a concurrent reap of another run cannot cause cancelled recycles or
+  failed/cancelled unpooled releases to drop TTL renewal for a held environment (#236).
 - `ate-env-api`: on `SIGTERM` or an interrupt, the server lets the requests in
   flight end before it exits. It closes the listener, sends GOAWAY on each
   HTTP/2 connection and waits up to 20 s. After that it closes the connections

@@ -101,9 +101,7 @@ a claim that fails, a claim that finds the actor gone, and a `warm_pool` call wh
 with and without a teardown. `RecycleCancelledNoTeardownWitness` shows that a recycle cancelled with
 no teardown gives the actor back to its caller with its entry.
 `RecycleCancelledAfterTeardownWitness` shows the removal after a recycle that is cancelled once a
-teardown ran. `RecycleCancelledOtherRunReapWitness` shows a cancelled recycle whose entry leaves
-renewal when the reap of another run starts before the handler reads `_may_pool` again. Each of the
-25 actions is in one witness or more.
+teardown ran. Each of the 25 actions is in one witness or more.
 
 In `output_resume.dfy` each action is one step of the process (`Write`, `ProcessExit`), the guest
 (`Open`, `Send`, `SendExit`) or the client (`Recv`, `EndAttempt`, `Cancel`), and an attempt can end
@@ -243,13 +241,11 @@ entry too.
     starts no release or delete of the actor while a call for it is on its way (`!HasOp`). On two
     loops the code can.
   - Calls on their way land in any order. The first-in-first-out order of the queue is not modelled.
-- The cancel handler of a recycle in `warm_pool_ttl.dfy`. `RecycleCancelled` is the lock hold of
-  `_return_popped`. The handler then reads `_may_pool` again in a second lock hold, and calls
-  `remove_nowait` when that read sees a teardown. A reap of another run that starts on another
-  thread between the two lock holds does not take the actor, and `remove_nowait` drops the entry of
-  an actor that stays owned under its run. The model has that removal as the step `Expire`
-  (`RecycleCancelledOtherRunReapWitness`). The three properties hold, and the actor is no longer
-  renewed.
+- The cancel handler of a recycle in `warm_pool_ttl.dfy`. `RecycleCancelled` models the single lock
+  hold of `_return_popped`: the handler uses the boolean returned by `_return_popped` directly (as
+  of #296) and calls `remove_nowait` only when `_return_popped` re-tagged the actor under
+  `WARM_POOL_RUN_ID`. A concurrent reap of another run after `_return_popped` releases the lock no
+  longer drops the renewal entry of an actor that stays owned under its run.
 - Cancellation in `warm_pool_ttl.dfy`. A removal that is on its way always lands. Outside the model:
   a background delete that never runs (no running loop, or cancelled before its first step); and a
   cancel of `_delete_abandoned`, `_delete_unpooled_after_teardown` or `_delete_unpooled` while it
