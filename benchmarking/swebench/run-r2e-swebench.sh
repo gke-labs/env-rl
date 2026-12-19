@@ -1722,17 +1722,35 @@ EOF_PY_DOCKER
 wait_for_pod() {
   local job_name="$1"
   local job_uid=""
+  local raw_uid=""
   local pod_selector="job-name=${job_name}"
+  local uid_warned=0
+  local uid_get_errors=0
   local pod=""
   local states=""
-  job_uid="$(kc -n "${NAMESPACE}" get job "${job_name}" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
-  if [[ -n "${job_uid}" ]]; then
-    pod_selector="controller-uid=${job_uid}"
-  else
-    echo "warning: could not read UID for job ${job_name}; falling back to selector ${pod_selector}" >&2
-  fi
   local deadline=$((SECONDS + START_TIMEOUT))
   while (( SECONDS < deadline )); do
+    if [[ -z "${job_uid}" ]]; then
+      if raw_uid="$(kc -n "${NAMESPACE}" get job "${job_name}" -o jsonpath='{.metadata.uid}')"; then
+        if [[ "${raw_uid}" =~ ^[0-9a-fA-F-]+$ ]]; then
+          job_uid="${raw_uid}"
+          pod_selector="batch.kubernetes.io/controller-uid=${job_uid}"
+        elif (( uid_warned == 0 )); then
+          echo "warning: could not read valid UID for job ${job_name}; falling back to selector ${pod_selector}" >&2
+          uid_warned=1
+        fi
+      else
+        uid_get_errors=$((uid_get_errors + 1))
+        if (( uid_get_errors < 3 )); then
+          sleep 1
+          continue
+        fi
+        if (( uid_warned == 0 )); then
+          echo "warning: could not read valid UID for job ${job_name}; falling back to selector ${pod_selector}" >&2
+          uid_warned=1
+        fi
+      fi
+    fi
     pod="$(kc -n "${NAMESPACE}" get pod -l "${pod_selector}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
     if [[ -n "${pod}" ]]; then
       states="$(kc -n "${NAMESPACE}" get pod "${pod}" -o jsonpath='{range .status.containerStatuses[*]}{.name}={.state}{"\n"}{end}' 2>/dev/null || true)"
