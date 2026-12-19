@@ -3492,3 +3492,109 @@ async def test_fl48_close_async_clears_cancelled_commit_on_cancel_call() -> None
         assert driver._ttl._entries == {}
         assert driver._ttl._task is None
         assert not driver._ttl._pending_calls
+
+async def test_fl41_cancelled_recycle_keeps_ttl_when_other_run_reaps_after_return_popped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FL-41 (#236): a concurrent other-run teardown after _return_popped keeps TTL renewal."""
+    async with _ttl_driver() as (driver, client, clock):
+        inst = await driver.acquire_async("default-template", "run-A")
+        aid = inst.instance_id
+        client.suspend_entered = asyncio.Event()
+        client.suspend_gate = asyncio.Event()
+
+        orig_return_popped = driver._return_popped
+
+        def _return_popped_then_other_run_teardown(
+            actor_id: str, instance: Any, teardowns: int
+        ) -> bool:
+            torn_down = orig_return_popped(actor_id, instance, teardowns)
+            # Increment _teardowns directly to model a concurrent reap of another
+            # run starting right after _return_popped releases self._lock (a real
+            # reap of run-B on another thread also bumps _ttl_reap_seq and records
+            # a teardown generation for run-B, yielding the same outcome for run-A).
+            with driver._lock:
+                driver._teardowns += 1
+            return torn_down
+
+        monkeypatch.setattr(driver, "_return_popped", _return_popped_then_other_run_teardown)
+
+        rel_task = asyncio.create_task(driver.release_async(aid, recycle=True))
+        await asyncio.wait_for(client.suspend_entered.wait(), timeout=2.0)
+        rel_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await rel_task
+
+        assert driver._owned_actors[aid].run_id == "run-A"
+        assert aid in driver._ttl._entries
+        clock.advance(60.0)
+        await _wait_until(lambda: any(c[0] == aid for c in client.ttl_calls))
+
+
+async def test_fl42_failed_delete_restores_ttl_when_other_run_reaps_after_return_popped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FL-42 (#236): a concurrent other-run teardown after _return_popped still restores TTL on failed delete."""
+    async with _ttl_driver() as (driver, client, clock):
+        inst = await driver.acquire_async("default-template", "run-A")
+        aid = inst.instance_id
+        client.delete_fail_ids.add(aid)
+
+        orig_return_popped = driver._return_popped
+
+        def _return_popped_then_other_run_teardown(
+            actor_id: str, instance: Any, teardowns: int
+        ) -> bool:
+            torn_down = orig_return_popped(actor_id, instance, teardowns)
+            # Direct _teardowns bump models a concurrent other-run reap after
+            # _return_popped releases self._lock; a real run-B reap matches.
+            with driver._lock:
+                driver._teardowns += 1
+            return torn_down
+
+        monkeypatch.setattr(driver, "_return_popped", _return_popped_then_other_run_teardown)
+
+        await driver.release_async(aid, recycle=False)
+
+        assert driver._owned_actors[aid].run_id == "run-A"
+        assert aid in driver._ttl._entries
+        clock.advance(60.0)
+        await _wait_until(lambda: any(c[0] == aid for c in client.ttl_calls))
+
+
+async def test_fl42_cancelled_delete_restores_ttl_when_other_run_reaps_after_return_popped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FL-42 (#236): cancelling release_async(recycle=False) in delete() still restores TTL
+    via _restore_ttl_after_failed_delete_nowait when another run reaps after _return_popped."""
+    async with _ttl_driver() as (driver, client, clock):
+        inst = await driver.acquire_async("default-template", "run-A")
+        aid = inst.instance_id
+        client.delete_entered = asyncio.Event()
+        client.delete_gate = asyncio.Event()
+
+        orig_return_popped = driver._return_popped
+
+        def _return_popped_then_other_run_teardown(
+            actor_id: str, instance: Any, teardowns: int
+        ) -> bool:
+            torn_down = orig_return_popped(actor_id, instance, teardowns)
+            with driver._lock:
+                driver._teardowns += 1
+            return torn_down
+
+        monkeypatch.setattr(driver, "_return_popped", _return_popped_then_other_run_teardown)
+
+        try:
+            rel_task = asyncio.create_task(driver.release_async(aid, recycle=False))
+            await asyncio.wait_for(client.delete_entered.wait(), timeout=2.0)
+            rel_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await rel_task
+        finally:
+            client.delete_gate.set()
+
+        assert driver._owned_actors[aid].run_id == "run-A"
+        assert aid in driver._ttl._entries
+        clock.advance(60.0)
+        await _wait_until(lambda: any(c[0] == aid for c in client.ttl_calls))

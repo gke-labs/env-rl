@@ -2014,6 +2014,9 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `ate-env-rl` (`SubstrateDriver`): `_return_popped` now returns whether the actor was torn down
+  under the same lock hold so a concurrent reap of another run cannot cause cancelled recycles or
+  failed/cancelled unpooled releases to drop TTL renewal for a held environment (#236).
 - `ate-env-api`: on `SIGTERM` or an interrupt, the server lets the requests in
   flight end before it exits. It closes the listener, sends GOAWAY on each
   HTTP/2 connection and waits up to 20 s. After that it closes the connections
