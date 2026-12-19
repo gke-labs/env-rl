@@ -500,3 +500,83 @@ def test_recovers_stale_reclaim_dir(tmp_path: pathlib.Path) -> None:
     assert "removing stale kodata lock" in res.stderr
     assert not lock_dir.exists()
     assert not reclaim_dir.exists()
+
+
+def test_pod_wait_uses_controller_uid_to_avoid_stale_pod(
+    tmp_path: pathlib.Path,
+) -> None:
+    """When kubectl returns the Job UID, pod discovery selects by controller-uid so a
+    stale Terminating pod from an earlier run with the same RUN_ID is ignored."""
+    sb = _setup_sandbox(tmp_path)
+    state_dir = sb["state"]
+    _make_executable(
+        sb["bin"] / "kubectl",
+        f"""#!/usr/bin/env bash
+set -euo pipefail
+args=("$@")
+i=0
+while (( i < ${{#args[@]}} )); do
+  case "${{args[$i]}}" in
+    --context|-n) i=$((i + 2)) ;;
+    *) break ;;
+  esac
+done
+cmd="${{args[$i]:-}}"
+case "$cmd" in
+  config)
+    echo "fake-context"
+    ;;
+  apply)
+    cat >/dev/null
+    ;;
+  get)
+    sub="${{args[$((i+1))]:-}}"
+    if [[ "$sub" == "job" ]]; then
+      echo "uid-new-999"
+    elif [[ "$sub" == "pod" ]]; then
+      if [[ "$*" == *"controller-uid=uid-new-999"* ]]; then
+        echo "fresh-pod-1"
+      elif [[ "$*" == *"job-name="* ]]; then
+        echo "stale-terminating-pod-0"
+      elif [[ "$*" == *"containerStatuses"* && "$*" == *"exitCode"* ]]; then
+        echo "0"
+      elif [[ "$*" == *"containerStatuses"* && "$*" == *".state"* ]]; then
+        echo '{{"terminated":{{"exitCode":0}}}}'
+      elif [[ "$*" == *".status.phase"* ]]; then
+        echo "Succeeded"
+      fi
+    fi
+    ;;
+  logs)
+    echo "${{args[$((i+2))]:-}}" > "{state_dir}/logged_pod.txt"
+    ;;
+  cp)
+    dest="${{args[${{#args[@]}}-1]}}"
+    echo '{{"event":"run","ok":true}}' > "$dest"
+    ;;
+  delete)
+    ;;
+esac
+""",
+    )
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"uidtest"}\n', encoding="utf-8")
+
+    res = _run_script(sb, "run-reuse-id", ds, extra_env={"SKIP_REPORT": "1"})
+    assert res.returncode == 0, res.stderr
+    assert "pod fresh-pod-1;" in res.stdout
+    assert "stale-terminating-pod-0" not in res.stdout
+    logged = (state_dir / "logged_pod.txt").read_text(encoding="utf-8").strip()
+    assert logged == "fresh-pod-1", f"expected logs for fresh-pod-1, got {logged!r}"
+
+
+def test_pod_wait_warns_when_job_uid_empty(tmp_path: pathlib.Path) -> None:
+    """When kubectl get job returns an empty UID, run-in-cluster.sh warns on stderr
+    before falling back to job-name=<job>."""
+    sb = _setup_sandbox(tmp_path)
+    ds = tmp_path / "ds.jsonl"
+    ds.write_text('{"id":"uidwarn"}\n', encoding="utf-8")
+    res = _run_script(sb, "run-empty-uid", ds, extra_env={"SKIP_REPORT": "1"})
+    assert res.returncode == 0, res.stderr
+    assert "could not read UID for job" in res.stderr
+    assert "falling back to selector job-name=" in res.stderr

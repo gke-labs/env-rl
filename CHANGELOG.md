@@ -2014,6 +2014,10 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `benchmarking/swebench/run-in-cluster.sh` and `benchmarking/swebench/run-r2e-swebench.sh`:
+  select the loader pod by `controller-uid=<job-uid>` instead of `job-name=<job>` so reusing a
+  `RUN_ID` does not attach to a still-terminating pod from an earlier run (falling back to
+  `job-name=<job>` with a stderr warning if the Job UID cannot be read).
 - `ate-env-api`: on `SIGTERM` or an interrupt, the server lets the requests in
   flight end before it exits. It closes the listener, sends GOAWAY on each
   HTTP/2 connection and waits up to 20 s. After that it closes the connections

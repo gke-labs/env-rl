@@ -1721,11 +1721,19 @@ EOF_PY_DOCKER
 # ContainerCreating fails them.
 wait_for_pod() {
   local job_name="$1"
+  local job_uid=""
+  local pod_selector="job-name=${job_name}"
   local pod=""
   local states=""
+  job_uid="$(kc -n "${NAMESPACE}" get job "${job_name}" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)"
+  if [[ -n "${job_uid}" ]]; then
+    pod_selector="controller-uid=${job_uid}"
+  else
+    echo "warning: could not read UID for job ${job_name}; falling back to selector ${pod_selector}" >&2
+  fi
   local deadline=$((SECONDS + START_TIMEOUT))
   while (( SECONDS < deadline )); do
-    pod="$(kc -n "${NAMESPACE}" get pod -l "job-name=${job_name}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+    pod="$(kc -n "${NAMESPACE}" get pod -l "${pod_selector}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
     if [[ -n "${pod}" ]]; then
       states="$(kc -n "${NAMESPACE}" get pod "${pod}" -o jsonpath='{range .status.containerStatuses[*]}{.name}={.state}{"\n"}{end}' 2>/dev/null || true)"
       if grep -q '^loader=.*\(running\|terminated\)' <<<"${states}" && grep -q '^keep=.*running' <<<"${states}"; then
