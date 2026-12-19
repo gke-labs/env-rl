@@ -1198,6 +1198,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                 self.pooled_origin.discard(actor_id)
                 self.expected_unpooled_restored.discard(actor_id)
                 self.pending_immediate_restore.pop(actor_id, None)
+                self.restore_queued.discard(actor_id)
                 if actor_id in self.warm_claim_nf_expected:
                     self.warm_claim_nf_expected.discard(actor_id)
                     self.expected_lost_pooled.add(actor_id)
@@ -1339,7 +1340,12 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                 self.model_state[actor_id] = entry.state
                 self.model_track_at[actor_id] = now
                 self.model_attempts_at_track[actor_id] = h.server.ttl_attempts[actor_id]
-            self.restore_queued.discard(actor_id)
+            elif model_stale and actor_id not in self.model_entry_gen:
+                self.must_stay_untracked.add(actor_id)
+                self.held.discard(actor_id)
+                self.expected_unpooled_restored.discard(actor_id)
+            if ctrl._closing or model_stale:
+                self.restore_queued.discard(actor_id)
             exp = self.pending_immediate_restore.pop(actor_id, None)
             if exp is not None and not ctrl._closing and not model_stale:
                 restored = ctrl._entries.get(actor_id)
@@ -1401,6 +1407,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                     self.model_attempts_at_track.pop(aid, None)
                     self.known_torn_rfd_cancel_kept.discard(aid)
                     self.pending_immediate_restore.pop(aid, None)
+                    self.restore_queued.discard(aid)
                     self.expected_unpooled_restored.discard(aid)
                     self.held.discard(aid)
                     self.pooled_origin.discard(aid)
@@ -1426,6 +1433,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                 self.model_attempts_at_track.pop(aid, None)
                 self.known_torn_rfd_cancel_kept.discard(aid)
                 self.pending_immediate_restore.pop(aid, None)
+                self.restore_queued.discard(aid)
                 self.expected_unpooled_restored.discard(aid)
                 self.held.discard(aid)
                 self.pooled_origin.discard(aid)
@@ -1558,6 +1566,8 @@ class TtlRenewalMachine(RuleBasedStateMachine):
             if not dop.task.done():
                 continue
             del self.drains[slot]
+            for aid in dop.actors:
+                self.restore_queued.discard(aid)
             if not dop.task.cancelled():
                 exc = dop.task.exception()
                 if exc is not None:
@@ -1844,6 +1854,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
         was_restoring = aid in self.restore_queued
         op.task.cancel()
         self._settle_and_collect()
+        self.restore_queued.discard(aid)
         if was_torn and not was_restoring:
             self.must_stay_untracked.add(aid)
             self.held.discard(aid)
@@ -1907,7 +1918,17 @@ class TtlRenewalMachine(RuleBasedStateMachine):
             # Cancel while restore_after_failed_delete_async is queued on ctrl_queue (#278).
             task.cancel()
             h.spin_driver()
-            assert task.cancelled(), "expected release_async cancel while restore was queued"
+            if not task.cancelled():
+                detail = (
+                    f"exc={task.exception()!r}"
+                    if task.done() and task.exception() is not None
+                    else (f"result={task.result()!r}" if task.done() else "still pending")
+                )
+                raise AssertionError(
+                    f"expected release_async cancel while restore was queued "
+                    f"(done={task.done()}, {detail}, ctrl_queue={len(h.ctrl_queue)}, "
+                    f"loop={h.driver._ttl._loop!r})"
+                )
             h.deliver_all()
         else:
             h.deliver_all()
@@ -1921,6 +1942,9 @@ class TtlRenewalMachine(RuleBasedStateMachine):
     @precondition(
         lambda self: self.h is not None
         and self.h.two_loop
+        and self.h.driver._ttl._loop is not None
+        and not self.h.driver._ttl._loop.is_closed()
+        and not self.h.driver._ttl._closing
         and not self.reap_ops
         and not self.h.ctrl_queue
         and not self._driver_spin_pending
@@ -1954,7 +1978,17 @@ class TtlRenewalMachine(RuleBasedStateMachine):
         # Cancel while report_warm_claim_not_found_async is queued on ctrl_queue (#278).
         task.cancel()
         h.spin_driver()
-        assert task.cancelled(), "expected acquire_async cancel while warm-claim report was queued"
+        if not task.cancelled():
+            detail = (
+                f"exc={task.exception()!r}"
+                if task.done() and task.exception() is not None
+                else (f"result={task.result()!r}" if task.done() else "still pending")
+            )
+            raise AssertionError(
+                f"expected acquire_async cancel while warm-claim report was queued "
+                f"(done={task.done()}, {detail}, ctrl_queue={len(h.ctrl_queue)}, "
+                f"loop={h.driver._ttl._loop!r})"
+            )
         h.deliver_all()
         self._settle_and_collect()
 
@@ -2035,20 +2069,30 @@ class TtlRenewalMachine(RuleBasedStateMachine):
         dop.task.cancel()
         self._settle_and_collect()
         for aid in dop.actors:
-            if was_torn and aid not in self.restore_queued:
-                self.must_stay_untracked.add(aid)
-                self.pooled_origin.discard(aid)
-                self.expected_unpooled_restored.discard(aid)
+            was_restoring = aid in self.restore_queued
+            self.restore_queued.discard(aid)
+            if was_torn and not was_restoring:
+                if aid not in self.model_entry_gen:
+                    self.must_stay_untracked.add(aid)
+                    self.pooled_origin.discard(aid)
+                    self.expected_unpooled_restored.discard(aid)
+                elif (
+                    aid in self.h.driver._owned_actors
+                    and aid not in self.expired_ids
+                    and aid not in self.must_stay_untracked
+                    and aid not in self.closed_out
+                ):
+                    self.pooled_origin.add(aid)
             elif (
                 aid in self.h.driver._owned_actors
                 and aid not in self.expired_ids
                 and aid not in self.must_stay_untracked
                 and aid not in self.closed_out
                 and aid not in self.known_rfd_cancel_dropped
-                and aid not in self.torn
             ):
                 self.pooled_origin.add(aid)
-                self.expected_unpooled_restored.add(aid)
+                if aid not in self.torn and not was_torn:
+                    self.expected_unpooled_restored.add(aid)
 
     def _finish_delete_by_id(self, cid: int, outcome: str) -> None:
         assert self.h is not None
@@ -2245,6 +2289,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                 self.pooled_origin.discard(pr.actor_id)
                 self.expected_unpooled_restored.discard(pr.actor_id)
                 self.pending_immediate_restore.pop(pr.actor_id, None)
+                self.restore_queued.discard(pr.actor_id)
                 self.warm_claim_nf_expected.discard(pr.actor_id)
                 if state == "held":
                     self.expected_lost_held.add(pr.actor_id)
@@ -2289,6 +2334,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
             self.pooled_origin.clear()
             self.expected_unpooled_restored.clear()
             self.pending_immediate_restore.clear()
+            self.restore_queued.clear()
             self.model_entry_gen.clear()
             self.model_state.clear()
             self.model_track_at.clear()
