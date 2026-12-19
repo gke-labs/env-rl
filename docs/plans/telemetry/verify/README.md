@@ -101,7 +101,8 @@ a claim that fails, a claim that finds the actor gone, and a `warm_pool` call wh
 with and without a teardown. `RecycleCancelledNoTeardownWitness` shows that a recycle cancelled with
 no teardown gives the actor back to its caller with its entry.
 `RecycleCancelledAfterTeardownWitness` shows the removal after a recycle that is cancelled once a
-teardown ran. Each of the 25 actions is in one witness or more.
+teardown ran. `ExpireHeldWitness` shows a held actor whose renewal entry leaves when the environment
+expires on the server. Each of the 25 actions is in one witness or more.
 
 In `output_resume.dfy` each action is one step of the process (`Write`, `ProcessExit`), the guest
 (`Open`, `Send`, `SendExit`) or the client (`Recv`, `EndAttempt`, `Cancel`), and an attempt can end
