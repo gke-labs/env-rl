@@ -2361,6 +2361,13 @@ class SubstrateBackendDriver(BackendDriver):
     def _restore_ttl_params(
         self, actor_id: str, teardowns: int, *, check_teardowns: bool = True
     ) -> tuple[bool, str | None]:
+        """Return whether TTL renewal may be restored and the actor's owner run.
+
+        Callers that already decided ownership in the same lock hold (such as
+        ``_return_popped`` returning ``torn_down=False``) pass
+        ``check_teardowns=False``; in that mode ``teardowns`` is unused because
+        a later reap of a different run does not make the held actor stale.
+        """
         with self._lock:
             inst = self._owned_actors.get(actor_id)
             can_restore = (
