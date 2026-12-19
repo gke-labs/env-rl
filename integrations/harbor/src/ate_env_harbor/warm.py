@@ -352,8 +352,23 @@ async def warm_dataset(
     not_prebuilt: Sequence[str] = (),
     on_probe: Callable[[Target, WarmProbe], None] | None = None,
 ) -> WarmReport:
-    """Ensure, wait for the golden and warm every target ((base template, digest) to tasks)
-    through ``ate_env_rl.PreflightWarmer`` (PW-45).
+    """Ensure, wait for the golden and warm every target ((base template, digest) to tasks).
+
+    ``domain`` names a placement domain (``ListPlacementDomains``, which takes
+    the global viewer role) and its selector is used; ``selector`` gives the
+    labels directly; neither warms the base templates' own pools. ``nodes`` 0
+    makes the server count the nodes the selector matches, which takes the
+    global viewer role too and is checked before anything is ensured, as are
+    ``WarmImage``'s limits on the knobs (``check_warm_options``); the
+    count is not taken from the domain, because a pool whose workers carry
+    the same labels is matched as well, and the run lands there too. Every
+    target is ensured first, so the bakes start together; then ``parallel``
+    targets at a time wait for their golden and warm via
+    ``ate_env_rl.PreflightWarmer`` (PW-45). A target's failure (a FAILED or
+    late golden, an API error, a short coverage, probe environments the server
+    could not delete) is recorded in its ``ImageWarmth`` and the others go on;
+    ``WarmReport.ok`` sums it up. A FAILED golden is still warmed: the
+    environments boot from the image, and the nodes then have it.
     """
     if domain and selector:
         raise ValueError("pass a domain name or a selector, not both")
@@ -408,39 +423,43 @@ async def warm_dataset(
         probe_on_golden_timeout=False,
         fail_poll_on_non_transient=True,
         retry_transient=False,
+        golden_timeout_resets_on_progress=False,
     )
     pf = await warmer.run()
     dom_cov = pf.domains[0]
+    outcomes = warmer.golden_outcomes
+    rpc_errors = warmer.warm_rpc_errors
     images_out: list[ImageWarmth] = []
     for (target, tasks), g_rec, ic in zip(targets.items(), pf.goldens, dom_cov.images, strict=True):
         base, image = target
-        g_state = warmer._goldens[target]
+        outcome = outcomes[target]
         warmth = ImageWarmth(
             image=image,
             base_template=base,
             tasks=list(tasks),
             template=g_rec.template,
         )
-        if g_state.skip_probe:
+        if outcome.skip_probe:
             if g_rec.state == "pending":
                 warmth.golden = "TIMEOUT"
                 warmth.error = (
                     f"golden snapshot of {g_rec.template} still PENDING after {golden_timeout:g}s"
                 )
             else:
-                warmth.error = g_state.raw_error or g_rec.error
+                warmth.error = outcome.raw_error or g_rec.error
             images_out.append(warmth)
             continue
 
         warmth.golden = g_rec.state.upper()
         problems: list[str] = []
         if g_rec.state == "failed":
-            warmth.golden_error = g_state.raw_error or g_rec.error
+            warmth.golden_error = outcome.raw_error or g_rec.error
             problems.append(f"golden snapshot failed: {warmth.golden_error}")
 
-        if ic.wanted == 0 and ic.probes == 0 and ic.error:
-            # WarmImage RPC failed before returning a coverage summary.
-            problems.append(ic.error)
+        rpc_err = rpc_errors.get((dom_name, base, image))
+        if rpc_err is not None and not rpc_err.had_probes:
+            # WarmImage RPC failed before streaming any probes or returning a summary.
+            problems.append(rpc_err.error)
         else:
             cov = WarmImageCoverage(
                 nodes=tuple(ic.nodes),
@@ -449,12 +468,14 @@ async def warm_dataset(
                 failed=ic.failed,
                 rounds=ic.rounds,
                 complete=ic.complete,
-                error=ic.error,
+                error=rpc_err.error if rpc_err is not None else ic.error,
                 undeleted_probes=tuple(ic.undeleted_probes),
                 waited=ic.waited_ms / 1000.0,
             )
             warmth.coverage = cov
-            if not cov.complete:
+            if rpc_err is not None:
+                problems.append(rpc_err.error)
+            elif not cov.complete:
                 short = f"{len(cov.nodes)} of {cov.wanted} nodes warmed"
                 problems.append(f"{short}: {cov.error}" if cov.error else short)
             if cov.undeleted_probes:
