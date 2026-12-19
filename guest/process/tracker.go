@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -160,6 +161,10 @@ type ProcessState struct {
 	Signal     syscall.Signal // nonzero if the process was terminated by a signal
 	StartedAt  time.Time
 	FinishedAt time.Time
+	// forget sets pruned and the spool sizes it saw before it removes the
+	// spool. A stream short of them lost output (RS-48).
+	pruned                     bool
+	prunedStdout, prunedStderr int64
 
 	StdoutPath string
 	StderrPath string
@@ -176,6 +181,14 @@ type ProcessState struct {
 	timer    *time.Timer
 	timedOut atomic.Bool // set when the timeout fired and killed the process
 	proc     *os.Process // cmd.Process, set before reap starts
+}
+
+// lostOutput reports whether forget removed the spool before a stream at these
+// offsets read all of it (RS-48).
+func (p *ProcessState) lostOutput(stdout, stderr int64) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.pruned && (stdout < p.prunedStdout || stderr < p.prunedStderr)
 }
 
 // Exited reports whether the process has been reaped.
@@ -870,8 +883,22 @@ func (t *Tracker) pruneExpired() {
 	}
 }
 
-// forget drops a process and its spool. Caller holds t.mu.
+// forget drops a process and its spool. Before it removes the spool, it records
+// the spool sizes, so a stream that has not read them all fails (RS-48).
+// Caller holds t.mu.
 func (t *Tracker) forget(state *ProcessState) {
+	size := func(path string) int64 {
+		n, err := spoolSize(path)
+		if err != nil {
+			// An unknown size fails every stream that still reads it.
+			return math.MaxInt64
+		}
+		return n
+	}
+	stdout, stderr := size(state.StdoutPath), size(state.StderrPath)
+	state.mu.Lock()
+	state.pruned, state.prunedStdout, state.prunedStderr = true, stdout, stderr
+	state.mu.Unlock()
 	_ = os.Remove(state.StdoutPath)
 	_ = os.Remove(state.StderrPath)
 	delete(t.processes, state.ProcessID)

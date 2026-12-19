@@ -15,6 +15,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -42,13 +43,13 @@ func newPlacementDomainsCommand() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "placement-domains",
-		Short: "List the worker pools a worker selector can address: labels, nodes, slots per node",
+		Short: "List the worker pools a worker selector can address: labels, nodes, slots, cache",
 		Long: "List the placement domains: each worker pool with the labels its workers carry (the selector a\n" +
 			"create --worker-selector or a placement plan uses to keep environments in it), its nodes, its\n" +
-			"workers and the environments one node runs at once. With --template, only the pools that\n" +
-			"template's own worker selector matches: the ones a worker selector for it can address.\n" +
-			"ate-env-api reads them from Substrate's workers, which takes the global viewer role\n" +
-			"(ate-env manifest access-policy --global), with or without a template.",
+			"workers, the environments one node runs at once, and its per-node image-cache capacity. With\n" +
+			"--template, only the pools that template's own worker selector matches: the ones a worker selector\n" +
+			"for it can address. ate-env-api reads them from Substrate's workers, which takes the global viewer\n" +
+			"role (ate-env manifest access-policy --global), with or without a template.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			client, err := auth.newClient(cmd, endpoint)
@@ -66,7 +67,25 @@ func newPlacementDomainsCommand() *cobra.Command {
 			}
 			out := cmd.OutOrStdout()
 			if asJSON {
-				b, err := protojson.MarshalOptions{UseProtoNames: true, EmitUnpopulated: true}.Marshal(&ateenvv1alpha.ListPlacementDomainsResponse{Domains: domains})
+				dto := placementDomainsJSON{
+					Domains: make([]placementDomainJSON, 0, len(domains)),
+				}
+				for _, d := range domains {
+					sel := d.GetSelector()
+					if sel == nil {
+						sel = map[string]string{}
+					}
+					dto.Domains = append(dto.Domains, placementDomainJSON{
+						Name:            d.GetName(),
+						WorkerNamespace: d.GetWorkerNamespace(),
+						Selector:        sel,
+						Nodes:           d.GetNodes(),
+						Workers:         d.GetWorkers(),
+						NodeSlots:       d.GetNodeSlots(),
+						NodeCacheBytes:  d.GetNodeCacheBytes(),
+					})
+				}
+				b, err := json.Marshal(dto)
 				if err != nil {
 					return err
 				}
@@ -74,10 +93,10 @@ func newPlacementDomainsCommand() *cobra.Command {
 				return err
 			}
 			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(tw, "NAME\tNAMESPACE\tNODES\tWORKERS\tSLOTS\tSELECTOR")
+			fmt.Fprintln(tw, "NAME\tNAMESPACE\tNODES\tWORKERS\tSLOTS\tCACHE\tSELECTOR")
 			for _, d := range domains {
-				fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\n", d.GetName(), d.GetWorkerNamespace(), d.GetNodes(), d.GetWorkers(),
-					map[bool]string{true: "-", false: fmt.Sprint(d.GetNodeSlots())}[d.GetNodeSlots() == 0], formatSelector(d.GetSelector()))
+				fmt.Fprintf(tw, "%s\t%s\t%d\t%d\t%s\t%s\t%s\n", d.GetName(), d.GetWorkerNamespace(), d.GetNodes(), d.GetWorkers(),
+					map[bool]string{true: "-", false: fmt.Sprint(d.GetNodeSlots())}[d.GetNodeSlots() == 0], formatCacheBytes(d.GetNodeCacheBytes()), formatSelector(d.GetSelector()))
 			}
 			return tw.Flush()
 		},
@@ -89,6 +108,53 @@ func newPlacementDomainsCommand() *cobra.Command {
 	cmd.Flags().StringVar(&atespace, "atespace", "", "Substrate atespace of the template (defaults to --template-atespace, else "+apiservice.DefaultAtespace+")")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the domains as JSON")
 	return cmd
+}
+
+// placementDomainsJSON is the JSON output of `ate-env placement-domains --json`
+// (PW-54). Marshaling with encoding/json instead of protojson keeps
+// node_cache_bytes as a JSON integer rather than a quoted int64 string, so both
+// protojson.Unmarshal and swebench.ReadPlacementDomains decode it directly.
+type placementDomainsJSON struct {
+	Domains []placementDomainJSON `json:"domains"`
+}
+
+type placementDomainJSON struct {
+	Name            string            `json:"name"`
+	WorkerNamespace string            `json:"worker_namespace"`
+	Selector        map[string]string `json:"selector"`
+	Nodes           int32             `json:"nodes"`
+	Workers         int32             `json:"workers"`
+	NodeSlots       int32             `json:"node_slots"`
+	NodeCacheBytes  int64             `json:"node_cache_bytes"`
+}
+
+// formatCacheBytes formats usable per-node image-cache bytes as a compact IEC
+// string without spaces (e.g. "192.0GiB"), or "-" when zero/unknown (PW-54).
+func formatCacheBytes(b int64) string {
+	if b <= 0 {
+		return "-"
+	}
+	const (
+		kib = 1 << 10
+		mib = 1 << 20
+		gib = 1 << 30
+		tib = 1 << 40
+		pib = 1 << 50
+	)
+	switch {
+	case b >= pib:
+		return fmt.Sprintf("%.1fPiB", float64(b)/pib)
+	case b >= tib:
+		return fmt.Sprintf("%.1fTiB", float64(b)/tib)
+	case b >= gib:
+		return fmt.Sprintf("%.1fGiB", float64(b)/gib)
+	case b >= mib:
+		return fmt.Sprintf("%.1fMiB", float64(b)/mib)
+	case b >= kib:
+		return fmt.Sprintf("%.1fKiB", float64(b)/kib)
+	default:
+		return fmt.Sprintf("%dB", b)
+	}
 }
 
 // formatSelector renders labels as k=v pairs, sorted, comma separated.

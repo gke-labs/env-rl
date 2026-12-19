@@ -19,6 +19,7 @@ import (
 	"flag"
 	"io"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -107,15 +108,36 @@ const (
 //     checks of WF-3 and WF-4 hold for each text and for a run that holds
 //     both.
 func TestAwaitWakeProperties(t *testing.T) {
-	if f := flag.Lookup("rapid.checks"); f != nil && f.Value.String() == f.DefValue {
-		_ = f.Value.Set("2000")
-		defer func() { _ = f.Value.Set(f.DefValue) }()
-	}
+	setDefaultRapidChecks(t, 2000)
 	prevOut := log.Writer()
 	log.SetOutput(io.Discard)
 	t.Cleanup(func() { log.SetOutput(prevOut) })
 
 	synctestrapid.Check(t, checkAwaitWake)
+}
+
+// setDefaultRapidChecks raises rapid's default check count to defaultChecks
+// when the caller has not explicitly set -rapid.checks on the command line.
+func setDefaultRapidChecks(t *testing.T, defaultChecks int) {
+	t.Helper()
+	f := flag.Lookup("rapid.checks")
+	if f == nil {
+		return
+	}
+	explicit := false
+	flag.Visit(func(fl *flag.Flag) {
+		if fl.Name == "rapid.checks" {
+			explicit = true
+		}
+	})
+	if explicit {
+		return
+	}
+	prev := f.Value.String()
+	if err := f.Value.Set(strconv.Itoa(defaultChecks)); err != nil {
+		t.Fatalf("set rapid.checks=%d: %v", defaultChecks, err)
+	}
+	t.Cleanup(func() { _ = f.Value.Set(prev) })
 }
 
 // wakeStep is what one probe meets: its latency, the router's answer

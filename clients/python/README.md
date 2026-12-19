@@ -694,7 +694,11 @@ await env.delete()                         # remove permanently, in any state
 ```
 
 A suspended environment keeps its filesystem and can be woken again just
-by sending it guest traffic. `SuspendMode.LOCAL` returns once the snapshot is
+by sending it guest traffic. On a template registered with
+`ate-env manifest template --snapshot-fidelity rootfs`, it keeps the root
+filesystem only: the wake boots it again, without its processes or the files
+in `/tmp`, and `Env.is_alive()` then answers false on an `Env` that probed it
+before the suspend, because the guest boot ID is new. `SuspendMode.LOCAL` returns once the snapshot is
 on the worker's node and leaves the upload to object storage in the
 background: the environment resumes on that node until the upload lands, its
 status is `PAUSED` meanwhile, and a node lost before then takes the snapshot
@@ -1178,6 +1182,55 @@ raised: `report.ok`, `report.failed`, and `report.check(name)` read it, and
 checks. `preflight()`, which `setup()` and `run()` call, runs the connectivity
 check and any configured server feature checks, raising on failure. The observer
 records the call as the phase `preflight_report`.
+
+For loaded digest-pinned derived images, `preflight_report()` appends disk
+headroom checks (`disk:<domain>` or `disk`) after `placement` and server feature
+checks, and optional pull-permission probes (`pull:<scope>`) last:
+
+- **Disk headroom (`node_disk_budget_bytes`, `image_sizes`, `unpack_factor`,
+  `disk_headroom_fraction`):** Reuses the single `ListPlacementDomains` call to
+  sum estimated unpacked image bytes per matched placement domain. Compressed
+  bytes per derived image come from `image_sizes[image]` first, then from the
+  maximum positive integer in `Task.metadata["image_bytes_compressed"]` across
+  loaded tasks without `Task.template`. Unpacked bytes are
+  `math.ceil(compressed * unpack_factor)`. `unpack_factor` defaults to `2.5`
+  (use `3.0` for heavier datasets such as R2E-Gym). Images without a known size
+  are never treated as zero: a domain whose known bytes fit reports `skipped`
+  with the unknown count, while a domain whose known bytes already exceed its
+  usable budget reports `failed`. When the server populates
+  `PlacementDomain.node_cache_bytes` (positive usable unpacked image-cache bytes
+  per node, already excluding `atelet` watermarks), it takes precedence over
+  `node_disk_budget_bytes` with `disk_headroom_fraction` defaulting to `0.0`.
+  Otherwise `node_disk_budget_bytes` (a single `int` or per-domain mapping
+  keyed by `<worker_namespace>/<name>` or `<name>`) supplies the raw budget with
+  `disk_headroom_fraction` defaulting to `0.20` (matching `atelet`'s 80%
+  image-cache low watermark, or pass any value in `[0.0, 1.0)`). When neither the
+  server nor `node_disk_budget_bytes` provides a budget, the domain check is
+  `skipped`.
+- **Pull permission (`check_pull=True`):** Opt-in (`False` by default so default
+  `preflight_report()` stays read-only). When enabled, sends at most one
+  `CheckImagePull` RPC per unique repository scope (`<host>/<project>/<repo>`
+  for `*.pkg.dev` Artifact Registry repositories with at least three non-empty
+  path segments, normalized registry host otherwise) and worker selector, capped
+  at 4 in flight with a 210 s per-call timeout (so a report with `N` probes can
+  take up to `ceil(N / 4) * 210 s` when the server does not answer). Each probe
+  tests one representative image under
+  `atelet`'s credential provider using an ephemeral disabled-golden template
+  without starting a golden snapshot bake. Because `atelet` caches unpacked
+  layers by digest, a node that already holds that digest skips the registry and
+  reports `ok` (noted in the check's `detail`). After the probe, the server
+  deletes the ephemeral actor and template. Any resource cleanup could not
+  delete is appended to `detail` (`undeleted_actor` / `undeleted_template`).
+  Older servers without `CheckImagePull` report `skipped`.
+
+```python
+report = fleet.preflight_report(
+    strict=True,
+    check_pull=True,
+    node_disk_budget_bytes=192 * 1024**3,
+    unpack_factor=3.0,  # e.g. for R2E-Gym
+)
+```
 
 `FleetConfig(preflight=True)` warms those pools before the run: `run()` puts
 every loaded task's digest-pinned image on every node of the pools its creates

@@ -1,12 +1,15 @@
 # Plan: preflight pull-permission and disk-headroom checks
 
-Status: proposal, 2026-12-18, checked against `main` at `3fef899f`. The criteria are `AE-34` to
-`AE-39` and `AE-44` (`AE-40` to `AE-43` stay free for #275) in
-[ate-env-api/acceptance-criteria.md](../ate-env-api/acceptance-criteria.md), `PW-53` to `PW-55` in
+Status: implemented except `PW-55`; statuses checked against `main` at `393a73fd` (2026-12-18). The
+background and design sections below keep the #262 proposal written against `3fef899f`. Plan and
+criteria merged in #262: `AE-34` to `AE-39` and `AE-44` (`AE-40` to `AE-43` are the shutdown
+criteria of #275) in [ate-env-api/acceptance-criteria.md](../ate-env-api/acceptance-criteria.md),
+`PW-53` to `PW-55` in
 [preflight-warmer/acceptance-criteria.md](../preflight-warmer/acceptance-criteria.md), and `FL-101`
-to `FL-109` in [acceptance-criteria.md](./acceptance-criteria.md). Decisions `PC-A` to `PC-E` are
-proposals until review. Issue: #230. Part 1 of #230 (the OpenHands setup script, `OH-32` to `OH-36`)
-is met by #259.
+to `FL-109` in [acceptance-criteria.md](./acceptance-criteria.md). #285 meets `AE-34` to `AE-38`,
+`AE-44`, `PW-53`, and `PW-54`. #286 meets `FL-101` to `FL-109`, and #302 meets `AE-39` (the live
+cluster run). `PW-55` stays open (blocked on upstream Substrate). Issue: #230. Part 1 of #230 (the
+OpenHands setup script, `OH-32` to `OH-36`) is met by #259.
 
 ## Goal
 
@@ -137,18 +140,21 @@ errors propagate via `toGRPCError`), and `warmSelector` merges the selector (`Fa
 conflict). `DeriveImageTemplate` runs next (`InvalidArgument` on failure).
 
 `CheckImagePull` calls `listedNodes` on the merged selector. If `ListWorkers` returns
-`PermissionDenied`, it falls back to `capNodes = 1` so clusters without the global viewer role can
-still probe one node. Any other `listedNodes` error (including `FailedPrecondition` when no active
-worker matches) propagates via `toGRPCError`, matching `WarmImage`.
+`PermissionDenied`, it falls back to `capNodes = 1` and keys `warmSlots` on the base template's
+selector so clusters without the global viewer role can still probe one node while distinct caller
+`worker_selector` values share that cap and cannot grow `warmSlots`. Any other `listedNodes` error
+(including `FailedPrecondition` when no active worker matches) propagates via `toGRPCError`,
+matching `WarmImage`.
 
 A single child context `pctx` bounded by `probe_timeout` wraps `slots.acquire` and all probe calls
 so a stuck `WarmImage` round cannot hang a probe indefinitely when the caller sets no gRPC deadline.
-`CheckImagePull` acquires one slot from `warmSlots` using key `selectorKey(mergedSelector)` and
-limit `capNodes * s.warmMaxProbesPerNode()` (default 2 per node). It generates one shared name
-`pull-probe-<16 hex>` (27 characters, independent of base template length and within 63 characters)
-for both the ephemeral template and the probe actor. Using 16 hex digits avoids the `-<12 hex>`
-suffix shape of `<base>-<digest12>` that `internal/reporter` (`templateOf`) and #222 (`TG-A`) use to
-recognize derived templates. On the derived template copy, it sets
+`CheckImagePull` acquires one slot from `warmSlots` using key `selectorKey(mergedSelector)` (or
+`selectorKey(baseTmpl.GetWorkerSelector().GetMatchLabels())` when `ListWorkers` returned
+`PermissionDenied`) and limit `capNodes * s.warmMaxProbesPerNode()` (default 2 per node). It
+generates one shared name `pull-probe-<16 hex>` (27 characters, independent of base template length
+and within 63 characters) for both the ephemeral template and the probe actor. Using 16 hex digits
+avoids the `-<12 hex>` suffix shape of `<base>-<digest12>` that `internal/reporter` (`templateOf`)
+and #222 (`TG-A`) use to recognize derived templates. On the derived template copy, it sets
 `snapshot_config.golden_snapshot_config.mode` to `GOLDEN_SNAPSHOT_MODE_DISABLED`, sets
 `preferred_fidelity` to `SNAPSHOT_FIDELITY_MEMORY` whenever it is `SNAPSHOT_FIDELITY_UNSPECIFIED`
 (including when `snapshot_config` is nil, for compatibility with fakes and older servers;
@@ -198,8 +204,9 @@ is not called). On definitive `CreateActor` refusal, it skips actor deletion. Wh
 created or actor deletion succeeds or returns `NotFound`, it calls `DeleteActorTemplate` using the
 template's UID precondition (treating `ate.ErrNotFound` as deleted and retrying transient `Aborted`,
 `Unavailable`, and `ResourceExhausted`). On a cut-off `CreateActorTemplate` with no UID yet, it
-attempts `DeleteActorTemplate` with an empty UID. Any leftover name is logged and returned in
-`undeleted_actor` or `undeleted_template`.
+attempts `DeleteActorTemplate` with an empty UID and rechecks across `warmLateCreateSettle` when
+`DeleteActorTemplate` observes `NotFound` so a late-committing template is deleted. Any leftover
+name is logged with its atespace and returned in `undeleted_actor` or `undeleted_template`.
 
 ### Pull-probe deduplication key and RPC shape (`PC-B`)
 
@@ -595,9 +602,10 @@ configured `labels`/`time_to_live`), followed by `disk` / `disk:*`, then `pull` 
 
 ## Pull requests
 
-| Pull request | Content                                                                                                                                                                                             | Criteria                                               | After                    |
-| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ------------------------ |
-| this         | This plan and the `AE`, `PW`, and `FL` criteria                                                                                                                                                     | `AE-34`..`39`, `AE-44`, `PW-53`..`55`, `FL-101`..`109` |                          |
-| 1            | Proto, `CheckImagePull`, `PlacementDomain.node_cache_bytes`, Go/Python clients, CLI, parity files, threat model, stale `CRASHED`-delete comments in `placement.go` (`WarmImage`, `deleteWarmProbe`) | `AE-34` to `AE-39`, `AE-44`, `PW-53`, `PW-54`          | this                     |
-| 2            | Python fleet `preflight_report()` pull and disk checks, async parity, mock driver, `clients/python/README.md`                                                                                       | `FL-101` to `FL-109`                                   | 1                        |
-| 3            | Populate `PlacementDomain.node_cache_bytes` from `Worker.status` with smallest-positive aggregation                                                                                                 | `PW-55`                                                | 1 and upstream Substrate |
+| Pull request | Content                                                                                                                                                                                             | Criteria                                               | After                       |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | --------------------------- |
+| #262         | This plan and the `AE`, `PW`, and `FL` criteria                                                                                                                                                     | `AE-34`..`39`, `AE-44`, `PW-53`..`55`, `FL-101`..`109` |                             |
+| #285         | Proto, `CheckImagePull`, `PlacementDomain.node_cache_bytes`, Go/Python clients, CLI, parity files, threat model, stale `CRASHED`-delete comments in `placement.go` (`WarmImage`, `deleteWarmProbe`) | `AE-34` to `AE-38`, `AE-44`, `PW-53`, `PW-54`          | #262                        |
+| #286         | Python fleet `preflight_report()` pull and disk checks, async parity, mock driver, `clients/python/README.md`                                                                                       | `FL-101` to `FL-109`                                   | #285                        |
+| #302         | Record the live GKE Workload Identity run of `CheckImagePull`                                                                                                                                       | `AE-39`                                                | #285                        |
+| follow-up    | Populate `PlacementDomain.node_cache_bytes` from `Worker.status` with smallest-positive aggregation                                                                                                 | `PW-55`                                                | #285 and upstream Substrate |

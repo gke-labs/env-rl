@@ -16,12 +16,16 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
+import os
 import re
+import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import grpc
 import pytest
@@ -72,7 +76,7 @@ def _sandbox(fake_client, **kw) -> AteEnvSandbox:
     import asyncio
 
     prov._CLIENTS.clear()
-    prov._CLIENTS[asyncio.get_running_loop()] = {("fake", ""): fake_client}
+    prov._CLIENTS[asyncio.get_running_loop()] = {("fake", "", None): fake_client}
     return sb
 
 
@@ -2753,3 +2757,375 @@ async def test_ua10_start_still_raises_start_error(fake_stack, monkeypatch):
     assert type(exc_create.value) is SandboxStartError
     assert exc_create.value.reason == "crashed"
     assert server.probe_calls == 0
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    tmp = path.parent / f".{path.name}.tmp.{uuid.uuid4().hex}"
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def test_ua16_default_auth_env_resolves_token_file_and_errors(tmp_path, monkeypatch):
+    """UA-16: default auth_token_env resolves via resolve_auth_token_source() and validates eagerly."""
+    # 1) Unset -> both None.
+    sb_none = AteEnvSandbox(image=PINNED, endpoint="fake")
+    assert sb_none._token is None
+    assert sb_none._token_file is None
+
+    # 2) Static SUBSTRATE_ENV_AUTH_TOKEN (trimmed; whitespace-only -> None).
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "  static-tok \n")
+    sb_static = AteEnvSandbox(image=PINNED, endpoint="fake")
+    assert sb_static._token == "static-tok"
+    assert sb_static._token_file is None
+
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", " \t\n ")
+    sb_blank = AteEnvSandbox(image=PINNED, endpoint="fake")
+    assert sb_blank._token is None
+    assert sb_blank._token_file is None
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+
+    # 3) File-backed SUBSTRATE_ENV_AUTH_TOKEN_FILE -> _token=None, _token_file=plain str path.
+    tok_file = tmp_path / "token"
+    tok_file.write_text("  file-secret \n", encoding="utf-8")
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", f"  {tok_file} \n")
+    sb_file = AteEnvSandbox(image=PINNED, endpoint="fake")
+    assert sb_file._token is None
+    assert sb_file._token_file == str(tok_file)
+    assert type(sb_file._token_file) is str
+
+    # Whitespace-only SUBSTRATE_ENV_AUTH_TOKEN_FILE -> both None.
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", " \t\n ")
+    sb_blank_file = AteEnvSandbox(image=PINNED, endpoint="fake")
+    assert sb_blank_file._token is None
+    assert sb_blank_file._token_file is None
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tok_file))
+
+    # 4) Conflict: both SUBSTRATE_ENV_AUTH_TOKEN and SUBSTRATE_ENV_AUTH_TOKEN_FILE set.
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "static-tok")
+    with pytest.raises(ValueError, match="cannot both be set"):
+        AteEnvSandbox(image=PINNED, endpoint="fake")
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+
+    # 5) Invalid token files: missing, unreadable (directory), non-UTF-8, empty, control, non-ASCII.
+    unreadable_dir = tmp_path / "a-dir"
+    unreadable_dir.mkdir()
+    non_utf8 = tmp_path / "non_utf8"
+    non_utf8.write_bytes(b"\xff\xfe")
+    empty_file = tmp_path / "empty"
+    empty_file.write_text("   \n", encoding="utf-8")
+    ctrl_file = tmp_path / "ctrl"
+    ctrl_file.write_text("tok\x00bad\n", encoding="utf-8")
+    multiline_file = tmp_path / "multi"
+    multiline_file.write_text("line1\nline2\n", encoding="utf-8")
+    non_ascii_file = tmp_path / "non_ascii"
+    non_ascii_file.write_text("tök\n", encoding="utf-8")
+
+    for bad_path, pattern in (
+        (tmp_path / "missing", "ate_env_rl: reading SUBSTRATE_ENV_AUTH_TOKEN_FILE"),
+        (unreadable_dir, "ate_env_rl: reading SUBSTRATE_ENV_AUTH_TOKEN_FILE"),
+        (non_utf8, "ate_env_rl: reading SUBSTRATE_ENV_AUTH_TOKEN_FILE"),
+        (empty_file, "is empty"),
+        (ctrl_file, "control or non-ASCII"),
+        (multiline_file, "control or non-ASCII"),
+        (non_ascii_file, "control or non-ASCII"),
+    ):
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(bad_path))
+        with pytest.raises(ValueError, match=pattern):
+            AteEnvSandbox(image=PINNED, endpoint="fake")
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+
+    # 6) Invalid SUBSTRATE_ENV_AUTH_TOKEN values (control / non-ASCII).
+    for bad_val in ("tok\x01bad", "tok\rbad", "line1\nline2", "tök"):
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", bad_val)
+        with pytest.raises(ValueError, match="control or non-ASCII"):
+            AteEnvSandbox(image=PINNED, endpoint="fake")
+
+
+def test_ua16_custom_auth_token_env_ignores_default_token_file(tmp_path, monkeypatch):
+    """UA-16: a custom auth_token_env reads only that variable and ignores both default vars."""
+    valid_file = tmp_path / "valid-token"
+    valid_file.write_text("default-file-secret\n", encoding="utf-8")
+
+    # Even when default env vars conflict AND point to a missing file, custom env ignores both.
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "default-inline")
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tmp_path / "missing-token"))
+    monkeypatch.delenv("CUSTOM_TOKEN", raising=False)
+    sb_unset = AteEnvSandbox(image=PINNED, endpoint="fake", auth_token_env="CUSTOM_TOKEN")
+    assert sb_unset._token is None
+    assert sb_unset._token_file is None
+
+    monkeypatch.setenv("CUSTOM_TOKEN", "  \t\n ")
+    sb_ws = AteEnvSandbox(image=PINNED, endpoint="fake", auth_token_env="CUSTOM_TOKEN")
+    assert sb_ws._token is None
+    assert sb_ws._token_file is None
+
+    monkeypatch.setenv("CUSTOM_TOKEN", "  custom-tok \n")
+    sb_set = AteEnvSandbox(image=PINNED, endpoint="fake", auth_token_env="CUSTOM_TOKEN")
+    assert sb_set._token == "custom-tok"
+    assert sb_set._token_file is None
+
+    # Valid SUBSTRATE_ENV_AUTH_TOKEN_FILE alone is also ignored when custom auth_token_env is used.
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(valid_file))
+    monkeypatch.delenv("CUSTOM_TOKEN", raising=False)
+    sb_valid_ignored = AteEnvSandbox(image=PINNED, endpoint="fake", auth_token_env="CUSTOM_TOKEN")
+    assert sb_valid_ignored._token is None
+    assert sb_valid_ignored._token_file is None
+
+
+async def test_ua17_client_for_and_coordinator_forward_token_file(fake_stack, tmp_path, monkeypatch):
+    """UA-17: _client_for, _SandboxCoordinator, _coordinator, and AteEnvSandbox support
+    token_file, reject conflicts before side effects, and reload rotated token files."""
+    import builtins
+
+    _, fakes = fake_stack
+    tok_file = tmp_path / "tok"
+    tok_file.write_text("tok-v1\n", encoding="utf-8")
+
+    class _StrSub(str):
+        pass
+
+    coord: prov._SandboxCoordinator | None = None
+    coord_noauth: prov._SandboxCoordinator | None = None
+    coord_static: prov._SandboxCoordinator | None = None
+    prov._CLIENTS.clear()
+    prov._COORDINATORS.clear()
+    try:
+        # 1) _client_for rejects conflicts (including ""), invalid token_file, and unreadable paths
+        # (including missing files and embedded NUL bytes) without mutating _CLIENTS.
+        for tok in ("static", ""):
+            with pytest.raises(ValueError, match="not both"):
+                prov._client_for(fakes.endpoint, tok, token_file=str(tok_file))
+        with pytest.raises(ValueError, match="must not be empty"):
+            prov._client_for(fakes.endpoint, None, token_file="")
+        for bad_tf in (b"/tmp/tok", bytearray(b"/tmp/tok"), tok_file, 123):
+            with pytest.raises(TypeError, match="token_file must be a str"):
+                prov._client_for(fakes.endpoint, None, token_file=bad_tf)  # type: ignore[arg-type]
+        for bad_path in (str(tmp_path / "missing-token"), f"{tmp_path}/bad\x00tok"):
+            with pytest.raises(ValueError, match="ate_env_rl: reading auth_token_file"):
+                prov._client_for(fakes.endpoint, None, token_file=bad_path)
+        assert len(prov._CLIENTS) == 0
+
+        # 2) _client_for keys by (endpoint, token or "", token_file) and reloads on atomic replace.
+        c_file = prov._client_for(fakes.endpoint, None, token_file=str(tok_file))
+        assert prov._client_for(fakes.endpoint, None, token_file=_StrSub(str(tok_file))) is c_file
+        loop = asyncio.get_running_loop()
+        assert (fakes.endpoint, "", str(tok_file)) in prov._CLIENTS[loop]
+
+        # Conflict still fails even when a matching entry is already cached.
+        with pytest.raises(ValueError, match="not both"):
+            prov._client_for(fakes.endpoint, "", token_file=str(tok_file))
+
+        # Send RPC with v1, atomically replace with v2, send RPC with v2 on the same cached client.
+        fakes.grpc_auth.clear()
+        await c_file.create("ua-rot-1", atespace="ate-env", template_name="swe-2c6g", rootfs_image=PINNED)
+        assert fakes.grpc_auth[-1][1] == ["Bearer tok-v1"]
+
+        _atomic_write(tok_file, "tok-v2\n")
+        await c_file.get("ua-rot-1", atespace="ate-env")
+        assert fakes.grpc_auth[-1][1] == ["Bearer tok-v2"]
+        await c_file.delete("ua-rot-1", atespace="ate-env")
+
+        # 3) token_file=None ignores both ambient env vars (even when conflicting) and caches under (endpoint, "", None).
+        with monkeypatch.context() as mp:
+            mp.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "ambient-tok")
+            mp.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tok_file))
+            c_noauth = prov._client_for(fakes.endpoint, None)
+            assert c_noauth is not c_file
+            assert (fakes.endpoint, "", None) in prov._CLIENTS[loop]
+            fakes.grpc_auth.clear()
+            await c_noauth.create("ua-noauth-1", atespace="ate-env", template_name="swe-2c6g", rootfs_image=PINNED)
+            assert fakes.grpc_auth[-1][1] == []
+            await c_noauth.delete("ua-noauth-1", atespace="ate-env")
+
+        c_static = prov._client_for(fakes.endpoint, "static-tok")
+        assert (fakes.endpoint, "static-tok", None) in prov._CLIENTS[loop]
+        fakes.grpc_auth.clear()
+        await c_static.create("ua-static-1", atespace="ate-env", template_name="swe-2c6g", rootfs_image=PINNED)
+        assert fakes.grpc_auth[-1][1] == ["Bearer static-tok"]
+        await c_static.delete("ua-static-1", atespace="ate-env")
+
+        # 4) Keyword-only token_file, preserved positional params, and conflict/validation checks.
+        coord_init_sig = inspect.signature(prov._SandboxCoordinator.__init__)
+        assert [
+            p.name
+            for p in coord_init_sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ] == [
+            "self", "limit", "lease_s", "endpoint", "atespace",
+            "token", "recheck_s", "sweep_s", "delete_timeout_s",
+        ]
+        assert coord_init_sig.parameters["token_file"].kind == inspect.Parameter.KEYWORD_ONLY
+        coord_fn_sig = inspect.signature(prov._coordinator)
+        assert [
+            p.name
+            for p in coord_fn_sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ] == ["prefix", "limit", "lease_s", "endpoint", "atespace", "token"]
+        assert coord_fn_sig.parameters["token_file"].kind == inspect.Parameter.KEYWORD_ONLY
+        with pytest.raises(TypeError):
+            prov._coordinator("ua", 1, 1.0, fakes.endpoint, "ate-env", None, str(tok_file))  # type: ignore[misc]
+
+        for tok in ("static", ""):
+            with pytest.raises(ValueError, match="not both"):
+                prov._SandboxCoordinator(
+                    limit=0, lease_s=1.0, endpoint=fakes.endpoint, token=tok, token_file=str(tok_file)
+                )
+        with pytest.raises(ValueError, match="must not be empty"):
+            prov._SandboxCoordinator(limit=0, lease_s=1.0, endpoint=fakes.endpoint, token_file="")
+        for bad_tf in (b"/tmp/tok", bytearray(b"/tmp/tok"), tok_file, 123):
+            with pytest.raises(TypeError, match="token_file must be a str"):
+                prov._SandboxCoordinator(
+                    limit=0, lease_s=1.0, endpoint=fakes.endpoint, token_file=bad_tf  # type: ignore[arg-type]
+                )
+
+        # _coordinator checks conflicts and validation BEFORE importing ray or touching _COORDINATORS
+        # (both when _COORDINATORS is empty and when a matching coordinator is already cached).
+        real_import = builtins.__import__
+
+        def fail_ray_import(name, *args, **kwargs):
+            if name == "ray":
+                raise AssertionError("ray should not be imported when token_file args are invalid")
+            return real_import(name, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(builtins, "__import__", fail_ray_import)
+            for cached in (False, True):
+                prov._COORDINATORS.clear()
+                if cached:
+                    prov._COORDINATORS["ua-sandbox-coordinator"] = object()
+                for tok in ("static", ""):
+                    with pytest.raises(ValueError, match="not both"):
+                        prov._coordinator(
+                            "ua", 1, 1.0, fakes.endpoint, "ate-env", tok, token_file=str(tok_file)
+                        )
+                with pytest.raises(ValueError, match="must not be empty"):
+                    prov._coordinator("ua", 1, 1.0, fakes.endpoint, "ate-env", None, token_file="")
+                with pytest.raises(TypeError, match="token_file must be a str"):
+                    prov._coordinator(
+                        "ua", 1, 1.0, fakes.endpoint, "ate-env", None, token_file=tok_file  # type: ignore[arg-type]
+                    )
+        prov._COORDINATORS.clear()
+
+        # 5) _SandboxCoordinator.sweep() uses auth_token_file (reloading on rotation) or auth_token="".
+        await c_file.create("ua-sweep-1", atespace="ate-env", template_name="swe-2c6g", rootfs_image=PINNED)
+        await c_file.create("ua-sweep-2", atespace="ate-env", template_name="swe-2c6g", rootfs_image=PINNED)
+        coord = prov._SandboxCoordinator(
+            limit=0, lease_s=1.0, endpoint=fakes.endpoint, atespace="ate-env",
+            sweep_s=3600.0, token_file=_StrSub(str(tok_file)),
+        )
+        assert type(coord._token_file) is str
+        coord.abandon("ua-sweep-1")
+        coord._sweeper.cancel()
+        fakes.grpc_auth.clear()
+        assert await coord.sweep() == 1
+        assert fakes.grpc_auth[-1][1] == ["Bearer tok-v2"]
+
+        _atomic_write(tok_file, "tok-v3\n")
+        coord.abandon("ua-sweep-2")
+        coord._sweeper.cancel()
+        fakes.grpc_auth.clear()
+        assert await coord.sweep() == 1
+        assert fakes.grpc_auth[-1][1] == ["Bearer tok-v3"]
+
+        # Unauthenticated coordinator ignores both ambient default auth env vars (even conflicting).
+        await c_file.create("ua-sweep-3", atespace="ate-env", template_name="swe-2c6g", rootfs_image=PINNED)
+        with monkeypatch.context() as mp:
+            mp.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "ambient-tok")
+            mp.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tok_file))
+            coord_noauth = prov._SandboxCoordinator(
+                limit=0, lease_s=1.0, endpoint=fakes.endpoint, atespace="ate-env", sweep_s=3600.0
+            )
+            coord_noauth.abandon("ua-sweep-3")
+            coord_noauth._sweeper.cancel()
+            fakes.grpc_auth.clear()
+            assert await coord_noauth.sweep() == 1
+            assert fakes.grpc_auth[-1][1] == []
+
+        # Static-token coordinator sends its bearer token on sweep.
+        await c_file.create("ua-sweep-4", atespace="ate-env", template_name="swe-2c6g", rootfs_image=PINNED)
+        coord_static = prov._SandboxCoordinator(
+            limit=0, lease_s=1.0, endpoint=fakes.endpoint, atespace="ate-env",
+            token="static-tok", sweep_s=3600.0,
+        )
+        coord_static.abandon("ua-sweep-4")
+        coord_static._sweeper.cancel()
+        fakes.grpc_auth.clear()
+        assert await coord_static.sweep() == 1
+        assert fakes.grpc_auth[-1][1] == ["Bearer static-tok"]
+
+        # 6) AteEnvSandbox and _coordinator forward plain-str token_file to _client_for and .remote().
+        remote_calls: list[tuple[tuple, dict]] = []
+
+        class _FakeActorHandle:
+            def __getattr__(self, _name):
+                class _Method:
+                    def remote(self, *_a, **_kw):
+                        fut = asyncio.get_running_loop().create_future()
+                        fut.set_result(None)
+                        return fut
+
+                return _Method()
+
+        class _FakeRemoteClass:
+            def options(self, **_kw):
+                return self
+
+            def remote(self, *args, **kwargs):
+                coord_init_sig.bind(None, *args, **kwargs)
+                remote_calls.append((args, kwargs))
+                return _FakeActorHandle()
+
+        fake_ray = ModuleType("ray")
+        fake_ray.is_initialized = lambda: True  # type: ignore[attr-defined]
+        fake_ray.remote = lambda **_kw: (lambda _cls: _FakeRemoteClass())  # type: ignore[attr-defined]
+
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "ray", fake_ray)
+            prov._coordinator(
+                "ua-sub", 0, 10.0, fakes.endpoint, "ate-env", None, token_file=_StrSub(str(tok_file))
+            )
+            assert len(remote_calls) == 1
+            assert remote_calls[0][1] == {"token_file": str(tok_file)}
+            assert type(remote_calls[0][1]["token_file"]) is str
+            remote_calls.clear()
+
+            mp.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tok_file))
+            sb = AteEnvSandbox(
+                image=PINNED,
+                endpoint=fakes.endpoint,
+                atespace="ate-env",
+                template="swe-2c6g",
+                actor_prefix="ua-tf",
+                startup_concurrency=0,
+            )
+            assert sb._token is None and sb._token_file == str(tok_file)
+            fakes.processes.next_procs.append(FakeProc(exit_code=0))
+            fakes.grpc_auth.clear()
+            await sb.start()
+            assert remote_calls == [
+                ((0, sb.start_wait_s + 600.0, fakes.endpoint, "ate-env", None), {"token_file": str(tok_file)})
+            ]
+            assert any(
+                method.endswith("/CreateEnvironment") and vals == ["Bearer tok-v3"]
+                for method, vals in fakes.grpc_auth
+            )
+            await sb.stop()
+    finally:
+        clients_to_close: list = []
+        for per_loop in prov._CLIENTS.values():
+            clients_to_close.extend(per_loop.values())
+        for c_obj in (coord, coord_noauth, coord_static):
+            if c_obj is None:
+                continue
+            if c_obj._sweeper is not None and not c_obj._sweeper.done():
+                c_obj._sweeper.cancel()
+            if c_obj._client is not None:
+                clients_to_close.append(c_obj._client)
+        prov._CLIENTS.clear()
+        prov._COORDINATORS.clear()
+        seen_ids: set[int] = set()
+        for c in clients_to_close:
+            if c is not None and id(c) not in seen_ids:
+                seen_ids.add(id(c))
+                await c.close()

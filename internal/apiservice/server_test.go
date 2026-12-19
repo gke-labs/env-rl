@@ -876,6 +876,145 @@ func TestCreateFromImageRecreatesFailedTemplate(t *testing.T) {
 	}
 }
 
+// AE-5: a derived template whose golden snapshot failed is recreated at once,
+// inside the backoff, when a create names its digest from another repository
+// (without tag or digest): the bake may have failed on a repository the nodes
+// can't reach. The recreated template runs the reference the create named. A
+// baking template, a failed one under the same reference, or one under the same
+// repository with another tag, is used as is.
+func TestCreateFromImageRecreatesFailedTemplateFromAnotherRepository(t *testing.T) {
+	digest := strings.SplitN(testRootfsImage, "@sha256:", 2)[1]
+	mirror := "mirror.example.com/library/python@sha256:" + digest
+	sameRepoTagged := "docker.io/library/python:3.12@sha256:" + digest
+	cases := []struct {
+		name      string
+		golden    *ateapipb.GoldenSnapshotStatus
+		image     string
+		recreate  bool
+		wantImage string
+	}{
+		{"failed, other repository", failedGolden(), mirror, true, mirror},
+		{"failed, same reference", failedGolden(), testRootfsImage, false, testRootfsImage},
+		{"failed, same repository different tag", failedGolden(), sameRepoTagged, false, testRootfsImage},
+		{"baking, other repository", nil, mirror, false, testRootfsImage},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			envClient, control := newTestEnv(t)
+			// Failed a minute ago: inside failedTemplateRecreateAfter.
+			seedDerivedTemplate(t, control, tc.golden, time.Minute)
+			control.RequireTemplate = true
+
+			resp, err := envClient.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "img", RootfsImage: tc.image})
+			if err != nil {
+				t.Fatalf("CreateEnvironment: %v", err)
+			}
+			if got := resp.GetEnvironment().GetTemplate().GetName(); got != testDerivedTemplate {
+				t.Errorf("response template = %q, want %q", got, testDerivedTemplate)
+			}
+			tmpl := control.Template("ate-env", testDerivedTemplate)
+			if tmpl == nil {
+				t.Fatalf("derived template %q is gone", testDerivedTemplate)
+			}
+			if recreated := tmpl.GetMetadata().GetUid() != "seeded"; recreated != tc.recreate {
+				t.Errorf("derived template recreated = %v (uid %q), want %v", recreated, tmpl.GetMetadata().GetUid(), tc.recreate)
+			}
+			if got := tmpl.GetContainers()[0].GetImage(); got != tc.wantImage {
+				t.Errorf("derived container image = %q, want %q", got, tc.wantImage)
+			}
+		})
+	}
+}
+
+// AE-5: alternating between two failing repositories inside the backoff does
+// not rebake repeatedly; each failing repository is tried at most once per
+// failedTemplateRecreateAfter on a replica, while an unseen third repository
+// still gets one immediate attempt.
+func TestCreateFromImageAlternatingFailedRepositoriesRespectsBackoff(t *testing.T) {
+	digest := strings.SplitN(testRootfsImage, "@sha256:", 2)[1]
+	repoA := testRootfsImage
+	repoATagged := "docker.io/library/python:3.12@sha256:" + digest
+	repoB := "mirror.example.com/library/python@sha256:" + digest
+	repoC := "mirror2.example.com/library/python@sha256:" + digest
+
+	envClient, control := newTestEnv(t)
+	seedDerivedTemplate(t, control, failedGolden(), time.Minute)
+	_, createsBefore := control.TemplateCalls()
+
+	failCurrent := func() {
+		t.Helper()
+		cur := control.Template("ate-env", testDerivedTemplate)
+		if cur == nil {
+			t.Fatal("derived template gone")
+		}
+		if cur.GetStatus().GetGoldenSnapshotStatus().GetErrorMessage() != "" {
+			return
+		}
+		cur.Metadata.UpdateTime = timestamppb.New(time.Now())
+		cur.Status = &ateapipb.ActorTemplateStatus{GoldenSnapshotStatus: failedGolden()}
+		control.AddTemplate(cur)
+	}
+
+	ctx := context.Background()
+	for i := range 10 {
+		img := repoB
+		if i%2 == 1 {
+			img = repoA
+		}
+		if _, err := envClient.EnsureImageTemplate(ctx, &ateenvv1alpha.EnsureImageTemplateRequest{RootfsImage: img}); err != nil {
+			t.Fatalf("call %d (%s): %v", i, img, err)
+		}
+		failCurrent()
+	}
+	deletes, creates := control.TemplateCalls()
+	if deletes != 1 || creates-createsBefore != 1 {
+		t.Fatalf("after 10 alternating calls: deletes=%d creates=%d, want 1 and 1", deletes, creates-createsBefore)
+	}
+
+	if _, err := envClient.EnsureImageTemplate(ctx, &ateenvv1alpha.EnsureImageTemplateRequest{RootfsImage: repoC}); err != nil {
+		t.Fatalf("repoC: %v", err)
+	}
+	failCurrent()
+	if _, err := envClient.EnsureImageTemplate(ctx, &ateenvv1alpha.EnsureImageTemplateRequest{RootfsImage: repoATagged}); err != nil {
+		t.Fatalf("repoATagged: %v", err)
+	}
+	deletes, creates = control.TemplateCalls()
+	if deletes != 2 || creates-createsBefore != 2 {
+		t.Fatalf("after repoC and tagged repoA: deletes=%d creates=%d, want 2 and 2", deletes, creates-createsBefore)
+	}
+}
+
+// AE-5: the kept-template backoff applies before the other-repository check, so
+// two creates from another repository against an in-use failed template perform
+// zero deletes and only one ListActors call.
+func TestCreateFromImageKeepsFailedTemplateFromAnotherRepository(t *testing.T) {
+	mirror := "mirror.example.com/library/python@sha256:" + strings.SplitN(testRootfsImage, "@sha256:", 2)[1]
+	envClient, control := newTestEnv(t)
+	seedDerivedTemplate(t, control, failedGolden(), time.Minute)
+	createOnDerived(t, envClient, "old-env")
+
+	listsBefore := control.ListCalls()
+	ctx := context.Background()
+	for _, id := range []string{"img1", "img2"} {
+		if _, err := envClient.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: id, RootfsImage: mirror}); err != nil {
+			t.Fatalf("CreateEnvironment %s: %v", id, err)
+		}
+	}
+	if deletes, _ := control.TemplateCalls(); deletes != 0 {
+		t.Errorf("DeleteActorTemplate calls = %d, want 0", deletes)
+	}
+	if got := control.ListCalls() - listsBefore; got != 1 {
+		t.Errorf("ListActors calls = %d, want 1", got)
+	}
+	tmpl := control.Template("ate-env", testDerivedTemplate)
+	if tmpl.GetMetadata().GetUid() != "seeded" {
+		t.Errorf("derived template uid = %q, want seeded", tmpl.GetMetadata().GetUid())
+	}
+	if got := tmpl.GetContainers()[0].GetImage(); got != testRootfsImage {
+		t.Errorf("derived container image = %q, want %q", got, testRootfsImage)
+	}
+}
+
 // A failed template that an environment can lose state on is kept: a
 // recreate gives it a new uid, and a suspended environment would resume
 // without its rootfs. Creates on a kept template still succeed. A crashed

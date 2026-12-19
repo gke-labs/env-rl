@@ -68,14 +68,14 @@ defer client.Close()
 The `Client` lifecycle methods operate on environments. You can `Create` an environment and get an
 `Env` handle. The `Env` struct exposes `ID`, `Info`, `Probe`, `IsAlive`, and `Atespace` methods.
 Other lifecycle operations include `Get`, `List`, `SetTimeToLive`, `Fork`, `SetEgressPolicy`,
-`GetEgressPolicy`, `CheckEgress`, `Probe`, `ServerInfo`, `EnsureImageTemplate`, and
-`ListPlacementDomains`. `Env.Probe` and `Env.IsAlive` check liveness without waking a suspended
-environment and track the first non-empty actor `uid` and `guest_boot_id` seen on the handle.
-`Environment.GetCrashReason()` returns the control-plane crash message when `Status` is
-`ENVIRONMENT_STATUS_CRASHED`, and an empty string otherwise. `NewClient` sets a 32 MiB per-message
-gRPC max receive size for every RPC on dialed connections (including streams) so a full 1,000-item
-`List` page of crashed environments succeeds; a caller-supplied `GRPCConn` keeps its own receive
-limit (4 MiB by default in gRPC).
+`GetEgressPolicy`, `CheckEgress`, `Probe`, `ServerInfo`, `EnsureImageTemplate`,
+`ListPlacementDomains`, `WarmImage`, and `CheckImagePull`. `Env.Probe` and `Env.IsAlive` check
+liveness without waking a suspended environment and track the first non-empty actor `uid` and
+`guest_boot_id` seen on the handle. `Environment.GetCrashReason()` returns the control-plane crash
+message when `Status` is `ENVIRONMENT_STATUS_CRASHED`, and an empty string otherwise. `NewClient`
+sets a 32 MiB per-message gRPC max receive size for every RPC on dialed connections (including
+streams) so a full 1,000-item `List` page of crashed environments succeeds; a caller-supplied
+`GRPCConn` keeps its own receive limit (4 MiB by default in gRPC).
 
 ```go
 env, err := client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "dev1"})

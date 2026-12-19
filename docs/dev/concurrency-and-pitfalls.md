@@ -88,15 +88,17 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
 ### 6. Idempotent derived `ActorTemplate` creation and failed golden-snapshot recovery
 
 - **`internal/apiservice/{imagetemplate.go,templaterecover.go,server.go}` (`DeriveImageTemplate`,
-  `keptUID`)**: Concurrent workers race on `<base>-<digest:12>` (`imageTemplateDigestLen = 12`),
-  Substrate leaves failed `golden_snapshot_status.error_message` unretried, and deleting an in-use
-  template strips rootfs volumes on resume. `CreateEnvironment` takes `imageTemplateLock` only when
-  `rootfs_image` is set (direct `Template.Name` creates skip it), and `ensureImageTemplate` holds a
-  process-local per-template read lock (`imageTemplateLocks`) through `CreateActor`
-  (`docs/plans/ate-env-api/acceptance-criteria.md`). `getOrCreateImageTemplate` reuses on cross-path
-  `sameImageDigest`, fails with `codes.FailedPrecondition` on mismatch, and treats
-  `codes.AlreadyExists` as success after the winner's digest check. If a golden failed
-  `>= failedTemplateRecreateAfter` (10m) ago, `ensureImageTemplate` write-locks and calls
+  `keptUID`, `failedRepos`)**: Concurrent workers race on `<base>-<digest:12>`
+  (`imageTemplateDigestLen = 12`), Substrate leaves failed `golden_snapshot_status.error_message`
+  unretried, and deleting an in-use template strips rootfs volumes on resume. `CreateEnvironment`
+  takes `imageTemplateLock` only when `rootfs_image` is set (direct `Template.Name` creates skip
+  it), and `ensureImageTemplate` holds a process-local per-template read lock (`imageTemplateLocks`)
+  through `CreateActor` (`docs/plans/ate-env-api/acceptance-criteria.md`).
+  `getOrCreateImageTemplate` reuses on cross-path `sameImageDigest`, fails with
+  `codes.FailedPrecondition` on mismatch, and treats `codes.AlreadyExists` as success after the
+  winner's digest check. If a golden failed `>= failedTemplateRecreateAfter` (10m) ago, or the
+  request names its digest from another repository (without tag or digest) that has not failed on
+  this replica within `failedTemplateRecreateAfter`, `ensureImageTemplate` write-locks and calls
   `recreateFailedImageTemplate` (by UID at 0 `templateUsers`).
 
 ## Client connection pooling and event loops

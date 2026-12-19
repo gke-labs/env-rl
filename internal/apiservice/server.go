@@ -469,7 +469,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 		lock.mu.RUnlock()
 		return "", nil, nil, err
 	}
-	if !lock.recreateDue(tmpl, time.Now()) {
+	if !lock.recreateDue(tmpl, image, time.Now()) {
 		return name, tmpl, lock.mu.RUnlock, nil
 	}
 	lock.mu.RUnlock()

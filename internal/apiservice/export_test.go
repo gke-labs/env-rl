@@ -59,6 +59,13 @@ func (s *Server) WarmProbesInFlight() int {
 	return total
 }
 
+// WarmSlotRegistryLen reports how many selector keys warmSlots holds.
+func (s *Server) WarmSlotRegistryLen() int {
+	s.warmSlots.mu.Lock()
+	defer s.warmSlots.mu.Unlock()
+	return len(s.warmSlots.m)
+}
+
 // SetWarmLateCreateSettle sets how long WarmImage watches for the late create
 // of a probe whose create was never confirmed, for the duration of t.
 func SetWarmLateCreateSettle(t *testing.T, d time.Duration) {

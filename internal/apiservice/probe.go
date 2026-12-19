@@ -195,8 +195,7 @@ func (s *Server) ProbeEnvironment(ctx context.Context, req *ateenvv1alpha.ProbeE
 			if cerr := callerContextErr(ctx); cerr != nil {
 				return nil, cerr
 			}
-			budgetEndedTry := errors.Is(tryCtxErr, context.DeadlineExceeded) ||
-				(status.Code(err) == codes.DeadlineExceeded && !time.Now().Before(deadline))
+			budgetEndedTry := errors.Is(tryCtxErr, context.DeadlineExceeded) || !time.Now().Before(deadline)
 			if !budgetEndedTry {
 				return nil, err
 			}

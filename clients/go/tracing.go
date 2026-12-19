@@ -82,6 +82,7 @@ const (
 	opEnsureImageTemplate        = "ensure_image_template"
 	opListPlacementDomains       = "list_placement_domains"
 	opWarmImage                  = "warm_image"
+	opCheckImagePull             = "check_image_pull"
 )
 
 // tracePropagator is the only propagator the client uses: W3C Trace

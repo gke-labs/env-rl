@@ -636,6 +636,143 @@ func TestDefaultWakeBudgetCoversSidecarWakeupTimeout(t *testing.T) {
 	}
 }
 
+// runManifestTemplate runs "ate-env manifest template" with a guest image
+// and extra, and returns what it printed.
+func runManifestTemplate(t *testing.T, extra ...string) (string, error) {
+	t.Helper()
+	cmd := newManifestCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs(append([]string{"template", "--guest-image=example.com/guest@sha256:aaaa"}, extra...))
+	err := cmd.Execute()
+	return out.String(), err
+}
+
+// templateSnapshotConfig returns the snapshotConfig of the ActorTemplate that
+// "ate-env manifest template" prints for extra.
+func templateSnapshotConfig(t *testing.T, extra ...string) map[string]any {
+	t.Helper()
+	out, err := runManifestTemplate(t, extra...)
+	if err != nil {
+		t.Fatalf("manifest template %v: %v", extra, err)
+	}
+	var doc struct {
+		SnapshotConfig map[string]any `json:"snapshotConfig"`
+	}
+	if err := yaml.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("manifest template %v: %v\n%s", extra, err, out)
+	}
+	return doc.SnapshotConfig
+}
+
+// TestTS1ManifestTemplateSnapshotFidelity checks TS-1: --snapshot-fidelity
+// renders snapshotConfig.preferredFidelity, and without the flag the template
+// is MEMORY, names no golden snapshot mode, and equals the one for
+// --snapshot-fidelity=memory.
+func TestTS1ManifestTemplateSnapshotFidelity(t *testing.T) {
+	for _, tc := range []struct {
+		flags []string
+		want  string
+	}{
+		{nil, "SNAPSHOT_FIDELITY_MEMORY"},
+		{[]string{"--snapshot-fidelity=memory"}, "SNAPSHOT_FIDELITY_MEMORY"},
+		{[]string{"--snapshot-fidelity=rootfs"}, "SNAPSHOT_FIDELITY_ROOTFS"},
+	} {
+		sc := templateSnapshotConfig(t, tc.flags...)
+		if got := sc["preferredFidelity"]; got != tc.want {
+			t.Errorf("manifest template %v: preferredFidelity = %v, want %s", tc.flags, got, tc.want)
+		}
+	}
+	unset, err := runManifestTemplate(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	memory, err := runManifestTemplate(t, "--snapshot-fidelity=memory")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unset != memory {
+		t.Errorf("--snapshot-fidelity=memory changes the template:\n%s\nwithout the flag:\n%s", memory, unset)
+	}
+	if strings.Contains(unset, "goldenSnapshotConfig") {
+		t.Errorf("the default template names a golden snapshot mode:\n%s", unset)
+	}
+}
+
+// TestTS2ManifestTemplateGoldenSnapshot checks TS-2: --golden-snapshot renders
+// snapshotConfig.goldenSnapshotConfig.mode with either fidelity, and without
+// the flag the template has no goldenSnapshotConfig.
+func TestTS2ManifestTemplateGoldenSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		flags []string
+		want  string // "" means no goldenSnapshotConfig
+	}{
+		{nil, ""},
+		{[]string{"--snapshot-fidelity=rootfs"}, ""},
+		{[]string{"--golden-snapshot=enabled"}, "GOLDEN_SNAPSHOT_MODE_ENABLED"},
+		{[]string{"--golden-snapshot=disabled"}, "GOLDEN_SNAPSHOT_MODE_DISABLED"},
+		{[]string{"--snapshot-fidelity=rootfs", "--golden-snapshot=disabled"}, "GOLDEN_SNAPSHOT_MODE_DISABLED"},
+		{[]string{"--snapshot-fidelity=rootfs", "--golden-snapshot=enabled"}, "GOLDEN_SNAPSHOT_MODE_ENABLED"},
+	} {
+		sc := templateSnapshotConfig(t, tc.flags...)
+		golden, has := sc["goldenSnapshotConfig"].(map[string]any)
+		if tc.want == "" {
+			if has {
+				t.Errorf("manifest template %v: goldenSnapshotConfig = %v, want none", tc.flags, golden)
+			}
+			continue
+		}
+		if got := golden["mode"]; got != tc.want {
+			t.Errorf("manifest template %v: goldenSnapshotConfig.mode = %v, want %s", tc.flags, got, tc.want)
+		}
+	}
+}
+
+// TestTS3TS4ManifestTemplateRejectsBadSnapshotFlags checks TS-3 and TS-4: the
+// volumes fidelity (TS-3), and an unknown value, another case or an empty
+// value of either flag (TS-4), fail the command with an error that names the
+// flag, and print no template.
+func TestTS3TS4ManifestTemplateRejectsBadSnapshotFlags(t *testing.T) {
+	for _, tc := range []struct {
+		flag string
+		want []string
+	}{
+		{"--snapshot-fidelity=volumes", []string{"--snapshot-fidelity", "no durable volume"}},
+		{"--snapshot-fidelity=disk", []string{"--snapshot-fidelity", "memory or rootfs"}},
+		{"--snapshot-fidelity=ROOTFS", []string{"--snapshot-fidelity", "memory or rootfs"}},
+		{"--snapshot-fidelity=", []string{"--snapshot-fidelity", "must not be empty"}},
+		{"--golden-snapshot=off", []string{"--golden-snapshot", "enabled or disabled"}},
+		{"--golden-snapshot=Disabled", []string{"--golden-snapshot", "enabled or disabled"}},
+		{"--golden-snapshot=", []string{"--golden-snapshot", "must not be empty"}},
+	} {
+		out, err := runManifestTemplate(t, tc.flag)
+		if err == nil {
+			t.Errorf("%s: no error", tc.flag)
+			continue
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(err.Error(), w) {
+				t.Errorf("%s: error %q lacks %q", tc.flag, err, w)
+			}
+		}
+		// cobra prints the usage on an error, so look for a template key.
+		if strings.Contains(out, "containers:") {
+			t.Errorf("%s printed a template:\n%s", tc.flag, out)
+		}
+	}
+}
+
+// TestTS4BuildTemplateRejectsUnknownFidelity checks TS-4 below the command:
+// buildTemplate refuses a fidelity that snapshotConfig would read as memory.
+func TestTS4BuildTemplateRejectsUnknownFidelity(t *testing.T) {
+	cfg := testTemplateConfig()
+	cfg.snapshotFidelity = "disk"
+	if _, err := buildTemplate(cfg); err == nil || !strings.Contains(err.Error(), "--snapshot-fidelity") {
+		t.Errorf("buildTemplate with fidelity %q: err %v, want one that names --snapshot-fidelity", cfg.snapshotFidelity, err)
+	}
+}
+
 func TestManifestTemplateCommandWakeupTimeout(t *testing.T) {
 	run := func(extra ...string) (string, error) {
 		cmd := newManifestCommand()

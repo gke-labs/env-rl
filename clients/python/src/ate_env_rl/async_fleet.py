@@ -33,6 +33,14 @@ from typing import Any
 
 import grpc
 
+from ._preflight_checks import (
+    DEFAULT_UNPACK_FACTOR,
+    build_disk_checks,
+    build_pull_targets,
+    capture_preflight_domains,
+    filter_derived_images,
+    validate_preflight_report_options,
+)
 from .backend.base import _accepts_kwarg
 from .config import FleetConfig
 from .errors import PreflightError, RpcError, SandboxStartError
@@ -593,9 +601,32 @@ class AsyncSandboxFleet:
                 await asyncio.to_thread(self.backend.preflight)
             await self._ensure_server_features_async()
 
-    async def preflight_report(self, strict: bool = False) -> PreflightReport:
-        """As SandboxFleet.preflight_report, on the event loop (FL-4)."""
-        images = self._fleet._preflight_image_list()
+    async def preflight_report(
+        self,
+        strict: bool = False,
+        *,
+        check_pull: bool = False,
+        node_disk_budget_bytes: int | Mapping[str, int] | None = None,
+        image_sizes: Mapping[str, int] | None = None,
+        unpack_factor: int | float = DEFAULT_UNPACK_FACTOR,
+        disk_headroom_fraction: int | float | None = None,
+    ) -> PreflightReport:
+        """As SandboxFleet.preflight_report, on the event loop (FL-4, FL-108).
+
+        Uses ``preflight_checks_async`` and ``preflight_pull_checks_async``
+        when defined on the backend, falling back to ``preflight_checks`` and
+        ``preflight_pull_checks`` in a worker thread.
+        """
+        opts = validate_preflight_report_options(
+            check_pull=check_pull,
+            node_disk_budget_bytes=node_disk_budget_bytes,
+            image_sizes=image_sizes,
+            unpack_factor=unpack_factor,
+            disk_headroom_fraction=disk_headroom_fraction,
+        )
+        tasks = self._fleet.tasks
+        images = list(dict.fromkeys(t.image for t in tasks if not t.template))
+        derived_images = filter_derived_images(images, self.backend)
         with self.observer.phase("preflight_report", backend=self._backend_label):
             try:
                 if hasattr(self.backend, "preflight_async"):
@@ -605,15 +636,53 @@ class AsyncSandboxFleet:
                 checks = [PreflightCheck("connectivity", "ok")]
             except Exception as e:  # noqa: BLE001 - reported; strict=True raises
                 checks = [PreflightCheck("connectivity", "failed", f"{type(e).__name__}: {e}")]
-            if checks[0].status != "ok":
+            connectivity_ok = checks[0].status == "ok"
+            domains = None
+            if not connectivity_ok:
                 checks += _skipped_checks(images, "the connectivity check failed")
             elif hasattr(self.backend, "preflight_checks_async"):
-                checks += await self.backend.preflight_checks_async(images)
+                with capture_preflight_domains(self.backend) as captured:
+                    checks += await self.backend.preflight_checks_async(images)
+                domains = captured.domains
             elif hasattr(self.backend, "preflight_checks"):
-                checks += await asyncio.to_thread(self.backend.preflight_checks, images)
+                with capture_preflight_domains(self.backend) as captured:
+                    checks += await asyncio.to_thread(self.backend.preflight_checks, images)
+                domains = captured.domains
             checks += await self._server_feature_preflight_checks_async(
-                connectivity_ok=(checks[0].status == "ok")
+                connectivity_ok=connectivity_ok
             )
+            checks += build_disk_checks(
+                derived_images,
+                tasks,
+                self.backend,
+                domains,
+                connectivity_ok=connectivity_ok,
+                options=opts,
+            )
+            if opts.check_pull and derived_images:
+                has_pull_async = hasattr(self.backend, "preflight_pull_checks_async")
+                has_pull_sync = hasattr(self.backend, "preflight_pull_checks")
+                if not has_pull_async and not has_pull_sync:
+                    checks.append(
+                        PreflightCheck(
+                            "pull",
+                            "skipped",
+                            f"{type(self.backend).__name__} does not support pull checks",
+                        )
+                    )
+                else:
+                    pull_targets = build_pull_targets(derived_images, self.backend)
+                    if not connectivity_ok:
+                        checks += [
+                            PreflightCheck(t.name, "skipped", "the connectivity check failed")
+                            for t in pull_targets
+                        ]
+                    elif has_pull_async:
+                        checks += await self.backend.preflight_pull_checks_async(pull_targets)
+                    else:
+                        checks += await asyncio.to_thread(
+                            self.backend.preflight_pull_checks, pull_targets
+                        )
             return _report(checks, strict)
 
     async def plan(self) -> FleetPlan:

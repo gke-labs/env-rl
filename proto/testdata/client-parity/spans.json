@@ -366,6 +366,22 @@
     }
   },
   {
+    "operation": "check_image_pull",
+    "inputs": {
+      "rootfs_image": "ubuntu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "template": "layered",
+      "template_atespace": "t-space",
+      "atespace": "t-space"
+    },
+    "expected_span": "check_image_pull",
+    "expected_attributes": {
+      "ate.atespace": "t-space",
+      "ate.template.name": "layered",
+      "ate.template.atespace": "t-space",
+      "ate_env.rootfs_image": "ubuntu@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  },
+  {
     "operation": "start_process",
     "inputs": {
       "id": "traced",

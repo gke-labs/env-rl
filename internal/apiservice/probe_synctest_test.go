@@ -99,8 +99,7 @@ func (g *probeGuestInterceptor) intercept(ctx context.Context, method string, re
 	return err
 }
 
-func newSynctestProbeServer(t *testing.T, guest *probeGuestInterceptor, ctrlWrap *probeControlWrapper) (*Server, *fakecontrol.Server) {
-	t.Helper()
+func newProbeTestServer(guest *probeGuestInterceptor, ctrlWrap *probeControlWrapper) (*Server, *fakecontrol.Server, error) {
 	ctrl := fakecontrol.New()
 	var cc ateapipb.ControlClient = ctrl.Client()
 	if ctrlWrap != nil {
@@ -112,10 +111,19 @@ func newSynctestProbeServer(t *testing.T, guest *probeGuestInterceptor, ctrlWrap
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithUnaryInterceptor(guest.intercept))
 	if err != nil {
-		t.Fatalf("grpc.NewClient: %v", err)
+		return nil, nil, err
 	}
 	srv.RouterPoolSize = 1
 	srv.routerConns = []*grpc.ClientConn{conn}
+	return srv, ctrl, nil
+}
+
+func newSynctestProbeServer(t *testing.T, guest *probeGuestInterceptor, ctrlWrap *probeControlWrapper) (*Server, *fakecontrol.Server) {
+	t.Helper()
+	srv, ctrl, err := newProbeTestServer(guest, ctrlWrap)
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
 	t.Cleanup(srv.Close)
 	return srv, ctrl
 }

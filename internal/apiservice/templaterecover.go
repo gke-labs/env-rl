@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,10 +30,11 @@ import (
 
 var (
 	// failedTemplateRecreateAfter is how long a derived template stays
-	// after its golden snapshot build failed before a create recreates it.
-	// A bake takes the warmup plus the wakeup probe (about 2 minutes), thus
-	// an image whose bake keeps failing bakes at most once in this interval,
-	// and an operator has time to see the ERROR template.
+	// after its golden snapshot build failed before a create recreates it
+	// for the same repository. A bake takes the warmup plus the wakeup probe
+	// (about 2 minutes), thus within one replica each failing repository
+	// bakes at most once in this interval, and an operator has time to see
+	// the ERROR template (see imageTemplateLock.failedRepos).
 	failedTemplateRecreateAfter = 10 * time.Minute
 	// templateRecreateTimeout bounds the wait for the replacement template
 	// after the failed one is deleted.
@@ -67,6 +69,12 @@ type imageTemplateLock struct {
 	// waits for failedTemplateRecreateAfter. Written under the write lock.
 	keptUID string
 	keptAt  time.Time
+	// failedRepos records each repository (reference without tag or digest)
+	// whose golden snapshot build failed on this derived template and when
+	// it failed, so alternating between two failing repositories cannot
+	// bypass failedTemplateRecreateAfter on this replica. Expired entries
+	// are pruned on write. Written under the write lock.
+	failedRepos map[string]time.Time
 }
 
 // rlock takes l.mu for reading, or returns the context error when ctx ends
@@ -102,18 +110,84 @@ func (l *imageTemplateLocks) get(atespace, name string) *imageTemplateLock {
 // failedTemplateRecreateAfter ago, and was not kept for its actors in that
 // interval. A template that is baking or ready is never due. The caller holds
 // l.mu, in either mode.
-func (l *imageTemplateLock) recreateDue(tmpl *ateapipb.ActorTemplate, now time.Time) bool {
+//
+// A failed template that runs image's digest from another repository (the
+// reference without tag or digest) is due at once, unless it was kept or that
+// repository already failed on this replica within failedTemplateRecreateAfter:
+// the build may have failed because the nodes can't reach the old repository,
+// and image names a source that may work. The derived name keeps only the
+// digest, so without this a create naming a reachable repository would wait out
+// the interval on the old one's failure.
+func (l *imageTemplateLock) recreateDue(tmpl *ateapipb.ActorTemplate, image string, now time.Time) bool {
 	if tmpl.GetStatus().GetGoldenSnapshotStatus().GetErrorMessage() == "" {
 		return false
 	}
-	failedAt := tmpl.GetMetadata().GetUpdateTime()
-	if failedAt == nil {
-		failedAt = tmpl.GetMetadata().GetCreateTime()
-	}
-	if failedAt == nil || now.Sub(failedAt.AsTime()) < failedTemplateRecreateAfter {
+	if l.keptUID == tmpl.GetMetadata().GetUid() && now.Sub(l.keptAt) < failedTemplateRecreateAfter {
 		return false
 	}
-	return l.keptUID != tmpl.GetMetadata().GetUid() || now.Sub(l.keptAt) >= failedTemplateRecreateAfter
+	if got := firstContainerImage(tmpl); sameImageDigest(got, image) {
+		if wantRepo := imageRepository(image); imageRepository(got) != wantRepo && !l.recentlyFailed(wantRepo, now) {
+			return true
+		}
+	}
+	failedAt := templateFailedAt(tmpl)
+	return !failedAt.IsZero() && now.Sub(failedAt) >= failedTemplateRecreateAfter
+}
+
+// recentlyFailed reports whether repo was recorded as failed within
+// failedTemplateRecreateAfter of now. The caller holds l.mu, in either mode.
+func (l *imageTemplateLock) recentlyFailed(repo string, now time.Time) bool {
+	at, ok := l.failedRepos[repo]
+	return ok && now.Sub(at) < failedTemplateRecreateAfter
+}
+
+// recordFailedRepo records that repo failed at failedAt (falling back to now
+// when zero) and drops entries older than failedTemplateRecreateAfter. The
+// caller holds l.mu for writing.
+func (l *imageTemplateLock) recordFailedRepo(repo string, failedAt, now time.Time) {
+	if failedAt.IsZero() {
+		failedAt = now
+	}
+	for r, at := range l.failedRepos {
+		if now.Sub(at) >= failedTemplateRecreateAfter {
+			delete(l.failedRepos, r)
+		}
+	}
+	if now.Sub(failedAt) >= failedTemplateRecreateAfter {
+		if len(l.failedRepos) == 0 {
+			l.failedRepos = nil
+		}
+		return
+	}
+	if l.failedRepos == nil {
+		l.failedRepos = make(map[string]time.Time)
+	}
+	if prev, ok := l.failedRepos[repo]; !ok || failedAt.After(prev) {
+		l.failedRepos[repo] = failedAt
+	}
+}
+
+// templateFailedAt returns the timestamp used to age a failed template:
+// UpdateTime, falling back to CreateTime, or zero when neither is set.
+func templateFailedAt(tmpl *ateapipb.ActorTemplate) time.Time {
+	if t := tmpl.GetMetadata().GetUpdateTime(); t != nil {
+		return t.AsTime()
+	}
+	if t := tmpl.GetMetadata().GetCreateTime(); t != nil {
+		return t.AsTime()
+	}
+	return time.Time{}
+}
+
+// imageRepository returns ref without its @digest and optional :tag, preserving
+// any registry port before the final '/'. It does not canonicalize registry
+// aliases such as index.docker.io and docker.io.
+func imageRepository(ref string) string {
+	name, _, _ := strings.Cut(ref, "@")
+	if i := strings.LastIndexByte(name, ':'); i > strings.LastIndexByte(name, '/') {
+		name = name[:i]
+	}
+	return name
 }
 
 // recreateFailedImageTemplate deletes the derived template name, whose golden
@@ -146,7 +220,7 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 		return toGRPCError(err)
 	}
 	now := time.Now()
-	if !lock.recreateDue(failed, now) {
+	if !lock.recreateDue(failed, image, now) {
 		return nil
 	}
 	uid := failed.GetMetadata().GetUid()
@@ -167,6 +241,9 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 		return nil
 	}
 
+	if repo := imageRepository(firstContainerImage(failed)); repo != "" {
+		lock.recordFailedRepo(repo, templateFailedAt(failed), now)
+	}
 	slog.WarnContext(ctx, "recreating actor template with a failed golden snapshot",
 		slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden))
 	deadline := now.Add(templateRecreateTimeout)

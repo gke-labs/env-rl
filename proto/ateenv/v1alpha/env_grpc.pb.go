@@ -54,6 +54,7 @@ const (
 	EnvironmentService_EnsureImageTemplate_FullMethodName        = "/ateenv.v1alpha.EnvironmentService/EnsureImageTemplate"
 	EnvironmentService_ListPlacementDomains_FullMethodName       = "/ateenv.v1alpha.EnvironmentService/ListPlacementDomains"
 	EnvironmentService_WarmImage_FullMethodName                  = "/ateenv.v1alpha.EnvironmentService/WarmImage"
+	EnvironmentService_CheckImagePull_FullMethodName             = "/ateenv.v1alpha.EnvironmentService/CheckImagePull"
 )
 
 // EnvironmentServiceClient is the client API for EnvironmentService service.
@@ -173,6 +174,15 @@ type EnvironmentServiceClient interface {
 	// is reported as a failed create and left alone. Wait for the image's
 	// golden (GetImageStatus) first when the run relies on it.
 	WarmImage(ctx context.Context, in *WarmImageRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[WarmImageEvent], error)
+	// CheckImagePull tests whether worker nodes matching worker_selector can
+	// pull one digest-pinned rootfs_image under atelet's actual credential
+	// provider, without starting a golden snapshot bake or creating a
+	// <base>-<digest12> derived template. It runs one bounded ephemeral probe
+	// actor with no egress policy and cleans up both actor and template under a
+	// detached context. A node that already holds the digest in its local image
+	// cache can answer OK without contacting the registry. A server that
+	// predates the RPC answers UNIMPLEMENTED.
+	CheckImagePull(ctx context.Context, in *CheckImagePullRequest, opts ...grpc.CallOption) (*CheckImagePullResponse, error)
 }
 
 type environmentServiceClient struct {
@@ -352,6 +362,16 @@ func (c *environmentServiceClient) WarmImage(ctx context.Context, in *WarmImageR
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type EnvironmentService_WarmImageClient = grpc.ServerStreamingClient[WarmImageEvent]
 
+func (c *environmentServiceClient) CheckImagePull(ctx context.Context, in *CheckImagePullRequest, opts ...grpc.CallOption) (*CheckImagePullResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CheckImagePullResponse)
+	err := c.cc.Invoke(ctx, EnvironmentService_CheckImagePull_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // EnvironmentServiceServer is the server API for EnvironmentService service.
 // All implementations must embed UnimplementedEnvironmentServiceServer
 // for forward compatibility.
@@ -469,6 +489,15 @@ type EnvironmentServiceServer interface {
 	// is reported as a failed create and left alone. Wait for the image's
 	// golden (GetImageStatus) first when the run relies on it.
 	WarmImage(*WarmImageRequest, grpc.ServerStreamingServer[WarmImageEvent]) error
+	// CheckImagePull tests whether worker nodes matching worker_selector can
+	// pull one digest-pinned rootfs_image under atelet's actual credential
+	// provider, without starting a golden snapshot bake or creating a
+	// <base>-<digest12> derived template. It runs one bounded ephemeral probe
+	// actor with no egress policy and cleans up both actor and template under a
+	// detached context. A node that already holds the digest in its local image
+	// cache can answer OK without contacting the registry. A server that
+	// predates the RPC answers UNIMPLEMENTED.
+	CheckImagePull(context.Context, *CheckImagePullRequest) (*CheckImagePullResponse, error)
 	mustEmbedUnimplementedEnvironmentServiceServer()
 }
 
@@ -526,6 +555,9 @@ func (UnimplementedEnvironmentServiceServer) ListPlacementDomains(context.Contex
 }
 func (UnimplementedEnvironmentServiceServer) WarmImage(*WarmImageRequest, grpc.ServerStreamingServer[WarmImageEvent]) error {
 	return status.Error(codes.Unimplemented, "method WarmImage not implemented")
+}
+func (UnimplementedEnvironmentServiceServer) CheckImagePull(context.Context, *CheckImagePullRequest) (*CheckImagePullResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CheckImagePull not implemented")
 }
 func (UnimplementedEnvironmentServiceServer) mustEmbedUnimplementedEnvironmentServiceServer() {}
 func (UnimplementedEnvironmentServiceServer) testEmbeddedByValue()                            {}
@@ -829,6 +861,24 @@ func _EnvironmentService_WarmImage_Handler(srv interface{}, stream grpc.ServerSt
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type EnvironmentService_WarmImageServer = grpc.ServerStreamingServer[WarmImageEvent]
 
+func _EnvironmentService_CheckImagePull_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CheckImagePullRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnvironmentServiceServer).CheckImagePull(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnvironmentService_CheckImagePull_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnvironmentServiceServer).CheckImagePull(ctx, req.(*CheckImagePullRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // EnvironmentService_ServiceDesc is the grpc.ServiceDesc for EnvironmentService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -895,6 +945,10 @@ var EnvironmentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListPlacementDomains",
 			Handler:    _EnvironmentService_ListPlacementDomains_Handler,
+		},
+		{
+			MethodName: "CheckImagePull",
+			Handler:    _EnvironmentService_CheckImagePull_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

@@ -525,7 +525,12 @@ func main() {
 
 	srv := newHTTPServer(*listen, handler, *maxStreams, listenerTLS)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// The first signal starts the shutdown, and a signal during the shutdown
+	// ends the process at once (AE-43). The channel has room for both, so a
+	// second signal that comes right after the first is not lost.
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	ctx, stop := shutdownContext(sigs, exitOnSignal)
 	defer stop()
 
 	// The store starts before the listener, thus no request sees a server
@@ -552,34 +557,131 @@ func main() {
 		}()
 	}
 
-	go func() {
-		<-ctx.Done()
-		grpcServer.GracefulStop()
-		_ = srv.Shutdown(context.Background())
-		if metricsSrv != nil {
-			_ = metricsSrv.Shutdown(context.Background())
-		}
-	}()
-
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		exitErr = fmt.Errorf("server error: %w", err)
 		return
 	}
 	log.Printf("ate-env-api %s listening on %s (TLS %v, ateapi %s, atenet %s, atenet CONNECT %q, router TLS %v)", apisvc.Info.Version, ln.Addr(), listenerTLS != nil, *ateapi, *atenet, *atenetConn, routerTLS != nil)
-	if listenerTLS != nil {
-		// The certificate comes from srv.TLSConfig.GetCertificate.
-		err = srv.ServeTLS(ln, "", "")
-	} else {
-		err = srv.Serve(ln)
-	}
-	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := serveAndDrain(ctx, srv, ln, metricsSrv, shutdownDrainTimeout); err != nil {
 		exitErr = fmt.Errorf("server error: %w", err)
 		return
 	}
 	if err := serveErr.Load(); err != nil {
 		exitErr = *err
 	}
+}
+
+// shutdownContext returns a context that ends at the first signal on sigs or
+// when stop is called, whichever comes first. Each of them starts the
+// shutdown of main. The next signal on sigs after that goes to again, which
+// in main ends the process (AE-43).
+//
+// main does not use signal.NotifyContext with a stop after the first signal
+// for this: the stop runs in a goroutine of its own, and a second signal that
+// comes before it is caught and dropped.
+func shutdownContext(sigs <-chan os.Signal, again func(os.Signal)) (ctx context.Context, stop context.CancelFunc) {
+	ctx, stop = context.WithCancel(context.Background())
+	go func() {
+		select {
+		case sig := <-sigs:
+			if ctx.Err() != nil {
+				// stop came first, so this signal is during the shutdown.
+				again(sig)
+				return
+			}
+			stop()
+		case <-ctx.Done():
+		}
+		again(<-sigs)
+	}()
+	return ctx, stop
+}
+
+// exitOnSignal ends the process at once, with no drain and no cleanup. The
+// exit status is 128 plus the signal number, as a shell reports a process
+// that a signal ended: 143 for SIGTERM and 130 for an interrupt. The status
+// is the same when ate-env-api is PID 1 of its container, as it is in its
+// pod, where the kernel does not apply the default action of a signal.
+func exitOnSignal(sig os.Signal) {
+	log.Printf("shutting down: got %v during the shutdown, exiting at once", sig)
+	status := 1
+	if n, ok := sig.(syscall.Signal); ok {
+		status = 128 + int(n)
+	}
+	os.Exit(status)
+}
+
+// shutdownDrainTimeout is how long ate-env-api waits for the requests in
+// flight after SIGTERM or an interrupt, before it closes their connections.
+// The Deployment of `ate-env manifest` sets no terminationGracePeriodSeconds,
+// so the kubelet sends SIGKILL 30 seconds after SIGTERM, the Kubernetes
+// default. 20 seconds leave 10 for what main runs after the drain: the OTel
+// flush, which takes up to 5 seconds, and the Close of the clients.
+const shutdownDrainTimeout = 20 * time.Second
+
+// serveAndDrain serves srv on ln until the server fails or ctx is done. A
+// failure of the server is returned at once (AE-42).
+//
+// When ctx is done, srv.Shutdown closes the listener, sends GOAWAY on each
+// HTTP/2 connection and waits for the open requests, for at most drainTimeout
+// (AE-40). The gRPC server is mounted on srv with ServeHTTP, so srv owns its
+// connections and this shutdown is the shutdown of the gRPC server too.
+// GracefulStop and Stop on a gRPC server mounted that way end each open call
+// at once, so main calls neither. A call that sent no response headers gets
+// Unknown (#250). A stream that sent headers gets Internal ("server closed
+// the stream without sending trailers").
+//
+// A request that is still open after drainTimeout gets its connection closed
+// (AE-41), which a gRPC client reports as Unavailable. The metrics server
+// shuts down next, inside the same deadline, and a scrape that is still open
+// at the deadline gets its connection closed too. net/http does not track a
+// hijacked connection, such as a WebSocket through the port proxy: it stays
+// open during the wait and ends when the process exits.
+//
+// In main, ctx also stops the informer and the sweep of the environment
+// store, as it did before. A request that drains reads a cache of the store
+// that gets no more updates.
+//
+// serveAndDrain returns after the shutdown is complete, so main does not
+// exit while requests drain. A shutdown is not an error.
+func serveAndDrain(ctx context.Context, srv *http.Server, ln net.Listener, metricsSrv *http.Server, drainTimeout time.Duration) error {
+	served := make(chan error, 1)
+	go func() {
+		if srv.TLSConfig != nil {
+			// The certificate comes from srv.TLSConfig.GetCertificate.
+			served <- srv.ServeTLS(ln, "", "")
+		} else {
+			served <- srv.Serve(ln)
+		}
+	}()
+	select {
+	case err := <-served:
+		return err
+	case <-ctx.Done():
+	}
+
+	log.Printf("shutting down: waiting up to %s for the requests in flight", drainTimeout)
+	sctx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancel()
+	if err := srv.Shutdown(sctx); err != nil {
+		log.Printf("shutting down: closing the connections that are still open: %v", err)
+		if err := srv.Close(); err != nil {
+			log.Printf("shutting down: %v", err)
+		}
+	}
+	if metricsSrv != nil {
+		if err := metricsSrv.Shutdown(sctx); err != nil {
+			log.Printf("shutting down: metrics server: closing the connections that are still open: %v", err)
+			if err := metricsSrv.Close(); err != nil {
+				log.Printf("shutting down: metrics server: %v", err)
+			}
+		}
+	}
+	if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
 
 // metricsReadHeaderTimeout bounds how long the metrics listener waits for a

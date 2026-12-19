@@ -412,3 +412,47 @@ func TestPlanImagePlacementRejectsNonFiniteFactorsAndOverflow(t *testing.T) {
 		}
 	}
 }
+
+// TestPW54ReadPlacementDomainsAcceptsCLIJSON verifies PW-54: swebench's
+// ReadPlacementDomains directly decodes the exact JSON DTO produced by
+// `ate-env placement-domains --json` (with integer node_cache_bytes, both 0 and
+// positive, and non-nil selector `{}`) and rejects protojson's quoted int64.
+func TestPW54ReadPlacementDomainsAcceptsCLIJSON(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	const cache192GiB int64 = 192 << 30
+	cliJSON := `{"domains":[` +
+		`{"name":"pool-d0","worker_namespace":"ate-system","selector":{"ate-env/domain":"d0"},"nodes":2,"workers":4,"node_slots":12,"node_cache_bytes":0},` +
+		`{"name":"pool-d1","worker_namespace":"ate-system","selector":{"ate-env/domain":"d1"},"nodes":2,"workers":2,"node_slots":8,"node_cache_bytes":206158430208},` +
+		`{"name":"pool-unlabeled","worker_namespace":"ate-system","selector":{},"nodes":1,"workers":1,"node_slots":4,"node_cache_bytes":0}` +
+		`]}`
+	domains, skipped, err := ReadPlacementDomains(write("cli-domains.json", cliJSON))
+	if err != nil {
+		t.Fatalf("ReadPlacementDomains(cliJSON): %v", err)
+	}
+	if len(skipped) != 1 || skipped[0].Name != "pool-unlabeled" {
+		t.Errorf("skipped = %+v, want [pool-unlabeled]", skipped)
+	}
+	if len(domains) != 2 {
+		t.Fatalf("domains = %+v, want 2", domains)
+	}
+	if domains[0].Name != "pool-d0" || domains[0].NodeCacheBytes != 0 {
+		t.Errorf("domains[0] = %+v, want pool-d0 with node_cache_bytes=0", domains[0])
+	}
+	if domains[1].Name != "pool-d1" || domains[1].NodeCacheBytes != cache192GiB {
+		t.Errorf("domains[1] = %+v, want pool-d1 with node_cache_bytes=%d", domains[1], cache192GiB)
+	}
+
+	// Protojson encodes int64 as a JSON string ("0"), which encoding/json into int64 rejects.
+	protoJSON := `{"domains":[{"name":"pool-d0","worker_namespace":"ate-system","selector":{"ate-env/domain":"d0"},"nodes":2,"workers":2,"node_slots":8,"node_cache_bytes":"0"}]}`
+	if _, _, err := ReadPlacementDomains(write("protojson-domains.json", protoJSON)); err == nil {
+		t.Errorf("ReadPlacementDomains accepted quoted int64 node_cache_bytes, want error")
+	}
+}

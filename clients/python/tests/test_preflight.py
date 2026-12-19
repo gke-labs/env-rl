@@ -797,3 +797,62 @@ async def test_not_found_on_delete_is_gone(fake_stack):
     coverage = await _warmer(client, images=[IMG_A], domains=["d0"]).run()
     assert coverage.complete and coverage.clean and coverage.undeleted_probes == []
     assert fakes.environments.environments == {}
+
+
+async def test_pw53_placement_domain_node_cache_bytes_and_default(fake_stack):
+    from dataclasses import FrozenInstanceError
+
+    from ate_env_rl import PlacementDomain
+
+    # Default is 0, frozen, and hashable even with a non-empty selector.
+    default_domain = PlacementDomain(
+        name="d0",
+        worker_namespace="ate-system",
+        selector={"ate-env/domain": "d0"},
+        nodes=2,
+        workers=2,
+        node_slots=8,
+    )
+    assert default_domain.node_cache_bytes == 0
+    assert hash(default_domain) == hash(
+        PlacementDomain(
+            name="d0",
+            worker_namespace="ate-system",
+            selector={"ate-env/domain": "d0"},
+            nodes=2,
+            workers=2,
+            node_slots=8,
+            node_cache_bytes=0,
+        )
+    )
+    with pytest.raises(FrozenInstanceError):
+        default_domain.node_cache_bytes = 123  # type: ignore[misc]
+
+    # Client.list_placement_domains reads positive values and defaults omitted ones to 0.
+    client, fakes = fake_stack
+    fakes.environments.domain_nodes = dict(NODES)
+    fakes.environments.node_cache_bytes = {"d0": 192 * 1024**3}
+    domains = {d.selector["ate-env/domain"]: d for d in await client.list_placement_domains()}
+    assert domains["d0"].node_cache_bytes == 192 * 1024**3
+    assert domains["d1"].node_cache_bytes == 0
+
+
+def test_pw53_image_placement_reads_node_cache_bytes():
+    # Omitted node_cache_bytes defaults to 0; positive integer is preserved.
+    plan = json.loads(json.dumps(PLAN))
+    plan["domains"][0]["node_cache_bytes"] = 192 * 1024**3
+    placement = ImagePlacement.from_dict(plan)
+    assert placement.domain("d0").node_cache_bytes == 192 * 1024**3
+    assert placement.domain("d1").node_cache_bytes == 0
+
+    # Explicit 0 is accepted.
+    plan["domains"][1]["node_cache_bytes"] = 0
+    placement_zero = ImagePlacement.from_dict(plan)
+    assert placement_zero.domain("d1").node_cache_bytes == 0
+
+    # Non-int, bool, and negative values are rejected.
+    for bad in ("1024", 1.5, None, True, False, -1):
+        bad_plan = json.loads(json.dumps(PLAN))
+        bad_plan["domains"][0]["node_cache_bytes"] = bad
+        with pytest.raises(ValueError, match="node_cache_bytes"):
+            ImagePlacement.from_dict(bad_plan)

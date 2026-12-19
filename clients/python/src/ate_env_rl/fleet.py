@@ -26,12 +26,20 @@ import signal
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import grpc
 
+from ._preflight_checks import (
+    DEFAULT_UNPACK_FACTOR,
+    build_disk_checks,
+    build_pull_targets,
+    capture_preflight_domains,
+    filter_derived_images,
+    validate_preflight_report_options,
+)
 from .backend.base import BackendDriver, _accepts_kwarg
 from .backend.mock import MockBackendDriver
 from .backend.substrate import SubstrateBackendDriver
@@ -838,8 +846,17 @@ class SandboxFleet:
             self.backend.preflight()
             self._ensure_server_features()
 
-    def preflight_report(self, strict: bool = False) -> PreflightReport:
-        """Check the backend and return a PreflightReport (FL-1, FL-2).
+    def preflight_report(
+        self,
+        strict: bool = False,
+        *,
+        check_pull: bool = False,
+        node_disk_budget_bytes: int | Mapping[str, int] | None = None,
+        image_sizes: Mapping[str, int] | None = None,
+        unpack_factor: int | float = DEFAULT_UNPACK_FACTOR,
+        disk_headroom_fraction: int | float | None = None,
+    ) -> PreflightReport:
+        """Check the backend and return a PreflightReport (FL-1, FL-2, FL-101..FL-107).
 
         The ``connectivity`` check is the backend's own preflight (for
         Substrate: ate-env-api answers, accepts the token and answers a get
@@ -848,27 +865,72 @@ class SandboxFleet:
         the placement domains, follow; when ``label_environments=True`` or
         ``time_to_live_s`` is set, ``labels`` and/or ``time_to_live`` checks
         verify ``GetServerInfo`` support as well (sharing one RPC when both
-        are enabled, FL-63). A failed check is reported, not raised;
+        are enabled, FL-63). For loaded digest-pinned derived images,
+        ``disk`` / ``disk:*`` headroom checks follow, and with
+        ``check_pull=True`` bounded per-repository ``pull`` / ``pull:*``
+        probes run last. A failed check is reported, not raised;
         ``strict=True`` raises PreflightError naming the failed checks.
         ``preflight()``, which ``setup()`` and ``run()`` call, runs the
         connectivity check and any configured server feature checks, raising
         on failure.
 
-        The observer records the call as the phase ``preflight_report``,
-        apart from ``preflight()``'s ``preflight``: ``error`` when
-        ``strict=True`` raises, else ``ok`` (the report carries the failed
-        checks).
+        Arguments are validated before entering the ``preflight_report``
+        observer phase or issuing any RPC. ``SandboxFleet`` calls only the
+        synchronous backend hooks (``preflight_checks`` and
+        ``preflight_pull_checks``); drivers that define only the async hooks
+        (``preflight_checks_async`` or ``preflight_pull_checks_async``) need
+        ``AsyncSandboxFleet``. The observer records the call as the phase
+        ``preflight_report``, apart from ``preflight()``'s ``preflight``:
+        ``error`` when ``strict=True`` raises, else ``ok`` (the report
+        carries the failed checks).
         """
-        images = self._preflight_image_list()
+        opts = validate_preflight_report_options(
+            check_pull=check_pull,
+            node_disk_budget_bytes=node_disk_budget_bytes,
+            image_sizes=image_sizes,
+            unpack_factor=unpack_factor,
+            disk_headroom_fraction=disk_headroom_fraction,
+        )
+        tasks = self.tasks
+        images = list(dict.fromkeys(t.image for t in tasks if not t.template))
+        derived_images = filter_derived_images(images, self.backend)
         with self._obs.phase("preflight_report", backend=self.backend_label):
             checks = [_connectivity_check(self.backend.preflight)]
-            if checks[0].status == "ok" and hasattr(self.backend, "preflight_checks"):
-                checks += self.backend.preflight_checks(images)
-            elif checks[0].status != "ok":
+            connectivity_ok = checks[0].status == "ok"
+            domains = None
+            if connectivity_ok and hasattr(self.backend, "preflight_checks"):
+                with capture_preflight_domains(self.backend) as captured:
+                    checks += self.backend.preflight_checks(images)
+                domains = captured.domains
+            elif not connectivity_ok:
                 checks += _skipped_checks(images, "the connectivity check failed")
-            checks += self._server_feature_preflight_checks(
-                connectivity_ok=(checks[0].status == "ok")
+            checks += self._server_feature_preflight_checks(connectivity_ok=connectivity_ok)
+            checks += build_disk_checks(
+                derived_images,
+                tasks,
+                self.backend,
+                domains,
+                connectivity_ok=connectivity_ok,
+                options=opts,
             )
+            if opts.check_pull and derived_images:
+                if not hasattr(self.backend, "preflight_pull_checks"):
+                    checks.append(
+                        PreflightCheck(
+                            "pull",
+                            "skipped",
+                            f"{type(self.backend).__name__} does not support pull checks",
+                        )
+                    )
+                else:
+                    pull_targets = build_pull_targets(derived_images, self.backend)
+                    if not connectivity_ok:
+                        checks += [
+                            PreflightCheck(t.name, "skipped", "the connectivity check failed")
+                            for t in pull_targets
+                        ]
+                    else:
+                        checks += self.backend.preflight_pull_checks(pull_targets)
             return _report(checks, strict)
 
     def plan(self) -> FleetPlan:

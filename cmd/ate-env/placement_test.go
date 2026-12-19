@@ -17,6 +17,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net"
 	"strings"
 	"sync"
@@ -33,18 +34,24 @@ import (
 // ate-env-api does, and keeps the last WarmImage request.
 type placementStub struct {
 	ateenvv1alpha.UnimplementedEnvironmentServiceServer
-	mu    sync.Mutex
-	warms []*ateenvv1alpha.WarmImageRequest
-	lists []*ateenvv1alpha.ListPlacementDomainsRequest
+	mu      sync.Mutex
+	warms   []*ateenvv1alpha.WarmImageRequest
+	lists   []*ateenvv1alpha.ListPlacementDomainsRequest
+	domains []*ateenvv1alpha.PlacementDomain
+	custom  bool
 }
 
 // ListPlacementDomains answers two pools, or pool-d0 alone when a template
 // is named (as ate-env-api narrows the list to the template's pools), and
-// keeps the request.
+// keeps the request. When custom is set, it returns s.domains verbatim.
 func (s *placementStub) ListPlacementDomains(_ context.Context, req *ateenvv1alpha.ListPlacementDomainsRequest) (*ateenvv1alpha.ListPlacementDomainsResponse, error) {
 	s.mu.Lock()
 	s.lists = append(s.lists, req)
+	custom, customDomains := s.custom, s.domains
 	s.mu.Unlock()
+	if custom {
+		return &ateenvv1alpha.ListPlacementDomainsResponse{Domains: customDomains}, nil
+	}
 	domains := []*ateenvv1alpha.PlacementDomain{
 		{Name: "pool-d0", WorkerNamespace: "ate-system", Selector: map[string]string{"workload": "default-env", "ate-env/domain": "d0"}, Nodes: 2, Workers: 2, NodeSlots: 12},
 		{Name: "pool-d1", WorkerNamespace: "ate-system", Nodes: 1, Workers: 1},
@@ -133,11 +140,14 @@ func TestPlacementDomainsCommand(t *testing.T) {
 	if len(lines) != 3 || !strings.HasPrefix(lines[0], "NAME") {
 		t.Fatalf("output = %q, want a header and two rows", out)
 	}
-	if f := strings.Fields(lines[1]); len(f) != 6 || f[0] != "pool-d0" || f[2] != "2" || f[4] != "12" || f[5] != "ate-env/domain=d0,workload=default-env" {
-		t.Errorf("pool-d0 row = %q, want name, namespace, 2 nodes, 2 workers, 12 slots and the sorted selector", lines[1])
+	if h := strings.Fields(lines[0]); strings.Join(h, " ") != "NAME NAMESPACE NODES WORKERS SLOTS CACHE SELECTOR" {
+		t.Errorf("header = %q, want NAME NAMESPACE NODES WORKERS SLOTS CACHE SELECTOR", lines[0])
 	}
-	if f := strings.Fields(lines[2]); len(f) != 6 || f[4] != "-" || f[5] != "-" {
-		t.Errorf("pool-d1 row = %q, want - for unknown slots and no selector", lines[2])
+	if f := strings.Fields(lines[1]); len(f) != 7 || f[0] != "pool-d0" || f[2] != "2" || f[4] != "12" || f[5] != "-" || f[6] != "ate-env/domain=d0,workload=default-env" {
+		t.Errorf("pool-d0 row = %q, want name, namespace, 2 nodes, 2 workers, 12 slots, - cache and the sorted selector", lines[1])
+	}
+	if f := strings.Fields(lines[2]); len(f) != 7 || f[4] != "-" || f[5] != "-" || f[6] != "-" {
+		t.Errorf("pool-d1 row = %q, want - for unknown slots, unknown cache and no selector", lines[2])
 	}
 
 	out, err = runCLI(t, "placement-domains", "--api", addr, "--json")
@@ -150,6 +160,178 @@ func TestPlacementDomainsCommand(t *testing.T) {
 	}
 	if len(resp.GetDomains()) != 2 || resp.GetDomains()[0].GetNodeSlots() != 12 {
 		t.Errorf("domains = %v, want the stub's two", resp.GetDomains())
+	}
+}
+
+// TestPW54PlacementDomainsCommandJSONAndTable checks PW-54: the dedicated CLI
+// JSON DTO marshals domains as a non-nil array, selector as a non-nil object,
+// and node_cache_bytes as an exact JSON integer (no omitempty, no float64
+// rounding, decodable by protojson.Unmarshal), while the table renders a CACHE
+// column between SLOTS and SELECTOR using "-" for 0 and compact IEC strings.
+func TestPW54PlacementDomainsCommandJSONAndTable(t *testing.T) {
+	stub, addr := servePlacementStub(t)
+
+	// 1. Empty domain list marshals {"domains":[]}, never null.
+	stub.mu.Lock()
+	stub.custom = true
+	stub.domains = nil
+	stub.mu.Unlock()
+
+	emptyOut, err := runCLI(t, "placement-domains", "--api", addr, "--json")
+	if err != nil {
+		t.Fatalf("placement-domains --json (empty): %v\n%s", err, emptyOut)
+	}
+	if strings.TrimSpace(emptyOut) != `{"domains":[]}` {
+		t.Errorf("empty JSON = %q, want %q", strings.TrimSpace(emptyOut), `{"domains":[]}`)
+	}
+
+	// 2. Populated domains: positive GiB, exact int64 > 2^53 (no float64 rounding), and 0.
+	const cache192GiB int64 = 192 << 30
+	const exactLargeInt64 int64 = (1 << 53) + 1
+	stub.mu.Lock()
+	stub.domains = []*ateenvv1alpha.PlacementDomain{
+		{
+			Name:            "pool-d0",
+			WorkerNamespace: "ate-system",
+			Selector:        map[string]string{"ate-env/domain": "d0", "workload": "default-env"},
+			Nodes:           4,
+			Workers:         8,
+			NodeSlots:       12,
+			NodeCacheBytes:  cache192GiB,
+		},
+		{
+			Name:            "pool-d1",
+			WorkerNamespace: "ate-system",
+			Selector:        nil,
+			Nodes:           1,
+			Workers:         1,
+			NodeSlots:       0,
+			NodeCacheBytes:  0,
+		},
+		{
+			Name:            "pool-big",
+			WorkerNamespace: "ate-system",
+			Selector:        map[string]string{"ate-env/domain": "big"},
+			Nodes:           2,
+			Workers:         2,
+			NodeSlots:       4,
+			NodeCacheBytes:  exactLargeInt64,
+		},
+	}
+	stub.mu.Unlock()
+
+	// Table check.
+	tableOut, err := runCLI(t, "placement-domains", "--api", addr)
+	if err != nil {
+		t.Fatalf("placement-domains table: %v\n%s", err, tableOut)
+	}
+	lines := strings.Split(strings.TrimSpace(tableOut), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("table lines = %d, want 4:\n%s", len(lines), tableOut)
+	}
+	if got := strings.Join(strings.Fields(lines[0]), " "); got != "NAME NAMESPACE NODES WORKERS SLOTS CACHE SELECTOR" {
+		t.Errorf("header = %q, want NAME NAMESPACE NODES WORKERS SLOTS CACHE SELECTOR", got)
+	}
+	if f := strings.Fields(lines[1]); len(f) != 7 || f[0] != "pool-d0" || f[4] != "12" || f[5] != "192.0GiB" || f[6] != "ate-env/domain=d0,workload=default-env" {
+		t.Errorf("row 1 = %q, want 192.0GiB in CACHE column", lines[1])
+	}
+	if f := strings.Fields(lines[2]); len(f) != 7 || f[0] != "pool-d1" || f[4] != "-" || f[5] != "-" || f[6] != "-" {
+		t.Errorf("row 2 = %q, want - for zero SLOTS, CACHE, and SELECTOR", lines[2])
+	}
+	if f := strings.Fields(lines[3]); len(f) != 7 || f[0] != "pool-big" || f[5] != "8.0PiB" {
+		t.Errorf("row 3 = %q, want 8.0PiB in CACHE column", lines[3])
+	}
+	// Additional unit formatting checks.
+	for _, tc := range []struct {
+		bytes int64
+		want  string
+	}{
+		{-1, "-"},
+		{0, "-"},
+		{512, "512B"},
+		{1536, "1.5KiB"},
+		{64 << 20, "64.0MiB"},
+		{192 << 30, "192.0GiB"},
+		{1 << 40, "1.0TiB"},
+	} {
+		if got := formatCacheBytes(tc.bytes); got != tc.want {
+			t.Errorf("formatCacheBytes(%d) = %q, want %q", tc.bytes, got, tc.want)
+		}
+	}
+
+	// JSON check: raw types, exact keys, exact int64 precision, and protojson round-trip.
+	jsonOut, err := runCLI(t, "placement-domains", "--api", addr, "--json")
+	if err != nil {
+		t.Fatalf("placement-domains --json: %v\n%s", err, jsonOut)
+	}
+	dec := json.NewDecoder(strings.NewReader(jsonOut))
+	dec.UseNumber()
+	var raw map[string]any
+	if err := dec.Decode(&raw); err != nil {
+		t.Fatalf("json.Decode: %v\n%s", err, jsonOut)
+	}
+	rawDomains, ok := raw["domains"].([]any)
+	if !ok || len(rawDomains) != 3 {
+		t.Fatalf("raw domains = %T (%v), want 3-element array", raw["domains"], raw["domains"])
+	}
+	wantKeys := []string{"name", "node_cache_bytes", "node_slots", "nodes", "selector", "worker_namespace", "workers"}
+	for i, item := range rawDomains {
+		m, ok := item.(map[string]any)
+		if !ok {
+			t.Fatalf("domains[%d] = %T, want object", i, item)
+		}
+		if len(m) != len(wantKeys) {
+			t.Errorf("domains[%d] keys = %v, want exact %v", i, m, wantKeys)
+		}
+		for _, k := range wantKeys {
+			if _, exists := m[k]; !exists {
+				t.Errorf("domains[%d] missing key %q", i, k)
+			}
+		}
+		for _, forbidden := range []string{"assigned_bytes", "image_count"} {
+			if _, exists := m[forbidden]; exists {
+				t.Errorf("domains[%d] unexpectedly contains %q", i, forbidden)
+			}
+		}
+		if _, ok := m["name"].(string); !ok {
+			t.Errorf("domains[%d].name = %T, want string", i, m["name"])
+		}
+		if _, ok := m["worker_namespace"].(string); !ok {
+			t.Errorf("domains[%d].worker_namespace = %T, want string", i, m["worker_namespace"])
+		}
+		if _, ok := m["selector"].(map[string]any); !ok {
+			t.Errorf("domains[%d].selector = %T (%v), want non-nil object", i, m["selector"], m["selector"])
+		}
+		for _, intKey := range []string{"nodes", "workers", "node_slots", "node_cache_bytes"} {
+			num, ok := m[intKey].(json.Number)
+			if !ok {
+				t.Errorf("domains[%d].%s = %T (%v), want JSON number (not string)", i, intKey, m[intKey], m[intKey])
+				continue
+			}
+			if _, err := num.Int64(); err != nil {
+				t.Errorf("domains[%d].%s = %q is not an integer: %v", i, intKey, num, err)
+			}
+		}
+	}
+	if got := rawDomains[0].(map[string]any)["node_cache_bytes"].(json.Number).String(); got != "206158430208" {
+		t.Errorf("domains[0].node_cache_bytes = %s, want 206158430208", got)
+	}
+	if got := rawDomains[1].(map[string]any)["node_cache_bytes"].(json.Number).String(); got != "0" {
+		t.Errorf("domains[1].node_cache_bytes = %s, want 0", got)
+	}
+	if got := rawDomains[2].(map[string]any)["node_cache_bytes"].(json.Number).String(); got != "9007199254740993" {
+		t.Errorf("domains[2].node_cache_bytes = %s, want exact int64 9007199254740993", got)
+	}
+
+	var resp ateenvv1alpha.ListPlacementDomainsResponse
+	if err := protojson.Unmarshal([]byte(jsonOut), &resp); err != nil {
+		t.Fatalf("protojson.Unmarshal failed on CLI JSON: %v\n%s", err, jsonOut)
+	}
+	if len(resp.GetDomains()) != 3 ||
+		resp.GetDomains()[0].GetNodeCacheBytes() != cache192GiB ||
+		resp.GetDomains()[1].GetNodeCacheBytes() != 0 ||
+		resp.GetDomains()[2].GetNodeCacheBytes() != exactLargeInt64 {
+		t.Errorf("protojson decoded = %+v", resp.GetDomains())
 	}
 }
 

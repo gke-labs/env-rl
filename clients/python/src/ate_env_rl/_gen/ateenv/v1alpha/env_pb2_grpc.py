@@ -133,6 +133,11 @@ class EnvironmentServiceStub:
                 request_serializer=ateenv_dot_v1alpha_dot_env__pb2.WarmImageRequest.SerializeToString,
                 response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.WarmImageEvent.FromString,
                 _registered_method=True)
+        self.CheckImagePull = channel.unary_unary(
+                '/ateenv.v1alpha.EnvironmentService/CheckImagePull',
+                request_serializer=ateenv_dot_v1alpha_dot_env__pb2.CheckImagePullRequest.SerializeToString,
+                response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.CheckImagePullResponse.FromString,
+                _registered_method=True)
 
 
 class EnvironmentServiceServicer:
@@ -334,6 +339,20 @@ class EnvironmentServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def CheckImagePull(self, request, context):
+        """CheckImagePull tests whether worker nodes matching worker_selector can
+        pull one digest-pinned rootfs_image under atelet's actual credential
+        provider, without starting a golden snapshot bake or creating a
+        <base>-<digest12> derived template. It runs one bounded ephemeral probe
+        actor with no egress policy and cleans up both actor and template under a
+        detached context. A node that already holds the digest in its local image
+        cache can answer OK without contacting the registry. A server that
+        predates the RPC answers UNIMPLEMENTED.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_EnvironmentServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -416,6 +435,11 @@ def add_EnvironmentServiceServicer_to_server(servicer, server):
                     servicer.WarmImage,
                     request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.WarmImageRequest.FromString,
                     response_serializer=ateenv_dot_v1alpha_dot_env__pb2.WarmImageEvent.SerializeToString,
+            ),
+            'CheckImagePull': grpc.unary_unary_rpc_method_handler(
+                    servicer.CheckImagePull,
+                    request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.CheckImagePullRequest.FromString,
+                    response_serializer=ateenv_dot_v1alpha_dot_env__pb2.CheckImagePullResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -855,6 +879,33 @@ class EnvironmentService:
             '/ateenv.v1alpha.EnvironmentService/WarmImage',
             ateenv_dot_v1alpha_dot_env__pb2.WarmImageRequest.SerializeToString,
             ateenv_dot_v1alpha_dot_env__pb2.WarmImageEvent.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CheckImagePull(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ateenv.v1alpha.EnvironmentService/CheckImagePull',
+            ateenv_dot_v1alpha_dot_env__pb2.CheckImagePullRequest.SerializeToString,
+            ateenv_dot_v1alpha_dot_env__pb2.CheckImagePullResponse.FromString,
             options,
             channel_credentials,
             insecure,

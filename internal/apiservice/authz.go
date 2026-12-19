@@ -545,6 +545,7 @@ var authzRules = map[string]authzRule{
 	ateenvv1alpha.EnvironmentService_EnsureImageTemplate_FullMethodName:        templateAtespace[*ateenvv1alpha.EnsureImageTemplateRequest](),
 	ateenvv1alpha.EnvironmentService_ListPlacementDomains_FullMethodName:       placementRule,
 	ateenvv1alpha.EnvironmentService_WarmImage_FullMethodName:                  templateAtespace[*ateenvv1alpha.WarmImageRequest](),
+	ateenvv1alpha.EnvironmentService_CheckImagePull_FullMethodName:             templateAtespace[*ateenvv1alpha.CheckImagePullRequest](),
 
 	ateenvv1alpha.ProcessService_StartProcess_FullMethodName:        guestRule,
 	ateenvv1alpha.ProcessService_GetProcess_FullMethodName:          guestRule,

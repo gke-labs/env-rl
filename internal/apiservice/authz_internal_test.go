@@ -572,6 +572,9 @@ func TestCA29AtespaceResolvers(t *testing.T) {
 		ateenvv1alpha.EnvironmentService_ListPlacementDomains_FullMethodName: func(s string) any {
 			return &ateenvv1alpha.ListPlacementDomainsRequest{Template: tmpl(s)}
 		},
+		ateenvv1alpha.EnvironmentService_CheckImagePull_FullMethodName: func(s string) any {
+			return &ateenvv1alpha.CheckImagePullRequest{Template: tmpl(s)}
+		},
 	}
 	check := func(method string, mk reqFor) {
 		t.Helper()
@@ -594,6 +597,7 @@ func TestCA29AtespaceResolvers(t *testing.T) {
 		ateenvv1alpha.EnvironmentService_GetImageStatus_FullMethodName:       &ateenvv1alpha.GetImageStatusRequest{Atespace: "team-b", Template: tmpl("team-a")},
 		ateenvv1alpha.EnvironmentService_EnsureImageTemplate_FullMethodName:  &ateenvv1alpha.EnsureImageTemplateRequest{Atespace: "team-b", Template: tmpl("team-a")},
 		ateenvv1alpha.EnvironmentService_ListPlacementDomains_FullMethodName: &ateenvv1alpha.ListPlacementDomainsRequest{Atespace: "team-b", Template: tmpl("team-a")},
+		ateenvv1alpha.EnvironmentService_CheckImagePull_FullMethodName:       &ateenvv1alpha.CheckImagePullRequest{Atespace: "team-b", Template: tmpl("team-a")},
 	} {
 		err, _ := callUnary(a, PrincipalStaticToken, m, req)
 		wantDenied(t, m+" with atespace team-b and a team-a template", err, PrincipalStaticToken, "team-b")
@@ -1124,5 +1128,68 @@ func TestAuthorizerHTTPPolicyChecks(t *testing.T) {
 	mux.ServeHTTP(w, r)
 	if w.Code != http.StatusForbidden || ran {
 		t.Errorf("MCP after reload (removed oidc:c:team-a:x): status %d, ran %v; want 403 and no handler", w.Code, ran)
+	}
+}
+
+// TestAE34CheckImagePullAuthz checks AE-34: authzRules registers CheckImagePull
+// with templateAtespace so -authz-policy-file checks the resolved atespace
+// before any control-plane call, rejects non-DNS-label atespaces with
+// InvalidArgument, and lets bound principals reach the handler.
+func TestAE34CheckImagePullAuthz(t *testing.T) {
+	a, _, _ := newTestAuthorizer(t, teamAPolicy)
+	s := newAuthzServer(t, a)
+	env := ateenvv1alpha.NewEnvironmentServiceClient(s.conn)
+	img := "example.com/img@sha256:" + strings.Repeat("a", 64)
+
+	const deniedPrincipal = "oidc:c:team-b:x"
+	const allowedPrincipal = "oidc:c:team-a:x"
+
+	for name, tc := range map[string]struct {
+		principal string
+		req       *ateenvv1alpha.CheckImagePullRequest
+		wantSpace string
+	}{
+		"unbound principal on template atespace": {
+			deniedPrincipal,
+			&ateenvv1alpha.CheckImagePullRequest{RootfsImage: img, Template: &ateenvv1alpha.Template{Atespace: "team-a"}},
+			"team-a",
+		},
+		"bound principal on another request atespace": {
+			allowedPrincipal,
+			&ateenvv1alpha.CheckImagePullRequest{RootfsImage: img, Atespace: "team-b", Template: &ateenvv1alpha.Template{Atespace: "team-a"}},
+			"team-b",
+		},
+		"bound principal falling back to default atespace": {
+			allowedPrincipal,
+			&ateenvv1alpha.CheckImagePullRequest{RootfsImage: img},
+			DefaultAtespace,
+		},
+	} {
+		_, err := env.CheckImagePull(principalCtx(t, tc.principal), tc.req)
+		wantDenied(t, name, err, tc.principal, tc.wantSpace)
+	}
+
+	// Non-DNS-label resolved atespace is InvalidArgument before policy lookup.
+	_, err := env.CheckImagePull(principalCtx(t, deniedPrincipal), &ateenvv1alpha.CheckImagePullRequest{
+		RootfsImage: img,
+		Template:    &ateenvv1alpha.Template{Atespace: "Bad_Space"},
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Errorf("non-DNS-label atespace: err = %v, want InvalidArgument", err)
+	}
+	s.checkNoCalls(t, "denied or invalid CheckImagePull")
+
+	// Bound principal on team-a reaches the handler and contacts the control plane.
+	ctx, cancel := context.WithTimeout(principalCtx(t, allowedPrincipal), time.Second)
+	defer cancel()
+	_, err = env.CheckImagePull(ctx, &ateenvv1alpha.CheckImagePullRequest{
+		RootfsImage: img,
+		Atespace:    "team-a",
+	})
+	if status.Code(err) == codes.PermissionDenied {
+		t.Fatalf("CheckImagePull for bound principal: %v", err)
+	}
+	if s.control.Load() == 0 {
+		t.Errorf("allowed CheckImagePull made no control-plane connection (err %v)", err)
 	}
 }

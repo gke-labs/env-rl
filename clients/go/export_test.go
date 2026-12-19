@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/metadata"
 )
@@ -72,6 +73,24 @@ func MarkStartFailureForTest(ctx context.Context, err error, reason string) erro
 
 var NonEmptyForTest = nonEmpty
 
+// NewProbeEnvForTest builds an Env backed by an in-memory EnvironmentServiceClient
+// so property tests can run Env.Probe and Env.IsAlive without a network socket.
+func NewProbeEnvForTest(atespace, id string, svc ateenvv1alpha.EnvironmentServiceClient) *Env {
+	return &Env{
+		id:       id,
+		atespace: atespace,
+		client:   &Client{},
+		conn:     &conn{env: svc},
+	}
+}
+
+// EnvIdentityForTest returns e's latched (uid, guestBootID) under e.identityMu.
+func EnvIdentityForTest(e *Env) (string, string) {
+	e.identityMu.Lock()
+	defer e.identityMu.Unlock()
+	return e.uid, e.guestBootID
+}
+
 var SpanOperationsForTest = []string{
 	opCreateEnvironment,
 	opGetEnvironment,
@@ -93,4 +112,5 @@ var SpanOperationsForTest = []string{
 	opEnsureImageTemplate,
 	opListPlacementDomains,
 	opWarmImage,
+	opCheckImagePull,
 }

@@ -550,6 +550,74 @@ type templateConfig struct {
 	// top of Substrate's default set, named as Substrate names them: upper
 	// case, without the CAP_ prefix.
 	addCapabilities []string
+	// snapshotFidelity is what a suspend keeps, one of the snapshotFidelities
+	// keys. Empty means memory, the fidelity every template had before the
+	// flag.
+	snapshotFidelity string
+	// goldenSnapshot is "enabled" or "disabled", rendered as the template's
+	// golden snapshot mode. Empty renders no mode, which Substrate reads as
+	// enabled.
+	goldenSnapshot string
+}
+
+// snapshotFidelities maps --snapshot-fidelity to the template's
+// snapshotConfig.preferredFidelity.
+//
+// Substrate has a third fidelity, VOLUMES, which keeps durable volumes only.
+// The template this command renders has no durable volume, and a suspend of
+// its actors then fails in the worker ("no durable-dir volumes found") and
+// leaves the actor CRASHED, so validateSnapshot refuses it.
+var snapshotFidelities = map[string]ateapipb.SnapshotFidelity{
+	"memory": ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+	"rootfs": ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_ROOTFS,
+}
+
+// goldenSnapshotModes maps --golden-snapshot to the template's
+// snapshotConfig.goldenSnapshotConfig.mode.
+var goldenSnapshotModes = map[string]ateapipb.GoldenSnapshotMode{
+	"enabled":  ateapipb.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_ENABLED,
+	"disabled": ateapipb.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED,
+}
+
+// validateSnapshot checks --snapshot-fidelity and --golden-snapshot. Both
+// are exact, lower-case words: a typo must not fall back to memory, which
+// is the fidelity a process that cannot be checkpointed has to avoid.
+func (c *templateConfig) validateSnapshot() error {
+	if c.snapshotFidelity == "volumes" {
+		return errors.New("--snapshot-fidelity volumes: this template has no durable volume, so a suspend would fail and leave the environment crashed; want memory or rootfs")
+	}
+	if c.snapshotFidelity != "" {
+		if _, ok := snapshotFidelities[c.snapshotFidelity]; !ok {
+			return fmt.Errorf("--snapshot-fidelity %q: want memory or rootfs", c.snapshotFidelity)
+		}
+	}
+	if c.goldenSnapshot != "" {
+		if _, ok := goldenSnapshotModes[c.goldenSnapshot]; !ok {
+			return fmt.Errorf("--golden-snapshot %q: want enabled or disabled", c.goldenSnapshot)
+		}
+	}
+	return nil
+}
+
+// snapshotConfig returns the template's snapshotConfig for the two flags.
+// validateSnapshot checked them.
+func (c *templateConfig) snapshotConfig() *ateapipb.SnapshotConfig {
+	sc := &ateapipb.SnapshotConfig{
+		// Empty means the cluster's --snapshot-location. Substrate rejects a
+		// value unless its PerTemplateSnapshotLocation preview gate is on.
+		StorageLocation: c.snapshotsBucket,
+		// MEMORY is the default: an environment comes back from a suspend
+		// with its processes. It is also the server default, but the API
+		// schema marks the field required, so say it explicitly.
+		PreferredFidelity: ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
+	}
+	if f, ok := snapshotFidelities[c.snapshotFidelity]; ok {
+		sc.PreferredFidelity = f
+	}
+	if m, ok := goldenSnapshotModes[c.goldenSnapshot]; ok {
+		sc.GoldenSnapshotConfig = &ateapipb.GoldenSnapshotConfig{Mode: m}
+	}
+	return sc
 }
 
 // wakeupTimeoutSeconds returns the probe timeout the template carries.
@@ -1152,6 +1220,15 @@ It prints YAML to stdout without touching the cluster.`,
 			if err := tCfg.validateCapabilities(); err != nil {
 				return err
 			}
+			// An empty value would silently mean the default.
+			for _, f := range []string{"snapshot-fidelity", "golden-snapshot"} {
+				if cmd.Flags().Changed(f) && cmd.Flags().Lookup(f).Value.String() == "" {
+					return fmt.Errorf("--%s must not be empty; omit it for the default", f)
+				}
+			}
+			if err := tCfg.validateSnapshot(); err != nil {
+				return err
+			}
 			tmpl, err := buildTemplate(tCfg)
 			if err != nil {
 				return err
@@ -1177,6 +1254,8 @@ It prints YAML to stdout without touching the cluster.`,
 	cmd.Flags().StringArrayVar(&tCfg.env, "env", nil, "environment variable for the actor's container as NAME=VALUE (repeatable); the guest passes it to sidecars and to each command it starts, e.g. a layer daemon's log level; use --sidecar-env for a secret")
 	cmd.Flags().StringArrayVar(&tCfg.sidecarEnv, "sidecar-env", nil, fmt.Sprintf("environment variable that only the --sidecar processes get, as NAME=VALUE (repeatable), e.g. a layer daemon's API key; the container carries it as %sNAME and the guest strips it before it starts anything. Limits: docs/security/threat-model.md", sidecarenv.Prefix))
 	cmd.Flags().StringArrayVar(&tCfg.addCapabilities, "add-capability", nil, fmt.Sprintf("Linux capability the actor's container gets on top of Substrate's default set (AUDIT_WRITE, KILL, NET_BIND_SERVICE), e.g. SETUID (repeatable). Accepted names, in upper case without the CAP_ prefix: %s. A daemon that starts processes as another user needs SETUID and SETGID. The capabilities are effective only for a container that runs as root: a process of a non-root image USER has no effective capability. Limits: docs/security/threat-model.md", strings.Join(addCapabilityNames, ", ")))
+	cmd.Flags().StringVar(&tCfg.snapshotFidelity, "snapshot-fidelity", "memory", "what a suspend keeps, the template's snapshotConfig.preferredFidelity: memory (processes and files; the environment continues where it stopped) or rootfs (files on the root filesystem only; the environment boots again on the next call, and its processes and the files in a tmpfs such as /tmp are gone). Use rootfs for a workload that cannot take a memory checkpoint. With rootfs the guest gets a new guest boot ID on each such boot, and Env.is_alive (Python) and Env.IsAlive (Go) then report the environment as lost. A template that ate-env-api already derived from this one keeps its own setting")
+	cmd.Flags().StringVar(&tCfg.goldenSnapshot, "golden-snapshot", "", "enabled or disabled: the template's snapshotConfig.goldenSnapshotConfig.mode. With disabled, Substrate makes no golden snapshot of the template, and each new environment boots from the image. Unset renders no mode, which Substrate reads as enabled")
 
 	return cmd
 }
@@ -1797,16 +1876,8 @@ func buildActorTemplate(cfg templateConfig) *ateapipb.ActorTemplate {
 				TimeoutSeconds: cfg.wakeupTimeoutSeconds(),
 			},
 		}},
-		SnapshotConfig: &ateapipb.SnapshotConfig{
-			// Empty means the cluster's --snapshot-location. Substrate rejects a
-			// value unless its PerTemplateSnapshotLocation preview gate is on.
-			StorageLocation: cfg.snapshotsBucket,
-			// Environments must come back from suspend with their process
-			// state intact. MEMORY is also the server default, but the API
-			// schema marks the field required, so say it explicitly.
-			PreferredFidelity: ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
-		},
-		Resources: resourceLimits(orDefault(cfg.cpu, defaultActorCPU), orDefault(cfg.memory, defaultActorMemory)),
+		SnapshotConfig: cfg.snapshotConfig(),
+		Resources:      resourceLimits(orDefault(cfg.cpu, defaultActorCPU), orDefault(cfg.memory, defaultActorMemory)),
 	}
 }
 
@@ -1834,6 +1905,11 @@ func orDefault(v, def string) string {
 // buildActorTemplate with the workspace flag applied and, when a rootfs image is
 // set, that image as the container with the guest mounted into it.
 func buildTemplate(cfg templateConfig) (*ateapipb.ActorTemplate, error) {
+	// snapshotConfig reads an unknown fidelity as memory, so check here too
+	// for a caller that did not run the command's own checks.
+	if err := cfg.validateSnapshot(); err != nil {
+		return nil, err
+	}
 	tmpl := buildActorTemplate(cfg)
 	c := tmpl.Containers[0]
 	env, err := cfg.containerEnv()

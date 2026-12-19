@@ -66,6 +66,7 @@ from .types import (
     ImageStatus,
     PlacementDomain,
     ProbeResult,
+    PullCheckResult,
     ServerInfo,
     SuspendMode,
     WarmImageCoverage,
@@ -78,6 +79,7 @@ from .types import (
     _image_status_from_pb,
     _placement_domain_from_pb,
     _probe_result_from_pb,
+    _pull_check_result_from_pb,
     _server_info_from_pb,
     _warm_coverage_from_pb,
     _warm_probe_from_pb,
@@ -156,11 +158,17 @@ def _as_timedelta(value: float | timedelta) -> timedelta:
 
     A timedelta holds whole microseconds. A non-zero number of seconds below
     one microsecond, positive or negative, would round to zero, which a time
-    to live reads as "no deadline": it is refused with ValueError.
+    to live reads as "no deadline": it is refused with ValueError. A number
+    too large for a timedelta (including infinities) is also refused with
+    ValueError.
     """
     if isinstance(value, timedelta):
         return value
-    delta = timedelta(seconds=value)
+    try:
+        delta = timedelta(seconds=value)
+    except OverflowError:
+        # The value is not printed: an integer can have thousands of digits.
+        raise ValueError("a duration overflows timedelta") from None
     if value != 0 and delta == timedelta(0):
         raise ValueError(f"a duration of {value!r} s is below one microsecond")
     return delta
@@ -1675,6 +1683,89 @@ class Client:
         if coverage is None:
             raise SandboxProtocolError("WarmImage ended without a coverage")
         return coverage
+
+    async def check_image_pull(
+        self,
+        rootfs_image: str,
+        *,
+        template_name: str | None = None,
+        template_atespace: str | None = None,
+        atespace: str | None = None,
+        worker_selector: Mapping[str, str] | None = None,
+        probe_timeout: float | timedelta | None = None,
+        timeout: float | timedelta | None = None,
+    ) -> PullCheckResult:
+        """Verify that worker nodes can pull one digest-pinned rootfs image (AE-37).
+
+        Runs one bounded ephemeral probe on ``ate-env-api`` under ``atelet``'s
+        credential provider without starting a golden snapshot bake or creating
+        a derived ``<base>-<digest12>`` template. ``timeout`` is validated with
+        ``_grpc_timeout`` before any RPC. Non-finite, sub-microsecond non-zero,
+        or overflowing ``probe_timeout`` numbers raise ``ValueError`` locally
+        before any RPC; non-positive values (such as ``0`` or ``-1``) are sent
+        to the server and rejected with ``InvalidArgument``, matching the Go
+        client. Against an older server without the RPC, raises ``RpcError``
+        with ``code == grpc.StatusCode.UNIMPLEMENTED``.
+        """
+        rpc_timeout = _grpc_timeout(timeout)
+        template = None
+        if template_name or template_atespace:
+            template = env_pb2.Template(name=template_name or "", atespace=template_atespace or "")
+        req = env_pb2.CheckImagePullRequest(
+            rootfs_image=rootfs_image,
+            template=template,
+            atespace=atespace or "",
+        )
+        if worker_selector:
+            req.worker_selector.update(worker_selector)
+        if probe_timeout is not None:
+            if isinstance(probe_timeout, timedelta):
+                req.probe_timeout.FromTimedelta(probe_timeout)
+            elif isinstance(probe_timeout, numbers.Real) and not isinstance(probe_timeout, bool):
+                try:
+                    sec = float(probe_timeout)
+                except OverflowError:
+                    # The value is not printed: it can have thousands of digits.
+                    raise ValueError(
+                        "ate_env_rl: probe_timeout must be finite, "
+                        "not a number that a float cannot hold"
+                    ) from None
+                if not math.isfinite(sec):
+                    raise ValueError(
+                        f"ate_env_rl: probe_timeout must be finite, not {probe_timeout!r}"
+                    )
+                if sec == 0 and probe_timeout != 0:
+                    # A non-zero number too small for a float becomes 0.0/-0.0.
+                    raise ValueError(
+                        "ate_env_rl: probe_timeout is non-zero and below one microsecond"
+                    )
+                try:
+                    delta = _as_timedelta(sec)
+                except ValueError as err:
+                    raise ValueError(f"ate_env_rl: probe_timeout: {err}") from None
+                req.probe_timeout.FromTimedelta(delta)
+            else:
+                raise TypeError(
+                    "ate_env_rl: probe_timeout takes seconds or a timedelta, "
+                    f"not {type(probe_timeout).__name__}"
+                )
+        with self._rpc_span(
+            "check_image_pull",
+            "CheckImagePull",
+            lambda: {
+                "ate_env.rootfs_image": image_ref_attr(rootfs_image),
+                "ate.template.name": template_name,
+                "ate.template.atespace": template_atespace,
+                "ate.atespace": atespace,
+            },
+        ):
+            try:
+                resp = await self._environments.CheckImagePull(
+                    req, metadata=self._auth_metadata(), timeout=rpc_timeout
+                )
+            except grpc.RpcError as e:
+                raise map_rpc_error(e) from e
+        return _pull_check_result_from_pb(resp)
 
     def env(self, id: str, *, atespace: str = DEFAULT_ATESPACE) -> Env:
         """Return a handle to an environment without checking that it exists."""

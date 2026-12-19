@@ -113,7 +113,7 @@ type ClientOptions struct {
 	// set_environment_egress_policy, get_environment_egress_policy,
 	// check_environment_egress, probe_environment, get_server_info,
 	// get_image_status, ensure_image_template, list_placement_domains,
-	// warm_image, start_process, exec, read_file, write_file) with ate.* / ate_env.* attributes, the same as the Python
+	// warm_image, check_image_pull, start_process, exec, read_file, write_file) with ate.* / ate_env.* attributes, the same as the Python
 	// client's, and send their W3C trace context to ate-env-api so its spans
 	// join the same trace. Nil means no spans; the client never creates an
 	// exporter itself (see NewTracerProvider). With GRPCConn set, the client
@@ -866,8 +866,9 @@ func (c *Client) EnsureImageTemplate(ctx context.Context, req *ateenvv1alpha.Ens
 
 // ListPlacementDomains reports the worker pools a per-environment worker
 // selector can address, as ate-env-api reads them from Substrate's workers:
-// name, namespace, the labels (the selector), nodes, workers and slots per
-// node. A nil or empty request reports every pool; with a template, only the
+// name, namespace, the labels (the selector), nodes, workers, slots per node
+// and node_cache_bytes (0 when Substrate does not report image cache capacity).
+// A nil or empty request reports every pool; with a template, only the
 // pools that template's own worker selector matches (NotFound for an unknown
 // template). PermissionDenied when ate-env-api lacks the global viewer role.
 func (c *Client) ListPlacementDomains(ctx context.Context, req *ateenvv1alpha.ListPlacementDomainsRequest) (_ []*ateenvv1alpha.PlacementDomain, err error) {
@@ -924,6 +925,30 @@ func (c *Client) WarmImage(ctx context.Context, req *ateenvv1alpha.WarmImageRequ
 		return nil, errors.New("ate-env: WarmImage ended without a coverage")
 	}
 	return cov, nil
+}
+
+// CheckImagePull tests whether worker nodes matching req.WorkerSelector can
+// pull one digest-pinned rootfs_image without starting a golden snapshot bake
+// or leaving a derived template behind. Probe outcomes (OK, DENIED, NOT_FOUND,
+// ERROR) are returned in the response status; setup, validation, auth, and
+// transport errors return a Go error (wrapped via the client's sentinels and
+// preserving the gRPC status code, such as codes.Unimplemented against an older
+// server).
+func (c *Client) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckImagePullRequest) (_ *ateenvv1alpha.CheckImagePullResponse, err error) {
+	if req == nil {
+		req = &ateenvv1alpha.CheckImagePullRequest{}
+	}
+	ctx, span := c.tracer.startRPC(ctx, opCheckImagePull, "CheckImagePull",
+		AttrRootfsImage.String(imageRefAttr(req.GetRootfsImage())),
+		AttrTemplateName.String(req.GetTemplate().GetName()),
+		AttrTemplateAtespace.String(req.GetTemplate().GetAtespace()),
+		AttrAtespace.String(req.GetAtespace()))
+	defer func() { endSpan(span, err) }()
+	resp, err := c.pick().env.CheckImagePull(ctx, req)
+	if err != nil {
+		return nil, fromGRPCError(err)
+	}
+	return resp, nil
 }
 
 // Env returns a handle to an environment without checking that it exists.

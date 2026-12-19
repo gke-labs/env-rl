@@ -28,6 +28,7 @@ import time
 import uuid
 import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 
 import grpc
@@ -45,6 +46,7 @@ from ate_env_rl import (
     SandboxLostError,
     SandboxStartError,
     SandboxUnavailableError,
+    resolve_auth_token_source,
 )
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2
 from ate_env_rl.errors import START_FAILURE_CRASHED
@@ -106,8 +108,10 @@ def test_rejects_a_host():
 
 def test_proxy_headers_carry_the_api_token_only():
     proxy_headers = AteEnvWorkspace.proxy_headers
-    assert proxy_headers(SimpleNamespace(api_token="tok")) == {"X-Env-Authorization": "Bearer tok"}
-    assert proxy_headers(SimpleNamespace(api_token=None)) == {}
+    assert proxy_headers(
+        SimpleNamespace(_auth_token_source=resolve_auth_token_source(auth_token="tok"))
+    ) == {"X-Env-Authorization": "Bearer tok"}
+    assert proxy_headers(SimpleNamespace(_auth_token_source=None)) == {}
 
 
 def test_is_a_remote_workspace():
@@ -3806,3 +3810,595 @@ def test_oh30_unimplemented_reads_state(stack, tmp_path, monkeypatch):
             state.envs[ws.env_id] = orig_env
             ws.client._transport._final_state = None
             ws.client._transport._last_non_final_check = None
+
+
+# -- bearer token files (OH-37 to OH-39) ----------------------------------------
+
+
+def _atomic_write_token(path: Path, text: str) -> None:
+    tmp = path.parent / f".{path.name}.tmp.{uuid.uuid4().hex}"
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class _StrSubclass(str):
+    pass
+
+
+class _StrPathLike:
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    def __fspath__(self) -> str:
+        return self._value
+
+
+class _BytesPathLike:
+    def __init__(self, value: bytes) -> None:
+        self._value = value
+
+    def __fspath__(self) -> bytes:
+        return self._value
+
+
+def test_oh37_workspace_resolves_token_file_and_env(stack, tmp_path, monkeypatch):
+    """OH-37: AteEnvWorkspace accepts api_token_file (str/Path/PathLike) and resolves
+    SUBSTRATE_ENV_AUTH_TOKEN / SUBSTRATE_ENV_AUTH_TOKEN_FILE with CA-15 precedence."""
+    api_url, state = stack
+    token_file = tmp_path / "tok.txt"
+    token_file.write_text("  file-secret \n", encoding="utf-8")
+    state.api_token = "file-secret"
+
+    # 1) Explicit api_token_file as Path -> stored as plain str; overrides ambient env token.
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "ignored-env-tok")
+    with make(api_url, state, tmp_path, api_token_file=token_file) as ws:
+        assert type(ws.api_token_file) is str
+        assert ws.api_token_file == str(token_file)
+        assert ws._auth_token_source is not None
+        assert ws._resolved_token is None
+        assert ws._resolved_token_file == str(token_file)
+        assert ws.execute_command("echo path-ok", timeout=30).stdout.strip() == "path-ok"
+        assert ws.proxy_headers() == {"X-Env-Authorization": "Bearer file-secret"}
+        assert "ate-env-capability:v1." in ws.host
+        # Attach mode also resolves api_token_file (PathLike and str subclass normalized to plain str).
+        with AteEnvWorkspace(
+            env_id=ws.env_id,
+            api_url=api_url,
+            proxy_url=state.proxy_url,
+            api_key=SESSION_KEY,
+            api_token_file=_StrPathLike(str(token_file)),
+            working_dir=str(tmp_path / "work"),
+        ) as attached:
+            assert type(attached.api_token_file) is str
+            assert attached._resolved_token_file == str(token_file)
+            assert attached.execute_command("echo attach-ok", timeout=30).stdout.strip() == "attach-ok"
+        with AteEnvWorkspace(
+            env_id=ws.env_id,
+            api_url=api_url,
+            proxy_url=state.proxy_url,
+            api_key=SESSION_KEY,
+            api_token_file=_StrSubclass(str(token_file)),
+            working_dir=str(tmp_path / "work"),
+        ) as attached_sub:
+            assert type(attached_sub.api_token_file) is str
+    assert state.proxied
+    for req in state.proxied:
+        assert "file-secret" not in str(req["headers"])
+
+    # 2) Ambient SUBSTRATE_ENV_AUTH_TOKEN when both fields are None.
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "  env-secret\n")
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+    state.api_token = "env-secret"
+    with make(api_url, state, tmp_path) as ws:
+        assert ws.api_token is None and ws.api_token_file is None
+        assert ws._resolved_token == "env-secret"
+        assert ws._resolved_token_file is None
+        assert ws.execute_command("echo env-tok", timeout=30).stdout.strip() == "env-tok"
+
+    # 3) Ambient SUBSTRATE_ENV_AUTH_TOKEN_FILE when both fields are None.
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    env_file = tmp_path / "env-tok.txt"
+    env_file.write_text("env-file-secret\n", encoding="utf-8")
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(env_file))
+    state.api_token = "env-file-secret"
+    with make(api_url, state, tmp_path) as ws:
+        assert ws.api_token is None and ws.api_token_file is None
+        assert ws._resolved_token is None
+        assert ws._resolved_token_file == str(env_file)
+        assert ws.execute_command("echo env-file", timeout=30).stdout.strip() == "env-file"
+
+    # 4) Explicit api_token overrides ambient SUBSTRATE_ENV_AUTH_TOKEN_FILE (CA-15).
+    state.api_token = "explicit-static"
+    with make(api_url, state, tmp_path, api_token="explicit-static") as ws:
+        assert ws._resolved_token == "explicit-static"
+        assert ws._resolved_token_file is None
+        assert ws.execute_command("echo explicit-tok", timeout=30).stdout.strip() == "explicit-tok"
+
+
+def test_oh37_workspace_token_opt_out_and_conflicts_before_create(stack, tmp_path, monkeypatch):
+    """OH-37: api_token='' opts out of both env vars; invalid types, conflicts, bad files,
+    and CA-14 TLS client-cert conflicts raise ValueError before _create() or get()."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    token_file = tmp_path / "tok.txt"
+    token_file.write_text("secret\n", encoding="utf-8")
+
+    # 1) api_token="" opts out of ambient SUBSTRATE_ENV_AUTH_TOKEN and SUBSTRATE_ENV_AUTH_TOKEN_FILE.
+    state.api_token = None
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "env-secret")
+    with make(api_url, state, tmp_path, api_token="") as ws:
+        assert ws._auth_token_source is None
+        assert ws._resolved_token is None
+        assert ws._resolved_token_file is None
+        assert ws.proxy_headers() == {}
+        assert "ate-env-capability" not in ws.host
+        assert ws.execute_command("echo opt-out-tok", timeout=30).stdout.strip() == "opt-out-tok"
+
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(token_file))
+    with make(api_url, state, tmp_path, api_token="") as ws:
+        assert ws._auth_token_source is None
+        assert ws.proxy_headers() == {}
+        assert "ate-env-capability" not in ws.host
+        assert ws.execute_command("echo opt-out-file", timeout=30).stdout.strip() == "opt-out-file"
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+
+    creates_before = len(state.creates)
+    gets_before = state.gets
+
+    # 2) Reject bytes, bytearray, non-str/PathLike, and bytes-returning PathLike before Pydantic coercion.
+    for bad in (b"/tmp/tok", bytearray(b"/tmp/tok"), 123, _BytesPathLike(b"/tmp/tok")):
+        with pytest.raises(ValueError, match="api_token_file"):
+            make(api_url, state, tmp_path, api_token_file=bad)
+
+    # 3) Conflicting explicit fields (including api_token="" with api_token_file) before create & attach.
+    for tok in ("tok", ""):
+        with pytest.raises(ValueError, match="not both"):
+            make(api_url, state, tmp_path, api_token=tok, api_token_file=str(token_file))
+        with pytest.raises(ValueError, match="not both"):
+            AteEnvWorkspace(
+                env_id="e1",
+                api_url=api_url,
+                proxy_url=state.proxy_url,
+                api_token=tok,
+                api_token_file=str(token_file),
+            )
+
+    # 4) Conflicting env vars when both fields are None, before create & attach.
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "env-tok")
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(token_file))
+    with pytest.raises(ValueError):
+        make(api_url, state, tmp_path)
+    with pytest.raises(ValueError):
+        AteEnvWorkspace(env_id="e1", api_url=api_url, proxy_url=state.proxy_url)
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+
+    # 5) Empty path, missing file, empty file, and multiline file fail before create & attach.
+    empty_file = tmp_path / "empty.txt"
+    empty_file.write_text("   \n", encoding="utf-8")
+    multi_file = tmp_path / "multi.txt"
+    multi_file.write_text("line1\nline2\n", encoding="utf-8")
+    for bad_path in ("", str(tmp_path / "missing.txt"), str(empty_file), str(multi_file)):
+        with pytest.raises(ValueError):
+            make(api_url, state, tmp_path, api_token_file=bad_path)
+        with pytest.raises(ValueError):
+            AteEnvWorkspace(
+                env_id="e1",
+                api_url=api_url,
+                proxy_url=state.proxy_url,
+                api_token_file=bad_path,
+            )
+
+    # 6) CA-14 / OH-25: SUBSTRATE_ENV_TLS_CLIENT_CERT with any active bearer source fails before create & attach.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(AteEnvWorkspace, "_verify", lambda self: True)
+        mp.setattr(wsmod, "tls_context_from_env", lambda endpoint: None)
+        mp.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", "/tmp/client.pem")
+        # 6a) api_token_file
+        with pytest.raises(ValueError, match="CA-14"):
+            make(api_url, state, tmp_path, api_token_file=token_file)
+        with pytest.raises(ValueError, match="CA-14"):
+            AteEnvWorkspace(
+                env_id="e1", api_url=api_url, proxy_url=state.proxy_url, api_token_file=token_file
+            )
+        # 6b) SUBSTRATE_ENV_AUTH_TOKEN
+        mp.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "env-secret")
+        with pytest.raises(ValueError, match="CA-14"):
+            make(api_url, state, tmp_path)
+        with pytest.raises(ValueError, match="CA-14"):
+            AteEnvWorkspace(env_id="e1", api_url=api_url, proxy_url=state.proxy_url)
+        # 6c) SUBSTRATE_ENV_AUTH_TOKEN_FILE
+        mp.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+        mp.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(token_file))
+        with pytest.raises(ValueError, match="CA-14"):
+            make(api_url, state, tmp_path)
+        with pytest.raises(ValueError, match="CA-14"):
+            AteEnvWorkspace(env_id="e1", api_url=api_url, proxy_url=state.proxy_url)
+
+    assert len(state.creates) == creates_before
+    assert state.gets == gets_before
+
+
+def test_oh37_workspace_model_copy_preserves_and_reresolves_source(stack, tmp_path, monkeypatch):
+    """OH-37: model_copy() and model_copy(deep=True) keep _auth_token_source without clearing
+    self; updates validate, reject conflicts, re-resolve (including CA-14), and refresh host."""
+    api_url, state = stack
+    f1 = tmp_path / "tok1.txt"
+    f1.write_text("tok-1\n", encoding="utf-8")
+    f2 = tmp_path / "tok2.txt"
+    f2.write_text("tok-2\n", encoding="utf-8")
+    state.api_token = "tok-1"
+
+    with make(api_url, state, tmp_path, api_token_file=f1) as ws:
+        orig_source = ws._auth_token_source
+        orig_host = ws.host
+        assert ws.client is not None
+
+        # 1) Shallow and deep copy keep _auth_token_source intact on both self and copy.
+        shallow = ws.model_copy()
+        deep = ws.model_copy(deep=True)
+        assert ws._auth_token_source is orig_source
+        assert shallow._auth_token_source is orig_source
+        assert deep._auth_token_source is orig_source
+        assert ws.execute_command("echo orig", timeout=30).stdout.strip() == "orig"
+        assert shallow.execute_command("echo shallow", timeout=30).stdout.strip() == "shallow"
+        assert deep.execute_command("echo deep", timeout=30).stdout.strip() == "deep"
+        shallow.cleanup()
+        deep.cleanup()
+
+        # 2) Conflict when update leaves both auth fields non-None.
+        with pytest.raises(ValueError, match="not both"):
+            ws.model_copy(update={"api_token": "static-tok"})
+
+        # 3) Switching auth mode by setting the other field to None refreshes source and host.
+        as_static = ws.model_copy(update={"api_token_file": None, "api_token": "tok-static"})
+        assert as_static.api_token == "tok-static"
+        assert as_static.api_token_file is None
+        assert as_static._resolved_token == "tok-static"
+        assert as_static._resolved_token_file is None
+        assert as_static.proxy_headers() == {"X-Env-Authorization": "Bearer tok-static"}
+        assert as_static.host != orig_host
+        assert "ate-env-capability:v1." in as_static.host
+        # Original workspace is untouched.
+        assert ws._auth_token_source is orig_source
+        assert ws.host == orig_host
+
+        # Conflict in reverse direction (static -> adding api_token_file without clearing api_token).
+        with pytest.raises(ValueError, match="not both"):
+            as_static.model_copy(update={"api_token_file": f2})
+
+        # Static -> file with Path normalizes to plain str and refreshes host.
+        as_file2 = as_static.model_copy(update={"api_token": None, "api_token_file": f2})
+        assert type(as_file2.api_token_file) is str
+        assert as_file2.api_token_file == str(f2)
+        assert as_file2._resolved_token is None
+        assert as_file2._resolved_token_file == str(f2)
+        assert as_file2.proxy_headers() == {"X-Env-Authorization": "Bearer tok-2"}
+        assert as_file2.host != as_static.host
+        assert "ate-env-capability:v1." in as_file2.host
+        # Verify the switched copy's newly opened httpx.Client hook uses the updated source.
+        state.api_token = "tok-2"
+        assert as_file2.execute_command("echo switched-file2", timeout=30).stdout.strip() == "switched-file2"
+        state.api_token = "tok-1"
+
+        # Switching to explicit opt-out removes capability from copy.host.
+        as_unauth = ws.model_copy(update={"api_token_file": None, "api_token": ""})
+        assert as_unauth._auth_token_source is None
+        assert as_unauth._resolved_token is None
+        assert as_unauth._resolved_token_file is None
+        assert as_unauth.proxy_headers() == {}
+        assert "ate-env-capability" not in as_unauth.host
+
+        # Explicit "host" in update is preserved instead of calling _set_host().
+        custom_host = "http://custom-host:8000"
+        with_host = ws.model_copy(
+            update={"api_token_file": None, "api_token": "tok-static", "host": custom_host}
+        )
+        assert with_host.host == custom_host
+
+        # Rejects bytes and bytearray on api_token_file in update.
+        for bad in (b"/tmp/bad", bytearray(b"/tmp/bad")):
+            with pytest.raises(ValueError, match="api_token_file"):
+                ws.model_copy(update={"api_token_file": bad})
+
+        # Re-checks CA-14 SUBSTRATE_ENV_TLS_CLIENT_CERT during model_copy update.
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", "/tmp/client.pem")
+            with pytest.raises(ValueError, match="CA-14"):
+                ws.model_copy(update={"api_token_file": f2})
+            with pytest.raises(ValueError, match="CA-14"):
+                as_unauth.model_copy(update={"api_token": "tok-static"})
+
+        as_static.cleanup()
+        as_file2.cleanup()
+        as_unauth.cleanup()
+        with_host.cleanup()
+
+
+def test_oh37_workspace_redacts_resolved_token(stack, tmp_path, monkeypatch):
+    """OH-37: repr, str, model_dump(), and model_dump_json() never expose a resolved token."""
+    api_url, state = stack
+
+    f1 = tmp_path / "tok-file.txt"
+    f1.write_text("file-only-secret\n", encoding="utf-8")
+    f2 = tmp_path / "env-tok-file.txt"
+    f2.write_text("env-file-secret\n", encoding="utf-8")
+
+    cases = [
+        ("file-only-secret", {}, {"api_token_file": f1}),
+        ("env-inline-secret", {"SUBSTRATE_ENV_AUTH_TOKEN": "env-inline-secret"}, {}),
+        ("env-file-secret", {"SUBSTRATE_ENV_AUTH_TOKEN_FILE": str(f2)}, {}),
+    ]
+    for secret, env_vars, kw in cases:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+            mp.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+            for k, v in env_vars.items():
+                mp.setenv(k, v)
+            state.api_token = secret
+            with make(api_url, state, tmp_path, **kw) as ws:
+                capability = _capability_of(ws)
+                texts = (
+                    repr(ws),
+                    str(ws),
+                    str(ws.model_dump()),
+                    ws.model_dump_json(),
+                    repr(ws._auth_token_source),
+                    str(ws._auth_token_source),
+                )
+                for text in texts:
+                    assert secret not in text
+                    assert capability not in text
+                assert "ate-env-capability:***@" in repr(ws)
+                assert ws.model_dump()["host"].startswith("http://ate-env-capability:***@")
+
+
+def test_oh38_workspace_http_and_proxy_headers_reload_on_rotation(stack, tmp_path):
+    """OH-38: proxy_headers() and workspace.client reload rotated token files without
+    recreating the workspace or httpx.Client, omit X-Env-Authorization from client.headers,
+    and raise ValueError before sending an HTTP request on a broken file."""
+    api_url, state = stack
+    token_file = tmp_path / "token"
+    token_file.write_text("tok-v1\n", encoding="utf-8")
+    state.api_token = "tok-v1"
+
+    with make(api_url, state, tmp_path, api_token_file=token_file) as ws:
+        try:
+            orig_client = ws.client
+            assert "x-env-authorization" not in {k.lower() for k in orig_client.headers}
+            assert ws.proxy_headers() == {"X-Env-Authorization": "Bearer tok-v1"}
+            assert ws.execute_command("echo v1", timeout=30).stdout.strip() == "v1"
+
+            # Atomic replace rotates the token without recreating ws or ws.client.
+            _atomic_write_token(token_file, "tok-v2\n")
+            state.api_token = "tok-v2"
+            assert ws.client is orig_client
+            assert ws.proxy_headers() == {"X-Env-Authorization": "Bearer tok-v2"}
+            before_v2 = len(state.received)
+            assert ws.execute_command("echo v2", timeout=30).stdout.strip() == "v2"
+            v2_reqs = [r for r in state.received[before_v2:] if not _is_upgrade(r)]
+            assert v2_reqs
+            for req in v2_reqs:
+                assert req["headers"].get("X-Env-Authorization") == "Bearer tok-v2"
+                assert "authorization" not in {k.lower() for k in req["headers"]}
+            for req in state.proxied:
+                assert "tok-v1" not in str(req["headers"])
+                assert "tok-v2" not in str(req["headers"])
+
+            # Breaking the token file raises ValueError before sending any HTTP request.
+            _atomic_write_token(token_file, "   \n")
+            received_before = len(state.received)
+            with pytest.raises(ValueError):
+                ws.client.get("/health")
+            assert len(state.received) == received_before
+            with pytest.raises(ValueError):
+                ws.proxy_headers()
+        finally:
+            _atomic_write_token(token_file, "tok-v2\n")
+
+
+def test_oh38_workspace_health_wait_and_alive_reload_and_raise_on_bad_file(
+    stack, tmp_path, monkeypatch
+):
+    """OH-38: _wait_for_health rebuilds headers per poll attempt, alive reloads on rotation,
+    and both raise ValueError before sending an HTTP request on a broken token file."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    token_file = tmp_path / "token"
+    token_file.write_text("tok-v1\n", encoding="utf-8")
+    state.api_token = "tok-v1"
+
+    with make(api_url, state, tmp_path, api_token_file=token_file) as ws:
+        try:
+            # 1) _wait_for_health rebuilds dict(self._headers) on each poll attempt.
+            seen_auth: list[str | None] = []
+            real_get = httpx.get
+
+            def rotating_get(url, **kw):
+                hdrs = kw.get("headers") or {}
+                seen_auth.append(hdrs.get("X-Env-Authorization"))
+                resp = real_get(url, **kw)
+                if len(seen_auth) == 1:
+                    _atomic_write_token(token_file, "tok-v2\n")
+                    state.api_token = "tok-v2"
+                return resp
+
+            state.unhealthy_polls = 2
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(wsmod.httpx, "get", rotating_get)
+                ws._wait_for_health(timeout=15)
+            assert seen_auth[0] == "Bearer tok-v1"
+            assert seen_auth[1:] and all(h == "Bearer tok-v2" for h in seen_auth[1:])
+
+            # 2) _wait_for_health raises ValueError before sending any HTTP request on broken file.
+            token_file.unlink()
+            received_before = len(state.received)
+            with pytest.raises(ValueError):
+                ws._wait_for_health(timeout=5)
+            assert len(state.received) == received_before
+
+            # 3) alive reloads on rotation.
+            _atomic_write_token(token_file, "tok-v3\n")
+            state.api_token = "tok-v3"
+            received_before = len(state.received)
+            assert ws.alive is True
+            assert state.received[received_before:][-1]["headers"].get("X-Env-Authorization") == (
+                "Bearer tok-v3"
+            )
+
+            # 4a) alive raises ValueError before sending /health or probe when file breaks before probe.
+            _atomic_write_token(token_file, "")
+            probes_before = state.probes
+            received_before = len(state.received)
+            with pytest.raises(ValueError):
+                _ = ws.alive
+            assert state.probes == probes_before
+            assert len(state.received) == received_before
+
+            # 4b) alive also raises ValueError before sending /health when file breaks after probe.
+            _atomic_write_token(token_file, "tok-v3\n")
+            orig_probe = ws._ate().probe
+
+            async def probe_then_break(*args, **kwargs):
+                res = await orig_probe(*args, **kwargs)
+                _atomic_write_token(token_file, "line1\nline2\n")
+                return res
+
+            received_before = len(state.received)
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(ws._ate(), "probe", probe_then_break)
+                with pytest.raises(ValueError):
+                    _ = ws.alive
+            assert len(state.received) == received_before
+        finally:
+            _atomic_write_token(token_file, "tok-v3\n")
+
+
+def test_oh38_workspace_capability_renews_from_rotated_file(stack, tmp_path, monkeypatch):
+    """OH-38: _set_host(), renew_ws_capability(), and resume() sign capabilities from the
+    current rotated token, and omit only the capability step when no source is active."""
+    from openhands.sdk.conversation.exceptions import WebSocketConnectionError
+
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "3")
+    api_url, state = stack
+    token_file = tmp_path / "token"
+    token_file.write_text("tok-v1\n", encoding="utf-8")
+    state.api_token = "tok-v1"
+
+    with make(api_url, state, tmp_path, api_token_file=token_file) as ws:
+        cap_v1 = _capability_of(ws)
+        conv = _open_conversation(ws)
+        try:
+            assert conv.state.id
+        finally:
+            conv.close()
+
+        # Rotate token on disk and proxy: old capability in ws.host is now rejected until renewed.
+        _atomic_write_token(token_file, "tok-v2\n")
+        state.api_token = "tok-v2"
+        with pytest.raises(WebSocketConnectionError):
+            _open_conversation(ws)
+
+        ws.renew_ws_capability()
+        cap_v2 = _capability_of(ws)
+        assert cap_v2 != cap_v1
+        conv2 = _open_conversation(ws)
+        try:
+            assert conv2.state.id
+        finally:
+            conv2.close()
+
+        # Rotate again, pause, and resume: resume() signs a fresh capability from tok-v3.
+        _atomic_write_token(token_file, "tok-v3\n")
+        state.api_token = "tok-v3"
+        ws.pause()
+        ws.resume()
+        cap_v3 = _capability_of(ws)
+        assert cap_v3 != cap_v2
+        conv3 = _open_conversation(ws)
+        try:
+            assert conv3.state.id
+        finally:
+            conv3.close()
+
+    # With no active source, _set_host keeps proxy URL without capability, renew_ws_capability is
+    # a no-op, and resume still waits for /health.
+    state.api_token = None
+    with make(api_url, state, tmp_path, api_token="") as ws_noauth:
+        host_before = ws_noauth.host
+        assert "ate-env-capability" not in host_before
+        ws_noauth.renew_ws_capability()
+        assert ws_noauth.host == host_before
+        ws_noauth.pause()
+        wakes_before = state.wakes
+        ws_noauth.resume()
+        assert state.wakes == wakes_before + 1
+        assert ws_noauth.host == host_before
+
+
+def test_oh38_get_secrets_omits_file_token(agent_server, tmp_path):
+    """OH-38: get_secrets() carries session headers only and never exposes a file-backed token."""
+    port = int(agent_server.rsplit(":", 1)[1])
+    token_file = tmp_path / "token"
+    token_file.write_text("file-api-secret-v1\n", encoding="utf-8")
+    with serve(FakeAteEnv(upstreams={port: agent_server}, api_token="file-api-secret-v1")) as (
+        api_url,
+        state,
+    ):
+        with make(api_url, state, tmp_path, api_token_file=token_file, server_port=port) as ws:
+            _put_secret(ws, "GH_TOKEN", "s3cret-value")
+            lookup = ws.get_secrets(names=["GH_TOKEN"])["GH_TOKEN"]
+            assert lookup.url == f"http://127.0.0.1:{port}/api/settings/secrets/GH_TOKEN"
+            assert lookup.headers.get("X-Session-API-Key") == SESSION_KEY
+            assert "X-Env-Authorization" not in lookup.headers
+            exposed = lookup.model_dump_json(context={"expose_secrets": True})
+            assert "file-api-secret-v1" not in exposed
+
+            _atomic_write_token(token_file, "file-api-secret-v2\n")
+            state.api_token = "file-api-secret-v2"
+            lookup2 = ws.get_secrets(names=["GH_TOKEN"])["GH_TOKEN"]
+            assert "X-Env-Authorization" not in lookup2.headers
+            exposed2 = lookup2.model_dump_json(context={"expose_secrets": True})
+            assert "file-api-secret-v1" not in exposed2
+            assert "file-api-secret-v2" not in exposed2
+
+
+def test_oh39_workspace_grpc_reloads_on_rotation(stack, tmp_path):
+    """OH-39: AteEnvWorkspace._ate() shares one cached Client across Path/str for the same file
+    and reloads rotated tokens on subsequent gRPC RPCs without evicting the cached client."""
+    api_url, state = stack
+    token_file = tmp_path / "grpc-token"
+    token_file.write_text("grpc-v1\n", encoding="utf-8")
+    state.api_token = "grpc-v1"
+
+    with make(api_url, state, tmp_path, api_token_file=token_file) as ws_path:
+        with AteEnvWorkspace(
+            env_id=ws_path.env_id,
+            api_url=api_url,
+            proxy_url=state.proxy_url,
+            api_key=SESSION_KEY,
+            api_token_file=str(token_file),
+            working_dir=str(tmp_path / "work"),
+        ) as ws_str:
+            client = ws_path._ate()
+            assert ws_str._ate() is client
+            assert any("Bearer grpc-v1" in vals for _, vals in state.grpc_auth)
+
+            # Rotate token on disk: gRPC calls reuse the cached Client and send grpc-v2.
+            _atomic_write_token(token_file, "grpc-v2\n")
+            state.api_token = "grpc-v2"
+            idx_before = len(state.grpc_auth)
+            ws_path.pause()
+            assert ws_path.alive is True
+            assert ws_path._ate() is client
+            post_rotation = state.grpc_auth[idx_before:]
+            assert post_rotation
+            assert all(vals == ["Bearer grpc-v2"] for _, vals in post_rotation)
+    # Delete on exit also used grpc-v2.
+    assert any(
+        method.endswith("/DeleteEnvironment") and vals == ["Bearer grpc-v2"]
+        for method, vals in state.grpc_auth
+    )
