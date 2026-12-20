@@ -1336,8 +1336,15 @@ an image's golden is ready it runs one `client.warm_image()` call for the
 image in the domain, in which ate-env-api creates probe environments with the
 domain's worker selector, round after round, until every node of the domain
 has run the image once, holding each probe until it runs (the layers and the
-golden snapshot are on its node by then), reading its node and deleting it. A
-domain warms `image_concurrency` (4) images at once; a domain's `node_slots`,
+golden snapshot are on its node by then), reading its node and deleting it.
+
+A plan entry (`PlacementEntry`) may also carry an optional `template` field to
+warm `(base_template, image)` pairs against different base templates in one pass
+(omitting it uses `PreflightWarmer(..., template_name=...)` or the server
+default). When an entry sets `template`, the corresponding `GoldenRecord` and
+`ImageCoverage` records carry that name in `base_template` so reports distinguish
+multiple templates that share one `rootfs_image`. A domain warms
+`image_concurrency` (4) images at once; a domain's `node_slots`,
 when the plan has it, caps that at `node_slots // probes_per_node`; across
 calls ate-env-api caps the probes in flight per node of one worker selector
 (`-warm-max-probes-per-node`, 2 unless raised, also the most it takes for

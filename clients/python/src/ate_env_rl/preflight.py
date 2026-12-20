@@ -528,6 +528,22 @@ class PreflightWarmer:
             )
             if bad:
                 raise ValueError(bad)
+        else:
+            for name, value in (
+                ("probes_per_node", probes_per_node),
+                ("max_rounds", max_rounds),
+            ):
+                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                    raise ValueError(f"{name} must be an int >= 0, got {value!r}")
+            if probe_timeout is not None and (
+                not isinstance(probe_timeout, (int, float))
+                or isinstance(probe_timeout, bool)
+                or not math.isfinite(probe_timeout)
+                or probe_timeout < 0
+            ):
+                raise ValueError(
+                    f"probe_timeout must be a finite number >= 0, got {probe_timeout!r}"
+                )
         for name, value in (
             ("image_concurrency", image_concurrency),
             ("ensure_width", ensure_width),
@@ -864,45 +880,72 @@ class PreflightWarmer:
         poll_started = time.monotonic()
         self._progress = poll_started
 
-        async def poll(pair: tuple[str | None, str]) -> None:
+        async def poll_unlocked(pair: tuple[str | None, str]) -> None:
             base, img = pair
-            async with sem:
-                try:
-                    st = await self.client.image_status(
-                        img,
-                        atespace=self.atespace,
-                        template_name=base,
-                        template_atespace=self.template_atespace,
+            try:
+                st = await self.client.image_status(
+                    img,
+                    atespace=self.atespace,
+                    template_name=base,
+                    template_atespace=self.template_atespace,
+                )
+            except Exception as e:
+                if self._fail_poll_on_non_transient and not _poll_transient(e):
+                    self._goldens[pair].skip_probe = not self._probe_on_ensure_error
+                    self._goldens[pair].raw_error = f"{type(e).__name__}: {e}"
+                    self._settle(
+                        pair,
+                        GoldenRecord(
+                            image=img,
+                            base_template=base or "",
+                            state="failed",
+                            error=str(e),
+                        ),
+                        False,
                     )
-                except Exception as e:
-                    if self._fail_poll_on_non_transient and not _poll_transient(e):
-                        self._goldens[pair].skip_probe = True
-                        self._goldens[pair].raw_error = f"{type(e).__name__}: {e}"
-                        self._settle(
-                            pair,
-                            GoldenRecord(
-                                image=img,
-                                base_template=base or "",
-                                state="failed",
-                                error=str(e),
-                            ),
-                            False,
-                        )
-                        return
-                    logger.warning("preflight: image status of %s failed: %s", img, e)
                     return
-                self._settle_from_status(pair, st, ensured=False)
+                logger.warning("preflight: image status of %s failed: %s", img, e)
+                return
+            self._settle_from_status(pair, st, ensured=False)
+
+        async def poll(pair: tuple[str | None, str]) -> None:
+            async with sem:
+                await poll_unlocked(pair)
 
         try:
+            if not self._golden_timeout_resets_on_progress:
+                async def poll_one_pair(pair: tuple[str | None, str]) -> None:
+                    async with sem:
+                        deadline = time.monotonic() + self.golden_timeout
+                        while not self._goldens[pair].settled:
+                            left = deadline - time.monotonic()
+                            if left <= 0:
+                                break
+                            await asyncio.sleep(max(0.0, min(self.golden_poll, left)))
+                            await poll_unlocked(pair)
+                        if not self._goldens[pair].settled:
+                            self._goldens[pair].skip_probe = not self._probe_on_golden_timeout
+                            self._settle(
+                                pair,
+                                GoldenRecord(
+                                    image=pair[1],
+                                    base_template=pair[0] or "",
+                                    state="pending",
+                                    error=f"golden still pending after {self.golden_timeout:g}s without progress",
+                                ),
+                                False,
+                            )
+
+                await asyncio.gather(*(poll_one_pair(pair) for pair in self._pending()))
+                return
+
             while pending := self._pending():
                 # No sleep beyond the deadline: with golden_timeout below
                 # golden_poll the wait ends at the timeout, after one last poll.
-                anchor = self._progress if self._golden_timeout_resets_on_progress else poll_started
-                left = anchor + self.golden_timeout - time.monotonic()
+                left = self._progress + self.golden_timeout - time.monotonic()
                 await asyncio.sleep(max(0.0, min(self.golden_poll, left)))
                 await asyncio.gather(*(poll(pair) for pair in pending))
-                anchor = self._progress if self._golden_timeout_resets_on_progress else poll_started
-                if time.monotonic() - anchor >= self.golden_timeout:
+                if time.monotonic() - self._progress >= self.golden_timeout:
                     for pair in self._pending():
                         self._goldens[pair].skip_probe = not self._probe_on_golden_timeout
                         self._settle(
@@ -1056,17 +1099,28 @@ class PreflightWarmer:
         ic: ImageCoverage,
     ) -> None:
         """One ``warm_image`` call for the (base template, image) pair in the
-        domain, filling ``ic``.
-
-        The server runs the rounds and deletes the probes of each round. A
-        call the control plane cuts off (``UNAVAILABLE``, ``DEADLINE_EXCEEDED``,
-        ``INTERNAL``) is repeated, with a new run id, for ``probe_timeout``
-        (at most nine attempts); every probe the cut-off call streamed is
-        listed in ``undeleted_probes`` because the pass cannot tell whether
-        the server deleted it before dying.
-        """
+        domain, filling ``ic``: the server runs the rounds of probes until every
+        node of the domain has run the image or the rounds run out, and reports
+        the coverage. A call the control plane cuts off (``UNAVAILABLE``,
+        ``DEADLINE_EXCEEDED``, ``UNKNOWN``, ``INTERNAL``, ``ABORTED``) is
+        repeated with a backoff for up to ``probe_timeout`` (or the default
+        retry window when ``probe_timeout`` is ``None``) and
+        ``_MAX_WARM_ATTEMPTS`` attempts, unless its stream showed every node
+        already; each attempt sends its own run id (when ``run_id`` is set), so
+        the probes of a broken call that an api server restart left behind never
+        share a name with the repeat's. The pair's coverage sums its attempts. A
+        call that ends in an error, or a cancel, counts with what its stream
+        showed (the server sends its coverage only at the end), and the probes a
+        call streamed before an error are listed in ``undeleted_probes``: the
+        server deletes them when it can, and the call that would have said so
+        never ended."""
         base, image = pair
         di = self.plan.domains.index(d)
+        # The pair's coverage is the sum of its attempts: the nodes are the
+        # union, the counters add up. An attempt that ended in an error
+        # counts with what its stream showed, a clean one with the server's
+        # coverage. ``done`` holds the attempts that ended, ``att`` the one
+        # in flight as its stream shows it.
         seen: set[str] = set()
         done = {"probes": 0, "failed": 0, "rounds": 0}
         att: dict[str, Any] = {}

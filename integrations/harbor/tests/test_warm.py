@@ -744,3 +744,58 @@ async def test_warm_dataset_golden_timeout_is_wall_clock_not_reset_by_progress(
     by_img = {w.image: w for w in report.images}
     assert by_img[ALPINE].golden == "READY"
     assert by_img[OTHER].golden == "TIMEOUT"
+
+
+async def test_warm_dataset_golden_timeout_is_per_pair_when_targets_exceed_parallel(
+    client, monkeypatch: pytest.MonkeyPatch
+):
+    """PW-45: with more targets than ``parallel``, each pair gets its own ``golden_timeout``
+    starting when it acquires a ``--parallel`` slot (matching integrations/harbor/README.md)."""
+    import time
+
+    from ate_env_rl.types import (
+        GoldenSnapshotState,
+        ImageStatus,
+        Template,
+        WarmImageCoverage,
+    )
+
+    third_img = "gcr.io/project/third@sha256:" + "3" * 64
+    c_target = ("t-c", third_img)
+    first_poll: dict[str, float] = {}
+
+    async def status_fn(img: str, **kw):
+        tmpl = kw.get("template_name") or "default"
+        if not kw.get("ensure"):
+            now = time.monotonic()
+            start = first_poll.setdefault(img, now)
+            if now - start >= 0.08:
+                return ImageStatus(
+                    rootfs_image=img,
+                    template=Template(name=f"{tmpl}-ok", atespace="ate-env"),
+                    template_exists=True,
+                    golden=GoldenSnapshotState.READY,
+                )
+        return ImageStatus(
+            rootfs_image=img,
+            template=Template(name=f"{tmpl}-p", atespace="ate-env"),
+            template_exists=True,
+            golden=GoldenSnapshotState.PENDING,
+        )
+
+    async def ok_warm(*_a, **_kw):
+        return WarmImageCoverage(nodes=("n0",), wanted=1, probes=1, failed=0, rounds=1, complete=True)
+
+    monkeypatch.setattr(client, "image_status", status_fn)
+    monkeypatch.setattr(client, "warm_image", ok_warm)
+    report = await warm_dataset(
+        client,
+        {A: ["a"], B: ["b"], c_target: ["c"]},
+        selector={"pool": "a"},
+        nodes=1,
+        parallel=1,
+        golden_timeout=0.18,
+        poll_interval=0.02,
+    )
+    assert report.ok
+    assert [w.golden for w in report.images] == ["READY", "READY", "READY"]

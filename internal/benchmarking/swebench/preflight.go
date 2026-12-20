@@ -162,6 +162,14 @@ func NewPreflightWarmer(opts PreflightOptions) (*PreflightWarmer, error) {
 	if err := opts.Plan.Validate(); err != nil {
 		return nil, fmt.Errorf("preflight: %w", err)
 	}
+	for i, e := range opts.Plan.Images {
+		if e.Template != "" {
+			return nil, fmt.Errorf(
+				"preflight: plan images[%d] (%s) sets template %q; the Go warmer uses one backend template per run (use PreflightWarmer in clients/python for per-entry templates)",
+				i, e.Image, e.Template,
+			)
+		}
+	}
 	if opts.Backend == nil {
 		return nil, errors.New("preflight: a backend is required")
 	}

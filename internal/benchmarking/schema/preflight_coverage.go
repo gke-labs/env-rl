@@ -114,11 +114,21 @@ func (c PreflightCoverage) Validate() error {
 	if c.FinishedAt.Before(c.StartedAt) {
 		return errors.New("preflight_coverage: finished_at is before started_at")
 	}
+	type covKey struct{ baseTemplate, image string }
+	goldenKeys := make(map[covKey]bool, len(c.Goldens))
 	goldensOK := true
 	for i, g := range c.Goldens {
 		if g.Image == "" || g.State == "" {
 			return fmt.Errorf("preflight_coverage goldens[%d]: image and state are required", i)
 		}
+		gk := covKey{baseTemplate: g.BaseTemplate, image: g.Image}
+		if goldenKeys[gk] {
+			if g.BaseTemplate != "" {
+				return fmt.Errorf("preflight_coverage goldens[%d]: duplicate (base_template %q, image %q)", i, g.BaseTemplate, g.Image)
+			}
+			return fmt.Errorf("preflight_coverage goldens[%d]: duplicate image %q", i, g.Image)
+		}
+		goldenKeys[gk] = true
 		if !goldenStates[g.State] {
 			return fmt.Errorf("preflight_coverage goldens[%d] (%s): state %q is not one of none, pending, ready, failed", i, g.Image, g.State)
 		}
@@ -142,7 +152,6 @@ func (c PreflightCoverage) Validate() error {
 		if d.Nodes < 1 {
 			return fmt.Errorf("preflight_coverage domains[%d] (%s): nodes must be >= 1", i, d.Name)
 		}
-		type covKey struct{ baseTemplate, image string }
 		images := make(map[covKey]bool, len(d.Images))
 		allImages := true
 		for j, img := range d.Images {
@@ -151,6 +160,9 @@ func (c PreflightCoverage) Validate() error {
 			}
 			ck := covKey{baseTemplate: img.BaseTemplate, image: img.Image}
 			if images[ck] {
+				if img.BaseTemplate != "" {
+					return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d]: duplicate (base_template %q, image %q)", i, d.Name, j, img.BaseTemplate, img.Image)
+				}
 				return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d]: duplicate image %q", i, d.Name, j, img.Image)
 			}
 			images[ck] = true

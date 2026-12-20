@@ -1257,3 +1257,214 @@ async def test_warmer_options_for_harbor_and_multi_template_passes(
     assert retry_attempts["n"] == 2
     assert c5.domains[0].images[0].complete is True
     assert ("d0", "tmpl-a", IMG_A) not in w5.warm_rpc_errors
+
+
+async def test_warmer_validates_knobs_with_allow_server_defaults(fake_stack) -> None:
+    """Invalid knobs still raise ValueError when allow_server_defaults=True."""
+    from ate_env_rl.preflight import PlacementDomain, PlacementEntry
+
+    client, _ = fake_stack
+    plan = ImagePlacement(
+        domains=(PlacementDomain(name="d0", selector={"ate-env/domain": "d0"}, nodes=1),),
+        images=(PlacementEntry(image=IMG_A, domains=("d0",)),),
+    )
+    for kw in (
+        {"probes_per_node": -1},
+        {"probes_per_node": True},
+        {"max_rounds": -5},
+        {"max_rounds": 1.5},
+        {"max_rounds": False},
+        {"probe_timeout": float("nan")},
+        {"probe_timeout": float("inf")},
+        {"probe_timeout": -1.0},
+        {"probe_timeout": True},
+    ):
+        with pytest.raises(ValueError):
+            PreflightWarmer(client, plan, allow_server_defaults=True, **kw)  # type: ignore[arg-type]
+
+
+async def test_warmer_two_pair_no_reset_and_slot_scoped_golden_timeout(
+    fake_stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With golden_timeout_resets_on_progress=False, sibling progress does not reset a
+    pending pair's timeout, and with ensure_width=1 each pair gets its own golden_timeout
+    from when it acquires a slot."""
+    import time
+
+    from ate_env_rl.preflight import PlacementDomain, PlacementEntry
+    from ate_env_rl.types import GoldenSnapshotState, ImageStatus, Template
+
+    client, _ = fake_stack
+    plan_two = ImagePlacement(
+        domains=(PlacementDomain(name="d0", selector={"ate-env/domain": "d0"}, nodes=1),),
+        images=(
+            PlacementEntry(image=IMG_A, domains=("d0",), template="tmpl-a"),
+            PlacementEntry(image=IMG_B, domains=("d0",), template="tmpl-b"),
+        ),
+    )
+
+    # A settles at 0.06s; B stays PENDING and must time out at ~0.12s (not 0.18s).
+    t0 = time.monotonic()
+
+    async def status_no_reset(img: str, **kw):
+        tmpl = kw.get("template_name") or "default"
+        if not kw.get("ensure") and img == IMG_A and time.monotonic() - t0 >= 0.06:
+            return ImageStatus(
+                rootfs_image=img,
+                template=Template(name=f"{tmpl}-der", atespace="ate-env"),
+                template_exists=True,
+                golden=GoldenSnapshotState.READY,
+            )
+        return ImageStatus(
+            rootfs_image=img,
+            template=Template(name=f"{tmpl}-der", atespace="ate-env"),
+            template_exists=True,
+            golden=GoldenSnapshotState.PENDING,
+        )
+
+    monkeypatch.setattr(client, "image_status", status_no_reset)
+    w = PreflightWarmer(
+        client,
+        plan_two,
+        run_id="pf-noreset",
+        probes_per_node=1,
+        ensure_width=2,
+        golden_timeout=0.12,
+        golden_poll=0.01,
+        probe_on_golden_timeout=False,
+        golden_timeout_resets_on_progress=False,
+    )
+    cov = await w.run()
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.22, f"sibling progress extended timeout (elapsed={elapsed:.3f}s)"
+    by_img = {g.image: g for g in cov.goldens}
+    assert by_img[IMG_A].state == "ready"
+    assert by_img[IMG_B].state == "pending"
+
+    # With ensure_width=1 and 3 pairs ready sequentially after 0.05s each, a 0.12s
+    # per-pair budget succeeds for all three even though total time exceeds 0.12s.
+    img_c = "us-central1-docker.pkg.dev/p/r/c@sha256:" + "c" * 64
+    plan_three = ImagePlacement(
+        domains=(PlacementDomain(name="d0", selector={"ate-env/domain": "d0"}, nodes=1),),
+        images=(
+            PlacementEntry(image=IMG_A, domains=("d0",), template="tmpl-a"),
+            PlacementEntry(image=IMG_B, domains=("d0",), template="tmpl-b"),
+            PlacementEntry(image=img_c, domains=("d0",), template="tmpl-c"),
+        ),
+    )
+    first_poll: dict[str, float] = {}
+
+    async def status_per_slot(img: str, **kw):
+        tmpl = kw.get("template_name") or "default"
+        if not kw.get("ensure"):
+            now = time.monotonic()
+            start = first_poll.setdefault(img, now)
+            if now - start >= 0.05:
+                return ImageStatus(
+                    rootfs_image=img,
+                    template=Template(name=f"{tmpl}-der", atespace="ate-env"),
+                    template_exists=True,
+                    golden=GoldenSnapshotState.READY,
+                )
+        return ImageStatus(
+            rootfs_image=img,
+            template=Template(name=f"{tmpl}-der", atespace="ate-env"),
+            template_exists=True,
+            golden=GoldenSnapshotState.PENDING,
+        )
+
+    monkeypatch.setattr(client, "image_status", status_per_slot)
+    w_seq = PreflightWarmer(
+        client,
+        plan_three,
+        run_id="pf-slot",
+        probes_per_node=1,
+        ensure_width=1,
+        golden_timeout=0.12,
+        golden_poll=0.01,
+        golden_timeout_resets_on_progress=False,
+    )
+    cov_seq = await w_seq.run()
+    assert all(g.state == "ready" for g in cov_seq.goldens)
+
+
+async def test_warmer_missing_template_on_poll_and_poll_error_probe_flag(
+    fake_stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing template observed during polling fails with skip_probe when
+    fail_poll_on_non_transient=True and probe_on_ensure_error=False; non-transient
+    poll errors respect probe_on_ensure_error."""
+    from ate_env_rl.errors import FailedPreconditionError
+    from ate_env_rl.preflight import PlacementDomain, PlacementEntry
+    from ate_env_rl.types import GoldenSnapshotState, ImageStatus, Template
+
+    client, fakes = fake_stack
+    plan = ImagePlacement(
+        domains=(PlacementDomain(name="d0", selector={"ate-env/domain": "d0"}, nodes=1),),
+        images=(PlacementEntry(image=IMG_A, domains=("d0",), template="tmpl-a"),),
+    )
+
+    # 1. Template exists on ensure (PENDING), then disappears on poll (NONE, exists=False).
+    calls = {"n": 0}
+
+    async def missing_on_poll(*_a, **kw):
+        calls["n"] += 1
+        if kw.get("ensure"):
+            return ImageStatus(
+                rootfs_image=IMG_A,
+                template=Template(name="tmpl-a-der", atespace="ate-env"),
+                template_exists=True,
+                golden=GoldenSnapshotState.PENDING,
+            )
+        return ImageStatus(
+            rootfs_image=IMG_A,
+            template=Template(name="tmpl-a-der", atespace="ate-env"),
+            template_exists=False,
+            golden=GoldenSnapshotState.NONE,
+        )
+
+    monkeypatch.setattr(client, "image_status", missing_on_poll)
+    fakes.environments.warm_requests.clear()
+    w1 = PreflightWarmer(
+        client,
+        plan,
+        run_id="pf-miss",
+        probes_per_node=1,
+        golden_timeout=5.0,
+        golden_poll=0.01,
+        fail_poll_on_non_transient=True,
+        probe_on_ensure_error=False,
+    )
+    c1 = await w1.run()
+    assert c1.goldens[0].state == "failed"
+    assert w1.golden_outcomes[("tmpl-a", IMG_A)].skip_probe is True
+    assert "was not created" in w1.golden_outcomes[("tmpl-a", IMG_A)].raw_error
+    assert fakes.environments.warm_requests == []
+
+    # 2. Non-transient poll error with probe_on_ensure_error=True still runs probes.
+    async def err_on_poll(*_a, **kw):
+        if kw.get("ensure"):
+            return ImageStatus(
+                rootfs_image=IMG_A,
+                template=Template(name="tmpl-a-der", atespace="ate-env"),
+                template_exists=True,
+                golden=GoldenSnapshotState.PENDING,
+            )
+        raise FailedPreconditionError("poll failed")
+
+    monkeypatch.setattr(client, "image_status", err_on_poll)
+    fakes.environments.warm_requests.clear()
+    w2 = PreflightWarmer(
+        client,
+        plan,
+        run_id="pf-perr-probe",
+        probes_per_node=1,
+        golden_timeout=5.0,
+        golden_poll=0.01,
+        fail_poll_on_non_transient=True,
+        probe_on_ensure_error=True,
+    )
+    c2 = await w2.run()
+    assert c2.goldens[0].state == "failed"
+    assert w2.golden_outcomes[("tmpl-a", IMG_A)].skip_probe is False
+    assert len(fakes.environments.warm_requests) == 1

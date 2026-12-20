@@ -127,6 +127,9 @@ func (p ImagePlacement) Validate() error {
 		}
 		pk := pairKey{template: e.Template, image: e.Image}
 		if pairs[pk] {
+			if e.Template != "" {
+				return fmt.Errorf("image_placement images[%d]: duplicate (template %q, image %q)", i, e.Template, e.Image)
+			}
 			return fmt.Errorf("image_placement images[%d]: duplicate image %q", i, e.Image)
 		}
 		pairs[pk] = true

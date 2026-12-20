@@ -1202,3 +1202,85 @@ func TestFaultClassificationSchemaAndValidation(t *testing.T) {
 		t.Fatal("expected Validate error for a category outside the closed list")
 	}
 }
+
+func TestMultiTemplateImagePlacementAndPreflightCoverage(t *testing.T) {
+	const img = "us-central1-docker.pkg.dev/p/r/a@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	now := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+
+	plan := ImagePlacement{
+		SchemaVersion: SchemaVersion,
+		UnpackFactor:  2.5,
+		Replication:   1,
+		Domains: []PlacementDomain{{
+			Name:     "d0",
+			Selector: map[string]string{"pool": "p0"},
+			Nodes:    2,
+		}},
+		Images: []ImagePlacementEntry{
+			{Image: img, Template: "tmpl-a", Domains: []string{"d0"}},
+			{Image: img, Template: "tmpl-b", Domains: []string{"d0"}},
+		},
+	}
+	if err := plan.Validate(); err != nil {
+		t.Fatalf("multi-template ImagePlacement.Validate() failed: %v", err)
+	}
+	roundTripJSON(t, "image_placement.schema.json", plan)
+
+	dupPlan := plan
+	dupPlan.Images = []ImagePlacementEntry{
+		{Image: img, Template: "tmpl-a", Domains: []string{"d0"}},
+		{Image: img, Template: "tmpl-a", Domains: []string{"d0"}},
+	}
+	if err := dupPlan.Validate(); err == nil || !strings.Contains(err.Error(), "tmpl-a") {
+		t.Fatalf("duplicate (template, image) Validate() = %v, want error naming tmpl-a", err)
+	}
+
+	cov := PreflightCoverage{
+		SchemaVersion: SchemaVersion,
+		RunID:         "pf-1",
+		StartedAt:     now,
+		FinishedAt:    now.Add(time.Second),
+		Complete:      true,
+		Goldens: []GoldenRecord{
+			{Image: img, BaseTemplate: "tmpl-a", Template: "tmpl-a-0123456789ab", State: "ready"},
+			{Image: img, BaseTemplate: "tmpl-b", Template: "tmpl-b-0123456789ab", State: "ready"},
+		},
+		Domains: []DomainCoverage{{
+			Name:      "d0",
+			Nodes:     2,
+			NodesSeen: []string{"n1", "n2"},
+			Complete:  true,
+			Images: []ImageCoverage{
+				{Image: img, BaseTemplate: "tmpl-a", Nodes: []string{"n1", "n2"}, Wanted: 2, Probes: 2, Rounds: 1, Complete: true},
+				{Image: img, BaseTemplate: "tmpl-b", Nodes: []string{"n1", "n2"}, Wanted: 2, Probes: 2, Rounds: 1, Complete: true},
+			},
+		}},
+	}
+	if err := cov.Validate(); err != nil {
+		t.Fatalf("multi-template PreflightCoverage.Validate() failed: %v", err)
+	}
+	roundTripJSON(t, "preflight_coverage.schema.json", cov)
+
+	dupGolden := cov
+	dupGolden.Goldens = []GoldenRecord{
+		{Image: img, BaseTemplate: "tmpl-a", State: "ready"},
+		{Image: img, BaseTemplate: "tmpl-a", State: "ready"},
+	}
+	if err := dupGolden.Validate(); err == nil {
+		t.Fatal("expected Validate error for duplicate (base_template, image) in goldens")
+	}
+
+	dupCov := cov
+	dupCov.Domains = []DomainCoverage{{
+		Name:     "d0",
+		Nodes:    2,
+		Complete: true,
+		Images: []ImageCoverage{
+			{Image: img, BaseTemplate: "tmpl-a", Nodes: []string{"n1", "n2"}, Wanted: 2, Complete: true},
+			{Image: img, BaseTemplate: "tmpl-a", Nodes: []string{"n1", "n2"}, Wanted: 2, Complete: true},
+		},
+	}}
+	if err := dupCov.Validate(); err == nil {
+		t.Fatal("expected Validate error for duplicate (base_template, image) in domain images")
+	}
+}
