@@ -763,7 +763,7 @@ user needs to know across them.
   stored). `GetEnvironmentEgressPolicy` now returns an empty deny-all `EgressPolicy` for any
   existing environment with no stored policy row instead of `NotFound` (`NotFound` is still
   returned for unknown environments). Callers can no longer distinguish an explicit deny-all
-  policy from an environment that never had a policy; both deny all egress.
+  policy from an environment that never had a policy; both deny all egress (#289).
 - `ate-env-api`: `WarmImage` and `CheckImagePull` probe polling (`waitRunning`)
   now stops immediately on control-plane `PermissionDenied` or `Unauthenticated`
   errors instead of retrying until the probe timeout (#285).

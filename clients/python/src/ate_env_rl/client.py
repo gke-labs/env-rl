@@ -1402,8 +1402,9 @@ class Client:
 
         ``NotFoundError`` for an environment that does not exist. An existing
         environment with no stored policy row returns an empty deny-all
-        ``EgressPolicy``. A server that predates the RPC answers ``RpcError``
-        with the code ``UNIMPLEMENTED``.
+        ``EgressPolicy`` (a server predating this change still answers
+        ``NotFoundError`` when no policy is stored). A server that predates the
+        RPC answers ``RpcError`` with the code ``UNIMPLEMENTED``.
         """
         req = env_pb2.GetEnvironmentEgressPolicyRequest(id=id, atespace=atespace)
         with self._rpc_span(
