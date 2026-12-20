@@ -2417,10 +2417,19 @@ class SubstrateBackendDriver(BackendDriver):
         with self._lock:
             delete_teardowns = self._teardowns
             delete_seq = self._ttl_reap_seq
+            can_restore_on_cancel = (
+                not background
+                and not self._closing
+                and self._reaping == 0
+                and actor_id in self._owned_actors
+            )
         removed_ttl = None
         try:
             removed_ttl = await self._ttl.remove_for_delete_async(
-                actor_id, cancel_if_empty=background
+                actor_id,
+                cancel_if_empty=background,
+                restore_on_cancel=can_restore_on_cancel,
+                teardown_gen=delete_seq,
             )
             await self._client_for(actor_id).delete(actor_id, atespace=self.atespace)
         except NotFoundError:
@@ -2793,8 +2802,14 @@ class SubstrateBackendDriver(BackendDriver):
                         instance.rootfs_image,
                         instance.egress_policy_key,
                     )
+                    # A reap cancelled after its TTL removal leaves the actor
+                    # owned and unrenewed: pooling it would hand a later run an
+                    # actor that can expire mid-rollout (FL-41), so delete it.
+                    tracked = self._time_to_live_s is None or await self._ttl.is_tracked_async(
+                        instance_id
+                    )
                     with self._lock:
-                        pooled = self._may_pool(teardowns)
+                        pooled = tracked and self._may_pool(teardowns)
                         if pooled:
                             if self._time_to_live_s is not None:
                                 self._ttl.set_state_nowait(instance_id, "pooled")
@@ -2804,9 +2819,16 @@ class SubstrateBackendDriver(BackendDriver):
                         self._observe("warm_add", 1)
                         logger.info("Recycled actor %s to paused warm pool", instance_id)
                         return
-                    # The reap could not see this actor (it was popped above), so
-                    # pooling it now would outlive the teardown: delete it below.
-                    logger.info("Teardown ran while recycling actor %s; deleting it", instance_id)
+                    if not tracked:
+                        logger.info(
+                            "Actor %s left TTL renewal before its recycle; deleting it", instance_id
+                        )
+                    else:
+                        # The reap could not see this actor (it was popped above), so
+                        # pooling it now would outlive the teardown: delete it below.
+                        logger.info(
+                            "Teardown ran while recycling actor %s; deleting it", instance_id
+                        )
                 except Exception as e:
                     logger.warning(
                         "Failed to suspend actor %s for recycle, deleting: %s", instance_id, e
@@ -2821,9 +2843,19 @@ class SubstrateBackendDriver(BackendDriver):
                         self._ttl.remove_nowait(instance_id)
                     raise
 
+            with self._lock:
+                can_restore_on_cancel = (
+                    instance is not None
+                    and not self._closing
+                    and self._may_pool(teardowns)
+                )
             removed_ttl = None
             try:
-                removed_ttl = await self._ttl.remove_for_delete_async(instance_id)
+                removed_ttl = await self._ttl.remove_for_delete_async(
+                    instance_id,
+                    restore_on_cancel=can_restore_on_cancel,
+                    teardown_gen=delete_seq,
+                )
                 await self._client_for(instance_id).delete(instance_id, atespace=self.atespace)
             except NotFoundError:
                 logger.info("Environment %s was already deleted", instance_id)

@@ -9,7 +9,7 @@ user needs to know across them.
 ### Added
 - `benchmarking/swebench/run-in-cluster.sh`: add `BUILD_ONLY=1` (build and push the loader image
   without launching a Job) and `LOADER_IMAGE=<image>` (launch a Job from a prebuilt image without
-  `KO_DOCKER_REPO`, `ko`, or `go` on the client).
+  `KO_DOCKER_REPO` or `ko` on the client, and without `go` when `SKIP_REPORT=1`).
 - `ate-env manifest template` takes `--snapshot-fidelity memory|rootfs` and
   `--golden-snapshot enabled|disabled`, and renders the template's
   `snapshotConfig.preferredFidelity` and `goldenSnapshotConfig.mode` from
@@ -2017,6 +2017,12 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `benchmarking/swebench/run-in-cluster.sh` and `benchmarking/swebench/run-r2e-swebench.sh`:
+  select the loader pod by `batch.kubernetes.io/controller-uid=<job-uid>` instead of
+  `job-name=<job>` (retrying transient `kubectl get job` errors and validating the UID format
+  before switching selectors) so reusing a `RUN_ID` does not attach to a still-terminating pod
+  from an earlier run (falling back to `job-name=<job>` with a stderr warning if the Job UID
+  cannot be read).
 - `ate-env-api`: on `SIGTERM` or an interrupt, the server lets the requests in
   flight end before it exits. It closes the listener, sends GOAWAY on each
   HTTP/2 connection and waits up to 20 s. After that it closes the connections
@@ -2040,6 +2046,13 @@ user needs to know across them.
   timer set `tryCtx.Err()` returned `Canceled` instead, unlike budget-capped
   re-reads (`docs/plans/ate-env-api/acceptance-criteria.md`, `AE-26`, `AE-32`,
   #267, Ref #140).
+- `clients/python`: with `FleetConfig.time_to_live_s` set, a
+  `release(recycle=False)`, `unwarm_image` or pool shrink cancelled after the
+  renewal thread took the environment out of renewal, but before the call
+  received it, no longer leaves the environment owned and unrenewed. The
+  environment goes back into renewal, unless `close()` or a reap ran since the
+  call started (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-42, issue
+  #277).
 - `clients/python`: fixed two two-loop TTL renewal cancellation races and
   closed-loop pending-call cleanup in `SubstrateBackendDriver` and
   `_TtlRenewalController`. Cancelling `release_async`, `unwarm_pool_async`, or
@@ -2053,6 +2066,13 @@ user needs to know across them.
   both the non-empty and empty-entries paths
   (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-42, FL-45, FL-48, FL-49,
   Ref #132).
+- `clients/python`: with `time_to_live_s` set, `SubstrateBackendDriver`
+  `release_async(recycle=True)` now deletes an actor that left TTL renewal
+  instead of pooling it. A reap cancelled after its TTL removal leaves its
+  actors owned and unrenewed. Before, recycling one of them put it back in the
+  warm pool, and the next run that claimed it got no renewal and could see it
+  expire mid-rollout (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-41,
+  issue #287).
 - `clients/go`: a follow of the output (`Run` without `Poll`, `Wait`) no
   longer reopens the stream when a server failure such as `PermissionDenied`
   arrives as the output window ends. It returns the failure from that attempt,

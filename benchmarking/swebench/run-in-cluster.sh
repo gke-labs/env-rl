@@ -478,15 +478,15 @@ bake_placement() {
       echo "-placement needs a file name: $1" >&2
       exit 2
     fi
-    if [[ "${path}" == /var/run/ko/* ]]; then
-      BAKED="${path}"
-      return
-    fi
     local base
     base="$(basename -- "${path}")"
     if [[ -z "${base}" || "${base}" == "/" || "${base}" == "." || "${base}" == ".." ]]; then
       echo "-placement needs a file name: $1" >&2
       exit 2
+    fi
+    if [[ "${path}" == /var/run/ko/* ]]; then
+      BAKED="${path}"
+      return
     fi
     BAKED="/var/run/ko/placement/${base}"
     return
@@ -705,10 +705,35 @@ spec:
 EOF_JOB
 
 echo "waiting up to ${START_TIMEOUT}s for the pod"
+JOB_UID=""
+POD_SELECTOR="job-name=${JOB}"
+UID_WARNED=0
+UID_GET_ERRORS=0
 POD=""
 deadline=$((SECONDS + START_TIMEOUT))
 while (( SECONDS < deadline )); do
-  POD="$(kc -n "${NS}" get pod -l "job-name=${JOB}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+  if [[ -z "${JOB_UID}" ]]; then
+    if raw_uid="$(kc -n "${NS}" get job "${JOB}" -o jsonpath='{.metadata.uid}')"; then
+      if [[ "${raw_uid}" =~ ^[0-9a-fA-F-]+$ ]]; then
+        JOB_UID="${raw_uid}"
+        POD_SELECTOR="batch.kubernetes.io/controller-uid=${JOB_UID}"
+      elif (( UID_WARNED == 0 )); then
+        echo "warning: could not read valid UID for job ${JOB}; falling back to selector ${POD_SELECTOR}" >&2
+        UID_WARNED=1
+      fi
+    else
+      UID_GET_ERRORS=$((UID_GET_ERRORS + 1))
+      if (( UID_GET_ERRORS < 3 )); then
+        sleep 1
+        continue
+      fi
+      if (( UID_WARNED == 0 )); then
+        echo "warning: could not read valid UID for job ${JOB}; falling back to selector ${POD_SELECTOR}" >&2
+        UID_WARNED=1
+      fi
+    fi
+  fi
+  POD="$(kc -n "${NS}" get pod -l "${POD_SELECTOR}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
   if [[ -n "${POD}" ]] && kc -n "${NS}" get pod "${POD}" -o jsonpath='{.status.containerStatuses[?(@.name=="loader")].state}' 2>/dev/null | grep -q 'running\|terminated'; then
     break
   fi
