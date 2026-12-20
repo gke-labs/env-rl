@@ -453,6 +453,7 @@ async def test_cancelled_delete_after_reap_leaves_warm_actors_for_any_later_reap
     with pytest.raises(asyncio.CancelledError):
         await warm
     assert len(client.live) == R
+    assert set(driver._background_deletes.values()) == set(client.live)
 
     client.delete_gate = None
     await driver.reap_async("run-2")
@@ -585,13 +586,9 @@ async def test_warm_pool_cancelled_before_its_deletes_start_leaves_actors_for_an
     client.delete_failures = R  # background retries after cancel fail once; later reap cleans up
     orig_delete_unpooled = driver._delete_unpooled
 
-    async def never_runs(
-        actor_id: str, why: str, *, background: bool = False, torn_down: bool = False
-    ) -> bool:
+    async def never_runs(actor_id: str, why: str, *, background: bool = False) -> bool:
         if background:
-            return await orig_delete_unpooled(
-                actor_id, why, background=background, torn_down=torn_down
-            )
+            return await orig_delete_unpooled(actor_id, why, background=background)
         # Stands for a cancel that lands before any _delete_unpooled starts.
         await asyncio.Event().wait()
         return False
@@ -607,6 +604,7 @@ async def test_warm_pool_cancelled_before_its_deletes_start_leaves_actors_for_an
     with pytest.raises(asyncio.CancelledError):
         await warm
     assert len(client.live) == R
+    assert set(driver._background_deletes.values()) == set(client.live)
     assert {i.run_id for i in driver._owned_actors.values()} == {WARM_POOL_RUN_ID}
 
     await driver.reap_async("run-2")
@@ -622,13 +620,9 @@ async def test_warm_pool_cancelled_before_its_deletes_start_deletes_actors_in_ba
     client.create_gate = asyncio.Event()
     orig_delete_unpooled = driver._delete_unpooled
 
-    async def never_runs(
-        actor_id: str, why: str, *, background: bool = False, torn_down: bool = False
-    ) -> bool:
+    async def never_runs(actor_id: str, why: str, *, background: bool = False) -> bool:
         if background:
-            return await orig_delete_unpooled(
-                actor_id, why, background=background, torn_down=torn_down
-            )
+            return await orig_delete_unpooled(actor_id, why, background=background)
         await asyncio.Event().wait()
         return False
 
