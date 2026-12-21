@@ -39,7 +39,7 @@ from pathlib import Path
 
 import grpc
 import pytest
-from ate_env_rl import Client, EnvironmentStatus, NotFoundError, SuspendMode
+from ate_env_rl import Client, Env, EnvironmentStatus, NotFoundError, SuspendMode
 
 from nemo_gym_substrate import _compat
 from nemo_gym_substrate import provider as provider_mod
@@ -148,6 +148,48 @@ def test_create_readiness_timeout_cleans_up():
             with pytest.raises(SandboxCreateVerificationError, match="UNAVAILABLE"):
                 await provider.create(SandboxSpec(ready_timeout_s=0.05))
             assert fake.envs == {}  # the half-created env was deleted
+
+    run(t())
+
+
+@pytest.mark.parametrize("step", ["readiness", "seeding", "park"])
+def test_create_cancelled_deletes_env(step, monkeypatch):
+    """NG-1, NG-3: a create cancelled after the environment exists deletes it. A
+    second cancel does not stop the delete, and aclose() waits for it."""
+
+    async def t():
+        async with stack(PAUSE) as (provider, fake):
+            reached = asyncio.Event()
+
+            async def stuck_write(*args, **kwargs):
+                reached.set()
+                await asyncio.Event().wait()
+
+            if step == "readiness":
+                fake.ready_after_probes = 10_000
+            elif step == "seeding":
+                monkeypatch.setattr(Env, "write_file", stuck_write)
+            else:
+                fake.suspend_delay_s = 0.1
+            fake.delete_delay_s = 0.2
+            task = asyncio.create_task(provider.create(SandboxSpec(files={"/task/a": "x"})))
+
+            async def cancel_until_delete_starts():
+                while not (reached.is_set() or fake._probes or fake.suspends):
+                    await asyncio.sleep(0.01)
+                assert len(fake.envs) == 1
+                task.cancel()
+                while not fake.deletes:
+                    assert not task.done(), "create returned without a delete"
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(cancel_until_delete_starts(), timeout=5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await provider.aclose()
+            assert fake.envs == {}
+            assert provider._parking == {}
 
     run(t())
 

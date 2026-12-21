@@ -1758,6 +1758,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Fixed
 
+- `integrations/nemo-gym`: a `create()` cancelled while it waits for readiness,
+  seeds files or waits for the first park (a `suspend_policy` other than `never`
+  with `idle_before_suspend_s: 0`) deletes the environment. Before, the
+  environment could stay until someone deleted it by hand
+  (`docs/plans/nemo-gym/acceptance-criteria.md`, NG-1, NG-3).
 - `ate-env-rl` (`SandboxHandle`): in benchmark modes (`ENV_BENCH_MODE=measure` or `trace`),
   fleet-acquired handles now run a `true` readiness probe (shared across concurrent `exec_async`
   callers on the same handle) before recording `ttfi` and `ready_to_first_command` on the first

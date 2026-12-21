@@ -103,6 +103,9 @@ class FakeAteEnv:
     suspend_delay_s: float = 0.0
     reject_local: bool = False
     suspend_settle_polls: int = 0
+    # Every DeleteEnvironment id seen, and how long each delete takes.
+    deletes: list[str] = field(default_factory=list)
+    delete_delay_s: float = 0.0
     _settling: dict[str, tuple[int, int]] = field(default_factory=dict)
     _probes: int = 0
     _seq: int = 0
@@ -224,6 +227,9 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
 
     async def DeleteEnvironment(self, request, context):
         s = self.state
+        s.deletes.append(request.id)
+        if s.delete_delay_s > 0:
+            await asyncio.sleep(s.delete_delay_s)
         if s.delete_code is not None:
             await context.abort(s.delete_code, "delete refused")
         if s.envs.pop(request.id, None) is None:

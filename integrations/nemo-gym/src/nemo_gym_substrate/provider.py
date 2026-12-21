@@ -508,6 +508,8 @@ class SubstrateSandboxProvider:
         # SuspendEnvironment's mode turns LOCAL into DURABLE (see _park).
         self._parking: dict[str, _Parking] = {}
         self._park_tasks: set[asyncio.Task] = set()
+        # The closes of failed creates, which aclose() waits for too.
+        self._cleanup_tasks: set[asyncio.Task] = set()
         self._park_mode: SuspendMode | None = _POLICY_MODES.get(self._create.suspend_policy)
         self._local_refused = False
         # The user switch per sandbox id, probed on the first exec that names a
@@ -556,16 +558,6 @@ class SubstrateSandboxProvider:
                 f"{self._connection.api_url} within {self._connection.request_timeout_s}s"
             ) from exc
 
-        try:
-            await self._wait_ready(env, spec.ready_timeout_s or self._create.ready_timeout_s)
-            for target_path, content in (spec.files or {}).items():
-                # A str is UTF-8 text; bytes (nemo-gym after 0.7.0) go unchanged.
-                data = content if isinstance(content, bytes) else content.encode()
-                await env.write_file(target_path, data, mode=0o644)
-        except Exception:
-            await self._best_effort_delete(env_id, atespace)
-            raise
-
         handle = SandboxHandle(
             sandbox_id=env_id,
             provider_name=self.name,
@@ -577,10 +569,24 @@ class SubstrateSandboxProvider:
                 "ports": ports,
             },
         )
-        # The first command comes after the policy's first think time. Until
-        # then a sandbox without service ports would hold a worker for nothing,
-        # so it is parked like after a command; the first exec wakes it.
-        await self._park_when_idle(handle)
+        try:
+            await self._wait_ready(env, spec.ready_timeout_s or self._create.ready_timeout_s)
+            for target_path, content in (spec.files or {}).items():
+                # A str is UTF-8 text; bytes (nemo-gym after 0.7.0) go unchanged.
+                data = content if isinstance(content, bytes) else content.encode()
+                await env.write_file(target_path, data, mode=0o644)
+            # The first command comes after the policy's first think time. Until
+            # then a sandbox without service ports would hold a worker for nothing,
+            # so it is parked like after a command; the first exec wakes it.
+            await self._park_when_idle(handle)
+        except BaseException:
+            # The caller gets no handle, so nothing else can close the sandbox.
+            # The close is a task of its own, so a second cancel does not stop it.
+            cleanup = asyncio.create_task(self.close(handle))
+            self._cleanup_tasks.add(cleanup)
+            cleanup.add_done_callback(self._cleanup_tasks.discard)
+            await asyncio.shield(cleanup)
+            raise
         return handle
 
     async def exec(
@@ -1015,8 +1021,9 @@ class SubstrateSandboxProvider:
     async def aclose(self) -> None:
         # A park in flight must finish before its client goes away, or the
         # sandbox is left mid-transition with nothing waiting for it. Loop until
-        # any RPC tasks spawned while draining have finished too.
-        while pending := tuple(t for t in self._park_tasks if not t.done()):
+        # any RPC tasks spawned while draining have finished too. The delete of
+        # a failed create must finish too, or the environment stays.
+        while pending := tuple(t for t in self._park_tasks | self._cleanup_tasks if not t.done()):
             await asyncio.gather(*pending, return_exceptions=True)
         if self._client is not None and self._owns_client:
             await self._client.close()
