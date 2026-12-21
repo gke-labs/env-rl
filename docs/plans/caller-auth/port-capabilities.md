@@ -1,6 +1,6 @@
 # Plan: per-principal port capabilities
 
-Status: proposal against `main` at `235ebc03` and Substrate `v1.1.0`. Part 3 of the
+Status: proposal against `main` at `65f6bc12` and Substrate `v1.1.0`. Part 3 of the
 [caller-auth plan](./README.md). It answers open question 3 of
 [authentication.md](./authentication.md#open-questions). Rows `CA-60` to `CA-78` of
 [acceptance-criteria.md](./acceptance-criteria.md). Decisions `CA-T` to `CA-Z` are proposals until
@@ -37,7 +37,7 @@ the review. No pull request is implemented. Issue: #44, the item "Per-principal 
 - `Authenticator.CheckCapability` refuses every capability without `-auth-token-file` and returns
   `token:static` for a valid one ([auth.go:386-398](../../../internal/apiservice/auth.go#L386-L398),
   `BearerAuth.CheckCapability` at `:148-161`). `main.go` wires it in `portProxyOptions`
-  ([main.go:789](../../../cmd/ate-env-api/main.go#L789)). `CA-10`, `CA-49` and decision `CA-N` fix
+  ([main.go:891](../../../cmd/ate-env-api/main.go#L891)). `CA-10`, `CA-49` and decision `CA-N` fix
   this behavior.
 - Revocation today: removing the `token:static` binding of an atespace revokes every capability for
   it on the next request (`CA-10`). An open WebSocket stays open (`CA-39`). A token rotation revokes
@@ -260,16 +260,19 @@ mac = hex HMAC-SHA256(key[key id],
 - One parity test runs both against the same fake server and checks the request fields, the default
   TTL and the error mapping (`CA-73`). The [parity matrix](../go-client-parity/parity-matrix.md)
   gets the row.
-- **OpenHands** (`CA-74`): `_set_host()` and `renew_ws_capability()` call `mint_port_capability`
-  when the server lists `port_capability_mint`. This works with any `api_token` (the static token,
-  an ID token, or a named token) and with a client certificate and no `api_token`. When
-  `GetServerInfo` lists `port_capability_mint` and `MintPortCapability` answers `FailedPrecondition`
-  or `Unimplemented`, the workspace raises that error rather than falling back to `v1`. On an older
-  server that does not list the feature, the workspace computes a v1 capability from `api_token` as
-  today, and a client certificate without `api_token` keeps today's error. `ws_capability_ttl`
-  becomes the requested TTL, rounded up to whole seconds. A value below 60 seconds gets the server's
-  `InvalidArgument`, which the workspace raises. `port_capability()` stays for WebSocket clients
-  outside the SDK, and the README names the mint call as the replacement.
+- **OpenHands** (`CA-74`): `_set_host()`, `renew_ws_capability()` and `resume()` call
+  `mint_port_capability` when the server lists `port_capability_mint`. This works for each active
+  bearer token source (`api_token`, `api_token_file`, or `SUBSTRATE_ENV_AUTH_TOKEN*`, including a
+  static, named, or OIDC token) and with `SUBSTRATE_ENV_TLS_CLIENT_CERT` and no bearer token source.
+  When a bearer token file rotates, `renew_ws_capability()` and `resume()` mint again against the
+  current token (`CA-78`). When `GetServerInfo` lists `port_capability_mint` and
+  `MintPortCapability` answers `FailedPrecondition` or `Unimplemented`, the workspace raises that
+  error rather than falling back to `v1`. On an older server that does not list the feature, the
+  workspace computes a v1 capability from the active bearer token source as today, and
+  `SUBSTRATE_ENV_TLS_CLIENT_CERT` without a bearer token source keeps today's error.
+  `ws_capability_ttl` becomes the requested TTL, rounded up to whole seconds. A value below 60
+  seconds gets the server's `InvalidArgument`, which the workspace raises. `port_capability()` stays
+  for WebSocket clients outside the SDK, and the README names the mint call as the replacement.
 - E2B, NeMo Gym, uni-agent and Harbor need no change (see the findings).
 
 ### `ate-env manifest`
@@ -283,16 +286,16 @@ mac = hex HMAC-SHA256(key[key id],
 
 ## Compatibility and upgrade
 
-| Deployment                                      | After this plan                                                                                                                                                 |
-| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| No key file                                     | As today: v1 as `token:static`, `MintPortCapability` answers `FailedPrecondition`.                                                                              |
-| Key file, static token                          | v1 as `token:static` and v2 as the minting principal.                                                                                                           |
-| Key file, mTLS or OIDC only                     | v2 only. A v1 capability gets `401`, as today without `-auth-token-file`.                                                                                       |
-| OpenHands workspace, new server with a key file | Mints v2. Works with OIDC and mTLS callers.                                                                                                                     |
-| OpenHands workspace, server without the feature | Computes v1 from `api_token`, as today.                                                                                                                         |
-| Older OpenHands workspace, new server           | Computes v1 from `api_token`, as today.                                                                                                                         |
-| Rollout with the key file and a new image       | Replicas on the old image refuse v2 until the rollout ends.                                                                                                     |
-| Rollback to an image without v2                 | Each v2 capability gets `401`. `renew_ws_capability()` then computes v1 for a static `api_token` only; OIDC and mTLS callers have no fallback after a rollback. |
+| Deployment                                      | After this plan                                                                                                                                                                       |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No key file                                     | As today: v1 as `token:static`, `MintPortCapability` answers `FailedPrecondition`.                                                                                                    |
+| Key file, static token                          | v1 as `token:static` and v2 as the minting principal.                                                                                                                                 |
+| Key file, mTLS or OIDC only                     | v2 only. A v1 capability gets `401`, as today without `-auth-token-file`.                                                                                                             |
+| OpenHands workspace, new server with a key file | Mints v2. Works with OIDC and mTLS callers.                                                                                                                                           |
+| OpenHands workspace, server without the feature | Computes v1 from each active bearer token source, as today.                                                                                                                           |
+| Older OpenHands workspace, new server           | Computes v1 from each active bearer token source, as today.                                                                                                                           |
+| Rollout with the key file and a new image       | Replicas on the old image refuse v2 until the rollout ends.                                                                                                                           |
+| Rollback to an image without v2                 | Each v2 capability gets `401`. `renew_ws_capability()` and `resume()` then compute v1 for a static bearer token source only; OIDC and mTLS callers have no fallback after a rollback. |
 
 - v1 stays accepted. A v1 capability can only come from a holder of the static token, who already
   acts as `token:static`, thus v1 widens nothing that the policy does not bind. The deprecation path
