@@ -1322,12 +1322,50 @@ async def test_warmer_validates_knobs_with_allow_server_defaults(
     assert cov.domains[0].complete
 
 
+async def test_warmer_server_defaults_zero_probe_timeout_omits_wire_field(
+    fake_stack,
+) -> None:
+    """With allow_server_defaults=True and probe_timeout=0, PreflightWarmer omits
+    probe_timeout on the wire instead of sending 0s (which ate-env-api rejects),
+    and rejects PlacementEntry(template="") directly."""
+    from ate_env_rl.preflight import PlacementDomain, PlacementEntry
+
+    client, fakes = fake_stack
+    fakes.environments.domain_nodes = {"d0": ["d0-n0"]}
+    bad_plan = ImagePlacement(
+        domains=(PlacementDomain(name="d0", selector={"ate-env/domain": "d0"}, nodes=1),),
+        images=(PlacementEntry(image=IMG_A, domains=("d0",), template=""),),
+    )
+    with pytest.raises(ValueError, match="template"):
+        PreflightWarmer(client, bad_plan, run_id="pf-empty-tmpl", probes_per_node=1)
+
+    plan = ImagePlacement(
+        domains=(PlacementDomain(name="d0", selector={"ate-env/domain": "d0"}, nodes=1),),
+        images=(PlacementEntry(image=IMG_A, domains=("d0",)),),
+    )
+    w = PreflightWarmer(
+        client,
+        plan,
+        allow_server_defaults=True,
+        run_id="",
+        probes_per_node=0,
+        max_rounds=0,
+        probe_timeout=0,
+        golden_wait=False,
+    )
+    cov = await w.run()
+    assert cov.domains[0].complete
+    assert w.warm_rpc_errors == {}
+    assert len(fakes.environments.warm_requests) == 1
+    assert not fakes.environments.warm_requests[0].HasField("probe_timeout")
+
+
 async def test_warmer_two_pair_no_reset_and_slot_scoped_golden_timeout(
     fake_stack, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With golden_timeout_resets_on_progress=False, sibling progress does not reset a
-    pending pair's timeout, and with ensure_width=1 each pair gets its own golden_timeout
-    from when it acquires a slot."""
+    pending pair's timeout, and with golden_poll_width=1 < ensure_width=2 each pair gets
+    its own golden_timeout from when it acquires a poll slot."""
     import time
 
     from ate_env_rl.preflight import PlacementDomain, PlacementEntry
@@ -1342,12 +1380,12 @@ async def test_warmer_two_pair_no_reset_and_slot_scoped_golden_timeout(
         ),
     )
 
-    # A settles at 0.06s; B stays PENDING and must time out at ~0.12s (not 0.18s).
+    # A settles at 0.18s; B stays PENDING and must time out at ~0.25s (not 0.18 + 0.25 = 0.43s).
     t0 = time.monotonic()
 
     async def status_no_reset(img: str, **kw):
         tmpl = kw.get("template_name") or "default"
-        if not kw.get("ensure") and img == IMG_A and time.monotonic() - t0 >= 0.06:
+        if not kw.get("ensure") and img == IMG_A and time.monotonic() - t0 >= 0.18:
             return ImageStatus(
                 rootfs_image=img,
                 template=Template(name=f"{tmpl}-der", atespace="ate-env"),
@@ -1368,20 +1406,21 @@ async def test_warmer_two_pair_no_reset_and_slot_scoped_golden_timeout(
         run_id="pf-noreset",
         probes_per_node=1,
         ensure_width=2,
-        golden_timeout=0.12,
+        golden_timeout=0.25,
         golden_poll=0.01,
         probe_on_golden_timeout=False,
         golden_timeout_resets_on_progress=False,
     )
     cov = await w.run()
     elapsed = time.monotonic() - t0
-    assert elapsed < 0.22, f"sibling progress extended timeout (elapsed={elapsed:.3f}s)"
+    assert elapsed < 0.38, f"sibling progress extended timeout (elapsed={elapsed:.3f}s)"
     by_img = {g.image: g for g in cov.goldens}
     assert by_img[IMG_A].state == "ready"
     assert by_img[IMG_B].state == "pending"
 
-    # With ensure_width=1 and 3 pairs ready sequentially after 0.05s each, a 0.12s
-    # per-pair budget succeeds for all three even though total time exceeds 0.12s.
+    # With ensure_width=2 and golden_poll_width=1, polling is capped to 1 active pair at a
+    # time and 3 pairs ready sequentially after 0.05s each all succeed under a 0.12s per-pair
+    # budget even though total time exceeds 0.12s.
     img_c = "us-central1-docker.pkg.dev/p/r/c@sha256:" + "c" * 64
     plan_three = ImagePlacement(
         domains=(PlacementDomain(name="d0", selector={"ate-env/domain": "d0"}, nodes=1),),
@@ -1392,13 +1431,19 @@ async def test_warmer_two_pair_no_reset_and_slot_scoped_golden_timeout(
         ),
     )
     first_poll: dict[str, float] = {}
+    active_polls: set[str] = set()
+    max_active_polls = 0
 
     async def status_per_slot(img: str, **kw):
+        nonlocal max_active_polls
         tmpl = kw.get("template_name") or "default"
         if not kw.get("ensure"):
             now = time.monotonic()
             start = first_poll.setdefault(img, now)
+            active_polls.add(img)
+            max_active_polls = max(max_active_polls, len(active_polls))
             if now - start >= 0.05:
+                active_polls.discard(img)
                 return ImageStatus(
                     rootfs_image=img,
                     template=Template(name=f"{tmpl}-der", atespace="ate-env"),
@@ -1418,13 +1463,15 @@ async def test_warmer_two_pair_no_reset_and_slot_scoped_golden_timeout(
         plan_three,
         run_id="pf-slot",
         probes_per_node=1,
-        ensure_width=1,
+        ensure_width=2,
+        golden_poll_width=1,
         golden_timeout=0.12,
         golden_poll=0.01,
         golden_timeout_resets_on_progress=False,
     )
     cov_seq = await w_seq.run()
     assert all(g.state == "ready" for g in cov_seq.goldens)
+    assert max_active_polls == 1, f"expected golden_poll_width=1, saw {max_active_polls} concurrent"
 
 
 async def test_warmer_missing_template_on_poll_and_poll_error_probe_flag(

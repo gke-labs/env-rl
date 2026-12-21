@@ -598,9 +598,11 @@ class PreflightWarmer:
         ]
         wanted = set(images or ())
         held = {d.name for d in self._domains}
-        # Refuse duplicate (effective base template, image) pairs after applying template_name.
+        # Refuse empty template names and duplicate (effective base template, image) pairs.
         seen_effective: set[tuple[str | None, str]] = set()
         for e in self.plan.images:
+            if e.template == "":
+                raise ValueError("image placement: entry template must be non-empty or None")
             eff_pair = (self._entry_template(e), e.image)
             if eff_pair in seen_effective:
                 raise ValueError(
@@ -1170,7 +1172,7 @@ class PreflightWarmer:
                     nodes=d.nodes,
                     probes_per_node=self._probes_for(d),
                     max_rounds=self.max_rounds,
-                    probe_timeout=self.probe_timeout,
+                    probe_timeout=self.probe_timeout or None,
                     run_id=_warm_run_id(self.run_id, di, ii, attempt) if self.run_id else "",
                     atespace=self.atespace,
                     template_name=base,

@@ -1361,7 +1361,9 @@ cut-off call carries the call's run id (its probes are
 with the `-<domain>-<image>-<attempt>` indexes the pass appends (the plan
 indexes of the pairs the pass warms, in base 36) is at most 20
 characters. `golden_timeout` (30 min) gives up on the goldens still
-baking once none became ready or failed for that long; a template with goldens disabled
+baking once none became ready or failed for that long (or per pair from poll
+slot acquisition when `golden_timeout_resets_on_progress=False`, bounded to
+`golden_poll_width` concurrent polls); a template with goldens disabled
 is recorded as `none` and warmed by cold boots.
 
 `PreflightCoverage` is the result: per image the golden's state, per domain

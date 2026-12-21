@@ -793,7 +793,8 @@ user needs to know across them.
     `preflight_coverage.schema.json` gain optional `base_template`.
   - `PreflightWarmer` gains `pairs`, `golden_outcomes`, `warm_rpc_errors`, and the options
     `on_probe`, `allow_server_defaults`, `probe_on_ensure_error`, `probe_on_golden_timeout`,
-    `fail_poll_on_non_transient`, `retry_transient`, and `golden_timeout_resets_on_progress`.
+    `fail_poll_on_non_transient`, `retry_transient`, `golden_timeout_resets_on_progress`, and
+    `golden_poll_width`.
   - `ate_env_harbor.warm.warm_dataset` now runs through `PreflightWarmer` (keeping per-pair
     `golden_timeout` per `--parallel` slot, reporting the derived `template` name on golden
     timeout, and retaining partial `coverage` after a mid-stream `WarmImage` error); removed
