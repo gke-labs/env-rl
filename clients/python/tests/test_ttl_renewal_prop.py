@@ -40,14 +40,6 @@ Covers ``FL-41``, ``FL-42``, ``FL-45``, ``FL-48``, and ``FL-49``:
   ``NotFoundError``.
 
 Known exclusions:
-- Cancelling a mid-run ``release_async(recycle=False)`` or ``_delete_unpooled``
-  during ``remove_for_delete_async`` after the controller already popped the
-  entry and before the caller receives it leaves ``removed_ttl is None`` and
-  drops renewal (tracked in #277). The state machine records only actors hit by
-  that exact window in ``known_rfd_cancel_dropped``.
-- Recycling an actor whose TTL entry was already removed or fenced by an
-  earlier cancelled ``reap_async`` pools an untracked actor (tracked in #287).
-  ``_releasable_held()`` excludes ``must_stay_untracked`` until #287 lands.
 - Cancelling ``_delete_unpooled_after_teardown(..., torn_down=True)`` during
   ``remove_for_delete_async(..., cancel_if_empty=True)`` or
   ``_delete_abandoned(..., torn_down=True)`` during
@@ -947,6 +939,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
 
         # Independent ghost model sets.
         self.held: set[str] = set()
+        self.untracked_held: set[str] = set()  # held actors whose TTL stopped in a cancelled reap
         self.pooled_origin: set[str] = set()  # unpooled abandoned/failed-drain/cancelled-reap
         self.expected_unpooled_restored: set[str] = set()
         self.torn: set[str] = set()
@@ -963,10 +956,6 @@ class TtlRenewalMachine(RuleBasedStateMachine):
         self.model_track_at: dict[str, float] = {}
         self.model_attempts_at_track: dict[str, int] = {}
         self.create_started_at: dict[str, float] = {}
-        # Known #277 exclusion: actor popped by remove_for_delete_on_loop before
-        # the caller was cancelled prior to receiving removed_ttl.
-        self.removed_on_ctrl_unreceived: set[str] = set()
-        self.known_rfd_cancel_dropped: set[str] = set()
         # Known #288 exclusion: torn-down delete cancelled during TTL removal
         # before ctrl_loop popped the entry.
         self.known_torn_rfd_cancel_kept: set[str] = set()
@@ -1085,7 +1074,6 @@ class TtlRenewalMachine(RuleBasedStateMachine):
 
         driver._reap_actors = _spy_reap_actors  # type: ignore[method-assign]
 
-        # Track post-pop cancel during remove_for_delete_async (#277 exclusion).
         orig_rfd_on_loop = ctrl._remove_for_delete_on_loop
 
         def _spy_rfd_on_loop(actor_id: str, cancel_if_empty: bool) -> Any:
@@ -1096,31 +1084,22 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                 self.model_track_at.pop(actor_id, None)
                 self.model_attempts_at_track.pop(actor_id, None)
                 self.known_torn_rfd_cancel_kept.discard(actor_id)
-                if not cancel_if_empty:
-                    self.removed_on_ctrl_unreceived.add(actor_id)
             return removed
 
         ctrl._remove_for_delete_on_loop = _spy_rfd_on_loop  # type: ignore[method-assign]
 
         orig_remove_for_delete = ctrl.remove_for_delete_async
 
-        async def _spy_remove_for_delete(actor_id: str, *, cancel_if_empty: bool = False) -> Any:
+        async def _spy_remove_for_delete(actor_id: str, *args: Any, **kwargs: Any) -> Any:
+            cancel_if_empty = bool(kwargs.get("cancel_if_empty", False))
             try:
-                removed = await orig_remove_for_delete(actor_id, cancel_if_empty=cancel_if_empty)
+                removed = await orig_remove_for_delete(actor_id, *args, **kwargs)
             except BaseException:
                 if cancel_if_empty and actor_id in self.model_entry_gen:
                     # Known #288 race: cancelling torn-down remove_for_delete_async
                     # before ctrl_loop pops the entry leaves the actor renewing.
                     self.known_torn_rfd_cancel_kept.add(actor_id)
-                elif actor_id in self.removed_on_ctrl_unreceived:
-                    self.removed_on_ctrl_unreceived.discard(actor_id)
-                    # Known #277 race: controller popped the entry before caller cancel.
-                    if not cancel_if_empty and actor_id not in self.torn:
-                        self.known_rfd_cancel_dropped.add(actor_id)
-                        self.held.discard(actor_id)
-                        self.expected_unpooled_restored.discard(actor_id)
                 raise
-            self.removed_on_ctrl_unreceived.discard(actor_id)
             self.removed_for_delete[actor_id] = removed
             return removed
 
@@ -1195,6 +1174,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                 self.expired_ids.add(actor_id)
                 self.known_torn_rfd_cancel_kept.discard(actor_id)
                 self.held.discard(actor_id)
+                self.untracked_held.discard(actor_id)
                 self.pooled_origin.discard(actor_id)
                 self.expected_unpooled_restored.discard(actor_id)
                 self.pending_immediate_restore.pop(actor_id, None)
@@ -1409,6 +1389,8 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                     self.pending_immediate_restore.pop(aid, None)
                     self.restore_queued.discard(aid)
                     self.expected_unpooled_restored.discard(aid)
+                    if aid in self.held:
+                        self.untracked_held.add(aid)
                     self.held.discard(aid)
                     self.pooled_origin.discard(aid)
                     self.warm_claim_nf_expected.discard(aid)
@@ -1435,6 +1417,8 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                 self.pending_immediate_restore.pop(aid, None)
                 self.restore_queued.discard(aid)
                 self.expected_unpooled_restored.discard(aid)
+                if aid in self.held:
+                    self.untracked_held.add(aid)
                 self.held.discard(aid)
                 self.pooled_origin.discard(aid)
                 self.warm_claim_nf_expected.discard(aid)
@@ -1486,7 +1470,6 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                 aid not in self.must_stay_untracked
                 and aid not in self.closed_out
                 and aid not in self.expired_ids
-                and aid not in self.known_rfd_cancel_dropped
                 and aid in h.driver._owned_actors
             ):
                 self.held.add(aid)
@@ -1540,6 +1523,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                 raise exc
             if aid in _pool(h.driver):
                 self.held.discard(aid)
+                self.untracked_held.discard(aid)
                 self.pooled_origin.discard(aid)
                 self.expected_unpooled_restored.discard(aid)
             elif (
@@ -1547,7 +1531,6 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                 and aid not in self.must_stay_untracked
                 and aid not in self.closed_out
                 and aid not in self.expired_ids
-                and aid not in self.known_rfd_cancel_dropped
             ):
                 was_restored = aid in self.restore_queued
                 self.restore_queued.discard(aid)
@@ -1560,6 +1543,14 @@ class TtlRenewalMachine(RuleBasedStateMachine):
             else:
                 self.restore_queued.discard(aid)
                 self.held.discard(aid)
+                if (
+                    aid in h.driver._owned_actors
+                    and aid in self.must_stay_untracked
+                    and aid not in self.closed_out
+                ):
+                    self.untracked_held.add(aid)
+                else:
+                    self.untracked_held.discard(aid)
 
         # Collect finished drain (unwarm/resize) tasks.
         for slot, dop in list(self.drains.items()):
@@ -1621,14 +1612,27 @@ class TtlRenewalMachine(RuleBasedStateMachine):
 
     def _releasable_held(self) -> list[str]:
         assert self.h is not None
+        pending_del_actors = {pd.actor_id for pd in self.h.server.pending_deletes.values()}
+        bg_del_actors = self._active_bg_delete_actors()
+        return sorted(
+            aid
+            for aid in (self.held | self.untracked_held)
+            if aid in self.h.driver._owned_actors
+            and aid not in self.releases
+            and aid not in _pool(self.h.driver)
+            and aid not in self.closed_out
+            and aid not in pending_del_actors
+            and aid not in bg_del_actors
+        )
+
+    def _tracked_releasable_held(self) -> list[str]:
+        assert self.h is not None
         return sorted(
             aid
             for aid in self.held
             if aid in self.h.driver._owned_actors
             and aid not in self.releases
             and aid not in _pool(self.h.driver)
-            # Known #287 exclusion: recycling an actor whose TTL was removed or
-            # fenced by an earlier cancelled reap pools an untracked actor.
             and aid not in self.must_stay_untracked
             and aid not in self.closed_out
         )
@@ -1818,6 +1822,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
         assert self.h is not None
         aid = data.draw(st.sampled_from(self._releasable_held()))
         self.held.discard(aid)
+        self.untracked_held.discard(aid)
         susp_ev = asyncio.Event() if recycle else None
 
         async def _run() -> None:
@@ -1863,22 +1868,27 @@ class TtlRenewalMachine(RuleBasedStateMachine):
             and aid not in self.expired_ids
             and aid not in self.must_stay_untracked
             and aid not in self.closed_out
-            and aid not in self.known_rfd_cancel_dropped
         ):
             self.held.add(aid)
+        elif (
+            aid in self.h.driver._owned_actors
+            and aid in self.must_stay_untracked
+            and aid not in self.closed_out
+        ):
+            self.untracked_held.add(aid)
 
     @precondition(
         lambda self: self.h is not None
         and not self.reap_ops
         and not self.h.ctrl_queue
         and not self._driver_spin_pending
-        and bool(self._releasable_held())
+        and bool(self._tracked_releasable_held())
     )
     @rule(data=st.data())
     def recycle_held_to_pool(self, data: st.DataObject) -> None:
         assert self.h is not None
         h = self.h
-        aid = data.draw(st.sampled_from(self._releasable_held()))
+        aid = data.draw(st.sampled_from(self._tracked_releasable_held()))
         self.held.discard(aid)
         task = h.driver_loop.create_task(h.driver.release_async(aid, recycle=True))
         h.spin_driver()
@@ -1892,7 +1902,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
         and not self.reap_ops
         and not self.h.ctrl_queue
         and not self._driver_spin_pending
-        and bool(self._releasable_held())
+        and bool(self._tracked_releasable_held())
     )
     @rule(data=st.data(), cancel_during_restore=st.booleans())
     def release_delete_fail_mid_run(
@@ -1900,7 +1910,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
     ) -> None:
         assert self.h is not None
         h = self.h
-        aid = data.draw(st.sampled_from(self._releasable_held()))
+        aid = data.draw(st.sampled_from(self._tracked_releasable_held()))
         self.held.discard(aid)
         task = h.driver_loop.create_task(h.driver.release_async(aid, recycle=False))
         h.spin_driver()
@@ -2088,7 +2098,6 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                 and aid not in self.expired_ids
                 and aid not in self.must_stay_untracked
                 and aid not in self.closed_out
-                and aid not in self.known_rfd_cancel_dropped
             ):
                 self.pooled_origin.add(aid)
                 if aid not in self.torn and not was_torn:
@@ -2115,11 +2124,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                 self.pooled_origin.discard(pd.actor_id)
                 self.expected_unpooled_restored.discard(pd.actor_id)
                 self.pending_immediate_restore.pop(pd.actor_id, None)
-            elif (
-                pd.removed_entry is not None
-                and pd.actor_id not in self.expired_ids
-                and pd.actor_id not in self.known_rfd_cancel_dropped
-            ):
+            elif pd.removed_entry is not None and pd.actor_id not in self.expired_ids:
                 self.pending_immediate_restore[pd.actor_id] = (
                     h.clock.now(),
                     h.server.ttl_attempts[pd.actor_id],
@@ -2130,6 +2135,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                     self.expected_unpooled_restored.add(pd.actor_id)
         else:
             self.held.discard(pd.actor_id)
+            self.untracked_held.discard(pd.actor_id)
             self.pooled_origin.discard(pd.actor_id)
             self.expected_unpooled_restored.discard(pd.actor_id)
             self.pending_immediate_restore.pop(pd.actor_id, None)
@@ -2220,6 +2226,11 @@ class TtlRenewalMachine(RuleBasedStateMachine):
         op.task.cancel()
         self._settle_and_collect()
         if had_landed:
+            self.untracked_held.update(
+                aid
+                for aid in op.targets
+                if aid in self.h.driver._owned_actors and aid not in self.closed_out
+            )
             self.must_stay_untracked.update(op.targets)
             self.held -= op.targets
             self.pooled_origin -= op.targets
@@ -2286,6 +2297,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
                 self.expired_ids.add(pr.actor_id)
                 self.known_torn_rfd_cancel_kept.discard(pr.actor_id)
                 self.held.discard(pr.actor_id)
+                self.untracked_held.discard(pr.actor_id)
                 self.pooled_origin.discard(pr.actor_id)
                 self.expected_unpooled_restored.discard(pr.actor_id)
                 self.pending_immediate_restore.pop(pr.actor_id, None)
@@ -2331,6 +2343,7 @@ class TtlRenewalMachine(RuleBasedStateMachine):
             for pd in h.server.pending_deletes.values():
                 pd.torn_by_reap = True
             self.held.clear()
+            self.untracked_held.clear()
             self.pooled_origin.clear()
             self.expected_unpooled_restored.clear()
             self.pending_immediate_restore.clear()
@@ -2442,6 +2455,10 @@ class TtlRenewalMachine(RuleBasedStateMachine):
         assert not bad_wc_owned, (
             f"warm-claim NotFound actors still in _owned_actors: {sorted(bad_wc_owned)}"
         )
+        bad_pooled_untracked = pooled & self.must_stay_untracked
+        assert not bad_pooled_untracked, (
+            f"untracked/torn actors pooled in _warm_paused_pool: {sorted(bad_pooled_untracked)}"
+        )
 
         # OWNED: every tracked actor is owned, warming, or mid-release.
         valid_owners = set(driver._owned_actors) | warming | set(self.releases)
@@ -2463,7 +2480,6 @@ class TtlRenewalMachine(RuleBasedStateMachine):
             - self.expired_ids
             - self.closed_out
             - self.must_stay_untracked
-            - self.known_rfd_cancel_dropped
             - reap_targets
             - pending_del_actors
             - bg_del_actors
@@ -2477,7 +2493,6 @@ class TtlRenewalMachine(RuleBasedStateMachine):
             - self.expired_ids
             - self.closed_out
             - self.must_stay_untracked
-            - self.known_rfd_cancel_dropped
             - reap_targets
             - pending_del_actors
             - bg_del_actors
@@ -2493,7 +2508,6 @@ class TtlRenewalMachine(RuleBasedStateMachine):
             - self.expired_ids
             - self.closed_out
             - self.must_stay_untracked
-            - self.known_rfd_cancel_dropped
             - reap_targets
             - pending_del_actors
             - bg_del_actors
@@ -3620,6 +3634,188 @@ def test_fl41_create_anchors_ttl_to_create_start(source: str) -> None:
             assert entry.next_due_at <= after_create_now
             assert h.server.ttl_attempts[aid] == 1
             assert not h.server.violations, "\n".join(h.server.violations)
+            h.run_close_async()
+        finally:
+            h.shutdown()
+    assert _ttl_thread_names() == []
+
+
+@pytest.mark.parametrize("two_loop", [False, True], ids=["injected", "owned"])
+def test_fl41_recycle_after_cancelled_reap_deletes_instead_of_pooling(two_loop: bool) -> None:
+    """FL-41: recycling an actor whose TTL left renewal in a cancelled reap deletes it."""
+    with _isolated_prometheus_globals(), _deterministic_wait_for():
+        h = _DriverHarness(two_loop=two_loop, seed=0, gate_deletes=True)
+        try:
+            def _on_del(actor_id: str, kind: str) -> _PendingDelete:
+                pd = _PendingDelete(call_id=h.server.alloc_id(), actor_id=actor_id, kind=kind)
+                h.server.pending_deletes[pd.call_id] = pd
+                return pd
+
+            h.server.on_delete_enter = _on_del
+
+            t_acq = h.driver_loop.create_task(h.driver.acquire_async(TEMPLATE, "run-1"))
+            h.spin_driver()
+            h.deliver_all()
+            aid = str(t_acq.result().instance_id)
+            assert aid in h.driver._ttl._entries
+
+            # Start reap, let TTL removal land, then cancel while delete() is paused.
+            t_reap = h.driver_loop.create_task(h.driver.reap_async("run-1"))
+            h.spin_driver()
+            h.deliver_all()
+            assert aid not in h.driver._ttl._entries
+            assert len(h.server.pending_deletes) == 1
+            t_reap.cancel()
+            h.spin_driver()
+            h.deliver_all()
+            assert t_reap.cancelled()
+            assert aid in h.driver._owned_actors
+            assert aid not in h.driver._ttl._entries
+
+            # Recycle the surviving untracked actor: must delete instead of pooling.
+            t_rel = h.driver_loop.create_task(h.driver.release_async(aid, recycle=True))
+            h.spin_driver()
+            h.deliver_all()
+            assert aid not in _pool(h.driver), "untracked actor was recycled into warm pool"
+            matches = [pd for pd in h.server.pending_deletes.values() if pd.actor_id == aid]
+            assert matches, "expected recycle of untracked actor to invoke delete()"
+            matches[-1].outcome = "ok"
+            matches[-1].event.set()
+            h.spin_driver()
+            h.deliver_all()
+            h.driver_loop.run_until_complete(t_rel)
+            assert aid not in _pool(h.driver)
+            assert aid not in h.driver._owned_actors
+            assert aid not in h.driver._ttl._entries
+            assert h.driver._ttl._task is None
+            h.run_close_async()
+        finally:
+            h.shutdown()
+    assert _ttl_thread_names() == []
+
+
+@pytest.mark.parametrize("kind", ["release", "unwarm"])
+def test_fl42_cancel_after_remove_for_delete_pop_restores_ttl(kind: str) -> None:
+    """FL-42: cancelling release/unwarm after controller pop restores TTL unless fenced."""
+    with _isolated_prometheus_globals(), _deterministic_wait_for():
+        h = _DriverHarness(two_loop=True, seed=0, gate_deletes=True)
+        try:
+            if kind == "release":
+                t_acq = h.driver_loop.create_task(h.driver.acquire_async(TEMPLATE, "run-1"))
+                h.spin_driver()
+                h.deliver_all()
+                aid = str(t_acq.result().instance_id)
+                expected_state = "held"
+                t_op = h.driver_loop.create_task(h.driver.release_async(aid, recycle=False))
+            else:
+                t_warm = h.driver_loop.create_task(h.driver.warm_pool_async(TEMPLATE, 1))
+                h.spin_driver()
+                h.deliver_all()
+                h.driver_loop.run_until_complete(t_warm)
+                aid = _pool(h.driver)[0]
+                expected_state = "pooled"
+                t_op = h.driver_loop.create_task(h.driver.unwarm_pool_async(TEMPLATE))
+
+            h.spin_driver()
+            assert aid in h.driver._ttl._entries
+            # Deliver the controller pop without spinning driver_loop, then cancel caller.
+            assert h.deliver_one_ctrl_only()
+            assert aid not in h.driver._ttl._entries
+            t_op.cancel()
+            h.spin_driver()
+            h.deliver_all()
+            assert t_op.cancelled()
+            assert aid in h.driver._owned_actors
+            assert aid in h.driver._ttl._entries
+            entry = h.driver._ttl._entries[aid]
+            assert entry.state == expected_state
+            assert entry.next_due_at <= h.clock.now()
+            assert h.driver._ttl._task is not None and not h.driver._ttl._task.done()
+
+            # A newer teardown queued before the pop/cancel must keep the actor untracked.
+            if kind == "release":
+                t_op2 = h.driver_loop.create_task(h.driver.release_async(aid, recycle=False))
+            else:
+                t_op2 = h.driver_loop.create_task(
+                    h.driver._delete_unpooled(aid, "unwarming the pool")
+                )
+            h.spin_driver()
+            t_reap = h.driver_loop.create_task(h.driver.reap_async("run-1"))
+            h.spin_driver()
+            assert h.deliver_one_ctrl_only()
+            assert aid not in h.driver._ttl._entries
+            t_op2.cancel()
+            h.spin_driver()
+            h.deliver_all()
+            assert t_op2.cancelled()
+            assert t_reap.done()
+            reap_exc = t_reap.exception()
+            if reap_exc is not None:
+                # release_async spawns a background delete across teardown; with
+                # background_delete_timeout_s=0.0, reap may report it late before
+                # deliver_all finishes draining the background delete.
+                assert isinstance(reap_exc, InfrastructureError)
+            assert aid not in h.driver._ttl._entries
+            assert h.driver._ttl._task is None
+            h.run_close_async()
+        finally:
+            h.shutdown()
+    assert _ttl_thread_names() == []
+
+
+def test_fl48_warm_claim_retry_after_reap_and_refill_uses_unscoped_run_id() -> None:
+    """FL-48: retrying a warm claim across its own run's reap owns the refill unscoped."""
+    with _isolated_prometheus_globals(), _deterministic_wait_for():
+        h = _DriverHarness(two_loop=True, seed=0, gate_deletes=False)
+        try:
+            t_warm1 = h.driver_loop.create_task(h.driver.warm_pool_async(TEMPLATE, 1))
+            h.spin_driver()
+            h.deliver_all()
+            h.driver_loop.run_until_complete(t_warm1)
+            w1 = _pool(h.driver)[0]
+
+            agate = _AcquireGate(slot=0, get_outcome="not_found")
+
+            async def _acq() -> Any:
+                _current_acquire.set(agate)
+                return await h.driver.acquire_async(TEMPLATE, "run-1")
+
+            t_acq = h.driver_loop.create_task(_acq())
+            h.spin_driver()
+            assert agate.claiming == w1
+
+            # Reap run-1 while acquire_async is paused in get(w1), then refill the pool.
+            t_reap = h.driver_loop.create_task(h.driver.reap_async("run-1"))
+            h.spin_driver()
+            h.deliver_all()
+            t_reap.result()
+
+            t_warm2 = h.driver_loop.create_task(h.driver.warm_pool_async(TEMPLATE, 1))
+            h.spin_driver()
+            h.deliver_all()
+            h.driver_loop.run_until_complete(t_warm2)
+            w2 = _pool(h.driver)[0]
+            assert w2 != w1
+
+            # w1 returns NotFound; retry claims w2 under run_reaped fallback (WARM_POOL_RUN_ID).
+            agate.get_event.set()
+            h.spin_driver()
+            h.deliver_all()
+            inst = t_acq.result()
+            assert str(inst.instance_id) == w2
+            assert h.driver._owned_actors[w2].run_id == WARM_POOL_RUN_ID
+            entry = h.driver._ttl._entries[w2]
+            assert entry.state == "held"
+            assert entry.run_id is None
+
+            # Any later reap sees and stops renewing w2.
+            t_reap2 = h.driver_loop.create_task(h.driver.reap_async("run-other"))
+            h.spin_driver()
+            h.deliver_all()
+            assert t_reap2.result() == 1
+            assert w2 not in h.driver._owned_actors
+            assert w2 not in h.driver._ttl._entries
+            assert h.driver._ttl._task is None
             h.run_close_async()
         finally:
             h.shutdown()
