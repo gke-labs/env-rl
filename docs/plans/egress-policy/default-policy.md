@@ -92,7 +92,8 @@ server flag has no such limit, so an operator with a larger policy mounts the fi
 - The response of `GetEnvironmentEgressPolicy` gains a boolean, `matches_server_default`.
 - `GetEnvironmentEgressPolicy` on an existing environment with no stored policy returns an empty
   deny-all `EgressPolicy` (`EG-12`); an unknown environment still returns `NotFound`. Such an
-  environment was created before the default was configured, or with a policy that has no rules.
+  environment was created before the default was configured, created with a policy that has no
+  rules, or forked from a source with no rules.
 
 How does the server know that a policy is the default? Substrate's `EgressPolicy` has rules and the
 common metadata. It has no labels and no annotations, so the policy itself cannot carry a mark.
