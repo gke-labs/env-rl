@@ -101,9 +101,8 @@ a claim that fails, a claim that finds the actor gone, and a `warm_pool` call wh
 with and without a teardown. `RecycleCancelledNoTeardownWitness` shows that a recycle cancelled with
 no teardown gives the actor back to its caller with its entry.
 `RecycleCancelledAfterTeardownWitness` shows the removal after a recycle that is cancelled once a
-teardown ran. `RecycleCancelledOtherRunReapWitness` shows a cancelled recycle whose entry leaves
-renewal when the reap of another run starts before the handler reads `_may_pool` again. Each of the
-25 actions is in one witness or more.
+teardown ran. `ExpireHeldWitness` shows a held actor whose renewal entry leaves when the environment
+expires on the server. Each of the 25 actions is in one witness or more.
 
 In `output_resume.dfy` each action is one step of the process (`Write`, `ProcessExit`), the guest
 (`Open`, `Send`, `SendExit`) or the client (`Recv`, `EndAttempt`, `Cancel`), and an attempt can end
@@ -243,20 +242,26 @@ entry too.
     starts no release or delete of the actor while a call for it is on its way (`!HasOp`). On two
     loops the code can.
   - Calls on their way land in any order. The first-in-first-out order of the queue is not modelled.
-- The cancel handler of a recycle in `warm_pool_ttl.dfy`. `RecycleCancelled` is the lock hold of
-  `_return_popped`. The handler then reads `_may_pool` again in a second lock hold, and calls
-  `remove_nowait` when that read sees a teardown. A reap of another run that starts on another
-  thread between the two lock holds does not take the actor, and `remove_nowait` drops the entry of
-  an actor that stays owned under its run. The model has that removal as the step `Expire`
-  (`RecycleCancelledOtherRunReapWitness`). The three properties hold, and the actor is no longer
-  renewed.
+- The cancel handler of a recycle in `warm_pool_ttl.dfy`. `RecycleCancelled` models the single lock
+  hold of `_return_popped`: the handler uses the boolean returned by `_return_popped` directly (as
+  of #296) and calls `remove_nowait` only when `_return_popped` re-tagged the actor under
+  `WARM_POOL_RUN_ID`. A concurrent reap of another run after `_return_popped` releases the lock no
+  longer drops the renewal entry of an actor that stays owned under its run.
 - Cancellation in `warm_pool_ttl.dfy`. A removal that is on its way always lands. Outside the model:
   a background delete that never runs (no running loop, or cancelled before its first step); and a
   cancel of `_delete_abandoned`, `_delete_unpooled_after_teardown` or `_delete_unpooled` while it
-  awaits its removal outside `close()`, after which no `remove_nowait` and no background delete
-  follows. In both cases the code keeps the actor in renewal until the next reap or `close()`. A
-  reap ends only after its removal landed: a reap cancelled before that is outside the model. A
-  `track_async` that raises or is cancelled (`CancelledError`, which the handler takes as a
+  awaits its removal outside `close()` without a teardown, after which no `remove_nowait` and no
+  background delete follows (after a teardown, #297 starts a deduplicated background delete). In
+  both un-deleted cases the code keeps the actor tracked until the next reap or `close()`. A cancel
+  of `release` or `_delete_unpooled` after its removal ran on the controller but before the caller
+  received the entry is outside it too (#277): `remove_for_delete_async` puts the entry back itself
+  with the `_ttl_reap_seq` the driver read when the driver saw no closing and no active or prior
+  teardown before the removal (`_may_pool(teardowns)` in `_release_internal`; `not _reaping` and the
+  actor still owned in `_delete_unpooled`), and refuses the restore on the controller while closing
+  or after a newer teardown generation. A reap ends only after its removal landed: a reap cancelled
+  before that is outside the model. So is the `is_tracked_async` check of a recycle, which deletes
+  an actor whose entry such a reap removed (#287): `RecycleDone` pools an actor with or without an
+  entry. A `track_async` that raises or is cancelled (`CancelledError`, which the handler takes as a
   `BaseException`) is outside it too: `WarmCommit` and `WarmAbandoned` need the track to have
   landed, and the handler's `remove_nowait` is not modelled.
 - `output_resume.dfy` covers a follow only. The Go read without `follow` (`RS-15`) is outside it.

@@ -2660,3 +2660,257 @@ def test_fl42_commit_on_cancel_post_resolve_cancel_and_closed_caller_loop(
         ctrl._owns_client = False
         ctrl._loop = None
         ctrl_loop.close()
+
+
+def test_fl41_is_tracked_async_dead_injected_loop_recovers_before_reading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FL-41: dead injected-loop recovery evicts pending teardown ids before is_tracked_async reads."""
+    clock = _FakeClock(1000.0)
+    ctrl, _client, _ = _controller(clock)
+    stub_td_futs: list[concurrent.futures.Future[Any]] = []
+
+    def _never_run_rcts(
+        coro: Any, _loop: asyncio.AbstractEventLoop
+    ) -> concurrent.futures.Future[Any]:
+        coro.close()
+        fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        stub_td_futs.append(fut)
+        return fut
+
+    runner1 = LoopRunner("fl41-dead-loop1")
+    loop1 = runner1.loop
+    try:
+        runner1.run(ctrl.track_async("evicted-1", 90.0, "held", run_id="r1"))
+        runner1.run(ctrl.track_async("kept-1", 90.0, "held", run_id="r2"))
+    except BaseException:
+        runner1.stop()
+        raise
+
+    monkeypatch.setattr(_ttl_mod, "_run_coroutine_threadsafe", _never_run_rcts)
+    loop2 = asyncio.new_event_loop()
+    try:
+        async def _check() -> None:
+            td_task = asyncio.create_task(
+                ctrl.remove_for_teardown_async(["evicted-1"], run_id="r1", teardown_gen=1)
+            )
+            await _wait_until(
+                lambda: len(stub_td_futs) == 1 and bool(ctrl._pending_teardown_futs)
+            )
+            await asyncio.to_thread(runner1.stop)
+            assert loop1.is_closed()
+
+            assert await ctrl.is_tracked_async("evicted-1") is False
+            assert "evicted-1" not in ctrl._entries
+            assert ctrl._loop is loop2
+            assert await ctrl.is_tracked_async("kept-1") is True
+            await asyncio.wait_for(td_task, timeout=2.0)
+
+        loop2.run_until_complete(_check())
+        loop2.run_until_complete(ctrl.close_async())
+    finally:
+        if not loop1.is_closed():
+            runner1.stop()
+        loop2.close()
+
+
+async def test_fl41_is_tracked_async_returns_false_while_closing() -> None:
+    """FL-41: is_tracked_async returns False after begin_close() on live and dead loops."""
+    # Injected live loop.
+    clock1 = _FakeClock(1000.0)
+    ctrl1, _, _ = _controller(clock1)
+    try:
+        await ctrl1.track_async("a1", 90.0, "held", run_id="r1")
+        assert await ctrl1.is_tracked_async("a1") is True
+        ctrl1.begin_close()
+        try:
+            assert await ctrl1.is_tracked_async("a1") is False
+        finally:
+            ctrl1.end_close()
+    finally:
+        await ctrl1.close_async()
+
+    # Owned live loop (separate LoopRunner thread).
+    clock2 = _FakeClock(1000.0)
+    ctrl2, _, _ = _controller(clock2, owns_client=True)
+    try:
+        await ctrl2.track_async("a2", 90.0, "held", run_id="r1")
+        assert await ctrl2.is_tracked_async("a2") is True
+        ctrl2.begin_close()
+        try:
+            assert await ctrl2.is_tracked_async("a2") is False
+        finally:
+            ctrl2.end_close()
+    finally:
+        await ctrl2.close_async()
+
+    # Dead injected loop after begin_close(): returns False and does not restart renewal task.
+    def _run_dead_closing() -> None:
+        clock3 = _FakeClock(1000.0)
+        ctrl3, _, _ = _controller(clock3)
+        loop1 = asyncio.new_event_loop()
+        try:
+            loop1.run_until_complete(ctrl3.track_async("a3", 90.0, "held", run_id="r1"))
+        finally:
+            loop1.close()
+        loop2 = asyncio.new_event_loop()
+        try:
+            ctrl3.begin_close()
+            try:
+                assert loop2.run_until_complete(ctrl3.is_tracked_async("a3")) is False
+                assert ctrl3._task is None
+            finally:
+                ctrl3.end_close()
+            loop2.run_until_complete(ctrl3.close_async())
+        finally:
+            loop2.close()
+
+    await asyncio.to_thread(_run_dead_closing)
+
+
+async def test_fl41_is_tracked_async_observes_queued_remove_nowait_fifo() -> None:
+    """FL-41: is_tracked_async runs on the controller loop behind queued remove_nowait calls."""
+    clock = _FakeClock(1000.0)
+    ctrl, _, _ = _controller(clock, owns_client=True)
+    entered = threading.Event()
+    release = threading.Event()
+    try:
+        await ctrl.track_async("a1", 90.0, "held", run_id="r1")
+        await ctrl.track_async("a2", 90.0, "held", run_id="r1")
+        loop = ctrl._loop
+        assert loop is not None
+
+        def _pause_loop() -> None:
+            entered.set()
+            release.wait(timeout=5.0)
+
+        loop.call_soon_threadsafe(_pause_loop)
+        assert await asyncio.to_thread(entered.wait, 2.0)
+
+        ctrl.remove_nowait("a1")
+        check_removed = asyncio.create_task(ctrl.is_tracked_async("a1"))
+        check_kept = asyncio.create_task(ctrl.is_tracked_async("a2"))
+        await asyncio.sleep(0)
+        # While the controller loop is paused, the queued removal has not landed and
+        # is_tracked_async must wait for the controller loop rather than reading _entries directly.
+        assert not check_removed.done()
+        assert not check_kept.done()
+        assert "a1" in ctrl._entries
+
+        release.set()
+        assert await asyncio.wait_for(check_removed, timeout=2.0) is False
+        assert await asyncio.wait_for(check_kept, timeout=2.0) is True
+    finally:
+        release.set()
+        await ctrl.close_async()
+
+
+@pytest.mark.parametrize("when", ["after_pop", "during_pop"])
+@pytest.mark.parametrize("gate", ["none", "teardown", "closing", "not_requested"])
+def test_fl42_remove_for_delete_cancel_after_pop_restores_entry(
+    monkeypatch: pytest.MonkeyPatch, when: str, gate: str
+) -> None:
+    """FL-42 (#277): a caller cancelled during or after the controller loop took
+    the entry gets it put back in renewal (via the controller-side or caller-side
+    restore), except while closing, after a newer teardown, or without
+    restore_on_cancel."""
+    clock = _FakeClock(1000.0)
+    ctrl, cli, _ = _controller(clock)
+    ctrl_loop = asyncio.new_event_loop()
+    ctrl._owns_client = True
+    ctrl._loop = ctrl_loop
+    ctrl_queue: list[tuple[Any, tuple[Any, ...]]] = []
+
+    def _capture_cst(cb: Any, *args: Any) -> None:
+        ctrl_queue.append((cb, args))
+
+    ctrl_loop.call_soon_threadsafe = _capture_cst  # type: ignore[method-assign]
+
+    def _drain_ctrl() -> None:
+        while ctrl_queue:
+            cb, args = ctrl_queue.pop(0)
+            ctrl_loop.call_soon(cb, *args)
+        ctrl_loop.run_until_complete(asyncio.sleep(0))
+
+    async def _track() -> None:
+        ctrl._track_on_loop("e", 90.0, "held", "r1", 3, None)
+
+    caller_loop = asyncio.new_event_loop()
+    try:
+        ctrl_loop.run_until_complete(_track())
+        task = caller_loop.create_task(
+            ctrl.remove_for_delete_async(
+                "e", restore_on_cancel=gate != "not_requested", teardown_gen=3
+            )
+        )
+        caller_loop.run_until_complete(asyncio.sleep(0))
+        assert len(ctrl_queue) == 1
+        if when == "after_pop":
+            _drain_ctrl()
+            assert "e" not in ctrl._entries
+            if gate == "teardown":
+                ctrl._record_teardown_gen("r1", 4)
+            elif gate == "closing":
+                ctrl.begin_close()
+            # The result is queued on the caller loop; the cancel lands first.
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                caller_loop.run_until_complete(task)
+            _drain_ctrl()
+        else:
+            orig_remove = ctrl._remove_for_delete_on_loop
+
+            def _remove_during_pop(actor_id: str, cancel_if_empty: bool) -> Any:
+                entry = orig_remove(actor_id, cancel_if_empty)
+                assert "e" not in ctrl._entries
+                if gate == "teardown":
+                    ctrl._record_teardown_gen("r1", 4)
+                elif gate == "closing":
+                    ctrl.begin_close()
+                # Cancel while the removal is mid-flight on ctrl_loop so the
+                # controller-side restore path (and its teardown/closing fence)
+                # runs directly with ctrl_loop.is_running() == True.
+                cancel_exc: list[BaseException] = []
+
+                def _cancel_caller() -> None:
+                    task.cancel()
+                    try:
+                        caller_loop.run_until_complete(task)
+                    except BaseException as exc:
+                        cancel_exc.append(exc)
+
+                cancel_thread = threading.Thread(target=_cancel_caller)
+                cancel_thread.start()
+                cancel_thread.join(timeout=5.0)
+                assert not cancel_thread.is_alive()
+                assert len(cancel_exc) == 1
+                assert isinstance(cancel_exc[0], asyncio.CancelledError)
+                return entry
+
+            monkeypatch.setattr(ctrl, "_remove_for_delete_on_loop", _remove_during_pop)
+            _drain_ctrl()
+            _drain_ctrl()
+        if gate == "none":
+            entry = ctrl._entries["e"]
+            assert (entry.state, entry.run_id) == ("held", "r1")
+            # Restored as due now, so the drain above renewed it at once.
+            assert [call[0] for call in cli.calls] == ["e"]
+        else:
+            assert "e" not in ctrl._entries
+            assert cli.calls == []
+        assert not ctrl._pending_calls
+    finally:
+        if gate == "closing":
+            ctrl.end_close()
+        caller_loop.close()
+
+        async def _stop() -> None:
+            ctrl._entries.clear()
+            task = ctrl._cancel_task_if_empty_on_loop()
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+
+        ctrl_loop.run_until_complete(_stop())
+        ctrl._owns_client = False
+        ctrl._loop = None
+        ctrl_loop.close()

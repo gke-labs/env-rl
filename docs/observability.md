@@ -199,7 +199,7 @@ Labels carry a bounded vocabulary only:
 | `tier`, `category` | the 13 closed fault-tier pairs (`tier1_before_episode`, `tier2_policy`, `tier3_during_episode`) |
 | `operation` | the 14 classified `ate_env_client.<op>` span suffixes (`acquire`, `create_environment`, `get_environment`, `suspend_environment`, `set_environment_time_to_live`, `fork_environment`, `set_environment_egress_policy`, `get_environment_egress_policy`, `check_environment_egress`, `exec`, `read_file`, `write_file`, `shell`, `start_process`) |
 | `method`, `code` | registered gRPC full method names and status codes |
-| `atespace`, `state`, `outcome`, `exit_class` | as documented in [metrics.md](metrics.md); on `ate_env_fleet_ttl_lost_environments_total`, `state` is `held` or `pooled` |
+| `atespace`, `state`, `outcome`, `exit_class`, `reason` | as documented in [metrics.md](metrics.md); on `ate_env_fleet_ttl_lost_environments_total`, `state` is `held` or `pooled` |
 
 An environment id, actor id, run id, command line, file path or image tag never
 becomes a metric label or a span name. They go in span attributes, where a

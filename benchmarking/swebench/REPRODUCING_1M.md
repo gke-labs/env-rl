@@ -826,7 +826,7 @@ kubectl -n ate-system logs "${RPOD}" -c image-provider-riptide --tail=10
 
 ### Launch all 16 shards
 
-`run-in-cluster.sh` serializes `ko build` and image push behind its `kodata` lock, so `sleep 2` preserves launch order while keeping shard start times tightly spaced (~8–10 seconds apart, ~140 seconds from shard 1 to shard 16 on a warm build cache). Run Step 6 first so Go and base-image caches are warm, and run Step 7 from a machine with fast upload to `${REPO}` (such as a same-region GCE VM) so all 16 shards start within `THINK=180s` and overlap at full `-width`:
+Pre-build all 16 shard loader images up front with `BUILD_ONLY=1`, then launch all 16 Jobs with `LOADER_IMAGE=<image>` and a 6-second stagger (`~90` seconds from shard 1 to shard 16). Separating builds from launches removes `ko` build and push latency from the launch loop so every shard overlaps inside `THINK=180s` from any workstation:
 
 ```bash
 mkdir -p /tmp/run-1m && cd /tmp/run-1m
@@ -839,25 +839,49 @@ export LOADER_CPU_REQUEST=4
 export LOADER_MEM_REQUEST=6Gi
 export LOADER_MEM_LIMIT=16Gi
 export SKIP_REPORT=1
-export KODATA_LOCK_TIMEOUT=900
 
-PIDS=()
+# Phase 1: pre-build all 16 shard images (dataset + placement baked into each image).
+declare -a SHARD_IMAGES=()
+BUILD_FAILED=0
 for i in $(seq -w 1 16); do
-  "${ENV_RL_DIR}/benchmarking/swebench/run-in-cluster.sh" \
-    "rl1m-s${i}" "/tmp/shards/shard-${i}.jsonl" \
-    -mode steps -park suspend-async -park-each \
-    -steps 3 -rollouts 1 \
-    -width 66000 -create-width 250 -wake-width 150 \
-    -connections 64 -delete-rate 6000 -wake-budget 4m \
-    -base-template rl-base \
-    -placement /tmp/image-placement.json \
-    -trajectory workload-rl-think -set THINK=180s \
-    > "rl1m-s${i}.log" 2>&1 &
-  PIDS+=($!)
-  sleep 2
+  img="$(
+    BUILD_ONLY=1 "${ENV_RL_DIR}/benchmarking/swebench/run-in-cluster.sh" \
+      "rl1m-s${i}" "/tmp/shards/shard-${i}.jsonl" \
+      -placement /tmp/image-placement.json \
+      -trajectory workload-rl-think
+  )" || BUILD_FAILED=1
+  if (( BUILD_FAILED != 0 )) || [[ -z "${img}" ]]; then
+    echo "shard ${i}: image build failed" >&2
+    BUILD_FAILED=1
+    break
+  fi
+  SHARD_IMAGES["$((10#${i}))"]="${img}"
+  echo "built shard ${i}: ${img}"
 done
 
-FAILED=0
+# Phase 2: launch all 16 shards with deterministic 6s stagger and zero ko build wait.
+PIDS=()
+if (( BUILD_FAILED == 0 )); then
+  for i in $(seq -w 1 16); do
+    LOADER_IMAGE="${SHARD_IMAGES[$((10#${i}))]}" \
+      "${ENV_RL_DIR}/benchmarking/swebench/run-in-cluster.sh" \
+      "rl1m-s${i}" "/tmp/shards/shard-${i}.jsonl" \
+      -mode steps -park suspend-async -park-each \
+      -steps 3 -rollouts 1 \
+      -width 66000 -create-width 250 -wake-width 150 \
+      -connections 64 -delete-rate 6000 -wake-budget 4m \
+      -base-template rl-base \
+      -placement /tmp/image-placement.json \
+      -trajectory workload-rl-think -set THINK=180s \
+      > "rl1m-s${i}.log" 2>&1 &
+    PIDS+=($!)
+    if [[ "${i}" != "16" ]]; then
+      sleep 6
+    fi
+  done
+fi
+
+FAILED="${BUILD_FAILED}"
 for idx in "${!PIDS[@]}"; do
   s=$(printf "%02d" $((idx + 1)))
   if wait "${PIDS[$idx]}"; then
@@ -1092,4 +1116,4 @@ gcloud compute disks list \
 | `tls: first record does not look like a TLS handshake` | `ate-env-api` runs plaintext (`--api-tls=off`) while `run-in-cluster.sh` defaults to `API_TLS=podcert` | Keep the default `--api-tls=podcert` on `ate-env-api`, or export `API_TLS=off` when launching `run-in-cluster.sh`. |
 | `FailedPrecondition` or `connection refused` on first guest command | `ate-env-api` SPIFFE ID is missing from `atenet-router` | Confirm `atenet-router` has `--ingress-allowed-spiffe-ids=spiffe://cluster.local/ns/ate-env/sa/ate-env-api`. |
 | Loader pod OOMKills at `-width 66000` | Loader memory limit is too low for high-width shards | Keep `LOADER_MEM_REQUEST=6Gi` and `LOADER_MEM_LIMIT=16Gi` exported before launching `run-in-cluster.sh`. |
-| Peak active stays below 1M or 5-minute throughput sits below 5,000/s with spare control-plane CPU | `-create-width` is too low, `THINK` is too short, or slow sequential `ko` pushes spread shard 1 to shard 16 past `THINK=180s` | Keep `-create-width 250`, `-wake-width 150`, and `-set THINK=180s`; warm caches with Step 6 and launch from a same-region host so all 16 shards start within ~150s (if pushes still take longer than `180s`, early shards start parking before late shards ramp up). |
+| Peak active stays below 1M or 5-minute throughput sits below 5,000/s with spare control-plane CPU | `-create-width` is too low, `THINK` is too short, or sequential `ko` builds spread shard 1 to shard 16 past `THINK=180s` | Keep `-create-width 250`, `-wake-width 150`, and `-set THINK=180s`, and pre-build all 16 shard images with `BUILD_ONLY=1` before launching with `LOADER_IMAGE` (as shown in Step 7) so all 16 shards start within ~90s. |

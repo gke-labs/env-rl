@@ -897,8 +897,8 @@ class AteEnvShell:
 
     Each ``run`` executes one ``bash -c`` command that first restores the working
     directory and exported variables saved by the previous command, then saves them
-    again, so ``cd`` and ``export`` persist across tool calls. Background jobs and
-    shell functions do not survive between commands.
+    again, so ``cd`` and ``export`` persist across tool calls. The job table of
+    the shell and shell functions do not survive between commands.
     """
 
     def __init__(self, sandbox: AteEnvSandbox, *, cwd: str, env: dict[str, str]) -> None:

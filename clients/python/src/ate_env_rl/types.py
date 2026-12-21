@@ -605,8 +605,10 @@ class ProcessInfo:
 class ProcessOutput:
     """One message from a process output stream; exactly one field is set.
 
-    exit is the final message: the process has exited and all output was
-    delivered. It is absent if the stream ends while the process runs.
+    exit is the final message: the process has exited and the output the
+    guest spooled was delivered. What a descendant of the process writes to
+    the same stdout or stderr after the guest recorded the exit is dropped.
+    It is absent if the stream ends while the process runs.
     """
 
     stdout: bytes | None = None

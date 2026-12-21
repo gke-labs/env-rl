@@ -441,17 +441,22 @@ func TestEnvironmentsCacheTTL(t *testing.T) {
 	}
 }
 
-// The guest registry serves its one family with every exit class, and
-// records an exit in its class.
+// The guest registry serves its two families with every exit class and
+// every reason, records an exit in its class, and counts an output stream
+// that the guest left before its end of file under its reason (WF-26).
 func TestGuestMetrics(t *testing.T) {
 	m := NewGuestMetrics()
 	m.ObserveProcess(1500*time.Millisecond, "nonzero")
+	m.CountOutputDetached("grace")
+	m.CountOutputDetached("grace")
+	m.CountOutputDetached("drain_limit")
 	mfs, err := m.Registry().Gather()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(mfs) != 1 || mfs[0].GetName() != MetricGuestProcessDurationSeconds {
-		t.Fatalf("guest families = %v, want only %s", mfs, MetricGuestProcessDurationSeconds)
+	// Gather sorts the families by name.
+	if len(mfs) != 2 || mfs[0].GetName() != MetricGuestProcessDurationSeconds || mfs[1].GetName() != MetricGuestProcessOutputDetachedTotal {
+		t.Fatalf("guest families = %v, want only %s and %s", mfs, MetricGuestProcessDurationSeconds, MetricGuestProcessOutputDetachedTotal)
 	}
 	classes := map[string]uint64{}
 	for _, metric := range mfs[0].GetMetric() {
@@ -461,8 +466,22 @@ func TestGuestMetrics(t *testing.T) {
 	if !reflect.DeepEqual(classes, want) {
 		t.Errorf("exit_class counts = %v, want %v", classes, want)
 	}
+	reasons := map[string]float64{}
+	for _, metric := range mfs[1].GetMetric() {
+		if name := metric.GetLabel()[0].GetName(); name != "reason" {
+			t.Errorf("%s has the label %q, want reason", MetricGuestProcessOutputDetachedTotal, name)
+		}
+		reasons[metric.GetLabel()[0].GetValue()] = metric.GetCounter().GetValue()
+	}
+	if wantReasons := map[string]float64{"grace": 2, "drain_limit": 1}; !reflect.DeepEqual(reasons, wantReasons) {
+		t.Errorf("reason counts = %v, want %v", reasons, wantReasons)
+	}
+	if fresh, err := NewGuestMetrics().Registry().Gather(); err != nil || len(fresh) != 2 || len(fresh[1].GetMetric()) != 2 {
+		t.Errorf("a new guest registry serves %v (%v), want both reasons of %s before the first count", fresh, err, MetricGuestProcessOutputDetachedTotal)
+	}
 	var nilM *GuestMetrics
 	nilM.ObserveProcess(time.Second, "zero")
+	nilM.CountOutputDetached("grace")
 }
 
 // FS-15: the reporter registry serves its one family with both statuses, and

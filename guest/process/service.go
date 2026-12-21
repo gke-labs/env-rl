@@ -190,9 +190,10 @@ func (s *Service) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputRequ
 		}
 
 		if state.Exited() {
-			// The reaper flushed the spool before marking the process exited;
-			// pick up anything written after our last read, then finish. The
-			// spool no longer grows, so this read has no bound.
+			// The reaper put the output in the spool and closed it to its
+			// writers before marking the process exited; pick up anything
+			// written after our last read, then finish. The spool no longer
+			// grows, so this read has no bound.
 			cursor.stdoutEnd, cursor.stderrEnd = -1, -1
 			if err := cursor.flush(); err != nil {
 				return err

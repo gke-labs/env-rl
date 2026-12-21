@@ -65,12 +65,17 @@ type ProcessServiceClient interface {
 	// GetProcess returns the current state of a process.
 	GetProcess(ctx context.Context, in *GetProcessRequest, opts ...grpc.CallOption) (*Process, error)
 	// StreamProcessOutput streams stdout and stderr from a process. Once the
-	// process has exited and all output has been delivered, the stream ends
-	// with a final exit message carrying the finished Process. Following with
-	// no interest in output (offsets past the end of the spool) is the way to
-	// wait for a process to exit. When the guest prunes an exited process
-	// before the stream reads all its output, the stream fails with NOT_FOUND
-	// and sends no exit message, as a new stream for that process does.
+	// process has exited and the output the guest spooled has been delivered,
+	// the stream ends with a final exit message carrying the finished Process.
+	// The guest spools the output until it records the exit. It waits only a
+	// short time (250 ms by default for a process without a PTY) for a
+	// descendant that still holds the stdout or stderr of the process. It then
+	// reads what each still holds, about 1 MiB at most, and it drops the rest
+	// and what that descendant writes later. Following with no interest in
+	// output (offsets past the end of the spool) is the way to wait for a
+	// process to exit. When the guest prunes an exited process before the
+	// stream reads all its output, the stream fails with NOT_FOUND and sends
+	// no exit message, as a new stream for that process does.
 	StreamProcessOutput(ctx context.Context, in *StreamProcessOutputRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ProcessOutput], error)
 	// WriteProcessInput feeds bytes to the stdin of a process started with
 	// stdin enabled. Multiple calls may be made over the life of a process;
@@ -184,12 +189,17 @@ type ProcessServiceServer interface {
 	// GetProcess returns the current state of a process.
 	GetProcess(context.Context, *GetProcessRequest) (*Process, error)
 	// StreamProcessOutput streams stdout and stderr from a process. Once the
-	// process has exited and all output has been delivered, the stream ends
-	// with a final exit message carrying the finished Process. Following with
-	// no interest in output (offsets past the end of the spool) is the way to
-	// wait for a process to exit. When the guest prunes an exited process
-	// before the stream reads all its output, the stream fails with NOT_FOUND
-	// and sends no exit message, as a new stream for that process does.
+	// process has exited and the output the guest spooled has been delivered,
+	// the stream ends with a final exit message carrying the finished Process.
+	// The guest spools the output until it records the exit. It waits only a
+	// short time (250 ms by default for a process without a PTY) for a
+	// descendant that still holds the stdout or stderr of the process. It then
+	// reads what each still holds, about 1 MiB at most, and it drops the rest
+	// and what that descendant writes later. Following with no interest in
+	// output (offsets past the end of the spool) is the way to wait for a
+	// process to exit. When the guest prunes an exited process before the
+	// stream reads all its output, the stream fails with NOT_FOUND and sends
+	// no exit message, as a new stream for that process does.
 	StreamProcessOutput(*StreamProcessOutputRequest, grpc.ServerStreamingServer[ProcessOutput]) error
 	// WriteProcessInput feeds bytes to the stdin of a process started with
 	// stdin enabled. Multiple calls may be made over the life of a process;

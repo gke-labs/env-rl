@@ -75,7 +75,7 @@ instead of the server's receipt of the call.
 
 ## ate-env-guest
 
-With `+"`--enable-metrics`"+`, ate-env-guest serves this family at `+"`/metrics`"+` on its
+With `+"`--enable-metrics`"+`, ate-env-guest serves these families at `+"`/metrics`"+` on its
 own listener, next to `+"`/readyz`"+`, on a private registry.
 
 Who can scrape it: the guest listener has no authentication, like the guest

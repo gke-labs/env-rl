@@ -7,6 +7,9 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `benchmarking/swebench/run-in-cluster.sh`: add `BUILD_ONLY=1` (build and push the loader image
+  without launching a Job) and `LOADER_IMAGE=<image>` (launch a Job from a prebuilt image without
+  `KO_DOCKER_REPO` or `ko` on the client, and without `go` when `SKIP_REPORT=1`).
 - `ate-env manifest template` takes `--snapshot-fidelity memory|rootfs` and
   `--golden-snapshot enabled|disabled`, and renders the template's
   `snapshotConfig.preferredFidelity` and `goldenSnapshotConfig.mode` from
@@ -758,6 +761,32 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `ate-env-guest` reports the exit of a process when the process itself has
+  ended, and no longer waits for a child that still holds its stdout or
+  stderr (`server &` with no redirection). Before, `StreamProcessOutput` and
+  `shell` returned only when that child ended or the timeout killed it, and
+  the process kept its concurrency slot until then. Now the guest waits for
+  the output for at most 250 ms after the exit, which covers a short-lived
+  child such as the reader of `exec > >(tee log) 2>&1`. It drops what a
+  child writes to that stdout or stderr later: redirect the output of a
+  background service to a file. Once the exit is reported, the timeout of
+  the command is stopped and `SignalProcess` returns `FailedPrecondition`,
+  so neither kills such a child: run a command that kills it. A PTY process
+  is unchanged. Output that a child carries for longer than the 250 ms is
+  thus missing from a result with exit code 0: the reader of
+  `exec > >(slow-filter)`, or the child of a command that forks and exits
+  (`setsid` as the command). The guest makes that visible. For each stdout
+  or stderr that is still open when it reports the exit, it logs the process
+  ID, the stream and the reason, and with `--enable-metrics` it counts the
+  stream in the new `ate_env_guest_process_output_detached_total{reason}`
+  (`grace`, or `drain_limit` when the last read stopped at 1 MiB). A stream
+  that a background service holds and never writes to counts too.
+  The new `ate-env-guest` flag `--output-exit-grace` sets the 250 ms on a
+  deployed guest (`guest.Config.ProcessOutputExitGrace`, which sets
+  `TrackerConfig.OutputExitGrace` in `guest/process`); a process keeps its
+  concurrency slot during the wait. Environments get this with a guest
+  image from this release; a golden snapshot keeps the guest it was baked
+  with (`WF-22` to `WF-24`, `WF-26`, `WF-27`, #43).
 - `ate-env-api`: `CreateEnvironment` and `ForkEnvironment` skip `CreateActorEgressPolicy` when
   the effective egress policy has no rules (Substrate denies all egress when no policy row is
   stored). `GetEnvironmentEgressPolicy` now returns an empty deny-all `EgressPolicy` for any
@@ -2020,6 +2049,19 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `benchmarking/swebench/run-in-cluster.sh` and `benchmarking/swebench/run-r2e-swebench.sh`:
+  select the loader pod by `batch.kubernetes.io/controller-uid=<job-uid>` instead of
+  `job-name=<job>` (retrying transient `kubectl get job` errors and validating the UID format
+  before switching selectors) so reusing a `RUN_ID` does not attach to a still-terminating pod
+  from an earlier run (falling back to `job-name=<job>` with a stderr warning if the Job UID
+  cannot be read).
+- `ate-env-rl` (`SubstrateBackendDriver`): `_return_popped` now returns whether the actor was torn down
+  under the same lock hold so a concurrent reap of another run cannot cause cancelled recycles or
+  failed/cancelled unpooled releases to drop TTL renewal for a held environment (#236).
+- `ate-env-rl` (`SubstrateBackendDriver`): cancelling a post-teardown unpooled delete outside `close()`
+  now retries deletion in a deduplicated background task instead of leaving the environment live
+  until another run reaps (which previously leaked indefinitely when `time_to_live_s=None`)
+  (#246).
 - `ate-env-api`: on `SIGTERM` or an interrupt, the server lets the requests in
   flight end before it exits. It closes the listener, sends GOAWAY on each
   HTTP/2 connection and waits up to 20 s. After that it closes the connections
@@ -2043,6 +2085,13 @@ user needs to know across them.
   timer set `tryCtx.Err()` returned `Canceled` instead, unlike budget-capped
   re-reads (`docs/plans/ate-env-api/acceptance-criteria.md`, `AE-26`, `AE-32`,
   #267, Ref #140).
+- `clients/python`: with `FleetConfig.time_to_live_s` set, a
+  `release(recycle=False)`, `unwarm_image` or pool shrink cancelled after the
+  renewal thread took the environment out of renewal, but before the call
+  received it, no longer leaves the environment owned and unrenewed. The
+  environment goes back into renewal, unless `close()` or a reap ran since the
+  call started (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-42, issue
+  #277).
 - `clients/python`: fixed two two-loop TTL renewal cancellation races and
   closed-loop pending-call cleanup in `SubstrateBackendDriver` and
   `_TtlRenewalController`. Cancelling `release_async`, `unwarm_pool_async`, or
@@ -2056,6 +2105,13 @@ user needs to know across them.
   both the non-empty and empty-entries paths
   (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-42, FL-45, FL-48, FL-49,
   Ref #132).
+- `clients/python`: with `time_to_live_s` set, `SubstrateBackendDriver`
+  `release_async(recycle=True)` now deletes an actor that left TTL renewal
+  instead of pooling it. A reap cancelled after its TTL removal leaves its
+  actors owned and unrenewed. Before, recycling one of them put it back in the
+  warm pool, and the next run that claimed it got no renewal and could see it
+  expire mid-rollout (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-41,
+  issue #287).
 - `clients/go`: a follow of the output (`Run` without `Poll`, `Wait`) no
   longer reopens the stream when a server failure such as `PermissionDenied`
   arrives as the output window ends. It returns the failure from that attempt,

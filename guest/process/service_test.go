@@ -1869,11 +1869,13 @@ time.sleep(30)
 
 // TestSignalAndWriteInputWhileDescendantHoldsOutput covers a process that is
 // gone while reap has not recorded its exit: its child moved to its own
-// session and still holds the output pipes, so cmd.Wait in reap does not
-// return. Neither call may report ErrExited. Signal returns the caller's
-// context error at once, or nil after reapWaitTimeout, since nothing is left
-// to signal. WriteInput returns ErrStdinClosed. Both match GetProcess, which
-// still reports the process as running (WF-14, #25).
+// session and still holds the output pipes, and reap waits for that output
+// for outputGrace, which the test raises above reapWaitTimeout. Neither
+// call may report ErrExited. Signal returns the caller's context error at
+// once, or nil after reapWaitTimeout, since nothing is left to signal.
+// WriteInput returns ErrStdinClosed. Both match GetProcess, which still
+// reports the process as running (WF-14, #25). With the grace as shipped,
+// reap records the exit within it (WF-22, #43).
 func TestSignalAndWriteInputWhileDescendantHoldsOutput(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
@@ -1884,6 +1886,7 @@ func TestSignalAndWriteInputWhileDescendantHoldsOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(tracker.Close)
+	tracker.outputGrace = time.Minute
 
 	proc, err := tracker.Start(StartOptions{Stdin: true, Command: []string{python, "-c", `
 import os, time
@@ -1918,7 +1921,7 @@ print(child, flush=True)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	// Wait until cmd.Wait has reaped the process itself.
+	// Wait until reap has reaped the process itself.
 	for !errors.Is(proc.proc.Signal(syscall.Signal(0)), os.ErrProcessDone) {
 		if time.Now().After(deadline) {
 			t.Fatal("the process did not exit")
@@ -1964,7 +1967,8 @@ print(child, flush=True)
 // redirected outlives the command: the command's exit is reported at once,
 // and the timeout of the command, which kills the process group, does not
 // fire after the command ended. NeMo Gym's preserve_background_services
-// relies on this (docs/plans/nemo-gym, NG-19).
+// relies on this (docs/plans/nemo-gym, NG-19). WF-24 is the same for a
+// service that keeps the output of the command.
 func TestBackgroundServiceOutlivesItsCommand(t *testing.T) {
 	client := setupTestServer(t)
 	started := time.Now()

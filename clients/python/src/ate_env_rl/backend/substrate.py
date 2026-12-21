@@ -1935,10 +1935,19 @@ class SubstrateBackendDriver(BackendDriver):
                     await self._ttl.remove_for_teardown_async(actors)
                 await asyncio.gather(*(self._delete_unpooled(aid, why) for aid in actors))
             except BaseException:
-                # A delete that close() cancelled before its first step ran
-                # no handler of its own.
+                # A delete cancelled after a teardown (or by close() before its
+                # first step) has no later reap of the run: retry in background.
                 for aid in actors:
-                    self._delete_unreaped_in_close(aid)
+                    if torn_down:
+                        if self._keep_for_any_reap(aid, torn_down=True) and _loop_running():
+                            suffix = (
+                                "cancelled by close"
+                                if self._closing
+                                else "cancelled after teardown"
+                            )
+                            self._spawn_background_delete(aid, f"{why}, {suffix}")
+                    else:
+                        self._delete_unreaped_in_close(aid)
                 raise
 
         entered_suspends: set[str] = set()
@@ -2263,18 +2272,29 @@ class SubstrateBackendDriver(BackendDriver):
             if isinstance(res, Exception):
                 logger.warning("Error provisioning warm actor: %s", res)
 
+    def _has_pending_background_delete_locked(self, actor_id: str) -> bool:
+        """Return whether a background delete task for ``actor_id`` is still pending.
+
+        Caller must hold ``self._lock``.
+        """
+        return any(
+            aid == actor_id and not t.done() for t, aid in self._background_deletes.items()
+        )
+
     def _spawn_background_delete(self, actor_id: str, why: str) -> None:
         """Delete ``actor_id`` in a background task that a reap can join.
 
         A cancel handler calls it: the delete must not delay the cancel, and
         the reap that is running, or the next one, waits for it
-        (_wait_background_deletes). A delete that fails, or is cancelled,
-        leaves the actor owned under WARM_POOL_RUN_ID and its id in
-        _failed_background_deletes, so that join reports it; one that never
-        runs leaves the actor for any later reap.
+        (_wait_background_deletes). At most one pending background delete runs
+        per actor. A delete that fails, or is cancelled, leaves the actor owned
+        under WARM_POOL_RUN_ID and its id in _failed_background_deletes, so that
+        join reports it; one that never runs leaves the actor for any later reap.
         """
-        task = asyncio.create_task(self._background_delete(actor_id, why))
         with self._lock:
+            if self._has_pending_background_delete_locked(actor_id):
+                return
+            task = asyncio.create_task(self._background_delete(actor_id, why))
             self._background_tasks.add(task)
             self._background_deletes[task] = actor_id
 
@@ -2358,12 +2378,21 @@ class SubstrateBackendDriver(BackendDriver):
         Caller holds self._lock."""
         return self._reaping == 0 and self._teardowns == teardowns
 
-    def _restore_ttl_params(self, actor_id: str, teardowns: int) -> tuple[bool, str | None]:
+    def _restore_ttl_params(
+        self, actor_id: str, teardowns: int, *, check_teardowns: bool = True
+    ) -> tuple[bool, str | None]:
+        """Return whether TTL renewal may be restored and the actor's owner run.
+
+        Callers that already decided ownership in the same lock hold (such as
+        ``_return_popped`` returning ``torn_down=False``) pass
+        ``check_teardowns=False``; in that mode ``teardowns`` is unused because
+        a later reap of a different run does not make the held actor stale.
+        """
         with self._lock:
             inst = self._owned_actors.get(actor_id)
             can_restore = (
                 not self._closing
-                and self._may_pool(teardowns)
+                and (not check_teardowns or self._may_pool(teardowns))
                 and inst is not None
             )
             owner_run = (
@@ -2372,18 +2401,34 @@ class SubstrateBackendDriver(BackendDriver):
         return can_restore, owner_run
 
     async def _restore_ttl_after_failed_delete_async(
-        self, actor_id: str, removed_ttl: _RenewalEntry, teardowns: int, delete_seq: int
+        self,
+        actor_id: str,
+        removed_ttl: _RenewalEntry,
+        teardowns: int,
+        delete_seq: int,
+        *,
+        check_teardowns: bool = True,
     ) -> None:
-        can_restore, owner_run = self._restore_ttl_params(actor_id, teardowns)
+        can_restore, owner_run = self._restore_ttl_params(
+            actor_id, teardowns, check_teardowns=check_teardowns
+        )
         if can_restore:
             await self._ttl.restore_after_failed_delete_async(
                 actor_id, removed_ttl, run_id=owner_run, teardown_gen=delete_seq
             )
 
     def _restore_ttl_after_failed_delete_nowait(
-        self, actor_id: str, removed_ttl: _RenewalEntry, teardowns: int, delete_seq: int
+        self,
+        actor_id: str,
+        removed_ttl: _RenewalEntry,
+        teardowns: int,
+        delete_seq: int,
+        *,
+        check_teardowns: bool = True,
     ) -> None:
-        can_restore, owner_run = self._restore_ttl_params(actor_id, teardowns)
+        can_restore, owner_run = self._restore_ttl_params(
+            actor_id, teardowns, check_teardowns=check_teardowns
+        )
         if can_restore:
             self._ttl.restore_after_failed_delete_nowait(
                 actor_id, removed_ttl, run_id=owner_run, teardown_gen=delete_seq
@@ -2396,9 +2441,19 @@ class SubstrateBackendDriver(BackendDriver):
 
         Environments deleted due to teardown must never re-enter renewal if the delete fails.
         """
-        if torn_down:
-            await self._ttl.remove_for_delete_async(actor_id, cancel_if_empty=True)
-        return await self._delete_unpooled(actor_id, why)
+        try:
+            if torn_down:
+                await self._ttl.remove_for_delete_async(actor_id, cancel_if_empty=True)
+            return await self._delete_unpooled(actor_id, why)
+        except BaseException:
+            if (
+                torn_down
+                and self._keep_for_any_reap(actor_id, torn_down=True)
+                and _loop_running()
+            ):
+                suffix = "cancelled by close" if self._closing else "cancelled after teardown"
+                self._spawn_background_delete(actor_id, f"{why}, {suffix}")
+            raise
 
     async def _delete_unpooled(
         self, actor_id: str, why: str, *, background: bool = False
@@ -2411,16 +2466,25 @@ class SubstrateBackendDriver(BackendDriver):
         release failure and returns False; a failed or cancelled one re-tags
         the actor with WARM_POOL_RUN_ID, so whichever run reaps next deletes
         it (AC-15.5, AC-15.9). One that close() or close_async() cancels has
-        no reap after it: it starts a background delete, which close joins,
-        unless it is one itself (``background``).
+        no reap of the run after it: it starts a background delete, unless
+        it is one itself (``background``).
         """
         with self._lock:
             delete_teardowns = self._teardowns
             delete_seq = self._ttl_reap_seq
+            can_restore_on_cancel = (
+                not background
+                and not self._closing
+                and self._reaping == 0
+                and actor_id in self._owned_actors
+            )
         removed_ttl = None
         try:
             removed_ttl = await self._ttl.remove_for_delete_async(
-                actor_id, cancel_if_empty=background
+                actor_id,
+                cancel_if_empty=background,
+                restore_on_cancel=can_restore_on_cancel,
+                teardown_gen=delete_seq,
             )
             await self._client_for(actor_id).delete(actor_id, atespace=self.atespace)
         except NotFoundError:
@@ -2437,8 +2501,8 @@ class SubstrateBackendDriver(BackendDriver):
         except BaseException:
             # Cancelled: the run's reap may already have run, so leave the
             # actor where any later reap finds it, then let the cancel through.
-            # Cancelled by close: delete it in the background, before the
-            # channels close.
+            # Cancelled by close: delete it in the background, since no later
+            # reap can run.
             if self._keep_for_any_reap(actor_id) and not background and _loop_running():
                 self._spawn_background_delete(actor_id, f"{why}, cancelled by close")
             elif removed_ttl is not None and not background:
@@ -2450,7 +2514,7 @@ class SubstrateBackendDriver(BackendDriver):
             self._owned_actors.pop(actor_id, None)
         return True
 
-    def _return_popped(self, actor_id: str, instance: RawSandboxInstance, teardowns: int) -> None:
+    def _return_popped(self, actor_id: str, instance: RawSandboxInstance, teardowns: int) -> bool:
         """Own again an actor that release popped and did not delete.
 
         With no teardown since the pop (one read ``teardowns``), under its
@@ -2462,7 +2526,8 @@ class SubstrateBackendDriver(BackendDriver):
         close, joins it. A delete that fails or never runs leaves the actor
         for any later reap (AC-15.9). The check and the update share one lock
         hold, so a reap that starts in between cannot miss the actor. A copy,
-        so the caller's handle keeps its run_id.
+        so the caller's handle keeps its run_id. Returns ``torn_down`` so
+        callers do not re-read teardown state under a second lock hold.
         """
         with self._lock:
             torn_down = self._closing or not self._may_pool(teardowns)
@@ -2472,6 +2537,7 @@ class SubstrateBackendDriver(BackendDriver):
                 self._owned_actors.setdefault(actor_id, instance)
         if torn_down and _loop_running():
             self._spawn_background_delete(actor_id, "after a release lost across a teardown")
+        return torn_down
 
     def _delete_unreaped_in_close(self, actor_id: str) -> None:
         """During close() or close_async(), delete in the background an actor
@@ -2494,26 +2560,29 @@ class SubstrateBackendDriver(BackendDriver):
             inst = self._owned_actors.get(actor_id)
             if not self._closing or inst is None:
                 return
-            if any(
-                aid == actor_id and not t.done() for t, aid in self._background_deletes.items()
-            ):
+            if self._has_pending_background_delete_locked(actor_id):
                 return
             self._own_for_any_reap(actor_id, inst)
         if _loop_running():
             self._spawn_background_delete(actor_id, "after a call cut off by close")
 
-    def _keep_for_any_reap(self, actor_id: str) -> bool:
+    def _keep_for_any_reap(self, actor_id: str, *, torn_down: bool = False) -> bool:
         """Keep an owned actor under WARM_POOL_RUN_ID, which every reap deletes.
 
         An actor a reap already popped is not added back. Returns whether
-        the actor is still owned and close() or close_async() is running:
-        then no reap follows, and the caller deletes it in the background.
+        the actor is still owned, no background delete is already pending for
+        it, and either close() / close_async() is running or ``torn_down`` is
+        true: then no reap follows, and the caller deletes it in the
+        background.
         """
         with self._lock:
             inst = self._owned_actors.get(actor_id)
-            if inst is not None:
-                self._own_for_any_reap(actor_id, inst)
-            return inst is not None and self._closing
+            if inst is None:
+                return False
+            self._own_for_any_reap(actor_id, inst)
+            if not (self._closing or torn_down):
+                return False
+            return not self._has_pending_background_delete_locked(actor_id)
 
     def _own_for_any_reap(self, actor_id: str, instance: RawSandboxInstance) -> None:
         """Own ``instance`` under WARM_POOL_RUN_ID. Caller holds self._lock.
@@ -2793,8 +2862,14 @@ class SubstrateBackendDriver(BackendDriver):
                         instance.rootfs_image,
                         instance.egress_policy_key,
                     )
+                    # A reap cancelled after its TTL removal leaves the actor
+                    # owned and unrenewed: pooling it would hand a later run an
+                    # actor that can expire mid-rollout (FL-41), so delete it.
+                    tracked = self._time_to_live_s is None or await self._ttl.is_tracked_async(
+                        instance_id
+                    )
                     with self._lock:
-                        pooled = self._may_pool(teardowns)
+                        pooled = tracked and self._may_pool(teardowns)
                         if pooled:
                             if self._time_to_live_s is not None:
                                 self._ttl.set_state_nowait(instance_id, "pooled")
@@ -2804,9 +2879,16 @@ class SubstrateBackendDriver(BackendDriver):
                         self._observe("warm_add", 1)
                         logger.info("Recycled actor %s to paused warm pool", instance_id)
                         return
-                    # The reap could not see this actor (it was popped above), so
-                    # pooling it now would outlive the teardown: delete it below.
-                    logger.info("Teardown ran while recycling actor %s; deleting it", instance_id)
+                    if not tracked:
+                        logger.info(
+                            "Actor %s left TTL renewal before its recycle; deleting it", instance_id
+                        )
+                    else:
+                        # The reap could not see this actor (it was popped above), so
+                        # pooling it now would outlive the teardown: delete it below.
+                        logger.info(
+                            "Teardown ran while recycling actor %s; deleting it", instance_id
+                        )
                 except Exception as e:
                     logger.warning(
                         "Failed to suspend actor %s for recycle, deleting: %s", instance_id, e
@@ -2814,16 +2896,23 @@ class SubstrateBackendDriver(BackendDriver):
                 except BaseException:
                     # Cancelled during suspend(): own it again, for the run's
                     # reap; after a teardown since the pop, delete it.
-                    self._return_popped(instance_id, instance, teardowns)
-                    with self._lock:
-                        torn_down = not self._may_pool(teardowns)
-                    if torn_down:
+                    if self._return_popped(instance_id, instance, teardowns):
                         self._ttl.remove_nowait(instance_id)
                     raise
 
+            with self._lock:
+                can_restore_on_cancel = (
+                    instance is not None
+                    and not self._closing
+                    and self._may_pool(teardowns)
+                )
             removed_ttl = None
             try:
-                removed_ttl = await self._ttl.remove_for_delete_async(instance_id)
+                removed_ttl = await self._ttl.remove_for_delete_async(
+                    instance_id,
+                    restore_on_cancel=can_restore_on_cancel,
+                    teardown_gen=delete_seq,
+                )
                 await self._client_for(instance_id).delete(instance_id, atespace=self.atespace)
             except NotFoundError:
                 logger.info("Environment %s was already deleted", instance_id)
@@ -2834,15 +2923,23 @@ class SubstrateBackendDriver(BackendDriver):
                 # this delete) no reap of the run follows: a background delete
                 # retries it, and the actor stays owned for any reap.
                 if instance is not None:
-                    self._return_popped(instance_id, instance, teardowns)
-                    if removed_ttl is not None:
+                    torn_down = self._return_popped(instance_id, instance, teardowns)
+                    if removed_ttl is not None and not torn_down:
                         if isinstance(exc, Exception):
                             await self._restore_ttl_after_failed_delete_async(
-                                instance_id, removed_ttl, teardowns, delete_seq
+                                instance_id,
+                                removed_ttl,
+                                teardowns,
+                                delete_seq,
+                                check_teardowns=False,
                             )
                         else:
                             self._restore_ttl_after_failed_delete_nowait(
-                                instance_id, removed_ttl, teardowns, delete_seq
+                                instance_id,
+                                removed_ttl,
+                                teardowns,
+                                delete_seq,
+                                check_teardowns=False,
                             )
                 raise
             logger.info("Deleted environment %s", instance_id)

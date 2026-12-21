@@ -117,8 +117,10 @@ func (p *Process) Kill(ctx context.Context) (*ateenvv1alpha.Process, error) {
 // Output streams the process's stdout and stderr as ateenvv1alpha.ProcessOutput
 // messages. req may be nil for a snapshot of the output so far; its
 // process_id is always set to this process. With follow, the stream ends
-// with an exit message once the process has exited and all output has been
-// delivered. Cancel ctx to stop early. Recv (and RecvMsg) returns io.EOF at
+// with an exit message once the process has exited and the output the guest
+// spooled has been delivered. What a descendant of the process writes to
+// the same stdout or stderr after the guest recorded the exit is dropped.
+// Cancel ctx to stop early. Recv (and RecvMsg) returns io.EOF at
 // the end of the stream and otherwise the errors of every other call: a StartError when
 // the environment cannot start, an error wrapping a sentinel, ... Output
 // does not reopen a broken stream: pass the bytes received so far as the

@@ -739,21 +739,43 @@ push, the last of `N` simultaneous shards waits for `N - 1` builds; size
 `KODATA_LOCK_TIMEOUT` to at least `(N - 1)` times one build+push (for example
 `600`–`900` on a cold build cache), or warm the cache with one shard first. The
 lock records the holder's PID and automatically removes stale locks if a
-previous holder died without running its `EXIT` trap (`SIGKILL` or OOM). Set
-`SKIP_REPORT=1` (default `0`) to skip the per-shard local
+previous holder died without running its `EXIT` trap (`SIGKILL` or OOM).
+Set `SKIP_REPORT=1` (default `0`) to skip the per-shard local
 `swebench-loader report` build when aggregating all shard `.jsonl` files
-afterward:
+afterward.
+
+To avoid build-lock delays during multi-shard launches, separate the image
+build from Job submission with `BUILD_ONLY=1` and `LOADER_IMAGE=<image>`.
+`BUILD_ONLY=1` stages `kodata`, builds and pushes the image with `ko`, prints
+only the image reference to stdout, and exits without calling `kubectl`.
+`LOADER_IMAGE=<image>` skips `kodata` staging and `ko` (no `KO_DOCKER_REPO`
+needed) and launches the Job directly with that image. Pass the same
+`-placement` and local `-trajectory` flags (in the same order) in both phases,
+and keep the dataset file and any local `-trajectory` files on disk at launch
+(unless passing already-baked `/var/run/ko/traj/<N>/<basename>` paths):
 
 ```bash
 export ENV_REPO="${PWD}"
 (
   mkdir -p /tmp/swe-16shards && cd /tmp/swe-16shards
+  # Phase 1: pre-build all shard images.
+  declare -a IMAGES=()
   for i in $(seq -w 1 16); do
-    KO_DOCKER_REPO=us-central1-docker.pkg.dev/PROJECT/bench \
+    img="$(
+      BUILD_ONLY=1 KO_DOCKER_REPO=us-central1-docker.pkg.dev/PROJECT/bench \
+        "${ENV_REPO}/benchmarking/swebench/run-in-cluster.sh" "rl-s${i}" "/tmp/shard-${i}.jsonl"
+    )" || exit 1
+    [[ -n "${img}" ]] || { echo "shard ${i}: empty image ref" >&2; exit 1; }
+    IMAGES["$((10#${i}))"]="${img}"
+  done
+  # Phase 2: launch all shards with exact stagger and zero ko build wait.
+  for i in $(seq -w 1 16); do
+    LOADER_IMAGE="${IMAGES[$((10#${i}))]}" \
     LOADER_CPU_REQUEST=4 LOADER_MEM_REQUEST=4Gi LOADER_MEM_LIMIT=16Gi \
-    SKIP_REPORT=1 KODATA_LOCK_TIMEOUT=600 \
+    SKIP_REPORT=1 \
       "${ENV_REPO}/benchmarking/swebench/run-in-cluster.sh" "rl-s${i}" "/tmp/shard-${i}.jsonl" \
       -mode steps -width 64000 -connections 64 &
+    sleep 6
   done
   wait
 )
