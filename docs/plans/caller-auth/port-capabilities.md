@@ -1,6 +1,6 @@
 # Plan: per-principal port capabilities
 
-Status: proposal against `main` at `65f6bc12` and Substrate `v1.1.0`. Part 3 of the
+Status: proposal against `main` at `ca74b24f` and Substrate `v1.1.0`. Part 3 of the
 [caller-auth plan](./README.md). It answers open question 3 of
 [authentication.md](./authentication.md#open-questions). Rows `CA-60` to `CA-78` of
 [acceptance-criteria.md](./acceptance-criteria.md). Decisions `CA-T` to `CA-Z` are proposals until
@@ -68,7 +68,7 @@ the review. No pull request is implemented. Issue: #44, the item "Per-principal 
   Thus neither can open the event WebSocket.
 - E2B and NeMo Gym send the caller credential in `X-Env-Authorization` on each port-proxy request
   ([\_settings.py:218](../../../integrations/e2b/src/ate_env_e2b/_settings.py#L218),
-  [provider.py:995](../../../integrations/nemo-gym/src/nemo_gym_substrate/provider.py#L995)), or
+  [provider.py:996](../../../integrations/nemo-gym/src/nemo_gym_substrate/provider.py#L996)), or
   present a client certificate. They are authorized as their own principal today and need no
   capability. uni-agent and Harbor do not use the port proxy. The Go and Python SDKs have no
   port-proxy client: Python offers only `tls_context_from_env`. Only the end-to-end tests compute a
@@ -191,19 +191,29 @@ mac = hex HMAC-SHA256(key[key id],
   ```
 
 - The first key signs new capabilities. Each listed key verifies (`CA-66`). The file is checked at
-  start: a missing or unreadable file, unknown fields, no key, a duplicate id, an id outside the
-  charset, a secret that is not standard base64 with padding or is shorter than 32 bytes each end
-  the process (`CA-65`).
+  start: a missing, unreadable or zero-byte file, a file without the `keys` field, unknown fields, a
+  duplicate id, an id outside the charset, a secret that is not standard base64 with padding or is
+  shorter than 32 bytes each end the process (`CA-65`).
 - The flag needs an authenticator (`-auth-token-file`, `-auth-tokens-file`, `-tls-client-ca-file` or
   `-oidc-config-file`). With `-insecure-no-auth` alone the binary refuses to start, because the
   proxy checks no capability there.
 - The server stats the file on each mint and each v2 check, as `BearerAuth` does, and parses it
   again when it changed. A file that fails to read or to validate after start keeps the last valid
   keys and logs once per change, as the policy does (`CA-40`, `CA-67`).
-- After start, a changed file with an empty `keys` list is valid: the server then holds no key,
+- An explicit empty list (`keys: []`) is valid at start and on reload: the server then holds no key,
   every v2 capability gets `401`, and `MintPortCapability` answers `FailedPrecondition` that names
-  the empty key file, until a key is added (`CA-67`). A file with no key still ends the process at
-  start. This matches `CA-46`, where a changed named tokens file with no token revokes every token.
+  the empty key file, until a key is added (`CA-65`, `CA-67`). At start the server logs a warning
+  that names the file. `GetServerInfo` still lists `port_capability_mint` while the flag is set
+  (`CA-68`), so the feature list does not change on a reload and the OpenHands workspace raises the
+  mint error instead of falling back to v1 (`CA-74`). A zero-byte file or a file without the `keys`
+  field stays invalid, so a truncated or mistyped file still fails at start.
+- On reload this matches `CA-46`, where a changed named tokens file with no token revokes every
+  token. At start it differs from `CA-44`, where a named tokens file with no token ends the process.
+  The named tokens file is an authenticator: with no token, the server would serve none of those
+  callers. The key file only signs and verifies capabilities: with no key, the server refuses every
+  v2 use and keeps serving gRPC, MCP, v1 capabilities and `X-Env-Authorization`. Thus an empty list
+  fails closed, and the removal of the only key (below) survives a restart, a node drain, a rollout
+  or a scale-up instead of stopping each new replica and with it the whole API.
 - Every replica mounts the same Secret, thus every replica verifies what another minted. The kubelet
   updates a mounted Secret within its sync period, so replicas see a change at different times.
   Rotation takes three edits:
@@ -216,8 +226,10 @@ mac = hex HMAC-SHA256(key[key id],
 
 - Removing a key at once revokes every capability it signed, on the next request, also when it is
   the only key in the file. This is the emergency revocation (CUJ 3). With one key, as
-  `ate-env manifest port-capability-secret` prints, the operator can remove it, which stops all v2
-  use and minting, or replace it with a new key, which also lets callers mint again.
+  `ate-env manifest port-capability-secret` prints, the operator can remove it and leave `keys: []`,
+  which stops all v2 use and minting, also on replicas that start later. New OpenHands conversations
+  then fail with the mint error until a key is added (`CA-74`). Replacing the key with a new one
+  instead revokes the same capabilities and lets callers mint again at once.
 
 ### Use at the port proxy
 
@@ -269,7 +281,7 @@ mac = hex HMAC-SHA256(key[key id],
   `MintPortCapability` answers `FailedPrecondition` or `Unimplemented`, the workspace raises that
   error rather than falling back to `v1`. On an older server that does not list the feature, the
   workspace computes a v1 capability from the active bearer token source as today, and
-  `SUBSTRATE_ENV_TLS_CLIENT_CERT` without a bearer token source keeps today's error.
+  `SUBSTRATE_ENV_TLS_CLIENT_CERT` without a bearer token source puts no capability in `host`.
   `ws_capability_ttl` becomes the requested TTL, rounded up to whole seconds. A value below 60
   seconds gets the server's `InvalidArgument`, which the workspace raises. `port_capability()` stays
   for WebSocket clients outside the SDK, and the README names the mint call as the replacement.
@@ -367,7 +379,8 @@ Proposed, to be decided in the review:
 
 - **CA-T:** A server RPC mints the capability, authorized by the policy on the target's atespace.
 - **CA-U:** v2 is an HMAC with a server key from a file with ordered keys: the first signs, all
-  verify. The file reloads on change.
+  verify. The file reloads on change. An explicit empty `keys` list is valid at start and on reload
+  and refuses every v2 use, so removing the only key revokes without stopping a replica.
 - **CA-V:** Minting makes no control-plane call and does not check that the environment exists.
 - **CA-W:** The principal is authorized on each use, and an open WebSocket outlives a binding
   removal, as `CA-39`.
@@ -382,9 +395,9 @@ Proposed, to be decided in the review:
 - `internal/portproxy`: v2 round trip, each refusal (target, expiry, key id, principal bytes,
   canonical text), and a rapid property that a changed byte never verifies. P1's tests sign with the
   `internal/portproxy` helper, because the mint RPC comes in P2.
-- `internal/apiservice`: the key file loader (start checks, reload, a bad file after start), the
-  mint handler with `fakecontrol` asserting zero control-plane calls, and the dispatch in
-  `CheckCapability`.
+- `internal/apiservice`: the key file loader (start checks, including `keys: []`, a zero-byte file
+  and a missing `keys` field, reload, a bad file after start), the mint handler with `fakecontrol`
+  asserting zero control-plane calls, and the dispatch in `CheckCapability`.
 - `cmd/ate-env-api`: through `main` with a policy, as `TestCA10CapabilityAuthorizedAsStaticToken`
   does today: sign (P1) or mint (P2) as an `mtls:` and an `oidc:` principal, open a WebSocket,
   remove the binding, check the next upgrade gets `403` and the open one stays.
