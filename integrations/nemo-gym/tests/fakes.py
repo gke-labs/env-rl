@@ -103,9 +103,11 @@ class FakeAteEnv:
     suspend_delay_s: float = 0.0
     reject_local: bool = False
     suspend_settle_polls: int = 0
-    # Every DeleteEnvironment id seen, and how long each delete takes.
+    # Every DeleteEnvironment id seen. A gate holds each suspend or delete
+    # until the test sets it.
     deletes: list[str] = field(default_factory=list)
-    delete_delay_s: float = 0.0
+    suspend_gate: asyncio.Event | None = None
+    delete_gate: asyncio.Event | None = None
     _settling: dict[str, tuple[int, int]] = field(default_factory=dict)
     _probes: int = 0
     _seq: int = 0
@@ -210,6 +212,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         s.suspends.append((request.id, int(request.mode)))  # every request seen, refused ones too
         if s.suspend_delay_s > 0:
             await asyncio.sleep(s.suspend_delay_s)
+        if s.suspend_gate is not None:
+            await s.suspend_gate.wait()
         if s.suspend_code is not None:
             await context.abort(s.suspend_code, "suspend refused")
         if s.reject_local and request.mode == env_pb2.SUSPEND_MODE_LOCAL:
@@ -228,8 +232,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
     async def DeleteEnvironment(self, request, context):
         s = self.state
         s.deletes.append(request.id)
-        if s.delete_delay_s > 0:
-            await asyncio.sleep(s.delete_delay_s)
+        if s.delete_gate is not None:
+            await s.delete_gate.wait()
         if s.delete_code is not None:
             await context.abort(s.delete_code, "delete refused")
         if s.envs.pop(request.id, None) is None:

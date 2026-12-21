@@ -154,8 +154,8 @@ def test_create_readiness_timeout_cleans_up():
 
 @pytest.mark.parametrize("step", ["readiness", "seeding", "park"])
 def test_create_cancelled_deletes_env(step, monkeypatch):
-    """NG-1, NG-3: a create cancelled after the environment exists deletes it. A
-    second cancel does not stop the delete, and aclose() waits for it."""
+    """NG-1, NG-3: a cancelled create waits for the delete of its environment. A
+    second cancel ends the wait but not the delete, and aclose() waits for it."""
 
     async def t():
         async with stack(PAUSE) as (provider, fake):
@@ -170,8 +170,8 @@ def test_create_cancelled_deletes_env(step, monkeypatch):
             elif step == "seeding":
                 monkeypatch.setattr(Env, "write_file", stuck_write)
             else:
-                fake.suspend_delay_s = 0.1
-            fake.delete_delay_s = 0.2
+                fake.suspend_gate = asyncio.Event()
+            fake.delete_gate = asyncio.Event()
             task = asyncio.create_task(provider.create(SandboxSpec(files={"/task/a": "x"})))
 
             async def cancel_until_delete_starts():
@@ -179,15 +179,23 @@ def test_create_cancelled_deletes_env(step, monkeypatch):
                     await asyncio.sleep(0.01)
                 assert len(fake.envs) == 1
                 task.cancel()
+                if fake.suspend_gate is not None:
+                    fake.suspend_gate.set()  # the delete waits for the park
                 while not fake.deletes:
                     assert not task.done(), "create returned without a delete"
                     await asyncio.sleep(0.01)
 
             await asyncio.wait_for(cancel_until_delete_starts(), timeout=5)
+            assert not task.done(), "create did not wait for the delete"
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-            await provider.aclose()
+            assert provider._cleanup_tasks
+            closing = asyncio.create_task(provider.aclose())
+            await asyncio.sleep(0.05)
+            assert not closing.done(), "aclose did not wait for the delete"
+            fake.delete_gate.set()
+            await closing
             assert fake.envs == {}
             assert provider._parking == {}
 
