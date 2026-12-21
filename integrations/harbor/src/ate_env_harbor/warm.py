@@ -417,6 +417,7 @@ async def warm_dataset(
         golden_poll=poll_interval,
         probe_timeout=probe_timeout,
         ensure_width=_ENSURE_PARALLEL,
+        golden_poll_width=max(1, parallel),
         on_probe=_forward_probe if on_probe is not None else None,
         allow_server_defaults=True,
         probe_on_ensure_error=False,

@@ -763,13 +763,19 @@ async def test_warm_dataset_golden_timeout_is_per_pair_when_targets_exceed_paral
     third_img = "gcr.io/project/third@sha256:" + "3" * 64
     c_target = ("t-c", third_img)
     first_poll: dict[str, float] = {}
+    settled: set[str] = set()
+    max_active_polls = 0
 
     async def status_fn(img: str, **kw):
+        nonlocal max_active_polls
         tmpl = kw.get("template_name") or "default"
         if not kw.get("ensure"):
             now = time.monotonic()
             start = first_poll.setdefault(img, now)
+            active_now = len(set(first_poll) - settled)
+            max_active_polls = max(max_active_polls, active_now)
             if now - start >= 0.08:
+                settled.add(img)
                 return ImageStatus(
                     rootfs_image=img,
                     template=Template(name=f"{tmpl}-ok", atespace="ate-env"),
@@ -788,6 +794,7 @@ async def test_warm_dataset_golden_timeout_is_per_pair_when_targets_exceed_paral
 
     monkeypatch.setattr(client, "image_status", status_fn)
     monkeypatch.setattr(client, "warm_image", ok_warm)
+    t0 = time.monotonic()
     report = await warm_dataset(
         client,
         {A: ["a"], B: ["b"], c_target: ["c"]},
@@ -797,5 +804,8 @@ async def test_warm_dataset_golden_timeout_is_per_pair_when_targets_exceed_paral
         golden_timeout=0.18,
         poll_interval=0.02,
     )
+    elapsed = time.monotonic() - t0
+    assert max_active_polls == 1, f"expected parallel=1 to poll 1 target at a time, saw {max_active_polls}"
+    assert elapsed >= 0.22, f"total poll time ({elapsed:.3f}s) must exceed golden_timeout (0.18s) to prove per-slot deadlines"
     assert report.ok
     assert [w.golden for w in report.images] == ["READY", "READY", "READY"]

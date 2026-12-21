@@ -56,25 +56,43 @@ WARM_MAX_PROBE_TIMEOUT_S = 315_576_000_000
 
 
 def warm_knob_error(
-    probes_per_node: Any, max_rounds: Any, probe_timeout_s: Any, *, names: tuple[str, str, str]
+    probes_per_node: Any,
+    max_rounds: Any,
+    probe_timeout_s: Any,
+    *,
+    names: tuple[str, str, str],
+    allow_server_defaults: bool = False,
 ) -> str | None:
     """The reason ate-env-api's ``WarmImage`` would refuse these knobs, or
     None. One check for ``FleetConfig`` and ``PreflightWarmer``, which name
-    the three differently (``names``)."""
+    the three differently (``names``). With ``allow_server_defaults=True``,
+    ``0`` (and ``None`` for ``probe_timeout_s``) are also accepted so the
+    server applies its defaults."""
+    lo = 0 if allow_server_defaults else 1
     for name, value, most in (
         (names[0], probes_per_node, WARM_MAX_PROBES_PER_NODE),
         (names[1], max_rounds, WARM_MAX_ROUNDS),
     ):
-        if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= most:
-            return f"{name} must be an int between 1 and {most}, got {value!r}"
+        if not isinstance(value, int) or isinstance(value, bool) or not lo <= value <= most:
+            return f"{name} must be an int between {lo} and {most}, got {value!r}"
+    if allow_server_defaults and (
+        probe_timeout_s is None
+        or (
+            isinstance(probe_timeout_s, (int, float))
+            and not isinstance(probe_timeout_s, bool)
+            and probe_timeout_s == 0
+        )
+    ):
+        return None
     if (
         not isinstance(probe_timeout_s, (int, float))
         or isinstance(probe_timeout_s, bool)
         or not WARM_MIN_PROBE_TIMEOUT_S <= probe_timeout_s <= WARM_MAX_PROBE_TIMEOUT_S
     ):
+        extra = " (or 0 / None for server default)" if allow_server_defaults else ""
         return (
             f"{names[2]} must be a number between {WARM_MIN_PROBE_TIMEOUT_S:g} and "
-            f"{WARM_MAX_PROBE_TIMEOUT_S} seconds, got {probe_timeout_s!r}"
+            f"{WARM_MAX_PROBE_TIMEOUT_S} seconds{extra}, got {probe_timeout_s!r}"
         )
     return None
 

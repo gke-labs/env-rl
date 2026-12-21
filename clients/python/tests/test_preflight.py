@@ -1259,9 +1259,16 @@ async def test_warmer_options_for_harbor_and_multi_template_passes(
     assert ("d0", "tmpl-a", IMG_A) not in w5.warm_rpc_errors
 
 
-async def test_warmer_validates_knobs_with_allow_server_defaults(fake_stack) -> None:
-    """Invalid knobs still raise ValueError when allow_server_defaults=True."""
+async def test_warmer_validates_knobs_with_allow_server_defaults(
+    fake_stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Invalid and out-of-range knobs raise ValueError when allow_server_defaults=True,
+    while 0 / None are accepted and probe_timeout=0 keeps the default retry window."""
+    import grpc
+
+    from ate_env_rl.errors import RpcError
     from ate_env_rl.preflight import PlacementDomain, PlacementEntry
+    from ate_env_rl.types import WarmImageCoverage
 
     client, _ = fake_stack
     plan = ImagePlacement(
@@ -1270,17 +1277,49 @@ async def test_warmer_validates_knobs_with_allow_server_defaults(fake_stack) -> 
     )
     for kw in (
         {"probes_per_node": -1},
+        {"probes_per_node": 9},
+        {"probes_per_node": 10**30},
         {"probes_per_node": True},
         {"max_rounds": -5},
+        {"max_rounds": 11},
         {"max_rounds": 1.5},
         {"max_rounds": False},
         {"probe_timeout": float("nan")},
         {"probe_timeout": float("inf")},
         {"probe_timeout": -1.0},
+        {"probe_timeout": 1e-9},
+        {"probe_timeout": 1e20},
         {"probe_timeout": True},
+        {"golden_poll_width": 0},
+        {"golden_poll_width": True},
     ):
         with pytest.raises(ValueError):
             PreflightWarmer(client, plan, allow_server_defaults=True, **kw)  # type: ignore[arg-type]
+
+    # 0 and None are accepted as server defaults; probe_timeout=0 still retries transient errors.
+    calls = 0
+
+    async def flaky_warm(*_a, **_kw):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RpcError("transient", code=grpc.StatusCode.UNAVAILABLE)
+        return WarmImageCoverage(nodes=("n0",), wanted=1, probes=1, failed=0, rounds=1, complete=True)
+
+    monkeypatch.setattr(client, "warm_image", flaky_warm)
+    w = PreflightWarmer(
+        client,
+        plan,
+        allow_server_defaults=True,
+        probes_per_node=0,
+        max_rounds=0,
+        probe_timeout=0,
+        golden_wait=False,
+    )
+    w._retry_backoff = 0.001
+    cov = await w.run()
+    assert calls == 2
+    assert cov.domains[0].complete
 
 
 async def test_warmer_two_pair_no_reset_and_slot_scoped_golden_timeout(

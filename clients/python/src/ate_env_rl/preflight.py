@@ -469,8 +469,11 @@ class PreflightWarmer:
         retry_transient: False disables repeating a cut-off ``WarmImage`` call on transient RPC
             errors.
         golden_timeout_resets_on_progress: True (default) resets the ``golden_timeout`` window
-            whenever any golden settles; False enforces ``golden_timeout`` as a fixed total
-            deadline for the poll phase.
+            whenever any golden settles; False gives each pending pair its own ``golden_timeout``
+            starting when it acquires a poll slot (sized by ``golden_poll_width``, defaulting to
+            ``ensure_width``).
+        golden_poll_width: optional concurrency cap for golden status polling (defaults to
+            ``ensure_width``).
     """
 
     def __init__(
@@ -491,6 +494,7 @@ class PreflightWarmer:
         probe_without_golden: bool = True,
         probe_timeout: float | None = 10 * 60,
         ensure_width: int = 8,
+        golden_poll_width: int | None = None,
         images: Sequence[str] | None = None,
         domains: Sequence[str] | None = None,
         observer: Observer | None = None,
@@ -521,35 +525,27 @@ class PreflightWarmer:
         self._retry_backoff = 2.0
         # What ate-env-api refuses is refused here: a refused warm call only
         # shows as a short pair, after the goldens were waited for.
-        if not allow_server_defaults:
-            bad = warm_knob_error(
-                probes_per_node, max_rounds, probe_timeout,
-                names=("probes_per_node", "max_rounds", "probe_timeout"),
-            )
-            if bad:
-                raise ValueError(bad)
-        else:
-            for name, value in (
-                ("probes_per_node", probes_per_node),
-                ("max_rounds", max_rounds),
-            ):
-                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-                    raise ValueError(f"{name} must be an int >= 0, got {value!r}")
-            if probe_timeout is not None and (
-                not isinstance(probe_timeout, (int, float))
-                or isinstance(probe_timeout, bool)
-                or not math.isfinite(probe_timeout)
-                or probe_timeout < 0
-            ):
-                raise ValueError(
-                    f"probe_timeout must be a finite number >= 0, got {probe_timeout!r}"
-                )
+        bad = warm_knob_error(
+            probes_per_node,
+            max_rounds,
+            probe_timeout,
+            names=("probes_per_node", "max_rounds", "probe_timeout"),
+            allow_server_defaults=allow_server_defaults,
+        )
+        if bad:
+            raise ValueError(bad)
         for name, value in (
             ("image_concurrency", image_concurrency),
             ("ensure_width", ensure_width),
         ):
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise ValueError(f"{name} must be an int >= 1, got {value!r}")
+        if golden_poll_width is not None and (
+            not isinstance(golden_poll_width, int)
+            or isinstance(golden_poll_width, bool)
+            or golden_poll_width < 1
+        ):
+            raise ValueError(f"golden_poll_width must be an int >= 1, got {golden_poll_width!r}")
         for name, value in (
             ("golden_timeout", golden_timeout),
             ("golden_poll", golden_poll),
@@ -579,6 +575,9 @@ class PreflightWarmer:
         self.probe_without_golden = probe_without_golden
         self.probe_timeout = probe_timeout
         self.ensure_width = ensure_width
+        self._golden_poll_width = (
+            ensure_width if golden_poll_width is None else golden_poll_width
+        )
         self.observer = observer
         self.backend = backend
         self._on_probe = on_probe
@@ -874,9 +873,8 @@ class PreflightWarmer:
         return [pair for pair in self._pairs if not self._goldens[pair].settled]
 
     async def _poll_goldens(self) -> None:
-        """Poll the baking goldens until all settle, none has settled for
-        ``golden_timeout``, or the run is cancelled."""
-        sem = asyncio.Semaphore(self.ensure_width)
+        """Poll the baking goldens until all settle, time out, or the run is cancelled."""
+        sem = asyncio.Semaphore(self._golden_poll_width)
         poll_started = time.monotonic()
         self._progress = poll_started
 
@@ -931,7 +929,7 @@ class PreflightWarmer:
                                     image=pair[1],
                                     base_template=pair[0] or "",
                                     state="pending",
-                                    error=f"golden still pending after {self.golden_timeout:g}s without progress",
+                                    error=f"golden still pending after {self.golden_timeout:g}s",
                                 ),
                                 False,
                             )
@@ -1104,7 +1102,7 @@ class PreflightWarmer:
         the coverage. A call the control plane cuts off (``UNAVAILABLE``,
         ``DEADLINE_EXCEEDED``, ``UNKNOWN``, ``INTERNAL``, ``ABORTED``) is
         repeated with a backoff for up to ``probe_timeout`` (or the default
-        retry window when ``probe_timeout`` is ``None``) and
+        retry window when ``probe_timeout`` is ``None`` or ``0``) and
         ``_MAX_WARM_ATTEMPTS`` attempts, unless its stream showed every node
         already; each attempt sends its own run id (when ``run_id`` is set), so
         the probes of a broken call that an api server restart left behind never
@@ -1219,7 +1217,7 @@ class PreflightWarmer:
                 if give_up is None:
                     window = (
                         self.probe_timeout
-                        if self.probe_timeout is not None
+                        if self.probe_timeout is not None and self.probe_timeout > 0
                         else _DEFAULT_RETRY_WINDOW_S
                     )
                     give_up = now + window
