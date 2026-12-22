@@ -4,9 +4,9 @@ Status: proposal, 2026-12-07, checked against `main` at `27f4031` and Substrate 
 criteria are rows `RS-1` to `RS-47` of [acceptance-criteria.md](./acceptance-criteria.md): `RS-1`,
 `RS-2` and `RS-46` are met by #129; `RS-3` to `RS-17`, `RS-28` and `RS-39` are met by #203; `RS-18`
 to `RS-27`, `RS-40`, `RS-41` and `RS-45` are met by #204; `RS-29`, `RS-38` and `RS-42` are met by
-#203 (Go) and #204 (Python); `RS-30` to `RS-32` are met by #213; the other rows are open. Decisions
-`RS-A` to `RS-I` are proposals until the review, and `RS-J` is decided. Issue: the "Resumable exec
-streams" item of the production-readiness issue #44.
+#203 (Go) and #204 (Python); `RS-30` to `RS-32` are met by #213; `RS-37` is met by #342; the other
+rows are open. Decisions `RS-A` to `RS-I` are proposals until the review, and `RS-J` is decided.
+Issue: the "Resumable exec streams" item of the production-readiness issue #44.
 
 ## Goal
 
