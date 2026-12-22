@@ -1739,6 +1739,14 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Fixed
 
+- `ate-env-rl` (`SandboxHandle`): in benchmark modes (`ENV_BENCH_MODE=measure` or `trace`),
+  fleet-acquired handles now run a `true` readiness probe (shared across concurrent `exec_async`
+  callers on the same handle) before recording `ttfi` and `ready_to_first_command` on the first
+  `exec` / `exec_async`, so the server-side boot/wake wait is captured in
+  `ate_env_client_ttfi_seconds` (and trace-derived `ttfi`) instead of inflating the first
+  command's `exec` latency. Probe time is subtracted from the command's timeout budget, and probe
+  failures or timeouts are reported through the standard `exec` error telemetry path; production
+  (`off`) mode is unchanged (#18).
 - `ate-env-guest`: the stop of a sidecar no longer waits the 5 s grace and then sends `SIGKILL` when
   the only processes left in the sidecar's process group are zombies. On Linux, signal 0 still
   reaches such a group. It exists when the guest is not PID 1 and PID 1 does not reap, as in a

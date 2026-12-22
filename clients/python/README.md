@@ -1576,13 +1576,20 @@ recording, even for a later fleet with `enable_metrics=False`. The fleet records
 records `ate_env_client_faults_total` (`operation, tier, category`, lazily
 registered on first fault observation across the 14 classified client and handle
 operations) alongside `ate_env_client_{acquire,exec,suspend,warm_claim,release}_seconds`
-(`warm_claim` is the time to validate a warm claim; the resume itself
-happens on the first guest request, so it lands in the first `exec`).
+(`warm_claim` is the time to validate a warm claim; the resume itself happens on the
+first guest request, so it lands in the first `exec` when `ENV_BENCH_MODE=off`, or in
+`ttfi` and `ready_to_first_command` when `ENV_BENCH_MODE` is `measure` or `trace`).
 Each `SandboxHandle` also records, with `status` and `source` labels,
 `ate_env_client_ttfi_seconds` (time to first instruction: from the ask for a
-sandbox, before any slot wait, to the first command being issued; the boot or
-wake wait the server performs inside that first call is not included, see
-`ate_env_api_create_to_ready_seconds` for it), and
+sandbox, before any slot wait, to the first command being issued; when
+`ENV_BENCH_MODE` is `measure` or `trace`, `SandboxHandle` runs a `true`
+readiness probe (shared across concurrent `exec_async` callers on the same
+handle) before recording `ttfi` and `ready_to_first_command` so both
+include the server-side boot/wake wait instead of the first `exec`, plus one
+`true` round trip even on an already-awake sandbox; in `off` mode no extra
+probe runs and `ate_env_api_create_to_ready_seconds` sizes that wait; the Go
+client in `clients/go/env.go` runs no probe, so Python and Go `ttfi` differ in
+bench modes), and
 `ate_env_client_{grade,read_file,write_file}_seconds` for those operations.
 A command counts as grading only when `exec(..., phase="grade")` says so. The
 R2E-Gym adapter tags the commands of `compute_reward`, `SweBenchAdapter` tags

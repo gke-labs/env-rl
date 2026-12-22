@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import threading
 import time
@@ -21,7 +22,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any
+from typing import Any, NoReturn
 
 from .backend.base import BackendDriver
 from .errors import (
@@ -34,6 +35,7 @@ from .runtime.base import RuntimeGuestHook
 from .telemetry import metrics
 from .telemetry.trace_recorder import (
     annotate_span,
+    bench_mode,
     handle_exec_span,
     in_handle_span,
     normalize_command_list,
@@ -77,6 +79,13 @@ def _record_handle_fault(
 
 
 @dataclass
+class _ReadyProbeState:
+    task: asyncio.Task[ExecResult]
+    deadline: float
+    waiters: int = 0
+
+
+@dataclass
 class SandboxHandle:
     """Unified handle to a claimed sandbox bound to a specific task.
 
@@ -91,9 +100,13 @@ class SandboxHandle:
     operations in ``ate_env_client.exec`` / ``.write_file`` / ``.read_file``
     spans. Each carries ``ate.actor.name`` and ``ate_env.run_id``, so one
     run's step-level spans are selectable without walking parents. The first
-    exec on a handle also carries ``ate_env.first_command=true``: it holds the
-    wake and readiness wait, and ends the time-to-first-command window that
-    starts with ``ate_env_client.acquire``.
+    exec on a handle also carries ``ate_env.first_command=true`` and ends the
+    time-to-first-command window that starts with ``ate_env_client.acquire``:
+    in ``ENV_BENCH_MODE=off`` (default) it holds the wake and readiness wait;
+    in ``measure`` and ``trace`` modes on a fleet handle, a ``true`` readiness
+    probe runs first so the wake wait lands in ``ttfi`` and
+    ``ready_to_first_command`` (adding one ``true`` round trip to ``ttfi``
+    even on an already-awake sandbox).
     """
 
     sandbox_id: str
@@ -112,6 +125,14 @@ class SandboxHandle:
     # than one that merely repeats ready_to_first_command.
     _acquire_started_at: float | None = field(default=None, repr=False, compare=False)
     _first_command_started: bool = field(default=False, init=False, repr=False, compare=False)
+    _first_command_span_emitted: bool = field(default=False, init=False, repr=False, compare=False)
+    _first_command_lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False, compare=False
+    )
+    _ready_probe_done: bool = field(default=False, init=False, repr=False, compare=False)
+    _ready_probe_state: _ReadyProbeState | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     _on_release: Any = field(default=None, repr=False, compare=False)
     # _released: a release or recycle succeeded. _releasing: one is running.
     _released: bool = field(default=False, init=False, repr=False, compare=False)
@@ -157,19 +178,305 @@ class SandboxHandle:
             "ate_env.run_id": self.run_id or None,
         }
 
+    def _needs_ready_probe(self) -> bool:
+        return (
+            not self._first_command_started
+            and not self._ready_probe_done
+            and self._acquire_started_at is not None
+            and bench_mode() in ("measure", "trace")
+        )
+
+    def _claim_first_command_span(self) -> bool:
+        """Claim ``ate_env.first_command=true`` once per handle (AC-3 single-span rule)."""
+        with self._first_command_lock:
+            if self._first_command_span_emitted:
+                return False
+            self._first_command_span_emitted = True
+            return True
+
+    def _record_probe_exception(
+        self,
+        command: str | list[str],
+        exec_phase: str | None,
+        fault_phase: str,
+        exc: BaseException,
+        started: float,
+        start_time_ns: int,
+    ) -> NoReturn:
+        """Record a raised readiness-probe error through the same telemetry path as a failed exec."""
+        self._note_guest_error(exc)
+        elapsed = max(0.0, time.monotonic() - started)
+        status = metrics.status_of(exc)
+        first = self._claim_first_command_span()
+        try:
+            with (
+                self._exec_span(command, first=first, start_time=start_time_ns) as span,
+                metrics.track_fault_operation("exec") as outer_exec,
+            ):
+                annotate_span(
+                    span,
+                    op="exec",
+                    env=self.sandbox_id,
+                    command=normalize_command_list(command, is_shell=True),
+                    instance=self.task.id if self.task else None,
+                    image=self.task.image if self.task else None,
+                    run_id=self.run_id,
+                    phase=exec_phase,
+                )
+                _record_handle_fault(span, "exec", exc, fault_phase, outer_op=outer_exec)
+                metrics.observe("exec", elapsed, status=status)
+                raise exc
+        finally:
+            self._record_exec_phases(exec_phase, started, status)
+
+    @staticmethod
+    def _coerce_probe_timeout_result(
+        probe_res: ExecResult | None, elapsed: float
+    ) -> ExecResult:
+        if probe_res is not None and probe_res.timed_out:
+            return probe_res
+        return ExecResult(
+            exit_code=None, stdout="", stderr="", duration_s=elapsed, timed_out=True
+        )
+
+    def _handle_probe_timeout(
+        self,
+        command: str | list[str],
+        exec_phase: str | None,
+        fault_phase: str,
+        timeout_s: float,
+        check: bool,
+        started: float,
+        start_time_ns: int,
+        probe_res: ExecResult | None = None,
+    ) -> ExecResult:
+        """Record a timed-out readiness probe; raise after span exit when check=True."""
+        elapsed = max(0.0, time.monotonic() - started)
+        res = self._coerce_probe_timeout_result(probe_res, elapsed)
+        first = self._claim_first_command_span()
+        phase_status = self._exec_status(res, check)
+        metric_status = "error" if check else "ok"
+        err = self._probe_timeout_error(command, timeout_s, res) if check else None
+        try:
+            with (
+                self._exec_span(command, first=first, start_time=start_time_ns) as span,
+                metrics.track_fault_operation("exec") as outer_exec,
+            ):
+                annotate_span(
+                    span,
+                    op="exec",
+                    env=self.sandbox_id,
+                    command=normalize_command_list(command, is_shell=True),
+                    instance=self.task.id if self.task else None,
+                    image=self.task.image if self.task else None,
+                    run_id=self.run_id,
+                    phase=exec_phase,
+                )
+                self._exec_result_attrs(span, res, check=check)
+                if err is not None:
+                    _record_handle_fault(span, "exec", err, fault_phase, outer_op=outer_exec)
+                metrics.observe("exec", elapsed, status=metric_status)
+        finally:
+            self._record_exec_phases(exec_phase, started, phase_status)
+        if err is not None:
+            raise err
+        return res
+
+    @staticmethod
+    def _probe_timeout_error(
+        command: str | list[str], to_s: float, res: ExecResult
+    ) -> CommandTimeoutError:
+        return CommandTimeoutError(
+            f"Command '{command}' timed out after {to_s:g}s (during readiness probe):\n"
+            f"STDOUT: {res.stdout}\nSTDERR: {res.stderr}",
+            result=res,
+        )
+
+    def _ensure_ready_for_ttfi(
+        self,
+        command: str | list[str],
+        exec_phase: str | None,
+        fault_phase: str,
+        timeout_s: float,
+        *,
+        check: bool = True,
+    ) -> tuple[float, ExecResult | None]:
+        """Issue a trivial readiness probe before the first command in bench modes (#18).
+
+        When ``ENV_BENCH_MODE`` is ``measure`` or ``trace`` and this handle came from
+        a fleet (``_acquire_started_at`` is set), running ``true`` before recording
+        ``ttfi`` establishes guest readiness so the server-side boot/wake wait lands
+        in ``ate_env_client_ttfi_seconds`` and ``ready_to_first_command`` instead of
+        inflating the first real command's ``exec`` latency.
+
+        Returns ``(remaining_timeout_s, None)`` when ready, or ``(0.0, timeout_res)``
+        when ``check=False`` and the probe timed out. Probe failures and ``check=True``
+        timeouts are recorded through the standard ``exec`` error telemetry path and
+        leave ``ttfi`` unrecorded.
+        """
+        if not self._needs_ready_probe():
+            return timeout_s, None
+        probe_t0 = time.monotonic()
+        probe_start_ns = time.time_ns()
+        token = in_handle_span.set(True)
+        try:
+            probe_res = self.runtime.exec("true", timeout_s=timeout_s)
+        except BaseException as exc:
+            self._record_probe_exception(
+                command, exec_phase, fault_phase, exc, probe_t0, probe_start_ns
+            )
+        finally:
+            in_handle_span.reset(token)
+
+        elapsed = max(0.0, time.monotonic() - probe_t0)
+        remaining = timeout_s - elapsed
+        if probe_res.timed_out or remaining <= 0:
+            return 0.0, self._handle_probe_timeout(
+                command,
+                exec_phase,
+                fault_phase,
+                timeout_s,
+                check,
+                probe_t0,
+                probe_start_ns,
+                probe_res=probe_res,
+            )
+        self._ready_probe_done = True
+        return remaining, None
+
+    async def _run_ready_probe_async(self, timeout_s: float) -> ExecResult:
+        token = in_handle_span.set(True)
+        try:
+            return await self.runtime.exec_async("true", timeout_s=timeout_s)
+        finally:
+            in_handle_span.reset(token)
+
+    async def _ensure_ready_for_ttfi_async(
+        self,
+        command: str | list[str],
+        exec_phase: str | None,
+        fault_phase: str,
+        timeout_s: float,
+        *,
+        check: bool = True,
+    ) -> tuple[float, ExecResult | None]:
+        """Async counterpart to ``_ensure_ready_for_ttfi`` (#18).
+
+        Concurrent first ``exec_async`` calls on the same handle share a single
+        in-flight ``true`` probe task so guest load is not multiplied. The shared
+        probe runs with at least ``default_timeout_s`` while each caller enforces
+        its own ``timeout_s`` budget via ``asyncio.wait_for``.
+        """
+        if not self._needs_ready_probe():
+            return timeout_s, None
+        probe_t0 = time.monotonic()
+        probe_start_ns = time.time_ns()
+        caller_deadline = probe_t0 + timeout_s
+
+        while True:
+            elapsed = max(0.0, time.monotonic() - probe_t0)
+            remaining = timeout_s - elapsed
+            if remaining <= 0:
+                return 0.0, self._handle_probe_timeout(
+                    command,
+                    exec_phase,
+                    fault_phase,
+                    timeout_s,
+                    check,
+                    probe_t0,
+                    probe_start_ns,
+                )
+
+            state = self._ready_probe_state
+            started_by_self = False
+            if state is None or state.task.done():
+                probe_timeout_s = max(remaining, self.default_timeout_s)
+                task = asyncio.create_task(self._run_ready_probe_async(probe_timeout_s))
+                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                state = _ReadyProbeState(
+                    task=task, deadline=time.monotonic() + probe_timeout_s
+                )
+                self._ready_probe_state = state
+                started_by_self = True
+
+            state.waiters += 1
+            try:
+                try:
+                    probe_res = await asyncio.wait_for(
+                        asyncio.shield(state.task), timeout=remaining
+                    )
+                except (TimeoutError, asyncio.TimeoutError):
+                    return 0.0, self._handle_probe_timeout(
+                        command,
+                        exec_phase,
+                        fault_phase,
+                        timeout_s,
+                        check,
+                        probe_t0,
+                        probe_start_ns,
+                    )
+                except BaseException as exc:
+                    if self._ready_probe_state is state and state.task.done():
+                        self._ready_probe_state = None
+                    self._record_probe_exception(
+                        command, exec_phase, fault_phase, exc, probe_t0, probe_start_ns
+                    )
+            finally:
+                state.waiters -= 1
+                if state.waiters == 0:
+                    if not state.task.done():
+                        state.task.cancel()
+                    if self._ready_probe_state is state:
+                        self._ready_probe_state = None
+
+            elapsed = max(0.0, time.monotonic() - probe_t0)
+            remaining = timeout_s - elapsed
+            if probe_res.timed_out:
+                if self._ready_probe_state is state:
+                    self._ready_probe_state = None
+                if not started_by_self and remaining > 0 and state.deadline < caller_deadline:
+                    continue
+                return 0.0, self._handle_probe_timeout(
+                    command,
+                    exec_phase,
+                    fault_phase,
+                    timeout_s,
+                    check,
+                    probe_t0,
+                    probe_start_ns,
+                    probe_res=probe_res,
+                )
+            if remaining <= 0:
+                return 0.0, self._handle_probe_timeout(
+                    command,
+                    exec_phase,
+                    fault_phase,
+                    timeout_s,
+                    check,
+                    probe_t0,
+                    probe_start_ns,
+                )
+            self._ready_probe_done = True
+            return remaining, None
+
     def _note_first_command(self) -> bool:
         """Mark the first command and record its wait metrics.
 
         ``ttfi`` (time to first instruction) runs from the ask for a sandbox
-        to the moment the first command is issued. The boot or wake wait that
-        ate-env-api performs inside that first call is not visible here, so
-        ``ttfi`` understates the time until the instruction actually runs by
-        up to the first command's round trip; the server's
+        to the moment the first command is issued. When ``ENV_BENCH_MODE`` is
+        ``measure`` or ``trace``, ``_ensure_ready_for_ttfi`` runs a trivial
+        ``true`` probe beforehand so the boot/wake wait is included in ``ttfi``.
+        In normal (``off``) mode no extra probe runs and the server's
         ``ate_env_api_create_to_ready_seconds`` sizes that wait.
         """
-        first = not self._first_command_started
-        if first:
-            self._first_command_started = True
+        with self._first_command_lock:
+            record_metrics = not self._first_command_started
+            if record_metrics:
+                self._first_command_started = True
+            first_span = not self._first_command_span_emitted
+            if first_span:
+                self._first_command_span_emitted = True
+        if record_metrics:
             now = time.monotonic()
             metrics.observe_subphase(
                 "ready_to_first_command",
@@ -184,7 +491,7 @@ class SandboxHandle:
                     status="ok",
                     source=self.claim_source,
                 )
-        return first
+        return first_span
 
     @staticmethod
     def _exec_status(res: ExecResult, check: bool) -> str:
@@ -217,7 +524,9 @@ class SandboxHandle:
             )
         return None
 
-    def _exec_span(self, command: str | list[str], *, first: bool) -> Any:
+    def _exec_span(
+        self, command: str | list[str], *, first: bool, start_time: int | None = None
+    ) -> Any:
         if not self.tracer:
             return nullcontext()
         return start_span(
@@ -228,6 +537,7 @@ class SandboxHandle:
                 "ate_env.command.executable": executable_attr(command),
                 "ate_env.first_command": True if first else None,
             },
+            start_time=start_time,
         )
 
     def _file_span(self, op: str, path: str, content: bytes | str | None = None) -> Any:
@@ -280,13 +590,18 @@ class SandboxHandle:
         ``""`` opts out.
         Returns ExecResult.
         """
-        first = self._note_first_command()
         to_s = self.default_timeout_s if timeout_s is None else timeout_s
         exec_phase = self._exec_phase(command, phase)
+        fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
+        to_s, probe_timeout_res = self._ensure_ready_for_ttfi(
+            command, exec_phase, fault_phase, to_s, check=check
+        )
+        if probe_timeout_res is not None:
+            return probe_timeout_res
+        first = self._note_first_command()
         token = in_handle_span.set(True)
         cmd_t0 = time.monotonic()
         status = "ok"
-        fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
         result_err: CommandExecutionError | None = None
         try:
             with (
@@ -340,13 +655,18 @@ class SandboxHandle:
         phase: str | None = None,
     ) -> ExecResult:
         """Asynchronously execute command inside the sandbox; see ``exec``."""
-        first = self._note_first_command()
         to_s = self.default_timeout_s if timeout_s is None else timeout_s
         exec_phase = self._exec_phase(command, phase)
+        fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
+        to_s, probe_timeout_res = await self._ensure_ready_for_ttfi_async(
+            command, exec_phase, fault_phase, to_s, check=check
+        )
+        if probe_timeout_res is not None:
+            return probe_timeout_res
+        first = self._note_first_command()
         token = in_handle_span.set(True)
         cmd_t0 = time.monotonic()
         status = "ok"
-        fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
         result_err: CommandExecutionError | None = None
         try:
             with (

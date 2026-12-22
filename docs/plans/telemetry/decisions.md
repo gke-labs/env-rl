@@ -138,8 +138,12 @@ Append-only. Each entry: date, who, what, why.
   too. `Client.create_environment` has no `ate_env.run_id` attribute: inside a fleet task the trace
   recorder takes the run id from `task_context` for its JSONL event, not for the OTel span.
 - 2026-10-22, recorded from #93: the first exec started on each acquired sandbox carries
-  `ate_env.first_command=true`. It holds the wake and readiness wait and ends the time to first
-  command window, which `ate_env_client_ready_to_first_command_seconds` also records.
+  `ate_env.first_command=true`. In `ENV_BENCH_MODE=off` it holds the wake and readiness wait and
+  ends the time to first command window, which `ate_env_client_ready_to_first_command_seconds` also
+  records; in `ENV_BENCH_MODE=measure|trace` (#18, #313), a fleet `SandboxHandle` runs a `true`
+  readiness probe (shared across concurrent `exec_async` callers on the same handle) beforehand so
+  the wake wait lands in `ttfi` and `ready_to_first_command` (adding one `true` round trip even on
+  an awake sandbox) rather than the first `exec`.
 - 2026-10-23, spec author: AC-9. A Dafny model of `repo_family` (not in the repository) failed the
   property "`other` only on overflow" with a repo literally named `other`: it got the overflow
   label, so dashboards could not tell the two apart, and it used a registry slot although reserved
