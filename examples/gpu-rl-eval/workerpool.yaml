@@ -31,6 +31,11 @@ metadata:
   namespace: ${NAMESPACE}
   labels:
     ate-env/workerpool: ${WORKERPOOL}
+    # Substrate builds with GPU placement opt-in (gke-labs/substrate-rl#61)
+    # give a GPU worker only to actors whose template names this key in its
+    # worker selector; a GPU pool without the label gets no actors. Older
+    # builds ignore it. register-templates.sh adds the key to each template.
+    rl.ate.dev/nvidia-gpu: "true"
 spec:
   replicas: 1
   workerImage: ${WORKER_IMAGE}

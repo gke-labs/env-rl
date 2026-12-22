@@ -408,6 +408,65 @@ def patch_template_snapshot_config(yaml_text: str) -> str:
     return "".join(out)
 
 
+GPU_SELECTOR_KEY = "rl.ate.dev/nvidia-gpu"
+
+
+def add_gpu_worker_selector(yaml_text: str) -> str:
+    """Add rl.ate.dev/nvidia-gpu: "true" to the top-level workerSelector.matchLabels.
+
+    Substrate builds with GPU placement opt-in (gke-labs/substrate-rl#61) give
+    a GPU worker only to actors whose worker selector names this key. Leaves
+    the input unchanged when the key is already "true". Raises ValueError when
+    the template has no block-style workerSelector.matchLabels with at least
+    one label, or when the key has another value.
+    """
+    lines = yaml_text.splitlines(keepends=True)
+    in_selector = False
+    in_match = False
+    match_indent: int | None = None
+    label_indent: int | None = None
+    insert_at: int | None = None
+    for i, line in enumerate(lines):
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        content = stripped.rstrip("\r\n")
+        if not content.strip() or content.startswith("#"):
+            continue
+        if indent == 0:
+            if in_selector:
+                break
+            in_selector = content == "workerSelector:"
+            continue
+        if not in_selector:
+            continue
+        if match_indent is None or indent <= match_indent:
+            if in_match:
+                break
+            if content == "matchLabels:":
+                in_match = True
+                match_indent = indent
+            continue
+        if label_indent is None:
+            label_indent = indent
+        if indent != label_indent:
+            continue
+        key, sep, value = content.partition(":")
+        if not sep:
+            raise ValueError(f"unexpected matchLabels entry {content!r}")
+        if key.strip().strip("\"'") == GPU_SELECTOR_KEY:
+            if value.strip().strip("\"'") != "true":
+                raise ValueError(f"{GPU_SELECTOR_KEY} is already set to {value.strip()!r}")
+            return yaml_text
+        insert_at = i
+    if insert_at is None or label_indent is None:
+        raise ValueError("expected a workerSelector.matchLabels block with at least one label")
+    eol = "\r\n" if lines[insert_at].endswith("\r\n") else "\n"
+    if not lines[insert_at].endswith(("\n", "\r\n")):
+        lines[insert_at] += eol
+    lines.insert(insert_at + 1, f'{" " * label_indent}{GPU_SELECTOR_KEY}: "true"{eol}')
+    return "".join(lines)
+
+
 def write_results(path: Path | None, results: dict[str, Any]) -> None:
     """Write JSON results atomically when an output path was provided.
 
@@ -432,6 +491,7 @@ def write_results(path: Path | None, results: dict[str, Any]) -> None:
 def main_patch_template(stdin: Any = None, stdout: Any = None, stderr: Any = None) -> int:
     """Stdlib-only entry point used by register-templates.sh.
 
+    Switches snapshotConfig to ROOTFS and opts the template in to GPU workers.
     Prints a one-line error instead of a traceback when the input is not a
     rendered ActorTemplate (for example, when ate-env failed and wrote nothing).
     """
@@ -439,10 +499,16 @@ def main_patch_template(stdin: Any = None, stdout: Any = None, stderr: Any = Non
     stdout = stdout or sys.stdout
     stderr = stderr or sys.stderr
     try:
-        stdout.write(patch_template_snapshot_config(stdin.read()))
+        patched = patch_template_snapshot_config(stdin.read())
     except ValueError as exc:
         stderr.write(f"error: cannot patch ActorTemplate snapshotConfig: {exc}\n")
         return 1
+    try:
+        patched = add_gpu_worker_selector(patched)
+    except ValueError as exc:
+        stderr.write(f"error: cannot add {GPU_SELECTOR_KEY} to the ActorTemplate workerSelector: {exc}\n")
+        return 1
+    stdout.write(patched)
     return 0
 
 

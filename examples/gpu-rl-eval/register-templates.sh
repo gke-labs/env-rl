@@ -17,7 +17,10 @@
 #
 # Sets snapshotConfig.preferredFidelity to SNAPSHOT_FIDELITY_ROOTFS and
 # disables golden snapshots until `ate-env manifest template` exposes flags for
-# them (https://github.com/gke-labs/env-rl/issues/216).
+# them (https://github.com/gke-labs/env-rl/issues/216). Adds the reserved key
+# rl.ate.dev/nvidia-gpu to workerSelector.matchLabels, which Substrate builds
+# with GPU placement opt-in (gke-labs/substrate-rl#61) require for an actor to
+# land on a GPU worker; workerpool.yaml carries the matching pool label.
 #
 # Required (at least one):
 #   RSI_IMAGE         digest-pinned RSI-bench tasks/improve-pdhg image
