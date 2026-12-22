@@ -790,3 +790,175 @@ func TestRunStreamHeaderlessFailureAfterWindowCounts(t *testing.T) {
 		t.Fatalf("%d output requests, want %d", len(reqs), env.OutputAttempts)
 	}
 }
+
+// reconnectCalls follows process p1 of f with a window of window and
+// returns the number of output requests f had seen at each reconnected
+// call, the stdout written before each call, and the follow's error.
+func reconnectCalls(t *testing.T, f *fakeProcesses, window time.Duration) (reqsAt []int, stdoutAt []string, err error) {
+	t.Helper()
+	c := newFakeProcessClient(t, f, env.ClientOptions{})
+	if window > 0 {
+		env.SetOutputWindowForTest(c, window)
+	}
+	var stdout, stderr strings.Builder
+	_, _, err = env.FollowOutputForTest(t.Context(), c.Env("ate-env", "e1").Process("p1"), &stdout, &stderr, func() {
+		_, reqs := f.snapshot()
+		reqsAt = append(reqsAt, len(reqs))
+		stdoutAt = append(stdoutAt, stdout.String())
+	})
+	return reqsAt, stdoutAt, err
+}
+
+// The follow calls its reconnected hook once for each stream reopened
+// after a failure, when that stream's response headers arrive, before any
+// message. A first open, a failed reopen without headers and a reopen
+// after a window end do not call it.
+func TestFollowOutputReconnectedOnHeaders(t *testing.T) {
+	held := outputAttempt{End: outputEnd{Hold: true, Header: true}}
+	headerThenFail := outputAttempt{End: outputEnd{Header: true, Code: codes.Unavailable, Message: "cut after headers"}}
+	for _, tc := range []struct {
+		name   string
+		window time.Duration
+		script []outputAttempt
+		want   []int
+	}{
+		{"first open", 0, []outputAttempt{exitWith("a", 0)}, nil},
+		{"window ends", 50 * time.Millisecond, []outputAttempt{held, held, exitWith("a", 0)}, nil},
+		{"headers after a failure", 50 * time.Millisecond, []outputAttempt{{End: unavailable}, held, exitWith("a", 0)}, []int{2}},
+		{"headers then failure", 0, []outputAttempt{{End: unavailable}, headerThenFail, exitWith("a", 0)}, []int{2, 3}},
+		{"failed reopen", 0, []outputAttempt{{End: unavailable}, {End: unavailable}, exitWith("a", 0)}, []int{3}},
+		{"eof reopen", 0, []outputAttempt{{End: outputEnd{EOF: true}}, exitWith("a", 0)}, []int{2}},
+		{"each failure", 0, []outputAttempt{stdoutThen("a", unavailable), stdoutThen("b", unavailable), exitWith("c", 0)}, []int{2, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _, err := reconnectCalls(t, &fakeProcesses{script: tc.script}, tc.window)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Fatalf("reconnected at output requests %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A reopened stream that delivers messages calls the hook once, before the
+// first of them is written.
+func TestFollowOutputReconnectedOncePerStream(t *testing.T) {
+	f := &fakeProcesses{script: []outputAttempt{
+		stdoutThen("a", unavailable),
+		{Messages: []outputMessage{{Stdout: str("b")}, {Stdout: str("c")}, {ExitCode: code(0)}}, End: outputEnd{EOF: true}},
+	}}
+	_, stdoutAt, err := reconnectCalls(t, f, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(stdoutAt) != "[a]" {
+		t.Fatalf("stdout at each reconnected call %q, want one call after \"a\"", stdoutAt)
+	}
+}
+
+// errWriter fails every write with err.
+type errWriter struct{ err error }
+
+func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
+
+// failAfterWriter succeeds for the first ok writes and fails each write after.
+type failAfterWriter struct {
+	ok  int
+	err error
+}
+
+func (w *failAfterWriter) Write(p []byte) (int, error) {
+	if w.ok > 0 {
+		w.ok--
+		return len(p), nil
+	}
+	return 0, w.err
+}
+
+// An error from writing stdout or stderr ends the follow with that error,
+// without a reopen.
+func TestFollowOutputWriteErrorStops(t *testing.T) {
+	errWrite := errors.New("write failed")
+	for _, tc := range []struct {
+		name           string
+		script         []outputAttempt
+		stdout, stderr io.Writer
+		wantReqs       int
+		wantResumes    int
+	}{
+		{
+			name:     "stdout",
+			script:   []outputAttempt{{Messages: []outputMessage{{Stdout: str("a")}}, End: unavailable}, exitWith("b", 0)},
+			stdout:   errWriter{errWrite},
+			stderr:   io.Discard,
+			wantReqs: 1,
+		},
+		{
+			name:     "stderr",
+			script:   []outputAttempt{{Messages: []outputMessage{{Stderr: str("e")}}, End: unavailable}, exitWith("b", 0)},
+			stdout:   io.Discard,
+			stderr:   errWriter{errWrite},
+			wantReqs: 1,
+		},
+		{
+			name:        "after reopen",
+			script:      []outputAttempt{stdoutThen("a", unavailable), stdoutThen("b", unavailable), exitWith("c", 0)},
+			stdout:      &failAfterWriter{ok: 1, err: errWrite},
+			stderr:      io.Discard,
+			wantReqs:    2,
+			wantResumes: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeProcesses{script: tc.script}
+			c := newFakeProcessClient(t, f, env.ClientOptions{})
+			_, resumes, err := env.FollowOutputForTest(t.Context(), c.Env("ate-env", "e1").Process("p1"), tc.stdout, tc.stderr, nil)
+			if !errors.Is(err, errWrite) {
+				t.Fatalf("follow = %v, want %v", err, errWrite)
+			}
+			if _, reqs := f.snapshot(); len(reqs) != tc.wantReqs || resumes != tc.wantResumes {
+				t.Fatalf("%d output requests and %d resumes, want %d and %d", len(reqs), resumes, tc.wantReqs, tc.wantResumes)
+			}
+		})
+	}
+}
+
+// A nil stdout or stderr writer discards that stream's bytes while still
+// advancing its offset across a reopen.
+func TestFollowOutputNilWriters(t *testing.T) {
+	f := &fakeProcesses{script: []outputAttempt{
+		{Messages: []outputMessage{{Stdout: str("ab")}, {Stderr: str("xyz")}}, End: unavailable},
+		{Messages: []outputMessage{{Stdout: str("c")}, {Stderr: str("w")}, {ExitCode: code(0)}}, End: outputEnd{EOF: true}},
+	}}
+	c := newFakeProcessClient(t, f, env.ClientOptions{})
+	var stdout strings.Builder
+	exit, resumes, err := env.FollowOutputForTest(t.Context(), c.Env("ate-env", "e1").Process("p1"), &stdout, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exit == nil || exit.GetExitCode() != 0 || resumes != 1 || stdout.String() != "abc" {
+		t.Fatalf("exit=%v resumes=%d stdout=%q, want code 0, 1 resume, \"abc\"", exit, resumes, stdout.String())
+	}
+	_, reqs := f.snapshot()
+	if len(reqs) != 2 || reqs[1].GetStdoutOffset() != 2 || reqs[1].GetStderrOffset() != 3 {
+		t.Fatalf("reopen offsets = (%d, %d) across %d requests, want (2, 3) across 2", reqs[1].GetStdoutOffset(), reqs[1].GetStderrOffset(), len(reqs))
+	}
+
+	f2 := &fakeProcesses{script: []outputAttempt{
+		{Messages: []outputMessage{{Stdout: str("ab")}, {Stderr: str("xy")}}, End: unavailable},
+		{Messages: []outputMessage{{Stderr: str("z")}, {ExitCode: code(0)}}, End: outputEnd{EOF: true}},
+	}}
+	c2 := newFakeProcessClient(t, f2, env.ClientOptions{})
+	var stderr strings.Builder
+	if _, _, err := env.FollowOutputForTest(t.Context(), c2.Env("ate-env", "e1").Process("p1"), nil, &stderr, nil); err != nil {
+		t.Fatal(err)
+	}
+	if stderr.String() != "xyz" {
+		t.Fatalf("stderr = %q, want \"xyz\"", stderr.String())
+	}
+	if _, reqs := f2.snapshot(); len(reqs) != 2 || reqs[1].GetStdoutOffset() != 2 || reqs[1].GetStderrOffset() != 2 {
+		t.Fatalf("reopen offsets = (%d, %d), want (2, 2)", reqs[1].GetStdoutOffset(), reqs[1].GetStderrOffset())
+	}
+}

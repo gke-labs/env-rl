@@ -80,7 +80,7 @@ func (e *Env) FindProcess(ctx context.Context, id string) (*ateenvv1alpha.Proces
 // transient failure, as Run does. If the guest no longer has the process,
 // it returns a *ProcessLostError. When ctx ends, it returns ctx.Err().
 func (p *Process) Wait(ctx context.Context) (*ateenvv1alpha.Process, error) {
-	var out followedOutput
+	out := followedOutput{stdout: io.Discard, stderr: io.Discard}
 	if err := p.followOutput(ctx, true, math.MaxInt64, &out); err != nil {
 		return nil, err
 	}

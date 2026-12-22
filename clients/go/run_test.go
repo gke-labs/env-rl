@@ -217,6 +217,11 @@ func (f *fakeProcesses) playScript(req *ateenvv1alpha.StreamProcessOutputRequest
 		f.mu.Unlock()
 		return status.FromContextError(ctx.Err()).Err()
 	case end.Code != codes.OK:
+		if end.Header {
+			if err := stream.SendHeader(nil); err != nil {
+				return err
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return status.FromContextError(ctx.Err()).Err()

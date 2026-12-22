@@ -15,7 +15,6 @@
 package env
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -46,9 +45,17 @@ const (
 // exit message.
 var errStreamEnded = errors.New("env: output stream ended before the process exited")
 
-// followedOutput is what followOutput received.
+// followedOutput is where followOutput writes what it receives.
 type followedOutput struct {
-	stdout, stderr bytes.Buffer
+	// stdout and stderr receive the bytes of each stream in order, each
+	// byte once. A nil writer discards that stream's bytes while still
+	// advancing its offset.
+	stdout, stderr io.Writer
+	// reconnected, when set, is called on the follow's goroutine after a
+	// stream reopened following a failure delivers its response headers
+	// or its first message, at most once per such stream. It must not
+	// block: it runs before Recv while the stream's window timer ticks.
+	reconnected func()
 	// exit is the exit message, and exited the time it arrived. A read
 	// without follow that ends without one leaves exit nil.
 	exit   *ateenvv1alpha.Process
@@ -65,7 +72,8 @@ type followedOutput struct {
 // message, with the poll bounds as backoff. It ends a follow stream itself
 // once the window has passed and the response headers have arrived, and
 // reopens it at once. A message or a window end resets the count and the
-// backoff.
+// backoff. An error from writing to out.stdout or out.stderr ends the
+// follow without a reopen and is returned as is.
 func (p *Process) followOutput(ctx context.Context, follow bool, offset int64, out *followedOutput) error {
 	c := p.env.client
 	minWait, maxWait := c.pollBounds()
@@ -73,18 +81,31 @@ func (p *Process) followOutput(ctx context.Context, follow bool, offset int64, o
 	if window <= 0 {
 		window = defaultOutputWindow
 	}
+	stdout, stderr := out.stdout, out.stderr
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
 	req := &ateenvv1alpha.StreamProcessOutputRequest{Follow: follow, StdoutOffset: offset, StderrOffset: offset}
 	var received int64
+	var writeErr error
 	failed, wait := 0, minWait
+	var onHeaders func()
 	for {
-		progress, windowEnded, err := p.outputAttempt(ctx, req, window, func(msg *ateenvv1alpha.ProcessOutput) bool {
+		progress, windowEnded, err := p.outputAttempt(ctx, req, window, onHeaders, func(msg *ateenvv1alpha.ProcessOutput) bool {
 			switch o := msg.GetOutput().(type) {
 			case *ateenvv1alpha.ProcessOutput_Stdout:
-				out.stdout.Write(o.Stdout)
+				if _, writeErr = stdout.Write(o.Stdout); writeErr != nil {
+					return true
+				}
 				req.StdoutOffset = addOffset(req.StdoutOffset, len(o.Stdout))
 				received = addOffset(received, len(o.Stdout))
 			case *ateenvv1alpha.ProcessOutput_Stderr:
-				out.stderr.Write(o.Stderr)
+				if _, writeErr = stderr.Write(o.Stderr); writeErr != nil {
+					return true
+				}
 				req.StderrOffset = addOffset(req.StderrOffset, len(o.Stderr))
 				received = addOffset(received, len(o.Stderr))
 			case *ateenvv1alpha.ProcessOutput_Exit:
@@ -93,7 +114,10 @@ func (p *Process) followOutput(ctx context.Context, follow bool, offset int64, o
 			}
 			return false
 		})
+		onHeaders = nil
 		switch {
+		case writeErr != nil:
+			return writeErr
 		case out.exit != nil:
 			return nil
 		case err == nil && !follow:
@@ -116,6 +140,7 @@ func (p *Process) followOutput(ctx context.Context, follow bool, offset int64, o
 			return fmt.Errorf("%w (process %s: %d output stream attempts in a row delivered nothing)", err, p.id, failed)
 		}
 		out.resumes++
+		onHeaders = out.reconnected
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -126,12 +151,13 @@ func (p *Process) followOutput(ctx context.Context, follow bool, offset int64, o
 }
 
 // outputAttempt opens one StreamProcessOutput and passes each message to
-// onMsg until onMsg reports the exit, the stream ends or it fails. It
-// reports whether a message arrived. A follow stream that is still open
-// once window has passed since the open and its response headers have
-// arrived is ended by the client, and windowEnded is then true when Recv
-// fails with that cancel.
-func (p *Process) outputAttempt(ctx context.Context, req *ateenvv1alpha.StreamProcessOutputRequest, window time.Duration, onMsg func(*ateenvv1alpha.ProcessOutput) bool) (progress, windowEnded bool, err error) {
+// onMsg until onMsg returns true, the stream ends or it fails. It reports
+// whether a message arrived. A non-nil onHeaders is called at most once,
+// when the response headers or the first message arrive. A follow stream
+// that is still open once window has passed since the open and its
+// response headers have arrived is ended by the client, and windowEnded is
+// then true when Recv fails with that cancel.
+func (p *Process) outputAttempt(ctx context.Context, req *ateenvv1alpha.StreamProcessOutputRequest, window time.Duration, onHeaders func(), onMsg func(*ateenvv1alpha.ProcessOutput) bool) (progress, windowEnded bool, err error) {
 	actx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream, err := p.Output(actx, req)
@@ -139,10 +165,19 @@ func (p *Process) outputAttempt(ctx context.Context, req *ateenvv1alpha.StreamPr
 		return false, false, err
 	}
 	var ended atomic.Bool
+	var headersReady chan struct{}
+	var headersSignaled bool
+	signalHeaders := func() {
+		if headersReady != nil && !headersSignaled {
+			close(headersReady)
+			headersSignaled = true
+		}
+	}
 	if req.GetFollow() {
+		headersReady = make(chan struct{})
 		done := make(chan struct{})
-		defer close(done) // runs before cancel, which unblocks Header
-		go func() {
+		defer close(done)
+		go func(ready <-chan struct{}) {
 			timer := time.NewTimer(window)
 			defer timer.Stop()
 			select {
@@ -152,14 +187,27 @@ func (p *Process) outputAttempt(ctx context.Context, req *ateenvv1alpha.StreamPr
 			}
 			// Never before the headers: until they arrive, ate-env-api
 			// may still wait for a wake that belongs to this attempt.
-			// Header returns nil metadata and no error for a stream
-			// that failed without headers, which is a failure that
-			// counts against the budget.
-			if md, err := stream.Header(); err == nil && md != nil {
+			select {
+			case <-done:
+				return
+			case <-ready:
 				ended.Store(true)
 				cancel()
 			}
-		}()
+		}(headersReady)
+	}
+	if req.GetFollow() || onHeaders != nil {
+		// Call Header on the follow goroutine so stream.Header and
+		// stream.Recv never race. Header returns nil metadata and no
+		// error for a stream that fails before its headers, and Recv
+		// then reports that failure.
+		if md, err := stream.Header(); err == nil && md != nil {
+			if onHeaders != nil {
+				onHeaders()
+				onHeaders = nil
+			}
+			signalHeaders()
+		}
 	}
 	for {
 		msg, err := stream.Recv()
@@ -172,6 +220,13 @@ func (p *Process) outputAttempt(ctx context.Context, req *ateenvv1alpha.StreamPr
 			return progress, ended.Load() && ctx.Err() == nil && status.Code(err) == codes.Canceled, err
 		}
 		progress = true
+		// Fallback for a mock ClientStream whose Header returns nil
+		// metadata even though Recv delivers messages.
+		if onHeaders != nil {
+			onHeaders()
+			onHeaders = nil
+		}
+		signalHeaders()
 		if onMsg(msg) {
 			return progress, false, nil
 		}
