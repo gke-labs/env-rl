@@ -4,8 +4,8 @@ Status: proposal against `main` at `ca74b24f` and Substrate `v1.1.0`. Part 3 of 
 [caller-auth plan](./README.md). It answers open question 3 of
 [authentication.md](./authentication.md#open-questions). Rows `CA-60` to `CA-78` of
 [acceptance-criteria.md](./acceptance-criteria.md). Decisions `CA-T` to `CA-Z` are proposals until
-the review. P1 is implemented by #327 and P4 by #328. Issue: #44, the item "Per-principal port
-capabilities".
+the review. P1 is implemented by #327, P2 by #329 and P4 by #328. Issue: #44, the item
+"Per-principal port capabilities".
 
 ## Goal
 
