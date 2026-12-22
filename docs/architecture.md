@@ -284,7 +284,10 @@ Key non-obvious points:
   stream as offsets after `Unavailable`, `DeadlineExceeded`, `Internal`, `Aborted`, `Canceled`,
   `Unknown` or a follow stream without an exit message, at most 11 attempts in a row without a
   message, and end a follow stream themselves 4 minutes after the open, once its headers arrived,
-  below the router's five-minute route timeout. Each reopen is a new call, so it goes through
+  below the router's five-minute route timeout. `ate-env-api` sends the headers of
+  `StreamProcessOutput` once `guestSession` and the guest stream open succeed, so a stream of a
+  silent command gets them and its window. Under `-reactive-wake`, the `WF-11` replay of a first
+  read that fails with `Unavailable` wakes the environment after the headers. Each reopen is a new call, so it goes through
   `guestSession` and `ensureAwake` and wakes a suspended environment. A guest `NotFound` for the
   process returns `ProcessLostError` in both SDKs. The raw `Process.Output` and `Process.output()`
   streams do not resume.

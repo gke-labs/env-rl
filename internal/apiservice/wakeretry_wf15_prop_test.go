@@ -280,8 +280,9 @@ type wf15ServerStream[Res any] struct {
 	ctx context.Context
 }
 
-func (s *wf15ServerStream[Res]) Context() context.Context { return s.ctx }
-func (s *wf15ServerStream[Res]) Send(*Res) error          { return nil }
+func (s *wf15ServerStream[Res]) Context() context.Context     { return s.ctx }
+func (s *wf15ServerStream[Res]) Send(*Res) error              { return nil }
+func (s *wf15ServerStream[Res]) SendHeader(metadata.MD) error { return nil }
 
 type wf15ClientStreamingServer[Req, Res any] struct {
 	grpc.ServerStream

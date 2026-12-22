@@ -581,11 +581,12 @@ output has no gap and no repeated byte. It retries `UNAVAILABLE`,
 `DEADLINE_EXCEEDED`, `INTERNAL`, `ABORTED`, `CANCELLED` and `UNKNOWN` up
 to 11 attempts in a row that deliver no message, waiting 50 ms doubling
 to 2 s with ±20% jitter. It ends each stream itself 4 minutes after the
-open, once its response headers have arrived, and reopens it. Until
-`ate-env-api` sends response headers on open, a silent stream has no
-headers and no 4-minute window, so a silent
-command (or `Process.wait()`) fails after 11 route timeouts (55 minutes
-by default). It never resumes a `SandboxStartError` or a closed client,
+open, once its response headers have arrived, and reopens it.
+`ate-env-api` sends them once the guest stream opens. An `ate-env-api`
+from v0.3.0 or earlier sends them with the first message, so there a
+silent stream has no 4-minute window, and a silent command (or
+`Process.wait()`) fails after 11 route timeouts (55 minutes by default).
+It never resumes a `SandboxStartError` or a closed client,
 your cancel always propagates, and it never resends `StartProcess`. A
 reopen wakes a suspended environment, so cancel the call before you
 suspend on purpose, and bound it with `asyncio.timeout()`. If the guest
