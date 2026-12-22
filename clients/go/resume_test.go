@@ -438,9 +438,14 @@ func TestRunStreamWindowWaitsForHeaders(t *testing.T) {
 	if _, err := c.Env("ate-env", "e1").Run(t.Context(), env.ShellRequest{Command: "x"}); err != nil {
 		t.Fatal(err)
 	}
-	f.mu.Lock()
-	holds := append([]attemptHold(nil), f.holds...)
-	f.mu.Unlock()
+	// The fake records the hold once it sees the cancel, which can come
+	// after Run returns.
+	var holds []attemptHold
+	for deadline := time.Now().Add(5 * time.Second); len(holds) == 0 && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		f.mu.Lock()
+		holds = append([]attemptHold(nil), f.holds...)
+		f.mu.Unlock()
+	}
 	if len(holds) != 1 || holds[0].endedBeforeHeader {
 		t.Fatalf("holds %+v: the client ended the stream before its headers", holds)
 	}
