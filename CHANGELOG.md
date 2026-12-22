@@ -2075,6 +2075,13 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `ate-env-guest`: the stop of a sidecar no longer waits the 5 s grace and then
+  sends `SIGKILL` when the only processes left in the sidecar's process group
+  are zombies. On Linux, signal 0 still reaches such a group. It exists when
+  the guest is not PID 1 and PID 1 does not reap, as in a container without an
+  init. The guest now reads the members from `/proc` and counts a group of
+  zombies as exited. Each restart of a sidecar and the shutdown took 5 s more
+  there, and `TestRunSidecarRestartsAndStopsWithContext` failed (#320).
 - `benchmarking/swebench/run-in-cluster.sh` and `benchmarking/swebench/run-r2e-swebench.sh`:
   select the loader pod by `batch.kubernetes.io/controller-uid=<job-uid>` instead of
   `job-name=<job>` (retrying transient `kubectl get job` errors and validating the UID format

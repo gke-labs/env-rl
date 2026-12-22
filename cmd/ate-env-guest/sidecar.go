@@ -136,16 +136,26 @@ func runSidecar(ctx context.Context, argv, env []string, logf func(string, ...an
 // stopGroup is the one way a sidecar's process group is taken down: SIGTERM,
 // up to grace for the group to disappear, then SIGKILL for what is left. Each
 // step is logged so a shutdown or a restart can be followed in the guest log.
-// A group that is already gone (ESRCH) is success.
+// A group that is already gone (ESRCH) or that holds only zombies is success.
 func stopGroup(name string, pid int, grace time.Duration, logf func(string, ...any)) {
-	if !groupAlive(pid) {
+	// A failed member scan is logged once. The check runs each 20 ms.
+	scanFailed := false
+	alive := func() bool {
+		ok, err := groupAlive(pid)
+		if err != nil && !scanFailed {
+			scanFailed = true
+			logf("sidecar %s: cannot read the members of process group %d, treating it as alive while signal 0 reaches it: %v", name, pid, err)
+		}
+		return ok
+	}
+	if !alive() {
 		logf("sidecar %s: process group %d already exited", name, pid)
 		return
 	}
 	logf("sidecar %s: SIGTERM to process group %d, waiting up to %s", name, pid, grace)
 	_ = signalGroup(pid, syscall.SIGTERM)
 	deadline := time.Now().Add(grace)
-	for groupAlive(pid) {
+	for alive() {
 		if time.Now().After(deadline) {
 			logf("sidecar %s: process group %d still alive after %s, SIGKILL", name, pid, grace)
 			_ = signalGroup(pid, syscall.SIGKILL)
@@ -156,11 +166,17 @@ func stopGroup(name string, pid int, grace time.Duration, logf func(string, ...a
 	logf("sidecar %s: process group %d exited after SIGTERM", name, pid)
 }
 
-// groupAlive reports whether any process remains in the group led by pid.
-// Signal 0 performs the permission and existence checks without delivering
-// anything; ESRCH means the group is gone.
-func groupAlive(pid int) bool {
-	return !errors.Is(syscall.Kill(-pid, 0), syscall.ESRCH)
+// groupAlive reports whether a process that can still run remains in the
+// group led by pid. Signal 0 performs the permission and existence checks
+// without delivering anything; ESRCH means the group is gone. Signal 0 also
+// reaches a group that holds only zombies, so groupHasLiveMember looks at the
+// members where the platform allows it. With a non-nil error the result is
+// the answer of signal 0 alone.
+func groupAlive(pid int) (bool, error) {
+	if errors.Is(syscall.Kill(-pid, 0), syscall.ESRCH) {
+		return false, nil
+	}
+	return groupHasLiveMember(pid)
 }
 
 // signalGroup sends sig to the process group led by pid. A group that no
