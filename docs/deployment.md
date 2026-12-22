@@ -927,10 +927,10 @@ A deployment made without `ate-env manifest` mounts the file itself (as a direct
 ## 10. Optional: mTLS, OIDC and named-token callers
 
 By default each caller presents the one static token, and the policy sees it as `token:static`.
-Named tokens (below) give each caller a token of its own without certificates or an issuer. Two
-manifest flags give callers principals of their own. Each needs `--api-authz-policy-file` (section 9):
-without a policy, each such caller could use every atespace, and the command fails with no output.
-Neither works with `--insecure-no-auth`.
+Named tokens (below) give each caller a token of its own without certificates or an issuer. The mTLS
+and OIDC manifest flags below give callers principals of their own, and each needs
+`--api-authz-policy-file` (section 9): without a policy, each such caller could use every atespace,
+and the command fails with no output. Neither works with `--insecure-no-auth`.
 
 **Pod identity certificates (mTLS).** `--api-client-ca=podidentity` projects the live
 `podidentity.podcert.ate.dev/identity` ClusterTrustBundle at
