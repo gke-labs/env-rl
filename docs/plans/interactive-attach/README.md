@@ -1,6 +1,6 @@
 # Plan: interactive attach over ate-env
 
-Status: proposal, 2026-12-15, checked against `main` at `ffef3d11`, Substrate `v1.1.0` and Harbor
+Status: proposal, 2026-12-15, checked against `main` at `b264b668`, Substrate `v1.1.0` and Harbor
 `0.25.0` (the version in `uv.lock`). The criteria are rows `AT-1` to `AT-42` of
 [acceptance-criteria.md](./acceptance-criteria.md), all open. Decisions `AT-A` to `AT-L` are
 proposals until the review. Issue: the "Interactive shell / attach (PTY)" item of the
@@ -30,35 +30,35 @@ the clients.
 - **PTY start.** `StartProcessRequest.tty` allocates a PTY as the controlling terminal, with
   optional initial `rows` and `cols` (`proto/ateenv/v1alpha/guest.proto:172-197`). The guest opens
   `/dev/ptmx`, starts the child with `Setsid` and `Setctty` (`guest/process/pty_linux.go:36-70`,
-  `pty_linux.go:113-119`, `guest/process/tracker.go:424-441`), and copies the master into the stdout
-  spool with no size cap (`tracker.go:474-481`). PTY output therefore arrives on `stdout` only.
-- **Window size.** `ResizeProcess` sets `TIOCSWINSZ` (`tracker.go:802`, `pty_linux.go:72-85`), which
+  `pty_linux.go:111-117`, `guest/process/tracker.go:482-498`), and copies the master into the stdout
+  spool with no size cap (`tracker.go:562-569`). PTY output therefore arrives on `stdout` only.
+- **Window size.** `ResizeProcess` sets `TIOCSWINSZ` (`tracker.go:950`, `pty_linux.go:72-85`), which
   delivers `SIGWINCH` to the foreground process group. The guest refuses `rows` or `cols` above
-  65535 with `InvalidArgument`, on start and on resize (`guest/process/service.go:94`,
-  `service.go:330-350`). A process started without a PTY answers `FailedPrecondition`
-  (`service.go:376-377`).
+  65535 with `InvalidArgument`, on start and on resize (`guest/process/service.go:114`,
+  `service.go:359-379`). A process started without a PTY answers `FailedPrecondition`
+  (`service.go:405-406`).
 - **Input.** `WriteProcessInput` is a client stream. The guest writes each message's `data` to the
-  PTY master and closes input only on a message with `close` (`service.go:268-307`). A stream that
+  PTY master and closes input only on a message with `close` (`service.go:297-336`). A stream that
   ends without `close` leaves stdin open, so a client can open many input streams over a process's
-  life (`guest.proto:57-60`). On a PTY, `close` writes EOT (Ctrl-D) and keeps the master open
-  (`tracker.go:753-778`). The response carries `bytes_written` for the stream only
-  (`guest.proto:255-258`).
+  life (`guest.proto:64-67`). On a PTY, `close` writes EOT (Ctrl-D) and keeps the master open
+  (`tracker.go:901-926`). The response carries `bytes_written` for the stream only
+  (`guest.proto:265-268`).
 - **Output.** `StreamProcessOutput` reads the spool from byte offsets and never sends a byte before
-  them (`guest.proto:216-229`, `service.go:132-177`). The guest keeps an exited process's spool for
-  one hour and retains at most 100 exited processes (`tracker.go:46-50`).
+  them (`guest.proto:223-236`, `service.go:153-199`). The guest keeps an exited process's spool for
+  one hour and retains at most 100 exited processes (`tracker.go:48-52`).
 - **Limits.** The guest kills a process after one hour unless the start request sets `timeout`
-  (`tracker.go:44-45`, `tracker.go:485-491`), and the timer does not count suspended time (open
+  (`tracker.go:46-47`, `tracker.go:573-579`), and the timer does not count suspended time (open
   question 5 of [resumable-exec](../resumable-exec/README.md#open-questions)). At most 10 processes
-  run at once, and an 11th `StartProcess` answers `ResourceExhausted` (`tracker.go:41`,
-  `service.go:378-379`).
+  run at once, and an 11th `StartProcess` answers `ResourceExhausted` (`tracker.go:43`,
+  `service.go:407-408`).
 - **ate-env-api.** It proxies `StartProcess`, `SignalProcess`, `ResizeProcess`
-  (`internal/apiservice/server.go:907`), `StreamProcessOutput` (`server.go:936`) and
-  `WriteProcessInput` (`server.go:1003`). `WriteProcessInput` reads the first message before it
-  wakes the guest, and wakes it on every stream (`server.go:1016-1021`). Each method has an
-  `authzRules` entry with `guestRule` (`internal/apiservice/authz.go:548-553`), and `GetServerInfo`
+  (`internal/apiservice/server.go:913`), `StreamProcessOutput` (`server.go:942`) and
+  `WriteProcessInput` (`server.go:1009`). `WriteProcessInput` reads the first message before it
+  wakes the guest, and wakes it on every stream (`server.go:1022-1027`). Each method has an
+  `authzRules` entry with `guestRule` (`internal/apiservice/authz.go:550-555`), and `GetServerInfo`
   lists the `pty` feature (`internal/apiservice/serverinfo.go:35-36`). Under `-reactive-wake`,
   `ResizeProcess` is replayed on a fast-path `Unavailable` as an idempotent call, and
-  `WriteProcessInput` is never replayed (`internal/apiservice/server.go:1026-1049`).
+  `WriteProcessInput` is never replayed (`internal/apiservice/server.go:1032-1055`).
 - **Router.** Substrate's router cuts any request after its route timeout, five minutes by default
   (resumable-exec, "Substrate `v1.0.0`"). That bound applies to the input stream as much as to the
   output stream. A suspend cuts open streams at once with `Internal`.
@@ -70,13 +70,13 @@ the clients.
 
 - **Go SDK.** `StartProcessRequest.Tty` passes through `Env.StartProcess`, and `Process.Resize`
   calls `ResizeProcess` (`clients/go/process.go:99-106`). `Process.Stdin` opens one
-  `WriteProcessInput` stream as an `io.WriteCloser` (`process.go:165-172`). `Process.Output` is the
-  raw stream and does not resume (`process.go:117-138`). The resume loop of #203 is private:
+  `WriteProcessInput` stream as an `io.WriteCloser` (`process.go:167-174`). `Process.Output` is the
+  raw stream and does not resume (`process.go:117-140`). The resume loop of #203 is private:
   `followOutput` and `outputAttempt` reopen from offsets, end each stream after a 4-minute window
   once its headers have arrived, and classify failures (`clients/go/follow.go:38-42`,
-  `follow.go:69-126`, `follow.go:150-160`, `follow.go:183-210`). Only `Run`, `Poll` and
+  `follow.go:69-126`, `follow.go:151-161`, `follow.go:186-213`). Only `Run`, `Poll` and
   `Process.Wait` call it, and it writes into two `bytes.Buffer`s (`follow.go:50-59`). A lost process
-  is a `ProcessLostError` (`clients/go/errors.go:131`). `TestProcessTTYAndResize` drives a real
+  is a `ProcessLostError` (`clients/go/errors.go:132`). `TestProcessTTYAndResize` drives a real
   guest PTY through the unit fixture (`clients/go/client_test.go:835`).
 - **CLI.** `ate-env <id> shell <cmdline>` joins its arguments into one command line, runs it with
   `Run`, prints the buffered output and exits with the command's code
@@ -86,11 +86,11 @@ the clients.
   flags. Token resolution fails when both `SUBSTRATE_ENV_AUTH_TOKEN` and
   `SUBSTRATE_ENV_AUTH_TOKEN_FILE` are set and no flag is (`main.go:99-118`).
 - **Python SDK.** `Env.start_process` has no `tty` argument and `Process` has no `resize()`
-  (`clients/python/src/ate_env_rl/env.py:203-221`). The parity matrix records PTY as "ahead: Python
+  (`clients/python/src/ate_env_rl/env.py:277-295`). The parity matrix records PTY as "ahead: Python
   follow-up" (`docs/plans/go-client-parity/parity-matrix.md:55`).
 - **Harbor provider.** `attach()` raises `RuntimeError` naming the `shell` command
-  (`integrations/harbor/src/ate_env_harbor/environment.py:875-880`, criterion `HB-5`). The token
-  comes from `--ek api_token` or `SUBSTRATE_ENV_AUTH_TOKEN` (`environment.py:276-277`).
+  (`integrations/harbor/src/ate_env_harbor/environment.py:938-943`, criterion `HB-5`). The token
+  comes from `--ek api_token` or `SUBSTRATE_ENV_AUTH_TOKEN` (`environment.py:286`).
 
 ### Harbor `0.25.0`
 
@@ -133,7 +133,8 @@ type AttachOptions struct {
 
 // Attach copies opts.Stdin to the process, writes its output to opts.Stdout and
 // forwards sizes from opts.Resize until the process exits, and returns the exit.
-// If writing to opts.Stdout returns an error, Attach stops and returns that error.
+// If writing to opts.Stdout, or to a non-nil opts.Stderr, returns an error,
+// Attach stops and returns that error.
 // Two concurrent Attach calls on the same Process (or process ID) are undefined
 // behavior; callers must serialize Attach per process.
 func (p *Process) Attach(ctx context.Context, opts AttachOptions) (*ateenvv1alpha.Process, error)
@@ -143,10 +144,10 @@ func (p *Process) Attach(ctx context.Context, opts AttachOptions) (*ateenvv1alph
   classification (`RS-C`) and budget (`RS-D`). A refactor PR first turns `followedOutput`'s two
   buffers into writers, so `Run` keeps its buffers and Attach passes `opts.Stdout`, and adds a hook
   that the loop calls after a stream reopened following a failure delivers its response headers or
-  its first message (`AT-5`, `AT-9`). If writing to `opts.Stdout` returns an error, Attach stops and
-  returns it without resuming (`AT-39`). A lost process returns `ProcessLostError`, as in `Run`
-  (`AT-10`), and a `NotFound` naming the environment returns the environment error at once
-  (`AT-11`).
+  its first message (`AT-5`, `AT-9`). If writing to `opts.Stdout`, or to a non-nil `opts.Stderr`,
+  returns an error, Attach stops and returns it without resuming (`AT-39`). A lost process returns
+  `ProcessLostError`, as in `Run` (`AT-10`), and a `NotFound` naming the environment returns the
+  environment error at once (`AT-11`).
 - **Without a TTY.** A PTY puts all output on `stdout`, so `Stderr` only matters for a process
   started without `tty`. Attach then writes `stdout` bytes to `opts.Stdout` and `stderr` bytes to
   `opts.Stderr`, and resumes each stream from its own offset. A nil `Stderr` discards `stderr` and
@@ -162,7 +163,7 @@ func (p *Process) Attach(ctx context.Context, opts AttachOptions) (*ateenvv1alph
 - **Input.** One goroutine reads `opts.Stdin`. Before it sends a read, if no input stream is open,
   or if the window has passed since the open stream opened, it closes that stream with
   `CloseAndRecv` (ignoring its error) and opens a new one. It opens streams lazily: `ate-env-api`
-  wakes the guest only after the first message (`server.go:1016-1021`), so an idle session holds no
+  wakes the guest only after the first message (`server.go:1022-1027`), so an idle session holds no
   input stream through the router. A send that fails drops that stream; its bytes are not sent again
   (`AT-7`, `AT-35`, `AT-8`, decision `AT-C`). When the output stream fails with a resumable failure,
   Attach drops any open input stream so the next read opens a new stream instead of sending on the
@@ -177,10 +178,10 @@ func (p *Process) Attach(ctx context.Context, opts AttachOptions) (*ateenvv1alph
   is harmless, so the resend is too. A `FailedPrecondition` is ignored: the exit message ends the
   session (`AT-4`).
 - **End.** Attach returns when the exit message arrives, with the exit `Process`, or when writing to
-  `opts.Stdout` returns an error. Input and resize errors alone never end it. Cancelling `ctx` stops
-  all three pumps (`AT-12`). A `Read` on `opts.Stdin` that blocks can outlive Attach, as with
-  `io.Copy` on a terminal. The doc comment says so. Attach opens one span like `Run`, with
-  `ate_env.output_resumes`.
+  `opts.Stdout` or a non-nil `opts.Stderr` returns an error. Input and resize errors alone never end
+  it. Cancelling `ctx` stops all three pumps (`AT-12`). A `Read` on `opts.Stdin` that blocks can
+  outlive Attach, as with `io.Copy` on a terminal. The doc comment says so. Attach opens one span
+  like `Run`, with `ate_env.output_resumes`.
 
 ### CLI: `ate-env <id> attach [flags] [-- command...]` (`AT-15` to `AT-28`, `AT-36`, `AT-37`, `AT-41`)
 
@@ -197,7 +198,7 @@ func (p *Process) Attach(ctx context.Context, opts AttachOptions) (*ateenvv1alph
 - **Checks before start.** stdin must be a terminal, or the command fails and names `shell -i` for
   scripts (`AT-18`). Stdin's descriptor also supplies the terminal size when stdout is not a
   terminal. `GetServerInfo` must list `pty`, or the command fails and names the server version, and
-  against a server that predates `GetServerInfo` (`Unimplemented`, `clients/go/client.go:797`) it
+  against a server that predates `GetServerInfo` (`Unimplemented`, `clients/go/client.go:816`) it
   fails and names `GetServerInfo` and `pty` (`AT-19`). When `StartProcess` fails
   (`ResourceExhausted` with 10 busy slots, a missing environment), the command prints the error and
   exits 1 before raw mode (`AT-20`).
@@ -226,19 +227,22 @@ func (p *Process) Attach(ctx context.Context, opts AttachOptions) (*ateenvv1alph
 as a child process with the parent's stdin, stdout and stderr, waits for it and returns whatever its
 exit code (`AT-29`, decision `AT-F`). It starts the shell where `exec()` runs a command with no
 `cwd`: it passes `--cwd` with the task's `workdir`, else the Dockerfile's `WORKDIR`, else the
-`workdir` kwarg (`environment.py:1098-1100` at `ffef3d11`). With `tool_paths`, it passes the `--`
-form with `/bin/sh -c` and the CLI's default command wrapped by `_tooled()`, so the tool paths come
-first on `PATH` as in `exec()` (`environment.py:366-372`). Without `tool_paths`, it passes no
-command and the CLI's default applies (`AT-42`, decision `AT-L`). When the provider has a token, the
-child's environment sets `SUBSTRATE_ENV_AUTH_TOKEN` to it and drops `SUBSTRATE_ENV_AUTH_TOKEN_FILE`,
-so the CLI's token rule cannot refuse both. Without a token, the environment passes through
-unchanged. No argument carries the token, and the TLS variables pass through (`AT-30`). While the
-child runs, Harbor ignores `SIGINT` and `SIGHUP`, which a closed window sends to the whole session,
-and restores the previous handlers after (`AT-31`). Harbor's `finally` then runs `stop(delete=True)`
-as for every provider. Without `ate-env` on `PATH`, `attach()` raises `NotImplementedError` with the
-release download location, which Harbor prints without a traceback. Before start, it raises
-`RuntimeError`, as Modal does (`AT-32`). The PR rewrites the `attach` clause of `HB-5` and the "Host
-mounts, SSH stream mode" row of the Harbor plan (`docs/plans/harbor/README.md:61`).
+`workdir` kwarg (`environment.py:1161-1164`). With `tool_paths`, it passes `--`, `/bin/sh`, `-c` and
+one script: `_tooled()` applied to the inner script of the CLI's default command
+(`if command -v bash ...; fi` of `AT-15`, not the `/bin/sh -c` around it). `_tooled()` prepends
+`PATH=<tool paths joined by :, quoted with shlex.quote>${PATH:+:$PATH}; export PATH;`, so the tool
+paths come first on `PATH` as in `exec()` (`environment.py:375-381`, `_path_prefix()` at
+`:1471-1473`). Without `tool_paths`, it passes no command and the CLI's default applies (`AT-42`,
+decision `AT-L`). When the provider has a token, the child's environment sets
+`SUBSTRATE_ENV_AUTH_TOKEN` to it and drops `SUBSTRATE_ENV_AUTH_TOKEN_FILE`, so the CLI's token rule
+cannot refuse both. Without a token, the environment passes through unchanged. No argument carries
+the token, and the TLS variables pass through (`AT-30`). While the child runs, Harbor ignores
+`SIGINT` and `SIGHUP`, which a closed window sends to the whole session, and restores the previous
+handlers after (`AT-31`). Harbor's `finally` then runs `stop(delete=True)` as for every provider.
+Without `ate-env` on `PATH`, `attach()` raises `NotImplementedError` with the release download
+location, which Harbor prints without a traceback. Before start, it raises `RuntimeError`, as Modal
+does (`AT-32`). The PR rewrites the `attach` clause of `HB-5` and the "Host mounts, SSH stream mode"
+row of the Harbor plan (`docs/plans/harbor/README.md:61`).
 
 ### Suspend, route timeout and reconnect
 
@@ -277,7 +281,7 @@ adds an "Interactive attach" section to `docs/security/threat-model.md` with:
   do, so a sequence the emulator honors (window title, clipboard OSC 52) reaches it. Mitigation:
   none in ate-env. Gap: depends on the emulator (decision `AT-G`).
 - **PTY spool growth.** A session's output goes to the guest's uncapped PTY spool
-  (`tracker.go:474-481`), so `yes` can fill the guest disk. The spool stays one hour after exit,
+  (`tracker.go:562-569`), so `yes` can fill the guest disk. The spool stays one hour after exit,
   readable through `StreamProcessOutput` by any caller allowed on the atespace, including what the
   terminal echoed.
 - **A client that vanishes without a hang-up** (`kill -9`, a laptop that sleeps) leaves its shell
@@ -299,8 +303,8 @@ in the child's environment.
 - A cap on the PTY spool, and server-side mid-stream resume (resumable-exec, optional PR 5).
 - Interactive attach through MCP or the port proxy.
 - Running the Harbor shell as `default_user`. `exec()` switches to the task's agent user
-  (`environment.py:1104-1106` at `ffef3d11`), and `attach()` runs as the guest user. A user switch
-  for PTY sessions is a follow-up.
+  (`environment.py:1167-1169`), and `attach()` runs as the guest user. A user switch for PTY
+  sessions is a follow-up.
 
 ## Decisions
 
@@ -335,7 +339,7 @@ Proposed, to be decided in the review:
   fails, which is the loop that `RS-H` prevents.
 - `AT-K`: `AttachOptions.Stderr` carries `stderr` of a process without a TTY, and nil discards it.
   Alternative: refuse a process without a TTY. Rejected because the `Process` resource has no TTY
-  state (`guest.proto:146-169`), so the check needs a new proto field or state kept in the handle,
+  state (`guest.proto:153-176`), so the check needs a new proto field or state kept in the handle,
   which `Env.Process(id)` cannot have. Alternative: leave it undefined. Rejected because a caller
   would lose `stderr` with no sign.
 - `AT-L`: Harbor's shell starts in the task's working directory with its tool paths, through a new
@@ -352,7 +356,7 @@ Proposed, to be decided in the review:
   to `AT-13`, `AT-35`, `AT-38` and `AT-39` run against the `fakeProcesses` server of `run_test.go`,
   extended to send headers at once, to cut output and input streams after N bytes, and to record
   each input stream's bytes. They use the existing `outputWindow` override
-  (`clients/go/export_test.go:44`).
+  (`clients/go/export_test.go:45`).
 - **CLI unit tests** (`cmd/ate-env`): `AT-18` and `AT-28` run without a terminal against a recording
   fake `ProcessService` and `EnvironmentService` on a local gRPC server, as `TestServerInfoCommand`
   does (`cmd/ate-env/main_test.go:406-436`). `AT-15` to `AT-17`, `AT-19` to `AT-27`, `AT-36`,
