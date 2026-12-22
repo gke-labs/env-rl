@@ -2075,6 +2075,10 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `ate-env-rl` (`SubstrateBackendDriver`): cancelling `_delete_unpooled_after_teardown` or
+  `_delete_abandoned` with `torn_down=True` while awaiting TTL removal in two-loop mode now drops
+  TTL renewal immediately via `remove_nowait` so an abandoned actor cannot keep renewing if no
+  background delete runs (#288).
 - `benchmarking/swebench/run-in-cluster.sh` and `benchmarking/swebench/run-r2e-swebench.sh`:
   select the loader pod by `batch.kubernetes.io/controller-uid=<job-uid>` instead of
   `job-name=<job>` (retrying transient `kubectl get job` errors and validating the UID format
