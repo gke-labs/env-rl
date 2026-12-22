@@ -1,6 +1,6 @@
 # Interactive attach: acceptance criteria
 
-Status: describes `main` at `b264b668`, Substrate `v1.1.0` and Harbor `0.25.0`. All rows are open.
+Status: describes `main` at `c15fd49b`, Substrate `v1.1.0` and Harbor `0.25.0`. All rows are open.
 The plan is in [README.md](./README.md). Each row names the tests a pull request adds to meet it.
 
 ## Scope

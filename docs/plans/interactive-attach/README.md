@@ -1,6 +1,6 @@
 # Plan: interactive attach over ate-env
 
-Status: proposal, 2026-12-15, checked against `main` at `b264b668`, Substrate `v1.1.0` and Harbor
+Status: proposal, 2026-12-15, checked against `main` at `c15fd49b`, Substrate `v1.1.0` and Harbor
 `0.25.0` (the version in `uv.lock`). The criteria are rows `AT-1` to `AT-42` of
 [acceptance-criteria.md](./acceptance-criteria.md), all open. Decisions `AT-A` to `AT-L` are
 proposals until the review. Issue: the "Interactive shell / attach (PTY)" item of the
@@ -28,7 +28,7 @@ the clients.
 ### Guest and API on `main`
 
 - **PTY start.** `StartProcessRequest.tty` allocates a PTY as the controlling terminal, with
-  optional initial `rows` and `cols` (`proto/ateenv/v1alpha/guest.proto:172-197`). The guest opens
+  optional initial `rows` and `cols` (`proto/ateenv/v1alpha/guest.proto:179-204`). The guest opens
   `/dev/ptmx`, starts the child with `Setsid` and `Setctty` (`guest/process/pty_linux.go:36-70`,
   `pty_linux.go:111-117`, `guest/process/tracker.go:482-498`), and copies the master into the stdout
   spool with no size cap (`tracker.go:562-569`). PTY output therefore arrives on `stdout` only.
@@ -44,7 +44,7 @@ the clients.
   (`tracker.go:901-926`). The response carries `bytes_written` for the stream only
   (`guest.proto:265-268`).
 - **Output.** `StreamProcessOutput` reads the spool from byte offsets and never sends a byte before
-  them (`guest.proto:223-236`, `service.go:153-199`). The guest keeps an exited process's spool for
+  them (`guest.proto:223-236`, `service.go:153-223`). The guest keeps an exited process's spool for
   one hour and retains at most 100 exited processes (`tracker.go:48-52`).
 - **Limits.** The guest kills a process after one hour unless the start request sets `timeout`
   (`tracker.go:46-47`, `tracker.go:573-579`), and the timer does not count suspended time (open
@@ -142,12 +142,12 @@ func (p *Process) Attach(ctx context.Context, opts AttachOptions) (*ateenvv1alph
 
 - **Output.** Attach follows the output with the #203 loop from offset 0: the same window, failure
   classification (`RS-C`) and budget (`RS-D`). A refactor PR first turns `followedOutput`'s two
-  buffers into writers, so `Run` keeps its buffers and Attach passes `opts.Stdout`, and adds a hook
-  that the loop calls after a stream reopened following a failure delivers its response headers or
-  its first message (`AT-5`, `AT-9`). If writing to `opts.Stdout`, or to a non-nil `opts.Stderr`,
-  returns an error, Attach stops and returns it without resuming (`AT-39`). A lost process returns
-  `ProcessLostError`, as in `Run` (`AT-10`), and a `NotFound` naming the environment returns the
-  environment error at once (`AT-11`).
+  buffers into writers, so `Run` keeps its buffers and Attach passes `opts.Stdout` and
+  `opts.Stderr`, and adds a hook that the loop calls after a stream reopened following a failure
+  delivers its response headers or its first message (`AT-5`, `AT-9`). If writing to `opts.Stdout`,
+  or to a non-nil `opts.Stderr`, returns an error, Attach stops and returns it without resuming
+  (`AT-39`). A lost process returns `ProcessLostError`, as in `Run` (`AT-10`), and a `NotFound`
+  naming the environment returns the environment error at once (`AT-11`).
 - **Without a TTY.** A PTY puts all output on `stdout`, so `Stderr` only matters for a process
   started without `tty`. Attach then writes `stdout` bytes to `opts.Stdout` and `stderr` bytes to
   `opts.Stderr`, and resumes each stream from its own offset. A nil `Stderr` discards `stderr` and
