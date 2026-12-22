@@ -72,10 +72,12 @@ type PlacementDomain struct {
 	ImageCount int `json:"image_count"`
 }
 
-// ImagePlacementEntry is one image and the domains that hold it.
+// ImagePlacementEntry is one image (optionally paired with a base template)
+// and the domains that hold it.
 type ImagePlacementEntry struct {
-	Image   string   `json:"image"`
-	Domains []string `json:"domains"`
+	Image    string   `json:"image"`
+	Template string   `json:"template,omitempty"`
+	Domains  []string `json:"domains"`
 	// BytesCompressed is the manifest's image_bytes_compressed, or the
 	// planner's default when the manifest had none (size_assumed).
 	BytesCompressed int64 `json:"bytes_compressed"`
@@ -116,14 +118,21 @@ func (p ImagePlacement) Validate() error {
 		}
 		domains[d.Name] = true
 	}
+	type pairKey struct{ template, image string }
+	pairs := make(map[pairKey]bool, len(p.Images))
 	images := make(map[string]bool, len(p.Images))
 	for i, e := range p.Images {
 		if e.Image == "" {
 			return fmt.Errorf("image_placement images[%d]: image is required", i)
 		}
-		if images[e.Image] {
+		pk := pairKey{template: e.Template, image: e.Image}
+		if pairs[pk] {
+			if e.Template != "" {
+				return fmt.Errorf("image_placement images[%d]: duplicate (template %q, image %q)", i, e.Template, e.Image)
+			}
 			return fmt.Errorf("image_placement images[%d]: duplicate image %q", i, e.Image)
 		}
+		pairs[pk] = true
 		images[e.Image] = true
 		if len(e.Domains) == 0 {
 			return fmt.Errorf("image_placement images[%d] (%s): at least one domain is required", i, e.Image)

@@ -1,10 +1,11 @@
 # Plan: TLS, caller authentication and per-caller authorization
 
 Status: proposal against `main` at `27f4031` and Substrate `v1.0.0`. No pull request is implemented.
-The criteria are rows `CA-1` to `CA-42` of [acceptance-criteria.md](./acceptance-criteria.md).
-Decisions `CA-A` to `CA-N` are proposals until the review. Issue: #44.
+The criteria are rows `CA-1` to `CA-42` and `CA-60` to `CA-78` of
+[acceptance-criteria.md](./acceptance-criteria.md). Decisions `CA-A` to `CA-N` and `CA-T` to `CA-Z`
+are proposals until the review. Issue: #44.
 
-The plan has two parts, which land in this order:
+The plan has three parts, which land in this order:
 
 1. [authentication.md](./authentication.md): TLS on the API listener, plaintext only by explicit
    opt-in, and mTLS and OIDC authenticators next to the static token. It closes known gap 1 and the
@@ -14,6 +15,9 @@ The plan has two parts, which land in this order:
 2. [authorization.md](./authorization.md): a policy file that binds principals to atespaces, checked
    on every RPC, on MCP and on the port proxy. It closes known gap 2. Rows `CA-7` to `CA-11`,
    `CA-18`, `CA-20`, `CA-21`, `CA-28` to `CA-31`, `CA-36` and `CA-38` to `CA-41`.
+3. [port-capabilities.md](./port-capabilities.md): a server RPC that mints a port capability bound
+   to the caller's principal, keyed with a server key, so the port proxy authorizes each use as that
+   principal. It follows part 2. Rows `CA-60` to `CA-78`.
 
 #44 numbers the first part `CA-1..6, 12` and the second `CA-7..11`. Rows `CA-13` to `CA-42` are new.
 Authorization needs a caller identity that is more than "has the token", thus it starts after the
