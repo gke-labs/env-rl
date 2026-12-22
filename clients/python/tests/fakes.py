@@ -1059,10 +1059,11 @@ class FakeProcessService(guest_pb2_grpc.ProcessServiceServicer):
         # "code" (an int, with "message" and an optional start-failure
         # "trailer"), "eof", or held open until the client ends the call:
         # "cancel" and "close" call on_hold(end) so the test cancels the
-        # caller or closes the client, and "hold" waits, sending the
-        # response headers first, after "header_delay" seconds, when
-        # "header" is set. "delay" waits that long before a status, with no
-        # headers. A call past the script's end fails FAILED_PRECONDITION.
+        # caller or closes the client, and "hold" waits. With "header" set,
+        # it first sends the response headers, once the asyncio.Event
+        # "header_gate" (if given) is set. "delay" waits that long before a
+        # status, with no headers. A call past the script's end fails
+        # FAILED_PRECONDITION.
         self.output_script: list[dict] | None = None
         self.on_hold: Callable[[dict], None] | None = None
         # output_breaks fails that many StreamProcessOutput calls with
@@ -1182,7 +1183,8 @@ class FakeProcessService(guest_pb2_grpc.ProcessServiceServicer):
             try:
                 if end.get("header") and header_sent is None:
                     hold["ended_before_header"] = True
-                    await asyncio.sleep(end.get("header_delay", 0))
+                    if end.get("header_gate") is not None:
+                        await end["header_gate"].wait()
                     await context.send_initial_metadata(())
                     hold["header_sent"] = loop.time()
                     hold["ended_before_header"] = False

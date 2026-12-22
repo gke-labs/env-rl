@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import pickle
+import threading
 from datetime import timedelta
 
 import grpc
@@ -712,17 +713,50 @@ async def test_shell_window_waits_for_headers(fake_stack, fast_resume, monkeypat
     """RS-24: the client never ends a stream before its response headers;
     when they arrive after the window, it ends the stream once they arrive."""
     client, fakes = fake_stack
-    monkeypatch.setattr(follow, "_OUTPUT_WINDOW_S", 0.02)
+    loop = asyncio.get_running_loop()
+    window = 0.02
+    monkeypatch.setattr(follow, "_OUTPUT_WINDOW_S", window)
+    release = asyncio.Event()
     fakes.processes.output_script = [
-        {"end": {"hold": True, "header": True, "header_delay": 0.2}},
+        {"end": {"hold": True, "header": True, "header_gate": release}},
         exit_with("a", 0),
     ]
-    await client.env("dev1").shell("x")
-    await asyncio.sleep(0.01)
+    shell = asyncio.create_task(client.env("dev1").shell("x"))
+
+    async def opened():
+        while not fakes.processes.output_reqs:
+            await asyncio.sleep(0.001)
+
+    await asyncio.wait_for(opened(), 10)
+    # The client opened the call before the fake saw it, so its window has
+    # passed once this sleep returns.
+    await asyncio.sleep(window * 2)
+    # Freeze the loop clock, so no timer fires from here on: the client can
+    # end the first stream only when the headers arrive, and the reopen
+    # never reaches its window.
+    now = loop.time()
+
+    async def finish():
+        release.set()
+        await shell
+        while not fakes.processes.holds:
+            await asyncio.sleep(0)
+
+    with monkeypatch.context() as frozen:
+        frozen.setattr(loop, "time", lambda: now)
+        done = asyncio.create_task(finish())
+        # A thread timer, since loop timers no longer fire.
+        watchdog = threading.Timer(10, loop.call_soon_threadsafe, (done.cancel,))
+        watchdog.start()
+        try:
+            await done
+        except asyncio.CancelledError:
+            pytest.fail("the client did not end the stream once its headers arrived")
+        finally:
+            watchdog.cancel()
     holds = fakes.processes.holds
     assert len(holds) == 1 and not holds[0]["ended_before_header"]
-    lag = holds[0]["ended"] - holds[0]["header_sent"]
-    assert lag <= 0.1, f"ended {lag:.3f}s after the headers, want at once"
+    assert len(fakes.processes.output_reqs) == 2
 
 
 async def test_shell_headerless_failure_after_window_counts(fake_stack, fast_resume, monkeypatch):
