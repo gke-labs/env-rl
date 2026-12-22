@@ -1049,6 +1049,43 @@ kubectl -n ate-env create secret generic ate-env-api-tokens --from-file=tokens=t
 ate-env manifest --auth-tokens-secret ate-env-api-tokens ... | kubectl apply -f -
 ```
 
+**Port capability keys.** `ate-env-api -port-capability-key-file` holds the keys of `v2` port
+capabilities, which carry the caller's principal ([port-proxy.md](./port-proxy.md)): the first key
+signs and each key verifies. `ate-env manifest port-capability-secret` prints a Secret whose
+`keys.yaml` holds one new key of 32 random bytes. `ate-env manifest --api-port-capability-secret`
+mounts key `keys.yaml` of that Secret read-only as a directory without `subPath`, so an edit
+reaches the pod, and passes `-port-capability-key-file`. It fails with `--insecure-no-auth`. The
+pod does not start until the Secret and its key `keys.yaml` exist. `--api-image` must have the
+server flag (#327 or later): an older image exits on the unknown flag. Create the Secret once, in
+the deployment's `--namespace`, since each run prints a new key:
+
+```bash
+ate-env manifest port-capability-secret | kubectl create -f -
+ate-env manifest --api-port-capability-secret ate-env-api-port-capability ... | kubectl apply -f -
+```
+
+Every replica mounts the same Secret, and the kubelet updates each pod's copy within its sync
+period. Rotate a key with three edits of `keys.yaml`, each after the kubelet synced the last:
+
+1. Append the `- id: ... secret: ...` entry of a new `ate-env manifest port-capability-secret` run.
+   Every replica verifies with it.
+2. Move it first. Replicas sign with it.
+3. After the longest capability TTL in use, remove the old key. Its capabilities then get `401`.
+
+Each edit reads the file out of the Secret and writes it back:
+
+```bash
+kubectl -n ate-env get secret ate-env-api-port-capability -o jsonpath='{.data.keys\.yaml}' \
+  | base64 -d > keys.yaml
+# edit keys.yaml
+kubectl -n ate-env create secret generic ate-env-api-port-capability --from-file=keys.yaml \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+Once a replica reads the file without a key, each capability that key signed gets `401` there. To
+revoke every capability at once, replace the only key with a new one, or leave `keys: []`, which
+refuses every `v2` capability until a key is added.
+
 ## Upgrading a live deployment
 
 `ate-env manifest` sets this `securityContext` on the `ate-env-api` pod, and

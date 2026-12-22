@@ -80,12 +80,13 @@ Usage:
   ate-env manifest [command]
 
 Available Commands:
-  access-policy Generate the Substrate access policy that lets ate-env-api manage environments
-  auth-secret   Generate the Secret with the bearer token ate-env-api requires from callers
-  collector     Generate the manifests of the fleet telemetry collector
-  reporter      Generate the manifests of ate-env-reporter, the fleet inventory reporter
-  template      Generate Substrate ActorTemplate manifest
-  workerpool    Generate Substrate WorkerPool manifest(s)
+  access-policy          Generate the Substrate access policy that lets ate-env-api manage environments
+  auth-secret            Generate the Secret with the bearer token ate-env-api requires from callers
+  collector              Generate the manifests of the fleet telemetry collector
+  port-capability-secret Generate the Secret with the keys of ate-env-api's v2 port capabilities
+  reporter               Generate the manifests of ate-env-reporter, the fleet inventory reporter
+  template               Generate Substrate ActorTemplate manifest
+  workerpool             Generate Substrate WorkerPool manifest(s)
 
 Flags:
       --api-allowed-hosts strings                   extra host names that HTTP clients may use to reach ate-env-api, e.g. an internal load balancer name (a leading *. allows the names below it); the Service's in-cluster names, in the cluster's own DNS domain, IP addresses and localhost are always allowed
@@ -94,6 +95,7 @@ Flags:
       --api-image string                            digest-pinned ate-env-api image for the API service; it must run as a numeric non-root uid, or the pod fails at container create (runAsNonRoot) (required: this ate-env was built from source; release binaries default to the image published with the release, see docs/release.md)
       --api-oidc-config-file string                 local YAML file of OIDC providers for ate-env-api (jwtProviders: name, issuer, audiences, certificateAuthorityFile, discoveryTokenFile). The manifest checks it as ate-env-api does at start, fetches no discovery document, carries it in the ConfigMap ate-env-api-oidc-config, mounts it read-only, passes -oidc-config-file, and puts its SHA-256 in the pod annotation ate-env.dev/oidc-config-sha256, because ate-env-api reads the file once at start: a changed file restarts the pods. A provider whose discoveryTokenFile is /var/run/secrets/ate-env-oidc/token also gets a projected ServiceAccount token there, the namespace's kube-root-ca.crt at /var/run/secrets/ate-env-oidc/ca.crt, and a ClusterRoleBinding of system:service-account-issuer-discovery to the ate-env-api ServiceAccount, for an issuer that the cluster's API server serves; such a provider must name both files. Needs --api-authz-policy-file, and refuses --insecure-no-auth and --network-policy. Turning it off later leaves the objects: kubectl -n <namespace> delete configmap ate-env-api-oidc-config, and kubectl delete clusterrolebinding <namespace>:ate-env-api-issuer-discovery
       --api-port int32                              port the ate-env-api service listens on (default 7777)
+      --api-port-capability-secret string           Kubernetes Secret in --namespace whose key 'keys.yaml' holds the keys that sign and verify v2 port capabilities. The manifest mounts that key read-only as a directory without subPath, so a rotation of the Secret reaches the pod, and passes -port-capability-key-file. Create the Secret with 'ate-env manifest port-capability-secret' before the deploy: the pod does not start without it. Refuses --insecure-no-auth. Omit it (the default) to deploy without v2 port capabilities
       --api-replicas int32                          number of API service replicas (default 1)
       --api-router-tls                              mount the pod identity certificate and the servicedns trust bundle into ate-env-api and dial the atenet router's TLS listeners, the only ones Substrate serves since v0.6.0; the API's SPIFFE ID must then be in the router's --ingress-allowed-spiffe-ids. It also passes -ateapi-ca-file with that bundle, so ate-env-api verifies the control plane's certificate. Off, the API dials the plaintext addresses, which only the test fakes serve, and does not verify the control plane's certificate (default true)
       --api-tls string                              where ate-env-api's serving certificate comes from: podcert (the default) projects a servicedns.podcert.ate.dev/identity certificate for <service>.<namespace>.svc (needs --api-router-tls), secret mounts the kubernetes.io/tls Secret of --api-tls-secret (cert-manager writes one), and off serves plaintext and passes -insecure-plaintext. With podcert or secret, clients must dial TLS and the readiness probe uses HTTPS (default "podcert")

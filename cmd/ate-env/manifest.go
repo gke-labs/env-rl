@@ -17,6 +17,7 @@ package main
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -73,6 +74,17 @@ const (
 
 // authTokenBytes is the size of a generated caller token before hex encoding.
 const authTokenBytes = 32
+
+// The Secret of --api-port-capability-secret holds ate-env-api's port
+// capability keys in key keys.yaml. The Deployment mounts it as a directory
+// without subPath, so a rotation reaches the pod (CA-75). "ate-env manifest
+// port-capability-secret" prints one with a key of portCapabilityKeyBytes.
+const (
+	defaultPortCapabilitySecret = "ate-env-api-port-capability"
+	portCapabilitySecretKey     = "keys.yaml"
+	portCapabilityMountPath     = "/var/run/secrets/ate-env-port-capability"
+	portCapabilityKeyBytes      = 32
+)
 
 // Where the API deployment mounts the credentials for the router's TLS
 // listeners: the pod identity credential bundle and the servicedns trust
@@ -296,6 +308,10 @@ type manifestConfig struct {
 	// authTokensSecret is --auth-tokens-secret: the Secret whose key tokens
 	// ate-env-api reads with -auth-tokens-file (CA-50). Empty renders none.
 	authTokensSecret string
+	// portCapabilitySecret is --api-port-capability-secret: the Secret whose
+	// key keys.yaml ate-env-api reads with -port-capability-key-file
+	// (CA-75). Empty renders none.
+	portCapabilitySecret string
 
 	// Telemetry of ate-env-api. enableTracing renders --enable-tracing;
 	// otlpEndpoint and otlpInsecure set OTEL_EXPORTER_OTLP_ENDPOINT and
@@ -475,6 +491,22 @@ func (c *manifestConfig) checkAuthTokensSecret(changed bool) error {
 	c.authTokensSecret = strings.TrimSpace(c.authTokensSecret)
 	if c.authTokensSecret == "" {
 		return errors.New("--auth-tokens-secret is empty; omit it to deploy without named tokens")
+	}
+	return nil
+}
+
+// checkPortCapabilitySecret checks --api-port-capability-secret when it is
+// set.
+func (c *manifestConfig) checkPortCapabilitySecret(changed bool) error {
+	if !changed {
+		return nil
+	}
+	if c.insecureNoAuth {
+		return errors.New("--api-port-capability-secret cannot be set with --insecure-no-auth: ate-env-api refuses -port-capability-key-file without an authenticator")
+	}
+	c.portCapabilitySecret = strings.TrimSpace(c.portCapabilitySecret)
+	if c.portCapabilitySecret == "" {
+		return errors.New("--api-port-capability-secret is empty; omit it to deploy without v2 port capabilities")
 	}
 	return nil
 }
@@ -902,6 +934,9 @@ ate-env manifest workerpool`,
 			if err := mCfg.checkAuthTokensSecret(cmd.Flags().Changed("auth-tokens-secret")); err != nil {
 				return err
 			}
+			if err := mCfg.checkPortCapabilitySecret(cmd.Flags().Changed("api-port-capability-secret")); err != nil {
+				return err
+			}
 			if err := mCfg.validateTelemetry(); err != nil {
 				return err
 			}
@@ -1005,6 +1040,7 @@ ate-env manifest workerpool`,
 	cmd.Flags().StringVar(&apiAuthzPolicyFile, "api-authz-policy-file", "", "local YAML or JSON file with the per-caller authorization policy of ate-env-api (bindings of members to atespaces). The manifest checks it as ate-env-api does at start, carries it in the ConfigMap "+authzPolicyConfigMap+", mounts it read-only as a directory without subPath, and passes -authz-policy-file. It adds no pod annotation: ate-env-api reloads the file when the kubelet updates the ConfigMap. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. When binding other atespaces, also widen --list-environments-atespaces and --port-proxy-atespaces. Turning it off later leaves the object: kubectl -n <namespace> delete configmap "+authzPolicyConfigMap+". Limits: docs/security/threat-model.md")
 	cmd.Flags().StringVar(&mCfg.apiClientCA, "api-client-ca", "", "trust bundle for the client certificates of ate-env-api's callers: podidentity projects the "+podidentitySigner+" ClusterTrustBundle and passes it to -tls-client-ca-file, so a caller pod that presents its pod identity certificate authenticates as mtls:<its SPIFFE ID>. Needs --api-tls podcert or secret and --api-authz-policy-file. Omit it (the default) to leave mTLS off")
 	cmd.Flags().StringVar(&apiOIDCConfigFile, "api-oidc-config-file", "", "local YAML file of OIDC providers for ate-env-api (jwtProviders: name, issuer, audiences, certificateAuthorityFile, discoveryTokenFile). The manifest checks it as ate-env-api does at start, fetches no discovery document, carries it in the ConfigMap "+oidcConfigMap+", mounts it read-only, passes -oidc-config-file, and puts its SHA-256 in the pod annotation "+oidcConfigHashAnnotation+", because ate-env-api reads the file once at start: a changed file restarts the pods. A provider whose discoveryTokenFile is "+oidcDiscoveryTokenFile+" also gets a projected ServiceAccount token there, the namespace's kube-root-ca.crt at "+oidcDiscoveryCAFile+", and a ClusterRoleBinding of "+issuerDiscoveryClusterRole+" to the ate-env-api ServiceAccount, for an issuer that the cluster's API server serves; such a provider must name both files. Needs --api-authz-policy-file, and refuses --insecure-no-auth and --network-policy. Turning it off later leaves the objects: kubectl -n <namespace> delete configmap "+oidcConfigMap+", and kubectl delete clusterrolebinding <namespace>:"+apiName+"-issuer-discovery")
+	cmd.Flags().StringVar(&mCfg.portCapabilitySecret, "api-port-capability-secret", "", "Kubernetes Secret in --namespace whose key '"+portCapabilitySecretKey+"' holds the keys that sign and verify v2 port capabilities. The manifest mounts that key read-only as a directory without subPath, so a rotation of the Secret reaches the pod, and passes -port-capability-key-file. Create the Secret with 'ate-env manifest port-capability-secret' before the deploy: the pod does not start without it. Refuses --insecure-no-auth. Omit it (the default) to deploy without v2 port capabilities")
 	cmd.Flags().StringVar(&mCfg.listAtespaces, "list-environments-atespaces", "", "comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)")
 	cmd.Flags().DurationVar(&mCfg.egressPolicyCacheTTL, "egress-policy-cache-ttl", 0, "render ate-env-api's --egress-policy-cache-ttl: the TTL of the egress gateway's policy cache (Substrate's --egress-policy-cache-ttl), which the wait of SetEnvironmentEgressPolicy uses. Unset leaves the server's default, 10s, Substrate's default")
 	cmd.Flags().IntVar(&mCfg.routerPoolSize, "router-pool-size", 0, "render ate-env-api's -router-pool-size: the number of gRPC connections it keeps to the atenet router and shares between guest calls; 0 opens one connection per guest call. Unset leaves the choice to the server: ATE_ENV_ROUTER_POOL_SIZE when set, else 0")
@@ -1033,6 +1069,7 @@ ate-env manifest workerpool`,
 	cmd.AddCommand(newManifestWorkerPoolCommand())
 	cmd.AddCommand(newManifestAccessPolicyCommand())
 	cmd.AddCommand(newManifestAuthSecretCommand())
+	cmd.AddCommand(newManifestPortCapabilitySecretCommand())
 	cmd.AddCommand(newManifestReporterCommand())
 	cmd.AddCommand(newManifestCollectorCommand())
 
@@ -1139,6 +1176,75 @@ replace the Secret's value; ate-env-api reads the new value once the kubelet upd
 	cmd.Flags().StringVar(&namespace, "namespace", namespace, "Kubernetes namespace ate-env-api runs in")
 	cmd.Flags().StringVar(&name, "name", name, "Secret name; pass the same value to ate-env manifest --auth-token-secret")
 	return cmd
+}
+
+func newManifestPortCapabilitySecretCommand() *cobra.Command {
+	namespace := apiservice.DefaultNamespace
+	name := defaultPortCapabilitySecret
+	cmd := &cobra.Command{
+		Use:   "port-capability-secret",
+		Short: "Generate the Secret with the keys of ate-env-api's v2 port capabilities",
+		Long: `Port-capability-secret prints a Kubernetes Secret whose key keys.yaml holds one
+new key: 32 random bytes in standard base64 with padding, with an id from the
+UTC time of the run and a random suffix. ate-env manifest
+--api-port-capability-secret mounts it into ate-env-api as the key of its v2
+port capabilities. Each run prints a new key, thus create the Secret once and
+do not apply it again:
+
+  ate-env manifest port-capability-secret | kubectl create -f -
+
+To rotate, add the key of a new run to the top of the list in keys.yaml, and
+remove the old key after the longest capability TTL in use. Removing a key
+revokes every capability it signed. docs/deployment.md gives the steps.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			namespace = strings.TrimSpace(namespace)
+			name = strings.TrimSpace(name)
+			if namespace == "" {
+				return errors.New("--namespace is empty")
+			}
+			if name == "" {
+				return errors.New("--name is empty")
+			}
+			keys, err := newPortCapabilityKeyFile(time.Now())
+			if err != nil {
+				return err
+			}
+			return writeManifests(cmd.OutOrStdout(), []any{buildPortCapabilitySecret(namespace, name, keys)})
+		},
+	}
+	cmd.Flags().StringVar(&namespace, "namespace", namespace, "Kubernetes namespace ate-env-api runs in")
+	cmd.Flags().StringVar(&name, "name", name, "Secret name; pass the same value to ate-env manifest --api-port-capability-secret")
+	return cmd
+}
+
+// newPortCapabilityKeyFile returns the content of a -port-capability-key-file
+// with one key: portCapabilityKeyBytes from crypto/rand in standard base64,
+// with an id from now in UTC and a random suffix, so the key of another run
+// has another id.
+func newPortCapabilityKeyFile(now time.Time) (string, error) {
+	b := make([]byte, portCapabilityKeyBytes+2)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generating the key: %w", err)
+	}
+	id := "k-" + now.UTC().Format("20060102-150405") + "-" + hex.EncodeToString(b[portCapabilityKeyBytes:])
+	b = b[:portCapabilityKeyBytes]
+	return "keys:\n  - id: " + id + "\n    secret: " + base64.StdEncoding.EncodeToString(b) + "\n", nil
+}
+
+// buildPortCapabilitySecret returns the Secret that holds ate-env-api's port
+// capability keys.
+func buildPortCapabilitySecret(namespace, name, keys string) *corev1.Secret {
+	return &corev1.Secret{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Secret"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: namespace,
+			Labels:    map[string]string{"app": apiName},
+		},
+		Type:       corev1.SecretTypeOpaque,
+		StringData: map[string]string{portCapabilitySecretKey: keys},
+	}
 }
 
 // newAuthToken returns a random caller token: authTokenBytes from
@@ -2134,6 +2240,23 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 				Secret: &corev1.SecretVolumeSource{
 					SecretName: cfg.authTokensSecret,
 					Items:      []corev1.KeyToPath{{Key: authTokensSecretKey, Path: authTokensSecretKey}},
+				},
+			},
+		})
+	}
+	if cfg.portCapabilitySecret != "" {
+		args = append(args, "-port-capability-key-file="+portCapabilityMountPath+"/"+portCapabilitySecretKey)
+		mounts = append(mounts, corev1.VolumeMount{
+			Name:      "ate-env-port-capability",
+			MountPath: portCapabilityMountPath,
+			ReadOnly:  true,
+		})
+		volumes = append(volumes, corev1.Volume{
+			Name: "ate-env-port-capability",
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: cfg.portCapabilitySecret,
+					Items:      []corev1.KeyToPath{{Key: portCapabilitySecretKey, Path: portCapabilitySecretKey}},
 				},
 			},
 		})

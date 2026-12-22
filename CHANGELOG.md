@@ -7,6 +7,11 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env manifest --api-port-capability-secret <name>` mounts key `keys.yaml` of that Secret
+  into `ate-env-api` as a directory, so a key rotation reaches the pod, and passes
+  `-port-capability-key-file`. It fails with `--insecure-no-auth`, and the pod starts once the
+  Secret exists. `ate-env manifest port-capability-secret` prints a Secret with one new key
+  (caller-auth plan part 3, `CA-75`).
 - `ate-env manifest --auth-tokens-secret <name>` mounts key `tokens` of that
   Secret into `ate-env-api` as a directory, so an update reaches the pod, and
   passes `-auth-tokens-file`. It fails with `--insecure-no-auth`

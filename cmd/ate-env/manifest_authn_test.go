@@ -15,8 +15,11 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -524,4 +527,155 @@ func TestCA50ManifestAuthTokensSecret(t *testing.T) {
 
 	checkManifestFails(t, []string{"--auth-tokens-secret=team-tokens", "--insecure-no-auth"}, "--auth-tokens-secret", "--insecure-no-auth")
 	checkManifestFails(t, []string{"--auth-tokens-secret=  "}, "--auth-tokens-secret")
+}
+
+// TestCA75ManifestPortCapabilitySecret: CA-75, --api-port-capability-secret
+// mounts key keys.yaml of the Secret read-only as a directory without
+// subPath, so a rotation reaches the pod, and passes
+// -port-capability-key-file. Without the flag the pod has neither; empty, the
+// command fails with no output.
+func TestCA75ManifestPortCapabilitySecret(t *testing.T) {
+	pod := manifestDeployment(t, "--api-port-capability-secret= team-portcap ").Spec.Template.Spec
+	checkPodInvariants(t, pod)
+	args := pod.Containers[0].Args
+	for _, want := range []string{
+		"-port-capability-key-file=/var/run/secrets/ate-env-port-capability/keys.yaml",
+		"-auth-token-file=/var/run/secrets/ate-env-auth/token",
+	} {
+		if !slices.Contains(args, want) {
+			t.Errorf("args %v lack %q", args, want)
+		}
+	}
+	vol, mount := findVolume(pod, "ate-env-port-capability")
+	if vol == nil || mount == nil {
+		t.Fatalf("pod lacks the ate-env-port-capability volume or mount: %+v", pod.Volumes)
+	}
+	if mount.MountPath != "/var/run/secrets/ate-env-port-capability" || !mount.ReadOnly || mount.SubPath != "" {
+		t.Errorf("mount %+v, want /var/run/secrets/ate-env-port-capability read-only without subPath", mount)
+	}
+	want := corev1.SecretVolumeSource{
+		SecretName: "team-portcap",
+		Items:      []corev1.KeyToPath{{Key: "keys.yaml", Path: "keys.yaml"}},
+	}
+	// A required Secret and key keep the pod from starting without them.
+	if vol.Secret == nil || vol.Secret.SecretName != want.SecretName || !slices.Equal(vol.Secret.Items, want.Items) || vol.Secret.Optional != nil {
+		t.Errorf("volume %+v, want Secret %+v", vol.VolumeSource, want)
+	}
+
+	// Next to the authorization policy and mTLS, all render.
+	policy := writeTestFile(t, t.TempDir(), "policy.yaml", authnPolicy)
+	pod = manifestDeployment(t, "--api-port-capability-secret=team-portcap", "--api-authz-policy-file="+policy, "--api-client-ca=podidentity").Spec.Template.Spec
+	checkPodInvariants(t, pod)
+	for _, want := range []string{"-port-capability-key-file=/var/run/secrets/ate-env-port-capability/keys.yaml", "-authz-policy-file=", "-tls-client-ca-file="} {
+		if !slices.ContainsFunc(pod.Containers[0].Args, func(a string) bool { return strings.HasPrefix(a, want) }) {
+			t.Errorf("with a policy and mTLS: args %v lack %q", pod.Containers[0].Args, want)
+		}
+	}
+
+	pod = manifestDeployment(t).Spec.Template.Spec
+	if vol, mount := findVolume(pod, "ate-env-port-capability"); vol != nil || mount != nil {
+		t.Errorf("default pod has the ate-env-port-capability volume or mount: %+v", pod.Volumes)
+	}
+	for _, a := range pod.Containers[0].Args {
+		if strings.HasPrefix(a, "-port-capability-key-file") {
+			t.Errorf("default args %v carry %q", pod.Containers[0].Args, a)
+		}
+	}
+
+	checkManifestFails(t, []string{"--api-port-capability-secret=  "}, "--api-port-capability-secret")
+}
+
+// TestCA75ManifestRefusesWithNoAuth: CA-75, --api-port-capability-secret with
+// --insecure-no-auth fails with no output, in either order.
+func TestCA75ManifestRefusesWithNoAuth(t *testing.T) {
+	for _, args := range [][]string{
+		{"--api-port-capability-secret=team-portcap", "--insecure-no-auth"},
+		{"--insecure-no-auth", "--api-port-capability-secret=team-portcap"},
+	} {
+		checkManifestFails(t, args, "--api-port-capability-secret", "--insecure-no-auth")
+	}
+}
+
+// TestCA75PortCapabilitySecretCommand: CA-75, "ate-env manifest
+// port-capability-secret" prints a Secret whose keys.yaml holds one key of 32
+// random bytes in standard base64 with padding, new on each run with a new
+// id, in a file that ate-env-api loads at start.
+func TestCA75PortCapabilitySecretCommand(t *testing.T) {
+	run := func(args ...string) corev1.Secret {
+		t.Helper()
+		cmd := newManifestCommand()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetArgs(append([]string{"port-capability-secret"}, args...))
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		var s corev1.Secret
+		if err := yaml.UnmarshalStrict(buf.Bytes(), &s); err != nil {
+			t.Fatalf("%q: %v", buf.String(), err)
+		}
+		return s
+	}
+	type keyFile struct {
+		Keys []struct {
+			ID     string `json:"id"`
+			Secret string `json:"secret"`
+		} `json:"keys"`
+	}
+	key := func(s corev1.Secret) (id, secret string) {
+		t.Helper()
+		if len(s.StringData) != 1 || len(s.Data) != 0 {
+			t.Fatalf("stringData %v data %v, want only keys.yaml", s.StringData, s.Data)
+		}
+		var f keyFile
+		if err := yaml.UnmarshalStrict([]byte(s.StringData["keys.yaml"]), &f); err != nil {
+			t.Fatalf("keys.yaml %q: %v", s.StringData["keys.yaml"], err)
+		}
+		if len(f.Keys) != 1 {
+			t.Fatalf("keys.yaml %q: want one key", s.StringData["keys.yaml"])
+		}
+		b, err := base64.StdEncoding.Strict().DecodeString(f.Keys[0].Secret)
+		if err != nil || len(b) != 32 || base64.StdEncoding.EncodeToString(b) != f.Keys[0].Secret {
+			t.Errorf("secret %q: want 32 bytes in standard base64 with padding (err %v)", f.Keys[0].Secret, err)
+		}
+		// ate-env-api loads the file as printed (CA-65).
+		p := writeTestFile(t, t.TempDir(), "keys.yaml", s.StringData["keys.yaml"])
+		if _, err := apiservice.NewPortCapabilityKeysFromFile(p, t.Logf); err != nil {
+			t.Errorf("ate-env-api refuses keys.yaml %q: %v", s.StringData["keys.yaml"], err)
+		}
+		return f.Keys[0].ID, f.Keys[0].Secret
+	}
+	a, b := run(), run("--namespace", "team-env", "--name", "team-portcap")
+	if a.Kind != "Secret" || a.Type != corev1.SecretTypeOpaque {
+		t.Errorf("kind %v type %v, want an Opaque Secret", a.Kind, a.Type)
+	}
+	if a.Name != "ate-env-api-port-capability" || a.Namespace != "ate-env" {
+		t.Errorf("metadata %+v, want ate-env-api-port-capability in ate-env", a.ObjectMeta)
+	}
+	if b.Name != "team-portcap" || b.Namespace != "team-env" {
+		t.Errorf("metadata %+v, want team-portcap in team-env", b.ObjectMeta)
+	}
+	// The two runs likely share a second: the id still differs, so the
+	// keys of both fit in one file.
+	idA, secretA := key(a)
+	idB, secretB := key(b)
+	if secretA == secretB {
+		t.Error("two runs printed the same key")
+	}
+	if idA == idB {
+		t.Errorf("two runs printed the same id %q", idA)
+	}
+	for _, bad := range [][]string{{"--namespace="}, {"--namespace=  "}, {"--name="}, {"--name=  "}} {
+		cmd := newManifestCommand()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(io.Discard)
+		cmd.SetArgs(append([]string{"port-capability-secret"}, bad...))
+		if err := cmd.Execute(); err == nil {
+			t.Errorf("port-capability-secret %v: want error", bad)
+		}
+		if strings.Contains(out.String(), "kind:") {
+			t.Errorf("port-capability-secret %v: printed a Secret on error", bad)
+		}
+	}
 }
