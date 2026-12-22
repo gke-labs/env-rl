@@ -82,6 +82,12 @@ AUTH_TOKEN = os.environ.get("SUBSTRATE_ENV_AUTH_TOKEN")
 EXPECTED_MARKER = os.environ.get("ATE_ENV_EXPECTED_MARKER")
 # The --route-timeout that hack/ci/e2e.py set on the router for RS-32.
 ROUTE_TIMEOUT = os.environ.get("ATE_ENV_ROUTE_TIMEOUT")
+# CA-76: the phase of CA-21 in hack/ci/e2e.py deploys OIDC, a policy and the
+# key Secret of port capabilities, and passes a token whose OIDC principal is
+# CA76_PRINCIPAL. The policy binds it to the client's atespace and not to
+# CA76_DENIED_ATESPACE.
+CA76_PRINCIPAL = os.environ.get("ATE_ENV_CA76_PRINCIPAL")
+CA76_DENIED_ATESPACE = os.environ.get("ATE_ENV_CA76_DENIED_ATESPACE")
 
 pytestmark = pytest.mark.skipif(
     not TARGET,
@@ -752,6 +758,85 @@ async def test_create_from_image(client):
 
     for e in envs:
         await _wait_until_deleted(e)
+
+
+def _capability_principal(cap: str) -> str:
+    """The principal of a v2 capability "v2.<expiry>.<key id>.<principal>.<mac>",
+    in unpadded base64url."""
+    parts = cap.split(".")
+    assert len(parts) == 5 and parts[0] == "v2", cap
+    return base64.urlsafe_b64decode(parts[3] + "=" * (-len(parts[3]) % 4)).decode()
+
+
+@pytest.mark.skipif(
+    not (CA76_PRINCIPAL and CA76_DENIED_ATESPACE and ROOTFS_IMAGE),
+    reason="the CA-21 phase of hack/ci/e2e.py sets ATE_ENV_CA76_PRINCIPAL and ATE_ENV_CA76_DENIED_ATESPACE; "
+    "the echo server needs ATE_ENV_ROOTFS_IMAGE",
+)
+async def test_ca76_kind_oidc_minted_capability(client):
+    """CA-76: the OIDC principal of a pod's ServiceAccount mints a v2
+    capability for its own principal and exchanges a message over a WebSocket
+    to an environment port through the port proxy, and a changed MAC gets 401.
+    A mint in an atespace the policy does not bind it to gets
+    PermissionDeniedError."""
+    with pytest.raises(PermissionDeniedError) as denied:
+        await client.mint_port_capability(
+            f"pye2e-ca76-{uuid.uuid4().hex[:8]}", 8888, atespace=CA76_DENIED_ATESPACE
+        )
+    assert f'principal "{CA76_PRINCIPAL}" may not use atespace "{CA76_DENIED_ATESPACE}"' in str(denied.value)
+
+    env = await client.create(
+        f"pye2e-ca76-{uuid.uuid4().hex[:8]}", template_name=TEMPLATE, rootfs_image=ROOTFS_IMAGE
+    )
+    try:
+        await _wait_until_serving(env)
+        server_proc = await env.start_process(["python3", "-u", "-c", SERVER_CODE])
+        hello = f"/v1alpha/atespaces/{env.atespace}/envs/{env.id}/ports/8888/hello"
+        deadline = time.monotonic() + 20
+        code = 0
+        while time.monotonic() < deadline:
+            try:
+                code, _ = await asyncio.to_thread(_http_get, TARGET, hello, auth_token=AUTH_TOKEN, timeout=5.0)
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                code = 0
+            if code == 200:
+                break
+            await asyncio.sleep(0.5)
+        assert code == 200, "the port proxy did not reach the echo server"
+
+        cap = await env.mint_port_capability(8888)
+        assert _capability_principal(cap.capability) == CA76_PRINCIPAL
+        ws_code, ws = await asyncio.to_thread(
+            _ws_connect,
+            TARGET,
+            f"/v1alpha/atespaces/{env.atespace}/envs/{env.id}/ports/8888/",
+            auth_header=_capability_auth_header(cap.capability),
+        )
+        try:
+            assert ws_code == 101
+            await asyncio.to_thread(ws.sendall, b"ping-ca76\n")
+            assert await asyncio.to_thread(_recv_exact, ws, len(b"ping-ca76\n")) == b"ping-ca76\n"
+        finally:
+            ws.close()
+
+        # The proxy checks the MAC: a changed one gets 401.
+        bad_cap = cap.capability[:-1] + ("0" if cap.capability[-1] != "0" else "1")
+        bad_code, bad_ws = await asyncio.to_thread(
+            _ws_connect,
+            TARGET,
+            f"/v1alpha/atespaces/{env.atespace}/envs/{env.id}/ports/8888/",
+            auth_header=_capability_auth_header(bad_cap),
+        )
+        try:
+            assert bad_code == 401
+        finally:
+            bad_ws.close()
+
+        await server_proc.signal(Signal.TERM)
+        await server_proc.wait()
+    finally:
+        await env.delete()
+    await _wait_until_deleted(env)
 
 
 def test_fleet_lookahead_warm_pool_lifecycle():

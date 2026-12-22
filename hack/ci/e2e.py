@@ -44,6 +44,9 @@ What it does:
       NetworkPolicy, which the OIDC flag refuses. Caller pods in ate-env-ca21 run the ate-env CLI with projected
       ServiceAccount tokens: the bound one creates an environment in the namespace's atespace and gets
       PermissionDenied in another, an unbound one gets PermissionDenied, and another audience Unauthenticated (CA-21).
+      The redeploy also has the port proxy and the key Secret of port capabilities. With a token of the bound
+      ServiceAccount, test_ca76_kind_oidc_minted_capability mints a capability, echoes over a WebSocket through
+      the port proxy, and gets PermissionDenied for a mint in another atespace (CA-76).
       A KEEP_CLUSTER cluster ends with this deployment.
 
 When it runs:
@@ -1071,6 +1074,11 @@ CA21_OTHER_ATESPACE = "ca21-other"
 CA21_TOKEN_PATH = "/var/run/secrets/ca21/token"
 CA21_CA_PATH = "/run/servicedns-ca/trust-bundle.pem"
 CA21_POD_TIMEOUT = 180.0
+# CA-76 (docs/plans/caller-auth/port-capabilities.md): the same phase deploys
+# the key Secret of v2 port capabilities and the port proxy, and the bound
+# ServiceAccount mints a capability and opens a WebSocket with it.
+CA76_SECRET = "ate-env-api-port-capability"
+CA76_TEST = "test_ca76_kind_oidc_minted_capability"
 
 
 def ca21_principal(sa: str) -> str:
@@ -1224,16 +1232,82 @@ def ca21_run_callers(kctl: list[str], cases: list[tuple[str, dict, list[str] | N
     return failures, codes
 
 
-def check_ca21_oidc_policy(target: KindTarget, ate_env: Path, ns: str, tmpl: str, imgs: dict[str, str]) -> None:
-    """CA-21: OIDC with the cluster's issuer and a policy, in Kind.
+def ensure_ca76_key_secret(kctl: list[str], ate_env: Path, ns: str) -> None:
+    """Creates the Secret CA76_SECRET of `ate-env manifest
+    port-capability-secret` in ns unless it exists. Each run of the command
+    prints a new key, so a rerun on REUSE_CLUSTER keeps the key that the pods
+    mount. After a change of the key file format, delete the Secret by hand:
+    kubectl -n <ns> delete secret ate-env-api-port-capability."""
+    if lib.run(*kctl, "-n", ns, "get", "secret", CA76_SECRET, check=False).returncode == 0:
+        return
+    secret = lib.run(str(ate_env), "manifest", "port-capability-secret", "--namespace", ns, "--name", CA76_SECRET).stdout
+    lib.run(*kctl, "create", "-f", "-", input=secret)
+
+
+def check_ca76_minted_capability(root: Path, target: KindTarget, ns: str, tmpl: str, port: int, ca_pem: str) -> None:
+    """CA-76: a pod's OIDC principal mints a port capability, in Kind.
+
+    It runs CA76_TEST of test_full_stack.py over a port-forward and TLS as
+    run_tests does. Its token is a TokenRequest of CA21_BOUND_SA for
+    CA21_AUDIENCE, thus the client calls as the OIDC principal of a pod of
+    that ServiceAccount, as ca21-create does in CA-21. The test mints in
+    CA21_OTHER_ATESPACE and expects PermissionDenied, then mints for port 8888
+    of an environment in ns, echoes a message over a WebSocket through the
+    port proxy, and gets 401 with a changed MAC. Its echo server needs
+    python3, thus it does not run without a rootfs image, like the
+    create-from-image test.
+    """
+    if not target.rootfs_image:
+        lib.step("WARNING: CA-76 NOT RUN: the echo server needs python3 from ATE_ENV_ROOTFS_IMAGE")
+        return
+    lib.step("CA-76: an OIDC principal mints a port capability and opens a WebSocket with it...")
+    kctl = ["kubectl", f"--context={target.context}"]
+    token = lib.run(
+        *kctl, "-n", CA21_NS, "create", "token", CA21_BOUND_SA, "--audience", CA21_AUDIENCE,
+        "--duration", "10m",
+    ).stdout.strip()
+    with tempfile.TemporaryDirectory() as ca_dir, lib.port_forward(target.context, ns, "svc/ate-env-api", port):
+        ca_file = Path(ca_dir) / "ca.pem"
+        ca_file.write_text(ca_pem)
+        env = dict(
+            os.environ,
+            NAMESPACE=ns,
+            ATE_ENV_API_TARGET=f"https://127.0.0.1:{port}",
+            SUBSTRATE_ENV_TLS_CA_FILE=str(ca_file),
+            SUBSTRATE_ENV_TLS_SERVER_NAME=api_server_name(ns),
+            SUBSTRATE_ENV_AUTH_TOKEN=token,
+            ATE_ENV_TEMPLATE=tmpl,
+            ATE_ENV_ROOTFS_IMAGE=target.rootfs_image,
+            ATE_ENV_CA76_PRINCIPAL=ca21_principal(CA21_BOUND_SA),
+            ATE_ENV_CA76_DENIED_ATESPACE=CA21_OTHER_ATESPACE,
+            REPO_ROOT=str(root),
+        )
+        junit = Path(ca_dir) / f"{CA76_TEST}.xml"
+        res = lib.run(
+            *pytest_cmd(), str(root / "clients/python/tests/e2e/test_full_stack.py"), "-v", "-rs", "-k", CA76_TEST,
+            f"--junitxml={junit}", env=env, capture=False, check=False,
+        )
+        if res.returncode != 0:
+            api_logs = lib.run(*kctl, "-n", ns, "logs", "deploy/ate-env-api", "--tail=100", check=False).stdout
+            raise RuntimeError(f"CA-76: pytest -k {CA76_TEST} exited {res.returncode}\nate-env-api logs:\n{api_logs}")
+        require_ran(junit, CA76_TEST)
+
+
+def check_ca21_oidc_policy(
+    root: Path, target: KindTarget, ate_env: Path, ns: str, tmpl: str, imgs: dict[str, str], port: int, ca_pem: str
+) -> None:
+    """CA-21: OIDC with the cluster's issuer and a policy, in Kind, then
+    CA-76 under the same deployment.
 
     It redeploys ate-env-api in ns with --api-tls podcert,
-    --api-oidc-config-file for the cluster's own issuer and
-    --api-authz-policy-file (ca21_policy). The render keeps the template, the
-    images and WORKER_REPLICAS of deploy_manifests and drops its other flags
-    (metrics, port proxy, environment metadata, default egress policy), which
-    the create does not need. `ate-env manifest` refuses the OIDC flag with
-    --network-policy, so this phase renders no NetworkPolicy and deletes the
+    --api-oidc-config-file for the cluster's own issuer,
+    --api-authz-policy-file (ca21_policy), --port-proxy-atespaces ns and
+    --api-port-capability-secret CA76_SECRET, which it creates first. The
+    render keeps the template, the images and WORKER_REPLICAS of
+    deploy_manifests and drops its other flags (metrics, environment
+    metadata, default egress policy), which neither check needs.
+    `ate-env manifest` refuses the OIDC flag with --network-policy, so this
+    phase renders no NetworkPolicy and deletes the
     one of MH-13. It runs after every other check for that reason, and a
     KEEP_CLUSTER cluster ends with this deployment.
     Caller pods in CA21_NS run the ate-env CLI against the Service over TLS
@@ -1244,6 +1318,8 @@ def check_ca21_oidc_policy(target: KindTarget, ate_env: Path, ns: str, tmpl: str
     - a token of the bound ServiceAccount with another audience gets
       Unauthenticated.
     The bound ServiceAccount then deletes its environment when it created one.
+    When every caller passed, check_ca76_minted_capability runs before the
+    namespace CA21_NS is deleted.
     """
     lib.step("CA-21: redeploying ate-env-api with an OIDC provider for the cluster's issuer and a policy...")
     kctl = ["kubectl", f"--context={target.context}"]
@@ -1260,7 +1336,10 @@ def check_ca21_oidc_policy(target: KindTarget, ate_env: Path, ns: str, tmpl: str
             "--api-tls", "podcert",
             "--api-oidc-config-file", str(oidc_file),
             "--api-authz-policy-file", str(policy_file),
+            "--port-proxy-atespaces", ns,
+            "--api-port-capability-secret", CA76_SECRET,
         ).stdout
+    ensure_ca76_key_secret(kctl, ate_env, ns)
     lib.run(*kctl, "-n", ns, "delete", "networkpolicy", "ate-env-api", "--ignore-not-found")
     lib.run(*kctl, "apply", "-f", "-", input=manifest)
     lib.run(*kctl, "-n", ns, "rollout", "status", "deploy/ate-env-api", "--timeout=180s", capture=False)
@@ -1306,6 +1385,7 @@ def check_ca21_oidc_policy(target: KindTarget, ate_env: Path, ns: str, tmpl: str
             # ate-env-api logs why it refused a token, e.g. a failed key fetch.
             api_logs = lib.run(*kctl, "-n", ns, "logs", "deploy/ate-env-api", "--tail=100", check=False).stdout
             raise RuntimeError("CA-21: OIDC callers under the policy:\n" + "\n".join(failures) + "\nate-env-api logs:\n" + api_logs)
+        check_ca76_minted_capability(root, target, ns, tmpl, port, ca_pem)
     finally:
         lib.run(*kctl, "delete", "namespace", CA21_NS, "--ignore-not-found", "--wait=false", check=False)
 
@@ -1445,7 +1525,7 @@ def require_ran(junit: Path, name: str) -> None:
         tests += int(suite.get("tests", 0))
         skipped += int(suite.get("skipped", 0))
     if tests == 0 or skipped:
-        raise RuntimeError(f"RS: pytest -k {name} ran {tests} tests and skipped {skipped}; want each to run")
+        raise RuntimeError(f"pytest -k {name} ran {tests} tests and skipped {skipped}; want each to run")
 
 
 def pick_port() -> int:
@@ -1782,7 +1862,7 @@ def main() -> None:
         run_reporter(root, target, ate_ctl, ate_env, imgs["reporter"])
         check_mh5_security_context(target, REPORTER_NS, "ate-env-reporter")
         # Last: it redeploys ate-env-api without the NetworkPolicy.
-        check_ca21_oidc_policy(target, ate_env, ns, tmpl, imgs)
+        check_ca21_oidc_policy(root, target, ate_env, ns, tmpl, imgs, port, ca_pem)
         lib.step("PASS: E2E Kind pipeline succeeded!")
     finally:
         try:
