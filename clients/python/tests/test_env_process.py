@@ -727,33 +727,40 @@ async def test_shell_window_waits_for_headers(fake_stack, fast_resume, monkeypat
         while not fakes.processes.output_reqs:
             await asyncio.sleep(0.001)
 
-    await asyncio.wait_for(opened(), 10)
-    # The client opened the call before the fake saw it, so its window has
-    # passed once this sleep returns.
-    await asyncio.sleep(window * 2)
-    # Freeze the loop clock, so no timer fires from here on: the client can
-    # end the first stream only when the headers arrive, and the reopen
-    # never reaches its window.
-    now = loop.time()
+    try:
+        await asyncio.wait_for(opened(), 10)
+        # The client opened the call before the fake saw it, so its window has
+        # passed once this sleep returns.
+        await asyncio.sleep(window * 2)
+        # Freeze the loop clock, so no timer fires from here on: the client can
+        # end the first stream only when the headers arrive, and the reopen
+        # never reaches its window.
+        now = loop.time()
 
-    async def finish():
-        release.set()
-        await shell
-        while not fakes.processes.holds:
-            await asyncio.sleep(0)
+        async def finish():
+            release.set()
+            await shell
+            while not fakes.processes.holds:
+                await asyncio.sleep(0)
 
-    with monkeypatch.context() as frozen:
-        frozen.setattr(loop, "time", lambda: now)
-        done = asyncio.create_task(finish())
-        # A thread timer, since loop timers no longer fire.
-        watchdog = threading.Timer(10, loop.call_soon_threadsafe, (done.cancel,))
-        watchdog.start()
-        try:
-            await done
-        except asyncio.CancelledError:
-            pytest.fail("the client did not end the stream once its headers arrived")
-        finally:
-            watchdog.cancel()
+        with monkeypatch.context() as frozen:
+            frozen.setattr(loop, "time", lambda: now)
+            done = asyncio.create_task(finish())
+            # A thread timer, since loop timers no longer fire.
+            watchdog = threading.Timer(10, loop.call_soon_threadsafe, (done.cancel,))
+            watchdog.start()
+            try:
+                await done
+            except asyncio.CancelledError:
+                pytest.fail("the client did not end the stream once its headers arrived")
+            finally:
+                watchdog.cancel()
+    finally:
+        # A failure above can leave the shell call pending; cancel it so the
+        # test fails without a pending-task warning.
+        if not shell.done():
+            shell.cancel()
+            await asyncio.gather(shell, return_exceptions=True)
     holds = fakes.processes.holds
     assert len(holds) == 1 and not holds[0]["ended_before_header"]
     assert len(fakes.processes.output_reqs) == 2
