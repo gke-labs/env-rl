@@ -179,8 +179,10 @@ class Rules(unittest.TestCase):
         self.assertEqual(
             tree.check(),
             [
-                "prefix-unowned: docs/plans/parity/acceptance-criteria.md has 1 AE- rows, "
-                "and AE is not in the prefixes of its plan.toml",
+                (
+                    "prefix-unowned: docs/plans/parity/acceptance-criteria.md has 1 AE- rows, "
+                    "and AE is not in the prefixes of its plan.toml"
+                ),
                 "id-duplicate: AE-1 is in 2 rows (api, parity)",
             ],
         )
