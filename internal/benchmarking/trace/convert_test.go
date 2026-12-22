@@ -18,9 +18,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -512,6 +514,100 @@ func TestConvertTraceSafeReplayWritesAndReadFile(t *testing.T) {
 	}
 	if be.lastSB == nil || len(be.lastSB.readPaths) != 2 || be.lastSB.readPaths[0] != traj.Steps[0].Write.Path || be.lastSB.readPaths[1] != traj.Steps[0].Write.Path {
 		t.Fatalf("readPaths = %v, want [%s %s]", be.lastSB.readPaths, traj.Steps[0].Write.Path, traj.Steps[0].Write.Path)
+	}
+}
+
+// TestConvertTraceSafeReplayArchiveProducerAndRead checks that
+// -safe-replay-writes does not emit a read whose producer it removed (issue
+// #315). A command that only creates an archive under /tmp/ is kept with its
+// read. When a removed hide command created the archive, the read is removed
+// and counted, until a kept step writes the archive again.
+func TestConvertTraceSafeReplayArchiveProducerAndRead(t *testing.T) {
+	line := func(ts int, rest string) string {
+		return fmt.Sprintf(`{"schema_version":"v1","ts":"2026-01-01T00:00:%02dZ","step":1,"env":"e",%s,"ok":true,"dur_ms":1}`+"\n", ts, rest)
+	}
+	exec := func(ts int, script string) string {
+		return line(ts, fmt.Sprintf(`"op":"exec","command":["bash","-c",%q],"exit":0`, script))
+	}
+	read := func(ts int, p string) string {
+		return line(ts, fmt.Sprintf(`"op":"read_file","path":%q,"bytes":80`, p))
+	}
+	const archive = "/tmp/r2e_tests.tar.gz"
+	const hide = "test -d /r2e_tests && tar -C / -czf /tmp/r2e_tests.tar.gz r2e_tests && rm -rf /r2e_tests"
+	create := line(0, `"op":"create"`)
+	del := line(9, `"op":"delete"`)
+
+	type step struct{ run, read, write string }
+	cases := []struct {
+		name  string
+		trace string
+		safe  bool
+		want  []step
+		stats ConvertStats
+	}{
+		{
+			name:  "issue sequence, safe: create-only producer and its read are kept",
+			trace: create + exec(1, "tar -czf /tmp/r2e_tests.tar.gz /r2e_tests") + read(2, archive) + del,
+			safe:  true,
+			want:  []step{{run: "bash -c 'tar -czf /tmp/r2e_tests.tar.gz /r2e_tests'"}, {read: archive}},
+		},
+		{
+			name:  "issue sequence, default mode: unchanged",
+			trace: create + exec(1, "tar -czf /tmp/r2e_tests.tar.gz /r2e_tests") + read(2, archive) + del,
+			want:  []step{{run: "bash -c 'tar -czf /tmp/r2e_tests.tar.gz /r2e_tests'"}, {read: archive}},
+		},
+		{
+			name:  "hide removed: dependent read removed and counted, unrelated read kept",
+			trace: create + exec(1, hide) + read(2, "/tmp/sub/../r2e_tests.tar.gz") + read(3, "/testbed/setup.py") + del,
+			safe:  true,
+			want:  []step{{read: "/testbed/setup.py"}},
+			stats: ConvertStats{RemovedDestructiveOps: 1, RemovedDependentReads: 1},
+		},
+		{
+			name:  "hide in default mode: both kept",
+			trace: create + exec(1, hide) + read(2, archive) + del,
+			want:  []step{{run: "bash -c '" + hide + "'"}, {read: archive}},
+		},
+		{
+			name: "hide removed, then a kept write of the archive: read kept",
+			trace: create + exec(1, hide) +
+				line(2, `"op":"write_file","path":"/tmp/r2e_tests.tar.gz","bytes":4`) + read(3, archive) + del,
+			safe:  true,
+			want:  []step{{write: archive}, {read: archive}},
+			stats: ConvertStats{RemovedDestructiveOps: 1},
+		},
+		{
+			name:  "extract and archive outside /tmp are still removed",
+			trace: create + exec(1, "tar -xzf /tmp/r2e_tests.restore.tar.gz -C /testbed") + exec(2, "tar -czf /testbed/r2e_tests.tar.gz /r2e_tests") + del,
+			safe:  true,
+			want:  []step{{run: "true"}},
+			stats: ConvertStats{RemovedDestructiveOps: 2},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conv, err := ConvertTrace(strings.NewReader(tc.trace), ConvertOptions{SafeReplayWrites: tc.safe})
+			if err != nil {
+				t.Fatalf("ConvertTrace: %v", err)
+			}
+			if !reflect.DeepEqual(conv.Stats, tc.stats) {
+				t.Errorf("stats = %+v, want %+v", conv.Stats, tc.stats)
+			}
+			var got []step
+			for _, s := range conv.Representative.Steps {
+				g := step{run: s.Run}
+				if s.Read != nil {
+					g.read = s.Read.Path
+				}
+				if s.Write != nil {
+					g.write = s.Write.Path
+				}
+				got = append(got, g)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("steps = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -142,6 +142,11 @@ traces:
   `/r2e_tests` hide/restore commands while keeping compound commands that also
   perform other work (logging a warning naming each trajectory and step), and
   guards `/r2e_tests` symlink restoration (`ln -sfn`) before `run_tests.sh`.
+  A command that only creates archives under `/tmp/` with `tar` short options
+  (`tar -czf /tmp/r2e_tests.tar.gz /r2e_tests`) removes nothing and is kept.
+  When a removed command created an archive, a later `read_file` of that
+  archive is removed too and counted in `removed_dependent_reads`, until a kept
+  step writes the archive again.
   Transformation counts are printed to stderr and always written to
   `convert-stats.json` in the output directory (even when all counts are zero).
 - `-pace-start-to-start`: records start-to-start intervals in `Step.Think` and
