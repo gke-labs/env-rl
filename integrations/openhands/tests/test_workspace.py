@@ -38,8 +38,10 @@ from ate_env_rl import (
     EnvError,
     EnvironmentInfo,
     EnvironmentStatus,
+    FailedPreconditionError,
     GuestProbe,
     InfrastructureError,
+    InvalidArgumentError,
     NotFoundError,
     ProbeResult,
     RpcError,
@@ -465,6 +467,8 @@ def test_an_expired_capability_does_not_open_the_websocket(stack, tmp_path, monk
     monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "3")
     api_url, state = stack
     state.api_token = "api-secret"
+    # A v1 capability: a server that lists port_capability_mint refuses a 1 s TTL (CA-74).
+    state.features = None
     with make(api_url, state, tmp_path, api_token="api-secret", ws_capability_ttl=1) as ws:
         time.sleep(1.5)
         assert ws.execute_command("echo ok", timeout=30).stdout.strip() == "ok"  # the token
@@ -542,10 +546,12 @@ def test_errors_do_not_contain_the_capability(stack, tmp_path, no_finalizer):
 
 def test_resume_renews_the_capability(stack, tmp_path, monkeypatch):
     """A pause longer than ws_capability_ttl: the resume renews the capability, thus
-    a conversation reattached after it opens its event WebSocket."""
+    a conversation reattached after it opens its event WebSocket. A v1 capability: a server
+    that lists port_capability_mint refuses a 1 s TTL (test_ca74_workspace_rounds_ttl_up)."""
     monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "5")
     api_url, state = stack
     state.api_token = "api-secret"
+    state.features = None
     with make(api_url, state, tmp_path, api_token="api-secret", ws_capability_ttl=1) as ws:
         before = _capability_of(ws)
         ws.pause()
@@ -645,6 +651,177 @@ def test_get_secrets_urls_carry_no_capability(monkeypatch, no_finalizer):
     assert "@" not in secrets["GH"].url
     assert "ate-env-capability" not in secrets["GH"].url
     assert secrets["GH"].url.endswith("/api/settings/secrets/GH")
+
+
+# -- minted port capabilities (CA-74) ---------------------------------------------
+
+MINT = "port_capability_mint"
+
+
+def _minted(state, ws) -> dict:
+    """The fake server's record of the capability in host."""
+    return state.minted[_capability_of(ws)]
+
+
+def _converse(ws) -> None:
+    conversation = _open_conversation(ws)
+    try:
+        assert conversation.state.id
+    finally:
+        conversation.close()
+
+
+@pytest.mark.parametrize("source", ["api_token", "env"])
+def test_ca74_workspace_mints_capability(source, stack, tmp_path, monkeypatch):
+    """CA-74: on a server that lists port_capability_mint, host carries the capability that
+    the server minted for the bearer token, and the event WebSocket opens with it."""
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "5")
+    api_url, state = stack
+    state.api_token = "api-secret"
+    state.features = ["rootfs_image", MINT]
+    kw = {"api_token": "api-secret"}
+    if source == "env":
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "api-secret")
+        kw = {}
+    with make(api_url, state, tmp_path, **kw) as ws:
+        assert _capability_of(ws).startswith("v2.")
+        assert state.mints == [{"id": ws.env_id, "atespace": DEFAULT_ATESPACE, "port": 8000,
+                                "ttl": 86400.0, "token": "api-secret", "client_cn": None}]
+        assert _minted(state, ws)["token"] == "api-secret"
+        _converse(ws)
+    assert _websocket_upgrades(state)
+
+
+@pytest.mark.parametrize("source", ["api_token_file", "env"])
+def test_ca74_workspace_mints_from_token_file(source, stack, tmp_path, monkeypatch):
+    """CA-74: api_token_file and SUBSTRATE_ENV_AUTH_TOKEN_FILE mint with the file's token."""
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "5")
+    api_url, state = stack
+    token_file = tmp_path / "token"
+    token_file.write_text("file-secret\n", encoding="utf-8")
+    state.api_token = "file-secret"
+    state.features = [MINT]
+    kw = {"api_token_file": token_file}
+    if source == "env":
+        monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(token_file))
+        kw = {}
+    with make(api_url, state, tmp_path, **kw) as ws:
+        assert [m["token"] for m in state.mints] == ["file-secret"]
+        assert _minted(state, ws)["token"] == "file-secret"
+        _converse(ws)
+
+
+def test_ca74_workspace_resume_mints_capability(stack, tmp_path, monkeypatch):
+    """CA-74: resume() and renew_ws_capability() each mint a new capability."""
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "5")
+    api_url, state = stack
+    state.api_token = "api-secret"
+    state.features = [MINT]
+    with make(api_url, state, tmp_path, api_token="api-secret", ws_capability_ttl=60) as ws:
+        first = _capability_of(ws)
+        ws.pause()
+        ws.resume()
+        resumed = _capability_of(ws)
+        assert resumed != first and resumed in state.minted
+        ws.renew_ws_capability()
+        assert _capability_of(ws) not in (first, resumed)
+        assert [m["ttl"] for m in state.mints] == [60.0, 60.0, 60.0]
+        _converse(ws)
+
+
+def test_ca74_workspace_token_file_rotation(stack, tmp_path, monkeypatch):
+    """CA-74, CA-78: a token file rotation revokes the minted capability, and
+    renew_ws_capability() and resume() mint again with the current token."""
+    from openhands.sdk.conversation.exceptions import WebSocketConnectionError
+
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "3")
+    api_url, state = stack
+    token_file = tmp_path / "token"
+    token_file.write_text("tok-v1\n", encoding="utf-8")
+    state.api_token = "tok-v1"
+    state.features = [MINT]
+    with make(api_url, state, tmp_path, api_token_file=token_file) as ws:
+        _atomic_write_token(token_file, "tok-v2\n")
+        state.api_token = "tok-v2"
+        with pytest.raises(WebSocketConnectionError):
+            _open_conversation(ws)
+        ws.renew_ws_capability()
+        assert _minted(state, ws)["token"] == "tok-v2"
+        _converse(ws)
+
+        _atomic_write_token(token_file, "tok-v3\n")
+        state.api_token = "tok-v3"
+        ws.pause()
+        ws.resume()
+        assert _minted(state, ws)["token"] == "tok-v3"
+        _converse(ws)
+    assert [m["token"] for m in state.mints] == ["tok-v1", "tok-v2", "tok-v3"]
+
+
+@pytest.mark.parametrize("features", [None, [], ["rootfs_image"]])
+def test_ca74_workspace_v1_fallback(features, stack, tmp_path, monkeypatch):
+    """CA-74: a server that does not list port_capability_mint, or predates GetServerInfo,
+    gets a v1 capability from the bearer token at construction, renewal and resume."""
+    monkeypatch.setenv("OPENHANDS_REMOTE_WS_READY_TIMEOUT", "5")
+    api_url, state = stack
+    state.api_token = "api-secret"
+    state.features = features
+    with make(api_url, state, tmp_path, api_token="api-secret") as ws:
+        assert _capability_of(ws).startswith("v1.")
+        ws.renew_ws_capability()
+        assert _capability_of(ws).startswith("v1.")
+        ws.pause()
+        ws.resume()
+        assert _capability_of(ws).startswith("v1.")
+        _converse(ws)
+    assert state.mints == []
+
+
+@pytest.mark.parametrize("knob, code, error", [
+    ("mint_code", grpc.StatusCode.FAILED_PRECONDITION, FailedPreconditionError),
+    ("mint_code", grpc.StatusCode.UNIMPLEMENTED, RpcError),
+    ("server_info_code", grpc.StatusCode.UNAVAILABLE, RpcError),
+])
+def test_ca74_workspace_mint_error_no_fallback(knob, code, error, no_finalizer, stack,
+                                               tmp_path):
+    """CA-74: when the server lists port_capability_mint and the mint fails, the workspace
+    raises the error and computes no v1 capability. A GetServerInfo error other than
+    UNIMPLEMENTED is raised too."""
+    api_url, state = stack
+    state.api_token = "api-secret"
+    state.features = [MINT]
+    setattr(state, knob, code)
+    with pytest.raises(error):
+        make(api_url, state, tmp_path, api_token="api-secret")
+    assert state.deletes == [state.creates[0]["id"]], "the failed constructor cleans up"
+
+    setattr(state, knob, None)
+    ws = make(api_url, state, tmp_path, api_token="api-secret")
+    try:
+        host = ws.host
+        setattr(state, knob, code)
+        for renew in (ws.renew_ws_capability, ws.resume):
+            with pytest.raises(error):
+                renew()
+            assert ws.host == host
+    finally:
+        ws.cleanup()
+    assert len(state.mints) == (4 if knob == "mint_code" else 1)
+
+
+def test_ca74_workspace_rounds_ttl_up(no_finalizer, stack, tmp_path):
+    """CA-74: the mint asks for ws_capability_ttl rounded up to whole seconds, and the
+    server's InvalidArgument for a value below 60 seconds is raised."""
+    api_url, state = stack
+    state.api_token = "api-secret"
+    state.features = [MINT]
+    with make(api_url, state, tmp_path, api_token="api-secret", ws_capability_ttl=90.2) as ws:
+        assert state.mints[-1]["ttl"] == 91.0
+        assert _minted(state, ws)
+    with pytest.raises(InvalidArgumentError):
+        make(api_url, state, tmp_path, api_token="api-secret", ws_capability_ttl=1)
+    assert state.mints[-1]["ttl"] == 1.0
+    assert len(state.deletes) == 2
 
 
 # -- answers that waiting cannot change ------------------------------------------
