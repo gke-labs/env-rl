@@ -12,6 +12,14 @@ user needs to know across them.
   `-port-capability-key-file`. It fails with `--insecure-no-auth`, and the pod starts once the
   Secret exists. `ate-env manifest port-capability-secret` prints a Secret with one new key
   (caller-auth plan part 3, `CA-75`).
+- `MintPortCapability` returns a `v2` port capability for one environment port, bound to the
+  caller's principal (`token:static`, `token:<name>`, `mtls:` or `oidc:`) and, for a `token:`
+  principal, to the bearer token of the call. `time_to_live` is whole seconds from 60 to 604500,
+  one hour by default. The policy check uses the request's atespace, and the call makes no
+  control-plane call. With `-port-capability-key-file`, `GetServerInfo` lists
+  `port_capability_mint`. The Go `Client.MintPortCapability` and Python
+  `Client.mint_port_capability` call it (caller-auth plan part 3, `CA-60` to `CA-62`, `CA-67`,
+  `CA-68`, `CA-72`, `CA-77`, `CA-78`).
 - `ate-env manifest --auth-tokens-secret <name>` mounts key `tokens` of that
   Secret into `ate-env-api` as a directory, so an update reaches the pod, and
   passes `-auth-tokens-file`. It fails with `--insecure-no-auth`
@@ -21,7 +29,7 @@ user needs to know across them.
   with the first key of the file and verified with each, and is authorized as that principal on
   each use while the server can still authenticate it. A token rotation, a removed key or an
   explicit empty `keys` list revokes it. `v1` capabilities still authenticate as `token:static`.
-  Nothing mints `v2` capabilities yet (caller-auth plan part 3, `CA-63` to `CA-67`, `CA-69` to `CA-71`, `CA-78`).
+  `MintPortCapability` mints them (caller-auth plan part 3, `CA-63` to `CA-67`, `CA-69` to `CA-71`, `CA-78`).
 - `benchmarking/swebench/run-in-cluster.sh`: add `BUILD_ONLY=1` (build and push the loader image
   without launching a Job) and `LOADER_IMAGE=<image>` (launch a Job from a prebuilt image without
   `KO_DOCKER_REPO` or `ko` on the client, and without `go` when `SKIP_REPORT=1`).

@@ -246,7 +246,7 @@ func main() {
 		oidcConfigFile    = flag.String("oidc-config-file", "", "YAML file of OIDC providers, with the jwtProviders keys of Substrate's ateapi config (name, issuer, audiences, certificateAuthorityFile, discoveryTokenFile); it turns on the OIDC authenticator. A bearer token that is not the -auth-token-file token is verified as an RS256 or ES256 JWT from a provider's issuer, with one of its audiences and 60 s of clock skew, and authenticates as oidc:<name>:<sub>. Keys come from the issuer's discovery jwks_uri, refreshed hourly and on an unknown kid at most once per minute; the last keys serve for 24 hours while refreshes fail. Read once at start; a file that is missing or not valid ends the process. The port proxy refuses to forward a JWT whose iss and aud match a provider. Needs -authz-policy-file")
 		authzPolicyFile   = flag.String("authz-policy-file", "", "YAML or JSON file that binds principals to atespaces: bindings, each with members (token:static, token:<name>, anonymous, mtls:<SPIFFE ID>, oidc:<provider>:<sub>, where an mtls: or oidc: member may end in * after a : or / to match a prefix) and atespaces (DNS labels, or * for every atespace). With it, each gRPC call, MCP request and port-proxy request (all three forms, with each port capability authorized on each use as the principal it carries: token:static for a v1 capability, the signed principal for a v2 capability of -port-capability-key-file) needs a binding of its principal and the atespace it acts in, else PermissionDenied or 403 before -port-proxy-atespaces, -list-environments-atespaces, any wake or any dial; GetServerInfo, and ListPlacementDomains without a template or atespace, need a binding of the principal in any atespace. MCP also refuses a non-DNS-label id or atespace with 400 before the lookup. The file is checked on each request and parsed again when it changes; open streams and port-proxy WebSockets stay open, and a change that fails to read or validate keeps the last valid policy and is logged. A file that is not valid at start ends the process. Empty (the default) lets each caller use every atespace, within -port-proxy-atespaces and -list-environments-atespaces")
 		insecurePlaintext = flag.Bool("insecure-plaintext", false, "serve plaintext on a non-loopback -listen address on purpose; without this flag and without -tls-cert-file, such an address ends the process at start. An error with -tls-cert-file")
-		portCapKeyFile    = flag.String("port-capability-key-file", "", "YAML file of the keys of v2 port capabilities: keys, a list of id (1 to 32 bytes of a-z, 0-9 and -) and secret (standard base64 with padding, 32 bytes or more). The first key signs and each key verifies. The port proxy authenticates a v2 capability as the principal it carries while the server can still authenticate that principal: token:static and token:<name> with the token it was signed under, mtls: with -tls-client-ca-file, oidc:<provider>: with that provider. Re-read when the file changes, keeping the last valid keys on an error; removing a key revokes the capabilities it signed, and an explicit empty list (keys: []) refuses every v2 capability. A file that is missing or not valid at start ends the process. Needs -auth-token-file, -auth-tokens-file, -tls-client-ca-file or -oidc-config-file")
+		portCapKeyFile    = flag.String("port-capability-key-file", "", "YAML file of the keys of v2 port capabilities: keys, a list of id (1 to 32 bytes of a-z, 0-9 and -) and secret (standard base64 with padding, 32 bytes or more). The first key signs the capabilities that MintPortCapability returns for the caller's principal (GetServerInfo lists port_capability_mint), and each key verifies. The port proxy authenticates a v2 capability as the principal it carries while the server can still authenticate that principal: token:static and token:<name> with the token it was signed under, mtls: with -tls-client-ca-file, oidc:<provider>: with that provider. Re-read when the file changes, keeping the last valid keys on an error; removing a key revokes the capabilities it signed, and an explicit empty list (keys: []) refuses every v2 capability. A file that is missing or not valid at start ends the process. Needs -auth-token-file, -auth-tokens-file, -tls-client-ca-file or -oidc-config-file")
 		insecureNoAuth    = flag.Bool("insecure-no-auth", false, "serve gRPC, MCP and port-proxy callers without authentication, as the principal anonymous, on a non-loopback -listen address on purpose; without this flag and without an authenticator (-auth-token-file, -auth-tokens-file, -tls-client-ca-file, -oidc-config-file), such an address ends the process at start. An error with any of the four")
 		wakeBudget        = flag.Duration("wake-budget", apiservice.DefaultWakeBudget, "how long a guest gRPC call waits for a suspended environment to wake before failing; cold image pulls, cross-region snapshot reads and the template's wakeup probe exceed the router's own hold of about 10 s. A port-proxy request waits on the router instead and gets 503 with Retry-After while the wake goes on; this budget applies to it only when the router refuses the tunnel itself")
 		wakeRunningBudget = flag.Duration("wake-running-budget", apiservice.DefaultWakeRunningBudget, "how long a guest call waits when the environment is already RUNNING but the router still answers Unavailable (guest not yet listening vs. path down)")
@@ -463,6 +463,14 @@ func main() {
 		Version:   buildVersion(),
 		PortProxy: *atenetConn != "",
 	}
+	apisvc.PortCapabilityKeys = capKeys
+	var ppAtespaceList []string
+	if *atenetConn != "" {
+		if ppAtespaceList, err = atespacesFlag("port-proxy-atespaces", *ppAtespaces); err != nil {
+			log.Fatalf("port proxy: %v", err)
+		}
+		apisvc.PortProxyAtespaces = ppAtespaceList
+	}
 	apisvc.RouterTLS = routerTLS
 	apisvc.RouterIdentity = routerIdentity
 	apisvc.Metrics = metrics
@@ -513,10 +521,6 @@ func main() {
 	var handler http.Handler = mux
 	if *atenetConn != "" {
 		origins := splitCSV(*ppOrigins)
-		atespaces, err := atespacesFlag("port-proxy-atespaces", *ppAtespaces)
-		if err != nil {
-			log.Fatalf("port proxy: %v", err)
-		}
 		ppOpts := portproxy.Options{
 			ConnectAddr:           *atenetConn,
 			TLS:                   routerTLS,
@@ -527,7 +531,7 @@ func main() {
 			PortHostSuffix:        *ppHostSuffix,
 			WakeBudget:            *wakeBudget,
 			WakeWaitCap:           *ppWakeWaitCap,
-			Atespaces:             atespaces,
+			Atespaces:             ppAtespaceList,
 		}
 		if metrics != nil {
 			// A first contact through the port proxy ends create_to_ready too.

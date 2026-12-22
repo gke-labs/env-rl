@@ -55,6 +55,7 @@ const (
 	EnvironmentService_ListPlacementDomains_FullMethodName       = "/ateenv.v1alpha.EnvironmentService/ListPlacementDomains"
 	EnvironmentService_WarmImage_FullMethodName                  = "/ateenv.v1alpha.EnvironmentService/WarmImage"
 	EnvironmentService_CheckImagePull_FullMethodName             = "/ateenv.v1alpha.EnvironmentService/CheckImagePull"
+	EnvironmentService_MintPortCapability_FullMethodName         = "/ateenv.v1alpha.EnvironmentService/MintPortCapability"
 )
 
 // EnvironmentServiceClient is the client API for EnvironmentService service.
@@ -184,6 +185,17 @@ type EnvironmentServiceClient interface {
 	// cache can answer OK without contacting the registry. A server that
 	// predates the RPC answers UNIMPLEMENTED.
 	CheckImagePull(ctx context.Context, in *CheckImagePullRequest, opts ...grpc.CallOption) (*CheckImagePullResponse, error)
+	// MintPortCapability returns a v2 port capability for one environment port,
+	// bound to the caller's principal. The port proxy accepts it on WebSocket
+	// upgrades to that port until expire_time, and authorizes each use as that
+	// principal. The call reads no environment: it does not check that the
+	// environment exists. Without -port-capability-key-file, with an empty key
+	// list, for an atespace outside -port-proxy-atespaces, with the port proxy
+	// off, or for a principal longer than 1024 bytes, it answers
+	// FAILED_PRECONDITION. A server that lists the
+	// feature "port_capability_mint" serves it, and one that predates the RPC
+	// answers UNIMPLEMENTED.
+	MintPortCapability(ctx context.Context, in *MintPortCapabilityRequest, opts ...grpc.CallOption) (*MintPortCapabilityResponse, error)
 }
 
 type environmentServiceClient struct {
@@ -373,6 +385,16 @@ func (c *environmentServiceClient) CheckImagePull(ctx context.Context, in *Check
 	return out, nil
 }
 
+func (c *environmentServiceClient) MintPortCapability(ctx context.Context, in *MintPortCapabilityRequest, opts ...grpc.CallOption) (*MintPortCapabilityResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MintPortCapabilityResponse)
+	err := c.cc.Invoke(ctx, EnvironmentService_MintPortCapability_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // EnvironmentServiceServer is the server API for EnvironmentService service.
 // All implementations must embed UnimplementedEnvironmentServiceServer
 // for forward compatibility.
@@ -500,6 +522,17 @@ type EnvironmentServiceServer interface {
 	// cache can answer OK without contacting the registry. A server that
 	// predates the RPC answers UNIMPLEMENTED.
 	CheckImagePull(context.Context, *CheckImagePullRequest) (*CheckImagePullResponse, error)
+	// MintPortCapability returns a v2 port capability for one environment port,
+	// bound to the caller's principal. The port proxy accepts it on WebSocket
+	// upgrades to that port until expire_time, and authorizes each use as that
+	// principal. The call reads no environment: it does not check that the
+	// environment exists. Without -port-capability-key-file, with an empty key
+	// list, for an atespace outside -port-proxy-atespaces, with the port proxy
+	// off, or for a principal longer than 1024 bytes, it answers
+	// FAILED_PRECONDITION. A server that lists the
+	// feature "port_capability_mint" serves it, and one that predates the RPC
+	// answers UNIMPLEMENTED.
+	MintPortCapability(context.Context, *MintPortCapabilityRequest) (*MintPortCapabilityResponse, error)
 	mustEmbedUnimplementedEnvironmentServiceServer()
 }
 
@@ -560,6 +593,9 @@ func (UnimplementedEnvironmentServiceServer) WarmImage(*WarmImageRequest, grpc.S
 }
 func (UnimplementedEnvironmentServiceServer) CheckImagePull(context.Context, *CheckImagePullRequest) (*CheckImagePullResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CheckImagePull not implemented")
+}
+func (UnimplementedEnvironmentServiceServer) MintPortCapability(context.Context, *MintPortCapabilityRequest) (*MintPortCapabilityResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method MintPortCapability not implemented")
 }
 func (UnimplementedEnvironmentServiceServer) mustEmbedUnimplementedEnvironmentServiceServer() {}
 func (UnimplementedEnvironmentServiceServer) testEmbeddedByValue()                            {}
@@ -881,6 +917,24 @@ func _EnvironmentService_CheckImagePull_Handler(srv interface{}, ctx context.Con
 	return interceptor(ctx, in, info, handler)
 }
 
+func _EnvironmentService_MintPortCapability_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MintPortCapabilityRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnvironmentServiceServer).MintPortCapability(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnvironmentService_MintPortCapability_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnvironmentServiceServer).MintPortCapability(ctx, req.(*MintPortCapabilityRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // EnvironmentService_ServiceDesc is the grpc.ServiceDesc for EnvironmentService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -951,6 +1005,10 @@ var EnvironmentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CheckImagePull",
 			Handler:    _EnvironmentService_CheckImagePull_Handler,
+		},
+		{
+			MethodName: "MintPortCapability",
+			Handler:    _EnvironmentService_MintPortCapability_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

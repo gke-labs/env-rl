@@ -79,6 +79,7 @@ type mtlsMain struct {
 	caFile     string
 	policyFile string
 	router     *fakerouter.Router
+	proc       *mainProcess
 
 	mu   sync.Mutex
 	seen []string // the Authorization of each request the daemon got
@@ -146,7 +147,8 @@ func startAuthMainWithPolicy(t *testing.T, policy string, args ...string) *mtlsM
 		m.policyFile = testcerts.WriteFile(t, dir, "policy.yaml", []byte(policy))
 		full = append(full, "-authz-policy-file="+m.policyFile)
 	}
-	m.addr = startMain(t, full...).addr
+	m.proc = startMain(t, full...)
+	m.addr = m.proc.addr
 	return m
 }
 

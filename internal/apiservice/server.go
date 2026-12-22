@@ -125,6 +125,15 @@ type Server struct {
 	// is not implied: list it to serve requests that name no atespace. The
 	// -list-environments-atespaces flag sets it.
 	ListEnvironmentsAtespaces []string
+	// PortProxyAtespaces, when set, are the only atespaces whose
+	// environments the port proxy forwards to. MintPortCapability refuses
+	// another (CA-72). Empty means any atespace. The -port-proxy-atespaces
+	// flag sets it.
+	PortProxyAtespaces []string
+	// PortCapabilityKeys sign the capabilities of MintPortCapability. Nil,
+	// the default, refuses the RPC (CA-68). The -port-capability-key-file
+	// flag sets it.
+	PortCapabilityKeys *PortCapabilityKeys
 	// RouterTLS, when set, is the client TLS configuration for the router's
 	// listeners (see internal/routertls); nil dials them in plaintext.
 	RouterTLS *tls.Config

@@ -16,6 +16,7 @@ package apiservice
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -23,10 +24,16 @@ import (
 	"io"
 	"log"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/agent-substrate/env/internal/portproxy"
+	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"sigs.k8s.io/yaml"
 )
 
@@ -239,4 +246,95 @@ func (k *PortCapabilityKeys) Sign(principal, tokenBinding, atespace, id string, 
 		return "", fmt.Errorf("-port-capability-key-file %s holds no key", k.path)
 	}
 	return portproxy.CapabilityV2(keys[0], principal, tokenBinding, atespace, id, port, expiry), nil
+}
+
+// Bounds of MintPortCapabilityRequest.time_to_live and of the principal of a
+// minted capability (CA-60, CA-62).
+const (
+	defaultPortCapabilityTTL = time.Hour
+	minPortCapabilityTTL     = time.Minute
+	// maxPortCapabilityTTL is seven days less five minutes: the margin keeps
+	// a replica whose clock runs behind from refusing a fresh capability.
+	maxPortCapabilityTTL = portproxy.MaxCapabilityTTL - 5*time.Minute
+	// maxPortCapabilityPrincipalLen bounds the URL user info.
+	maxPortCapabilityPrincipalLen = 1024
+)
+
+// MintPortCapability returns a v2 port capability for one environment port,
+// bound to the caller's principal and, for a "token:" principal, to the
+// bearer token of the call (CA-60, CA-78). The interceptor checks the policy
+// on the request's atespace first (CA-61). The handler makes no control-plane
+// and no router call, and does not check that the environment exists
+// (decision CA-V). It never logs the capability (CA-77).
+func (s *Server) MintPortCapability(ctx context.Context, req *ateenvv1alpha.MintPortCapabilityRequest) (*ateenvv1alpha.MintPortCapabilityResponse, error) {
+	atespace := req.GetAtespace()
+	if atespace == "" {
+		atespace = DefaultAtespace
+	}
+	id := req.GetId()
+	if !portproxy.IsDNSLabel(id) {
+		return nil, status.Errorf(codes.InvalidArgument, "environment id %q is not a DNS label", id)
+	}
+	if !portproxy.IsDNSLabel(atespace) {
+		return nil, status.Errorf(codes.InvalidArgument, "atespace %q is not a DNS label", atespace)
+	}
+	port := req.GetPort()
+	if port < 1 || port > 65535 {
+		return nil, status.Errorf(codes.InvalidArgument, "port %d is not in 1 to 65535", port)
+	}
+	ttl, err := portCapabilityTTL(req.GetTimeToLive())
+	if err != nil {
+		return nil, err
+	}
+	setSpanEnvAttributes(ctx, atespace, id)
+	if s.PortCapabilityKeys == nil {
+		return nil, status.Error(codes.FailedPrecondition, "MintPortCapability needs -port-capability-key-file")
+	}
+	if !s.Info.PortProxy {
+		return nil, status.Error(codes.FailedPrecondition, "the port proxy is off: -atenet-connect is empty")
+	}
+	if len(s.PortProxyAtespaces) > 0 && !slices.Contains(s.PortProxyAtespaces, atespace) {
+		return nil, status.Errorf(codes.FailedPrecondition, "atespace %q is not in -port-proxy-atespaces", atespace)
+	}
+	principal, ok := PrincipalFromContext(ctx)
+	if !ok {
+		return nil, status.Error(codes.Internal, "internal error: the call has no principal")
+	}
+	if len(principal) > maxPortCapabilityPrincipalLen {
+		return nil, status.Errorf(codes.FailedPrecondition, "the caller's principal is longer than %d bytes", maxPortCapabilityPrincipalLen)
+	}
+	binding, err := callerTokenBinding(ctx, principal)
+	if err != nil {
+		return nil, err
+	}
+	expiry := time.Unix(time.Now().Unix(), 0).Add(ttl)
+	capability, err := s.PortCapabilityKeys.Sign(principal, binding, atespace, id, int(port), expiry)
+	if err != nil {
+		// Sign fails only when the file holds no key (CA-67).
+		return nil, status.Error(codes.FailedPrecondition, err.Error())
+	}
+	return &ateenvv1alpha.MintPortCapabilityResponse{
+		Capability: capability,
+		ExpireTime: timestamppb.New(expiry),
+	}, nil
+}
+
+// portCapabilityTTL returns the lifetime that time_to_live asks for: one hour
+// when unset or zero, else whole seconds from 60 to 604500 (CA-62). Any other
+// value is InvalidArgument, so no TTL is rounded in silence.
+func portCapabilityTTL(d *durationpb.Duration) (time.Duration, error) {
+	if d.GetSeconds() == 0 && d.GetNanos() == 0 {
+		return defaultPortCapabilityTTL, nil
+	}
+	if err := d.CheckValid(); err != nil {
+		return 0, status.Errorf(codes.InvalidArgument, "time_to_live: %v", err)
+	}
+	if d.GetNanos() != 0 {
+		return 0, status.Error(codes.InvalidArgument, "time_to_live must be whole seconds")
+	}
+	ttl := d.AsDuration()
+	if ttl < minPortCapabilityTTL || ttl > maxPortCapabilityTTL {
+		return 0, status.Errorf(codes.InvalidArgument, "time_to_live %v is not in %v to %v", ttl, minPortCapabilityTTL, maxPortCapabilityTTL)
+	}
+	return ttl, nil
 }

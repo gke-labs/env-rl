@@ -35,10 +35,12 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/resolver"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -950,6 +952,30 @@ func (c *Client) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 		return nil, fromGRPCError(err)
 	}
 	return resp, nil
+}
+
+// MintPortCapability returns a v2 port capability for port of the environment
+// id in atespace (DefaultAtespace when empty), bound to the caller's
+// principal, and its expiry. Pass it as "ate-env-capability:<capability>@" in
+// the user info of a WebSocket URL to the port proxy. A zero ttl asks for the
+// server's default of one hour. The server takes whole seconds from 60 s to
+// 604500 s and answers codes.InvalidArgument for any other ttl. A server
+// without -port-capability-key-file answers codes.FailedPrecondition: check
+// ServerInfo's features for "port_capability_mint" first. A server that
+// predates the RPC answers codes.Unimplemented.
+func (c *Client) MintPortCapability(ctx context.Context, atespace, id string, port int, ttl time.Duration) (string, time.Time, error) {
+	if port < 1 || port > 65535 {
+		return "", time.Time{}, fromGRPCError(status.Errorf(codes.InvalidArgument, "port %d is not in 1 to 65535", port))
+	}
+	req := &ateenvv1alpha.MintPortCapabilityRequest{Id: id, Atespace: atespace, Port: int32(port)}
+	if ttl != 0 {
+		req.TimeToLive = durationpb.New(ttl)
+	}
+	resp, err := c.pick().env.MintPortCapability(ctx, req)
+	if err != nil {
+		return "", time.Time{}, fromGRPCError(err)
+	}
+	return resp.GetCapability(), resp.GetExpireTime().AsTime(), nil
 }
 
 // Env returns a handle to an environment without checking that it exists.

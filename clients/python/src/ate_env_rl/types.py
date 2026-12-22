@@ -581,6 +581,18 @@ class ServerInfo:
 
 
 @dataclass(frozen=True)
+class PortCapability:
+    """A port capability that ``Client.mint_port_capability`` returns.
+
+    Pass ``capability`` as ``ate-env-capability:<capability>@`` in the user
+    info of a WebSocket URL to the port proxy, until ``expire_time``.
+    """
+
+    capability: str
+    expire_time: datetime
+
+
+@dataclass(frozen=True)
 class ProcessInfo:
     """Identity, lifecycle state, and exit status of a process."""
 
@@ -816,6 +828,13 @@ def _server_info_from_pb(pb: env_pb2.GetServerInfoResponse) -> ServerInfo:
         version=pb.version,
         substrate_version=pb.substrate_version,
         features=tuple(pb.features),
+    )
+
+
+def _port_capability_from_pb(pb: env_pb2.MintPortCapabilityResponse) -> PortCapability:
+    return PortCapability(
+        capability=pb.capability,
+        expire_time=pb.expire_time.ToDatetime(tzinfo=timezone.utc),
     )
 
 

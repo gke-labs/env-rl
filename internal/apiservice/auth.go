@@ -458,6 +458,28 @@ func (a *Authenticator) capabilityTokenBinding(principal string) (string, error)
 	return "", errCapabilityRefused
 }
 
+// callerTokenBinding returns the token binding of a v2 port capability that
+// the gRPC call of ctx mints for principal (CA-78): for a "token:" principal,
+// portproxy.TokenBinding of the bearer token that authenticated the call,
+// the first authorization value as in authenticate. It never reads the token
+// file, so a concurrent reload cannot bind a caller of the old token to the
+// new one. It is empty for every other principal.
+func callerTokenBinding(ctx context.Context, principal string) (string, error) {
+	if !strings.HasPrefix(principal, tokenPrincipalPrefix) {
+		return "", nil
+	}
+	md, _ := metadata.FromIncomingContext(ctx)
+	values := md.Get("authorization")
+	if len(values) == 0 {
+		return "", status.Error(codes.Internal, "internal error: the call has no bearer token")
+	}
+	bearer, ok := bearerToken(values[0])
+	if !ok {
+		return "", status.Error(codes.Internal, "internal error: the call has no bearer token")
+	}
+	return portproxy.TokenBinding(bearer), nil
+}
+
 // CheckForwardedAuthorization is portproxy.Options.CheckForwardedAuthorization.
 // It refuses value, an Authorization credential the port proxy would forward
 // to a daemon, when it is the static token, as "Bearer <token>" or bare, so

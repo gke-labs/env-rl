@@ -572,6 +572,27 @@ func TestClientServerInfo(t *testing.T) {
 	}
 }
 
+// TestClientMintPortCapabilitySendsTheRPC checks that MintPortCapability
+// sends the RPC and maps the server's FailedPrecondition, here for a server
+// without -port-capability-key-file, and refuses a port outside 1 to 65535
+// before the RPC.
+func TestClientMintPortCapabilitySendsTheRPC(t *testing.T) {
+	f := newFixture(t)
+	_, _, err := f.client.MintPortCapability(t.Context(), "", "env1", 8000, 0)
+	if !errors.Is(err, env.ErrFailedPrecondition) || !strings.Contains(err.Error(), "-port-capability-key-file") {
+		t.Errorf("MintPortCapability on a server without the key file: %v, want ErrFailedPrecondition that names the flag", err)
+	}
+	before := f.calls.mark()
+	for _, port := range []int{0, 65536, 1<<32 + 8000} {
+		if _, _, err := f.client.MintPortCapability(t.Context(), "", "env1", port, 0); !errors.Is(err, env.ErrInvalidArgument) {
+			t.Errorf("MintPortCapability on port %d: %v, want ErrInvalidArgument", port, err)
+		}
+	}
+	if n := f.calls.mark() - before; n != 0 {
+		t.Errorf("out of range ports sent %d RPCs, want 0", n)
+	}
+}
+
 func TestCmdAndFilesystem(t *testing.T) {
 	f := newFixture(t)
 	sb := f.create(t, "sb-fs")

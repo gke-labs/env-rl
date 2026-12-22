@@ -261,7 +261,8 @@ func TestCA67InvalidKeyFileKeepsLast(t *testing.T) {
 
 // TestCA67EmptyKeyListRevokesAll checks CA-65 and CA-67: an explicit empty
 // list, at start or in a changed file, refuses every v2 capability and
-// makes Sign fail with an error that names the file, until a key is added.
+// makes Sign fail with an error that names the file, and MintPortCapability
+// answer FailedPrecondition that names it, until a key is added.
 func TestCA67EmptyKeyListRevokesAll(t *testing.T) {
 	logs := &logRecorder{}
 	keys, path := newCapKeys(t, keysYAML(), logs.logf)
@@ -287,6 +288,17 @@ func TestCA67EmptyKeyListRevokesAll(t *testing.T) {
 	wantRefused(t, nilAuth, "nil logf empty list", c1)
 	writeTokens(t, nilPath, keysYAML("k1"))
 	wantPrincipal(t, nilAuth, "nil logf after reload", c1, trainerPrincipal)
+
+	// MintPortCapability answers FailedPrecondition that names the file.
+	e := newMintEnv(t, mintOptions{keys: keysYAML()})
+	wantMintCode(t, e, "mint with an empty list at start", mintStaticToken, env1Port8000(), codes.FailedPrecondition, e.keysPath)
+	writeTokens(t, e.keysPath, keysYAML("k2"))
+	resp, err := e.mint(mintStaticToken, env1Port8000())
+	if err != nil || strings.Split(resp.GetCapability(), ".")[2] != "k2" {
+		t.Errorf("mint after a key is added = %v, %v; want a capability of k2", resp, err)
+	}
+	writeTokens(t, e.keysPath, keysYAML())
+	wantMintCode(t, e, "mint after a change to an empty list", mintStaticToken, env1Port8000(), codes.FailedPrecondition, e.keysPath)
 }
 
 // TestCA69V1StillStaticToken checks CA-69: with -auth-token-file, a v1
@@ -414,9 +426,9 @@ func TestCA71NamedTokenRemovalRevokes(t *testing.T) {
 }
 
 // TestCA78StaticTokenRotationRevokes checks CA-78: after -auth-token-file
-// changes to another token, each v2 capability of token:static signed
-// before gets 401, one signed after passes, and mtls: and oidc:
-// capabilities are unaffected.
+// changes to another token, each v2 capability of token:static signed or
+// minted before gets 401, one signed or minted after passes, and mtls: and
+// oidc: capabilities are unaffected.
 func TestCA78StaticTokenRotationRevokes(t *testing.T) {
 	tokenPath := filepath.Join(t.TempDir(), "token")
 	writeTokens(t, tokenPath, "old-static-token\n")
@@ -446,11 +458,26 @@ func TestCA78StaticTokenRotationRevokes(t *testing.T) {
 		t.Errorf("token:static with unreadable token file = %q, %v; want Internal", got, err)
 	}
 	wantPrincipal(t, auth, "mtls: with unreadable token file", mtlsCap, trainerPrincipal)
+
+	// MintPortCapability binds the bearer token of the call.
+	e := newMintEnv(t, mintOptions{keys: keysYAML("k1")})
+	minted, err := e.mint(mintStaticToken, env1Port8000())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPrincipal(t, e.auth, "minted token:static before the rotation", minted.GetCapability(), apiservice.PrincipalStaticToken)
+	writeTokens(t, e.staticPath, "new-static-token\n")
+	wantRefused(t, e.auth, "minted token:static after the rotation", minted.GetCapability())
+	after, err := e.mint("new-static-token", env1Port8000())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPrincipal(t, e.auth, "token:static minted after the rotation", after.GetCapability(), apiservice.PrincipalStaticToken)
 }
 
 // TestCA78NamedTokenRotationRevokes checks CA-78: after a reload gives a
-// name another token, each v2 capability of that token:<name> signed before
-// gets 401, and one signed after passes.
+// name another token, each v2 capability of that token:<name> signed or
+// minted before gets 401, and one signed or minted after passes.
 func TestCA78NamedTokenRotationRevokes(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "tokens")
 	writeTokens(t, path, "alice: "+aliceToken+"\nbob: "+bobToken+"\n")
@@ -469,6 +496,26 @@ func TestCA78NamedTokenRotationRevokes(t *testing.T) {
 	wantPrincipal(t, auth, "alice's capability of her new token", signV2(k, "token:alice", portproxy.TokenBinding(newAlice)), "token:alice")
 	wantPrincipal(t, auth, "bob's capability", bob, "token:bob")
 	wantPrincipal(t, auth, "an mtls: capability", signV2(k, trainerPrincipal, ""), trainerPrincipal)
+
+	// MintPortCapability binds the named token of the call.
+	e := newMintEnv(t, mintOptions{keys: keysYAML("k1")})
+	minted, err := e.mint(aliceToken, env1Port8000())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mintedBob, err := e.mint(bobToken, env1Port8000())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPrincipal(t, e.auth, "alice's minted capability before the rotation", minted.GetCapability(), "token:alice")
+	writeTokens(t, e.tokensPath, "alice: "+newAlice+"\nbob: "+bobToken+"\n")
+	wantRefused(t, e.auth, "alice's minted capability after the rotation", minted.GetCapability())
+	wantPrincipal(t, e.auth, "bob's minted capability after alice's rotation", mintedBob.GetCapability(), "token:bob")
+	after, err := e.mint(newAlice, env1Port8000())
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPrincipal(t, e.auth, "alice's capability minted after the rotation", after.GetCapability(), "token:alice")
 }
 
 // TestCA78CapabilityCarriesNoToken checks CA-78: the text of a token:
