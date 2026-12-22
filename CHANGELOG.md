@@ -19,6 +19,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   call. With `-port-capability-key-file`, `GetServerInfo` lists `port_capability_mint`. The Go
   `Client.MintPortCapability` and Python `Client.mint_port_capability` call it (caller-auth plan
   part 3, `CA-60` to `CA-62`, `CA-67`, `CA-68`, `CA-72`, `CA-77`, `CA-78`).
+- Python `Env.mint_port_capability(port, ttl=None)` mints a port capability for the handle's
+  environment. The Go and Python mint calls record a `mint_port_capability` span with the
+  environment id and, when set, the atespace, and no capability.
+  `proto/testdata/client-parity/mint_port_capability.json` drives both clients (caller-auth plan
+  part 3, `CA-73`).
 - `ate-env manifest --auth-tokens-secret <name>` mounts key `tokens` of that Secret into
   `ate-env-api` as a directory, so an update reaches the pod, and passes `-auth-tokens-file`. It
   fails with `--insecure-no-auth` (docs/plans/caller-auth/authentication.md, CA-50).

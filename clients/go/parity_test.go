@@ -701,6 +701,14 @@ func TestSpansParity(t *testing.T) {
 				_, err = c.WarmImage(ctx, &ateenvv1alpha.WarmImageRequest{RootfsImage: rootfsImage, Atespace: atespace, Template: tmpl}, nil)
 			case "check_image_pull":
 				_, err = c.CheckImagePull(ctx, &ateenvv1alpha.CheckImagePullRequest{RootfsImage: rootfsImage, Atespace: atespace, Template: tmpl})
+			case "mint_port_capability":
+				port, _ := v.Inputs["port"].(float64)
+				_, _, err = c.MintPortCapability(ctx, atespace, id, int(port), 0)
+				// The fixture has no -port-capability-key-file. The span
+				// records the request either way.
+				if errors.Is(err, env.ErrFailedPrecondition) && strings.Contains(err.Error(), "-port-capability-key-file") {
+					err = nil
+				}
 			case "start_process":
 				_, err = e.StartProcess(ctx, &ateenvv1alpha.StartProcessRequest{Command: command})
 			case "exec":

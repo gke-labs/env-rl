@@ -382,6 +382,37 @@
     }
   },
   {
+    "operation": "mint_port_capability",
+    "inputs": {
+      "id": "traced",
+      "atespace": "t-space",
+      "port": 8000
+    },
+    "expected_span": "mint_port_capability",
+    "expected_attributes": {
+      "ate.actor.name": "traced",
+      "ate.atespace": "t-space"
+    }
+  },
+  {
+    "name": "mint_port_capability/default_atespace",
+    "operation": "mint_port_capability",
+    "inputs": {
+      "id": "traced",
+      "port": 8000
+    },
+    "expected_span": "mint_port_capability",
+    "expected_attributes": {
+      "ate.actor.name": "traced"
+    },
+    "python_only": {
+      "attributes": {
+        "ate.atespace": "ate-env"
+      },
+      "reason": "Python Client.mint_port_capability defaults atespace to ate-env; Go takes a positional atespace and omits ate.atespace when empty, as for set_time_to_live"
+    }
+  },
+  {
     "operation": "start_process",
     "inputs": {
       "id": "traced",
