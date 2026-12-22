@@ -26,6 +26,8 @@ import (
 	"time"
 
 	"golang.org/x/net/http/httpguts"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // A port capability lets a WebSocket client that cannot set headers through
@@ -170,12 +172,14 @@ func CapabilityV2(key CapabilityKey, principal, tokenBinding, atespace, id strin
 // VerifyCapabilityV2 checks capability against keys for the environment
 // port atespace/id:port at now, and returns its principal. tokenBinding
 // returns the token binding of the principal, or an error when the server
-// cannot authenticate that principal now. The MAC check runs either way, so
-// the time of a forged capability shows no principal check. When the MAC
-// with an empty binding passes, VerifyCapabilityV2 returns that error
-// unchanged. Its own failures return one error, which names no cause. A
-// principal with a control byte is refused: no authenticator gives one, and
-// a newline would shift the fields of the MAC input.
+// cannot authenticate that principal now. If tokenBinding returns a
+// codes.Internal error (for example, an unreadable token file),
+// VerifyCapabilityV2 returns it unchanged. For any other error from
+// tokenBinding, the MAC check still runs with an empty binding before
+// returning errCapability, so the time of a forged capability shows no
+// principal check. Its own failures return one error, which names no cause.
+// A principal with a control byte is refused: no authenticator gives one,
+// and a newline would shift the fields of the MAC input.
 func VerifyCapabilityV2(keys []CapabilityKey, capability, atespace, id string, port int, now time.Time, tokenBinding func(principal string) (string, error)) (string, error) {
 	parts := strings.Split(capability, ".")
 	if len(parts) != 5 || parts[0] != capabilityV2 {
@@ -186,6 +190,9 @@ func VerifyCapabilityV2(keys []CapabilityKey, capability, atespace, id string, p
 		return "", errCapability
 	}
 	keyID := parts[2]
+	if !ValidCapabilityKeyID(keyID) {
+		return "", errCapability
+	}
 	var key *CapabilityKey
 	for i := range keys {
 		if keys[i].ID == keyID {
@@ -210,13 +217,16 @@ func VerifyCapabilityV2(keys []CapabilityKey, capability, atespace, id string, p
 	principal := string(raw)
 	binding, bindingErr := tokenBinding(principal)
 	if bindingErr != nil {
+		if status.Code(bindingErr) == codes.Internal {
+			return "", bindingErr
+		}
 		binding = ""
 	}
 	if !macEqual(parts[4], capabilityV2MAC(key.Secret, keyID, principal, atespace, id, port, expiry, binding)) {
 		return "", errCapability
 	}
 	if bindingErr != nil {
-		return "", bindingErr
+		return "", errCapability
 	}
 	return principal, nil
 }

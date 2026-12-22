@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"sync"
 	"time"
@@ -54,6 +55,9 @@ type PortCapabilityKeys struct {
 // an explicit empty list loads with a warning. logf gets the warning and
 // the reload messages.
 func NewPortCapabilityKeysFromFile(path string, logf func(format string, args ...any)) (*PortCapabilityKeys, error) {
+	if logf == nil {
+		logf = log.Printf
+	}
 	if path == "" {
 		return nil, errors.New("apiservice: port capability key file path is required")
 	}
@@ -146,8 +150,10 @@ func checkExactPortCapabilityKeys(data []byte) error {
 		return nil // let yaml.UnmarshalStrict report the type error
 	}
 	for k := range raw {
+		// The name stays out of the error: a secret pasted at top level can
+		// become a key name.
 		if k != "keys" {
-			return fmt.Errorf("unknown field %q", k)
+			return errors.New("an unknown field")
 		}
 	}
 	keys, _ := raw["keys"].([]any)
@@ -168,9 +174,9 @@ func checkExactPortCapabilityKeys(data []byte) error {
 // its stat changed (CA-67), as NamedTokens.current does. A missing file
 // keeps the last keys: a Secret update swaps the file and never removes it.
 func (k *PortCapabilityKeys) current() []portproxy.CapabilityKey {
-	fi, err := os.Stat(k.path)
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	fi, err := os.Stat(k.path)
 	if err != nil {
 		k.logReloadErr(err)
 		return k.keys

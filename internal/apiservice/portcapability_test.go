@@ -133,6 +133,7 @@ func TestCA65KeyFileStartChecks(t *testing.T) {
 		"unpadded secret":        {"keys:\n  - id: k1\n    secret: " + unpadded + "\n", "not standard base64"},
 		"base64url secret":       {"keys:\n  - id: k1\n    secret: " + urlSafe + "\n", "not standard base64"},
 		"secret as a field name": {"keys:\n  - {id: k1, " + good + "}\n", "key 1: an unknown field"},
+		"secret at top level":    {good + ": 1\n", "unknown field"},
 		"two documents":          {"keys: []\n---\nkeys: []\n", "more than one YAML document"},
 		"line break in secret":   {"keys:\n  - id: k1\n    secret: \"" + good[:20] + "\\n" + good[20:] + "\"\n", "not standard base64"},
 	} {
@@ -280,6 +281,12 @@ func TestCA67EmptyKeyListRevokesAll(t *testing.T) {
 	if _, err := keys.Sign(trainerPrincipal, "", "ate-env", "env1", 8000, time.Now().Add(time.Hour)); err == nil || !strings.Contains(err.Error(), path) {
 		t.Errorf("Sign after a change to an empty list = %v, want an error that names %s", err, path)
 	}
+	// A nil logf defaults to log.Printf and never panics on keys: [] or reload.
+	nilKeys, nilPath := newCapKeys(t, keysYAML(), nil)
+	nilAuth := apiservice.NewAuthenticator(nil, nil, true, nil, nilKeys)
+	wantRefused(t, nilAuth, "nil logf empty list", c1)
+	writeTokens(t, nilPath, keysYAML("k1"))
+	wantPrincipal(t, nilAuth, "nil logf after reload", c1, trainerPrincipal)
 }
 
 // TestCA69V1StillStaticToken checks CA-69: with -auth-token-file, a v1
@@ -425,9 +432,20 @@ func TestCA78StaticTokenRotationRevokes(t *testing.T) {
 	wantPrincipal(t, auth, "token:static before the rotation", before, apiservice.PrincipalStaticToken)
 	writeTokens(t, tokenPath, "new-static-token\n")
 	wantRefused(t, auth, "token:static of the old token after the rotation", before)
-	wantPrincipal(t, auth, "token:static of the new token", signV2(k, apiservice.PrincipalStaticToken, portproxy.TokenBinding("new-static-token")), apiservice.PrincipalStaticToken)
+	newStatic := signV2(k, apiservice.PrincipalStaticToken, portproxy.TokenBinding("new-static-token"))
+	wantPrincipal(t, auth, "token:static of the new token", newStatic, apiservice.PrincipalStaticToken)
 	wantPrincipal(t, auth, "mtls: after the rotation", mtlsCap, trainerPrincipal)
 	wantPrincipal(t, auth, "oidc: after the rotation", oidcCap, oidcPrincipal)
+	// When -auth-token-file becomes unreadable, verifying a token:static v2
+	// capability returns codes.Internal (matching v1), while mtls: and oidc:
+	// capabilities stay unaffected.
+	if err := os.Remove(tokenPath); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := checkV2(auth, newStatic); status.Code(err) != codes.Internal {
+		t.Errorf("token:static with unreadable token file = %q, %v; want Internal", got, err)
+	}
+	wantPrincipal(t, auth, "mtls: with unreadable token file", mtlsCap, trainerPrincipal)
 }
 
 // TestCA78NamedTokenRotationRevokes checks CA-78: after a reload gives a

@@ -27,6 +27,8 @@ import (
 
 	"github.com/agent-substrate/env/internal/apiservice"
 	"github.com/agent-substrate/env/internal/portproxy"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"pgregory.net/rapid"
 )
 
@@ -147,7 +149,7 @@ func TestCA64V2Refusals(t *testing.T) {
 		"leading zero expiry":     {keys, join(1, "0"+parts[1]), "ate-env", "env1", 8000, now},
 		"extra part":              {keys, good + ".x", "ate-env", "env1", 8000, now},
 		"another version":         {keys, join(0, "v3"), "ate-env", "env1", 8000, now},
-		"uppercase key id":        {[]portproxy.CapabilityKey{{ID: "K1", Secret: v2Key.Secret}}, join(2, "K1"), "ate-env", "env1", 8000, now},
+		"uppercase key id":        {[]portproxy.CapabilityKey{{ID: "K1", Secret: v2Key.Secret}}, portproxy.CapabilityV2(portproxy.CapabilityKey{ID: "K1", Secret: v2Key.Secret}, v2Principal, "", "ate-env", "env1", 8000, exp), "ate-env", "env1", 8000, now},
 	} {
 		if err := verify(tc.keys, tc.capability, tc.atespace, tc.id, tc.port, tc.at, noBinding); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -157,10 +159,18 @@ func TestCA64V2Refusals(t *testing.T) {
 	if err := verify(keys, good, "ate-env", "env1", 8000, now, func(string) (string, error) { return "x", nil }); err == nil {
 		t.Error("another token binding: accepted")
 	}
-	// The binding callback's error comes back unchanged.
-	errDown := errors.New("down")
-	if err := verify(keys, good, "ate-env", "env1", 8000, now, func(string) (string, error) { return "", errDown }); err != errDown {
-		t.Errorf("binding error = %v, want %v", err, errDown)
+	// A codes.Internal error from the binding callback propagates unchanged
+	// even for a token:static capability signed with a non-empty TokenBinding.
+	staticCap := portproxy.CapabilityV2(v2Key, apiservice.PrincipalStaticToken, portproxy.TokenBinding("s3cret"), "ate-env", "env1", 8000, exp)
+	errDown := status.Error(codes.Internal, "down")
+	if err := verify(keys, staticCap, "ate-env", "env1", 8000, now, func(string) (string, error) { return "", errDown }); err != errDown {
+		t.Errorf("internal binding error = %v, want %v", err, errDown)
+	}
+	// Any non-Internal binding error returns the generic capability error,
+	// even when the capability has an empty binding.
+	errRefused := errors.New("refused")
+	if err := verify(keys, good, "ate-env", "env1", 8000, now, func(string) (string, error) { return "", errRefused }); err == nil || err == errRefused {
+		t.Errorf("non-internal binding error = %v, want generic capability error", err)
 	}
 
 	// Through the proxy, a refused capability never dials.
