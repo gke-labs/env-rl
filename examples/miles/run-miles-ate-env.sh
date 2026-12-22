@@ -32,7 +32,8 @@ set -o errexit -o nounset -o pipefail
 : "${SUBSTRATE_ENV_API:?set SUBSTRATE_ENV_API to the ate-env-api endpoint, e.g. 127.0.0.1:7777}"
 
 export HARBOR_ENV_TYPE="${HARBOR_ENV_TYPE:-ate-env}"
-export HARBOR_ENV_KWARGS="${HARBOR_ENV_KWARGS:-{\"build\":\"none\"}}"
+default_env_kwargs='{"build":"none"}'
+export HARBOR_ENV_KWARGS="${HARBOR_ENV_KWARGS:-${default_env_kwargs}}"
 
 mode="${1:-}"
 if [[ -z "${mode}" ]]; then

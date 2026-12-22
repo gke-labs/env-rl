@@ -38,10 +38,14 @@ export SUBSTRATE_ENV_API=127.0.0.1:7777   # or https://ate-env-api.ate-env.svc:7
 ```
 
 Register the dataset's resource class templates once (see
-[`examples/harbor/README.md`](../harbor/README.md#4-register-the-resource-classes)):
+[`examples/harbor/README.md`](../harbor/README.md#4-register-the-resource-classes)).
+Tasks whose verifier runs `apt-get` (including Terminal-Bench-2 `fix-git`)
+need Linux capabilities beyond Substrate's minimal default set:
 
 ```bash
 integrations/harbor/hack/register-templates.sh /path/to/tb2 -- \
+  --add-capability CHOWN --add-capability DAC_OVERRIDE --add-capability FOWNER \
+  --add-capability SETGID --add-capability SETUID \
   --guest-image <registry>/ate-env-guest@sha256:<digest> | sh
 ```
 
