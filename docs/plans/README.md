@@ -29,3 +29,4 @@ rules for criteria.
 | [`telemetry`](./telemetry/) | Telemetry and the OpenTelemetry adapter | tomergee | `AC` |
 | [`tunix`](./tunix/) | Tunix integration | Edwinhr716 | `TX` |
 | [`uni-agent`](./uni-agent/) | uni-agent provider | Edwinhr716 | `UA` |
+| [`verification`](./verification/) | Verification of plans and criteria in CI | tomergee | `VF` |
