@@ -7,6 +7,13 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `integrations/harbor` and `examples/miles`: guard `fractional_cpus` in
+  `AteEnvEnvironment.resource_capabilities()` (and fractional-CPU tests) so
+  `ate-env-harbor` works cleanly on Miles's `harbor-miles-v0.20.0` fork while
+  preserving `fractional_cpus=True` on Harbor `0.25`/`0.26`; key shared gRPC
+  clients by `SUBSTRATE_ENV_AUTH_TOKEN_FILE` when `SUBSTRATE_ENV_AUTH_TOKEN` is
+  unset; and add `examples/miles` (`run-miles-ate-env.sh` + README) for Miles
+  in-process Harbor golden smoke and `terminus-2` rollouts.
 - `ate-env manifest --api-port-capability-secret <name>` mounts key `keys.yaml` of that Secret into
   `ate-env-api` as a directory, so a key rotation reaches the pod, and passes
   `-port-capability-key-file`. It fails with `--insecure-no-auth`, and the pod starts once the

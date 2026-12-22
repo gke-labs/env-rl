@@ -26,17 +26,26 @@ from __future__ import annotations
 import asyncio
 import atexit
 import contextlib
+import os
 
 import grpc
 from ate_env_rl import Client, RpcError
 
-_Key = tuple[str, str | None, int]
+_TOKEN_FILE_ENV = "SUBSTRATE_ENV_AUTH_TOKEN_FILE"
+_Key = tuple[str, str | None, str | None, int]
 _clients: dict[_Key, tuple[Client, asyncio.AbstractEventLoop]] = {}
 # One read of server_info().features per shared client; trials that start
 # together await the same read, and a failed read is retried by the next call.
 _features: dict[_Key, asyncio.Task[frozenset[str]]] = {}
 # The bound on one read; a hung read would otherwise hold every later start.
 _FEATURES_TIMEOUT = 15.0
+
+
+def _cache_key(endpoint: str, token: str | None, loop: asyncio.AbstractEventLoop) -> _Key:
+    token_file = (
+        (os.environ.get(_TOKEN_FILE_ENV) or "").strip() or None if token is None else None
+    )
+    return (endpoint, token, token_file, id(loop))
 
 
 def shared_client(endpoint: str, token: str | None) -> Client:
@@ -47,7 +56,7 @@ def shared_client(endpoint: str, token: str | None) -> Client:
     for stale in [k for k, (_, bound) in _clients.items() if bound.is_closed()]:
         del _clients[stale]
         _features.pop(stale, None)
-    key = (endpoint, token, id(loop))
+    key = _cache_key(endpoint, token, loop)
     entry = _clients.get(key)
     if entry is None:
         entry = (Client(endpoint, auth_token=token), loop)
@@ -61,7 +70,7 @@ async def server_features(endpoint: str, token: str | None) -> frozenset[str]:
     A server from before GetServerInfo lists none.
     """
     client = shared_client(endpoint, token)
-    key = (endpoint, token, id(asyncio.get_running_loop()))
+    key = _cache_key(endpoint, token, asyncio.get_running_loop())
     read = _features.get(key)
     if read is None or (read.done() and (read.cancelled() or read.exception() is not None)):
         read = asyncio.ensure_future(_read_features(client))

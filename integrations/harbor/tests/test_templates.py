@@ -75,9 +75,13 @@ def _task(root: Path, name: str, body: str) -> None:
 
 
 def test_script_prints_one_command_per_class(tmp_path):
+    from harbor.environments.capabilities import EnvironmentResourceCapabilities
+
+    has_fractional = "fractional_cpus" in EnvironmentResourceCapabilities.model_fields
     tasks = tmp_path / "tasks"
     _task(tasks, "a", "cpus = 1\nmemory_mb = 512")
-    _task(tasks, "b", "cpus = 0.5\nmemory_mb = 2048")
+    if has_fractional:
+        _task(tasks, "b", "cpus = 0.5\nmemory_mb = 2048")
     _task(tasks, "c", "cpus = 1\nmemory_mb = 512")  # the same class as a
     _task(tasks, "d", "")  # no resources: the default template serves it
     _task(tasks, "e", 'cpus = 2\nmemory = "4G"')  # Harbor normalizes memory to memory_mb
@@ -85,17 +89,13 @@ def test_script_prints_one_command_per_class(tmp_path):
         [str(SCRIPT), str(tasks), "--", "--snapshots-bucket", "gs://b"],
         check=True, capture_output=True, text=True, env=SCRIPT_ENV,
     ).stdout.splitlines()
+    expected_classes = [(1, 512), *((0.5, 2048),) * has_fractional, (2, 4096)]
     assert out == [
-        register_command("harbor-", 1, 512, extra=("--snapshots-bucket", "gs://b")),
-        register_command("harbor-", 0.5, 2048, extra=("--snapshots-bucket", "gs://b")),
-        register_command("harbor-", 2, 4096, extra=("--snapshots-bucket", "gs://b")),
+        register_command("harbor-", c, m, extra=("--snapshots-bucket", "gs://b"))
+        for c, m in expected_classes
     ]
     names = [line.split("--template ")[1].split()[0] for line in out]
-    assert names == [
-        class_template_name("harbor-", 1, 512),
-        class_template_name("harbor-", 0.5, 2048),
-        class_template_name("harbor-", 2, 4096),
-    ]
+    assert names == [class_template_name("harbor-", c, m) for c, m in expected_classes]
 
 
 def test_script_prefix_option(tmp_path):
