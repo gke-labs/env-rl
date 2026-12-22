@@ -63,6 +63,14 @@ const (
 	authTokenMountPath     = "/var/run/secrets/ate-env-auth"
 )
 
+// The Secret of --auth-tokens-secret holds ate-env-api's named tokens in key
+// tokens. The Deployment mounts it as a directory without subPath, so an
+// update reaches the pod (CA-50).
+const (
+	authTokensSecretKey = "tokens"
+	authTokensMountPath = "/var/run/secrets/ate-env-auth-tokens"
+)
+
 // authTokenBytes is the size of a generated caller token before hex encoding.
 const authTokenBytes = 32
 
@@ -285,6 +293,10 @@ type manifestConfig struct {
 	apiTLS       string
 	apiTLSSecret string
 
+	// authTokensSecret is --auth-tokens-secret: the Secret whose key tokens
+	// ate-env-api reads with -auth-tokens-file (CA-50). Empty renders none.
+	authTokensSecret string
+
 	// Telemetry of ate-env-api. enableTracing renders --enable-tracing;
 	// otlpEndpoint and otlpInsecure set OTEL_EXPORTER_OTLP_ENDPOINT and
 	// OTEL_EXPORTER_OTLP_INSECURE for its exporter. metricsPort, when not
@@ -448,6 +460,21 @@ func (c *manifestConfig) resolveAuth(secretChanged bool) error {
 	c.authTokenSecret = strings.TrimSpace(c.authTokenSecret)
 	if c.authTokenSecret == "" {
 		return errors.New("--auth-token-secret is empty; pass --insecure-no-auth to deploy ate-env-api without a caller token")
+	}
+	return nil
+}
+
+// checkAuthTokensSecret checks --auth-tokens-secret when it is set.
+func (c *manifestConfig) checkAuthTokensSecret(changed bool) error {
+	if !changed {
+		return nil
+	}
+	if c.insecureNoAuth {
+		return errors.New("--auth-tokens-secret cannot be set with --insecure-no-auth: ate-env-api refuses -insecure-no-auth with -auth-tokens-file at start")
+	}
+	c.authTokensSecret = strings.TrimSpace(c.authTokensSecret)
+	if c.authTokensSecret == "" {
+		return errors.New("--auth-tokens-secret is empty; omit it to deploy without named tokens")
 	}
 	return nil
 }
@@ -872,6 +899,9 @@ ate-env manifest workerpool`,
 			if err := mCfg.resolveAuth(cmd.Flags().Changed("auth-token-secret")); err != nil {
 				return err
 			}
+			if err := mCfg.checkAuthTokensSecret(cmd.Flags().Changed("auth-tokens-secret")); err != nil {
+				return err
+			}
 			if err := mCfg.validateTelemetry(); err != nil {
 				return err
 			}
@@ -968,6 +998,7 @@ ate-env manifest workerpool`,
 	cmd.Flags().Int32Var(&mCfg.apiReplicas, "api-replicas", 1, "number of API service replicas")
 	cmd.Flags().Int32Var(&mCfg.apiPort, "api-port", 7777, "port the ate-env-api service listens on")
 	cmd.Flags().StringVar(&mCfg.authTokenSecret, "auth-token-secret", defaultAuthTokenSecret, "Kubernetes Secret (key 'token') mounted into ate-env-api; its value is the bearer token ate-env-api requires from callers. Create it with 'ate-env manifest auth-secret'")
+	cmd.Flags().StringVar(&mCfg.authTokensSecret, "auth-tokens-secret", "", "Kubernetes Secret in --namespace whose key '"+authTokensSecretKey+"' holds ate-env-api's named tokens, one '<name>: <token>' line per caller, each authenticating as token:<name>. The manifest mounts that key read-only as a directory, so an update to the Secret reaches the pod, and passes -auth-tokens-file. Works next to --auth-token-secret, and refuses --insecure-no-auth. Omit it (the default) to deploy without named tokens")
 	cmd.Flags().BoolVar(&mCfg.insecureNoAuth, "insecure-no-auth", false, "deploy ate-env-api without a caller token, and pass it -insecure-no-auth: anyone who can reach its Service can create environments, run commands in them and reach their ports")
 	cmd.Flags().StringVar(&mCfg.apiTLS, "api-tls", apiTLSPodcert, "where ate-env-api's serving certificate comes from: podcert (the default) projects a servicedns.podcert.ate.dev/identity certificate for <service>.<namespace>.svc (needs --api-router-tls), secret mounts the kubernetes.io/tls Secret of --api-tls-secret (cert-manager writes one), and off serves plaintext and passes -insecure-plaintext. With podcert or secret, clients must dial TLS and the readiness probe uses HTTPS")
 	cmd.Flags().StringVar(&mCfg.apiTLSSecret, "api-tls-secret", "", "kubernetes.io/tls Secret in --namespace whose tls.crt and tls.key ate-env-api serves with --api-tls=secret; ate-env-api reloads them when the kubelet updates the mounted files")
@@ -2086,6 +2117,23 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 			VolumeSource: corev1.VolumeSource{
 				Secret: &corev1.SecretVolumeSource{
 					SecretName: cfg.authTokenSecret,
+				},
+			},
+		})
+	}
+	if cfg.authTokensSecret != "" {
+		args = append(args, "-auth-tokens-file="+authTokensMountPath+"/"+authTokensSecretKey)
+		mounts = append(mounts, corev1.VolumeMount{
+			Name:      "ate-env-auth-tokens",
+			MountPath: authTokensMountPath,
+			ReadOnly:  true,
+		})
+		volumes = append(volumes, corev1.Volume{
+			Name: "ate-env-auth-tokens",
+			VolumeSource: corev1.VolumeSource{
+				Secret: &corev1.SecretVolumeSource{
+					SecretName: cfg.authTokensSecret,
+					Items:      []corev1.KeyToPath{{Key: authTokensSecretKey, Path: authTokensSecretKey}},
 				},
 			},
 		})

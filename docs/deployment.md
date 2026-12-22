@@ -1036,8 +1036,18 @@ without `subPath`, so an update reaches the pod: removing a line revokes that to
 request. A writer must replace the file atomically (as a Secret swap does) and must not write it in
 place: a partial write can load a prefix of a token, and an in-place write with the same size and
 modification time is missed. Port capabilities stay keyed with the static token, so a named caller
-sends its token in `X-Env-Authorization` instead. `ate-env manifest` does not render the flag yet
-(`CA-50` of [the caller-auth criteria](plans/caller-auth/acceptance-criteria.md)).
+sends its token in `X-Env-Authorization` instead.
+
+`ate-env manifest --auth-tokens-secret <name>` mounts key `tokens` of that Secret this way and
+passes `-auth-tokens-file`. It works next to `--auth-token-secret` and fails with
+`--insecure-no-auth`. The pod does not start until the Secret and its key `tokens` exist. Create
+the Secret from the file, update it the same way, and name it in the manifest:
+
+```bash
+kubectl -n ate-env create secret generic ate-env-api-tokens --from-file=tokens=tokens.txt \
+  --dry-run=client -o yaml | kubectl apply -f -
+ate-env manifest --auth-tokens-secret ate-env-api-tokens ... | kubectl apply -f -
+```
 
 ## Upgrading a live deployment
 

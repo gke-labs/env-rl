@@ -468,3 +468,60 @@ func TestCA34ManifestAuthnNeedsPolicy(t *testing.T) {
 		checkManifestFails(t, args, "--api-authz-policy-file")
 	}
 }
+
+// TestCA50ManifestAuthTokensSecret: CA-50, --auth-tokens-secret mounts key
+// tokens of the Secret read-only as a directory without subPath, so an update
+// reaches the pod, and passes -auth-tokens-file next to -auth-token-file.
+// Without the flag the pod has neither; with --insecure-no-auth, or empty,
+// the command fails with no output.
+func TestCA50ManifestAuthTokensSecret(t *testing.T) {
+	pod := manifestDeployment(t, "--auth-tokens-secret= team-tokens ").Spec.Template.Spec
+	checkPodInvariants(t, pod)
+	args := pod.Containers[0].Args
+	for _, want := range []string{
+		"-auth-tokens-file=/var/run/secrets/ate-env-auth-tokens/tokens",
+		"-auth-token-file=/var/run/secrets/ate-env-auth/token",
+	} {
+		if !slices.Contains(args, want) {
+			t.Errorf("args %v lack %q", args, want)
+		}
+	}
+	vol, mount := findVolume(pod, "ate-env-auth-tokens")
+	if vol == nil || mount == nil {
+		t.Fatalf("pod lacks the ate-env-auth-tokens volume or mount: %+v", pod.Volumes)
+	}
+	if mount.MountPath != "/var/run/secrets/ate-env-auth-tokens" || !mount.ReadOnly || mount.SubPath != "" {
+		t.Errorf("mount %+v, want /var/run/secrets/ate-env-auth-tokens read-only without subPath", mount)
+	}
+	want := corev1.SecretVolumeSource{
+		SecretName: "team-tokens",
+		Items:      []corev1.KeyToPath{{Key: "tokens", Path: "tokens"}},
+	}
+	// A required Secret and key keep the pod from starting without them.
+	if vol.Secret == nil || vol.Secret.SecretName != want.SecretName || !slices.Equal(vol.Secret.Items, want.Items) || vol.Secret.Optional != nil {
+		t.Errorf("volume %+v, want Secret %+v", vol.VolumeSource, want)
+	}
+
+	// Next to the authorization policy, both render.
+	policy := writeTestFile(t, t.TempDir(), "policy.yaml", "bindings:\n  - members: [token:alice]\n    atespaces: [team-a]\n")
+	pod = manifestDeployment(t, "--auth-tokens-secret=team-tokens", "--api-authz-policy-file="+policy).Spec.Template.Spec
+	checkPodInvariants(t, pod)
+	for _, want := range []string{"-auth-tokens-file=/var/run/secrets/ate-env-auth-tokens/tokens", "-authz-policy-file="} {
+		if !slices.ContainsFunc(pod.Containers[0].Args, func(a string) bool { return strings.HasPrefix(a, want) }) {
+			t.Errorf("with a policy: args %v lack %q", pod.Containers[0].Args, want)
+		}
+	}
+
+	pod = manifestDeployment(t).Spec.Template.Spec
+	if vol, mount := findVolume(pod, "ate-env-auth-tokens"); vol != nil || mount != nil {
+		t.Errorf("default pod has the ate-env-auth-tokens volume or mount: %+v", pod.Volumes)
+	}
+	for _, a := range pod.Containers[0].Args {
+		if strings.HasPrefix(a, "-auth-tokens-file") {
+			t.Errorf("default args %v carry %q", pod.Containers[0].Args, a)
+		}
+	}
+
+	checkManifestFails(t, []string{"--auth-tokens-secret=team-tokens", "--insecure-no-auth"}, "--auth-tokens-secret", "--insecure-no-auth")
+	checkManifestFails(t, []string{"--auth-tokens-secret=  "}, "--auth-tokens-secret")
+}
