@@ -111,6 +111,17 @@ case "${args}" in
 esac
 
 if [[ -n "${KO_DOCKER_REPO:-}" ]]; then
+  # The image built from this checkout exits at start without TLS or
+  # -insecure-plaintext, and without an authenticator or -insecure-no-auth
+  # (CA-3, CA-4). set image keeps the args, so check them first.
+  case "${args}" in
+    *tls-cert-file*|*insecure-plaintext*) ;;
+    *) echo "error: ${API_SERVICE} has neither -tls-cert-file nor -insecure-plaintext, and an ate-env-api built from this checkout would exit at start; apply a fresh \`ate-env manifest\` first (args: ${args})" >&2; exit 1 ;;
+  esac
+  case "${args}" in
+    *auth-token-file*|*auth-tokens-file*|*tls-client-ca-file*|*oidc-config-file*|*insecure-no-auth*) ;;
+    *) echo "error: ${API_SERVICE} has no authenticator and no -insecure-no-auth, and an ate-env-api built from this checkout would exit at start; apply a fresh \`ate-env manifest\` first (args: ${args})" >&2; exit 1 ;;
+  esac
   log "Rebuilding ate-env-api with ko"
   img="$(KO_DEFAULTPLATFORMS=linux/amd64 ko build --tags "telemetry-$(git rev-parse --short HEAD)" ./cmd/ate-env-api | tail -1)"
   k -n "${API_NAMESPACE}" set image "deploy/${API_SERVICE}" "ate-env-api=${img}"

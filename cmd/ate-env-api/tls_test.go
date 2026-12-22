@@ -828,7 +828,8 @@ func TestCA3InsecurePlaintextServesH2C(t *testing.T) {
 // TestCA3LoopbackPlaintext checks CA-3 and the loopback half of CA-4
 // through main: a loopback -listen address (127.0.0.1 or localhost) serves
 // gRPC over h2c and /healthz in plaintext, to a caller without a
-// credential, with neither -insecure-plaintext nor -insecure-no-auth.
+// credential, with neither -insecure-plaintext nor -insecure-no-auth. It
+// calls no port-proxy route, so main dials no router.
 func TestCA3LoopbackPlaintext(t *testing.T) {
 	if runAsMain() {
 		return
@@ -837,9 +838,28 @@ func TestCA3LoopbackPlaintext(t *testing.T) {
 	for _, listen := range []string{"127.0.0.1:0", "localhost:0"} {
 		t.Run(listen, func(t *testing.T) {
 			p := startMain(t, "-listen="+listen, "-ateapi="+control)
-			got := callRoutes(t, p.addr, nil)
-			if got["healthz"] != (routeResult{http.StatusOK, "ok\n"}) {
-				t.Errorf("plaintext /healthz on %s = %+v, want 200 ok", listen, got["healthz"])
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			conn, err := grpc.NewClient(p.addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if _, err := ateenvv1alpha.NewEnvironmentServiceClient(conn).GetServerInfo(ctx, &ateenvv1alpha.GetServerInfoRequest{}); err != nil {
+				t.Errorf("h2c GetServerInfo on %s without a credential: %v", listen, err)
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+p.addr+"/healthz", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("plaintext GET /healthz on %s: %v", listen, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(body) != "ok\n" {
+				t.Errorf("plaintext /healthz on %s = %d %q, want 200 ok", listen, resp.StatusCode, body)
 			}
 			if logs := p.logs(); strings.Contains(logs, plaintextRefusal) || strings.Contains(logs, noAuthRefusal) {
 				t.Errorf("main logged a refusal on loopback; output:\n%s", logs)

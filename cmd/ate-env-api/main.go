@@ -49,6 +49,10 @@ import (
 	"k8s.io/client-go/rest"
 )
 
+// isLoopbackAddr reports whether addr is a loopback address, the exemption
+// of CA-3 and CA-4. It accepts the name "localhost" without resolving it:
+// the listener then binds to what the host resolver and /etc/hosts give for
+// that name, which is a loopback address on a standard host.
 func isLoopbackAddr(addr string) bool {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {

@@ -132,6 +132,14 @@ each job's `prefetch` and `lookahead_steps`, with and without `-overlay`: a
 `prefetch: false` job emits no `prefetch_hint` events, while `schedule.json`
 on disk stays the generator's base schedule, which holds hints for every job.
 
+The SUT manifest runs `ate-env-api` on `0.0.0.0`. It passes
+`-insecure-plaintext` unless `sut.extra_args` sets `tls-cert-file` or
+`insecure-plaintext`, and `-insecure-no-auth` unless it sets an authenticator
+(`auth-token-file`, `auth-tokens-file`, `tls-client-ca-file`,
+`oidc-config-file`) or `insecure-no-auth`. An empty value counts as unset. An
+`api_image` older than v0.3.0 does not know the two opt-in flags and exits at
+start on them.
+
 A pool size from `warm_pool_size` or `sut.pool_size_per_image` turns
 `sut.pool_enabled` on, unless the overlay sets `sut.pool_enabled` itself, so
 `pool-on` acquires from its pool on a base that has the pool off. The

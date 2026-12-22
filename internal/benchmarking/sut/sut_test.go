@@ -329,7 +329,8 @@ func TestSystemDescriptionRoundTrip(t *testing.T) {
 // TestRenderManifestListenerOptIns checks that the SUT's ate-env-api, which
 // listens on 0.0.0.0, starts under CA-3 and CA-4: it gets -insecure-plaintext
 // and -insecure-no-auth unless sut.extra_args sets TLS or an authenticator,
-// with which ate-env-api refuses the matching opt-in.
+// with which ate-env-api refuses the matching opt-in, or sets the opt-in
+// itself. An empty value counts as unset, as it does in ate-env-api.
 func TestRenderManifestListenerOptIns(t *testing.T) {
 	for name, tc := range map[string]struct {
 		extra                 map[string]string
@@ -341,6 +342,7 @@ func TestRenderManifestListenerOptIns(t *testing.T) {
 		"TLS and OIDC":    {map[string]string{"-tls-cert-file": "/c", "tls-key-file": "/k", "oidc-config-file": "/o"}, false, false},
 		"TLS and mTLS":    {map[string]string{"tls-cert-file": "/c", "tls-key-file": "/k", "tls-client-ca-file": "/ca"}, false, false},
 		"unrelated flags": {map[string]string{"wake-budget": "5m"}, true, true},
+		"empty values":    {map[string]string{"tls-cert-file": "", "auth-token-file": "", "auth-tokens-file": ""}, true, true},
 	} {
 		m, err := RenderManifest(schema.SUTSpec{ExtraArgs: tc.extra})
 		if err != nil {
@@ -351,6 +353,21 @@ func TestRenderManifestListenerOptIns(t *testing.T) {
 		}
 		if got := strings.Contains(string(m), "- -insecure-no-auth\n"); got != tc.wantNo {
 			t.Errorf("%s: -insecure-no-auth rendered = %v, want %v:\n%s", name, got, tc.wantNo, m)
+		}
+	}
+}
+
+// TestRenderManifestExplicitOptIns checks that an opt-in flag in
+// sut.extra_args is rendered once, with its value, and not overridden.
+func TestRenderManifestExplicitOptIns(t *testing.T) {
+	m, err := RenderManifest(schema.SUTSpec{ExtraArgs: map[string]string{"insecure-plaintext": "false", "-insecure-no-auth": "true"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(m)
+	for flag, want := range map[string]string{"-insecure-plaintext": "- -insecure-plaintext=false\n", "-insecure-no-auth": "- -insecure-no-auth=true\n"} {
+		if strings.Count(s, flag) != 1 || !strings.Contains(s, want) {
+			t.Errorf("want %s once, as %q:\n%s", flag, strings.TrimSpace(want), s)
 		}
 	}
 }

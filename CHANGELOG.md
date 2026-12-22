@@ -776,7 +776,9 @@ user needs to know across them.
   changes only its image, add `-insecure-plaintext` to the `ate-env-api`
   container's `args`, and also `-insecure-no-auth` if it was deployed with
   `--insecure-no-auth`. `bench`'s rendered SUT manifest passes both unless
-  `sut.extra_args` sets TLS or an authenticator. A fresh `ate-env manifest`
+  `sut.extra_args` sets TLS, an authenticator or the opt-in flag, so a
+  benchmark of an `api_image` older than v0.3.0, which does not know them,
+  exits at start. A fresh `ate-env manifest`
   renders the flags it needs (docs/plans/caller-auth/authentication.md,
   `CA-3`, `CA-4`, #44).
 - `ate-env-guest` reports the exit of a process when the process itself has

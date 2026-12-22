@@ -98,11 +98,13 @@ func RenderManifest(spec schema.SUTSpec) ([]byte, error) {
 	}
 	// On 0.0.0.0, ate-env-api refuses plaintext without -insecure-plaintext
 	// and no authenticator without -insecure-no-auth (CA-3, CA-4). The SUT
-	// serves both unless sut.extra_args sets TLS or an authenticator.
-	if !hasExtraArg(spec.ExtraArgs, "tls-cert-file") {
+	// serves both unless sut.extra_args sets TLS, an authenticator, or the
+	// opt-in flag itself. An api_image older than v0.3.0 does not know the
+	// opt-in flags and exits on them.
+	if !hasExtraArg(spec.ExtraArgs, "tls-cert-file", "insecure-plaintext") {
 		args = append(args, "-insecure-plaintext")
 	}
-	if !hasExtraArg(spec.ExtraArgs, "auth-token-file", "auth-tokens-file", "tls-client-ca-file", "oidc-config-file") {
+	if !hasExtraArg(spec.ExtraArgs, "auth-token-file", "auth-tokens-file", "tls-client-ca-file", "oidc-config-file", "insecure-no-auth") {
 		args = append(args, "-insecure-no-auth")
 	}
 
@@ -383,10 +385,11 @@ func WriteSystemDescription(path string, desc schema.SystemDescription) error {
 }
 
 // hasExtraArg reports whether extra, keyed as sut.extra_args is, sets one of
-// the ate-env-api flags names (without the leading dashes).
+// the ate-env-api flags names (without the leading dashes) to a non-empty
+// value. ate-env-api treats an empty file flag as unset.
 func hasExtraArg(extra map[string]string, names ...string) bool {
-	for k := range extra {
-		if slices.Contains(names, strings.TrimLeft(k, "-")) {
+	for k, v := range extra {
+		if v != "" && slices.Contains(names, strings.TrimLeft(k, "-")) {
 			return true
 		}
 	}
