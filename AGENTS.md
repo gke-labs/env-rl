@@ -120,7 +120,7 @@ make verify-boilerplate verify-gofmt verify-go-client-deps verify-docs verify-pr
 make python-test nemo-gym-test harbor-test e2b-test
 make ci-dafny   # when touching docs/plans/telemetry/verify or modelled code
 python -m pytest integrations/openhands/tests benchmarking/swebench benchmarking/telemetry_report internal/benchmarking/swebench/trajectories examples/Qwen3-1.7B-verl/tests examples/gpu-rl-eval/tests hack/release/test_create_release.py hack/ci/test_e2e_policy.py
-ruff check clients/python examples/python-quickstart examples/verl_swebench benchmarking/telemetry_report hack/release hack/ci hack/verify
+ruff check clients/python examples/python-quickstart examples/verl_swebench integrations/nemo-gym benchmarking/telemetry_report hack/release hack/ci hack/verify
 ruff check --config clients/python/pyproject.toml examples/Qwen3-1.7B-verl examples/gpu-rl-eval
 ```
 
