@@ -172,32 +172,71 @@ def test_create_cancelled_deletes_env(step, monkeypatch):
             else:
                 fake.suspend_gate = asyncio.Event()
             fake.delete_gate = asyncio.Event()
-            task = asyncio.create_task(provider.create(SandboxSpec(files={"/task/a": "x"})))
+            try:
+                task = asyncio.create_task(provider.create(SandboxSpec(files={"/task/a": "x"})))
 
-            async def cancel_until_delete_starts():
-                while not (reached.is_set() or fake._probes or fake.suspends):
-                    await asyncio.sleep(0.01)
-                assert len(fake.envs) == 1
+                async def cancel_until_delete_starts():
+                    while not (reached.is_set() or fake._probes or fake.suspends):
+                        await asyncio.sleep(0.01)
+                    assert len(fake.envs) == 1
+                    task.cancel()
+                    if fake.suspend_gate is not None:
+                        fake.suspend_gate.set()  # the delete waits for the park
+                    while not fake.deletes:
+                        assert not task.done(), "create returned without a delete"
+                        await asyncio.sleep(0.01)
+
+                await asyncio.wait_for(cancel_until_delete_starts(), timeout=5)
+                assert not task.done(), "create did not wait for the delete"
                 task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert provider._cleanup_tasks
+                closing = asyncio.create_task(provider.aclose())
+                await asyncio.sleep(0.05)
+                assert not closing.done(), "aclose did not wait for the delete"
+                fake.delete_gate.set()
+                await closing
+                assert fake.envs == {}
+                assert provider._parking == {}
+            finally:
+                # A failed assertion must not leave the delete waiting until teardown times out.
+                fake.delete_gate.set()
                 if fake.suspend_gate is not None:
-                    fake.suspend_gate.set()  # the delete waits for the park
-                while not fake.deletes:
-                    assert not task.done(), "create returned without a delete"
-                    await asyncio.sleep(0.01)
+                    fake.suspend_gate.set()
 
-            await asyncio.wait_for(cancel_until_delete_starts(), timeout=5)
-            assert not task.done(), "create did not wait for the delete"
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert provider._cleanup_tasks
-            closing = asyncio.create_task(provider.aclose())
-            await asyncio.sleep(0.05)
-            assert not closing.done(), "aclose did not wait for the delete"
-            fake.delete_gate.set()
-            await closing
-            assert fake.envs == {}
-            assert provider._parking == {}
+    run(t())
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_create_keeps_its_error_when_the_delete_fails(cancel, monkeypatch, caplog):
+    """NG-1: when the delete of a cancelled or failed create fails, create logs
+    it and raises its own error."""
+
+    async def t():
+        async with serve() as (target, fake):
+            client = Client(target)
+            provider = SubstrateSandboxProvider(client=client)
+            seeding, fail = asyncio.Event(), asyncio.Event()
+
+            async def failing_write(*args, **kwargs):
+                seeding.set()
+                await fail.wait()
+                raise ValueError("seeding failed")
+
+            monkeypatch.setattr(Env, "write_file", failing_write)
+            task = asyncio.create_task(provider.create(SandboxSpec(files={"/task/a": "x"})))
+            await asyncio.wait_for(seeding.wait(), timeout=5)
+            await client.close()  # the delete now fails on the closed channel
+            if cancel:
+                task.cancel()
+            else:
+                fail.set()
+            with caplog.at_level(logging.WARNING, logger="nemo_gym_substrate.provider"):
+                with pytest.raises(asyncio.CancelledError if cancel else ValueError):
+                    await task
+            assert len(fake.envs) == 1
+            assert any("Channel is closed" in r.message for r in caplog.records)
 
     run(t())
 

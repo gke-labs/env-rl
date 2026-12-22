@@ -582,7 +582,7 @@ class SubstrateSandboxProvider:
         except BaseException:
             # The caller gets no handle, so nothing else can close the sandbox.
             # The close is a task of its own, so a second cancel does not stop it.
-            cleanup = asyncio.create_task(self.close(handle))
+            cleanup = asyncio.create_task(self._close_after_failed_create(handle))
             self._cleanup_tasks.add(cleanup)
             cleanup.add_done_callback(self._cleanup_tasks.discard)
             await asyncio.shield(cleanup)
@@ -1310,6 +1310,13 @@ class SubstrateSandboxProvider:
             stderr=stderr.decode("utf-8", errors="replace"),
             return_code=final.exit_code,
         )
+
+    async def _close_after_failed_create(self, handle: SandboxHandle) -> None:
+        # An error here would replace the error of create().
+        try:
+            await self.close(handle)
+        except Exception as exc:  # noqa: BLE001 - cleanup after another failure
+            logger.warning("deleting substrate env %s: %s", handle.sandbox_id, _describe(exc))
 
     async def _best_effort_delete(self, env_id: str, atespace: str) -> None:
         try:
