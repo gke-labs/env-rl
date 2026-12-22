@@ -23,8 +23,9 @@ tools, and Python fleet scheduling. See [README.md](./README.md) and
   `Status`, `Tests`, as in `ate-env-api`, `nemo-gym`, `port-proxy`) and a status line naming the
   commit it describes.
 - A new plan directory needs a `plan.toml` (`title`, `owner`, `prefixes`). After a change to a
-  `plan.toml`, run `hack/verify/plans.py --update`. `make verify-plans` also fails a criteria ID
-  that is there twice or whose prefix its plan does not own.
+  `plan.toml`, or a merge conflict in the index, run `hack/verify/plans.py --update`.
+  `make verify-plans` also fails a criteria ID that is there twice or whose prefix its plan does not
+  own.
 - Update criteria rows before code (one observable input/output behavior, stable plan-prefixed ID,
   and test names). Tests must name the ID in their name or doc comment.
 - List criteria under `## Criteria` (`AE-4 met`, `NG-12 partial`, `PP-2 added`, or `None: <reason>`

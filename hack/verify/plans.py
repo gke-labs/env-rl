@@ -27,18 +27,27 @@ table row of docs/plans/<name>/acceptance-criteria.md whose first cell is an ID
 
 The rules, each named in the message of a violation:
 
-  plan-file       Each directory under docs/plans has a plan.toml, and nothing
-                  else is directly under docs/plans but README.md.
-  plan-invalid    plan.toml parses, has exactly the keys above, a title and an
-                  owner that are not empty, and prefixes that look like one.
+  plan-file       Each directory under docs/plans has a plan.toml and a name
+                  of lower-case letters, digits and '-'. Nothing else is
+                  directly under docs/plans but README.md.
+  plan-invalid    plan.toml is UTF-8, parses, has exactly the keys above, a
+                  title of one line with no '|', an owner that can be a GitHub
+                  login, and prefixes of 2 to 4 capitals and digits.
+  row-format      A table row of acceptance-criteria.md whose first cell looks
+                  like an ID is a criteria row: the ID is plain or in code
+                  quotes, with nothing else in the cell and no leading zero.
   prefix-shared   No two plans own the same prefix.
   prefix-unowned  The prefix of each criteria row is one its plan owns.
   prefix-unused   Each prefix a plan owns has at least one criteria row.
   id-duplicate    A criteria ID occurs in one row only.
   index-stale     docs/plans/README.md equals the index this script renders.
-                  `hack/verify/plans.py --update` writes it.
+                  `hack/verify/plans.py --update` writes it. After a merge
+                  conflict in the index, take either side and run that.
 
-Standard library only.
+A plan whose plan.toml is invalid gets no prefix messages, and the index is
+checked only when all other rules pass.
+
+Standard library only; tomllib needs Python 3.11 or later.
 """
 
 from __future__ import annotations
@@ -58,15 +67,20 @@ INDEX_FILE = "README.md"
 KEYS = {"title", "owner", "prefixes"}
 PREFIX_RE = re.compile(r"[A-Z][A-Z0-9]{1,3}")
 # The first cell of a criteria row: an ID, alone, with or without code quotes.
-ROW_RE = re.compile(r"^\|\s*`?([A-Z][A-Z0-9]{1,3})-(\d+)`?\s*\|")
-OWNER_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
+ROW_RE = re.compile(r"^\|\s*`?([A-Z][A-Z0-9]{1,3})-([1-9][0-9]*|0)`?\s*\|")
+# A first cell that starts like an ID, in any markup, with any suffix.
+LOOSE_ROW_RE = re.compile(r"^\|\s*[*_`\[]*[A-Za-z][A-Za-z0-9]*-[0-9]+[^|\s]*\s*\|")
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+# A GitHub login: at most 39 letters, digits and single '-', none at an end.
+OWNER_RE = re.compile(r"(?!.*--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?")
 
 INDEX_INTRO = """\
 # Plans
 
 One row for each plan directory. `hack/verify/plans.py` renders this file from the `plan.toml` of
 each plan. Do not edit the file. After a change to a `plan.toml`, run
-`hack/verify/plans.py --update`. `make verify-plans` fails when the file is stale.
+`hack/verify/plans.py --update`. `make verify-plans` fails when the file is stale. After a merge
+conflict in this file, take either side and run the same command.
 
 A new plan adds a directory with a `plan.toml`: a `title`, the GitHub login of the `owner`, and the
 `prefixes` of its criteria IDs. A prefix belongs to one plan. [AGENTS.md](../../AGENTS.md) has the
@@ -82,16 +96,30 @@ class Plan:
         self.title = ""
         self.owner = ""
         self.prefixes: list[str] = []
+        self.valid = True  # the plan.toml is valid and the criteria file was read
         self.ids: list[str] = []  # one entry for each criteria row, in file order
 
 
-def criteria_ids(text: str) -> list[str]:
-    ids = []
-    for line in text.splitlines():
+def criteria_rows(text: str, where: str) -> tuple[list[str], list[str]]:
+    """The IDs of the criteria rows of one file and its row-format violations."""
+    ids, out = [], []
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.lstrip()
         m = ROW_RE.match(line)
         if m:
             ids.append(f"{m.group(1)}-{m.group(2)}")
-    return ids
+        elif LOOSE_ROW_RE.match(line):
+            cell = line.split("|")[1].strip()
+            out.append(f"row-format: {where}:{number}: the first cell {cell!r} is not a plain criteria ID")
+    return ids, out
+
+
+def read(path: Path) -> str | None:
+    """The text of a file, or None when it is not UTF-8."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return None
 
 
 def parse_plan(name: str, text: str) -> tuple[Plan, list[str]]:
@@ -108,8 +136,8 @@ def parse_plan(name: str, text: str) -> tuple[Plan, list[str]]:
     for key in sorted(KEYS - set(data)):
         out.append(f"plan-invalid: {where}: no {key!r}")
     title = data.get("title", "")
-    if "title" in data and not (isinstance(title, str) and title.strip() and "|" not in title):
-        out.append(f"plan-invalid: {where}: title must be text with no '|'")
+    if "title" in data and not (isinstance(title, str) and title.strip() and not set("|\n\r") & set(title)):
+        out.append(f"plan-invalid: {where}: title must be one line of text with no '|'")
     else:
         plan.title = title.strip() if isinstance(title, str) else ""
     owner = data.get("owner", "")
@@ -125,11 +153,12 @@ def parse_plan(name: str, text: str) -> tuple[Plan, list[str]]:
             out.append(f"plan-invalid: {where}: a prefix is there twice")
         else:
             plan.prefixes = list(prefixes)
+    plan.valid = not out
     return plan, out
 
 
 def load(root: Path) -> tuple[list[Plan], list[str]]:
-    """The plans under root, by name, and the plan-file and plan-invalid violations."""
+    """The plans under root, by name, and the violations of the rules of one file."""
     plans, out = [], []
     base = root / PLANS_DIR
     for entry in sorted(base.iterdir()):
@@ -139,15 +168,30 @@ def load(root: Path) -> tuple[list[Plan], list[str]]:
             if entry.name != INDEX_FILE:
                 out.append(f"plan-file: {PLANS_DIR}/{entry.name} is not in a plan directory")
             continue
+        where = f"{PLANS_DIR}/{entry.name}"
+        if not NAME_RE.fullmatch(entry.name):
+            out.append(f"plan-file: {where}/ must have a name of lower-case letters, digits and '-'")
+            continue
         plan_file = entry / PLAN_FILE
         if not plan_file.is_file():
-            out.append(f"plan-file: {PLANS_DIR}/{entry.name}/ has no {PLAN_FILE}")
+            out.append(f"plan-file: {where}/ has no {PLAN_FILE}")
             continue
-        plan, bad = parse_plan(entry.name, plan_file.read_text(encoding="utf-8"))
+        text = read(plan_file)
+        if text is None:
+            plan, bad = Plan(entry.name), [f"plan-invalid: {where}/{PLAN_FILE}: the file is not UTF-8"]
+            plan.valid = False
+        else:
+            plan, bad = parse_plan(entry.name, text)
         out += bad
         criteria = entry / CRITERIA_FILE
         if criteria.is_file():
-            plan.ids = criteria_ids(criteria.read_text(encoding="utf-8"))
+            text = read(criteria)
+            if text is None:
+                out.append(f"row-format: {where}/{CRITERIA_FILE}: the file is not UTF-8")
+                plan.valid = False  # its rows are not known, so no prefix messages
+            else:
+                plan.ids, bad = criteria_rows(text, f"{where}/{CRITERIA_FILE}")
+                out += bad
         plans.append(plan)
     return plans, out
 
@@ -162,6 +206,8 @@ def check_prefixes(plans: list[Plan]) -> list[str]:
         if len(names) > 1:
             out.append(f"prefix-shared: {prefix} is a prefix of {', '.join(names)}")
     for plan in plans:
+        if not plan.valid:
+            continue
         used = Counter(i.split("-")[0] for i in plan.ids)
         for prefix in sorted(set(used) - set(plan.prefixes)):
             out.append(
@@ -187,13 +233,12 @@ def check_ids(plans: list[Plan]) -> list[str]:
 
 
 def table(header: tuple[str, ...], rows: list[tuple[str, ...]]) -> str:
-    """A Markdown table as Prettier formats it: cells padded to the column."""
-    widths = [max(len(r[i]) for r in [header, *rows]) for i in range(len(header))]
+    """A Markdown table with no padding, so that a change to one plan changes one line."""
 
     def line(cells) -> str:
-        return "| " + " | ".join(c.ljust(w) for c, w in zip(cells, widths)) + " |"
+        return "| " + " | ".join(cells) + " |"
 
-    return "\n".join([line(header), line("-" * w for w in widths), *(line(r) for r in rows)]) + "\n"
+    return "\n".join([line(header), line("---" for _ in header), *(line(r) for r in rows)]) + "\n"
 
 
 def render(plans: list[Plan]) -> str:
@@ -211,7 +256,7 @@ def render(plans: list[Plan]) -> str:
 
 def check_index(root: Path, plans: list[Plan]) -> list[str]:
     index = root / PLANS_DIR / INDEX_FILE
-    if not index.is_file() or index.read_text(encoding="utf-8") != render(plans):
+    if not index.is_file() or index.read_bytes() != render(plans).encode():
         return [f"index-stale: {PLANS_DIR}/{INDEX_FILE} is not the rendered index; run hack/verify/plans.py --update"]
     return []
 

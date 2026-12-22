@@ -102,8 +102,14 @@ class Rules(unittest.TestCase):
             'owner = "a"\nprefixes = []\n': "no 'title'",
             'title = "x"\nprefixes = []\n': "no 'owner'",
             'title = "x"\nowner = "a"\nprefixes = []\nstatus = "done"\n': "unknown key 'status'",
-            'title = " "\nowner = "a"\nprefixes = []\n': "title must be text",
-            'title = "a | b"\nowner = "a"\nprefixes = []\n': "title must be text",
+            'title = " "\nowner = "a"\nprefixes = []\n': "title must be one line",
+            'title = "a | b"\nowner = "a"\nprefixes = []\n': "title must be one line",
+            'title = """a\nb"""\nowner = "a"\nprefixes = []\n': "title must be one line",
+            'title = "a\\rb"\nowner = "a"\nprefixes = []\n': "title must be one line",
+            'title = "x"\nowner = "a--b"\nprefixes = []\n': "owner must be a GitHub login",
+            'title = "x"\nowner = "a-"\nprefixes = []\n': "owner must be a GitHub login",
+            f'title = "x"\nowner = "{"a" * 40}"\nprefixes = []\n': "owner must be a GitHub login",
+            'title = "x"\nowner = "a"\nprefixes = ["ABCDE"]\n': "prefixes must be a list",
             'title = "x"\nowner = "a b"\nprefixes = []\n': "owner must be a GitHub login",
             'title = "x"\nowner = "@a"\nprefixes = []\n': "owner must be a GitHub login",
             'title = "x"\nowner = "a"\nprefixes = "AE"\n': "prefixes must be a list",
@@ -120,6 +126,64 @@ class Rules(unittest.TestCase):
                 self.assertEqual(len(out), 1, out)
                 self.assertTrue(out[0].startswith("plan-invalid: docs/plans/parity/plan.toml: "), out)
                 self.assertIn(want, out[0])
+
+    def test_plan_invalid_owner_of_39_characters_passes(self):
+        tree = Tree(self)
+        tree.write("parity/plan.toml", PARITY_TOML.replace('"b"', f'"{"a" * 39}"'))
+        tree.update()
+        self.assertEqual(tree.check(), [])
+
+    def test_plan_invalid_gives_no_prefix_messages(self):
+        tree = Tree(self)
+        tree.write("api/plan.toml", 'title = "The API"\nowner = "a-login"\n')
+        self.assertEqual(tree.check(), ["plan-invalid: docs/plans/api/plan.toml: no 'prefixes'"])
+
+    def test_files_that_are_not_utf8(self):
+        tree = Tree(self)
+        (tree.root / plans.PLANS_DIR / "parity/plan.toml").write_bytes(b'title = "\xff"\n')
+        (tree.root / plans.PLANS_DIR / "api/acceptance-criteria.md").write_bytes(b"| AE-1 | \xff |\n")
+        self.assertEqual(
+            sorted(tree.check()),
+            [
+                "plan-invalid: docs/plans/parity/plan.toml: the file is not UTF-8",
+                "row-format: docs/plans/api/acceptance-criteria.md: the file is not UTF-8",
+            ],
+        )
+
+    def test_plan_directory_name(self):
+        for name in ("My Plan", "a|b", "-x", "A"):
+            with self.subTest(name=name):
+                tree = Tree(self)
+                tree.write(f"{name}/plan.toml", PARITY_TOML)
+                (v,) = tree.check()
+                self.assertEqual(v, f"plan-file: docs/plans/{name}/ must have a name of lower-case letters, digits and '-'")
+
+    def test_row_format(self):
+        cases = ["**AE-9**", "[AE-9](#ae-9)", "AE-9a", "AE-09", "ae-9", "ABCDE-9", "A-9", "AE-9.1", "AE-\u0661"]
+        for cell in cases:
+            with self.subTest(cell=cell):
+                tree = Tree(self)
+                tree.write("api/acceptance-criteria.md", API_ROWS + f"| {cell} | x | open | |\n")
+                out = tree.check()
+                if cell == "AE-\u0661":  # not an ASCII digit: not ID-like, and not a row
+                    self.assertEqual(out, [])
+                    continue
+                self.assertEqual(
+                    out,
+                    [f"row-format: docs/plans/api/acceptance-criteria.md:11: the first cell {cell!r} is not a plain criteria ID"],
+                )
+
+    def test_one_id_in_two_plans(self):
+        tree = Tree(self)
+        tree.write("parity/acceptance-criteria.md", "| AE-1 | again |\n")
+        self.assertEqual(
+            tree.check(),
+            [
+                "prefix-unowned: docs/plans/parity/acceptance-criteria.md has 1 AE- rows, "
+                "and AE is not in the prefixes of its plan.toml",
+                "id-duplicate: AE-1 is in 2 rows (api, parity)",
+            ],
+        )
 
     def test_prefix_shared(self):
         tree = Tree(self)
@@ -168,14 +232,14 @@ class Rows(unittest.TestCase):
 | AE-1 | a |
 | `E2B-12` | b |
 |AC-3| c |
+  | AE-10 | an indented row |
 | AE-4 to AE-6 | a range is not a row |
 | see AE-7 | text |
-| ae-8 | lower case |
 AE-9 | no table |
 | Path | ate-env |
-| AC-15.9 | a sub-item is not a row |
+| pre-flight | a word with a hyphen |
 """
-        self.assertEqual(plans.criteria_ids(text), ["AE-1", "E2B-12", "AC-3"])
+        self.assertEqual(plans.criteria_rows(text, "f"), (["AE-1", "E2B-12", "AC-3", "AE-10"], []))
 
 
 class Index(unittest.TestCase):
@@ -186,13 +250,20 @@ class Index(unittest.TestCase):
         self.assertTrue(text.startswith("# Plans\n\n"))
         self.assertIn(
             "\n\n"
-            "| Plan                  | Title   | Owner   | Prefixes   |\n"
-            "| --------------------- | ------- | ------- | ---------- |\n"
-            "| [`api`](./api/)       | The API | a-login | `AE`, `WF` |\n"
-            "| [`parity`](./parity/) | Parity  | b       | none       |\n",
+            "| Plan | Title | Owner | Prefixes |\n"
+            "| --- | --- | --- | --- |\n"
+            "| [`api`](./api/) | The API | a-login | `AE`, `WF` |\n"
+            "| [`parity`](./parity/) | Parity | b | none |\n",
             text,
         )
-        self.assertTrue(text.endswith("| none       |\n"))
+        self.assertTrue(text.endswith("| none |\n"))
+
+    def test_a_change_to_one_plan_changes_one_line(self):
+        tree = Tree(self)
+        before = plans.render(plans.load(tree.root)[0]).splitlines()
+        tree.write("parity/plan.toml", PARITY_TOML.replace("Parity", "A much longer title than any other"))
+        after = plans.render(plans.load(tree.root)[0]).splitlines()
+        self.assertEqual([i for i, (a, b) in enumerate(zip(before, after)) if a != b], [len(before) - 1])
         self.assertLessEqual(max(len(line) for line in plans.INDEX_INTRO.splitlines()), 100)
 
 

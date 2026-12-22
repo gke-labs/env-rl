@@ -12,6 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-title = "ate-env-api: derived templates, guest wake, probes, environment metadata"
+title = "ate-env-api: derived templates and their garbage collection, guest wake, probes, environment metadata"
 owner = "sunnylovestiramisu"
-prefixes = ["AE", "WF", "TS", "EM"]
+prefixes = ["AE", "WF", "TS", "EM", "TG"]
