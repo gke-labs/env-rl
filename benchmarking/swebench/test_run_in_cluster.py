@@ -22,6 +22,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import threading
@@ -417,7 +418,28 @@ def test_recovers_stale_kodata_lock_after_sigkill(tmp_path: pathlib.Path) -> Non
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        # Own process group: the test sends SIGKILL to bash only, and the fake
+        # ko and its sleep outlive it. The finally below kills the group.
+        start_new_session=True,
     )
+    try:
+        _recover_stale_kodata_lock(sb, proc, started_file, tmp_dir, ds2)
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if proc.poll() is None:
+            proc.wait(timeout=5)
+
+
+def _recover_stale_kodata_lock(
+    sb: dict[str, pathlib.Path],
+    proc: subprocess.Popen[str],
+    started_file: pathlib.Path,
+    tmp_dir: pathlib.Path,
+    ds2: pathlib.Path,
+) -> None:
     try:
         deadline = time.monotonic() + 10.0
         while not started_file.exists() and time.monotonic() < deadline:
