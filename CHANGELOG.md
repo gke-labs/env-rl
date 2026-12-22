@@ -2081,7 +2081,7 @@ user needs to know across them.
   once. The run ignored `-park-each` and kept each finished sandbox awake
   until the step barrier: `-width 1` with a three-task step had three awake.
   The last step deletes each sandbox instead of parking it (unless `-keep`),
-  and the run records no `park` event, as in the step loop (issue #314).
+  and the run records no `park` event, as in the step loop (#339, issue #314).
 - `benchmarking/swebench/run-in-cluster.sh` and `benchmarking/swebench/run-r2e-swebench.sh`:
   select the loader pod by `batch.kubernetes.io/controller-uid=<job-uid>` instead of
   `job-name=<job>` (retrying transient `kubectl get job` errors and validating the UID format
