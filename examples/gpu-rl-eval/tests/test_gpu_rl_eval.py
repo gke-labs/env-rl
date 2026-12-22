@@ -192,11 +192,10 @@ def test_add_gpu_worker_selector_appends_reserved_key() -> None:
         "    ate-env/workerpool: gpu-rl-eval\n",
         '    ate-env/workerpool: gpu-rl-eval\n    rl.ate.dev/nvidia-gpu: "true"\n',
     )
-    # Idempotent, and accepts an unquoted or single-quoted value.
+    # Idempotent, and accepts a single-quoted value.
     assert _gpu_rl_common.add_gpu_worker_selector(patched) == patched
-    for value in ("true", "'true'"):
-        already = rendered.replace("gpu-rl-eval\n", f"gpu-rl-eval\n    rl.ate.dev/nvidia-gpu: {value}\n", 1)
-        assert _gpu_rl_common.add_gpu_worker_selector(already) == already
+    already = rendered.replace("gpu-rl-eval\n", "gpu-rl-eval\n    rl.ate.dev/nvidia-gpu: 'true'\n", 1)
+    assert _gpu_rl_common.add_gpu_worker_selector(already) == already
 
 
 def test_add_gpu_worker_selector_preserves_crlf() -> None:
@@ -213,6 +212,8 @@ def test_add_gpu_worker_selector_preserves_crlf() -> None:
         "workerSelector: {}\n",
         "spec:\n  workerSelector:\n    matchLabels:\n      a: b\n",
         'workerSelector:\n  matchLabels:\n    rl.ate.dev/nvidia-gpu: "false"\n',
+        # An unquoted true is a YAML boolean, which matchLabels does not accept.
+        "workerSelector:\n  matchLabels:\n    rl.ate.dev/nvidia-gpu: true\n",
     ],
 )
 def test_add_gpu_worker_selector_rejects_unexpected_input(bad_yaml: str) -> None:

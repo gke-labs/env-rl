@@ -416,9 +416,11 @@ def add_gpu_worker_selector(yaml_text: str) -> str:
 
     Substrate builds with GPU placement opt-in (gke-labs/substrate-rl#61) give
     a GPU worker only to actors whose worker selector names this key. Leaves
-    the input unchanged when the key is already "true". Raises ValueError when
-    the template has no block-style workerSelector.matchLabels with at least
-    one label, or when the key has another value.
+    the input unchanged when the key is already the quoted string "true" (or
+    'true'). Raises ValueError when the template has no block-style
+    workerSelector.matchLabels with at least one label, or when the key has
+    another value, including an unquoted true, which YAML reads as a boolean
+    and matchLabels (a map of strings) does not accept.
     """
     lines = yaml_text.splitlines(keepends=True)
     in_selector = False
@@ -454,8 +456,10 @@ def add_gpu_worker_selector(yaml_text: str) -> str:
         if not sep:
             raise ValueError(f"unexpected matchLabels entry {content!r}")
         if key.strip().strip("\"'") == GPU_SELECTOR_KEY:
-            if value.strip().strip("\"'") != "true":
-                raise ValueError(f"{GPU_SELECTOR_KEY} is already set to {value.strip()!r}")
+            if value.strip() not in ('"true"', "'true'"):
+                raise ValueError(
+                    f'{GPU_SELECTOR_KEY} must be the string "true", found {value.strip()!r}'
+                )
             return yaml_text
         insert_at = i
     if insert_at is None or label_indent is None:
