@@ -214,7 +214,9 @@ Proposed, to be decided in the review:
 - **CA-L:** Every gRPC method has an entry in the check table, and a missing entry denies. Each
   entry reuses the handler's atespace resolver.
 - **CA-M:** The policy reloads on change. An invalid file keeps the last valid policy.
-- **CA-N:** A port capability is authorized as `token:static` on every use.
+- **CA-N:** A `v1` port capability is authorized as `token:static` on every use. A `v2` capability
+  is authorized as the principal it carries (`CA-63`,
+  [port-capabilities.md](./port-capabilities.md)).
 
 ## Testing
 

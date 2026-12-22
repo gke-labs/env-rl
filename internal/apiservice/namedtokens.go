@@ -205,6 +205,18 @@ func (n *NamedTokens) logReloadErr(err error) {
 	}
 }
 
+// digestOf returns the SHA-256 of the current token of principal,
+// "token:<name>", for the token binding of a v2 port capability (CA-71,
+// CA-78).
+func (n *NamedTokens) digestOf(principal string) ([sha256.Size]byte, bool) {
+	for _, t := range n.current() {
+		if t.principal == principal {
+			return t.digest, true
+		}
+	}
+	return [sha256.Size]byte{}, false
+}
+
 // lookup returns the principal of token. It compares the SHA-256 of token
 // with that of every named token in constant time, with no early exit, so
 // the time shows neither a token's length nor which one matched.

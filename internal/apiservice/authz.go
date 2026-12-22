@@ -163,7 +163,7 @@ func checkSingleYAMLDoc(data []byte) error {
 			return err
 		}
 		if j, err := yaml.YAMLToJSONStrict(extra); err != nil || string(bytes.TrimSpace(j)) != "null" {
-			return errors.New("policy file holds more than one YAML document")
+			return errors.New("the file holds more than one YAML document")
 		}
 	}
 }

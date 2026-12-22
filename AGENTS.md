@@ -78,13 +78,13 @@ tools, and Python fleet scheduling. See [README.md](./README.md) and
   callers must not bypass them; because clients need translation and origin checks (not enforced).
 - `internal/hostcheck` owns Host header validation, and `internal/apiservice.Authenticator` owns
   caller authentication and the principal (`BearerAuth` checks the static token, `NamedTokens` the
-  named tokens, `OIDCAuth` ID tokens); HTTP handlers wrap with `hostcheck.(*Checker).Wrap`/`WrapFor`
-  and `Authenticator.WrapHTTP`, and must not re-implement checks; because browsers can DNS-rebind
-  local daemons (not enforced; `GET /healthz` is exempt from auth). `apiservice.Authorizer` owns the
-  `-authz-policy-file` check; each gRPC method served by `(*Server).Register` needs an entry in
-  `authzRules` (enforced by `TestCA8EveryMethodHasAuthzEntry`) that reuses its handler's atespace
-  resolver (not enforced), and `WrapMCP` and `AuthorizePortProxy` enforce the policy on MCP and the
-  port proxy.
+  named tokens, `OIDCAuth` ID tokens, `PortCapabilityKeys` the keys of v2 port capabilities); HTTP
+  handlers wrap with `hostcheck.(*Checker).Wrap`/`WrapFor` and `Authenticator.WrapHTTP`, and must
+  not re-implement checks; because browsers can DNS-rebind local daemons (not enforced;
+  `GET /healthz` is exempt from auth). `apiservice.Authorizer` owns the `-authz-policy-file` check;
+  each gRPC method served by `(*Server).Register` needs an entry in `authzRules` (enforced by
+  `TestCA8EveryMethodHasAuthzEntry`) that reuses its handler's atespace resolver (not enforced), and
+  `WrapMCP` and `AuthorizePortProxy` enforce the policy on MCP and the port proxy.
 - `cmd/ate-env-guest` (`init_linux.go`, `sidecar.go`) owns PID 1 reaping and sidecars, and
   `guest/process.Tracker` owns subprocess lifecycle; callers invoke `Tracker` methods and must not
   manage children directly; because PID 1's `wait4(-1, WNOHANG)` loop reaps orphans, and non-PTY

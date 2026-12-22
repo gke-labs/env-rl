@@ -11,6 +11,12 @@ user needs to know across them.
   Secret into `ate-env-api` as a directory, so an update reaches the pod, and
   passes `-auth-tokens-file`. It fails with `--insecure-no-auth`
   (docs/plans/caller-auth/authentication.md, CA-50).
+- `ate-env-api -port-capability-key-file` accepts `v2` port capabilities at the port proxy. A `v2`
+  capability carries a principal (`token:static`, `token:<name>`, `mtls:` or `oidc:`), is signed
+  with the first key of the file and verified with each, and is authorized as that principal on
+  each use while the server can still authenticate it. A token rotation, a removed key or an
+  explicit empty `keys` list revokes it. `v1` capabilities still authenticate as `token:static`.
+  Nothing mints `v2` capabilities yet (caller-auth plan part 3, `CA-63` to `CA-67`, `CA-69` to `CA-71`, `CA-78`).
 - `benchmarking/swebench/run-in-cluster.sh`: add `BUILD_ONLY=1` (build and push the loader image
   without launching a Job) and `LOADER_IMAGE=<image>` (launch a Job from a prebuilt image without
   `KO_DOCKER_REPO` or `ko` on the client, and without `go` when `SKIP_REPORT=1`).
