@@ -48,6 +48,10 @@ type WorkingSetEntry struct {
 	WasParked   bool
 	IsForkChild bool
 
+	// suspended marks a sandbox that Suspend parked and that is not in the
+	// pool yet; Release then pools it without a second suspend.
+	suspended bool
+
 	asyncDone chan struct{}
 	asyncDur  time.Duration
 	asyncEnd  time.Time
@@ -481,6 +485,12 @@ func (ws *WorkingSet) Release(ctx context.Context, entry *WorkingSetEntry) error
 	if entry == nil || entry.Sandbox == nil {
 		return nil
 	}
+	if entry.suspended {
+		entry.suspended = false
+		entry.WasParked = true
+		entry.asyncDone = nil
+		return ws.enqueueParked(ctx, entry)
+	}
 	switch ws.cfg.ParkPolicy {
 	case schema.ParkDelete:
 		err := entry.Sandbox.Delete(ctx)
@@ -547,6 +557,28 @@ func (ws *WorkingSet) Release(ctx context.Context, entry *WorkingSetEntry) error
 	default:
 		return fmt.Errorf("swebench: unsupported park policy %q", ws.cfg.ParkPolicy)
 	}
+}
+
+// Suspend parks an active sandbox as soon as its task ends and keeps it out
+// of the pool, so no task of the same step takes it. The caller passes the
+// entry to Release at the end of the step. Suspend returns when the suspend
+// call does: ParkSuspendSync waits for the upload, ParkSuspendAsync sends a
+// local suspend. A sandbox whose suspend fails is retired.
+func (ws *WorkingSet) Suspend(ctx context.Context, entry *WorkingSetEntry) error {
+	async := ws.cfg.ParkPolicy == schema.ParkSuspendAsync
+	if !async && ws.cfg.ParkPolicy != schema.ParkSuspendSync {
+		return fmt.Errorf("swebench: park policy %q does not suspend", ws.cfg.ParkPolicy)
+	}
+	if err := suspendSandbox(ctx, entry.Sandbox, async); err != nil {
+		ws.deleteRetired(ctx, entry.SandboxID, entry.Sandbox, nil)
+		ws.mu.Lock()
+		ws.retired++
+		ws.stepRetired++
+		ws.mu.Unlock()
+		return err
+	}
+	entry.suspended = true
+	return nil
 }
 
 // AwaitAsyncSuspends waits for all in-flight asynchronous suspends launched

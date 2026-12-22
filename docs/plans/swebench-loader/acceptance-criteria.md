@@ -5,8 +5,9 @@ Status: describes `main` at `de09244`. `SL-1` to `SL-4` are met (#401). `SL-5` t
 (#66). `SL-16` is met (#81). `SL-17` is met (#82). `SL-18` is met (#100). `SL-19` to `SL-20` are met
 (#112). `SL-21` to `SL-23` are met (#169). `SL-24` to `SL-28` are met (#170). `SL-29` to `SL-30` are
 met (#192). `SL-31` to `SL-32` are met (#201). `SL-33` to `SL-34` are in PR (#254). `SL-35` is met
-(#260, issue #227). Each criterion names the tests that check it on every pull request (the Go job's
-`go test -race ./...`, and the Python job's `benchmarking/swebench` suite for `SL-31` to `SL-35`).
+(#260, issue #227). `SL-36` is in PR (issue #314). Each criterion names the tests that check it on
+every pull request (the Go job's `go test -race ./...`, and the Python job's `benchmarking/swebench`
+suite for `SL-31` to `SL-35`).
 
 Status values: **open** (planned, no pull request), **PR** (an open pull request meets it), **met**
 (on `main`, with the tests named).
@@ -16,7 +17,7 @@ Status values: **open** (planned, no pull request), **PR** (an open pull request
 `swebench-loader run`
 ([internal/benchmarking/swebench/run.go](../../../internal/benchmarking/swebench/run.go)) drives
 simulated evaluation and reinforcement-learning step workloads against `ate-env-api` or Substrate.
-This file covers fifteen behaviors:
+This file covers sixteen behaviors:
 
 1. Retrying a failed suspend during the step loop's park (`SL-1` to `SL-4`).
 2. Capping concurrent cold starts in the step loop with `-create-width` (`SL-5` to `SL-7`).
@@ -53,6 +54,8 @@ This file covers fifteen behaviors:
 15. Race-free `gcloud` authentication and transient-error retries in
     [benchmarking/swebench/mirror-images.sh](../../../benchmarking/swebench/mirror-images.sh) via
     `hack/util/crane-mirror.sh` (`SL-35`, issue #227).
+16. Bounding the awake sandboxes of a working-set run at `-width` with `-park-each` (`SL-36`, issue
+    #314).
 
 `SL-1` to `SL-10` and `SL-13` to `SL-15` apply to the step loop: `-mode steps` without `-strategy`
 and without the working-set flags (`-schedule`, `-tasks-per-step`, `-group-size`, `-step-pause`,
@@ -102,3 +105,4 @@ of a task (`isTransient`).
 | SL-33 | In `run-in-cluster.sh`, `BUILD_ONLY=1` stages `kodata` (dataset, exclusions, `-placement`, and any local `-trajectory` files), builds and pushes the loader image with `ko`, releases the `kodata` lock, prints only the built image reference to stdout, and exits `0` without calling `kubectl`, creating a `Job`, or initializing telemetry bundles. A `BUILD_ONLY` value other than `0` or `1`, or `BUILD_ONLY=1` combined with a non-empty `LOADER_IMAGE`, fails with exit code `2` before any build or `kubectl` call. An empty `ko build` output exits `1`.                                                                                                                                                                                                                                                | PR (#254)  | `test_sl33_build_only_builds_image_and_skips_job`, `test_sl33_rejects_invalid_build_only_and_conflict`, `test_sl33_fails_on_empty_ko_build_output`, `test_sl33_fails_on_whitespace_only_ko_build_output` in `test_run_in_cluster.py`                                                                                       |
 | SL-34 | In `run-in-cluster.sh`, `LOADER_IMAGE=<image>` launches the `Job` with `<image>` without requiring `KO_DOCKER_REPO`, acquiring the `kodata` lock, touching `cmd/benchmarking/swebench-loader/kodata`, or invoking `ko` or `go run ... trajectory-assets`. It rewrites `-placement <path>` (unless `/var/run/ko/...`) to `/var/run/ko/placement/<basename>` (exiting `2` on empty, trailing-slash, `/`, `.`, or `..`) and local `-trajectory` files (unless `/var/run/ko/...`) to `/var/run/ko/traj/<N>/<basename>`, passing built-in names unchanged and exiting `2` on `/var/run/ko/traj/<N>/` index collisions. Invalid `LOADER_IMAGE` values (whitespace, `..`, YAML metacharacters, or length > 512) exit `2` before any `kubectl` call.                                                                      | PR (#254)  | `test_sl34_loader_image_skips_ko_and_rewrites_baked_paths`, `test_sl34_rejects_invalid_loader_image`, `test_sl34_accepts_512_char_loader_image`, `test_sl34_warns_on_missing_trajectory_path_with_slash`, `test_sl34_rejects_directory_or_empty_placement` in `test_run_in_cluster.py`                                     |
 | SL-35 | `benchmarking/swebench/mirror-images.sh` uses `hack/util/crane-mirror.sh` so parallel workers share one `gcloud` OAuth token in a `0700` temp `DOCKER_CONFIG` (`0600` `config.json`) for target Google registries (`SRC_REPO` and `DST_REPO`). It strips `gcloud` helpers, refreshes on `CRANE_TOKEN_TTL` or once per call on HTTP 401, terminates worker process groups, and removes temp files on exit or signal. Matching `DST_REPO:tag` digests print `skip <tag> (same digest)` and skip `crane copy`. A 404 copies without retrying, while other lookup errors fail the tag without copying. Transient `crane` errors retry with exponential backoff. Per-tag failures print to stderr, continue remaining tags, and exit 1. Empty tag files skip `gcloud` and exit 0. Invalid or directory args exit 2.    | met (#260) | `test_sl35_shared_token_for_src_and_dst_and_skip_same_digest`, `test_sl35_retries_transient_401_and_dst_403_no_copy`, `test_sl35_sigterm_reaps_workers_and_removes_docker_config`, `test_sl35_empty_tags_and_invalid_args` in `test_mirror_images.py`                                                                      |
+| SL-36 | In a working-set run (`-schedule`, `-tasks-per-step`, `-group-size`, `-step-pause` or `-prefetch`) with `-park-each`, each sandbox is released inside its task's `-width` slot when its replay ends, so at most `-width` are awake at once. Before the last step, `delete` deletes the sandbox, and `suspend`, `suspend-sync` and `suspend-async` (a local suspend) park it, and it joins the working set at the step barrier. The last step deletes each sandbox instead, and with `-keep` leaves it suspended under a suspend park and awake under `delete`. Each release records its `suspend` or `delete` event before the step's `step_barrier` event, and the run records no `park` event. Without `-park-each` the run parks at the step barrier as before.                                                | PR         | `TestSL36ScheduledParkEachWidth`, `TestSL36ScheduledParkEachKeep`, `TestSL36ScheduledBarrierParkUnchanged` in `run_test.go`                                                                                                                                                                                                |
