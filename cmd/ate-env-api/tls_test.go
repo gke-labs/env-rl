@@ -31,6 +31,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,8 +45,10 @@ import (
 	"github.com/agent-substrate/env/internal/routertls"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 // apiServerName is the name the test serving certificates carry.
@@ -731,85 +734,241 @@ func TestCA4NoAuthAndAuthenticatorConflict(t *testing.T) {
 	}
 }
 
-// TestMainListenerWarnings checks the start warnings that precede the
-// refusals of CA-3 and CA-4 (plan PR A1): on a non-loopback address, main
-// warns about plaintext without -tls-cert-file and about unauthenticated
-// callers without -auth-token-file, -insecure-plaintext and
-// -insecure-no-auth each silence one, and a loopback address gets neither.
-// main serves in each case: plaintext stays the default. TestCheckListenerFlags
-// covers the other combinations.
-func TestMainListenerWarnings(t *testing.T) {
+// The refusals of CA-3 and CA-4 that main logs before it exits.
+const (
+	plaintextRefusal = "is not a loopback address and -tls-cert-file is not set"
+	noAuthRefusal    = "is not a loopback address and no authenticator is set"
+)
+
+// loopbackTo returns addr, the address main logged, with the host replaced
+// by 127.0.0.1, so a test dials a listener on 0.0.0.0 or [::] over loopback.
+func loopbackTo(t *testing.T, addr string) string {
+	t.Helper()
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return net.JoinHostPort("127.0.0.1", port)
+}
+
+// TestCA3PlaintextNeedsOptIn checks CA-3 through main: without
+// -tls-cert-file and -insecure-plaintext, a -listen address that is not
+// loopback ends main before it listens or calls the control plane, with an
+// error that names -tls-cert-file and -insecure-plaintext. An authenticator
+// (-auth-token-file or -auth-tokens-file) does not lift the refusal, and it
+// keeps the no-auth refusal of CA-4 away. The default -listen (0.0.0.0:7777) without
+// flags gets both refusals.
+func TestCA3PlaintextNeedsOptIn(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+	token := testcerts.WriteFile(t, t.TempDir(), "token", []byte("secret\n"))
+	const wantFlags = "Set -tls-cert-file and -tls-key-file, or -insecure-plaintext to serve plaintext on purpose"
+	for _, listen := range []string{"0.0.0.0:0", ":0", "[::]:0"} {
+		out := exitMain(t, "-listen="+listen, "-auth-token-file="+token)
+		if !strings.Contains(out, plaintextRefusal) || !strings.Contains(out, wantFlags) {
+			t.Errorf("-listen=%s: output lacks %q and %q:\n%s", listen, plaintextRefusal, wantFlags, out)
+		}
+		if strings.Contains(out, noAuthRefusal) {
+			t.Errorf("-listen=%s with -auth-token-file: output has %q:\n%s", listen, noAuthRefusal, out)
+		}
+	}
+	// -auth-tokens-file is an authenticator too (CA-47).
+	tokens := testcerts.WriteFile(t, t.TempDir(), "tokens", []byte("trainer: abcdefghijklmnopqrstuvwxyz\n"))
+	if out := exitMain(t, "-listen=0.0.0.0:0", "-auth-tokens-file="+tokens); !strings.Contains(out, plaintextRefusal) || strings.Contains(out, noAuthRefusal) {
+		t.Errorf("-auth-tokens-file alone: output lacks %q or has %q:\n%s", plaintextRefusal, noAuthRefusal, out)
+	}
+	out := exitMain(t)
+	for _, want := range []string{"-listen 0.0.0.0:7777 " + plaintextRefusal, "-listen 0.0.0.0:7777 " + noAuthRefusal} {
+		if !strings.Contains(out, want) {
+			t.Errorf("default flags: output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestCA3InsecurePlaintextServesH2C checks CA-3 through main: with
+// -insecure-plaintext, a -listen address that is not loopback serves gRPC
+// over h2c, and /healthz, MCP and the three port-proxy forms over HTTP/1.1,
+// as a loopback listener does.
+func TestCA3InsecurePlaintextServesH2C(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+	router := fakerouter.New()
+	router.RegisterPort("env1", 8000, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "daemon "+r.URL.Path)
+	}))
+	routerAddr, stopRouter := router.Serve()
+	t.Cleanup(stopRouter)
+	common := []string{
+		"-ateapi=" + startControl(t),
+		"-atenet=" + routerAddr,
+		"-atenet-connect=" + routerAddr,
+		"-port-proxy-host-suffix=ports.test",
+		"-insecure-no-auth",
+	}
+	want := callRoutes(t, startMain(t, append(common, "-listen=127.0.0.1:0")...).addr, nil)
+	p := startMain(t, append(common, "-listen=0.0.0.0:0", "-insecure-plaintext")...)
+	got := callRoutes(t, loopbackTo(t, p.addr), nil)
+	for name, w := range want {
+		if got[name] != w {
+			t.Errorf("%s with -insecure-plaintext = %+v, want %+v as on loopback", name, got[name], w)
+		}
+	}
+	for _, name := range []string{"port proxy header form", "port proxy path form", "port proxy hostname form"} {
+		if got[name].status != http.StatusOK || !strings.HasPrefix(got[name].body, "daemon /hello") {
+			t.Errorf("%s with -insecure-plaintext = %+v, want 200 from the daemon", name, got[name])
+		}
+	}
+	if got["healthz"] != (routeResult{http.StatusOK, "ok\n"}) || got["mcp"].status != http.StatusOK {
+		t.Errorf("/healthz = %+v and MCP = %+v with -insecure-plaintext, want 200 each", got["healthz"], got["mcp"])
+	}
+}
+
+// TestCA3LoopbackPlaintext checks CA-3 and the loopback half of CA-4
+// through main: a loopback -listen address (127.0.0.1 or localhost) serves
+// gRPC over h2c and /healthz in plaintext, to a caller without a
+// credential, with neither -insecure-plaintext nor -insecure-no-auth.
+func TestCA3LoopbackPlaintext(t *testing.T) {
 	if runAsMain() {
 		return
 	}
 	control := startControl(t)
-	const (
-		plaintext = "without -tls-cert-file"
-		noAuth    = "without -auth-token-file"
-	)
-	for name, tc := range map[string]struct {
-		flags []string
-		want  []string
-	}{
-		"defaults":           {nil, []string{plaintext, noAuth}},
-		"both opt-ins":       {[]string{"-insecure-plaintext", "-insecure-no-auth"}, nil},
-		"loopback, no flags": {[]string{"-listen=127.0.0.1:0"}, nil},
-	} {
-		t.Run(name, func(t *testing.T) {
-			// A later -listen wins over this one.
-			p := startMain(t, append([]string{"-listen=0.0.0.0:0", "-ateapi=" + control}, tc.flags...)...)
-			logs := p.logs()
-			for _, w := range []string{plaintext, noAuth} {
-				wantIt := strings.Contains(strings.Join(tc.want, "\n"), w)
-				got := regexp.MustCompile(`WARNING: listening on \S+ ` + w).MatchString(logs)
-				if got != wantIt {
-					t.Errorf("warning %q logged = %v, want %v; output:\n%s", w, got, wantIt, logs)
-				}
+	for _, listen := range []string{"127.0.0.1:0", "localhost:0"} {
+		t.Run(listen, func(t *testing.T) {
+			p := startMain(t, "-listen="+listen, "-ateapi="+control)
+			got := callRoutes(t, p.addr, nil)
+			if got["healthz"] != (routeResult{http.StatusOK, "ok\n"}) {
+				t.Errorf("plaintext /healthz on %s = %+v, want 200 ok", listen, got["healthz"])
+			}
+			if logs := p.logs(); strings.Contains(logs, plaintextRefusal) || strings.Contains(logs, noAuthRefusal) {
+				t.Errorf("main logged a refusal on loopback; output:\n%s", logs)
 			}
 		})
 	}
 }
 
-// TestCheckListenerFlags checks the flag checks of CA-1, CA-3, CA-4 and
-// CA-47 and the warnings of plan PR A1 without a process.
+// TestCA4AuthRequired checks CA-4 through main: without -auth-token-file,
+// -auth-tokens-file, -tls-client-ca-file, -oidc-config-file and
+// -insecure-no-auth, a -listen address that is not loopback ends main before
+// it listens or calls the control plane, with an error that names the five
+// flags. TLS does not
+// lift the refusal, nor does -insecure-plaintext.
+func TestCA4AuthRequired(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+	ca := testcerts.NewAuthority(t, "test CA")
+	certFile, keyFile := writePair(t, t.TempDir(), "serving", ca.Server(t, apiServerName))
+	const wantFlags = "Set -auth-token-file, -auth-tokens-file, -tls-client-ca-file or -oidc-config-file, or -insecure-no-auth to serve them on purpose"
+	for name, flags := range map[string][]string{
+		"TLS":                 {"-tls-cert-file=" + certFile, "-tls-key-file=" + keyFile},
+		"-insecure-plaintext": {"-insecure-plaintext"},
+	} {
+		out := exitMain(t, append([]string{"-listen=0.0.0.0:0"}, flags...)...)
+		if !strings.Contains(out, noAuthRefusal) || !strings.Contains(out, wantFlags) {
+			t.Errorf("%s: output lacks %q and %q:\n%s", name, noAuthRefusal, wantFlags, out)
+		}
+		if strings.Contains(out, plaintextRefusal) {
+			t.Errorf("%s: output has %q:\n%s", name, plaintextRefusal, out)
+		}
+	}
+}
+
+// TestCA4AnonymousPrincipal checks CA-4 through main: on a loopback address
+// without flags, and on an address that is not loopback with
+// -insecure-no-auth, a caller without a credential is the principal
+// anonymous. A policy that binds anonymous to team-a lets GetServerInfo
+// through and names anonymous in the PermissionDenied for team-b.
+func TestCA4AnonymousPrincipal(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+	control := startControl(t)
+	policy := testcerts.WriteFile(t, t.TempDir(), "policy.yaml", []byte("bindings:\n  - members: [anonymous]\n    atespaces: [team-a]\n"))
+	for name, flags := range map[string][]string{
+		"loopback":         {"-listen=127.0.0.1:0"},
+		"insecure-no-auth": {"-listen=0.0.0.0:0", "-insecure-plaintext", "-insecure-no-auth"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := startMain(t, append([]string{"-ateapi=" + control, "-authz-policy-file=" + policy}, flags...)...)
+			conn, err := grpc.NewClient(loopbackTo(t, p.addr), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			client := ateenvv1alpha.NewEnvironmentServiceClient(conn)
+			if _, err := client.GetServerInfo(ctx, &ateenvv1alpha.GetServerInfoRequest{}); err != nil {
+				t.Errorf("GetServerInfo as anonymous bound to team-a: %v", err)
+			}
+			_, err = client.GetEnvironment(ctx, &ateenvv1alpha.GetEnvironmentRequest{Id: "e1", Atespace: "team-b"})
+			if status.Code(err) != codes.PermissionDenied || !strings.Contains(err.Error(), `principal "anonymous"`) {
+				t.Errorf("GetEnvironment in team-b: %v, want PermissionDenied for principal \"anonymous\"", err)
+			}
+		})
+	}
+}
+
+// TestCheckListenerFlags checks the flag checks of CA-1, CA-3, CA-4, CA-5
+// and CA-47 without a process.
 func TestCheckListenerFlags(t *testing.T) {
 	for name, tc := range map[string]struct {
 		listen, cert, key, clientCA, token, tokens, oidc string
 		plaintext, noAuth                                bool
-		wantErr                                          string
-		wantWarnings                                     int
+		wantErr                                          []string
 	}{
-		"defaults":           {listen: "0.0.0.0:7777", wantWarnings: 2},
+		"defaults":           {listen: "0.0.0.0:7777", wantErr: []string{plaintextRefusal, noAuthRefusal}},
+		"empty host":         {listen: ":7777", wantErr: []string{plaintextRefusal, noAuthRefusal}},
+		"pod IP":             {listen: "10.0.0.5:7777", wantErr: []string{plaintextRefusal, noAuthRefusal}},
 		"loopback":           {listen: "127.0.0.1:7777"},
+		"other loopback":     {listen: "127.0.0.2:7777"},
 		"localhost":          {listen: "localhost:7777"},
 		"IPv6 loopback":      {listen: "[::1]:7777"},
 		"TLS and token":      {listen: ":7777", cert: "c", key: "k", token: "t"},
 		"opt-ins":            {listen: ":7777", plaintext: true, noAuth: true},
-		"plaintext opt-in":   {listen: ":7777", plaintext: true, wantWarnings: 1},
-		"no-auth opt-in":     {listen: ":7777", noAuth: true, wantWarnings: 1},
-		"TLS alone":          {listen: ":7777", cert: "c", key: "k", wantWarnings: 1},
-		"token alone":        {listen: ":7777", token: "t", wantWarnings: 1},
-		"cert alone":         {listen: ":7777", cert: "c", wantErr: "set together"},
-		"key alone":          {listen: "127.0.0.1:7777", key: "k", wantErr: "set together"},
-		"plaintext and TLS":  {listen: "127.0.0.1:7777", cert: "c", key: "k", plaintext: true, wantErr: "-insecure-plaintext cannot be set with -tls-cert-file"},
-		"no-auth and token":  {listen: "127.0.0.1:7777", token: "t", noAuth: true, wantErr: "-insecure-no-auth cannot be set with -auth-token-file"},
+		"plaintext opt-in":   {listen: ":7777", plaintext: true, wantErr: []string{noAuthRefusal}},
+		"no-auth opt-in":     {listen: ":7777", noAuth: true, wantErr: []string{plaintextRefusal}},
+		"TLS alone":          {listen: ":7777", cert: "c", key: "k", wantErr: []string{noAuthRefusal}},
+		"token alone":        {listen: ":7777", token: "t", wantErr: []string{plaintextRefusal}},
+		"TLS and no-auth":    {listen: ":7777", cert: "c", key: "k", noAuth: true},
+		"plaintext, token":   {listen: ":7777", token: "t", plaintext: true},
+		"cert alone":         {listen: ":7777", cert: "c", wantErr: []string{"set together"}},
+		"key alone":          {listen: "127.0.0.1:7777", key: "k", wantErr: []string{"set together"}},
+		"plaintext and TLS":  {listen: "127.0.0.1:7777", cert: "c", key: "k", plaintext: true, wantErr: []string{"-insecure-plaintext cannot be set with -tls-cert-file"}},
+		"no-auth and token":  {listen: "127.0.0.1:7777", token: "t", noAuth: true, wantErr: []string{"-insecure-no-auth cannot be set with -auth-token-file"}},
 		"client CA":          {listen: ":7777", cert: "c", key: "k", clientCA: "ca"},
-		"client CA, no TLS":  {listen: "127.0.0.1:7777", clientCA: "ca", wantErr: "-tls-client-ca-file needs -tls-cert-file"},
-		"no-auth, client CA": {listen: "127.0.0.1:7777", cert: "c", key: "k", clientCA: "ca", noAuth: true, wantErr: "-insecure-no-auth cannot be set with -tls-client-ca-file"},
+		"client CA, no TLS":  {listen: "127.0.0.1:7777", clientCA: "ca", wantErr: []string{"-tls-client-ca-file needs -tls-cert-file"}},
+		"no-auth, client CA": {listen: "127.0.0.1:7777", cert: "c", key: "k", clientCA: "ca", noAuth: true, wantErr: []string{"-insecure-no-auth cannot be set with -tls-client-ca-file"}},
 		"OIDC":               {listen: ":7777", cert: "c", key: "k", oidc: "o"},
-		"no-auth, OIDC":      {listen: "127.0.0.1:7777", oidc: "o", noAuth: true, wantErr: "-insecure-no-auth cannot be set with -oidc-config-file"},
+		"OIDC, plaintext":    {listen: ":7777", oidc: "o", plaintext: true},
+		"no-auth, OIDC":      {listen: "127.0.0.1:7777", oidc: "o", noAuth: true, wantErr: []string{"-insecure-no-auth cannot be set with -oidc-config-file"}},
 		"named tokens":       {listen: ":7777", cert: "c", key: "k", tokens: "n"},
-		"named tokens alone": {listen: ":7777", tokens: "n", wantWarnings: 1},
-		"no-auth, tokens":    {listen: "127.0.0.1:7777", tokens: "n", noAuth: true, wantErr: "-insecure-no-auth cannot be set with -auth-tokens-file"},
+		"named tokens alone": {listen: ":7777", tokens: "n", wantErr: []string{plaintextRefusal}},
+		"tokens, plaintext":  {listen: ":7777", tokens: "n", plaintext: true},
+		"no-auth, tokens":    {listen: "127.0.0.1:7777", tokens: "n", noAuth: true, wantErr: []string{"-insecure-no-auth cannot be set with -auth-tokens-file"}},
 	} {
-		warnings, err := checkListenerFlags(tc.listen, tc.cert, tc.key, tc.clientCA, tc.token, tc.tokens, tc.oidc, tc.plaintext, tc.noAuth)
-		switch {
-		case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
-			t.Errorf("%s: err = %v, want %q", name, err, tc.wantErr)
-		case tc.wantErr == "" && err != nil:
-			t.Errorf("%s: err = %v", name, err)
-		case len(warnings) != tc.wantWarnings:
-			t.Errorf("%s: warnings = %q, want %d", name, warnings, tc.wantWarnings)
+		err := checkListenerFlags(tc.listen, tc.cert, tc.key, tc.clientCA, tc.token, tc.tokens, tc.oidc, tc.plaintext, tc.noAuth)
+		if len(tc.wantErr) == 0 {
+			if err != nil {
+				t.Errorf("%s: err = %v", name, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s: err = nil, want %q", name, tc.wantErr)
+			continue
+		}
+		for _, want := range tc.wantErr {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: err = %v, want %q", name, err, want)
+			}
+		}
+		for _, refusal := range []string{plaintextRefusal, noAuthRefusal} {
+			if strings.Contains(err.Error(), refusal) && !slices.Contains(tc.wantErr, refusal) {
+				t.Errorf("%s: err = %v, want no %q", name, err, refusal)
+			}
 		}
 	}
 }

@@ -347,8 +347,17 @@ commands in them.
   cert-manager writes, and passes `tls.crt` and `tls.key`. `ate-env-api` reloads them once the
   kubelet updates the files, within about a minute.
 - `off` serves plaintext and passes `-insecure-plaintext`. The token travels in clear text.
-  Plaintext clients (a bare `host:port` or `http://`) need it. Before this release, it was the
-  default.
+  Plaintext clients (a bare `host:port` or `http://`) need it. Before v0.3.0, it was the default.
+
+On a `-listen` address that is not loopback, `ate-env-api` exits before it listens unless it has
+`-tls-cert-file` and `-tls-key-file`, or `-insecure-plaintext`, and an authenticator
+(`-auth-token-file`, `-auth-tokens-file`, `-tls-client-ca-file` or `-oidc-config-file`), or
+`-insecure-no-auth`. The error names the flags. v0.3.0 only logged a warning. A Deployment from the
+`ate-env manifest` of v0.3.0 already passes the flags it needs. A Deployment from the
+`ate-env manifest` of v0.2.1 has no TLS flag, and the v0.2.1 binary does not know the two flags.
+Thus, in the same edit that changes only its image, add `-insecure-plaintext` to its `args`, and
+also `-insecure-no-auth` if it was deployed with `--insecure-no-auth`. Or apply a fresh
+`ate-env manifest` instead.
 
 With `podcert` or `secret`, the readiness probe uses HTTPS. The clients dial TLS for an `https://`
 endpoint, with the system roots, and plaintext for `http://` or a bare `host:port`. To trust

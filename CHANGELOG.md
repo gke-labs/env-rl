@@ -761,6 +761,24 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `ate-env-api` (breaking: upgrading from v0.3.0 or v0.2.1): on a `-listen`
+  address that is not loopback, the server exits before it listens without
+  `-tls-cert-file` unless `-insecure-plaintext` is set, and without an
+  authenticator (`-auth-token-file`, `-auth-tokens-file`, `-tls-client-ca-file`
+  or `-oidc-config-file`) unless `-insecure-no-auth` is set. The errors name
+  the flags. They replace the start warnings of v0.3.0. A loopback address
+  needs neither flag. A Deployment from the v0.3.0 `ate-env manifest` already
+  passes the flags it needs. A hand-written deployment that v0.3.0 started
+  with a warning now exits: add `-tls-cert-file` and `-tls-key-file` or
+  `-insecure-plaintext`, and an authenticator or `-insecure-no-auth`. A
+  Deployment from the v0.2.1 `ate-env manifest` has no TLS flag, and the
+  v0.2.1 binary does not know the two flags. Thus, in the same edit that
+  changes only its image, add `-insecure-plaintext` to the `ate-env-api`
+  container's `args`, and also `-insecure-no-auth` if it was deployed with
+  `--insecure-no-auth`. `bench`'s rendered SUT manifest passes both unless
+  `sut.extra_args` sets TLS or an authenticator. A fresh `ate-env manifest`
+  renders the flags it needs (docs/plans/caller-auth/authentication.md,
+  `CA-3`, `CA-4`, #44).
 - `ate-env-guest` reports the exit of a process when the process itself has
   ended, and no longer waits for a child that still holds its stdout or
   stderr (`server &` with no redirection). Before, `StreamProcessOutput` and

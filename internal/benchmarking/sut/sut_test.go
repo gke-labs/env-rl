@@ -325,3 +325,32 @@ func TestSystemDescriptionRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected decoded SystemDescription: %+v", decoded)
 	}
 }
+
+// TestRenderManifestListenerOptIns checks that the SUT's ate-env-api, which
+// listens on 0.0.0.0, starts under CA-3 and CA-4: it gets -insecure-plaintext
+// and -insecure-no-auth unless sut.extra_args sets TLS or an authenticator,
+// with which ate-env-api refuses the matching opt-in.
+func TestRenderManifestListenerOptIns(t *testing.T) {
+	for name, tc := range map[string]struct {
+		extra                 map[string]string
+		wantPlaintext, wantNo bool
+	}{
+		"defaults":        {nil, true, true},
+		"token":           {map[string]string{"auth-token-file": "/t"}, true, false},
+		"named tokens":    {map[string]string{"auth-tokens-file": "/n"}, true, false},
+		"TLS and OIDC":    {map[string]string{"-tls-cert-file": "/c", "tls-key-file": "/k", "oidc-config-file": "/o"}, false, false},
+		"TLS and mTLS":    {map[string]string{"tls-cert-file": "/c", "tls-key-file": "/k", "tls-client-ca-file": "/ca"}, false, false},
+		"unrelated flags": {map[string]string{"wake-budget": "5m"}, true, true},
+	} {
+		m, err := RenderManifest(schema.SUTSpec{ExtraArgs: tc.extra})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := strings.Contains(string(m), "- -insecure-plaintext\n"); got != tc.wantPlaintext {
+			t.Errorf("%s: -insecure-plaintext rendered = %v, want %v:\n%s", name, got, tc.wantPlaintext, m)
+		}
+		if got := strings.Contains(string(m), "- -insecure-no-auth\n"); got != tc.wantNo {
+			t.Errorf("%s: -insecure-no-auth rendered = %v, want %v:\n%s", name, got, tc.wantNo, m)
+		}
+	}
+}
