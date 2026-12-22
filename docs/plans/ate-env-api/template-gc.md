@@ -1,6 +1,6 @@
 # Plan: a quota and garbage collection for derived templates
 
-Status: proposal, 2026-12-15, checked against `main` at `02bb1d50` and Substrate `v1.1.0`
+Status: proposal, 2026-12-15, checked against `main` at `ec6bde27` and Substrate `v1.1.0`
 (missing-image leftovers observed on `go.ate.dev/substrate v1.0.0`). The criteria are rows `TG-1` to
 `TG-45` of [acceptance-criteria.md](./acceptance-criteria.md), group `TG`. Decisions `TG-A` to
 `TG-I` are proposals until the review. Issue: #44 (gap 9 of the threat model, the last open part of
@@ -64,7 +64,7 @@ of creates that failed. Both are off by default, and a server without the flags 
 | A fleet warm pool (#133) and a held sandbox                                                                | Actors, as above.                                                                                                                                                                                                                                                                                                                                                                   |
 | A fork tag, and the named snapshots of #202                                                                | `TagStatus.actor_template_uid`. `CreateActor` from a tag refuses a template with another uid (Substrate `actor.go:198-200`). A delete and a recreate thus breaks every tag taken under the old template.                                                                                                                                                                            |
 | The golden actor and the golden tag                                                                        | Named after the template's uid, in its atespace (Substrate `template_reconciler.go:209-216`). `DeleteActorTemplate` sets the template's `delete_time`, deletes both, then the row (`workflow_template_delete.go:33-58`).                                                                                                                                                            |
-| `EnsureImageTemplate` from the pre-flight warmer, `bench prewarm`, the `ate-env` CLI and the Harbor warmer | No actor. They bake the golden snapshot ahead of a run (`internal/benchmarking/swebench/preflight.go:513`, `prewarm.go:97`, `cmd/ate-env/main.go:409`), so the template sits idle until the run starts.                                                                                                                                                                             |
+| `EnsureImageTemplate` from the pre-flight warmer, `bench prewarm`, the `ate-env` CLI and the Harbor warmer | No actor. They bake the golden snapshot ahead of a run (`internal/benchmarking/swebench/preflight.go:521`, `prewarm.go:97`, `cmd/ate-env/main.go:409`), so the template sits idle until the run starts.                                                                                                                                                                             |
 | `WarmImage` probes                                                                                         | Actors created by name in rounds after `release()` (`placement.go:341` onward), deleted by the call.                                                                                                                                                                                                                                                                                |
 | A template derived from a derived template (a derived name used as base)                                   | Nothing on the template itself. A create that names the inner template as base fails with `FailedPrecondition` once it is gone (`server.go:509-515`).                                                                                                                                                                                                                               |
 
@@ -171,7 +171,7 @@ and its tag hold the template while it runs.
 
 The write is an update with the record's resource version, or a create when no record exists.
 `AlreadyExists` and a conflict re-read the record from the API server and try once more. When the
-write fails and the record is missing or its effective last use is older than `T / 2`, the call
+write fails and the record is missing or its effective last use is older than `T / 4`, the call
 fails with `Unavailable` and creates nothing. Otherwise it goes on, logs, and counts
 `ate_env_api_template_last_use_write_failed_total`.
 
@@ -233,9 +233,10 @@ idempotent, and the record serializes the replicas. One sweep runs these steps:
 
 The sweep also deletes records whose template is gone or has another uid. It deletes such a record
 only when its `last_used`, and its `gc_time` when set, are both more than 1 minute older than the
-time of the template list it compared against, with the record's uid and resource version as the
-precondition (`TG-17`). A record that a use wrote after that list, also one a slow sweep with many
-batches sees late, thus stays until a later sweep. The record needs no new field.
+time the call for the template list it compared against started, on the sweep's clock, with the
+record's uid and resource version as the precondition (`TG-17`). A record that a use wrote after
+that list, also one a slow sweep with many batches sees late, thus stays until a later sweep. The
+record needs no new field.
 
 The lists across atespaces (`ListActorTemplates` and `ListTags` with an empty atespace) need the
 global list permission (Substrate `authz/registry.go:210-211`, `:314-315`). A token without it gets
@@ -309,8 +310,13 @@ minutes in each create path; a create past the cap returns `DeadlineExceeded`.
   ahead of the API server, so step 2 passes only when more than `T - G` passed since that check,
   where `T = min(D, F)` is the smallest threshold a template can have. With `D` at least `1h` and
   `F` at least `20m` (`TG-43`), `T - G` is at least 18 minutes (`T = 20m`, `G = 2m`), and 54 minutes
-  at the defaults (`T = 1h`, `G = 6m`). The 10-minute cap ends the use first. This holds for failed
-  and stuck templates too, whose threshold is `F`.
+  at the defaults (`T = 1h`, `G = 6m`). Less the 30 s clock difference that the stale limit permits,
+  that is at least 17 min 30 s. The 10-minute cap ends the use first. This holds for failed and
+  stuck templates too, whose threshold is `F`.
+- A use whose write failed goes on only with an effective last use younger than `T / 4` (`TG-14`).
+  Step 2 passes only when more than `T - T / 4` passed since that check: at least 15 minutes at
+  `T = 20m`, and 45 minutes at the defaults. Less the 30 s clock difference, that is at least 14 min
+  30 s, 4 min 30 s more than the cap, which ends the use first.
 - An actor that already exists is caught by step 4, and a use on this replica in flight holds the
   read lock that step 5 waits for.
 - A live sweep renews `gc_time` every 30 s from step 3 until step 8, updates `gc_time` on the mark's
@@ -345,10 +351,11 @@ golden. The next create of that image makes the template again and bakes once mo
 recreate does. A template still baking within the threshold is never a candidate.
 
 The minimum of `20m` (`TG-43`) keeps the safety argument for these templates: `G` and the limit of
-`TG-14` come from `T = min(D, F)`, so `T - G` stays at least 18 minutes, 8 minutes above the
-10-minute cap. It also keeps `F` above `failedTemplateRecreateAfter` (10 minutes,
-`templaterecover.go:38`), so a sweep and the next create do not bake a failed repository again
-before that interval ends: a sweep delete does not record the repository in `failedRepos`.
+`TG-14` come from `T = min(D, F)`, so `T - G` stays at least 18 minutes and `T - T / 4` at least 15
+minutes. Both stay above the 10-minute cap plus the 30 s clock difference between replicas. It also
+keeps `F` above `failedTemplateRecreateAfter` (10 minutes, `templaterecover.go:38`), so a sweep and
+the next create do not bake a failed repository again before that interval ends: a sweep delete does
+not record the repository in `failedRepos`.
 
 Limit: a create on the image writes `last_used` and makes the template again 10 minutes after a
 failure (`AE-5`). Thus the sweep does not delete a failed or stuck template while creates keep
@@ -372,8 +379,9 @@ stops for that template, and one log line and one sample of
 `ate_env_api_template_gc_delete_failed_total` report it. Creates of that image return
 `FailedPrecondition` (TG-F, `TG-45`) until an operator removes the template or the record.
 `SubstrateBackendDriver` (`substrate.py:1691-1703`) turns a `FailedPrecondition` into
-`"ActorTemplate '...' invalid or does not exist"`; PR 7 keeps the server message for this state. A
-template with `delete_time` does not count toward the quota.
+`"ActorTemplate '...' invalid or does not exist"`; PR 7 keeps the server message for this state and
+raises a non-retryable error, as for the quota. A template with `delete_time` does not count toward
+the quota.
 
 ### Metrics and logs
 
@@ -446,7 +454,10 @@ verb. The Substrate token needs the global `ListActorTemplates` and `ListTags` p
 - Turning the sweep on sets the epoch, so the first delete comes one idle period later. Use
   `--template-gc-dry-run` for at least one period first.
 - Run the same sweep flags on all replicas, and turn the sweep on after a rollout completes. A
-  replica without the flags does not write `last_used`.
+  replica without the flags does not write `last_used`. A rollout that lowers `D` or `F` leaves
+  replicas with different values for its duration: one with the old values can skip a write that the
+  new threshold needs (for example `G = 1h` at `D = F = 24h` next to `F = 20m`). Turn the sweep off,
+  or use `--template-gc-dry-run`, while such a rollout runs.
 - Turning the sweep off stops deletes. The records stay, and the epoch protects them at the next
   turn-on.
 - A golden snapshot deleted by the sweep costs a bake on the next use (warmup plus the pull, about 2
@@ -503,16 +514,16 @@ The threat model's gap 9 and the "Template growth" row of "On-demand rootfs imag
 
 ## Pull requests
 
-| Pull request | Content                                                                                                                                                                                                                                    | After |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----- |
-| this         | This plan and `TG-1` to `TG-45`                                                                                                                                                                                                            |       |
-| 1            | The shared "is derived" function (`templateOf` and `ImageTemplateName`) in `internal/ate`, used by `internal/apiservice` and `internal/reporter` (no behavior change)                                                                      | this  |
-| 2            | The quota: the flag, the cached count, the `replace` bypass, the error, the metric, the manifest flag, the threat model row (`TG-1` to `TG-7`)                                                                                             | 1     |
-| 3            | A use never creates an actor on a template with `delete_time` (`TG-8`), a fix that stands alone; updates `recreateFailedImageTemplate`'s cold-boot fallback when `delete_time` is set and revises `AE-5`                                   | this  |
-| 4            | Template records and the epoch: the second informer, the write on use on all paths, adoption, the record sweep, the create side of the mark, the cap, direct-name creates and the `gc=failed` status (`TG-9` to `TG-22`, `TG-44`, `TG-45`) | 1, 3  |
-| 5            | The sweep: thresholds, the mark, the in-use rule, dry run, refused deletes, metrics, the manifest flags, the threat model (`TG-23` to `TG-38`, `TG-40` to `TG-43`)                                                                         | 4     |
-| 6            | Kind e2e of the missing-image leftovers (`TG-39`)                                                                                                                                                                                          | 5     |
-| 7            | Python fleet (`SubstrateBackendDriver`): non-retryable quota refusal, ~2 min wait/failure reporting on `delete_time` `Unavailable`, and `gc=failed` message handling (adds `FL-*` criteria in `docs/plans/fleet-sdk`)                      | 2, 4  |
+| Pull request | Content                                                                                                                                                                                                                                                                   | After |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
+| this         | This plan and `TG-1` to `TG-45`                                                                                                                                                                                                                                           |       |
+| 1            | The shared "is derived" function (`templateOf` and `ImageTemplateName`) in `internal/ate`, used by `internal/apiservice` and `internal/reporter` (no behavior change)                                                                                                     | this  |
+| 2            | The quota: the flag, the cached count, the `replace` bypass, the error, the metric, the manifest flag, the threat model row (`TG-1` to `TG-7`)                                                                                                                            | 1     |
+| 3            | A use never creates an actor on a template with `delete_time` (`TG-8`), a fix that stands alone; updates `recreateFailedImageTemplate`'s cold-boot fallback when `delete_time` is set and revises `AE-5`                                                                  | this  |
+| 4            | Template records and the epoch: the second informer, the write on use on all paths, adoption, the record sweep, the create side of the mark, the cap, direct-name creates and the `gc=failed` status (`TG-9` to `TG-22`, `TG-44`, `TG-45`)                                | 1, 3  |
+| 5            | The sweep: thresholds, the mark, the in-use rule, dry run, refused deletes, metrics, the manifest flags, the threat model (`TG-23` to `TG-38`, `TG-40` to `TG-43`)                                                                                                        | 4     |
+| 6            | Kind e2e of the missing-image leftovers (`TG-39`)                                                                                                                                                                                                                         | 5     |
+| 7            | Python fleet (`SubstrateBackendDriver`): non-retryable quota refusal, ~2 min wait/failure reporting on `delete_time` `Unavailable`, and `gc=failed` handling (keeps the server message and raises a non-retryable error) (adds `FL-*` criteria in `docs/plans/fleet-sdk`) | 2, 4  |
 
 Pull requests 2 and 3 are independent of each other.
 
