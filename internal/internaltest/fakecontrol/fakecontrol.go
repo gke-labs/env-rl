@@ -126,6 +126,12 @@ type Server struct {
 	OnUpdateEgressPolicy func(ctx context.Context) error
 	// OnGetEgressPolicy is OnCreateEgressPolicy for GetActorEgressPolicy.
 	OnGetEgressPolicy func(ctx context.Context) error
+	// OnSuspendActor, when set, runs at the start of SuspendActor outside s.mu.
+	OnSuspendActor func(ctx context.Context) error
+	// OnCreateTag, when set, runs at the start of CreateTag outside s.mu.
+	OnCreateTag func(ctx context.Context) error
+	// OnCreateActor, when set, runs at the start of CreateActor outside s.mu.
+	OnCreateActor func(ctx context.Context) error
 	// BornSuspended makes CreateActor leave a new actor SUSPENDED and
 	// unplaced, as Substrate does: only ResumeActor (the router's wake on a
 	// guest call, or a direct resume) places it on a worker and runs it. Off,
@@ -197,6 +203,11 @@ func (s *Server) TagDeletes() int {
 // source must exist, be SUSPENDED and hold a snapshot, and the name must be
 // free in the atespace. The copy is complete at once.
 func (s *Server) CreateTag(ctx context.Context, req *ateapipb.CreateTagRequest) (*ateapipb.Tag, error) {
+	if s.OnCreateTag != nil {
+		if err := s.OnCreateTag(ctx); err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tag := req.GetTag()
@@ -981,6 +992,11 @@ func (s *Server) GetActor(ctx context.Context, req *ateapipb.GetActorRequest) (*
 }
 
 func (s *Server) CreateActor(ctx context.Context, req *ateapipb.CreateActorRequest) (*ateapipb.Actor, error) {
+	if s.OnCreateActor != nil {
+		if err := s.OnCreateActor(ctx); err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.creates++
@@ -1106,6 +1122,11 @@ func (s *Server) Resumes() int {
 }
 
 func (s *Server) SuspendActor(ctx context.Context, req *ateapipb.SuspendActorRequest) (*ateapipb.SuspendActorResponse, error) {
+	if s.OnSuspendActor != nil {
+		if err := s.OnSuspendActor(ctx); err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a, err := s.get(req.GetActor())

@@ -7,6 +7,13 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `ate-env-api`: concurrent `ForkEnvironment` calls on the same `(atespace, source_id)` now
+  coalesce their `SuspendLocal` / `CreateTag` pass into a single tag while keeping per-caller
+  source and egress-policy reads, and fan out copy creation in parallel instead of failing with
+  `Aborted` on Substrate's per-actor lease, preserving per-caller deadlines, per-call
+  all-or-nothing undo, shared tag refcounting, and a per-source waiter cap
+  (`Server.MaxForkWaitersPerSource` Go field, default 64, returning `ResourceExhausted` when full)
+  (#69).
 - `ate-env manifest --api-port-capability-secret <name>` mounts key `keys.yaml` of that Secret into
   `ate-env-api` as a directory, so a key rotation reaches the pod, and passes
   `-port-capability-key-file`. It fails with `--insecure-no-auth`, and the pod starts once the

@@ -107,3 +107,17 @@ const (
 	DeadlineDeleteTries = deadlineDeleteTries
 	DeadlineTryInterval = deadlineTryInterval
 )
+
+// ForkPrepWaiters reports how many callers are currently awaiting an in-flight
+// ForkEnvironment suspend/tag preparation for (atespace, id).
+func (s *Server) ForkPrepWaiters(atespace, id string) int {
+	s.forkOps.mu.Lock()
+	defer s.forkOps.mu.Unlock()
+	prep, ok := s.forkOps.inFlight[forkSourceKey{atespace: atespace, id: id}]
+	if !ok {
+		return 0
+	}
+	prep.mu.Lock()
+	defer prep.mu.Unlock()
+	return prep.prepWaiters
+}

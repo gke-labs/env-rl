@@ -20,8 +20,10 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/agent-substrate/env/internal/apiservice"
 	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
@@ -627,5 +629,579 @@ func TestAE19ForkEnvironmentPolicyWriteFailureReportsAFailedUndo(t *testing.T) {
 	}
 	if got := te.control.TagNames(); len(got) != 1 || te.control.TagDeletes() != 0 {
 		t.Errorf("tags = %v after %d deletes, want the tag kept for the copy that is left", got, te.control.TagDeletes())
+	}
+}
+
+func waitForkPrepWaiters(t *testing.T, srv *apiservice.Server, atespace, id string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.ForkPrepWaiters(atespace, id) == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("ForkPrepWaiters(%s, %s) = %d, want %d within 5s", atespace, id, srv.ForkPrepWaiters(atespace, id), want)
+}
+
+// TestForkEnvironmentCoalescesConcurrentCalls checks AE-45 (#69): concurrent
+// ForkEnvironment calls on the same source coalesce into one SuspendLocal and
+// one CreateTag, avoiding Substrate's per-actor lease Aborted conflict while
+// creating all callers' copies in parallel with each caller's selector and the
+// source's egress policy.
+func TestForkEnvironmentCoalescesConcurrentCalls(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.control.RequireSourceTag = true
+	forkPolicySource(t, te, egPolicy(egHTTPS(nil, "pypi.org")))
+
+	suspendEntered := make(chan struct{})
+	var enterOnce sync.Once
+	suspendGate := make(chan struct{})
+	var suspendCalls atomic.Int32
+	te.control.OnSuspendActor = func(ctx context.Context) error {
+		n := suspendCalls.Add(1)
+		if n > 1 {
+			// Simulate Substrate's per-actor lease conflict if two callers raced.
+			return status.Error(codes.Aborted, "another operation is in progress for this actor")
+		}
+		enterOnce.Do(func() { close(suspendEntered) })
+		select {
+		case <-suspendGate:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	const numCallers = 4
+	resps := make([]*ateenvv1alpha.ForkEnvironmentResponse, numCallers)
+	errs := make([]error, numCallers)
+	var wg sync.WaitGroup
+
+	// Start caller 0 first and wait until it enters SuspendActor so the remaining
+	// callers reliably overlap the in-flight prep window.
+	wg.Go(func() {
+		resps[0], errs[0] = te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+			Id: "src", Count: 2, IdPrefix: "c0", WorkerSelector: map[string]string{"pool": "p0"},
+		})
+	})
+	<-suspendEntered
+
+	for i := 1; i < numCallers; i++ {
+		wg.Go(func() {
+			resps[i], errs[i] = te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+				Id: "src", Count: 2, IdPrefix: fmt.Sprintf("c%d", i), WorkerSelector: map[string]string{"pool": fmt.Sprintf("p%d", i)},
+			})
+		})
+	}
+	waitForkPrepWaiters(t, te.srv, apiservice.DefaultAtespace, "src", numCallers)
+	close(suspendGate)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("caller %d ForkEnvironment: %v", i, err)
+		}
+	}
+	sharedTag := resps[0].GetSourceTag()
+	if sharedTag == "" {
+		t.Fatal("empty source_tag")
+	}
+	for i := 1; i < numCallers; i++ {
+		if got := resps[i].GetSourceTag(); got != sharedTag {
+			t.Errorf("caller %d source_tag = %q, want shared %q", i, got, sharedTag)
+		}
+		if len(resps[i].GetEnvironments()) != 2 {
+			t.Errorf("caller %d got %d environments, want 2", i, len(resps[i].GetEnvironments()))
+		}
+	}
+	if got := suspendCalls.Load(); got != 1 {
+		t.Errorf("SuspendActor calls = %d, want 1", got)
+	}
+	if got := te.control.TagNames(); len(got) != 1 || got[0] != sharedTag {
+		t.Errorf("tags = %v, want only shared tag %q", got, sharedTag)
+	}
+	// Verify every copy received the source's egress policy.
+	for i := range numCallers {
+		for j := range 2 {
+			id := fmt.Sprintf("c%d-%d", i, j)
+			pol, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: id})
+			if err != nil {
+				t.Fatalf("GetEnvironmentEgressPolicy(%s): %v", id, err)
+			}
+			if len(pol.GetEgressPolicy().GetRules()) != 1 {
+				t.Errorf("copy %s egress rules = %d, want 1", id, len(pol.GetEgressPolicy().GetRules()))
+			}
+		}
+	}
+}
+
+// TestForkEnvironmentCoalescedReadsFreshEgressPolicyPerCaller checks AE-45:
+// each coalesced caller reads the source's egress policy before joining an
+// in-flight suspend/tag pass, so a caller starting after a policy narrowing
+// never receives copies with stale wider rules.
+func TestForkEnvironmentCoalescedReadsFreshEgressPolicyPerCaller(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.control.RequireSourceTag = true
+	forkPolicySource(t, te, egPolicy(
+		egHTTPS(nil, "pypi.org"),
+		egHTTPS(nil, "evil.example.com"),
+	))
+
+	suspendEntered := make(chan struct{})
+	var enterOnce sync.Once
+	suspendGate := make(chan struct{})
+	te.control.OnSuspendActor = func(ctx context.Context) error {
+		enterOnce.Do(func() { close(suspendEntered) })
+		select {
+		case <-suspendGate:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	var (
+		resp1, resp2 *ateenvv1alpha.ForkEnvironmentResponse
+		err1, err2   error
+		wg           sync.WaitGroup
+	)
+	wg.Go(func() {
+		resp1, err1 = te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+			Id: "src", Count: 1, IdPrefix: "before",
+		})
+	})
+	<-suspendEntered
+
+	// Narrow the source's egress policy while caller 1 is in SuspendActor.
+	if _, err := te.envClient.SetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.SetEnvironmentEgressPolicyRequest{
+		Id:           "src",
+		EgressPolicy: egPolicy(egHTTPS(nil, "pypi.org")),
+	}); err != nil {
+		t.Fatalf("SetEnvironmentEgressPolicy: %v", err)
+	}
+
+	wg.Go(func() {
+		resp2, err2 = te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+			Id: "src", Count: 1, IdPrefix: "after",
+		})
+	})
+	waitForkPrepWaiters(t, te.srv, apiservice.DefaultAtespace, "src", 2)
+	close(suspendGate)
+	wg.Wait()
+
+	if err1 != nil || err2 != nil {
+		t.Fatalf("ForkEnvironment errs = (%v, %v), want both nil", err1, err2)
+	}
+	if resp1.GetSourceTag() != resp2.GetSourceTag() {
+		t.Fatalf("source tags = (%q, %q), want shared tag", resp1.GetSourceTag(), resp2.GetSourceTag())
+	}
+
+	pol1, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "before-0"})
+	if err != nil {
+		t.Fatalf("GetEnvironmentEgressPolicy(before-0): %v", err)
+	}
+	if got := len(pol1.GetEgressPolicy().GetRules()); got != 2 {
+		t.Errorf("before-0 egress rules = %d, want 2", got)
+	}
+	pol2, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "after-0"})
+	if err != nil {
+		t.Fatalf("GetEnvironmentEgressPolicy(after-0): %v", err)
+	}
+	if got := len(pol2.GetEgressPolicy().GetRules()); got != 1 {
+		t.Errorf("after-0 egress rules = %d, want 1 (narrowed policy)", got)
+	}
+}
+
+// TestForkEnvironmentCoalescedCallerDeadlineDoesNotCancelSibling checks AE-45:
+// when the first coalesced caller times out while prep is in flight, its
+// sibling still succeeds without the shared prep being cancelled.
+func TestForkEnvironmentCoalescedCallerDeadlineDoesNotCancelSibling(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.control.RequireSourceTag = true
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{
+		Id: "src", Template: &ateenvv1alpha.Template{Name: "tmpl"},
+	}); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+
+	suspendEntered := make(chan struct{})
+	var enterOnce sync.Once
+	suspendGate := make(chan struct{})
+	te.control.OnSuspendActor = func(ctx context.Context) error {
+		enterOnce.Do(func() { close(suspendEntered) })
+		select {
+		case <-suspendGate:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	shortCtx, cancelShort := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancelShort()
+
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := te.envClient.ForkEnvironment(shortCtx, &ateenvv1alpha.ForkEnvironmentRequest{
+			Id: "src", Count: 1, IdPrefix: "short",
+		})
+		err1Ch <- err
+	}()
+	<-suspendEntered
+
+	resp2Ch := make(chan *ateenvv1alpha.ForkEnvironmentResponse, 1)
+	err2Ch := make(chan error, 1)
+	go func() {
+		resp, err := te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+			Id: "src", Count: 1, IdPrefix: "long",
+		})
+		resp2Ch <- resp
+		err2Ch <- err
+	}()
+	waitForkPrepWaiters(t, te.srv, apiservice.DefaultAtespace, "src", 2)
+
+	// Wait for caller 1 to time out while caller 2 is still waiting on the same prep.
+	err1 := <-err1Ch
+	if status.Code(err1) != codes.DeadlineExceeded {
+		t.Fatalf("caller 1 err = %v, want DeadlineExceeded", err1)
+	}
+	close(suspendGate)
+
+	if err2 := <-err2Ch; err2 != nil {
+		t.Fatalf("caller 2 err = %v, want success after caller 1 timed out", err2)
+	}
+	resp2 := <-resp2Ch
+	if len(resp2.GetEnvironments()) != 1 || resp2.GetEnvironments()[0].GetId() != "long-0" {
+		t.Fatalf("caller 2 environments = %v, want [long-0]", resp2.GetEnvironments())
+	}
+}
+
+// TestForkEnvironmentCoalescedDirectDeadlineReturnsDeadlineExceeded checks
+// AE-45: when a caller's context expires server-side while awaiting a shared
+// prep, ForkEnvironment returns codes.DeadlineExceeded (not codes.Internal).
+func TestForkEnvironmentCoalescedDirectDeadlineReturnsDeadlineExceeded(t *testing.T) {
+	te := newFullTestEnv(t)
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{
+		Id: "src", Template: &ateenvv1alpha.Template{Name: "tmpl"},
+	}); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+
+	suspendEntered := make(chan struct{})
+	var enterOnce sync.Once
+	suspendGate := make(chan struct{})
+	te.control.OnSuspendActor = func(ctx context.Context) error {
+		enterOnce.Do(func() { close(suspendEntered) })
+		select {
+		case <-suspendGate:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := te.srv.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+			Id: "src", Count: 1, IdPrefix: "holder",
+		})
+		done1 <- err
+	}()
+	<-suspendEntered
+
+	shortCtx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	_, err := te.srv.ForkEnvironment(shortCtx, &ateenvv1alpha.ForkEnvironmentRequest{
+		Id: "src", Count: 1, IdPrefix: "waiter",
+	})
+	close(suspendGate)
+	if err1 := <-done1; err1 != nil {
+		t.Fatalf("holder ForkEnvironment: %v", err1)
+	}
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("waiter ForkEnvironment = %v (code %v), want DeadlineExceeded", err, status.Code(err))
+	}
+}
+
+// TestForkEnvironmentCoalescedCancelDoesNotPoisonNextCaller checks AE-45:
+// cancelling the only waiter evicts its prep from inFlight atomically, so a
+// live caller arriving immediately afterward starts a fresh prep and never
+// receives a spurious Canceled error.
+func TestForkEnvironmentCoalescedCancelDoesNotPoisonNextCaller(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.control.RequireSourceTag = true
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{
+		Id: "src", Template: &ateenvv1alpha.Template{Name: "tmpl"},
+	}); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+
+	for round := range 50 {
+		var suspendEntered sync.Once
+		enteredCh := make(chan struct{})
+		caller2Ready := make(chan struct{})
+		releaseCaller2 := make(chan struct{})
+		holdCancelUnwind := make(chan struct{})
+		var releaseUnwindOnce sync.Once
+		releaseUnwind := func() { releaseUnwindOnce.Do(func() { close(holdCancelUnwind) }) }
+		var policyCalls atomic.Int32
+		te.control.OnGetEgressPolicy = func(ctx context.Context) error {
+			if policyCalls.Add(1) == 2 {
+				close(caller2Ready)
+				<-releaseCaller2
+			}
+			return nil
+		}
+		var calls atomic.Int32
+		te.control.OnSuspendActor = func(ctx context.Context) error {
+			if calls.Add(1) == 1 {
+				suspendEntered.Do(func() { close(enteredCh) })
+				// Wait exclusively on ctx.Done() and hold the fake handler until caller 2
+				// finishes so caller 1's cancelled prep always returns ctx.Err(), never nil.
+				// Note: gRPC returns Canceled to runForkPrep as soon as prepCtx cancels
+				// (before OnSuspendActor exits), so TestForkPrepLastWaiterCancelEvictsInFlightAtomically
+				// enforces atomic eviction deterministically.
+				<-ctx.Done()
+				<-holdCancelUnwind
+				return ctx.Err()
+			}
+			return nil
+		}
+
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		err1Ch := make(chan error, 1)
+		go func() {
+			_, err := te.srv.ForkEnvironment(ctx1, &ateenvv1alpha.ForkEnvironmentRequest{
+				Id: "src", Count: 1, IdPrefix: fmt.Sprintf("r%da", round),
+			})
+			err1Ch <- err
+		}()
+		<-enteredCh
+
+		// Start caller 2 and pause it right at the end of GetEgressPolicy so
+		// it races straight into acquireForkPrep once caller 1 has cancelled.
+		err2Ch := make(chan error, 1)
+		go func() {
+			_, err := te.srv.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+				Id: "src", Count: 1, IdPrefix: fmt.Sprintf("r%db", round),
+			})
+			err2Ch <- err
+		}()
+		<-caller2Ready
+
+		cancel1()
+		<-err1Ch
+		close(releaseCaller2)
+		// Fallback release so a regression that forgets atomic eviction fails
+		// promptly with Canceled instead of hanging.
+		timer := time.AfterFunc(50*time.Millisecond, releaseUnwind)
+		err2 := <-err2Ch
+		timer.Stop()
+		releaseUnwind()
+		if err2 != nil {
+			t.Fatalf("round %d: live caller 2 err = %v, want nil (must not inherit caller 1's Canceled)", round, err2)
+		}
+	}
+}
+
+// TestForkEnvironmentCoalescedPartialFailureKeepsSharedTagForSibling checks
+// AE-13 and AE-45: when one coalesced caller fails copy creation, it deletes
+// only its own copies and does NOT delete the shared tag used by its sibling.
+func TestForkEnvironmentCoalescedPartialFailureKeepsSharedTagForSibling(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.control.RequireSourceTag = true
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{
+		Id: "src", Template: &ateenvv1alpha.Template{Name: "tmpl"},
+	}); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+	// Pre-create "taken" so caller 1 hits AlreadyExists on its second copy.
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{
+		Id: "taken", Template: &ateenvv1alpha.Template{Name: "tmpl"},
+	}); err != nil {
+		t.Fatalf("CreateEnvironment(taken): %v", err)
+	}
+
+	suspendEntered := make(chan struct{})
+	var enterOnce sync.Once
+	suspendGate := make(chan struct{})
+	te.control.OnSuspendActor = func(ctx context.Context) error {
+		enterOnce.Do(func() { close(suspendEntered) })
+		<-suspendGate
+		return nil
+	}
+
+	var (
+		err1  error
+		resp2 *ateenvv1alpha.ForkEnvironmentResponse
+		err2  error
+		wg    sync.WaitGroup
+	)
+	wg.Go(func() {
+		_, err1 = te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+			Id: "src", Count: 2, Ids: []string{"c1-ok", "taken"},
+		})
+	})
+	<-suspendEntered
+	wg.Go(func() {
+		resp2, err2 = te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+			Id: "src", Count: 2, IdPrefix: "c2",
+		})
+	})
+	waitForkPrepWaiters(t, te.srv, apiservice.DefaultAtespace, "src", 2)
+	close(suspendGate)
+	wg.Wait()
+
+	if status.Code(err1) != codes.AlreadyExists {
+		t.Fatalf("caller 1 err = %v, want AlreadyExists", err1)
+	}
+	if err2 != nil {
+		t.Fatalf("caller 2 err = %v, want success", err2)
+	}
+	if got := te.control.TagNames(); len(got) != 1 || got[0] != resp2.GetSourceTag() || te.control.TagDeletes() != 0 {
+		t.Errorf("tags = %v (deletes=%d), want shared tag %q kept", got, te.control.TagDeletes(), resp2.GetSourceTag())
+	}
+	gotActors := te.control.ActorNames()
+	slices.Sort(gotActors)
+	wantActors := []string{"c2-0", "c2-1", "src", "taken"}
+	if !slices.Equal(gotActors, wantActors) {
+		t.Errorf("actors = %v, want %v (c1-ok must be undone)", gotActors, wantActors)
+	}
+}
+
+// TestForkEnvironmentCoalescedAllCallersFailDeletesSharedTag checks AE-13 and
+// AE-45: when every coalesced caller fails its copy creation, the last one
+// cleans up the shared tag so nothing is leaked.
+func TestForkEnvironmentCoalescedAllCallersFailDeletesSharedTag(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.control.RequireSourceTag = true
+	for _, id := range []string{"src", "taken"} {
+		if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{
+			Id: id, Template: &ateenvv1alpha.Template{Name: "tmpl"},
+		}); err != nil {
+			t.Fatalf("CreateEnvironment(%s): %v", id, err)
+		}
+	}
+
+	suspendEntered := make(chan struct{})
+	var enterOnce sync.Once
+	suspendGate := make(chan struct{})
+	te.control.OnSuspendActor = func(ctx context.Context) error {
+		enterOnce.Do(func() { close(suspendEntered) })
+		<-suspendGate
+		return nil
+	}
+
+	var err1, err2 error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_, err1 = te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+			Id: "src", Count: 2, Ids: []string{"c1-ok", "taken"},
+		})
+	})
+	<-suspendEntered
+	wg.Go(func() {
+		_, err2 = te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+			Id: "src", Count: 2, Ids: []string{"c2-ok", "taken"},
+		})
+	})
+	waitForkPrepWaiters(t, te.srv, apiservice.DefaultAtespace, "src", 2)
+	close(suspendGate)
+	wg.Wait()
+
+	if status.Code(err1) != codes.AlreadyExists || status.Code(err2) != codes.AlreadyExists {
+		t.Fatalf("errs = (%v, %v), want both AlreadyExists", err1, err2)
+	}
+	if got := te.control.TagNames(); len(got) != 0 || te.control.TagDeletes() != 1 {
+		t.Errorf("tags = %v (deletes=%d), want 0 tags and 1 delete", got, te.control.TagDeletes())
+	}
+}
+
+// TestForkEnvironmentCoalescedAllCallersCancelDeletesOrphanTag checks AE-45:
+// when CreateTag succeeds and the only caller cancels before any copy is
+// created, the orphan tag is deleted deterministically.
+func TestForkEnvironmentCoalescedAllCallersCancelDeletesOrphanTag(t *testing.T) {
+	te := newFullTestEnv(t)
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{
+		Id: "src", Template: &ateenvv1alpha.Template{Name: "tmpl"},
+	}); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+
+	createEntered := make(chan struct{})
+	var enterOnce sync.Once
+	te.control.OnCreateActor = func(ctx context.Context) error {
+		enterOnce.Do(func() { close(createEntered) })
+		<-ctx.Done()
+		return status.FromContextError(ctx.Err()).Err()
+	}
+
+	callCtx, cancel := context.WithCancel(t.Context())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := te.srv.ForkEnvironment(callCtx, &ateenvv1alpha.ForkEnvironmentRequest{
+			Id: "src", Count: 1, IdPrefix: "c",
+		})
+		errCh <- err
+	}()
+	// Wait until CreateTag has replied and copy creation begins, then cancel.
+	<-createEntered
+	cancel()
+	if err := <-errCh; status.Code(err) != codes.Canceled {
+		t.Fatalf("ForkEnvironment = %v, want Canceled", err)
+	}
+	if got := te.control.TagNames(); len(got) != 0 || te.control.TagDeletes() != 1 {
+		t.Fatalf("tags = %v (deletes=%d), want 0 tags and 1 delete", got, te.control.TagDeletes())
+	}
+}
+
+// TestForkEnvironmentCoalesceQueueLimitReturnsResourceExhausted checks AE-45:
+// exceeding Server.MaxForkWaitersPerSource returns ResourceExhausted instead of
+// Aborted.
+func TestForkEnvironmentCoalesceQueueLimitReturnsResourceExhausted(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.srv.MaxForkWaitersPerSource = 2
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{
+		Id: "src", Template: &ateenvv1alpha.Template{Name: "tmpl"},
+	}); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+
+	suspendEntered := make(chan struct{})
+	var enterOnce sync.Once
+	suspendGate := make(chan struct{})
+	te.control.OnSuspendActor = func(ctx context.Context) error {
+		enterOnce.Do(func() { close(suspendEntered) })
+		<-suspendGate
+		return nil
+	}
+
+	var wg sync.WaitGroup
+	var err1, err2 error
+	wg.Go(func() {
+		_, err1 = te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+			Id: "src", Count: 1, IdPrefix: "w1",
+		})
+	})
+	<-suspendEntered
+	wg.Go(func() {
+		_, err2 = te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+			Id: "src", Count: 1, IdPrefix: "w2",
+		})
+	})
+	waitForkPrepWaiters(t, te.srv, apiservice.DefaultAtespace, "src", 2)
+
+	_, err3 := te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+		Id: "src", Count: 1, IdPrefix: "w3",
+	})
+	close(suspendGate)
+	wg.Wait()
+
+	if err1 != nil || err2 != nil {
+		t.Fatalf("first two callers = (%v, %v), want both nil", err1, err2)
+	}
+	if status.Code(err3) != codes.ResourceExhausted {
+		t.Fatalf("third caller = %v, want ResourceExhausted", err3)
 	}
 }
