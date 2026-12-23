@@ -163,7 +163,7 @@ func checkSingleYAMLDoc(data []byte) error {
 			return err
 		}
 		if j, err := yaml.YAMLToJSONStrict(extra); err != nil || string(bytes.TrimSpace(j)) != "null" {
-			return errors.New("policy file holds more than one YAML document")
+			return errors.New("the file holds more than one YAML document")
 		}
 	}
 }
@@ -546,6 +546,7 @@ var authzRules = map[string]authzRule{
 	ateenvv1alpha.EnvironmentService_ListPlacementDomains_FullMethodName:       placementRule,
 	ateenvv1alpha.EnvironmentService_WarmImage_FullMethodName:                  templateAtespace[*ateenvv1alpha.WarmImageRequest](),
 	ateenvv1alpha.EnvironmentService_CheckImagePull_FullMethodName:             templateAtespace[*ateenvv1alpha.CheckImagePullRequest](),
+	ateenvv1alpha.EnvironmentService_MintPortCapability_FullMethodName:         requestAtespace[*ateenvv1alpha.MintPortCapabilityRequest](),
 
 	ateenvv1alpha.ProcessService_StartProcess_FullMethodName:        guestRule,
 	ateenvv1alpha.ProcessService_GetProcess_FullMethodName:          guestRule,

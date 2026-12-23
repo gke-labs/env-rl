@@ -649,3 +649,23 @@ class CheckImagePullResponse(_message.Message):
     undeleted_actor: str
     undeleted_template: str
     def __init__(self, status: _Optional[_Union[PullCheckStatus, str]] = ..., detail: _Optional[str] = ..., node: _Optional[str] = ..., duration: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., undeleted_actor: _Optional[str] = ..., undeleted_template: _Optional[str] = ...) -> None: ...
+
+class MintPortCapabilityRequest(_message.Message):
+    __slots__ = ("id", "atespace", "port", "time_to_live")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    ATESPACE_FIELD_NUMBER: _ClassVar[int]
+    PORT_FIELD_NUMBER: _ClassVar[int]
+    TIME_TO_LIVE_FIELD_NUMBER: _ClassVar[int]
+    id: str
+    atespace: str
+    port: int
+    time_to_live: _duration_pb2.Duration
+    def __init__(self, id: _Optional[str] = ..., atespace: _Optional[str] = ..., port: _Optional[int] = ..., time_to_live: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+
+class MintPortCapabilityResponse(_message.Message):
+    __slots__ = ("capability", "expire_time")
+    CAPABILITY_FIELD_NUMBER: _ClassVar[int]
+    EXPIRE_TIME_FIELD_NUMBER: _ClassVar[int]
+    capability: str
+    expire_time: _timestamp_pb2.Timestamp
+    def __init__(self, capability: _Optional[str] = ..., expire_time: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...

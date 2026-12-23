@@ -351,6 +351,22 @@ func (a *OIDCAuth) verify(ctx context.Context, raw string) (principal, reason st
 	return oidcPrincipalPrefix + p.cfg.Name + ":" + claims.Subject, ""
 }
 
+// canAuthenticate reports whether verify could return principal: it has the
+// form oidc:<provider>:<sub>, a provider has that name, and sub is valid.
+// The port proxy checks it for a v2 port capability (CA-70).
+func (a *OIDCAuth) canAuthenticate(principal string) bool {
+	name, sub, ok := strings.Cut(strings.TrimPrefix(principal, oidcPrincipalPrefix), ":")
+	if !ok || !validOIDCSubject(sub) {
+		return false
+	}
+	for _, p := range a.providers {
+		if p.cfg.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // isProviderToken reports whether value, an Authorization value the port
 // proxy would forward, is a JWT, as "Bearer <JWT>" or bare, whose iss is a
 // provider's issuer and whose aud holds one of that provider's audiences

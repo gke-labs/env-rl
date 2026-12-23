@@ -65,6 +65,7 @@ from .types import (
     EnvironmentStatus,
     ImageStatus,
     PlacementDomain,
+    PortCapability,
     ProbeResult,
     PullCheckResult,
     ServerInfo,
@@ -78,6 +79,7 @@ from .types import (
     _environment_info_from_pb,
     _image_status_from_pb,
     _placement_domain_from_pb,
+    _port_capability_from_pb,
     _probe_result_from_pb,
     _pull_check_result_from_pb,
     _server_info_from_pb,
@@ -1400,10 +1402,11 @@ class Client:
     ) -> EgressPolicy:
         """Return an environment's egress policy, with the port defaults.
 
-        ``NotFoundError`` for an environment that does not exist, and for one
-        that has no policy, whose egress Substrate denies; the message says
-        which. A server that predates the RPC answers ``RpcError`` with the
-        code ``UNIMPLEMENTED``.
+        ``NotFoundError`` for an environment that does not exist. An existing
+        environment with no stored policy row returns an empty deny-all
+        ``EgressPolicy`` (a server predating this change still answers
+        ``NotFoundError`` when no policy is stored). A server that predates the
+        RPC answers ``RpcError`` with the code ``UNIMPLEMENTED``.
         """
         req = env_pb2.GetEnvironmentEgressPolicyRequest(id=id, atespace=atespace)
         with self._rpc_span(
@@ -1766,6 +1769,37 @@ class Client:
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
         return _pull_check_result_from_pb(resp)
+
+    async def mint_port_capability(
+        self,
+        id: str,
+        port: int,
+        *,
+        atespace: str = DEFAULT_ATESPACE,
+        ttl: float | timedelta | None = None,
+    ) -> PortCapability:
+        """Mint a port capability for ``port`` of the environment ``id``.
+
+        The capability is bound to the caller's principal, and the port proxy
+        accepts it on WebSocket upgrades to that port until ``expire_time``.
+        ``ttl`` (seconds or timedelta) is sent as given; None asks for the
+        server's default of one hour. The server takes whole seconds from 60
+        to 604500 and answers ``InvalidArgumentError`` for any other value. A
+        server without ``-port-capability-key-file`` answers
+        ``FailedPreconditionError``: check ``server_info()`` for the feature
+        ``port_capability_mint`` first. A server that predates the RPC
+        answers ``RpcError`` with the code ``UNIMPLEMENTED``.
+        """
+        req = env_pb2.MintPortCapabilityRequest(id=id, atespace=atespace, port=port)
+        if ttl is not None:
+            req.time_to_live.FromTimedelta(_as_timedelta(ttl))
+        try:
+            resp = await self._environments.MintPortCapability(
+                req, metadata=self._auth_metadata()
+            )
+        except grpc.RpcError as e:
+            raise map_rpc_error(e) from e
+        return _port_capability_from_pb(resp)
 
     def env(self, id: str, *, atespace: str = DEFAULT_ATESPACE) -> Env:
         """Return a handle to an environment without checking that it exists."""

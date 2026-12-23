@@ -378,22 +378,35 @@ func TestAE18ForkEnvironmentCopiesEgressPolicy(t *testing.T) {
 }
 
 // TestAE18ForkEnvironmentCopiesDenyAllPolicy checks AE-18 for a source whose
-// policy has no rules: each copy gets a policy of its own with no rules.
+// policy has no rules (even when explicitly stored as a 0-rule row via Set):
+// the fork skips CreateActorEgressPolicy for each copy, and
+// GetEnvironmentEgressPolicy returns an empty deny-all policy for every copy.
 func TestAE18ForkEnvironmentCopiesDenyAllPolicy(t *testing.T) {
 	te := newFullTestEnv(t)
 	forkPolicySource(t, te, &ateenvv1alpha.EgressPolicy{})
+	// Also test the case where the source has an explicit 0-rule row in Substrate.
+	if _, err := setPolicy(t, te, "src", &ateenvv1alpha.EgressPolicy{}); err != nil {
+		t.Fatalf("SetEnvironmentEgressPolicy: %v", err)
+	}
+	te.control.OnCreateEgressPolicy = func(context.Context) error {
+		t.Error("ForkEnvironment must not call CreateActorEgressPolicy when source policy has no rules")
+		return nil
+	}
 
 	resp, err := te.envClient.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Count: 2, IdPrefix: "b"})
 	if err != nil {
 		t.Fatalf("ForkEnvironment: %v", err)
 	}
 	for _, e := range resp.GetEnvironments() {
-		got, err := storedPolicy(t, te, e.GetId())
+		if _, err := storedPolicy(t, te, e.GetId()); status.Code(err) != codes.NotFound {
+			t.Errorf("stored policy of copy %s: %v, want NotFound (empty policy write skipped)", e.GetId(), err)
+		}
+		got, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: e.GetId()})
 		if err != nil {
-			t.Errorf("stored policy of copy %s: %v, want a policy with no rules", e.GetId(), err)
+			t.Errorf("GetEnvironmentEgressPolicy(%s): %v", e.GetId(), err)
 			continue
 		}
-		if n := len(got.GetRules()); n != 0 {
+		if n := len(got.GetEgressPolicy().GetRules()); n != 0 {
 			t.Errorf("copy %s rules = %d, want 0", e.GetId(), n)
 		}
 	}

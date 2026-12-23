@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -201,19 +202,21 @@ func PrincipalFromContext(ctx context.Context) (string, bool) {
 // for a named token, "oidc:<provider>:<sub>" for an OIDC ID token, and
 // "anonymous" without an authenticator.
 type Authenticator struct {
-	token       *BearerAuth  // nil without -auth-token-file
-	named       *NamedTokens // nil without -auth-tokens-file
-	clientCerts bool         // -tls-client-ca-file: the listener verifies client certificates
-	oidc        *OIDCAuth    // nil without -oidc-config-file
+	token       *BearerAuth         // nil without -auth-token-file
+	named       *NamedTokens        // nil without -auth-tokens-file
+	clientCerts bool                // -tls-client-ca-file: the listener verifies client certificates
+	oidc        *OIDCAuth           // nil without -oidc-config-file
+	capKeys     *PortCapabilityKeys // nil without -port-capability-key-file
 	refusals    refusalLog
 }
 
 // NewAuthenticator returns the chain of token, nil without a static token,
 // of named, nil without named tokens, of the client certificates that the
 // listener verifies when clientCerts is set, and of oidc, nil without OIDC
-// providers.
-func NewAuthenticator(token *BearerAuth, named *NamedTokens, clientCerts bool, oidc *OIDCAuth) *Authenticator {
-	return &Authenticator{token: token, named: named, clientCerts: clientCerts, oidc: oidc}
+// providers. capKeys, nil without -port-capability-key-file, verify v2 port
+// capabilities.
+func NewAuthenticator(token *BearerAuth, named *NamedTokens, clientCerts bool, oidc *OIDCAuth, capKeys *PortCapabilityKeys) *Authenticator {
+	return &Authenticator{token: token, named: named, clientCerts: clientCerts, oidc: oidc, capKeys: capKeys}
 }
 
 // Enabled reports whether a has an authenticator. Without one, each request
@@ -383,18 +386,98 @@ func (a *Authenticator) AuthenticatePortProxy(r *http.Request, credential string
 	return a.authenticate(r.Context(), r.TLS, authorization, r.RemoteAddr)
 }
 
-// CheckCapability is portproxy.Options.AuthenticateCapability. A port
-// capability is keyed with the static token and authenticates as
-// "token:static", also on a server with named tokens (CA-49). Without a
-// static token every capability is refused.
+// errCapabilityRefused is what a caller gets for any port capability that
+// does not verify.
+var errCapabilityRefused = status.Error(codes.Unauthenticated, "invalid port capability")
+
+// CheckCapability is portproxy.Options.AuthenticateCapability. It dispatches
+// on the version. A v1 capability is keyed with the static token and
+// authenticates as "token:static", also on a server with named tokens
+// (CA-49, CA-69); without a static token it is refused. A v2 capability is
+// keyed with a key of -port-capability-key-file and authenticates as the
+// principal it carries while the server can still authenticate that
+// principal (CA-63, CA-64, CA-70); without the key file it is refused.
 func (a *Authenticator) CheckCapability(capability, atespace, id string, port int) (string, error) {
-	if a.token == nil {
-		return "", status.Error(codes.Unauthenticated, "invalid port capability")
+	version, _, _ := strings.Cut(capability, ".")
+	switch {
+	case version == "v1" && a.token != nil:
+		if err := a.token.CheckCapability(capability, atespace, id, port); err != nil {
+			return "", err
+		}
+		return PrincipalStaticToken, nil
+	case version == "v2" && a.capKeys != nil:
+		principal, err := portproxy.VerifyCapabilityV2(a.capKeys.current(), capability, atespace, id, port, time.Now(), a.capabilityTokenBinding)
+		if err != nil {
+			if status.Code(err) == codes.Internal {
+				return "", err
+			}
+			return "", errCapabilityRefused
+		}
+		return principal, nil
 	}
-	if err := a.token.CheckCapability(capability, atespace, id, port); err != nil {
-		return "", err
+	return "", errCapabilityRefused
+}
+
+// capabilityTokenBinding returns the token binding of principal for a v2
+// capability, or an error when the server could not authenticate principal
+// now (CA-70, decision CA-Z). "token:static" needs the static token and
+// binds its current value, "token:<name>" needs that name in the named
+// tokens and binds its current token (CA-71, CA-78), "mtls:" needs
+// -tls-client-ca-file and a valid SPIFFE ID, and "oidc:<provider>:<sub>"
+// needs that provider and a valid sub. Each other principal is refused.
+func (a *Authenticator) capabilityTokenBinding(principal string) (string, error) {
+	switch {
+	case principal == PrincipalStaticToken:
+		if a.token == nil {
+			return "", errCapabilityRefused
+		}
+		want, err := a.token.expectedToken()
+		if err != nil {
+			log.Printf("apiservice: verifying port capability: %v", err)
+			return "", errVerify
+		}
+		return portproxy.TokenBinding(want), nil
+	case strings.HasPrefix(principal, tokenPrincipalPrefix):
+		if a.named == nil {
+			return "", errCapabilityRefused
+		}
+		digest, ok := a.named.digestOf(principal)
+		if !ok {
+			return "", errCapabilityRefused
+		}
+		return hex.EncodeToString(digest[:]), nil
+	case strings.HasPrefix(principal, mtlsPrincipalPrefix):
+		if a.clientCerts && validSPIFFEID(strings.TrimPrefix(principal, mtlsPrincipalPrefix)) {
+			return "", nil
+		}
+	case strings.HasPrefix(principal, oidcPrincipalPrefix):
+		if a.oidc != nil && a.oidc.canAuthenticate(principal) {
+			return "", nil
+		}
 	}
-	return PrincipalStaticToken, nil
+	return "", errCapabilityRefused
+}
+
+// callerTokenBinding returns the token binding of a v2 port capability that
+// the gRPC call of ctx mints for principal (CA-78): for a "token:" principal,
+// portproxy.TokenBinding of the bearer token that authenticated the call,
+// the first authorization value as in authenticate. It never reads the token
+// file, so a concurrent reload cannot bind a caller of the old token to the
+// new one. It is empty for every other principal.
+func callerTokenBinding(ctx context.Context, principal string) (string, error) {
+	if !strings.HasPrefix(principal, tokenPrincipalPrefix) {
+		return "", nil
+	}
+	md, _ := metadata.FromIncomingContext(ctx)
+	values := md.Get("authorization")
+	if len(values) == 0 {
+		return "", status.Error(codes.Internal, "internal error: the call has no bearer token")
+	}
+	bearer, ok := bearerToken(values[0])
+	if !ok {
+		return "", status.Error(codes.Internal, "internal error: the call has no bearer token")
+	}
+	return portproxy.TokenBinding(bearer), nil
 }
 
 // CheckForwardedAuthorization is portproxy.Options.CheckForwardedAuthorization.

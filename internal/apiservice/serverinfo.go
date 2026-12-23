@@ -71,6 +71,11 @@ const (
 	// policy. Without the name, such an environment gets no policy, and
 	// Substrate denies all its egress.
 	FeatureDefaultEgressPolicy = "default_egress_policy"
+	// FeaturePortCapabilityMint: the server runs with
+	// -port-capability-key-file, thus MintPortCapability is served. It
+	// stays listed while the file holds no key, and the RPC then answers
+	// FailedPrecondition.
+	FeaturePortCapabilityMint = "port_capability_mint"
 )
 
 const substrateModule = "go.ate.dev/substrate"
@@ -110,6 +115,9 @@ func (s *Server) features() []string {
 	}
 	if s.DefaultEgressPolicy != nil {
 		f = append(f, FeatureDefaultEgressPolicy)
+	}
+	if s.PortCapabilityKeys != nil {
+		f = append(f, FeaturePortCapabilityMint)
 	}
 	return f
 }

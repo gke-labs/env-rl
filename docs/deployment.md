@@ -927,10 +927,10 @@ A deployment made without `ate-env manifest` mounts the file itself (as a direct
 ## 10. Optional: mTLS, OIDC and named-token callers
 
 By default each caller presents the one static token, and the policy sees it as `token:static`.
-Named tokens (below) give each caller a token of its own without certificates or an issuer. Two
-manifest flags give callers principals of their own. Each needs `--api-authz-policy-file` (section 9):
-without a policy, each such caller could use every atespace, and the command fails with no output.
-Neither works with `--insecure-no-auth`.
+Named tokens (below) give each caller a token of its own without certificates or an issuer. The mTLS
+and OIDC manifest flags below give callers principals of their own, and each needs
+`--api-authz-policy-file` (section 9): without a policy, each such caller could use every atespace,
+and the command fails with no output. Neither works with `--insecure-no-auth`.
 
 **Pod identity certificates (mTLS).** `--api-client-ca=podidentity` projects the live
 `podidentity.podcert.ate.dev/identity` ClusterTrustBundle at
@@ -1035,9 +1035,61 @@ Generate each token with `openssl rand -base64 24`. Mount the file from a Secret
 without `subPath`, so an update reaches the pod: removing a line revokes that token at the next
 request. A writer must replace the file atomically (as a Secret swap does) and must not write it in
 place: a partial write can load a prefix of a token, and an in-place write with the same size and
-modification time is missed. Port capabilities stay keyed with the static token, so a named caller
-sends its token in `X-Env-Authorization` instead. `ate-env manifest` does not render the flag yet
-(`CA-50` of [the caller-auth criteria](plans/caller-auth/acceptance-criteria.md)).
+modification time is missed. A `v1` port capability stays keyed with the static token, so a named
+caller sends its token in `X-Env-Authorization` instead.
+
+`ate-env manifest --auth-tokens-secret <name>` mounts key `tokens` of that Secret this way and
+passes `-auth-tokens-file`. It works next to `--auth-token-secret` and fails with
+`--insecure-no-auth`. The pod does not start until the Secret and its key `tokens` exist. Create
+the Secret from the file, update it the same way, and name it in the manifest:
+
+```bash
+kubectl -n ate-env create secret generic ate-env-api-tokens --from-file=tokens=tokens.txt \
+  --dry-run=client -o yaml | kubectl apply -f -
+ate-env manifest --auth-tokens-secret ate-env-api-tokens ... | kubectl apply -f -
+```
+
+**Port capability keys.** `ate-env-api -port-capability-key-file` holds the keys of `v2` port
+capabilities, which carry the caller's principal ([port-proxy.md](./port-proxy.md)): the first key
+signs and each key verifies. `ate-env manifest port-capability-secret` prints a Secret whose
+`keys.yaml` holds one new key of 32 random bytes. `ate-env manifest --api-port-capability-secret`
+mounts key `keys.yaml` of that Secret read-only as a directory without `subPath`, so an edit
+reaches the pod, and passes `-port-capability-key-file`. It fails with `--insecure-no-auth`. The
+pod does not start until the Secret and its key `keys.yaml` exist. `--api-image` must have the
+server flag (#327 or later): an older image exits on the unknown flag. Create the Secret once, in
+the deployment's `--namespace`, since each run prints a new key:
+
+```bash
+ate-env manifest port-capability-secret | kubectl create -f -
+ate-env manifest --api-port-capability-secret ate-env-api-port-capability ... | kubectl apply -f -
+```
+
+Every replica mounts the same Secret, and the kubelet updates each pod's copy within its sync
+period. Rotate a key with three edits of `keys.yaml`, each after the kubelet synced the last:
+
+1. Append the `- id: ... secret: ...` entry of a new `ate-env manifest port-capability-secret` run.
+   Every replica verifies with it.
+2. Move it first. Replicas sign with it.
+3. After the longest capability TTL in use, remove the old key. Its capabilities then get `401`.
+
+Each edit reads the file out of the Secret and writes it back:
+
+```bash
+kubectl -n ate-env get secret ate-env-api-port-capability -o jsonpath='{.data.keys\.yaml}' \
+  | base64 -d > keys.yaml
+# edit keys.yaml
+kubectl -n ate-env create secret generic ate-env-api-port-capability --from-file=keys.yaml \
+  --dry-run=client -o yaml | kubectl apply -f -
+rm -f keys.yaml
+```
+
+Delete the local `keys.yaml` file after `kubectl apply` finishes. Restrict Kubernetes RBAC `get` on
+Secrets in `ate-env-api`'s namespace: a reader of this Secret can sign a `v2` capability for any
+principal on port-proxy WebSocket upgrades, and in an mTLS-only or OIDC-only deployment it is the
+only shared secret. Once a replica reads the file without a key, each capability that key signed
+gets `401` there. Remove a leaked key at once without waiting for step 3's TTL window. To revoke
+every capability at once, replace the only key with a new one, or leave `keys: []`, which refuses
+every `v2` capability until a key is added.
 
 ## Upgrading a live deployment
 

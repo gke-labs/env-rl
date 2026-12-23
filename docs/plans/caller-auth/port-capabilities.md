@@ -4,7 +4,8 @@ Status: proposal against `main` at `ca74b24f` and Substrate `v1.1.0`. Part 3 of 
 [caller-auth plan](./README.md). It answers open question 3 of
 [authentication.md](./authentication.md#open-questions). Rows `CA-60` to `CA-78` of
 [acceptance-criteria.md](./acceptance-criteria.md). Decisions `CA-T` to `CA-Z` are proposals until
-the review. No pull request is implemented. Issue: #44, the item "Per-principal port capabilities".
+the review. P1 is implemented by #327, P2 by #329 and P4 by #328. Issue: #44, the item
+"Per-principal port capabilities".
 
 ## Goal
 
@@ -87,10 +88,10 @@ the review. No pull request is implemented. Issue: #44, the item "Per-principal 
   ([authz.go:528-531](../../../internal/apiservice/authz.go#L528-L531), `CA-8`).
 - `GetServerInfo` lists optional features that clients check
   ([serverinfo.go:33-41](../../../internal/apiservice/serverinfo.go#L33-L41)).
-- Named static tokens (`-auth-tokens-file`, #224, rows `CA-44` to `CA-49`; `CA-50` for the manifest
-  remains open) give each named caller a `token:<name>` principal. #224 leaves capabilities keyed
-  with the static token and authorized as `token:static` (`CA-49`). This plan's `token:<name>` row
-  (`CA-71`) builds on it.
+- Named static tokens (`-auth-tokens-file`, #224, rows `CA-44` to `CA-49`; the manifest's
+  `--auth-tokens-secret` in #326, `CA-50`) give each named caller a `token:<name>` principal. #224
+  leaves capabilities keyed with the static token and authorized as `token:static` (`CA-49`). This
+  plan's `token:<name>` row (`CA-71`) builds on it.
 
 ## Design
 

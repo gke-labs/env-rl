@@ -85,7 +85,7 @@ func TestCA44NamedTokensFileValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("valid file: %v", err)
 	}
-	auth := apiservice.NewAuthenticator(nil, named, false, nil)
+	auth := apiservice.NewAuthenticator(nil, named, false, nil, nil)
 	for token, want := range map[string]string{aliceToken: "token:alice", bobToken: "token:bob", strings.Repeat("A", 16) + "==": "token:c"} {
 		if got, err := principalOf(auth, token); err != nil || got != want {
 			t.Errorf("principal of a token of %s = %q, %v", want, got, err)
@@ -153,11 +153,11 @@ func TestCA45NamedTokenWithStaticToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	staticOnly := apiservice.NewAuthenticator(static, nil, false, nil)
+	staticOnly := apiservice.NewAuthenticator(static, nil, false, nil, nil)
 	_, wrongStatic := principalOf(staticOnly, "nope")
 	for name, auth := range map[string]*apiservice.Authenticator{
-		"named only":       apiservice.NewAuthenticator(nil, named, false, nil),
-		"static and named": apiservice.NewAuthenticator(static, named, false, nil),
+		"named only":       apiservice.NewAuthenticator(nil, named, false, nil, nil),
+		"static and named": apiservice.NewAuthenticator(static, named, false, nil, nil),
 	} {
 		if !auth.Enabled() {
 			t.Errorf("%s: Enabled = false", name)
@@ -174,7 +174,7 @@ func TestCA45NamedTokenWithStaticToken(t *testing.T) {
 			}
 		}
 	}
-	both := apiservice.NewAuthenticator(static, named, false, nil)
+	both := apiservice.NewAuthenticator(static, named, false, nil, nil)
 	if got, err := principalOf(both, "static-token-value"); err != nil || got != apiservice.PrincipalStaticToken {
 		t.Errorf("static token = %q, %v; want token:static", got, err)
 	}
@@ -190,7 +190,7 @@ func TestCA46NamedTokensReload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	auth := apiservice.NewAuthenticator(nil, named, false, nil)
+	auth := apiservice.NewAuthenticator(nil, named, false, nil, nil)
 	if got, err := principalOf(auth, aliceToken); err != nil || got != "token:alice" {
 		t.Fatalf("alice before the change = %q, %v", got, err)
 	}
@@ -233,7 +233,7 @@ func TestCA46BadReloadKeepsLastGood(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	auth := apiservice.NewAuthenticator(nil, named, false, nil)
+	auth := apiservice.NewAuthenticator(nil, named, false, nil, nil)
 	keeps := func(what string) {
 		t.Helper()
 		if got, err := principalOf(auth, aliceToken); err != nil || got != "token:alice" {
@@ -351,13 +351,13 @@ func TestCA49CapabilityNotKeyedWithNamedToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	exp := time.Now().Add(time.Minute)
-	both := apiservice.NewAuthenticator(static, named, false, nil)
+	both := apiservice.NewAuthenticator(static, named, false, nil, nil)
 	if got, err := both.CheckCapability(portproxy.Capability("static-token-value", "ate-env", "env1", 8000, exp), "ate-env", "env1", 8000); err != nil || got != apiservice.PrincipalStaticToken {
 		t.Errorf("a capability keyed with the static token = %q, %v; want token:static", got, err)
 	}
 	for name, auth := range map[string]*apiservice.Authenticator{
 		"static and named": both,
-		"named only":       apiservice.NewAuthenticator(nil, named, false, nil),
+		"named only":       apiservice.NewAuthenticator(nil, named, false, nil, nil),
 	} {
 		if _, err := auth.CheckCapability(portproxy.Capability(aliceToken, "ate-env", "env1", 8000, exp), "ate-env", "env1", 8000); status.Code(err) != codes.Unauthenticated {
 			t.Errorf("%s: a capability keyed with a named token: %v, want Unauthenticated", name, err)

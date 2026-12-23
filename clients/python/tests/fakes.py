@@ -362,10 +362,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         environment = await self._lookup(request, context)
         stored = self.egress_policies.get((environment.atespace, environment.id))
         if stored is None:
-            await context.abort(
-                grpc.StatusCode.NOT_FOUND,
-                f'environment "{request.id}" has no egress policy',
-            )
+            stored = env_pb2.EgressPolicy()
         return env_pb2.GetEnvironmentEgressPolicyResponse(egress_policy=stored)
 
     async def CheckEnvironmentEgress(self, request, context):

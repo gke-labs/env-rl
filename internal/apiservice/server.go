@@ -125,6 +125,15 @@ type Server struct {
 	// is not implied: list it to serve requests that name no atespace. The
 	// -list-environments-atespaces flag sets it.
 	ListEnvironmentsAtespaces []string
+	// PortProxyAtespaces, when set, are the only atespaces whose
+	// environments the port proxy forwards to. MintPortCapability refuses
+	// another (CA-72). Empty means any atespace. The -port-proxy-atespaces
+	// flag sets it.
+	PortProxyAtespaces []string
+	// PortCapabilityKeys sign the capabilities of MintPortCapability. Nil,
+	// the default, refuses the RPC (CA-68). The -port-capability-key-file
+	// flag sets it.
+	PortCapabilityKeys *PortCapabilityKeys
 	// RouterTLS, when set, is the client TLS configuration for the router's
 	// listeners (see internal/routertls); nil dials them in plaintext.
 	RouterTLS *tls.Config
@@ -336,12 +345,17 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 	// actor, and Substrate deletes its policy with it.
 	// A request's policy replaces the server's default and is never merged
 	// with it, also when it has no rules (EG-21).
+	// Skip CreateActorEgressPolicy when the resolved policy has no rules:
+	// Substrate denies all egress when an actor has no policy row (and
+	// golden-snapshot restores do not inherit golden_egress_policy, EG-E),
+	// and GetEnvironmentEgressPolicy returns an empty deny-all policy for
+	// existing actors with no stored row.
 	p := req.GetEgressPolicy()
 	serverDefault := p == nil
 	if serverDefault {
 		p = s.DefaultEgressPolicy
 	}
-	if p != nil {
+	if p != nil && len(p.GetRules()) > 0 {
 		if err := s.writeCreateEgressPolicy(ctx, atespace, actor, p, serverDefault); err != nil {
 			return nil, err
 		}

@@ -226,8 +226,8 @@ bob: 9fT.k2LmQx8sZ0aWe7_Rg6
   `Authorization`. A capability per principal belongs to the port-capabilities plan.
 - **Spans.** `enduser.id` carries `token:<name>`, never the token (`CA-45`, `CA-37`).
 - **Manifest.** As A3a and A7 follow their server flags, `ate-env manifest --auth-tokens-secret`
-  follows in its own pull request (`CA-50`). It mounts key `tokens` of the Secret as a directory and
-  passes `-auth-tokens-file`.
+  renders it (`CA-50`, #326). It mounts key `tokens` of the Secret as a directory and passes
+  `-auth-tokens-file`.
 
 ### Clients
 

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import FrozenInstanceError
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 
 import grpc.aio
@@ -35,6 +35,7 @@ from ate_env_rl import (
     HttpsRule,
     InvalidArgumentError,
     NotFoundError,
+    PortCapability,
     Ports,
     PullCheckResult,
     PullCheckStatus,
@@ -267,6 +268,58 @@ async def test_server_info_unimplemented_on_an_older_server():
     finally:
         await client.close()
         await server.stop(None)
+
+
+async def test_mint_port_capability_sends_the_rpc():
+    """mint_port_capability sends the id, atespace, port and ttl as given,
+    returns the capability and its expiry, and maps FAILED_PRECONDITION."""
+    requests: list[env_pb2.MintPortCapabilityRequest] = []
+
+    class Mint(env_pb2_grpc.EnvironmentServiceServicer):
+        async def MintPortCapability(self, request, context):
+            requests.append(request)
+            if request.port == 9:
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "needs -port-capability-key-file",
+                )
+            resp = env_pb2.MintPortCapabilityResponse(capability="v2.1.k1.cA.00")
+            resp.expire_time.FromSeconds(1_900_000_000)
+            return resp
+
+    server = grpc.aio.server()
+    env_pb2_grpc.add_EnvironmentServiceServicer_to_server(Mint(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    client = Client(f"127.0.0.1:{port}")
+    try:
+        got = await client.mint_port_capability("env1", 8000)
+        assert got == PortCapability(
+            capability="v2.1.k1.cA.00",
+            expire_time=datetime.fromtimestamp(1_900_000_000, tz=timezone.utc),
+        )
+        await client.mint_port_capability("env1", 8001, atespace="team-a", ttl=1.5)
+        await client.mint_port_capability("env1", 8002, ttl=timedelta(minutes=2))
+        with pytest.raises(FailedPreconditionError):
+            await client.mint_port_capability("env1", 9)
+    finally:
+        await client.close()
+        await server.stop(None)
+    assert [(r.id, r.atespace, r.port) for r in requests] == [
+        ("env1", "ate-env", 8000),
+        ("env1", "team-a", 8001),
+        ("env1", "ate-env", 8002),
+        ("env1", "ate-env", 9),
+    ]
+    assert not requests[0].HasField("time_to_live")
+    assert (requests[1].time_to_live.seconds, requests[1].time_to_live.nanos) == (
+        1,
+        500_000_000,
+    )
+    assert (requests[2].time_to_live.seconds, requests[2].time_to_live.nanos) == (
+        120,
+        0,
+    )
 
 
 async def test_env_factory_makes_no_rpc(fake_stack):
@@ -599,8 +652,9 @@ async def test_eg16_egress_policy(fake_stack):
     with pytest.raises(NotFoundError):
         await client.set_egress_policy("absent", EgressPolicy())
     await client.create("plain")
+    assert await client.get_egress_policy("plain") == EgressPolicy()
     with pytest.raises(NotFoundError):
-        await client.get_egress_policy("plain")
+        await client.get_egress_policy("absent")
 
 
 async def test_eg46_check_egress(fake_stack):

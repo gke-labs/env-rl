@@ -590,11 +590,13 @@ class SandboxHandle:
         return await self.runtime.set_egress_policy_async(policy, wait=wait, timeout=timeout)
 
     def get_egress_policy(self) -> EgressPolicy:
-        """Return the stored egress policy of this sandbox's environment.
+        """Return the egress policy of this sandbox's environment.
 
-        Raises the client's errors (``NotFoundError`` for an environment with
-        no policy), and ``NotImplementedError`` on a runtime without egress
-        support.
+        An existing environment with no stored policy row returns an empty
+        deny-all ``EgressPolicy``. Raises the client's errors (``NotFoundError``
+        for an unknown environment, or against a server predating #289 when no
+        policy is stored), and ``NotImplementedError`` on a runtime without
+        egress support.
         """
         return self.runtime.get_egress_policy()
 
