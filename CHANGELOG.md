@@ -1730,9 +1730,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 - `ate-env-guest`: the stop of a sidecar no longer waits the 5 s grace and then sends `SIGKILL` when
   the only processes left in the sidecar's process group are zombies. On Linux, signal 0 still
   reaches such a group. It exists when the guest is not PID 1 and PID 1 does not reap, as in a
-  container without an init. The guest now reads the members from `/proc` and counts a group of
-  zombies as exited. Each restart of a sidecar and the shutdown took 5 s more there, and
-  `TestRunSidecarRestartsAndStopsWithContext` failed (#320).
+  container without an init. The guest now reads the members from `/proc` (and `/proc/<pid>/task`
+  when a thread-group leader is dead, so a process with a live worker thread still counts as alive)
+  and counts a group of zombies as exited. Each restart of a sidecar and the shutdown took 5 s more
+  there, and `TestRunSidecarRestartsAndStopsWithContext` failed (#320, #336).
 - `ate-env-rl` (`SubstrateBackendDriver`): cancelling `_delete_unpooled_after_teardown` or
   `_delete_abandoned` with `torn_down=True` while awaiting TTL removal in two-loop mode now drops
   TTL renewal immediately via `remove_nowait` so an abandoned actor cannot keep renewing if no

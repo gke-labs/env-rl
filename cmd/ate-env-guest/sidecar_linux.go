@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"syscall"
 )
@@ -33,41 +34,47 @@ import (
 // descendant of a sidecar is reparented to PID 1 and stays a zombie in the
 // group. Such a group holds no pipe, port or lock, and no signal changes it.
 //
-// A member that disappears during the scan is not alive. When /proc cannot be
-// read, or shows no member of a group that signal 0 still reaches, the result
-// is true: the scan must not report a group dead that may be alive.
+// A thread-group leader whose main thread exited (for example with
+// pthread_exit) reports state Z while other threads in the process still run,
+// so a dead leader also has its /proc/<pid>/task entries scanned. A member or
+// task that disappears during the scan is treated as gone. When /proc cannot
+// be read, or shows no confirmed member of a group that signal 0 still
+// reaches, the result is true: the scan must not report a group dead that may
+// be alive.
 func groupHasLiveMember(pgid int) (bool, error) {
-	dir, err := os.Open("/proc")
-	if err != nil {
-		return true, err
-	}
-	names, err := dir.Readdirnames(-1)
-	dir.Close()
+	return groupHasLiveMemberIn("/proc", pgid)
+}
+
+func groupHasLiveMemberIn(procRoot string, pgid int) (bool, error) {
+	names, err := readDirNames(procRoot)
 	if err != nil {
 		return true, err
 	}
 	members := 0
 	for _, name := range names {
-		if _, err := strconv.Atoi(name); err != nil {
+		if pid, err := strconv.Atoi(name); err != nil || pid <= 0 {
 			continue // not a process directory
 		}
-		stat, err := os.ReadFile("/proc/" + name + "/stat")
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
-			continue // exited during the scan
-		}
+		procDir := filepath.Join(procRoot, name)
+		state, pgrp, ok, err := readProcStat(filepath.Join(procDir, "stat"))
 		if err != nil {
 			return true, err
 		}
-		state, pgrp, err := parseProcStat(stat)
-		if err != nil {
-			return true, fmt.Errorf("/proc/%s/stat: %w", name, err)
-		}
-		if pgrp != pgid {
+		if !ok || pgrp != pgid {
 			continue
 		}
-		members++
-		if state != 'Z' && state != 'X' && state != 'x' {
+		if !isDeadProcState(state) {
 			return true, nil
+		}
+		live, seen, err := procHasLiveTask(filepath.Join(procDir, "task"), name, pgid)
+		if err != nil {
+			return true, err
+		}
+		if live {
+			return true, nil
+		}
+		if seen {
+			members++
 		}
 	}
 	if members == 0 {
@@ -76,6 +83,78 @@ func groupHasLiveMember(pgid int) (bool, error) {
 		return !errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH), nil
 	}
 	return false, nil
+}
+
+// procHasLiveTask scans a process's /proc/<pid>/task directory for any thread
+// in pgid that is still alive. It reads the leader's task entry after the
+// other tasks, in case another thread called execve and replaced the leader
+// during the scan. seen reports whether at least one task in pgid was read, so
+// a process reaped mid-scan does not count as a confirmed zombie.
+func procHasLiveTask(taskDir, leader string, pgid int) (live, seen bool, err error) {
+	names, err := readDirNames(taskDir)
+	if isProcGone(err) {
+		return false, false, nil // reaped during the scan
+	}
+	if err != nil {
+		return true, false, err
+	}
+	check := func(name string) (bool, error) {
+		state, pgrp, ok, err := readProcStat(filepath.Join(taskDir, name, "stat"))
+		if err != nil {
+			return true, err
+		}
+		if !ok || pgrp != pgid {
+			return false, nil
+		}
+		seen = true
+		return !isDeadProcState(state), nil
+	}
+	for _, name := range names {
+		if name == leader {
+			continue // read last to catch a non-leader execve replacing it
+		}
+		if tid, err := strconv.Atoi(name); err != nil || tid <= 0 {
+			continue // not a task directory
+		}
+		if live, err := check(name); live || err != nil {
+			return live, seen, err
+		}
+	}
+	live, err = check(leader)
+	return live, seen, err
+}
+
+func readDirNames(path string) ([]string, error) {
+	dir, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	names, err := dir.Readdirnames(-1)
+	dir.Close()
+	return names, err
+}
+
+func readProcStat(path string) (state byte, pgrp int, ok bool, err error) {
+	stat, err := os.ReadFile(path)
+	if isProcGone(err) {
+		return 0, 0, false, nil // exited during the scan
+	}
+	if err != nil {
+		return 0, 0, false, err
+	}
+	state, pgrp, err = parseProcStat(stat)
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("%s: %w", path, err)
+	}
+	return state, pgrp, true, nil
+}
+
+func isProcGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
+
+func isDeadProcState(state byte) bool {
+	return state == 'Z' || state == 'X' || state == 'x'
 }
 
 // parseProcStat returns the state and the process group of a /proc/<pid>/stat

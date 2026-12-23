@@ -138,10 +138,14 @@ func runSidecar(ctx context.Context, argv, env []string, logf func(string, ...an
 // step is logged so a shutdown or a restart can be followed in the guest log.
 // A group that is already gone (ESRCH) or that holds only zombies is success.
 func stopGroup(name string, pid int, grace time.Duration, logf func(string, ...any)) {
+	stopGroupWith(name, pid, grace, groupAlive, logf)
+}
+
+func stopGroupWith(name string, pid int, grace time.Duration, checkAlive func(int) (bool, error), logf func(string, ...any)) {
 	// A failed member scan is logged once. The check runs each 20 ms.
 	scanFailed := false
 	alive := func() bool {
-		ok, err := groupAlive(pid)
+		ok, err := checkAlive(pid)
 		if err != nil && !scanFailed {
 			scanFailed = true
 			logf("sidecar %s: cannot read the members of process group %d, treating it as alive while signal 0 reaches it: %v", name, pid, err)

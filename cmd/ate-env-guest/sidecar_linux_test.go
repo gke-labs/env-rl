@@ -17,14 +17,51 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
+
+// zombieLeaderEnv makes the test binary exit only its thread-group leader in
+// init while a second OS thread stays asleep, so a test can observe a real
+// process whose /proc/<pid>/stat reports Z with a live thread in task/.
+const zombieLeaderEnv = "ATE_ENV_GUEST_TEST_ZOMBIE_LEADER"
+
+func init() {
+	if os.Getenv(zombieLeaderEnv) != "1" {
+		return
+	}
+	// Go runs init on the main goroutine, locked to the initial OS thread.
+	runtime.LockOSThread()
+	if syscall.Gettid() != os.Getpid() {
+		fmt.Fprintf(os.Stderr, "init tid %d != pid %d\n", syscall.Gettid(), os.Getpid())
+		os.Exit(2)
+	}
+	ready := make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		close(ready)
+		ts := syscall.Timespec{Sec: 60}
+		for {
+			if err := syscall.Nanosleep(&ts, &ts); err != syscall.EINTR {
+				os.Exit(0)
+			}
+		}
+	}()
+	<-ready
+	// Exit only this thread, leaving the worker thread alive. Syscall notifies
+	// the Go runtime first so the scheduler can reclaim this thread's P.
+	_, _, _ = syscall.Syscall(syscall.SYS_EXIT, 0, 0, 0)
+	os.Exit(3)
+}
 
 func TestParseProcStat(t *testing.T) {
 	for _, tc := range []struct {
@@ -126,5 +163,278 @@ func TestGroupAliveSeesLiveMemberBehindZombieLeader(t *testing.T) {
 	alive, err := groupAlive(pid)
 	if err != nil || !alive {
 		t.Fatalf("groupAlive = %v, %v for a group with a running sleep, want true", alive, err)
+	}
+}
+
+// A zombie thread-group leader does not hide a worker thread that still runs
+// in the same process (#320, #336).
+func TestGroupAliveSeesLiveThreadBehindZombieLeader(t *testing.T) {
+	var stderr bytes.Buffer
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), zombieLeaderEnv+"=1")
+	cmd.Stderr = &stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	reaped := false
+	var waitErr error
+	waitChild := func() error {
+		if reaped {
+			return waitErr
+		}
+		reaped = true
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+		waitErr = cmd.Wait()
+		return waitErr
+	}
+	defer func() { _ = waitChild() }()
+	waitProcState(t, pid, 'Z')
+
+	alive, err := groupAlive(pid)
+	if err != nil || !alive {
+		_ = waitChild()
+		t.Fatalf("groupAlive = %v, %v for a zombie leader with a live thread, want true (stderr: %s)", alive, err, stderr.String())
+	}
+
+	var lines []string
+	start := time.Now()
+	stopGroup("zleader", pid, sidecarStopGrace, func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	})
+	if took := time.Since(start); took >= sidecarStopGrace-time.Second {
+		t.Errorf("stopGroup took %s on a zombie-leader process, want under %s", took, sidecarStopGrace-time.Second)
+	}
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "SIGTERM to process group") || !strings.Contains(joined, "exited after SIGTERM") {
+		t.Errorf("stopGroup logged %q, want SIGTERM and exited after SIGTERM", lines)
+	}
+	if strings.Contains(joined, "already exited") || strings.Contains(joined, "SIGKILL") {
+		t.Errorf("stopGroup logged %q, want neither already exited nor SIGKILL", lines)
+	}
+	if alive, err := groupAlive(pid); err != nil || alive {
+		t.Errorf("groupAlive after stopGroup = %v, %v, want false, nil", alive, err)
+	}
+	err = waitChild()
+	if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); !ok || ws.Signal() != syscall.SIGTERM {
+		t.Errorf("child exit = %v (state %v), want killed by SIGTERM", err, cmd.ProcessState)
+	}
+	if t.Failed() {
+		t.Logf("child stderr: %s", stderr.String())
+	}
+}
+
+func TestGroupHasLiveMemberInTasks(t *testing.T) {
+	// Keep one real unreaped zombie group so the members == 0 fallback has a
+	// pgid that signal 0 still reaches.
+	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pgid := cmd.Process.Pid
+	defer cmd.Wait()
+	waitProcState(t, pgid, 'Z')
+
+	writeFile := func(t *testing.T, root, rel, content string) {
+		t.Helper()
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	statLine := func(tid int, state byte, grp int) string {
+		return fmt.Sprintf("%d (worker) %c 1 %d %d 0 -1 0\n", tid, state, grp, grp)
+	}
+
+	cases := []struct {
+		name      string
+		files     map[string]string
+		wantAlive bool
+		wantErr   string
+	}{
+		{
+			name: "zombie leader with live task",
+			files: map[string]string{
+				"100/stat":          statLine(100, 'Z', pgid),
+				"100/task/100/stat": statLine(100, 'Z', pgid),
+				"100/task/101/stat": statLine(101, 'S', pgid),
+			},
+			wantAlive: true,
+		},
+		{
+			name: "zombie leader with only dead tasks and ignored entries",
+			files: map[string]string{
+				"self/stat":           "not a pid",
+				"0/stat":              "not a pid",
+				"-1/stat":             "not a pid",
+				"100/stat":            statLine(100, 'Z', pgid),
+				"100/task/note":       "not a tid",
+				"100/task/0/stat":     "not a tid",
+				"100/task/-1/stat":    "not a tid",
+				"100/task/100/stat":   statLine(100, 'Z', pgid),
+				"100/task/101/stat":   statLine(101, 'X', pgid),
+				"100/task/102/stat":   statLine(102, 'x', pgid),
+				"100/task/103/stat":   statLine(103, 'R', pgid+1),
+				"100/task/104/unused": "stat vanished mid-scan",
+			},
+			wantAlive: false,
+		},
+		{
+			name: "zombie leader replaced by execve in task entry",
+			files: map[string]string{
+				"100/stat":          statLine(100, 'Z', pgid),
+				"100/task/100/stat": statLine(100, 'R', pgid),
+			},
+			wantAlive: true,
+		},
+		{
+			name: "missing task directory falls back to signal 0",
+			files: map[string]string{
+				"100/stat": statLine(100, 'Z', pgid),
+			},
+			wantAlive: true,
+		},
+		{
+			name: "all-vanished task directory falls back to signal 0",
+			files: map[string]string{
+				"100/stat":            statLine(100, 'Z', pgid),
+				"100/task/100/unused": "stat vanished mid-scan",
+			},
+			wantAlive: true,
+		},
+		{
+			name: "unreadable process stat fails alive",
+			files: map[string]string{
+				"100/stat/nested": "stat is a directory",
+			},
+			wantAlive: true,
+			wantErr:   "100/stat",
+		},
+		{
+			name: "unreadable task directory fails alive",
+			files: map[string]string{
+				"100/stat": statLine(100, 'Z', pgid),
+				"100/task": "not a directory",
+			},
+			wantAlive: true,
+			wantErr:   "100/task",
+		},
+		{
+			name: "malformed task stat fails alive",
+			files: map[string]string{
+				"100/stat":          statLine(100, 'Z', pgid),
+				"100/task/100/stat": statLine(100, 'Z', pgid),
+				"100/task/101/stat": "101 broken",
+			},
+			wantAlive: true,
+			wantErr:   "100/task/101/stat",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for rel, content := range tc.files {
+				writeFile(t, root, rel, content)
+			}
+			alive, err := groupHasLiveMemberIn(root, pgid)
+			if alive != tc.wantAlive {
+				t.Errorf("alive = %v, want %v (err: %v)", alive, tc.wantAlive, err)
+			}
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Errorf("unexpected error: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("err = %v, want error containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// stopGroup returns before grace when SIGTERM turns a live member into an
+// unreaped zombie (#320, #336).
+func TestStopGroupReturnsWhenSigtermLeavesZombie(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", "exec sleep 60")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	defer cmd.Wait()
+	defer syscall.Kill(-pid, syscall.SIGKILL)
+	waitProcState(t, pid, 'S')
+
+	var lines []string
+	start := time.Now()
+	stopGroup("sleep", pid, sidecarStopGrace, func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	})
+	if took := time.Since(start); took >= sidecarStopGrace-time.Second {
+		t.Errorf("stopGroup took %s, want under %s", took, sidecarStopGrace-time.Second)
+	}
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "SIGTERM to process group") || !strings.Contains(joined, "exited after SIGTERM") {
+		t.Errorf("stopGroup logged %q, want SIGTERM and exited after SIGTERM", lines)
+	}
+	if strings.Contains(joined, "SIGKILL") {
+		t.Errorf("stopGroup logged %q, want no SIGKILL", lines)
+	}
+	if err := syscall.Kill(-pid, 0); err != nil {
+		t.Errorf("kill(-%d, 0) = %v, want unreaped zombie group to stay reachable", pid, err)
+	}
+	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		t.Fatalf("reading /proc/%d/stat: %v", pid, err)
+	}
+	if state, _, err := parseProcStat(stat); err != nil || state != 'Z' {
+		t.Errorf("state after stopGroup = %c (%v), want Z", state, err)
+	}
+}
+
+// stopGroup logs a failed member scan once across repeated polls and treats
+// the group as alive until grace ends (#320, #336).
+func TestStopGroupLogsScanErrorOnce(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	defer cmd.Wait()
+	waitProcState(t, pid, 'Z')
+
+	missing := filepath.Join(t.TempDir(), "no-proc")
+	calls := 0
+	check := func(pgid int) (bool, error) {
+		calls++
+		return groupHasLiveMemberIn(missing, pgid)
+	}
+	var lines []string
+	stopGroupWith("sh", pid, 80*time.Millisecond, check, func(format string, args ...any) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	})
+	if calls < 2 {
+		t.Fatalf("check called %d times, want at least 2", calls)
+	}
+	scanErrs := 0
+	for _, line := range lines {
+		if strings.Contains(line, "cannot read the members of process group") {
+			scanErrs++
+			if !strings.Contains(line, missing) {
+				t.Errorf("scan error line %q does not name %q", line, missing)
+			}
+		}
+	}
+	if scanErrs != 1 {
+		t.Errorf("logged %d scan errors across %d calls, want 1; lines: %q", scanErrs, calls, lines)
+	}
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "SIGTERM to process group") || !strings.Contains(joined, "SIGKILL") {
+		t.Errorf("stopGroup logged %q, want SIGTERM and SIGKILL after grace", lines)
 	}
 }
