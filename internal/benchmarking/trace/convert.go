@@ -664,11 +664,18 @@ func splitShellClauses(script string) []string {
 
 // tarCreateArchive returns the archive path of a shell clause that only
 // creates a tar archive with short options, such as
-// `tar -C / -czf /tmp/a.tar.gz dir`. It refuses a clause with another tar
-// mode, a long option, a pipe, a redirection of a file descriptor, or a
-// substitution, so the caller treats that clause as before.
+// `tar -C / -czf /tmp/a.tar.gz dir` or `tar -czf/tmp/a.tar.gz dir`. It
+// accepts only -c, one -f, -C, and the no-argument flags z, j, J, a, Z, v, h,
+// p, P, and S, including old-style options without a leading dash in the first
+// argument. It strips one matching pair of quotes around a non-dash argument
+// or a -C/-f value, and refuses any remaining quote (including quoted
+// arguments split on whitespace). It also refuses any other option (including
+// other tar modes, long options, and --), an empty option bundle (such as a
+// bare - or an empty first argument), a duplicate -f, a missing option
+// argument, and any clause containing |, &, `, $, (, ), <, >, \, #, {, or },
+// so the caller treats that clause as before.
 func tarCreateArchive(clause string) (string, bool) {
-	if strings.ContainsAny(clause, "|&`$()") {
+	if strings.ContainsAny(clause, "|&`$()<>\\#{}") {
 		return "", false
 	}
 	fields := strings.Fields(clause)
@@ -676,25 +683,60 @@ func tarCreateArchive(clause string) (string, bool) {
 		return "", false
 	}
 	create := false
+	seenFile := false
 	archive := ""
 	for i := 1; i < len(fields); i++ {
 		arg := fields[i]
+		if !strings.HasPrefix(arg, "-") {
+			var ok bool
+			arg, ok = unquoteTarArg(arg)
+			if !ok {
+				return "", false
+			}
+		}
 		if strings.HasPrefix(arg, "--") {
 			return "", false
 		}
-		if i > 1 && !strings.HasPrefix(arg, "-") {
-			continue // An operand, or the argument of an option such as -C.
+		dashed := strings.HasPrefix(arg, "-")
+		if i > 1 && !dashed {
+			continue // An operand.
 		}
 		bundle := strings.TrimPrefix(arg, "-")
-		if strings.ContainsAny(bundle, "xrutdA") {
+		if len(bundle) == 0 {
 			return "", false
 		}
-		if strings.Contains(bundle, "c") {
-			create = true
-		}
-		if strings.HasSuffix(bundle, "f") && i+1 < len(fields) {
-			i++
-			archive = strings.Trim(fields[i], `'"`)
+		for j := 0; j < len(bundle); j++ {
+			opt := bundle[j]
+			switch opt {
+			case 'c':
+				create = true
+			case 'z', 'j', 'J', 'a', 'Z', 'v', 'h', 'p', 'P', 'S':
+			case 'C', 'f':
+				var raw string
+				if dashed && j+1 < len(bundle) {
+					raw = bundle[j+1:]
+					j = len(bundle)
+				} else {
+					if i+1 >= len(fields) {
+						return "", false
+					}
+					i++
+					raw = fields[i]
+				}
+				val, ok := unquoteTarArg(raw)
+				if !ok {
+					return "", false
+				}
+				if opt == 'f' {
+					if seenFile {
+						return "", false
+					}
+					seenFile = true
+					archive = val
+				}
+			default:
+				return "", false
+			}
 		}
 	}
 	if !create || archive == "" || archive == "-" {
@@ -703,8 +745,20 @@ func tarCreateArchive(clause string) (string, bool) {
 	return archive, true
 }
 
-// createdArchives returns the cleaned absolute paths of the archives that the
-// tar create clauses of cmd write.
+// unquoteTarArg strips one matching pair of single or double quotes and
+// refuses any remaining quote, such as a quoted path split on whitespace.
+func unquoteTarArg(raw string) (string, bool) {
+	if len(raw) >= 2 && (raw[0] == '\'' || raw[0] == '"') && raw[len(raw)-1] == raw[0] {
+		raw = raw[1 : len(raw)-1]
+	}
+	if strings.ContainsAny(raw, `'"`) {
+		return "", false
+	}
+	return raw, true
+}
+
+// createdArchives returns the cleaned absolute paths of the archives written
+// by the clauses of cmd that tarCreateArchive accepts.
 func createdArchives(cmd string) []string {
 	var out []string
 	for _, cl := range splitShellClauses(unwrapShellC(cmd)) {
