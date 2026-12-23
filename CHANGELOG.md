@@ -1731,9 +1731,12 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   the only processes left in the sidecar's process group are zombies. On Linux, signal 0 still
   reaches such a group. It exists when the guest is not PID 1 and PID 1 does not reap, as in a
   container without an init. The guest now reads the members from `/proc` (and `/proc/<pid>/task`
-  when a thread-group leader is dead, so a process with a live worker thread still counts as alive)
-  and counts a group of zombies as exited. Each restart of a sidecar and the shutdown took 5 s more
-  there, and `TestRunSidecarRestartsAndStopsWithContext` failed (#320, #336).
+  when a thread-group leader is dead, so a process with a live worker thread still counts as alive),
+  skips processes outside the target group whose `/proc/<pid>/stat` it cannot read because of
+  permissions (for example another user's process under `hidepid=1`), and counts a group of zombies
+  as exited. Unreadable members of the target group still fail alive. Each restart of a sidecar and
+  the shutdown took 5 s more there, and `TestRunSidecarRestartsAndStopsWithContext` failed (#320,
+  #336).
 - `ate-env-rl` (`SubstrateBackendDriver`): cancelling `_delete_unpooled_after_teardown` or
   `_delete_abandoned` with `torn_down=True` while awaiting TTL removal in two-loop mode now drops
   TTL renewal immediately via `remove_nowait` so an abandoned actor cannot keep renewing if no
