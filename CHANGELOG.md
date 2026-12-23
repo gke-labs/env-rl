@@ -661,6 +661,48 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `guest/process`); a process keeps its concurrency slot during the wait. Environments get this with
   a guest image from this release; a golden snapshot keeps the guest it was baked with (`WF-22` to
   `WF-24`, `WF-26`, `WF-27`, #43).
+- `swebench-loader convert-trace -safe-replay-writes` (also on `run -convert-trace`) keeps a command
+  that only creates archives under `/tmp/` with `tar` short options, such as
+  `tar -czf /tmp/r2e_tests.tar.gz /r2e_tests`. It removed that command before and kept the
+  `read_file` of the archive, which a fresh sandbox cannot serve. When it removes a hide command
+  that created an archive, it now removes a later `read_file` of that archive too, until a kept step
+  writes the archive again. The stderr line and `convert-stats.json` report the count as
+  `removed_dependent_reads` (#315).
+- `ate-env-api` (breaking: upgrading from v0.3.0 or v0.2.1): on a `-listen` address that is not
+  loopback, the server exits before it listens without `-tls-cert-file` unless `-insecure-plaintext`
+  is set, and without an authenticator (`-auth-token-file`, `-auth-tokens-file`,
+  `-tls-client-ca-file` or `-oidc-config-file`) unless `-insecure-no-auth` is set. The errors name
+  the flags. They replace the start warnings of v0.3.0. A loopback address needs neither flag. A
+  Deployment from the v0.3.0 `ate-env manifest` already passes the flags it needs. A hand-written
+  deployment that v0.3.0 started with a warning now exits: add `-tls-cert-file` and `-tls-key-file`
+  or `-insecure-plaintext`, and an authenticator or `-insecure-no-auth`. A Deployment from the
+  v0.2.1 `ate-env manifest` has no TLS flag, and the v0.2.1 binary does not know the two flags.
+  Thus, in the same edit that changes only its image, add `-insecure-plaintext` to the `ate-env-api`
+  container's `args`, and also `-insecure-no-auth` if it was deployed with `--insecure-no-auth`.
+  `bench`'s rendered SUT manifest passes both unless `sut.extra_args` sets TLS, an authenticator or
+  the opt-in flag, so a benchmark of an `api_image` older than v0.3.0, which does not know them,
+  exits at start. A fresh `ate-env manifest` renders the flags it needs
+  (docs/plans/caller-auth/authentication.md, `CA-3`, `CA-4`, #44).
+- `ate-env-guest` reports the exit of a process when the process itself has ended, and no longer
+  waits for a child that still holds its stdout or stderr (`server &` with no redirection). Before,
+  `StreamProcessOutput` and `shell` returned only when that child ended or the timeout killed it,
+  and the process kept its concurrency slot until then. Now the guest waits for the output for at
+  most 250 ms after the exit, which covers a short-lived child such as the reader of
+  `exec > >(tee log) 2>&1`. It drops what a child writes to that stdout or stderr later: redirect
+  the output of a background service to a file. Once the exit is reported, the timeout of the
+  command is stopped and `SignalProcess` returns `FailedPrecondition`, so neither kills such a
+  child: run a command that kills it. A PTY process is unchanged. Output that a child carries for
+  longer than the 250 ms is thus missing from a result with exit code 0: the reader of
+  `exec > >(slow-filter)`, or the child of a command that forks and exits (`setsid` as the command).
+  The guest makes that visible. For each stdout or stderr that is still open when it reports the
+  exit, it logs the process ID, the stream and the reason, and with `--enable-metrics` it counts the
+  stream in the new `ate_env_guest_process_output_detached_total{reason}` (`grace`, or `drain_limit`
+  when the last read stopped at 1 MiB). A stream that a background service holds and never writes to
+  counts too. The new `ate-env-guest` flag `--output-exit-grace` sets the 250 ms on a deployed guest
+  (`guest.Config.ProcessOutputExitGrace`, which sets `TrackerConfig.OutputExitGrace` in
+  `guest/process`); a process keeps its concurrency slot during the wait. Environments get this with
+  a guest image from this release; a golden snapshot keeps the guest it was baked with (`WF-22` to
+  `WF-24`, `WF-26`, `WF-27`, #43).
 - `ate-env-rl` (`PreflightWarmer`, `PW-44`) and `ate-env-harbor` (`warm_dataset`, `PW-45`) (#298):
   - `PlacementEntry` and `image_placement.schema.json` gain optional `template` for multi-template
     `(base_template, image)` passes; `GoldenRecord`, `ImageCoverage`, and

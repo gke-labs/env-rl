@@ -908,7 +908,7 @@ func convertTraceCmd(args []string) error {
 		scenarioName     = fs.String("scenario", "", "Scenario name for converted schedule.json.")
 		defaultJob       = fs.String("job", "", "Default job name when trace events omit job.")
 		defaultImage     = fs.String("default-image", "", "Default pinned digest image when trace events omit image.")
-		safeReplayWrites = fs.Bool("safe-replay-writes", false, "Redirect synthetic write_file payloads outside /tmp/ to /tmp/replay-write-<hash>.bin, remove standalone destructive /r2e_tests hide/restore commands (preserving compound commands), and guard the /r2e_tests symlink before run_tests.sh.")
+		safeReplayWrites = fs.Bool("safe-replay-writes", false, "Redirect synthetic write_file payloads outside /tmp/ to /tmp/replay-write-<hash>.bin, remove standalone destructive /r2e_tests hide/restore commands (preserving compound commands and commands that only create an archive under /tmp/) and reads of an archive that a removed command created, and guard the /r2e_tests symlink before run_tests.sh.")
 		paceStartToStart = fs.Bool("pace-start-to-start", false, "Record start-to-start inter-step intervals in Step.Think and enable Trajectory.PaceStartToStart so replay subtracts prior step execution duration.")
 	)
 	fs.Var(&inFlags, "in", "Input trace.jsonl path, directory of *.jsonl shards, or glob (repeatable; or pass positional arguments).")
@@ -949,8 +949,8 @@ func convertTraceCmd(args []string) error {
 		return err
 	}
 	if *safeReplayWrites || conv.Stats.Any() {
-		fmt.Fprintf(os.Stderr, "convert-trace safe-replay stats: redirected_writes=%d removed_destructive_ops=%d kept_compound_r2e_ops=%d guarded_run_tests_ops=%d\n",
-			conv.Stats.RedirectedWrites, conv.Stats.RemovedDestructiveOps, conv.Stats.KeptCompoundR2EOps, conv.Stats.GuardedRunTestsOps)
+		fmt.Fprintf(os.Stderr, "convert-trace safe-replay stats: redirected_writes=%d removed_destructive_ops=%d removed_dependent_reads=%d kept_compound_r2e_ops=%d guarded_run_tests_ops=%d\n",
+			conv.Stats.RedirectedWrites, conv.Stats.RemovedDestructiveOps, conv.Stats.RemovedDependentReads, conv.Stats.KeptCompoundR2EOps, conv.Stats.GuardedRunTestsOps)
 		if conv.Stats.KeptCompoundR2EOps > 0 {
 			locs := make([]string, 0, len(conv.Stats.KeptCompoundOps))
 			for _, op := range conv.Stats.KeptCompoundOps {

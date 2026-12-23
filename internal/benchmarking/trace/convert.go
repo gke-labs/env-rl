@@ -53,9 +53,10 @@ type ConvertOptions struct {
 	EnvInstances      map[string]string
 	// SafeReplayWrites redirects synthetic ("x"*size) write_file operations
 	// targeting repository files outside /tmp/ to a deterministic /tmp/ path,
-	// skips destructive /r2e_tests hide/restore commands, and guards the
-	// /r2e_tests symlink before run_tests.sh so real test suites remain
-	// executable during trace replay.
+	// skips destructive /r2e_tests hide/restore commands (and reads of an
+	// archive that a skipped command created), and guards the /r2e_tests
+	// symlink before run_tests.sh so real test suites remain executable during
+	// trace replay.
 	SafeReplayWrites bool
 	// PaceStartToStart records start-to-start inter-step intervals in Step.Think
 	// and sets Trajectory.PaceStartToStart = true so replay subtracts prior step
@@ -87,8 +88,11 @@ type KeptCompoundOp struct {
 // ConvertStats summarizes transformations applied during trace conversion
 // (such as -safe-replay-writes redirects, removals, and symlink guards).
 type ConvertStats struct {
-	RedirectedWrites      int              `json:"redirected_writes"`
-	RemovedDestructiveOps int              `json:"removed_destructive_ops"`
+	RedirectedWrites      int `json:"redirected_writes"`
+	RemovedDestructiveOps int `json:"removed_destructive_ops"`
+	// RemovedDependentReads counts read_file operations dropped because a
+	// removed destructive command created the file they read.
+	RemovedDependentReads int              `json:"removed_dependent_reads"`
 	KeptCompoundR2EOps    int              `json:"kept_compound_r2e_ops"`
 	GuardedRunTestsOps    int              `json:"guarded_run_tests_ops"`
 	KeptCompoundOps       []KeptCompoundOp `json:"kept_compound_ops,omitempty"`
@@ -96,7 +100,7 @@ type ConvertStats struct {
 
 // Any reports whether any safe-replay transformation counter is non-zero.
 func (s ConvertStats) Any() bool {
-	return s.RedirectedWrites > 0 || s.RemovedDestructiveOps > 0 || s.KeptCompoundR2EOps > 0 || s.GuardedRunTestsOps > 0
+	return s.RedirectedWrites > 0 || s.RemovedDestructiveOps > 0 || s.RemovedDependentReads > 0 || s.KeptCompoundR2EOps > 0 || s.GuardedRunTestsOps > 0
 }
 
 // ConvertedTrace holds the resolved Schedule, PlacementPlan, Trajectories, and
@@ -658,15 +662,81 @@ func splitShellClauses(script string) []string {
 	return clauses
 }
 
+// tarCreateArchive returns the archive path of a shell clause that only
+// creates a tar archive with short options, such as
+// `tar -C / -czf /tmp/a.tar.gz dir`. It refuses a clause with another tar
+// mode, a long option, a pipe, a redirection of a file descriptor, or a
+// substitution, so the caller treats that clause as before.
+func tarCreateArchive(clause string) (string, bool) {
+	if strings.ContainsAny(clause, "|&`$()") {
+		return "", false
+	}
+	fields := strings.Fields(clause)
+	if len(fields) < 2 || fields[0] != "tar" {
+		return "", false
+	}
+	create := false
+	archive := ""
+	for i := 1; i < len(fields); i++ {
+		arg := fields[i]
+		if strings.HasPrefix(arg, "--") {
+			return "", false
+		}
+		if i > 1 && !strings.HasPrefix(arg, "-") {
+			continue // An operand, or the argument of an option such as -C.
+		}
+		bundle := strings.TrimPrefix(arg, "-")
+		if strings.ContainsAny(bundle, "xrutdA") {
+			return "", false
+		}
+		if strings.Contains(bundle, "c") {
+			create = true
+		}
+		if strings.HasSuffix(bundle, "f") && i+1 < len(fields) {
+			i++
+			archive = strings.Trim(fields[i], `'"`)
+		}
+	}
+	if !create || archive == "" || archive == "-" {
+		return "", false
+	}
+	return archive, true
+}
+
+// createdArchives returns the cleaned absolute paths of the archives that the
+// tar create clauses of cmd write.
+func createdArchives(cmd string) []string {
+	var out []string
+	for _, cl := range splitShellClauses(unwrapShellC(cmd)) {
+		if archive, ok := tarCreateArchive(cl); ok && path.IsAbs(archive) {
+			out = append(out, path.Clean(archive))
+		}
+	}
+	return out
+}
+
 // classifyR2ETestsOp reports whether cmd is a standalone destructive
 // /r2e_tests hide/restore command (safe to remove) vs a compound command that
-// also performs other work such as running tests (kept, not removed).
+// also performs other work such as running tests (kept, not removed). A
+// command that only creates archives under /tmp/ removes nothing, so it is
+// neither.
 func classifyR2ETestsOp(cmd string) (standaloneDestructive, compoundDestructive bool) {
 	if !hasDestructiveR2ETestsPattern(cmd) {
 		return false, false
 	}
 	clauses := splitShellClauses(unwrapShellC(cmd))
 	if len(clauses) == 0 {
+		return false, false
+	}
+	createOnly := true
+	for _, cl := range clauses {
+		archive, ok := tarCreateArchive(cl)
+		if !ok || !strings.HasPrefix(path.Clean(archive), "/tmp/") {
+			createOnly = false
+			break
+		}
+	}
+	if createOnly {
 		return false, false
 	}
 	for _, cl := range clauses {
@@ -690,6 +760,9 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 	var prevActionEnd time.Time
 	lastRunIdx := -1
 	redirected := make(map[string]string)
+	// removedOutputs holds the archives that removed destructive commands
+	// created. A replay does not have them until a kept step writes them.
+	removedOutputs := make(map[string]bool)
 
 	computeThink := func(st time.Time) time.Duration {
 		ref := prevActionEnd
@@ -717,6 +790,7 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 			writePath := origPath
 			if opts.SafeReplayWrites {
 				cleaned := path.Clean(origPath)
+				delete(removedOutputs, cleaned)
 				writePath = safeReplayWritePath(origPath)
 				if writePath != cleaned {
 					redirected[origPath] = writePath
@@ -748,6 +822,12 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 				continue
 			}
 			if opts.SafeReplayWrites {
+				if removedOutputs[path.Clean(readPath)] {
+					if stats != nil {
+						stats.RemovedDependentReads++
+					}
+					continue
+				}
 				if mapped, ok := redirected[readPath]; ok {
 					readPath = mapped
 				} else if mapped, ok := redirected[path.Clean(readPath)]; ok {
@@ -773,7 +853,13 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 					if stats != nil {
 						stats.RemovedDestructiveOps++
 					}
+					for _, archive := range createdArchives(cmd) {
+						removedOutputs[archive] = true
+					}
 					continue
+				}
+				for _, archive := range createdArchives(cmd) {
+					delete(removedOutputs, archive)
 				}
 				if compound && stats != nil {
 					stats.KeptCompoundR2EOps++
