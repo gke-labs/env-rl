@@ -31,6 +31,12 @@ from .conftest import IMAGE, SESSION_KEY
 from .fakes import FakeAteEnv, serve
 from .test_workspace import make
 
+
+def _capability_in(host: str) -> str:
+    """The port capability in the user info of host."""
+    return host.split("ate-env-capability:", 1)[1].split("@", 1)[0]
+
+
 SERVER_NAME = "ate-env-api.ate-env.svc"
 
 
@@ -201,6 +207,38 @@ def test_oh22_client_certificate(agent_server, pki, tls_env, tmp_path):
                 assert ws.execute_command("echo mtls", timeout=30).stdout.strip() == "mtls"
                 assert ws.alive
         assert state.client_subjects and all(c == {"commonName": "client"} for c in state.client_subjects)
+
+
+def test_ca74_workspace_mints_with_client_cert(agent_server, pki, tls_env, tmp_path, monkeypatch):
+    """CA-74: with SUBSTRATE_ENV_TLS_CLIENT_CERT and no bearer source, a server that lists
+    port_capability_mint mints for the certificate at construction, renewal and resume. A
+    server without the feature puts no capability in host. Only the mint is covered: this
+    proxy requires a client certificate, which the SDK's event WebSocket does not send."""
+    monkeypatch.setenv("SUBSTRATE_ENV_TLS_CLIENT_CERT", pki["client-bundle"])
+    state = FakeAteEnv(upstreams={8000: agent_server}, features=["port_capability_mint"])
+    with serve(state, tls=pki["server"], client_ca=pki["ca"], grpc_client_ca=pki["ca"]) as (
+            api_url, state):
+        with make(api_url, state, tmp_path, ws_capability_ttl=120) as ws:
+            assert "ate-env-capability:v2." in ws.host
+            seen = [_capability_in(ws.host)]
+            ws.renew_ws_capability()
+            seen.append(_capability_in(ws.host))
+            ws.pause()
+            ws.resume()
+            seen.append(_capability_in(ws.host))
+            # Construction, renew_ws_capability() and resume() each put a new one in host.
+            assert len(set(seen)) == 3 and all(c in state.minted for c in seen)
+        assert len(state.mints) == 3
+        assert all(m["token"] is None and m["client_cn"] == "client" and m["ttl"] == 120.0
+                   for m in state.mints)
+
+        state.features = []
+        with make(api_url, state, tmp_path) as ws:
+            assert "ate-env-capability" not in ws.host
+            ws.renew_ws_capability()
+            ws.resume()
+            assert "ate-env-capability" not in ws.host
+        assert len(state.mints) == 3
 
 
 def test_oh25_client_certificate_with_api_token_fails_before_create(agent_server, pki, tls_env, tmp_path, monkeypatch):

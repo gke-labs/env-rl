@@ -4,8 +4,8 @@ Status: proposal against `main` at `ca74b24f` and Substrate `v1.1.0`. Part 3 of 
 [caller-auth plan](./README.md). It answers open question 3 of
 [authentication.md](./authentication.md#open-questions). Rows `CA-60` to `CA-78` of
 [acceptance-criteria.md](./acceptance-criteria.md). Decisions `CA-T` to `CA-Z` are proposals until
-the review. P1 is implemented by #327, P2 by #329, P3 by #330, P4 by #328 and P6 by #331. Issue:
-#44, the item "Per-principal port capabilities".
+the review. P1 is implemented by #327, P2 by #329, P3 by #330, P4 by #328, P5 by #340 and P6 by
+#331. Issue: #44, the item "Per-principal port capabilities".
 
 ## Goal
 
@@ -283,8 +283,8 @@ mac = hex HMAC-SHA256(key[key id],
   error rather than falling back to `v1`. On an older server that does not list the feature, the
   workspace computes a v1 capability from the active bearer token source as today, and
   `SUBSTRATE_ENV_TLS_CLIENT_CERT` without a bearer token source puts no capability in `host`.
-  `ws_capability_ttl` becomes the requested TTL, rounded up to whole seconds. A value below 60
-  seconds gets the server's `InvalidArgument`, which the workspace raises. `port_capability()` stays
+  `ws_capability_ttl` becomes the requested TTL, rounded up to whole seconds. A value of 59 seconds
+  or less gets the server's `InvalidArgument`, which the workspace raises. `port_capability()` stays
   for WebSocket clients outside the SDK, and the README names the mint call as the replacement.
 - E2B, NeMo Gym, uni-agent and Harbor need no change (see the findings).
 
