@@ -36,8 +36,8 @@ func SetWarmTimings(t *testing.T, retryInitial, retryMax, deleteTimeout time.Dur
 	})
 }
 
-// SetTemplateRecreateTimeout sets the bound of the recreate loop for the
-// duration of t.
+// SetTemplateRecreateTimeout sets the bound of the recreate loop and
+// waitForTemplateDelete for the duration of t.
 func SetTemplateRecreateTimeout(t *testing.T, d time.Duration) {
 	old := templateRecreateTimeout
 	templateRecreateTimeout = d

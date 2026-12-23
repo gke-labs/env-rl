@@ -271,10 +271,12 @@ func (s *Server) isRouterClosed() bool {
 // write, after the environment was deleted again; Internal when the delete
 // fails too, or when the control plane returned the actor with no uid, and
 // the environment then exists with no policy.
-// Unavailable when the labels or deadline were not written and the environment
-// was deleted again. DeadlineExceeded
-// or Canceled when the request ends while a recreate of its derived template
-// runs. Other control plane failures are mapped by toGRPCError.
+// Unavailable when the derived template still has delete_time set after
+// templateRecreateTimeout (no actor is created), or when the labels or
+// deadline were not written and the environment was deleted again.
+// DeadlineExceeded or Canceled when the request ends while a recreate or
+// delete wait for its derived template runs. Other control plane failures are
+// mapped by toGRPCError.
 func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (resp *ateenvv1alpha.CreateEnvironmentResponse, retErr error) {
 	if req.GetId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
@@ -422,8 +424,9 @@ func (s *Server) GetImageStatus(ctx context.Context, req *ateenvv1alpha.GetImage
 
 // EnsureImageTemplate creates the template derived for a rootfs image when
 // it is missing, which starts its golden snapshot bake, and reports it. It
-// takes the same path a create does, so a template whose bake failed is
-// recreated under the same rules, but no actor is created.
+// takes the same path a create does, so it waits for a template with
+// delete_time set and recreates a template whose bake failed under the same
+// rules, without creating an actor.
 func (s *Server) EnsureImageTemplate(ctx context.Context, req *ateenvv1alpha.EnsureImageTemplateRequest) (*ateenvv1alpha.ImageStatus, error) {
 	base, atespace := templateDefaults(req.GetTemplate(), req.GetAtespace())
 	setSpanTemplateAttributes(ctx, atespace, base)
@@ -469,7 +472,10 @@ func imageStatus(image, atespace, name string, tmpl *ateapipb.ActorTemplate) *at
 
 // ensureImageTemplate returns the name of the ActorTemplate that runs image
 // on top of base, creating it from base on first use. The derived template
-// lives in the environment's atespace, next to base. The caller must call
+// lives in the environment's atespace, next to base. It never returns a
+// template with delete_time set (TG-8): it drops the lock, waits up to
+// templateRecreateTimeout for the template to disappear or be replaced, and
+// returns Unavailable naming the template if it stays. The caller must call
 // release once its actor is created: until then, this process does not
 // delete the template (see recreateFailedImageTemplate).
 func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image string) (name string, tmpl *ateapipb.ActorTemplate, release func(), err error) {
@@ -483,39 +489,82 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 	// the derived name at the same point.
 	setSpanTemplateAttributes(ctx, atespace, name)
 	lock := s.imageTemplates.get(atespace, name)
-	if err := lock.rlock(ctx); err != nil {
-		return "", nil, nil, err
+	var (
+		deleteDeadline time.Time
+		lockWaitStart  time.Time
+		recreated      bool
+	)
+	// Anchor a later delete wait to when this call first blocked on lock.mu,
+	// so a caller queued behind a 30 s recreate does not wait a second 30 s.
+	waitOrigin := func() time.Time {
+		if !lockWaitStart.IsZero() {
+			return lockWaitStart
+		}
+		return time.Now()
 	}
-	tmpl, err = s.getOrCreateImageTemplate(ctx, atespace, base, name, image)
-	if err != nil {
+	for {
+		if !lock.mu.TryRLock() {
+			if lockWaitStart.IsZero() {
+				lockWaitStart = time.Now()
+			}
+			if err := lock.rlock(ctx); err != nil {
+				return "", nil, nil, err
+			}
+		}
+		tmpl, err = s.getOrCreateImageTemplate(ctx, atespace, base, name, image)
+		if err != nil {
+			lock.mu.RUnlock()
+			return "", nil, nil, err
+		}
+		if recreated || !lock.recreateDue(tmpl, image, time.Now()) {
+			if templateDeleting(tmpl) {
+				lock.mu.RUnlock()
+				deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
+				if err := s.waitForTemplateDelete(ctx, atespace, name, deleteDeadline); err != nil {
+					return "", nil, nil, err
+				}
+				continue
+			}
+			return name, tmpl, lock.mu.RUnlock, nil
+		}
+		if templateDeleting(tmpl) {
+			deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
+		}
 		lock.mu.RUnlock()
-		return "", nil, nil, err
-	}
-	if !lock.recreateDue(tmpl, image, time.Now()) {
-		return name, tmpl, lock.mu.RUnlock, nil
-	}
-	lock.mu.RUnlock()
 
-	lock.mu.Lock()
-	err = s.recreateFailedImageTemplate(ctx, lock, atespace, base, name, image)
-	lock.mu.Unlock()
-	if err != nil {
-		return "", nil, nil, err
+		if !lock.mu.TryLock() {
+			if lockWaitStart.IsZero() {
+				lockWaitStart = time.Now()
+			}
+			lock.mu.Lock()
+		}
+		var (
+			recreateDeadline time.Time
+			wait             bool
+		)
+		recreateDeadline, wait, err = s.recreateFailedImageTemplate(ctx, lock, atespace, base, name, image, deleteDeadline)
+		lock.mu.Unlock()
+		if err != nil {
+			return "", nil, nil, err
+		}
+		recreated = true
+		if !recreateDeadline.IsZero() {
+			deleteDeadline = recreateDeadline
+		}
+		if wait {
+			deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
+			if err := s.waitForTemplateDelete(ctx, atespace, name, deleteDeadline); err != nil {
+				return "", nil, nil, err
+			}
+		}
 	}
-	if err := lock.rlock(ctx); err != nil {
-		return "", nil, nil, err
-	}
-	if tmpl, err = s.getOrCreateImageTemplate(ctx, atespace, base, name, image); err != nil {
-		lock.mu.RUnlock()
-		return "", nil, nil, err
-	}
-	return name, tmpl, lock.mu.RUnlock, nil
 }
 
 // getOrCreateImageTemplate returns the derived template name, creating it
 // from base when it does not exist. A template that runs the same digest
 // under another repository path is reused: the digest pins the bytes, and
-// datasets list one image under many paths.
+// datasets list one image under many paths. The returned template may have
+// delete_time set; callers must check templateDeleting before using it.
 func (s *Server) getOrCreateImageTemplate(ctx context.Context, atespace, base, name, image string) (*ateapipb.ActorTemplate, error) {
 	existing, err := s.client.GetActorTemplate(ctx, atespace, name)
 	switch {
