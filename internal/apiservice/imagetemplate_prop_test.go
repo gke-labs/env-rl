@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/agent-substrate/env/internal/ate"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/protobuf/proto"
 	"pgregory.net/rapid"
@@ -47,14 +48,14 @@ func genRepo() *rapid.Generator[string] {
 }
 
 // genDigestLike draws a digest equal to d, one sharing d's first
-// imageTemplateDigestLen hex digits, or an unrelated one. Independent draws
+// ate.ImageTemplateDigestLen hex digits, or an unrelated one. Independent draws
 // almost never collide (16^12 prefixes), so a property about equal or
 // colliding digests needs them drawn on purpose.
 func genDigestLike(d string) *rapid.Generator[string] {
 	return rapid.OneOf(
 		rapid.Just(d),
 		rapid.Custom(func(t *rapid.T) string {
-			return d[:imageTemplateDigestLen] + genDigest().Draw(t, "tail")[imageTemplateDigestLen:]
+			return d[:ate.ImageTemplateDigestLen] + genDigest().Draw(t, "tail")[ate.ImageTemplateDigestLen:]
 		}),
 		genDigest(),
 	)
@@ -73,7 +74,7 @@ func genShortName(maxLen int) *rapid.Generator[string] {
 	})
 }
 
-// AE-3 (docs/plans/ate-env-api/acceptance-criteria.md). Rule (ImageTemplateName doc, CreateEnvironment doc, AGENTS.md): the derived
+// AE-3 (docs/plans/ate-env-api/acceptance-criteria.md). Rule (ate.ImageTemplateName doc, CreateEnvironment doc, AGENTS.md): the derived
 // name is "<base>-<first 12 hex of the digest>": a function of base and digest
 // only (repository path and tag do not matter), and for a valid base short
 // enough it is a valid k8s short name; distinct (base, digest12) never
@@ -83,8 +84,8 @@ func TestPropImageTemplateNameIdentity(t *testing.T) {
 		base := genShortName(50).Draw(t, "base")
 		d := genDigest().Draw(t, "digest")
 		r1, r2 := genRepo().Draw(t, "repo1"), genRepo().Draw(t, "repo2")
-		n1, err1 := ImageTemplateName(base, r1+"@sha256:"+d)
-		n2, err2 := ImageTemplateName(base, r2+"@sha256:"+d)
+		n1, err1 := ate.ImageTemplateName(base, r1+"@sha256:"+d)
+		n2, err2 := ate.ImageTemplateName(base, r2+"@sha256:"+d)
 		if err1 != nil || err2 != nil {
 			t.Fatalf("valid inputs rejected: %v / %v", err1, err2)
 		}
@@ -99,7 +100,7 @@ func TestPropImageTemplateNameIdentity(t *testing.T) {
 		// "same name" side of the check below never happens.
 		base2 := rapid.OneOf(rapid.Just(base), genShortName(50)).Draw(t, "base2")
 		d2 := genDigestLike(d).Draw(t, "digest2")
-		m, err := ImageTemplateName(base2, r1+"@sha256:"+d2)
+		m, err := ate.ImageTemplateName(base2, r1+"@sha256:"+d2)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -109,7 +110,7 @@ func TestPropImageTemplateNameIdentity(t *testing.T) {
 	})
 }
 
-// AE-3. Rule: ImageTemplateName never panics and never returns an invalid name,
+// AE-3. Rule: ate.ImageTemplateName never panics and never returns an invalid name,
 // whatever the input.
 func TestPropImageTemplateNameNeverInvalid(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
@@ -117,7 +118,7 @@ func TestPropImageTemplateNameNeverInvalid(t *testing.T) {
 		image := rapid.OneOf(rapid.String(), rapid.Custom(func(t *rapid.T) string {
 			return rapid.String().Draw(t, "p") + "@sha256:" + genDigest().Draw(t, "d")
 		})).Draw(t, "image")
-		name, err := ImageTemplateName(base, image)
+		name, err := ate.ImageTemplateName(base, image)
 		if err == nil && (len(name) > 63 || !shortName.MatchString(name)) {
 			t.Fatalf("invalid name %q accepted", name)
 		}

@@ -394,7 +394,7 @@ func templateDefaults(tmpl *ateenvv1alpha.Template, atespace string) (name, spac
 func (s *Server) GetImageStatus(ctx context.Context, req *ateenvv1alpha.GetImageStatusRequest) (*ateenvv1alpha.ImageStatus, error) {
 	base, atespace := templateDefaults(req.GetTemplate(), req.GetAtespace())
 	setSpanTemplateAttributes(ctx, atespace, base)
-	name, err := ImageTemplateName(base, req.GetRootfsImage())
+	name, err := ate.ImageTemplateName(base, req.GetRootfsImage())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -465,7 +465,7 @@ func imageStatus(image, atespace, name string, tmpl *ateapipb.ActorTemplate) *at
 // release once its actor is created: until then, this process does not
 // delete the template (see recreateFailedImageTemplate).
 func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image string) (name string, tmpl *ateapipb.ActorTemplate, release func(), err error) {
-	name, err = ImageTemplateName(base, image)
+	name, err = ate.ImageTemplateName(base, image)
 	if err != nil {
 		return "", nil, nil, status.Error(codes.InvalidArgument, err.Error())
 	}
@@ -564,11 +564,11 @@ func firstContainerImage(t *ateapipb.ActorTemplate) string {
 // image, whatever their repository paths. An unpinned reference matches
 // nothing.
 func sameImageDigest(a, b string) bool {
-	da, err := ImageDigest(a)
+	da, err := ate.ImageDigest(a)
 	if err != nil {
 		return false
 	}
-	db, err := ImageDigest(b)
+	db, err := ate.ImageDigest(b)
 	if err != nil {
 		return false
 	}

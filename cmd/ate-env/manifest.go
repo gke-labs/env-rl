@@ -33,6 +33,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/agent-substrate/env/internal/apiservice"
+	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/hostcheck"
 	"github.com/agent-substrate/env/internal/portproxy"
 	"github.com/agent-substrate/env/internal/routertls"
@@ -721,7 +722,7 @@ func parseLayer(v string) (runtimeLayer, error) {
 	if l.name == apiservice.GuestVolumeName {
 		return runtimeLayer{}, fmt.Errorf("--layer %q: the name %q is reserved for the guest", v, apiservice.GuestVolumeName)
 	}
-	if _, err := apiservice.ImageDigest(l.image); err != nil {
+	if _, err := ate.ImageDigest(l.image); err != nil {
 		return runtimeLayer{}, fmt.Errorf("--layer %q: %w", l.name, err)
 	}
 	if !strings.HasPrefix(l.mountPath, "/") || l.mountPath == apiservice.GuestMountPath {
@@ -870,10 +871,10 @@ binaries default it to the ate-env-guest image published with the release
 (see docs/release.md), or build and push your own with make images`)
 	}
 	if c.rootfsImage != "" {
-		if _, err := apiservice.ImageDigest(c.rootfsImage); err != nil {
+		if _, err := ate.ImageDigest(c.rootfsImage); err != nil {
 			return fmt.Errorf("--rootfs-image: %w", err)
 		}
-		if _, err := apiservice.ImageDigest(c.guestImage); err != nil {
+		if _, err := ate.ImageDigest(c.guestImage); err != nil {
 			return fmt.Errorf("--guest-image must be digest-pinned to be mounted as an image volume: %w", err)
 		}
 	}

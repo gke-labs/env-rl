@@ -69,8 +69,9 @@ tools, and Python fleet scheduling. See [README.md](./README.md) and
   that imports the client must not pull the Substrate control-plane module (enforced by
   `hack/verify/go-client-deps.sh` in the Go CI job). Its tests keep the fixture's imports.
 - `internal/apiservice` owns on-demand `ActorTemplate` derivation; `apiservice.Server` calls
-  `DeriveImageTemplate` and `ImageTemplateName` and callers must not build derived templates outside
-  them (base templates via `ate-env manifest template`, `buildActorTemplate` in
+  `DeriveImageTemplate` and `ate.ImageTemplateName` (`internal/ate/imagetemplate.go`, which also
+  owns `DerivedTemplateBase` and `IsDerivedTemplate`) and callers must not build derived templates
+  outside them (base templates via `ate-env manifest template`, `buildActorTemplate` in
   `cmd/ate-env/manifest.go`); because derived names (`<base>-<digest:12>`) must be deterministic and
   idempotent across races (not enforced).
 - `internal/mcp` and `internal/portproxy` own external protocol translation; `internal/mcp` dials

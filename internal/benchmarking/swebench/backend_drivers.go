@@ -326,7 +326,7 @@ func (b *DirectSubstrateBackend) ensureImageTemplate(ctx context.Context, image 
 	if image == "" {
 		return b.baseTemplate, nil
 	}
-	name, err := apiservice.ImageTemplateName(b.baseTemplate, image)
+	name, err := ate.ImageTemplateName(b.baseTemplate, image)
 	if err != nil {
 		return "", err
 	}

@@ -27,7 +27,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/agent-substrate/env/internal/apiservice"
 	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
 	"github.com/agent-substrate/env/internal/inventory"
@@ -184,7 +183,7 @@ func TestTickWritesTheClusterAsAValidSnapshot(t *testing.T) {
 	ctrl := newControl(t)
 	derived := baseTemplate("default-template-1a2b3c4d5e6f")
 	derived.Containers[0].Image = rootfsImage
-	derived.Volumes = []*ateapipb.Volume{{Name: apiservice.GuestVolumeName, Image: &ateapipb.ImageVolumeSource{Reference: guestImage}}}
+	derived.Volumes = []*ateapipb.Volume{{Name: ate.GuestVolumeName, Image: &ateapipb.ImageVolumeSource{Reference: guestImage}}}
 	derived.Status = &ateapipb.ActorTemplateStatus{GoldenSnapshotStatus: &ateapipb.GoldenSnapshotStatus{
 		GoldenTag: &ateapipb.ObjectRef{Atespace: "ate-env", Name: "golden-1"},
 	}}
@@ -762,11 +761,5 @@ func TestDirStoreRefusesANameOutsideTheDirectory(t *testing.T) {
 				t.Errorf("%s holds %s after refused writes", d, e.Name())
 			}
 		}
-	}
-}
-
-func TestGuestVolumeNameMatchesAPIService(t *testing.T) {
-	if guestVolumeName != apiservice.GuestVolumeName {
-		t.Fatalf("guestVolumeName = %q, apiservice.GuestVolumeName = %q", guestVolumeName, apiservice.GuestVolumeName)
 	}
 }
