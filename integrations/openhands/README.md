@@ -33,8 +33,8 @@ How it fits together:
   / `SUBSTRATE_ENV_AUTH_TOKEN_FILE`) in `X-Env-Authorization` when ate-env-api requires one.
   The SDK uses that URL as its workspace host, so commands, files and `RemoteConversation`
   (the agent loop and its event WebSocket) work unchanged. With a bearer token or a client
-  certificate, the event WebSocket carries a port capability, because the SDK sends no headers on it.
-  No `kubectl port-forward`.
+  certificate, the event WebSocket carries a port capability, because the SDK sends no headers on
+  it. No `kubectl port-forward`.
 
 | path | what it is |
 |---|---|
@@ -223,7 +223,7 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
 | `proxy_url` | `api_url` | port proxy base URL, when it differs; `https://` means TLS | none |
 | `api_token` | none (env fallback) | ate-env-api's bearer token on gRPC calls and in `X-Env-Authorization` on proxy requests (stripped before forwarding); pass `""` to opt out of `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` | none |
 | `api_token_file` | none (env fallback) | path (`str` or `Path`) to a file whose trimmed content is sent as ate-env-api's bearer token. Reloads on atomic replace without recreating the workspace or HTTP client. Mutually exclusive with `api_token` | none |
-| `ws_capability_ttl` | `86400` | seconds the port capability in `host` stays valid, at most `604500` (seven days less five minutes); a server that mints capabilities gets it rounded up to whole seconds and refuses less than `60` | none |
+| `ws_capability_ttl` | `86400` | seconds the port capability in `host` stays valid, at most `604500` (seven days less five minutes); a server that mints capabilities gets it rounded up to whole seconds and refuses `59` or less | none |
 | `env_id` | generated | attach to this environment instead of creating one | none |
 | `server_port` | `8000` | agent-server port | `server_port` |
 | `working_dir` | `/workspace` (created) | where commands run; `/testbed` on SWE-bench images | `working_dir` |
@@ -235,8 +235,9 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
 - `pause()` suspends the environment; its filesystem stays in Substrate's snapshot.
   `resume()` waits for `/health`, which also wakes it; any request wakes it as well. The address
   does not change, unlike a port-forward; with a bearer token or a client certificate, `resume()`
-  puts a new port capability in `host` for the current credential. To park an environment between agent turns, close the
-  conversation first and reattach it after `resume()`; the agent-server keeps the conversation:
+  puts a new port capability in `host` for the current credential. To park an environment between
+  agent turns, close the conversation first and reattach it after `resume()`; the agent-server keeps
+  the conversation:
 
   ```python
   conversation_id = conversation.state.id
@@ -684,8 +685,9 @@ changes to this package. They do not test those changes.
   `websockets.connect(ws_url)`: no extra headers, and the host's query string is dropped. When
   `GetServerInfo` lists `port_capability_mint` (ate-env-api with `-port-capability-key-file`), the
   workspace mints a v2 capability with `MintPortCapability`, bound to the caller's principal: a
-  static, named or OIDC bearer token, or the client certificate. The server takes a TTL of 60 seconds
-  or more, thus a smaller `ws_capability_ttl` raises its `InvalidArgumentError`. A mint error
+  static, named or OIDC bearer token, or the client certificate. The workspace rounds
+  `ws_capability_ttl` up to whole seconds and the server takes 60 seconds or more, thus a value of
+  59 seconds or less raises its `InvalidArgumentError`. A mint error
   (`FailedPrecondition`, `Unimplemented`) is raised, with no fallback to v1. On a server without the
   feature, the capability is v1: an HMAC of this environment port and an expiry, keyed with the
   static token (`-auth-token-file`, `CA-10`, `CA-49`); a client certificate alone gets none there.
@@ -699,9 +701,9 @@ changes to this package. They do not test those changes.
   most seven days less five minutes for clock skew).
 - An already-open event WebSocket keeps the capability from its URL until reopened. It gets 401
   when it reconnects after `ws_capability_ttl`, or after a token-file rotation (which also revokes
-  a capability minted with a static or named token, `CA-78`). `resume()` and `renew_ws_capability()` mint or derive a fresh
-  capability for the current credential and update
-  `host`; reattach the conversation after them
+  a capability minted with a static or named token, `CA-78`). `resume()` and `renew_ws_capability()`
+  mint or derive a fresh capability for the current credential and update `host`; reattach the
+  conversation after them
   (`Conversation(agent=..., workspace=..., conversation_id=...)`) so its event WebSocket uses it.
   `renew_ws_capability()` keeps the HTTP client open, thus a live conversation can still send
   messages (and HTTP requests pick up a rotated token file automatically). The capability needs an

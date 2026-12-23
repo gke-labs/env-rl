@@ -31,6 +31,12 @@ from .conftest import IMAGE, SESSION_KEY
 from .fakes import FakeAteEnv, serve
 from .test_workspace import make
 
+
+def _capability_in(host: str) -> str:
+    """The port capability in the user info of host."""
+    return host.split("ate-env-capability:", 1)[1].split("@", 1)[0]
+
+
 SERVER_NAME = "ate-env-api.ate-env.svc"
 
 
@@ -214,10 +220,14 @@ def test_ca74_workspace_mints_with_client_cert(agent_server, pki, tls_env, tmp_p
             api_url, state):
         with make(api_url, state, tmp_path, ws_capability_ttl=120) as ws:
             assert "ate-env-capability:v2." in ws.host
+            seen = [_capability_in(ws.host)]
             ws.renew_ws_capability()
+            seen.append(_capability_in(ws.host))
             ws.pause()
             ws.resume()
-            assert ws.host.split("ate-env-capability:", 1)[1].split("@", 1)[0] in state.minted
+            seen.append(_capability_in(ws.host))
+            # Construction, renew_ws_capability() and resume() each put a new one in host.
+            assert len(set(seen)) == 3 and all(c in state.minted for c in seen)
         assert len(state.mints) == 3
         assert all(m["token"] is None and m["client_cn"] == "client" and m["ttl"] == 120.0
                    for m in state.mints)

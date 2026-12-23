@@ -903,7 +903,8 @@ class AteEnvWorkspace(RemoteWorkspace):
         le=MAX_CAPABILITY_TTL - CAPABILITY_CLOCK_MARGIN,
         description="Seconds the port capability in host stays valid. A server that "
         "mints capabilities gets this TTL rounded up to whole seconds, and refuses a "
-        "value below 60. A conversation's event WebSocket keeps the capability it opened with and "
+        "value of 59 or less. A conversation's event WebSocket keeps the capability it opened with "
+        "and "
         "reconnects with it, thus a conversation that lives longer needs a longer value "
         "(at most seven days less five minutes), or a reattach after "
         "renew_ws_capability() or resume().",

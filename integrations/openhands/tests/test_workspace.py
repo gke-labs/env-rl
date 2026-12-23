@@ -810,18 +810,22 @@ def test_ca74_workspace_mint_error_no_fallback(knob, code, error, no_finalizer, 
 
 
 def test_ca74_workspace_rounds_ttl_up(no_finalizer, stack, tmp_path):
-    """CA-74: the mint asks for ws_capability_ttl rounded up to whole seconds, and the
-    server's InvalidArgument for a value below 60 seconds is raised."""
+    """CA-74: the mint asks for ws_capability_ttl rounded up to whole seconds, thus a
+    value between 59 and 60 seconds passes as 60, and the server's InvalidArgument for a
+    value of 59 seconds or less is raised."""
     api_url, state = stack
     state.api_token = "api-secret"
     state.features = [MINT]
     with make(api_url, state, tmp_path, api_token="api-secret", ws_capability_ttl=90.2) as ws:
         assert state.mints[-1]["ttl"] == 91.0
         assert _minted(state, ws)
+    with make(api_url, state, tmp_path, api_token="api-secret", ws_capability_ttl=59.5) as ws:
+        assert state.mints[-1]["ttl"] == 60.0
+        assert _minted(state, ws)
     with pytest.raises(InvalidArgumentError):
         make(api_url, state, tmp_path, api_token="api-secret", ws_capability_ttl=1)
     assert state.mints[-1]["ttl"] == 1.0
-    assert len(state.deletes) == 2
+    assert len(state.deletes) == 3
 
 
 # -- answers that waiting cannot change ------------------------------------------

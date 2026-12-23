@@ -636,7 +636,7 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   source (static, named or OIDC token) and for `SUBSTRATE_ENV_TLS_CLIENT_CERT` without a bearer
   source, at construction, in `renew_ws_capability()` and in `resume()`. Thus OIDC and mTLS callers
   can open a `RemoteConversation`. `ws_capability_ttl` is then rounded up to whole seconds, and a
-  value below 60 raises the server's `InvalidArgumentError`. A mint error is raised without a
+  value of 59 seconds or less raises the server's `InvalidArgumentError`. A mint error is raised without a
   fallback. On a server without the feature the workspace computes a `v1` capability from the
   bearer token as before (caller-auth plan part 3, `CA-74`).
 - `ate-env-api`: `StreamProcessOutput` sends its response headers once the wake and the guest stream

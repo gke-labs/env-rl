@@ -283,8 +283,8 @@ mac = hex HMAC-SHA256(key[key id],
   error rather than falling back to `v1`. On an older server that does not list the feature, the
   workspace computes a v1 capability from the active bearer token source as today, and
   `SUBSTRATE_ENV_TLS_CLIENT_CERT` without a bearer token source puts no capability in `host`.
-  `ws_capability_ttl` becomes the requested TTL, rounded up to whole seconds. A value below 60
-  seconds gets the server's `InvalidArgument`, which the workspace raises. `port_capability()` stays
+  `ws_capability_ttl` becomes the requested TTL, rounded up to whole seconds. A value of 59 seconds
+  or less gets the server's `InvalidArgument`, which the workspace raises. `port_capability()` stays
   for WebSocket clients outside the SDK, and the README names the mint call as the replacement.
 - E2B, NeMo Gym, uni-agent and Harbor need no change (see the findings).
 
