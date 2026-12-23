@@ -469,6 +469,7 @@ func TestTracingCallerConnSpansMatchPythonClient(t *testing.T) {
 	_, _ = c.Probe(t.Context(), "t-space", "traced")
 	_, _ = c.WarmImage(t.Context(), &ateenvv1alpha.WarmImageRequest{RootfsImage: "registry.example/repo@" + digest, Nodes: 1, Template: &ateenvv1alpha.Template{Name: "layered", Atespace: "t-space"}}, nil)
 	_, _ = c.CheckImagePull(t.Context(), &ateenvv1alpha.CheckImagePullRequest{RootfsImage: "registry.example/repo@" + digest, Template: &ateenvv1alpha.Template{Name: "layered", Atespace: "t-space"}})
+	_, _, _ = c.MintPortCapability(t.Context(), "t-space", "traced", 8000, 0)
 
 	spans := map[string][]sdktrace.ReadOnlySpan{}
 	for _, s := range rec.Ended() {
@@ -489,6 +490,7 @@ func TestTracingCallerConnSpansMatchPythonClient(t *testing.T) {
 		"get_environment_egress_policy": "GetEnvironmentEgressPolicy",
 		"check_environment_egress":      "CheckEnvironmentEgress",
 		"probe_environment":             "ProbeEnvironment",
+		"mint_port_capability":          "MintPortCapability",
 	} {
 		if len(spans[prefix+op]) == 0 {
 			t.Errorf("no %s span", op)

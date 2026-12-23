@@ -1,0 +1,96 @@
+[
+  {
+    "name": "defaults",
+    "rule": "no atespace and no ttl: the server's default atespace and TTL",
+    "inputs": { "id": "env1", "port": 8000 },
+    "reply": {
+      "capability": "v2.1900000000.k1.dG9rZW46c3RhdGlj.9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f",
+      "expire_time": 1900000000
+    },
+    "want_request": { "id": "env1", "atespace": "ate-env", "port": 8000 },
+    "go_only": {
+      "request": { "atespace": "" },
+      "reason": "Go takes a positional atespace and sends it as given; ate-env-api reads an empty atespace as ate-env"
+    },
+    "want": {
+      "capability": "v2.1900000000.k1.dG9rZW46c3RhdGlj.9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f",
+      "expire_time": 1900000000
+    }
+  },
+  {
+    "name": "atespace_and_ttl",
+    "rule": "the atespace and a whole-second ttl are sent as given",
+    "inputs": { "id": "env1", "atespace": "team-a", "port": 3000, "ttl": 120 },
+    "reply": {
+      "capability": "v2.1900000120.k1.bXRsczpzcGlmZmU.3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+      "expire_time": 1900000120
+    },
+    "want_request": {
+      "id": "env1",
+      "atespace": "team-a",
+      "port": 3000,
+      "ttl": { "seconds": 120, "nanos": 0 }
+    },
+    "want": {
+      "capability": "v2.1900000120.k1.bXRsczpzcGlmZmU.3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+      "expire_time": 1900000120
+    }
+  },
+  {
+    "name": "fractional_ttl",
+    "rule": "a fractional ttl is sent without rounding, and the server's INVALID_ARGUMENT maps to the invalid-argument error",
+    "inputs": { "id": "env1", "port": 8000, "ttl": 90.5 },
+    "reply": { "code": 3, "message": "time_to_live must be whole seconds" },
+    "want_request": {
+      "id": "env1",
+      "atespace": "ate-env",
+      "port": 8000,
+      "ttl": { "seconds": 90, "nanos": 500000000 }
+    },
+    "go_only": {
+      "request": { "atespace": "" },
+      "reason": "Go takes a positional atespace and sends it as given; ate-env-api reads an empty atespace as ate-env"
+    },
+    "want": { "error": "invalid_argument" }
+  },
+  {
+    "name": "sub_minute_ttl",
+    "rule": "a ttl below 60 s is sent, and the server's INVALID_ARGUMENT maps to the invalid-argument error",
+    "inputs": { "id": "env1", "atespace": "team-a", "port": 8000, "ttl": 59 },
+    "reply": { "code": 3, "message": "time_to_live 59s is not in 1m0s to 167h55m0s" },
+    "want_request": {
+      "id": "env1",
+      "atespace": "team-a",
+      "port": 8000,
+      "ttl": { "seconds": 59, "nanos": 0 }
+    },
+    "want": { "error": "invalid_argument" }
+  },
+  {
+    "name": "permission_denied",
+    "rule": "a principal not bound to the atespace",
+    "inputs": { "id": "env1", "atespace": "team-b", "port": 8000 },
+    "reply": {
+      "code": 7,
+      "message": "principal oidc:issuer:alice may not use atespace \"team-b\""
+    },
+    "want_request": { "id": "env1", "atespace": "team-b", "port": 8000 },
+    "want": { "error": "permission_denied" }
+  },
+  {
+    "name": "failed_precondition",
+    "rule": "a server without -port-capability-key-file",
+    "inputs": { "id": "env1", "atespace": "team-a", "port": 8000 },
+    "reply": { "code": 9, "message": "MintPortCapability needs -port-capability-key-file" },
+    "want_request": { "id": "env1", "atespace": "team-a", "port": 8000 },
+    "want": { "error": "failed_precondition" }
+  },
+  {
+    "name": "unimplemented",
+    "rule": "a server that predates the RPC: the gRPC error with its code, no SDK error kind",
+    "inputs": { "id": "env1", "atespace": "team-a", "port": 8000 },
+    "reply": { "code": 12, "message": "unknown method MintPortCapability" },
+    "want_request": { "id": "env1", "atespace": "team-a", "port": 8000 },
+    "want": { "error": "rpc", "code": 12 }
+  }
+]

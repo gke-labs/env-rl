@@ -83,6 +83,7 @@ actor boots. Retry until it serves (see the how-to below).
 | `Client.check_egress()` / `Env.check_egress()` | `EnvironmentService.CheckEnvironmentEgress` | ate-env-api → guest `NetworkService.ResolveHosts` |
 | `Client.probe()` / `Env.probe()` / `Env.is_alive()` | `EnvironmentService.ProbeEnvironment` | ate-env-api → control plane (and guest `ProcessService.GetProcess` when `RUNNING`) |
 | `Client.server_info()` | `EnvironmentService.GetServerInfo` | answered by ate-env-api |
+| `Client.mint_port_capability()` / `Env.mint_port_capability()` | `EnvironmentService.MintPortCapability` | answered by ate-env-api |
 | `Client.env()` | *(no RPC — returns a handle)* | — |
 | `Env.start_process()` | `ProcessService.StartProcess` | proxied to guest |
 | `Env.process()` | *(no RPC — returns a handle)* | — |

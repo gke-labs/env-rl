@@ -124,4 +124,5 @@ var SpanOperationsForTest = []string{
 	opListPlacementDomains,
 	opWarmImage,
 	opCheckImagePull,
+	opMintPortCapability,
 }

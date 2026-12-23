@@ -249,7 +249,7 @@ listener. [docs/api.md](./docs/api.md) describes each RPC.
 
 | Service | Definition | RPCs |
 |---|---|---|
-| `EnvironmentService` | [`env.proto`](./proto/ateenv/v1alpha/env.proto) | Lifecycle: `CreateEnvironment`, `GetEnvironment`, `ListEnvironments`, `ProbeEnvironment`, `SuspendEnvironment`, `DeleteEnvironment`, `ForkEnvironment`, `SetEnvironmentTimeToLive`. Images and placement: `GetImageStatus`, `EnsureImageTemplate`, `ListPlacementDomains`, `WarmImage`, `CheckImagePull`. Egress: `SetEnvironmentEgressPolicy`, `GetEnvironmentEgressPolicy`, `CheckEnvironmentEgress`. Server: `GetServerInfo`. |
+| `EnvironmentService` | [`env.proto`](./proto/ateenv/v1alpha/env.proto) | Lifecycle: `CreateEnvironment`, `GetEnvironment`, `ListEnvironments`, `ProbeEnvironment`, `SuspendEnvironment`, `DeleteEnvironment`, `ForkEnvironment`, `SetEnvironmentTimeToLive`. Images and placement: `GetImageStatus`, `EnsureImageTemplate`, `ListPlacementDomains`, `WarmImage`, `CheckImagePull`. Egress: `SetEnvironmentEgressPolicy`, `GetEnvironmentEgressPolicy`, `CheckEnvironmentEgress`. Server: `GetServerInfo`. Port proxy: `MintPortCapability`. |
 | `ProcessService` | [`guest.proto`](./proto/ateenv/v1alpha/guest.proto) | `StartProcess`, `GetProcess`, `StreamProcessOutput`, `WriteProcessInput`, `SignalProcess`, `ResizeProcess`. |
 | `FileSystemService` | [`guest.proto`](./proto/ateenv/v1alpha/guest.proto) | `ReadFile`, `WriteFile`. |
 

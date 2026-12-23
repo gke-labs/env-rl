@@ -1793,12 +1793,18 @@ class Client:
         req = env_pb2.MintPortCapabilityRequest(id=id, atespace=atespace, port=port)
         if ttl is not None:
             req.time_to_live.FromTimedelta(_as_timedelta(ttl))
-        try:
-            resp = await self._environments.MintPortCapability(
-                req, metadata=self._auth_metadata()
-            )
-        except grpc.RpcError as e:
-            raise map_rpc_error(e) from e
+        # The span never carries the capability (CA-77).
+        with self._rpc_span(
+            "mint_port_capability",
+            "MintPortCapability",
+            lambda: {"ate.actor.name": id, "ate.atespace": atespace},
+        ):
+            try:
+                resp = await self._environments.MintPortCapability(
+                    req, metadata=self._auth_metadata()
+                )
+            except grpc.RpcError as e:
+                raise map_rpc_error(e) from e
         return _port_capability_from_pb(resp)
 
     def env(self, id: str, *, atespace: str = DEFAULT_ATESPACE) -> Env:

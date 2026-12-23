@@ -115,7 +115,9 @@ type ClientOptions struct {
 	// set_environment_egress_policy, get_environment_egress_policy,
 	// check_environment_egress, probe_environment, get_server_info,
 	// get_image_status, ensure_image_template, list_placement_domains,
-	// warm_image, check_image_pull, start_process, exec, read_file, write_file) with ate.* / ate_env.* attributes, the same as the Python
+	// warm_image, check_image_pull, mint_port_capability, start_process,
+	// exec, read_file, write_file) with ate.* / ate_env.* attributes, the
+	// same as the Python
 	// client's, and send their W3C trace context to ate-env-api so its spans
 	// join the same trace. Nil means no spans; the client never creates an
 	// exporter itself (see NewTracerProvider). With GRPCConn set, the client
@@ -963,10 +965,13 @@ func (c *Client) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 // without -port-capability-key-file answers codes.FailedPrecondition: check
 // ServerInfo's features for "port_capability_mint" first. A server that
 // predates the RPC answers codes.Unimplemented.
-func (c *Client) MintPortCapability(ctx context.Context, atespace, id string, port int, ttl time.Duration) (string, time.Time, error) {
+func (c *Client) MintPortCapability(ctx context.Context, atespace, id string, port int, ttl time.Duration) (_ string, _ time.Time, err error) {
 	if port < 1 || port > 65535 {
 		return "", time.Time{}, fromGRPCError(status.Errorf(codes.InvalidArgument, "port %d is not in 1 to 65535", port))
 	}
+	// The span never carries the capability (CA-77).
+	ctx, span := c.tracer.startRPC(ctx, opMintPortCapability, "MintPortCapability", AttrActorName.String(id), AttrAtespace.String(atespace))
+	defer func() { endSpan(span, err) }()
 	req := &ateenvv1alpha.MintPortCapabilityRequest{Id: id, Atespace: atespace, Port: int32(port)}
 	if ttl != 0 {
 		req.TimeToLive = durationpb.New(ttl)

@@ -123,6 +123,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.server_info_delay_s = 0.0
         self.server_info_timeouts: list[float | None] = []
         self.required_auth_token: str | None = None
+        # MintPortCapability: the requests it got.
+        self.mint_requests: list[env_pb2.MintPortCapabilityRequest] = []
         self.list_page_sizes: list[int] = []
         self.list_selectors: list[dict[str, str]] = []
         self.list_timeouts: list[float | None] = []
@@ -971,6 +973,28 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             return resp
         finally:
             self._active_pulls -= 1
+
+    async def MintPortCapability(self, request, context):
+        # Mirror ate-env-api's time_to_live rule (CA-62): unset or zero is one
+        # hour, else whole seconds from 60 to 604500. The capability is a
+        # placeholder in the v2 shape.
+        await self._check_auth(context)
+        self.mint_requests.append(request)
+        ttl = request.time_to_live
+        seconds = 3600
+        if ttl.seconds or ttl.nanos:
+            if ttl.nanos or not 60 <= ttl.seconds <= 604500:
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "time_to_live must be whole seconds from 60 to 604500",
+                )
+            seconds = ttl.seconds
+        expiry = int(datetime.now(timezone.utc).timestamp()) + seconds
+        resp = env_pb2.MintPortCapabilityResponse(
+            capability=f"v2.{expiry}.k1.dG9rZW46c3RhdGlj.{request.port:064x}"
+        )
+        resp.expire_time.FromSeconds(expiry)
+        return resp
 
     async def GetServerInfo(self, request, context):
         await self._check_auth(context)

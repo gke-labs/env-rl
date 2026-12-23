@@ -52,6 +52,7 @@ from .types import (
     EnvironmentInfo,
     EnvironmentStatus,
     GuestProbe,
+    PortCapability,
     ProbeResult,
     ProcessInfo,
     ProcessOutput,
@@ -164,6 +165,14 @@ class Env:
         """Move or remove the environment's deadline; as ``Client.set_time_to_live``."""
         return await self._client.set_time_to_live(
             self._id, time_to_live, atespace=self._atespace
+        )
+
+    async def mint_port_capability(
+        self, port: int, ttl: float | timedelta | None = None
+    ) -> PortCapability:
+        """Mint a port capability for ``port``; as ``Client.mint_port_capability``."""
+        return await self._client.mint_port_capability(
+            self._id, port, atespace=self._atespace, ttl=ttl
         )
 
     async def fork(
