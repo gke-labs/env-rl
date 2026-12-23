@@ -133,6 +133,7 @@ type Config struct {
 	// the end of its episode. The step barrier then includes the parking and
 	// there is no park event. Requires a suspend park or ParkDelete, and not
 	// ImagesPerStep, which retires its environments anyway.
+	// A working-set run (usesWorkingSet) releases each sandbox the same way.
 	ParkEach bool
 
 	// Schedule is an optional pre-resolved step-by-step schedule. When set (or
@@ -1479,23 +1480,28 @@ func (r *runner) stepParkEach(ctx context.Context, envs []*environment, step int
 			r.remove(ctx, e, step)
 			return
 		}
-		last := step == r.cfg.Steps
-		switch {
-		case last && r.cfg.Keep && r.cfg.Park == ParkDelete:
-			// Keep leaves the fleet awake, as the barrier path does.
-		case r.cfg.Park == ParkDelete, last && !r.cfg.Keep:
-			r.remove(ctx, e, step)
-		case r.cfg.Park == ParkSuspend, r.cfg.Park == ParkSuspendSync:
-			r.suspendWithMode(ctx, e, step, false)
-		case r.cfg.Park == ParkSuspendAsync:
-			r.suspendWithMode(ctx, e, step, true)
-		}
+		r.parkOne(ctx, e, step, step == r.cfg.Steps)
 	})
 	live := len(envs) - r.countFailed(envs)
 	r.rec.Record(Event{RunID: r.cfg.RunID, Event: EventBarrier, Step: step, DurMS: ms(time.Since(barrier)),
 		OK: ctx.Err() == nil, Count: live})
 	r.log.Info("step done", slog.Int("step", step), slog.Duration("barrier", time.Since(barrier)),
 		slog.Int("live", live), slog.Int("failed", r.failed), slog.Int("rewarded", r.rewarded))
+}
+
+// parkOne parks e after its replay on step by the park mode. On the last
+// step it deletes e instead, unless Keep is set (see stepParkEach).
+func (r *runner) parkOne(ctx context.Context, e *environment, step int, last bool) {
+	switch {
+	case last && r.cfg.Keep && r.cfg.Park == ParkDelete:
+		// Keep leaves the fleet awake, as the barrier path does.
+	case r.cfg.Park == ParkDelete, last && !r.cfg.Keep:
+		r.remove(ctx, e, step)
+	case r.cfg.Park == ParkSuspend, r.cfg.Park == ParkSuspendSync:
+		r.suspendWithMode(ctx, e, step, false)
+	case r.cfg.Park == ParkSuspendAsync:
+		r.suspendWithMode(ctx, e, step, true)
+	}
 }
 
 func (r *runner) runScheduledSteps(ctx context.Context) error {
@@ -1644,6 +1650,32 @@ func (r *runner) runScheduledSteps(ctx context.Context) error {
 				return
 			}
 
+			// ParkEach releases the sandbox here, inside its Width slot,
+			// so a finished task does not hold a slot awake until the
+			// barrier. A suspended sandbox joins the working set at the
+			// barrier, as without ParkEach.
+			if r.cfg.ParkEach && ctx.Err() == nil {
+				opStart := time.Now()
+				switch {
+				case sIdx+1 == len(job.Steps):
+					r.parkOne(ctx, e, stepNum, true)
+					if e.sb == nil {
+						return
+					}
+					// Kept, or the cleanup deletes it.
+				case parkPolicy == schema.ParkDelete:
+					rerr := ws.Release(ctx, entry)
+					r.rec.Record(r.event(EventDelete, e, stepNum, time.Since(opStart), rerr))
+					return
+				default:
+					rerr := ws.Suspend(ctx, entry)
+					r.rec.Record(r.event(EventSuspend, e, stepNum, time.Since(opStart), rerr))
+					if rerr != nil {
+						return
+					}
+				}
+			}
+
 			active[i] = entry
 		})
 
@@ -1652,7 +1684,10 @@ func (r *runner) runScheduledSteps(ctx context.Context) error {
 		var stepOverlapMS float64
 
 		if sIdx+1 < len(job.Steps) && ctx.Err() == nil {
-			if parkPolicy == schema.ParkSuspendAsync {
+			if parkPolicy == schema.ParkSuspendAsync || r.cfg.ParkEach {
+				// With ParkEach each sandbox is parked already: Release
+				// only pools it. The barrier covers the parking and there
+				// is no park event.
 				for _, entry := range active {
 					if entry != nil {
 						_ = ws.Release(ctx, entry)
@@ -1705,7 +1740,7 @@ func (r *runner) runScheduledSteps(ctx context.Context) error {
 				}
 			}
 
-			if parkPolicy == schema.ParkSuspendAsync {
+			if parkPolicy == schema.ParkSuspendAsync && !r.cfg.ParkEach {
 				parkStart := time.Now()
 				overlap, _ := ws.AwaitAsyncSuspends(ctx, barrierDoneAt, time.Now())
 				for i, entry := range active {
