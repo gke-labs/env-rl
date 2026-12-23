@@ -15,7 +15,8 @@
 """Unit tests for the helpers of hack/ci/e2e.py, without a cluster: the
 global viewer binding (the pure merge, and the read and the ensure over a
 scripted lib.run), the manifest hardening checks MH-4, MH-5, MH-13 and MH-16,
-the TLS plumbing of CA-19, and the OIDC and policy check CA-21."""
+the TLS plumbing of CA-19, the OIDC and policy check CA-21, and the minted
+capability check CA-76."""
 
 import contextlib
 import json
@@ -758,12 +759,15 @@ CA21_OK = {
 
 class _CA21Kubectl:
     """Scripts lib.run for check_ca21_oidc_policy: the issuer, the manifest
-    render, and a terminated caller pod per name with results[name]."""
+    render, the key Secret of CA-76 (missing unless secret_exists), and a
+    terminated caller pod per name with results[name]."""
 
-    def __init__(self, results: dict[str, tuple[int, str]]):
+    def __init__(self, results: dict[str, tuple[int, str]], secret_exists: bool = False):
         self.results = results
+        self.secret_exists = secret_exists
         self.calls: list[tuple[tuple[str, ...], str | None]] = []
         self.files: dict[str, str] = {}
+        self.ca76: list[tuple] = []
 
     def __call__(self, *argv, input=None, **_kw):
         argv = tuple(str(a) for a in argv)
@@ -771,6 +775,8 @@ class _CA21Kubectl:
         out = ""
         if argv[-1] == "/.well-known/openid-configuration":
             out = json.dumps({"issuer": ISSUER, "jwks_uri": "https://172.18.0.2:6443/openid/v1/jwks"})
+        elif argv[:3] == ("ate-env", "manifest", "port-capability-secret"):
+            out = "key-secret"
         elif argv[:2] == ("ate-env", "manifest"):
             for flag in ("--api-oidc-config-file", "--api-authz-policy-file"):
                 self.files[flag] = Path(argv[argv.index(flag) + 1]).read_text()
@@ -782,6 +788,8 @@ class _CA21Kubectl:
         elif "get" in argv and "pod" in argv:
             code = self.results[argv[argv.index("pod") + 1]][0]
             out = json.dumps({"status": {"containerStatuses": [{"state": {"terminated": {"exitCode": code}}}]}})
+        elif "get" in argv and "secret" in argv:
+            return subprocess.CompletedProcess(list(argv), 0 if self.secret_exists else 1, stdout="", stderr="NotFound")
         return subprocess.CompletedProcess(list(argv), 0, stdout=out, stderr="")
 
     def pods(self) -> dict[str, dict]:
@@ -797,7 +805,15 @@ def _run_ca21(monkeypatch, fake: _CA21Kubectl):
     monkeypatch.setattr(e2e.lib, "pipe", lambda *a, **k: subprocess.CompletedProcess([], 0))
     monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
     monkeypatch.setattr(e2e.lib.time, "sleep", lambda *_a: None)
-    e2e.check_ca21_oidc_policy(SimpleNamespace(context="kind-test"), Path("ate-env"), "ate-env", "default-template", CA21_IMGS)
+
+    def ca76(*args):
+        fake.ca76.append(args)
+        fake.calls.append((("check_ca76_minted_capability",), None))
+
+    monkeypatch.setattr(e2e, "check_ca76_minted_capability", ca76)
+    e2e.check_ca21_oidc_policy(
+        Path("/repo"), SimpleNamespace(context="kind-test"), Path("ate-env"), "ate-env", "default-template", CA21_IMGS, 17777, "ca-pem"
+    )
 
 
 def test_ca21_passes_and_deploys_oidc_without_the_network_policy(monkeypatch):
@@ -865,6 +881,107 @@ def test_ca21_passes_and_deploys_oidc_without_the_network_policy(monkeypatch):
     assert argvs[-1][2:5] == ("delete", "namespace", e2e.CA21_NS)
 
 
+def test_ca76_phase_deploys_the_key_secret_and_the_port_proxy_and_runs_the_test(monkeypatch):
+    fake = _CA21Kubectl(CA21_OK)
+    _run_ca21(monkeypatch, fake)
+    argvs = [a for a, _ in fake.calls]
+    manifest = next(a for a in argvs if a[:2] == ("ate-env", "manifest") and a[2] != "port-capability-secret")
+    assert manifest[manifest.index("--port-proxy-atespaces") + 1] == "ate-env"
+    assert manifest[manifest.index("--api-port-capability-secret") + 1] == e2e.CA76_SECRET
+    # The Secret is created before the deployment that mounts it.
+    gen = argvs.index(("ate-env", "manifest", "port-capability-secret", "--namespace", "ate-env", "--name", e2e.CA76_SECRET))
+    create = next(i for i, (a, inp) in enumerate(fake.calls) if a[-3:] == ("create", "-f", "-") and inp == "key-secret")
+    apply_manifest = next(i for i, (a, inp) in enumerate(fake.calls) if "apply" in a and inp == "rendered-manifest")
+    assert gen < create < apply_manifest
+    # CA-76 runs once after the delete pod of CA-21 and before the namespace
+    # of its ServiceAccount goes.
+    assert fake.ca76 == [(Path("/repo"), SimpleNamespace(context="kind-test"), "ate-env", "default-template", 17777, "ca-pem")]
+    ca76 = argvs.index(("check_ca76_minted_capability",))
+    delete_pod = max(i for i, (a, inp) in enumerate(fake.calls) if inp and '"name": "ca21-delete"' in inp)
+    assert delete_pod < ca76 < len(argvs) - 1
+    assert argvs[-1][2:5] == ("delete", "namespace", e2e.CA21_NS)
+
+
+def test_ca76_keeps_an_existing_key_secret(monkeypatch):
+    fake = _CA21Kubectl(CA21_OK, secret_exists=True)
+    _run_ca21(monkeypatch, fake)
+    argvs = [a for a, _ in fake.calls]
+    assert not any(a[:3] == ("ate-env", "manifest", "port-capability-secret") for a in argvs)
+    assert not any(a[-3:] == ("create", "-f", "-") for a in argvs)
+
+
+def _run_ca76(monkeypatch, tmp_path, *, rootfs_image="py@sha256:abc", tests=1, skipped=0, code=0, steps=None):
+    """Runs check_ca76_minted_capability over a scripted lib.run, whose
+    pytest writes a JUnit report of tests and skipped and exits code. Returns
+    the calls as (argv, env), and appends each lib.step to steps."""
+    calls = []
+    steps = [] if steps is None else steps
+
+    def run(*argv, env=None, **_kw):
+        argv = tuple(str(a) for a in argv)
+        calls.append((argv, env))
+        out = ""
+        if "token" in argv:
+            out = "oidc-token\n"
+        elif "logs" in argv:
+            out = "api log line\n"
+        elif argv[0] == "pytest":
+            junit = next(a.split("=", 1)[1] for a in argv if a.startswith("--junitxml="))
+            Path(junit).write_text(f'<testsuites><testsuite tests="{tests}" skipped="{skipped}"/></testsuites>')
+            return subprocess.CompletedProcess(list(argv), code, stdout=None, stderr=None)
+        return subprocess.CompletedProcess(list(argv), 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(e2e.lib, "run", run)
+    monkeypatch.setattr(e2e.lib, "step", lambda msg, *_a, **_k: steps.append(msg))
+    monkeypatch.setattr(e2e.lib, "port_forward", lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(e2e, "pytest_cmd", lambda: ["pytest"])
+    target = SimpleNamespace(context="kind-test", rootfs_image=rootfs_image)
+    e2e.check_ca76_minted_capability(tmp_path, target, "ate-env", "default-template", 17777, "ca-pem")
+    return calls
+
+
+def test_ca76_runs_the_test_with_a_token_of_the_bound_pod(monkeypatch, tmp_path):
+    calls = _run_ca76(monkeypatch, tmp_path)
+    token = calls[0][0]
+    flag = lambda f: token[token.index(f) + 1]
+    assert token[:6] == ("kubectl", "--context=kind-test", "-n", e2e.CA21_NS, "create", "token")
+    assert token[6] == e2e.CA21_BOUND_SA
+    assert flag("--audience") == e2e.CA21_AUDIENCE
+    assert "--bound-object-name" not in token
+    argv, env = calls[1]
+    assert argv[0] == "pytest" and argv[1] == str(tmp_path / "clients/python/tests/e2e/test_full_stack.py")
+    assert argv[argv.index("-k") + 1] == e2e.CA76_TEST == "test_ca76_kind_oidc_minted_capability"
+    assert env["SUBSTRATE_ENV_AUTH_TOKEN"] == "oidc-token"
+    assert env["ATE_ENV_CA76_PRINCIPAL"] == "oidc:cluster:system:serviceaccount:ate-env-ca21:ca21-bound"
+    assert env["ATE_ENV_CA76_DENIED_ATESPACE"] == e2e.CA21_OTHER_ATESPACE
+    assert env["ATE_ENV_API_TARGET"] == "https://127.0.0.1:17777"
+    assert env["SUBSTRATE_ENV_TLS_SERVER_NAME"] == e2e.api_server_name("ate-env")
+    assert env["ATE_ENV_ROOTFS_IMAGE"] == "py@sha256:abc" and env["ATE_ENV_TEMPLATE"] == "default-template"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "result, want",
+    [
+        ({"code": 1}, "exited 1\nate-env-api logs:\napi log line"),
+        ({"skipped": 1}, "ran 1 tests and skipped 1"),
+        ({"tests": 0}, "ran 0 tests"),
+    ],
+)
+def test_ca76_fails_on_a_failed_or_skipped_test(monkeypatch, tmp_path, result, want):
+    steps = []
+    with pytest.raises(RuntimeError, match=want) as exc:
+        _run_ca76(monkeypatch, tmp_path, steps=steps, **result)
+    # The token is a credential: it is in no step and in no error.
+    assert "oidc-token" not in str(exc.value) + "".join(steps)
+
+
+def test_ca76_does_not_run_without_a_rootfs_image(monkeypatch, tmp_path):
+    steps = []
+    assert _run_ca76(monkeypatch, tmp_path, rootfs_image=None, steps=steps) == []
+    assert steps == ["WARNING: CA-76 NOT RUN: the echo server needs python3 from ATE_ENV_ROOTFS_IMAGE"]
+
+
 def test_ca21_caller_pod_mounts_only_the_projected_token_and_the_trust_bundle():
     pod = e2e.ca21_caller_pod("p", "cli:img", "ca21-bound", "ate-env-api", ["server-info"])
     spec = pod["spec"]
@@ -896,6 +1013,7 @@ def test_ca21_fails_on_a_wrong_result(monkeypatch, name, result, want):
         _run_ca21(monkeypatch, fake)
     # The delete pod runs whenever the create passed; the namespace still goes.
     assert ("ca21-delete" in fake.pods()) == (name != "ca21-create")
+    assert fake.ca76 == []
     assert [a for a, _ in fake.calls][-1][2:5] == ("delete", "namespace", e2e.CA21_NS)
 
 
