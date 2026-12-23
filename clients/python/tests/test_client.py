@@ -270,17 +270,12 @@ async def test_server_info_unimplemented_on_an_older_server():
         await server.stop(None)
 
 
-async def test_ca73_mint_port_capability(fake_stack, spans):
+async def test_ca73_mint_port_capability(fake_stack):
     """CA-73: Client.mint_port_capability and Env.mint_port_capability send the
     id, the atespace (default ate-env), the port and the ttl as given (unset
     when not given), return the capability and its expiry, and map the
-    server's INVALID_ARGUMENT for a fractional or sub-60 s ttl. The span
-    names the environment and carries no capability MAC (CA-77)."""
-    from ate_env_rl import TracerConfig
-    from ate_env_rl.telemetry import tracing
-
+    server's INVALID_ARGUMENT for a fractional or sub-60 s ttl."""
     client, fakes = fake_stack
-    client.tracer = tracing.tracer_from_config(TracerConfig(enable_tracing=True))
     before = datetime.now(timezone.utc).replace(microsecond=0)
     got = await client.mint_port_capability("env1", 8000)
     assert isinstance(got, PortCapability)
@@ -319,15 +314,30 @@ async def test_ca73_mint_port_capability(fake_stack, spans):
         (60, 1_000),
     ]
 
+async def test_ca73_mint_port_capability_span(fake_stack, spans):
+    """CA-73/CA-77: the mint_port_capability span names the environment and
+    atespace and carries no capability or MAC on success or error."""
+    from ate_env_rl import TracerConfig
+    from ate_env_rl.telemetry import tracing
+
+    client, _ = fake_stack
+    client.tracer = tracing.tracer_from_config(TracerConfig(enable_tracing=True))
+    await client.mint_port_capability("env1", 8000)
+    await client.env("env2", atespace="team-b").mint_port_capability(8003, ttl=600)
+    with pytest.raises(InvalidArgumentError):
+        await client.mint_port_capability("env1", 8000, ttl=59)
+
     minted = [s for s in spans.get_finished_spans() if s.name == "ate_env_client.mint_port_capability"]
-    assert len(minted) == 8
+    assert len(minted) == 3
     assert dict(minted[0].attributes)["ate.actor.name"] == "env1"
     assert dict(minted[0].attributes)["ate.atespace"] == "ate-env"
+    assert dict(minted[1].attributes)["ate.actor.name"] == "env2"
+    assert dict(minted[1].attributes)["ate.atespace"] == "team-b"
     for span in minted:
         values = [str(v) for v in span.attributes.values()]
         values += [str(v) for e in span.events for v in e.attributes.values()]
         values.append(span.status.description or "")
-        assert not any(v.startswith("v2.") or f"{port:064x}" in v for v in values for port in range(8000, 8005))
+        assert not any(v.startswith("v2.") or f"{port:064x}" in v for v in values for port in (8000, 8003))
 
 
 async def test_env_factory_makes_no_rpc(fake_stack):
