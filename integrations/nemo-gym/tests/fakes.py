@@ -108,6 +108,9 @@ class FakeAteEnv:
     deletes: list[str] = field(default_factory=list)
     suspend_gate: asyncio.Event | None = None
     delete_gate: asyncio.Event | None = None
+    # Holds CreateEnvironment after it made the environment, until the test sets it.
+    create_gate: asyncio.Event | None = None
+    create_entered: asyncio.Event = field(default_factory=asyncio.Event)
     _settling: dict[str, tuple[int, int]] = field(default_factory=dict)
     _probes: int = 0
     _seq: int = 0
@@ -182,6 +185,9 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             "template_atespace": request.template.atespace or DEFAULT_ATESPACE,
             "status": int(EnvironmentStatus.RUNNING),
         }
+        if s.create_gate is not None:
+            s.create_entered.set()
+            await s.create_gate.wait()
         return env_pb2.CreateEnvironmentResponse(environment=s.env_pb(request.id))
 
     async def GetEnvironment(self, request, context):

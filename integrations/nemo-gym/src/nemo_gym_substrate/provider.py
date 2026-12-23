@@ -536,28 +536,6 @@ class SubstrateSandboxProvider:
         atespace = opts.atespace or self._create.atespace
         env_id = f"gym-{uuid.uuid4().hex[:10]}"
 
-        try:
-            env = await asyncio.wait_for(
-                self._ate().create(
-                    env_id,
-                    atespace=atespace,
-                    template_name=template,
-                    template_atespace=atespace,
-                    rootfs_image=rootfs_image,
-                ),
-                timeout=self._connection.request_timeout_s,
-            )
-        except EnvError as exc:
-            raise SandboxCreateError(
-                f"creating substrate env {env_id!r} (template {atespace}/{template}): "
-                f"{_describe(exc)}"
-            ) from exc
-        except asyncio.TimeoutError as exc:
-            raise SandboxCreateError(
-                f"creating substrate env {env_id!r}: no answer from "
-                f"{self._connection.api_url} within {self._connection.request_timeout_s}s"
-            ) from exc
-
         handle = SandboxHandle(
             sandbox_id=env_id,
             provider_name=self.name,
@@ -569,6 +547,36 @@ class SubstrateSandboxProvider:
                 "ports": ports,
             },
         )
+        rpc = asyncio.ensure_future(
+            self._ate().create(
+                env_id,
+                atespace=atespace,
+                template_name=template,
+                template_atespace=atespace,
+                rootfs_image=rootfs_image,
+            )
+        )
+        rpc.add_done_callback(lambda t: t.cancelled() or t.exception())  # never "never retrieved"
+        try:
+            # Shielded: the server can still make the environment after a cancel
+            # or a timeout, so the cleanup waits for the answer before it deletes.
+            env = await asyncio.wait_for(
+                asyncio.shield(rpc), timeout=self._connection.request_timeout_s
+            )
+        except EnvError as exc:
+            raise SandboxCreateError(
+                f"creating substrate env {env_id!r} (template {atespace}/{template}): "
+                f"{_describe(exc)}"
+            ) from exc
+        except asyncio.TimeoutError as exc:
+            await self._clean_up_failed_create(handle, rpc)
+            raise SandboxCreateError(
+                f"creating substrate env {env_id!r}: no answer from "
+                f"{self._connection.api_url} within {self._connection.request_timeout_s}s"
+            ) from exc
+        except asyncio.CancelledError:
+            await self._clean_up_failed_create(handle, rpc)
+            raise
         try:
             await self._wait_ready(env, spec.ready_timeout_s or self._create.ready_timeout_s)
             for target_path, content in (spec.files or {}).items():
@@ -580,14 +588,19 @@ class SubstrateSandboxProvider:
             # so it is parked like after a command; the first exec wakes it.
             await self._park_when_idle(handle)
         except BaseException:
-            # The caller gets no handle, so nothing else can close the sandbox.
-            # The close is a task of its own, so a second cancel does not stop it.
-            cleanup = asyncio.create_task(self._close_after_failed_create(handle))
-            self._cleanup_tasks.add(cleanup)
-            cleanup.add_done_callback(self._cleanup_tasks.discard)
-            await asyncio.shield(cleanup)
+            await self._clean_up_failed_create(handle)
             raise
         return handle
+
+    async def _clean_up_failed_create(
+        self, handle: SandboxHandle, rpc: asyncio.Future[Env] | None = None
+    ) -> None:
+        # The caller gets no handle, so nothing else can close the sandbox.
+        # The close is a task of its own, so a second cancel does not stop it.
+        cleanup = asyncio.create_task(self._close_after_failed_create(handle, rpc))
+        self._cleanup_tasks.add(cleanup)
+        cleanup.add_done_callback(self._cleanup_tasks.discard)
+        await asyncio.shield(cleanup)
 
     async def exec(
         self,
@@ -1311,7 +1324,17 @@ class SubstrateSandboxProvider:
             return_code=final.exit_code,
         )
 
-    async def _close_after_failed_create(self, handle: SandboxHandle) -> None:
+    async def _close_after_failed_create(
+        self, handle: SandboxHandle, rpc: asyncio.Future[Env] | None
+    ) -> None:
+        if rpc is not None:
+            # A delete that arrives before the create would find nothing.
+            done, _ = await asyncio.wait([rpc], timeout=self._connection.request_timeout_s)
+            if not done:
+                rpc.cancel()
+                logger.warning(
+                    "creating substrate env %s: no answer, it may remain", handle.sandbox_id
+                )
         # An error here would replace the error of create().
         try:
             await self.close(handle)

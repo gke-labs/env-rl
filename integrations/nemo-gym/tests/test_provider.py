@@ -181,7 +181,9 @@ def test_create_cancelled_deletes_env(step, monkeypatch):
                     assert len(fake.envs) == 1
                     task.cancel()
                     if fake.suspend_gate is not None:
-                        fake.suspend_gate.set()  # the delete waits for the park
+                        await asyncio.sleep(0.1)
+                        assert not fake.deletes, "the delete did not wait for the park"
+                        fake.suspend_gate.set()
                     while not fake.deletes:
                         assert not task.done(), "create returned without a delete"
                         await asyncio.sleep(0.01)
@@ -204,6 +206,45 @@ def test_create_cancelled_deletes_env(step, monkeypatch):
                 fake.delete_gate.set()
                 if fake.suspend_gate is not None:
                     fake.suspend_gate.set()
+
+    run(t())
+
+
+@pytest.mark.parametrize("how", ["cancel", "timeout", "no answer"])
+def test_create_interrupted_during_the_rpc_deletes_env(how, caplog):
+    """NG-1: a create cancelled or timed out while CreateEnvironment is in flight
+    waits for its answer, then deletes the environment. Without an answer, it
+    logs a warning and deletes anyway."""
+
+    async def t():
+        async with stack(connection={"request_timeout_s": 0.4}) as (provider, fake):
+            fake.create_gate = asyncio.Event()
+            try:
+                task = asyncio.create_task(provider.create(SandboxSpec()))
+                await asyncio.wait_for(fake.create_entered.wait(), timeout=5)
+                assert len(fake.envs) == 1
+                if how == "cancel":
+                    task.cancel()
+
+                async def until_the_cleanup_starts():  # the cancel or the timeout landed
+                    while not provider._cleanup_tasks:
+                        assert not task.done(), "create returned without a cleanup"
+                        await asyncio.sleep(0.01)
+
+                await asyncio.wait_for(until_the_cleanup_starts(), timeout=5)
+                await asyncio.sleep(0.1)
+                assert not fake.deletes, "the delete did not wait for the create"
+                if how != "no answer":
+                    fake.create_gate.set()
+                expected = asyncio.CancelledError if how == "cancel" else SandboxCreateError
+                with caplog.at_level(logging.WARNING, logger="nemo_gym_substrate.provider"):
+                    with pytest.raises(expected):
+                        await asyncio.wait_for(task, timeout=5)
+                assert fake.deletes and fake.envs == {}
+                no_answer = any("no answer, it may remain" in r.message for r in caplog.records)
+                assert no_answer == (how == "no answer")
+            finally:
+                fake.create_gate.set()
 
     run(t())
 
@@ -233,7 +274,10 @@ def test_create_keeps_its_error_when_the_delete_fails(cancel, monkeypatch, caplo
             else:
                 fail.set()
             with caplog.at_level(logging.WARNING, logger="nemo_gym_substrate.provider"):
-                with pytest.raises(asyncio.CancelledError if cancel else ValueError):
+                with pytest.raises(
+                    asyncio.CancelledError if cancel else ValueError,
+                    match=None if cancel else "seeding failed",
+                ):
                     await task
             assert len(fake.envs) == 1
             assert any("Channel is closed" in r.message for r in caplog.records)
