@@ -8,11 +8,21 @@ File operations and remote command execution take the environment ID first, foll
 ```bash
 $ ate-env create dev1
 $ ate-env dev1 shell 'uname -a'
+$ ate-env dev1 attach
 $ echo "hello world" | ate-env dev1 write /app/msg.txt
 $ ate-env dev1 read /app/msg.txt
 $ ate-env suspend dev1
 $ ate-env delete dev1
 ```
+
+`ate-env <id> attach [flags] [-- command...]` opens an interactive PTY session in the environment.
+It requires a terminal on stdin (use `shell -i` for scripts) and a server whose `GetServerInfo`
+lists `pty`. Without `--`, it runs `bash` when available and falls back to `sh`. Pass `--cwd` to
+set the working directory, `--timeout` to set the process timeout (0 leaves the guest default, 1h),
+and `-- command...` to run an explicit argument list without shell joining. It copies only `TERM`
+(`xterm-256color` when unset or empty) from the local environment, forwards `SIGWINCH` resizes,
+restores the terminal and sends `SIGHUP` to the remote process (waiting up to 5s) on `SIGINT`,
+`SIGTERM` or `SIGHUP`, and exits with the process's exit code (or 128 plus the signal number).
 
 Subcommand names (`create`, `get`, `image-status`, `placement-domains`, `warm-image`, `delete`,
 `suspend`, `manifest`, `server-info`, `help`, `completion`) are reserved: `ate-env create` rejects them as environment IDs, because `ate-env <id> ...` cannot reach
@@ -28,6 +38,7 @@ Common environment commands:
   ate-env <id> read <path>       Print an environment file to stdout
   ate-env <id> write <path>      Write stdin to an environment file
   ate-env <id> shell <cmdline>   Run a shell command line in the environment
+  ate-env <id> attach            Open an interactive terminal in the environment
 
 Usage:
   ate-env [command]
