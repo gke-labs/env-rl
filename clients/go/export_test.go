@@ -39,9 +39,9 @@ const PollRetries = pollRetries
 // deliver no message before a follow of the output fails.
 const OutputAttempts = outputAttempts
 
-// SetOutputWindowForTest sets how long a follow stream of c stays open
-// before the client ends it and reopens it, so a test of the window runs
-// fast.
+// SetOutputWindowForTest sets how long a follow stream of c stays open before
+// the client ends it and reopens it, and the age at which a Process.Attach
+// input stream rotates before the next read, so a test of the window runs fast.
 func SetOutputWindowForTest(c *Client, window time.Duration) {
 	c.outputWindow = window
 }
@@ -102,6 +102,9 @@ func EnvIdentityForTest(e *Env) (string, string) {
 	return e.uid, e.guestBootID
 }
 
+// SpanOperationsForTest lists the span operations shared with the Python
+// client in proto/testdata/client-parity/spans.json. opAttach stays out until
+// the Python client adds attach.
 var SpanOperationsForTest = []string{
 	opCreateEnvironment,
 	opGetEnvironment,

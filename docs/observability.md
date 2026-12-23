@@ -92,7 +92,7 @@ A Go client's spans take the place of the `ate_env_client.*` ones, named
 `list_environments`, `suspend_environment`, `delete_environment`,
 `set_environment_time_to_live`, `fork_environment`, `set_environment_egress_policy`,
 `get_environment_egress_policy`, `check_environment_egress`, `probe_environment`, `get_server_info`, `get_image_status`,
-`ensure_image_template`, `list_placement_domains`, `warm_image`, `check_image_pull`, `mint_port_capability`, `start_process`, `exec`, `read_file`, `write_file`), as children
+`ensure_image_template`, `list_placement_domains`, `warm_image`, `check_image_pull`, `mint_port_capability`, `start_process`, `exec`, `attach` (Go-only), `read_file`, `write_file`), as children
 of whatever span the caller's context carries.
 
 The swebench loader writes each event when its operation finishes (the
@@ -141,7 +141,7 @@ message (otelgrpc), which can hold caller-supplied text such as an
 `ate_env.command.executable`, `ate_env.first_command`, `ate_env.exit_code`,
 `ate_env.timed_out`, `ate_env.file.path`, `ate_env.file.size`,
 `ate_env.output_resumes`, the reopens of a broken output stream, on Go's
-`exec` span, Python's `shell` span and the `exec` span of
+`exec` and `attach` spans, Python's `shell` span and the `exec` span of
 `SandboxHandle.exec`, and on failing classified Python spans
 `ate_env.fault.tier`, `ate_env.fault.category`, and tier 1 or tier 3 structured
 `ate_env.fault.detail`, omitted on tier 2). The loader's spans carry its own
@@ -171,7 +171,7 @@ message (otelgrpc), which can hold caller-supplied text such as an
   `ate_env_client_{ready_to_first_command,ttfi,grade,read_file,write_file}_seconds`
   (`source="direct"`) and their `{max,min}` gauges. `Env.Run` and `Env.Shell`
   observe `ate_env_client_exec_seconds` (a non-zero exit code counts as
-  `status="ok"`); `Env.StartProcess` and `Process.Wait` do not. `ttfi` runs
+  `status="ok"`); `Env.StartProcess`, `Process.Wait` and `Process.Attach` do not. `ttfi` runs
   from `Create` or `Fork` to the `Env`'s first command; `Run` with
   `ShellRequest.Phase` `"grade"` also observes `grade`.
 

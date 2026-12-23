@@ -14,6 +14,18 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   all-or-nothing undo, shared tag refcounting, and a per-source waiter cap
   (`Server.MaxForkWaitersPerSource` Go field, default 64, returning `ResourceExhausted` when full)
   (#69).
+- `clients/go`: `Process.Attach`, `AttachOptions`, and `TerminalSize` drive an interactive process
+  session until exit. `Attach` follows output from offset 0 with the same resume loop, 4-minute
+  window, and 11-attempt budget as `Run`, splits stderr for processes without a TTY (a nil `Stdout`
+  or `Stderr` discards that stream while advancing its offset), and stops without reopening on a
+  write error. It opens `WriteProcessInput` lazily, rotates it with `CloseAndRecv` after the window,
+  drops any open input stream on a resumable output failure, sends input at most once, and sends
+  `close` at `io.EOF` (retrying a close-only message on resumable failures without resending data).
+  It clamps `Resize` dimensions to 65535, cancels any in-flight `ResizeProcess` on a resumable
+  output failure, and resends the latest size after an output stream reopened following a resumable
+  failure delivers its response headers or first message. It opens a Go-only `attach` span with
+  `ate_env.output_resumes` when above zero (interactive-attach plan, `AT-1` to `AT-14`, `AT-35`,
+  `AT-38` to `AT-40`).
 - `ate-env manifest --api-port-capability-secret <name>` mounts key `keys.yaml` of that Secret into
   `ate-env-api` as a directory, so a key rotation reaches the pod, and passes
   `-port-capability-key-file`. It fails with `--insecure-no-auth`, and the pod starts once the

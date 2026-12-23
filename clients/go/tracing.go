@@ -55,8 +55,9 @@ const (
 	AttrTimedOut          = attribute.Key("ate_env.timed_out")
 	AttrFilePath          = attribute.Key("ate_env.file.path")
 	AttrFileSize          = attribute.Key("ate_env.file.size")
-	// AttrOutputResumes is how many times Run reopened the output stream
-	// after a failure, set on the exec span when above zero.
+	// AttrOutputResumes is how many times Run or Process.Attach reopened the
+	// output stream after a failure, set on the exec or attach span when
+	// above zero.
 	AttrOutputResumes = attribute.Key("ate_env.output_resumes")
 )
 
@@ -75,6 +76,7 @@ const (
 	opProbeEnvironment           = "probe_environment"
 	opStartProcess               = "start_process"
 	opExec                       = "exec"
+	opAttach                     = "attach"
 	opReadFile                   = "read_file"
 	opWriteFile                  = "write_file"
 	opGetServerInfo              = "get_server_info"

@@ -165,6 +165,14 @@ func (s outputStream) RecvMsg(m any) error {
 // as they happen; Close sends EOF. The process must have been started with
 // stdin enabled. Errors from the guest surface on Write or Close.
 func (p *Process) Stdin(ctx context.Context) (io.WriteCloser, error) {
+	w, err := p.openStdin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+func (p *Process) openStdin(ctx context.Context) (*stdinWriter, error) {
 	stream, err := p.env.conn.process.WriteProcessInput(p.env.withEnv(ctx))
 	if err != nil {
 		return nil, fromGRPCError(err)

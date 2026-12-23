@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -83,6 +84,25 @@ type fakeProcesses struct {
 	onHold      func(outputEnd)
 	outputTimes []time.Time   // when each StreamProcessOutput arrived
 	holds       []attemptHold // one per attempt that ends with Hold
+
+	// exitCh, when set and script is nil, makes StreamProcessOutput send
+	// headers at once and wait until exitCh closes to send the exit message,
+	// or until the caller ends the stream.
+	exitCh <-chan struct{}
+	// onOutput, when set, runs with the 1-based call index and request after
+	// each StreamProcessOutput is recorded.
+	onOutput func(int, *ateenvv1alpha.StreamProcessOutputRequest)
+
+	// acceptInput enables WriteProcessInput and records each stream. When
+	// false, WriteProcessInput returns Unimplemented.
+	acceptInput  bool
+	inputPlan    []inputScript
+	inputStreams []*recordedInput
+	inputNotify  chan struct{}
+
+	resizes      []*ateenvv1alpha.ResizeProcessRequest
+	resizeFn     func(context.Context, *ateenvv1alpha.ResizeProcessRequest) error
+	resizeNotify chan struct{}
 }
 
 // outputAttempt scripts one StreamProcessOutput call of fakeProcesses: its
@@ -93,14 +113,18 @@ type outputAttempt struct {
 	End      outputEnd       `json:"end"`
 	// Repeat plays the attempt this many times in a row; 0 means once.
 	Repeat int `json:"repeat"`
+
+	Before <-chan struct{} `json:"-"` // wait before sending headers or messages
+	Header bool            `json:"-"` // send response headers before messages
 }
 
 // outputMessage is one stdout, stderr or exit message.
 type outputMessage struct {
-	Stdout   *string `json:"stdout"`
-	Stderr   *string `json:"stderr"`
-	ExitCode *int32  `json:"exit_code"`
-	TimedOut *bool   `json:"timed_out"`
+	Stdout   *string         `json:"stdout"`
+	Stderr   *string         `json:"stderr"`
+	ExitCode *int32          `json:"exit_code"`
+	TimedOut *bool           `json:"timed_out"`
+	Wait     <-chan struct{} `json:"-"` // wait before sending this message
 }
 
 // outputEnd is how an attempt ends after its messages: a status (Code and
@@ -117,10 +141,11 @@ type outputEnd struct {
 	Cancel  bool       `json:"cancel"`
 	Close   bool       `json:"close"`
 
-	Hold        bool          `json:"-"`
-	Header      bool          `json:"-"`
-	HeaderDelay time.Duration `json:"-"`
-	Delay       time.Duration `json:"-"`
+	Hold        bool            `json:"-"`
+	Header      bool            `json:"-"`
+	HeaderDelay time.Duration   `json:"-"`
+	Delay       time.Duration   `json:"-"`
+	Wait        <-chan struct{} `json:"-"` // wait after headers and messages before ending
 }
 
 // attemptHold records a held attempt: when its headers went out and when
@@ -170,7 +195,19 @@ func (f *fakeProcesses) playScript(req *ateenvv1alpha.StreamProcessOutputRequest
 	f.script = f.script[1:]
 	onHold := f.onHold
 	f.mu.Unlock()
+	ctx := stream.Context()
+	if err := waitCh(ctx, a.Before); err != nil {
+		return err
+	}
+	if a.Header {
+		if err := stream.SendHeader(nil); err != nil {
+			return err
+		}
+	}
 	for _, m := range a.Messages {
+		if err := waitCh(ctx, m.Wait); err != nil {
+			return err
+		}
 		var out ateenvv1alpha.ProcessOutput
 		switch {
 		case m.Stdout != nil:
@@ -185,7 +222,6 @@ func (f *fakeProcesses) playScript(req *ateenvv1alpha.StreamProcessOutputRequest
 			return err
 		}
 	}
-	ctx := stream.Context()
 	end := a.End
 	switch {
 	case end.Cancel || end.Close:
@@ -197,8 +233,8 @@ func (f *fakeProcesses) playScript(req *ateenvv1alpha.StreamProcessOutputRequest
 	case end.Hold:
 		var h attemptHold
 		switch {
-		case end.Header && len(a.Messages) > 0:
-			h.headerSent = time.Now() // with the first message
+		case end.Header && (a.Header || len(a.Messages) > 0):
+			h.headerSent = time.Now() // already sent before or with the first message
 		case end.Header:
 			select {
 			case <-ctx.Done():
@@ -217,10 +253,13 @@ func (f *fakeProcesses) playScript(req *ateenvv1alpha.StreamProcessOutputRequest
 		f.mu.Unlock()
 		return status.FromContextError(ctx.Err()).Err()
 	case end.Code != codes.OK:
-		if end.Header {
+		if end.Header && !a.Header && len(a.Messages) == 0 {
 			if err := stream.SendHeader(nil); err != nil {
 				return err
 			}
+		}
+		if err := waitCh(ctx, end.Wait); err != nil {
+			return err
 		}
 		select {
 		case <-ctx.Done():
@@ -231,14 +270,31 @@ func (f *fakeProcesses) playScript(req *ateenvv1alpha.StreamProcessOutputRequest
 			stream.SetTrailer(metadata.Pairs(env.StartFailureKey, end.Trailer))
 		}
 		return status.Error(end.Code, end.Message)
-	case end.Delay > 0:
-		select {
-		case <-ctx.Done():
-			return status.FromContextError(ctx.Err()).Err()
-		case <-time.After(end.Delay):
+	case end.Wait != nil || end.Delay > 0:
+		if err := waitCh(ctx, end.Wait); err != nil {
+			return err
+		}
+		if end.Delay > 0 {
+			select {
+			case <-ctx.Done():
+				return status.FromContextError(ctx.Err()).Err()
+			case <-time.After(end.Delay):
+			}
 		}
 	}
 	return nil
+}
+
+func waitCh(ctx context.Context, ch <-chan struct{}) error {
+	if ch == nil {
+		return nil
+	}
+	select {
+	case <-ctx.Done():
+		return status.FromContextError(ctx.Err()).Err()
+	case <-ch:
+		return nil
+	}
 }
 
 func (f *fakeProcesses) StartProcess(ctx context.Context, _ *ateenvv1alpha.StartProcessRequest) (*ateenvv1alpha.Process, error) {
@@ -298,13 +354,29 @@ func (f *fakeProcesses) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutp
 	f.mu.Lock()
 	f.outputReqs = append(f.outputReqs, req)
 	f.outputTimes = append(f.outputTimes, time.Now())
-	if f.script != nil {
-		f.mu.Unlock()
-		return f.playScript(req, stream)
-	}
+	n := len(f.outputReqs)
+	onOutput := f.onOutput
+	hasScript := f.script != nil
+	exitCh := f.exitCh
 	stdout, stderr, exited, code, delay, tOut := f.stdout, f.stderr, f.exited[req.GetProcessId()], f.exitCode, f.outputDelay, f.timedOut
 	outputCode := f.outputCode
 	f.mu.Unlock()
+	if onOutput != nil {
+		onOutput(n, req)
+	}
+	if hasScript {
+		return f.playScript(req, stream)
+	}
+	if exitCh != nil {
+		if err := stream.SendHeader(nil); err != nil {
+			return err
+		}
+		if err := waitCh(stream.Context(), exitCh); err != nil {
+			return err
+		}
+		return stream.Send(&ateenvv1alpha.ProcessOutput{Output: &ateenvv1alpha.ProcessOutput_Exit{Exit: &ateenvv1alpha.Process{
+			ProcessId: req.GetProcessId(), State: ateenvv1alpha.ProcessState_PROCESS_STATE_EXITED, ExitCode: code, TimedOut: tOut}}})
+	}
 	time.Sleep(delay)
 	if outputCode != codes.OK {
 		return status.Error(outputCode, "router: no healthy upstream")
@@ -335,6 +407,201 @@ func (f *fakeProcesses) SignalProcess(_ context.Context, req *ateenvv1alpha.Sign
 	return &ateenvv1alpha.Process{ProcessId: req.GetProcessId(), State: ateenvv1alpha.ProcessState_PROCESS_STATE_EXITED, ExitCode: 137}, nil
 }
 
+// inputScript controls one WriteProcessInput stream of fakeProcesses.
+type inputScript struct {
+	cutAfter   int             // fail with cutCode once this many bytes arrive; 0 disables
+	cutCh      <-chan struct{} // fail with cutCode when closed
+	cutCode    codes.Code      // defaults to codes.Unavailable
+	blockClose <-chan struct{} // wait after client EOF before SendAndClose
+	closeCode  codes.Code      // fail with closeCode after client EOF instead of SendAndClose
+}
+
+// recordedInput captures one WriteProcessInput stream seen by fakeProcesses.
+type recordedInput struct {
+	processID string
+	data      string
+	sawClose  bool
+	clientEOF bool
+	ended     bool
+	endErr    error
+}
+
+func notify(ch chan struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (f *fakeProcesses) WriteProcessInput(stream grpc.ClientStreamingServer[ateenvv1alpha.WriteProcessInputRequest, ateenvv1alpha.WriteProcessInputResponse]) (retErr error) {
+	f.mu.Lock()
+	if !f.acceptInput {
+		f.mu.Unlock()
+		return f.UnimplementedProcessServiceServer.WriteProcessInput(stream)
+	}
+	var plan inputScript
+	if len(f.inputPlan) > 0 {
+		plan = f.inputPlan[0]
+		f.inputPlan = f.inputPlan[1:]
+	}
+	rec := &recordedInput{}
+	f.inputStreams = append(f.inputStreams, rec)
+	f.mu.Unlock()
+	notify(f.inputNotify)
+	defer func() {
+		f.mu.Lock()
+		rec.ended = true
+		rec.endErr = retErr
+		f.mu.Unlock()
+		notify(f.inputNotify)
+	}()
+
+	cutCode := plan.cutCode
+	if cutCode == codes.OK {
+		cutCode = codes.Unavailable
+	}
+
+	next := stream.Recv
+	if plan.cutCh != nil {
+		type recvResult struct {
+			req *ateenvv1alpha.WriteProcessInputRequest
+			err error
+		}
+		recvCh := make(chan recvResult, 1)
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			for {
+				req, err := stream.Recv()
+				select {
+				case recvCh <- recvResult{req, err}:
+				case <-done:
+					return
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
+		next = func() (*ateenvv1alpha.WriteProcessInputRequest, error) {
+			select {
+			case <-plan.cutCh:
+				return nil, status.Error(cutCode, "fake: input stream cut")
+			case r := <-recvCh:
+				return r.req, r.err
+			}
+		}
+	}
+
+	var total int
+	first := true
+	for {
+		req, err := next()
+		if errors.Is(err, io.EOF) {
+			f.mu.Lock()
+			rec.clientEOF = true
+			f.mu.Unlock()
+			notify(f.inputNotify)
+			if err := waitCh(stream.Context(), plan.blockClose); err != nil {
+				return err
+			}
+			if plan.closeCode != codes.OK {
+				return status.Error(plan.closeCode, "fake: input close failed")
+			}
+			return stream.SendAndClose(&ateenvv1alpha.WriteProcessInputResponse{BytesWritten: int64(total)})
+		}
+		if err != nil {
+			return err
+		}
+		if first {
+			first = false
+			if req.GetProcessId() == "" {
+				return status.Error(codes.InvalidArgument, "process_id is required on the first message")
+			}
+		}
+		f.mu.Lock()
+		if rec.processID == "" {
+			rec.processID = req.GetProcessId()
+		}
+		rec.data += string(req.GetData())
+		total = len(rec.data)
+		if req.GetClose() {
+			rec.sawClose = true
+		}
+		f.mu.Unlock()
+		notify(f.inputNotify)
+		if plan.cutAfter > 0 && total >= plan.cutAfter {
+			return status.Error(cutCode, "fake: input stream cut")
+		}
+	}
+}
+
+func (f *fakeProcesses) ResizeProcess(ctx context.Context, req *ateenvv1alpha.ResizeProcessRequest) (*ateenvv1alpha.ResizeProcessResponse, error) {
+	f.mu.Lock()
+	f.resizes = append(f.resizes, req)
+	fn := f.resizeFn
+	f.mu.Unlock()
+	notify(f.resizeNotify)
+	if fn != nil {
+		if err := fn(ctx, req); err != nil {
+			return nil, err
+		}
+	}
+	return &ateenvv1alpha.ResizeProcessResponse{}, nil
+}
+
+func (f *fakeProcesses) inputSnapshot() []recordedInput {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]recordedInput, len(f.inputStreams))
+	for i, r := range f.inputStreams {
+		out[i] = *r
+	}
+	return out
+}
+
+func (f *fakeProcesses) waitInput(t *testing.T, desc string, ok func([]recordedInput) bool) []recordedInput {
+	t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for {
+		if snap := f.inputSnapshot(); ok(snap) {
+			return snap
+		}
+		select {
+		case <-f.inputNotify:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for input (%s); got %+v", desc, f.inputSnapshot())
+		}
+	}
+}
+
+func (f *fakeProcesses) resizeSnapshot() []env.TerminalSize {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]env.TerminalSize, len(f.resizes))
+	for i, r := range f.resizes {
+		out[i] = env.TerminalSize{Rows: r.GetRows(), Cols: r.GetCols()}
+	}
+	return out
+}
+
+func (f *fakeProcesses) waitResizes(t *testing.T, n int) []env.TerminalSize {
+	t.Helper()
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	for {
+		if snap := f.resizeSnapshot(); len(snap) >= n {
+			return snap
+		}
+		select {
+		case <-f.resizeNotify:
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %d resizes; got %+v", n, f.resizeSnapshot())
+		}
+	}
+}
+
 // newFakeProcessEnv serves f over an in-memory connection and returns an
 // Env on it whose polls and output reopens wait 1 ms at first, backing off
 // to 5 ms.
@@ -350,6 +617,8 @@ func newFakeProcessClient(t *testing.T, f *fakeProcesses, opts env.ClientOptions
 	f.polls = map[string]int{}
 	f.exited = map[string]bool{}
 	f.script = expand(f.script)
+	f.inputNotify = make(chan struct{}, 1)
+	f.resizeNotify = make(chan struct{}, 1)
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer()
 	ateenvv1alpha.RegisterProcessServiceServer(srv, f)
@@ -523,8 +792,8 @@ func TestRunStreamCancelDuringOutput(t *testing.T) {
 	}
 }
 
-// A stdin write that fails fails the Run and kills the process. The fake
-// has no WriteProcessInput, so the write answers Unimplemented.
+// A stdin write that fails fails the Run and kills the process. Without
+// acceptInput, the fake's WriteProcessInput answers Unimplemented.
 func TestRunPollStdinFailureKills(t *testing.T) {
 	f := &fakeProcesses{pollsUntilExit: 100}
 	e := newFakeProcessEnv(t, f)

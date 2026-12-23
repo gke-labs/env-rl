@@ -116,8 +116,8 @@ type ClientOptions struct {
 	// check_environment_egress, probe_environment, get_server_info,
 	// get_image_status, ensure_image_template, list_placement_domains,
 	// warm_image, check_image_pull, mint_port_capability, start_process,
-	// exec, read_file, write_file) with ate.* / ate_env.* attributes, the
-	// same as the Python
+	// exec, attach (Go-only), read_file, write_file) with ate.* / ate_env.*
+	// attributes, the same as the Python
 	// client's, and send their W3C trace context to ate-env-api so its spans
 	// join the same trace. Nil means no spans; the client never creates an
 	// exporter itself (see NewTracerProvider). With GRPCConn set, the client
@@ -138,7 +138,8 @@ type ClientOptions struct {
 	// ate_env_client_<op>_max_seconds and ate_env_client_<op>_min_seconds,
 	// holding its largest and smallest observation. Env.Run and Env.Shell
 	// observe ate_env_client_exec_seconds (a non-zero exit code still counts
-	// as status="ok"); Env.StartProcess and Process.Wait do not. The first
+	// as status="ok"); Env.StartProcess, Process.Wait and Process.Attach do
+	// not. The first
 	// Run or StartProcess of an Env observes ready_to_first_command, and
 	// ttfi (from the Create or Fork call) on an Env that Create or Fork
 	// returned. Run with ShellRequest.Phase "grade" also observes
@@ -193,8 +194,9 @@ type Client struct {
 	// zero uses the defaults.
 	pollMin, pollMax time.Duration
 	// outputWindow overrides how long a follow stream stays open before
-	// the client reopens it, in tests (SetOutputWindowForTest); zero uses
-	// defaultOutputWindow.
+	// the client reopens it, and the age at which a Process.Attach input
+	// stream rotates before the next read, in tests
+	// (SetOutputWindowForTest); zero uses defaultOutputWindow.
 	outputWindow time.Duration
 }
 

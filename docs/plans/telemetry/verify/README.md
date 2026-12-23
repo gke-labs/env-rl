@@ -275,8 +275,9 @@ entry too.
   end (`RS-14`); in Go a `Canceled` status from the server at that instant still reads as the window
   end. Offsets and the received count are unbounded: the clamp at `2**63 - 1` (offsets in both
   clients, the received count in Go only) is not modelled. Waits have no jitter. In Go, a writer
-  error stops the follow without a reopen (outside the model, like `Stopped`), and the reconnect
-  hook observes reopened headers without changing the loop state.
+  error stops the follow without a reopen (outside the model, like `Stopped`), and the disconnect
+  and reconnect hooks observe resumable failures that pass the budget check and reopened headers
+  without changing the loop state.
 - In `output_resume.dfy` the spools only grow. The guest's pruner (`Tracker.pruneExpired`) removes
   the spools of an exited process after the retention period or past the retained count, and
   `ReadSpool` reads a removed spool as an end with no bytes. A follow that has not read each spool

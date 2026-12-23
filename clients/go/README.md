@@ -109,13 +109,14 @@ the output has no gap and no repeated byte. It retries `Unavailable`, `DeadlineE
 waiting 50 ms doubling to 2 s with ±20% jitter, and ends each stream itself 4 minutes after the
 open, once its response headers have arrived. `ate-env-api` sends them once the guest stream opens.
 An `ate-env-api` from v0.3.0 or earlier sends them with the first message, so there a silent stream
-has no 4-minute window, and a silent command (or `Process.Wait`) fails after 11 route timeouts (55
-minutes by default). `ShellRequest.Poll` has no such limit. It never resumes a `StartError`, a
-closed `Client` or your own cancel or deadline, and never resends `StartProcess`. A reopen wakes a
-suspended environment, so cancel the `Run` before you suspend on purpose, and bound the call with a
-context deadline. If the guest no longer has the process (a cold boot on resume, or the retention of
-exited processes ran out), `Run` returns a `*ProcessLostError` that matches `ErrNotFound` and is
-`Retryable`. The exec span records the reopens after a failure as `ate_env.output_resumes`.
+has no 4-minute window, and a silent command (or `Process.Wait` or `Process.Attach`) fails after 11
+route timeouts (55 minutes by default). `ShellRequest.Poll` has no such limit. It never resumes a
+`StartError`, a closed `Client` or your own cancel or deadline, and never resends `StartProcess`. A
+reopen wakes a suspended environment, so cancel the `Run` before you suspend on purpose, and bound
+the call with a context deadline. If the guest no longer has the process (a cold boot on resume, or
+the retention of exited processes ran out), `Run` returns a `*ProcessLostError` that matches
+`ErrNotFound` and is `Retryable`. The exec span records the reopens after a failure as
+`ate_env.output_resumes`.
 
 ```go
 resp, err := env.Shell(ctx, "ls -l")
@@ -128,11 +129,12 @@ fmt.Println(resp.Stdout)
 ## Run background processes and stream output
 
 You can start a background process with `StartProcess`. `Env.Process` and `Env.FindProcess` retrieve
-an existing process. The `Process` handle exposes `Wait`, `Info`, `Kill`, `Signal`, `Resize`,
-`Output`, and `Stdin`. `Wait`, and `Kill` through it, resume a broken stream as `Run` does. `Output`
-returns every failure to you: pass the bytes you received as the offsets of a new call to resume it.
-For a PTY, set `Tty` in the `StartProcessRequest` (an `&ateenvv1alpha.TTY{Rows: 24, Cols: 80}` gives
-the initial size), then call `Resize` when the terminal changes size.
+an existing process. The `Process` handle exposes `Wait`, `Attach`, `Info`, `Kill`, `Signal`,
+`Resize`, `Output`, and `Stdin`. `Wait`, `Kill` through it, and `Attach` resume a broken stream as
+`Run` does. `Output` returns every failure to you: pass the bytes you received as the offsets of a
+new call to resume it. For a PTY, set `Tty` in the `StartProcessRequest` (an
+`&ateenvv1alpha.TTY{Rows: 24, Cols: 80}` gives the initial size), then call `Resize` when the
+terminal changes size, or drive the session with `Attach`.
 
 ```go
 proc, err := env.StartProcess(ctx, &ateenvv1alpha.StartProcessRequest{
@@ -147,6 +149,41 @@ if err != nil {
 	panic(err)
 }
 fmt.Println(p.GetExitCode())
+```
+
+`Process.Attach` runs an interactive session with `AttachOptions` (`Stdin`, `Stdout`, `Stderr`, and
+`Resize` of `TerminalSize`) until the process exits, and returns the exit `Process`. It follows
+output from offset 0 with the same resume loop, 4-minute window, and 11-attempt budget as `Run`. For
+a process without a TTY, `Stderr` receives stderr and resumes from its own offset. A nil `Stdout` or
+`Stderr` discards that stream while still advancing its offset. A write error on `Stdout` or a
+non-nil `Stderr` stops `Attach` without reopening and returns that error. `Attach` opens
+`WriteProcessInput` lazily on the first read, rotates it with `CloseAndRecv` before the next read
+once the 4-minute window has passed, and drops any open input stream on a resumable output failure.
+Input is sent at most once: a failed send drops that stream without resending its bytes, and the
+next read opens a new stream. At `io.EOF` from `Stdin`, `Attach` sends `close` (retrying a
+close-only message on resumable failures within the 11-attempt budget, without resending data bytes)
+and keeps following output. A non-EOF read error stops reading `Stdin` and closes any open input
+stream without sending `close`. Each `TerminalSize` from `Resize` is clamped to 65535. A resumable
+output failure cancels any in-flight `ResizeProcess`, and `Attach` resends the latest size after a
+stream reopened following a resumable failure delivers its response headers or first message. Input
+and resize errors alone never end `Attach`. Cancelling `ctx` returns the context error and stops all
+three pumps. A blocked `Read` on `Stdin` can outlive `Attach`, and bytes returned after `Attach`
+ends are discarded. Serialize `Attach` per process: two concurrent calls on the same process are
+undefined behavior. `Attach` opens a Go-only `attach` span that records `ate.actor.name`,
+`ate.atespace`, `ate_env.exit_code` on exit, `ate_env.timed_out` when the guest reports it, and
+`ate_env.output_resumes` when above zero.
+
+```go
+resize := make(chan envclient.TerminalSize, 1)
+exit, err := proc.Attach(ctx, envclient.AttachOptions{
+	Stdin:  os.Stdin,
+	Stdout: os.Stdout,
+	Resize: resize,
+})
+if err != nil {
+	panic(err)
+}
+fmt.Println(exit.GetExitCode())
 ```
 
 ## Feed stdin and send signals
