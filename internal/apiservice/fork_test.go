@@ -1005,6 +1005,127 @@ func TestForkEnvironmentCoalescedCancelDoesNotPoisonNextCaller(t *testing.T) {
 	}
 }
 
+// TestForkCoalescedSameID checks AE-13: a shared source tag alone cannot
+// identify which caller created a copy when both callers requested its id.
+func TestForkCoalescedSameID(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cut         codes.Code
+		inPolicy    bool
+		lastFailure codes.Code // if set, the first create lands but its reply is lost
+	}{
+		{name: "winner returned", cut: codes.Unavailable},
+		{name: "winner writing policy", cut: codes.Canceled, inPolicy: true},
+		{name: "lost reply and refusal", cut: codes.Unavailable, lastFailure: codes.AlreadyExists},
+		{name: "lost reply and failed read-back", cut: codes.Unavailable, lastFailure: codes.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te := newFullTestEnv(t)
+			te.control.RequireSourceTag = true
+			forkPolicySource(t, te, egPolicy(egHTTPS(nil, "pypi.org")))
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			start := make(chan struct{})
+			te.control.OnSuspendActor = func(ctx context.Context) error {
+				select {
+				case <-start:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			// Let the first create land. Cut off the second only once the
+			// first caller either returned or reached its policy write.
+			firstReturned := make(chan struct{})
+			policyStarted := make(chan struct{})
+			if tc.inPolicy {
+				te.control.OnCreateEgressPolicy = func(ctx context.Context) error {
+					close(policyStarted)
+					select {
+					case <-firstReturned:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+			}
+			if tc.lastFailure != codes.OK {
+				te.control.PlanCreates("dup-0", fakecontrol.CreateOutcome{Stored: true, Code: tc.cut, Msg: "reply lost"})
+			}
+			bothCreating := make(chan struct{})
+			var creates atomic.Int32
+			te.control.OnCreateActor = func(ctx context.Context) error {
+				if creates.Add(1) == 1 {
+					select {
+					case <-bothCreating:
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+				close(bothCreating)
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-policyStarted:
+				case <-firstReturned:
+				}
+				switch tc.lastFailure {
+				case codes.AlreadyExists:
+					return nil // The stored copy must cause AlreadyExists.
+				case codes.Canceled:
+					// The first caller already read the stored uid. The second
+					// must use that uid even if its own read fails.
+					te.control.FailGets(1, codes.Unavailable)
+					return status.Error(tc.lastFailure, "second create cut off")
+				}
+				return status.Error(tc.cut, "cut off")
+			}
+			type result struct {
+				resp *ateenvv1alpha.ForkEnvironmentResponse
+				err  error
+			}
+			results := make(chan result, 2)
+			for _, req := range []*ateenvv1alpha.ForkEnvironmentRequest{
+				{Id: "src", Ids: []string{"dup-0"}},
+				{Id: "src", Count: 1, IdPrefix: "dup"},
+			} {
+				go func() {
+					resp, err := te.srv.ForkEnvironment(ctx, req)
+					results <- result{resp, err}
+				}()
+			}
+			waitForkPrepWaiters(t, te.srv, apiservice.DefaultAtespace, "src", 2)
+			close(start)
+			first := <-results
+			close(firstReturned)
+			second := <-results
+			if tc.lastFailure != codes.OK {
+				if status.Code(first.err) != tc.cut || status.Code(second.err) != tc.lastFailure {
+					t.Fatalf("fork errors = %v, %v; want lost reply then %v", first.err, second.err, tc.lastFailure)
+				}
+				if names := te.control.ActorNames(); !slices.Equal(names, []string{"src"}) || len(te.control.TagNames()) != 0 {
+					t.Fatalf("actors = %v, tags = %v; want only src and no tag", names, te.control.TagNames())
+				}
+				return
+			}
+			winner, loser := first, second
+			if tc.inPolicy {
+				winner, loser = second, first
+			}
+			if winner.err != nil || status.Code(loser.err) != tc.cut {
+				t.Fatalf("winner = %v, loser = %v; want success and %v", winner.err, loser.err, tc.cut)
+			}
+			if !slices.Contains(te.control.ActorNames(), "dup-0") || te.control.Deletes() != 0 {
+				t.Fatalf("winner lost dup-0: actors = %v, deletes = %d", te.control.ActorNames(), te.control.Deletes())
+			}
+			if tags := te.control.TagNames(); !slices.Equal(tags, []string{winner.resp.GetSourceTag()}) {
+				t.Fatalf("tags = %v, want winner's tag %q", tags, winner.resp.GetSourceTag())
+			}
+		})
+	}
+}
+
 // TestForkEnvironmentCoalescedPartialFailureKeepsSharedTagForSibling checks
 // AE-13 and AE-45: when one coalesced caller fails copy creation, it deletes
 // only its own copies and does NOT delete the shared tag used by its sibling.

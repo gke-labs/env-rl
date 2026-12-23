@@ -72,6 +72,55 @@ type forkPrep struct {
 	copyHolders int  // callers intending to use tagName (including prepWaiters)
 	prepDone    bool // true after results are published and done is about to close
 	keepTag     bool // true if any caller succeeded, left an undeleted copy, or claimed orphan delete
+
+	claims map[string]forkCopyClaim // possible owners per copy id under this tag, protected by mu
+}
+
+type forkCopyClaim struct {
+	holders int
+	pending *ateapipb.Actor // read back after a lost reply, pending the other callers' outcomes
+}
+
+// claimCopies runs only after a successful wait and before CreateActor.
+// A caller that cancels while waiting never claims an id. A successful
+// caller keeps its claims for the lifetime of the prep, even after return.
+func (p *forkPrep) claimCopies(ids []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.claims == nil {
+		p.claims = make(map[string]forkCopyClaim, len(ids))
+	}
+	for _, id := range ids {
+		c := p.claims[id]
+		c.holders++
+		p.claims[id] = c
+	}
+}
+
+// rollbackCopy drops a failed caller's claim. A successful create reply
+// identifies our own copy by uid. A read-back identifies only the shared
+// tag: leave that copy for the last failing claimant, even if that caller
+// got AlreadyExists. Check claims after the read so any sibling that could
+// have created the observed uid has already registered its claim.
+func (p *forkPrep) rollbackCopy(id string, created, observed *ateapipb.Actor) *ateapipb.Actor {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c := p.claims[id]
+	c.holders--
+	if created != nil {
+		c.pending = nil // This caller deletes its confirmed copy below.
+	} else if observed != nil {
+		c.pending = observed
+	}
+	if c.holders == 0 {
+		delete(p.claims, id)
+		if created == nil {
+			return c.pending
+		}
+	} else {
+		p.claims[id] = c
+	}
+	return created
 }
 
 func (s *Server) maxForkWaiters() int {
@@ -301,6 +350,7 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		return nil, err
 	}
 	tagName := prep.tagName
+	prep.claimCopies(ids)
 
 	selector := req.GetWorkerSelector()
 	if len(selector) == 0 {
@@ -338,7 +388,7 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		if err == nil {
 			continue
 		}
-		copiesUndone := s.undoForkCopies(ctx, atespace, tagName, ids, actors, errs)
+		copiesUndone := s.undoForkCopies(ctx, prep, ids, actors, errs)
 		undone := prep.release(ctx, s, !copiesUndone, copiesUndone)
 		if !policyFailed[i] {
 			return nil, toGRPCError(err)
@@ -371,13 +421,12 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 // was created and whose egress policy was not written is deleted like any copy
 // created. A copy whose create failed is deleted too when the failure leaves it
 // unknown whether the create landed (its reply lost), and only when the actor
-// of that id was seeded from this fork's tag: an environment that held the id
-// before the fork stays. One refused outright, such as AlreadyExists, is not
-// touched. Each delete names the uid of the copy, and a copy without one is
-// left. A delete that fails is logged and leaves the actor, and then the tag,
-// in place. The copies are deleted forkCleanupWorkers at a time. It reports
-// whether all copies of this call are gone.
-func (s *Server) undoForkCopies(ctx context.Context, atespace, tagName string, ids []string, actors []*ateapipb.Actor, errs []error) bool {
+// of that id was seeded from this fork's tag and no sibling can own it.
+// A refusal alone never authorizes a delete. An environment that held the id
+// before the fork stays. Each delete names the copy's uid. A missing uid or
+// failed delete leaves the actor and its tag in place. Cleanup runs at most
+// forkCleanupWorkers deletes at a time and reports whether it succeeded.
+func (s *Server) undoForkCopies(ctx context.Context, prep *forkPrep, ids []string, actors []*ateapipb.Actor, errs []error) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkCleanupTimeout)
 	defer cancel()
 	var (
@@ -389,38 +438,38 @@ func (s *Server) undoForkCopies(ctx context.Context, atespace, tagName string, i
 		slots <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			if !s.undoForkCopy(ctx, atespace, tagName, id, actors[i], errs[i]) {
+			if !s.undoForkCopy(ctx, prep, id, actors[i], errs[i]) {
 				left.Store(true)
 			}
 		})
 	}
 	wg.Wait()
 	if left.Load() {
-		log.Printf("apiservice: ForkEnvironment: keeping tag %s/%s, which a copy left in place uses", atespace, tagName)
+		log.Printf("apiservice: ForkEnvironment: keeping tag %s/%s, which a copy left in place uses", prep.key.atespace, prep.tagName)
 		return false
 	}
 	return true
 }
 
-// undoForkCopy deletes one copy of a failed fork as undoFork describes, and
-// reports false when a copy the tag may seed is left in place.
-func (s *Server) undoForkCopy(ctx context.Context, atespace, tagName, id string, actor *ateapipb.Actor, createErr error) bool {
-	if actor == nil {
-		if !createOutcomeUnknown(createErr) {
-			return true
-		}
+// undoForkCopy reports false on a cleanup failure. A sibling that takes
+// responsibility for a pending copy also holds a reference to the tag.
+func (s *Server) undoForkCopy(ctx context.Context, prep *forkPrep, id string, actor *ateapipb.Actor, createErr error) bool {
+	atespace := prep.key.atespace
+	var observed *ateapipb.Actor
+	readFailed := false
+	if actor == nil && createOutcomeUnknown(createErr) {
 		got, err := s.client.Get(ctx, atespace, id)
-		if errors.Is(err, ate.ErrNotFound) {
-			return true
-		}
-		if err != nil {
+		if err != nil && !errors.Is(err, ate.ErrNotFound) {
 			log.Printf("apiservice: ForkEnvironment: reading copy %s/%s: %v", atespace, id, err)
-			return false
+			readFailed = true
+		} else if ref := got.GetSourceTag(); ref.GetName() == prep.tagName && ref.GetAtespace() == atespace {
+			observed = got
 		}
-		if ref := got.GetSourceTag(); ref.GetName() != tagName || ref.GetAtespace() != atespace {
-			return true
-		}
-		actor = got
+	}
+	// Even if this read failed, a sibling may have recorded the uid.
+	actor = prep.rollbackCopy(id, actor, observed)
+	if actor == nil {
+		return !readFailed
 	}
 	uid := actor.GetMetadata().GetUid()
 	if uid == "" {
