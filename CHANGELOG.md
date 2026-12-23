@@ -631,6 +631,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- `ate-env-api`: `StreamProcessOutput` sends its response headers once the wake and the guest stream
+  open succeed, before the first output message. The 4-minute window of Go `Run` and `Process.Wait`
+  and Python `shell()` and `wait()` then covers a command that prints nothing, so under the router's
+  default five-minute route timeout such a command no longer fails after 11 route timeouts. A call
+  that fails before the guest stream opens sends no headers (RS-37).
 - `ate-env-api` (breaking: upgrading from v0.3.0 or v0.2.1): on a `-listen` address that is not
   loopback, the server exits before it listens without `-tls-cert-file` unless `-insecure-plaintext`
   is set, and without an authenticator (`-auth-token-file`, `-auth-tokens-file`,

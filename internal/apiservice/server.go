@@ -984,6 +984,11 @@ func (s *Server) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputReque
 	if err != nil {
 		return err
 	}
+	// The headers tell the client that the wake and the guest open are done,
+	// so its output window can start for a command that prints nothing (RS-37).
+	if err := stream.SendHeader(metadata.MD{}); err != nil {
+		return err
+	}
 	first := true
 	for {
 		msg, err := clientStream.Recv()
