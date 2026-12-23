@@ -1223,7 +1223,7 @@ revokes every capability it signed. docs/deployment.md gives the steps.`,
 // with an id from now in UTC and a random suffix, so the key of another run
 // has another id.
 func newPortCapabilityKeyFile(now time.Time) (string, error) {
-	b := make([]byte, portCapabilityKeyBytes+2)
+	b := make([]byte, portCapabilityKeyBytes+4)
 	if _, err := rand.Read(b); err != nil {
 		return "", fmt.Errorf("generating the key: %w", err)
 	}

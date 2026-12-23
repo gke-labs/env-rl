@@ -665,6 +665,13 @@ func TestCA75PortCapabilitySecretCommand(t *testing.T) {
 	if idA == idB {
 		t.Errorf("two runs printed the same id %q", idA)
 	}
+	// k-YYYYMMDD-HHMMSS-<8 random hex> = 26 bytes (4 random bytes, under the 32-byte cap).
+	const wantIDLen = len("k-20060102-150405-") + 8
+	for _, id := range []string{idA, idB} {
+		if len(id) != wantIDLen {
+			t.Errorf("id %q has length %d, want %d", id, len(id), wantIDLen)
+		}
+	}
 	for _, bad := range [][]string{{"--namespace="}, {"--namespace=  "}, {"--name="}, {"--name=  "}} {
 		cmd := newManifestCommand()
 		var out bytes.Buffer

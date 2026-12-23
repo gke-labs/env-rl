@@ -1080,11 +1080,16 @@ kubectl -n ate-env get secret ate-env-api-port-capability -o jsonpath='{.data.ke
 # edit keys.yaml
 kubectl -n ate-env create secret generic ate-env-api-port-capability --from-file=keys.yaml \
   --dry-run=client -o yaml | kubectl apply -f -
+rm -f keys.yaml
 ```
 
-Once a replica reads the file without a key, each capability that key signed gets `401` there. To
-revoke every capability at once, replace the only key with a new one, or leave `keys: []`, which
-refuses every `v2` capability until a key is added.
+Delete the local `keys.yaml` file after `kubectl apply` finishes. Restrict Kubernetes RBAC `get` on
+Secrets in `ate-env-api`'s namespace: a reader of this Secret can sign a `v2` capability for any
+principal on port-proxy WebSocket upgrades, and in an mTLS-only or OIDC-only deployment it is the
+only shared secret. Once a replica reads the file without a key, each capability that key signed
+gets `401` there. Remove a leaked key at once without waiting for step 3's TTL window. To revoke
+every capability at once, replace the only key with a new one, or leave `keys: []`, which refuses
+every `v2` capability until a key is added.
 
 ## Upgrading a live deployment
 
