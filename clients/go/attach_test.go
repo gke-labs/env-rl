@@ -213,6 +213,19 @@ func (s *signalReader) Read(p []byte) (int, error) {
 	return s.r.Read(p)
 }
 
+// signalWriter signals entered before each Write and delegates to w.
+type signalWriter struct {
+	w       io.Writer
+	entered chan struct{}
+}
+
+func (s *signalWriter) Write(p []byte) (int, error) {
+	if s.entered != nil {
+		s.entered <- struct{}{}
+	}
+	return s.w.Write(p)
+}
+
 // scriptedReader returns one (data, err) pair per Read, then (0, io.EOF).
 type scriptedReader struct {
 	steps []readStep
@@ -788,8 +801,10 @@ func TestAT35AttachRotatesInputStream(t *testing.T) {
 	}
 }
 
-// AT-8: when a send on the input stream fails, Attach does not resend those
-// bytes, and the next read goes on a new stream.
+// AT-8: when a send on the input stream fails (including a cut inside the
+// window without an output failure), Attach does not resend those bytes, and
+// the next read goes on a new stream. Each sent request keeps its own payload
+// slice across later stdin reads.
 func TestAT8AttachDoesNotResendInput(t *testing.T) {
 	t.Run("failed_send_dropped", func(t *testing.T) {
 		exitCh := make(chan struct{})
@@ -799,6 +814,7 @@ func TestAT8AttachDoesNotResendInput(t *testing.T) {
 			inputPlan:   []inputScript{{cutAfter: len("first"), cutCode: codes.Unavailable}},
 		}
 		var streamNum atomic.Int32
+		var firstReq, secondReq atomic.Pointer[ateenvv1alpha.WriteProcessInputRequest]
 		secondFailed := make(chan error, 1)
 		streamInt := func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
 			cs, err := streamer(ctx, desc, cc, method, opts...)
@@ -813,7 +829,12 @@ func TestAT8AttachDoesNotResendInput(t *testing.T) {
 				ClientStream: cs,
 				send: func(m any) error {
 					sends++
-					if sends == 2 {
+					req := m.(*ateenvv1alpha.WriteProcessInputRequest)
+					switch sends {
+					case 1:
+						firstReq.Store(req)
+					case 2:
+						secondReq.Store(req)
 						// Wait for the server's cut status to arrive at the
 						// client transport so SendMsg observes the failure.
 						_, _ = cs.Header()
@@ -848,6 +869,9 @@ func TestAT8AttachDoesNotResendInput(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatal("timed out waiting for second SendMsg")
 		}
+		if got := string(firstReq.Load().GetData()); got != "first" {
+			t.Fatalf("retained first request data after second read = %q, want %q", got, "first")
+		}
 
 		writePipe(t, pw, "after")
 		snap := f.waitInput(t, "stream 1 data", func(s []recordedInput) bool {
@@ -855,6 +879,12 @@ func TestAT8AttachDoesNotResendInput(t *testing.T) {
 		})
 		if snap[0].data != "first" || snap[1].data != "after" || snap[1].processID != "p1" {
 			t.Fatalf("input streams = %+v, want [first, after] with lost omitted", snap)
+		}
+		if got := string(firstReq.Load().GetData()); got != "first" {
+			t.Fatalf("retained first request data after third read = %q, want %q", got, "first")
+		}
+		if got := string(secondReq.Load().GetData()); got != "lost" {
+			t.Fatalf("retained second request data after third read = %q, want %q", got, "lost")
 		}
 
 		close(exitCh)
@@ -1442,18 +1472,21 @@ func TestAT9AttachResendsSizeAfterReconnect(t *testing.T) {
 
 	t.Run("hung_resize_canceled_on_disconnect", func(t *testing.T) {
 		fail1 := make(chan struct{})
+		releaseHeaders2 := make(chan struct{})
 		finish := make(chan struct{})
 		firstStarted := make(chan struct{}, 1)
+		firstCanceled := make(chan struct{}, 1)
 		var calls atomic.Int32
 		f := &fakeProcesses{
 			script: []outputAttempt{
 				{Header: true, End: outputEnd{Wait: fail1, Code: codes.Unavailable, Message: "cut"}},
-				{Header: true, Messages: []outputMessage{{Wait: finish, ExitCode: code(0)}}},
+				{Before: releaseHeaders2, Header: true, Messages: []outputMessage{{Wait: finish, ExitCode: code(0)}}},
 			},
 			resizeFn: func(ctx context.Context, _ *ateenvv1alpha.ResizeProcessRequest) error {
 				if calls.Add(1) == 1 {
 					notify(firstStarted)
 					<-ctx.Done()
+					notify(firstCanceled)
 					return status.FromContextError(ctx.Err()).Err()
 				}
 				return nil
@@ -1466,7 +1499,66 @@ func TestAT9AttachResendsSizeAfterReconnect(t *testing.T) {
 		resize <- env.TerminalSize{Rows: 40, Cols: 120}
 		awaitCh(t, firstStarted, "first ResizeProcess")
 		close(fail1)
+		awaitCh(t, firstCanceled, "first ResizeProcess canceled on disconnect")
+		close(releaseHeaders2)
 		f.waitResizes(t, 2)
+		close(finish)
+		if res := awaitAttach(t, done); res.err != nil || res.exit.GetExitCode() != 0 {
+			t.Fatalf("Attach = %+v, want exit 0", res)
+		}
+		want := []env.TerminalSize{{Rows: 40, Cols: 120}, {Rows: 40, Cols: 120}}
+		if got := f.resizeSnapshot(); !slices.Equal(got, want) {
+			t.Fatalf("resizes = %+v, want %+v", got, want)
+		}
+	})
+
+	t.Run("hung_resize_started_during_reconnect_canceled", func(t *testing.T) {
+		fail1 := make(chan struct{})
+		attempt2 := make(chan struct{}, 1)
+		releaseHeaders2 := make(chan struct{})
+		finish := make(chan struct{})
+		firstStarted := make(chan struct{}, 1)
+		firstCanceled := make(chan struct{}, 1)
+		var calls atomic.Int32
+		f := &fakeProcesses{
+			script: []outputAttempt{
+				{Header: true, End: outputEnd{Wait: fail1, Code: codes.Unavailable, Message: "cut"}},
+				{Before: releaseHeaders2, Header: true, Messages: []outputMessage{{Wait: finish, ExitCode: code(0)}}},
+			},
+			onOutput: func(n int, _ *ateenvv1alpha.StreamProcessOutputRequest) {
+				if n == 2 {
+					notify(attempt2)
+				}
+			},
+			resizeFn: func(ctx context.Context, _ *ateenvv1alpha.ResizeProcessRequest) error {
+				if calls.Add(1) == 1 {
+					notify(firstStarted)
+					<-ctx.Done()
+					notify(firstCanceled)
+					return status.FromContextError(ctx.Err()).Err()
+				}
+				return nil
+			},
+		}
+		rec := newResizeRecorder()
+		c := newFakeProcessClient(t, f, env.ClientOptions{
+			DialOptions: []grpc.DialOption{grpc.WithUnaryInterceptor(rec.unary)},
+		})
+		resize := make(chan env.TerminalSize, 1)
+		done := startAttach(t.Context(), c.Env("ate-env", "e1").Process("p1"), env.AttachOptions{Stdout: io.Discard, Resize: resize})
+
+		close(fail1)
+		awaitCh(t, attempt2, "output attempt 2")
+		// Start the resize after disconnected ran, before attempt 2 sends headers.
+		resize <- env.TerminalSize{Rows: 40, Cols: 120}
+		awaitCh(t, firstStarted, "first ResizeProcess")
+		close(releaseHeaders2)
+		awaitCh(t, firstCanceled, "first ResizeProcess canceled on reconnect")
+		recs := rec.wait(t, 2)
+		if status.Code(recs[0].err) != codes.Canceled || recs[1].err != nil {
+			t.Fatalf("resize results = %+v, want [Canceled, nil]", recs)
+		}
+		time.Sleep(20 * time.Millisecond)
 		close(finish)
 		if res := awaitAttach(t, done); res.err != nil || res.exit.GetExitCode() != 0 {
 			t.Fatalf("Attach = %+v, want exit 0", res)
@@ -1601,8 +1693,10 @@ func TestAT11AttachEndsOnLostEnvironment(t *testing.T) {
 	}
 }
 
-// AT-12: when the caller's context ends, Attach returns the context error
-// without another reopen and stops sending input and sizes.
+// AT-12: when the caller's context ends, Attach stops sending input and sizes
+// and returns the context error without another reopen. A blocked synchronous
+// write to Stdout or Stderr delays return until the caller unblocks it, and a
+// write error from that write is returned (AT-39).
 func TestAT12AttachStopsOnCancel(t *testing.T) {
 	t.Run("cancel", func(t *testing.T) {
 		outOpened := make(chan struct{}, 1)
@@ -1705,6 +1799,105 @@ func TestAT12AttachStopsOnCancel(t *testing.T) {
 			t.Fatalf("expected no RPCs on already-canceled context: out=%d in=%d resize=%d", len(reqs), len(f.inputSnapshot()), len(f.resizeSnapshot()))
 		}
 	})
+
+	for _, tc := range []struct {
+		name        string
+		stderr      bool
+		closeReader bool
+		wantErr     error
+	}{
+		{"blocked_stdout_pipe_drained", false, false, context.Canceled},
+		{"blocked_stderr_pipe_drained", true, false, context.Canceled},
+		{"blocked_stdout_pipe_closed", false, true, io.ErrClosedPipe},
+		{"blocked_stderr_pipe_closed", true, true, io.ErrClosedPipe},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const payload = "blocked"
+			msg := outputMessage{Stdout: str(payload)}
+			if tc.stderr {
+				msg = outputMessage{Stderr: str(payload)}
+			}
+			f := &fakeProcesses{
+				acceptInput: true,
+				script: []outputAttempt{
+					{Header: true, Messages: []outputMessage{msg}, End: outputEnd{Hold: true}},
+					exitWith("never", 0),
+				},
+			}
+			e := newFakeProcessEnv(t, f)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			inR, inW := io.Pipe()
+			t.Cleanup(func() { _ = inW.Close() })
+			sr := &signalReader{r: inR, entered: make(chan struct{}, 2)}
+
+			outR, outW := io.Pipe()
+			t.Cleanup(func() { _ = outR.Close(); _ = outW.Close() })
+			sw := &signalWriter{w: outW, entered: make(chan struct{}, 1)}
+
+			resize := make(chan env.TerminalSize, 1)
+			opts := env.AttachOptions{Stdin: sr, Stdout: sw, Stderr: io.Discard, Resize: resize}
+			if tc.stderr {
+				opts.Stdout, opts.Stderr = io.Discard, sw
+			}
+			done := startAttach(ctx, e.Process("p1"), opts)
+
+			awaitCh(t, sr.entered, "stdin Read")
+			awaitCh(t, sw.entered, "output Write")
+			cancel()
+
+			// Input and resize stop on cancel even while the synchronous
+			// output Write keeps Attach from returning.
+			writePipe(t, inW, "after")
+			_ = inW.Close()
+			resize <- env.TerminalSize{Rows: 50, Cols: 132}
+			select {
+			case res := <-done:
+				t.Fatalf("Attach returned %+v while output Write was blocked", res)
+			case <-time.After(30 * time.Millisecond):
+			}
+			if snap := f.inputSnapshot(); len(snap) != 0 {
+				t.Fatalf("input streams after cancel = %+v, want none", snap)
+			}
+			if got := f.resizeSnapshot(); len(got) != 0 {
+				t.Fatalf("resizes after cancel = %+v, want none", got)
+			}
+
+			if tc.closeReader {
+				_ = outR.Close()
+			} else {
+				buf := make([]byte, len(payload))
+				readErr := make(chan error, 1)
+				go func() {
+					_, err := io.ReadFull(outR, buf)
+					readErr <- err
+				}()
+				select {
+				case err := <-readErr:
+					if err != nil || string(buf) != payload {
+						t.Fatalf("read blocked output = (%q, %v), want (%q, nil)", buf, err, payload)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatal("timed out draining blocked output pipe")
+				}
+			}
+
+			res := awaitAttach(t, done)
+			if res.exit != nil || !errors.Is(res.err, tc.wantErr) {
+				t.Fatalf("Attach = %+v, want nil and %v", res, tc.wantErr)
+			}
+			if _, reqs := f.snapshot(); len(reqs) != 1 {
+				t.Fatalf("%d output requests, want 1", len(reqs))
+			}
+			if snap := f.inputSnapshot(); len(snap) != 0 {
+				t.Fatalf("input streams after unblock = %+v, want none", snap)
+			}
+			if got := f.resizeSnapshot(); len(got) != 0 {
+				t.Fatalf("resizes after unblock = %+v, want none", got)
+			}
+		})
+	}
 }
 
 // AT-13: after the budget of 11 empty attempts in a row, Attach returns an
@@ -2129,6 +2322,122 @@ func TestAT14AttachStdinEOFSendsClose(t *testing.T) {
 			t.Fatalf("input streams = %d, want %d", len(snap), env.OutputAttempts)
 		}
 		close(exitCh)
+		if res := awaitAttach(t, done); res.err != nil || res.exit.GetExitCode() != 0 {
+			t.Fatalf("Attach = %+v, want exit 0", res)
+		}
+	})
+
+	t.Run("close_retry_stops_at_budget_on_disconnect", func(t *testing.T) {
+		neverClose := make(chan struct{})
+		finish := make(chan struct{})
+		fails := make([]chan struct{}, env.OutputAttempts)
+		script := make([]outputAttempt, 0, env.OutputAttempts+1)
+		for i := range fails {
+			fails[i] = make(chan struct{})
+			// Each output attempt delivers a message so output progress resets
+			// followOutput's failure count.
+			script = append(script, outputAttempt{
+				Header:   true,
+				Messages: []outputMessage{{Stdout: str("x")}},
+				End:      outputEnd{Wait: fails[i], Code: codes.Internal, Message: "suspended"},
+			})
+		}
+		script = append(script, outputAttempt{
+			Header:   true,
+			Messages: []outputMessage{{Stdout: str("done")}, {Wait: finish, ExitCode: code(0)}},
+		})
+		plan := make([]inputScript, env.OutputAttempts+2)
+		for i := range plan {
+			plan[i] = inputScript{blockClose: neverClose}
+		}
+		f := &fakeProcesses{
+			acceptInput: true,
+			inputPlan:   plan,
+			script:      script,
+		}
+		e := newFakeProcessEnv(t, f)
+		stdout := newSyncBuffer()
+		r := &scriptedReader{steps: []readStep{{data: "hi\n", err: io.EOF}}}
+		done := startAttach(t.Context(), e.Process("p1"), env.AttachOptions{Stdin: r, Stdout: stdout})
+
+		for i := range env.OutputAttempts {
+			stdout.waitFor(t, strings.Repeat("x", i+1))
+			f.waitInput(t, "stream "+strconv.Itoa(i)+" close blocked", func(s []recordedInput) bool {
+				return len(s) == i+1 && s[i].sawClose && s[i].clientEOF
+			})
+			close(fails[i])
+			f.waitInput(t, "stream "+strconv.Itoa(i)+" ended", func(s []recordedInput) bool {
+				return len(s) >= i+1 && s[i].ended
+			})
+		}
+		stdout.waitFor(t, "done")
+		time.Sleep(30 * time.Millisecond)
+		snap := f.inputSnapshot()
+		if len(snap) != env.OutputAttempts {
+			t.Fatalf("input streams = %d, want %d", len(snap), env.OutputAttempts)
+		}
+		if snap[0].data != "hi\n" {
+			t.Fatalf("stream 0 data = %q, want %q", snap[0].data, "hi\n")
+		}
+		for i := 1; i < len(snap); i++ {
+			if snap[i].data != "" || !snap[i].sawClose || !snap[i].clientEOF {
+				t.Fatalf("stream %d = %+v, want close-only retry with no data", i, snap[i])
+			}
+		}
+		close(finish)
+		if res := awaitAttach(t, done); res.err != nil || res.exit.GetExitCode() != 0 {
+			t.Fatalf("Attach = %+v, want exit 0", res)
+		}
+	})
+
+	t.Run("close_open_drops_stop_at_budget", func(t *testing.T) {
+		finish := make(chan struct{})
+		fails := make([]chan struct{}, env.OutputAttempts)
+		script := make([]outputAttempt, 0, env.OutputAttempts+1)
+		for i := range fails {
+			fails[i] = make(chan struct{})
+			script = append(script, outputAttempt{
+				Header:   true,
+				Messages: []outputMessage{{Stdout: str("x")}},
+				End:      outputEnd{Wait: fails[i], Code: codes.Internal, Message: "suspended"},
+			})
+		}
+		script = append(script, outputAttempt{
+			Header:   true,
+			Messages: []outputMessage{{Stdout: str("done")}, {Wait: finish, ExitCode: code(0)}},
+		})
+		f := &fakeProcesses{acceptInput: true, script: script}
+		var opens atomic.Int32
+		openEntered := make(chan struct{}, 1)
+		streamInt := func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+			if method == ateenvv1alpha.ProcessService_WriteProcessInput_FullMethodName {
+				opens.Add(1)
+				notify(openEntered)
+				<-ctx.Done()
+				return nil, status.FromContextError(ctx.Err()).Err()
+			}
+			return streamer(ctx, desc, cc, method, opts...)
+		}
+		c := newFakeProcessClient(t, f, env.ClientOptions{
+			DialOptions: []grpc.DialOption{grpc.WithStreamInterceptor(streamInt)},
+		})
+		stdout := newSyncBuffer()
+		done := startAttach(t.Context(), c.Env("ate-env", "e1").Process("p1"), env.AttachOptions{
+			Stdin:  strings.NewReader(""),
+			Stdout: stdout,
+		})
+
+		for i := range env.OutputAttempts {
+			stdout.waitFor(t, strings.Repeat("x", i+1))
+			awaitCh(t, openEntered, "WriteProcessInput open "+strconv.Itoa(i))
+			close(fails[i])
+		}
+		stdout.waitFor(t, "done")
+		time.Sleep(30 * time.Millisecond)
+		if got := opens.Load(); got != env.OutputAttempts {
+			t.Fatalf("WriteProcessInput opens = %d, want %d", got, env.OutputAttempts)
+		}
+		close(finish)
 		if res := awaitAttach(t, done); res.err != nil || res.exit.GetExitCode() != 0 {
 			t.Fatalf("Attach = %+v, want exit 0", res)
 		}

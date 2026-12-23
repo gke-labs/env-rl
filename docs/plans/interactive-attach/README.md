@@ -174,15 +174,17 @@ func (p *Process) Attach(ctx context.Context, opts AttachOptions) (*ateenvv1alph
   `ensureAwake`, so a keystroke during a suspend wakes the environment.
 - **Resize.** Each value from `opts.Resize` calls `ResizeProcess`, clamped to 65535 so a huge
   terminal cannot fail the call (`AT-2`, `AT-3`). Attach sets the hook so that after a stream
-  reopened following a failure delivers its response headers or its first message, it sends the
-  latest size again, since a resize can be lost in the outage (`AT-9`). A replay of `ResizeProcess`
-  is harmless, so the resend is too. A `FailedPrecondition` is ignored: the exit message ends the
-  session (`AT-4`).
+  reopened following a failure delivers its response headers or its first message, it cancels any
+  in-flight `ResizeProcess` and sends the latest size again, since a resize can stall or be lost in
+  the outage (`AT-9`). A replay of `ResizeProcess` is harmless, so the resend is too. A
+  `FailedPrecondition` is ignored: the exit message ends the session (`AT-4`).
 - **End.** Attach returns when the exit message arrives, with the exit `Process`, or when writing to
   `opts.Stdout` or a non-nil `opts.Stderr` returns an error. Input and resize errors alone never end
-  it. Cancelling `ctx` stops all three pumps (`AT-12`). A `Read` on `opts.Stdin` that blocks can
-  outlive Attach, as with `io.Copy` on a terminal. The doc comment says so. Attach opens one span
-  like `Run`, with `ate_env.output_resumes`.
+  it. Cancelling `ctx` stops all three pumps (`AT-12`). Writes to `opts.Stdout` and `opts.Stderr`
+  are synchronous, so a blocked `Write` delays return until the caller unblocks the writer. If that
+  `Write` returns an error, Attach returns the write error (`AT-39`). A `Read` on `opts.Stdin` that
+  blocks can outlive Attach, as with `io.Copy` on a terminal. The doc comment says so. Attach opens
+  one span like `Run`, with `ate_env.output_resumes`.
 
 ### CLI: `ate-env <id> attach [flags] [-- command...]` (`AT-15` to `AT-28`, `AT-36`, `AT-37`, `AT-41`)
 
@@ -253,7 +255,7 @@ With `RS-37` deployed:
 | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Output window end (4 minutes)               | The output stream reopens from its offset at once, silent or not. No byte is lost or repeated (`AT-5`, `AT-6`).                                                                                                                                                                                                                                                                                                      |
 | Input window end (4 minutes)                | The next read closes the old input stream and opens a new one. No byte is lost or repeated when the close succeeds (`AT-7`, `AT-35`).                                                                                                                                                                                                                                                                                |
-| Idle input stream cut by the route timeout  | The next read finds the window passed and opens a new stream, so no later byte is lost (`AT-8`).                                                                                                                                                                                                                                                                                                                     |
+| Idle input stream cut by the route timeout  | Once the window has passed, the next read opens a new stream and reaches the process. If the cut happens inside the window without a resumable output failure (for example, a shorter `--route-timeout`), reads sent before the window passes can be lost until a failed send drops the stream, with no replay (`AT-8`).                                                                                             |
 | Suspend (explicit, another replica, idle)   | Both streams break with `Internal`. The output failure drops any open input stream (`AT-38`), and the output reopen wakes the environment at once in `ensureAwake` (`RS-J`) and resumes from its offset, so a suspend by a different caller does not hold while a session is attached. The next read opens a new input stream, the shell survives a suspend with memory, and the session goes on (`AT-34`, `AT-38`). |
 | Cold boot or pruned exited process          | The guest answers `NotFound` for the process. Attach returns `ProcessLostError`, and the CLI says that the shell is gone (`AT-10`, `AT-27`).                                                                                                                                                                                                                                                                         |
 | Dropped connection or `ate-env-api` rollout | The output stream reopens within the `RS-D` budget. Input typed while the input stream was failing may be lost. Attach never sends it twice (`AT-8`).                                                                                                                                                                                                                                                                |

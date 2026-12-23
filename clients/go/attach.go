@@ -23,6 +23,7 @@ import (
 	"time"
 
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"google.golang.org/grpc/status"
 )
 
 // TerminalSize is a window size in character cells.
@@ -50,20 +51,28 @@ type AttachOptions struct {
 // Input streams open lazily on the first read and rotate with CloseAndRecv
 // before the next read once the window has passed. Input is sent at most once:
 // a failed send drops that stream without resending its bytes, and the next
-// read opens a new stream. A resumable output failure also drops any open input
-// stream so the next read opens a new one. At io.EOF from opts.Stdin, Attach
-// sends close (retrying a close-only message on resumable failures within the
-// 11-attempt budget, without resending data bytes) and keeps following output.
-// A non-EOF read error stops reading opts.Stdin and closes any open input
-// stream without sending close.
+// read opens a new stream. When an idle input stream is cut and the window has
+// passed before the next read, rotation opens a new stream and delivers that
+// read. When a stream is cut inside the window without a resumable output
+// failure, reads sent before the window passes can be lost until a failed send
+// drops the stream. A resumable output failure also drops any open input stream
+// so the next read opens a new one. At io.EOF from opts.Stdin, Attach sends
+// close (retrying a close-only message on resumable failures and disconnect
+// drops within the 11-attempt budget, without resending data bytes) and keeps
+// following output. A non-EOF read error stops reading opts.Stdin and closes
+// any open input stream without sending close.
 //
 // Each size from opts.Resize is clamped to 65535 before calling ResizeProcess.
 // A resumable output failure cancels any in-flight ResizeProcess. After a
 // stream reopened following a resumable failure delivers its response headers
-// or its first message, Attach resends the latest size it received, if any.
-// Input and resize errors alone never end Attach.
+// or its first message, Attach cancels any ResizeProcess still in flight and
+// resends the latest size it received, if any. Input and resize errors alone
+// never end Attach.
 //
-// When ctx ends, Attach returns the context error and stops all three pumps. A
+// When ctx ends, Attach stops all three pumps and returns the context error.
+// Writes to opts.Stdout and opts.Stderr run synchronously on the caller's
+// goroutine, so a blocked Write delays return until the caller unblocks the
+// writer. If that Write returns an error, Attach returns the write error. A
 // Read on opts.Stdin that blocks can outlive Attach, as with io.Copy on a
 // terminal. Bytes returned after Attach ends are discarded. Two concurrent
 // Attach calls on the same Process (or process ID) are undefined behavior.
@@ -109,6 +118,9 @@ func (p *Process) Attach(ctx context.Context, opts AttachOptions) (_ *ateenvv1al
 		resizeDone = make(chan struct{})
 		resizeSlot = &cancelSlot{}
 		out.reconnected = func() {
+			// Drop before queueing so a call started before headers cannot
+			// block the resend, and the resend itself is never dropped.
+			resizeSlot.drop()
 			select {
 			case resend <- struct{}{}:
 			default:
@@ -201,7 +213,9 @@ func (p *Process) pumpInput(ctx context.Context, r io.Reader, slot *cancelSlot, 
 			return
 		}
 		if n > 0 {
-			cur, _ = p.ensureInputStream(ctx, slot, cur, window)
+			for dropped := true; dropped; {
+				cur, dropped, _ = p.ensureInputStream(ctx, slot, cur, window)
+			}
 			if cur != nil {
 				if _, err := cur.w.Write(buf[:n]); err != nil {
 					drop()
@@ -226,8 +240,9 @@ func (p *Process) pumpInput(ctx context.Context, r io.Reader, slot *cancelSlot, 
 // returns io.EOF. The guest's CloseInput is idempotent and the message carries
 // no data bytes, so retrying on a resumable failure preserves at-most-once
 // input delivery and keeps a process waiting on EOF from hanging across a
-// disconnect. It retries at once when slot.drop cancels the stream, and
-// otherwise uses the output follow's backoff and 11-attempt budget.
+// disconnect. Every failed or dropped attempt counts toward the 11-attempt
+// budget. A retry skips backoff when slot.drop canceled the stream, and
+// otherwise uses the output follow's backoff.
 func (p *Process) sendInputClose(ctx context.Context, slot *cancelSlot, cur *openInput, window time.Duration) {
 	defer func() {
 		if cur != nil {
@@ -242,7 +257,7 @@ func (p *Process) sendInputClose(ctx context.Context, slot *cancelSlot, cur *ope
 			err     error
 			dropped bool
 		)
-		cur, err = p.ensureInputStream(ctx, slot, cur, window)
+		cur, dropped, err = p.ensureInputStream(ctx, slot, cur, window)
 		if cur != nil {
 			sctx := cur.ctx
 			err = cur.w.Close()
@@ -254,12 +269,12 @@ func (p *Process) sendInputClose(ctx context.Context, slot *cancelSlot, cur *ope
 		if err == nil || p.unresumable(ctx, err, 0) != nil {
 			return
 		}
-		if dropped {
-			continue
-		}
 		failed++
 		if failed >= outputAttempts {
 			return
+		}
+		if dropped {
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -271,11 +286,12 @@ func (p *Process) sendInputClose(ctx context.Context, slot *cancelSlot, cur *ope
 }
 
 // ensureInputStream returns a live input stream for the next send, or an error
-// when ctx has ended or opening a stream failed. A stream dropped by slot.drop
-// is discarded at once. A stream past window is closed with CloseAndRecv
-// (leaving stdin open) before the new stream opens, so earlier bytes finish in
-// order.
-func (p *Process) ensureInputStream(ctx context.Context, slot *cancelSlot, cur *openInput, window time.Duration) (*openInput, error) {
+// when ctx has ended or opening a stream failed. It reports dropped when
+// slot.drop canceled an in-flight open before any byte was sent. A stream
+// dropped by slot.drop is discarded at once. A stream past window is closed
+// with CloseAndRecv (leaving stdin open) before the new stream opens, so
+// earlier bytes finish in order.
+func (p *Process) ensureInputStream(ctx context.Context, slot *cancelSlot, cur *openInput, window time.Duration) (*openInput, bool, error) {
 	if cur != nil {
 		if cur.ctx.Err() != nil {
 			cur.cancel()
@@ -289,38 +305,41 @@ func (p *Process) ensureInputStream(ctx context.Context, slot *cancelSlot, cur *
 		}
 	}
 	if cur != nil {
-		return cur, nil
+		return cur, false, nil
 	}
-	for ctx.Err() == nil {
-		sctx, cancel := slot.newContext(ctx)
-		opened := time.Now()
-		w, err := p.openStdin(sctx)
-		if sctx.Err() != nil && ctx.Err() == nil {
-			// The output stream failed while this stream was opening, before
-			// any byte was sent on it. Open a fresh stream.
-			cancel()
-			slot.clear()
-			continue
-		}
-		if err != nil {
-			cancel()
-			slot.clear()
-			return nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			cancel()
-			slot.clear()
-			return nil, err
-		}
-		return &openInput{w: w, ctx: sctx, cancel: cancel, opened: opened}, nil
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
-	return nil, ctx.Err()
+	sctx, cancel := slot.newContext(ctx)
+	opened := time.Now()
+	w, err := p.openStdin(sctx)
+	if sctx.Err() != nil && ctx.Err() == nil {
+		// The output stream failed while this stream was opening, before
+		// any byte was sent on it.
+		cancel()
+		slot.clear()
+		if err == nil {
+			err = status.FromContextError(sctx.Err()).Err()
+		}
+		return nil, true, err
+	}
+	if err != nil {
+		cancel()
+		slot.clear()
+		return nil, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		cancel()
+		slot.clear()
+		return nil, false, err
+	}
+	return &openInput{w: w, ctx: sctx, cancel: cancel, opened: opened}, false, nil
 }
 
 // pumpResize forwards each size from sizes to ResizeProcess in order, clamped
 // to 65535, and resends the latest size on each signal from resend. Each call
-// runs under slot so a resumable output failure cancels a stalled call before
-// the reconnect resend.
+// runs under slot so a resumable output failure or reconnect cancels a stalled
+// call before the reconnect resend.
 func (p *Process) pumpResize(ctx context.Context, sizes <-chan TerminalSize, resend <-chan struct{}, slot *cancelSlot) {
 	send := func(sz TerminalSize) {
 		rctx, cancel := slot.newContext(ctx)

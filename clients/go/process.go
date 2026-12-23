@@ -15,6 +15,7 @@
 package env
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -193,7 +194,9 @@ func (w *stdinWriter) Write(data []byte) (int, error) {
 	}
 	for i := 0; i < len(data); i += chunkSize {
 		end := min(i+chunkSize, len(data))
-		if err := w.send(&ateenvv1alpha.WriteProcessInputRequest{Data: data[i:end]}); err != nil {
+		// Copy each chunk so callers that reuse data cannot mutate a request
+		// retained by an interceptor or stats handler.
+		if err := w.send(&ateenvv1alpha.WriteProcessInputRequest{Data: bytes.Clone(data[i:end])}); err != nil {
 			return i, err
 		}
 	}

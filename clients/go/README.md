@@ -160,18 +160,23 @@ non-nil `Stderr` stops `Attach` without reopening and returns that error. `Attac
 `WriteProcessInput` lazily on the first read, rotates it with `CloseAndRecv` before the next read
 once the 4-minute window has passed, and drops any open input stream on a resumable output failure.
 Input is sent at most once: a failed send drops that stream without resending its bytes, and the
-next read opens a new stream. At `io.EOF` from `Stdin`, `Attach` sends `close` (retrying a
-close-only message on resumable failures within the 11-attempt budget, without resending data bytes)
-and keeps following output. A non-EOF read error stops reading `Stdin` and closes any open input
-stream without sending `close`. Each `TerminalSize` from `Resize` is clamped to 65535. A resumable
-output failure cancels any in-flight `ResizeProcess`, and `Attach` resends the latest size after a
-stream reopened following a resumable failure delivers its response headers or first message. Input
-and resize errors alone never end `Attach`. Cancelling `ctx` returns the context error and stops all
-three pumps. A blocked `Read` on `Stdin` can outlive `Attach`, and bytes returned after `Attach`
-ends are discarded. Serialize `Attach` per process: two concurrent calls on the same process are
-undefined behavior. `Attach` opens a Go-only `attach` span that records `ate.actor.name`,
-`ate.atespace`, `ate_env.exit_code` on exit, `ate_env.timed_out` when the guest reports it, and
-`ate_env.output_resumes` when above zero.
+next read opens a new stream. When an idle input stream is cut and the window has passed before the
+next read, rotation opens a new stream and delivers that read. When a stream is cut inside the
+window without a resumable output failure, reads sent before the window passes can be lost until a
+failed send drops the stream. At `io.EOF` from `Stdin`, `Attach` sends `close` (retrying a
+close-only message on resumable failures and disconnect drops within the 11-attempt budget, without
+resending data bytes) and keeps following output. A non-EOF read error stops reading `Stdin` and
+closes any open input stream without sending `close`. Each `TerminalSize` from `Resize` is clamped
+to 65535. A resumable output failure cancels any in-flight `ResizeProcess`. After a stream reopened
+following a resumable failure delivers its response headers or first message, `Attach` cancels any
+`ResizeProcess` still in flight and resends the latest size. Input and resize errors alone never end
+`Attach`. Cancelling `ctx` stops all three pumps and returns the context error. Writes to `Stdout`
+and `Stderr` are synchronous, so a blocked `Write` delays return until the caller unblocks the
+writer. If that `Write` returns an error, `Attach` returns the write error. A blocked `Read` on
+`Stdin` can outlive `Attach`, and bytes returned after `Attach` ends are discarded. Serialize
+`Attach` per process: two concurrent calls on the same process are undefined behavior. `Attach`
+opens a Go-only `attach` span that records `ate.actor.name`, `ate.atespace`, `ate_env.exit_code` on
+exit, `ate_env.timed_out` when the guest reports it, and `ate_env.output_resumes` when above zero.
 
 ```go
 resize := make(chan envclient.TerminalSize, 1)
