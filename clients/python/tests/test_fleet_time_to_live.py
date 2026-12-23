@@ -3743,3 +3743,171 @@ async def test_ac15_9_warm_pool_failed_suspend_cancelled_delete_spawns_single_ba
         await _wait_until(lambda: not driver._background_tasks)
         assert aid not in driver._owned_actors
         assert aid not in client.environments
+
+
+async def test_fl48_cancelled_torn_down_delete_in_ttl_removal_drops_renewal_two_loop() -> None:
+    """Issue #288: in two-loop mode, cancelling acquire_async while _delete_unpooled_after_teardown
+    awaits remove_for_delete_async drops TTL renewal via remove_nowait even if no background delete
+    runs."""
+    clock = _FakeClock(1000.0)
+    client = _FakeTtlClient(environment_store=True, clock=clock)
+    runner = LoopRunner("ttl-test-288-a")
+    driver = clock.attach(
+        SubstrateBackendDriver(
+            client=client,
+            clock=clock.now,
+            rng=random.Random(0),
+            time_to_live_s=90.0,
+        )
+    )
+    driver._ttl._loop = runner.loop
+    try:
+        # Acquire under run-1 and recycle into warm pool (TTL entry is pooled).
+        inst = await driver.acquire_async("default-template", "run-1")
+        aid = inst.instance_id
+        await driver.release_async(aid, recycle=True)
+        await _wait_until(
+            lambda: aid in driver._ttl._entries and driver._ttl._entries[aid].state == "pooled"
+        )
+
+        # Acquire under run-0 pops aid and blocks in get(); reap run-0 while get() is blocked.
+        get_entered = asyncio.Event()
+        get_gate = asyncio.Event()
+        orig_get = client.get
+
+        async def gated_get(env_id: str, **kwargs: Any) -> Any:
+            if env_id == aid:
+                get_entered.set()
+                await get_gate.wait()
+            return await orig_get(env_id, **kwargs)
+
+        client.get = gated_get  # type: ignore[method-assign]
+        acq_task = asyncio.create_task(driver.acquire_async("default-template", "run-0"))
+        await asyncio.wait_for(get_entered.wait(), timeout=2.0)
+        await driver.reap_async("run-0")
+
+        # Pause the renewal loop so remove_for_delete_async queues and waits on it.
+        loop_paused = threading.Event()
+        loop_release = threading.Event()
+
+        def _hold_loop() -> None:
+            loop_paused.set()
+            loop_release.wait(timeout=5.0)
+
+        runner.loop.call_soon_threadsafe(_hold_loop)
+        assert loop_paused.wait(timeout=2.0)
+
+        rfd_entered = asyncio.Event()
+        orig_rfd = driver._ttl.remove_for_delete_async
+
+        async def tracked_rfd(*args: Any, **kwargs: Any) -> Any:
+            rfd_entered.set()
+            return await orig_rfd(*args, **kwargs)
+
+        driver._ttl.remove_for_delete_async = tracked_rfd  # type: ignore[method-assign]
+        try:
+            get_gate.set()
+            await asyncio.wait_for(rfd_entered.wait(), timeout=2.0)
+            # Let remove_for_delete_async enqueue its cross-loop future before cancelling.
+            await asyncio.sleep(0.02)
+
+            acq_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await acq_task
+
+            # Cancel the spawned background delete before its first step so only remove_nowait
+            # from _delete_unpooled_after_teardown can drop the TTL entry.
+            for bg_task in list(driver._background_tasks):
+                bg_task.cancel()
+            await asyncio.gather(*list(driver._background_tasks), return_exceptions=True)
+        finally:
+            loop_release.set()
+
+        # Drain queued callbacks on the renewal loop and verify aid is no longer renewed.
+        await asyncio.to_thread(runner.run, asyncio.sleep(0))
+        assert aid not in driver._ttl._entries
+        assert driver._owned_actors[aid].run_id == WARM_POOL_RUN_ID
+        client.ttl_calls.clear()
+        clock.advance(120.0)
+        await asyncio.to_thread(runner.run, asyncio.sleep(0.02))
+        assert client.ttl_calls == []
+    finally:
+        await driver.reap_async("run-1")
+        await driver.close_async()
+        runner.stop()
+
+
+async def test_fl48_cancelled_abandoned_delete_in_ttl_removal_drops_renewal_two_loop() -> None:
+    """Issue #288: in two-loop mode, cancelling warm_pool_async while _delete_abandoned awaits
+    remove_for_teardown_async drops TTL renewal via remove_nowait even if no background delete
+    runs."""
+    clock = _FakeClock(1000.0)
+    client = _FakeTtlClient(environment_store=True, clock=clock)
+    runner = LoopRunner("ttl-test-288-b")
+    driver = clock.attach(
+        SubstrateBackendDriver(
+            client=client,
+            clock=clock.now,
+            rng=random.Random(0),
+            time_to_live_s=90.0,
+        )
+    )
+    driver._ttl._loop = runner.loop
+    try:
+        client.suspend_entered = asyncio.Event()
+        client.suspend_gate = asyncio.Event()
+        warm_task = asyncio.create_task(
+            driver.warm_pool_async("default-template", 1, wait=True, run_id="run-1")
+        )
+        await asyncio.wait_for(client.suspend_entered.wait(), timeout=2.0)
+        await _wait_until(lambda: bool(driver._ttl._entries))
+        aid = next(iter(driver._ttl._entries))
+
+        # Reap run-1 while suspend is in flight so warm_pool enters _delete_abandoned(torn_down=True).
+        await driver.reap_async("run-1")
+
+        # Pause the renewal loop right before remove_for_teardown_async runs.
+        loop_paused = threading.Event()
+        loop_release = threading.Event()
+
+        def _hold_loop() -> None:
+            loop_paused.set()
+            loop_release.wait(timeout=5.0)
+
+        runner.loop.call_soon_threadsafe(_hold_loop)
+        assert loop_paused.wait(timeout=2.0)
+
+        rft_entered = asyncio.Event()
+        orig_rft = driver._ttl.remove_for_teardown_async
+
+        async def tracked_rft(*args: Any, **kwargs: Any) -> Any:
+            rft_entered.set()
+            return await orig_rft(*args, **kwargs)
+
+        driver._ttl.remove_for_teardown_async = tracked_rft  # type: ignore[method-assign]
+        try:
+            client.suspend_gate.set()
+            await asyncio.wait_for(rft_entered.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+
+            warm_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await warm_task
+
+            for bg_task in list(driver._background_tasks):
+                bg_task.cancel()
+            await asyncio.gather(*list(driver._background_tasks), return_exceptions=True)
+        finally:
+            loop_release.set()
+
+        await asyncio.to_thread(runner.run, asyncio.sleep(0))
+        assert aid not in driver._ttl._entries
+        assert driver._owned_actors[aid].run_id == WARM_POOL_RUN_ID
+        client.ttl_calls.clear()
+        clock.advance(120.0)
+        await asyncio.to_thread(runner.run, asyncio.sleep(0.02))
+        assert client.ttl_calls == []
+    finally:
+        await driver.reap_async("run-1")
+        await driver.close_async()
+        runner.stop()

@@ -141,9 +141,9 @@ message AllPorts {}
   `CreateActorEgressPolicy`. On `Aborted` or `AlreadyExists` it retries a bounded number of times,
   then returns `Aborted`. A `FailedPrecondition` from `CreateActorEgressPolicy` means the actor was
   deleted after the get, and the server returns `NotFound`.
-- `GetEnvironmentEgressPolicy` returns `NotFound` for an environment with no policy, as Substrate
-  does. On a `NotFound` it gets the actor, so the error tells a missing environment from a missing
-  policy.
+- `GetEnvironmentEgressPolicy` checks the actor on a Substrate `NotFound` and returns an empty
+  deny-all `EgressPolicy` when the environment exists with no stored policy row, returning
+  `NotFound` only when the environment itself does not exist.
 - `WarmImage` probe actors get no policy. The node pulls the image before the actor starts, and the
   probe only waits for the guest on port 80.
 - The `unknownfields` interceptor makes an older server refuse `egress_policy`, so a client never
@@ -165,8 +165,10 @@ Decided in the review of #45 (2026-11-23):
 
 - **EG-A:** A failed write after `CreateActor` deletes the actor by uid under a bounded
   `WithoutCancel` context, as `EM-6`.
-- **EG-B:** `GetEnvironmentEgressPolicy` with no policy returns `NotFound`, as Substrate does. A
-  distinct "no policy" marker can come with a server-wide default.
+- **EG-B:** Originally `GetEnvironmentEgressPolicy` returned `NotFound` when no policy row was
+  stored. Updated in #289: empty deny-all policies skip `CreateActorEgressPolicy`, and
+  `GetEnvironmentEgressPolicy` returns an empty deny-all `EgressPolicy` for any existing environment
+  with no stored policy row (`NotFound` only when the environment does not exist).
 - **EG-C:** `WarmImage` probe actors need no policy.
 - **EG-D:** v1 exposes `https`. The proto comment and the SDK docs point plain HTTPS callers to
   `tls_passthrough` and say that `https` needs the gateway CA in the task image.

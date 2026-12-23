@@ -36,9 +36,10 @@ import os
 import shlex
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 import grpc
 from ate_env_rl import (
@@ -292,7 +293,7 @@ class ConnectionConfig:
     _ALLOWED = frozenset({"api_url", "request_timeout_s", "endpoint_url", "auth_token_file"})
 
     @classmethod
-    def from_mapping(cls, options: Mapping[str, Any]) -> "ConnectionConfig":
+    def from_mapping(cls, options: Mapping[str, Any]) -> ConnectionConfig:
         _require_keys(options, cls._ALLOWED, "sandbox.substrate.connection")
         endpoint_url = options.get("endpoint_url")
         auth_token_file = options.get("auth_token_file")
@@ -396,7 +397,7 @@ class CreateConfig:
     )
 
     @classmethod
-    def from_mapping(cls, options: Mapping[str, Any]) -> "CreateConfig":
+    def from_mapping(cls, options: Mapping[str, Any]) -> CreateConfig:
         _require_keys(options, cls._ALLOWED, "sandbox.substrate.create")
         policy = str(options.get("suspend_policy", cls.suspend_policy))
         if policy != _POLICY_NEVER and policy not in _POLICY_MODES:
@@ -430,7 +431,7 @@ class SubstrateProviderOptions:
     _ALLOWED = frozenset({"template", "atespace", "namespace"})
 
     @classmethod
-    def from_mapping(cls, options: Mapping[str, Any]) -> "SubstrateProviderOptions":
+    def from_mapping(cls, options: Mapping[str, Any]) -> SubstrateProviderOptions:
         _require_keys(options, cls._ALLOWED, "SandboxSpec.provider_options")
         return cls(
             template=options.get("template"),

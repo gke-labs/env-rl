@@ -344,7 +344,7 @@ let
       base_env="$(nix build --no-link --print-out-paths .#python-env-base)"
       uni_agent_env="$(nix build --no-link --print-out-paths .#python-env-uni-agent)"
       echo "--> Python ruff check..."
-      ruff check clients/python examples/python-quickstart examples/verl_swebench integrations/uni-agent hack/release hack/ci hack/verify
+      ruff check clients/python examples/python-quickstart examples/verl_swebench integrations/nemo-gym integrations/uni-agent hack/release hack/ci hack/verify
       ruff check --config clients/python/pyproject.toml examples/Qwen3-1.7B-verl examples/gpu-rl-eval
       ruff check benchmarking/telemetry_report
       # The base-env suites only mean something if the base env really lacks

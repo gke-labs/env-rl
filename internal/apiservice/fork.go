@@ -53,8 +53,9 @@ const forkCleanupWorkers = 16
 //
 // Each copy gets the rules of the source's egress policy, as read once at
 // the start of the call and written right after the copy's actor is
-// created. A source with no policy gives copies with none, thus Substrate
-// denies all their egress.
+// created. A source with no policy or an empty policy gives copies with no
+// stored policy row, thus Substrate denies all their egress without an extra
+// policy write.
 //
 // All or nothing: when a copy fails, its policy write included, the copies
 // created are deleted, then the tag, and the first error is returned. The
@@ -130,7 +131,7 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 				WorkerSelector: selector,
 				SourceTag:      tagName,
 			})
-			if errs[i] != nil || policy == nil {
+			if errs[i] != nil || policy == nil || len(policy.GetRules()) == 0 {
 				return
 			}
 			// The copy is still suspended, as on a create with a policy

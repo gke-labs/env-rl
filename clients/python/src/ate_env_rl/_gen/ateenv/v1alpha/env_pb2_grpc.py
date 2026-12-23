@@ -138,6 +138,11 @@ class EnvironmentServiceStub:
                 request_serializer=ateenv_dot_v1alpha_dot_env__pb2.CheckImagePullRequest.SerializeToString,
                 response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.CheckImagePullResponse.FromString,
                 _registered_method=True)
+        self.MintPortCapability = channel.unary_unary(
+                '/ateenv.v1alpha.EnvironmentService/MintPortCapability',
+                request_serializer=ateenv_dot_v1alpha_dot_env__pb2.MintPortCapabilityRequest.SerializeToString,
+                response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.MintPortCapabilityResponse.FromString,
+                _registered_method=True)
 
 
 class EnvironmentServiceServicer:
@@ -241,9 +246,10 @@ class EnvironmentServiceServicer:
     def GetEnvironmentEgressPolicy(self, request, context):
         """GetEnvironmentEgressPolicy returns the egress policy of an environment,
         with the port defaults applied. NOT_FOUND for an environment that does
-        not exist, and for one that has no policy (the message says which):
-        Substrate then denies all its egress. The response says whether the
-        policy matches the server's default egress policy.
+        not exist. An existing environment with no stored policy returns an empty
+        deny-all EgressPolicy, because Substrate denies all egress when no policy
+        row is stored. The response says whether the policy matches the server's
+        default egress policy.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -353,6 +359,22 @@ class EnvironmentServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def MintPortCapability(self, request, context):
+        """MintPortCapability returns a v2 port capability for one environment port,
+        bound to the caller's principal. The port proxy accepts it on WebSocket
+        upgrades to that port until expire_time, and authorizes each use as that
+        principal. The call reads no environment: it does not check that the
+        environment exists. Without -port-capability-key-file, with an empty key
+        list, for an atespace outside -port-proxy-atespaces, with the port proxy
+        off, or for a principal longer than 1024 bytes, it answers
+        FAILED_PRECONDITION. A server that lists the
+        feature "port_capability_mint" serves it, and one that predates the RPC
+        answers UNIMPLEMENTED.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_EnvironmentServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -440,6 +462,11 @@ def add_EnvironmentServiceServicer_to_server(servicer, server):
                     servicer.CheckImagePull,
                     request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.CheckImagePullRequest.FromString,
                     response_serializer=ateenv_dot_v1alpha_dot_env__pb2.CheckImagePullResponse.SerializeToString,
+            ),
+            'MintPortCapability': grpc.unary_unary_rpc_method_handler(
+                    servicer.MintPortCapability,
+                    request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.MintPortCapabilityRequest.FromString,
+                    response_serializer=ateenv_dot_v1alpha_dot_env__pb2.MintPortCapabilityResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -906,6 +933,33 @@ class EnvironmentService:
             '/ateenv.v1alpha.EnvironmentService/CheckImagePull',
             ateenv_dot_v1alpha_dot_env__pb2.CheckImagePullRequest.SerializeToString,
             ateenv_dot_v1alpha_dot_env__pb2.CheckImagePullResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def MintPortCapability(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ateenv.v1alpha.EnvironmentService/MintPortCapability',
+            ateenv_dot_v1alpha_dot_env__pb2.MintPortCapabilityRequest.SerializeToString,
+            ateenv_dot_v1alpha_dot_env__pb2.MintPortCapabilityResponse.FromString,
             options,
             channel_credentials,
             insecure,

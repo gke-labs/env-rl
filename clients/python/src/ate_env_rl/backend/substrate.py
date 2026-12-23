@@ -1936,9 +1936,12 @@ class SubstrateBackendDriver(BackendDriver):
                 await asyncio.gather(*(self._delete_unpooled(aid, why) for aid in actors))
             except BaseException:
                 # A delete cancelled after a teardown (or by close() before its
-                # first step) has no later reap of the run: retry in background.
+                # first step) has no later reap of the run: drop TTL nowait so a
+                # cancel during remove_for_teardown_async cannot leave an
+                # abandoned actor renewing, and retry deletion in background.
                 for aid in actors:
                     if torn_down:
+                        self._ttl.remove_nowait(aid)
                         if self._keep_for_any_reap(aid, torn_down=True) and _loop_running():
                             suffix = (
                                 "cancelled by close"
@@ -2446,13 +2449,14 @@ class SubstrateBackendDriver(BackendDriver):
                 await self._ttl.remove_for_delete_async(actor_id, cancel_if_empty=True)
             return await self._delete_unpooled(actor_id, why)
         except BaseException:
-            if (
-                torn_down
-                and self._keep_for_any_reap(actor_id, torn_down=True)
-                and _loop_running()
-            ):
-                suffix = "cancelled by close" if self._closing else "cancelled after teardown"
-                self._spawn_background_delete(actor_id, f"{why}, {suffix}")
+            if torn_down:
+                # Drop TTL nowait so cancelling during remove_for_delete_async
+                # in two-loop mode cannot leave a torn-down actor renewing
+                # (issue #288), even if no background delete runs.
+                self._ttl.remove_nowait(actor_id)
+                if self._keep_for_any_reap(actor_id, torn_down=True) and _loop_running():
+                    suffix = "cancelled by close" if self._closing else "cancelled after teardown"
+                    self._spawn_background_delete(actor_id, f"{why}, {suffix}")
             raise
 
     async def _delete_unpooled(

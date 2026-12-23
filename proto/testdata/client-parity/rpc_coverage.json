@@ -66,5 +66,9 @@
   "CheckImagePull": {
     "go": "CheckImagePull",
     "python": "check_image_pull"
+  },
+  "MintPortCapability": {
+    "go": "MintPortCapability",
+    "python": "mint_port_capability"
   }
 }

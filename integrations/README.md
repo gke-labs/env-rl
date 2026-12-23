@@ -40,7 +40,7 @@ tests, each in a Nix `devShell` whose Python environment [`nix/python.nix`](../n
 builds from `uv.lock`:
 
 - `Python client and integration tests` runs `ci-python` ([`nix/ci.nix`](../nix/ci.nix)): `pytest`
-  for `nemo-gym`, and `pytest` and `ruff` for `uni-agent` on Python 3.12 in the
+  and `ruff` for `nemo-gym`, and `pytest` and `ruff` for `uni-agent` on Python 3.12 in the
   `python-env-uni-agent` environment, with `uni-agent` itself from git at the commit
   [`uni-agent/pyproject.toml`](./uni-agent/pyproject.toml) pins.
 - `E2E Kind and Smoke Test` builds the `e2b` layer, registers its base template and runs
