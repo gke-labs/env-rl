@@ -764,7 +764,9 @@ def _capability_principal(cap: str) -> str:
     """The principal of a v2 capability "v2.<expiry>.<key id>.<principal>.<mac>",
     in unpadded base64url."""
     parts = cap.split(".")
-    assert len(parts) == 5 and parts[0] == "v2", cap
+    part_count = len(parts)
+    is_v2 = parts[0] == "v2"
+    assert part_count == 5 and is_v2, f"expected a 5-part v2 capability, got {part_count} parts"
     return base64.urlsafe_b64decode(parts[3] + "=" * (-len(parts[3]) % 4)).decode()
 
 
@@ -805,7 +807,8 @@ async def test_ca76_kind_oidc_minted_capability(client):
         assert code == 200, "the port proxy did not reach the echo server"
 
         cap = await env.mint_port_capability(8888)
-        assert _capability_principal(cap.capability) == CA76_PRINCIPAL
+        principal = _capability_principal(cap.capability)
+        assert principal == CA76_PRINCIPAL
         ws_code, ws = await asyncio.to_thread(
             _ws_connect,
             TARGET,
