@@ -99,6 +99,11 @@ type Server struct {
 	// unpacks) on a node at once. A request's probes_per_node above it is
 	// refused. Zero means DefaultWarmMaxProbesPerNode.
 	WarmMaxProbesPerNode int
+	// MaxForkWaitersPerSource caps how many concurrent ForkEnvironment calls
+	// may coalesce on a single source's in-flight suspend/tag preparation;
+	// further concurrent calls receive ResourceExhausted. Zero or less means
+	// DefaultMaxForkWaitersPerSource.
+	MaxForkWaitersPerSource int
 	// WakeStateReadCap bounds one control-plane state read of a wake; see
 	// ensureAwake. Zero or less means DefaultWakeStateReadCap; the
 	// -wake-state-read-cap flag sets it.
@@ -176,6 +181,9 @@ type Server struct {
 	// warmSlots are the WarmImage probe slots per worker selector; see
 	// WarmMaxProbesPerNode.
 	warmSlots warmSlotRegistry
+	// forkOps coalesces concurrent ForkEnvironment suspend/tag preparations
+	// on the same source environment (#69).
+	forkOps forkCoalescer
 }
 
 // New creates a new Server.

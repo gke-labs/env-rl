@@ -35,6 +35,10 @@ import (
 // MaxForkCount is the most copies one ForkEnvironment call creates.
 const MaxForkCount = 64
 
+// DefaultMaxForkWaitersPerSource is the default maximum number of concurrent
+// ForkEnvironment calls coalesced on one source's in-flight suspend/tag pass.
+const DefaultMaxForkWaitersPerSource = 64
+
 // forkCleanupTimeout bounds the deletes that undo a failed fork. They run
 // on a context of their own, because the caller's can be what ended the
 // fork.
@@ -44,12 +48,253 @@ const forkCleanupTimeout = 30 * time.Second
 // at a time, so 64 copies fit in forkCleanupTimeout.
 const forkCleanupWorkers = 16
 
+type forkSourceKey struct {
+	atespace string
+	id       string
+}
+
+type forkCoalescer struct {
+	mu       sync.Mutex
+	inFlight map[forkSourceKey]*forkPrep
+}
+
+type forkPrep struct {
+	key        forkSourceKey
+	done       chan struct{}
+	cancelPrep context.CancelFunc
+
+	// Immutable once done is closed:
+	tagName string
+	err     error
+
+	mu          sync.Mutex
+	prepWaiters int  // callers awaiting <-done; cancelPrep fires when this hits 0
+	copyHolders int  // callers intending to use tagName (including prepWaiters)
+	prepDone    bool // true after results are published and done is about to close
+	keepTag     bool // true if any caller succeeded, left an undeleted copy, or claimed orphan delete
+
+	claims map[string]forkCopyClaim // possible owners per copy id under this tag, protected by mu
+}
+
+type forkCopyClaim struct {
+	holders int
+	pending *ateapipb.Actor // read back after a lost reply, pending the other callers' outcomes
+}
+
+// claimCopies runs only after a successful wait and before CreateActor.
+// A caller that cancels while waiting never claims an id. A successful
+// caller keeps its claims for the lifetime of the prep, even after return.
+func (p *forkPrep) claimCopies(ids []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.claims == nil {
+		p.claims = make(map[string]forkCopyClaim, len(ids))
+	}
+	for _, id := range ids {
+		c := p.claims[id]
+		c.holders++
+		p.claims[id] = c
+	}
+}
+
+// rollbackCopy drops a failed caller's claim. A successful create reply
+// identifies our own copy by uid. A read-back identifies only the shared
+// tag: leave that copy for the last failing claimant, even if that caller
+// got AlreadyExists. Check claims after the read so any sibling that could
+// have created the observed uid has already registered its claim.
+func (p *forkPrep) rollbackCopy(id string, created, observed *ateapipb.Actor) *ateapipb.Actor {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c := p.claims[id]
+	c.holders--
+	if created != nil {
+		c.pending = nil // This caller deletes its confirmed copy below.
+	} else if observed != nil {
+		c.pending = observed
+	}
+	if c.holders == 0 {
+		delete(p.claims, id)
+		if created == nil {
+			return c.pending
+		}
+	} else {
+		p.claims[id] = c
+	}
+	return created
+}
+
+func (s *Server) maxForkWaiters() int {
+	if s.MaxForkWaitersPerSource > 0 {
+		return s.MaxForkWaitersPerSource
+	}
+	return DefaultMaxForkWaitersPerSource
+}
+
+// acquireForkPrep joins an in-flight suspend/tag preparation for (atespace, id)
+// or starts a new one. Concurrent ForkEnvironment calls on the same source share
+// a single SuspendLocal/CreateTag pass instead of racing on Substrate's
+// per-actor lease (#69). Each caller reads the source and its egress policy
+// before calling acquireForkPrep so policy updates are never masked by an
+// earlier caller's read.
+func (s *Server) acquireForkPrep(ctx context.Context, atespace, id string) (*forkPrep, error) {
+	key := forkSourceKey{atespace: atespace, id: id}
+	limit := s.maxForkWaiters()
+
+	s.forkOps.mu.Lock()
+	if prep, ok := s.forkOps.inFlight[key]; ok {
+		prep.mu.Lock()
+		if prep.copyHolders >= limit {
+			n := prep.copyHolders
+			prep.mu.Unlock()
+			s.forkOps.mu.Unlock()
+			return nil, status.Errorf(codes.ResourceExhausted, "too many concurrent ForkEnvironment calls for %s/%s (%d in flight); retry shortly", atespace, id, n)
+		}
+		prep.prepWaiters++
+		prep.copyHolders++
+		prep.mu.Unlock()
+		s.forkOps.mu.Unlock()
+		return s.waitForForkPrep(ctx, prep)
+	}
+
+	if s.forkOps.inFlight == nil {
+		s.forkOps.inFlight = make(map[forkSourceKey]*forkPrep)
+	}
+	prepCtx, cancelPrep := context.WithCancel(context.WithoutCancel(ctx))
+	prep := &forkPrep{
+		key:         key,
+		done:        make(chan struct{}),
+		cancelPrep:  cancelPrep,
+		prepWaiters: 1,
+		copyHolders: 1,
+	}
+	s.forkOps.inFlight[key] = prep
+	s.forkOps.mu.Unlock()
+
+	go s.runForkPrep(prepCtx, prep)
+	return s.waitForForkPrep(ctx, prep)
+}
+
+func (s *Server) waitForForkPrep(ctx context.Context, prep *forkPrep) (*forkPrep, error) {
+	select {
+	case <-prep.done:
+		prep.mu.Lock()
+		prep.prepWaiters--
+		if prep.err != nil {
+			prep.copyHolders--
+		}
+		prep.mu.Unlock()
+		if prep.err != nil {
+			return nil, prep.err
+		}
+		return prep, nil
+	case <-ctx.Done():
+		// Acquire forkOps.mu before prep.mu (same order as acquireForkPrep) so
+		// evicting a prep with zero waiters is atomic with new callers looking
+		// up inFlight and a later live caller can never join a cancelled prep.
+		s.forkOps.mu.Lock()
+		prep.mu.Lock()
+		prep.prepWaiters--
+		prep.copyHolders--
+		cancelNow := prep.prepWaiters == 0 && !prep.prepDone
+		if cancelNow && s.forkOps.inFlight[prep.key] == prep {
+			delete(s.forkOps.inFlight, prep.key)
+		}
+		deleteTagNow := prep.prepDone && prep.err == nil && prep.tagName != "" && prep.copyHolders == 0 && !prep.keepTag
+		if deleteTagNow {
+			prep.keepTag = true
+		}
+		prep.mu.Unlock()
+		s.forkOps.mu.Unlock()
+		if cancelNow {
+			prep.cancelPrep()
+		}
+		if deleteTagNow {
+			s.deleteForkTag(context.WithoutCancel(ctx), prep.key.atespace, prep.tagName)
+		}
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+}
+
+func (s *Server) runForkPrep(ctx context.Context, prep *forkPrep) {
+	atespace, id := prep.key.atespace, prep.key.id
+	var (
+		tagName string
+		prepErr error
+	)
+
+	if err := s.client.SuspendLocal(ctx, atespace, id); err != nil {
+		prepErr = toGRPCError(err)
+	} else if s.ReactiveWake && s.awakeEnvs != nil {
+		s.awakeEnvs.Remove(atespace + "/" + id)
+	}
+	if prepErr == nil {
+		tagName = "fork-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+		if _, err := s.client.CreateTag(ctx, atespace, id, tagName); err != nil {
+			if createOutcomeUnknown(err) {
+				// The tag can have landed with its reply lost; no copy uses it.
+				s.deleteForkTag(ctx, atespace, tagName)
+			}
+			tagName = ""
+			prepErr = toGRPCError(err)
+		}
+	}
+
+	s.forkOps.mu.Lock()
+	if s.forkOps.inFlight[prep.key] == prep {
+		delete(s.forkOps.inFlight, prep.key)
+	}
+	s.forkOps.mu.Unlock()
+
+	prep.tagName = tagName
+	prep.err = prepErr
+
+	prep.mu.Lock()
+	prep.prepDone = true
+	deleteOrphan := prep.err == nil && prep.tagName != "" && prep.copyHolders == 0 && !prep.keepTag
+	if deleteOrphan {
+		prep.keepTag = true
+	}
+	prep.mu.Unlock()
+
+	close(prep.done)
+	prep.cancelPrep()
+
+	if deleteOrphan {
+		s.deleteForkTag(context.Background(), atespace, tagName)
+	}
+}
+
+// release drops this caller's claim on prep's shared tag. keepTag must be true
+// when this caller succeeded or left an undeleted copy referencing the tag.
+// When the last holder releases and no holder needs the tag, the tag is deleted
+// and release reports whether that delete succeeded; otherwise it returns
+// fallbackUndone.
+func (p *forkPrep) release(ctx context.Context, s *Server, keepTag, fallbackUndone bool) bool {
+	p.mu.Lock()
+	if keepTag {
+		p.keepTag = true
+	}
+	p.copyHolders--
+	deleteTagNow := p.copyHolders == 0 && !p.keepTag
+	if deleteTagNow {
+		p.keepTag = true
+	}
+	p.mu.Unlock()
+	if deleteTagNow {
+		return s.deleteForkTag(ctx, p.key.atespace, p.tagName)
+	}
+	return fallbackUndone
+}
+
 // ForkEnvironment copies one environment count times. It suspends the
 // source locally (Substrate's SuspendActor returns at once on a suspended or
 // paused actor), tags its snapshot, and creates each copy from the tag under
-// the source's template, in parallel. The copies are born suspended and wake
-// on their first call. The tag stays: deleting it would make every copy that
-// has not suspended since unrecoverable (Substrate's DeleteTag).
+// the source's template, in parallel. Concurrent ForkEnvironment calls for
+// the same source coalesce into one suspend and tag, then each caller creates
+// its own copies in parallel from that shared tag (#69). The copies are born
+// suspended and wake on their first call. The tag stays once any copy uses
+// it: deleting it would make every copy that has not suspended since
+// unrecoverable (Substrate's DeleteTag).
 //
 // Each copy gets the rules of the source's egress policy, as read once at
 // the start of the call and written right after the copy's actor is
@@ -58,16 +303,18 @@ const forkCleanupWorkers = 16
 // policy write.
 //
 // All or nothing: when a copy fails, its policy write included, the copies
-// created are deleted, then the tag, and the first error is returned. The
-// error of a policy write names the copy and says whether the fork was
-// undone, because the caller cannot see it otherwise: the write's own error
-// names one copy and says nothing of the others.
+// created by this call are deleted, then the tag once no coalesced sibling
+// uses it, and the first error is returned. The error of a policy write names
+// the copy and says whether the fork was undone, because the caller cannot
+// see it otherwise: the write's own error names one copy and says nothing of
+// the others.
 //
 // Errors: InvalidArgument for a missing id, a count outside 1 to
 // MaxForkCount, ids that do not match count, are duplicated, or are set
 // along with id_prefix, and an id, given or generated, that is not a k8s
 // short name (shortName, at most 63 characters). NotFound when
-// the source does not exist. Other control plane failures (a source that
+// the source does not exist. ResourceExhausted when too many concurrent
+// calls wait on the same source. Other control plane failures (a source that
 // cannot be suspended, such as a CRASHED one, or a copy whose id exists) are
 // mapped by toGRPCError.
 func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnvironmentRequest) (*ateenvv1alpha.ForkEnvironmentResponse, error) {
@@ -90,27 +337,20 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 	}
 	setSpanActorAttributes(ctx, source)
 	// Substrate keeps an egress policy per actor, and an actor created from a
-	// tag gets none. Read the source's once, before the suspend and the tag,
-	// so that a read that fails leaves nothing behind (AE-18).
+	// tag gets none. Read the source's once per caller before joining any
+	// in-flight suspend/tag pass so that a read failure leaves nothing behind
+	// (AE-18) and a caller always sees policy updates made before its call.
 	policy, err := s.client.GetEgressPolicy(ctx, atespace, req.GetId())
 	if err != nil && !errors.Is(err, ate.ErrNotFound) {
 		return nil, toGRPCError(err)
 	}
-	if err := s.client.SuspendLocal(ctx, atespace, req.GetId()); err != nil {
-		return nil, toGRPCError(err)
-	}
-	if s.ReactiveWake && s.awakeEnvs != nil {
-		s.awakeEnvs.Remove(atespace + "/" + req.GetId())
-	}
 
-	tagName := "fork-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
-	if _, err := s.client.CreateTag(ctx, atespace, req.GetId(), tagName); err != nil {
-		if createOutcomeUnknown(err) {
-			// The tag can have landed with its reply lost; no copy uses it.
-			s.deleteForkTag(ctx, atespace, tagName)
-		}
-		return nil, toGRPCError(err)
+	prep, err := s.acquireForkPrep(ctx, atespace, req.GetId())
+	if err != nil {
+		return nil, err
 	}
+	tagName := prep.tagName
+	prep.claimCopies(ids)
 
 	selector := req.GetWorkerSelector()
 	if len(selector) == 0 {
@@ -148,7 +388,8 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		if err == nil {
 			continue
 		}
-		undone := s.undoFork(ctx, atespace, tagName, ids, actors, errs)
+		copiesUndone := s.undoForkCopies(ctx, prep, ids, actors, errs)
+		undone := prep.release(ctx, s, !copiesUndone, copiesUndone)
 		if !policyFailed[i] {
 			return nil, toGRPCError(err)
 		}
@@ -165,6 +406,7 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		return nil, status.Errorf(code, "the egress policy of copy %q was not written, and the fork was undone: %v", ids[i], err)
 	}
 
+	prep.release(ctx, s, true, true)
 	resp := &ateenvv1alpha.ForkEnvironmentResponse{SourceTag: tagName}
 	for _, actor := range actors {
 		if s.ReactiveWake && s.awakeEnvs != nil {
@@ -175,19 +417,16 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 	return resp, nil
 }
 
-// undoFork deletes the copies a failed fork created, then its tag once no
-// copy is left that it seeds. A copy whose actor was created and whose
-// egress policy was not written is deleted like any copy created. A copy
-// whose create failed is deleted too when the failure leaves it unknown
-// whether the create landed (its reply lost),
-// and only when the actor of that id was seeded from this fork's tag: an
-// environment that held the id before the fork stays. One refused outright,
-// such as AlreadyExists, is not touched. Each delete names the uid of the
-// copy, and a copy without one is left. A delete that fails is logged and
-// leaves the actor, and then the tag, in place. The copies are deleted
-// forkCleanupWorkers at a time. It reports whether the fork is undone: no
-// copy of it is left, and its tag is gone.
-func (s *Server) undoFork(ctx context.Context, atespace, tagName string, ids []string, actors []*ateapipb.Actor, errs []error) bool {
+// undoForkCopies deletes the copies a failed fork created. A copy whose actor
+// was created and whose egress policy was not written is deleted like any copy
+// created. A copy whose create failed is deleted too when the failure leaves it
+// unknown whether the create landed (its reply lost), and only when the actor
+// of that id was seeded from this fork's tag and no sibling can own it.
+// A refusal alone never authorizes a delete. An environment that held the id
+// before the fork stays. Each delete names the copy's uid. A missing uid or
+// failed delete leaves the actor and its tag in place. Cleanup runs at most
+// forkCleanupWorkers deletes at a time and reports whether it succeeded.
+func (s *Server) undoForkCopies(ctx context.Context, prep *forkPrep, ids []string, actors []*ateapipb.Actor, errs []error) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkCleanupTimeout)
 	defer cancel()
 	var (
@@ -199,38 +438,38 @@ func (s *Server) undoFork(ctx context.Context, atespace, tagName string, ids []s
 		slots <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			if !s.undoForkCopy(ctx, atespace, tagName, id, actors[i], errs[i]) {
+			if !s.undoForkCopy(ctx, prep, id, actors[i], errs[i]) {
 				left.Store(true)
 			}
 		})
 	}
 	wg.Wait()
 	if left.Load() {
-		log.Printf("apiservice: ForkEnvironment: keeping tag %s/%s, which a copy left in place uses", atespace, tagName)
+		log.Printf("apiservice: ForkEnvironment: keeping tag %s/%s, which a copy left in place uses", prep.key.atespace, prep.tagName)
 		return false
 	}
-	return s.deleteForkTag(ctx, atespace, tagName)
+	return true
 }
 
-// undoForkCopy deletes one copy of a failed fork as undoFork describes, and
-// reports false when a copy the tag may seed is left in place.
-func (s *Server) undoForkCopy(ctx context.Context, atespace, tagName, id string, actor *ateapipb.Actor, createErr error) bool {
-	if actor == nil {
-		if !createOutcomeUnknown(createErr) {
-			return true
-		}
+// undoForkCopy reports false on a cleanup failure. A sibling that takes
+// responsibility for a pending copy also holds a reference to the tag.
+func (s *Server) undoForkCopy(ctx context.Context, prep *forkPrep, id string, actor *ateapipb.Actor, createErr error) bool {
+	atespace := prep.key.atespace
+	var observed *ateapipb.Actor
+	readFailed := false
+	if actor == nil && createOutcomeUnknown(createErr) {
 		got, err := s.client.Get(ctx, atespace, id)
-		if errors.Is(err, ate.ErrNotFound) {
-			return true
-		}
-		if err != nil {
+		if err != nil && !errors.Is(err, ate.ErrNotFound) {
 			log.Printf("apiservice: ForkEnvironment: reading copy %s/%s: %v", atespace, id, err)
-			return false
+			readFailed = true
+		} else if ref := got.GetSourceTag(); ref.GetName() == prep.tagName && ref.GetAtespace() == atespace {
+			observed = got
 		}
-		if ref := got.GetSourceTag(); ref.GetName() != tagName || ref.GetAtespace() != atespace {
-			return true
-		}
-		actor = got
+	}
+	// Even if this read failed, a sibling may have recorded the uid.
+	actor = prep.rollbackCopy(id, actor, observed)
+	if actor == nil {
+		return !readFailed
 	}
 	uid := actor.GetMetadata().GetUid()
 	if uid == "" {
