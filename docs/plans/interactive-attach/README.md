@@ -2,9 +2,10 @@
 
 Status: proposal, 2026-12-15, checked against `main` at `c15fd49b`, Substrate `v1.1.0` and Harbor
 `0.25.0` (the version in `uv.lock`). The criteria are rows `AT-1` to `AT-42` of
-[acceptance-criteria.md](./acceptance-criteria.md), all open. Decisions `AT-A` to `AT-L` are
-proposals until the review. Issue: the "Interactive shell / attach (PTY)" item of the
-production-readiness issue #44.
+[acceptance-criteria.md](./acceptance-criteria.md): `AT-1` to `AT-14`, `AT-35` and `AT-38` to
+`AT-40` are met by #351, and the other rows are open. Decisions `AT-A` to `AT-L` are proposals until
+the review. Issue: the "Interactive shell / attach (PTY)" item of the production-readiness issue
+#44.
 
 ## Goal
 
