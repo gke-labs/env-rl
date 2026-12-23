@@ -75,7 +75,8 @@ from inside the environment).
 
 ### Substrate client boundary (`internal/ate` and `internal/routertls`)
 
-- **Owns**: Substrate `ateapi` control-plane calls and pooled guest connections for `internal/mcp`.
+- **Owns**: Substrate `ateapi` control-plane calls, derived-template naming and shape checks
+  (`imagetemplate.go`), and pooled guest connections for `internal/mcp`.
 - **Calls**: `ateapi` control plane over gRPC (`:443`, round-robin load-balanced) and `atenet`.
 - **Must not do**: Must not bypass `internal/routertls` when dialing `atenet`. `internal/routertls`
   loads the kubelet pod-identity cert bundle (`-atenet-client-cert`, 24h lifetime, renewed 30m
@@ -179,7 +180,7 @@ sequenceDiagram
 
   Client->>API: CreateEnvironment(template, rootfs_image, worker_selector)
   API->>API: ensureImageTemplate acquires imageTemplateLock (imageTemplateLocks)
-  API->>API: ImageTemplateName(base, rootfs_image) -> "<base>-<digest:12>"
+  API->>API: ate.ImageTemplateName(base, rootfs_image) -> "<base>-<digest:12>"
   API->>ATE: GetActorTemplate(atespace, derived_name)
   alt Derived template exists
     Note over API: Return FailedPrecondition if digest mismatches (sameImageDigest)

@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/inventory"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
@@ -26,13 +27,9 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 )
 
-// Values this package shares with the code that writes them. Each is a copy:
-// guestVolumeName of apiservice.GuestVolumeName (a test keeps the two equal),
-// and the other three of constants in cmd/ate-env's manifest.go.
+// Values this package shares with cmd/ate-env's manifest.go. Each is a copy of
+// a constant there.
 const (
-	// guestVolumeName is the image volume that carries the guest in a
-	// template derived for a rootfs image.
-	guestVolumeName = "guest"
 	// workerPoolLabel is the label `ate-env manifest` puts on a WorkerPool,
 	// with the pool's name, and that its templates select.
 	workerPoolLabel = "ate-env/workerpool"
@@ -47,10 +44,6 @@ const (
 // unless the operator labels the Deployment.
 const versionLabel = "app.kubernetes.io/version"
 
-// derivedDigestLen is how many hex digits of the rootfs image digest end a
-// derived template's name (apiservice.ImageTemplateName).
-const derivedDigestLen = 12
-
 func asTime(t *timestamppb.Timestamp) time.Time {
 	if t == nil {
 		return time.Time{}
@@ -62,11 +55,10 @@ func atespaceOf(a *ateapipb.Atespace) inventory.Atespace {
 	return inventory.Atespace{Name: a.GetMetadata().GetName(), CreateTime: asTime(a.GetMetadata().GetCreateTime())}
 }
 
-// templateOf describes a template. One that mounts the guest as an image
-// volume was derived for a rootfs image: its container image is the rootfs
-// image, and its base is its own name without the digest suffix, when the
-// name ends in the image's digest. Any other template runs the guest as its
-// container image.
+// templateOf describes a template. One that has the guest image volume runs a
+// rootfs image: its container image is the rootfs image, and its base comes
+// from ate.DerivedTemplateBase when the template matches the derived shape.
+// Any other template runs the guest as its container image.
 func templateOf(t *ateapipb.ActorTemplate) inventory.Template {
 	out := inventory.Template{
 		Atespace:   t.GetMetadata().GetAtespace(),
@@ -80,17 +72,13 @@ func templateOf(t *ateapipb.ActorTemplate) inventory.Template {
 	if c := t.GetContainers(); len(c) > 0 {
 		image = c[0].GetImage()
 	}
-	for _, v := range t.GetVolumes() {
-		if v.GetName() == guestVolumeName && v.GetImage() != nil {
-			out.GuestImage = v.GetImage().GetReference()
-			out.RootfsImage = image
-			if _, digest, ok := strings.Cut(image, "@sha256:"); ok && len(digest) >= derivedDigestLen {
-				if base, found := strings.CutSuffix(out.Name, "-"+digest[:derivedDigestLen]); found {
-					out.Base = base
-				}
-			}
-			return out
+	if v := ate.GuestVolume(t); v != nil {
+		out.GuestImage = v.GetImage().GetReference()
+		out.RootfsImage = image
+		if base, ok := ate.DerivedTemplateBase(t); ok {
+			out.Base = base
 		}
+		return out
 	}
 	out.GuestImage = image
 	return out

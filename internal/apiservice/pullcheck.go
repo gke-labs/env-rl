@@ -73,7 +73,7 @@ func (s *Server) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 	if image == "" {
 		return nil, status.Error(codes.InvalidArgument, "rootfs_image is required")
 	}
-	if _, err := ImageDigest(image); err != nil {
+	if _, err := ate.ImageDigest(image); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if prefix, _, _ := strings.Cut(image, "@sha256:"); strings.TrimSpace(prefix) == "" {

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/agent-substrate/env/internal/ate"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -54,31 +55,6 @@ func TestDeriveImageTemplateKeepsResources(t *testing.T) {
 	}
 	if !proto.Equal(got.GetResources(), base.GetResources()) {
 		t.Errorf("derived resources = %v, want the base's %v", got.GetResources(), base.GetResources())
-	}
-}
-
-func TestImageDigestAndTemplateName(t *testing.T) {
-	name, err := ImageTemplateName("default-template", testRootfsImage)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if name != "default-template-0123456789ab" {
-		t.Errorf("name = %q", name)
-	}
-	for _, bad := range []string{"python:3.12", "python@sha256:abc", "python@sha512:" + strings.Repeat("a", 128), ""} {
-		if _, err := ImageDigest(bad); err == nil {
-			t.Errorf("ImageDigest(%q) accepted an unpinned reference", bad)
-		}
-	}
-	// The derived name must stay a valid resource name.
-	if _, err := ImageTemplateName(strings.Repeat("b", 51), testRootfsImage); err == nil {
-		t.Error("a 64-character derived name was accepted")
-	}
-	if name, err := ImageTemplateName(strings.Repeat("b", 50), testRootfsImage); err != nil || len(name) != 63 {
-		t.Errorf("a 63-character derived name should be accepted: %q, %v", name, err)
-	}
-	if _, err := ImageTemplateName("Default", testRootfsImage); err == nil {
-		t.Error("an uppercase base name was accepted")
 	}
 }
 
@@ -125,6 +101,13 @@ func TestDeriveImageTemplateFromGuestImageBase(t *testing.T) {
 		len(c.GetEnv()) != 1 {
 		t.Error("worker selector, snapshots, readyz or env did not carry over")
 	}
+	if ate.IsDerivedTemplate(base) {
+		t.Error("base template reported as derived")
+	}
+	if gotBase, ok := ate.DerivedTemplateBase(got); !ok || gotBase != "default-template" || !ate.IsDerivedTemplate(got) {
+		t.Errorf("DerivedTemplateBase(got) = (%q, %v), IsDerivedTemplate(got) = %v; want (\"default-template\", true), true",
+			gotBase, ok, ate.IsDerivedTemplate(got))
+	}
 }
 
 func TestDeriveImageTemplateFromInjectedBase(t *testing.T) {
@@ -146,6 +129,13 @@ func TestDeriveImageTemplateFromInjectedBase(t *testing.T) {
 	}
 	if len(got.GetVolumes()) != 1 || len(c.GetVolumeMounts()) != 1 {
 		t.Errorf("guest volume duplicated: volumes=%d mounts=%d", len(got.GetVolumes()), len(c.GetVolumeMounts()))
+	}
+	if ate.IsDerivedTemplate(base) {
+		t.Error("injected base with its own name reported as derived")
+	}
+	if gotBase, ok := ate.DerivedTemplateBase(got); !ok || gotBase != "py-base" || !ate.IsDerivedTemplate(got) {
+		t.Errorf("DerivedTemplateBase(got) = (%q, %v), IsDerivedTemplate(got) = %v; want (\"py-base\", true), true",
+			gotBase, ok, ate.IsDerivedTemplate(got))
 	}
 }
 

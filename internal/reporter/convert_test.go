@@ -17,8 +17,10 @@ package reporter
 import (
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
+	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/inventory"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	atev1 "go.ate.dev/substrate/api/infra/k8s/ate/v1"
@@ -116,7 +118,7 @@ func TestWorkerPoolOf(t *testing.T) {
 }
 
 func TestTemplateOf(t *testing.T) {
-	guestVolume := []*ateapipb.Volume{{Name: guestVolumeName, Image: &ateapipb.ImageVolumeSource{Reference: guestImage}}}
+	guestVolume := []*ateapipb.Volume{{Name: ate.GuestVolumeName, Image: &ateapipb.ImageVolumeSource{Reference: guestImage}}}
 	for _, tc := range []struct {
 		name   string
 		tmpl   *ateapipb.ActorTemplate
@@ -152,6 +154,54 @@ func TestTemplateOf(t *testing.T) {
 				Volumes:    guestVolume,
 			},
 			rootfs: rootfsImage, guest: guestImage, golden: inventory.GoldenPending,
+		},
+		{
+			name: "guest volume, mismatched digest suffix",
+			tmpl: &ateapipb.ActorTemplate{
+				Metadata:   &ateapipb.ResourceMetadata{Atespace: "a", Name: "default-template-000000000000"},
+				Containers: []*ateapipb.Container{{Image: rootfsImage}},
+				Volumes:    guestVolume,
+			},
+			rootfs: rootfsImage, guest: guestImage, golden: inventory.GoldenPending,
+		},
+		{
+			name: "guest volume, short digest leaves base empty",
+			tmpl: &ateapipb.ActorTemplate{
+				Metadata:   &ateapipb.ResourceMetadata{Atespace: "a", Name: "default-template-1a2b3c4d5e6f"},
+				Containers: []*ateapipb.Container{{Image: "example.com/python@sha256:1a2b3c4d5e6f"}},
+				Volumes:    guestVolume,
+			},
+			rootfs: "example.com/python@sha256:1a2b3c4d5e6f", guest: guestImage, golden: inventory.GoldenPending,
+		},
+		{
+			name: "guest volume, 64-character name leaves base empty",
+			tmpl: &ateapipb.ActorTemplate{
+				Metadata:   &ateapipb.ResourceMetadata{Atespace: "a", Name: strings.Repeat("b", 51) + "-1a2b3c4d5e6f"},
+				Containers: []*ateapipb.Container{{Image: rootfsImage}},
+				Volumes:    guestVolume,
+			},
+			rootfs: rootfsImage, guest: guestImage, golden: inventory.GoldenPending,
+		},
+		{
+			name: "guest volume, multiple sha256 markers match trailing digest",
+			tmpl: &ateapipb.ActorTemplate{
+				Metadata:   &ateapipb.ResourceMetadata{Atespace: "a", Name: "default-template-1a2b3c4d5e6f"},
+				Containers: []*ateapipb.Container{{Image: "example.com/python@sha256:fedcba987654@sha256:1a2b3c4d5e6f" + strings.Repeat("0", 52)}},
+				Volumes:    guestVolume,
+			},
+			base:   "default-template",
+			rootfs: "example.com/python@sha256:fedcba987654@sha256:1a2b3c4d5e6f" + strings.Repeat("0", 52),
+			guest:  guestImage,
+			golden: inventory.GoldenPending,
+		},
+		{
+			name: "non-image volume named guest",
+			tmpl: &ateapipb.ActorTemplate{
+				Metadata:   &ateapipb.ResourceMetadata{Atespace: "a", Name: "default-template-1a2b3c4d5e6f"},
+				Containers: []*ateapipb.Container{{Image: rootfsImage}},
+				Volumes:    []*ateapipb.Volume{{Name: ate.GuestVolumeName, DurableDir: &ateapipb.DurableDirVolumeSource{}}},
+			},
+			guest: rootfsImage, golden: inventory.GoldenPending,
 		},
 		{
 			name: "golden snapshots disabled",

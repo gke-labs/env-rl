@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/agent-substrate/env/internal/ate"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/protobuf/proto"
 )
@@ -31,7 +32,7 @@ import (
 const GuestMountPath = "/ate"
 
 // GuestVolumeName is the name of the image volume carrying the guest.
-const GuestVolumeName = "guest"
+const GuestVolumeName = ate.GuestVolumeName
 
 // defaultGuestBinary is the guest's path inside its own image (ko layout).
 const defaultGuestBinary = "/ko-app/ate-env-guest"
@@ -40,47 +41,11 @@ const defaultGuestBinary = "/ko-app/ate-env-guest"
 // guest's own path moves under the mount, never a shell or another binary.
 const guestBinaryName = "ate-env-guest"
 
-// imageTemplateDigestLen is how many hex digits of the digest go into a
-// derived template's name: enough to make collisions a non-concern and short
-// enough to keep the name a valid k8s short name next to any base name.
-const imageTemplateDigestLen = 12
-
-var digestRef = regexp.MustCompile(`@sha256:([0-9a-f]{64})$`)
-
 // shortName is the shape substrate accepts for a resource name (k8s short
 // name): lowercase alphanumerics and '-', at most 63 characters.
 var shortName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
 const maxShortNameLen = 63
-
-// ImageDigest returns the hex digest of a digest-pinned image reference, or an
-// error when the reference is not pinned. Substrate requires pinned images in
-// ActorTemplates because changing the image invalidates snapshots.
-func ImageDigest(image string) (string, error) {
-	m := digestRef.FindStringSubmatch(image)
-	if m == nil {
-		return "", fmt.Errorf("image %q is not pinned by digest (want repo@sha256:<64 hex>)", image)
-	}
-	return m[1], nil
-}
-
-// ImageTemplateName is the name of the ActorTemplate derived from base for
-// image: "<base>-<first 12 hex digits of the digest>".
-func ImageTemplateName(base, image string) (string, error) {
-	digest, err := ImageDigest(image)
-	if err != nil {
-		return "", err
-	}
-	name := base + "-" + digest[:imageTemplateDigestLen]
-	if len(name) > maxShortNameLen {
-		return "", fmt.Errorf("derived template name %q is %d characters, the limit is %d; use a shorter base template name",
-			name, len(name), maxShortNameLen)
-	}
-	if !shortName.MatchString(name) {
-		return "", fmt.Errorf("derived template name %q is not a valid resource name (lowercase alphanumerics and '-')", name)
-	}
-	return name, nil
-}
 
 // DeriveImageTemplate returns a copy of base, named name, whose container runs
 // image unmodified with the ate-env-guest mounted into it as a read-only image
@@ -108,7 +73,7 @@ func DeriveImageTemplate(base *ateapipb.ActorTemplate, name, image string) (*ate
 	if name == "" {
 		return nil, errors.New("derived template name is required")
 	}
-	if _, err := ImageDigest(image); err != nil {
+	if _, err := ate.ImageDigest(image); err != nil {
 		return nil, err
 	}
 	if len(base.GetContainers()) == 0 {
@@ -123,11 +88,11 @@ func DeriveImageTemplate(base *ateapipb.ActorTemplate, name, image string) (*ate
 	tmpl.Status = nil
 
 	c := tmpl.Containers[0]
-	if guestVolume(tmpl) == nil {
+	if gv := ate.GuestVolume(tmpl); gv == nil {
 		// The base runs the guest as its container image: that image becomes
 		// the guest volume, and the command moves under the mount.
 		guestImage := c.GetImage()
-		if _, err := ImageDigest(guestImage); err != nil {
+		if _, err := ate.ImageDigest(guestImage); err != nil {
 			return nil, fmt.Errorf("base template %q guest image: %w", base.GetMetadata().GetName(), err)
 		}
 		// Substrate requires unique volume names and mounts that do not
@@ -155,7 +120,7 @@ func DeriveImageTemplate(base *ateapipb.ActorTemplate, name, image string) (*ate
 		// digest, as for the other base shape, the guest alone at
 		// GuestMountPath, and a command that starts the guest from there.
 		// Say why here.
-		if _, err := ImageDigest(guestVolume(tmpl).GetImage().GetReference()); err != nil {
+		if _, err := ate.ImageDigest(gv.GetImage().GetReference()); err != nil {
 			return nil, fmt.Errorf("base template %q guest image: %w", base.GetMetadata().GetName(), err)
 		}
 		if err := checkGuestMounted(tmpl, c); err != nil {
@@ -235,18 +200,6 @@ func checkGuestCommand(command []string) error {
 		!strings.HasPrefix(path.Clean(cmd0), GuestMountPath+"/") {
 		return fmt.Errorf("command %q does not start the guest from its mount: it must start with the absolute path of the guest binary under %s (.../%s), such as %s",
 			strings.Join(command, " "), GuestMountPath, guestBinaryName, want)
-	}
-	return nil
-}
-
-// guestVolume returns the template's guest image volume, or nil when the
-// guest is the container image. Other image volumes (extra runtime layers)
-// do not count: they can be present in either kind of base.
-func guestVolume(tmpl *ateapipb.ActorTemplate) *ateapipb.Volume {
-	for _, v := range tmpl.GetVolumes() {
-		if v.GetName() == GuestVolumeName && v.GetImage() != nil {
-			return v
-		}
 	}
 	return nil
 }
