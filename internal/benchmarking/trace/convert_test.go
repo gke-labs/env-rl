@@ -577,6 +577,48 @@ func TestConvertTraceSafeReplayArchiveProducerAndRead(t *testing.T) {
 			stats: ConvertStats{RemovedDestructiveOps: 1},
 		},
 		{
+			name:  "attached -f and -C: create-only producer and its read are kept",
+			trace: create + exec(1, "tar -C/ -czf/tmp/r2e_tests.tar.gz r2e_tests") + read(2, archive) + del,
+			safe:  true,
+			want:  []step{{run: "bash -c 'tar -C/ -czf/tmp/r2e_tests.tar.gz r2e_tests'"}, {read: archive}},
+		},
+		{
+			name:  "hide with attached -f removed: dependent read removed and counted",
+			trace: create + exec(1, "tar -C/src/f -czf/tmp/r2e_tests.tar.gz r2e_tests && rm -rf /r2e_tests") + read(2, archive) + del,
+			safe:  true,
+			want:  []step{{run: "true"}},
+			stats: ConvertStats{RemovedDestructiveOps: 1, RemovedDependentReads: 1},
+		},
+		{
+			name: "hide removed, then a kept tar recreates the archive: first read dropped, second kept",
+			trace: create + exec(1, hide) + read(2, archive) +
+				exec(3, "tar -czf /tmp/r2e_tests.tar.gz /r2e_tests") + read(4, archive) + del,
+			safe:  true,
+			want:  []step{{run: "bash -c 'tar -czf /tmp/r2e_tests.tar.gz /r2e_tests'"}, {read: archive}},
+			stats: ConvertStats{RemovedDestructiveOps: 1, RemovedDependentReads: 1},
+		},
+		{
+			name: "redirections are still removed and not tracked as archive producers",
+			trace: create +
+				exec(1, "tar -czf /tmp/r2e_tests.tar.gz /r2e_tests > /r2e_tests/overwrite") +
+				exec(2, "tar -czf /tmp/r2e_tests.tar.gz /r2e_tests < /dev/null") +
+				exec(3, "tar -czf /tmp/r2e_tests.tar.gz /r2e_tests 2>/dev/null") +
+				read(4, archive) + del,
+			safe:  true,
+			want:  []step{{read: archive}},
+			stats: ConvertStats{RemovedDestructiveOps: 3},
+		},
+		{
+			name: "duplicate -f, attached -C without -c, and dashed -cfz are still removed",
+			trace: create +
+				exec(1, "tar -czf /testbed/r2e_tests.tar.gz -f /tmp/r2e_tests.tar.gz /r2e_tests") +
+				exec(2, "tar -C/abc -f /tmp/r2e_tests.tar.gz /r2e_tests") +
+				exec(3, "tar -cfz /tmp/r2e_tests.tar.gz /r2e_tests") + del,
+			safe:  true,
+			want:  []step{{run: "true"}},
+			stats: ConvertStats{RemovedDestructiveOps: 3},
+		},
+		{
 			name:  "extract and archive outside /tmp are still removed",
 			trace: create + exec(1, "tar -xzf /tmp/r2e_tests.restore.tar.gz -C /testbed") + exec(2, "tar -czf /testbed/r2e_tests.tar.gz /r2e_tests") + del,
 			safe:  true,
@@ -606,6 +648,61 @@ func TestConvertTraceSafeReplayArchiveProducerAndRead(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("steps = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTarCreateArchive(t *testing.T) {
+	cases := []struct {
+		clause string
+		want   string
+		ok     bool
+	}{
+		{clause: "tar -C / -czf /tmp/a.tar.gz dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar -czf/tmp/r2e_tests.tar.gz /r2e_tests", want: "/tmp/r2e_tests.tar.gz", ok: true},
+		{clause: "tar -czf'/tmp/a.tar.gz' dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: `tar -czf "/tmp/a.tar.gz" dir`, want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar -C/src/x -czf /tmp/a.tar.gz dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar -C/src/f -czf /tmp/a.tar.gz dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar -C -x -czf /tmp/a.tar.gz dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar czf /tmp/a.tar.gz dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar cfz /tmp/a.tar.gz dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar cCf / /tmp/a.tar.gz dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar -cfz /tmp/a.tar.gz dir", want: "z", ok: true},
+		{clause: "tar czf/tmp/a.tar.gz dir", ok: false},
+		{clause: "tar -C/abc -f /tmp/a.tar.gz dir", ok: false},
+		{clause: "tar -C/src/c -f /tmp/a.tar.gz dir", ok: false},
+		{clause: "tar -C/src/c -f/tmp/a.tar.gz dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz -f /tmp/b.tar.gz dir", ok: false},
+		{clause: `tar -czf "" -f /tmp/b.tar.gz dir`, ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz -f", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz -C", ok: false},
+		{clause: "tar -czf - dir", ok: false},
+		{clause: "tar -czf '/tmp/a b.tar.gz' dir", ok: false},
+		{clause: "tar -C '/tmp/a -c' -f /tmp/a.tar.gz dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz dir > /testbed/out", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz dir >> /testbed/out", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz dir < /tmp/in", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz dir 2>/dev/null", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz -I gzip dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz -g /testbed/snap dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz --remove-files dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz '--remove-files' dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz '--exclude=*.pyc' dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz '--checkpoint-action=exec=sh /tmp/x' dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz '-I/bin/sh' dir", ok: false},
+		{clause: "tar -f /tmp/a.tar.gz 'foo -c bar'", ok: false},
+		{clause: `tar -czf /tmp/a.tar.gz \--remove-files dir`, ok: false},
+		{clause: `tar -czf /tmp/\.\./testbed/a.tar.gz dir`, ok: false},
+		{clause: `tar -czf /tmp/a\ b.tar.gz dir`, ok: false},
+		{clause: `tar -f /tmp/a.tar.gz "a\" -c "b\"`, ok: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.clause, func(t *testing.T) {
+			got, ok := tarCreateArchive(tc.clause)
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("tarCreateArchive(%q) = (%q, %v), want (%q, %v)", tc.clause, got, ok, tc.want, tc.ok)
 			}
 		})
 	}

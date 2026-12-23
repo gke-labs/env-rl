@@ -1148,7 +1148,7 @@ func runCmd(args []string) (retErr error) {
 		validate         = fs.Bool("validate", false, "Evaluate Validity Rules 1-7 after the run and fail if invalid.")
 		convertTrace     = fs.String("convert-trace", "", "Convert a trace.jsonl file into schedule.json and trajectory.yaml before running (or exit if -dataset is omitted).")
 		traceOut         = fs.String("trace-out", "", "Output directory for -convert-trace artifacts.")
-		safeReplayWrites = fs.Bool("safe-replay-writes", false, "With -convert-trace: redirect synthetic write_file payloads outside /tmp/ to /tmp/replay-write-<hash>.bin, remove standalone destructive /r2e_tests ops, and guard run_tests.sh.")
+		safeReplayWrites = fs.Bool("safe-replay-writes", false, "With -convert-trace: redirect synthetic write_file payloads outside /tmp/ to /tmp/replay-write-<hash>.bin, remove standalone destructive /r2e_tests hide/restore commands (preserving compound commands and commands that only create an archive under /tmp/) and reads of an archive that a removed command created, and guard the /r2e_tests symlink before run_tests.sh.")
 		paceStartToStart = fs.Bool("pace-start-to-start", false, "With -convert-trace: record start-to-start inter-step intervals and enable Trajectory.PaceStartToStart.")
 		keep             = fs.Bool("keep", false, "Leave the environments in place when the run ends.")
 		adopt            = fs.Bool("adopt", false, "steps: start on the parked environments a previous run of the same -run-id left behind with -keep (ate-env-api only). Existing environments wake on step 1 and missing ones are created. Needs a suspend park.")

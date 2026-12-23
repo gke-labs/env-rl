@@ -672,12 +672,16 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   a guest image from this release; a golden snapshot keeps the guest it was baked with (`WF-22` to
   `WF-24`, `WF-26`, `WF-27`, #43).
 - `swebench-loader convert-trace -safe-replay-writes` (also on `run -convert-trace`) keeps a command
-  that only creates archives under `/tmp/` with `tar` short options, such as
-  `tar -czf /tmp/r2e_tests.tar.gz /r2e_tests`. It removed that command before and kept the
-  `read_file` of the archive, which a fresh sandbox cannot serve. When it removes a hide command
-  that created an archive, it now removes a later `read_file` of that archive too, until a kept step
-  writes the archive again. The stderr line and `convert-stats.json` report the count as
-  `removed_dependent_reads` (#315).
+  that only creates archives under `/tmp/` with supported `tar` short options (`-c`, one `-f`, `-C`,
+  and `z`, `j`, `J`, `a`, `Z`, `v`, `h`, `p`, `P`, `S`), such as
+  `tar -czf /tmp/r2e_tests.tar.gz /r2e_tests` or `tar -czf/tmp/r2e_tests.tar.gz /r2e_tests`. Clauses
+  with other options, duplicate `-f`, pipes, redirections (`<`, `>`), `&`, backslashes, parentheses,
+  or substitutions are classified as before and are not tracked as archive producers. It removed
+  create-only commands before and kept the `read_file` of the archive, which a fresh sandbox cannot
+  serve. When it removes a hide command that created an archive with a matching `tar` clause, it now
+  removes a later `read_file` of that archive too, until a kept `write_file` or matching `tar`
+  clause writes the archive again. The stderr line and `convert-stats.json` report the count as
+  `removed_dependent_reads` (#315, #337).
 - `ate-env-api` (breaking: upgrading from v0.3.0 or v0.2.1): on a `-listen` address that is not
   loopback, the server exits before it listens without `-tls-cert-file` unless `-insecure-plaintext`
   is set, and without an authenticator (`-auth-token-file`, `-auth-tokens-file`,
