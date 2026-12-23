@@ -485,10 +485,10 @@ let
         run_pytest "$covdir/py/.coverage.telemetry-full" python benchmarking/telemetry_report -q
       suite "benchmarking/telemetry_report (base env)" . \
         run_pytest "$covdir/py/.coverage.telemetry-base" "$base_env/bin/python" benchmarking/telemetry_report -q
-      # The Kind runner's access-policy helpers, over a scripted lib.run (no
-      # cluster; hack/ci/test_smoke.py is the one that needs one).
-      suite "hack/ci (e2e policy helpers)" . \
-        run_pytest "" python hack/ci/test_e2e_policy.py -q
+      # The Kind runner's and shared CI library's helpers, without a cluster
+      # (hack/ci/test_smoke.py is the one that needs one).
+      suite "hack/ci (e2e and lib helpers)" . \
+        run_pytest "" python hack/ci/test_e2e_policy.py hack/ci/test_lib.py -q
       suite "clients/python (guest daemon integration)" . run_guest_daemon_suite
 
       wait || true
