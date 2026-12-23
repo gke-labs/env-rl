@@ -36,7 +36,10 @@ const (
 // Config holds configuration options for the FileSystemService.
 type Config struct {
 	// RootDirectory confines all file operations to this directory.
-	// If set to "/" or empty string with DisableSandbox, boundary checking is disabled.
+	// An empty string or a path that cleans to "/" disables boundary checking.
+	// Confined paths resolve through os.Root, which rejects absolute symlinks even
+	// when they point inside the root and relative symlinks that leave and re-enter
+	// it. Non-root users need read permission on traversed directories.
 	RootDirectory string
 	// ReadBufferSize is the buffer size used for streaming file reads.
 	ReadBufferSize int
@@ -74,8 +77,11 @@ func NewService(configs ...Config) *Service {
 	}
 
 	var cleanedRoot string
-	if cfg.RootDirectory != "" && cfg.RootDirectory != "/" {
+	if cfg.RootDirectory != "" {
 		cleanedRoot = filepath.Clean(cfg.RootDirectory)
+		if cleanedRoot == "/" {
+			cleanedRoot = ""
+		}
 	}
 
 	return &Service{
@@ -85,6 +91,8 @@ func NewService(configs ...Config) *Service {
 }
 
 // resolveAndValidatePath validates that the target path does not escape the sandbox root directory.
+// When confinement is enabled, it returns the path relative to the root; callers open the root
+// separately so they can create it when allowed and map open errors in the operation's format.
 func (s *Service) resolveAndValidatePath(reqPath string) (string, error) {
 	if reqPath == "" {
 		return "", status.Error(codes.InvalidArgument, "file path cannot be empty")
@@ -99,46 +107,129 @@ func (s *Service) resolveAndValidatePath(reqPath string) (string, error) {
 		targetPath = filepath.Clean(reqPath)
 	}
 
-	// Boundary check if rootDirectory confinement is enabled
-	if s.rootDir != "" && s.rootDir != "/" {
-		// Target path must equal rootDir or start with rootDir + separator
-		prefix := s.rootDir + string(filepath.Separator)
-		if targetPath != s.rootDir && !strings.HasPrefix(targetPath, prefix) {
-			return "", status.Errorf(codes.PermissionDenied,
-				"access denied: path %q is outside sandbox root directory %q", reqPath, s.rootDir)
-		}
+	if s.rootDir == "" {
+		return targetPath, nil
 	}
 
-	return targetPath, nil
+	// Target path must equal rootDir or start with rootDir + separator.
+	prefix := s.rootDir + string(filepath.Separator)
+	if targetPath != s.rootDir && !strings.HasPrefix(targetPath, prefix) {
+		return "", s.deniedPath(reqPath)
+	}
+
+	rel, err := filepath.Rel(s.rootDir, targetPath)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", s.deniedPath(reqPath)
+	}
+
+	return rel, nil
+}
+
+// openRoot opens the configured root, creating it first when create is set and it is missing.
+func (s *Service) openRoot(create bool) (*os.Root, error) {
+	root, err := os.OpenRoot(s.rootDir)
+	if err != nil && create && errors.Is(err, os.ErrNotExist) {
+		if mkdirErr := os.MkdirAll(s.rootDir, 0755); mkdirErr != nil {
+			return nil, mkdirErr
+		}
+		return os.OpenRoot(s.rootDir)
+	}
+	return root, err
+}
+
+func closeRoot(root *os.Root) {
+	if root != nil {
+		_ = root.Close()
+	}
+}
+
+func (s *Service) deniedPath(reqPath string) error {
+	return status.Errorf(codes.PermissionDenied,
+		"access denied: path %q is outside sandbox root directory %q", reqPath, s.rootDir)
+}
+
+// errPathEscapesText is the error text os.Root returns when a path resolves outside the root.
+// os.Root does not export a sentinel error for this case.
+const errPathEscapesText = "path escapes from parent"
+
+func isPathEscape(err error) bool {
+	for err != nil {
+		if err.Error() == errPathEscapesText {
+			return true
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
+func openFileAt(root *os.Root, name string, flag int, perm os.FileMode) (*os.File, error) {
+	if root != nil {
+		defer root.Close()
+		return root.OpenFile(name, flag, perm)
+	}
+	return os.OpenFile(name, flag, perm)
+}
+
+func mkdirAllAt(root *os.Root, name string, perm os.FileMode) error {
+	if root != nil {
+		return root.MkdirAll(name, perm)
+	}
+	return os.MkdirAll(name, perm)
 }
 
 // ReadFile streams the contents of a file in chunks to prevent memory bloat/OOM.
 func (s *Service) ReadFile(req *ateenvv1alpha.ReadFileRequest, stream ateenvv1alpha.FileSystemService_ReadFileServer) error {
-	filePath, err := s.resolveAndValidatePath(req.GetPath())
+	reqPath := req.GetPath()
+	filePath, err := s.resolveAndValidatePath(reqPath)
 	if err != nil {
 		return err
 	}
 
+	// Mask to permission bits before deciding whether to create: a nonzero
+	// request mode with only type bits set still behaves as a read without mode.
+	mode := os.FileMode(req.GetMode()).Perm()
+
+	var root *os.Root
+	if s.rootDir != "" {
+		root, err = s.openRoot(mode != 0)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return status.Errorf(codes.NotFound, "file %q not found", reqPath)
+			}
+			if errors.Is(err, os.ErrPermission) {
+				return status.Errorf(codes.PermissionDenied, "permission denied reading %q", reqPath)
+			}
+			return status.Errorf(codes.Internal, "failed to open file %q: %v", reqPath, err)
+		}
+	}
+
 	// With a mode, a missing file is created empty instead of being an error.
 	flags := os.O_RDONLY
-	if req.GetMode() != 0 {
+	if mode != 0 {
 		flags |= os.O_CREATE
 		if dir := filepath.Dir(filePath); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0755); err != nil {
-				return status.Errorf(codes.Internal, "failed to create parent directories for %q: %v", req.GetPath(), err)
+			if err := mkdirAllAt(root, dir, 0755); err != nil {
+				closeRoot(root)
+				if isPathEscape(err) {
+					return s.deniedPath(reqPath)
+				}
+				return status.Errorf(codes.Internal, "failed to create parent directories for %q: %v", reqPath, err)
 			}
 		}
 	}
 
-	f, err := os.OpenFile(filePath, flags, os.FileMode(req.GetMode()))
+	f, err := openFileAt(root, filePath, flags, mode)
 	if err != nil {
+		if isPathEscape(err) {
+			return s.deniedPath(reqPath)
+		}
 		if errors.Is(err, os.ErrNotExist) {
-			return status.Errorf(codes.NotFound, "file %q not found", req.GetPath())
+			return status.Errorf(codes.NotFound, "file %q not found", reqPath)
 		}
 		if errors.Is(err, os.ErrPermission) {
-			return status.Errorf(codes.PermissionDenied, "permission denied reading %q", req.GetPath())
+			return status.Errorf(codes.PermissionDenied, "permission denied reading %q", reqPath)
 		}
-		return status.Errorf(codes.Internal, "failed to open file %q: %v", req.GetPath(), err)
+		return status.Errorf(codes.Internal, "failed to open file %q: %v", reqPath, err)
 	}
 	defer f.Close()
 
@@ -205,19 +296,6 @@ func (s *Service) WriteFile(stream ateenvv1alpha.FileSystemService_WriteFileServ
 			}
 			filePath = validatedPath
 
-			// Ensure parent directory exists
-			dir := filepath.Dir(filePath)
-			if dir != "" && dir != "." {
-				if err := os.MkdirAll(dir, 0755); err != nil {
-					return status.Errorf(codes.Internal, "failed to create parent directories for %q: %v", reqPath, err)
-				}
-			}
-
-			mode := os.FileMode(0644)
-			if req.GetMode() != 0 {
-				mode = os.FileMode(req.GetMode())
-			}
-
 			// Without a seek offset the file is replaced; with one, existing
 			// content is preserved and writing starts at the offset.
 			if req.GetSeekOffset() < 0 {
@@ -228,8 +306,39 @@ func (s *Service) WriteFile(stream ateenvv1alpha.FileSystemService_WriteFileServ
 				flags = os.O_CREATE | os.O_WRONLY
 			}
 
-			f, err = os.OpenFile(filePath, flags, mode)
+			var root *os.Root
+			if s.rootDir != "" {
+				root, err = s.openRoot(true)
+				if err != nil {
+					if errors.Is(err, os.ErrPermission) {
+						return status.Errorf(codes.PermissionDenied, "permission denied opening %q: %v", reqPath, err)
+					}
+					return status.Errorf(codes.Internal, "failed to create file %q: %v", reqPath, err)
+				}
+			}
+
+			// Ensure parent directory exists
+			dir := filepath.Dir(filePath)
+			if dir != "" && dir != "." {
+				if err := mkdirAllAt(root, dir, 0755); err != nil {
+					closeRoot(root)
+					if isPathEscape(err) {
+						return s.deniedPath(reqPath)
+					}
+					return status.Errorf(codes.Internal, "failed to create parent directories for %q: %v", reqPath, err)
+				}
+			}
+
+			mode := os.FileMode(0644)
+			if req.GetMode() != 0 {
+				mode = os.FileMode(req.GetMode()).Perm()
+			}
+
+			f, err = openFileAt(root, filePath, flags, mode)
 			if err != nil {
+				if isPathEscape(err) {
+					return s.deniedPath(reqPath)
+				}
 				if errors.Is(err, os.ErrPermission) {
 					return status.Errorf(codes.PermissionDenied, "permission denied opening %q: %v", reqPath, err)
 				}
