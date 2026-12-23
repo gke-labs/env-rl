@@ -1576,13 +1576,20 @@ recording, even for a later fleet with `enable_metrics=False`. The fleet records
 records `ate_env_client_faults_total` (`operation, tier, category`, lazily
 registered on first fault observation across the 14 classified client and handle
 operations) alongside `ate_env_client_{acquire,exec,suspend,warm_claim,release}_seconds`
-(`warm_claim` is the time to validate a warm claim; the resume itself
-happens on the first guest request, so it lands in the first `exec`).
+(`warm_claim` is the time to validate a warm claim; the resume itself happens on the
+first guest request, so it lands in the first `exec` when `ENV_BENCH_MODE=off`, or in
+`ttfi` and `ready_to_first_command` when `ENV_BENCH_MODE` is `measure` or `trace`).
 Each `SandboxHandle` also records, with `status` and `source` labels,
 `ate_env_client_ttfi_seconds` (time to first instruction: from the ask for a
-sandbox, before any slot wait, to the first command being issued; the boot or
-wake wait the server performs inside that first call is not included, see
-`ate_env_api_create_to_ready_seconds` for it), and
+sandbox, before any slot wait, to the first command being issued; when
+`ENV_BENCH_MODE` is `measure` or `trace`, `SandboxHandle` runs a `true`
+readiness probe (shared across concurrent `exec_async` callers on the same
+handle) before recording `ttfi` and `ready_to_first_command` so both
+include the server-side boot/wake wait instead of the first `exec`, plus one
+`true` round trip even on an already-awake sandbox; in `off` mode no extra
+probe runs and `ate_env_api_create_to_ready_seconds` sizes that wait; the Go
+client in `clients/go/env.go` runs no probe, so Python and Go `ttfi` differ in
+bench modes), and
 `ate_env_client_{grade,read_file,write_file}_seconds` for those operations.
 A command counts as grading only when `exec(..., phase="grade")` says so. The
 R2E-Gym adapter tags the commands of `compute_reward`, `SweBenchAdapter` tags
@@ -1732,15 +1739,20 @@ Like otelgrpc, the client reads `OTEL_SEMCONV_STABILITY_OPT_IN` once at import:
 `rpc.method` (`CreateEnvironment`), and `rpc/dup` gives both sets, with the full
 `rpc.method`. Set it to the same value for the client and for `ate-env-api`.
 
-**Time to first instruction.** `acquire` ends when the create call
-returns. The wake and readiness wait happen inside the first command, so the
-first `exec` span of each sandbox holds wake time plus command time. Two
-numbers follow from the spans: `ttfi`, the start of `ate_env_client.acquire`
-to the start of the `ate_env_client.exec` span with
-`ate_env.first_command=true` and the same `ate.actor.name` (what
-`ate_env_client_ttfi_seconds` records), and `ttfic`, the same start to that
-span's end, which holds the wait. These equal the swebench loader's `ttfi` and
-`ttfic`, so a real trainer and the loader report the same client-side numbers.
+**Time to first instruction.** For a fleet `SandboxHandle`, `ttfi` runs from
+the start of `ate_env_client.acquire` to the start of the `ate_env_client.exec`
+span with `ate_env.first_command=true` and the same `ate.actor.name`. `ttfic`
+runs from the same start to that span's end. In `ENV_BENCH_MODE=off`, the first
+`exec` span includes the wake wait. In `measure` and `trace`, the `true` readiness
+probe moves that wait into `ttfi`. In all modes, `ttfic` includes the wait.
+
+In `measure` and `trace`, each `exec_async` caller's `timeout_s` covers the
+readiness probe. If `StartProcess` reports `UNAVAILABLE`, that budget also
+covers the check for sandbox loss. If time runs out during this check, the
+caller may get `CommandTimeoutError` (a timed-out result with `check=False`)
+instead of `SandboxUnavailableError`, leaving the handle unmarked as lost.
+This is most likely when the remaining time is shorter than the server's
+`ProbeRunningBudget` (3 s by default).
 
 **Where spans go.** The client never installs the process-global
 OpenTelemetry `TracerProvider`. Its tracers choose a provider each time a span
