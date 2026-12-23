@@ -110,13 +110,12 @@ waiting 50 ms doubling to 2 s with ±20% jitter, and ends each stream itself 4 m
 open, once its response headers have arrived. `ate-env-api` sends them once the guest stream opens.
 An `ate-env-api` from v0.3.0 or earlier sends them with the first message, so there a silent stream
 has no 4-minute window, and a silent command (or `Process.Wait`) fails after 11 route timeouts (55
-minutes by default). `ShellRequest.Poll` has no such limit. It never
-resumes a `StartError`, a closed `Client` or your own cancel or deadline, and never resends
-`StartProcess`. A reopen wakes a suspended environment, so cancel the `Run` before you suspend on
-purpose, and bound the call with a context deadline. If the guest no longer has the process (a cold
-boot on resume, or the retention of exited processes ran out), `Run` returns a `*ProcessLostError`
-that matches `ErrNotFound` and is `Retryable`. The exec span records the reopens after a failure as
-`ate_env.output_resumes`.
+minutes by default). `ShellRequest.Poll` has no such limit. It never resumes a `StartError`, a
+closed `Client` or your own cancel or deadline, and never resends `StartProcess`. A reopen wakes a
+suspended environment, so cancel the `Run` before you suspend on purpose, and bound the call with a
+context deadline. If the guest no longer has the process (a cold boot on resume, or the retention of
+exited processes ran out), `Run` returns a `*ProcessLostError` that matches `ErrNotFound` and is
+`Retryable`. The exec span records the reopens after a failure as `ate_env.output_resumes`.
 
 ```go
 resp, err := env.Shell(ctx, "ls -l")
