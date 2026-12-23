@@ -144,8 +144,9 @@ traces:
   guards `/r2e_tests` symlink restoration (`ln -sfn`) before `run_tests.sh`.
   A command that only creates archives under `/tmp/` with supported `tar`
   short options (`-c`, one `-f`, `-C`, and `z`, `j`, `J`, `a`, `Z`, `v`, `h`,
-  `p`, `P`, `S`) and no pipes, redirections, `&`, backslashes, parentheses, or
-  substitutions (such as `tar -czf /tmp/r2e_tests.tar.gz /r2e_tests` or
+  `p`, `P`, `S`) and no empty option bundles, pipes, redirections, `&`,
+  backslashes, parentheses, braces, `#`, or substitutions (such as
+  `tar -czf /tmp/r2e_tests.tar.gz /r2e_tests` or
   `tar -czf/tmp/r2e_tests.tar.gz /r2e_tests`) removes nothing and is kept.
   When a removed command created an archive with a matching `tar` clause, a
   later `read_file` of that archive is removed too and counted in

@@ -697,6 +697,14 @@ func TestTarCreateArchive(t *testing.T) {
 		{clause: `tar -czf /tmp/\.\./testbed/a.tar.gz dir`, ok: false},
 		{clause: `tar -czf /tmp/a\ b.tar.gz dir`, ok: false},
 		{clause: `tar -f /tmp/a.tar.gz "a\" -c "b\"`, ok: false},
+		{clause: "tar -c /r2e_tests # -f /tmp/a.tar.gz", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz {--remove-files,/r2e_tests}", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz dir{", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz dir}", ok: false},
+		{clause: "tar - -czf /tmp/a.tar.gz dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz -", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz '-'", ok: false},
+		{clause: `tar "" -czf /tmp/a.tar.gz dir`, ok: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.clause, func(t *testing.T) {

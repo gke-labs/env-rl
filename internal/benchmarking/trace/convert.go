@@ -670,11 +670,12 @@ func splitShellClauses(script string) []string {
 // argument. It strips one matching pair of quotes around a non-dash argument
 // or a -C/-f value, and refuses any remaining quote (including quoted
 // arguments split on whitespace). It also refuses any other option (including
-// other tar modes, long options, and --), a duplicate -f, a missing option
-// argument, and any clause containing |, &, `, $, (, ), <, >, or \, so the
-// caller treats that clause as before.
+// other tar modes, long options, and --), an empty option bundle (such as a
+// bare - or an empty first argument), a duplicate -f, a missing option
+// argument, and any clause containing |, &, `, $, (, ), <, >, \, #, {, or },
+// so the caller treats that clause as before.
 func tarCreateArchive(clause string) (string, bool) {
-	if strings.ContainsAny(clause, "|&`$()<>\\") {
+	if strings.ContainsAny(clause, "|&`$()<>\\#{}") {
 		return "", false
 	}
 	fields := strings.Fields(clause)
@@ -701,6 +702,9 @@ func tarCreateArchive(clause string) (string, bool) {
 			continue // An operand.
 		}
 		bundle := strings.TrimPrefix(arg, "-")
+		if len(bundle) == 0 {
+			return "", false
+		}
 		for j := 0; j < len(bundle); j++ {
 			opt := bundle[j]
 			switch opt {
