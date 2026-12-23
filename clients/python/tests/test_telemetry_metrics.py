@@ -1235,7 +1235,7 @@ async def test_issue18_probe_timeout_check_false_returns_result_without_fault(
     assert sync_tracer.spans[0].errors == []
     assert sync_tracer.spans[0].exception is None
 
-    # Async check=False with remaining <= 0 after exit_code=0 probe
+    # Async check=False when asyncio.wait_for times out before the probe returns
     async_tracer = _RecordingTracer()
     h_async = SandboxHandle(
         sandbox_id="sb-cf-async",
@@ -1259,13 +1259,13 @@ async def test_issue18_probe_timeout_check_false_returns_result_without_fault(
     assert async_tracer.spans[0].exception is None
 
 
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("check", [True, False])
 @pytest.mark.asyncio
 async def test_issue18_probe_budget_exhausted_exit0_builds_synthetic_timeout(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_async: bool, check: bool
 ) -> None:
-    """Issue #18: when remaining <= 0 after an exit_code=0 probe, CommandTimeoutError.result
-    and the exec span both report timed_out=True and exit_code=None (synthetic ExecResult)."""
-    import asyncio
+    """Issue #18: a successful probe that consumes the budget yields a synthetic timeout."""
     import time
 
     from ate_env_rl.errors import CommandTimeoutError
@@ -1275,69 +1275,62 @@ async def test_issue18_probe_budget_exhausted_exit0_builds_synthetic_timeout(
     monkeypatch.setenv("ENV_BENCH_MODE", "measure")
     metrics.reset_recorded_metrics()
 
-    class _SlowExit0Runtime:
-        def exec(self, command, cwd="", env=None, timeout_s=None):
-            time.sleep(0.05)
-            return ExecResult(exit_code=0, stdout="probe-out", stderr="", duration_s=0.05, timed_out=False)
+    # Advance only the handle's clock. asyncio.wait_for must return the successful
+    # probe before the handle checks the remaining budget after the await.
+    class _Clock:
+        now = 0.0
+        time_ns = staticmethod(time.time_ns)
 
-        async def exec_async(self, command, cwd="", env=None, timeout_s=None):
-            # Returns exit_code=0 after caller's 0.02s budget if wait_for doesn't fire first;
-            # simulate exact boundary by advancing after brief sleep with tiny timeout.
-            await asyncio.sleep(0.05)
-            return ExecResult(exit_code=0, stdout="probe-out", stderr="", duration_s=0.05, timed_out=False)
+        def monotonic(self):
+            return self.now
 
-    # Sync
-    sync_tracer = _RecordingTracer()
-    h_sync = SandboxHandle(
-        sandbox_id="sb-ex0-sync",
+    clock = _Clock()
+    monkeypatch.setattr("ate_env_rl.handle.time", clock)
+
+    class _Exit0Runtime:
+        def exec(self, command, **kwargs):
+            assert command == "true"
+            clock.now += 30.0
+            return ExecResult(exit_code=0, stdout="probe-out", stderr="", duration_s=30.0)
+
+        async def exec_async(self, command, **kwargs):
+            return self.exec(command, **kwargs)
+
+    tracer = _RecordingTracer()
+    handle = SandboxHandle(
+        sandbox_id="sb-ex0",
         endpoint="http://fake",
         task=None,
         run_id="run-18",
         backend=None,  # type: ignore[arg-type]
-        runtime=_SlowExit0Runtime(),  # type: ignore[arg-type]
-        tracer=sync_tracer,
+        runtime=_Exit0Runtime(),  # type: ignore[arg-type]
+        tracer=tracer,
         claim_source="warm_pool",
-        _acquire_started_at=time.monotonic(),
+        _acquire_started_at=clock.monotonic(),
     )
-    with pytest.raises(CommandTimeoutError) as exc_sync:
-        h_sync.exec("echo hi", timeout_s=0.02)
-    assert exc_sync.value.result is not None
-    assert exc_sync.value.result.timed_out is True
-    assert exc_sync.value.result.exit_code is None
-    assert exc_sync.value.result.stdout == ""
-    assert sync_tracer.spans[0].attrs.get("ate_env.timed_out") is True
-    assert "ate_env.exit_code" not in sync_tracer.spans[0].attrs
-    assert sync_tracer.spans[0].errors == ["command timed out"]
 
-    # Async: test the post-await remaining <= 0 path directly (probe completes right as budget hits 0)
-    class _PostAwaitExpiredRuntime:
-        async def exec_async(self, command, cwd="", env=None, timeout_s=None):
-            # Burn CPU synchronously past timeout_s before returning exit_code=0 so wait_for
-            # resolves with probe_res rather than raising TimeoutError.
-            time.sleep(0.04)
-            return ExecResult(exit_code=0, stdout="probe-out", stderr="", duration_s=0.04, timed_out=False)
+    async def run():
+        if use_async:
+            return await handle.exec_async("echo hi", timeout_s=30.0, check=check)
+        return handle.exec("echo hi", timeout_s=30.0, check=check)
 
-    async_tracer = _RecordingTracer()
-    h_async = SandboxHandle(
-        sandbox_id="sb-ex0-async",
-        endpoint="http://fake",
-        task=None,
-        run_id="run-18",
-        backend=None,  # type: ignore[arg-type]
-        runtime=_PostAwaitExpiredRuntime(),  # type: ignore[arg-type]
-        tracer=async_tracer,
-        claim_source="warm_pool",
-        _acquire_started_at=time.monotonic(),
-    )
-    with pytest.raises(CommandTimeoutError) as exc_async:
-        await h_async.exec_async("echo hi", timeout_s=0.02)
-    assert exc_async.value.result is not None
-    assert exc_async.value.result.timed_out is True
-    assert exc_async.value.result.exit_code is None
-    assert exc_async.value.result.stdout == ""
-    assert async_tracer.spans[0].attrs.get("ate_env.timed_out") is True
-    assert "ate_env.exit_code" not in async_tracer.spans[0].attrs
-    assert async_tracer.spans[0].errors == ["command timed out"]
+    if check:
+        with pytest.raises(CommandTimeoutError) as exc:
+            await run()
+        result = exc.value.result
+    else:
+        result = await run()
+    assert result is not None
+    assert result.timed_out is True
+    assert result.duration_s == 30.0
+    assert result.exit_code is None
+    assert result.stdout == ""
+    assert "ttfi:warm_pool" not in metrics.get_recorded_summary()["subphases"]
+    (span,) = tracer.spans
+    assert span.attrs.get("ate_env.timed_out") is True
+    assert "ate_env.exit_code" not in span.attrs
+    assert span.errors == (["command timed out"] if check else [])
+    assert span.exception is None
 
 
 @pytest.mark.asyncio

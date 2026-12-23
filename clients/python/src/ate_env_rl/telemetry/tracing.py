@@ -276,7 +276,8 @@ def start_span(
     (``asyncio.CancelledError``, which the SDK does not record) marks the span
     as an error with the description ``cancelled``. ``client_kind`` gives the
     span kind ``CLIENT`` (for a span that wraps exactly one outgoing RPC);
-    otherwise the kind is ``INTERNAL``.
+    otherwise the kind is ``INTERNAL``. ``start_time`` sets the span start in
+    Unix epoch nanoseconds, as returned by ``time.time_ns()``.
     """
     if not tracer:
         yield None

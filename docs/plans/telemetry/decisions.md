@@ -542,3 +542,8 @@ Append-only. Each entry: date, who, what, why.
   instead of leaving the environment live until another run's `reap()` arrives. With
   `time_to_live_s=None` the environment previously had no expiry if no other run reaped; if the
   background delete fails, the actor still stays under `WARM_POOL_RUN_ID` for any later reap.
+- 2026-12-23, #313 review: follow up on two readiness probe differences before changing timeout
+  semantics. For `timeout_s <= 0`, `exec` still calls the runtime to probe while `exec_async` times
+  out before probing. With `check=True`, a probe timeout records `ate_env_client_exec_seconds` with
+  `status="error"`. A regular command that returns a timed-out result records `status="ok"` because
+  the handle raises `CommandTimeoutError` after leaving `metrics.timed("exec")`.
