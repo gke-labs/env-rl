@@ -317,15 +317,16 @@ func runStreamed(ctx context.Context, proc *Process, stdin []byte, began time.Ti
 	if err := writeStdin(ctx, proc, stdin); err != nil {
 		return nil, nil, err
 	}
-	var out followedOutput
+	var stdout, stderr bytes.Buffer
+	out := followedOutput{stdout: &stdout, stderr: &stderr}
 	err := proc.followOutput(ctx, true, 0, &out)
 	*resumes = out.resumes
 	if err != nil {
 		return nil, nil, err
 	}
 	return &ShellResponse{
-		Stdout:   out.stdout.String(),
-		Stderr:   out.stderr.String(),
+		Stdout:   stdout.String(),
+		Stderr:   stderr.String(),
 		ExitCode: int(out.exit.GetExitCode()),
 		Duration: out.exited.Sub(began),
 	}, out.exit.TimedOut, nil
@@ -418,7 +419,8 @@ func (e *Env) runPolled(ctx context.Context, proc *Process, stdin []byte, began 
 // message's when it carries one), nil when the guest does not report it,
 // and counts the reopens after a failure in resumes.
 func collectOutput(ctx context.Context, proc *Process, exitCode int, timedOut *bool, resumes *int) (*ShellResponse, *bool, error) {
-	var out followedOutput
+	var stdout, stderr bytes.Buffer
+	out := followedOutput{stdout: &stdout, stderr: &stderr}
 	err := proc.followOutput(ctx, false, 0, &out)
 	*resumes = out.resumes
 	if err != nil {
@@ -430,7 +432,7 @@ func collectOutput(ctx context.Context, proc *Process, exitCode int, timedOut *b
 			timedOut = out.exit.TimedOut
 		}
 	}
-	return &ShellResponse{Stdout: out.stdout.String(), Stderr: out.stderr.String(), ExitCode: exitCode}, timedOut, nil
+	return &ShellResponse{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: exitCode}, timedOut, nil
 }
 
 // ReadFile streams the contents of the file at path inside the environment using FileSystemService.

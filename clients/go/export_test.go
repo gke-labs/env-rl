@@ -16,6 +16,7 @@ package env
 
 import (
 	"context"
+	"io"
 	"testing"
 	"time"
 
@@ -43,6 +44,16 @@ const OutputAttempts = outputAttempts
 // fast.
 func SetOutputWindowForTest(c *Client, window time.Duration) {
 	c.outputWindow = window
+}
+
+// FollowOutputForTest follows p's output from offset 0 into stdout and
+// stderr, calling reconnected after each stream reopened following a
+// failure delivers its headers or its first message, and returns the exit
+// message and the count of reopens after a failure.
+func FollowOutputForTest(ctx context.Context, p *Process, stdout, stderr io.Writer, reconnected func()) (*ateenvv1alpha.Process, int, error) {
+	out := followedOutput{stdout: stdout, stderr: stderr, reconnected: reconnected}
+	err := p.followOutput(ctx, true, 0, &out)
+	return out.exit, out.resumes, err
 }
 
 // JitteredForTest is the backoff jitter of an output reopen.
