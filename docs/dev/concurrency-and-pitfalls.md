@@ -41,33 +41,32 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   250 ms by default, `ate-env-guest --output-exit-grace`, `WF-27`) for the pipes to reach end of
   file, so that output a short-lived child still carries (the reader of `exec > >(tee log)`) is in
   the spool. When the caller sets `StartProcessRequest.wait_for_output_eof` (`WF-28`, `#301`),
-  `reap` instead waits until stdout and stderr reach end of file, bounded by the command's
-  effective timeout (`StartProcessRequest.timeout`, or `DefaultProcessTimeout` when zero); while
-  waiting, the process keeps its concurrency slot and a background child holding stdout or stderr
-  keeps the command from returning until it closes them or the timeout expires. It then drains what
-  the pipes hold (`outputCopier.drain`) and detaches the copiers
-  (`outputCopier.detach`), and only then records the exit: the spool does not change once the exit
-  is observable, which `StreamProcessOutput` relies on when it reads an exited process to the end.
-  `detach` tells `reap` whether the copy had reached end of file (`done` closes before `drained`, so
-  a drain that the end of file ends leaves no reason). For a stream that had not, `reap` logs one
-  line (process ID, stream, reason) and calls `TrackerConfig.OnOutputDetached`, which
-  `ate-env-guest --enable-metrics` counts in `ate_env_guest_process_output_detached_total`
-  (`WF-26`). Without that, output that a child carries past the grace (a slow reader of a process
-  substitution, the child of a command that forks and exits) is cut from an exit code 0 result and
-  nothing shows it. The spool sync comes after the exit. A detached copier keeps reading and drops
-  the output, so a descendant never blocks on a full pipe or gets `SIGPIPE`. Until that descendant
-  closes the output, the guest keeps two copier goroutines and two pipe read ends for it, with no
-  slot or timeout to bound them. A syscall error (`ESRCH`, `EPIPE`, `os.ErrClosed`) does not prove
-  an exit: it can arrive before the slot release, or from a process that still runs.
-  `Tracker.Signal` and `Tracker.WriteInput` then wait for `reap` (`waitReaped`) and return
-  `ErrExited` only once `reap` has released the slot (`#25`). If `reap` has not finished within
-  `reapWaitTimeout` (a slow copy of the output into the spool; the wait for a descendant that holds
-  the output ends after the output grace, which a configured `OutputExitGrace` can make longer than
-  `reapWaitTimeout`), `WriteInput` returns `ErrStdinClosed` and `Signal` returns `nil` (nothing is
-  left to signal), as `GetProcess` still reports the process as running. `WriteInput` releases
-  `stdinMu` before it waits, because `reap` takes it before it closes `done`. `Tracker.Resize` waits
-  the same way when `ioctl` finds the PTY master closed (`os.ErrClosed`), and returns `nil` on the
-  timeout (`#37`).
+  `reap` instead waits until stdout and stderr reach end of file, bounded by the command's effective
+  timeout (`StartProcessRequest.timeout`, or `DefaultProcessTimeout` when zero); while waiting, the
+  process keeps its concurrency slot and a background child holding stdout or stderr keeps the
+  command from returning until it closes them or the timeout expires. It then drains what the pipes
+  hold (`outputCopier.drain`) and detaches the copiers (`outputCopier.detach`), and only then
+  records the exit: the spool does not change once the exit is observable, which
+  `StreamProcessOutput` relies on when it reads an exited process to the end. `detach` tells `reap`
+  whether the copy had reached end of file (`done` closes before `drained`, so a drain that the end
+  of file ends leaves no reason). For a stream that had not, `reap` logs one line (process ID,
+  stream, reason) and calls `TrackerConfig.OnOutputDetached`, which `ate-env-guest --enable-metrics`
+  counts in `ate_env_guest_process_output_detached_total` (`WF-26`). Without that, output that a
+  child carries past the grace (a slow reader of a process substitution, the child of a command that
+  forks and exits) is cut from an exit code 0 result and nothing shows it. The spool sync comes
+  after the exit. A detached copier keeps reading and drops the output, so a descendant never blocks
+  on a full pipe or gets `SIGPIPE`. Until that descendant closes the output, the guest keeps two
+  copier goroutines and two pipe read ends for it, with no slot or timeout to bound them. A syscall
+  error (`ESRCH`, `EPIPE`, `os.ErrClosed`) does not prove an exit: it can arrive before the slot
+  release, or from a process that still runs. `Tracker.Signal` and `Tracker.WriteInput` then wait
+  for `reap` (`waitReaped`) and return `ErrExited` only once `reap` has released the slot (`#25`).
+  If `reap` has not finished within `reapWaitTimeout` (a slow copy of the output into the spool; the
+  wait for a descendant that holds the output ends after the output grace, which a configured
+  `OutputExitGrace` can make longer than `reapWaitTimeout`), `WriteInput` returns `ErrStdinClosed`
+  and `Signal` returns `nil` (nothing is left to signal), as `GetProcess` still reports the process
+  as running. `WriteInput` releases `stdinMu` before it waits, because `reap` takes it before it
+  closes `done`. `Tracker.Resize` waits the same way when `ioctl` finds the PTY master closed
+  (`os.ErrClosed`), and returns `nil` on the timeout (`#37`).
 
 ## Server networking and Substrate boundaries
 
