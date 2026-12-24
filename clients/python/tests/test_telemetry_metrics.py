@@ -1495,3 +1495,76 @@ async def test_issue18_async_probe_catches_distinct_asyncio_timeout_error(
     assert exc_info.value.result.timed_out is True
     assert tracer.spans[0].attrs.get("ate_env.timed_out") is True
     assert fault_records == [("exec", "tier2_policy", "command_timeout")]
+
+
+def test_ddsketch_quantiles_and_merge() -> None:
+    """Issue #22: DDSketch achieves <=1% relative error and merges exactly across workers."""
+    w1 = metrics.DDSketch()
+    w2 = metrics.DDSketch()
+    # All observations sit inside the (0.5, 1.0] Prometheus bucket; exact p50 is 0.52s, p95 is 0.96s.
+    for _ in range(60):
+        w1.add(0.52)
+    for _ in range(40):
+        w2.add(0.96)
+    w1.add(0.0)  # zero bin handling
+
+    merged = w1.copy()
+    merged.merge(w2)
+    assert merged.count == 101
+    p50 = merged.quantile(0.50, min_val=0.0, max_val=0.96)
+    p95 = merged.quantile(0.95, min_val=0.0, max_val=0.96)
+    assert p50 is not None and abs(p50 - 0.52) / 0.52 <= 0.01
+    assert p95 is not None and abs(p95 - 0.96) / 0.96 <= 0.01
+
+    # Round-trip serialization preserves counts and quantiles.
+    restored = metrics.DDSketch.from_dict(merged.to_dict())
+    assert restored.count == merged.count
+    assert restored.quantile(0.50) == merged.quantile(0.50)
+
+
+def test_write_and_merge_metrics_summary_no_extra_prom_series(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #22: write_metrics_summary writes mergeable DDSketches without adding Prometheus series."""
+    import json
+
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    monkeypatch.setattr(metrics, "_ENABLED", False)
+
+    # Worker 0
+    metrics.reset_recorded_metrics()
+    for _ in range(60):
+        metrics.observe("exec", 0.52)
+    for _ in range(10):
+        metrics.observe_subphase("ttfi", 0.65, source="cold_create")
+    p0 = metrics.write_metrics_summary(tmp_path, worker_id="w0", run_id="run-22")
+    assert p0 == tmp_path / "metrics-summary-w0.json"
+    assert p0.exists()
+
+    # Worker 1 via ENV_BENCH_METRICS_SUMMARY_PATH
+    metrics.reset_recorded_metrics()
+    for _ in range(40):
+        metrics.observe("exec", 0.96)
+    for _ in range(10):
+        metrics.observe_subphase("ttfi", 0.12, source="warm_pool")
+    monkeypatch.setenv("ENV_BENCH_METRICS_SUMMARY_PATH", str(tmp_path / "metrics-summary-w1.json"))
+    p1 = metrics.write_metrics_summary(worker_id="w1", run_id="run-22")
+    assert p1 == tmp_path / "metrics-summary-w1.json"
+    assert p1.exists()
+
+    # Prometheus text output must not emit any sketch/quantile series.
+    prom_text = metrics.render_prometheus()
+    assert "sketch" not in prom_text
+    assert "quantile" not in prom_text
+
+    # Merging the two worker summaries yields exact combined quantiles.
+    s0 = json.loads(p0.read_text(encoding="utf-8"))
+    s1 = json.loads(p1.read_text(encoding="utf-8"))
+    merged = metrics.merge_metrics_summaries([s0, s1])
+    exec_entry = merged["ops"]["exec"]
+    assert exec_entry["count"] == 100
+    assert exec_entry["min_s"] == pytest.approx(0.52)
+    assert exec_entry["max_s"] == pytest.approx(0.96)
+    assert abs(exec_entry["p50_s"] - 0.52) / 0.52 <= 0.01
+    assert abs(exec_entry["p95_s"] - 0.96) / 0.96 <= 0.01
+    metrics.reset_recorded_metrics()
