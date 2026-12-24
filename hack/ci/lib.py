@@ -69,9 +69,35 @@ def step(msg: str) -> None:
     print(f"==> {msg}", flush=True)
 
 
-def run(*argv: Any, input: str | None = None, cwd: str | None = None, env: dict[str, str] | None = None, capture: bool = True, check: bool = True) -> subprocess.CompletedProcess[str]:
+def run(
+    *argv: Any,
+    input: str | None = None,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+    capture: bool = True,
+    check: bool = True,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
     cmd = [str(a) for a in argv]
-    res = subprocess.run(cmd, input=input, text=True, cwd=cwd, env=env, stdout=subprocess.PIPE if capture else None, stderr=subprocess.PIPE if capture else None, check=False)
+    try:
+        res = subprocess.run(
+            cmd,
+            input=input,
+            text=True,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE if capture else None,
+            stderr=subprocess.PIPE if capture else None,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        err = f"Command timed out after {timeout:g}s: {' '.join(cmd)}"
+        if capture and exc.stderr:
+            stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr
+            if stderr.strip():
+                err += f"\n{stderr.strip()}"
+        raise RuntimeError(err) from exc
     if check and res.returncode != 0:
         err = f"Command failed ({res.returncode}): {' '.join(cmd)}"
         if capture and res.stderr:

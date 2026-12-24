@@ -38,6 +38,9 @@ What it does:
      Then runs the resume tests (RS-30, RS-31): a process survives a suspend, and Go Run and Python shell() return
      the whole output of a command that a second client suspends. With RS32_ROUTE_TIMEOUT=1 it lowers the router's
      --route-timeout to 30s, runs the RS-32 tests, and restores the router.
+     Then runs the interactive attach checks (AT-33, AT-34) with bin/ate-env under a PTY: initial size
+     (30x100), resize (40x120), exit 7 and restored terminal state, then a session that prints before
+     and once after SuspendEnvironment and exits 0.
   10. Grants ate-env-reporter the global viewer role, deploys it and waits for its first snapshot, then runs it on the host with -out-dir for three ticks and accepts the files with TestE2ESnapshotDir.
       Reads the securityContext back from the live ate-env-reporter pod (MH-5).
   11. Redeploys ate-env-api over TLS with an OIDC provider for the cluster's issuer and a policy, and without the
@@ -107,19 +110,29 @@ import argparse
 import base64
 import concurrent.futures
 import contextlib
+import errno
+import fcntl
 import ipaddress
 import json
 import os
+import pty
 import re
+import select
 import shlex
 import shutil
+import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 import xml.etree.ElementTree as ET
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lib
@@ -1516,6 +1529,647 @@ def check_rs_resumable_exec(
             raise
 
 
+# AT-33 and AT-34 (docs/plans/interactive-attach): run bin/ate-env <id> attach
+# under pty.fork() so the CLI owns the PTY as its controlling terminal and
+# TIOCSWINSZ on the master descriptor raises a real SIGWINCH.
+AT_INITIAL_SIZE = (30, 100)
+AT_RESIZED_SIZE = (40, 120)
+# First attach wakes a newly created actor, matching the 180s E2E ready budget.
+AT_START_TIMEOUT = 180.0
+AT_STEP_TIMEOUT = 60.0
+AT_RESUME_TIMEOUT = 180.0
+AT_CLI_TIMEOUT = 30.0
+AT_POLL_INTERVAL = 0.25
+AT_RESUME_POLL_INTERVAL = 0.5
+AT_STOP_GRACE = 10.0
+AT_HANDSHAKE_TIMEOUT = 10.0
+AT_POST_EXIT_DRAIN_TIMEOUT = 0.5
+AT_DIAG_OUTPUT_BYTES = 4096
+AT_MAX_OUTPUT_BYTES = 1 << 20
+AT34_BEFORE_CMD = b"printf 'AT34_BEFORE_%s\\n' OK\n"
+AT34_BEFORE_MARKER = b"AT34_BEFORE_OK"
+AT34_AFTER_CMD = b"printf 'AT34_AFTER_%s\\n' OK\n"
+AT34_AFTER_MARKER = b"AT34_AFTER_OK"
+# Optional leading CSI sequences cover readline bracketed-paste toggles such as
+# ESC[?2004l right before a command's output line.
+_AT_LINE_PREFIX = rb"(?:^|[\r\n])(?:\x1b\[[0-?]*[ -/]*[@-~])*"
+_AT_STTY_SIZE_RE = re.compile(_AT_LINE_PREFIX + rb"(\d+) (\d+)\r?\n")
+_AT34_BEFORE_RE = re.compile(_AT_LINE_PREFIX + re.escape(AT34_BEFORE_MARKER) + rb"\r?\n")
+_AT34_AFTER_RE = re.compile(_AT_LINE_PREFIX + re.escape(AT34_AFTER_MARKER) + rb"\r?\n")
+_AT_WAIT_SLICE = 0.05
+_AT_CLEANUP_DRAIN_CHUNK = 65536
+
+
+def _close_fd(fd: int | None) -> None:
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _set_pty_size(fd: int, rows: int, cols: int) -> None:
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+def _format_wait_status(status: int | None) -> str:
+    if status is None:
+        return "still running"
+    if os.WIFEXITED(status):
+        return f"exit code {os.WEXITSTATUS(status)}"
+    if os.WIFSIGNALED(status):
+        return f"signal {os.WTERMSIG(status)}"
+    return f"raw wait status {status}"
+
+
+def _poll_fd(fd: int, events: int, timeout: float) -> int:
+    poller = select.poll()
+    poller.register(fd, events)
+    ready = poller.poll(max(0.0, timeout) * 1000.0)
+    return ready[0][1] if ready else 0
+
+
+def _read_pipe_all(fd: int, timeout: float, limit: int = 4096) -> bytes:
+    """Reads fd until EOF within timeout seconds."""
+    os.set_blocking(fd, False)
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"timed out reading PTY slave path after {timeout:g}s")
+        if not _poll_fd(fd, select.POLLIN, remaining):
+            continue
+        try:
+            chunk = os.read(fd, 256)
+        except BlockingIOError:
+            continue
+        if not chunk:
+            return bytes(data)
+        data.extend(chunk)
+        if len(data) > limit:
+            raise RuntimeError(f"PTY slave path exceeded {limit} bytes")
+
+
+def _exec_pty_child(argv: list[str], env: dict[str, str], info_r: int, info_w: int, go_r: int, go_w: int) -> None:
+    """Child side of _open_pty_session. Always calls execve or os._exit."""
+    try:
+        os.close(info_r)
+        os.close(go_w)
+        view = memoryview(os.fsencode(os.ttyname(0)))
+        while view:
+            view = view[os.write(info_w, view):]
+        os.close(info_w)
+        go = os.read(go_r, 1)
+        os.close(go_r)
+        if go != b"1":
+            os._exit(126)
+        os.execve(argv[0], argv, env)
+    except BaseException as exc:  # noqa: BLE001 - forked child must exit without unwinding into parent cleanup
+        try:
+            os.write(2, f"pty child setup/exec failed: {exc}\n".encode("utf-8", "replace"))
+        finally:
+            os._exit(127)
+
+
+class _PTYSession:
+    """Manages a child started under pty.fork() and its master and slave fds.
+
+    Keeping a non-controlling slave fd open preserves the slave side until final
+    termios is read after the child exits. Reads use non-blocking I/O with
+    select.poll and waitpid(WNOHANG) so the open slave fd never blocks waiting
+    for EIO.
+    """
+
+    def __init__(self, pid: int, master_fd: int) -> None:
+        self.pid = pid
+        self._master_fd: int | None = master_fd
+        self._slave_fd: int | None = None
+        self.initial_termios: list[Any] | None = None
+        self.final_termios: list[Any] | None = None
+        self.output = bytearray()
+        self.status: int | None = None
+        self._eof = False
+
+    def poll(self) -> int | None:
+        if self.status is None:
+            waited, status = os.waitpid(self.pid, os.WNOHANG)
+            if waited != 0:
+                self.status = status
+        return self.status
+
+    def diagnostics(self) -> str:
+        total = len(self.output)
+        if total > AT_DIAG_OUTPUT_BYTES:
+            omitted = total - AT_DIAG_OUTPUT_BYTES
+            tail = bytes(self.output[-AT_DIAG_OUTPUT_BYTES:])
+            prefix = f"... ({omitted} earlier bytes omitted) "
+        else:
+            tail = bytes(self.output)
+            prefix = ""
+        rendered = repr(tail.decode("utf-8", errors="replace"))
+        return f"status: {_format_wait_status(self.status)}, output: {prefix}{rendered}"
+
+    def drain(self, *, enforce_limit: bool = True) -> None:
+        """Reads currently available bytes from the PTY master without blocking."""
+        if self._master_fd is None or self._eof:
+            return
+        read_bytes = 0
+        while True:
+            try:
+                chunk = os.read(self._master_fd, 4096)
+            except BlockingIOError:
+                return
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    self._eof = True
+                    return
+                raise
+            if not chunk:
+                self._eof = True
+                return
+            read_bytes += len(chunk)
+            if len(self.output) + len(chunk) > AT_MAX_OUTPUT_BYTES:
+                keep = max(0, AT_MAX_OUTPUT_BYTES - len(self.output))
+                self.output.extend(chunk[:keep])
+                if enforce_limit:
+                    raise RuntimeError(
+                        f"PTY output exceeded {AT_MAX_OUTPUT_BYTES} bytes ({self.diagnostics()})"
+                    )
+            else:
+                self.output.extend(chunk)
+            if not enforce_limit and read_bytes >= _AT_CLEANUP_DRAIN_CHUNK:
+                return
+
+    def _drain_after_exit(self, *, strict: bool) -> None:
+        self.drain(enforce_limit=strict)
+        # Wait briefly with the slave fd open so the kernel PTY flip buffer can
+        # flush bytes written right before exit before closing triggers EIO.
+        if self._master_fd is not None and not self._eof and _poll_fd(self._master_fd, select.POLLIN, _AT_WAIT_SLICE):
+            self.drain(enforce_limit=strict)
+        if self._slave_fd is not None:
+            try:
+                if self.final_termios is None:
+                    try:
+                        self.final_termios = termios.tcgetattr(self._slave_fd)
+                    except termios.error as exc:
+                        if strict:
+                            raise RuntimeError(
+                                f"reading final PTY termios failed: {exc} ({self.diagnostics()})"
+                            ) from exc
+            finally:
+                fd, self._slave_fd = self._slave_fd, None
+                _close_fd(fd)
+        if self._master_fd is None or self._eof:
+            return
+        deadline = time.monotonic() + AT_POST_EXIT_DRAIN_TIMEOUT
+        while not self._eof:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if _poll_fd(self._master_fd, select.POLLIN, remaining):
+                self.drain(enforce_limit=strict)
+
+    def _wait_slice(self, remaining: float) -> None:
+        wait = min(_AT_WAIT_SLICE, remaining)
+        if self._master_fd is not None and not self._eof:
+            _poll_fd(self._master_fd, select.POLLIN, wait)
+        else:
+            time.sleep(wait)
+
+    def require_alive(self, what: str) -> None:
+        self.drain()
+        if self.poll() is not None:
+            self._drain_after_exit(strict=False)
+            raise RuntimeError(f"{what} ({self.diagnostics()})")
+
+    def sleep_alive(self, duration: float, *, what: str) -> None:
+        deadline = time.monotonic() + duration
+        while True:
+            self.require_alive(f"{what}: attach exited early")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._wait_slice(remaining)
+
+    def _wait_for(self, pred: Callable[[], Any], *, timeout: float, what: str) -> Any:
+        deadline = time.monotonic() + timeout
+        while True:
+            self.require_alive(f"{what}: attach exited early")
+            if (found := pred()) is not None:
+                return found
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"{what}: timed out after {timeout:g}s ({self.diagnostics()})")
+            self._wait_slice(remaining)
+
+    def wait_for_output(self, *, timeout: float, what: str) -> None:
+        self._wait_for(lambda: True if self.output else None, timeout=timeout, what=what)
+
+    def wait_for_line(self, pattern: re.Pattern[bytes], *, start: int, timeout: float, what: str) -> re.Match[bytes]:
+        def find() -> re.Match[bytes] | None:
+            # Search the full buffer so ^ matches only byte 0, and step back one
+            # byte when start follows a line break so [\r\n] can anchor on it.
+            pos = start - 1 if start > 0 and self.output[start - 1] in (10, 13) else start
+            return pattern.search(self.output, pos)
+
+        return self._wait_for(find, timeout=timeout, what=what)
+
+    def resize(self, rows: int, cols: int) -> None:
+        if self._master_fd is None:
+            raise RuntimeError(f"PTY master is closed ({self.diagnostics()})")
+        _set_pty_size(self._master_fd, rows, cols)
+
+    def send(self, data: bytes, *, timeout: float, what: str) -> None:
+        if self._master_fd is None:
+            raise RuntimeError(f"{what}: PTY master is closed ({self.diagnostics()})")
+        deadline = time.monotonic() + timeout
+        view = memoryview(data)
+        while view:
+            self.require_alive(f"{what}: attach exited before input was sent")
+            try:
+                written = os.write(self._master_fd, view)
+            except BlockingIOError:
+                written = 0
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    self.poll()
+                    self._drain_after_exit(strict=False)
+                    raise RuntimeError(f"{what}: PTY write failed with EIO ({self.diagnostics()})") from exc
+                raise
+            if written > 0:
+                view = view[written:]
+                continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"{what}: timed out writing to PTY after {timeout:g}s ({self.diagnostics()})")
+            events = select.POLLOUT | (0 if self._eof else select.POLLIN)
+            _poll_fd(self._master_fd, events, min(_AT_WAIT_SLICE, remaining))
+
+    def wait_exit(self, *, timeout: float, what: str) -> int:
+        deadline = time.monotonic() + timeout
+        while True:
+            self.drain()
+            if (status := self.poll()) is not None:
+                self._drain_after_exit(strict=True)
+                return status
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(
+                    f"{what}: timed out waiting for attach to exit after {timeout:g}s ({self.diagnostics()})"
+                )
+            self._wait_slice(remaining)
+
+    def _signal_group(self, sig: int) -> None:
+        try:
+            os.killpg(self.pid, sig)
+        except ProcessLookupError:
+            try:
+                os.kill(self.pid, sig)
+            except ProcessLookupError:
+                pass
+
+    def _stop_child(self) -> None:
+        try:
+            self._signal_group(signal.SIGTERM)
+            deadline = time.monotonic() + AT_STOP_GRACE
+            while self.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                wait = min(_AT_WAIT_SLICE, remaining)
+                if self._master_fd is not None and not self._eof:
+                    if _poll_fd(self._master_fd, select.POLLIN, wait):
+                        try:
+                            self.drain(enforce_limit=False)
+                        except OSError:
+                            self._eof = True
+                else:
+                    time.sleep(wait)
+        finally:
+            if self.poll() is None:
+                self._signal_group(signal.SIGKILL)
+                _, self.status = os.waitpid(self.pid, 0)
+
+    def close(self) -> None:
+        try:
+            if self.poll() is None:
+                self._stop_child()
+        finally:
+            slave_fd, self._slave_fd = self._slave_fd, None
+            master_fd, self._master_fd = self._master_fd, None
+            _close_fd(slave_fd)
+            _close_fd(master_fd)
+
+
+@contextlib.contextmanager
+def _open_pty_session(argv: list[str], env: dict[str, str], rows: int, cols: int):
+    """Starts argv under pty.fork() at (rows, cols) and yields a _PTYSession.
+
+    The child sends its slave path and waits on a pipe before execve. The parent
+    opens a non-controlling slave fd, sets TIOCSWINSZ, and saves initial termios
+    before releasing the child, avoiding a race with ate-env reading the size or
+    entering raw mode.
+    """
+    info_r = info_w = go_r = go_w = None
+    session: _PTYSession | None = None
+    try:
+        info_r, info_w = os.pipe()
+        go_r, go_w = os.pipe()
+        pid, master_fd = pty.fork()
+        if pid == 0:
+            _exec_pty_child(argv, env, info_r, info_w, go_r, go_w)
+        session = _PTYSession(pid, master_fd)
+        os.set_inheritable(master_fd, False)
+        os.set_blocking(master_fd, False)
+        fd, info_w = info_w, None
+        _close_fd(fd)
+        fd, go_r = go_r, None
+        _close_fd(fd)
+        slave_path = _read_pipe_all(info_r, AT_HANDSHAKE_TIMEOUT)
+        fd, info_r = info_r, None
+        _close_fd(fd)
+        if not slave_path:
+            session.poll()
+            session.drain(enforce_limit=False)
+            raise RuntimeError(f"PTY child did not report a slave path ({session.diagnostics()})")
+        session._slave_fd = os.open(slave_path, os.O_RDWR | os.O_NOCTTY)
+        _set_pty_size(master_fd, rows, cols)
+        try:
+            session.initial_termios = termios.tcgetattr(session._slave_fd)
+        except termios.error as exc:
+            raise RuntimeError(f"reading initial PTY termios failed: {exc}") from exc
+        try:
+            os.write(go_w, b"1")
+        except BrokenPipeError as exc:
+            session.poll()
+            session.drain(enforce_limit=False)
+            raise RuntimeError(f"PTY child exited before exec ({session.diagnostics()})") from exc
+        fd, go_w = go_w, None
+        _close_fd(fd)
+        yield session
+    finally:
+        for fd in (info_r, info_w, go_r, go_w):
+            _close_fd(fd)
+        if session is not None:
+            session.close()
+
+
+def _require_exit_code(session: _PTYSession, status: int, want: int, label: str) -> None:
+    if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != want:
+        raise RuntimeError(
+            f"{label}: attach ended with {_format_wait_status(status)}, want exit code {want} ({session.diagnostics()})"
+        )
+
+
+def _require_marker_once(session: _PTYSession, marker: bytes, label: str) -> None:
+    count = session.output.count(marker)
+    if count != 1:
+        raise RuntimeError(
+            f"{label}: marker {marker.decode()} appeared {count} times, want 1 ({session.diagnostics()})"
+        )
+
+
+def _check_at33_pty_session(attach_argv: list[str], cli_env: dict[str, str]) -> None:
+    """AT-33: checks initial 30x100 size, SIGWINCH resize to 40x120, exit 7,
+    and restored PTY termios."""
+    init_rows, init_cols = AT_INITIAL_SIZE
+    new_rows, new_cols = AT_RESIZED_SIZE
+    want_init = f"{init_rows} {init_cols}"
+    want_new = f"{new_rows} {new_cols}"
+    lib.step(f"  AT-33: attach at {want_init}, resize to {want_new}, exit 7, check termios...")
+    with _open_pty_session(attach_argv, cli_env, init_rows, init_cols) as session:
+        # Wait for the shell prompt so ate-env has entered raw mode before input.
+        session.wait_for_output(timeout=AT_START_TIMEOUT, what="AT-33: initial shell output")
+        session.drain()
+        mark = len(session.output)
+        session.send(b"stty size\n", timeout=AT_STEP_TIMEOUT, what="AT-33: initial stty size")
+        match = session.wait_for_line(
+            _AT_STTY_SIZE_RE, start=mark, timeout=AT_STEP_TIMEOUT, what="AT-33: initial stty size"
+        )
+        got_init = f"{match.group(1).decode()} {match.group(2).decode()}"
+        if got_init != want_init:
+            raise RuntimeError(
+                f"AT-33: initial stty size printed {got_init!r}, want {want_init!r} ({session.diagnostics()})"
+            )
+
+        session.resize(new_rows, new_cols)
+        deadline = time.monotonic() + AT_STEP_TIMEOUT
+        last_size = got_init
+
+        def remaining_or_fail() -> float:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise RuntimeError(
+                    f"AT-33: stty size stayed {last_size!r}, want {want_new!r} "
+                    f"within {AT_STEP_TIMEOUT:g}s ({session.diagnostics()})"
+                )
+            return rem
+
+        while True:
+            remaining = remaining_or_fail()
+            session.drain()
+            mark = len(session.output)
+            what = f"AT-33: stty size after resize to {want_new} within {AT_STEP_TIMEOUT:g}s (last {last_size!r})"
+            session.send(b"stty size\n", timeout=remaining, what=what)
+            match = session.wait_for_line(_AT_STTY_SIZE_RE, start=mark, timeout=remaining_or_fail(), what=what)
+            last_size = f"{match.group(1).decode()} {match.group(2).decode()}"
+            if last_size == want_new:
+                break
+            pause = min(AT_POLL_INTERVAL, max(0.0, deadline - time.monotonic()))
+            if pause > 0:
+                session.sleep_alive(pause, what=what)
+
+        session.send(b"exit 7\n", timeout=AT_STEP_TIMEOUT, what="AT-33: exit 7")
+        status = session.wait_exit(timeout=AT_STEP_TIMEOUT, what="AT-33: exit 7")
+        _require_exit_code(session, status, 7, "AT-33")
+        if session.final_termios != session.initial_termios:
+            raise RuntimeError(
+                f"AT-33: PTY termios changed: before={session.initial_termios!r}, "
+                f"after={session.final_termios!r} ({session.diagnostics()})"
+            )
+    lib.step(f"  AT-33: passed (stty size {want_init} -> {want_new}, exit 7, termios restored)")
+
+
+def _env_status(
+    ate_env: Path, env_id: str, endpoint: str, ns: str, cli_env: dict[str, str], *, timeout: float
+) -> tuple[str, str]:
+    res = lib.run(
+        str(ate_env), "get", env_id, "--json", "--api", endpoint, "--atespace", ns, env=cli_env, timeout=timeout
+    )
+    try:
+        doc = json.loads(res.stdout)
+        if not isinstance(doc, dict):
+            raise TypeError(f"got {type(doc).__name__}, want object")
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise RuntimeError(f"AT-34: ate-env get {env_id} --json is invalid JSON: {exc}: {res.stdout[:200]!r}") from exc
+    return str(doc.get("status") or ""), str(doc.get("crash_reason") or "")
+
+
+def _wait_for_attach_resume(
+    session: _PTYSession, ate_env: Path, env_id: str, endpoint: str, ns: str, cli_env: dict[str, str]
+) -> list[str]:
+    """Waits until the environment returns to RUNNING after a durable suspend.
+
+    GetEnvironment reads the control plane without waking the actor. Because
+    ate-env suspend commits SUSPENDED before returning, RUNNING shows that
+    Attach started a StreamProcessOutput reopen that woke the actor (RS-J).
+    Within the 4-minute output window, that reopen follows a resumable output
+    failure that already dropped the pre-suspend input stream (AT-38). RUNNING
+    does not prove the reopened output stream has settled, so a second resumable
+    failure during the next send can still drop that input stream.
+    """
+    deadline = time.monotonic() + AT_RESUME_TIMEOUT
+    seen: list[str] = []
+
+    def remaining_or_fail() -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise RuntimeError(
+                f"AT-34: environment {env_id} did not return to ENVIRONMENT_STATUS_RUNNING "
+                f"within {AT_RESUME_TIMEOUT:g}s after SuspendEnvironment (statuses {seen}, {session.diagnostics()})"
+            )
+        return rem
+
+    while True:
+        session.require_alive("AT-34: attach exited while waiting for resume after SuspendEnvironment")
+        remaining = remaining_or_fail()
+        try:
+            status, crash_reason = _env_status(
+                ate_env, env_id, endpoint, ns, cli_env, timeout=min(AT_CLI_TIMEOUT, remaining)
+            )
+        except RuntimeError as exc:
+            session.poll()
+            session.drain(enforce_limit=False)
+            raise RuntimeError(f"{exc} (statuses {seen}, {session.diagnostics()})") from exc
+        if not seen or seen[-1] != status:
+            seen.append(status)
+        session.require_alive("AT-34: attach exited while waiting for resume after SuspendEnvironment")
+        if status == "ENVIRONMENT_STATUS_RUNNING":
+            return seen
+        if status in ("ENVIRONMENT_STATUS_CRASHED", "ENVIRONMENT_STATUS_DELETING"):
+            detail = f" ({crash_reason})" if crash_reason else ""
+            raise RuntimeError(
+                f"AT-34: environment {env_id} became {status}{detail} after SuspendEnvironment "
+                f"(statuses {seen}, {session.diagnostics()})"
+            )
+        session.sleep_alive(
+            min(AT_RESUME_POLL_INTERVAL, remaining_or_fail()),
+            what="AT-34: waiting for resume after SuspendEnvironment",
+        )
+
+
+def _check_at34_suspend_session(
+    ate_env: Path, env_id: str, endpoint: str, ns: str, attach_argv: list[str], cli_env: dict[str, str]
+) -> None:
+    """AT-34: checks output before SuspendEnvironment, survival across suspend,
+    single-copy output after resume, and exit 0."""
+    rows, cols = AT_INITIAL_SIZE
+    lib.step("  AT-34: attach across SuspendEnvironment, print once after resume, exit 0...")
+    with _open_pty_session(attach_argv, cli_env, rows, cols) as session:
+        session.wait_for_output(timeout=AT_START_TIMEOUT, what="AT-34: initial shell output")
+        session.drain()
+        before_mark = len(session.output)
+        session.send(AT34_BEFORE_CMD, timeout=AT_STEP_TIMEOUT, what="AT-34: command before suspend")
+        session.wait_for_line(
+            _AT34_BEFORE_RE, start=before_mark, timeout=AT_STEP_TIMEOUT, what="AT-34: output before suspend"
+        )
+        session.require_alive("AT-34: attach exited before SuspendEnvironment")
+
+        try:
+            lib.run(
+                str(ate_env), "suspend", env_id, "--api", endpoint, "--atespace", ns,
+                env=cli_env, timeout=AT_RESUME_TIMEOUT,
+            )
+        except RuntimeError as exc:
+            session.poll()
+            session.drain(enforce_limit=False)
+            raise RuntimeError(f"AT-34: {exc} ({session.diagnostics()})") from exc
+        session.require_alive("AT-34: attach exited during SuspendEnvironment")
+        seen = _wait_for_attach_resume(session, ate_env, env_id, endpoint, ns, cli_env)
+        lib.step(f"  AT-34: statuses after suspend: {' -> '.join(seen)}")
+
+        session.drain()
+        after_mark = len(session.output)
+        session.send(AT34_AFTER_CMD, timeout=AT_STEP_TIMEOUT, what="AT-34: command after suspend")
+        session.wait_for_line(
+            _AT34_AFTER_RE, start=after_mark, timeout=AT_STEP_TIMEOUT, what="AT-34: output after suspend"
+        )
+        _require_marker_once(session, AT34_AFTER_MARKER, "AT-34")
+
+        session.send(b"exit 0\n", timeout=AT_STEP_TIMEOUT, what="AT-34: exit 0")
+        status = session.wait_exit(timeout=AT_STEP_TIMEOUT, what="AT-34: exit 0")
+        _require_exit_code(session, status, 0, "AT-34")
+        _require_marker_once(session, AT34_BEFORE_MARKER, "AT-34")
+        _require_marker_once(session, AT34_AFTER_MARKER, "AT-34")
+    lib.step("  AT-34: passed (before and after markers printed once, exit 0)")
+
+
+def check_at_attach(
+    target: KindTarget, ate_env: Path, ns: str, tmpl: str, port: int, auth_token: str, ca_pem: str
+) -> None:
+    """AT-33 and AT-34: interactive attach over TLS under a real PTY.
+
+    Creates one environment in ns, runs the AT-33 size/resize/exit/termios step
+    and the AT-34 suspend/resume step with bin/ate-env <id> attach, and deletes
+    the environment in finally. Prints ate-env-api logs on RuntimeError.
+    """
+    lib.step("AT-33, AT-34: running interactive attach checks under a PTY...")
+    endpoint = f"https://127.0.0.1:{port}"
+    kctl = ["kubectl", f"--context={target.context}"]
+    env_id = f"at-attach-{os.urandom(3).hex()}"
+    attach_argv = [str(ate_env), env_id, "attach", "--api", endpoint, "--atespace", ns]
+    with tempfile.TemporaryDirectory() as ca_dir, lib.port_forward(target.context, ns, "svc/ate-env-api", port):
+        ca_file = Path(ca_dir) / "ca.pem"
+        ca_file.write_text(ca_pem)
+        cli_env = dict(
+            os.environ,
+            SUBSTRATE_ENV_API=endpoint,
+            SUBSTRATE_ENV_TLS_CA_FILE=str(ca_file),
+            SUBSTRATE_ENV_TLS_SERVER_NAME=api_server_name(ns),
+            SUBSTRATE_ENV_AUTH_TOKEN=auth_token,
+        )
+        # ate-env refuses both SUBSTRATE_ENV_AUTH_TOKEN and
+        # SUBSTRATE_ENV_AUTH_TOKEN_FILE when neither flag is set.
+        cli_env.pop("SUBSTRATE_ENV_AUTH_TOKEN_FILE", None)
+
+        try:
+            lib.run(
+                str(ate_env), "create", env_id, "--api", endpoint, "--atespace", ns, "--template", tmpl,
+                env=cli_env, timeout=AT_STEP_TIMEOUT,
+            )
+            passed = False
+            try:
+                _check_at33_pty_session(attach_argv, cli_env)
+                _check_at34_suspend_session(ate_env, env_id, endpoint, ns, attach_argv, cli_env)
+                passed = True
+            finally:
+                delete_err = ""
+                try:
+                    deleted = lib.run(
+                        str(ate_env), "delete", env_id, "--api", endpoint, "--atespace", ns,
+                        env=cli_env, check=False, timeout=AT_STEP_TIMEOUT,
+                    )
+                    if deleted.returncode != 0:
+                        delete_err = f"exit {deleted.returncode}: {(deleted.stderr or '').strip()}"
+                except (RuntimeError, OSError, UnicodeDecodeError) as exc:
+                    delete_err = str(exc)
+                if delete_err:
+                    if passed:
+                        raise RuntimeError(f"AT: deleting {env_id} failed ({delete_err})")
+                    lib.step(f"WARNING: AT: deleting {env_id} failed ({delete_err})")
+        except RuntimeError:
+            lib.step("AT: the logs of ate-env-api after the failure:")
+            try:
+                lib.run(
+                    *kctl, "-n", ns, "logs", "deploy/ate-env-api", "--tail=200",
+                    check=False, capture=False, timeout=AT_CLI_TIMEOUT,
+                )
+            except (RuntimeError, OSError, UnicodeDecodeError) as exc:
+                lib.step(f"WARNING: AT: reading ate-env-api logs failed: {exc}")
+            raise
+
+
 def require_ran(junit: Path, name: str) -> None:
     """Fails unless the JUnit report of a pytest run has at least one test
     and no skipped one."""
@@ -1857,8 +2511,13 @@ def main() -> None:
             register_e2b_template(root, target, ate_ctl, ate_env, ns, tmpl, imgs["guest"])
         if harbor_future is not None:
             harbor_py, harbor_bin_dir = harbor_future.result()
+        if executor is not None:
+            # Join the worker thread before check_at_attach calls pty.fork().
+            executor.shutdown(wait=True)
+            executor = None
         run_tests(root, target, ate_env, ns, tmpl, port, auth_token, ca_pem, harbor_py, harbor_bin_dir)
         check_rs_resumable_exec(root, target, ns, tmpl, port, auth_token, ca_pem)
+        check_at_attach(target, ate_env, ns, tmpl, port, auth_token, ca_pem)
         run_reporter(root, target, ate_ctl, ate_env, imgs["reporter"])
         check_mh5_security_context(target, REPORTER_NS, "ate-env-reporter")
         # Last: it redeploys ate-env-api without the NetworkPolicy.
