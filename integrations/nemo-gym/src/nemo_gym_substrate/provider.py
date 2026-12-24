@@ -50,7 +50,9 @@ from ate_env_rl import (
     FailedPreconditionError,
     InvalidArgumentError,
     NotFoundError,
+    PermissionDeniedError,
     Process,
+    RpcError,
     SuspendMode,
     tls_context_from_env,
 )
@@ -109,6 +111,9 @@ _TLS_ENVS = (
 # The ate-env guest's own port in every environment: not a daemon port, and
 # the port proxy refuses it too.
 _GUEST_PORT = 80
+# The codes, besides InvalidArgument, PermissionDenied and NotFound, of a
+# create the server refused, so it made no environment (as integrations/e2b).
+_REFUSED_CODES = frozenset({grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.ALREADY_EXISTS})
 
 # Parking. How long a park may stay mid-transition (SUSPENDING) before the
 # provider stops waiting and leaves it to the control plane, and how often the
@@ -244,6 +249,16 @@ def _require_keys(options: Mapping[str, Any], allowed: frozenset[str], where: st
         raise ValueError(f"{where}: unknown option(s) {unknown}; allowed: {sorted(allowed)}")
 
 
+def _made_nothing(rpc: asyncio.Future[Env]) -> bool:
+    """Whether the create ended with an answer that says no environment was made."""
+    if rpc.cancelled() or rpc.exception() is None:
+        return False
+    e = rpc.exception()
+    if isinstance(e, InvalidArgumentError | PermissionDeniedError | NotFoundError):
+        return True
+    return isinstance(e, RpcError) and e.code in _REFUSED_CODES
+
+
 def _describe(exc: BaseException) -> str:
     """``CODE: details`` for ate_env_rl errors, so messages name the gRPC status."""
     code = getattr(exc, "code", None)
@@ -297,9 +312,12 @@ class ConnectionConfig:
         _require_keys(options, cls._ALLOWED, "sandbox.substrate.connection")
         endpoint_url = options.get("endpoint_url")
         auth_token_file = options.get("auth_token_file")
+        request_timeout_s = float(options.get("request_timeout_s", cls.request_timeout_s))
+        if not request_timeout_s > 0:  # NaN too
+            raise ValueError("sandbox.substrate.connection.request_timeout_s must be > 0")
         return cls(
             api_url=str(options.get("api_url", cls.api_url)).rstrip("/"),
-            request_timeout_s=float(options.get("request_timeout_s", cls.request_timeout_s)),
+            request_timeout_s=request_timeout_s,
             endpoint_url=None if endpoint_url is None else str(endpoint_url).rstrip("/"),
             auth_token_file=None if auth_token_file is None else str(auth_token_file),
         )
@@ -1036,8 +1054,9 @@ class SubstrateSandboxProvider:
         # sandbox is left mid-transition with nothing waiting for it. Loop until
         # any RPC tasks spawned while draining have finished too. The delete of
         # a failed create must finish too, or the environment stays.
+        # asyncio.wait, unlike gather, does not cancel them when aclose() is cancelled.
         while pending := tuple(t for t in self._park_tasks | self._cleanup_tasks if not t.done()):
-            await asyncio.gather(*pending, return_exceptions=True)
+            await asyncio.wait(pending)
         if self._client is not None and self._owns_client:
             await self._client.close()
         if self._file_client is not None:
@@ -1335,6 +1354,8 @@ class SubstrateSandboxProvider:
                 logger.warning(
                     "creating substrate env %s: no answer, it may remain", handle.sandbox_id
                 )
+            elif _made_nothing(rpc):
+                return  # a delete could remove another environment with this ID
         # An error here would replace the error of create().
         try:
             await self.close(handle)

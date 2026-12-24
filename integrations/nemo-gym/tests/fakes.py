@@ -111,6 +111,8 @@ class FakeAteEnv:
     # Holds CreateEnvironment after it made the environment, until the test sets it.
     create_gate: asyncio.Event | None = None
     create_entered: asyncio.Event = field(default_factory=asyncio.Event)
+    # The code CreateEnvironment fails with after it made the environment.
+    create_late_code: grpc.StatusCode | None = None
     _settling: dict[str, tuple[int, int]] = field(default_factory=dict)
     _probes: int = 0
     _seq: int = 0
@@ -169,6 +171,9 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         if s.create_code is not None:
             await context.abort(s.create_code, "create refused")
         if request.id in s.envs:
+            if s.create_gate is not None:
+                s.create_entered.set()
+                await s.create_gate.wait()
             await context.abort(grpc.StatusCode.ALREADY_EXISTS, "exists")
         base = request.template.name or DEFAULT_TEMPLATE
         # Like ate-env-api: an image on the request yields a template derived
@@ -188,6 +193,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         if s.create_gate is not None:
             s.create_entered.set()
             await s.create_gate.wait()
+        if s.create_late_code is not None:
+            await context.abort(s.create_late_code, "create failed late")
         return env_pb2.CreateEnvironmentResponse(environment=s.env_pb(request.id))
 
     async def GetEnvironment(self, request, context):

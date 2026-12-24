@@ -157,7 +157,7 @@ sandbox:
   substrate:
     connection:
       api_url: https://ate-env-api.ate-env.svc:7777  # host:port or http(s):// URL; port-forward for dev
-      request_timeout_s: 30                # deadline per lifecycle RPC (create/get/delete)
+      request_timeout_s: 30                # deadline per lifecycle RPC (create/get/delete), > 0
       # auth_token_file: /var/run/secrets/ate-env/token   # ate-env-api bearer token; see below
     create:
       template: default-template           # ActorTemplate when the spec names none
@@ -262,10 +262,10 @@ Rules the provider keeps:
   API is left to finish, and the new request waits for it, because a sandbox that is still
   `SUSPENDING` cannot be woken.
 - A park runs in its own task; a cancelled caller never cancels the suspend. `aclose()` waits for
-  every park and every delete of a failed create in flight before it closes the client. A cancelled
-  or timed-out `create()` raises only after the delete, which waits for the create RPC and for a
-  park in flight, so it can outlast `request_timeout_s` or the timeout of an `asyncio.wait_for`
-  around it.
+  every park and every delete of a failed create in flight before it closes the client, and a cancel
+  of `aclose()` does not stop those deletes. A cancelled or timed-out `create()` raises only after
+  its cleanup, which waits for the create RPC and for a park in flight, so it can outlast
+  `request_timeout_s` or the timeout of an `asyncio.wait_for` around it.
 - A failed park costs density, not correctness: the sandbox stays running and the next command
   works. A park still mid-transition after 30 s is left to the control plane with a warning, and
   the next idle period retries.

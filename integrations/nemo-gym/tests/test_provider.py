@@ -35,6 +35,7 @@ import subprocess
 import sys
 import time
 import typing
+import uuid
 from pathlib import Path
 
 import grpc
@@ -155,7 +156,8 @@ def test_create_readiness_timeout_cleans_up():
 @pytest.mark.parametrize("step", ["readiness", "seeding", "park"])
 def test_create_cancelled_deletes_env(step, monkeypatch):
     """NG-1, NG-3: a cancelled create waits for the delete of its environment. A
-    second cancel ends the wait but not the delete, and aclose() waits for it."""
+    second cancel ends the wait but not the delete, and aclose() waits for it. A
+    cancel of aclose() does not stop the delete either."""
 
     async def t():
         async with stack(PAUSE) as (provider, fake):
@@ -197,8 +199,11 @@ def test_create_cancelled_deletes_env(step, monkeypatch):
                 closing = asyncio.create_task(provider.aclose())
                 await asyncio.sleep(0.05)
                 assert not closing.done(), "aclose did not wait for the delete"
+                closing.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await closing
                 fake.delete_gate.set()
-                await closing
+                await provider.aclose()
                 assert fake.envs == {}
                 assert provider._parking == {}
             finally:
@@ -210,11 +215,11 @@ def test_create_cancelled_deletes_env(step, monkeypatch):
     run(t())
 
 
-@pytest.mark.parametrize("how", ["cancel", "timeout", "no answer"])
+@pytest.mark.parametrize("how", ["cancel", "timeout", "no answer", "late error"])
 def test_create_interrupted_during_the_rpc_deletes_env(how, caplog):
     """NG-1: a create cancelled or timed out while CreateEnvironment is in flight
-    waits for its answer, then deletes the environment. Without an answer, it
-    logs a warning and deletes anyway."""
+    waits for its answer, then deletes the environment. An error that does not
+    refuse the create, or no answer, which logs a warning, still deletes it."""
 
     async def t():
         async with stack(connection={"request_timeout_s": 0.4}) as (provider, fake):
@@ -223,7 +228,9 @@ def test_create_interrupted_during_the_rpc_deletes_env(how, caplog):
                 task = asyncio.create_task(provider.create(SandboxSpec()))
                 await asyncio.wait_for(fake.create_entered.wait(), timeout=5)
                 assert len(fake.envs) == 1
-                if how == "cancel":
+                if how == "late error":
+                    fake.create_late_code = grpc.StatusCode.INTERNAL
+                if how in ("cancel", "late error"):
                     task.cancel()
 
                 async def until_the_cleanup_starts():  # the cancel or the timeout landed
@@ -236,13 +243,47 @@ def test_create_interrupted_during_the_rpc_deletes_env(how, caplog):
                 assert not fake.deletes, "the delete did not wait for the create"
                 if how != "no answer":
                     fake.create_gate.set()
-                expected = asyncio.CancelledError if how == "cancel" else SandboxCreateError
+                expected = SandboxCreateError if how in ("timeout", "no answer") else asyncio.CancelledError
                 with caplog.at_level(logging.WARNING, logger="nemo_gym_substrate.provider"):
                     with pytest.raises(expected):
                         await asyncio.wait_for(task, timeout=5)
                 assert fake.deletes and fake.envs == {}
                 no_answer = any("no answer, it may remain" in r.message for r in caplog.records)
                 assert no_answer == (how == "no answer")
+            finally:
+                fake.create_gate.set()
+
+    run(t())
+
+
+@pytest.mark.parametrize("how", ["cancel", "timeout"])
+def test_create_interrupted_during_the_rpc_keeps_an_env_it_did_not_make(how, monkeypatch):
+    """NG-1: a create cancelled or timed out during the create RPC deletes nothing
+    when the server then refuses the create, so an environment with that ID stays."""
+
+    async def t():
+        async with stack(connection={"request_timeout_s": 0.4}) as (provider, fake):
+            existing = "gym-0000000000"  # another caller's environment
+            await provider._ate().create(existing)  # noqa: SLF001
+            monkeypatch.setattr(provider_mod.uuid, "uuid4", lambda: uuid.UUID(int=0))
+            fake.create_gate = asyncio.Event()
+            try:
+                task = asyncio.create_task(provider.create(SandboxSpec()))
+                await asyncio.wait_for(fake.create_entered.wait(), timeout=5)
+                if how == "cancel":
+                    task.cancel()
+
+                async def until_the_cleanup_starts():
+                    while not provider._cleanup_tasks:
+                        await asyncio.sleep(0.01)
+
+                await asyncio.wait_for(until_the_cleanup_starts(), timeout=5)
+                fake.create_gate.set()  # ALREADY_EXISTS
+                expected = asyncio.CancelledError if how == "cancel" else SandboxCreateError
+                with pytest.raises(expected):
+                    await asyncio.wait_for(task, timeout=5)
+                assert not fake.deletes
+                assert list(fake.envs) == [existing]
             finally:
                 fake.create_gate.set()
 
@@ -920,6 +961,13 @@ def test_unknown_provider_option_rejected():
 def test_unknown_config_key_rejected():
     with pytest.raises(ValueError, match="unknown option"):
         SubstrateSandboxProvider({"connection": {"api_urll": "typo"}})
+
+
+@pytest.mark.parametrize("value", [0, -1, float("nan")])
+def test_nonpositive_request_timeout_rejected(value):
+    """NG-4: a `request_timeout_s` of 0 or less is refused."""
+    with pytest.raises(ValueError, match="request_timeout_s must be > 0"):
+        SubstrateSandboxProvider({"connection": {"request_timeout_s": value}})
 
 
 def test_create_timeout_on_unreachable_api():
