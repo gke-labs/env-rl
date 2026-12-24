@@ -43,7 +43,7 @@
 # the digest together.
 
 # The interpreter is fetched and verified in a small stage of its own.
-FROM curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93 AS fetch
+FROM curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c AS fetch
 
 ARG TARGETARCH
 ARG PBS_RELEASE=20261013
@@ -63,7 +63,7 @@ RUN case "${TARGETARCH}" in \
     mkdir -p /tmp/oh; \
     tar -xzf "/tmp/${f}" -C /tmp/oh
 
-FROM ghcr.io/astral-sh/uv:0.13.14@sha256:c27ad011934a5ce853963fef628d402706dac38f6621bf9ccdae416e8fb225e8 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 # Debian 13. Its own glibc does not matter: uv selects wheels for the target
 # platform, and the slim image has no compiler, so a native package without a
