@@ -1766,6 +1766,21 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   command's `exec` latency. Probe time is subtracted from the command's timeout budget, and probe
   failures or timeouts are reported through the standard `exec` error telemetry path; production
   (`off`) mode is unchanged (#18).
+- `ate-env-api`: `CreateEnvironment` (with `rootfs_image`), `EnsureImageTemplate`, and `WarmImage`
+  (checked once at entry before its probe rounds) no longer use a derived template found with
+  `delete_time` set in Substrate. They release the per-template lock and wait up to 30 s (within the
+  request deadline) for the template to disappear or be replaced, then create or reuse a live
+  template. If no poll observes it gone or replaced before the 30 s deadline (no new poll is
+  scheduled once 200 ms or less remains, and no read starts at or after the deadline), the call
+  returns `Unavailable` naming the template and creates no actor. Recreating a failed derived
+  template now keeps the old template for cold boots only when `delete_time` is unset. Once
+  `delete_time` is observed on a failed template, recreate bounds its write-lock wait, delete
+  retries, and reads before `NotFound` by the remaining 30 s budget and retries transient delete
+  errors and `Aborted` within it, and a later call resumes a stuck delete after the 10-minute
+  backoff when no environment uses it. For a non-failed template or a persistently refused delete,
+  run `kubectl-ate delete actor-template` to finish it. A `CreateEnvironment` that names a template
+  directly without `rootfs_image` still reads no template
+  (`docs/plans/ate-env-api/acceptance-criteria.md`, `TG-8`, `AE-5`, issue #44).
 - `ate-env-guest`: the stop of a sidecar no longer waits the 5 s grace and then sends `SIGKILL` when
   the only processes left in the sidecar's process group are zombies. On Linux, signal 0 still
   reaches such a group. It exists when the guest is not PID 1 and PID 1 does not reap, as in a
