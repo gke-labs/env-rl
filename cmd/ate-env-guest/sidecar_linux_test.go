@@ -18,6 +18,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -341,7 +342,7 @@ func TestGroupHasLiveMemberInTasks(t *testing.T) {
 			for rel, content := range tc.files {
 				writeFile(t, root, rel, content)
 			}
-			alive, err := groupHasLiveMemberIn(root, pgid)
+			alive, err := groupHasLiveMemberIn(root, pgid, syscall.Getpgid)
 			if alive != tc.wantAlive {
 				t.Errorf("alive = %v, want %v (err: %v)", alive, tc.wantAlive, err)
 			}
@@ -353,6 +354,106 @@ func TestGroupHasLiveMemberInTasks(t *testing.T) {
 				t.Errorf("err = %v, want error containing %q", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// An unreadable PID outside the target group (for example another user's
+// process under hidepid=1) is skipped, so a zombie-only group still reports
+// dead. An unreadable PID in the target group still fails alive, and an
+// unreadable group's own entry falls back to signal 0 only when getpgid shows
+// it is gone or outside the group.
+func TestGroupHasLiveMemberInSkipsUnreadablePids(t *testing.T) {
+	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pgid := cmd.Process.Pid
+	defer cmd.Wait()
+	waitProcState(t, pgid, 'Z')
+
+	root := t.TempDir()
+	writeStat := func(rel, content string, mode os.FileMode) {
+		t.Helper()
+		full := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(full, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	statLine := func(tid int, state byte, grp int) string {
+		return fmt.Sprintf("%d (worker) %c 1 %d %d 0 -1 0\n", tid, state, grp, grp)
+	}
+	pid := strconv.Itoa(pgid)
+	ownStat := filepath.Join(pid, "stat")
+	writeStat(ownStat, statLine(pgid, 'Z', pgid), 0o644)
+	writeStat(filepath.Join(pid, "task", pid, "stat"), statLine(pgid, 'Z', pgid), 0o644)
+	foreignPID := os.Getpid()
+	foreignStat := filepath.Join(strconv.Itoa(foreignPID), "stat")
+	writeStat(foreignStat, fmt.Sprintf("%d (other) S 1 1 1\n", foreignPID), 0o000)
+	if _, err := os.ReadFile(filepath.Join(root, foreignStat)); !errors.Is(err, os.ErrPermission) {
+		t.Skipf("cannot make a stat file unreadable here: %v", err)
+	}
+
+	alive, err := groupHasLiveMemberIn(root, pgid, syscall.Getpgid)
+	if err != nil || alive {
+		t.Fatalf("groupHasLiveMemberIn = alive %v, err %v; want false, nil", alive, err)
+	}
+
+	cases := []struct {
+		name      string
+		getpgid   func(int) (int, error)
+		wantAlive bool
+		wantErr   bool
+	}{
+		{
+			name:      "unreadable member of target group fails alive",
+			getpgid:   func(int) (int, error) { return pgid, nil },
+			wantAlive: true,
+			wantErr:   true,
+		},
+		{
+			name:      "getpgid permission error fails alive",
+			getpgid:   func(int) (int, error) { return 0, syscall.EPERM },
+			wantAlive: true,
+			wantErr:   true,
+		},
+		{
+			name:    "getpgid ESRCH skips gone process",
+			getpgid: func(int) (int, error) { return 0, syscall.ESRCH },
+		},
+		{
+			name:    "getpgid other group skips process",
+			getpgid: func(int) (int, error) { return pgid + 1, nil },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			alive, err := groupHasLiveMemberIn(root, pgid, tc.getpgid)
+			if alive != tc.wantAlive {
+				t.Errorf("alive = %v, want %v (err: %v)", alive, tc.wantAlive, err)
+			}
+			if tc.wantErr {
+				if !errors.Is(err, os.ErrPermission) {
+					t.Errorf("err = %v, want os.ErrPermission", err)
+				}
+			} else if err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+		})
+	}
+
+	if err := os.Chmod(filepath.Join(root, ownStat), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	alive, err = groupHasLiveMemberIn(root, pgid, syscall.Getpgid)
+	if !alive || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("groupHasLiveMemberIn with hidden own group = alive %v, err %v; want true, os.ErrPermission", alive, err)
 	}
 }
 
@@ -412,7 +513,7 @@ func TestStopGroupLogsScanErrorOnce(t *testing.T) {
 	calls := 0
 	check := func(pgid int) (bool, error) {
 		calls++
-		return groupHasLiveMemberIn(missing, pgid)
+		return groupHasLiveMemberIn(missing, pgid, syscall.Getpgid)
 	}
 	var lines []string
 	stopGroupWith("sh", pid, 80*time.Millisecond, check, func(format string, args ...any) {

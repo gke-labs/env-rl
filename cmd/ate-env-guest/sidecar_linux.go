@@ -37,26 +37,43 @@ import (
 // A thread-group leader whose main thread exited (for example with
 // pthread_exit) reports state Z while other threads in the process still run,
 // so a dead leader also has its /proc/<pid>/task entries scanned. A member or
-// task that disappears during the scan is treated as gone. When /proc cannot
-// be read, or shows no confirmed member of a group that signal 0 still
-// reaches, the result is true: the scan must not report a group dead that may
-// be alive.
+// task that disappears during the scan is treated as gone. An unreadable
+// process (for example another user's process under hidepid=1) is skipped only
+// when getpgid shows it is gone or in another process group; an unreadable
+// member of pgid fails alive. When /proc cannot be read, or shows no confirmed
+// member of a group that signal 0 still reaches, the result is true: the scan
+// must not report a group dead that may be alive.
 func groupHasLiveMember(pgid int) (bool, error) {
-	return groupHasLiveMemberIn("/proc", pgid)
+	return groupHasLiveMemberIn("/proc", pgid, syscall.Getpgid)
 }
 
-func groupHasLiveMemberIn(procRoot string, pgid int) (bool, error) {
+func groupHasLiveMemberIn(procRoot string, pgid int, getpgid func(int) (int, error)) (bool, error) {
 	names, err := readDirNames(procRoot)
 	if err != nil {
 		return true, err
 	}
 	members := 0
 	for _, name := range names {
-		if pid, err := strconv.Atoi(name); err != nil || pid <= 0 {
+		pid, err := strconv.Atoi(name)
+		if err != nil || pid <= 0 {
 			continue // not a process directory
 		}
 		procDir := filepath.Join(procRoot, name)
 		state, pgrp, ok, err := readProcStat(filepath.Join(procDir, "stat"))
+		if errors.Is(err, os.ErrPermission) {
+			// Linux hidepid=1 returns EPERM and chmod or an LSM can return
+			// EACCES, so os.ErrPermission must cover both. getpgid ignores
+			// hidepid and PR_SET_DUMPABLE, so skip only a PID that is gone or
+			// provably outside pgid.
+			gotPgid, pgidErr := getpgid(pid)
+			if isProcGone(pgidErr) {
+				continue
+			}
+			if pgidErr != nil || gotPgid == pgid {
+				return true, err
+			}
+			continue
+		}
 		if err != nil {
 			return true, err
 		}
