@@ -73,6 +73,7 @@ type fakeProcesses struct {
 	polls      map[string]int
 	exited     map[string]bool
 	killed     []string
+	startReqs  []*ateenvv1alpha.StartProcessRequest
 	outputReqs []*ateenvv1alpha.StreamProcessOutputRequest
 
 	// script, when set, answers each StreamProcessOutput with its next
@@ -297,7 +298,7 @@ func waitCh(ctx context.Context, ch <-chan struct{}) error {
 	}
 }
 
-func (f *fakeProcesses) StartProcess(ctx context.Context, _ *ateenvv1alpha.StartProcessRequest) (*ateenvv1alpha.Process, error) {
+func (f *fakeProcesses) StartProcess(ctx context.Context, req *ateenvv1alpha.StartProcessRequest) (*ateenvv1alpha.Process, error) {
 	if f.startEntered != nil {
 		f.startEntered <- struct{}{}
 		<-ctx.Done()
@@ -305,6 +306,7 @@ func (f *fakeProcesses) StartProcess(ctx context.Context, _ *ateenvv1alpha.Start
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.startReqs = append(f.startReqs, req)
 	f.nextID++
 	id := fmt.Sprintf("p%d", f.nextID)
 	if f.exitAtStart {
@@ -1024,6 +1026,32 @@ func TestRunTimedOutGuestField(t *testing.T) {
 				}
 				if res.ExitCode != 137 || res.TimedOut != tc.want {
 					t.Errorf("Run = exit %d, TimedOut %v; want exit 137, TimedOut %v", res.ExitCode, res.TimedOut, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestRunWaitForOutputEOF(t *testing.T) {
+	for _, poll := range []bool{false, true} {
+		for _, want := range []bool{false, true} {
+			t.Run(fmt.Sprintf("poll=%v/wait=%v", poll, want), func(t *testing.T) {
+				f := &fakeProcesses{pollsUntilExit: 1, exitAtStart: !poll}
+				e := newFakeProcessEnv(t, f)
+				if _, err := e.Run(t.Context(), env.ShellRequest{
+					Command:          "echo ok",
+					Poll:             poll,
+					WaitForOutputEOF: want,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				if len(f.startReqs) != 1 {
+					t.Fatalf("startReqs = %d, want 1", len(f.startReqs))
+				}
+				if got := f.startReqs[0].GetWaitForOutputEof(); got != want {
+					t.Errorf("StartProcessRequest.WaitForOutputEof = %v, want %v", got, want)
 				}
 			})
 		}

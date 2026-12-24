@@ -32,6 +32,9 @@ import (
 	"time"
 
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // lockedBuffer is a bytes.Buffer that a copier and a test share.
@@ -1201,5 +1204,211 @@ func TestWF27OutputExitGraceDefaultAndRange(t *testing.T) {
 		t.Error("NewTracker took a negative OutputExitGrace")
 	} else if !strings.Contains(err.Error(), "OutputExitGrace") {
 		t.Errorf("NewTracker with a negative OutputExitGrace: %v, want an error that names the field", err)
+	}
+}
+
+// TestWF28WaitForOutputEOFKeepsSlowChildOutput checks WF-28: when
+// WaitForOutputEOF is true, a command whose child holds stdout/stderr open
+// past OutputExitGrace waits until the child closes them, captures complete
+// output on both streams without waiting for the full timeout, and triggers
+// no OnOutputDetached callback or log line.
+func TestWF28WaitForOutputEOFKeepsSlowChildOutput(t *testing.T) {
+	for want, command := range slowChildCommands(t, "0.6") {
+		logs := captureLog(t)
+		var got detachRecorder
+		cfg := DefaultConfig(t.TempDir())
+		cfg.OutputExitGrace = 50 * time.Millisecond
+		cfg.OnOutputDetached = got.add
+		tracker, err := NewTracker(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tracker.Close)
+
+		started := time.Now()
+		proc, err := tracker.Start(StartOptions{
+			Command:          command,
+			Timeout:          20 * time.Second,
+			WaitForOutputEOF: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-proc.Done():
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%q: exit was not recorded within 10s", command)
+		}
+		elapsed := time.Since(started)
+		if elapsed > 10*time.Second {
+			t.Errorf("%q: waited %v, expected return once child closed output", command, elapsed)
+		}
+		out, err := os.ReadFile(proc.StdoutPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p := proc.ToProto(); p.GetExitCode() != 0 || string(out) != want {
+			t.Errorf("%q: exit_code %d, stdout %q after %v; want 0 and %q", command, p.GetExitCode(), out, elapsed, want)
+		}
+		if reasons := got.get(); len(reasons) != 0 {
+			t.Errorf("%q: OnOutputDetached got %q, want no call", command, reasons)
+		}
+		if lines := linesWith(logs.String(), proc.ProcessID); len(lines) != 0 {
+			t.Errorf("%q: log has unexpected lines:\n%s", command, strings.Join(lines, "\n"))
+		}
+	}
+}
+
+// TestWF28WaitForOutputEOFBoundedByTimeout checks WF-28: when a descendant
+// holds stdout/stderr open past the command's timeout, WaitForOutputEOF keeps
+// the concurrency slot until the timeout expires, then drains and detaches
+// the open streams, releases the slot, and records the exit.
+func TestWF28WaitForOutputEOFBoundedByTimeout(t *testing.T) {
+	logs := captureLog(t)
+	var got detachRecorder
+	cfg := DefaultConfig(t.TempDir())
+	cfg.MaxConcurrentProcesses = 1
+	cfg.OutputExitGrace = 50 * time.Millisecond
+	cfg.OnOutputDetached = got.add
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+
+	started := time.Now()
+	proc, err := tracker.Start(StartOptions{
+		Command:          []string{"sh", "-c", "echo before; (sleep 30) &"},
+		Timeout:          500 * time.Millisecond,
+		WaitForOutputEOF: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// After the main shell exits (well before 500 ms), the slot stays held
+	// while waiting for output EOF.
+	time.Sleep(150 * time.Millisecond)
+	if _, err := tracker.Start(StartOptions{Command: []string{"true"}}); !errors.Is(err, ErrTooManyProcesses) {
+		t.Fatalf("second Start during WaitForOutputEOF wait = %v, want ErrTooManyProcesses", err)
+	}
+
+	select {
+	case <-proc.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("exit was not recorded after timeout expired")
+	}
+	elapsed := time.Since(started)
+	if elapsed < 400*time.Millisecond {
+		t.Errorf("exited after %v, expected wait until ~500ms timeout", elapsed)
+	}
+
+	out, err := os.ReadFile(proc.StdoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "before\n" {
+		t.Errorf("stdout = %q, want %q", out, "before\n")
+	}
+	if p := proc.ToProto(); p.GetExitCode() != 0 {
+		t.Errorf("exit_code = %d, want 0", p.GetExitCode())
+	}
+	if reasons := got.get(); !slices.Equal(reasons, []string{OutputDetachGrace, OutputDetachGrace}) {
+		t.Errorf("OnOutputDetached = %q, want [%s %s]", reasons, OutputDetachGrace, OutputDetachGrace)
+	}
+	if lines := linesWith(logs.String(), "process "+proc.ProcessID+":", "command timeout expired"); len(lines) != 2 {
+		t.Errorf("want 2 timeout-detach log lines, got %d:\n%s", len(lines), logs.String())
+	}
+
+	// Slot must now be free.
+	next, err := tracker.Start(StartOptions{Command: []string{"true"}})
+	if err != nil {
+		t.Fatalf("Start after timeout-bounded WaitForOutputEOF failed: %v", err)
+	}
+	<-next.Done()
+}
+
+// TestWF28WaitForOutputEOFDefaultPreservesGrace checks that leaving
+// WaitForOutputEOF false preserves WF-22's output grace behavior.
+func TestWF28WaitForOutputEOFDefaultPreservesGrace(t *testing.T) {
+	var got detachRecorder
+	cfg := DefaultConfig(t.TempDir())
+	cfg.OutputExitGrace = 50 * time.Millisecond
+	cfg.OnOutputDetached = got.add
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+
+	started := time.Now()
+	proc, err := tracker.Start(StartOptions{
+		Command: []string{"sh", "-c", "(sleep 30) &"},
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-proc.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("default WaitForOutputEOF=false did not exit at OutputExitGrace")
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Errorf("exited after %v with 50ms grace, expected prompt exit", elapsed)
+	}
+	if reasons := got.get(); !slices.Equal(reasons, []string{OutputDetachGrace, OutputDetachGrace}) {
+		t.Errorf("OnOutputDetached = %q, want [%s %s]", reasons, OutputDetachGrace, OutputDetachGrace)
+	}
+}
+
+// TestWF28WaitForOutputEOFViaService checks StartProcessRequest.wait_for_output_eof
+// end-to-end through Service.StartProcess and verifies idempotency rejects
+// reusing a request_id with a different wait_for_output_eof value.
+func TestWF28WaitForOutputEOFViaService(t *testing.T) {
+	cfg := DefaultConfig(t.TempDir())
+	cfg.OutputExitGrace = 50 * time.Millisecond
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+	svc := NewService(tracker)
+
+	ctx := t.Context()
+	proc, err := svc.StartProcess(ctx, &ateenvv1alpha.StartProcessRequest{
+		Command:          []string{"sh", "-c", "(sleep 0.3; printf 'from-child\\n') &"},
+		Timeout:          durationpb.New(5 * time.Second),
+		RequestId:        "wf28-req-1",
+		WaitForOutputEof: true,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	state, err := tracker.Get(proc.GetProcessId())
+	if err != nil {
+		t.Fatalf("tracker.Get: %v", err)
+	}
+	select {
+	case <-state.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("process did not finish")
+	}
+	out, err := os.ReadFile(state.StdoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "from-child\n" {
+		t.Errorf("stdout = %q, want %q", out, "from-child\n")
+	}
+
+	// Reusing the same request_id with a different wait_for_output_eof must fail.
+	_, err = svc.StartProcess(ctx, &ateenvv1alpha.StartProcessRequest{
+		Command:          []string{"sh", "-c", "(sleep 0.3; printf 'from-child\\n') &"},
+		Timeout:          durationpb.New(5 * time.Second),
+		RequestId:        "wf28-req-1",
+		WaitForOutputEof: false,
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Errorf("reused request_id with different wait_for_output_eof = %v, want InvalidArgument", err)
 	}
 }

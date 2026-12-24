@@ -40,7 +40,12 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   (`#43`). After `cmd.Wait`, `reap` waits up to the output grace (`TrackerConfig.OutputExitGrace`,
   250 ms by default, `ate-env-guest --output-exit-grace`, `WF-27`) for the pipes to reach end of
   file, so that output a short-lived child still carries (the reader of `exec > >(tee log)`) is in
-  the spool. It then drains what the pipes hold (`outputCopier.drain`) and detaches the copiers
+  the spool. When the caller sets `StartProcessRequest.wait_for_output_eof` (`WF-28`, `#301`),
+  `reap` instead waits until stdout and stderr reach end of file, bounded by the command's
+  effective timeout (`StartProcessRequest.timeout`, or `DefaultProcessTimeout` when zero); while
+  waiting, the process keeps its concurrency slot and a background child holding stdout or stderr
+  keeps the command from returning until it closes them or the timeout expires. It then drains what
+  the pipes hold (`outputCopier.drain`) and detaches the copiers
   (`outputCopier.detach`), and only then records the exit: the spool does not change once the exit
   is observable, which `StreamProcessOutput` relies on when it reads an exited process to the end.
   `detach` tells `reap` whether the copy had reached end of file (`done` closes before `drained`, so

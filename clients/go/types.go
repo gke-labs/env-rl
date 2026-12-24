@@ -56,6 +56,15 @@ type ShellRequest struct {
 	// Python client's exec(..., phase=...). "grade" also records the Run
 	// in ate_env_client_grade_seconds; other values record nothing more.
 	Phase string `json:"phase,omitempty"`
+
+	// WaitForOutputEOF asks the guest to wait until stdout and stderr reach
+	// end of file before reporting the process as exited, instead of stopping
+	// after the guest's output exit grace (250 ms by default). Bounded by
+	// Timeout (or the guest's default process timeout). While waiting, the
+	// process keeps its concurrency slot, and a background service that holds
+	// stdout or stderr open keeps Run from returning until it closes them or
+	// Timeout expires.
+	WaitForOutputEOF bool `json:"wait_for_output_eof,omitempty"`
 }
 
 // ShellResponse is the outcome of a ShellRequest.

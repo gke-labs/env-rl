@@ -258,6 +258,48 @@ async def test_shell_empty_output(fake_stack):
     assert result == ShellResult(stdout="", stderr="", exit_code=0)
 
 
+async def test_wait_for_output_eof(fake_stack):
+    """WF-28: wait_for_output_eof defaults to False and forwards True across Env, runtime, and handle."""
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.runtime.substrate_env_client import SubstrateEnvClientRuntime
+
+    client, fakes = fake_stack
+    env = client.env("dev1")
+
+    proc_default = await env.start_process(["echo", "a"])
+    assert fakes.processes.procs[proc_default.id].wait_for_output_eof is False
+
+    proc_eof = await env.start_process(["echo", "b"], wait_for_output_eof=True)
+    assert fakes.processes.procs[proc_eof.id].wait_for_output_eof is True
+
+    await env.shell("echo c")
+    assert fakes.processes.procs["proc-3"].wait_for_output_eof is False
+
+    await env.shell("echo d", wait_for_output_eof=True)
+    assert fakes.processes.procs["proc-4"].wait_for_output_eof is True
+
+    rt = SubstrateEnvClientRuntime(env=env, env_id="dev1")
+    handle = SandboxHandle(
+        sandbox_id="dev1",
+        endpoint=None,
+        task=None,
+        run_id="test-wf28",
+        backend=None,
+        runtime=rt,
+    )
+    try:
+        await handle.exec_async("echo e", wait_for_output_eof=True)
+        assert fakes.processes.procs["proc-5"].wait_for_output_eof is True
+
+        await handle.exec_async(["echo", "f"], wait_for_output_eof=True)
+        assert fakes.processes.procs["proc-6"].wait_for_output_eof is True
+
+        await handle.exec_async("echo g")
+        assert fakes.processes.procs["proc-7"].wait_for_output_eof is False
+    finally:
+        await rt.close_async()
+
+
 async def test_shell_invalid_utf8_replaced(fake_stack):
     client, fakes = fake_stack
     env = client.env("dev1")

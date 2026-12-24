@@ -240,10 +240,11 @@ func (e *Env) Run(ctx context.Context, req ShellRequest) (resp *ShellResponse, e
 		endSpan(span, err)
 	}()
 	start := &ateenvv1alpha.StartProcessRequest{
-		Command: []string{"sh", "-c", req.Command},
-		Cwd:     req.Cwd,
-		Env:     req.Env,
-		Stdin:   req.Stdin != nil,
+		Command:          []string{"sh", "-c", req.Command},
+		Cwd:              req.Cwd,
+		Env:              req.Env,
+		Stdin:            req.Stdin != nil,
+		WaitForOutputEof: req.WaitForOutputEOF,
 	}
 	if req.Timeout > 0 {
 		start.Timeout = durationpb.New(req.Timeout)

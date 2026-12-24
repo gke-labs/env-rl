@@ -165,6 +165,14 @@ type StartOptions struct {
 	// merges stdout/stderr onto stdout (exempt from MaxLogBytes), and enables
 	// stdin and Resize.
 	TTY *TTYOptions
+	// WaitForOutputEOF, when true on a non-PTY process, waits until stdout and
+	// stderr have reached end of file before recording the process as exited
+	// instead of stopping after OutputExitGrace. Bounded by the process's
+	// effective timeout (Timeout, or DefaultProcessTimeout when zero); while
+	// waiting, the process keeps its concurrency slot and a background child
+	// holding stdout or stderr open delays the exit until it closes them or
+	// the timeout expires.
+	WaitForOutputEOF bool
 }
 
 // ProcessState tracks the execution state and I/O handles of a process.
@@ -574,7 +582,9 @@ func (t *Tracker) Start(opts StartOptions) (*ProcessState, error) {
 	if timeout <= 0 {
 		timeout = t.config.DefaultProcessTimeout
 	}
+	var outputDeadline time.Time
 	if timeout > 0 {
+		outputDeadline = state.StartedAt.Add(timeout)
 		state.timer = time.AfterFunc(timeout, func() {
 			state.timedOut.Store(true)
 			_ = t.Signal(context.Background(), processID, syscall.SIGKILL)
@@ -585,7 +595,7 @@ func (t *Tracker) Start(opts StartOptions) (*ProcessState, error) {
 	t.processes[processID] = state
 	t.mu.Unlock()
 
-	go t.reap(state, cmd, stdoutFile, stderrFile, copiers)
+	go t.reap(state, cmd, stdoutFile, stderrFile, copiers, opts.WaitForOutputEOF, outputDeadline)
 	return state, nil
 }
 
@@ -609,11 +619,13 @@ func copyPTY(ptmx *os.File, dst io.Writer, done chan<- struct{}) {
 // releases its concurrency slot, records its exit and syncs the spool.
 //
 // The exit waits for a descendant that still holds the output for
-// outputGrace at most, and not for the spool sync (#43). What such a
-// descendant writes after that is dropped, as it is for a PTY: the spool
-// does not change once the exit is recorded. reap reports each stream that
-// it leaves before its end of file (reportOutputDetached).
-func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFile *os.File, copiers []*outputCopier) {
+// outputGrace at most (or until outputDeadline when waitForOutputEOF is true,
+// unbounded only when both Timeout and DefaultProcessTimeout are zero), and
+// not for the spool sync (#43, #301). What such a descendant writes after
+// that is dropped, as it is for a PTY: the spool does not change once the
+// exit is recorded. reap reports each stream that it leaves before its end
+// of file (reportOutputDetached).
+func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFile *os.File, copiers []*outputCopier, waitForOutputEOF bool, outputDeadline time.Time) {
 	// Wait returns once the process is reaped: the output goes through the
 	// tracker's own pipes or a PTY, so os/exec has no copier to wait for.
 	// Wait also closes the stdin pipe, if any.
@@ -647,15 +659,33 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 	if len(copiers) > 0 {
 		// Output of the process can still be on its way through a child
 		// that ends right after it: the reader of a process substitution
-		// (exec > >(tee log) 2>&1) writes what the process wrote. Give the
-		// pipes outputGrace to reach end of file, which they do at once
-		// when no descendant holds them. A descendant that lives longer
-		// does not delay the exit past the grace.
-		grace, cancel := context.WithTimeout(context.Background(), t.outputGrace)
+		// (exec > >(tee log) 2>&1) writes what the process wrote. By default,
+		// give the pipes outputGrace to reach end of file, which they do at
+		// once when no descendant holds them; a descendant that lives longer
+		// does not delay the exit past the grace. When waitForOutputEOF is
+		// true, wait until both pipes reach end of file, bounded by
+		// outputDeadline when a process timeout is in effect (#301).
+		var (
+			waitCtx context.Context
+			cancel  context.CancelFunc
+		)
+		if waitForOutputEOF {
+			if !outputDeadline.IsZero() {
+				remaining := time.Until(outputDeadline)
+				if remaining < 0 {
+					remaining = 0
+				}
+				waitCtx, cancel = context.WithTimeout(context.Background(), remaining)
+			} else {
+				waitCtx, cancel = context.Background(), func() {}
+			}
+		} else {
+			waitCtx, cancel = context.WithTimeout(context.Background(), t.outputGrace)
+		}
 		for _, c := range copiers {
 			select {
 			case <-c.done:
-			case <-grace.Done():
+			case <-waitCtx.Done():
 			}
 		}
 		cancel()
@@ -669,7 +699,7 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 		streams := [...]string{"stdout", "stderr"} // the order of copiers in Start
 		for i, c := range copiers {
 			if reason := c.detach(); reason != "" {
-				t.reportOutputDetached(state.ProcessID, streams[i], reason)
+				t.reportOutputDetachedAt(state.ProcessID, streams[i], reason, waitForOutputEOF)
 			}
 		}
 	}
@@ -723,13 +753,22 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 // process ID, the stream, the reason, and the grace or the limit. It has no
 // command line and no output.
 func (t *Tracker) reportOutputDetached(processID, stream, reason string) {
+	t.reportOutputDetachedAt(processID, stream, reason, false)
+}
+
+func (t *Tracker) reportOutputDetachedAt(processID, stream, reason string, waitForOutputEOF bool) {
 	switch reason {
 	case OutputDetachDrainLimit:
 		log.Printf("guest/process: process %s: the drain of %s at the exit stopped at its limit of %d bytes (reason %s); the guest drops what the pipe still holds and what is written to it later",
 			processID, stream, outputDrainLimit, reason)
 	default:
-		log.Printf("guest/process: process %s: %s was still open at the end of the output grace of %v (reason %s); the guest drops what is written to it later",
-			processID, stream, t.outputGrace, reason)
+		if waitForOutputEOF {
+			log.Printf("guest/process: process %s: %s was still open when the command timeout expired while waiting for output EOF (reason %s); the guest drops what is written to it later",
+				processID, stream, reason)
+		} else {
+			log.Printf("guest/process: process %s: %s was still open at the end of the output grace of %v (reason %s); the guest drops what is written to it later",
+				processID, stream, t.outputGrace, reason)
+		}
 	}
 	if t.config.OnOutputDetached != nil {
 		t.config.OnOutputDetached(reason)

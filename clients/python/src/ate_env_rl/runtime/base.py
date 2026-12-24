@@ -47,7 +47,8 @@ class RuntimeGuestHook(ABC):
 
     @abstractmethod
     def exec(self, command: str | list[str], cwd: str = "",
-             env: dict[str, str] | None = None, timeout_s: float = 120.0) -> ExecResult:
+             env: dict[str, str] | None = None, timeout_s: float = 120.0,
+             *, wait_for_output_eof: bool = False) -> ExecResult:
         """Execute command inside the guest container/actor.
 
         Returns an ExecResult only if the guest ran the command and it either
@@ -70,9 +71,19 @@ class RuntimeGuestHook(ABC):
         """Read binary file content from the guest filesystem."""
 
     async def exec_async(self, command: str | list[str], cwd: str = "",
-                         env: dict[str, str] | None = None, timeout_s: float = 120.0) -> ExecResult:
+                         env: dict[str, str] | None = None, timeout_s: float = 120.0,
+                         *, wait_for_output_eof: bool = False) -> ExecResult:
         """Asynchronously execute command inside the guest container/actor."""
         import asyncio
+        if wait_for_output_eof:
+            return await asyncio.to_thread(
+                self.exec,
+                command,
+                cwd=cwd,
+                env=env,
+                timeout_s=timeout_s,
+                wait_for_output_eof=True,
+            )
         return await asyncio.to_thread(self.exec, command, cwd=cwd, env=env, timeout_s=timeout_s)
 
     async def write_file_async(self, path: str, content: bytes | str) -> None:

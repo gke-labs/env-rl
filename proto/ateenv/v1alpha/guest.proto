@@ -211,6 +211,17 @@ message StartProcessRequest {
   // With -reactive-wake enabled, ate-env-api clears request_id when forwarding
   // to a guest whose start-request-id capability has not been observed.
   string request_id = 7;
+  // If true, wait until stdout and stderr have reached end of file before
+  // reporting the process as exited, instead of stopping after the guest's
+  // output exit grace (250 ms by default). Bounded by the command's timeout
+  // (or the guest's default process timeout when timeout is unset or zero);
+  // if that timeout expires while a descendant still holds stdout or stderr
+  // open, the guest drains buffered bytes, detaches the open streams, and
+  // reports the exit. Has no effect on PTY processes. While waiting, the
+  // process keeps its concurrency slot, and a background service that holds
+  // stdout or stderr open keeps the command from returning until it closes
+  // them or the timeout expires.
+  bool wait_for_output_eof = 8;
 }
 
 // Request to get a Process.

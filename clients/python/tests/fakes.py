@@ -1046,6 +1046,7 @@ class FakeProc:
     cwd: str = ""
     env: dict[str, str] = field(default_factory=dict)
     stdin: bool = False
+    wait_for_output_eof: bool = False
     timeout_seconds: float | None = None
     stdin_data: bytearray = field(default_factory=bytearray)
     stdin_closed: bool = False
@@ -1122,6 +1123,7 @@ class FakeProcessService(guest_pb2_grpc.ProcessServiceServicer):
         proc.cwd = request.cwd
         proc.env = dict(request.env)
         proc.stdin = request.stdin
+        proc.wait_for_output_eof = request.wait_for_output_eof
         if request.HasField("timeout"):
             proc.timeout_seconds = request.timeout.ToTimedelta().total_seconds()
         self._counter += 1
