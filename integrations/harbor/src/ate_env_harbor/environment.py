@@ -34,6 +34,8 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
+import signal
 import stat
 import tarfile
 import time
@@ -110,7 +112,19 @@ VERIFIER_RECORD_FORMAT = "ate_env.verifier.{step}.json"
 # The same variables the ate-env CLI reads, plus one for the image registry.
 API_ENV = "SUBSTRATE_ENV_API"
 TOKEN_ENV = "SUBSTRATE_ENV_AUTH_TOKEN"
+_TOKEN_FILE_ENV = "SUBSTRATE_ENV_AUTH_TOKEN_FILE"
 REGISTRY_ENV = "SUBSTRATE_ENV_HARBOR_REGISTRY"
+_CLI_BIN = "ate-env"
+_CLI_RELEASES_URL = "https://github.com/gke-labs/env-rl/releases"
+# Inner script of the CLI's default attach command (defaultAttachShellScript in
+# cmd/ate-env/attach.go, AT-15 and AT-42). Pinned by
+# test_attach_default_command_matches_the_cli.
+_DEFAULT_ATTACH_SHELL_SCRIPT = (
+    "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"
+)
+# Bound on waiting for ate-env to exit after SIGTERM when attach() is cancelled.
+# The CLI restores the terminal and waits up to 5 s for SIGHUP (AT-26, AT-37).
+_ATTACH_TERMINATE_TIMEOUT = 10.0
 # The probe that learns which user the image runs as; the test fakes answer it.
 WHOAMI_COMMAND = "id -un"
 # Login shells source /etc/profile, which overwrites PATH on Debian, Ubuntu and
@@ -203,7 +217,9 @@ class AteEnvEnvironment(BaseEnvironment):
     - ``api_url``: ate-env-api endpoint; default ``$SUBSTRATE_ENV_API`` (the
       variable the ``ate-env`` CLI reads), else ``127.0.0.1:7777``.
     - ``api_token``: caller token; default ``$SUBSTRATE_ENV_AUTH_TOKEN``. Sent as
-      gRPC metadata only, never written to trial artifacts.
+      gRPC metadata and passed to the ``ate-env`` child of ``attach()`` in
+      ``SUBSTRATE_ENV_AUTH_TOKEN``. Never written to the provider's record file
+      (Harbor records ``--ek`` kwargs in ``result.json``).
     - ``atespace``: atespace of the environments; default ``ate-env``.
     - ``template``: base template when the task sets no resources, or as the
       fallback under the ``auto`` policy; default ``default-template``.
@@ -936,11 +952,98 @@ class AteEnvEnvironment(BaseEnvironment):
             raise mapped from exc
 
     async def attach(self) -> None:
-        raise RuntimeError(
-            "attach is not supported on ate-env; use: "
-            f"ate-env {self._env_id} shell --api {self._api_url} --atespace {self._atespace} "
-            "'<command>'"
-        )
+        """Open an interactive shell through ``ate-env <id> attach`` (AT-29 to AT-32, AT-42).
+
+        Runs the CLI as a child process inheriting stdin, stdout and stderr,
+        waits for it, and returns for any exit code so Harbor's ``finally``
+        still runs ``stop(delete=True)``. Passes ``--cwd`` with the same
+        default working directory as ``exec()``, and with ``tool_paths`` passes
+        ``-- /bin/sh -c`` with the tool paths prepended to the CLI's default
+        shell script. The shell runs as the guest user without switching to
+        ``default_user``.
+
+        When the provider holds a token, the child receives a copy of
+        ``os.environ`` with ``SUBSTRATE_ENV_AUTH_TOKEN`` set to it and
+        ``SUBSTRATE_ENV_AUTH_TOKEN_FILE`` removed. Without a token, the child
+        receives an unchanged copy of ``os.environ``.
+
+        Ignores ``SIGINT`` and ``SIGHUP`` via ``signal.signal`` while the child
+        runs and restores the previous handlers on return or error (using
+        ``SIG_DFL`` when a previous handler was installed outside Python and
+        returned ``None``). Requires Unix (Linux or macOS) and the main thread.
+        Run only one ``attach()`` at a time per process, because it shares
+        stdio and process-wide signal handlers. On cancellation, sends
+        ``SIGTERM`` to a running child and waits up to 10 seconds. If the child
+        is still running after 10 seconds or a second cancellation arrives,
+        sends ``SIGKILL`` and waits before restoring the handlers and
+        re-raising ``asyncio.CancelledError``.
+
+        Raises ``RuntimeError`` before ``start`` or after ``stop``, and
+        ``NotImplementedError`` naming the release download URL when
+        ``ate-env`` is absent from ``PATH``. Propagates ``ValueError`` from
+        ``signal.signal`` when called off the main thread, and ``OSError`` from
+        ``signal.signal``, spawning, or signalling the child.
+        """
+        self._require_started()
+        cli = shutil.which(_CLI_BIN)
+        if cli is None:
+            raise NotImplementedError(
+                f"attach needs the {_CLI_BIN} CLI on PATH. "
+                f"Download a release binary from {_CLI_RELEASES_URL} "
+                "(or build it from a checkout with `make build-cli`)."
+            )
+        argv = [
+            cli,
+            self._env_id,
+            "attach",
+            "--api",
+            self._api_url,
+            "--atespace",
+            self._atespace,
+        ]
+        workdir = self._effective_workdir()
+        if workdir:
+            argv.extend(["--cwd", workdir])
+        if self._tool_paths:
+            argv.extend(["--", "/bin/sh", "-c", self._tooled(_DEFAULT_ATTACH_SHELL_SCRIPT)])
+
+        child_env = os.environ.copy()
+        if self._api_token:
+            child_env[TOKEN_ENV] = self._api_token
+            child_env.pop(_TOKEN_FILE_ENV, None)
+
+        # Install SIG_IGN before spawning so a signal cannot kill Harbor before
+        # wait() and a failed install spawns no child. The Go CLI's
+        # signal.Notify overrides the inherited SIG_IGN once it starts; a
+        # signal arriving before signal.Notify is ignored, and wrapper scripts
+        # inherit SIG_IGN.
+        with contextlib.ExitStack() as stack:
+            for sig in (signal.SIGINT, signal.SIGHUP):
+                prev = signal.signal(sig, signal.SIG_IGN)
+                stack.callback(signal.signal, sig, signal.SIG_DFL if prev is None else prev)
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=None,
+                stdout=None,
+                stderr=None,
+                env=child_env,
+            )
+            try:
+                await proc.wait()
+            except asyncio.CancelledError:
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), _ATTACH_TERMINATE_TIMEOUT)
+                    except TimeoutError:
+                        pass
+                    finally:
+                        if proc.returncode is None:
+                            with contextlib.suppress(ProcessLookupError):
+                                proc.kill()
+                            await proc.wait()
+                raise
 
     # --- network changes after start ---
 
@@ -1146,6 +1249,12 @@ class AteEnvEnvironment(BaseEnvironment):
             raise RuntimeError(f"environment {self._env_id} is not started (or already stopped)")
         return self._env
 
+    def _effective_workdir(self, cwd: str | None = None) -> str | None:
+        return (
+            effective_exec_cwd(cwd, self.task_env_config.workdir, self._dockerfile_workdir)
+            or self._workdir_kwarg
+        )
+
     async def exec(
         self,
         command: str,
@@ -1158,10 +1267,7 @@ class AteEnvEnvironment(BaseEnvironment):
         self._require_network()
         resolved_user = self._resolve_user(user)
         merged = self._merge_env(env)
-        workdir = (
-            effective_exec_cwd(cwd, self.task_env_config.workdir, self._dockerfile_workdir)
-            or self._workdir_kwarg
-        )
+        workdir = self._effective_workdir(cwd)
         # The tool paths go inside the command, thus inside the `<shell> -c`
         # wrapper, where sudo's reset of the environment cannot drop them.
         command = self._as_user_command(

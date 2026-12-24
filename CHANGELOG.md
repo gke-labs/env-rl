@@ -7,6 +7,24 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `integrations/harbor`: `AteEnvEnvironment.attach()` now runs
+  `ate-env <id> attach --api <url> --atespace <atespace>` as a child process inheriting stdin,
+  stdout, and stderr, waits for it, and returns for any exit code so Harbor's `finally` still runs
+  `stop(delete=True)`. Previously it always raised `RuntimeError` naming `ate-env <id> shell`. It
+  passes `--cwd` using the same default precedence as `exec()` (task `workdir`, else Dockerfile
+  `WORKDIR`, else `workdir` kwarg), and with `tool_paths` passes `-- /bin/sh -c` with the
+  `tool_paths` prefix before the CLI's default shell script. The shell runs as the guest user
+  without switching to `default_user`. When the provider holds a token, the child gets a copy of
+  `os.environ` with `SUBSTRATE_ENV_AUTH_TOKEN` set and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` removed.
+  Without a token, the child gets an unchanged copy of `os.environ`, and no argument carries the
+  token. It ignores `SIGINT` and `SIGHUP` while the child runs, restores the previous handlers on
+  return or error, and on cancellation sends `SIGTERM` (then `SIGKILL` after 10 s or on a second
+  cancellation) and waits. It raises `RuntimeError` before `start` or after `stop`, and
+  `NotImplementedError` naming `https://github.com/gke-labs/env-rl/releases` when `ate-env` is
+  absent from `PATH`. Users need an `ate-env` CLI from a release after `v0.3.0` that includes
+  `ate-env <id> attach` (or built from source). `docs/security/threat-model.md` records the
+  child-environment token handoff under "Harbor integration" (interactive-attach plan, `AT-29` to
+  `AT-32`, `AT-42`, and Harbor plan, `HB-5`).
 - `ate-env-api`: concurrent `ForkEnvironment` calls on the same `(atespace, source_id)` now
   coalesce their `SuspendLocal` / `CreateTag` pass into a single tag while keeping per-caller
   source and egress-policy reads, and fan out copy creation in parallel instead of failing with
