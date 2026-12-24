@@ -332,6 +332,10 @@ func (c *templateCountCache) invalidate(atespace string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.invalidateLocked(atespace)
+}
+
+func (c *templateCountCache) invalidateLocked(atespace string) {
 	delete(c.entries, atespace)
 	if f, ok := c.inflight[atespace]; ok {
 		c.nextSeq++
@@ -351,16 +355,23 @@ func (c *templateCountCache) beginCreate(atespace, name string) {
 }
 
 // beginReplace marks a replacement of an existing derived template name as
-// pending and records name as already counted in any still-fresh cached entry
-// so a warm cache from before the replacement is preserved without
-// double-counting, while any list that refreshes during the replacement gap
-// still reconciles the new template on finishCreate. Every call must be paired
-// with finishCreate.
-func (c *templateCountCache) beginReplace(atespace, name string) {
+// pending. When wasCounted is true, it records name as already counted in any
+// still-fresh cached entry so a warm cache from before the replacement is
+// preserved without double-counting. When wasCounted is false (for example, the
+// old template already carries delete_time), it invalidates the cache under the
+// same lock instead of marking any entry as counted, so no concurrent refresh
+// can store a count between invalidation and registration. Any list that
+// refreshes during the replacement gap reconciles the new template on
+// finishCreate. Every call must be paired with finishCreate.
+func (c *templateCountCache) beginReplace(atespace, name string, wasCounted bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	c.beginPendingLocked(atespace, name)
+	if !wasCounted {
+		c.invalidateLocked(atespace)
+		return
+	}
 	now := time.Now()
 	if e, ok := c.entries[atespace]; ok {
 		if !now.Before(e.expiresAt) {
@@ -386,9 +397,10 @@ func (c *templateCountCache) beginPendingLocked(atespace, name string) {
 	p[name]++
 }
 
-// finishCreate closes a beginCreate. When created is true, it raises a fresh
-// cached count by one (without extending its expiry) unless that cached list
-// already observed the template, and records it for any list still in flight.
+// finishCreate closes a beginCreate or beginReplace. When created is true, it
+// raises a fresh cached count by one (without extending its expiry) unless that
+// cached list already observed the template, and records it for any list still
+// in flight.
 func (c *templateCountCache) finishCreate(atespace, name, uid string, created bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

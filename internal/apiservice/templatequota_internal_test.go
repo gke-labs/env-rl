@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -338,14 +339,15 @@ func TestTG2TemplateCountCacheEvictionAndBounds(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			img1 := "example.com/t@sha256:" + strings.Repeat("1", 64)
 			n1 := "base-" + strings.Repeat("1", 12)
+			oldLive := []*ateapipb.ActorTemplate{derivedTemplateProto(n1, "old-1", img1, false)}
+			oldDeleting := []*ateapipb.ActorTemplate{derivedTemplateProto(n1, "old-1", img1, true)}
+			newLive := []*ateapipb.ActorTemplate{derivedTemplateProto(n1, "new-1", img1, false)}
 
-			// Warm cache before beginReplace already includes n1.
+			// Warm cache before beginReplace already includes a counted n1.
 			var warm templateCountCache
 			seqW, startW := beginTestFlight(&warm, "ate-env")
-			storeTestFlight(&warm, "ate-env", seqW, startW, 1, []*ateapipb.ActorTemplate{
-				derivedTemplateProto(n1, "old-1", img1, false),
-			})
-			warm.beginReplace("ate-env", n1)
+			storeTestFlight(&warm, "ate-env", seqW, startW, 1, oldLive)
+			warm.beginReplace("ate-env", n1, true)
 			warm.finishCreate("ate-env", n1, "new-1", true)
 			if got := mustGetCached(t, &warm, "ate-env"); got != 1 {
 				t.Errorf("warm cache after replace = %d, want 1", got)
@@ -354,32 +356,244 @@ func TestTG2TemplateCountCacheEvictionAndBounds(t *testing.T) {
 				t.Errorf("warm cleanup pending=%v seen=%v", warm.pending, warm.entries["ate-env"].seenPending)
 			}
 
-			// Refresh stored during the gap (missed n1) gets reconciled to 1;
-			// refreshes still in flight across finishCreate add +1 only when
-			// they omitted n1 or saw the old deleting row.
-			var gap templateCountCache
-			gap.beginReplace("ate-env", n1)
-			seqInflightGap, startInflightGap := beginTestFlight(&gap, "ate-env")
-			seqInflightOldLive, startInflightOldLive := beginTestFlight(&gap, "ate-env")
-			seqStoredGap, startStoredGap := beginTestFlight(&gap, "ate-env")
-			if got := storeTestFlight(&gap, "ate-env", seqStoredGap, startStoredGap, 0, nil); got != 0 {
-				t.Fatalf("stored gap count = %d, want 0", got)
+			// Expired entry is dropped on beginReplace and a gap refresh reconciles to 1.
+			var expired templateCountCache
+			seqE, startE := beginTestFlight(&expired, "ate-env")
+			storeTestFlight(&expired, "ate-env", seqE, startE, 1, oldLive)
+			time.Sleep(derivedTemplateCountTTL)
+			expired.beginReplace("ate-env", n1, true)
+			if _, ok := expired.entries["ate-env"]; ok {
+				t.Error("beginReplace kept expired entry")
 			}
-			gap.finishCreate("ate-env", n1, "new-1", true)
-			if got := mustGetCached(t, &gap, "ate-env"); got != 1 {
-				t.Errorf("cached gap count after finishCreate = %d, want 1", got)
+			seqE2, startE2 := beginTestFlight(&expired, "ate-env")
+			storeTestFlight(&expired, "ate-env", seqE2, startE2, 0, nil)
+			expired.finishCreate("ate-env", n1, "new-1", true)
+			if got := mustGetCached(t, &expired, "ate-env"); got != 1 {
+				t.Errorf("expired cache after gap refresh and replace = %d, want 1", got)
 			}
-			if got := storeTestFlight(&gap, "ate-env", seqInflightGap, startInflightGap, 0, []*ateapipb.ActorTemplate{
-				derivedTemplateProto(n1, "old-1", img1, true),
-			}); got != 1 {
-				t.Errorf("inflight gap count = %d, want 1", got)
+
+			// Each stored-during-gap case uses its own cache instance.
+			for _, tc := range []struct {
+				name       string
+				listed     []*ateapipb.ActorTemplate
+				wantStored int
+			}{
+				{name: "omitted", listed: nil, wantStored: 0},
+				{name: "old_deleting", listed: oldDeleting, wantStored: 0},
+				{name: "old_live", listed: oldLive, wantStored: 1},
+				{name: "new_live", listed: newLive, wantStored: 1},
+			} {
+				var c templateCountCache
+				c.beginReplace("ate-env", n1, true)
+				seq, start := beginTestFlight(&c, "ate-env")
+				if got := storeTestFlight(&c, "ate-env", seq, start, countDerivedTemplates(tc.listed), tc.listed); got != tc.wantStored {
+					t.Fatalf("stored %s count = %d, want %d", tc.name, got, tc.wantStored)
+				}
+				c.finishCreate("ate-env", n1, "new-1", true)
+				if got := mustGetCached(t, &c, "ate-env"); got != 1 {
+					t.Errorf("stored %s after finishCreate = %d, want 1", tc.name, got)
+				}
+				if len(c.pending) != 0 || c.entries["ate-env"].seenPending != nil {
+					t.Errorf("stored %s cleanup pending=%v seen=%v", tc.name, c.pending, c.entries["ate-env"].seenPending)
+				}
 			}
-			if got := storeTestFlight(&gap, "ate-env", seqInflightOldLive, startInflightOldLive, 1, []*ateapipb.ActorTemplate{
-				derivedTemplateProto(n1, "old-1", img1, false),
-			}); got != 1 {
-				t.Errorf("inflight old-live count = %d, want 1", got)
+
+			// Each in-flight case uses its own cache instance so no newer
+			// cached entry short-circuits storeLocked before countUnseenCreates.
+			for _, tc := range []struct {
+				name          string
+				listed        []*ateapipb.ActorTemplate
+				startedBefore bool
+			}{
+				{name: "omitted", listed: nil},
+				{name: "omitted_started_before", listed: nil, startedBefore: true},
+				{name: "old_deleting", listed: oldDeleting},
+				{name: "old_live", listed: oldLive},
+				{name: "new_live", listed: newLive},
+			} {
+				var c templateCountCache
+				var seq uint64
+				var start time.Time
+				if tc.startedBefore {
+					seq, start = beginTestFlight(&c, "ate-env")
+					c.beginReplace("ate-env", n1, true)
+				} else {
+					c.beginReplace("ate-env", n1, true)
+					seq, start = beginTestFlight(&c, "ate-env")
+				}
+				c.finishCreate("ate-env", n1, "new-1", true)
+				if got := storeTestFlight(&c, "ate-env", seq, start, countDerivedTemplates(tc.listed), tc.listed); got != 1 {
+					t.Errorf("inflight %s store = %d, want 1", tc.name, got)
+				}
+				if got := mustGetCached(t, &c, "ate-env"); got != 1 {
+					t.Errorf("inflight %s cached = %d, want 1", tc.name, got)
+				}
+				if len(c.inflight) != 0 || len(c.pending) != 0 {
+					t.Errorf("inflight %s cleanup inflight=%v pending=%v", tc.name, c.inflight, c.pending)
+				}
 			}
 		})
+	})
+
+	t.Run("begin_replace_uncounted_invalidates_and_reconciles", func(t *testing.T) {
+		img1 := "example.com/t@sha256:" + strings.Repeat("1", 64)
+		n1 := "base-" + strings.Repeat("1", 12)
+
+		synctest.Test(t, func(t *testing.T) {
+			oldLive := []*ateapipb.ActorTemplate{derivedTemplateProto(n1, "old-1", img1, false)}
+			oldDeleting := []*ateapipb.ActorTemplate{derivedTemplateProto(n1, "old-1", img1, true)}
+			newLive := []*ateapipb.ActorTemplate{derivedTemplateProto(n1, "new-1", img1, false)}
+
+			// A fresh zero count containing the old deleting row stored before
+			// beginReplace (even right after an earlier invalidate) is dropped
+			// instead of being marked counted, so the next get re-lists.
+			var preStored templateCountCache
+			preStored.invalidate("ate-env")
+			seq0, start0 := beginTestFlight(&preStored, "ate-env")
+			if got := storeTestFlight(&preStored, "ate-env", seq0, start0, 0, oldDeleting); got != 0 {
+				t.Fatalf("preStored store = %d, want 0", got)
+			}
+			preStored.beginReplace("ate-env", n1, false)
+			if _, ok := preStored.entries["ate-env"]; ok {
+				t.Error("beginReplace(wasCounted=false) kept cached zero entry")
+			}
+			if got := preStored.pending["ate-env"][n1]; got != 1 {
+				t.Errorf("pending[%s] = %d, want 1", n1, got)
+			}
+			preStored.finishCreate("ate-env", n1, "new-1", true)
+			if _, ok := preStored.entries["ate-env"]; ok {
+				t.Error("finishCreate resurrected dropped entry")
+			}
+			if len(preStored.pending) != 0 {
+				t.Errorf("preStored pending = %v, want empty", preStored.pending)
+			}
+			got, err := preStored.get(context.Background(), "ate-env", func(context.Context, string) ([]*ateapipb.ActorTemplate, error) {
+				return newLive, nil
+			})
+			if err != nil || got != 1 {
+				t.Errorf("preStored get after replace = (%d, %v), want (1, nil)", got, err)
+			}
+
+			// A fresh list stored after beginReplace(wasCounted=false) and
+			// before finishCreate reconciles to 1 without double-counting a
+			// concurrent winner.
+			for _, tc := range []struct {
+				name       string
+				listed     []*ateapipb.ActorTemplate
+				wantStored int
+			}{
+				{name: "old_deleting", listed: oldDeleting, wantStored: 0},
+				{name: "omitted", listed: nil, wantStored: 0},
+				{name: "new_live", listed: newLive, wantStored: 1},
+			} {
+				var c templateCountCache
+				seqW, startW := beginTestFlight(&c, "ate-env")
+				storeTestFlight(&c, "ate-env", seqW, startW, 1, oldLive)
+				c.beginReplace("ate-env", n1, false)
+				seq, start := beginTestFlight(&c, "ate-env")
+				if got := storeTestFlight(&c, "ate-env", seq, start, countDerivedTemplates(tc.listed), tc.listed); got != tc.wantStored {
+					t.Fatalf("postStored %s store = %d, want %d", tc.name, got, tc.wantStored)
+				}
+				c.finishCreate("ate-env", n1, "new-1", true)
+				if got := mustGetCached(t, &c, "ate-env"); got != 1 {
+					t.Errorf("postStored %s cached = %d, want 1", tc.name, got)
+				}
+				if len(c.pending) != 0 || c.entries["ate-env"].seenPending != nil {
+					t.Errorf("postStored %s cleanup pending=%v seen=%v", tc.name, c.pending, c.entries["ate-env"].seenPending)
+				}
+			}
+
+			// A flight started before beginReplace(wasCounted=false) stays
+			// uncached whether it finishes before or after finishCreate.
+			var preBefore templateCountCache
+			seqPB, startPB := beginTestFlight(&preBefore, "ate-env")
+			preBefore.beginReplace("ate-env", n1, false)
+			if got := storeTestFlight(&preBefore, "ate-env", seqPB, startPB, 0, oldDeleting); got != 0 {
+				t.Errorf("preBefore store = %d, want 0", got)
+			}
+			if _, ok := preBefore.entries["ate-env"]; ok {
+				t.Error("preBefore cached an invalidated zero entry")
+			}
+			preBefore.finishCreate("ate-env", n1, "new-1", true)
+			if _, ok := preBefore.entries["ate-env"]; ok {
+				t.Error("preBefore cached an entry after finishCreate")
+			}
+
+			var preAfter templateCountCache
+			seqPA, startPA := beginTestFlight(&preAfter, "ate-env")
+			preAfter.beginReplace("ate-env", n1, false)
+			preAfter.finishCreate("ate-env", n1, "new-1", true)
+			if got := storeTestFlight(&preAfter, "ate-env", seqPA, startPA, 0, oldDeleting); got != 1 {
+				t.Errorf("preAfter store = %d, want 1", got)
+			}
+			if _, ok := preAfter.entries["ate-env"]; ok {
+				t.Error("preAfter cached an invalidated entry")
+			}
+
+			// A flight started after beginReplace(wasCounted=false) and stored
+			// after finishCreate reconciles and caches 1.
+			var postAfter templateCountCache
+			postAfter.beginReplace("ate-env", n1, false)
+			seqPost, startPost := beginTestFlight(&postAfter, "ate-env")
+			postAfter.finishCreate("ate-env", n1, "new-1", true)
+			if got := storeTestFlight(&postAfter, "ate-env", seqPost, startPost, 0, oldDeleting); got != 1 {
+				t.Errorf("postAfter store = %d, want 1", got)
+			}
+			if got := mustGetCached(t, &postAfter, "ate-env"); got != 1 {
+				t.Errorf("postAfter cached = %d, want 1", got)
+			}
+		})
+
+		// Race a refresh against beginReplace(wasCounted=false): once the
+		// seeded entry disappears, store a fresh snapshot once. Because
+		// invalidation and registration share one lock, the snapshot cannot
+		// land between them, so any cached count after finishCreate must equal
+		// 1 (never 0 for an old deleting row and never 2 for a live winner).
+		oldLive := []*ateapipb.ActorTemplate{derivedTemplateProto(n1, "old-1", img1, false)}
+		for _, tc := range []struct {
+			name   string
+			listed []*ateapipb.ActorTemplate
+		}{
+			{name: "old_deleting", listed: []*ateapipb.ActorTemplate{derivedTemplateProto(n1, "old-1", img1, true)}},
+			{name: "new_live", listed: []*ateapipb.ActorTemplate{derivedTemplateProto(n1, "new-1", img1, false)}},
+		} {
+			counted := countDerivedTemplates(tc.listed)
+			for i := range 50 {
+				var c templateCountCache
+				seqW, startW := beginTestFlight(&c, "ate-env")
+				storeTestFlight(&c, "ate-env", seqW, startW, 1, oldLive)
+
+				var done atomic.Bool
+				var wg sync.WaitGroup
+				watching := make(chan struct{})
+				wg.Go(func() {
+					close(watching)
+					for {
+						c.mu.Lock()
+						_, present := c.entries["ate-env"]
+						if !present {
+							seq, _ := c.beginFlightLocked("ate-env")
+							c.storeLocked("ate-env", seq, time.Now(), counted, tc.listed)
+							c.mu.Unlock()
+							return
+						}
+						c.mu.Unlock()
+						if done.Load() {
+							return
+						}
+						runtime.Gosched()
+					}
+				})
+				<-watching
+				c.beginReplace("ate-env", n1, false)
+				done.Store(true)
+				wg.Wait()
+				c.finishCreate("ate-env", n1, "new-1", true)
+				if e, ok := c.entries["ate-env"]; ok && e.count != 1 {
+					t.Fatalf("race %s iter %d: cached count = %d, want 1", tc.name, i, e.count)
+				}
+			}
+		}
 	})
 
 	t.Run("invalidate_drops_entry_blocks_older_flight_and_detaches_shared", func(t *testing.T) {

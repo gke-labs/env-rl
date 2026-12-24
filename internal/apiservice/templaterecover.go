@@ -533,17 +533,15 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 	deleted := false
 	recreated := false
 	newUID := ""
-	if s.DerivedTemplatesPerAtespace > 0 {
-		if failed.GetMetadata().GetDeleteTime() != nil {
-			// Another replica already marked the template for deletion, so any
-			// cached count may already omit it; drop the cache before tracking
-			// the replacement.
-			s.templateCounts.invalidate(atespace)
-		}
-		s.templateCounts.beginReplace(atespace, name)
+	track := s.DerivedTemplatesPerAtespace > 0
+	if track {
+		// An already-deleting (or otherwise uncounted) template may already be
+		// omitted from a cached count; beginReplace invalidates and registers
+		// under one cache lock so no refresh slips in between.
+		s.templateCounts.beginReplace(atespace, name, isCountedDerivedTemplate(failed))
 	}
 	defer func() {
-		if s.DerivedTemplatesPerAtespace <= 0 {
+		if !track {
 			return
 		}
 		s.templateCounts.finishCreate(atespace, name, newUID, recreated)

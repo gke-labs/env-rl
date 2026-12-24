@@ -131,6 +131,7 @@ type quotaControlClient struct {
 	onGet           func(ctx context.Context, req *ateapipb.GetActorTemplateRequest, next func() (*ateapipb.ActorTemplate, error)) (*ateapipb.ActorTemplate, error)
 	onList          func(ctx context.Context, req *ateapipb.ListActorTemplatesRequest, next func() (*ateapipb.ListActorTemplatesResponse, error)) (*ateapipb.ListActorTemplatesResponse, error)
 	onCreate        func(ctx context.Context, req *ateapipb.CreateActorTemplateRequest, next func() (*ateapipb.ActorTemplate, error)) (*ateapipb.ActorTemplate, error)
+	onDelete        func(ctx context.Context, req *ateapipb.DeleteActorTemplateRequest, next func() (*ateapipb.ActorTemplate, error)) (*ateapipb.ActorTemplate, error)
 }
 
 func (c *quotaControlClient) GetActorTemplate(ctx context.Context, in *ateapipb.GetActorTemplateRequest, opts ...grpc.CallOption) (*ateapipb.ActorTemplate, error) {
@@ -174,6 +175,19 @@ func (c *quotaControlClient) CreateActorTemplate(ctx context.Context, in *ateapi
 	return next()
 }
 
+func (c *quotaControlClient) DeleteActorTemplate(ctx context.Context, in *ateapipb.DeleteActorTemplateRequest, opts ...grpc.CallOption) (*ateapipb.ActorTemplate, error) {
+	c.mu.Lock()
+	fn := c.onDelete
+	c.mu.Unlock()
+	next := func() (*ateapipb.ActorTemplate, error) {
+		return c.ControlClient.DeleteActorTemplate(ctx, in, opts...)
+	}
+	if fn != nil {
+		return fn(ctx, in, next)
+	}
+	return next()
+}
+
 func (c *quotaControlClient) setOnGet(fn func(context.Context, *ateapipb.GetActorTemplateRequest, func() (*ateapipb.ActorTemplate, error)) (*ateapipb.ActorTemplate, error)) {
 	c.mu.Lock()
 	c.onGet = fn
@@ -189,6 +203,12 @@ func (c *quotaControlClient) setOnList(fn func(context.Context, *ateapipb.ListAc
 func (c *quotaControlClient) setOnCreate(fn func(context.Context, *ateapipb.CreateActorTemplateRequest, func() (*ateapipb.ActorTemplate, error)) (*ateapipb.ActorTemplate, error)) {
 	c.mu.Lock()
 	c.onCreate = fn
+	c.mu.Unlock()
+}
+
+func (c *quotaControlClient) setOnDelete(fn func(context.Context, *ateapipb.DeleteActorTemplateRequest, func() (*ateapipb.ActorTemplate, error)) (*ateapipb.ActorTemplate, error)) {
+	c.mu.Lock()
+	c.onDelete = fn
 	c.mu.Unlock()
 }
 
@@ -1597,6 +1617,45 @@ func TestTG2QuotaConcurrentListAndCreate(t *testing.T) {
 				t.Errorf("quota refused = %v, want 0", got)
 			}
 		})
+
+		t.Run("reread_deleting_winner_waits_and_refuses_without_actor", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				control, hook, srv, metrics := newInProcessQuotaServer(t, 1)
+				seedGuestTemplate(control, "ate-env", "default-template")
+				seedDerivedIn(t, control, "ate-env", "default-template", quotaImage(1))
+				img2 := quotaImage(2)
+				name2, err := ate.ImageTemplateName("default-template", img2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var gets atomic.Int32
+				hook.setOnGet(func(_ context.Context, req *ateapipb.GetActorTemplateRequest, next func() (*ateapipb.ActorTemplate, error)) (*ateapipb.ActorTemplate, error) {
+					if req.GetActorTemplate().GetName() == name2 && gets.Add(1) == 2 {
+						winner := seedDerivedIn(t, control, "ate-env", "default-template", img2)
+						winner.Metadata.DeleteTime = timestamppb.New(time.Now())
+						control.AddTemplate(winner)
+					}
+					return next()
+				})
+
+				start := time.Now()
+				_, err = srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{
+					Id: "deleting-winner", RootfsImage: img2,
+				})
+				if got := status.Code(err); got != codes.Unavailable || !strings.Contains(err.Error(), name2) {
+					t.Fatalf("err = %v, want Unavailable naming %q", err, name2)
+				}
+				if elapsed := time.Since(start); elapsed < 30*time.Second {
+					t.Errorf("elapsed = %v, want >= 30s (TG-8 wait)", elapsed)
+				}
+				if got := control.Creates(); got != 0 {
+					t.Errorf("actor creates = %d, want 0", got)
+				}
+				if got, _ := quotaRefused(t, metrics, "ate-env"); got != 0 {
+					t.Errorf("quota refused = %v, want 0", got)
+				}
+			})
+		})
 	})
 }
 
@@ -1890,6 +1949,105 @@ func TestTG5RecreateIsNotRefused(t *testing.T) {
 		})
 	})
 
+	t.Run("reconciles_already_deleting_template", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			control, hook, srv, metrics := newInProcessQuotaServer(t, 1)
+			seedDerivedTemplate(t, control, failedGolden(), time.Hour)
+			deleting := control.Template("ate-env", testDerivedTemplate)
+			// Old enough for recreateDue to resume a stuck partial delete (TG-8).
+			deleting.Metadata.DeleteTime = timestamppb.New(time.Now().Add(-time.Hour))
+			control.AddTemplate(deleting)
+			ctx := context.Background()
+
+			bName, err := ate.ImageTemplateName("default-template", quotaImage(2))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cName, err := ate.ImageTemplateName("default-template", quotaImage(3))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			enteredDeleteA := make(chan struct{})
+			signalDeleteA := sync.OnceFunc(func() { close(enteredDeleteA) })
+			releaseDeleteA := make(chan struct{})
+			closeReleaseA := sync.OnceFunc(func() { close(releaseDeleteA) })
+			defer closeReleaseA()
+			hook.setOnDelete(func(_ context.Context, req *ateapipb.DeleteActorTemplateRequest, next func() (*ateapipb.ActorTemplate, error)) (*ateapipb.ActorTemplate, error) {
+				if req.GetActorTemplate().GetName() == testDerivedTemplate {
+					signalDeleteA()
+					<-releaseDeleteA
+				}
+				return next()
+			})
+			hook.setOnCreate(func(_ context.Context, req *ateapipb.CreateActorTemplateRequest, next func() (*ateapipb.ActorTemplate, error)) (*ateapipb.ActorTemplate, error) {
+				if req.GetActorTemplate().GetMetadata().GetName() == bName {
+					return nil, status.Error(codes.Unavailable, "transient")
+				}
+				return next()
+			})
+
+			// List #1 warms the cache at 0 because A already carries delete_time.
+			_, err = srv.EnsureImageTemplate(ctx, &ateenvv1alpha.EnsureImageTemplateRequest{
+				RootfsImage: quotaImage(2),
+			})
+			if status.Code(err) != codes.Unavailable {
+				t.Fatalf("B warm code = %v (%v), want Unavailable", status.Code(err), err)
+			}
+			if got := hook.lists(); got != 1 {
+				t.Fatalf("lists after warm = %d, want 1", got)
+			}
+
+			// Start A's replacement and pause right after beginReplace, before
+			// DeleteActorTemplate removes the old deleting row.
+			errA := make(chan error, 1)
+			go func() {
+				_, err := srv.EnsureImageTemplate(ctx, &ateenvv1alpha.EnsureImageTemplateRequest{
+					RootfsImage: testRootfsImage,
+				})
+				errA <- err
+			}()
+			<-enteredDeleteA
+
+			// List #2 runs because beginReplace dropped list #1, stores count 0
+			// with the old deleting row still present, and B's create fails.
+			_, err = srv.EnsureImageTemplate(ctx, &ateenvv1alpha.EnsureImageTemplateRequest{
+				RootfsImage: quotaImage(2),
+			})
+			if status.Code(err) != codes.Unavailable {
+				t.Fatalf("B during replace code = %v (%v), want Unavailable", status.Code(err), err)
+			}
+			if got := hook.lists(); got != 2 {
+				t.Fatalf("lists during replace = %d, want 2 (warm + re-list after invalidate)", got)
+			}
+
+			// Finish A and verify its replacement got a new live UID.
+			closeReleaseA()
+			if err := <-errA; err != nil {
+				t.Fatalf("A recreate: %v", err)
+			}
+			gotTmpl := control.Template("ate-env", testDerivedTemplate)
+			if gotTmpl == nil || gotTmpl.GetMetadata().GetUid() == "" || gotTmpl.GetMetadata().GetUid() == "seeded" || gotTmpl.GetMetadata().GetDeleteTime() != nil {
+				t.Fatalf("template after recreate = %v, want new live uid", gotTmpl)
+			}
+
+			// C must hit the reconciled count 1 without a third list call.
+			_, err = srv.EnsureImageTemplate(ctx, &ateenvv1alpha.EnsureImageTemplateRequest{
+				RootfsImage: quotaImage(3),
+			})
+			assertQuotaRefusal(t, err, "ate-env", 1, 1)
+			if got := control.Template("ate-env", cName); got != nil {
+				t.Errorf("C template created = %v, want nil", got)
+			}
+			if got := hook.lists(); got != 2 {
+				t.Errorf("lists = %d, want 2", got)
+			}
+			if got, _ := quotaRefused(t, metrics, "ate-env"); got != 1 {
+				t.Errorf("quota refused = %v, want 1", got)
+			}
+		})
+	})
+
 	t.Run("reuses_concurrent_winner", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			control, hook, srv, metrics := newInProcessQuotaServer(t, 1)
@@ -1971,6 +2129,104 @@ func TestTG5RecreateIsNotRefused(t *testing.T) {
 			}
 			if err := <-errB; err != nil {
 				t.Fatalf("B after failed recreate: %v", err)
+			}
+			if got := hook.lists(); got != 2 {
+				t.Errorf("lists = %d, want 2 (warm + re-list after invalidate)", got)
+			}
+			if got, _ := quotaRefused(t, metrics, "ate-env"); got != 1 {
+				t.Errorf("quota refused = %v, want 1 (only initial warm)", got)
+			}
+		})
+	})
+
+	t.Run("partial_delete_invalidates_warm_cache", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			control, hook, srv, metrics := newInProcessQuotaServer(t, 1)
+			seedDerivedTemplate(t, control, failedGolden(), time.Hour)
+			control.RequireTemplate = true
+			ctx := context.Background()
+
+			_, err := srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+				Id: "warm", RootfsImage: quotaImage(2),
+			})
+			assertQuotaRefusal(t, err, "ate-env", 1, 1)
+
+			// Simulate a non-transient delete failure after Substrate already
+			// set delete_time on the failed template.
+			hook.setOnDelete(func(_ context.Context, _ *ateapipb.DeleteActorTemplateRequest, _ func() (*ateapipb.ActorTemplate, error)) (*ateapipb.ActorTemplate, error) {
+				tmpl := control.Template("ate-env", testDerivedTemplate)
+				tmpl.Metadata.DeleteTime = timestamppb.New(time.Now())
+				control.AddTemplate(tmpl)
+				return nil, status.Error(codes.FailedPrecondition, "golden tag busy")
+			})
+
+			errA := make(chan error, 1)
+			go func() {
+				_, err := srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+					Id: "recreate-a", RootfsImage: testRootfsImage,
+				})
+				errA <- err
+			}()
+			synctest.Wait()
+
+			// Finish deleting A inside the 10 s cache TTL while A waits.
+			if _, err := control.DeleteActorTemplate(ctx, &ateapipb.DeleteActorTemplateRequest{
+				ActorTemplate: &ateapipb.ObjectRef{Atespace: "ate-env", Name: testDerivedTemplate},
+			}); err != nil {
+				t.Fatalf("DeleteActorTemplate: %v", err)
+			}
+			if err := <-errA; err != nil {
+				t.Fatalf("A after partial delete cleared: %v", err)
+			}
+			if got := hook.lists(); got != 2 {
+				t.Errorf("lists = %d, want 2 (warm + re-list after invalidate)", got)
+			}
+			if got, _ := quotaRefused(t, metrics, "ate-env"); got != 1 {
+				t.Errorf("quota refused = %v, want 1 (only initial warm)", got)
+			}
+		})
+	})
+
+	t.Run("deleting_winner_invalidates_warm_cache", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			control, hook, srv, metrics := newInProcessQuotaServer(t, 1)
+			seedDerivedTemplate(t, control, failedGolden(), time.Hour)
+			control.RequireTemplate = true
+			ctx := context.Background()
+
+			_, err := srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+				Id: "warm", RootfsImage: quotaImage(2),
+			})
+			assertQuotaRefusal(t, err, "ate-env", 1, 1)
+
+			var creates atomic.Int32
+			hook.setOnCreate(func(_ context.Context, _ *ateapipb.CreateActorTemplateRequest, next func() (*ateapipb.ActorTemplate, error)) (*ateapipb.ActorTemplate, error) {
+				if creates.Add(1) == 1 {
+					winner := seedDerivedIn(t, control, "ate-env", "default-template", testRootfsImage)
+					winner.Metadata.Uid = "deleting-winner"
+					winner.Metadata.DeleteTime = timestamppb.New(time.Now())
+					control.AddTemplate(winner)
+				}
+				return next()
+			})
+
+			errA := make(chan error, 1)
+			go func() {
+				_, err := srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+					Id: "recreate-a", RootfsImage: testRootfsImage,
+				})
+				errA <- err
+			}()
+			synctest.Wait()
+
+			// Finish deleting the concurrent winner inside the 10 s cache TTL.
+			if _, err := control.DeleteActorTemplate(ctx, &ateapipb.DeleteActorTemplateRequest{
+				ActorTemplate: &ateapipb.ObjectRef{Atespace: "ate-env", Name: testDerivedTemplate},
+			}); err != nil {
+				t.Fatalf("DeleteActorTemplate: %v", err)
+			}
+			if err := <-errA; err != nil {
+				t.Fatalf("A after deleting winner cleared: %v", err)
 			}
 			if got := hook.lists(); got != 2 {
 				t.Errorf("lists = %d, want 2 (warm + re-list after invalidate)", got)

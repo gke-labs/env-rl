@@ -160,10 +160,12 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   above the limit, `checkDerivedTemplateQuota` re-reads the derived template once before refusing so
   a concurrent winner at the last slot is reused. `recreateFailedImageTemplate` passes
   `replace=true` to skip the quota check, brackets the replacement with
-  `beginReplace`/`finishCreate` so a pre-existing warm cache keeps its count while any
-  `ListActorTemplates` refresh overlapping the replacement gap still counts the new template, and
-  invalidates the atespace's cached count if it deletes the old template without finishing the
-  recreate. The limit stays soft across concurrent creates and replicas within the 10 s window.
+  `beginReplace`/`finishCreate` so a pre-existing warm cache keeps its count for a counted old
+  template (or invalidates under the same lock when the old template is already uncounted, such as
+  with `delete_time`) while any `ListActorTemplates` refresh overlapping the replacement gap still
+  counts the new template, and invalidates the atespace's cached count if it deletes the old
+  template without finishing the recreate. The limit stays soft across concurrent creates and
+  replicas within the 10 s window.
 
 ## Client connection pooling and event loops
 
