@@ -527,7 +527,8 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			}
 			return name, tmpl, lock.mu.RUnlock, nil
 		}
-		if templateDeleting(tmpl) {
+		seenDeleting := templateDeleting(tmpl)
+		if seenDeleting {
 			deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
 		}
 		lock.mu.RUnlock()
@@ -542,7 +543,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			recreateDeadline time.Time
 			wait             bool
 		)
-		recreateDeadline, wait, err = s.recreateFailedImageTemplate(ctx, lock, atespace, base, name, image, deleteDeadline)
+		recreateDeadline, wait, err = s.recreateFailedImageTemplate(ctx, lock, atespace, base, name, image, deleteDeadline, seenDeleting)
 		lock.mu.Unlock()
 		if err != nil {
 			return "", nil, nil, err
@@ -569,14 +570,29 @@ func (s *Server) getOrCreateImageTemplate(ctx context.Context, atespace, base, n
 	existing, err := s.client.GetActorTemplate(ctx, atespace, name)
 	switch {
 	case err == nil:
-		if got := firstContainerImage(existing); !sameImageDigest(got, image) {
-			return nil, status.Errorf(codes.FailedPrecondition,
-				"actor template %q exists but runs %q, not %q; delete it or use another base template", name, got, image)
+		if err := checkImageTemplateDigest(existing, name, image); err != nil {
+			return nil, err
 		}
 		return existing, nil
 	case !errors.Is(err, ate.ErrNotFound):
 		return nil, toGRPCError(err)
 	}
+	return s.createImageTemplate(ctx, atespace, base, name, image)
+}
+
+func checkImageTemplateDigest(tmpl *ateapipb.ActorTemplate, name, image string) error {
+	if got := firstContainerImage(tmpl); !sameImageDigest(got, image) {
+		return status.Errorf(codes.FailedPrecondition,
+			"actor template %q exists but runs %q, not %q; delete it or use another base template", name, got, image)
+	}
+	return nil
+}
+
+// createImageTemplate derives and creates name from base, returning the
+// existing winner (after a digest check) on AlreadyExists. The returned
+// template may have delete_time set; callers must check templateDeleting
+// before using it.
+func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, image string) (*ateapipb.ActorTemplate, error) {
 	baseTmpl, err := s.client.GetActorTemplate(ctx, atespace, base)
 	if err != nil {
 		if errors.Is(err, ate.ErrNotFound) {
@@ -600,12 +616,12 @@ func (s *Server) getOrCreateImageTemplate(ctx context.Context, atespace, base, n
 	// another digest that shares the first 12 hex digits (the derived name
 	// keeps only those), so check the image as for a template that already
 	// existed.
-	if existing, err = s.client.GetActorTemplate(ctx, atespace, name); err != nil {
+	existing, err := s.client.GetActorTemplate(ctx, atespace, name)
+	if err != nil {
 		return nil, toGRPCError(err)
 	}
-	if got := firstContainerImage(existing); !sameImageDigest(got, image) {
-		return nil, status.Errorf(codes.FailedPrecondition,
-			"actor template %q exists but runs %q, not %q; delete it or use another base template", name, got, image)
+	if err := checkImageTemplateDigest(existing, name, image); err != nil {
+		return nil, err
 	}
 	return existing, nil
 }

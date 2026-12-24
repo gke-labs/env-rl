@@ -272,11 +272,15 @@ and again after:
   `transport_error` before the episode against the infrastructure fault rate); PR 7 covers this
   behavior with a fleet criterion.
 - A template with `delete_time` set in Substrate is being deleted whatever the record says. The use
-  waits the same way. When the template is still there after the wait, the call returns
-  `Unavailable` and names the template. It never creates an actor on it. This changes `AE-5`'s
-  fallback in `recreateFailedImageTemplate` (`internal/apiservice/templaterecover.go:250-282`): when
-  `DeleteActorTemplate` sets `delete_time` and then fails or leaves the template past 30 s, the
-  create returns `Unavailable` instead of cold-booting on the deleting template.
+  waits the same way, scheduling each poll no later than 200 ms (`templateRecreatePoll`) before the
+  30 s deadline when more remains and starting no read at or after the deadline. When no poll
+  observes the template gone or replaced before the deadline (including a removal after the last
+  poll in the final 200 ms), the call returns `Unavailable` and names the template. It never creates
+  an actor on it. This changes `AE-5`'s fallback in `recreateFailedImageTemplate`
+  (`internal/apiservice/templaterecover.go`): once `delete_time` is observed, its entry read, actor
+  list, delete retries, and read-backs share the remaining 30 s deadline (preserving earlier or
+  equal caller deadlines and cancellation), and when the deadline expires without observing removal
+  or replacement, the create returns `Unavailable` instead of cold-booting on the deleting template.
 - A `CreateEnvironment` that names a derived template directly reads no template today
   (`server.go:300-315`). With all new flags off it still reads none, so it does not see
   `delete_time` (the limit of `TG-8`). With the sweep on and a record for the name, it obeys the

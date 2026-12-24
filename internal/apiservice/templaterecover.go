@@ -236,14 +236,28 @@ func templatePollSleep(backoff, remaining time.Duration) time.Duration {
 	return remaining
 }
 
+// deadlineEndedCall reports whether a call bounded by deadline failed with a
+// context error once that bound elapsed (including a wrapped context error or
+// Canceled). Callers must check callerContextErr first so an earlier or equal
+// caller deadline or cancellation wins.
+func deadlineEndedCall(err, gerr, ctxErr error, deadline time.Time) bool {
+	if ctxErr == nil && time.Now().Before(deadline) {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		status.Code(gerr) == codes.DeadlineExceeded || status.Code(gerr) == codes.Canceled
+}
+
 // waitForTemplateDelete waits until the derived template name is gone or
 // replaced by a template without delete_time, up to deadline and within ctx
 // (TG-8). The caller must have just seen delete_time set on name and must
 // hold no imageTemplateLock, so a writer can finish the delete while this
 // call waits. Polls back off from templateRecreatePoll to
 // templateDeletePollMax, and each read is capped at DefaultWakeStateReadCap
-// (and deadline). No read starts at or after deadline, so a deletion inside
-// the final templateRecreatePoll window returns Unavailable.
+// (and deadline). No new poll is scheduled once templateRecreatePoll or less
+// remains, and no read starts at or after deadline, so a removal after the
+// last poll (including inside the final templateRecreatePoll window) returns
+// Unavailable.
 func (s *Server) waitForTemplateDelete(ctx context.Context, atespace, name string, deadline time.Time) error {
 	backoff := templateRecreatePoll
 	loggedReadErr := false
@@ -287,9 +301,7 @@ func (s *Server) waitForTemplateDelete(ctx context.Context, atespace, name strin
 			return nil
 		}
 		gerr := toGRPCError(err)
-		readTimedOut := (readCtxErr != nil || !time.Now().Before(readBy)) &&
-			(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
-				status.Code(gerr) == codes.DeadlineExceeded || status.Code(gerr) == codes.Canceled)
+		readTimedOut := deadlineEndedCall(err, gerr, readCtxErr, readBy)
 		if !readTimedOut && !transientControlPlaneError(gerr) {
 			return gerr
 		}
@@ -324,24 +336,57 @@ func (s *Server) waitForTemplateDelete(ctx context.Context, atespace, name strin
 // template. A failed read-back or replacement create returns that error (and
 // records keptUID after a non-Aborted delete error). Once the loop starts,
 // the returned deadline is non-zero so the caller shares one
-// templateRecreateTimeout budget across later delete waits. That deadline
-// bounds the retry loop between RPCs; individual DeleteActorTemplate and
-// getOrCreateImageTemplate calls keep ctx so a deadline does not cut off a
-// delete or replacement create partway.
+// templateRecreateTimeout budget across later delete waits. Before
+// delete_time is observed, DeleteActorTemplate and its read-back keep ctx so
+// the deadline does not cut off an initial delete partway. When seenDeleting
+// is true, the entry read is bounded by deadline; once delete_time is observed
+// on the entry read or on a read-back of uid, List, DeleteActorTemplate
+// retries, and read-back GetActorTemplate calls are bounded by deadline,
+// preserving earlier or equal caller deadlines and cancellation. When that
+// budget ends while ctx is live, no read-back starts at or after deadline and
+// the call returns Unavailable naming the template (or wait=true on a failed
+// List so the caller's wait returns Unavailable), recording keptUID when List
+// fails or the loop expires. Once a read-back returns NotFound,
+// createImageTemplate keeps ctx so the replacement create is not cut off
+// partway.
 //
 // The caller holds lock.mu for writing. Another ate-env-api replica does not
 // hold that lock, thus it can create an actor on the failed template between
 // the in-use check and the delete.
-func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTemplateLock, atespace, base, name, image string, deleteDeadline time.Time) (deadline time.Time, wait bool, err error) {
-	failed, err := s.client.GetActorTemplate(ctx, atespace, name)
+func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTemplateLock, atespace, base, name, image string, deleteDeadline time.Time, seenDeleting bool) (deadline time.Time, wait bool, err error) {
+	entryCtx, cancelEntry := ctx, func() {}
+	if seenDeleting {
+		if cerr := callerContextErr(ctx); cerr != nil {
+			return time.Time{}, false, cerr
+		}
+		deleteDeadline = templateWaitDeadline(deleteDeadline, time.Now())
+		if !time.Now().Before(deleteDeadline) {
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return deleteDeadline, false, cerr
+			}
+			return deleteDeadline, false, errTemplateDeleting(name)
+		}
+		entryCtx, cancelEntry = context.WithDeadline(ctx, deleteDeadline)
+	}
+	failed, err := s.client.GetActorTemplate(entryCtx, atespace, name)
+	entryCtxErr := entryCtx.Err()
+	cancelEntry()
+	if cerr := callerContextErr(ctx); cerr != nil {
+		return time.Time{}, false, cerr
+	}
 	if errors.Is(err, ate.ErrNotFound) {
 		return time.Time{}, false, nil
 	}
 	if err != nil {
-		if cerr := callerContextErr(ctx); cerr != nil {
-			return time.Time{}, false, cerr
+		gerr := toGRPCError(err)
+		if seenDeleting && (entryCtxErr != nil || !time.Now().Before(deleteDeadline)) &&
+			(deadlineEndedCall(err, gerr, entryCtxErr, deleteDeadline) || transientControlPlaneError(gerr)) {
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return deleteDeadline, false, cerr
+			}
+			return deleteDeadline, false, errTemplateDeleting(name)
 		}
-		return time.Time{}, false, toGRPCError(err)
+		return time.Time{}, false, gerr
 	}
 	if !sameImageDigest(firstContainerImage(failed), image) {
 		return time.Time{}, false, nil
@@ -352,17 +397,30 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 	}
 	uid := failed.GetMetadata().GetUid()
 	golden := failed.GetStatus().GetGoldenSnapshotStatus().GetErrorMessage()
+	sawDeleting := templateDeleting(failed)
 
-	actors, err := s.client.List(ctx, atespace)
+	listCtx, cancelList := ctx, func() {}
+	if sawDeleting {
+		deleteDeadline = templateWaitDeadline(deleteDeadline, now)
+		if !now.Before(deleteDeadline) {
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return deleteDeadline, false, cerr
+			}
+			return deleteDeadline, false, errTemplateDeleting(name)
+		}
+		listCtx, cancelList = context.WithDeadline(ctx, deleteDeadline)
+	}
+	actors, err := s.client.List(listCtx, atespace)
+	cancelList()
 	if err != nil {
 		if cerr := callerContextErr(ctx); cerr != nil {
 			return time.Time{}, false, cerr
 		}
-		lock.keptUID, lock.keptAt = uid, now
-		if templateDeleting(failed) {
+		lock.keptUID, lock.keptAt = uid, time.Now()
+		if sawDeleting {
 			slog.WarnContext(ctx, "skipping delete retry for deleting failed actor template: cannot list its actors",
 				slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden), slog.Any("err", err))
-			return time.Time{}, true, nil
+			return deleteDeadline, true, nil
 		}
 		// The template stays usable for cold boots; try again later.
 		slog.WarnContext(ctx, "keeping actor template with a failed golden snapshot: cannot list its actors",
@@ -371,10 +429,10 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 	}
 	if n := templateUsers(actors, atespace, name, uid); n > 0 {
 		lock.keptUID, lock.keptAt = uid, now
-		if templateDeleting(failed) {
+		if sawDeleting {
 			slog.WarnContext(ctx, "skipping delete retry for deleting failed actor template: actors use it",
 				slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden), slog.Int("actors", n))
-			return time.Time{}, true, nil
+			return deleteDeadline, true, nil
 		}
 		slog.WarnContext(ctx, "keeping actor template with a failed golden snapshot: actors use it; delete it when none does to rebake",
 			slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden), slog.Int("actors", n))
@@ -387,7 +445,7 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 		if cerr := callerContextErr(ctx); cerr != nil {
 			return deadline, false, cerr
 		}
-		if templateDeleting(failed) {
+		if sawDeleting {
 			return deadline, false, errTemplateDeleting(name)
 		}
 		// An earlier delete wait spent the budget; leave keptUID unset so a
@@ -400,29 +458,75 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 	}
 	slog.WarnContext(ctx, "recreating actor template with a failed golden snapshot",
 		slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden))
+	expireDeleting := func() error {
+		// Re-check after observing deadline expiry so an equal caller deadline
+		// or concurrent cancel wins and leaves keptUID unset.
+		if cerr := callerContextErr(ctx); cerr != nil {
+			return cerr
+		}
+		lock.keptUID, lock.keptAt = uid, time.Now()
+		slog.WarnContext(ctx, "actor template with a failed golden snapshot is still being deleted; refusing use",
+			slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden),
+			slog.Duration("waited", time.Since(loopStart)))
+		return errTemplateDeleting(name)
+	}
 	backoff := templateRecreatePoll
 	loggedTransientDel := false
 	for {
 		// NotFound: the delete is done. Aborted: another delete, or the
 		// template reconciler, holds the template's lease; the uid
 		// precondition also answers Aborted for a template created again.
-		// For each, the read below decides.
-		delErr := s.client.DeleteActorTemplate(ctx, atespace, name, uid)
-		if delErr != nil {
-			if cerr := callerContextErr(ctx); cerr != nil {
-				return deadline, false, cerr
-			}
+		// For each, the read below decides. Once delete_time is observed,
+		// bound the delete and read-back by the remaining budget so a
+		// stalled RPC cannot hold lock.mu past deadline (TG-8).
+		delCtx, cancelDel := ctx, func() {}
+		if sawDeleting {
+			delCtx, cancelDel = context.WithDeadline(ctx, deadline)
+		}
+		delErr := s.client.DeleteActorTemplate(delCtx, atespace, name, uid)
+		delCtxErr := delCtx.Err()
+		cancelDel()
+		if cerr := callerContextErr(ctx); cerr != nil {
+			return deadline, false, cerr
+		}
+		if sawDeleting && (delCtxErr != nil || !time.Now().Before(deadline)) {
+			return deadline, false, expireDeleting()
 		}
 		delFailed := delErr != nil && !errors.Is(delErr, ate.ErrNotFound) && status.Code(delErr) != codes.Aborted
 		// Substrate sets delete_time before deleting the golden actor and
 		// tag, so a failed delete can leave the template deleting, or already
 		// gone after a lost reply. Read it back before keeping it for cold
-		// boots (TG-8).
-		cur, err := s.getOrCreateImageTemplate(ctx, atespace, base, name, image)
-		if err != nil {
-			if cerr := callerContextErr(ctx); cerr != nil {
-				return deadline, false, cerr
+		// boots (TG-8). Keep ctx for the replacement create once the template
+		// is observed gone.
+		readCtx, cancelRead := ctx, func() {}
+		if sawDeleting {
+			readCtx, cancelRead = context.WithDeadline(ctx, deadline)
+		}
+		cur, err := s.client.GetActorTemplate(readCtx, atespace, name)
+		readCtxErr := readCtx.Err()
+		cancelRead()
+		if cerr := callerContextErr(ctx); cerr != nil {
+			return deadline, false, cerr
+		}
+		switch {
+		case err == nil:
+			err = checkImageTemplateDigest(cur, name, image)
+		case errors.Is(err, ate.ErrNotFound):
+			cur, err = s.createImageTemplate(ctx, atespace, base, name, image)
+			if err != nil {
+				if cerr := callerContextErr(ctx); cerr != nil {
+					return deadline, false, cerr
+				}
 			}
+		default:
+			gerr := toGRPCError(err)
+			if sawDeleting && (readCtxErr != nil || !time.Now().Before(deadline)) &&
+				(deadlineEndedCall(err, gerr, readCtxErr, deadline) || transientControlPlaneError(gerr)) {
+				return deadline, false, expireDeleting()
+			}
+			err = gerr
+		}
+		if err != nil {
 			if delFailed {
 				lock.keptUID, lock.keptAt = uid, time.Now()
 				slog.WarnContext(ctx, "cannot delete actor template with a failed golden snapshot or read or recreate it",
@@ -433,6 +537,9 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 		}
 		if cur.GetMetadata().GetUid() != uid {
 			return deadline, templateDeleting(cur), nil
+		}
+		if templateDeleting(cur) {
+			sawDeleting = true
 		}
 		if delFailed {
 			if templateDeleting(cur) {
@@ -470,11 +577,7 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 		}
 		if !time.Now().Before(deadline) {
 			if templateDeleting(cur) {
-				lock.keptUID, lock.keptAt = uid, time.Now()
-				slog.WarnContext(ctx, "actor template with a failed golden snapshot is still being deleted; refusing use",
-					slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden),
-					slog.Duration("waited", time.Since(loopStart)))
-				return deadline, false, errTemplateDeleting(name)
+				return deadline, false, expireDeleting()
 			}
 			// The failed template has no delete_time: a create can use it.
 			lock.keptUID, lock.keptAt = uid, now

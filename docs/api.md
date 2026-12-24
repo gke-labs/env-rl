@@ -57,10 +57,12 @@ Manages the lifecycle of isolated execution environments (defined in [`proto/ate
 When `CreateEnvironment` (with `rootfs_image`), `EnsureImageTemplate`, or `WarmImage` (at entry,
 before releasing the template lock for its probe rounds) finds the derived template with
 `delete_time` set in Substrate, it waits up to 30 s (within the request deadline) for the template
-to disappear or be replaced, then creates or reuses it. If the template is still deleting after
-30 s, the call returns `Unavailable` naming the template and creates no actor. This also applies
-when recreating a failed derived template leaves `delete_time` set. A `CreateEnvironment` that
-names a template directly without `rootfs_image` reads no template and skips this check.
+to disappear or be replaced, then creates or reuses it. If no poll observes it gone or replaced
+before the 30 s deadline (no new poll is scheduled once 200 ms or less remains, and no read starts
+at or after the deadline), the call returns `Unavailable` naming the template and creates no actor.
+This also applies when recreating a failed derived template leaves `delete_time` set. A
+`CreateEnvironment` that names a template directly without `rootfs_image` reads no template and
+skips this check.
 
 ## ProcessService
 
