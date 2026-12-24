@@ -110,6 +110,7 @@ VERIFIER_RECORD_FORMAT = "ate_env.verifier.{step}.json"
 # The same variables the ate-env CLI reads, plus one for the image registry.
 API_ENV = "SUBSTRATE_ENV_API"
 TOKEN_ENV = "SUBSTRATE_ENV_AUTH_TOKEN"
+TOKEN_FILE_ENV = "SUBSTRATE_ENV_AUTH_TOKEN_FILE"
 REGISTRY_ENV = "SUBSTRATE_ENV_HARBOR_REGISTRY"
 # The probe that learns which user the image runs as; the test fakes answer it.
 WHOAMI_COMMAND = "id -un"
@@ -398,10 +399,12 @@ class AteEnvEnvironment(BaseEnvironment):
     @classmethod
     def resource_capabilities(cls) -> EnvironmentResourceCapabilities:
         # Limits come from the base template (Substrate requires both); a
-        # fractional CPU maps to millicores. Requests are not a separate knob.
-        return EnvironmentResourceCapabilities(
-            cpu_limit=True, memory_limit=True, fractional_cpus=True
-        )
+        # fractional CPU maps to millicores on Harbor releases that support it.
+        # Requests are not a separate knob.
+        kwargs: dict[str, bool] = {"cpu_limit": True, "memory_limit": True}
+        if "fractional_cpus" in EnvironmentResourceCapabilities.model_fields:
+            kwargs["fractional_cpus"] = True
+        return EnvironmentResourceCapabilities(**kwargs)
 
     @classmethod
     def preflight(cls, kwargs: dict[str, Any] | None = None) -> None:
@@ -1502,12 +1505,12 @@ async def _probe_api(api: str, token: str | None) -> str | None:
                 return None  # a server from before GetServerInfo; reachable
             if e.code == grpc.StatusCode.UNAUTHENTICATED:
                 return (
-                    f"{api} rejected the caller token; set {TOKEN_ENV} "
+                    f"{api} rejected the caller token; set {TOKEN_ENV} or {TOKEN_FILE_ENV} "
                     "(or --ek api_token) to the ate-env-api token"
                 )
             return f"cannot reach ate-env-api at {api}: {e}"
         except PermissionDeniedError as e:
-            return f"{api} denied the caller: {e}; check {TOKEN_ENV}"
+            return f"{api} denied the caller: {e}; check {TOKEN_ENV} or {TOKEN_FILE_ENV}"
         except TimeoutError:
             return f"no answer from ate-env-api at {api} within {_PREFLIGHT_TIMEOUT:g}s"
     finally:

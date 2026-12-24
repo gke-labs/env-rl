@@ -251,14 +251,17 @@ async def test_no_resources_means_the_default_template(fake, make_env):
 
 
 async def test_overrides_pick_the_class(fake, make_env):
+    from harbor.environments.capabilities import EnvironmentResourceCapabilities
+
     env = make_env(override_cpus=2, override_memory_mb=4096)
     await env.start(force_build=False)
     await env.stop(delete=True)
     assert fake.state.creates[-1]["template"] == "harbor-c2-m4096"
-    env = make_env(override_cpus=0.5)
-    await env.start(force_build=False)
-    await env.stop(delete=True)
-    assert fake.state.creates[-1]["template"] == "harbor-c500m-m512"
+    if "fractional_cpus" in EnvironmentResourceCapabilities.model_fields:
+        env = make_env(override_cpus=0.5)
+        await env.start(force_build=False)
+        await env.stop(delete=True)
+        assert fake.state.creates[-1]["template"] == "harbor-c500m-m512"
 
 
 async def test_ignored_resources_use_the_default_template(fake, make_env):
@@ -820,11 +823,15 @@ def test_definition_validation(fake, make_env, task_dir, tmp_path):
 
 
 def test_type_and_capabilities(fake, make_env):
+    from harbor.environments.capabilities import EnvironmentResourceCapabilities
+
     env = make_env()
     assert AteEnvEnvironment.type() == "ate-env"
     assert env.capabilities.mounted is False and env.capabilities.docker_compose is False
     caps = AteEnvEnvironment.resource_capabilities()
-    assert caps.cpu_limit and caps.memory_limit and caps.fractional_cpus and not caps.cpu_request
+    assert caps.cpu_limit and caps.memory_limit and not caps.cpu_request
+    if "fractional_cpus" in EnvironmentResourceCapabilities.model_fields:
+        assert caps.fractional_cpus
 
 
 async def test_preflight_checks_the_api_from_the_environment(fake, monkeypatch):
@@ -849,6 +856,28 @@ async def test_preflight_checks_the_api_from_the_environment(fake, monkeypatch):
     monkeypatch.setenv("SUBSTRATE_ENV_API", "127.0.0.1:1")
     with pytest.raises(SystemExit, match="cannot reach|no answer"):
         await asyncio.to_thread(AteEnvEnvironment.preflight)
+
+
+async def test_token_file_env_works_for_preflight_and_start(fake, make_env, tmp_path, monkeypatch):
+    """SUBSTRATE_ENV_AUTH_TOKEN_FILE works natively when SUBSTRATE_ENV_AUTH_TOKEN is unset."""
+    monkeypatch.setenv("SUBSTRATE_ENV_API", fake.addr)
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    fake.state.required_token = "file-tok"
+
+    good = tmp_path / "good-token"
+    good.write_text("file-tok\n")
+    bad = tmp_path / "bad-token"
+    bad.write_text("wrong-tok\n")
+
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(bad))
+    with pytest.raises(SystemExit, match="SUBSTRATE_ENV_AUTH_TOKEN_FILE"):
+        await asyncio.to_thread(AteEnvEnvironment.preflight)
+
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(good))
+    await asyncio.to_thread(AteEnvEnvironment.preflight)
+    env = make_env()
+    await env.start(force_build=False)
+    await env.stop(delete=True)
     # Inside a running loop (Harbor's local validation path) the probe runs on
     # a worker thread instead of being skipped. Only the negative case can run
     # here: the fake API is served by this very loop, which the call blocks.

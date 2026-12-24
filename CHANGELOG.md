@@ -156,6 +156,13 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-89 to FL-99;
   `docs/plans/ate-env-api/acceptance-criteria.md`, AE-33;
   `docs/plans/telemetry/acceptance-criteria.md`, AC-26.2; Ref #140).
+- `integrations/harbor` and `examples/miles`: guard `fractional_cpus` in
+  `AteEnvEnvironment.resource_capabilities()` (and fractional-CPU tests) so
+  `ate-env-harbor` works cleanly on Miles's `harbor-miles-v0.20.0` fork while
+  preserving `fractional_cpus=True` on Harbor `0.25`/`0.26`; key shared gRPC
+  clients by `SUBSTRATE_ENV_AUTH_TOKEN_FILE` when `SUBSTRATE_ENV_AUTH_TOKEN` is
+  unset; and add `examples/miles` (`run-miles-ate-env.sh` + README) for Miles
+  in-process Harbor golden smoke and `terminus-2` rollouts.
 - Harbor provider (`integrations/harbor`): `start` runs a best-effort 10 s liveness probe after
   readiness (outside `create_timeout_sec`) so `Env` records the sandbox's `uid` and guest boot ID.
   If that probe fails, the first later probe records the identity instead.
