@@ -154,9 +154,8 @@ type ImageWarmer interface {
 	WarmImage(ctx context.Context, image string, opts WarmOptions, onProbe func(WarmProbe)) (WarmCoverage, error)
 }
 
-// ProbePinner is an optional interface implemented by an ImageWarmer that can
-// pin preflight probes on their nodes with local suspend mode
-// (SUSPEND_MODE_LOCAL) instead of deleting them via WarmImage (issue #14).
+// ProbePinner lets the experimental preflight path manage probe lifetimes
+// outside WarmImage. Support for local suspend does not imply cache pinning.
 type ProbePinner interface {
 	// CheckSuspendLocal fails fast when the server does not support
 	// SUSPEND_MODE_LOCAL.

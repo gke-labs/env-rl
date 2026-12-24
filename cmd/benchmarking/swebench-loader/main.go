@@ -576,7 +576,7 @@ func preflightCmd(args []string, stderr io.Writer) (retErr error) {
 		goldenPoll    = fs.Duration("golden-poll", 10*time.Second, "How often to poll a baking golden.")
 		golden        = fs.String("golden", swebench.GoldenPolicyWait, "What the pass does about a golden that is not ready: "+preflightGoldenPolicies+".")
 		probeTimeout  = fs.Duration("probe-timeout", swebench.DefaultPreflightProbeTimeout, "Bound on one probe on the server: create, resume and node read (the server deletes a probe within its own 60s).")
-		pinLocal      = fs.Bool("pin-local", false, "Leave one probe per (image, node) suspended with SUSPEND_MODE_LOCAL (PAUSED) instead of deleting it, recording pinned probe IDs in preflight-coverage.json for preflight-reap.")
+		pinLocal      = fs.Bool("pin-local", false, "Experimental: retain one probe per (image, node) with local suspend for preflight-reap. Uploads run in the background. This does not pin image layers or golden snapshots and bypasses WarmImage slot limits.")
 		images        = fs.String("images", "", "Comma-separated images to restrict the pass to; default every image of the plan.")
 		domains       = fs.String("domains", "", "Comma-separated domains to restrict the pass to; default every domain of the plan.")
 	)

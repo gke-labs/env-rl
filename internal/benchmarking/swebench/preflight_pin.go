@@ -46,10 +46,10 @@ func isProbeNotFound(err error) bool {
 	return errors.Is(err, env.ErrNotFound) || status.Code(err) == codes.NotFound
 }
 
-// coverImagePinned warms one (image, domain) pair and keeps one locally
-// suspended (SUSPEND_MODE_LOCAL) probe per distinct node instead of deleting
-// all probes, so each node keeps the image layers and golden snapshot
-// referenced until swebench-loader preflight-reap removes them (issue #14).
+// coverImagePinned requests local suspend for one probe per observed node.
+// Substrate v1.1.0 retains the probe's own checkpoint, but releases the
+// bundle and restore references. The probe cannot guarantee that a later
+// job finds the image layers or golden snapshot in cache (issue #14).
 func (w *PreflightWarmer) coverImagePinned(
 	ctx context.Context,
 	di, ii int,

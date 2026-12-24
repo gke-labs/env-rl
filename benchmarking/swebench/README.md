@@ -601,8 +601,14 @@ configured by `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_INSECURE`.
    (`report -validate -footing warm -preflight-coverage` fails on it), so use
    `skip` only when each golden is ready before the pass or when the run needs
    no warm-footing report; `fail` waits and does not probe an image whose golden is not
-   ready, and reports its pairs short with `golden not ready`. The probes are deleted: the planner keeps each node's assigned
-   images under atelet's GC low watermark, so the layers stay until the run.
+   ready, and reports its pairs short with `golden not ready`. The default
+   pass deletes its probes. Planning below the GC low watermark reduces
+   eviction risk but cannot guarantee a cache hit at run time.
+
+   The experimental `-pin-local` path retains probe environments for
+   `preflight-reap`. It bypasses the server's `WarmImage` slot limits.
+   Local suspend defers checkpoint uploads and does not protect image layers
+   or golden snapshots from eviction. Do not use it to claim cache residency.
 
 ## Run
 

@@ -84,10 +84,10 @@ type PreflightOptions struct {
 	// EnsureWidth is how many templates are ensured, and later polled, at
 	// once; default 8.
 	EnsureWidth int
-	// PinLocal, when true, leaves one probe per (image, node) suspended on its
-	// node with SUSPEND_MODE_LOCAL (PAUSED) instead of deleting it, and records
-	// the pinned environment IDs in PreflightCoverage.Domains[*].Images[*].PinnedProbes
-	// so swebench-loader preflight-reap can delete them later (issue #14).
+	// PinLocal experimentally retains one probe per (image, node) and
+	// records its ID for preflight-reap. This path does not use WarmImage
+	// or its server-side slot limits. Local suspend defers the checkpoint
+	// upload without guaranteeing cache retention (issue #14).
 	PinLocal bool
 
 	now         func() time.Time
@@ -180,7 +180,7 @@ func NewPreflightWarmer(opts PreflightOptions) (*PreflightWarmer, error) {
 	}
 	if opts.PinLocal {
 		if _, ok := opts.Backend.(ProbePinner); !ok {
-			return nil, errors.New("preflight: -pin-local requires a backend that supports local suspend pinning")
+			return nil, errors.New("preflight: -pin-local requires a backend that supports local suspend")
 		}
 	}
 	if opts.RunID == "" {
