@@ -52,6 +52,12 @@ const (
 	// attach receives SIGINT, SIGTERM or SIGHUP (AT-26).
 	attachHangupTimeout = 5 * time.Second
 
+	// attachUnwindGrace bounds how long attach waits for Process.Attach to
+	// return after a stop signal cancels it. Attach returns at once unless it
+	// is blocked in a write to a stdout that no longer drains, which context
+	// cancellation cannot interrupt (AT-26, AT-36, AT-37).
+	attachUnwindGrace = 500 * time.Millisecond
+
 	// outputBudgetSuffix is the trailing text clients/go's followOutput appends
 	// when all 11 consecutive StreamProcessOutput attempts deliver no message.
 	// TestAT27AttachReportsLostSession exercises followOutput directly so a
@@ -247,10 +253,12 @@ func runAttach(ctx context.Context, client *env.Client, atespace, id string, opt
 	})
 	defer restore()
 
-	exit, err := proc.Attach(runCtx, env.AttachOptions{
-		Stdin:  stdin,
-		Stdout: opts.stdout,
-		Resize: resize,
+	exit, err := awaitAttach(runCtx, func() (*ateenvv1alpha.Process, error) {
+		return proc.Attach(runCtx, env.AttachOptions{
+			Stdin:  stdin,
+			Stdout: opts.stdout,
+			Resize: resize,
+		})
 	})
 	stopSignals()
 	// Restore before writing any diagnostic to stderr or waiting on SIGHUP so
@@ -271,6 +279,36 @@ func runAttach(ctx context.Context, client *env.Client, atespace, id string, opt
 		return exitError{code: code}
 	}
 	return nil
+}
+
+// awaitAttach runs attach in a goroutine and returns its result. When ctx ends
+// first (a stop signal or the caller), it waits at most attachUnwindGrace more
+// and then returns ctx.Err(), so a write to a stdout that no longer drains
+// cannot hold off the terminal restore and the hang-up. The goroutine of an
+// abandoned attach ends when its write does; the CLI exits right after.
+func awaitAttach(ctx context.Context, attach func() (*ateenvv1alpha.Process, error)) (*ateenvv1alpha.Process, error) {
+	type result struct {
+		exit *ateenvv1alpha.Process
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		exit, err := attach()
+		done <- result{exit, err}
+	}()
+	select {
+	case r := <-done:
+		return r.exit, r.err
+	case <-ctx.Done():
+	}
+	timer := time.NewTimer(attachUnwindGrace)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		return r.exit, r.err
+	case <-timer.C:
+		return nil, ctx.Err()
+	}
 }
 
 // watchAttachSignals records the first stop signal and cancels ctx, and sends
