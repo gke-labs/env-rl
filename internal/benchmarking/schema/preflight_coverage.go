@@ -93,6 +93,11 @@ type ImageCoverage struct {
 	// is the server's and was never confirmed); they hold a slot until
 	// someone sweeps them. Absent when none.
 	UndeletedProbes []string `json:"undeleted_probes,omitempty"`
+	// PinnedProbes maps each node to the locally suspended (PAUSED) probe
+	// environment kept on it when preflight ran with -pin-local (issue #14),
+	// so swebench-loader preflight-reap can delete them without listing
+	// environments. Absent when probes were not pinned.
+	PinnedProbes map[string]string `json:"pinned_probes,omitempty"`
 	// WaitedMS is how long the image's rounds waited for probe slots held by
 	// other passes. Only ate-env-api's WarmImage reports a wait, so the
 	// field is reserved for the warmers that call it (plan row 16); the
@@ -180,6 +185,11 @@ func (c PreflightCoverage) Validate() error {
 			for _, id := range img.UndeletedProbes {
 				if id == "" {
 					return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d] (%s): an empty undeleted probe id", i, d.Name, j, img.Image)
+				}
+			}
+			for node, id := range img.PinnedProbes {
+				if node == "" || id == "" {
+					return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d] (%s): pinned_probes entries must have non-empty node and probe id", i, d.Name, j, img.Image)
 				}
 			}
 			if img.WaitedMS < 0 || math.IsNaN(img.WaitedMS) || math.IsInf(img.WaitedMS, 0) {

@@ -84,6 +84,11 @@ type PreflightOptions struct {
 	// EnsureWidth is how many templates are ensured, and later polled, at
 	// once; default 8.
 	EnsureWidth int
+	// PinLocal, when true, leaves one probe per (image, node) suspended on its
+	// node with SUSPEND_MODE_LOCAL (PAUSED) instead of deleting it, and records
+	// the pinned environment IDs in PreflightCoverage.Domains[*].Images[*].PinnedProbes
+	// so swebench-loader preflight-reap can delete them later (issue #14).
+	PinLocal bool
 
 	now         func() time.Time
 	wakeBackoff time.Duration
@@ -172,6 +177,11 @@ func NewPreflightWarmer(opts PreflightOptions) (*PreflightWarmer, error) {
 	}
 	if opts.Backend == nil {
 		return nil, errors.New("preflight: a backend is required")
+	}
+	if opts.PinLocal {
+		if _, ok := opts.Backend.(ProbePinner); !ok {
+			return nil, errors.New("preflight: -pin-local requires a backend that supports local suspend pinning")
+		}
 	}
 	if opts.RunID == "" {
 		// A random suffix, as ate-env-api's WarmImage uses: two passes in one
@@ -283,6 +293,14 @@ func (w *PreflightWarmer) Run(ctx context.Context) (*schema.PreflightCoverage, e
 		RunID:         o.RunID,
 		StartedAt:     started,
 		Plan:          o.PlanPath,
+	}
+
+	if o.PinLocal {
+		pinner := o.Backend.(ProbePinner)
+		if err := pinner.CheckSuspendLocal(ctx); err != nil {
+			report.FinishedAt = o.now()
+			return report, fmt.Errorf("preflight -pin-local: %w", err)
+		}
 	}
 
 	goldens := newGoldenTracker(images, started)
@@ -728,6 +746,9 @@ func (w *PreflightWarmer) cover(ctx context.Context, domains []schema.PlacementD
 // streamed are listed in UndeletedProbes: the server deletes them when it
 // can, and the call that would have said so never ended.
 func (w *PreflightWarmer) coverImage(ctx context.Context, di, ii int, d schema.PlacementDomain, img string) schema.ImageCoverage {
+	if w.opts.PinLocal {
+		return w.coverImagePinned(ctx, di, ii, d, img, w.opts.Backend.(ProbePinner))
+	}
 	o := w.opts
 	ic := schema.ImageCoverage{Image: img, Nodes: []string{}, Wanted: d.Nodes}
 	opts := WarmOptions{

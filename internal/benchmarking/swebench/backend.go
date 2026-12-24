@@ -154,6 +154,22 @@ type ImageWarmer interface {
 	WarmImage(ctx context.Context, image string, opts WarmOptions, onProbe func(WarmProbe)) (WarmCoverage, error)
 }
 
+// ProbePinner is an optional interface implemented by an ImageWarmer that can
+// pin preflight probes on their nodes with local suspend mode
+// (SUSPEND_MODE_LOCAL) instead of deleting them via WarmImage (issue #14).
+type ProbePinner interface {
+	// CheckSuspendLocal fails fast when the server does not support
+	// SUSPEND_MODE_LOCAL.
+	CheckSuspendLocal(ctx context.Context) error
+	// CreateProbe creates a probe environment, wakes it onto a worker node so
+	// its layers and golden snapshot are loaded on that node, and returns the
+	// node name along with the live Sandbox handle (which must implement
+	// AsyncSuspender or ModeSuspender).
+	CreateProbe(ctx context.Context, id, image string, opts CreateOptions) (node string, sb Sandbox, err error)
+	// Delete removes a probe environment by ID.
+	Delete(ctx context.Context, id string) error
+}
+
 // WarmOptions shape one WarmImage call. A zero knob takes the server's
 // default (2 probes per node, 3 rounds, a 10 minute probe timeout).
 type WarmOptions struct {
@@ -547,6 +563,43 @@ func (b *EnvBackend) CreateWith(ctx context.Context, id, image string, opts Crea
 		return nil, fmt.Errorf("create %s: %w", id, err)
 	}
 	return envSandbox{e: e, deletes: b.deletes}, nil
+}
+
+// CreateProbe implements ProbePinner: it creates the probe environment with
+// opts, ensures it wakes on a node (running a no-op command when the initial
+// Environment does not yet report a node), and returns the node name and
+// Sandbox handle.
+func (b *EnvBackend) CreateProbe(ctx context.Context, id, image string, opts CreateOptions) (string, Sandbox, error) {
+	e, err := b.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+		Id:             id,
+		Atespace:       b.atespace,
+		Template:       &ateenvv1alpha.Template{Name: b.baseTemplate, Atespace: b.atespace},
+		RootfsImage:    image,
+		WorkerSelector: opts.WorkerSelector,
+	})
+	if err != nil {
+		return "", nil, fmt.Errorf("create %s: %w", id, err)
+	}
+	sb := envSandbox{e: e, deletes: b.deletes}
+	info, err := e.Info(ctx)
+	if err != nil {
+		return "", sb, fmt.Errorf("info %s: %w", id, err)
+	}
+	node := info.GetNode()
+	if node == "" {
+		if _, err := e.Shell(ctx, "true"); err != nil {
+			return "", sb, fmt.Errorf("wake %s: %w", id, err)
+		}
+		info, err = e.Info(ctx)
+		if err != nil {
+			return "", sb, fmt.Errorf("info %s after wake: %w", id, err)
+		}
+		node = info.GetNode()
+	}
+	if node == "" {
+		return "", sb, fmt.Errorf("probe %s reported no node after wake", id)
+	}
+	return node, sb, nil
 }
 
 // Adopt implements Adopter. It checks that the environment exists via

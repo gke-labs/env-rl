@@ -83,6 +83,8 @@ func runMain(args []string, stdout, stderr io.Writer) int {
 		err = planPlacementCmd(args[1:], stderr)
 	case "preflight":
 		err = preflightCmd(args[1:], stderr)
+	case "preflight-reap":
+		err = preflightReapCmd(args[1:], stdout, stderr)
 	case "convert-trace":
 		err = convertTraceCmd(args[1:])
 	case "report", "compare":
@@ -294,7 +296,7 @@ func idsDigest(ids []string) string {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, "usage: swebench-loader run [flags] | swebench-loader render-plan [flags] | swebench-loader resolve [flags] | swebench-loader plan-placement [flags] | swebench-loader preflight [flags] | swebench-loader convert-trace [flags] | swebench-loader report FILE... [-json OUT] | swebench-loader trajectory-assets FILE")
+	fmt.Fprintln(w, "usage: swebench-loader run [flags] | swebench-loader render-plan [flags] | swebench-loader resolve [flags] | swebench-loader plan-placement [flags] | swebench-loader preflight [flags] | swebench-loader preflight-reap [flags] | swebench-loader convert-trace [flags] | swebench-loader report FILE... [-json OUT] | swebench-loader trajectory-assets FILE")
 }
 
 func renderPlanCmd(args []string) error {
@@ -545,6 +547,9 @@ func planPlacementCmd(args []string, stderr io.Writer) error {
 // subcommand's tests.
 var testPreflightBackend swebench.ImageWarmer
 
+// testPreflightReapDeleter replaces the ate-env deleter in preflight-reap tests.
+var testPreflightReapDeleter func(ctx context.Context, id string) error
+
 // preflightCmd runs the PreflightWarmer over an image placement plan: it
 // ensures each image's derived template, waits for the golden, and probes
 // every node of every domain with the image, so the run that follows finds
@@ -571,6 +576,7 @@ func preflightCmd(args []string, stderr io.Writer) (retErr error) {
 		goldenPoll    = fs.Duration("golden-poll", 10*time.Second, "How often to poll a baking golden.")
 		golden        = fs.String("golden", swebench.GoldenPolicyWait, "What the pass does about a golden that is not ready: "+preflightGoldenPolicies+".")
 		probeTimeout  = fs.Duration("probe-timeout", swebench.DefaultPreflightProbeTimeout, "Bound on one probe on the server: create, resume and node read (the server deletes a probe within its own 60s).")
+		pinLocal      = fs.Bool("pin-local", false, "Leave one probe per (image, node) suspended with SUSPEND_MODE_LOCAL (PAUSED) instead of deleting it, recording pinned probe IDs in preflight-coverage.json for preflight-reap.")
 		images        = fs.String("images", "", "Comma-separated images to restrict the pass to; default every image of the plan.")
 		domains       = fs.String("domains", "", "Comma-separated domains to restrict the pass to; default every domain of the plan.")
 	)
@@ -680,9 +686,76 @@ func preflightCmd(args []string, stderr io.Writer) (retErr error) {
 		GoldenPoll:       *goldenPoll,
 		Golden:           *golden,
 		ProbeTimeout:     *probeTimeout,
+		PinLocal:         *pinLocal,
 		Images:           splitList(*images),
 		Domains:          splitList(*domains),
 	}, eventsPath, coveragePath, nil, stderr)
+	return err
+}
+
+// preflightReapCmd deletes all pinned probes recorded in a
+// preflight-coverage.json produced by `swebench-loader preflight -pin-local`.
+func preflightReapCmd(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("preflight-reap", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var (
+		coveragePath  = fs.String("coverage", "", "Path to preflight-coverage.json containing pinned_probes. Required.")
+		endpoint      = fs.String("endpoint", "127.0.0.1:7777", "ate-env-api address.")
+		atespace      = fs.String("atespace", "ate-env", "Substrate atespace of the pinned environments.")
+		baseTemplate  = fs.String("base-template", "default-template", "Base ActorTemplate (used only to open the backend client).")
+		connections   = fs.Int("connections", 1, "gRPC connections to ate-env-api.")
+		authTokenFile = fs.String("auth-token-file", "", "File with the ate-env-api bearer token; SUBSTRATE_ENV_AUTH_TOKEN otherwise.")
+		tlsCAFile     = fs.String("tls-ca-file", "", swebench.TLSCAFileUsage)
+		tlsServerName = fs.String("tls-server-name", "", swebench.TLSServerNameUsage)
+		concurrency   = fs.Int("concurrency", 16, "Maximum concurrent DeleteEnvironment calls.")
+	)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("preflight-reap takes no positional arguments, got %q", fs.Args())
+	}
+	if *coveragePath == "" {
+		return fmt.Errorf("-coverage is required")
+	}
+	if *concurrency < 1 {
+		return fmt.Errorf("-concurrency must be at least 1, got %d", *concurrency)
+	}
+	cov, err := swebench.ReadPreflightCoverage(*coveragePath)
+	if err != nil {
+		return err
+	}
+	pinned := swebench.PinnedProbes(cov)
+	if len(pinned) == 0 {
+		fmt.Fprintln(stdout, "preflight-reap: 0 pinned probes in", *coveragePath)
+		return nil
+	}
+
+	var deleter func(ctx context.Context, id string) error
+	if testPreflightReapDeleter != nil {
+		deleter = testPreflightReapDeleter
+	} else {
+		authToken, err := resolveAuthToken(*authTokenFile, os.Getenv)
+		if err != nil {
+			return err
+		}
+		tlsCfg, err := swebench.APITLSConfig(*tlsCAFile, *tlsServerName, *endpoint)
+		if err != nil {
+			return err
+		}
+		b, err := swebench.NewEnvBackend(*endpoint, *atespace, *baseTemplate, *connections, authToken, swebench.WithTLSConfig(tlsCfg))
+		if err != nil {
+			return err
+		}
+		defer b.Close()
+		deleter = b.Delete
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	res, err := swebench.ReapPinnedProbes(ctx, cov, deleter, *concurrency)
+	fmt.Fprintf(stdout, "preflight-reap: total=%d deleted=%d already_gone=%d failed=%d\n",
+		res.Total, res.Deleted, res.AlreadyGone, len(res.Failed))
 	return err
 }
 
