@@ -537,7 +537,17 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			if lockWaitStart.IsZero() {
 				lockWaitStart = time.Now()
 			}
-			lock.mu.Lock()
+			if seenDeleting {
+				locked, err := s.waitForTemplateDeleteOrLock(ctx, lock, atespace, name, deleteDeadline)
+				if err != nil {
+					return "", nil, nil, err
+				}
+				if !locked {
+					continue
+				}
+			} else {
+				lock.mu.Lock()
+			}
 		}
 		var (
 			recreateDeadline time.Time

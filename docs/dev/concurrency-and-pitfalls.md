@@ -135,10 +135,11 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   `codes.Unavailable`. On `Aborted`, or on a transient error once `delete_time` is set,
   `recreateFailedImageTemplate` keeps retrying `DeleteActorTemplate` under the write lock until that
   deadline. Before `delete_time` is observed, individual `DeleteActorTemplate` and read-back calls
-  keep the caller's context. Once `delete_time` is observed, the entry read, `List`,
-  `DeleteActorTemplate` retries, and read-back `GetActorTemplate` calls are bounded by the remaining
-  deadline (preserving earlier or equal caller deadlines and cancellation), while
-  `createImageTemplate` keeps the caller's context once a read-back returns `NotFound`. If the
+  keep the caller's context. Once `delete_time` is observed, subsequent write-lock acquisition (via
+  `waitForTemplateDeleteOrLock`, polling `TryLock` every `lockPoll` between unlocked delete polls),
+  the entry read, `List`, `DeleteActorTemplate` retries, and read-back `GetActorTemplate` calls are
+  bounded by the remaining deadline (preserving earlier or equal caller deadlines and cancellation),
+  while `createImageTemplate` keeps the caller's context once a read-back returns `NotFound`. If the
   deadline expires without observing the template gone or replaced while the caller context is live,
   the call returns `codes.Unavailable` naming it and creates no actor. Because Substrate has no
   background finalizer, `recreateDue` lets a failed template resume `DeleteActorTemplate` once

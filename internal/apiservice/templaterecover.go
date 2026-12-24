@@ -49,7 +49,7 @@ const (
 	// waitForTemplateDelete and recreateFailedImageTemplate, matching
 	// wakeRetryMaxBackoff and warmPollMax.
 	templateDeletePollMax = 2 * time.Second
-	// lockPoll is the wait between two tries of a read lock; see rlock.
+	// lockPoll is the wait between two tries of a lock; see rlock and wlock.
 	lockPoll = 10 * time.Millisecond
 )
 
@@ -66,9 +66,12 @@ type imageTemplateLocks struct {
 // created). Thus, in one process, no actor is created on a template while it
 // is deleted and recreated, and each actor created before the recreate is
 // seen by the in-use check. Creates take the read lock with rlock, which
-// gives up when the request's context ends; the recreate takes the write
-// lock without a context, and waits only for the creates in flight, each one
-// CreateActor call.
+// gives up when the request's context ends. Recreating a live failed template
+// takes the write lock without a context, and waits only for the creates in
+// flight, each one CreateActor call. Once a failed template is observed with
+// delete_time set, ensureImageTemplate bounds write-lock acquisition by the
+// caller context and the remaining templateRecreateTimeout deadline (see
+// wlock and waitForTemplateDeleteOrLock).
 type imageTemplateLock struct {
 	mu sync.RWMutex
 	// keptUID and keptAt record the failed template that was kept (actors
@@ -85,8 +88,8 @@ type imageTemplateLock struct {
 }
 
 // rlock takes l.mu for reading, or returns the context error when ctx ends
-// first. TryRLock fails while a writer waits, thus a pending recreate still
-// goes before new creates.
+// first. TryRLock fails while a writer waits in Lock, thus a pending
+// live-template recreate still goes before new creates.
 func (l *imageTemplateLock) rlock(ctx context.Context) error {
 	for !l.mu.TryRLock() {
 		select {
@@ -96,6 +99,32 @@ func (l *imageTemplateLock) rlock(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+// wlock takes l.mu for writing before deadline, polling every lockPoll like
+// rlock. It returns (false, nil) when deadline arrives while ctx is live, and
+// ctx's status error when ctx ends first (including a deadline equal to
+// deadline). Unlike sync.RWMutex.Lock, TryLock does not queue ahead of new
+// readers.
+func (l *imageTemplateLock) wlock(ctx context.Context, deadline time.Time) (bool, error) {
+	for {
+		if cerr := callerContextErr(ctx); cerr != nil {
+			return false, cerr
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return false, cerr
+			}
+			return false, nil
+		}
+		if l.mu.TryLock() {
+			return true, nil
+		}
+		if err := waitWithContext(ctx, min(lockPoll, remaining)); err != nil {
+			return false, err
+		}
+	}
 }
 
 func (l *imageTemplateLocks) get(atespace, name string) *imageTemplateLock {
@@ -259,26 +288,57 @@ func deadlineEndedCall(err, gerr, ctxErr error, deadline time.Time) bool {
 // last poll (including inside the final templateRecreatePoll window) returns
 // Unavailable.
 func (s *Server) waitForTemplateDelete(ctx context.Context, atespace, name string, deadline time.Time) error {
+	_, err := s.waitForTemplateDeleteOrLock(ctx, nil, atespace, name, deadline)
+	return err
+}
+
+// waitForTemplateDeleteOrLock runs waitForTemplateDelete and, when lock is
+// non-nil, tries to take lock.mu for writing during each sleep between polls
+// (via wlock). It returns (true, nil) holding lock.mu for writing when it
+// acquires the lock before deadline, (false, nil) without holding lock.mu when
+// a poll observes name gone or replaced without delete_time, and (false, err)
+// without holding lock.mu otherwise.
+func (s *Server) waitForTemplateDeleteOrLock(ctx context.Context, lock *imageTemplateLock, atespace, name string, deadline time.Time) (bool, error) {
 	backoff := templateRecreatePoll
 	loggedReadErr := false
 	for {
 		if cerr := callerContextErr(ctx); cerr != nil {
-			return cerr
+			return false, cerr
 		}
-		remaining := time.Until(deadline)
+		now := time.Now()
+		remaining := deadline.Sub(now)
 		if remaining <= 0 {
-			return errTemplateDeleting(name)
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return false, cerr
+			}
+			return false, errTemplateDeleting(name)
 		}
-		if err := waitWithContext(ctx, templatePollSleep(backoff, remaining)); err != nil {
-			return err
+		sleep := templatePollSleep(backoff, remaining)
+		if lock != nil {
+			waitUntil := deadline
+			if sleep < remaining {
+				waitUntil = now.Add(sleep)
+			}
+			locked, err := lock.wlock(ctx, waitUntil)
+			if err != nil {
+				return false, err
+			}
+			if locked {
+				return true, nil
+			}
+		} else if err := waitWithContext(ctx, sleep); err != nil {
+			return false, err
 		}
 		backoff = min(backoff*2, templateDeletePollMax)
 		if cerr := callerContextErr(ctx); cerr != nil {
-			return cerr
+			return false, cerr
 		}
-		now := time.Now()
+		now = time.Now()
 		if !now.Before(deadline) {
-			return errTemplateDeleting(name)
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return false, cerr
+			}
+			return false, errTemplateDeleting(name)
 		}
 		readBy := deadline
 		if capEnd := now.Add(DefaultWakeStateReadCap); capEnd.Before(readBy) {
@@ -289,21 +349,21 @@ func (s *Server) waitForTemplateDelete(ctx context.Context, atespace, name strin
 		readCtxErr := readCtx.Err()
 		cancelRead()
 		if cerr := callerContextErr(ctx); cerr != nil {
-			return cerr
+			return false, cerr
 		}
 		if err == nil {
 			if !templateDeleting(cur) {
-				return nil
+				return false, nil
 			}
 			continue
 		}
 		if errors.Is(err, ate.ErrNotFound) {
-			return nil
+			return false, nil
 		}
 		gerr := toGRPCError(err)
 		readTimedOut := deadlineEndedCall(err, gerr, readCtxErr, readBy)
 		if !readTimedOut && !transientControlPlaneError(gerr) {
-			return gerr
+			return false, gerr
 		}
 		if !loggedReadErr && (!readTimedOut || time.Now().Before(deadline)) {
 			loggedReadErr = true

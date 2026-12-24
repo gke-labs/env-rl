@@ -1489,6 +1489,325 @@ func TestTG8RecreateDeleteTime(t *testing.T) {
 		})
 	}
 
+	for _, tc := range []struct {
+		name        string
+		budget      time.Duration
+		makeCtx     func() (context.Context, context.CancelFunc)
+		wantCode    codes.Code
+		wantElapsed time.Duration
+		wantGets    int
+		wantLastGet time.Duration
+	}{
+		{
+			name: "caller_deadline_before_budget",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 250*time.Millisecond)
+			},
+			wantCode:    codes.DeadlineExceeded,
+			wantElapsed: 250 * time.Millisecond,
+			wantGets:    2,
+		},
+		{
+			name: "caller_deadline_at_budget",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 30*time.Second)
+			},
+			wantCode:    codes.DeadlineExceeded,
+			wantElapsed: 30 * time.Second,
+			wantGets:    19,
+			wantLastGet: 29*time.Second + 800*time.Millisecond,
+		},
+		{
+			name: "caller_canceled",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				time.AfterFunc(155*time.Millisecond, cancel)
+				return ctx, cancel
+			},
+			wantCode:    codes.Canceled,
+			wantElapsed: 155 * time.Millisecond,
+			wantGets:    1,
+		},
+		{
+			name: "delete_budget",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.Background(), func() {}
+			},
+			wantCode:    codes.Unavailable,
+			wantElapsed: 30 * time.Second,
+			wantGets:    19,
+			wantLastGet: 29*time.Second + 800*time.Millisecond,
+		},
+		{
+			name:   "delete_budget_unaligned",
+			budget: 155 * time.Millisecond,
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.Background(), func() {}
+			},
+			wantCode:    codes.Unavailable,
+			wantElapsed: 155 * time.Millisecond,
+			wantGets:    1,
+		},
+	} {
+		t.Run("write_lock_held_by_reader_"+tc.name, func(t *testing.T) {
+			if tc.budget != 0 {
+				SetTemplateRecreateTimeout(t, tc.budget)
+			}
+			synctest.Test(t, func(bt *testing.T) {
+				srv, ctrl, wrap := newTG8Server(bt)
+				old := makeTG8Derived(bt, ctrl, "seeded", tg8RootfsImage, true, time.Hour)
+				old.Metadata.DeleteTime = old.Metadata.UpdateTime
+				ctrl.AddTemplate(old)
+
+				lock := srv.imageTemplates.get(tg8Atespace, tg8Derived)
+				lock.mu.RLock()
+				released := false
+				defer func() {
+					if !released {
+						lock.mu.RUnlock()
+					}
+				}()
+
+				start := time.Now()
+				ctx, cancel := tc.makeCtx()
+				defer cancel()
+				_, err := srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+					Id: "env-1", RootfsImage: tg8RootfsImage,
+				})
+				if lock.mu.TryLock() {
+					lock.mu.Unlock()
+					bt.Fatal("reader lock was not still held when CreateEnvironment returned")
+				}
+				if tc.wantCode == codes.Unavailable {
+					assertTG8DeletingErr(bt, err)
+				} else if status.Code(err) != tc.wantCode {
+					bt.Fatalf("err = %v, want %s", err, tc.wantCode)
+				}
+				if elapsed := time.Since(start); elapsed != tc.wantElapsed {
+					bt.Errorf("elapsed = %s, want %s", elapsed, tc.wantElapsed)
+				}
+				gets, creates, deletes, actors := wrap.counts()
+				if gets != tc.wantGets || creates != 0 || deletes != 0 {
+					bt.Errorf("gets=%d creates=%d deletes=%d, want %d, 0, 0", gets, creates, deletes, tc.wantGets)
+				}
+				if tc.wantLastGet != 0 {
+					wrap.mu.Lock()
+					lastGet := wrap.derivedGetTimes[len(wrap.derivedGetTimes)-1].Sub(start)
+					wrap.mu.Unlock()
+					if lastGet != tc.wantLastGet {
+						bt.Errorf("last derived get at %s, want %s", lastGet, tc.wantLastGet)
+					}
+				}
+				assertTG8ActorsOn(bt, actors, 0, "")
+				if lock.keptUID != "" {
+					bt.Errorf("keptUID = %q, want empty", lock.keptUID)
+				}
+
+				lock.mu.RUnlock()
+				released = true
+				if !lock.mu.TryLock() {
+					bt.Fatal("imageTemplateLock stayed held after releasing reader")
+				}
+				lock.mu.Unlock()
+			})
+		})
+	}
+
+	t.Run("write_lock_held_by_reader_released_resumes_delete", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			srv, ctrl, wrap := newTG8Server(bt)
+			old := makeTG8Derived(bt, ctrl, "seeded", tg8RootfsImage, true, time.Hour)
+			old.Metadata.DeleteTime = old.Metadata.UpdateTime
+			ctrl.AddTemplate(old)
+
+			lock := srv.imageTemplates.get(tg8Atespace, tg8Derived)
+			lock.mu.RLock()
+			go func() {
+				time.Sleep(50 * time.Millisecond)
+				lock.mu.RUnlock()
+			}()
+
+			start := time.Now()
+			if _, err := srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{
+				Id: "env-1", RootfsImage: tg8RootfsImage,
+			}); err != nil {
+				bt.Fatalf("CreateEnvironment: %v", err)
+			}
+			if elapsed := time.Since(start); elapsed < 50*time.Millisecond || elapsed > 50*time.Millisecond+lockPoll {
+				bt.Errorf("elapsed = %s, want in [50ms, %s]", elapsed, 50*time.Millisecond+lockPoll)
+			}
+			tmpl := ctrl.Template(tg8Atespace, tg8Derived)
+			if tmpl == nil || tmpl.GetMetadata().GetUid() == "seeded" || tmpl.GetMetadata().GetDeleteTime() != nil {
+				bt.Fatalf("template = %v, want recreated live template", tmpl)
+			}
+			_, creates, deletes, actors := wrap.counts()
+			if creates != 1 || deletes != 1 {
+				bt.Errorf("creates=%d deletes=%d, want 1 and 1", creates, deletes)
+			}
+			assertTG8ActorsOn(bt, actors, 1, tmpl.GetMetadata().GetUid())
+			if !lock.mu.TryLock() {
+				bt.Fatal("imageTemplateLock stayed held after recreate")
+			}
+			lock.mu.Unlock()
+		})
+	})
+
+	t.Run("write_lock_held_by_reader_shares_budget", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			srv, ctrl, wrap := newTG8Server(bt)
+			old := makeTG8Derived(bt, ctrl, "seeded", tg8RootfsImage, true, time.Hour)
+			old.Metadata.DeleteTime = old.Metadata.UpdateTime
+			ctrl.AddTemplate(old)
+			wrap.onDeleteTemplate = func(ctx context.Context, call int, req *ateapipb.DeleteActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+				select {
+				case <-ctx.Done():
+					return nil, status.FromContextError(ctx.Err()).Err(), true
+				case <-time.After(45 * time.Second):
+					return nil, status.Error(codes.Unavailable, "stalled"), true
+				}
+			}
+
+			lock := srv.imageTemplates.get(tg8Atespace, tg8Derived)
+			lock.mu.RLock()
+			go func() {
+				time.Sleep(5 * time.Second)
+				lock.mu.RUnlock()
+			}()
+
+			start := time.Now()
+			_, err := srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{
+				Id: "env-1", RootfsImage: tg8RootfsImage,
+			})
+			assertTG8DeletingErr(bt, err)
+			if elapsed := time.Since(start); elapsed != 30*time.Second {
+				bt.Errorf("elapsed = %s, want 30s shared budget", elapsed)
+			}
+			_, creates, deletes, actors := wrap.counts()
+			if creates != 0 || deletes != 1 {
+				bt.Errorf("creates=%d deletes=%d, want 0 and 1", creates, deletes)
+			}
+			assertTG8ActorsOn(bt, actors, 0, "")
+			if !lock.mu.TryLock() {
+				bt.Fatal("imageTemplateLock stayed held after stalled delete")
+			}
+			kept := lock.keptUID
+			lock.mu.Unlock()
+			if kept != "seeded" {
+				bt.Errorf("keptUID = %q, want seeded", kept)
+			}
+		})
+	})
+
+	t.Run("write_lock_held_by_reader_removed_externally", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			srv, ctrl, wrap := newTG8Server(bt)
+			old := makeTG8Derived(bt, ctrl, "seeded", tg8RootfsImage, true, time.Hour)
+			old.Metadata.DeleteTime = old.Metadata.UpdateTime
+			ctrl.AddTemplate(old)
+
+			lock := srv.imageTemplates.get(tg8Atespace, tg8Derived)
+			lock.mu.RLock()
+			released := false
+			defer func() {
+				if !released {
+					lock.mu.RUnlock()
+				}
+			}()
+			time.AfterFunc(time.Second, func() { ctrl.RemoveTemplate(tg8Atespace, tg8Derived) })
+
+			start := time.Now()
+			if _, err := srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{
+				Id: "env-1", RootfsImage: tg8RootfsImage,
+			}); err != nil {
+				bt.Fatalf("CreateEnvironment: %v", err)
+			}
+			if lock.mu.TryLock() {
+				lock.mu.Unlock()
+				bt.Fatal("reader lock was not still held when CreateEnvironment returned")
+			}
+			if elapsed := time.Since(start); elapsed != 1400*time.Millisecond {
+				bt.Errorf("elapsed = %s, want 1.4s", elapsed)
+			}
+			tmpl := ctrl.Template(tg8Atespace, tg8Derived)
+			if tmpl == nil || tmpl.GetMetadata().GetUid() == "seeded" || tmpl.GetMetadata().GetDeleteTime() != nil {
+				bt.Fatalf("template = %v, want recreated live template", tmpl)
+			}
+			_, creates, deletes, actors := wrap.counts()
+			if creates != 1 || deletes != 0 {
+				bt.Errorf("creates=%d deletes=%d, want 1 and 0", creates, deletes)
+			}
+			assertTG8ActorsOn(bt, actors, 1, tmpl.GetMetadata().GetUid())
+
+			lock.mu.RUnlock()
+			released = true
+			if !lock.mu.TryLock() {
+				bt.Fatal("imageTemplateLock stayed held after releasing reader")
+			}
+			lock.mu.Unlock()
+		})
+	})
+
+	t.Run("write_lock_held_by_writer_caller_deadline", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			srv, ctrl, wrap := newTG8Server(bt)
+			old := makeTG8Derived(bt, ctrl, "seeded", tg8RootfsImage, true, time.Hour)
+			old.Metadata.DeleteTime = old.Metadata.UpdateTime
+			ctrl.AddTemplate(old)
+
+			lock := srv.imageTemplates.get(tg8Atespace, tg8Derived)
+			lock.mu.RLock()
+			held := "r"
+			defer func() {
+				switch held {
+				case "r":
+					lock.mu.RUnlock()
+				case "w":
+					lock.mu.Unlock()
+				}
+			}()
+
+			start := time.Now()
+			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+					Id: "env-1", RootfsImage: tg8RootfsImage,
+				})
+				done <- err
+			}()
+			// Let CreateEnvironment finish its initial read and park in wlock,
+			// then replace the reader with a writer before the next lockPoll.
+			synctest.Wait()
+			lock.mu.RUnlock()
+			lock.mu.Lock()
+			held = "w"
+
+			err := <-done
+			if status.Code(err) != codes.DeadlineExceeded {
+				bt.Fatalf("err = %v, want DeadlineExceeded", err)
+			}
+			if elapsed := time.Since(start); elapsed != 250*time.Millisecond {
+				bt.Errorf("elapsed = %s, want 250ms", elapsed)
+			}
+			_, creates, deletes, actors := wrap.counts()
+			if creates != 0 || deletes != 0 {
+				bt.Errorf("creates=%d deletes=%d, want 0 and 0", creates, deletes)
+			}
+			assertTG8ActorsOn(bt, actors, 0, "")
+			if lock.keptUID != "" {
+				bt.Errorf("keptUID = %q, want empty", lock.keptUID)
+			}
+
+			lock.mu.Unlock()
+			held = ""
+			if !lock.mu.TryLock() {
+				bt.Fatal("imageTemplateLock stayed held after releasing writer")
+			}
+			lock.mu.Unlock()
+		})
+	})
+
 	t.Run("replacement_create_keeps_caller_ctx_after_not_found", func(t *testing.T) {
 		synctest.Test(t, func(bt *testing.T) {
 			srv, ctrl, wrap := newTG8Server(bt)

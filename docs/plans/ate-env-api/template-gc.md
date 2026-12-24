@@ -277,10 +277,11 @@ and again after:
   observes the template gone or replaced before the deadline (including a removal after the last
   poll in the final 200 ms), the call returns `Unavailable` and names the template. It never creates
   an actor on it. This changes `AE-5`'s fallback in `recreateFailedImageTemplate`
-  (`internal/apiservice/templaterecover.go`): once `delete_time` is observed, its entry read, actor
-  list, delete retries, and read-backs share the remaining 30 s deadline (preserving earlier or
-  equal caller deadlines and cancellation), and when the deadline expires without observing removal
-  or replacement, the create returns `Unavailable` instead of cold-booting on the deleting template.
+  (`internal/apiservice/templaterecover.go`): once `delete_time` is observed, subsequent write-lock
+  acquisition, entry read, actor list, delete retries, and read-backs share the remaining 30 s
+  deadline (preserving earlier or equal caller deadlines and cancellation), and when the deadline
+  expires without observing removal or replacement, the create returns `Unavailable` instead of
+  cold-booting on the deleting template.
 - A `CreateEnvironment` that names a derived template directly reads no template today
   (`server.go:300-315`). With all new flags off it still reads none, so it does not see
   `delete_time` (the limit of `TG-8`). With the sweep on and a record for the name, it obeys the
