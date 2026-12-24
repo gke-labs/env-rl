@@ -3,9 +3,10 @@
 Status: proposal, 2026-12-15, checked against `main` at `ec6bde27` and Substrate `v1.1.0`
 (missing-image leftovers observed on `go.ate.dev/substrate v1.0.0`). The criteria are rows `TG-1` to
 `TG-45` of [acceptance-criteria.md](./acceptance-criteria.md), group `TG`. Decisions `TG-A` to
-`TG-I` are proposals until the review. PR 3 (`TG-8`) is implemented by #355. Issue: #44 (gap 9 of
-the threat model, the last open part of the lifecycle item). This plan touches the fleet lifecycle
-area; [Overlaps](#overlaps-with-the-fleet-lifecycle-plans) lists where it interacts with
+`TG-I` are proposals until the review. PR 1 is merged in #353, PR 2 (`TG-1` to `TG-7`) is
+implemented by #359, and PR 3 (`TG-8`) is implemented by #355. Issue: #44 (gap 9 of the threat
+model, the last open part of the lifecycle item). This plan touches the fleet lifecycle area;
+[Overlaps](#overlaps-with-the-fleet-lifecycle-plans) lists where it interacts with
 [time-to-live.md](../fleet-sdk/time-to-live.md), [reap-by-label.md](../fleet-sdk/reap-by-label.md),
 and [environment-metadata.md](./environment-metadata.md).
 
