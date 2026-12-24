@@ -28,6 +28,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/agent-substrate/env/internal/apiservice"
@@ -587,4 +588,45 @@ func TestAttachHelpers(t *testing.T) {
 	if !errors.Is(wrapped, inner) {
 		t.Error("sanitizeErr dropped wrapped error chain")
 	}
+}
+
+type blockingAttachWriter struct {
+	entered chan struct{}
+	release <-chan struct{}
+}
+
+func (w blockingAttachWriter) Write(p []byte) (int, error) {
+	close(w.entered)
+	<-w.release
+	return len(p), nil
+}
+
+func TestWriteBestEffort(t *testing.T) {
+	writeBestEffort(nil, "ignored\n")
+
+	synctest.Test(t, func(bt *testing.T) {
+		var buf bytes.Buffer
+		start := time.Now()
+		writeBestEffort(&buf, "ate-env: warn\n")
+		if got := buf.String(); got != "ate-env: warn\n" {
+			bt.Errorf("buf = %q, want %q", got, "ate-env: warn\n")
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			bt.Errorf("ready write elapsed = %s, want 0", elapsed)
+		}
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+		start = time.Now()
+		writeBestEffort(blockingAttachWriter{entered: entered, release: release}, "ate-env: blocked\n")
+		if elapsed := time.Since(start); elapsed != attachUnwindGrace {
+			bt.Errorf("blocked write elapsed = %s, want %s", elapsed, attachUnwindGrace)
+		}
+		select {
+		case <-entered:
+		default:
+			bt.Error("writeBestEffort did not start Write before timing out")
+		}
+	})
 }

@@ -1437,108 +1437,191 @@ func TestAT37AttachRestoresTerminalOnSignal(t *testing.T) {
 }
 
 // TestAT37AttachSignalWhileStdoutBlocked checks AT-26, AT-36 and AT-37 when
-// stdout stops draining: a stop signal still restores the terminal before the
-// SIGHUP, sends one SIGNAL_HUP and exits with 128 plus the signal number. The
-// stdout pipe stays open and unread, so a write that context cancellation
-// cannot interrupt holds Attach for the whole test.
+// stdout stops draining (and when stderr shares that full pipe, as with 2>&1):
+// a stop signal still restores the terminal before the SIGHUP, sends one
+// SIGNAL_HUP and exits with 128 plus the signal number, even when a failed
+// hang-up or terminal restore emits a warning. The pipe stays open and unread,
+// so writes that context cancellation cannot interrupt hold Attach (and any
+// shared-stderr warning) for the whole test.
 func TestAT37AttachSignalWhileStdoutBlocked(t *testing.T) {
-	_, slave := openTestPTY(t, 24, 80)
-	before := getTestTermios(t, slave)
-	assertCookedTermios(t, before)
+	cases := []struct {
+		name        string
+		shareStderr bool
+		signalErr   error
+		closeMaster bool
+	}{
+		{
+			name: "hang-up succeeds",
+		},
+		{
+			name:        "hang-up fails with shared stderr",
+			shareStderr: true,
+			signalErr:   status.Error(codes.Unavailable, "unavailable"),
+		},
+		{
+			name:        "restore and hang-up fail with shared stderr",
+			shareStderr: true,
+			signalErr:   status.Error(codes.Unavailable, "unavailable"),
+			closeMaster: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			master, slave := openTestPTY(t, 24, 80)
+			before := getTestTermios(t, slave)
+			assertCookedTermios(t, before)
 
-	const chunk = 64 << 10
-	filled := make(chan struct{})
-	var filledOnce sync.Once
-	var duringSig termiosCapture
-	stub := newAttachStub()
-	stub.onStream = func(_ int, _ *ateenvv1alpha.StreamProcessOutputRequest, stream grpc.ServerStreamingServer[ateenvv1alpha.ProcessOutput]) error {
-		if err := stream.SendHeader(metadata.MD{}); err != nil {
+			const chunk = 64 << 10
+			filled := make(chan struct{})
+			var filledOnce sync.Once
+			var duringSig termiosCapture
+			stub := newAttachStub()
+			stub.onStream = func(_ int, _ *ateenvv1alpha.StreamProcessOutputRequest, stream grpc.ServerStreamingServer[ateenvv1alpha.ProcessOutput]) error {
+				if err := stream.SendHeader(metadata.MD{}); err != nil {
+					return err
+				}
+				// 2 MiB is far more than a pipe buffer holds, so the CLI's write to
+				// fd 1 blocks once the test stops reading. gRPC flow control then
+				// holds the later sends, so filled closes after the third chunk,
+				// which already exceeds the pipe buffer.
+				for i := 0; i < 32; i++ {
+					if err := stream.Send(&ateenvv1alpha.ProcessOutput{
+						Output: &ateenvv1alpha.ProcessOutput_Stdout{Stdout: bytes.Repeat([]byte("x"), chunk)},
+					}); err != nil {
+						return err
+					}
+					if i == 2 {
+						filledOnce.Do(func() { close(filled) })
+					}
+				}
+				<-stream.Context().Done()
+				return stream.Context().Err()
+			}
+			stub.onSignal = func(_ context.Context, req *ateenvv1alpha.SignalProcessRequest) (*ateenvv1alpha.Process, error) {
+				if !tc.closeMaster {
+					duringSig.record(slave)
+				}
+				if tc.signalErr != nil {
+					return nil, tc.signalErr
+				}
+				return &ateenvv1alpha.Process{ProcessId: req.GetProcessId()}, nil
+			}
+			addr := serveAttachStub(t, stub)
+
+			pr, pw, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The reader stays open until the test ends: closing it would turn the
+			// blocked write into EPIPE and hide the bug.
+			t.Cleanup(func() {
+				_ = pr.Close()
+				_ = pw.Close()
+			})
+
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			cmdArgs := append([]string{"-test.run=^TestAttachSubprocessHelper$", "--"}, attachArgs(addr)...)
+			cmd := exec.CommandContext(ctx, os.Args[0], cmdArgs...)
+			cmd.Env = append(os.Environ(), "ATE_ENV_TEST_ATTACH_SUBPROCESS=1")
+			cmd.Stdin = slave
+			cmd.Stdout = pw
+			var stderr bytes.Buffer
+			if tc.shareStderr {
+				cmd.Stderr = pw
+			} else {
+				cmd.Stderr = &stderr
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatalf("start helper: %v", err)
+			}
+			waitDone := make(chan error, 1)
+			go func() { waitDone <- cmd.Wait() }()
+			waited := false
+			defer func() {
+				if !waited {
+					cancel()
+					<-waitDone
+				}
+			}()
+			_ = pw.Close()
+
+			waitCh(t, filled, 10*time.Second, "192 KiB of stdout sent")
+			// Read one byte so the CLI has written to fd 1, then wait until the
+			// pipe buffer is full without draining further and give the CLI a
+			// moment to block in the next write.
+			if _, err := io.ReadFull(pr, make([]byte, 1)); err != nil {
+				t.Fatalf("read one stdout byte: %v", err)
+			}
+			waitPipeFull(t, pr, 5*time.Second)
+			time.Sleep(300 * time.Millisecond)
+			assertRawTermios(t, getTestTermios(t, slave))
+			if tc.closeMaster {
+				// Closing the PTY master hangs up the slave (opened with O_NOCTTY,
+				// so no SIGHUP is sent) and makes term.Restore fail with EIO.
+				if err := master.Close(); err != nil {
+					t.Fatalf("close PTY master: %v", err)
+				}
+				if _, err := readTermios(slave); err == nil {
+					t.Fatal("TCGETS succeeded after closing PTY master, want hang-up error")
+				}
+			}
+			if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				t.Fatalf("send SIGTERM: %v", err)
+			}
+
+			waitErr := waitCh(t, waitDone, 8*time.Second, "attach exit with stdout blocked")
+			waited = true
+			var exitErr *exec.ExitError
+			if !errors.As(waitErr, &exitErr) || exitErr.ExitCode() != 128+int(syscall.SIGTERM) {
+				t.Fatalf("subprocess exit = %v (stderr=%q), want exit code %d", waitErr, stderr.String(), 128+int(syscall.SIGTERM))
+			}
+			got := stub.signalSnapshot()
+			if len(got) != 1 || got[0].req.GetSignal() != ateenvv1alpha.Signal_SIGNAL_HUP {
+				t.Fatalf("SignalProcess calls = %+v, want one SIGNAL_HUP", got)
+			}
+			if !tc.closeMaster {
+				if st := duringSig.get(t, "SignalProcess"); st != before {
+					t.Errorf("termios during SignalProcess = %+v, want %+v (restored before the hang-up)", st, before)
+				}
+				if after := getTestTermios(t, slave); after != before {
+					t.Errorf("termios after SIGTERM differs: before=%+v after=%+v", before, after)
+				}
+			}
+		})
+	}
+}
+
+// waitPipeFull waits without reading until pr holds at least its capacity minus
+// one byte (for the single byte already read from the first page).
+func waitPipeFull(t *testing.T, pr *os.File, timeout time.Duration) {
+	t.Helper()
+	var pipeSz int
+	if err := withFD(pr, func(fd int) error {
+		var err error
+		pipeSz, err = unix.FcntlInt(uintptr(fd), unix.F_GETPIPE_SZ, 0)
+		return err
+	}); err != nil {
+		t.Fatalf("F_GETPIPE_SZ: %v", err)
+	}
+	deadline := time.Now().Add(timeout)
+	var unread int
+	for {
+		if err := withFD(pr, func(fd int) error {
+			var err error
+			unread, err = unix.IoctlGetInt(fd, unix.TIOCINQ)
 			return err
+		}); err != nil {
+			t.Fatalf("TIOCINQ: %v", err)
 		}
-		// 2 MiB is far more than a pipe buffer holds, so the CLI's write to
-		// fd 1 blocks once the test stops reading. gRPC flow control then
-		// holds the later sends, so filled closes after the third chunk,
-		// which already exceeds the pipe buffer.
-		for i := 0; i < 32; i++ {
-			if err := stream.Send(&ateenvv1alpha.ProcessOutput{
-				Output: &ateenvv1alpha.ProcessOutput_Stdout{Stdout: bytes.Repeat([]byte("x"), chunk)},
-			}); err != nil {
-				return err
-			}
-			if i == 2 {
-				filledOnce.Do(func() { close(filled) })
-			}
+		if unread >= pipeSz-1 {
+			return
 		}
-		<-stream.Context().Done()
-		return stream.Context().Err()
-	}
-	stub.onSignal = func(_ context.Context, req *ateenvv1alpha.SignalProcessRequest) (*ateenvv1alpha.Process, error) {
-		duringSig.record(slave)
-		return &ateenvv1alpha.Process{ProcessId: req.GetProcessId()}, nil
-	}
-	addr := serveAttachStub(t, stub)
-
-	pr, pw, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	// The reader stays open until the test ends: closing it would turn the
-	// blocked write into EPIPE and hide the bug.
-	t.Cleanup(func() {
-		_ = pr.Close()
-		_ = pw.Close()
-	})
-
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-	defer cancel()
-	cmdArgs := append([]string{"-test.run=^TestAttachSubprocessHelper$", "--"}, attachArgs(addr)...)
-	cmd := exec.CommandContext(ctx, os.Args[0], cmdArgs...)
-	cmd.Env = append(os.Environ(), "ATE_ENV_TEST_ATTACH_SUBPROCESS=1")
-	cmd.Stdin = slave
-	cmd.Stdout = pw
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start helper: %v", err)
-	}
-	waitDone := make(chan error, 1)
-	go func() { waitDone <- cmd.Wait() }()
-	waited := false
-	defer func() {
-		if !waited {
-			cancel()
-			<-waitDone
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %s waiting for pipe to fill: %d/%d bytes", timeout, unread, pipeSz)
 		}
-	}()
-	_ = pw.Close()
-
-	waitCh(t, filled, 10*time.Second, "192 KiB of stdout sent")
-	// Read one byte so the CLI has written to fd 1, then stop reading and give
-	// it a moment to block in the next write.
-	if _, err := io.ReadFull(pr, make([]byte, 1)); err != nil {
-		t.Fatalf("read one stdout byte: %v", err)
-	}
-	time.Sleep(300 * time.Millisecond)
-	assertRawTermios(t, getTestTermios(t, slave))
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatalf("send SIGTERM: %v", err)
-	}
-
-	waitErr := waitCh(t, waitDone, 8*time.Second, "attach exit with stdout blocked")
-	waited = true
-	var exitErr *exec.ExitError
-	if !errors.As(waitErr, &exitErr) || exitErr.ExitCode() != 128+int(syscall.SIGTERM) {
-		t.Fatalf("subprocess exit = %v (stderr=%q), want exit code %d", waitErr, stderr.String(), 128+int(syscall.SIGTERM))
-	}
-	got := stub.signalSnapshot()
-	if len(got) != 1 || got[0].req.GetSignal() != ateenvv1alpha.Signal_SIGNAL_HUP {
-		t.Fatalf("SignalProcess calls = %+v, want one SIGNAL_HUP", got)
-	}
-	if st := duringSig.get(t, "SignalProcess"); st != before {
-		t.Errorf("termios during SignalProcess = %+v, want %+v (restored before the hang-up)", st, before)
-	}
-	if after := getTestTermios(t, slave); after != before {
-		t.Errorf("termios after SIGTERM differs: before=%+v after=%+v", before, after)
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

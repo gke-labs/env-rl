@@ -53,8 +53,9 @@ const (
 	attachHangupTimeout = 5 * time.Second
 
 	// attachUnwindGrace bounds how long attach waits for Process.Attach to
-	// return after a stop signal cancels it. Attach returns at once unless it
-	// is blocked in a write to a stdout that no longer drains, which context
+	// return after a stop signal cancels it, and for each best-effort
+	// stop-path warning written to stderr (terminal restore and hang-up). Both
+	// return at once unless stdout or stderr no longer drains, which context
 	// cancellation cannot interrupt (AT-26, AT-36, AT-37).
 	attachUnwindGrace = 500 * time.Millisecond
 
@@ -248,7 +249,7 @@ func runAttach(ctx context.Context, client *env.Client, atespace, id string, opt
 	}
 	restore := sync.OnceFunc(func() {
 		if rerr := restoreTerminal(stdin, oldState); rerr != nil {
-			fmt.Fprintf(opts.stderr, "ate-env: restoring terminal: %v\n", rerr)
+			writeBestEffort(opts.stderr, fmt.Sprintf("ate-env: restoring terminal: %v\n", rerr))
 		}
 	})
 	defer restore()
@@ -367,13 +368,46 @@ func stopSignalNumber(sig os.Signal) int {
 
 // hangUpProcess sends SIGNAL_HUP to proc, waiting at most attachHangupTimeout.
 // Subsequent stop signals wait out the 5s cap so back-to-back signals (such as
-// SIGHUP followed by SIGTERM) do not abort the hang-up before delivery.
+// SIGHUP followed by SIGTERM) do not abort the hang-up before delivery. Any
+// failure warning is written best effort so a full stderr cannot delay exit.
 func hangUpProcess(ctx context.Context, proc *env.Process, stderr io.Writer) {
 	hupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), attachHangupTimeout)
 	defer cancel()
 	if err := proc.Signal(hupCtx, ateenvv1alpha.Signal_SIGNAL_HUP); err != nil &&
 		!errors.Is(err, env.ErrProcessExited) && !errors.Is(err, env.ErrNotFound) {
-		fmt.Fprintf(stderr, "ate-env: sending SIGHUP to process %s: %s\n", escapeControl(proc.ID()), escapeControl(err.Error()))
+		writeBestEffort(stderr, fmt.Sprintf("ate-env: sending SIGHUP to process %s: %s\n", escapeControl(proc.ID()), escapeControl(err.Error())))
+	}
+}
+
+// writeBestEffort writes msg to w, waiting at most attachUnwindGrace. If w does
+// not drain in time (for example stderr sharing a full pipe with stdout via
+// 2>&1), it returns so a stop-path diagnostic cannot hold off the hang-up or
+// exit. An abandoned write ends when w unblocks; the CLI exits right after.
+// Inherited blocking descriptors do not support SetWriteDeadline, and setting
+// O_NONBLOCK would mutate a file description shared with stdout or the parent.
+func writeBestEffort(w io.Writer, msg string) {
+	if w == nil {
+		return
+	}
+	done := make(chan struct{})
+	var claimed atomic.Bool
+	go func() {
+		defer close(done)
+		if claimed.CompareAndSwap(false, true) {
+			_, _ = io.WriteString(w, msg)
+		}
+	}()
+	timer := time.NewTimer(attachUnwindGrace)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		if !claimed.CompareAndSwap(false, true) {
+			select {
+			case <-done:
+			default:
+			}
+		}
 	}
 }
 
