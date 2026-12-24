@@ -617,7 +617,8 @@ func checkImageTemplateDigest(tmpl *ateapipb.ActorTemplate, name, image string) 
 // createImageTemplate derives and creates name from base, returning the
 // existing winner (after a digest check) on AlreadyExists. When replace is true
 // (recreating a failed template after deleting it), it skips the
-// derived-template quota check and does not raise the cached count (TG-5). The
+// derived-template quota check and leaves count reconciliation to
+// recreateFailedImageTemplate's beginReplace/finishCreate bracket (TG-5). The
 // returned template may have delete_time set; callers must check
 // templateDeleting before using it.
 func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, image string, replace bool) (*ateapipb.ActorTemplate, error) {

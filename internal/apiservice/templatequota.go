@@ -347,6 +347,34 @@ func (c *templateCountCache) beginCreate(atespace, name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.beginPendingLocked(atespace, name)
+}
+
+// beginReplace marks a replacement of an existing derived template name as
+// pending and records name as already counted in any still-fresh cached entry
+// so a warm cache from before the replacement is preserved without
+// double-counting, while any list that refreshes during the replacement gap
+// still reconciles the new template on finishCreate. Every call must be paired
+// with finishCreate.
+func (c *templateCountCache) beginReplace(atespace, name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.beginPendingLocked(atespace, name)
+	now := time.Now()
+	if e, ok := c.entries[atespace]; ok {
+		if !now.Before(e.expiresAt) {
+			delete(c.entries, atespace)
+			return
+		}
+		if e.seenPending == nil {
+			e.seenPending = make(map[string]seenTemplate)
+		}
+		e.seenPending[name] = seenTemplate{live: true}
+	}
+}
+
+func (c *templateCountCache) beginPendingLocked(atespace, name string) {
 	if c.pending == nil {
 		c.pending = make(map[string]map[string]int)
 	}

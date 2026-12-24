@@ -334,6 +334,54 @@ func TestTG2TemplateCountCacheEvictionAndBounds(t *testing.T) {
 		})
 	})
 
+	t.Run("begin_replace_reconciles_gap_and_preserves_warm_cache", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			img1 := "example.com/t@sha256:" + strings.Repeat("1", 64)
+			n1 := "base-" + strings.Repeat("1", 12)
+
+			// Warm cache before beginReplace already includes n1.
+			var warm templateCountCache
+			seqW, startW := beginTestFlight(&warm, "ate-env")
+			storeTestFlight(&warm, "ate-env", seqW, startW, 1, []*ateapipb.ActorTemplate{
+				derivedTemplateProto(n1, "old-1", img1, false),
+			})
+			warm.beginReplace("ate-env", n1)
+			warm.finishCreate("ate-env", n1, "new-1", true)
+			if got := mustGetCached(t, &warm, "ate-env"); got != 1 {
+				t.Errorf("warm cache after replace = %d, want 1", got)
+			}
+			if len(warm.pending) != 0 || warm.entries["ate-env"].seenPending != nil {
+				t.Errorf("warm cleanup pending=%v seen=%v", warm.pending, warm.entries["ate-env"].seenPending)
+			}
+
+			// Refresh stored during the gap (missed n1) gets reconciled to 1;
+			// refreshes still in flight across finishCreate add +1 only when
+			// they omitted n1 or saw the old deleting row.
+			var gap templateCountCache
+			gap.beginReplace("ate-env", n1)
+			seqInflightGap, startInflightGap := beginTestFlight(&gap, "ate-env")
+			seqInflightOldLive, startInflightOldLive := beginTestFlight(&gap, "ate-env")
+			seqStoredGap, startStoredGap := beginTestFlight(&gap, "ate-env")
+			if got := storeTestFlight(&gap, "ate-env", seqStoredGap, startStoredGap, 0, nil); got != 0 {
+				t.Fatalf("stored gap count = %d, want 0", got)
+			}
+			gap.finishCreate("ate-env", n1, "new-1", true)
+			if got := mustGetCached(t, &gap, "ate-env"); got != 1 {
+				t.Errorf("cached gap count after finishCreate = %d, want 1", got)
+			}
+			if got := storeTestFlight(&gap, "ate-env", seqInflightGap, startInflightGap, 0, []*ateapipb.ActorTemplate{
+				derivedTemplateProto(n1, "old-1", img1, true),
+			}); got != 1 {
+				t.Errorf("inflight gap count = %d, want 1", got)
+			}
+			if got := storeTestFlight(&gap, "ate-env", seqInflightOldLive, startInflightOldLive, 1, []*ateapipb.ActorTemplate{
+				derivedTemplateProto(n1, "old-1", img1, false),
+			}); got != 1 {
+				t.Errorf("inflight old-live count = %d, want 1", got)
+			}
+		})
+	})
+
 	t.Run("invalidate_drops_entry_blocks_older_flight_and_detaches_shared", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var c templateCountCache

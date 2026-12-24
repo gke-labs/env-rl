@@ -233,8 +233,9 @@ Key non-obvious points:
   `templateCountCache`) before `CreateActorTemplate`. At or above the limit, it re-reads the derived
   template once to reuse a concurrent winner, and otherwise refuses with `codes.ResourceExhausted`
   and no `ate-env-start-failure` trailer. `recreateFailedImageTemplate` passes `replace=true` to
-  skip the check and the local count increment, and invalidates the cached count if a delete ends
-  without a replacement.
+  skip the quota check and brackets the replacement with `beginReplace`/`finishCreate` so a warm
+  cache from before the replacement is not double-counted while any refresh overlapping the
+  replacement gap still counts the new template (invalidating on a delete without replacement).
 - Derived templates running the same digest at another path match (`sameImageDigest`); on mismatch,
   `CreateEnvironment`, `GetImageStatus`, `EnsureImageTemplate`, and `WarmImage` return
   `codes.FailedPrecondition`.

@@ -532,8 +532,22 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 	}
 	deleted := false
 	recreated := false
+	newUID := ""
+	if s.DerivedTemplatesPerAtespace > 0 {
+		if failed.GetMetadata().GetDeleteTime() != nil {
+			// Another replica already marked the template for deletion, so any
+			// cached count may already omit it; drop the cache before tracking
+			// the replacement.
+			s.templateCounts.invalidate(atespace)
+		}
+		s.templateCounts.beginReplace(atespace, name)
+	}
 	defer func() {
-		if deleted && !recreated && s.DerivedTemplatesPerAtespace > 0 {
+		if s.DerivedTemplatesPerAtespace <= 0 {
+			return
+		}
+		s.templateCounts.finishCreate(atespace, name, newUID, recreated)
+		if deleted && !recreated {
 			// Drop the cached count so a retry or waiting sibling does not see
 			// the deleted template as still occupying a quota slot.
 			s.templateCounts.invalidate(atespace)
@@ -587,8 +601,11 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 		case err == nil:
 			err = checkImageTemplateDigest(cur, name, image)
 		case errors.Is(err, ate.ErrNotFound):
-			// replace=true skips the derived-template quota check and local
-			// count increment because this create replaces the deleted template (TG-5).
+			// replace=true skips the derived-template quota check and delegates
+			// cache reconciliation to recreateFailedImageTemplate's
+			// beginReplace/finishCreate bracket so pre-existing warm counts
+			// stay unchanged while refreshes during the replacement gap still
+			// count the replacement (TG-5).
 			cur, err = s.createImageTemplate(ctx, atespace, base, name, image, true)
 			if err != nil {
 				if cerr := callerContextErr(ctx); cerr != nil {
@@ -616,6 +633,7 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 			deleting := templateDeleting(cur)
 			if !deleting {
 				recreated = true
+				newUID = cur.GetMetadata().GetUid()
 			}
 			return deadline, deleting, nil
 		}

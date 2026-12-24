@@ -1829,6 +1829,67 @@ func TestTG5RecreateIsNotRefused(t *testing.T) {
 		})
 	})
 
+	t.Run("reconciles_refresh_during_replacement_gap", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			control, hook, srv, metrics := newInProcessQuotaServer(t, 1)
+			seedDerivedTemplate(t, control, failedGolden(), time.Hour)
+			ctx := context.Background()
+
+			enteredCreateA := make(chan struct{})
+			releaseCreateA := make(chan struct{})
+			closeReleaseA := sync.OnceFunc(func() { close(releaseCreateA) })
+			defer closeReleaseA()
+			hook.setOnCreate(func(_ context.Context, req *ateapipb.CreateActorTemplateRequest, next func() (*ateapipb.ActorTemplate, error)) (*ateapipb.ActorTemplate, error) {
+				if req.GetActorTemplate().GetMetadata().GetName() == testDerivedTemplate {
+					close(enteredCreateA)
+					<-releaseCreateA
+					return next()
+				}
+				return nil, status.Error(codes.Unavailable, "transient")
+			})
+
+			errA := make(chan error, 1)
+			go func() {
+				_, err := srv.EnsureImageTemplate(ctx, &ateenvv1alpha.EnsureImageTemplateRequest{
+					RootfsImage: testRootfsImage,
+				})
+				errA <- err
+			}()
+			<-enteredCreateA
+
+			// Ensure B while A's replacement is between DeleteActorTemplate and
+			// CreateActorTemplate: B's cold list sees 0 templates, then B's create fails.
+			_, err := srv.EnsureImageTemplate(ctx, &ateenvv1alpha.EnsureImageTemplateRequest{
+				RootfsImage: quotaImage(2),
+			})
+			if status.Code(err) != codes.Unavailable {
+				t.Fatalf("B code = %v (%v), want Unavailable", status.Code(err), err)
+			}
+
+			// Finish A and verify its replacement got a new UID.
+			closeReleaseA()
+			if err := <-errA; err != nil {
+				t.Fatalf("A recreate: %v", err)
+			}
+			gotTmpl := control.Template("ate-env", testDerivedTemplate)
+			if gotTmpl == nil || gotTmpl.GetMetadata().GetUid() == "" || gotTmpl.GetMetadata().GetUid() == "seeded" {
+				t.Fatalf("template after recreate = %v, want new uid", gotTmpl)
+			}
+
+			// C on the same replica must still hit the limit with only the single list call.
+			_, err = srv.EnsureImageTemplate(ctx, &ateenvv1alpha.EnsureImageTemplateRequest{
+				RootfsImage: quotaImage(3),
+			})
+			assertQuotaRefusal(t, err, "ate-env", 1, 1)
+			if got := hook.lists(); got != 1 {
+				t.Errorf("lists = %d, want 1", got)
+			}
+			if got, _ := quotaRefused(t, metrics, "ate-env"); got != 1 {
+				t.Errorf("quota refused = %v, want 1", got)
+			}
+		})
+	})
+
 	t.Run("reuses_concurrent_winner", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			control, hook, srv, metrics := newInProcessQuotaServer(t, 1)
