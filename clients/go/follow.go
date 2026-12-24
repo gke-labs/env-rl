@@ -36,8 +36,9 @@ const (
 	// reopens, as ShellRequest.Poll tolerates 10 failed polls.
 	outputAttempts = 11
 	// defaultOutputWindow is how long a follow stream stays open before
-	// the client ends it and reopens it, below the router's default
-	// five-minute route timeout.
+	// the client ends it and reopens it, and the age at which a
+	// Process.Attach input stream rotates before the next read, below the
+	// router's default five-minute route timeout.
 	defaultOutputWindow = 4 * time.Minute
 )
 
@@ -51,6 +52,10 @@ type followedOutput struct {
 	// byte once. A nil writer discards that stream's bytes while still
 	// advancing its offset.
 	stdout, stderr io.Writer
+	// disconnected, when set, is called on the follow's goroutine right
+	// after a resumable failure that passes the budget check, before the
+	// backoff and reopen. It must not block.
+	disconnected func()
 	// reconnected, when set, is called on the follow's goroutine after a
 	// stream reopened following a failure delivers its response headers
 	// or its first message, at most once per such stream. It must not
@@ -140,6 +145,9 @@ func (p *Process) followOutput(ctx context.Context, follow bool, offset int64, o
 			return fmt.Errorf("%w (process %s: %d output stream attempts in a row delivered nothing)", err, p.id, failed)
 		}
 		out.resumes++
+		if out.disconnected != nil {
+			out.disconnected()
+		}
 		onHeaders = out.reconnected
 		select {
 		case <-ctx.Done():

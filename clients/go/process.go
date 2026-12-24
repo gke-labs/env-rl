@@ -15,6 +15,7 @@
 package env
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -165,6 +166,14 @@ func (s outputStream) RecvMsg(m any) error {
 // as they happen; Close sends EOF. The process must have been started with
 // stdin enabled. Errors from the guest surface on Write or Close.
 func (p *Process) Stdin(ctx context.Context) (io.WriteCloser, error) {
+	w, err := p.openStdin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
+func (p *Process) openStdin(ctx context.Context) (*stdinWriter, error) {
 	stream, err := p.env.conn.process.WriteProcessInput(p.env.withEnv(ctx))
 	if err != nil {
 		return nil, fromGRPCError(err)
@@ -185,7 +194,9 @@ func (w *stdinWriter) Write(data []byte) (int, error) {
 	}
 	for i := 0; i < len(data); i += chunkSize {
 		end := min(i+chunkSize, len(data))
-		if err := w.send(&ateenvv1alpha.WriteProcessInputRequest{Data: data[i:end]}); err != nil {
+		// Copy each chunk so callers that reuse data cannot mutate a request
+		// retained by an interceptor or stats handler.
+		if err := w.send(&ateenvv1alpha.WriteProcessInputRequest{Data: bytes.Clone(data[i:end])}); err != nil {
 			return i, err
 		}
 	}
