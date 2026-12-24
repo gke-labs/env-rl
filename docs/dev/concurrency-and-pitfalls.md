@@ -109,13 +109,13 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
 
 ### 6. Idempotent derived `ActorTemplate` creation and failed golden-snapshot recovery
 
-- **`internal/apiservice/{imagetemplate.go,templaterecover.go,server.go}` (`DeriveImageTemplate`,
-  `keptUID`, `failedRepos`)**: Concurrent workers race on `<base>-<digest:12>`
-  (`ate.ImageTemplateDigestLen = 12` in `internal/ate/imagetemplate.go`), Substrate leaves failed
-  `golden_snapshot_status.error_message` unretried, and deleting an in-use template strips rootfs
-  volumes on resume. `CreateEnvironment` takes `imageTemplateLock` only when `rootfs_image` is set
-  (direct `Template.Name` creates skip it), and `ensureImageTemplate` holds a process-local
-  per-template read lock (`imageTemplateLocks`) through `CreateActor`
+- **`internal/apiservice/{imagetemplate.go,templatequota.go,templaterecover.go,server.go}`
+  (`DeriveImageTemplate`, `templateCountCache`, `keptUID`, `failedRepos`)**: Concurrent workers race
+  on `<base>-<digest:12>` (`ate.ImageTemplateDigestLen = 12` in `internal/ate/imagetemplate.go`),
+  Substrate leaves failed `golden_snapshot_status.error_message` unretried, and deleting an in-use
+  template strips rootfs volumes on resume. `CreateEnvironment` takes `imageTemplateLock` only when
+  `rootfs_image` is set (direct `Template.Name` creates skip it), and `ensureImageTemplate` holds a
+  process-local per-template read lock (`imageTemplateLocks`) through `CreateActor`
   (`docs/plans/ate-env-api/acceptance-criteria.md`). `getOrCreateImageTemplate` reuses on cross-path
   `sameImageDigest`, fails with `codes.FailedPrecondition` on mismatch, and treats
   `codes.AlreadyExists` as success after the winner's digest check. If a golden failed
@@ -146,7 +146,22 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   `delete_time` is at least `failedTemplateRecreateAfter` old; non-failed deleting templates are
   never deleted by a use. `recreateFailedImageTemplate` falls back to a cold boot only when
   `delete_time` is unset. `WarmImage` checks once at entry before releasing the lock, and a direct
-  `Template.Name` create reads no template and skips this check.
+  `Template.Name` create reads no template and skips this check. With a positive
+  `--derived-templates-per-atespace`, `templateCountCache` caches each atespace's count of derived
+  templates without `delete_time` for `derivedTemplateCountTTL` (10 s, up to
+  `maxTemplateCountEntries = 1024`) without holding its mutex across `ListActorTemplates`.
+  Concurrent misses on one atespace share one refresh (canceled when the last waiter leaves or after
+  `derivedTemplateListTimeout`, 30 s); each refresh buffers all returned `ActorTemplate` pages in
+  memory, and a list taking at least `derivedTemplateCountTTL` stays uncached. Each refresh takes a
+  monotonic start sequence so an earlier-started list cannot overwrite a later-started refresh.
+  `beginCreate` and `finishCreate` bracket each tracked `CreateActorTemplate` so local creates merge
+  into in-flight lists that omitted them (bounded by `maxInflightTemplateCreates = 4096` per
+  atespace, evicting the oldest) and skip incrementing a cached list that already saw them. At or
+  above the limit, `checkDerivedTemplateQuota` re-reads the derived template once before refusing so
+  a concurrent winner at the last slot is reused. `recreateFailedImageTemplate` passes
+  `replace=true` to skip the quota check and local increment, and invalidates the atespace's cached
+  count if it deletes the old template without finishing the recreate. The limit stays soft across
+  concurrent creates and replicas within the 10 s window.
 
 ## Client connection pooling and event loops
 

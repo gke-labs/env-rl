@@ -326,6 +326,10 @@ func parseWarmOptions(req *ateenvv1alpha.WarmImageRequest, maxPerNode int) (warm
 // selector contradicts the template's or no active worker matches it;
 // Unavailable when the initial template check finds delete_time still set
 // after templateRecreateTimeout (no probe is created);
+// ResourceExhausted (with no ate-env-start-failure trailer, nothing created)
+// when DerivedTemplatesPerAtespace is positive, the derived template is
+// missing, and the atespace already holds at least that many derived templates
+// without delete_time;
 // PermissionDenied when nodes is 0 and the server may not list workers
 // (with nodes given, that permission's absence leaves nodes trusted); the
 // control plane's own error when the workers cannot be listed for another

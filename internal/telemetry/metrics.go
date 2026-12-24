@@ -38,6 +38,7 @@ const (
 	MetricEnvironments           = "ate_env_api_environments"
 	MetricBuildInfo              = "ate_env_api_build_info"
 	MetricDeadlineDeleteFailed   = "ate_env_api_deadline_delete_failed_total"
+	MetricTemplateQuotaRefused   = "ate_env_api_template_quota_refused_total"
 )
 
 // Values of the outcome label of ate_env_api_wake_wait_seconds.
@@ -140,6 +141,13 @@ var Definitions = []Definition{
 			"Counted once each time an environment is given up, by the replica that wrote the mark; aggregate with sum. Stays 0 without --environment-store=configmaps.",
 		Labels: []string{"atespace"},
 	},
+	{
+		Name: MetricTemplateQuotaRefused,
+		Type: TypeCounter,
+		Help: "Calls (CreateEnvironment, EnsureImageTemplate or WarmImage) refused with ResourceExhausted because the atespace already held at least --derived-templates-per-atespace derived ActorTemplates without delete_time. " +
+			"Counted once per refused call, by the replica that refused it; aggregate with sum. Stays 0 when --derived-templates-per-atespace is 0 (the default).",
+		Labels: []string{"atespace"},
+	},
 }
 
 // Version and Commit override the build_info labels; set them with
@@ -196,14 +204,15 @@ const environmentsTimeout = 5 * time.Second
 // *Metrics is valid and records nothing, so callers need no checks when
 // metrics are disabled.
 type Metrics struct {
-	registry      *prometheus.Registry
-	requests      *prometheus.CounterVec
-	duration      *prometheus.HistogramVec
-	createToReady *prometheus.HistogramVec
-	wakeWait      *prometheus.HistogramVec
-	buildInfo     *prometheus.GaugeVec
-	environments  *environmentsCollector
-	deadlineFail  *prometheus.CounterVec
+	registry             *prometheus.Registry
+	requests             *prometheus.CounterVec
+	duration             *prometheus.HistogramVec
+	createToReady        *prometheus.HistogramVec
+	wakeWait             *prometheus.HistogramVec
+	buildInfo            *prometheus.GaugeVec
+	environments         *environmentsCollector
+	deadlineFail         *prometheus.CounterVec
+	templateQuotaRefused *prometheus.CounterVec
 }
 
 func definition(name string) Definition {
@@ -228,19 +237,21 @@ func NewMetrics() *Metrics {
 	biDef := definition(MetricBuildInfo)
 	envDef := definition(MetricEnvironments)
 	dfDef := definition(MetricDeadlineDeleteFailed)
+	tqrDef := definition(MetricTemplateQuotaRefused)
 	m := &Metrics{
-		registry:      prometheus.NewRegistry(),
-		requests:      prometheus.NewCounterVec(prometheus.CounterOpts{Name: reqDef.Name, Help: reqDef.Help}, reqDef.Labels),
-		duration:      newHistogram(MetricRequestDurationSeconds),
-		createToReady: newHistogram(MetricCreateToReadySeconds),
-		wakeWait:      newHistogram(MetricWakeWaitSeconds),
-		buildInfo:     prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: biDef.Name, Help: biDef.Help}, biDef.Labels),
-		deadlineFail:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: dfDef.Name, Help: dfDef.Help}, dfDef.Labels),
+		registry:             prometheus.NewRegistry(),
+		requests:             prometheus.NewCounterVec(prometheus.CounterOpts{Name: reqDef.Name, Help: reqDef.Help}, reqDef.Labels),
+		duration:             newHistogram(MetricRequestDurationSeconds),
+		createToReady:        newHistogram(MetricCreateToReadySeconds),
+		wakeWait:             newHistogram(MetricWakeWaitSeconds),
+		buildInfo:            prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: biDef.Name, Help: biDef.Help}, biDef.Labels),
+		deadlineFail:         prometheus.NewCounterVec(prometheus.CounterOpts{Name: dfDef.Name, Help: dfDef.Help}, dfDef.Labels),
+		templateQuotaRefused: prometheus.NewCounterVec(prometheus.CounterOpts{Name: tqrDef.Name, Help: tqrDef.Help}, tqrDef.Labels),
 		environments: &environmentsCollector{
 			desc: prometheus.NewDesc(envDef.Name, envDef.Help, envDef.Labels, nil),
 		},
 	}
-	m.registry.MustRegister(m.requests, m.duration, m.createToReady, m.wakeWait, m.buildInfo, m.environments, m.deadlineFail)
+	m.registry.MustRegister(m.requests, m.duration, m.createToReady, m.wakeWait, m.buildInfo, m.environments, m.deadlineFail, m.templateQuotaRefused)
 	for _, o := range []string{WakeOutcomeWoke, WakeOutcomeTimeout, WakeOutcomeError} {
 		m.wakeWait.WithLabelValues(o)
 	}
@@ -273,8 +284,8 @@ func (m *Metrics) InitMethods(info map[string]grpc.ServiceInfo) {
 }
 
 // InitAtespace creates the create_to_ready series of atespace for every
-// status, and its deadline_delete_failed series, so the families are visible
-// before the first sample.
+// status, plus its deadline_delete_failed and template_quota_refused series,
+// so the families are visible before the first sample.
 func (m *Metrics) InitAtespace(atespace string) {
 	if m == nil {
 		return
@@ -283,6 +294,7 @@ func (m *Metrics) InitAtespace(atespace string) {
 		m.createToReady.WithLabelValues(atespace, s)
 	}
 	m.deadlineFail.WithLabelValues(atespace)
+	m.templateQuotaRefused.WithLabelValues(atespace)
 }
 
 // ObserveCreateToReady records one create_to_ready sample.
@@ -300,6 +312,15 @@ func (m *Metrics) CountDeadlineDeleteFailed(atespace string) {
 		return
 	}
 	m.deadlineFail.WithLabelValues(atespace).Inc()
+}
+
+// CountTemplateQuotaRefused counts one call in atespace refused by the
+// derived-template quota.
+func (m *Metrics) CountTemplateQuotaRefused(atespace string) {
+	if m == nil {
+		return
+	}
+	m.templateQuotaRefused.WithLabelValues(atespace).Inc()
 }
 
 // ObserveWakeWait records one wake wait with outcome.

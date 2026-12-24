@@ -25,6 +25,22 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `ate-env <id> attach` (or built from source). `docs/security/threat-model.md` records the
   child-environment token handoff under "Harbor integration" (interactive-attach plan, `AT-29` to
   `AT-32`, `AT-42`, and Harbor plan, `HB-5`).
+- `ate-env-api --derived-templates-per-atespace=N` (default `0`, no limit) adds an opt-in soft
+  quota on derived `ActorTemplate`s without `delete_time` per atespace, and
+  `ate-env manifest --api-derived-templates-per-atespace=N` renders
+  `--derived-templates-per-atespace=N` when positive (both reject negative values). When an
+  atespace holds `N` or more counted templates, `CreateEnvironment`, `EnsureImageTemplate`, and
+  `WarmImage` refuse to create a new derived template with `ResourceExhausted` (no
+  `ate-env-start-failure` trailer), log the refusal, and increment
+  `ate_env_api_template_quota_refused_total{atespace}`. Existing templates and failed-template
+  recreates (`AE-5`) still succeed, and `CheckImagePull`'s ephemeral `pull-probe-<16 hex>`
+  templates stay outside the quota. Each replica caches the paginated `ListActorTemplates` count
+  for 10 s per atespace, coalesces concurrent cache misses per atespace, and raises the count for
+  each new derived template it creates, so concurrent creates and other replicas can pass the limit
+  within one window. The refusal message names `--template-gc-idle`, which ships in a later PR of
+  the template GC plan, and the Python fleet's `SubstrateBackendDriver` still makes 4 create
+  attempts on `RESOURCE_EXHAUSTED` and raises a retryable `SandboxStartError` until PR 7 of that
+  plan (docs/plans/ate-env-api/template-gc.md, `TG-1` to `TG-7`, #44).
 - `ate-env-api`: concurrent `ForkEnvironment` calls on the same `(atespace, source_id)` now
   coalesce their `SuspendLocal` / `CreateTag` pass into a single tag while keeping per-caller
   source and egress-policy reads, and fan out copy creation in parallel instead of failing with

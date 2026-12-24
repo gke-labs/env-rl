@@ -453,3 +453,67 @@ func TestStartFailureConstantsMatchTheServer(t *testing.T) {
 		}
 	}
 }
+
+// TestTG6QuotaErrorIsNotRetryable checks TG-6 for the Go client: a
+// derived-template quota refusal from ate-env-api keeps ResourceExhausted, is
+// not a StartError, and makes Retryable return false.
+func TestTG6QuotaErrorIsNotRetryable(t *testing.T) {
+	f := newFixture(t)
+	f.service.DerivedTemplatesPerAtespace = 1
+	f.control.AddTemplate(&ateapipb.ActorTemplate{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: "ate-env", Name: "default-template"},
+		Containers: []*ateapipb.Container{{
+			Name:  "guest",
+			Image: "example.com/ate-env-guest@sha256:" + strings.Repeat("a", 64),
+		}},
+	})
+	first := "example.com/task@sha256:" + strings.Repeat("1", 64)
+	second := "example.com/task@sha256:" + strings.Repeat("2", 64)
+	if _, err := f.client.EnsureImageTemplate(t.Context(), &ateenvv1alpha.EnsureImageTemplateRequest{
+		RootfsImage: first,
+	}); err != nil {
+		t.Fatalf("EnsureImageTemplate(first): %v", err)
+	}
+
+	const wantMsg = `atespace "ate-env" has 1 derived templates, the limit (--derived-templates-per-atespace) is 1; delete unused ones or turn on --template-gc-idle`
+	calls := map[string]func(context.Context) error{
+		"Create": func(ctx context.Context) error {
+			_, err := f.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+				Id:          "over-quota",
+				RootfsImage: second,
+			})
+			return err
+		},
+		"EnsureImageTemplate": func(ctx context.Context) error {
+			_, err := f.client.EnsureImageTemplate(ctx, &ateenvv1alpha.EnsureImageTemplateRequest{
+				RootfsImage: second,
+			})
+			return err
+		},
+		"WarmImage": func(ctx context.Context) error {
+			_, err := f.client.WarmImage(ctx, &ateenvv1alpha.WarmImageRequest{
+				RootfsImage: second,
+			}, nil)
+			return err
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			err := call(t.Context())
+			if got := status.Code(err); got != codes.ResourceExhausted {
+				t.Fatalf("status.Code(%v) = %v, want ResourceExhausted", err, got)
+			}
+			var se *env.StartError
+			if errors.As(err, &se) {
+				t.Errorf("err = %v: want no *StartError, got %+v", err, se)
+			}
+			if env.Retryable(err) {
+				t.Errorf("Retryable(%v) = true, want false", err)
+			}
+			var gs interface{ GRPCStatus() *status.Status }
+			if !errors.As(err, &gs) || gs.GRPCStatus().Message() != wantMsg {
+				t.Errorf("status message of %q, want %q", err, wantMsg)
+			}
+		})
+	}
+}

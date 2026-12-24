@@ -530,6 +530,15 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 			slog.Duration("waited", time.Since(loopStart)))
 		return errTemplateDeleting(name)
 	}
+	deleted := false
+	recreated := false
+	defer func() {
+		if deleted && !recreated && s.DerivedTemplatesPerAtespace > 0 {
+			// Drop the cached count so a retry or waiting sibling does not see
+			// the deleted template as still occupying a quota slot.
+			s.templateCounts.invalidate(atespace)
+		}
+	}()
 	backoff := templateRecreatePoll
 	loggedTransientDel := false
 	for {
@@ -546,6 +555,9 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 		delErr := s.client.DeleteActorTemplate(delCtx, atespace, name, uid)
 		delCtxErr := delCtx.Err()
 		cancelDel()
+		if delErr == nil || errors.Is(delErr, ate.ErrNotFound) {
+			deleted = true
+		}
 		if cerr := callerContextErr(ctx); cerr != nil {
 			return deadline, false, cerr
 		}
@@ -565,6 +577,9 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 		cur, err := s.client.GetActorTemplate(readCtx, atespace, name)
 		readCtxErr := readCtx.Err()
 		cancelRead()
+		if errors.Is(err, ate.ErrNotFound) || (err == nil && templateDeleting(cur)) {
+			deleted = true
+		}
 		if cerr := callerContextErr(ctx); cerr != nil {
 			return deadline, false, cerr
 		}
@@ -572,7 +587,9 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 		case err == nil:
 			err = checkImageTemplateDigest(cur, name, image)
 		case errors.Is(err, ate.ErrNotFound):
-			cur, err = s.createImageTemplate(ctx, atespace, base, name, image)
+			// replace=true skips the derived-template quota check and local
+			// count increment because this create replaces the deleted template (TG-5).
+			cur, err = s.createImageTemplate(ctx, atespace, base, name, image, true)
 			if err != nil {
 				if cerr := callerContextErr(ctx); cerr != nil {
 					return deadline, false, cerr
@@ -596,7 +613,11 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 			return deadline, false, err
 		}
 		if cur.GetMetadata().GetUid() != uid {
-			return deadline, templateDeleting(cur), nil
+			deleting := templateDeleting(cur)
+			if !deleting {
+				recreated = true
+			}
+			return deadline, deleting, nil
 		}
 		if templateDeleting(cur) {
 			sawDeleting = true

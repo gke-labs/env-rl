@@ -529,7 +529,9 @@ func TestListsFollowThePagination(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		control.AddTemplate(&ateapipb.ActorTemplate{Metadata: &ateapipb.ResourceMetadata{Atespace: "ate-env", Name: name}})
+		for _, atespace := range []string{"ate-env", "other"} {
+			control.AddTemplate(&ateapipb.ActorTemplate{Metadata: &ateapipb.ResourceMetadata{Atespace: atespace, Name: name + "-" + atespace}})
+		}
 		control.AddTag(&ateapipb.Tag{Metadata: &ateapipb.ResourceMetadata{Atespace: "ate-env", Name: name}})
 		control.AddWorker(fakecontrol.Worker("ate-env", "pool", name, nil, 8))
 		// Actors in two atespaces: List reads one, ListAll both.
@@ -599,15 +601,29 @@ func TestListsFollowThePagination(t *testing.T) {
 	}
 	check("ListAtespaces", got, wantSpaces)
 
+	templateNames := func(templates []*ateapipb.ActorTemplate) (names []string) {
+		for _, tmpl := range templates {
+			names = append(names, tmpl.GetMetadata().GetName())
+		}
+		return names
+	}
 	templates, err := client.ListAllActorTemplates(ctx)
 	if err != nil {
 		t.Fatalf("ListAllActorTemplates: %v", err)
 	}
-	got = nil
-	for _, tmpl := range templates {
-		got = append(got, tmpl.GetMetadata().GetName())
+	check("ListAllActorTemplates", templateNames(templates), suffixed("-ate-env", "-other"))
+
+	otherTemplates, err := client.ListActorTemplates(ctx, "other")
+	if err != nil {
+		t.Fatalf("ListActorTemplates(other): %v", err)
 	}
-	check("ListAllActorTemplates", got, wantNames)
+	check("ListActorTemplates(other)", templateNames(otherTemplates), suffixed("-other"))
+
+	defaultTemplates, err := client.ListActorTemplates(ctx, "")
+	if err != nil {
+		t.Fatalf("ListActorTemplates(empty): %v", err)
+	}
+	check("ListActorTemplates(empty)", templateNames(defaultTemplates), suffixed("-ate-env"))
 
 	tags, err := client.ListAllTags(ctx)
 	if err != nil {

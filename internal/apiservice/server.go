@@ -99,6 +99,13 @@ type Server struct {
 	// unpacks) on a node at once. A request's probes_per_node above it is
 	// refused. Zero means DefaultWarmMaxProbesPerNode.
 	WarmMaxProbesPerNode int
+	// DerivedTemplatesPerAtespace, when positive, is the soft limit on derived
+	// ActorTemplates without delete_time in one atespace before
+	// CreateEnvironment, EnsureImageTemplate, or WarmImage refuses to create a
+	// new one with ResourceExhausted (TG-1 to TG-5). Zero or less sets no
+	// limit. The --derived-templates-per-atespace flag sets it. Set it before
+	// the server serves.
+	DerivedTemplatesPerAtespace int
 	// MaxForkWaitersPerSource caps how many concurrent ForkEnvironment calls
 	// may coalesce on a single source's in-flight suspend/tag preparation;
 	// further concurrent calls receive ResourceExhausted. Zero or less means
@@ -161,8 +168,9 @@ type Server struct {
 	ReactiveWake bool
 
 	// Metrics, when set, receives the create_to_ready and wake_wait
-	// observations and tracks the atespaces ate_env_api_environments
-	// reports (see EnvironmentCounts). Nil records nothing.
+	// observations, counts deadline delete failures and derived-template quota
+	// refusals, and tracks the atespaces ate_env_api_environments reports (see
+	// EnvironmentCounts). Nil records nothing.
 	Metrics *telemetry.Metrics
 
 	routerPoolMu  sync.Mutex
@@ -178,6 +186,9 @@ type Server struct {
 	// imageTemplates serializes the recreate of a failed derived template
 	// with the creates that use it.
 	imageTemplates imageTemplateLocks
+	// templateCounts caches derived-template counts per atespace for
+	// DerivedTemplatesPerAtespace.
+	templateCounts templateCountCache
 	// warmSlots are the WarmImage probe slots per worker selector; see
 	// WarmMaxProbesPerNode.
 	warmSlots warmSlotRegistry
@@ -265,7 +276,10 @@ func (s *Server) isRouterClosed() bool {
 // the base template does not exist in the atespace, when the derived name
 // is already held by a template running a different image, or when
 // time_to_live or labels are set on a server that runs without the store
-// (nothing is created).
+// (nothing is created). ResourceExhausted (with no ate-env-start-failure
+// trailer, nothing created) when DerivedTemplatesPerAtespace is positive,
+// rootfs_image needs a new derived template, and the atespace already holds at
+// least that many derived templates without delete_time.
 // InvalidArgument for an egress_policy that Substrate would refuse (nothing
 // is created). When the egress policy is not written, the code of that
 // write, after the environment was deleted again; Internal when the delete
@@ -425,8 +439,10 @@ func (s *Server) GetImageStatus(ctx context.Context, req *ateenvv1alpha.GetImage
 // EnsureImageTemplate creates the template derived for a rootfs image when
 // it is missing, which starts its golden snapshot bake, and reports it. It
 // takes the same path a create does, so it waits for a template with
-// delete_time set and recreates a template whose bake failed under the same
-// rules, without creating an actor.
+// delete_time set, recreates a template whose bake failed under the same
+// rules, and enforces DerivedTemplatesPerAtespace on a missing template
+// (ResourceExhausted with no ate-env-start-failure trailer when at or above
+// the limit), without creating an actor.
 func (s *Server) EnsureImageTemplate(ctx context.Context, req *ateenvv1alpha.EnsureImageTemplateRequest) (*ateenvv1alpha.ImageStatus, error) {
 	base, atespace := templateDefaults(req.GetTemplate(), req.GetAtespace())
 	setSpanTemplateAttributes(ctx, atespace, base)
@@ -587,7 +603,7 @@ func (s *Server) getOrCreateImageTemplate(ctx context.Context, atespace, base, n
 	case !errors.Is(err, ate.ErrNotFound):
 		return nil, toGRPCError(err)
 	}
-	return s.createImageTemplate(ctx, atespace, base, name, image)
+	return s.createImageTemplate(ctx, atespace, base, name, image, false)
 }
 
 func checkImageTemplateDigest(tmpl *ateapipb.ActorTemplate, name, image string) error {
@@ -599,10 +615,12 @@ func checkImageTemplateDigest(tmpl *ateapipb.ActorTemplate, name, image string) 
 }
 
 // createImageTemplate derives and creates name from base, returning the
-// existing winner (after a digest check) on AlreadyExists. The returned
-// template may have delete_time set; callers must check templateDeleting
-// before using it.
-func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, image string) (*ateapipb.ActorTemplate, error) {
+// existing winner (after a digest check) on AlreadyExists. When replace is true
+// (recreating a failed template after deleting it), it skips the
+// derived-template quota check and does not raise the cached count (TG-5). The
+// returned template may have delete_time set; callers must check
+// templateDeleting before using it.
+func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, image string, replace bool) (*ateapipb.ActorTemplate, error) {
 	baseTmpl, err := s.client.GetActorTemplate(ctx, atespace, base)
 	if err != nil {
 		if errors.Is(err, ate.ErrNotFound) {
@@ -615,7 +633,17 @@ func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, 
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
-	created, err := s.client.CreateActorTemplate(ctx, derived)
+	derived.Metadata.Atespace = atespace
+	if !replace {
+		existing, err := s.checkDerivedTemplateQuota(ctx, atespace, name, image)
+		if err != nil {
+			return nil, err
+		}
+		if existing != nil {
+			return existing, nil
+		}
+	}
+	created, err := s.createDerivedTemplate(ctx, atespace, name, derived, !replace && s.DerivedTemplatesPerAtespace > 0)
 	if err == nil {
 		return created, nil
 	}

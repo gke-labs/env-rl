@@ -60,9 +60,10 @@ from inside the environment).
 ### `ate-env-api` and `internal/apiservice`
 
 - **Owns**: gRPC API (`EnvironmentService`, `ProcessService`, `FileSystemService`), bearer auth,
-  `ActorTemplate` derivation (`imagetemplate.go`), wake retries (`wakeretry.go`), router pooling
-  (`-router-pool-size`), `boundedAwakeCache` (`-reactive-wake`), `ListPlacementDomains`, `WarmImage`
-  (`-warm-max-probes-per-node`, `placement.go`), egress policies (`egresspolicy.go`),
+  `ActorTemplate` derivation (`imagetemplate.go`) and its opt-in per-atespace quota
+  (`templatequota.go`, `--derived-templates-per-atespace`), wake retries (`wakeretry.go`), router
+  pooling (`-router-pool-size`), `boundedAwakeCache` (`-reactive-wake`), `ListPlacementDomains`,
+  `WarmImage` (`-warm-max-probes-per-node`, `placement.go`), egress policies (`egresspolicy.go`),
   `CheckEnvironmentEgress` (`egresscheck.go`), the wait of `SetEnvironmentEgressPolicy`
   (`egresswait.go`, `-egress-policy-cache-ttl`), and `ProbeEnvironment` (`probe.go`).
 - **Calls**: `internal/ate.Client` (`internal/envstore.Store` under `-environment-store=configmaps`)
@@ -225,7 +226,15 @@ Key non-obvious points:
   with `codes.FailedPrecondition` if missing or `codes.InvalidArgument` if `DeriveImageTemplate`
   finds neither free `"guest"`/`GuestMountPath` (`/ate`) (`checkGuestSlotFree`) nor one
   digest-pinned `"guest"` image volume alone at `/ate` with `command[0]` starting the guest
-  (`checkGuestMounted`, `checkGuestCommand`). Runtime layers carry over.
+  (`checkGuestMounted`, `checkGuestCommand`). Runtime layers carry over. When
+  `DerivedTemplatesPerAtespace` (`--derived-templates-per-atespace`) is positive and `replace` is
+  false, `checkDerivedTemplateQuota` counts derived templates without `delete_time` in the atespace
+  (via coalesced `ListActorTemplates`, cached for `derivedTemplateCountTTL`, 10 s, per atespace in
+  `templateCountCache`) before `CreateActorTemplate`. At or above the limit, it re-reads the derived
+  template once to reuse a concurrent winner, and otherwise refuses with `codes.ResourceExhausted`
+  and no `ate-env-start-failure` trailer. `recreateFailedImageTemplate` passes `replace=true` to
+  skip the check and the local count increment, and invalidates the cached count if a delete ends
+  without a replacement.
 - Derived templates running the same digest at another path match (`sameImageDigest`); on mismatch,
   `CreateEnvironment`, `GetImageStatus`, `EnsureImageTemplate`, and `WarmImage` return
   `codes.FailedPrecondition`.
