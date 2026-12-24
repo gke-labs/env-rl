@@ -28,11 +28,13 @@ import contextlib
 import contextvars
 import json
 import logging
+import math
 import os
+import tempfile
 import threading
 import time
 import weakref
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -265,6 +267,147 @@ _EXTREME_VALUES: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[float, floa
 _SUMMARY_LOCK = threading.Lock()
 _RECORDED_OPS: dict[str, dict[str, Any]] = {}
 _RECORDED_SUBPHASES: dict[tuple[str, str], dict[str, Any]] = {}
+_RECORDED_OP_SKETCHES: dict[str, DDSketch] = {}
+_RECORDED_SUBPHASE_SKETCHES: dict[tuple[str, str], DDSketch] = {}
+
+DEFAULT_SKETCH_ALPHA = 0.01
+DEFAULT_SKETCH_MIN_VALUE = 1e-9
+METRICS_SUMMARY_SCHEMA_VERSION = "v1"
+
+
+class DDSketch:
+    """Mergeable logarithmic-bucket sketch with bounded relative error ``alpha``.
+
+    Any positive observation ``v > min_value`` maps to integer bin
+    ``ceil(log_gamma(v))`` where ``gamma = (1 + alpha) / (1 - alpha)``.
+    Observations ``<= min_value`` (including 0) are counted in ``zero_count``.
+    Two sketches with the same ``alpha`` and ``min_value`` merge by exact
+    bin-wise count addition, giving accurate quantiles across worker processes
+    in bounded memory without extra Prometheus series.
+    """
+
+    __slots__ = ("alpha", "min_value", "_gamma", "_log_gamma", "zero_count", "bins")
+
+    def __init__(
+        self,
+        alpha: float = DEFAULT_SKETCH_ALPHA,
+        min_value: float = DEFAULT_SKETCH_MIN_VALUE,
+    ) -> None:
+        if not (0.0 < alpha < 1.0):
+            raise ValueError(f"alpha must be in (0, 1), got {alpha}")
+        if min_value <= 0.0:
+            raise ValueError(f"min_value must be > 0, got {min_value}")
+        self.alpha = float(alpha)
+        self.min_value = float(min_value)
+        self._gamma = (1.0 + self.alpha) / (1.0 - self.alpha)
+        self._log_gamma = math.log(self._gamma)
+        self.zero_count: int = 0
+        self.bins: dict[int, int] = {}
+
+    @property
+    def count(self) -> int:
+        return self.zero_count + sum(self.bins.values())
+
+    def _index(self, value: float) -> int:
+        return math.ceil(math.log(value) / self._log_gamma)
+
+    def _bin_value(self, idx: int) -> float:
+        return 2.0 * (self._gamma**idx) / (self._gamma + 1.0)
+
+    def add(self, value: float, weight: int = 1) -> None:
+        if weight <= 0 or math.isnan(value) or math.isinf(value):
+            return
+        v = max(0.0, float(value))
+        if v <= self.min_value:
+            self.zero_count += weight
+            return
+        idx = self._index(v)
+        self.bins[idx] = self.bins.get(idx, 0) + weight
+
+    def merge(self, other: DDSketch) -> None:
+        self.zero_count += other.zero_count
+        if (
+            math.isclose(self.alpha, other.alpha, rel_tol=1e-12, abs_tol=1e-15)
+            and math.isclose(self.min_value, other.min_value, rel_tol=1e-12, abs_tol=1e-18)
+        ):
+            for idx, cnt in other.bins.items():
+                if cnt > 0:
+                    self.bins[idx] = self.bins.get(idx, 0) + cnt
+            return
+        for idx, cnt in other.bins.items():
+            if cnt > 0:
+                self.add(other._bin_value(idx), weight=cnt)
+
+    def quantile(
+        self,
+        q: float,
+        *,
+        min_val: float | None = None,
+        max_val: float | None = None,
+    ) -> float | None:
+        total = self.count
+        if total <= 0:
+            return None
+        q = min(1.0, max(0.0, float(q)))
+        rank = q * (total - 1)
+        if rank < self.zero_count:
+            est = 0.0
+        else:
+            acc = self.zero_count
+            est = 0.0
+            for idx in sorted(self.bins):
+                acc += self.bins[idx]
+                if acc > rank:
+                    est = self._bin_value(idx)
+                    break
+        if min_val is not None:
+            est = max(est, float(min_val))
+        if max_val is not None:
+            est = min(est, float(max_val))
+        return est
+
+    def copy(self) -> DDSketch:
+        clone = DDSketch(alpha=self.alpha, min_value=self.min_value)
+        clone.zero_count = self.zero_count
+        clone.bins = dict(self.bins)
+        return clone
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "alpha": self.alpha,
+            "min_value": self.min_value,
+            "zero_count": self.zero_count,
+            "bins": {str(idx): cnt for idx, cnt in sorted(self.bins.items()) if cnt > 0},
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DDSketch:
+        sketch = cls(
+            alpha=float(data.get("alpha", DEFAULT_SKETCH_ALPHA)),
+            min_value=float(data.get("min_value", DEFAULT_SKETCH_MIN_VALUE)),
+        )
+        sketch.zero_count = max(0, int(data.get("zero_count", 0)))
+        raw_bins = data.get("bins") or {}
+        if isinstance(raw_bins, Mapping):
+            for k, v in raw_bins.items():
+                cnt = int(v)
+                if cnt > 0:
+                    sketch.bins[int(k)] = cnt
+        return sketch
+
+
+def _attach_sketch_fields(entry: dict[str, Any], sketch: DDSketch | None) -> dict[str, Any]:
+    out = dict(entry)
+    if sketch is None or sketch.count <= 0:
+        return out
+    min_s = out.get("min_s")
+    max_s = out.get("max_s")
+    out["p50_s"] = sketch.quantile(0.50, min_val=min_s, max_val=max_s)
+    out["p90_s"] = sketch.quantile(0.90, min_val=min_s, max_val=max_s)
+    out["p95_s"] = sketch.quantile(0.95, min_val=min_s, max_val=max_s)
+    out["p99_s"] = sketch.quantile(0.99, min_val=min_s, max_val=max_s)
+    out["sketch"] = sketch.to_dict()
+    return out
 
 
 def enable_client_metrics() -> bool:
@@ -497,6 +640,11 @@ def _record_inmem_op(op: str, seconds: float, status: str) -> None:
         entry["sum_s"] += dur_s
         entry["max_s"] = max(entry["max_s"], dur_s)
         entry["min_s"] = dur_s if entry["min_s"] is None else min(entry["min_s"], dur_s)
+        sketch = _RECORDED_OP_SKETCHES.get(op)
+        if sketch is None:
+            sketch = DDSketch()
+            _RECORDED_OP_SKETCHES[op] = sketch
+        sketch.add(dur_s)
 
 
 def _record_inmem_subphase(
@@ -527,6 +675,11 @@ def _record_inmem_subphase(
         entry["sum_s"] += dur_s
         entry["max_s"] = max(entry["max_s"], dur_s)
         entry["min_s"] = dur_s if entry["min_s"] is None else min(entry["min_s"], dur_s)
+        sketch = _RECORDED_SUBPHASE_SKETCHES.get(key)
+        if sketch is None:
+            sketch = DDSketch()
+            _RECORDED_SUBPHASE_SKETCHES[key] = sketch
+        sketch.add(dur_s)
 
 
 def observe(op: str, seconds: float, status: str = "ok") -> None:
@@ -588,9 +741,14 @@ def timed(op: str) -> Iterator[None]:
 def get_recorded_summary() -> dict[str, Any]:
     """Return a snapshot of recorded operation and sub-phase timings."""
     with _SUMMARY_LOCK:
-        ops = {k: dict(v) for k, v in _RECORDED_OPS.items()}
+        ops = {
+            k: _attach_sketch_fields(v, _RECORDED_OP_SKETCHES.get(k))
+            for k, v in _RECORDED_OPS.items()
+        }
         subphases = {
-            f"{phase}:{src}": dict(v)
+            f"{phase}:{src}": _attach_sketch_fields(
+                v, _RECORDED_SUBPHASE_SKETCHES.get((phase, src))
+            )
             for (phase, src), v in _RECORDED_SUBPHASES.items()
         }
     return {"ops": ops, "subphases": subphases}
@@ -601,6 +759,147 @@ def reset_recorded_metrics() -> None:
     with _SUMMARY_LOCK:
         _RECORDED_OPS.clear()
         _RECORDED_SUBPHASES.clear()
+        _RECORDED_OP_SKETCHES.clear()
+        _RECORDED_SUBPHASE_SKETCHES.clear()
+
+
+def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Merge multiple worker ``metrics-summary.json`` payloads into one summary."""
+    ops: dict[str, dict[str, Any]] = {}
+    op_sketches: dict[str, DDSketch] = {}
+    subphases: dict[str, dict[str, Any]] = {}
+    sub_sketches: dict[str, DDSketch] = {}
+
+    for summary in summaries:
+        for op, raw in (summary.get("ops") or {}).items():
+            if not isinstance(raw, Mapping):
+                continue
+            cur = ops.get(op)
+            if cur is None:
+                cur = {
+                    "count": 0,
+                    "ok": 0,
+                    "error": 0,
+                    "cancelled": 0,
+                    "sum_s": 0.0,
+                    "max_s": 0.0,
+                    "min_s": None,
+                }
+                ops[op] = cur
+            cur["count"] += int(raw.get("count", 0))
+            cur["ok"] += int(raw.get("ok", 0))
+            cur["error"] += int(raw.get("error", 0))
+            cur["cancelled"] += int(raw.get("cancelled", 0))
+            cur["sum_s"] += float(raw.get("sum_s", 0.0))
+            cur["max_s"] = max(cur["max_s"], float(raw.get("max_s", 0.0)))
+            raw_min = raw.get("min_s")
+            if raw_min is not None:
+                cur["min_s"] = (
+                    float(raw_min) if cur["min_s"] is None else min(cur["min_s"], float(raw_min))
+                )
+            if isinstance(raw.get("sketch"), Mapping):
+                sk = DDSketch.from_dict(raw["sketch"])
+                if op not in op_sketches:
+                    op_sketches[op] = sk
+                else:
+                    op_sketches[op].merge(sk)
+
+        for key, raw in (summary.get("subphases") or {}).items():
+            if not isinstance(raw, Mapping):
+                continue
+            phase = str(raw.get("phase") or (key.split(":", 1)[0] if ":" in key else key))
+            src = str(raw.get("source") or (key.split(":", 1)[1] if ":" in key else "direct"))
+            norm_key = f"{phase}:{src}"
+            cur = subphases.get(norm_key)
+            if cur is None:
+                cur = {
+                    "phase": phase,
+                    "source": src,
+                    "count": 0,
+                    "ok": 0,
+                    "error": 0,
+                    "sum_s": 0.0,
+                    "max_s": 0.0,
+                    "min_s": None,
+                }
+                subphases[norm_key] = cur
+            cur["count"] += int(raw.get("count", 0))
+            cur["ok"] += int(raw.get("ok", 0))
+            cur["error"] += int(raw.get("error", 0))
+            cur["sum_s"] += float(raw.get("sum_s", 0.0))
+            cur["max_s"] = max(cur["max_s"], float(raw.get("max_s", 0.0)))
+            raw_min = raw.get("min_s")
+            if raw_min is not None:
+                cur["min_s"] = (
+                    float(raw_min) if cur["min_s"] is None else min(cur["min_s"], float(raw_min))
+                )
+            if isinstance(raw.get("sketch"), Mapping):
+                sk = DDSketch.from_dict(raw["sketch"])
+                if norm_key not in sub_sketches:
+                    sub_sketches[norm_key] = sk
+                else:
+                    sub_sketches[norm_key].merge(sk)
+
+    return {
+        "schema_version": METRICS_SUMMARY_SCHEMA_VERSION,
+        "ops": {k: _attach_sketch_fields(v, op_sketches.get(k)) for k, v in sorted(ops.items())},
+        "subphases": {
+            k: _attach_sketch_fields(v, sub_sketches.get(k)) for k, v in sorted(subphases.items())
+        },
+    }
+
+
+def write_metrics_summary(
+    path: str | Path | None = None,
+    *,
+    worker_id: str | None = None,
+    run_id: str | None = None,
+) -> Path | None:
+    """Write ``metrics-summary.json`` with per-family DDSketch quantiles.
+
+    If ``path`` is omitted, reads ``ENV_BENCH_METRICS_SUMMARY_PATH`` and
+    returns ``None`` when unset. When ``path`` points to an existing directory
+    (or ends with a path separator), writes ``metrics-summary.json`` (or
+    ``metrics-summary-<worker_id>.json`` if ``worker_id`` is set) inside it.
+    """
+    raw_target = (
+        str(path).strip()
+        if path is not None
+        else os.environ.get("ENV_BENCH_METRICS_SUMMARY_PATH", "").strip()
+    )
+    if not raw_target:
+        return None
+    target = Path(raw_target)
+    if raw_target.endswith(os.sep) or (target.exists() and target.is_dir()):
+        filename = f"metrics-summary-{worker_id}.json" if worker_id else "metrics-summary.json"
+        target = target / filename
+
+    snap = get_recorded_summary()
+    ctx = get_bench_context()
+    payload: dict[str, Any] = {
+        "schema_version": METRICS_SUMMARY_SCHEMA_VERSION,
+        "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "ops": snap["ops"],
+        "subphases": snap["subphases"],
+    }
+    resolved_run = run_id or ctx.get("run")
+    if resolved_run:
+        payload["run_id"] = str(resolved_run)
+    if worker_id:
+        payload["worker_id"] = str(worker_id)
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".metrics-summary-", suffix=".tmp", dir=target.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp_name, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    return target
 
 
 def render_prometheus() -> str:
