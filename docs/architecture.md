@@ -227,15 +227,19 @@ Key non-obvious points:
   finds neither free `"guest"`/`GuestMountPath` (`/ate`) (`checkGuestSlotFree`) nor one
   digest-pinned `"guest"` image volume alone at `/ate` with `command[0]` starting the guest
   (`checkGuestMounted`, `checkGuestCommand`). Runtime layers carry over. When
-  `DerivedTemplatesPerAtespace` (`--derived-templates-per-atespace`) is positive and `replace` is
-  false, `checkDerivedTemplateQuota` counts derived templates without `delete_time` in the atespace
-  (via coalesced `ListActorTemplates`, cached for `derivedTemplateCountTTL`, 10 s, per atespace in
-  `templateCountCache`) before `CreateActorTemplate`. At or above the limit, it re-reads the derived
-  template once to reuse a concurrent winner, and otherwise refuses with `codes.ResourceExhausted`
-  and no `ate-env-start-failure` trailer. `recreateFailedImageTemplate` passes `replace=true` to
-  skip the quota check and brackets the replacement with `beginReplace`/`finishCreate` so a warm
-  cache from before the replacement is not double-counted while any refresh overlapping the
-  replacement gap still counts the new template (invalidating on a delete without replacement).
+  `DerivedTemplatesPerAtespace` (`--derived-templates-per-atespace`) is positive on an ordinary
+  create (`quotaEnforce`), `checkDerivedTemplateQuota` counts derived templates without
+  `delete_time` in the atespace (via coalesced `ListActorTemplates`, cached for
+  `derivedTemplateCountTTL`, 10 s, per atespace in `templateCountCache`) before
+  `CreateActorTemplate`. At or above the limit, it re-reads the derived template once to reuse a
+  concurrent winner, and otherwise refuses with `codes.ResourceExhausted` and no
+  `ate-env-start-failure` trailer. `recreateFailedImageTemplate` skips the quota check
+  (`quotaReplaceBracketed`) and brackets the replacement with `beginReplace`/`finishCreate` so a
+  warm cache from before the replacement is not double-counted while any refresh overlapping the
+  replacement gap still counts the new template (invalidating on a delete without a live
+  replacement). When that delete loop hands off to an unlocked delete wait (`recreateWaitReplace`),
+  the same `ensureImageTemplate` call keeps the quota exemption and tracks the new template via
+  `quotaReplaceTracked` (`beginCreate`/`finishCreate`).
 - Derived templates running the same digest at another path match (`sameImageDigest`); on mismatch,
   `CreateEnvironment`, `GetImageStatus`, `EnsureImageTemplate`, and `WarmImage` return
   `codes.FailedPrecondition`.

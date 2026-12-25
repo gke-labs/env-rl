@@ -344,9 +344,9 @@ func (c *templateCountCache) invalidateLocked(atespace string) {
 	}
 }
 
-// beginCreate marks a non-replace CreateActorTemplate as in flight so a
-// concurrent list that stores before finishCreate can note whether it already
-// observed name. Every call must be paired with finishCreate.
+// beginCreate marks a CreateActorTemplate outside a beginReplace bracket as in
+// flight so a concurrent list that stores before finishCreate can note whether
+// it already observed name. Every call must be paired with finishCreate.
 func (c *templateCountCache) beginCreate(atespace, name string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -594,6 +594,24 @@ func collectSeenPending(templates []*ateapipb.ActorTemplate, pending map[string]
 	}
 	return seen
 }
+
+// templateQuotaMode selects quota enforcement and cache tracking for
+// createImageTemplate.
+type templateQuotaMode uint8
+
+const (
+	// quotaEnforce checks the derived-template quota and tracks a created
+	// template with beginCreate/finishCreate.
+	quotaEnforce templateQuotaMode = iota
+	// quotaReplaceTracked skips the quota check (TG-5) and tracks a created
+	// template with beginCreate/finishCreate. Used after
+	// recreateFailedImageTemplate invalidated the cache and returned
+	// recreateWaitReplace outside its beginReplace bracket.
+	quotaReplaceTracked
+	// quotaReplaceBracketed skips the quota check (TG-5) and leaves count
+	// reconciliation to the caller's beginReplace/finishCreate bracket.
+	quotaReplaceBracketed
+)
 
 // createDerivedTemplate calls CreateActorTemplate and, when track is true,
 // brackets the call with beginCreate and finishCreate so concurrent refreshes

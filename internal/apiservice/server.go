@@ -509,6 +509,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 		deleteDeadline time.Time
 		lockWaitStart  time.Time
 		recreated      bool
+		replace        bool
 	)
 	// Anchor a later delete wait to when this call first blocked on lock.mu,
 	// so a caller queued behind a 30 s recreate does not wait a second 30 s.
@@ -527,7 +528,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 				return "", nil, nil, err
 			}
 		}
-		tmpl, err = s.getOrCreateImageTemplate(ctx, atespace, base, name, image)
+		tmpl, err = s.getOrCreateImageTemplate(ctx, atespace, base, name, image, replace)
 		if err != nil {
 			lock.mu.RUnlock()
 			return "", nil, nil, err
@@ -567,7 +568,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 		}
 		var (
 			recreateDeadline time.Time
-			wait             bool
+			wait             recreateWait
 		)
 		recreateDeadline, wait, err = s.recreateFailedImageTemplate(ctx, lock, atespace, base, name, image, deleteDeadline, seenDeleting)
 		lock.mu.Unlock()
@@ -578,7 +579,10 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 		if !recreateDeadline.IsZero() {
 			deleteDeadline = recreateDeadline
 		}
-		if wait {
+		if wait != recreateNoWait {
+			if wait == recreateWaitReplace {
+				replace = true
+			}
 			deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
 			if err := s.waitForTemplateDelete(ctx, atespace, name, deleteDeadline); err != nil {
 				return "", nil, nil, err
@@ -590,9 +594,12 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 // getOrCreateImageTemplate returns the derived template name, creating it
 // from base when it does not exist. A template that runs the same digest
 // under another repository path is reused: the digest pins the bytes, and
-// datasets list one image under many paths. The returned template may have
+// datasets list one image under many paths. When replace is true (continuing a
+// failed-template recreate after recreateWaitReplace invalidated the quota
+// cache), the create branch skips the quota check (TG-5) while still tracking
+// the new template in templateCountCache. The returned template may have
 // delete_time set; callers must check templateDeleting before using it.
-func (s *Server) getOrCreateImageTemplate(ctx context.Context, atespace, base, name, image string) (*ateapipb.ActorTemplate, error) {
+func (s *Server) getOrCreateImageTemplate(ctx context.Context, atespace, base, name, image string, replace bool) (*ateapipb.ActorTemplate, error) {
 	existing, err := s.client.GetActorTemplate(ctx, atespace, name)
 	switch {
 	case err == nil:
@@ -603,7 +610,11 @@ func (s *Server) getOrCreateImageTemplate(ctx context.Context, atespace, base, n
 	case !errors.Is(err, ate.ErrNotFound):
 		return nil, toGRPCError(err)
 	}
-	return s.createImageTemplate(ctx, atespace, base, name, image, false)
+	quota := quotaEnforce
+	if replace {
+		quota = quotaReplaceTracked
+	}
+	return s.createImageTemplate(ctx, atespace, base, name, image, quota)
 }
 
 func checkImageTemplateDigest(tmpl *ateapipb.ActorTemplate, name, image string) error {
@@ -615,13 +626,12 @@ func checkImageTemplateDigest(tmpl *ateapipb.ActorTemplate, name, image string) 
 }
 
 // createImageTemplate derives and creates name from base, returning the
-// existing winner (after a digest check) on AlreadyExists. When replace is true
-// (recreating a failed template after deleting it), it skips the
-// derived-template quota check and leaves count reconciliation to
-// recreateFailedImageTemplate's beginReplace/finishCreate bracket (TG-5). The
-// returned template may have delete_time set; callers must check
+// existing winner (after a digest check) on AlreadyExists. quota controls
+// whether the derived-template quota is checked and whether this call brackets
+// CreateActorTemplate with beginCreate/finishCreate (see templateQuotaMode).
+// The returned template may have delete_time set; callers must check
 // templateDeleting before using it.
-func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, image string, replace bool) (*ateapipb.ActorTemplate, error) {
+func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, image string, quota templateQuotaMode) (*ateapipb.ActorTemplate, error) {
 	baseTmpl, err := s.client.GetActorTemplate(ctx, atespace, base)
 	if err != nil {
 		if errors.Is(err, ate.ErrNotFound) {
@@ -635,7 +645,7 @@ func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, 
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	derived.Metadata.Atespace = atespace
-	if !replace {
+	if quota == quotaEnforce {
 		existing, err := s.checkDerivedTemplateQuota(ctx, atespace, name, image)
 		if err != nil {
 			return nil, err
@@ -644,7 +654,8 @@ func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, 
 			return existing, nil
 		}
 	}
-	created, err := s.createDerivedTemplate(ctx, atespace, name, derived, !replace && s.DerivedTemplatesPerAtespace > 0)
+	track := quota != quotaReplaceBracketed && s.DerivedTemplatesPerAtespace > 0
+	created, err := s.createDerivedTemplate(ctx, atespace, name, derived, track)
 	if err == nil {
 		return created, nil
 	}
