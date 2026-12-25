@@ -147,8 +147,22 @@ and an `ate_env_client_wake_seconds` histogram.
 
 `ate_env_rl.telemetry.metrics` also exports `CLIENT_FAULT_OPERATIONS`, `record_client_fault`,
 `fault_phase_scope`, `current_fault_phase`, `observe(op, seconds, status)`, `observe_subphase`,
-`timed(op)`, `render_prometheus()`, `get_recorded_summary()`, `reset_recorded_metrics()` and
-`flush_step_events(...)`; the last three serve the benchmark harness.
+`timed(op)`, `render_prometheus()`, `get_recorded_summary()`, `reset_recorded_metrics()`,
+`flush_step_events(...)`, `DDSketch`,
+`write_metrics_summary(path=None, *, worker_id=None, run_id=None)`, and
+`merge_metrics_summaries(summaries)` (`DDSketch`, `write_metrics_summary`, and
+`merge_metrics_summaries` are re-exported from `ate_env_rl.telemetry`, `AC-28`). Per-family
+`DDSketch` digests cover the process lifetime (reset only by `reset_recorded_metrics()`), give
+approximate quantiles within relative error `alpha` (default `0.01`) with bin count bounded per
+latency range, and add zero Prometheus series. `Observer.run` calls `write_metrics_summary()` in
+`ENV_BENCH_MODE=measure`, and `run_fleet_bench.py` writes per-worker summaries when
+`ENV_BENCH_METRICS_SUMMARY_PATH` is set. Multi-worker merge (`LoadClientMetricsSummaries` in
+`bench report` and `bench run`) reads either one `metrics-summary.json` OR worker files
+(`metrics-summary-*.json` and `metrics_summaries/*.json`), failing if both coexist, if any non-empty
+`worker_id` duplicates, if `run_id` mismatches (across files or against `Report.RunID`), if
+`schema_version != "v1"`, or if sketch `(alpha, min_value)` parameters differ. Families with missing
+or partial sketches are skipped, and `ApplyClientMetricsSummary` keeps an existing `source: prom`
+stat (or `CustomMetrics` entry) whenever the client summary count is lower.
 
 ## Go: `internal/telemetry` (#114, #150)
 
@@ -242,7 +256,7 @@ Notes: the plan had one flag for both. The stripped binary grew by 2.6 MiB.
 | `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_INSECURE`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TIMEOUT` | every exporter: Python client, `ate-env-api`, guest, Go client's `NewTracerProvider`, swebench loader |
 | `OTEL_SEMCONV_STABILITY_OPT_IN`                                                                                                                                | Python and Go `Client` spans (`rpc/old`, `rpc/dup`)                                                   |
 | `ENABLE_TRACING`, `METRICS_PORT`, `REPORT_DIR`                                                                                                                 | `examples/grpo`, `rollout_bench.py`, #186's pipeline                                                  |
-| `ENV_BENCH_MODE`, `ENV_BENCH_TRACE_PATH`, `ARTIFACT_DIR`                                                                                                       | `ate_env_rl.telemetry.trace_recorder` (#173)                                                          |
+| `ENV_BENCH_MODE`, `ENV_BENCH_TRACE_PATH`, `ENV_BENCH_METRICS_SUMMARY_PATH`, `ARTIFACT_DIR`                                                                     | `ate_env_rl.telemetry.trace_recorder` (#173), `ate_env_rl.telemetry.metrics` (#363)                   |
 
 ## Warm-pool accounting (AC-15)
 

@@ -304,6 +304,18 @@ builds on the same telemetry rather than a second copy of it:
   or `$ARTIFACT_DIR/trace.jsonl`; `swebench-loader convert-trace` turns them into a replayable schedule and trajectories.
   `ENV_BENCH_MODE=measure` writes no per-call lines. An explicit
   `enable_tracing` exports spans over OTLP in either mode.
+- Setting `ENV_BENCH_METRICS_SUMMARY_PATH` (file path or directory) exports
+  process-lifetime per-family `DDSketch` latency digests (`alpha=0.01`,
+  approximate quantiles within 1% relative error, zero extra Prometheus series)
+  from `Observer.run` in `ENV_BENCH_MODE=measure` and from
+  `benchmarking/swebench/run_fleet_bench.py`. Directory targets write
+  `metrics-summary-<worker_id>.json` when a worker ID is set (else
+  `metrics-summary.json`). `bench report` and `bench run` merge either a single
+  `metrics-summary.json` or worker files (`metrics-summary-*.json` and
+  `metrics_summaries/*.json`, rejecting mixed merged+worker layouts, duplicate
+  `worker_id`, and mismatched `run_id`) and upgrade matching families from
+  bucket-interpolated `source: prom` quantiles to `source: client_sketch`
+  whenever sketches are complete and cover at least the existing `prom` count.
 
 The two reports answer different questions. `bench report` is the
 benchmark-of-record: steady-state windows, percentiles and A/B comparisons

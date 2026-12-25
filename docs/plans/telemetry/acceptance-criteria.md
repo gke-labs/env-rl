@@ -46,6 +46,7 @@ Conventions:
 | AC-25 | Fault tier and closed category appear on traces and metrics for fleet runs and direct callers         | #181                               | met by #181: 25.1 to 25.4 (`test_observability.py`, `test_telemetry_metrics.py`, `test_telemetry_tracing.py`)                                                                                                        |
 | AC-26 | Ordered table classifies by phase and typed error only. Task user errors and cancels are tier 2       | #180                               | met by #180: 26.1 to 26.3 (`test_observability.py`)                                                                                                                                                                  |
 | AC-27 | Hypothesis property test checks fault-tier accounting and closed metric labels (`P-25`)               | #181                               | met by #181: 27.1 to 27.2 (`test_observability.py`)                                                                                                                                                                  |
+| AC-28 | Client-side DDSketch `metrics-summary*.json` export, multi-worker merge, and report quantile upgrade  | #363                               | met by #363: 28.1 to 28.5 (`test_telemetry_metrics.py`, `test_run_fleet_bench.py`, `client_quantiles_test.go`)                                                                                                       |
 
 ## AC-1: Base install carries no telemetry dependency
 
@@ -567,7 +568,8 @@ Conventions:
   series or a `_max_seconds` gauge) or `-1` (a `_min_seconds` gauge), as the snapshot roll-up does.
 - 22.4: `bench report` on the `measurements.json` of that one `bench measure` takes the client
   latency stats from the histograms (`source: prom`), with the counts of the window, instead of the
-  trace.
+  trace. When valid `metrics-summary*.json` files are also present in `<dest>`, matching families
+  upgrade to process-lifetime DDSketch quantiles (`source: client_sketch`) per `AC-28`.
 - Command:
   `go test ./internal/benchmarking/measure/ ./cmd/benchmarking/bench/ -run 'Range|WithWindow|MeasureWindow'`.
 - Status: met by #108: `TestDefaultPromQueriesRangeTheClientAndAPIHistograms`,
@@ -825,3 +827,51 @@ Conventions:
   in `$VENV_FULL`.
 - Status: met by #181: `test_fault_tier_accounting_properties_ac27`.
 - Properties: P-25.
+
+## AC-28: Client-side DDSketch metrics summaries upgrade report quantiles without extra Prometheus series
+
+- 28.1: `ate_env_rl.telemetry.metrics` (re-exported from `ate_env_rl.telemetry`) provides
+  `DDSketch`, `write_metrics_summary`, and `merge_metrics_summaries`. Each recorded operation and
+  sub-phase family keeps a process-lifetime `DDSketch` (`alpha=0.01`, `min_value=1e-9`) giving
+  approximate quantiles within relative error `alpha` with bin count bounded per latency range.
+  Non-finite observations (`NaN`, `+/-Inf`) are ignored before updating in-memory entries,
+  `write_metrics_summary` serializes strict JSON (`allow_nan=False`) atomically with mode
+  `0o644 & ~umask`, rejects `worker_id` values containing `/`, `\`, `..`, or `os.sep` (`SL-22`), and
+  `render_prometheus()` emits zero new series.
+- 28.2: In `ENV_BENCH_MODE=measure`, `Observer.run` calls `write_metrics_summary()` alongside
+  `flush_step_events()`, and `benchmarking/swebench/run_fleet_bench.py` binds `worker` in bench
+  context and writes `metrics-summary-<worker>.json` (or `metrics-summary.json` when no worker is
+  set) whenever `ENV_BENCH_METRICS_SUMMARY_PATH` is configured.
+- 28.3: `swebench.LoadClientMetricsSummaries` scans `<dest>` (`metrics-summary.json`,
+  `metrics-summary-*.json`) and `<dest>/metrics_summaries/*.json` with `os.ReadDir` (ignoring only
+  `os.ErrNotExist`, skipping directories, and preserving literal `[` in paths), decodes strictly via
+  `schema.DecodeJSONStrict`, fails when `metrics-summary.json` coexists with worker files, and
+  rejects unsupported `schema_version`, duplicate non-empty `worker_id`, mismatched `run_id` (across
+  files and against `Report.RunID`), missing `max_s` when `count > 0`, non-finite values, and
+  malformed sketches.
+- 28.4: `MergeClientMetricsSummaries` and `merge_metrics_summaries` merge only sketches with
+  matching `(alpha, min_value)` (relative tolerance `1e-12`), normalize sub-phase `(phase, source)`
+  keys identically across Go and Python, drop the merged sketch when any contributing entry with
+  `count > 0` lacks a complete sketch (`sketch.Count() != count`), and populate `p50_s`..`p99_s`.
+- 28.5: `(*Report).ApplyClientMetricsSummary` (called by both `bench report` and `bench run`)
+  upgrades matching families to `source: client_sketch` (populating `Stat.P99MS`, combining disjoint
+  `ops` and `subphases` for `read_file`/`write_file`, recomputing `EventSuspend.CheckpointMBS`, and
+  refreshing `Report.Headline` while preserving event-only `SDKSlotWait*`), and skips replacing an
+  existing `source: prom` stat or `CustomMetrics` entry whose count exceeds the client summary
+  count.
+- Command: `go test -race ./internal/benchmarking/swebench/ ./cmd/benchmarking/bench/ -run TestAC28`
+  and
+  `pytest clients/python/tests/test_telemetry_metrics.py benchmarking/swebench/test_run_fleet_bench.py -k ac28`.
+- Status: met by #363: `TestAC28DDSketchAccuracyAndMerge`,
+  `TestAC28DDSketchRejectsMismatchedParamsMerge`, `TestAC28DDSketchValidationAndEdgeCases`,
+  `TestAC28LoadAndApplyClientMetricsSummaries`, `TestAC28LoadMetadataAndConflictErrors`,
+  `TestAC28LoadDirectoryEdgeCasesAndIOErrors`, `TestAC28PartialSketchesAndPromCountGuard`,
+  `TestAC28SubphaseNormalizationParity`, `TestAC28SuspendCheckpointMBSAndPreservedSlotWaitHeadline`,
+  `TestAC28ReportPrefersClientMetricsSummaryQuantilesOverBuckets`,
+  `TestAC28BenchRunAppliesClientMetricsSummaries`, `test_ddsketch_quantiles_and_merge_ac28`,
+  `test_ddsketch_edge_cases_and_validation_ac28`,
+  `test_observe_ignores_non_finite_and_writes_strict_json_ac28`,
+  `test_write_metrics_summary_worker_id_traversal_and_mode_ac28`,
+  `test_write_and_merge_metrics_summary_no_extra_prom_series_ac28`,
+  `test_observer_run_writes_metrics_summary_ac28`,
+  `test_run_fleet_bench_writes_metrics_summary_ac28`.

@@ -465,6 +465,13 @@ func executeScenarioRunWithSampler(
 		return nil, err
 	}
 	rep.AttachClusterTelemetry(&sysDesc, meas)
+	if clientSummary, cerr := swebench.LoadClientMetricsSummaries(outDir); cerr != nil {
+		return nil, fmt.Errorf("loading client metrics summary: %w", cerr)
+	} else if clientSummary != nil {
+		if aerr := rep.ApplyClientMetricsSummary(clientSummary); aerr != nil {
+			return nil, fmt.Errorf("applying client metrics summary: %w", aerr)
+		}
+	}
 	swebench.Validate(rep, swebench.ValidateOptions{
 		Footing:        runFooting,
 		Schedule:       sched,

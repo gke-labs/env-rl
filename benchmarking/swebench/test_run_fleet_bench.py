@@ -1111,3 +1111,49 @@ def test_enable_tracing_emits_v1_trace_events(tmp_path: pathlib.Path, monkeypatc
     assert reap_ev["ok"] is True
     assert reap_ev["metrics"]["orphan_count"] == 0.0
 
+
+def test_run_fleet_bench_writes_metrics_summary_ac28(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-28.2: run_fleet_bench writes metrics-summary-<worker>.json when ENV_BENCH_METRICS_SUMMARY_PATH is a dir."""
+    from ate_env_rl.telemetry import metrics as client_metrics
+
+    client_metrics.reset_recorded_metrics()
+    summary_dir = tmp_path / "summaries"
+    summary_dir.mkdir()
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    monkeypatch.setenv("ENV_BENCH_METRICS_SUMMARY_PATH", str(summary_dir))
+    monkeypatch.setattr(client_metrics, "_ENABLED", False)
+
+    r2e_manifest = _write_r2e_manifest(tmp_path / "r2e-1.jsonl", count=1)
+    out_jsonl = tmp_path / "events" / "w0.jsonl"
+
+    rc = rfb.run_benchmark(
+        [
+            "--backend=mock",
+            f"--dataset={r2e_manifest}",
+            "--trajectory=command-default",
+            "--run-id=py-ac28-1",
+            "--worker=w0",
+            "--mode=eval",
+            "--strategy=none",
+            "--tasks-per-image=1",
+            "--width=1",
+            f"--out={out_jsonl}",
+        ],
+        custom_driver=_GradedMockDriver(),
+    )
+    assert rc == 0
+
+    # Directory target with --worker=w0 must write only metrics-summary-w0.json (no conflicting metrics-summary.json).
+    written = sorted(p.name for p in summary_dir.iterdir())
+    assert written == ["metrics-summary-w0.json"]
+    payload = json.loads((summary_dir / "metrics-summary-w0.json").read_text(encoding="utf-8"))
+    assert payload["schema_version"] == "v1"
+    assert payload["run_id"] == "py-ac28-1"
+    assert payload["worker_id"] == "w0"
+    assert payload["ops"]["exec"]["count"] >= 1
+    assert "sketch" in payload["ops"]["exec"]
+    client_metrics.reset_recorded_metrics()
+
+

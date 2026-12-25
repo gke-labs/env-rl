@@ -66,6 +66,13 @@ def _load_trace_recorder() -> Any:
     return trace_recorder
 
 
+def _load_client_metrics() -> Any:
+    """Import ate_env_rl.telemetry.metrics on demand."""
+    from ate_env_rl.telemetry import metrics
+
+    return metrics
+
+
 AUTH_TOKEN_ENV = "SUBSTRATE_ENV_AUTH_TOKEN"
 VALID_STRATEGIES = ("none", "naive", "sliding", "pipelined")
 VALID_MODES = ("eval", "steps")
@@ -1320,7 +1327,12 @@ def run_benchmark(argv: list[str] | None = None, *, custom_driver: Any | None = 
         return 0
 
     sdk, infra_error_cls, current_slot_wait_s = load_sdk()
-    trace_rec_mod = _load_trace_recorder() if tracing_enabled else None
+    metrics_summary_configured = bool(os.environ.get("ENV_BENCH_METRICS_SUMMARY_PATH", "").strip())
+    effective_worker = args.worker or ("worker-0" if args.events_dir else "")
+    trace_rec_mod = (
+        _load_trace_recorder() if (tracing_enabled or metrics_summary_configured) else None
+    )
+    client_metrics_mod = _load_client_metrics() if metrics_summary_configured else None
     prev_bench_mode = os.environ.get("ENV_BENCH_MODE")
     prev_trace_path = os.environ.get("ENV_BENCH_TRACE_PATH")
     recorder: EventRecorder | None = None
@@ -1701,19 +1713,22 @@ def run_benchmark(argv: list[str] | None = None, *, custom_driver: Any | None = 
 
     run_start = time.monotonic()
     try:
-        if tracing_enabled:
-            if trace_out_path is not None:
-                trace_out_path.parent.mkdir(parents=True, exist_ok=True)
-                trace_out_path.unlink(missing_ok=True)
-                os.environ["ENV_BENCH_MODE"] = "trace"
-                os.environ["ENV_BENCH_TRACE_PATH"] = str(trace_out_path)
-            if trace_rec_mod is not None:
-                trace_rec_mod.set_bench_context(run_id=run_id, job=args.job or None)
+        if tracing_enabled and trace_out_path is not None:
+            trace_out_path.parent.mkdir(parents=True, exist_ok=True)
+            trace_out_path.unlink(missing_ok=True)
+            os.environ["ENV_BENCH_MODE"] = "trace"
+            os.environ["ENV_BENCH_TRACE_PATH"] = str(trace_out_path)
+        if trace_rec_mod is not None:
+            trace_rec_mod.set_bench_context(
+                run_id=run_id,
+                job=args.job or None,
+                worker=effective_worker or None,
+            )
 
         recorder = EventRecorder(
             out_path,
             run_id=run_id,
-            worker=(args.worker or ("worker-0" if args.events_dir else "")),
+            worker=effective_worker,
             job=args.job,
         )
         _execute_run()
@@ -1802,11 +1817,16 @@ def run_benchmark(argv: list[str] | None = None, *, custom_driver: Any | None = 
             "retired": retired_total,
         })
     finally:
+        if client_metrics_mod is not None:
+            client_metrics_mod.write_metrics_summary(
+                worker_id=effective_worker or None,
+                run_id=run_id,
+            )
         if recorder is not None:
             recorder.close()
+        if trace_rec_mod is not None:
+            trace_rec_mod.clear_bench_context()
         if tracing_enabled:
-            if trace_rec_mod is not None:
-                trace_rec_mod.clear_bench_context()
             if prev_bench_mode is None:
                 os.environ.pop("ENV_BENCH_MODE", None)
             else:
