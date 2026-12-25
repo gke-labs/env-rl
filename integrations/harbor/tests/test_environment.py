@@ -1717,7 +1717,8 @@ class _ProbeStubEnv:
         self.info_delay = info_delay
         self.info_calls = 0
 
-    async def shell(self, command, *, cwd="", env=None, timeout=None):
+    async def shell(self, command, *, cwd="", env=None, timeout=None, wait_for_output_eof=False):
+        del wait_for_output_eof
         if self.shell_exc is not None:
             raise self.shell_exc
         return ShellResult(stdout="", stderr="", exit_code=0, timed_out=False)
@@ -2174,7 +2175,8 @@ class _StubEnv:
         self.op_to_outcome = op_to_outcome
         self.calls: list[str] = []
 
-    async def shell(self, command, *, cwd="", env=None, timeout=None):
+    async def shell(self, command, *, cwd="", env=None, timeout=None, wait_for_output_eof=False):
+        del wait_for_output_eof
         self.calls.append(command)
         return self.op_to_outcome("shell", command)
 

@@ -591,10 +591,17 @@ class SandboxHandle:
         contains one of ``DEFAULT_GRADE_COMMAND_MARKERS`` (none by default);
         ``""`` opts out.
         ``wait_for_output_eof=True`` asks the guest to wait until stdout and
-        stderr reach EOF before reporting exit (bounded by ``timeout_s``).
-        While waiting, the process keeps its concurrency slot and a background
-        child holding stdout or stderr open delays return until it closes them
-        or ``timeout_s`` expires.
+        stderr reach EOF before reporting exit (bounded by ``timeout_s``,
+        floored at the guest's output exit grace, and unbounded only when both
+        ``timeout_s`` and the guest default timeout are zero). While waiting,
+        the process keeps its concurrency slot and a background child holding
+        stdout or stderr open delays return until it closes them or
+        ``timeout_s`` expires; on timeout detach, ``timed_out`` stays ``False``
+        and surviving children stay alive. Older servers and guest snapshots
+        reject ``True`` with ``SandboxProtocolError`` (non-retryable
+        ``INVALID_ARGUMENT``), and older custom ``RuntimeGuestHook`` subclasses
+        that omit the parameter raise ``TypeError`` when ``True`` (while
+        staying compatible when ``False``).
         Returns ExecResult.
         """
         to_s = self.default_timeout_s if timeout_s is None else timeout_s

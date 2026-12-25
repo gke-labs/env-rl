@@ -461,13 +461,12 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
 
                     async def _run_argv() -> ShellResult:
                         nonlocal active_proc
-                        extra = {"wait_for_output_eof": True} if wait_for_output_eof else {}
                         proc = await active_env.start_process(
                             argv,
                             cwd=cwd,
                             env=env,
                             timeout=timeout_s,
-                            **extra,
+                            wait_for_output_eof=wait_for_output_eof,
                         )
                         active_proc = proc
                         # Resumes a broken stream as Env.shell() does.
@@ -486,7 +485,6 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
                     else:
                         shell_res = await asyncio.wait_for(_run_argv(), timeout=timeout_s + grace_s)
                 else:
-                    extra = {"wait_for_output_eof": True} if wait_for_output_eof else {}
                     if hasattr(asyncio, "timeout"):
                         async with asyncio.timeout(timeout_s + grace_s):
                             shell_res = await active_env.shell(
@@ -494,7 +492,7 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
                                 cwd=cwd,
                                 env=env,
                                 timeout=timeout_s,
-                                **extra,
+                                wait_for_output_eof=wait_for_output_eof,
                             )
                     else:
                         shell_res = await asyncio.wait_for(
@@ -503,7 +501,7 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
                                 cwd=cwd,
                                 env=env,
                                 timeout=timeout_s,
-                                **extra,
+                                wait_for_output_eof=wait_for_output_eof,
                             ),
                             timeout=timeout_s + grace_s,
                         )

@@ -1032,7 +1032,10 @@ func TestRunTimedOutGuestField(t *testing.T) {
 	}
 }
 
-func TestRunWaitForOutputEOF(t *testing.T) {
+// TestWF28RunWaitForOutputEOF checks WF-28: ShellRequest.WaitForOutputEOF is
+// forwarded to StartProcessRequest.WaitForOutputEof in both streamed and polled
+// Run modes.
+func TestWF28RunWaitForOutputEOF(t *testing.T) {
 	for _, poll := range []bool{false, true} {
 		for _, want := range []bool{false, true} {
 			t.Run(fmt.Sprintf("poll=%v/wait=%v", poll, want), func(t *testing.T) {

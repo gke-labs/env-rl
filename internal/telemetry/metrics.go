@@ -455,7 +455,7 @@ var GuestDefinitions = []Definition{
 		Type: TypeCounter,
 		Help: "Output streams (stdout and stderr count separately) that had not reached end of file when the guest reported the exit of their process, for a process started without a PTY. " +
 			"The guest drops what is written to such a stream later, so the output of the command can lack its end. " +
-			"reason is grace (the stream was still open at the end of the output grace, 250 ms unless --output-exit-grace sets another one, which a descendant of the process causes when it holds the stream) or drain_limit (the read of the stream at the exit copied its limit of 1 MiB and stopped). " +
+			"reason is grace (the stream was still open at the end of the output grace, 250 ms unless --output-exit-grace sets another one, which a descendant of the process causes when it holds the stream), timeout (the stream was still open when the command timeout expired while waiting for output EOF under wait_for_output_eof=true), or drain_limit (the read of the stream at the exit copied its limit of 1 MiB and stopped). " +
 			"A stream that a descendant holds and never writes to counts too. The guest logs each one with the process id. The command is never a label.",
 		Labels: []string{"reason"},
 	},
@@ -484,8 +484,8 @@ func NewGuestMetrics() *GuestMetrics {
 	for _, c := range []string{"zero", "nonzero", "signal", "timeout"} {
 		m.processDuration.WithLabelValues(c)
 	}
-	// The reasons of guest/process (OutputDetachGrace and sibling).
-	for _, r := range []string{"grace", "drain_limit"} {
+	// The reasons of guest/process (OutputDetachGrace and siblings).
+	for _, r := range []string{"grace", "timeout", "drain_limit"} {
 		m.outputDetached.WithLabelValues(r)
 	}
 	return m

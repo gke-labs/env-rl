@@ -60,7 +60,7 @@ Manages process execution, I/O streaming, and signals inside the environment con
 
 | RPC | Description |
 | --- | ----------- |
-| `StartProcess` | Launches a process (optionally with a stdin pipe, a PTY and a timeout) and returns the `Process` resource |
+| `StartProcess` | Launches a process (optionally with a stdin pipe, a PTY, a timeout, and `wait_for_output_eof`) and returns the `Process` resource. With `wait_for_output_eof=true` on a non-PTY process, the guest waits for stdout and stderr EOF before reporting exit instead of stopping after `--output-exit-grace` (250 ms by default), bounded by `timeout` (or `DefaultProcessTimeout` when zero), floored at the output exit grace, and unbounded when both timeouts are zero. If the timeout expires during the EOF wait, the guest drains and detaches the open streams (reason `timeout`), leaves surviving children alive, and reports the leader's exit code with `timed_out=false`. Older `ate-env-api` servers and older guest snapshots reject `wait_for_output_eof=true` with non-retryable `InvalidArgument` |
 | `GetProcess` | Retrieves the process state, exit code, `timed_out` flag, and timestamps |
 | `StreamProcessOutput` | Streams stdout and stderr chunks of at most 1 MiB each from the requested byte offsets; with `follow`, ends with an `exit` message carrying the final `Process`; without it, stops at the output spooled when the read starts, with the `exit` message once the process has exited |
 | `WriteProcessInput` | Streams bytes to the process's stdin; a message with `close` sends EOF |

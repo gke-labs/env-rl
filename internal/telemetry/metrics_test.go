@@ -449,6 +449,7 @@ func TestGuestMetrics(t *testing.T) {
 	m.ObserveProcess(1500*time.Millisecond, "nonzero")
 	m.CountOutputDetached("grace")
 	m.CountOutputDetached("grace")
+	m.CountOutputDetached("timeout")
 	m.CountOutputDetached("drain_limit")
 	mfs, err := m.Registry().Gather()
 	if err != nil {
@@ -473,11 +474,11 @@ func TestGuestMetrics(t *testing.T) {
 		}
 		reasons[metric.GetLabel()[0].GetValue()] = metric.GetCounter().GetValue()
 	}
-	if wantReasons := map[string]float64{"grace": 2, "drain_limit": 1}; !reflect.DeepEqual(reasons, wantReasons) {
+	if wantReasons := map[string]float64{"grace": 2, "timeout": 1, "drain_limit": 1}; !reflect.DeepEqual(reasons, wantReasons) {
 		t.Errorf("reason counts = %v, want %v", reasons, wantReasons)
 	}
-	if fresh, err := NewGuestMetrics().Registry().Gather(); err != nil || len(fresh) != 2 || len(fresh[1].GetMetric()) != 2 {
-		t.Errorf("a new guest registry serves %v (%v), want both reasons of %s before the first count", fresh, err, MetricGuestProcessOutputDetachedTotal)
+	if fresh, err := NewGuestMetrics().Registry().Gather(); err != nil || len(fresh) != 2 || len(fresh[1].GetMetric()) != 3 {
+		t.Errorf("a new guest registry serves %v (%v), want all three reasons of %s before the first count", fresh, err, MetricGuestProcessOutputDetachedTotal)
 	}
 	var nilM *GuestMetrics
 	nilM.ObserveProcess(time.Second, "zero")

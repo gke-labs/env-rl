@@ -55,6 +55,16 @@ class RuntimeGuestHook(ABC):
         exited or was killed at ``timeout_s`` (``timed_out=True``). Raises an
         ``InfrastructureError`` subclass for every other outcome; transport or
         HTTP/gRPC statuses are never encoded as exit codes.
+
+        When ``wait_for_output_eof=True``, asks the guest to wait until stdout
+        and stderr reach EOF before reporting exit (bounded by ``timeout_s`` and
+        floored at the guest's output exit grace; unbounded only if both
+        ``timeout_s`` and the guest's default timeout are zero). On EOF wait
+        timeout expiry, ``timed_out`` stays ``False`` and surviving children are
+        not killed. Older servers or guest snapshots reject this flag with
+        ``SandboxProtocolError`` (non-retryable ``INVALID_ARGUMENT``). Older
+        custom ``RuntimeGuestHook`` subclasses that omit this parameter stay
+        compatible when ``False`` and raise ``TypeError`` when ``True``.
         """
 
     @abstractmethod
@@ -73,7 +83,11 @@ class RuntimeGuestHook(ABC):
     async def exec_async(self, command: str | list[str], cwd: str = "",
                          env: dict[str, str] | None = None, timeout_s: float = 120.0,
                          *, wait_for_output_eof: bool = False) -> ExecResult:
-        """Asynchronously execute command inside the guest container/actor."""
+        """Asynchronously execute command inside the guest container/actor.
+
+        See ``exec`` for ``wait_for_output_eof`` semantics and subclass
+        compatibility.
+        """
         import asyncio
         if wait_for_output_eof:
             return await asyncio.to_thread(

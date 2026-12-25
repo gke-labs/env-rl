@@ -7,6 +7,16 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `ate-env-guest`, `clients/go`, `clients/python`: added `StartProcessRequest.wait_for_output_eof`
+  (`ShellRequest.WaitForOutputEOF` in Go; `wait_for_output_eof` on `Env.start_process`,
+  `Env.shell`, `SandboxHandle.exec`, and `SandboxHandle.exec_async` in Python) so callers can wait
+  until stdout and stderr reach EOF before reporting exit on non-PTY processes instead of stopping
+  after `--output-exit-grace` (250 ms default). The wait is bounded by the command's effective
+  timeout, floored at `OutputExitGrace` after leader exit, and unbounded when both timeouts are
+  zero. Added `reason="timeout"` to `ate_env_guest_process_output_detached_total`, switched
+  `pruneExpired` retention and `MaxRetainedProcesses` eviction order to exit-recording time, ignored
+  `os.ErrClosed` in `CloseInput` during EOF waits, and stopped `kill(-pid, sig)` after `ESRCH` once
+  the leader is reaped (`WF-26`, `WF-28`, #301).
 - `ate-env-api`: concurrent `ForkEnvironment` calls on the same `(atespace, source_id)` now
   coalesce their `SuspendLocal` / `CreateTag` pass into a single tag while keeping per-caller
   source and egress-policy reads, and fan out copy creation in parallel instead of failing with

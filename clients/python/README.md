@@ -660,14 +660,27 @@ child it left in the background (`server &`) still runs. Once the exit is
 reported, a signal, `kill()` and the timeout of the command no longer reach
 that child: to stop it, run a command that kills it. The guest drops what
 the child writes to the stdout or stderr of the command after that. The guest
-waits at most 250 ms for a child that still holds them, so output that a
-child carries for longer is missing from a result with exit code 0: the
+waits at most 250 ms by default for a child that still holds them, so output
+that a child carries for longer is missing from a result with exit code 0: the
 reader of `exec > >(slow-filter)`, or the child of a command that forks and
 exits (`setsid` as the command). The guest logs each such stream with the
 process ID, and counts it in `ate_env_guest_process_output_detached_total`
-(`--enable-metrics` on the guest). Make the command wait for such a child, or
-send that output to a file. The operator of the guest can make the wait longer
-with `--output-exit-grace` in the guest arguments of the ActorTemplate.
+(`--enable-metrics` on the guest, with reason `grace`, `timeout`, or
+`drain_limit`). Pass `wait_for_output_eof=True` to `Env.start_process()`,
+`Env.shell()`, `SandboxHandle.exec()`, or `SandboxHandle.exec_async()` to ask
+the guest to wait for stdout and stderr EOF instead on a non-PTY process. That
+wait is bounded by the command's timeout (or the guest's default timeout when
+unset or zero), floored at the output exit grace after the leader exits, and
+unbounded when both timeouts are zero. While waiting, the process keeps its
+concurrency slot and a background child holding stdout or stderr open delays
+return until it closes them or the timeout expires; if the timeout expires
+during the EOF wait, the guest detaches the open streams (`reason="timeout"`),
+keeps `timed_out=False` and the leader's exit code, and leaves surviving
+children alive. Older `ate-env-api` servers and older guest snapshots reject
+`wait_for_output_eof=True` with non-retryable `InvalidArgumentError`
+(`SandboxProtocolError` through `SandboxHandle`). Alternatively, make the
+command wait for the child, send its output to a file, or raise
+`--output-exit-grace` in the guest arguments of the ActorTemplate.
 
 ### Read and write files
 

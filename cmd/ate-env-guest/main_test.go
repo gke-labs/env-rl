@@ -33,6 +33,7 @@ import (
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func TestServerHealthzAndGRPC(t *testing.T) {
@@ -201,12 +202,44 @@ func TestWF26GuestCountsOutputDetached(t *testing.T) {
 		}
 		return got
 	}
-	if got := series(); len(got) != 2 || got[process.OutputDetachGrace] != 2 || got[process.OutputDetachDrainLimit] != 0 {
-		t.Errorf("%s = %v after the exit, want %s 2 and %s 0", telemetry.MetricGuestProcessOutputDetachedTotal, got, process.OutputDetachGrace, process.OutputDetachDrainLimit)
+	if got := series(); len(got) != 3 || got[process.OutputDetachGrace] != 2 || got[process.OutputDetachTimeout] != 0 || got[process.OutputDetachDrainLimit] != 0 {
+		t.Errorf("%s = %v after the exit, want %s 2, %s 0, and %s 0", telemetry.MetricGuestProcessOutputDetachedTotal, got, process.OutputDetachGrace, process.OutputDetachTimeout, process.OutputDetachDrainLimit)
+	}
+	// WF-28: wait_for_output_eof hitting command timeout increments reason="timeout".
+	procTO, err := client.StartProcess(ctx, &ateenvv1alpha.StartProcessRequest{
+		Command:          []string{"sh", "-c", `sleep 30 & echo $!`},
+		Timeout:          durationpb.New(400 * time.Millisecond),
+		WaitForOutputEof: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamTO, err := client.StreamProcessOutput(ctx, &ateenvv1alpha.StreamProcessOutputRequest{ProcessId: procTO.GetProcessId(), Follow: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stdoutTO strings.Builder
+	for {
+		msg, err := streamTO.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("streamTO recv: %v", err)
+		}
+		stdoutTO.Write(msg.GetStdout())
+	}
+	pidTO, err := strconv.Atoi(strings.TrimSpace(stdoutTO.String()))
+	if err != nil {
+		t.Fatalf("descendant pid from timeout output %q: %v", stdoutTO.String(), err)
+	}
+	t.Cleanup(func() { _ = syscall.Kill(pidTO, syscall.SIGKILL) })
+	if got := series(); len(got) != 3 || got[process.OutputDetachGrace] != 2 || got[process.OutputDetachTimeout] != 2 || got[process.OutputDetachDrainLimit] != 0 {
+		t.Errorf("%s = %v after timeout detach, want %s 2, %s 2, and %s 0", telemetry.MetricGuestProcessOutputDetachedTotal, got, process.OutputDetachGrace, process.OutputDetachTimeout, process.OutputDetachDrainLimit)
 	}
 	metrics.CountOutputDetached(process.OutputDetachDrainLimit)
-	if got := series(); len(got) != 2 || got[process.OutputDetachDrainLimit] != 1 {
-		t.Errorf("%s = %v after one %s, want that reason at 1 and no third series", telemetry.MetricGuestProcessOutputDetachedTotal, got, process.OutputDetachDrainLimit)
+	if got := series(); len(got) != 3 || got[process.OutputDetachDrainLimit] != 1 {
+		t.Errorf("%s = %v after one %s, want that reason at 1 and no fourth series", telemetry.MetricGuestProcessOutputDetachedTotal, got, process.OutputDetachDrainLimit)
 	}
 }
 
