@@ -66,11 +66,12 @@ from inside the environment).
   `WarmImage` (`-warm-max-probes-per-node`, `placement.go`), egress policies (`egresspolicy.go`),
   `CheckEnvironmentEgress` (`egresscheck.go`), the wait of `SetEnvironmentEgressPolicy`
   (`egresswait.go`, `-egress-policy-cache-ttl`), and `ProbeEnvironment` (`probe.go`).
-- **Calls**: `internal/ate.Client` (`internal/envstore.Store` under `-environment-store=configmaps`)
-  and `atenet` via `s.guestSession` (`routerConns` when pooled). The egress wait and
-  `ProbeEnvironment` call `s.routerConn`, the dial of `guestSession` without the wake, so that their
-  probes do not resume a suspended environment (enforced by `EG-40`/`EG-41` tests and
-  `TestAE24ProbeSendsNoRouterRequestUnlessRunning`).
+- **Calls**: `internal/ate.Client`, `internal/envstore.Store` (under
+  `-environment-store=configmaps`), `internal/envstore.TemplateStore` (when `Server.TemplateGCIdle`
+  is positive; no CLI flag yet), and `atenet` via `s.guestSession` (`routerConns` when pooled). The
+  egress wait and `ProbeEnvironment` call `s.routerConn`, the dial of `guestSession` without the
+  wake, so that their probes do not resume a suspended environment (enforced by `EG-40`/`EG-41`
+  tests and `TestAE24ProbeSendsNoRouterRequestUnlessRunning`).
 - **Must not do**: Must not run local commands, buffer full files, or track processes in memory.
   `guestSession` checks `s.ensureAwake` (or `boundedAwakeCache`) and closes unpooled conns.
 
@@ -357,7 +358,11 @@ Key non-obvious points:
   (`evictGuest` on `Delete`), `routerConns` (`-router-pool-size`), `boundedAwakeCache`
   (`-reactive-wake`), `mcp.Server`, `imageTemplateLocks`, and `internal/envstore`. Under
   `-environment-store=configmaps` (`-environment-store-qps`, `-environment-store-burst`),
-  `internal/envstore` keeps one `ConfigMap` per actor UID (`SweepOrphans`, `ActorUIDs`).
+  `internal/envstore` keeps one `ConfigMap` per actor UID (`SweepOrphans`, `ActorUIDs`). When
+  `Server.TemplateGCIdle` is positive (no CLI flag or deleting sweep yet), `envstore.TemplateStore`
+  runs a second informer over `ate-env-tmpl.<atespace>.<template>` `ConfigMap`s labeled
+  `ate-env.dev/template-atespace` and keeps the unlabeled `ate-env-template-gc` epoch `ConfigMap`
+  (`SweepTemplateRecords`, `TG-9` to `TG-22`, `TG-44`, `TG-45`).
 - **Substrate control plane (`ateapi`) is the source of truth**: Stores actor records, templates,
   worker pool allocations, and state transitions in PostgreSQL.
 - **Snapshots**: Suspended actors persist memory pages and filesystem layers in object storage

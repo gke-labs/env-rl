@@ -248,8 +248,12 @@ func TestRequestInterceptor(t *testing.T) {
 
 func TestObserveHelpers(t *testing.T) {
 	m := NewMetrics()
+	if got := counterValue(t, m, MetricTemplateLastUseWriteFailed, nil); got != 0 {
+		t.Errorf("template_last_use_write_failed_total before any call = %v, want 0", got)
+	}
 	m.ObserveWakeWait(WakeOutcomeWoke, 2*time.Second)
 	m.ObserveCreateToReady("ate-env", ReadyStatusOK, time.Second)
+	m.CountTemplateLastUseWriteFailed()
 	if got := counterValue(t, m, MetricWakeWaitSeconds, map[string]string{"outcome": "woke"}); got != 1 {
 		t.Errorf("wake_wait{woke} count = %v, want 1", got)
 	}
@@ -267,6 +271,9 @@ func TestObserveHelpers(t *testing.T) {
 	if got := counterValue(t, m, MetricTemplateQuotaRefused, map[string]string{"atespace": "ate-env"}); got != 1 {
 		t.Errorf("template_quota_refused{ate-env} count = %v, want 1", got)
 	}
+	if got := counterValue(t, m, MetricTemplateLastUseWriteFailed, nil); got != 1 {
+		t.Errorf("template_last_use_write_failed_total = %v, want 1", got)
+	}
 }
 
 // A nil *Metrics is the disabled state: every method is safe and does nothing.
@@ -277,6 +284,7 @@ func TestNilMetrics(t *testing.T) {
 	m.ObserveWakeWait(WakeOutcomeError, time.Second)
 	m.ObserveCreateToReady("a", ReadyStatusOK, time.Second)
 	m.CountTemplateQuotaRefused("a")
+	m.CountTemplateLastUseWriteFailed()
 	m.SetEnvironmentSource(nil)
 	m.observeRequest("/x", nil, time.Second)
 }

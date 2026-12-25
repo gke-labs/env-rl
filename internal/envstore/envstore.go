@@ -31,6 +31,10 @@
 //
 // Reads come from an informer and never call the Kubernetes API. Thus a read
 // on one replica follows a write on another after the delay of a watch event.
+//
+// TemplateStore keeps derived-template last-use records, GC marks, and the GC
+// epoch in the same namespace under a separate label (LabelTemplateAtespace)
+// and informer; see templates.go and docs/plans/ate-env-api/template-gc.md.
 package envstore
 
 import (
@@ -397,26 +401,35 @@ func (s *Store) Match(atespace string, selector map[string]string) []Record {
 	return out
 }
 
+// listOne returns the ConfigMap of that name from the API server, with a list
+// of that one name: the Role has no get. It returns (nil, nil) when no object
+// has that name.
+func listOne(ctx context.Context, maps corev1client.ConfigMapInterface, name string) (*corev1.ConfigMap, error) {
+	list, err := maps.List(ctx, metav1.ListOptions{FieldSelector: "metadata.name=" + name})
+	if err != nil {
+		return nil, err
+	}
+	for i := range list.Items {
+		if list.Items[i].Name == name {
+			return &list.Items[i], nil
+		}
+	}
+	return nil, nil
+}
+
 // read returns the object of that name from the API server, with a list of
 // that one name: the Role has no get. An object that holds no readable
 // record comes back with its identity and no actor uid.
 func (s *Store) read(ctx context.Context, name, atespace, id string) (Record, bool, error) {
-	list, err := s.maps.List(ctx, metav1.ListOptions{FieldSelector: "metadata.name=" + name})
-	if err != nil {
+	cm, err := listOne(ctx, s.maps, name)
+	if err != nil || cm == nil {
 		return Record{}, false, err
 	}
-	for i := range list.Items {
-		cm := &list.Items[i]
-		if cm.Name != name {
-			continue
-		}
-		r, err := decode(cm, atespace, id)
-		if err != nil {
-			r = Record{Atespace: atespace, ID: id, Written: cm.CreationTimestamp.Time, objectUID: cm.UID, resourceVersion: cm.ResourceVersion}
-		}
-		return r, true, nil
+	r, err := decode(cm, atespace, id)
+	if err != nil {
+		r = Record{Atespace: atespace, ID: id, Written: cm.CreationTimestamp.Time, objectUID: cm.UID, resourceVersion: cm.ResourceVersion}
 	}
-	return Record{}, false, nil
+	return r, true, nil
 }
 
 // Get returns the record of an environment from the informer, and false when
@@ -442,7 +455,11 @@ func (s *Store) Delete(ctx context.Context, r Record) error {
 // deleteSeen deletes the object of that name when it still is the one with
 // that uid and resource version, and reports whether it did.
 func (s *Store) deleteSeen(ctx context.Context, name string, uid types.UID, resourceVersion string) (bool, error) {
-	err := s.maps.Delete(ctx, name, metav1.DeleteOptions{
+	return deleteSeenObject(ctx, s.maps, s.namespace, name, uid, resourceVersion)
+}
+
+func deleteSeenObject(ctx context.Context, maps corev1client.ConfigMapInterface, namespace, name string, uid types.UID, resourceVersion string) (bool, error) {
+	err := maps.Delete(ctx, name, metav1.DeleteOptions{
 		Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &resourceVersion},
 	})
 	switch {
@@ -452,7 +469,7 @@ func (s *Store) deleteSeen(ctx context.Context, name string, uid types.UID, reso
 		// Gone, or written again since the informer's copy.
 		return false, nil
 	default:
-		return false, fmt.Errorf("envstore: deleting the object %s/%s: %w", s.namespace, name, err)
+		return false, fmt.Errorf("envstore: deleting the object %s/%s: %w", namespace, name, err)
 	}
 }
 
