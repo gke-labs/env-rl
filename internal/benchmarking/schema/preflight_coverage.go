@@ -176,10 +176,12 @@ func (c PreflightCoverage) Validate() error {
 			if img.Complete != (len(img.Nodes) >= img.Wanted) {
 				return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d] (%s): complete disagrees with nodes (%d) and wanted (%d)", i, d.Name, j, img.Image, len(img.Nodes), img.Wanted)
 			}
+			nodeSet := make(map[string]bool, len(img.Nodes))
 			for _, n := range img.Nodes {
 				if n == "" {
 					return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d] (%s): an empty node", i, d.Name, j, img.Image)
 				}
+				nodeSet[n] = true
 			}
 			for _, id := range img.UndeletedProbes {
 				if id == "" {
@@ -189,6 +191,9 @@ func (c PreflightCoverage) Validate() error {
 			for node, id := range img.PinnedProbes {
 				if node == "" || id == "" {
 					return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d] (%s): pinned_probes entries must have non-empty node and probe id", i, d.Name, j, img.Image)
+				}
+				if !nodeSet[node] {
+					return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d] (%s): pinned_probes node %q is not in nodes", i, d.Name, j, img.Image, node)
 				}
 			}
 			if img.WaitedMS < 0 || math.IsNaN(img.WaitedMS) || math.IsInf(img.WaitedMS, 0) {

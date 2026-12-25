@@ -7,6 +7,12 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `swebench-loader`: add experimental `preflight -pin-local` (retaining one locally suspended probe
+  per `(image, node)` outside `WarmImage` and recording `pinned_probes` in v1
+  `preflight-coverage.json`) and `preflight-reap -coverage <file>` (idempotent, rate-limited,
+  TLS-capable cleanup of recorded probe IDs with per-delete deadlines and cancellation reporting).
+  On `go.ate.dev/substrate` v1.1.0, `SUSPEND_MODE_LOCAL` defers checkpoint upload and does not pin
+  image layers or golden snapshots (`PW-56`, `PW-57`, #14).
 - `ate-env-api`: concurrent `ForkEnvironment` calls on the same `(atespace, source_id)` now
   coalesce their `SuspendLocal` / `CreateTag` pass into a single tag while keeping per-caller
   source and egress-policy reads, and fan out copy creation in parallel instead of failing with

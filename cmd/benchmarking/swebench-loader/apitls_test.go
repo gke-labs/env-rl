@@ -24,7 +24,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/agent-substrate/env/internal/benchmarking/schema"
 	"github.com/agent-substrate/env/internal/benchmarking/swebench"
 	"github.com/agent-substrate/env/internal/internaltest/testcerts"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
@@ -62,6 +64,11 @@ func (c countingCreates) CreateEnvironment(context.Context, *ateenvv1alpha.Creat
 func (c countingCreates) EnsureImageTemplate(context.Context, *ateenvv1alpha.EnsureImageTemplateRequest) (*ateenvv1alpha.ImageStatus, error) {
 	c.n.Add(1)
 	return nil, status.Error(codes.InvalidArgument, "refused by the test")
+}
+
+func (c countingCreates) DeleteEnvironment(context.Context, *ateenvv1alpha.DeleteEnvironmentRequest) (*ateenvv1alpha.DeleteEnvironmentResponse, error) {
+	c.n.Add(1)
+	return &ateenvv1alpha.DeleteEnvironmentResponse{}, nil
 }
 
 // TestCA12SWEBenchLoaderTLSFlags checks CA-12 for swebench-loader: with an
@@ -230,6 +237,83 @@ func TestCA12SWEBenchLoaderTLSFlags(t *testing.T) {
 		}
 		if ok, _ := runPreflight(t); ok != 0 {
 			t.Fatalf("preflight reached %d RPCs over TLS without TLS flags, want 0", ok)
+		}
+	})
+
+	// PW-57: preflight-reap enforces TLS flags on plaintext and https endpoints.
+	writeReapCoverage := func(t *testing.T) string {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "preflight-coverage.json")
+		now := time.Now().UTC()
+		cov := &schema.PreflightCoverage{
+			SchemaVersion: schema.SchemaVersion,
+			RunID:         "ca12-reap",
+			StartedAt:     now.Add(-time.Second),
+			FinishedAt:    now,
+			Domains: []schema.DomainCoverage{
+				{
+					Name:      "pool-a",
+					Nodes:     1,
+					NodesSeen: []string{"node-1"},
+					Complete:  true,
+					Images: []schema.ImageCoverage{
+						{
+							Image:        "reg/a@" + digest,
+							Nodes:        []string{"node-1"},
+							Wanted:       1,
+							Complete:     true,
+							PinnedProbes: map[string]string{"node-1": "p-reap-1"},
+						},
+					},
+				},
+			},
+		}
+		if err := swebench.WritePreflightCoverage(p, cov); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t.Run("preflight-reap with a plaintext endpoint", func(t *testing.T) {
+		covPath := writeReapCoverage(t)
+		var stdout, stderr bytes.Buffer
+		err := preflightReapCmd([]string{
+			"-coverage", covPath,
+			"-endpoint", "127.0.0.1:1",
+			"-tls-ca-file", trust,
+		}, &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "https://") {
+			t.Fatalf("preflight-reap -tls-ca-file with plaintext -endpoint = %v, want error naming https://", err)
+		}
+	})
+
+	t.Run("preflight-reap over TLS", func(t *testing.T) {
+		runReap := func(t *testing.T, flags ...string) (int32, error) {
+			t.Helper()
+			covPath := writeReapCoverage(t)
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var nOK atomic.Int32
+			srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{ca.Server(t, name)}})))
+			ateenvv1alpha.RegisterEnvironmentServiceServer(srv, countingCreates{n: &nOK})
+			go srv.Serve(lis)
+			defer srv.Stop()
+			var stdout, stderr bytes.Buffer
+			args := append([]string{
+				"-coverage", covPath,
+				"-endpoint", "https://" + lis.Addr().String(),
+				"-delete-rate", "0",
+			}, flags...)
+			runErr := preflightReapCmd(args, &stdout, &stderr)
+			return nOK.Load(), runErr
+		}
+		if ok, err := runReap(t, "-tls-ca-file", trust, "-tls-server-name", name); ok == 0 || err != nil {
+			t.Fatalf("preflight-reap over TLS = (%d, %v), want (>=1, nil)", ok, err)
+		}
+		if ok, _ := runReap(t); ok != 0 {
+			t.Fatalf("preflight-reap reached %d RPCs over TLS without TLS flags, want 0", ok)
 		}
 	})
 }

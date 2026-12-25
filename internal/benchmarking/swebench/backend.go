@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -296,6 +297,7 @@ type EnvBackend struct {
 	atespace      string
 	baseTemplate  string
 	deletes       deleteLimits
+	wakeBackoff   time.Duration
 	tlsConfig     *tls.Config
 	authTokenFile string
 
@@ -454,10 +456,13 @@ func isRetryableDelete(err error) bool {
 	if !ok {
 		return false
 	}
+	msg := st.Message()
+	if strings.Contains(msg, "authentication handshake failed") || strings.Contains(msg, "x509:") {
+		return false
+	}
 	if st.Code() == codes.ResourceExhausted || isTransient(err) {
 		return true
 	}
-	msg := st.Message()
 	return strings.Contains(msg, "Error 429") || strings.Contains(msg, "rateLimitExceeded")
 }
 
@@ -512,15 +517,19 @@ func (b *EnvBackend) SuspendWithMode(ctx context.Context, id string, async bool)
 // run that parks with suspend-async stops before it starts instead of failing
 // every suspend with InvalidArgument.
 func (b *EnvBackend) CheckSuspendLocal(ctx context.Context) error {
+	return b.checkSuspendLocal(ctx, "-park suspend-async", "use -park suspend")
+}
+
+func (b *EnvBackend) checkSuspendLocal(ctx context.Context, callerFlag, fallbackHint string) error {
 	info, err := b.client.ServerInfo(ctx)
 	if err != nil {
 		if status.Code(err) == codes.Unimplemented {
-			return fmt.Errorf("this ate-env-api predates GetServerInfo and cannot suspend locally; use -park suspend: %w", err)
+			return fmt.Errorf("this ate-env-api predates GetServerInfo and cannot suspend locally; %s: %w", fallbackHint, err)
 		}
 		return fmt.Errorf("checking the ate-env-api for suspend modes: %w", err)
 	}
 	if !slices.Contains(info.GetFeatures(), apiservice.FeatureSuspendMode) {
-		return fmt.Errorf("ate-env-api %s %s does not serve %s, which -park suspend-async needs; use -park suspend or upgrade it", info.GetServer(), info.GetVersion(), apiservice.FeatureSuspendMode)
+		return fmt.Errorf("ate-env-api %s %s does not serve %s, which %s needs; %s or upgrade it", info.GetServer(), info.GetVersion(), apiservice.FeatureSuspendMode, callerFlag, fallbackHint)
 	}
 	return nil
 }
@@ -564,37 +573,137 @@ func (b *EnvBackend) CreateWith(ctx context.Context, id, image string, opts Crea
 	return envSandbox{e: e, deletes: b.deletes}, nil
 }
 
+const preflightWakeProbeProcessID = "preflight-wake-probe"
+
+func (b *EnvBackend) probeBackoff() time.Duration {
+	if b.wakeBackoff > 0 {
+		return b.wakeBackoff
+	}
+	return DefaultWakeBackoff
+}
+
+// probeCreateRetryable matches WarmImage's transient create retry classes
+// (PW-10): Unavailable, DeadlineExceeded, and FailedPrecondition while a newly
+// derived template is still propagating.
+func probeCreateRetryable(err error) bool {
+	st, ok := status.FromError(err)
+	if !ok {
+		return false
+	}
+	switch st.Code() {
+	case codes.Unavailable, codes.DeadlineExceeded:
+		return true
+	case codes.FailedPrecondition:
+		msg := strings.ToLower(st.Message())
+		return strings.Contains(msg, "template") && strings.Contains(msg, "not found")
+	}
+	return false
+}
+
+func (b *EnvBackend) probeInfo(ctx context.Context, e *env.Env) (*ateenvv1alpha.Environment, error) {
+	wait := b.probeBackoff()
+	maxWait := 5 * wait
+	for {
+		info, err := e.Info(ctx)
+		if err == nil || !isTransient(err) || ctx.Err() != nil {
+			return info, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, maxWait)
+	}
+}
+
+// wakeProbe wakes the environment through ate-env-api's GetProcess path (the
+// same probe ensureAwake uses, without depending on sh inside the container),
+// retrying transient wake errors until ctx expires.
+func (b *EnvBackend) wakeProbe(ctx context.Context, e *env.Env) error {
+	wait := b.probeBackoff()
+	maxWait := 5 * wait
+	for {
+		_, err := e.FindProcess(ctx, preflightWakeProbeProcessID)
+		if err == nil || (errors.Is(err, env.ErrNotFound) && !env.Retryable(err)) {
+			return nil
+		}
+		if !isTransient(err) || ctx.Err() != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, maxWait)
+	}
+}
+
 // CreateProbe implements ProbePinner: it creates the probe environment with
-// opts, ensures it wakes on a node (running a no-op command when the initial
-// Environment does not yet report a node), and returns the node name and
-// Sandbox handle.
+// opts (retrying transient create errors), ensures it is RUNNING on a node
+// (waking it via GetProcess without requiring a shell inside the image), and
+// returns the node name and Sandbox handle.
 func (b *EnvBackend) CreateProbe(ctx context.Context, id, image string, opts CreateOptions) (string, Sandbox, error) {
-	e, err := b.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+	req := &ateenvv1alpha.CreateEnvironmentRequest{
 		Id:             id,
 		Atespace:       b.atespace,
 		Template:       &ateenvv1alpha.Template{Name: b.baseTemplate, Atespace: b.atespace},
 		RootfsImage:    image,
 		WorkerSelector: opts.WorkerSelector,
-	})
+	}
+	var e *env.Env
+	var err error
+	cut := false
+	wait := b.probeBackoff()
+	maxWait := 5 * wait
+	for {
+		e, err = b.client.Create(ctx, req)
+		if err == nil {
+			break
+		}
+		if cut && status.Code(err) == codes.AlreadyExists {
+			e = b.client.Env(b.atespace, id)
+			err = nil
+			break
+		}
+		cut = cut || probeCreateOutcomeUnknown(err)
+		if !probeCreateRetryable(err) || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			err = ctx.Err()
+		case <-time.After(wait):
+			wait = min(wait*2, maxWait)
+			continue
+		}
+		break
+	}
 	if err != nil {
+		if cut {
+			return "", envSandbox{e: b.client.Env(b.atespace, id), deletes: b.deletes}, fmt.Errorf("create %s: %w", id, err)
+		}
 		return "", nil, fmt.Errorf("create %s: %w", id, err)
 	}
 	sb := envSandbox{e: e, deletes: b.deletes}
-	info, err := e.Info(ctx)
+	info, err := b.probeInfo(ctx, e)
 	if err != nil {
 		return "", sb, fmt.Errorf("info %s: %w", id, err)
 	}
-	node := info.GetNode()
-	if node == "" {
-		if _, err := e.Shell(ctx, "true"); err != nil {
+	if info.GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING || info.GetNode() == "" {
+		if err := b.wakeProbe(ctx, e); err != nil {
 			return "", sb, fmt.Errorf("wake %s: %w", id, err)
 		}
-		info, err = e.Info(ctx)
+		info, err = b.probeInfo(ctx, e)
 		if err != nil {
 			return "", sb, fmt.Errorf("info %s after wake: %w", id, err)
 		}
-		node = info.GetNode()
 	}
+	if info.GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING {
+		return "", sb, fmt.Errorf("probe %s status %s after wake (want RUNNING)", id, info.GetStatus())
+	}
+	node := info.GetNode()
 	if node == "" {
 		return "", sb, fmt.Errorf("probe %s reported no node after wake", id)
 	}

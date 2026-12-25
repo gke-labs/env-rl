@@ -57,6 +57,11 @@
         "complete": { "type": "boolean" },
         "error": { "type": "string" },
         "undeleted_probes": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "pinned_probes": {
+          "type": "object",
+          "propertyNames": { "minLength": 1 },
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
         "waited_ms": { "type": "number", "minimum": 0 }
       }
     }

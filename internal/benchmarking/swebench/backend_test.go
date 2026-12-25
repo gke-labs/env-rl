@@ -1577,3 +1577,251 @@ func TestNewBackendDriverRefusesPlacementOffTheEnvAPI(t *testing.T) {
 		}
 	}
 }
+
+type probeTestAPI struct {
+	ateenvv1alpha.UnimplementedEnvironmentServiceServer
+	ateenvv1alpha.UnimplementedProcessServiceServer
+
+	mu                    sync.Mutex
+	createCalls           int
+	getCalls              int
+	getProcessCalls       int
+	startProcessCalls     int
+	failFirstCreateCutOff bool
+	created               map[string]bool
+	initialStatus         ateenvv1alpha.EnvironmentStatus
+	initialNode           string
+	wakeNode              string
+	wakeUnavailableFirst  int
+	woken                 bool
+	startProcessErr       error
+}
+
+func (p *probeTestAPI) CreateEnvironment(_ context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (*ateenvv1alpha.CreateEnvironmentResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.createCalls++
+	if p.created == nil {
+		p.created = map[string]bool{}
+	}
+	if p.failFirstCreateCutOff && p.createCalls == 1 {
+		p.created[req.GetId()] = true
+		return nil, status.Error(codes.Unavailable, "connection dropped after commit")
+	}
+	if p.created[req.GetId()] {
+		return nil, status.Errorf(codes.AlreadyExists, "environment %q already exists", req.GetId())
+	}
+	p.created[req.GetId()] = true
+	return &ateenvv1alpha.CreateEnvironmentResponse{
+		Environment: &ateenvv1alpha.Environment{Id: req.GetId(), Atespace: req.GetAtespace()},
+	}, nil
+}
+
+func (p *probeTestAPI) GetEnvironment(_ context.Context, req *ateenvv1alpha.GetEnvironmentRequest) (*ateenvv1alpha.GetEnvironmentResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.getCalls++
+	st := p.initialStatus
+	node := p.initialNode
+	if p.woken {
+		st = ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING
+		node = p.wakeNode
+	}
+	return &ateenvv1alpha.GetEnvironmentResponse{
+		Environment: &ateenvv1alpha.Environment{
+			Id:       req.GetId(),
+			Atespace: req.GetAtespace(),
+			Status:   st,
+			Node:     node,
+		},
+	}, nil
+}
+
+func (p *probeTestAPI) GetProcess(_ context.Context, req *ateenvv1alpha.GetProcessRequest) (*ateenvv1alpha.Process, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.getProcessCalls++
+	if p.wakeUnavailableFirst > 0 {
+		p.wakeUnavailableFirst--
+		return nil, status.Error(codes.Unavailable, "router: wake timed out")
+	}
+	p.woken = true
+	// Mimic ate-env-guest answering NotFound for the dummy probe process ID.
+	return nil, status.Errorf(codes.NotFound, "process %q not found", req.GetProcessId())
+}
+
+func (p *probeTestAPI) StartProcess(context.Context, *ateenvv1alpha.StartProcessRequest) (*ateenvv1alpha.Process, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.startProcessCalls++
+	if p.startProcessErr != nil {
+		return nil, p.startProcessErr
+	}
+	return &ateenvv1alpha.Process{ProcessId: "p1", State: ateenvv1alpha.ProcessState_PROCESS_STATE_EXITED}, nil
+}
+
+func newProbeTestBackend(t *testing.T, api *probeTestAPI) *EnvBackend {
+	t.Helper()
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer()
+	ateenvv1alpha.RegisterEnvironmentServiceServer(srv, api)
+	ateenvv1alpha.RegisterProcessServiceServer(srv, api)
+	go func() { _ = srv.Serve(lis) }()
+	conn, err := grpc.NewClient("passthrough:///bufconn",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := env.NewClient(env.ClientOptions{GRPCConn: conn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close(); _ = conn.Close(); srv.Stop() })
+	return &EnvBackend{
+		client:       c,
+		atespace:     "ate-env",
+		baseTemplate: "default-template",
+		deletes:      defaultDeleteLimits(),
+		wakeBackoff:  time.Millisecond,
+	}
+}
+
+// TestPW56EnvBackendCreateProbe verifies CreateProbe requires RUNNING status
+// and a non-empty node before skipping wake, wakes via GetProcess without
+// invoking sh/StartProcess, retries transient wake and create errors, and
+// formats -pin-local server-check errors without the -park suspend hint.
+func TestPW56EnvBackendCreateProbe(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("already running with node skips wake", func(t *testing.T) {
+		api := &probeTestAPI{
+			initialStatus: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING,
+			initialNode:   "node-a",
+		}
+		b := newProbeTestBackend(t, api)
+		node, sb, err := b.CreateProbe(ctx, "p-run", pfImgA, CreateOptions{})
+		if err != nil {
+			t.Fatalf("CreateProbe: %v", err)
+		}
+		if node != "node-a" || sb == nil {
+			t.Fatalf("got node=%q sb=%v, want node-a and non-nil sb", node, sb)
+		}
+		if api.getProcessCalls != 0 || api.startProcessCalls != 0 {
+			t.Errorf("getProcessCalls=%d startProcessCalls=%d, want 0, 0", api.getProcessCalls, api.startProcessCalls)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		status ateenvv1alpha.EnvironmentStatus
+	}{
+		{"suspended with node wakes", ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_SUSPENDED},
+		{"resuming with node wakes", ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RESUMING},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &probeTestAPI{
+				initialStatus: tc.status,
+				initialNode:   "node-a",
+				wakeNode:      "node-a",
+			}
+			b := newProbeTestBackend(t, api)
+			node, sb, err := b.CreateProbe(ctx, "p-wake", pfImgA, CreateOptions{})
+			if err != nil {
+				t.Fatalf("CreateProbe: %v", err)
+			}
+			if node != "node-a" || sb == nil {
+				t.Fatalf("got node=%q sb=%v, want node-a and non-nil sb", node, sb)
+			}
+			if api.getProcessCalls != 1 {
+				t.Errorf("getProcessCalls = %d, want 1", api.getProcessCalls)
+			}
+			if api.startProcessCalls != 0 {
+				t.Errorf("startProcessCalls = %d, want 0", api.startProcessCalls)
+			}
+		})
+	}
+
+	t.Run("unplaced probe retries transient Unavailable on wake", func(t *testing.T) {
+		api := &probeTestAPI{
+			initialStatus:        ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_SUSPENDED,
+			initialNode:          "",
+			wakeNode:             "node-b",
+			wakeUnavailableFirst: 2,
+		}
+		b := newProbeTestBackend(t, api)
+		node, _, err := b.CreateProbe(ctx, "p-retry", pfImgA, CreateOptions{})
+		if err != nil {
+			t.Fatalf("CreateProbe: %v", err)
+		}
+		if node != "node-b" {
+			t.Fatalf("node = %q, want node-b", node)
+		}
+		if api.getProcessCalls != 3 {
+			t.Errorf("getProcessCalls = %d, want 3 (2 Unavailable + 1 ok)", api.getProcessCalls)
+		}
+	})
+
+	t.Run("missing sh image succeeds without StartProcess", func(t *testing.T) {
+		api := &probeTestAPI{
+			initialStatus:   ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_SUSPENDED,
+			initialNode:     "",
+			wakeNode:        "node-c",
+			startProcessErr: status.Error(codes.FailedPrecondition, "exec: sh: executable file not found"),
+		}
+		b := newProbeTestBackend(t, api)
+		node, _, err := b.CreateProbe(ctx, "p-nosh", pfImgA, CreateOptions{})
+		if err != nil {
+			t.Fatalf("CreateProbe: %v", err)
+		}
+		if node != "node-c" {
+			t.Fatalf("node = %q, want node-c", node)
+		}
+		if api.startProcessCalls != 0 {
+			t.Errorf("startProcessCalls = %d, want 0 (CreateProbe must not require sh)", api.startProcessCalls)
+		}
+	})
+
+	t.Run("transient cut-off create adopts AlreadyExists on retry", func(t *testing.T) {
+		api := &probeTestAPI{
+			failFirstCreateCutOff: true,
+			initialStatus:         ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING,
+			initialNode:           "node-a",
+		}
+		b := newProbeTestBackend(t, api)
+		node, sb, err := b.CreateProbe(ctx, "p-cut", pfImgA, CreateOptions{})
+		if err != nil {
+			t.Fatalf("CreateProbe: %v", err)
+		}
+		if node != "node-a" || sb == nil {
+			t.Fatalf("got node=%q sb=%v, want node-a and non-nil sb", node, sb)
+		}
+		if api.createCalls != 2 {
+			t.Errorf("createCalls = %d, want 2", api.createCalls)
+		}
+	})
+
+	t.Run("pin-local server check omits -park suspend hint", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			features []string
+		}{
+			{"predates GetServerInfo", nil},
+			{"missing suspend_mode", []string{"rootfs_image"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b := newFakeBackend(t, &fakeAPI{features: tc.features})
+				err := checkPinLocalSupport(ctx, b)
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if strings.Contains(err.Error(), "-park suspend") {
+					t.Errorf("err = %q, must not suggest -park suspend", err)
+				}
+				if !strings.Contains(err.Error(), "omit -pin-local") {
+					t.Errorf("err = %q, want omit -pin-local hint", err)
+				}
+			})
+		}
+	})
+}

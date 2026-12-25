@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -50,11 +51,12 @@ func (s *cliPinSandbox) SuspendAsync(context.Context) error {
 func (s *cliPinSandbox) Delete(ctx context.Context) error { return s.backend.Delete(ctx, s.id) }
 
 type cliPinBackend struct {
-	mu      sync.Mutex
-	nodes   []string
-	next    int
-	pinned  map[string]bool
-	deleted map[string]bool
+	mu       sync.Mutex
+	nodes    []string
+	next     int
+	checkErr error
+	pinned   map[string]bool
+	deleted  map[string]bool
 }
 
 func (b *cliPinBackend) EnsureImageTemplate(_ context.Context, img string) (swebench.ImageState, error) {
@@ -66,7 +68,7 @@ func (b *cliPinBackend) ImageStatus(_ context.Context, img string) (swebench.Ima
 func (b *cliPinBackend) WarmImage(context.Context, string, swebench.WarmOptions, func(swebench.WarmProbe)) (swebench.WarmCoverage, error) {
 	return swebench.WarmCoverage{}, nil
 }
-func (b *cliPinBackend) CheckSuspendLocal(context.Context) error { return nil }
+func (b *cliPinBackend) CheckSuspendLocal(context.Context) error { return b.checkErr }
 func (b *cliPinBackend) CreateProbe(_ context.Context, id, _ string, _ swebench.CreateOptions) (string, swebench.Sandbox, error) {
 	b.mu.Lock()
 	node := b.nodes[b.next%len(b.nodes)]
@@ -84,8 +86,8 @@ func (b *cliPinBackend) Delete(_ context.Context, id string) error {
 	return nil
 }
 
-func TestPreflightPinLocalAndReapCLI(t *testing.T) {
-	dir := t.TempDir()
+func writeSamplePinPlan(t *testing.T, dir string) string {
+	t.Helper()
 	planPath := filepath.Join(dir, "image-placement.json")
 	plan := schema.ImagePlacement{
 		SchemaVersion: schema.SchemaVersion,
@@ -105,6 +107,14 @@ func TestPreflightPinLocalAndReapCLI(t *testing.T) {
 	if err := os.WriteFile(planPath, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return planPath
+}
+
+// PW-56 / PW-57: end-to-end CLI flow for preflight -pin-local and preflight-reap
+// (via preflightReapCmdWithDeleter, without package globals).
+func TestPreflightPinLocalAndReapCLI(t *testing.T) {
+	dir := t.TempDir()
+	planPath := writeSamplePinPlan(t, dir)
 
 	b := &cliPinBackend{
 		nodes:   []string{"node-1", "node-2"},
@@ -112,13 +122,8 @@ func TestPreflightPinLocalAndReapCLI(t *testing.T) {
 		deleted: make(map[string]bool),
 	}
 	oldBackend := testPreflightBackend
-	oldDeleter := testPreflightReapDeleter
 	testPreflightBackend = b
-	testPreflightReapDeleter = b.Delete
-	t.Cleanup(func() {
-		testPreflightBackend = oldBackend
-		testPreflightReapDeleter = oldDeleter
-	})
+	t.Cleanup(func() { testPreflightBackend = oldBackend })
 
 	eventsDir := filepath.Join(dir, "events")
 	var stdout, stderr bytes.Buffer
@@ -143,33 +148,196 @@ func TestPreflightPinLocalAndReapCLI(t *testing.T) {
 	if len(pinned) != 2 {
 		t.Fatalf("pinned probes = %v, want 2", pinned)
 	}
+	for _, id := range pinned {
+		if !strings.Contains(stderr.String(), id) {
+			t.Errorf("preflight stderr did not list retained probe %s:\n%s", id, stderr.String())
+		}
+	}
 
-	// Now reap all pinned probes via CLI.
+	// Reap all pinned probes via preflightReapCmdWithDeleter.
 	stdout.Reset()
 	stderr.Reset()
-	code = runMain([]string{"preflight-reap", "-coverage", covPath}, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("preflight-reap failed (code=%d): %s", code, stderr.String())
+	if err := preflightReapCmdWithDeleter([]string{"-coverage", covPath}, &stdout, &stderr, b.Delete); err != nil {
+		t.Fatalf("preflight-reap failed: %v (stderr: %s)", err, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "total=2 deleted=2 already_gone=0 failed=0") {
-		t.Errorf("preflight-reap stdout = %q, want total=2 deleted=2", stdout.String())
+	if !strings.Contains(stdout.String(), "total=2 deleted=2 already_gone=0 failed=0 skipped=0") {
+		t.Errorf("preflight-reap stdout = %q, want total=2 deleted=2 already_gone=0 failed=0 skipped=0", stdout.String())
 	}
 
 	// Re-running preflight-reap is idempotent (NotFound -> already_gone).
 	stdout.Reset()
 	stderr.Reset()
-	code = runMain([]string{"preflight-reap", "-coverage", covPath}, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("second preflight-reap failed (code=%d): %s", code, stderr.String())
+	if err := preflightReapCmdWithDeleter([]string{"-coverage", covPath}, &stdout, &stderr, b.Delete); err != nil {
+		t.Fatalf("second preflight-reap failed: %v (stderr: %s)", err, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "total=2 deleted=0 already_gone=2 failed=0") {
-		t.Errorf("second preflight-reap stdout = %q, want already_gone=2", stdout.String())
+	if !strings.Contains(stdout.String(), "total=2 deleted=0 already_gone=2 failed=0 skipped=0") {
+		t.Errorf("second preflight-reap stdout = %q, want already_gone=2 skipped=0", stdout.String())
 	}
 
-	// Missing -coverage must fail cleanly.
+	// Missing -coverage must fail cleanly via runMain.
 	stdout.Reset()
 	stderr.Reset()
 	if code := runMain([]string{"preflight-reap"}, &stdout, &stderr); code == 0 {
 		t.Fatal("expected non-zero exit when -coverage is missing")
+	}
+}
+
+// PW-56: a failed CheckSuspendLocal preserves existing preflight-coverage.json
+// and preflight-events.jsonl instead of truncating or overwriting them.
+func TestPW56PreflightPinLocalCheckFailurePreservesPriorFiles(t *testing.T) {
+	dir := t.TempDir()
+	planPath := writeSamplePinPlan(t, dir)
+
+	covPath := filepath.Join(dir, "preflight-coverage.json")
+	eventsPath := filepath.Join(dir, "preflight-events.jsonl")
+	priorCov := []byte(`{"sentinel":"keep-coverage"}` + "\n")
+	priorEvents := []byte(`{"sentinel":"keep-events"}` + "\n")
+	if err := os.WriteFile(covPath, priorCov, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(eventsPath, priorEvents, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	b := &cliPinBackend{
+		nodes:    []string{"node-1", "node-2"},
+		checkErr: errors.New("server does not serve suspend_mode"),
+		pinned:   make(map[string]bool),
+		deleted:  make(map[string]bool),
+	}
+	oldBackend := testPreflightBackend
+	testPreflightBackend = b
+	t.Cleanup(func() { testPreflightBackend = oldBackend })
+
+	var stdout, stderr bytes.Buffer
+	code := runMain([]string{
+		"preflight",
+		"-plan", planPath,
+		"-events-dir", filepath.Join(dir, "events"),
+		"-run-id", "clipin2",
+		"-probes-per-node", "1",
+		"-pin-local",
+	}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatal("expected non-zero exit when CheckSuspendLocal fails")
+	}
+	gotCov, err := os.ReadFile(covPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotCov, priorCov) {
+		t.Errorf("preflight-coverage.json was modified: got %q, want %q", gotCov, priorCov)
+	}
+	gotEvents, err := os.ReadFile(eventsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotEvents, priorEvents) {
+		t.Errorf("preflight-events.jsonl was modified: got %q, want %q", gotEvents, priorEvents)
+	}
+}
+
+// PW-56: when writing -coverage-out fails, stderr still lists every retained
+// probe ID and the ate-env delete hint so the operator can clean them up.
+func TestPW56PreflightPinLocalUnwritableCoveragePrintsRetainedIDs(t *testing.T) {
+	dir := t.TempDir()
+	planPath := writeSamplePinPlan(t, dir)
+	unwritableCovPath := filepath.Join(dir, "cov-is-a-dir")
+	if err := os.Mkdir(unwritableCovPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	b := &cliPinBackend{
+		nodes:   []string{"node-1", "node-2"},
+		pinned:  make(map[string]bool),
+		deleted: make(map[string]bool),
+	}
+	oldBackend := testPreflightBackend
+	testPreflightBackend = b
+	t.Cleanup(func() { testPreflightBackend = oldBackend })
+
+	var stdout, stderr bytes.Buffer
+	code := runMain([]string{
+		"preflight",
+		"-plan", planPath,
+		"-events-dir", filepath.Join(dir, "events"),
+		"-coverage-out", unwritableCovPath,
+		"-run-id", "clipin3",
+		"-probes-per-node", "2",
+		"-pin-local",
+	}, &stdout, &stderr)
+	if code == 0 {
+		t.Fatal("expected non-zero exit when -coverage-out is unwritable")
+	}
+	if len(b.pinned) != 2 {
+		t.Fatalf("expected 2 pinned probes, got %v", b.pinned)
+	}
+	out := stderr.String()
+	if !strings.Contains(out, "ate-env delete") {
+		t.Errorf("stderr missing ate-env delete hint:\n%s", out)
+	}
+	for id := range b.pinned {
+		if !strings.Contains(out, id) {
+			t.Errorf("stderr missing retained probe ID %s:\n%s", id, out)
+		}
+	}
+}
+
+// PW-57: preflight-reap validates -delete-rate before opening files or dialing.
+func TestPW57PreflightReapDeleteRateValidation(t *testing.T) {
+	dir := t.TempDir()
+	covPath := filepath.Join(dir, "preflight-coverage.json")
+	now := time.Now().UTC()
+	cov := &schema.PreflightCoverage{
+		SchemaVersion: schema.SchemaVersion,
+		RunID:         "reap-rate",
+		StartedAt:     now.Add(-time.Second),
+		FinishedAt:    now,
+		Domains: []schema.DomainCoverage{
+			{
+				Name:      "pool-a",
+				Nodes:     1,
+				NodesSeen: []string{"node-1"},
+				Complete:  true,
+				Images: []schema.ImageCoverage{
+					{
+						Image:        "img-a",
+						Nodes:        []string{"node-1"},
+						Wanted:       1,
+						Complete:     true,
+						PinnedProbes: map[string]string{"node-1": "p-1"},
+					},
+				},
+			},
+		},
+	}
+	if err := swebench.WritePreflightCoverage(covPath, cov); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range []string{"-1", "NaN", "Inf"} {
+		var stdout, stderr bytes.Buffer
+		err := preflightReapCmdWithDeleter([]string{"-coverage", covPath, "-delete-rate", bad}, &stdout, &stderr, func(context.Context, string) error {
+			t.Fatalf("deleter should not run for -delete-rate %s", bad)
+			return nil
+		})
+		if err == nil || !strings.Contains(err.Error(), "-delete-rate") {
+			t.Errorf("-delete-rate %s: err = %v, want error naming -delete-rate", bad, err)
+		}
+	}
+
+	for _, good := range []string{"0", "50"} {
+		var stdout, stderr bytes.Buffer
+		called := 0
+		err := preflightReapCmdWithDeleter([]string{"-coverage", covPath, "-delete-rate", good}, &stdout, &stderr, func(context.Context, string) error {
+			called++
+			return nil
+		})
+		if err != nil {
+			t.Errorf("-delete-rate %s: unexpected err = %v", good, err)
+		}
+		if called != 1 {
+			t.Errorf("-delete-rate %s: deleter called %d times, want 1", good, called)
+		}
 	}
 }

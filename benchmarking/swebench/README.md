@@ -605,10 +605,15 @@ configured by `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_INSECURE`.
    pass deletes its probes. Planning below the GC low watermark reduces
    eviction risk but cannot guarantee a cache hit at run time.
 
-   The experimental `-pin-local` path retains probe environments for
-   `preflight-reap`. It bypasses the server's `WarmImage` slot limits.
-   Local suspend defers checkpoint uploads and does not protect image layers
-   or golden snapshots from eviction. Do not use it to claim cache residency.
+   The experimental `-pin-local` path retains one locally suspended probe
+   environment per `(image, node)` in `pinned_probes` for cleanup with
+   `swebench-loader preflight-reap -coverage preflight-coverage.json`
+   (supporting `-concurrency`, `-delete-rate`, `-auth-token-file`,
+   `-tls-ca-file`, and `-tls-server-name`). It bypasses the server's
+   `WarmImage` cross-caller slot limits (enforcing the 256-probe round cap and
+   a per-domain in-flight cap client-side). Local suspend defers checkpoint
+   uploads and does not protect image layers or golden snapshots from eviction
+   on Substrate v1.1.0. Do not use it to claim cache residency.
 
 ## Run
 
