@@ -30,6 +30,7 @@ import json
 import logging
 import math
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -273,34 +274,75 @@ _RECORDED_SUBPHASE_SKETCHES: dict[tuple[str, str], DDSketch] = {}
 DEFAULT_SKETCH_ALPHA = 0.01
 DEFAULT_SKETCH_MIN_VALUE = 1e-9
 METRICS_SUMMARY_SCHEMA_VERSION = "v1"
+_MAX_LOG_FLOAT = math.log(sys.float_info.max)
+
+
+def _validate_worker_id(worker_id: str) -> str:
+    """Validate worker_id against path separators and traversal components (SL-22)."""
+    if (
+        not worker_id
+        or worker_id in (".", "..")
+        or ".." in worker_id
+        or "/" in worker_id
+        or "\\" in worker_id
+        or "\x00" in worker_id
+        or (os.sep and os.sep in worker_id)
+        or (os.altsep and os.altsep in worker_id)
+    ):
+        raise ValueError(
+            f"invalid worker_id {worker_id!r}: must not contain path separators or '..'"
+        )
+    return worker_id
+
+
+def _default_file_mode() -> int:
+    """Return 0o644 masked by the process umask without mutating umask."""
+    try:
+        with open("/proc/self/status", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("Umask:"):
+                    return 0o644 & ~int(line.split(":", 1)[1].strip(), 8)
+    except (OSError, ValueError):
+        pass
+    return 0o644
 
 
 class DDSketch:
-    """Mergeable logarithmic-bucket sketch with bounded relative error ``alpha``.
+    """Mergeable logarithmic-bucket sketch with relative error bound ``alpha``.
 
     Any positive observation ``v > min_value`` maps to integer bin
     ``ceil(log_gamma(v))`` where ``gamma = (1 + alpha) / (1 - alpha)``.
     Observations ``<= min_value`` (including 0) are counted in ``zero_count``.
-    Two sketches with the same ``alpha`` and ``min_value`` merge by exact
-    bin-wise count addition, giving accurate quantiles across worker processes
-    in bounded memory without extra Prometheus series.
+    Two sketches with matching ``alpha`` and ``min_value`` merge by bin-wise
+    count addition, yielding approximate quantiles within relative error
+    ``alpha`` across worker processes with bin count bounded per latency range
+    and without extra Prometheus series.
     """
 
-    __slots__ = ("alpha", "min_value", "_gamma", "_log_gamma", "zero_count", "bins")
+    __slots__ = ("alpha", "min_value", "_gamma", "_log_gamma", "_log_scale", "zero_count", "bins")
 
     def __init__(
         self,
         alpha: float = DEFAULT_SKETCH_ALPHA,
         min_value: float = DEFAULT_SKETCH_MIN_VALUE,
     ) -> None:
-        if not (0.0 < alpha < 1.0):
-            raise ValueError(f"alpha must be in (0, 1), got {alpha}")
-        if min_value <= 0.0:
-            raise ValueError(f"min_value must be > 0, got {min_value}")
-        self.alpha = float(alpha)
-        self.min_value = float(min_value)
-        self._gamma = (1.0 + self.alpha) / (1.0 - self.alpha)
-        self._log_gamma = math.log(self._gamma)
+        alpha_f = float(alpha)
+        min_f = float(min_value)
+        if not (math.isfinite(alpha_f) and 0.0 < alpha_f < 1.0):
+            raise ValueError(f"alpha must be finite and in (0, 1), got {alpha}")
+        if not (math.isfinite(min_f) and min_f > 0.0):
+            raise ValueError(f"min_value must be finite and > 0, got {min_value}")
+        gamma = (1.0 + alpha_f) / (1.0 - alpha_f)
+        if not math.isfinite(gamma):
+            raise ValueError(f"alpha produces non-finite gamma: {alpha}")
+        log_gamma = math.log(gamma)
+        if not (math.isfinite(log_gamma) and log_gamma > 0.0):
+            raise ValueError(f"alpha too small to form distinct buckets: {alpha}")
+        self.alpha = alpha_f
+        self.min_value = min_f
+        self._gamma = gamma
+        self._log_gamma = log_gamma
+        self._log_scale = math.log(2.0 / (gamma + 1.0))
         self.zero_count: int = 0
         self.bins: dict[int, int] = {}
 
@@ -312,10 +354,19 @@ class DDSketch:
         return math.ceil(math.log(value) / self._log_gamma)
 
     def _bin_value(self, idx: int) -> float:
-        return 2.0 * (self._gamma**idx) / (self._gamma + 1.0)
+        log_val = idx * self._log_gamma + self._log_scale
+        if log_val >= _MAX_LOG_FLOAT:
+            return sys.float_info.max
+        if log_val < -745.0:
+            return 0.0
+        try:
+            v = math.exp(log_val)
+        except OverflowError:
+            return sys.float_info.max
+        return sys.float_info.max if math.isinf(v) else v
 
     def add(self, value: float, weight: int = 1) -> None:
-        if weight <= 0 or math.isnan(value) or math.isinf(value):
+        if weight <= 0 or not math.isfinite(value):
             return
         v = max(0.0, float(value))
         if v <= self.min_value:
@@ -324,19 +375,56 @@ class DDSketch:
         idx = self._index(v)
         self.bins[idx] = self.bins.get(idx, 0) + weight
 
+    def _same_params(self, other: DDSketch) -> bool:
+        return math.isclose(self.alpha, other.alpha, rel_tol=1e-12, abs_tol=0.0) and math.isclose(
+            self.min_value, other.min_value, rel_tol=1e-12, abs_tol=0.0
+        )
+
     def merge(self, other: DDSketch) -> None:
+        if not self._same_params(other):
+            raise ValueError(
+                "cannot merge DDSketches with different parameters: "
+                f"(alpha={self.alpha}, min_value={self.min_value}) vs "
+                f"(alpha={other.alpha}, min_value={other.min_value})"
+            )
         self.zero_count += other.zero_count
-        if (
-            math.isclose(self.alpha, other.alpha, rel_tol=1e-12, abs_tol=1e-15)
-            and math.isclose(self.min_value, other.min_value, rel_tol=1e-12, abs_tol=1e-18)
-        ):
-            for idx, cnt in other.bins.items():
-                if cnt > 0:
-                    self.bins[idx] = self.bins.get(idx, 0) + cnt
-            return
         for idx, cnt in other.bins.items():
             if cnt > 0:
-                self.add(other._bin_value(idx), weight=cnt)
+                self.bins[idx] = self.bins.get(idx, 0) + cnt
+
+    def _quantile_from_sorted(
+        self,
+        q: float,
+        sorted_bins: Sequence[tuple[int, int]],
+        total: int,
+        *,
+        min_val: float | None = None,
+        max_val: float | None = None,
+    ) -> float | None:
+        if total <= 0 or math.isnan(q):
+            return None
+        qf = min(1.0, max(0.0, float(q)))
+        if qf <= 0.0:
+            est = 0.0 if self.zero_count > 0 or not sorted_bins else self._bin_value(sorted_bins[0][0])
+        elif qf >= 1.0:
+            est = self._bin_value(sorted_bins[-1][0]) if sorted_bins else 0.0
+        else:
+            rank = qf * (total - 1)
+            if rank < self.zero_count or not sorted_bins:
+                est = 0.0
+            else:
+                acc = self.zero_count
+                est = self._bin_value(sorted_bins[-1][0])
+                for idx, cnt in sorted_bins:
+                    acc += cnt
+                    if acc > rank:
+                        est = self._bin_value(idx)
+                        break
+        if min_val is not None:
+            est = max(est, float(min_val))
+        if max_val is not None:
+            est = min(est, float(max_val))
+        return est
 
     def quantile(
         self,
@@ -345,26 +433,11 @@ class DDSketch:
         min_val: float | None = None,
         max_val: float | None = None,
     ) -> float | None:
-        total = self.count
-        if total <= 0:
+        if math.isnan(q):
             return None
-        q = min(1.0, max(0.0, float(q)))
-        rank = q * (total - 1)
-        if rank < self.zero_count:
-            est = 0.0
-        else:
-            acc = self.zero_count
-            est = 0.0
-            for idx in sorted(self.bins):
-                acc += self.bins[idx]
-                if acc > rank:
-                    est = self._bin_value(idx)
-                    break
-        if min_val is not None:
-            est = max(est, float(min_val))
-        if max_val is not None:
-            est = min(est, float(max_val))
-        return est
+        sorted_bins = sorted((idx, cnt) for idx, cnt in self.bins.items() if cnt > 0)
+        total = self.zero_count + sum(cnt for _, cnt in sorted_bins)
+        return self._quantile_from_sorted(q, sorted_bins, total, min_val=min_val, max_val=max_val)
 
     def copy(self) -> DDSketch:
         clone = DDSketch(alpha=self.alpha, min_value=self.min_value)
@@ -386,27 +459,49 @@ class DDSketch:
             alpha=float(data.get("alpha", DEFAULT_SKETCH_ALPHA)),
             min_value=float(data.get("min_value", DEFAULT_SKETCH_MIN_VALUE)),
         )
-        sketch.zero_count = max(0, int(data.get("zero_count", 0)))
-        raw_bins = data.get("bins") or {}
-        if isinstance(raw_bins, Mapping):
+        raw_zero = data.get("zero_count", 0)
+        if isinstance(raw_zero, bool):
+            raise ValueError(f"zero_count must be an integer >= 0, got {raw_zero!r}")
+        zero_count = int(raw_zero)
+        if zero_count < 0:
+            raise ValueError(f"zero_count must be >= 0, got {zero_count}")
+        sketch.zero_count = zero_count
+        raw_bins = data.get("bins")
+        if raw_bins is not None:
+            if not isinstance(raw_bins, Mapping):
+                raise ValueError("bins must be a mapping")
             for k, v in raw_bins.items():
+                if isinstance(k, bool) or isinstance(v, bool):
+                    raise ValueError(f"invalid bin entry {k!r}: {v!r}")
+                idx = int(k)
                 cnt = int(v)
+                if cnt < 0:
+                    raise ValueError(f"bin {idx} count must be >= 0, got {cnt}")
                 if cnt > 0:
-                    sketch.bins[int(k)] = cnt
+                    sketch.bins[idx] = sketch.bins.get(idx, 0) + cnt
         return sketch
 
 
 def _attach_sketch_fields(entry: dict[str, Any], sketch: DDSketch | None) -> dict[str, Any]:
     out = dict(entry)
-    if sketch is None or sketch.count <= 0:
+    if sketch is None:
+        return out
+    sorted_bins = sorted((idx, cnt) for idx, cnt in sketch.bins.items() if cnt > 0)
+    total = sketch.zero_count + sum(cnt for _, cnt in sorted_bins)
+    if total <= 0 or total != int(out.get("count", 0)):
         return out
     min_s = out.get("min_s")
     max_s = out.get("max_s")
-    out["p50_s"] = sketch.quantile(0.50, min_val=min_s, max_val=max_s)
-    out["p90_s"] = sketch.quantile(0.90, min_val=min_s, max_val=max_s)
-    out["p95_s"] = sketch.quantile(0.95, min_val=min_s, max_val=max_s)
-    out["p99_s"] = sketch.quantile(0.99, min_val=min_s, max_val=max_s)
-    out["sketch"] = sketch.to_dict()
+    out["p50_s"] = sketch._quantile_from_sorted(0.50, sorted_bins, total, min_val=min_s, max_val=max_s)
+    out["p90_s"] = sketch._quantile_from_sorted(0.90, sorted_bins, total, min_val=min_s, max_val=max_s)
+    out["p95_s"] = sketch._quantile_from_sorted(0.95, sorted_bins, total, min_val=min_s, max_val=max_s)
+    out["p99_s"] = sketch._quantile_from_sorted(0.99, sorted_bins, total, min_val=min_s, max_val=max_s)
+    out["sketch"] = {
+        "alpha": sketch.alpha,
+        "min_value": sketch.min_value,
+        "zero_count": sketch.zero_count,
+        "bins": {str(idx): cnt for idx, cnt in sorted_bins},
+    }
     return out
 
 
@@ -621,6 +716,8 @@ def _observe_extremes(name: str, doc: str, labelnames: list[str], labels: dict[s
 
 
 def _record_inmem_op(op: str, seconds: float, status: str) -> None:
+    if not math.isfinite(seconds):
+        return
     dur_s = max(0.0, float(seconds))
     with _SUMMARY_LOCK:
         entry = _RECORDED_OPS.get(op)
@@ -650,6 +747,8 @@ def _record_inmem_op(op: str, seconds: float, status: str) -> None:
 def _record_inmem_subphase(
     phase: str, seconds: float, status: str, source: str
 ) -> None:
+    if not math.isfinite(seconds):
+        return
     dur_s = max(0.0, float(seconds))
     bounded_source = source if source in _ALLOWED_SOURCES else "direct"
     key = (phase, bounded_source)
@@ -684,6 +783,8 @@ def _record_inmem_subphase(
 
 def observe(op: str, seconds: float, status: str = "ok") -> None:
     """Record one client timing; a no-op until client metrics or measure mode are enabled."""
+    if not math.isfinite(seconds):
+        return
     measure = is_measure_mode()
     if measure and not _ENABLED and _load_prom() is not None:
         enable_client_metrics()
@@ -704,6 +805,8 @@ def observe_subphase(
     source: str = "direct",
 ) -> None:
     """Record one sub-phase timing (slot_wait, wire_claim, or ready_to_first_command)."""
+    if not math.isfinite(seconds):
+        return
     measure = is_measure_mode()
     if measure and not _ENABLED and _load_prom() is not None:
         enable_client_metrics()
@@ -738,19 +841,29 @@ def timed(op: str) -> Iterator[None]:
         observe(op, time.monotonic() - start, status)
 
 
-def get_recorded_summary() -> dict[str, Any]:
+def get_recorded_summary(*, include_sketches: bool = True) -> dict[str, Any]:
     """Return a snapshot of recorded operation and sub-phase timings."""
     with _SUMMARY_LOCK:
-        ops = {
-            k: _attach_sketch_fields(v, _RECORDED_OP_SKETCHES.get(k))
-            for k, v in _RECORDED_OPS.items()
+        ops_copy = {k: dict(v) for k, v in _RECORDED_OPS.items()}
+        sub_copy = {
+            f"{phase}:{src}": dict(v) for (phase, src), v in _RECORDED_SUBPHASES.items()
         }
-        subphases = {
-            f"{phase}:{src}": _attach_sketch_fields(
-                v, _RECORDED_SUBPHASE_SKETCHES.get((phase, src))
-            )
-            for (phase, src), v in _RECORDED_SUBPHASES.items()
-        }
+        if include_sketches:
+            op_sketches = {
+                k: sk.copy() for k, sk in _RECORDED_OP_SKETCHES.items() if k in ops_copy
+            }
+            sub_sketches = {
+                f"{phase}:{src}": sk.copy()
+                for (phase, src), sk in _RECORDED_SUBPHASE_SKETCHES.items()
+                if f"{phase}:{src}" in sub_copy
+            }
+        else:
+            op_sketches = {}
+            sub_sketches = {}
+    if not include_sketches:
+        return {"ops": ops_copy, "subphases": sub_copy}
+    ops = {k: _attach_sketch_fields(v, op_sketches.get(k)) for k, v in ops_copy.items()}
+    subphases = {k: _attach_sketch_fields(v, sub_sketches.get(k)) for k, v in sub_copy.items()}
     return {"ops": ops, "subphases": subphases}
 
 
@@ -764,13 +877,41 @@ def reset_recorded_metrics() -> None:
 
 
 def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Merge multiple worker ``metrics-summary.json`` payloads into one summary."""
+    """Merge multiple worker ``metrics-summary.json`` payloads into one summary.
+
+    Validates ``schema_version``, rejects duplicate non-empty ``worker_id`` or
+    mismatched non-empty ``run_id``, and omits merged sketches for any family
+    where a contributing worker with ``count > 0`` lacks a complete sketch.
+    """
     ops: dict[str, dict[str, Any]] = {}
-    op_sketches: dict[str, DDSketch] = {}
+    op_sketches: dict[str, DDSketch | None] = {}
+    op_incomplete: set[str] = set()
     subphases: dict[str, dict[str, Any]] = {}
-    sub_sketches: dict[str, DDSketch] = {}
+    sub_sketches: dict[str, DDSketch | None] = {}
+    sub_incomplete: set[str] = set()
+    seen_workers: set[str] = set()
+    merged_run_id: str | None = None
 
     for summary in summaries:
+        sv = summary.get("schema_version")
+        if sv is not None and sv != "" and sv != METRICS_SUMMARY_SCHEMA_VERSION:
+            raise ValueError(f"unsupported schema_version: {sv!r}")
+        wid = summary.get("worker_id")
+        if wid:
+            wid_str = str(wid)
+            if wid_str in seen_workers:
+                raise ValueError(f"duplicate worker_id in metrics summaries: {wid_str!r}")
+            seen_workers.add(wid_str)
+        rid = summary.get("run_id")
+        if rid:
+            rid_str = str(rid)
+            if merged_run_id is None:
+                merged_run_id = rid_str
+            elif merged_run_id != rid_str:
+                raise ValueError(
+                    f"mismatched run_id in metrics summaries: {merged_run_id!r} vs {rid_str!r}"
+                )
+
         for op, raw in (summary.get("ops") or {}).items():
             if not isinstance(raw, Mapping):
                 continue
@@ -786,7 +927,8 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
                     "min_s": None,
                 }
                 ops[op] = cur
-            cur["count"] += int(raw.get("count", 0))
+            raw_count = int(raw.get("count", 0))
+            cur["count"] += raw_count
             cur["ok"] += int(raw.get("ok", 0))
             cur["error"] += int(raw.get("error", 0))
             cur["cancelled"] += int(raw.get("cancelled", 0))
@@ -797,18 +939,27 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
                 cur["min_s"] = (
                     float(raw_min) if cur["min_s"] is None else min(cur["min_s"], float(raw_min))
                 )
-            if isinstance(raw.get("sketch"), Mapping):
-                sk = DDSketch.from_dict(raw["sketch"])
-                if op not in op_sketches:
-                    op_sketches[op] = sk
+            if raw_count > 0 and op not in op_incomplete:
+                raw_sk = raw.get("sketch")
+                if not isinstance(raw_sk, Mapping):
+                    op_incomplete.add(op)
+                    op_sketches.pop(op, None)
                 else:
-                    op_sketches[op].merge(sk)
+                    sk = DDSketch.from_dict(raw_sk)
+                    if sk.count != raw_count:
+                        op_incomplete.add(op)
+                        op_sketches.pop(op, None)
+                    elif op not in op_sketches or op_sketches[op] is None:
+                        op_sketches[op] = sk
+                    else:
+                        op_sketches[op].merge(sk)
 
         for key, raw in (summary.get("subphases") or {}).items():
             if not isinstance(raw, Mapping):
                 continue
-            phase = str(raw.get("phase") or (key.split(":", 1)[0] if ":" in key else key))
-            src = str(raw.get("source") or (key.split(":", 1)[1] if ":" in key else "direct"))
+            key_phase, _, key_src = key.partition(":")
+            phase = str(raw.get("phase") or key_phase)
+            src = str(raw.get("source") or key_src or "direct")
             norm_key = f"{phase}:{src}"
             cur = subphases.get(norm_key)
             if cur is None:
@@ -823,7 +974,8 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
                     "min_s": None,
                 }
                 subphases[norm_key] = cur
-            cur["count"] += int(raw.get("count", 0))
+            raw_count = int(raw.get("count", 0))
+            cur["count"] += raw_count
             cur["ok"] += int(raw.get("ok", 0))
             cur["error"] += int(raw.get("error", 0))
             cur["sum_s"] += float(raw.get("sum_s", 0.0))
@@ -833,20 +985,35 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
                 cur["min_s"] = (
                     float(raw_min) if cur["min_s"] is None else min(cur["min_s"], float(raw_min))
                 )
-            if isinstance(raw.get("sketch"), Mapping):
-                sk = DDSketch.from_dict(raw["sketch"])
-                if norm_key not in sub_sketches:
-                    sub_sketches[norm_key] = sk
+            if raw_count > 0 and norm_key not in sub_incomplete:
+                raw_sk = raw.get("sketch")
+                if not isinstance(raw_sk, Mapping):
+                    sub_incomplete.add(norm_key)
+                    sub_sketches.pop(norm_key, None)
                 else:
-                    sub_sketches[norm_key].merge(sk)
+                    sk = DDSketch.from_dict(raw_sk)
+                    if sk.count != raw_count:
+                        sub_incomplete.add(norm_key)
+                        sub_sketches.pop(norm_key, None)
+                    elif norm_key not in sub_sketches or sub_sketches[norm_key] is None:
+                        sub_sketches[norm_key] = sk
+                    else:
+                        sub_sketches[norm_key].merge(sk)
 
-    return {
+    out: dict[str, Any] = {
         "schema_version": METRICS_SUMMARY_SCHEMA_VERSION,
-        "ops": {k: _attach_sketch_fields(v, op_sketches.get(k)) for k, v in sorted(ops.items())},
+        "ops": {
+            k: _attach_sketch_fields(v, None if k in op_incomplete else op_sketches.get(k))
+            for k, v in sorted(ops.items())
+        },
         "subphases": {
-            k: _attach_sketch_fields(v, sub_sketches.get(k)) for k, v in sorted(subphases.items())
+            k: _attach_sketch_fields(v, None if k in sub_incomplete else sub_sketches.get(k))
+            for k, v in sorted(subphases.items())
         },
     }
+    if merged_run_id is not None:
+        out["run_id"] = merged_run_id
+    return out
 
 
 def write_metrics_summary(
@@ -859,8 +1026,14 @@ def write_metrics_summary(
 
     If ``path`` is omitted, reads ``ENV_BENCH_METRICS_SUMMARY_PATH`` and
     returns ``None`` when unset. When ``path`` points to an existing directory
-    (or ends with a path separator), writes ``metrics-summary.json`` (or
-    ``metrics-summary-<worker_id>.json`` if ``worker_id`` is set) inside it.
+    (or is a ``str`` ending with a path separator), writes
+    ``metrics-summary.json`` (or ``metrics-summary-<worker_id>.json`` if
+    ``worker_id`` is set) inside it. Note that ``pathlib.Path`` strips trailing
+    separators, so a nonexistent ``Path`` is treated as a file path unless the
+    directory already exists.
+
+    Raises ``ValueError`` if ``worker_id`` contains path separators or ``..``.
+    Files are written atomically with mode ``0o644`` (masked by process umask).
     """
     raw_target = (
         str(path).strip()
@@ -869,13 +1042,33 @@ def write_metrics_summary(
     )
     if not raw_target:
         return None
+    ctx = get_bench_context()
+    resolved_worker = worker_id if worker_id is not None else ctx.get("worker")
+    if resolved_worker is not None:
+        resolved_worker = str(resolved_worker)
+        if resolved_worker:
+            _validate_worker_id(resolved_worker)
+        else:
+            resolved_worker = None
+
     target = Path(raw_target)
-    if raw_target.endswith(os.sep) or (target.exists() and target.is_dir()):
-        filename = f"metrics-summary-{worker_id}.json" if worker_id else "metrics-summary.json"
-        target = target / filename
+    is_dir_target = (
+        raw_target.endswith(os.sep)
+        or (os.altsep is not None and raw_target.endswith(os.altsep))
+        or (target.exists() and target.is_dir())
+    )
+    if is_dir_target:
+        base_dir = target
+        filename = (
+            f"metrics-summary-{resolved_worker}.json"
+            if resolved_worker
+            else "metrics-summary.json"
+        )
+        target = base_dir / filename
+        if target.resolve().parent != base_dir.resolve():
+            raise ValueError(f"worker_id {resolved_worker!r} escapes target directory {base_dir}")
 
     snap = get_recorded_summary()
-    ctx = get_bench_context()
     payload: dict[str, Any] = {
         "schema_version": METRICS_SUMMARY_SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
@@ -885,15 +1078,16 @@ def write_metrics_summary(
     resolved_run = run_id or ctx.get("run")
     if resolved_run:
         payload["run_id"] = str(resolved_run)
-    if worker_id:
-        payload["worker_id"] = str(worker_id)
+    if resolved_worker:
+        payload["worker_id"] = resolved_worker
 
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".metrics-summary-", suffix=".tmp", dir=target.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2, sort_keys=True)
+            json.dump(payload, f, indent=2, sort_keys=True, allow_nan=False)
             f.write("\n")
+        os.chmod(tmp_name, _default_file_mode())
         os.replace(tmp_name, target)
     except BaseException:
         with contextlib.suppress(OSError):
@@ -911,7 +1105,7 @@ def render_prometheus() -> str:
         if text.strip():
             return text
     lines: list[str] = []
-    snap = get_recorded_summary()
+    snap = get_recorded_summary(include_sketches=False)
     base = lambda fam: fam.removesuffix("_seconds")  # noqa: E731
     for op, stats in sorted(snap["ops"].items()):
         if op in SUBPHASE_FAMILIES and any(k.startswith(f"{op}:") for k in snap["subphases"]):
@@ -957,7 +1151,7 @@ def flush_step_events(
     job: str | None = None,
 ) -> list[dict[str, Any]]:
     """Flush aggregated step-boundary summary events to ENV_BENCH_EVENTS_PATH if configured."""
-    snap = get_recorded_summary()
+    snap = get_recorded_summary(include_sketches=False)
     ctx = get_bench_context()
     resolved_run = run_id or ctx.get("run") or "bench-run"
     resolved_job = job or ctx.get("job")

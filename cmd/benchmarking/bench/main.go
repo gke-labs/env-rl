@@ -1229,7 +1229,9 @@ func reportFromArtifactDir(destDir, jsonOut string, activeScopes []schema.Teleme
 	if clientSummary, cerr := swebench.LoadClientMetricsSummaries(destDir); cerr != nil {
 		return fmt.Errorf("loading client metrics summary: %w", cerr)
 	} else if clientSummary != nil {
-		rep.ApplyClientMetricsSummary(clientSummary)
+		if aerr := rep.ApplyClientMetricsSummary(clientSummary); aerr != nil {
+			return fmt.Errorf("applying client metrics summary: %w", aerr)
+		}
 	}
 	swebench.NormalizeLegacyReport(rep)
 	rep.RecordTraceCapture(false, len(swebench.FindTraceFiles(destDir)))

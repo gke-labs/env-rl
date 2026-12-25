@@ -156,6 +156,7 @@ def set_bench_context(
     step: int | None = None,
     instance: str | None = None,
     image: str | None = None,
+    worker: str | None = None,
 ) -> None:
     """Set process-level benchmark metadata defaults for emitted trace records."""
     with _META_LOCK:
@@ -169,6 +170,8 @@ def set_bench_context(
             _PROCESS_CONTEXT["instance"] = instance
         if image is not None:
             _PROCESS_CONTEXT["image"] = image
+        if worker is not None:
+            _PROCESS_CONTEXT["worker"] = worker
 
 
 def clear_bench_context() -> None:
