@@ -1,0 +1,258 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/agent-substrate/env/internal/benchmarking/swebench"
+)
+
+// TestAC28ReportPrefersClientMetricsSummaryQuantilesOverBuckets verifies AC-28.3
+// and AC-28.5: bench report upgrades bucket-interpolated Prometheus stats using
+// an authentic Python write_metrics_summary JSON fixture with bimodal/skewed
+// latencies, populates Stat.P99MS and Headline p50/p95/p99, and writes non-zero
+// p99 into report.md.
+func TestAC28ReportPrefersClientMetricsSummaryQuantilesOverBuckets(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "events"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a bucketed Prometheus snapshot where all 10 ttfi observations lie in (0.5, 1.0].
+	// Linear bucket interpolation estimates p50 = 750 ms; the Python DDSketch fixture
+	// holds 6 observations at 0.52s and 4 at 0.96s (plus 100 exec observations with p99=4.5s).
+	meas := schema.Measurements{
+		SchemaVersion: schema.SchemaVersion,
+		RunID:         "exact-q",
+		CollectedAt:   time.Date(2026, 11, 5, 16, 0, 0, 0, time.UTC),
+	}
+	raw, _ := json.MarshalIndent(meas, "", "  ")
+	if err := os.WriteFile(filepath.Join(dir, "measurements.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Date(2026, 11, 5, 16, 0, 10, 0, time.UTC)
+	snapshotWith(t, dir, t0, map[string]float64{"0.5": 0, "1": 0, "+Inf": 0})
+	snapshotWith(t, dir, t0.Add(30*time.Second), map[string]float64{"0.5": 0, "1": 10, "+Inf": 10})
+
+	// Authentic JSON produced by ate_env_rl.telemetry.metrics.write_metrics_summary.
+	pythonFixture := `{
+  "generated_at": "2026-12-25T23:04:36.902730Z",
+  "ops": {
+    "exec": {
+      "cancelled": 0,
+      "count": 100,
+      "error": 0,
+      "max_s": 4.5,
+      "min_s": 0.52,
+      "ok": 100,
+      "p50_s": 0.522008362837193,
+      "p90_s": 0.9511802764434862,
+      "p95_s": 0.9511802764434862,
+      "p99_s": 4.5,
+      "sketch": {
+        "alpha": 0.01,
+        "bins": {
+          "-2": 38,
+          "-32": 60,
+          "76": 2
+        },
+        "min_value": 1e-09,
+        "zero_count": 0
+      },
+      "sum_s": 76.67999999999998
+    }
+  },
+  "run_id": "exact-q",
+  "schema_version": "v1",
+  "subphases": {
+    "ttfi:cold_create": {
+      "count": 10,
+      "error": 0,
+      "max_s": 0.96,
+      "min_s": 0.52,
+      "ok": 10,
+      "p50_s": 0.522008362837193,
+      "p90_s": 0.9511802764434862,
+      "p95_s": 0.9511802764434862,
+      "p99_s": 0.9511802764434862,
+      "phase": "ttfi",
+      "sketch": {
+        "alpha": 0.01,
+        "bins": {
+          "-2": 4,
+          "-32": 6
+        },
+        "min_value": 1e-09,
+        "zero_count": 0
+      },
+      "source": "cold_create",
+      "sum_s": 6.96
+    }
+  },
+  "worker_id": "py-w0"
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "metrics-summary-py-w0.json"), []byte(pythonFixture), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := execute([]string{"report", "-dest", dir}, &out, &errBuf); code != 0 {
+		t.Fatalf("bench report failed (code=%d): %s", code, errBuf.String())
+	}
+	rep, err := swebench.LoadOrSummarizeReport(filepath.Join(dir, "report.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, ok := rep.StatFor(swebench.EventTTFI, "")
+	if !ok {
+		t.Fatal("missing ttfi stat in report.json")
+	}
+	if st.Source != "client_sketch" || st.Count != 10 {
+		t.Fatalf("ttfi stat = %+v, want source=client_sketch count=10", st)
+	}
+	if math.Abs(st.P50MS-520) > 6 {
+		t.Errorf("ttfi P50MS = %.2f, want ~520 (not 750 bucket interpolation)", st.P50MS)
+	}
+	if math.Abs(st.P95MS-960) > 10 || math.Abs(st.P99MS-960) > 10 {
+		t.Errorf("ttfi P95/P99 = (%.2f, %.2f), want ~960", st.P95MS, st.P99MS)
+	}
+	if st.MaxMS != 960 {
+		t.Errorf("ttfi MaxMS = %.2f, want 960", st.MaxMS)
+	}
+
+	execSt, ok := rep.StatFor(swebench.EventPhase, "agent_exec")
+	if !ok || execSt.Source != "client_sketch" || math.Abs(execSt.P99MS-4500) > 50 {
+		t.Fatalf("agent_exec stat = %+v ok=%v, want client_sketch P99MS~4500", execSt, ok)
+	}
+	if rep.Headline == nil {
+		t.Fatal("missing Headline in report.json")
+	}
+	if math.Abs(rep.Headline.TTFIP50MS-st.P50MS) > 0.01 ||
+		math.Abs(rep.Headline.TTFIP95MS-st.P95MS) > 0.01 ||
+		math.Abs(rep.Headline.TTFIP99MS-st.P99MS) > 0.01 {
+		t.Errorf("Headline TTFI = (%.2f, %.2f, %.2f), want (%.2f, %.2f, %.2f)",
+			rep.Headline.TTFIP50MS, rep.Headline.TTFIP95MS, rep.Headline.TTFIP99MS,
+			st.P50MS, st.P95MS, st.P99MS)
+	}
+	if math.Abs(rep.Headline.ExecP50MS-execSt.P50MS) > 0.01 ||
+		math.Abs(rep.Headline.ExecP95MS-execSt.P95MS) > 0.01 ||
+		math.Abs(rep.Headline.ExecP99MS-execSt.P99MS) > 0.01 {
+		t.Errorf("Headline Exec = (%.2f, %.2f, %.2f), want (%.2f, %.2f, %.2f)",
+			rep.Headline.ExecP50MS, rep.Headline.ExecP95MS, rep.Headline.ExecP99MS,
+			execSt.P50MS, execSt.P95MS, execSt.P99MS)
+	}
+
+	mdBytes, err := os.ReadFile(filepath.Join(dir, "report.md"))
+	if err != nil {
+		t.Fatalf("reading report.md: %v", err)
+	}
+	if !strings.Contains(string(mdBytes), "4500.0") {
+		t.Errorf("expected report.md to include 4500.0 ms exec p99, got:\n%s", string(mdBytes))
+	}
+}
+
+// TestAC28BenchRunAppliesClientMetricsSummaries verifies AC-28.5: bench run
+// loads and applies metrics-summary*.json into report.json and report.md so
+// bench run and bench report stay consistent.
+func TestAC28BenchRunAppliesClientMetricsSummaries(t *testing.T) {
+	outDir := t.TempDir()
+	runID := "run-ac28"
+
+	// Place a worker summary in outDir (as a trainer process writes during a run).
+	sk := &swebench.DDSketch{}
+	for i := 0; i < 60; i++ {
+		sk.Add(0.52, 1)
+	}
+	for i := 0; i < 38; i++ {
+		sk.Add(0.96, 1)
+	}
+	for i := 0; i < 2; i++ {
+		sk.Add(4.50, 1)
+	}
+	minS, maxS := 0.52, 4.50
+	summary := swebench.ClientMetricsSummary{
+		SchemaVersion: "v1",
+		RunID:         runID,
+		WorkerID:      "worker-0",
+		Ops: map[string]swebench.ClientOpSummary{
+			"exec": {Count: 100, OK: 100, SumS: 76.68, MinS: &minS, MaxS: &maxS, Sketch: sk},
+		},
+	}
+	b, err := json.Marshal(summary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "metrics-summary-worker-0.json"), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	scen := &schema.Scenario{
+		SchemaVersion: schema.SchemaVersion,
+		Name:          "ac28-run-test",
+		Footing:       "cold",
+		Seed:          1,
+		SUT: schema.SUTSpec{
+			Backend: "substrate",
+			Access:  "ate-env-api",
+			Substrate: &schema.SubstrateSUTSpec{
+				Atespace:     "ate-env",
+				BaseTemplate: "default-template",
+			},
+		},
+		Jobs: []schema.JobSpec{
+			{
+				Name:        "sim",
+				Mode:        schema.JobModeClosedLoop,
+				Steps:       1,
+				BatchSize:   1,
+				Concurrency: 1,
+				StepPauseMS: 1,
+				ParkPolicy:  schema.ParkDelete,
+				Instances:   1,
+			},
+		},
+	}
+
+	rep, err := executeScenarioRun(context.Background(), scen, nil, "", runID, "test-cluster", outDir)
+	if err != nil {
+		t.Fatalf("executeScenarioRun: %v", err)
+	}
+	execSt, ok := rep.StatFor(swebench.EventPhase, "agent_exec")
+	if !ok || execSt.Source != "client_sketch" || execSt.Count != 100 {
+		t.Fatalf("bench run report agent_exec = %+v ok=%v, want client_sketch count=100", execSt, ok)
+	}
+	if math.Abs(execSt.P99MS-4500) > 50 {
+		t.Errorf("bench run report agent_exec P99MS = %.2f, want ~4500", execSt.P99MS)
+	}
+	// Verify persisted report.json matches.
+	persisted, err := swebench.LoadOrSummarizeReport(filepath.Join(outDir, "report.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pExec, ok := persisted.StatFor(swebench.EventPhase, "agent_exec")
+	if !ok || pExec.Source != "client_sketch" || math.Abs(pExec.P99MS-4500) > 50 {
+		t.Fatalf("persisted report.json agent_exec = %+v ok=%v, want client_sketch P99MS~4500", pExec, ok)
+	}
+}
