@@ -4,11 +4,13 @@ Status: proposal, 2026-12-15, checked against `main` at `ec6bde27` and Substrate
 (missing-image leftovers observed on `go.ate.dev/substrate v1.0.0`). The criteria are rows `TG-1` to
 `TG-45` of [acceptance-criteria.md](./acceptance-criteria.md), group `TG`. Decisions `TG-A` to
 `TG-I` are proposals until the review. PR 1 is merged in #353, PR 2 (`TG-1` to `TG-7`) is
-implemented by #359, and PR 3 (`TG-8`) is implemented by #355. Issue: #44 (gap 9 of the threat
-model, the last open part of the lifecycle item). This plan touches the fleet lifecycle area;
-[Overlaps](#overlaps-with-the-fleet-lifecycle-plans) lists where it interacts with
-[time-to-live.md](../fleet-sdk/time-to-live.md), [reap-by-label.md](../fleet-sdk/reap-by-label.md),
-and [environment-metadata.md](./environment-metadata.md).
+implemented by #359, PR 3 (`TG-8`) is implemented by #355, and PR 4 (`TG-9` to `TG-15`, `TG-17`,
+`TG-18`, `TG-20`, `TG-22`, `TG-44`, `TG-45`; `TG-16`, `TG-19`, and `TG-21` partial) is implemented
+by #366. Issue: #44 (gap 9 of the threat model, the last open part of the lifecycle item). This plan
+touches the fleet lifecycle area; [Overlaps](#overlaps-with-the-fleet-lifecycle-plans) lists where
+it interacts with [time-to-live.md](../fleet-sdk/time-to-live.md),
+[reap-by-label.md](../fleet-sdk/reap-by-label.md), and
+[environment-metadata.md](./environment-metadata.md).
 
 ## Goal
 
@@ -172,9 +174,12 @@ Where the server writes on use, before any `CreateActor` on the template:
 and its tag hold the template while it runs.
 
 The write is an update with the record's resource version, or a create when no record exists.
-`AlreadyExists` and a conflict re-read the record from the API server and try once more. When the
-write fails and the record is missing or its effective last use is older than `T / 4`, the call
-fails with `Unavailable` and creates nothing. Otherwise it goes on, logs, and counts
+`AlreadyExists` and a conflict re-read the record from the API server and try once more (with one
+final read-only check after a second conflict so a superseded copy is never trusted). When the write
+fails and the record is missing, belongs to another uid, still carries a GC mark, fails its
+post-conflict re-read, or has an effective last use older than `T / 4`, the call fails with
+`Unavailable` and creates no actor (a newly created derived template stays in place because
+`CreateActorTemplate` runs first to obtain its uid). Otherwise it goes on, logs, and counts
 `ate_env_api_template_last_use_write_failed_total`.
 
 The sweep adopts a derived template without a record: it writes one with `last_used = now`, with a
