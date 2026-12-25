@@ -14,6 +14,21 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   all-or-nothing undo, shared tag refcounting, and a per-source waiter cap
   (`Server.MaxForkWaitersPerSource` Go field, default 64, returning `ResourceExhausted` when full)
   (#69).
+- `ate-env <id> attach [flags] [-- command...]` opens an interactive PTY session in an environment
+  over `Process.Attach`. It requires a terminal on stdin (pointing scripts to `shell -i`) and a
+  server whose `GetServerInfo` lists `pty`. Without `--`, it runs `bash` when available and falls
+  back to `sh`. After `--`, it passes the argument list directly without shell joining. It reads
+  the initial and `SIGWINCH` window sizes from stdin, copies only `TERM` (`xterm-256color` when
+  unset or empty), and accepts `--timeout` (0 leaves the guest default, 1h) and `--cwd` alongside
+  the per-environment `--api`, `--atespace`, auth, and TLS flags. It puts stdin in raw mode after
+  `StartProcess` succeeds, restores the terminal on exit, error, or signal, exits with the
+  process's exit code (reporting `timed_out` with `--timeout` on stderr), and on `SIGINT`,
+  `SIGTERM`, or `SIGHUP` restores the terminal, sends `SIGNAL_HUP` (waiting at most 5s), and exits
+  with 128 plus the signal number. On `Attach` failure it prints the process ID and error on stderr
+  and exits 1, noting on a spent resume budget that the process can keep running until its timeout.
+  `docs/security/threat-model.md` gains an "Interactive attach" section, and `golang.org/x/term`
+  and `golang.org/x/sys` become direct dependencies in `go.mod` at their existing versions
+  (interactive-attach plan, `AT-15` to `AT-28`, `AT-36`, `AT-37`, `AT-41`).
 - `clients/go`: `Process.Attach`, `AttachOptions`, and `TerminalSize` drive an interactive process
   session until exit. `Attach` follows output from offset 0 with the same resume loop, 4-minute
   window, and 11-attempt budget as `Run`, splits stderr for processes without a TTY (a nil `Stdout`

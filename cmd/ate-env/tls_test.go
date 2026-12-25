@@ -128,7 +128,7 @@ func TestCA12CLITLSFlags(t *testing.T) {
 	// Surrounding whitespace is dropped, as in the Python client, thus a
 	// blank variable sets nothing.
 	t.Setenv("SUBSTRATE_ENV_TLS_SERVER_NAME", " \n")
-	root := newRootCommand([]string{"server-info"})
+	root := newRootCommand([]string{"server-info"}, nil)
 	cmd, _, err := root.Find([]string{"server-info"})
 	if err != nil {
 		t.Fatal(err)
