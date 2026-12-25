@@ -121,7 +121,7 @@ func servePlacementStub(t *testing.T) (*placementStub, string) {
 // runCLI runs ate-env with args and returns its stdout and error.
 func runCLI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	root := newRootCommand(args)
+	root := newRootCommand(args, nil)
 	var out bytes.Buffer
 	root.SetOut(&out)
 	root.SetErr(&out)

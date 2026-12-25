@@ -386,7 +386,7 @@ bindings:
 			"--worker-image=example.com/worker@sha256:bbbb",
 			"--api-authz-policy-file=" + write("root-bad.yaml", "bindings: []\n"),
 		}
-		root := newRootCommand(rootArgs)
+		root := newRootCommand(rootArgs, nil)
 		var stdout bytes.Buffer
 		root.SetOut(&stdout)
 		root.SetErr(io.Discard)

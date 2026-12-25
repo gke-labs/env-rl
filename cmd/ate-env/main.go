@@ -148,7 +148,7 @@ func (a *authFlags) newClient(cmd *cobra.Command, endpoint string) (*env.Client,
 	return c, err
 }
 
-func newGuestCommand(id string) *cobra.Command {
+func newGuestCommand(id string, sigs <-chan os.Signal) *cobra.Command {
 	var (
 		endpoint string
 		atespace string
@@ -235,6 +235,11 @@ func newGuestCommand(id string) *cobra.Command {
 	shellCmd.Flags().BoolVarP(&shellStdin, "stdin", "i", false, "feed this process's stdin to the command")
 	shellCmd.Flags().DurationVar(&shellTimeout, "timeout", 0, "kill the command after this duration (default: server default)")
 	guestCmd.AddCommand(shellCmd)
+	guestCmd.AddCommand(newAttachCommand(id, &atespace, func() *env.Client {
+		c := client
+		client = nil
+		return c
+	}, sigs))
 
 	return guestCmd
 }
@@ -446,12 +451,13 @@ func newImageStatusCommand() *cobra.Command {
 }
 
 // checkNotSubcommand rejects an environment id that equals an ate-env
-// subcommand name (create, delete, help, ...): `ate-env <id> read|write|shell`
-// cannot reach such an environment, because the subcommand takes the name.
+// subcommand name (create, delete, help, ...):
+// `ate-env <id> read|write|shell|attach` cannot reach such an environment,
+// because the subcommand takes the name.
 func checkNotSubcommand(cmd *cobra.Command, id string) error {
 	for _, c := range cmd.Root().Commands() {
 		if c.Name() == id || c.HasAlias(id) {
-			return fmt.Errorf("environment id %q is reserved: it is an ate-env subcommand, thus `ate-env %s read|write|shell` cannot reach the environment", id, id)
+			return fmt.Errorf("environment id %q is reserved: it is an ate-env subcommand, thus `ate-env %s read|write|shell|attach` cannot reach the environment", id, id)
 		}
 	}
 	return nil
@@ -599,7 +605,7 @@ func newServerInfoCommand() *cobra.Command {
 	return cmd
 }
 
-func newRootCommand(args []string) *cobra.Command {
+func newRootCommand(args []string, sigs <-chan os.Signal) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "ate-env",
 		Short: "Manage environments on Agent Substrate",
@@ -608,7 +614,8 @@ func newRootCommand(args []string) *cobra.Command {
 Common environment commands:
   ate-env <id> read <path>       Print an environment file to stdout
   ate-env <id> write <path>      Write stdin to an environment file
-  ate-env <id> shell <cmdline>   Run a shell command line in the environment`,
+  ate-env <id> shell <cmdline>   Run a shell command line in the environment
+  ate-env <id> attach            Open an interactive terminal in the environment`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Version:       version,
@@ -628,17 +635,28 @@ Common environment commands:
 	if len(args) > 0 {
 		cmdName := args[0]
 		if _, _, err := root.Find([]string{cmdName}); err != nil {
-			root.AddCommand(newGuestCommand(cmdName))
+			root.AddCommand(newGuestCommand(cmdName, sigs))
 		}
 	}
 
 	return root
 }
 
-func main() {
-	root := newRootCommand(os.Args[1:])
-	if err := root.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, "ate-env:", err)
-		os.Exit(1)
+func run(args []string, stderr io.Writer) int {
+	if args == nil {
+		args = []string{}
 	}
+	sigs := make(chan os.Signal, 1)
+	root := newRootCommand(args, sigs)
+	root.SetArgs(args)
+	root.SetErr(stderr)
+	if isAttachCommand(root, args) {
+		stop := notifyAttachSignals(sigs)
+		defer stop()
+	}
+	return exitCode(root.Execute(), stderr)
+}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stderr))
 }

@@ -244,6 +244,8 @@ func TestConcurrentCreateOnCollidingDigestFailsPrecondition(t *testing.T) {
 // and only when no actor that a recreate harms uses it; afterwards
 // exactly one derived template exists, and every actor the creates made
 // references it (RequireTemplate: no actor is created while it is absent).
+// TestTG8RecreateDeleteTime covers the TG-8 exception when delete_time stays
+// set past templateRecreateTimeout.
 func TestPropConcurrentRecreate(t *testing.T) {
 	cert := propCert(t)
 	rapid.Check(t, func(rt *rapid.T) {

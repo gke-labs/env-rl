@@ -229,7 +229,7 @@ func TestCA15CLITokenFileEnv(t *testing.T) {
 	// DefValue reflects SUBSTRATE_ENV_AUTH_TOKEN_FILE trimmed, and a blank
 	// variable sets no default.
 	t.Setenv(authTokenFileEnv, "  "+envFile+"\n")
-	rootSet := newRootCommand([]string{"server-info"})
+	rootSet := newRootCommand([]string{"server-info"}, nil)
 	cmdSet, _, err := rootSet.Find([]string{"server-info"})
 	if err != nil {
 		t.Fatal(err)
@@ -238,7 +238,7 @@ func TestCA15CLITokenFileEnv(t *testing.T) {
 		t.Errorf("--auth-token-file default = %q, want %q", got, envFile)
 	}
 	t.Setenv(authTokenFileEnv, " \n")
-	root := newRootCommand([]string{"server-info"})
+	root := newRootCommand([]string{"server-info"}, nil)
 	cmd, _, err := root.Find([]string{"server-info"})
 	if err != nil {
 		t.Fatal(err)

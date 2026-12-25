@@ -24,6 +24,21 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   all-or-nothing undo, shared tag refcounting, and a per-source waiter cap
   (`Server.MaxForkWaitersPerSource` Go field, default 64, returning `ResourceExhausted` when full)
   (#69).
+- `ate-env <id> attach [flags] [-- command...]` opens an interactive PTY session in an environment
+  over `Process.Attach`. It requires a terminal on stdin (pointing scripts to `shell -i`) and a
+  server whose `GetServerInfo` lists `pty`. Without `--`, it runs `bash` when available and falls
+  back to `sh`. After `--`, it passes the argument list directly without shell joining. It reads
+  the initial and `SIGWINCH` window sizes from stdin, copies only `TERM` (`xterm-256color` when
+  unset or empty), and accepts `--timeout` (0 leaves the guest default, 1h) and `--cwd` alongside
+  the per-environment `--api`, `--atespace`, auth, and TLS flags. It puts stdin in raw mode after
+  `StartProcess` succeeds, restores the terminal on exit, error, or signal, exits with the
+  process's exit code (reporting `timed_out` with `--timeout` on stderr), and on `SIGINT`,
+  `SIGTERM`, or `SIGHUP` restores the terminal, sends `SIGNAL_HUP` (waiting at most 5s), and exits
+  with 128 plus the signal number. On `Attach` failure it prints the process ID and error on stderr
+  and exits 1, noting on a spent resume budget that the process can keep running until its timeout.
+  `docs/security/threat-model.md` gains an "Interactive attach" section, and `golang.org/x/term`
+  and `golang.org/x/sys` become direct dependencies in `go.mod` at their existing versions
+  (interactive-attach plan, `AT-15` to `AT-28`, `AT-36`, `AT-37`, `AT-41`).
 - `clients/go`: `Process.Attach`, `AttachOptions`, and `TerminalSize` drive an interactive process
   session until exit. `Attach` follows output from offset 0 with the same resume loop, 4-minute
   window, and 11-attempt budget as `Run`, splits stderr for processes without a TTY (a nil `Stdout`
@@ -1776,13 +1791,31 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   command's `exec` latency. Probe time is subtracted from the command's timeout budget, and probe
   failures or timeouts are reported through the standard `exec` error telemetry path; production
   (`off`) mode is unchanged (#18).
+- `ate-env-api`: `CreateEnvironment` (with `rootfs_image`), `EnsureImageTemplate`, and `WarmImage`
+  (checked once at entry before its probe rounds) no longer use a derived template found with
+  `delete_time` set in Substrate. They release the per-template lock and wait up to 30 s (within the
+  request deadline) for the template to disappear or be replaced, then create or reuse a live
+  template. If no poll observes it gone or replaced before the 30 s deadline (no new poll is
+  scheduled once 200 ms or less remains, and no read starts at or after the deadline), the call
+  returns `Unavailable` naming the template and creates no actor. Recreating a failed derived
+  template now keeps the old template for cold boots only when `delete_time` is unset. Once
+  `delete_time` is observed on a failed template, recreate bounds its write-lock wait, delete
+  retries, and reads before `NotFound` by the remaining 30 s budget and retries transient delete
+  errors and `Aborted` within it, and a later call resumes a stuck delete after the 10-minute
+  backoff when no environment uses it. For a non-failed template or a persistently refused delete,
+  run `kubectl-ate delete actor-template` to finish it. A `CreateEnvironment` that names a template
+  directly without `rootfs_image` still reads no template
+  (`docs/plans/ate-env-api/acceptance-criteria.md`, `TG-8`, `AE-5`, issue #44).
 - `ate-env-guest`: the stop of a sidecar no longer waits the 5 s grace and then sends `SIGKILL` when
   the only processes left in the sidecar's process group are zombies. On Linux, signal 0 still
   reaches such a group. It exists when the guest is not PID 1 and PID 1 does not reap, as in a
   container without an init. The guest now reads the members from `/proc` (and `/proc/<pid>/task`
-  when a thread-group leader is dead, so a process with a live worker thread still counts as alive)
-  and counts a group of zombies as exited. Each restart of a sidecar and the shutdown took 5 s more
-  there, and `TestRunSidecarRestartsAndStopsWithContext` failed (#320, #336).
+  when a thread-group leader is dead, so a process with a live worker thread still counts as alive),
+  skips processes outside the target group whose `/proc/<pid>/stat` it cannot read because of
+  permissions (for example another user's process under `hidepid=1`), and counts a group of zombies
+  as exited. Unreadable members of the target group still fail alive. Each restart of a sidecar and
+  the shutdown took 5 s more there, and `TestRunSidecarRestartsAndStopsWithContext` failed (#320,
+  #336).
 - `ate-env-rl` (`SubstrateBackendDriver`): cancelling `_delete_unpooled_after_teardown` or
   `_delete_abandoned` with `torn_down=True` while awaiting TTL removal in two-loop mode now drops
   TTL renewal immediately via `remove_nowait` so an abandoned actor cannot keep renewing if no
