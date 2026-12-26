@@ -1824,6 +1824,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   as exited. Unreadable members of the target group still fail alive. Each restart of a sidecar and
   the shutdown took 5 s more there, and `TestRunSidecarRestartsAndStopsWithContext` failed (#320,
   #336).
+- `guest/filesystem`: confined file reads and writes reject symlinks that resolve outside the
+  configured workspace root with `PermissionDenied`. `os.Root` also rejects absolute symlinks even
+  when they point inside the root, and relative symlinks that leave and re-enter it; non-root users
+  need read permission on traversed directories.
 - `ate-env-rl` (`SubstrateBackendDriver`): cancelling `_delete_unpooled_after_teardown` or
   `_delete_abandoned` with `torn_down=True` while awaiting TTL removal in two-loop mode now drops
   TTL renewal immediately via `remove_nowait` so an abandoned actor cannot keep renewing if no

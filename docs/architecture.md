@@ -96,9 +96,12 @@ from inside the environment).
   per stream; interactive PTY streams spool without a byte limit (`DefaultMaxLogBytes` does not
   apply).
 - **Filesystem**: `guest/filesystem` streams file reads in chunks up to `DefaultReadBufferSize` (64
-  KiB). It confines paths to the configured `-workspace` flag root (`guest/filesystem.Service`); the
-  default `"/"` disables confinement (`DefaultWorkspace = "/workspace"` and `WORKSPACE` apply only
-  in `filesystem.DefaultConfig`, which `cmd/ate-env-guest` bypasses).
+  KiB). It confines paths to the configured `-workspace` flag root (`guest/filesystem.Service`),
+  resolving symlinks through `os.OpenRoot` so links cannot escape the root. `os.Root` rejects
+  absolute symlinks even when they point inside the root, and relative symlinks that leave and
+  re-enter it; non-root users need read permission on traversed directories. The default `"/"`
+  disables confinement (`DefaultWorkspace = "/workspace"` and `WORKSPACE` apply only in
+  `filesystem.DefaultConfig`, which `cmd/ate-env-guest` bypasses).
 - **Sidecars**: `cmd/ate-env-guest/sidecar.go` supervises daemons with restart backoff and `/readyz`
   checks; `internal/sidecarenv` (`Take`) isolates `ATE_SIDECAR_ENV_*` (`-sidecar-env-required`).
 
