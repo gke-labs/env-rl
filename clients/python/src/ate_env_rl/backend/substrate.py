@@ -20,6 +20,7 @@ import logging
 import math
 import os
 import random
+import re
 import threading
 import time
 import uuid
@@ -49,6 +50,7 @@ from ..client import (
     resolve_auth_token_source,
 )
 from ..config import (
+    _DNS1123_LABEL,
     FLEET_OWNER_LABEL,
     FLEET_RUN_ID_LABEL,
     WARM_POOL_RUN_ID,
@@ -130,6 +132,25 @@ def _is_store_or_feature_error(
         or "environment-store=configmaps" in msg
         or "time_to_live" in msg
         or (labels_enabled and "labels" in msg)
+    )
+
+
+# Server message for a derived template whose GC record is marked gc=failed
+# (TG-45, internal/apiservice.errTemplateGCFailed).
+_TEMPLATE_GC_FAILED_RE = re.compile(
+    r'^derived template "(?P<name>[^"\\\s]+)" could not be deleted after [1-9][0-9]* tries; '
+    r"delete the template or its record \(ate-env-tmpl\.(?P<atespace>[^.\s()]+)\.(?P=name)\)\Z"
+)
+
+
+def _is_template_gc_failed_error(err: FailedPreconditionError) -> bool:
+    """True when FailedPreconditionError reports a gc=failed derived template (TG-45)."""
+    match = _TEMPLATE_GC_FAILED_RE.match(str(err))
+    if match is None:
+        return False
+    return (
+        _DNS1123_LABEL.fullmatch(match.group("atespace")) is not None
+        and _DNS1123_LABEL.fullmatch(match.group("name")) is not None
     )
 
 
@@ -1397,7 +1418,26 @@ class SubstrateBackendDriver(BackendDriver):
         and makes no egress call (FL-23). A cold create sends
         ``egress_policy`` (FL-20). A server that refuses a create that sends
         a policy (``InvalidArgumentError``) fails the acquire after one create
-        (FL-29). A create without a policy retries as before.
+        (FL-29). An ``InvalidArgumentError`` without a policy retries as
+        before.
+
+        A cold create stops without retrying and raises ``SandboxStartError``
+        with ``retryable=False`` (keeping the server message) on an unmarked
+        ``RpcError`` with code ``RESOURCE_EXHAUSTED`` (such as the
+        derived-template quota refusal, FL-111) or on a ``gc=failed``
+        ``FailedPreconditionError`` (without blaming ``ActorTemplate``,
+        FL-113). Start failures carrying the ``ate-env-start-failure`` trailer
+        arrive as ``SandboxStartError`` and skip both branches. On
+        ``RpcError`` with code ``UNAVAILABLE`` (including a derived template
+        being deleted, where the server waits up to 30 s per call), a cold
+        create sends no per-call gRPC deadline and retries up to 4 attempts
+        with 0.05 s, 0.10 s, and 0.15 s backoff (about 2 minutes across four
+        30 s server waits), bounded by ``timeout_s`` (default 180 s, FL-112).
+        After 4 failures it raises a retryable ``SandboxStartError`` chained
+        to the last ``RpcError`` (classified as ``transport_error`` before the
+        episode). An earlier positive ``timeout_s`` expiry raises
+        ``SandboxStartError`` caused by ``asyncio.TimeoutError``
+        (``create_timeout``).
 
         An acquire that times out or is cancelled while its create() is in
         flight leaves the environment, if the create landed, to the driver:
@@ -1677,6 +1717,14 @@ class SubstrateBackendDriver(BackendDriver):
                                     status="error",
                                     source="cold_create",
                                 )
+                                if _is_template_gc_failed_error(e):
+                                    # Checked before _is_store_or_feature_error so a
+                                    # template or atespace named with "labels" stays
+                                    # non-retryable when labels are enabled (FL-113).
+                                    raise SandboxStartError(
+                                        f"Server rejected environment create: {e}",
+                                        retryable=False,
+                                    ) from e
                                 if _is_store_or_feature_error(
                                     e, labels_enabled=self._environment_labels is not None
                                 ):
@@ -1722,6 +1770,24 @@ class SubstrateBackendDriver(BackendDriver):
                                     f"Server refused the create of environment {actor_id}: {e}"
                                 ) from e
                             except Exception as e:
+                                if (
+                                    isinstance(e, RpcError)
+                                    and e.code == grpc.StatusCode.RESOURCE_EXHAUSTED
+                                ):
+                                    # Unmarked RESOURCE_EXHAUSTED (including the TG-2/TG-6
+                                    # quota refusal) is final. Start failures with
+                                    # ate-env-start-failure arrive as SandboxStartError
+                                    # and skip this branch (FL-111).
+                                    metrics.observe_subphase(
+                                        "wire_claim",
+                                        time.monotonic() - wire_start,
+                                        status="error",
+                                        source="cold_create",
+                                    )
+                                    raise SandboxStartError(
+                                        f"Server refused the create of environment {actor_id}: {e}",
+                                        retryable=False,
+                                    ) from e
                                 last_err = e
                                 if "already exists" in str(e).lower():
                                     last_err = None
@@ -1855,8 +1921,18 @@ class SubstrateBackendDriver(BackendDriver):
         actor's first wake, and the actors join the pool of its key (FL-22).
         A server that refuses a create that sends a policy
         (``InvalidArgumentError``) raises ``SandboxStartError`` and pools
-        nothing (FL-29). A refused create without a policy is logged and
-        skipped as before.
+        nothing (FL-29). An ``InvalidArgumentError`` without a policy is
+        logged and skipped as before. An unmarked ``RpcError`` with code
+        ``RESOURCE_EXHAUSTED`` (FL-111) or a ``gc=failed``
+        ``FailedPreconditionError`` (FL-113) stops starting queued creates in
+        this call, keeps the server message, and raises ``SandboxStartError``
+        with ``retryable=False`` (preferred over any concurrent retryable
+        ``SandboxStartError`` in the same call). Sibling actors already
+        created are owned and pooled once ``suspend()`` succeeds (before
+        raising for ``wait=True``, or in background tasks for ``wait=False``),
+        or deleted on a failed ``suspend()``, teardown, or drain. An
+        ``UNAVAILABLE`` ``RpcError`` makes one attempt per replica, logs a
+        warning, and skips that replica without raising (FL-112).
 
         ``wait=False`` backgrounds only each actor's ``suspend()``: the call
         still blocks until every ``create()`` returns, and the actors join the
@@ -2025,8 +2101,10 @@ class SubstrateBackendDriver(BackendDriver):
         sem = asyncio.Semaphore(16)
         budget = self._warm_budget()
         effective_run_id = run_id or WARM_POOL_RUN_ID
-        # Set when the server refuses the policy: the creates that have not
-        # started do not start, since they would fail the same way (FL-29).
+        # Set when the server refuses a create (policy, store/feature, quota,
+        # or gc=failed template): the creates that have not started do not
+        # start, since they would fail the same way (FL-29, FL-37, FL-60,
+        # FL-111, FL-113).
         refused: list[SandboxStartError] = []
         # Every id a create() was sent for, so a cancelled call can still
         # account for the actors it made (AC-15.8).
@@ -2068,6 +2146,16 @@ class SubstrateBackendDriver(BackendDriver):
                         finally:
                             in_driver_span.reset(drv_tok)
                     except FailedPreconditionError as e:
+                        if _is_template_gc_failed_error(e):
+                            # Checked before _is_store_or_feature_error so a
+                            # template or atespace named with "labels" stays
+                            # non-retryable when labels are enabled (FL-113).
+                            err = SandboxStartError(
+                                f"Server rejected warm environment create: {e}",
+                                retryable=False,
+                            )
+                            refused.append(err)
+                            raise err from e
                         if _is_store_or_feature_error(
                             e, labels_enabled=self._environment_labels is not None
                         ):
@@ -2101,6 +2189,20 @@ class SubstrateBackendDriver(BackendDriver):
                         refused.append(err)
                         raise err from e
                     except Exception as e:
+                        if (
+                            isinstance(e, RpcError)
+                            and e.code == grpc.StatusCode.RESOURCE_EXHAUSTED
+                        ):
+                            # Unmarked RESOURCE_EXHAUSTED (including the TG-2/TG-6
+                            # quota refusal) is final for this call. Start failures
+                            # with ate-env-start-failure arrive as SandboxStartError
+                            # and skip this branch (FL-111).
+                            err = SandboxStartError(
+                                f"Server refused the warm create of environment {actor_id}: {e}",
+                                retryable=False,
+                            )
+                            refused.append(err)
+                            raise err from e
                         logger.warning("Failed to provision warm actor %s: %s", actor_id, e)
                         return None
                 with self._lock:
@@ -2269,11 +2371,17 @@ class SubstrateBackendDriver(BackendDriver):
             else:
                 self._observe("warm_add", len(created))
 
+        first_err: SandboxStartError | None = None
         for res in results:
             if isinstance(res, SandboxStartError):
-                raise res
-            if isinstance(res, Exception):
+                # Prefer a non-retryable refusal so an earlier retryable error
+                # in task-index order does not mask it (FL-111, FL-113).
+                if first_err is None or (first_err.retryable and not res.retryable):
+                    first_err = res
+            elif isinstance(res, Exception):
                 logger.warning("Error provisioning warm actor: %s", res)
+        if first_err is not None:
+            raise first_err
 
     def _has_pending_background_delete_locked(self, actor_id: str) -> bool:
         """Return whether a background delete task for ``actor_id`` is still pending.
