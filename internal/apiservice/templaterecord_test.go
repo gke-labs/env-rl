@@ -665,6 +665,9 @@ func TestTemplateGCConfigValidation(t *testing.T) {
 				if _, _, err := h.srv.SweepTemplateRecords(context.Background()); status.Code(err) != codes.Internal {
 					bt.Errorf("%s SweepTemplateRecords = %v, want Internal", tc.name, err)
 				}
+				if _, err := h.srv.SweepTemplates(context.Background()); status.Code(err) != codes.Internal {
+					bt.Errorf("%s SweepTemplates = %v, want Internal", tc.name, err)
+				}
 			}
 		}
 		// Invalid atespace with GC on is rejected before any control-plane or K8s call.
@@ -744,6 +747,10 @@ func TestTG9NoSweepWritesNothing(t *testing.T) {
 			if a, d, err := srv.SweepTemplateRecords(context.Background()); a != 0 || d != 0 || err != nil {
 				bt.Fatalf("SweepTemplateRecords = (%d, %d, %v), want (0, 0, nil)", a, d, err)
 			}
+			if d, err := srv.SweepTemplates(context.Background()); d != 0 || err != nil {
+				bt.Fatalf("SweepTemplates = (%d, %v), want (0, nil)", d, err)
+			}
+			srv.RunTemplateGCSweep(context.Background())
 		}
 		if calls := maps.snapshot(); len(calls) != 0 {
 			bt.Fatalf("TemplateGCIdle=0 made K8s calls: %+v", calls)
@@ -1948,23 +1955,36 @@ func TestTG15AdoptionNeverOverwritesAUse(t *testing.T) {
 	})
 }
 
-// TestTG16TurnOnAgainGivesAFullIdlePeriod checks the PR 4 portion of TG-16:
-// when no epoch exists or heartbeat is strictly older than 3 sweep intervals
-// (15m), SweepTemplateRecords sets enabled_since to its time, lifting
-// EffectiveLastUse of old records to enabled_since, and deletes no template.
-// PR 5 extends this test with the deleting sweep.
+// TestTG16TurnOnAgainGivesAFullIdlePeriod checks TG-16: when no epoch exists
+// or heartbeat is strictly older than 3 sweep intervals (15m), the next sweep
+// sets enabled_since to its time, and no template is deleted until strictly
+// past one idle period (D for idle, F for failed and stuck) after
+// enabled_since, whatever the age of its record.
 func TestTG16TurnOnAgainGivesAFullIdlePeriod(t *testing.T) {
 	synctest.Test(t, func(bt *testing.T) {
 		h := newTG4Harness(bt, false)
-		h.ctrl.AddTemplate(makeTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage, false, 0))
+		h.srv.TemplateGCIdle = time.Hour
+		h.srv.TemplateGCFailedIdle = 20 * time.Minute
 		t0 := time.Now()
 		veryOld := t0.Add(-72 * time.Hour)
-		h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", veryOld, "", time.Time{}, 0))
-		h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
 
-		// First sweep with no epoch sets enabled_since = t0.
-		if _, _, err := h.srv.SweepTemplateRecords(context.Background()); err != nil {
-			bt.Fatal(err)
+		idleTmpl := makeTG5Ready(bt, h.ctrl, tg8Atespace, tg8Derived, "u-idle", tg8RootfsImage, veryOld)
+		failedImg, failedName := tg5ImageAndName(bt, 1)
+		failedTmpl := makeTG5Derived(bt, h.ctrl, tg8Atespace, failedName, "u-failed", failedImg, veryOld)
+		failedTmpl.Status = &ateapipb.ActorTemplateStatus{
+			GoldenSnapshotStatus: &ateapipb.GoldenSnapshotStatus{ErrorMessage: "GoldenActorCrashed"},
+		}
+		stuckImg, stuckName := tg5ImageAndName(bt, 2)
+		stuckTmpl := makeTG5Derived(bt, h.ctrl, tg8Atespace, stuckName, "u-stuck", stuckImg, veryOld)
+		for _, tmpl := range []*ateapipb.ActorTemplate{idleTmpl, failedTmpl, stuckTmpl} {
+			h.ctrl.AddTemplate(tmpl)
+			h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tmpl.Metadata.Name, tmpl.Metadata.Uid, veryOld, "", time.Time{}, 0))
+		}
+		synctest.Wait()
+
+		// First sweep with no epoch sets enabled_since = t0 and deletes nothing.
+		if d, err := h.srv.SweepTemplates(context.Background()); err != nil || d != 0 {
+			bt.Fatalf("initial SweepTemplates = (%d, %v), want (0, nil)", d, err)
 		}
 		ep, found, err := h.store.ReadEpoch(context.Background())
 		if err != nil || !found || !ep.EnabledSince.Equal(t0) || !ep.Heartbeat.Equal(t0) {
@@ -1977,37 +1997,77 @@ func TestTG16TurnOnAgainGivesAFullIdlePeriod(t *testing.T) {
 		// Sweep at exactly 15m keeps enabled_since = t0 and advances heartbeat.
 		time.Sleep(envstore.TemplateEpochStaleAfter)
 		t1 := time.Now()
-		if _, _, err := h.srv.SweepTemplateRecords(context.Background()); err != nil {
-			bt.Fatal(err)
+		if d, err := h.srv.SweepTemplates(context.Background()); err != nil || d != 0 {
+			bt.Fatalf("SweepTemplates at 15m = (%d, %v), want (0, nil)", d, err)
 		}
 		ep, _, err = h.store.ReadEpoch(context.Background())
 		if err != nil || !ep.EnabledSince.Equal(t0) || !ep.Heartbeat.Equal(t1) {
 			bt.Fatalf("epoch at 15m = %+v (%v), want enabled_since=%s heartbeat=%s", ep, err, t0, t1)
 		}
 
-		// Turn off for 15m + 1ns, then sweep again: enabled_since resets to t2.
+		// Turn off for 15m + 1ns (now t0 + 30m + 1ns, past t0 + F), then sweep
+		// again: enabled_since resets to t2 and nothing is deleted.
 		time.Sleep(envstore.TemplateEpochStaleAfter + time.Nanosecond)
 		t2 := time.Now()
-		if _, _, err := h.srv.SweepTemplateRecords(context.Background()); err != nil {
-			bt.Fatal(err)
+		if d, err := h.srv.SweepTemplates(context.Background()); err != nil || d != 0 {
+			bt.Fatalf("SweepTemplates after gap = (%d, %v), want (0, nil)", d, err)
 		}
 		ep, _, err = h.store.ReadEpoch(context.Background())
 		if err != nil || !ep.EnabledSince.Equal(t2) || !ep.Heartbeat.Equal(t2) {
 			bt.Fatalf("epoch after gap = %+v (%v), want reset to %s", ep, err, t2)
 		}
-		rec, ok, err := h.store.Get(tg8Atespace, tg8Derived)
-		if err != nil || !ok {
-			bt.Fatalf("Get record: (%v, %v)", ok, err)
-		}
-		eff := envstore.EffectiveLastUse(rec.LastUsed, ep.EnabledSince)
-		if !eff.Equal(t2) || t2.Add(time.Hour).Sub(eff) != time.Hour {
-			bt.Errorf("EffectiveLastUse = %s, want %s (full idle period)", eff, t2)
-		}
-		if h.wrap.deleteTemplates != 0 {
-			bt.Errorf("DeleteActorTemplate calls = %d, want 0", h.wrap.deleteTemplates)
-		}
 		if cm := h.maps.getRaw(envstore.TemplateEpochName); len(cm.Labels) != 0 {
 			bt.Errorf("epoch labels = %v, want none", cm.Labels)
+		}
+
+		// Keep heartbeat alive up to exactly t2 + F (20m): still nothing deleted.
+		for range 2 {
+			time.Sleep(10 * time.Minute)
+			if d, err := h.srv.SweepTemplates(context.Background()); err != nil || d != 0 {
+				bt.Fatalf("SweepTemplates at t2+%s = (%d, %v), want (0, nil)", time.Since(t2), d, err)
+			}
+		}
+		if h.wrap.deleteTemplates != 0 {
+			bt.Fatalf("DeleteActorTemplate calls at t2+F = %d, want 0", h.wrap.deleteTemplates)
+		}
+
+		// At t2 + F + 1ns, failed and stuck are deleted; idle stays.
+		time.Sleep(time.Nanosecond)
+		if d, err := h.srv.SweepTemplates(context.Background()); err != nil || d != 2 {
+			bt.Fatalf("SweepTemplates at t2+F+1ns = (%d, %v), want (2, nil)", d, err)
+		}
+		if h.ctrl.Template(tg8Atespace, failedName) != nil || h.ctrl.Template(tg8Atespace, stuckName) != nil {
+			bt.Fatal("expected failed and stuck templates deleted after t2+F")
+		}
+		if h.ctrl.Template(tg8Atespace, tg8Derived) == nil {
+			bt.Fatal("idle template deleted before t2+D")
+		}
+
+		// Advance in 10m steps (keeping heartbeat fresh) to exactly t2 + D (1h):
+		// idle still stays (even though t0 + D already passed).
+		time.Sleep(10*time.Minute - time.Nanosecond)
+		for i := range 4 {
+			if i > 0 {
+				time.Sleep(10 * time.Minute)
+			}
+			if d, err := h.srv.SweepTemplates(context.Background()); err != nil || d != 0 {
+				bt.Fatalf("SweepTemplates at t2+%s = (%d, %v), want (0, nil)", time.Since(t2), d, err)
+			}
+		}
+		if !time.Now().Equal(t2.Add(time.Hour)) {
+			bt.Fatalf("clock = %s, want %s", time.Now(), t2.Add(time.Hour))
+		}
+		if h.ctrl.Template(tg8Atespace, tg8Derived) == nil {
+			bt.Fatal("idle template deleted at exact t2+D")
+		}
+
+		// At t2 + D + 1ns, idle is deleted along with its record.
+		time.Sleep(time.Nanosecond)
+		if d, err := h.srv.SweepTemplates(context.Background()); err != nil || d != 1 {
+			bt.Fatalf("SweepTemplates at t2+D+1ns = (%d, %v), want (1, nil)", d, err)
+		}
+		if h.ctrl.Template(tg8Atespace, tg8Derived) != nil || h.maps.getRaw(tg4RecordName) != nil {
+			bt.Fatal("expected idle template and record deleted after t2+D")
 		}
 	})
 }

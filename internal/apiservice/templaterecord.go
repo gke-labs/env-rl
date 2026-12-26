@@ -59,8 +59,12 @@ const (
 
 type templateGCConfig struct {
 	store          *envstore.TemplateStore
+	idle           time.Duration // D
+	failedIdle     time.Duration // F
+	dryRun         bool
 	writeInterval  time.Duration // G = min(T/10, 1h), T = min(D, F)
 	writeFailLimit time.Duration // T/4
+	now            func() time.Time
 }
 
 // templateGCConfig validates and resolves Server's template GC settings. It
@@ -88,11 +92,19 @@ func (s *Server) templateGCConfig() (templateGCConfig, bool, error) {
 		return templateGCConfig{}, false, status.Error(codes.Internal,
 			"Server.TemplateGCIdle is set without Server.TemplateStore")
 	}
+	now := s.now
+	if now == nil {
+		now = time.Now
+	}
 	t := min(s.TemplateGCIdle, failed)
 	return templateGCConfig{
 		store:          s.TemplateStore,
+		idle:           s.TemplateGCIdle,
+		failedIdle:     failed,
+		dryRun:         s.TemplateGCDryRun,
 		writeInterval:  min(t/10, templateLastUseMaxGranularity),
 		writeFailLimit: t / 4,
+		now:            now,
 	}, true, nil
 }
 
@@ -215,7 +227,7 @@ func (l *imageTemplateLock) lockCheckingMark(ctx context.Context, tryLock func()
 		if tryLock() {
 			return false, nil
 		}
-		if cur := snapshotMark(cfg, atespace, name, time.Now()); (cur.active || cur.invalid) && !cur.equal(seen) {
+		if cur := snapshotMark(cfg, atespace, name, cfg.now()); (cur.active || cur.invalid) && !cur.equal(seen) {
 			return true, nil
 		}
 		if err := waitWithContext(ctx, lockPoll); err != nil {
@@ -259,7 +271,7 @@ func (g *recreateGC) marksFailed(atespace, name, uid string) bool {
 	if g == nil || uid == "" {
 		return false
 	}
-	snap := snapshotMark(g.cfg, atespace, name, time.Now())
+	snap := snapshotMark(g.cfg, atespace, name, g.cfg.now())
 	return snap.active && !snap.equal(g.seen) && snap.rec.UID == uid && snap.rec.GC == envstore.TemplateGCFailed
 }
 
@@ -273,7 +285,7 @@ func (g *recreateGC) marksDeleting(atespace, name, uid string) bool {
 	if g == nil || uid == "" {
 		return false
 	}
-	snap := snapshotMark(g.cfg, atespace, name, time.Now())
+	snap := snapshotMark(g.cfg, atespace, name, g.cfg.now())
 	return snap.active && !snap.equal(g.seen) && snap.rec.UID == uid && snap.rec.GC == envstore.TemplateGCDeleting
 }
 
@@ -335,7 +347,7 @@ func (s *Server) checkInitialTemplateWaitRecord(
 		}
 		return false, seen, errTemplateDeleting(name)
 	}
-	readSnap := snapshotMark(cfg, atespace, name, now)
+	readSnap := snapshotMark(cfg, atespace, name, cfg.now())
 	readBy := cappedReadDeadline(now, deadline)
 	readCtx, cancelRead := context.WithDeadline(ctx, readBy)
 	rec, found, rerr := cfg.store.Read(readCtx, atespace, name)
@@ -356,7 +368,7 @@ func (s *Server) checkInitialTemplateWaitRecord(
 	if found && rec.UID == opts.initialUID && rec.GC == envstore.TemplateGCFailed {
 		return false, seen, errTemplateGCFailed(atespace, name)
 	}
-	if !opts.initialDeleting && (!found || rec.UID != opts.initialUID || rec.GC != envstore.TemplateGCDeleting || isMarkStale(rec, time.Now())) {
+	if !opts.initialDeleting && (!found || rec.UID != opts.initialUID || rec.GC != envstore.TemplateGCDeleting || isMarkStale(rec, cfg.now())) {
 		return true, readSnap, nil
 	}
 	return false, seen, nil
@@ -391,7 +403,7 @@ func (s *Server) pollTemplateWaitRecord(
 		}
 		return false, false, readSnap, errTemplateDeleting(name)
 	}
-	readSnap = snapshotMark(cfg, atespace, name, now)
+	readSnap = snapshotMark(cfg, atespace, name, cfg.now())
 	readBy := cappedReadDeadline(now, deadline)
 	readCtx, cancelRead := context.WithDeadline(ctx, readBy)
 	rec, found, rerr := cfg.store.Read(readCtx, atespace, name)
@@ -412,7 +424,7 @@ func (s *Server) pollTemplateWaitRecord(
 	if found && rec.UID == curUID && rec.GC == envstore.TemplateGCFailed {
 		return false, false, readSnap, errTemplateGCFailed(atespace, name)
 	}
-	freshMark := found && rec.UID == curUID && rec.GC == envstore.TemplateGCDeleting && !isMarkStale(rec, time.Now())
+	freshMark := found && rec.UID == curUID && rec.GC == envstore.TemplateGCDeleting && !isMarkStale(rec, cfg.now())
 	if templateDeleting(cur) || freshMark {
 		return false, freshMark, readSnap, nil
 	}
@@ -524,7 +536,7 @@ func (s *Server) preLockTemplateCheck(
 		fromAPI = true
 		now = time.Now()
 	}
-	if !found || !isActiveMark(rec, now) {
+	if !found || !isActiveMark(rec, cfg.now()) {
 		return out, nil
 	}
 	if !fromAPI {
@@ -669,10 +681,11 @@ func (s *Server) checkMarkBeforeRecreate(
 		return out, cerr
 	}
 	now := time.Now()
+	wallNow := cfg.now()
 	irec, ifound, ierr := cfg.store.Get(atespace, name)
 	if ierr != nil {
 		out.seen = templateMarkSnapshot{invalid: true}
-	} else if ifound && isActiveMark(irec, now) {
+	} else if ifound && isActiveMark(irec, wallNow) {
 		out.seen = templateMarkSnapshot{active: true, rec: irec}
 	}
 	if !forceAPIRead && ierr == nil && ifound && irec.UID == uid && irec.GC == envstore.TemplateGCFailed {
@@ -681,13 +694,13 @@ func (s *Server) checkMarkBeforeRecreate(
 	// A fresh unmarked same-uid record on a template without delete_time
 	// cannot be marked by a sweep yet (T - G >= 18m).
 	needAPIRead := forceAPIRead || seenDeleting || ierr != nil || !ifound ||
-		irec.UID != uid || irec.GC != "" || irec.LastUsed.Before(now.Add(-cfg.writeInterval))
+		irec.UID != uid || irec.GC != "" || irec.LastUsed.Before(wallNow.Add(-cfg.writeInterval))
 	if !needAPIRead {
 		return out, nil
 	}
 
 	informerFreshDeleting := !forceAPIRead && ierr == nil && ifound && irec.UID == uid &&
-		irec.GC == envstore.TemplateGCDeleting && !isMarkStale(irec, now)
+		irec.GC == envstore.TemplateGCDeleting && !isMarkStale(irec, wallNow)
 	candidate := deleteDeadline
 	readCtx, cancelRead := ctx, func() {}
 	if seenDeleting || informerFreshDeleting {
@@ -747,7 +760,7 @@ func (s *Server) checkMarkBeforeRecreate(
 		// TG-14 instead of failing early or creating a new uid whose record
 		// cannot be written.
 		if !forceAPIRead && ierr == nil && ifound && irec.UID == uid && irec.GC == "" &&
-			!irec.LastUsed.Before(time.Now().Add(-cfg.writeFailLimit)) {
+			!irec.LastUsed.Before(cfg.now().Add(-cfg.writeFailLimit)) {
 			out.skipRecreate = true
 			return out, nil
 		}
@@ -758,7 +771,7 @@ func (s *Server) checkMarkBeforeRecreate(
 			out.forceAPIRead = true
 			return out, errTemplateGCFailed(atespace, name)
 		}
-		if rec.GC == envstore.TemplateGCDeleting && !isMarkStale(rec, time.Now()) {
+		if rec.GC == envstore.TemplateGCDeleting && !isMarkStale(rec, cfg.now()) {
 			if candidate.IsZero() {
 				candidate = templateWaitDeadline(deleteDeadline, waitOrigin())
 			}
@@ -875,7 +888,7 @@ func (s *Server) acquireRecreateLockGC(
 			}
 		}
 
-		snap := snapshotMark(cfg, atespace, name, time.Now())
+		snap := snapshotMark(cfg, atespace, name, cfg.now())
 		if !snap.equal(out.seen) && (snap.invalid || snap.active) {
 			lock.mu.Unlock()
 			out.forceAPIRead = false
@@ -1038,7 +1051,7 @@ func (s *Server) recordTemplateUse(
 	const maxWrites = 2
 	var writeErr error
 	for attempt := range maxWrites + 1 {
-		now := time.Now()
+		now := cfg.now()
 		if err := checkCapOrCaller(); err != nil {
 			return templateUseResult{}, err
 		}
@@ -1057,13 +1070,14 @@ func (s *Server) recordTemplateUse(
 				if out, ok, err := confirmLiveUID(); err != nil || !ok {
 					return out, err
 				}
-				now = time.Now()
+				now = cfg.now()
 				next = envstore.TemplateRecord{
-					Atespace:       atespace,
-					Template:       name,
-					UID:            uid,
-					LastUsed:       now,
-					DeleteFailures: rec.DeleteFailures,
+					Atespace:          atespace,
+					Template:          name,
+					UID:               uid,
+					LastUsed:          now,
+					DeleteFailures:    rec.DeleteFailures,
+					LastDeleteFailure: rec.LastDeleteFailure,
 				}
 			case "":
 				// When rec may have been written after tmpl was read (for
@@ -1074,17 +1088,18 @@ func (s *Server) recordTemplateUse(
 					if out, ok, err := confirmLiveUID(); err != nil || !ok {
 						return out, err
 					}
-					now = time.Now()
+					now = cfg.now()
 				}
 				if !rec.LastUsed.Before(now.Add(-cfg.writeInterval)) {
 					return templateUseResult{checkedAt: checkedAt}, nil
 				}
 				next = envstore.TemplateRecord{
-					Atespace:       atespace,
-					Template:       name,
-					UID:            uid,
-					LastUsed:       now,
-					DeleteFailures: rec.DeleteFailures,
+					Atespace:          atespace,
+					Template:          name,
+					UID:               uid,
+					LastUsed:          now,
+					DeleteFailures:    rec.DeleteFailures,
+					LastDeleteFailure: rec.LastDeleteFailure,
 				}
 			default:
 				return templateUseResult{}, errTemplateRecordInvalid(name, fmt.Errorf("unknown gc state %q", rec.GC))
@@ -1095,7 +1110,7 @@ func (s *Server) recordTemplateUse(
 			if out, ok, err := confirmLiveUID(); err != nil || !ok {
 				return out, err
 			}
-			now = time.Now()
+			now = cfg.now()
 			next = envstore.TemplateRecord{
 				Atespace: atespace,
 				Template: name,
@@ -1110,7 +1125,7 @@ func (s *Server) recordTemplateUse(
 				if out, ok, err := confirmLiveUID(); err != nil || !ok {
 					return out, err
 				}
-				now = time.Now()
+				now = cfg.now()
 			}
 			next = envstore.TemplateRecord{
 				Atespace: atespace,
@@ -1126,7 +1141,9 @@ func (s *Server) recordTemplateUse(
 		if found {
 			_, writeErr = cfg.store.Update(opCtx, next, rec)
 		} else {
-			_, writeErr = cfg.store.Create(opCtx, next)
+			createCtx, cancelCreate := context.WithTimeout(opCtx, storeWriteTimeout)
+			_, writeErr = cfg.store.Create(createCtx, next)
+			cancelCreate()
 		}
 		if err := checkCapOrCaller(); err != nil {
 			return templateUseResult{}, err
@@ -1157,9 +1174,11 @@ func (s *Server) recordTemplateUse(
 	if !found || rec.UID != uid || rec.GC != "" {
 		return templateUseResult{}, status.Errorf(codes.Unavailable, "writing template %q record: %v", name, writeErr)
 	}
-	now := time.Now()
+	now := cfg.now()
 	effective := rec.LastUsed
+	usedEpoch := false
 	if effective.Before(now.Add(-cfg.writeFailLimit)) {
+		usedEpoch = true
 		epochCtx, cancelEpoch := context.WithTimeout(opCtx, DefaultWakeStateReadCap)
 		ep, epFound, epErr := cfg.store.ReadEpoch(epochCtx)
 		cancelEpoch()
@@ -1176,7 +1195,7 @@ func (s *Server) recordTemplateUse(
 				effective = envstore.EffectiveLastUse(rec.LastUsed, cached.EnabledSince)
 			}
 		}
-		now = time.Now()
+		now = cfg.now()
 	} else if cached, ok := cfg.store.CachedEpoch(); ok {
 		effective = envstore.EffectiveLastUse(rec.LastUsed, cached.EnabledSince)
 	}
@@ -1184,6 +1203,13 @@ func (s *Server) recordTemplateUse(
 		return templateUseResult{}, status.Errorf(codes.Unavailable,
 			"writing template %q record (effective last use %s is older than %s): %v",
 			name, effective.UTC().Format(time.RFC3339Nano), cfg.writeFailLimit, writeErr)
+	}
+	if usedEpoch {
+		// An epoch reset after a slow GetActorTemplate can hide a delete_time
+		// set under the previous epoch; confirm uid is still live.
+		if out, ok, err := confirmLiveUID(); err != nil || !ok {
+			return out, err
+		}
 	}
 	slog.WarnContext(ctx, "template last_used write failed; continuing on young record",
 		slog.String("atespace", atespace),
@@ -1332,7 +1358,7 @@ func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string) (
 		}
 		if templateDeleting(tmpl) {
 			lock.mu.RUnlock()
-			seen = snapshotMark(cfg, atespace, name, time.Now())
+			seen = snapshotMark(cfg, atespace, name, cfg.now())
 			deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
 			seen, err = s.waitForTemplateDeletingGC(ctx, cfg, atespace, name, tmpl.GetMetadata().GetUid(), forceAPIRead, seen, deleteDeadline)
 			if err != nil {
@@ -1357,7 +1383,7 @@ func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string) (
 		}
 		if res.wait {
 			lock.mu.RUnlock()
-			seen = snapshotMark(cfg, atespace, name, time.Now())
+			seen = snapshotMark(cfg, atespace, name, cfg.now())
 			deleteDeadline, seen, err = s.waitAfterRecordUse(ctx, cfg, atespace, name, tmpl.GetMetadata().GetUid(), res, seen, deleteDeadline, waitOrigin)
 			if err != nil {
 				return nil, time.Time{}, err
@@ -1436,8 +1462,9 @@ func (s *Server) createActorWithCap(ctx context.Context, opts ate.CreateOptions,
 // template without a record (TG-15), and deletes orphan template records whose
 // last_used (and gc_time when set) are strictly more than envstore.OrphanGrace
 // older than when the template list call started (TG-17). It deletes no
-// ActorTemplate. When TemplateGCIdle is zero it does nothing and returns
-// (0, 0, nil).
+// ActorTemplate, and when TemplateGCDryRun is true it also skips deleting
+// orphan records (TG-32). When TemplateGCIdle is zero it does nothing and
+// returns (0, 0, nil).
 //
 // Adoption includes derived templates with delete_time set so direct-name
 // creates observe them via TG-44; the deleting sweep selects deleting
@@ -1451,46 +1478,77 @@ func (s *Server) SweepTemplateRecords(ctx context.Context) (adopted, deleted int
 	if err := cfg.store.WaitForSync(ctx); err != nil {
 		return 0, 0, err
 	}
-	if _, err := cfg.store.TouchEpoch(ctx, time.Now()); err != nil {
+	if _, err := cfg.store.TouchEpoch(ctx, cfg.now()); err != nil {
 		return 0, 0, err
 	}
-	listStartedAt := time.Now()
+	listStartedAt := cfg.now()
 	templates, err := s.client.ListAllActorTemplates(ctx)
 	if err != nil {
 		return 0, 0, err
 	}
-	live := make(map[string]map[string]string)
-	var errs []error
-	incomplete := false
-	for _, tmpl := range templates {
-		md := tmpl.GetMetadata()
-		space, name, uid := md.GetAtespace(), md.GetName(), md.GetUid()
-		if space == "" || name == "" || uid == "" {
-			incomplete = true
-			errs = append(errs, fmt.Errorf("apiservice: template list returned an entry with incomplete metadata (atespace=%q name=%q uid=%q)", space, name, uid))
-			continue
-		}
-		if live[space] == nil {
-			live[space] = make(map[string]string)
-		}
-		live[space][name] = uid
-	}
-	adopted, adoptErr := adoptDerivedTemplates(ctx, cfg.store, templates, time.Now())
+	idx := indexActorTemplates(templates)
+	errs := idx.errs
+	adopted, adoptErr := adoptDerivedTemplates(ctx, cfg.store, templates, idx.ambiguous, cfg.now, true)
 	if adoptErr != nil {
 		errs = append(errs, adoptErr)
 	}
-	if incomplete {
+	if idx.incomplete {
 		errs = append(errs, errors.New("apiservice: skipping orphan template record sweep because the template list had incomplete metadata"))
 		return adopted, 0, errors.Join(errs...)
 	}
-	deleted, sweepErr := cfg.store.SweepOrphans(ctx, live, listStartedAt)
+	if len(idx.ambiguous) > 0 {
+		errs = append(errs, errors.New("apiservice: skipping orphan template record sweep because the template list had conflicting uids for the same template"))
+		return adopted, 0, errors.Join(errs...)
+	}
+	if cfg.dryRun {
+		return adopted, 0, errors.Join(errs...)
+	}
+	deleted, sweepErr := cfg.store.SweepOrphans(ctx, idx.live, listStartedAt)
 	if sweepErr != nil {
 		errs = append(errs, sweepErr)
 	}
 	return adopted, deleted, errors.Join(errs...)
 }
 
-func adoptDerivedTemplates(ctx context.Context, store *envstore.TemplateStore, templates []*ateapipb.ActorTemplate, now time.Time) (int, error) {
+type actorTemplateIndex struct {
+	live       map[string]map[string]string
+	byKey      map[string]map[string]*ateapipb.ActorTemplate
+	ambiguous  map[string]map[string]bool
+	incomplete bool
+	errs       []error
+}
+
+func indexActorTemplates(templates []*ateapipb.ActorTemplate) actorTemplateIndex {
+	idx := actorTemplateIndex{
+		live:      make(map[string]map[string]string),
+		byKey:     make(map[string]map[string]*ateapipb.ActorTemplate),
+		ambiguous: make(map[string]map[string]bool),
+	}
+	for _, tmpl := range templates {
+		md := tmpl.GetMetadata()
+		space, name, uid := md.GetAtespace(), md.GetName(), md.GetUid()
+		if space == "" || name == "" || uid == "" {
+			idx.incomplete = true
+			idx.errs = append(idx.errs, fmt.Errorf("apiservice: template list returned an entry with incomplete metadata (atespace=%q name=%q uid=%q)", space, name, uid))
+			continue
+		}
+		if idx.live[space] == nil {
+			idx.live[space] = make(map[string]string)
+			idx.byKey[space] = make(map[string]*ateapipb.ActorTemplate)
+		}
+		if prev, ok := idx.live[space][name]; ok && prev != uid {
+			if idx.ambiguous[space] == nil {
+				idx.ambiguous[space] = make(map[string]bool)
+			}
+			idx.ambiguous[space][name] = true
+		}
+		idx.live[space][name] = uid
+		idx.byKey[space][name] = tmpl
+	}
+	return idx
+}
+
+func adoptDerivedTemplates(ctx context.Context, store *envstore.TemplateStore, templates []*ateapipb.ActorTemplate, ambiguous map[string]map[string]bool, now func() time.Time, includeDeleting bool) (int, error) {
 	adopted := 0
 	var errs []error
 	for _, tmpl := range templates {
@@ -1501,9 +1559,12 @@ func adoptDerivedTemplates(ctx context.Context, store *envstore.TemplateStore, t
 		if !ate.IsDerivedTemplate(tmpl) {
 			continue
 		}
+		if !includeDeleting && templateDeleting(tmpl) {
+			continue
+		}
 		md := tmpl.GetMetadata()
 		space, name, uid := md.GetAtespace(), md.GetName(), md.GetUid()
-		if space == "" || name == "" || uid == "" {
+		if space == "" || name == "" || uid == "" || ambiguous[space][name] {
 			continue
 		}
 		if _, found, err := store.Get(space, name); err != nil || found {
@@ -1512,7 +1573,9 @@ func adoptDerivedTemplates(ctx context.Context, store *envstore.TemplateStore, t
 			// deletes stale records of another uid after OrphanGrace.
 			continue
 		}
-		ok, err := store.Adopt(ctx, space, name, uid, now)
+		adoptCtx, cancel := context.WithTimeout(ctx, storeWriteTimeout)
+		ok, err := store.Adopt(adoptCtx, space, name, uid, now())
+		cancel()
 		if err != nil {
 			errs = append(errs, err)
 			continue

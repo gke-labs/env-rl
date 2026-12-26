@@ -369,7 +369,7 @@ func (s *Server) waitForTemplate(
 		}
 		var getSnap templateMarkSnapshot
 		if gcCfg != nil {
-			getSnap = snapshotMark(*gcCfg, atespace, name, now)
+			getSnap = snapshotMark(*gcCfg, atespace, name, gcCfg.now())
 		}
 		readBy := cappedReadDeadline(now, deadline)
 		readCtx, cancelRead := context.WithDeadline(ctx, readBy)
