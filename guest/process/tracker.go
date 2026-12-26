@@ -643,10 +643,6 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 	// Wait also closes the stdin pipe, if any.
 	_ = cmd.Wait()
 	finishedAt := time.Now()
-	state.leaderReaped.Store(true)
-	if errors.Is(syscall.Kill(-state.Pid, 0), syscall.ESRCH) {
-		state.pgidGone.Store(true)
-	}
 	// Stop the timeout as soon as the process is reaped. A timer that fires
 	// during the waits below would SIGKILL the process group after the
 	// process ended, and set timedOut, which turns a process that another
@@ -655,6 +651,10 @@ func (t *Tracker) reap(state *ProcessState, cmd *exec.Cmd, stdoutFile, stderrFil
 	if state.timer != nil {
 		state.timer.Stop()
 	}
+	if errors.Is(syscall.Kill(-state.Pid, 0), syscall.ESRCH) {
+		state.pgidGone.Store(true)
+	}
+	state.leaderReaped.Store(true)
 
 	if state.ptyDone != nil {
 		select {
@@ -866,6 +866,7 @@ func (t *Tracker) Signal(ctx context.Context, processID string, sig syscall.Sign
 	// is empty, so later calls during a long output wait do not hit a reused
 	// PGID.
 	if !state.pgidGone.Load() {
+		reaped := state.leaderReaped.Load()
 		err = syscall.Kill(-pid, sig)
 		if err == nil {
 			return nil
@@ -873,7 +874,7 @@ func (t *Tracker) Signal(ctx context.Context, processID string, sig syscall.Sign
 		if !errors.Is(err, syscall.ESRCH) {
 			return fmt.Errorf("sending %v: %w", sig, err)
 		}
-		if state.leaderReaped.Load() {
+		if reaped {
 			state.pgidGone.Store(true)
 		}
 	}

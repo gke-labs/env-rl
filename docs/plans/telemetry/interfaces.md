@@ -214,7 +214,7 @@ none was added.
 | Flag              | Meaning                                                                                                                                                                                                                                                                           |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `-enable-tracing` | otelgrpc server handler after the unknown-field interceptors; exports over OTLP configured by `OTEL_EXPORTER_OTLP_*`                                                                                                                                                              |
-| `-enable-metrics` | serves `ate_env_guest_process_duration_seconds{exit_class}` and `ate_env_guest_process_output_detached_total{reason}` at `/metrics` on the guest listener, without authentication. `exit_class` is `zero`, `nonzero`, `signal` or `timeout`. `reason` is `grace` or `drain_limit` |
+| `-enable-metrics` | serves `ate_env_guest_process_duration_seconds{exit_class}` and `ate_env_guest_process_output_detached_total{reason}` at `/metrics` on the guest listener, without authentication. `exit_class` is `zero`, `nonzero`, `signal` or `timeout`. `reason` is `grace`, `timeout` or `drain_limit` |
 
 Notes: the plan had one flag for both. The stripped binary grew by 2.6 MiB.
 

@@ -49,8 +49,8 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   during the EOF wait, `reap` detaches the open streams with reason `timeout`, leaves surviving
   children alive (`WF-24`), and records the leader's exit with `timed_out=false`. `pruneExpired`
   measures `RetentionPeriod` and `MaxRetainedProcesses` eviction order from when
-  `PROCESS_STATE_EXITED` was recorded (`recordedAt`) rather than leader exit (`FinishedAt`). It then
-  drains what the pipes hold (`outputCopier.drain`) and detaches the copiers
+  `PROCESS_STATE_EXITED` was recorded (`recordedAt`) rather than leader exit (`FinishedAt`). `reap`
+  then drains what the pipes hold (`outputCopier.drain`) and detaches the copiers
   (`outputCopier.detach`), and only then records the exit: the spool does not change once the exit
   is observable, which `StreamProcessOutput` relies on when it reads an exited process to the end.
   `detach` tells `reap` whether the copy had reached end of file (`done` closes before `drained`, so
@@ -123,19 +123,19 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
 
 ### 6. Idempotent derived `ActorTemplate` creation and failed golden-snapshot recovery
 
-- **`internal/apiservice/{imagetemplate.go,templaterecover.go,server.go}` (`DeriveImageTemplate`,
-  `keptUID`, `failedRepos`)**: Concurrent workers race on `<base>-<digest:12>`
-  (`ate.ImageTemplateDigestLen = 12` in `internal/ate/imagetemplate.go`), Substrate leaves failed
-  `golden_snapshot_status.error_message` unretried, and deleting an in-use template strips rootfs
-  volumes on resume. `CreateEnvironment` takes `imageTemplateLock` only when `rootfs_image` is set
-  (direct `Template.Name` creates skip it), and `ensureImageTemplate` holds a process-local
-  per-template read lock (`imageTemplateLocks`) through `CreateActor`
-  (`docs/plans/ate-env-api/acceptance-criteria.md`). `getOrCreateImageTemplate` reuses on cross-path
-  `sameImageDigest`, fails with `codes.FailedPrecondition` on mismatch, and treats
-  `codes.AlreadyExists` as success after the winner's digest check. If a golden failed
-  `>= failedTemplateRecreateAfter` (10m) ago, or the request names its digest from another
-  repository (without tag or digest) that has not failed on this replica within
-  `failedTemplateRecreateAfter`, `ensureImageTemplate` write-locks and calls
+- **`internal/apiservice/{imagetemplate.go,templatequota.go,templaterecover.go,server.go}`
+  (`DeriveImageTemplate`, `templateCountCache`, `keptUID`, `failedRepos`)**: Concurrent workers race
+  on `<base>-<digest:12>` (`ate.ImageTemplateDigestLen = 12` in `internal/ate/imagetemplate.go`),
+  Substrate leaves failed `golden_snapshot_status.error_message` unretried, and deleting an in-use
+  template strips rootfs volumes on resume. With `Server.TemplateGCIdle` zero, `CreateEnvironment`
+  takes `imageTemplateLock` only when `rootfs_image` is set (direct `Template.Name` creates skip
+  it), and `ensureImageTemplate` holds a process-local per-template read lock (`imageTemplateLocks`)
+  through `CreateActor` (`docs/plans/ate-env-api/acceptance-criteria.md`).
+  `getOrCreateImageTemplate` reuses on cross-path `sameImageDigest`, fails with
+  `codes.FailedPrecondition` on mismatch, and treats `codes.AlreadyExists` as success after the
+  winner's digest check. If a golden failed `>= failedTemplateRecreateAfter` (10m) ago, or the
+  request names its digest from another repository (without tag or digest) that has not failed on
+  this replica within `failedTemplateRecreateAfter`, `ensureImageTemplate` write-locks and calls
   `recreateFailedImageTemplate` (by UID at 0 `templateUsers`). Substrate's `DeleteActorTemplate`
   sets `delete_time` before removing the golden actor and tag, and `CreateActor` does not reject a
   deleting template. When `ensureImageTemplate` finds `delete_time` set (including after a
@@ -150,17 +150,73 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   `recreateFailedImageTemplate` keeps retrying `DeleteActorTemplate` under the write lock until that
   deadline. Before `delete_time` is observed, individual `DeleteActorTemplate` and read-back calls
   keep the caller's context. Once `delete_time` is observed, subsequent write-lock acquisition (via
-  `waitForTemplateDeleteOrLock`, polling `TryLock` every `lockPoll` between unlocked delete polls),
-  the entry read, `List`, `DeleteActorTemplate` retries, and read-back `GetActorTemplate` calls are
-  bounded by the remaining deadline (preserving earlier or equal caller deadlines and cancellation),
-  while `createImageTemplate` keeps the caller's context once a read-back returns `NotFound`. If the
+  `waitForTemplate`, polling `TryLock` every `lockPoll` between unlocked delete polls), the entry
+  read, `List`, `DeleteActorTemplate` retries, and read-back `GetActorTemplate` calls are bounded by
+  the remaining deadline (preserving earlier or equal caller deadlines and cancellation), while
+  `createImageTemplate` keeps the caller's context once a read-back returns `NotFound`. If the
   deadline expires without observing the template gone or replaced while the caller context is live,
   the call returns `codes.Unavailable` naming it and creates no actor. Because Substrate has no
   background finalizer, `recreateDue` lets a failed template resume `DeleteActorTemplate` once
   `delete_time` is at least `failedTemplateRecreateAfter` old; non-failed deleting templates are
   never deleted by a use. `recreateFailedImageTemplate` falls back to a cold boot only when
-  `delete_time` is unset. `WarmImage` checks once at entry before releasing the lock, and a direct
-  `Template.Name` create reads no template and skips this check.
+  `delete_time` is unset. With `Server.TemplateGCIdle` zero, `WarmImage` checks once at entry before
+  releasing the lock, and a direct `Template.Name` create reads no template and skips this check.
+  With a positive `--derived-templates-per-atespace`, `templateCountCache` caches each atespace's
+  count of derived templates without `delete_time` for `derivedTemplateCountTTL` (10 s, up to
+  `maxTemplateCountEntries = 1024`) without holding its mutex across `ListActorTemplates`.
+  Concurrent misses on one atespace share one refresh (canceled when the last waiter leaves or after
+  `derivedTemplateListTimeout`, 30 s); each refresh buffers all returned `ActorTemplate` pages in
+  memory, and a list taking at least `derivedTemplateCountTTL` stays uncached. Each refresh takes a
+  monotonic start sequence so an earlier-started list cannot overwrite a later-started refresh.
+  `beginCreate` and `finishCreate` bracket each tracked `CreateActorTemplate` so local creates merge
+  into in-flight lists that omitted them (bounded by `maxInflightTemplateCreates = 4096` per
+  atespace, evicting the oldest) and skip incrementing a cached list that already saw them. At or
+  above the limit, `checkDerivedTemplateQuota` re-reads the derived template once before refusing so
+  a concurrent winner at the last slot is reused. `recreateFailedImageTemplate` passes
+  `quotaReplaceBracketed` to `createImageTemplate` to skip the quota check, brackets the replacement
+  with `beginReplace`/`finishCreate` so a pre-existing warm cache keeps its count for a counted old
+  template (or invalidates under the same lock when the old template is already uncounted, such as
+  with `delete_time`) while any `ListActorTemplates` refresh overlapping the replacement gap still
+  counts the new template, and invalidates the atespace's cached count if it deletes or marks the
+  old template deleting without finishing a live recreate. When the delete loop exits into an
+  unlocked delete wait (`recreateWaitReplace`), that same `ensureImageTemplate` call keeps the quota
+  exemption after the wait and tracks its create with `quotaReplaceTracked`
+  (`beginCreate`/`finishCreate`). The limit stays soft across concurrent creates and replicas within
+  the 10 s window.
+- **Template GC records and marks (`internal/envstore/templates.go`,
+  `internal/apiservice/templaterecord.go`)**: Active only when `Server.TemplateGCIdle` is positive
+  (at least 1h, with `Server.TemplateStore` set and `Server.TemplateGCFailedIdle` defaulting to 1h,
+  at least 20m; `cmd/ate-env-api` exposes no flag or deleting sweep yet). `TemplateStore` runs a
+  second informer selecting `ate-env.dev/template-atespace` and stores the unlabeled
+  `ate-env-template-gc` epoch, using only `envstore.Verbs` (single-object reads list by
+  `metadata.name`). `ensureImageTemplate`, tracked direct-name `CreateEnvironment`
+  (`useDirectTemplate`), and each `WarmImage` round (after `slots.acquire`, releasing the read lock
+  once every probe finishes `CreateActor`) check the record before and after taking
+  `imageTemplateLock` and hold no lock while waiting. Live-template recreates also poll `TryLock`
+  via `lockCheckingMark` to respect caller contexts and new GC marks (like `wlock`, `TryLock` does
+  not queue ahead of new readers). Untracked direct-name creates make no Kubernetes or
+  `GetActorTemplate` call and still keep the 10-minute cap from their informer check to
+  `CreateActor`. A fresh same-UID `gc=deleting` mark and `delete_time` share one 30 s
+  `templateRecreateTimeout` deadline in `waitForTemplate`, polling both Substrate and the Kubernetes
+  API server (each read capped at `DefaultWakeStateReadCap` and the deadline, with no read started
+  at or after the deadline). A same-UID `gc=failed` mark returns `FailedPrecondition` at once
+  (including with `delete_time` set), or on the next poll (up to `templateDeletePollMax`, 2 s) when
+  it appears during a wait. A `gc=deleting` mark strictly older than 2 minutes is cleared with its
+  resource version only after confirming `delete_time` is unset, keeping `delete_failures`; a mark
+  for another UID is replaced in place after confirming the live UID, resetting `delete_failures`.
+  Malformed records (including `gc=deleting` with missing, zero, or unparseable `gc_time`) fail
+  closed with `Unavailable` and stay untouched by `TemplateStore.SweepOrphans`. With `T = min(D, F)`
+  and `G = min(T/10, 1h)`, writes refresh `last_used` before `CreateActor` (re-reading and retrying
+  once on `AlreadyExists`, `Conflict`, or `NotFound`, plus one final read-only check after a second
+  conflict). When a record may have changed or vanished after the initial `GetActorTemplate`,
+  `recordTemplateUse` re-reads the template before trusting or writing it so a failed sweep that set
+  `delete_time` and cleared its mark cannot let `CreateActor` land on a deleting template. A failed
+  write refuses with `Unavailable` when the record is missing, has another UID, stays marked, fails
+  its post-conflict re-read, or has effective last use `max(last_used, enabled_since)` older than
+  `T/4`; otherwise it proceeds, logs, and increments
+  `ate_env_api_template_last_use_write_failed_total`. Each create path caps the time from its record
+  check to `CreateActor` at 10 minutes (`templateUseCap`), returning `DeadlineExceeded` (and
+  preserving earlier or equal caller deadlines and cancellation).
 
 ## Client connection pooling and event loops
 

@@ -668,10 +668,15 @@ process ID, and counts it in `ate_env_guest_process_output_detached_total`
 (`--enable-metrics` on the guest, with reason `grace`, `timeout`, or
 `drain_limit`). Pass `wait_for_output_eof=True` to `Env.start_process()`,
 `Env.shell()`, `SandboxHandle.exec()`, or `SandboxHandle.exec_async()` to ask
-the guest to wait for stdout and stderr EOF instead on a non-PTY process. That
-wait is bounded by the command's timeout (or the guest's default timeout when
-unset or zero), floored at the output exit grace after the leader exits, and
-unbounded when both timeouts are zero. While waiting, the process keeps its
+the guest to wait for stdout and stderr EOF instead on a non-PTY process. For
+`Env.start_process()` and `Env.shell()`, that wait is bounded by the command's
+timeout (or the guest's default timeout when unset or zero), floored at the
+output exit grace after the leader exits, and unbounded when both timeouts are
+zero. On `SandboxHandle.exec()` and `SandboxHandle.exec_async()`,
+`timeout_s=None` uses `default_timeout_s` (120 s by default) and `exec_async()`
+stops at `timeout_s + 5.0` s (`RS-26`); use `Env.start_process()` or
+`Env.shell()` when you need the guest default timeout or an unbounded wait.
+While waiting, the process keeps its
 concurrency slot and a background child holding stdout or stderr open delays
 return until it closes them or the timeout expires; if the timeout expires
 during the EOF wait, the guest detaches the open streams (`reason="timeout"`),

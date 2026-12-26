@@ -433,10 +433,11 @@ type StartProcessRequest struct {
 	// (or the guest's default process timeout when timeout is unset or zero),
 	// floored at the output exit grace after the leader exits so true never
 	// waits less than false; unbounded when both timeout and the guest's
-	// default process timeout are zero. If the timeout expires while a
-	// descendant still holds stdout or stderr open, the guest drains buffered
-	// bytes, detaches the open streams (reason "timeout"), leaves surviving
-	// children alive, and reports the leader's exit status with timed_out=false.
+	// default process timeout are zero. If the timeout expires after the leader
+	// exits while a descendant still holds stdout or stderr open, the guest
+	// drains buffered bytes, detaches the open streams (reason "timeout", or
+	// "drain_limit" if the 1 MiB drain limit is hit), leaves surviving children
+	// alive, and reports the leader's exit status with timed_out=false.
 	// Has no effect on PTY processes. While waiting, the process keeps its
 	// concurrency slot, and a background child holding stdout or stderr open
 	// delays return until it closes them or the timeout expires (a setsid child

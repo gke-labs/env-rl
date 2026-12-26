@@ -58,8 +58,12 @@ class RuntimeGuestHook(ABC):
 
         When ``wait_for_output_eof=True``, asks the guest to wait until stdout
         and stderr reach EOF before reporting exit (bounded by ``timeout_s`` and
-        floored at the guest's output exit grace; unbounded only if both
-        ``timeout_s`` and the guest's default timeout are zero). On EOF wait
+        floored at the guest's output exit grace). Note that
+        ``SandboxHandle.exec`` replaces ``timeout_s=None`` with
+        ``default_timeout_s`` and ``SubstrateEnvClientRuntime.exec_async`` stops
+        every call at ``timeout_s + 5.0`` s (``RS-26``); callers that need the
+        guest default timeout or an unbounded wait should use
+        ``Env.start_process`` or ``Env.shell``. On EOF wait
         timeout expiry, ``timed_out`` stays ``False`` and surviving children are
         not killed. Older servers or guest snapshots reject this flag with
         ``SandboxProtocolError`` (non-retryable ``INVALID_ARGUMENT``). Older

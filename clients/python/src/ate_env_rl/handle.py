@@ -591,9 +591,13 @@ class SandboxHandle:
         contains one of ``DEFAULT_GRADE_COMMAND_MARKERS`` (none by default);
         ``""`` opts out.
         ``wait_for_output_eof=True`` asks the guest to wait until stdout and
-        stderr reach EOF before reporting exit (bounded by ``timeout_s``,
-        floored at the guest's output exit grace, and unbounded only when both
-        ``timeout_s`` and the guest default timeout are zero). While waiting,
+        stderr reach EOF before reporting exit (bounded by ``timeout_s`` and
+        floored at the guest's output exit grace). Through ``SandboxHandle``,
+        ``timeout_s=None`` uses ``default_timeout_s`` (120.0 s by default), and
+        ``SubstrateEnvClientRuntime.exec_async`` stops every call at
+        ``timeout_s + 5.0`` s (``RS-26``), so ``timeout_s=0`` does not wait
+        unboundedly here; use ``Env.start_process`` or ``Env.shell`` when you
+        need the guest default timeout or an unbounded wait. While waiting,
         the process keeps its concurrency slot and a background child holding
         stdout or stderr open delays return until it closes them or
         ``timeout_s`` expires; on timeout detach, ``timed_out`` stays ``False``

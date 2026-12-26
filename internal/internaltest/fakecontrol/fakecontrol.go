@@ -87,6 +87,8 @@ type Server struct {
 	templateDeletes, templateCreates int
 	// listCalls counts the ListActors calls.
 	listCalls int
+	// templateLists counts the ListActorTemplates calls.
+	templateLists int
 	// SuspendModes records the durability mode of each SuspendActor call.
 	SuspendModes []ateapipb.DurabilityMode
 	// created records every actor CreateActor accepted, for Created.
@@ -643,6 +645,13 @@ func (s *Server) ListCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.listCalls
+}
+
+// ListTemplateCalls returns how many ListActorTemplates calls the fake got.
+func (s *Server) ListTemplateCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.templateLists
 }
 
 // MutateActor applies f to the stored actor with the given name, for tests
@@ -1278,6 +1287,7 @@ func (s *Server) ListAtespaces(ctx context.Context, req *ateapipb.ListAtespacesR
 func (s *Server) ListActorTemplates(ctx context.Context, req *ateapipb.ListActorTemplatesRequest) (*ateapipb.ListActorTemplatesResponse, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.templateLists++
 	var all []*ateapipb.ActorTemplate
 	for _, t := range sortedValues(s.templates) {
 		if req.GetAtespace() != "" && t.GetMetadata().GetAtespace() != req.GetAtespace() {
