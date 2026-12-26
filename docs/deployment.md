@@ -544,6 +544,23 @@ templates (`<base>-<12 hex digits>`), then register the base again. Substrate's 
 `volumes`, is refused: the template has no durable volume, and a suspend of such an environment
 fails and leaves it `crashed`.
 
+To cap derived templates in each atespace, pass `--derived-templates-per-atespace=N` to
+`ate-env-api` (or `ate-env manifest --api-derived-templates-per-atespace=N`). The default `0` sets
+no limit and renders no flag; negative values fail at startup or manifest rendering. With a
+positive `N`, `CreateEnvironment`, `EnsureImageTemplate`, and `WarmImage` refuse to create a new
+derived template when the atespace already holds `N` or more derived templates without
+`delete_time`. The refusal returns `ResourceExhausted` with no `ate-env-start-failure` trailer,
+logs the refusal, and increments `ate_env_api_template_quota_refused_total{atespace}`. Existing
+templates and failed-template recreates still succeed, and lowering `N` deletes nothing. Each
+replica caches the `ListActorTemplates` count for 10 s per atespace and raises it for each new
+derived template it creates, so the cap is soft across concurrent creates and replicas. The
+existing atespace `editor` role already permits `ListActorTemplates` on that atespace. The refusal
+message mentions `--template-gc-idle`, which is planned in
+[template-gc.md](./plans/ate-env-api/template-gc.md) and has not shipped yet; until then, delete
+unused templates with `kubectl-ate delete actor-template`. In the Python fleet,
+`SubstrateBackendDriver` still makes 4 create attempts on `RESOURCE_EXHAUSTED` and raises a
+retryable `SandboxStartError` until PR 7 of that plan ships.
+
 Layers must be self-contained: the `1.37-musl` busybox is static, while the glibc build fails
 on images with an older libc. The runnable version is
 [`examples/runtime-layers/demo.sh`](../examples/runtime-layers/demo.sh).

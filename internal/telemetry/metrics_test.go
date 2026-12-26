@@ -154,7 +154,7 @@ func TestMetricsLabelsMatchDefinitions(t *testing.T) {
 			t.Errorf("%s labels = %v, want %v", d.Name, labels, want)
 		}
 		for _, l := range labels {
-			if slices.Contains([]string{"env_id", "id", "actor", "instance", "image", "run_id", "path"}, l) {
+			if slices.Contains([]string{"env_id", "id", "actor", "instance", "image", "run_id", "path", "template"}, l) {
 				t.Errorf("%s has unbounded label %q", d.Name, l)
 			}
 		}
@@ -259,6 +259,14 @@ func TestObserveHelpers(t *testing.T) {
 	if got := counterValue(t, m, MetricCreateToReadySeconds, map[string]string{"atespace": "ate-env", "status": "ok"}); got != 1 {
 		t.Errorf("create_to_ready{ok} count = %v, want 1", got)
 	}
+	m.InitAtespace("ate-env")
+	if got := counterValue(t, m, MetricTemplateQuotaRefused, map[string]string{"atespace": "ate-env"}); got != 0 {
+		t.Errorf("template_quota_refused{ate-env} before count = %v, want a pre-initialized 0", got)
+	}
+	m.CountTemplateQuotaRefused("ate-env")
+	if got := counterValue(t, m, MetricTemplateQuotaRefused, map[string]string{"atespace": "ate-env"}); got != 1 {
+		t.Errorf("template_quota_refused{ate-env} count = %v, want 1", got)
+	}
 }
 
 // A nil *Metrics is the disabled state: every method is safe and does nothing.
@@ -268,6 +276,7 @@ func TestNilMetrics(t *testing.T) {
 	m.InitAtespace("a")
 	m.ObserveWakeWait(WakeOutcomeError, time.Second)
 	m.ObserveCreateToReady("a", ReadyStatusOK, time.Second)
+	m.CountTemplateQuotaRefused("a")
 	m.SetEnvironmentSource(nil)
 	m.observeRequest("/x", nil, time.Second)
 }
