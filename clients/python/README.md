@@ -778,7 +778,7 @@ All failures raise subclasses of `ate_env_rl.EnvError`:
 | `FailedPreconditionError` | `FAILED_PRECONDITION` | stdin not opened or already closed |
 | `ProcessExitedError` | `FAILED_PRECONDITION` | signal or stdin write to a process that has exited (subclass of `FailedPreconditionError`) |
 | `ProcessLostError` | `NOT_FOUND` | `shell()`, `wait()` or `SandboxHandle.exec` followed a process the guest no longer has (`.process_id`, `.received` output bytes); subclass of `NotFoundError` and `InfrastructureError`, retryable on a fresh environment |
-| `SandboxStartError` | any, with the `ate-env-start-failure` trailer | the environment cannot start: it crashed while waking (`.reason == "crashed"`, `FAILED_PRECONDITION`) or no worker had room for it (`"no-capacity"`, `RESOURCE_EXHAUSTED`); retryable, on a fresh environment. On a Substrate `SandboxHandle`, crashed guest calls raise `SandboxLostError` instead |
+| `SandboxStartError` | any, with the `ate-env-start-failure` trailer (or fleet create failure) | the environment cannot start: it crashed while waking (`.reason == "crashed"`, `FAILED_PRECONDITION`) or no worker had room for it (`"no-capacity"`, `RESOURCE_EXHAUSTED`); retryable, on a fresh environment. On a Substrate `SandboxHandle`, crashed guest calls raise `SandboxLostError` instead. `SubstrateBackendDriver` also raises it on failed creates (`retryable=False` for unmarked `RESOURCE_EXHAUSTED` and `gc=failed` refusals; see below) |
 | `SandboxLostError` | subclass of `SandboxUnavailableError` | a handle's sandbox is confirmed crashed, deleted, unreachable, replaced, or restarted (`.reason`, `.crash_reason`, `.status`); retryable on a fresh sandbox |
 | `RpcError` | anything else | transport failures, `ALREADY_EXISTS`, actor still waking, … (`.code` holds the status) |
 
@@ -790,6 +790,66 @@ try:
 except NotFoundError:
     data = None
 ```
+
+#### Derived-template quota and GC errors in the fleet
+
+On `SubstrateBackendDriver` (used by `SandboxFleet` and `AsyncSandboxFleet`), `CreateEnvironment`
+errors from derived-template quotas and template deletion behave as follows:
+
+- **Quota refusal (`RESOURCE_EXHAUSTED` without `ate-env-start-failure`, `FL-111`):**
+  `Client.create` raises `RpcError` with code `RESOURCE_EXHAUSTED`. On any unmarked
+  `RpcError(RESOURCE_EXHAUSTED)` (including `--derived-templates-per-atespace` refusals), `acquire`
+  stops on that attempt with no retry or sleep, records one `wire_claim` error sample, keeps the
+  server message, and raises `SandboxStartError` with `retryable=False`, `reason=None`, and
+  `__cause__` set to the `RpcError`. `warm_pool` (`setup`, `warm_images`, `warm_image`,
+  `set_pool_replicas`) stops starting queued creates in that call, releases reservations for
+  uncreated replicas, and raises `SandboxStartError` with `retryable=False` (preferred over any
+  concurrent retryable `SandboxStartError` in the same call). Sibling actors already created are
+  owned and pooled once `suspend()` succeeds (in the background for `wait=False`), or deleted on a
+  failed `suspend()`, teardown, or drain. `classify_fault`
+  records `(tier1_before_episode, other)`. Errors carrying the `ate-env-start-failure` trailer
+  (`no-capacity` or `crashed`) arrive as `SandboxStartError` and stay retryable.
+- **Template being deleted (`UNAVAILABLE`, `FL-112`):** When a derived template has `delete_time`
+  set (`TG-8`) or a fresh `gc=deleting` mark (with template GC records enabled, `TG-18`, `TG-44`),
+  `ate-env-api` waits up to 30 s per call and returns
+  `UNAVAILABLE` (`derived template "<name>" is being deleted; try again`). `Client.create` sends no
+  per-call gRPC deadline. `acquire` retries `UNAVAILABLE` across up to 4 attempts with 0.05 s,
+  0.10 s, and 0.15 s backoff between attempts, so one `acquire` can wait across four 30 s server
+  waits (about 2 minutes, 120.3 s plus RPC overhead). The default `acquire_timeout_s` (180 s) covers
+  all 4 waits. A later succeeding attempt returns the sandbox. After 4 failures, `acquire` raises
+  `SandboxStartError` (`retryable=True`, server message preserved, `__cause__` set to the last
+  `RpcError`), which `classify_fault`, `ate_env_client_faults_total` (`operation="acquire"`),
+  `acquire` span attributes, and `RunReport.fault_classification` record as
+  `(tier1_before_episode, transport_error)` against `infra_fault_rate`. A shorter positive
+  `timeout_s` (or `FleetConfig.acquire_timeout_s`; `timeout_s=0` falls back to `acquire_timeout_s`)
+  that expires during the driver's create loop cancels the call and raises `SandboxStartError`
+  caused by `asyncio.TimeoutError`, classified as `(tier1_before_episode, create_timeout)`. In
+  `warm_pool`,
+  each replica makes one `create` attempt (up to one 30 s server wait), logs a `WARNING` with the
+  server message, skips that replica without raising, and leaves the pool short.
+- **Failed template delete (`gc=failed` `FAILED_PRECONDITION`, `FL-113`):** When `CreateEnvironment`
+  returns `FailedPrecondition` matching
+  `derived template "<name>" could not be deleted after <N> tries; delete the template or its record
+  (ate-env-tmpl.<atespace>.<name>)` (DNS-1123 `<name>` and `<atespace>`, positive ASCII `<N>`,
+  `TG-45`), `acquire` and `warm_pool` stop without retrying, keep the server message (naming the
+  template and the ConfigMap record to delete) without the
+  `"ActorTemplate '...' invalid or does not exist"` prefix, and raise `SandboxStartError` with
+  `retryable=False` and `reason=None`. `warm_pool` also stops starting queued creates in that call,
+  prefers a non-retryable refusal over a concurrent retryable `SandboxStartError`, and owns and
+  pools any created sibling actors once `suspend()` succeeds (in the background for `wait=False`),
+  or deletes them on a failed `suspend()`, teardown, or drain. `classify_fault` records
+  `(tier1_before_episode, other)`. Store/feature refusals (`FL-37`, `FL-60`), missing templates,
+  and direct-name creates whose derived template is gone (`TG-44`) stay unchanged.
+
+`LookaheadWarmer` records a raised `SandboxStartError` in `WarmReport.errors` (or raises it when
+`fail_fast=True`) and keeps the image's previous target, so each later call tries again while the
+image remains in demand (and succeeds once quota or the template record clears). On a failed
+`acquire` inside `run()`, `SandboxFleet.run()` stores the `SandboxStartError` in the returned list,
+while `AsyncSandboxFleet.run()` re-raises it. Both record the fault in
+`fleet.report.fault_classification` and `infra_fault_rate` (`FL-114`). Under the warming strategies
+(`naive`, `sliding` (default), and `pipelined`), a `warm_pool` refusal tears down and raises
+`SandboxStartError` out of `SandboxFleet.run()` before `acquire` (discarding earlier windows'
+results) without recording the refusal in `fault_classification` or `infra_fault_rate`.
 
 ### Share one run id across a job's processes
 

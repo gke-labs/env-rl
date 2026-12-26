@@ -38,9 +38,7 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   for 10 s per atespace, coalesces concurrent cache misses per atespace, and raises the count for
   each new derived template it creates, so concurrent creates and other replicas can pass the limit
   within one window. The refusal message names `--template-gc-idle`, which ships in a later PR of
-  the template GC plan, and the Python fleet's `SubstrateBackendDriver` still makes 4 create
-  attempts on `RESOURCE_EXHAUSTED` and raises a retryable `SandboxStartError` until PR 7 of that
-  plan (docs/plans/ate-env-api/template-gc.md, `TG-1` to `TG-7`, #44).
+  the template GC plan (docs/plans/ate-env-api/template-gc.md, `TG-1` to `TG-7`, #44).
 - `ate-env-api`: register the unlabeled Prometheus counter
   `ate_env_api_template_last_use_write_failed_total` (stays 0 while template GC is off), alongside
   internal template GC record storage (`envstore.TemplateStore`), epoch handling, adoption, orphan
@@ -709,6 +707,31 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- `clients/python`: `SubstrateBackendDriver` (used by `SandboxFleet` and `AsyncSandboxFleet`) now
+  stops retrying `CreateEnvironment` on any unmarked `RpcError` with code `RESOURCE_EXHAUSTED`
+  (including `--derived-templates-per-atespace` quota refusals) and raises `SandboxStartError` with
+  `retryable=False`, keeping the server message and `__cause__` and recording one `wire_claim` error
+  sample on `acquire`. Previously `acquire` made 4 attempts and raised a retryable
+  `SandboxStartError`, and `warm_pool` logged and skipped each replica. `warm_pool` now stops
+  starting queued creates in that call, prefers a non-retryable `SandboxStartError` over any
+  concurrent retryable one in the same call, owns and pools any already-created sibling actors once
+  `suspend()` succeeds (in the background for `wait=False`, or deletes them on a failed
+  `suspend()`, teardown, or drain), and raises `SandboxStartError` with `retryable=False`. Under
+  `naive`, `sliding` (default), and `pipelined`, a `warm_pool` refusal tears down and raises out of
+  `SandboxFleet.run()` before `acquire` (discarding earlier windows' results) without counting in
+  `fault_classification`. On a `gc=failed` `FailedPreconditionError` (`TG-45`, matching DNS-1123
+  `<name>` and `<atespace>` and positive ASCII `<N>`), `acquire` and `warm_pool` now keep the server
+  message (naming the template and `ate-env-tmpl.<atespace>.<name>` record) instead of prefixing
+  `"ActorTemplate '...' invalid or does not exist"`, raise `SandboxStartError` with
+  `retryable=False`, and stop queued warm creates in that call (checked before the store/feature
+  check so template or atespace names containing `labels` stay non-retryable). Both classify as
+  `(tier1_before_episode, other)` under `AC-26`. Start failures carrying `ate-env-start-failure`,
+  store/feature refusals, missing-template and `TG-44` direct-name-gone errors, and `UNAVAILABLE`
+  handling stay unchanged: `acquire` retries `UNAVAILABLE` across up to 4 attempts (up to four 30 s
+  server waits, about 2 minutes, within `timeout_s`, default 180 s) and records 4 failures as
+  `(tier1_before_episode, transport_error)` against `infra_fault_rate`, while `warm_pool` logs and
+  skips after one attempt per replica. `clients/python/README.md` and `docs/deployment.md` document
+  this behavior (docs/plans/ate-env-api/template-gc.md PR 7, `FL-111` to `FL-114`, #44).
 - `ate_env_openhands.AteEnvWorkspace` mints the port capability of the event WebSocket with
   `MintPortCapability` when `GetServerInfo` lists `port_capability_mint`, for each bearer token
   source (static, named or OIDC token) and for `SUBSTRATE_ENV_TLS_CLIENT_CERT` without a bearer
