@@ -262,6 +262,9 @@ func main() {
 		environmentStore  = flag.String("environment-store", "", "where ate-env-api keeps the labels and the deadline of an environment, which Substrate has no field for: empty (the default) keeps none and makes no call to Kubernetes; \"configmaps\" keeps one ConfigMap for each such environment in the namespace of ate-env-api, which needs the Role that ate-env manifest --environment-metadata prints")
 		storeQPS          = flag.Float64("environment-store-qps", defaultEnvironmentStoreQPS, "with --environment-store=configmaps, the most requests per second this process sends to the Kubernetes API over time; a negative value sets no limit in the client and leaves the limit to the API server (API Priority and Fairness). client-go's own default, 5, is for a command-line tool: at that rate the object deletes of a fleet teardown wait inside DeleteEnvironment")
 		storeBurst        = flag.Int("environment-store-burst", defaultEnvironmentStoreBurst, "with --environment-store=configmaps, how many requests to the Kubernetes API this process can send at once before --environment-store-qps applies")
+		templateGCIdle    = flag.Duration("template-gc-idle", 0, "delete unused derived ActorTemplates whose effective last use is older than this duration, sweeping every 5m with ±10% jitter. 0 (the default) turns the sweep off. A non-zero value must be at least 1h and needs --environment-store=configmaps. The Substrate token needs global ListActorTemplates and ListTags permissions (global viewer) and DeleteActorTemplate in each swept atespace (atespace editor). Keep node clocks within 30 s across replicas and run the same sweep flags on all replicas. Limits: docs/security/threat-model.md")
+		templateGCFailed  = flag.Duration("template-gc-failed-idle", apiservice.DefaultTemplateGCFailedIdle, "with --template-gc-idle, idle threshold for derived ActorTemplates whose golden snapshot failed or is still baking (also requiring create_time older than this duration). Must be at least 20m when --template-gc-idle is set. Ignored when --template-gc-idle is 0")
+		templateGCDryRun  = flag.Bool("template-gc-dry-run", false, "with --template-gc-idle, log and count each derived ActorTemplate the sweep would delete (dry_run=\"true\"), clear its marks, and delete no template and no record. Ignored when --template-gc-idle is 0")
 		environmentsTTL   = flag.Duration("metrics-environments-ttl", telemetry.DefaultEnvironmentsCacheTTL, "how long ate_env_api_environments serves one read of the control plane (a ListActors per atespace) before a scrape reads it again")
 		routerPoolSize    = flag.Int("router-pool-size", 0, "number of persistent round_robin gRPC connections pooled to the atenet router; 0 opens one connection per guest call (defaults to ATE_ENV_ROUTER_POOL_SIZE when the flag is not set)")
 		reactiveWake      = flag.Bool("reactive-wake", false, "skip the pre-flight ensureAwake probe for environments cached as awake (defaults to ATE_ENV_REACTIVE_WAKE when the flag is not set); on an environment suspended outside this server, idempotent calls and StartProcess to a guest with start-request-id wake and retry, while SignalProcess and StartProcess to an older guest evict the cache entry and return Unavailable (except StartProcess on pre-guest AssignWorker prerequisite errors, which wake and retry)")
@@ -282,6 +285,9 @@ func main() {
 	// Before the first call to the control plane: a wrong flag value must
 	// not wait for Substrate to fail.
 	if err := checkEnvironmentStoreFlags(*environmentStore, *storeQPS, *storeBurst); err != nil {
+		log.Fatal(err)
+	}
+	if err := checkTemplateGCFlags(*environmentStore, *templateGCIdle, *templateGCFailed); err != nil {
 		log.Fatal(err)
 	}
 	err := checkListenerFlags(*listen, *tlsCertFile, *tlsKeyFile, *tlsClientCAFile, *authTokenFile, *authTokensFile, *oidcConfigFile, *insecurePlaintext, *insecureNoAuth)
@@ -563,16 +569,18 @@ func main() {
 	ctx, stop := shutdownContext(sigs, exitOnSignal)
 	defer stop()
 
-	// The store starts before the listener, thus no request sees a server
+	// The stores start before the listener, thus no request sees a server
 	// whose store is not ready.
 	if *environmentStore == environmentStoreConfigMaps {
-		store, err := newEnvironmentStore(ctx, *storeQPS, *storeBurst)
+		maps, namespace, err := newEnvironmentStoreClient(*storeQPS, *storeBurst)
 		if err != nil {
 			exitErr = fmt.Errorf("--environment-store: %w", err)
 			return
 		}
-		apisvc.Store = store
-		go envstore.RunSweep(ctx, apisvc.Sweep)
+		if err := startEnvironmentStores(ctx, maps, namespace, apisvc, *templateGCIdle, *templateGCFailed, *templateGCDryRun); err != nil {
+			exitErr = err
+			return
+		}
 	}
 
 	// A metrics server that stops with an error stops the API server too.
@@ -669,9 +677,9 @@ const shutdownDrainTimeout = 20 * time.Second
 // hijacked connection, such as a WebSocket through the port proxy: it stays
 // open during the wait and ends when the process exits.
 //
-// In main, ctx also stops the informer and the sweep of the environment
-// store, as it did before. A request that drains reads a cache of the store
-// that gets no more updates.
+// In main, ctx also stops the informers and sweeps of the environment store
+// and, when --template-gc-idle is set, the template store. A request that
+// drains reads caches of those stores that get no more updates.
 //
 // serveAndDrain returns after the shutdown is complete, so main does not
 // exit while requests drain. A shutdown is not an error.
@@ -794,6 +802,25 @@ func checkEnvironmentStoreFlags(store string, qps float64, burst int) error {
 	return nil
 }
 
+// checkTemplateGCFlags checks the template GC flags before the server dials
+// the control plane (TG-36, TG-37, TG-43). When idle is zero, failedIdle is
+// ignored so operators can turn the sweep off by setting --template-gc-idle=0.
+func checkTemplateGCFlags(store string, idle, failedIdle time.Duration) error {
+	if idle == 0 {
+		return nil
+	}
+	if idle < apiservice.MinTemplateGCIdle {
+		return fmt.Errorf("--template-gc-idle %s: want 0 or at least %s", idle, apiservice.MinTemplateGCIdle)
+	}
+	if store != environmentStoreConfigMaps {
+		return fmt.Errorf("--template-gc-idle needs --environment-store=%s", environmentStoreConfigMaps)
+	}
+	if failedIdle < apiservice.MinTemplateGCFailedIdle {
+		return fmt.Errorf("--template-gc-failed-idle %s: want at least %s when --template-gc-idle is set", failedIdle, apiservice.MinTemplateGCFailedIdle)
+	}
+	return nil
+}
+
 // environmentStoreClientConfig returns config with the rate limit of the
 // environment store. A negative qps sets no limit in the client; the API
 // server's own limit (API Priority and Fairness) then is the only one.
@@ -808,12 +835,10 @@ func environmentStoreClientConfig(config *rest.Config, qps float64, burst int) *
 	return c
 }
 
-// newEnvironmentStore returns the store on the ConfigMaps of the namespace
-// ate-env-api runs in, with its informer started. The namespace is
-// POD_NAMESPACE, else the ServiceAccount namespace file. A first list that
-// does not succeed in envstore.SyncTimeout is an error: the process then
-// ends, and does not wait without a listener.
-func newEnvironmentStore(ctx context.Context, qps float64, burst int) (*envstore.Store, error) {
+// newEnvironmentStoreClient returns the ConfigMaps client and namespace that
+// ate-env-api runs in. The namespace is POD_NAMESPACE, else the ServiceAccount
+// namespace file.
+func newEnvironmentStoreClient(qps float64, burst int) (corev1client.ConfigMapInterface, string, error) {
 	namespace := strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
 	if namespace == "" {
 		if b, err := os.ReadFile(podNamespacePath); err == nil {
@@ -821,21 +846,49 @@ func newEnvironmentStore(ctx context.Context, qps float64, burst int) (*envstore
 		}
 	}
 	if namespace == "" {
-		return nil, errors.New("the namespace of ate-env-api is not known: set POD_NAMESPACE")
+		return nil, "", errors.New("the namespace of ate-env-api is not known: set POD_NAMESPACE")
 	}
 	config, err := rest.InClusterConfig()
 	if err != nil {
-		return nil, fmt.Errorf("the Kubernetes API of the cluster: %w", err)
+		return nil, "", fmt.Errorf("the Kubernetes API of the cluster: %w", err)
 	}
 	client, err := corev1client.NewForConfig(environmentStoreClientConfig(config, qps, burst))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	store := envstore.New(client.ConfigMaps(namespace), namespace)
+	return client.ConfigMaps(namespace), namespace, nil
+}
+
+// startEnvironmentStores starts the environment store and, when idle is
+// positive, the template store on the same ConfigMapInterface so both share
+// one rate limiter. A first list that does not succeed in envstore.SyncTimeout
+// returns an error before either sweep starts; canceling ctx stops all started
+// informers and sweeps.
+func startEnvironmentStores(ctx context.Context, maps corev1client.ConfigMapInterface, namespace string, apisvc *apiservice.Server, idle, failedIdle time.Duration, dryRun bool) error {
+	store := envstore.New(maps, namespace)
 	if err := store.Run(ctx, envstore.SyncTimeout); err != nil {
-		return nil, err
+		return fmt.Errorf("--environment-store: %w", err)
 	}
-	return store, nil
+	var templateStore *envstore.TemplateStore
+	if idle > 0 {
+		templateStore = envstore.NewTemplateStore(maps, namespace)
+		if err := templateStore.Run(ctx, envstore.SyncTimeout); err != nil {
+			return fmt.Errorf("--template-gc-idle: %w", err)
+		}
+	}
+	apisvc.Store = store
+	if templateStore != nil {
+		apisvc.TemplateStore = templateStore
+		apisvc.TemplateGCIdle = idle
+		apisvc.TemplateGCFailedIdle = failedIdle
+		apisvc.TemplateGCDryRun = dryRun
+		log.Printf("template GC enabled: idle=%s failed_idle=%s dry_run=%v", idle, failedIdle, dryRun)
+	}
+	go envstore.RunSweep(ctx, apisvc.Sweep)
+	if templateStore != nil {
+		go apisvc.RunTemplateGCSweep(ctx)
+	}
+	return nil
 }
 
 // grpcServerOptions returns the interceptor chain of the API's gRPC server.

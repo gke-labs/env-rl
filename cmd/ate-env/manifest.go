@@ -293,6 +293,14 @@ type manifestConfig struct {
 	// The server has no environment variable for it, and 0 is its default (no
 	// limit), so 0 needs no flag.
 	derivedTemplatesPerAtespace int
+	// templateGCIdle, templateGCFailedIdle, and templateGCDryRun are
+	// ate-env-api's --template-gc-idle, --template-gc-failed-idle, and
+	// --template-gc-dry-run flags, rendered only when templateGCIdle is
+	// positive (TG-38).
+	templateGCIdle          time.Duration
+	templateGCFailedIdle    time.Duration
+	templateGCFailedIdleSet bool
+	templateGCDryRun        bool
 	// environmentMetadata turns on ate-env-api's store for the labels and
 	// the deadline of an environment: the server flag, a Role and a
 	// RoleBinding on ConfigMaps in the namespace, and the Kubernetes API
@@ -566,6 +574,31 @@ func (c *manifestConfig) validateTelemetry() error {
 	}
 	if c.podMonitoring && c.metricsPort == 0 {
 		return errors.New("--pod-monitoring needs --metrics-port: there is no metrics port to scrape")
+	}
+	return nil
+}
+
+// validateTemplateGC checks the template GC flags of the API deployment
+// (TG-38).
+func (c *manifestConfig) validateTemplateGC(changed func(string) bool) error {
+	c.templateGCFailedIdleSet = changed("api-template-gc-failed-idle")
+	if c.templateGCIdle == 0 {
+		if c.templateGCFailedIdleSet {
+			return errors.New("--api-template-gc-failed-idle needs --api-template-gc-idle")
+		}
+		if c.templateGCDryRun {
+			return errors.New("--api-template-gc-dry-run needs --api-template-gc-idle")
+		}
+		return nil
+	}
+	if c.templateGCIdle < apiservice.MinTemplateGCIdle {
+		return fmt.Errorf("--api-template-gc-idle %s: want 0 or at least %s", c.templateGCIdle, apiservice.MinTemplateGCIdle)
+	}
+	if !c.environmentMetadata {
+		return errors.New("--api-template-gc-idle needs --environment-metadata")
+	}
+	if c.templateGCFailedIdle < apiservice.MinTemplateGCFailedIdle {
+		return fmt.Errorf("--api-template-gc-failed-idle %s: want at least %s when --api-template-gc-idle is set", c.templateGCFailedIdle, apiservice.MinTemplateGCFailedIdle)
 	}
 	return nil
 }
@@ -973,6 +1006,9 @@ ate-env manifest workerpool`,
 			if mCfg.derivedTemplatesPerAtespace < 0 {
 				return fmt.Errorf("--api-derived-templates-per-atespace %d: want 0 or more", mCfg.derivedTemplatesPerAtespace)
 			}
+			if err := mCfg.validateTemplateGC(cmd.Flags().Changed); err != nil {
+				return err
+			}
 			if _, err := hostcheck.New(mCfg.allowedHosts); err != nil {
 				return fmt.Errorf("--api-allowed-hosts: %w", err)
 			}
@@ -1056,6 +1092,9 @@ ate-env manifest workerpool`,
 	cmd.Flags().BoolVar(&mCfg.reactiveWake, "reactive-wake", false, "render ate-env-api's -reactive-wake: skip the wake probe before most guest calls to an environment that ate-env-api has cached as awake. After a suspend outside that ate-env-api replica, the first SignalProcess, or StartProcess to an older guest (except pre-guest AssignWorker prerequisite errors, which wake and retry), returns Unavailable. Unset leaves the choice to the server: ATE_ENV_REACTIVE_WAKE when set, else false. Limits: docs/security/threat-model.md")
 	cmd.Flags().DurationVar(&mCfg.wakeNoCapacityGrace, "wake-no-capacity-grace", 0, "render ate-env-api's -wake-no-capacity-grace: fail a guest call with ResourceExhausted (trailer ate-env-start-failure: no-capacity) once the router has said for this long that no worker has room for the environment, instead of waiting the whole wake budget. Set it on a pool where a full pool is a normal state, for example one actor per worker, and keep it shorter than the wake budget. Unset or 0 renders nothing, which leaves the server's default: keep waiting")
 	cmd.Flags().IntVar(&mCfg.derivedTemplatesPerAtespace, "api-derived-templates-per-atespace", 0, "render ate-env-api's --derived-templates-per-atespace: soft limit on derived ActorTemplates (without delete_time) per atespace before CreateEnvironment, EnsureImageTemplate or WarmImage refuses to create a new one with ResourceExhausted (no ate-env-start-failure trailer). Unset or 0 renders nothing, which leaves the server's default: no limit. Limits: docs/security/threat-model.md")
+	cmd.Flags().DurationVar(&mCfg.templateGCIdle, "api-template-gc-idle", 0, "render ate-env-api's --template-gc-idle: delete unused derived ActorTemplates whose effective last use is older than this duration (at least 1h). Needs --environment-metadata and adds no Kubernetes Role verb. The Substrate token needs global ListActorTemplates and ListTags permissions (global viewer) and DeleteActorTemplate in each swept atespace (atespace editor). Unset or 0 renders nothing, which leaves the sweep off. Limits: docs/security/threat-model.md")
+	cmd.Flags().DurationVar(&mCfg.templateGCFailedIdle, "api-template-gc-failed-idle", apiservice.DefaultTemplateGCFailedIdle, "render ate-env-api's --template-gc-failed-idle: idle threshold for failed and stuck derived ActorTemplates (at least 20m). Needs --api-template-gc-idle. Unset leaves the server's default, 1h")
+	cmd.Flags().BoolVar(&mCfg.templateGCDryRun, "api-template-gc-dry-run", false, "render ate-env-api's --template-gc-dry-run: log and count each derived ActorTemplate the sweep would delete, clear its marks, and delete no template and no record. Needs --api-template-gc-idle")
 	cmd.Flags().StringVar(&defaultEgressPolicyFile, "default-egress-policy-file", "", "local file with the default egress policy of ate-env-api, as the protobuf JSON of an EgressPolicy: the policy of each environment created without egress_policy. The manifest carries the file in a ConfigMap, mounts it into ate-env-api and passes it as --default-egress-policy-file; a changed file restarts the Deployment when the manifest is applied. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md")
 	cmd.Flags().BoolVar(&mCfg.environmentMetadata, "environment-metadata", false, "let ate-env-api keep the labels and the deadline of an environment, which Substrate has no field for, in one ConfigMap for each such environment in its namespace (--environment-store=configmaps). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md")
 	cmd.Flags().StringVar(&mCfg.portProxyAtespaces, "port-proxy-atespaces", "", "comma-separated atespaces whose environments ate-env-api's port proxy forwards to, or * for any (defaults to ate-env)")
@@ -2298,6 +2337,17 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 	if cfg.derivedTemplatesPerAtespace > 0 {
 		// Double dash matches TG-7; Go's flag package accepts both forms.
 		args = append(args, fmt.Sprintf("--derived-templates-per-atespace=%d", cfg.derivedTemplatesPerAtespace))
+	}
+	if cfg.templateGCIdle > 0 {
+		// Double dash matches TG-38 and the Flags table in template-gc.md;
+		// Go's flag package accepts both forms.
+		args = append(args, "--template-gc-idle="+cfg.templateGCIdle.String())
+		if cfg.templateGCFailedIdleSet {
+			args = append(args, "--template-gc-failed-idle="+cfg.templateGCFailedIdle.String())
+		}
+		if cfg.templateGCDryRun {
+			args = append(args, "--template-gc-dry-run")
+		}
 	}
 	ports := []corev1.ContainerPort{{ContainerPort: cfg.apiPort}}
 	var podAnnotations map[string]string
