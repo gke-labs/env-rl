@@ -477,8 +477,10 @@ const (
 // hold that lock, thus it can create an actor on the failed template between
 // the in-use check and the delete. When gc is non-nil, waitUID names the
 // template to wait on whenever wait is not recreateNoWait (or err is
-// errRecreateWaitMark), and a new same-uid gc=failed mark returns
-// FailedPrecondition (TG-20, TG-45).
+// errRecreateWaitMark), a new same-uid gc=failed mark returns
+// FailedPrecondition (TG-20, TG-45), and a new fresh same-uid gc=deleting mark
+// seen before a delete returns errRecreateWaitMark so the caller waits outside
+// lock.mu (TG-18).
 func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTemplateLock, atespace, base, name, image string, deleteDeadline time.Time, seenDeleting bool, gc *recreateGC) (deadline time.Time, wait recreateWait, waitUID string, err error) {
 	entryCtx, cancelEntry := ctx, func() {}
 	if seenDeleting {
@@ -545,6 +547,8 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 			}
 		} else if gc.marksFailed(atespace, name, uid) {
 			return deleteDeadline, recreateNoWait, "", errTemplateGCFailed(atespace, name)
+		} else if gc.marksDeleting(atespace, name, uid) {
+			return deleteDeadline, recreateNoWait, uid, errRecreateWaitMark
 		}
 	}
 
@@ -657,6 +661,11 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 		}
 		if gc.marksFailed(atespace, name, uid) {
 			return deadline, recreateNoWait, "", errTemplateGCFailed(atespace, name)
+		}
+		// A fresh same-uid gc=deleting mark that arrived after the pre-lock
+		// check: drop lock.mu and wait for the sweep (TG-18).
+		if gc.marksDeleting(atespace, name, uid) {
+			return deadline, recreateNoWait, uid, errRecreateWaitMark
 		}
 		// NotFound: the delete is done. Aborted: another delete, or the
 		// template reconciler, holds the template's lease; the uid

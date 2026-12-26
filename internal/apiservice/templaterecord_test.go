@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1355,6 +1356,47 @@ func TestTG12WarmImageWritesBeforeEachRound(t *testing.T) {
 			lock := h.srv.imageTemplates.get(tg8Atespace, tg8Derived)
 			if !lock.mu.TryLock() {
 				bt.Fatal("imageTemplateLock leaked after warmSelector conflict")
+			}
+			lock.mu.Unlock()
+		})
+	})
+	// A replacement with a compatible selector that matches fewer nodes would
+	// put more probes on each node than the budget sized from the first
+	// selector allows, so the round stops before starting probes.
+	t.Run("compatible_selector_change_on_replaced_template_aborts", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			h.ctrl.AddWorker(fakecontrol.Worker(tg8Atespace, "pool", "node-2", map[string]string{"workload": "default-env", "size": "small"}, 4))
+			h.ctrl.AddTemplate(makeTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage, false, 0))
+			h.wrap.onListWorkers = func(context.Context, *ateapipb.ListWorkersRequest) (*ateapipb.ListWorkersResponse, error, bool) {
+				u2 := makeTG8Derived(bt, h.ctrl, "u2", tg8RootfsImage, false, 0)
+				u2.WorkerSelector = &ateapipb.Selector{MatchLabels: map[string]string{"workload": "default-env", "size": "small"}}
+				h.ctrl.AddTemplate(u2)
+				return nil, nil, false
+			}
+			var creates atomic.Int32
+			h.wrap.onCreateActor = func(context.Context, int, *ateapipb.CreateActorRequest) (*ateapipb.Actor, error, bool) {
+				creates.Add(1)
+				return nil, nil, false
+			}
+			err := h.srv.WarmImage(&ateenvv1alpha.WarmImageRequest{
+				RootfsImage:   tg8RootfsImage,
+				ProbesPerNode: 2,
+				MaxRounds:     1,
+				RunId:         "r",
+			}, &tg8WarmStream{ctx: context.Background()})
+			if status.Code(err) != codes.Aborted {
+				bt.Fatalf("WarmImage = %v, want Aborted", err)
+			}
+			if n := creates.Load(); n != 0 {
+				bt.Errorf("CreateActor calls = %d, want 0", n)
+			}
+			if got := h.srv.WarmProbesInFlight(); got != 0 {
+				bt.Fatalf("WarmProbesInFlight = %d, want 0", got)
+			}
+			lock := h.srv.imageTemplates.get(tg8Atespace, tg8Derived)
+			if !lock.mu.TryLock() {
+				bt.Fatal("imageTemplateLock leaked after selector change")
 			}
 			lock.mu.Unlock()
 		})

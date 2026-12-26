@@ -71,6 +71,10 @@ const (
 	// indexAtespace indexes informer ConfigMaps by LabelAtespace so Match
 	// reads only the requested atespace instead of scanning every object.
 	indexAtespace = "atespace"
+	// envSelector is the label selector of the environment informer. It
+	// excludes template records, even one that also carries LabelAtespace
+	// (TG-13).
+	envSelector = LabelAtespace + ",!" + LabelTemplateAtespace
 
 	dataLabels         = "labels"
 	dataExpireTime     = "expire_time"
@@ -134,7 +138,7 @@ type Store struct {
 // client and the informer of each Kubernetes API group into ate-env-api.
 func New(maps corev1client.ConfigMapInterface, namespace string) *Store {
 	selected := func(o metav1.ListOptions) metav1.ListOptions {
-		o.LabelSelector = LabelAtespace
+		o.LabelSelector = envSelector
 		return o
 	}
 	lw := &cache.ListWatch{
@@ -154,13 +158,24 @@ func New(maps corev1client.ConfigMapInterface, namespace string) *Store {
 				if !ok {
 					return nil, nil
 				}
-				if space := cm.Labels[LabelAtespace]; space != "" {
+				if space := envAtespace(cm); space != "" {
 					return []string{space}, nil
 				}
 				return nil, nil
 			},
 		}),
 	}
+}
+
+// envAtespace returns the LabelAtespace value of an environment object, and
+// "" for an object without it or with LabelTemplateAtespace. The informer
+// selector already excludes template records; this is the second guard
+// before a read or a delete (TG-13).
+func envAtespace(cm *corev1.ConfigMap) string {
+	if _, tmpl := cm.Labels[LabelTemplateAtespace]; tmpl {
+		return ""
+	}
+	return cm.Labels[LabelAtespace]
 }
 
 // plainListWatch makes the informer start with a list and then watch. The
@@ -350,10 +365,11 @@ func (s *Store) Expired(now time.Time) []Record {
 	var out []Record
 	for _, obj := range s.informer.GetStore().List() {
 		cm := obj.(*corev1.ConfigMap)
-		if cm.Labels[LabelDeadline] != DeadlineSet {
+		atespace := envAtespace(cm)
+		if atespace == "" || cm.Labels[LabelDeadline] != DeadlineSet {
 			continue
 		}
-		r, err := decode(cm, cm.Labels[LabelAtespace], "")
+		r, err := decode(cm, atespace, "")
 		if err != nil || r.ExpireTime.IsZero() || r.ExpireTime.After(now) {
 			continue
 		}
@@ -500,10 +516,11 @@ func (s *Store) SweepOrphans(ctx context.Context, actors ActorUIDs, grace time.D
 	deleted := 0
 	for _, obj := range s.informer.GetStore().List() {
 		cm := obj.(*corev1.ConfigMap)
-		atespace := cm.Labels[LabelAtespace]
+		atespace := envAtespace(cm)
 		if atespace == "" || cm.CreationTimestamp.IsZero() || now.Sub(cm.CreationTimestamp.Time) < grace {
 			// Not an object of the store (the informer selects by the
-			// label; this is the second guard before a delete), or young.
+			// labels; this is the second guard before a delete, and it
+			// skips template records, TG-13), or young.
 			// An object with no create time has no age: the zero time
 			// would read as centuries, past each grace period. The API
 			// server gives each object a create time.

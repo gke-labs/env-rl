@@ -37,8 +37,9 @@ import (
 const (
 	// LabelTemplateAtespace is on each template record ConfigMap, holding the
 	// atespace of its derived template. TemplateStore's informer selects
-	// objects with this label. Store selects LabelAtespace instead, so the
-	// environment informer and Store.SweepOrphans never see template records
+	// objects with this label. Store selects LabelAtespace without this label,
+	// and Store.SweepOrphans, Expired, and Match skip an object carrying it,
+	// so the environment store never reads or deletes a template record
 	// (TG-13).
 	LabelTemplateAtespace = "ate-env.dev/template-atespace"
 
@@ -431,12 +432,18 @@ func (s *TemplateStore) nextEpochSeq() uint64 {
 	return seq
 }
 
-// setCachedEpoch records the outcome of the epoch operation started at seq,
+// setCachedEpoch records the outcome of the epoch operation ordered at seq,
 // ignoring older operations that finish after a newer one already updated the
-// cache.
+// cache. A read takes its seq before its RPC, and a write after its RPC
+// commits, so a read that overlaps a write (and may have observed the state
+// before it) never replaces the write's result. Heartbeat never moves backward
+// on one object, so a result for the cached object with an earlier heartbeat
+// is also ignored. The guard does not order results across a delete and
+// re-create of the epoch object, which only an operator does.
 func (s *TemplateStore) setCachedEpoch(seq uint64, ep TemplateEpoch, ok bool) {
 	s.epochMu.Lock()
-	if seq >= s.epochAppliedSeq {
+	older := ok && s.hasEpoch && ep.objectUID != "" && ep.objectUID == s.epoch.objectUID && ep.Heartbeat.Before(s.epoch.Heartbeat)
+	if seq >= s.epochAppliedSeq && !older {
 		s.epochAppliedSeq = seq
 		s.epoch = ep
 		s.hasEpoch = ok
@@ -494,7 +501,6 @@ func (s *TemplateStore) TouchEpoch(ctx context.Context, now time.Time) (Template
 		}
 		if !found {
 			cm := s.epochObject(now, now)
-			wseq := s.nextEpochSeq()
 			created, err := s.maps.Create(ctx, cm, metav1.CreateOptions{})
 			if apierrors.IsAlreadyExists(err) {
 				continue
@@ -506,7 +512,7 @@ func (s *TemplateStore) TouchEpoch(ctx context.Context, now time.Time) (Template
 			if err != nil {
 				return TemplateEpoch{}, err
 			}
-			s.setCachedEpoch(wseq, ep, true)
+			s.setCachedEpoch(s.nextEpochSeq(), ep, true)
 			return ep, nil
 		}
 		if existing.objectUID == "" || existing.resourceVersion == "" {
@@ -522,7 +528,6 @@ func (s *TemplateStore) TouchEpoch(ctx context.Context, now time.Time) (Template
 		cm := s.epochObject(enabledSince, now)
 		cm.UID = existing.objectUID
 		cm.ResourceVersion = existing.resourceVersion
-		wseq := s.nextEpochSeq()
 		updated, err := s.maps.Update(ctx, cm, metav1.UpdateOptions{})
 		if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
 			continue
@@ -534,7 +539,7 @@ func (s *TemplateStore) TouchEpoch(ctx context.Context, now time.Time) (Template
 		if err != nil {
 			return TemplateEpoch{}, err
 		}
-		s.setCachedEpoch(wseq, ep, true)
+		s.setCachedEpoch(s.nextEpochSeq(), ep, true)
 		return ep, nil
 	}
 	return TemplateEpoch{}, fmt.Errorf("%w: %s", ErrObjectChanged, TemplateEpochName)

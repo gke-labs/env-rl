@@ -240,8 +240,9 @@ func logTransientTemplateWaitErr(ctx context.Context, logged *bool, name string,
 }
 
 // errRecreateWaitMark tells ensureImageTemplate that recreateFailedImageTemplate
-// saw a replaced live template carrying a fresh gc=deleting mark for waitUID,
-// so the caller must drop lock.mu and wait outside the lock.
+// saw a fresh gc=deleting mark for waitUID (on a replaced live template, or a
+// new mark on the failed template itself before a delete), so the caller must
+// drop lock.mu and wait outside the lock.
 var errRecreateWaitMark = errors.New("apiservice: template marked deleting during recreate")
 
 // recreateGC carries template GC state into recreateFailedImageTemplate.
@@ -260,6 +261,20 @@ func (g *recreateGC) marksFailed(atespace, name, uid string) bool {
 	}
 	snap := snapshotMark(g.cfg, atespace, name, time.Now())
 	return snap.active && !snap.equal(g.seen) && snap.rec.UID == uid && snap.rec.GC == envstore.TemplateGCFailed
+}
+
+// marksDeleting reports whether the informer carries a fresh gc=deleting mark
+// for uid that was not already captured in g.seen, so a recreate never deletes
+// through a sweep's new mark (TG-18). A mark already in g.seen was disproved
+// or handled by an earlier API-server read and is ignored. Like marksFailed,
+// it reads only the informer, so a mark not yet delivered by the watch when
+// DeleteActorTemplate runs is not seen.
+func (g *recreateGC) marksDeleting(atespace, name, uid string) bool {
+	if g == nil || uid == "" {
+		return false
+	}
+	snap := snapshotMark(g.cfg, atespace, name, time.Now())
+	return snap.active && !snap.equal(g.seen) && snap.rec.UID == uid && snap.rec.GC == envstore.TemplateGCDeleting
 }
 
 type templateWaitOpts struct {
@@ -910,6 +925,12 @@ type templateUseResult struct {
 	fromAPI   bool
 	deleting  bool
 	recheck   bool
+	// waitUID and observedAt are set when the record check found the
+	// template replaced by another uid that already has delete_time: the
+	// wait follows that uid, and its 30 s deadline counts from observedAt
+	// (TG-8, TG-44).
+	waitUID    string
+	observedAt time.Time
 }
 
 // recordTemplateUse performs the post-lock record check and write-on-use for a
@@ -997,6 +1018,12 @@ func (s *Server) recordTemplateUse(
 			return templateUseResult{}, false, errTemplateNoUID(name)
 		}
 		if curUID != uid {
+			if templateDeleting(cur) {
+				// A replacement already being deleted: wait on it at most
+				// 30 s from now (or until an earlier shared deadline) instead
+				// of re-reading without a deadline (TG-8).
+				return templateUseResult{wait: true, deleting: true, waitUID: curUID, observedAt: time.Now()}, false, nil
+			}
 			return templateUseResult{recheck: true}, false, nil
 		}
 		if templateDeleting(cur) {
@@ -1177,7 +1204,14 @@ func (s *Server) waitAfterRecordUse(
 	deleteDeadline time.Time,
 	waitOrigin func() time.Time,
 ) (time.Time, templateMarkSnapshot, error) {
-	candidate := templateWaitDeadline(deleteDeadline, waitOrigin())
+	origin := waitOrigin()
+	if !res.observedAt.IsZero() && res.observedAt.Before(origin) {
+		origin = res.observedAt
+	}
+	if res.waitUID != "" {
+		uid = res.waitUID
+	}
+	candidate := templateWaitDeadline(deleteDeadline, origin)
 	wres, err := s.waitForTemplate(ctx, nil, atespace, name, candidate, &cfg, templateWaitOpts{
 		initialUID:          uid,
 		initialDeleting:     res.deleting,

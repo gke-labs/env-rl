@@ -165,7 +165,9 @@ Where the server writes on use, before any `CreateActor` on the template:
 
 - `ensureImageTemplate`, after the template settles. This covers `CreateEnvironment` with
   `rootfs_image`, `EnsureImageTemplate`, and `WarmImage`. `WarmImage` checks again before each round
-  of probes, because its rounds run after `release()`.
+  of probes, because its rounds run after `release()`. A round whose template now has another merged
+  worker selector returns `Aborted`, because the call sized its per-node probe budget for the first
+  selector.
 - `CreateEnvironment` that names a template directly, when the informer has a record for that name
   (thus a derived template the sweep tracks). A name without a record costs nothing. With a record,
   the path also obeys the mark and `delete_time` as the other uses do (TG-F, `TG-44`).

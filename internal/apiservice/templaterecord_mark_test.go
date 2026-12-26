@@ -232,6 +232,64 @@ func TestTG18UseWaitsForMarkedTemplate(t *testing.T) {
 		})
 	})
 
+	// A same-uid gc=deleting mark that appears after the pre-lock check (here
+	// during the recreate's own read of the failed template) stops the
+	// recreate before its delete: the use drops lock.mu and waits.
+	t.Run("mark_during_recreate_read_waits_without_delete", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			now := time.Now()
+			h.ctrl.AddTemplate(makeTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage, false, time.Hour))
+			h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", now.Add(-2*time.Hour), "", time.Time{}, 0))
+			h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
+			lock := h.srv.imageTemplates.get(tg8Atespace, tg8Derived)
+			var once sync.Once
+			h.wrap.onGetTemplate = func(context.Context, int, *ateapipb.GetActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+				if lock.mu.TryRLock() {
+					lock.mu.RUnlock()
+					return nil, nil, false
+				}
+				// lock.mu is held for writing: this is the recreate's read.
+				once.Do(func() {
+					h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", now.Add(-2*time.Hour), envstore.TemplateGCDeleting, time.Now(), 0))
+					h.waitInformer(bt, tg8Atespace, tg8Derived, func(r envstore.TemplateRecord, ok bool, _ error) bool {
+						return ok && r.GC == envstore.TemplateGCDeleting
+					})
+				})
+				return nil, nil, false
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := h.srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{
+					Id: "env-1", RootfsImage: tg8RootfsImage,
+				})
+				done <- err
+			}()
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			select {
+			case err := <-done:
+				bt.Fatalf("returned while marked: %v (deletes=%d)", err, h.wrap.deleteTemplates)
+			default:
+			}
+			if h.wrap.deleteTemplates != 0 || len(h.wrap.actors()) != 0 {
+				bt.Fatalf("recreate deleted through a fresh mark: deletes=%d actors=%d", h.wrap.deleteTemplates, len(h.wrap.actors()))
+			}
+			if !lock.mu.TryRLock() {
+				bt.Fatal("imageTemplateLock held during the mark wait")
+			}
+			lock.mu.RUnlock()
+			h.ctrl.RemoveTemplate(tg8Atespace, tg8Derived)
+			if err := <-done; err != nil {
+				bt.Fatal(err)
+			}
+			if h.wrap.deleteTemplates != 0 || len(h.wrap.actors()) != 1 {
+				bt.Fatalf("deletes=%d actors=%d, want 0/1", h.wrap.deleteTemplates, len(h.wrap.actors()))
+			}
+		})
+	})
+
 	t.Run("transient_record_read_error_and_hung_read_retry", func(t *testing.T) {
 		synctest.Test(t, func(bt *testing.T) {
 			h := newTG4Harness(bt, false)
@@ -1366,6 +1424,66 @@ func TestTG44DirectNameWaitsForDeleteTime(t *testing.T) {
 	})
 }
 
+// TestTG8ReplacementDeletingKeepsDeadline checks TG-8 and TG-44: when the
+// record check confirms that the live template was replaced by another uid
+// that already has delete_time, the use waits on that uid at most 30 s
+// from that observation, so a stalled later read returns Unavailable
+// at 30 s instead of running until the caller's deadline.
+func TestTG8ReplacementDeletingKeepsDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  *ateenvv1alpha.CreateEnvironmentRequest
+	}{
+		{"image", &ateenvv1alpha.CreateEnvironmentRequest{Id: "env-1", RootfsImage: tg8RootfsImage}},
+		{"direct_name", &ateenvv1alpha.CreateEnvironmentRequest{Id: "env-1", Template: &ateenvv1alpha.Template{Name: tg8Derived}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(bt *testing.T) {
+				h := newTG4Harness(bt, false)
+				now := time.Now()
+				h.ctrl.AddTemplate(makeTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage, false, 0))
+				// An old record of an earlier uid makes the record check
+				// confirm the live uid with a second template read.
+				h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u0", now.Add(-2*time.Hour), "", time.Time{}, 0))
+				h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
+				var (
+					mu    sync.Mutex
+					reads int
+				)
+				h.wrap.onGetTemplate = func(ctx context.Context, _ int, req *ateapipb.GetActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+					mu.Lock()
+					reads++
+					n := reads
+					mu.Unlock()
+					switch n {
+					case 1:
+						// Serve live u1, then replace it with u2 already deleting.
+						out, err := h.wrap.ControlClient.GetActorTemplate(ctx, req)
+						h.ctrl.AddTemplate(makeTG8Derived(bt, h.ctrl, "u2", tg8RootfsImage, true, 0))
+						return out, err, true
+					case 2:
+						return nil, nil, false
+					default:
+						<-ctx.Done()
+						return nil, ctx.Err(), true
+					}
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer cancel()
+				start := time.Now()
+				_, err := h.srv.CreateEnvironment(ctx, tc.req)
+				assertTG8DeletingErr(bt, err)
+				if elapsed := time.Since(start); elapsed > templateRecreateTimeout {
+					bt.Errorf("elapsed = %s, want at most %s", elapsed, templateRecreateTimeout)
+				}
+				if actors := h.wrap.actors(); len(actors) != 0 {
+					bt.Fatalf("actors = %+v, want none", actors)
+				}
+			})
+		})
+	}
+}
+
 // TestTG44DirectNameGoneReturnsFailedPrecondition checks TG-44: when a tracked
 // direct-name template is gone initially or after waiting on delete_time or
 // gc=deleting, CreateEnvironment returns FailedPrecondition naming the
@@ -2201,6 +2319,51 @@ func TestTemplateGCInterleavingsAndRecreate(t *testing.T) {
 			assertTG4FailedErr(bt, err)
 			if h.wrap.deleteTemplates != 1 || time.Since(start) >= templateRecreatePoll {
 				bt.Fatalf("deletes=%d elapsed=%s, want 1 and immediate stop", h.wrap.deleteTemplates, time.Since(start))
+			}
+		})
+	})
+
+	// TG-18: a fresh same-uid gc=deleting mark that arrives between delete
+	// retries stops the loop before the next delete; the use waits outside
+	// lock.mu.
+	t.Run("recreate_retry_loop_waits_on_new_deleting_mark", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			now := time.Now()
+			h.ctrl.AddTemplate(makeTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage, false, time.Hour))
+			var once sync.Once
+			h.wrap.onDeleteTmpl = func(context.Context, *ateapipb.DeleteActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+				once.Do(func() {
+					h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", now.Add(-2*time.Hour), envstore.TemplateGCDeleting, time.Now(), 0))
+					h.waitInformer(bt, tg8Atespace, tg8Derived, func(r envstore.TemplateRecord, ok bool, _ error) bool {
+						return ok && r.GC == envstore.TemplateGCDeleting
+					})
+				})
+				return nil, status.Error(codes.Aborted, "lease held"), true
+			}
+			done := make(chan error, 1)
+			go func() {
+				_, err := h.srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{
+					Id: "env-1", RootfsImage: tg8RootfsImage,
+				})
+				done <- err
+			}()
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			select {
+			case err := <-done:
+				bt.Fatalf("returned while marked: %v (deletes=%d)", err, h.wrap.deleteTemplates)
+			default:
+			}
+			if h.wrap.deleteTemplates != 1 || len(h.wrap.actors()) != 0 {
+				bt.Fatalf("deletes=%d actors=%d, want 1/0 while marked", h.wrap.deleteTemplates, len(h.wrap.actors()))
+			}
+			h.ctrl.RemoveTemplate(tg8Atespace, tg8Derived)
+			if err := <-done; err != nil {
+				bt.Fatal(err)
+			}
+			if h.wrap.deleteTemplates != 1 || len(h.wrap.actors()) != 1 {
+				bt.Fatalf("deletes=%d actors=%d, want 1/1", h.wrap.deleteTemplates, len(h.wrap.actors()))
 			}
 		})
 	})

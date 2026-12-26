@@ -326,8 +326,11 @@ func parseWarmOptions(req *ateenvv1alpha.WarmImageRequest, maxPerNode int) (warm
 // valid resource name; FailedPrecondition when the base template is missing, the
 // selector contradicts the template's, no active worker matches it, or (with
 // TemplateGCIdle positive) the template's record is marked gc=failed for its
-// uid; Unavailable when the initial template check (or, with TemplateGCIdle
-// positive, a per-round check) finds delete_time or a fresh gc=deleting mark
+// uid; Aborted when TemplateGCIdle is positive and a round's template check
+// finds a merged worker selector other than the one the probe budget was
+// sized for (no probe is created for that round); Unavailable when the
+// initial template check (or, with TemplateGCIdle positive, a per-round
+// check) finds delete_time or a fresh gc=deleting mark
 // still set after templateRecreateTimeout, or when a required template record
 // write fails on a missing, other-uid, marked, or older-than-T/4 record, a
 // post-conflict re-read fails, the template record is invalid, or the template
@@ -446,10 +449,20 @@ func (s *Server) WarmImage(req *ateenvv1alpha.WarmImageRequest, stream grpc.Serv
 				slots.release(width)
 				return err
 			}
-			if _, err := warmSelector(roundTmpl.GetWorkerSelector().GetMatchLabels(), req.GetWorkerSelector()); err != nil {
+			roundSelector, err := warmSelector(roundTmpl.GetWorkerSelector().GetMatchLabels(), req.GetWorkerSelector())
+			if err != nil {
 				rel()
 				slots.release(width)
 				return err
+			}
+			// The node count, width, and slots were sized for selector. A
+			// template replaced since then with another selector could put
+			// more probes on each of its nodes than the per-node cap allows,
+			// so the call stops before starting probes.
+			if got := selectorKey(roundSelector); got != key {
+				rel()
+				slots.release(width)
+				return status.Errorf(codes.Aborted, "the worker selector of template %q changed during WarmImage (from %q to %q); try again", roundName, key, got)
 			}
 			capDeadline = checkedAt.Add(templateUseCap)
 			if err := checkTemplateUseCap(ctx, roundName, capDeadline); err != nil {

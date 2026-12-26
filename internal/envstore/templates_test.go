@@ -48,6 +48,15 @@ func (m *listHookMaps) List(ctx context.Context, opts metav1.ListOptions) (*core
 	return m.onList(ctx, opts)
 }
 
+type createHookMaps struct {
+	corev1client.ConfigMapInterface
+	onCreate func(context.Context, *corev1.ConfigMap, metav1.CreateOptions) (*corev1.ConfigMap, error)
+}
+
+func (m *createHookMaps) Create(ctx context.Context, cm *corev1.ConfigMap, opts metav1.CreateOptions) (*corev1.ConfigMap, error) {
+	return m.onCreate(ctx, cm, opts)
+}
+
 type recordedDelete struct {
 	name string
 	opts metav1.DeleteOptions
@@ -700,6 +709,27 @@ func TestTG13OrphanSweepIgnoresTemplateRecords(t *testing.T) {
 	if n, err := tmplStore.SweepOrphans(ctx, map[string]map[string]string{"team": {"tmpl-live": "tmpl-uid-live"}}, now); n != 0 || err != nil {
 		t.Fatalf("SweepOrphans with dual-labeled object = (%d, %v), want (0, nil)", n, err)
 	}
+
+	// The environment store neither reads nor deletes the dual-labeled
+	// record, even when its informer holds a copy (a watch that ignores the
+	// selector): the sweep and reads guard on LabelTemplateAtespace before
+	// decoding.
+	createdDual, err := mapsClient.Get(ctx, dual.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := envStore.informer.GetStore().Add(createdDual); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := envStore.SweepOrphans(ctx, actorsOf(map[string]map[string]string{"team": {"env-live": "actor-live"}}), OrphanGrace, now); n != 0 || err != nil {
+		t.Fatalf("envStore.SweepOrphans with dual-labeled object = (%d, %v), want (0, nil)", n, err)
+	}
+	if _, err := mapsClient.Get(ctx, dual.Name, metav1.GetOptions{}); err != nil {
+		t.Fatalf("envStore.SweepOrphans deleted the dual-labeled template record: %v", err)
+	}
+	if matched := envStore.Match("team", nil); len(matched) != 1 {
+		t.Errorf("envStore.Match with dual-labeled object = %+v, want only env-live", matched)
+	}
 }
 
 func TestTemplateStoreEpoch(t *testing.T) {
@@ -902,6 +932,60 @@ func TestTemplateStoreEpoch(t *testing.T) {
 		}
 		if cached, ok := s.CachedEpoch(); !ok || !cached.EnabledSince.Equal(t1) {
 			t.Fatalf("CachedEpoch = (%+v, %v), want newer %s", cached, ok, t1)
+		}
+	})
+
+	// A ReadEpoch that starts after TouchEpoch sent its create and observes
+	// absence before the create commits must not leave the cache empty, or
+	// TG-14 could refuse a young effective use during an outage.
+	t.Run("read_overlapping_create_does_not_clear_cache", func(t *testing.T) {
+		client := fake.NewSimpleClientset()
+		installStrictConfigMaps(client)
+		base := client.CoreV1().ConfigMaps(testNamespace)
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		hook := &createHookMaps{
+			ConfigMapInterface: base,
+			onCreate: func(ctx context.Context, cm *corev1.ConfigMap, opts metav1.CreateOptions) (*corev1.ConfigMap, error) {
+				close(entered)
+				<-release
+				return base.Create(ctx, cm, opts)
+			},
+		}
+		s := NewTemplateStore(hook, testNamespace)
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.TouchEpoch(ctx, t0)
+			done <- err
+		}()
+		<-entered
+		if _, ok, err := s.ReadEpoch(ctx); ok || err != nil {
+			t.Fatalf("ReadEpoch before create commits = (%v, %v), want (false, nil)", ok, err)
+		}
+		close(release)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if cached, ok := s.CachedEpoch(); !ok || !cached.EnabledSince.Equal(t0) {
+			t.Fatalf("CachedEpoch after overlapping read = (%+v, %v), want %s", cached, ok, t0)
+		}
+	})
+
+	// A late result with an older heartbeat for the cached object never
+	// replaces a newer one.
+	t.Run("older_heartbeat_does_not_replace_newer", func(t *testing.T) {
+		s, _, _ := newTemplateStore(t)
+		ep0, err := s.TouchEpoch(ctx, t0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t1 := t0.Add(time.Minute)
+		if _, err := s.TouchEpoch(ctx, t1); err != nil {
+			t.Fatal(err)
+		}
+		s.setCachedEpoch(s.nextEpochSeq(), ep0, true)
+		if cached, ok := s.CachedEpoch(); !ok || !cached.Heartbeat.Equal(t1) {
+			t.Fatalf("CachedEpoch = (%+v, %v), want heartbeat %s", cached, ok, t1)
 		}
 	})
 
