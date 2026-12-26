@@ -103,6 +103,16 @@ class FakeAteEnv:
     suspend_delay_s: float = 0.0
     reject_local: bool = False
     suspend_settle_polls: int = 0
+    # Every DeleteEnvironment id seen. A gate holds each suspend or delete
+    # until the test sets it.
+    deletes: list[str] = field(default_factory=list)
+    suspend_gate: asyncio.Event | None = None
+    delete_gate: asyncio.Event | None = None
+    # Holds CreateEnvironment after it made the environment, until the test sets it.
+    create_gate: asyncio.Event | None = None
+    create_entered: asyncio.Event = field(default_factory=asyncio.Event)
+    # The code CreateEnvironment fails with after it made the environment.
+    create_late_code: grpc.StatusCode | None = None
     _settling: dict[str, tuple[int, int]] = field(default_factory=dict)
     _probes: int = 0
     _seq: int = 0
@@ -161,6 +171,9 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         if s.create_code is not None:
             await context.abort(s.create_code, "create refused")
         if request.id in s.envs:
+            if s.create_gate is not None:
+                s.create_entered.set()
+                await s.create_gate.wait()
             await context.abort(grpc.StatusCode.ALREADY_EXISTS, "exists")
         base = request.template.name or DEFAULT_TEMPLATE
         # Like ate-env-api: an image on the request yields a template derived
@@ -177,6 +190,11 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             "template_atespace": request.template.atespace or DEFAULT_ATESPACE,
             "status": int(EnvironmentStatus.RUNNING),
         }
+        if s.create_gate is not None:
+            s.create_entered.set()
+            await s.create_gate.wait()
+        if s.create_late_code is not None:
+            await context.abort(s.create_late_code, "create failed late")
         return env_pb2.CreateEnvironmentResponse(environment=s.env_pb(request.id))
 
     async def GetEnvironment(self, request, context):
@@ -207,6 +225,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         s.suspends.append((request.id, int(request.mode)))  # every request seen, refused ones too
         if s.suspend_delay_s > 0:
             await asyncio.sleep(s.suspend_delay_s)
+        if s.suspend_gate is not None:
+            await s.suspend_gate.wait()
         if s.suspend_code is not None:
             await context.abort(s.suspend_code, "suspend refused")
         if s.reject_local and request.mode == env_pb2.SUSPEND_MODE_LOCAL:
@@ -224,6 +244,9 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
 
     async def DeleteEnvironment(self, request, context):
         s = self.state
+        s.deletes.append(request.id)
+        if s.delete_gate is not None:
+            await s.delete_gate.wait()
         if s.delete_code is not None:
             await context.abort(s.delete_code, "delete refused")
         if s.envs.pop(request.id, None) is None:

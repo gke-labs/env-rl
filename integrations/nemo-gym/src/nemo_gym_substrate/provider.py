@@ -50,7 +50,9 @@ from ate_env_rl import (
     FailedPreconditionError,
     InvalidArgumentError,
     NotFoundError,
+    PermissionDeniedError,
     Process,
+    RpcError,
     SuspendMode,
     tls_context_from_env,
 )
@@ -109,6 +111,9 @@ _TLS_ENVS = (
 # The ate-env guest's own port in every environment: not a daemon port, and
 # the port proxy refuses it too.
 _GUEST_PORT = 80
+# The codes, besides InvalidArgument, PermissionDenied and NotFound, of a
+# create the server refused, so it made no environment (as integrations/e2b).
+_REFUSED_CODES = frozenset({grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.ALREADY_EXISTS})
 
 # Parking. How long a park may stay mid-transition (SUSPENDING) before the
 # provider stops waiting and leaves it to the control plane, and how often the
@@ -244,6 +249,16 @@ def _require_keys(options: Mapping[str, Any], allowed: frozenset[str], where: st
         raise ValueError(f"{where}: unknown option(s) {unknown}; allowed: {sorted(allowed)}")
 
 
+def _made_nothing(rpc: asyncio.Future[Env]) -> bool:
+    """Whether the create ended with an answer that says no environment was made."""
+    if rpc.cancelled() or rpc.exception() is None:
+        return False
+    e = rpc.exception()
+    if isinstance(e, InvalidArgumentError | PermissionDeniedError | NotFoundError):
+        return True
+    return isinstance(e, RpcError) and e.code in _REFUSED_CODES
+
+
 def _describe(exc: BaseException) -> str:
     """``CODE: details`` for ate_env_rl errors, so messages name the gRPC status."""
     code = getattr(exc, "code", None)
@@ -297,9 +312,12 @@ class ConnectionConfig:
         _require_keys(options, cls._ALLOWED, "sandbox.substrate.connection")
         endpoint_url = options.get("endpoint_url")
         auth_token_file = options.get("auth_token_file")
+        request_timeout_s = float(options.get("request_timeout_s", cls.request_timeout_s))
+        if not request_timeout_s > 0:  # NaN too
+            raise ValueError("sandbox.substrate.connection.request_timeout_s must be > 0")
         return cls(
             api_url=str(options.get("api_url", cls.api_url)).rstrip("/"),
-            request_timeout_s=float(options.get("request_timeout_s", cls.request_timeout_s)),
+            request_timeout_s=request_timeout_s,
             endpoint_url=None if endpoint_url is None else str(endpoint_url).rstrip("/"),
             auth_token_file=None if auth_token_file is None else str(auth_token_file),
         )
@@ -508,6 +526,8 @@ class SubstrateSandboxProvider:
         # SuspendEnvironment's mode turns LOCAL into DURABLE (see _park).
         self._parking: dict[str, _Parking] = {}
         self._park_tasks: set[asyncio.Task] = set()
+        # The closes of failed creates, which aclose() waits for too.
+        self._cleanup_tasks: set[asyncio.Task] = set()
         self._park_mode: SuspendMode | None = _POLICY_MODES.get(self._create.suspend_policy)
         self._local_refused = False
         # The user switch per sandbox id, probed on the first exec that names a
@@ -534,38 +554,6 @@ class SubstrateSandboxProvider:
         atespace = opts.atespace or self._create.atespace
         env_id = f"gym-{uuid.uuid4().hex[:10]}"
 
-        try:
-            env = await asyncio.wait_for(
-                self._ate().create(
-                    env_id,
-                    atespace=atespace,
-                    template_name=template,
-                    template_atespace=atespace,
-                    rootfs_image=rootfs_image,
-                ),
-                timeout=self._connection.request_timeout_s,
-            )
-        except EnvError as exc:
-            raise SandboxCreateError(
-                f"creating substrate env {env_id!r} (template {atespace}/{template}): "
-                f"{_describe(exc)}"
-            ) from exc
-        except asyncio.TimeoutError as exc:
-            raise SandboxCreateError(
-                f"creating substrate env {env_id!r}: no answer from "
-                f"{self._connection.api_url} within {self._connection.request_timeout_s}s"
-            ) from exc
-
-        try:
-            await self._wait_ready(env, spec.ready_timeout_s or self._create.ready_timeout_s)
-            for target_path, content in (spec.files or {}).items():
-                # A str is UTF-8 text; bytes (nemo-gym after 0.7.0) go unchanged.
-                data = content if isinstance(content, bytes) else content.encode()
-                await env.write_file(target_path, data, mode=0o644)
-        except Exception:
-            await self._best_effort_delete(env_id, atespace)
-            raise
-
         handle = SandboxHandle(
             sandbox_id=env_id,
             provider_name=self.name,
@@ -577,11 +565,60 @@ class SubstrateSandboxProvider:
                 "ports": ports,
             },
         )
-        # The first command comes after the policy's first think time. Until
-        # then a sandbox without service ports would hold a worker for nothing,
-        # so it is parked like after a command; the first exec wakes it.
-        await self._park_when_idle(handle)
+        rpc = asyncio.ensure_future(
+            self._ate().create(
+                env_id,
+                atespace=atespace,
+                template_name=template,
+                template_atespace=atespace,
+                rootfs_image=rootfs_image,
+            )
+        )
+        rpc.add_done_callback(lambda t: t.cancelled() or t.exception())  # never "never retrieved"
+        try:
+            # Shielded: the server can still make the environment after a cancel
+            # or a timeout, so the cleanup waits for the answer before it deletes.
+            env = await asyncio.wait_for(
+                asyncio.shield(rpc), timeout=self._connection.request_timeout_s
+            )
+        except EnvError as exc:
+            raise SandboxCreateError(
+                f"creating substrate env {env_id!r} (template {atespace}/{template}): "
+                f"{_describe(exc)}"
+            ) from exc
+        except asyncio.TimeoutError as exc:
+            await self._clean_up_failed_create(handle, rpc)
+            raise SandboxCreateError(
+                f"creating substrate env {env_id!r}: no answer from "
+                f"{self._connection.api_url} within {self._connection.request_timeout_s}s"
+            ) from exc
+        except asyncio.CancelledError:
+            await self._clean_up_failed_create(handle, rpc)
+            raise
+        try:
+            await self._wait_ready(env, spec.ready_timeout_s or self._create.ready_timeout_s)
+            for target_path, content in (spec.files or {}).items():
+                # A str is UTF-8 text; bytes (nemo-gym after 0.7.0) go unchanged.
+                data = content if isinstance(content, bytes) else content.encode()
+                await env.write_file(target_path, data, mode=0o644)
+            # The first command comes after the policy's first think time. Until
+            # then a sandbox without service ports would hold a worker for nothing,
+            # so it is parked like after a command; the first exec wakes it.
+            await self._park_when_idle(handle)
+        except BaseException:
+            await self._clean_up_failed_create(handle)
+            raise
         return handle
+
+    async def _clean_up_failed_create(
+        self, handle: SandboxHandle, rpc: asyncio.Future[Env] | None = None
+    ) -> None:
+        # The caller gets no handle, so nothing else can close the sandbox.
+        # The close is a task of its own, so a second cancel does not stop it.
+        cleanup = asyncio.create_task(self._close_after_failed_create(handle, rpc))
+        self._cleanup_tasks.add(cleanup)
+        cleanup.add_done_callback(self._cleanup_tasks.discard)
+        await asyncio.shield(cleanup)
 
     async def exec(
         self,
@@ -1015,9 +1052,11 @@ class SubstrateSandboxProvider:
     async def aclose(self) -> None:
         # A park in flight must finish before its client goes away, or the
         # sandbox is left mid-transition with nothing waiting for it. Loop until
-        # any RPC tasks spawned while draining have finished too.
-        while pending := tuple(t for t in self._park_tasks if not t.done()):
-            await asyncio.gather(*pending, return_exceptions=True)
+        # any RPC tasks spawned while draining have finished too. The delete of
+        # a failed create must finish too, or the environment stays.
+        # asyncio.wait, unlike gather, does not cancel them when aclose() is cancelled.
+        while pending := tuple(t for t in self._park_tasks | self._cleanup_tasks if not t.done()):
+            await asyncio.wait(pending)
         if self._client is not None and self._owns_client:
             await self._client.close()
         if self._file_client is not None:
@@ -1303,6 +1342,25 @@ class SubstrateSandboxProvider:
             stderr=stderr.decode("utf-8", errors="replace"),
             return_code=final.exit_code,
         )
+
+    async def _close_after_failed_create(
+        self, handle: SandboxHandle, rpc: asyncio.Future[Env] | None
+    ) -> None:
+        if rpc is not None:
+            # A delete that arrives before the create would find nothing.
+            done, _ = await asyncio.wait([rpc], timeout=self._connection.request_timeout_s)
+            if not done:
+                rpc.cancel()
+                logger.warning(
+                    "creating substrate env %s: no answer, it may remain", handle.sandbox_id
+                )
+            elif _made_nothing(rpc):
+                return  # a delete could remove another environment with this ID
+        # An error here would replace the error of create().
+        try:
+            await self.close(handle)
+        except Exception as exc:  # noqa: BLE001 - cleanup after another failure
+            logger.warning("deleting substrate env %s: %s", handle.sandbox_id, _describe(exc))
 
     async def _best_effort_delete(self, env_id: str, atespace: str) -> None:
         try:
