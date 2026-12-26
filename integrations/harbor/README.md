@@ -35,7 +35,7 @@ Each setting is a constructor kwarg and an `--ek key=value` flag (repeatable).
 | Kwarg | Default | Meaning |
 |---|---|---|
 | `api_url` | `$SUBSTRATE_ENV_API`, else `127.0.0.1:7777` | `ate-env-api` endpoint, the variable the `ate-env` CLI reads |
-| `api_token` | `$SUBSTRATE_ENV_AUTH_TOKEN` | Caller token; sent as gRPC metadata. Set the variable rather than `--ek api_token=`: Harbor records the kwargs in each trial's `result.json`, and the provider warns when it sees the kwarg |
+| `api_token` | `$SUBSTRATE_ENV_AUTH_TOKEN` | Caller token; sent as gRPC metadata and passed to the `ate-env` child of `attach()` in `SUBSTRATE_ENV_AUTH_TOKEN`. Set the variable rather than `--ek api_token=`: Harbor records the kwargs in each trial's `result.json`, and the provider warns when it sees the kwarg |
 | `atespace` | `ate-env` | Atespace of the environments |
 | `template` | `default-template` | Base template when the task sets no resources, and the fallback under the `auto` policy |
 | `template_prefix` | `harbor-` | Resource class templates are named `<prefix>c<cpus>-m<memory_mb>` |
@@ -190,6 +190,56 @@ applied) select the base:
    on the next call; the log names the `ate-env <id> shell '<command>'` form
    to inspect it.
 
+## Interactive attach
+
+Open a live shell in a task environment with Harbor's `start-env` command:
+
+```bash
+harbor tasks start-env -p /path/to/task -e ate_env_harbor:AteEnvEnvironment --interactive
+```
+
+`harbor tasks start-env` calls `start(force_build=True)` on Harbor 0.25 and 0.26. A task with
+`environment/Dockerfile` rebuilds and pushes even when `docker_image` is set. Pass
+`--ek registry=<repo>` (or set `SUBSTRATE_ENV_HARBOR_REGISTRY`) with `build=local` or
+`cloud-build` for those tasks, because `--ek build=none` fails on them.
+
+`attach()` looks up `ate-env` on `PATH` and runs `ate-env <id> attach --api <url> --atespace <ns>`
+as a child process with the parent's stdin, stdout and stderr. It waits for the child and returns
+for any exit code, so Harbor's `finally` block still runs `stop(delete=True)`.
+
+- **Requirements.** Put `ate-env` on `PATH` from a release after `v0.3.0` that includes
+  `ate-env <id> attach` (unreleased as of `v0.3.0`) at https://github.com/gke-labs/env-rl/releases,
+  or build it from this checkout with `go install ./cmd/ate-env` or `make build-cli` (which writes
+  `bin/ate-env` to add to `PATH`). Older CLIs (`v0.3.0` and earlier) lack the `attach` subcommand.
+  With a working directory, they print `ate-env: unknown flag: --cwd` and exit 1. Without one, they
+  print the `ate-env <id>` usage help and exit 0. In both cases, `attach()` returns and Harbor
+  deletes the environment. The CLI also requires a terminal on stdin and an `ate-env-api` whose
+  `GetServerInfo` lists `pty`. `attach()` requires Unix (Linux or macOS) and the main thread, and
+  callers must run only one `attach()` at a time per process because it shares stdio and
+  process-wide signal handlers.
+- **Working directory and `PATH`.** `attach()` passes `--cwd` with the task's `workdir`, else the
+  Dockerfile's `WORKDIR`, else the `workdir` kwarg. It omits `--cwd` when none is set. With
+  `tool_paths`, it passes `-- /bin/sh -c` with the `tool_paths` prefix before the CLI's default
+  shell script (`bash` when present, else `sh`). Without `tool_paths`, it omits `--` and the CLI's
+  default runs.
+- **User and timeout.** The shell runs as the guest user and does not switch to `default_user`.
+  `attach()` omits `--timeout`, so the guest's default timeout (one hour) applies. The CLI copies
+  only `TERM` from the local environment into the guest process.
+- **Credentials and TLS.** When the provider holds a token (`api_token` or
+  `SUBSTRATE_ENV_AUTH_TOKEN` read at construction), the child gets a copy of the parent environment
+  with `SUBSTRATE_ENV_AUTH_TOKEN` set to it and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` removed. Without a
+  token, the child gets an unchanged copy of the parent environment, including
+  `SUBSTRATE_ENV_AUTH_TOKEN_FILE` and `SUBSTRATE_ENV_TLS_*`. No argument carries the token.
+- **Signals and errors.** While the child runs, Harbor ignores `SIGINT` and `SIGHUP`, and restores
+  the previous handlers when `attach()` returns or raises (using `SIG_DFL` when a previous handler
+  was installed outside Python and returned `None`). Cancelling `attach()` sends `SIGTERM` to a
+  running child and waits up to 10 seconds. If the child is still running after 10 seconds or a
+  second cancellation arrives, `attach()` sends `SIGKILL` and waits before restoring the handlers
+  and re-raising. Before `start` or after `stop`, `attach()` raises `RuntimeError`. Without
+  `ate-env` on `PATH`, it raises `NotImplementedError` naming the release download URL, which
+  Harbor prints without a traceback. It propagates `ValueError` when called off the main thread and
+  `OSError` from `signal.signal`, spawning, or signalling the child.
+
 ## Tools as a second layer
 
 Harbor's agents install their tools at the start of every trial (terminus-2:
@@ -301,7 +351,8 @@ environment is the baseline, so Harbor runs the verifier without another
 switch. Thus after any failed switch, `exec`, `upload_file` and `upload_dir`
 fail with the switch's error until a later switch succeeds. The verifier then
 fails at its first command, and the trial gets no reward. Downloads still
-work, so Harbor collects the agent's logs.
+work, so Harbor collects the agent's logs. `attach()` also still runs after a
+failed switch.
 
 A switch to `public` writes the rules of the server default that the create
 got, read back after the create, or the `*` rules with
@@ -468,8 +519,9 @@ harnesses can inspect `reason` and `crash_reason` directly.
 - `public` needs a server default policy or `public_policy=allow-all`, and
   `allow-all` covers ports 80 and 443 only.
 - No run-as-user in the guest: see `exec` above.
-- No host mounts, no SSH stream mode, no `attach` (the error names the CLI
-  command instead).
+- No host mounts and no SSH stream mode. Interactive `attach()` needs the
+  `ate-env` CLI on `PATH` and runs as the guest user without switching to
+  `default_user` (see [Interactive attach](#interactive-attach)).
 - No labels on environments: the mapping to Harbor's ids is in `ate_env.json`
   (and `ate_env.verifier.<step>.json` for a separate verifier environment).
 

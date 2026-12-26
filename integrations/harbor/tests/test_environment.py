@@ -795,12 +795,6 @@ async def test_token_kwarg_warns_once_without_the_value(fake, make_env, caplog, 
     assert "s3cret-token" not in caplog.text
 
 
-async def test_attach_names_the_cli_command(fake, make_env):
-    env = make_env()
-    with pytest.raises(RuntimeError, match=f"ate-env {env.env_id} shell --api .* '<command>'"):
-        await env.attach()
-
-
 def test_definition_validation(fake, make_env, task_dir, tmp_path):
     compose_dir = tmp_path / "compose" / "environment"
     compose_dir.mkdir(parents=True)
