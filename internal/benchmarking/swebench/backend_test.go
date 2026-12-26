@@ -671,6 +671,17 @@ func TestEnvBackendDeleteGivesUpWithinBudget(t *testing.T) {
 		{status.Error(codes.FailedPrecondition, "deleting snapshot: googleapi: Error 429: rateLimitExceeded"), true},
 		{status.Error(codes.FailedPrecondition, `actor: deleting "swe-1794290000-x": not running`), false},
 		{status.Error(codes.ResourceExhausted, "too many requests"), true},
+		// Permanent TLS failures on Unavailable must fail fast:
+		{status.Error(codes.Unavailable, "connection error: desc = \"transport: authentication handshake failed: x509: certificate signed by unknown authority\""), false},
+		{status.Error(codes.Unavailable, "connection error: desc = \"transport: authentication handshake failed: tls: first record does not look like a TLS handshake\""), false},
+		{status.Error(codes.Unavailable, "connection error: desc = \"remote error: tls: certificate required\""), false},
+		// Non-Unavailable codes carrying x509 text keep normal retry rules:
+		{status.Error(codes.Internal, "x509: upstream store transient"), true},
+		{status.Error(codes.ResourceExhausted, "x509: quota"), true},
+		// Transient TLS handshake failures on Unavailable must still retry:
+		{status.Error(codes.Unavailable, "connection error: desc = \"transport: authentication handshake failed: EOF\""), true},
+		{status.Error(codes.Unavailable, "connection error: desc = \"transport: authentication handshake failed: read tcp: connection reset by peer\""), true},
+		{status.Error(codes.Unavailable, "connection error: desc = \"transport: authentication handshake failed: context deadline exceeded\""), true},
 	} {
 		if got := isRetryableDelete(tc.err); got != tc.want {
 			t.Errorf("isRetryableDelete(%v) = %v, want %v", tc.err, got, tc.want)
@@ -1576,4 +1587,423 @@ func TestNewBackendDriverRefusesPlacementOffTheEnvAPI(t *testing.T) {
 			t.Errorf("%s/%s with a plan: err = %v", opts.Backend, opts.Access, err)
 		}
 	}
+}
+
+type probeTestAPI struct {
+	ateenvv1alpha.UnimplementedEnvironmentServiceServer
+	ateenvv1alpha.UnimplementedProcessServiceServer
+
+	mu                    sync.Mutex
+	createCalls           int
+	getCalls              int
+	getProcessCalls       int
+	startProcessCalls     int
+	deleteCalls           int
+	failFirstCreateCutOff bool
+	createErrSeq          []error
+	onCreate              func(call int)
+	lastCreateDeadline    time.Time
+	created               map[string]bool
+	initialStatus         ateenvv1alpha.EnvironmentStatus
+	initialNode           string
+	wakeStatus            ateenvv1alpha.EnvironmentStatus
+	wakeNode              string
+	getErr                error
+	wakeUnavailableFirst  int
+	woken                 bool
+	startProcessErr       error
+}
+
+func (p *probeTestAPI) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (*ateenvv1alpha.CreateEnvironmentResponse, error) {
+	p.mu.Lock()
+	p.createCalls++
+	call := p.createCalls
+	if dl, ok := ctx.Deadline(); ok {
+		p.lastCreateDeadline = dl
+	}
+	onCreate := p.onCreate
+	if p.created == nil {
+		p.created = map[string]bool{}
+	}
+	if len(p.createErrSeq) > 0 {
+		idx := min(call-1, len(p.createErrSeq)-1)
+		err := p.createErrSeq[idx]
+		p.mu.Unlock()
+		if onCreate != nil {
+			onCreate(call)
+		}
+		if err != nil {
+			return nil, err
+		}
+		p.mu.Lock()
+	}
+	if p.failFirstCreateCutOff && call == 1 {
+		p.created[req.GetId()] = true
+		p.mu.Unlock()
+		return nil, status.Error(codes.Unavailable, "connection dropped after commit")
+	}
+	if p.created[req.GetId()] {
+		p.mu.Unlock()
+		return nil, status.Errorf(codes.AlreadyExists, "environment %q already exists", req.GetId())
+	}
+	p.created[req.GetId()] = true
+	p.mu.Unlock()
+	if onCreate != nil && len(p.createErrSeq) == 0 {
+		onCreate(call)
+	}
+	return &ateenvv1alpha.CreateEnvironmentResponse{
+		Environment: &ateenvv1alpha.Environment{Id: req.GetId(), Atespace: req.GetAtespace()},
+	}, nil
+}
+
+func (p *probeTestAPI) DeleteEnvironment(_ context.Context, _ *ateenvv1alpha.DeleteEnvironmentRequest) (*ateenvv1alpha.DeleteEnvironmentResponse, error) {
+	p.mu.Lock()
+	p.deleteCalls++
+	p.mu.Unlock()
+	return &ateenvv1alpha.DeleteEnvironmentResponse{}, nil
+}
+
+func (p *probeTestAPI) GetEnvironment(_ context.Context, req *ateenvv1alpha.GetEnvironmentRequest) (*ateenvv1alpha.GetEnvironmentResponse, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.getCalls++
+	if p.getErr != nil {
+		return nil, p.getErr
+	}
+	st := p.initialStatus
+	node := p.initialNode
+	if p.woken {
+		st = p.wakeStatus
+		if st == ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_UNSPECIFIED {
+			st = ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING
+		}
+		node = p.wakeNode
+	}
+	return &ateenvv1alpha.GetEnvironmentResponse{
+		Environment: &ateenvv1alpha.Environment{
+			Id:       req.GetId(),
+			Atespace: req.GetAtespace(),
+			Status:   st,
+			Node:     node,
+		},
+	}, nil
+}
+
+func (p *probeTestAPI) GetProcess(_ context.Context, req *ateenvv1alpha.GetProcessRequest) (*ateenvv1alpha.Process, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.getProcessCalls++
+	if p.wakeUnavailableFirst > 0 {
+		p.wakeUnavailableFirst--
+		return nil, status.Error(codes.Unavailable, "router: wake timed out")
+	}
+	p.woken = true
+	// Mimic ate-env-guest answering NotFound for the dummy probe process ID.
+	return nil, status.Errorf(codes.NotFound, "process %q not found", req.GetProcessId())
+}
+
+func (p *probeTestAPI) StartProcess(context.Context, *ateenvv1alpha.StartProcessRequest) (*ateenvv1alpha.Process, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.startProcessCalls++
+	if p.startProcessErr != nil {
+		return nil, p.startProcessErr
+	}
+	return &ateenvv1alpha.Process{ProcessId: "p1", State: ateenvv1alpha.ProcessState_PROCESS_STATE_EXITED}, nil
+}
+
+func newProbeTestBackend(t *testing.T, api *probeTestAPI) *EnvBackend {
+	t.Helper()
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer()
+	ateenvv1alpha.RegisterEnvironmentServiceServer(srv, api)
+	ateenvv1alpha.RegisterProcessServiceServer(srv, api)
+	go func() { _ = srv.Serve(lis) }()
+	conn, err := grpc.NewClient("passthrough:///bufconn",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := env.NewClient(env.ClientOptions{GRPCConn: conn})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close(); _ = conn.Close(); srv.Stop() })
+	return &EnvBackend{
+		client:       c,
+		atespace:     "ate-env",
+		baseTemplate: "default-template",
+		deletes:      defaultDeleteLimits(),
+		wakeBackoff:  time.Millisecond,
+	}
+}
+
+// TestPW56EnvBackendCreateProbe verifies CreateProbe requires RUNNING status
+// and a non-empty node before skipping wake, wakes via GetProcess without
+// invoking sh/StartProcess, retries transient wake and create errors, and
+// formats -pin-local server-check errors without the -park suspend hint.
+func TestPW56EnvBackendCreateProbe(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("already running with node skips wake", func(t *testing.T) {
+		api := &probeTestAPI{
+			initialStatus: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING,
+			initialNode:   "node-a",
+		}
+		b := newProbeTestBackend(t, api)
+		node, sb, err := b.CreateProbe(ctx, "p-run", pfImgA, CreateOptions{})
+		if err != nil {
+			t.Fatalf("CreateProbe: %v", err)
+		}
+		if node != "node-a" || sb == nil {
+			t.Fatalf("got node=%q sb=%v, want node-a and non-nil sb", node, sb)
+		}
+		if api.getProcessCalls != 0 || api.startProcessCalls != 0 {
+			t.Errorf("getProcessCalls=%d startProcessCalls=%d, want 0, 0", api.getProcessCalls, api.startProcessCalls)
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		status ateenvv1alpha.EnvironmentStatus
+	}{
+		{"suspended with node wakes", ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_SUSPENDED},
+		{"resuming with node wakes", ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RESUMING},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := &probeTestAPI{
+				initialStatus: tc.status,
+				initialNode:   "node-a",
+				wakeNode:      "node-a",
+			}
+			b := newProbeTestBackend(t, api)
+			node, sb, err := b.CreateProbe(ctx, "p-wake", pfImgA, CreateOptions{})
+			if err != nil {
+				t.Fatalf("CreateProbe: %v", err)
+			}
+			if node != "node-a" || sb == nil {
+				t.Fatalf("got node=%q sb=%v, want node-a and non-nil sb", node, sb)
+			}
+			if api.getProcessCalls != 1 {
+				t.Errorf("getProcessCalls = %d, want 1", api.getProcessCalls)
+			}
+			if api.startProcessCalls != 0 {
+				t.Errorf("startProcessCalls = %d, want 0", api.startProcessCalls)
+			}
+		})
+	}
+
+	t.Run("unplaced probe retries transient Unavailable on wake", func(t *testing.T) {
+		api := &probeTestAPI{
+			initialStatus:        ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_SUSPENDED,
+			initialNode:          "",
+			wakeNode:             "node-b",
+			wakeUnavailableFirst: 2,
+		}
+		b := newProbeTestBackend(t, api)
+		node, _, err := b.CreateProbe(ctx, "p-retry", pfImgA, CreateOptions{})
+		if err != nil {
+			t.Fatalf("CreateProbe: %v", err)
+		}
+		if node != "node-b" {
+			t.Fatalf("node = %q, want node-b", node)
+		}
+		if api.getProcessCalls != 3 {
+			t.Errorf("getProcessCalls = %d, want 3 (2 Unavailable + 1 ok)", api.getProcessCalls)
+		}
+	})
+
+	t.Run("missing sh image succeeds without StartProcess", func(t *testing.T) {
+		api := &probeTestAPI{
+			initialStatus:   ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_SUSPENDED,
+			initialNode:     "",
+			wakeNode:        "node-c",
+			startProcessErr: status.Error(codes.FailedPrecondition, "exec: sh: executable file not found"),
+		}
+		b := newProbeTestBackend(t, api)
+		node, _, err := b.CreateProbe(ctx, "p-nosh", pfImgA, CreateOptions{})
+		if err != nil {
+			t.Fatalf("CreateProbe: %v", err)
+		}
+		if node != "node-c" {
+			t.Fatalf("node = %q, want node-c", node)
+		}
+		if api.startProcessCalls != 0 {
+			t.Errorf("startProcessCalls = %d, want 0 (CreateProbe must not require sh)", api.startProcessCalls)
+		}
+	})
+
+	t.Run("transient cut-off create adopts AlreadyExists on retry", func(t *testing.T) {
+		api := &probeTestAPI{
+			failFirstCreateCutOff: true,
+			initialStatus:         ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING,
+			initialNode:           "node-a",
+		}
+		b := newProbeTestBackend(t, api)
+		node, sb, err := b.CreateProbe(ctx, "p-cut", pfImgA, CreateOptions{})
+		if err != nil {
+			t.Fatalf("CreateProbe: %v", err)
+		}
+		if node != "node-a" || sb == nil {
+			t.Fatalf("got node=%q sb=%v, want node-a and non-nil sb", node, sb)
+		}
+		if api.createCalls != 2 {
+			t.Errorf("createCalls = %d, want 2", api.createCalls)
+		}
+	})
+
+	t.Run("first-attempt AlreadyExists does not adopt", func(t *testing.T) {
+		api := &probeTestAPI{
+			created: map[string]bool{"p-collide": true},
+		}
+		b := newProbeTestBackend(t, api)
+		_, sb, err := b.CreateProbe(ctx, "p-collide", pfImgA, CreateOptions{})
+		if status.Code(err) != codes.AlreadyExists {
+			t.Fatalf("err = %v, want AlreadyExists", err)
+		}
+		if sb != nil {
+			t.Fatalf("sb = %v, want nil on first-attempt AlreadyExists (PW-25)", sb)
+		}
+	})
+
+	t.Run("Unavailable then ResourceExhausted returns sb and marks cut-off", func(t *testing.T) {
+		api := &probeTestAPI{
+			createErrSeq: []error{
+				status.Error(codes.Unavailable, "dropped after commit"),
+				status.Error(codes.ResourceExhausted, "quota exceeded"),
+			},
+		}
+		b := newProbeTestBackend(t, api)
+		_, sb, err := b.CreateProbe(ctx, "p-cut-re", pfImgA, CreateOptions{})
+		if status.Code(err) != codes.ResourceExhausted {
+			t.Fatalf("err = %v, want ResourceExhausted", err)
+		}
+		if sb == nil {
+			t.Fatal("sb = nil, want non-nil sb after cut-off attempt")
+		}
+		if !isCutOffOutcome(sb, err) {
+			t.Fatal("isCutOffOutcome = false, want true")
+		}
+	})
+
+	t.Run("environment NotFound during probeInfo returns error with sb", func(t *testing.T) {
+		api := &probeTestAPI{
+			getErr: status.Error(codes.NotFound, "environment gone"),
+		}
+		b := newProbeTestBackend(t, api)
+		_, sb, err := b.CreateProbe(ctx, "p-nf", pfImgA, CreateOptions{})
+		if status.Code(err) != codes.NotFound || sb == nil {
+			t.Fatalf("got (sb=%v, err=%v), want (non-nil, NotFound)", sb, err)
+		}
+	})
+
+	t.Run("post-wake SUSPENDED fails with sb", func(t *testing.T) {
+		api := &probeTestAPI{
+			initialStatus: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_SUSPENDED,
+			wakeStatus:    ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_SUSPENDED,
+			wakeNode:      "node-a",
+		}
+		b := newProbeTestBackend(t, api)
+		_, sb, err := b.CreateProbe(ctx, "p-still-susp", pfImgA, CreateOptions{})
+		if err == nil || !strings.Contains(err.Error(), "want RUNNING") || sb == nil {
+			t.Fatalf("got (sb=%v, err=%v), want (non-nil, want RUNNING error)", sb, err)
+		}
+	})
+
+	t.Run("post-wake empty node fails with sb", func(t *testing.T) {
+		api := &probeTestAPI{
+			initialStatus: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_SUSPENDED,
+			wakeStatus:    ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING,
+			wakeNode:      "",
+		}
+		b := newProbeTestBackend(t, api)
+		_, sb, err := b.CreateProbe(ctx, "p-nonode", pfImgA, CreateOptions{})
+		if err == nil || !strings.Contains(err.Error(), "no node after wake") || sb == nil {
+			t.Fatalf("got (sb=%v, err=%v), want (non-nil, no node error)", sb, err)
+		}
+	})
+
+	t.Run("cancel and timeout during backoff after template-not-found preserve FailedPrecondition", func(t *testing.T) {
+		for _, mode := range []string{"cancel", "timeout"} {
+			t.Run(mode, func(t *testing.T) {
+				var rctx context.Context
+				var cancel context.CancelFunc
+				if mode == "cancel" {
+					rctx, cancel = context.WithCancel(ctx)
+				} else {
+					rctx, cancel = context.WithTimeout(ctx, 25*time.Millisecond)
+				}
+				defer cancel()
+				api := &probeTestAPI{
+					createErrSeq: []error{status.Error(codes.FailedPrecondition, "actor template not found")},
+					onCreate: func(int) {
+						if mode == "cancel" {
+							go func() {
+								time.Sleep(15 * time.Millisecond)
+								cancel()
+							}()
+						}
+					},
+				}
+				b := newProbeTestBackend(t, api)
+				b.wakeBackoff = 100 * time.Millisecond
+				_, sb, err := b.CreateProbe(rctx, "p-refused", pfImgA, CreateOptions{})
+				if status.Code(err) != codes.FailedPrecondition {
+					t.Fatalf("err = %v, want FailedPrecondition", err)
+				}
+				if sb != nil {
+					t.Fatalf("sb = %v, want nil (refused create must not be deleted)", sb)
+				}
+				if probeCreateOutcomeUnknown(err) {
+					t.Fatalf("probeCreateOutcomeUnknown(%v) = true, want false", err)
+				}
+				if api.deleteCalls != 0 {
+					t.Fatalf("deleteCalls = %d, want 0", api.deleteCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("create attempt deadline capped at 30s under 10m ctx", func(t *testing.T) {
+		longCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		defer cancel()
+		api := &probeTestAPI{
+			initialStatus: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING,
+			initialNode:   "node-a",
+		}
+		b := newProbeTestBackend(t, api)
+		before := time.Now()
+		if _, _, err := b.CreateProbe(longCtx, "p-dl", pfImgA, CreateOptions{}); err != nil {
+			t.Fatalf("CreateProbe: %v", err)
+		}
+		remaining := api.lastCreateDeadline.Sub(before)
+		if api.lastCreateDeadline.IsZero() || remaining > probeCreateAttemptTimeout+time.Second {
+			t.Fatalf("server saw create deadline +%v, want <= %v", remaining, probeCreateAttemptTimeout)
+		}
+	})
+
+	t.Run("pin-local server check omits -park suspend hint", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			features []string
+		}{
+			{"predates GetServerInfo", nil},
+			{"missing suspend_mode", []string{"rootfs_image"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				b := newFakeBackend(t, &fakeAPI{features: tc.features})
+				err := checkPinLocalSupport(ctx, b)
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if strings.Contains(err.Error(), "-park suspend") {
+					t.Errorf("err = %q, must not suggest -park suspend", err)
+				}
+				if !strings.Contains(err.Error(), "omit -pin-local") {
+					t.Errorf("err = %q, want omit -pin-local hint", err)
+				}
+			})
+		}
+	})
 }

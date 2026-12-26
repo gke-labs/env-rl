@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -154,6 +155,21 @@ type ImageWarmer interface {
 	WarmImage(ctx context.Context, image string, opts WarmOptions, onProbe func(WarmProbe)) (WarmCoverage, error)
 }
 
+// ProbePinner lets the experimental preflight path manage probe lifetimes
+// outside WarmImage. Support for local suspend does not imply cache pinning.
+type ProbePinner interface {
+	// CheckSuspendLocal fails fast when the server does not support
+	// SUSPEND_MODE_LOCAL.
+	CheckSuspendLocal(ctx context.Context) error
+	// CreateProbe creates a probe environment, wakes it onto a worker node so
+	// its layers and golden snapshot are loaded on that node, and returns the
+	// node name along with the live Sandbox handle (which must implement
+	// AsyncSuspender or ModeSuspender).
+	CreateProbe(ctx context.Context, id, image string, opts CreateOptions) (node string, sb Sandbox, err error)
+	// Delete removes a probe environment by ID.
+	Delete(ctx context.Context, id string) error
+}
+
 // WarmOptions shape one WarmImage call. A zero knob takes the server's
 // default (2 probes per node, 3 rounds, a 10 minute probe timeout).
 type WarmOptions struct {
@@ -281,6 +297,7 @@ type EnvBackend struct {
 	atespace      string
 	baseTemplate  string
 	deletes       deleteLimits
+	wakeBackoff   time.Duration
 	tlsConfig     *tls.Config
 	authTokenFile string
 
@@ -381,6 +398,10 @@ const (
 	deleteRetryBudget = 2 * time.Minute
 	deleteBackoffMin  = time.Second
 	deleteBackoffMax  = 30 * time.Second
+	// probeCreateAttemptTimeout matches WarmImage's per-attempt create deadline
+	// so a hung CreateEnvironment call fails and retries instead of consuming
+	// the full ProbeTimeout.
+	probeCreateAttemptTimeout = 30 * time.Second
 )
 
 func defaultDeleteLimits() deleteLimits {
@@ -426,7 +447,10 @@ func (l deleteLimits) do(ctx context.Context, del func(context.Context) error) e
 
 // isRetryableDelete reports whether a failed delete is worth another try:
 // the codes isTransient retries, ResourceExhausted, and a message that
-// carries the bucket's own rate-limit error under another code. Where each
+// carries the bucket's own rate-limit error under another code. Permanent TLS
+// errors on Unavailable (x509 verification, plaintext endpoint over https://,
+// or a rejected client certificate) are not retried, while transient TLS
+// handshake failures (EOF, connection reset, deadline) still retry. Where each
 // comes from: Substrate's DeleteActor returns the delete workflow's joined
 // errors uncoded, the snapshot release among them, and ate-env-api's
 // toGRPCError maps an uncoded or Unknown error to Internal, which
@@ -439,10 +463,16 @@ func isRetryableDelete(err error) bool {
 	if !ok {
 		return false
 	}
+	msg := st.Message()
+	if st.Code() == codes.Unavailable &&
+		(strings.Contains(msg, "x509:") ||
+			strings.Contains(msg, "tls: first record does not look like a TLS handshake") ||
+			routertls.RejectedCertificate(err)) {
+		return false
+	}
 	if st.Code() == codes.ResourceExhausted || isTransient(err) {
 		return true
 	}
-	msg := st.Message()
 	return strings.Contains(msg, "Error 429") || strings.Contains(msg, "rateLimitExceeded")
 }
 
@@ -497,15 +527,19 @@ func (b *EnvBackend) SuspendWithMode(ctx context.Context, id string, async bool)
 // run that parks with suspend-async stops before it starts instead of failing
 // every suspend with InvalidArgument.
 func (b *EnvBackend) CheckSuspendLocal(ctx context.Context) error {
+	return b.checkSuspendLocal(ctx, "-park suspend-async", "use -park suspend")
+}
+
+func (b *EnvBackend) checkSuspendLocal(ctx context.Context, callerFlag, fallbackHint string) error {
 	info, err := b.client.ServerInfo(ctx)
 	if err != nil {
 		if status.Code(err) == codes.Unimplemented {
-			return fmt.Errorf("this ate-env-api predates GetServerInfo and cannot suspend locally; use -park suspend: %w", err)
+			return fmt.Errorf("this ate-env-api predates GetServerInfo and cannot suspend locally; %s: %w", fallbackHint, err)
 		}
 		return fmt.Errorf("checking the ate-env-api for suspend modes: %w", err)
 	}
 	if !slices.Contains(info.GetFeatures(), apiservice.FeatureSuspendMode) {
-		return fmt.Errorf("ate-env-api %s %s does not serve %s, which -park suspend-async needs; use -park suspend or upgrade it", info.GetServer(), info.GetVersion(), apiservice.FeatureSuspendMode)
+		return fmt.Errorf("ate-env-api %s %s does not serve %s, which %s needs; %s or upgrade it", info.GetServer(), info.GetVersion(), apiservice.FeatureSuspendMode, callerFlag, fallbackHint)
 	}
 	return nil
 }
@@ -547,6 +581,144 @@ func (b *EnvBackend) CreateWith(ctx context.Context, id, image string, opts Crea
 		return nil, fmt.Errorf("create %s: %w", id, err)
 	}
 	return envSandbox{e: e, deletes: b.deletes}, nil
+}
+
+const preflightWakeProbeProcessID = "preflight-wake-probe"
+
+func (b *EnvBackend) probeBackoff() time.Duration {
+	if b.wakeBackoff > 0 {
+		return b.wakeBackoff
+	}
+	return DefaultWakeBackoff
+}
+
+// probeCreateRetryable matches WarmImage's transient create retry classes
+// (PW-10): Unavailable, DeadlineExceeded, and FailedPrecondition while a newly
+// derived template is still propagating.
+func probeCreateRetryable(err error) bool {
+	st, ok := status.FromError(err)
+	if !ok {
+		return false
+	}
+	switch st.Code() {
+	case codes.Unavailable, codes.DeadlineExceeded:
+		return true
+	case codes.FailedPrecondition:
+		msg := strings.ToLower(st.Message())
+		return strings.Contains(msg, "template") && strings.Contains(msg, "not found")
+	}
+	return false
+}
+
+func (b *EnvBackend) probeInfo(ctx context.Context, e *env.Env) (*ateenvv1alpha.Environment, error) {
+	wait := b.probeBackoff()
+	maxWait := 5 * wait
+	for {
+		info, err := e.Info(ctx)
+		if err == nil || !isTransient(err) || ctx.Err() != nil {
+			return info, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, maxWait)
+	}
+}
+
+// wakeProbe wakes the environment through ate-env-api's GetProcess path (the
+// same probe ensureAwake uses, without depending on sh inside the container),
+// retrying transient wake errors until ctx expires.
+func (b *EnvBackend) wakeProbe(ctx context.Context, e *env.Env) error {
+	wait := b.probeBackoff()
+	maxWait := 5 * wait
+	for {
+		_, err := e.FindProcess(ctx, preflightWakeProbeProcessID)
+		if err == nil || (errors.Is(err, env.ErrNotFound) && !env.Retryable(err)) {
+			return nil
+		}
+		if !isTransient(err) || ctx.Err() != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(wait):
+		}
+		wait = min(wait*2, maxWait)
+	}
+}
+
+// CreateProbe implements ProbePinner: it creates the probe environment with
+// opts (retrying transient create errors), ensures it is RUNNING on a node
+// (waking it via GetProcess without requiring a shell inside the image), and
+// returns the node name and Sandbox handle.
+func (b *EnvBackend) CreateProbe(ctx context.Context, id, image string, opts CreateOptions) (string, Sandbox, error) {
+	req := &ateenvv1alpha.CreateEnvironmentRequest{
+		Id:             id,
+		Atespace:       b.atespace,
+		Template:       &ateenvv1alpha.Template{Name: b.baseTemplate, Atespace: b.atespace},
+		RootfsImage:    image,
+		WorkerSelector: opts.WorkerSelector,
+	}
+	var e *env.Env
+	var err error
+	cut := false
+	wait := b.probeBackoff()
+	maxWait := 5 * wait
+	for {
+		actx, acancel := context.WithTimeout(ctx, probeCreateAttemptTimeout)
+		e, err = b.client.Create(actx, req)
+		acancel()
+		if err == nil {
+			break
+		}
+		if cut && status.Code(err) == codes.AlreadyExists {
+			e = b.client.Env(b.atespace, id)
+			err = nil
+			break
+		}
+		cut = cut || probeCreateOutcomeUnknown(err)
+		if !probeCreateRetryable(err) || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
+			wait = min(wait*2, maxWait)
+			continue
+		}
+		break
+	}
+	if err != nil {
+		if cut {
+			return "", envSandbox{e: b.client.Env(b.atespace, id), deletes: b.deletes, cutOff: true}, cutOffCreateError{err: fmt.Errorf("create %s: %w", id, err)}
+		}
+		return "", nil, fmt.Errorf("create %s: %w", id, err)
+	}
+	sb := envSandbox{e: e, deletes: b.deletes, cutOff: cut}
+	info, err := b.probeInfo(ctx, e)
+	if err != nil {
+		return "", sb, fmt.Errorf("info %s: %w", id, err)
+	}
+	if info.GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING || info.GetNode() == "" {
+		if err := b.wakeProbe(ctx, e); err != nil {
+			return "", sb, fmt.Errorf("wake %s: %w", id, err)
+		}
+		info, err = b.probeInfo(ctx, e)
+		if err != nil {
+			return "", sb, fmt.Errorf("info %s after wake: %w", id, err)
+		}
+	}
+	if info.GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING {
+		return "", sb, fmt.Errorf("probe %s status %s after wake (want RUNNING)", id, info.GetStatus())
+	}
+	node := info.GetNode()
+	if node == "" {
+		return "", sb, fmt.Errorf("probe %s reported no node after wake", id)
+	}
+	return node, sb, nil
 }
 
 // Adopt implements Adopter. It checks that the environment exists via
@@ -644,7 +816,10 @@ func imageStateFrom(st *ateenvv1alpha.ImageStatus) ImageState {
 type envSandbox struct {
 	e       *env.Env
 	deletes deleteLimits
+	cutOff  bool
 }
+
+func (s envSandbox) wasCutOff() bool { return s.cutOff }
 
 // Run starts the command, polls until it exits and then reads its output
 // (env.ShellRequest.Poll). The SDK's streaming Run holds one request open

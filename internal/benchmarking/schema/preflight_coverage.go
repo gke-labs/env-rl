@@ -93,6 +93,10 @@ type ImageCoverage struct {
 	// is the server's and was never confirmed); they hold a slot until
 	// someone sweeps them. Absent when none.
 	UndeletedProbes []string `json:"undeleted_probes,omitempty"`
+	// PinnedProbes maps the node observed during preflight to the retained
+	// probe ID for preflight-reap. This is a cleanup record, not evidence
+	// of current placement, checkpoint state or cache residency.
+	PinnedProbes map[string]string `json:"pinned_probes,omitempty"`
 	// WaitedMS is how long the image's rounds waited for probe slots held by
 	// other passes. Only ate-env-api's WarmImage reports a wait, so the
 	// field is reserved for the warmers that call it (plan row 16); the
@@ -172,14 +176,24 @@ func (c PreflightCoverage) Validate() error {
 			if img.Complete != (len(img.Nodes) >= img.Wanted) {
 				return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d] (%s): complete disagrees with nodes (%d) and wanted (%d)", i, d.Name, j, img.Image, len(img.Nodes), img.Wanted)
 			}
+			nodeSet := make(map[string]bool, len(img.Nodes))
 			for _, n := range img.Nodes {
 				if n == "" {
 					return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d] (%s): an empty node", i, d.Name, j, img.Image)
 				}
+				nodeSet[n] = true
 			}
 			for _, id := range img.UndeletedProbes {
 				if id == "" {
 					return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d] (%s): an empty undeleted probe id", i, d.Name, j, img.Image)
+				}
+			}
+			for node, id := range img.PinnedProbes {
+				if node == "" || id == "" {
+					return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d] (%s): pinned_probes entries must have non-empty node and probe id", i, d.Name, j, img.Image)
+				}
+				if !nodeSet[node] {
+					return fmt.Errorf("preflight_coverage domains[%d] (%s) images[%d] (%s): pinned_probes node %q is not in nodes", i, d.Name, j, img.Image, node)
 				}
 			}
 			if img.WaitedMS < 0 || math.IsNaN(img.WaitedMS) || math.IsInf(img.WaitedMS, 0) {

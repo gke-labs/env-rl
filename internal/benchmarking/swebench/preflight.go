@@ -56,14 +56,19 @@ type PreflightOptions struct {
 	// ProbesPerNode is how many probes a round starts per node of a domain;
 	// a round holds its probes alive until all are placed, so the scheduler
 	// spreads them. Default 2, at most 8; ate-env-api also refuses more
-	// than its -warm-max-probes-per-node (2 unless raised).
+	// than its -warm-max-probes-per-node (2 unless raised) on the WarmImage
+	// path. With PinLocal, the client enforces the 256-probe round cap and
+	// a per-selector in-flight cap (max over participating domains sharing a
+	// selector) instead of WarmImage's server-side checks.
 	ProbesPerNode int
 	// ImageConcurrency is how many images a domain warms at once, each its
-	// own WarmImage call with its own rounds. A domain whose plan entry has
-	// node_slots caps it at node_slots / ProbesPerNode. Default 4. Across
-	// calls ate-env-api caps the probes in flight per node of one worker
-	// selector at -warm-max-probes-per-node, so calls beyond that cap wait
-	// for slots on the server (the coverage's waited_ms sums the wait).
+	// own WarmImage call with its own rounds (or coverImagePinned pass with
+	// PinLocal). A domain whose plan entry has node_slots caps it at
+	// node_slots / ProbesPerNode. Default 4. On the default WarmImage path,
+	// ate-env-api caps the probes in flight per node of one worker selector
+	// at -warm-max-probes-per-node across calls (waited_ms sums the wait).
+	// With PinLocal, the client caps probes in flight per domain locally
+	// and does not coordinate across processes or check listed workers.
 	ImageConcurrency int
 	// MaxRounds caps the rounds per (image, domain); default 3, at most 10.
 	MaxRounds int
@@ -84,6 +89,11 @@ type PreflightOptions struct {
 	// EnsureWidth is how many templates are ensured, and later polled, at
 	// once; default 8.
 	EnsureWidth int
+	// PinLocal experimentally retains one probe per (image, node) and
+	// records its ID for preflight-reap. This path does not use WarmImage
+	// or its server-side slot limits. Local suspend defers the checkpoint
+	// upload without guaranteeing cache retention (issue #14).
+	PinLocal bool
 
 	now         func() time.Time
 	wakeBackoff time.Duration
@@ -127,7 +137,8 @@ var ErrGoldenNotReady = errors.New("golden policy fail: a golden is not ready")
 // round, until every node of the domain has run the image once, reading
 // the node each probe landed on, and deletes them.
 type PreflightWarmer struct {
-	opts PreflightOptions
+	opts    PreflightOptions
+	checked bool
 }
 
 // ValidatePreflightKnobs checks the knobs of a pass that need only their
@@ -172,6 +183,11 @@ func NewPreflightWarmer(opts PreflightOptions) (*PreflightWarmer, error) {
 	}
 	if opts.Backend == nil {
 		return nil, errors.New("preflight: a backend is required")
+	}
+	if opts.PinLocal {
+		if _, ok := opts.Backend.(ProbePinner); !ok {
+			return nil, errors.New("preflight: -pin-local requires a backend that supports local suspend")
+		}
 	}
 	if opts.RunID == "" {
 		// A random suffix, as ate-env-api's WarmImage uses: two passes in one
@@ -230,6 +246,9 @@ func NewPreflightWarmer(opts PreflightOptions) (*PreflightWarmer, error) {
 	w := &PreflightWarmer{opts: opts}
 	// Only the domains of the pass: an unselected pool's slots do not bound it.
 	for _, d := range w.domains() {
+		if d.Nodes > apiservice.MaxWarmProbes/opts.ProbesPerNode {
+			return nil, fmt.Errorf("preflight: domain %s (%d nodes x %d probes per node) exceeds the %d probes a round may start", d.Name, d.Nodes, opts.ProbesPerNode, apiservice.MaxWarmProbes)
+		}
 		if d.NodeSlots > 0 && opts.ProbesPerNode > d.NodeSlots {
 			return nil, fmt.Errorf("preflight: %d probes per node exceed the %d node slots of domain %s", opts.ProbesPerNode, d.NodeSlots, d.Name)
 		}
@@ -265,14 +284,44 @@ func (w *PreflightWarmer) highestIndexes() (domain, image int) {
 	return domain, image
 }
 
-// Run executes the pre-flight and returns the coverage report. The error is
-// non-nil when the pass is incomplete (a golden not ready, a pair short of
-// its nodes; it wraps ErrGoldenNotReady when GoldenPolicyFail left an image
-// unprobed), when the context ended, or when the pass is complete but left
-// probes it could not delete (the report's undeleted_probes; Complete stays
-// true then, and the error names them). The report is returned either way,
-// so the caller can write it.
+// SetRecorder attaches an event recorder to the warmer before Run is called.
+// Callers that run Check before opening output files use SetRecorder on the
+// same warmer so Run does not repeat the precondition check after truncating
+// or creating those files.
+func (w *PreflightWarmer) SetRecorder(r *Recorder) {
+	w.opts.Recorder = r
+}
+
+// Check verifies server preconditions before the pass opens output files or
+// starts any work (for PinLocal, checking that the server supports local
+// suspend). A successful Check is remembered on the warmer so a subsequent
+// Run does not repeat the RPC after the caller has opened output files.
+func (w *PreflightWarmer) Check(ctx context.Context) error {
+	if w.checked {
+		return nil
+	}
+	if w.opts.PinLocal {
+		if err := checkPinLocalSupport(ctx, w.opts.Backend.(ProbePinner)); err != nil {
+			return err
+		}
+	}
+	w.checked = true
+	return nil
+}
+
+// Run executes the pre-flight and returns the coverage report. If Check fails
+// before the pass starts, Run returns nil, err so callers do not overwrite
+// prior coverage files. Once the pass starts, the error is non-nil when the
+// pass is incomplete (a golden not ready, a pair short of its nodes; it wraps
+// ErrGoldenNotReady when GoldenPolicyFail left an image unprobed), when the
+// context ended, or when the pass is complete but left probes it could not
+// delete (the report's undeleted_probes; Complete stays true then, and the
+// error names them). The report is returned in all those cases so the caller
+// can write it.
 func (w *PreflightWarmer) Run(ctx context.Context) (*schema.PreflightCoverage, error) {
+	if err := w.Check(ctx); err != nil {
+		return nil, err
+	}
 	o := w.opts
 	started := o.now()
 	images := w.images()
@@ -623,6 +672,27 @@ func (w *PreflightWarmer) cover(ctx context.Context, domains []schema.PlacementD
 		}
 		results[di] = schema.DomainCoverage{Name: d.Name, Nodes: d.Nodes, NodesSeen: []string{}, Images: imgs, Complete: len(imgs) == 0}
 	}
+	var pinSlotsBySelector map[string]*pinSlotPool
+	if w.opts.PinLocal {
+		// Key pinSlots by worker selector so two domains sharing the same
+		// selector share one client-side in-flight probe cap.
+		caps := make(map[string]int, len(domains))
+		for _, d := range domains {
+			key := selectorKey(d.Selector)
+			maxPerNode := max(apiservice.DefaultWarmMaxProbesPerNode, w.opts.ProbesPerNode)
+			if d.NodeSlots > 0 && d.NodeSlots < maxPerNode {
+				maxPerNode = d.NodeSlots
+			}
+			cap := d.Nodes * maxPerNode
+			if cur, ok := caps[key]; !ok || cap > cur {
+				caps[key] = cap
+			}
+		}
+		pinSlotsBySelector = make(map[string]*pinSlotPool, len(caps))
+		for key, cap := range caps {
+			pinSlotsBySelector[key] = newPinSlotPool(cap)
+		}
+	}
 	forEach(ctx, len(domains), len(domains), func(di int) {
 		d := domains[di]
 		planDI := w.domainIndex(d.Name)
@@ -640,6 +710,10 @@ func (w *PreflightWarmer) cover(ctx context.Context, domains []schema.PlacementD
 		ran := make([]bool, len(items))
 		started := make([]bool, len(items))
 		sem := make(chan struct{}, w.imageWidth(d))
+		var pinSlots *pinSlotPool
+		if w.opts.PinLocal {
+			pinSlots = pinSlotsBySelector[selectorKey(d.Selector)]
+		}
 		var wg sync.WaitGroup
 		for n := 0; n < len(items); {
 			// The first item, in plan order, whose golden has settled.
@@ -676,6 +750,8 @@ func (w *PreflightWarmer) cover(ctx context.Context, domains []schema.PlacementD
 				defer func() { <-sem }()
 				if w.opts.Golden == GoldenPolicyFail && !t.ok(it.image) {
 					covs[k] = schema.ImageCoverage{Image: it.image, Nodes: []string{}, Wanted: d.Nodes, Error: "golden not ready"}
+				} else if w.opts.PinLocal {
+					covs[k] = w.coverImagePinned(ctx, planDI, it.index, d, it.image, w.opts.Backend.(ProbePinner), pinSlots)
 				} else {
 					covs[k] = w.coverImage(ctx, planDI, it.index, d, it.image)
 				}

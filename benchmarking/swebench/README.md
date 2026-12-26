@@ -601,8 +601,22 @@ configured by `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_INSECURE`.
    (`report -validate -footing warm -preflight-coverage` fails on it), so use
    `skip` only when each golden is ready before the pass or when the run needs
    no warm-footing report; `fail` waits and does not probe an image whose golden is not
-   ready, and reports its pairs short with `golden not ready`. The probes are deleted: the planner keeps each node's assigned
-   images under atelet's GC low watermark, so the layers stay until the run.
+   ready, and reports its pairs short with `golden not ready`. The default
+   pass deletes its probes. Planning below the GC low watermark reduces
+   eviction risk but cannot guarantee a cache hit at run time.
+
+   The experimental `-pin-local` path retains one locally suspended probe
+   environment per `(image, node)` in `pinned_probes` for cleanup with
+   `swebench-loader preflight-reap -coverage preflight-coverage.json`
+   (supporting `-concurrency`, `-delete-rate`, `-auth-token-file`,
+   `-tls-ca-file`, and `-tls-server-name`). It bypasses the server's
+   `WarmImage` cross-caller slot limits, `PW-4` (`nodes <= listed`) validation,
+   and `PW-7` selector-conflict checks (`NewPreflightWarmer` enforces the
+   256-probe round cap on both paths, and `-pin-local` enforces a per-selector
+   in-flight cap of `nodes * max(2, probes-per-node)`, clamped by `node_slots`
+   when set, client-side). Local suspend defers checkpoint uploads and does not
+   protect image layers or golden snapshots from eviction on Substrate v1.1.0.
+   Do not use it to claim cache residency.
 
 ## Run
 
@@ -689,8 +703,9 @@ the fallback (logging one warning if named tasks fell back).
 An `https://` `-endpoint` dials TLS with the system roots. `-tls-ca-file PATH`
 replaces them with a PEM trust bundle, and `-tls-server-name NAME` is the name
 the certificate must hold instead of the endpoint's host, for example
-`ate-env-api.ate-env.svc` over a port-forward. Both apply to `run` and
-`preflight` through ate-env-api and need an `https://` `-endpoint`.
+`ate-env-api.ate-env.svc` over a port-forward. Both apply to `run`,
+`preflight`, and `preflight-reap` through ate-env-api and need an `https://`
+`-endpoint`.
 
 For the 500-wide shapes, invoke [`./run-in-cluster.sh`](./run-in-cluster.sh)
 from an output directory outside the repository in a subshell so the copied
