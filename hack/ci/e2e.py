@@ -39,8 +39,8 @@ What it does:
      the whole output of a command that a second client suspends. With RS32_ROUTE_TIMEOUT=1 it lowers the router's
      --route-timeout to 30s, runs the RS-32 tests, and restores the router.
      Then runs the interactive attach checks (AT-33, AT-34) with bin/ate-env under a PTY: initial size
-     (30x100), resize (40x120), exit 7 and restored terminal state, then a session that prints before
-     and once after SuspendEnvironment and exits 0.
+     (30x100), resize (40x120), exit 7 and restored terminal state, then a session that sets a shell
+     variable and prints before SuspendEnvironment, prints the variable once after it, and exits 0.
   10. Grants ate-env-reporter the global viewer role, deploys it and waits for its first snapshot, then runs it on the host with -out-dir for three ticks and accepts the files with TestE2ESnapshotDir.
       Reads the securityContext back from the live ate-env-reporter pod (MH-5).
   11. Redeploys ate-env-api over TLS with an OIDC provider for the cluster's issuer and a policy, and without the
@@ -1546,16 +1546,21 @@ AT_HANDSHAKE_TIMEOUT = 10.0
 AT_POST_EXIT_DRAIN_TIMEOUT = 0.5
 AT_DIAG_OUTPUT_BYTES = 4096
 AT_MAX_OUTPUT_BYTES = 1 << 20
-AT34_BEFORE_CMD = b"printf 'AT34_BEFORE_%s\\n' OK\n"
-AT34_BEFORE_MARKER = b"AT34_BEFORE_OK"
-AT34_AFTER_CMD = b"printf 'AT34_AFTER_%s\\n' OK\n"
-AT34_AFTER_MARKER = b"AT34_AFTER_OK"
+# AT-34 sets an unexported shell variable before the suspend and prints its
+# value after the resume. A reconnect that starts a fresh shell prints an empty
+# value, so the check fails when the original shell state is gone.
+AT34_STATE_VALUE = b"KEPT"
+AT34_BEFORE_CMD = b"at34_state=KEPT; printf 'AT34_BEFORE_%s\\n' \"$at34_state\"\n"
+AT34_BEFORE_MARKER = b"AT34_BEFORE_" + AT34_STATE_VALUE
+AT34_AFTER_CMD = b"printf 'AT34_AFTER_%s\\n' \"$at34_state\"\n"
+AT34_AFTER_MARKER = b"AT34_AFTER_" + AT34_STATE_VALUE
 # Optional leading CSI sequences cover readline bracketed-paste toggles such as
 # ESC[?2004l right before a command's output line.
 _AT_LINE_PREFIX = rb"(?:^|[\r\n])(?:\x1b\[[0-?]*[ -/]*[@-~])*"
 _AT_STTY_SIZE_RE = re.compile(_AT_LINE_PREFIX + rb"(\d+) (\d+)\r?\n")
 _AT34_BEFORE_RE = re.compile(_AT_LINE_PREFIX + re.escape(AT34_BEFORE_MARKER) + rb"\r?\n")
-_AT34_AFTER_RE = re.compile(_AT_LINE_PREFIX + re.escape(AT34_AFTER_MARKER) + rb"\r?\n")
+# Matches any value, so a lost variable fails with its own message instead of a timeout.
+_AT34_AFTER_RE = re.compile(_AT_LINE_PREFIX + rb"AT34_AFTER_([A-Za-z0-9]*)\r?\n")
 _AT_WAIT_SLICE = 0.05
 _AT_CLEANUP_DRAIN_CHUNK = 65536
 
@@ -2063,7 +2068,8 @@ def _check_at34_suspend_session(
     ate_env: Path, env_id: str, endpoint: str, ns: str, attach_argv: list[str], cli_env: dict[str, str]
 ) -> None:
     """AT-34: checks output before SuspendEnvironment, survival across suspend,
-    single-copy output after resume, and exit 0."""
+    single-copy output after resume of a shell variable set before the suspend,
+    and exit 0."""
     rows, cols = AT_INITIAL_SIZE
     lib.step("  AT-34: attach across SuspendEnvironment, print once after resume, exit 0...")
     with _open_pty_session(attach_argv, cli_env, rows, cols) as session:
@@ -2092,9 +2098,15 @@ def _check_at34_suspend_session(
         session.drain()
         after_mark = len(session.output)
         session.send(AT34_AFTER_CMD, timeout=AT_STEP_TIMEOUT, what="AT-34: command after suspend")
-        session.wait_for_line(
+        after = session.wait_for_line(
             _AT34_AFTER_RE, start=after_mark, timeout=AT_STEP_TIMEOUT, what="AT-34: output after suspend"
         )
+        if after.group(1) != AT34_STATE_VALUE:
+            raise RuntimeError(
+                f"AT-34: shell state lost across SuspendEnvironment: printed "
+                f"AT34_AFTER_{after.group(1).decode()}, want {AT34_AFTER_MARKER.decode()}; "
+                f"attach reached a new shell ({session.diagnostics()})"
+            )
         _require_marker_once(session, AT34_AFTER_MARKER, "AT-34")
 
         session.send(b"exit 0\n", timeout=AT_STEP_TIMEOUT, what="AT-34: exit 0")
@@ -2102,7 +2114,7 @@ def _check_at34_suspend_session(
         _require_exit_code(session, status, 0, "AT-34")
         _require_marker_once(session, AT34_BEFORE_MARKER, "AT-34")
         _require_marker_once(session, AT34_AFTER_MARKER, "AT-34")
-    lib.step("  AT-34: passed (before and after markers printed once, exit 0)")
+    lib.step("  AT-34: passed (before and after markers printed once, shell state kept, exit 0)")
 
 
 def check_at_attach(

@@ -374,8 +374,9 @@ Proposed, to be decided in the review:
 - **Kind e2e** (`hack/ci/e2e.py`): `AT-33` and `AT-34` run `bin/ate-env <id> attach` under a Python
   `pty.fork()`, so the CLI owns the PTY as its controlling terminal and a size change raises a real
   `SIGWINCH`. `AT-33` checks `stty size`, a resize, `exit 7` and the restored terminal state.
-  `AT-34` types a command before the suspend so an input stream is open, suspends the environment
-  mid-session, and types a command after the resume.
+  `AT-34` types a command before the suspend that sets an unexported shell variable, so an input
+  stream is open, suspends the environment mid-session, and prints the variable after the resume, so
+  a reconnect to a new shell fails.
 
 ## Pull requests
 

@@ -1464,6 +1464,9 @@ _FAKE_ATTACH_PY = textwrap.dedent(
             time.sleep(1.0)
 
     exit_flag = state_dir / "exit_now"
+    # Unexported shell variables. drop_state_on_resume loses them once the
+    # environment has resumed, as a reconnect to a fresh shell would.
+    shell_vars = {}
     buf = bytearray()
     while True:
         if exit_flag.exists():
@@ -1497,10 +1500,14 @@ _FAKE_ATTACH_PY = textwrap.dedent(
                             size = pending
                             pending = None
                     write_all(f"\\x1b[?2004l\\r{size[0]} {size[1]}\\r\\n".encode())
-            elif line == "printf 'AT34_BEFORE_%s\\\\n' OK":
+            elif line == "at34_state=KEPT; printf 'AT34_BEFORE_%s\\\\n' \\"$at34_state\\"":
+                shell_vars["at34_state"] = "KEPT"
                 if mode != "echo_only":
-                    write_all(b"\\x1b[?2004l\\rAT34_BEFORE_OK\\r\\n")
-            elif line == "printf 'AT34_AFTER_%s\\\\n' OK":
+                    write_all(b"\\x1b[?2004l\\rAT34_BEFORE_KEPT\\r\\n")
+            elif line == "printf 'AT34_AFTER_%s\\\\n' \\"$at34_state\\"":
+                if mode == "drop_state_on_resume" and (state_dir / "resumed").exists():
+                    shell_vars.clear()
+                value = shell_vars.get("at34_state", "")
                 (state_dir / "after_seen.json").write_text(
                     json.dumps({
                         "suspended": (state_dir / "suspended").exists(),
@@ -1508,19 +1515,20 @@ _FAKE_ATTACH_PY = textwrap.dedent(
                     }),
                     encoding="utf-8",
                 )
+                out = f"AT34_AFTER_{value}\\r\\n".encode()
                 if mode == "dup_after_immediate":
-                    write_all(b"AT34_AFTER_OK\\r\\nAT34_AFTER_OK\\r\\n")
+                    write_all(out + out)
                 else:
-                    write_all(b"\\x1b[?2004l\\rAT34_AFTER_OK\\r\\n")
+                    write_all(b"\\x1b[?2004l\\r" + out)
             elif line.startswith("exit "):
                 code = int(line.split()[1])
                 if mode == "hang_exit":
                     while True:
                         time.sleep(1.0)
                 if mode == "dup_after_late":
-                    write_all(b"AT34_AFTER_OK\\r\\n")
+                    write_all(b"AT34_AFTER_KEPT\\r\\n")
                 elif mode == "dup_before":
-                    write_all(b"AT34_BEFORE_OK\\r\\n")
+                    write_all(b"AT34_BEFORE_KEPT\\r\\n")
                 if mode != "leave_raw":
                     restore()
                 if mode == "wrong_exit":
@@ -2009,9 +2017,9 @@ def test_at34_passes_when_environment_is_already_running_after_suspend(monkeypat
 @pytest.mark.parametrize(
     "mode, marker",
     [
-        ("dup_after_immediate", "AT34_AFTER_OK"),
-        ("dup_after_late", "AT34_AFTER_OK"),
-        ("dup_before", "AT34_BEFORE_OK"),
+        ("dup_after_immediate", "AT34_AFTER_KEPT"),
+        ("dup_after_late", "AT34_AFTER_KEPT"),
+        ("dup_before", "AT34_BEFORE_KEPT"),
     ],
 )
 def test_at34_fails_on_duplicate_output(monkeypatch, tmp_path, mode, marker):
@@ -2022,6 +2030,23 @@ def test_at34_fails_on_duplicate_output(monkeypatch, tmp_path, mode, marker):
         _run_at34_only(monkeypatch, wrapper)
     assert _open_fds() == fds_before
     _assert_children_reaped(state_dir)
+    assert "delete" in runner.verbs() and runner.verbs()[-1] == "kubectl-logs"
+
+
+def test_at34_fails_when_shell_state_is_lost_on_resume(monkeypatch, tmp_path):
+    """AT-34: fails when the shell after the resume lacks the variable set
+    before the suspend, even though the CLI stays alive and each marker line
+    prints once."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode="drop_state_on_resume")
+    fds_before = _open_fds()
+    with pytest.raises(
+        RuntimeError,
+        match=r"AT-34: shell state lost across SuspendEnvironment: printed AT34_AFTER_, want AT34_AFTER_KEPT",
+    ):
+        _run_at34_only(monkeypatch, wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert json.loads((state_dir / "after_seen.json").read_text()) == {"suspended": True, "resumed": True}
     assert "delete" in runner.verbs() and runner.verbs()[-1] == "kubectl-logs"
 
 
