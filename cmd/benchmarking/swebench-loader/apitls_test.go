@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"net"
 	"os"
 	"path/filepath"
@@ -285,6 +286,25 @@ func TestCA12SWEBenchLoaderTLSFlags(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "https://") {
 			t.Fatalf("preflight-reap -tls-ca-file with plaintext -endpoint = %v, want error naming https://", err)
 		}
+		// 0 pinned probes must still validate TLS flags before returning early.
+		zeroCovPath := filepath.Join(t.TempDir(), "zero-cov.json")
+		zeroRaw, _ := json.Marshal(schema.PreflightCoverage{
+			SchemaVersion: schema.SchemaVersion,
+			RunID:         "tls-reap-zero",
+			StartedAt:     time.Now().UTC(),
+			FinishedAt:    time.Now().UTC(),
+		})
+		if err := os.WriteFile(zeroCovPath, zeroRaw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err = preflightReapCmd([]string{
+			"-coverage", zeroCovPath,
+			"-endpoint", "127.0.0.1:1",
+			"-tls-ca-file", trust,
+		}, &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "https://") {
+			t.Fatalf("preflight-reap (0 pins) -tls-ca-file with plaintext -endpoint = %v, want error naming https://", err)
+		}
 	})
 
 	t.Run("preflight-reap over TLS", func(t *testing.T) {
@@ -312,8 +332,8 @@ func TestCA12SWEBenchLoaderTLSFlags(t *testing.T) {
 		if ok, err := runReap(t, "-tls-ca-file", trust, "-tls-server-name", name); ok == 0 || err != nil {
 			t.Fatalf("preflight-reap over TLS = (%d, %v), want (>=1, nil)", ok, err)
 		}
-		if ok, _ := runReap(t); ok != 0 {
-			t.Fatalf("preflight-reap reached %d RPCs over TLS without TLS flags, want 0", ok)
+		if ok, err := runReap(t); ok != 0 || err == nil {
+			t.Fatalf("preflight-reap without TLS flags = (%d, %v), want (0, non-nil error)", ok, err)
 		}
 	})
 }

@@ -398,6 +398,10 @@ const (
 	deleteRetryBudget = 2 * time.Minute
 	deleteBackoffMin  = time.Second
 	deleteBackoffMax  = 30 * time.Second
+	// probeCreateAttemptTimeout matches WarmImage's per-attempt create deadline
+	// so a hung CreateEnvironment call fails and retries instead of consuming
+	// the full ProbeTimeout.
+	probeCreateAttemptTimeout = 30 * time.Second
 )
 
 func defaultDeleteLimits() deleteLimits {
@@ -443,7 +447,10 @@ func (l deleteLimits) do(ctx context.Context, del func(context.Context) error) e
 
 // isRetryableDelete reports whether a failed delete is worth another try:
 // the codes isTransient retries, ResourceExhausted, and a message that
-// carries the bucket's own rate-limit error under another code. Where each
+// carries the bucket's own rate-limit error under another code. Permanent TLS
+// errors on Unavailable (x509 verification, plaintext endpoint over https://,
+// or a rejected client certificate) are not retried, while transient TLS
+// handshake failures (EOF, connection reset, deadline) still retry. Where each
 // comes from: Substrate's DeleteActor returns the delete workflow's joined
 // errors uncoded, the snapshot release among them, and ate-env-api's
 // toGRPCError maps an uncoded or Unknown error to Internal, which
@@ -457,7 +464,10 @@ func isRetryableDelete(err error) bool {
 		return false
 	}
 	msg := st.Message()
-	if strings.Contains(msg, "authentication handshake failed") || strings.Contains(msg, "x509:") {
+	if st.Code() == codes.Unavailable &&
+		(strings.Contains(msg, "x509:") ||
+			strings.Contains(msg, "tls: first record does not look like a TLS handshake") ||
+			routertls.RejectedCertificate(err)) {
 		return false
 	}
 	if st.Code() == codes.ResourceExhausted || isTransient(err) {
@@ -610,7 +620,7 @@ func (b *EnvBackend) probeInfo(ctx context.Context, e *env.Env) (*ateenvv1alpha.
 		}
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, err
 		case <-time.After(wait):
 		}
 		wait = min(wait*2, maxWait)
@@ -633,7 +643,7 @@ func (b *EnvBackend) wakeProbe(ctx context.Context, e *env.Env) error {
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return err
 		case <-time.After(wait):
 		}
 		wait = min(wait*2, maxWait)
@@ -658,7 +668,9 @@ func (b *EnvBackend) CreateProbe(ctx context.Context, id, image string, opts Cre
 	wait := b.probeBackoff()
 	maxWait := 5 * wait
 	for {
-		e, err = b.client.Create(ctx, req)
+		actx, acancel := context.WithTimeout(ctx, probeCreateAttemptTimeout)
+		e, err = b.client.Create(actx, req)
+		acancel()
 		if err == nil {
 			break
 		}
@@ -673,7 +685,6 @@ func (b *EnvBackend) CreateProbe(ctx context.Context, id, image string, opts Cre
 		}
 		select {
 		case <-ctx.Done():
-			err = ctx.Err()
 		case <-time.After(wait):
 			wait = min(wait*2, maxWait)
 			continue
@@ -682,11 +693,11 @@ func (b *EnvBackend) CreateProbe(ctx context.Context, id, image string, opts Cre
 	}
 	if err != nil {
 		if cut {
-			return "", envSandbox{e: b.client.Env(b.atespace, id), deletes: b.deletes}, fmt.Errorf("create %s: %w", id, err)
+			return "", envSandbox{e: b.client.Env(b.atespace, id), deletes: b.deletes, cutOff: true}, cutOffCreateError{err: fmt.Errorf("create %s: %w", id, err)}
 		}
 		return "", nil, fmt.Errorf("create %s: %w", id, err)
 	}
-	sb := envSandbox{e: e, deletes: b.deletes}
+	sb := envSandbox{e: e, deletes: b.deletes, cutOff: cut}
 	info, err := b.probeInfo(ctx, e)
 	if err != nil {
 		return "", sb, fmt.Errorf("info %s: %w", id, err)
@@ -805,7 +816,10 @@ func imageStateFrom(st *ateenvv1alpha.ImageStatus) ImageState {
 type envSandbox struct {
 	e       *env.Env
 	deletes deleteLimits
+	cutOff  bool
 }
+
+func (s envSandbox) wasCutOff() bool { return s.cutOff }
 
 // Run starts the command, polls until it exits and then reads its output
 // (env.ShellRequest.Poll). The SDK's streaming Run holds one request open

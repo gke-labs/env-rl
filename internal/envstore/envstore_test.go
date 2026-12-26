@@ -323,21 +323,21 @@ func TestRunFailsWhenTheFirstListDoesNot(t *testing.T) {
 }
 
 // TestTheInformerSelectsTheObjectsOfTheStore: the list and the watch carry
-// the store's label, thus the informer holds no other ConfigMap of the
-// namespace.
+// the store's label and exclude template records (TG-13), thus the informer
+// holds no other ConfigMap of the namespace.
 func TestTheInformerSelectsTheObjectsOfTheStore(t *testing.T) {
 	_, client := newStore(t)
 	seen := map[string]bool{}
 	for _, a := range client.Actions() {
 		switch a := a.(type) {
 		case k8stesting.ListActionImpl:
-			seen["list"] = a.GetListRestrictions().Labels.String() == LabelAtespace
+			seen["list"] = a.GetListRestrictions().Labels.String() == envSelector
 		case k8stesting.WatchActionImpl:
-			seen["watch"] = a.GetWatchRestrictions().Labels.String() == LabelAtespace
+			seen["watch"] = a.GetWatchRestrictions().Labels.String() == envSelector
 		}
 	}
 	if !seen["list"] || !seen["watch"] {
-		t.Errorf("label selector on the informer's calls: %v, want %q on the list and the watch", seen, LabelAtespace)
+		t.Errorf("label selector on the informer's calls: %v, want %q on the list and the watch", seen, envSelector)
 	}
 }
 

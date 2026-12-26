@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"math"
@@ -26,6 +27,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -479,10 +481,11 @@ func TestPW56PreflightPinLocalSuspendFailureEventsAndEarlyStop(t *testing.T) {
 	}
 }
 
-// PW-56 / PW-25 / PW-12: cut-off CreateProbe errors trigger cleanup (including
-// late-landing settle and undeleted_probes reporting), sb != nil wake failures
-// delete the probe, and create refusals (AlreadyExists, InvalidArgument,
-// FailedPrecondition, PermissionDenied, NotFound) do not delete.
+// PW-56 / PW-25 / PW-12 (single settle re-check; no post-round List sweep):
+// cut-off CreateProbe errors trigger cleanup (including late-landing settle
+// and undeleted_probes reporting), sb != nil wake failures delete the probe,
+// and create refusals (AlreadyExists, InvalidArgument, FailedPrecondition,
+// PermissionDenied, NotFound) do not delete.
 func TestPW56PreflightPinLocalCutOffCreatesAndRefusals(t *testing.T) {
 	singlePlan := func() *schema.ImagePlacement {
 		return &schema.ImagePlacement{
@@ -754,6 +757,181 @@ func TestPW56PreflightPinLocalBoundsAndConcurrencyCap(t *testing.T) {
 			t.Errorf("peakInflight = %d, want <= %d", b.peakInflight, DefaultPreflightProbesPerNode)
 		}
 	})
+
+	t.Run("node_slots=8 with ppn=2 caps peak at max(2, ppn)", func(t *testing.T) {
+		b := newFakePinBackend("node-a")
+		b.createFn = func(_ context.Context, id, _ string, _ CreateOptions) (string, Sandbox, error) {
+			b.mu.Lock()
+			b.created[id] = "node-a"
+			b.inflight++
+			if b.inflight > b.peakInflight {
+				b.peakInflight = b.inflight
+			}
+			b.mu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+			return "node-a", &fakePinnedSandbox{id: id, backend: b}, nil
+		}
+		plan := &schema.ImagePlacement{
+			SchemaVersion: schema.SchemaVersion,
+			UnpackFactor:  1.0,
+			Replication:   1,
+			Domains: []schema.PlacementDomain{
+				{Name: "pool-a", Selector: map[string]string{"pool": "shared"}, Nodes: 1, NodeSlots: 8},
+				{Name: "pool-b", Selector: map[string]string{"pool": "shared"}, Nodes: 1, NodeSlots: 8},
+			},
+			Images: []schema.ImagePlacementEntry{
+				{Image: "img-1", Domains: []string{"pool-a", "pool-b"}},
+				{Image: "img-2", Domains: []string{"pool-a", "pool-b"}},
+			},
+		}
+		warmer, err := NewPreflightWarmer(PreflightOptions{
+			Plan:             plan,
+			Backend:          b,
+			RunID:            "pin-ns8",
+			ProbesPerNode:    2,
+			ImageConcurrency: 4,
+			MaxRounds:        1,
+			PinLocal:         true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cov, err := warmer.Run(t.Context())
+		if err != nil || !cov.Complete {
+			t.Fatalf("Run = (complete=%v, err=%v), want (true, nil)", cov != nil && cov.Complete, err)
+		}
+		// Shared selector pool caps both domains combined at nodes * max(2, ppn) = 2.
+		if b.peakInflight > 2 {
+			t.Errorf("peakInflight = %d, want <= 2 for shared selector cap", b.peakInflight)
+		}
+	})
+}
+
+type cutOffTestSandbox struct {
+	*fakePinnedSandbox
+	cutOff bool
+}
+
+func (s *cutOffTestSandbox) wasCutOff() bool { return s.cutOff }
+
+// PW-12: settle re-check runs on uncertain outcomes even when the first delete
+// returns nil (e.g., Unavailable then NotFound inside deleteLimits.do), when a
+// cut-off create is followed by ResourceExhausted, and when a cut-off create
+// is followed by a confirmed duplicate.
+func TestPW12SettleRecheckCutOffPaths(t *testing.T) {
+	singlePlan := func() *schema.ImagePlacement {
+		return &schema.ImagePlacement{
+			SchemaVersion: schema.SchemaVersion,
+			UnpackFactor:  1.0,
+			Replication:   1,
+			Domains: []schema.PlacementDomain{
+				{Name: "pool-a", Selector: map[string]string{"pool": "a"}, Nodes: 1, NodeSlots: 8},
+			},
+			Images: []schema.ImagePlacementEntry{
+				{Image: "img-1", Domains: []string{"pool-a"}},
+			},
+		}
+	}
+
+	t.Run("delete returns nil after retried NotFound still runs settle recheck", func(t *testing.T) {
+		b := newFakePinBackend("node-a")
+		var delCalls int
+		b.createFn = func(_ context.Context, id, _ string, _ CreateOptions) (string, Sandbox, error) {
+			return "", nil, status.Error(codes.Unavailable, "cut off")
+		}
+		b.deleteFn = func(_ context.Context, _ string) error {
+			b.mu.Lock()
+			delCalls++
+			call := delCalls
+			b.mu.Unlock()
+			// Simulate deleteLimits.do returning nil after Unavailable -> NotFound.
+			if call == 1 {
+				return nil
+			}
+			return nil
+		}
+		warmer, err := NewPreflightWarmer(PreflightOptions{
+			Plan:          singlePlan(),
+			Backend:       b,
+			RunID:         "pin-late2",
+			ProbesPerNode: 1,
+			MaxRounds:     1,
+			PinLocal:      true,
+			wakeBackoff:   time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = warmer.Run(t.Context())
+		if delCalls < 2 {
+			t.Fatalf("delete calls = %d, want >= 2 (initial nil + settle re-check)", delCalls)
+		}
+	})
+
+	t.Run("cut-off then ResourceExhausted runs settle recheck", func(t *testing.T) {
+		b := newFakePinBackend("node-a")
+		var delCalls int
+		b.createFn = func(_ context.Context, id, _ string, _ CreateOptions) (string, Sandbox, error) {
+			sb := &cutOffTestSandbox{fakePinnedSandbox: &fakePinnedSandbox{id: id, backend: b}, cutOff: true}
+			return "", sb, cutOffCreateError{err: status.Error(codes.ResourceExhausted, "quota")}
+		}
+		b.deleteFn = func(_ context.Context, _ string) error {
+			b.mu.Lock()
+			delCalls++
+			b.mu.Unlock()
+			return env.ErrNotFound
+		}
+		warmer, err := NewPreflightWarmer(PreflightOptions{
+			Plan:          singlePlan(),
+			Backend:       b,
+			RunID:         "pin-late3",
+			ProbesPerNode: 1,
+			MaxRounds:     1,
+			PinLocal:      true,
+			wakeBackoff:   time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = warmer.Run(t.Context())
+		if delCalls < 2 {
+			t.Fatalf("delete calls = %d, want >= 2 (settle re-check for cut-off + ResourceExhausted)", delCalls)
+		}
+	})
+
+	t.Run("cut-off then confirmed duplicate runs settle recheck", func(t *testing.T) {
+		b := newFakePinBackend("node-a")
+		var delCalls int
+		b.createFn = func(_ context.Context, id, _ string, _ CreateOptions) (string, Sandbox, error) {
+			b.mu.Lock()
+			b.created[id] = "node-a"
+			b.mu.Unlock()
+			return "node-a", &cutOffTestSandbox{fakePinnedSandbox: &fakePinnedSandbox{id: id, backend: b}, cutOff: true}, nil
+		}
+		b.deleteFn = func(_ context.Context, _ string) error {
+			b.mu.Lock()
+			delCalls++
+			b.mu.Unlock()
+			return nil
+		}
+		warmer, err := NewPreflightWarmer(PreflightOptions{
+			Plan:          singlePlan(),
+			Backend:       b,
+			RunID:         "pin-late4",
+			ProbesPerNode: 2,
+			MaxRounds:     1,
+			PinLocal:      true,
+			wakeBackoff:   time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = warmer.Run(t.Context())
+		// 1 of 2 probes is pinned, 1 is a cut-off duplicate -> must get initial delete + settle re-check.
+		if delCalls < 2 {
+			t.Fatalf("delete calls = %d, want >= 2 (settle re-check for cut-off duplicate)", delCalls)
+		}
+	})
 }
 
 // PW-56: empty node return from ProbePinner fails and deletes the probe; a
@@ -960,6 +1138,76 @@ func TestPW57ReapPinnedProbesMidReapCancellationAndDeadline(t *testing.T) {
 	}
 	if res.Total != 4 || res.Skipped != 3 || len(res.Failed) != 1 {
 		t.Fatalf("ReapResult = %+v, want Total=4 Skipped=3 Failed=1", res)
+	}
+}
+
+// PW-57: pre-canceled ctx invokes deleter 0 times and reports Skipped == Total.
+func TestPW57ReapPinnedProbesPreCanceledSkipsAll(t *testing.T) {
+	cov := &schema.PreflightCoverage{
+		Domains: []schema.DomainCoverage{
+			{
+				Name: "pool-a",
+				Images: []schema.ImageCoverage{
+					{
+						Image: "img-1",
+						PinnedProbes: map[string]string{
+							"n1": "p-1",
+							"n2": "p-2",
+							"n3": "p-3",
+							"n4": "p-4",
+						},
+					},
+				},
+			},
+		},
+	}
+	for _, conc := range []int{1, 4} {
+		for iter := range 20 {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			var calls atomic.Int32
+			res, err := ReapPinnedProbes(ctx, cov, func(context.Context, string) error {
+				calls.Add(1)
+				return nil
+			}, conc)
+			if calls.Load() != 0 {
+				t.Fatalf("conc=%d iter=%d: deleter called %d times on pre-canceled ctx, want 0", conc, iter, calls.Load())
+			}
+			if res.Skipped != res.Total || len(res.Failed) != 0 {
+				t.Fatalf("conc=%d iter=%d: res=%+v, want Skipped==Total and 0 Failed", conc, iter, res)
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("conc=%d iter=%d: err=%v, want context.Canceled", conc, iter, err)
+			}
+		}
+	}
+}
+
+// PW-57: ReapPinnedProbes lists all failed IDs even when more than 5 fail.
+func TestPW57ReapPinnedProbesListsAllFailedIDs(t *testing.T) {
+	pins := map[string]string{}
+	for i := 1; i <= 7; i++ {
+		pins[fmt.Sprintf("n%d", i)] = fmt.Sprintf("probe-fail-%d", i)
+	}
+	cov := &schema.PreflightCoverage{
+		Domains: []schema.DomainCoverage{
+			{Name: "pool-a", Images: []schema.ImageCoverage{{Image: "img-1", PinnedProbes: pins}}},
+		},
+	}
+	res, err := ReapPinnedProbes(t.Context(), cov, func(_ context.Context, id string) error {
+		return fmt.Errorf("boom-%s", id)
+	}, 4)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if len(res.Failed) != 7 {
+		t.Fatalf("len(res.Failed) = %d, want 7", len(res.Failed))
+	}
+	for i := 1; i <= 7; i++ {
+		want := fmt.Sprintf("probe-fail-%d", i)
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err %q missing failed probe ID %q", err.Error(), want)
+		}
 	}
 }
 

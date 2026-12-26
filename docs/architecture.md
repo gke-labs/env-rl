@@ -60,16 +60,18 @@ from inside the environment).
 ### `ate-env-api` and `internal/apiservice`
 
 - **Owns**: gRPC API (`EnvironmentService`, `ProcessService`, `FileSystemService`), bearer auth,
-  `ActorTemplate` derivation (`imagetemplate.go`), wake retries (`wakeretry.go`), router pooling
-  (`-router-pool-size`), `boundedAwakeCache` (`-reactive-wake`), `ListPlacementDomains`, `WarmImage`
-  (`-warm-max-probes-per-node`, `placement.go`), egress policies (`egresspolicy.go`),
+  `ActorTemplate` derivation (`imagetemplate.go`) and its opt-in per-atespace quota
+  (`templatequota.go`, `--derived-templates-per-atespace`), wake retries (`wakeretry.go`), router
+  pooling (`-router-pool-size`), `boundedAwakeCache` (`-reactive-wake`), `ListPlacementDomains`,
+  `WarmImage` (`-warm-max-probes-per-node`, `placement.go`), egress policies (`egresspolicy.go`),
   `CheckEnvironmentEgress` (`egresscheck.go`), the wait of `SetEnvironmentEgressPolicy`
   (`egresswait.go`, `-egress-policy-cache-ttl`), and `ProbeEnvironment` (`probe.go`).
-- **Calls**: `internal/ate.Client` (`internal/envstore.Store` under `-environment-store=configmaps`)
-  and `atenet` via `s.guestSession` (`routerConns` when pooled). The egress wait and
-  `ProbeEnvironment` call `s.routerConn`, the dial of `guestSession` without the wake, so that their
-  probes do not resume a suspended environment (enforced by `EG-40`/`EG-41` tests and
-  `TestAE24ProbeSendsNoRouterRequestUnlessRunning`).
+- **Calls**: `internal/ate.Client`, `internal/envstore.Store` (under
+  `-environment-store=configmaps`), `internal/envstore.TemplateStore` (when `Server.TemplateGCIdle`
+  is positive; no CLI flag yet), and `atenet` via `s.guestSession` (`routerConns` when pooled). The
+  egress wait and `ProbeEnvironment` call `s.routerConn`, the dial of `guestSession` without the
+  wake, so that their probes do not resume a suspended environment (enforced by `EG-40`/`EG-41`
+  tests and `TestAE24ProbeSendsNoRouterRequestUnlessRunning`).
 - **Must not do**: Must not run local commands, buffer full files, or track processes in memory.
   `guestSession` checks `s.ensureAwake` (or `boundedAwakeCache`) and closes unpooled conns.
 
@@ -225,7 +227,20 @@ Key non-obvious points:
   with `codes.FailedPrecondition` if missing or `codes.InvalidArgument` if `DeriveImageTemplate`
   finds neither free `"guest"`/`GuestMountPath` (`/ate`) (`checkGuestSlotFree`) nor one
   digest-pinned `"guest"` image volume alone at `/ate` with `command[0]` starting the guest
-  (`checkGuestMounted`, `checkGuestCommand`). Runtime layers carry over.
+  (`checkGuestMounted`, `checkGuestCommand`). Runtime layers carry over. When
+  `DerivedTemplatesPerAtespace` (`--derived-templates-per-atespace`) is positive on an ordinary
+  create (`quotaEnforce`), `checkDerivedTemplateQuota` counts derived templates without
+  `delete_time` in the atespace (via coalesced `ListActorTemplates`, cached for
+  `derivedTemplateCountTTL`, 10 s, per atespace in `templateCountCache`) before
+  `CreateActorTemplate`. At or above the limit, it re-reads the derived template once to reuse a
+  concurrent winner, and otherwise refuses with `codes.ResourceExhausted` and no
+  `ate-env-start-failure` trailer. `recreateFailedImageTemplate` skips the quota check
+  (`quotaReplaceBracketed`) and brackets the replacement with `beginReplace`/`finishCreate` so a
+  warm cache from before the replacement is not double-counted while any refresh overlapping the
+  replacement gap still counts the new template (invalidating on a delete without a live
+  replacement). When that delete loop hands off to an unlocked delete wait (`recreateWaitReplace`),
+  the same `ensureImageTemplate` call keeps the quota exemption and tracks the new template via
+  `quotaReplaceTracked` (`beginCreate`/`finishCreate`).
 - Derived templates running the same digest at another path match (`sameImageDigest`); on mismatch,
   `CreateEnvironment`, `GetImageStatus`, `EnsureImageTemplate`, and `WarmImage` return
   `codes.FailedPrecondition`.
@@ -343,7 +358,11 @@ Key non-obvious points:
   (`evictGuest` on `Delete`), `routerConns` (`-router-pool-size`), `boundedAwakeCache`
   (`-reactive-wake`), `mcp.Server`, `imageTemplateLocks`, and `internal/envstore`. Under
   `-environment-store=configmaps` (`-environment-store-qps`, `-environment-store-burst`),
-  `internal/envstore` keeps one `ConfigMap` per actor UID (`SweepOrphans`, `ActorUIDs`).
+  `internal/envstore` keeps one `ConfigMap` per actor UID (`SweepOrphans`, `ActorUIDs`). When
+  `Server.TemplateGCIdle` is positive (no CLI flag or deleting sweep yet), `envstore.TemplateStore`
+  runs a second informer over `ate-env-tmpl.<atespace>.<template>` `ConfigMap`s labeled
+  `ate-env.dev/template-atespace` and keeps the unlabeled `ate-env-template-gc` epoch `ConfigMap`
+  (`SweepTemplateRecords`, `TG-9` to `TG-22`, `TG-44`, `TG-45`).
 - **Substrate control plane (`ateapi`) is the source of truth**: Stores actor records, templates,
   worker pool allocations, and state transitions in PostgreSQL.
 - **Snapshots**: Suspended actors persist memory pages and filesystem layers in object storage

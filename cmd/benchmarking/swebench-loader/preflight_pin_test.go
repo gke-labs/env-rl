@@ -20,16 +20,20 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	env "github.com/agent-substrate/env/clients/go"
 	"github.com/agent-substrate/env/internal/benchmarking/schema"
 	"github.com/agent-substrate/env/internal/benchmarking/swebench"
+	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"google.golang.org/grpc"
 )
 
 type cliPinSandbox struct {
@@ -401,5 +405,73 @@ func TestPW57PreflightReapDeleteRateValidation(t *testing.T) {
 		if called != 1 {
 			t.Errorf("-delete-rate %s: deleter called %d times, want 1", good, called)
 		}
+	}
+}
+
+// PW-57: preflight-reap wires -delete-rate into NewEnvBackend (WithDeleteRate)
+// when talking to a real gRPC server.
+func TestPW57PreflightReapDeleteRatePacing(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nDel atomic.Int32
+	srv := grpc.NewServer()
+	ateenvv1alpha.RegisterEnvironmentServiceServer(srv, countingCreates{n: &nDel})
+	go srv.Serve(lis)
+	defer srv.Stop()
+
+	covPath := filepath.Join(t.TempDir(), "cov.json")
+	raw, err := json.Marshal(schema.PreflightCoverage{
+		SchemaVersion: schema.SchemaVersion,
+		RunID:         "rate-test",
+		StartedAt:     time.Now().UTC(),
+		FinishedAt:    time.Now().UTC(),
+		Domains: []schema.DomainCoverage{
+			{
+				Name:      "pool-a",
+				Nodes:     3,
+				NodesSeen: []string{"n1", "n2", "n3"},
+				Complete:  true,
+				Images: []schema.ImageCoverage{
+					{
+						Image:    "img-1",
+						Nodes:    []string{"n1", "n2", "n3"},
+						Wanted:   3,
+						Complete: true,
+						PinnedProbes: map[string]string{
+							"n1": "p-1",
+							"n2": "p-2",
+							"n3": "p-3",
+						},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(covPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	start := time.Now()
+	if err := preflightReapCmd([]string{
+		"-coverage", covPath,
+		"-endpoint", lis.Addr().String(),
+		"-delete-rate", "1.9",
+		"-concurrency", "3",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("preflightReapCmd: %v (stderr: %s)", err, stderr.String())
+	}
+	elapsed := time.Since(start)
+	if nDel.Load() != 3 {
+		t.Fatalf("deletes = %d, want 3", nDel.Load())
+	}
+	// At 1.9/s (burst 1), 3 deletes require 2 token intervals (~1.05s).
+	if elapsed < 700*time.Millisecond {
+		t.Fatalf("3 deletes at -delete-rate 1.9 completed in %v, expected >= 700ms pacing", elapsed)
 	}
 }

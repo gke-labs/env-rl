@@ -15,15 +15,19 @@
 """Unit tests for the helpers of hack/ci/e2e.py, without a cluster: the
 global viewer binding (the pure merge, and the read and the ensure over a
 scripted lib.run), the manifest hardening checks MH-4, MH-5, MH-13 and MH-16,
-the TLS plumbing of CA-19, the OIDC and policy check CA-21, and the minted
-capability check CA-76."""
+the TLS plumbing of CA-19, the OIDC and policy check CA-21, the minted
+capability check CA-76, the resume phase RS-30 to RS-32, and the interactive
+attach checks AT-33 and AT-34."""
 
 import contextlib
+import fcntl
 import json
 import os
 import re
 import subprocess
 import sys
+import textwrap
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1368,3 +1372,763 @@ def test_rs32_refuses_a_router_that_sets_a_route_timeout(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="already sets --route-timeout"):
         _run_rs_phase(monkeypatch, tmp_path, kubectl, rs32=True)
     assert not kubectl.runs("--type=json")
+
+
+# AT-33 and AT-34 (docs/plans/interactive-attach): real pty.fork() sessions
+# against a fake ate-env script, with lib.run and lib.port_forward scripted.
+
+_FAKE_ATTACH_PY = textwrap.dedent(
+    """\
+    import fcntl
+    import json
+    import os
+    import resource
+    import select
+    import signal
+    import struct
+    import sys
+    import termios
+    import time
+    import tty
+    from pathlib import Path
+
+    def read_winsz():
+        rows, cols, _, _ = struct.unpack("HHHH", fcntl.ioctl(0, termios.TIOCGWINSZ, b"\\0" * 8))
+        return [rows, cols]
+
+    def write_all(data: bytes):
+        view = memoryview(data)
+        while view:
+            view = view[os.write(1, view):]
+
+    state_dir = Path(os.environ["FAKE_AT_DIR"])
+    mode = os.environ.get("FAKE_AT_MODE", "ok")
+    if mode == "hang_sigterm":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+    # Read initial size right away, before registering SIGWINCH or entering raw mode.
+    size = read_winsz()
+    pending = None
+    delay_left = 0
+    winch_count = 0
+
+    def on_winch(_signum, _frame):
+        global size, pending, delay_left, winch_count
+        winch_count += 1
+        if mode == "ignore_winch":
+            return
+        if mode == "delay_winch":
+            pending = read_winsz()
+            delay_left = 2
+            return
+        size = read_winsz()
+
+    signal.signal(signal.SIGWINCH, on_winch)
+
+    # Record PID, argv, and selected env vars for parent assertions.
+    with (state_dir / "pids").open("a", encoding="utf-8") as fh:
+        fh.write(f"{os.getpid()}\\n")
+    ca_path = os.environ.get("SUBSTRATE_ENV_TLS_CA_FILE")
+    record = {
+        "pid": os.getpid(),
+        "ppid": os.getppid(),
+        "argv": sys.argv[1:],
+        "init_size": list(size),
+        "api": os.environ.get("SUBSTRATE_ENV_API"),
+        "ca_pem": Path(ca_path).read_text() if ca_path and Path(ca_path).is_file() else None,
+        "server_name": os.environ.get("SUBSTRATE_ENV_TLS_SERVER_NAME"),
+        "token": os.environ.get("SUBSTRATE_ENV_AUTH_TOKEN"),
+        "has_token_file": "SUBSTRATE_ENV_AUTH_TOKEN_FILE" in os.environ,
+    }
+    with (state_dir / "sessions.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\\n")
+
+    old_termios = termios.tcgetattr(0)
+    tty.setraw(0)
+
+    def restore():
+        termios.tcsetattr(0, termios.TCSANOW, old_termios)
+
+    if mode == "flood":
+        while True:
+            write_all(b"Z" * 1024)
+
+    if mode == "long_output_fail":
+        write_all(b"A" * 5000 + b"TAIL_MARKER\\r\\n")
+        restore()
+        os._exit(2)
+
+    write_all(b"\\x1b[?2004hfake# ")
+    if mode in ("hang_cmd", "hang_sigterm"):
+        while True:
+            time.sleep(1.0)
+
+    exit_flag = state_dir / "exit_now"
+    # Unexported shell variables. drop_state_on_resume loses them once the
+    # environment has resumed, as a reconnect to a fresh shell would.
+    shell_vars = {}
+    buf = bytearray()
+    while True:
+        if exit_flag.exists():
+            write_all(b"ate-env: session dropped\\r\\n")
+            restore()
+            os._exit(1)
+        ready, _, _ = select.select([0], [], [], 0.02)
+        if not ready:
+            continue
+        chunk = os.read(0, 1024)
+        if not chunk:
+            restore()
+            os._exit(0)
+        buf.extend(chunk)
+        while b"\\n" in buf:
+            raw_line, _, rest = buf.partition(b"\\n")
+            buf = bytearray(rest)
+            line = raw_line.rstrip(b"\\r").decode("utf-8", "replace")
+            # Echo the typed line as a remote PTY shell does.
+            write_all(raw_line + b"\\r\\n")
+            if line == "stty size":
+                if mode == "wrong_init_size":
+                    write_all(b"24 80\\r\\n")
+                elif mode == "csi_no_cr":
+                    write_all(f"\\x1b[?2004l{size[0]} {size[1]}\\r\\n".encode())
+                else:
+                    if pending is not None:
+                        if delay_left > 0:
+                            delay_left -= 1
+                        else:
+                            size = pending
+                            pending = None
+                    write_all(f"\\x1b[?2004l\\r{size[0]} {size[1]}\\r\\n".encode())
+            elif line == "at34_state=KEPT; printf 'AT34_BEFORE_%s\\\\n' \\"$at34_state\\"":
+                shell_vars["at34_state"] = "KEPT"
+                if mode != "echo_only":
+                    write_all(b"\\x1b[?2004l\\rAT34_BEFORE_KEPT\\r\\n")
+            elif line == "printf 'AT34_AFTER_%s\\\\n' \\"$at34_state\\"":
+                if mode == "drop_state_on_resume" and (state_dir / "resumed").exists():
+                    shell_vars.clear()
+                value = shell_vars.get("at34_state", "")
+                (state_dir / "after_seen.json").write_text(
+                    json.dumps({
+                        "suspended": (state_dir / "suspended").exists(),
+                        "resumed": (state_dir / "resumed").exists(),
+                    }),
+                    encoding="utf-8",
+                )
+                out = f"AT34_AFTER_{value}\\r\\n".encode()
+                if mode == "dup_after_immediate":
+                    write_all(out + out)
+                else:
+                    write_all(b"\\x1b[?2004l\\r" + out)
+            elif line.startswith("exit "):
+                code = int(line.split()[1])
+                if mode == "hang_exit":
+                    while True:
+                        time.sleep(1.0)
+                if mode == "dup_after_late":
+                    write_all(b"AT34_AFTER_KEPT\\r\\n")
+                elif mode == "dup_before":
+                    write_all(b"AT34_BEFORE_KEPT\\r\\n")
+                if mode != "leave_raw":
+                    restore()
+                if mode == "wrong_exit":
+                    os._exit(0 if code != 0 else 1)
+                if mode == "signal_exit":
+                    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                    os.chdir(state_dir)
+                    os.kill(os.getpid(), signal.SIGBUS)
+                    time.sleep(5.0)
+                (state_dir / f"winch_{os.getpid()}").write_text(str(winch_count), encoding="utf-8")
+                os._exit(code)
+            write_all(b"fake# ")
+    """
+)
+
+
+def _write_fake_attach(tmp_path: Path) -> tuple[Path, Path]:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    script = tmp_path / "fake_attach.py"
+    script.write_text(_FAKE_ATTACH_PY, encoding="utf-8")
+    wrapper = tmp_path / "ate-env"
+    # Invoke through /bin/sh to avoid shebang length limits, and pass -S to
+    # skip site/.pth startup overhead under parallel pytest runs.
+    wrapper.write_text('#!/bin/sh\nexec "$FAKE_AT_PYTHON" -S "$FAKE_AT_SCRIPT" "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    return wrapper, state_dir
+
+
+def _open_fds() -> set[int]:
+    fd_dir = next((p for p in (Path("/proc/self/fd"), Path("/dev/fd")) if p.is_dir()), None)
+    if fd_dir is None:
+        return set()
+    # Filter after listdir closes its own opendir descriptor.
+    live: set[int] = set()
+    for name in os.listdir(fd_dir):
+        fd = int(name)
+        try:
+            fcntl.fcntl(fd, fcntl.F_GETFD)
+        except OSError:
+            continue
+        live.add(fd)
+    return live
+
+
+def _assert_children_reaped(state_dir: Path, *, min_count: int = 1) -> list[int]:
+    pid_file = state_dir / "pids"
+    pids = [int(line) for line in pid_file.read_text().splitlines() if line.strip()] if pid_file.exists() else []
+    assert len(pids) >= min_count, f"expected at least {min_count} fake attach PIDs, got {pids}"
+    sessions_file = state_dir / "sessions.jsonl"
+    ppids = {
+        rec["pid"]: rec["ppid"]
+        for rec in (json.loads(line) for line in sessions_file.read_text().splitlines())
+    } if sessions_file.exists() else {}
+    for pid in pids:
+        assert ppids.get(pid) == os.getpid(), f"pid {pid} was not a direct child (ppid={ppids.get(pid)})"
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+    return pids
+
+
+def _wait_for_zombie(pid: int, timeout: float = 2.0) -> None:
+    """Waits until pid exits without reaping it."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return
+        if info is not None:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"pid {pid} did not exit within {timeout}s")
+
+
+class _ATRunner:
+    """Scripts lib.run for check_at_attach and records calls and steps."""
+
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        statuses: list[str] | None = None,
+        crash_reason: str = "",
+        get_raw: str | None = None,
+        fail_create: bool = False,
+        fail_suspend: bool = False,
+        fail_delete: bool = False,
+        timeout_delete: bool = False,
+        timeout_logs: bool = False,
+        exit_on: str | None = None,
+    ) -> None:
+        self.state_dir = state_dir
+        self.statuses = list(
+            statuses
+            if statuses is not None
+            else ["ENVIRONMENT_STATUS_SUSPENDED", "ENVIRONMENT_STATUS_RESUMING", "ENVIRONMENT_STATUS_RUNNING"]
+        )
+        self.crash_reason = crash_reason
+        self.get_raw = get_raw
+        self.fail_create = fail_create
+        self.fail_suspend = fail_suspend
+        self.fail_delete = fail_delete
+        self.timeout_delete = timeout_delete
+        self.timeout_logs = timeout_logs
+        self.exit_on = exit_on
+        self.calls: list[tuple[list[str], dict[str, str] | None]] = []
+        self.timeouts: list[float | None] = []
+        self.steps: list[str] = []
+
+    def _trigger_exit(self) -> None:
+        (self.state_dir / "exit_now").write_text("1", encoding="utf-8")
+        pid = int((self.state_dir / "pids").read_text().splitlines()[-1])
+        _wait_for_zombie(pid)
+
+    def __call__(self, *argv, env=None, check=True, timeout=None, **_kw):
+        cmd = [str(a) for a in argv]
+        self.calls.append((cmd, env))
+        self.timeouts.append(timeout)
+        if cmd[0] == "kubectl":
+            if self.timeout_logs:
+                raise RuntimeError("Command timed out after 30s: kubectl logs")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        verb = cmd[1]
+        if verb == "create" and self.fail_create:
+            raise RuntimeError("Command failed (1): create boom")
+        if verb == "suspend":
+            if self.fail_suspend:
+                raise RuntimeError("Command failed (1): suspend boom")
+            (self.state_dir / "suspended").write_text("1", encoding="utf-8")
+            if self.exit_on == "suspend":
+                self._trigger_exit()
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if verb == "get":
+            if self.exit_on == "resume":
+                self._trigger_exit()
+            if self.get_raw is not None:
+                return subprocess.CompletedProcess(cmd, 0, stdout=self.get_raw, stderr="")
+            status = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+            if status == "ENVIRONMENT_STATUS_RUNNING":
+                (self.state_dir / "resumed").write_text("1", encoding="utf-8")
+            body = json.dumps({"status": status, "crash_reason": self.crash_reason})
+            return subprocess.CompletedProcess(cmd, 0, stdout=body, stderr="")
+        if verb == "delete" and self.timeout_delete:
+            raise RuntimeError("Command timed out after 5s: ate-env delete")
+        if verb == "delete" and self.fail_delete:
+            if check:
+                raise RuntimeError("Command failed (1): delete boom")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="delete boom")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def verbs(self) -> list[str]:
+        return ["kubectl-logs" if c[0] == "kubectl" and "logs" in c else c[1] for c, _ in self.calls]
+
+
+def _setup_at(
+    monkeypatch,
+    tmp_path: Path,
+    *,
+    mode: str = "ok",
+    start_timeout: float = 5.0,
+    step_timeout: float = 5.0,
+    resume_timeout: float = 5.0,
+    poll_interval: float = 0.02,
+    stop_grace: float = 2.0,
+    **runner_kw,
+) -> tuple[Path, Path, _ATRunner]:
+    wrapper, state_dir = _write_fake_attach(tmp_path)
+    runner = _ATRunner(state_dir, **runner_kw)
+
+    @contextlib.contextmanager
+    def fake_forward(context, ns, svc, port, target_port=7777):
+        assert (context, ns, svc, port) == ("kind-test", "team-a", "svc/ate-env-api", 18080)
+        yield f"127.0.0.1:{port}"
+
+    monkeypatch.setenv("FAKE_AT_PYTHON", sys.executable)
+    monkeypatch.setenv("FAKE_AT_SCRIPT", str(tmp_path / "fake_attach.py"))
+    monkeypatch.setenv("FAKE_AT_DIR", str(state_dir))
+    monkeypatch.setenv("FAKE_AT_MODE", mode)
+    monkeypatch.setattr(e2e.lib, "run", runner)
+    monkeypatch.setattr(e2e.lib, "port_forward", fake_forward)
+    monkeypatch.setattr(e2e.lib, "step", lambda msg, *_a, **_k: runner.steps.append(msg))
+    monkeypatch.setattr(e2e, "AT_START_TIMEOUT", start_timeout)
+    monkeypatch.setattr(e2e, "AT_STEP_TIMEOUT", step_timeout)
+    monkeypatch.setattr(e2e, "AT_RESUME_TIMEOUT", resume_timeout)
+    monkeypatch.setattr(e2e, "AT_POLL_INTERVAL", poll_interval)
+    monkeypatch.setattr(e2e, "AT_RESUME_POLL_INTERVAL", poll_interval)
+    monkeypatch.setattr(e2e, "AT_STOP_GRACE", stop_grace)
+    return wrapper, state_dir, runner
+
+
+def _run_at(wrapper: Path, *, token: str = "secret-at-token", ca_pem: str = "PEM-BUNDLE") -> None:
+    e2e.check_at_attach(SimpleNamespace(context="kind-test"), wrapper, "team-a", "tmpl", 18080, token, ca_pem)
+
+
+@pytest.mark.parametrize("mode", ["delay_winch", "csi_no_cr"])
+def test_at33_and_at34_check_at_attach_passes_over_tls_and_cleans_up(monkeypatch, tmp_path, mode):
+    """AT-33 and AT-34: runs both steps under real pty.fork() with TLS and auth
+    env, strips SUBSTRATE_ENV_AUTH_TOKEN_FILE, delivers a real SIGWINCH, waits
+    for resume after suspend, deletes the environment, and leaks no fds."""
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", "/stale/token")
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode=mode)
+    fds_before = _open_fds()
+    _run_at(wrapper)
+    assert _open_fds() == fds_before
+
+    pids = _assert_children_reaped(state_dir, min_count=2)
+    assert len(pids) == 2
+    assert int((state_dir / f"winch_{pids[0]}").read_text()) >= 1
+
+    assert runner.verbs() == ["create", "suspend", "get", "get", "get", "delete"]
+    assert runner.timeouts[0] == 5.0 and runner.timeouts[1] == 5.0 and runner.timeouts[-1] == 5.0
+    assert all(t is not None and 0 < t <= 5.0 for t in runner.timeouts[2:5])
+    endpoint = "https://127.0.0.1:18080"
+    create_cmd, create_env = runner.calls[0]
+    env_id = create_cmd[2]
+    assert env_id.startswith("at-attach-")
+    assert create_cmd == [str(wrapper), "create", env_id, "--api", endpoint, "--atespace", "team-a", "--template", "tmpl"]
+    assert runner.calls[1][0] == [str(wrapper), "suspend", env_id, "--api", endpoint, "--atespace", "team-a"]
+    assert runner.calls[2][0] == [str(wrapper), "get", env_id, "--json", "--api", endpoint, "--atespace", "team-a"]
+    assert runner.calls[-1][0] == [str(wrapper), "delete", env_id, "--api", endpoint, "--atespace", "team-a"]
+    assert create_env is not None
+    assert "SUBSTRATE_ENV_AUTH_TOKEN_FILE" not in create_env
+
+    sessions = [json.loads(line) for line in (state_dir / "sessions.jsonl").read_text().splitlines()]
+    assert len(sessions) == 2
+    for rec in sessions:
+        assert rec["argv"] == [env_id, "attach", "--api", endpoint, "--atespace", "team-a"]
+        assert rec["init_size"] == [30, 100]
+        assert rec["api"] == endpoint
+        assert rec["ca_pem"] == "PEM-BUNDLE"
+        assert rec["server_name"] == "ate-env-api.team-a.svc"
+        assert rec["token"] == "secret-at-token"
+        assert rec["has_token_file"] is False
+        assert "secret-at-token" not in rec["argv"]
+
+    assert json.loads((state_dir / "after_seen.json").read_text()) == {"suspended": True, "resumed": True}
+    assert any(
+        "ENVIRONMENT_STATUS_SUSPENDED -> ENVIRONMENT_STATUS_RESUMING -> ENVIRONMENT_STATUS_RUNNING" in s
+        for s in runner.steps
+    )
+    assert "secret-at-token" not in "".join(runner.steps)
+
+
+def test_at33_fails_on_wrong_initial_size(monkeypatch, tmp_path):
+    """AT-33: fails immediately when initial stty size differs from 30 100."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode="wrong_init_size")
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=r"AT-33: initial stty size printed '24 80', want '30 100'"):
+        _run_at(wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert runner.verbs() == ["create", "delete", "kubectl-logs"]
+
+
+def test_at33_fails_when_resize_is_ignored(monkeypatch, tmp_path):
+    """AT-33: fails when stty size stays 30 100 after TIOCSWINSZ to 40x120."""
+    wrapper, state_dir, runner = _setup_at(
+        monkeypatch, tmp_path, mode="ignore_winch", step_timeout=0.8, poll_interval=0.05
+    )
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=r"AT-33:.*40 120"):
+        _run_at(wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert runner.verbs() == ["create", "delete", "kubectl-logs"]
+
+
+@pytest.mark.parametrize(
+    "mode, want",
+    [
+        ("wrong_exit", r"AT-33: attach ended with exit code 0, want exit code 7"),
+        ("signal_exit", r"AT-33: attach ended with signal \d+, want exit code 7"),
+    ],
+)
+def test_at33_fails_on_wrong_exit_code_or_signal(monkeypatch, tmp_path, mode, want):
+    """AT-33: rejects a wrong exit code and a signal death (including SIGBUS)."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode=mode)
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=want):
+        _run_at(wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert runner.verbs() == ["create", "delete", "kubectl-logs"]
+
+
+def test_at33_fails_when_termios_is_not_restored(monkeypatch, tmp_path):
+    """AT-33: detects a PTY left in raw mode after attach exits 7."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode="leave_raw")
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=r"AT-33: PTY termios changed: before=.*, after=.*"):
+        _run_at(wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert runner.verbs() == ["create", "delete", "kubectl-logs"]
+
+
+@pytest.mark.parametrize(
+    "mode, want",
+    [
+        ("hang_cmd", r"AT-33: initial stty size: timed out.*status: still running"),
+        ("hang_sigterm", r"AT-33: initial stty size: timed out.*status: still running"),
+        ("hang_exit", r"AT-33: exit 7: timed out waiting for attach to exit.*status: still running"),
+    ],
+)
+def test_at33_timeout_kills_and_reaps_child_and_closes_fds(monkeypatch, tmp_path, mode, want):
+    """AT-33: timeouts terminate (or SIGKILL) and reap the child and close fds."""
+    wrapper, state_dir, runner = _setup_at(
+        monkeypatch, tmp_path, mode=mode, step_timeout=0.8, stop_grace=0.15
+    )
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=want):
+        _run_at(wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert runner.verbs() == ["create", "delete", "kubectl-logs"]
+
+
+def test_at33_bounds_diagnostics_and_output_limit(monkeypatch, tmp_path):
+    """AT-33: truncates long PTY output in errors and rejects runaway output."""
+    wrapper, state_dir, _ = _setup_at(monkeypatch, tmp_path, mode="long_output_fail")
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError) as exc_info:
+        _run_at(wrapper)
+    msg = str(exc_info.value)
+    assert "earlier bytes omitted" in msg
+    assert "TAIL_MARKER" in msg
+    assert "exit code 2" in msg
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+
+    flood_dir = tmp_path / "flood"
+    flood_dir.mkdir()
+    wrapper2, state_dir2, _ = _setup_at(monkeypatch, flood_dir, mode="flood", stop_grace=0.2)
+    monkeypatch.setattr(e2e, "AT_MAX_OUTPUT_BYTES", 8192)
+    with pytest.raises(RuntimeError, match=r"PTY output exceeded 8192 bytes"):
+        _run_at(wrapper2)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir2)
+
+
+def test_at33_create_delete_and_exec_errors(monkeypatch, tmp_path):
+    """AT-33: skips delete on create failure, warns without masking on cleanup
+    failure or timeout, fails on happy-path delete error, and reports missing
+    binary execve failure with exit code 127."""
+    wrapper, _, runner = _setup_at(monkeypatch, tmp_path, fail_create=True)
+    with pytest.raises(RuntimeError, match="create boom"):
+        _run_at(wrapper)
+    assert runner.verbs() == ["create", "kubectl-logs"]
+    assert runner.timeouts == [5.0, e2e.AT_CLI_TIMEOUT]
+
+    del_dir = tmp_path / "del"
+    del_dir.mkdir()
+    wrapper2, state_dir2, runner2 = _setup_at(monkeypatch, del_dir, mode="wrong_init_size", fail_delete=True)
+    with pytest.raises(RuntimeError, match="initial stty size printed '24 80'"):
+        _run_at(wrapper2)
+    _assert_children_reaped(state_dir2)
+    assert any("WARNING: AT: deleting" in s and "delete boom" in s for s in runner2.steps)
+
+    to_dir = tmp_path / "timeout"
+    to_dir.mkdir()
+    wrapper3, state_dir3, runner3 = _setup_at(
+        monkeypatch, to_dir, mode="wrong_init_size", timeout_delete=True, timeout_logs=True
+    )
+    with pytest.raises(RuntimeError, match="initial stty size printed '24 80'"):
+        _run_at(wrapper3)
+    _assert_children_reaped(state_dir3)
+    assert any("WARNING: AT: deleting" in s and "timed out" in s for s in runner3.steps)
+    assert any("WARNING: AT: reading ate-env-api logs failed" in s for s in runner3.steps)
+
+    happy_dir = tmp_path / "happy-del"
+    happy_dir.mkdir()
+    wrapper4, state_dir4, runner4 = _setup_at(monkeypatch, happy_dir, fail_delete=True)
+    with pytest.raises(RuntimeError, match=r"AT: deleting at-attach-.* failed \(exit 1: delete boom\)"):
+        _run_at(wrapper4)
+    _assert_children_reaped(state_dir4, min_count=2)
+    assert runner4.verbs()[-2:] == ["delete", "kubectl-logs"]
+
+    missing = tmp_path / "does-not-exist"
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=r"exit code 127.*pty child setup/exec failed"):
+        _run_at(missing)
+    assert _open_fds() == fds_before
+
+
+def test_at33_main_runs_check_at_attach_after_rs_and_before_ca21(monkeypatch):
+    """AT-33 and AT-34: main() joins the harbor executor before check_at_attach
+    and runs check_at_attach between check_rs_resumable_exec and run_reporter."""
+    order: list[str] = []
+
+    class _FakeFuture:
+        def result(self):
+            order.append("harbor_result")
+            return ["pytest"], "/bin"
+
+    class _FakeExecutor:
+        def __init__(self, max_workers):
+            assert max_workers == 1
+
+        def submit(self, *_a):
+            return _FakeFuture()
+
+        def shutdown(self, wait=True):
+            assert wait is True
+            order.append("executor_shutdown")
+
+    class _FakeTarget:
+        rootfs_image = None
+        nonroot_image = "curl"
+
+        def __init__(self, **_kw):
+            pass
+
+        def provision(self):
+            order.append("provision")
+
+        def teardown(self):
+            order.append("teardown")
+
+    monkeypatch.setattr(sys, "argv", ["e2e.py"])
+    monkeypatch.delenv("HARBOR_PYTEST_BIN", raising=False)
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/bin/nix" if name == "nix" else None)
+    monkeypatch.setattr(e2e.concurrent.futures, "ThreadPoolExecutor", _FakeExecutor)
+    monkeypatch.setattr(e2e, "KindTarget", _FakeTarget)
+    monkeypatch.setattr(e2e.lib, "run", lambda *a, **k: subprocess.CompletedProcess(list(a), 0, "", ""))
+    monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
+    monkeypatch.setattr(e2e, "locate_substrate", lambda _r: Path("/sub"))
+    monkeypatch.setattr(e2e, "pick_port", lambda: 18080)
+    monkeypatch.setattr(e2e, "build_cli_tools", lambda *_a: (Path("/bin/kubectl-ate"), Path("/bin/ate-env")))
+    monkeypatch.setattr(e2e, "build_images", lambda *_a: {"reporter": "rep", "guest": "g"})
+    monkeypatch.setattr(e2e, "deploy_manifests", lambda *_a: "tok")
+    monkeypatch.setattr(e2e, "servicedns_trust_bundle", lambda *_a: "pem")
+    at_calls: list[tuple] = []
+    for name in (
+        "check_mh5_security_context",
+        "check_mh13_network_policy",
+        "check_mh4_pod_security_restricted",
+        "run_tests",
+        "check_rs_resumable_exec",
+        "run_reporter",
+        "check_ca21_oidc_policy",
+    ):
+        monkeypatch.setattr(e2e, name, lambda *_a, _n=name: order.append(_n))
+
+    def record_at(*args):
+        order.append("check_at_attach")
+        at_calls.append(args)
+
+    monkeypatch.setattr(e2e, "check_at_attach", record_at)
+    monkeypatch.setenv("NAMESPACE", "team-a")
+    monkeypatch.setenv("TEMPLATE_NAME", "tmpl")
+
+    e2e.main()
+    assert len(at_calls) == 1
+    assert isinstance(at_calls[0][0], _FakeTarget)
+    assert at_calls[0][1:] == (Path("/bin/ate-env"), "team-a", "tmpl", 18080, "tok", "pem")
+    assert order.count("executor_shutdown") == 1
+    assert (
+        order.index("harbor_result")
+        < order.index("executor_shutdown")
+        < order.index("check_rs_resumable_exec")
+        < order.index("check_at_attach")
+        < order.index("run_reporter")
+        < order.index("check_ca21_oidc_policy")
+        < order.index("teardown")
+    )
+
+
+def _run_at34_only(monkeypatch, wrapper: Path) -> None:
+    monkeypatch.setattr(e2e, "_check_at33_pty_session", lambda *_a: None)
+    _run_at(wrapper)
+
+
+def test_at34_passes_when_environment_is_already_running_after_suspend(monkeypatch, tmp_path):
+    """AT-34: accepts a fast resume where the first get after suspend already
+    reports ENVIRONMENT_STATUS_RUNNING."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, statuses=["ENVIRONMENT_STATUS_RUNNING"])
+    fds_before = _open_fds()
+    _run_at34_only(monkeypatch, wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert runner.verbs() == ["create", "suspend", "get", "delete"]
+    assert json.loads((state_dir / "after_seen.json").read_text()) == {"suspended": True, "resumed": True}
+
+
+@pytest.mark.parametrize(
+    "mode, marker",
+    [
+        ("dup_after_immediate", "AT34_AFTER_KEPT"),
+        ("dup_after_late", "AT34_AFTER_KEPT"),
+        ("dup_before", "AT34_BEFORE_KEPT"),
+    ],
+)
+def test_at34_fails_on_duplicate_output(monkeypatch, tmp_path, mode, marker):
+    """AT-34: rejects duplicate markers arriving immediately, at exit, or replayed."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode=mode)
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=rf"AT-34: marker {marker} appeared 2 times, want 1"):
+        _run_at34_only(monkeypatch, wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert "delete" in runner.verbs() and runner.verbs()[-1] == "kubectl-logs"
+
+
+def test_at34_fails_when_shell_state_is_lost_on_resume(monkeypatch, tmp_path):
+    """AT-34: fails when the shell after the resume lacks the variable set
+    before the suspend, even though the CLI stays alive and each marker line
+    prints once."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode="drop_state_on_resume")
+    fds_before = _open_fds()
+    with pytest.raises(
+        RuntimeError,
+        match=r"AT-34: shell state lost across SuspendEnvironment: printed AT34_AFTER_, want AT34_AFTER_KEPT",
+    ):
+        _run_at34_only(monkeypatch, wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert json.loads((state_dir / "after_seen.json").read_text()) == {"suspended": True, "resumed": True}
+    assert "delete" in runner.verbs() and runner.verbs()[-1] == "kubectl-logs"
+
+
+def test_at34_echoed_command_does_not_match_marker(monkeypatch, tmp_path):
+    """AT-34: echoed printf command lines cannot satisfy the marker wait."""
+    assert e2e.AT34_BEFORE_MARKER not in e2e.AT34_BEFORE_CMD
+    assert e2e.AT34_AFTER_MARKER not in e2e.AT34_AFTER_CMD
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode="echo_only", step_timeout=0.8)
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=r"AT-34: output before suspend: timed out") as exc_info:
+        _run_at34_only(monkeypatch, wrapper)
+    assert "AT34_BEFORE_%s" in str(exc_info.value)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert "suspend" not in runner.verbs()
+    assert runner.verbs() == ["create", "delete", "kubectl-logs"]
+
+
+@pytest.mark.parametrize(
+    "exit_on, want",
+    [
+        ("suspend", r"AT-34: attach exited during SuspendEnvironment.*exit code 1.*session dropped"),
+        ("resume", r"AT-34: attach exited while waiting for resume after SuspendEnvironment.*exit code 1"),
+    ],
+)
+def test_at34_fails_when_attach_exits_during_suspend_or_resume(monkeypatch, tmp_path, exit_on, want):
+    """AT-34: fails when attach exits during SuspendEnvironment or resume wait."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, exit_on=exit_on)
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=want):
+        _run_at34_only(monkeypatch, wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert not (state_dir / "after_seen.json").exists()
+    assert "delete" in runner.verbs() and runner.verbs()[-1] == "kubectl-logs"
+
+
+@pytest.mark.parametrize(
+    "kw, want",
+    [
+        ({"fail_suspend": True}, r"suspend boom"),
+        (
+            {"statuses": ["ENVIRONMENT_STATUS_SUSPENDED", "ENVIRONMENT_STATUS_CRASHED"], "crash_reason": "oom"},
+            r"AT-34: environment .* became ENVIRONMENT_STATUS_CRASHED \(oom\)",
+        ),
+        (
+            {"statuses": ["ENVIRONMENT_STATUS_DELETING"]},
+            r"AT-34: environment .* became ENVIRONMENT_STATUS_DELETING",
+        ),
+        (
+            {"statuses": ["ENVIRONMENT_STATUS_SUSPENDED"], "resume_timeout": 0.1},
+            r"AT-34: environment .* did not return to ENVIRONMENT_STATUS_RUNNING",
+        ),
+        ({"get_raw": "{bad"}, r"AT-34: ate-env get .* is invalid JSON"),
+        ({"get_raw": "[]"}, r"AT-34: ate-env get .* is invalid JSON: got list, want object"),
+    ],
+)
+def test_at34_fails_on_suspend_or_resume_error(monkeypatch, tmp_path, kw, want):
+    """AT-34: fails loudly on suspend failure, crash, resume timeout, or bad JSON."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, **kw)
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=want) as exc_info:
+        _run_at34_only(monkeypatch, wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert "delete" in runner.verbs() and runner.verbs()[-1] == "kubectl-logs"
+    assert "secret-at-token" not in str(exc_info.value) + "".join(runner.steps)
+
+
+@pytest.mark.parametrize(
+    "mode, want",
+    [
+        ("wrong_exit", r"AT-34: attach ended with exit code 1, want exit code 0"),
+        ("signal_exit", r"AT-34: attach ended with signal \d+, want exit code 0"),
+    ],
+)
+def test_at34_fails_on_wrong_exit_code_or_signal(monkeypatch, tmp_path, mode, want):
+    """AT-34: rejects a nonzero exit code or signal death after exit 0."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode=mode)
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=want):
+        _run_at34_only(monkeypatch, wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert "delete" in runner.verbs() and runner.verbs()[-1] == "kubectl-logs"

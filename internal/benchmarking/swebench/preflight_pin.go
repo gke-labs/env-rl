@@ -59,6 +59,32 @@ func suspendProbeLocal(ctx context.Context, sb Sandbox) error {
 	return errors.New("sandbox does not support local suspend mode")
 }
 
+// cutOffCreateError marks a CreateProbe error whose sequence included at least
+// one cut-off create attempt, so coverImagePinned retains uncertain=true even
+// when a subsequent retry failed with a non-uncertain code (such as
+// ResourceExhausted).
+type cutOffCreateError struct {
+	err error
+}
+
+func (e cutOffCreateError) Error() string { return e.err.Error() }
+func (e cutOffCreateError) Unwrap() error { return e.err }
+
+type cutOffReporter interface {
+	wasCutOff() bool
+}
+
+func isCutOffOutcome(sb Sandbox, err error) bool {
+	var ce cutOffCreateError
+	if errors.As(err, &ce) {
+		return true
+	}
+	if cr, ok := sb.(cutOffReporter); ok && cr.wasCutOff() {
+		return true
+	}
+	return false
+}
+
 // probeCreateOutcomeUnknown reports whether a CreateProbe failure leaves it
 // unknown whether the probe environment was created on the control plane (the
 // call was cut off rather than refused). Refusals (AlreadyExists,
@@ -87,6 +113,29 @@ func probeCreateOutcomeUnknown(err error) bool {
 		return true
 	}
 	return false
+}
+
+// selectorKey returns a canonical string key for a worker selector map so
+// domains sharing a selector share one client-side pinSlotPool.
+func selectorKey(sel map[string]string) string {
+	if len(sel) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(sel))
+	for k := range sel {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte('\x00')
+		}
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(sel[k])
+	}
+	return b.String()
 }
 
 // pinSlotPool bounds total probes in flight across concurrent coverImagePinned
@@ -176,18 +225,16 @@ func (w *PreflightWarmer) coverImagePinned(
 			return pinner.Delete(dctx, id)
 		}
 		err := callDelete()
-		if err == nil {
-			return nil
-		}
-		if !isNotFound(err) {
+		if err != nil && !isNotFound(err) {
 			return err
 		}
 		if !uncertain || settleDelay <= 0 {
 			return nil
 		}
-		// PW-12: a cut-off create may commit on the control plane after our
-		// immediate delete returned NotFound; re-check once after a bounded
-		// settle pause.
+		// PW-12 (single settle re-check; no post-round List sweep): a cut-off
+		// create may commit on the control plane after our immediate delete
+		// returned NotFound or nil (e.g., Unavailable then NotFound in
+		// deleteLimits.do). Re-check once after a bounded settle pause.
 		select {
 		case <-dctx.Done():
 			return nil
@@ -266,7 +313,7 @@ func (w *PreflightWarmer) coverImagePinned(
 						Err:      r.err.Error(),
 						Labels:   map[string]string{"domain": d.Name, "pin": "local", "retained": "false"},
 					})
-					r.uncertain = !emptyNode && probeCreateOutcomeUnknown(r.err)
+					r.uncertain = !emptyNode && (probeCreateOutcomeUnknown(r.err) || isCutOffOutcome(r.sb, r.err))
 					if r.sb != nil || r.node != "" || emptyNode || r.uncertain {
 						toDelete = append(toDelete, r)
 					}
@@ -286,6 +333,7 @@ func (w *PreflightWarmer) coverImagePinned(
 						OK:       true,
 						Labels:   map[string]string{"domain": d.Name, "pin": "local", "retained": "false"},
 					})
+					r.uncertain = isCutOffOutcome(r.sb, nil)
 					toDelete = append(toDelete, r)
 				}
 			}
@@ -431,8 +479,9 @@ type ReapResult struct {
 
 // ReapPinnedProbes deletes every pinned probe recorded in coverage using
 // deleter, up to concurrency deletions in flight at once. Each delete call is
-// bounded by deleteRetryBudget. Already-deleted environments (NotFound) count
-// as AlreadyGone rather than failures so preflight-reap is safe to rerun.
+// bounded by deleteRetryBudget (covering both any client-side delete-rate
+// limiter wait and delete retries). Already-deleted environments (NotFound)
+// count as AlreadyGone rather than failures so preflight-reap is safe to rerun.
 func ReapPinnedProbes(
 	ctx context.Context,
 	coverage *schema.PreflightCoverage,
@@ -453,6 +502,9 @@ func ReapPinnedProbes(
 	var mu sync.Mutex
 	failed := make(map[string]string)
 	forEach(ctx, len(ids), concurrency, func(i int) {
+		if ctx.Err() != nil {
+			return
+		}
 		id := ids[i]
 		dctx, cancel := context.WithTimeout(ctx, deleteRetryBudget)
 		err := deleter(dctx, id)
@@ -477,8 +529,8 @@ func ReapPinnedProbes(
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		parts := make([]string, 0, min(len(keys), 5))
-		for _, k := range keys[:min(len(keys), 5)] {
+		parts := make([]string, 0, len(keys))
+		for _, k := range keys {
 			parts = append(parts, fmt.Sprintf("%s: %s", k, failed[k]))
 		}
 		errs = append(errs, fmt.Errorf("preflight-reap: failed to delete %d of %d pinned probes (%s)", len(failed), len(ids), strings.Join(parts, "; ")))

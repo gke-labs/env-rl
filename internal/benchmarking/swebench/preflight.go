@@ -671,6 +671,27 @@ func (w *PreflightWarmer) cover(ctx context.Context, domains []schema.PlacementD
 		}
 		results[di] = schema.DomainCoverage{Name: d.Name, Nodes: d.Nodes, NodesSeen: []string{}, Images: imgs, Complete: len(imgs) == 0}
 	}
+	var pinSlotsBySelector map[string]*pinSlotPool
+	if w.opts.PinLocal {
+		// Key pinSlots by worker selector so two domains sharing the same
+		// selector share one client-side in-flight probe cap.
+		caps := make(map[string]int, len(domains))
+		for _, d := range domains {
+			key := selectorKey(d.Selector)
+			maxPerNode := max(apiservice.DefaultWarmMaxProbesPerNode, w.opts.ProbesPerNode)
+			if d.NodeSlots > 0 && d.NodeSlots < maxPerNode {
+				maxPerNode = d.NodeSlots
+			}
+			cap := d.Nodes * maxPerNode
+			if cur, ok := caps[key]; !ok || cap > cur {
+				caps[key] = cap
+			}
+		}
+		pinSlotsBySelector = make(map[string]*pinSlotPool, len(caps))
+		for key, cap := range caps {
+			pinSlotsBySelector[key] = newPinSlotPool(cap)
+		}
+	}
 	forEach(ctx, len(domains), len(domains), func(di int) {
 		d := domains[di]
 		planDI := w.domainIndex(d.Name)
@@ -690,11 +711,7 @@ func (w *PreflightWarmer) cover(ctx context.Context, domains []schema.PlacementD
 		sem := make(chan struct{}, w.imageWidth(d))
 		var pinSlots *pinSlotPool
 		if w.opts.PinLocal {
-			maxPerNode := max(apiservice.DefaultWarmMaxProbesPerNode, w.opts.ProbesPerNode)
-			if d.NodeSlots > 0 && d.NodeSlots < maxPerNode {
-				maxPerNode = d.NodeSlots
-			}
-			pinSlots = newPinSlotPool(d.Nodes * maxPerNode)
+			pinSlots = pinSlotsBySelector[selectorKey(d.Selector)]
 		}
 		var wg sync.WaitGroup
 		for n := 0; n < len(items); {
@@ -786,9 +803,6 @@ func (w *PreflightWarmer) cover(ctx context.Context, domains []schema.PlacementD
 // streamed are listed in UndeletedProbes: the server deletes them when it
 // can, and the call that would have said so never ended.
 func (w *PreflightWarmer) coverImage(ctx context.Context, di, ii int, d schema.PlacementDomain, img string) schema.ImageCoverage {
-	if w.opts.PinLocal {
-		return w.coverImagePinned(ctx, di, ii, d, img, w.opts.Backend.(ProbePinner), nil)
-	}
 	o := w.opts
 	ic := schema.ImageCoverage{Image: img, Nodes: []string{}, Wanted: d.Nodes}
 	opts := WarmOptions{

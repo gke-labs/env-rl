@@ -567,8 +567,8 @@ func preflightCmd(args []string, stderr io.Writer) (retErr error) {
 		eventsDir     = fs.String("events-dir", "", "Directory for preflight-events.jsonl and preflight-coverage.json (the directory above, when this one is named events: a run's shards directory); required unless -out is given.")
 		out           = fs.String("out", "", "Events file to write instead of -events-dir.")
 		coverageOut   = fs.String("coverage-out", "", "Where to write preflight-coverage.json; default <events-dir>/preflight-coverage.json.")
-		probesPerNode = fs.Int("probes-per-node", swebench.DefaultPreflightProbesPerNode, "Probes a round starts per node of a domain; the round holds them until all are placed. On the WarmImage path, ate-env-api refuses more than its -warm-max-probes-per-node (2 unless raised); with -pin-local, the loader enforces the 256-probe round limit and a per-domain in-flight cap client-side.")
-		imageConc     = fs.Int("image-concurrency", 4, "Images a domain warms at once; node_slots in the plan caps it at node_slots / probes-per-node. On the WarmImage path, ate-env-api's per-node cap makes calls beyond it wait for slots across callers; with -pin-local, the loader enforces a per-domain in-flight cap locally.")
+		probesPerNode = fs.Int("probes-per-node", swebench.DefaultPreflightProbesPerNode, "Probes a round starts per node of a domain; the round holds them until all are placed. NewPreflightWarmer enforces the 256-probe round limit on both paths. On the WarmImage path, ate-env-api enforces -warm-max-probes-per-node (2 unless raised), PW-4 (nodes <= listed), and PW-7 (selector conflicts); with -pin-local, the loader bypasses those WarmImage checks and enforces a per-selector cap of nodes * max(2, probes-per-node) (clamped by node_slots) client-side.")
+		imageConc     = fs.Int("image-concurrency", 4, "Images a domain warms at once; node_slots in the plan caps it at node_slots / probes-per-node. On the WarmImage path, ate-env-api's per-node cap makes calls beyond it wait for slots across callers; with -pin-local, the loader enforces a per-selector cap of nodes * max(2, probes-per-node) (clamped by node_slots) locally.")
 		maxRounds     = fs.Int("max-rounds", swebench.DefaultPreflightMaxRounds, "Rounds per (image, domain) before the pair is reported short.")
 		goldenTimeout = fs.Duration("golden-timeout", swebench.DefaultPreflightGoldenTimeout, "Give up on the goldens still baking once none became ready for this long.")
 		goldenPoll    = fs.Duration("golden-poll", 10*time.Second, "How often to poll a baking golden.")
@@ -733,6 +733,13 @@ func preflightReapCmdWithDeleter(args []string, stdout, stderr io.Writer, delete
 	if err != nil {
 		return err
 	}
+	var tlsCfg *tls.Config
+	if deleter == nil {
+		tlsCfg, err = swebench.APITLSConfig(*tlsCAFile, *tlsServerName, *endpoint)
+		if err != nil {
+			return err
+		}
+	}
 	pinned := swebench.PinnedProbes(cov)
 	if len(pinned) == 0 {
 		fmt.Fprintln(stdout, "preflight-reap: 0 pinned probes in", *coveragePath)
@@ -741,10 +748,6 @@ func preflightReapCmdWithDeleter(args []string, stdout, stderr io.Writer, delete
 
 	if deleter == nil {
 		authToken, err := resolveAuthToken(*authTokenFile, os.Getenv)
-		if err != nil {
-			return err
-		}
-		tlsCfg, err := swebench.APITLSConfig(*tlsCAFile, *tlsServerName, *endpoint)
 		if err != nil {
 			return err
 		}
