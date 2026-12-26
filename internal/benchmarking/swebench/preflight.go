@@ -136,7 +136,8 @@ var ErrGoldenNotReady = errors.New("golden policy fail: a golden is not ready")
 // round, until every node of the domain has run the image once, reading
 // the node each probe landed on, and deletes them.
 type PreflightWarmer struct {
-	opts PreflightOptions
+	opts    PreflightOptions
+	checked bool
 }
 
 // ValidatePreflightKnobs checks the knobs of a pass that need only their
@@ -282,13 +283,28 @@ func (w *PreflightWarmer) highestIndexes() (domain, image int) {
 	return domain, image
 }
 
+// SetRecorder attaches an event recorder to the warmer before Run is called.
+// Callers that run Check before opening output files use SetRecorder on the
+// same warmer so Run does not repeat the precondition check after truncating
+// or creating those files.
+func (w *PreflightWarmer) SetRecorder(r *Recorder) {
+	w.opts.Recorder = r
+}
+
 // Check verifies server preconditions before the pass opens output files or
 // starts any work (for PinLocal, checking that the server supports local
-// suspend). Run also calls Check before starting the pass.
+// suspend). A successful Check is remembered on the warmer so a subsequent
+// Run does not repeat the RPC after the caller has opened output files.
 func (w *PreflightWarmer) Check(ctx context.Context) error {
-	if w.opts.PinLocal {
-		return checkPinLocalSupport(ctx, w.opts.Backend.(ProbePinner))
+	if w.checked {
+		return nil
 	}
+	if w.opts.PinLocal {
+		if err := checkPinLocalSupport(ctx, w.opts.Backend.(ProbePinner)); err != nil {
+			return err
+		}
+	}
+	w.checked = true
 	return nil
 }
 

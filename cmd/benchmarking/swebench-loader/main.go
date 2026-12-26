@@ -854,12 +854,13 @@ func preflightVerdict(ctxErr error, coverage *schema.PreflightCoverage, perr err
 func runPreflightPass(ctx context.Context, opts swebench.PreflightOptions, eventsPath, coveragePath string, tracing *eventTracing, stderr io.Writer) (report *schema.PreflightCoverage, retErr error) {
 	// Validate and check server preconditions before any file is created: a
 	// bad plan, an empty pass, or an unsupported server must not truncate the
-	// events file or overwrite a prior coverage file.
-	precheck, err := swebench.NewPreflightWarmer(opts)
+	// events file or overwrite a prior coverage file. Reuse the same warmer so
+	// Run does not repeat Check after NewFileRecorder opens eventsPath.
+	warmer, err := swebench.NewPreflightWarmer(opts)
 	if err != nil {
 		return nil, err
 	}
-	if err := precheck.Check(ctx); err != nil {
+	if err := warmer.Check(ctx); err != nil {
 		return nil, err
 	}
 	rec, err := swebench.NewFileRecorder(eventsPath, opts.RunID)
@@ -880,11 +881,7 @@ func runPreflightPass(ctx context.Context, opts swebench.PreflightOptions, event
 			}
 		}
 	}()
-	opts.Recorder = rec
-	warmer, err := swebench.NewPreflightWarmer(opts)
-	if err != nil {
-		return nil, err
-	}
+	warmer.SetRecorder(rec)
 	report, runErr := warmer.Run(ctx)
 	if report == nil {
 		return nil, runErr

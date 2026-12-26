@@ -51,12 +51,14 @@ func (s *cliPinSandbox) SuspendAsync(context.Context) error {
 func (s *cliPinSandbox) Delete(ctx context.Context) error { return s.backend.Delete(ctx, s.id) }
 
 type cliPinBackend struct {
-	mu       sync.Mutex
-	nodes    []string
-	next     int
-	checkErr error
-	pinned   map[string]bool
-	deleted  map[string]bool
+	mu         sync.Mutex
+	nodes      []string
+	next       int
+	checkErr   error
+	checkFn    func(call int) error
+	checkCalls int
+	pinned     map[string]bool
+	deleted    map[string]bool
 }
 
 func (b *cliPinBackend) EnsureImageTemplate(_ context.Context, img string) (swebench.ImageState, error) {
@@ -68,7 +70,18 @@ func (b *cliPinBackend) ImageStatus(_ context.Context, img string) (swebench.Ima
 func (b *cliPinBackend) WarmImage(context.Context, string, swebench.WarmOptions, func(swebench.WarmProbe)) (swebench.WarmCoverage, error) {
 	return swebench.WarmCoverage{}, nil
 }
-func (b *cliPinBackend) CheckSuspendLocal(context.Context) error { return b.checkErr }
+func (b *cliPinBackend) CheckSuspendLocal(context.Context) error {
+	b.mu.Lock()
+	b.checkCalls++
+	call := b.checkCalls
+	fn := b.checkFn
+	err := b.checkErr
+	b.mu.Unlock()
+	if fn != nil {
+		return fn(call)
+	}
+	return err
+}
 func (b *cliPinBackend) CreateProbe(_ context.Context, id, _ string, _ swebench.CreateOptions) (string, swebench.Sandbox, error) {
 	b.mu.Lock()
 	node := b.nodes[b.next%len(b.nodes)]
@@ -234,6 +247,55 @@ func TestPW56PreflightPinLocalCheckFailurePreservesPriorFiles(t *testing.T) {
 	}
 	if !bytes.Equal(gotEvents, priorEvents) {
 		t.Errorf("preflight-events.jsonl was modified: got %q, want %q", gotEvents, priorEvents)
+	}
+	if b.checkCalls != 1 {
+		t.Errorf("CheckSuspendLocal calls = %d, want 1", b.checkCalls)
+	}
+}
+
+// PW-56: runPreflightPass must check suspend_mode support only once before
+// creating preflight-events.jsonl; a second CheckSuspendLocal inside Run
+// could fail transiently after the prior events file was already truncated.
+func TestPW56PreflightPinLocalChecksServerOnce(t *testing.T) {
+	dir := t.TempDir()
+	planPath := writeSamplePinPlan(t, dir)
+
+	b := &cliPinBackend{
+		nodes: []string{"node-1", "node-2"},
+		checkFn: func(call int) error {
+			if call > 1 {
+				return errors.New("unexpected second CheckSuspendLocal call")
+			}
+			return nil
+		},
+		pinned:  make(map[string]bool),
+		deleted: make(map[string]bool),
+	}
+	oldBackend := testPreflightBackend
+	testPreflightBackend = b
+	t.Cleanup(func() { testPreflightBackend = oldBackend })
+
+	var stdout, stderr bytes.Buffer
+	code := runMain([]string{
+		"preflight",
+		"-plan", planPath,
+		"-events-dir", filepath.Join(dir, "events"),
+		"-run-id", "clipin-once",
+		"-probes-per-node", "1",
+		"-pin-local",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("preflight -pin-local failed (code=%d): %s", code, stderr.String())
+	}
+	if b.checkCalls != 1 {
+		t.Fatalf("CheckSuspendLocal calls = %d, want 1", b.checkCalls)
+	}
+	cov, err := swebench.ReadPreflightCoverage(filepath.Join(dir, "preflight-coverage.json"))
+	if err != nil {
+		t.Fatalf("ReadPreflightCoverage: %v", err)
+	}
+	if got := len(swebench.PinnedProbes(cov)); got != 2 {
+		t.Fatalf("pinned probes = %d, want 2", got)
 	}
 }
 
