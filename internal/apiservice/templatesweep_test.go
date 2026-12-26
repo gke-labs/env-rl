@@ -1455,6 +1455,79 @@ func TestTG27SweepKeepsTemplateUsedAsBase(t *testing.T) {
 	}
 }
 
+// TestTG27DerivationProtectsTrackedParent checks TG-27 for a derivation from a
+// tracked derived parent: a derivation that starts while the sweep holds the
+// parent's gc=deleting mark (during step 4's first ListTags) waits on the mark
+// and fails with Unavailable instead of creating a child whose parent the sweep
+// then deletes, and a derivation before the sweep refreshes the parent's
+// last_used so the sweep keeps it.
+func TestTG27DerivationProtectsTrackedParent(t *testing.T) {
+	childImage := "docker.io/library/python@sha256:" + strings.Repeat("fe", 32)
+	childName, err := ate.ImageTemplateName(tg8Derived, childImage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ensureChild := func(h *tg5Harness) error {
+		_, err := h.srv.EnsureImageTemplate(context.Background(), &ateenvv1alpha.EnsureImageTemplateRequest{
+			Template:    &ateenvv1alpha.Template{Name: tg8Derived, Atespace: tg8Atespace},
+			RootfsImage: childImage,
+		})
+		return err
+	}
+
+	t.Run("during_step_4", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG5Harness(bt, false)
+			h.seedReady(bt, tg8Atespace, tg8Derived, "u1", tg8RootfsImage, time.Now().Add(-2*time.Hour))
+
+			var tagCalls atomic.Int32
+			var ensureErr error
+			h.wrap.onListTags = func(context.Context, *ateapipb.ListTagsRequest) (*ateapipb.ListTagsResponse, error, bool) {
+				if tagCalls.Add(1) == 1 {
+					ensureErr = ensureChild(h)
+				}
+				return nil, nil, false
+			}
+
+			d, err := h.srv.SweepTemplates(context.Background())
+			childPresent := h.ctrl.Template(tg8Atespace, childName) != nil
+			parentPresent := h.ctrl.Template(tg8Atespace, tg8Derived) != nil
+			if childPresent && !parentPresent {
+				bt.Fatalf("child %s created (EnsureImageTemplate err=%v) but sweep deleted its parent (deleted=%d, err=%v)", childName, ensureErr, d, err)
+			}
+			if status.Code(ensureErr) != codes.Unavailable {
+				bt.Fatalf("EnsureImageTemplate during step 4 = %v, want Unavailable", ensureErr)
+			}
+			if d != 1 || err != nil || childPresent || parentPresent {
+				bt.Fatalf("SweepTemplates = (%d, %v), child=%v parent=%v; want (1, nil), neither present", d, err, childPresent, parentPresent)
+			}
+		})
+	})
+
+	t.Run("before_sweep", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG5Harness(bt, false)
+			now := time.Now()
+			h.seedReady(bt, tg8Atespace, tg8Derived, "u1", tg8RootfsImage, now.Add(-2*time.Hour))
+
+			if err := ensureChild(h); err != nil {
+				bt.Fatalf("EnsureImageTemplate: %v", err)
+			}
+			synctest.Wait()
+			if cm := h.maps.getRaw(tg4RecordName); cm == nil || !parseTG4Time(bt, cm.Data["last_used"]).Equal(now) {
+				bt.Fatalf("parent record = %+v, want last_used=%s", cm, now)
+			}
+			d, err := h.srv.SweepTemplates(context.Background())
+			if d != 0 || err != nil {
+				bt.Fatalf("SweepTemplates = (%d, %v), want (0, nil)", d, err)
+			}
+			if h.ctrl.Template(tg8Atespace, tg8Derived) == nil || h.ctrl.Template(tg8Atespace, childName) == nil {
+				bt.Fatalf("parent or child missing after sweep")
+			}
+		})
+	})
+}
+
 // TestTG28SweepDeletesNothingWhenAListFails checks TG-28: failures of
 // ListActorTemplates, ListTags, or ListActors (including PermissionDenied and
 // incomplete metadata) fail closed, clear marks without bumping last_used, and

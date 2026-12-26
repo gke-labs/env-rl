@@ -862,7 +862,19 @@ func checkImageTemplateDigest(tmpl *ateapipb.ActorTemplate, name, image string) 
 // CreateActorTemplate with beginCreate/finishCreate (see templateQuotaMode).
 // The returned template may have delete_time set; callers must check
 // templateDeleting before using it.
+//
+// When TemplateGCIdle is positive, reading base counts as a use of base:
+// useDirectTemplate obeys its gc marks and delete_time, refreshes its
+// last_used, and holds its read lock until CreateActorTemplate returns, which
+// must start within templateUseCap of the record check. A derivation that
+// succeeds thus keeps a tracked derived base for another idle period, also
+// across replicas (TG-27).
 func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, image string, quota templateQuotaMode) (*ateapipb.ActorTemplate, error) {
+	releaseBase, baseCheckedAt, err := s.useDirectTemplate(ctx, atespace, base)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseBase()
 	baseTmpl, err := s.client.GetActorTemplate(ctx, atespace, base)
 	if err != nil {
 		if errors.Is(err, ate.ErrNotFound) {
@@ -886,11 +898,25 @@ func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, 
 		}
 	}
 	track := quota != quotaReplaceBracketed && s.DerivedTemplatesPerAtespace > 0
-	created, err := s.createDerivedTemplate(ctx, atespace, name, derived, track)
+	createCtx := ctx
+	var capDeadline time.Time
+	if !baseCheckedAt.IsZero() {
+		capDeadline = baseCheckedAt.Add(templateUseCap)
+		if err := checkTemplateUseCap(ctx, base, capDeadline); err != nil {
+			return nil, err
+		}
+		var cancel context.CancelFunc
+		createCtx, cancel = context.WithDeadline(ctx, capDeadline)
+		defer cancel()
+	}
+	created, err := s.createDerivedTemplate(createCtx, atespace, name, derived, track)
 	if err == nil {
 		return created, nil
 	}
 	if !errors.Is(err, ate.ErrAlreadyExists) {
+		if !capDeadline.IsZero() {
+			return nil, mapTemplateUseCapErr(ctx, createCtx.Err(), capDeadline, base, err)
+		}
 		return nil, toGRPCError(err)
 	}
 	// A concurrent create won the race. It may have built the template for

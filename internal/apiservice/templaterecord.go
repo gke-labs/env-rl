@@ -119,7 +119,7 @@ func errDirectTemplateGone(atespace, name string) error {
 }
 
 func errTemplateUseCap(name string) error {
-	return status.Errorf(codes.DeadlineExceeded, "template %q record check exceeded %s before creating actor", name, templateUseCap)
+	return status.Errorf(codes.DeadlineExceeded, "template %q record check exceeded %s before the create call", name, templateUseCap)
 }
 
 func errTemplateNoUID(name string) error {

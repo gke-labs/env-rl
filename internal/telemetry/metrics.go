@@ -179,7 +179,7 @@ var Definitions = []Definition{
 	{
 		Name: MetricTemplateGCDeleteFailed,
 		Type: TypeCounter,
-		Help: "Times the template GC sweep stopped trying to delete a derived ActorTemplate after 5 counted failures (FailedPrecondition or a 60 s DeleteActorTemplate timeout, counting failures less than 15 s apart once). " +
+		Help: "Times the template GC sweep stopped trying to delete a derived ActorTemplate after 5 counted failures (FailedPrecondition or a 60 s DeleteActorTemplate timeout, counting failures less than 15 s apart once on the clock of the replica that records each failure, so clock skew between replicas can count two close failures twice). " +
 			"The template stays in place and its record in the environment store carries gc=failed until an operator deletes the template or the record. " +
 			"Counted once per given-up template, by the replica that wrote the mark; aggregate with sum. Stays 0 when --template-gc-idle is 0 (the default).",
 		Labels: []string{"atespace"},

@@ -276,6 +276,12 @@ A template is in use when any of these holds:
 - another template in the same atespace is named `<this name>-<12 hex>`: a derived name used as a
   base.
 
+A derivation from a base that has a template record is a use of that base: `createImageTemplate`
+checks the base's record as a direct-name create does (TG-F), refreshes its `last_used`, and holds
+the base's read lock until `CreateActorTemplate` returns, within the 10-minute cap. The template
+list of step 1 thus need not show a child created after it: a derivation that starts after step 3
+waits on the mark, and one before step 3 makes step 3 fail on the resource version.
+
 ### The create side of the mark (TG-F)
 
 A use (any of the writes on use above) checks the record before it takes the per-template read lock,
@@ -407,13 +413,14 @@ EM-I), or exceed the 60 s `DeleteActorTemplate` call timeout (`DeadlineExceeded`
 then stays with `delete_time` set. The sweep treats both as the deadline sweep does (EM-I). A
 `FailedPrecondition` or a 60 s call timeout counts in `delete_failures` (timeouts also increment
 `ate_env_api_template_gc_sweep_failed_total{step="delete"}`), and counted failures less than 15 s
-apart count once; before 5 counted tries, the sweep clears `gc=deleting` so the next sweep picks up
-the template again via its `delete_time`. Other failures clear `gc=deleting`, are tried again on the
-next sweep, and are not counted. After 5 counted tries, the record is marked `gc=failed`, the sweep
-stops for that template, and one log line and one sample of
-`ate_env_api_template_gc_delete_failed_total` report it. Creates of that image return
-`FailedPrecondition` (TG-F, `TG-45`) until an operator removes the template or the record.
-`SubstrateBackendDriver` (`substrate.py:1691-1703`) turns a `FailedPrecondition` into
+apart count once on the clock of the replica that records each failure (with replica clocks up to 30
+s apart, two close failures can count twice and failures up to 45 s apart can count once); before 5
+counted tries, the sweep clears `gc=deleting` so the next sweep picks up the template again via its
+`delete_time`. Other failures clear `gc=deleting`, are tried again on the next sweep, and are not
+counted. After 5 counted tries, the record is marked `gc=failed`, the sweep stops for that template,
+and one log line and one sample of `ate_env_api_template_gc_delete_failed_total` report it. Creates
+of that image return `FailedPrecondition` (TG-F, `TG-45`) until an operator removes the template or
+the record. `SubstrateBackendDriver` (`substrate.py:1691-1703`) turns a `FailedPrecondition` into
 `"ActorTemplate '...' invalid or does not exist"`; PR 7 keeps the server message for this state and
 raises a non-retryable error, as for the quota. A template with `delete_time` does not count toward
 the quota.

@@ -30,7 +30,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `<name>-<12 lowercase hex>`, fails closed on list errors, updates `gc_time` before calling
   `DeleteActorTemplate` with a `uid` precondition and 60 s timeout, resumes interrupted
   `delete_time` deletes, and marks `gc=failed` after 5 counted `FailedPrecondition` or 60 s timeout
-  failures (deduplicated within 15 s via `delete_failure_time`). Registers
+  failures (deduplicated within 15 s via `delete_failure_time` on each replica's clock, so clock skew
+  between replicas can count two close failures twice). A derivation from a tracked derived base
+  checks and refreshes the base's record like any other use, so the sweep never deletes a base
+  under a successful derivation. Registers
   `ate_env_api_template_gc_deleted_total{atespace,reason,dry_run}`,
   `ate_env_api_template_gc_delete_failed_total{atespace}`, and
   `ate_env_api_template_gc_sweep_failed_total{step}`. Requires global `ListActorTemplates` and

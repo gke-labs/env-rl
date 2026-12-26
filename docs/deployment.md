@@ -614,7 +614,9 @@ the quota count drops once that cache expires.
   template's own atespace, so a direct Substrate actor in another atespace referencing the template
   is not seen. Do not enable the sweep on a cluster where direct callers use swept atespaces.
 - **Refused deletes (`gc=failed`):** After 5 counted `FailedPrecondition` or 60 s
-  `DeleteActorTemplate` timeout failures (counting failures less than 15 s apart once), the sweep
+  `DeleteActorTemplate` timeout failures (counting failures less than 15 s apart once on the clock of
+  the replica that records each failure, so with replica clocks up to 30 s apart two close failures
+  can count twice and failures up to 45 s apart can count once), the sweep
   marks the record `gc=failed`, stops retrying, logs once, and increments
   `ate_env_api_template_gc_delete_failed_total{atespace}`. Uses of that template return
   `FailedPrecondition` until you remove the template (`kubectl-ate delete actor-template`) or its
