@@ -812,14 +812,18 @@ def _record_inmem_subphase(
         sketch.add(dur_s)
 
 
+def _summary_path_configured() -> bool:
+    return bool(os.environ.get("ENV_BENCH_METRICS_SUMMARY_PATH", "").strip())
+
+
 def observe(op: str, seconds: float, status: str = "ok") -> None:
-    """Record one client timing; a no-op until client metrics or measure mode are enabled."""
+    """Record one client timing; a no-op until client metrics, measure mode, or summary export are enabled."""
     if not math.isfinite(seconds):
         return
     measure = is_measure_mode()
     if measure and not _ENABLED and _load_prom() is not None:
         enable_client_metrics()
-    if not _ENABLED and not measure:
+    if not _ENABLED and not measure and not _summary_path_configured():
         return
     _record_inmem_op(op, seconds, status)
     if _ENABLED and op in CLIENT_FAMILIES:
@@ -841,7 +845,7 @@ def observe_subphase(
     measure = is_measure_mode()
     if measure and not _ENABLED and _load_prom() is not None:
         enable_client_metrics()
-    if not _ENABLED and not measure:
+    if not _ENABLED and not measure and not _summary_path_configured():
         return
     bounded_source = source if source in _ALLOWED_SOURCES else "direct"
     _record_inmem_subphase(phase, seconds, status, bounded_source)
@@ -858,7 +862,7 @@ def observe_subphase(
 @contextlib.contextmanager
 def timed(op: str) -> Iterator[None]:
     """Time the block into ``ate_env_client_<op>_seconds`` (status ok, error or cancelled)."""
-    if not _ENABLED and not is_measure_mode():
+    if not _ENABLED and not is_measure_mode() and not _summary_path_configured():
         yield
         return
     start = time.monotonic()
@@ -966,6 +970,8 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
             cur["sum_s"] += _strict_finite_nonneg_float(raw.get("sum_s", 0.0), f"ops[{op}].sum_s")
             raw_max = raw.get("max_s")
             raw_min = raw.get("min_s")
+            if raw_count > 0 and raw_max is None:
+                raise ValueError(f"ops[{op}] with count={raw_count} is missing max_s")
             if raw_max is not None:
                 mx = _strict_finite_nonneg_float(raw_max, f"ops[{op}].max_s")
                 cur["max_s"] = mx if cur["max_s"] is None else max(cur["max_s"], mx)
@@ -1016,6 +1022,8 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
             cur["sum_s"] += _strict_finite_nonneg_float(raw.get("sum_s", 0.0), f"subphases[{norm_key}].sum_s")
             raw_max = raw.get("max_s")
             raw_min = raw.get("min_s")
+            if raw_count > 0 and raw_max is None:
+                raise ValueError(f"subphases[{norm_key}] with count={raw_count} is missing max_s")
             if raw_max is not None:
                 mx = _strict_finite_nonneg_float(raw_max, f"subphases[{norm_key}].max_s")
                 cur["max_s"] = mx if cur["max_s"] is None else max(cur["max_s"], mx)

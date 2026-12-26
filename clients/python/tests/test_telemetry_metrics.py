@@ -1768,24 +1768,58 @@ def test_observer_run_writes_metrics_summary_ac28(
     metrics.reset_recorded_metrics()
 
 
-def test_ac28_merge_missing_max_s_and_fractional_counts() -> None:
-    sk = metrics.DDSketch()
-    sk.add(2.0)
-    merged = metrics.merge_metrics_summaries(
-        [
-            {
-                "schema_version": "v1",
-                "run_id": "r1",
-                "worker_id": "w0",
-                "ops": {"exec": {"count": 1, "ok": 1, "sum_s": 2.0, "sketch": sk.to_dict()}},
-            }
-        ]
-    )
-    assert merged["ops"]["exec"]["p99_s"] > 1.9
+def test_ac28_merge_missing_max_s_and_fractional_counts(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+    sk_fast = metrics.DDSketch()
+    sk_slow = metrics.DDSketch()
+    for _ in range(100):
+        sk_fast.add(0.25)
+        sk_slow.add(2.0)
+
+    # Mixed workers where worker 2 omits max_s MUST fail closed instead of clamping P99 to 0.25s!
+    with pytest.raises(ValueError, match="missing max_s"):
+        metrics.merge_metrics_summaries(
+            [
+                {
+                    "schema_version": "v1",
+                    "run_id": "r1",
+                    "worker_id": "w0",
+                    "ops": {"exec": {"count": 100, "ok": 100, "sum_s": 25.0, "max_s": 0.25, "sketch": sk_fast.to_dict()}},
+                },
+                {
+                    "schema_version": "v1",
+                    "run_id": "r1",
+                    "worker_id": "w1",
+                    "ops": {"exec": {"count": 100, "ok": 100, "sum_s": 200.0, "sketch": sk_slow.to_dict()}},
+                },
+            ]
+        )
+
+    # Subphase missing max_s with count > 0 also rejected.
+    with pytest.raises(ValueError, match="missing max_s"):
+        metrics.merge_metrics_summaries(
+            [
+                {
+                    "schema_version": "v1",
+                    "subphases": {"slot_wait:direct": {"count": 1, "ok": 1, "sum_s": 2.0, "sketch": sk_slow.to_dict()}},
+                }
+            ]
+        )
 
     with pytest.raises(ValueError, match="integer"):
         metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "zero_count": 0, "bins": {"1": 1.5}})
     with pytest.raises(ValueError, match="integer"):
         metrics.merge_metrics_summaries(
-            [{"schema_version": "v1", "ops": {"exec": {"count": 1.5, "ok": 1, "sum_s": 1.0}}}]
+            [{"schema_version": "v1", "ops": {"exec": {"count": 1.5, "ok": 1, "sum_s": 1.0, "max_s": 1.0}}}]
         )
+
+    # Optional-Prometheus-absent path: ENV_BENCH_METRICS_SUMMARY_PATH alone without ENV_BENCH_MODE still records!
+    monkeypatch.delenv("ENV_BENCH_MODE", raising=False)
+    monkeypatch.setenv("ENV_BENCH_METRICS_SUMMARY_PATH", str(tmp_path / "prom_absent.json"))
+    monkeypatch.setattr(metrics, "_ENABLED", False)
+    monkeypatch.setattr(metrics, "_load_prom", lambda: None)
+    metrics.reset_recorded_metrics()
+    metrics.observe("exec", 1.5, "ok")
+    snap = metrics.get_recorded_summary()
+    assert snap["ops"]["exec"]["count"] == 1
+    assert snap["ops"]["exec"]["p99_s"] > 1.4
+    metrics.reset_recorded_metrics()
