@@ -121,7 +121,7 @@ from inside the environment).
 - **`cmd/ate-env`**: CLI for lifecycle (`create`, `get`, `suspend`, `delete`), inspection and
   warming (`server-info`, `newServerInfoCommand`; `image-status`, `newImageStatusCommand`;
   `placement-domains`, `newPlacementDomainsCommand`; `warm-image`, `newWarmImageCommand`), `shell`,
-  `read`/`write`, and `ate-env manifest` (`--environment-metadata`, `--network-policy`,
+  `attach`, `read`/`write`, and `ate-env manifest` (`--environment-metadata`, `--network-policy`,
   `--port-proxy-host-suffix`, `--pod-monitoring`, `template --add-capability`,
   `template --snapshot-fidelity`, `template --golden-snapshot`, `reporter`, `collector`).
 - **`cmd/ate-env-reporter`**: Daemon (`internal/reporter`) writing cluster fleet inventory snapshots
@@ -184,6 +184,7 @@ sequenceDiagram
   API->>ATE: GetActorTemplate(atespace, derived_name)
   alt Derived template exists
     Note over API: Return FailedPrecondition if digest mismatches (sameImageDigest)
+    Note over API,Control: If delete_time is set, drop lock and wait up to templateRecreateTimeout (30s), or return Unavailable if still set
     Note over API,Control: recreateFailedImageTemplate if golden snapshot failed >= failedTemplateRecreateAfter (or at once for another repository not yet failed in that window) and unused
   else Derived template missing (ErrNotFound)
     API->>ATE: GetActorTemplate(atespace, base)
@@ -212,6 +213,13 @@ Key non-obvious points:
   repository than the one it runs (compared without tag or digest) and that repository has not
   already failed on this replica within `failedTemplateRecreateAfter` (`recreateDue`): the bake may
   have failed on a repository the nodes can't reach, and the derived name keeps only the digest.
+  When a derived template has `delete_time` set, `ensureImageTemplate` releases the lock and waits
+  up to `templateRecreateTimeout` (30s) for the template to disappear or be replaced without
+  `delete_time` (`waitForTemplateDelete`, `TG-8`). It then creates or reuses the live template, or
+  returns `codes.Unavailable` naming the template without creating an actor.
+  `recreateFailedImageTemplate` keeps a failed template for cold boots only when `delete_time` is
+  unset, retries transient delete errors and `Aborted` while `delete_time` is set, and resumes a
+  failed template's delete once `delete_time` is at least `failedTemplateRecreateAfter` old.
   `GetImageStatus` reads only.
 - When the derived template is missing, `getOrCreateImageTemplate` reads the base template, failing
   with `codes.FailedPrecondition` if missing or `codes.InvalidArgument` if `DeriveImageTemplate`

@@ -54,6 +54,16 @@ Manages the lifecycle of isolated execution environments (defined in [`proto/ate
 | `ProbeEnvironment` | Checks whether an environment is usable and returns its `status`, `crash_reason` (when `CRASHED`), guest reachability (`GUEST_PROBE_NOT_PROBED`, `GUEST_PROBE_REACHABLE`, or `GUEST_PROBE_UNREACHABLE`), actor `uid`, and `guest_boot_id`. Reads actor state first and sends `ProcessService.GetProcess` for the wake probe ID over `routerConn` only when `RUNNING`, retrying `Unavailable` up to `ProbeRunningBudget` (3 s) so suspended and paused environments stay suspended. A server that predates the RPC answers `Unimplemented` |
 | `GetServerInfo` | Reports the server implementation (`sandboxenv-rl`), its version, the version of the `go.ate.dev/substrate` module it was built against, and its optional features (`rootfs_image`, `pty`, `suspend_mode`, `image_status`, `placement_domains`, `warm_image`, `egress_policy`, `egress_policy_wait`, `fork_environment`, `port_proxy` when enabled, `time_to_live` and `labels` with `--environment-store=configmaps`, `default_egress_policy` with `--default-egress-policy-file`, and `port_capability_mint` with `--port-capability-key-file`); answered by `ate-env-api` itself. The Substrate version is a build fact, not the version of the control plane the server talks to; Substrate has no RPC that reports that. `ate-env server-info --json` prints the four fields as one JSON object |
 
+When `CreateEnvironment` (with `rootfs_image`), `EnsureImageTemplate`, or `WarmImage` (at entry,
+before releasing the template lock for its probe rounds) finds the derived template with
+`delete_time` set in Substrate, it waits up to 30 s (within the request deadline) for the template
+to disappear or be replaced, then creates or reuses it. If no poll observes it gone or replaced
+before the 30 s deadline (no new poll is scheduled once 200 ms or less remains, and no read starts
+at or after the deadline), the call returns `Unavailable` naming the template and creates no actor.
+This also applies when recreating a failed derived template leaves `delete_time` set. A
+`CreateEnvironment` that names a template directly without `rootfs_image` reads no template and
+skips this check.
+
 ## ProcessService
 
 Manages process execution, I/O streaming, and signals inside the environment container (defined in [`proto/ateenv/v1alpha/guest.proto`](../proto/ateenv/v1alpha/guest.proto)). `ate-env-api` forwards requests through the Substrate router to the `ate-env-guest` daemon in the environment, and wakes a suspended environment first:

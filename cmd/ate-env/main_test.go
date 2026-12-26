@@ -37,7 +37,7 @@ import (
 func TestCommandRouting(t *testing.T) {
 	t.Run("root create command", func(t *testing.T) {
 		args := []string{"create", "dev1"}
-		root := newRootCommand(args)
+		root := newRootCommand(args, nil)
 		cmd, remaining, err := root.Find(args)
 		if err != nil {
 			t.Fatalf("root.Find failed: %v", err)
@@ -52,7 +52,7 @@ func TestCommandRouting(t *testing.T) {
 
 	t.Run("root manifest command", func(t *testing.T) {
 		args := []string{"manifest"}
-		root := newRootCommand(args)
+		root := newRootCommand(args, nil)
 		cmd, remaining, err := root.Find(args)
 		if err != nil {
 			t.Fatalf("root.Find failed: %v", err)
@@ -67,7 +67,7 @@ func TestCommandRouting(t *testing.T) {
 
 	t.Run("top-level suspend command", func(t *testing.T) {
 		args := []string{"suspend", "dev1"}
-		root := newRootCommand(args)
+		root := newRootCommand(args, nil)
 		cmd, remaining, err := root.Find(args)
 		if err != nil {
 			t.Fatalf("root.Find failed: %v", err)
@@ -82,7 +82,7 @@ func TestCommandRouting(t *testing.T) {
 
 	t.Run("suspend --mode", func(t *testing.T) {
 		args := []string{"suspend", "dev1", "--mode", "local"}
-		root := newRootCommand(args)
+		root := newRootCommand(args, nil)
 		cmd, remaining, err := root.Find(args)
 		if err != nil {
 			t.Fatalf("root.Find failed: %v", err)
@@ -97,7 +97,7 @@ func TestCommandRouting(t *testing.T) {
 			t.Errorf("--mode default = %q, want durable", got)
 		}
 		// A mode that is neither is refused before anything is dialed.
-		bad := newRootCommand(nil)
+		bad := newRootCommand(nil, nil)
 		bad.SetArgs([]string{"suspend", "dev1", "--mode", "async"})
 		bad.SetOut(io.Discard)
 		bad.SetErr(io.Discard)
@@ -108,7 +108,7 @@ func TestCommandRouting(t *testing.T) {
 
 	t.Run("top-level delete command", func(t *testing.T) {
 		args := []string{"delete", "dev1"}
-		root := newRootCommand(args)
+		root := newRootCommand(args, nil)
 		cmd, remaining, err := root.Find(args)
 		if err != nil {
 			t.Fatalf("root.Find failed: %v", err)
@@ -123,7 +123,7 @@ func TestCommandRouting(t *testing.T) {
 
 	t.Run("env read routes to env subcommand", func(t *testing.T) {
 		args := []string{"dev1", "read", "/note.txt"}
-		root := newRootCommand(args)
+		root := newRootCommand(args, nil)
 		cmd, remaining, err := root.Find(args)
 		if err != nil {
 			t.Fatalf("root.Find failed: %v", err)
@@ -138,7 +138,7 @@ func TestCommandRouting(t *testing.T) {
 
 	t.Run("env write routes to env subcommand", func(t *testing.T) {
 		args := []string{"dev1", "write", "/note.txt"}
-		root := newRootCommand(args)
+		root := newRootCommand(args, nil)
 		cmd, remaining, err := root.Find(args)
 		if err != nil {
 			t.Fatalf("root.Find failed: %v", err)
@@ -153,7 +153,7 @@ func TestCommandRouting(t *testing.T) {
 
 	t.Run("env shell routes to env subcommand", func(t *testing.T) {
 		args := []string{"dev1", "shell", "uname", "-a"}
-		root := newRootCommand(args)
+		root := newRootCommand(args, nil)
 		cmd, remaining, err := root.Find(args)
 		if err != nil {
 			t.Fatalf("root.Find failed: %v", err)
@@ -168,7 +168,7 @@ func TestCommandRouting(t *testing.T) {
 
 	t.Run("env cmd alias routes to shell", func(t *testing.T) {
 		args := []string{"dev1", "cmd", "uname", "-a"}
-		root := newRootCommand(args)
+		root := newRootCommand(args, nil)
 		cmd, remaining, err := root.Find(args)
 		if err != nil {
 			t.Fatalf("root.Find failed: %v", err)
@@ -181,9 +181,24 @@ func TestCommandRouting(t *testing.T) {
 		}
 	})
 
+	t.Run("env attach routes to env subcommand", func(t *testing.T) {
+		args := []string{"dev1", "attach", "--", "bash", "-l"}
+		root := newRootCommand(args, nil)
+		cmd, remaining, err := root.Find(args)
+		if err != nil {
+			t.Fatalf("root.Find failed: %v", err)
+		}
+		if cmd.Name() != "attach" {
+			t.Errorf("expected cmd 'attach', got %q", cmd.Name())
+		}
+		if len(remaining) != 3 || remaining[0] != "--" || remaining[1] != "bash" || remaining[2] != "-l" {
+			t.Errorf("expected remaining args [-- bash -l], got %v", remaining)
+		}
+	})
+
 	t.Run("env with flags parses flags and routes to subcommand", func(t *testing.T) {
 		args := []string{"dev1", "--api", "127.0.0.1:7777", "read", "/note.txt"}
-		root := newRootCommand(args)
+		root := newRootCommand(args, nil)
 		cmd, remaining, err := root.Find(args)
 		if err != nil {
 			t.Fatalf("root.Find failed: %v", err)
@@ -201,9 +216,10 @@ func TestCommandRouting(t *testing.T) {
 	})
 }
 
+// TestHelpOutput checks root, per-environment, and attach help text (AT-28).
 func TestHelpOutput(t *testing.T) {
 	t.Run("root help", func(t *testing.T) {
-		root := newRootCommand(nil)
+		root := newRootCommand(nil, nil)
 
 		var buf bytes.Buffer
 		root.SetOut(&buf)
@@ -212,16 +228,20 @@ func TestHelpOutput(t *testing.T) {
 			t.Fatalf("Execute failed: %v", err)
 		}
 		out := buf.String()
-		for _, want := range []string{"create", "manifest", "suspend", "delete", "server-info", "Common environment commands", "ate-env <id> read <path>"} {
+		for _, want := range []string{"create", "manifest", "suspend", "delete", "server-info", "Common environment commands", "ate-env <id> read <path>", "ate-env <id> shell <cmdline>", "ate-env <id> attach"} {
 			if !bytes.Contains(buf.Bytes(), []byte(want)) {
 				t.Errorf("help output missing %q:\n%s", want, out)
 			}
+		}
+		const wantAdjacent = "  ate-env <id> shell <cmdline>   Run a shell command line in the environment\n  ate-env <id> attach            Open an interactive terminal in the environment"
+		if !strings.Contains(out, wantAdjacent) {
+			t.Errorf("root help should list attach next to shell:\n%s", out)
 		}
 	})
 
 	t.Run("env help", func(t *testing.T) {
 		args := []string{"dev1", "--help"}
-		root := newRootCommand(args)
+		root := newRootCommand(args, nil)
 
 		var buf bytes.Buffer
 		root.SetOut(&buf)
@@ -230,7 +250,7 @@ func TestHelpOutput(t *testing.T) {
 			t.Fatalf("Execute failed: %v", err)
 		}
 		out := buf.String()
-		for _, want := range []string{"read", "write", "shell"} {
+		for _, want := range []string{"read", "write", "shell", "attach"} {
 			if !bytes.Contains(buf.Bytes(), []byte(want)) {
 				t.Errorf("env help output missing %q:\n%s", want, out)
 			}
@@ -239,6 +259,27 @@ func TestHelpOutput(t *testing.T) {
 			if strings.Contains(out, "Available Commands:\n") && strings.Contains(out, dontWant) {
 				t.Errorf("env help should not list %q:\n%s", dontWant, out)
 			}
+		}
+	})
+
+	t.Run("attach help", func(t *testing.T) {
+		args := []string{"dev1", "attach", "--help"}
+		root := newRootCommand(args, nil)
+
+		var buf bytes.Buffer
+		root.SetOut(&buf)
+		root.SetArgs(args)
+		if err := root.Execute(); err != nil {
+			t.Fatalf("Execute failed: %v", err)
+		}
+		out := buf.String()
+		for _, want := range []string{"ate-env dev1 attach [flags] [-- command...]", "--timeout", "--cwd", "-- command...", "shell -i"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("attach help output missing %q:\n%s", want, out)
+			}
+		}
+		if strings.Count(out, "[flags]") != 1 {
+			t.Errorf("attach help should list [flags] once:\n%s", out)
 		}
 	})
 }
@@ -251,13 +292,14 @@ func TestHelpDoesNotPrintAuthToken(t *testing.T) {
 	for _, args := range [][]string{
 		{"dev1", "--help"},
 		{"dev1", "read", "--help"},
+		{"dev1", "attach", "--help"},
 		{"create", "--help"},
 		{"suspend", "--help"},
 		{"delete", "--help"},
 		{"server-info", "--help"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
-			root := newRootCommand(args)
+			root := newRootCommand(args, nil)
 			var buf bytes.Buffer
 			root.SetOut(&buf)
 			root.SetArgs(args)
@@ -280,7 +322,7 @@ func TestHelpDoesNotPrintAuthToken(t *testing.T) {
 
 func TestCreateImageFlag(t *testing.T) {
 	args := []string{"create", "dev1", "--rootfs-image", "example.com/task@sha256:abc"}
-	root := newRootCommand(args)
+	root := newRootCommand(args, nil)
 	cmd, _, err := root.Find(args[:2])
 	if err != nil {
 		t.Fatalf("root.Find failed: %v", err)
@@ -298,7 +340,7 @@ func TestCreateImageFlag(t *testing.T) {
 
 func TestManifestTemplateRootfsImageFlags(t *testing.T) {
 	args := []string{"manifest", "template"}
-	root := newRootCommand(args)
+	root := newRootCommand(args, nil)
 	cmd, _, err := root.Find(args)
 	if err != nil {
 		t.Fatalf("root.Find failed: %v", err)
@@ -395,7 +437,7 @@ func TestAuthFlagsResolve(t *testing.T) {
 	// The guest commands inherit the flags from their parent; the check
 	// still sees both and stops before any connection.
 	args := []string{"dev1", "read", "f", "--auth-token", "x", "--auth-token-file", file}
-	root := newRootCommand(args)
+	root := newRootCommand(args, nil)
 	root.SetArgs(args)
 	root.SetOut(&bytes.Buffer{})
 	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "cannot be used together") {
@@ -416,7 +458,7 @@ func TestServerInfoCommand(t *testing.T) {
 	t.Cleanup(grpcServer.Stop)
 
 	args := []string{"server-info", "--api", lis.Addr().String()}
-	root := newRootCommand(args)
+	root := newRootCommand(args, nil)
 	var out bytes.Buffer
 	root.SetOut(&out)
 	root.SetArgs(args)
@@ -448,7 +490,7 @@ func TestServerInfoCommandJSON(t *testing.T) {
 	t.Cleanup(grpcServer.Stop)
 
 	args := []string{"server-info", "--json", "--api", lis.Addr().String()}
-	root := newRootCommand(args)
+	root := newRootCommand(args, nil)
 	var out bytes.Buffer
 	root.SetOut(&out)
 	root.SetArgs(args)
@@ -522,7 +564,7 @@ func TestForkCommand(t *testing.T) {
 func TestCreateRejectsSubcommandID(t *testing.T) {
 	for _, id := range []string{"create", "get", "image-status", "placement-domains", "warm-image", "delete", "suspend", "fork", "manifest", "server-info", "help", "completion"} {
 		args := []string{"create", id, "--api", "127.0.0.1:1"}
-		root := newRootCommand(args)
+		root := newRootCommand(args, nil)
 		root.SetOut(io.Discard)
 		root.SetErr(io.Discard)
 		root.SetArgs(args)
@@ -531,11 +573,18 @@ func TestCreateRejectsSubcommandID(t *testing.T) {
 			t.Errorf("create %s: err = %v, want a reserved-id error", id, err)
 		}
 	}
+	// attach is a per-environment subcommand, so it stays usable as an id (AT-B).
+	root := newRootCommand([]string{"create", "attach"}, nil)
+	root.InitDefaultHelpCmd()
+	root.InitDefaultCompletionCmd()
+	if err := checkNotSubcommand(root, "attach"); err != nil {
+		t.Errorf("checkNotSubcommand(attach) = %v, want nil", err)
+	}
 }
 
 func TestCreateWorkerSelectorFlag(t *testing.T) {
 	args := []string{"create", "dev1", "--worker-selector", "ate-env/domain=d0,tier=hot", "--worker-selector", "zone=us-central1-a"}
-	root := newRootCommand(args)
+	root := newRootCommand(args, nil)
 	cmd, _, err := root.Find(args[:2])
 	if err != nil {
 		t.Fatalf("root.Find failed: %v", err)
@@ -579,7 +628,7 @@ func TestParseWorkerSelector(t *testing.T) {
 
 func TestImageStatusCommandFlags(t *testing.T) {
 	args := []string{"image-status", "example.com/task@sha256:abc", "--ensure", "--template", "layered", "--json"}
-	root := newRootCommand(args)
+	root := newRootCommand(args, nil)
 	cmd, _, err := root.Find(args[:1])
 	if err != nil {
 		t.Fatalf("root.Find failed: %v", err)

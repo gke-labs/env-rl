@@ -122,7 +122,31 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   `>= failedTemplateRecreateAfter` (10m) ago, or the request names its digest from another
   repository (without tag or digest) that has not failed on this replica within
   `failedTemplateRecreateAfter`, `ensureImageTemplate` write-locks and calls
-  `recreateFailedImageTemplate` (by UID at 0 `templateUsers`).
+  `recreateFailedImageTemplate` (by UID at 0 `templateUsers`). Substrate's `DeleteActorTemplate`
+  sets `delete_time` before removing the golden actor and tag, and `CreateActor` does not reject a
+  deleting template. When `ensureImageTemplate` finds `delete_time` set (including after a
+  non-transient failed `DeleteActorTemplate` in `recreateFailedImageTemplate`), it drops
+  `imageTemplateLock` and polls via `waitForTemplateDelete` (backing off from 200ms to 2s, with each
+  read capped at `DefaultWakeStateReadCap`) within one per-call `templateRecreateTimeout` (30s)
+  budget, anchored to any earlier wait on `imageTemplateLock` (`TG-8`). When more than
+  `templateRecreatePoll` (200ms) remains, the next poll is scheduled no later than 200ms before the
+  deadline; no new poll is scheduled once 200ms or less remains, and no read starts at or after the
+  deadline, so a removal after the last poll (including inside the final 200ms) returns
+  `codes.Unavailable`. On `Aborted`, or on a transient error once `delete_time` is set,
+  `recreateFailedImageTemplate` keeps retrying `DeleteActorTemplate` under the write lock until that
+  deadline. Before `delete_time` is observed, individual `DeleteActorTemplate` and read-back calls
+  keep the caller's context. Once `delete_time` is observed, subsequent write-lock acquisition (via
+  `waitForTemplateDeleteOrLock`, polling `TryLock` every `lockPoll` between unlocked delete polls),
+  the entry read, `List`, `DeleteActorTemplate` retries, and read-back `GetActorTemplate` calls are
+  bounded by the remaining deadline (preserving earlier or equal caller deadlines and cancellation),
+  while `createImageTemplate` keeps the caller's context once a read-back returns `NotFound`. If the
+  deadline expires without observing the template gone or replaced while the caller context is live,
+  the call returns `codes.Unavailable` naming it and creates no actor. Because Substrate has no
+  background finalizer, `recreateDue` lets a failed template resume `DeleteActorTemplate` once
+  `delete_time` is at least `failedTemplateRecreateAfter` old; non-failed deleting templates are
+  never deleted by a use. `recreateFailedImageTemplate` falls back to a cold boot only when
+  `delete_time` is unset. `WarmImage` checks once at entry before releasing the lock, and a direct
+  `Template.Name` create reads no template and skips this check.
 
 ## Client connection pooling and event loops
 

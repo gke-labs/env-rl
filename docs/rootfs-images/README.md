@@ -98,7 +98,10 @@ What happens on the server:
    failed and no active environment uses it, a request naming the same digest
    from another repository (without tag or digest) that has not already failed
    within the 10-minute backoff on that replica recreates it at once under the
-   requested reference.
+   requested reference. If Substrate has marked the derived template for
+   deletion (`delete_time` set), the server waits up to 30 s for it to go away
+   or be replaced, then creates or reuses it, or returns `Unavailable` naming
+   the template.
 3. Otherwise the server derives it from the base and creates it: same worker
    selector, snapshot and sandbox settings, env and readiness; the rootfs image as
    the container; the base's guest image as a volume at `/ate`; the command
@@ -138,6 +141,7 @@ runnable example in [`examples/runtime-layers`](../../examples/runtime-layers).
 | `InvalidArgument: image ... is not pinned by digest` | Pass `repo@sha256:<64 hex>`; tags are rejected before anything is created |
 | `FailedPrecondition: base actor template ... not found` | Register the base in the environment's atespace first (`ate-env manifest template`) |
 | `FailedPrecondition: actor template ... exists but runs ...` | The derived name is taken by a template whose image has a different digest; delete it or use another base name |
+| `Unavailable: derived template ... is being deleted; try again` | Substrate marked the derived template for deletion (`delete_time` set) and it stayed past 30 s. Retry once the delete finishes, or run `kubectl-ate delete actor-template` if a delete stopped partway |
 | `InvalidArgument: ... cannot re-root command ...` | The base's command is not an absolute path to the guest (a shell wrapper); fix the base template |
 | `InvalidArgument: base template ... overlaps the guest mount` or `... the guest must be mounted at` | Another volume is mounted at or under `/ate`, or the base mounts the guest somewhere other than once at `/ate`; fix the base template |
 | `InvalidArgument: base template ... does not start the guest from its mount` or `... has no command` | The base mounts the guest at `/ate` but its command is not `/ate/ko-app/ate-env-guest ...` (for example `/ko-app/ate-env-guest`, a shell, or none); fix the base template |

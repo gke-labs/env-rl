@@ -324,6 +324,8 @@ func parseWarmOptions(req *ateenvv1alpha.WarmImageRequest, maxPerNode int) (warm
 // matches (when the server can list them), or nodes x probes_per_node above
 // MaxWarmProbes; FailedPrecondition when the base template is missing, the
 // selector contradicts the template's or no active worker matches it;
+// Unavailable when the initial template check finds delete_time still set
+// after templateRecreateTimeout (no probe is created);
 // PermissionDenied when nodes is 0 and the server may not list workers
 // (with nodes given, that permission's absence leaves nodes trusted); the
 // control plane's own error when the workers cannot be listed for another
@@ -344,7 +346,10 @@ func (s *Server) WarmImage(req *ateenvv1alpha.WarmImageRequest, stream grpc.Serv
 		return err
 	}
 	// The lease guards a recreate of the template during a create; the probes
-	// below create by name and report a vanished template as a probe error.
+	// below create by name without re-reading the template and report a
+	// vanished template as a probe error. Substrate's CreateActor still accepts
+	// a template marked with delete_time after this release until the row is
+	// gone (per-round checks are TG-12).
 	release()
 
 	selector, err := warmSelector(tmpl.GetWorkerSelector().GetMatchLabels(), req.GetWorkerSelector())
