@@ -26,6 +26,7 @@ import (
 
 	"github.com/agent-substrate/env/clients/go"
 	"github.com/agent-substrate/env/internal/apiservice"
+	"github.com/agent-substrate/env/internal/envstore"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
@@ -33,6 +34,9 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 // failingGuest answers every process and file call with code and msg, and
@@ -506,6 +510,116 @@ func TestTG6QuotaErrorIsNotRetryable(t *testing.T) {
 			var se *env.StartError
 			if errors.As(err, &se) {
 				t.Errorf("err = %v: want no *StartError, got %+v", err, se)
+			}
+			if env.Retryable(err) {
+				t.Errorf("Retryable(%v) = true, want false", err)
+			}
+			var gs interface{ GRPCStatus() *status.Status }
+			if !errors.As(err, &gs) || gs.GRPCStatus().Message() != wantMsg {
+				t.Errorf("status message of %q, want %q", err, wantMsg)
+			}
+		})
+	}
+}
+
+// TestTG45FailedMarkIsNotRetryable checks TG-45 for the Go client: a
+// gc=failed refusal from ate-env-api keeps FailedPrecondition, wraps
+// ErrFailedPrecondition, is not a StartError, and makes Retryable return false
+// across every template-use RPC.
+func TestTG45FailedMarkIsNotRetryable(t *testing.T) {
+	const (
+		atespace    = "ate-env"
+		baseName    = "default-template"
+		derivedName = "default-template-111111111111"
+		tmplUID     = "tmpl-uid-failed"
+		wantMsg     = `derived template "default-template-111111111111" could not be deleted after 5 tries; delete the template or its record (ate-env-tmpl.ate-env.default-template-111111111111)`
+	)
+	image := "example.com/task@sha256:" + strings.Repeat("1", 64)
+	f := newFixture(t)
+	base := &ateapipb.ActorTemplate{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: atespace, Name: baseName},
+		Containers: []*ateapipb.Container{{
+			Name:  "guest",
+			Image: "example.com/ate-env-guest@sha256:" + strings.Repeat("a", 64),
+		}},
+	}
+	f.control.AddTemplate(base)
+	derived, err := apiservice.DeriveImageTemplate(base, derivedName, image)
+	if err != nil {
+		t.Fatalf("DeriveImageTemplate: %v", err)
+	}
+	derived.Metadata.Uid = tmplUID
+	f.control.AddTemplate(derived)
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	kube := fake.NewSimpleClientset(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            envstore.TemplateObjectName(atespace, derivedName),
+			Namespace:       atespace,
+			UID:             "cm-uid-1",
+			ResourceVersion: "1",
+			Labels:          map[string]string{envstore.LabelTemplateAtespace: atespace},
+		},
+		Data: map[string]string{
+			"uid":             tmplUID,
+			"last_used":       now,
+			"gc":              envstore.TemplateGCFailed,
+			"gc_time":         now,
+			"delete_failures": "5",
+		},
+	})
+	tstore := envstore.NewTemplateStore(kube.CoreV1().ConfigMaps(atespace), atespace)
+	if err := tstore.Run(t.Context(), 5*time.Second); err != nil {
+		t.Fatalf("TemplateStore.Run: %v", err)
+	}
+	f.service.TemplateStore = tstore
+	f.service.TemplateGCIdle = time.Hour
+
+	calls := map[string]func(context.Context) error{
+		"CreateRootfsImage": func(ctx context.Context) error {
+			_, err := f.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+				Id:          "failed-img",
+				RootfsImage: image,
+			})
+			return err
+		},
+		"CreateDirectName": func(ctx context.Context) error {
+			_, err := f.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+				Id:       "failed-direct",
+				Template: &ateenvv1alpha.Template{Atespace: atespace, Name: derivedName},
+			})
+			return err
+		},
+		"EnsureImageTemplate": func(ctx context.Context) error {
+			_, err := f.client.EnsureImageTemplate(ctx, &ateenvv1alpha.EnsureImageTemplateRequest{
+				RootfsImage: image,
+			})
+			return err
+		},
+		"WarmImage": func(ctx context.Context) error {
+			_, err := f.client.WarmImage(ctx, &ateenvv1alpha.WarmImageRequest{
+				RootfsImage: image,
+			}, nil)
+			return err
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			err := call(ctx)
+			if got := status.Code(err); got != codes.FailedPrecondition {
+				t.Fatalf("status.Code(%v) = %v, want FailedPrecondition", err, got)
+			}
+			if !errors.Is(err, env.ErrFailedPrecondition) {
+				t.Errorf("err = %v, want errors.Is(ErrFailedPrecondition)", err)
+			}
+			if errors.Is(err, env.ErrProcessExited) {
+				t.Errorf("err = %v, must not wrap ErrProcessExited", err)
+			}
+			var se *env.StartError
+			if errors.As(err, &se) {
+				t.Errorf("err = %v, want no *StartError, got %+v", err, se)
 			}
 			if env.Retryable(err) {
 				t.Errorf("Retryable(%v) = true, want false", err)

@@ -41,6 +41,16 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   the template GC plan, and the Python fleet's `SubstrateBackendDriver` still makes 4 create
   attempts on `RESOURCE_EXHAUSTED` and raises a retryable `SandboxStartError` until PR 7 of that
   plan (docs/plans/ate-env-api/template-gc.md, `TG-1` to `TG-7`, #44).
+- `ate-env-api`: register the unlabeled Prometheus counter
+  `ate_env_api_template_last_use_write_failed_total` (stays 0 while template GC is off), alongside
+  internal template GC record storage (`envstore.TemplateStore`), epoch handling, adoption, orphan
+  record sweeping (`Server.SweepTemplateRecords`), write-on-use, create-side `gc=deleting` and
+  `gc=failed` mark handling, tracked direct-name checks, and the 10-minute record-check-to-create
+  cap behind `Server.TemplateGCIdle`, `Server.TemplateGCFailedIdle`, and `Server.TemplateStore`.
+  `cmd/ate-env-api` is unchanged; the `--template-gc-idle` CLI and manifest flags and the deleting
+  sweep land in a follow-up PR (#44, `TG-9` to `TG-22`, `TG-44`, `TG-45`; `TG-16`, `TG-19`, and
+  `TG-21` partial).
+
 - `ate-env-api`: concurrent `ForkEnvironment` calls on the same `(atespace, source_id)` now
   coalesce their `SuspendLocal` / `CreateTag` pass into a single tag while keeping per-caller
   source and egress-policy reads, and fan out copy creation in parallel instead of failing with
