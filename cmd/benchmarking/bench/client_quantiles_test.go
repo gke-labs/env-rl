@@ -310,3 +310,104 @@ func TestAC28BenchReportRejectsMeasurementsVsClientSummaryRunMismatch(t *testing
 		t.Fatalf("expected run_id mismatch error, got stderr=%q", errBad.String())
 	}
 }
+
+func TestAC28BenchReportRunIDEdgeCases(t *testing.T) {
+	var sk swebench.DDSketch
+	sk.Add(1.5, 1)
+	makeSummary := func(runID string) []byte {
+		b, err := json.Marshal(map[string]any{
+			"schema_version": "v1",
+			"run_id":         runID,
+			"worker_id":      "w0",
+			"ops": map[string]any{
+				"exec": map[string]any{
+					"count":  1,
+					"ok":     1,
+					"sum_s":  1.5,
+					"min_s":  1.5,
+					"max_s":  1.5,
+					"sketch": &sk,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// (i) Task-only event files with run_ids a and b + a-only summary must be rejected.
+	t.Run("task_only_multi_run_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		evDir := filepath.Join(dir, "events")
+		if err := os.MkdirAll(evDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		evA := `{"event":"task","run":"run-a","instance":"inst-1","ok":true,"dur_ms":100}` + "\n"
+		evB := `{"event":"task","run":"run-b","instance":"inst-2","ok":true,"dur_ms":100}` + "\n"
+		if err := os.WriteFile(filepath.Join(evDir, "a.jsonl"), []byte(evA), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(evDir, "b.jsonl"), []byte(evB), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "metrics-summary-w0.json"), makeSummary("run-a"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		if code := execute([]string{"report", "-dest", dir}, &out, &errBuf); code == 0 {
+			t.Fatalf("expected multi-run task-only events + run-a summary to be rejected, got code=0")
+		}
+		if !strings.Contains(errBuf.String(), "multi-run") {
+			t.Fatalf("expected multi-run error, got stderr=%q", errBuf.String())
+		}
+	})
+
+	// (ii) Two EventRun rows both carrying run-a + run-a summary must be accepted.
+	t.Run("duplicate_same_run_events_accepted", func(t *testing.T) {
+		dir := t.TempDir()
+		evDir := filepath.Join(dir, "events")
+		if err := os.MkdirAll(evDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ev := `{"event":"run","run":"run-a","ok":true,"dur_ms":100}` + "\n" +
+			`{"event":"run","run":"run-a","ok":true,"dur_ms":120}` + "\n"
+		if err := os.WriteFile(filepath.Join(evDir, "a.jsonl"), []byte(ev), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "metrics-summary-w0.json"), makeSummary("run-a"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		if code := execute([]string{"report", "-dest", dir}, &out, &errBuf); code != 0 {
+			t.Fatalf("expected duplicate same-run EventRun rows to be accepted, got code=%d stderr=%s", code, errBuf.String())
+		}
+	})
+
+	// (iii) events=run-a + measurements=run-b + anonymous summary (run_id="") must be rejected.
+	t.Run("events_vs_measurements_mismatch_with_anonymous_summary_rejected", func(t *testing.T) {
+		dir := t.TempDir()
+		evDir := filepath.Join(dir, "events")
+		if err := os.MkdirAll(evDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ev := `{"event":"task","run":"run-a","instance":"inst-1","ok":true,"dur_ms":100}` + "\n"
+		if err := os.WriteFile(filepath.Join(evDir, "a.jsonl"), []byte(ev), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		measJSON := `{"schema_version":"v1","run_id":"run-b","collected_at":"2026-12-26T00:01:00Z","start_ts":"2026-12-26T00:00:00Z","end_ts":"2026-12-26T00:01:00Z"}`
+		if err := os.WriteFile(filepath.Join(dir, "measurements.json"), []byte(measJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "metrics-summary-w0.json"), makeSummary(""), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var out, errBuf bytes.Buffer
+		if code := execute([]string{"report", "-dest", dir}, &out, &errBuf); code == 0 {
+			t.Fatalf("expected events=run-a vs measurements=run-b with anonymous summary to be rejected, got code=0")
+		}
+		if !strings.Contains(errBuf.String(), "run_id") {
+			t.Fatalf("expected run_id mismatch error, got stderr=%q", errBuf.String())
+		}
+	})
+}

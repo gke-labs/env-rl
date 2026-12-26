@@ -20,6 +20,7 @@ import logging
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -1768,7 +1769,7 @@ def test_observer_run_writes_metrics_summary_ac28(
     metrics.reset_recorded_metrics()
 
 
-def test_ac28_merge_missing_max_s_and_fractional_counts(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+def test_ac28_merge_missing_max_s_and_fractional_counts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     sk_fast = metrics.DDSketch()
     sk_slow = metrics.DDSketch()
     for _ in range(100):

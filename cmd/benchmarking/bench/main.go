@@ -1232,6 +1232,8 @@ func reportFromArtifactDir(destDir, jsonOut string, activeScopes []schema.Teleme
 		if outRep.Measurements != nil && outRep.Measurements.RunID != "" {
 			if rep.RunID == "" && len(rep.Runs) == 0 {
 				rep.RunID = outRep.Measurements.RunID
+			} else if rep.RunID != "" && rep.RunID != outRep.Measurements.RunID {
+				return fmt.Errorf("applying client metrics summary: events run_id %q does not match measurements run_id %q", rep.RunID, outRep.Measurements.RunID)
 			} else if clientSummary.RunID != "" && clientSummary.RunID != outRep.Measurements.RunID {
 				return fmt.Errorf("applying client metrics summary: client summary run_id %q does not match measurements run_id %q", clientSummary.RunID, outRep.Measurements.RunID)
 			}

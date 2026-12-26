@@ -933,16 +933,40 @@ func (rep *Report) upsertCustomMetricClientSketch(key string, ms schema.MetricSu
 // summary count is lower than an existing Prometheus stat keep their existing
 // Prometheus or trace stats. Returns an error when summary.RunID disagrees with
 // rep.RunID.
+func (rep *Report) distinctRunIDList() []string {
+	seen := make(map[string]struct{})
+	if rep.RunID != "" {
+		seen[rep.RunID] = struct{}{}
+	}
+	for _, r := range rep.Runs {
+		if r != "" {
+			seen[r] = struct{}{}
+		}
+	}
+	for r := range rep.distinctEventRunIDs {
+		if r != "" {
+			seen[r] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for r := range seen {
+		out = append(out, r)
+	}
+	sort.Strings(out)
+	return out
+}
+
 func (rep *Report) ApplyClientMetricsSummary(summary *ClientMetricsSummary) error {
 	if rep == nil || summary == nil {
 		return nil
 	}
-	if len(rep.Runs) > 1 {
-		return fmt.Errorf("cannot apply single-run client metrics summary (%q) to multi-run report (%v)", summary.RunID, rep.Runs)
+	distinct := rep.distinctRunIDList()
+	if len(distinct) > 1 {
+		return fmt.Errorf("cannot apply single-run client metrics summary (%q) to multi-run report (%v)", summary.RunID, distinct)
 	}
-	repRunID := rep.RunID
-	if repRunID == "" && len(rep.Runs) == 1 {
-		repRunID = rep.Runs[0]
+	repRunID := ""
+	if len(distinct) == 1 {
+		repRunID = distinct[0]
 	}
 	if repRunID != "" && summary.RunID != "" && repRunID != summary.RunID {
 		return fmt.Errorf("client metrics summary run_id %q does not match report run_id %q", summary.RunID, repRunID)

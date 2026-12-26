@@ -320,8 +320,9 @@ type Report struct {
 	// Reps is how many runs the report pools, the run events it saw: one for
 	// a file, the reps of an arm under report -arm (see Pool). Runs lists
 	// their run ids in order.
-	Reps                 int                  `json:"reps,omitempty"`
-	Runs                 []string             `json:"runs,omitempty"`
+	Reps                 int      `json:"reps,omitempty"`
+	Runs                 []string `json:"runs,omitempty"`
+	distinctEventRunIDs  map[string]struct{}
 	RunMS                float64              `json:"run_ms,omitempty"`
 	Tasks                int                  `json:"tasks"`
 	Failed               int                  `json:"failed"`
@@ -721,8 +722,14 @@ func (b *Builder) ensureJob(job string) *jobAccum {
 
 // Add folds one event into the Builder.
 func (b *Builder) Add(e Event) {
-	if b.rep.RunID == "" {
-		b.rep.RunID = e.RunID
+	if e.RunID != "" {
+		if b.rep.RunID == "" {
+			b.rep.RunID = e.RunID
+		}
+		if b.rep.distinctEventRunIDs == nil {
+			b.rep.distinctEventRunIDs = map[string]struct{}{}
+		}
+		b.rep.distinctEventRunIDs[e.RunID] = struct{}{}
 	}
 	if e.Phase == "trace" || (e.Tags != nil && e.Tags["mode"] == "trace") {
 		b.rep.HasTraceEvents = true
