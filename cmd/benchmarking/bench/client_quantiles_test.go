@@ -258,40 +258,55 @@ func TestAC28BenchRunAppliesClientMetricsSummaries(t *testing.T) {
 }
 
 func TestAC28BenchReportRejectsMeasurementsVsClientSummaryRunMismatch(t *testing.T) {
-	dir := t.TempDir()
-	// Measurements-only dir (empty events/) with measurements.run_id=run-a and client summary run_id=run-b
-	if err := os.MkdirAll(filepath.Join(dir, "events"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	measJSON := `{"run_id":"run-a","cluster":"c","scenario":"s","start_ts":"2026-12-26T00:00:00Z","end_ts":"2026-12-26T00:01:00Z","client_metrics":{"exec":{"count":1,"sum_s":2.0,"max_s":2.0}}}`
-	if err := os.WriteFile(filepath.Join(dir, "measurements.json"), []byte(measJSON), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	// Valid measurements.json (no unknown fields) with run_id=run-a:
+	// (1) Matching metrics-summary run_id=run-a MUST succeed (code == 0).
+	// (2) Mismatched metrics-summary run_id=run-b MUST fail with explicit run_id mismatch error.
+	measJSON := `{"schema_version":"v1","run_id":"run-a","collected_at":"2026-12-26T00:01:00Z","start_ts":"2026-12-26T00:00:00Z","end_ts":"2026-12-26T00:01:00Z"}`
 	var sk swebench.DDSketch
 	sk.Add(2.0, 1)
-	sumBytes, err := json.Marshal(map[string]any{
-		"schema_version": "v1",
-		"run_id":         "run-b",
-		"worker_id":      "w0",
-		"ops": map[string]any{
-			"exec": map[string]any{
-				"count":  1,
-				"ok":     1,
-				"sum_s":  2.0,
-				"min_s":  2.0,
-				"max_s":  2.0,
-				"sketch": &sk,
+
+	makeDir := func(sumRunID string) string {
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "events"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "measurements.json"), []byte(measJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sumBytes, err := json.Marshal(map[string]any{
+			"schema_version": "v1",
+			"run_id":         sumRunID,
+			"worker_id":      "w0",
+			"ops": map[string]any{
+				"exec": map[string]any{
+					"count":  1,
+					"ok":     1,
+					"sum_s":  2.0,
+					"min_s":  2.0,
+					"max_s":  2.0,
+					"sketch": &sk,
+				},
 			},
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "metrics-summary-w0.json"), sumBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
 	}
-	if err := os.WriteFile(filepath.Join(dir, "metrics-summary-w0.json"), sumBytes, 0o644); err != nil {
-		t.Fatal(err)
+
+	var outOK, errOK bytes.Buffer
+	if code := execute([]string{"report", "-dest", makeDir("run-a")}, &outOK, &errOK); code != 0 {
+		t.Fatalf("expected matching run-a fixture to pass, got code=%d stderr=%s", code, errOK.String())
 	}
-	var out, errBuf bytes.Buffer
-	if code := execute([]string{"report", "-dest", dir}, &out, &errBuf); code == 0 {
+
+	var outBad, errBad bytes.Buffer
+	if code := execute([]string{"report", "-dest", makeDir("run-b")}, &outBad, &errBad); code == 0 {
 		t.Fatalf("expected bench report to reject measurements.run_id=run-a vs metrics-summary.run_id=run-b, got code=0")
+	}
+	if !strings.Contains(errBad.String(), "run_id") {
+		t.Fatalf("expected run_id mismatch error, got stderr=%q", errBad.String())
 	}
 }

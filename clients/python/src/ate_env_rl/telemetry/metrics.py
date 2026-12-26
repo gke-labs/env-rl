@@ -921,9 +921,11 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
     ops: dict[str, dict[str, Any]] = {}
     op_sketches: dict[str, DDSketch | None] = {}
     op_incomplete: set[str] = set()
+    op_missing_min: set[str] = set()
     subphases: dict[str, dict[str, Any]] = {}
     sub_sketches: dict[str, DDSketch | None] = {}
     sub_incomplete: set[str] = set()
+    sub_missing_min: set[str] = set()
     seen_workers: set[str] = set()
     merged_run_id: str | None = None
 
@@ -977,7 +979,11 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
                 cur["max_s"] = mx if cur["max_s"] is None else max(cur["max_s"], mx)
             if raw_min is not None:
                 mn = _strict_finite_nonneg_float(raw_min, f"ops[{op}].min_s")
-                cur["min_s"] = mn if cur["min_s"] is None else min(cur["min_s"], mn)
+                if op not in op_missing_min:
+                    cur["min_s"] = mn if cur["min_s"] is None else min(cur["min_s"], mn)
+            elif raw_count > 0:
+                op_missing_min.add(op)
+                cur["min_s"] = None
             if raw_min is not None and raw_max is not None and float(raw_min) > float(raw_max):
                 raise ValueError(f"ops[{op}] has min_s ({raw_min}) > max_s ({raw_max})")
             if raw_count > 0 and op not in op_incomplete:
@@ -1029,7 +1035,11 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
                 cur["max_s"] = mx if cur["max_s"] is None else max(cur["max_s"], mx)
             if raw_min is not None:
                 mn = _strict_finite_nonneg_float(raw_min, f"subphases[{norm_key}].min_s")
-                cur["min_s"] = mn if cur["min_s"] is None else min(cur["min_s"], mn)
+                if norm_key not in sub_missing_min:
+                    cur["min_s"] = mn if cur["min_s"] is None else min(cur["min_s"], mn)
+            elif raw_count > 0:
+                sub_missing_min.add(norm_key)
+                cur["min_s"] = None
             if raw_min is not None and raw_max is not None and float(raw_min) > float(raw_max):
                 raise ValueError(f"subphases[{norm_key}] has min_s ({raw_min}) > max_s ({raw_max})")
             if raw_count > 0 and norm_key not in sub_incomplete:

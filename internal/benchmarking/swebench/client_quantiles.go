@@ -485,6 +485,8 @@ func MergeClientMetricsSummaries(summaries ...*ClientMetricsSummary) (*ClientMet
 	seenWorkers := make(map[string]bool)
 	opIncomplete := make(map[string]bool)
 	subIncomplete := make(map[string]bool)
+	opMissingMin := make(map[string]bool)
+	subMissingMin := make(map[string]bool)
 
 	for _, s := range summaries {
 		if s == nil {
@@ -520,6 +522,9 @@ func MergeClientMetricsSummaries(summaries ...*ClientMetricsSummary) (*ClientMet
 			dst.Error += cur.Error
 			dst.Cancelled += cur.Cancelled
 			dst.SumS += cur.SumS
+			if cur.MinS != nil && cur.MaxS != nil && *cur.MinS > *cur.MaxS {
+				return nil, fmt.Errorf("op %q has reversed bounds: min_s=%g > max_s=%g", op, *cur.MinS, *cur.MaxS)
+			}
 			if cur.MaxS != nil {
 				v := *cur.MaxS
 				if dst.MaxS == nil || v > *dst.MaxS {
@@ -527,10 +532,15 @@ func MergeClientMetricsSummaries(summaries ...*ClientMetricsSummary) (*ClientMet
 				}
 			}
 			if cur.MinS != nil {
-				v := *cur.MinS
-				if dst.MinS == nil || v < *dst.MinS {
-					dst.MinS = &v
+				if !opMissingMin[op] {
+					v := *cur.MinS
+					if dst.MinS == nil || v < *dst.MinS {
+						dst.MinS = &v
+					}
 				}
+			} else if cur.Count > 0 {
+				opMissingMin[op] = true
+				dst.MinS = nil
 			}
 			if cur.Count > 0 && !opIncomplete[op] {
 				if cur.Sketch == nil || cur.Sketch.Count() != int64(cur.Count) {
@@ -564,6 +574,9 @@ func MergeClientMetricsSummaries(summaries ...*ClientMetricsSummary) (*ClientMet
 			dst.OK += cur.OK
 			dst.Error += cur.Error
 			dst.SumS += cur.SumS
+			if cur.MinS != nil && cur.MaxS != nil && *cur.MinS > *cur.MaxS {
+				return nil, fmt.Errorf("subphase %q has reversed bounds: min_s=%g > max_s=%g", normKey, *cur.MinS, *cur.MaxS)
+			}
 			if cur.MaxS != nil {
 				v := *cur.MaxS
 				if dst.MaxS == nil || v > *dst.MaxS {
@@ -571,10 +584,15 @@ func MergeClientMetricsSummaries(summaries ...*ClientMetricsSummary) (*ClientMet
 				}
 			}
 			if cur.MinS != nil {
-				v := *cur.MinS
-				if dst.MinS == nil || v < *dst.MinS {
-					dst.MinS = &v
+				if !subMissingMin[normKey] {
+					v := *cur.MinS
+					if dst.MinS == nil || v < *dst.MinS {
+						dst.MinS = &v
+					}
 				}
+			} else if cur.Count > 0 {
+				subMissingMin[normKey] = true
+				dst.MinS = nil
 			}
 			if cur.Count > 0 && !subIncomplete[normKey] {
 				if cur.Sketch == nil || cur.Sketch.Count() != int64(cur.Count) {
@@ -770,6 +788,7 @@ func (s *ClientMetricsSummary) subphaseStat(phase, sourceFilter string) (Stat, p
 	var count, failed int
 	var sumS float64
 	var minS, maxS *float64
+	var missingMin bool
 	var merged *DDSketch
 	for _, k := range keys {
 		cur := s.Subphases[k]
@@ -796,10 +815,15 @@ func (s *ClientMetricsSummary) subphaseStat(phase, sourceFilter string) (Stat, p
 			}
 		}
 		if cur.MinS != nil {
-			v := *cur.MinS
-			if minS == nil || v < *minS {
-				minS = &v
+			if !missingMin {
+				v := *cur.MinS
+				if minS == nil || v < *minS {
+					minS = &v
+				}
 			}
+		} else {
+			missingMin = true
+			minS = nil
 		}
 		if merged == nil {
 			merged = &DDSketch{Alpha: cur.Sketch.Alpha, MinValue: cur.Sketch.MinValue}
@@ -826,6 +850,7 @@ func (s *ClientMetricsSummary) combinedSubphaseAndOpStat(name string) (Stat, pro
 	var count, failed int
 	var sumS float64
 	var minS, maxS *float64
+	var missingMin bool
 	var merged *DDSketch
 	addEntry := func(cnt, errCnt int, sSum float64, eMin, eMax *float64, sk *DDSketch) bool {
 		if cnt <= 0 {
@@ -844,10 +869,15 @@ func (s *ClientMetricsSummary) combinedSubphaseAndOpStat(name string) (Stat, pro
 			}
 		}
 		if eMin != nil {
-			v := *eMin
-			if minS == nil || v < *minS {
-				minS = &v
+			if !missingMin {
+				v := *eMin
+				if minS == nil || v < *minS {
+					minS = &v
+				}
 			}
+		} else {
+			missingMin = true
+			minS = nil
 		}
 		if merged == nil {
 			merged = &DDSketch{Alpha: sk.Alpha, MinValue: sk.MinValue}
@@ -906,6 +936,9 @@ func (rep *Report) upsertCustomMetricClientSketch(key string, ms schema.MetricSu
 func (rep *Report) ApplyClientMetricsSummary(summary *ClientMetricsSummary) error {
 	if rep == nil || summary == nil {
 		return nil
+	}
+	if len(rep.Runs) > 1 {
+		return fmt.Errorf("cannot apply single-run client metrics summary (%q) to multi-run report (%v)", summary.RunID, rep.Runs)
 	}
 	repRunID := rep.RunID
 	if repRunID == "" && len(rep.Runs) == 1 {
