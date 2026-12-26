@@ -1229,6 +1229,13 @@ func reportFromArtifactDir(destDir, jsonOut string, activeScopes []schema.Teleme
 	if clientSummary, cerr := swebench.LoadClientMetricsSummaries(destDir); cerr != nil {
 		return fmt.Errorf("loading client metrics summary: %w", cerr)
 	} else if clientSummary != nil {
+		if outRep.Measurements != nil && outRep.Measurements.RunID != "" {
+			if rep.RunID == "" && len(rep.Runs) == 0 {
+				rep.RunID = outRep.Measurements.RunID
+			} else if clientSummary.RunID != "" && clientSummary.RunID != outRep.Measurements.RunID {
+				return fmt.Errorf("applying client metrics summary: client summary run_id %q does not match measurements run_id %q", clientSummary.RunID, outRep.Measurements.RunID)
+			}
+		}
 		if aerr := rep.ApplyClientMetricsSummary(clientSummary); aerr != nil {
 			return fmt.Errorf("applying client metrics summary: %w", aerr)
 		}

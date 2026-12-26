@@ -1333,6 +1333,9 @@ def run_benchmark(argv: list[str] | None = None, *, custom_driver: Any | None = 
         _load_trace_recorder() if (tracing_enabled or metrics_summary_configured) else None
     )
     client_metrics_mod = _load_client_metrics() if metrics_summary_configured else None
+    if client_metrics_mod is not None:
+        client_metrics_mod.reset_recorded_metrics()
+        client_metrics_mod.enable_client_metrics()
     prev_bench_mode = os.environ.get("ENV_BENCH_MODE")
     prev_trace_path = os.environ.get("ENV_BENCH_TRACE_PATH")
     recorder: EventRecorder | None = None
@@ -1817,24 +1820,26 @@ def run_benchmark(argv: list[str] | None = None, *, custom_driver: Any | None = 
             "retired": retired_total,
         })
     finally:
-        if client_metrics_mod is not None:
-            client_metrics_mod.write_metrics_summary(
-                worker_id=effective_worker or None,
-                run_id=run_id,
-            )
-        if recorder is not None:
-            recorder.close()
-        if trace_rec_mod is not None:
-            trace_rec_mod.clear_bench_context()
-        if tracing_enabled:
-            if prev_bench_mode is None:
-                os.environ.pop("ENV_BENCH_MODE", None)
-            else:
-                os.environ["ENV_BENCH_MODE"] = prev_bench_mode
-            if prev_trace_path is None:
-                os.environ.pop("ENV_BENCH_TRACE_PATH", None)
-            else:
-                os.environ["ENV_BENCH_TRACE_PATH"] = prev_trace_path
+        try:
+            if client_metrics_mod is not None:
+                client_metrics_mod.write_metrics_summary(
+                    worker_id=effective_worker or None,
+                    run_id=run_id,
+                )
+        finally:
+            if recorder is not None:
+                recorder.close()
+            if trace_rec_mod is not None:
+                trace_rec_mod.clear_bench_context()
+            if tracing_enabled:
+                if prev_bench_mode is None:
+                    os.environ.pop("ENV_BENCH_MODE", None)
+                else:
+                    os.environ["ENV_BENCH_MODE"] = prev_bench_mode
+                if prev_trace_path is None:
+                    os.environ.pop("ENV_BENCH_TRACE_PATH", None)
+                else:
+                    os.environ["ENV_BENCH_TRACE_PATH"] = prev_trace_path
 
     if args.fleet_report_out and combined_reports:
         prefix = pathlib.Path(args.fleet_report_out)

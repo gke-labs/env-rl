@@ -1154,6 +1154,31 @@ def test_run_fleet_bench_writes_metrics_summary_ac28(
     assert payload["worker_id"] == "w0"
     assert payload["ops"]["exec"]["count"] >= 1
     assert "sketch" in payload["ops"]["exec"]
+
+    # Sequential run in the same Python process with a fresh run-id must NOT inherit prior counts,
+    # and setting ENV_BENCH_METRICS_SUMMARY_PATH without ENV_BENCH_MODE must still collect ops.
+    monkeypatch.delenv("ENV_BENCH_MODE", raising=False)
+    summary_dir2 = tmp_path / "metrics_summaries_2"
+    summary_dir2.mkdir()
+    monkeypatch.setenv("ENV_BENCH_METRICS_SUMMARY_PATH", str(summary_dir2))
+    monkeypatch.setattr(client_metrics, "_ENABLED", False)
+    rc2 = rfb.run_benchmark(
+        [
+            "--backend=mock",
+            f"--dataset={r2e_manifest}",
+            "--trajectory=command-default",
+            "--run-id=py-ac28-2",
+            "--worker=w1",
+            "--mode=eval",
+            "--strategy=none",
+            "--tasks-per-image=1",
+            "--width=1",
+            f"--out={tmp_path / 'out2.jsonl'}",
+        ],
+        custom_driver=_GradedMockDriver(),
+    )
+    assert rc2 == 0
+    payload2 = json.loads((summary_dir2 / "metrics-summary-w1.json").read_text(encoding="utf-8"))
+    assert payload2["run_id"] == "py-ac28-2"
+    assert payload2["ops"]["exec"]["count"] == payload["ops"]["exec"]["count"]
     client_metrics.reset_recorded_metrics()
-
-

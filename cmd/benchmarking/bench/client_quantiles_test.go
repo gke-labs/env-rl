@@ -256,3 +256,42 @@ func TestAC28BenchRunAppliesClientMetricsSummaries(t *testing.T) {
 		t.Fatalf("persisted report.json agent_exec = %+v ok=%v, want client_sketch P99MS~4500", pExec, ok)
 	}
 }
+
+func TestAC28BenchReportRejectsMeasurementsVsClientSummaryRunMismatch(t *testing.T) {
+	dir := t.TempDir()
+	// Measurements-only dir (empty events/) with measurements.run_id=run-a and client summary run_id=run-b
+	if err := os.MkdirAll(filepath.Join(dir, "events"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	measJSON := `{"run_id":"run-a","cluster":"c","scenario":"s","start_ts":"2026-12-26T00:00:00Z","end_ts":"2026-12-26T00:01:00Z","client_metrics":{"exec":{"count":1,"sum_s":2.0,"max_s":2.0}}}`
+	if err := os.WriteFile(filepath.Join(dir, "measurements.json"), []byte(measJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var sk swebench.DDSketch
+	sk.Add(2.0, 1)
+	sumBytes, err := json.Marshal(map[string]any{
+		"schema_version": "v1",
+		"run_id":         "run-b",
+		"worker_id":      "w0",
+		"ops": map[string]any{
+			"exec": map[string]any{
+				"count":  1,
+				"ok":     1,
+				"sum_s":  2.0,
+				"min_s":  2.0,
+				"max_s":  2.0,
+				"sketch": &sk,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "metrics-summary-w0.json"), sumBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out, errBuf bytes.Buffer
+	if code := execute([]string{"report", "-dest", dir}, &out, &errBuf); code == 0 {
+		t.Fatalf("expected bench report to reject measurements.run_id=run-a vs metrics-summary.run_id=run-b, got code=0")
+	}
+}

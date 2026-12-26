@@ -459,27 +459,58 @@ class DDSketch:
             alpha=float(data.get("alpha", DEFAULT_SKETCH_ALPHA)),
             min_value=float(data.get("min_value", DEFAULT_SKETCH_MIN_VALUE)),
         )
-        raw_zero = data.get("zero_count", 0)
-        if isinstance(raw_zero, bool):
-            raise ValueError(f"zero_count must be an integer >= 0, got {raw_zero!r}")
-        zero_count = int(raw_zero)
-        if zero_count < 0:
-            raise ValueError(f"zero_count must be >= 0, got {zero_count}")
+        zero_count = _strict_nonneg_int(data.get("zero_count", 0), "zero_count")
         sketch.zero_count = zero_count
         raw_bins = data.get("bins")
         if raw_bins is not None:
             if not isinstance(raw_bins, Mapping):
                 raise ValueError("bins must be a mapping")
             for k, v in raw_bins.items():
-                if isinstance(k, bool) or isinstance(v, bool):
-                    raise ValueError(f"invalid bin entry {k!r}: {v!r}")
-                idx = int(k)
-                cnt = int(v)
-                if cnt < 0:
-                    raise ValueError(f"bin {idx} count must be >= 0, got {cnt}")
+                idx = _strict_int(k, "bin_key")
+                cnt = _strict_nonneg_int(v, f"bin[{idx}]")
                 if cnt > 0:
                     sketch.bins[idx] = sketch.bins.get(idx, 0) + cnt
         return sketch
+
+
+def _strict_nonneg_int(val: Any, name: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be an integer >= 0, got {val!r}")
+    if isinstance(val, int):
+        if val < 0:
+            raise ValueError(f"{name} must be >= 0, got {val}")
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer() or val < 0:
+            raise ValueError(f"{name} must be an integer >= 0, got {val!r}")
+        return int(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or not s.isdigit():
+            raise ValueError(f"{name} must be an integer >= 0, got {val!r}")
+        return int(s)
+    raise ValueError(f"{name} must be an integer >= 0, got {val!r}")
+
+
+def _strict_int(val: Any, name: str) -> int:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be an integer, got {val!r}")
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        s = val.strip()
+        if s and (s.isdigit() or (s[0] in "+-" and s[1:].isdigit())):
+            return int(s)
+    raise ValueError(f"{name} must be an integer, got {val!r}")
+
+
+def _strict_finite_nonneg_float(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a finite float >= 0, got {val!r}")
+    f = float(val)
+    if not math.isfinite(f) or f < 0.0:
+        raise ValueError(f"{name} must be a finite float >= 0, got {val!r}")
+    return f
 
 
 def _attach_sketch_fields(entry: dict[str, Any], sketch: DDSketch | None) -> dict[str, Any]:
@@ -923,22 +954,26 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
                     "error": 0,
                     "cancelled": 0,
                     "sum_s": 0.0,
-                    "max_s": 0.0,
+                    "max_s": None,
                     "min_s": None,
                 }
                 ops[op] = cur
-            raw_count = int(raw.get("count", 0))
+            raw_count = _strict_nonneg_int(raw.get("count", 0), f"ops[{op}].count")
             cur["count"] += raw_count
-            cur["ok"] += int(raw.get("ok", 0))
-            cur["error"] += int(raw.get("error", 0))
-            cur["cancelled"] += int(raw.get("cancelled", 0))
-            cur["sum_s"] += float(raw.get("sum_s", 0.0))
-            cur["max_s"] = max(cur["max_s"], float(raw.get("max_s", 0.0)))
+            cur["ok"] += _strict_nonneg_int(raw.get("ok", 0), f"ops[{op}].ok")
+            cur["error"] += _strict_nonneg_int(raw.get("error", 0), f"ops[{op}].error")
+            cur["cancelled"] += _strict_nonneg_int(raw.get("cancelled", 0), f"ops[{op}].cancelled")
+            cur["sum_s"] += _strict_finite_nonneg_float(raw.get("sum_s", 0.0), f"ops[{op}].sum_s")
+            raw_max = raw.get("max_s")
             raw_min = raw.get("min_s")
+            if raw_max is not None:
+                mx = _strict_finite_nonneg_float(raw_max, f"ops[{op}].max_s")
+                cur["max_s"] = mx if cur["max_s"] is None else max(cur["max_s"], mx)
             if raw_min is not None:
-                cur["min_s"] = (
-                    float(raw_min) if cur["min_s"] is None else min(cur["min_s"], float(raw_min))
-                )
+                mn = _strict_finite_nonneg_float(raw_min, f"ops[{op}].min_s")
+                cur["min_s"] = mn if cur["min_s"] is None else min(cur["min_s"], mn)
+            if raw_min is not None and raw_max is not None and float(raw_min) > float(raw_max):
+                raise ValueError(f"ops[{op}] has min_s ({raw_min}) > max_s ({raw_max})")
             if raw_count > 0 and op not in op_incomplete:
                 raw_sk = raw.get("sketch")
                 if not isinstance(raw_sk, Mapping):
@@ -970,21 +1005,25 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
                     "ok": 0,
                     "error": 0,
                     "sum_s": 0.0,
-                    "max_s": 0.0,
+                    "max_s": None,
                     "min_s": None,
                 }
                 subphases[norm_key] = cur
-            raw_count = int(raw.get("count", 0))
+            raw_count = _strict_nonneg_int(raw.get("count", 0), f"subphases[{norm_key}].count")
             cur["count"] += raw_count
-            cur["ok"] += int(raw.get("ok", 0))
-            cur["error"] += int(raw.get("error", 0))
-            cur["sum_s"] += float(raw.get("sum_s", 0.0))
-            cur["max_s"] = max(cur["max_s"], float(raw.get("max_s", 0.0)))
+            cur["ok"] += _strict_nonneg_int(raw.get("ok", 0), f"subphases[{norm_key}].ok")
+            cur["error"] += _strict_nonneg_int(raw.get("error", 0), f"subphases[{norm_key}].error")
+            cur["sum_s"] += _strict_finite_nonneg_float(raw.get("sum_s", 0.0), f"subphases[{norm_key}].sum_s")
+            raw_max = raw.get("max_s")
             raw_min = raw.get("min_s")
+            if raw_max is not None:
+                mx = _strict_finite_nonneg_float(raw_max, f"subphases[{norm_key}].max_s")
+                cur["max_s"] = mx if cur["max_s"] is None else max(cur["max_s"], mx)
             if raw_min is not None:
-                cur["min_s"] = (
-                    float(raw_min) if cur["min_s"] is None else min(cur["min_s"], float(raw_min))
-                )
+                mn = _strict_finite_nonneg_float(raw_min, f"subphases[{norm_key}].min_s")
+                cur["min_s"] = mn if cur["min_s"] is None else min(cur["min_s"], mn)
+            if raw_min is not None and raw_max is not None and float(raw_min) > float(raw_max):
+                raise ValueError(f"subphases[{norm_key}] has min_s ({raw_min}) > max_s ({raw_max})")
             if raw_count > 0 and norm_key not in sub_incomplete:
                 raw_sk = raw.get("sketch")
                 if not isinstance(raw_sk, Mapping):

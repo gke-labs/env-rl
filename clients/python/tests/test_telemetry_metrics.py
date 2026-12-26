@@ -1766,3 +1766,26 @@ def test_observer_run_writes_metrics_summary_ac28(
     assert data["ops"]["exec"]["count"] >= 1
     assert "sketch" in data["ops"]["exec"]
     metrics.reset_recorded_metrics()
+
+
+def test_ac28_merge_missing_max_s_and_fractional_counts() -> None:
+    sk = metrics.DDSketch()
+    sk.add(2.0)
+    merged = metrics.merge_metrics_summaries(
+        [
+            {
+                "schema_version": "v1",
+                "run_id": "r1",
+                "worker_id": "w0",
+                "ops": {"exec": {"count": 1, "ok": 1, "sum_s": 2.0, "sketch": sk.to_dict()}},
+            }
+        ]
+    )
+    assert merged["ops"]["exec"]["p99_s"] > 1.9
+
+    with pytest.raises(ValueError, match="integer"):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "zero_count": 0, "bins": {"1": 1.5}})
+    with pytest.raises(ValueError, match="integer"):
+        metrics.merge_metrics_summaries(
+            [{"schema_version": "v1", "ops": {"exec": {"count": 1.5, "ok": 1, "sum_s": 1.0}}}]
+        )
