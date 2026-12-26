@@ -554,12 +554,70 @@ logs the refusal, and increments `ate_env_api_template_quota_refused_total{atesp
 templates and failed-template recreates still succeed, and lowering `N` deletes nothing. Each
 replica caches the `ListActorTemplates` count for 10 s per atespace and raises it for each new
 derived template it creates, so the cap is soft across concurrent creates and replicas. The
-existing atespace `editor` role already permits `ListActorTemplates` on that atespace. The refusal
-message mentions `--template-gc-idle`, which is planned in
-[template-gc.md](./plans/ate-env-api/template-gc.md) and has not shipped yet; until then, delete
-unused templates with `kubectl-ate delete actor-template`. In the Python fleet,
-`SubstrateBackendDriver` still makes 4 create attempts on `RESOURCE_EXHAUSTED` and raises a
-retryable `SandboxStartError` until PR 7 of that plan ships.
+existing atespace `editor` role already permits `ListActorTemplates` on that atespace. To reclaim
+unused templates, enable `--template-gc-idle` (below) or delete them with
+`kubectl-ate delete actor-template`. In the Python fleet, `SubstrateBackendDriver` still makes 4
+create attempts on `RESOURCE_EXHAUSTED` and raises a retryable `SandboxStartError` until PR 7 of
+[template-gc.md](./plans/ate-env-api/template-gc.md) ships.
+
+To delete unused derived templates automatically, pass `--template-gc-idle=D` (default `0`, off; at
+least `1h`) with `--environment-store=configmaps`, or render the manifest with
+`ate-env manifest --environment-metadata --api-template-gc-idle=D`. Each replica sweeps at startup
+and then every 5 minutes with ±10% jitter (4 min 30 s to 5 min 30 s), deleting derived templates
+(with their golden actors and golden tags) whose effective last use is older than `D` when no
+non-golden actor in the template's atespace (in any state), no non-golden tag in any atespace, and
+no same-atespace template named `<name>-<12 lowercase hex>` references them.
+`--template-gc-failed-idle=F` (`--api-template-gc-failed-idle`, default `1h`, at least `20m`) sets
+the threshold for templates whose golden snapshot failed or is still baking (also requiring
+`create_time` older than `F`; templates with `GOLDEN_SNAPSHOT_MODE_DISABLED` use `D`).
+`--template-gc-dry-run` (`--api-template-gc-dry-run`, default `false`) logs and counts each
+would-be delete with `dry_run="true"`, clears its marks, and deletes no template and no record.
+When `--template-gc-idle=0`, `ate-env-api` ignores `--template-gc-failed-idle` and
+`--template-gc-dry-run` so you can flip the sweep off during a rollout; `ate-env manifest` refuses
+`--api-template-gc-failed-idle` or `--api-template-gc-dry-run` when `--api-template-gc-idle` is
+unset or `0`. A sweep delete does not flush the 10 s `--derived-templates-per-atespace` cache, so
+the quota count drops once that cache expires.
+
+- **Permissions:** The Kubernetes Role from `--environment-metadata` stays unchanged (`list`,
+  `watch`, `create`, `update`, and `delete` on ConfigMaps). The `ate-env-api` Substrate token needs
+  global `ListActorTemplates` and `ListTags` permissions (global `viewer`, via
+  `ate-env manifest access-policy --global`, which also grants `viewer` across every atespace) and
+  `DeleteActorTemplate` in each swept atespace (atespace `editor`, via
+  `ate-env manifest access-policy`). `ListActors` per atespace is covered by either role. The sweep
+  visits every atespace returned by global `ListActorTemplates`, so an atespace without `editor`
+  still gets `ate-env-tmpl.*` records and logs repeated `PermissionDenied` errors on delete.
+  Without a required permission, the sweep fails closed and increments
+  `ate_env_api_template_gc_sweep_failed_total{step="permission"}`.
+- **Rollout and dry run:** Turning the sweep on (or back on after more than 15 minutes without a
+  heartbeat) sets `enabled_since` in the `ate-env-template-gc` ConfigMap, giving every template a
+  full idle period before deletion. Turning the sweep off stops deletes and leaves the records in
+  place. Run with `--template-gc-dry-run` for at least one idle period first. Run the same sweep
+  flags on all replicas, and enable the sweep after the rollout completes, because a replica without
+  the flags does not write `last_used`. When lowering `D` or `F`, turn the sweep off or enable
+  `--template-gc-dry-run` for the duration of the rollout (and keep dry-run on for at least the old
+  write interval `G` to avoid rebaking templates whose write an old replica skipped).
+- **Choosing `D`:** Deleting a golden snapshot forces a fresh bake on the next use. Set `D` longer
+  than the longest gap between two uses of one image in a run and longer than the gap between a
+  prewarm (`bench prewarm`, the pre-flight warmer, `ate-env`, Harbor) and its run.
+- **Clock sync:** Keep node clocks synchronized within 30 s across replicas (for example via NTP).
+  The server does not detect clock skew above 30 s.
+- **Kubernetes API rate limit:** Template store reads and writes share `--environment-store-qps`
+  (default `50`) and `--environment-store-burst` (default `100`) with environment TTL renewals.
+  With `T = min(D, F)` and `G = min(T / 10, 1h)`, 5,000 active templates add up to 14 writes/s per
+  replica at the default `F = 1h` (`G = 6m`), 42 writes/s at `F = 20m` (`G = 2m`), or 1.4 writes/s
+  at `D = F = 24h` (`G = 1h`). Mark renewals cap at 25 concurrent marks per batch (at most 0.83
+  writes/s mean per replica, sent as a burst of up to 25 concurrent writes every 30 s). Size
+  `--environment-store-qps` and `--api-replicas` for the combined TTL and template write load.
+- **Direct Substrate callers:** `bench`'s direct mode and other clients that create actors outside
+  `ate-env-api` do not write `last_used`. The sweep also checks `ListActors` only in each
+  template's own atespace, so a direct Substrate actor in another atespace referencing the template
+  is not seen. Do not enable the sweep on a cluster where direct callers use swept atespaces.
+- **Refused deletes (`gc=failed`):** After 5 counted `FailedPrecondition` or 60 s
+  `DeleteActorTemplate` timeout failures (counting failures less than 15 s apart once), the sweep
+  marks the record `gc=failed`, stops retrying, logs once, and increments
+  `ate_env_api_template_gc_delete_failed_total{atespace}`. Uses of that template return
+  `FailedPrecondition` until you remove the template (`kubectl-ate delete actor-template`) or its
+  record (`kubectl -n <namespace> delete configmap ate-env-tmpl.<atespace>.<template>`).
 
 Layers must be self-contained: the `1.37-musl` busybox is static, while the glibc build fails
 on images with an older libc. The runnable version is

@@ -697,20 +697,23 @@ func TestTG18MarkForOtherUIDIgnored(t *testing.T) {
 	})
 }
 
-// TestTG19StaleMarkIsCleared checks the use-side portion of TG-19: a
-// gc=deleting mark strictly older than 2 minutes is cleared (refreshing
-// last_used and preserving delete_failures) only when delete_time is unset;
-// conflicts obey a renewed fresh mark or gc=failed; missing/zero/unparseable
-// gc_time fails safe without clearing. (Sweep renewal and sweep-side clearing
-// belong to PR 5.)
+// TestTG19StaleMarkIsCleared checks TG-19 stale-mark clearing on both uses and
+// sweeps: a gc=deleting mark strictly older than 2 minutes is cleared
+// (preserving delete_failures and delete_failure_time; refreshing last_used on
+// a use and keeping it on a sweep) only when delete_time is unset; conflicts
+// obey a renewed fresh mark or gc=failed; missing/zero/unparseable gc_time
+// fails safe without clearing.
 func TestTG19StaleMarkIsCleared(t *testing.T) {
 	t.Run("cleared_at_2m_plus_1ns_preserving_failures", func(t *testing.T) {
 		synctest.Test(t, func(bt *testing.T) {
 			h := newTG4Harness(bt, false)
 			now := time.Now()
 			h.ctrl.AddTemplate(makeTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage, false, 0))
-			h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", now.Add(-2*time.Hour),
-				envstore.TemplateGCDeleting, now.Add(-templateMarkStaleAfter-time.Nanosecond), 3))
+			failAt := now.Add(-5 * time.Minute)
+			cm := makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", now.Add(-2*time.Hour),
+				envstore.TemplateGCDeleting, now.Add(-templateMarkStaleAfter-time.Nanosecond), 3)
+			cm.Data["delete_failure_time"] = failAt.UTC().Format(time.RFC3339Nano)
+			h.maps.putRaw(cm)
 			h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
 
 			start := time.Now()
@@ -724,8 +727,9 @@ func TestTG19StaleMarkIsCleared(t *testing.T) {
 			}
 			rec := h.wrap.actors()[0].recordAt
 			if rec.Data["gc"] != "" || rec.Data["gc_time"] != "" || rec.Data["delete_failures"] != "3" ||
-				!parseTG4Time(bt, rec.Data["last_used"]).Equal(now) {
-				bt.Fatalf("record = %+v, want cleared at %s with delete_failures=3", rec.Data, now)
+				!parseTG4Time(bt, rec.Data["last_used"]).Equal(now) ||
+				!parseTG4Time(bt, rec.Data["delete_failure_time"]).Equal(failAt) {
+				bt.Fatalf("record = %+v, want cleared at %s with delete_failures=3 and delete_failure_time=%s", rec.Data, now, failAt)
 			}
 		})
 	})
@@ -867,6 +871,106 @@ func TestTG19StaleMarkIsCleared(t *testing.T) {
 			})
 		})
 	}
+
+	t.Run("sweep_clears_stale_mark_even_when_young_after_epoch_reset", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			now := time.Now()
+			lastUsed := now.Add(-2 * time.Hour)
+			failAt := now.Add(-10 * time.Second)
+			h.ctrl.AddTemplate(makeTG5Ready(bt, h.ctrl, tg8Atespace, tg8Derived, "u1", tg8RootfsImage, lastUsed))
+			// No epoch exists, so SweepTemplates resets enabled_since = now.
+			cm := makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", lastUsed,
+				envstore.TemplateGCDeleting, now.Add(-templateMarkStaleAfter-time.Nanosecond), 2)
+			cm.Data["delete_failure_time"] = failAt.UTC().Format(time.RFC3339Nano)
+			h.maps.putRaw(cm)
+			h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
+
+			if d, err := h.srv.SweepTemplates(context.Background()); err != nil || d != 0 {
+				bt.Fatalf("SweepTemplates = (%d, %v), want (0, nil)", d, err)
+			}
+			got := h.maps.getRaw(tg4RecordName)
+			if got == nil || got.Data["gc"] != "" || got.Data["gc_time"] != "" ||
+				got.Data["delete_failures"] != "2" ||
+				!parseTG4Time(bt, got.Data["last_used"]).Equal(lastUsed) ||
+				!parseTG4Time(bt, got.Data["delete_failure_time"]).Equal(failAt) {
+				bt.Fatalf("record = %+v, want cleared keeping last_used=%s failures=2 failAt=%s", got, lastUsed, failAt)
+			}
+			if h.wrap.deleteTemplates != 0 {
+				bt.Fatalf("DeleteActorTemplate calls = %d, want 0", h.wrap.deleteTemplates)
+			}
+		})
+	})
+
+	t.Run("sweep_keeps_mark_at_exact_2m", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			t0 := time.Now()
+			h := newTG4Harness(bt, false, makeTG4EpochCM(t0.Add(-24*time.Hour), t0.Add(-time.Minute)))
+			now := time.Now()
+			h.ctrl.AddTemplate(makeTG5Ready(bt, h.ctrl, tg8Atespace, tg8Derived, "u1", tg8RootfsImage, now.Add(-2*time.Hour)))
+			seed := h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", now.Add(-2*time.Hour),
+				envstore.TemplateGCDeleting, now.Add(-templateMarkStaleAfter), 1))
+			h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
+
+			if d, err := h.srv.SweepTemplates(context.Background()); err != nil || d != 0 {
+				bt.Fatalf("SweepTemplates = (%d, %v), want (0, nil)", d, err)
+			}
+			if got := h.maps.getRaw(tg4RecordName); got.ResourceVersion != seed.ResourceVersion {
+				bt.Fatalf("mark at exact 2m was modified: %+v", got)
+			}
+		})
+	})
+
+	t.Run("sweep_keeps_stale_mark_when_delete_time_appears_before_clear", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			t0 := time.Now()
+			h := newTG4Harness(bt, false, makeTG4EpochCM(t0.Add(-24*time.Hour), t0.Add(-time.Minute)))
+			now := time.Now()
+			h.ctrl.AddTemplate(makeTG5Ready(bt, h.ctrl, tg8Atespace, tg8Derived, "u1", tg8RootfsImage, now.Add(-2*time.Hour)))
+			seed := h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", now.Add(-2*time.Hour),
+				envstore.TemplateGCDeleting, now.Add(-10*time.Minute), 1))
+			h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
+			h.wrap.onGetTemplate = func(context.Context, int, *ateapipb.GetActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+				markTG8Deleting(h.ctrl)
+				return nil, nil, false
+			}
+
+			if d, err := h.srv.SweepTemplates(context.Background()); err != nil || d != 0 {
+				bt.Fatalf("SweepTemplates = (%d, %v), want (0, nil)", d, err)
+			}
+			if got := h.maps.getRaw(tg4RecordName); got.ResourceVersion != seed.ResourceVersion {
+				bt.Fatalf("stale mark cleared after delete_time appeared: %+v", got)
+			}
+		})
+	})
+
+	t.Run("sweep_does_not_clear_stale_mark_when_delete_time_set", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			t0 := time.Now()
+			h := newTG4Harness(bt, false, makeTG4EpochCM(t0.Add(-24*time.Hour), t0.Add(-time.Minute)))
+			now := time.Now()
+			h.ctrl.AddTemplate(makeTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage, true, 0))
+			h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", now.Add(-2*time.Hour),
+				envstore.TemplateGCDeleting, now.Add(-10*time.Minute), 1))
+			h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
+			h.maps.mu.Lock()
+			h.maps.onUpdate = func(_ context.Context, cm *corev1.ConfigMap) (*corev1.ConfigMap, error, bool) {
+				if cm.Name == tg4RecordName && cm.Data["gc"] == "" {
+					bt.Errorf("sweep cleared mark while delete_time was set: %+v", cm.Data)
+				}
+				return nil, nil, false
+			}
+			h.maps.mu.Unlock()
+
+			// Step 3 takes over the stale mark and finishes the delete instead of clearing it.
+			if d, err := h.srv.SweepTemplates(context.Background()); err != nil || d != 1 {
+				bt.Fatalf("SweepTemplates = (%d, %v), want (1, nil)", d, err)
+			}
+			if h.ctrl.Template(tg8Atespace, tg8Derived) != nil || h.maps.getRaw(tg4RecordName) != nil {
+				bt.Fatal("expected deleting template and record removed")
+			}
+		})
+	})
 }
 
 // TestTG20UseKeepsFailedMark checks TG-20: a use never clears gc=failed for the

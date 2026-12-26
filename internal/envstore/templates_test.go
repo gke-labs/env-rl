@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -367,6 +368,8 @@ func TestTemplateStoreCreateGetReadUpdateAndEncoding(t *testing.T) {
 		{"neg-failures", map[string]string{LabelTemplateAtespace: "team"}, map[string]string{dataUID: "u", dataLastUsed: ts, dataDeleteFailures: "-1"}},
 		{"bad-failures", map[string]string{LabelTemplateAtespace: "team"}, map[string]string{dataUID: "u", dataLastUsed: ts, dataDeleteFailures: "abc"}},
 		{"wrong-label", map[string]string{LabelTemplateAtespace: "other"}, map[string]string{dataUID: "u", dataLastUsed: ts}},
+		{"bad-delete-failure-time", map[string]string{LabelTemplateAtespace: "team"}, map[string]string{dataUID: "u", dataLastUsed: ts, dataDeleteFailures: "1", dataDeleteFailTime: "nope"}},
+		{"zero-delete-failure-time", map[string]string{LabelTemplateAtespace: "team"}, map[string]string{dataUID: "u", dataLastUsed: ts, dataDeleteFailures: "1", dataDeleteFailTime: time.Time{}.UTC().Format(time.RFC3339Nano)}},
 		{"no-label", nil, map[string]string{dataUID: "u", dataLastUsed: ts}},
 	}
 	for _, tc := range malformed {
@@ -416,7 +419,8 @@ func TestTemplateStoreMakesOnlyTheCallsOfVerbs(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.LastUsed = now.Add(time.Second)
-	if _, err := s.Update(ctx, r, r); err != nil {
+	updated, err := s.Update(ctx, r, r)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Adopt(ctx, "team", "t2", "u2", now); err != nil {
@@ -446,6 +450,9 @@ func TestTemplateStoreMakesOnlyTheCallsOfVerbs(t *testing.T) {
 	}
 	if n, err := s.SweepOrphans(ctx, map[string]map[string]string{"team": {"t1": "u1"}}, now.Add(2*time.Minute)); n != 1 || err != nil {
 		t.Fatalf("SweepOrphans = (%d, %v), want (1, nil)", n, err)
+	}
+	if err := s.Delete(ctx, updated); err != nil {
+		t.Fatalf("Delete = %v", err)
 	}
 
 	used := map[string]bool{}
@@ -1189,4 +1196,201 @@ func TestTemplateStoreSweepOrphans(t *testing.T) {
 	if raced.ResourceVersion != "99" || raced.Data[dataUID] != "t-new" {
 		t.Errorf("raced-conflict = rv=%s uid=%s, want 99/t-new", raced.ResourceVersion, raced.Data[dataUID])
 	}
+}
+
+func TestTemplateStoreLastDeleteFailureAndDelete(t *testing.T) {
+	s, client, rec := newTemplateStore(t)
+	ctx := t.Context()
+	now := time.Date(2026, 12, 26, 1, 2, 3, 456789000, time.FixedZone("UTC+2", 2*3600))
+	failAt := now.Add(5 * time.Second)
+
+	// Omitted when DeleteFailures is zero.
+	created, err := s.Create(ctx, TemplateRecord{
+		Atespace:          "team",
+		Template:          "t1",
+		UID:               "u1",
+		LastUsed:          now,
+		DeleteFailures:    0,
+		LastDeleteFailure: failAt,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !created.LastDeleteFailure.IsZero() {
+		t.Fatalf("LastDeleteFailure with 0 failures = %v, want zero", created.LastDeleteFailure)
+	}
+	cm, err := client.CoreV1().ConfigMaps(testNamespace).Get(ctx, TemplateObjectName("team", "t1"), metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cm.Data[dataDeleteFailTime]; ok {
+		t.Fatalf("expected %s omitted when DeleteFailures=0, got %v", dataDeleteFailTime, cm.Data)
+	}
+
+	// Stored in UTC with nanoseconds when DeleteFailures is positive.
+	next := created
+	next.DeleteFailures = 2
+	next.LastDeleteFailure = failAt
+	updated, err := s.Update(ctx, next, created)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := s.Read(ctx, "team", "t1")
+	if err != nil || !found {
+		t.Fatalf("Read = (%v, %v), want (true, nil)", found, err)
+	}
+	if got.DeleteFailures != 2 || !got.LastDeleteFailure.Equal(failAt) || got.LastDeleteFailure.Location() != time.UTC {
+		t.Fatalf("got failures=%d last=%v, want 2/%v UTC", got.DeleteFailures, got.LastDeleteFailure, failAt.UTC())
+	}
+
+	// Delete rejects invalid keys and records lacking UID or ResourceVersion.
+	for _, bad := range []TemplateRecord{
+		{Atespace: "Bad", Template: "t1", objectUID: "u", resourceVersion: "1"},
+		{Atespace: "team", Template: "t1", resourceVersion: "1"},
+		{Atespace: "team", Template: "t1", objectUID: "u"},
+	} {
+		if err := s.Delete(ctx, bad); err == nil {
+			t.Errorf("Delete(%+v) = nil, want error", bad)
+		}
+	}
+
+	// Delete with a stale ResourceVersion ignores Conflict and keeps the newer object.
+	if err := s.Delete(ctx, created); err != nil {
+		t.Fatalf("stale Delete = %v, want nil", err)
+	}
+	if _, found, err := s.Read(ctx, "team", "t1"); err != nil || !found {
+		t.Fatalf("after stale Delete, Read = (%v, %v), want (true, nil)", found, err)
+	}
+
+	// Delete with the current UID and ResourceVersion removes the object; a
+	// second Delete ignores NotFound.
+	if err := s.Delete(ctx, updated); err != nil {
+		t.Fatalf("Delete = %v", err)
+	}
+	if _, found, err := s.Read(ctx, "team", "t1"); err != nil || found {
+		t.Fatalf("after Delete, Read = (%v, %v), want (false, nil)", found, err)
+	}
+	if err := s.Delete(ctx, updated); err != nil {
+		t.Fatalf("repeat Delete = %v, want nil", err)
+	}
+
+	rec.mu.Lock()
+	deletes := slices.Clone(rec.deletes)
+	rec.mu.Unlock()
+	if len(deletes) != 3 {
+		t.Fatalf("recorded deletes = %d, want 3", len(deletes))
+	}
+	pre := deletes[1].opts.Preconditions
+	if pre == nil || pre.UID == nil || pre.ResourceVersion == nil ||
+		*pre.UID != updated.objectUID || *pre.ResourceVersion != updated.resourceVersion {
+		t.Fatalf("delete preconditions = %+v, want uid=%s rv=%s", pre, updated.objectUID, updated.resourceVersion)
+	}
+}
+
+func TestRunTemplateSweep(t *testing.T) {
+	t.Run("jitter_bounds", func(t *testing.T) {
+		minD := TemplateSweepInterval - TemplateSweepJitter
+		maxD := TemplateSweepInterval + TemplateSweepJitter
+		if minD != 4*time.Minute+30*time.Second || maxD != 5*time.Minute+30*time.Second {
+			t.Fatalf("bounds = [%s, %s], want [4m30s, 5m30s]", minD, maxD)
+		}
+		for range 1000 {
+			d := nextTemplateSweepDelay()
+			if d < minD || d > maxD {
+				t.Fatalf("nextTemplateSweepDelay() = %s, outside [%s, %s]", d, minD, maxD)
+			}
+		}
+	})
+
+	t.Run("already_canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		calls := 0
+		RunTemplateSweep(ctx, func(context.Context) { calls++ })
+		if calls != 0 {
+			t.Fatalf("calls = %d, want 0", calls)
+		}
+	})
+
+	t.Run("immediate_start_to_start_and_overrun_skip", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			ctx, cancel := context.WithCancel(bt.Context())
+			defer cancel()
+			t0 := time.Now()
+			delays := []time.Duration{
+				5 * time.Minute,
+				4*time.Minute + 30*time.Second,
+				5*time.Minute + 30*time.Second,
+				5 * time.Minute,
+			}
+			di := 0
+			var starts []time.Duration
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				runTemplateSweep(ctx, func(context.Context) {
+					starts = append(starts, time.Since(t0))
+					switch len(starts) {
+					case 1:
+						// Shorter than 5m: next runs at t0 + 5m (start-to-start).
+						time.Sleep(time.Minute)
+					case 2:
+						// Overruns 4m30s (ends at t0 + 11m): skips to t0 + 5m + 4m30s + 5m30s = t0 + 15m.
+						time.Sleep(6 * time.Minute)
+					}
+				}, func() time.Duration {
+					d := delays[di]
+					di++
+					return d
+				})
+			}()
+
+			time.Sleep(16 * time.Minute)
+			synctest.Wait()
+			cancel()
+			<-done
+
+			want := []time.Duration{0, 5 * time.Minute, 15 * time.Minute}
+			if !slices.Equal(starts, want) {
+				bt.Fatalf("starts = %v, want %v", starts, want)
+			}
+		})
+	})
+
+	t.Run("cancel_during_wait", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			ctx, cancel := context.WithCancel(bt.Context())
+			var mu sync.Mutex
+			var starts []time.Time
+			snap := func() []time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return slices.Clone(starts)
+			}
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				RunTemplateSweep(ctx, func(context.Context) {
+					mu.Lock()
+					starts = append(starts, time.Now())
+					mu.Unlock()
+				})
+			}()
+			synctest.Wait()
+			if got := snap(); len(got) != 1 {
+				bt.Fatalf("initial runs = %d, want 1", len(got))
+			}
+			time.Sleep(5*time.Minute + 30*time.Second)
+			synctest.Wait()
+			got := snap()
+			if len(got) != 2 {
+				bt.Fatalf("runs after 5m30s = %d, want 2", len(got))
+			}
+			if gap := got[1].Sub(got[0]); gap < 4*time.Minute+30*time.Second || gap > 5*time.Minute+30*time.Second {
+				bt.Fatalf("gap = %s, want within [4m30s, 5m30s]", gap)
+			}
+			cancel()
+			<-done
+		})
+	})
 }

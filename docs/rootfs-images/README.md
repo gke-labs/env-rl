@@ -141,8 +141,9 @@ runnable example in [`examples/runtime-layers`](../../examples/runtime-layers).
 | `InvalidArgument: image ... is not pinned by digest` | Pass `repo@sha256:<64 hex>`; tags are rejected before anything is created |
 | `FailedPrecondition: base actor template ... not found` | Register the base in the environment's atespace first (`ate-env manifest template`) |
 | `FailedPrecondition: actor template ... exists but runs ...` | The derived name is taken by a template whose image has a different digest; delete it or use another base name |
-| `Unavailable: derived template ... is being deleted; try again` | Substrate marked the derived template for deletion (`delete_time` set) and it stayed past 30 s. Retry once the delete finishes, or run `kubectl-ate delete actor-template` if a delete stopped partway |
-| `ResourceExhausted: atespace ... has ... derived templates` | The atespace reached `--derived-templates-per-atespace` (no `ate-env-start-failure` trailer); delete unused derived templates with `kubectl-ate delete actor-template` (`--template-gc-idle` has not shipped yet) or raise the limit |
+| `Unavailable: derived template ... is being deleted; try again` | Substrate marked the derived template for deletion (`delete_time` set), or the template GC sweep held a fresh `gc=deleting` mark on it, and it stayed past 30 s. Retry once the delete finishes, or run `kubectl-ate delete actor-template` if a delete stopped partway |
+| `FailedPrecondition: derived template ... could not be deleted after 5 tries` | The template GC sweep marked the template's record `gc=failed` after 5 counted delete refusals or 60 s timeouts; delete the template with `kubectl-ate delete actor-template` or delete its `ate-env-tmpl.<atespace>.<template>` ConfigMap |
+| `ResourceExhausted: atespace ... has ... derived templates` | The atespace reached `--derived-templates-per-atespace` (no `ate-env-start-failure` trailer); enable `--template-gc-idle`, delete unused derived templates with `kubectl-ate delete actor-template`, or raise the limit |
 | `InvalidArgument: ... cannot re-root command ...` | The base's command is not an absolute path to the guest (a shell wrapper); fix the base template |
 | `InvalidArgument: base template ... overlaps the guest mount` or `... the guest must be mounted at` | Another volume is mounted at or under `/ate`, or the base mounts the guest somewhere other than once at `/ate`; fix the base template |
 | `InvalidArgument: base template ... does not start the guest from its mount` or `... has no command` | The base mounts the guest at `/ate` but its command is not `/ate/ko-app/ate-env-guest ...` (for example `/ko-app/ate-env-guest`, a shell, or none); fix the base template |
@@ -156,7 +157,13 @@ runnable example in [`examples/runtime-layers`](../../examples/runtime-layers).
   `--derived-templates-per-atespace=N` on `ate-env-api` (or
   `ate-env manifest --api-derived-templates-per-atespace=N`) to enforce a soft
   per-atespace cap on new derived templates (default `0`, no limit; cached 10 s
-  per atespace).
+  per atespace). Set `--template-gc-idle=D` (at least `1h`, with
+  `--environment-store=configmaps`, or
+  `ate-env manifest --environment-metadata --api-template-gc-idle=D`) to sweep unused derived
+  templates and their golden actors and tags automatically, with `--template-gc-failed-idle`
+  (default `1h`, at least `20m`) for failed or stuck bakes and `--template-gc-dry-run` to log
+  and count without deleting; see [deployment.md](../deployment.md) for
+  permissions, rollout, and sizing notes.
 - Bumping the guest means a new base template (templates are immutable), and a
   new base name yields new derived names. Existing derived templates keep the
   guest they were built with.
