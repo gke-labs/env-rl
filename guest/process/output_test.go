@@ -2079,8 +2079,15 @@ print(f"{setsid_child} {same_pgid}", flush=True)
 
 	sigCtx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel2()
-	_ = tracker.Signal(sigCtx2, proc.ProcessID, syscall.SIGKILL)
-	if err := syscall.Kill(victim.Process.Pid, 0); err != nil {
-		t.Fatalf("victim PGID %d was killed despite pgidGone=true: %v", victim.Process.Pid, err)
+	// With pgidGone=true, Signal skips kill(-pid, SIGKILL) and falls through
+	// to waitReaped, which blocks until sigCtx2 expires. If the guard were
+	// missing, kill(-victim.Pid, SIGKILL) would succeed and return nil at once.
+	if err := tracker.Signal(sigCtx2, proc.ProcessID, syscall.SIGKILL); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Signal(SIGKILL) with pgidGone=true = %v, want context.DeadlineExceeded", err)
+	}
+	var ws syscall.WaitStatus
+	wpid, err := syscall.Wait4(victim.Process.Pid, &ws, syscall.WNOHANG, nil)
+	if err != nil || wpid != 0 {
+		t.Fatalf("victim PGID %d exited/signaled despite pgidGone=true (wpid=%d, status=%v, err=%v)", victim.Process.Pid, wpid, ws, err)
 	}
 }
