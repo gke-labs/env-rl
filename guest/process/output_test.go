@@ -32,6 +32,9 @@ import (
 	"time"
 
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 // lockedBuffer is a bytes.Buffer that a copier and a test share.
@@ -929,7 +932,8 @@ func TestWF26ReportOutputDetached(t *testing.T) {
 
 	tracker.reportOutputDetached("proc-0a", "stderr", OutputDetachDrainLimit)
 	tracker.reportOutputDetached("proc-0b", "stdout", OutputDetachGrace)
-	if want := []string{OutputDetachDrainLimit, OutputDetachGrace}; !slices.Equal(got.get(), want) {
+	tracker.reportOutputDetached("proc-0e", "stdout", OutputDetachTimeout)
+	if want := []string{OutputDetachDrainLimit, OutputDetachGrace, OutputDetachTimeout}; !slices.Equal(got.get(), want) {
 		t.Errorf("OnOutputDetached got %q, want %q", got.get(), want)
 	}
 	logged := logs.String()
@@ -938,6 +942,9 @@ func TestWF26ReportOutputDetached(t *testing.T) {
 	}
 	if lines := linesWith(logged, "process proc-0b:", " stdout ", "reason "+OutputDetachGrace, outputExitGrace.String()); len(lines) != 1 {
 		t.Errorf("want 1 line for stdout of proc-0b with the reason and the grace; log:\n%s", logged)
+	}
+	if lines := linesWith(logged, "process proc-0e:", " stdout ", "command timeout expired", "reason "+OutputDetachTimeout); len(lines) != 1 {
+		t.Errorf("want 1 line for stdout of proc-0e with timeout detach reason; log:\n%s", logged)
 	}
 
 	// Without the callback, the tracker still logs.
@@ -969,7 +976,9 @@ func TestWF26ReportOutputDetached(t *testing.T) {
 // limit: a child keeps the stdout pipe of its command full, at 1 MiB, and
 // holds its stderr. The test holds the copier of stdout in a write to the
 // spool until reap drains, so the drain finds the limit in the pipe. The
-// tracker reports the drain limit for stdout and the grace for stderr.
+// tracker reports the drain limit for stdout and grace (or timeout when
+// wait_for_output_eof=true) for stderr, confirming drain_limit is not
+// overwritten by timeout.
 func TestWF26DrainLimitIsReported(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("needs F_SETPIPE_SZ")
@@ -978,20 +987,43 @@ func TestWF26DrainLimitIsReported(t *testing.T) {
 	if err != nil {
 		t.Skip("python3 not found")
 	}
-	logs := captureLog(t)
-	var got detachRecorder
-	cfg := DefaultConfig(t.TempDir())
-	cfg.OnOutputDetached = got.add
-	tracker, err := NewTracker(cfg)
-	if err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name             string
+		waitForOutputEOF bool
+		timeout          time.Duration
+		stderrReason     string
+	}{
+		{
+			name:         "default_grace",
+			stderrReason: OutputDetachGrace,
+		},
+		{
+			name:             "wait_for_output_eof_timeout",
+			waitForOutputEOF: true,
+			timeout:          400 * time.Millisecond,
+			stderrReason:     OutputDetachTimeout,
+		},
 	}
-	t.Cleanup(tracker.Close)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := captureLog(t)
+			var got detachRecorder
+			cfg := DefaultConfig(t.TempDir())
+			cfg.OnOutputDetached = got.add
+			tracker, err := NewTracker(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(tracker.Close)
 
-	// The process prints the pid of its child and the size of its stdout
-	// pipe on stderr, and exits after the next line on stdin. The child
-	// writes to stdout without pause.
-	proc, err := tracker.Start(StartOptions{Stdin: true, Command: []string{python, "-c", `
+			// The process prints the pid of its child and the size of its stdout
+			// pipe on stderr, and exits after the next line on stdin. The child
+			// writes to stdout without pause.
+			proc, err := tracker.Start(StartOptions{
+				Stdin:            true,
+				Timeout:          tc.timeout,
+				WaitForOutputEOF: tc.waitForOutputEOF,
+				Command: []string{python, "-c", `
 import fcntl, os, sys
 try:
     fcntl.fcntl(1, 1031, 1 << 20)  # F_SETPIPE_SZ
@@ -1006,71 +1038,78 @@ if child == 0:
         os.write(1, block)
 os.write(2, b"%d %d\n" % (child, size))
 sys.stdin.readline()
-`}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		out, _, err := ReadSpool(proc.StderrPath, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if line, _, ok := strings.Cut(string(out), "\n"); ok {
-			pidText, sizeText, _ := strings.Cut(line, " ")
-			killAtCleanup(t, pidText)
-			if size, err := strconv.Atoi(sizeText); err != nil {
-				t.Fatalf("first line %q: %v", line, err)
-			} else if size < outputDrainLimit {
-				t.Skipf("the pipe holds %d bytes, less than the drain limit", size)
+`},
+			})
+			if err != nil {
+				t.Fatal(err)
 			}
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the process did not print its first line, stderr %q", out)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	// Hold the copier of stdout in its next write to the spool, as
-	// TestWF23DrainBringsPendingOutputIntoTheSpool does. The child then
-	// fills the pipe and blocks.
-	proc.output.mu.Lock()
-	held := true
-	defer func() {
-		if held {
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				out, _, err := ReadSpool(proc.StderrPath, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if line, _, ok := strings.Cut(string(out), "\n"); ok {
+					pidText, sizeText, _ := strings.Cut(line, " ")
+					killAtCleanup(t, pidText)
+					if size, err := strconv.Atoi(sizeText); err != nil {
+						t.Fatalf("first line %q: %v", line, err)
+					} else if size < outputDrainLimit {
+						t.Skipf("the pipe holds %d bytes, less than the drain limit", size)
+					}
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("the process did not print its first line, stderr %q", out)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			// Hold the copier of stdout in its next write to the spool, as
+			// TestWF23DrainBringsPendingOutputIntoTheSpool does. The child then
+			// fills the pipe and blocks.
+			proc.output.mu.Lock()
+			held := true
+			defer func() {
+				if held {
+					proc.output.mu.Unlock()
+				}
+			}()
+			if _, err := tracker.WriteInput(context.Background(), proc.ProcessID, []byte("\n")); err != nil {
+				t.Fatal(err)
+			}
+			for !errors.Is(proc.proc.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+				if time.Now().After(deadline) {
+					t.Fatal("the process did not exit")
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			// Let the grace/timeout pass and reap reach the drain, with the pipe full.
+			waitForDrain := outputExitGrace + time.Second
+			if tc.timeout > outputExitGrace {
+				waitForDrain = tc.timeout + time.Second
+			}
+			time.Sleep(waitForDrain)
+			if proc.Exited() {
+				t.Fatal("reap recorded the exit while the copier was held in a write")
+			}
 			proc.output.mu.Unlock()
-		}
-	}()
-	if _, err := tracker.WriteInput(context.Background(), proc.ProcessID, []byte("\n")); err != nil {
-		t.Fatal(err)
-	}
-	for !errors.Is(proc.proc.Signal(syscall.Signal(0)), os.ErrProcessDone) {
-		if time.Now().After(deadline) {
-			t.Fatal("the process did not exit")
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	// Let the grace pass and reap reach the drain, with the pipe full.
-	time.Sleep(outputExitGrace + time.Second)
-	if proc.Exited() {
-		t.Fatal("reap recorded the exit while the copier was held in a write")
-	}
-	proc.output.mu.Unlock()
-	held = false
-	select {
-	case <-proc.Done():
-	case <-time.After(10 * time.Second):
-		t.Fatal("the exit was not recorded")
-	}
-	if want := []string{OutputDetachDrainLimit, OutputDetachGrace}; !slices.Equal(got.get(), want) {
-		t.Errorf("OnOutputDetached got %q, want %q for stdout, then stderr", got.get(), want)
-	}
-	logged := logs.String()
-	if lines := linesWith(logged, "process "+proc.ProcessID+":", " stdout ", "reason "+OutputDetachDrainLimit); len(lines) != 1 {
-		t.Errorf("want 1 line for stdout with the reason %s; log:\n%s", OutputDetachDrainLimit, logged)
-	}
-	if lines := linesWith(logged, "process "+proc.ProcessID+":", " stderr ", "reason "+OutputDetachGrace); len(lines) != 1 {
-		t.Errorf("want 1 line for stderr with the reason %s; log:\n%s", OutputDetachGrace, logged)
+			held = false
+			select {
+			case <-proc.Done():
+			case <-time.After(10 * time.Second):
+				t.Fatal("the exit was not recorded")
+			}
+			if want := []string{OutputDetachDrainLimit, tc.stderrReason}; !slices.Equal(got.get(), want) {
+				t.Errorf("OnOutputDetached got %q, want %q for stdout, then stderr", got.get(), want)
+			}
+			logged := logs.String()
+			if lines := linesWith(logged, "process "+proc.ProcessID+":", " stdout ", "reason "+OutputDetachDrainLimit); len(lines) != 1 {
+				t.Errorf("want 1 line for stdout with the reason %s; log:\n%s", OutputDetachDrainLimit, logged)
+			}
+			if lines := linesWith(logged, "process "+proc.ProcessID+":", " stderr ", "reason "+tc.stderrReason); len(lines) != 1 {
+				t.Errorf("want 1 line for stderr with the reason %s; log:\n%s", tc.stderrReason, logged)
+			}
+		})
 	}
 }
 
@@ -1201,5 +1240,854 @@ func TestWF27OutputExitGraceDefaultAndRange(t *testing.T) {
 		t.Error("NewTracker took a negative OutputExitGrace")
 	} else if !strings.Contains(err.Error(), "OutputExitGrace") {
 		t.Errorf("NewTracker with a negative OutputExitGrace: %v, want an error that names the field", err)
+	}
+}
+
+// TestWF28WaitForOutputEOFKeepsSlowChildOutput checks WF-28: when
+// WaitForOutputEOF is true, a command whose child holds stdout/stderr open
+// past OutputExitGrace waits until the child closes them, captures complete
+// output on both streams without waiting for the full timeout, and triggers
+// no OnOutputDetached callback or log line.
+func TestWF28WaitForOutputEOFKeepsSlowChildOutput(t *testing.T) {
+	for want, command := range slowChildCommands(t, "0.6") {
+		logs := captureLog(t)
+		var got detachRecorder
+		cfg := DefaultConfig(t.TempDir())
+		cfg.OutputExitGrace = 50 * time.Millisecond
+		cfg.OnOutputDetached = got.add
+		tracker, err := NewTracker(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tracker.Close)
+
+		started := time.Now()
+		proc, err := tracker.Start(StartOptions{
+			Command:          command,
+			Timeout:          20 * time.Second,
+			WaitForOutputEOF: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-proc.Done():
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%q: exit was not recorded within 10s", command)
+		}
+		elapsed := time.Since(started)
+		if elapsed > 10*time.Second {
+			t.Errorf("%q: waited %v, expected return once child closed output", command, elapsed)
+		}
+		out, err := os.ReadFile(proc.StdoutPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		errOut, err := os.ReadFile(proc.StderrPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p := proc.ToProto(); p.GetExitCode() != 0 || string(out) != want || len(errOut) != 0 {
+			t.Errorf("%q: exit_code %d, stdout %q, stderr %q after %v; want 0, %q, and empty stderr", command, p.GetExitCode(), out, errOut, elapsed, want)
+		}
+		if reasons := got.get(); len(reasons) != 0 {
+			t.Errorf("%q: OnOutputDetached got %q, want no call", command, reasons)
+		}
+		if lines := linesWith(logs.String(), proc.ProcessID); len(lines) != 0 {
+			t.Errorf("%q: log has unexpected lines:\n%s", command, strings.Join(lines, "\n"))
+		}
+	}
+}
+
+// TestWF28WaitForOutputEOFBoundedByTimeout checks WF-28: when a descendant
+// holds stdout/stderr open past the command's timeout, WaitForOutputEOF keeps
+// the concurrency slot until the timeout expires, then drains and detaches
+// the open streams (reason timeout), releases the slot, leaves the child
+// alive (WF-24), and records the leader's exit with timed_out=false.
+func TestWF28WaitForOutputEOFBoundedByTimeout(t *testing.T) {
+	logs := captureLog(t)
+	var got detachRecorder
+	cfg := DefaultConfig(t.TempDir())
+	cfg.MaxConcurrentProcesses = 1
+	cfg.OutputExitGrace = 50 * time.Millisecond
+	cfg.OnOutputDetached = got.add
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+
+	started := time.Now()
+	proc, err := tracker.Start(StartOptions{
+		Command:          []string{"sh", "-c", "sleep 30 & echo $!; echo before"},
+		Timeout:          500 * time.Millisecond,
+		WaitForOutputEOF: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// After the main shell exits (well before 500 ms), the slot stays held
+	// while waiting for output EOF.
+	time.Sleep(150 * time.Millisecond)
+	if _, err := tracker.Start(StartOptions{Command: []string{"true"}}); !errors.Is(err, ErrTooManyProcesses) {
+		out, _, _ := ReadSpool(proc.StdoutPath, 0)
+		killAtCleanup(t, string(out))
+		t.Fatalf("second Start during WaitForOutputEOF wait = %v, want ErrTooManyProcesses", err)
+	}
+
+	select {
+	case <-proc.Done():
+	case <-time.After(5 * time.Second):
+		out, _, _ := ReadSpool(proc.StdoutPath, 0)
+		killAtCleanup(t, string(out))
+		t.Fatal("exit was not recorded after timeout expired")
+	}
+	elapsed := time.Since(started)
+	if elapsed < 400*time.Millisecond {
+		t.Errorf("exited after %v, expected wait until ~500ms timeout", elapsed)
+	}
+
+	out, err := os.ReadFile(proc.StdoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childPID := killAtCleanup(t, string(out))
+	if !strings.HasSuffix(string(out), "\nbefore\n") {
+		t.Errorf("stdout = %q, want trailing %q", out, "\nbefore\n")
+	}
+	// Surviving child stays alive (WF-24) until cleanup kills it.
+	if err := syscall.Kill(childPID, 0); err != nil {
+		t.Errorf("child pid %d should still be alive after timeout detach: %v", childPID, err)
+	}
+	p := proc.ToProto()
+	if p.GetExitCode() != 0 {
+		t.Errorf("exit_code = %d, want 0", p.GetExitCode())
+	}
+	if p.TimedOut == nil || p.GetTimedOut() {
+		t.Errorf("timed_out = %v, want explicit false on EOF wait timeout detach", p.TimedOut)
+	}
+	if reasons := got.get(); !slices.Equal(reasons, []string{OutputDetachTimeout, OutputDetachTimeout}) {
+		t.Errorf("OnOutputDetached = %q, want [%s %s]", reasons, OutputDetachTimeout, OutputDetachTimeout)
+	}
+	if lines := linesWith(logs.String(), "process "+proc.ProcessID+":", "command timeout expired", "reason "+OutputDetachTimeout); len(lines) != 2 {
+		t.Errorf("want 2 timeout-detach log lines, got %d:\n%s", len(lines), logs.String())
+	}
+
+	// Slot must now be free.
+	next, err := tracker.Start(StartOptions{Command: []string{"true"}})
+	if err != nil {
+		t.Fatalf("Start after timeout-bounded WaitForOutputEOF failed: %v", err)
+	}
+	<-next.Done()
+}
+
+// TestWF28WaitForOutputEOFDefaultPreservesGrace checks that leaving
+// WaitForOutputEOF false preserves WF-22's output grace behavior.
+func TestWF28WaitForOutputEOFDefaultPreservesGrace(t *testing.T) {
+	var got detachRecorder
+	cfg := DefaultConfig(t.TempDir())
+	cfg.OutputExitGrace = 50 * time.Millisecond
+	cfg.OnOutputDetached = got.add
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+
+	started := time.Now()
+	proc, err := tracker.Start(StartOptions{
+		Command: []string{"sh", "-c", "sleep 30 & echo $!"},
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-proc.Done():
+	case <-time.After(3 * time.Second):
+		out, _, _ := ReadSpool(proc.StdoutPath, 0)
+		killAtCleanup(t, string(out))
+		t.Fatal("default WaitForOutputEOF=false did not exit at OutputExitGrace")
+	}
+	out, err := os.ReadFile(proc.StdoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	killAtCleanup(t, string(out))
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Errorf("exited after %v with 50ms grace, expected prompt exit", elapsed)
+	}
+	if reasons := got.get(); !slices.Equal(reasons, []string{OutputDetachGrace, OutputDetachGrace}) {
+		t.Errorf("OnOutputDetached = %q, want [%s %s]", reasons, OutputDetachGrace, OutputDetachGrace)
+	}
+}
+
+// TestWF28WaitForOutputEOFViaService checks StartProcessRequest.wait_for_output_eof
+// end-to-end through Service.StartProcess and verifies idempotency rejects
+// reusing a request_id with a different wait_for_output_eof value.
+func TestWF28WaitForOutputEOFViaService(t *testing.T) {
+	cfg := DefaultConfig(t.TempDir())
+	cfg.OutputExitGrace = 50 * time.Millisecond
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+	svc := NewService(tracker)
+
+	ctx := t.Context()
+	proc, err := svc.StartProcess(ctx, &ateenvv1alpha.StartProcessRequest{
+		Command:          []string{"sh", "-c", "(sleep 0.3; printf 'from-child\\n') &"},
+		Timeout:          durationpb.New(5 * time.Second),
+		RequestId:        "wf28-req-1",
+		WaitForOutputEof: true,
+	})
+	if err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	state, err := tracker.Get(proc.GetProcessId())
+	if err != nil {
+		t.Fatalf("tracker.Get: %v", err)
+	}
+	select {
+	case <-state.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("process did not finish")
+	}
+	out, err := os.ReadFile(state.StdoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "from-child\n" {
+		t.Errorf("stdout = %q, want %q", out, "from-child\n")
+	}
+
+	// Reusing the same request_id with a different wait_for_output_eof must fail.
+	_, err = svc.StartProcess(ctx, &ateenvv1alpha.StartProcessRequest{
+		Command:          []string{"sh", "-c", "(sleep 0.3; printf 'from-child\\n') &"},
+		Timeout:          durationpb.New(5 * time.Second),
+		RequestId:        "wf28-req-1",
+		WaitForOutputEof: false,
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Errorf("reused request_id with different wait_for_output_eof = %v, want InvalidArgument", err)
+	}
+}
+
+// TestWF28WaitForOutputEOFRetentionAndEvictionOrder checks that pruneExpired
+// measures RetentionPeriod and MaxRetainedProcesses eviction order from when
+// PROCESS_STATE_EXITED was recorded (after the EOF wait), not from leader exit.
+func TestWF28WaitForOutputEOFRetentionAndEvictionOrder(t *testing.T) {
+	t.Run("retention_after_long_eof_wait", func(t *testing.T) {
+		cfg := DefaultConfig(t.TempDir())
+		cfg.OutputExitGrace = 50 * time.Millisecond
+		cfg.RetentionPeriod = 200 * time.Millisecond
+		tracker, err := NewTracker(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tracker.Close)
+
+		proc, err := tracker.Start(StartOptions{
+			Command:          []string{"sh", "-c", "(sleep 0.35; echo done) &"},
+			Timeout:          5 * time.Second,
+			WaitForOutputEOF: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-proc.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("process did not finish")
+		}
+		// Leader finished ~350 ms ago (> RetentionPeriod), but exit was just
+		// recorded: pruneExpired must keep the process and its spool.
+		tracker.pruneExpired()
+		if _, err := tracker.Get(proc.ProcessID); err != nil {
+			t.Fatalf("Get immediately after EOF wait + pruneExpired = %v, want nil", err)
+		}
+		out, err := os.ReadFile(proc.StdoutPath)
+		if err != nil {
+			t.Fatalf("spool missing after pruneExpired: %v", err)
+		}
+		if string(out) != "done\n" {
+			t.Errorf("stdout = %q, want %q", out, "done\n")
+		}
+
+		// Once RetentionPeriod passes after exit recording, pruneExpired removes it.
+		time.Sleep(250 * time.Millisecond)
+		tracker.pruneExpired()
+		if _, err := tracker.Get(proc.ProcessID); !errors.Is(err, ErrNotFound) {
+			t.Errorf("Get after RetentionPeriod + pruneExpired = %v, want ErrNotFound", err)
+		}
+		if _, err := os.Stat(proc.StdoutPath); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("spool stat after expiry = %v, want os.ErrNotExist", err)
+		}
+	})
+
+	t.Run("max_retained_eviction_order", func(t *testing.T) {
+		cfg := DefaultConfig(t.TempDir())
+		cfg.OutputExitGrace = 50 * time.Millisecond
+		cfg.RetentionPeriod = time.Hour
+		cfg.MaxRetainedProcesses = 1
+		tracker, err := NewTracker(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tracker.Close)
+
+		// procA leader exits first, but its EOF wait finishes after procB.
+		procA, err := tracker.Start(StartOptions{
+			Command:          []string{"sh", "-c", "(sleep 0.35; echo fromA) &"},
+			Timeout:          5 * time.Second,
+			WaitForOutputEOF: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Let procA's leader exit before starting procB so A.FinishedAt < B.FinishedAt.
+		deadline := time.Now().Add(5 * time.Second)
+		for !procA.leaderReaped.Load() {
+			if time.Now().After(deadline) {
+				t.Fatal("procA leader did not exit")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(30 * time.Millisecond)
+
+		procB, err := tracker.Start(StartOptions{Command: []string{"sh", "-c", "echo fromB"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-procB.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("procB did not finish")
+		}
+		select {
+		case <-procA.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("procA did not finish")
+		}
+
+		tracker.pruneExpired()
+		if _, err := tracker.Get(procA.ProcessID); err != nil {
+			t.Errorf("procA (most recently recorded exit) was evicted: %v", err)
+		}
+		if _, err := tracker.Get(procB.ProcessID); !errors.Is(err, ErrNotFound) {
+			t.Errorf("procB (older recorded exit) = %v, want ErrNotFound", err)
+		}
+	})
+}
+
+// TestWF28WaitForOutputEOFGraceFloor checks WF-28: wait_for_output_eof=true
+// always waits at least OutputExitGrace after the leader exits, even when the
+// leader exits near Timeout or Timeout is shorter than OutputExitGrace.
+func TestWF28WaitForOutputEOFGraceFloor(t *testing.T) {
+	cases := []struct {
+		name    string
+		timeout time.Duration
+		cmd     string
+	}{
+		{
+			name:    "near_timeout_exit",
+			timeout: 400 * time.Millisecond,
+			cmd:     "sleep 0.25; (sleep 0.25; echo late) &",
+		},
+		{
+			name:    "timeout_shorter_than_grace",
+			timeout: 150 * time.Millisecond,
+			cmd:     "(sleep 0.25; echo late) &",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got detachRecorder
+			cfg := DefaultConfig(t.TempDir())
+			cfg.OutputExitGrace = 500 * time.Millisecond
+			cfg.OnOutputDetached = got.add
+			tracker, err := NewTracker(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(tracker.Close)
+
+			proc, err := tracker.Start(StartOptions{
+				Command:          []string{"sh", "-c", tc.cmd},
+				Timeout:          tc.timeout,
+				WaitForOutputEOF: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-proc.Done():
+			case <-time.After(5 * time.Second):
+				t.Fatal("process did not finish")
+			}
+			out, err := os.ReadFile(proc.StdoutPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(out) != "late\n" {
+				t.Errorf("stdout = %q, want %q", out, "late\n")
+			}
+			if p := proc.ToProto(); p.GetExitCode() != 0 {
+				t.Errorf("exit_code = %d, want 0", p.GetExitCode())
+			}
+			if reasons := got.get(); len(reasons) != 0 {
+				t.Errorf("OnOutputDetached = %q, want no call", reasons)
+			}
+		})
+	}
+}
+
+// TestWF28WaitForOutputEOFStderrOnly checks WF-28 when stdout closes
+// immediately at leader exit and a child holds only stderr open past
+// OutputExitGrace.
+func TestWF28WaitForOutputEOFStderrOnly(t *testing.T) {
+	var got detachRecorder
+	cfg := DefaultConfig(t.TempDir())
+	cfg.OutputExitGrace = 50 * time.Millisecond
+	cfg.OnOutputDetached = got.add
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+
+	proc, err := tracker.Start(StartOptions{
+		Command:          []string{"sh", "-c", "(sleep 0.3; echo late-err >&2) >/dev/null &"},
+		Timeout:          5 * time.Second,
+		WaitForOutputEOF: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-proc.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("process did not finish")
+	}
+	stdout, err := os.ReadFile(proc.StdoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr, err := os.ReadFile(proc.StderrPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stdout) != 0 {
+		t.Errorf("stdout = %q, want empty", stdout)
+	}
+	if string(stderr) != "late-err\n" {
+		t.Errorf("stderr = %q, want %q", stderr, "late-err\n")
+	}
+	if p := proc.ToProto(); p.GetExitCode() != 0 {
+		t.Errorf("exit_code = %d, want 0", p.GetExitCode())
+	}
+	if reasons := got.get(); len(reasons) != 0 {
+		t.Errorf("OnOutputDetached = %q, want no call", reasons)
+	}
+}
+
+// TestWF28WaitForOutputEOFDefaultAndZeroTimeouts checks WF-28 when Timeout is
+// zero: a nonzero DefaultProcessTimeout bounds the EOF wait, and both timeouts
+// zero wait without a deadline until the child closes output.
+func TestWF28WaitForOutputEOFDefaultAndZeroTimeouts(t *testing.T) {
+	t.Run("default_process_timeout", func(t *testing.T) {
+		var got detachRecorder
+		cfg := DefaultConfig(t.TempDir())
+		cfg.DefaultProcessTimeout = 400 * time.Millisecond
+		cfg.OutputExitGrace = 50 * time.Millisecond
+		cfg.OnOutputDetached = got.add
+		tracker, err := NewTracker(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tracker.Close)
+
+		started := time.Now()
+		proc, err := tracker.Start(StartOptions{
+			Command:          []string{"sh", "-c", "sleep 30 & echo $!"},
+			WaitForOutputEOF: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-proc.Done():
+		case <-time.After(5 * time.Second):
+			out, _, _ := ReadSpool(proc.StdoutPath, 0)
+			killAtCleanup(t, string(out))
+			t.Fatal("process did not finish at DefaultProcessTimeout")
+		}
+		out, err := os.ReadFile(proc.StdoutPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		killAtCleanup(t, string(out))
+		if elapsed := time.Since(started); elapsed < 300*time.Millisecond {
+			t.Errorf("exited after %v, want wait bounded by ~400ms DefaultProcessTimeout", elapsed)
+		}
+		p := proc.ToProto()
+		if p.GetExitCode() != 0 || p.TimedOut == nil || p.GetTimedOut() {
+			t.Errorf("exit_code=%d timed_out=%v, want 0 and explicit false", p.GetExitCode(), p.TimedOut)
+		}
+		if reasons := got.get(); !slices.Equal(reasons, []string{OutputDetachTimeout, OutputDetachTimeout}) {
+			t.Errorf("OnOutputDetached = %q, want [%s %s]", reasons, OutputDetachTimeout, OutputDetachTimeout)
+		}
+	})
+
+	t.Run("both_timeouts_zero_unbounded", func(t *testing.T) {
+		var got detachRecorder
+		cfg := DefaultConfig(t.TempDir())
+		cfg.DefaultProcessTimeout = 0
+		cfg.OutputExitGrace = 50 * time.Millisecond
+		cfg.OnOutputDetached = got.add
+		tracker, err := NewTracker(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(tracker.Close)
+
+		proc, err := tracker.Start(StartOptions{
+			Command:          []string{"sh", "-c", "(sleep 0.3; echo unbounded) &"},
+			WaitForOutputEOF: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-proc.Done():
+		case <-time.After(5 * time.Second):
+			t.Fatal("process did not finish")
+		}
+		out, err := os.ReadFile(proc.StdoutPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(out) != "unbounded\n" {
+			t.Errorf("stdout = %q, want %q", out, "unbounded\n")
+		}
+		if reasons := got.get(); len(reasons) != 0 {
+			t.Errorf("OnOutputDetached = %q, want no call", reasons)
+		}
+	})
+}
+
+// TestWF28WaitForOutputEOFIgnoredOnPTY checks WF-28: WaitForOutputEOF has no
+// effect on a PTY process, which still uses the PTY drain path rather than
+// waiting for the command timeout.
+func TestWF28WaitForOutputEOFIgnoredOnPTY(t *testing.T) {
+	cfg := DefaultConfig(t.TempDir())
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+
+	started := time.Now()
+	proc, err := tracker.Start(StartOptions{
+		Command:          []string{"sh", "-c", "sleep 30 & echo $!"},
+		Timeout:          10 * time.Second,
+		TTY:              &TTYOptions{Rows: 24, Cols: 80},
+		WaitForOutputEOF: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-proc.Done():
+	case <-time.After(3 * time.Second):
+		out, _, _ := ReadSpool(proc.StdoutPath, 0)
+		killAtCleanup(t, string(out))
+		t.Fatal("PTY process with WaitForOutputEOF=true blocked past outputDrainFallback")
+	}
+	out, err := os.ReadFile(proc.StdoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	killAtCleanup(t, string(out))
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Errorf("PTY process took %v, expected prompt exit", elapsed)
+	}
+}
+
+// TestWF28CloseInputDuringEOFWait checks that CloseInput during a widened
+// WaitForOutputEOF wait ignores os.ErrClosed from cmd.Wait having closed the
+// stdin pipe instead of returning an internal error.
+func TestWF28CloseInputDuringEOFWait(t *testing.T) {
+	cfg := DefaultConfig(t.TempDir())
+	cfg.OutputExitGrace = 50 * time.Millisecond
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+
+	proc, err := tracker.Start(StartOptions{
+		Command:          []string{"sh", "-c", "(sleep 0.4; echo ok) &"},
+		Stdin:            true,
+		Timeout:          5 * time.Second,
+		WaitForOutputEOF: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !proc.leaderReaped.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("leader did not exit")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if proc.Exited() {
+		t.Fatal("process exited before child closed output")
+	}
+	if err := tracker.CloseInput(proc.ProcessID); err != nil {
+		t.Fatalf("CloseInput during EOF wait = %v, want nil", err)
+	}
+	if err := tracker.CloseInput(proc.ProcessID); err != nil {
+		t.Fatalf("second CloseInput = %v, want nil", err)
+	}
+	select {
+	case <-proc.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("process did not finish")
+	}
+	out, err := os.ReadFile(proc.StdoutPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "ok\n" {
+		t.Errorf("stdout = %q, want %q", out, "ok\n")
+	}
+}
+
+// TestWF28SignalDuringSetsidEOFWait checks that after a leader exits and its
+// process group is empty while a setsid child holds stdout open, reap marks
+// pgidGone before setting leaderReaped (stopping further kill(-pid, sig)
+// calls), Signal returns nil after reapWaitTimeout, and the concurrency slot
+// stays held until timeout expires.
+func TestWF28SignalDuringSetsidEOFWait(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not found")
+	}
+	cfg := DefaultConfig(t.TempDir())
+	cfg.MaxConcurrentProcesses = 1
+	cfg.OutputExitGrace = 50 * time.Millisecond
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+
+	proc, err := tracker.Start(StartOptions{
+		Command: []string{python, "-c", `
+import os, time
+r, w = os.pipe()
+child = os.fork()
+if child == 0:
+    os.setsid()
+    os.write(w, b"x")
+    time.sleep(30)
+    os._exit(0)
+os.read(r, 1)
+print(child, flush=True)
+`},
+		Timeout:          1500 * time.Millisecond,
+		WaitForOutputEOF: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		out, _, err := ReadSpool(proc.StdoutPath, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(out), "\n") {
+			childPID := killAtCleanup(t, string(out))
+			t.Cleanup(func() { _ = syscall.Kill(-childPID, syscall.SIGKILL) })
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("did not read setsid child PID, stdout=%q", out)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	for !proc.leaderReaped.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("leader did not exit")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !proc.pgidGone.Load() {
+		t.Errorf("pgidGone = false after setsid leader reaped, want true")
+	}
+
+	// SignalProcess(SIGKILL) waits reapWaitTimeout (1s) and returns nil while
+	// the setsid child still holds stdout and keeps the concurrency slot held.
+	if err := tracker.Signal(context.Background(), proc.ProcessID, syscall.SIGKILL); err != nil {
+		t.Fatalf("Signal(SIGKILL) during setsid EOF wait = %v, want nil", err)
+	}
+	if proc.Exited() {
+		t.Error("process marked exited before timeout while setsid child still holds stdout")
+	}
+	if _, err := tracker.Start(StartOptions{Command: []string{"true"}}); !errors.Is(err, ErrTooManyProcesses) {
+		t.Fatalf("Start while setsid child holds slot = %v, want ErrTooManyProcesses", err)
+	}
+
+	select {
+	case <-proc.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("process did not finish at timeout")
+	}
+	p := proc.ToProto()
+	if p.GetExitCode() != 0 || p.TimedOut == nil || p.GetTimedOut() {
+		t.Errorf("exit_code=%d timed_out=%v, want 0 and explicit false", p.GetExitCode(), p.TimedOut)
+	}
+}
+
+// TestWF28SignalPGIDGoneTransitions covers both pgidGone branches in
+// Tracker.Signal:
+//  1. A short same-PGID child keeps the group populated when reap runs (so
+//     pgidGone stays false), then exits while a setsid child keeps stdout open;
+//     Tracker.Signal observes ESRCH with leaderReaped=true and sets pgidGone.
+//  2. Once pgidGone is true, Tracker.Signal skips syscall.Kill(-pid, sig) and
+//     does not signal an unrelated live process group sharing that PGID.
+func TestWF28SignalPGIDGoneTransitions(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not found")
+	}
+	cfg := DefaultConfig(t.TempDir())
+	cfg.OutputExitGrace = 50 * time.Millisecond
+	tracker, err := NewTracker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tracker.Close)
+
+	gate := filepath.Join(t.TempDir(), "release-same-pgid")
+	proc, err := tracker.Start(StartOptions{
+		Command: []string{python, "-c", `
+import os, sys, time
+gate = sys.argv[1]
+r, w = os.pipe()
+setsid_child = os.fork()
+if setsid_child == 0:
+    os.setsid()
+    os.write(w, b"x")
+    time.sleep(30)
+    os._exit(0)
+os.read(r, 1)
+same_pgid = os.fork()
+if same_pgid == 0:
+    os.close(1)
+    os.close(2)
+    while not os.path.exists(gate):
+        time.sleep(0.01)
+    os._exit(0)
+print(f"{setsid_child} {same_pgid}", flush=True)
+`, gate},
+		Timeout:          4 * time.Second,
+		WaitForOutputEOF: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var samePGIDPID int
+	for {
+		out, _, err := ReadSpool(proc.StdoutPath, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line, _, ok := strings.Cut(string(out), "\n"); ok {
+			fields := strings.Fields(line)
+			if len(fields) != 2 {
+				t.Fatalf("unexpected stdout line %q", line)
+			}
+			setsidPID := killAtCleanup(t, fields[0])
+			t.Cleanup(func() { _ = syscall.Kill(-setsidPID, syscall.SIGKILL) })
+			samePGIDPID = killAtCleanup(t, fields[1])
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("did not read child PIDs, stdout=%q", out)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	for !proc.leaderReaped.Load() {
+		if time.Now().After(deadline) {
+			t.Fatal("leader was not reaped")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Same-PGID child is still alive, so reap must have left pgidGone=false.
+	if proc.pgidGone.Load() {
+		t.Fatal("pgidGone = true while same-PGID child is still alive")
+	}
+
+	// Release the same-PGID child and wait for the group to become empty.
+	if err := os.WriteFile(gate, []byte("go"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for !errors.Is(syscall.Kill(-proc.Pid, 0), syscall.ESRCH) {
+		if time.Now().After(deadline) {
+			t.Fatalf("same-PGID child %d did not exit", samePGIDPID)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// Branch 1: Signal gets ESRCH after leaderReaped=true and sets pgidGone.
+	sigCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_ = tracker.Signal(sigCtx, proc.ProcessID, syscall.SIGTERM)
+	if !proc.pgidGone.Load() {
+		t.Fatal("pgidGone = false after Signal observed ESRCH on reaped leader")
+	}
+
+	// Branch 2: With pgidGone=true, Signal must skip kill(-pid, sig) and leave
+	// a simulated reused PGID untouched.
+	victim := exec.Command("sleep", "30")
+	victim.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := victim.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = syscall.Kill(-victim.Process.Pid, syscall.SIGKILL)
+		_ = victim.Wait()
+	})
+
+	proc.mu.Lock()
+	origPID := proc.Pid
+	proc.Pid = victim.Process.Pid
+	proc.mu.Unlock()
+	t.Cleanup(func() {
+		proc.mu.Lock()
+		proc.Pid = origPID
+		proc.mu.Unlock()
+	})
+
+	sigCtx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel2()
+	// With pgidGone=true, Signal skips kill(-pid, SIGKILL) and falls through
+	// to waitReaped, which blocks until sigCtx2 expires. If the guard were
+	// missing, kill(-victim.Pid, SIGKILL) would succeed and return nil at once.
+	if err := tracker.Signal(sigCtx2, proc.ProcessID, syscall.SIGKILL); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Signal(SIGKILL) with pgidGone=true = %v, want context.DeadlineExceeded", err)
+	}
+	var ws syscall.WaitStatus
+	wpid, err := syscall.Wait4(victim.Process.Pid, &ws, syscall.WNOHANG, nil)
+	if err != nil || wpid != 0 {
+		t.Fatalf("victim PGID %d exited/signaled despite pgidGone=true (wpid=%d, status=%v, err=%v)", victim.Process.Pid, wpid, ws, err)
 	}
 }

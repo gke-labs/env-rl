@@ -56,6 +56,20 @@ type ShellRequest struct {
 	// Python client's exec(..., phase=...). "grade" also records the Run
 	// in ate_env_client_grade_seconds; other values record nothing more.
 	Phase string `json:"phase,omitempty"`
+
+	// WaitForOutputEOF asks the guest to wait until stdout and stderr reach
+	// end of file before reporting the process as exited, instead of stopping
+	// after the guest's output exit grace (250 ms by default). Bounded by
+	// Timeout (or the guest's default process timeout when zero), floored at
+	// the output exit grace after the leader exits, and unbounded when both
+	// are zero. While waiting, the process keeps its concurrency slot, and a
+	// background child holding stdout or stderr open keeps Run from returning
+	// until it closes them or the timeout expires. If the timeout expires
+	// during the EOF wait, TimedOut stays false, ExitCode keeps the leader's
+	// exit code, and surviving children stay alive. Older ate-env-api servers
+	// and older ate-env-guest snapshots reject this field with non-retryable
+	// ErrInvalidArgument (Retryable returns false).
+	WaitForOutputEOF bool `json:"wait_for_output_eof,omitempty"`
 }
 
 // ShellResponse is the outcome of a ShellRequest.

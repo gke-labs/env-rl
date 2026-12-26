@@ -426,9 +426,27 @@ type StartProcessRequest struct {
 	// handle containing only process_id with status UNSPECIFIED is returned).
 	// With -reactive-wake enabled, ate-env-api clears request_id when forwarding
 	// to a guest whose start-request-id capability has not been observed.
-	RequestId     string `protobuf:"bytes,7,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	RequestId string `protobuf:"bytes,7,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
+	// If true, wait until stdout and stderr have reached end of file before
+	// reporting the process as exited, instead of stopping after the guest's
+	// output exit grace (250 ms by default). Bounded by the command's timeout
+	// (or the guest's default process timeout when timeout is unset or zero),
+	// floored at the output exit grace after the leader exits so true never
+	// waits less than false; unbounded when both timeout and the guest's
+	// default process timeout are zero. If the timeout expires after the leader
+	// exits while a descendant still holds stdout or stderr open, the guest
+	// drains buffered bytes, detaches the open streams (reason "timeout", or
+	// "drain_limit" if the 1 MiB drain limit is hit), leaves surviving children
+	// alive, and reports the leader's exit status with timed_out=false.
+	// Has no effect on PTY processes. While waiting, the process keeps its
+	// concurrency slot, and a background child holding stdout or stderr open
+	// delays return until it closes them or the timeout expires (a setsid child
+	// is unreachable by SignalProcess). Older ate-env-api servers and older
+	// ate-env-guest snapshots reject field 8 with non-retryable
+	// INVALID_ARGUMENT.
+	WaitForOutputEof bool `protobuf:"varint,8,opt,name=wait_for_output_eof,json=waitForOutputEof,proto3" json:"wait_for_output_eof,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *StartProcessRequest) Reset() {
@@ -508,6 +526,13 @@ func (x *StartProcessRequest) GetRequestId() string {
 		return x.RequestId
 	}
 	return ""
+}
+
+func (x *StartProcessRequest) GetWaitForOutputEof() bool {
+	if x != nil {
+		return x.WaitForOutputEof
+	}
+	return false
 }
 
 // Request to get a Process.
@@ -1526,7 +1551,7 @@ const file_proto_ateenv_v1alpha_guest_proto_rawDesc = "" +
 	"_timed_out\"-\n" +
 	"\x03TTY\x12\x12\n" +
 	"\x04rows\x18\x01 \x01(\rR\x04rows\x12\x12\n" +
-	"\x04cols\x18\x02 \x01(\rR\x04cols\"\xca\x02\n" +
+	"\x04cols\x18\x02 \x01(\rR\x04cols\"\xf9\x02\n" +
 	"\x13StartProcessRequest\x12\x18\n" +
 	"\acommand\x18\x01 \x03(\tR\acommand\x12\x10\n" +
 	"\x03cwd\x18\x02 \x01(\tR\x03cwd\x12>\n" +
@@ -1535,7 +1560,8 @@ const file_proto_ateenv_v1alpha_guest_proto_rawDesc = "" +
 	"\atimeout\x18\x05 \x01(\v2\x19.google.protobuf.DurationR\atimeout\x12%\n" +
 	"\x03tty\x18\x06 \x01(\v2\x13.ateenv.v1alpha.TTYR\x03tty\x12\x1d\n" +
 	"\n" +
-	"request_id\x18\a \x01(\tR\trequestId\x1a6\n" +
+	"request_id\x18\a \x01(\tR\trequestId\x12-\n" +
+	"\x13wait_for_output_eof\x18\b \x01(\bR\x10waitForOutputEof\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"2\n" +

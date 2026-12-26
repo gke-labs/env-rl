@@ -122,12 +122,13 @@ func (s *Service) StartProcess(ctx context.Context, req *ateenvv1alpha.StartProc
 	}
 
 	state, err := s.tracker.Start(StartOptions{
-		Command: req.GetCommand(),
-		Cwd:     req.GetCwd(),
-		Env:     req.GetEnv(),
-		Stdin:   req.GetStdin(),
-		TTY:     tty,
-		Timeout: req.GetTimeout().AsDuration(),
+		Command:          req.GetCommand(),
+		Cwd:              req.GetCwd(),
+		Env:              req.GetEnv(),
+		Stdin:            req.GetStdin(),
+		TTY:              tty,
+		Timeout:          req.GetTimeout().AsDuration(),
+		WaitForOutputEOF: req.GetWaitForOutputEof(),
 	})
 	if err != nil {
 		rpcErr = rpcError(err, "")
