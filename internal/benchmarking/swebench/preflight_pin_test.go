@@ -932,6 +932,40 @@ func TestPW12SettleRecheckCutOffPaths(t *testing.T) {
 			t.Fatalf("delete calls = %d, want >= 2 (settle re-check for cut-off duplicate)", delCalls)
 		}
 	})
+
+	t.Run("cut-off winner whose local suspend fails runs settle recheck", func(t *testing.T) {
+		b := newFakePinBackend("node-a")
+		b.suspendErr = errors.New("suspend interrupted")
+		var delCalls int
+		b.createFn = func(_ context.Context, id, _ string, _ CreateOptions) (string, Sandbox, error) {
+			b.mu.Lock()
+			b.created[id] = "node-a"
+			b.mu.Unlock()
+			return "node-a", &cutOffTestSandbox{fakePinnedSandbox: &fakePinnedSandbox{id: id, backend: b}, cutOff: true}, nil
+		}
+		b.deleteFn = func(_ context.Context, _ string) error {
+			b.mu.Lock()
+			delCalls++
+			b.mu.Unlock()
+			return nil
+		}
+		warmer, err := NewPreflightWarmer(PreflightOptions{
+			Plan:          singlePlan(),
+			Backend:       b,
+			RunID:         "pin-late5",
+			ProbesPerNode: 1,
+			MaxRounds:     1,
+			PinLocal:      true,
+			wakeBackoff:   time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = warmer.Run(t.Context())
+		if delCalls < 2 {
+			t.Fatalf("delete calls = %d, want >= 2 (settle re-check for cut-off winner after failed suspend)", delCalls)
+		}
+	})
 }
 
 // PW-56: empty node return from ProbePinner fails and deletes the probe; a

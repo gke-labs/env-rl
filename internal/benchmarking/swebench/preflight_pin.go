@@ -139,7 +139,8 @@ func selectorKey(sel map[string]string) string {
 }
 
 // pinSlotPool bounds total probes in flight across concurrent coverImagePinned
-// calls in one domain.
+// calls sharing a worker selector (capacity is the max over participating
+// domains sharing that selector).
 type pinSlotPool struct {
 	mu     sync.Mutex
 	avail  int
@@ -319,6 +320,7 @@ func (w *PreflightWarmer) coverImagePinned(
 					}
 					continue
 				}
+				r.uncertain = isCutOffOutcome(r.sb, nil)
 				if pinned[r.node] == "" && !claimed[r.node] && ctx.Err() == nil {
 					claimed[r.node] = true
 					toPin = append(toPin, r)
@@ -333,7 +335,6 @@ func (w *PreflightWarmer) coverImagePinned(
 						OK:       true,
 						Labels:   map[string]string{"domain": d.Name, "pin": "local", "retained": "false"},
 					})
-					r.uncertain = isCutOffOutcome(r.sb, nil)
 					toDelete = append(toDelete, r)
 				}
 			}

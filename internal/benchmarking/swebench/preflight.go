@@ -58,7 +58,8 @@ type PreflightOptions struct {
 	// spreads them. Default 2, at most 8; ate-env-api also refuses more
 	// than its -warm-max-probes-per-node (2 unless raised) on the WarmImage
 	// path. With PinLocal, the client enforces the 256-probe round cap and
-	// a per-domain in-flight cap instead of WarmImage's server-side checks.
+	// a per-selector in-flight cap (max over participating domains sharing a
+	// selector) instead of WarmImage's server-side checks.
 	ProbesPerNode int
 	// ImageConcurrency is how many images a domain warms at once, each its
 	// own WarmImage call with its own rounds (or coverImagePinned pass with
