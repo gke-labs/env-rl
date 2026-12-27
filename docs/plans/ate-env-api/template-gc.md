@@ -547,14 +547,16 @@ The threat model's gap 9 and the "Template growth" row of "On-demand rootfs imag
   both (including slow sweeps across many candidates or slow steps), and informer delays, within the
   10-minute cap. It covers idle, failed and stuck templates, at the default flags and at the minimum
   of `F`.
-- A Kind e2e check (`check_tg39_template_gc` in `hack/ci/e2e.py`) for `TG-39`, with `F` at its
-  minimum of `20m`, waiting `F` plus up to one jittered sweep interval (5 min 30 s), about 26
-  minutes. The two cases run at once and share the wait. That does not fit the 40-minute limit of
-  the Kind job on each pull request, so `TG-39` runs in a scheduled Kind job. On GKE with Substrate
-  `v1.0.0`, a missing image produces the failed mode (`CRASHED` golden actor and template error via
-  `MANIFEST_UNKNOWN` after approximately 75 s), not a stuck bake; Kind tests that failed mode (both
-  failed and stuck bakes are candidates after the failed threshold), including both caller-deleted
-  and TTL-expired environments.
+- A Kind e2e check (`check_tg39_template_gc` and `check_tg39_template_gc_ttl_no_delete` in
+  `hack/ci/e2e.py`, enabled by `TG39_TEMPLATE_GC=1`) for `TG-39`, with `F` at its minimum of `20m`,
+  waiting `F` plus up to one jittered sweep interval (5 min 30 s) and 60 s of delete RPC grace,
+  about 26 minutes. The two cases run at once and share the wait. That does not fit the 40-minute
+  limit of the Kind job on each pull request, so `TG-39` runs in a scheduled Kind job
+  (`.github/workflows/template-gc-e2e.yaml`, weekly on Monday at 08:00 UTC, on demand, and on pull
+  requests changing that workflow). On GKE with Substrate `v1.0.0`, a missing image produces the
+  failed mode (`CRASHED` golden actor and template error via `MANIFEST_UNKNOWN` after approximately
+  75 s), not a stuck bake; Kind tests that failed mode (both failed and stuck bakes are candidates
+  after the failed threshold), including both caller-deleted and TTL-expired environments.
 
 ## Overlaps with the fleet lifecycle plans
 
