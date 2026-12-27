@@ -54,7 +54,7 @@ does not cover and why, and the procedure that finds drift against a new Harbor 
 | Harbor capability                                          | Decision                                                                                                                                                                                                      |
 | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Docker Compose tasks (`docker-compose.yaml`)               | not planned: one environment runs one container; the task is refused before start                                                                                                                             |
-| `network_mode` other than `public`, egress control         | partly met: section 6 maps the modes onto env-rl egress policies; HB-31 to HB-46 met (#105, #107, #135), HB-47 planned                                                                                        |
+| `network_mode` other than `public`, egress control         | met: section 6 maps the modes onto env-rl egress policies; HB-31 to HB-47 met (#105, #107, #135, #370)                                                                                                        |
 | IP and CIDR allowlist entries, ports other than 80 and 443 | not planned: Substrate rules name hostnames, and Harbor refuses an IP or CIDR entry before start (HB-31). The mapping allows `tls_passthrough` on 443 and `http` on 80 only (section 6)                       |
 | Closing open connections on a network change               | not planned: Substrate keeps them (agent-substrate/substrate#3463). A task that needs none runs its verifier in a separate environment (HB-36)                                                                |
 | GPU and TPU tasks                                          | not planned now: no accelerator class templates; refused before start                                                                                                                                         |
@@ -107,7 +107,6 @@ clone in a directory of its own; do not run code from it.
    then moves to 0.26.
 4. HB-28: an `options_model` for the provider's kwargs, after HB-27 (the model needs Harbor 0.26).
 5. HB-26: the upstream drafts leaving draft once `ate-env-rl` is on PyPI.
-6. HB-31 to HB-47: network modes, in the pull requests of section 6.
 
 ## 6. Network modes on egress policies
 
