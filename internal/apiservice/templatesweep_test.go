@@ -1258,6 +1258,7 @@ func TestTG26SweepKeepsTemplateWithTag(t *testing.T) {
 			}
 			want := []string{
 				"list_templates:",
+				"list_templates:", // after marking (TG-27)
 				"list_tags:",
 				"list_actors:alpha",
 				"list_actors:beta",
@@ -1291,6 +1292,7 @@ func TestTG26SweepKeepsTemplateWithTag(t *testing.T) {
 			}
 			want := []string{
 				"list_templates:",
+				"list_templates:", // after marking (TG-27)
 				"list_tags:",
 				"list_actors:" + tg8Atespace,
 				"delete_template:" + tg8Atespace + "/" + nameD,
@@ -1380,7 +1382,7 @@ func TestTG26SweepKeepsTemplateWithTag(t *testing.T) {
 			if actorsSeen.Load() != 0 {
 				bt.Fatalf("ListActors saw %d actors, want 0", actorsSeen.Load())
 			}
-			wantOps := []string{"list_templates:", "list_tags:", "list_actors:" + tg8Atespace, "list_tags:"}
+			wantOps := []string{"list_templates:", "list_templates:", "list_tags:", "list_actors:" + tg8Atespace, "list_tags:"}
 			if got := h.wrap.opSnapshot(); !slices.Equal(got, wantOps) {
 				bt.Fatalf("ops = %v, want %v", got, wantOps)
 			}
@@ -1459,8 +1461,10 @@ func TestTG27SweepKeepsTemplateUsedAsBase(t *testing.T) {
 // tracked derived parent: a derivation that starts while the sweep holds the
 // parent's gc=deleting mark (during step 4's first ListTags) waits on the mark
 // and fails with Unavailable instead of creating a child whose parent the sweep
-// then deletes, and a derivation before the sweep refreshes the parent's
-// last_used so the sweep keeps it.
+// then deletes, a derivation before the sweep refreshes the parent's
+// last_used so the sweep keeps it, and a child derived on another replica
+// during an earlier batch of a slow sweep keeps a parent marked in a later
+// batch.
 func TestTG27DerivationProtectsTrackedParent(t *testing.T) {
 	childImage := "docker.io/library/python@sha256:" + strings.Repeat("fe", 32)
 	childName, err := ate.ImageTemplateName(tg8Derived, childImage)
@@ -1526,6 +1530,64 @@ func TestTG27DerivationProtectsTrackedParent(t *testing.T) {
 			}
 		})
 	})
+	t.Run("later_batch_of_slow_sweep", func(t *testing.T) {
+		// A second replica derives a child from a failed parent in batch 2
+		// during batch 1's first ListTags. Batch 1's 25 deletes take 50 s each
+		// (20m50s), so the parent's refreshed last_used is older than F = 20m
+		// when batch 2 reads and marks it. Batch 2 must see the child in a
+		// template list taken after its marks.
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG5Harness(bt, false)
+			h.srv.TemplateGCFailedIdle = 20 * time.Minute
+			now := time.Now()
+			for i := 1; i <= templateGCBatchSize; i++ {
+				image, name := tg5ImageAndName(bt, i)
+				h.seedReady(bt, tg8Atespace, name, fmt.Sprintf("u-ready-%d", i), image, now.Add(-2*time.Hour))
+			}
+			parent := makeTG5Derived(bt, h.ctrl, tg8Atespace, tg8Derived, "u-parent", tg8RootfsImage, now.Add(-2*time.Hour))
+			parent.Status = &ateapipb.ActorTemplateStatus{
+				GoldenSnapshotStatus: &ateapipb.GoldenSnapshotStatus{ErrorMessage: "MANIFEST_UNKNOWN"},
+			}
+			h.ctrl.AddTemplate(parent)
+			h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u-parent", now.Add(-2*time.Hour), "", time.Time{}, 0))
+			synctest.Wait()
+
+			other := New(ate.NewControlClient(h.wrap), "127.0.0.1:1", "")
+			other.TemplateStore = h.store
+			other.TemplateGCIdle = h.srv.TemplateGCIdle
+			other.TemplateGCFailedIdle = h.srv.TemplateGCFailedIdle
+			other.Metrics = telemetry.NewMetrics()
+
+			var tagCalls atomic.Int32
+			var ensureErr error
+			h.wrap.onListTags = func(context.Context, *ateapipb.ListTagsRequest) (*ateapipb.ListTagsResponse, error, bool) {
+				if tagCalls.Add(1) == 1 {
+					_, ensureErr = other.EnsureImageTemplate(context.Background(), &ateenvv1alpha.EnsureImageTemplateRequest{
+						Template:    &ateenvv1alpha.Template{Name: tg8Derived, Atespace: tg8Atespace},
+						RootfsImage: childImage,
+					})
+				}
+				return nil, nil, false
+			}
+			h.wrap.onDeleteTmpl = func(ctx context.Context, _ *ateapipb.DeleteActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+				if err := sleepCtx(ctx, 50*time.Second); err != nil {
+					return nil, err, true
+				}
+				return nil, nil, false
+			}
+
+			d, err := h.srv.SweepTemplates(context.Background())
+			if ensureErr != nil {
+				bt.Fatalf("EnsureImageTemplate on the second server: %v", ensureErr)
+			}
+			childPresent := h.ctrl.Template(tg8Atespace, childName) != nil
+			parentPresent := h.ctrl.Template(tg8Atespace, tg8Derived) != nil
+			if !childPresent || !parentPresent || d != templateGCBatchSize || err != nil {
+				bt.Fatalf("SweepTemplates = (%d, %v), child=%v parent=%v; want (%d, nil) with both present",
+					d, err, childPresent, parentPresent, templateGCBatchSize)
+			}
+		})
+	})
 }
 
 // TestTG28SweepDeletesNothingWhenAListFails checks TG-28: failures of
@@ -1560,6 +1622,36 @@ func TestTG28SweepDeletesNothingWhenAListFails(t *testing.T) {
 				if h.ctrl.Template(tg8Atespace, tg8Derived) == nil ||
 					h.maps.getRaw(envstore.TemplateObjectName(tg8Atespace, "orphan-0123456789ab")) == nil {
 					bt.Fatal("expected template and orphan record kept")
+				}
+			})
+		})
+
+		t.Run("list_templates_after_marking_"+tc.step, func(t *testing.T) {
+			synctest.Test(t, func(bt *testing.T) {
+				h := newTG5Harness(bt, false)
+				old := time.Now().Add(-2 * time.Hour)
+				h.seedReady(bt, tg8Atespace, tg8Derived, "u1", tg8RootfsImage, old)
+				var calls atomic.Int32
+				h.wrap.onListTemplates = func(context.Context, *ateapipb.ListActorTemplatesRequest) (*ateapipb.ListActorTemplatesResponse, error, bool) {
+					if calls.Add(1) == 1 {
+						return nil, nil, false
+					}
+					return nil, status.Error(tc.code, "fail"), true
+				}
+				d, err := h.srv.SweepTemplates(context.Background())
+				if err == nil || d != 0 {
+					bt.Fatalf("SweepTemplates = (%d, %v), want (0, err)", d, err)
+				}
+				if h.wrap.listTags != 0 {
+					bt.Errorf("listTags = %d, want 0", h.wrap.listTags)
+				}
+				if h.sweepFailedCount(bt, tc.step) != 1 {
+					bt.Errorf("sweep_failed{%s} = %v, want 1", tc.step, h.sweepFailedCount(bt, tc.step))
+				}
+				cm := h.maps.getRaw(tg4RecordName)
+				if h.ctrl.Template(tg8Atespace, tg8Derived) == nil || cm == nil || cm.Data["gc"] != "" || !parseTG4Time(bt, cm.Data["last_used"]).Equal(old) {
+					bt.Fatalf("template kept=%v record=%+v, want kept and unmarked with last_used=%s",
+						h.ctrl.Template(tg8Atespace, tg8Derived) != nil, cm, old)
 				}
 			})
 		})

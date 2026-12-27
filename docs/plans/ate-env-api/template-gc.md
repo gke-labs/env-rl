@@ -216,23 +216,25 @@ idempotent, and the record serializes the replicas. One sweep runs these steps:
    a background loop renews `gc_time` every 30 s for each remaining marked record in the batch using
    its latest resource version; a conflict drops that template from the sweep.
 4. After marking the batch (skipped when every template in the batch already has `delete_time`): run
-   `ListTags` with an empty atespace before the actor lists (so an actor started from a tag cannot
-   slip past if the tag is deleted before the tag list, which matters for `source_snapshot` in
-   #202), then `ListActors` once per atespace with a live candidate in the batch, and check the
-   template list of step 1. Decide each marked template without `delete_time` from these (TG-E).
-   Step 4 does not apply the in-use rule to a template that already has `delete_time` set, because
-   `AE-5`'s `templateUsers` ignores snapshot-less `CRASHED` actors and Substrate cannot abort a
-   delete once `delete_time` is set (`TG-41`). When at least one marked template without
-   `delete_time` remains unused after that pass, run a second `ListTags` with an empty atespace to
-   catch a tag created from a source actor that was deleted between the first `ListTags` and
-   `ListActors` (for example, `ForkEnvironment` paired with `DeleteEnvironment` on the source). In
-   Substrate `v1.1.0`, `TagActorSnapshot` (`cmd/ateapi/internal/controlapi/workflow_tag.go:60`)
-   holds the actor lease across all phases and `ensureTagReserved` (`:428`) records
-   `status.actor_template_uid` on the initial tag insert before releasing it, and `DeleteActor`
-   (`cmd/ateapi/internal/controlapi/workflow_delete.go:37`) acquires the same actor lease. Any tag
-   whose source vanished before `ListActors` is therefore committed before the second `ListTags`
-   starts. For a template without `delete_time` that is in use on either pass, or when any list
-   fails: write `last_used = now` (in use only), clear the mark, and drop it.
+   `ListActorTemplates` with an empty atespace again, so the `<name>-<12 hex>` rule sees children
+   created after step 1 (also during earlier batches of a slow sweep), then `ListTags` with an empty
+   atespace before the actor lists (so an actor started from a tag cannot slip past if the tag is
+   deleted before the tag list, which matters for `source_snapshot` in #202), then `ListActors` once
+   per atespace with a live candidate in the batch. Decide each marked template without
+   `delete_time` from these (TG-E). Step 4 does not apply the in-use rule to a template that already
+   has `delete_time` set, because `AE-5`'s `templateUsers` ignores snapshot-less `CRASHED` actors
+   and Substrate cannot abort a delete once `delete_time` is set (`TG-41`). When at least one marked
+   template without `delete_time` remains unused after that pass, run a second `ListTags` with an
+   empty atespace to catch a tag created from a source actor that was deleted between the first
+   `ListTags` and `ListActors` (for example, `ForkEnvironment` paired with `DeleteEnvironment` on
+   the source). In Substrate `v1.1.0`, `TagActorSnapshot`
+   (`cmd/ateapi/internal/controlapi/workflow_tag.go:60`) holds the actor lease across all phases and
+   `ensureTagReserved` (`:428`) records `status.actor_template_uid` on the initial tag insert before
+   releasing it, and `DeleteActor` (`cmd/ateapi/internal/controlapi/workflow_delete.go:37`) acquires
+   the same actor lease. Any tag whose source vanished before `ListActors` is therefore committed
+   before the second `ListTags` starts. For a template without `delete_time` that is in use on
+   either pass, or when any list fails: write `last_used = now` (in use only), clear the mark, and
+   drop it.
 5. Take the template's in-process write lock with a bounded `TryLock` (30 s). On a timeout, clear
    the mark and drop it until the next sweep.
 6. With `--template-gc-dry-run`: release the lock, clear the mark, log the template, count it as
@@ -278,9 +280,13 @@ A template is in use when any of these holds:
 
 A derivation from a base that has a template record is a use of that base: `createImageTemplate`
 checks the base's record as a direct-name create does (TG-F), refreshes its `last_used`, and holds
-the base's read lock until `CreateActorTemplate` returns, within the 10-minute cap. The template
-list of step 1 thus need not show a child created after it: a derivation that starts after step 3
-waits on the mark, and one before step 3 makes step 3 fail on the resource version.
+the base's read lock until `CreateActorTemplate` returns, within the 10-minute cap. Step 4 therefore
+checks the base rule against a template list taken after the batch's marks: a derivation whose
+record check came after step 3 waits on the mark, one whose write came between step 2 and step 3
+makes step 3 fail on the resource version, and one whose write came before step 2 and still let step
+2 pass ran its `CreateActorTemplate` more than the 10-minute cap before the mark, so its child is in
+that list. A failure of that list, or incomplete metadata in it, fails closed as for the other
+step-4 lists (`TG-28`).
 
 ### The create side of the mark (TG-F)
 
@@ -458,13 +464,15 @@ deadline sweep delete live sandboxes) or trigger `TG-40` conflicts.
   second on each replica (28% of 50 QPS). At `F = 20m` (`G = 2 min`) they cost 42 writes a second,
   which needs a larger `--environment-store-qps`. Raising `F` lowers the rate: `D = F = 24h`
   (`G = 1h`) costs 1.4 writes a second (2.8%).
-- Sweep: per batch of at most 25 marked candidates with a live template, one `ListTags` across
-  atespaces before the actor lists, one `ListActors` per atespace in the batch, and a second
-  `ListTags` across atespaces when at least one live candidate remains unused; per sweep, one
-  `ListActorTemplates` across atespaces; per candidate, one Kubernetes read (step 2), one mark write
-  (step 3), one renewal write every 30 s while that batch runs (steps 3–8, at most 0.83 writes/s
-  across 25 concurrent marks, < 2% of 50 QPS), one pre-delete mark write (step 7), and one record
-  delete (step 8).
+- Sweep: per batch of at most 25 marked candidates with a live template, one `ListActorTemplates`
+  across atespaces after the marks (one extra paginated template list per 25 live candidates, for
+  example 40 lists for 1,000 idle templates in one sweep), one `ListTags` across atespaces before
+  the actor lists, one `ListActors` per atespace in the batch, and a second `ListTags` across
+  atespaces when at least one live candidate remains unused; per sweep, one more
+  `ListActorTemplates` across atespaces in step 1; per candidate, one Kubernetes read (step 2), one
+  mark write (step 3), one renewal write every 30 s while that batch runs (steps 3–8, at most 0.83
+  writes/s across 25 concurrent marks, < 2% of 50 QPS), one pre-delete mark write (step 7), and one
+  record delete (step 8).
 
 ### Flags (TG-I)
 

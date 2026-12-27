@@ -27,8 +27,9 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   sweep runs at startup and every 5 minutes with ±10% jitter, marks candidates in batches of at most
   25 with 30 s `gc_time` renewal, keeps templates referenced by any non-golden actor in their
   atespace, any non-golden tag in any atespace, or a same-atespace template named
-  `<name>-<12 lowercase hex>`, fails closed on list errors, updates `gc_time` before calling
-  `DeleteActorTemplate` with a `uid` precondition and 60 s timeout, resumes interrupted
+  `<name>-<12 lowercase hex>` in a template list taken after each batch is marked, fails closed on
+  list errors, updates `gc_time` before calling `DeleteActorTemplate` with a `uid` precondition and
+  60 s timeout, resumes interrupted
   `delete_time` deletes, and marks `gc=failed` after 5 counted `FailedPrecondition` or 60 s timeout
   failures (deduplicated within 15 s via `delete_failure_time` on each replica's clock, so clock skew
   between replicas can count two close failures twice). A derivation from a tracked derived base

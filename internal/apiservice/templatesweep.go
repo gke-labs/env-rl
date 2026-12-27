@@ -162,7 +162,6 @@ func (s *Server) SweepTemplates(ctx context.Context) (int, error) {
 		// failure while letting templates that already carry delete_time finish.
 	}
 
-	st.usedAsBase = buildUsedAsBase(idx.live)
 	candidates, selErrs := st.selectCandidates(ctx, idx)
 	errs = append(errs, selErrs...)
 
@@ -215,8 +214,7 @@ type templateSweepState struct {
 	cfg               templateGCConfig
 	epoch             envstore.TemplateEpoch
 	epochTouchedAt    time.Time // monotonic start of the latest successful TouchEpoch
-	usedAsBase        map[string]map[string]bool
-	tagsFailed        bool
+	inUseListFailed   bool
 	failedActorSpaces map[string]bool
 }
 
@@ -419,7 +417,7 @@ func (st *templateSweepState) readNextBatch(ctx context.Context, candidates []te
 		}
 		c := candidates[cursor]
 		cursor++
-		listBlocked := !c.deleting && (st.tagsFailed || st.failedActorSpaces[c.atespace])
+		listBlocked := !c.deleting && (st.inUseListFailed || st.failedActorSpaces[c.atespace])
 		if listBlocked && !c.staleMark {
 			continue
 		}
@@ -678,6 +676,26 @@ func (st *templateSweepState) filterUnused(ctx context.Context, marked []*marked
 	}
 
 	var errs []error
+	// List templates again after marking so a child derived from a marked
+	// template after step 1 (for example during an earlier batch of a slow
+	// sweep) keeps it: a derivation that refreshed last_used before the mark
+	// made step 2 or step 3 drop the template, and one after the mark waits on
+	// it, so any child that exists is in this list (TG-27).
+	tmplCtx, cancelTmpl := context.WithTimeout(ctx, templateGCListTimeout)
+	templates, err := st.s.client.ListAllActorTemplates(tmplCtx)
+	cancelTmpl()
+	if err != nil {
+		if callerContextErr(ctx) != nil {
+			return nil, []error{err}
+		}
+		return st.failInUseList(ctx, marked, "template GC: listing templates after marking failed; keeping live templates", err, errs)
+	}
+	tmplIdx := indexActorTemplates(templates)
+	if tmplIdx.incomplete {
+		return st.failInUseList(ctx, marked, "template GC: template list after marking had incomplete metadata; keeping live templates", errors.Join(tmplIdx.errs...), errs)
+	}
+	usedAsBase := buildUsedAsBase(tmplIdx.live)
+
 	// Run ListTags across all atespaces before ListActors so an actor started
 	// from a tag cannot slip past if the tag is deleted before the tag list
 	// (TG-D, TG-26).
@@ -688,7 +706,7 @@ func (st *templateSweepState) filterUnused(ctx context.Context, marked []*marked
 		if callerContextErr(ctx) != nil {
 			return nil, []error{err}
 		}
-		return st.failTagList(ctx, marked, "template GC: listing tags failed; keeping live templates", err, errs)
+		return st.failInUseList(ctx, marked, "template GC: listing tags failed; keeping live templates", err, errs)
 	}
 
 	actorsBySpace := make(map[string][]*ateapipb.Actor, len(liveSpaces))
@@ -737,7 +755,7 @@ func (st *templateSweepState) filterUnused(ctx context.Context, marked []*marked
 			}
 			continue
 		}
-		if st.templateInUse(c, tags, actorsBySpace[c.atespace]) {
+		if templateInUse(c, usedAsBase, tags, actorsBySpace[c.atespace]) {
 			if cerr := st.clearMark(ctx, m, true); cerr != nil {
 				errs = append(errs, cerr)
 			}
@@ -774,7 +792,7 @@ func (st *templateSweepState) filterUnused(ctx context.Context, marked []*marked
 		if callerContextErr(ctx) != nil {
 			return nil, append(errs, err)
 		}
-		return st.failTagList(ctx, ready, "template GC: listing tags after actors failed; keeping live templates", err, errs)
+		return st.failInUseList(ctx, ready, "template GC: listing tags after actors failed; keeping live templates", err, errs)
 	}
 
 	final := ready[:0]
@@ -798,8 +816,8 @@ func (st *templateSweepState) filterUnused(ctx context.Context, marked []*marked
 	return final, errs
 }
 
-func (st *templateSweepState) failTagList(ctx context.Context, candidates []*markedTemplate, msg string, listErr error, errs []error) ([]*markedTemplate, []error) {
-	st.tagsFailed = true
+func (st *templateSweepState) failInUseList(ctx context.Context, candidates []*markedTemplate, msg string, listErr error, errs []error) ([]*markedTemplate, []error) {
+	st.inUseListFailed = true
 	st.s.Metrics.CountTemplateGCSweepFailed(sweepFailureStep(listErr, telemetry.TemplateGCStepList))
 	slog.WarnContext(ctx, msg, slog.Any("err", listErr))
 	errs = append(errs, listErr)
@@ -816,8 +834,8 @@ func (st *templateSweepState) failTagList(ctx context.Context, candidates []*mar
 	return ready, errs
 }
 
-func (st *templateSweepState) templateInUse(c templateGCCandidate, tags []*ateapipb.Tag, actors []*ateapipb.Actor) bool {
-	if st.usedAsBase[c.atespace][c.name] {
+func templateInUse(c templateGCCandidate, usedAsBase map[string]map[string]bool, tags []*ateapipb.Tag, actors []*ateapipb.Actor) bool {
+	if usedAsBase[c.atespace][c.name] {
 		return true
 	}
 	if anyTagUsesTemplate(tags, c.atespace, c.uid) {
