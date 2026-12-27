@@ -111,8 +111,8 @@ _TLS_ENVS = (
 # The ate-env guest's own port in every environment: not a daemon port, and
 # the port proxy refuses it too.
 _GUEST_PORT = 80
-# The codes, besides InvalidArgument, PermissionDenied and NotFound, of a
-# create the server refused, so it made no environment (as integrations/e2b).
+# The codes, besides InvalidArgument, PermissionDenied, NotFound and
+# FailedPrecondition, of a create the server refused, so it made no environment.
 _REFUSED_CODES = frozenset({grpc.StatusCode.UNAUTHENTICATED, grpc.StatusCode.ALREADY_EXISTS})
 
 # Parking. How long a park may stay mid-transition (SUSPENDING) before the
@@ -254,7 +254,9 @@ def _made_nothing(rpc: asyncio.Future[Env]) -> bool:
     if rpc.cancelled() or rpc.exception() is None:
         return False
     e = rpc.exception()
-    if isinstance(e, InvalidArgumentError | PermissionDeniedError | NotFoundError):
+    if isinstance(
+        e, InvalidArgumentError | PermissionDeniedError | NotFoundError | FailedPreconditionError
+    ):
         return True
     return isinstance(e, RpcError) and e.code in _REFUSED_CODES
 
@@ -582,6 +584,8 @@ class SubstrateSandboxProvider:
                 asyncio.shield(rpc), timeout=self._connection.request_timeout_s
             )
         except EnvError as exc:
+            # The server can fail after it made the environment.
+            await self._clean_up_failed_create(handle, rpc)
             raise SandboxCreateError(
                 f"creating substrate env {env_id!r} (template {atespace}/{template}): "
                 f"{_describe(exc)}"

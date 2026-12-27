@@ -142,6 +142,19 @@ def test_create_failure_raises_create_error():
     run(t())
 
 
+def test_create_failure_after_the_env_was_made_deletes_env():
+    """NG-1: a create RPC that fails after the server made the environment deletes it."""
+
+    async def t():
+        async with stack() as (provider, fake):
+            fake.create_late_code = grpc.StatusCode.INTERNAL
+            with pytest.raises(SandboxCreateError, match="INTERNAL"):
+                await provider.create(SandboxSpec())
+            assert fake.deletes and fake.envs == {}
+
+    run(t())
+
+
 def test_create_readiness_timeout_cleans_up():
     async def t():
         async with stack() as (provider, fake):
@@ -256,16 +269,19 @@ def test_create_interrupted_during_the_rpc_deletes_env(how, caplog):
     run(t())
 
 
-@pytest.mark.parametrize("how", ["cancel", "timeout"])
-def test_create_interrupted_during_the_rpc_keeps_an_env_it_did_not_make(how, monkeypatch):
-    """NG-1: a create cancelled or timed out during the create RPC deletes nothing
-    when the server then refuses the create, so an environment with that ID stays."""
+@pytest.mark.parametrize("code", [grpc.StatusCode.ALREADY_EXISTS, grpc.StatusCode.FAILED_PRECONDITION])
+@pytest.mark.parametrize("how", ["cancel", "timeout", "error"])
+def test_create_interrupted_during_the_rpc_keeps_an_env_it_did_not_make(how, code, monkeypatch):
+    """NG-1: a create that fails, or is cancelled or timed out during the create
+    RPC, deletes nothing when the server refuses the create, so an environment
+    with that ID stays."""
 
     async def t():
         async with stack(connection={"request_timeout_s": 0.4}) as (provider, fake):
             existing = "gym-0000000000"  # another caller's environment
             await provider._ate().create(existing)  # noqa: SLF001
             monkeypatch.setattr(provider_mod.uuid, "uuid4", lambda: uuid.UUID(int=0))
+            fake.exists_code = code
             fake.create_gate = asyncio.Event()
             try:
                 task = asyncio.create_task(provider.create(SandboxSpec()))
@@ -277,8 +293,9 @@ def test_create_interrupted_during_the_rpc_keeps_an_env_it_did_not_make(how, mon
                     while not provider._cleanup_tasks:
                         await asyncio.sleep(0.01)
 
-                await asyncio.wait_for(until_the_cleanup_starts(), timeout=5)
-                fake.create_gate.set()  # ALREADY_EXISTS
+                if how != "error":
+                    await asyncio.wait_for(until_the_cleanup_starts(), timeout=5)
+                fake.create_gate.set()  # the refusal
                 expected = asyncio.CancelledError if how == "cancel" else SandboxCreateError
                 with pytest.raises(expected):
                     await asyncio.wait_for(task, timeout=5)

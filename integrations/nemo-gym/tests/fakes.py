@@ -113,6 +113,8 @@ class FakeAteEnv:
     create_entered: asyncio.Event = field(default_factory=asyncio.Event)
     # The code CreateEnvironment fails with after it made the environment.
     create_late_code: grpc.StatusCode | None = None
+    # The code CreateEnvironment refuses an existing ID with.
+    exists_code: grpc.StatusCode = grpc.StatusCode.ALREADY_EXISTS
     _settling: dict[str, tuple[int, int]] = field(default_factory=dict)
     _probes: int = 0
     _seq: int = 0
@@ -174,7 +176,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             if s.create_gate is not None:
                 s.create_entered.set()
                 await s.create_gate.wait()
-            await context.abort(grpc.StatusCode.ALREADY_EXISTS, "exists")
+            await context.abort(s.exists_code, "exists")
         base = request.template.name or DEFAULT_TEMPLATE
         # Like ate-env-api: an image on the request yields a template derived
         # from the base, named after the base and the image's digest prefix.
