@@ -7,10 +7,10 @@ Status: proposal, 2026-12-15, checked against `main` at `ec6bde27` and Substrate
 implemented by #359, PR 3 (`TG-8`) is implemented by #355, PR 4 (`TG-9` to `TG-15`, `TG-17`,
 `TG-18`, `TG-20`, `TG-22`, `TG-44`, `TG-45`; `TG-16`, `TG-19`, and `TG-21` partial) is implemented
 by #366, PR 5 (`TG-23` to `TG-38`, `TG-40` to `TG-43`, completing `TG-16`, `TG-19`, and `TG-21`) is
-implemented by #368, and PR 7 (`FL-111` to `FL-114` in
-[fleet-sdk/acceptance-criteria.md](../fleet-sdk/acceptance-criteria.md)) is implemented by #367.
-Only `TG-39` (PR 6, Kind e2e) remains open in `TG-1` to `TG-45`. Issue: #44 (gap 9 of the threat
-model, the last open part of the lifecycle item). This plan touches the fleet lifecycle area;
+implemented by #368, PR 6 (`TG-39`, Kind e2e) is implemented by #369, and PR 7 (`FL-111` to `FL-114`
+in [fleet-sdk/acceptance-criteria.md](../fleet-sdk/acceptance-criteria.md)) is implemented by #367.
+All 45 rows in `TG-1` to `TG-45` are met. Issue: #44 (gap 9 of the threat model, the last open part
+of the lifecycle item). This plan touches the fleet lifecycle area;
 [Overlaps](#overlaps-with-the-fleet-lifecycle-plans) lists where it interacts with
 [time-to-live.md](../fleet-sdk/time-to-live.md), [reap-by-label.md](../fleet-sdk/reap-by-label.md),
 and [environment-metadata.md](./environment-metadata.md).
