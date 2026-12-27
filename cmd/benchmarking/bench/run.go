@@ -323,6 +323,9 @@ func executeScenarioRunWithSampler(
 		if derr != nil {
 			return nil, fmt.Errorf("existing %s does not decode as measurements (move it aside to start over): %w", measPath, derr)
 		}
+		if existing.RunID != "" && runID != "" && existing.RunID != runID {
+			return nil, fmt.Errorf("existing %s has run_id %q, which does not match run_id %q", measPath, existing.RunID, runID)
+		}
 		if existing.RunID == "" {
 			existing.RunID = runID
 		}

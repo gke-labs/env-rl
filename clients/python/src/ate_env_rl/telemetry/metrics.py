@@ -990,20 +990,20 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
                 else:
                     op_missing_min.add(op)
                     cur["min_s"] = None
-            if raw_count > 0 and op not in op_incomplete:
-                raw_sk = raw.get("sketch")
+            raw_sk = raw.get("sketch")
+            if raw_sk is not None:
                 if not isinstance(raw_sk, Mapping):
-                    op_incomplete.add(op)
-                    op_sketches.pop(op, None)
-                else:
-                    sk = DDSketch.from_dict(raw_sk)
+                    raise ValueError(f"ops[{op}].sketch must be a mapping")
+                sk = DDSketch.from_dict(raw_sk)
+                if raw_count > 0:
                     if sk.count != raw_count:
                         op_incomplete.add(op)
-                        op_sketches.pop(op, None)
                     elif op not in op_sketches or op_sketches[op] is None:
                         op_sketches[op] = sk
                     else:
                         op_sketches[op].merge(sk)
+            elif raw_count > 0:
+                op_incomplete.add(op)
 
         for key, raw in (summary.get("subphases") or {}).items():
             if not isinstance(raw, Mapping):
@@ -1065,20 +1065,20 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
                 else:
                     sub_missing_min.add(norm_key)
                     cur["min_s"] = None
-            if raw_count > 0 and norm_key not in sub_incomplete:
-                raw_sk = raw.get("sketch")
+            raw_sk = raw.get("sketch")
+            if raw_sk is not None:
                 if not isinstance(raw_sk, Mapping):
-                    sub_incomplete.add(norm_key)
-                    sub_sketches.pop(norm_key, None)
-                else:
-                    sk = DDSketch.from_dict(raw_sk)
+                    raise ValueError(f"subphases[{norm_key}].sketch must be a mapping")
+                sk = DDSketch.from_dict(raw_sk)
+                if raw_count > 0:
                     if sk.count != raw_count:
                         sub_incomplete.add(norm_key)
-                        sub_sketches.pop(norm_key, None)
                     elif norm_key not in sub_sketches or sub_sketches[norm_key] is None:
                         sub_sketches[norm_key] = sk
                     else:
                         sub_sketches[norm_key].merge(sk)
+            elif raw_count > 0:
+                sub_incomplete.add(norm_key)
 
     out: dict[str, Any] = {
         "schema_version": METRICS_SUMMARY_SCHEMA_VERSION,

@@ -912,6 +912,44 @@ func TestAC28MultiRunAndNumericGuardEdgeCases(t *testing.T) {
 	if err := (&Report{}).ApplyClientMetricsSummary(alphaMis); err == nil {
 		t.Error("expected ApplyClientMetricsSummary to fail loudly on cross-source alpha mismatch")
 	}
+	// Order-independence: incomplete entry BEFORE two mismatched complete sketches must STILL fail loudly!
+	wNil := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		WorkerID:      "w-nil",
+		Ops:           map[string]ClientOpSummary{"exec": {Count: 2, OK: 2, SumS: 0.8, MaxS: f64ptr(0.4), Sketch: nil}},
+	}
+	wA := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		WorkerID:      "w-a",
+		Ops:           map[string]ClientOpSummary{"exec": {Count: 2, OK: 2, SumS: 0.8, MaxS: f64ptr(0.4), Sketch: skA}},
+	}
+	wB := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		WorkerID:      "w-b",
+		Ops:           map[string]ClientOpSummary{"exec": {Count: 2, OK: 2, SumS: 0.8, MaxS: f64ptr(0.4), Sketch: skB}},
+	}
+	if _, err := MergeClientMetricsSummaries(wNil, wA, wB); err == nil {
+		t.Error("expected [nil, alpha=0.01, alpha=0.02] merge to fail loudly (order-independent)")
+	}
+	alphaMisAfterNil := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		Subphases: map[string]ClientSubphaseSummary{
+			"ttfi:a_nil":      {Phase: "ttfi", Source: "a_nil", Count: 2, OK: 2, SumS: 0.8, MaxS: f64ptr(0.4), Sketch: nil},
+			"ttfi:b_a01":      {Phase: "ttfi", Source: "b_a01", Count: 2, OK: 2, SumS: 0.8, MaxS: f64ptr(0.4), Sketch: skA},
+			"ttfi:c_a02":      {Phase: "ttfi", Source: "c_a02", Count: 2, OK: 2, SumS: 0.8, MaxS: f64ptr(0.4), Sketch: skB},
+			"read_file:a_nil": {Phase: "read_file", Source: "a_nil", Count: 2, OK: 2, SumS: 0.8, MaxS: f64ptr(0.4), Sketch: nil},
+			"read_file:b_a01": {Phase: "read_file", Source: "b_a01", Count: 2, OK: 2, SumS: 0.8, MaxS: f64ptr(0.4), Sketch: skA},
+		},
+		Ops: map[string]ClientOpSummary{
+			"read_file": {Count: 2, OK: 2, SumS: 0.8, MaxS: f64ptr(0.4), Sketch: skB},
+		},
+	}
+	if _, _, _, _, err := alphaMisAfterNil.subphaseStat("ttfi", ""); err == nil {
+		t.Error("expected subphaseStat [nil, 0.01, 0.02] to fail loudly")
+	}
+	if _, _, _, err := alphaMisAfterNil.combinedSubphaseAndOpStat("read_file"); err == nil {
+		t.Error("expected combinedSubphaseAndOpStat [nil, 0.01, 0.02] to fail loudly")
+	}
 
 	sk2 := &DDSketch{}
 	sk2.Add(0.1, 2)

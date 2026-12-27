@@ -561,10 +561,9 @@ func MergeClientMetricsSummaries(summaries ...*ClientMetricsSummary) (*ClientMet
 					dst.MinS = nil
 				}
 			}
-			if cur.Count > 0 && !opIncomplete[op] {
+			if cur.Count > 0 {
 				if cur.Sketch == nil || cur.Sketch.Count() != int64(cur.Count) {
 					opIncomplete[op] = true
-					dst.Sketch = nil
 				} else {
 					if dst.Sketch == nil {
 						dst.Sketch = &DDSketch{Alpha: cur.Sketch.Alpha, MinValue: cur.Sketch.MinValue}
@@ -622,10 +621,9 @@ func MergeClientMetricsSummaries(summaries ...*ClientMetricsSummary) (*ClientMet
 					dst.MinS = nil
 				}
 			}
-			if cur.Count > 0 && !subIncomplete[normKey] {
+			if cur.Count > 0 {
 				if cur.Sketch == nil || cur.Sketch.Count() != int64(cur.Count) {
 					subIncomplete[normKey] = true
-					dst.Sketch = nil
 				} else {
 					if dst.Sketch == nil {
 						dst.Sketch = &DDSketch{Alpha: cur.Sketch.Alpha, MinValue: cur.Sketch.MinValue}
@@ -838,6 +836,7 @@ func (s *ClientMetricsSummary) subphaseStat(phase, sourceFilter string) (Stat, p
 	var minS, maxS *float64
 	var missingMin bool
 	var present bool
+	var incomplete bool
 	var merged *DDSketch
 	for _, k := range keys {
 		cur := s.Subphases[k]
@@ -853,7 +852,8 @@ func (s *ClientMetricsSummary) subphaseStat(phase, sourceFilter string) (Stat, p
 		}
 		present = true
 		if cur.Sketch == nil || cur.Sketch.Count() != int64(cur.Count) {
-			return Stat{}, promHistogramDetail{}, false, true, nil
+			incomplete = true
+			continue
 		}
 		var err error
 		if count, err = addIntChecked("subphase."+phase+".count", count, cur.Count); err != nil {
@@ -890,6 +890,9 @@ func (s *ClientMetricsSummary) subphaseStat(phase, sourceFilter string) (Stat, p
 			return Stat{}, promHistogramDetail{}, false, true, fmt.Errorf("merging subphase %q sketch: %w", phase, err)
 		}
 	}
+	if incomplete {
+		return Stat{}, promHistogramDetail{}, false, true, nil
+	}
 	st, d, ok := sketchStatFromAgg(count, failed, sumS, minS, maxS, merged)
 	return st, d, ok, present, nil
 }
@@ -910,24 +913,26 @@ func (s *ClientMetricsSummary) combinedSubphaseAndOpStat(name string) (Stat, pro
 	var sumS float64
 	var minS, maxS *float64
 	var missingMin bool
+	var incomplete bool
 	var merged *DDSketch
-	addEntry := func(cnt, errCnt int, sSum float64, eMin, eMax *float64, sk *DDSketch) (bool, error) {
+	addEntry := func(cnt, errCnt int, sSum float64, eMin, eMax *float64, sk *DDSketch) error {
 		if cnt <= 0 {
-			return true, nil
+			return nil
 		}
 		if sk == nil || sk.Count() != int64(cnt) {
-			return false, nil
+			incomplete = true
+			return nil
 		}
 		var err error
 		if count, err = addIntChecked(name+".count", count, cnt); err != nil {
-			return false, err
+			return err
 		}
 		if failed, err = addIntChecked(name+".error", failed, errCnt); err != nil {
-			return false, err
+			return err
 		}
 		sumS += sSum
 		if err := validateRoundedSeconds(name+".sum_s", sumS); err != nil {
-			return false, err
+			return err
 		}
 		if eMax != nil {
 			v := *eMax
@@ -950,9 +955,9 @@ func (s *ClientMetricsSummary) combinedSubphaseAndOpStat(name string) (Stat, pro
 			merged = &DDSketch{Alpha: sk.Alpha, MinValue: sk.MinValue}
 		}
 		if err := merged.Merge(sk); err != nil {
-			return false, fmt.Errorf("merging %q sketch: %w", name, err)
+			return fmt.Errorf("merging %q sketch: %w", name, err)
 		}
-		return true, nil
+		return nil
 	}
 
 	for _, k := range keys {
@@ -961,22 +966,17 @@ func (s *ClientMetricsSummary) combinedSubphaseAndOpStat(name string) (Stat, pro
 		if p != name {
 			continue
 		}
-		ok, err := addEntry(cur.Count, cur.Error, cur.SumS, cur.MinS, cur.MaxS, cur.Sketch)
-		if err != nil {
+		if err := addEntry(cur.Count, cur.Error, cur.SumS, cur.MinS, cur.MaxS, cur.Sketch); err != nil {
 			return Stat{}, promHistogramDetail{}, false, err
-		}
-		if !ok {
-			return Stat{}, promHistogramDetail{}, false, nil
 		}
 	}
 	if opCur, ok := s.Ops[name]; ok {
-		okAdd, err := addEntry(opCur.Count, opCur.Error, opCur.SumS, opCur.MinS, opCur.MaxS, opCur.Sketch)
-		if err != nil {
+		if err := addEntry(opCur.Count, opCur.Error, opCur.SumS, opCur.MinS, opCur.MaxS, opCur.Sketch); err != nil {
 			return Stat{}, promHistogramDetail{}, false, err
 		}
-		if !okAdd {
-			return Stat{}, promHistogramDetail{}, false, nil
-		}
+	}
+	if incomplete {
+		return Stat{}, promHistogramDetail{}, false, nil
 	}
 	st, d, ok := sketchStatFromAgg(count, failed, sumS, minS, maxS, merged)
 	return st, d, ok, nil

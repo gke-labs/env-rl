@@ -1782,6 +1782,23 @@ def test_write_and_merge_metrics_summary_no_extra_prom_series_ac28(
     s0_no_min["worker_id"] = "w-nomin"
     m_part_min = metrics.merge_metrics_summaries([s0, s0_no_min])
     assert m_part_min["ops"]["exec"]["min_s"] is None
+
+    # Order-independent validation: incomplete entry BEFORE mismatched alpha or malformed sketch must still fail!
+    sk_a = metrics.DDSketch(alpha=0.01, min_value=1e-9)
+    sk_a.add(0.4)
+    sk_b = metrics.DDSketch(alpha=0.02, min_value=1e-9)
+    sk_b.add(0.4)
+    with pytest.raises(ValueError, match="different parameters"):
+        metrics.merge_metrics_summaries([
+            {"schema_version": "v1", "worker_id": "n0", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4}}},
+            {"schema_version": "v1", "worker_id": "n1", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4, "sketch": sk_a.to_dict()}}},
+            {"schema_version": "v1", "worker_id": "n2", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4, "sketch": sk_b.to_dict()}}},
+        ])
+    with pytest.raises(ValueError, match="zero_count"):
+        metrics.merge_metrics_summaries([
+            {"schema_version": "v1", "worker_id": "n0", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4}}},
+            {"schema_version": "v1", "worker_id": "n1", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4, "sketch": {"alpha": 0.01, "min_value": 1e-9, "zero_count": -1, "bins": {}}}}},
+        ])
     metrics.reset_recorded_metrics()
 
 

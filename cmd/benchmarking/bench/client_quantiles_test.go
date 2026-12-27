@@ -498,4 +498,19 @@ func TestAC28BenchRunIDEdgeCases(t *testing.T) {
 			t.Fatalf("expected zero-event bench run to reject summary run_id mismatch, got err=%v", err)
 		}
 	})
+
+	// (iii) Metadata-only measurements.json with mismatched run_id and zero-event real job + anonymous summary must BOTH be rejected.
+	t.Run("metadata_only_measurements_and_anonymous_summary_mismatch_rejected", func(t *testing.T) {
+		outDir := t.TempDir()
+		measJSON := `{"schema_version":"v1","run_id":"other-meas","collected_at":"2026-12-26T00:01:00Z","start_ts":"2026-12-26T00:00:00Z","end_ts":"2026-12-26T00:01:00Z"}`
+		if err := os.WriteFile(filepath.Join(outDir, "measurements.json"), []byte(measJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeSummary(outDir, "")
+		scen := baseScen()
+		scen.Jobs[0].TrainerCommand = []string{"true"}
+		if _, err := executeScenarioRun(context.Background(), scen, nil, "", "run-real", "test-cluster", outDir); err == nil || !strings.Contains(err.Error(), "run_id") {
+			t.Fatalf("expected metadata-only measurements.json mismatch to be rejected before overwrite, got err=%v", err)
+		}
+	})
 }
