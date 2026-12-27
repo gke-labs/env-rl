@@ -558,8 +558,9 @@ existing atespace `editor` role already permits `ListActorTemplates` on that ate
 message mentions `--template-gc-idle`, which is planned in
 [template-gc.md](./plans/ate-env-api/template-gc.md) and has not shipped yet; until then, delete
 unused templates with `kubectl-ate delete actor-template`. In the Python fleet,
-`SubstrateBackendDriver` still makes 4 create attempts on `RESOURCE_EXHAUSTED` and raises a
-retryable `SandboxStartError` until PR 7 of that plan ships.
+`SubstrateBackendDriver` stops on the first unmarked `RESOURCE_EXHAUSTED` create failure, keeps the
+server message, and raises `SandboxStartError` with `retryable=False` (and stops starting queued
+creates in that `warm_pool` call).
 
 Layers must be self-contained: the `1.37-musl` busybox is static, while the glibc build fails
 on images with an older libc. The runnable version is

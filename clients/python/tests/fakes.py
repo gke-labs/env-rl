@@ -98,7 +98,15 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         # CreateEnvironment: (code, message) aborts the call with no
         # ate-env-start-failure trailer after request and rootfs_image
         # validation, before ALREADY_EXISTS and environment creation.
+        # create_start_failure runs first when set. Otherwise create_fail_queue
+        # pops one outcome per call (None skips create_fail, leaving
+        # ALREADY_EXISTS and creation to run) and falls back to create_fail
+        # once empty.
         self.create_fail: tuple[grpc.StatusCode, str] | None = None
+        self.create_fail_queue: list[tuple[grpc.StatusCode, str] | None] = []
+        self.create_start_failure: tuple[grpc.StatusCode, str, str] | None = None
+        self.create_deadlines: list[float | None] = []
+        self.create_ids: list[str] = []
         # Egress policies by (atespace, id), as SetEnvironmentEgressPolicy
         # stores them.
         self.egress_policies: dict[tuple[str, str], env_pb2.EgressPolicy] = {}
@@ -260,6 +268,9 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         await self._check_auth(context)
         self.call_log.append("create")
         self.last_create_request = request
+        rem = context.time_remaining()
+        self.create_deadlines.append(rem if rem is not None and rem < 1e9 else None)
+        self.create_ids.append(request.id)
         atespace = request.atespace or "ate-env"
         key = (atespace, request.id)
         if not request.id:
@@ -296,7 +307,13 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
                 await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "image is not pinned by digest")
             digest = request.rootfs_image.split("@sha256:", 1)[1]
             template.name = f"{template.name}-{digest[:12]}"
-        if self.create_fail is not None:
+        if self.create_start_failure is not None:
+            await _start_failure(context, self.create_start_failure)
+        if self.create_fail_queue:
+            queued = self.create_fail_queue.pop(0)
+            if queued is not None:
+                await context.abort(*queued)
+        elif self.create_fail is not None:
             await context.abort(*self.create_fail)
         if key in self.environments:
             await context.abort(
