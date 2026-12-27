@@ -1585,6 +1585,18 @@ def test_ddsketch_edge_cases_and_validation_ac28() -> None:
         metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"abc": 1}})
     with pytest.raises(ValueError):
         metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"1": -2}})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": None, "min_value": 1e-9})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": True})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "zero_count": 1.0})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"1": "5"}})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"\u0662": 1}})
+    huge_bin = metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"9" * 401: 1}})
+    assert huge_bin.quantile(0.50) == sys.float_info.max
 
     # Mismatched (alpha, min_value) merges fail loudly (including 1e-13 vs 2e-13).
     a = metrics.DDSketch(alpha=0.01, min_value=1e-9)
@@ -1652,17 +1664,23 @@ def test_write_metrics_summary_worker_id_traversal_and_mode_ac28(
 
     sub = tmp_path / "sub"
     sub.mkdir()
-    for bad_wid in ("x/../../escaped", "pod/0", "pod\\0", "..", ".", "a/../b"):
+    for bad_wid in ("x/../../escaped", "pod/0", "pod\\0", "..", ".", "a/../b", "   ", "\t"):
         with pytest.raises(ValueError, match="worker_id"):
             metrics.write_metrics_summary(sub, worker_id=bad_wid)
     assert list(sub.iterdir()) == []
     assert not (tmp_path / "escaped.json").exists()
 
-    p = metrics.write_metrics_summary(sub, worker_id="worker-0", run_id="run-mode")
-    assert p == sub / "metrics-summary-worker-0.json"
-    mode = p.stat().st_mode & 0o777
-    assert mode == metrics._default_file_mode()
-    assert mode != 0o600
+    import os
+
+    for mask in (0o022, 0o027, 0o077):
+        old_mask = os.umask(mask)
+        try:
+            p = metrics.write_metrics_summary(sub, worker_id=f"worker-{mask:o}", run_id="run-mode")
+        finally:
+            os.umask(old_mask)
+        assert p == sub / f"metrics-summary-worker-{mask:o}.json"
+        mode = p.stat().st_mode & 0o777
+        assert mode == (0o644 & ~mask)
     metrics.reset_recorded_metrics()
 
 
@@ -1734,6 +1752,36 @@ def test_write_and_merge_metrics_summary_no_extra_prom_series_ac28(
     s_bad_ver = dict(s1, schema_version="v99")
     with pytest.raises(ValueError, match="schema_version"):
         metrics.merge_metrics_summaries([s0, s_bad_ver])
+    for bad_sv in (None, ""):
+        with pytest.raises(ValueError, match="schema_version"):
+            metrics.merge_metrics_summaries([dict(s1, schema_version=bad_sv)])
+    s_no_sv = {k: v for k, v in s1.items() if k != "schema_version"}
+    with pytest.raises(ValueError, match="schema_version"):
+        metrics.merge_metrics_summaries([s_no_sv])
+
+    # Reject error > count, min_s > max_s, sum_s overflow, and skip count=0 bounds & clear partial min_s.
+    with pytest.raises(ValueError, match="exceeds count"):
+        metrics.merge_metrics_summaries([{"schema_version": "v1", "ops": {"exec": {"count": 1, "error": 2, "sum_s": 1.0, "max_s": 1.0}}}])
+    with pytest.raises(ValueError, match="min_s"):
+        metrics.merge_metrics_summaries([{"schema_version": "v1", "ops": {"exec": {"count": 1, "sum_s": 1.0, "min_s": 5.0, "max_s": 1.0}}}])
+    with pytest.raises(ValueError, match="overflow"):
+        metrics.merge_metrics_summaries([{"schema_version": "v1", "ops": {"exec": {"count": 1, "sum_s": 10**400, "max_s": 1.0}}}])
+    with pytest.raises(ValueError, match="overflow"):
+        metrics.merge_metrics_summaries([
+            {"schema_version": "v1", "ops": {"exec": {"count": 1, "sum_s": 1e308, "max_s": 1.0}}},
+            {"schema_version": "v1", "ops": {"exec": {"count": 1, "sum_s": 1e308, "max_s": 1.0}}},
+        ])
+    m_zero = metrics.merge_metrics_summaries([
+        {"schema_version": "v1", "ops": {"exec": {"count": 0, "sum_s": 0.0, "min_s": 0.0, "max_s": 999.0}}},
+        s0,
+    ])
+    assert m_zero["ops"]["exec"]["max_s"] == pytest.approx(0.52)
+    assert m_zero["ops"]["exec"]["min_s"] == pytest.approx(0.52)
+    s0_no_min = json.loads(p0.read_text(encoding="utf-8"))
+    del s0_no_min["ops"]["exec"]["min_s"]
+    s0_no_min["worker_id"] = "w-nomin"
+    m_part_min = metrics.merge_metrics_summaries([s0, s0_no_min])
+    assert m_part_min["ops"]["exec"]["min_s"] is None
     metrics.reset_recorded_metrics()
 
 

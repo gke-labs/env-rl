@@ -30,8 +30,8 @@ import json
 import logging
 import math
 import os
+import secrets
 import sys
-import tempfile
 import threading
 import time
 import weakref
@@ -278,9 +278,10 @@ _MAX_LOG_FLOAT = math.log(sys.float_info.max)
 
 
 def _validate_worker_id(worker_id: str) -> str:
-    """Validate worker_id against path separators and traversal components (SL-22)."""
+    """Validate worker_id against whitespace-only values, path separators, and traversal (SL-22)."""
     if (
         not worker_id
+        or not worker_id.strip()
         or worker_id in (".", "..")
         or ".." in worker_id
         or "/" in worker_id
@@ -290,21 +291,9 @@ def _validate_worker_id(worker_id: str) -> str:
         or (os.altsep and os.altsep in worker_id)
     ):
         raise ValueError(
-            f"invalid worker_id {worker_id!r}: must not contain path separators or '..'"
+            f"invalid worker_id {worker_id!r}: must be non-empty and must not contain path separators or '..'"
         )
     return worker_id
-
-
-def _default_file_mode() -> int:
-    """Return 0o644 masked by the process umask without mutating umask."""
-    try:
-        with open("/proc/self/status", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("Umask:"):
-                    return 0o644 & ~int(line.split(":", 1)[1].strip(), 8)
-    except (OSError, ValueError):
-        pass
-    return 0o644
 
 
 class DDSketch:
@@ -354,6 +343,12 @@ class DDSketch:
         return math.ceil(math.log(value) / self._log_gamma)
 
     def _bin_value(self, idx: int) -> float:
+        max_idx = int(math.ceil((_MAX_LOG_FLOAT - self._log_scale) / self._log_gamma))
+        if idx >= max_idx:
+            return sys.float_info.max
+        min_idx = int(math.floor((-745.0 - self._log_scale) / self._log_gamma))
+        if idx <= min_idx:
+            return 0.0
         log_val = idx * self._log_gamma + self._log_scale
         if log_val >= _MAX_LOG_FLOAT:
             return sys.float_info.max
@@ -455,10 +450,11 @@ class DDSketch:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> DDSketch:
-        sketch = cls(
-            alpha=float(data.get("alpha", DEFAULT_SKETCH_ALPHA)),
-            min_value=float(data.get("min_value", DEFAULT_SKETCH_MIN_VALUE)),
-        )
+        raw_alpha = data.get("alpha", DEFAULT_SKETCH_ALPHA)
+        raw_min = data.get("min_value", DEFAULT_SKETCH_MIN_VALUE)
+        alpha = _strict_finite_nonneg_float(raw_alpha, "alpha")
+        min_value = _strict_finite_nonneg_float(raw_min, "min_value")
+        sketch = cls(alpha=alpha, min_value=min_value)
         zero_count = _strict_nonneg_int(data.get("zero_count", 0), "zero_count")
         sketch.zero_count = zero_count
         raw_bins = data.get("bins")
@@ -474,22 +470,11 @@ class DDSketch:
 
 
 def _strict_nonneg_int(val: Any, name: str) -> int:
-    if isinstance(val, bool):
+    if isinstance(val, bool) or not isinstance(val, int):
         raise ValueError(f"{name} must be an integer >= 0, got {val!r}")
-    if isinstance(val, int):
-        if val < 0:
-            raise ValueError(f"{name} must be >= 0, got {val}")
-        return val
-    if isinstance(val, float):
-        if not math.isfinite(val) or not val.is_integer() or val < 0:
-            raise ValueError(f"{name} must be an integer >= 0, got {val!r}")
-        return int(val)
-    if isinstance(val, str):
-        s = val.strip()
-        if not s or not s.isdigit():
-            raise ValueError(f"{name} must be an integer >= 0, got {val!r}")
-        return int(s)
-    raise ValueError(f"{name} must be an integer >= 0, got {val!r}")
+    if val < 0:
+        raise ValueError(f"{name} must be >= 0, got {val}")
+    return val
 
 
 def _strict_int(val: Any, name: str) -> int:
@@ -499,7 +484,7 @@ def _strict_int(val: Any, name: str) -> int:
         return val
     if isinstance(val, str):
         s = val.strip()
-        if s and (s.isdigit() or (s[0] in "+-" and s[1:].isdigit())):
+        if s and s.isascii() and (s.isdigit() or (len(s) > 1 and s[0] in "+-" and s[1:].isdigit())):
             return int(s)
     raise ValueError(f"{name} must be an integer, got {val!r}")
 
@@ -507,7 +492,10 @@ def _strict_int(val: Any, name: str) -> int:
 def _strict_finite_nonneg_float(val: Any, name: str) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"{name} must be a finite float >= 0, got {val!r}")
-    f = float(val)
+    try:
+        f = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"{name} overflows float: {val!r}") from exc
     if not math.isfinite(f) or f < 0.0:
         raise ValueError(f"{name} must be a finite float >= 0, got {val!r}")
     return f
@@ -931,7 +919,7 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
 
     for summary in summaries:
         sv = summary.get("schema_version")
-        if sv is not None and sv != "" and sv != METRICS_SUMMARY_SCHEMA_VERSION:
+        if sv != METRICS_SUMMARY_SCHEMA_VERSION:
             raise ValueError(f"unsupported schema_version: {sv!r}")
         wid = summary.get("worker_id")
         if wid:
@@ -965,27 +953,43 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
                 }
                 ops[op] = cur
             raw_count = _strict_nonneg_int(raw.get("count", 0), f"ops[{op}].count")
+            raw_ok = _strict_nonneg_int(raw.get("ok", 0), f"ops[{op}].ok")
+            raw_error = _strict_nonneg_int(raw.get("error", 0), f"ops[{op}].error")
+            raw_cancelled = _strict_nonneg_int(raw.get("cancelled", 0), f"ops[{op}].cancelled")
+            if raw_error > raw_count:
+                raise ValueError(f"ops[{op}].error ({raw_error}) exceeds count ({raw_count})")
             cur["count"] += raw_count
-            cur["ok"] += _strict_nonneg_int(raw.get("ok", 0), f"ops[{op}].ok")
-            cur["error"] += _strict_nonneg_int(raw.get("error", 0), f"ops[{op}].error")
-            cur["cancelled"] += _strict_nonneg_int(raw.get("cancelled", 0), f"ops[{op}].cancelled")
+            cur["ok"] += raw_ok
+            cur["error"] += raw_error
+            cur["cancelled"] += raw_cancelled
             cur["sum_s"] += _strict_finite_nonneg_float(raw.get("sum_s", 0.0), f"ops[{op}].sum_s")
+            if not math.isfinite(cur["sum_s"]):
+                raise ValueError(f"ops[{op}].sum_s overflowed to non-finite value")
             raw_max = raw.get("max_s")
             raw_min = raw.get("min_s")
             if raw_count > 0 and raw_max is None:
                 raise ValueError(f"ops[{op}] with count={raw_count} is missing max_s")
-            if raw_max is not None:
-                mx = _strict_finite_nonneg_float(raw_max, f"ops[{op}].max_s")
-                cur["max_s"] = mx if cur["max_s"] is None else max(cur["max_s"], mx)
-            if raw_min is not None:
-                mn = _strict_finite_nonneg_float(raw_min, f"ops[{op}].min_s")
-                if op not in op_missing_min:
-                    cur["min_s"] = mn if cur["min_s"] is None else min(cur["min_s"], mn)
-            elif raw_count > 0:
-                op_missing_min.add(op)
-                cur["min_s"] = None
-            if raw_min is not None and raw_max is not None and float(raw_min) > float(raw_max):
+            mx = (
+                _strict_finite_nonneg_float(raw_max, f"ops[{op}].max_s")
+                if raw_max is not None
+                else None
+            )
+            mn = (
+                _strict_finite_nonneg_float(raw_min, f"ops[{op}].min_s")
+                if raw_min is not None
+                else None
+            )
+            if mn is not None and mx is not None and mn > mx:
                 raise ValueError(f"ops[{op}] has min_s ({raw_min}) > max_s ({raw_max})")
+            if raw_count > 0:
+                if mx is not None:
+                    cur["max_s"] = mx if cur["max_s"] is None else max(cur["max_s"], mx)
+                if mn is not None:
+                    if op not in op_missing_min:
+                        cur["min_s"] = mn if cur["min_s"] is None else min(cur["min_s"], mn)
+                else:
+                    op_missing_min.add(op)
+                    cur["min_s"] = None
             if raw_count > 0 and op not in op_incomplete:
                 raw_sk = raw.get("sketch")
                 if not isinstance(raw_sk, Mapping):
@@ -1022,26 +1026,45 @@ def merge_metrics_summaries(summaries: Sequence[Mapping[str, Any]]) -> dict[str,
                 }
                 subphases[norm_key] = cur
             raw_count = _strict_nonneg_int(raw.get("count", 0), f"subphases[{norm_key}].count")
+            raw_ok = _strict_nonneg_int(raw.get("ok", 0), f"subphases[{norm_key}].ok")
+            raw_error = _strict_nonneg_int(raw.get("error", 0), f"subphases[{norm_key}].error")
+            if raw_error > raw_count:
+                raise ValueError(
+                    f"subphases[{norm_key}].error ({raw_error}) exceeds count ({raw_count})"
+                )
             cur["count"] += raw_count
-            cur["ok"] += _strict_nonneg_int(raw.get("ok", 0), f"subphases[{norm_key}].ok")
-            cur["error"] += _strict_nonneg_int(raw.get("error", 0), f"subphases[{norm_key}].error")
-            cur["sum_s"] += _strict_finite_nonneg_float(raw.get("sum_s", 0.0), f"subphases[{norm_key}].sum_s")
+            cur["ok"] += raw_ok
+            cur["error"] += raw_error
+            cur["sum_s"] += _strict_finite_nonneg_float(
+                raw.get("sum_s", 0.0), f"subphases[{norm_key}].sum_s"
+            )
+            if not math.isfinite(cur["sum_s"]):
+                raise ValueError(f"subphases[{norm_key}].sum_s overflowed to non-finite value")
             raw_max = raw.get("max_s")
             raw_min = raw.get("min_s")
             if raw_count > 0 and raw_max is None:
                 raise ValueError(f"subphases[{norm_key}] with count={raw_count} is missing max_s")
-            if raw_max is not None:
-                mx = _strict_finite_nonneg_float(raw_max, f"subphases[{norm_key}].max_s")
-                cur["max_s"] = mx if cur["max_s"] is None else max(cur["max_s"], mx)
-            if raw_min is not None:
-                mn = _strict_finite_nonneg_float(raw_min, f"subphases[{norm_key}].min_s")
-                if norm_key not in sub_missing_min:
-                    cur["min_s"] = mn if cur["min_s"] is None else min(cur["min_s"], mn)
-            elif raw_count > 0:
-                sub_missing_min.add(norm_key)
-                cur["min_s"] = None
-            if raw_min is not None and raw_max is not None and float(raw_min) > float(raw_max):
+            mx = (
+                _strict_finite_nonneg_float(raw_max, f"subphases[{norm_key}].max_s")
+                if raw_max is not None
+                else None
+            )
+            mn = (
+                _strict_finite_nonneg_float(raw_min, f"subphases[{norm_key}].min_s")
+                if raw_min is not None
+                else None
+            )
+            if mn is not None and mx is not None and mn > mx:
                 raise ValueError(f"subphases[{norm_key}] has min_s ({raw_min}) > max_s ({raw_max})")
+            if raw_count > 0:
+                if mx is not None:
+                    cur["max_s"] = mx if cur["max_s"] is None else max(cur["max_s"], mx)
+                if mn is not None:
+                    if norm_key not in sub_missing_min:
+                        cur["min_s"] = mn if cur["min_s"] is None else min(cur["min_s"], mn)
+                else:
+                    sub_missing_min.add(norm_key)
+                    cur["min_s"] = None
             if raw_count > 0 and norm_key not in sub_incomplete:
                 raw_sk = raw.get("sketch")
                 if not isinstance(raw_sk, Mapping):
@@ -1139,12 +1162,22 @@ def write_metrics_summary(
         payload["worker_id"] = resolved_worker
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".metrics-summary-", suffix=".tmp", dir=target.parent)
+    tmp_name: str | None = None
+    fd: int | None = None
+    for _ in range(32):
+        candidate = str(target.parent / f".metrics-summary-{secrets.token_hex(8)}.tmp")
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            tmp_name = candidate
+            break
+        except FileExistsError:
+            continue
+    if fd is None or tmp_name is None:
+        raise RuntimeError(f"failed to allocate temporary summary file in {target.parent}")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2, sort_keys=True, allow_nan=False)
             f.write("\n")
-        os.chmod(tmp_name, _default_file_mode())
         os.replace(tmp_name, target)
     except BaseException:
         with contextlib.suppress(OSError):

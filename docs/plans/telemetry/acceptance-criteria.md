@@ -839,16 +839,20 @@ Conventions:
   `0o644 & ~umask`, rejects `worker_id` values containing `/`, `\`, `..`, or `os.sep` (`SL-22`), and
   `render_prometheus()` emits zero new series.
 - 28.2: In `ENV_BENCH_MODE=measure`, `Observer.run` calls `write_metrics_summary()` alongside
-  `flush_step_events()`, and `benchmarking/swebench/run_fleet_bench.py` binds `worker` in bench
-  context and writes `metrics-summary-<worker>.json` (or `metrics-summary.json` when no worker is
-  set) whenever `ENV_BENCH_METRICS_SUMMARY_PATH` is configured.
+  `flush_step_events()`, and `benchmarking/swebench/run_fleet_bench.py` resets recorded metrics per
+  run, binds `set_bench_context(worker=...)` from `--worker` (`get_bench_context()` does not read
+  `ENV_BENCH_WORKER`), and writes `metrics-summary-<worker>.json` (or `metrics-summary.json` when no
+  worker is set) whenever `ENV_BENCH_METRICS_SUMMARY_PATH` is configured (without calling
+  `enable_client_metrics()`).
 - 28.3: `swebench.LoadClientMetricsSummaries` scans `<dest>` (`metrics-summary.json`,
   `metrics-summary-*.json`) and `<dest>/metrics_summaries/*.json` with `os.ReadDir` (ignoring only
   `os.ErrNotExist`, skipping directories, and preserving literal `[` in paths), decodes strictly via
-  `schema.DecodeJSONStrict`, fails when `metrics-summary.json` coexists with worker files, and
-  rejects unsupported `schema_version`, duplicate non-empty `worker_id`, mismatched `run_id` (across
-  files and against `Report.RunID`), missing `max_s` when `count > 0`, non-finite values, and
-  malformed sketches.
+  `schema.DecodeJSONStrict`, fails when `metrics-summary.json` (at root or under
+  `metrics_summaries/`) coexists with worker files, and rejects unsupported `schema_version`,
+  duplicate non-empty `worker_id`, mismatched non-empty `run_id` (across files, events,
+  `measurements.json`, and `Report.RunID`), multi-run reports, missing `max_s` when `count > 0`,
+  `error > count`, reversed `min_s > max_s`, non-finite or overflowed values, and malformed
+  sketches.
 - 28.4: `MergeClientMetricsSummaries` and `merge_metrics_summaries` merge only sketches with
   matching `(alpha, min_value)` (relative tolerance `1e-12`), normalize sub-phase `(phase, source)`
   keys identically across Go and Python, drop the merged sketch when any contributing entry with
@@ -867,11 +871,14 @@ Conventions:
   `TestAC28LoadAndApplyClientMetricsSummaries`, `TestAC28LoadMetadataAndConflictErrors`,
   `TestAC28LoadDirectoryEdgeCasesAndIOErrors`, `TestAC28PartialSketchesAndPromCountGuard`,
   `TestAC28SubphaseNormalizationParity`, `TestAC28SuspendCheckpointMBSAndPreservedSlotWaitHeadline`,
+  `TestAC28MultiRunAndNumericGuardEdgeCases`,
   `TestAC28ReportPrefersClientMetricsSummaryQuantilesOverBuckets`,
-  `TestAC28BenchRunAppliesClientMetricsSummaries`, `test_ddsketch_quantiles_and_merge_ac28`,
+  `TestAC28BenchRunAppliesClientMetricsSummaries`, `TestAC28BenchReportRunIDEdgeCases`,
+  `TestAC28BenchRunIDEdgeCases`, `test_ddsketch_quantiles_and_merge_ac28`,
   `test_ddsketch_edge_cases_and_validation_ac28`,
   `test_observe_ignores_non_finite_and_writes_strict_json_ac28`,
   `test_write_metrics_summary_worker_id_traversal_and_mode_ac28`,
   `test_write_and_merge_metrics_summary_no_extra_prom_series_ac28`,
   `test_observer_run_writes_metrics_summary_ac28`,
-  `test_run_fleet_bench_writes_metrics_summary_ac28`.
+  `test_run_fleet_bench_writes_metrics_summary_ac28`,
+  `test_run_fleet_bench_summary_export_off_mode_and_error_cleanup_ac28`.

@@ -304,8 +304,12 @@ func (rep *Report) upsertStatPrimary(st Stat) {
 				st.SizeMBP50 = rep.Stats[i].SizeMBP50
 				st.SizeMBP95 = rep.Stats[i].SizeMBP95
 				st.SizeMBMax = rep.Stats[i].SizeMBMax
-				if st.Event == EventSuspend && st.SizeMBP50 > 0 && st.P50MS > 0 {
-					st.CheckpointMBS = round2(st.SizeMBP50 / (st.P50MS / 1000.0))
+				if st.Event == EventSuspend {
+					if st.SizeMBP50 > 0 && st.P50MS > 0 {
+						st.CheckpointMBS = round2(st.SizeMBP50 / (st.P50MS / 1000.0))
+					} else {
+						st.CheckpointMBS = 0
+					}
 				} else {
 					st.CheckpointMBS = rep.Stats[i].CheckpointMBS
 				}

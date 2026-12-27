@@ -156,10 +156,11 @@ func (s *DDSketch) Add(value float64, weight int64) {
 	if value < 0 {
 		value = 0
 	}
+	if weight > math.MaxInt64-s.Count() {
+		return
+	}
 	if value <= s.MinValue {
-		if weight <= math.MaxInt64-s.ZeroCount {
-			s.ZeroCount += weight
-		}
+		s.ZeroCount += weight
 		return
 	}
 	rawIdx := math.Ceil(math.Log(value) / logGamma)
@@ -171,9 +172,7 @@ func (s *DDSketch) Add(value float64, weight int64) {
 		s.Bins = make(map[string]int64)
 	}
 	key := strconv.Itoa(idx)
-	if weight <= math.MaxInt64-s.Bins[key] {
-		s.Bins[key] += weight
-	}
+	s.Bins[key] += weight
 }
 
 // Merge folds another DDSketch into s by bin-wise count addition. Both sketches
@@ -183,23 +182,15 @@ func (s *DDSketch) Merge(other *DDSketch) error {
 	if s == nil || other == nil {
 		return nil
 	}
+	if err := other.Validate(); err != nil {
+		return fmt.Errorf("source sketch invalid: %w", err)
+	}
 	if s.Alpha == 0 && s.MinValue == 0 && s.ZeroCount == 0 && len(s.Bins) == 0 {
-		if other.Alpha != 0 {
-			s.Alpha = other.Alpha
-		} else {
-			s.Alpha = defaultDDSketchAlpha
-		}
-		if other.MinValue != 0 {
-			s.MinValue = other.MinValue
-		} else {
-			s.MinValue = defaultDDSketchMinValue
-		}
+		s.Alpha = other.Alpha
+		s.MinValue = other.MinValue
 	}
 	if err := s.Validate(); err != nil {
 		return fmt.Errorf("destination sketch invalid: %w", err)
-	}
-	if err := other.Validate(); err != nil {
-		return fmt.Errorf("source sketch invalid: %w", err)
 	}
 	if !relClose(s.Alpha, other.Alpha) || !relClose(s.MinValue, other.MinValue) {
 		return fmt.Errorf(
@@ -359,17 +350,28 @@ type ClientMetricsSummary struct {
 	Subphases     map[string]ClientSubphaseSummary `json:"subphases,omitempty"`
 }
 
+func addIntChecked(label string, a, b int) (int, error) {
+	if b > 0 && a > math.MaxInt-b {
+		return 0, fmt.Errorf("%s overflows int (%d + %d)", label, a, b)
+	}
+	return a + b, nil
+}
+
+func validateRoundedSeconds(label string, v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return fmt.Errorf("%s must be finite and >= 0, got %v", label, v)
+	}
+	if math.IsInf(round2(v*1000.0), 0) {
+		return fmt.Errorf("%s*1000 rounded overflows float64: %v", label, v)
+	}
+	return nil
+}
+
 func validateSecondsPtr(label string, v *float64) error {
 	if v == nil {
 		return nil
 	}
-	if math.IsNaN(*v) || math.IsInf(*v, 0) || *v < 0 {
-		return fmt.Errorf("%s must be finite and >= 0, got %v", label, *v)
-	}
-	if math.IsInf(*v*1000.0, 0) {
-		return fmt.Errorf("%s*1000 overflows float64: %v", label, *v)
-	}
-	return nil
+	return validateRoundedSeconds(label, *v)
 }
 
 func validateSummaryNumericFields(
@@ -382,8 +384,11 @@ func validateSummaryNumericFields(
 	if count < 0 || okCnt < 0 || errCnt < 0 || cancelCnt < 0 {
 		return fmt.Errorf("%s has negative count", prefix)
 	}
-	if math.IsNaN(sumS) || math.IsInf(sumS, 0) || sumS < 0 || math.IsInf(sumS*1000.0, 0) {
-		return fmt.Errorf("%s.sum_s must be finite and >= 0 (with sum_s*1000 finite), got %v", prefix, sumS)
+	if errCnt > count {
+		return fmt.Errorf("%s.error (%d) exceeds count (%d)", prefix, errCnt, count)
+	}
+	if err := validateRoundedSeconds(prefix+".sum_s", sumS); err != nil {
+		return err
 	}
 	if count > 0 && maxS == nil {
 		return fmt.Errorf("%s.max_s is required when count > 0", prefix)
@@ -402,6 +407,9 @@ func validateSummaryNumericFields(
 		if err := validateSecondsPtr(prefix+"."+pair.name, pair.val); err != nil {
 			return err
 		}
+	}
+	if minS != nil && maxS != nil && *minS > *maxS {
+		return fmt.Errorf("%s has reversed bounds: min_s=%g > max_s=%g", prefix, *minS, *maxS)
 	}
 	if sketch != nil {
 		if err := sketch.Validate(); err != nil {
@@ -517,30 +525,41 @@ func MergeClientMetricsSummaries(summaries ...*ClientMetricsSummary) (*ClientMet
 		for _, op := range opKeys {
 			cur := s.Ops[op]
 			dst := merged.Ops[op]
-			dst.Count += cur.Count
-			dst.OK += cur.OK
-			dst.Error += cur.Error
-			dst.Cancelled += cur.Cancelled
+			var err error
+			if dst.Count, err = addIntChecked("ops."+op+".count", dst.Count, cur.Count); err != nil {
+				return nil, err
+			}
+			if dst.OK, err = addIntChecked("ops."+op+".ok", dst.OK, cur.OK); err != nil {
+				return nil, err
+			}
+			if dst.Error, err = addIntChecked("ops."+op+".error", dst.Error, cur.Error); err != nil {
+				return nil, err
+			}
+			if dst.Cancelled, err = addIntChecked("ops."+op+".cancelled", dst.Cancelled, cur.Cancelled); err != nil {
+				return nil, err
+			}
 			dst.SumS += cur.SumS
-			if cur.MinS != nil && cur.MaxS != nil && *cur.MinS > *cur.MaxS {
-				return nil, fmt.Errorf("op %q has reversed bounds: min_s=%g > max_s=%g", op, *cur.MinS, *cur.MaxS)
+			if err := validateRoundedSeconds("ops."+op+".sum_s", dst.SumS); err != nil {
+				return nil, err
 			}
-			if cur.MaxS != nil {
-				v := *cur.MaxS
-				if dst.MaxS == nil || v > *dst.MaxS {
-					dst.MaxS = &v
-				}
-			}
-			if cur.MinS != nil {
-				if !opMissingMin[op] {
-					v := *cur.MinS
-					if dst.MinS == nil || v < *dst.MinS {
-						dst.MinS = &v
+			if cur.Count > 0 {
+				if cur.MaxS != nil {
+					v := *cur.MaxS
+					if dst.MaxS == nil || v > *dst.MaxS {
+						dst.MaxS = &v
 					}
 				}
-			} else if cur.Count > 0 {
-				opMissingMin[op] = true
-				dst.MinS = nil
+				if cur.MinS != nil {
+					if !opMissingMin[op] {
+						v := *cur.MinS
+						if dst.MinS == nil || v < *dst.MinS {
+							dst.MinS = &v
+						}
+					}
+				} else {
+					opMissingMin[op] = true
+					dst.MinS = nil
+				}
 			}
 			if cur.Count > 0 && !opIncomplete[op] {
 				if cur.Sketch == nil || cur.Sketch.Count() != int64(cur.Count) {
@@ -570,29 +589,38 @@ func MergeClientMetricsSummaries(summaries ...*ClientMetricsSummary) (*ClientMet
 			dst := merged.Subphases[normKey]
 			dst.Phase = phase
 			dst.Source = src
-			dst.Count += cur.Count
-			dst.OK += cur.OK
-			dst.Error += cur.Error
+			var err error
+			if dst.Count, err = addIntChecked("subphases."+normKey+".count", dst.Count, cur.Count); err != nil {
+				return nil, err
+			}
+			if dst.OK, err = addIntChecked("subphases."+normKey+".ok", dst.OK, cur.OK); err != nil {
+				return nil, err
+			}
+			if dst.Error, err = addIntChecked("subphases."+normKey+".error", dst.Error, cur.Error); err != nil {
+				return nil, err
+			}
 			dst.SumS += cur.SumS
-			if cur.MinS != nil && cur.MaxS != nil && *cur.MinS > *cur.MaxS {
-				return nil, fmt.Errorf("subphase %q has reversed bounds: min_s=%g > max_s=%g", normKey, *cur.MinS, *cur.MaxS)
+			if err := validateRoundedSeconds("subphases."+normKey+".sum_s", dst.SumS); err != nil {
+				return nil, err
 			}
-			if cur.MaxS != nil {
-				v := *cur.MaxS
-				if dst.MaxS == nil || v > *dst.MaxS {
-					dst.MaxS = &v
-				}
-			}
-			if cur.MinS != nil {
-				if !subMissingMin[normKey] {
-					v := *cur.MinS
-					if dst.MinS == nil || v < *dst.MinS {
-						dst.MinS = &v
+			if cur.Count > 0 {
+				if cur.MaxS != nil {
+					v := *cur.MaxS
+					if dst.MaxS == nil || v > *dst.MaxS {
+						dst.MaxS = &v
 					}
 				}
-			} else if cur.Count > 0 {
-				subMissingMin[normKey] = true
-				dst.MinS = nil
+				if cur.MinS != nil {
+					if !subMissingMin[normKey] {
+						v := *cur.MinS
+						if dst.MinS == nil || v < *dst.MinS {
+							dst.MinS = &v
+						}
+					}
+				} else {
+					subMissingMin[normKey] = true
+					dst.MinS = nil
+				}
 			}
 			if cur.Count > 0 && !subIncomplete[normKey] {
 				if cur.Sketch == nil || cur.Sketch.Count() != int64(cur.Count) {
@@ -675,6 +703,7 @@ func LoadClientMetricsSummaries(destDir string) (*ClientMetricsSummary, error) {
 	}
 
 	subDir := filepath.Join(destDir, "metrics_summaries")
+	var subSinglePath string
 	subEntries, subErr := os.ReadDir(subDir)
 	if subErr != nil {
 		if !errors.Is(subErr, os.ErrNotExist) {
@@ -694,10 +723,29 @@ func LoadClientMetricsSummaries(destDir string) (*ClientMetricsSummary, error) {
 			if info.IsDir() {
 				continue
 			}
-			workerPaths = append(workerPaths, fullPath)
+			if name == "metrics-summary.json" {
+				subSinglePath = fullPath
+			} else {
+				workerPaths = append(workerPaths, fullPath)
+			}
 		}
 	}
 
+	if singlePath != "" && subSinglePath != "" {
+		return nil, fmt.Errorf(
+			"ambiguous client metrics summaries in %s: %s coexists with metrics_summaries/%s",
+			destDir, filepath.Base(singlePath), filepath.Base(subSinglePath),
+		)
+	}
+	if subSinglePath != "" {
+		if len(workerPaths) > 0 {
+			return nil, fmt.Errorf(
+				"ambiguous client metrics summaries in %s: metrics_summaries/%s coexists with %d worker summary file(s)",
+				destDir, filepath.Base(subSinglePath), len(workerPaths),
+			)
+		}
+		singlePath = subSinglePath
+	}
 	if singlePath != "" && len(workerPaths) > 0 {
 		return nil, fmt.Errorf(
 			"ambiguous client metrics summaries in %s: %s coexists with %d worker summary file(s)",
@@ -735,7 +783,7 @@ func sketchStatFromAgg(count, failed int, sumS float64, minS, maxS *float64, ske
 	if count <= 0 || sketch == nil || sketch.Count() != int64(count) {
 		return Stat{}, promHistogramDetail{}, false
 	}
-	if maxS == nil || math.IsNaN(*maxS) || math.IsInf(*maxS, 0) || math.IsInf(*maxS*1000.0, 0) {
+	if maxS == nil || validateRoundedSeconds("max_s", *maxS) != nil || validateRoundedSeconds("sum_s", sumS) != nil {
 		return Stat{}, promHistogramDetail{}, false
 	}
 	p50, ok50 := sketch.Quantile(0.50, minS, maxS)
@@ -775,9 +823,9 @@ func (s *ClientMetricsSummary) opStat(op string) (Stat, promHistogramDetail, boo
 	return sketchStatFromAgg(cur.Count, cur.Error, cur.SumS, cur.MinS, cur.MaxS, cur.Sketch)
 }
 
-func (s *ClientMetricsSummary) subphaseStat(phase, sourceFilter string) (Stat, promHistogramDetail, bool) {
+func (s *ClientMetricsSummary) subphaseStat(phase, sourceFilter string) (Stat, promHistogramDetail, bool, bool, error) {
 	if s == nil {
-		return Stat{}, promHistogramDetail{}, false
+		return Stat{}, promHistogramDetail{}, false, false, nil
 	}
 	keys := make([]string, 0, len(s.Subphases))
 	for k := range s.Subphases {
@@ -789,6 +837,7 @@ func (s *ClientMetricsSummary) subphaseStat(phase, sourceFilter string) (Stat, p
 	var sumS float64
 	var minS, maxS *float64
 	var missingMin bool
+	var present bool
 	var merged *DDSketch
 	for _, k := range keys {
 		cur := s.Subphases[k]
@@ -802,12 +851,21 @@ func (s *ClientMetricsSummary) subphaseStat(phase, sourceFilter string) (Stat, p
 		if cur.Count <= 0 {
 			continue
 		}
+		present = true
 		if cur.Sketch == nil || cur.Sketch.Count() != int64(cur.Count) {
-			return Stat{}, promHistogramDetail{}, false
+			return Stat{}, promHistogramDetail{}, false, true, nil
 		}
-		count += cur.Count
-		failed += cur.Error
+		var err error
+		if count, err = addIntChecked("subphase."+phase+".count", count, cur.Count); err != nil {
+			return Stat{}, promHistogramDetail{}, false, true, err
+		}
+		if failed, err = addIntChecked("subphase."+phase+".error", failed, cur.Error); err != nil {
+			return Stat{}, promHistogramDetail{}, false, true, err
+		}
 		sumS += cur.SumS
+		if err := validateRoundedSeconds("subphase."+phase+".sum_s", sumS); err != nil {
+			return Stat{}, promHistogramDetail{}, false, true, err
+		}
 		if cur.MaxS != nil {
 			v := *cur.MaxS
 			if maxS == nil || v > *maxS {
@@ -829,17 +887,18 @@ func (s *ClientMetricsSummary) subphaseStat(phase, sourceFilter string) (Stat, p
 			merged = &DDSketch{Alpha: cur.Sketch.Alpha, MinValue: cur.Sketch.MinValue}
 		}
 		if err := merged.Merge(cur.Sketch); err != nil {
-			return Stat{}, promHistogramDetail{}, false
+			return Stat{}, promHistogramDetail{}, false, true, fmt.Errorf("merging subphase %q sketch: %w", phase, err)
 		}
 	}
-	return sketchStatFromAgg(count, failed, sumS, minS, maxS, merged)
+	st, d, ok := sketchStatFromAgg(count, failed, sumS, minS, maxS, merged)
+	return st, d, ok, present, nil
 }
 
 // combinedSubphaseAndOpStat merges disjoint SandboxHandle subphase observations
 // and direct Env op observations (used for read_file and write_file).
-func (s *ClientMetricsSummary) combinedSubphaseAndOpStat(name string) (Stat, promHistogramDetail, bool) {
+func (s *ClientMetricsSummary) combinedSubphaseAndOpStat(name string) (Stat, promHistogramDetail, bool, error) {
 	if s == nil {
-		return Stat{}, promHistogramDetail{}, false
+		return Stat{}, promHistogramDetail{}, false, nil
 	}
 	keys := make([]string, 0, len(s.Subphases))
 	for k := range s.Subphases {
@@ -852,16 +911,24 @@ func (s *ClientMetricsSummary) combinedSubphaseAndOpStat(name string) (Stat, pro
 	var minS, maxS *float64
 	var missingMin bool
 	var merged *DDSketch
-	addEntry := func(cnt, errCnt int, sSum float64, eMin, eMax *float64, sk *DDSketch) bool {
+	addEntry := func(cnt, errCnt int, sSum float64, eMin, eMax *float64, sk *DDSketch) (bool, error) {
 		if cnt <= 0 {
-			return true
+			return true, nil
 		}
 		if sk == nil || sk.Count() != int64(cnt) {
-			return false
+			return false, nil
 		}
-		count += cnt
-		failed += errCnt
+		var err error
+		if count, err = addIntChecked(name+".count", count, cnt); err != nil {
+			return false, err
+		}
+		if failed, err = addIntChecked(name+".error", failed, errCnt); err != nil {
+			return false, err
+		}
 		sumS += sSum
+		if err := validateRoundedSeconds(name+".sum_s", sumS); err != nil {
+			return false, err
+		}
 		if eMax != nil {
 			v := *eMax
 			if maxS == nil || v > *maxS {
@@ -882,7 +949,10 @@ func (s *ClientMetricsSummary) combinedSubphaseAndOpStat(name string) (Stat, pro
 		if merged == nil {
 			merged = &DDSketch{Alpha: sk.Alpha, MinValue: sk.MinValue}
 		}
-		return merged.Merge(sk) == nil
+		if err := merged.Merge(sk); err != nil {
+			return false, fmt.Errorf("merging %q sketch: %w", name, err)
+		}
+		return true, nil
 	}
 
 	for _, k := range keys {
@@ -891,16 +961,25 @@ func (s *ClientMetricsSummary) combinedSubphaseAndOpStat(name string) (Stat, pro
 		if p != name {
 			continue
 		}
-		if !addEntry(cur.Count, cur.Error, cur.SumS, cur.MinS, cur.MaxS, cur.Sketch) {
-			return Stat{}, promHistogramDetail{}, false
+		ok, err := addEntry(cur.Count, cur.Error, cur.SumS, cur.MinS, cur.MaxS, cur.Sketch)
+		if err != nil {
+			return Stat{}, promHistogramDetail{}, false, err
+		}
+		if !ok {
+			return Stat{}, promHistogramDetail{}, false, nil
 		}
 	}
 	if opCur, ok := s.Ops[name]; ok {
-		if !addEntry(opCur.Count, opCur.Error, opCur.SumS, opCur.MinS, opCur.MaxS, opCur.Sketch) {
-			return Stat{}, promHistogramDetail{}, false
+		okAdd, err := addEntry(opCur.Count, opCur.Error, opCur.SumS, opCur.MinS, opCur.MaxS, opCur.Sketch)
+		if err != nil {
+			return Stat{}, promHistogramDetail{}, false, err
+		}
+		if !okAdd {
+			return Stat{}, promHistogramDetail{}, false, nil
 		}
 	}
-	return sketchStatFromAgg(count, failed, sumS, minS, maxS, merged)
+	st, d, ok := sketchStatFromAgg(count, failed, sumS, minS, maxS, merged)
+	return st, d, ok, nil
 }
 
 func (rep *Report) upsertStatClientSketch(st Stat) bool {
@@ -926,13 +1005,6 @@ func (rep *Report) upsertCustomMetricClientSketch(key string, ms schema.MetricSu
 	rep.CustomMetrics[key] = ms
 }
 
-// ApplyClientMetricsSummary upgrades report latency quantiles from
-// bucket-interpolated Prometheus histograms to approximate client-side DDSketch
-// quantiles loaded from metrics-summary*.json (AC-28, issue #22). Families
-// absent from summary, families with incomplete sketches, or families whose
-// summary count is lower than an existing Prometheus stat keep their existing
-// Prometheus or trace stats. Returns an error when summary.RunID disagrees with
-// rep.RunID.
 func (rep *Report) distinctRunIDList() []string {
 	seen := make(map[string]struct{})
 	if rep.RunID != "" {
@@ -956,6 +1028,14 @@ func (rep *Report) distinctRunIDList() []string {
 	return out
 }
 
+// ApplyClientMetricsSummary upgrades report latency quantiles from
+// bucket-interpolated Prometheus histograms to approximate client-side DDSketch
+// quantiles loaded from metrics-summary*.json (AC-28, issue #22). Families
+// absent from summary, families with incomplete sketches, or families whose
+// summary count is lower than an existing Prometheus stat keep their existing
+// Prometheus or trace stats. Returns an error when applied to a multi-run
+// report, when non-empty summary.RunID disagrees with the report's run_id, or
+// when cross-source sketches have incompatible parameters or overflow.
 func (rep *Report) ApplyClientMetricsSummary(summary *ClientMetricsSummary) error {
 	if rep == nil || summary == nil {
 		return nil
@@ -975,24 +1055,36 @@ func (rep *Report) ApplyClientMetricsSummary(summary *ClientMetricsSummary) erro
 		rep.CustomMetrics = make(map[string]schema.MetricSummary)
 	}
 
-	if sw, d, ok := summary.subphaseStat("slot_wait", ""); ok {
+	if sw, d, ok, _, err := summary.subphaseStat("slot_wait", ""); err != nil {
+		return err
+	} else if ok {
 		rep.upsertCustomMetricClientSketch("sdk_slot_wait_ms", statToMetricSummaryMS(sw, d))
 	}
-	if wc, d, ok := summary.subphaseStat("wire_claim", ""); ok {
+	if wc, d, ok, _, err := summary.subphaseStat("wire_claim", ""); err != nil {
+		return err
+	} else if ok {
 		rep.upsertCustomMetricClientSketch("wire_claim_to_ready_ms", statToMetricSummaryMS(wc, d))
 	}
-	if rf, d, ok := summary.subphaseStat("ready_to_first_command", ""); ok {
+	if rf, d, ok, _, err := summary.subphaseStat("ready_to_first_command", ""); err != nil {
+		return err
+	} else if ok {
 		rep.upsertCustomMetricClientSketch("ready_to_first_cmd_ms", statToMetricSummaryMS(rf, d))
 	}
 
-	if ttfi, _, ok := summary.subphaseStat("ttfi", ""); ok {
+	if ttfi, _, ok, present, err := summary.subphaseStat("ttfi", ""); err != nil {
+		return err
+	} else if ok {
 		ttfi.Event = EventTTFI
 		rep.upsertStatClientSketch(ttfi)
-	} else if ttfi, _, ok := summary.opStat("ttfi"); ok {
-		ttfi.Event = EventTTFI
-		rep.upsertStatClientSketch(ttfi)
+	} else if !present {
+		if ttfi, _, ok := summary.opStat("ttfi"); ok {
+			ttfi.Event = EventTTFI
+			rep.upsertStatClientSketch(ttfi)
+		}
 	}
-	if createSt, _, ok := summary.subphaseStat("wire_claim", "cold_create"); ok {
+	if createSt, _, ok, _, err := summary.subphaseStat("wire_claim", "cold_create"); err != nil {
+		return err
+	} else if ok {
 		createSt.Event = EventCreate
 		rep.upsertStatClientSketch(createSt)
 	}
@@ -1010,10 +1102,16 @@ func (rep *Report) ApplyClientMetricsSummary(summary *ClientMetricsSummary) erro
 					if wssMax == 0 {
 						wssMax = rep.Stats[i].SizeMBP50
 					}
-					rep.Stats[i].SizeMBP95 = wssMax
+					wssP95 := rep.HardwareCost.sandboxPodWSSP95MiB
+					if wssP95 == 0 {
+						wssP95 = wssMax
+					}
+					rep.Stats[i].SizeMBP95 = round2(wssP95)
 					rep.Stats[i].SizeMBMax = wssMax
 					if rep.Stats[i].P50MS > 0 {
 						rep.Stats[i].CheckpointMBS = round2(rep.Stats[i].SizeMBP50 / (rep.Stats[i].P50MS / 1000.0))
+					} else {
+						rep.Stats[i].CheckpointMBS = 0
 					}
 				}
 			}
@@ -1028,7 +1126,9 @@ func (rep *Report) ApplyClientMetricsSummary(summary *ClientMetricsSummary) erro
 		execSt.Name = "agent_exec"
 		rep.upsertStatClientSketch(execSt)
 	}
-	if gradeSt, _, ok := summary.subphaseStat("grade", ""); ok {
+	if gradeSt, _, ok, present, err := summary.subphaseStat("grade", ""); err != nil {
+		return err
+	} else if ok {
 		gradePhase := gradeSt
 		gradePhase.Event = EventPhase
 		gradePhase.Name = "grade"
@@ -1037,22 +1137,28 @@ func (rep *Report) ApplyClientMetricsSummary(summary *ClientMetricsSummary) erro
 		gradeStep.Event = EventStep
 		gradeStep.Name = "grade"
 		rep.upsertStatClientSketch(gradeStep)
-	} else if gradeSt, _, ok := summary.opStat("grade"); ok {
-		gradePhase := gradeSt
-		gradePhase.Event = EventPhase
-		gradePhase.Name = "grade"
-		rep.upsertStatClientSketch(gradePhase)
-		gradeStep := gradeSt
-		gradeStep.Event = EventStep
-		gradeStep.Name = "grade"
-		rep.upsertStatClientSketch(gradeStep)
+	} else if !present {
+		if gradeSt, _, ok := summary.opStat("grade"); ok {
+			gradePhase := gradeSt
+			gradePhase.Event = EventPhase
+			gradePhase.Name = "grade"
+			rep.upsertStatClientSketch(gradePhase)
+			gradeStep := gradeSt
+			gradeStep.Event = EventStep
+			gradeStep.Name = "grade"
+			rep.upsertStatClientSketch(gradeStep)
+		}
 	}
-	if rfSt, _, ok := summary.combinedSubphaseAndOpStat("read_file"); ok {
+	if rfSt, _, ok, err := summary.combinedSubphaseAndOpStat("read_file"); err != nil {
+		return err
+	} else if ok {
 		rfSt.Event = EventPhase
 		rfSt.Name = "read_file"
 		rep.upsertStatClientSketch(rfSt)
 	}
-	if wfSt, _, ok := summary.combinedSubphaseAndOpStat("write_file"); ok {
+	if wfSt, _, ok, err := summary.combinedSubphaseAndOpStat("write_file"); err != nil {
+		return err
+	} else if ok {
 		wfSt.Event = EventPhase
 		wfSt.Name = "write_file"
 		rep.upsertStatClientSketch(wfSt)

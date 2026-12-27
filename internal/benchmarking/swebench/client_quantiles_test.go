@@ -599,8 +599,8 @@ func TestAC28PartialSketchesAndPromCountGuard(t *testing.T) {
 			"ttfi:warm_pool":   {Phase: "ttfi", Source: "warm_pool", Count: 10, OK: 10, SumS: 1.0, MinS: f64ptr(0.1), MaxS: f64ptr(0.1), Sketch: nil},
 		},
 	}
-	if _, _, ok := partialSub.subphaseStat("ttfi", ""); ok {
-		t.Error("expected subphaseStat to skip when a matching subphase lacks a sketch")
+	if _, _, ok, present, err := partialSub.subphaseStat("ttfi", ""); err != nil || ok || !present {
+		t.Errorf("expected subphaseStat to skip incomplete subphase (ok=false, present=true, err=nil), got ok=%v present=%v err=%v", ok, present, err)
 	}
 
 	// 3. Surviving single worker (25 ops, 0 failed) must not overwrite a 100-op, 10-failed prom stat.
@@ -667,9 +667,9 @@ func TestAC28SubphaseNormalizationParity(t *testing.T) {
 		t.Errorf("unexpected ttfi:direct key in %v", merged.Subphases)
 	}
 	// subphaseStat must also resolve key when Phase is empty on unmerged summaries.
-	st, _, ok := s.subphaseStat("ttfi", "")
-	if !ok || st.Count != 10 {
-		t.Errorf("subphaseStat(ttfi) = (%+v, %v), want count=10", st, ok)
+	st, _, ok, _, err := s.subphaseStat("ttfi", "")
+	if err != nil || !ok || st.Count != 10 {
+		t.Errorf("subphaseStat(ttfi) = (%+v, ok=%v, err=%v), want count=10", st, ok, err)
 	}
 }
 
@@ -733,5 +733,225 @@ func TestAC28SuspendCheckpointMBSAndPreservedSlotWaitHeadline(t *testing.T) {
 	susp2, ok := rep2.StatFor(EventSuspend, "")
 	if !ok || susp2.SizeMBP50 != 256 || math.Abs(susp2.CheckpointMBS-512) > 10 {
 		t.Errorf("sketch-only suspend = %+v, want SizeMBP50=256 CheckpointMBS~512", susp2)
+	}
+
+	// 3. Sketch-only EventSuspend after AttachClusterTelemetry uses wss.P95 (not Max),
+	// and upgraded EventSuspend with P50MS == 0 clears stale CheckpointMBS.
+	rep3 := &Report{RunID: "r-susp"}
+	meas := &schema.Measurements{
+		SchemaVersion: schema.SchemaVersion,
+		RunID:         "r-susp",
+		ServerSummary: map[string]schema.MetricSummary{
+			"sandbox_pod_wss_mib": {Count: 10, P50: 256, P95: 280, Max: 1000},
+		},
+	}
+	rep3.AttachClusterTelemetry(nil, meas)
+	if err := rep3.ApplyClientMetricsSummary(summary); err != nil {
+		t.Fatalf("ApplyClientMetricsSummary(rep3): %v", err)
+	}
+	susp3, ok := rep3.StatFor(EventSuspend, "")
+	if !ok || susp3.SizeMBP50 != 256 || susp3.SizeMBP95 != 280 || susp3.SizeMBMax != 1000 {
+		t.Errorf("sketch-only suspend after AttachClusterTelemetry = %+v, want SizeMBP50=256 P95=280 Max=1000", susp3)
+	}
+
+	zeroSk := &DDSketch{}
+	zeroSk.Add(0, 10)
+	zeroSusp := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		RunID:         "r-susp",
+		Ops: map[string]ClientOpSummary{
+			"suspend": {Count: 10, OK: 10, SumS: 0, MinS: f64ptr(0), MaxS: f64ptr(0), Sketch: zeroSk},
+		},
+	}
+	rep4 := &Report{
+		RunID: "r-susp",
+		Stats: []Stat{
+			{Event: EventSuspend, Source: "prom", Count: 10, P50MS: 1000, SizeMBP50: 500, CheckpointMBS: 500},
+		},
+	}
+	if err := rep4.ApplyClientMetricsSummary(zeroSusp); err != nil {
+		t.Fatalf("ApplyClientMetricsSummary(rep4): %v", err)
+	}
+	if s4, ok := rep4.StatFor(EventSuspend, ""); !ok || s4.CheckpointMBS != 0 {
+		t.Errorf("expected P50MS=0 EventSuspend to clear stale CheckpointMBS, got %+v", s4)
+	}
+}
+
+// TestAC28MultiRunAndNumericGuardEdgeCases verifies AC-28.3, AC-28.4, and AC-28.5
+// numeric overflow, reversed-bound, count=0, cross-source alpha mismatch,
+// incomplete subphase fallback, write_file, and metrics_summaries/ coexistence guards.
+func TestAC28MultiRunAndNumericGuardEdgeCases(t *testing.T) {
+	// 1. DDSketch.Merge must validate source BEFORE mutating zero-value receiver,
+	// and Add must guard total-count overflow.
+	var dstZero DDSketch
+	if err := dstZero.Merge(&DDSketch{Alpha: -1, MinValue: 1e-9}); err == nil {
+		t.Fatal("expected Merge of invalid source into zero receiver to fail")
+	}
+	if dstZero.Alpha != 0 || dstZero.MinValue != 0 {
+		t.Fatalf("zero receiver mutated on invalid Merge: %+v", dstZero)
+	}
+	sat := &DDSketch{Alpha: 0.01, MinValue: 1e-9, ZeroCount: math.MaxInt64}
+	sat.Add(0.5, 1)
+	if err := sat.Validate(); err != nil {
+		t.Fatalf("Add broke total-count overflow invariant: %v", err)
+	}
+
+	// 2. Validate() rejects >=1.8e303, error > count, and min_s > max_s directly.
+	badOverflow := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		Ops: map[string]ClientOpSummary{
+			"exec": {Count: 1, OK: 1, SumS: 1, MaxS: f64ptr(1.8e303)},
+		},
+	}
+	if err := badOverflow.Validate(); err == nil {
+		t.Error("expected Validate to reject max_s=1.8e303 (round2 overflow)")
+	}
+	badErrCnt := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		Ops: map[string]ClientOpSummary{
+			"exec": {Count: 1, OK: 0, Error: 5, SumS: 1, MaxS: f64ptr(1)},
+		},
+	}
+	if err := badErrCnt.Validate(); err == nil {
+		t.Error("expected Validate to reject error > count")
+	}
+	badRev := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		Ops: map[string]ClientOpSummary{
+			"exec": {Count: 1, OK: 1, SumS: 1, MinS: f64ptr(5), MaxS: f64ptr(1)},
+		},
+	}
+	if err := badRev.Validate(); err == nil {
+		t.Error("expected Validate to reject min_s > max_s directly")
+	}
+
+	// 3. Merge rejects SumS overflow (2x 1e303) and int count overflow (MaxInt + 1),
+	// ignores count=0 min_s/max_s, clears partial min_s, and rejects non-nil sketch count mismatch.
+	sBig1 := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		Ops:           map[string]ClientOpSummary{"exec": {Count: 1, OK: 1, SumS: 1e303, MaxS: f64ptr(1)}},
+	}
+	sBig2 := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		Ops:           map[string]ClientOpSummary{"exec": {Count: 1, OK: 1, SumS: 1e303, MaxS: f64ptr(1)}},
+	}
+	if _, err := MergeClientMetricsSummaries(sBig1, sBig2); err == nil {
+		t.Error("expected Merge to reject SumS overflow (2x 1e303)")
+	}
+	sMaxInt := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		Ops:           map[string]ClientOpSummary{"exec": {Count: math.MaxInt, OK: math.MaxInt, SumS: 1, MaxS: f64ptr(1)}},
+	}
+	sOne := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		Ops:           map[string]ClientOpSummary{"exec": {Count: 1, OK: 1, SumS: 1, MaxS: f64ptr(1)}},
+	}
+	if _, err := MergeClientMetricsSummaries(sMaxInt, sOne); err == nil {
+		t.Error("expected Merge to reject int count overflow")
+	}
+
+	sk5 := &DDSketch{}
+	sk5.Add(0.5, 5)
+	sZero := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		Ops:           map[string]ClientOpSummary{"exec": {Count: 0, SumS: 0, MinS: f64ptr(0), MaxS: f64ptr(999)}},
+	}
+	sFive := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		Ops:           map[string]ClientOpSummary{"exec": {Count: 5, OK: 5, SumS: 2.5, MinS: f64ptr(0.5), MaxS: f64ptr(0.5), Sketch: sk5}},
+	}
+	mZero, err := MergeClientMetricsSummaries(sZero, sFive)
+	if err != nil {
+		t.Fatalf("Merge(count=0 + count=5): %v", err)
+	}
+	if mZero.Ops["exec"].MaxS == nil || *mZero.Ops["exec"].MaxS != 0.5 || mZero.Ops["exec"].MinS == nil || *mZero.Ops["exec"].MinS != 0.5 {
+		t.Fatalf("count=0 bounds polluted merge: %+v", mZero.Ops["exec"])
+	}
+
+	// Partial min_s clearing
+	sNoMin := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		Ops:           map[string]ClientOpSummary{"exec": {Count: 5, OK: 5, SumS: 2.5, MaxS: f64ptr(0.5), Sketch: sk5}},
+	}
+	mPartMin, err := MergeClientMetricsSummaries(sFive, sNoMin)
+	if err != nil {
+		t.Fatalf("Merge(partial min_s): %v", err)
+	}
+	if mPartMin.Ops["exec"].MinS != nil {
+		t.Fatalf("expected nil MinS when one contributor omits min_s, got %v", *mPartMin.Ops["exec"].MinS)
+	}
+
+	// Non-nil sketch with count mismatch dropped
+	skWrong := &DDSketch{}
+	skWrong.Add(0.5, 3)
+	sMismatch := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		Ops:           map[string]ClientOpSummary{"exec": {Count: 5, OK: 5, SumS: 2.5, MinS: f64ptr(0.5), MaxS: f64ptr(0.5), Sketch: skWrong}},
+	}
+	mMis, err := MergeClientMetricsSummaries(sMismatch)
+	if err != nil {
+		t.Fatalf("Merge(sketch count mismatch): %v", err)
+	}
+	if mMis.Ops["exec"].Sketch != nil || mMis.Ops["exec"].P95S != nil {
+		t.Fatalf("expected nil sketch/quantiles when sketch.Count() != count, got %+v", mMis.Ops["exec"])
+	}
+
+	// 4. Cross-source alpha mismatch in subphaseStat / combinedSubphaseAndOpStat returns error from ApplyClientMetricsSummary,
+	// incomplete ttfi/grade subphases do NOT fall back to ops, and write_file is upgraded.
+	skA := &DDSketch{Alpha: 0.01, MinValue: 1e-9}
+	skA.Add(0.4, 2)
+	skB := &DDSketch{Alpha: 0.02, MinValue: 1e-9}
+	skB.Add(0.4, 2)
+	alphaMis := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		Subphases: map[string]ClientSubphaseSummary{
+			"ttfi:cold_create": {Phase: "ttfi", Source: "cold_create", Count: 2, OK: 2, SumS: 0.8, MinS: f64ptr(0.4), MaxS: f64ptr(0.4), Sketch: skA},
+			"ttfi:warm_pool":   {Phase: "ttfi", Source: "warm_pool", Count: 2, OK: 2, SumS: 0.8, MinS: f64ptr(0.4), MaxS: f64ptr(0.4), Sketch: skB},
+		},
+	}
+	if err := (&Report{}).ApplyClientMetricsSummary(alphaMis); err == nil {
+		t.Error("expected ApplyClientMetricsSummary to fail loudly on cross-source alpha mismatch")
+	}
+
+	sk2 := &DDSketch{}
+	sk2.Add(0.1, 2)
+	incompNoFallback := &ClientMetricsSummary{
+		SchemaVersion: "v1",
+		Ops: map[string]ClientOpSummary{
+			"ttfi":       {Count: 2, OK: 2, SumS: 0.2, MinS: f64ptr(0.1), MaxS: f64ptr(0.1), Sketch: sk2},
+			"grade":      {Count: 2, OK: 2, SumS: 0.2, MinS: f64ptr(0.1), MaxS: f64ptr(0.1), Sketch: sk2},
+			"write_file": {Count: 2, OK: 2, SumS: 0.2, MinS: f64ptr(0.1), MaxS: f64ptr(0.1), Sketch: sk2},
+		},
+		Subphases: map[string]ClientSubphaseSummary{
+			"ttfi:cold_create":  {Phase: "ttfi", Source: "cold_create", Count: 100, OK: 100, SumS: 50, MaxS: f64ptr(1), Sketch: nil},
+			"grade:direct":      {Phase: "grade", Source: "direct", Count: 100, OK: 100, SumS: 50, MaxS: f64ptr(1), Sketch: nil},
+			"write_file:direct": {Phase: "write_file", Source: "direct", Count: 2, OK: 2, SumS: 0.2, MinS: f64ptr(0.1), MaxS: f64ptr(0.1), Sketch: sk2},
+		},
+	}
+	repNF := &Report{}
+	if err := repNF.ApplyClientMetricsSummary(incompNoFallback); err != nil {
+		t.Fatalf("ApplyClientMetricsSummary(incompNoFallback): %v", err)
+	}
+	if _, ok := repNF.StatFor(EventTTFI, ""); ok {
+		t.Error("incomplete ttfi subphase must NOT fall back to ops[ttfi]")
+	}
+	if _, ok := repNF.StatFor(EventPhase, "grade"); ok {
+		t.Error("incomplete grade subphase must NOT fall back to ops[grade]")
+	}
+	if wf, ok := repNF.StatFor(EventPhase, "write_file"); !ok || wf.Source != "client_sketch" || wf.Count != 4 {
+		t.Errorf("expected combined write_file count=4 client_sketch, got %+v ok=%v", wf, ok)
+	}
+
+	// 5. metrics_summaries/metrics-summary.json coexisting with worker files must fail loudly.
+	dirCo := t.TempDir()
+	subCo := filepath.Join(dirCo, "metrics_summaries")
+	if err := os.MkdirAll(subCo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawOK, _ := json.Marshal(sFive)
+	_ = os.WriteFile(filepath.Join(subCo, "metrics-summary.json"), rawOK, 0o644)
+	_ = os.WriteFile(filepath.Join(subCo, "metrics-summary-w0.json"), rawOK, 0o644)
+	if _, err := LoadClientMetricsSummaries(dirCo); err == nil {
+		t.Error("expected metrics_summaries/metrics-summary.json + worker file coexistence error")
 	}
 }

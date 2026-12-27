@@ -1182,3 +1182,107 @@ def test_run_fleet_bench_writes_metrics_summary_ac28(
     assert payload2["run_id"] == "py-ac28-2"
     assert payload2["ops"]["exec"]["count"] == payload["ops"]["exec"]["count"]
     client_metrics.reset_recorded_metrics()
+
+
+def test_run_fleet_bench_summary_export_off_mode_and_error_cleanup_ac28(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """AC-28.2: ENV_BENCH_MODE=off keeps _ENABLED False with no missing-extra warning,
+    whitespace --worker strips to fallback, and failing write_metrics_summary cleans up
+    and preserves any active body exception."""
+    import logging
+    import os
+
+    from ate_env_rl.telemetry import metrics as client_metrics
+    from ate_env_rl.telemetry import trace_recorder
+
+    client_metrics.reset_recorded_metrics()
+    summary_dir = tmp_path / "off_summaries"
+    summary_dir.mkdir()
+    monkeypatch.setenv("ENV_BENCH_MODE", "off")
+    monkeypatch.setenv("ENV_BENCH_METRICS_SUMMARY_PATH", str(summary_dir))
+    monkeypatch.setattr(client_metrics, "_ENABLED", False)
+
+    r2e_manifest = _write_r2e_manifest(tmp_path / "r2e-off.jsonl", count=1)
+    events_dir = tmp_path / "events_dir"
+
+    with caplog.at_level(logging.WARNING):
+        rc = rfb.run_benchmark(
+            [
+                "--backend=mock",
+                f"--dataset={r2e_manifest}",
+                "--trajectory=command-default",
+                "--run-id=py-ac28-off",
+                "--worker=   ",
+                "--mode=eval",
+                "--strategy=none",
+                "--tasks-per-image=1",
+                "--width=1",
+                f"--events-dir={events_dir}",
+            ],
+            custom_driver=_GradedMockDriver(),
+        )
+    assert rc == 0
+    assert client_metrics._ENABLED is False
+    assert not any("prometheus_client not installed" in rec.getMessage() for rec in caplog.records)
+    assert sorted(p.name for p in summary_dir.iterdir()) == ["metrics-summary-worker-0.json"]
+
+    # Standalone write_metrics_summary failure must still close recorder, clear bench context, and restore env.
+    trace_path = tmp_path / "err_trace.jsonl"
+    monkeypatch.delenv("ENV_BENCH_MODE", raising=False)
+    monkeypatch.delenv("ENV_BENCH_TRACE_PATH", raising=False)
+    monkeypatch.setattr(
+        client_metrics,
+        "write_metrics_summary",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    with pytest.raises(OSError, match="disk full"):
+        rfb.run_benchmark(
+            [
+                "--backend=mock",
+                f"--dataset={r2e_manifest}",
+                "--trajectory=command-default",
+                "--run-id=py-ac28-err1",
+                "--worker=w0",
+                "--mode=eval",
+                "--strategy=none",
+                "--tasks-per-image=1",
+                "--width=1",
+                "--enable-tracing",
+                f"--trace-out={trace_path}",
+                f"--out={tmp_path / 'err1.jsonl'}",
+            ],
+            custom_driver=_GradedMockDriver(),
+        )
+    assert trace_recorder.get_bench_context() == {}
+    assert "ENV_BENCH_MODE" not in os.environ
+    assert "ENV_BENCH_TRACE_PATH" not in os.environ
+
+    # Body RuntimeError + failing write_metrics_summary must preserve RuntimeError (not mask with OSError) and clean up.
+    monkeypatch.setattr(
+        rfb.EventRecorder,
+        "record",
+        lambda self, ev: (_ for _ in ()).throw(RuntimeError("body boom")),
+    )
+    with pytest.raises(RuntimeError, match="body boom"):
+        rfb.run_benchmark(
+            [
+                "--backend=mock",
+                f"--dataset={r2e_manifest}",
+                "--trajectory=command-default",
+                "--run-id=py-ac28-err2",
+                "--worker=w0",
+                "--mode=eval",
+                "--strategy=none",
+                "--tasks-per-image=1",
+                "--width=1",
+                "--enable-tracing",
+                f"--trace-out={tmp_path / 'err2_trace.jsonl'}",
+                f"--out={tmp_path / 'err2.jsonl'}",
+            ],
+            custom_driver=_GradedMockDriver(),
+        )
+    assert trace_recorder.get_bench_context() == {}
+    assert "ENV_BENCH_MODE" not in os.environ
+    assert "ENV_BENCH_TRACE_PATH" not in os.environ
+    client_metrics.reset_recorded_metrics()

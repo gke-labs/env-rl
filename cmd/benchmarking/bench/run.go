@@ -468,6 +468,22 @@ func executeScenarioRunWithSampler(
 	if clientSummary, cerr := swebench.LoadClientMetricsSummaries(outDir); cerr != nil {
 		return nil, fmt.Errorf("loading client metrics summary: %w", cerr)
 	} else if clientSummary != nil {
+		if runID != "" {
+			if rep.RunID != "" && rep.RunID != runID {
+				return nil, fmt.Errorf("applying client metrics summary: report run_id %q does not match run_id %q", rep.RunID, runID)
+			}
+			if clientSummary.RunID != "" && clientSummary.RunID != runID {
+				return nil, fmt.Errorf("applying client metrics summary: client summary run_id %q does not match run_id %q", clientSummary.RunID, runID)
+			}
+		}
+		if meas != nil && meas.RunID != "" {
+			if rep.RunID != "" && rep.RunID != meas.RunID {
+				return nil, fmt.Errorf("applying client metrics summary: report run_id %q does not match measurements run_id %q", rep.RunID, meas.RunID)
+			}
+			if clientSummary.RunID != "" && clientSummary.RunID != meas.RunID {
+				return nil, fmt.Errorf("applying client metrics summary: client summary run_id %q does not match measurements run_id %q", clientSummary.RunID, meas.RunID)
+			}
+		}
 		if aerr := rep.ApplyClientMetricsSummary(clientSummary); aerr != nil {
 			return nil, fmt.Errorf("applying client metrics summary: %w", aerr)
 		}

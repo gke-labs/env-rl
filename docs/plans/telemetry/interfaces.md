@@ -147,19 +147,25 @@ and an `ate_env_client_wake_seconds` histogram.
 
 `ate_env_rl.telemetry.metrics` also exports `CLIENT_FAULT_OPERATIONS`, `record_client_fault`,
 `fault_phase_scope`, `current_fault_phase`, `observe(op, seconds, status)`, `observe_subphase`,
-`timed(op)`, `render_prometheus()`, `get_recorded_summary()`, `reset_recorded_metrics()`,
-`flush_step_events(...)`, `DDSketch`,
+`timed(op)`, `render_prometheus()`, `get_recorded_summary(include_sketches=True)`,
+`reset_recorded_metrics()`, `flush_step_events(...)`, `DDSketch`,
 `write_metrics_summary(path=None, *, worker_id=None, run_id=None)`, and
 `merge_metrics_summaries(summaries)` (`DDSketch`, `write_metrics_summary`, and
 `merge_metrics_summaries` are re-exported from `ate_env_rl.telemetry`, `AC-28`). Per-family
 `DDSketch` digests cover the process lifetime (reset only by `reset_recorded_metrics()`), give
 approximate quantiles within relative error `alpha` (default `0.01`) with bin count bounded per
 latency range, and add zero Prometheus series. `Observer.run` calls `write_metrics_summary()` in
-`ENV_BENCH_MODE=measure`, and `run_fleet_bench.py` writes per-worker summaries when
-`ENV_BENCH_METRICS_SUMMARY_PATH` is set. Multi-worker merge (`LoadClientMetricsSummaries` in
-`bench report` and `bench run`) reads either one `metrics-summary.json` OR worker files
-(`metrics-summary-*.json` and `metrics_summaries/*.json`), failing if both coexist, if any non-empty
-`worker_id` duplicates, if `run_id` mismatches (across files or against `Report.RunID`), if
+`ENV_BENCH_MODE=measure`, and `run_fleet_bench.py` resets recorded metrics per run, binds
+`set_bench_context(worker=...)` from `--worker`, and writes per-worker summaries whenever
+`ENV_BENCH_METRICS_SUMMARY_PATH` is set (recording in-memory ops/subphases even outside
+`ENV_BENCH_MODE=measure`, while `Observer.run` and direct `Env`/`Client` stay gated;
+`get_bench_context()` does not read `ENV_BENCH_WORKER`). Multi-worker merge
+(`LoadClientMetricsSummaries` in `bench report` and `bench run`) reads either one
+`metrics-summary.json` OR worker files (`metrics-summary-*.json` and `metrics_summaries/*.json`),
+failing if merged and worker files coexist (including `metrics_summaries/metrics-summary.json`
+beside worker files), if any non-empty `worker_id` duplicates, if non-empty `run_id` mismatches
+(across files, events, `measurements.json`, or `Report.RunID`), if applied to a multi-run report
+(note `bench spinup`/`spindown`/`measure` default `-run-id` to `"rlb"`), if
 `schema_version != "v1"`, or if sketch `(alpha, min_value)` parameters differ. Families with missing
 or partial sketches are skipped, and `ApplyClientMetricsSummary` keeps an existing `source: prom`
 stat (or `CustomMetrics` entry) whenever the client summary count is lower.

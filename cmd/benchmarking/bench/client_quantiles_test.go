@@ -255,6 +255,13 @@ func TestAC28BenchRunAppliesClientMetricsSummaries(t *testing.T) {
 	if !ok || pExec.Source != "client_sketch" || math.Abs(pExec.P99MS-4500) > 50 {
 		t.Fatalf("persisted report.json agent_exec = %+v ok=%v, want client_sketch P99MS~4500", pExec, ok)
 	}
+	mdBytes, err := os.ReadFile(filepath.Join(outDir, "report.md"))
+	if err != nil {
+		t.Fatalf("reading bench run report.md: %v", err)
+	}
+	if !strings.Contains(string(mdBytes), "4500.0") {
+		t.Errorf("expected bench run report.md to include 4500.0 ms exec p99, got:\n%s", string(mdBytes))
+	}
 }
 
 func TestAC28BenchReportRejectsMeasurementsVsClientSummaryRunMismatch(t *testing.T) {
@@ -408,6 +415,87 @@ func TestAC28BenchReportRunIDEdgeCases(t *testing.T) {
 		}
 		if !strings.Contains(errBuf.String(), "run_id") {
 			t.Fatalf("expected run_id mismatch error, got stderr=%q", errBuf.String())
+		}
+	})
+}
+
+func TestAC28BenchRunIDEdgeCases(t *testing.T) {
+	var sk swebench.DDSketch
+	sk.Add(1.2, 1)
+	writeSummary := func(dir, sumRunID string) {
+		b, err := json.Marshal(map[string]any{
+			"schema_version": "v1",
+			"run_id":         sumRunID,
+			"worker_id":      "w0",
+			"ops": map[string]any{
+				"exec": map[string]any{
+					"count":  1,
+					"ok":     1,
+					"sum_s":  1.2,
+					"min_s":  1.2,
+					"max_s":  1.2,
+					"sketch": &sk,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "metrics-summary-w0.json"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseScen := func() *schema.Scenario {
+		return &schema.Scenario{
+			SchemaVersion: schema.SchemaVersion,
+			Name:          "ac28-run-id-edge",
+			Footing:       "cold",
+			Seed:          1,
+			SUT: schema.SUTSpec{
+				Backend: "substrate",
+				Access:  "ate-env-api",
+				Substrate: &schema.SubstrateSUTSpec{
+					Atespace:     "ate-env",
+					BaseTemplate: "default-template",
+				},
+			},
+			Jobs: []schema.JobSpec{
+				{
+					Name:        "sim",
+					Mode:        schema.JobModeClosedLoop,
+					Steps:       1,
+					BatchSize:   1,
+					Concurrency: 1,
+					StepPauseMS: 1,
+					ParkPolicy:  schema.ParkDelete,
+					Instances:   1,
+				},
+			},
+		}
+	}
+
+	// (i) Existing measurements.json with different run_id must be rejected by bench run.
+	t.Run("measurements_run_id_mismatch_rejected", func(t *testing.T) {
+		outDir := t.TempDir()
+		measJSON := `{"schema_version":"v1","run_id":"other-meas","collected_at":"2026-12-26T00:01:00Z","start_ts":"2026-12-26T00:00:00Z","end_ts":"2026-12-26T00:01:00Z","custom_metrics":{"x":{"count":1,"p50":1}}}`
+		if err := os.WriteFile(filepath.Join(outDir, "measurements.json"), []byte(measJSON), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		writeSummary(outDir, "run-real")
+		if _, err := executeScenarioRun(context.Background(), baseScen(), nil, "", "run-real", "test-cluster", outDir); err == nil || !strings.Contains(err.Error(), "run_id") {
+			t.Fatalf("expected bench run to reject measurements run_id mismatch, got err=%v", err)
+		}
+	})
+
+	// (ii) Zero-event real job (TrainerCommand=["true"] writes 0 events so rep.RunID == "")
+	// with mismatched summary run_id must be rejected by bench run.
+	t.Run("zero_event_job_summary_mismatch_rejected", func(t *testing.T) {
+		outDir := t.TempDir()
+		writeSummary(outDir, "wrong-run")
+		scen := baseScen()
+		scen.Jobs[0].TrainerCommand = []string{"true"}
+		if _, err := executeScenarioRun(context.Background(), scen, nil, "", "run-real", "test-cluster", outDir); err == nil || !strings.Contains(err.Error(), "run_id") {
+			t.Fatalf("expected zero-event bench run to reject summary run_id mismatch, got err=%v", err)
 		}
 	})
 }

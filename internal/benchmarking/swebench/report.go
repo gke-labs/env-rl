@@ -261,6 +261,7 @@ type HardwareCostSummary struct {
 	SandboxPodCPUMaxMCores                float64 `json:"sandbox_pod_cpu_max_mcores,omitempty"`
 	SandboxPodWSSP50MiB                   float64 `json:"sandbox_pod_wss_p50_mib,omitempty"`
 	SandboxPodWSSMaxMiB                   float64 `json:"sandbox_pod_wss_max_mib,omitempty"`
+	sandboxPodWSSP95MiB                   float64
 	WorkerNodeHoursPerTask                float64 `json:"worker_node_hours_per_task,omitempty"`
 	SystemNodeHoursPerTask                float64 `json:"system_node_hours_per_task,omitempty"`
 	AcceleratorHoursPerTask               float64 `json:"accelerator_hours_per_task,omitempty"`
@@ -2464,16 +2465,17 @@ func (rep *Report) AttachClusterTelemetry(sys *schema.SystemDescription, meas *s
 		hc.ContainerRestarts = int(math.Max(ss["container_restarts"].P50, ss["container_restarts"].Max))
 
 		if wss, ok := ss["sandbox_pod_wss_mib"]; ok && wss.P50 > 0 {
+			p95 := wss.P90
+			if wss.P95 > 0 {
+				p95 = wss.P95
+			} else if p95 == 0 {
+				p95 = wss.Max
+			}
+			hc.sandboxPodWSSP95MiB = round2(p95)
 			for i := range rep.Stats {
 				if rep.Stats[i].Event == EventSuspend && rep.Stats[i].SizeMBP50 == 0 && rep.Stats[i].Count > 0 {
 					rep.Stats[i].SizeMBP50 = round2(wss.P50)
-					p95 := wss.P90
-					if wss.P95 > 0 {
-						p95 = wss.P95
-					} else if p95 == 0 {
-						p95 = wss.Max
-					}
-					rep.Stats[i].SizeMBP95 = round2(p95)
+					rep.Stats[i].SizeMBP95 = hc.sandboxPodWSSP95MiB
 					rep.Stats[i].SizeMBMax = round2(wss.Max)
 					if rep.Stats[i].P50MS > 0 {
 						rep.Stats[i].CheckpointMBS = round2(rep.Stats[i].SizeMBP50 / (rep.Stats[i].P50MS / 1000.0))

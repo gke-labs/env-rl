@@ -1328,14 +1328,13 @@ def run_benchmark(argv: list[str] | None = None, *, custom_driver: Any | None = 
 
     sdk, infra_error_cls, current_slot_wait_s = load_sdk()
     metrics_summary_configured = bool(os.environ.get("ENV_BENCH_METRICS_SUMMARY_PATH", "").strip())
-    effective_worker = args.worker or ("worker-0" if args.events_dir else "")
+    effective_worker = (args.worker or "").strip() or ("worker-0" if args.events_dir else "")
     trace_rec_mod = (
         _load_trace_recorder() if (tracing_enabled or metrics_summary_configured) else None
     )
     client_metrics_mod = _load_client_metrics() if metrics_summary_configured else None
     if client_metrics_mod is not None:
         client_metrics_mod.reset_recorded_metrics()
-        client_metrics_mod.enable_client_metrics()
     prev_bench_mode = os.environ.get("ENV_BENCH_MODE")
     prev_trace_path = os.environ.get("ENV_BENCH_TRACE_PATH")
     recorder: EventRecorder | None = None
@@ -1715,6 +1714,7 @@ def run_benchmark(argv: list[str] | None = None, *, custom_driver: Any | None = 
             })
 
     run_start = time.monotonic()
+    body_exc: BaseException | None = None
     try:
         if tracing_enabled and trace_out_path is not None:
             trace_out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1819,13 +1819,25 @@ def run_benchmark(argv: list[str] | None = None, *, custom_driver: Any | None = 
             "reused": ws_reused,
             "retired": retired_total,
         })
+    except BaseException as exc:
+        body_exc = exc
+        raise
     finally:
         try:
             if client_metrics_mod is not None:
-                client_metrics_mod.write_metrics_summary(
-                    worker_id=effective_worker or None,
-                    run_id=run_id,
-                )
+                try:
+                    client_metrics_mod.write_metrics_summary(
+                        worker_id=effective_worker or None,
+                        run_id=run_id,
+                    )
+                except Exception as export_exc:
+                    if body_exc is not None:
+                        print(
+                            f"warning: write_metrics_summary failed while unwinding error: {export_exc}",
+                            file=sys.stderr,
+                        )
+                    else:
+                        raise
         finally:
             if recorder is not None:
                 recorder.close()
