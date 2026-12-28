@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -419,55 +420,161 @@ func TestAE5RecreateGuardDeleteConflictRetriesAndFailedRepoOnMissingCM(t *testin
 		t.Fatalf("writer release after delete conflict = (%+v, ok=%v, err=%v), want cleared owner and preserved failedRepo", st, ok, err)
 	}
 
-	// Missing UID / ResourceVersion returns ErrInvalidRecord on Acquire and Release.
-	noMetaName := RecreateObjectName("default", "no-meta")
-	rawNoMeta, _ := json.Marshal(RecreateState{
-		RecreatingOwner: "w-nometa",
-		RecreatingUntil: now.Add(90 * time.Second),
-		Readers:         map[string]time.Time{"r-nometa": now.Add(90 * time.Second)},
-	})
-	maps.mu.Lock()
-	maps.objs[noMetaName] = &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      noMetaName,
-			Namespace: "ate-env",
-			Labels:    map[string]string{LabelRecreateGuard: "true"},
+	// Missing UID / ResourceVersion returns ErrInvalidRecord on Acquire and Release
+	// (including empty-after-release deleteGuardPreconditioned).
+	for _, tc := range []struct {
+		name          string
+		st            RecreateState
+		wantAcqReader bool
+		wantAcqWriter bool
+		wantRelReader bool
+		wantRelWriter bool
+	}{
+		{
+			name:          "no-meta-empty",
+			st:            RecreateState{},
+			wantAcqReader: true,
+			wantAcqWriter: true,
 		},
-		Data: map[string]string{dataRecreateState: string(rawNoMeta)},
-	}
-	maps.mu.Unlock()
-	if err := store.ReleaseRecreateReader(ctx, "default", "no-meta", "r-nometa", keep, now); !errors.Is(err, ErrInvalidRecord) {
-		t.Fatalf("ReleaseRecreateReader without UID/RV err = %v, want ErrInvalidRecord", err)
-	}
-	if err := store.ReleaseRecreateWriter(ctx, "default", "no-meta", "w-nometa", "", time.Time{}, keep, now); !errors.Is(err, ErrInvalidRecord) {
-		t.Fatalf("ReleaseRecreateWriter without UID/RV err = %v, want ErrInvalidRecord", err)
+		{
+			name:          "no-meta-both",
+			st:            RecreateState{RecreatingOwner: "w-nometa", RecreatingUntil: now.Add(90 * time.Second), Readers: map[string]time.Time{"r-nometa": now.Add(90 * time.Second)}},
+			wantRelReader: true,
+			wantRelWriter: true,
+		},
+		{
+			name:          "no-meta-reader-only",
+			st:            RecreateState{Readers: map[string]time.Time{"r-nometa": now.Add(90 * time.Second)}},
+			wantAcqReader: true,
+			wantRelReader: true,
+		},
+		{
+			name:          "no-meta-writer-only",
+			st:            RecreateState{RecreatingOwner: "w-nometa", RecreatingUntil: now.Add(90 * time.Second)},
+			wantRelWriter: true,
+		},
+	} {
+		cmName := RecreateObjectName("default", tc.name)
+		rawNoMeta, _ := json.Marshal(tc.st)
+		maps.mu.Lock()
+		maps.objs[cmName] = &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      cmName,
+				Namespace: "ate-env",
+				Labels:    map[string]string{LabelRecreateGuard: "true"},
+			},
+			Data: map[string]string{dataRecreateState: string(rawNoMeta)},
+		}
+		maps.mu.Unlock()
+		if tc.wantAcqReader {
+			if _, err := store.AcquireRecreateReader(ctx, "default", tc.name, "u1", "r-new", 90*time.Second, keep, now); !errors.Is(err, ErrInvalidRecord) {
+				t.Fatalf("%s AcquireRecreateReader without UID/RV err = %v, want ErrInvalidRecord", tc.name, err)
+			}
+		}
+		if tc.wantAcqWriter {
+			if _, err := store.AcquireRecreateWriter(ctx, "default", tc.name, "u1", "w-new", 90*time.Second, keep, now); !errors.Is(err, ErrInvalidRecord) {
+				t.Fatalf("%s AcquireRecreateWriter without UID/RV err = %v, want ErrInvalidRecord", tc.name, err)
+			}
+		}
+		if tc.wantRelReader {
+			if err := store.ReleaseRecreateReader(ctx, "default", tc.name, "r-nometa", keep, now); !errors.Is(err, ErrInvalidRecord) {
+				t.Fatalf("%s ReleaseRecreateReader without UID/RV err = %v, want ErrInvalidRecord", tc.name, err)
+			}
+		}
+		if tc.wantRelWriter {
+			if err := store.ReleaseRecreateWriter(ctx, "default", tc.name, "w-nometa", "", time.Time{}, keep, now); !errors.Is(err, ErrInvalidRecord) {
+				t.Fatalf("%s ReleaseRecreateWriter without UID/RV err = %v, want ErrInvalidRecord", tc.name, err)
+			}
+		}
 	}
 
-	// Crashed writer TTL expiry: a second writer takes over after RecreatingUntil.
+	// Crashed writer TTL expiry: a second writer takes over at exact 90s boundary.
 	if wres, err := store.AcquireRecreateWriter(ctx, "default", "crashed-w", "u1", "dead-owner", 90*time.Second, keep, now); err != nil || !wres.Acquired {
 		t.Fatalf("AcquireRecreateWriter dead-owner: res=%+v err=%v", wres, err)
 	}
-	if wres, err := store.AcquireRecreateWriter(ctx, "default", "crashed-w", "u1", "new-owner", 90*time.Second, keep, now.Add(91*time.Second)); err != nil || !wres.Acquired || wres.Busy {
-		t.Fatalf("AcquireRecreateWriter after crashed writer expiry = (%+v, err=%v), want Acquired=true", wres, err)
+	if wres, err := store.AcquireRecreateWriter(ctx, "default", "crashed-w", "u1", "new-owner", 90*time.Second, keep, now.Add(90*time.Second)); err != nil || !wres.Acquired || wres.Busy {
+		t.Fatalf("AcquireRecreateWriter at exact 90s expiry = (%+v, err=%v), want Acquired=true", wres, err)
 	}
 
-	// 256-reader cap returns ErrRecreateReadersFull on the 257th distinct reader.
-	capName := RecreateObjectName("default", "reader-cap")
-	fullReaders := make(map[string]time.Time, maxRecreateReaders)
-	for i := range maxRecreateReaders {
-		fullReaders[fmt.Sprintf("r-%03d", i)] = now.Add(90 * time.Second)
+	// AlreadyExists retry when ReleaseRecreateWriter creates a fresh failedRepo on a missing CM.
+	aeInjected := false
+	maps.onBeforeOp = func(verb, name string, objs map[string]*corev1.ConfigMap) error {
+		if verb == "create" && name == RecreateObjectName("default", "ae-fresh") && !aeInjected {
+			aeInjected = true
+			rawOther, _ := json.Marshal(RecreateState{
+				RecreatingOwner: "w-other",
+				RecreatingUntil: now.Add(90 * time.Second),
+			})
+			objs[name] = &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            name,
+					Namespace:       "ate-env",
+					UID:             "uid-ae",
+					ResourceVersion: "1",
+					Labels:          map[string]string{LabelRecreateGuard: "true"},
+				},
+				Data: map[string]string{dataRecreateState: string(rawOther)},
+			}
+			return apierrors.NewAlreadyExists(corev1.Resource("configmaps"), name)
+		}
+		return nil
 	}
-	rawFull, _ := json.Marshal(RecreateState{UID: "u1", Readers: fullReaders})
-	maps.seed(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      capName,
-			Namespace: "ate-env",
-			Labels:    map[string]string{LabelRecreateGuard: "true"},
-		},
-		Data: map[string]string{dataRecreateState: string(rawFull)},
-	})
+	if err := store.ReleaseRecreateWriter(ctx, "default", "ae-fresh", "w-missing", "gcr.io/proj/retry", now, keep, now); err != nil {
+		t.Fatalf("ReleaseRecreateWriter AlreadyExists retry: %v", err)
+	}
+	maps.onBeforeOp = nil
+	if !aeInjected {
+		t.Fatal("expected AlreadyExists to be injected")
+	}
+	st, ok, err = store.ReadRecreateState(ctx, "default", "ae-fresh")
+	if err != nil || !ok || st.RecreatingOwner != "w-other" || st.FailedRepos["gcr.io/proj/retry"].IsZero() {
+		t.Fatalf("state after AlreadyExists retry = (%+v, ok=%v, err=%v), want owner=w-other and failedRepo kept", st, ok, err)
+	}
+
+	// Older failedAt must not overwrite a newer failedAt for the same repo.
+	newerAt := now.Add(5 * time.Second)
+	if err := store.ReleaseRecreateWriter(ctx, "default", "ae-fresh", "w-other", "gcr.io/proj/retry", newerAt, keep, newerAt); err != nil {
+		t.Fatalf("ReleaseRecreateWriter newer failedAt: %v", err)
+	}
+	if err := store.ReleaseRecreateWriter(ctx, "default", "ae-fresh", "w-none", "gcr.io/proj/retry", now, keep, newerAt); err != nil {
+		t.Fatalf("ReleaseRecreateWriter older failedAt: %v", err)
+	}
+	st, ok, err = store.ReadRecreateState(ctx, "default", "ae-fresh")
+	if err != nil || !ok || !st.FailedRepos["gcr.io/proj/retry"].Equal(newerAt) {
+		t.Fatalf("failedAt after older write = %v, want %v (ok=%v err=%v)", st.FailedRepos["gcr.io/proj/retry"], newerAt, ok, err)
+	}
+
+	// Oversized failedRepo (>512 B) while holding the writer lock MUST clear RecreatingOwner
+	// before returning an error so the lock is not leaked for 90s.
+	if wres, err := store.AcquireRecreateWriter(ctx, "default", "big-repo", "u1", "w-big", 90*time.Second, keep, now); err != nil || !wres.Acquired {
+		t.Fatalf("AcquireRecreateWriter big-repo: res=%+v err=%v", wres, err)
+	}
+	oversized := strings.Repeat("a", maxRecreateFailedRepoLen+1)
+	if err := store.ReleaseRecreateWriter(ctx, "default", "big-repo", "w-big", oversized, now, keep, now); err == nil {
+		t.Fatal("ReleaseRecreateWriter oversized failedRepo err = nil, want error")
+	}
+	st, ok, err = store.ReadRecreateState(ctx, "default", "big-repo")
+	if err != nil || (ok && st.RecreatingOwner != "") {
+		t.Fatalf("state after oversized failedRepo = (%+v, ok=%v, err=%v), want RecreatingOwner cleared", st, ok, err)
+	}
+
+	// 256-reader cap via AcquireRecreateReader (real Create/Update path) returns
+	// ErrRecreateReadersFull on the 257th distinct reader.
+	for i := range maxRecreateReaders {
+		if rres, err := store.AcquireRecreateReader(ctx, "default", "reader-cap", "u1", fmt.Sprintf("r-%03d", i), 90*time.Second, keep, now); err != nil || rres.Recreating {
+			t.Fatalf("reader %d acquire: res=%+v err=%v", i, rres, err)
+		}
+	}
 	if _, err := store.AcquireRecreateReader(ctx, "default", "reader-cap", "u1", "r-overflow", 90*time.Second, keep, now); !errors.Is(err, ErrRecreateReadersFull) {
 		t.Fatalf("257th reader err = %v, want ErrRecreateReadersFull", err)
+	}
+	// Verify CAS backoff never exceeds recreateCASMaxBackoff (50ms).
+	for attempt := 1; attempt <= recreateCASTries; attempt++ {
+		for range 50 {
+			if d := recreateCASBackoffDelay(attempt); d > recreateCASMaxBackoff {
+				t.Fatalf("recreateCASBackoffDelay(%d) = %v, want <= %v", attempt, d, recreateCASMaxBackoff)
+			}
+		}
 	}
 }
 
@@ -475,6 +582,7 @@ func TestAE5RecreateGuardFailedRepoCapAndEmptyKeyPruning(t *testing.T) {
 	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
 	keep := 10 * time.Minute
 	st := RecreateState{
+		RecreatingUntil: now.Add(time.Minute), // orphan RecreatingUntil with empty owner
 		FailedRepos: map[string]time.Time{
 			"": now.Add(-time.Second),
 		},
@@ -483,11 +591,14 @@ func TestAE5RecreateGuardFailedRepoCapAndEmptyKeyPruning(t *testing.T) {
 		st.FailedRepos[fmt.Sprintf("gcr.io/p/repo-%03d", i)] = now.Add(-time.Duration(maxRecreateFailedRepos+5-i) * time.Second)
 	}
 	pruned := st.pruned(keep, now)
+	if !pruned.RecreatingUntil.IsZero() {
+		t.Fatalf("orphan RecreatingUntil survived pruning: %v", pruned.RecreatingUntil)
+	}
 	if _, hasEmpty := pruned.FailedRepos[""]; hasEmpty {
 		t.Fatal("empty key survived pruning")
 	}
-	if len(pruned.FailedRepos) != maxRecreateFailedRepos {
-		t.Fatalf("len(FailedRepos) = %d, want %d", len(pruned.FailedRepos), maxRecreateFailedRepos)
+	if len(pruned.FailedRepos) != 64 {
+		t.Fatalf("len(FailedRepos) = %d, want 64", len(pruned.FailedRepos))
 	}
 	// Oldest 5 (repo-000..repo-004) should have been evicted.
 	for i := range 5 {
@@ -518,8 +629,8 @@ func TestAE5RecreateGuardDecodeAndSweepSafety(t *testing.T) {
 		})
 	}
 
-	// 2. Dual-labeled guard carrying LabelAtespace or LabelTemplateAtespace is
-	// rejected by decodeRecreateState and skipped by SweepRecreateGuards.
+	// 2. Dual-labeled guard carrying LabelAtespace or LabelTemplateAtespace, and
+	// unlabeled guards are rejected by decodeRecreateState and skipped by SweepRecreateGuards.
 	dualEnvName := RecreateObjectName("default", "dual-env")
 	maps.seed(&corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -536,9 +647,37 @@ func TestAE5RecreateGuardDecodeAndSweepSafety(t *testing.T) {
 	if _, _, err := store.ReadRecreateState(ctx, "default", "dual-env"); !errors.Is(err, ErrInvalidRecord) {
 		t.Fatalf("ReadRecreateState on dual-labeled CM err = %v, want ErrInvalidRecord", err)
 	}
+	dualTmplName := RecreateObjectName("default", "dual-tmpl")
+	maps.seed(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      dualTmplName,
+			Namespace: "ate-env",
+			Labels: map[string]string{
+				LabelRecreateGuard:    "true",
+				LabelTemplateAtespace: "default",
+			},
+			CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+		},
+		Data: map[string]string{dataRecreateState: "{}"},
+	})
+	if _, _, err := store.ReadRecreateState(ctx, "default", "dual-tmpl"); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("ReadRecreateState on dual template-labeled CM err = %v, want ErrInvalidRecord", err)
+	}
+	unlabeledName := RecreateObjectName("default", "unlabeled-guard")
+	maps.seed(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              unlabeledName,
+			Namespace:         "ate-env",
+			CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+		},
+		Data: map[string]string{dataRecreateState: "{}"},
+	})
+	if _, _, err := store.ReadRecreateState(ctx, "default", "unlabeled-guard"); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatalf("ReadRecreateState on unlabeled guard err = %v, want ErrInvalidRecord", err)
+	}
 
-	// 3. Terminating / finalizer-bearing guard ConfigMap is rejected by Acquire
-	// and skipped by SweepRecreateGuards.
+	// 3. Terminating or finalizer-bearing guard ConfigMap (both together and standalone)
+	// is rejected by Acquire and skipped by SweepRecreateGuards.
 	termName := RecreateObjectName("default", "term-tmpl")
 	delTS := metav1.NewTime(now.Add(-time.Minute))
 	maps.seed(&corev1.ConfigMap{
@@ -552,8 +691,32 @@ func TestAE5RecreateGuardDecodeAndSweepSafety(t *testing.T) {
 		},
 		Data: map[string]string{dataRecreateState: "{}"},
 	})
-	if _, err := store.AcquireRecreateReader(ctx, "default", "term-tmpl", "u1", "r1", time.Minute, keep, now); !errors.Is(err, ErrInvalidRecord) {
-		t.Fatalf("AcquireRecreateReader on terminating CM err = %v, want ErrInvalidRecord", err)
+	delOnlyName := RecreateObjectName("default", "del-only")
+	maps.seed(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              delOnlyName,
+			Namespace:         "ate-env",
+			Labels:            map[string]string{LabelRecreateGuard: "true"},
+			DeletionTimestamp: &delTS,
+			CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+		},
+		Data: map[string]string{dataRecreateState: "{}"},
+	})
+	finOnlyName := RecreateObjectName("default", "fin-only")
+	maps.seed(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              finOnlyName,
+			Namespace:         "ate-env",
+			Labels:            map[string]string{LabelRecreateGuard: "true"},
+			Finalizers:        []string{"example.com/hold"},
+			CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+		},
+		Data: map[string]string{dataRecreateState: "{}"},
+	})
+	for _, tmpl := range []string{"term-tmpl", "del-only", "fin-only"} {
+		if _, err := store.AcquireRecreateReader(ctx, "default", tmpl, "u1", "r1", time.Minute, keep, now); !errors.Is(err, ErrInvalidRecord) {
+			t.Fatalf("AcquireRecreateReader on %s err = %v, want ErrInvalidRecord", tmpl, err)
+		}
 	}
 
 	// 4. Null JSON and owner-without-until are rejected by decodeRecreateState.
@@ -608,13 +771,18 @@ func TestAE5RecreateGuardDecodeAndSweepSafety(t *testing.T) {
 	if !errors.Is(sweepErr, ErrInvalidRecord) {
 		t.Fatalf("SweepRecreateGuards err = %v, want ErrInvalidRecord for deleted malformed guard", sweepErr)
 	}
-	for _, mustKeep := range []string{TemplateEpochName, "kube-root-ca.crt", "some-other-cm", dualEnvName, termName, zeroUntilName, skewKeepName} {
+	for _, mustKeep := range []string{TemplateEpochName, "kube-root-ca.crt", "some-other-cm", dualEnvName, dualTmplName, unlabeledName, termName, delOnlyName, finOnlyName, zeroUntilName, skewKeepName} {
 		if maps.get(mustKeep) == nil {
 			t.Fatalf("SweepRecreateGuards wrongly deleted %s", mustKeep)
 		}
 	}
 	if maps.get(nullName) != nil || maps.get(skewSweepName) != nil {
 		t.Fatalf("expected %s and %s to be deleted", nullName, skewSweepName)
+	}
+
+	// Sweep with math.MaxInt64 keepWindow must not overflow negative and delete skewKeepName.
+	if delMax, err := store.SweepRecreateGuards(ctx, math.MaxInt64, now); err != nil || delMax != 0 || maps.get(skewKeepName) == nil {
+		t.Fatalf("SweepRecreateGuards(MaxInt64) = (%d, %v), skewKeep present=%v, want (0, nil, true)", delMax, err, maps.get(skewKeepName) != nil)
 	}
 
 	// 6. Dual-labeled guard is excluded by envSelector / envAtespace and
@@ -699,4 +867,26 @@ func TestAE5RecreateGuardSweepPaginationAndCancel(t *testing.T) {
 		t.Fatalf("expected >= 2 paginated List calls, got %d", maps.verbs["list"]-listBefore)
 	}
 	assertOnlyAllowedVerbs(t, maps)
+
+	// Repeated Continue token stops with an error instead of looping until ctx expires.
+	repeatMaps := &repeatContinueConfigMaps{casConfigMaps: newCASConfigMaps()}
+	repeatStore := New(repeatMaps, "ate-env")
+	if _, err := repeatStore.SweepRecreateGuards(context.Background(), keep, now); err == nil || !strings.Contains(err.Error(), "repeated continue token") {
+		t.Fatalf("repeated continue token err = %v, want repeated continue token error", err)
+	}
+	if repeatMaps.listCalls > 3 {
+		t.Fatalf("repeated continue token made %d list calls, want <= 3", repeatMaps.listCalls)
+	}
+}
+
+type repeatContinueConfigMaps struct {
+	*casConfigMaps
+	listCalls int
+}
+
+func (m *repeatContinueConfigMaps) List(ctx context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error) {
+	m.listCalls++
+	return &corev1.ConfigMapList{
+		ListMeta: metav1.ListMeta{Continue: "stuck-token"},
+	}, nil
 }

@@ -610,22 +610,22 @@ the quota count drops once that cache expires.
 - **Kubernetes API rate limit:** Template store reads/writes and `AE-5` cross-replica recreate
   guards (even with `--template-gc-idle=0` whenever `--environment-store=configmaps` is enabled,
   coalesced per replica per pending/failed derived template) share `--environment-store-qps`
-  (default `50`) and `--environment-store-burst` (default `100`) with environment TTL renewals. With
-  `T = min(D, F)` and `G = min(T / 10, 1h)`, 5,000 active templates add up to 14 writes/s per
+  (default `50`) and `--environment-store-burst` (default `100`) with environment TTL renewals.
+  With `T = min(D, F)` and `G = min(T / 10, 1h)`, 5,000 active templates add up to 14 writes/s per
   replica at the default `F = 1h` (`G = 6m`), 42 writes/s at `F = 20m` (`G = 2m`), or 1.4 writes/s
   at `D = F = 24h` (`G = 1h`). Mark renewals cap at 25 concurrent marks per batch (at most 0.83
   writes/s mean per replica, sent as a burst of up to 25 concurrent writes every 30 s). Size
   `--environment-store-qps` and `--api-replicas` for the combined TTL, template-GC, and `AE-5` guard
   write load.
 - **Direct Substrate callers:** `bench`'s direct mode and other clients that create actors outside
-  `ate-env-api` do not write `last_used`. The sweep also checks `ListActors` only in each template's
-  own atespace, so a direct Substrate actor in another atespace referencing the template is not
-  seen. Do not enable the sweep on a cluster where direct callers use swept atespaces.
+  `ate-env-api` do not write `last_used`. The sweep also checks `ListActors` only in each
+  template's own atespace, so a direct Substrate actor in another atespace referencing the template
+  is not seen. Do not enable the sweep on a cluster where direct callers use swept atespaces.
 - **Refused deletes (`gc=failed`):** After 5 counted `FailedPrecondition` or 60 s
-  `DeleteActorTemplate` timeout failures (counting failures less than 15 s apart once on the clock
-  of the replica that records each failure, so with replica clocks up to 30 s apart two close
-  failures can count twice and failures up to 45 s apart can count once), the sweep marks the record
-  `gc=failed`, stops retrying, logs once, and increments
+  `DeleteActorTemplate` timeout failures (counting failures less than 15 s apart once on the clock of
+  the replica that records each failure, so with replica clocks up to 30 s apart two close failures
+  can count twice and failures up to 45 s apart can count once), the sweep
+  marks the record `gc=failed`, stops retrying, logs once, and increments
   `ate_env_api_template_gc_delete_failed_total{atespace}`. Uses of that template return
   `FailedPrecondition` until you remove the template (`kubectl-ate delete actor-template`) or its
   record (`kubectl -n <namespace> delete configmap ate-env-tmpl.<atespace>.<template>`).

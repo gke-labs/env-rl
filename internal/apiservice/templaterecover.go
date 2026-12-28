@@ -85,8 +85,8 @@ const (
 
 func errRecreateReaderFence(name string) error {
 	return status.Errorf(codes.DeadlineExceeded,
-		"derived template %q create exceeded the %s cross-replica recreate reader fence before CreateActor; retry",
-		name, recreateReaderLocalTTL)
+		"derived template %q create exceeded the cross-replica recreate reader fence (up to %s, %s to %s for coalesced readers) before CreateActor; retry",
+		name, recreateReaderLocalTTL, recreateReaderLocalTTL-recreateReaderRenewLead, recreateReaderLocalTTL)
 }
 
 // looksLikeDerivedTemplateName reports whether name ends with "-<12 lowercase hex>",
@@ -136,18 +136,20 @@ func templateCanFailGolden(tmpl *ateapipb.ActorTemplate) bool {
 	return golden.GetGoldenTag().GetName() == ""
 }
 
-// derivedTemplateMatchesName reports whether tmpl's first container image has
-// a sha256 digest whose ImageTemplateDigestLen prefix matches the suffix of
-// name.
+// derivedTemplateMatchesName reports whether name matches
+// ate.ImageTemplateName(base, firstContainerImage(tmpl)), ensuring both
+// DNS-1123 name validity and a matching 12-hex sha256 digest suffix.
 func derivedTemplateMatchesName(tmpl *ateapipb.ActorTemplate, name string) bool {
 	if tmpl == nil || !looksLikeDerivedTemplateName(name) {
 		return false
 	}
-	digest, err := ate.ImageDigest(firstContainerImage(tmpl))
-	if err != nil {
+	const suffixLen = 1 + ate.ImageTemplateDigestLen
+	if len(name) <= suffixLen {
 		return false
 	}
-	return len(name) > ate.ImageTemplateDigestLen && name[len(name)-ate.ImageTemplateDigestLen:] == digest[:ate.ImageTemplateDigestLen]
+	base := name[:len(name)-suffixLen]
+	want, err := ate.ImageTemplateName(base, firstContainerImage(tmpl))
+	return err == nil && want == name
 }
 
 func validateGuardAtespace(atespace string) error {
@@ -157,18 +159,27 @@ func validateGuardAtespace(atespace string) error {
 	return nil
 }
 
+// readerFlight represents one in-flight leader AcquireRecreateReader +
+// GetActorTemplate re-confirm on a replica lock. Each flight carries its own
+// outcome so concurrent generations cannot overwrite one another.
+type readerFlight struct {
+	done chan struct{}
+	err  error
+	recr bool
+}
+
 // acquireCrossReplicaReader registers (or coalesces onto) an active
 // cross-replica reader lease on a failed or pending derived template
 // (atespace, name) when s.Store != nil. Multiple concurrent callers on the
 // same replica share one refcounted, renewed reader token on lock so a burst
 // of creates costs O(1) Kubernetes writes instead of contending on CAS.
 //
-// If another replica holds an active recreate write lock, it returns (nil,
-// zero, true, nil) so the caller releases its local lock and waits. On the
-// first acquisition for a replica lease (or when uid changes), it re-confirms
-// that uid is still the live non-deleting template in Substrate so a recreate
-// that completed before registration cannot leave the caller creating an actor
-// on a stale or deleting template.
+// If another replica holds an active recreate write lock, it returns (cleanup,
+// zero, true, nil) so the caller releases its local lock, runs cleanup (when
+// non-nil), and waits. After every leader acquire or renewal CAS, it
+// re-confirms that uid is still the live non-deleting template in Substrate.
+// Any returned cleanup/release function must be called AFTER lock.mu.RUnlock()
+// so Kubernetes release RPCs never run while holding lock.mu.
 func (s *Server) acquireCrossReplicaReader(ctx context.Context, lock *imageTemplateLock, atespace, name, uid string) (release func(), readerDeadline time.Time, wait bool, err error) {
 	if s.Store == nil {
 		return func() {}, time.Time{}, false, nil
@@ -180,12 +191,34 @@ func (s *Server) acquireCrossReplicaReader(ctx context.Context, lock *imageTempl
 		return nil, time.Time{}, false, err
 	}
 	releaseToken := func(tok string) {
+		if tok == "" {
+			return
+		}
 		relCtx, cancelRel := context.WithTimeout(context.WithoutCancel(ctx), recreateReleaseTimeout)
 		defer cancelRel()
 		if relErr := s.Store.ReleaseRecreateReader(relCtx, atespace, name, tok, failedTemplateRecreateAfter, s.nowTime()); relErr != nil {
 			slog.WarnContext(ctx, "releasing cross-replica recreate reader failed",
 				slog.String("template", name), slog.String("uid", uid), slog.Any("err", relErr))
 		}
+	}
+	makeCleanup := func(tok string) func() {
+		if tok == "" {
+			return nil
+		}
+		var once sync.Once
+		return func() {
+			once.Do(func() { releaseToken(tok) })
+		}
+	}
+	takeOrphanLocked := func() string {
+		if lock.readerRefs == 0 && lock.readerWaiters == 0 && lock.readerFlight == nil && lock.readerToken != "" {
+			tok := lock.readerToken
+			lock.readerToken = ""
+			lock.readerUID = ""
+			lock.readerExpiry = time.Time{}
+			return tok
+		}
+		return ""
 	}
 	makeRelease := func(tok string) func() {
 		var once sync.Once
@@ -197,67 +230,61 @@ func (s *Server) acquireCrossReplicaReader(ctx context.Context, lock *imageTempl
 					return
 				}
 				lock.readerRefs--
-				if lock.readerRefs > 0 || lock.readerAcquiring || lock.readerWaiters > 0 {
-					// Keep token intact while other callers hold refs, are
-					// waiting to join this lease, or a leader is renewing it;
-					// the last holder/waiter/leader cleans up if refs reach 0.
-					lock.readerMu.Unlock()
-					return
-				}
-				lock.readerToken = ""
-				lock.readerUID = ""
-				lock.readerExpiry = time.Time{}
+				orphan := takeOrphanLocked()
 				lock.readerMu.Unlock()
-				releaseToken(tok)
+				releaseToken(orphan)
 			})
 		}
 	}
 
+	lock.readerMu.Lock()
 	for {
 		if cerr := callerContextErr(ctx); cerr != nil {
-			return nil, time.Time{}, false, cerr
+			orphan := takeOrphanLocked()
+			lock.readerMu.Unlock()
+			return makeCleanup(orphan), time.Time{}, false, cerr
 		}
-		lock.readerMu.Lock()
-		if lock.readerAcquiring {
-			done := lock.readerDone
+		if lock.readerFlight != nil {
+			flight := lock.readerFlight
 			lock.readerWaiters++
 			lock.readerMu.Unlock()
 			var canceledErr error
 			select {
 			case <-ctx.Done():
 				canceledErr = callerContextErr(ctx)
-			case <-done:
+			case <-flight.done:
 			}
-			var orphanTok string
 			lock.readerMu.Lock()
 			lock.readerWaiters--
+			if canceledErr == nil {
+				canceledErr = callerContextErr(ctx)
+			}
 			if canceledErr != nil {
-				if lock.readerRefs == 0 && lock.readerWaiters == 0 && !lock.readerAcquiring && lock.readerToken != "" {
-					orphanTok = lock.readerToken
-					lock.readerToken = ""
-					lock.readerUID = ""
-					lock.readerExpiry = time.Time{}
-				}
+				orphan := takeOrphanLocked()
 				lock.readerMu.Unlock()
-				if orphanTok != "" {
-					releaseToken(orphanTok)
-				}
-				return nil, time.Time{}, false, canceledErr
+				return makeCleanup(orphan), time.Time{}, false, canceledErr
 			}
-			if lock.readerLastRecr {
+			if flight.recr {
+				orphan := takeOrphanLocked()
 				lock.readerMu.Unlock()
-				return nil, time.Time{}, true, nil
+				return makeCleanup(orphan), time.Time{}, true, nil
 			}
-			if lock.readerLastErr != nil {
-				lerr := lock.readerLastErr
+			if flight.err != nil {
+				orphan := takeOrphanLocked()
 				lock.readerMu.Unlock()
-				return nil, time.Time{}, false, lerr
+				return makeCleanup(orphan), time.Time{}, false, flight.err
 			}
-			lock.readerMu.Unlock()
+			// Flight succeeded; stay under readerMu to join immediately.
+			if lock.readerToken != "" && lock.readerUID == uid && lock.readerExpiry.Sub(time.Now()) > recreateReaderRenewLead {
+				lock.readerRefs++
+				tok := lock.readerToken
+				exp := lock.readerExpiry
+				lock.readerMu.Unlock()
+				return makeRelease(tok), exp, false, nil
+			}
 			continue
 		}
-		nowMono := time.Now()
-		if lock.readerToken != "" && lock.readerUID == uid && lock.readerExpiry.Sub(nowMono) > recreateReaderRenewLead {
+		if lock.readerToken != "" && lock.readerUID == uid && lock.readerExpiry.Sub(time.Now()) > recreateReaderRenewLead {
 			lock.readerRefs++
 			tok := lock.readerToken
 			exp := lock.readerExpiry
@@ -266,38 +293,58 @@ func (s *Server) acquireCrossReplicaReader(ctx context.Context, lock *imageTempl
 		}
 
 		// Become the single leader to acquire or renew the replica's reader token.
-		prevRefs := lock.readerRefs
+		hadToken := lock.readerToken != ""
 		tok := lock.readerToken
 		if tok == "" {
 			tok = newRecreateToken()
 		}
-		lock.readerAcquiring = true
-		done := make(chan struct{})
-		lock.readerDone = done
-		lock.readerLastErr = nil
-		lock.readerLastRecr = false
+		flight := &readerFlight{done: make(chan struct{})}
+		lock.readerFlight = flight
 		lock.readerMu.Unlock()
 
-		finishLeader := func(rerr error, recr bool, releaseIfZero bool) {
-			var orphanTok string
+		var (
+			flightDone bool
+			cleanupTok string
+		)
+		finishLeader := func(rerr error, recr bool, committed bool) {
+			if flightDone {
+				return
+			}
+			flightDone = true
 			lock.readerMu.Lock()
-			lock.readerAcquiring = false
-			lock.readerLastErr = rerr
-			lock.readerLastRecr = recr
-			if lock.readerRefs == 0 && lock.readerToken == tok {
-				lock.readerToken = ""
+			flight.err = rerr
+			flight.recr = recr
+			if lock.readerFlight == flight {
+				lock.readerFlight = nil
+			}
+			if recr {
+				// Prevent stale-UID fast-path joins even while existing refs drain.
 				lock.readerUID = ""
-				lock.readerExpiry = time.Time{}
-				if releaseIfZero {
-					orphanTok = tok
+			}
+			if lock.readerRefs == 0 && lock.readerWaiters == 0 {
+				if lock.readerToken == tok {
+					lock.readerToken = ""
+					lock.readerUID = ""
+					lock.readerExpiry = time.Time{}
+				}
+				if hadToken || committed {
+					cleanupTok = tok
+				}
+			} else if !hadToken && committed {
+				// Fresh token committed on server before failure/cancel while waiters exist:
+				// store it so the last exiting waiter releases it if refs stay 0.
+				if lock.readerToken == "" {
+					lock.readerToken = tok
 				}
 			}
-			close(done)
+			close(flight.done)
 			lock.readerMu.Unlock()
-			if orphanTok != "" {
-				releaseToken(orphanTok)
-			}
 		}
+		defer func() {
+			if !flightDone {
+				finishLeader(status.Errorf(codes.Internal, "cross-replica reader acquisition panicked for derived template %q", name), false, false)
+			}
+		}()
 
 		acquireStart := time.Now()
 		rctx, cancelR := context.WithTimeout(ctx, storeWriteTimeout)
@@ -305,79 +352,124 @@ func (s *Server) acquireCrossReplicaReader(ctx context.Context, lock *imageTempl
 		cancelR()
 		if rerr != nil {
 			if cerr := callerContextErr(ctx); cerr != nil {
-				finishLeader(nil, false, prevRefs > 0)
-				return nil, time.Time{}, false, cerr
+				finishLeader(nil, false, false)
+				return makeCleanup(cleanupTok), time.Time{}, false, cerr
 			}
-			mapped := status.Errorf(codes.Unavailable, "acquiring cross-replica guard for derived template %q: %v", name, rerr)
-			finishLeader(mapped, false, prevRefs > 0)
-			return nil, time.Time{}, false, mapped
+			slog.WarnContext(ctx, "acquiring cross-replica recreate guard failed",
+				slog.String("template", name), slog.String("uid", uid), slog.Any("err", rerr))
+			mapped := status.Errorf(codes.Unavailable, "acquiring cross-replica guard for derived template %q failed; try again", name)
+			finishLeader(mapped, false, false)
+			return makeCleanup(cleanupTok), time.Time{}, false, mapped
 		}
 		if rres.Recreating {
 			finishLeader(nil, true, false)
-			return nil, time.Time{}, true, nil
-		}
-
-		releaseFresh := func() {
-			if prevRefs > 0 {
-				return
-			}
-			releaseToken(tok)
+			return makeCleanup(cleanupTok), time.Time{}, true, nil
 		}
 
 		// Always re-confirm that our UID is still the live non-deleting
 		// template after every leader acquire or renewal CAS (a stalled CAS
 		// that finishes past the prior lease's expiry can land after another
 		// replica replaced the template).
-		gctx, cancelG := context.WithTimeout(ctx, storeWriteTimeout)
+		reconfirmDL := time.Now().Add(storeWriteTimeout)
+		gctx, cancelG := context.WithDeadline(ctx, reconfirmDL)
 		cur, gerr := s.client.GetActorTemplate(gctx, atespace, name)
 		gctxErr := gctx.Err()
 		cancelG()
 		if gerr != nil {
-			releaseFresh()
 			if cerr := callerContextErr(ctx); cerr != nil {
-				finishLeader(nil, false, prevRefs > 0)
-				return nil, time.Time{}, false, cerr
+				finishLeader(nil, false, true)
+				return makeCleanup(cleanupTok), time.Time{}, false, cerr
 			}
 			if errors.Is(gerr, ate.ErrNotFound) {
-				finishLeader(nil, true, prevRefs > 0)
-				return nil, time.Time{}, true, nil
+				finishLeader(nil, true, true)
+				return makeCleanup(cleanupTok), time.Time{}, true, nil
 			}
-			var mapped error
-			if gctxErr == context.DeadlineExceeded {
-				mapped = status.Errorf(codes.Unavailable, "re-confirming derived template %q after acquiring cross-replica guard timed out: %v", name, gerr)
-			} else {
-				mapped = toGRPCError(gerr)
+			gMapped := toGRPCError(gerr)
+			if deadlineEndedCall(gerr, gMapped, gctxErr, reconfirmDL) {
+				slog.WarnContext(ctx, "re-confirming derived template after acquiring cross-replica guard timed out",
+					slog.String("template", name), slog.String("uid", uid), slog.Any("err", gerr))
+				gMapped = status.Errorf(codes.Unavailable, "re-confirming derived template %q after acquiring cross-replica guard timed out; try again", name)
 			}
-			finishLeader(mapped, false, prevRefs > 0)
-			return nil, time.Time{}, false, mapped
+			finishLeader(gMapped, false, true)
+			return makeCleanup(cleanupTok), time.Time{}, false, gMapped
 		}
 		if cur.GetMetadata().GetUid() != uid || templateDeleting(cur) {
-			releaseFresh()
-			finishLeader(nil, true, prevRefs > 0)
-			return nil, time.Time{}, true, nil
+			finishLeader(nil, true, true)
+			return makeCleanup(cleanupTok), time.Time{}, true, nil
 		}
 
 		exp := acquireStart.Add(recreateReaderLocalTTL)
+		flightDone = true
 		lock.readerMu.Lock()
 		lock.readerToken = tok
 		lock.readerUID = uid
 		lock.readerExpiry = exp
 		lock.readerRefs++
-		lock.readerAcquiring = false
-		lock.readerLastErr = nil
-		lock.readerLastRecr = false
-		close(done)
+		if lock.readerFlight == flight {
+			lock.readerFlight = nil
+		}
+		close(flight.done)
 		lock.readerMu.Unlock()
 		return makeRelease(tok), exp, false, nil
 	}
+}
+
+// waitOrGoneOnDirectNotFound handles GetActorTemplate returning NotFound on a
+// direct-name CreateEnvironment (both GC-on tracked names and GC-off derived
+// names). It bounds ReadRecreateState by earliestDeadline(now+storeWriteTimeout,
+// deleteDeadline), returns errTemplateDeleting when an existing deleteDeadline
+// expires, returns Unavailable on any transient or invalid guard read error,
+// waits when another replica holds an active recreate lock, and otherwise
+// returns errDirectTemplateGone.
+func (s *Server) waitOrGoneOnDirectNotFound(ctx context.Context, atespace, name string, deleteDeadline time.Time, gc *templateGCConfig, waitOrigin func() time.Time) (waited bool, nextDeadline time.Time, err error) {
+	if s.Store == nil {
+		return false, deleteDeadline, errDirectTemplateGone(atespace, name)
+	}
+	if cerr := callerContextErr(ctx); cerr != nil {
+		return false, deleteDeadline, cerr
+	}
+	now := time.Now()
+	if !deleteDeadline.IsZero() && !now.Before(deleteDeadline) {
+		if cerr := callerContextErr(ctx); cerr != nil {
+			return false, deleteDeadline, cerr
+		}
+		return false, deleteDeadline, errTemplateDeleting(name)
+	}
+	readBound := earliestDeadline(now.Add(storeWriteTimeout), deleteDeadline)
+	rctx, cancelR := context.WithDeadline(ctx, readBound)
+	st, found, rerr := s.Store.ReadRecreateState(rctx, atespace, name)
+	cancelR()
+	if cerr := callerContextErr(ctx); cerr != nil {
+		return false, deleteDeadline, cerr
+	}
+	if rerr != nil {
+		if !deleteDeadline.IsZero() && !time.Now().Before(deleteDeadline) {
+			return false, deleteDeadline, errTemplateDeleting(name)
+		}
+		slog.WarnContext(ctx, "reading cross-replica recreate guard after direct template NotFound failed",
+			slog.String("template", name), slog.Any("err", rerr))
+		if errors.Is(rerr, envstore.ErrInvalidRecord) {
+			return false, deleteDeadline, status.Errorf(codes.Unavailable, "recreate guard for derived template %q is invalid; try again", name)
+		}
+		return false, deleteDeadline, status.Errorf(codes.Unavailable, "recreate guard for derived template %q is unavailable; try again", name)
+	}
+	if found && st.RecreatingOwner != "" && s.nowTime().Before(st.RecreatingUntil) {
+		deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
+		if werr := s.waitForCrossReplicaRecreate(ctx, atespace, name, deleteDeadline, gc, ""); werr != nil {
+			return false, deleteDeadline, werr
+		}
+		return true, deleteDeadline, nil
+	}
+	return false, deleteDeadline, errDirectTemplateGone(atespace, name)
 }
 
 // guardDirectFailedTemplate guards a direct-name CreateEnvironment when
 // TemplateGCIdle is zero on a derived template against concurrent
 // cross-replica AE-5 recreates. Ordinary base templates (including non-derived
 // templates whose name happens to end in -<12 hex> with a mismatched image
-// digest) and derived templates with a stable (ready or disabled without error)
-// golden snapshot make no extra AE-5 guard Kubernetes calls.
+// digest or invalid name) and derived templates with a stable (ready or
+// disabled without error) golden snapshot make no extra AE-5 guard Kubernetes
+// calls.
 func (s *Server) guardDirectFailedTemplate(ctx context.Context, atespace, name string) (func(), time.Time, error) {
 	if s.Store == nil || !looksLikeDerivedTemplateName(name) {
 		return func() {}, time.Time{}, nil
@@ -398,25 +490,21 @@ func (s *Server) guardDirectFailedTemplate(ctx context.Context, atespace, name s
 				return nil, time.Time{}, cerr
 			}
 			if errors.Is(err, ate.ErrNotFound) {
-				rctx, cancelR := context.WithTimeout(ctx, storeWriteTimeout)
-				st, found, rerr := s.Store.ReadRecreateState(rctx, atespace, name)
-				cancelR()
-				if cerr := callerContextErr(ctx); cerr != nil {
-					return nil, time.Time{}, cerr
+				waited, nextDL, werr := s.waitOrGoneOnDirectNotFound(ctx, atespace, name, deleteDeadline, nil, time.Now)
+				deleteDeadline = nextDL
+				if werr != nil {
+					return nil, time.Time{}, werr
 				}
-				if errors.Is(rerr, envstore.ErrInvalidRecord) {
-					return nil, time.Time{}, status.Errorf(codes.Unavailable, "recreate guard for derived template %q is invalid: %v", name, rerr)
-				}
-				if rerr == nil && found && st.RecreatingOwner != "" && s.nowTime().Before(st.RecreatingUntil) {
-					deleteDeadline = templateWaitDeadline(deleteDeadline, time.Now())
-					if werr := s.waitForCrossReplicaRecreate(ctx, atespace, name, deleteDeadline, nil, ""); werr != nil {
-						return nil, time.Time{}, werr
-					}
+				if waited {
 					continue
 				}
-				return nil, time.Time{}, errDirectTemplateGone(atespace, name)
 			}
 			return nil, time.Time{}, toGRPCError(err)
+		}
+		if !derivedTemplateMatchesName(tmpl, name) {
+			// Non-derived template whose name happens to end in -<12 hex>:
+			// skip delete wait and AE-5 guard.
+			return lock.mu.RUnlock, time.Time{}, nil
 		}
 		if templateDeleting(tmpl) {
 			lock.mu.RUnlock()
@@ -426,19 +514,25 @@ func (s *Server) guardDirectFailedTemplate(ctx context.Context, atespace, name s
 			}
 			continue
 		}
-		if !derivedTemplateMatchesName(tmpl, name) || !templateCanFailGolden(tmpl) {
-			// Non-derived template or provably stable golden snapshot: keep
-			// local RLock only until CreateActor returns.
+		if !templateCanFailGolden(tmpl) {
+			// Provably stable golden snapshot: keep local RLock only until
+			// CreateActor returns.
 			return lock.mu.RUnlock, time.Time{}, nil
 		}
 		uid := tmpl.GetMetadata().GetUid()
 		relGuard, readerDL, wait, err := s.acquireCrossReplicaReader(ctx, lock, atespace, name, uid)
 		if err != nil {
 			lock.mu.RUnlock()
+			if relGuard != nil {
+				relGuard()
+			}
 			return nil, time.Time{}, err
 		}
 		if wait {
 			lock.mu.RUnlock()
+			if relGuard != nil {
+				relGuard()
+			}
 			deleteDeadline = templateWaitDeadline(deleteDeadline, time.Now())
 			if werr := s.waitForCrossReplicaRecreate(ctx, atespace, name, deleteDeadline, nil, ""); werr != nil {
 				return nil, time.Time{}, werr
@@ -510,7 +604,9 @@ func (s *Server) waitForCrossReplicaRecreate(ctx context.Context, atespace, name
 			return cerr
 		}
 		if errors.Is(err, envstore.ErrInvalidRecord) {
-			return status.Errorf(codes.Unavailable, "recreate guard for derived template %q is invalid: %v", name, err)
+			slog.WarnContext(ctx, "cross-replica recreate guard is invalid while waiting",
+				slog.String("template", name), slog.Any("err", err))
+			return status.Errorf(codes.Unavailable, "recreate guard for derived template %q is invalid; try again", name)
 		}
 		if err != nil {
 			if !logged {
@@ -521,8 +617,21 @@ func (s *Server) waitForCrossReplicaRecreate(ctx context.Context, atespace, name
 		} else if !found || st.RecreatingOwner == "" || !s.nowTime().Before(st.RecreatingUntil) {
 			return nil
 		}
-		if gc != nil && uid != "" && informerMarksFailed(*gc, atespace, name, uid) {
-			return errTemplateGCFailed(atespace, name)
+		if gc != nil && uid != "" {
+			if informerMarksFailed(*gc, atespace, name, uid) {
+				return errTemplateGCFailed(atespace, name)
+			}
+			if rem := time.Until(deadline); rem > 0 {
+				gcReadCtx, cancelGC := context.WithDeadline(ctx, cappedReadDeadline(time.Now(), deadline))
+				rec, recFound, recErr := gc.store.Read(gcReadCtx, atespace, name)
+				cancelGC()
+				if cerr := callerContextErr(ctx); cerr != nil {
+					return cerr
+				}
+				if recErr == nil && recFound && rec.UID == uid && rec.GC == envstore.TemplateGCFailed {
+					return errTemplateGCFailed(atespace, name)
+				}
+			}
 		}
 		remaining = time.Until(deadline)
 		if remaining <= 0 {
@@ -576,16 +685,13 @@ type imageTemplateLock struct {
 
 	// Coalesced per-replica cross-replica AE-5 reader lease state, protected
 	// by readerMu (never acquired before mu).
-	readerMu        sync.Mutex
-	readerToken     string
-	readerRefs      int
-	readerWaiters   int
-	readerUID       string
-	readerExpiry    time.Time
-	readerAcquiring bool
-	readerDone      chan struct{}
-	readerLastErr   error
-	readerLastRecr  bool
+	readerMu      sync.Mutex
+	readerToken   string
+	readerRefs    int
+	readerWaiters int
+	readerUID     string
+	readerExpiry  time.Time
+	readerFlight  *readerFlight
 }
 
 // rlock takes l.mu for reading, or returns the context error when ctx ends
@@ -958,18 +1064,20 @@ const (
 // records keptUID after a non-Aborted delete error). Once the loop starts,
 // the returned deadline is non-zero so the caller shares one
 // templateRecreateTimeout budget across later delete waits. Before
-// delete_time is observed, DeleteActorTemplate and its read-back keep ctx so
+// delete_time is observed, DeleteActorTemplate and its read-back keep ctx
+// (bounded by writerLocalExpiry when holding the cross-replica write lock) so
 // the deadline does not cut off an initial delete partway. When seenDeleting
 // is true, the entry read is bounded by deadline; once delete_time is observed
 // on the entry read or on a read-back of uid, List, DeleteActorTemplate
-// retries, and read-back GetActorTemplate calls are bounded by deadline,
+// retries, and read-back GetActorTemplate calls are bounded by deadline (and
+// by writerLocalExpiry when holding the cross-replica write lock),
 // preserving earlier or equal caller deadlines and cancellation. When that
 // budget ends while ctx is live, no read-back starts at or after deadline and
-// the call returns Unavailable naming the template (or recreateWaitOnly on a
-// failed List so the caller's wait returns Unavailable), recording keptUID when List
-// fails or the loop expires. Once a read-back returns NotFound,
-// createImageTemplate keeps ctx so the replacement create is not cut off
-// partway.
+// the call returns Unavailable naming the template (including when List
+// expires past deadline, or recreateWaitOnly on a non-expired List failure so
+// the caller's wait returns Unavailable), recording keptUID when List fails or
+// the loop expires. Once a read-back returns NotFound, createImageTemplate
+// keeps ctx so the replacement create is not cut off partway.
 //
 // The caller holds lock.mu for writing and must call the returned
 // releaseWriter function (when non-nil) AFTER releasing lock.mu so a slow
@@ -1051,7 +1159,7 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 		}
 	}
 	if sawDeleting {
-		deleteDeadline = templateWaitDeadline(deleteDeadline, time.Now())
+		deleteDeadline = templateWaitDeadline(deleteDeadline, now)
 	}
 
 	var (
@@ -1086,13 +1194,16 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 			if cerr := callerContextErr(ctx); cerr != nil {
 				return time.Time{}, recreateNoWait, "", nil, cerr
 			}
+			lock.keptUID, lock.keptAt = uid, time.Now()
 			if sawDeleting && !time.Now().Before(deleteDeadline) {
+				if cerr := callerContextErr(ctx); cerr != nil {
+					return deleteDeadline, recreateNoWait, "", nil, cerr
+				}
 				if gc.marksFailed(atespace, name, uid) {
 					return deleteDeadline, recreateNoWait, "", nil, errTemplateGCFailed(atespace, name)
 				}
 				return deleteDeadline, recreateNoWait, "", nil, errTemplateDeleting(name)
 			}
-			lock.keptUID, lock.keptAt = uid, time.Now()
 			if sawDeleting {
 				slog.WarnContext(ctx, "skipping delete retry for deleting failed actor template: cannot acquire cross-replica recreate guard",
 					slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden), slog.Any("err", werr))
@@ -1156,7 +1267,7 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 	listBound = earliestDeadline(listBound, writerLocalExpiry)
 	if !writerLocalExpiry.IsZero() && !listNow.Before(writerLocalExpiry) {
 		if sawDeleting {
-			return deleteDeadline, recreateWaitReplace, uid, releaseWriter, nil
+			return deleteDeadline, recreateWaitOnly, uid, releaseWriter, nil
 		}
 		lock.keptUID, lock.keptAt = uid, listNow
 		return time.Time{}, recreateNoWait, "", releaseWriter, nil

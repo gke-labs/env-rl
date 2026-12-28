@@ -137,17 +137,18 @@ func TestAE5PendingTemplate64CallerBurstCoalesced(t *testing.T) {
 			// Advance past the 30 s renewal lead so Caller 2 triggers renewal.
 			time.Sleep(35 * time.Second)
 			renewStarted := make(chan struct{})
+			// Pause renewal AFTER Update commits (inside GetActorTemplate re-confirm)
+			// so rel1() runs while the token is live and renewal is in flight.
 			resumeRenew := make(chan struct{})
 			var renewIntercepted atomic.Bool
-			h.maps.mu.Lock()
-			h.maps.onUpdate = func(_ context.Context, cm *corev1.ConfigMap) (*corev1.ConfigMap, error, bool) {
-				if strings.HasPrefix(cm.Name, "ate-env-recreate.") && !renewIntercepted.Swap(true) {
+			h.maps.reset()
+			h.wrap.onGetTemplate = func(_ context.Context, _ int, req *ateapipb.GetActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+				if req.GetActorTemplate().GetName() == tg8Derived && !renewIntercepted.Swap(true) {
 					close(renewStarted)
 					<-resumeRenew
 				}
 				return nil, nil, false
 			}
-			h.maps.mu.Unlock()
 
 			type acqRes struct {
 				rel  func()
@@ -160,8 +161,13 @@ func TestAE5PendingTemplate64CallerBurstCoalesced(t *testing.T) {
 				c2Done <- acqRes{rel: r, wait: w, err: e}
 			}()
 			<-renewStarted
-			// Caller 1 releases its ref WHILE Caller 2 is mid-renewal.
+			// Caller 1 releases its ref WHILE Caller 2 is mid-renewal (after Update committed).
 			rel1()
+			for _, c := range h.maps.snapshot() {
+				if c.verb == "delete" && strings.HasPrefix(c.name, "ate-env-recreate.") {
+					bt.Fatalf("rel1 deleted guard ConfigMap during active renewal: %+v", c)
+				}
+			}
 			close(resumeRenew)
 			res2 := <-c2Done
 			if res2.err != nil || res2.wait {
@@ -209,7 +215,10 @@ func TestAE5PendingTemplate64CallerBurstCoalesced(t *testing.T) {
 			c2Ctx, cancel2 := context.WithCancel(context.Background())
 			c2Err := make(chan error, 1)
 			go func() {
-				_, _, _, e := h.srv.acquireCrossReplicaReader(c2Ctx, lock, tg8Atespace, tg8Derived, "u1")
+				cleanup, _, _, e := h.srv.acquireCrossReplicaReader(c2Ctx, lock, tg8Atespace, tg8Derived, "u1")
+				if cleanup != nil {
+					cleanup()
+				}
 				c2Err <- e
 			}()
 			<-renewStarted
@@ -261,12 +270,271 @@ func TestAE5PendingTemplate64CallerBurstCoalesced(t *testing.T) {
 			}
 			h.maps.mu.Unlock()
 
-			_, _, wait2, err := h.srv.acquireCrossReplicaReader(context.Background(), lock, tg8Atespace, tg8Derived, "u1")
+			cleanup2, _, wait2, err := h.srv.acquireCrossReplicaReader(context.Background(), lock, tg8Atespace, tg8Derived, "u1")
+			if cleanup2 != nil {
+				cleanup2()
+			}
 			if err != nil {
 				bt.Fatalf("caller 2 renew err = %v", err)
 			}
 			if !wait2 {
 				bt.Fatal("caller 2 renew returned wait=false despite u1->u2 replacement during stalled CAS")
+			}
+		})
+	})
+
+	t.Run("waiter_exit_orphan_cleanup_on_err_recr_and_cancel", func(t *testing.T) {
+		for _, mode := range []string{"err", "recr", "cancel"} {
+			t.Run(mode, func(t *testing.T) {
+				synctest.Test(t, func(bt *testing.T) {
+					h := newTG4Harness(bt, false)
+					h.srv.TemplateGCIdle = 0
+					h.srv.TemplateStore = nil
+					h.ctrl.AddTemplate(makePendingTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage))
+					lock := h.srv.imageTemplates.get(tg8Atespace, tg8Derived)
+
+					rel1, _, wait1, err := h.srv.acquireCrossReplicaReader(context.Background(), lock, tg8Atespace, tg8Derived, "u1")
+					if err != nil || wait1 {
+						bt.Fatalf("caller 1 acquire: wait=%v err=%v", wait1, err)
+					}
+					time.Sleep(35 * time.Second)
+
+					renewStarted := make(chan struct{})
+					releaseRenew := make(chan struct{})
+					var intercepted atomic.Bool
+					h.maps.mu.Lock()
+					h.maps.onUpdate = func(_ context.Context, cm *corev1.ConfigMap) (*corev1.ConfigMap, error, bool) {
+						if strings.HasPrefix(cm.Name, "ate-env-recreate.") && !intercepted.Swap(true) {
+							close(renewStarted)
+							<-releaseRenew
+							if mode == "err" {
+								return nil, errors.New("k8s blip"), true
+							}
+						}
+						return nil, nil, false
+					}
+					h.maps.mu.Unlock()
+					if mode == "recr" {
+						h.wrap.onGetTemplate = func(_ context.Context, _ int, req *ateapipb.GetActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+							if req.GetActorTemplate().GetName() == tg8Derived && intercepted.Load() {
+								return nil, ate.ErrNotFound, true
+							}
+							return nil, nil, false
+						}
+					}
+
+					// Leader starts renewal; waiter joins flight.
+					leaderDone := make(chan error, 1)
+					go func() {
+						cleanup, _, _, e := h.srv.acquireCrossReplicaReader(context.Background(), lock, tg8Atespace, tg8Derived, "u1")
+						if cleanup != nil {
+							cleanup()
+						}
+						leaderDone <- e
+					}()
+					<-renewStarted
+
+					waitCtx, cancelWait := context.WithCancel(context.Background())
+					defer cancelWait()
+					waiterDone := make(chan error, 1)
+					go func() {
+						cleanup, _, _, e := h.srv.acquireCrossReplicaReader(waitCtx, lock, tg8Atespace, tg8Derived, "u1")
+						if cleanup != nil {
+							cleanup()
+						}
+						waiterDone <- e
+					}()
+					synctest.Wait()
+
+					// Release last holder while waiter is parked on flight.
+					rel1()
+					if mode == "cancel" {
+						cancelWait()
+						<-waiterDone
+					}
+					close(releaseRenew)
+					<-leaderDone
+					if mode != "cancel" {
+						<-waiterDone
+					}
+					synctest.Wait()
+
+					// Orphan token must be cleaned up: AcquireRecreateWriter must see HasReaders=false.
+					wres, werr := h.srv.Store.AcquireRecreateWriter(context.Background(), tg8Atespace, tg8Derived, "u1", "w-check", 90*time.Second, failedTemplateRecreateAfter, time.Now())
+					if werr != nil || wres.HasReaders || !wres.Acquired {
+						bt.Fatalf("mode=%s after unwind: AcquireRecreateWriter = (%+v, %v), want Acquired=true HasReaders=false", mode, wres, werr)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("leader_panic_unwedges_flight_and_waiter_becomes_leader_had_token_cleanup", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			h.srv.TemplateGCIdle = 0
+			h.srv.TemplateStore = nil
+			h.ctrl.AddTemplate(makePendingTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage))
+			lock := h.srv.imageTemplates.get(tg8Atespace, tg8Derived)
+
+			var panicked atomic.Bool
+			h.maps.mu.Lock()
+			h.maps.onList = func(_ context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error, bool) {
+				if strings.Contains(opts.FieldSelector, "ate-env-recreate.") && !panicked.Swap(true) {
+					panic("simulated k8s client panic")
+				}
+				return nil, nil, false
+			}
+			h.maps.mu.Unlock()
+
+			recovered := false
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						recovered = true
+					}
+				}()
+				_, _, _, _ = h.srv.acquireCrossReplicaReader(context.Background(), lock, tg8Atespace, tg8Derived, "u1")
+			}()
+			if !recovered {
+				bt.Fatal("expected simulated panic to propagate")
+			}
+
+			// Next caller must NOT wedge on readerFlight.
+			rel, _, wait, err := h.srv.acquireCrossReplicaReader(context.Background(), lock, tg8Atespace, tg8Derived, "u1")
+			if err != nil || wait {
+				bt.Fatalf("acquire after leader panic: wait=%v err=%v", wait, err)
+			}
+			rel()
+		})
+	})
+
+	t.Run("overwritten_flight_error_isolated_and_leader_cancel_follower_succeeds", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			h.srv.TemplateGCIdle = 0
+			h.srv.TemplateStore = nil
+			h.ctrl.AddTemplate(makePendingTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage))
+			lock := h.srv.imageTemplates.get(tg8Atespace, tg8Derived)
+
+			// Leader 1 cancels during AcquireRecreateReader; follower wakes and succeeds.
+			l1Started := make(chan struct{})
+			var intercepted atomic.Bool
+			h.maps.mu.Lock()
+			h.maps.onList = func(ctx context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error, bool) {
+				if strings.Contains(opts.FieldSelector, "ate-env-recreate.") && !intercepted.Swap(true) {
+					close(l1Started)
+					<-ctx.Done()
+					return nil, ctx.Err(), true
+				}
+				return nil, nil, false
+			}
+			h.maps.mu.Unlock()
+
+			l1Ctx, cancelL1 := context.WithCancel(context.Background())
+			l1Err := make(chan error, 1)
+			go func() {
+				cleanup, _, _, e := h.srv.acquireCrossReplicaReader(l1Ctx, lock, tg8Atespace, tg8Derived, "u1")
+				if cleanup != nil {
+					cleanup()
+				}
+				l1Err <- e
+			}()
+			<-l1Started
+
+			followerDone := make(chan error, 1)
+			go func() {
+				rel, _, w, e := h.srv.acquireCrossReplicaReader(context.Background(), lock, tg8Atespace, tg8Derived, "u1")
+				if rel != nil {
+					rel()
+				}
+				if w && e == nil {
+					e = errors.New("unexpected wait")
+				}
+				followerDone <- e
+			}()
+			synctest.Wait()
+
+			cancelL1()
+			if status.Code(<-l1Err) != codes.Canceled {
+				bt.Fatal("expected leader 1 to return Canceled")
+			}
+			if err := <-followerDone; err != nil {
+				bt.Fatalf("follower after leader cancel err = %v, want nil", err)
+			}
+			if cm := h.maps.getRaw(envstore.RecreateObjectName(tg8Atespace, tg8Derived)); cm != nil {
+				bt.Fatalf("expected guard CM deleted after follower release, got %v", cm.Data)
+			}
+		})
+	})
+
+	t.Run("stalled_unwind_release_runs_after_rlock_released_and_coalesced_29_9s_fence", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			h.srv.TemplateGCIdle = 0
+			h.srv.TemplateStore = nil
+			h.ctrl.AddTemplate(makePendingTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage))
+			lock := h.srv.imageTemplates.get(tg8Atespace, tg8Derived)
+
+			// Coalesced joiner at 29.9s gets ~30.1s remaining fence.
+			rel1, dl1, wait1, err := h.srv.acquireCrossReplicaReader(context.Background(), lock, tg8Atespace, tg8Derived, "u1")
+			if err != nil || wait1 {
+				bt.Fatalf("caller 1 acquire: wait=%v err=%v", wait1, err)
+			}
+			time.Sleep(29900 * time.Millisecond)
+			rel2, dl2, wait2, err := h.srv.acquireCrossReplicaReader(context.Background(), lock, tg8Atespace, tg8Derived, "u1")
+			if err != nil || wait2 {
+				bt.Fatalf("caller 2 join at 29.9s: wait=%v err=%v", wait2, err)
+			}
+			if !dl2.Equal(dl1) {
+				bt.Fatalf("coalesced joiner dl2=%v != dl1=%v", dl2, dl1)
+			}
+			if rem := time.Until(dl2); rem < 30*time.Second || rem > 30200*time.Millisecond {
+				bt.Fatalf("coalesced joiner at 29.9s remaining fence = %v, want ~30.1s", rem)
+			}
+			rel1()
+			rel2()
+
+			// Stalled unwind release during ensureImageTemplate runs after lock.mu.RUnlock().
+			relStarted := make(chan struct{})
+			unblockRel := make(chan struct{})
+			var listCalls atomic.Int32
+			h.maps.mu.Lock()
+			h.maps.onList = func(_ context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error, bool) {
+				if strings.Contains(opts.FieldSelector, "ate-env-recreate.") {
+					// 1st list: AcquireRecreateReader; 2nd list: unwind ReleaseRecreateReader.
+					if listCalls.Add(1) == 2 {
+						close(relStarted)
+						<-unblockRel
+					}
+				}
+				return nil, nil, false
+			}
+			h.maps.mu.Unlock()
+			var getCalls atomic.Int32
+			h.wrap.onGetTemplate = func(_ context.Context, _ int, req *ateapipb.GetActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+				if req.GetActorTemplate().GetName() == tg8Derived && getCalls.Add(1) == 2 {
+					return nil, status.Error(codes.PermissionDenied, "denied"), true
+				}
+				return nil, nil, false
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				_, _, rel, _, _, e := h.srv.ensureImageTemplate(context.Background(), tg8Atespace, tg8Base, tg8RootfsImage, true)
+				if rel != nil {
+					rel()
+				}
+				done <- e
+			}()
+			<-relStarted
+			if !lock.mu.TryLock() {
+				bt.Fatal("lock.mu is still held during stalled unwind ReleaseRecreateReader")
+			}
+			lock.mu.Unlock()
+			close(unblockRel)
+			if status.Code(<-done) != codes.PermissionDenied {
+				bt.Fatal("expected PermissionDenied from re-confirm")
 			}
 		})
 	})
@@ -508,6 +776,216 @@ func TestAE5TrackedDirectNameGuardIntegration(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("record_update_65s_fail_and_hung_fenced_at_60s", func(t *testing.T) {
+		for _, mode := range []string{"fail_at_65s", "hung"} {
+			t.Run(mode, func(t *testing.T) {
+				synctest.Test(t, func(bt *testing.T) {
+					h := newTG4Harness(bt, false)
+					now := time.Now()
+					h.ctrl.AddTemplate(makePendingTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage))
+					// Seed a young unmarked record older than G (6m) so recordTemplateUse writes.
+					h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", now.Add(-10*time.Minute), "", time.Time{}, 0))
+					h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
+
+					h.maps.mu.Lock()
+					h.maps.onUpdate = func(ctx context.Context, cm *corev1.ConfigMap) (*corev1.ConfigMap, error, bool) {
+						if strings.HasPrefix(cm.Name, "ate-env-tmpl.") {
+							if mode == "fail_at_65s" {
+								select {
+								case <-time.After(65 * time.Second):
+									return nil, errors.New("k8s update failed"), true
+								case <-ctx.Done():
+									return nil, ctx.Err(), true
+								}
+							}
+							<-ctx.Done()
+							return nil, ctx.Err(), true
+						}
+						return nil, nil, false
+					}
+					h.maps.mu.Unlock()
+
+					start := time.Now()
+					_, err := h.srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{
+						Id: "env-rec-fence", RootfsImage: tg8RootfsImage,
+					})
+					elapsed := time.Since(start)
+					if status.Code(err) != codes.DeadlineExceeded || !strings.Contains(err.Error(), "cross-replica recreate reader fence") {
+						bt.Fatalf("mode=%s err = %v, want DeadlineExceeded naming reader fence", mode, err)
+					}
+					if elapsed > recreateReaderLocalTTL+time.Second {
+						bt.Fatalf("mode=%s elapsed = %v, want <= %v", mode, elapsed, recreateReaderLocalTTL+time.Second)
+					}
+					if len(h.wrap.actors()) != 0 {
+						bt.Fatalf("mode=%s created actors = %+v, want 0", mode, h.wrap.actors())
+					}
+					if got := h.lastUseWriteFailed(bt); got != 0 {
+						bt.Fatalf("mode=%s last_use_write_failed_total = %v, want 0", mode, got)
+					}
+					// Reader guard must have been released on recordTemplateUse error.
+					if cm := h.maps.getRaw(envstore.RecreateObjectName(tg8Atespace, tg8Derived)); cm != nil {
+						bt.Fatalf("mode=%s guard ConfigMap leaked after recordTemplateUse fence: %v", mode, cm.Data)
+					}
+				})
+			})
+		}
+	})
+
+	t.Run("gc_failed_during_get_template_while_kube_down_returns_failed_precondition", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			now := time.Now()
+			h.ctrl.AddTemplate(makePendingTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage))
+			h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", now.Add(-10*time.Minute), "", time.Time{}, 0))
+			h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
+
+			var injected atomic.Bool
+			h.wrap.onGetTemplate = func(_ context.Context, _ int, req *ateapipb.GetActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+				if req.GetActorTemplate().GetName() == tg8Derived && !injected.Swap(true) {
+					h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", now.Add(-10*time.Minute), envstore.TemplateGCFailed, time.Now(), 5))
+					h.waitInformer(bt, tg8Atespace, tg8Derived, func(r envstore.TemplateRecord, ok bool, _ error) bool {
+						return ok && r.GC == envstore.TemplateGCFailed
+					})
+					h.maps.mu.Lock()
+					h.maps.onList = func(_ context.Context, _ metav1.ListOptions) (*corev1.ConfigMapList, error, bool) {
+						return nil, errors.New("k8s down"), true
+					}
+					h.maps.mu.Unlock()
+				}
+				return nil, nil, false
+			}
+
+			_, err := h.srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{
+				Id: "env-gc-down", RootfsImage: tg8RootfsImage,
+			})
+			if status.Code(err) != codes.FailedPrecondition {
+				bt.Fatalf("err = %v, want FailedPrecondition (not Unavailable)", err)
+			}
+		})
+	})
+
+	t.Run("lagging_informer_gc_failed_caught_in_wait_via_store_read", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			now := time.Now()
+			h.ctrl.AddTemplate(makePendingTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage))
+			h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", now.Add(-10*time.Minute), "", time.Time{}, 0))
+			h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
+			wres, err := h.srv.Store.AcquireRecreateWriter(context.Background(), tg8Atespace, tg8Derived, "u1", "other-replica", 90*time.Second, failedTemplateRecreateAfter, now)
+			if err != nil || !wres.Acquired {
+				bt.Fatalf("AcquireRecreateWriter: res=%+v err=%v", wres, err)
+			}
+
+			// Return gc=failed from store.Read (List) without updating the informer
+			// so the informer lags behind the backing store.
+			recCM := makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", now.Add(-10*time.Minute), envstore.TemplateGCFailed, now, 5)
+			h.maps.mu.Lock()
+			h.maps.onList = func(_ context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error, bool) {
+				if strings.Contains(opts.FieldSelector, "ate-env-tmpl.") {
+					return &corev1.ConfigMapList{Items: []corev1.ConfigMap{*recCM}}, nil, true
+				}
+				return nil, nil, false
+			}
+			h.maps.mu.Unlock()
+
+			start := time.Now()
+			_, err = h.srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{
+				Id:       "env-lag-fail",
+				Template: &ateenvv1alpha.Template{Name: tg8Derived},
+			})
+			if status.Code(err) != codes.FailedPrecondition {
+				bt.Fatalf("err = %v, want FailedPrecondition via store.Read", err)
+			}
+			if elapsed := time.Since(start); elapsed > 5*time.Second {
+				bt.Fatalf("lagging-informer gc=failed took %v, want <= 5s", elapsed)
+			}
+		})
+	})
+
+	t.Run("direct_notfound_transient_500_and_29s_stall", func(t *testing.T) {
+		for _, gcOn := range []bool{true, false} {
+			name := "gc_off"
+			if gcOn {
+				name = "gc_on"
+			}
+			t.Run(name+"_transient_500", func(t *testing.T) {
+				synctest.Test(t, func(bt *testing.T) {
+					h := newTG4Harness(bt, false)
+					if gcOn {
+						h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", time.Now().Add(-time.Minute), "", time.Time{}, 0))
+						h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
+					} else {
+						h.srv.TemplateGCIdle = 0
+						h.srv.TemplateStore = nil
+					}
+					h.maps.mu.Lock()
+					h.maps.onList = func(_ context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error, bool) {
+						if strings.Contains(opts.FieldSelector, "ate-env-recreate.") {
+							return nil, errors.New("apiserver 500 internal error"), true
+						}
+						return nil, nil, false
+					}
+					h.maps.mu.Unlock()
+
+					_, err := h.srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{
+						Id:       "env-nf-500",
+						Template: &ateenvv1alpha.Template{Name: tg8Derived},
+					})
+					if status.Code(err) != codes.Unavailable {
+						bt.Fatalf("gcOn=%v err = %v, want Unavailable (not FailedPrecondition)", gcOn, err)
+					}
+					if strings.Contains(err.Error(), "apiserver 500") {
+						bt.Fatalf("gcOn=%v err leaked raw k8s error: %v", gcOn, err)
+					}
+				})
+			})
+			t.Run(name+"_29s_deleting_vanishes_stalled_read_stops_at_30s", func(t *testing.T) {
+				synctest.Test(t, func(bt *testing.T) {
+					h := newTG4Harness(bt, false)
+					h.ctrl.AddTemplate(makeTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage, true, 0))
+					if gcOn {
+						h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", time.Now().Add(-time.Minute), "", time.Time{}, 0))
+						h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
+					} else {
+						h.srv.TemplateGCIdle = 0
+						h.srv.TemplateStore = nil
+					}
+					h.maps.mu.Lock()
+					h.maps.onList = func(ctx context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error, bool) {
+						if strings.Contains(opts.FieldSelector, "ate-env-recreate.") {
+							<-ctx.Done()
+							return nil, ctx.Err(), true
+						}
+						return nil, nil, false
+					}
+					h.maps.mu.Unlock()
+
+					start := time.Now()
+					done := make(chan error, 1)
+					go func() {
+						_, cerr := h.srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{
+							Id:       "env-nf-29s",
+							Template: &ateenvv1alpha.Template{Name: tg8Derived},
+						})
+						done <- cerr
+					}()
+					time.Sleep(29 * time.Second)
+					_, _ = h.ctrl.Client().DeleteActorTemplate(context.Background(), &ateapipb.DeleteActorTemplateRequest{
+						ActorTemplate: &ateapipb.ObjectRef{Atespace: tg8Atespace, Name: tg8Derived},
+					})
+					err := <-done
+					elapsed := time.Since(start)
+					if status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "is being deleted") {
+						bt.Fatalf("gcOn=%v err = %v, want Unavailable errTemplateDeleting", gcOn, err)
+					}
+					if elapsed > templateRecreateTimeout+500*time.Millisecond {
+						bt.Fatalf("gcOn=%v elapsed = %v, want <= 30.5s (not 39s)", gcOn, elapsed)
+					}
+				})
+			})
+		}
+	})
 }
 
 // TestAE5RecreateDeadlineBoundsAndUnlockedRelease verifies that stalled
@@ -596,6 +1074,104 @@ func TestAE5RecreateDeadlineBoundsAndUnlockedRelease(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("mark_read_4s_anchors_delete_deadline_to_now", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			tmpl := makeTG8Derived(bt, h.ctrl, "u2", tg8RootfsImage, true, 15*time.Minute)
+			tmpl.Metadata.DeleteTime = timestamppb.New(time.Now().Add(-15 * time.Minute))
+			h.ctrl.AddTemplate(tmpl)
+			h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u2", time.Now().Add(-10*time.Minute), "", time.Time{}, 0))
+			h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
+
+			var delayed atomic.Bool
+			h.maps.mu.Lock()
+			h.maps.onList = func(_ context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error, bool) {
+				if strings.Contains(opts.FieldSelector, "ate-env-tmpl.") && !delayed.Swap(true) {
+					time.Sleep(4 * time.Second)
+				}
+				return nil, nil, false
+			}
+			h.maps.mu.Unlock()
+			h.wrap.onDeleteTmpl = func(_ context.Context, _ *ateapipb.DeleteActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+				return nil, status.Error(codes.Unavailable, "still deleting"), true
+			}
+
+			lock := h.srv.imageTemplates.get(tg8Atespace, tg8Derived)
+			lock.mu.Lock()
+			start := time.Now()
+			gcCfg, _, _ := h.srv.templateGCConfig()
+			gc := &recreateGC{cfg: gcCfg, expectedUID: "u1"}
+			dl, _, _, relW, err := h.srv.recreateFailedImageTemplate(context.Background(), lock, tg8Atespace, tg8Base, tg8Derived, tg8RootfsImage, time.Time{}, false, gc)
+			lock.mu.Unlock()
+			if relW != nil {
+				relW()
+			}
+			if status.Code(err) != codes.Unavailable {
+				bt.Fatalf("err = %v, want Unavailable", err)
+			}
+			if got := dl.Sub(start); got > templateRecreateTimeout+100*time.Millisecond {
+				bt.Fatalf("deleteDeadline offset = %v, want <= %v (anchored to now, not 34s)", got, templateRecreateTimeout)
+			}
+		})
+	})
+
+	t.Run("gc_off_active_deleting_bounds_rlock", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			h.srv.TemplateGCIdle = 0
+			h.srv.TemplateStore = nil
+			// Failed deleting template due for recreate while another replica holds the writer lock.
+			tmpl := makeTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage, true, 15*time.Minute)
+			tmpl.Metadata.DeleteTime = timestamppb.New(time.Now().Add(-15 * time.Minute))
+			h.ctrl.AddTemplate(tmpl)
+			wres, werr := h.srv.Store.AcquireRecreateWriter(context.Background(), tg8Atespace, tg8Derived, "u1", "remote-w", 90*time.Second, failedTemplateRecreateAfter, time.Now())
+			if werr != nil || !wres.Acquired {
+				bt.Fatalf("AcquireRecreateWriter: res=%+v err=%v", wres, werr)
+			}
+
+			lock := h.srv.imageTemplates.get(tg8Atespace, tg8Derived)
+			start := time.Now()
+			done := make(chan error, 1)
+			go func() {
+				_, _, rel, _, _, e := h.srv.ensureImageTemplate(context.Background(), tg8Atespace, tg8Base, tg8RootfsImage, false)
+				if rel != nil {
+					rel()
+				}
+				done <- e
+			}()
+			// Let ensureImageTemplate hit errCrossReplicaRecreateBusy (setting activeDeleting=true)
+			// and enter waitForCrossReplicaRecreate, then hold lock.mu for 35s and release remote-w.
+			time.Sleep(100 * time.Millisecond)
+			lock.mu.Lock()
+			stopHold := make(chan struct{})
+			holdDone := make(chan struct{})
+			go func() {
+				defer close(holdDone)
+				select {
+				case <-time.After(35 * time.Second):
+				case <-stopHold:
+				}
+				lock.mu.Unlock()
+			}()
+			defer func() {
+				close(stopHold)
+				<-holdDone
+			}()
+			if rerr := h.srv.Store.ReleaseRecreateWriter(context.Background(), tg8Atespace, tg8Derived, "remote-w", "", time.Time{}, failedTemplateRecreateAfter, time.Now()); rerr != nil {
+				bt.Fatalf("ReleaseRecreateWriter: %v", rerr)
+			}
+
+			err := <-done
+			elapsed := time.Since(start)
+			if status.Code(err) != codes.Unavailable {
+				bt.Fatalf("err = %v, want Unavailable at 30s deleteDeadline", err)
+			}
+			if elapsed > templateRecreateTimeout+500*time.Millisecond {
+				bt.Fatalf("GC-off activeDeleting lock.rlock waited %v, want <= 30.5s (not 35s)", elapsed)
+			}
+		})
+	})
 }
 
 // TestAE5RecreateWriterFenceReadBackAndQuotaInvalidation verifies that
@@ -648,18 +1224,22 @@ func TestAE5RecreateWriterFenceReadBackAndQuotaInvalidation(t *testing.T) {
 			var firstDel atomic.Bool
 			h.wrap.onDeleteTmpl = func(ctx context.Context, req *ateapipb.DeleteActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
 				if !firstDel.Swap(true) {
-					// Wait until writerLocalExpiry cancels delCtx, delete on server,
-					// and return DeadlineExceeded (lost reply).
+					// Refresh quota cache at t=55s (inside 10s derivedTemplateCountTTL)
+					// so it is still warm when writerLocalExpiry cancels delCtx at t=60s.
+					time.Sleep(55 * time.Second)
+					if _, qerr := h.srv.checkDerivedTemplateQuota(context.Background(), tg8Atespace, "other-000000000000", tg8RootfsImage); status.Code(qerr) != codes.ResourceExhausted {
+						bt.Errorf("warm quota cache at 55s err = %v, want ResourceExhausted", qerr)
+					}
 					<-ctx.Done()
 					_, _ = h.wrap.ControlClient.DeleteActorTemplate(context.Background(), req)
 					return nil, status.Error(codes.DeadlineExceeded, "lost reply"), true
 				}
 				return nil, nil, false
 			}
-			// Fail the post-delete GetActorTemplate so recreate returns error without recreating.
+			// Fail the post-delete GetActorTemplate on tg8Derived so recreate returns error without recreating.
 			var failRead atomic.Bool
 			h.wrap.onGetTemplate = func(ctx context.Context, call int, req *ateapipb.GetActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
-				if firstDel.Load() && !failRead.Swap(true) {
+				if firstDel.Load() && req.GetActorTemplate().GetName() == tg8Derived && !failRead.Swap(true) {
 					return nil, status.Error(codes.Unavailable, "read-back blip"), true
 				}
 				return nil, nil, false
@@ -710,6 +1290,45 @@ func TestAE5RecreateWriterFenceReadBackAndQuotaInvalidation(t *testing.T) {
 			}
 			if err != nil || wait != recreateWaitReplace || waitUID != "u1" {
 				bt.Fatalf("got (wait=%v, uid=%q, err=%v), want (recreateWaitReplace, u1, nil)", wait, waitUID, err)
+			}
+		})
+	})
+
+	t.Run("list_actors_fenced_at_60s_and_late_list_skips_delete", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			h.srv.TemplateGCIdle = 0
+			h.srv.TemplateStore = nil
+			h.ctrl.AddTemplate(makeTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage, false, 15*time.Minute))
+
+			var delCalled atomic.Bool
+			h.wrap.onDeleteTmpl = func(_ context.Context, _ *ateapipb.DeleteActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+				delCalled.Store(true)
+				return nil, nil, false
+			}
+			h.wrap.onListActors = func(ctx context.Context, _ *ateapipb.ListActorsRequest) (*ateapipb.ListActorsResponse, error, bool) {
+				// Return nil right as writerLocalExpiry (60 s) cancels listCtx.
+				<-ctx.Done()
+				return &ateapipb.ListActorsResponse{}, nil, true
+			}
+
+			lock := h.srv.imageTemplates.get(tg8Atespace, tg8Derived)
+			lock.mu.Lock()
+			start := time.Now()
+			_, wait, _, relW, err := h.srv.recreateFailedImageTemplate(context.Background(), lock, tg8Atespace, tg8Base, tg8Derived, tg8RootfsImage, time.Time{}, false, nil)
+			lock.mu.Unlock()
+			if relW != nil {
+				relW()
+			}
+			writerLocalTTL := recreateWriterTTL - recreateClockSkew
+			if elapsed := time.Since(start); elapsed > writerLocalTTL+time.Second {
+				bt.Fatalf("ListActors fence elapsed = %v, want <= %v", elapsed, writerLocalTTL+time.Second)
+			}
+			if delCalled.Load() {
+				bt.Fatal("DeleteActorTemplate was called after ListActors finished at writerLocalExpiry")
+			}
+			if err != nil || wait != recreateNoWait {
+				bt.Fatalf("got (wait=%v, err=%v), want (recreateNoWait, nil) keeping template", wait, err)
 			}
 		})
 	})
@@ -775,6 +1394,32 @@ func TestAE5WarmImageReaderFenceMessageAndSelectorRecheck(t *testing.T) {
 			}
 			if len(h.wrap.actors()) != 0 {
 				bt.Fatalf("WarmImage started probes despite changed selector: %+v", h.wrap.actors())
+			}
+		})
+	})
+
+	t.Run("gc_on_warm_image_respects_reader_fence", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			h.ctrl.AddTemplate(makePendingTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage))
+			h.wrap.onCreateActor = func(ctx context.Context, _ int, _ *ateapipb.CreateActorRequest) (*ateapipb.Actor, error, bool) {
+				<-ctx.Done()
+				return nil, status.FromContextError(ctx.Err()).Err(), true
+			}
+			stream := &ae5WarmStream{ctx: context.Background()}
+			start := time.Now()
+			err := h.srv.WarmImage(&ateenvv1alpha.WarmImageRequest{
+				RootfsImage:   tg8RootfsImage,
+				Nodes:         1,
+				ProbesPerNode: 1,
+				MaxRounds:     1,
+			}, stream)
+			elapsed := time.Since(start)
+			if status.Code(err) != codes.DeadlineExceeded || !strings.Contains(err.Error(), "cross-replica recreate reader fence") {
+				bt.Fatalf("GC-on WarmImage err = %v, want DeadlineExceeded naming reader fence", err)
+			}
+			if elapsed > recreateReaderLocalTTL+5*time.Second {
+				bt.Fatalf("GC-on WarmImage elapsed = %v, want <= 65s (not 10m)", elapsed)
 			}
 		})
 	})
@@ -904,8 +1549,8 @@ func TestAE5GuardErrorMappingEligibilityAndEmptyUID(t *testing.T) {
 				bt.Fatalf("guardDirectFailedTemplate non-derived: %v", err)
 			}
 			rel()
-			if !rDL.IsZero() || len(h.maps.writes()) != 0 {
-				bt.Fatalf("non-derived -<12 hex> template triggered guard: rDL=%v writes=%v", rDL, h.maps.writes())
+			if !rDL.IsZero() || len(h.maps.snapshot()) != 0 {
+				bt.Fatalf("non-derived -<12 hex> template triggered guard: rDL=%v ops=%v", rDL, h.maps.snapshot())
 			}
 
 			// 3. Empty UID with Store != nil returns errTemplateNoUID (Internal) instead of skipping guard.
@@ -934,6 +1579,89 @@ func TestAE5GuardErrorMappingEligibilityAndEmptyUID(t *testing.T) {
 			h.srv.Sweep(context.Background(), now)
 			if cm := h.maps.getRaw(guardName); cm != nil {
 				bt.Fatalf("Server.Sweep did not delete expired recreate guard %s", guardName)
+			}
+		})
+	})
+
+	t.Run("direct_validation_atespace_permission_denied_and_disabled_without_error", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			h.srv.TemplateGCIdle = 0
+			h.srv.TemplateStore = nil
+
+			// 1. BAD-0123456789ab fails ate.ImageTemplateName and skips guard with 0 K8s calls.
+			badTmpl := makePendingTG8Derived(bt, h.ctrl, "u-bad", tg8RootfsImage)
+			badTmpl.Metadata.Name = "BAD-0123456789ab"
+			h.ctrl.AddTemplate(badTmpl)
+			h.maps.reset()
+			rel, rDL, err := h.srv.guardDirectFailedTemplate(context.Background(), tg8Atespace, "BAD-0123456789ab")
+			if err != nil {
+				bt.Fatalf("BAD-0123456789ab err = %v, want nil", err)
+			}
+			rel()
+			if !rDL.IsZero() || len(h.maps.snapshot()) != 0 {
+				bt.Fatalf("BAD-0123456789ab triggered guard: rDL=%v ops=%v", rDL, h.maps.snapshot())
+			}
+
+			// 2. Deleting non-derived -<12 hex> template skips guard immediately without 30s wait.
+			delND := makePendingTG8Derived(bt, h.ctrl, "u-delnd", tg8RootfsImage)
+			delND.Metadata.Name = "my-base-abcdef012345"
+			delND.Metadata.DeleteTime = timestamppb.New(time.Now())
+			h.ctrl.AddTemplate(delND)
+			start := time.Now()
+			rel, rDL, err = h.srv.guardDirectFailedTemplate(context.Background(), tg8Atespace, "my-base-abcdef012345")
+			if err != nil {
+				bt.Fatalf("deleting non-derived err = %v, want nil", err)
+			}
+			rel()
+			if !rDL.IsZero() || time.Since(start) > time.Second {
+				bt.Fatalf("deleting non-derived waited %v (rDL=%v), want immediate skip", time.Since(start), rDL)
+			}
+
+			// 3. Invalid atespace in ensureImageTemplate with !gcOn && Store != nil fails
+			// BEFORE CreateActorTemplate.
+			h.wrap.mu.Lock()
+			createsBefore := h.wrap.createTemplates
+			h.wrap.mu.Unlock()
+			_, _, _, _, _, err = h.srv.ensureImageTemplate(context.Background(), "INVALID_SPACE", tg8Base, tg8RootfsImage, true)
+			h.wrap.mu.Lock()
+			createsAfter := h.wrap.createTemplates
+			h.wrap.mu.Unlock()
+			if status.Code(err) != codes.InvalidArgument || createsAfter != createsBefore {
+				bt.Fatalf("invalid atespace err=%v creates=%d->%d, want InvalidArgument before create", err, createsBefore, createsAfter)
+			}
+
+			// 4. DISABLED template without ErrorMessage makes 0 guard K8s calls.
+			disNoErr := makePendingTG8Derived(bt, h.ctrl, "u-dis-ok", tg8RootfsImage)
+			disNoErr.SnapshotConfig = &ateapipb.SnapshotConfig{
+				GoldenSnapshotConfig: &ateapipb.GoldenSnapshotConfig{Mode: ateapipb.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED},
+			}
+			h.ctrl.AddTemplate(disNoErr)
+			h.maps.reset()
+			rel, rDL, err = h.srv.guardDirectFailedTemplate(context.Background(), tg8Atespace, tg8Derived)
+			if err != nil {
+				bt.Fatalf("DISABLED without error err = %v", err)
+			}
+			rel()
+			if !rDL.IsZero() || len(h.maps.snapshot()) != 0 {
+				bt.Fatalf("DISABLED without error made guard calls: rDL=%v ops=%v", rDL, h.maps.snapshot())
+			}
+
+			// 5. PermissionDenied returned after 10s re-confirm deadline stays PermissionDenied.
+			h.ctrl.AddTemplate(makePendingTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage))
+			var getCalls atomic.Int32
+			h.wrap.onGetTemplate = func(ctx context.Context, _ int, req *ateapipb.GetActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+				if req.GetActorTemplate().GetName() == tg8Derived && getCalls.Add(1) == 2 {
+					<-ctx.Done()
+					return nil, status.Error(codes.PermissionDenied, "rbac denied"), true
+				}
+				return nil, nil, false
+			}
+			_, err = h.srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{
+				Id: "env-perm-after-to", RootfsImage: tg8RootfsImage,
+			})
+			if status.Code(err) != codes.PermissionDenied {
+				bt.Fatalf("PermissionDenied after timeout err = %v, want PermissionDenied", err)
 			}
 		})
 	})

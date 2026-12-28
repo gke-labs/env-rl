@@ -89,22 +89,25 @@ _, err := client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
 
 What happens on the server:
 
-1. The request's template (default `default-template`) is the **base**. It must exist in the
-   environment's atespace.
-2. `ate-env-api` looks for a template named `<base>-<first 12 hex digits of the digest>` next to the
-   base. If it exists and runs an image with the same `@sha256:...` digest, even under another
-   repository path, it is reused as is, keeping the existing template's image reference. If its
-   golden snapshot failed and no active environment uses it, a request naming the same digest from
-   another repository (without tag or digest) that has not already failed within the 10-minute
-   backoff (shared across replicas when `--environment-store=configmaps` is enabled, or per replica
-   otherwise) recreates it at once under the requested reference. If Substrate has marked the
-   derived template for deletion (`delete_time` set), the server waits up to 30 s for it to go away
-   or be replaced, then creates or reuses it, or returns `Unavailable` naming the template.
-3. Otherwise the server derives it from the base and creates it: same worker selector, snapshot and
-   sandbox settings, env and readiness; the rootfs image as the container; the base's guest image as
-   a volume at `/ate`; the command re-rooted to `/ate/ko-app/ate-env-guest`.
-4. The environment is created from the derived template, which the response and `GetEnvironment`
-   report.
+1. The request's template (default `default-template`) is the **base**. It must
+   exist in the environment's atespace.
+2. `ate-env-api` looks for a template named `<base>-<first 12 hex digits of the
+   digest>` next to the base. If it exists and runs an image with the same
+   `@sha256:...` digest, even under another repository path, it is reused as is,
+   keeping the existing template's image reference. If its golden snapshot
+   failed and no active environment uses it, a request naming the same digest
+   from another repository (without tag or digest) that has not already failed
+   within the 10-minute backoff (shared across replicas when `--environment-store=configmaps` is
+   enabled, or per replica otherwise) recreates it at once under the requested reference. If Substrate has marked the derived template for
+   deletion (`delete_time` set), the server waits up to 30 s for it to go away
+   or be replaced, then creates or reuses it, or returns `Unavailable` naming
+   the template.
+3. Otherwise the server derives it from the base and creates it: same worker
+   selector, snapshot and sandbox settings, env and readiness; the rootfs image as
+   the container; the base's guest image as a volume at `/ate`; the command
+   re-rooted to `/ate/ko-app/ate-env-guest`.
+4. The environment is created from the derived template, which the response and
+   `GetEnvironment` report.
 
 The first environment on an image pays the image pull and a cold boot while the
 template's golden snapshot bakes in the background; later ones restore from the

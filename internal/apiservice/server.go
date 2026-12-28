@@ -597,10 +597,12 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 		return "", nil, nil, time.Time{}, time.Time{}, err
 	}
 	var gcPtr *templateGCConfig
-	if gcOn {
-		if len(atespace) > maxShortNameLen || !shortName.MatchString(atespace) {
-			return "", nil, nil, time.Time{}, time.Time{}, status.Errorf(codes.InvalidArgument, "atespace %q is not a valid resource name (lowercase alphanumerics and '-', at most %d characters)", atespace, maxShortNameLen)
+	if gcOn || s.Store != nil {
+		if err := validateGuardAtespace(atespace); err != nil {
+			return "", nil, nil, time.Time{}, time.Time{}, err
 		}
+	}
+	if gcOn {
 		if !gcCfg.store.HasSynced() {
 			return "", nil, nil, time.Time{}, time.Time{}, errTemplateStoreUnsynced()
 		}
@@ -645,20 +647,20 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			if lockWaitStart.IsZero() {
 				lockWaitStart = time.Now()
 			}
-			if gcOn {
-				lockCtx, cancelLock := ctx, func() {}
-				if activeDeleting {
+			lockCtx, cancelLock := ctx, func() {}
+			if activeDeleting {
+				if cerr := callerContextErr(ctx); cerr != nil {
+					return "", nil, nil, time.Time{}, time.Time{}, cerr
+				}
+				if !time.Now().Before(deleteDeadline) {
 					if cerr := callerContextErr(ctx); cerr != nil {
 						return "", nil, nil, time.Time{}, time.Time{}, cerr
 					}
-					if !time.Now().Before(deleteDeadline) {
-						if cerr := callerContextErr(ctx); cerr != nil {
-							return "", nil, nil, time.Time{}, time.Time{}, cerr
-						}
-						return "", nil, nil, time.Time{}, time.Time{}, errTemplateDeleting(name)
-					}
-					lockCtx, cancelLock = context.WithDeadline(ctx, deleteDeadline)
+					return "", nil, nil, time.Time{}, time.Time{}, errTemplateDeleting(name)
 				}
+				lockCtx, cancelLock = context.WithDeadline(ctx, deleteDeadline)
+			}
+			if gcOn {
 				recheck, err := lock.lockCheckingMark(lockCtx, lock.mu.TryRLock, gcCfg, atespace, name, seen)
 				cancelLock()
 				if err != nil {
@@ -674,8 +676,18 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 					forceAPIRead = false
 					continue
 				}
-			} else if err := lock.rlock(ctx); err != nil {
-				return "", nil, nil, time.Time{}, time.Time{}, err
+			} else {
+				err := lock.rlock(lockCtx)
+				cancelLock()
+				if err != nil {
+					if activeDeleting {
+						if cerr := callerContextErr(ctx); cerr != nil {
+							return "", nil, nil, time.Time{}, time.Time{}, cerr
+						}
+						return "", nil, nil, time.Time{}, time.Time{}, errTemplateDeleting(name)
+					}
+					return "", nil, nil, time.Time{}, time.Time{}, err
+				}
 			}
 		}
 		var preRec templateRecordSnapshot
@@ -729,13 +741,23 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			// this actor.
 			if capCreate && s.Store != nil && templateCanFailGolden(tmpl) {
 				tmplUID := tmpl.GetMetadata().GetUid()
+				if gcOn && tmplUID != "" && informerMarksFailed(gcCfg, atespace, name, tmplUID) {
+					lock.mu.RUnlock()
+					return "", nil, nil, time.Time{}, time.Time{}, errTemplateGCFailed(atespace, name)
+				}
 				rg, rDL, wait, rerr := s.acquireCrossReplicaReader(ctx, lock, atespace, name, tmplUID)
 				if rerr != nil {
 					lock.mu.RUnlock()
+					if rg != nil {
+						rg()
+					}
 					return "", nil, nil, time.Time{}, time.Time{}, rerr
 				}
 				if wait {
 					lock.mu.RUnlock()
+					if rg != nil {
+						rg()
+					}
 					deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
 					if werr := s.waitForCrossReplicaRecreate(ctx, atespace, name, deleteDeadline, gcPtr, tmplUID); werr != nil {
 						return "", nil, nil, time.Time{}, time.Time{}, werr
@@ -750,7 +772,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			}
 			var checkedAt time.Time
 			if gcOn {
-				res, err := s.recordTemplateUse(ctx, gcCfg, atespace, name, tmpl, preRec, forceAPIRead, capCreate)
+				res, err := s.recordTemplateUse(ctx, gcCfg, atespace, name, tmpl, preRec, forceAPIRead, capCreate, readerDL)
 				if err != nil {
 					lock.mu.RUnlock()
 					if relGuard != nil {

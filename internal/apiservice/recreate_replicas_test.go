@@ -800,7 +800,8 @@ func TestRecreateAcrossReplicasStaleUIDReaderDoesNotEraseActiveWriter(t *testing
 // AE-5 across replicas (#26): when a replica holds the cross-replica recreate
 // write lock (90 s TTL with 30 s clock-skew margin), DeleteActorTemplate must
 // carry a local monotonic context deadline <= now + 60 s even when sawDeleting
-// is false, so a stalled delete cannot commit after the remote lock expires.
+// is false, providing a best-effort client-side fence before the remote lock
+// expires (Substrate has no server-side fencing token).
 func TestRecreateAcrossReplicasDeleteContextFencedByWriterTTL(t *testing.T) {
 	control, hooks, replicaA, _ := startReplicaTestCluster(t, nil)
 

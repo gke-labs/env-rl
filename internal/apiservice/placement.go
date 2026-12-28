@@ -322,19 +322,20 @@ func parseWarmOptions(req *ateenvv1alpha.WarmImageRequest, maxPerNode int) (warm
 // Errors: InvalidArgument for a bad request, probes_per_node above the
 // server's cap, nodes above the distinct nodes of the workers the selector
 // matches (when the server can list them), nodes x probes_per_node above
-// MaxWarmProbes, or (with TemplateGCIdle positive) an atespace that is not a
-// valid resource name; FailedPrecondition when the base template is missing, the
-// selector contradicts the template's, no active worker matches it, or (with
-// TemplateGCIdle positive) the template's record is marked gc=failed for its
-// uid; Aborted when TemplateGCIdle is positive and a round's template check
-// finds a merged worker selector other than the one the probe budget was
-// sized for (no probe is created for that round); Unavailable when the
-// initial template check (or, with TemplateGCIdle positive, a per-round
-// check) finds delete_time or a fresh gc=deleting mark
-// still set after templateRecreateTimeout, or when a required template record
-// write fails on a missing, other-uid, marked, or older-than-T/4 record, a
-// post-conflict re-read fails, the template record is invalid, or the template
-// store is unsynced (no probe is created for that round);
+// MaxWarmProbes, or (with TemplateGCIdle positive or Store set) an atespace
+// that is not a valid resource name; FailedPrecondition when the base template
+// is missing, the selector contradicts the template's, no active worker matches
+// it, or (with TemplateGCIdle positive) the template's record is marked
+// gc=failed for its uid; Aborted when TemplateGCIdle is positive or Store is
+// set and a round's template check finds a merged worker selector other than
+// the one the probe budget was sized for (no probe is created for that round);
+// Unavailable when the initial template check (or, with TemplateGCIdle positive
+// or Store set, a per-round check) finds delete_time, an active cross-replica
+// recreate, or a fresh gc=deleting mark still set after
+// templateRecreateTimeout, or when a required template record write fails on a
+// missing, other-uid, marked, or older-than-T/4 record, a post-conflict re-read
+// fails, the template record is invalid, the template store is unsynced, or the
+// cross-replica recreate guard fails (no probe is created for that round);
 // ResourceExhausted (with no ate-env-start-failure trailer, no template or
 // probe created for that round) when DerivedTemplatesPerAtespace is positive,
 // the derived template is missing, and the atespace already holds at least that

@@ -53,13 +53,14 @@ except for `TG-8` (uses wait on and refuse a derived template with `delete_time`
   pin (`api/ateapi/v1/ateapi.proto:412-476`), so a derived template carries no mark of who made it.
   The reporter recognizes one by shape: a `guest` image volume, and a name that ends in the first 12
   hex digits of its container image's digest (`templateOf`, `internal/reporter/convert.go:70-96`).
-- A template whose golden snapshot failed is deleted and created again, within one replica, on the
-  next create that comes 10 minutes or more after the failure — or at once when the create names the
-  digest from another repository that has not already failed within 10 minutes — and finds no actor
-  that the recreate harms (`AE-5`; `recreateDue`, `failedRepos`, and `recreateFailedImageTemplate`,
+- A template whose golden snapshot failed is deleted and created again on the next create that comes
+  10 minutes or more after the failure — or at once when the create names the digest from another
+  repository that has not already failed within 10 minutes — and finds no actor that the recreate
+  harms (`AE-5`; `recreateDue`, `failedRepos`, and `recreateFailedImageTemplate`,
   `internal/apiservice/templaterecover.go`; `templateUsers`). With `--environment-store=configmaps`,
   this is guarded across replicas via `ate-env-recreate.<atespace>.<name>` ConfigMaps (#26); without
-  `--environment-store=configmaps`, cross-replica coordination remains a known gap.
+  `--environment-store=configmaps`, coordination is per replica and cross-replica coordination
+  remains a known gap.
 - `bench`'s direct mode derives templates itself, outside `ate-env-api`
   (`DirectSubstrateBackend.ensureImageTemplate`,
   `internal/benchmarking/swebench/backend_drivers.go:325-347`).
@@ -374,16 +375,16 @@ minutes in each create path; a create past the cap returns `DeadlineExceeded`.
 - Substrate's `delete_time` stops any use that comes after step 7 starts.
 
 What this does not cover: actors made outside `ate-env-api` (`bench`'s direct mode, direct calls to
-Substrate), replicas that run without the sweep flags, and a `recreateFailedImageTemplate` race
-across replicas when `--environment-store=configmaps` is off (or during rolling upgrades with older
-replicas that lack the `AE-5` guard, or in the server-side window after the 60 s client-side
-deadline since Substrate has no fencing token). Step 4 still finds actors made outside `ate-env-api`
-that exist, but one created between step 4 and step 7 can land on a deleted template. Similarly,
-without `--environment-store=configmaps`, when one replica starts `recreateFailedImageTemplate` for
-a different repository (#281) while another replica creates a `RUNNING` actor on the same template,
+Substrate), mixed-flag replicas that run without the sweep flags or without
+`--environment-store=configmaps`, rolling upgrades with older replicas that lack the `AE-5` guard,
+and the server-side window after the 60 s client-side deadline (since Substrate has no fencing
+token). Step 4 still finds actors made outside `ate-env-api` that exist, but one created between
+step 4 and step 7 can land on a deleted template. Similarly, in a mixed-flag deployment where a
+replica without `--environment-store=configmaps` starts `recreateFailedImageTemplate` for a
+different repository (#281) while another replica creates a `RUNNING` actor on the same template,
 and that recreate stops after `delete_time` is set, the sweep completes the delete with a `RUNNING`
-actor on the template (with `--environment-store=configmaps`, #26's cross-replica guard prevents
-that race in steady state). A tag-deletion sequence
+actor on the template (in steady state where all replicas run `--environment-store=configmaps`,
+#26's cross-replica guard prevents that race). A tag-deletion sequence
 (`actor -> tag -> delete src -> ListActors -> actor2 -> delete tag -> second ListTags`) can also
 hide both the source actor and the tag from step 4. Today `ate-env-api` exposes no `DeleteTag` RPC,
 so only a direct Substrate `DeleteTag` call can reach that window; future

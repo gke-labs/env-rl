@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"strings"
 	"time"
@@ -341,16 +342,20 @@ func (s *Store) AcquireRecreateWriter(ctx context.Context, atespace, template, u
 // ReleaseRecreateWriter clears owner's recreate write lock, optionally
 // recording a failed repository timestamp so other replicas share the backoff.
 // It deletes the ConfigMap when no state remains, or creates one if the guard
-// vanished while recording a fresh failedRepo.
+// vanished while recording a fresh failedRepo. If failedRepo exceeds
+// maxRecreateFailedRepoLen, owner's lock is still cleared before returning the
+// error so the write lock does not leak.
 func (s *Store) ReleaseRecreateWriter(ctx context.Context, atespace, template, owner, failedRepo string, failedAt time.Time, keepWindow time.Duration, now time.Time) error {
 	if err := validateTemplateKey(atespace, template); err != nil {
 		return err
 	}
+	var repoErr error
 	if len(failedRepo) > maxRecreateFailedRepoLen {
-		return fmt.Errorf("envstore: failedRepo length %d exceeds limit %d", len(failedRepo), maxRecreateFailedRepoLen)
+		repoErr = fmt.Errorf("envstore: failedRepo length %d exceeds limit %d", len(failedRepo), maxRecreateFailedRepoLen)
+		failedRepo = ""
 	}
 	if owner == "" || keepWindow <= 0 || now.IsZero() {
-		return nil
+		return repoErr
 	}
 	now = now.UTC()
 	if failedRepo != "" {
@@ -372,7 +377,7 @@ func (s *Store) ReleaseRecreateWriter(ctx context.Context, atespace, template, o
 		}
 		if cm == nil {
 			if failedRepo == "" || now.Sub(failedAt) >= keepWindow {
-				return nil
+				return repoErr
 			}
 			st := RecreateState{
 				FailedRepos: map[string]time.Time{failedRepo: failedAt},
@@ -388,7 +393,7 @@ func (s *Store) ReleaseRecreateWriter(ctx context.Context, atespace, template, o
 			if err != nil {
 				return fmt.Errorf("envstore: recording failed repo on recreate guard %s/%s: %w", s.namespace, name, err)
 			}
-			return nil
+			return repoErr
 		}
 		st, err := decodeRecreateState(cm)
 		if err != nil {
@@ -410,7 +415,7 @@ func (s *Store) ReleaseRecreateWriter(ctx context.Context, atespace, template, o
 			}
 		}
 		if !changed {
-			return nil
+			return repoErr
 		}
 		st = st.pruned(keepWindow, now)
 		if st.empty(now) {
@@ -418,7 +423,10 @@ func (s *Store) ReleaseRecreateWriter(ctx context.Context, atespace, template, o
 			if retry {
 				continue
 			}
-			return derr
+			if derr != nil {
+				return derr
+			}
+			return repoErr
 		}
 		if cm.UID == "" || cm.ResourceVersion == "" {
 			return fmt.Errorf("%w: recreate guard %s/%s lacks uid or resourceVersion", ErrInvalidRecord, s.namespace, name)
@@ -436,7 +444,7 @@ func (s *Store) ReleaseRecreateWriter(ctx context.Context, atespace, template, o
 		if err != nil {
 			return fmt.Errorf("envstore: releasing recreate writer %s/%s: %w", s.namespace, name, err)
 		}
-		return nil
+		return repoErr
 	}
 	return fmt.Errorf("%w: %s", ErrObjectChanged, name)
 }
@@ -459,11 +467,14 @@ func (s *Store) deleteGuardPreconditioned(ctx context.Context, cm *corev1.Config
 	return false, fmt.Errorf("envstore: deleting recreate guard %s/%s: %w", s.namespace, name, err)
 }
 
-func recreateCASBackoff(ctx context.Context, attempt int) error {
-	shift := min(attempt-1, 4)
+func recreateCASBackoffDelay(attempt int) time.Duration {
+	shift := min(max(attempt-1, 0), 4)
 	base := min(recreateCASBaseBackoff<<shift, recreateCASMaxBackoff)
-	delay := base + time.Duration(rand.Int64N(int64(base)))
-	timer := time.NewTimer(delay)
+	return min(base+time.Duration(rand.Int64N(int64(base))), recreateCASMaxBackoff)
+}
+
+func recreateCASBackoff(ctx context.Context, attempt int) error {
+	timer := time.NewTimer(recreateCASBackoffDelay(attempt))
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -475,14 +486,17 @@ func recreateCASBackoff(ctx context.Context, attempt int) error {
 
 // SweepRecreateGuards lists ConfigMaps carrying LabelRecreateGuard and deletes
 // any whose recreate lock, readers, and FailedRepos entries have all expired
-// at now (with a recreateClockSkew retention margin), using UID+ResourceVersion
-// preconditions (envstore.Verbs).
+// at now (widening FailedRepos and malformed CreationTimestamp retention by
+// recreateClockSkew), using UID+ResourceVersion preconditions (envstore.Verbs).
 func (s *Store) SweepRecreateGuards(ctx context.Context, keepWindow time.Duration, now time.Time) (int, error) {
 	if keepWindow <= 0 || now.IsZero() {
 		return 0, nil
 	}
 	now = now.UTC()
-	effectiveKeep := keepWindow + recreateClockSkew
+	effectiveKeep := time.Duration(math.MaxInt64)
+	if keepWindow <= time.Duration(math.MaxInt64)-recreateClockSkew {
+		effectiveKeep = keepWindow + recreateClockSkew
+	}
 	deleted := 0
 	var errs []error
 	cont := ""
@@ -553,6 +567,10 @@ func (s *Store) SweepRecreateGuards(ctx context.Context, keepWindow time.Duratio
 		if list.Continue == "" {
 			break
 		}
+		if list.Continue == cont {
+			errs = append(errs, fmt.Errorf("envstore: listing recreate guards in %s: server repeated continue token %q", s.namespace, cont))
+			break
+		}
 		cont = list.Continue
 	}
 	return deleted, errors.Join(errs...)
@@ -564,7 +582,7 @@ func (st RecreateState) pruned(keepWindow time.Duration, now time.Time) Recreate
 		RecreatingOwner: st.RecreatingOwner,
 		RecreatingUntil: st.RecreatingUntil,
 	}
-	if out.RecreatingOwner != "" && !now.Before(out.RecreatingUntil) {
+	if out.RecreatingOwner == "" || !now.Before(out.RecreatingUntil) {
 		out.RecreatingOwner = ""
 		out.RecreatingUntil = time.Time{}
 	}
