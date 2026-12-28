@@ -17,6 +17,30 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `pruneExpired` retention and `MaxRetainedProcesses` eviction order to exit-recording time, ignored
   `os.ErrClosed` in `CloseInput` during EOF waits, and stopped `kill(-pid, sig)` after `ESRCH` once
   the leader is reaped (`WF-26`, `WF-28`, #301).
+- `ate-env-api --template-gc-idle=D` (default `0`, off; at least `1h`, requires
+  `--environment-store=configmaps`) adds the opt-in derived-template garbage collection sweep, with
+  `--template-gc-failed-idle=F` (default `1h`, at least `20m`) for failed and stuck-baking
+  templates and `--template-gc-dry-run` (default `false`) to log and count would-be deletes without
+  deleting any template or record. `ate-env manifest` adds `--api-template-gc-idle` (requires
+  `--environment-metadata`), `--api-template-gc-failed-idle`, and `--api-template-gc-dry-run`,
+  rendering `--template-gc-*` flags with no change to the Kubernetes Role (`envstore.Verbs`). The
+  sweep runs at startup and every 5 minutes with ±10% jitter, marks candidates in batches of at most
+  25 with 30 s `gc_time` renewal, keeps templates referenced by any non-golden actor in their
+  atespace, any non-golden tag in any atespace, or a same-atespace template named
+  `<name>-<12 lowercase hex>` in a template list taken after each batch is marked, fails closed on
+  list errors, updates `gc_time` before calling `DeleteActorTemplate` with a `uid` precondition and
+  60 s timeout, resumes interrupted
+  `delete_time` deletes, and marks `gc=failed` after 5 counted `FailedPrecondition` or 60 s timeout
+  failures (deduplicated within 15 s via `delete_failure_time` on each replica's clock, so clock skew
+  between replicas can count two close failures twice). A derivation from a tracked derived base
+  checks and refreshes the base's record like any other use, so the sweep never deletes a base
+  under a successful derivation. Registers
+  `ate_env_api_template_gc_deleted_total{atespace,reason,dry_run}`,
+  `ate_env_api_template_gc_delete_failed_total{atespace}`, and
+  `ate_env_api_template_gc_sweep_failed_total{step}`. Requires global `ListActorTemplates` and
+  `ListTags` (global `viewer`) and `DeleteActorTemplate` (atespace `editor`) on the Substrate token
+  (docs/plans/ate-env-api/template-gc.md, `TG-16`, `TG-19`, `TG-21`, `TG-23` to `TG-38`, `TG-40` to
+  `TG-43`, #44).
 - `integrations/harbor`: `AteEnvEnvironment.attach()` now runs
   `ate-env <id> attach --api <url> --atespace <atespace>` as a child process inheriting stdin,
   stdout, and stderr, waits for it, and returns for any exit code so Harbor's `finally` still runs

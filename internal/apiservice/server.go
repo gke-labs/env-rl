@@ -79,19 +79,26 @@ type Server struct {
 	// is positive. Set it before the server serves.
 	TemplateStore *envstore.TemplateStore
 	// TemplateGCIdle, when positive, turns on derived-template last-use
-	// tracking, GC mark handling, the 10-minute create cap, and
-	// SweepTemplateRecords (TG-9 to TG-22, TG-44, TG-45). Zero, the default,
-	// leaves them off. A non-zero value must be at least MinTemplateGCIdle
-	// (1h) with a non-nil TemplateStore. No CLI flag exposes this field yet.
-	// Set it before the server serves.
+	// tracking, GC mark handling, the 10-minute create cap, and the template
+	// GC sweep (SweepTemplates, RunTemplateGCSweep, and SweepTemplateRecords).
+	// Zero, the default, leaves them off. A non-zero value must be at least
+	// MinTemplateGCIdle (1h) with a non-nil TemplateStore. The
+	// --template-gc-idle flag sets it. Set it before the server serves.
 	TemplateGCIdle time.Duration
 	// TemplateGCFailedIdle is the idle threshold for failed and stuck derived
-	// templates, used with TemplateGCIdle to compute T = min(D, F) for the
+	// templates, and combines with TemplateGCIdle as T = min(D, F) for the
 	// write-on-use interval G = min(T/10, 1h) and the TG-14 limit T/4. Zero
 	// means DefaultTemplateGCFailedIdle (1h). When TemplateGCIdle is positive,
 	// a non-zero value must be at least MinTemplateGCFailedIdle (20m). Ignored
-	// when TemplateGCIdle is zero. Set it before the server serves.
+	// when TemplateGCIdle is zero. The --template-gc-failed-idle flag sets it.
+	// Set it before the server serves.
 	TemplateGCFailedIdle time.Duration
+	// TemplateGCDryRun, when true, makes the template GC sweep log and count
+	// each template it would delete (dry_run="true"), clear its marks, and
+	// delete no template and no record (TG-32). Ignored when TemplateGCIdle is
+	// zero. The --template-gc-dry-run flag sets it. Set it before the server
+	// serves.
+	TemplateGCDryRun bool
 
 	// WakeBudget bounds how long a guest call waits for a suspended
 	// environment to wake; see ensureAwake. Zero means DefaultWakeBudget.
@@ -187,9 +194,10 @@ type Server struct {
 
 	// Metrics, when set, receives the create_to_ready and wake_wait
 	// observations, counts deadline delete failures, derived-template quota
-	// refusals, and tolerated template last-use write failures, and tracks the
-	// atespaces ate_env_api_environments reports (see EnvironmentCounts). Nil
-	// records nothing.
+	// refusals, template GC deletes and failures, and tolerated template
+	// last-use write failures, and tracks the atespaces
+	// ate_env_api_environments reports (see EnvironmentCounts). Nil records
+	// nothing.
 	Metrics *telemetry.Metrics
 
 	routerPoolMu  sync.Mutex
@@ -214,6 +222,10 @@ type Server struct {
 	// forkOps coalesces concurrent ForkEnvironment suspend/tag preparations
 	// on the same source environment (#69).
 	forkOps forkCoalescer
+	// now returns the wall clock for template GC timestamps written to or
+	// compared against shared objects (records, epoch, template create_time).
+	// Local elapsed-time deadlines and timers always use time.Now.
+	now func() time.Time
 }
 
 // New creates a new Server.
@@ -232,6 +244,7 @@ func New(client *ate.Client, routerAddr, hostSuffix string) *Server {
 		ProbeRunningBudget:   DefaultProbeRunningBudget,
 		EgressPolicyCacheTTL: DefaultEgressPolicyCacheTTL,
 		awakeEnvs:            newBoundedAwakeCache(defaultAwakeCapacity, defaultAwakeTTL),
+		now:                  time.Now,
 	}
 }
 
@@ -674,7 +687,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 				lock.mu.RUnlock()
 				deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
 				if gcOn {
-					seen = snapshotMark(gcCfg, atespace, name, time.Now())
+					seen = snapshotMark(gcCfg, atespace, name, gcCfg.now())
 					seen, err = s.waitForTemplateDeletingGC(ctx, gcCfg, atespace, name, tmpl.GetMetadata().GetUid(), forceAPIRead, seen, deleteDeadline)
 					if err != nil {
 						return "", nil, nil, time.Time{}, err
@@ -704,7 +717,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			}
 			if res.wait {
 				lock.mu.RUnlock()
-				seen = snapshotMark(gcCfg, atespace, name, time.Now())
+				seen = snapshotMark(gcCfg, atespace, name, gcCfg.now())
 				deleteDeadline, seen, err = s.waitAfterRecordUse(ctx, gcCfg, atespace, name, tmpl.GetMetadata().GetUid(), res, seen, deleteDeadline, waitOrigin)
 				if err != nil {
 					return "", nil, nil, time.Time{}, err
@@ -849,7 +862,19 @@ func checkImageTemplateDigest(tmpl *ateapipb.ActorTemplate, name, image string) 
 // CreateActorTemplate with beginCreate/finishCreate (see templateQuotaMode).
 // The returned template may have delete_time set; callers must check
 // templateDeleting before using it.
+//
+// When TemplateGCIdle is positive, reading base counts as a use of base:
+// useDirectTemplate obeys its gc marks and delete_time, refreshes its
+// last_used, and holds its read lock until CreateActorTemplate returns, which
+// must start within templateUseCap of the record check. A derivation that
+// succeeds thus keeps a tracked derived base for another idle period, also
+// across replicas (TG-27).
 func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, image string, quota templateQuotaMode) (*ateapipb.ActorTemplate, error) {
+	releaseBase, baseCheckedAt, err := s.useDirectTemplate(ctx, atespace, base)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseBase()
 	baseTmpl, err := s.client.GetActorTemplate(ctx, atespace, base)
 	if err != nil {
 		if errors.Is(err, ate.ErrNotFound) {
@@ -873,11 +898,25 @@ func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, 
 		}
 	}
 	track := quota != quotaReplaceBracketed && s.DerivedTemplatesPerAtespace > 0
-	created, err := s.createDerivedTemplate(ctx, atespace, name, derived, track)
+	createCtx := ctx
+	var capDeadline time.Time
+	if !baseCheckedAt.IsZero() {
+		capDeadline = baseCheckedAt.Add(templateUseCap)
+		if err := checkTemplateUseCap(ctx, base, capDeadline); err != nil {
+			return nil, err
+		}
+		var cancel context.CancelFunc
+		createCtx, cancel = context.WithDeadline(ctx, capDeadline)
+		defer cancel()
+	}
+	created, err := s.createDerivedTemplate(createCtx, atespace, name, derived, track)
 	if err == nil {
 		return created, nil
 	}
 	if !errors.Is(err, ate.ErrAlreadyExists) {
+		if !capDeadline.IsZero() {
+			return nil, mapTemplateUseCapErr(ctx, createCtx.Err(), capDeadline, base, err)
+		}
 		return nil, toGRPCError(err)
 	}
 	// A concurrent create won the race. It may have built the template for

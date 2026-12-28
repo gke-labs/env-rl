@@ -274,6 +274,37 @@ func TestObserveHelpers(t *testing.T) {
 	if got := counterValue(t, m, MetricTemplateLastUseWriteFailed, nil); got != 1 {
 		t.Errorf("template_last_use_write_failed_total = %v, want 1", got)
 	}
+	for _, step := range []string{TemplateGCStepList, TemplateGCStepPermission, TemplateGCStepStore, TemplateGCStepDelete} {
+		if got := counterValue(t, m, MetricTemplateGCSweepFailed, map[string]string{"step": step}); got != 0 {
+			t.Errorf("template_gc_sweep_failed{%s} before count = %v, want 0", step, got)
+		}
+	}
+	for _, reason := range []string{TemplateGCReasonIdle, TemplateGCReasonFailed, TemplateGCReasonStuck} {
+		for _, dryRun := range []string{"false", "true"} {
+			if got := counterValue(t, m, MetricTemplateGCDeleted, map[string]string{"atespace": "ate-env", "reason": reason, "dry_run": dryRun}); got != 0 {
+				t.Errorf("template_gc_deleted{%s,%s} before count = %v, want 0", reason, dryRun, got)
+			}
+		}
+	}
+	if got := counterValue(t, m, MetricTemplateGCDeleteFailed, map[string]string{"atespace": "ate-env"}); got != 0 {
+		t.Errorf("template_gc_delete_failed{ate-env} before count = %v, want 0", got)
+	}
+	m.CountTemplateGCDeleted("ate-env", TemplateGCReasonIdle, false)
+	m.CountTemplateGCDeleted("ate-env", TemplateGCReasonStuck, true)
+	m.CountTemplateGCDeleteFailed("ate-env")
+	m.CountTemplateGCSweepFailed(TemplateGCStepPermission)
+	if got := counterValue(t, m, MetricTemplateGCDeleted, map[string]string{"atespace": "ate-env", "reason": "idle", "dry_run": "false"}); got != 1 {
+		t.Errorf("template_gc_deleted{idle,false} = %v, want 1", got)
+	}
+	if got := counterValue(t, m, MetricTemplateGCDeleted, map[string]string{"atespace": "ate-env", "reason": "stuck", "dry_run": "true"}); got != 1 {
+		t.Errorf("template_gc_deleted{stuck,true} = %v, want 1", got)
+	}
+	if got := counterValue(t, m, MetricTemplateGCDeleteFailed, map[string]string{"atespace": "ate-env"}); got != 1 {
+		t.Errorf("template_gc_delete_failed{ate-env} = %v, want 1", got)
+	}
+	if got := counterValue(t, m, MetricTemplateGCSweepFailed, map[string]string{"step": "permission"}); got != 1 {
+		t.Errorf("template_gc_sweep_failed{permission} = %v, want 1", got)
+	}
 }
 
 // A nil *Metrics is the disabled state: every method is safe and does nothing.
@@ -284,6 +315,9 @@ func TestNilMetrics(t *testing.T) {
 	m.ObserveWakeWait(WakeOutcomeError, time.Second)
 	m.ObserveCreateToReady("a", ReadyStatusOK, time.Second)
 	m.CountTemplateQuotaRefused("a")
+	m.CountTemplateGCDeleted("a", TemplateGCReasonFailed, false)
+	m.CountTemplateGCDeleteFailed("a")
+	m.CountTemplateGCSweepFailed(TemplateGCStepList)
 	m.CountTemplateLastUseWriteFailed()
 	m.SetEnvironmentSource(nil)
 	m.observeRequest("/x", nil, time.Second)
