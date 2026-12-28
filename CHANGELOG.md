@@ -25,6 +25,17 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   retained non-golden tags, while concurrent tag deletion still has the documented gap), and
   mixed-version rolling upgrades lack cross-replica protection until all replicas run the guard
   (Ref #26, #373).
+- `benchmarking`, `clients/python`: add process-lifetime per-family mergeable `DDSketch` latency
+  digests (`alpha=0.01`, approximate quantiles within 1% relative error, bin count bounded per
+  latency range, zero extra Prometheus series) in `ate_env_rl.telemetry.metrics` (`DDSketch`,
+  `write_metrics_summary`, `merge_metrics_summaries`, re-exported from `ate_env_rl.telemetry`).
+  Setting `ENV_BENCH_METRICS_SUMMARY_PATH` exports `metrics-summary*.json` from `Observer.run` in
+  `ENV_BENCH_MODE=measure` and from `benchmarking/swebench/run_fleet_bench.py`. `bench report` and
+  `bench run` merge either a single `metrics-summary.json` or worker files (`metrics-summary-*.json`
+  and `metrics_summaries/*.json`), reject mixed merged+worker files, duplicate `worker_id`,
+  mismatched `run_id`, and mismatched sketch parameters, skip partial sketches, and upgrade
+  matching latency families from bucket-interpolated `source: prom` quantiles to
+  `source: client_sketch` when the summary count covers at least the `prom` count (`AC-28`, #363).
 - `clients/python`: added opt-in `FleetConfig.max_running_per_pool` (`int` or per-pool `dict[str, int]`,
   default `None`; unsorted comma-separated `k=v` keys are canonicalized) and `running_per_pool()`
   (capped, non-zero pools by canonical selector, or `{}` when disabled) on `SandboxFleet` and

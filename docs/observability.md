@@ -309,6 +309,28 @@ builds on the same telemetry rather than a second copy of it:
   or `$ARTIFACT_DIR/trace.jsonl`; `swebench-loader convert-trace` turns them into a replayable schedule and trajectories.
   `ENV_BENCH_MODE=measure` writes no per-call lines. An explicit
   `enable_tracing` exports spans over OTLP in either mode.
+- Setting `ENV_BENCH_METRICS_SUMMARY_PATH` (file path or directory) exports
+  process-lifetime per-family `DDSketch` latency digests (`alpha=0.01`,
+  approximate quantiles within 1% relative error, zero extra Prometheus series)
+  from `Observer.run` in `ENV_BENCH_MODE=measure` and from
+  `benchmarking/swebench/run_fleet_bench.py` (which resets in-memory metrics at
+  run start and records client ops/subphases whenever
+  `ENV_BENCH_METRICS_SUMMARY_PATH` is configured, even outside
+  `ENV_BENCH_MODE=measure`, while `Observer.run` and direct `Env`/`Client`
+  recording stay gated on `ENV_BENCH_MODE=measure` or `enable_client_metrics()`).
+  Directory targets write `metrics-summary-<worker_id>.json` when a non-empty
+  worker ID is passed via `set_bench_context(worker=...)`, `write_metrics_summary(worker_id=...)`,
+  or `run_fleet_bench.py --worker` (`get_bench_context()` does not read
+  `ENV_BENCH_WORKER`; without a worker ID it writes `metrics-summary.json`).
+  `bench report` and `bench run` merge either a single `metrics-summary.json` or
+  worker files (`metrics-summary-*.json` and `metrics_summaries/*.json`,
+  rejecting mixed merged+worker layouts including `metrics_summaries/metrics-summary.json`
+  beside worker files, duplicate non-empty `worker_id`, mismatched non-empty
+  `run_id` across files, events, or `measurements.json`, and multi-run reports;
+  note `bench spinup`/`spindown`/`measure` default `-run-id` to `"rlb"`). They
+  upgrade matching families from bucket-interpolated `source: prom` quantiles to
+  `source: client_sketch` whenever sketches are complete and cover at least the
+  existing `prom` count.
 
 The two reports answer different questions. `bench report` is the
 benchmark-of-record: steady-state windows, percentiles and A/B comparisons
