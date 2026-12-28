@@ -38,16 +38,21 @@ $ ate-env snapshot delete snap1   # once no clone still borrows snap1
 ```
 
 `ate-env snapshot` shares `--api`, `--atespace`, and the auth and TLS flags across `create`, `get`,
-`list`, and `delete`. `snapshot create` and `snapshot get` accept `--json` for protobuf JSON output.
-`snapshot list` hides internal `fork-*` tags unless `--include-internal` is set, follows
-`next_page_token` across every page by default (including pages left empty by filtering), and reads
-one page when `--page-size` or `--page-token` is set (printing `next page token: <token>` in text
-mode when more tags remain, or `next_page_token` in `--json`). `snapshot delete` accepts `--force`
-to skip the borrower check, which makes any borrowing environment unrecoverable.
+`list`, and `delete`, and rejects an explicit empty `--atespace` before dialing. `snapshot create`
+and `snapshot get` accept `--json` for protobuf JSON output. `snapshot list` hides internal
+`fork-*` tags unless `--include-internal` is set, follows `next_page_token` across every page by
+default (1000 tags per page, including pages left empty by filtering), and reads one page when
+`--page-size` or `--page-token` is set (printing `next page token: <token>` in text mode when more
+tags remain, or `next_page_token` in `--json`). `snapshot delete` accepts `--force` to skip the
+borrower check, which makes any borrowing environment unrecoverable. Substrate golden tags and tags
+outside `TAG_SCOPE_ATESPACE` stay refused even with `--force`.
 `ate-env create <id> --from-snapshot` refuses `--template`, `--template-atespace`, `--rootfs-image`,
 and an empty value before dialing. `ate-env fork` takes either `<id>` (with optional
 `--snapshot-id`) or `--from-snapshot`, prints one copy ID per line by default, and prints one JSON
-object with `ids` and `source_tag` under `--json`.
+object with `ids` and `source_tag` under `--json`. With `--from-snapshot`, copies get the server
+default egress policy or deny all egress, unlike `fork <id>`, which copies the source's egress
+policy rules. A cut-off `--snapshot-id` create (like a cut-off `snapshot create`) returns an error
+and leaves any stored tag in place.
 
 Subcommand names (`create`, `get`, `image-status`, `placement-domains`, `warm-image`, `delete`,
 `suspend`, `fork`, `snapshot`, `manifest`, `server-info`, `help`, `completion`) are reserved: `ate-env create` rejects them as environment IDs, because `ate-env <id> ...` cannot reach

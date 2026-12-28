@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"maps"
 	"net"
 	"os"
@@ -140,6 +141,12 @@ func (f *snapshotCLIFixture) lastCall() recordedRPC {
 	return f.calls[len(f.calls)-1]
 }
 
+func (f *snapshotCLIFixture) callsSince(idx int) []recordedRPC {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls[idx:])
+}
+
 func clearCLIEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{"SUBSTRATE_ENV_API", authTokenEnv, authTokenFileEnv, tlsCAFileEnv, tlsServerNameEnv, tlsClientCertEnv} {
@@ -202,13 +209,33 @@ func makeCLITag(atespace, name, uid, sourceActor, tmplUID string, scope ateapipb
 
 func runCLISplit(t *testing.T, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
-	root := newRootCommand(args, nil)
 	var outBuf, errBuf bytes.Buffer
-	root.SetOut(&outBuf)
-	root.SetErr(&errBuf)
-	root.SetArgs(args)
-	err = root.Execute()
+	err = runCLIWithIO(t, t.Context(), &outBuf, &errBuf, args...)
 	return outBuf.String(), errBuf.String(), err
+}
+
+func runCLIWithIO(t *testing.T, ctx context.Context, out, errOut io.Writer, args ...string) error {
+	t.Helper()
+	root := newRootCommand(args, nil)
+	root.SetOut(out)
+	root.SetErr(errOut)
+	root.SetArgs(args)
+	return root.ExecuteContext(ctx)
+}
+
+type failOnWriter struct {
+	failOn int
+	err    error
+	writes int
+	buf    bytes.Buffer
+}
+
+func (w *failOnWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.writes == w.failOn {
+		return 0, w.err
+	}
+	return w.buf.Write(p)
 }
 
 func assertSnapshotJSONKeys(t *testing.T, raw map[string]any) {
@@ -229,18 +256,57 @@ func assertSnapshotJSONKeys(t *testing.T, raw map[string]any) {
 
 type snapshotEdgeStub struct {
 	ateenvv1alpha.UnimplementedEnvironmentServiceServer
-	snaps    map[string]*ateenvv1alpha.Snapshot
-	listResp *ateenvv1alpha.ListSnapshotsResponse
-	lists    atomic.Int64
+	snaps map[string]*ateenvv1alpha.Snapshot
+
+	mu       sync.Mutex
+	lists    int
+	maxLists int
+	listFn   func(call int, req *ateenvv1alpha.ListSnapshotsRequest) (*ateenvv1alpha.ListSnapshotsResponse, error)
+	forkResp *ateenvv1alpha.ForkEnvironmentResponse
+}
+
+func (s *snapshotEdgeStub) setList(maxCalls int, fn func(call int, req *ateenvv1alpha.ListSnapshotsRequest) (*ateenvv1alpha.ListSnapshotsResponse, error)) {
+	s.mu.Lock()
+	s.lists = 0
+	s.maxLists = maxCalls
+	s.listFn = fn
+	s.mu.Unlock()
+}
+
+func (s *snapshotEdgeStub) listCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lists
+}
+
+func (s *snapshotEdgeStub) setFork(resp *ateenvv1alpha.ForkEnvironmentResponse) {
+	s.mu.Lock()
+	s.forkResp = resp
+	s.mu.Unlock()
 }
 
 func (s *snapshotEdgeStub) GetSnapshot(_ context.Context, req *ateenvv1alpha.GetSnapshotRequest) (*ateenvv1alpha.GetSnapshotResponse, error) {
 	return &ateenvv1alpha.GetSnapshotResponse{Snapshot: s.snaps[req.GetId()]}, nil
 }
 
-func (s *snapshotEdgeStub) ListSnapshots(context.Context, *ateenvv1alpha.ListSnapshotsRequest) (*ateenvv1alpha.ListSnapshotsResponse, error) {
-	s.lists.Add(1)
-	return s.listResp, nil
+func (s *snapshotEdgeStub) ListSnapshots(_ context.Context, req *ateenvv1alpha.ListSnapshotsRequest) (*ateenvv1alpha.ListSnapshotsResponse, error) {
+	s.mu.Lock()
+	s.lists++
+	call := s.lists
+	maxCalls := s.maxLists
+	fn := s.listFn
+	s.mu.Unlock()
+	if maxCalls > 0 && call > maxCalls {
+		return nil, status.Errorf(codes.ResourceExhausted, "stub list call limit %d exceeded", maxCalls)
+	}
+	return fn(call, req)
+}
+
+func (s *snapshotEdgeStub) ForkEnvironment(context.Context, *ateenvv1alpha.ForkEnvironmentRequest) (*ateenvv1alpha.ForkEnvironmentResponse, error) {
+	s.mu.Lock()
+	resp := s.forkResp
+	s.mu.Unlock()
+	return resp, nil
 }
 
 // TestSN18SnapshotCommands checks SN-18 for `ate-env snapshot` (`create`,
@@ -264,9 +330,9 @@ func TestSN18SnapshotCommands(t *testing.T) {
 			{[]string{"snapshot", "--api", f.addr}, []string{"create", "get", "list", "delete"}},
 			{[]string{"snapshot", "create", "--help"}, []string{"--from", "--json", "--api", "--atespace", "leaves any stored tag in place"}},
 			{[]string{"snapshot", "get", "--help"}, []string{"--json", "--api", "--atespace"}},
-			{[]string{"snapshot", "list", "--help"}, []string{"--include-internal", "--page-size", "--page-token", "--json"}},
-			{[]string{"snapshot", "delete", "--help"}, []string{"--force", "--api", "--atespace"}},
-			{[]string{"fork", "--help"}, []string{"ate-env fork [<id>] [flags]", "--from-snapshot", "--snapshot-id", "--json"}},
+			{[]string{"snapshot", "list", "--help"}, []string{"--include-internal", "--page-size", "--page-token", "--json", "1000 tags per page"}},
+			{[]string{"snapshot", "delete", "--help"}, []string{"--force", "--api", "--atespace", "TAG_SCOPE_ATESPACE", "stay refused"}},
+			{[]string{"fork", "--help"}, []string{"ate-env fork [<id>] [flags]", "--from-snapshot", "--snapshot-id", "--json", "default egress policy", "leaves any stored tag in place", "50 characters"}},
 			{[]string{"fork", "-h"}, []string{"--from-snapshot", "--snapshot-id"}},
 		} {
 			out, err := runCLI(t, tc.args...)
@@ -284,26 +350,13 @@ func TestSN18SnapshotCommands(t *testing.T) {
 		for _, args := range [][]string{
 			{"snapshot", "bogus"},
 			{"snapshot", "--api", f.addr, "bogus"},
-			{"snapshot", "ttl", "snap-1"},
+			{"snapshot", "nonexistent", "snap-1"},
 		} {
 			var stderr bytes.Buffer
 			code := run(args, &stderr)
 			if code != 1 || !strings.Contains(stderr.String(), "ate-env: unknown command") {
 				t.Errorf("run(%v) = (%d, %q), want exit 1 and unknown command", args, code, stderr.String())
 			}
-		}
-
-		// PR 5 policy flags stay absent in PR 2.
-		snapCmd := newSnapshotCommand()
-		for _, sub := range snapCmd.Commands() {
-			for _, forbidden := range []string{"ttl", "snapshot-ttl", "label", "label-selector"} {
-				if sub.Flags().Lookup(forbidden) != nil {
-					t.Errorf("snapshot %s unexpectedly defines --%s", sub.Name(), forbidden)
-				}
-			}
-		}
-		if newForkCommand().Flags().Lookup("snapshot-ttl") != nil {
-			t.Error("fork unexpectedly defines --snapshot-ttl")
 		}
 
 		if rpcs, accepts := f.counts(); rpcs != 0 || accepts != 0 {
@@ -324,17 +377,22 @@ func TestSN18SnapshotCommands(t *testing.T) {
 			{"create extra arg", []string{"snapshot", "create", "s1", "src", "--from", "src"}, "accepts 1 arg(s), received 2"},
 			{"create missing from", []string{"snapshot", "create", "s1"}, "--from is required"},
 			{"create empty from", []string{"snapshot", "create", "s1", "--from", ""}, "--from must not be empty"},
+			{"create empty atespace", []string{"snapshot", "create", "s1", "--from", "src", "--atespace", ""}, "--atespace must not be empty; omit it for the default"},
 			{"get missing id", []string{"snapshot", "get"}, "accepts 1 arg(s), received 0"},
 			{"get empty id", []string{"snapshot", "get", ""}, "snapshot id must not be empty"},
 			{"get extra arg", []string{"snapshot", "get", "s1", "s2"}, "accepts 1 arg(s), received 2"},
+			{"get empty atespace", []string{"snapshot", "get", "s1", "--atespace", ""}, "--atespace must not be empty; omit it for the default"},
 			{"list extra arg", []string{"snapshot", "list", "extra"}, "unknown command"},
 			{"list negative page-size", []string{"snapshot", "list", "--page-size", "-1"}, "--page-size must not be negative"},
 			{"list page-size int32 overflow", []string{"snapshot", "list", "--page-size", "2147483648"}, "value out of range"},
 			{"list page-size int32 underflow", []string{"snapshot", "list", "--page-size", "-2147483649"}, "value out of range"},
 			{"list page-size non-int", []string{"snapshot", "list", "--page-size", "abc"}, "invalid argument"},
+			{"list empty atespace", []string{"snapshot", "list", "--atespace", ""}, "--atespace must not be empty; omit it for the default"},
 			{"delete missing id", []string{"snapshot", "delete"}, "accepts 1 arg(s), received 0"},
 			{"delete empty id", []string{"snapshot", "delete", ""}, "snapshot id must not be empty"},
 			{"delete extra arg", []string{"snapshot", "delete", "s1", "s2"}, "accepts 1 arg(s), received 2"},
+			{"delete empty atespace", []string{"snapshot", "delete", "s1", "--atespace", "", "--force"}, "--atespace must not be empty; omit it for the default"},
+			{"delete empty atespace before subcommand", []string{"snapshot", "--atespace", "", "delete", "s1", "--force"}, "--atespace must not be empty; omit it for the default"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -561,6 +619,7 @@ func TestSN18SnapshotCommands(t *testing.T) {
 	t.Run("pagination and empty filtered pages", func(t *testing.T) {
 		f := newSnapshotCLIFixture(t)
 		seedCLITemplate(f.control, apiservice.DefaultAtespace, apiservice.DefaultTemplate, "aaa-golden")
+		seedCLITemplate(f.control, "team-a", "custom", "tmpl-team-a")
 		ts := timestamppb.New(time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC))
 		for _, tag := range []*ateapipb.Tag{
 			makeCLITag(apiservice.DefaultAtespace, "aaa-golden", "u0", "aaa-golden", "aaa-golden", ateapipb.TagScope_TAG_SCOPE_ATESPACE, ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED, "gs://b/0", ts),
@@ -568,8 +627,26 @@ func TestSN18SnapshotCommands(t *testing.T) {
 			makeCLITag(apiservice.DefaultAtespace, "fork-0002", "u2", "src", "aaa-golden", ateapipb.TagScope_TAG_SCOPE_ATESPACE, ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED, "gs://b/2", ts),
 			makeCLITag(apiservice.DefaultAtespace, "z-snap-1", "u3", "src", "aaa-golden", ateapipb.TagScope_TAG_SCOPE_ATESPACE, ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED, "gs://b/3", ts),
 			makeCLITag(apiservice.DefaultAtespace, "z-snap-2", "u4", "src", "aaa-golden", ateapipb.TagScope_TAG_SCOPE_ATESPACE, ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED, "gs://b/4", ts),
+			makeCLITag("team-a", "fork-team-1", "ua1", "src-a", "tmpl-team-a", ateapipb.TagScope_TAG_SCOPE_ATESPACE, ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED, "gs://b/a1", ts),
+			makeCLITag("team-a", "z-team-1", "ua2", "src-a", "tmpl-team-a", ateapipb.TagScope_TAG_SCOPE_ATESPACE, ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED, "gs://b/a2", ts),
 		} {
 			f.control.AddTag(tag)
+		}
+
+		// Single-page mode forwards --atespace and --include-internal.
+		teamOut, stderr, err := runCLISplit(t, "snapshot", "list", "--api", f.addr, "--atespace", "team-a", "--include-internal", "--page-size", "1")
+		if err != nil || stderr != "" {
+			t.Fatalf("list team-a single page: err=%v stderr=%q out=%q", err, stderr, teamOut)
+		}
+		if req, ok := f.lastCall().req.(*ateenvv1alpha.ListSnapshotsRequest); !ok ||
+			req.GetAtespace() != "team-a" || !req.GetIncludeInternal() || req.GetPageSize() != 1 || req.GetPageToken() != "" {
+			t.Errorf("team-a single-page req = %v, want atespace=team-a include_internal=true page_size=1", f.lastCall().req)
+		}
+		teamLines := strings.Split(strings.TrimSpace(teamOut), "\n")
+		if len(teamLines) != 3 ||
+			!slices.Equal(strings.Fields(teamLines[1]), []string{"fork-team-1", "ready", "fork", "src-a", "team-a/custom", "2026-12-28T15:00:00Z"}) ||
+			!strings.HasPrefix(teamLines[2], "next page token: ") {
+			t.Errorf("team-a single-page output = %q", teamOut)
 		}
 
 		// Single-page text mode on an empty filtered page prints header and next page token.
@@ -589,7 +666,11 @@ func TestSN18SnapshotCommands(t *testing.T) {
 			token      string
 			lastToken  string
 		)
-		for {
+		const maxPages = 10
+		for i := 0; ; i++ {
+			if i >= maxPages {
+				t.Fatalf("pagination exceeded %d pages (last token %q)", maxPages, token)
+			}
 			args := []string{"snapshot", "list", "--api", f.addr, "--page-size", "1", "--json"}
 			if token != "" {
 				args = append(args, "--page-token", token)
@@ -650,6 +731,9 @@ func TestSN18SnapshotCommands(t *testing.T) {
 			if after-before != 1 {
 				t.Errorf("list %v sent %d RPCs, want 1", extra, after-before)
 			}
+			if req, ok := f.lastCall().req.(*ateenvv1alpha.ListSnapshotsRequest); !ok || req.GetPageSize() != 0 {
+				t.Errorf("list %v req = %v, want page_size 0", extra, f.lastCall().req)
+			}
 			var page ateenvv1alpha.ListSnapshotsResponse
 			if err := protojson.Unmarshal([]byte(out), &page); err != nil {
 				t.Fatalf("unmarshal %v: %v", extra, err)
@@ -659,10 +743,21 @@ func TestSN18SnapshotCommands(t *testing.T) {
 			}
 		}
 
-		// Without --page-size or --page-token, list auto-pages across empty filtered pages.
+		// Without --page-size or --page-token, list auto-pages at MaxListPageSize
+		// across empty filtered pages.
+		autoBefore, _ := f.counts()
 		autoOut, err := runCLI(t, "snapshot", "list", "--api", f.addr)
 		if err != nil {
 			t.Fatalf("auto-page list: %v\n%s", err, autoOut)
+		}
+		autoCalls := f.callsSince(autoBefore)
+		if len(autoCalls) != 5 {
+			t.Errorf("auto-page list sent %d RPCs, want 5", len(autoCalls))
+		}
+		for i, c := range autoCalls {
+			if req, ok := c.req.(*ateenvv1alpha.ListSnapshotsRequest); !ok || req.GetPageSize() != apiservice.MaxListPageSize {
+				t.Errorf("auto-page call %d req = %v, want page_size %d", i, c.req, apiservice.MaxListPageSize)
+			}
 		}
 		if strings.Contains(autoOut, "next page token:") {
 			t.Errorf("auto-page list printed next page token:\n%s", autoOut)
@@ -689,12 +784,21 @@ func TestSN18SnapshotCommands(t *testing.T) {
 		}
 	})
 
-	t.Run("optional fields escaping and repeated page token", func(t *testing.T) {
+	t.Run("optional fields escaping pagination errors and writers", func(t *testing.T) {
 		bare := &ateenvv1alpha.Snapshot{
 			Id:       "snap-bare",
 			Atespace: "ate-env",
 			Status:   ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_PENDING,
 			Origin:   ateenvv1alpha.SnapshotOrigin_SNAPSHOT_ORIGIN_USER,
+		}
+		ctrl := &ateenvv1alpha.Snapshot{
+			Id:                  "a\fb\x1b[2J",
+			Atespace:            "ns\nfake",
+			SourceEnvironmentId: "src\tcol",
+			Template:            &ateenvv1alpha.Template{Atespace: "ta\r", Name: "tn\a"},
+			TemplateUid:         "uid\x1b[0m",
+			Status:              ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_READY,
+			Origin:              ateenvv1alpha.SnapshotOrigin_SNAPSHOT_ORIGIN_USER,
 		}
 		stub := &snapshotEdgeStub{
 			snaps: map[string]*ateenvv1alpha.Snapshot{
@@ -709,17 +813,30 @@ func TestSN18SnapshotCommands(t *testing.T) {
 					CreateTime:          timestamppb.New(time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)),
 					ExpireTime:          timestamppb.New(time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)),
 					Labels: map[string]string{
-						"z-note": "ok\x1b[2J\nstatus: fake\r",
-						"a-run":  "r1",
+						"z-note":        "ok\x1b[2J\nstatus: fake\r",
+						"k\x1b[1m\nkey": "v",
+						"a-run":         "r1",
 					},
 				},
 				"snap-bare": bare,
-			},
-			listResp: &ateenvv1alpha.ListSnapshotsResponse{
-				Snapshots:     []*ateenvv1alpha.Snapshot{bare},
-				NextPageToken: "tok\x1b[31m\nloop",
+				"snap-ctrl": ctrl,
+				"snap-odd": {
+					Id:         "snap-odd",
+					Atespace:   "ate-env",
+					Template:   &ateenvv1alpha.Template{Name: "only-name"},
+					Status:     ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_DELETING,
+					Origin:     ateenvv1alpha.SnapshotOrigin_SNAPSHOT_ORIGIN_FORK,
+					CreateTime: &timestamppb.Timestamp{Nanos: -1},
+					ExpireTime: &timestamppb.Timestamp{Seconds: 999999999999},
+				},
 			},
 		}
+		stub.setList(10, func(int, *ateenvv1alpha.ListSnapshotsRequest) (*ateenvv1alpha.ListSnapshotsResponse, error) {
+			return &ateenvv1alpha.ListSnapshotsResponse{
+				Snapshots:     []*ateenvv1alpha.Snapshot{bare},
+				NextPageToken: "tok\x1b[31m\nloop",
+			}, nil
+		})
 		srv := grpc.NewServer()
 		ateenvv1alpha.RegisterEnvironmentServiceServer(srv, stub)
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -740,7 +857,7 @@ func TestSN18SnapshotCommands(t *testing.T) {
 		if !strings.Contains(out, "expire time: 2026-12-29T10:00:00Z\n") {
 			t.Errorf("get output missing expire time:\n%s", out)
 		}
-		if !strings.Contains(out, `labels: a-run=r1,z-note=ok\x1b[2J\nstatus: fake\r`+"\n") {
+		if !strings.Contains(out, `labels: a-run=r1,k\x1b[1m\nkey=v,z-note=ok\x1b[2J\nstatus: fake\r`+"\n") {
 			t.Errorf("get output missing escaped sorted labels:\n%s", out)
 		}
 
@@ -751,6 +868,39 @@ func TestSN18SnapshotCommands(t *testing.T) {
 		const wantBare = "id: snap-bare\natespace: ate-env\nsource environment: -\ntemplate: -\ntemplate uid: -\nstatus: pending\norigin: user\ncreate time: -\n"
 		if bareOut != wantBare {
 			t.Errorf("get snap-bare =\n%s\nwant:\n%s", bareOut, wantBare)
+		}
+
+		// Empty Template.Atespace omits the slash; invalid non-nil timestamps
+		// render as "-" in text and fail protojson marshaling in --json.
+		oddOut, err := runCLI(t, "snapshot", "get", "snap-odd", "--api", addr)
+		if err != nil {
+			t.Fatalf("get snap-odd: %v", err)
+		}
+		const wantOdd = "id: snap-odd\natespace: ate-env\nsource environment: -\ntemplate: only-name\ntemplate uid: -\nstatus: deleting\norigin: fork\ncreate time: -\nexpire time: -\n"
+		if oddOut != wantOdd {
+			t.Errorf("get snap-odd =\n%s\nwant:\n%s", oddOut, wantOdd)
+		}
+		if _, err := runCLI(t, "snapshot", "get", "snap-odd", "--json", "--api", addr); err == nil {
+			t.Error("get snap-odd --json succeeded, want protojson timestamp error")
+		}
+
+		// Control characters in id, atespace, source, template, and template_uid
+		// are escaped in get and list.
+		ctrlOut, err := runCLI(t, "snapshot", "get", "snap-ctrl", "--api", addr)
+		if err != nil {
+			t.Fatalf("get snap-ctrl: %v", err)
+		}
+		if strings.ContainsAny(ctrlOut, "\f\x1b\r\t\a") {
+			t.Errorf("get snap-ctrl contains raw control characters: %q", ctrlOut)
+		}
+		const wantCtrl = `id: a\fb\x1b[2J` + "\n" +
+			`atespace: ns\nfake` + "\n" +
+			`source environment: src\tcol` + "\n" +
+			`template: ta\r/tn\a` + "\n" +
+			`template uid: uid\x1b[0m` + "\n" +
+			"status: ready\norigin: user\ncreate time: -\n"
+		if ctrlOut != wantCtrl {
+			t.Errorf("get snap-ctrl =\n%s\nwant:\n%s", ctrlOut, wantCtrl)
 		}
 
 		pageOut, err := runCLI(t, "snapshot", "list", "--api", addr, "--page-size", "1")
@@ -765,12 +915,101 @@ func TestSN18SnapshotCommands(t *testing.T) {
 			t.Errorf("single-page bare row = %q", pageOut)
 		}
 
-		stub.lists.Store(0)
-		if _, err := runCLI(t, "snapshot", "list", "--api", addr); err == nil || !strings.Contains(err.Error(), "server repeated page token") {
+		// Repeated page token (1-cycle) stops at 2 calls with empty stdout.
+		stub.setList(10, func(int, *ateenvv1alpha.ListSnapshotsRequest) (*ateenvv1alpha.ListSnapshotsResponse, error) {
+			return &ateenvv1alpha.ListSnapshotsResponse{
+				Snapshots:     []*ateenvv1alpha.Snapshot{bare},
+				NextPageToken: "tok\x1b[31m\nloop",
+			}, nil
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		var outBuf, errBuf bytes.Buffer
+		if err := runCLIWithIO(t, ctx, &outBuf, &errBuf, "snapshot", "list", "--api", addr); err == nil || !strings.Contains(err.Error(), "server repeated page token") {
 			t.Errorf("auto-page on repeated token = %v, want repeated page token error", err)
 		}
-		if got := stub.lists.Load(); got != 2 {
-			t.Errorf("repeated token sent %d ListSnapshots calls, want 2", got)
+		if got := stub.listCount(); got != 2 || outBuf.Len() != 0 {
+			t.Errorf("repeated token calls=%d stdout=%q, want 2 and empty", got, outBuf.String())
+		}
+
+		// Repeated page token (2-cycle A -> B -> A) stops at 3 calls with empty stdout.
+		tokens := []string{"A", "B", "A"}
+		stub.setList(10, func(call int, _ *ateenvv1alpha.ListSnapshotsRequest) (*ateenvv1alpha.ListSnapshotsResponse, error) {
+			return &ateenvv1alpha.ListSnapshotsResponse{
+				Snapshots:     []*ateenvv1alpha.Snapshot{bare},
+				NextPageToken: tokens[(call-1)%len(tokens)],
+			}, nil
+		})
+		outBuf.Reset()
+		if err := runCLIWithIO(t, ctx, &outBuf, &errBuf, "snapshot", "list", "--api", addr); err == nil || !strings.Contains(err.Error(), `server repeated page token "A"`) {
+			t.Errorf("auto-page on 2-cycle = %v, want repeated page token A", err)
+		}
+		if got := stub.listCount(); got != 3 || outBuf.Len() != 0 {
+			t.Errorf("2-cycle calls=%d stdout=%q, want 3 and empty", got, outBuf.String())
+		}
+
+		// Page-2 error leaves stdout empty in both text and JSON modes.
+		for _, extra := range [][]string{nil, {"--json"}} {
+			stub.setList(10, func(call int, _ *ateenvv1alpha.ListSnapshotsRequest) (*ateenvv1alpha.ListSnapshotsResponse, error) {
+				if call == 1 {
+					return &ateenvv1alpha.ListSnapshotsResponse{
+						Snapshots:     []*ateenvv1alpha.Snapshot{bare},
+						NextPageToken: "p2",
+					}, nil
+				}
+				return nil, status.Error(codes.Unavailable, "page 2 down")
+			})
+			outBuf.Reset()
+			args := append([]string{"snapshot", "list", "--api", addr}, extra...)
+			err := runCLIWithIO(t, ctx, &outBuf, &errBuf, args...)
+			if status.Code(err) != codes.Unavailable || stub.listCount() != 2 || outBuf.Len() != 0 {
+				t.Errorf("page-2 error %v: err=%v calls=%d stdout=%q", extra, err, stub.listCount(), outBuf.String())
+			}
+		}
+
+		// Control characters in snapshot list stay escaped, and a fail-once
+		// writer with Id containing '\f' returns the write error.
+		stub.setList(10, func(int, *ateenvv1alpha.ListSnapshotsRequest) (*ateenvv1alpha.ListSnapshotsResponse, error) {
+			return &ateenvv1alpha.ListSnapshotsResponse{Snapshots: []*ateenvv1alpha.Snapshot{ctrl}}, nil
+		})
+		ctrlList, err := runCLI(t, "snapshot", "list", "--api", addr)
+		if err != nil {
+			t.Fatalf("list ctrl: %v", err)
+		}
+		if strings.ContainsAny(ctrlList, "\f\x1b\r\t\a") {
+			t.Errorf("list ctrl contains raw control characters: %q", ctrlList)
+		}
+		if ctrlLines := strings.Split(strings.TrimSpace(ctrlList), "\n"); len(ctrlLines) != 2 ||
+			!slices.Equal(strings.Fields(ctrlLines[1]), []string{`a\fb\x1b[2J`, "ready", "user", `src\tcol`, `ta\r/tn\a`, "-"}) {
+			t.Errorf("list ctrl row = %q", ctrlList)
+		}
+		errWrite := errors.New("boom-write")
+		stub.setList(10, func(int, *ateenvv1alpha.ListSnapshotsRequest) (*ateenvv1alpha.ListSnapshotsResponse, error) {
+			return &ateenvv1alpha.ListSnapshotsResponse{
+				Snapshots: []*ateenvv1alpha.Snapshot{{Id: "a\fb", Status: ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_READY, Origin: ateenvv1alpha.SnapshotOrigin_SNAPSHOT_ORIGIN_USER}},
+			}, nil
+		})
+		fw := &failOnWriter{failOn: 1, err: errWrite}
+		if err := runCLIWithIO(t, ctx, fw, &errBuf, "snapshot", "list", "--api", addr); !errors.Is(err, errWrite) {
+			t.Errorf("snapshot list on fail-once writer = %v, want %v", err, errWrite)
+		}
+
+		// Empty fork --json encodes ids as [], and plain fork returns write errors.
+		stub.setFork(&ateenvv1alpha.ForkEnvironmentResponse{SourceTag: "snap-1"})
+		emptyFork, err := runCLI(t, "fork", "--from-snapshot", "snap-1", "--json", "--api", addr)
+		if err != nil {
+			t.Fatalf("empty fork --json: %v", err)
+		}
+		if strings.TrimSpace(emptyFork) != `{"ids":[],"source_tag":"snap-1"}` {
+			t.Errorf("empty fork --json = %q, want {\"ids\":[],\"source_tag\":\"snap-1\"}", emptyFork)
+		}
+		stub.setFork(&ateenvv1alpha.ForkEnvironmentResponse{
+			Environments: []*ateenvv1alpha.Environment{{Id: "copy-0", Atespace: "ate-env"}},
+			SourceTag:    "snap-1",
+		})
+		fw = &failOnWriter{failOn: 1, err: errWrite}
+		if err := runCLIWithIO(t, ctx, fw, &errBuf, "fork", "--from-snapshot", "snap-1", "--api", addr); !errors.Is(err, errWrite) {
+			t.Errorf("plain fork on failing writer = %v, want %v", err, errWrite)
 		}
 	})
 
@@ -1146,6 +1385,7 @@ func TestSN18CreateFromSnapshotFlag(t *testing.T) {
 		{"empty from-snapshot", []string{"create", "c1", "--from-snapshot", ""}, "--from-snapshot must not be empty"},
 		{"empty from-snapshot with template", []string{"create", "c1", "--from-snapshot", "", "--template", "custom"}, "--from-snapshot and --template cannot be used together"},
 		{"reserved env id snapshot", []string{"create", "snapshot", "--from-snapshot", "snap-a"}, "reserved"},
+		{"invalid worker-selector", []string{"create", "c1", "--from-snapshot", "snap-a", "--worker-selector", "bad"}, `--worker-selector "bad": want key=value`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, extra := range [][]string{

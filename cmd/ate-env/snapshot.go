@@ -63,6 +63,13 @@ func newSnapshotCommand() *cobra.Command {
 	return cmd
 }
 
+func checkSnapshotAtespace(cmd *cobra.Command, atespace string) error {
+	if cmd.Flags().Changed("atespace") && atespace == "" {
+		return errors.New("--atespace must not be empty; omit it for the default")
+	}
+	return nil
+}
+
 func newSnapshotCreateCommand(endpoint, atespace *string, auth *authFlags) *cobra.Command {
 	var (
 		from   string
@@ -85,6 +92,9 @@ func newSnapshotCreateCommand(endpoint, atespace *string, auth *authFlags) *cobr
 			}
 			if from == "" {
 				return errors.New("--from must not be empty")
+			}
+			if err := checkSnapshotAtespace(cmd, *atespace); err != nil {
+				return err
 			}
 			client, err := auth.newClient(cmd, *endpoint)
 			if err != nil {
@@ -118,6 +128,9 @@ func newSnapshotGetCommand(endpoint, atespace *string, auth *authFlags) *cobra.C
 			if args[0] == "" {
 				return errors.New("snapshot id must not be empty")
 			}
+			if err := checkSnapshotAtespace(cmd, *atespace); err != nil {
+				return err
+			}
 			client, err := auth.newClient(cmd, *endpoint)
 			if err != nil {
 				return err
@@ -145,17 +158,20 @@ func newSnapshotListCommand(endpoint, atespace *string, auth *authFlags) *cobra.
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List snapshots in an atespace",
-		Long: "List snapshots in one atespace. Internal fork-* snapshots are hidden unless\n" +
-			"--include-internal is set. Substrate golden tags and tags outside TAG_SCOPE_ATESPACE\n" +
-			"are always omitted.\n\n" +
-			"Without --page-size or --page-token, list follows next_page_token across every page,\n" +
-			"including pages left empty by filtering. With --page-size or --page-token, list reads\n" +
-			"one page and prints next page token when more tags remain (a filtered page can be\n" +
-			"empty while a token remains).",
+		Long: fmt.Sprintf("List snapshots in one atespace. Internal fork-* snapshots are hidden unless\n"+
+			"--include-internal is set. Substrate golden tags and tags outside TAG_SCOPE_ATESPACE\n"+
+			"are always omitted.\n\n"+
+			"Without --page-size or --page-token, list follows next_page_token across every page\n"+
+			"(%d tags per page), including pages left empty by filtering. With --page-size or\n"+
+			"--page-token, list reads one page and prints next page token when more tags remain\n"+
+			"(a filtered page can be empty while a token remains).", apiservice.MaxListPageSize),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if pageSize < 0 {
 				return fmt.Errorf("--page-size must not be negative, got %d", pageSize)
+			}
+			if err := checkSnapshotAtespace(cmd, *atespace); err != nil {
+				return err
 			}
 			singlePage := cmd.Flags().Changed("page-size") || cmd.Flags().Changed("page-token")
 			client, err := auth.newClient(cmd, *endpoint)
@@ -164,14 +180,18 @@ func newSnapshotListCommand(endpoint, atespace *string, auth *authFlags) *cobra.
 			}
 			defer client.Close()
 
+			newReq := func(size int32, token string) *ateenvv1alpha.ListSnapshotsRequest {
+				return &ateenvv1alpha.ListSnapshotsRequest{
+					Atespace:        *atespace,
+					PageSize:        size,
+					PageToken:       token,
+					IncludeInternal: includeInternal,
+				}
+			}
+
 			var resp *ateenvv1alpha.ListSnapshotsResponse
 			if singlePage {
-				resp, err = client.ListSnapshots(cmd.Context(), &ateenvv1alpha.ListSnapshotsRequest{
-					Atespace:        *atespace,
-					PageSize:        pageSize,
-					PageToken:       pageToken,
-					IncludeInternal: includeInternal,
-				})
+				resp, err = client.ListSnapshots(cmd.Context(), newReq(pageSize, pageToken))
 				if err != nil {
 					return err
 				}
@@ -180,11 +200,7 @@ func newSnapshotListCommand(endpoint, atespace *string, auth *authFlags) *cobra.
 				seen := make(map[string]struct{})
 				token := ""
 				for {
-					page, err := client.ListSnapshots(cmd.Context(), &ateenvv1alpha.ListSnapshotsRequest{
-						Atespace:        *atespace,
-						PageToken:       token,
-						IncludeInternal: includeInternal,
-					})
+					page, err := client.ListSnapshots(cmd.Context(), newReq(apiservice.MaxListPageSize, token))
 					if err != nil {
 						return err
 					}
@@ -206,16 +222,20 @@ func newSnapshotListCommand(endpoint, atespace *string, auth *authFlags) *cobra.
 				return writeProtoJSON(out, resp)
 			}
 			tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(tw, "ID\tSTATUS\tORIGIN\tSOURCE\tTEMPLATE\tCREATED")
+			if _, err := fmt.Fprintln(tw, "ID\tSTATUS\tORIGIN\tSOURCE\tTEMPLATE\tCREATED"); err != nil {
+				return err
+			}
 			for _, s := range resp.GetSnapshots() {
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-					s.GetId(),
+				if _, err := fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+					escapeControl(s.GetId()),
 					formatSnapshotStatus(s.GetStatus()),
 					formatSnapshotOrigin(s.GetOrigin()),
-					orDash(s.GetSourceEnvironmentId()),
-					formatSnapshotTemplate(s.GetTemplate()),
+					escapeControl(orDash(s.GetSourceEnvironmentId())),
+					escapeControl(formatSnapshotTemplate(s.GetTemplate())),
 					formatSnapshotTime(s.GetCreateTime()),
-				)
+				); err != nil {
+					return err
+				}
 			}
 			if err := tw.Flush(); err != nil {
 				return err
@@ -242,11 +262,15 @@ func newSnapshotDeleteCommand(endpoint, atespace *string, auth *authFlags) *cobr
 		Long: "Delete a snapshot in the atespace. Without --force, the server refuses the delete\n" +
 			"while any environment in the atespace still borrows the snapshot. With --force, the\n" +
 			"server skips the borrower check and deletes the tag directly, making any borrowing\n" +
-			"environment unrecoverable.",
+			"environment unrecoverable. Substrate golden tags and tags outside TAG_SCOPE_ATESPACE\n" +
+			"stay refused even with --force.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if args[0] == "" {
 				return errors.New("snapshot id must not be empty")
+			}
+			if err := checkSnapshotAtespace(cmd, *atespace); err != nil {
+				return err
 			}
 			client, err := auth.newClient(cmd, *endpoint)
 			if err != nil {
@@ -261,7 +285,7 @@ func newSnapshotDeleteCommand(endpoint, atespace *string, auth *authFlags) *cobr
 			})
 		},
 	}
-	cmd.Flags().BoolVar(&force, "force", false, "skip the borrower check and delete the snapshot directly (any borrowing environment becomes unrecoverable)")
+	cmd.Flags().BoolVar(&force, "force", false, "skip the borrower check and delete the snapshot directly (any borrowing environment becomes unrecoverable; golden tags and tags outside TAG_SCOPE_ATESPACE stay refused)")
 	return cmd
 }
 
@@ -280,11 +304,11 @@ func writeSnapshot(out io.Writer, s *ateenvv1alpha.Snapshot, asJSON bool) error 
 	}
 	if _, err := fmt.Fprintf(out,
 		"id: %s\natespace: %s\nsource environment: %s\ntemplate: %s\ntemplate uid: %s\nstatus: %s\norigin: %s\ncreate time: %s\n",
-		s.GetId(),
-		s.GetAtespace(),
-		orDash(s.GetSourceEnvironmentId()),
-		formatSnapshotTemplate(s.GetTemplate()),
-		orDash(s.GetTemplateUid()),
+		escapeControl(s.GetId()),
+		escapeControl(s.GetAtespace()),
+		escapeControl(orDash(s.GetSourceEnvironmentId())),
+		escapeControl(formatSnapshotTemplate(s.GetTemplate())),
+		escapeControl(orDash(s.GetTemplateUid())),
 		formatSnapshotStatus(s.GetStatus()),
 		formatSnapshotOrigin(s.GetOrigin()),
 		formatSnapshotTime(s.GetCreateTime()),

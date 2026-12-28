@@ -526,10 +526,13 @@ func newForkCommand() *cobra.Command {
 		Use:   "fork [<id>]",
 		Short: "Copy an environment or snapshot, printing one copy id per line",
 		Long: "Copy an environment (<id>) or a saved snapshot (--from-snapshot) in the same atespace.\n" +
-			"With <id>, the server suspends the source locally and tags it (under --snapshot-id when\n" +
-			"set, or an internal fork-* name). With --from-snapshot, the server creates copies\n" +
-			"directly from the ready snapshot without suspending or tagging any environment. Prints\n" +
-			"one copy id per line, or one JSON object with ids and source_tag under --json.",
+			"With <id>, the server suspends the source locally, tags it (under --snapshot-id when\n" +
+			"set, or an internal fork-* name), and copies the source's egress policy rules. A cut-off\n" +
+			"--snapshot-id create returns an error and leaves any stored tag in place. With\n" +
+			"--from-snapshot, the server creates copies directly from the ready snapshot without\n" +
+			"suspending or tagging any environment, and applies the server default egress policy or\n" +
+			"denies all egress. Prints one copy id per line, or one JSON object with ids and\n" +
+			"source_tag under --json.",
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			fromSnapshotSet := cmd.Flags().Changed("from-snapshot")
@@ -590,7 +593,9 @@ func newForkCommand() *cobra.Command {
 				return err
 			}
 			for _, c := range res.Environments {
-				fmt.Fprintln(out, c.ID())
+				if _, err := fmt.Fprintln(out, c.ID()); err != nil {
+					return err
+				}
 			}
 			return nil
 		},
@@ -598,7 +603,7 @@ func newForkCommand() *cobra.Command {
 	cmd.Flags().StringVar(&endpoint, "api", envOr("SUBSTRATE_ENV_API", "127.0.0.1:7777"), "address of the ate-env-api service (e.g. localhost:7777, or https://host:7777 for TLS)")
 	cmd.Flags().StringVar(&atespace, "atespace", apiservice.DefaultAtespace, "Substrate atespace")
 	cmd.Flags().Int32Var(&count, "count", 1, "number of copies, 1 to 64")
-	cmd.Flags().StringVar(&prefix, "prefix", "", "name the copies <prefix>-<i> (defaults to <id>-<6 random hex digits>, or <source-snapshot>-<6 random hex digits> with --from-snapshot)")
+	cmd.Flags().StringVar(&prefix, "prefix", "", "name the copies <prefix>-<i> (defaults to <id>-<6 random hex digits>, or <source-snapshot>-<6 random hex digits> with --from-snapshot; the server cuts the base to 50 characters and trims trailing -)")
 	cmd.Flags().StringVar(&fromSnapshot, "from-snapshot", "", "snapshot ID in the same atespace to fork from (cannot be used with <id> or --snapshot-id)")
 	cmd.Flags().StringVar(&snapshotID, "snapshot-id", "", "save the tag created from <id> as a named snapshot (cannot be used with --from-snapshot)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print one JSON object with the fields ids and source_tag")
