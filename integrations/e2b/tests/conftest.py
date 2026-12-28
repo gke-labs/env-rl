@@ -36,6 +36,7 @@ def ate(monkeypatch: pytest.MonkeyPatch) -> Iterator[Ate]:
     """A fake ate-env-api with a caller token, named by the environment."""
     for name in (
         "SUBSTRATE_ENV_ATESPACE",
+        "SUBSTRATE_ENV_E2B_HOST_SUFFIX",
         "SUBSTRATE_ENV_E2B_TEMPLATES",
         "SUBSTRATE_ENV_E2B_WAKE_WAIT",
         "SUBSTRATE_ENV_E2B_INTERNET_ACCESS",

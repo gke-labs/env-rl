@@ -60,6 +60,7 @@ ALLOWED: dict[str, dict[str, Any]] = {
     "get_info": {},
     "is_running": {"request_timeout": ANY},
     "list": {"query": ANY, "limit": ANY, "next_token": ANY},
+    "get_host": {"port": ANY},
     # Mapped or refused by _network.plan_update, shape by shape.
     "update_network": {"network": ANY},
 }

@@ -19,9 +19,10 @@ files and PTYs are the SDK's own code, talking to the real envd that the
 E2B base template runs in each environment, through ate-env-api's port
 proxy. ``create``, ``connect``, ``set_timeout``, ``pause``, ``kill``,
 ``get_info``, ``is_running``, ``update_network`` and ``list`` go to ate-env-api's
-EnvironmentService instead of E2B's API
-(``_methods``, ``_core``). Each other public method of the SDK class raises
-``SandboxException``; it never does nothing, and never calls E2B.
+EnvironmentService instead of E2B's API (``_methods``, ``_core``), and
+``get_host`` formats the port proxy's hostname locally. Each other public method
+of the SDK class raises ``SandboxException``; it never does nothing, and never
+calls E2B.
 
 The class overrides public names of the SDK only.
 """
