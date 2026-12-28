@@ -334,8 +334,9 @@ What each class part does, and what it waits for:
      proxy's caller credential (unless `--insecure-no-auth` is set): `X-Env-Authorization` or
      `Authorization` for token/OIDC auth, or an mTLS client certificate (`PP-9`, `CA-14`; with a
      client certificate the proxy refuses `X-Env-Authorization` and forwards `Authorization` except
-     the static token, `CA-13`). Existing `v1` and `v2` port capabilities (`MintPortCapability`
-     mints `v2`, `CA-60` to `CA-78`) are restricted to WebSocket upgrades per `PP-9`.
+     the static token (`CA-13`), named tokens (`CA-49`), and matching OIDC provider JWTs (`CA-35`)).
+     Existing `v1` and `v2` port capabilities (`MintPortCapability` mints `v2`, `CA-60` to `CA-78`)
+     are restricted to WebSocket upgrades per `PP-9`.
    - **Draft signature design for `download_url` and `upload_url`.** E2B's `download_url(path, ...)`
      and `upload_url(path, ...)` return self-authenticating HTTPS URLs targeting envd's `/files`
      endpoint (`port 49983`, `GET` for download and `POST` for upload — multipart in `e2b` 2.67+)
@@ -366,13 +367,14 @@ What each class part does, and what it waits for:
         `envd >= 0.4.0`).
      4. **Port-proxy verification.** `internal/portproxy` verifies the capability scope (`file`,
         rejecting WebSocket capabilities on HTTP file routes and file capabilities on WebSocket
-        routes), HMAC signature under `key_id`, expiry, `token_binding` for static/bearer tokens
-        (`CA-66`, `CA-78`; token rotation does not revoke `mtls:` or `oidc:` capabilities per
-        `CA-78`), that `principal` still authenticates (`CA-70`, `CA-71`) and is authorized for
-        `(atespace, env_id)` on each use (`CA-63`), exact request path `/files` (never `/init` or
-        other routes), absence of `Upgrade` headers, absence of duplicate `path`, `username`, or
-        `signature` query parameters, HTTP method (`GET` for download, `POST` for upload), signed
-        `user`, and normalized `path`; then strips `signature` and forwards to envd on port 49983.
+        routes), HMAC signature under `key_id`, expiry, `token_binding` for `token:static` and
+        `token:<name>` (`CA-66`, `CA-78`; token rotation does not revoke `mtls:` or `oidc:`
+        capabilities per `CA-78`), that `principal` still authenticates (`CA-70`, `CA-71`) and is
+        authorized for `atespace` on each use (`CA-63`), matching `(atespace, env_id, port=49983)`,
+        exact request path `/files` (never `/init` or other routes), absence of `Upgrade` headers,
+        absence of duplicate `path`, `username`, or `signature` query parameters, HTTP method (`GET`
+        for download, `POST` for upload), signed `user`, and normalized `path`; then strips
+        `signature` and forwards to envd on port 49983.
      5. **Contract and threat-model updates required before implementation.** Accepting and
         stripping a `signature` query parameter changes `PP-2` (which currently promises
         byte-preserving query forwarding) and `docs/security/threat-model.md` (which states the port

@@ -165,8 +165,9 @@ one address: a path, a query or a user in it is an error, and only `https` has a
   through the port proxy still requires the proxy's caller credential (unless the server runs with
   `--insecure-no-auth`): `X-Env-Authorization` or `Authorization` for token/OIDC auth, or an mTLS
   client certificate (`PP-9`, `CA-14`; with a client certificate, the proxy refuses
-  `X-Env-Authorization` and forwards `Authorization` to the daemon except the static token,
-  `CA-13`). Existing `v1`/`v2` port capabilities are restricted to WebSocket upgrades per `PP-9`.
+  `X-Env-Authorization` and forwards `Authorization` to the daemon except the static token
+  (`CA-13`), named tokens (`CA-49`), and matching OIDC provider JWTs (`CA-35`)). Existing `v1`/`v2`
+  port capabilities are restricted to WebSocket upgrades per `PP-9`.
   `download_url` and `upload_url` stay refused until file-scoped capabilities land (draft design in
   [docs/plans/e2b-runtime-support/README.md](../../docs/plans/e2b-runtime-support/README.md#61-follow-ups)).
 - **No envd access token.** envd accepts each caller that the port proxy lets through: the caller

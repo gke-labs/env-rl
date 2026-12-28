@@ -196,7 +196,7 @@ def test_e2b33_get_host_exact_bounds_whitespace_and_case_rejection(ate, monkeypa
     """E2B-33 / PP-6 / PP-12: exact 253/254-byte suffix and host bounds, whitespace trimming,
     control-char rejection (U+001C..U+001F), uppercase env_id/atespace rejection, and
     case-folding non-ASCII atespace rejection."""
-    # Whitespace-padded suffix trims cleanly (kills M23).
+    # Whitespace-padded suffix trims cleanly.
     monkeypatch.setenv(ENV_HOST_SUFFIX, "  Ports.Example.COM.  ")
     assert Settings.from_env().host_suffix == "ports.example.com"
 
@@ -206,7 +206,7 @@ def test_e2b33_get_host_exact_bounds_whitespace_and_case_rejection(ate, monkeypa
         with pytest.raises(InvalidArgumentException, match=ENV_HOST_SUFFIX):
             Settings.from_env()
 
-    # Exact 253-byte suffix accepted; 254-byte suffix rejected (kills M17a).
+    # Exact 253-byte suffix accepted; 254-byte suffix rejected.
     suffix_253 = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 61])
     assert len(suffix_253) == 253
     monkeypatch.setenv(ENV_HOST_SUFFIX, suffix_253)
@@ -218,7 +218,7 @@ def test_e2b33_get_host_exact_bounds_whitespace_and_case_rejection(ate, monkeypa
     with pytest.raises(InvalidArgumentException, match="253"):
         Settings.from_env()
 
-    # Exact 253-byte hostname accepted; 254-byte hostname rejected (kills M13a, M13b).
+    # Exact 253-byte hostname accepted; 254-byte hostname rejected.
     suffix_240 = ".".join(["b" * 60, "c" * 60, "d" * 60, "e" * 57])
     assert len(suffix_240) == 240
     monkeypatch.setenv(ENV_HOST_SUFFIX, suffix_240)
@@ -236,7 +236,7 @@ def test_e2b33_get_host_exact_bounds_whitespace_and_case_rejection(ate, monkeypa
         s240_ns.host_for_port("a" * 5, 8080)
 
     # Uppercase env_id and atespace rejected (matching portproxy.makeTarget), and
-    # case-folding non-ASCII atespace "\u212a" rejected (kills M11).
+    # case-folding non-ASCII atespace "\u212a" rejected.
     monkeypatch.setenv(ENV_HOST_SUFFIX, "ports.example.com")
     base = Settings.from_env()
     with pytest.raises(InvalidArgumentException, match="DNS label"):
@@ -261,18 +261,18 @@ def test_e2b33_get_host_snapshot_connect_fallback_and_newer_sdk_arg(ate, monkeyp
     assert sb.get_host(8080) == f"8080-{sb.sandbox_id}.first.example.com"
     assert Sandbox.get_host(sb, 8080) == f"8080-{sb.sandbox_id}.first.example.com"
 
-    # Changing env after create does not alter existing sandbox's snapshotted suffix (kills M21).
+    # Changing env after create does not alter existing sandbox's snapshotted suffix.
     monkeypatch.setenv(ENV_HOST_SUFFIX, "second.example.com")
     assert sb.get_host(8080) == f"8080-{sb.sandbox_id}.first.example.com"
     connected = Sandbox.connect(sb.sandbox_id, sandbox_url=ate.url)
     assert connected.get_host(8080) == f"8080-{sb.sandbox_id}.second.example.com"
 
-    # A Sandbox instance without _ate falls back to Settings.from_env() (kills M22).
+    # A Sandbox instance without _ate falls back to Settings.from_env().
     delattr(connected, "_ate")
     monkeypatch.setenv(ENV_HOST_SUFFIX, "third.example.com")
     assert connected.get_host(8080) == f"8080-{sb.sandbox_id}.third.example.com"
 
-    # A newer SDK parameter added to get_host is refused through bind() (kills M20).
+    # A newer SDK parameter added to get_host is refused through bind().
     orig_sig = inspect.signature(_surface.sdk_base(Sandbox).get_host)
     newer_sig = orig_sig.replace(
         parameters=[
