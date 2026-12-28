@@ -2540,6 +2540,168 @@ func TestRunCmdWakeWidthFlags(t *testing.T) {
 	}
 }
 
+// TestSL39RunCmdSnapshotAfterSetupFlags checks SL-39 and SL-40: runCmd refuses
+// -snapshot-after-setup with -strategy (including =false), on non-ate-env-api
+// drivers, outside steps mode, with incompatible flags, on an empty-setup
+// trajectory, with -label snapshot_after_setup=..., and on a non-Snapshotter
+// backend, while accepting valid -dry-run invocations without dialing the API.
+func TestSL39RunCmdSnapshotAfterSetupFlags(t *testing.T) {
+	const digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	dir := t.TempDir()
+	manifest := filepath.Join(dir, "cmd.jsonl")
+	row := `{"kind":"command","instance_id":"c1","image":"reg/cmd@` + digest + `","command":"true"}` + "\n"
+	if err := os.WriteFile(manifest, []byte(row), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	schedPath := filepath.Join(dir, "schedule.json")
+	schedJSON := `{"schema_version":"v1","scenario_name":"s1","jobs":[{"job":"j1","steps":[{"step":1,"tasks":[{"instance_id":"c1","image":"reg/cmd@` + digest + `"}]}]}]}` + "\n"
+	if err := os.WriteFile(schedPath, []byte(schedJSON), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "with strategy none",
+			args:    []string{"-dataset", manifest, "-strategy", "none", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "-snapshot-after-setup belongs to the step loop",
+		},
+		{
+			name:    "with strategy naive in steps mode",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-strategy", "naive", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "-snapshot-after-setup belongs to the step loop",
+		},
+		{
+			name:    "with strategy none and explicit false",
+			args:    []string{"-dataset", manifest, "-strategy", "none", "-snapshot-after-setup=false", "-dry-run"},
+			wantErr: "-snapshot-after-setup belongs to the step loop",
+		},
+		{
+			name:    "agent-sandbox driver dry-run",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "delete", "-snapshot-after-setup", "-backend", "agent-sandbox", "-access", "sdk", "-dry-run"},
+			wantErr: "-snapshot-after-setup needs the ate-env API backend",
+		},
+		{
+			name:    "substrate direct driver dry-run",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "delete", "-snapshot-after-setup", "-backend", "substrate", "-access", "direct", "-dry-run"},
+			wantErr: "-snapshot-after-setup needs the ate-env API backend",
+		},
+		{
+			name:    "substrate sdk driver dry-run",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "delete", "-snapshot-after-setup", "-backend", "substrate", "-access", "sdk", "-dry-run"},
+			wantErr: "-snapshot-after-setup needs the ate-env API backend",
+		},
+		{
+			name:    "eval mode",
+			args:    []string{"-dataset", manifest, "-mode", "eval", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "steps mode",
+		},
+		{
+			name:    "open-loop mode",
+			args:    []string{"-dataset", manifest, "-mode", "open-loop", "-arrival-rate", "1", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "steps mode",
+		},
+		{
+			name:    "park fork",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "fork", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "park mode fork",
+		},
+		{
+			name:    "with adopt",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "suspend", "-adopt", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "cannot be combined with adopt",
+		},
+		{
+			name:    "with images-per-step",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "delete", "-images-per-step", "1", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "images per step",
+		},
+		{
+			name:    "with schedule",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "delete", "-schedule", schedPath, "-snapshot-after-setup", "-dry-run"},
+			wantErr: "working-set flags",
+		},
+		{
+			name:    "with group-size",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "delete", "-group-size", "2", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "working-set flags",
+		},
+		{
+			name:    "with prefetch",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "suspend", "-prefetch", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "working-set flags",
+		},
+		{
+			name:    "with tasks-per-step",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "delete", "-tasks-per-step", "1", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "working-set flags",
+		},
+		{
+			name:    "with step-pause",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "suspend", "-step-pause", "1s", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "working-set flags",
+		},
+		{
+			name:    "empty setup trajectory",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "delete", "-trajectory", "workload-file-read-one", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "at least one setup step",
+		},
+		{
+			name:    "reserved label",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "delete", "-label", "snapshot_after_setup=true", "-dry-run"},
+			wantErr: "snapshot_after_setup",
+		},
+		{
+			name:    "valid default driver dry-run",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "suspend", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "",
+		},
+		{
+			name:    "valid explicit ate-env-api dry-run",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "delete", "-backend", "substrate", "-access", "ate-env-api", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "",
+		},
+		{
+			name:    "valid park delete park-each dry-run",
+			args:    []string{"-dataset", manifest, "-mode", "steps", "-park", "delete", "-park-each", "-rollouts", "3", "-snapshot-after-setup", "-dry-run"},
+			wantErr: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := runCmd(tc.args)
+			switch {
+			case tc.wantErr == "" && err != nil:
+				t.Fatalf("runCmd(%v) = %v, want nil", tc.args, err)
+			case tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Fatalf("runCmd(%v) = %v, want error containing %q", tc.args, err, tc.wantErr)
+			}
+		})
+	}
+
+	// e2eFakeBackend does not implement swebench.Snapshotter, so a non-dry-run
+	// invocation must fail before creating environments or writing a run event.
+	testBackendOverride = e2eFakeBackend{}
+	t.Cleanup(func() { testBackendOverride = nil })
+	eventsOut := filepath.Join(dir, "snap-non-snapshotter.jsonl")
+	err := runCmd([]string{
+		"-dataset", manifest,
+		"-mode", "steps",
+		"-park", "delete",
+		"-snapshot-after-setup",
+		"-run-id", "snap-check",
+		"-out", eventsOut,
+	})
+	if err == nil || !strings.Contains(err.Error(), "Snapshotter") {
+		t.Fatalf("runCmd with non-Snapshotter backend = %v, want Snapshotter error", err)
+	}
+	if data, rerr := os.ReadFile(eventsOut); rerr == nil && len(bytes.TrimSpace(data)) > 0 {
+		t.Fatalf("unexpected events written on refused run: %s", data)
+	}
+}
+
 // TestSL22LoadScheduleTrajectories checks SL-22: loading sibling trajectories,
 // failing when trajectories/ exists and a named file is missing, unreadable,
 // or name-mismatched, rejecting path traversal even without trajectories/, and

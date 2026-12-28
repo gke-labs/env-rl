@@ -36,22 +36,24 @@ import (
 
 // Event names. Every timed operation of a run is one of these.
 const (
-	EventCreate  = "create"       // CreateEnvironment call
-	EventTTFI    = "ttfi"         // time to first instruction: the ask for a sandbox (slot wait, then claim) to the first command being issued
-	EventTTFIC   = "ttfic"        // time to first instruction complete: the ask to the first command's return; holds the boot or wake wait the server performs inside that command, so restores pair against it
-	EventWake    = "wake"         // first command after a park, including the wake it triggers
-	EventStep    = "step"         // one trajectory step (name is the step name)
-	EventTask    = "task"         // one trajectory replay end to end
-	EventSuspend = "suspend"      // SuspendEnvironment call
-	EventFork    = "fork"         // ForkEnvironment call
-	EventDelete  = "delete"       // DeleteEnvironment call
-	EventBarrier = "step_barrier" // steps mode: first task start to last task end in a training step
-	EventPark    = "park"         // steps mode: parking the whole fleet between steps
-	EventRun     = "run"          // whole run
-	EventPrewarm = "prewarm"      // prewarm operation before steady-state window
-	EventReap    = "reap"         // post-run orphan reaper check
-	EventThink   = "think"        // simulated LLM think pause
-	EventPhase   = "phase"        // sub-step lifecycle phase (create, bootstrap, snapshot, resume, eval_harness, delete)
+	EventCreate         = "create"          // CreateEnvironment call
+	EventTTFI           = "ttfi"            // time to first instruction: the ask for a sandbox (slot wait, then claim) to the first command being issued
+	EventTTFIC          = "ttfic"           // time to first instruction complete: the ask to the first command's return; holds the boot or wake wait the server performs inside that command, so restores pair against it
+	EventWake           = "wake"            // first command after a park, including the wake it triggers
+	EventStep           = "step"            // one trajectory step (name is the step name)
+	EventTask           = "task"            // one trajectory replay end to end
+	EventSuspend        = "suspend"         // SuspendEnvironment call
+	EventFork           = "fork"            // ForkEnvironment call
+	EventSnapshotCreate = "snapshot_create" // CreateSnapshot call
+	EventSnapshotDelete = "snapshot_delete" // DeleteSnapshot call
+	EventDelete         = "delete"          // DeleteEnvironment call
+	EventBarrier        = "step_barrier"    // steps mode: first task start to last task end in a training step
+	EventPark           = "park"            // steps mode: parking the whole fleet between steps
+	EventRun            = "run"             // whole run
+	EventPrewarm        = "prewarm"         // prewarm operation before steady-state window
+	EventReap           = "reap"            // post-run orphan reaper check
+	EventThink          = "think"           // simulated LLM think pause
+	EventPhase          = "phase"           // sub-step lifecycle phase (create, bootstrap, snapshot, resume, eval_harness, delete)
 )
 
 // DurMS converts a time.Duration to milliseconds as float64.
@@ -328,6 +330,7 @@ func spanFor(tracer trace.Tracer, parent context.Context, e Event) {
 	set("step", strconv.Itoa(e.Step))
 	set("task", strconv.Itoa(e.Task))
 	set("name", e.Name)
+	set("snapshot", e.Snapshot)
 	if e.Attempts > 0 {
 		set("attempts", strconv.Itoa(e.Attempts))
 	}

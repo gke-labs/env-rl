@@ -219,6 +219,21 @@ type Adopter interface {
 	Adopt(ctx context.Context, id string) (Sandbox, error)
 }
 
+// Snapshotter is an optional interface for a Backend that can save an
+// environment as a named snapshot, create environments seeded from it, and
+// delete the snapshot without forcing past live borrowers.
+type Snapshotter interface {
+	// CreateSnapshot saves envID's state as snapshotID and leaves envID
+	// suspended until its next call.
+	CreateSnapshot(ctx context.Context, envID, snapshotID string) error
+	// CreateFromSnapshot creates id seeded from snapshotID. image selects the
+	// placement worker selector and is omitted from the create request.
+	CreateFromSnapshot(ctx context.Context, id, snapshotID, image string) (Sandbox, error)
+	// DeleteSnapshot deletes snapshotID with force=false so the server refuses
+	// while any environment still borrows it.
+	DeleteSnapshot(ctx context.Context, snapshotID string) error
+}
+
 // EnvBackendOption configures an EnvBackend.
 type EnvBackendOption func(*EnvBackend)
 
@@ -510,6 +525,23 @@ func (b *EnvBackend) CheckSuspendLocal(ctx context.Context) error {
 	return nil
 }
 
+// CheckSnapshots fails when the ate-env-api does not serve the snapshots
+// feature of GetServerInfo, so a run with -snapshot-after-setup stops before
+// creating any environment.
+func (b *EnvBackend) CheckSnapshots(ctx context.Context) error {
+	info, err := b.client.ServerInfo(ctx)
+	if err != nil {
+		if status.Code(err) == codes.Unimplemented {
+			return fmt.Errorf("this ate-env-api predates GetServerInfo and cannot serve snapshots; omit -snapshot-after-setup or upgrade it: %w", err)
+		}
+		return fmt.Errorf("checking the ate-env-api for snapshots: %w", err)
+	}
+	if !slices.Contains(info.GetFeatures(), apiservice.FeatureSnapshots) {
+		return fmt.Errorf("ate-env-api %s %s does not serve %s, which -snapshot-after-setup needs; omit -snapshot-after-setup or upgrade it", info.GetServer(), info.GetVersion(), apiservice.FeatureSnapshots)
+	}
+	return nil
+}
+
 // Prewarm ensures derived ActorTemplates exist for each image by creating and
 // immediately deleting a probe environment per image.
 func (b *EnvBackend) Prewarm(ctx context.Context, images []string) error {
@@ -556,6 +588,52 @@ func (b *EnvBackend) Adopt(ctx context.Context, id string) (Sandbox, error) {
 		return nil, fmt.Errorf("get %s: %w", id, err)
 	}
 	return envSandbox{e: b.client.Env(b.atespace, id), deletes: b.deletes}, nil
+}
+
+// CreateSnapshot implements Snapshotter via CreateSnapshot in the backend's
+// atespace.
+func (b *EnvBackend) CreateSnapshot(ctx context.Context, envID, snapshotID string) error {
+	_, err := b.client.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+		Id:                  snapshotID,
+		Atespace:            b.atespace,
+		SourceEnvironmentId: envID,
+	})
+	if err != nil {
+		return fmt.Errorf("create snapshot %s from %s: %w", snapshotID, envID, err)
+	}
+	return nil
+}
+
+// CreateFromSnapshot implements Snapshotter. It sends SourceSnapshot, Atespace,
+// and the placement plan's WorkerSelector for image, omitting Template and
+// RootfsImage because they are exclusive with SourceSnapshot.
+func (b *EnvBackend) CreateFromSnapshot(ctx context.Context, id, snapshotID, image string) (Sandbox, error) {
+	e, err := b.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+		Id:             id,
+		Atespace:       b.atespace,
+		SourceSnapshot: snapshotID,
+		WorkerSelector: b.selectorFor(image),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create %s from snapshot %s: %w", id, snapshotID, err)
+	}
+	return envSandbox{e: e, deletes: b.deletes}, nil
+}
+
+// DeleteSnapshot implements Snapshotter with force=false, under the backend's
+// delete cap and retries.
+func (b *EnvBackend) DeleteSnapshot(ctx context.Context, snapshotID string) error {
+	err := b.deletes.do(ctx, func(ctx context.Context) error {
+		return b.client.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{
+			Id:       snapshotID,
+			Atespace: b.atespace,
+			Force:    false,
+		})
+	})
+	if err != nil {
+		return fmt.Errorf("delete snapshot %s: %w", snapshotID, err)
+	}
+	return nil
 }
 
 // WarmImage implements ImageWarmer over ate-env-api's WarmImage, with the

@@ -760,7 +760,7 @@ func (b *Builder) Add(e Event) {
 				switch e.Event {
 				case EventCreate, EventTTFI, EventWake, EventFork:
 					b.markEnvState(e.Env, e.Step, "active")
-				case EventSuspend:
+				case EventSuspend, EventSnapshotCreate:
 					b.markEnvState(e.Env, e.Step, "paused")
 				case EventDelete:
 					b.markEnvState(e.Env, e.Step, "deleted")
@@ -3145,6 +3145,11 @@ func (rep *Report) WriteText(w io.Writer) {
 		fmt.Fprintf(w, "labels: %s\n", labelLine(rep.Labels))
 	}
 	writeFaultClassificationHeaderText(w, rep.FaultClassification)
+	if rep.Labels["snapshot_after_setup"] == "true" {
+		fmt.Fprintf(w, "snapshots: seeded_creates=%d unseeded_creates=%d\n",
+			rep.AcquisitionSources[string(schema.SourceSnapshotResume)],
+			rep.AcquisitionSources[string(schema.SourceColdCreate)])
+	}
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "event\tname\tcount\tfailed\tretried\tp50_ms\tp95_ms\tmax_ms")
@@ -3269,6 +3274,11 @@ func (rep *Report) WriteMarkdown(w io.Writer) {
 		fmt.Fprintf(w, "- **Infra Fault Rate**: %.2f%% (%d/%d rollouts; target `<%.1f%%`: **%s**; tier1=%d, tier3=%d, tier2_policy=%d, recovered=%d)\n",
 			fc.InfraFaultRate*100.0, fc.InfraDropped, fc.AllRollouts, fc.TargetRate*100.0, FaultTargetStatus(fc),
 			fc.Tier1Dropped, fc.Tier3Dropped, fc.Tier2Policy, fc.RecoveredRetries)
+	}
+	if rep.Labels["snapshot_after_setup"] == "true" {
+		fmt.Fprintf(w, "- **Snapshot Seeding**: %d seeded, %d unseeded creates\n",
+			rep.AcquisitionSources[string(schema.SourceSnapshotResume)],
+			rep.AcquisitionSources[string(schema.SourceColdCreate)])
 	}
 	fmt.Fprintf(w, "- **Wall Time**: %.1f ms (%.2f tasks/min)\n\n",
 		rep.RunMS, rep.ThroughputTasksPerMin())

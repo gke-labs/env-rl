@@ -1131,7 +1131,7 @@ func runCmd(args []string) (retErr error) {
 		pfProbeTimeout   = fs.Duration("preflight-probe-timeout", swebench.DefaultPreflightProbeTimeout, "With -preflight: bound on one probe on the server: create, resume and node read.")
 		pfGoldenTimeout  = fs.Duration("preflight-golden-timeout", swebench.DefaultPreflightGoldenTimeout, "With -preflight: give up on the goldens still baking once none became ready for this long.")
 		pfGolden         = fs.String("preflight-golden", swebench.GoldenPolicyWait, "With -preflight: what the pass does about a golden that is not ready: "+preflightGoldenPolicies+". With fail, a golden that is not ready ends the command before the first task, after the coverage file is written.")
-		createTimeout    = fs.Duration("create-timeout", 5*time.Minute, "Deadline for one create call.")
+		createTimeout    = fs.Duration("create-timeout", 5*time.Minute, "Deadline for one create call (and one CreateSnapshot call under -snapshot-after-setup).")
 		stepTimeout      = fs.Duration("step-timeout", 10*time.Minute, "Default deadline for a run step without its own timeout.")
 		wakeBudget       = fs.Duration("wake-budget", 3*time.Minute, "How long a task's first command is retried while the environment is still waking or its image is still being baked, and how long the step loop's park retries a suspend that fails with a transient error.")
 		wakeBackoff      = fs.Duration("wake-backoff", swebench.DefaultWakeBackoff, "Initial pause between wake retries, and between suspend retries; doubles up to five times this.")
@@ -1150,8 +1150,9 @@ func runCmd(args []string) (retErr error) {
 		traceOut         = fs.String("trace-out", "", "Output directory for -convert-trace artifacts.")
 		safeReplayWrites = fs.Bool("safe-replay-writes", false, "With -convert-trace: redirect synthetic write_file payloads outside /tmp/ to /tmp/replay-write-<hash>.bin, remove standalone destructive /r2e_tests hide/restore commands (preserving compound commands and commands that only create an archive under /tmp/) and reads of an archive that a removed command created, and guard the /r2e_tests symlink before run_tests.sh.")
 		paceStartToStart = fs.Bool("pace-start-to-start", false, "With -convert-trace: record start-to-start inter-step intervals and enable Trajectory.PaceStartToStart.")
-		keep             = fs.Bool("keep", false, "Leave the environments in place when the run ends.")
+		keep             = fs.Bool("keep", false, "Leave the environments (and any -snapshot-after-setup snapshots) in place when the run ends.")
 		adopt            = fs.Bool("adopt", false, "steps: start on the parked environments a previous run of the same -run-id left behind with -keep (ate-env-api only). Existing environments wake on step 1 and missing ones are created. Needs a suspend park.")
+		snapAfterSetup   = fs.Bool("snapshot-after-setup", false, "steps: snapshot the first fresh rollout of each (instance, image, trajectory, rendered setup) after Trajectory.Setup and create later fresh rollouts from that snapshot, skipping setup (ate-env-api only). Needs a non-empty setup and a server serving snapshots. Deletes snapshots with force=false after environment teardown unless -keep is set.")
 		dryRun           = fs.Bool("dry-run", false, "Load and render everything, print the plan and exit without touching the API.")
 		authTokenFile    = fs.String("auth-token-file", "", "File that holds the bearer token for ate-env-api; surrounding whitespace is ignored. Without it, SUBSTRATE_ENV_AUTH_TOKEN is used when set.")
 		labels           = labelFlags{}
@@ -1193,7 +1194,7 @@ func runCmd(args []string) (retErr error) {
 		// A strategy owns the lifecycle: it parks by suspend (delete for
 		// none) and runs one pass. The step loop's flags would be recorded
 		// as labels of a run that never acted on them, so they are refused.
-		for _, name := range []string{"park", "step-pause", "park-each", "images-per-step", "create-width", "adopt", "wake-width", "prefetch", "schedule"} {
+		for _, name := range []string{"park", "step-pause", "park-each", "images-per-step", "create-width", "adopt", "wake-width", "snapshot-after-setup", "prefetch", "schedule"} {
 			if visited[name] {
 				return fmt.Errorf("-%s belongs to the step loop; -strategy %s parks by %s and runs one pass (omit -%s)",
 					name, *strategy, strategyPark(swebench.Strategy(*strategy)), name)
@@ -1435,6 +1436,7 @@ func runCmd(args []string) (retErr error) {
 		WakeBackoff:        *wakeBackoff,
 		Keep:               *keep,
 		Adopt:              *adopt,
+		SnapshotAfterSetup: *snapAfterSetup,
 		Labels:             labels,
 		Invocation:         ownLabels(*dataset, *connections, *deleteRate, *baseTemplate, *excludeFile, *placementPath, exclude, ids, effective),
 	}
@@ -1445,6 +1447,9 @@ func runCmd(args []string) (retErr error) {
 		return err
 	}
 	if err := swebench.ValidateAdoptDriver(*backendFlag, *accessFlag, *adopt); err != nil {
+		return err
+	}
+	if err := swebench.ValidateSnapshotDriver(*backendFlag, *accessFlag, *snapAfterSetup); err != nil {
 		return err
 	}
 	hasRead := false

@@ -208,9 +208,9 @@ func (ft *faultTracker) Add(e Event) {
 		}
 	}
 
-	// Teardown operations (delete / reap) happen after or outside a rollout and
-	// never drop an already-scored episode.
-	if e.Event == EventDelete || e.Event == EventReap || (e.Event == EventPhase && e.Name == "delete") {
+	// Teardown operations (delete / snapshot_delete / reap) happen after or
+	// outside a rollout and never drop an already-scored episode.
+	if e.Event == EventDelete || e.Event == EventSnapshotDelete || e.Event == EventReap || (e.Event == EventPhase && e.Name == "delete") {
 		if !e.OK {
 			ft.postRolloutErrors++
 			tier, cat := ClassifyEventFault(e, true)
@@ -416,7 +416,7 @@ func midEpisodeEvent(ev Event, inEpisode bool) bool {
 		return true
 	}
 	switch ev.Event {
-	case EventWake, EventSuspend, EventFork:
+	case EventWake, EventSuspend, EventFork, EventSnapshotCreate, EventSnapshotDelete:
 		return true
 	case EventPhase:
 		switch ev.Name {
@@ -858,7 +858,7 @@ func isSandboxCrashError(msgLower string) bool {
 }
 
 func isSnapshotRestoreEventOrError(ev Event, msgLower string) bool {
-	if ev.Event == EventSuspend || ev.Event == EventFork {
+	if ev.Event == EventSuspend || ev.Event == EventFork || ev.Event == EventSnapshotCreate || ev.Event == EventSnapshotDelete {
 		return true
 	}
 	if ev.Event == EventPhase && (ev.Name == "snapshot" || ev.Name == "suspend" || ev.Name == "fork" || ev.Name == "resume") {
