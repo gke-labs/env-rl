@@ -20,6 +20,7 @@ import logging
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -1495,3 +1496,396 @@ async def test_issue18_async_probe_catches_distinct_asyncio_timeout_error(
     assert exc_info.value.result.timed_out is True
     assert tracer.spans[0].attrs.get("ate_env.timed_out") is True
     assert fault_records == [("exec", "tier2_policy", "command_timeout")]
+
+
+def test_ddsketch_quantiles_and_merge_ac28() -> None:
+    """AC-28.1, AC-28.4: DDSketch achieves <=1% relative error, merges across workers, and is exported."""
+    from ate_env_rl import telemetry
+
+    assert telemetry.DDSketch is metrics.DDSketch
+    assert telemetry.write_metrics_summary is metrics.write_metrics_summary
+    assert telemetry.merge_metrics_summaries is metrics.merge_metrics_summaries
+
+    w1 = metrics.DDSketch()
+    w2 = metrics.DDSketch()
+    # All observations sit inside the (0.5, 1.0] Prometheus bucket; true p50 is 0.52s, p95 is 0.96s.
+    for _ in range(60):
+        w1.add(0.52)
+    for _ in range(40):
+        w2.add(0.96)
+    w1.add(0.0)  # zero bin handling
+
+    merged = w1.copy()
+    merged.merge(w2)
+    assert merged.count == 101
+    p50 = merged.quantile(0.50, min_val=0.0, max_val=0.96)
+    p95 = merged.quantile(0.95, min_val=0.0, max_val=0.96)
+    assert p50 is not None and abs(p50 - 0.52) / 0.52 <= 0.01
+    assert p95 is not None and abs(p95 - 0.96) / 0.96 <= 0.01
+
+    # Round-trip serialization preserves counts and quantiles.
+    restored = metrics.DDSketch.from_dict(merged.to_dict())
+    assert restored.count == merged.count
+    assert restored.quantile(0.50) == merged.quantile(0.50)
+
+
+def test_ddsketch_edge_cases_and_validation_ac28() -> None:
+    """AC-28.1, AC-28.4: extreme parameters, overflow, NaN q, duplicate keys, mismatched merges, Go fixture."""
+    import math
+
+    # Invalid alpha / min_value rejected in __init__.
+    for bad_kwargs in (
+        {"alpha": 0.0},
+        {"alpha": 1.0},
+        {"alpha": 1e-17},
+        {"alpha": float("nan")},
+        {"alpha": float("inf")},
+        {"min_value": 0.0},
+        {"min_value": -1.0},
+        {"min_value": float("nan")},
+        {"min_value": float("inf")},
+    ):
+        with pytest.raises(ValueError):
+            metrics.DDSketch(**bad_kwargs)
+
+    # Extreme finite values and huge bin indices stay finite without OverflowError.
+    sk = metrics.DDSketch()
+    sk.add(1e308)
+    q_big = sk.quantile(0.5)
+    assert q_big is not None and math.isfinite(q_big)
+
+    sk_max = metrics.DDSketch()
+    sk_max.add(sys.float_info.max)
+    q_max = sk_max.quantile(0.5)
+    assert q_max is not None and math.isfinite(q_max)
+
+    sk_huge_bin = metrics.DDSketch.from_dict(
+        {"alpha": 0.01, "min_value": 1e-9, "zero_count": 0, "bins": {"100000": 1}}
+    )
+    q_huge = sk_huge_bin.quantile(0.5)
+    assert q_huge is not None and math.isfinite(q_huge)
+
+    # Large weight=10**18 at q=1.0 returns last bin value (not 0.0).
+    sk_heavy = metrics.DDSketch()
+    sk_heavy.add(0.5, weight=10**18)
+    q_one = sk_heavy.quantile(1.0)
+    assert q_one is not None and abs(q_one - 0.5) / 0.5 <= 0.01
+
+    # NaN quantile returns None.
+    assert sk_heavy.quantile(float("nan")) is None
+
+    # from_dict sums duplicate integer keys ("1" and "01") and rejects negative/non-int keys.
+    dup = metrics.DDSketch.from_dict(
+        {"alpha": 0.01, "min_value": 1e-9, "zero_count": 0, "bins": {"1": 3, "01": 4}}
+    )
+    assert dup.count == 7 and dup.bins[1] == 7
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "zero_count": -1, "bins": {}})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"abc": 1}})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"1": -2}})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": None, "min_value": 1e-9})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": True})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "zero_count": 1.0})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"1": "5"}})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"\u0662": 1}})
+    huge_bin = metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"9" * 401: 1}})
+    assert huge_bin.quantile(0.50) == sys.float_info.max
+
+    # Mismatched (alpha, min_value) merges fail loudly (including 1e-13 vs 2e-13).
+    a = metrics.DDSketch(alpha=0.01, min_value=1e-9)
+    b = metrics.DDSketch(alpha=0.05, min_value=1e-9)
+    a.add(0.5)
+    b.add(0.5)
+    with pytest.raises(ValueError, match="different parameters"):
+        a.merge(b)
+
+    c = metrics.DDSketch(alpha=0.01, min_value=1e-13)
+    d = metrics.DDSketch(alpha=0.01, min_value=2e-13)
+    with pytest.raises(ValueError, match="different parameters"):
+        c.merge(d)
+
+    # Go-to-Python fixture: Go DDSketch after Add() serializes alpha=0.01, min_value=1e-9.
+    go_marshaled = {
+        "alpha": 0.01,
+        "min_value": 1e-09,
+        "zero_count": 0,
+        "bins": {"-2": 40, "-32": 60},
+    }
+    from_go = metrics.DDSketch.from_dict(go_marshaled)
+    assert from_go.count == 100
+    assert abs((from_go.quantile(0.50) or 0.0) - 0.52) / 0.52 <= 0.01
+    assert abs((from_go.quantile(0.95) or 0.0) - 0.96) / 0.96 <= 0.01
+
+
+def test_observe_ignores_non_finite_and_writes_strict_json_ac28(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-28.1: non-finite observations are ignored and metrics-summary.json uses strict JSON."""
+    import json
+
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    monkeypatch.setattr(metrics, "_ENABLED", False)
+    metrics.reset_recorded_metrics()
+
+    metrics.observe("exec", float("inf"))
+    metrics.observe("exec", float("-inf"))
+    metrics.observe("exec", float("nan"))
+    metrics.observe_subphase("ttfi", float("inf"), source="cold_create")
+    metrics.observe_subphase("ttfi", float("nan"), source="cold_create")
+    assert metrics.get_recorded_summary() == {"ops": {}, "subphases": {}}
+
+    metrics.observe("exec", 0.42)
+    metrics.observe("exec", float("inf"))
+    out = metrics.write_metrics_summary(tmp_path / "metrics-summary.json", run_id="run-finite")
+    assert out is not None
+    raw = out.read_text(encoding="utf-8")
+    assert "Infinity" not in raw and "NaN" not in raw
+    parsed = json.loads(raw)
+    assert parsed["ops"]["exec"]["count"] == 1
+    assert parsed["ops"]["exec"]["max_s"] == pytest.approx(0.42)
+    metrics.reset_recorded_metrics()
+
+
+def test_write_metrics_summary_worker_id_traversal_and_mode_ac28(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-28.1: reject path traversal/slashes in worker_id (SL-22) and set 0o644 & ~umask mode."""
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    monkeypatch.setattr(metrics, "_ENABLED", False)
+    metrics.reset_recorded_metrics()
+    metrics.observe("exec", 0.25)
+
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    for bad_wid in ("x/../../escaped", "pod/0", "pod\\0", "..", ".", "a/../b", "   ", "\t"):
+        with pytest.raises(ValueError, match="worker_id"):
+            metrics.write_metrics_summary(sub, worker_id=bad_wid)
+    assert list(sub.iterdir()) == []
+    assert not (tmp_path / "escaped.json").exists()
+
+    import os
+
+    for mask in (0o022, 0o027, 0o077):
+        old_mask = os.umask(mask)
+        try:
+            p = metrics.write_metrics_summary(sub, worker_id=f"worker-{mask:o}", run_id="run-mode")
+        finally:
+            os.umask(old_mask)
+        assert p == sub / f"metrics-summary-worker-{mask:o}.json"
+        mode = p.stat().st_mode & 0o777
+        assert mode == (0o644 & ~mask)
+    metrics.reset_recorded_metrics()
+
+
+def test_write_and_merge_metrics_summary_no_extra_prom_series_ac28(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-28.1, AC-28.4: write_metrics_summary writes mergeable DDSketches without adding Prometheus series."""
+    import json
+
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    monkeypatch.setattr(metrics, "_ENABLED", False)
+
+    # Worker 0
+    metrics.reset_recorded_metrics()
+    for _ in range(60):
+        metrics.observe("exec", 0.52)
+    for _ in range(10):
+        metrics.observe_subphase("ttfi", 0.65, source="cold_create")
+    p0 = metrics.write_metrics_summary(tmp_path, worker_id="w0", run_id="run-22")
+    assert p0 == tmp_path / "metrics-summary-w0.json"
+    assert p0.exists()
+
+    # Worker 1 via ENV_BENCH_METRICS_SUMMARY_PATH
+    metrics.reset_recorded_metrics()
+    for _ in range(40):
+        metrics.observe("exec", 0.96)
+    for _ in range(10):
+        metrics.observe_subphase("ttfi", 0.12, source="warm_pool")
+    monkeypatch.setenv("ENV_BENCH_METRICS_SUMMARY_PATH", str(tmp_path / "metrics-summary-w1.json"))
+    p1 = metrics.write_metrics_summary(worker_id="w1", run_id="run-22")
+    assert p1 == tmp_path / "metrics-summary-w1.json"
+    assert p1.exists()
+
+    # Prometheus text output must not emit any sketch/quantile series.
+    prom_text = metrics.render_prometheus()
+    assert "sketch" not in prom_text
+    assert "quantile" not in prom_text
+
+    # Merging the two worker summaries yields combined quantiles.
+    s0 = json.loads(p0.read_text(encoding="utf-8"))
+    s1 = json.loads(p1.read_text(encoding="utf-8"))
+    merged = metrics.merge_metrics_summaries([s0, s1])
+    assert merged["run_id"] == "run-22"
+    exec_entry = merged["ops"]["exec"]
+    assert exec_entry["count"] == 100
+    assert exec_entry["min_s"] == pytest.approx(0.52)
+    assert exec_entry["max_s"] == pytest.approx(0.96)
+    assert abs(exec_entry["p50_s"] - 0.52) / 0.52 <= 0.01
+    assert abs(exec_entry["p95_s"] - 0.96) / 0.96 <= 0.01
+
+    # Partial-sketch merge drops sketch/quantiles rather than skewing p95.
+    w_no_sketch = {
+        "schema_version": "v1",
+        "run_id": "run-22",
+        "worker_id": "w2",
+        "ops": {"exec": {"count": 1000, "ok": 1000, "error": 0, "sum_s": 5000.0, "min_s": 5.0, "max_s": 5.0}},
+    }
+    partial = metrics.merge_metrics_summaries([s0, w_no_sketch])
+    assert partial["ops"]["exec"]["count"] == 1060
+    assert "sketch" not in partial["ops"]["exec"]
+    assert "p95_s" not in partial["ops"]["exec"]
+
+    # Metadata validation rejects duplicate worker_id, mismatched run_id, unknown schema_version.
+    with pytest.raises(ValueError, match="duplicate worker_id"):
+        metrics.merge_metrics_summaries([s0, s0])
+    s_other_run = dict(s1, run_id="run-other")
+    with pytest.raises(ValueError, match="mismatched run_id"):
+        metrics.merge_metrics_summaries([s0, s_other_run])
+    s_bad_ver = dict(s1, schema_version="v99")
+    with pytest.raises(ValueError, match="schema_version"):
+        metrics.merge_metrics_summaries([s0, s_bad_ver])
+    for bad_sv in (None, ""):
+        with pytest.raises(ValueError, match="schema_version"):
+            metrics.merge_metrics_summaries([dict(s1, schema_version=bad_sv)])
+    s_no_sv = {k: v for k, v in s1.items() if k != "schema_version"}
+    with pytest.raises(ValueError, match="schema_version"):
+        metrics.merge_metrics_summaries([s_no_sv])
+
+    # Reject error > count, min_s > max_s, sum_s overflow, and skip count=0 bounds & clear partial min_s.
+    with pytest.raises(ValueError, match="exceeds count"):
+        metrics.merge_metrics_summaries([{"schema_version": "v1", "ops": {"exec": {"count": 1, "error": 2, "sum_s": 1.0, "max_s": 1.0}}}])
+    with pytest.raises(ValueError, match="min_s"):
+        metrics.merge_metrics_summaries([{"schema_version": "v1", "ops": {"exec": {"count": 1, "sum_s": 1.0, "min_s": 5.0, "max_s": 1.0}}}])
+    with pytest.raises(ValueError, match="overflow"):
+        metrics.merge_metrics_summaries([{"schema_version": "v1", "ops": {"exec": {"count": 1, "sum_s": 10**400, "max_s": 1.0}}}])
+    with pytest.raises(ValueError, match="overflow"):
+        metrics.merge_metrics_summaries([
+            {"schema_version": "v1", "ops": {"exec": {"count": 1, "sum_s": 1e308, "max_s": 1.0}}},
+            {"schema_version": "v1", "ops": {"exec": {"count": 1, "sum_s": 1e308, "max_s": 1.0}}},
+        ])
+    m_zero = metrics.merge_metrics_summaries([
+        {"schema_version": "v1", "ops": {"exec": {"count": 0, "sum_s": 0.0, "min_s": 0.0, "max_s": 999.0}}},
+        s0,
+    ])
+    assert m_zero["ops"]["exec"]["max_s"] == pytest.approx(0.52)
+    assert m_zero["ops"]["exec"]["min_s"] == pytest.approx(0.52)
+    s0_no_min = json.loads(p0.read_text(encoding="utf-8"))
+    del s0_no_min["ops"]["exec"]["min_s"]
+    s0_no_min["worker_id"] = "w-nomin"
+    m_part_min = metrics.merge_metrics_summaries([s0, s0_no_min])
+    assert m_part_min["ops"]["exec"]["min_s"] is None
+
+    # Order-independent validation: incomplete entry BEFORE mismatched alpha or malformed sketch must still fail!
+    sk_a = metrics.DDSketch(alpha=0.01, min_value=1e-9)
+    sk_a.add(0.4)
+    sk_b = metrics.DDSketch(alpha=0.02, min_value=1e-9)
+    sk_b.add(0.4)
+    with pytest.raises(ValueError, match="different parameters"):
+        metrics.merge_metrics_summaries([
+            {"schema_version": "v1", "worker_id": "n0", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4}}},
+            {"schema_version": "v1", "worker_id": "n1", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4, "sketch": sk_a.to_dict()}}},
+            {"schema_version": "v1", "worker_id": "n2", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4, "sketch": sk_b.to_dict()}}},
+        ])
+    with pytest.raises(ValueError, match="zero_count"):
+        metrics.merge_metrics_summaries([
+            {"schema_version": "v1", "worker_id": "n0", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4}}},
+            {"schema_version": "v1", "worker_id": "n1", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4, "sketch": {"alpha": 0.01, "min_value": 1e-9, "zero_count": -1, "bins": {}}}}},
+        ])
+    metrics.reset_recorded_metrics()
+
+
+def test_observer_run_writes_metrics_summary_ac28(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-28.2: Observer.run writes metrics-summary*.json in measure mode when configured."""
+    import json
+
+    from ate_env_rl import FleetConfig, SandboxFleet, Task
+    from ate_env_rl.telemetry import clear_bench_context, set_bench_context
+
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    monkeypatch.setenv("ENV_BENCH_METRICS_SUMMARY_PATH", str(tmp_path))
+    monkeypatch.setattr(metrics, "_ENABLED", False)
+    metrics.reset_recorded_metrics()
+    set_bench_context(run_id="run-obs-28", worker="obs-w0")
+    try:
+        fleet = SandboxFleet(FleetConfig(backend="mock", strategy="none"))
+        fleet.load_tasks([Task(id="t1", image="img")])
+        fleet.run(lambda _task, handle: handle.exec("echo ok", check=False), concurrency=1)
+    finally:
+        clear_bench_context()
+
+    summary_path = tmp_path / "metrics-summary-obs-w0.json"
+    assert summary_path.exists()
+    data = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert data["schema_version"] == "v1"
+    assert data["run_id"] == "run-obs-28"
+    assert data["worker_id"] == "obs-w0"
+    assert data["ops"]["exec"]["count"] >= 1
+    assert "sketch" in data["ops"]["exec"]
+    metrics.reset_recorded_metrics()
+
+
+def test_ac28_merge_missing_max_s_and_fractional_counts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    sk_fast = metrics.DDSketch()
+    sk_slow = metrics.DDSketch()
+    for _ in range(100):
+        sk_fast.add(0.25)
+        sk_slow.add(2.0)
+
+    # Mixed workers where worker 2 omits max_s MUST fail closed instead of clamping P99 to 0.25s!
+    with pytest.raises(ValueError, match="missing max_s"):
+        metrics.merge_metrics_summaries(
+            [
+                {
+                    "schema_version": "v1",
+                    "run_id": "r1",
+                    "worker_id": "w0",
+                    "ops": {"exec": {"count": 100, "ok": 100, "sum_s": 25.0, "max_s": 0.25, "sketch": sk_fast.to_dict()}},
+                },
+                {
+                    "schema_version": "v1",
+                    "run_id": "r1",
+                    "worker_id": "w1",
+                    "ops": {"exec": {"count": 100, "ok": 100, "sum_s": 200.0, "sketch": sk_slow.to_dict()}},
+                },
+            ]
+        )
+
+    # Subphase missing max_s with count > 0 also rejected.
+    with pytest.raises(ValueError, match="missing max_s"):
+        metrics.merge_metrics_summaries(
+            [
+                {
+                    "schema_version": "v1",
+                    "subphases": {"slot_wait:direct": {"count": 1, "ok": 1, "sum_s": 2.0, "sketch": sk_slow.to_dict()}},
+                }
+            ]
+        )
+
+    with pytest.raises(ValueError, match="integer"):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "zero_count": 0, "bins": {"1": 1.5}})
+    with pytest.raises(ValueError, match="integer"):
+        metrics.merge_metrics_summaries(
+            [{"schema_version": "v1", "ops": {"exec": {"count": 1.5, "ok": 1, "sum_s": 1.0, "max_s": 1.0}}}]
+        )
+
+    # Optional-Prometheus-absent path: ENV_BENCH_METRICS_SUMMARY_PATH alone without ENV_BENCH_MODE still records!
+    monkeypatch.delenv("ENV_BENCH_MODE", raising=False)
+    monkeypatch.setenv("ENV_BENCH_METRICS_SUMMARY_PATH", str(tmp_path / "prom_absent.json"))
+    monkeypatch.setattr(metrics, "_ENABLED", False)
+    monkeypatch.setattr(metrics, "_load_prom", lambda: None)
+    metrics.reset_recorded_metrics()
+    metrics.observe("exec", 1.5, "ok")
+    snap = metrics.get_recorded_summary()
+    assert snap["ops"]["exec"]["count"] == 1
+    assert snap["ops"]["exec"]["p99_s"] > 1.4
+    metrics.reset_recorded_metrics()

@@ -739,6 +739,7 @@ class Observer:
                 self._run_latency.labels(strategy=strategy, status=status).observe(report.total_s)
             if is_measure_mode():
                 _client_metrics.flush_step_events()
+                _client_metrics.write_metrics_summary()
 
     def flush_step_events(
         self,
