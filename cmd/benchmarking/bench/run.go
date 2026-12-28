@@ -339,8 +339,15 @@ func executeScenarioRunWithSampler(
 			meas = &existing
 		}
 	}
-	if err := measure.WriteMeasurements(measPath, meas); err != nil {
-		return nil, err
+	// When an existing measurements.json carries a different run_id, defer
+	// writing measurements.json until after the job finishes and we confirm no
+	// client metrics summary was produced, so a post-job mismatch leaves the
+	// original file untouched on disk.
+	deferMeasWrite := existingMeasRunID != "" && runID != "" && existingMeasRunID != runID
+	if !deferMeasWrite {
+		if err := measure.WriteMeasurements(measPath, meas); err != nil {
+			return nil, err
+		}
 	}
 
 	// 3. Run ScenarioRunner across all jobs (writing schedule.json and events.jsonl),
@@ -374,8 +381,10 @@ func executeScenarioRunWithSampler(
 	snapFiles, _ := filepath.Glob(filepath.Join(outDir, measure.SnapshotsDirName, "*.json"))
 	if rollUpSnapshotsIntoMeasurements(outDir, meas) || len(snapFiles) > 0 {
 		meas.PromMetrics = buildPromSeriesFromSnapshotsOrSummary(outDir, meas)
-		if err := measure.WriteMeasurements(measPath, meas); err != nil {
-			return nil, err
+		if !deferMeasWrite {
+			if err := measure.WriteMeasurements(measPath, meas); err != nil {
+				return nil, err
+			}
 		}
 	}
 	// The runner wrote the execution schedule. Replace it with the base
@@ -498,6 +507,10 @@ func executeScenarioRunWithSampler(
 		}
 		if aerr := rep.ApplyClientMetricsSummary(clientSummary); aerr != nil {
 			return nil, fmt.Errorf("applying client metrics summary: %w", aerr)
+		}
+	} else if deferMeasWrite {
+		if err := measure.WriteMeasurements(measPath, meas); err != nil {
+			return nil, err
 		}
 	}
 	swebench.Validate(rep, swebench.ValidateOptions{

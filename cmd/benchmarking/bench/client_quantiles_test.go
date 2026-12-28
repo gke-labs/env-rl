@@ -497,6 +497,9 @@ func TestAC28BenchRunIDEdgeCases(t *testing.T) {
 		if _, err := executeScenarioRun(context.Background(), baseScen(), nil, "", "run-real", "test-cluster", outDir); err == nil || !strings.Contains(err.Error(), "run_id") {
 			t.Fatalf("expected bench run to reject measurements run_id mismatch, got err=%v", err)
 		}
+		if got, err := os.ReadFile(filepath.Join(outDir, "measurements.json")); err != nil || string(got) != measJSON {
+			t.Fatalf("expected pre-job mismatch to preserve measurements.json bytes, got %q (err=%v)", string(got), err)
+		}
 	})
 
 	// (ii) Zero-event real job (Mode=JobModeReal, TrainerCommand=["true"] writes 0 events so rep.RunID == "")
@@ -525,6 +528,9 @@ func TestAC28BenchRunIDEdgeCases(t *testing.T) {
 		scen.Jobs[0].TrainerCommand = []string{"true"}
 		if _, err := executeScenarioRun(context.Background(), scen, nil, "", "run-real", "test-cluster", outDir); err == nil || !strings.Contains(err.Error(), "run_id") {
 			t.Fatalf("expected metadata-only measurements.json mismatch to be rejected before overwrite, got err=%v", err)
+		}
+		if got, err := os.ReadFile(filepath.Join(outDir, "measurements.json")); err != nil || string(got) != measJSON {
+			t.Fatalf("expected metadata-only pre-job mismatch to preserve measurements.json bytes, got %q (err=%v)", string(got), err)
 		}
 	})
 
@@ -586,6 +592,9 @@ func TestAC28BenchRunIDEdgeCases(t *testing.T) {
 		scen.Jobs[0].TrainerCommand = []string{"cp", srcPath, sumPath}
 		if _, err := executeScenarioRun(context.Background(), scen, nil, "", "bench-run", "test-cluster", outDir); err == nil || !strings.Contains(err.Error(), "run_id") {
 			t.Fatalf("expected post-job summary with mismatched spin-up measurements.json to fail with run_id error, got err=%v", err)
+		}
+		if got, err := os.ReadFile(filepath.Join(outDir, "measurements.json")); err != nil || string(got) != spinupMeas {
+			t.Fatalf("expected post-job mismatch to preserve original measurements.json bytes, got %q (err=%v)", string(got), err)
 		}
 	})
 }
