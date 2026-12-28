@@ -799,15 +799,19 @@ func (c *Client) ListSnapshots(ctx context.Context, req *ateenvv1alpha.ListSnaps
 }
 
 // DeleteSnapshot deletes the snapshot req.Id in req.Atespace (the default
-// atespace when empty). Without req.Force, the server refuses the delete with
-// ErrFailedPrecondition when any environment in the atespace still borrows the
-// snapshot's durable URI. With req.Force, the server skips the borrower check
-// and deletes the tag directly, making any borrowing environment
-// unrecoverable. Golden tags and tags with a scope other than
-// TAG_SCOPE_ATESPACE always wrap ErrFailedPrecondition, a concurrent UID or
-// version change returns codes.Aborted, and a missing snapshot wraps
-// ErrNotFound. A server
-// that predates the RPC returns codes.Unimplemented.
+// atespace when empty). Without req.Force, a server without
+// --environment-store=configmaps scans borrowers synchronously and refuses
+// with ErrFailedPrecondition when any environment in the atespace still
+// borrows the snapshot's durable URI. With --environment-store=configmaps on,
+// the server marks the snapshot SNAPSHOT_STATUS_DELETING (even with zero
+// borrowers) and deletes it after a 60 s grace window once no environment
+// borrows it. With req.Force, the server skips the borrower check and deletes
+// the tag directly (removing any matching snapshot store record), making any
+// borrowing environment unrecoverable. Golden tags and tags with a scope other
+// than TAG_SCOPE_ATESPACE always wrap ErrFailedPrecondition, a concurrent UID,
+// version, or store-record change returns codes.Aborted, and a missing
+// snapshot wraps ErrNotFound. A server that predates the RPC returns
+// codes.Unimplemented.
 func (c *Client) DeleteSnapshot(ctx context.Context, req *ateenvv1alpha.DeleteSnapshotRequest) (err error) {
 	if req == nil {
 		req = &ateenvv1alpha.DeleteSnapshotRequest{}

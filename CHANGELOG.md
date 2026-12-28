@@ -7,6 +7,28 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `ate-env-api`: added `internal/snapstore`, borrower-safe deferred snapshot deletion, and
+  automatic garbage collection of ephemeral `fork-*` tags under `--environment-store=configmaps`
+  (`SN-7`, `SN-8`, `SN-16`, Ref #13). Snapshot records live in `ate-snap.<atespace>.<id>`
+  ConfigMaps labeled `ate-env.dev/snapshot-atespace` and `ate-env.dev/snapshot-state` (`active`,
+  `deleting`, or `failed`), isolated from `envstore` and `TemplateStore`, using only
+  `envstore.Verbs` (no `get` or `patch`, no RBAC change) and sharing the existing
+  `--environment-store-qps` and `--environment-store-burst` client. With the store on,
+  `DeleteSnapshot(force=false)` always marks the snapshot `SNAPSHOT_STATUS_DELETING` (even with
+  zero borrowers) so replicas reject new `source_snapshot` clones with `FailedPrecondition`, and
+  `ForkEnvironment` from `id` without `snapshot_id` records its `fork-*` tag for cleanup once the
+  last coalesced holder finishes and at least one caller succeeded (logging a warning and keeping
+  copies if the write fails; unrecorded `fork-*` tags stay untouched). Each replica's 30 s sweep
+  runs `SweepSnapshots` (after `DefaultSnapshotDeleteGrace`, 60 s, re-reading the ConfigMap,
+  reading `GetTag` before scanning `ListActors` once per atespace, and calling `DeleteTag` with
+  `DeleteOptions.uid` and `DeleteOptions.version` once zero actors borrow the tag) and
+  `snapstore.Store.SweepOrphans` (after `envstore.OrphanGrace`, 1 min). Permanent refusals
+  (`FailedPrecondition`, golden, or non-`TAG_SCOPE_ATESPACE`) stop after 5 counted tries at least
+  15 s apart, mark `ate-env.dev/snapshot-state=failed`, log once, and increment the new
+  `ate_env_api_snapshot_delete_failed_total{atespace}` counter; a repeat
+  `DeleteSnapshot(force=false)` keeps an earlier `deleting_since` when `deleting` and resets a
+  `failed` record with a fresh `deleting_since`. `DeleteSnapshot(force=true)` deletes the tag
+  directly and removes any matching-UID ConfigMap afterward (returning `OK` if removal fails).
 - `swebench-loader`: added `-snapshot-after-setup` (and `Snapshotter` on `EnvBackend`) for the step
   loop on `-backend substrate -access ate-env-api`. The first fresh rollout of each instance, image,
   trajectory, and rendered `Trajectory.Setup` digest runs `Setup`, calls `CreateSnapshot` (bounded

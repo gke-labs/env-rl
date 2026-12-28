@@ -24,6 +24,7 @@ import (
 
 	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/portproxy"
+	"github.com/agent-substrate/env/internal/snapstore"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
@@ -105,12 +106,15 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *ateenvv1alpha.CreateSn
 }
 
 // GetSnapshot returns one snapshot in atespace with its template resolved when
-// an ActorTemplate in atespace still holds the tag's template UID (SN-4).
+// an ActorTemplate in atespace still holds the tag's template UID (SN-4). When
+// SnapshotStore is set, a matching-UID deleting or failed record in the
+// informer sets status to SNAPSHOT_STATUS_DELETING (SN-16).
 //
 // Errors: InvalidArgument for an empty or non-DNS-label id or atespace.
 // NotFound when the tag does not exist, is a Substrate golden tag, or has a
-// scope other than TAG_SCOPE_ATESPACE. Other control plane failures are mapped
-// by toGRPCError.
+// scope other than TAG_SCOPE_ATESPACE. Unavailable when SnapshotStore is set
+// and has not synced yet. Other control plane failures are mapped by
+// toGRPCError.
 func (s *Server) GetSnapshot(ctx context.Context, req *ateenvv1alpha.GetSnapshotRequest) (*ateenvv1alpha.GetSnapshotResponse, error) {
 	atespace, spaceErr := resolveSnapshotAtespace(req.GetAtespace())
 	setSpanAtespaceAttribute(ctx, atespace)
@@ -128,6 +132,9 @@ func (s *Server) GetSnapshot(ctx context.Context, req *ateenvv1alpha.GetSnapshot
 	if isGoldenTag(tag) || !isAtespaceScopedTag(tag) {
 		return nil, status.Errorf(codes.NotFound, "snapshot %q not found in atespace %q", req.GetId(), atespace)
 	}
+	if s.SnapshotStore != nil && !s.SnapshotStore.HasSynced() {
+		return nil, errSnapshotStoreUnsynced()
+	}
 
 	var tmpl *ateapipb.ActorTemplate
 	if tmplUID := tag.GetStatus().GetActorTemplateUid(); tmplUID != "" {
@@ -137,7 +144,8 @@ func (s *Server) GetSnapshot(ctx context.Context, req *ateenvv1alpha.GetSnapshot
 		}
 		tmpl = findTemplateByUID(templates, tmplUID)
 	}
-	return &ateenvv1alpha.GetSnapshotResponse{Snapshot: tagToSnapshot(atespace, tag, tmpl)}, nil
+	snap := s.withSnapshotMetadata(tagToSnapshot(atespace, tag, tmpl), tag.GetMetadata().GetUid())
+	return &ateenvv1alpha.GetSnapshotResponse{Snapshot: snap}, nil
 }
 
 // ListSnapshots returns one page of snapshots in atespace (SN-4). It reads one
@@ -145,11 +153,13 @@ func (s *Server) GetSnapshot(ctx context.Context, req *ateenvv1alpha.GetSnapshot
 // other than TAG_SCOPE_ATESPACE, and (unless include_internal is true)
 // internal fork-* tags. Because
 // filtering runs after the read, a page can be shorter than page_size, or
-// empty with a non-empty next_page_token.
+// empty with a non-empty next_page_token. When SnapshotStore is set, a
+// matching-UID deleting or failed record in the informer sets status to
+// SNAPSHOT_STATUS_DELETING (SN-16).
 //
 // Errors: InvalidArgument for a non-DNS-label atespace, a negative page_size,
-// or a page_token Substrate refuses. Other control plane failures are mapped
-// by toGRPCError.
+// or a page_token Substrate refuses. Unavailable when SnapshotStore is set and
+// has not synced yet. Other control plane failures are mapped by toGRPCError.
 func (s *Server) ListSnapshots(ctx context.Context, req *ateenvv1alpha.ListSnapshotsRequest) (*ateenvv1alpha.ListSnapshotsResponse, error) {
 	atespace, spaceErr := resolveSnapshotAtespace(req.GetAtespace())
 	setSpanAtespaceAttribute(ctx, atespace)
@@ -159,6 +169,9 @@ func (s *Server) ListSnapshots(ctx context.Context, req *ateenvv1alpha.ListSnaps
 	size, err := normalizeListPageSize(req.GetPageSize())
 	if err != nil {
 		return nil, err
+	}
+	if s.SnapshotStore != nil && !s.SnapshotStore.HasSynced() {
+		return nil, errSnapshotStoreUnsynced()
 	}
 
 	tags, next, err := s.client.ListTagsPage(ctx, atespace, size, req.GetPageToken())
@@ -199,25 +212,38 @@ func (s *Server) ListSnapshots(ctx context.Context, req *ateenvv1alpha.ListSnaps
 		NextPageToken: next,
 	}
 	for _, tag := range kept {
-		resp.Snapshots = append(resp.Snapshots, tagToSnapshot(atespace, tag, byUID[tag.GetStatus().GetActorTemplateUid()]))
+		snap := tagToSnapshot(atespace, tag, byUID[tag.GetStatus().GetActorTemplateUid()])
+		resp.Snapshots = append(resp.Snapshots, s.withSnapshotMetadata(snap, tag.GetMetadata().GetUid()))
 	}
 	return resp, nil
 }
 
-// DeleteSnapshot deletes one snapshot in atespace using the tag's UID and
-// version as the Substrate delete precondition (SN-4, SN-6). Without force, it
-// scans ListActors(atespace) synchronously and refuses the delete when any
-// actor still borrows the tag's durable snapshot URI (including when s.Store
-// is set, until deferred snapshot deletion is implemented). With force, it
-// skips the borrower scan and calls DeleteTagWithPrecondition directly.
+// DeleteSnapshot deletes one snapshot in atespace, or marks it for deferred
+// deletion when SnapshotStore is set and force is false (SN-4, SN-6, SN-16).
+// Every Substrate DeleteTag call sends the tag's UID and version as
+// preconditions. Without force and with SnapshotStore nil, it scans
+// ListActors(atespace) synchronously and refuses the delete when any actor
+// still borrows the tag's durable snapshot URI. Without force and with
+// SnapshotStore set, it always writes a deleting record (even with zero
+// borrowers) without calling ListActors or DeleteTag synchronously;
+// SweepSnapshots deletes the tag after DefaultSnapshotDeleteGrace once no actor
+// borrows it. A repeat call on an already-deleting record for the same UID
+// keeps the earlier deleting_since; a repeat call on a failed record resets it
+// to deleting with a fresh deleting_since and zeroed refusal count. With force,
+// it skips the borrower scan, calls DeleteTagWithPrecondition directly, and
+// removes any matching-UID SnapshotStore record after DeleteTag succeeds
+// (logging and still returning OK if record removal fails, mirroring EM-6).
 //
 // Errors: InvalidArgument for an empty or non-DNS-label id or atespace.
-// NotFound when the tag does not exist. FailedPrecondition for a Substrate
-// golden tag or a tag with a scope other than TAG_SCOPE_ATESPACE (also with
-// force), or when force is false and at least one actor borrows the tag.
-// Aborted when the tag's UID or version changed between GetTag and DeleteTag.
-// Internal when Substrate returns a tag with no UID. Other control plane
-// failures are mapped by toGRPCError.
+// NotFound when the tag does not exist (or was deleted before its record was
+// written). FailedPrecondition for a Substrate golden tag or a tag with a
+// scope other than TAG_SCOPE_ATESPACE (also with force), or when force is
+// false, SnapshotStore is nil, and at least one actor borrows the tag. Aborted
+// when the tag's UID or version changed concurrently, or when the snapshot
+// store record changed on every retry. Unavailable when writing the snapshot
+// store record fails (with force=false; the tag stays). Internal when
+// Substrate returns a tag with no UID. Other control plane failures are mapped
+// by toGRPCError.
 func (s *Server) DeleteSnapshot(ctx context.Context, req *ateenvv1alpha.DeleteSnapshotRequest) (*ateenvv1alpha.DeleteSnapshotResponse, error) {
 	atespace, spaceErr := resolveSnapshotAtespace(req.GetAtespace())
 	setSpanAtespaceAttribute(ctx, atespace)
@@ -232,18 +258,27 @@ func (s *Server) DeleteSnapshot(ctx context.Context, req *ateenvv1alpha.DeleteSn
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
-	if isGoldenTag(tag) {
-		return nil, status.Errorf(codes.FailedPrecondition, "snapshot %q is a Substrate golden tag and cannot be deleted", req.GetId())
-	}
-	if !isAtespaceScopedTag(tag) {
-		return nil, status.Errorf(codes.FailedPrecondition, "snapshot %q has scope %s (only TAG_SCOPE_ATESPACE can be deleted through ate-env-api)", req.GetId(), tag.GetScope())
+	if err := checkDeletableTag(atespace, req.GetId(), tag); err != nil {
+		return nil, err
 	}
 	uid := tag.GetMetadata().GetUid()
-	if uid == "" {
-		return nil, status.Errorf(codes.Internal, "snapshot %q in atespace %q has no uid", req.GetId(), atespace)
-	}
 
 	if !req.GetForce() {
+		if s.SnapshotStore != nil {
+			desired := snapstore.Record{
+				Atespace:      atespace,
+				ID:            req.GetId(),
+				UID:           uid,
+				TemplateUID:   tag.GetStatus().GetActorTemplateUid(),
+				SourceEnvID:   tag.GetSourceActor().GetName(),
+				Origin:        snapshotStoreOrigin(req.GetId()),
+				DeletingSince: s.wallNow().UTC(),
+			}
+			if err := s.markSnapshotDeleting(ctx, desired); err != nil {
+				return nil, err
+			}
+			return &ateenvv1alpha.DeleteSnapshotResponse{}, nil
+		}
 		actors, err := s.client.List(ctx, atespace)
 		if err != nil {
 			return nil, toGRPCError(err)
@@ -269,7 +304,25 @@ func (s *Server) DeleteSnapshot(ctx context.Context, req *ateenvv1alpha.DeleteSn
 	if err := s.client.DeleteTagWithPrecondition(ctx, atespace, req.GetId(), uid, tag.GetMetadata().GetVersion()); err != nil {
 		return nil, toGRPCError(err)
 	}
+	if s.SnapshotStore != nil {
+		s.removeSnapshotObjectForUID(ctx, atespace, req.GetId(), uid)
+	}
 	return &ateenvv1alpha.DeleteSnapshotResponse{}, nil
+}
+
+// checkDeletableTag rejects golden tags, tags outside TAG_SCOPE_ATESPACE, and
+// tags without a UID.
+func checkDeletableTag(atespace, id string, tag *ateapipb.Tag) error {
+	if isGoldenTag(tag) {
+		return status.Errorf(codes.FailedPrecondition, "snapshot %q is a Substrate golden tag and cannot be deleted", id)
+	}
+	if !isAtespaceScopedTag(tag) {
+		return status.Errorf(codes.FailedPrecondition, "snapshot %q has scope %s (only TAG_SCOPE_ATESPACE can be deleted through ate-env-api)", id, tag.GetScope())
+	}
+	if tag.GetMetadata().GetUid() == "" {
+		return status.Errorf(codes.Internal, "snapshot %q in atespace %q has no uid", id, atespace)
+	}
+	return nil
 }
 
 // resolveSnapshotAtespace defaults an empty atespace to DefaultAtespace and
@@ -355,9 +408,10 @@ func (s *Server) suspendAndCreateNamedTag(ctx context.Context, op, atespace, sou
 }
 
 // resolveReadySnapshot reads a snapshot tag, confirms it is non-golden,
-// TAG_SCOPE_ATESPACE, and SNAPSHOT_STATUS_READY, and resolves the
-// non-deleting ActorTemplate in atespace matching its actor_template_uid
-// (SN-2, SN-3).
+// TAG_SCOPE_ATESPACE, and SNAPSHOT_STATUS_READY (including checking
+// SnapshotStore's informer for a deleting tombstone when set), and resolves
+// the non-deleting ActorTemplate in atespace matching its actor_template_uid
+// (SN-2, SN-3, SN-16).
 func (s *Server) resolveReadySnapshot(ctx context.Context, atespace, id string) (*ateapipb.Tag, *ateapipb.ActorTemplate, error) {
 	tag, err := s.client.GetTag(ctx, atespace, id)
 	if err != nil {
@@ -366,7 +420,14 @@ func (s *Server) resolveReadySnapshot(ctx context.Context, atespace, id string) 
 	if isGoldenTag(tag) || !isAtespaceScopedTag(tag) {
 		return nil, nil, status.Errorf(codes.NotFound, "snapshot %q not found in atespace %q", id, atespace)
 	}
-	if st := snapshotStatus(tag); st != ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_READY {
+	st := snapshotStatus(tag)
+	if st == ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_DELETING {
+		return nil, nil, status.Errorf(codes.FailedPrecondition, "snapshot %q is not ready (status %s)", id, st)
+	}
+	if err := s.checkSnapshotNotDeleting(atespace, id, tag.GetMetadata().GetUid()); err != nil {
+		return nil, nil, err
+	}
+	if st != ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_READY {
 		return nil, nil, status.Errorf(codes.FailedPrecondition, "snapshot %q is not ready (status %s)", id, st)
 	}
 	tmplUID := tag.GetStatus().GetActorTemplateUid()
@@ -500,18 +561,21 @@ func latestCompletedDurableSnapshot(a *ateapipb.Actor) *ateapipb.Snapshot {
 	return best
 }
 
+// borrowedTagURI returns the durable snapshot URI of a's highest-generation
+// COMPLETED durable snapshot when it is owned by a tag, or "" otherwise
+// (SN-6).
+func borrowedTagURI(a *ateapipb.Actor) string {
+	snap := latestCompletedDurableSnapshot(a)
+	if snap == nil || snap.GetOwner() != ateapipb.SnapshotOwner_SNAPSHOT_OWNER_TAG {
+		return ""
+	}
+	return snap.GetDurableSnapshot().GetObject().GetSnapshotUri()
+}
+
 // actorBorrowsTag reports whether a's highest-generation COMPLETED durable
 // snapshot is owned by a tag and points at tagURI (SN-6).
 func actorBorrowsTag(a *ateapipb.Actor, tagURI string) bool {
-	if tagURI == "" {
-		return false
-	}
-	snap := latestCompletedDurableSnapshot(a)
-	if snap == nil {
-		return false
-	}
-	return snap.GetOwner() == ateapipb.SnapshotOwner_SNAPSHOT_OWNER_TAG &&
-		snap.GetDurableSnapshot().GetObject().GetSnapshotUri() == tagURI
+	return tagURI != "" && borrowedTagURI(a) == tagURI
 }
 
 // deleteTagWithPrecondition deletes a tag by UID and version on a detached

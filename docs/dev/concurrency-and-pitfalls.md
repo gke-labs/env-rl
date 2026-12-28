@@ -248,9 +248,10 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   `DeleteActor` (`workflow_delete.go:37`) on the actor lease, and `ForkEnvironment` keeps its fork
   tag whenever a copy is in flight, succeeds, or stays undeleted. A residual window
   (`actor -> tag -> delete src -> ListActors -> actor2 -> delete tag -> second ListTags`) is
-  reachable via direct Substrate `DeleteTag`, `DeleteSnapshot(force=true)`, or synchronous
-  `DeleteSnapshot(force=false)` after `actor2` durably suspends (deferred deletion in `SN-16`
-  narrows the `force=false` path; `DeleteSnapshot(force=true)` remains unguarded). Step 5 takes
+  reachable via direct Substrate `DeleteTag`, `DeleteSnapshot(force=true)`, or (when `actor2`
+  durably suspends and `DefaultSnapshotDeleteGrace` of 60 s elapses before the second `ListTags`, or
+  from a pre-upgrade or store-off replica) `DeleteSnapshot(force=false)` or automatic `fork-*` tag
+  GC (`SN-7`, `SN-16`; `DeleteSnapshot(force=true)` remains unguarded). Step 5 takes
   `imageTemplateLock` via `wlock` for at most 30 s. Before steps 6 and 7, slow sweeps refresh the
   epoch every 2 minutes (`templateGCEpochRefreshInterval`) and drop live candidates if
   `enabled_since` moved forward; step 7 updates `gc_time` (dropping on conflict, error, or duration
@@ -258,6 +259,20 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   counting `FailedPrecondition` and 60 s timeouts into `delete_failures` with 15 s deduplication via
   `delete_failure_time` and marking `gc=failed` at 5. Dry run clears marks and skips both template
   and orphan-record deletes.
+- **Deferred snapshot deletion and `fork-*` tag GC (`internal/snapstore/snapstore.go`,
+  `internal/apiservice/snapshotsweep.go`, `internal/apiservice/fork.go`)**: Under
+  `--environment-store=configmaps`, `DeleteSnapshot(force=false)` writes a `deleting` tombstone in
+  `ate-snap.<atespace>.<id>` (labeled `ate-env.dev/snapshot-atespace`, never `ate-env.dev/atespace`
+  or `ate-env.dev/template-atespace`) without calling `ListActors` or `DeleteTag` synchronously.
+  Coalesced `ForkEnvironment` callers (`forkPrep`, `AE-45`) write the ephemeral `fork-*` record only
+  when the last `copyHolders` reference drops to zero (in `release` or `waitForForkPrep`'s cancel
+  branch) and at least one caller succeeded, on a detached context bounded by `storeWriteTimeout`.
+  Writing earlier would let the sweeper delete a shared tag under a slow sibling after an early
+  caller deletes its copy. `SweepSnapshots` re-reads each due ConfigMap from the API server (`EM-F`)
+  and calls `GetTag` before calling `ListActors` once per atespace, skipping tags with empty UID or
+  non-positive version because `DeleteOptions.version` of 0 skips Substrate's version guard.
+  Reversing `GetTag` and `ListActors` would let a `PENDING` tag finalize and be cloned without
+  failing `DeleteTag` with `Aborted`.
 
 ## Client connection pooling and event loops
 

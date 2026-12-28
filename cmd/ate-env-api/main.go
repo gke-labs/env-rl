@@ -40,6 +40,7 @@ import (
 	"github.com/agent-substrate/env/internal/mcp"
 	"github.com/agent-substrate/env/internal/portproxy"
 	"github.com/agent-substrate/env/internal/routertls"
+	"github.com/agent-substrate/env/internal/snapstore"
 	"github.com/agent-substrate/env/internal/telemetry"
 	"github.com/agent-substrate/env/internal/unknownfields"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
@@ -259,7 +260,7 @@ func main() {
 		maxStreams        = flag.Int("max-concurrent-streams", DefaultMaxConcurrentStreams, "most concurrent HTTP/2 streams (gRPC calls) one client connection may have open; calls beyond it queue in the client. Go's default is 250, which a single trainer process reaches with a few hundred sandboxes, because every exec holds a stream for the whole command and its wake")
 		enableTracing     = flag.Bool("enable-tracing", false, "export OpenTelemetry traces over OTLP/gRPC, configured by OTEL_EXPORTER_OTLP_ENDPOINT and OTEL_EXPORTER_OTLP_INSECURE; incoming W3C trace context is continued and passed on to ateapi and the guests")
 		metricsAddr       = flag.String("metrics-listen-addr", "", "address to serve Prometheus metrics on, at /metrics, on a listener of its own, e.g. :9090; empty (the default) disables metrics. The listener has no authentication and no Host check: it serves request counts by method and code, atespace names with environment counts by state, and the build version to anyone who can reach it, so bind it where only trusted scrapers can")
-		environmentStore  = flag.String("environment-store", "", "where ate-env-api keeps the labels and the deadline of an environment, which Substrate has no field for: empty (the default) keeps none and makes no call to Kubernetes; \"configmaps\" keeps one ConfigMap for each such environment in the namespace of ate-env-api, which needs the Role that ate-env manifest --environment-metadata prints")
+		environmentStore  = flag.String("environment-store", "", "where ate-env-api keeps environment labels, deadlines, and snapshot deletion records, which Substrate has no field for: empty (the default) keeps none and makes no call to Kubernetes; \"configmaps\" keeps ConfigMaps in the namespace of ate-env-api (also turning on deferred DeleteSnapshot and automatic cleanup of ephemeral fork-* tags), which needs the Role that ate-env manifest --environment-metadata prints")
 		storeQPS          = flag.Float64("environment-store-qps", defaultEnvironmentStoreQPS, "with --environment-store=configmaps, the most requests per second this process sends to the Kubernetes API over time; a negative value sets no limit in the client and leaves the limit to the API server (API Priority and Fairness). client-go's own default, 5, is for a command-line tool: at that rate the object deletes of a fleet teardown wait inside DeleteEnvironment")
 		storeBurst        = flag.Int("environment-store-burst", defaultEnvironmentStoreBurst, "with --environment-store=configmaps, how many requests to the Kubernetes API this process can send at once before --environment-store-qps applies")
 		templateGCIdle    = flag.Duration("template-gc-idle", 0, "delete unused derived ActorTemplates whose effective last use is older than this duration, sweeping every 5m with ±10% jitter. 0 (the default) turns the sweep off. A non-zero value must be at least 1h and needs --environment-store=configmaps. The Substrate token needs global ListActorTemplates and ListTags permissions (global viewer) and DeleteActorTemplate in each swept atespace (atespace editor). Keep node clocks within 30 s across replicas and run the same sweep flags on all replicas. Limits: docs/security/threat-model.md")
@@ -859,14 +860,19 @@ func newEnvironmentStoreClient(qps float64, burst int) (corev1client.ConfigMapIn
 	return client.ConfigMaps(namespace), namespace, nil
 }
 
-// startEnvironmentStores starts the environment store and, when idle is
-// positive, the template store on the same ConfigMapInterface so both share
-// one rate limiter. A first list that does not succeed in envstore.SyncTimeout
-// returns an error before either sweep starts; canceling ctx stops all started
-// informers and sweeps.
+// startEnvironmentStores starts the environment store, the snapshot store,
+// and, when idle is positive, the template store on the same
+// ConfigMapInterface so they share one rate limiter. A first list that does
+// not succeed in envstore.SyncTimeout returns an error before any store is
+// assigned or any sweep starts; canceling ctx stops all started informers and
+// sweeps.
 func startEnvironmentStores(ctx context.Context, maps corev1client.ConfigMapInterface, namespace string, apisvc *apiservice.Server, idle, failedIdle time.Duration, dryRun bool) error {
 	store := envstore.New(maps, namespace)
 	if err := store.Run(ctx, envstore.SyncTimeout); err != nil {
+		return fmt.Errorf("--environment-store: %w", err)
+	}
+	snapshotStore := snapstore.New(maps, namespace)
+	if err := snapshotStore.Run(ctx, envstore.SyncTimeout); err != nil {
 		return fmt.Errorf("--environment-store: %w", err)
 	}
 	var templateStore *envstore.TemplateStore
@@ -877,6 +883,7 @@ func startEnvironmentStores(ctx context.Context, maps corev1client.ConfigMapInte
 		}
 	}
 	apisvc.Store = store
+	apisvc.SnapshotStore = snapshotStore
 	if templateStore != nil {
 		apisvc.TemplateStore = templateStore
 		apisvc.TemplateGCIdle = idle
