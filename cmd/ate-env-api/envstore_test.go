@@ -16,16 +16,26 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/agent-substrate/env/internal/apiservice"
+	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/envstore"
+	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // TestCheckEnvironmentStoreFlags: a wrong value of a store flag is an error
@@ -115,4 +125,182 @@ func TestEnvironmentStoreDeletesAreNotHeldByClientGoDefaultLimit(t *testing.T) {
 	if took := time.Since(start); took > 3*time.Second || failed.Load() != 0 || served.Load() != deletes {
 		t.Errorf("%d deletes took %s, %d failed, %d reached the server; want all served in less than the 6 s of client-go's default limit", deletes, took.Round(time.Millisecond), failed.Load(), served.Load())
 	}
+}
+
+// TestTG36SweepNeedsStore checks TG-36: ate-env-api refuses to start with
+// --template-gc-idle and no --environment-store=configmaps, before dialing the
+// control plane.
+func TestTG36SweepNeedsStore(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+	if err := checkTemplateGCFlags("", 0, apiservice.DefaultTemplateGCFailedIdle); err != nil {
+		t.Errorf("idle=0 without store = %v, want nil", err)
+	}
+	if err := checkTemplateGCFlags("configmaps", time.Hour, apiservice.DefaultTemplateGCFailedIdle); err != nil {
+		t.Errorf("idle=1h with configmaps = %v, want nil", err)
+	}
+	for _, store := range []string{"", "bogus"} {
+		err := checkTemplateGCFlags(store, time.Hour, apiservice.DefaultTemplateGCFailedIdle)
+		if err == nil || !strings.Contains(err.Error(), "--environment-store=configmaps") {
+			t.Errorf("checkTemplateGCFlags(%q, 1h, 1h) = %v, want error naming --environment-store=configmaps", store, err)
+		}
+	}
+	out := exitMain(t, "-listen=127.0.0.1:0", "--template-gc-idle=1h")
+	if !strings.Contains(out, "--template-gc-idle") || !strings.Contains(out, "--environment-store=configmaps") {
+		t.Fatalf("exitMain output = %q, want --template-gc-idle and --environment-store=configmaps", out)
+	}
+}
+
+// TestTG37SweepIdleMinimum checks TG-37: ate-env-api refuses to start with a
+// non-zero --template-gc-idle under 1h (including negative values), before
+// dialing the control plane.
+func TestTG37SweepIdleMinimum(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+	for _, okIdle := range []time.Duration{0, time.Hour, 24 * time.Hour} {
+		if err := checkTemplateGCFlags("configmaps", okIdle, apiservice.DefaultTemplateGCFailedIdle); err != nil {
+			t.Errorf("checkTemplateGCFlags(idle=%s) = %v, want nil", okIdle, err)
+		}
+	}
+	for _, bad := range []string{"-1h", "1ns", "30m", "59m59s"} {
+		d, err := time.ParseDuration(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkTemplateGCFlags("configmaps", d, apiservice.DefaultTemplateGCFailedIdle); err == nil || !strings.Contains(err.Error(), "--template-gc-idle") {
+			t.Errorf("checkTemplateGCFlags(idle=%s) = %v, want error naming --template-gc-idle", bad, err)
+		}
+		out := exitMain(t, "-listen=127.0.0.1:0", "--environment-store=configmaps", "--template-gc-idle="+bad)
+		if !strings.Contains(out, "--template-gc-idle") || !strings.Contains(out, "1h0m0s") {
+			t.Errorf("exitMain(--template-gc-idle=%s) = %q, want --template-gc-idle and 1h0m0s", bad, out)
+		}
+	}
+}
+
+// TestTG43FailedIdleMinimum checks TG-43: with --template-gc-idle set,
+// ate-env-api refuses --template-gc-failed-idle under 20m (including 0 and
+// negative values) before dialing the control plane, and ignores it when
+// --template-gc-idle is 0.
+func TestTG43FailedIdleMinimum(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+	for _, okFailed := range []time.Duration{20 * time.Minute, time.Hour, 24 * time.Hour} {
+		if err := checkTemplateGCFlags("configmaps", time.Hour, okFailed); err != nil {
+			t.Errorf("checkTemplateGCFlags(failed=%s) = %v, want nil", okFailed, err)
+		}
+	}
+	for _, bad := range []string{"-1m", "0s", "19m59s"} {
+		d, err := time.ParseDuration(bad)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := checkTemplateGCFlags("", 0, d); err != nil {
+			t.Errorf("checkTemplateGCFlags(idle=0, failed=%s) = %v, want nil (ignored when off)", bad, err)
+		}
+		if err := checkTemplateGCFlags("configmaps", time.Hour, d); err == nil || !strings.Contains(err.Error(), "--template-gc-failed-idle") {
+			t.Errorf("checkTemplateGCFlags(idle=1h, failed=%s) = %v, want error naming --template-gc-failed-idle", bad, err)
+		}
+		out := exitMain(t, "-listen=127.0.0.1:0", "--environment-store=configmaps", "--template-gc-idle=1h", "--template-gc-failed-idle="+bad)
+		if !strings.Contains(out, "--template-gc-failed-idle") || !strings.Contains(out, "20m0s") {
+			t.Errorf("exitMain(--template-gc-failed-idle=%s) = %q, want --template-gc-failed-idle and 20m0s", bad, out)
+		}
+	}
+}
+
+func TestStartEnvironmentStores(t *testing.T) {
+	t.Run("idle_zero_starts_no_template_informer", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			ctx, cancel := context.WithCancel(bt.Context())
+			defer cancel()
+			k8s := fake.NewSimpleClientset()
+			ctrl := fakecontrol.New()
+			svc := apiservice.New(ate.NewControlClient(ctrl.Client()), "127.0.0.1:1", "")
+			if err := startEnvironmentStores(ctx, k8s.CoreV1().ConfigMaps("ate-env"), "ate-env", svc, 0, time.Minute, true); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+			if svc.Store == nil || svc.TemplateStore != nil || svc.TemplateGCIdle != 0 || svc.TemplateGCDryRun {
+				bt.Fatalf("unexpected server state: store=%v tstore=%v idle=%s dry=%v",
+					svc.Store, svc.TemplateStore, svc.TemplateGCIdle, svc.TemplateGCDryRun)
+			}
+			for _, a := range k8s.Actions() {
+				if la, ok := a.(k8stesting.ListActionImpl); ok {
+					r := la.GetListRestrictions()
+					if r.Labels.String() == envstore.LabelTemplateAtespace || strings.Contains(r.Fields.String(), envstore.TemplateEpochName) {
+						bt.Fatalf("unexpected template list with idle=0: %+v", r)
+					}
+				}
+			}
+			cancel()
+		})
+	})
+
+	t.Run("idle_positive_shares_client_and_starts_sweep", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			ctx, cancel := context.WithCancel(bt.Context())
+			defer cancel()
+			k8s := fake.NewSimpleClientset()
+			ctrl := fakecontrol.New()
+			svc := apiservice.New(ate.NewControlClient(ctrl.Client()), "127.0.0.1:1", "")
+			if err := startEnvironmentStores(ctx, k8s.CoreV1().ConfigMaps("ate-env"), "ate-env", svc, 2*time.Hour, 30*time.Minute, true); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+			if svc.Store == nil || svc.TemplateStore == nil || !svc.TemplateStore.HasSynced() {
+				bt.Fatalf("stores not ready: store=%v tstore=%v", svc.Store, svc.TemplateStore)
+			}
+			if svc.TemplateGCIdle != 2*time.Hour || svc.TemplateGCFailedIdle != 30*time.Minute || !svc.TemplateGCDryRun {
+				bt.Fatalf("flags = (%s, %s, %v), want (2h, 30m, true)",
+					svc.TemplateGCIdle, svc.TemplateGCFailedIdle, svc.TemplateGCDryRun)
+			}
+			// The first sweep runs immediately on the shared ConfigMapInterface and creates the epoch.
+			if _, err := k8s.CoreV1().ConfigMaps("ate-env").Get(ctx, envstore.TemplateEpochName, metav1.GetOptions{}); err != nil {
+				bt.Fatalf("expected epoch created by initial sweep: %v", err)
+			}
+			var sawEnv, sawTmpl bool
+			for _, a := range k8s.Actions() {
+				if la, ok := a.(k8stesting.ListActionImpl); ok {
+					sel := la.GetListRestrictions().Labels.String()
+					if sel == envstore.LabelTemplateAtespace {
+						sawTmpl = true
+					} else if strings.Contains(sel, envstore.LabelAtespace) {
+						sawEnv = true
+					}
+				}
+			}
+			if !sawEnv || !sawTmpl {
+				bt.Fatalf("shared client selectors: sawEnv=%v sawTmpl=%v, want both true", sawEnv, sawTmpl)
+			}
+			cancel()
+			synctest.Wait()
+		})
+	})
+
+	t.Run("template_store_run_failure_leaves_server_unset", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			ctx, cancel := context.WithCancel(bt.Context())
+			defer cancel()
+			k8s := fake.NewSimpleClientset()
+			k8s.PrependReactor("list", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+				la := a.(k8stesting.ListActionImpl)
+				if la.GetListRestrictions().Fields.String() == "metadata.name="+envstore.TemplateEpochName {
+					return true, nil, errors.New("epoch read failed")
+				}
+				return false, nil, nil
+			})
+			ctrl := fakecontrol.New()
+			svc := apiservice.New(ate.NewControlClient(ctrl.Client()), "127.0.0.1:1", "")
+			err := startEnvironmentStores(ctx, k8s.CoreV1().ConfigMaps("ate-env"), "ate-env", svc, time.Hour, time.Hour, false)
+			if err == nil || !strings.Contains(err.Error(), "--template-gc-idle") {
+				bt.Fatalf("err = %v, want error naming --template-gc-idle", err)
+			}
+			if svc.Store != nil || svc.TemplateStore != nil {
+				bt.Fatalf("expected stores unset on failure, got store=%v tstore=%v", svc.Store, svc.TemplateStore)
+			}
+			cancel()
+		})
+	})
 }

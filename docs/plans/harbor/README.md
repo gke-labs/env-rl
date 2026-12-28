@@ -54,7 +54,7 @@ does not cover and why, and the procedure that finds drift against a new Harbor 
 | Harbor capability                                          | Decision                                                                                                                                                                                                      |
 | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Docker Compose tasks (`docker-compose.yaml`)               | not planned: one environment runs one container; the task is refused before start                                                                                                                             |
-| `network_mode` other than `public`, egress control         | partly met: section 6 maps the modes onto env-rl egress policies; HB-31 to HB-46 met (#105, #107, #135), HB-47 planned                                                                                        |
+| `network_mode` other than `public`, egress control         | met: section 6 maps the modes onto env-rl egress policies; HB-31 to HB-47 met (#105, #107, #135, #370)                                                                                                        |
 | IP and CIDR allowlist entries, ports other than 80 and 443 | not planned: Substrate rules name hostnames, and Harbor refuses an IP or CIDR entry before start (HB-31). The mapping allows `tls_passthrough` on 443 and `http` on 80 only (section 6)                       |
 | Closing open connections on a network change               | not planned: Substrate keeps them (agent-substrate/substrate#3463). A task that needs none runs its verifier in a separate environment (HB-36)                                                                |
 | GPU and TPU tasks                                          | not planned now: no accelerator class templates; refused before start                                                                                                                                         |
@@ -107,7 +107,6 @@ clone in a directory of its own; do not run code from it.
    then moves to 0.26.
 4. HB-28: an `options_model` for the provider's kwargs, after HB-27 (the model needs Harbor 0.26).
 5. HB-26: the upstream drafts leaving draft once `ate-env-rl` is on PyPI.
-6. HB-31 to HB-47: network modes, in the pull requests of section 6.
 
 ## 6. Network modes on egress policies
 
@@ -178,7 +177,9 @@ change holds, and a check from inside the environment
   `http` on 80 because package mirrors such as `deb.debian.org` serve over HTTP.
 - Differences from Harbor's Docker provider: other ports and protocols other than HTTP and TLS are
   blocked. A wildcard reaches one label only: `*.example.com` matches `a.example.com` and does not
-  match `a.b.example.com`. Both fail closed. `allow-all` covers web ports only.
+  match `a.b.example.com`. Both fail closed. `allow-all` covers web ports only. Denied hostnames
+  return `NXDOMAIN` in DNS, including under `no-network`. Harbor's Docker sidecar leaves DNS open in
+  0.25 and 0.26 (fixed upstream in Harbor 0.31.0, harbor-framework/harbor#4979).
 - An IP or CIDR entry fails in Harbor's own check, because the provider leaves those flags false. A
   name that env-rl refuses fails in the provider before the create.
 - `public` without a server default fails. A silent allow-all would open the network of an untrusted
@@ -199,10 +200,10 @@ environment (HB-40).
 Pull request 3 (#107) changes `public` for every server that does not list `default_egress_policy`:
 `public` fails unless the operator sets a server default or passes `public_policy="allow-all"`. It
 landed after #49's server code (#102), so that operators can set a default first. The live
-`test_e2e.py` trial passes `public_policy="allow-all"`. The fake lists `default_egress_policy`, so
-the docker `test_trial.py` trials run on the server default. `examples/harbor` takes either
-(`HB_PUBLIC_POLICY`). A separate verifier environment that is `public` fails at its own `start`,
-after the agent ran, on a server without a default.
+`test_oracle_trial_live` test in `test_e2e.py` passes `public_policy="allow-all"`. The fake lists
+`default_egress_policy`, so the docker `test_trial.py` trials run on the server default.
+`examples/harbor` takes either (`HB_PUBLIC_POLICY`). A separate verifier environment that is
+`public` fails at its own `start`, after the agent ran, on a server without a default.
 
 ### Phase 2: `set_network_policy`
 

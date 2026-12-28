@@ -11,10 +11,10 @@ by #182. `CA-21` is met by #199. `CA-15` is met by #183 and #193. `CA-17` and `C
 by #258. `CA-52` to `CA-55` are met by #280. `CA-60` to `CA-62`, `CA-68`, `CA-72` and `CA-77` are
 met by #329. `CA-63` to `CA-66` and `CA-69` to `CA-71` are met by #327. `CA-67` and `CA-78` are met
 by #327 and #329. `CA-73` is met by #330. `CA-74` is met by #340. `CA-75` is met by #328. `CA-76` is
-met by #331. The other rows are open. The plan is in [README.md](./README.md), with part 1 in
-[authentication.md](./authentication.md), part 2 in [authorization.md](./authorization.md) and part
-3 in [port-capabilities.md](./port-capabilities.md). Each row names the tests a pull request adds to
-meet it.
+met by #331. All rows are met (`CA-41` is replaced by #184). The plan is in
+[README.md](./README.md), with part 1 in [authentication.md](./authentication.md), part 2 in
+[authorization.md](./authorization.md) and part 3 in [port-capabilities.md](./port-capabilities.md).
+Each row names the tests a pull request adds to meet it.
 
 ## Scope
 

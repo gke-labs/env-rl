@@ -18,6 +18,26 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   mismatched `run_id`, and mismatched sketch parameters, skip partial sketches, and upgrade
   matching latency families from bucket-interpolated `source: prom` quantiles to
   `source: client_sketch` when the summary count covers at least the `prom` count (`AC-28`, #363).
+- `clients/python`: added opt-in `FleetConfig.max_running_per_pool` (`int` or per-pool `dict[str, int]`,
+  default `None`; unsorted comma-separated `k=v` keys are canonicalized) and `running_per_pool()`
+  (capped, non-zero pools by canonical selector, or `{}` when disabled) on `SandboxFleet` and
+  `AsyncSandboxFleet` so fleets can conservatively cap in-flight acquires and checked-out handles
+  per placement pool (including not-yet-woken checked-out handles, while excluding unclaimed
+  warm-pool replicas, recycled handles, and released handles; external processes are not tracked).
+  `release()`, `recycle()`, `teardown()` (for pre-reap handed-out handles, preserving still-in-flight
+  acquire reservations), acquire/setup failures, partial batch failures, and cancellations free
+  slots cleanly, and waits that exceed `timeout_s` / `acquire_timeout_s` fail fast without calling
+  `backend.acquire`, raising a retryable `no-capacity` `SandboxStartError` chained to `TimeoutError`
+  (`FL-115` to `FL-119`, Ref #295). Also hardened sync `acquire([...])`, `acquire_batch`, and
+  `to_thread` cancellation/error rollback across both fleets.
+- `integrations/e2b`: implemented `Sandbox.get_host(port)` and `AsyncSandbox.get_host(port)`
+  (synchronous instance methods matching `e2b.Sandbox.get_host` and `e2b.AsyncSandbox.get_host`)
+  using `SUBSTRATE_ENV_E2B_HOST_SUFFIX` to format the port proxy's hostname form
+  (`<port>-<id>.<suffix>` for the default atespace and `<port>-<id>.<atespace>.<suffix>` for named
+  atespaces, matching `PP-4` to `PP-12` including port 80 refusal, ASCII-only validation before
+  lowercasing, and 63/253 byte DNS bounds). Documented the file-scoped capability signature design
+  for `download_url` and `upload_url` in `docs/plans/e2b-runtime-support/README.md`, while keeping
+  both methods refused until server-side file-scoped capabilities land (`E2B-24`, `E2B-33`, #76).
 - `ate-env-guest`, `clients/go`, `clients/python`: added `StartProcessRequest.wait_for_output_eof`
   (`ShellRequest.WaitForOutputEOF` in Go; `wait_for_output_eof` on `Env.start_process`,
   `Env.shell`, `SandboxHandle.exec`, and `SandboxHandle.exec_async` in Python) so callers can wait
@@ -28,6 +48,30 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `pruneExpired` retention and `MaxRetainedProcesses` eviction order to exit-recording time, ignored
   `os.ErrClosed` in `CloseInput` during EOF waits, and stopped `kill(-pid, sig)` after `ESRCH` once
   the leader is reaped (`WF-26`, `WF-28`, #301).
+- `ate-env-api --template-gc-idle=D` (default `0`, off; at least `1h`, requires
+  `--environment-store=configmaps`) adds the opt-in derived-template garbage collection sweep, with
+  `--template-gc-failed-idle=F` (default `1h`, at least `20m`) for failed and stuck-baking
+  templates and `--template-gc-dry-run` (default `false`) to log and count would-be deletes without
+  deleting any template or record. `ate-env manifest` adds `--api-template-gc-idle` (requires
+  `--environment-metadata`), `--api-template-gc-failed-idle`, and `--api-template-gc-dry-run`,
+  rendering `--template-gc-*` flags with no change to the Kubernetes Role (`envstore.Verbs`). The
+  sweep runs at startup and every 5 minutes with ±10% jitter, marks candidates in batches of at most
+  25 with 30 s `gc_time` renewal, keeps templates referenced by any non-golden actor in their
+  atespace, any non-golden tag in any atespace, or a same-atespace template named
+  `<name>-<12 lowercase hex>` in a template list taken after each batch is marked, fails closed on
+  list errors, updates `gc_time` before calling `DeleteActorTemplate` with a `uid` precondition and
+  60 s timeout, resumes interrupted
+  `delete_time` deletes, and marks `gc=failed` after 5 counted `FailedPrecondition` or 60 s timeout
+  failures (deduplicated within 15 s via `delete_failure_time` on each replica's clock, so clock skew
+  between replicas can count two close failures twice). A derivation from a tracked derived base
+  checks and refreshes the base's record like any other use, so the sweep never deletes a base
+  under a successful derivation. Registers
+  `ate_env_api_template_gc_deleted_total{atespace,reason,dry_run}`,
+  `ate_env_api_template_gc_delete_failed_total{atespace}`, and
+  `ate_env_api_template_gc_sweep_failed_total{step}`. Requires global `ListActorTemplates` and
+  `ListTags` (global `viewer`) and `DeleteActorTemplate` (atespace `editor`) on the Substrate token
+  (docs/plans/ate-env-api/template-gc.md, `TG-16`, `TG-19`, `TG-21`, `TG-23` to `TG-38`, `TG-40` to
+  `TG-43`, #44).
 - `integrations/harbor`: `AteEnvEnvironment.attach()` now runs
   `ate-env <id> attach --api <url> --atespace <atespace>` as a child process inheriting stdin,
   stdout, and stderr, waits for it, and returns for any exit code so Harbor's `finally` still runs
@@ -1290,7 +1334,7 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   labels or more: `com` is refused. Use a domain that serves nothing else: the ports of all
   environments are one site for a browser's cookies, and `ate-env-api` does not start when the
   domain covers `localhost`, a name of its Service or a name in `--allowed-hosts`, or when the port
-  proxy is off (`--atenet-connect` empty). `ate_env_e2b.Sandbox.get_host` does not use the form yet.
+  proxy is off (`--atenet-connect` empty).
 - Python client: `teardown(verify=True)` on both fleets returns a `TeardownReport`: the environments
   that the reap targeted (the ones the fleet created, warm-pool ones included) and that still exist,
   with counts per status. It reads them with `ListEnvironments`, or with `GetEnvironment` per id on

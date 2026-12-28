@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,6 +57,9 @@ const (
 
 	// TemplateSweepInterval is the nominal interval between template GC sweeps.
 	TemplateSweepInterval = 5 * time.Minute
+	// TemplateSweepJitter is the ±10% jitter applied to TemplateSweepInterval,
+	// giving a sweep interval of 4m30s to 5m30s (TG-D, TG-23).
+	TemplateSweepJitter = TemplateSweepInterval / 10
 	// TemplateEpochStaleAfter is the maximum age of the epoch heartbeat before
 	// the next sweep resets enabled_since to its time (3 sweep intervals,
 	// TG-16).
@@ -96,6 +100,10 @@ type TemplateRecord struct {
 	// DeleteFailures counts the template deletes that Substrate refused or
 	// that timed out (TG-H).
 	DeleteFailures int
+	// LastDeleteFailure is when the latest counted delete failure was recorded,
+	// used to count failures less than 15 s apart once (TG-H, TG-35). Stored as
+	// RFC 3339 with nanoseconds in UTC when DeleteFailures is positive.
+	LastDeleteFailure time.Time
 
 	// The identity of the ConfigMap as the read saw it, for updates and
 	// deletes that must not overwrite a later write.
@@ -350,6 +358,63 @@ func (s *TemplateStore) Update(ctx context.Context, r, existing TemplateRecord) 
 	return decodeTemplate(updated, r.Atespace, r.Template)
 }
 
+// Delete removes r using its ConfigMap UID and resource version as
+// preconditions. NotFound and Conflict return nil so a newer write stays.
+func (s *TemplateStore) Delete(ctx context.Context, r TemplateRecord) error {
+	if err := validateTemplateKey(r.Atespace, r.Template); err != nil {
+		return err
+	}
+	if r.objectUID == "" || r.resourceVersion == "" {
+		return errors.New("envstore: template Delete needs a record that the store read")
+	}
+	_, err := deleteSeenObject(ctx, s.maps, s.namespace, TemplateObjectName(r.Atespace, r.Template), r.objectUID, r.resourceVersion)
+	return err
+}
+
+// RunTemplateSweep calls sweep at once, then every TemplateSweepInterval with
+// ±TemplateSweepJitter (4m30s to 5m30s), until ctx ends (TG-D, TG-23). Each
+// next run is scheduled from the start of the previous run, skipping missed
+// ticks when a sweep runs longer than its delay.
+func RunTemplateSweep(ctx context.Context, sweep func(ctx context.Context)) {
+	runTemplateSweep(ctx, sweep, nextTemplateSweepDelay)
+}
+
+func nextTemplateSweepDelay() time.Duration {
+	minDelay := TemplateSweepInterval - TemplateSweepJitter
+	span := 2*TemplateSweepJitter + 1
+	return minDelay + time.Duration(rand.Int64N(int64(span)))
+}
+
+func runTemplateSweep(ctx context.Context, sweep func(ctx context.Context), nextDelay func() time.Duration) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		start := time.Now()
+		sweep(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		next := start.Add(nextDelay())
+		now := time.Now()
+		for !next.After(now) {
+			d := nextDelay()
+			if d <= 0 {
+				next = now
+				break
+			}
+			next = next.Add(d)
+		}
+		timer := time.NewTimer(next.Sub(now))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
 // SweepOrphans deletes each template record in the informer whose template is
 // absent from live or has a different uid, only when last_used (and gc_time
 // when set) are strictly more than OrphanGrace older than listStartedAt
@@ -578,6 +643,9 @@ func (s *TemplateStore) templateObject(r TemplateRecord) (*corev1.ConfigMap, err
 	}
 	if r.DeleteFailures > 0 {
 		data[dataDeleteFailures] = strconv.Itoa(r.DeleteFailures)
+		if !r.LastDeleteFailure.IsZero() {
+			data[dataDeleteFailTime] = r.LastDeleteFailure.UTC().Format(time.RFC3339Nano)
+		}
 	}
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -658,6 +726,13 @@ func decodeTemplate(cm *corev1.ConfigMap, atespace, template string) (TemplateRe
 			return TemplateRecord{}, fmt.Errorf("%w: delete_failures of object %s/%s: %q is not a count", ErrInvalidRecord, cm.Namespace, cm.Name, raw)
 		}
 		r.DeleteFailures = n
+	}
+	if cm.Data[dataDeleteFailTime] != "" {
+		failTime, err := parseNonZeroTime(cm, dataDeleteFailTime)
+		if err != nil {
+			return TemplateRecord{}, err
+		}
+		r.LastDeleteFailure = failTime
 	}
 	return r, nil
 }

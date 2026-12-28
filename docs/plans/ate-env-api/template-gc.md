@@ -6,13 +6,14 @@ Status: proposal, 2026-12-15, checked against `main` at `ec6bde27` and Substrate
 `TG-I` are proposals until the review. PR 1 is merged in #353, PR 2 (`TG-1` to `TG-7`) is
 implemented by #359, PR 3 (`TG-8`) is implemented by #355, PR 4 (`TG-9` to `TG-15`, `TG-17`,
 `TG-18`, `TG-20`, `TG-22`, `TG-44`, `TG-45`; `TG-16`, `TG-19`, and `TG-21` partial) is implemented
-by #366, and PR 7 (`FL-111` to `FL-114` in
-[fleet-sdk/acceptance-criteria.md](../fleet-sdk/acceptance-criteria.md)) is implemented by #367.
-Issue: #44 (gap 9 of the threat model, the last open part of the lifecycle item). This plan touches
-the fleet lifecycle area; [Overlaps](#overlaps-with-the-fleet-lifecycle-plans) lists where it
-interacts with [time-to-live.md](../fleet-sdk/time-to-live.md),
-[reap-by-label.md](../fleet-sdk/reap-by-label.md), and
-[environment-metadata.md](./environment-metadata.md).
+by #366, PR 5 (`TG-23` to `TG-38`, `TG-40` to `TG-43`, completing `TG-16`, `TG-19`, and `TG-21`) is
+implemented by #368, PR 6 (`TG-39`, Kind e2e) is implemented by #369, and PR 7 (`FL-111` to `FL-114`
+in [fleet-sdk/acceptance-criteria.md](../fleet-sdk/acceptance-criteria.md)) is implemented by #367.
+All 45 rows in `TG-1` to `TG-45` are met. Issue: #44 (gap 9 of the threat model, the last open part
+of the lifecycle item). This plan touches the fleet lifecycle area;
+[Overlaps](#overlaps-with-the-fleet-lifecycle-plans) lists where it interacts with
+[time-to-live.md](../fleet-sdk/time-to-live.md), [reap-by-label.md](../fleet-sdk/reap-by-label.md),
+and [environment-metadata.md](./environment-metadata.md).
 
 ## Goal
 
@@ -158,7 +159,7 @@ refuses to start with `--template-gc-idle` and no store.
 | Part               | Choice                                                                                                                                                                                                               |
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Record             | `ate-env-tmpl.<atespace>.<template>`, one per derived template, with label `ate-env.dev/template-atespace`. The environment informer and its orphan sweep select `ate-env.dev/atespace` and never see it.            |
-| Record data        | `uid` (the template's), `last_used` (RFC 3339, UTC), `gc` (empty, `deleting` or `failed`) with `gc_time`, and `delete_failures`.                                                                                     |
+| Record data        | `uid` (the template's), `last_used` (RFC 3339, UTC), `gc` (empty, `deleting` or `failed`) with `gc_time`, and `delete_failures` with `delete_failure_time` (RFC 3339, UTC, for the 15 s dedup window).               |
 | Epoch              | One ConfigMap, `ate-env-template-gc`, with `enabled_since` and `heartbeat`. Each sweep writes `heartbeat`. A replica that finds `heartbeat` older than 3 sweep intervals (or no object) sets `enabled_since` to now. |
 | Effective last use | `max(last_used, enabled_since)`. After the sweep was off, every template thus gets a full idle period again, records or not.                                                                                         |
 | Write on use       | Writes `last_used = now` when the informer has no record, a record of another uid, or a `last_used` older than `G = min(T / 10, 1 h)`, where `T = min(D, F)`. Otherwise it writes nothing.                           |
@@ -214,15 +215,26 @@ idempotent, and the record serializes the replicas. One sweep runs these steps:
    step 3 until step 8 (stopping immediately if `DeleteActorTemplate` keeps a mark after `Aborted`),
    a background loop renews `gc_time` every 30 s for each remaining marked record in the batch using
    its latest resource version; a conflict drops that template from the sweep.
-4. Once per atespace in the batch, after marking the batch: `ListTags` with an empty atespace (once
-   per batch, before the actor lists so an actor started from a tag cannot slip past if the tag is
-   deleted before the tag list, which matters for `source_snapshot` in #202), `ListActors` for each
-   atespace, and the template list of step 1. Decide each marked template without `delete_time` from
-   these (TG-E). Step 4 does not apply the in-use rule to a template that already has `delete_time`
-   set, because `AE-5`'s `templateUsers` ignores snapshot-less `CRASHED` actors and Substrate cannot
-   abort a delete once `delete_time` is set (`TG-41`). For a template without `delete_time` that is
-   in use, or when any list fails: write `last_used = now` (in use only), clear the mark, and drop
-   it.
+4. After marking the batch (skipped when every template in the batch already has `delete_time`): run
+   `ListActorTemplates` with an empty atespace again, so the `<name>-<12 hex>` rule sees children
+   created after step 1 (also during earlier batches of a slow sweep), then `ListTags` with an empty
+   atespace before the actor lists (so an actor started from a tag cannot slip past if the tag is
+   deleted before the tag list, which matters for `source_snapshot` in #202), then `ListActors` once
+   per atespace with a live candidate in the batch. Decide each marked template without
+   `delete_time` from these (TG-E). Step 4 does not apply the in-use rule to a template that already
+   has `delete_time` set, because `AE-5`'s `templateUsers` ignores snapshot-less `CRASHED` actors
+   and Substrate cannot abort a delete once `delete_time` is set (`TG-41`). When at least one marked
+   template without `delete_time` remains unused after that pass, run a second `ListTags` with an
+   empty atespace to catch a tag created from a source actor that was deleted between the first
+   `ListTags` and `ListActors` (for example, `ForkEnvironment` paired with `DeleteEnvironment` on
+   the source). In Substrate `v1.1.0`, `TagActorSnapshot`
+   (`cmd/ateapi/internal/controlapi/workflow_tag.go:60`) holds the actor lease across all phases and
+   `ensureTagReserved` (`:428`) records `status.actor_template_uid` on the initial tag insert before
+   releasing it, and `DeleteActor` (`cmd/ateapi/internal/controlapi/workflow_delete.go:37`) acquires
+   the same actor lease. Any tag whose source vanished before `ListActors` is therefore committed
+   before the second `ListTags` starts. For a template without `delete_time` that is in use on
+   either pass, or when any list fails: write `last_used = now` (in use only), clear the mark, and
+   drop it.
 5. Take the template's in-process write lock with a bounded `TryLock` (30 s). On a timeout, clear
    the mark and drop it until the next sweep.
 6. With `--template-gc-dry-run`: release the lock, clear the mark, log the template, count it as
@@ -263,7 +275,18 @@ A template is in use when any of these holds:
   snapshot counts, because a revert resumes it from the template;
 - a tag in any atespace, other than the golden tag, has `actor_template_uid` equal to the template's
   uid;
-- another template is named `<this name>-<12 hex>`: a derived name used as a base.
+- another template in the same atespace is named `<this name>-<12 hex>`: a derived name used as a
+  base.
+
+A derivation from a base that has a template record is a use of that base: `createImageTemplate`
+checks the base's record as a direct-name create does (TG-F), refreshes its `last_used`, and holds
+the base's read lock until `CreateActorTemplate` returns, within the 10-minute cap. Step 4 therefore
+checks the base rule against a template list taken after the batch's marks: a derivation whose
+record check came after step 3 waits on the mark, one whose write came between step 2 and step 3
+makes step 3 fail on the resource version, and one whose write came before step 2 and still let step
+2 pass ran its `CreateActorTemplate` more than the 10-minute cap before the mark, so its child is in
+that list. A failure of that list, or incomplete metadata in it, fails closed as for the other
+step-4 lists (`TG-28`).
 
 ### The create side of the mark (TG-F)
 
@@ -334,7 +357,11 @@ minutes in each create path; a create past the cap returns `DeadlineExceeded`.
   `T = 20m`, and 45 minutes at the defaults. Less the 30 s clock difference, that is at least 14 min
   30 s, 4 min 30 s more than the cap, which ends the use first.
 - An actor that already exists is caught by step 4, and a use on this replica in flight holds the
-  read lock that step 5 waits for.
+  read lock that step 5 waits for. A `ForkEnvironment` whose source actor is deleted between the
+  first `ListTags` and `ListActors` is caught by the second `ListTags`, because Substrate commits
+  the fork tag with `actor_template_uid` under the actor lease before `DeleteActor` can remove the
+  source, and `ForkEnvironment` keeps the fork tag whenever any copy is in flight, succeeds, or
+  stays undeleted.
 - A live sweep renews `gc_time` every 30 s from step 3 until step 8, updates `gc_time` on the mark's
   resource version immediately before step 7, and caps `DeleteActorTemplate` at 60 s, so a live
   sweep's mark stays fresh and any conflict with a use that cleared a stale mark drops the delete
@@ -348,8 +375,12 @@ between step 4 and step 7 can land on a deleted template. Similarly, when one re
 `recreateFailedImageTemplate` for a different repository (#281) while another replica creates a
 `RUNNING` actor on the same template, and that recreate stops after `delete_time` is set, the sweep
 completes the delete with a `RUNNING` actor on the template; the cause is #26, and the sweep only
-completes a delete that Substrate cannot stop. The upgrade notes say when to turn the sweep on (open
-question 3).
+completes a delete that Substrate cannot stop. A tag-deletion sequence
+(`actor -> tag -> delete src -> ListActors -> actor2 -> delete tag -> second ListTags`) can also
+hide both the source actor and the tag from step 4. Today `ate-env-api` exposes no `DeleteTag` RPC,
+so only a direct Substrate `DeleteTag` call can reach that window; future
+`DeleteSnapshot(force=true)` in #202 (`SN-16`) should guard it. The upgrade notes say when to turn
+the sweep on (open question 3).
 
 ### Failed and stuck templates (TG-G)
 
@@ -388,13 +419,14 @@ EM-I), or exceed the 60 s `DeleteActorTemplate` call timeout (`DeadlineExceeded`
 then stays with `delete_time` set. The sweep treats both as the deadline sweep does (EM-I). A
 `FailedPrecondition` or a 60 s call timeout counts in `delete_failures` (timeouts also increment
 `ate_env_api_template_gc_sweep_failed_total{step="delete"}`), and counted failures less than 15 s
-apart count once; before 5 counted tries, the sweep clears `gc=deleting` so the next sweep picks up
-the template again via its `delete_time`. Other failures clear `gc=deleting`, are tried again on the
-next sweep, and are not counted. After 5 counted tries, the record is marked `gc=failed`, the sweep
-stops for that template, and one log line and one sample of
-`ate_env_api_template_gc_delete_failed_total` report it. Creates of that image return
-`FailedPrecondition` (TG-F, `TG-45`) until an operator removes the template or the record.
-`SubstrateBackendDriver` (`substrate.py:1691-1703`) turns a `FailedPrecondition` into
+apart count once on the clock of the replica that records each failure (with replica clocks up to 30
+s apart, two close failures can count twice and failures up to 45 s apart can count once); before 5
+counted tries, the sweep clears `gc=deleting` so the next sweep picks up the template again via its
+`delete_time`. Other failures clear `gc=deleting`, are tried again on the next sweep, and are not
+counted. After 5 counted tries, the record is marked `gc=failed`, the sweep stops for that template,
+and one log line and one sample of `ate_env_api_template_gc_delete_failed_total` report it. Creates
+of that image return `FailedPrecondition` (TG-F, `TG-45`) until an operator removes the template or
+the record. `SubstrateBackendDriver` (`substrate.py:1691-1703`) turns a `FailedPrecondition` into
 `"ActorTemplate '...' invalid or does not exist"`; PR 7 keeps the server message for this state and
 raises a non-retryable error, as for the quota. A template with `delete_time` does not count toward
 the quota.
@@ -432,11 +464,15 @@ deadline sweep delete live sandboxes) or trigger `TG-40` conflicts.
   second on each replica (28% of 50 QPS). At `F = 20m` (`G = 2 min`) they cost 42 writes a second,
   which needs a larger `--environment-store-qps`. Raising `F` lowers the rate: `D = F = 24h`
   (`G = 1h`) costs 1.4 writes a second (2.8%).
-- Sweep: per batch of at most 25 marked candidates, one `ListTags` across atespaces and one
-  `ListActors` per atespace in the batch; per sweep, one `ListActorTemplates` across atespaces; per
-  candidate, one Kubernetes read (step 2), one mark write (step 3), one renewal write every 30 s
-  while that batch runs (steps 3–8, at most 0.83 writes/s across 25 concurrent marks, < 2% of 50
-  QPS), one pre-delete mark write (step 7), and one record delete (step 8).
+- Sweep: per batch of at most 25 marked candidates with a live template, one `ListActorTemplates`
+  across atespaces after the marks (one extra paginated template list per 25 live candidates, for
+  example 40 lists for 1,000 idle templates in one sweep), one `ListTags` across atespaces before
+  the actor lists, one `ListActors` per atespace in the batch, and a second `ListTags` across
+  atespaces when at least one live candidate remains unused; per sweep, one more
+  `ListActorTemplates` across atespaces in step 1; per candidate, one Kubernetes read (step 2), one
+  mark write (step 3), one renewal write every 30 s while that batch runs (steps 3–8, at most 0.83
+  writes/s across 25 concurrent marks, < 2% of 50 QPS), one pre-delete mark write (step 7), and one
+  record delete (step 8).
 
 ### Flags (TG-I)
 
@@ -511,14 +547,19 @@ The threat model's gap 9 and the "Template growth" row of "On-demand rootfs imag
   both (including slow sweeps across many candidates or slow steps), and informer delays, within the
   10-minute cap. It covers idle, failed and stuck templates, at the default flags and at the minimum
   of `F`.
-- A Kind e2e check (`check_tg39_template_gc` in `hack/ci/e2e.py`) for `TG-39`, with `F` at its
-  minimum of `20m`, waiting `F` plus up to one jittered sweep interval (5 min 30 s), about 26
-  minutes. The two cases run at once and share the wait. That does not fit the 40-minute limit of
-  the Kind job on each pull request, so `TG-39` runs in a scheduled Kind job. On GKE with Substrate
-  `v1.0.0`, a missing image produces the failed mode (`CRASHED` golden actor and template error via
-  `MANIFEST_UNKNOWN` after approximately 75 s), not a stuck bake; Kind tests that failed mode (both
-  failed and stuck bakes are candidates after the failed threshold), including both caller-deleted
-  and TTL-expired environments.
+- A Kind e2e check (`check_tg39_template_gc` and `check_tg39_template_gc_ttl_no_delete` in
+  `hack/ci/e2e.py`, enabled by `TG39_TEMPLATE_GC=1`) for `TG-39`, with `F` at its minimum of `20m`,
+  waiting `F` plus up to one jittered sweep interval (5 min 30 s) and 60 s of delete RPC grace,
+  about 26 minutes. The two cases run at once and share the wait, each case to its own deadline. The
+  check fails before any create when a case's template, environment actor, or environment record
+  already exists, and its cleanup after a failure skips an environment whose create returned
+  `ALREADY_EXISTS` (the actor is not the check's). The wait does not fit the 40-minute limit of the
+  Kind job on each pull request, so `TG-39` runs in a scheduled Kind job
+  (`.github/workflows/template-gc-e2e.yaml`, weekly on Monday at 08:00 UTC, on demand, and on pull
+  requests changing that workflow). On GKE with Substrate `v1.0.0`, a missing image produces the
+  failed mode (`CRASHED` golden actor and template error via `MANIFEST_UNKNOWN` after approximately
+  75 s), not a stuck bake; Kind tests that failed mode (both failed and stuck bakes are candidates
+  after the failed threshold), including both caller-deleted and TTL-expired environments.
 
 ## Overlaps with the fleet lifecycle plans
 

@@ -2541,6 +2541,110 @@ func TestManifestTG7DerivedTemplateQuota(t *testing.T) {
 	}
 }
 
+// TestManifestTG38TemplateGC checks TG-38: --api-template-gc-idle requires
+// --environment-metadata, validates bounds and companion flags without printing
+// a manifest, renders the sweep flags in a form Go's flag package parses, and
+// keeps the Role's verbs equal to envstore.Verbs with no cluster-wide RBAC.
+func TestManifestTG38TemplateGC(t *testing.T) {
+	for _, tc := range []struct {
+		flags      []string
+		want       []string
+		wantIdle   time.Duration
+		wantFailed time.Duration
+		wantDryRun bool
+	}{
+		{flags: nil, wantFailed: apiservice.DefaultTemplateGCFailedIdle},
+		{flags: []string{"--api-template-gc-idle=0"}, wantFailed: apiservice.DefaultTemplateGCFailedIdle},
+		{flags: []string{"--environment-metadata", "--api-template-gc-idle=0"}, wantFailed: apiservice.DefaultTemplateGCFailedIdle},
+		{
+			flags:      []string{"--environment-metadata", "--api-template-gc-idle=24h"},
+			want:       []string{"--template-gc-idle=24h0m0s"},
+			wantIdle:   24 * time.Hour,
+			wantFailed: apiservice.DefaultTemplateGCFailedIdle,
+		},
+		{
+			flags:      []string{"--environment-metadata", "--api-template-gc-idle=1h", "--api-template-gc-failed-idle=20m", "--api-template-gc-dry-run"},
+			want:       []string{"--template-gc-idle=1h0m0s", "--template-gc-failed-idle=20m0s", "--template-gc-dry-run"},
+			wantIdle:   time.Hour,
+			wantFailed: 20 * time.Minute,
+			wantDryRun: true,
+		},
+		{
+			flags:      []string{"--environment-metadata", "--api-template-gc-idle=1h", "--api-template-gc-failed-idle=1h", "--api-template-gc-dry-run=false"},
+			want:       []string{"--template-gc-idle=1h0m0s", "--template-gc-failed-idle=1h0m0s"},
+			wantIdle:   time.Hour,
+			wantFailed: time.Hour,
+		},
+	} {
+		var got []string
+		for _, arg := range apiArgs(t, tc.flags...) {
+			if strings.Contains(arg, "template-gc-") {
+				got = append(got, arg)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("manifest %v: template GC args = %v, want %v", tc.flags, got, tc.want)
+		}
+		fs := flag.NewFlagSet("ate-env-api", flag.ContinueOnError)
+		idle := fs.Duration("template-gc-idle", 0, "")
+		failed := fs.Duration("template-gc-failed-idle", apiservice.DefaultTemplateGCFailedIdle, "")
+		dryRun := fs.Bool("template-gc-dry-run", false, "")
+		if err := fs.Parse(got); err != nil || *idle != tc.wantIdle || *failed != tc.wantFailed || *dryRun != tc.wantDryRun {
+			t.Errorf("manifest %v: flag.Parse(%v) = (%s, %s, %v, %v), want (%s, %s, %v, nil)",
+				tc.flags, got, *idle, *failed, *dryRun, err, tc.wantIdle, tc.wantFailed, tc.wantDryRun)
+		}
+	}
+
+	for _, tc := range []struct {
+		flags   []string
+		wantErr string
+	}{
+		{[]string{"--api-template-gc-idle=1h"}, "--environment-metadata"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=-1h"}, "--api-template-gc-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=1ns"}, "--api-template-gc-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=59m59s"}, "--api-template-gc-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=1h", "--api-template-gc-failed-idle=-1m"}, "--api-template-gc-failed-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=1h", "--api-template-gc-failed-idle=0"}, "--api-template-gc-failed-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=1h", "--api-template-gc-failed-idle=19m59s"}, "--api-template-gc-failed-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-failed-idle=30m"}, "--api-template-gc-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=0", "--api-template-gc-failed-idle=1h"}, "--api-template-gc-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-dry-run"}, "--api-template-gc-idle"},
+		{[]string{"--environment-metadata", "--api-template-gc-idle=0", "--api-template-gc-dry-run"}, "--api-template-gc-idle"},
+	} {
+		out, err := runManifest(t, tc.flags...)
+		if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("manifest %v: err = %v, want error containing %q", tc.flags, err, tc.wantErr)
+		}
+		if strings.Contains(out, "kind:") {
+			t.Errorf("manifest %v printed a manifest:\n%s", tc.flags, out)
+		}
+	}
+
+	cfg := testManifestConfig()
+	cfg.environmentMetadata = true
+	cfg.templateGCIdle = 24 * time.Hour
+	cfg.templateGCFailedIdle = 20 * time.Minute
+	cfg.templateGCFailedIdleSet = true
+	cfg.templateGCDryRun = true
+	var roles []*rbacv1.Role
+	for _, o := range buildManifests(cfg) {
+		switch v := o.(type) {
+		case *rbacv1.Role:
+			roles = append(roles, v)
+		case *rbacv1.ClusterRole, *rbacv1.ClusterRoleBinding:
+			t.Errorf("template GC needs no cluster-wide permission, got %T", o)
+		}
+	}
+	if len(roles) != 1 || len(roles[0].Rules) != 1 {
+		t.Fatalf("roles = %+v, want one Role with one rule", roles)
+	}
+	rule := roles[0].Rules[0]
+	if !slices.Equal(rule.APIGroups, []string{""}) || !slices.Equal(rule.Resources, []string{"configmaps"}) ||
+		!slices.Equal(rule.Verbs, envstore.Verbs) {
+		t.Errorf("role rule = %+v, want configmaps with verbs %v", rule, envstore.Verbs)
+	}
+}
+
 // TestEG28ManifestDefaultEgressPolicy checks EG-28: with
 // --default-egress-policy-file, the manifest carries the file in a ConfigMap,
 // mounts it read-only into ate-env-api, passes its path to the server and

@@ -376,6 +376,10 @@ Differences from Harbor's Docker provider:
   and misses `a.b.example.com`.
 - `tls_passthrough` forwards on the TLS SNI and does not decrypt, so the
   task image needs no gateway CA.
+- Denied hostnames return `NXDOMAIN` in DNS, including under `no-network`.
+  Harbor's Docker provider leaves DNS open to the container's resolver in
+  0.25 and 0.26 (fixed upstream in Harbor 0.31.0,
+  [harbor-framework/harbor#4979](https://github.com/harbor-framework/harbor/pull/4979)).
 
 ## Lost sandboxes and error mapping
 
@@ -538,5 +542,9 @@ drives `harbor run` itself, as a subprocess, with each environment a container
 started from the task's image through the same fake; it needs a docker daemon
 and is skipped without one, as is `tests/test_tools_layer_docker.py` (the
 tool paths inside a login shell, against a real image). `tests/test_e2e.py`
-runs the same trial against a live `ate-env-api` when `SUBSTRATE_E2E_API_URL`
-is set, with `public_policy=allow-all`, so the server needs no default policy.
+runs two live oracle trials against `ate-env-api` when `SUBSTRATE_E2E_API_URL`
+is set. The first runs the echo task with `public_policy=allow-all`, so the
+server needs no default policy. The second runs a single-environment task with
+an `allowlist` agent phase and a `no-network` verifier phase under
+`dynamic_network_policy=true`. It needs `egress_policy_wait` and DNS
+resolution for `HB_E2E_ALLOWED_HOST` (default `example.com`).

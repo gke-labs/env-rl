@@ -230,8 +230,24 @@ func (s *Server) CreateTag(ctx context.Context, req *ateapipb.CreateTagRequest) 
 	}
 	stored := proto.Clone(tag).(*ateapipb.Tag)
 	stamp(stored.GetMetadata())
-	stored.Status = &ateapipb.TagStatus{Snapshot: proto.Clone(src.GetStatus().GetSnapshots()[0]).(*ateapipb.Snapshot)}
-	stored.Status.Snapshot.Owner = ateapipb.SnapshotOwner_SNAPSHOT_OWNER_TAG
+	snap := proto.Clone(src.GetStatus().GetSnapshots()[0]).(*ateapipb.Snapshot)
+	snap.Owner = ateapipb.SnapshotOwner_SNAPSHOT_OWNER_TAG
+	tmplUID := snap.GetActorTemplateUid()
+	if tmplUID == "" {
+		if ref := src.GetActorTemplate(); ref.GetName() != "" {
+			space := ref.GetAtespace()
+			if space == "" {
+				space = src.GetMetadata().GetAtespace()
+			}
+			if tmpl := s.templates[key(space, ref.GetName())]; tmpl != nil {
+				tmplUID = tmpl.GetMetadata().GetUid()
+			}
+		}
+	}
+	stored.Status = &ateapipb.TagStatus{
+		Snapshot:         snap,
+		ActorTemplateUid: tmplUID,
+	}
 	s.tags[k] = stored
 	if injected != nil {
 		return nil, injected
@@ -730,6 +746,13 @@ func (s *Server) DeleteActorTemplate(ctx context.Context, req *ateapipb.DeleteAc
 	}
 	if v := req.GetOptions().GetVersion(); v != 0 && v != t.GetMetadata().GetVersion() {
 		return nil, status.Error(codes.Aborted, "concurrent update conflict, please retry")
+	}
+	if goldenName := t.GetMetadata().GetUid(); goldenName != "" {
+		gk := key(ref.GetAtespace(), goldenName)
+		delete(s.actors, gk)
+		delete(s.pendingGets, gk)
+		delete(s.egressPolicies, gk)
+		delete(s.tags, gk)
 	}
 	delete(s.templates, k)
 	return proto.Clone(t).(*ateapipb.ActorTemplate), nil
