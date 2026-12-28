@@ -349,12 +349,13 @@ func TestSN1CreateSnapshotValidatesBeforeGetTag(t *testing.T) {
 	}
 }
 
-// TestSN1CreateSnapshotCleansUpCutOffTag checks SN-1 best-effort cleanup of a
-// cut-off CreateTag (createOutcomeUnknown), including refusing to delete a
-// concurrent tag from another source or atespace, a golden tag, a
-// non-TAG_SCOPE_ATESPACE tag, a tag with no UID, a concurrently promoted tag,
-// or after a refusal.
-func TestSN1CreateSnapshotCleansUpCutOffTag(t *testing.T) {
+// TestSN1CreateSnapshotLeavesCutOffTag checks SN-1: a cut-off CreateTag
+// (createOutcomeUnknown) returns the error and sends no DeleteTag, so a tag of
+// that name stays whether this call stored it or a concurrent caller did
+// (same source, another source or atespace, golden, non-TAG_SCOPE_ATESPACE, or
+// no UID), and so does ForkEnvironment(snapshot_id). A refusal deletes
+// nothing either.
+func TestSN1CreateSnapshotLeavesCutOffTag(t *testing.T) {
 	const ns = apiservice.DefaultAtespace
 	setup := func(t *testing.T, hook func(*fakecontrol.Server) func(context.Context) error) (ateenvv1alpha.EnvironmentServiceClient, *fakecontrol.Server) {
 		t.Helper()
@@ -369,7 +370,7 @@ func TestSN1CreateSnapshotCleansUpCutOffTag(t *testing.T) {
 		return client, control
 	}
 
-	t.Run("stored and reply lost", func(t *testing.T) {
+	t.Run("stored and reply lost kept", func(t *testing.T) {
 		client, control := setup(t, nil)
 		control.FailCreateTags(1, codes.Unavailable, true)
 		_, err := client.CreateSnapshot(t.Context(), &ateenvv1alpha.CreateSnapshotRequest{
@@ -378,12 +379,58 @@ func TestSN1CreateSnapshotCleansUpCutOffTag(t *testing.T) {
 		if status.Code(err) != codes.Unavailable {
 			t.Fatalf("err = %v, want Unavailable", err)
 		}
-		if got := control.TagNames(); len(got) != 0 {
-			t.Errorf("tags = %v, want empty", got)
+		if control.TagDeletes() != 0 || control.Tag(ns, "snap-1") == nil {
+			t.Errorf("stored tag was touched: deletes=%d tags=%v", control.TagDeletes(), control.TagNames())
 		}
-		reqs := control.DeleteTagRequests()
-		if len(reqs) != 1 || reqs[0].GetOptions().GetUid() == "" || reqs[0].GetOptions().GetVersion() != 1 {
-			t.Errorf("delete tag reqs = %v, want 1 with non-empty uid and version 1", reqs)
+	})
+
+	// A concurrent caller B creates the same name from the same source while
+	// A's CreateTag is cut off. A must not delete B's tag.
+	t.Run("concurrent tag from same source kept", func(t *testing.T) {
+		client, control := setup(t, func(c *fakecontrol.Server) func(context.Context) error {
+			return func(context.Context) error {
+				c.AddTag(makeTag(ns, "shared", "tag-shared-1", "src", "tmpl-uid-1",
+					ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED, "gs://b/shared"))
+				return status.Error(codes.Unavailable, "lost reply")
+			}
+		})
+		_, err := client.CreateSnapshot(t.Context(), &ateenvv1alpha.CreateSnapshotRequest{
+			Id: "shared", SourceEnvironmentId: "src",
+		})
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("err = %v, want Unavailable", err)
+		}
+		if control.TagDeletes() != 0 || control.Tag(ns, "shared").GetMetadata().GetUid() != "tag-shared-1" {
+			t.Errorf("same-source tag was touched: deletes=%d tags=%v", control.TagDeletes(), control.TagNames())
+		}
+		if _, err := client.GetSnapshot(t.Context(), &ateenvv1alpha.GetSnapshotRequest{Id: "shared"}); err != nil {
+			t.Errorf("GetSnapshot(shared) after the winner's create: %v", err)
+		}
+	})
+
+	t.Run("fork snapshot_id concurrent tag from same source kept", func(t *testing.T) {
+		client, control := setup(t, func(c *fakecontrol.Server) func(context.Context) error {
+			return func(context.Context) error {
+				c.AddTag(makeTag(ns, "shared", "tag-shared-1", "src", "tmpl-uid-1",
+					ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED, "gs://b/shared"))
+				return status.Error(codes.Unavailable, "lost reply")
+			}
+		})
+		createsBefore := control.Creates()
+		_, err := client.ForkEnvironment(t.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+			Id: "src", Count: 1, IdPrefix: "f", SnapshotId: "shared",
+		})
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("err = %v, want Unavailable", err)
+		}
+		if control.TagDeletes() != 0 || control.Tag(ns, "shared").GetMetadata().GetUid() != "tag-shared-1" {
+			t.Errorf("same-source tag was touched: deletes=%d tags=%v", control.TagDeletes(), control.TagNames())
+		}
+		if control.Creates() != createsBefore {
+			t.Errorf("creates = %d, want %d (no copy after a cut-off tag)", control.Creates(), createsBefore)
+		}
+		if _, err := client.GetSnapshot(t.Context(), &ateenvv1alpha.GetSnapshotRequest{Id: "shared"}); err != nil {
+			t.Errorf("GetSnapshot(shared) after the winner's create: %v", err)
 		}
 	})
 
@@ -513,43 +560,6 @@ func TestSN1CreateSnapshotCleansUpCutOffTag(t *testing.T) {
 		}
 	})
 
-	t.Run("tag promoted between GetTag and DeleteTag kept", func(t *testing.T) {
-		control := fakecontrol.New()
-		control.OnCreateTag = func(context.Context) error {
-			control.AddTag(makeTag(ns, "snap-1", "cut-uid", "src", "tmpl-uid-1",
-				ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED, "gs://b/cut"))
-			return status.Error(codes.Unavailable, "lost reply")
-		}
-		seedSnapshotTemplate(control, ns, apiservice.DefaultTemplate, "tmpl-uid-1")
-		srv := apiservice.New(ate.NewControlClient(snapshotHookControlClient{
-			ControlClient: control.Client(),
-			beforeDeleteTag: func() {
-				pub := makeTag(ns, "snap-1", "cut-uid", "src", "tmpl-uid-1",
-					ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED, "gs://b/cut")
-				pub.Metadata.Version = 2
-				pub.Scope = ateapipb.TagScope_TAG_SCOPE_PUBLISHED
-				control.AddTag(pub)
-			},
-		}), "", "")
-		t.Cleanup(srv.Close)
-		if _, err := srv.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "src"}); err != nil {
-			t.Fatal(err)
-		}
-		_, err := srv.CreateSnapshot(t.Context(), &ateenvv1alpha.CreateSnapshotRequest{
-			Id: "snap-1", SourceEnvironmentId: "src",
-		})
-		if status.Code(err) != codes.Unavailable {
-			t.Fatalf("err = %v, want Unavailable", err)
-		}
-		reqs := control.DeleteTagRequests()
-		if len(reqs) != 1 || reqs[0].GetOptions().GetUid() != "cut-uid" || reqs[0].GetOptions().GetVersion() != 1 {
-			t.Errorf("delete tag reqs = %v, want uid cut-uid version 1", reqs)
-		}
-		if got := control.Tag(ns, "snap-1"); got.GetMetadata().GetVersion() != 2 || got.GetScope() != ateapipb.TagScope_TAG_SCOPE_PUBLISHED {
-			t.Errorf("surviving tag = %+v, want v2 PUBLISHED", got)
-		}
-	})
-
 	t.Run("refusal does not delete", func(t *testing.T) {
 		for _, code := range []codes.Code{codes.FailedPrecondition, codes.AlreadyExists} {
 			client, control := setup(t, func(c *fakecontrol.Server) func(context.Context) error {
@@ -571,7 +581,7 @@ func TestSN1CreateSnapshotCleansUpCutOffTag(t *testing.T) {
 		}
 	})
 
-	t.Run("canceled caller still cleans up on detached context", func(t *testing.T) {
+	t.Run("canceled caller leaves tag", func(t *testing.T) {
 		control := fakecontrol.New()
 		ctx, cancel := context.WithCancel(t.Context())
 		control.OnCreateTag = func(context.Context) error {
@@ -592,9 +602,8 @@ func TestSN1CreateSnapshotCleansUpCutOffTag(t *testing.T) {
 		if status.Code(err) != codes.Canceled {
 			t.Fatalf("err = %v, want Canceled", err)
 		}
-		reqs := control.DeleteTagRequests()
-		if len(reqs) != 1 || reqs[0].GetOptions().GetUid() != "cut-uid" || reqs[0].GetOptions().GetVersion() != 1 || len(control.TagNames()) != 0 {
-			t.Errorf("cleanup after cancel: reqs=%v tags=%v", reqs, control.TagNames())
+		if control.TagDeletes() != 0 || control.Tag(ns, "snap-1") == nil {
+			t.Errorf("canceled caller touched the tag: deletes=%d tags=%v", control.TagDeletes(), control.TagNames())
 		}
 	})
 }

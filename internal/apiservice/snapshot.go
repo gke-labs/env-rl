@@ -44,9 +44,9 @@ const maxSnapshotBorrowersInError = 16
 // id, source_environment_id, and atespace syntax first, then rejects an id
 // matching any ActorTemplate UID in atespace, then checks GetTag for an
 // existing tag, all before reading, suspending, or tagging the source. A
-// cut-off CreateTag (createOutcomeUnknown) is cleaned up best-effort when the
-// stored tag is TAG_SCOPE_ATESPACE, non-golden, matches the source actor, and
-// carries a UID. When the tag's template UID was absent from the initial
+// cut-off CreateTag (createOutcomeUnknown) returns the error and leaves any
+// stored tag in place, because nothing ties that tag to this request. When the
+// tag's template UID was absent from the initial
 // ListActorTemplates and the fallback GetActorTemplate fails after CreateTag
 // succeeds, CreateSnapshot logs the error and returns the snapshot with
 // Template unset so the created tag is not reported as failed.
@@ -333,7 +333,10 @@ func (s *Server) checkNewSnapshotAvailable(ctx context.Context, field, atespace,
 
 // suspendAndCreateNamedTag suspends sourceID locally, evicts it from the
 // reactive-wake cache, and creates a caller-named TAG_SCOPE_ATESPACE tag. On
-// an uncertain CreateTag failure it cleans up the tag best-effort.
+// an uncertain CreateTag failure it logs and leaves any stored tag in place:
+// a tag of that name with the same source can be a concurrent caller's
+// successful create, and Substrate records nothing that ties a tag to this
+// request, so deleting it could remove the winner's snapshot.
 func (s *Server) suspendAndCreateNamedTag(ctx context.Context, op, atespace, sourceID, name string) (*ateapipb.Tag, error) {
 	if err := s.client.SuspendLocal(ctx, atespace, sourceID); err != nil {
 		return nil, toGRPCError(err)
@@ -344,7 +347,7 @@ func (s *Server) suspendAndCreateNamedTag(ctx context.Context, op, atespace, sou
 	tag, err := s.client.CreateTag(ctx, atespace, sourceID, name)
 	if err != nil {
 		if createOutcomeUnknown(err) {
-			s.deleteCutOffTag(ctx, op, atespace, name, sourceID)
+			log.Printf("apiservice: %s: leaving any tag %s/%s after uncertain create from %q: %v", op, atespace, name, sourceID, err)
 		}
 		return nil, toGRPCError(err)
 	}
@@ -509,43 +512,6 @@ func actorBorrowsTag(a *ateapipb.Actor, tagURI string) bool {
 	}
 	return snap.GetOwner() == ateapipb.SnapshotOwner_SNAPSHOT_OWNER_TAG &&
 		snap.GetDurableSnapshot().GetObject().GetSnapshotUri() == tagURI
-}
-
-// deleteCutOffTag removes a caller-named tag after a CreateTag whose outcome
-// is unknown, on a detached context bounded by forkCleanupTimeout. It reads
-// the tag first and deletes it by UID and version only when it is non-golden,
-// has scope TAG_SCOPE_ATESPACE, and its source_actor matches
-// (atespace, sourceID), so a concurrent caller's tag from another source or a
-// tag promoted or finalized concurrently is left untouched.
-func (s *Server) deleteCutOffTag(ctx context.Context, op, atespace, name, sourceID string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkCleanupTimeout)
-	defer cancel()
-	got, err := s.client.GetTag(ctx, atespace, name)
-	if errors.Is(err, ate.ErrNotFound) {
-		return
-	}
-	if err != nil {
-		log.Printf("apiservice: %s: reading tag %s/%s after uncertain create: %v", op, atespace, name, err)
-		return
-	}
-	if isGoldenTag(got) || !isAtespaceScopedTag(got) {
-		log.Printf("apiservice: %s: leaving tag %s/%s after uncertain create: golden=%t scope=%s", op, atespace, name, isGoldenTag(got), got.GetScope())
-		return
-	}
-	src := got.GetSourceActor()
-	if src.GetName() != sourceID || src.GetAtespace() != atespace {
-		log.Printf("apiservice: %s: leaving tag %s/%s after uncertain create: source_actor is %s/%s, want %s/%s",
-			op, atespace, name, src.GetAtespace(), src.GetName(), atespace, sourceID)
-		return
-	}
-	uid := got.GetMetadata().GetUid()
-	if uid == "" {
-		log.Printf("apiservice: %s: leaving tag %s/%s after uncertain create: no uid to delete by", op, atespace, name)
-		return
-	}
-	if err := s.client.DeleteTagWithPrecondition(ctx, atespace, name, uid, got.GetMetadata().GetVersion()); err != nil && !errors.Is(err, ate.ErrNotFound) {
-		log.Printf("apiservice: %s: deleting tag %s/%s: %v", op, atespace, name, err)
-	}
 }
 
 // deleteTagWithPrecondition deletes a tag by UID and version on a detached
