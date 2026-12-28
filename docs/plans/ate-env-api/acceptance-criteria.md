@@ -109,19 +109,19 @@ image check as the mitigation for "a caller runs an image of its choice".
   or `DeleteActorTemplate`, so the 60 s local deadline (30-60 s for coalesced readers) is a
   best-effort client-side fence rather than a hard server-side lock; an RPC already in flight on the
   server when the deadline fires and the deferred release runs can still commit; (2)
-  `ForkEnvironment` (`SN-5`, #13) is not covered if the source actor is deleted between `CreateTag`
-  and `CreateActor`; (3) during rolling upgrades with older replicas that do not read
-  `ate-env-recreate.*`, cross-replica protection is not active until all replicas run the guard; (4)
-  `ensureImageTemplate` can let another repository's `CreateActorTemplate` win inside a replica's
-  delete-to-create gap; (5) when `--template-gc-idle` is positive, untracked direct-name creates
-  intentionally skip `GetActorTemplate` and the `AE-5` guard (`TG-44`), so informer lag before a
-  newly created template record arrives, pre-GC templates before sweep adoption, failed initial
-  record writes, or operator-deleted records can leave a window. Without
-  `--environment-store=configmaps` (the default empty store), `ate-env-api` makes no Kubernetes
-  calls and serializes `recreateFailedImageTemplate` with an in-process lock only; multi-replica
-  deployments without `--environment-store=configmaps` remain subject to the cross-replica recreate
-  race and per-replica `failedRepos` state. Registry aliases such as `index.docker.io` and
-  `docker.io` are not canonicalized.
+  `ForkEnvironment` takes no direct `AE-5` reader lease (`SN-5` protects retained non-golden tags,
+  while concurrent tag deletion still has the documented gap); (3) during rolling upgrades with
+  older replicas that do not read `ate-env-recreate.*`, cross-replica protection is not active until
+  all replicas run the guard; (4) `ensureImageTemplate` can let another repository's
+  `CreateActorTemplate` win inside a replica's delete-to-create gap; (5) when `--template-gc-idle`
+  is positive, untracked direct-name creates intentionally skip `GetActorTemplate` and the `AE-5`
+  guard (`TG-44`), so informer lag before a newly created template record arrives, pre-GC templates
+  before sweep adoption, failed initial record writes, or operator-deleted records can leave a
+  window. Without `--environment-store=configmaps` (the default empty store), `ate-env-api` makes no
+  Kubernetes calls and serializes `recreateFailedImageTemplate` with an in-process lock only;
+  multi-replica deployments without `--environment-store=configmaps` remain subject to the
+  cross-replica recreate race and per-replica `failedRepos` state. Registry aliases such as
+  `index.docker.io` and `docker.io` are not canonicalized.
 
 ### What the property tests found
 

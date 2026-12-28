@@ -21,9 +21,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `DeadlineExceeded`), and share the 10-minute `failedRepos` backoff (capped at 64 entries per
   template; effective 9m30s minimum under ±30 s skew, swept after 10m30s), and `Server.Sweep`
   deletes expired guard ConfigMaps. Substrate has no server-side fencing token on `CreateActor` or
-  `DeleteActorTemplate`, `ForkEnvironment` (`SN-5`, #13) stays unguarded if its source actor is
-  deleted between `CreateTag` and `CreateActor`, and mixed-version rolling upgrades lack
-  cross-replica protection until all replicas run the guard (Ref #26, #373).
+  `DeleteActorTemplate`, `ForkEnvironment` takes no direct `AE-5` reader lease (`SN-5` protects
+  retained non-golden tags, while concurrent tag deletion still has the documented gap), and
+  mixed-version rolling upgrades lack cross-replica protection until all replicas run the guard
+  (Ref #26, #373).
 - `clients/python`: added opt-in `FleetConfig.max_running_per_pool` (`int` or per-pool `dict[str, int]`,
   default `None`; unsorted comma-separated `k=v` keys are canonicalized) and `running_per_pool()`
   (capped, non-zero pools by canonical selector, or `{}` when disabled) on `SandboxFleet` and
