@@ -343,6 +343,11 @@ func (s *Server) isRouterClosed() bool {
 // delete wait for its derived template runs, and DeadlineExceeded when the
 // 10-minute cap from the template record check to CreateActor expires.
 // Internal when TemplateGCIdle is misconfigured or a template lacks a uid.
+// With source_snapshot (SN-2), InvalidArgument when combined with template or
+// rootfs_image or when source_snapshot or atespace is not a DNS label;
+// NotFound when the snapshot does not exist, is a golden tag, or has scope
+// TAG_SCOPE_PUBLISHED; FailedPrecondition when the snapshot is pending or
+// deleting, or when no ActorTemplate in atespace matches its template UID.
 // Other control plane failures are mapped by toGRPCError.
 func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (resp *ateenvv1alpha.CreateEnvironmentResponse, retErr error) {
 	if req.GetId() == "" {
@@ -354,6 +359,21 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 	}
 	if err := validateLabels("labels", req.GetLabels()); err != nil {
 		return nil, err
+	}
+	sourceSnap := req.GetSourceSnapshot()
+	if sourceSnap != "" {
+		if req.GetTemplate() != nil {
+			return nil, status.Error(codes.InvalidArgument, "source_snapshot and template are exclusive")
+		}
+		if req.GetRootfsImage() != "" {
+			return nil, status.Error(codes.InvalidArgument, "source_snapshot and rootfs_image are exclusive")
+		}
+		if err := validateSnapshotDNSLabel("source_snapshot", sourceSnap); err != nil {
+			return nil, err
+		}
+		if _, err := resolveSnapshotAtespace(req.GetAtespace()); err != nil {
+			return nil, err
+		}
 	}
 	if ttl > 0 && s.Store == nil {
 		// Never accept and drop: the caller would wait for a delete that
@@ -372,7 +392,9 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 	}
 	templateName, atespace := templateDefaults(req.GetTemplate(), req.GetAtespace())
 	setSpanEnvAttributes(ctx, atespace, req.GetId())
-	setSpanTemplateAttributes(ctx, atespace, templateName)
+	if sourceSnap == "" {
+		setSpanTemplateAttributes(ctx, atespace, templateName)
+	}
 	if s.Metrics != nil {
 		defer func() {
 			if retErr != nil {
@@ -393,6 +415,14 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 		templateName = name
 		checkedAt = checked
 	} else {
+		if sourceSnap != "" {
+			_, tmpl, err := s.resolveReadySnapshot(ctx, atespace, sourceSnap)
+			if err != nil {
+				return nil, err
+			}
+			templateName = tmpl.GetMetadata().GetName()
+			setSpanTemplateAttributes(ctx, atespace, templateName)
+		}
 		release, checked, err := s.useDirectTemplate(ctx, atespace, templateName)
 		if err != nil {
 			return nil, err
@@ -406,6 +436,7 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 		Template:       templateName,
 		Atespace:       atespace,
 		WorkerSelector: req.GetWorkerSelector(),
+		SourceTag:      sourceSnap,
 	}
 	actor, err := s.createActorWithCap(ctx, opts, checkedAt)
 	if err != nil {

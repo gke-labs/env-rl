@@ -228,7 +228,7 @@ func (s *Server) runForkPrep(ctx context.Context, prep *forkPrep) {
 		s.awakeEnvs.Remove(atespace + "/" + id)
 	}
 	if prepErr == nil {
-		tagName = "fork-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+		tagName = forkTagPrefix + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
 		if _, err := s.client.CreateTag(ctx, atespace, id, tagName); err != nil {
 			if createOutcomeUnknown(err) {
 				// The tag can have landed with its reply lost; no copy uses it.
@@ -286,76 +286,158 @@ func (p *forkPrep) release(ctx context.Context, s *Server, keepTag, fallbackUndo
 	return fallbackUndone
 }
 
-// ForkEnvironment copies one environment count times. It suspends the
-// source locally (Substrate's SuspendActor returns at once on a suspended or
-// paused actor), tags its snapshot, and creates each copy from the tag under
-// the source's template, in parallel. Concurrent ForkEnvironment calls for
-// the same source coalesce into one suspend and tag, then each caller creates
-// its own copies in parallel from that shared tag (#69). The copies are born
-// suspended and wake on their first call. The tag stays once any copy uses
-// it: deleting it would make every copy that has not suspended since
-// unrecoverable (Substrate's DeleteTag).
+// ForkEnvironment copies one environment (or one saved snapshot) count times.
+// With id, it suspends the source locally (Substrate's SuspendActor returns at
+// once on a suspended or paused actor), tags its snapshot, and creates each
+// copy from the tag under the source's template, in parallel. Concurrent
+// ForkEnvironment calls for the same source without snapshot_id coalesce into
+// one suspend and tag, then each caller creates its own copies in parallel
+// from that shared tag (#69). With id and snapshot_id, the call skips
+// coalescing, validates snapshot_id like CreateSnapshot.id before GetTag,
+// SuspendLocal, or CreateTag, and creates a SNAPSHOT_ORIGIN_USER tag under
+// snapshot_id (SN-3). With source_snapshot, it resolves the
+// SNAPSHOT_STATUS_READY snapshot and its template and creates each copy
+// directly without suspending or tagging any actor, and without writing
+// template records (SN-3). The copies are born suspended and wake on their
+// first call. The tag stays once any copy uses it: deleting it would make
+// every copy that has not suspended since unrecoverable (Substrate's
+// DeleteTag).
 //
-// Each copy gets the rules of the source's egress policy, as read once at
-// the start of the call and written right after the copy's actor is
+// With id, each copy gets the rules of the source's egress policy, as read
+// once at the start of the call and written right after the copy's actor is
 // created. A source with no policy or an empty policy gives copies with no
 // stored policy row, thus Substrate denies all their egress without an extra
-// policy write.
+// policy write. With source_snapshot, each copy gets DefaultEgressPolicy when
+// it has rules, else no stored policy row (EG-6, EG-20).
 //
 // All or nothing: when a copy fails, its policy write included, the copies
-// created by this call are deleted, then the tag once no coalesced sibling
-// uses it, and the first error is returned. The error of a policy write names
-// the copy and says whether the fork was undone, because the caller cannot
-// see it otherwise: the write's own error names one copy and says nothing of
-// the others.
+// created by this call are deleted, then the tag only when this call created
+// it (and, for a coalesced fork, once no sibling uses it), and the first error
+// is returned. A pre-existing source_snapshot is never deleted. The error of a
+// policy write names the copy and says whether the fork was undone, because
+// the caller cannot see it otherwise: the write's own error names one copy and
+// says nothing of the others.
 //
-// Errors: InvalidArgument for a missing id, a count outside 1 to
-// MaxForkCount, ids that do not match count, are duplicated, or are set
-// along with id_prefix, and an id, given or generated, that is not a k8s
-// short name (shortName, at most 63 characters). NotFound when
-// the source does not exist. ResourceExhausted when too many concurrent
-// calls wait on the same source. Other control plane failures (a source that
-// cannot be suspended, such as a CRASHED one, or a copy whose id exists) are
-// mapped by toGRPCError.
+// Errors: InvalidArgument for missing both id and source_snapshot, combining
+// source_snapshot with id or snapshot_id, a non-DNS-label source_snapshot,
+// snapshot_id, or atespace (when either snapshot field is set), a snapshot_id
+// starting with "fork-" or matching an ActorTemplate UID in atespace, a count
+// outside 1 to MaxForkCount, ids that do not match count, are duplicated, or
+// are set along with id_prefix, and an id, given or generated, that is not a
+// k8s short name (shortName, at most 63 characters). AlreadyExists when
+// snapshot_id already exists. NotFound when the source environment or
+// source_snapshot does not exist (or source_snapshot is a golden or
+// TAG_SCOPE_PUBLISHED tag). FailedPrecondition when source_snapshot is pending
+// or deleting, or its template UID matches no template in atespace.
+// ResourceExhausted when too many concurrent calls wait on the same source.
+// Other control plane failures (a source that cannot be suspended, such as a
+// CRASHED one, or a copy whose id exists) are mapped by toGRPCError.
 func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnvironmentRequest) (*ateenvv1alpha.ForkEnvironmentResponse, error) {
-	if req.GetId() == "" {
-		return nil, status.Error(codes.InvalidArgument, "id is required")
+	sourceID := req.GetId()
+	sourceSnap := req.GetSourceSnapshot()
+	snapID := req.GetSnapshotId()
+	switch {
+	case sourceID == "" && sourceSnap == "":
+		return nil, status.Error(codes.InvalidArgument, "id or source_snapshot is required")
+	case sourceID != "" && sourceSnap != "":
+		return nil, status.Error(codes.InvalidArgument, "id and source_snapshot are exclusive")
+	case sourceSnap != "" && snapID != "":
+		return nil, status.Error(codes.InvalidArgument, "source_snapshot and snapshot_id are exclusive")
 	}
 	atespace := req.GetAtespace()
 	if atespace == "" {
 		atespace = DefaultAtespace
 	}
-	setSpanEnvAttributes(ctx, atespace, req.GetId())
+	if sourceID != "" {
+		setSpanEnvAttributes(ctx, atespace, sourceID)
+	} else {
+		setSpanAtespaceAttribute(ctx, atespace)
+	}
+	if sourceSnap != "" {
+		if err := validateSnapshotDNSLabel("source_snapshot", sourceSnap); err != nil {
+			return nil, err
+		}
+		if err := validateSnapshotDNSLabel("atespace", atespace); err != nil {
+			return nil, err
+		}
+	}
+	if snapID != "" {
+		if err := validateNewSnapshotName("snapshot_id", snapID); err != nil {
+			return nil, err
+		}
+		if err := validateSnapshotDNSLabel("atespace", atespace); err != nil {
+			return nil, err
+		}
+	}
 	ids, err := forkIDs(req)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	source, err := s.client.Get(ctx, atespace, req.GetId())
-	if err != nil {
-		return nil, toGRPCError(err)
-	}
-	setSpanActorAttributes(ctx, source)
-	// Substrate keeps an egress policy per actor, and an actor created from a
-	// tag gets none. Read the source's once per caller before joining any
-	// in-flight suspend/tag pass so that a read failure leaves nothing behind
-	// (AE-18) and a caller always sees policy updates made before its call.
-	policy, err := s.client.GetEgressPolicy(ctx, atespace, req.GetId())
-	if err != nil && !errors.Is(err, ate.ErrNotFound) {
-		return nil, toGRPCError(err)
-	}
-
-	prep, err := s.acquireForkPrep(ctx, atespace, req.GetId())
-	if err != nil {
-		return nil, err
-	}
-	tagName := prep.tagName
-	prep.claimCopies(ids)
-
+	var (
+		tagName      string
+		tagUID       string
+		templateName string
+		egressRules  []*ateapipb.EgressRule
+		prep         *forkPrep
+		ownsTag      bool
+	)
 	selector := req.GetWorkerSelector()
-	if len(selector) == 0 {
-		selector = source.GetWorkerSelector().GetMatchLabels()
+	if sourceSnap != "" {
+		_, tmpl, err := s.resolveReadySnapshot(ctx, atespace, sourceSnap)
+		if err != nil {
+			return nil, err
+		}
+		templateName = tmpl.GetMetadata().GetName()
+		setSpanTemplateAttributes(ctx, atespace, templateName)
+		tagName = sourceSnap
+		if s.DefaultEgressPolicy != nil && len(s.DefaultEgressPolicy.GetRules()) > 0 {
+			egressRules = substrateEgressRules(s.DefaultEgressPolicy)
+		}
+	} else {
+		if snapID != "" {
+			if _, err := s.checkNewSnapshotAvailable(ctx, "snapshot_id", atespace, snapID); err != nil {
+				return nil, err
+			}
+		}
+		source, err := s.client.Get(ctx, atespace, sourceID)
+		if err != nil {
+			return nil, toGRPCError(err)
+		}
+		setSpanActorAttributes(ctx, source)
+		// Substrate keeps an egress policy per actor, and an actor created from a
+		// tag gets none. Read the source's once per caller before joining any
+		// in-flight suspend/tag pass so that a read failure leaves nothing behind
+		// (AE-18) and a caller always sees policy updates made before its call.
+		policy, err := s.client.GetEgressPolicy(ctx, atespace, sourceID)
+		if err != nil && !errors.Is(err, ate.ErrNotFound) {
+			return nil, toGRPCError(err)
+		}
+		egressRules = policy.GetRules()
+		templateName = source.GetActorTemplate().GetName()
+		if len(selector) == 0 {
+			selector = source.GetWorkerSelector().GetMatchLabels()
+		}
+		ownsTag = true
+		if snapID != "" {
+			// A caller-named snapshot must not join acquireForkPrep, which
+			// creates a shared ephemeral fork-* tag.
+			createdTag, err := s.suspendAndCreateNamedTag(ctx, "ForkEnvironment", atespace, sourceID, snapID)
+			if err != nil {
+				return nil, err
+			}
+			tagName = snapID
+			tagUID = createdTag.GetMetadata().GetUid()
+		} else {
+			prep, err = s.acquireForkPrep(ctx, atespace, sourceID)
+			if err != nil {
+				return nil, err
+			}
+			tagName = prep.tagName
+			prep.claimCopies(ids)
+		}
 	}
+
 	actors := make([]*ateapipb.Actor, len(ids))
 	errs := make([]error, len(ids))
 	// policyFailed[i]: the actor of copy i was created, and errs[i] is the
@@ -366,20 +448,20 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		wg.Go(func() {
 			actors[i], errs[i] = s.client.CreateActor(ctx, ate.CreateOptions{
 				ID:             id,
-				Template:       source.GetActorTemplate().GetName(),
+				Template:       templateName,
 				Atespace:       atespace,
 				WorkerSelector: selector,
 				SourceTag:      tagName,
 			})
-			if errs[i] != nil || policy == nil || len(policy.GetRules()) == 0 {
+			if errs[i] != nil || len(egressRules) == 0 {
 				return
 			}
 			// The copy is still suspended, as on a create with a policy
 			// (EG-1), unless another caller woke it by its id. The rules go
 			// as Substrate stores them, credential effects included. A write
-			// that fails makes this a failed copy: undoFork deletes its
+			// that fails makes this a failed copy: undoForkCopies deletes its
 			// actor (AE-19).
-			_, errs[i] = s.client.CreateEgressPolicy(ctx, atespace, id, policy.GetRules())
+			_, errs[i] = s.client.CreateEgressPolicy(ctx, atespace, id, egressRules)
 			policyFailed[i] = errs[i] != nil
 		})
 	}
@@ -388,8 +470,16 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		if err == nil {
 			continue
 		}
-		copiesUndone := s.undoForkCopies(ctx, prep, ids, actors, errs)
-		undone := prep.release(ctx, s, !copiesUndone, copiesUndone)
+		copiesUndone := s.undoForkCopies(ctx, atespace, tagName, ownsTag, prep, ids, actors, errs)
+		var undone bool
+		switch {
+		case prep != nil:
+			undone = prep.release(ctx, s, !copiesUndone, copiesUndone)
+		case ownsTag:
+			undone = copiesUndone && s.deleteTagWithUID(ctx, "ForkEnvironment", atespace, tagName, tagUID)
+		default:
+			undone = copiesUndone
+		}
 		if !policyFailed[i] {
 			return nil, toGRPCError(err)
 		}
@@ -406,7 +496,9 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		return nil, status.Errorf(code, "the egress policy of copy %q was not written, and the fork was undone: %v", ids[i], err)
 	}
 
-	prep.release(ctx, s, true, true)
+	if prep != nil {
+		prep.release(ctx, s, true, true)
+	}
 	resp := &ateenvv1alpha.ForkEnvironmentResponse{SourceTag: tagName}
 	for _, actor := range actors {
 		if s.ReactiveWake && s.awakeEnvs != nil {
@@ -419,14 +511,17 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 
 // undoForkCopies deletes the copies a failed fork created. A copy whose actor
 // was created and whose egress policy was not written is deleted like any copy
-// created. A copy whose create failed is deleted too when the failure leaves it
-// unknown whether the create landed (its reply lost), and only when the actor
-// of that id was seeded from this fork's tag and no sibling can own it.
-// A refusal alone never authorizes a delete. An environment that held the id
-// before the fork stays. Each delete names the copy's uid. A missing uid or
-// failed delete leaves the actor and its tag in place. Cleanup runs at most
-// forkCleanupWorkers deletes at a time and reports whether it succeeded.
-func (s *Server) undoForkCopies(ctx context.Context, prep *forkPrep, ids []string, actors []*ateapipb.Actor, errs []error) bool {
+// created. When ownsTag is true, a copy whose create failed is deleted too
+// when the failure leaves it unknown whether the create landed (its reply
+// lost), and only when the actor of that id was seeded from this fork's tag
+// and no sibling can own it. When ownsTag is false (a pre-existing
+// source_snapshot), a matching source_tag does not prove this call created the
+// actor, so an actor found after an uncertain create is logged and left in
+// place. A refusal alone never authorizes a delete. An environment that held
+// the id before the fork stays. Each delete names the copy's uid. A missing
+// uid or failed delete leaves the actor and its tag in place. Cleanup runs at
+// most forkCleanupWorkers deletes at a time and reports whether it succeeded.
+func (s *Server) undoForkCopies(ctx context.Context, atespace, tagName string, ownsTag bool, prep *forkPrep, ids []string, actors []*ateapipb.Actor, errs []error) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkCleanupTimeout)
 	defer cancel()
 	var (
@@ -438,14 +533,16 @@ func (s *Server) undoForkCopies(ctx context.Context, prep *forkPrep, ids []strin
 		slots <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			if !s.undoForkCopy(ctx, prep, id, actors[i], errs[i]) {
+			if !s.undoForkCopy(ctx, atespace, tagName, ownsTag, prep, id, actors[i], errs[i]) {
 				left.Store(true)
 			}
 		})
 	}
 	wg.Wait()
 	if left.Load() {
-		log.Printf("apiservice: ForkEnvironment: keeping tag %s/%s, which a copy left in place uses", prep.key.atespace, prep.tagName)
+		if ownsTag {
+			log.Printf("apiservice: ForkEnvironment: keeping tag %s/%s, which a copy left in place uses", atespace, tagName)
+		}
 		return false
 	}
 	return true
@@ -453,8 +550,7 @@ func (s *Server) undoForkCopies(ctx context.Context, prep *forkPrep, ids []strin
 
 // undoForkCopy reports false on a cleanup failure. A sibling that takes
 // responsibility for a pending copy also holds a reference to the tag.
-func (s *Server) undoForkCopy(ctx context.Context, prep *forkPrep, id string, actor *ateapipb.Actor, createErr error) bool {
-	atespace := prep.key.atespace
+func (s *Server) undoForkCopy(ctx context.Context, atespace, tagName string, ownsTag bool, prep *forkPrep, id string, actor *ateapipb.Actor, createErr error) bool {
 	var observed *ateapipb.Actor
 	readFailed := false
 	if actor == nil && createOutcomeUnknown(createErr) {
@@ -462,12 +558,20 @@ func (s *Server) undoForkCopy(ctx context.Context, prep *forkPrep, id string, ac
 		if err != nil && !errors.Is(err, ate.ErrNotFound) {
 			log.Printf("apiservice: ForkEnvironment: reading copy %s/%s: %v", atespace, id, err)
 			readFailed = true
-		} else if ref := got.GetSourceTag(); ref.GetName() == prep.tagName && ref.GetAtespace() == atespace {
+		} else if ref := got.GetSourceTag(); ref.GetName() == tagName && ref.GetAtespace() == atespace {
+			if !ownsTag {
+				log.Printf("apiservice: ForkEnvironment: leaving copy %s/%s after uncertain create from pre-existing snapshot %q; another caller may own it", atespace, id, tagName)
+				return false
+			}
 			observed = got
 		}
 	}
-	// Even if this read failed, a sibling may have recorded the uid.
-	actor = prep.rollbackCopy(id, actor, observed)
+	if prep != nil {
+		// Even if this read failed, a sibling may have recorded the uid.
+		actor = prep.rollbackCopy(id, actor, observed)
+	} else if actor == nil {
+		actor = observed
+	}
 	if actor == nil {
 		return !readFailed
 	}
@@ -514,8 +618,8 @@ func createOutcomeUnknown(err error) bool {
 }
 
 // forkIDs returns the ids of a fork's copies: req.ids, or "<prefix>-<i>"
-// with req.id_prefix, else the source id cut to 50 characters and 6 random
-// hex digits as the prefix.
+// with req.id_prefix, else the source id (or source_snapshot) cut to 50
+// characters and 6 random hex digits as the prefix.
 func forkIDs(req *ateenvv1alpha.ForkEnvironmentRequest) ([]string, error) {
 	count := int(req.GetCount())
 	if count == 0 && len(req.GetIds()) > 0 {
@@ -546,6 +650,9 @@ func forkIDs(req *ateenvv1alpha.ForkEnvironmentRequest) ([]string, error) {
 	prefix := req.GetIdPrefix()
 	if prefix == "" {
 		base := req.GetId()
+		if base == "" {
+			base = req.GetSourceSnapshot()
+		}
 		if len(base) > 50 {
 			base = strings.TrimRight(base[:50], "-")
 		}

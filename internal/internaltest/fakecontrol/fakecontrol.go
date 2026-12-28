@@ -132,6 +132,9 @@ type Server struct {
 	OnSuspendActor func(ctx context.Context) error
 	// OnCreateTag, when set, runs at the start of CreateTag outside s.mu.
 	OnCreateTag func(ctx context.Context) error
+	// OnListTags, when set, runs at the start of ListTags outside s.mu. An
+	// error it returns fails the call. Set it before the calls start.
+	OnListTags func(ctx context.Context, req *ateapipb.ListTagsRequest) error
 	// OnCreateActor, when set, runs at the start of CreateActor outside s.mu.
 	OnCreateActor func(ctx context.Context) error
 	// BornSuspended makes CreateActor leave a new actor SUSPENDED and
@@ -166,11 +169,17 @@ type Server struct {
 	// the actor's source_tag names no tag, as Substrate does.
 	RequireSourceTag bool
 	// failCreateTags makes the next CreateTag calls fail, after storing the
-	// tag when createTagsStored is set; see FailCreateTags. tagDeletes
-	// counts the DeleteTag calls.
+	// tag when createTagsStored is set; see FailCreateTags. tagSeq numbers
+	// created tags for their uids; tagCreates, tagGets, tagLists and
+	// tagDeletes count tag RPCs.
 	failCreateTags   injectedFailure
 	createTagsStored bool
+	tagSeq           int
+	tagCreates       int
+	tagGets          int
+	tagLists         int
 	tagDeletes       int
+	deleteTagReqs    []*ateapipb.DeleteTagRequest
 }
 
 // FailCreateTags makes the next n CreateTag calls fail with code. With
@@ -194,6 +203,38 @@ func (s *Server) TagNames() []string {
 	return out
 }
 
+// Tag returns a copy of a stored Tag, or nil.
+func (s *Server) Tag(atespace, name string) *ateapipb.Tag {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t, ok := s.tags[key(atespace, name)]
+	if !ok {
+		return nil
+	}
+	return proto.Clone(t).(*ateapipb.Tag)
+}
+
+// TagCreates is how many CreateTag calls the fake took, failed ones included.
+func (s *Server) TagCreates() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tagCreates
+}
+
+// TagGets is how many GetTag calls the fake took, failed ones included.
+func (s *Server) TagGets() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tagGets
+}
+
+// TagLists is how many ListTags calls the fake took, failed ones included.
+func (s *Server) TagLists() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tagLists
+}
+
 // TagDeletes is how many DeleteTag calls the fake took.
 func (s *Server) TagDeletes() int {
 	s.mu.Lock()
@@ -201,10 +242,38 @@ func (s *Server) TagDeletes() int {
 	return s.tagDeletes
 }
 
+// DeleteTagRequests returns a copy of every DeleteTagRequest the fake took, in
+// order.
+func (s *Server) DeleteTagRequests() []*ateapipb.DeleteTagRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*ateapipb.DeleteTagRequest, 0, len(s.deleteTagReqs))
+	for _, r := range s.deleteTagReqs {
+		out = append(out, proto.Clone(r).(*ateapipb.DeleteTagRequest))
+	}
+	return out
+}
+
+// GetTag reads a tag; a missing one is NotFound.
+func (s *Server) GetTag(ctx context.Context, req *ateapipb.GetTagRequest) (*ateapipb.Tag, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tagGets++
+	ref := req.GetTag()
+	t, ok := s.tags[key(ref.GetAtespace(), ref.GetName())]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "tag %q not found", ref.GetName())
+	}
+	return proto.Clone(t).(*ateapipb.Tag), nil
+}
+
 // CreateTag tags the snapshot of a suspended actor, as Substrate does: the
 // source must exist, be SUSPENDED and hold a snapshot, and the name must be
 // free in the atespace. The copy is complete at once.
 func (s *Server) CreateTag(ctx context.Context, req *ateapipb.CreateTagRequest) (*ateapipb.Tag, error) {
+	s.mu.Lock()
+	s.tagCreates++
+	s.mu.Unlock()
 	if s.OnCreateTag != nil {
 		if err := s.OnCreateTag(ctx); err != nil {
 			return nil, err
@@ -229,9 +298,31 @@ func (s *Server) CreateTag(ctx context.Context, req *ateapipb.CreateTagRequest) 
 		return nil, status.Errorf(codes.AlreadyExists, "tag %q already exists", tag.GetMetadata().GetName())
 	}
 	stored := proto.Clone(tag).(*ateapipb.Tag)
-	stamp(stored.GetMetadata())
-	snap := proto.Clone(src.GetStatus().GetSnapshots()[0]).(*ateapipb.Snapshot)
+	if stored.Metadata == nil {
+		stored.Metadata = &ateapipb.ResourceMetadata{}
+	}
+	s.tagSeq++
+	stored.Metadata.Uid = fmt.Sprintf("tag-%s-%d", stored.Metadata.GetName(), s.tagSeq)
+	stored.Metadata.Version = 1
+	stamp(stored.Metadata)
+	if stored.Scope == ateapipb.TagScope_TAG_SCOPE_UNSPECIFIED {
+		stored.Scope = ateapipb.TagScope_TAG_SCOPE_ATESPACE
+	}
+	var latest *ateapipb.Snapshot
+	for _, cand := range src.GetStatus().GetSnapshots() {
+		if latest == nil || cand.GetGeneration() > latest.GetGeneration() {
+			latest = cand
+		}
+	}
+	snap := proto.Clone(latest).(*ateapipb.Snapshot)
 	snap.Owner = ateapipb.SnapshotOwner_SNAPSHOT_OWNER_TAG
+	snap.Locality = ""
+	snap.DurableSnapshot = &ateapipb.SnapshotStorage{
+		State: ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED,
+		Object: &ateapipb.ObjectSnapshot{
+			SnapshotUri: fmt.Sprintf("gs://fake-snapshots/atespaces/%s/tags/%s/snapshot", stored.Metadata.GetAtespace(), stored.Metadata.GetUid()),
+		},
+	}
 	tmplUID := snap.GetActorTemplateUid()
 	if tmplUID == "" {
 		if ref := src.GetActorTemplate(); ref.GetName() != "" {
@@ -244,6 +335,9 @@ func (s *Server) CreateTag(ctx context.Context, req *ateapipb.CreateTagRequest) 
 			}
 		}
 	}
+	if snap.ActorTemplateUid == "" {
+		snap.ActorTemplateUid = tmplUID
+	}
 	stored.Status = &ateapipb.TagStatus{
 		Snapshot:         snap,
 		ActorTemplateUid: tmplUID,
@@ -255,18 +349,27 @@ func (s *Server) CreateTag(ctx context.Context, req *ateapipb.CreateTagRequest) 
 	return proto.Clone(stored).(*ateapipb.Tag), nil
 }
 
-// DeleteTag deletes a tag; a missing one is NotFound.
+// DeleteTag deletes a tag, with Substrate's uid and version preconditions: a
+// missing tag is NotFound and a precondition mismatch is Aborted.
 func (s *Server) DeleteTag(ctx context.Context, req *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tagDeletes++
-	k := key(req.GetTag().GetAtespace(), req.GetTag().GetName())
+	s.deleteTagReqs = append(s.deleteTagReqs, proto.Clone(req).(*ateapipb.DeleteTagRequest))
+	ref := req.GetTag()
+	k := key(ref.GetAtespace(), ref.GetName())
 	t, ok := s.tags[k]
 	if !ok {
-		return nil, status.Errorf(codes.NotFound, "tag %q not found", req.GetTag().GetName())
+		return nil, status.Errorf(codes.NotFound, "tag %q not found", ref.GetName())
+	}
+	if uid := req.GetOptions().GetUid(); uid != "" && uid != t.GetMetadata().GetUid() {
+		return nil, status.Errorf(codes.Aborted, "Tag %s does not have uid %s", ref.GetName(), uid)
+	}
+	if v := req.GetOptions().GetVersion(); v != 0 && v != t.GetMetadata().GetVersion() {
+		return nil, status.Error(codes.Aborted, "concurrent update conflict, please retry")
 	}
 	delete(s.tags, k)
-	return t, nil
+	return proto.Clone(t).(*ateapipb.Tag), nil
 }
 
 // injectedFailure fails the next n calls of one RPC with code and msg.
@@ -889,6 +992,13 @@ func (c inProcessControlClient) ListActorTemplates(ctx context.Context, in *atea
 	return c.s.ListActorTemplates(ctx, in)
 }
 
+func (c inProcessControlClient) GetTag(ctx context.Context, in *ateapipb.GetTagRequest, _ ...grpc.CallOption) (*ateapipb.Tag, error) {
+	if err := ctxErr(ctx); err != nil {
+		return nil, err
+	}
+	return c.s.GetTag(ctx, in)
+}
+
 func (c inProcessControlClient) ListTags(ctx context.Context, in *ateapipb.ListTagsRequest, _ ...grpc.CallOption) (*ateapipb.ListTagsResponse, error) {
 	if err := ctxErr(ctx); err != nil {
 		return nil, err
@@ -1072,6 +1182,16 @@ func (s *Server) store(k string, actor *ateapipb.Actor) *ateapipb.Actor {
 	a.Metadata.Uid = fmt.Sprintf("actor-%s-%d", a.GetMetadata().GetName(), s.actorSeq)
 	stamp(a.Metadata)
 	a.Status = &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_RUNNING}
+	if ref := a.GetSourceTag(); ref != nil {
+		if tag := s.tags[key(ref.GetAtespace(), ref.GetName())]; tag != nil && tag.GetStatus().GetSnapshot() != nil {
+			snap := proto.Clone(tag.GetStatus().GetSnapshot()).(*ateapipb.Snapshot)
+			snap.Generation = 1
+			snap.Owner = ateapipb.SnapshotOwner_SNAPSHOT_OWNER_TAG
+			snap.ActorTemplateUid = tag.GetStatus().GetActorTemplateUid()
+			a.Status.Snapshots = []*ateapipb.Snapshot{snap}
+			a.Status.LastAssignedGeneration = 1
+		}
+	}
 	if s.BornSuspended {
 		a.Status.State = ateapipb.ActorState_ACTOR_STATE_SUSPENDED
 	} else {
@@ -1116,7 +1236,11 @@ func (s *Server) ResumeActor(ctx context.Context, req *ateapipb.ResumeActorReque
 		if a.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_RUNNING {
 			return &ateapipb.ResumeActorResponse{Actor: clone(a)}, nil
 		}
-		a.Status = &ateapipb.ActorStatus{State: ateapipb.ActorState_ACTOR_STATE_RUNNING}
+		a.Status = &ateapipb.ActorStatus{
+			State:                  ateapipb.ActorState_ACTOR_STATE_RUNNING,
+			Snapshots:              a.GetStatus().GetSnapshots(),
+			LastAssignedGeneration: a.GetStatus().GetLastAssignedGeneration(),
+		}
 		s.place(a)
 		if a.Status.WorkerAssignment == nil {
 			a.Status.State = ateapipb.ActorState_ACTOR_STATE_SUSPENDED
@@ -1135,6 +1259,8 @@ func (s *Server) ResumeActor(ctx context.Context, req *ateapipb.ResumeActorReque
 	// node the create chose is the node the resume reports.
 	if a.Status == nil || a.Status.WorkerAssignment == nil {
 		a.Status = &ateapipb.ActorStatus{
+			Snapshots:              a.GetStatus().GetSnapshots(),
+			LastAssignedGeneration: a.GetStatus().GetLastAssignedGeneration(),
 			WorkerAssignment: &ateapipb.WorkerAssignment{
 				WorkerNamespace: "ate-system",
 				WorkerPod:       "worker-0",
@@ -1186,23 +1312,39 @@ func (s *Server) SuspendActor(ctx context.Context, req *ateapipb.SuspendActorReq
 // Substrate's default when unset) leaves it on a node with the upload pending,
 // as Substrate does until atelet's background upload lands (CompleteUpload).
 func (s *Server) suspend(a *ateapipb.Actor, mode ateapipb.DurabilityMode) {
+	gen := a.GetStatus().GetLastAssignedGeneration() + 1
 	snap := &ateapipb.Snapshot{
 		Uuid:       fmt.Sprintf("snapshot-%s", a.GetMetadata().GetName()),
-		Generation: a.GetStatus().GetLastAssignedGeneration() + 1,
+		Generation: gen,
 		Owner:      ateapipb.SnapshotOwner_SNAPSHOT_OWNER_ACTOR,
 		Fidelity:   ateapipb.SnapshotFidelity_SNAPSHOT_FIDELITY_MEMORY,
 		DurableSnapshot: &ateapipb.SnapshotStorage{
-			State:  ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED,
-			Object: &ateapipb.ObjectSnapshot{},
+			State: ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED,
+			Object: &ateapipb.ObjectSnapshot{
+				SnapshotUri: fmt.Sprintf("gs://fake-snapshots/atespaces/%s/actors/%s/gen-%d", a.GetMetadata().GetAtespace(), a.GetMetadata().GetUid(), gen),
+			},
 		},
 	}
+	snaps := []*ateapipb.Snapshot{snap}
 	if mode != ateapipb.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS {
 		snap.Locality = "node-1"
 		snap.DurableSnapshot.State = ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING
+		var prior *ateapipb.Snapshot
+		for _, cand := range a.GetStatus().GetSnapshots() {
+			if cand.GetDurableSnapshot().GetState() != ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED {
+				continue
+			}
+			if prior == nil || cand.GetGeneration() > prior.GetGeneration() {
+				prior = cand
+			}
+		}
+		if prior != nil {
+			snaps = []*ateapipb.Snapshot{prior, snap}
+		}
 	}
 	a.Status = &ateapipb.ActorStatus{
 		State:                  ateapipb.ActorState_ACTOR_STATE_SUSPENDED,
-		Snapshots:              []*ateapipb.Snapshot{snap},
+		Snapshots:              snaps,
 		LastAssignedGeneration: snap.GetGeneration(),
 	}
 }
@@ -1332,6 +1474,14 @@ func (s *Server) ListActorTemplates(ctx context.Context, req *ateapipb.ListActor
 // ListTags lists the tags of one atespace, or of all when the request names
 // none, as Substrate does.
 func (s *Server) ListTags(ctx context.Context, req *ateapipb.ListTagsRequest) (*ateapipb.ListTagsResponse, error) {
+	s.mu.Lock()
+	s.tagLists++
+	s.mu.Unlock()
+	if s.OnListTags != nil {
+		if err := s.OnListTags(ctx, req); err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var all []*ateapipb.Tag

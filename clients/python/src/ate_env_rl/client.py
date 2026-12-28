@@ -63,12 +63,15 @@ from .types import (
     EnvironmentInfo,
     EnvironmentPage,
     EnvironmentStatus,
+    ForkResult,
     ImageStatus,
     PlacementDomain,
     PortCapability,
     ProbeResult,
     PullCheckResult,
     ServerInfo,
+    SnapshotInfo,
+    SnapshotPage,
     SuspendMode,
     WarmImageCoverage,
     WarmProbe,
@@ -83,6 +86,7 @@ from .types import (
     _probe_result_from_pb,
     _pull_check_result_from_pb,
     _server_info_from_pb,
+    _snapshot_info_from_pb,
     _warm_coverage_from_pb,
     _warm_probe_from_pb,
 )
@@ -967,6 +971,7 @@ class Client:
         time_to_live: float | timedelta | None = None,
         egress_policy: EgressPolicy | None = None,
         labels: Mapping[str, str] | None = None,
+        source_snapshot: str | None = None,
     ) -> Env:
         """Register and start a new environment; returns a handle to it.
 
@@ -1020,9 +1025,22 @@ class Client:
         are immutable after create and require the server's environment store
         (``FailedPreconditionError`` when off; check ``server_info()`` for
         feature ``labels`` first).
+
+        source_snapshot seeds the new environment from an existing
+        ``SnapshotStatus.READY`` snapshot in the same atespace. It is mutually
+        exclusive with ``template_name``, ``template_atespace``, and
+        ``rootfs_image`` (``InvalidArgumentError``). A missing snapshot, golden
+        tag, or ``TAG_SCOPE_PUBLISHED`` tag raises ``NotFoundError``; a pending
+        or deleting snapshot, or one whose template UID matches no template in
+        the atespace, raises ``FailedPreconditionError``. Egress follows
+        ``egress_policy``, else the server's default policy, else deny-all.
+        Check ``server_info()`` for feature ``snapshots`` first.
         """
         req = env_pb2.CreateEnvironmentRequest(
-            id=id, atespace=atespace, rootfs_image=rootfs_image or ""
+            id=id,
+            atespace=atespace,
+            rootfs_image=rootfs_image or "",
+            source_snapshot=source_snapshot or "",
         )
         if time_to_live is not None and _as_timedelta(time_to_live) != timedelta(0):
             req.time_to_live.FromTimedelta(_as_timedelta(time_to_live))
@@ -1283,47 +1301,234 @@ class Client:
 
     async def fork(
         self,
-        id: str,
-        count: int,
+        id: str | None = None,
+        count: int = 0,
         *,
         atespace: str = DEFAULT_ATESPACE,
         ids: Sequence[str] | None = None,
         id_prefix: str | None = None,
         worker_selector: Mapping[str, str] | None = None,
+        source_snapshot: str | None = None,
+        snapshot_id: str | None = None,
     ) -> list[Env]:
-        """Copy the environment ``count`` times (1 to 64); returns the copies.
+        """Copy an environment or snapshot ``count`` times (1 to 64); returns the copies.
 
-        The server suspends the source locally, tags its snapshot and creates
-        each copy from the tag, so every copy resumes from the source's state
-        at the time of the call (memory and files); the source wakes on its
-        next call. Copies are named ``ids`` (count of them, distinct), else
-        ``"<id_prefix>-<i>"``, else ``"<id>-<6 random hex digits>-<i>"``.
+        With ``id``, the server suspends the source locally, tags its snapshot
+        (under ``snapshot_id`` when set, else an internal ``fork-*`` name) and
+        creates each copy from the tag, so every copy resumes from the source's
+        state at the time of the call (memory and files); the source wakes on
+        its next call. With ``source_snapshot`` (mutually exclusive with ``id``
+        and ``snapshot_id``), the server creates each copy directly from that
+        ``SnapshotStatus.READY`` snapshot without suspending or tagging any
+        actor. Copies are named ``ids`` (count of them, distinct), else
+        ``"<id_prefix>-<i>"``, else ``"<base>-<6 random hex digits>-<i>"``
+        where ``base`` is ``id`` or ``source_snapshot`` (cut to 50 characters).
         ``worker_selector`` replaces the source's selector on the copies;
-        ``None`` keeps it. All or nothing: on an error the server deletes the
-        copies it made and the tag (a delete that fails is logged by the
-        server and leaves that copy).
+        ``None`` keeps the source's selector with ``id`` or the template's
+        selection with ``source_snapshot``. All or nothing: on an error the
+        server deletes the copies it made and, only when the call created the
+        tag, the tag (a delete that fails is logged by the server and leaves
+        that copy; a pre-existing ``source_snapshot`` is never deleted).
         ``server_info().features`` lists ``fork_environment`` once the server
-        serves it.
+        serves the RPC, and ``snapshots`` once it accepts ``source_snapshot``
+        and ``snapshot_id``. Use ``fork_with_snapshot`` to also get
+        ``source_tag``.
         """
+        result = await self.fork_with_snapshot(
+            id,
+            count,
+            atespace=atespace,
+            ids=ids,
+            id_prefix=id_prefix,
+            worker_selector=worker_selector,
+            source_snapshot=source_snapshot,
+            snapshot_id=snapshot_id,
+        )
+        return result.environments
+
+    async def fork_with_snapshot(
+        self,
+        id: str | None = None,
+        count: int = 0,
+        *,
+        atespace: str = DEFAULT_ATESPACE,
+        ids: Sequence[str] | None = None,
+        id_prefix: str | None = None,
+        worker_selector: Mapping[str, str] | None = None,
+        source_snapshot: str | None = None,
+        snapshot_id: str | None = None,
+    ) -> ForkResult:
+        """Fork as ``fork`` does and return ``ForkResult(environments, source_tag)``."""
         req = env_pb2.ForkEnvironmentRequest(
-            id=id,
+            id=id or "",
             atespace=atespace,
             count=max(_INT32_MIN, min(count, _INT32_MAX)),
             ids=list(ids or ()),
             id_prefix=id_prefix or "",
+            source_snapshot=source_snapshot or "",
+            snapshot_id=snapshot_id or "",
         )
         if worker_selector:
             req.worker_selector.update(worker_selector)
         with self._rpc_span(
             "fork_environment",
             "ForkEnvironment",
-            lambda: {"ate.actor.name": id, "ate.atespace": atespace},
+            lambda: {"ate.actor.name": id or None, "ate.atespace": atespace},
         ):
             try:
                 resp = await self._environments.ForkEnvironment(req, metadata=self._auth_metadata())
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
-        return [self.env(e.id, atespace=e.atespace) for e in resp.environments]
+        return ForkResult(
+            environments=[self.env(e.id, atespace=e.atespace) for e in resp.environments],
+            source_tag=resp.source_tag,
+        )
+
+    async def create_snapshot(
+        self,
+        id: str,
+        source_environment_id: str,
+        *,
+        atespace: str = DEFAULT_ATESPACE,
+        timeout: float | timedelta | None = None,
+    ) -> SnapshotInfo:
+        """Save ``source_environment_id`` as a named snapshot ``id`` in ``atespace``.
+
+        The server validates ``id`` (DNS-1123 label, no ``fork-`` prefix, not
+        an ActorTemplate UID in ``atespace``; ``InvalidArgumentError``), checks
+        whether ``id`` already exists (``RpcError`` with ``ALREADY_EXISTS``),
+        reads the source (``NotFoundError`` when missing), suspends it locally,
+        and tags it with ``TAG_SCOPE_ATESPACE``. ``timeout`` (seconds or
+        timedelta) bounds the RPC on the wire. Check ``server_info()`` for
+        feature ``snapshots`` first.
+        """
+        rpc_timeout = _grpc_timeout(timeout)
+        req = env_pb2.CreateSnapshotRequest(
+            id=id,
+            atespace=atespace,
+            source_environment_id=source_environment_id,
+        )
+        with self._rpc_span(
+            "create_snapshot",
+            "CreateSnapshot",
+            lambda: {
+                "ate.actor.name": source_environment_id or None,
+                "ate.atespace": atespace or None,
+            },
+        ):
+            try:
+                resp = await self._environments.CreateSnapshot(
+                    req, metadata=self._auth_metadata(), timeout=rpc_timeout
+                )
+            except grpc.RpcError as e:
+                raise map_rpc_error(e) from e
+        return _snapshot_info_from_pb(resp.snapshot)
+
+    async def get_snapshot(
+        self,
+        id: str,
+        *,
+        atespace: str = DEFAULT_ATESPACE,
+        timeout: float | timedelta | None = None,
+    ) -> SnapshotInfo:
+        """Retrieve one snapshot in ``atespace``.
+
+        Raises ``NotFoundError`` when the snapshot does not exist, is a
+        Substrate golden tag, or has scope ``TAG_SCOPE_PUBLISHED``, and
+        ``InvalidArgumentError`` for an empty or non-DNS-label ``id`` or
+        ``atespace``. ``timeout`` (seconds or timedelta) bounds the RPC on the
+        wire.
+        """
+        rpc_timeout = _grpc_timeout(timeout)
+        req = env_pb2.GetSnapshotRequest(id=id, atespace=atespace)
+        with self._rpc_span(
+            "get_snapshot",
+            "GetSnapshot",
+            lambda: {"ate.atespace": atespace or None},
+        ):
+            try:
+                resp = await self._environments.GetSnapshot(
+                    req, metadata=self._auth_metadata(), timeout=rpc_timeout
+                )
+            except grpc.RpcError as e:
+                raise map_rpc_error(e) from e
+        return _snapshot_info_from_pb(resp.snapshot)
+
+    async def list_snapshots(
+        self,
+        *,
+        atespace: str = DEFAULT_ATESPACE,
+        page_size: int = 0,
+        page_token: str = "",
+        include_internal: bool = False,
+        timeout: float | timedelta | None = None,
+    ) -> SnapshotPage:
+        """Return one page of snapshots in ``atespace``.
+
+        ``page_size`` 0 means the server default (100); values above 1000 are
+        lowered to 1000, and negative values raise ``InvalidArgumentError``.
+        Values outside int32 are clamped to the nearest int32, matching
+        ``list_environments``. The server omits Substrate golden tags,
+        ``TAG_SCOPE_PUBLISHED`` tags, and (unless ``include_internal`` is true)
+        internal ``fork-*`` tags after reading a page, so a page can be shorter
+        than ``page_size`` or empty while ``next_page_token`` is set.
+        ``timeout`` (seconds or timedelta) bounds the RPC on the wire.
+        """
+        rpc_timeout = _grpc_timeout(timeout)
+        req = env_pb2.ListSnapshotsRequest(
+            atespace=atespace,
+            page_size=max(_INT32_MIN, min(page_size, _INT32_MAX)),
+            page_token=page_token,
+            include_internal=include_internal,
+        )
+        with self._rpc_span(
+            "list_snapshots",
+            "ListSnapshots",
+            lambda: {"ate.atespace": atespace or None},
+        ):
+            try:
+                resp = await self._environments.ListSnapshots(
+                    req, metadata=self._auth_metadata(), timeout=rpc_timeout
+                )
+            except grpc.RpcError as e:
+                raise map_rpc_error(e) from e
+        return SnapshotPage(
+            snapshots=tuple(_snapshot_info_from_pb(s) for s in resp.snapshots),
+            next_page_token=resp.next_page_token,
+        )
+
+    async def delete_snapshot(
+        self,
+        id: str,
+        *,
+        atespace: str = DEFAULT_ATESPACE,
+        force: bool = False,
+        timeout: float | timedelta | None = None,
+    ) -> None:
+        """Delete one snapshot in ``atespace``.
+
+        Without ``force``, the server refuses the delete with
+        ``FailedPreconditionError`` when any environment in ``atespace`` still
+        borrows the snapshot's durable URI. With ``force=True``, the server
+        skips the borrower check and deletes the tag directly, making any
+        borrowing environment unrecoverable. Golden tags and
+        ``TAG_SCOPE_PUBLISHED`` tags always raise ``FailedPreconditionError``,
+        and a missing snapshot raises ``NotFoundError``. ``timeout`` (seconds
+        or timedelta) bounds the RPC on the wire.
+        """
+        rpc_timeout = _grpc_timeout(timeout)
+        req = env_pb2.DeleteSnapshotRequest(id=id, atespace=atespace, force=force)
+        with self._rpc_span(
+            "delete_snapshot",
+            "DeleteSnapshot",
+            lambda: {"ate.atespace": atespace or None},
+        ):
+            try:
+                await self._environments.DeleteSnapshot(
+                    req, metadata=self._auth_metadata(), timeout=rpc_timeout
+                )
+            except grpc.RpcError as e:
+                raise map_rpc_error(e) from e
 
     async def set_egress_policy(
         self,

@@ -88,6 +88,26 @@ class EnvironmentServiceStub:
                 request_serializer=ateenv_dot_v1alpha_dot_env__pb2.ForkEnvironmentRequest.SerializeToString,
                 response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.ForkEnvironmentResponse.FromString,
                 _registered_method=True)
+        self.CreateSnapshot = channel.unary_unary(
+                '/ateenv.v1alpha.EnvironmentService/CreateSnapshot',
+                request_serializer=ateenv_dot_v1alpha_dot_env__pb2.CreateSnapshotRequest.SerializeToString,
+                response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.CreateSnapshotResponse.FromString,
+                _registered_method=True)
+        self.GetSnapshot = channel.unary_unary(
+                '/ateenv.v1alpha.EnvironmentService/GetSnapshot',
+                request_serializer=ateenv_dot_v1alpha_dot_env__pb2.GetSnapshotRequest.SerializeToString,
+                response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.GetSnapshotResponse.FromString,
+                _registered_method=True)
+        self.ListSnapshots = channel.unary_unary(
+                '/ateenv.v1alpha.EnvironmentService/ListSnapshots',
+                request_serializer=ateenv_dot_v1alpha_dot_env__pb2.ListSnapshotsRequest.SerializeToString,
+                response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.ListSnapshotsResponse.FromString,
+                _registered_method=True)
+        self.DeleteSnapshot = channel.unary_unary(
+                '/ateenv.v1alpha.EnvironmentService/DeleteSnapshot',
+                request_serializer=ateenv_dot_v1alpha_dot_env__pb2.DeleteSnapshotRequest.SerializeToString,
+                response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.DeleteSnapshotResponse.FromString,
+                _registered_method=True)
         self.SetEnvironmentEgressPolicy = channel.unary_unary(
                 '/ateenv.v1alpha.EnvironmentService/SetEnvironmentEgressPolicy',
                 request_serializer=ateenv_dot_v1alpha_dot_env__pb2.SetEnvironmentEgressPolicyRequest.SerializeToString,
@@ -206,15 +226,81 @@ class EnvironmentServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def ForkEnvironment(self, request, context):
-        """ForkEnvironment copies one environment count times: each copy resumes
-        from the source's state at the time of the call, its memory and files
-        included. The server suspends the source locally (a no-op when it is
-        suspended or paused already), tags its snapshot in Substrate, and creates
-        each copy from that tag under the source's template. The source stays
-        suspended and wakes on its next call. Copies are born suspended and
-        unplaced, like a new environment, and wake on their first call. All or
-        nothing: when one copy fails, the server deletes the copies it created
-        and the tag, and returns the error.
+        """ForkEnvironment copies one environment (or one saved snapshot) count
+        times: each copy resumes from the source's state at the time of the call,
+        or from the snapshot's saved state, its memory and files included (as the
+        template's snapshot fidelity captures them). With id, the server suspends
+        the source locally (a no-op when it is suspended or paused already), tags
+        its snapshot in Substrate (under snapshot_id when set, else an internal
+        fork-* name), and creates each copy from that tag under the source's
+        template; the source stays suspended and wakes on its next call. With
+        source_snapshot, the server creates each copy directly from that
+        SNAPSHOT_STATUS_READY snapshot without suspending or tagging any actor.
+        Copies are born suspended and unplaced, like a new environment, and wake
+        on their first call. All or nothing: when one copy fails, the server
+        deletes the copies it created and, only when this call created the tag,
+        the tag, and returns the error. A pre-existing source_snapshot is never
+        deleted.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CreateSnapshot(self, request, context):
+        """CreateSnapshot saves the state of an environment as a named snapshot
+        (a Substrate Tag with TAG_SCOPE_ATESPACE) in the same atespace. The
+        server first rejects an empty or non-DNS-label id, a name starting with
+        "fork-", or a name matching the UID of an ActorTemplate in the atespace
+        with INVALID_ARGUMENT, then checks whether id already exists
+        (ALREADY_EXISTS), before suspending or tagging. It then reads the source
+        (NOT_FOUND when missing), suspends it locally (the source stays suspended
+        until its next call, as in ForkEnvironment), calls Substrate's CreateTag,
+        and returns the snapshot in SNAPSHOT_STATUS_READY. A server that lists
+        the feature "snapshots" serves this RPC, and one that predates it answers
+        UNIMPLEMENTED.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetSnapshot(self, request, context):
+        """GetSnapshot retrieves one snapshot in an atespace. INVALID_ARGUMENT for
+        an empty or non-DNS-label id or atespace. NOT_FOUND when the snapshot
+        does not exist, is a Substrate golden tag, or has scope
+        TAG_SCOPE_PUBLISHED. A server that predates the RPC answers
+        UNIMPLEMENTED.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListSnapshots(self, request, context):
+        """ListSnapshots returns the snapshots of one atespace, one page per call.
+        The server reads one page of Substrate's tags and omits Substrate golden
+        tags, TAG_SCOPE_PUBLISHED tags, and (unless include_internal is true)
+        internal fork-* tags. Because filtering runs after the read, a page can
+        be shorter than page_size, or empty with a next_page_token: follow the
+        token until it is empty. A server that predates the RPC answers
+        UNIMPLEMENTED.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def DeleteSnapshot(self, request, context):
+        """DeleteSnapshot deletes one snapshot in an atespace and the snapshot
+        objects it owns, using the tag's UID as the Substrate delete
+        precondition. INVALID_ARGUMENT for an empty or non-DNS-label id or
+        atespace. NOT_FOUND when the snapshot does not exist. FAILED_PRECONDITION
+        for a Substrate golden tag or a TAG_SCOPE_PUBLISHED tag (also with
+        force=true). Without force, the server scans the atespace's actors and
+        returns FAILED_PRECONDITION naming borrowing environment IDs when any
+        actor still borrows the snapshot's durable URI (even when
+        --environment-store=configmaps is set, until deferred snapshot deletion
+        is served). With force=true, the server skips the borrower check and
+        deletes the tag directly; any environment that still borrows the tag
+        becomes unrecoverable. A server that predates the RPC answers
+        UNIMPLEMENTED.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -412,6 +498,26 @@ def add_EnvironmentServiceServicer_to_server(servicer, server):
                     servicer.ForkEnvironment,
                     request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.ForkEnvironmentRequest.FromString,
                     response_serializer=ateenv_dot_v1alpha_dot_env__pb2.ForkEnvironmentResponse.SerializeToString,
+            ),
+            'CreateSnapshot': grpc.unary_unary_rpc_method_handler(
+                    servicer.CreateSnapshot,
+                    request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.CreateSnapshotRequest.FromString,
+                    response_serializer=ateenv_dot_v1alpha_dot_env__pb2.CreateSnapshotResponse.SerializeToString,
+            ),
+            'GetSnapshot': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetSnapshot,
+                    request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.GetSnapshotRequest.FromString,
+                    response_serializer=ateenv_dot_v1alpha_dot_env__pb2.GetSnapshotResponse.SerializeToString,
+            ),
+            'ListSnapshots': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListSnapshots,
+                    request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.ListSnapshotsRequest.FromString,
+                    response_serializer=ateenv_dot_v1alpha_dot_env__pb2.ListSnapshotsResponse.SerializeToString,
+            ),
+            'DeleteSnapshot': grpc.unary_unary_rpc_method_handler(
+                    servicer.DeleteSnapshot,
+                    request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.DeleteSnapshotRequest.FromString,
+                    response_serializer=ateenv_dot_v1alpha_dot_env__pb2.DeleteSnapshotResponse.SerializeToString,
             ),
             'SetEnvironmentEgressPolicy': grpc.unary_unary_rpc_method_handler(
                     servicer.SetEnvironmentEgressPolicy,
@@ -663,6 +769,114 @@ class EnvironmentService:
             '/ateenv.v1alpha.EnvironmentService/ForkEnvironment',
             ateenv_dot_v1alpha_dot_env__pb2.ForkEnvironmentRequest.SerializeToString,
             ateenv_dot_v1alpha_dot_env__pb2.ForkEnvironmentResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CreateSnapshot(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ateenv.v1alpha.EnvironmentService/CreateSnapshot',
+            ateenv_dot_v1alpha_dot_env__pb2.CreateSnapshotRequest.SerializeToString,
+            ateenv_dot_v1alpha_dot_env__pb2.CreateSnapshotResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetSnapshot(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ateenv.v1alpha.EnvironmentService/GetSnapshot',
+            ateenv_dot_v1alpha_dot_env__pb2.GetSnapshotRequest.SerializeToString,
+            ateenv_dot_v1alpha_dot_env__pb2.GetSnapshotResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListSnapshots(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ateenv.v1alpha.EnvironmentService/ListSnapshots',
+            ateenv_dot_v1alpha_dot_env__pb2.ListSnapshotsRequest.SerializeToString,
+            ateenv_dot_v1alpha_dot_env__pb2.ListSnapshotsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DeleteSnapshot(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ateenv.v1alpha.EnvironmentService/DeleteSnapshot',
+            ateenv_dot_v1alpha_dot_env__pb2.DeleteSnapshotRequest.SerializeToString,
+            ateenv_dot_v1alpha_dot_env__pb2.DeleteSnapshotResponse.FromString,
             options,
             channel_credentials,
             insecure,

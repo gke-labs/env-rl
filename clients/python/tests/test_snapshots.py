@@ -1,0 +1,322 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for the low-level Python snapshot and fork_with_snapshot API (SN-14)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+import grpc
+import pytest
+
+import ate_env_rl
+from ate_env_rl import (
+    Env,
+    FailedPreconditionError,
+    ForkResult,
+    InvalidArgumentError,
+    NotFoundError,
+    PermissionDeniedError,
+    RpcError,
+    SnapshotInfo,
+    SnapshotOrigin,
+    SnapshotPage,
+    SnapshotStatus,
+    Template,
+    TracerConfig,
+)
+from ate_env_rl._gen.ateenv.v1alpha import env_pb2
+from ate_env_rl.telemetry import tracing
+
+
+async def test_sn14_python_client_snapshot_crud(fake_stack):
+    """SN-14: public exports, create/get/list/delete, paging, clamping, timeouts, unknown enums."""
+    for name in (
+        "SnapshotStatus",
+        "SnapshotOrigin",
+        "SnapshotInfo",
+        "SnapshotPage",
+        "ForkResult",
+    ):
+        assert name in ate_env_rl.__all__
+        assert hasattr(ate_env_rl, name)
+
+    client, fakes = fake_stack
+    await client.create("src", atespace="team-a", template_name="custom", template_atespace="team-a")
+
+    # Invalid timeout fails before any RPC.
+    with pytest.raises(ValueError):
+        await client.create_snapshot("snap-1", "src", atespace="team-a", timeout=-1)
+    assert fakes.environments.snapshot_deadlines == []
+
+    snap = await client.create_snapshot(
+        "snap-1", "src", atespace="team-a", timeout=timedelta(seconds=30)
+    )
+    assert isinstance(snap, SnapshotInfo)
+    assert snap.id == "snap-1"
+    assert snap.atespace == "team-a"
+    assert snap.source_environment_id == "src"
+    assert snap.template == Template(name="custom", atespace="team-a")
+    assert snap.template_uid == "uid-custom"
+    assert snap.status is SnapshotStatus.READY
+    assert snap.origin is SnapshotOrigin.USER
+    assert snap.create_time is not None and snap.create_time.tzinfo == timezone.utc
+    assert snap.expire_time is None
+    assert snap.labels == {}
+    assert isinstance(hash(snap), int)
+    assert fakes.environments.snapshot_deadlines[-1] is not None
+
+    got = await client.get_snapshot("snap-1", atespace="team-a", timeout=10)
+    assert got == snap
+    assert fakes.environments.snapshot_deadlines[-1] is not None
+
+    # Unknown enum values map to UNSPECIFIED; expire_time and labels round-trip.
+    future_pb = env_pb2.Snapshot(
+        id="snap-future",
+        atespace="team-a",
+        source_environment_id="src",
+        template_uid="uid-gone",
+        status=99,
+        origin=77,
+        labels={"run": "r1"},
+    )
+    exp = datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
+    future_pb.expire_time.FromDatetime(exp)
+    fakes.environments.snapshots[("team-a", "snap-future")] = future_pb
+    future = await client.get_snapshot("snap-future", atespace="team-a")
+    assert future.status is SnapshotStatus.UNSPECIFIED
+    assert future.origin is SnapshotOrigin.UNSPECIFIED
+    assert future.template is None
+    assert future.create_time is None
+    assert future.expire_time == exp
+    assert future.labels == {"run": "r1"}
+    assert isinstance(hash(future), int)
+
+    # Seed an internal fork tag and a golden tag; verify filtering and paging.
+    fakes.environments.snapshots[("team-a", "fork-0001")] = env_pb2.Snapshot(
+        id="fork-0001",
+        atespace="team-a",
+        source_environment_id="src",
+        status=env_pb2.SNAPSHOT_STATUS_READY,
+        origin=env_pb2.SNAPSHOT_ORIGIN_FORK,
+    )
+    fakes.environments.snapshots[("team-a", "golden-1")] = env_pb2.Snapshot(
+        id="golden-1",
+        atespace="team-a",
+        source_environment_id="golden-1",
+        template_uid="golden-1",
+    )
+    fakes.environments.golden_snapshots.add(("team-a", "golden-1"))
+
+    page = await client.list_snapshots(atespace="team-a", page_size=2**40, timeout=15)
+    assert isinstance(page, SnapshotPage)
+    assert [s.id for s in page.snapshots] == ["snap-1", "snap-future"]
+    assert page.next_page_token == ""
+    assert fakes.environments.snapshot_list_page_sizes[-1] == 2**31 - 1
+
+    with pytest.raises(InvalidArgumentError):
+        await client.list_snapshots(atespace="team-a", page_size=-(2**40))
+    assert fakes.environments.snapshot_list_page_sizes[-1] == -(2**31)
+
+    collected: list[str] = []
+    token = ""
+    while True:
+        p = await client.list_snapshots(
+            atespace="team-a", page_size=2, page_token=token, include_internal=True
+        )
+        collected.extend(s.id for s in p.snapshots)
+        token = p.next_page_token
+        if not token:
+            break
+    assert collected == ["fork-0001", "snap-1", "snap-future"]
+
+    # Delete refuses while borrowed unless force=True.
+    await client.create("clone", atespace="team-a", source_snapshot="snap-1")
+    with pytest.raises(FailedPreconditionError, match="clone"):
+        await client.delete_snapshot("snap-1", atespace="team-a")
+    assert fakes.environments.last_delete_snapshot_request.force is False
+
+    await client.delete_snapshot("snap-1", atespace="team-a", force=True, timeout=20)
+    assert fakes.environments.last_delete_snapshot_request.force is True
+    assert fakes.environments.snapshot_deadlines[-1] is not None
+    with pytest.raises(NotFoundError):
+        await client.get_snapshot("snap-1", atespace="team-a")
+
+    await client.delete_snapshot("snap-future", atespace="team-a")
+
+
+async def test_sn14_python_client_create_and_fork_from_snapshot(fake_stack):
+    """SN-14: create(source_snapshot=), fork backward compatibility, and fork_with_snapshot."""
+    client, fakes = fake_stack
+    await client.create("src", template_name="custom", template_atespace="ate-env")
+    assert fakes.environments.last_create_request.source_snapshot == ""
+
+    await client.create_snapshot("snap-1", "src")
+
+    clone = await client.create("clone-1", source_snapshot="snap-1")
+    assert isinstance(clone, Env)
+    assert clone.id == "clone-1"
+    assert fakes.environments.last_create_request.source_snapshot == "snap-1"
+    assert not fakes.environments.last_create_request.HasField("template")
+    assert (await clone.info()).template == Template(name="custom", atespace="ate-env")
+
+    with pytest.raises(InvalidArgumentError):
+        await client.create("bad", source_snapshot="snap-1", template_name="custom")
+    with pytest.raises(InvalidArgumentError):
+        await client.create(
+            "bad", source_snapshot="snap-1", rootfs_image="example.com/x@sha256:" + "a" * 64
+        )
+    with pytest.raises(NotFoundError):
+        await client.create("bad", source_snapshot="missing")
+
+    # Backward-compatible Client.fork returns list[Env].
+    legacy = await client.fork("src", 2, id_prefix="leg")
+    assert isinstance(legacy, list)
+    assert [e.id for e in legacy] == ["leg-0", "leg-1"]
+    assert fakes.environments.last_fork_request.source_snapshot == ""
+    assert fakes.environments.last_fork_request.snapshot_id == ""
+
+    # Fork from source_snapshot and fork with snapshot_id.
+    from_snap = await client.fork(count=2, source_snapshot="snap-1", id_prefix="fs")
+    assert isinstance(from_snap, list)
+    assert [e.id for e in from_snap] == ["fs-0", "fs-1"]
+    assert fakes.environments.last_fork_request.id == ""
+    assert fakes.environments.last_fork_request.source_snapshot == "snap-1"
+
+    named = await client.fork_with_snapshot("src", 2, id_prefix="nm", snapshot_id="snap-2")
+    assert isinstance(named, ForkResult)
+    assert named.source_tag == "snap-2"
+    assert [e.id for e in named.environments] == ["nm-0", "nm-1"]
+    assert (await client.get_snapshot("snap-2")).origin is SnapshotOrigin.USER
+
+    reused = await client.fork_with_snapshot(
+        count=1, source_snapshot="snap-2", ids=["reused-0"]
+    )
+    assert reused.source_tag == "snap-2"
+    assert [e.id for e in reused.environments] == ["reused-0"]
+
+    with pytest.raises(InvalidArgumentError):
+        await client.fork("src", 1, source_snapshot="snap-1")
+    with pytest.raises(InvalidArgumentError):
+        await client.fork(count=1, source_snapshot="snap-1", snapshot_id="snap-3")
+
+    fakes.environments.snapshots[("ate-env", "pending")] = env_pb2.Snapshot(
+        id="pending",
+        atespace="ate-env",
+        status=env_pb2.SNAPSHOT_STATUS_PENDING,
+        template=env_pb2.Template(name="custom", atespace="ate-env"),
+    )
+    with pytest.raises(FailedPreconditionError):
+        await client.fork_with_snapshot(count=1, source_snapshot="pending")
+
+
+async def test_sn14_python_env_snapshot_and_fork_with_snapshot(fake_stack):
+    """SN-14: Env.snapshot, Env.fork(snapshot_id=), and Env.fork_with_snapshot."""
+    client, fakes = fake_stack
+    env = await client.create("src", atespace="team-b")
+
+    snap = await env.snapshot("env-snap", timeout=12)
+    assert snap.id == "env-snap"
+    assert snap.atespace == "team-b"
+    assert snap.source_environment_id == "src"
+    assert snap.origin is SnapshotOrigin.USER
+    assert fakes.environments.snapshot_deadlines[-1] is not None
+
+    copies = await env.fork(1, id_prefix="ef", snapshot_id="env-fork-snap")
+    assert isinstance(copies, list)
+    assert [c.id for c in copies] == ["ef-0"]
+    assert copies[0].atespace == "team-b"
+    assert (await client.get_snapshot("env-fork-snap", atespace="team-b")).origin is SnapshotOrigin.USER
+
+    res = await env.fork_with_snapshot(
+        2, id_prefix="ew", worker_selector={"pool": "p1"}, snapshot_id="env-fork-snap-2"
+    )
+    assert isinstance(res, ForkResult)
+    assert res.source_tag == "env-fork-snap-2"
+    assert [(c.atespace, c.id) for c in res.environments] == [("team-b", "ew-0"), ("team-b", "ew-1")]
+    assert dict(fakes.environments.last_fork_request.worker_selector) == {"pool": "p1"}
+
+    ephem = await env.fork_with_snapshot(1, id_prefix="ep")
+    assert ephem.source_tag.startswith("fork-")
+
+
+async def test_sn14_python_snapshot_errors_and_spans(fake_stack, spans, monkeypatch):
+    """SN-14: map_rpc_error mapping and RPC span attributes (ate.* and rpc.*)."""
+    monkeypatch.delenv("OTEL_SEMCONV_STABILITY_OPT_IN", raising=False)
+    client, fakes = fake_stack
+    client.tracer = tracing.tracer_from_config(TracerConfig(enable_tracing=True))
+    await client.create("src", atespace="t-space")
+    spans.clear()
+
+    await client.create_snapshot("snap-1", "src", atespace="t-space")
+    await client.get_snapshot("snap-1", atespace="t-space")
+    await client.list_snapshots(atespace="t-space")
+    await client.fork_with_snapshot(count=1, source_snapshot="snap-1", atespace="t-space", id_prefix="f")
+    await client.delete_snapshot("snap-1", atespace="t-space", force=True)
+
+    by_name = {s.name: dict(s.attributes) for s in spans.get_finished_spans()}
+    for op, method, want_actor in (
+        ("create_snapshot", "CreateSnapshot", "src"),
+        ("get_snapshot", "GetSnapshot", None),
+        ("list_snapshots", "ListSnapshots", None),
+        ("fork_environment", "ForkEnvironment", None),
+        ("delete_snapshot", "DeleteSnapshot", None),
+    ):
+        attrs = by_name[f"ate_env_client.{op}"]
+        assert attrs["ate.atespace"] == "t-space"
+        if want_actor is None:
+            assert "ate.actor.name" not in attrs
+        else:
+            assert attrs["ate.actor.name"] == want_actor
+        expected_rpc = tracing.rpc_attrs(
+            "ateenv.v1alpha.EnvironmentService", method, client._target
+        )
+        for k, v in expected_rpc.items():
+            assert attrs[k] == v
+
+    # Empty source_environment_id omits ate.actor.name and maps INVALID_ARGUMENT.
+    spans.clear()
+    with pytest.raises(InvalidArgumentError):
+        await client.create_snapshot("snap-2", "", atespace="t-space")
+    err_attrs = dict(spans.get_finished_spans()[-1].attributes)
+    assert "ate.actor.name" not in err_attrs
+
+    # ALREADY_EXISTS, NOT_FOUND, FAILED_PRECONDITION, PERMISSION_DENIED, UNIMPLEMENTED.
+    await client.create_snapshot("snap-2", "src", atespace="t-space")
+    with pytest.raises(RpcError) as exc:
+        await client.create_snapshot("snap-2", "src", atespace="t-space")
+    assert exc.value.code is grpc.StatusCode.ALREADY_EXISTS
+
+    with pytest.raises(NotFoundError):
+        await client.get_snapshot("missing", atespace="t-space")
+
+    fakes.environments.golden_snapshots.add(("t-space", "golden"))
+    with pytest.raises(FailedPreconditionError):
+        await client.delete_snapshot("golden", atespace="t-space", force=True)
+
+    fakes.environments.snapshot_fail = (grpc.StatusCode.PERMISSION_DENIED, "denied")
+    with pytest.raises(PermissionDeniedError):
+        await client.list_snapshots(atespace="t-space")
+
+    fakes.environments.snapshot_fail = (grpc.StatusCode.UNIMPLEMENTED, "old server")
+    for coro in (
+        client.create_snapshot("s", "src"),
+        client.get_snapshot("s"),
+        client.list_snapshots(),
+        client.delete_snapshot("s"),
+    ):
+        with pytest.raises(RpcError) as exc:
+            await coro
+        assert exc.value.code is grpc.StatusCode.UNIMPLEMENTED

@@ -67,7 +67,8 @@ defer client.Close()
 
 The `Client` lifecycle methods operate on environments. You can `Create` an environment and get an
 `Env` handle. The `Env` struct exposes `ID`, `Info`, `Probe`, `IsAlive`, and `Atespace` methods.
-Other lifecycle operations include `Get`, `List`, `SetTimeToLive`, `Fork`, `SetEgressPolicy`,
+Other lifecycle operations include `Get`, `List`, `SetTimeToLive`, `Fork`, `ForkWithSnapshot`,
+`CreateSnapshot`, `GetSnapshot`, `ListSnapshots`, `DeleteSnapshot`, `SetEgressPolicy`,
 `GetEgressPolicy`, `CheckEgress`, `Probe`, `ServerInfo`, `EnsureImageTemplate`,
 `ListPlacementDomains`, `WarmImage`, `CheckImagePull`, and `MintPortCapability`. `Env.Probe` and
 `Env.IsAlive` check liveness without waking a suspended environment and track the first non-empty
@@ -373,6 +374,14 @@ leaves that copy). Copies get no labels and no deadline from the source. Each co
 the source's egress policy; a source with no policy gives copies with none, and Substrate denies all
 their egress. With `Connections` above one, each copy gets its own connection, round robin, as from
 `Client.Env`. Check `ServerInfo` for the feature `fork_environment` first.
+
+When `ServerInfo` lists `snapshots`, `CreateSnapshot`, `GetSnapshot`, `ListSnapshots`, and
+`DeleteSnapshot` manage named snapshots in an atespace. `Create` accepts `SourceSnapshot` (mutually
+exclusive with `Template` and `RootfsImage`). `Fork` and `ForkWithSnapshot` accept `SourceSnapshot`
+to fork directly from a saved snapshot without suspending or tagging a source, or `SnapshotId` with
+`Id` to keep the created tag under a chosen name. `ForkWithSnapshot` returns a `*ForkResult` with
+both `Environments` and `SourceTag`. `DeleteSnapshot` refuses to delete a snapshot that an
+environment still borrows unless `Force` is true.
 
 ```go
 copies, err := env.Fork(ctx, 4) // ids "<id>-<6 hex>-0" to "-3"

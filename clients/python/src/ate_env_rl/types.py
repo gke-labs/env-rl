@@ -25,15 +25,20 @@ import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ._gen.ateenv.v1alpha import env_pb2, guest_pb2
 from .errors import SandboxProtocolError
+
+if TYPE_CHECKING:
+    from .env import Env
 
 __all__ = [
     "EnvironmentStatus",
     "GuestProbe",
     "PullCheckStatus",
+    "SnapshotStatus",
+    "SnapshotOrigin",
     "SuspendMode",
     "ProcessState",
     "Signal",
@@ -51,6 +56,9 @@ __all__ = [
     "TlsPassthroughRule",
     "Ports",
     "EnvironmentPage",
+    "SnapshotInfo",
+    "SnapshotPage",
+    "ForkResult",
     "ProcessInfo",
     "ProcessOutput",
     "ShellResult",
@@ -100,6 +108,23 @@ class PullCheckStatus(enum.IntEnum):
     DENIED = env_pb2.PULL_CHECK_STATUS_DENIED
     NOT_FOUND = env_pb2.PULL_CHECK_STATUS_NOT_FOUND
     ERROR = env_pb2.PULL_CHECK_STATUS_ERROR
+
+
+class SnapshotStatus(enum.IntEnum):
+    """Lifecycle status of a snapshot (ateenv.v1alpha.SnapshotStatus)."""
+
+    UNSPECIFIED = env_pb2.SNAPSHOT_STATUS_UNSPECIFIED
+    PENDING = env_pb2.SNAPSHOT_STATUS_PENDING
+    READY = env_pb2.SNAPSHOT_STATUS_READY
+    DELETING = env_pb2.SNAPSHOT_STATUS_DELETING
+
+
+class SnapshotOrigin(enum.IntEnum):
+    """How a snapshot was created (ateenv.v1alpha.SnapshotOrigin)."""
+
+    UNSPECIFIED = env_pb2.SNAPSHOT_ORIGIN_UNSPECIFIED
+    USER = env_pb2.SNAPSHOT_ORIGIN_USER
+    FORK = env_pb2.SNAPSHOT_ORIGIN_FORK
 
 
 class SuspendMode(enum.IntEnum):
@@ -402,6 +427,49 @@ class EnvironmentPage:
     next_page_token: str = ""
 
 
+@dataclass(frozen=True)
+class SnapshotInfo:
+    """Details and status of a snapshot (ateenv.v1alpha.Snapshot)."""
+
+    id: str
+    atespace: str
+    source_environment_id: str
+    template: Template | None
+    template_uid: str
+    status: SnapshotStatus
+    origin: SnapshotOrigin
+    # When Substrate created the tag, in UTC; None when not reported.
+    create_time: datetime | None = None
+    # Deadline after which the snapshot expires, in UTC; None when unset or
+    # when the server does not advertise "snapshot_policy".
+    expire_time: datetime | None = None
+    # Caller-supplied labels for the snapshot; {} when unset. Left out of the
+    # hash so SnapshotInfo stays hashable, matching EnvironmentInfo.
+    labels: Mapping[str, str] = field(default_factory=dict, hash=False)
+
+
+@dataclass(frozen=True)
+class SnapshotPage:
+    """One page of ``Client.list_snapshots``.
+
+    ``next_page_token`` is "" on the last page. Because the server filters
+    golden, published, and internal ``fork-*`` tags after reading a page, a
+    page can hold fewer snapshots than ``page_size``, or none, while the token
+    is set.
+    """
+
+    snapshots: tuple[SnapshotInfo, ...]
+    next_page_token: str = ""
+
+
+@dataclass(frozen=True)
+class ForkResult:
+    """Result of ``Client.fork_with_snapshot`` and ``Env.fork_with_snapshot``."""
+
+    environments: list[Env]
+    source_tag: str
+
+
 class GoldenSnapshotState(enum.IntEnum):
     """State of a derived template's golden snapshot."""
 
@@ -659,6 +727,34 @@ def _environment_info_from_pb(pb: env_pb2.Environment) -> EnvironmentInfo:
         ),
         labels=dict(pb.labels),
         crash_reason=pb.crash_reason,
+    )
+
+
+def _snapshot_info_from_pb(pb: env_pb2.Snapshot) -> SnapshotInfo:
+    template = _template_from_pb(pb.template) if pb.HasField("template") else None
+    try:
+        status = SnapshotStatus(pb.status)
+    except ValueError:
+        status = SnapshotStatus.UNSPECIFIED
+    try:
+        origin = SnapshotOrigin(pb.origin)
+    except ValueError:
+        origin = SnapshotOrigin.UNSPECIFIED
+    return SnapshotInfo(
+        id=pb.id,
+        atespace=pb.atespace,
+        source_environment_id=pb.source_environment_id,
+        template=template,
+        template_uid=pb.template_uid,
+        status=status,
+        origin=origin,
+        create_time=(
+            pb.create_time.ToDatetime(tzinfo=timezone.utc) if pb.HasField("create_time") else None
+        ),
+        expire_time=(
+            pb.expire_time.ToDatetime(tzinfo=timezone.utc) if pb.HasField("expire_time") else None
+        ),
+        labels=dict(pb.labels),
     )
 
 
