@@ -7,6 +7,15 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `clients/python`: added opt-in `FleetConfig.max_running_per_pool` (`int` or per-pool `dict[str, int]`,
+  default `None`) and `running_per_pool()` on `SandboxFleet` and `AsyncSandboxFleet` so fleets can
+  conservatively cap in-flight acquires and checked-out handles per placement pool (including
+  not-yet-woken checked-out handles, while excluding unclaimed warm-pool replicas, recycled handles,
+  and released handles; external processes are not tracked). `release()`, `recycle()`, `teardown()`
+  (for handed-out handles, preserving still-in-flight acquire reservations), acquire failures,
+  partial batch failures, and cancellations free slots cleanly, and waits that exceed `timeout_s` /
+  `acquire_timeout_s` fail fast without calling `backend.acquire`, raising a retryable `no-capacity`
+  `SandboxStartError` (`FL-115` to `FL-119`, Ref #295).
 - `ate-env-guest`, `clients/go`, `clients/python`: added `StartProcessRequest.wait_for_output_eof`
   (`ShellRequest.WaitForOutputEOF` in Go; `wait_for_output_eof` on `Env.start_process`,
   `Env.shell`, `SandboxHandle.exec`, and `SandboxHandle.exec_async` in Python) so callers can wait

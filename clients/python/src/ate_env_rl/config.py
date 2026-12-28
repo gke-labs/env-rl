@@ -393,6 +393,14 @@ class FleetConfig:
     # Sizing & Rollout parameters
     batch_size: int = 8
     max_concurrent: int = 64
+    # Opt-in conservative cap on in-flight acquires and checked-out handles per
+    # placement pool (Ref #295): an int applies to every pool; a dict maps pool
+    # names (canonical "k=v,..." selector, "ate-env/domain" value, single-label
+    # value, or "default" for an empty selector) to per-pool caps. Unclaimed
+    # warm-pool replicas, recycled handles, and released handles do not hold a
+    # slot (checked-out handles reserve a slot even before first guest wake;
+    # external processes are not tracked). None disables per-pool limiting.
+    max_running_per_pool: int | dict[str, int] | None = None
     max_warmpool_replicas: int = 4
     window_size: int | None = None
     # Warm-pool depth. False sizes each image's pool to its share of
@@ -518,6 +526,33 @@ class FleetConfig:
 
         if not isinstance(self.max_concurrent, int) or self.max_concurrent < 1:
             raise ValidationError(f"max_concurrent must be >= 1, got {self.max_concurrent}")
+
+        if self.max_running_per_pool is not None:
+            mrpp = self.max_running_per_pool
+            if isinstance(mrpp, bool):
+                raise ValidationError(
+                    f"max_running_per_pool must be a positive int or mapping of pool -> positive int, got {mrpp!r}"
+                )
+            if isinstance(mrpp, int):
+                if mrpp < 1:
+                    raise ValidationError(f"max_running_per_pool must be >= 1, got {mrpp!r}")
+            elif isinstance(mrpp, Mapping):
+                normalized_mrpp: dict[str, int] = {}
+                for pool_name, cap in mrpp.items():
+                    if not isinstance(pool_name, str) or not pool_name.strip():
+                        raise ValidationError(
+                            f"max_running_per_pool keys must be non-empty strings, got {pool_name!r}"
+                        )
+                    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+                        raise ValidationError(
+                            f"max_running_per_pool[{pool_name!r}] must be an int >= 1, got {cap!r}"
+                        )
+                    normalized_mrpp[pool_name] = cap
+                object.__setattr__(self, "max_running_per_pool", normalized_mrpp)
+            else:
+                raise ValidationError(
+                    f"max_running_per_pool must be a positive int or mapping of pool -> positive int, got {mrpp!r}"
+                )
 
         if not isinstance(self.max_warmpool_replicas, int) or self.max_warmpool_replicas < 0:
             raise ValidationError(f"max_warmpool_replicas must be >= 0, got {self.max_warmpool_replicas}")

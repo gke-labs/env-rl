@@ -1255,6 +1255,23 @@ routed through `image_templates` or `Task.template` sends no image, thus only
 `node_selector` applies to it. `client.get(id).node` reports the node an
 environment landed on.
 
+On pools where each worker holds one actor (for example one actor per GPU
+worker), set the opt-in `FleetConfig.max_running_per_pool` (`int` for a uniform
+cap per placement pool, or `dict[str, int]` keyed by canonical `k=v,...`
+selector, `ate-env/domain` value, sole selector value, or `"default"` for an
+empty selector) so `SandboxFleet` and `AsyncSandboxFleet` hold acquires before
+waking into a full pool. Slots are reserved conservatively for each in-flight
+acquire and checked-out handle (including a warm-claimed handle before its first
+guest wake); unclaimed warm-pool replicas do not hold a slot, and `release()`,
+`recycle()`, `teardown()` (for pre-reap handed-out handles), acquire errors, and
+cancellations free slots once cleanup completes. Waits are bounded by `timeout_s`
+(default `acquire_timeout_s`) and fail fast with a retryable `no-capacity`
+`SandboxStartError` (`FL-117`) without calling `backend.acquire`.
+`fleet.running_per_pool()` returns the current reserved/checked-out counts per
+pool. Because other processes and direct data-plane wakes can still occupy
+workers outside the fleet, keep `--wake-no-capacity-grace` enabled on
+`ate-env-api` alongside it.
+
 `fleet.preflight_report()` checks the setup without warming anything and
 returns a `PreflightReport`: a `connectivity` check (ate-env-api answers,
 accepts the token, and answers in the atespace), one `image:<image>` check per
