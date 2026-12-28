@@ -20,13 +20,17 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `CreateEnvironmentRequest.source_snapshot`, `ForkEnvironmentRequest.source_snapshot`, and
   `ForkEnvironmentRequest.snapshot_id`, advertised as `GetServerInfo` feature `snapshots` (`SN-1` to
   `SN-6`, `SN-12` to `SN-15`, #13, #69). Snapshot RPCs expose `TAG_SCOPE_ATESPACE` tags only,
-  register in `authzRules` with `requestAtespace`, hide Substrate golden tags and
-  `TAG_SCOPE_PUBLISHED` tags from reads and refuse to delete them (even with `force=true`), hide
-  internal `fork-*` tags from `ListSnapshots` unless `include_internal` is true, and check
+  register in `authzRules` with `requestAtespace`, hide Substrate golden tags and tags with any
+  scope other than `TAG_SCOPE_ATESPACE` from reads and refuse to delete them (even with
+  `force=true`), hide internal `fork-*` tags from `ListSnapshots` unless `include_internal` is
+  true, refuse `source_snapshot` when its resolved template has `delete_time` set, and check
   borrowers synchronously on `DeleteSnapshot(force=false)` before calling `DeleteTag` with
-  `DeleteOptions.uid` (`force=true` skips the borrower scan). Failed-template recovery now keeps a
-  derived template when any non-golden tag references its UID (calling `ListAllTags` and falling
-  back to `ListTags(atespace)` on `PermissionDenied`). The Go client adds `ForkResult`,
+  `DeleteOptions.uid` and `DeleteOptions.version` (`force=true` skips the borrower scan).
+  `ForkEnvironment` with `source_snapshot` applies `--default-egress-policy-file` when it has rules
+  (or denies all egress otherwise), and `ForkEnvironment` with `snapshot_id` skips `AE-45`
+  coalescing. Failed-template recovery now keeps a derived template when any non-golden tag
+  references its UID (listing tags before and after `ListActors` via `ListAllTags`, falling back to
+  `ListTags(atespace)` on `PermissionDenied`). The Go client adds `ForkResult`,
   `Client.ForkWithSnapshot`, `CreateSnapshot`, `GetSnapshot`, `ListSnapshots`, and `DeleteSnapshot`
   while keeping `Client.Fork` returning `[]*Env`. The Python client adds `SnapshotStatus`,
   `SnapshotOrigin`, `SnapshotInfo`, `SnapshotPage`, `ForkResult`, `Client.create_snapshot`,

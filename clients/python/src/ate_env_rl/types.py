@@ -453,9 +453,9 @@ class SnapshotPage:
     """One page of ``Client.list_snapshots``.
 
     ``next_page_token`` is "" on the last page. Because the server filters
-    golden, published, and internal ``fork-*`` tags after reading a page, a
-    page can hold fewer snapshots than ``page_size``, or none, while the token
-    is set.
+    golden, non-TAG_SCOPE_ATESPACE, and internal ``fork-*`` tags after reading
+    a page, a page can hold fewer snapshots than ``page_size``, or none, while
+    the token is set.
     """
 
     snapshots: tuple[SnapshotInfo, ...]
@@ -464,7 +464,12 @@ class SnapshotPage:
 
 @dataclass(frozen=True)
 class ForkResult:
-    """Result of ``Client.fork_with_snapshot`` and ``Env.fork_with_snapshot``."""
+    """Result of ``Client.fork_with_snapshot`` and ``Env.fork_with_snapshot``.
+
+    ``environments`` is a ``list[Env]``, so ``ForkResult`` is unhashable.
+    ``Env`` is imported under ``TYPE_CHECKING`` to avoid an import cycle; pass
+    ``localns={"Env": Env}`` when calling ``typing.get_type_hints(ForkResult)``.
+    """
 
     environments: list[Env]
     source_tag: str

@@ -611,6 +611,9 @@ func TestServerSpansCarryNoToken(t *testing.T) {
 	}
 }
 
+// FS-16, SN-1 to SN-4, SN-6: snapshot RPCs and source_snapshot calls stamp
+// ate.atespace, add the source or created actor identity once read, and stamp
+// the resolved template only after resolving source_snapshot.
 func TestServerSpansCarrySnapshotIdentity(t *testing.T) {
 	st := newSpanTracer(t)
 	te := newTelemetryEnv(t, true)

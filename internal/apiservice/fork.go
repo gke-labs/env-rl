@@ -297,8 +297,10 @@ func (p *forkPrep) release(ctx context.Context, s *Server, keepTag, fallbackUndo
 // SuspendLocal, or CreateTag, and creates a SNAPSHOT_ORIGIN_USER tag under
 // snapshot_id (SN-3). With source_snapshot, it resolves the
 // SNAPSHOT_STATUS_READY snapshot and its template and creates each copy
-// directly without suspending or tagging any actor, and without writing
-// template records (SN-3). The copies are born suspended and wake on their
+// directly without suspending or tagging any actor, and without calling
+// useDirectTemplate or writing template records (SN-3, TG-10; unlike
+// CreateEnvironment, it does not check gc=deleting or gc=failed marks, though
+// it refuses a template with delete_time set). The copies are born suspended and wake on their
 // first call. The tag stays once any copy uses it: deleting it would make
 // every copy that has not suspended since unrecoverable (Substrate's
 // DeleteTag).
@@ -320,15 +322,16 @@ func (p *forkPrep) release(ctx context.Context, s *Server, keepTag, fallbackUndo
 //
 // Errors: InvalidArgument for missing both id and source_snapshot, combining
 // source_snapshot with id or snapshot_id, a non-DNS-label source_snapshot,
-// snapshot_id, or atespace (when either snapshot field is set), a snapshot_id
-// starting with "fork-" or matching an ActorTemplate UID in atespace, a count
+// snapshot_id, id (when snapshot_id is set), or atespace (when either
+// snapshot field is set), a snapshot_id starting with "fork-" or matching an ActorTemplate UID in atespace, a count
 // outside 1 to MaxForkCount, ids that do not match count, are duplicated, or
 // are set along with id_prefix, and an id, given or generated, that is not a
 // k8s short name (shortName, at most 63 characters). AlreadyExists when
 // snapshot_id already exists. NotFound when the source environment or
-// source_snapshot does not exist (or source_snapshot is a golden or
-// TAG_SCOPE_PUBLISHED tag). FailedPrecondition when source_snapshot is pending
-// or deleting, or its template UID matches no template in atespace.
+// source_snapshot does not exist (or source_snapshot is a golden tag or has a
+// scope other than TAG_SCOPE_ATESPACE). FailedPrecondition when
+// source_snapshot is pending or deleting, or its template UID matches no
+// template in atespace or matches a template with delete_time set.
 // ResourceExhausted when too many concurrent calls wait on the same source.
 // Other control plane failures (a source that cannot be suspended, such as a
 // CRASHED one, or a copy whose id exists) are mapped by toGRPCError.
@@ -365,6 +368,9 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		if err := validateNewSnapshotName("snapshot_id", snapID); err != nil {
 			return nil, err
 		}
+		if err := validateSnapshotDNSLabel("id", sourceID); err != nil {
+			return nil, err
+		}
 		if err := validateSnapshotDNSLabel("atespace", atespace); err != nil {
 			return nil, err
 		}
@@ -377,6 +383,8 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 	var (
 		tagName      string
 		tagUID       string
+		tagVersion   int64
+		tagURI       string
 		templateName string
 		egressRules  []*ateapipb.EgressRule
 		prep         *forkPrep
@@ -428,6 +436,8 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 			}
 			tagName = snapID
 			tagUID = createdTag.GetMetadata().GetUid()
+			tagVersion = createdTag.GetMetadata().GetVersion()
+			tagURI = createdTag.GetStatus().GetSnapshot().GetDurableSnapshot().GetObject().GetSnapshotUri()
 		} else {
 			prep, err = s.acquireForkPrep(ctx, atespace, sourceID)
 			if err != nil {
@@ -470,13 +480,13 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		if err == nil {
 			continue
 		}
-		copiesUndone := s.undoForkCopies(ctx, atespace, tagName, ownsTag, prep, ids, actors, errs)
+		copiesUndone := s.undoForkCopies(ctx, atespace, tagName, tagURI, ownsTag, prep, ids, actors, errs)
 		var undone bool
 		switch {
 		case prep != nil:
 			undone = prep.release(ctx, s, !copiesUndone, copiesUndone)
 		case ownsTag:
-			undone = copiesUndone && s.deleteTagWithUID(ctx, "ForkEnvironment", atespace, tagName, tagUID)
+			undone = copiesUndone && s.deleteTagWithPrecondition(ctx, "ForkEnvironment", atespace, tagName, tagUID, tagVersion)
 		default:
 			undone = copiesUndone
 		}
@@ -491,6 +501,9 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 			code = codes.AlreadyExists
 		}
 		if !undone {
+			if !ownsTag {
+				return nil, status.Errorf(code, "the egress policy of copy %q was not written (%v), and the undo of the fork did not finish: a copy is left, see the server log", ids[i], err)
+			}
 			return nil, status.Errorf(code, "the egress policy of copy %q was not written (%v), and the undo of the fork did not finish: a copy or the tag is left, see the server log", ids[i], err)
 		}
 		return nil, status.Errorf(code, "the egress policy of copy %q was not written, and the fork was undone: %v", ids[i], err)
@@ -514,14 +527,18 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 // created. When ownsTag is true, a copy whose create failed is deleted too
 // when the failure leaves it unknown whether the create landed (its reply
 // lost), and only when the actor of that id was seeded from this fork's tag
-// and no sibling can own it. When ownsTag is false (a pre-existing
-// source_snapshot), a matching source_tag does not prove this call created the
-// actor, so an actor found after an uncertain create is logged and left in
-// place. A refusal alone never authorizes a delete. An environment that held
-// the id before the fork stays. Each delete names the copy's uid. A missing
-// uid or failed delete leaves the actor and its tag in place. Cleanup runs at
-// most forkCleanupWorkers deletes at a time and reports whether it succeeded.
-func (s *Server) undoForkCopies(ctx context.Context, atespace, tagName string, ownsTag bool, prep *forkPrep, ids []string, actors []*ateapipb.Actor, errs []error) bool {
+// and no sibling can own it. For a caller-named snapshot_id (ownsTag true and
+// prep nil), the name can be reused after an earlier tag was deleted, so the
+// actor must also borrow tagURI (keyed on the new tag's UID); an empty tagURI
+// leaves the actor and tag in place, and an actor that does not borrow tagURI
+// stays untouched. When ownsTag is false (a pre-existing source_snapshot), a
+// matching source_tag does not prove this call created the actor, so an actor
+// found after an uncertain create is logged and left in place. A refusal alone
+// never authorizes a delete. An environment that held the id before the fork
+// stays. Each delete names the copy's uid. A missing uid or failed delete
+// leaves the actor and its tag in place. Cleanup runs at most
+// forkCleanupWorkers deletes at a time and reports whether it succeeded.
+func (s *Server) undoForkCopies(ctx context.Context, atespace, tagName, tagURI string, ownsTag bool, prep *forkPrep, ids []string, actors []*ateapipb.Actor, errs []error) bool {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forkCleanupTimeout)
 	defer cancel()
 	var (
@@ -533,7 +550,7 @@ func (s *Server) undoForkCopies(ctx context.Context, atespace, tagName string, o
 		slots <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			if !s.undoForkCopy(ctx, atespace, tagName, ownsTag, prep, id, actors[i], errs[i]) {
+			if !s.undoForkCopy(ctx, atespace, tagName, tagURI, ownsTag, prep, id, actors[i], errs[i]) {
 				left.Store(true)
 			}
 		})
@@ -550,7 +567,7 @@ func (s *Server) undoForkCopies(ctx context.Context, atespace, tagName string, o
 
 // undoForkCopy reports false on a cleanup failure. A sibling that takes
 // responsibility for a pending copy also holds a reference to the tag.
-func (s *Server) undoForkCopy(ctx context.Context, atespace, tagName string, ownsTag bool, prep *forkPrep, id string, actor *ateapipb.Actor, createErr error) bool {
+func (s *Server) undoForkCopy(ctx context.Context, atespace, tagName, tagURI string, ownsTag bool, prep *forkPrep, id string, actor *ateapipb.Actor, createErr error) bool {
 	var observed *ateapipb.Actor
 	readFailed := false
 	if actor == nil && createOutcomeUnknown(createErr) {
@@ -563,7 +580,21 @@ func (s *Server) undoForkCopy(ctx context.Context, atespace, tagName string, own
 				log.Printf("apiservice: ForkEnvironment: leaving copy %s/%s after uncertain create from pre-existing snapshot %q; another caller may own it", atespace, id, tagName)
 				return false
 			}
-			observed = got
+			if prep == nil {
+				// A caller-chosen snapshot_id can be reused after an earlier
+				// tag of the same name was deleted, and Actor.source_tag has
+				// no UID. Require the actor to borrow this tag's UID-keyed
+				// durable snapshot URI before deleting it (AE-13).
+				if tagURI == "" {
+					log.Printf("apiservice: ForkEnvironment: leaving copy %s/%s after uncertain create from snapshot %q with no snapshot URI", atespace, id, tagName)
+					return false
+				}
+				if actorBorrowsTag(got, tagURI) {
+					observed = got
+				}
+			} else {
+				observed = got
+			}
 		}
 	}
 	if prep != nil {

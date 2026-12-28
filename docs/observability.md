@@ -128,7 +128,11 @@ carry the same keys for the environment or template each call targets, as
 ateapi's spans of its actor RPCs do: `ate.atespace` and `ate.actor.name` on the
 environment and guest calls, with `ate.actor.uid`, `ate.actor.version`,
 `ate.template.name` and `ate.template.atespace` once `CreateEnvironment`,
-`GetEnvironment`, or `ProbeEnvironment` has the actor; `ate.atespace` on `ListEnvironments`; and
+`GetEnvironment`, `ProbeEnvironment`, or `CreateSnapshot` has the actor (for `CreateEnvironment`
+with `source_snapshot`, `ate.template.*` is stamped only after the snapshot resolves);
+`ate.atespace` on `ListEnvironments`, `GetSnapshot`, `ListSnapshots`, and `DeleteSnapshot`;
+`ate.atespace` (plus `ate.template.name` and `ate.template.atespace` once resolved, with no
+`ate.actor.name`) on `ForkEnvironment` with `source_snapshot`; and
 `ate.atespace`, `ate.template.name` and `ate.template.atespace` on the image,
 warm, and `CheckImagePull` calls (naming the derived template on image and warm
 calls once it is known), and on a `ListPlacementDomains` that names a template

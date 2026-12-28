@@ -686,7 +686,9 @@ type Snapshot struct {
 	// (Tag.source_actor.name).
 	SourceEnvironmentId string `protobuf:"bytes,3,opt,name=source_environment_id,json=sourceEnvironmentId,proto3" json:"source_environment_id,omitempty"`
 	// ActorTemplate matching template_uid when it is still present in the
-	// atespace; unset when no template in the atespace holds template_uid.
+	// atespace; unset when no template in the atespace holds template_uid, or
+	// on CreateSnapshot when a fallback GetActorTemplate read fails after the
+	// tag is already created.
 	Template *Template `protobuf:"bytes,4,opt,name=template,proto3" json:"template,omitempty"`
 	// UID of the ActorTemplate the snapshot was taken under
 	// (TagStatus.actor_template_uid).
@@ -881,9 +883,9 @@ type CreateEnvironmentRequest struct {
 	// whose UID matches the snapshot's template_uid without deriving a template,
 	// and creates the actor with Actor.source_tag set to the snapshot.
 	// NOT_FOUND when the snapshot does not exist, is a Substrate golden tag, or
-	// has scope TAG_SCOPE_PUBLISHED. FAILED_PRECONDITION when the snapshot is
-	// pending or deleting, or when no ActorTemplate in the atespace matches its
-	// template_uid. Egress follows egress_policy, else the server's default
+	// has a scope other than TAG_SCOPE_ATESPACE. FAILED_PRECONDITION when the
+	// snapshot is pending or deleting, or when no ActorTemplate in the atespace
+	// matches its template_uid or the matching template has delete_time set. Egress follows egress_policy, else the server's default
 	// egress policy, else no policy (deny all); the original source
 	// environment's egress policy is never read. An ate-env-api that predates
 	// this field refuses a request that sets it (INVALID_ARGUMENT);
@@ -2273,8 +2275,9 @@ type ForkEnvironmentRequest struct {
 	// to fork directly from, without suspending or tagging a source actor.
 	// Optional; mutually exclusive with id and snapshot_id (INVALID_ARGUMENT).
 	// NOT_FOUND when the snapshot does not exist, is a Substrate golden tag, or
-	// has scope TAG_SCOPE_PUBLISHED. FAILED_PRECONDITION when it is pending or
-	// deleting, or when no ActorTemplate in atespace matches its template_uid.
+	// has a scope other than TAG_SCOPE_ATESPACE. FAILED_PRECONDITION when it is
+	// pending or deleting, or when no ActorTemplate in atespace matches its
+	// template_uid or the matching template has delete_time set.
 	// Each copy gets the server's default egress policy when configured, else
 	// no policy (deny all). An ate-env-api that predates this field refuses a
 	// request that sets it (INVALID_ARGUMENT); check GetServerInfo for
@@ -2666,8 +2669,8 @@ type ListSnapshotsRequest struct {
 	// Substrate refuses is INVALID_ARGUMENT.
 	PageToken string `protobuf:"bytes,3,opt,name=page_token,json=pageToken,proto3" json:"page_token,omitempty"`
 	// When true, include internal fork-* tags created by ForkEnvironment
-	// without snapshot_id. Substrate golden tags and TAG_SCOPE_PUBLISHED tags
-	// are always omitted.
+	// without snapshot_id. Substrate golden tags and tags with a scope other
+	// than TAG_SCOPE_ATESPACE are always omitted.
 	IncludeInternal bool `protobuf:"varint,4,opt,name=include_internal,json=includeInternal,proto3" json:"include_internal,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
@@ -2796,7 +2799,7 @@ type DeleteSnapshotRequest struct {
 	// When true, skip the borrower check and delete the tag directly. Any
 	// environment that still borrows the tag's durable snapshot becomes
 	// unrecoverable. Does not override the refusal of Substrate golden tags or
-	// TAG_SCOPE_PUBLISHED tags.
+	// tags with a scope other than TAG_SCOPE_ATESPACE.
 	Force         bool `protobuf:"varint,3,opt,name=force,proto3" json:"force,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

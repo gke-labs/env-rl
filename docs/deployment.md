@@ -913,7 +913,9 @@ Limits:
 - One default applies to every atespace. A request's `egress_policy` replaces it for one
   environment. The default is not a maximum: a caller can set a policy that allows more hosts, or
   one with no rules, which denies all egress.
-- `WarmImage` probes do not get the default. A `ForkEnvironment` copy gets the rules of its source.
+- `WarmImage` probes do not get the default. A `ForkEnvironment` copy from `id` gets the rules of
+  its source. A `ForkEnvironment` copy from `source_snapshot` gets the default when it has rules, or
+  no policy otherwise.
 - The code in an environment can send data to each host the default allows. Name the hosts tasks
   install from, and avoid `*`. See [docs/security/threat-model.md](./security/threat-model.md).
 

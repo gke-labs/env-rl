@@ -136,23 +136,25 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   winner's digest check. If a golden failed `>= failedTemplateRecreateAfter` (10m) ago, or the
   request names its digest from another repository (without tag or digest) that has not failed on
   this replica within `failedTemplateRecreateAfter`, `ensureImageTemplate` write-locks and calls
-  `recreateFailedImageTemplate` (by UID at 0 `templateUsers`). Substrate's `DeleteActorTemplate`
-  sets `delete_time` before removing the golden actor and tag, and `CreateActor` does not reject a
-  deleting template. When `ensureImageTemplate` finds `delete_time` set (including after a
-  non-transient failed `DeleteActorTemplate` in `recreateFailedImageTemplate`), it drops
-  `imageTemplateLock` and polls via `waitForTemplateDelete` (backing off from 200ms to 2s, with each
-  read capped at `DefaultWakeStateReadCap`) within one per-call `templateRecreateTimeout` (30s)
-  budget, anchored to any earlier wait on `imageTemplateLock` (`TG-8`). When more than
-  `templateRecreatePoll` (200ms) remains, the next poll is scheduled no later than 200ms before the
-  deadline; no new poll is scheduled once 200ms or less remains, and no read starts at or after the
-  deadline, so a removal after the last poll (including inside the final 200ms) returns
-  `codes.Unavailable`. On `Aborted`, or on a transient error once `delete_time` is set,
-  `recreateFailedImageTemplate` keeps retrying `DeleteActorTemplate` under the write lock until that
-  deadline. Before `delete_time` is observed, individual `DeleteActorTemplate` and read-back calls
-  keep the caller's context. Once `delete_time` is observed, subsequent write-lock acquisition (via
-  `waitForTemplate`, polling `TryLock` every `lockPoll` between unlocked delete polls), the entry
-  read, `List`, `DeleteActorTemplate` retries, and read-back `GetActorTemplate` calls are bounded by
-  the remaining deadline (preserving earlier or equal caller deadlines and cancellation), while
+  `recreateFailedImageTemplate` (by UID at 0 `templateUsers` and 0 `templateTagUsers`, listing tags
+  before and after `List` via `ListAllTags` with `ListTags(atespace)` fallback on
+  `PermissionDenied`, `SN-5`). Substrate's `DeleteActorTemplate` sets `delete_time` before removing
+  the golden actor and tag, and `CreateActor` does not reject a deleting template. When
+  `ensureImageTemplate` finds `delete_time` set (including after a non-transient failed
+  `DeleteActorTemplate` in `recreateFailedImageTemplate`), it drops `imageTemplateLock` and polls
+  via `waitForTemplateDelete` (backing off from 200ms to 2s, with each read capped at
+  `DefaultWakeStateReadCap`) within one per-call `templateRecreateTimeout` (30s) budget, anchored to
+  any earlier wait on `imageTemplateLock` (`TG-8`). When more than `templateRecreatePoll` (200ms)
+  remains, the next poll is scheduled no later than 200ms before the deadline; no new poll is
+  scheduled once 200ms or less remains, and no read starts at or after the deadline, so a removal
+  after the last poll (including inside the final 200ms) returns `codes.Unavailable`. On `Aborted`,
+  or on a transient error once `delete_time` is set, `recreateFailedImageTemplate` keeps retrying
+  `DeleteActorTemplate` under the write lock until that deadline. Before `delete_time` is observed,
+  individual `DeleteActorTemplate` and read-back calls keep the caller's context. Once `delete_time`
+  is observed, subsequent write-lock acquisition (via `waitForTemplate`, polling `TryLock` every
+  `lockPoll` between unlocked delete polls), the entry read, `List`, tag lists,
+  `DeleteActorTemplate` retries, and read-back `GetActorTemplate` calls are bounded by the remaining
+  deadline (preserving earlier or equal caller deadlines and cancellation), while
   `createImageTemplate` keeps the caller's context once a read-back returns `NotFound`. If the
   deadline expires without observing the template gone or replaced while the caller context is live,
   the call returns `codes.Unavailable` naming it and creates no actor. Because Substrate has no
@@ -236,14 +238,16 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   `DeleteActor` (`workflow_delete.go:37`) on the actor lease, and `ForkEnvironment` keeps its fork
   tag whenever a copy is in flight, succeeds, or stays undeleted. A residual window
   (`actor -> tag -> delete src -> ListActors -> actor2 -> delete tag -> second ListTags`) is
-  reachable today only via direct Substrate `DeleteTag`, and future `DeleteSnapshot(force=true)` in
-  #202 (`SN-16`) should guard it. Step 5 takes `imageTemplateLock` via `wlock` for at most 30 s.
-  Before steps 6 and 7, slow sweeps refresh the epoch every 2 minutes
-  (`templateGCEpochRefreshInterval`) and drop live candidates if `enabled_since` moved forward; step
-  7 updates `gc_time` (dropping on conflict, error, or duration of 30 s or more) and calls
-  `DeleteActorTemplate` with a `uid` precondition and 60 s timeout, counting `FailedPrecondition`
-  and 60 s timeouts into `delete_failures` with 15 s deduplication via `delete_failure_time` and
-  marking `gc=failed` at 5. Dry run clears marks and skips both template and orphan-record deletes.
+  reachable via direct Substrate `DeleteTag`, `DeleteSnapshot(force=true)`, or synchronous
+  `DeleteSnapshot(force=false)` after `actor2` durably suspends (deferred deletion in `SN-16`
+  narrows the `force=false` path; `DeleteSnapshot(force=true)` remains unguarded). Step 5 takes
+  `imageTemplateLock` via `wlock` for at most 30 s. Before steps 6 and 7, slow sweeps refresh the
+  epoch every 2 minutes (`templateGCEpochRefreshInterval`) and drop live candidates if
+  `enabled_since` moved forward; step 7 updates `gc_time` (dropping on conflict, error, or duration
+  of 30 s or more) and calls `DeleteActorTemplate` with a `uid` precondition and 60 s timeout,
+  counting `FailedPrecondition` and 60 s timeouts into `delete_failures` with 15 s deduplication via
+  `delete_failure_time` and marking `gc=failed` at 5. Dry run clears marks and skips both template
+  and orphan-record deletes.
 
 ## Client connection pooling and event loops
 

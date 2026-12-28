@@ -1028,11 +1028,13 @@ class Client:
 
         source_snapshot seeds the new environment from an existing
         ``SnapshotStatus.READY`` snapshot in the same atespace. It is mutually
-        exclusive with ``template_name``, ``template_atespace``, and
-        ``rootfs_image`` (``InvalidArgumentError``). A missing snapshot, golden
-        tag, or ``TAG_SCOPE_PUBLISHED`` tag raises ``NotFoundError``; a pending
-        or deleting snapshot, or one whose template UID matches no template in
-        the atespace, raises ``FailedPreconditionError``. Egress follows
+        exclusive with non-empty ``template_name``, ``template_atespace``, and
+        ``rootfs_image`` (``InvalidArgumentError``; empty strings are treated
+        as unset, matching ``None``). A missing snapshot, golden tag, or tag
+        with a scope other than ``TAG_SCOPE_ATESPACE`` raises
+        ``NotFoundError``; a pending or deleting snapshot, or one whose
+        template UID matches no template in the atespace or matches a deleting
+        template, raises ``FailedPreconditionError``. Egress follows
         ``egress_policy``, else the server's default policy, else deny-all.
         Check ``server_info()`` for feature ``snapshots`` first.
         """
@@ -1373,7 +1375,7 @@ class Client:
         with self._rpc_span(
             "fork_environment",
             "ForkEnvironment",
-            lambda: {"ate.actor.name": id or None, "ate.atespace": atespace},
+            lambda: {"ate.actor.name": id or None, "ate.atespace": atespace or None},
         ):
             try:
                 resp = await self._environments.ForkEnvironment(req, metadata=self._auth_metadata())
@@ -1434,8 +1436,8 @@ class Client:
         """Retrieve one snapshot in ``atespace``.
 
         Raises ``NotFoundError`` when the snapshot does not exist, is a
-        Substrate golden tag, or has scope ``TAG_SCOPE_PUBLISHED``, and
-        ``InvalidArgumentError`` for an empty or non-DNS-label ``id`` or
+        Substrate golden tag, or has a scope other than ``TAG_SCOPE_ATESPACE``,
+        and ``InvalidArgumentError`` for an empty or non-DNS-label ``id`` or
         ``atespace``. ``timeout`` (seconds or timedelta) bounds the RPC on the
         wire.
         """
@@ -1468,8 +1470,9 @@ class Client:
         ``page_size`` 0 means the server default (100); values above 1000 are
         lowered to 1000, and negative values raise ``InvalidArgumentError``.
         Values outside int32 are clamped to the nearest int32, matching
-        ``list_environments``. The server omits Substrate golden tags,
-        ``TAG_SCOPE_PUBLISHED`` tags, and (unless ``include_internal`` is true)
+        ``list_environments``. The server omits Substrate golden tags, tags
+        with a scope other than ``TAG_SCOPE_ATESPACE``, and (unless
+        ``include_internal`` is true)
         internal ``fork-*`` tags after reading a page, so a page can be shorter
         than ``page_size`` or empty while ``next_page_token`` is set.
         ``timeout`` (seconds or timedelta) bounds the RPC on the wire.
@@ -1511,9 +1514,11 @@ class Client:
         ``FailedPreconditionError`` when any environment in ``atespace`` still
         borrows the snapshot's durable URI. With ``force=True``, the server
         skips the borrower check and deletes the tag directly, making any
-        borrowing environment unrecoverable. Golden tags and
-        ``TAG_SCOPE_PUBLISHED`` tags always raise ``FailedPreconditionError``,
-        and a missing snapshot raises ``NotFoundError``. ``timeout`` (seconds
+        borrowing environment unrecoverable. Golden tags and tags with a scope
+        other than ``TAG_SCOPE_ATESPACE`` always raise
+        ``FailedPreconditionError``, a concurrent UID or version change raises
+        ``RpcError`` with ``ABORTED``, and a missing snapshot raises
+        ``NotFoundError``. ``timeout`` (seconds
         or timedelta) bounds the RPC on the wire.
         """
         rpc_timeout = _grpc_timeout(timeout)

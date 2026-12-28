@@ -888,17 +888,19 @@ func (c *Client) CreateTag(ctx context.Context, atespace, id, name string) (*ate
 // unrecoverable, so callers delete a tag only once no such actor exists. If
 // atespace is empty, DefaultAtespace is used.
 func (c *Client) DeleteTag(ctx context.Context, atespace, name string) error {
-	return c.DeleteTagWithUID(ctx, atespace, name, "")
+	return c.DeleteTagWithPrecondition(ctx, atespace, name, "", 0)
 }
 
-// DeleteTagWithUID deletes the Tag name in atespace as DeleteTag does, and
-// only while it still has that uid: for another tag of the name created since
-// the caller read the uid, Substrate refuses the delete with Aborted and the
-// tag stays. An empty uid sends no precondition. A missing tag is ErrNotFound.
-func (c *Client) DeleteTagWithUID(ctx context.Context, atespace, name, uid string) error {
+// DeleteTagWithPrecondition deletes the Tag name in atespace as DeleteTag
+// does, and only while it still matches uid (when non-empty) and version (when
+// non-zero). If the tag was recreated or updated (for example, promoted to
+// TAG_SCOPE_PUBLISHED or finalized from PENDING) since the caller read it,
+// Substrate refuses the delete with Aborted and the tag stays. A missing tag
+// is ErrNotFound.
+func (c *Client) DeleteTagWithPrecondition(ctx context.Context, atespace, name, uid string, version int64) error {
 	req := &ateapipb.DeleteTagRequest{Tag: c.ref(atespace, name)}
-	if uid != "" {
-		req.Options = &ateapipb.DeleteOptions{Uid: uid}
+	if uid != "" || version != 0 {
+		req.Options = &ateapipb.DeleteOptions{Uid: uid, Version: version}
 	}
 	if _, err := c.control.DeleteTag(ctx, req); err != nil {
 		return fmt.Errorf("ate: deleting tag %q: %w", name, wrapGRPCError(err))

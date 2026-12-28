@@ -266,9 +266,9 @@ class EnvironmentServiceServicer:
     def GetSnapshot(self, request, context):
         """GetSnapshot retrieves one snapshot in an atespace. INVALID_ARGUMENT for
         an empty or non-DNS-label id or atespace. NOT_FOUND when the snapshot
-        does not exist, is a Substrate golden tag, or has scope
-        TAG_SCOPE_PUBLISHED. A server that predates the RPC answers
-        UNIMPLEMENTED.
+        does not exist, is a Substrate golden tag, or has a scope other than
+        TAG_SCOPE_ATESPACE (such as TAG_SCOPE_PUBLISHED). A server that predates
+        the RPC answers UNIMPLEMENTED.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -277,7 +277,8 @@ class EnvironmentServiceServicer:
     def ListSnapshots(self, request, context):
         """ListSnapshots returns the snapshots of one atespace, one page per call.
         The server reads one page of Substrate's tags and omits Substrate golden
-        tags, TAG_SCOPE_PUBLISHED tags, and (unless include_internal is true)
+        tags, tags with a scope other than TAG_SCOPE_ATESPACE (such as
+        TAG_SCOPE_PUBLISHED), and (unless include_internal is true)
         internal fork-* tags. Because filtering runs after the read, a page can
         be shorter than page_size, or empty with a next_page_token: follow the
         token until it is empty. A server that predates the RPC answers
@@ -289,11 +290,12 @@ class EnvironmentServiceServicer:
 
     def DeleteSnapshot(self, request, context):
         """DeleteSnapshot deletes one snapshot in an atespace and the snapshot
-        objects it owns, using the tag's UID as the Substrate delete
-        precondition. INVALID_ARGUMENT for an empty or non-DNS-label id or
-        atespace. NOT_FOUND when the snapshot does not exist. FAILED_PRECONDITION
-        for a Substrate golden tag or a TAG_SCOPE_PUBLISHED tag (also with
-        force=true). Without force, the server scans the atespace's actors and
+        objects it owns, using the tag's UID and version as the Substrate delete
+        precondition (ABORTED if either changed concurrently). INVALID_ARGUMENT for
+        an empty or non-DNS-label id or atespace. NOT_FOUND when the snapshot does
+        not exist. FAILED_PRECONDITION
+        for a Substrate golden tag or a tag with a scope other than
+        TAG_SCOPE_ATESPACE (also with force=true). Without force, the server scans the atespace's actors and
         returns FAILED_PRECONDITION naming borrowing environment IDs when any
         actor still borrows the snapshot's durable URI (even when
         --environment-store=configmaps is set, until deferred snapshot deletion

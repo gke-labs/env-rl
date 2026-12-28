@@ -467,7 +467,7 @@ const (
 // delete_time is observed, DeleteActorTemplate and its read-back keep ctx so
 // the deadline does not cut off an initial delete partway. When seenDeleting
 // is true, the entry read is bounded by deadline; once delete_time is observed
-// on the entry read or on a read-back of uid, List, DeleteActorTemplate
+// on the entry read or on a read-back of uid, List, tag lists, DeleteActorTemplate
 // retries, and read-back GetActorTemplate calls are bounded by deadline,
 // preserving earlier or equal caller deadlines and cancellation. When that
 // budget ends while ctx is live, no read-back starts at or after deadline and
@@ -556,10 +556,67 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 		}
 	}
 
-	listCtx, cancelList := ctx, func() {}
 	if sawDeleting {
 		deleteDeadline = templateWaitDeadline(deleteDeadline, now)
-		if !now.Before(deleteDeadline) {
+	}
+	checkTags := func() (done bool, dl time.Time, w recreateWait, wUID string, err error) {
+		if uid == "" {
+			return false, time.Time{}, recreateNoWait, "", nil
+		}
+		tagCtx, cancelTags := ctx, func() {}
+		if sawDeleting {
+			if !time.Now().Before(deleteDeadline) {
+				if cerr := callerContextErr(ctx); cerr != nil {
+					return true, deleteDeadline, recreateNoWait, "", cerr
+				}
+				if gc.marksFailed(atespace, name, uid) {
+					return true, deleteDeadline, recreateNoWait, "", errTemplateGCFailed(atespace, name)
+				}
+				return true, deleteDeadline, recreateNoWait, "", errTemplateDeleting(name)
+			}
+			tagCtx, cancelTags = context.WithDeadline(ctx, deleteDeadline)
+		}
+		tags, err := s.listTagsForTemplateRecovery(tagCtx, atespace)
+		cancelTags()
+		if err != nil {
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return true, time.Time{}, recreateNoWait, "", cerr
+			}
+			lock.keptUID, lock.keptAt = uid, time.Now()
+			if sawDeleting {
+				slog.WarnContext(ctx, "skipping delete retry for deleting failed actor template: cannot list tags",
+					slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden), slog.Any("err", err))
+				return true, deleteDeadline, recreateWaitOnly, uid, nil
+			}
+			slog.WarnContext(ctx, "keeping actor template with a failed golden snapshot: cannot list tags",
+				slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden), slog.Any("err", err))
+			return true, time.Time{}, recreateNoWait, "", nil
+		}
+		if n := templateTagUsers(tags, atespace, uid); n > 0 {
+			lock.keptUID, lock.keptAt = uid, now
+			if sawDeleting {
+				slog.WarnContext(ctx, "skipping delete retry for deleting failed actor template: tags use it",
+					slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden), slog.Int("tags", n))
+				return true, deleteDeadline, recreateWaitOnly, uid, nil
+			}
+			slog.WarnContext(ctx, "keeping actor template with a failed golden snapshot: tags use it; delete them when none is needed to rebake",
+				slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden), slog.Int("tags", n))
+			return true, time.Time{}, recreateNoWait, "", nil
+		}
+		return false, time.Time{}, recreateNoWait, "", nil
+	}
+
+	// List tags before and after ListActors, matching SweepTemplates (TG-26):
+	// the first read catches a tag cloned, durably suspended, and deleted
+	// during ListActors; the second catches an actor tagged and deleted
+	// between the first tag read and ListActors (SN-5).
+	if done, dl, w, wUID, err := checkTags(); done {
+		return dl, w, wUID, err
+	}
+
+	listCtx, cancelList := ctx, func() {}
+	if sawDeleting {
+		if !time.Now().Before(deleteDeadline) {
 			if cerr := callerContextErr(ctx); cerr != nil {
 				return deleteDeadline, recreateNoWait, "", cerr
 			}
@@ -598,47 +655,8 @@ func (s *Server) recreateFailedImageTemplate(ctx context.Context, lock *imageTem
 			slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden), slog.Int("actors", n))
 		return time.Time{}, recreateNoWait, "", nil
 	}
-	if uid != "" {
-		tagCtx, cancelTags := ctx, func() {}
-		if sawDeleting {
-			if !time.Now().Before(deleteDeadline) {
-				if cerr := callerContextErr(ctx); cerr != nil {
-					return deleteDeadline, recreateNoWait, "", cerr
-				}
-				if gc.marksFailed(atespace, name, uid) {
-					return deleteDeadline, recreateNoWait, "", errTemplateGCFailed(atespace, name)
-				}
-				return deleteDeadline, recreateNoWait, "", errTemplateDeleting(name)
-			}
-			tagCtx, cancelTags = context.WithDeadline(ctx, deleteDeadline)
-		}
-		tags, err := s.listTagsForTemplateRecovery(tagCtx, atespace)
-		cancelTags()
-		if err != nil {
-			if cerr := callerContextErr(ctx); cerr != nil {
-				return time.Time{}, recreateNoWait, "", cerr
-			}
-			lock.keptUID, lock.keptAt = uid, time.Now()
-			if sawDeleting {
-				slog.WarnContext(ctx, "skipping delete retry for deleting failed actor template: cannot list tags",
-					slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden), slog.Any("err", err))
-				return deleteDeadline, recreateWaitOnly, uid, nil
-			}
-			slog.WarnContext(ctx, "keeping actor template with a failed golden snapshot: cannot list tags",
-				slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden), slog.Any("err", err))
-			return time.Time{}, recreateNoWait, "", nil
-		}
-		if n := templateTagUsers(tags, atespace, uid); n > 0 {
-			lock.keptUID, lock.keptAt = uid, now
-			if sawDeleting {
-				slog.WarnContext(ctx, "skipping delete retry for deleting failed actor template: tags use it",
-					slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden), slog.Int("tags", n))
-				return deleteDeadline, recreateWaitOnly, uid, nil
-			}
-			slog.WarnContext(ctx, "keeping actor template with a failed golden snapshot: tags use it; delete them when none is needed to rebake",
-				slog.String("template", name), slog.String("uid", uid), slog.String("golden_error", golden), slog.Int("tags", n))
-			return time.Time{}, recreateNoWait, "", nil
-		}
+	if done, dl, w, wUID, err := checkTags(); done {
+		return dl, w, wUID, err
 	}
 
 	loopStart := time.Now()
@@ -908,6 +926,12 @@ func (s *Server) listTagsForTemplateRecovery(ctx context.Context, atespace strin
 		return tags, err
 	}
 	globalErr := err
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, errors.Join(globalErr, cerr)
+	}
+	if dl, ok := ctx.Deadline(); ok && !time.Now().Before(dl) {
+		return nil, errors.Join(globalErr, context.DeadlineExceeded)
+	}
 	tags, err = s.client.ListTags(ctx, atespace)
 	if err != nil {
 		return nil, errors.Join(globalErr, err)

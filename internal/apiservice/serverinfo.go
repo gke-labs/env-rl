@@ -71,8 +71,9 @@ const (
 	// ForkEnvironment accepts source_snapshot and snapshot_id.
 	FeatureSnapshots = "snapshots"
 	// FeatureDefaultEgressPolicy: the server runs with a default egress
-	// policy, thus CreateEnvironment without egress_policy writes that
-	// policy. Without the name, such an environment gets no policy, and
+	// policy, thus CreateEnvironment without egress_policy and ForkEnvironment
+	// with source_snapshot write that policy. Without the name, such an
+	// environment gets no policy, and
 	// Substrate denies all its egress.
 	FeatureDefaultEgressPolicy = "default_egress_policy"
 	// FeaturePortCapabilityMint: the server runs with

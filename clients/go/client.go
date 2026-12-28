@@ -507,9 +507,10 @@ func (c authConn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method s
 // req.SourceSnapshot seeds the environment from an existing
 // SNAPSHOT_STATUS_READY snapshot in the same atespace (mutually exclusive with
 // req.Template and req.RootfsImage, otherwise ErrInvalidArgument). It returns
-// ErrNotFound when the snapshot is missing, a golden tag, or
-// TAG_SCOPE_PUBLISHED, and ErrFailedPrecondition when it is pending, deleting,
-// or its template UID matches no template in the atespace. Egress follows
+// ErrNotFound when the snapshot is missing, a golden tag, or has a scope other
+// than TAG_SCOPE_ATESPACE, and ErrFailedPrecondition when it is pending,
+// deleting, or its template UID matches no template in the atespace or matches
+// a template with delete_time set. Egress follows
 // req.EgressPolicy, else the server's default egress policy, else deny-all.
 // Check ServerInfo's features for "snapshots" first.
 func (c *Client) Create(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (_ *Env, err error) {
@@ -761,8 +762,9 @@ func (c *Client) CreateSnapshot(ctx context.Context, req *ateenvv1alpha.CreateSn
 }
 
 // GetSnapshot returns one snapshot in atespace (the default atespace when
-// empty). A missing snapshot, a Substrate golden tag, or a TAG_SCOPE_PUBLISHED
-// tag wraps ErrNotFound. An empty or non-DNS-label id or atespace wraps
+// empty). A missing snapshot, a Substrate golden tag, or a tag with a scope
+// other than TAG_SCOPE_ATESPACE wraps ErrNotFound. An empty or non-DNS-label
+// id or atespace wraps
 // ErrInvalidArgument. A server that predates the RPC returns
 // codes.Unimplemented.
 func (c *Client) GetSnapshot(ctx context.Context, atespace, id string) (_ *ateenvv1alpha.Snapshot, err error) {
@@ -778,8 +780,9 @@ func (c *Client) GetSnapshot(ctx context.Context, atespace, id string) (_ *ateen
 // ListSnapshots returns one page of snapshots in an atespace and the token for
 // the next page, empty on the last one. A nil or empty request reads the first
 // page of the default atespace with the server's default page size. The server
-// omits Substrate golden tags, TAG_SCOPE_PUBLISHED tags, and (unless
-// req.IncludeInternal is true) internal fork-* tags after reading the page, so
+// omits Substrate golden tags, tags with a scope other than
+// TAG_SCOPE_ATESPACE, and (unless req.IncludeInternal is true) internal fork-*
+// tags after reading the page, so
 // a page can be shorter than req.PageSize or empty while NextPageToken is set.
 // A server that predates the RPC returns codes.Unimplemented.
 func (c *Client) ListSnapshots(ctx context.Context, req *ateenvv1alpha.ListSnapshotsRequest) (_ *ateenvv1alpha.ListSnapshotsResponse, err error) {
@@ -800,8 +803,10 @@ func (c *Client) ListSnapshots(ctx context.Context, req *ateenvv1alpha.ListSnaps
 // ErrFailedPrecondition when any environment in the atespace still borrows the
 // snapshot's durable URI. With req.Force, the server skips the borrower check
 // and deletes the tag directly, making any borrowing environment
-// unrecoverable. Golden tags and TAG_SCOPE_PUBLISHED tags always wrap
-// ErrFailedPrecondition, and a missing snapshot wraps ErrNotFound. A server
+// unrecoverable. Golden tags and tags with a scope other than
+// TAG_SCOPE_ATESPACE always wrap ErrFailedPrecondition, a concurrent UID or
+// version change returns codes.Aborted, and a missing snapshot wraps
+// ErrNotFound. A server
 // that predates the RPC returns codes.Unimplemented.
 func (c *Client) DeleteSnapshot(ctx context.Context, req *ateenvv1alpha.DeleteSnapshotRequest) (err error) {
 	if req == nil {

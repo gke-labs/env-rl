@@ -143,7 +143,8 @@ type Server struct {
 	// Info is the build and configuration GetServerInfo reports.
 	Info ServerInfo
 	// DefaultEgressPolicy, when set, is the egress policy CreateEnvironment
-	// writes for a request without egress_policy (EG-20). Nil, the default,
+	// writes for a request without egress_policy and ForkEnvironment writes
+	// for a request with source_snapshot (EG-20, SN-3). Nil, the default,
 	// writes none, and Substrate then denies all egress of such an
 	// environment. The -default-egress-policy-file flag sets it, from
 	// ParseDefaultEgressPolicy. Set it before the server serves.
@@ -288,7 +289,7 @@ func (s *Server) isRouterClosed() bool {
 // so the image runs unmodified (see ensureImageTemplate and
 // DeriveImageTemplate). It is created on first use and reused by later
 // creates on the same image (created again when its golden snapshot build
-// failed long enough ago and no actor uses it; see
+// failed long enough ago and no actor or non-golden tag uses it; see
 // recreateFailedImageTemplate), and the response reports it in
 // Environment.template. When rootfs_image is empty the template is used as is.
 //
@@ -300,13 +301,16 @@ func (s *Server) isRouterClosed() bool {
 // object (EM-3), and makes no call to Kubernetes when TemplateGCIdle is zero
 // or when naming an untracked template directly.
 //
-// When TemplateGCIdle is positive, a create with rootfs_image or a direct
-// template name present in TemplateStore's informer checks and refreshes the
-// template's last-use record before CreateActor, waits up to
-// templateRecreateTimeout outside the template lock on a fresh gc=deleting
-// mark or delete_time, refuses a same-uid gc=failed mark at once with
-// FailedPrecondition, and caps the time from the record check to CreateActor
-// at 10 minutes (TG-10, TG-11, TG-14, TG-18 to TG-22, TG-44, TG-45). An
+// When TemplateGCIdle is positive, a create with rootfs_image, a direct
+// template name, or a template resolved from source_snapshot that is present
+// in TemplateStore's informer checks and refreshes the template's last-use
+// record before CreateActor, waits up to templateRecreateTimeout outside the
+// template lock on a fresh gc=deleting mark or delete_time (for
+// source_snapshot, a template already carrying delete_time is refused at once
+// with FailedPrecondition before this check), refuses a same-uid gc=failed
+// mark at once with FailedPrecondition, and caps the time from the record
+// check to CreateActor at 10 minutes (TG-10, TG-11, TG-14, TG-18 to TG-22,
+// TG-44, TG-45). An
 // untracked direct template name makes no Kubernetes or GetActorTemplate call,
 // and still keeps the 10-minute cap from its informer check to CreateActor.
 //
@@ -345,9 +349,10 @@ func (s *Server) isRouterClosed() bool {
 // Internal when TemplateGCIdle is misconfigured or a template lacks a uid.
 // With source_snapshot (SN-2), InvalidArgument when combined with template or
 // rootfs_image or when source_snapshot or atespace is not a DNS label;
-// NotFound when the snapshot does not exist, is a golden tag, or has scope
-// TAG_SCOPE_PUBLISHED; FailedPrecondition when the snapshot is pending or
-// deleting, or when no ActorTemplate in atespace matches its template UID.
+// NotFound when the snapshot does not exist, is a golden tag, or has a scope
+// other than TAG_SCOPE_ATESPACE; FailedPrecondition when the snapshot is
+// pending or deleting, or when no ActorTemplate in atespace matches its
+// template UID or the matching template has delete_time set.
 // Other control plane failures are mapped by toGRPCError.
 func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (resp *ateenvv1alpha.CreateEnvironmentResponse, retErr error) {
 	if req.GetId() == "" {

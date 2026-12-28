@@ -378,10 +378,11 @@ their egress. With `Connections` above one, each copy gets its own connection, r
 When `ServerInfo` lists `snapshots`, `CreateSnapshot`, `GetSnapshot`, `ListSnapshots`, and
 `DeleteSnapshot` manage named snapshots in an atespace. `Create` accepts `SourceSnapshot` (mutually
 exclusive with `Template` and `RootfsImage`). `Fork` and `ForkWithSnapshot` accept `SourceSnapshot`
-to fork directly from a saved snapshot without suspending or tagging a source, or `SnapshotId` with
-`Id` to keep the created tag under a chosen name. `ForkWithSnapshot` returns a `*ForkResult` with
-both `Environments` and `SourceTag`. `DeleteSnapshot` refuses to delete a snapshot that an
-environment still borrows unless `Force` is true.
+to fork directly from a saved snapshot without suspending or tagging a source (copies get the
+server's default egress policy when configured, or deny-all otherwise), or `SnapshotId` with `Id` to
+keep the created tag under a chosen name. `ForkWithSnapshot` returns a `*ForkResult` with both
+`Environments` and `SourceTag`. `DeleteSnapshot` refuses to delete a snapshot that an environment
+still borrows unless `Force` is true.
 
 ```go
 copies, err := env.Fork(ctx, 4) // ids "<id>-<6 hex>-0" to "-3"

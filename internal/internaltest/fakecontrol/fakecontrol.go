@@ -166,7 +166,9 @@ type Server struct {
 	// load does; see FailGets.
 	failGets injectedFailure
 	// RequireSourceTag makes CreateActor fail with FailedPrecondition when
-	// the actor's source_tag names no tag, as Substrate does.
+	// the actor's source_tag is missing, has an invalid scope, is deleting,
+	// lacks a COMPLETED durable snapshot URI, or mismatches a seeded target
+	// template's non-empty UID, as Substrate does.
 	RequireSourceTag bool
 	// failCreateTags makes the next CreateTag calls fail, after storing the
 	// tag when createTagsStored is set; see FailCreateTags. tagSeq numbers
@@ -282,13 +284,18 @@ func (s *Server) CreateTag(ctx context.Context, req *ateapipb.CreateTagRequest) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tag := req.GetTag()
+	switch tag.GetScope() {
+	case ateapipb.TagScope_TAG_SCOPE_ATESPACE, ateapipb.TagScope_TAG_SCOPE_PUBLISHED:
+	default:
+		return nil, status.Errorf(codes.InvalidArgument, "tag scope %v must be TAG_SCOPE_ATESPACE or TAG_SCOPE_PUBLISHED", tag.GetScope())
+	}
 	injected := s.failCreateTags.take()
 	if injected != nil && !s.createTagsStored {
 		return nil, injected
 	}
 	src, err := s.get(tag.GetSourceActor())
 	if err != nil {
-		return nil, err
+		return nil, status.Errorf(codes.FailedPrecondition, "source actor %q not found", tag.GetSourceActor().GetName())
 	}
 	if st := src.GetStatus().GetState(); st != ateapipb.ActorState_ACTOR_STATE_SUSPENDED || len(src.GetStatus().GetSnapshots()) == 0 {
 		return nil, status.Errorf(codes.FailedPrecondition, "actor %q holds no snapshot to tag (state %v)", tag.GetSourceActor().GetName(), st)
@@ -305,16 +312,21 @@ func (s *Server) CreateTag(ctx context.Context, req *ateapipb.CreateTagRequest) 
 	stored.Metadata.Uid = fmt.Sprintf("tag-%s-%d", stored.Metadata.GetName(), s.tagSeq)
 	stored.Metadata.Version = 1
 	stamp(stored.Metadata)
-	if stored.Scope == ateapipb.TagScope_TAG_SCOPE_UNSPECIFIED {
-		stored.Scope = ateapipb.TagScope_TAG_SCOPE_ATESPACE
-	}
 	var latest *ateapipb.Snapshot
 	for _, cand := range src.GetStatus().GetSnapshots() {
 		if latest == nil || cand.GetGeneration() > latest.GetGeneration() {
 			latest = cand
 		}
 	}
+	// Mirror Substrate's PromoteSnapshot: a pending local snapshot is uploaded
+	// before it is copied into the tag.
+	if ds := latest.GetDurableSnapshot(); ds != nil &&
+		ds.GetState() == ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_PENDING &&
+		latest.GetLocality() != "" {
+		ds.State = ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
+	}
 	snap := proto.Clone(latest).(*ateapipb.Snapshot)
+	snap.Generation = 1
 	snap.Owner = ateapipb.SnapshotOwner_SNAPSHOT_OWNER_TAG
 	snap.Locality = ""
 	snap.DurableSnapshot = &ateapipb.SnapshotStorage{
@@ -335,9 +347,7 @@ func (s *Server) CreateTag(ctx context.Context, req *ateapipb.CreateTagRequest) 
 			}
 		}
 	}
-	if snap.ActorTemplateUid == "" {
-		snap.ActorTemplateUid = tmplUID
-	}
+	snap.ActorTemplateUid = ""
 	stored.Status = &ateapipb.TagStatus{
 		Snapshot:         snap,
 		ActorTemplateUid: tmplUID,
@@ -1165,8 +1175,34 @@ func (s *Server) CreateActor(ctx context.Context, req *ateapipb.CreateActorReque
 	if ref := actor.GetActorTemplate(); s.RequireTemplate && s.templates[key(ref.GetAtespace(), ref.GetName())] == nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "actor template not found; ObjectRef: %s/%s", ref.GetAtespace(), ref.GetName())
 	}
-	if ref := actor.GetSourceTag(); s.RequireSourceTag && ref != nil && s.tags[key(ref.GetAtespace(), ref.GetName())] == nil {
-		return nil, status.Errorf(codes.FailedPrecondition, "source tag not found; ObjectRef: %s/%s", ref.GetAtespace(), ref.GetName())
+	if ref := actor.GetSourceTag(); s.RequireSourceTag && ref != nil {
+		tag := s.tags[key(ref.GetAtespace(), ref.GetName())]
+		if tag == nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "source tag not found; ObjectRef: %s/%s", ref.GetAtespace(), ref.GetName())
+		}
+		switch sc := tag.GetScope(); sc {
+		case ateapipb.TagScope_TAG_SCOPE_ATESPACE:
+			if tag.GetMetadata().GetAtespace() != actor.GetMetadata().GetAtespace() {
+				return nil, status.Errorf(codes.FailedPrecondition, "source tag %s/%s is not published outside its atespace", ref.GetAtespace(), ref.GetName())
+			}
+		case ateapipb.TagScope_TAG_SCOPE_PUBLISHED:
+		default:
+			return nil, status.Errorf(codes.FailedPrecondition, "source tag %s/%s has invalid scope %v", ref.GetAtespace(), ref.GetName(), sc)
+		}
+		if tag.GetMetadata().GetDeleteTime() != nil {
+			return nil, status.Errorf(codes.FailedPrecondition, "source tag %s/%s is being deleted", ref.GetAtespace(), ref.GetName())
+		}
+		ds := tag.GetStatus().GetSnapshot().GetDurableSnapshot()
+		if ds.GetState() != ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED || ds.GetObject().GetSnapshotUri() == "" {
+			return nil, status.Errorf(codes.FailedPrecondition, "source tag %s/%s has no completed durable snapshot", ref.GetAtespace(), ref.GetName())
+		}
+		if tref := actor.GetActorTemplate(); tref != nil {
+			if tmpl := s.templates[key(tref.GetAtespace(), tref.GetName())]; tmpl != nil && tmpl.GetMetadata().GetUid() != "" &&
+				tag.GetStatus().GetActorTemplateUid() != tmpl.GetMetadata().GetUid() {
+				return nil, status.Errorf(codes.FailedPrecondition, "source tag %s/%s template uid %q does not match %q",
+					ref.GetAtespace(), ref.GetName(), tag.GetStatus().GetActorTemplateUid(), tmpl.GetMetadata().GetUid())
+			}
+		}
 	}
 	return clone(s.store(k, actor)), nil
 }

@@ -163,6 +163,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.last_delete_snapshot_request: env_pb2.DeleteSnapshotRequest | None = None
         self.snapshot_fail: tuple[grpc.StatusCode, str] | None = None
         self._fork_tag_seq = 0
+        self._fork_id_seq = 0
         # Placement, for creates, ListPlacementDomains and WarmImage: the nodes
         # behind each value of the ate-env/domain selector label, the slots per node
         # per domain, whether the global role is missing, whether every probe
@@ -831,6 +832,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         # Mirror ate-env-api: validate source/snapshot, count and ids, suspend
         # the source locally (when forking from id), then create every copy or
         # none.
+        await self._check_auth(context)
         self.last_fork_request = request
         atespace = request.atespace or "ate-env"
         if not request.id and not request.source_snapshot:
@@ -853,19 +855,27 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
                 await context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT, f"atespace {atespace!r} is not a DNS label"
                 )
-        if request.snapshot_id:
-            await self._validate_new_snapshot_id(
-                "snapshot_id", atespace, request.snapshot_id, context
-            )
+        if request.snapshot_id and not _DNS_1123_LABEL.fullmatch(request.id):
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "id must be a DNS label")
         count = request.count or len(request.ids)
         if not 1 <= count <= 64:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"count {request.count} is outside 1 to 64")
         if request.ids and (request.id_prefix or len(request.ids) != count or len(set(request.ids)) != count):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "bad ids")
+        if request.snapshot_id:
+            await self._validate_new_snapshot_id(
+                "snapshot_id", atespace, request.snapshot_id, context
+            )
         base = request.id or request.source_snapshot
         if len(base) > 50:
             base = base[:50].rstrip("-")
-        ids = list(request.ids) or [f"{request.id_prefix or base + '-abc123'}-{i}" for i in range(count)]
+        if request.ids:
+            ids = list(request.ids)
+        elif request.id_prefix:
+            ids = [f"{request.id_prefix}-{i}" for i in range(count)]
+        else:
+            self._fork_id_seq += 1
+            ids = [f"{base}-{self._fork_id_seq:06x}-{i}" for i in range(count)]
         if request.source_snapshot:
             snap = await self._resolve_ready_snapshot(atespace, request.source_snapshot, context)
             if any((atespace, i) in self.environments for i in ids):
@@ -881,6 +891,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             # its snapshot first, so it ends SUSPENDED.
             if source.status in (env_pb2.ENVIRONMENT_STATUS_RUNNING, env_pb2.ENVIRONMENT_STATUS_PAUSED):
                 source.status = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
+                self._drop_snapshot_borrower(atespace, source.id)
             template = source.template
             selector = request.worker_selector or source.worker_selector
             if request.snapshot_id:
@@ -920,6 +931,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             )
         if source.status in (env_pb2.ENVIRONMENT_STATUS_RUNNING, env_pb2.ENVIRONMENT_STATUS_PAUSED):
             source.status = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
+            self._drop_snapshot_borrower(atespace, source.id)
         snap = self._store_snapshot(atespace, request.id, source, env_pb2.SNAPSHOT_ORIGIN_USER)
         return env_pb2.CreateSnapshotResponse(snapshot=snap)
 

@@ -172,6 +172,17 @@ async def test_sn14_python_client_create_and_fork_from_snapshot(fake_stack):
     assert not fakes.environments.last_create_request.HasField("template")
     assert (await clone.info()).template == Template(name="custom", atespace="ate-env")
 
+    # Empty strings for template_name, template_atespace, and rootfs_image count as unset.
+    clone_empty = await client.create(
+        "clone-empty",
+        source_snapshot="snap-1",
+        template_name="",
+        template_atespace="",
+        rootfs_image="",
+    )
+    assert clone_empty.id == "clone-empty"
+    assert not fakes.environments.last_create_request.HasField("template")
+
     with pytest.raises(InvalidArgumentError):
         await client.create("bad", source_snapshot="snap-1", template_name="custom")
     with pytest.raises(InvalidArgumentError):
@@ -211,6 +222,27 @@ async def test_sn14_python_client_create_and_fork_from_snapshot(fake_stack):
         await client.fork("src", 1, source_snapshot="snap-1")
     with pytest.raises(InvalidArgumentError):
         await client.fork(count=1, source_snapshot="snap-1", snapshot_id="snap-3")
+    with pytest.raises(InvalidArgumentError):
+        await client.fork("src", 0, snapshot_id="snap-1")
+    with pytest.raises(InvalidArgumentError):
+        await client.fork("Bad_ID", 1, ids=["c-0"], snapshot_id="snap-1")
+
+    # Default-named forks get distinct IDs across calls.
+    default_a = await client.fork(count=1, source_snapshot="snap-1")
+    default_b = await client.fork(count=1, source_snapshot="snap-1")
+    assert default_a[0].id != default_b[0].id
+
+    # Snapshotting a RUNNING clone promotes its snapshot and drops it as a borrower.
+    await client.create_snapshot("parent-snap", "src")
+    await client.create("run-clone", source_snapshot="parent-snap")
+    assert (
+        fakes.environments.environments[("ate-env", "run-clone")].status
+        == env_pb2.ENVIRONMENT_STATUS_RUNNING
+    )
+    with pytest.raises(FailedPreconditionError, match="run-clone"):
+        await client.delete_snapshot("parent-snap")
+    await client.create_snapshot("child-snap", "run-clone")
+    await client.delete_snapshot("parent-snap")
 
     fakes.environments.snapshots[("ate-env", "pending")] = env_pb2.Snapshot(
         id="pending",
@@ -252,9 +284,49 @@ async def test_sn14_python_env_snapshot_and_fork_with_snapshot(fake_stack):
     assert ephem.source_tag.startswith("fork-")
 
 
+async def _assert_snapshot_errors(client, fakes, atespace: str) -> None:
+    """Verify map_rpc_error across snapshot RPCs without requiring tracing."""
+    with pytest.raises(InvalidArgumentError):
+        await client.create_snapshot("snap-2", "", atespace=atespace)
+
+    await client.create_snapshot("snap-2", "src", atespace=atespace)
+    with pytest.raises(RpcError) as exc:
+        await client.create_snapshot("snap-2", "src", atespace=atespace)
+    assert exc.value.code is grpc.StatusCode.ALREADY_EXISTS
+
+    with pytest.raises(NotFoundError):
+        await client.get_snapshot("missing", atespace=atespace)
+
+    fakes.environments.golden_snapshots.add((atespace, "golden"))
+    with pytest.raises(FailedPreconditionError):
+        await client.delete_snapshot("golden", atespace=atespace, force=True)
+
+    fakes.environments.snapshot_fail = (grpc.StatusCode.PERMISSION_DENIED, "denied")
+    with pytest.raises(PermissionDeniedError):
+        await client.list_snapshots(atespace=atespace)
+
+    fakes.environments.snapshot_fail = (grpc.StatusCode.UNIMPLEMENTED, "old server")
+    for call in (
+        lambda: client.create_snapshot("s", "src"),
+        lambda: client.get_snapshot("s"),
+        lambda: client.list_snapshots(),
+        lambda: client.delete_snapshot("s"),
+    ):
+        with pytest.raises(RpcError) as exc:
+            await call()
+        assert exc.value.code is grpc.StatusCode.UNIMPLEMENTED
+
+
+async def test_sn14_python_snapshot_errors(fake_stack):
+    """SN-14: map_rpc_error mapping runs without the optional tracing extra."""
+    client, fakes = fake_stack
+    await client.create("src", atespace="t-space")
+    await _assert_snapshot_errors(client, fakes, "t-space")
+
+
 async def test_sn14_python_snapshot_errors_and_spans(fake_stack, spans, monkeypatch):
     """SN-14: map_rpc_error mapping and RPC span attributes (ate.* and rpc.*)."""
-    monkeypatch.delenv("OTEL_SEMCONV_STABILITY_OPT_IN", raising=False)
+    monkeypatch.setattr(tracing, "_RPC_SEMCONV_MODE", tracing._SEMCONV_NEW)
     client, fakes = fake_stack
     client.tracer = tracing.tracer_from_config(TracerConfig(enable_tracing=True))
     await client.create("src", atespace="t-space")
@@ -286,6 +358,24 @@ async def test_sn14_python_snapshot_errors_and_spans(fake_stack, spans, monkeypa
         for k, v in expected_rpc.items():
             assert attrs[k] == v
 
+    # Empty atespace omits ate.atespace on snapshot and fork_with_snapshot spans.
+    await client.create("def-src")
+    spans.clear()
+    await client.create_snapshot("def-snap", "def-src", atespace="")
+    await client.get_snapshot("def-snap", atespace="")
+    await client.list_snapshots(atespace="")
+    await client.fork_with_snapshot(count=1, source_snapshot="def-snap", atespace="", id_prefix="df")
+    await client.delete_snapshot("def-snap", atespace="", force=True)
+    empty_by_name = {s.name: dict(s.attributes) for s in spans.get_finished_spans()}
+    for op in (
+        "create_snapshot",
+        "get_snapshot",
+        "list_snapshots",
+        "fork_environment",
+        "delete_snapshot",
+    ):
+        assert "ate.atespace" not in empty_by_name[f"ate_env_client.{op}"]
+
     # Empty source_environment_id omits ate.actor.name and maps INVALID_ARGUMENT.
     spans.clear()
     with pytest.raises(InvalidArgumentError):
@@ -293,30 +383,4 @@ async def test_sn14_python_snapshot_errors_and_spans(fake_stack, spans, monkeypa
     err_attrs = dict(spans.get_finished_spans()[-1].attributes)
     assert "ate.actor.name" not in err_attrs
 
-    # ALREADY_EXISTS, NOT_FOUND, FAILED_PRECONDITION, PERMISSION_DENIED, UNIMPLEMENTED.
-    await client.create_snapshot("snap-2", "src", atespace="t-space")
-    with pytest.raises(RpcError) as exc:
-        await client.create_snapshot("snap-2", "src", atespace="t-space")
-    assert exc.value.code is grpc.StatusCode.ALREADY_EXISTS
-
-    with pytest.raises(NotFoundError):
-        await client.get_snapshot("missing", atespace="t-space")
-
-    fakes.environments.golden_snapshots.add(("t-space", "golden"))
-    with pytest.raises(FailedPreconditionError):
-        await client.delete_snapshot("golden", atespace="t-space", force=True)
-
-    fakes.environments.snapshot_fail = (grpc.StatusCode.PERMISSION_DENIED, "denied")
-    with pytest.raises(PermissionDeniedError):
-        await client.list_snapshots(atespace="t-space")
-
-    fakes.environments.snapshot_fail = (grpc.StatusCode.UNIMPLEMENTED, "old server")
-    for coro in (
-        client.create_snapshot("s", "src"),
-        client.get_snapshot("s"),
-        client.list_snapshots(),
-        client.delete_snapshot("s"),
-    ):
-        with pytest.raises(RpcError) as exc:
-            await coro
-        assert exc.value.code is grpc.StatusCode.UNIMPLEMENTED
+    await _assert_snapshot_errors(client, fakes, "t-space")
