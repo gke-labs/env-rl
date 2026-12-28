@@ -7,6 +7,14 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `integrations/e2b`: implemented `Sandbox.get_host(port)` and `AsyncSandbox.get_host(port)`
+  (synchronous instance methods matching `e2b.Sandbox.get_host` and `e2b.AsyncSandbox.get_host`)
+  using `SUBSTRATE_ENV_E2B_HOST_SUFFIX` to format the port proxy's hostname form
+  (`<port>-<id>.<suffix>` for the default atespace and `<port>-<id>.<atespace>.<suffix>` for named
+  atespaces, matching `PP-4` to `PP-12` including port 80 refusal, ASCII-only validation before
+  lowercasing, and 63/253 byte DNS bounds). Documented the file-scoped capability signature design
+  for `download_url` and `upload_url` in `docs/plans/e2b-runtime-support/README.md`, while keeping
+  both methods refused until server-side file-scoped capabilities land (`E2B-24`, `E2B-33`, #76).
 - `ate-env-guest`, `clients/go`, `clients/python`: added `StartProcessRequest.wait_for_output_eof`
   (`ShellRequest.WaitForOutputEOF` in Go; `wait_for_output_eof` on `Env.start_process`,
   `Env.shell`, `SandboxHandle.exec`, and `SandboxHandle.exec_async` in Python) so callers can wait

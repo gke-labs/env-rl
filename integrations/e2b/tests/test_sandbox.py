@@ -558,7 +558,6 @@ def test_an_argument_the_sdk_does_not_know_raises_and_is_never_dropped(ate: Ate)
 def test_refused_methods_raise_on_an_instance(ate: Ate):
     sandbox = _create(ate)
     for call in (
-        lambda: sandbox.get_host(8080),
         lambda: sandbox.download_url("/tmp/a"),
         lambda: sandbox.upload_url("/tmp/a"),
         sandbox.fork,

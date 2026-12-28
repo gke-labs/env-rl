@@ -76,8 +76,9 @@ The decisions behind `PP-4` to `PP-13` (issue #388).
   form and the path form reach it.
 - **Out of scope.** `ate-env manifest` renders no Ingress, DNS record or certificate. The operator
   provides wildcard DNS for the suffix and, for `https`, wildcard certificates in front of
-  `ate-env-api`, and the front must pass `Host` unchanged. `ate_env_e2b.Sandbox.get_host`,
-  `download_url` and `upload_url` (`E2B-33`) are a later pull request.
+  `ate-env-api`, and the front must pass `Host` unchanged. `ate_env_e2b.Sandbox.get_host` is
+  implemented under `E2B-33` (issue #76); `download_url` and `upload_url` remain a later pull
+  request.
 
 ## What the property test found
 

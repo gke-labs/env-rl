@@ -70,7 +70,7 @@ Non-goals:
 | Template ID to image               | A registered template by name, or `rootfs_image` on a base template (derived template)                                                                                                                                                                                      |
 | List, metadata                     | `ListEnvironments` ([469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e)) and `labels` / `label_selector` (#144) are merged; the `ate_env_e2b` class maps `metadata`, `get_info` and `Sandbox.list` on them (section 6.1, group M) |
 | Timeout (kill after N seconds)     | `time_to_live` on create, `Environment.expire_time` and `SetEnvironmentTimeToLive` behind `--environment-store=configmaps` (#36, [6183240](https://github.com/gke-labs/env-rl/commit/6183240c51344569c1e34043a098ee3ed845b5e5); #6 covers auto-suspend)                     |
-| `get_host(port)` hostname          | The port proxy's hostname form, off unless `--port-proxy-host-suffix` is set (#30, [cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a)); the class does not use it yet                                                            |
+| `get_host(port)` hostname          | The port proxy's hostname form, off unless `--port-proxy-host-suffix` is set (#30, [cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a)); used by `get_host(port)` when `SUBSTRATE_ENV_E2B_HOST_SUFFIX` is set (#76)               |
 | Egress rules                       | `CreateEnvironment.egress_policy` and `SetEnvironmentEgressPolicy` (#68, #71): allow-only rules by hostname, no IPs. The class maps its network arguments on them (section 6.2)                                                                                             |
 
 ## 3. Options
@@ -183,7 +183,8 @@ proxy's answer, and `integrations/e2b/README.md` documents which exception that 
 | `commands.*`, `pty.*`, `files.*`, `git.*`                   | Inherited: envd through the port proxy                                                                                                                                                                                                                              |
 | `timeout`, `set_timeout`                                    | The environment time to live, on a server with it, and no default deadline (D-2 as revised, group T; step 1 met by #185, E2B-65 open)                                                                                                                               |
 | `metadata`, `Sandbox.list`                                  | Environment labels and `ListEnvironments`, with `order`, `started_after` and `template` refused (section 6.1, group M)                                                                                                                                              |
-| `get_host`, `download_url`, `upload_url`                    | Refused until the class uses the port proxy's hostname form                                                                                                                                                                                                         |
+| `get_host`                                                  | Port proxy hostname form via `SUBSTRATE_ENV_E2B_HOST_SUFFIX` (section 6.1, #76)                                                                                                                                                                                     |
+| `download_url`, `upload_url`                                | Refused until scoped file-transfer capabilities land (design in section 6.1, #76)                                                                                                                                                                                   |
 | `allow_internet_access=False`, `network`, `update_network`  | The environment's egress policy, with the shapes Substrate cannot express still refused (section 6.2)                                                                                                                                                               |
 | Forks, snapshots, metrics, volumes, MCP, `iam`, `lifecycle` | Refused: no equivalent                                                                                                                                                                                                                                              |
 
@@ -269,15 +270,17 @@ header is `X-Env-Wake-Wait: <seconds>`, capped by `-port-proxy-wake-wait-cap`.
 
 Three parts of the E2B SDK were refused after phase 1, because ate-env had nothing behind them.
 Follow-up 2 is met (#162, group M, E2B-66 to E2B-82); follow-up 1 step 1 is met (#185, group T,
-E2B-51 to E2B-64 and E2B-83; E2B-65 open); follow-up 3 remains refused. Each follow-up has a server
-part, which any client can use, and a class part in `integrations/e2b`. State of follow-ups 1 and 3
-against `main` at `34fe0a9b` (with follow-up 1 updated for #185):
+E2B-51 to E2B-64 and E2B-83; E2B-65 open); follow-up 3 implements `get_host(port)` and documents the
+signature design for `download_url`/`upload_url` (issue #76), while `download_url` and `upload_url`
+stay refused until server-side file-scoped capabilities land. Each follow-up has a server part,
+which any client can use, and a class part in `integrations/e2b`. State of follow-ups 1 and 3
+against `main` at `34fe0a9b` (with follow-up 1 updated for #185 and follow-up 3 updated for #76):
 
 | Follow-up                      | E2B surface                              | Issue    | Criterion | Server part                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Class part                                               |
 | ------------------------------ | ---------------------------------------- | -------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
 | 1. Time to live                | `timeout`, `set_timeout`                 | #28, #75 | E2B-31    | Merged (#36, [6183240](https://github.com/gke-labs/env-rl/commit/6183240c51344569c1e34043a098ee3ed845b5e5); decisions `EM-D`, `EM-G`, `EM-H`, `EM-I` and criteria `EM-15`, `EM-16` in #34, [ba690c9](https://github.com/gke-labs/env-rl/commit/ba690c92a11304a542b72626570f2eefc785dd1a); store in [0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)): `time_to_live` on create, `Environment.expire_time`, `SetEnvironmentTimeToLive`, `GetServerInfo` TTL capability and the deadline sweep ([environment-metadata.md](../ate-env-api/environment-metadata.md)). | Step 1 met (#185, E2B-51 to E2B-64, E2B-83); E2B-65 open |
 | 2. Labels and the list         | `metadata`, `Sandbox.list`               | #29      | E2B-32    | Merged: `ListEnvironments` and `Environment.create_time` ([469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e), criteria `AE-6` to `AE-10`), the store ([0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)), and `labels` / `label_selector` (#144, pull request 2 of [environment-metadata.md](../ate-env-api/environment-metadata.md), criteria `EM-1`, `EM-3` to `EM-5`, `EM-8`).                                                                                                                                       | Met (#162, group M, E2B-66 to E2B-82)                    |
-| 3. Hostnames and the file URLs | `get_host`, `download_url`, `upload_url` | #30      | E2B-33    | The hostname form of the port proxy is merged ([cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a), criteria `PP-4` to `PP-13`): `--port-proxy-host-suffix`, with the caller token as its credential.                                                                                                                                                                                                                                                                                                                                                                | Not started                                              |
+| 3. Hostnames and the file URLs | `get_host`, `download_url`, `upload_url` | #30, #76 | E2B-33    | The hostname form of the port proxy is merged ([cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a), criteria `PP-4` to `PP-13`): `--port-proxy-host-suffix`, with the caller token as its credential.                                                                                                                                                                                                                                                                                                                                                                | `get_host` and URL design (issue #76); file URLs open    |
 
 What each class part does, and what it waits for:
 
@@ -312,22 +315,54 @@ What each class part does, and what it waits for:
    without `labels` when no metadata filter is set, supports
    `SandboxQuery(state=..., metadata=...)`, `limit` and `next_token`, and refuses `order`,
    `started_after` and `template`. The server part is merged (#144).
-3. **Hostnames and the file URLs.** `get_host(port)` returns `<port>-<sandbox_id>.<suffix>`, or the
-   form with the atespace for an atespace that is not the default. The server part is merged, thus
-   this part can start now. Two points are open:
-   - The suffix. E2B's SDK derives `api.<domain>` and `<port>-<id>.<domain>` from one `domain`. The
-     port proxy gives each name under its suffix to an environment port, thus the API cannot have a
-     name under the suffix. The class needs the suffix from a setting of its own, or from
-     `GetServerInfo`. Open decision.
-   - The credential. The hostname form takes the caller token, in a header. A browser, or a plain
-     `curl` of the URL, sends none, thus `get_host` serves a client that can add a header.
-     `download_url` and `upload_url` are signed URLs on E2B; the merged design sends envd no token,
-     thus they have no signature to carry. They stay refused until a design for a URL that carries
-     its own credential exists.
+3. **Hostnames and the file URLs (#76).** `get_host(port)` is a synchronous instance method on both
+   `Sandbox` and `AsyncSandbox`. It formats `<port>-<sandbox_id>.<suffix>` for the default atespace
+   (`ate-env`) and `<port>-<sandbox_id>.<atespace>.<suffix>` for any other atespace, matching the
+   port proxy's hostname form (`PP-4` to `PP-13`):
+   - **The suffix (`SUBSTRATE_ENV_E2B_HOST_SUFFIX`).** E2B's SDK derives `api.<domain>` and
+     `<port>-<id>.<domain>` from one `domain`, whereas the port proxy reserves every name under
+     `--port-proxy-host-suffix` for environment ports, and `GetServerInfo` carries no host-suffix
+     field. The class therefore reads `SUBSTRATE_ENV_E2B_HOST_SUFFIX`, validates and normalizes it
+     using the same rules as `internal/portproxy.NormalizeHostSuffix` (ASCII-only before
+     lowercasing, at most one trailing dot stripped, at least two valid DNS labels, no IPv4/IPv6
+     literals, total length at most 253 bytes), and validates `port` (`1..65535`, rejecting `bool`,
+     non-integers, and guest port `80` per `PP-6`), first label length (`<= 63` bytes), and total
+     hostname length (`<= 253` bytes). When `SUBSTRATE_ENV_E2B_HOST_SUFFIX` is unset, `get_host`
+     raises `SandboxException` naming the variable and `integrations/e2b/README.md`.
+   - **The credential for `get_host(port)`.** `get_host` returns only the hostname; reaching it
+     through the port proxy still requires the port-proxy credential (`X-Env-Authorization` /
+     `Authorization` header; existing `v2` port capabilities from `MintPortCapability` are
+     restricted to WebSocket upgrades per `PP-9`).
+   - **Signature design for `download_url` and `upload_url`.** E2B's `download_url(path, ...)` and
+     `upload_url(path, ...)` return self-authenticating HTTPS URLs targeting envd's `/files`
+     endpoint (`port 49983`, `GET` for download and `POST` for upload — multipart in `e2b` 2.67+)
+     that a caller without the API bearer token (e.g., `curl`, a browser, or a worker download) can
+     use until expiry. Because envd runs without an access token (`D-3`), the signature cannot be an
+     envd HMAC token, and embedding the caller's bearer token in a URL would leak full atespace
+     credentials into logs, referrers, and browser history. Existing `v2` port capabilities
+     (`MintPortCapability`, `CA-60` to `CA-78`, `PP-9`) are WebSocket-upgrade only, so file-transfer
+     URLs require a new file-scoped capability type rather than reusing WebSocket capabilities
+     as-is:
+     1. A future RPC (or file-scoped capability extension) mints an HMAC-signed token bound to
+        `(scope="file", atespace, env_id, port=49983, path, method in {GET, POST}, user, principal, exp)`
+        with a bounded TTL (matching `use_signature_expiration` capped by server policy).
+     2. `download_url` / `upload_url` build
+        `https://49983-<sandbox_id>[.<atespace>].<host_suffix>/files?path=<path>&username=<user>&signature=<cap>`
+        (carrying the file-scoped capability in a query parameter stripped by the port proxy before
+        forwarding).
+     3. `internal/portproxy` verifies the capability scope (`file`, rejecting WebSocket capabilities
+        on HTTP file routes and file capabilities on WebSocket routes), HMAC signature, expiry,
+        `(atespace, env_id, port=49983)`, HTTP method (`GET` for download, `POST` for upload),
+        signed `user`, and normalized `path`, strips the capability parameter, and forwards the
+        request to envd on port 49983.
+     4. Revocation follows key/token rotation and expiry; envd remains tokenless (`D-3`), and the
+        caller's API bearer token never appears in any URL.
+     5. Until that server-side file-scoped capability and proxy verification land, `download_url`
+        and `upload_url` remain refused by default (`E2B-24`, `E2B-33`).
 
-Order: follow-ups 1, 2 and 3 (`get_host`) can start now, because their server parts are merged. One
-class pull request can carry follow-ups 1 and 2 (pull request 4 of environment-metadata.md) or land
-them separately.
+Order: follow-up 2 is met (#162), follow-up 1 step 1 is met (#185; `E2B-65` open), and follow-up 3
+implements `get_host(port)` plus the file-URL design above (issue #76; `download_url`/`upload_url`
+implementation remains open pending server-side file-scoped capabilities).
 
 ### 6.2 Network arguments on egress policies
 
