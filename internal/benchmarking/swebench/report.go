@@ -412,6 +412,7 @@ type Report struct {
 	inferredCacheHits   int
 	inferredCacheMisses int
 	snapshotWakes       int
+	nonSnapshotWakes    int
 	stepActiveCounts    map[int]int
 	stepCreatedCounts   map[int]int
 	stepReusedCounts    map[int]int
@@ -1133,6 +1134,8 @@ func (b *Builder) Add(e Event) {
 	case EventWake:
 		if e.Phase == PhaseSnapshotWake {
 			b.rep.snapshotWakes++
+		} else {
+			b.rep.nonSnapshotWakes++
 		}
 		if e.OK {
 			b.wakes[e.Step] = append(b.wakes[e.Step], e.DurMS)
@@ -1683,7 +1686,11 @@ func inferLifecyclePolicy(rep *Report, existing *schema.SandboxLifecyclePolicy) 
 			pol.PrewarmAtStart = true
 		}
 		hasWarming := pm != "ephemeral" || rep.Reused > 0 || rep.StandingPoolSize > 0 || rep.PausedSandboxes > 0 || pol.IdleAutoParkEnabled
-		if st, ok := rep.StatFor(EventWake, ""); ok && st.Count > rep.snapshotWakes {
+		// ApplyMetricsPrimaryWithTraceFallback can replace EventWake with a
+		// Prometheus stat (Source: "prom"), so check nonSnapshotWakes whenever
+		// the event stream recorded snapshot wakes instead of comparing
+		// st.Count against snapshotWakes.
+		if st, ok := rep.StatFor(EventWake, ""); ok && st.Count > 0 && (rep.snapshotWakes == 0 || rep.nonSnapshotWakes > 0) {
 			hasWarming = true
 			if pol.PerStepWarming == "" || pol.PerStepWarming == "none" {
 				pol.PerStepWarming = "wake_on_demand"

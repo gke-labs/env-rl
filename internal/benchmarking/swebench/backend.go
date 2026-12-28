@@ -630,6 +630,7 @@ func (b *EnvBackend) DeleteSnapshot(ctx context.Context, snapshotID string) erro
 		lastNotFound error
 	)
 	err := b.deletes.do(ctx, func(ctx context.Context) error {
+		lastNotFound = nil
 		derr := b.client.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{
 			Id:       snapshotID,
 			Atespace: b.atespace,

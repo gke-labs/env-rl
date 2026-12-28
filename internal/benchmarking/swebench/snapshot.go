@@ -254,11 +254,12 @@ func (s *snapshotCache) ownedSnapshots() []ownedSnapshot {
 	return slices.Clone(s.owned)
 }
 
-// snapshotOutcomeUnknown reports whether a CreateSnapshot error leaves it
-// unknown whether the server stored the snapshot. Outright refusals (including
-// AlreadyExists, InvalidArgument, NotFound, FailedPrecondition,
-// PermissionDenied, ResourceExhausted, and Unimplemented) return false so
-// teardown never deletes a snapshot this attempt did not create.
+// snapshotOutcomeUnknown reports whether a CreateSnapshot or DeleteSnapshot
+// error leaves it unknown whether the server completed the change. Outright
+// refusals (including AlreadyExists, InvalidArgument, NotFound,
+// FailedPrecondition, PermissionDenied, ResourceExhausted, and Unimplemented)
+// return false so teardown never deletes a snapshot this attempt did not
+// create and DeleteSnapshot preserves a later NotFound.
 func snapshotOutcomeUnknown(err error) bool {
 	if err == nil || isNotFound(err) ||
 		errors.Is(err, env.ErrInvalidArgument) ||

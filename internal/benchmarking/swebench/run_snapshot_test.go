@@ -758,6 +758,53 @@ steps:
 		})
 	})
 
+	t.Run("PaceStartToStart subtracts only prior step duration across CreateSnapshot", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			paced := mustParseSnapshotTraj(t, `
+name: paced-snap
+pace_start_to_start: true
+setup:
+  - name: s1
+    run: "setup-1"
+steps:
+  - name: w1
+    think: 100ms
+    run: "work-1"
+    reward: true
+`)
+			f := newSnapshotFake()
+			var s1Start, w1Start time.Time
+			f.onRunHook = func(_ context.Context, _, cmd string, _ bool) (Result, bool, error) {
+				switch cmd {
+				case "setup-1":
+					s1Start = time.Now()
+					time.Sleep(10 * time.Millisecond)
+				case "work-1":
+					w1Start = time.Now()
+				}
+				return Result{Stdout: "ok"}, true, nil
+			}
+			f.onCreateSnapHook = func(context.Context, string, string) error {
+				time.Sleep(80 * time.Millisecond)
+				return nil
+			}
+			var out bytes.Buffer
+			cfg := baseConfig(t, f, &out)
+			cfg.Trajectory = paced
+			cfg.Mode, cfg.Park, cfg.SnapshotAfterSetup = ModeSteps, ParkDelete, true
+			cfg.Instances, cfg.Rollouts, cfg.Steps, cfg.Width = instances(1), 1, 1, 1
+
+			sum, err := Run(context.Background(), cfg)
+			if err != nil || sum.Tasks != 1 || sum.Failed != 0 {
+				t.Fatalf("Run = (%+v, %v), want 1 task, 0 failed", sum, err)
+			}
+			// 10ms Setup[0] + 80ms CreateSnapshot + (100ms - 10ms) think = 180ms.
+			if got := w1Start.Sub(s1Start); got != 180*time.Millisecond {
+				t.Errorf("s1->w1 = %v, want 180ms", got)
+			}
+		})
+	})
+
 	t.Run("CreateSnapshot respects CreateTimeout", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			f := newSnapshotFake()
@@ -1351,11 +1398,11 @@ type snapshotAPITestEnv struct {
 	router   *fakerouter.Router
 	guestSrv *grpc.Server
 
-	mu           sync.Mutex
-	failDelCodes []codes.Code
-	createEnvs   []recordedCreateEnv
-	createSnaps  []recordedCreateSnap
-	deleteSnap   []recordedDeleteSnap
+	mu          sync.Mutex
+	failDelErrs []error
+	createEnvs  []recordedCreateEnv
+	createSnaps []recordedCreateSnap
+	deleteSnap  []recordedDeleteSnap
 }
 
 func newSnapshotAPITestEnv(t *testing.T, atespace string) *snapshotAPITestEnv {
@@ -1451,14 +1498,14 @@ func newSnapshotAPITestEnv(t *testing.T, atespace string) *snapshotAPITestEnv {
 				atespace: r.GetAtespace(),
 				force:    r.GetForce(),
 			})
-			var inject codes.Code
-			if len(te.failDelCodes) > 0 {
-				inject = te.failDelCodes[0]
-				te.failDelCodes = te.failDelCodes[1:]
+			var inject error
+			if len(te.failDelErrs) > 0 {
+				inject = te.failDelErrs[0]
+				te.failDelErrs = te.failDelErrs[1:]
 			}
 			te.mu.Unlock()
-			if inject != codes.OK {
-				return nil, status.Errorf(inject, "injected delete snapshot error")
+			if inject != nil {
+				return nil, inject
 			}
 		}
 		return handler(ctx, req)
@@ -1612,6 +1659,10 @@ steps:
 	if err := b.CreateSnapshot(ctx, "direct-src", directSnap); err != nil {
 		t.Fatalf("CreateSnapshot: %v", err)
 	}
+	const directSnap2 = "snap-direct-2"
+	if err := b.CreateSnapshot(ctx, "direct-src", directSnap2); err != nil {
+		t.Fatalf("CreateSnapshot %s: %v", directSnap2, err)
+	}
 	child, err := b.CreateFromSnapshot(ctx, "direct-child", directSnap, img)
 	if err != nil {
 		t.Fatalf("CreateFromSnapshot: %v", err)
@@ -1641,7 +1692,7 @@ steps:
 		t.Fatalf("Delete direct-child: %v", err)
 	}
 	te.mu.Lock()
-	te.failDelCodes = []codes.Code{codes.ResourceExhausted}
+	te.failDelErrs = []error{status.Error(codes.ResourceExhausted, "rate limited")}
 	te.mu.Unlock()
 	if err := b.DeleteSnapshot(ctx, directSnap); err != nil {
 		t.Fatalf("DeleteSnapshot after borrower delete: %v", err)
@@ -1654,6 +1705,22 @@ steps:
 	}
 	if err := b.DeleteSnapshot(ctx, directSnap); !isNotFound(err) {
 		t.Errorf("second DeleteSnapshot = %v, want NotFound", err)
+	}
+
+	// A retried NotFound carrying a rate-limit marker followed by a successful
+	// delete must return nil rather than the stale NotFound from attempt 0.
+	te.mu.Lock()
+	te.failDelErrs = []error{status.Error(codes.NotFound, "googleapi: Error 429: rateLimitExceeded")}
+	beforeNF429 := len(te.deleteSnap)
+	te.mu.Unlock()
+	if err := b.DeleteSnapshot(ctx, directSnap2); err != nil {
+		t.Fatalf("DeleteSnapshot after retried NotFound 429 = %v, want nil", err)
+	}
+	te.mu.Lock()
+	nf429Calls := len(te.deleteSnap) - beforeNF429
+	te.mu.Unlock()
+	if nf429Calls != 2 {
+		t.Errorf("DeleteSnapshot calls after retried NotFound 429 = %d, want 2", nf429Calls)
 	}
 
 	// Cut-off CreateTag that stored a tag is deleted during Run teardown.
@@ -1705,7 +1772,10 @@ steps:
 			te.router.Register(EnvID(tc.runID, inst.InstanceID, 0), te.guestSrv)
 			te.control.FailCreateTags(1, codes.Unavailable, false)
 			te.mu.Lock()
-			te.failDelCodes = slices.Clone(tc.inject)
+			te.failDelErrs = nil
+			for _, code := range tc.inject {
+				te.failDelErrs = append(te.failDelErrs, status.Errorf(code, "injected delete snapshot error"))
+			}
 			delBefore := len(te.deleteSnap)
 			te.mu.Unlock()
 
@@ -2676,6 +2746,42 @@ func TestSL40SnapshotEventsReportValidateCompare(t *testing.T) {
 		}
 		if st, ok := suspSnap.StatFor(EventWake, ""); !ok || st.Count != 8 {
 			t.Errorf("suspend 2-step wake stat = (%+v, %v), want count=8 (2 leader + 6 cross-step)", st, ok)
+		}
+
+		// Prometheus-replaced EventWake stats must not be compared against
+		// snapshotWakes in either direction.
+		attachPromWake := func(evs []Event, metric string, count float64) *Report {
+			t.Helper()
+			rep := Build(evs)
+			prom := makePromBuckets(metric, map[string]string{"status": "ok"}, map[string]float64{"1.0": count, "+Inf": count})
+			rep.AttachClusterTelemetry(
+				&schema.SystemDescription{SchemaVersion: schema.SchemaVersion},
+				&schema.Measurements{PromMetrics: prom},
+			)
+			st, ok := rep.StatFor(EventWake, "")
+			if !ok || st.Source != "prom" || st.Count != int(count) {
+				t.Fatalf("wake stat = (%+v, %v), want prom count=%d", st, ok, int(count))
+			}
+			return rep
+		}
+		// 1 snapshot_wake, 0 cross-step wakes, prom count 2 -> stays "none".
+		delOneEvs, _ := runShape("lc-prom-del", ParkDelete, true, 1, 1, 1, 1, nil)
+		if rep := attachPromWake(delOneEvs, "ate_env_api_wake_wait_seconds", 2); rep.LifecyclePolicy.PerStepWarming != "none" {
+			t.Errorf("delete 1-step with prom wake count 2: policy = %+v, want PerStepWarming=none", rep.LifecyclePolicy)
+		}
+		// 2 snapshot_wakes, 1 cross-step wake (leader 0 fails step 1 work),
+		// prom count 1 (<= snapshotWakes) -> stays "wake_on_demand".
+		leader0 := EnvID("lc-prom-susp", instances(2)[0].InstanceID, 0)
+		suspOneEvs, _ := runShape("lc-prom-susp", ParkSuspend, true, 2, 1, 2, 2, func(ff *snapshotFake) {
+			ff.onRunHook = func(_ context.Context, id, cmd string, _ bool) (Result, bool, error) {
+				if id == leader0 && cmd == "work-cmd" {
+					return Result{}, true, status.Error(codes.InvalidArgument, "leader 0 failed")
+				}
+				return Result{}, false, nil
+			}
+		})
+		if rep := attachPromWake(suspOneEvs, "ate_env_client_warm_claim_seconds", 1); rep.LifecyclePolicy.PerStepWarming != "wake_on_demand" {
+			t.Errorf("suspend 2-step with prom wake count 1: policy = %+v, want PerStepWarming=wake_on_demand", rep.LifecyclePolicy)
 		}
 	})
 }
