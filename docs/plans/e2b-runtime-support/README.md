@@ -280,7 +280,7 @@ against `main` at `34fe0a9b` (with follow-up 1 updated for #185 and follow-up 3 
 | ------------------------------ | ---------------------------------------- | -------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
 | 1. Time to live                | `timeout`, `set_timeout`                 | #28, #75 | E2B-31    | Merged (#36, [6183240](https://github.com/gke-labs/env-rl/commit/6183240c51344569c1e34043a098ee3ed845b5e5); decisions `EM-D`, `EM-G`, `EM-H`, `EM-I` and criteria `EM-15`, `EM-16` in #34, [ba690c9](https://github.com/gke-labs/env-rl/commit/ba690c92a11304a542b72626570f2eefc785dd1a); store in [0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)): `time_to_live` on create, `Environment.expire_time`, `SetEnvironmentTimeToLive`, `GetServerInfo` TTL capability and the deadline sweep ([environment-metadata.md](../ate-env-api/environment-metadata.md)). | Step 1 met (#185, E2B-51 to E2B-64, E2B-83); E2B-65 open |
 | 2. Labels and the list         | `metadata`, `Sandbox.list`               | #29      | E2B-32    | Merged: `ListEnvironments` and `Environment.create_time` ([469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e), criteria `AE-6` to `AE-10`), the store ([0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)), and `labels` / `label_selector` (#144, pull request 2 of [environment-metadata.md](../ate-env-api/environment-metadata.md), criteria `EM-1`, `EM-3` to `EM-5`, `EM-8`).                                                                                                                                       | Met (#162, group M, E2B-66 to E2B-82)                    |
-| 3. Hostnames and the file URLs | `get_host`, `download_url`, `upload_url` | #30, #76 | E2B-33    | The hostname form of the port proxy is merged ([cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a), criteria `PP-4` to `PP-13`): `--port-proxy-host-suffix`, with the caller token as its credential.                                                                                                                                                                                                                                                                                                                                                                | `get_host` and URL design (issue #76); file URLs open    |
+| 3. Hostnames and the file URLs | `get_host`, `download_url`, `upload_url` | #76      | E2B-33    | The hostname form of the port proxy is merged ([cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a), criteria `PP-4` to `PP-13`): `--port-proxy-host-suffix`, with the caller token as its credential.                                                                                                                                                                                                                                                                                                                                                                | `get_host` and draft URL design (#371); file URLs open   |
 
 What each class part does, and what it waits for:
 
@@ -329,36 +329,60 @@ What each class part does, and what it waits for:
      non-integers, and guest port `80` per `PP-6`), first label length (`<= 63` bytes), and total
      hostname length (`<= 253` bytes). When `SUBSTRATE_ENV_E2B_HOST_SUFFIX` is unset, `get_host`
      raises `SandboxException` naming the variable and `integrations/e2b/README.md`.
-   - **The credential for `get_host(port)`.** `get_host` returns only the hostname; reaching it
-     through the port proxy still requires the port-proxy credential (`X-Env-Authorization` /
-     `Authorization` header; existing `v2` port capabilities from `MintPortCapability` are
-     restricted to WebSocket upgrades per `PP-9`).
-   - **Signature design for `download_url` and `upload_url`.** E2B's `download_url(path, ...)` and
-     `upload_url(path, ...)` return self-authenticating HTTPS URLs targeting envd's `/files`
+   - **The credential for `get_host(port)`.** `get_host` formats the hostname locally (no server
+     call and no client-side `PP-13` check); reaching it through the port proxy still requires the
+     proxy's caller credential (unless `--insecure-no-auth` is set): `X-Env-Authorization` or
+     `Authorization` for token/OIDC auth, or an mTLS client certificate (`PP-9`, `CA-14`; with a
+     client certificate the proxy refuses `X-Env-Authorization` and forwards `Authorization` except
+     the static token, `CA-13`). Existing `v1` and `v2` port capabilities (`MintPortCapability`
+     mints `v2`, `CA-60` to `CA-78`) are restricted to WebSocket upgrades per `PP-9`.
+   - **Draft signature design for `download_url` and `upload_url`.** E2B's `download_url(path, ...)`
+     and `upload_url(path, ...)` return self-authenticating HTTPS URLs targeting envd's `/files`
      endpoint (`port 49983`, `GET` for download and `POST` for upload — multipart in `e2b` 2.67+)
      that a caller without the API bearer token (e.g., `curl`, a browser, or a worker download) can
-     use until expiry. Because envd runs without an access token (`D-3`), the signature cannot be an
-     envd HMAC token, and embedding the caller's bearer token in a URL would leak full atespace
-     credentials into logs, referrers, and browser history. Existing `v2` port capabilities
-     (`MintPortCapability`, `CA-60` to `CA-78`, `PP-9`) are WebSocket-upgrade only, so file-transfer
-     URLs require a new file-scoped capability type rather than reusing WebSocket capabilities
-     as-is:
-     1. A future RPC (or file-scoped capability extension) mints an HMAC-signed token bound to
-        `(scope="file", atespace, env_id, port=49983, path, method in {GET, POST}, user, principal, exp)`
-        with a bounded TTL (matching `use_signature_expiration` capped by server policy).
-     2. `download_url` / `upload_url` build
-        `https://49983-<sandbox_id>[.<atespace>].<host_suffix>/files?path=<path>&username=<user>&signature=<cap>`
-        (carrying the file-scoped capability in a query parameter stripped by the port proxy before
-        forwarding).
-     3. `internal/portproxy` verifies the capability scope (`file`, rejecting WebSocket capabilities
-        on HTTP file routes and file capabilities on WebSocket routes), HMAC signature, expiry,
-        `(atespace, env_id, port=49983)`, HTTP method (`GET` for download, `POST` for upload),
-        signed `user`, and normalized `path`, strips the capability parameter, and forwards the
-        request to envd on port 49983.
-     4. Revocation follows key/token rotation and expiry; envd remains tokenless (`D-3`), and the
-        caller's API bearer token never appears in any URL.
-     5. Until that server-side file-scoped capability and proxy verification land, `download_url`
-        and `upload_url` remain refused by default (`E2B-24`, `E2B-33`).
+     use until expiry. Upstream E2B computes a plain `SHA-256` signature
+     (`e2b/sandbox/signature.py`) over envd's access token; because envd runs tokenless here
+     (`D-3`), there is no envd token, and embedding the caller's bearer token in a URL would leak
+     full atespace credentials into logs, referrers, and browser history. Existing `v1` and `v2`
+     port capabilities (`MintPortCapability` mints `v2`, `CA-60` to `CA-78`, `PP-9`) are
+     WebSocket-upgrade only, so file-transfer URLs require a new file-scoped capability type rather
+     than reusing WebSocket capabilities as-is:
+     1. **Minting and synchronous SDK constraint.** Both `e2b.Sandbox.download_url` / `upload_url`
+        and `e2b.AsyncSandbox.download_url` / `upload_url` are synchronous and return `str`, so an
+        implementation on `AsyncSandbox` cannot `await` a mint RPC on the loop-bound gRPC client
+        (`_core.py`, `sandbox_async.py`). Because `path`, `method`, and `user` are only known at
+        call time, the implementation must issue the mint RPC synchronously via a dedicated sync
+        channel or background `LoopRunner` thread without re-entering the caller's event loop (exact
+        SDK transport plumbing deferred to the implementation PR).
+     2. **Capability payload and framing.** A future RPC (or file-scoped capability extension) mints
+        an HMAC-signed token using length-prefixed framing (not `\n`-delimited like `v2`, because
+        `path` or `user` may contain `\n`) bound to
+        `(scope="file", key_id, token_binding, atespace, env_id, port=49983, path, method in {GET, POST}, user, principal, exp)`
+        with a bounded TTL (defining a server-capped default TTL when `use_signature_expiration` is
+        `None`).
+     3. **URL format.** `download_url` / `upload_url` build
+        `https://49983-<sandbox_id>[.<atespace>].<host_suffix>/files?path=<path>&signature=<cap>`
+        (including `&username=<user>` only when `user` is not `None`, matching `e2b` for
+        `envd >= 0.4.0`).
+     4. **Port-proxy verification.** `internal/portproxy` verifies the capability scope (`file`,
+        rejecting WebSocket capabilities on HTTP file routes and file capabilities on WebSocket
+        routes), HMAC signature under `key_id`, expiry, `token_binding` for static/bearer tokens
+        (`CA-66`, `CA-78`; token rotation does not revoke `mtls:` or `oidc:` capabilities per
+        `CA-78`), that `principal` still authenticates (`CA-70`, `CA-71`) and is authorized for
+        `(atespace, env_id)` on each use (`CA-63`), exact request path `/files` (never `/init` or
+        other routes), absence of `Upgrade` headers, absence of duplicate `path`, `username`, or
+        `signature` query parameters, HTTP method (`GET` for download, `POST` for upload), signed
+        `user`, and normalized `path`; then strips `signature` and forwards to envd on port 49983.
+     5. **Contract and threat-model updates required before implementation.** Accepting and
+        stripping a `signature` query parameter changes `PP-2` (which currently promises
+        byte-preserving query forwarding) and `docs/security/threat-model.md` (which states the port
+        proxy accepts no query credential), requires `CA-77` log/span redaction for query
+        capabilities (noting query strings still reach ingress logs and referrers until expiry), and
+        cross-origin browser `POST` uploads still receive `403` under `PP-10` unless
+        `--port-proxy-trusted-origins` lists the origin.
+     6. **Current state.** EnvD remains tokenless (`D-3`), the caller's API bearer token never
+        appears in any URL, and `download_url` and `upload_url` remain refused by default (`E2B-24`,
+        `E2B-33`) until the server-side file-scoped capability and proxy checks land.
 
 Order: follow-up 2 is met (#162), follow-up 1 step 1 is met (#185; `E2B-65` open), and follow-up 3
 implements `get_host(port)` plus the file-URL design above (issue #76; `download_url`/`upload_url`

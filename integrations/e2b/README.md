@@ -154,14 +154,20 @@ one address: a path, a query or a user in it is an error, and only `https` has a
   - **`get_info().end_at`:** `end_at` is `datetime.max` in UTC for a sandbox without a deadline;
     converting it to a time zone east of UTC raises `OverflowError`, and `get_info` can show the
     earlier `end_at` right after a write because reads use the informer (`EM-D`).
-- **`get_host(port)` and file URLs.** `get_host(port)` requires `SUBSTRATE_ENV_E2B_HOST_SUFFIX`
-  matching `ate-env-api --port-proxy-host-suffix` (at least two valid ASCII DNS labels, no IP
-  literals). When unset, `get_host` raises `SandboxException`. Port `80` (reserved for the guest
-  daemon, `PP-6`), non-integers, booleans, ports outside `1..65535`, first labels over 63 bytes,
-  and hostnames over 253 bytes raise `InvalidArgumentException`. Reaching the returned host through
-  the port proxy still requires the port-proxy credential header (`X-Env-Authorization` or
-  `Authorization`; existing `v2` port capabilities are restricted to WebSocket upgrades per
-  `PP-9`). `download_url` and `upload_url` stay refused until file-scoped capabilities land (see
+- **`get_host(port)` and file URLs.** `get_host(port)` formats the port-proxy hostname locally (no
+  server RPC and no client-side `PP-13` overlap check against `SUBSTRATE_ENV_API`). It requires
+  `SUBSTRATE_ENV_E2B_HOST_SUFFIX` matching `ate-env-api --port-proxy-host-suffix` (at least two
+  valid ASCII DNS labels, no IP literals; validated eagerly in `Settings.from_env` on any call),
+  and the operator must provide wildcard DNS and TLS for that suffix. When unset, `get_host` raises
+  `SandboxException`. Port `80` (reserved for the guest daemon, `PP-6`), non-integers, booleans,
+  ports outside `1..65535`, uppercase or invalid `sandbox_id`/`atespace`, first labels over 63
+  bytes, and hostnames over 253 bytes raise `InvalidArgumentException`. Reaching the returned host
+  through the port proxy still requires the proxy's caller credential (unless the server runs with
+  `--insecure-no-auth`): `X-Env-Authorization` or `Authorization` for token/OIDC auth, or an mTLS
+  client certificate (`PP-9`, `CA-14`; with a client certificate, the proxy refuses
+  `X-Env-Authorization` and forwards `Authorization` to the daemon except the static token,
+  `CA-13`). Existing `v1`/`v2` port capabilities are restricted to WebSocket upgrades per `PP-9`.
+  `download_url` and `upload_url` stay refused until file-scoped capabilities land (draft design in
   [docs/plans/e2b-runtime-support/README.md](../../docs/plans/e2b-runtime-support/README.md#61-follow-ups)).
 - **No envd access token.** envd accepts each caller that the port proxy lets through: the caller
   token of `ate-env-api` is the guard.
@@ -377,9 +383,9 @@ The classes override public names of the SDK only, and refuse by default. Each r
 - Accepted: `template`, `timeout`, `metadata`, `envs`, `logger`, and the mapped shapes of
   `allow_internet_access` and `network` of `create`; `query` (`metadata` and `state`), `limit` and
   `next_token` of `list`; the mapped shapes of `update_network`; `timeout` and `logger` of
-  `connect`; `timeout` of `set_timeout`; `keep_memory=True` and `mode="full"` of `pause`; and the
-  options `request_timeout`, `sandbox_url`, `http_version`, `debug=False`, `api_key` and
-  `validate_api_key`.
+  `connect`; `timeout` of `set_timeout`; `port` of `get_host`; `keep_memory=True` and `mode="full"`
+  of `pause`; and the options `request_timeout`, `sandbox_url`, `http_version`, `debug=False`,
+  `api_key` and `validate_api_key`.
 
 `e2b` is held to `>=2.65,<3`. A newer 2.x cannot widen what the classes do: a new method or a new
 argument is refused, and the SDK object holds no API key and an API address that does not resolve

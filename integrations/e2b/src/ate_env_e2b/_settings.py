@@ -252,7 +252,7 @@ class Settings:
             raise InvalidArgumentException(
                 f"get_host: sandbox_id {env_id!r} is not a valid ASCII DNS label; see {DOC}"
             )
-        env_label = env_id.lower()
+        env_label = str.__str__(env_id)
         if not _DNS_LABEL.fullmatch(env_label):
             raise InvalidArgumentException(
                 f"get_host: sandbox_id {env_id!r} is not a valid DNS label; see {DOC}"
@@ -262,14 +262,19 @@ class Settings:
             raise InvalidArgumentException(
                 f"get_host: label {first_label!r} exceeds {_MAX_DNS_LABEL} bytes (PP-6); see {DOC}"
             )
-        if self.atespace == DEFAULT_ATESPACE:
+        if not isinstance(self.atespace, str) or not self.atespace.isascii():
+            raise InvalidArgumentException(
+                f"get_host: atespace {self.atespace!r} is not a valid ASCII DNS label; see {DOC}"
+            )
+        atespace = str.__str__(self.atespace)
+        if not _DNS_LABEL.fullmatch(atespace):
+            raise InvalidArgumentException(
+                f"get_host: atespace {self.atespace!r} is not a valid DNS label; see {DOC}"
+            )
+        if atespace == DEFAULT_ATESPACE:
             host = f"{first_label}.{self.host_suffix}"
         else:
-            if not self.atespace.isascii() or not _DNS_LABEL.fullmatch(self.atespace.lower()):
-                raise InvalidArgumentException(
-                    f"get_host: atespace {self.atespace!r} is not a valid DNS label; see {DOC}"
-                )
-            host = f"{first_label}.{self.atespace.lower()}.{self.host_suffix}"
+            host = f"{first_label}.{atespace}.{self.host_suffix}"
         if len(host) > _MAX_DNS_NAME:
             raise InvalidArgumentException(
                 f"get_host: hostname {host!r} exceeds {_MAX_DNS_NAME} bytes; see {DOC}"
@@ -343,6 +348,10 @@ def _parse_internet_access(raw: str) -> bool:
 
 def _parse_host_suffix(raw: str) -> str | None:
     """Validates and normalizes SUBSTRATE_ENV_E2B_HOST_SUFFIX (matching NormalizeHostSuffix)."""
+    if any(0x1C <= ord(ch) <= 0x1F for ch in raw):
+        raise InvalidArgumentException(
+            f"{ENV_HOST_SUFFIX}={raw!r}: host suffix contains control characters; see {DOC}"
+        )
     trimmed = raw.strip()
     if not trimmed:
         return None

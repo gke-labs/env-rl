@@ -1311,7 +1311,7 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   labels or more: `com` is refused. Use a domain that serves nothing else: the ports of all
   environments are one site for a browser's cookies, and `ate-env-api` does not start when the
   domain covers `localhost`, a name of its Service or a name in `--allowed-hosts`, or when the port
-  proxy is off (`--atenet-connect` empty). `ate_env_e2b.Sandbox.get_host` does not use the form yet.
+  proxy is off (`--atenet-connect` empty).
 - Python client: `teardown(verify=True)` on both fleets returns a `TeardownReport`: the environments
   that the reap targeted (the ones the fleet created, warm-pool ones included) and that still exist,
   with counts per status. It reads them with `ListEnvironments`, or with `GetEnvironment` per id on

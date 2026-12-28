@@ -241,6 +241,14 @@ def _is_running(cls: type, sandbox: Any, args: tuple, kwargs: dict[str, Any]) ->
     return _core.is_running(*_target(sandbox, bind(sdk_base(cls), "is_running", args, kwargs)))
 
 
+def _get_host(cls: type, sandbox: Any, args: tuple, kwargs: dict[str, Any]) -> str:
+    if sandbox is None:
+        raise TypeError("get_host() is a method of a sandbox object")
+    values = bind(sdk_base(cls), "get_host", args, kwargs)
+    state = getattr(sandbox, "_ate", None) or _State(Settings.from_env(), None)
+    return state.settings.host_for_port(sandbox.sandbox_id, values["port"])
+
+
 METHODS: dict[str, Callable[..., Awaitable[Any]]] = {
     "connect": connect,
     "set_timeout": set_timeout,
@@ -392,13 +400,7 @@ def install(run: Callable[[Awaitable[Any]], Any]) -> Callable[[type], type]:
         list_.__name__, list_.__doc__ = "list", base.list.__doc__
         cls.list = classmethod(list_)
 
-        def get_host_(self: Any, *args: Any, **kwargs: Any) -> str:
-            values = bind(sdk_base(type(self)), "get_host", args, kwargs)
-            state = getattr(self, "_ate", None) or _State(Settings.from_env(), None)
-            return state.settings.host_for_port(self.sandbox_id, values["port"])
-
-        get_host_.__name__, get_host_.__doc__ = "get_host", base.get_host.__doc__
-        cls.get_host = get_host_
+        cls.get_host = dual("get_host", _get_host, lambda v: v)
 
         for name, method in METHODS.items():
             setattr(cls, name, dual(name, method, run))
