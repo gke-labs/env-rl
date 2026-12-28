@@ -1611,6 +1611,72 @@ func TestSN16SnapshotSweepRereadsAPIServerAndHandlesStaleUID(t *testing.T) {
 		})
 	})
 
+	t.Run("prepare_keeps_newer_uid_record_on_not_found_and_mismatch", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			ctrl := fakecontrol.New()
+			hook := &snapSweepHookClient{ControlClient: ctrl.Client()}
+			kube := fake.NewSimpleClientset()
+			likeTheAPIServer(kube)
+			events := watch.NewFakeWithChanSize(20, false)
+			kube.PrependWatchReactor("configmaps", func(k8stesting.Action) (bool, watch.Interface, error) {
+				return true, events, nil
+			})
+			store := runSnapStore(bt, kube)
+			srv := apiservice.New(ate.NewControlClient(hook), "127.0.0.1:1", "")
+			srv.SnapshotStore = store
+			bt.Cleanup(srv.Close)
+			ctx := bt.Context()
+
+			const completed = ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
+			t0 := time.Now().UTC()
+			for _, id := range []string{"gone-recreated", "mismatch-recreated"} {
+				if err := store.Put(ctx, snapstore.Record{
+					Atespace: snapTestNS, ID: id, UID: "uid-1",
+					Origin: snapstore.OriginUser, DeletingSince: t0,
+				}); err != nil {
+					bt.Fatal(err)
+				}
+				events.Add(trackerCM(kube, snapstore.ObjectName(snapTestNS, id)))
+			}
+			synctest.Wait()
+
+			// Replace both records with a newer due uid-3 on the API server
+			// while the informer still holds uid-1.
+			for _, id := range []string{"gone-recreated", "mismatch-recreated"} {
+				seen, ok, err := store.Get(snapTestNS, id)
+				if err != nil || !ok || seen.UID != "uid-1" {
+					bt.Fatalf("Get(%q) = (%+v, %v, %v), want uid-1", id, seen, ok, err)
+				}
+				if err := store.Replace(ctx, snapstore.Record{
+					Atespace: snapTestNS, ID: id, UID: "uid-3",
+					Origin: snapstore.OriginUser, DeletingSince: t0,
+				}, seen); err != nil {
+					bt.Fatal(err)
+				}
+			}
+			// Leave gone-recreated absent (GetTag returns NotFound) and give
+			// mismatch-recreated live uid-2 (neither uid-1 nor uid-3).
+			ctrl.AddTag(makeTag(snapTestNS, "mismatch-recreated", "uid-2", "src", "tmpl-uid-1", completed, "gs://b/m2"))
+
+			time.Sleep(apiservice.DefaultSnapshotDeleteGrace)
+			if n, err := srv.SweepSnapshots(ctx, time.Now()); n != 0 || err != nil {
+				bt.Fatalf("sweep = (%d, %v), want (0, nil)", n, err)
+			}
+			if ctrl.TagDeletes() != 0 || hook.listCount(snapTestNS) != 0 {
+				bt.Fatalf("sweep triggered deletes=%d lists=%d, want 0/0", ctrl.TagDeletes(), hook.listCount(snapTestNS))
+			}
+			if tag := ctrl.Tag(snapTestNS, "mismatch-recreated"); tag.GetMetadata().GetUid() != "uid-2" {
+				bt.Fatalf("mismatch-recreated tag = %v, want uid-2", tag)
+			}
+			for _, id := range []string{"gone-recreated", "mismatch-recreated"} {
+				if cm := trackerCM(kube, snapstore.ObjectName(snapTestNS, id)); cm == nil || cm.Data["uid"] != "uid-3" {
+					bt.Fatalf("%s ConfigMap disturbed: %v", id, cm)
+				}
+			}
+			assertNoGetOrPatch(bt, kube)
+		})
+	})
+
 	t.Run("unsynced_and_corrupt_record", func(t *testing.T) {
 		synctest.Test(t, func(bt *testing.T) {
 			const completed = ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED

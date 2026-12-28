@@ -37,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
+	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -470,22 +471,20 @@ func TestSN8SnapstoreUpdatePreservesUnknownFields(t *testing.T) {
 				"expire_time":      "2027-01-01T00:00:00Z",
 			},
 		}
-		s, client := newTestStore(bt, seed)
+		client := fake.NewSimpleClientset(seed)
+		stampClient(client)
+		// Wrap Update before fake.Clientset, because fake.Clientset calls
+		// action.DeepCopy() before running reactors. Mutating cm here tests
+		// whether Update cloned existing's maps.
+		wrapped := &mutatingUpdateMaps{ConfigMapInterface: client.CoreV1().ConfigMaps(testNamespace)}
+		s := New(wrapped, testNamespace)
+		if err := s.Run(bt.Context(), 5*time.Second); err != nil {
+			bt.Fatal(err)
+		}
 		existing, ok, err := s.Get("team", "pr5")
 		if err != nil || !ok {
 			bt.Fatalf("Get = (%+v, %v, %v)", existing, ok, err)
 		}
-
-		// Mutate the ConfigMap passed to the update reactor to verify Update
-		// cloned existing's maps instead of sharing them.
-		var mutateOnce atomic.Bool
-		client.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
-			if mutateOnce.CompareAndSwap(false, true) {
-				cm := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
-				cm.Annotations["example.com/added"] = "server-side"
-			}
-			return false, nil, nil
-		})
 
 		// Pass a freshly constructed Record (without copying existing's
 		// unexported maps) and clear delete_failures and delete_failure_time.
@@ -499,13 +498,19 @@ func TestSN8SnapstoreUpdatePreservesUnknownFields(t *testing.T) {
 		if err := s.Update(bt.Context(), reset, existing); err != nil {
 			bt.Fatalf("Update: %v", err)
 		}
-		if _, leaked := existing.annotations["example.com/added"]; leaked {
-			bt.Errorf("Update shared existing.annotations map: %v", existing.annotations)
+		if !wrapped.once.Load() {
+			bt.Fatal("Update wrapper did not run")
 		}
-		if len(existing.extraLabels) != 1 || existing.extraLabels["ate-env.dev/snapshot-deadline"] != "true" {
+		if !maps.Equal(existing.annotations, map[string]string{"example.com/note": "keep-me"}) {
+			bt.Errorf("existing.annotations mutated: %v", existing.annotations)
+		}
+		if !maps.Equal(existing.extraLabels, map[string]string{"ate-env.dev/snapshot-deadline": "true"}) {
 			bt.Errorf("existing.extraLabels mutated: %v", existing.extraLabels)
 		}
-		if len(existing.extraData) != 2 {
+		if !maps.Equal(existing.extraData, map[string]string{
+			"labels":      `{"run":"r1"}`,
+			"expire_time": "2027-01-01T00:00:00Z",
+		}) {
 			bt.Errorf("existing.extraData mutated: %v", existing.extraData)
 		}
 
@@ -546,6 +551,9 @@ func TestSN8SnapstoreUpdatePreservesUnknownFields(t *testing.T) {
 		if _, has := replaced.Labels["ate-env.dev/snapshot-deadline"]; has {
 			bt.Errorf("Replace copied old unknown label: %v", replaced.Labels)
 		}
+		if _, has := replaced.Labels["example.com/added"]; has {
+			bt.Errorf("Replace copied old added label: %v", replaced.Labels)
+		}
 		if len(replaced.Annotations) != 0 {
 			bt.Errorf("Replace copied old annotations: %v", replaced.Annotations)
 		}
@@ -555,7 +563,24 @@ func TestSN8SnapstoreUpdatePreservesUnknownFields(t *testing.T) {
 		if _, hasE := replaced.Data["expire_time"]; hasE {
 			bt.Errorf("Replace copied old expire_time data: %v", replaced.Data)
 		}
+		if _, hasA := replaced.Data["added"]; hasA {
+			bt.Errorf("Replace copied old added data: %v", replaced.Data)
+		}
 	})
+}
+
+type mutatingUpdateMaps struct {
+	corev1client.ConfigMapInterface
+	once atomic.Bool
+}
+
+func (m *mutatingUpdateMaps) Update(ctx context.Context, cm *corev1.ConfigMap, opts metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+	if m.once.CompareAndSwap(false, true) {
+		cm.Annotations["example.com/added"] = "server-side"
+		cm.Labels["example.com/added"] = "server-side"
+		cm.Data["added"] = "server-side"
+	}
+	return m.ConfigMapInterface.Update(ctx, cm, opts)
 }
 
 // TestSN8SnapstoreUsesOnlyEnvstoreVerbs checks SN-8: every operation of
