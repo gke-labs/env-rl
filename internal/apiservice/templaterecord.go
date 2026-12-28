@@ -1332,6 +1332,14 @@ func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string, g
 		}
 		return time.Now()
 	}
+	var rLocked bool
+	unlockR := func() {
+		if rLocked {
+			rLocked = false
+			lock.mu.RUnlock()
+		}
+	}
+	defer unlockR()
 	for {
 		if !forceAPIRead {
 			pre, err := s.preLockTemplateCheck(ctx, cfg, atespace, name, "", true, false, deleteDeadline, waitOrigin)
@@ -1360,10 +1368,11 @@ func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string, g
 				continue
 			}
 		}
+		rLocked = true
 		preRec := snapshotRecord(cfg, atespace, name)
 		tmpl, err := s.client.GetActorTemplate(ctx, atespace, name)
 		if err != nil {
-			lock.mu.RUnlock()
+			unlockR()
 			if errors.Is(err, ate.ErrNotFound) {
 				if guardCrossReplica {
 					waited, nextDL, werr := s.waitOrGoneOnDirectNotFound(ctx, atespace, name, deleteDeadline, &cfg, waitOrigin)
@@ -1381,7 +1390,7 @@ func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string, g
 			return nil, time.Time{}, time.Time{}, toGRPCError(err)
 		}
 		if templateDeleting(tmpl) {
-			lock.mu.RUnlock()
+			unlockR()
 			seen = snapshotMark(cfg, atespace, name, cfg.now())
 			deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
 			seen, err = s.waitForTemplateDeletingGC(ctx, cfg, atespace, name, tmpl.GetMetadata().GetUid(), forceAPIRead, seen, deleteDeadline)
@@ -1398,19 +1407,19 @@ func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string, g
 		if guardCrossReplica && s.Store != nil && templateCanFailGolden(tmpl) {
 			tmplUID := tmpl.GetMetadata().GetUid()
 			if tmplUID != "" && informerMarksFailed(cfg, atespace, name, tmplUID) {
-				lock.mu.RUnlock()
+				unlockR()
 				return nil, time.Time{}, time.Time{}, errTemplateGCFailed(atespace, name)
 			}
-			rg, rDL, wait, rerr := s.acquireCrossReplicaReader(ctx, lock, atespace, name, tmplUID)
+			rg, rDL, wait, rerr := s.acquireCrossReplicaReaderUnwind(ctx, lock, atespace, name, tmplUID, unlockR)
 			if rerr != nil {
-				lock.mu.RUnlock()
+				unlockR()
 				if rg != nil {
 					rg()
 				}
 				return nil, time.Time{}, time.Time{}, rerr
 			}
 			if wait {
-				lock.mu.RUnlock()
+				unlockR()
 				if rg != nil {
 					rg()
 				}
@@ -1426,14 +1435,14 @@ func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string, g
 		}
 		res, err := s.recordTemplateUse(ctx, cfg, atespace, name, tmpl, preRec, forceAPIRead, true, readerDL)
 		if err != nil {
-			lock.mu.RUnlock()
+			unlockR()
 			if relGuard != nil {
 				relGuard()
 			}
 			return nil, time.Time{}, time.Time{}, err
 		}
 		if res.recheck {
-			lock.mu.RUnlock()
+			unlockR()
 			if relGuard != nil {
 				relGuard()
 			}
@@ -1445,7 +1454,7 @@ func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string, g
 			continue
 		}
 		if res.wait {
-			lock.mu.RUnlock()
+			unlockR()
 			if relGuard != nil {
 				relGuard()
 			}
@@ -1457,6 +1466,7 @@ func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string, g
 			forceAPIRead = true
 			continue
 		}
+		rLocked = false
 		if relGuard != nil {
 			return func() {
 				lock.mu.RUnlock()

@@ -179,7 +179,7 @@ func (s *Store) AcquireRecreateReader(ctx context.Context, atespace, template, u
 			st.UID = uid
 		}
 
-		nextCM, err := s.recreateConfigMap(name, st)
+		nextCM, err := s.recreateConfigMap(cm, name, st)
 		if err != nil {
 			return RecreateReaderResult{}, err
 		}
@@ -251,7 +251,7 @@ func (s *Store) ReleaseRecreateReader(ctx context.Context, atespace, template, t
 		if cm.UID == "" || cm.ResourceVersion == "" {
 			return fmt.Errorf("%w: recreate guard %s/%s lacks uid or resourceVersion", ErrInvalidRecord, s.namespace, name)
 		}
-		nextCM, err := s.recreateConfigMap(name, st)
+		nextCM, err := s.recreateConfigMap(cm, name, st)
 		if err != nil {
 			return err
 		}
@@ -311,7 +311,7 @@ func (s *Store) AcquireRecreateWriter(ctx context.Context, atespace, template, u
 		st.RecreatingUntil = expiry
 		st.Readers = nil
 
-		nextCM, err := s.recreateConfigMap(name, st)
+		nextCM, err := s.recreateConfigMap(cm, name, st)
 		if err != nil {
 			return RecreateWriterResult{}, err
 		}
@@ -382,7 +382,7 @@ func (s *Store) ReleaseRecreateWriter(ctx context.Context, atespace, template, o
 			st := RecreateState{
 				FailedRepos: map[string]time.Time{failedRepo: failedAt},
 			}
-			nextCM, err := s.recreateConfigMap(name, st)
+			nextCM, err := s.recreateConfigMap(cm, name, st)
 			if err != nil {
 				return err
 			}
@@ -431,7 +431,7 @@ func (s *Store) ReleaseRecreateWriter(ctx context.Context, atespace, template, o
 		if cm.UID == "" || cm.ResourceVersion == "" {
 			return fmt.Errorf("%w: recreate guard %s/%s lacks uid or resourceVersion", ErrInvalidRecord, s.namespace, name)
 		}
-		nextCM, err := s.recreateConfigMap(name, st)
+		nextCM, err := s.recreateConfigMap(cm, name, st)
 		if err != nil {
 			return err
 		}
@@ -637,7 +637,7 @@ func (st RecreateState) empty(now time.Time) bool {
 	return len(st.FailedRepos) == 0
 }
 
-func (s *Store) recreateConfigMap(name string, st RecreateState) (*corev1.ConfigMap, error) {
+func (s *Store) recreateConfigMap(base *corev1.ConfigMap, name string, st RecreateState) (*corev1.ConfigMap, error) {
 	enc := st
 	if len(st.Readers) > 0 {
 		enc.Readers = maps.Clone(st.Readers)
@@ -648,6 +648,18 @@ func (s *Store) recreateConfigMap(name string, st RecreateState) (*corev1.Config
 	raw, err := json.Marshal(enc)
 	if err != nil {
 		return nil, fmt.Errorf("envstore: encoding recreate guard %s/%s: %w", s.namespace, name, err)
+	}
+	if base != nil {
+		next := base.DeepCopy()
+		if next.Labels == nil {
+			next.Labels = map[string]string{}
+		}
+		next.Labels[LabelRecreateGuard] = "true"
+		if next.Data == nil {
+			next.Data = map[string]string{}
+		}
+		next.Data[dataRecreateState] = string(raw)
+		return next, nil
 	}
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{

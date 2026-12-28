@@ -181,6 +181,10 @@ type readerFlight struct {
 // Any returned cleanup/release function must be called AFTER lock.mu.RUnlock()
 // so Kubernetes release RPCs never run while holding lock.mu.
 func (s *Server) acquireCrossReplicaReader(ctx context.Context, lock *imageTemplateLock, atespace, name, uid string) (release func(), readerDeadline time.Time, wait bool, err error) {
+	return s.acquireCrossReplicaReaderUnwind(ctx, lock, atespace, name, uid, nil)
+}
+
+func (s *Server) acquireCrossReplicaReaderUnwind(ctx context.Context, lock *imageTemplateLock, atespace, name, uid string, unlockR func()) (release func(), readerDeadline time.Time, wait bool, err error) {
 	if s.Store == nil {
 		return func() {}, time.Time{}, false, nil
 	}
@@ -342,7 +346,19 @@ func (s *Server) acquireCrossReplicaReader(ctx context.Context, lock *imageTempl
 		}
 		defer func() {
 			if !flightDone {
-				finishLeader(status.Errorf(codes.Internal, "cross-replica reader acquisition panicked for derived template %q", name), false, false)
+				finishLeader(status.Errorf(codes.Internal, "cross-replica reader acquisition panicked for derived template %q", name), false, true)
+				if unlockR != nil {
+					unlockR()
+				}
+				if cleanupTok != "" {
+					// Best-effort cleanup after lock.mu.RUnlock(); recover any
+					// secondary panic from a broken client so the original
+					// panic still propagates.
+					func() {
+						defer func() { _ = recover() }()
+						releaseToken(cleanupTok)
+					}()
+				}
 			}
 		}()
 
@@ -352,13 +368,13 @@ func (s *Server) acquireCrossReplicaReader(ctx context.Context, lock *imageTempl
 		cancelR()
 		if rerr != nil {
 			if cerr := callerContextErr(ctx); cerr != nil {
-				finishLeader(nil, false, false)
+				finishLeader(nil, false, true)
 				return makeCleanup(cleanupTok), time.Time{}, false, cerr
 			}
 			slog.WarnContext(ctx, "acquiring cross-replica recreate guard failed",
 				slog.String("template", name), slog.String("uid", uid), slog.Any("err", rerr))
 			mapped := status.Errorf(codes.Unavailable, "acquiring cross-replica guard for derived template %q failed; try again", name)
-			finishLeader(mapped, false, false)
+			finishLeader(mapped, false, true)
 			return makeCleanup(cleanupTok), time.Time{}, false, mapped
 		}
 		if rres.Recreating {
@@ -478,14 +494,23 @@ func (s *Server) guardDirectFailedTemplate(ctx context.Context, atespace, name s
 		return nil, time.Time{}, err
 	}
 	lock := s.imageTemplates.get(atespace, name)
+	var rLocked bool
+	unlockR := func() {
+		if rLocked {
+			rLocked = false
+			lock.mu.RUnlock()
+		}
+	}
+	defer unlockR()
 	var deleteDeadline time.Time
 	for {
 		if err := lock.rlock(ctx); err != nil {
 			return nil, time.Time{}, err
 		}
+		rLocked = true
 		tmpl, err := s.client.GetActorTemplate(ctx, atespace, name)
 		if err != nil {
-			lock.mu.RUnlock()
+			unlockR()
 			if cerr := callerContextErr(ctx); cerr != nil {
 				return nil, time.Time{}, cerr
 			}
@@ -504,10 +529,11 @@ func (s *Server) guardDirectFailedTemplate(ctx context.Context, atespace, name s
 		if !derivedTemplateMatchesName(tmpl, name) {
 			// Non-derived template whose name happens to end in -<12 hex>:
 			// skip delete wait and AE-5 guard.
+			rLocked = false
 			return lock.mu.RUnlock, time.Time{}, nil
 		}
 		if templateDeleting(tmpl) {
-			lock.mu.RUnlock()
+			unlockR()
 			deleteDeadline = templateWaitDeadline(deleteDeadline, time.Now())
 			if err := s.waitForTemplateDelete(ctx, atespace, name, deleteDeadline); err != nil {
 				return nil, time.Time{}, err
@@ -517,19 +543,20 @@ func (s *Server) guardDirectFailedTemplate(ctx context.Context, atespace, name s
 		if !templateCanFailGolden(tmpl) {
 			// Provably stable golden snapshot: keep local RLock only until
 			// CreateActor returns.
+			rLocked = false
 			return lock.mu.RUnlock, time.Time{}, nil
 		}
 		uid := tmpl.GetMetadata().GetUid()
-		relGuard, readerDL, wait, err := s.acquireCrossReplicaReader(ctx, lock, atespace, name, uid)
+		relGuard, readerDL, wait, err := s.acquireCrossReplicaReaderUnwind(ctx, lock, atespace, name, uid, unlockR)
 		if err != nil {
-			lock.mu.RUnlock()
+			unlockR()
 			if relGuard != nil {
 				relGuard()
 			}
 			return nil, time.Time{}, err
 		}
 		if wait {
-			lock.mu.RUnlock()
+			unlockR()
 			if relGuard != nil {
 				relGuard()
 			}
@@ -539,6 +566,7 @@ func (s *Server) guardDirectFailedTemplate(ctx context.Context, atespace, name s
 			}
 			continue
 		}
+		rLocked = false
 		return func() {
 			lock.mu.RUnlock()
 			relGuard()

@@ -627,6 +627,23 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 		}
 		return time.Now()
 	}
+	var rLocked, wLocked bool
+	unlockR := func() {
+		if rLocked {
+			rLocked = false
+			lock.mu.RUnlock()
+		}
+	}
+	unlockW := func() {
+		if wLocked {
+			wLocked = false
+			lock.mu.Unlock()
+		}
+	}
+	defer func() {
+		unlockR()
+		unlockW()
+	}()
 	for {
 		if gcOn && !forceAPIRead {
 			pre, err := s.preLockTemplateCheck(ctx, gcCfg, atespace, name, image, false, activeDeleting, deleteDeadline, waitOrigin)
@@ -690,6 +707,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 				}
 			}
 		}
+		rLocked = true
 		var preRec templateRecordSnapshot
 		if gcOn {
 			preRec = snapshotRecord(gcCfg, atespace, name)
@@ -698,7 +716,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			var found bool
 			tmpl, found, err = s.getTemplateBeforeDeadline(ctx, atespace, name, image, deleteDeadline)
 			if err != nil {
-				lock.mu.RUnlock()
+				unlockR()
 				return "", nil, nil, time.Time{}, time.Time{}, err
 			}
 			activeDeleting = false
@@ -709,12 +727,12 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			tmpl, err = s.getOrCreateImageTemplate(ctx, atespace, base, name, image, replace)
 		}
 		if err != nil {
-			lock.mu.RUnlock()
+			unlockR()
 			return "", nil, nil, time.Time{}, time.Time{}, err
 		}
 		if recreated || !lock.recreateDue(tmpl, image, time.Now()) {
 			if templateDeleting(tmpl) {
-				lock.mu.RUnlock()
+				unlockR()
 				deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
 				if gcOn {
 					seen = snapshotMark(gcCfg, atespace, name, gcCfg.now())
@@ -742,19 +760,19 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			if capCreate && s.Store != nil && templateCanFailGolden(tmpl) {
 				tmplUID := tmpl.GetMetadata().GetUid()
 				if gcOn && tmplUID != "" && informerMarksFailed(gcCfg, atespace, name, tmplUID) {
-					lock.mu.RUnlock()
+					unlockR()
 					return "", nil, nil, time.Time{}, time.Time{}, errTemplateGCFailed(atespace, name)
 				}
-				rg, rDL, wait, rerr := s.acquireCrossReplicaReader(ctx, lock, atespace, name, tmplUID)
+				rg, rDL, wait, rerr := s.acquireCrossReplicaReaderUnwind(ctx, lock, atespace, name, tmplUID, unlockR)
 				if rerr != nil {
-					lock.mu.RUnlock()
+					unlockR()
 					if rg != nil {
 						rg()
 					}
 					return "", nil, nil, time.Time{}, time.Time{}, rerr
 				}
 				if wait {
-					lock.mu.RUnlock()
+					unlockR()
 					if rg != nil {
 						rg()
 					}
@@ -774,14 +792,14 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			if gcOn {
 				res, err := s.recordTemplateUse(ctx, gcCfg, atespace, name, tmpl, preRec, forceAPIRead, capCreate, readerDL)
 				if err != nil {
-					lock.mu.RUnlock()
+					unlockR()
 					if relGuard != nil {
 						relGuard()
 					}
 					return "", nil, nil, time.Time{}, time.Time{}, err
 				}
 				if res.recheck {
-					lock.mu.RUnlock()
+					unlockR()
 					if relGuard != nil {
 						relGuard()
 					}
@@ -793,7 +811,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 					continue
 				}
 				if res.wait {
-					lock.mu.RUnlock()
+					unlockR()
 					if relGuard != nil {
 						relGuard()
 					}
@@ -807,6 +825,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 				}
 				checkedAt = res.checkedAt
 			}
+			rLocked = false
 			release := lock.mu.RUnlock
 			if relGuard != nil {
 				release = func() {
@@ -820,7 +839,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 		if seenDeleting {
 			deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
 		}
-		lock.mu.RUnlock()
+		unlockR()
 
 		var gcState *recreateGC
 		if gcOn {
@@ -856,6 +875,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 				lock.mu.Lock()
 			}
 		}
+		wLocked = true
 		var (
 			recreateDeadline time.Time
 			wait             recreateWait
@@ -863,7 +883,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			relWriter        func()
 		)
 		recreateDeadline, wait, waitUID, relWriter, err = s.recreateFailedImageTemplate(ctx, lock, atespace, base, name, image, deleteDeadline, seenDeleting, gcState)
-		lock.mu.Unlock()
+		unlockW()
 		if relWriter != nil {
 			relWriter()
 		}

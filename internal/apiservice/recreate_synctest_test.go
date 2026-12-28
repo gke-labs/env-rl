@@ -409,6 +409,78 @@ func TestAE5PendingTemplate64CallerBurstCoalesced(t *testing.T) {
 		})
 	})
 
+	t.Run("uncertain_fresh_cas_and_outer_panic_unwind_release_lock_and_token", func(t *testing.T) {
+		for _, mode := range []string{"create-uncertain", "create-cancel-after-commit", "reconfirm-panic", "list-panic"} {
+			t.Run(mode, func(t *testing.T) {
+				synctest.Test(t, func(bt *testing.T) {
+					h := newTG4Harness(bt, false)
+					h.srv.TemplateGCIdle = 0
+					h.srv.TemplateStore = nil
+					h.ctrl.AddTemplate(makePendingTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage))
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					lock := h.srv.imageTemplates.get(tg8Atespace, tg8Derived)
+
+					h.maps.mu.Lock()
+					h.maps.onCreate = func(c context.Context, cm *corev1.ConfigMap) (*corev1.ConfigMap, error, bool) {
+						if !strings.HasPrefix(cm.Name, "ate-env-recreate.") {
+							return nil, nil, false
+						}
+						if mode == "create-uncertain" || mode == "create-cancel-after-commit" {
+							if _, cerr := h.maps.ConfigMapInterface.Create(c, cm, metav1.CreateOptions{}); cerr != nil {
+								bt.Fatal(cerr)
+							}
+							if mode == "create-cancel-after-commit" {
+								cancel()
+								return nil, ctx.Err(), true
+							}
+							return nil, errors.New("lost create response"), true
+						}
+						return nil, nil, false
+					}
+					h.maps.onList = func(_ context.Context, opt metav1.ListOptions) (*corev1.ConfigMapList, error, bool) {
+						if mode == "list-panic" && strings.Contains(opt.FieldSelector, "ate-env-recreate.") {
+							panic("simulated guard list panic")
+						}
+						return nil, nil, false
+					}
+					h.maps.mu.Unlock()
+					h.wrap.onGetTemplate = func(_ context.Context, call int, _ *ateapipb.GetActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+						if mode == "reconfirm-panic" && call >= 2 {
+							panic("simulated reconfirm panic")
+						}
+						return nil, nil, false
+					}
+
+					var pan any
+					func() {
+						defer func() { pan = recover() }()
+						_, _ = h.srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+							Id:          "env-unwind",
+							RootfsImage: tg8RootfsImage,
+						})
+					}()
+					h.maps.mu.Lock()
+					h.maps.onList = nil
+					h.maps.onCreate = nil
+					h.maps.mu.Unlock()
+
+					if (mode == "list-panic" || mode == "reconfirm-panic") && pan == nil {
+						bt.Fatalf("mode=%s expected panic to propagate", mode)
+					}
+					if !lock.mu.TryLock() {
+						bt.Fatalf("mode=%s leaked lock.mu RLock", mode)
+					}
+					lock.mu.Unlock()
+					st, _, gerr := h.srv.Store.ReadRecreateState(context.Background(), tg8Atespace, tg8Derived)
+					if gerr != nil || len(st.Readers) != 0 {
+						bt.Fatalf("mode=%s leaked reader token: readers=%d err=%v", mode, len(st.Readers), gerr)
+					}
+				})
+			})
+		}
+	})
+
 	t.Run("overwritten_flight_error_isolated_and_leader_cancel_follower_succeeds", func(t *testing.T) {
 		synctest.Test(t, func(bt *testing.T) {
 			h := newTG4Harness(bt, false)
@@ -465,6 +537,31 @@ func TestAE5PendingTemplate64CallerBurstCoalesced(t *testing.T) {
 			if cm := h.maps.getRaw(envstore.RecreateObjectName(tg8Atespace, tg8Derived)); cm != nil {
 				bt.Fatalf("expected guard CM deleted after follower release, got %v", cm.Data)
 			}
+
+			// Releasing the last ref while a waiter is still counted in readerWaiters
+			// after flight finishes must NOT delete the token before the waiter joins.
+			relA, _, waitA, errA := h.srv.acquireCrossReplicaReader(context.Background(), lock, tg8Atespace, tg8Derived, "u1")
+			if errA != nil || waitA {
+				bt.Fatalf("relA acquire: wait=%v err=%v", waitA, errA)
+			}
+			h.maps.reset()
+			lock.readerMu.Lock()
+			lock.readerWaiters++
+			lock.readerMu.Unlock()
+			relA()
+			for _, c := range h.maps.snapshot() {
+				if c.verb == "delete" && strings.HasPrefix(c.name, "ate-env-recreate.") {
+					bt.Fatalf("relA deleted guard token while readerWaiters > 0: %+v", c)
+				}
+			}
+			lock.readerMu.Lock()
+			lock.readerWaiters--
+			lock.readerMu.Unlock()
+			relB, _, waitB, errB := h.srv.acquireCrossReplicaReader(context.Background(), lock, tg8Atespace, tg8Derived, "u1")
+			if errB != nil || waitB {
+				bt.Fatalf("relB join after relA: wait=%v err=%v", waitB, errB)
+			}
+			relB()
 		})
 	})
 
@@ -1026,6 +1123,43 @@ func TestAE5RecreateDeadlineBoundsAndUnlockedRelease(t *testing.T) {
 			}
 			if status.Code(err) != codes.Unavailable {
 				bt.Fatalf("err = %v, want Unavailable", err)
+			}
+		})
+	})
+
+	t.Run("cas_at_delete_deadline_skips_list_actors", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			h.srv.TemplateGCIdle = 0
+			h.srv.TemplateStore = nil
+			tmpl := makeTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage, true, 15*time.Minute)
+			tmpl.Metadata.DeleteTime = timestamppb.New(time.Now().Add(-15 * time.Minute))
+			h.ctrl.AddTemplate(tmpl)
+
+			var listActorsCalled atomic.Bool
+			h.wrap.onListActors = func(_ context.Context, _ *ateapipb.ListActorsRequest) (*ateapipb.ListActorsResponse, error, bool) {
+				listActorsCalled.Store(true)
+				return &ateapipb.ListActorsResponse{}, nil, true
+			}
+			var delayed atomic.Bool
+			h.maps.mu.Lock()
+			h.maps.onList = func(_ context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error, bool) {
+				if strings.Contains(opts.FieldSelector, "ate-env-recreate.") && !delayed.Swap(true) {
+					time.Sleep(150 * time.Millisecond)
+				}
+				return nil, nil, false
+			}
+			h.maps.mu.Unlock()
+			lock := h.srv.imageTemplates.get(tg8Atespace, tg8Derived)
+			lock.mu.Lock()
+			shortDL := time.Now().Add(100 * time.Millisecond)
+			_, _, _, relW, err := h.srv.recreateFailedImageTemplate(context.Background(), lock, tg8Atespace, tg8Base, tg8Derived, tg8RootfsImage, shortDL, true, nil)
+			lock.mu.Unlock()
+			if relW != nil {
+				relW()
+			}
+			if status.Code(err) != codes.Unavailable || listActorsCalled.Load() {
+				bt.Fatalf("CAS at deleteDeadline: err=%v listActorsCalled=%v, want Unavailable without ListActors", err, listActorsCalled.Load())
 			}
 		})
 	})
@@ -1631,7 +1765,19 @@ func TestAE5GuardErrorMappingEligibilityAndEmptyUID(t *testing.T) {
 				bt.Fatalf("invalid atespace err=%v creates=%d->%d, want InvalidArgument before create", err, createsBefore, createsAfter)
 			}
 
-			// 4. DISABLED template without ErrorMessage makes 0 guard K8s calls.
+			// 4. READY and DISABLED (without ErrorMessage) templates make 0 guard K8s calls.
+			readyTmpl := makeTG8Derived(bt, h.ctrl, "u-ready", tg8RootfsImage, false, 0)
+			h.ctrl.AddTemplate(readyTmpl)
+			h.maps.reset()
+			rel, rDL, err = h.srv.guardDirectFailedTemplate(context.Background(), tg8Atespace, tg8Derived)
+			if err != nil {
+				bt.Fatalf("READY direct guard err = %v", err)
+			}
+			rel()
+			if !rDL.IsZero() || len(h.maps.snapshot()) != 0 {
+				bt.Fatalf("READY template made guard calls: rDL=%v ops=%v", rDL, h.maps.snapshot())
+			}
+
 			disNoErr := makePendingTG8Derived(bt, h.ctrl, "u-dis-ok", tg8RootfsImage)
 			disNoErr.SnapshotConfig = &ateapipb.SnapshotConfig{
 				GoldenSnapshotConfig: &ateapipb.GoldenSnapshotConfig{Mode: ateapipb.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED},
@@ -1647,7 +1793,40 @@ func TestAE5GuardErrorMappingEligibilityAndEmptyUID(t *testing.T) {
 				bt.Fatalf("DISABLED without error made guard calls: rDL=%v ops=%v", rDL, h.maps.snapshot())
 			}
 
-			// 5. PermissionDenied returned after 10s re-confirm deadline stays PermissionDenied.
+			// 5. Ordinary direct name (non-derived) makes 0 GetActorTemplate calls.
+			h.wrap.mu.Lock()
+			getsBefore := h.wrap.getTemplates
+			h.wrap.mu.Unlock()
+			rel, rDL, err = h.srv.guardDirectFailedTemplate(context.Background(), tg8Atespace, tg8Base)
+			if err != nil {
+				bt.Fatalf("ordinary base direct guard err = %v", err)
+			}
+			rel()
+			h.wrap.mu.Lock()
+			getsAfter := h.wrap.getTemplates
+			h.wrap.mu.Unlock()
+			if !rDL.IsZero() || getsAfter != getsBefore {
+				bt.Fatalf("ordinary direct name called GetActorTemplate: gets=%d->%d rDL=%v", getsBefore, getsAfter, rDL)
+			}
+
+			// 6. Empty UID rejected directly in acquireCrossReplicaReader and recreateFailedImageTemplate.
+			lock := h.srv.imageTemplates.get(tg8Atespace, tg8Derived)
+			if _, _, _, uerr := h.srv.acquireCrossReplicaReader(context.Background(), lock, tg8Atespace, tg8Derived, ""); status.Code(uerr) != codes.Internal {
+				bt.Fatalf("acquireCrossReplicaReader empty UID err = %v, want Internal", uerr)
+			}
+			emptyFailed := makeTG8Derived(bt, h.ctrl, "", tg8RootfsImage, false, 15*time.Minute)
+			h.ctrl.AddTemplate(emptyFailed)
+			lock.mu.Lock()
+			_, _, _, relWE, werr := h.srv.recreateFailedImageTemplate(context.Background(), lock, tg8Atespace, tg8Base, tg8Derived, tg8RootfsImage, time.Time{}, false, nil)
+			lock.mu.Unlock()
+			if relWE != nil {
+				relWE()
+			}
+			if status.Code(werr) != codes.Internal {
+				bt.Fatalf("recreateFailedImageTemplate empty UID err = %v, want Internal", werr)
+			}
+
+			// 7. PermissionDenied returned after 10s re-confirm deadline stays PermissionDenied.
 			h.ctrl.AddTemplate(makePendingTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage))
 			var getCalls atomic.Int32
 			h.wrap.onGetTemplate = func(ctx context.Context, _ int, req *ateapipb.GetActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {

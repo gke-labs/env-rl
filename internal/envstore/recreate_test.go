@@ -568,6 +568,27 @@ func TestAE5RecreateGuardDeleteConflictRetriesAndFailedRepoOnMissingCM(t *testin
 	if _, err := store.AcquireRecreateReader(ctx, "default", "reader-cap", "u1", "r-overflow", 90*time.Second, keep, now); !errors.Is(err, ErrRecreateReadersFull) {
 		t.Fatalf("257th reader err = %v, want ErrRecreateReadersFull", err)
 	}
+	// Refreshing an existing reader at the 256-reader cap must succeed.
+	if rres, err := store.AcquireRecreateReader(ctx, "default", "reader-cap", "u1", "r-000", 90*time.Second, keep, now.Add(time.Second)); err != nil || rres.Recreating {
+		t.Fatalf("refresh existing reader at cap = (%+v, err=%v), want success", rres, err)
+	}
+	// Update preserves extra Data, BinaryData, and custom labels on existing guard ConfigMaps.
+	extraName := RecreateObjectName("default", "extra-fields")
+	maps.seed(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      extraName,
+			Namespace: "ate-env",
+			Labels:    map[string]string{LabelRecreateGuard: "true", "custom": "keep"},
+		},
+		Data:       map[string]string{dataRecreateState: "{}", "other": "val"},
+		BinaryData: map[string][]byte{"bin": {1, 2, 3}},
+	})
+	if rres, err := store.AcquireRecreateReader(ctx, "default", "extra-fields", "u1", "r-extra", 90*time.Second, keep, now); err != nil || rres.Recreating {
+		t.Fatalf("AcquireRecreateReader extra-fields = (%+v, err=%v)", rres, err)
+	}
+	if cm := maps.get(extraName); cm == nil || cm.Data["other"] != "val" || len(cm.BinaryData["bin"]) != 3 || cm.Labels["custom"] != "keep" {
+		t.Fatalf("Update dropped extra fields/labels on guard ConfigMap: %+v", cm)
+	}
 	// Verify CAS backoff never exceeds recreateCASMaxBackoff (50ms).
 	for attempt := 1; attempt <= recreateCASTries; attempt++ {
 		for range 50 {
@@ -593,6 +614,11 @@ func TestAE5RecreateGuardFailedRepoCapAndEmptyKeyPruning(t *testing.T) {
 	pruned := st.pruned(keep, now)
 	if !pruned.RecreatingUntil.IsZero() {
 		t.Fatalf("orphan RecreatingUntil survived pruning: %v", pruned.RecreatingUntil)
+	}
+	// Exact writer expiry boundary (now == RecreatingUntil) clears owner and until.
+	exactOwner := (RecreateState{RecreatingOwner: "w-exact", RecreatingUntil: now}).pruned(keep, now)
+	if exactOwner.RecreatingOwner != "" || !exactOwner.RecreatingUntil.IsZero() {
+		t.Fatalf("pruned at exact RecreatingUntil = %+v, want cleared owner and until", exactOwner)
 	}
 	if _, hasEmpty := pruned.FailedRepos[""]; hasEmpty {
 		t.Fatal("empty key survived pruning")
