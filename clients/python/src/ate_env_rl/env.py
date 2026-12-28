@@ -51,6 +51,7 @@ from .types import (
     EgressPolicyUpdate,
     EnvironmentInfo,
     EnvironmentStatus,
+    ForkResult,
     GuestProbe,
     PortCapability,
     ProbeResult,
@@ -58,6 +59,7 @@ from .types import (
     ProcessOutput,
     ShellResult,
     Signal,
+    SnapshotInfo,
     SuspendMode,
     _process_info_from_pb,
     _process_output_from_pb,
@@ -175,12 +177,21 @@ class Env:
             self._id, port, atespace=self._atespace, ttl=ttl
         )
 
+    async def snapshot(
+        self, id: str, *, timeout: float | timedelta | None = None
+    ) -> SnapshotInfo:
+        """Save this environment as a named snapshot; as in ``Client.create_snapshot``."""
+        return await self._client.create_snapshot(
+            id, self._id, atespace=self._atespace, timeout=timeout
+        )
+
     async def fork(
         self,
         count: int,
         *,
         id_prefix: str | None = None,
         worker_selector: Mapping[str, str] | None = None,
+        snapshot_id: str | None = None,
     ) -> list[Env]:
         """Copy the environment ``count`` times; as in ``Client.fork``."""
         return await self._client.fork(
@@ -189,6 +200,25 @@ class Env:
             atespace=self._atespace,
             id_prefix=id_prefix,
             worker_selector=worker_selector,
+            snapshot_id=snapshot_id,
+        )
+
+    async def fork_with_snapshot(
+        self,
+        count: int,
+        *,
+        id_prefix: str | None = None,
+        worker_selector: Mapping[str, str] | None = None,
+        snapshot_id: str | None = None,
+    ) -> ForkResult:
+        """Copy the environment ``count`` times and return its tag; as in ``Client.fork_with_snapshot``."""
+        return await self._client.fork_with_snapshot(
+            self._id,
+            count,
+            atespace=self._atespace,
+            id_prefix=id_prefix,
+            worker_selector=worker_selector,
+            snapshot_id=snapshot_id,
         )
 
     async def set_egress_policy(

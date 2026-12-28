@@ -122,8 +122,11 @@ func (e *Env) SetTimeToLive(ctx context.Context, ttl time.Duration) (*ateenvv1al
 // and the environment's worker selector. The call goes on the environment's
 // connection and each copy gets its own; see Client.Fork.
 func (e *Env) Fork(ctx context.Context, count int32) ([]*Env, error) {
-	return e.client.fork(ctx, e.conn, &ateenvv1alpha.ForkEnvironmentRequest{Id: e.id, Atespace: e.atespace, Count: count})
-
+	res, err := e.client.fork(ctx, e.conn, &ateenvv1alpha.ForkEnvironmentRequest{Id: e.id, Atespace: e.atespace, Count: count})
+	if err != nil {
+		return nil, err
+	}
+	return res.Environments, nil
 }
 
 // SetEgressPolicy replaces the environment's egress policy; see

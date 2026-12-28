@@ -377,10 +377,11 @@ between step 4 and step 7 can land on a deleted template. Similarly, when one re
 completes the delete with a `RUNNING` actor on the template; the cause is #26, and the sweep only
 completes a delete that Substrate cannot stop. A tag-deletion sequence
 (`actor -> tag -> delete src -> ListActors -> actor2 -> delete tag -> second ListTags`) can also
-hide both the source actor and the tag from step 4. Today `ate-env-api` exposes no `DeleteTag` RPC,
-so only a direct Substrate `DeleteTag` call can reach that window; future
-`DeleteSnapshot(force=true)` in #202 (`SN-16`) should guard it. The upgrade notes say when to turn
-the sweep on (open question 3).
+hide both the source actor and the tag from step 4. A direct Substrate `DeleteTag`,
+`DeleteSnapshot(force=true)`, or a synchronous `DeleteSnapshot(force=false)` after `actor2` durably
+suspends can reach that window. Deferred deletion in `SN-16` narrows the `force=false` path, and
+`DeleteSnapshot(force=true)` remains unguarded. The upgrade notes say when to turn the sweep on
+(open question 3).
 
 ### Failed and stuck templates (TG-G)
 

@@ -288,6 +288,10 @@ SHARED_SPAN_OPERATIONS = {
     "suspend_environment",
     "delete_environment",
     "fork_environment",
+    "create_snapshot",
+    "get_snapshot",
+    "list_snapshots",
+    "delete_snapshot",
     "get_server_info",
     "get_image_status",
     "ensure_image_template",
@@ -347,8 +351,19 @@ async def test_spans_parity(v, spans, fake_stack):
     content = inputs.get("content", "")
     command = inputs.get("command", [])
     timeout_ms = inputs.get("timeout_ms")
+    source_env_id = inputs.get("source_environment_id")
+    source_snapshot = inputs.get("source_snapshot")
+    atespace_kw = {"atespace": atespace} if atespace is not None else {}
 
-    if id_val and op != "create_environment":
+    if op == "create_snapshot":
+        await client.create(source_env_id, **atespace_kw)
+    elif op in ("get_snapshot", "delete_snapshot"):
+        await client.create("traced", **atespace_kw)
+        await client.create_snapshot(id_val, "traced", **atespace_kw)
+    elif source_snapshot:
+        await client.create("traced", **atespace_kw)
+        await client.create_snapshot(source_snapshot, "traced", **atespace_kw)
+    elif id_val and op != "create_environment":
         create_kwargs: dict = {"id": id_val}
         if atespace is not None:
             create_kwargs["atespace"] = atespace
@@ -364,7 +379,6 @@ async def test_spans_parity(v, spans, fake_stack):
 
     spans.clear()
 
-    atespace_kw = {"atespace": atespace} if atespace is not None else {}
     env = client.env(id_val, **atespace_kw) if id_val else None
     if op == "create_environment":
         kwargs: dict = {"id": id_val}
@@ -399,7 +413,15 @@ async def test_spans_parity(v, spans, fake_stack):
     elif op == "delete_environment":
         await client.delete(id_val, **atespace_kw)
     elif op == "fork_environment":
-        await client.fork(id_val, 1, **atespace_kw)
+        await client.fork(id_val, 1, source_snapshot=source_snapshot, **atespace_kw)
+    elif op == "create_snapshot":
+        await client.create_snapshot(id_val, source_env_id, **atespace_kw)
+    elif op == "get_snapshot":
+        await client.get_snapshot(id_val, **atespace_kw)
+    elif op == "list_snapshots":
+        await client.list_snapshots(**atespace_kw)
+    elif op == "delete_snapshot":
+        await client.delete_snapshot(id_val, **atespace_kw)
     elif op == "get_server_info":
         await client.server_info()
     elif op in ("get_image_status", "ensure_image_template"):

@@ -213,18 +213,19 @@ Key non-obvious points:
   [known limitations](plans/ate-env-api/acceptance-criteria.md#known-limitations)).
   `ensureImageTemplate` also takes the write lock and calls `recreateFailedImageTemplate` when a
   golden bake failed at least `failedTemplateRecreateAfter` (10m) ago, recreating at zero
-  `templateUsers`. A failed template is due at once when the request names its digest from another
-  repository than the one it runs (compared without tag or digest) and that repository has not
-  already failed on this replica within `failedTemplateRecreateAfter` (`recreateDue`): the bake may
-  have failed on a repository the nodes can't reach, and the derived name keeps only the digest.
-  When a derived template has `delete_time` set, `ensureImageTemplate` releases the lock and waits
-  up to `templateRecreateTimeout` (30s) for the template to disappear or be replaced without
-  `delete_time` (`waitForTemplateDelete`, `TG-8`). It then creates or reuses the live template, or
-  returns `codes.Unavailable` naming the template without creating an actor.
-  `recreateFailedImageTemplate` keeps a failed template for cold boots only when `delete_time` is
-  unset, retries transient delete errors and `Aborted` while `delete_time` is set, and resumes a
-  failed template's delete once `delete_time` is at least `failedTemplateRecreateAfter` old.
-  `GetImageStatus` reads only.
+  `templateUsers` and zero `templateTagUsers` (`SN-5`, listing tags before and after `List` via
+  `ListAllTags` with `ListTags(atespace)` fallback on `PermissionDenied`). A failed template is due
+  at once when the request names its digest from another repository than the one it runs (compared
+  without tag or digest) and that repository has not already failed on this replica within
+  `failedTemplateRecreateAfter` (`recreateDue`): the bake may have failed on a repository the nodes
+  can't reach, and the derived name keeps only the digest. When a derived template has `delete_time`
+  set, `ensureImageTemplate` releases the lock and waits up to `templateRecreateTimeout` (30s) for
+  the template to disappear or be replaced without `delete_time` (`waitForTemplateDelete`, `TG-8`).
+  It then creates or reuses the live template, or returns `codes.Unavailable` naming the template
+  without creating an actor. `recreateFailedImageTemplate` keeps a failed template for cold boots
+  only when `delete_time` is unset, retries transient delete errors and `Aborted` while
+  `delete_time` is set, and resumes a failed template's delete once `delete_time` is at least
+  `failedTemplateRecreateAfter` old. `GetImageStatus` reads only.
 - When the derived template is missing, `getOrCreateImageTemplate` reads the base template, failing
   with `codes.FailedPrecondition` if missing or `codes.InvalidArgument` if `DeriveImageTemplate`
   finds neither free `"guest"`/`GuestMountPath` (`/ate`) (`checkGuestSlotFree`) nor one

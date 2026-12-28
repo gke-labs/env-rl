@@ -66,9 +66,14 @@ const (
 	FeatureEgressPolicyWait = "egress_policy_wait"
 	// FeatureForkEnvironment: ForkEnvironment is served.
 	FeatureForkEnvironment = "fork_environment"
+	// FeatureSnapshots: CreateSnapshot, GetSnapshot, ListSnapshots, and
+	// DeleteSnapshot are served, CreateEnvironment accepts source_snapshot, and
+	// ForkEnvironment accepts source_snapshot and snapshot_id.
+	FeatureSnapshots = "snapshots"
 	// FeatureDefaultEgressPolicy: the server runs with a default egress
-	// policy, thus CreateEnvironment without egress_policy writes that
-	// policy. Without the name, such an environment gets no policy, and
+	// policy, thus CreateEnvironment without egress_policy and ForkEnvironment
+	// with source_snapshot write that policy. Without the name, such an
+	// environment gets no policy, and
 	// Substrate denies all its egress.
 	FeatureDefaultEgressPolicy = "default_egress_policy"
 	// FeaturePortCapabilityMint: the server runs with
@@ -106,7 +111,7 @@ func (s *Server) GetServerInfo(ctx context.Context, req *ateenvv1alpha.GetServer
 
 // features lists the optional features this server serves, in a fixed order.
 func (s *Server) features() []string {
-	f := []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment}
+	f := []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots}
 	if s.Info.PortProxy {
 		f = append(f, FeaturePortProxy)
 	}
