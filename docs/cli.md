@@ -24,8 +24,33 @@ and `-- command...` to run an explicit argument list without shell joining. It c
 restores the terminal and sends `SIGHUP` to the remote process (waiting up to 5s) on `SIGINT`,
 `SIGTERM` or `SIGHUP`, and exits with the process's exit code (or 128 plus the signal number).
 
+Named snapshots save an environment's state and seed new environments or forks in the same atespace
+(feature `snapshots` in `GetServerInfo`):
+
+```bash
+$ ate-env snapshot create snap1 --from dev1
+$ ate-env snapshot get snap1
+$ ate-env snapshot list
+$ ate-env create dev2 --from-snapshot snap1
+$ ate-env fork --from-snapshot snap1 --count 2 --prefix branch
+$ ate-env fork dev1 --snapshot-id snap2 --count 2 --json
+$ ate-env snapshot delete snap1   # once no clone still borrows snap1
+```
+
+`ate-env snapshot` shares `--api`, `--atespace`, and the auth and TLS flags across `create`, `get`,
+`list`, and `delete`. `snapshot create` and `snapshot get` accept `--json` for protobuf JSON output.
+`snapshot list` hides internal `fork-*` tags unless `--include-internal` is set, follows
+`next_page_token` across every page by default (including pages left empty by filtering), and reads
+one page when `--page-size` or `--page-token` is set (printing `next page token: <token>` in text
+mode when more tags remain, or `next_page_token` in `--json`). `snapshot delete` accepts `--force`
+to skip the borrower check, which makes any borrowing environment unrecoverable.
+`ate-env create <id> --from-snapshot` refuses `--template`, `--template-atespace`, `--rootfs-image`,
+and an empty value before dialing. `ate-env fork` takes either `<id>` (with optional
+`--snapshot-id`) or `--from-snapshot`, prints one copy ID per line by default, and prints one JSON
+object with `ids` and `source_tag` under `--json`.
+
 Subcommand names (`create`, `get`, `image-status`, `placement-domains`, `warm-image`, `delete`,
-`suspend`, `manifest`, `server-info`, `help`, `completion`) are reserved: `ate-env create` rejects them as environment IDs, because `ate-env <id> ...` cannot reach
+`suspend`, `fork`, `snapshot`, `manifest`, `server-info`, `help`, `completion`) are reserved: `ate-env create` rejects them as environment IDs, because `ate-env <id> ...` cannot reach
 such an environment.
 
 `ate-env` provides help text:
@@ -47,12 +72,14 @@ Available Commands:
   completion        Generate the autocompletion script for the specified shell
   create            Create and start an environment
   delete            Delete an environment
+  fork              Copy an environment or snapshot, printing one copy id per line
   get               Show an environment: template, status, node and worker selector
   help              Help about any command
   image-status      Show the template derived for a rootfs image and whether its golden snapshot is ready
   manifest          Generate Kubernetes manifests to deploy the system
   placement-domains List the worker pools a worker selector can address: labels, nodes, slots per node
   server-info       Show the ate-env-api server's version and features
+  snapshot          Create, inspect, list and delete named snapshots
   suspend           Suspend an environment
   warm-image        Put an image's layers and golden snapshot on every node of a worker pool before a run
 

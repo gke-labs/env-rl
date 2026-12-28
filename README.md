@@ -105,7 +105,7 @@ Request-path zoom:
 
 | Path | What it is |
 |---|---|
-| [`cmd/ate-env`](./cmd/ate-env) | CLI: create, get, suspend and delete environments, run commands, move files, and print the Kubernetes and Substrate manifests. |
+| [`cmd/ate-env`](./cmd/ate-env) | CLI: create, get, suspend, fork and delete environments, manage named snapshots, run commands, move files, and print the Kubernetes and Substrate manifests. |
 | [`cmd/ate-env-api`](./cmd/ate-env-api) | The API service: environment lifecycle, guest calls, MCP and the port proxy. |
 | [`cmd/ate-env-guest`](./cmd/ate-env-guest), [`guest/`](./guest) | The daemon inside each environment (a PID 1 init with sidecar supervision) and its services: `guest/process` and `guest/filesystem`. |
 | [`cmd/ate-env-reporter`](./cmd/ate-env-reporter) | The fleet inventory reporter: on an interval it writes one cluster's snapshot (atespaces, templates, tags, workers, actors, WorkerPools and `ate-env-api` Deployments, the schema of `internal/inventory`) to a Cloud Storage bucket or a directory. It reads the control plane and the Kubernetes API and writes nothing to the cluster. |
@@ -239,7 +239,8 @@ $ ate-env suspend dev1
 $ ate-env delete dev1
 ```
 
-`ate-env manifest` prints the Kubernetes and Substrate manifests of a deployment. `ate-env --help`
+`ate-env snapshot` manages named snapshots, and `ate-env manifest` prints the Kubernetes and
+Substrate manifests of a deployment. `ate-env --help`
 lists the commands; [docs/cli.md](./docs/cli.md) has the reserved names and the full help text.
 
 ## API

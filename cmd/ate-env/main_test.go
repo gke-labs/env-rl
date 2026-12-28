@@ -228,7 +228,7 @@ func TestHelpOutput(t *testing.T) {
 			t.Fatalf("Execute failed: %v", err)
 		}
 		out := buf.String()
-		for _, want := range []string{"create", "manifest", "suspend", "delete", "server-info", "Common environment commands", "ate-env <id> read <path>", "ate-env <id> shell <cmdline>", "ate-env <id> attach"} {
+		for _, want := range []string{"create", "manifest", "suspend", "fork", "snapshot", "delete", "server-info", "Common environment commands", "ate-env <id> read <path>", "ate-env <id> shell <cmdline>", "ate-env <id> attach"} {
 			if !bytes.Contains(buf.Bytes(), []byte(want)) {
 				t.Errorf("help output missing %q:\n%s", want, out)
 			}
@@ -295,6 +295,12 @@ func TestHelpDoesNotPrintAuthToken(t *testing.T) {
 		{"dev1", "attach", "--help"},
 		{"create", "--help"},
 		{"suspend", "--help"},
+		{"fork", "--help"},
+		{"snapshot", "--help"},
+		{"snapshot", "create", "--help"},
+		{"snapshot", "get", "--help"},
+		{"snapshot", "list", "--help"},
+		{"snapshot", "delete", "--help"},
 		{"delete", "--help"},
 		{"server-info", "--help"},
 	} {
@@ -562,7 +568,7 @@ func TestForkCommand(t *testing.T) {
 // An environment named like a subcommand cannot be reached with
 // `ate-env <id> ...`; create refuses the id before it calls the API.
 func TestCreateRejectsSubcommandID(t *testing.T) {
-	for _, id := range []string{"create", "get", "image-status", "placement-domains", "warm-image", "delete", "suspend", "fork", "manifest", "server-info", "help", "completion"} {
+	for _, id := range []string{"create", "get", "image-status", "placement-domains", "warm-image", "delete", "suspend", "fork", "snapshot", "manifest", "server-info", "help", "completion"} {
 		args := []string{"create", id, "--api", "127.0.0.1:1"}
 		root := newRootCommand(args, nil)
 		root.SetOut(io.Discard)

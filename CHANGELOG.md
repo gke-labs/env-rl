@@ -7,6 +7,18 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `ate-env`: added `ate-env snapshot` (`create <id> --from <env-id>`, `get <id>`, `list`, and
+  `delete <id>`), `ate-env create <id> --from-snapshot <snapshot>`, and `ate-env fork` flags
+  `--from-snapshot`, `--snapshot-id`, and `--json` over the Go client's stateless snapshot methods
+  (`SN-18`, #13, #69). `snapshot` joins the reserved environment IDs that `ate-env create` rejects.
+  `snapshot create` and `snapshot get` print snapshot fields as text or protobuf JSON (`--json`).
+  `snapshot list` supports `--include-internal`, `--page-size`, `--page-token`, and `--json`. It
+  follows `next_page_token` across every page by default (including empty filtered pages), and reads
+  one page when `--page-size` or `--page-token` is set. `snapshot delete` accepts `--force` to skip
+  the borrower check. `ate-env create --from-snapshot` rejects `--template`, `--template-atespace`,
+  `--rootfs-image`, and an empty value before dialing. `ate-env fork` rejects conflicting, empty, or
+  missing `<id>`, `--from-snapshot`, and `--snapshot-id` arguments before dialing, keeps printing
+  one copy ID per line by default, and prints `ids` and `source_tag` with `--json`.
 - `benchmarking`, `clients/python`: add process-lifetime per-family mergeable `DDSketch` latency
   digests (`alpha=0.01`, approximate quantiles within 1% relative error, bin count bounded per
   latency range, zero extra Prometheus series) in `ate_env_rl.telemetry.metrics` (`DDSketch`,
