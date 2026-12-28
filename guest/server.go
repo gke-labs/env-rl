@@ -57,7 +57,7 @@ type Config struct {
 	OnProcessExit func(d time.Duration, exitClass string)
 	// OnProcessOutputDetached, if set, is called once for each output
 	// stream of a process whose copy the guest stopped before the end of
-	// file, with the reason (process.OutputDetachGrace and sibling).
+	// file, with the reason (process.OutputDetachGrace and siblings).
 	OnProcessOutputDetached func(reason string)
 	// ProcessOutputExitGrace is how long the guest waits, after a process
 	// started without a PTY exited, for a descendant that still holds its

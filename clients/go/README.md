@@ -100,7 +100,16 @@ fmt.Println(status.GetGolden())
 ## Run shell commands
 
 The `Shell` method executes a shell command. The `Run` method accepts a `ShellRequest` with options
-like `Poll`. The response includes `Duration` and `TimedOut`.
+like `Poll` and `WaitForOutputEOF`. The response includes `Duration` and `TimedOut`. Set
+`WaitForOutputEOF: true` (or `StartProcessRequest.WaitForOutputEof` on `StartProcess`) to wait until
+stdout and stderr reach EOF before reporting exit on a non-PTY process instead of stopping after the
+guest's output exit grace (250 ms by default). The EOF wait is bounded by `Timeout` (or the guest's
+default process timeout when zero), floored at the output exit grace after the leader exits, and
+unbounded when both timeouts are zero. While waiting, the process keeps its concurrency slot and a
+background child holding stdout or stderr open delays return until it closes them or the timeout
+expires; on timeout detach, `TimedOut` stays `false`, `ExitCode` keeps the leader's exit code, and
+surviving children stay alive. Older `ate-env-api` servers and older guest snapshots reject
+`WaitForOutputEOF: true` with non-retryable `ErrInvalidArgument` (`Retryable` returns `false`).
 
 When the output stream breaks while the command runs (the router's five-minute route timeout, a
 suspend and resume, an `ate-env-api` restart), `Run` reopens it from the bytes it has received, so

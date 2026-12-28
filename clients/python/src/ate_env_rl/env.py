@@ -291,6 +291,7 @@ class Env:
         env: Mapping[str, str] | None = None,
         stdin: bool = False,
         timeout: float | timedelta | None = None,
+        wait_for_output_eof: bool = False,
     ) -> Process:
         """Launch a process in the background and return a handle to it.
 
@@ -298,9 +299,23 @@ class Env:
         Process.write_input(); otherwise the process reads EOF immediately.
         timeout (seconds or timedelta) kills the process with SIGKILL when it
         elapses; None applies the guest default.
+        wait_for_output_eof=True asks the guest to wait until stdout and stderr
+        reach EOF before reporting exit (bounded by timeout or the guest's
+        default timeout, floored at the guest's output exit grace, and unbounded
+        when both timeouts are zero). While waiting, the process keeps its
+        concurrency slot, and a background child holding stdout or stderr open
+        delays the exit until it closes them or timeout expires; on timeout
+        detach, timed_out stays False, exit_code keeps the leader's status, and
+        surviving children stay alive. Has no effect on PTY processes. Older
+        ate-env-api servers and older guest snapshots reject wait_for_output_eof=True
+        with non-retryable InvalidArgumentError.
         """
         req = guest_pb2.StartProcessRequest(
-            command=list(command), cwd=cwd, env=dict(env or {}), stdin=stdin
+            command=list(command),
+            cwd=cwd,
+            env=dict(env or {}),
+            stdin=stdin,
+            wait_for_output_eof=wait_for_output_eof,
         )
         if timeout is not None:
             req.timeout.FromTimedelta(
@@ -364,6 +379,7 @@ class Env:
         cwd: str = "",
         env: Mapping[str, str] | None = None,
         timeout: float | timedelta | None = None,
+        wait_for_output_eof: bool = False,
     ) -> ShellResult:
         """Run `sh -c command_line`, feed it stdin, and capture output and exit status.
 
@@ -374,6 +390,13 @@ class Env:
         StartProcess once and never retries it. If the guest no longer has
         the process, it raises ProcessLostError. Bound the call with an
         asyncio timeout: a reopen wakes a suspended environment.
+
+        wait_for_output_eof=True asks the guest to wait until stdout and stderr
+        reach EOF before reporting exit instead of stopping after the guest's
+        output exit grace (bounded by timeout or the guest default, floored at
+        the output grace, unbounded when both are zero; on timeout detach,
+        timed_out stays False and surviving children stay alive; older servers
+        and guest snapshots reject True with non-retryable InvalidArgumentError).
         """
         outer = not in_handle_span.get() and not in_env_span.get()
         fault_phase = metrics.current_fault_phase(FAULT_PHASE_DURING_EPISODE)
@@ -417,6 +440,7 @@ class Env:
                         env=env,
                         stdin=stdin is not None,
                         timeout=timeout,
+                        wait_for_output_eof=wait_for_output_eof,
                     )
                     if stdin is not None:
                         await proc.write_input(

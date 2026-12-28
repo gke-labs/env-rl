@@ -576,6 +576,8 @@ class SandboxHandle:
         timeout_s: float | None = None,
         check: bool = True,
         phase: str | None = None,
+        *,
+        wait_for_output_eof: bool = False,
     ) -> ExecResult:
         """Execute command inside the sandbox.
 
@@ -588,6 +590,22 @@ class SandboxHandle:
         in the exec family. Unset, a command counts as grading only if it
         contains one of ``DEFAULT_GRADE_COMMAND_MARKERS`` (none by default);
         ``""`` opts out.
+        ``wait_for_output_eof=True`` asks the guest to wait until stdout and
+        stderr reach EOF before reporting exit (bounded by ``timeout_s`` and
+        floored at the guest's output exit grace). Through ``SandboxHandle``,
+        ``timeout_s=None`` uses ``default_timeout_s`` (120.0 s by default), and
+        ``SubstrateEnvClientRuntime.exec_async`` stops every call at
+        ``timeout_s + 5.0`` s (``RS-26``), so ``timeout_s=0`` does not wait
+        unboundedly here; use ``Env.start_process`` or ``Env.shell`` when you
+        need the guest default timeout or an unbounded wait. While waiting,
+        the process keeps its concurrency slot and a background child holding
+        stdout or stderr open delays return until it closes them or
+        ``timeout_s`` expires; on timeout detach, ``timed_out`` stays ``False``
+        and surviving children stay alive. Older servers and guest snapshots
+        reject ``True`` with ``SandboxProtocolError`` (non-retryable
+        ``INVALID_ARGUMENT``), and older custom ``RuntimeGuestHook`` subclasses
+        that omit the parameter raise ``TypeError`` when ``True`` (while
+        staying compatible when ``False``).
         Returns ExecResult.
         """
         to_s = self.default_timeout_s if timeout_s is None else timeout_s
@@ -623,7 +641,16 @@ class SandboxHandle:
                     # The runtime's output follow records its resumes on this span.
                     span_token = handle_exec_span.set(span)
                     try:
-                        res = self.runtime.exec(command, cwd=cwd, env=env, timeout_s=to_s)
+                        if wait_for_output_eof:
+                            res = self.runtime.exec(
+                                command,
+                                cwd=cwd,
+                                env=env,
+                                timeout_s=to_s,
+                                wait_for_output_eof=True,
+                            )
+                        else:
+                            res = self.runtime.exec(command, cwd=cwd, env=env, timeout_s=to_s)
                     finally:
                         handle_exec_span.reset(span_token)
                     status = self._exec_status(res, check)
@@ -653,6 +680,8 @@ class SandboxHandle:
         timeout_s: float | None = None,
         check: bool = True,
         phase: str | None = None,
+        *,
+        wait_for_output_eof: bool = False,
     ) -> ExecResult:
         """Asynchronously execute command inside the sandbox; see ``exec``."""
         to_s = self.default_timeout_s if timeout_s is None else timeout_s
@@ -688,9 +717,18 @@ class SandboxHandle:
                     # The runtime's output follow records its resumes on this span.
                     span_token = handle_exec_span.set(span)
                     try:
-                        res = await self.runtime.exec_async(
-                            command, cwd=cwd, env=env, timeout_s=to_s
-                        )
+                        if wait_for_output_eof:
+                            res = await self.runtime.exec_async(
+                                command,
+                                cwd=cwd,
+                                env=env,
+                                timeout_s=to_s,
+                                wait_for_output_eof=True,
+                            )
+                        else:
+                            res = await self.runtime.exec_async(
+                                command, cwd=cwd, env=env, timeout_s=to_s
+                            )
                     finally:
                         handle_exec_span.reset(span_token)
                     status = self._exec_status(res, check)

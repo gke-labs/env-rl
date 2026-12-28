@@ -368,13 +368,13 @@
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "0555315790971a9c1f95af04b05d0132181f4663b89f7e32408991ab561574c6"
+        "sha256": "fd8e762cfa2e29a0eac491297408d596db18bf15f0e584c00d3f619d3dda541b"
       },
       "Tracker.pruneExpired": {
         "models": [
           "output_resume.dfy"
         ],
-        "sha256": "cfa826c7f993769edfb9c79e1d94870b0192af92f2662fed2efd998ef9d9b480"
+        "sha256": "b88916d6fdcdc11549432390f536f7ff1a3c337cb89a17ca5f5a5432eba7396d"
       },
       "Tracker.forget": {
         "models": [
