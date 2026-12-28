@@ -411,6 +411,7 @@ type Report struct {
 	CreateCacheMisses   int  `json:"create_cache_misses,omitempty"`
 	inferredCacheHits   int
 	inferredCacheMisses int
+	snapshotWakes       int
 	stepActiveCounts    map[int]int
 	stepCreatedCounts   map[int]int
 	stepReusedCounts    map[int]int
@@ -760,7 +761,10 @@ func (b *Builder) Add(e Event) {
 				switch e.Event {
 				case EventCreate, EventTTFI, EventWake, EventFork:
 					b.markEnvState(e.Env, e.Step, "active")
-				case EventSuspend, EventSnapshotCreate:
+				case EventSuspend:
+					// EventSnapshotCreate stays out of paused state so a
+					// leader's transient suspend before Steps does not inflate
+					// parked-fleet counts or flip lifecycle_policy.mode.
 					b.markEnvState(e.Env, e.Step, "paused")
 				case EventDelete:
 					b.markEnvState(e.Env, e.Step, "deleted")
@@ -1127,9 +1131,12 @@ func (b *Builder) Add(e Event) {
 			st.ReleaseOverlapMS = e.ReleaseOverlapMS
 		}
 	case EventWake:
+		if e.Phase == PhaseSnapshotWake {
+			b.rep.snapshotWakes++
+		}
 		if e.OK {
 			b.wakes[e.Step] = append(b.wakes[e.Step], e.DurMS)
-			if e.Step > 0 {
+			if e.Step > 0 && e.Phase != PhaseSnapshotWake {
 				b.stepReused[e.Step]++
 			}
 		}
@@ -1676,7 +1683,7 @@ func inferLifecyclePolicy(rep *Report, existing *schema.SandboxLifecyclePolicy) 
 			pol.PrewarmAtStart = true
 		}
 		hasWarming := pm != "ephemeral" || rep.Reused > 0 || rep.StandingPoolSize > 0 || rep.PausedSandboxes > 0 || pol.IdleAutoParkEnabled
-		if st, ok := rep.StatFor(EventWake, ""); ok && st.Count > 0 {
+		if st, ok := rep.StatFor(EventWake, ""); ok && st.Count > rep.snapshotWakes {
 			hasWarming = true
 			if pol.PerStepWarming == "" || pol.PerStepWarming == "none" {
 				pol.PerStepWarming = "wake_on_demand"

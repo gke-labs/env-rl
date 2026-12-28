@@ -621,15 +621,30 @@ func (b *EnvBackend) CreateFromSnapshot(ctx context.Context, id, snapshotID, ima
 }
 
 // DeleteSnapshot implements Snapshotter with force=false, under the backend's
-// delete cap and retries.
+// delete cap and retries. It preserves NotFound when no earlier attempt ended
+// with an unknown outcome (for example after ResourceExhausted), and returns
+// nil when NotFound follows a cut-off attempt whose delete may have succeeded.
 func (b *EnvBackend) DeleteSnapshot(ctx context.Context, snapshotID string) error {
+	var (
+		sawUnknown   bool
+		lastNotFound error
+	)
 	err := b.deletes.do(ctx, func(ctx context.Context) error {
-		return b.client.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{
+		derr := b.client.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{
 			Id:       snapshotID,
 			Atespace: b.atespace,
 			Force:    false,
 		})
+		if isNotFound(derr) {
+			lastNotFound = derr
+		} else if snapshotOutcomeUnknown(derr) {
+			sawUnknown = true
+		}
+		return derr
 	})
+	if err == nil && lastNotFound != nil && !sawUnknown {
+		err = lastNotFound
+	}
 	if err != nil {
 		return fmt.Errorf("delete snapshot %s: %w", snapshotID, err)
 	}

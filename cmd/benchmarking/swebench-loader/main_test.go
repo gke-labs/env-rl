@@ -42,6 +42,7 @@ import (
 
 	"github.com/agent-substrate/env/internal/benchmarking/schema"
 	"github.com/agent-substrate/env/internal/benchmarking/swebench"
+	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"pgregory.net/rapid"
 )
 
@@ -2700,6 +2701,112 @@ func TestSL39RunCmdSnapshotAfterSetupFlags(t *testing.T) {
 	if data, rerr := os.ReadFile(eventsOut); rerr == nil && len(bytes.TrimSpace(data)) > 0 {
 		t.Fatalf("unexpected events written on refused run: %s", data)
 	}
+
+	t.Run("checks snapshots before truncating out or running preflight", func(t *testing.T) {
+		testBackendOverride = nil
+		t.Setenv("SUBSTRATE_ENV_AUTH_TOKEN", "")
+		api := &noSnapshotPreflightAPI{}
+		srv := grpc.NewServer()
+		ateenvv1alpha.RegisterEnvironmentServiceServer(srv, api)
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		go func() { _ = srv.Serve(lis) }()
+		t.Cleanup(srv.Stop)
+
+		pfDir := t.TempDir()
+		plan := schema.ImagePlacement{
+			SchemaVersion: schema.SchemaVersion,
+			UnpackFactor:  1,
+			Replication:   1,
+			Domains: []schema.PlacementDomain{
+				{Name: "d0", Selector: map[string]string{"ate-env/domain": "d0"}, Nodes: 1},
+			},
+			Images: []schema.ImagePlacementEntry{
+				{Image: "reg/cmd@" + digest, Domains: []string{"d0"}},
+			},
+		}
+		planBytes, err := json.Marshal(plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		planPath := filepath.Join(pfDir, "image-placement.json")
+		if err := os.WriteFile(planPath, planBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		outPath := filepath.Join(pfDir, "events.jsonl")
+		const prior = "keep-me\n"
+		if err := os.WriteFile(outPath, []byte(prior), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		err = runCmd([]string{
+			"-endpoint", lis.Addr().String(),
+			"-dataset", manifest,
+			"-mode", "steps",
+			"-park", "delete",
+			"-snapshot-after-setup",
+			"-placement", planPath,
+			"-preflight",
+			"-run-id", "snap-pf",
+			"-out", outPath,
+		})
+		if err == nil || !strings.Contains(err.Error(), "does not serve snapshots") {
+			t.Fatalf("runCmd = %v, want error naming missing snapshots feature", err)
+		}
+		api.mu.Lock()
+		infoCalls, ensureCalls, warmCalls := api.infoCalls, api.ensureCalls, api.warmCalls
+		api.mu.Unlock()
+		if infoCalls != 1 || ensureCalls != 0 || warmCalls != 0 {
+			t.Errorf("calls: info=%d ensure=%d warm=%d, want 1/0/0", infoCalls, ensureCalls, warmCalls)
+		}
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", outPath, err)
+		}
+		if string(got) != prior {
+			t.Errorf("-out content = %q, want untouched %q", got, prior)
+		}
+		for _, name := range []string{"preflight-events.jsonl", "preflight-coverage.json"} {
+			if _, err := os.Stat(filepath.Join(pfDir, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s stat err = %v, want not exist", name, err)
+			}
+		}
+	})
+}
+
+type noSnapshotPreflightAPI struct {
+	ateenvv1alpha.UnimplementedEnvironmentServiceServer
+	mu          sync.Mutex
+	infoCalls   int
+	ensureCalls int
+	warmCalls   int
+}
+
+func (a *noSnapshotPreflightAPI) GetServerInfo(context.Context, *ateenvv1alpha.GetServerInfoRequest) (*ateenvv1alpha.GetServerInfoResponse, error) {
+	a.mu.Lock()
+	a.infoCalls++
+	a.mu.Unlock()
+	return &ateenvv1alpha.GetServerInfoResponse{
+		Server:   "ate-env-api",
+		Version:  "test",
+		Features: []string{"rootfs_image"},
+	}, nil
+}
+
+func (a *noSnapshotPreflightAPI) EnsureImageTemplate(context.Context, *ateenvv1alpha.EnsureImageTemplateRequest) (*ateenvv1alpha.ImageStatus, error) {
+	a.mu.Lock()
+	a.ensureCalls++
+	a.mu.Unlock()
+	return &ateenvv1alpha.ImageStatus{}, nil
+}
+
+func (a *noSnapshotPreflightAPI) WarmImage(*ateenvv1alpha.WarmImageRequest, grpc.ServerStreamingServer[ateenvv1alpha.WarmImageEvent]) error {
+	a.mu.Lock()
+	a.warmCalls++
+	a.mu.Unlock()
+	return nil
 }
 
 // TestSL22LoadScheduleTrajectories checks SL-22: loading sibling trajectories,

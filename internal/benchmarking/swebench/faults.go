@@ -27,7 +27,10 @@ import (
 	"github.com/agent-substrate/env/internal/benchmarking/schema"
 )
 
-var nonZeroExitRe = regexp.MustCompile(`(?i)\b(?:exit(?:ed)?(?:\s+with\s+code)?\s+-?\d+|exit\s+-?\d+,\s*expected\s+-?\d+|returncode=-?\d+)`)
+var (
+	nonZeroExitRe              = regexp.MustCompile(`(?i)\b(?:exit(?:ed)?(?:\s+with\s+code)?\s+-?\d+|exit\s+-?\d+,\s*expected\s+-?\d+|returncode=-?\d+)`)
+	createFromSnapshotPrefixRe = regexp.MustCompile(`^create \S+ from snapshot \S+: `)
+)
 
 type faultBucketKey struct {
 	tier     schema.FaultTier
@@ -836,9 +839,14 @@ func isNoCapacityError(msgLower string) bool {
 	) {
 		return true
 	}
-	if strings.Contains(msgLower, "resourceexhausted") &&
-		!containsAny(msgLower, "error 429", "ratelimitexceeded", "snapshot", "suspend", "restore", "delete") {
-		return true
+	if strings.Contains(msgLower, "resourceexhausted") {
+		// Strip EnvBackend.CreateFromSnapshot's wrapper so "from snapshot <id>"
+		// does not mask a capacity quota error, while keeping real snapshot
+		// quota errors in the underlying message filtered out.
+		detail := createFromSnapshotPrefixRe.ReplaceAllString(msgLower, "")
+		if !containsAny(detail, "error 429", "ratelimitexceeded", "snapshot", "suspend", "restore", "delete") {
+			return true
+		}
 	}
 	return false
 }

@@ -1575,6 +1575,20 @@ func runCmd(args []string) (retErr error) {
 		preflightWarmer = w
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// Check the server's snapshots feature before creating -out or running
+	// -preflight so a refused run leaves -out untouched and creates no probe
+	// environments. Run keeps its own check for library callers.
+	if *snapAfterSetup {
+		if eb, ok := backend.(*swebench.EnvBackend); ok {
+			if err := eb.CheckSnapshots(ctx); err != nil {
+				return err
+			}
+		}
+	}
+
 	var rec *swebench.Recorder
 	var f *os.File
 	if *eventsDir != "" {
@@ -1628,9 +1642,6 @@ func runCmd(args []string) (retErr error) {
 			}
 		}
 	}()
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	if *preflightFlag {
 		dir := preflightFilesDir(*eventsDir)

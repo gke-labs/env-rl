@@ -1058,9 +1058,7 @@ func (r *runner) plan() ([]*environment, error) {
 				traj: traj,
 			}
 			if r.cfg.SnapshotAfterSetup {
-				if e.snapKey, err = makeSnapshotKey(in, traj); err != nil {
-					return nil, err
-				}
+				e.snapKey = makeSnapshotKey(in, traj)
 			}
 			envs = append(envs, e)
 		}
@@ -1965,7 +1963,9 @@ func (r *runner) createFresh(ctx context.Context, e *environment, step int) bool
 		r.rec.Record(task)
 		r.countTask(e, step, false, nil)
 		r.log.Warn("create failed", slog.String("env", e.id), slog.String("err", err.Error()))
-		// Unblock waiting followers before the cleanup delete runs.
+		// Unblock waiting followers before the cleanup delete runs. When
+		// -create-width is below -width, createGated still holds createSem
+		// until Backend.Delete finishes.
 		r.failSnapshotLeader(ctx, e)
 		// The server may still finish a create whose call failed or timed
 		// out on our side; delete by name so it cannot leak or collide.
@@ -2171,6 +2171,7 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 			}
 		} else if wakeAfterSnapshot {
 			we := r.event(EventWake, e, step, time.Since(stepStart), err)
+			we.Phase = PhaseSnapshotWake
 			we.Attempts = attempts
 			if r.wakeSem != nil && err == nil {
 				we.Metrics = map[string]float64{

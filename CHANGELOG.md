@@ -15,6 +15,7 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   worker selectors) without holding `-width`, `-create-width`, or `-wake-width` slots while waiting.
   Teardown deletes created and cut-off snapshots with `force=false` after every environment delete
   finishes, unless `-keep` is set. Adds `snapshot_create` and `snapshot_delete` events,
+  `PhaseSnapshotWake` (`phase=snapshot_wake` on leader post-snapshot `wake` events),
   `snapshot_resume` in `event.schema.json`, `snapshot_after_setup` in `LoaderLabelKeys` and
   `run_fleet_bench.py`'s `LOADER_LABEL_KEYS`, seeded/unseeded create counts in text and Markdown
   reports, and fault classification for snapshot events (`SL-37` to `SL-40`, Ref #13).

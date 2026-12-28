@@ -93,6 +93,7 @@ type snapshotFake struct {
 	onDeleteSnapHook     func(ctx context.Context, snapshotID string) error
 	onRunHook            func(ctx context.Context, id, cmd string, seeded bool) (Result, bool, error)
 	onDeleteEnvHook      func(ctx context.Context, id string) error
+	onDeleteByIDHook     func(ctx context.Context, id string)
 }
 
 func newSnapshotFake() *snapshotFake {
@@ -173,6 +174,9 @@ func (f *snapshotFake) Delete(ctx context.Context, id string) error {
 	}
 	f.activeEnvDels.Add(1)
 	defer f.activeEnvDels.Add(-1)
+	if f.onDeleteByIDHook != nil {
+		f.onDeleteByIDHook(ctx, id)
+	}
 	f.recordOp("delete_by_id:" + id)
 	return f.fakeBackend.Delete(ctx, id)
 }
@@ -522,6 +526,88 @@ steps:
 		}
 	})
 
+	t.Run("distinct keys for different image and different name with identical setup", func(t *testing.T) {
+		instA := instances(1)[0]
+		instB := instA
+		instB.Image = "reg/other@sha256:" + strings.Repeat("b", 64)
+		if makeSnapshotKey(instA, traj) == makeSnapshotKey(instB, traj) {
+			t.Fatal("same instanceID with different image produced identical snapshotKey")
+		}
+
+		makeNamed := func(name string) *Trajectory {
+			return mustParseSnapshotTraj(t, fmt.Sprintf(`
+name: %s
+setup:
+  - name: init
+    run: "same-setup"
+steps:
+  - name: work
+    run: "work-cmd"
+    reward: true
+`, name))
+		}
+		tA, tB := makeNamed("name-a"), makeNamed("name-b")
+		if makeSnapshotKey(instA, tA) == makeSnapshotKey(instA, tB) {
+			t.Fatal("different trajectory names with identical setup produced identical snapshotKey")
+		}
+		f := newSnapshotFake()
+		var out bytes.Buffer
+		cfg := baseConfig(t, f, &out)
+		cfg.Trajectory = nil
+		cfg.Trajectories = []*Trajectory{tA, tB}
+		cfg.Mode, cfg.Park, cfg.SnapshotAfterSetup = ModeSteps, ParkDelete, true
+		cfg.Instances, cfg.Rollouts, cfg.Steps, cfg.Width = []Instance{instA}, 4, 1, 4
+		sum, err := Run(context.Background(), cfg)
+		if err != nil || sum.Failed != 0 {
+			t.Fatalf("Run = (%+v, %v)", sum, err)
+		}
+		if len(f.snapCreates) != 2 || len(f.snapSeeds) != 2 {
+			t.Fatalf("snapCreates=%d snapSeeds=%d, want 2 and 2", len(f.snapCreates), len(f.snapSeeds))
+		}
+	})
+
+	t.Run("distinct keys for binary non-UTF-8 write.file payloads", func(t *testing.T) {
+		loadBin := func(sub string, payload []byte) *Trajectory {
+			dir := filepath.Join(t.TempDir(), sub)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "blob.bin"), payload, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			yamlPath := filepath.Join(dir, "t.yaml")
+			src := "name: bin\nsetup:\n  - name: put\n    write:\n      path: /tmp/blob\n      file: blob.bin\nsteps:\n  - name: work\n    run: work-cmd\n    reward: true\n"
+			if err := os.WriteFile(yamlPath, []byte(src), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			tr, err := LoadTrajectoryFile(yamlPath)
+			if err != nil {
+				t.Fatalf("LoadTrajectoryFile(%s): %v", yamlPath, err)
+			}
+			return tr
+		}
+		t1 := loadBin("d1", []byte{0x80, 0x01, 0xff})
+		t2 := loadBin("d2", []byte{0x81, 0x01, 0xfe})
+		inst := instances(1)[0]
+		if makeSnapshotKey(inst, t1) == makeSnapshotKey(inst, t2) {
+			t.Fatal("distinct non-UTF-8 binary write.file payloads collided in makeSnapshotKey")
+		}
+		f := newSnapshotFake()
+		var out bytes.Buffer
+		cfg := baseConfig(t, f, &out)
+		cfg.Trajectory = nil
+		cfg.Trajectories = []*Trajectory{t1, t2}
+		cfg.Mode, cfg.Park, cfg.SnapshotAfterSetup = ModeSteps, ParkDelete, true
+		cfg.Instances, cfg.Rollouts, cfg.Steps, cfg.Width = []Instance{inst}, 4, 1, 4
+		sum, err := Run(context.Background(), cfg)
+		if err != nil || sum.Failed != 0 {
+			t.Fatalf("Run = (%+v, %v)", sum, err)
+		}
+		if len(f.snapCreates) != 2 || len(f.snapSeeds) != 2 {
+			t.Fatalf("snapCreates=%d snapSeeds=%d, want 2 and 2", len(f.snapCreates), len(f.snapSeeds))
+		}
+	})
+
 	t.Run("leader first step after snapshot retries transient error and records wake", func(t *testing.T) {
 		f := newSnapshotFake()
 		var leaderWorkAttempts atomic.Int32
@@ -557,8 +643,8 @@ steps:
 			t.Fatalf("wake events = %+v, want 1", wakes)
 		}
 		w := wakes[0]
-		if w.Env != leader || !w.OK || w.Attempts != 3 {
-			t.Errorf("wake = %+v, want env=%s ok=true attempts=3", w, leader)
+		if w.Env != leader || !w.OK || w.Attempts != 3 || w.Phase != PhaseSnapshotWake {
+			t.Errorf("wake = %+v, want env=%s ok=true attempts=3 phase=%s", w, leader, PhaseSnapshotWake)
 		}
 		if _, ok := w.Metrics["wake_sem_wait_ms"]; !ok {
 			t.Errorf("wake metrics = %v, want wake_sem_wait_ms", w.Metrics)
@@ -566,6 +652,110 @@ steps:
 		if _, ok := w.Metrics["wake_with_wake_sem_ms"]; !ok {
 			t.Errorf("wake metrics = %v, want wake_with_wake_sem_ms", w.Metrics)
 		}
+	})
+
+	t.Run("leader wakes once, releases wakeSem before Steps[1].Think, and does not retry Steps[1]", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			twoStep := mustParseSnapshotTraj(t, `
+name: two-step-wake
+setup:
+  - name: setup1
+    run: "setup-1"
+steps:
+  - name: w1
+    run: "work-1"
+  - name: w2
+    think: 200ms
+    run: "work-2"
+    reward: true
+`)
+			f := newSnapshotFake()
+			insts := instances(2)
+			var out bytes.Buffer
+			cfg := baseConfig(t, f, &out)
+			cfg.Trajectory = twoStep
+			cfg.Mode, cfg.Park, cfg.SnapshotAfterSetup = ModeSteps, ParkSuspend, true
+			cfg.Instances, cfg.Rollouts, cfg.Steps = insts, 1, 1
+			cfg.Width, cfg.WakeWidth = 2, 1
+			cfg.WakeBackoff = time.Millisecond
+			cfg.WakeBudget = time.Second
+
+			leader0 := EnvID(cfg.RunID, insts[0].InstanceID, 0)
+			leader1 := EnvID(cfg.RunID, insts[1].InstanceID, 0)
+			var (
+				ready       atomic.Int32
+				bothSnapped = make(chan struct{})
+				w2Attempts  atomic.Int32
+				mu          sync.Mutex
+				w1Start     = map[string]time.Time{}
+				w1End       = map[string]time.Time{}
+				w2Start     = map[string]time.Time{}
+			)
+			f.onCreateSnapHook = func(ctx context.Context, _, _ string) error {
+				if ready.Add(1) == 2 {
+					close(bothSnapped)
+				}
+				select {
+				case <-bothSnapped:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			f.onRunHook = func(_ context.Context, id, cmd string, _ bool) (Result, bool, error) {
+				switch cmd {
+				case "work-1":
+					mu.Lock()
+					w1Start[id] = time.Now()
+					mu.Unlock()
+					time.Sleep(10 * time.Millisecond)
+					mu.Lock()
+					w1End[id] = time.Now()
+					mu.Unlock()
+					return Result{Stdout: "ok"}, true, nil
+				case "work-2":
+					mu.Lock()
+					w2Start[id] = time.Now()
+					mu.Unlock()
+					if id == leader0 {
+						w2Attempts.Add(1)
+						return Result{}, true, status.Error(codes.Unavailable, "step 2 transient")
+					}
+					return Result{Stdout: "ok"}, true, nil
+				}
+				return Result{Stdout: "ok"}, true, nil
+			}
+
+			sum, err := Run(context.Background(), cfg)
+			if err != nil || sum.Tasks != 2 || sum.Failed != 1 {
+				t.Fatalf("Run = (%+v, %v), want 2 tasks, 1 failed", sum, err)
+			}
+			if got := w2Attempts.Load(); got != 1 {
+				t.Errorf("Steps[1] attempts on leader0 = %d, want 1 (no retry)", got)
+			}
+			first, second := leader0, leader1
+			if w1Start[second].Before(w1Start[first]) {
+				first, second = second, first
+			}
+			if w1Start[second].Before(w1End[first]) {
+				t.Errorf("second leader w1 started at %v before first w1 ended at %v", w1Start[second], w1End[first])
+			}
+			if !w1Start[second].Before(w2Start[first]) {
+				t.Errorf("second leader w1 started at %v, want during first leader Steps[1].Think (before %v)", w1Start[second], w2Start[first])
+			}
+			wakesByEnv := map[string]int{}
+			for _, ev := range parseEvents(t, out.String()) {
+				if ev.Event == EventWake {
+					wakesByEnv[ev.Env]++
+					if ev.Phase != PhaseSnapshotWake {
+						t.Errorf("wake phase = %q, want %q", ev.Phase, PhaseSnapshotWake)
+					}
+				}
+			}
+			if wakesByEnv[leader0] != 1 || wakesByEnv[leader1] != 1 {
+				t.Errorf("wakesByEnv = %v, want 1 per leader", wakesByEnv)
+			}
+		})
 	})
 
 	t.Run("CreateSnapshot respects CreateTimeout", func(t *testing.T) {
@@ -945,6 +1135,46 @@ steps:
 		})
 	}
 
+	t.Run("leader Create failure unblocks follower before cleanup Delete finishes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newSnapshotFake()
+			var out bytes.Buffer
+			cfg := baseConfig(t, f, &out)
+			cfg.Trajectory = traj
+			cfg.Mode, cfg.Park, cfg.SnapshotAfterSetup = ModeSteps, ParkDelete, true
+			cfg.Instances, cfg.Rollouts, cfg.Steps, cfg.Width = instances(1), 2, 1, 2
+			leader := EnvID(cfg.RunID, cfg.Instances[0].InstanceID, 0)
+			f.failCreate[leader] = true
+
+			followerStarted := make(chan struct{})
+			var startedBeforeDeleteDone atomic.Bool
+			f.onCreateHook = func(_ context.Context, id, _ string) error {
+				if id != leader {
+					close(followerStarted)
+				}
+				return nil
+			}
+			f.onDeleteByIDHook = func(_ context.Context, id string) {
+				if id != leader {
+					return
+				}
+				select {
+				case <-followerStarted:
+					startedBeforeDeleteDone.Store(true)
+				case <-time.After(time.Second):
+				}
+			}
+
+			sum, err := Run(context.Background(), cfg)
+			if err != nil || sum.Tasks != 2 || sum.Failed != 1 {
+				t.Fatalf("Run = (%+v, %v), want 2 tasks, 1 failed", sum, err)
+			}
+			if !startedBeforeDeleteDone.Load() {
+				t.Fatal("follower did not start Create before leader cleanup Delete finished")
+			}
+		})
+	})
+
 	t.Run("failed key clears before next park delete step", func(t *testing.T) {
 		f := newSnapshotFake()
 		var snapCalls atomic.Int32
@@ -1062,10 +1292,7 @@ func TestSL37SnapshotIDFormat(t *testing.T) {
 		re := regexp.MustCompile(`^snap-` + regexp.QuoteMeta(runID) + `-[0-9a-f]{12}-[0-9a-f]{16}$`)
 		seen := map[string]bool{}
 		for range 16 {
-			id, err := newSnapshotID(runID, key)
-			if err != nil {
-				t.Fatalf("newSnapshotID(%q): %v", runID, err)
-			}
+			id := newSnapshotID(runID, key)
 			if !portproxy.IsDNSLabel(id) {
 				t.Errorf("id %q is not a valid DNS-1123 label", id)
 			}
@@ -1086,11 +1313,7 @@ func TestSL37SnapshotIDFormat(t *testing.T) {
 	}
 
 	digestOf := func(k snapshotKey) string {
-		id, err := newSnapshotID("r", k)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return strings.Split(id, "-")[2]
+		return strings.Split(newSnapshotID("r", k), "-")[2]
 	}
 	k1 := snapshotKey{instanceID: "a\x00b", image: "c", trajectory: "t", setupHash: "h"}
 	k2 := snapshotKey{instanceID: "a", image: "b\x00c", trajectory: "t", setupHash: "h"}
@@ -1109,6 +1332,12 @@ type recordedCreateEnv struct {
 	workerSelector map[string]string
 }
 
+type recordedCreateSnap struct {
+	id          string
+	atespace    string
+	sourceEnvID string
+}
+
 type recordedDeleteSnap struct {
 	id       string
 	atespace string
@@ -1116,19 +1345,20 @@ type recordedDeleteSnap struct {
 }
 
 type snapshotAPITestEnv struct {
-	addr         string
-	workDir      string
-	control      *fakecontrol.Server
-	router       *fakerouter.Router
-	guestSrv     *grpc.Server
-	rateLimitDel atomic.Int32
+	addr     string
+	workDir  string
+	control  *fakecontrol.Server
+	router   *fakerouter.Router
+	guestSrv *grpc.Server
 
-	mu         sync.Mutex
-	createEnvs []recordedCreateEnv
-	deleteSnap []recordedDeleteSnap
+	mu           sync.Mutex
+	failDelCodes []codes.Code
+	createEnvs   []recordedCreateEnv
+	createSnaps  []recordedCreateSnap
+	deleteSnap   []recordedDeleteSnap
 }
 
-func newSnapshotAPITestEnv(t *testing.T) *snapshotAPITestEnv {
+func newSnapshotAPITestEnv(t *testing.T, atespace string) *snapshotAPITestEnv {
 	t.Helper()
 	control := fakecontrol.New()
 	controlAddr, stopControl, err := control.Serve()
@@ -1138,7 +1368,7 @@ func newSnapshotAPITestEnv(t *testing.T) *snapshotAPITestEnv {
 	t.Cleanup(stopControl)
 
 	control.AddTemplate(&ateapipb.ActorTemplate{
-		Metadata: &ateapipb.ResourceMetadata{Atespace: "ate-env", Name: "default-template", Uid: "tmpl-uid-1"},
+		Metadata: &ateapipb.ResourceMetadata{Atespace: atespace, Name: "default-template", Uid: "tmpl-uid-1"},
 		Containers: []*ateapipb.Container{{
 			Name:    "guest",
 			Image:   "example.com/ate-env-guest@" + goodDigest,
@@ -1155,7 +1385,7 @@ func newSnapshotAPITestEnv(t *testing.T) *snapshotAPITestEnv {
 			return true
 		case ateapipb.ActorState_ACTOR_STATE_SUSPENDED:
 			_, _ = control.ResumeActor(context.Background(), &ateapipb.ResumeActorRequest{
-				Actor: &ateapipb.ObjectRef{Atespace: "ate-env", Name: id},
+				Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: id},
 			})
 		}
 		return false
@@ -1206,6 +1436,14 @@ func newSnapshotAPITestEnv(t *testing.T) *snapshotAPITestEnv {
 				workerSelector: maps.Clone(r.GetWorkerSelector()),
 			})
 			te.mu.Unlock()
+		case *ateenvv1alpha.CreateSnapshotRequest:
+			te.mu.Lock()
+			te.createSnaps = append(te.createSnaps, recordedCreateSnap{
+				id:          r.GetId(),
+				atespace:    r.GetAtespace(),
+				sourceEnvID: r.GetSourceEnvironmentId(),
+			})
+			te.mu.Unlock()
 		case *ateenvv1alpha.DeleteSnapshotRequest:
 			te.mu.Lock()
 			te.deleteSnap = append(te.deleteSnap, recordedDeleteSnap{
@@ -1213,11 +1451,15 @@ func newSnapshotAPITestEnv(t *testing.T) *snapshotAPITestEnv {
 				atespace: r.GetAtespace(),
 				force:    r.GetForce(),
 			})
-			te.mu.Unlock()
-			if te.rateLimitDel.Add(-1) >= 0 {
-				return nil, status.Error(codes.ResourceExhausted, "rate limited")
+			var inject codes.Code
+			if len(te.failDelCodes) > 0 {
+				inject = te.failDelCodes[0]
+				te.failDelCodes = te.failDelCodes[1:]
 			}
-			te.rateLimitDel.Add(1)
+			te.mu.Unlock()
+			if inject != codes.OK {
+				return nil, status.Errorf(inject, "injected delete snapshot error")
+			}
 		}
 		return handler(ctx, req)
 	}
@@ -1247,7 +1489,8 @@ func newSnapshotAPITestEnv(t *testing.T) *snapshotAPITestEnv {
 // ResourceExhausted retry, NotFound, and teardown cleanup of a cut-off
 // CreateTag that stored a tag.
 func TestSL37SnapshotAfterSetupOnEnvBackend(t *testing.T) {
-	te := newSnapshotAPITestEnv(t)
+	const testAtespace = "team-a"
+	te := newSnapshotAPITestEnv(t, testAtespace)
 	img := "reg/img@" + goodDigest
 	plan := &schema.ImagePlacement{
 		SchemaVersion: schema.SchemaVersion,
@@ -1261,7 +1504,7 @@ func TestSL37SnapshotAfterSetupOnEnvBackend(t *testing.T) {
 			{Image: img, Domains: []string{"d0", "d1"}},
 		},
 	}
-	b, err := NewEnvBackend(te.addr, "ate-env", "default-template", 1, "", WithPlacement(plan))
+	b, err := NewEnvBackend(te.addr, testAtespace, "default-template", 1, "", WithPlacement(plan))
 	if err != nil {
 		t.Fatalf("NewEnvBackend: %v", err)
 	}
@@ -1310,9 +1553,13 @@ steps:
 
 	te.mu.Lock()
 	creates := slices.Clone(te.createEnvs)
+	snapCreates := slices.Clone(te.createSnaps)
 	dels := slices.Clone(te.deleteSnap)
 	te.mu.Unlock()
 
+	if len(snapCreates) != 1 || snapCreates[0].atespace != testAtespace || snapCreates[0].sourceEnvID != EnvID("snap-e2e", inst.InstanceID, 0) {
+		t.Errorf("CreateSnapshot calls = %+v, want 1 in atespace %s", snapCreates, testAtespace)
+	}
 	if len(creates) != 3 {
 		t.Fatalf("CreateEnvironment calls = %d, want 3", len(creates))
 	}
@@ -1320,8 +1567,8 @@ steps:
 	var domains []string
 	var coldCount, seedCount int
 	for _, c := range creates {
-		if c.atespace != "ate-env" {
-			t.Errorf("create %s atespace = %q, want ate-env", c.id, c.atespace)
+		if c.atespace != testAtespace {
+			t.Errorf("create %s atespace = %q, want %s", c.id, c.atespace, testAtespace)
 		}
 		domains = append(domains, c.workerSelector["ate-env/domain"])
 		if c.sourceSnapshot == "" {
@@ -1344,8 +1591,8 @@ steps:
 	if !slices.Equal(domains, []string{"d0", "d0", "d1"}) {
 		t.Errorf("round-robin domains (sorted) = %v, want [d0 d0 d1]", domains)
 	}
-	if len(dels) != 1 || dels[0].id != seededSnap || dels[0].atespace != "ate-env" || dels[0].force {
-		t.Errorf("DeleteSnapshot calls = %+v, want 1 for %s with force=false", dels, seededSnap)
+	if len(dels) != 1 || dels[0].id != seededSnap || dels[0].atespace != testAtespace || dels[0].force {
+		t.Errorf("DeleteSnapshot calls = %+v, want 1 for %s in %s with force=false", dels, seededSnap, testAtespace)
 	}
 	if tags := te.control.TagNames(); len(tags) != 0 {
 		t.Errorf("remaining tags = %v, want none", tags)
@@ -1393,7 +1640,9 @@ steps:
 	if err := child.Delete(ctx); err != nil {
 		t.Fatalf("Delete direct-child: %v", err)
 	}
-	te.rateLimitDel.Store(1)
+	te.mu.Lock()
+	te.failDelCodes = []codes.Code{codes.ResourceExhausted}
+	te.mu.Unlock()
 	if err := b.DeleteSnapshot(ctx, directSnap); err != nil {
 		t.Fatalf("DeleteSnapshot after borrower delete: %v", err)
 	}
@@ -1437,6 +1686,90 @@ steps:
 	if !sawSnapDelOK {
 		t.Errorf("missing ok snapshot_delete event after cut-off cleanup:\n%s", cutOut.String())
 	}
+
+	// Cut-off CreateTag that did NOT store a tag: NotFound on first attempt or
+	// after ResourceExhausted emits no snapshot_delete event; NotFound after an
+	// Unavailable retry counts as deleted and emits one ok snapshot_delete event.
+	for _, tc := range []struct {
+		name      string
+		runID     string
+		inject    []codes.Code
+		wantCalls int
+		wantEvs   int
+	}{
+		{name: "first attempt NotFound", runID: "snap-nf-0", wantCalls: 1, wantEvs: 0},
+		{name: "ResourceExhausted then NotFound", runID: "snap-nf-1", inject: []codes.Code{codes.ResourceExhausted}, wantCalls: 2, wantEvs: 0},
+		{name: "Unavailable then NotFound", runID: "snap-nf-2", inject: []codes.Code{codes.Unavailable}, wantCalls: 2, wantEvs: 1},
+	} {
+		t.Run("unstored cut-off "+tc.name, func(t *testing.T) {
+			te.router.Register(EnvID(tc.runID, inst.InstanceID, 0), te.guestSrv)
+			te.control.FailCreateTags(1, codes.Unavailable, false)
+			te.mu.Lock()
+			te.failDelCodes = slices.Clone(tc.inject)
+			delBefore := len(te.deleteSnap)
+			te.mu.Unlock()
+
+			var nfOut bytes.Buffer
+			nfCfg := baseConfig(t, b, &nfOut)
+			nfCfg.RunID = tc.runID
+			nfCfg.Trajectory = traj
+			nfCfg.Mode, nfCfg.Park, nfCfg.SnapshotAfterSetup = ModeSteps, ParkDelete, true
+			nfCfg.Instances, nfCfg.Rollouts, nfCfg.Steps, nfCfg.Width = []Instance{inst}, 1, 1, 1
+			nfSum, err := Run(ctx, nfCfg)
+			if err != nil || nfSum.Tasks != 1 || nfSum.Failed != 1 {
+				t.Fatalf("Run = (%+v, %v), want 1 task, 1 failed", nfSum, err)
+			}
+			te.mu.Lock()
+			gotCalls := len(te.deleteSnap) - delBefore
+			te.mu.Unlock()
+			if gotCalls != tc.wantCalls {
+				t.Errorf("DeleteSnapshot calls = %d, want %d", gotCalls, tc.wantCalls)
+			}
+			var delEvs []Event
+			for _, ev := range parseEvents(t, nfOut.String()) {
+				if ev.Event == EventSnapshotDelete {
+					delEvs = append(delEvs, ev)
+				}
+			}
+			if len(delEvs) != tc.wantEvs {
+				t.Fatalf("snapshot_delete events = %+v, want %d", delEvs, tc.wantEvs)
+			}
+			for _, ev := range delEvs {
+				if !ev.OK || ev.Err != "" {
+					t.Errorf("snapshot_delete = %+v, want ok with empty err", ev)
+				}
+			}
+		})
+	}
+
+	// WithDeleteRate paces DeleteSnapshot calls through the backend limiter.
+	t.Run("WithDeleteRate paces DeleteSnapshot", func(t *testing.T) {
+		rb, err := NewEnvBackend(te.addr, testAtespace, "default-template", 1, "", WithDeleteRate(2))
+		if err != nil {
+			t.Fatalf("NewEnvBackend: %v", err)
+		}
+		t.Cleanup(func() { _ = rb.Close() })
+		te.mu.Lock()
+		delBefore := len(te.deleteSnap)
+		te.mu.Unlock()
+
+		rateCtx, rateCancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+		defer rateCancel()
+		for i := range 2 {
+			if err := rb.DeleteSnapshot(rateCtx, fmt.Sprintf("snap-rate-%d", i)); !isNotFound(err) {
+				t.Fatalf("delete %d within burst = %v, want NotFound", i, err)
+			}
+		}
+		if err := rb.DeleteSnapshot(rateCtx, "snap-rate-2"); err == nil || !strings.Contains(err.Error(), "delete rate cap") {
+			t.Fatalf("third DeleteSnapshot at 2/s with 400ms left = %v, want delete rate cap error", err)
+		}
+		te.mu.Lock()
+		gotCalls := len(te.deleteSnap) - delBefore
+		te.mu.Unlock()
+		if gotCalls != 2 {
+			t.Errorf("DeleteSnapshot RPCs sent = %d, want 2 (burst only)", gotCalls)
+		}
+	})
 }
 
 // TestSL38SnapshotCleanupOrderingAndErrors checks SL-38: strict delete ordering
@@ -1655,6 +1988,8 @@ func TestSL38SnapshotCleanupOrderingAndErrors(t *testing.T) {
 		err  error
 	}{
 		{"AlreadyExists", status.Error(codes.AlreadyExists, "exists")},
+		{"AlreadyExists joined with Canceled", errors.Join(status.Error(codes.AlreadyExists, "exists"), context.Canceled)},
+		{"Canceled joined with AlreadyExists", errors.Join(context.Canceled, status.Error(codes.AlreadyExists, "exists"))},
 		{"InvalidArgument", status.Error(codes.InvalidArgument, "bad")},
 		{"NotFound", status.Error(codes.NotFound, "missing")},
 		{"FailedPrecondition", status.Error(codes.FailedPrecondition, "precond")},
@@ -1706,6 +2041,53 @@ func TestSL38SnapshotCleanupOrderingAndErrors(t *testing.T) {
 		if !strings.Contains(logs.String(), snapID) || !strings.Contains(logs.String(), "-keep") {
 			t.Errorf("logs = %q, want warning naming %s and -keep", logs.String(), snapID)
 		}
+	})
+
+	t.Run("cleanupTimeout is separate from env teardown and warns with skipped snapshot IDs", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := newSnapshotFake()
+			f.onDeleteEnvHook = func(ctx context.Context, _ string) error {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			f.onDeleteSnapHook = func(ctx context.Context, _ string) error {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			var out bytes.Buffer
+			var logs syncBuffer
+			cfg := baseConfig(t, f, &out)
+			cfg.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			cfg.Trajectory = traj
+			cfg.Mode, cfg.Park, cfg.SnapshotAfterSetup = ModeSteps, ParkDelete, true
+			cfg.Instances, cfg.Rollouts, cfg.Steps, cfg.Width = instances(2), 1, 1, 1
+
+			start := time.Now()
+			if _, err := Run(context.Background(), cfg); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			elapsed := time.Since(start)
+			if elapsed < 2*cleanupTimeout || elapsed > 2*cleanupTimeout+time.Second {
+				t.Errorf("elapsed = %v, want near 2*cleanupTimeout (%v)", elapsed, 2*cleanupTimeout)
+			}
+			if len(f.snapCreates) != 2 || len(f.snapDeletes) != 1 {
+				t.Fatalf("snapCreates=%d snapDeletes=%d, want 2 and 1", len(f.snapCreates), len(f.snapDeletes))
+			}
+			attemptedID := f.snapCreates[0].snapshotID
+			skippedID := f.snapCreates[1].snapshotID
+			if f.snapDeletes[0].snapshotID != attemptedID {
+				t.Errorf("attempted %q, want %q", f.snapDeletes[0].snapshotID, attemptedID)
+			}
+			var skipLine string
+			for line := range strings.SplitSeq(logs.String(), "\n") {
+				if strings.Contains(line, "skipping remaining snapshots") {
+					skipLine = line
+				}
+			}
+			if skipLine == "" || !strings.Contains(skipLine, skippedID) || strings.Contains(skipLine, attemptedID) {
+				t.Errorf("skip warning line = %q, want %s only (full logs: %s)", skipLine, skippedID, logs.String())
+			}
+		})
 	})
 }
 
@@ -1864,15 +2246,56 @@ func TestSL39RunRejectsUnsupportedBackendAndServer(t *testing.T) {
 			}
 		})
 	}
+
+	for _, code := range []codes.Code{codes.Unavailable, codes.Unauthenticated} {
+		t.Run("GetServerInfo "+code.String(), func(t *testing.T) {
+			api := &serverInfoErrAPI{err: status.Error(code, "server info failed")}
+			srv := grpc.NewServer()
+			ateenvv1alpha.RegisterEnvironmentServiceServer(srv, api)
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("net.Listen: %v", err)
+			}
+			go func() { _ = srv.Serve(lis) }()
+			t.Cleanup(srv.Stop)
+
+			b, err := NewEnvBackend(lis.Addr().String(), "ate-env", "default-template", 1, "")
+			if err != nil {
+				t.Fatalf("NewEnvBackend: %v", err)
+			}
+			t.Cleanup(func() { _ = b.Close() })
+
+			if err := b.CheckSnapshots(ctx); status.Code(err) != code || !strings.Contains(err.Error(), "checking the ate-env-api for snapshots") {
+				t.Fatalf("CheckSnapshots = %v (code %v), want code %v", err, status.Code(err), code)
+			}
+			var buf bytes.Buffer
+			c := baseConfig(t, b, &buf)
+			c.Trajectory = traj
+			c.Mode, c.Park, c.SnapshotAfterSetup = ModeSteps, ParkDelete, true
+			c.Rollouts, c.Steps = 2, 1
+			if _, err := Run(ctx, c); status.Code(err) != code {
+				t.Fatalf("Run = %v (code %v), want code %v", err, status.Code(err), code)
+			}
+			if api.creates.Load() != 0 || buf.Len() != 0 {
+				t.Fatalf("creates=%d out=%q, want 0 and empty", api.creates.Load(), buf.String())
+			}
+		})
+	}
 }
 
-func findStat(stats []Stat, event, name string) (Stat, bool) {
-	for _, s := range stats {
-		if s.Event == event && s.Name == name {
-			return s, true
-		}
-	}
-	return Stat{}, false
+type serverInfoErrAPI struct {
+	ateenvv1alpha.UnimplementedEnvironmentServiceServer
+	err     error
+	creates atomic.Int32
+}
+
+func (a *serverInfoErrAPI) GetServerInfo(context.Context, *ateenvv1alpha.GetServerInfoRequest) (*ateenvv1alpha.GetServerInfoResponse, error) {
+	return nil, a.err
+}
+
+func (a *serverInfoErrAPI) CreateEnvironment(context.Context, *ateenvv1alpha.CreateEnvironmentRequest) (*ateenvv1alpha.CreateEnvironmentResponse, error) {
+	a.creates.Add(1)
+	return &ateenvv1alpha.CreateEnvironmentResponse{}, nil
 }
 
 // TestSL40SnapshotEventsReportValidateCompare checks SL-40: event fields,
@@ -1909,14 +2332,13 @@ func TestSL40SnapshotEventsReportValidateCompare(t *testing.T) {
 
 	sr := tracetest.NewSpanRecorder()
 	f, snapJSONL, snapRep := runOnce("snap-on-1", true, sr)
-	_, snapJSONL2, snapRep2 := runOnce("snap-on-2", true, nil)
+	_, _, snapRep2 := runOnce("snap-on-2", true, nil)
 	_, baseJSONL, baseRep := runOnce("snap-base", false, nil)
-	_ = snapJSONL2
 
 	snapID := f.snapCreates[0].snapshotID
 	leader := f.snapCreates[0].envID
 
-	var sawCreateSnap, sawDelSnap bool
+	var sawCreateSnap, sawDelSnap, sawLeaderWake bool
 	var seededTTFI, seededTTFIC, seededTask int
 	for _, ev := range parseEvents(t, string(snapJSONL)) {
 		switch ev.Event {
@@ -1930,6 +2352,11 @@ func TestSL40SnapshotEventsReportValidateCompare(t *testing.T) {
 			if ev.Snapshot != snapID || !ev.OK || ev.Err != "" || ev.DurMS < 0 {
 				t.Errorf("snapshot_delete = %+v", ev)
 			}
+		case EventWake:
+			if ev.Env != leader || ev.Phase != PhaseSnapshotWake {
+				t.Errorf("wake = %+v, want leader %s with phase %s", ev, leader, PhaseSnapshotWake)
+			}
+			sawLeaderWake = true
 		case EventCreate:
 			if ev.Env == leader {
 				if ev.Source != string(schema.SourceColdCreate) || ev.Snapshot != "" {
@@ -1958,16 +2385,26 @@ func TestSL40SnapshotEventsReportValidateCompare(t *testing.T) {
 			}
 		}
 	}
-	if !sawCreateSnap || !sawDelSnap || seededTTFI != 2 || seededTTFIC != 2 || seededTask != 2 {
-		t.Errorf("sawCreate=%v sawDel=%v ttfi=%d ttfic=%d task=%d", sawCreateSnap, sawDelSnap, seededTTFI, seededTTFIC, seededTask)
+	if !sawCreateSnap || !sawDelSnap || !sawLeaderWake || seededTTFI != 2 || seededTTFIC != 2 || seededTask != 2 {
+		t.Errorf("sawCreate=%v sawDel=%v sawWake=%v ttfi=%d ttfic=%d task=%d", sawCreateSnap, sawDelSnap, sawLeaderWake, seededTTFI, seededTTFIC, seededTask)
 	}
 
-	if err := schema.ValidateJSONLAgainstJSONSchema("event.schema.json", bytes.NewReader(snapJSONL)); err != nil {
-		t.Fatalf("event.schema.json validation: %v", err)
+	validateEventJSONL := func(t *testing.T, data []byte) {
+		t.Helper()
+		if err := schema.ValidateJSONLAgainstJSONSchema("event.schema.json", bytes.NewReader(data)); err != nil {
+			t.Fatalf("event.schema.json validation: %v", err)
+		}
+		decoded, err := schema.DecodeJSONLStrict[schema.Event](bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("DecodeJSONLStrict[schema.Event]: %v", err)
+		}
+		for i := range decoded {
+			if err := decoded[i].Validate(); err != nil {
+				t.Fatalf("decoded[%d].Validate(): %v", i, err)
+			}
+		}
 	}
-	if _, err := schema.DecodeJSONLStrict[schema.Event](bytes.NewReader(snapJSONL)); err != nil {
-		t.Fatalf("DecodeJSONLStrict[schema.Event]: %v", err)
-	}
+	validateEventJSONL(t, snapJSONL)
 
 	statsPath := filepath.Join(t.TempDir(), "stats.jsonl")
 	if err := WriteStatsJSONL(statsPath, snapRep, "snap-on-1", "snap", "test"); err != nil {
@@ -1981,10 +2418,10 @@ func TestSL40SnapshotEventsReportValidateCompare(t *testing.T) {
 		t.Fatalf("stats_row.schema.json validation: %v", err)
 	}
 
-	if st, ok := findStat(snapRep.Stats, EventSnapshotCreate, ""); !ok || st.Count != 1 || st.Failed != 0 {
+	if st, ok := snapRep.StatFor(EventSnapshotCreate, ""); !ok || st.Count != 1 || st.Failed != 0 {
 		t.Errorf("snapshot_create stat = (%+v, %v), want count=1 failed=0", st, ok)
 	}
-	if st, ok := findStat(snapRep.Stats, EventSnapshotDelete, ""); !ok || st.Count != 1 || st.Failed != 0 {
+	if st, ok := snapRep.StatFor(EventSnapshotDelete, ""); !ok || st.Count != 1 || st.Failed != 0 {
 		t.Errorf("snapshot_delete stat = (%+v, %v), want count=1 failed=0", st, ok)
 	}
 	if got := snapRep.AcquisitionSources[string(schema.SourceSnapshotResume)]; got != 2 {
@@ -2044,10 +2481,10 @@ func TestSL40SnapshotEventsReportValidateCompare(t *testing.T) {
 		t.Errorf("Compare(snap1, snap2) = %+v, want passed", res)
 	}
 	snapRep.ApplyMetricsPrimaryWithTraceFallback(&schema.Measurements{})
-	if _, ok := findStat(snapRep.Stats, EventSnapshotCreate, ""); !ok {
+	if _, ok := snapRep.StatFor(EventSnapshotCreate, ""); !ok {
 		t.Error("ApplyMetricsPrimaryWithTraceFallback dropped snapshot_create stat")
 	}
-	if _, ok := findStat(snapRep.Stats, EventSnapshotDelete, ""); !ok {
+	if _, ok := snapRep.StatFor(EventSnapshotDelete, ""); !ok {
 		t.Error("ApplyMetricsPrimaryWithTraceFallback dropped snapshot_delete stat")
 	}
 
@@ -2056,8 +2493,8 @@ func TestSL40SnapshotEventsReportValidateCompare(t *testing.T) {
 		if ev.Event == EventSnapshotCreate || ev.Event == EventSnapshotDelete {
 			t.Errorf("baseline emitted %s", ev.Event)
 		}
-		if ev.Snapshot != "" || ev.Source != "" {
-			t.Errorf("baseline event has snapshot=%q source=%q", ev.Snapshot, ev.Source)
+		if ev.Snapshot != "" || ev.Source != "" || ev.Phase == PhaseSnapshotWake {
+			t.Errorf("baseline event has snapshot=%q source=%q phase=%q", ev.Snapshot, ev.Source, ev.Phase)
 		}
 		if _, ok := ev.Labels["snapshot_after_setup"]; ok {
 			t.Errorf("baseline labels contain snapshot_after_setup: %v", ev.Labels)
@@ -2084,6 +2521,7 @@ func TestSL40SnapshotEventsReportValidateCompare(t *testing.T) {
 		if _, err := Run(context.Background(), cfg); err != nil {
 			t.Fatal(err)
 		}
+		validateEventJSONL(t, out.Bytes())
 		rep, err := Summarize(bytes.NewReader(out.Bytes()))
 		if err != nil {
 			t.Fatal(err)
@@ -2117,6 +2555,7 @@ func TestSL40SnapshotEventsReportValidateCompare(t *testing.T) {
 		if _, err := Run(context.Background(), cfg); err != nil {
 			t.Fatal(err)
 		}
+		validateEventJSONL(t, out.Bytes())
 		rep, err := Summarize(bytes.NewReader(out.Bytes()))
 		if err != nil {
 			t.Fatal(err)
@@ -2124,6 +2563,119 @@ func TestSL40SnapshotEventsReportValidateCompare(t *testing.T) {
 		fc := rep.FaultClassification
 		if fc == nil || fc.PostRolloutErrors != 1 || fc.InfraDropped != 0 {
 			t.Fatalf("FaultClassification = %+v, want PostRolloutErrors=1 InfraDropped=0", fc)
+		}
+	})
+
+	// Leader post-snapshot wakes and snapshot_create must not inflate Reused,
+	// parked-fleet counts, or LifecyclePolicy warming inference.
+	t.Run("report excludes snapshot wake and snapshot_create from reused and parked counts", func(t *testing.T) {
+		runShape := func(id string, park Park, snapOn bool, imgs, rollouts, steps, width int, hook func(*snapshotFake)) ([]Event, *Report) {
+			t.Helper()
+			ff := newSnapshotFake()
+			if hook != nil {
+				hook(ff)
+			}
+			var out bytes.Buffer
+			cfg := baseConfig(t, ff, &out)
+			cfg.RunID = id
+			cfg.Trajectory = traj
+			cfg.Mode, cfg.Park, cfg.SnapshotAfterSetup = ModeSteps, park, snapOn
+			cfg.Instances, cfg.Rollouts, cfg.Steps, cfg.Width = instances(imgs), rollouts, steps, width
+			if _, err := Run(context.Background(), cfg); err != nil {
+				t.Fatalf("Run(%s): %v", id, err)
+			}
+			rep, err := Summarize(bytes.NewReader(out.Bytes()))
+			if err != nil {
+				t.Fatalf("Summarize(%s): %v", id, err)
+			}
+			rep.AttachClusterTelemetry(&schema.SystemDescription{SchemaVersion: schema.SchemaVersion}, &schema.Measurements{})
+			NormalizeLegacyReport(rep)
+			return parseEvents(t, out.String()), rep
+		}
+		assertNoParked := func(label string, rep *Report) {
+			t.Helper()
+			if rep.PausedSandboxes != 0 || rep.ParkedSandboxes != 0 || rep.PeakParkedSandboxes != 0 {
+				t.Errorf("%s: paused=%d parked=%d peakParked=%d, want 0/0/0",
+					label, rep.PausedSandboxes, rep.ParkedSandboxes, rep.PeakParkedSandboxes)
+			}
+		}
+
+		// -park delete -steps 1 -width 1 (and pooled across 2 reps).
+		_, delBase := runShape("lc-del-base", ParkDelete, false, 2, 3, 1, 1, nil)
+		delEv1, delSnap := runShape("lc-del-1", ParkDelete, true, 2, 3, 1, 1, nil)
+		delEv2, _ := runShape("lc-del-2", ParkDelete, true, 2, 3, 1, 1, nil)
+		assertNoParked("delete 1-step", delSnap)
+		if delSnap.Created != 6 || delSnap.Reused != 0 || delSnap.Steps[0].Reused != 0 {
+			t.Errorf("delete 1-step: created=%d reused=%d s1.reused=%d, want 6/0/0",
+				delSnap.Created, delSnap.Reused, delSnap.Steps[0].Reused)
+		}
+		if delSnap.LifecyclePolicy.PerStepWarming != "none" || delSnap.LifecyclePolicy.Mode != delBase.LifecyclePolicy.Mode {
+			t.Errorf("delete 1-step policy = %+v, want PerStepWarming=none Mode=%q",
+				delSnap.LifecyclePolicy, delBase.LifecyclePolicy.Mode)
+		}
+		pooled, err := Pool([][]Event{delEv1, delEv2})
+		if err != nil {
+			t.Fatalf("Pool: %v", err)
+		}
+		pooled.AttachClusterTelemetry(nil, &schema.Measurements{})
+		NormalizeLegacyReport(pooled)
+		assertNoParked("delete pooled", pooled)
+		if pooled.Reused != 0 || pooled.LifecyclePolicy.PerStepWarming != "none" {
+			t.Errorf("delete pooled: reused=%d policy=%+v, want 0 and none", pooled.Reused, pooled.LifecyclePolicy)
+		}
+
+		// -park delete -steps 2 with failed step-1 leader (new leader wakes on step 2).
+		_, delFail := runShape("lc-del-fail", ParkDelete, true, 1, 3, 2, 1, func(ff *snapshotFake) {
+			var calls atomic.Int32
+			ff.onCreateSnapHook = func(context.Context, string, string) error {
+				if calls.Add(1) == 1 {
+					return status.Error(codes.FailedPrecondition, "step 1 refused")
+				}
+				return nil
+			}
+		})
+		assertNoParked("delete 2-step failed leader", delFail)
+		if delFail.Reused != 0 || delFail.Steps[0].Reused != 0 || delFail.Steps[1].Reused != 0 {
+			t.Errorf("delete 2-step failed leader: reused=%d s1=%d s2=%d, want 0/0/0",
+				delFail.Reused, delFail.Steps[0].Reused, delFail.Steps[1].Reused)
+		}
+		if delFail.LifecyclePolicy.PerStepWarming != "none" {
+			t.Errorf("delete 2-step failed leader policy = %+v, want PerStepWarming=none", delFail.LifecyclePolicy)
+		}
+
+		// -park none -steps 1 (and a failed leader post-snapshot wake).
+		_, noneSnap := runShape("lc-none-1", ParkNone, true, 2, 3, 1, 1, nil)
+		assertNoParked("none 1-step", noneSnap)
+		if noneSnap.Created != 6 || noneSnap.Reused != 0 || noneSnap.Steps[0].Reused != 0 {
+			t.Errorf("none 1-step: created=%d reused=%d s1.reused=%d, want 6/0/0",
+				noneSnap.Created, noneSnap.Reused, noneSnap.Steps[0].Reused)
+		}
+		if noneSnap.LifecyclePolicy.Mode != "ephemeral" || noneSnap.LifecyclePolicy.PerStepWarming != "none" {
+			t.Errorf("none 1-step policy = %+v, want ephemeral/none", noneSnap.LifecyclePolicy)
+		}
+		_, noneFailWake := runShape("lc-none-fw", ParkNone, true, 1, 1, 1, 1, func(ff *snapshotFake) {
+			ff.onRunHook = func(_ context.Context, _, cmd string, _ bool) (Result, bool, error) {
+				if cmd == "work-cmd" {
+					return Result{}, true, status.Error(codes.InvalidArgument, "wake failed")
+				}
+				return Result{}, false, nil
+			}
+		})
+		if noneFailWake.LifecyclePolicy.Mode != "ephemeral" || noneFailWake.LifecyclePolicy.PerStepWarming != "none" {
+			t.Errorf("none 1-step failed wake policy = %+v, want ephemeral/none", noneFailWake.LifecyclePolicy)
+		}
+
+		// -park suspend -steps 2: step 1 fresh (0 reused), step 2 cross-step wakes (6 reused).
+		_, suspSnap := runShape("lc-susp-2", ParkSuspend, true, 2, 3, 2, 4, nil)
+		if suspSnap.Created != 6 || suspSnap.Reused != 6 || suspSnap.Steps[0].Reused != 0 || suspSnap.Steps[1].Reused != 6 {
+			t.Errorf("suspend 2-step: created=%d reused=%d s1=%d s2=%d, want 6/6/0/6",
+				suspSnap.Created, suspSnap.Reused, suspSnap.Steps[0].Reused, suspSnap.Steps[1].Reused)
+		}
+		if suspSnap.LifecyclePolicy.Mode != "warm_pool" || suspSnap.LifecyclePolicy.PerStepWarming != "wake_on_demand" {
+			t.Errorf("suspend 2-step policy = %+v, want warm_pool/wake_on_demand", suspSnap.LifecyclePolicy)
+		}
+		if st, ok := suspSnap.StatFor(EventWake, ""); !ok || st.Count != 8 {
+			t.Errorf("suspend 2-step wake stat = (%+v, %v), want count=8 (2 leader + 6 cross-step)", st, ok)
 		}
 	})
 }

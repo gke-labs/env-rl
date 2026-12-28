@@ -56,6 +56,11 @@ const (
 	EventPhase          = "phase"           // sub-step lifecycle phase (create, bootstrap, snapshot, resume, eval_harness, delete)
 )
 
+// PhaseSnapshotWake marks a leader's EventWake on its first Trajectory.Steps
+// command after CreateSnapshot under -snapshot-after-setup, distinguishing it
+// from a cross-step wake after a park.
+const PhaseSnapshotWake = "snapshot_wake"
+
 // DurMS converts a time.Duration to milliseconds as float64.
 func DurMS(d time.Duration) float64 {
 	return float64(d) / float64(time.Millisecond)

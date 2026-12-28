@@ -20,9 +20,9 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"log/slog"
 	"slices"
 	"sync"
@@ -43,18 +43,63 @@ type snapshotKey struct {
 	setupHash  string
 }
 
-func makeSnapshotKey(inst Instance, traj *Trajectory) (snapshotKey, error) {
-	raw, err := json.Marshal(traj.Setup)
-	if err != nil {
-		return snapshotKey{}, fmt.Errorf("marshal setup for trajectory %q: %w", traj.Name, err)
+func writeHashUint64(h hash.Hash, v uint64) {
+	var n [8]byte
+	binary.BigEndian.PutUint64(n[:], v)
+	_, _ = h.Write(n[:])
+}
+
+func writeHashBool(h hash.Hash, b bool) {
+	if b {
+		_, _ = h.Write([]byte{1})
+		return
 	}
-	sum := sha256.Sum256(raw)
+	_, _ = h.Write([]byte{0})
+}
+
+func writeHashString(h hash.Hash, s string) {
+	writeHashUint64(h, uint64(len(s)))
+	_, _ = h.Write([]byte(s))
+}
+
+// makeSnapshotKey hashes every Step field as length-prefixed raw bytes so
+// non-UTF-8 binary write.file payloads stay distinct (json.Marshal would
+// replace invalid UTF-8 bytes with U+FFFD). Keep in sync with Step, WriteSpec,
+// and ReadSpec in trajectory.go.
+func makeSnapshotKey(inst Instance, traj *Trajectory) snapshotKey {
+	h := sha256.New()
+	writeHashUint64(h, uint64(len(traj.Setup)))
+	for _, s := range traj.Setup {
+		writeHashString(h, s.Name)
+		writeHashString(h, s.Run)
+		writeHashBool(h, s.Write != nil)
+		if s.Write != nil {
+			writeHashString(h, s.Write.Path)
+			writeHashString(h, s.Write.Content)
+			writeHashString(h, s.Write.File)
+			writeHashString(h, s.Write.Mode)
+			writeHashBool(h, s.Write.raw)
+		}
+		writeHashBool(h, s.Read != nil)
+		if s.Read != nil {
+			writeHashString(h, s.Read.Path)
+		}
+		writeHashUint64(h, uint64(s.Think))
+		writeHashUint64(h, uint64(s.Timeout))
+		writeHashBool(h, s.ExpectExit != nil)
+		if s.ExpectExit != nil {
+			writeHashUint64(h, uint64(int64(*s.ExpectExit)))
+		}
+		writeHashBool(h, s.Reward)
+		writeHashString(h, s.Phase)
+		writeHashString(h, s.thinkTemplate)
+	}
 	return snapshotKey{
 		instanceID: inst.InstanceID,
 		image:      inst.Image,
 		trajectory: traj.Name,
-		setupHash:  hex.EncodeToString(sum[:]),
-	}, nil
+		setupHash:  hex.EncodeToString(h.Sum(nil)),
+	}
 }
 
 // newSnapshotID mints a fresh DNS-1123 snapshot ID of the form
@@ -62,20 +107,16 @@ func makeSnapshotKey(inst Instance, traj *Trajectory) (snapshotKey, error) {
 // the result is at most 55 characters (within maxNameLen, 63) and never starts
 // with "fork-", even when runID does. The 16 random hex digits come from
 // crypto/rand so each attempt owns a unique name across runs and retries.
-func newSnapshotID(runID string, key snapshotKey) (string, error) {
+func newSnapshotID(runID string, key snapshotKey) string {
 	h := sha256.New()
 	for _, part := range []string{key.instanceID, key.image, key.trajectory, key.setupHash} {
-		var n [8]byte
-		binary.BigEndian.PutUint64(n[:], uint64(len(part)))
-		_, _ = h.Write(n[:])
-		_, _ = h.Write([]byte(part))
+		writeHashString(h, part)
 	}
 	digest := hex.EncodeToString(h.Sum(nil)[:6])
 	var rnd [8]byte
-	if _, err := cryptorand.Read(rnd[:]); err != nil {
-		return "", fmt.Errorf("generate snapshot id: %w", err)
-	}
-	return fmt.Sprintf("snap-%s-%s-%s", runID, digest, hex.EncodeToString(rnd[:])), nil
+	// Since Go 1.24, crypto/rand.Read never returns an error; it aborts on failure.
+	_, _ = cryptorand.Read(rnd[:])
+	return fmt.Sprintf("snap-%s-%s-%s", runID, digest, hex.EncodeToString(rnd[:]))
 }
 
 type snapshotState int
@@ -225,18 +266,14 @@ func snapshotOutcomeUnknown(err error) bool {
 		errors.Is(err, env.ErrFailedPrecondition) {
 		return false
 	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	st, ok := status.FromError(err)
-	if !ok {
+	if st, ok := status.FromError(err); ok {
+		switch st.Code() {
+		case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.Unknown, codes.Internal, codes.Aborted:
+			return true
+		}
 		return false
 	}
-	switch st.Code() {
-	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.Unknown, codes.Internal, codes.Aborted:
-		return true
-	}
-	return false
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // forEachStepEnv dispatches a step's environments with at most Width in flight.
@@ -344,14 +381,10 @@ func (r *runner) forEachSnapshotReady(ctx context.Context, envs []*environment, 
 // rollouts unblock before the leader runs Trajectory.Steps.
 func (r *runner) takeSetupSnapshot(ctx context.Context, e *environment, step int) error {
 	claim := e.snapClaim
-	snapID, err := newSnapshotID(r.cfg.RunID, claim.key)
-	if err != nil {
-		r.snaps.fail(claim.key, claim.entry)
-		return err
-	}
+	snapID := newSnapshotID(r.cfg.RunID, claim.key)
 	sctx, cancel := context.WithTimeout(ctx, r.cfg.CreateTimeout)
 	start := time.Now()
-	err = r.cfg.Backend.(Snapshotter).CreateSnapshot(sctx, e.id, snapID)
+	err := r.cfg.Backend.(Snapshotter).CreateSnapshot(sctx, e.id, snapID)
 	cancel()
 	ev := r.event(EventSnapshotCreate, e, step, time.Since(start), err)
 	ev.Snapshot = snapID
@@ -388,9 +421,11 @@ func (r *runner) failSnapshotLeader(ctx context.Context, e *environment) {
 	}
 }
 
-// deleteSnapshots deletes every snapshot owned by the run on a detached context
-// bounded by cleanupTimeout. Callers invoke it only after every environment
-// delete has finished.
+// deleteSnapshots deletes every snapshot owned by the run on its own detached
+// context bounded by cleanupTimeout, separate from environment teardown's
+// cleanupTimeout. Callers invoke it only after every environment delete has
+// finished. When cleanupTimeout expires, it logs a warning naming any
+// snapshots it skipped.
 func (r *runner) deleteSnapshots(ctx context.Context, step int) {
 	owned := r.snaps.ownedSnapshots()
 	if len(owned) == 0 {
@@ -399,7 +434,12 @@ func (r *runner) deleteSnapshots(ctx context.Context, step int) {
 	sn := r.cfg.Backend.(Snapshotter)
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
+	attempted := make([]bool, len(owned))
 	forEach(cleanup, len(owned), r.cfg.Width, func(i int) {
+		if cleanup.Err() != nil {
+			return
+		}
+		attempted[i] = true
 		s := owned[i]
 		start := time.Now()
 		err := sn.DeleteSnapshot(cleanup, s.id)
@@ -428,4 +468,17 @@ func (r *runner) deleteSnapshots(ctx context.Context, step int) {
 		}
 		r.rec.Record(ev)
 	})
+	if err := cleanup.Err(); err != nil {
+		var skipped []string
+		for i, s := range owned {
+			if !attempted[i] {
+				skipped = append(skipped, s.id)
+			}
+		}
+		if len(skipped) > 0 {
+			r.log.Warn("snapshot cleanup timed out; skipping remaining snapshots",
+				slog.Any("snapshots", skipped),
+				slog.String("err", err.Error()))
+		}
+	}
 }
