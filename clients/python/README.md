@@ -1258,10 +1258,11 @@ environment landed on.
 On pools where each worker holds one actor (for example one actor per GPU
 worker), set the opt-in `FleetConfig.max_running_per_pool` (`int` for a uniform
 cap per placement pool, or `dict[str, int]` keyed by canonical sorted `k=v,...`
-selector — unsorted comma-separated `k=v` keys are canonicalized at config time
-and padded keys are rejected — `ate-env/domain` value, sole non-`"default"`
-selector value, or `"default"` for an empty selector; lookup checks canonical
-key first, then `ate-env/domain`, then sole value, leaving unmatched pools and
+selector (unsorted comma-separated `k=v` keys are canonicalized at config time
+and padded, duplicate, or malformed keys are rejected), non-`"default"`
+`ate-env/domain` value, sole non-`"default"` selector value, or `"default"` for
+an empty selector; lookup checks canonical key first, then non-`"default"`
+`ate-env/domain`, then sole non-`"default"` value, leaving unmatched pools and
 `{}` uncapped). Each distinct canonical worker selector is tracked in its own
 bucket (so `{"ate-env/domain": "d0"}` and `{"ate-env/domain": "d0", "tier": "hot"}`
 have separate counters even when both match a `"d0"` cap). Slots are reserved

@@ -151,11 +151,27 @@ class AsyncSandboxFleet:
     async def _drain_cleanup_tasks(self, timeout_s: float = 5.0) -> None:
         """Wait up to ``timeout_s`` for same-loop background cleanup tasks to settle."""
         loop = asyncio.get_running_loop()
-        with self._cleanup_lock:
-            same_loop = [t for t in self._cleanup_tasks if not t.done() and t.get_loop() is loop]
-        if not same_loop:
-            return
-        await asyncio.wait(same_loop, timeout=timeout_s)
+        deadline = time.monotonic() + timeout_s
+        # Yield briefly (matching SubstrateBackendDriver._CANCEL_SETTLE_YIELDS = 8)
+        # so recently cancelled acquires/batches can schedule their cleanup tasks.
+        for _ in range(8):
+            await asyncio.sleep(0)
+        while True:
+            with self._cleanup_lock:
+                same_loop = [
+                    t for t in self._cleanup_tasks if not t.done() and t.get_loop() is loop
+                ]
+            if not same_loop:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "Timed out after %gs waiting for %d background cleanup task(s) to finish",
+                    timeout_s,
+                    len(same_loop),
+                )
+                return
+            await asyncio.wait(same_loop, timeout=remaining)
 
     def close(self, *, wait: bool = True) -> None:
         """Close fleet resources; blocks the calling thread.
@@ -1291,7 +1307,7 @@ class AsyncSandboxFleet:
                         )
 
         try:
-            results = await asyncio.gather(*coro_tasks, return_exceptions=True)
+            results = await asyncio.shield(asyncio.gather(*coro_tasks, return_exceptions=True))
         except BaseException:
             cleanup = self._track_cleanup_task(_rollback_batch(coro_tasks))
             await asyncio.shield(cleanup)

@@ -395,8 +395,8 @@ class FleetConfig:
     max_concurrent: int = 64
     # Opt-in conservative cap on in-flight acquires and checked-out handles per
     # placement pool (Ref #295): an int applies to every pool; a dict maps pool
-    # names (canonical "k=v,..." selector, "ate-env/domain" value, single-label
-    # value, or "default" for an empty selector) to per-pool caps. Unclaimed
+    # names (canonical "k=v,..." selector, non-"default" "ate-env/domain" value,
+    # non-"default" single-label value, or "default" for an empty selector) to per-pool caps. Unclaimed
     # warm-pool replicas, recycled handles, and released handles do not hold a
     # slot (checked-out handles reserve a slot even before first guest wake;
     # external processes are not tracked). None disables per-pool limiting.
@@ -551,17 +551,36 @@ class FleetConfig:
                         raise ValidationError(
                             "max_running_per_pool keys must be non-empty strings without leading or trailing whitespace"
                         )
-                    # Canonicalize comma-separated k=v selector keys so unsorted forms match.
-                    if "=" in raw_key and "," in raw_key:
-                        parts = [p.strip() for p in raw_key.split(",")]
-                        if any(not p or "=" not in p for p in parts):
+                    # Canonicalize comma-separated k=v selector keys so unsorted forms match,
+                    # rejecting empty/repeated label keys and duplicate canonical keys.
+                    if "=" in raw_key:
+                        if "," in raw_key:
+                            parts = [p.strip() for p in raw_key.split(",")]
+                        else:
+                            parts = [raw_key]
+                        if any(not p or p.count("=") != 1 for p in parts):
                             raise ValidationError(
                                 f"max_running_per_pool selector key {raw_key!r} must use 'k=v,...' pairs"
                             )
                         pairs = [p.split("=", 1) for p in parts]
+                        seen_label_keys: set[str] = set()
+                        for label_k, label_v in pairs:
+                            if not label_k or label_k != label_k.strip() or label_v != label_v.strip():
+                                raise ValidationError(
+                                    f"max_running_per_pool selector key {raw_key!r} has an invalid label pair"
+                                )
+                            if label_k in seen_label_keys:
+                                raise ValidationError(
+                                    f"max_running_per_pool selector key {raw_key!r} repeats label key {label_k!r}"
+                                )
+                            seen_label_keys.add(label_k)
                         norm_key = ",".join(f"{k}={v}" for k, v in sorted(pairs))
                     else:
                         norm_key = raw_key
+                    if norm_key in normalized_mrpp:
+                        raise ValidationError(
+                            f"max_running_per_pool contains duplicate canonical key {norm_key!r}"
+                        )
                     if isinstance(cap, bool) or not isinstance(cap, int):
                         raise ValidationError(
                             f"max_running_per_pool[{raw_key!r}] must be an int >= 1"

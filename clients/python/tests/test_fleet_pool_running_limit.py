@@ -19,9 +19,11 @@ from __future__ import annotations
 import asyncio
 import enum
 import gc
+import logging
 import math
 import threading
 import time
+import weakref
 from unittest.mock import AsyncMock, MagicMock
 
 import grpc
@@ -83,13 +85,21 @@ def test_fl115_config_validation_and_round_trip():
     cfg_unsorted = FleetConfig(backend="mock", max_running_per_pool={"b=2,a=1": 3})
     assert cfg_unsorted.max_running_per_pool == {"a=1,b=2": 3}
 
-    # Int subclasses (e.g. IntEnum) normalize to plain int.
+    # Int subclasses (e.g. IntEnum) and str subclasses in mappings normalize to plain int/str.
     class _Cap(enum.IntEnum):
         TWO = 2
+
+    class _KeyStr(str):
+        pass
 
     cfg_enum = FleetConfig(backend="mock", max_running_per_pool=_Cap.TWO)
     assert type(cfg_enum.max_running_per_pool) is int
     assert cfg_enum.max_running_per_pool == 2
+
+    cfg_sub = FleetConfig(backend="mock", max_running_per_pool={_KeyStr("d0"): _Cap.TWO})
+    k_sub, v_sub = next(iter(cfg_sub.max_running_per_pool.items()))
+    assert type(k_sub) is str and k_sub == "d0"
+    assert type(v_sub) is int and v_sub == 2
 
     # Empty dict is valid (disables cap for all pools).
     assert FleetConfig(backend="mock", max_running_per_pool={}).max_running_per_pool == {}
@@ -110,6 +120,15 @@ def test_fl115_config_validation_and_round_trip():
         {"   ": 2},
         {" d0 ": 2},
         {"d0\n": 2},
+        {"=1": 2},
+        {"=1,b=2": 2},
+        {"a=1,a=2": 2},
+        {"a=1,": 2},
+        {"a=1,b": 2},
+        {"a=1=2,b=2": 2},
+        {"a= 1,b=2": 2},
+        {"a=1,b=2": 1, "b=2,a=1": 5},
+        {"a=1,b=2": 1, "a=1, b=2": 9},
         {123: 2},
         {"d0": 0},
         {"d0": -3},
@@ -894,7 +913,7 @@ async def test_fl119_limiter_granted_async_waiter_released_on_timeout_and_cancel
 
     async def _timeout_after_grant(fut, timeout=None):
         limiter.release(l1)
-        raise TimeoutError("timed out after grant")
+        raise asyncio.TimeoutError()
 
     asyncio.wait_for = _timeout_after_grant  # type: ignore[assignment]
     try:
@@ -902,6 +921,7 @@ async def test_fl119_limiter_granted_async_waiter_released_on_timeout_and_cancel
             await limiter.acquire_async("p1", 1, 0.5)
         assert exc_info.value.reason == START_FAILURE_NO_CAPACITY
         assert isinstance(exc_info.value.__cause__, TimeoutError)
+        assert str(exc_info.value.__cause__)
     finally:
         asyncio.wait_for = orig_wait_for  # type: ignore[assignment]
     assert limiter.running_counts() == {}
@@ -971,7 +991,8 @@ async def test_fl117_sync_async_timeout_cause_empty_pool_expiry_nan_and_inf():
     )
     assert sync_fleet.running_per_pool() == {}
 
-    # Async parity: full-pool timeout chains TimeoutError, NaN fails immediately, empty -1 is create_timeout.
+    # Async parity: full-pool timeout chains builtins.TimeoutError with non-empty message,
+    # NaN fails immediately, empty -1 is create_timeout.
     async_fleet = AsyncSandboxFleet(
         FleetConfig(backend="mock", max_running_per_pool=1, acquire_timeout_s=0.04)
     )
@@ -980,6 +1001,7 @@ async def test_fl117_sync_async_timeout_cause_empty_pool_expiry_nan_and_inf():
         await async_fleet.acquire(Task(id="a2", image=IMG_A), timeout_s=0.04)
     assert a_exc.value.reason == START_FAILURE_NO_CAPACITY
     assert isinstance(a_exc.value.__cause__, TimeoutError)
+    assert str(a_exc.value.__cause__)
 
     with pytest.raises(SandboxStartError) as a_nan:
         await async_fleet.acquire(Task(id="a3", image=IMG_A), timeout_s=math.nan)
@@ -1014,10 +1036,14 @@ async def test_fl117_remaining_timeout_deducts_pool_wait_sync_and_async():
         driver=driver_s,
     )
     h1 = fleet_s.acquire(Task(id="s1", image=IMG_A), timeout_s=0.5)
-    threading.Timer(0.06, lambda: fleet_s.release(h1)).start()
-    h2 = fleet_s.acquire(Task(id="s2", image=IMG_A), timeout_s=0.5)
+    timer_s = threading.Timer(0.08, lambda: fleet_s.release(h1))
+    timer_s.start()
+    try:
+        h2 = fleet_s.acquire(Task(id="s2", image=IMG_A), timeout_s=0.5)
+    finally:
+        timer_s.join(timeout=2.0)
     fleet_s.release(h2)
-    assert seen_sync_to[1] < 0.46
+    assert seen_sync_to[1] < 0.45
 
     # Async deduction (with native acquire_async).
     driver_a = MockBackendDriver()
@@ -1037,14 +1063,14 @@ async def test_fl117_remaining_timeout_deducts_pool_wait_sync_and_async():
     ah1 = await fleet_a.acquire(Task(id="a1", image=IMG_A), timeout_s=0.5)
 
     async def _rel_later():
-        await asyncio.sleep(0.06)
+        await asyncio.sleep(0.08)
         await fleet_a.release(ah1)
 
     rel_task = asyncio.create_task(_rel_later())
     ah2 = await fleet_a.acquire(Task(id="a2", image=IMG_A), timeout_s=0.5)
     await rel_task
     await fleet_a.release(ah2)
-    assert seen_async_to[1] < 0.46
+    assert seen_async_to[1] < 0.45
 
 
 def test_fl116_sync_run_bounds_in_flight_per_pool():
@@ -1158,13 +1184,16 @@ async def test_fl118_post_acquire_errors_clean_up_sandbox_and_slot(monkeypatch, 
 @pytest.mark.asyncio
 async def test_fl118_teardown_handle_id_reuse_and_atomic_snapshot_sync_and_async():
     # Sync: release & drop all caller refs to h1 during reap(), then acquire h2;
-    # teardown's strong snapshot prevents id(h1) reuse from popping live h2.
+    # teardown's strong dict snapshot keeps h1 alive across reap (verified via weakref)
+    # and drops it after teardown completes.
     driver_s = MockBackendDriver()
     fleet_s = SandboxFleet(
         FleetConfig(backend="mock", max_running_per_pool=2, acquire_timeout_s=1.0),
         driver=driver_s,
     )
     h1_box = [fleet_s.acquire(Task(id="h1", image=IMG_A))]
+    h1_ref = weakref.ref(h1_box[0])
+    alive_during_reap_s: list[bool] = []
     h2_holder: list[object] = []
     orig_reap_s = driver_s.reap
 
@@ -1172,10 +1201,14 @@ async def test_fl118_teardown_handle_id_reuse_and_atomic_snapshot_sync_and_async
         orig_reap_s(run_id)
         fleet_s.release(h1_box.pop())
         gc.collect()
+        alive_during_reap_s.append(h1_ref() is not None)
         h2_holder.append(fleet_s.acquire(Task(id="h2", image=IMG_A)))
 
     driver_s.reap = _reap_with_reuse  # type: ignore[method-assign]
     fleet_s.teardown()
+    gc.collect()
+    assert alive_during_reap_s == [True]
+    assert h1_ref() is None
     h2 = h2_holder[0]
     assert id(h2) in fleet_s._active_handles
     assert fleet_s._active_handles[id(h2)] is h2
@@ -1183,23 +1216,64 @@ async def test_fl118_teardown_handle_id_reuse_and_atomic_snapshot_sync_and_async
     assert fleet_s.release_all() == 1
     assert fleet_s.running_per_pool() == {}
 
-    # Async: same handle-ID reuse & post-reap acquire preservation with caller ref dropped.
+    # Sync atomic snapshot lock: concurrent teardown() must block while mark_active holds
+    # _pool_limiter._lock instead of taking a split snapshot.
+    fleet_lk = SandboxFleet(FleetConfig(backend="mock", max_running_per_pool=2, acquire_timeout_s=1.0))
+    in_mark = threading.Event()
+    release_mark = threading.Event()
+    td_entered_reap = threading.Event()
+    orig_mark = fleet_lk._pool_limiter.mark_active
+    orig_reap_lk = fleet_lk.backend.reap
+
+    def _blocking_mark(lid):
+        in_mark.set()
+        release_mark.wait(timeout=2.0)
+        return orig_mark(lid)
+
+    def _spy_reap_lk(run_id: str):
+        td_entered_reap.set()
+        return orig_reap_lk(run_id)
+
+    fleet_lk._pool_limiter.mark_active = _blocking_mark  # type: ignore[method-assign]
+    fleet_lk.backend.reap = _spy_reap_lk  # type: ignore[method-assign]
+    acq_out: list[object] = []
+    t_acq = threading.Thread(target=lambda: acq_out.append(fleet_lk.acquire(Task(id="lk1", image=IMG_A))))
+    t_acq.start()
+    assert in_mark.wait(timeout=2.0)
+    t_td = threading.Thread(target=fleet_lk.teardown)
+    t_td.start()
+    # teardown must wait for _pool_limiter._lock rather than entering reap mid-registration.
+    assert not td_entered_reap.wait(timeout=0.05)
+    release_mark.set()
+    t_acq.join(timeout=2.0)
+    t_td.join(timeout=2.0)
+    assert td_entered_reap.is_set()
+    assert fleet_lk._active_handles == {}
+    assert fleet_lk.running_per_pool() == {}
+
+    # Async: same handle-ID reuse & weakref liveness check across reap_async.
     driver_a = MockBackendDriver()
     fleet_a = AsyncSandboxFleet(
         FleetConfig(backend="mock", max_running_per_pool=2, acquire_timeout_s=1.0),
         driver=driver_a,
     )
     ah1_box = [await fleet_a.acquire(Task(id="ah1", image=IMG_A))]
+    ah1_ref = weakref.ref(ah1_box[0])
+    alive_during_reap_a: list[bool] = []
     ah2_holder: list[object] = []
 
     async def _reap_async_with_reuse(run_id: str):
         driver_a.reap(run_id)
         await fleet_a.release(ah1_box.pop())
         gc.collect()
+        alive_during_reap_a.append(ah1_ref() is not None)
         ah2_holder.append(await fleet_a.acquire(Task(id="ah2", image=IMG_A)))
 
     driver_a.reap_async = _reap_async_with_reuse  # type: ignore[attr-defined]
     await fleet_a.teardown()
+    gc.collect()
+    assert alive_during_reap_a == [True]
+    assert ah1_ref() is None
     ah2 = ah2_holder[0]
     assert id(ah2) in fleet_a._fleet._active_handles
     assert fleet_a._fleet._active_handles[id(ah2)] is ah2
@@ -1287,8 +1361,50 @@ async def test_fl118_mark_active_interrupt_and_signal_waiter_reentry_and_pre_dis
     fleet_sig.release(h_new2)
     assert fleet_sig.running_per_pool() == {}
 
-    # 3. Cancelling AsyncSandboxFleet.acquire via loop.call_soon before first worker step makes
-    #    zero backend.acquire calls and leaves zero slots held.
+    # 2c. Signal release_active immediately after _pool_state_locked (before pin) and
+    #     KeyboardInterrupt during _grant_waiters_locked both leave limiter invariants intact.
+    limiter_s = PoolRunningLimiter()
+    l_hold, _ = limiter_s.acquire_sync("p", 1, 1.0)
+    limiter_s.mark_active(l_hold)
+    orig_pool_state = limiter_s._pool_state_locked
+    fired_evict = False
+
+    def _evict_after_lookup(pk, lim):
+        nonlocal fired_evict
+        st = orig_pool_state(pk, lim)
+        if not fired_evict:
+            fired_evict = True
+            limiter_s.release_active()
+        return st
+
+    limiter_s._pool_state_locked = _evict_after_lookup  # type: ignore[method-assign]
+    l_next, _ = limiter_s.acquire_sync("p", 1, 0.05)
+    assert limiter_s.running_counts() == {"p": 1}
+    with pytest.raises(SandboxStartError) as cap_exc3:
+        limiter_s.acquire_sync("p", 1, 0.02)
+    assert cap_exc3.value.reason == START_FAILURE_NO_CAPACITY
+    limiter_s.release(l_next)
+    assert limiter_s.running_counts() == {}
+
+    limiter_ki = PoolRunningLimiter()
+    l_k1, _ = limiter_ki.acquire_sync("p", 1, 1.0)
+    orig_grant = limiter_ki._grant_waiters_locked
+
+    def _ki_during_grant(pk, st):
+        orig_grant(pk, st)
+        raise KeyboardInterrupt("interrupt in grant")
+
+    limiter_ki._grant_waiters_locked = _ki_during_grant  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt):
+        limiter_ki.acquire_sync("p", 1, 1.0)
+    limiter_ki._grant_waiters_locked = orig_grant  # type: ignore[method-assign]
+    limiter_ki.release(l_k1)
+    assert limiter_ki.running_counts() == {}
+    assert limiter_ki._leases == {}
+    assert limiter_ki._pools == {}
+
+    # 3. Warm-cache pre-dispatch cancellation via loop.call_soon reaches _dispatch_acquire
+    #    and aborts with zero backend.acquire calls and zero held slots.
     driver_c = MockBackendDriver()
     calls = 0
     orig_acq_c = driver_c.acquire
@@ -1303,6 +1419,10 @@ async def test_fl118_mark_active_interrupt_and_signal_waiter_reentry_and_pre_dis
         FleetConfig(backend="mock", max_running_per_pool=1, acquire_timeout_s=1.0),
         driver=driver_c,
     )
+    # Warm template cache so acquire reaches _dispatch_acquire on the first tick.
+    h_warm = await fleet_c.acquire(Task(id="warm-cache", image=IMG_A))
+    await fleet_c.release(h_warm)
+    calls = 0
     loop = asyncio.get_running_loop()
     t = asyncio.create_task(fleet_c.acquire(Task(id="cancel-early", image=IMG_A)))
     loop.call_soon(t.cancel)
@@ -1312,6 +1432,28 @@ async def test_fl118_mark_active_interrupt_and_signal_waiter_reentry_and_pre_dis
     assert calls == 0
     assert driver_c.instances == {}
     assert fleet_c.running_per_pool() == {}
+
+    # 4. Sync sequence rollback continues releasing remaining handles on KeyboardInterrupt.
+    fleet_rb = SandboxFleet(
+        FleetConfig(backend="mock", max_running_per_pool=2, acquire_timeout_s=0.05)
+    )
+    orig_rel_rb = fleet_rb.release
+    rel_seen: list[str] = []
+
+    def _ki_on_first_release(h):
+        rel_seen.append(h.sandbox_id)
+        if len(rel_seen) == 1:
+            raise KeyboardInterrupt("interrupt on first rollback handle")
+        return orig_rel_rb(h)
+
+    fleet_rb.release = _ki_on_first_release  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt, match="first rollback handle"):
+        fleet_rb.acquire([Task(id="r1", image=IMG_A), Task(id="r2", image=IMG_A), Task(id="r3", image=IMG_A)])
+    assert len(rel_seen) == 2
+    assert len(fleet_rb._active_handles) == 1
+    fleet_rb.release = orig_rel_rb  # type: ignore[method-assign]
+    assert fleet_rb.release_all() == 1
+    assert fleet_rb.running_per_pool() == {}
 
 
 @pytest.mark.asyncio
@@ -1395,7 +1537,7 @@ async def test_fl118_substrate_driver_failed_delete_recycle_and_cancelled_releas
 
 
 @pytest.mark.asyncio
-async def test_fl119_async_sync_backend_immediate_release_prestart_cancel_and_close_order():
+async def test_fl119_async_sync_backend_immediate_release_prestart_cancel_and_close_order(caplog):
     # 1. Sync-only backend raising SandboxStartError frees slot IMMEDIATELY inside except block.
     driver_fail = MockBackendDriver(fail_acquire=True)
     fleet_fail = AsyncSandboxFleet(
@@ -1454,13 +1596,141 @@ async def test_fl119_async_sync_backend_immediate_release_prestart_cancel_and_cl
     deadline = time.monotonic() + 2.0
     while not entered.is_set() and time.monotonic() < deadline:
         await asyncio.sleep(0.005)
+    assert entered.is_set()
+    # Unawaited acq.cancel() before close_async(): drain settles & runs release before close.
     acq.cancel()
+    timer_ord = threading.Timer(0.02, unblock.set)
+    timer_ord.start()
+    try:
+        await fleet_ord.close_async()
+    finally:
+        timer_ord.join(timeout=2.0)
     with pytest.raises(asyncio.CancelledError):
         await acq
-    threading.Timer(0.02, unblock.set).start()
-    await fleet_ord.close_async()
     assert events == ["release", "close"]
     assert fleet_ord.running_per_pool() == {}
+
+    # 4. teardown() also drains in-flight cleanup before reap.
+    driver_td = MockBackendDriver()
+    td_events: list[str] = []
+    td_entered = threading.Event()
+    td_unblock = threading.Event()
+    orig_td_acq = driver_td.acquire
+    orig_td_rel = driver_td.release
+    orig_td_reap = driver_td.reap
+
+    def _gated_td_acq(*args, **kwargs):
+        td_entered.set()
+        td_unblock.wait(timeout=2.0)
+        return orig_td_acq(*args, **kwargs)
+
+    def _tracking_td_rel(sid, recycle=False):
+        td_events.append("release")
+        return orig_td_rel(sid, recycle=recycle)
+
+    def _tracking_td_reap(run_id: str):
+        td_events.append("reap")
+        return orig_td_reap(run_id)
+
+    driver_td.acquire = _gated_td_acq  # type: ignore[method-assign]
+    driver_td.release = _tracking_td_rel  # type: ignore[method-assign]
+    driver_td.reap = _tracking_td_reap  # type: ignore[method-assign]
+    fleet_td = AsyncSandboxFleet(
+        FleetConfig(backend="mock", max_running_per_pool=1, acquire_timeout_s=1.0),
+        driver=driver_td,
+    )
+    acq_td = asyncio.create_task(fleet_td.acquire(Task(id="td-ord", image=IMG_A)))
+    deadline = time.monotonic() + 2.0
+    while not td_entered.is_set() and time.monotonic() < deadline:
+        await asyncio.sleep(0.005)
+    assert td_entered.is_set()
+    acq_td.cancel()
+    timer_td = threading.Timer(0.02, td_unblock.set)
+    timer_td.start()
+    try:
+        await fleet_td.teardown()
+    finally:
+        timer_td.join(timeout=2.0)
+    with pytest.raises(asyncio.CancelledError):
+        await acq_td
+    assert td_events == ["release", "reap"]
+    assert fleet_td.running_per_pool() == {}
+
+    # 5. Nested child cleanup task is drained and timeout logs a warning.
+    fleet_nest = AsyncSandboxFleet(FleetConfig(backend="mock", max_running_per_pool=1))
+    nest_events: list[str] = []
+
+    async def _child():
+        await asyncio.sleep(0.01)
+        nest_events.append("child")
+
+    async def _parent():
+        nest_events.append("parent")
+        fleet_nest._track_cleanup_task(_child())
+
+    fleet_nest._track_cleanup_task(_parent())
+    await fleet_nest._drain_cleanup_tasks(timeout_s=2.0)
+    nest_events.append("after_drain")
+    assert nest_events == ["parent", "child", "after_drain"]
+
+    stuck_gate = asyncio.Event()
+    stuck_task = fleet_nest._track_cleanup_task(stuck_gate.wait())
+    with caplog.at_level(logging.WARNING):
+        await fleet_nest._drain_cleanup_tasks(timeout_s=0.03)
+    assert any("background cleanup task" in rec.message for rec in caplog.records)
+    stuck_gate.set()
+    await stuck_task
+
+    # 6. Unawaited acquire_batch cancel before close_async() drains rollback before close.
+    driver_bc = MockBackendDriver()
+    bc_events: list[str] = []
+    bc_second_entered = asyncio.Event()
+    bc_gate = asyncio.Event()
+    bc_closed = False
+    bc_count = 0
+
+    async def _bc_acquire_async(template_id, run_id, timeout_s=180.0, rootfs_image=None, **kwargs):
+        nonlocal bc_count
+        bc_count += 1
+        if bc_count == 1:
+            return driver_bc.acquire(
+                template_id, run_id, timeout_s=timeout_s, rootfs_image=rootfs_image, **kwargs
+            )
+        bc_second_entered.set()
+        await bc_gate.wait()
+        return driver_bc.acquire(
+            template_id, run_id, timeout_s=timeout_s, rootfs_image=rootfs_image, **kwargs
+        )
+
+    async def _bc_release_async(sandbox_id: str, *, recycle: bool = False):
+        if bc_closed:
+            raise RuntimeError("release called after close")
+        bc_events.append("release")
+        driver_bc.release(sandbox_id, recycle=recycle)
+
+    async def _bc_close_async():
+        nonlocal bc_closed
+        bc_closed = True
+        bc_events.append("close")
+
+    driver_bc.acquire_async = _bc_acquire_async  # type: ignore[attr-defined]
+    driver_bc.release_async = _bc_release_async  # type: ignore[attr-defined]
+    driver_bc.close_async = _bc_close_async  # type: ignore[attr-defined]
+    fleet_bc = AsyncSandboxFleet(
+        FleetConfig(backend="mock", max_running_per_pool=2, acquire_timeout_s=5.0),
+        driver=driver_bc,
+    )
+    batch_t = asyncio.create_task(
+        fleet_bc.acquire_batch([Task(id="one", image=IMG_A), Task(id="two", image=IMG_A)])
+    )
+    await asyncio.wait_for(bc_second_entered.wait(), timeout=2.0)
+    batch_t.cancel()
+    await fleet_bc.close_async()
+    with pytest.raises(asyncio.CancelledError):
+        await batch_t
+    assert bc_events == ["release", "close"]
+    assert driver_bc.instances == {}
+    assert fleet_bc.running_per_pool() == {}
 
 
 @pytest.mark.asyncio
