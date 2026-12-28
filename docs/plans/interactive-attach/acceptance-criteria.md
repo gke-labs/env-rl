@@ -3,8 +3,8 @@
 Status: describes `main` at `c15fd49b`, Substrate `v1.1.0` and Harbor `0.25.0`. `AT-1` to `AT-14`,
 `AT-35` and `AT-38` to `AT-40` are met by #351. `AT-15` to `AT-28`, `AT-36`, `AT-37` and `AT-41` are
 met by #354. `AT-29` to `AT-32` and `AT-42` are met by #357. `AT-33` and `AT-34` are met by #358.
-The other rows are open. The plan is in [README.md](./README.md). Each row names the tests a pull
-request adds to meet it.
+All rows are met. The plan is in [README.md](./README.md). Each row names the tests a pull request
+adds to meet it.
 
 ## Scope
 

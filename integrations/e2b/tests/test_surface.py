@@ -51,7 +51,6 @@ REFUSED_DOC = r"not supported on ate-env; see integrations/e2b/README\.md"
 MAPPED = set(ALLOWED)
 # Refused: what guard() finds at e2b 2.65.
 REFUSED = {
-    "get_host",
     "download_url",
     "upload_url",
     "fork",
@@ -192,12 +191,14 @@ def test_an_argument_that_a_newer_sdk_adds_is_refused_when_it_has_a_value(
         required = {"network": {"allow_internet_access": False}}
     elif name == "set_timeout":
         required = {"timeout": 60}
+    elif name == "get_host":
+        required = {"port": 8080}
     assert bind(base, name, (), required)["tier"] == "standard"
     assert bind(base, name, (), {**required, "region": None, "tier": "standard"})["region"] is None
     for kwargs in ({**required, "region": "eu"}, {**required, "tier": "fast"}):
         with pytest.raises(SandboxException, match=rf"{name}\((region|tier)=.*{REFUSED_DOC}"):
             bind(base, name, (), kwargs)
-        if name != "is_running":  # it has no class form
+        if name not in ("is_running", "get_host"):  # they have no class form
             args = () if name in ("create", "list") else ("e2b-0123456789ab",)
             with pytest.raises(SandboxException, match=REFUSED_DOC):
                 getattr(cls, name)(*args, **kwargs)
@@ -209,7 +210,7 @@ def test_the_refusal_table_names_only_arguments_of_the_sdk_signatures(cls, base)
         parameters = inspect.signature(getattr(base, name)).parameters
         extra = set(_surface.CLASS_FORM_ONLY.get(name, ()))
         assert set(allowed) <= set(parameters) | extra, name
-        assert "opts" in parameters or name == "is_running", name
+        assert "opts" in parameters or name in ("is_running", "get_host"), name
     assert set(_surface.ALLOWED_OPTS) <= set(e2b.ApiParams.__annotations__)
 
 

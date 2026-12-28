@@ -90,8 +90,8 @@ async def test_refusals_and_the_timeout_warning(ate: Ate):
     _core._features.clear()
     with pytest.raises(SandboxException, match=rf"create\(lifecycle=\.\.\.\) {REFUSED}"):
         await AsyncSandbox.create(sandbox_url=ate.url, lifecycle={})
-    with pytest.raises(SandboxException, match=rf"Sandbox.get_host {REFUSED}"):
-        await AsyncSandbox.get_host("e2b-0123456789ab", 8080)
+    with pytest.raises(SandboxException, match=rf"Sandbox.download_url {REFUSED}"):
+        await AsyncSandbox.download_url("e2b-0123456789ab", "/tmp/a")
     assert ate.state.creates == []
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")

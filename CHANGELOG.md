@@ -24,6 +24,14 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `ForkEnvironment` (`SN-5`, #13) stays unguarded if its source actor is deleted between `CreateTag`
   and `CreateActor`, and mixed-version rolling upgrades lack cross-replica protection until all
   replicas run the guard (Ref #26).
+- `integrations/e2b`: implemented `Sandbox.get_host(port)` and `AsyncSandbox.get_host(port)`
+  (synchronous instance methods matching `e2b.Sandbox.get_host` and `e2b.AsyncSandbox.get_host`)
+  using `SUBSTRATE_ENV_E2B_HOST_SUFFIX` to format the port proxy's hostname form
+  (`<port>-<id>.<suffix>` for the default atespace and `<port>-<id>.<atespace>.<suffix>` for named
+  atespaces, matching `PP-4` to `PP-12` including port 80 refusal, ASCII-only validation before
+  lowercasing, and 63/253 byte DNS bounds). Documented the file-scoped capability signature design
+  for `download_url` and `upload_url` in `docs/plans/e2b-runtime-support/README.md`, while keeping
+  both methods refused until server-side file-scoped capabilities land (`E2B-24`, `E2B-33`, #76).
 - `ate-env-guest`, `clients/go`, `clients/python`: added `StartProcessRequest.wait_for_output_eof`
   (`ShellRequest.WaitForOutputEOF` in Go; `wait_for_output_eof` on `Env.start_process`, `Env.shell`,
   `SandboxHandle.exec`, and `SandboxHandle.exec_async` in Python) so callers can wait until stdout
@@ -1319,7 +1327,7 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   labels or more: `com` is refused. Use a domain that serves nothing else: the ports of all
   environments are one site for a browser's cookies, and `ate-env-api` does not start when the
   domain covers `localhost`, a name of its Service or a name in `--allowed-hosts`, or when the port
-  proxy is off (`--atenet-connect` empty). `ate_env_e2b.Sandbox.get_host` does not use the form yet.
+  proxy is off (`--atenet-connect` empty).
 - Python client: `teardown(verify=True)` on both fleets returns a `TeardownReport`: the environments
   that the reap targeted (the ones the fleet created, warm-pool ones included) and that still exist,
   with counts per status. It reads them with `ListEnvironments`, or with `GetEnvironment` per id on

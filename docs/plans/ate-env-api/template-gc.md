@@ -7,10 +7,10 @@ Status: proposal, 2026-12-15, checked against `main` at `ec6bde27` and Substrate
 implemented by #359, PR 3 (`TG-8`) is implemented by #355, PR 4 (`TG-9` to `TG-15`, `TG-17`,
 `TG-18`, `TG-20`, `TG-22`, `TG-44`, `TG-45`; `TG-16`, `TG-19`, and `TG-21` partial) is implemented
 by #366, PR 5 (`TG-23` to `TG-38`, `TG-40` to `TG-43`, completing `TG-16`, `TG-19`, and `TG-21`) is
-implemented by #368, and PR 7 (`FL-111` to `FL-114` in
-[fleet-sdk/acceptance-criteria.md](../fleet-sdk/acceptance-criteria.md)) is implemented by #367.
-Only `TG-39` (PR 6, Kind e2e) remains open in `TG-1` to `TG-45`. Issue: #44 (gap 9 of the threat
-model, the last open part of the lifecycle item). This plan touches the fleet lifecycle area;
+implemented by #368, PR 6 (`TG-39`, Kind e2e) is implemented by #369, and PR 7 (`FL-111` to `FL-114`
+in [fleet-sdk/acceptance-criteria.md](../fleet-sdk/acceptance-criteria.md)) is implemented by #367.
+All 45 rows in `TG-1` to `TG-45` are met. Issue: #44 (gap 9 of the threat model, the last open part
+of the lifecycle item). This plan touches the fleet lifecycle area;
 [Overlaps](#overlaps-with-the-fleet-lifecycle-plans) lists where it interacts with
 [time-to-live.md](../fleet-sdk/time-to-live.md), [reap-by-label.md](../fleet-sdk/reap-by-label.md),
 and [environment-metadata.md](./environment-metadata.md).
@@ -555,14 +555,19 @@ The threat model's gap 9 and the "Template growth" row of "On-demand rootfs imag
   both (including slow sweeps across many candidates or slow steps), and informer delays, within the
   10-minute cap. It covers idle, failed and stuck templates, at the default flags and at the minimum
   of `F`.
-- A Kind e2e check (`check_tg39_template_gc` in `hack/ci/e2e.py`) for `TG-39`, with `F` at its
-  minimum of `20m`, waiting `F` plus up to one jittered sweep interval (5 min 30 s), about 26
-  minutes. The two cases run at once and share the wait. That does not fit the 40-minute limit of
-  the Kind job on each pull request, so `TG-39` runs in a scheduled Kind job. On GKE with Substrate
-  `v1.0.0`, a missing image produces the failed mode (`CRASHED` golden actor and template error via
-  `MANIFEST_UNKNOWN` after approximately 75 s), not a stuck bake; Kind tests that failed mode (both
-  failed and stuck bakes are candidates after the failed threshold), including both caller-deleted
-  and TTL-expired environments.
+- A Kind e2e check (`check_tg39_template_gc` and `check_tg39_template_gc_ttl_no_delete` in
+  `hack/ci/e2e.py`, enabled by `TG39_TEMPLATE_GC=1`) for `TG-39`, with `F` at its minimum of `20m`,
+  waiting `F` plus up to one jittered sweep interval (5 min 30 s) and 60 s of delete RPC grace,
+  about 26 minutes. The two cases run at once and share the wait, each case to its own deadline. The
+  check fails before any create when a case's template, environment actor, or environment record
+  already exists, and its cleanup after a failure skips an environment whose create returned
+  `ALREADY_EXISTS` (the actor is not the check's). The wait does not fit the 40-minute limit of the
+  Kind job on each pull request, so `TG-39` runs in a scheduled Kind job
+  (`.github/workflows/template-gc-e2e.yaml`, weekly on Monday at 08:00 UTC, on demand, and on pull
+  requests changing that workflow). On GKE with Substrate `v1.0.0`, a missing image produces the
+  failed mode (`CRASHED` golden actor and template error via `MANIFEST_UNKNOWN` after approximately
+  75 s), not a stuck bake; Kind tests that failed mode (both failed and stuck bakes are candidates
+  after the failed threshold), including both caller-deleted and TTL-expired environments.
 
 ## Overlaps with the fleet lifecycle plans
 
