@@ -2466,7 +2466,7 @@ def run_tests(
                 ):
                     raise RuntimeError(f"swebench-loader run failed: {summary}")
 
-        lib.step("Running Harbor provider live trial E2E test...")
+        lib.step("Running Harbor provider live trial E2E tests...")
         harbor_path = f"{harbor_bin_dir}:{test_env.get('PATH', '')}"
         lib.run(
             *harbor_py,
@@ -2477,6 +2477,7 @@ def run_tests(
                 "SUBSTRATE_E2E_API_URL": endpoint,
                 "HB_E2E_TEMPLATE": tmpl,
                 "HB_E2E_ATESPACE": ns,
+                "HB_E2E_ALLOWED_HOST": DEFAULT_EGRESS_HOST,
                 "PATH": harbor_path,
             },
             capture=False,

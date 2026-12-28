@@ -736,6 +736,9 @@ def test_ca19_run_tests_dial_tls(monkeypatch, tmp_path):
     assert env["SUBSTRATE_E2E_API_URL"] == "https://ate-env-api.team-a.svc:18080"
     assert env["SSL_CERT_FILE"] == env["NIX_SSL_CERT_FILE"]
     assert hosts == ["ate-env-api.team-a.svc"]
+    # The Harbor HB-47 trial resolves a cluster-local name so Kind needs no external DNS.
+    _, harbor_env, _ = next(r for r in runs if any("harbor/tests/test_e2e.py" in a for a in r[0]))
+    assert harbor_env["HB_E2E_ALLOWED_HOST"] == e2e.DEFAULT_EGRESS_HOST
     loader = next(argv for argv, _, _ in runs if "run" in argv and "-endpoint" in argv)
     assert loader[loader.index("-endpoint") + 1] == endpoint
     assert loader[loader.index("-tls-server-name") + 1] == "ate-env-api.team-a.svc"
