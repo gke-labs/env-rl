@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for hack/ci/lib.py port_forward diagnostics, without a cluster."""
+"""Unit tests for hack/ci/lib.py helpers, without a cluster."""
 
 from __future__ import annotations
 
@@ -535,3 +535,16 @@ def test_real_subprocess_mid_run_exit_and_timeout_with_child(monkeypatch, tmp_pa
     assert "[pod/ate-env-api-1/ate-env-api] ok \ufffd" in captured.err
     assert "before hang\n(timed out after 2s)" in captured.err
     assert list(tmp_path.glob("pf-*.log")) == []
+
+
+def test_run_timeout_raises_runtime_error_with_stderr():
+    with pytest.raises(RuntimeError, match=r"Command timed out after 0\.5s:.*\nbefore stall$") as exc_info:
+        lib.run(
+            sys.executable,
+            "-S",
+            "-c",
+            "import os, time; os.write(2, b'before stall\\n'); time.sleep(10)",
+            timeout=0.5,
+            check=False,
+        )
+    assert isinstance(exc_info.value.__cause__, subprocess.TimeoutExpired)

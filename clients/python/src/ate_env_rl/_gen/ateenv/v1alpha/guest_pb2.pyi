@@ -127,7 +127,7 @@ class TTY(_message.Message):
     def __init__(self, rows: _Optional[int] = ..., cols: _Optional[int] = ...) -> None: ...
 
 class StartProcessRequest(_message.Message):
-    __slots__ = ("command", "cwd", "env", "stdin", "timeout", "tty", "request_id")
+    __slots__ = ("command", "cwd", "env", "stdin", "timeout", "tty", "request_id", "wait_for_output_eof")
     class EnvEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -142,6 +142,7 @@ class StartProcessRequest(_message.Message):
     TIMEOUT_FIELD_NUMBER: _ClassVar[int]
     TTY_FIELD_NUMBER: _ClassVar[int]
     REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    WAIT_FOR_OUTPUT_EOF_FIELD_NUMBER: _ClassVar[int]
     command: _containers.RepeatedScalarFieldContainer[str]
     cwd: str
     env: _containers.ScalarMap[str, str]
@@ -149,7 +150,8 @@ class StartProcessRequest(_message.Message):
     timeout: _duration_pb2.Duration
     tty: TTY
     request_id: str
-    def __init__(self, command: _Optional[_Iterable[str]] = ..., cwd: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ..., stdin: _Optional[bool] = ..., timeout: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., tty: _Optional[_Union[TTY, _Mapping]] = ..., request_id: _Optional[str] = ...) -> None: ...
+    wait_for_output_eof: bool
+    def __init__(self, command: _Optional[_Iterable[str]] = ..., cwd: _Optional[str] = ..., env: _Optional[_Mapping[str, str]] = ..., stdin: _Optional[bool] = ..., timeout: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., tty: _Optional[_Union[TTY, _Mapping]] = ..., request_id: _Optional[str] = ..., wait_for_output_eof: _Optional[bool] = ...) -> None: ...
 
 class GetProcessRequest(_message.Message):
     __slots__ = ("process_id",)

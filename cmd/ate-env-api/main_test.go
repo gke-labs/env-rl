@@ -39,6 +39,7 @@ import (
 	"github.com/agent-substrate/env/internal/internaltest/testcerts"
 	"github.com/agent-substrate/env/internal/portproxy"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -702,5 +703,63 @@ func TestEG23DefaultEgressPolicyFile(t *testing.T) {
 	}
 	if got := accepted.Load(); got != 0 {
 		t.Fatalf("the control plane listener accepted %d connection(s) before the file was refused, want 0", got)
+	}
+}
+
+// TestTG2DerivedTemplatesPerAtespaceFlag checks TG-1 and TG-2 in main: a
+// negative --derived-templates-per-atespace exits before dialing the control
+// plane, 0 lists no templates, and a positive value enforces the quota.
+func TestTG2DerivedTemplatesPerAtespaceFlag(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+
+	out := exitMain(t, "-listen=127.0.0.1:0", "--derived-templates-per-atespace=-1")
+	if !strings.Contains(out, "--derived-templates-per-atespace") || !strings.Contains(out, "want 0 or more") {
+		t.Fatalf("negative flag output = %q, want --derived-templates-per-atespace and 'want 0 or more'", out)
+	}
+
+	control := fakecontrol.New()
+	control.AddTemplate(&ateapipb.ActorTemplate{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: ate.DefaultAtespace, Name: apiservice.DefaultTemplate},
+		Containers: []*ateapipb.Container{{
+			Name:  "guest",
+			Image: "example.com/ate-env-guest@sha256:" + strings.Repeat("a", 64),
+		}},
+	})
+	controlAddr, stopControl, err := control.Serve()
+	if err != nil {
+		t.Fatalf("control.Serve: %v", err)
+	}
+	t.Cleanup(stopControl)
+
+	dial := func(addr string) ateenvv1alpha.EnvironmentServiceClient {
+		t.Helper()
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatalf("grpc.NewClient(%s): %v", addr, err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return ateenvv1alpha.NewEnvironmentServiceClient(conn)
+	}
+
+	// 0 sets no limit and makes no ListActorTemplates call.
+	unlimited := startMain(t, "-listen=127.0.0.1:0", "-ateapi="+controlAddr, "--derived-templates-per-atespace=0")
+	if _, err := dial(unlimited.addr).EnsureImageTemplate(t.Context(), &ateenvv1alpha.EnsureImageTemplateRequest{
+		RootfsImage: "example.com/task@sha256:" + strings.Repeat("1", 64),
+	}); err != nil {
+		t.Fatalf("EnsureImageTemplate with limit 0: %v", err)
+	}
+	if got := control.ListTemplateCalls(); got != 0 {
+		t.Fatalf("ListActorTemplates calls with limit 0 = %d, want 0", got)
+	}
+
+	// 1 refuses a second derived template in the same atespace.
+	limited := startMain(t, "-listen=127.0.0.1:0", "-ateapi="+controlAddr, "--derived-templates-per-atespace=1")
+	_, err = dial(limited.addr).EnsureImageTemplate(t.Context(), &ateenvv1alpha.EnsureImageTemplateRequest{
+		RootfsImage: "example.com/task@sha256:" + strings.Repeat("2", 64),
+	})
+	if got := status.Code(err); got != codes.ResourceExhausted {
+		t.Fatalf("EnsureImageTemplate with limit 1: code = %v (%v), want ResourceExhausted", got, err)
 	}
 }

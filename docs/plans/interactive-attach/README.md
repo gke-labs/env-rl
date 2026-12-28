@@ -4,9 +4,9 @@ Status: proposal, 2026-12-15, checked against `main` at `c15fd49b`, Substrate `v
 `0.25.0` (the version in `uv.lock`). The criteria are rows `AT-1` to `AT-42` of
 [acceptance-criteria.md](./acceptance-criteria.md): `AT-1` to `AT-14`, `AT-35` and `AT-38` to
 `AT-40` are met by #351, `AT-15` to `AT-28`, `AT-36`, `AT-37` and `AT-41` are met by #354, `AT-29`
-to `AT-32` and `AT-42` are met by #357, and the other rows are open. Decisions `AT-A` to `AT-L` are
-proposals until the review. Issue: the "Interactive shell / attach (PTY)" item of the
-production-readiness issue #44.
+to `AT-32` and `AT-42` are met by #357, `AT-33` and `AT-34` are met by #358, and the other rows are
+open. Decisions `AT-A` to `AT-L` are proposals until the review. Issue: the "Interactive shell /
+attach (PTY)" item of the production-readiness issue #44.
 
 ## Goal
 
@@ -374,8 +374,9 @@ Proposed, to be decided in the review:
 - **Kind e2e** (`hack/ci/e2e.py`): `AT-33` and `AT-34` run `bin/ate-env <id> attach` under a Python
   `pty.fork()`, so the CLI owns the PTY as its controlling terminal and a size change raises a real
   `SIGWINCH`. `AT-33` checks `stty size`, a resize, `exit 7` and the restored terminal state.
-  `AT-34` types a command before the suspend so an input stream is open, suspends the environment
-  mid-session, and types a command after the resume.
+  `AT-34` types a command before the suspend that sets an unexported shell variable, so an input
+  stream is open, suspends the environment mid-session, and prints the variable after the resume, so
+  a reconnect to a new shell fails.
 
 ## Pull requests
 

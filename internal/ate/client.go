@@ -507,17 +507,36 @@ func (c *Client) ListAtespaces(ctx context.Context) ([]*ateapipb.Atespace, error
 	}
 }
 
+// ListActorTemplates returns every ActorTemplate in atespace, following the
+// control plane's pagination. If atespace is empty, DefaultAtespace is used.
+func (c *Client) ListActorTemplates(ctx context.Context, atespace string) ([]*ateapipb.ActorTemplate, error) {
+	if atespace == "" {
+		atespace = DefaultAtespace
+	}
+	return c.listActorTemplates(ctx, atespace)
+}
+
 // ListAllActorTemplates returns every ActorTemplate of every atespace,
 // following the control plane's pagination.
 func (c *Client) ListAllActorTemplates(ctx context.Context) ([]*ateapipb.ActorTemplate, error) {
+	return c.listActorTemplates(ctx, "")
+}
+
+// listActorTemplates lists the ActorTemplates of atespace, or of every
+// atespace when it is empty.
+func (c *Client) listActorTemplates(ctx context.Context, atespace string) ([]*ateapipb.ActorTemplate, error) {
 	var templates []*ateapipb.ActorTemplate
 	token := ""
 	for {
 		resp, err := c.control.ListActorTemplates(ctx, &ateapipb.ListActorTemplatesRequest{
-			Options: &ateapipb.ListOptions{PageToken: token, PageSize: 1000},
+			Atespace: atespace,
+			Options:  &ateapipb.ListOptions{PageToken: token, PageSize: 1000},
 		})
 		if err != nil {
-			return nil, fmt.Errorf("ate: listing templates: %w", wrapGRPCError(err))
+			if atespace == "" {
+				return nil, fmt.Errorf("ate: listing templates: %w", wrapGRPCError(err))
+			}
+			return nil, fmt.Errorf("ate: listing templates in %q: %w", atespace, wrapGRPCError(err))
 		}
 		templates = append(templates, resp.GetActorTemplates()...)
 		token = resp.GetNextPageToken()

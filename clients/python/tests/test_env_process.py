@@ -258,6 +258,146 @@ async def test_shell_empty_output(fake_stack):
     assert result == ShellResult(stdout="", stderr="", exit_code=0)
 
 
+async def test_wait_for_output_eof(fake_stack):
+    """WF-28: wait_for_output_eof defaults to False and forwards True across Env, runtime, hooks, and handle."""
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.runtime.base import RuntimeGuestHook
+    from ate_env_rl.runtime.mock import MockRuntimeHook
+    from ate_env_rl.runtime.substrate_env_client import SubstrateEnvClientRuntime
+    from ate_env_rl.types import ExecResult
+
+    client, fakes = fake_stack
+    env = client.env("dev1")
+
+    proc_default = await env.start_process(["echo", "a"])
+    assert fakes.processes.procs[proc_default.id].wait_for_output_eof is False
+
+    proc_eof = await env.start_process(["echo", "b"], wait_for_output_eof=True)
+    assert fakes.processes.procs[proc_eof.id].wait_for_output_eof is True
+
+    await env.shell("echo c")
+    assert fakes.processes.procs["proc-3"].wait_for_output_eof is False
+
+    await env.shell("echo d", wait_for_output_eof=True)
+    assert fakes.processes.procs["proc-4"].wait_for_output_eof is True
+
+    rt = SubstrateEnvClientRuntime(env=env, env_id="dev1")
+    handle = SandboxHandle(
+        sandbox_id="dev1",
+        endpoint=None,
+        task=None,
+        run_id="test-wf28",
+        backend=None,
+        runtime=rt,
+    )
+    try:
+        await handle.exec_async("echo e", wait_for_output_eof=True)
+        assert fakes.processes.procs["proc-5"].wait_for_output_eof is True
+
+        await handle.exec_async(["echo", "f"], wait_for_output_eof=True)
+        assert fakes.processes.procs["proc-6"].wait_for_output_eof is True
+
+        await handle.exec_async("echo g")
+        assert fakes.processes.procs["proc-7"].wait_for_output_eof is False
+    finally:
+        await rt.close_async()
+
+    # Sync paths use a runtime with its own endpoint/LoopRunner so grpc.aio
+    # channels stay bound to LoopRunner's event loop.
+    sync_rt = SubstrateEnvClientRuntime(endpoint=client.endpoint, env_id="dev1")
+    sync_handle = SandboxHandle(
+        sandbox_id="dev1",
+        endpoint=client.endpoint,
+        task=None,
+        run_id="test-wf28-sync",
+        backend=None,
+        runtime=sync_rt,
+    )
+    try:
+        await asyncio.to_thread(sync_rt.exec, "echo h", wait_for_output_eof=True)
+        assert fakes.processes.procs["proc-8"].wait_for_output_eof is True
+
+        await asyncio.to_thread(sync_rt.exec, ["echo", "i"], wait_for_output_eof=True)
+        assert fakes.processes.procs["proc-9"].wait_for_output_eof is True
+
+        await asyncio.to_thread(sync_rt.exec, "echo j")
+        assert fakes.processes.procs["proc-10"].wait_for_output_eof is False
+
+        await asyncio.to_thread(sync_handle.exec, "echo k", wait_for_output_eof=True)
+        assert fakes.processes.procs["proc-11"].wait_for_output_eof is True
+
+        await asyncio.to_thread(sync_handle.exec, ["echo", "l"], wait_for_output_eof=True)
+        assert fakes.processes.procs["proc-12"].wait_for_output_eof is True
+
+        await asyncio.to_thread(sync_handle.exec, "echo m")
+        assert fakes.processes.procs["proc-13"].wait_for_output_eof is False
+    finally:
+        await asyncio.to_thread(sync_rt.close)
+
+    # MockRuntimeHook accepts wait_for_output_eof on both sync and default exec_async.
+    mock_rt = MockRuntimeHook(sandbox_id="mock-1")
+    assert mock_rt.exec("echo m1", wait_for_output_eof=True).exit_code == 0
+    assert (await mock_rt.exec_async("echo m2", wait_for_output_eof=True)).exit_code == 0
+    assert (await mock_rt.exec_async("echo m3")).exit_code == 0
+
+    # Custom RuntimeGuestHook subclass that accepts wait_for_output_eof via default exec_async.
+    seen_flags: list[bool] = []
+
+    class _ModernHook(RuntimeGuestHook):
+        def exec(self, command, cwd="", env=None, timeout_s=120.0, *, wait_for_output_eof=False):
+            seen_flags.append(wait_for_output_eof)
+            return ExecResult(exit_code=0, stdout="ok", stderr="", duration_s=0.0)
+
+        def stream_process(self, argv, cwd="", env=None):
+            return iter(())
+
+        def write_file(self, path, content):
+            pass
+
+        def read_file_bytes(self, path):
+            return b""
+
+    modern = _ModernHook()
+    await modern.exec_async("echo x")
+    await modern.exec_async("echo y", wait_for_output_eof=True)
+    assert seen_flags == [False, True]
+
+    # Legacy RuntimeGuestHook subclass omitting wait_for_output_eof stays compatible
+    # when False, and raises TypeError when True.
+    class _LegacyHook(RuntimeGuestHook):
+        def exec(self, command, cwd="", env=None, timeout_s=120.0):
+            return ExecResult(exit_code=0, stdout="legacy", stderr="", duration_s=0.0)
+
+        def stream_process(self, argv, cwd="", env=None):
+            return iter(())
+
+        def write_file(self, path, content):
+            pass
+
+        def read_file_bytes(self, path):
+            return b""
+
+    legacy = _LegacyHook()
+    legacy_handle = SandboxHandle(
+        sandbox_id="legacy-1",
+        endpoint=None,
+        task=None,
+        run_id="test-wf28-legacy",
+        backend=None,
+        runtime=legacy,
+    )
+    assert (await legacy.exec_async("echo a")).stdout == "legacy"
+    assert legacy_handle.exec("echo b").stdout == "legacy"
+    assert (await legacy_handle.exec_async("echo c")).stdout == "legacy"
+
+    with pytest.raises(TypeError):
+        await legacy.exec_async("echo d", wait_for_output_eof=True)
+    with pytest.raises(TypeError):
+        legacy_handle.exec("echo e", wait_for_output_eof=True)
+    with pytest.raises(TypeError):
+        await legacy_handle.exec_async("echo f", wait_for_output_eof=True)
+
+
 async def test_shell_invalid_utf8_replaced(fake_stack):
     client, fakes = fake_stack
     env = client.env("dev1")

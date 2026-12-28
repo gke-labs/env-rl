@@ -18,6 +18,16 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   mismatched `run_id`, and mismatched sketch parameters, skip partial sketches, and upgrade
   matching latency families from bucket-interpolated `source: prom` quantiles to
   `source: client_sketch` when the summary count covers at least the `prom` count (`AC-28`, #363).
+- `ate-env-guest`, `clients/go`, `clients/python`: added `StartProcessRequest.wait_for_output_eof`
+  (`ShellRequest.WaitForOutputEOF` in Go; `wait_for_output_eof` on `Env.start_process`,
+  `Env.shell`, `SandboxHandle.exec`, and `SandboxHandle.exec_async` in Python) so callers can wait
+  until stdout and stderr reach EOF before reporting exit on non-PTY processes instead of stopping
+  after `--output-exit-grace` (250 ms default). The wait is bounded by the command's effective
+  timeout, floored at `OutputExitGrace` after leader exit, and unbounded when both timeouts are
+  zero. Added `reason="timeout"` to `ate_env_guest_process_output_detached_total`, switched
+  `pruneExpired` retention and `MaxRetainedProcesses` eviction order to exit-recording time, ignored
+  `os.ErrClosed` in `CloseInput` during EOF waits, and stopped `kill(-pid, sig)` after `ESRCH` once
+  the leader is reaped (`WF-26`, `WF-28`, #301).
 - `integrations/harbor`: `AteEnvEnvironment.attach()` now runs
   `ate-env <id> attach --api <url> --atespace <atespace>` as a child process inheriting stdin,
   stdout, and stderr, waits for it, and returns for any exit code so Harbor's `finally` still runs
@@ -36,6 +46,30 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `ate-env <id> attach` (or built from source). `docs/security/threat-model.md` records the
   child-environment token handoff under "Harbor integration" (interactive-attach plan, `AT-29` to
   `AT-32`, `AT-42`, and Harbor plan, `HB-5`).
+- `ate-env-api --derived-templates-per-atespace=N` (default `0`, no limit) adds an opt-in soft
+  quota on derived `ActorTemplate`s without `delete_time` per atespace, and
+  `ate-env manifest --api-derived-templates-per-atespace=N` renders
+  `--derived-templates-per-atespace=N` when positive (both reject negative values). When an
+  atespace holds `N` or more counted templates, `CreateEnvironment`, `EnsureImageTemplate`, and
+  `WarmImage` refuse to create a new derived template with `ResourceExhausted` (no
+  `ate-env-start-failure` trailer), log the refusal, and increment
+  `ate_env_api_template_quota_refused_total{atespace}`. Existing templates and failed-template
+  recreates (`AE-5`) still succeed, and `CheckImagePull`'s ephemeral `pull-probe-<16 hex>`
+  templates stay outside the quota. Each replica caches the paginated `ListActorTemplates` count
+  for 10 s per atespace, coalesces concurrent cache misses per atespace, and raises the count for
+  each new derived template it creates, so concurrent creates and other replicas can pass the limit
+  within one window. The refusal message names `--template-gc-idle`, which ships in a later PR of
+  the template GC plan (docs/plans/ate-env-api/template-gc.md, `TG-1` to `TG-7`, #44).
+- `ate-env-api`: register the unlabeled Prometheus counter
+  `ate_env_api_template_last_use_write_failed_total` (stays 0 while template GC is off), alongside
+  internal template GC record storage (`envstore.TemplateStore`), epoch handling, adoption, orphan
+  record sweeping (`Server.SweepTemplateRecords`), write-on-use, create-side `gc=deleting` and
+  `gc=failed` mark handling, tracked direct-name checks, and the 10-minute record-check-to-create
+  cap behind `Server.TemplateGCIdle`, `Server.TemplateGCFailedIdle`, and `Server.TemplateStore`.
+  `cmd/ate-env-api` is unchanged; the `--template-gc-idle` CLI and manifest flags and the deleting
+  sweep land in a follow-up PR (#44, `TG-9` to `TG-22`, `TG-44`, `TG-45`; `TG-16`, `TG-19`, and
+  `TG-21` partial).
+
 - `ate-env-api`: concurrent `ForkEnvironment` calls on the same `(atespace, source_id)` now
   coalesce their `SuspendLocal` / `CreateTag` pass into a single tag while keeping per-caller
   source and egress-policy reads, and fan out copy creation in parallel instead of failing with
@@ -694,6 +728,32 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- `clients/python`: `SubstrateBackendDriver` (used by `SandboxFleet` and `AsyncSandboxFleet`) now
+  stops retrying `CreateEnvironment` on any unmarked `RpcError` with code `RESOURCE_EXHAUSTED`
+  (including `--derived-templates-per-atespace` quota refusals) and raises `SandboxStartError` with
+  `retryable=False`, keeping the server message and `__cause__` and recording one `wire_claim` error
+  sample on `acquire`. Previously `acquire` made 4 attempts and raised a retryable
+  `SandboxStartError`, and `warm_pool` logged and skipped each replica. `warm_pool` now stops
+  starting queued creates in that call, prefers a non-retryable `SandboxStartError` over any
+  concurrent retryable one in the same call, owns and pools any already-created sibling actors once
+  `suspend()` succeeds (in the background for `wait=False`, or deletes them on a failed
+  `suspend()`, teardown, or drain), and raises `SandboxStartError` with `retryable=False`. Under
+  `naive`, `sliding` (default), and `pipelined`, a `warm_pool` refusal tears down and raises out of
+  `SandboxFleet.run()` before `acquire` (discarding earlier windows' results) without counting in
+  `fault_classification`. On a `gc=failed` `FailedPreconditionError` (`TG-45`, matching DNS-1123
+  `<name>` and `<atespace>` and positive ASCII `<N>`), `acquire` and `warm_pool` now keep the server
+  message (naming the template and `ate-env-tmpl.<atespace>.<name>` record) instead of prefixing
+  `"ActorTemplate '...' invalid or does not exist"`, raise `SandboxStartError` with
+  `retryable=False`, and stop queued warm creates in that call (checked before the store/feature
+  check so template or atespace names containing `labels` stay non-retryable). Both classify as
+  `(tier1_before_episode, other)` under `AC-26`. Start failures carrying `ate-env-start-failure`,
+  store/feature refusals, and missing-template and `TG-44` direct-name-gone errors stay unchanged.
+  `acquire` retries `UNAVAILABLE` across up to 4 attempts (up to four 30 s server waits, about 2
+  minutes, within `timeout_s`, default 180 s) whatever its message (an `UNAVAILABLE` whose message
+  contains `already exists` no longer counts as a created actor) and records 4 failures as
+  `(tier1_before_episode, transport_error)` against `infra_fault_rate`, while `warm_pool` logs and
+  skips after one attempt per replica. `clients/python/README.md` and `docs/deployment.md` document
+  this behavior (docs/plans/ate-env-api/template-gc.md PR 7, `FL-111` to `FL-114`, #44).
 - `ate_env_openhands.AteEnvWorkspace` mints the port capability of the event WebSocket with
   `MintPortCapability` when `GetServerInfo` lists `port_capability_mint`, for each bearer token
   source (static, named or OIDC token) and for `SUBSTRATE_ENV_TLS_CLIENT_CERT` without a bearer

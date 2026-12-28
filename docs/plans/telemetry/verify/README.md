@@ -296,7 +296,14 @@ entry too.
 - `telemetry.dfy` is sequential. `_bounded_family`'s double-checked locking is not covered. Dafny
   `real` is exact; Python `float` is not.
 - The warm-pool models cover one pool key and one event loop, interleaving only at `await`s. Calls
-  from two threads or two loops are outside them.
+  from two threads or two loops are outside them. After planning a reservation (`WarmPlan`/`Plan`),
+  the models cover only a `create()` that returned (or a cancelled `warm_pool` in `WarmPoolRunIds`),
+  so failed `create()`s, retries, error mapping, and the `refused` shortcut in `_warm_pool_internal`
+  are outside them. Refused creates (`FL-29`, `FL-37`, `FL-60`, `FL-111`, `FL-113`) raise before
+  ownership and `track_async`. Before raising, `_warm_pool_internal` releases reservations for
+  uncreated replicas and owns created siblings for `wait=True` (or on teardown or drain). For
+  `wait=False` without teardown or drain, it hands created siblings to background
+  `_suspend_and_pool` tasks that keep their reservations until `suspend()` settles.
 - `warm_pool.dfy` makes a teardown permanent (`closed`). Its invariant `closed ==> pending == 0` and
   `Reap`'s `pending := 0` say a reap drops reservations, so modelling #221's first version (reap
   keeps them) against it fails at that clause. It cannot express bug A's symptom (a `warm_pool`

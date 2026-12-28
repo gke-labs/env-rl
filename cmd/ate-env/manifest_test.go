@@ -17,6 +17,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -2494,6 +2495,49 @@ func TestWF21ManifestWakeNoCapacityGrace(t *testing.T) {
 	}
 	if strings.Contains(out, "kind:") {
 		t.Errorf("--wake-no-capacity-grace=-1s printed a manifest:\n%s", out)
+	}
+}
+
+// TestManifestTG7DerivedTemplateQuota checks TG-7: a positive
+// --api-derived-templates-per-atespace=N renders
+// --derived-templates-per-atespace=N on ate-env-api, in a form Go's flag
+// package parses. 0 and an unset flag render no such flag. A negative value
+// fails the command and prints no manifest.
+func TestManifestTG7DerivedTemplateQuota(t *testing.T) {
+	const name = "derived-templates-per-atespace"
+	for _, tc := range []struct {
+		flags []string
+		want  []string
+		val   int
+	}{
+		{flags: nil},
+		{flags: []string{"--api-derived-templates-per-atespace=0"}},
+		{flags: []string{"--api-derived-templates-per-atespace=1"}, want: []string{"--" + name + "=1"}, val: 1},
+		{flags: []string{"--api-derived-templates-per-atespace=250"}, want: []string{"--" + name + "=250"}, val: 250},
+	} {
+		var got []string
+		for _, arg := range apiArgs(t, tc.flags...) {
+			if strings.Contains(arg, name) {
+				got = append(got, arg)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("manifest %v: ate-env-api args for quota = %v, want %v", tc.flags, got, tc.want)
+		}
+		if len(got) == 1 {
+			fs := flag.NewFlagSet("ate-env-api", flag.ContinueOnError)
+			parsed := fs.Int(name, 0, "")
+			if err := fs.Parse(got); err != nil || *parsed != tc.val {
+				t.Errorf("manifest %v: flag.Parse(%v) = (%d, %v), want (%d, nil)", tc.flags, got, *parsed, err, tc.val)
+			}
+		}
+	}
+	out, err := runManifest(t, "--api-derived-templates-per-atespace=-1")
+	if err == nil || !strings.Contains(err.Error(), "--api-derived-templates-per-atespace") {
+		t.Errorf("--api-derived-templates-per-atespace=-1: err %v, want one that names the flag", err)
+	}
+	if strings.Contains(out, "kind:") {
+		t.Errorf("--api-derived-templates-per-atespace=-1 printed a manifest:\n%s", out)
 	}
 }
 

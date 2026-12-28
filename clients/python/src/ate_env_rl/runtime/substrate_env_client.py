@@ -442,6 +442,8 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
         cwd: str = "",
         env: dict[str, str] | None = None,
         timeout_s: float = 120.0,
+        *,
+        wait_for_output_eof: bool = False,
     ) -> ExecResult:
         """Native async execution honoring command contract: argv list runs directly, string runs in shell."""
         self._check_open()
@@ -460,7 +462,11 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
                     async def _run_argv() -> ShellResult:
                         nonlocal active_proc
                         proc = await active_env.start_process(
-                            argv, cwd=cwd, env=env, timeout=timeout_s
+                            argv,
+                            cwd=cwd,
+                            env=env,
+                            timeout=timeout_s,
+                            wait_for_output_eof=wait_for_output_eof,
                         )
                         active_proc = proc
                         # Resumes a broken stream as Env.shell() does.
@@ -482,11 +488,21 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
                     if hasattr(asyncio, "timeout"):
                         async with asyncio.timeout(timeout_s + grace_s):
                             shell_res = await active_env.shell(
-                                command, cwd=cwd, env=env, timeout=timeout_s
+                                command,
+                                cwd=cwd,
+                                env=env,
+                                timeout=timeout_s,
+                                wait_for_output_eof=wait_for_output_eof,
                             )
                     else:
                         shell_res = await asyncio.wait_for(
-                            active_env.shell(command, cwd=cwd, env=env, timeout=timeout_s),
+                            active_env.shell(
+                                command,
+                                cwd=cwd,
+                                env=env,
+                                timeout=timeout_s,
+                                wait_for_output_eof=wait_for_output_eof,
+                            ),
                             timeout=timeout_s + grace_s,
                         )
             except (builtins.TimeoutError, asyncio.TimeoutError):
@@ -562,9 +578,19 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
         cwd: str = "",
         env: dict[str, str] | None = None,
         timeout_s: float = 120.0,
+        *,
+        wait_for_output_eof: bool = False,
     ) -> ExecResult:
         """Synchronous wrapper for exec_async."""
-        return self._sync(self.exec_async(command, cwd=cwd, env=env, timeout_s=timeout_s))
+        return self._sync(
+            self.exec_async(
+                command,
+                cwd=cwd,
+                env=env,
+                timeout_s=timeout_s,
+                wait_for_output_eof=wait_for_output_eof,
+            )
+        )
 
     async def stream_process_async(
         self,
