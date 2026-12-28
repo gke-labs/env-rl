@@ -796,7 +796,7 @@ All failures raise subclasses of `ate_env_rl.EnvError`:
 | `FailedPreconditionError` | `FAILED_PRECONDITION` | stdin not opened or already closed |
 | `ProcessExitedError` | `FAILED_PRECONDITION` | signal or stdin write to a process that has exited (subclass of `FailedPreconditionError`) |
 | `ProcessLostError` | `NOT_FOUND` | `shell()`, `wait()` or `SandboxHandle.exec` followed a process the guest no longer has (`.process_id`, `.received` output bytes); subclass of `NotFoundError` and `InfrastructureError`, retryable on a fresh environment |
-| `SandboxStartError` | any, with the `ate-env-start-failure` trailer (or fleet create failure) | the environment cannot start: it crashed while waking (`.reason == "crashed"`, `FAILED_PRECONDITION`) or no worker had room for it (`"no-capacity"`, `RESOURCE_EXHAUSTED`); retryable, on a fresh environment. On a Substrate `SandboxHandle`, crashed guest calls raise `SandboxLostError` instead. `SubstrateBackendDriver` also raises it on failed creates (`retryable=False` for unmarked `RESOURCE_EXHAUSTED` and `gc=failed` refusals; see below) |
+| `SandboxStartError` | any, with the `ate-env-start-failure` trailer (or fleet create / pool-cap failure) | the environment cannot start: it crashed while waking (`.reason == "crashed"`, `FAILED_PRECONDITION`) or no worker had room for it (`"no-capacity"`, `RESOURCE_EXHAUSTED` from `ate-env-api`, or a local `FleetConfig.max_running_per_pool` wait timeout); retryable, on a fresh environment. On a Substrate `SandboxHandle`, crashed guest calls raise `SandboxLostError` instead. `SubstrateBackendDriver` also raises it on failed creates (`retryable=False` for unmarked `RESOURCE_EXHAUSTED` and `gc=failed` refusals; see below) |
 | `SandboxLostError` | subclass of `SandboxUnavailableError` | a handle's sandbox is confirmed crashed, deleted, unreachable, replaced, or restarted (`.reason`, `.crash_reason`, `.status`); retryable on a fresh sandbox |
 | `RpcError` | anything else | transport failures, `ALREADY_EXISTS`, actor still waking, … (`.code` holds the status) |
 
@@ -1254,6 +1254,38 @@ Both are empty by default, which leaves the template's selection alone.
 routed through `image_templates` or `Task.template` sends no image, thus only
 `node_selector` applies to it. `client.get(id).node` reports the node an
 environment landed on.
+
+On pools where each worker holds one actor (for example one actor per GPU
+worker), set the opt-in `FleetConfig.max_running_per_pool` (`int` for a uniform
+cap per placement pool, or `dict[str, int]` keyed by canonical sorted `k=v,...`
+selector (unsorted comma-separated `k=v` keys are canonicalized at config time
+and padded, duplicate, or malformed keys are rejected), non-`"default"`
+`ate-env/domain` value, sole non-`"default"` selector value, or `"default"` for
+an empty selector; lookup checks canonical key first, then non-`"default"`
+`ate-env/domain`, then sole non-`"default"` value, leaving unmatched pools and
+`{}` uncapped). Each distinct canonical worker selector is tracked in its own
+bucket (so `{"ate-env/domain": "d0"}` and `{"ate-env/domain": "d0", "tier": "hot"}`
+have separate counters even when both match a `"d0"` cap). Slots are reserved
+conservatively for each in-flight acquire and checked-out handle (including a
+warm-claimed handle before its first guest wake); unclaimed warm-pool replicas
+do not hold a slot. `release()`, `recycle()`, `teardown()` (for pre-reap
+handed-out handles), acquire/setup errors, and cancellations free slots once
+cleanup completes. On `SubstrateBackendDriver`, a failed `delete` or `recycle`
+is caught and logged without raising (keeping the actor owned for `reap`), so
+the fleet's local reservation is freed while `teardown()` reaps remaining owned
+actors (a second `teardown()` after a failed `reap()` clears the reservation as
+well); a `CancelledError` or raising backend keeps the slot held until a retry
+or `teardown()`. Waits are bounded by `timeout_s` (`None` or `0` falls back to
+`acquire_timeout_s`) and fail fast with a retryable `no-capacity`
+`SandboxStartError` (`FL-117`) without calling `backend.acquire`. Note that in
+`run()`, workers take a global `concurrency` slot before the pool slot, so a
+full pool can hold `concurrency` slots (head-of-line blocking idle pools) and
+queued pool-cap timeouts count toward `infra_fault_rate`.
+`fleet.running_per_pool()` returns a snapshot of currently reserved/checked-out
+counts for capped, non-zero pools keyed by canonical selector (or `{}` when
+disabled). Because other processes and direct data-plane wakes can still occupy
+workers outside the fleet, consider enabling `--wake-no-capacity-grace` on
+`ate-env-api` (default `0`, off) alongside `max_running_per_pool`.
 
 `fleet.preflight_report()` checks the setup without warming anything and
 returns a `PreflightReport`: a `connectivity` check (ate-env-api answers,
