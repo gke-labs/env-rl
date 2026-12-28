@@ -1124,6 +1124,7 @@ def test_run_fleet_bench_writes_metrics_summary_ac28(
     monkeypatch.setenv("ENV_BENCH_MODE", "measure")
     monkeypatch.setenv("ENV_BENCH_METRICS_SUMMARY_PATH", str(summary_dir))
     monkeypatch.setattr(client_metrics, "_ENABLED", False)
+    monkeypatch.setattr(client_metrics, "_MISSING_LOGGED", False)
 
     r2e_manifest = _write_r2e_manifest(tmp_path / "r2e-1.jsonl", count=1)
     out_jsonl = tmp_path / "events" / "w0.jsonl"
@@ -1162,6 +1163,7 @@ def test_run_fleet_bench_writes_metrics_summary_ac28(
     summary_dir2.mkdir()
     monkeypatch.setenv("ENV_BENCH_METRICS_SUMMARY_PATH", str(summary_dir2))
     monkeypatch.setattr(client_metrics, "_ENABLED", False)
+    monkeypatch.setattr(client_metrics, "_MISSING_LOGGED", False)
     rc2 = rfb.run_benchmark(
         [
             "--backend=mock",
@@ -1202,6 +1204,7 @@ def test_run_fleet_bench_summary_export_off_mode_and_error_cleanup_ac28(
     monkeypatch.setenv("ENV_BENCH_MODE", "off")
     monkeypatch.setenv("ENV_BENCH_METRICS_SUMMARY_PATH", str(summary_dir))
     monkeypatch.setattr(client_metrics, "_ENABLED", False)
+    monkeypatch.setattr(client_metrics, "_MISSING_LOGGED", False)
 
     r2e_manifest = _write_r2e_manifest(tmp_path / "r2e-off.jsonl", count=1)
     events_dir = tmp_path / "events_dir"
@@ -1228,6 +1231,15 @@ def test_run_fleet_bench_summary_export_off_mode_and_error_cleanup_ac28(
     assert sorted(p.name for p in summary_dir.iterdir()) == ["metrics-summary-worker-0.json"]
 
     # Standalone write_metrics_summary failure must still close recorder, clear bench context, and restore env.
+    close_calls = 0
+    orig_close = rfb.EventRecorder.close
+
+    def _spy_close(self):
+        nonlocal close_calls
+        close_calls += 1
+        return orig_close(self)
+
+    monkeypatch.setattr(rfb.EventRecorder, "close", _spy_close)
     trace_path = tmp_path / "err_trace.jsonl"
     monkeypatch.delenv("ENV_BENCH_MODE", raising=False)
     monkeypatch.delenv("ENV_BENCH_TRACE_PATH", raising=False)
@@ -1254,6 +1266,7 @@ def test_run_fleet_bench_summary_export_off_mode_and_error_cleanup_ac28(
             ],
             custom_driver=_GradedMockDriver(),
         )
+    assert close_calls == 1
     assert trace_recorder.get_bench_context() == {}
     assert "ENV_BENCH_MODE" not in os.environ
     assert "ENV_BENCH_TRACE_PATH" not in os.environ

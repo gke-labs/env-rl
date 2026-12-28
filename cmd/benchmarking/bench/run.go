@@ -318,13 +318,19 @@ func executeScenarioRunWithSampler(
 		return nil, err
 	}
 	measPath := filepath.Join(outDir, "measurements.json")
+	var existingMeasRunID string
 	if raw, rerr := os.ReadFile(measPath); rerr == nil {
 		existing, derr := schema.DecodeJSONStrict[schema.Measurements](bytes.NewReader(raw))
 		if derr != nil {
 			return nil, fmt.Errorf("existing %s does not decode as measurements (move it aside to start over): %w", measPath, derr)
 		}
-		if existing.RunID != "" && runID != "" && existing.RunID != runID {
-			return nil, fmt.Errorf("existing %s has run_id %q, which does not match run_id %q", measPath, existing.RunID, runID)
+		existingMeasRunID = existing.RunID
+		if existingMeasRunID != "" && runID != "" && existingMeasRunID != runID {
+			if preSummary, perr := swebench.LoadClientMetricsSummaries(outDir); perr != nil {
+				return nil, fmt.Errorf("loading client metrics summary: %w", perr)
+			} else if preSummary != nil {
+				return nil, fmt.Errorf("existing %s has run_id %q, which does not match run_id %q", measPath, existingMeasRunID, runID)
+			}
 		}
 		if existing.RunID == "" {
 			existing.RunID = runID
@@ -471,6 +477,9 @@ func executeScenarioRunWithSampler(
 	if clientSummary, cerr := swebench.LoadClientMetricsSummaries(outDir); cerr != nil {
 		return nil, fmt.Errorf("loading client metrics summary: %w", cerr)
 	} else if clientSummary != nil {
+		if existingMeasRunID != "" && runID != "" && existingMeasRunID != runID {
+			return nil, fmt.Errorf("applying client metrics summary: existing %s has run_id %q, which does not match run_id %q", measPath, existingMeasRunID, runID)
+		}
 		if runID != "" {
 			if rep.RunID != "" && rep.RunID != runID {
 				return nil, fmt.Errorf("applying client metrics summary: report run_id %q does not match run_id %q", rep.RunID, runID)

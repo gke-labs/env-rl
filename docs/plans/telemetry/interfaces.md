@@ -147,7 +147,7 @@ and an `ate_env_client_wake_seconds` histogram.
 
 `ate_env_rl.telemetry.metrics` also exports `CLIENT_FAULT_OPERATIONS`, `record_client_fault`,
 `fault_phase_scope`, `current_fault_phase`, `observe(op, seconds, status)`, `observe_subphase`,
-`timed(op)`, `render_prometheus()`, `get_recorded_summary(include_sketches=True)`,
+`timed(op)`, `render_prometheus()`, `get_recorded_summary(*, include_sketches=True)`,
 `reset_recorded_metrics()`, `flush_step_events(...)`, `DDSketch`,
 `write_metrics_summary(path=None, *, worker_id=None, run_id=None)`, and
 `merge_metrics_summaries(summaries)` (`DDSketch`, `write_metrics_summary`, and

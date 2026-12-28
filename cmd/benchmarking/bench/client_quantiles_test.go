@@ -304,9 +304,21 @@ func TestAC28BenchReportRejectsMeasurementsVsClientSummaryRunMismatch(t *testing
 		return dir
 	}
 
+	okDir := makeDir("run-a")
 	var outOK, errOK bytes.Buffer
-	if code := execute([]string{"report", "-dest", makeDir("run-a")}, &outOK, &errOK); code != 0 {
+	if code := execute([]string{"report", "-dest", okDir}, &outOK, &errOK); code != 0 {
 		t.Fatalf("expected matching run-a fixture to pass, got code=%d stderr=%s", code, errOK.String())
+	}
+	repBytes, err := os.ReadFile(filepath.Join(okDir, "report.json"))
+	if err != nil {
+		t.Fatalf("reading report.json: %v", err)
+	}
+	var rep swebench.Report
+	if err := json.Unmarshal(repBytes, &rep); err != nil {
+		t.Fatalf("decoding report.json: %v", err)
+	}
+	if rep.RunID != "" {
+		t.Errorf("expected empty-events bench report to keep rep.RunID == \"\", got %q", rep.RunID)
 	}
 
 	var outBad, errBad bytes.Buffer
@@ -487,12 +499,13 @@ func TestAC28BenchRunIDEdgeCases(t *testing.T) {
 		}
 	})
 
-	// (ii) Zero-event real job (TrainerCommand=["true"] writes 0 events so rep.RunID == "")
+	// (ii) Zero-event real job (Mode=JobModeReal, TrainerCommand=["true"] writes 0 events so rep.RunID == "")
 	// with mismatched summary run_id must be rejected by bench run.
 	t.Run("zero_event_job_summary_mismatch_rejected", func(t *testing.T) {
 		outDir := t.TempDir()
 		writeSummary(outDir, "wrong-run")
 		scen := baseScen()
+		scen.Jobs[0].Mode = schema.JobModeReal
 		scen.Jobs[0].TrainerCommand = []string{"true"}
 		if _, err := executeScenarioRun(context.Background(), scen, nil, "", "run-real", "test-cluster", outDir); err == nil || !strings.Contains(err.Error(), "run_id") {
 			t.Fatalf("expected zero-event bench run to reject summary run_id mismatch, got err=%v", err)
@@ -508,9 +521,71 @@ func TestAC28BenchRunIDEdgeCases(t *testing.T) {
 		}
 		writeSummary(outDir, "")
 		scen := baseScen()
+		scen.Jobs[0].Mode = schema.JobModeReal
 		scen.Jobs[0].TrainerCommand = []string{"true"}
 		if _, err := executeScenarioRun(context.Background(), scen, nil, "", "run-real", "test-cluster", outDir); err == nil || !strings.Contains(err.Error(), "run_id") {
 			t.Fatalf("expected metadata-only measurements.json mismatch to be rejected before overwrite, got err=%v", err)
+		}
+	})
+
+	// (iv) Default bench spinup (-run-id rlb) measurements.json followed by default bench run (-run-id bench-run)
+	// WITHOUT any client summary must succeed and preserve spin-up metrics.
+	t.Run("default_rlb_spinup_then_bench_run_without_summary_succeeds", func(t *testing.T) {
+		outDir := t.TempDir()
+		spinupMeas := `{"schema_version":"v1","run_id":"rlb","collected_at":"2026-12-26T00:01:00Z","start_ts":"2026-12-26T00:00:00Z","end_ts":"2026-12-26T00:01:00Z","custom_metrics":{"spinup_ms":{"count":1,"p50":4200}}}`
+		if err := os.WriteFile(filepath.Join(outDir, "measurements.json"), []byte(spinupMeas), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := executeScenarioRun(context.Background(), baseScen(), nil, "", "bench-run", "test-cluster", outDir); err != nil {
+			t.Fatalf("expected default rlb spinup -> bench-run without summary to succeed, got err=%v", err)
+		}
+		rawMeas, err := os.ReadFile(filepath.Join(outDir, "measurements.json"))
+		if err != nil {
+			t.Fatalf("reading measurements.json: %v", err)
+		}
+		gotMeas, err := schema.DecodeJSONStrict[schema.Measurements](bytes.NewReader(rawMeas))
+		if err != nil {
+			t.Fatalf("decoding measurements.json: %v", err)
+		}
+		if gotMeas.RunID != "rlb" || gotMeas.CustomMetrics["spinup_ms"].P50 != 4200 {
+			t.Fatalf("expected measurements.json to preserve run_id=rlb and spinup_ms p50=4200, got run_id=%q custom=%+v", gotMeas.RunID, gotMeas.CustomMetrics)
+		}
+	})
+
+	// (v) Default rlb spin-up measurements.json followed by bench run where the job itself writes
+	// a client summary must reject the measurements vs run_id mismatch cleanly.
+	t.Run("default_rlb_spinup_then_bench_run_with_post_job_summary_rejected", func(t *testing.T) {
+		outDir := t.TempDir()
+		spinupMeas := `{"schema_version":"v1","run_id":"rlb","collected_at":"2026-12-26T00:01:00Z","start_ts":"2026-12-26T00:00:00Z","end_ts":"2026-12-26T00:01:00Z"}`
+		if err := os.WriteFile(filepath.Join(outDir, "measurements.json"), []byte(spinupMeas), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Real job writes a client summary during execution (no pre-existing summary).
+		sumPath := filepath.Join(outDir, "metrics-summary-w0.json")
+		var sk swebench.DDSketch
+		sk.Add(1.0, 1)
+		sumBytes, err := json.Marshal(map[string]any{
+			"schema_version": "v1",
+			"run_id":         "bench-run",
+			"worker_id":      "w0",
+			"ops": map[string]any{
+				"exec": map[string]any{
+					"count": 1, "ok": 1, "sum_s": 1.0, "min_s": 1.0, "max_s": 1.0, "sketch": &sk,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srcPath := filepath.Join(t.TempDir(), "post_summary.json")
+		if err := os.WriteFile(srcPath, sumBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		scen := baseScen()
+		scen.Jobs[0].Mode = schema.JobModeReal
+		scen.Jobs[0].TrainerCommand = []string{"cp", srcPath, sumPath}
+		if _, err := executeScenarioRun(context.Background(), scen, nil, "", "bench-run", "test-cluster", outDir); err == nil || !strings.Contains(err.Error(), "run_id") {
+			t.Fatalf("expected post-job summary with mismatched spin-up measurements.json to fail with run_id error, got err=%v", err)
 		}
 	})
 }
