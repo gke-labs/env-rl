@@ -2258,29 +2258,44 @@ _TG39_LOG_FLAGS = ("--all-pods", "--all-containers", "--ignore-errors", "--pod-r
 # run through ate_env_rl.Client in a short-lived subprocess. The request rides
 # on stdin and TLS/auth settings ride in the child environment, keeping e2e.py
 # stdlib-only and keeping the bearer token out of argv.
+#
+# ALREADY_EXISTS exits with _TG39_CREATE_ALREADY_EXISTS_EXIT. CreateEnvironment
+# returns it only when Substrate refused the actor create because the id is
+# taken, or when it already deleted the actor it created (egress policy
+# rollback), so no actor of this run is left and cleanup must not delete the
+# id. Every other failure, including a timeout, may have left an actor.
+_TG39_CREATE_ALREADY_EXISTS_EXIT = 3
 _TG39_CREATE_ENV_PY = """\
 import asyncio
 import json
 import sys
 
-from ate_env_rl import Client
+import grpc
+from ate_env_rl import Client, RpcError
 
 
-async def main() -> None:
+async def main() -> int:
     req = json.loads(sys.stdin.read())
     async with Client(req["endpoint"]) as client:
-        env = await client.create(
-            req["id"],
-            atespace=req["atespace"],
-            template_name=req["template"],
-            template_atespace=req["atespace"],
-            rootfs_image=req["rootfs_image"],
-            time_to_live=req["time_to_live"],
-        )
+        try:
+            env = await client.create(
+                req["id"],
+                atespace=req["atespace"],
+                template_name=req["template"],
+                template_atespace=req["atespace"],
+                rootfs_image=req["rootfs_image"],
+                time_to_live=req["time_to_live"],
+            )
+        except RpcError as exc:
+            if exc.code != grpc.StatusCode.ALREADY_EXISTS:
+                raise
+            print(f"ALREADY_EXISTS: {exc}", file=sys.stderr)
+            return 3
     print(json.dumps({"id": env.id, "atespace": env.atespace}))
+    return 0
 
 
-asyncio.run(main())
+sys.exit(asyncio.run(main()))
 """
 
 
@@ -2312,6 +2327,7 @@ class _TG39Case:
     effective_last_use: datetime | None = None
     create_started_utc: datetime | None = None
     create_finished_utc: datetime | None = None
+    create_refused: bool = False
     created_mono: float = 0.0
     expire_time: datetime | None = None
     caller_deleted: bool = False
@@ -2508,6 +2524,10 @@ def _tg39_poll(
 ) -> _TG39Snapshot:
     """Polls snapshots until check returns done or remaining_fn() reaches zero.
 
+    remaining_fn() is read again after a pending check, since check can
+    extend it, so a poll after the deadline times out only when no budget is
+    left.
+
     Allows up to TG39_MAX_POLL_ERRORS - 1 consecutive transient snapshot
     errors, including a short retry at the deadline so one transient error does
     not abort an otherwise complete wait.
@@ -2543,7 +2563,9 @@ def _tg39_poll(
         done, reason, interval = check(snap)
         if done:
             return snap
-        if expired:
+        # check can extend the deadline (a case cleared, so a later case's
+        # deadline applies): time out only when no budget is left after it.
+        if expired and remaining_fn() <= 0:
             raise RuntimeError(f"TG-39: timed out waiting for {what}: {reason}")
         if (remaining := remaining_fn()) > 0:
             time.sleep(min(interval, remaining))
@@ -2569,10 +2591,19 @@ def _tg39_create_env(
     case.create_started_utc = _tg39_utc_now()
     res = lib.run(
         _tg39_python_bin(), "-c", _TG39_CREATE_ENV_PY,
-        input=payload, env=cli_env, capture=True, check=True, timeout=TG39_RPC_TIMEOUT,
+        input=payload, env=cli_env, capture=True, check=False, timeout=TG39_RPC_TIMEOUT,
     )
     case.create_finished_utc = _tg39_utc_now()
     case.created_mono = time.monotonic()
+    stderr = (res.stderr or "").strip()
+    if res.returncode == _TG39_CREATE_ALREADY_EXISTS_EXIT:
+        case.create_refused = True
+        raise RuntimeError(
+            f"TG-39: CreateEnvironment for {case.env_id} was refused with ALREADY_EXISTS; "
+            f"the actor with this id is not this run's, so cleanup leaves it: {stderr}"
+        )
+    if res.returncode != 0:
+        raise RuntimeError(f"TG-39: CreateEnvironment for {case.env_id} failed (exit {res.returncode}): {stderr}")
     try:
         doc = json.loads(res.stdout)
         if not isinstance(doc, dict):
@@ -2989,10 +3020,15 @@ def _dump_tg39_diagnostics(target: KindTarget, ate_ctl: Path, ns: str) -> None:
 
 
 def _cleanup_tg39_leftovers(target: KindTarget, ate_ctl: Path, ns: str, created_cases: list[_TG39Case]) -> None:
-    """Best-effort removal of leftover environment actors after a TG-39 failure."""
+    """Best-effort removal of leftover environment actors after a TG-39 failure.
+
+    Skips a case whose create was refused with ALREADY_EXISTS: the actor with
+    its id is not this run's. A timed-out or otherwise failed create may have
+    created the actor, so it is deleted.
+    """
     ctl = [str(ate_ctl), f"--context={target.context}"]
     for case in created_cases:
-        if case.env_gone_at is not None:
+        if case.env_gone_at is not None or case.create_refused:
             continue
         try:
             res = lib.run(*ctl, "delete", "actor", "-a", ns, case.env_id, check=False, capture=True, timeout=TG39_CMD_TIMEOUT)
@@ -3023,7 +3059,12 @@ def check_tg39_template_gc(
     digests in the local registry. Opens a short-lived port-forward only for the
     initial create and delete RPCs, then polls via kubectl-ate and kubectl over
     one shared wait of F (20m) plus up to one jittered sweep interval (5m30s)
-    and TG39_SWEEP_GRACE_SECONDS (60s).
+    and TG39_SWEEP_GRACE_SECONDS (60s), each case to its own deadline.
+
+    Fails before any create when a case's template, environment actor, or
+    environment record already exists. After a failure, cleanup deletes the
+    environment of each case this run may have created, but not one whose
+    create was refused with ALREADY_EXISTS.
     """
     lib.step(
         f"TG-39: checking derived-template GC (idle={TG39_GC_IDLE}, "
@@ -3062,9 +3103,17 @@ def check_tg39_template_gc(
             f"  TG-39: epoch {TG39_EPOCH_CONFIGMAP} ready: "
             f"enabled_since={_tg39_fmt_utc(enabled_since)} heartbeat={_tg39_fmt_utc(initial_heartbeat)}"
         )
+        # A collision fails before any create, so cleanup never deletes an
+        # actor that is not this run's.
         for case in cases:
             if case.template in pre_snap.templates:
                 raise RuntimeError(f"TG-39: derived template {case.template} already exists before create")
+            if case.env_id in pre_snap.actors:
+                raise RuntimeError(f"TG-39: environment actor {case.env_id} already exists before create")
+            if case.env_record_name in pre_snap.configmaps:
+                raise RuntimeError(
+                    f"TG-39: environment record ConfigMap {case.env_record_name} already exists before create"
+                )
 
         endpoint = f"https://127.0.0.1:{port}"
         with tempfile.TemporaryDirectory() as ca_dir, lib.port_forward(target.context, ns, "svc/ate-env-api", port):

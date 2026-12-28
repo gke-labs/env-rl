@@ -550,8 +550,11 @@ The threat model's gap 9 and the "Template growth" row of "On-demand rootfs imag
 - A Kind e2e check (`check_tg39_template_gc` and `check_tg39_template_gc_ttl_no_delete` in
   `hack/ci/e2e.py`, enabled by `TG39_TEMPLATE_GC=1`) for `TG-39`, with `F` at its minimum of `20m`,
   waiting `F` plus up to one jittered sweep interval (5 min 30 s) and 60 s of delete RPC grace,
-  about 26 minutes. The two cases run at once and share the wait. That does not fit the 40-minute
-  limit of the Kind job on each pull request, so `TG-39` runs in a scheduled Kind job
+  about 26 minutes. The two cases run at once and share the wait, each case to its own deadline. The
+  check fails before any create when a case's template, environment actor, or environment record
+  already exists, and its cleanup after a failure skips an environment whose create returned
+  `ALREADY_EXISTS` (the actor is not the check's). The wait does not fit the 40-minute limit of the
+  Kind job on each pull request, so `TG-39` runs in a scheduled Kind job
   (`.github/workflows/template-gc-e2e.yaml`, weekly on Monday at 08:00 UTC, on demand, and on pull
   requests changing that workflow). On GKE with Substrate `v1.0.0`, a missing image produces the
   failed mode (`CRASHED` golden actor and template error via `MANIFEST_UNKNOWN` after approximately

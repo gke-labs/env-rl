@@ -2201,6 +2201,8 @@ class _TG39Cluster:
     backward_heartbeat_at: float | None = None
     heartbeat_override_at_gc: float | None = None
     preexisting_prefix: str | None = None
+    preexisting_actors: tuple[str, ...] = ()
+    preexisting_configmaps: tuple[str, ...] = ()
     last_used_offset: float = 0.0
     create_time_offset: float = 0.0
     omit_create_time: bool = False
@@ -2236,6 +2238,8 @@ class _TG39Cluster:
     reappear_a_at: float | None = None
     drop_base_at: float | None = None
     fail_create_a: bool = False
+    fail_create_b: bool = False
+    create_already_exists: str | None = None
     bad_create_response: str | None = None
     omit_delete_log: str | None = None
     delete_log_in_previous: bool = False
@@ -2300,7 +2304,7 @@ class _TG39Cluster:
 
     def _actors_json(self) -> str:
         t = self.clock.offset
-        items = []
+        items = [{"metadata": {"name": name, "uid": f"uid-{name}"}} for name in self.preexisting_actors]
         for label, info in self.created.items():
             if label == "a":
                 present = info["id"] not in self.deleted_by_cli or self.keep_del_env_after_delete
@@ -2358,6 +2362,7 @@ class _TG39Cluster:
                     "heartbeat": _tg39_rfc3339_nano(self.clock.start + timedelta(seconds=self._heartbeat_offset(t))),
                 },
             })
+        items.extend({"metadata": {"name": name}, "data": {}} for name in self.preexisting_configmaps)
         for label, info in self.created.items():
             if not (self.omit_record and label == "a"):
                 dropped = self.drop_record_at is not None and t >= self.drop_record_at and label == "a"
@@ -2428,9 +2433,15 @@ class _TG39Cluster:
             req = json.loads(input)
             self.seen_ca_pems.append(Path(env["SUBSTRATE_ENV_TLS_CA_FILE"]).read_text())
             label = "a" if req["time_to_live"] is None else "b"
-            if label == "a" and self.fail_create_a:
-                self.created["a"] = {"id": req["id"], "req": req}
+            if (label == "a" and self.fail_create_a) or (label == "b" and self.fail_create_b):
+                self.created[label] = {"id": req["id"], "req": req}
                 raise RuntimeError("Command timed out after 60s: create")
+            if label == self.create_already_exists:
+                # Like lib.run: a nonzero exit raises only with check=True.
+                stderr = f"ALREADY_EXISTS: actor {req['id']} already exists"
+                if check:
+                    raise RuntimeError(f"Command failed (3): create\n{stderr}")
+                return subprocess.CompletedProcess(cmd, 3, stdout="", stderr=stderr)
             if label == "b":
                 self.clock.offset += self.create_gap
             digest = req["rootfs_image"].split("@sha256:", 1)[1]
@@ -2665,6 +2676,9 @@ def test_tg39_create_env_script_calls_client_with_and_without_ttl(monkeypatch, t
             from pathlib import Path
             from types import SimpleNamespace
 
+            class RpcError(Exception):
+                pass
+
             class Client:
                 def __init__(self, endpoint):
                     self.endpoint = endpoint
@@ -2725,6 +2739,50 @@ def test_tg39_create_env_script_calls_client_with_and_without_ttl(monkeypatch, t
     assert hasattr(RealClient, "__aenter__") and hasattr(RealClient, "__aexit__")
     assert rec["token"] == _TG39_TOKEN
     assert rec["closed"] is True
+
+
+@pytest.mark.parametrize("code, refused", [("ALREADY_EXISTS", True), ("UNAVAILABLE", False)])
+def test_tg39_create_env_script_reports_already_exists_as_refusal(monkeypatch, tmp_path, code, refused):
+    """TG-39: the create subprocess turns RpcError(ALREADY_EXISTS) into a
+    refusal that marks the case so cleanup skips it; any other RPC error stays
+    an uncertain failure that keeps cleanup."""
+    import grpc
+    from ate_env_rl import RpcError as RealRpcError
+
+    assert RealRpcError("x", grpc.StatusCode.ALREADY_EXISTS).code == grpc.StatusCode.ALREADY_EXISTS
+    stub_dir = tmp_path / "stub"
+    stub_dir.mkdir()
+    (stub_dir / "ate_env_rl.py").write_text(
+        textwrap.dedent(
+            """\
+            import os
+            import grpc
+
+            class RpcError(Exception):
+                def __init__(self, message, code=None):
+                    super().__init__(message)
+                    self.code = code
+
+            class Client:
+                def __init__(self, endpoint):
+                    pass
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *_a):
+                    pass
+                async def create(self, env_id, **kwargs):
+                    raise RpcError(f"actor {env_id} exists", grpc.StatusCode[os.environ["FAKE_CODE"]])
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("PYTEST_BIN", raising=False)
+    case = e2e._tg39_make_case("test", "a390", "01234567", "localhost:5001", "team-a", "tmpl")
+    cli_env = dict(os.environ, PYTHONPATH=str(stub_dir), FAKE_CODE=code)
+    want = "was refused with ALREADY_EXISTS" if refused else r"failed \(exit 1\)"
+    with pytest.raises(RuntimeError, match=want):
+        e2e._tg39_create_env("https://127.0.0.1:18080", "team-a", "tmpl", case, cli_env, time_to_live=None)
+    assert case.create_refused is refused
 
 
 @pytest.mark.parametrize(
@@ -3020,6 +3078,81 @@ def test_tg39_ttl_no_delete_contract_and_cleanup(monkeypatch, tmp_path):
         _run_tg39(tmp_path)
     a_id = c_linger.created["a"]["id"]
     assert any(c["cmd"][2:4] == ["delete", "actor"] and a_id in c["cmd"] for c in c_linger.calls)
+
+
+def _tg39_cleanup_deletes(cluster: _TG39Cluster) -> list[str]:
+    return [
+        c["cmd"][-1] for c in cluster.calls
+        if c["cmd"][:4] == ["/bin/kubectl-ate", "--context=kind-test", "delete", "actor"]
+    ]
+
+
+@pytest.mark.parametrize(
+    "kw, want",
+    [
+        ({"preexisting_actors": ("tg39-a-deadbeef",)}, r"environment actor tg39-a-deadbeef already exists before create"),
+        ({"preexisting_actors": ("tg39-b-deadbeef",)}, r"environment actor tg39-b-deadbeef already exists before create"),
+        (
+            {"preexisting_configmaps": ("ate-env.team-a.tg39-b-deadbeef",)},
+            r"environment record ConfigMap ate-env\.team-a\.tg39-b-deadbeef already exists before create",
+        ),
+    ],
+)
+def test_tg39_preflight_rejects_existing_environment_ids(monkeypatch, tmp_path, kw, want):
+    """TG-39: an actor or environment record that already uses a case's id
+    fails before any create, and cleanup deletes nothing that is not this run's."""
+    monkeypatch.setattr(e2e.os, "urandom", lambda n: bytes.fromhex("deadbeef")[:n])
+    _, cluster = _setup_tg39(monkeypatch, **kw)
+    with pytest.raises(RuntimeError, match=want):
+        _run_tg39(tmp_path)
+    assert cluster.created == {}
+    assert cluster.port_forward_opens == 0
+    assert _tg39_cleanup_deletes(cluster) == []
+    _assert_tg39_diagnostics_dumped(cluster)
+
+
+@pytest.mark.parametrize(
+    "kw, refused, cleaned",
+    [
+        # A refused create of case (a) leaves the actor with its id alone.
+        ({"create_already_exists": "a"}, "tg39-a-deadbeef", []),
+        # A refused create of case (b) leaves its id alone; case (a) was
+        # created by this run and is not confirmed gone yet, so it is deleted.
+        ({"create_already_exists": "b"}, "tg39-b-deadbeef", ["tg39-a-deadbeef"]),
+        # A timed-out create may have created the actor, so it is deleted.
+        ({"fail_create_a": True}, None, ["tg39-a-deadbeef"]),
+        ({"fail_create_b": True}, None, ["tg39-a-deadbeef", "tg39-b-deadbeef"]),
+    ],
+)
+def test_tg39_cleanup_skips_ids_refused_with_already_exists(monkeypatch, tmp_path, kw, refused, cleaned):
+    """TG-39: a create refused with ALREADY_EXISTS raises, and cleanup issues
+    no delete for that id, while a timed-out create keeps its cleanup delete."""
+    monkeypatch.setattr(e2e.os, "urandom", lambda n: bytes.fromhex("deadbeef")[:n])
+    _, cluster = _setup_tg39(monkeypatch, **kw)
+    want = rf"CreateEnvironment for {refused} was refused with ALREADY_EXISTS" if refused else r"timed out after 60s: create"
+    with pytest.raises(RuntimeError, match=want):
+        _run_tg39(tmp_path)
+    assert _tg39_cleanup_deletes(cluster) == cleaned
+    _assert_tg39_diagnostics_dumped(cluster)
+
+
+def test_tg39_staggered_deadlines_wait_for_each_case(monkeypatch, tmp_path):
+    """TG-39: when case (a) clears just before its deadline, case (b) keeps
+    polling until its own later deadline instead of timing out on (a)'s, and
+    still fails when it misses its own."""
+    staggered = {"create_gap": 10.0, "gc_at": 1530.0, "heartbeat_override_at_gc": 1530.0}
+    clock, cluster = _setup_tg39(monkeypatch, **staggered, gc_at_by_label={"a": 1586.0, "b": 1592.0})
+    _run_tg39(tmp_path)
+    # (b)'s deadline is about 1600.1s; its last poll may land on it.
+    assert 1592.0 <= clock.offset <= 1600.0 + 1.0
+    assert any("ttl-no-delete cleared at" in s for s in cluster.steps)
+
+    clock2, cluster2 = _setup_tg39(monkeypatch, **staggered, gc_at_by_label={"a": 1586.0, "b": None})
+    with pytest.raises(RuntimeError, match=r"timed out waiting for template GC cleanup.*ttl-no-delete") as exc_info:
+        _run_tg39(tmp_path)
+    assert "caller-delete (deadline" not in str(exc_info.value)
+    assert 1600.0 <= clock2.offset <= 1600.0 + 2.0
+    _assert_tg39_diagnostics_dumped(cluster2)
 
 
 def test_tg39_transient_poll_errors_vs_persistent_and_timeout(monkeypatch, tmp_path):
