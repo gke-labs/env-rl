@@ -212,18 +212,18 @@ Key non-obvious points:
   re-acquires per round when `--template-gc-idle` or `--environment-store=configmaps` is enabled).
   When `--environment-store=configmaps` is enabled, creates and recreates on pending or failed
   derived templates also coordinate across replicas via `ate-env-recreate.<atespace>.<name>`
-  ConfigMaps (`AE-5`, coalesced per replica; see [known
-  limitations](plans/ate-env-api/acceptance-criteria.md#known-limitations)). `ensureImageTemplate`
-  also takes the write lock and calls `recreateFailedImageTemplate` when a golden bake failed at
-  least `failedTemplateRecreateAfter` (10m) ago, recreating at zero `templateUsers`. A failed
-  template is due at once when the request names its digest from another repository than the one it
-  runs (compared without tag or digest) and that repository has not already failed within
-  `failedTemplateRecreateAfter` (shared across replicas when the store is on, `recreateDue`): the
-  bake may have failed on a repository the nodes can't reach, and the derived name keeps only the
-  digest. When a derived template has `delete_time` set, `ensureImageTemplate` releases the lock and
-  waits up to `templateRecreateTimeout` (30s) for the template to disappear or be replaced without
-  `delete_time` (`waitForTemplateDelete`, `TG-8`). It then creates or reuses the live template, or
-  returns `codes.Unavailable` naming the template without creating an actor.
+  ConfigMaps (`AE-5`, coalesced per replica; see
+  [known limitations](plans/ate-env-api/acceptance-criteria.md#known-limitations)).
+  `ensureImageTemplate` also takes the write lock and calls `recreateFailedImageTemplate` when a
+  golden bake failed at least `failedTemplateRecreateAfter` (10m) ago, recreating at zero
+  `templateUsers`. A failed template is due at once when the request names its digest from another
+  repository than the one it runs (compared without tag or digest) and that repository has not
+  already failed within `failedTemplateRecreateAfter` (shared across replicas when the store is on,
+  `recreateDue`): the bake may have failed on a repository the nodes can't reach, and the derived
+  name keeps only the digest. When a derived template has `delete_time` set, `ensureImageTemplate`
+  releases the lock and waits up to `templateRecreateTimeout` (30s) for the template to disappear or
+  be replaced without `delete_time` (`waitForTemplateDelete`, `TG-8`). It then creates or reuses the
+  live template, or returns `codes.Unavailable` naming the template without creating an actor.
   `recreateFailedImageTemplate` keeps a failed template for cold boots only when `delete_time` is
   unset, retries transient delete errors and `Aborted` while `delete_time` is set, and resumes a
   failed template's delete once `delete_time` is at least `failedTemplateRecreateAfter` old.
