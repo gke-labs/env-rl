@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import math
 import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -39,30 +40,54 @@ def resolve_pool_limit(
     pool_key: str,
     selector: Mapping[str, str] | None,
 ) -> int | None:
-    """Resolve the running-environment cap for a placement pool, or None if uncapped."""
+    """Resolve the running-environment cap for a placement pool, or None if uncapped.
+
+    Lookup order for mapping caps:
+    1. Exact canonical ``pool_key`` (sorted ``k=v,...`` or ``"default"`` for an empty selector).
+    2. ``selector["ate-env/domain"]`` when present.
+    3. Sole selector value when ``len(selector) == 1`` and that value is not ``"default"``
+       (so ``{"default": N}`` applies only to empty selectors, not ``{"tier": "default"}``).
+    """
     if max_running_per_pool is None:
         return None
-    if isinstance(max_running_per_pool, int):
+    if isinstance(max_running_per_pool, int) and not isinstance(max_running_per_pool, bool):
         return max_running_per_pool
+    if not isinstance(max_running_per_pool, Mapping):
+        return None
     if pool_key in max_running_per_pool:
         return max_running_per_pool[pool_key]
     if selector:
         domain = selector.get("ate-env/domain")
-        if domain is not None and domain in max_running_per_pool:
+        if domain is not None and domain != DEFAULT_PLACEMENT_POOL and domain in max_running_per_pool:
             return max_running_per_pool[domain]
         if len(selector) == 1:
             only_val = next(iter(selector.values()))
-            if only_val in max_running_per_pool:
+            if only_val != DEFAULT_PLACEMENT_POOL and only_val in max_running_per_pool:
                 return max_running_per_pool[only_val]
     return None
 
 
 @dataclass
 class _SyncWaiter:
-    event: threading.Event = field(default_factory=threading.Event)
+    cond: threading.Condition = field(
+        default_factory=lambda: threading.Condition(threading.RLock())
+    )
+    notified: bool = False
     granted: bool = False
     cancelled: bool = False
     lease_id: int = 0
+
+    def wake(self) -> None:
+        with self.cond:
+            self.notified = True
+            self.cond.notify_all()
+
+    def wait(self, timeout: float | None) -> bool:
+        with self.cond:
+            if self.notified:
+                return True
+            self.cond.wait(timeout=timeout)
+            return self.notified
 
 
 @dataclass
@@ -75,12 +100,13 @@ class _AsyncWaiter:
 
 
 class _PoolState:
-    __slots__ = ("limit", "running", "waiters")
+    __slots__ = ("limit", "running", "waiters", "pinned")
 
     def __init__(self, limit: int) -> None:
         self.limit = limit
         self.running = 0
         self.waiters: collections.deque[_SyncWaiter | _AsyncWaiter] = collections.deque()
+        self.pinned = 0
 
 
 def _resolve_future(fut: asyncio.Future[None]) -> None:
@@ -88,12 +114,28 @@ def _resolve_future(fut: asyncio.Future[None]) -> None:
         fut.set_result(None)
 
 
+def _normalize_wait_timeout(timeout_s: float) -> tuple[bool, float | None]:
+    """Return ``(immediate_fail, wait_timeout)`` for sync/async wait calls.
+
+    ``nan`` and ``<= 0`` fail immediately without waiting. Values above
+    ``threading.TIMEOUT_MAX`` (including ``inf``) wait without a C timeout
+    bound so sync and async behave identically.
+    """
+    if math.isnan(timeout_s) or timeout_s <= 0:
+        return True, 0.0
+    if math.isinf(timeout_s) or timeout_s > threading.TIMEOUT_MAX:
+        return False, None
+    return False, timeout_s
+
+
 def _no_capacity_error(pool_key: str, limit: int, timeout_s: float) -> SandboxStartError:
-    return SandboxStartError(
-        f"Placement pool {pool_key!r} is at capacity ({limit} running); "
-        f"timed out after {timeout_s:g}s waiting for a slot",
-        reason=START_FAILURE_NO_CAPACITY,
+    msg = (
+        f"Placement pool {pool_key!r} is at capacity ({limit} reserved); "
+        f"timed out after {timeout_s:g}s waiting for a slot"
     )
+    err = SandboxStartError(msg, reason=START_FAILURE_NO_CAPACITY)
+    err.__cause__ = TimeoutError(msg)
+    return err
 
 
 class PoolRunningLimiter:
@@ -127,8 +169,20 @@ class PoolRunningLimiter:
             state = _PoolState(limit)
             self._pools[pool_key] = state
         else:
+            prev_limit = state.limit
             state.limit = limit
+            if limit > prev_limit and state.waiters:
+                self._grant_waiters_locked(pool_key, state)
         return state
+
+    def _evict_if_idle_locked(self, pool_key: str, state: _PoolState) -> None:
+        if (
+            state.running == 0
+            and not state.waiters
+            and state.pinned == 0
+            and self._pools.get(pool_key) is state
+        ):
+            self._pools.pop(pool_key, None)
 
     @staticmethod
     def _discard_waiter_locked(state: _PoolState, waiter: _SyncWaiter | _AsyncWaiter) -> None:
@@ -146,7 +200,7 @@ class PoolRunningLimiter:
                 state.running += 1
                 waiter.lease_id = self._new_lease_locked(pool_key)
                 waiter.granted = True
-                waiter.event.set()
+                waiter.wake()
             else:
                 if waiter.loop.is_closed() or waiter.future.done():
                     waiter.cancelled = True
@@ -175,21 +229,38 @@ class PoolRunningLimiter:
             return
         state.running = max(0, state.running - 1)
         self._grant_waiters_locked(pool_key, state)
+        self._evict_if_idle_locked(pool_key, state)
 
-    def acquire_sync(self, pool_key: str, limit: int, timeout_s: float) -> int:
-        """Acquire a running slot for ``pool_key`` synchronously, waiting up to ``timeout_s``."""
+    def acquire_sync(self, pool_key: str, limit: int, timeout_s: float) -> tuple[int, bool]:
+        """Acquire a slot for ``pool_key`` synchronously, waiting up to ``timeout_s``.
+
+        Returns ``(lease_id, waited)`` where ``waited`` is ``True`` if the caller
+        queued behind full capacity.
+        """
+        immediate_fail, wait_timeout = _normalize_wait_timeout(timeout_s)
         with self._lock:
             state = self._pool_state_locked(pool_key, limit)
             if state.running < state.limit and not state.waiters:
                 state.running += 1
-                return self._new_lease_locked(pool_key)
-            if timeout_s <= 0:
+                return self._new_lease_locked(pool_key), False
+            if immediate_fail:
+                self._evict_if_idle_locked(pool_key, state)
                 raise _no_capacity_error(pool_key, limit, timeout_s)
-            waiter = _SyncWaiter()
-            state.waiters.append(waiter)
+            # Pin state across waiter construction and append so a re-entrant
+            # signal handler (e.g. teardown()) cannot evict it while registering.
+            state.pinned += 1
+            try:
+                waiter = _SyncWaiter()
+                state.waiters.append(waiter)
+                self._grant_waiters_locked(pool_key, state)
+                if waiter.granted:
+                    return waiter.lease_id, False
+            finally:
+                state.pinned -= 1
+                self._evict_if_idle_locked(pool_key, state)
 
         try:
-            waiter.event.wait(timeout=timeout_s)
+            waiter.wait(timeout=wait_timeout)
         except BaseException:
             with self._lock:
                 if waiter.granted:
@@ -197,31 +268,47 @@ class PoolRunningLimiter:
                 else:
                     waiter.cancelled = True
                     self._discard_waiter_locked(state, waiter)
+                    self._evict_if_idle_locked(pool_key, state)
             raise
 
         with self._lock:
             if waiter.granted:
-                return waiter.lease_id
+                return waiter.lease_id, True
             waiter.cancelled = True
             self._discard_waiter_locked(state, waiter)
+            self._evict_if_idle_locked(pool_key, state)
         raise _no_capacity_error(pool_key, limit, timeout_s)
 
-    async def acquire_async(self, pool_key: str, limit: int, timeout_s: float) -> int:
-        """Acquire a running slot for ``pool_key`` asynchronously, waiting up to ``timeout_s``."""
+    async def acquire_async(self, pool_key: str, limit: int, timeout_s: float) -> tuple[int, bool]:
+        """Acquire a slot for ``pool_key`` asynchronously, waiting up to ``timeout_s``.
+
+        Returns ``(lease_id, waited)`` where ``waited`` is ``True`` if the caller
+        queued behind full capacity.
+        """
         loop = asyncio.get_running_loop()
+        immediate_fail, wait_timeout = _normalize_wait_timeout(timeout_s)
         with self._lock:
             state = self._pool_state_locked(pool_key, limit)
             if state.running < state.limit and not state.waiters:
                 state.running += 1
-                return self._new_lease_locked(pool_key)
-            if timeout_s <= 0:
+                return self._new_lease_locked(pool_key), False
+            if immediate_fail:
+                self._evict_if_idle_locked(pool_key, state)
                 raise _no_capacity_error(pool_key, limit, timeout_s)
-            fut: asyncio.Future[None] = loop.create_future()
-            waiter = _AsyncWaiter(loop=loop, future=fut)
-            state.waiters.append(waiter)
+            state.pinned += 1
+            try:
+                fut: asyncio.Future[None] = loop.create_future()
+                waiter = _AsyncWaiter(loop=loop, future=fut)
+                state.waiters.append(waiter)
+                self._grant_waiters_locked(pool_key, state)
+                if waiter.granted:
+                    return waiter.lease_id, False
+            finally:
+                state.pinned -= 1
+                self._evict_if_idle_locked(pool_key, state)
 
         try:
-            await asyncio.wait_for(fut, timeout=timeout_s)
+            await asyncio.wait_for(fut, timeout=wait_timeout)
         except (TimeoutError, asyncio.TimeoutError) as err:
             with self._lock:
                 if waiter.granted:
@@ -229,6 +316,7 @@ class PoolRunningLimiter:
                 else:
                     waiter.cancelled = True
                     self._discard_waiter_locked(state, waiter)
+                    self._evict_if_idle_locked(pool_key, state)
             raise _no_capacity_error(pool_key, limit, timeout_s) from err
         except BaseException:
             with self._lock:
@@ -237,11 +325,15 @@ class PoolRunningLimiter:
                 else:
                     waiter.cancelled = True
                     self._discard_waiter_locked(state, waiter)
+                    self._evict_if_idle_locked(pool_key, state)
             raise
 
         with self._lock:
             if waiter.granted:
-                return waiter.lease_id
+                return waiter.lease_id, True
+            waiter.cancelled = True
+            self._discard_waiter_locked(state, waiter)
+            self._evict_if_idle_locked(pool_key, state)
         raise _no_capacity_error(pool_key, limit, timeout_s)
 
     def mark_active(self, lease_id: int | None) -> None:
@@ -280,6 +372,6 @@ class PoolRunningLimiter:
                 self._release_lease_locked(lid)
 
     def running_counts(self) -> dict[str, int]:
-        """Snapshot of currently active (running) environment counts per pool."""
+        """Snapshot of currently reserved and checked-out slot counts per pool."""
         with self._lock:
             return {k: s.running for k, s in self._pools.items() if s.running > 0}

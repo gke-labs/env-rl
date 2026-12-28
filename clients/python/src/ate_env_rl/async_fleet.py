@@ -122,6 +122,40 @@ class AsyncSandboxFleet:
         self._feature_check_inflight: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, _InFlightFeatureCheck
         ] = weakref.WeakKeyDictionary()
+        self._cleanup_lock = threading.Lock()
+        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
+
+    def _track_cleanup_task(
+        self,
+        coro: Any,
+        *,
+        lease_to_release: int | None = None,
+    ) -> asyncio.Task[Any]:
+        """Schedule a background cleanup task with a strong reference and
+        idempotent lease release on completion (even if cancelled before step 1)."""
+        task: asyncio.Task[Any] = asyncio.create_task(coro)
+        with self._cleanup_lock:
+            self._cleanup_tasks.add(task)
+
+        def _done(t: asyncio.Task[Any]) -> None:
+            with self._cleanup_lock:
+                self._cleanup_tasks.discard(t)
+            if lease_to_release is not None:
+                self._fleet._pool_limiter.release(lease_to_release)
+            if not t.cancelled():
+                t.exception()
+
+        task.add_done_callback(_done)
+        return task
+
+    async def _drain_cleanup_tasks(self, timeout_s: float = 5.0) -> None:
+        """Wait up to ``timeout_s`` for same-loop background cleanup tasks to settle."""
+        loop = asyncio.get_running_loop()
+        with self._cleanup_lock:
+            same_loop = [t for t in self._cleanup_tasks if not t.done() and t.get_loop() is loop]
+        if not same_loop:
+            return
+        await asyncio.wait(same_loop, timeout=timeout_s)
 
     def close(self, *, wait: bool = True) -> None:
         """Close fleet resources; blocks the calling thread.
@@ -134,8 +168,10 @@ class AsyncSandboxFleet:
             self.backend.close()
 
     async def close_async(self) -> None:
-        """Close fleet resources on the event loop: awaits the backend's
-        ``close_async`` (its ``close`` in a thread when it has none)."""
+        """Close fleet resources on the event loop: drains same-loop cleanup
+        tasks, then awaits the backend's ``close_async`` (its ``close`` in a
+        thread when it has none)."""
+        await self._drain_cleanup_tasks()
         backend = self.backend
         if hasattr(backend, "close_async"):
             await backend.close_async()
@@ -967,7 +1003,12 @@ class AsyncSandboxFleet:
                 raise
 
     def running_per_pool(self) -> dict[str, int]:
-        """Snapshot of currently reserved/checked-out slot counts per placement pool."""
+        """Snapshot of currently reserved/checked-out slot counts per placement pool.
+
+        Lists only capped, non-zero pools keyed by canonical sorted selector
+        (or ``"default"`` for an empty selector). Returns ``{}`` when
+        ``max_running_per_pool`` is ``None`` or no capped pool has reservations.
+        """
         return self._fleet.running_per_pool()
 
     async def _acquire_task(self, task_obj: Task, timeout_s: float | None) -> SandboxHandle:
@@ -992,25 +1033,32 @@ class AsyncSandboxFleet:
             template_id, rootfs_image = await self._ensure_template_for_image_async(task_obj.image)
 
         pool_lease: int | None = None
+        pool_key: str | None = None
+        pool_limit: int | None = None
+        waited_for_slot = False
+        slot_wait_start = 0.0
         if self.config.max_running_per_pool is not None:
             pool_key, pool_limit = self._fleet._placement_pool_and_limit(rootfs_image)
             if pool_limit is not None:
                 slot_wait_start = time.monotonic()
-                pool_lease = await self._fleet._pool_limiter.acquire_async(
+                pool_lease, waited_for_slot = await self._fleet._pool_limiter.acquire_async(
                     pool_key, pool_limit, remaining_to_s
                 )
-                remaining_to_s = remaining_to_s - (time.monotonic() - slot_wait_start)
-                if remaining_to_s <= 0:
-                    self._fleet._pool_limiter.release(pool_lease)
-                    msg = (
-                        f"Placement pool {pool_key!r} is at capacity ({pool_limit} running); "
-                        f"timed out after {to_s:g}s waiting for a slot"
-                    )
-                    raise SandboxStartError(
-                        msg, reason=START_FAILURE_NO_CAPACITY
-                    ) from TimeoutError(msg)
 
         try:
+            if pool_lease is not None:
+                remaining_to_s = remaining_to_s - (time.monotonic() - slot_wait_start)
+                if remaining_to_s <= 0:
+                    if waited_for_slot:
+                        msg = (
+                            f"Placement pool {pool_key!r} is at capacity ({pool_limit} reserved); "
+                            f"timed out after {to_s:g}s waiting for a slot"
+                        )
+                        raise SandboxStartError(
+                            msg, reason=START_FAILURE_NO_CAPACITY
+                        ) from TimeoutError(msg)
+                    msg = f"Timed out acquiring sandbox for task {task_obj.id} after {to_s:g}s"
+                    raise SandboxStartError(msg) from TimeoutError(msg)
             if hasattr(self.backend, "acquire_async"):
                 with task_context(
                     run_id=self._fleet.run_id,
@@ -1030,8 +1078,19 @@ class AsyncSandboxFleet:
                     instance=task_obj.id,
                     image=task_obj.image,
                 ):
-                    acquire_task = asyncio.create_task(
-                        asyncio.to_thread(
+                    dispatched = False
+                    parent_cancelled = False
+
+                    async def _dispatch_acquire() -> Any:
+                        nonlocal dispatched
+                        # Yield once before submitting to the threadpool so a
+                        # same-tick parent cancellation aborts without calling
+                        # backend.acquire (Python 3.10 compatible).
+                        await asyncio.sleep(0)
+                        if parent_cancelled:
+                            raise asyncio.CancelledError
+                        dispatched = True
+                        return await asyncio.to_thread(
                             self.backend.acquire,
                             template_id,
                             self._fleet.run_id,
@@ -1039,10 +1098,23 @@ class AsyncSandboxFleet:
                             rootfs_image=rootfs_image,
                             **egress,
                         )
-                    )
+
+                    acquire_task = asyncio.create_task(_dispatch_acquire())
                     try:
                         raw_inst = await asyncio.shield(acquire_task)
                     except BaseException:
+                        parent_cancelled = True
+                        if acquire_task.done() and (
+                            acquire_task.cancelled() or acquire_task.exception() is not None
+                        ):
+                            self._fleet._pool_limiter.release(pool_lease)
+                            pool_lease = None
+                            raise
+                        if not dispatched:
+                            acquire_task.cancel()
+                            self._fleet._pool_limiter.release(pool_lease)
+                            pool_lease = None
+                            raise
                         # Transfer pool_lease ownership so the slot stays held until
                         # the worker thread settles and any orphaned sandbox is released.
                         lease_to_release = pool_lease
@@ -1074,39 +1146,68 @@ class AsyncSandboxFleet:
                             finally:
                                 self._fleet._pool_limiter.release(lease_to_release)
 
-                        cleanup_task = asyncio.create_task(_cleanup_in_flight_thread())
-                        cleanup_task.add_done_callback(
-                            lambda t: t.exception() if not t.cancelled() else None
+                        self._track_cleanup_task(
+                            _cleanup_in_flight_thread(), lease_to_release=lease_to_release
                         )
                         raise
         except BaseException:
             self._fleet._pool_limiter.release(pool_lease)
             raise
 
-        register_env_meta(
-            raw_inst.instance_id,
-            instance=task_obj.id,
-            image=task_obj.image,
-            run_id=self._fleet.run_id,
-        )
-        if self._backend_label == "mock" and is_trace_mode():
-            record_trace_event(
-                "create",
-                env=raw_inst.instance_id,
-                dur_ms=0.0,
-                ok=True,
-                run=self._fleet.run_id,
+        runtime = None
+        handle = None
+        try:
+            register_env_meta(
+                raw_inst.instance_id,
                 instance=task_obj.id,
                 image=task_obj.image,
+                run_id=self._fleet.run_id,
             )
-        self._fleet._count_acquire(task_obj)
-
-        runtime = None
-        try:
+            if self._backend_label == "mock" and is_trace_mode():
+                record_trace_event(
+                    "create",
+                    env=raw_inst.instance_id,
+                    dur_ms=0.0,
+                    ok=True,
+                    run=self._fleet.run_id,
+                    instance=task_obj.id,
+                    image=task_obj.image,
+                )
+            self._fleet._count_acquire(task_obj)
             runtime, data_plane = self._fleet._build_runtime(raw_inst)
             if isinstance(runtime, SubstrateEnvClientRuntime):
                 await runtime._probe_initial_async()
+            claim_source = str(raw_inst.metadata.get("claim_source", "direct"))
+
+            def _on_release(h):
+                with self._fleet._pool_limiter._lock:
+                    if self._fleet._active_handles.get(id(h)) is h:
+                        self._fleet._active_handles.pop(id(h), None)
+                    self._fleet._pool_limiter.release(pool_lease)
+
+            handle = SandboxHandle(
+                sandbox_id=raw_inst.instance_id,
+                endpoint=data_plane.address if data_plane else raw_inst.endpoint,
+                task=task_obj,
+                run_id=self._fleet.run_id,
+                backend=self.backend,
+                runtime=runtime,
+                data_plane=data_plane,
+                default_timeout_s=self.config.step_timeout_s,
+                tracer=self._fleet._tracer,
+                claim_source=claim_source,
+                _on_release=_on_release,
+                _acquire_started_at=acquire_started_at,
+            )
+
+            with self._fleet._pool_limiter._lock:
+                self._fleet._pool_limiter.mark_active(pool_lease)
+                self._fleet._active_handles[id(handle)] = handle
         except BaseException:
+            if handle is not None:
+                with self._fleet._pool_limiter._lock:
+                    if self._fleet._active_handles.get(id(handle)) is handle:
+                        self._fleet._active_handles.pop(id(handle), None)
             lease_to_release = pool_lease
             pool_lease = None
 
@@ -1114,7 +1215,10 @@ class AsyncSandboxFleet:
                 try:
                     if runtime is not None:
                         try:
-                            await runtime.close_async()
+                            if hasattr(runtime, "close_async"):
+                                await runtime.close_async()
+                            else:
+                                runtime.close()
                         except Exception:
                             logger.warning(
                                 "Failed to close runtime for %s after acquire setup error",
@@ -1137,48 +1241,28 @@ class AsyncSandboxFleet:
                 finally:
                     self._fleet._pool_limiter.release(lease_to_release)
 
-            cleanup_task = asyncio.create_task(_cleanup_setup_error())
-            cleanup_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            cleanup_task = self._track_cleanup_task(
+                _cleanup_setup_error(), lease_to_release=lease_to_release
+            )
             await asyncio.shield(cleanup_task)
             raise
-
-        claim_source = str(raw_inst.metadata.get("claim_source", "direct"))
-        def _on_release(h):
-            with self._fleet._lock:
-                self._fleet._active_handles.pop(id(h), None)
-            self._fleet._pool_limiter.release(pool_lease)
-
-        handle = SandboxHandle(
-            sandbox_id=raw_inst.instance_id,
-            endpoint=data_plane.address if data_plane else raw_inst.endpoint,
-            task=task_obj,
-            run_id=self._fleet.run_id,
-            backend=self.backend,
-            runtime=runtime,
-            data_plane=data_plane,
-            default_timeout_s=self.config.step_timeout_s,
-            tracer=self._fleet._tracer,
-            claim_source=claim_source,
-            _on_release=_on_release,
-            _acquire_started_at=acquire_started_at,
-        )
-
-        with self._fleet._lock:
-            self._fleet._active_handles[id(handle)] = handle
-        self._fleet._pool_limiter.mark_active(pool_lease)
         return handle
 
     async def acquire_batch(
-        self, tasks: list[Task | str], timeout_s: float | None = None
+        self, tasks: Iterable[Task | str], timeout_s: float | None = None
     ) -> list[SandboxHandle]:
         """Asynchronously acquire a batch of sandboxes in parallel.
 
-        All-or-nothing: if any acquisition fails or is cancelled, the sandboxes
-        that were acquired are released (in a shielded cleanup task so caller
-        cancellation during rollback cannot leak handles or pool slots) before
-        the first error is re-raised.
+        All-or-nothing (regardless of whether ``max_running_per_pool`` is set):
+        if any acquisition fails or is cancelled, the sandboxes that were
+        acquired are released in a tracked shielded cleanup task (if the caller
+        is cancelled mid-rollback, ``CancelledError`` propagates while cleanup
+        finishes in the background and is drained by ``teardown()`` /
+        ``close_async()``). A batch larger than a pool's ``max_running_per_pool``
+        cap will time out waiting for a slot and roll back.
         """
-        coro_tasks = [asyncio.create_task(self.acquire(t, timeout_s=timeout_s)) for t in tasks]
+        task_list = list(tasks)
+        coro_tasks = [asyncio.create_task(self.acquire(t, timeout_s=timeout_s)) for t in task_list]
 
         async def _rollback_batch(
             pending_tasks: list[asyncio.Task[SandboxHandle]],
@@ -1209,8 +1293,7 @@ class AsyncSandboxFleet:
         try:
             results = await asyncio.gather(*coro_tasks, return_exceptions=True)
         except BaseException:
-            cleanup = asyncio.create_task(_rollback_batch(coro_tasks))
-            cleanup.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            cleanup = self._track_cleanup_task(_rollback_batch(coro_tasks))
             await asyncio.shield(cleanup)
             raise
         errors = [r for r in results if isinstance(r, BaseException)]
@@ -1218,8 +1301,7 @@ class AsyncSandboxFleet:
             return list(results)  # type: ignore[arg-type]
         acquired = [r for r in results if isinstance(r, SandboxHandle)]
         # Shield rollback so caller cancellation during release_async cannot leak handles/slots.
-        cleanup = asyncio.create_task(_rollback_batch([], acquired))
-        cleanup.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        cleanup = self._track_cleanup_task(_rollback_batch([], acquired))
         await asyncio.shield(cleanup)
         raise errors[0]
 
@@ -1254,20 +1336,23 @@ class AsyncSandboxFleet:
 
     async def teardown(self, verify: bool = False) -> TeardownReport | None:
         """Tear down as SandboxFleet.teardown, with the same ``verify``."""
-        with self._fleet._lock:
-            pre_reap_handle_ids = set(self._fleet._active_handles)
-        pre_reap_leases = self._fleet._pool_limiter.snapshot_active_leases()
+        await self._drain_cleanup_tasks()
+        with self._fleet._pool_limiter._lock:
+            pre_reap_handles = dict(self._fleet._active_handles)
+            pre_reap_leases = self._fleet._pool_limiter.snapshot_active_leases()
         try:
             with self.observer.phase("teardown", backend=self._backend_label):
                 if hasattr(self.backend, "reap_async"):
                     await self.backend.reap_async(self._fleet.run_id)
                 else:
                     await asyncio.to_thread(self.backend.reap, self._fleet.run_id)
-            # Remove only handles and leases present before reap started.
-            with self._fleet._lock:
-                for hid in pre_reap_handle_ids:
-                    self._fleet._active_handles.pop(hid, None)
-            self._fleet._pool_limiter.release_active(pre_reap_leases)
+            # Remove only handles and leases present before reap started,
+            # holding strong references across reap to prevent id(h) reuse.
+            with self._fleet._pool_limiter._lock:
+                for hid, h in pre_reap_handles.items():
+                    if self._fleet._active_handles.get(hid) is h:
+                        self._fleet._active_handles.pop(hid, None)
+                self._fleet._pool_limiter.release_active(pre_reap_leases)
         except Exception as e:
             if verify:
                 try:
@@ -1468,7 +1553,7 @@ class AsyncSandboxFleet:
         fleet until its release succeeds, so a later call retries the ones
         that failed or that a cancellation stopped.
         """
-        with self._fleet._lock:
+        with self._fleet._pool_limiter._lock:
             handles = list(self._fleet._active_handles.values())
         results = await asyncio.gather(
             *(self._release_one(h, recycle=False) for h in handles), return_exceptions=True

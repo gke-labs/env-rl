@@ -531,27 +531,51 @@ class FleetConfig:
             mrpp = self.max_running_per_pool
             if isinstance(mrpp, bool):
                 raise ValidationError(
-                    f"max_running_per_pool must be a positive int or mapping of pool -> positive int, got {mrpp!r}"
+                    "max_running_per_pool must be a positive int or mapping of pool -> positive int"
                 )
             if isinstance(mrpp, int):
-                if mrpp < 1:
-                    raise ValidationError(f"max_running_per_pool must be >= 1, got {mrpp!r}")
+                cap_int = int.__index__(mrpp)
+                if cap_int < 1:
+                    raise ValidationError("max_running_per_pool must be >= 1")
+                object.__setattr__(self, "max_running_per_pool", cap_int)
             elif isinstance(mrpp, Mapping):
                 normalized_mrpp: dict[str, int] = {}
                 for pool_name, cap in mrpp.items():
-                    if not isinstance(pool_name, str) or not pool_name.strip():
+                    if not isinstance(pool_name, str):
                         raise ValidationError(
-                            f"max_running_per_pool keys must be non-empty strings, got {pool_name!r}"
+                            f"max_running_per_pool keys must be non-empty strings, got {type(pool_name).__name__}"
                         )
-                    if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
+                    raw_key = str.__str__(pool_name)
+                    stripped = raw_key.strip()
+                    if not stripped or stripped != raw_key:
                         raise ValidationError(
-                            f"max_running_per_pool[{pool_name!r}] must be an int >= 1, got {cap!r}"
+                            "max_running_per_pool keys must be non-empty strings without leading or trailing whitespace"
                         )
-                    normalized_mrpp[pool_name] = cap
+                    # Canonicalize comma-separated k=v selector keys so unsorted forms match.
+                    if "=" in raw_key and "," in raw_key:
+                        parts = [p.strip() for p in raw_key.split(",")]
+                        if any(not p or "=" not in p for p in parts):
+                            raise ValidationError(
+                                f"max_running_per_pool selector key {raw_key!r} must use 'k=v,...' pairs"
+                            )
+                        pairs = [p.split("=", 1) for p in parts]
+                        norm_key = ",".join(f"{k}={v}" for k, v in sorted(pairs))
+                    else:
+                        norm_key = raw_key
+                    if isinstance(cap, bool) or not isinstance(cap, int):
+                        raise ValidationError(
+                            f"max_running_per_pool[{raw_key!r}] must be an int >= 1"
+                        )
+                    cap_int = int.__index__(cap)
+                    if cap_int < 1:
+                        raise ValidationError(
+                            f"max_running_per_pool[{raw_key!r}] must be an int >= 1"
+                        )
+                    normalized_mrpp[norm_key] = cap_int
                 object.__setattr__(self, "max_running_per_pool", normalized_mrpp)
             else:
                 raise ValidationError(
-                    f"max_running_per_pool must be a positive int or mapping of pool -> positive int, got {mrpp!r}"
+                    "max_running_per_pool must be a positive int or mapping of pool -> positive int"
                 )
 
         if not isinstance(self.max_warmpool_replicas, int) or self.max_warmpool_replicas < 0:

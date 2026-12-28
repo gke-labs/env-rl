@@ -1233,7 +1233,12 @@ class SandboxFleet:
         """Acquire one or more live sandboxes bound to tasks.
 
         If a list or tuple of tasks is given, returns a list of SandboxHandle.
-        Otherwise returns a single SandboxHandle.
+        Otherwise returns a single SandboxHandle. Sequence acquires are
+        all-or-nothing (regardless of whether ``max_running_per_pool`` is set):
+        if any acquisition fails or is interrupted, already-acquired handles are
+        released before re-raising. A sequence larger than a pool's
+        ``max_running_per_pool`` cap will time out waiting for a slot and roll
+        back.
         """
         if isinstance(task, (list, tuple)):
             acquired: list[SandboxHandle] = []
@@ -1241,6 +1246,7 @@ class SandboxFleet:
                 for t in task:
                     acquired.append(self._acquire_one(t, timeout_s=timeout_s))
             except BaseException:
+                pending_interrupt: BaseException | None = None
                 for h in acquired:
                     try:
                         self.release(h)
@@ -1250,6 +1256,11 @@ class SandboxFleet:
                             h.sandbox_id,
                             exc_info=True,
                         )
+                    except BaseException as interrupt:
+                        if pending_interrupt is None:
+                            pending_interrupt = interrupt
+                if pending_interrupt is not None:
+                    raise pending_interrupt
                 raise
             return acquired
         return self._acquire_one(task, timeout_s=timeout_s)
@@ -1300,7 +1311,12 @@ class SandboxFleet:
         return pool_key, limit
 
     def running_per_pool(self) -> dict[str, int]:
-        """Snapshot of currently reserved/checked-out slot counts per placement pool."""
+        """Snapshot of currently reserved/checked-out slot counts per placement pool.
+
+        Lists only capped, non-zero pools keyed by canonical sorted selector
+        (or ``"default"`` for an empty selector). Returns ``{}`` when
+        ``max_running_per_pool`` is ``None`` or no capped pool has reservations.
+        """
         return self._pool_limiter.running_counts()
 
     def _acquire_task(self, task_obj: Task, timeout_s: float | None) -> SandboxHandle:
@@ -1325,23 +1341,32 @@ class SandboxFleet:
             template_id, rootfs_image = self._ensure_template_for_image(task_obj.image)
 
         pool_lease: int | None = None
+        pool_key: str | None = None
+        pool_limit: int | None = None
+        waited_for_slot = False
+        slot_wait_start = 0.0
         if self.config.max_running_per_pool is not None:
             pool_key, pool_limit = self._placement_pool_and_limit(rootfs_image)
             if pool_limit is not None:
                 slot_wait_start = time.monotonic()
-                pool_lease = self._pool_limiter.acquire_sync(pool_key, pool_limit, remaining_to_s)
-                remaining_to_s = remaining_to_s - (time.monotonic() - slot_wait_start)
-                if remaining_to_s <= 0:
-                    self._pool_limiter.release(pool_lease)
-                    msg = (
-                        f"Placement pool {pool_key!r} is at capacity ({pool_limit} running); "
-                        f"timed out after {to_s:g}s waiting for a slot"
-                    )
-                    raise SandboxStartError(
-                        msg, reason=START_FAILURE_NO_CAPACITY
-                    ) from TimeoutError(msg)
+                pool_lease, waited_for_slot = self._pool_limiter.acquire_sync(
+                    pool_key, pool_limit, remaining_to_s
+                )
 
         try:
+            if pool_lease is not None:
+                remaining_to_s = remaining_to_s - (time.monotonic() - slot_wait_start)
+                if remaining_to_s <= 0:
+                    if waited_for_slot:
+                        msg = (
+                            f"Placement pool {pool_key!r} is at capacity ({pool_limit} reserved); "
+                            f"timed out after {to_s:g}s waiting for a slot"
+                        )
+                        raise SandboxStartError(
+                            msg, reason=START_FAILURE_NO_CAPACITY
+                        ) from TimeoutError(msg)
+                    msg = f"Timed out acquiring sandbox for task {task_obj.id} after {to_s:g}s"
+                    raise SandboxStartError(msg) from TimeoutError(msg)
             with task_context(
                 run_id=self.run_id, instance=task_obj.id, image=task_obj.image
             ):
@@ -1351,30 +1376,61 @@ class SandboxFleet:
         except BaseException:
             self._pool_limiter.release(pool_lease)
             raise
-        register_env_meta(
-            raw_inst.instance_id,
-            instance=task_obj.id,
-            image=task_obj.image,
-            run_id=self.run_id,
-        )
-        if self.backend_label == "mock" and is_trace_mode():
-            record_trace_event(
-                "create",
-                env=raw_inst.instance_id,
-                dur_ms=0.0,
-                ok=True,
-                run=self.run_id,
-                instance=task_obj.id,
-                image=task_obj.image,
-            )
-        self._count_acquire(task_obj)
 
         runtime = None
+        handle = None
         try:
+            register_env_meta(
+                raw_inst.instance_id,
+                instance=task_obj.id,
+                image=task_obj.image,
+                run_id=self.run_id,
+            )
+            if self.backend_label == "mock" and is_trace_mode():
+                record_trace_event(
+                    "create",
+                    env=raw_inst.instance_id,
+                    dur_ms=0.0,
+                    ok=True,
+                    run=self.run_id,
+                    instance=task_obj.id,
+                    image=task_obj.image,
+                )
+            self._count_acquire(task_obj)
             runtime, data_plane = self._build_runtime(raw_inst)
             if isinstance(runtime, SubstrateEnvClientRuntime):
                 runtime._probe_initial()
+            claim_source = str(raw_inst.metadata.get("claim_source", "direct"))
+
+            def _on_release(h):
+                with self._pool_limiter._lock:
+                    if self._active_handles.get(id(h)) is h:
+                        self._active_handles.pop(id(h), None)
+                    self._pool_limiter.release(pool_lease)
+
+            handle = SandboxHandle(
+                sandbox_id=raw_inst.instance_id,
+                endpoint=data_plane.address if data_plane else raw_inst.endpoint,
+                task=task_obj,
+                run_id=self.run_id,
+                backend=self.backend,
+                runtime=runtime,
+                data_plane=data_plane,
+                default_timeout_s=self.config.step_timeout_s,
+                tracer=self._tracer,
+                claim_source=claim_source,
+                _on_release=_on_release,
+                _acquire_started_at=acquire_started_at,
+            )
+
+            with self._pool_limiter._lock:
+                self._pool_limiter.mark_active(pool_lease)
+                self._active_handles[id(handle)] = handle
         except BaseException:
+            if handle is not None:
+                with self._pool_limiter._lock:
+                    if self._active_handles.get(id(handle)) is handle:
+                        self._active_handles.pop(id(handle), None)
             try:
                 if runtime is not None:
                     try:
@@ -1396,31 +1452,6 @@ class SandboxFleet:
             finally:
                 self._pool_limiter.release(pool_lease)
             raise
-
-        claim_source = str(raw_inst.metadata.get("claim_source", "direct"))
-        def _on_release(h):
-            with self._lock:
-                self._active_handles.pop(id(h), None)
-            self._pool_limiter.release(pool_lease)
-
-        handle = SandboxHandle(
-            sandbox_id=raw_inst.instance_id,
-            endpoint=data_plane.address if data_plane else raw_inst.endpoint,
-            task=task_obj,
-            run_id=self.run_id,
-            backend=self.backend,
-            runtime=runtime,
-            data_plane=data_plane,
-            default_timeout_s=self.config.step_timeout_s,
-            tracer=self._tracer,
-            claim_source=claim_source,
-            _on_release=_on_release,
-            _acquire_started_at=acquire_started_at,
-        )
-
-        with self._lock:
-            self._active_handles[id(handle)] = handle
-        self._pool_limiter.mark_active(pool_lease)
         return handle
 
     def _build_runtime(
@@ -1490,18 +1521,22 @@ class SandboxFleet:
         ``teardown_report_error`` instead. A backend that cannot verify raises
         NotImplementedError after the reap, which is then complete.
         """
-        pre_reap_handle_ids = set(self._active_handles)
-        pre_reap_leases = self._pool_limiter.snapshot_active_leases()
+        with self._pool_limiter._lock:
+            pre_reap_handles = dict(self._active_handles)
+            pre_reap_leases = self._pool_limiter.snapshot_active_leases()
         try:
             with self._obs.phase("teardown", backend=self.backend_label):
                 self.backend.reap(self.run_id)
             # Remove only handles and leases that existed before reap started,
-            # so any handle acquired while reap was returning stays tracked and
-            # counted. Avoids _lock: a signal handler can run teardown() on the
-            # main thread while that thread holds _lock.
-            for hid in pre_reap_handle_ids:
-                self._active_handles.pop(hid, None)
-            self._pool_limiter.release_active(pre_reap_leases)
+            # holding strong references across reap so CPython cannot reuse
+            # id(h) for a newly acquired handle. Uses _pool_limiter._lock
+            # (an RLock) instead of _lock so a signal handler running teardown()
+            # on the main thread while that thread holds _lock never deadlocks.
+            with self._pool_limiter._lock:
+                for hid, h in pre_reap_handles.items():
+                    if self._active_handles.get(hid) is h:
+                        self._active_handles.pop(hid, None)
+                self._pool_limiter.release_active(pre_reap_leases)
             self._unregister_hooks()
         except Exception as e:
             if verify:
@@ -1702,7 +1737,7 @@ class SandboxFleet:
         fleet until its release succeeds, so a later call retries the ones
         that failed, or that an interrupt left untried.
         """
-        with self._lock:
+        with self._pool_limiter._lock:
             handles = list(self._active_handles.values())
         errors: list[Exception] = []
         released = 0
