@@ -56,8 +56,9 @@ import (
 
 const (
 	// LabelAtespace is on each snapshot ConfigMap, holding the atespace of its
-	// snapshot. The informer selects objects with this label.
-	LabelAtespace = "ate-env.dev/snapshot-atespace"
+	// snapshot. The informer selects objects with this label and excludes
+	// envstore.LabelAtespace and envstore.LabelTemplateAtespace (SN-8).
+	LabelAtespace = envstore.LabelSnapshotAtespace
 	// LabelState is on each snapshot ConfigMap: StateActive, StateDeleting, or
 	// StateFailed once the sweep stops retrying deletion. `kubectl get
 	// configmaps -l ate-env.dev/snapshot-state=failed` lists stuck snapshots.
@@ -78,9 +79,16 @@ const (
 	// without snapshot_id.
 	OriginFork = "fork"
 
-	objectPrefix  = "ate-snap."
-	indexAtespace = "atespace"
-	indexState    = "state"
+	objectPrefix         = "ate-snap."
+	envObjectPrefix      = "ate-env."
+	templateObjectPrefix = "ate-env-tmpl."
+	indexAtespace        = "atespace"
+	indexState           = "state"
+
+	// snapshotSelector is the canonical label selector of the snapshot
+	// informer. It excludes environment and template records, even when they
+	// also carry LabelAtespace (SN-8).
+	snapshotSelector = "!" + envstore.LabelAtespace + "," + LabelAtespace + ",!" + envstore.LabelTemplateAtespace
 
 	dataUID                = "uid"
 	dataTemplateName       = "template_name"
@@ -130,6 +138,12 @@ type Record struct {
 	// on Update, Replace, and Delete.
 	objectUID       types.UID
 	resourceVersion string
+	// Unknown metadata captured by decode so Update preserves fields written by
+	// newer releases and annotations during rolling upgrades. Put and Replace
+	// ignore these maps.
+	extraLabels map[string]string
+	extraData   map[string]string
+	annotations map[string]string
 }
 
 // ExistsError is returned by Put when a ConfigMap with the snapshot's name
@@ -144,8 +158,9 @@ func (e *ExistsError) Error() string {
 }
 
 var (
-	// ErrObjectChanged is returned by Replace or Update when the object was
-	// modified or removed since it was read.
+	// ErrObjectChanged is returned by Replace when the object was modified
+	// since it was read (a removed object is recreated instead), and by Update
+	// when the object was modified or removed since it was read.
 	ErrObjectChanged = errors.New("snapstore: the object was written again since it was read")
 	// ErrInvalidRecord is wrapped when a snapshot ConfigMap cannot be decoded.
 	ErrInvalidRecord = errors.New("snapstore: invalid snapshot store object")
@@ -163,7 +178,7 @@ type Store struct {
 // before reading.
 func New(maps corev1client.ConfigMapInterface, namespace string) *Store {
 	selected := func(o metav1.ListOptions) metav1.ListOptions {
-		o.LabelSelector = LabelAtespace
+		o.LabelSelector = snapshotSelector
 		return o
 	}
 	lw := &cache.ListWatch{
@@ -202,21 +217,34 @@ func New(maps corev1client.ConfigMapInterface, namespace string) *Store {
 	}
 }
 
-// snapshotAtespace returns LabelAtespace for a snapshot ConfigMap, and "" for
-// an object without it or one that also belongs to envstore. The informer
-// selector already filters on LabelAtespace; this is a second guard before any
-// read or delete (SN-8).
-func snapshotAtespace(cm *corev1.ConfigMap) string {
-	if cm.Name == envstore.TemplateEpochName {
-		return ""
+// snapshotLabel returns LabelAtespace and true when cm carries LabelAtespace
+// (including an empty value) and does not belong to envstore by label or
+// reserved name. The informer selector already excludes envstore labels; this
+// is a second guard before any read or delete (SN-8).
+func snapshotLabel(cm *corev1.ConfigMap) (string, bool) {
+	if cm.Name == envstore.TemplateEpochName ||
+		strings.HasPrefix(cm.Name, envObjectPrefix) ||
+		strings.HasPrefix(cm.Name, templateObjectPrefix) {
+		return "", false
 	}
 	if _, env := cm.Labels[envstore.LabelAtespace]; env {
-		return ""
+		return "", false
 	}
 	if _, tmpl := cm.Labels[envstore.LabelTemplateAtespace]; tmpl {
+		return "", false
+	}
+	space, ok := cm.Labels[LabelAtespace]
+	return space, ok
+}
+
+// snapshotAtespace returns LabelAtespace for a snapshot ConfigMap, and "" for
+// an object without a non-empty value or one that belongs to envstore.
+func snapshotAtespace(cm *corev1.ConfigMap) string {
+	space, ok := snapshotLabel(cm)
+	if !ok {
 		return ""
 	}
-	return cm.Labels[LabelAtespace]
+	return space
 }
 
 // plainListWatch makes the informer start with a list and then watch, matching
@@ -301,9 +329,10 @@ func (s *Store) Put(ctx context.Context, r Record) error {
 
 // Replace deletes existing (with its UID and resource version as preconditions)
 // and creates r, so the new ConfigMap receives a fresh creation timestamp for
-// SweepOrphans. When existing changed since it was read, Replace writes nothing
-// and returns ErrObjectChanged. When another write lands between the delete and
-// the create, Replace returns an *ExistsError.
+// SweepOrphans. It does not copy unknown labels, data keys, or annotations
+// from existing. When existing changed since it was read, Replace writes
+// nothing and returns ErrObjectChanged. When another write lands between the
+// delete and the create, Replace returns an *ExistsError.
 func (s *Store) Replace(ctx context.Context, r, existing Record) error {
 	cm, err := s.object(r)
 	if err != nil {
@@ -330,8 +359,10 @@ func (s *Store) Replace(ctx context.Context, r, existing Record) error {
 
 // Update changes an existing ConfigMap for the same tag UID in place, carrying
 // existing's UID and resource version as preconditions. The object keeps its
-// creation timestamp and is never briefly absent. When the object is gone or
-// changed since it was read, Update returns ErrObjectChanged.
+// creation timestamp and is never briefly absent. Unknown labels, unknown data
+// keys, and annotations captured on existing are copied onto the new ConfigMap
+// without mutating existing, while cleared known keys stay omitted. When the
+// object is gone or changed since it was read, Update returns ErrObjectChanged.
 func (s *Store) Update(ctx context.Context, r, existing Record) error {
 	cm, err := s.object(r)
 	if err != nil {
@@ -343,6 +374,19 @@ func (s *Store) Update(ctx context.Context, r, existing Record) error {
 	if r.UID != existing.UID || r.Atespace != existing.Atespace || r.ID != existing.ID {
 		return errors.New("snapstore: Update changes the object of the same tag only; Replace writes over the object of another")
 	}
+	for k, v := range existing.extraLabels {
+		if !isKnownLabel(k) {
+			cm.Labels[k] = v
+		}
+	}
+	for k, v := range existing.extraData {
+		if !isKnownDataKey(k) {
+			cm.Data[k] = v
+		}
+	}
+	if len(existing.annotations) > 0 {
+		cm.Annotations = maps.Clone(existing.annotations)
+	}
 	cm.UID = existing.objectUID
 	cm.ResourceVersion = existing.resourceVersion
 	_, err = s.maps.Update(ctx, cm, metav1.UpdateOptions{})
@@ -350,6 +394,20 @@ func (s *Store) Update(ctx context.Context, r, existing Record) error {
 		return fmt.Errorf("%w: %s/%s", ErrObjectChanged, r.Atespace, r.ID)
 	}
 	return wrap(err, "updating", r.Atespace, r.ID)
+}
+
+func isKnownLabel(key string) bool {
+	return key == LabelAtespace || key == LabelState
+}
+
+func isKnownDataKey(key string) bool {
+	switch key {
+	case dataUID, dataTemplateName, dataTemplateUID, dataSourceEnvID, dataOrigin,
+		dataGCWhenUnreferenced, dataDeletingSince, dataDeleteFailures, dataDeleteFailTime:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Store) object(r Record) (*corev1.ConfigMap, error) {
@@ -550,11 +608,13 @@ type TagUIDs func(ctx context.Context, atespace string) (map[string]string, erro
 // from the informer and calls tags once per atespace that has an old readable
 // object. An atespace whose tags cannot be read is left for the next sweep.
 //
-// An object carrying LabelAtespace that cannot be decoded is also deleted and
-// reported after grace, matching envstore.Store.SweepOrphans. Objects with no
-// creation timestamp are left untouched. Objects missing a ConfigMap UID or
-// resource version are left untouched and reported so every delete carries
-// preconditions.
+// An object carrying LabelAtespace (including an empty value) that cannot be
+// decoded is also deleted and reported after grace, matching
+// envstore.Store.SweepOrphans. Objects carrying envstore labels or named
+// ate-env.*, ate-env-tmpl.*, or ate-env-template-gc are skipped. Objects with
+// no creation timestamp are left untouched. Objects whose live tag entry has
+// an empty UID, or that lack a ConfigMap UID or resource version, are left
+// untouched and reported.
 func (s *Store) SweepOrphans(ctx context.Context, tags TagUIDs, grace time.Duration, now time.Time) (int, error) {
 	if !s.informer.HasSynced() {
 		return 0, fmt.Errorf("snapstore: informer in namespace %q has not synced", s.namespace)
@@ -574,8 +634,8 @@ func (s *Store) SweepOrphans(ctx context.Context, tags TagUIDs, grace time.Durat
 		if !ok {
 			continue
 		}
-		atespace := snapshotAtespace(cm)
-		if atespace == "" || cm.CreationTimestamp.IsZero() || cm.CreationTimestamp.Time.Add(grace).After(now) {
+		atespace, ok := snapshotLabel(cm)
+		if !ok || cm.CreationTimestamp.IsZero() || cm.CreationTimestamp.Time.Add(grace).After(now) {
 			continue
 		}
 		r, err := decode(cm, atespace, "")
@@ -609,7 +669,16 @@ func (s *Store) SweepOrphans(ctx context.Context, tags TagUIDs, grace time.Durat
 			continue
 		}
 		for _, r := range old[atespace] {
-			if uids[r.ID] == r.UID {
+			if err := ctx.Err(); err != nil {
+				errs = append(errs, err)
+				return deleted, errors.Join(errs...)
+			}
+			liveUID, exists := uids[r.ID]
+			if exists && liveUID == "" {
+				errs = append(errs, fmt.Errorf("snapstore: tag %s/%s has no uid; the sweep left object %s/%s", r.Atespace, r.ID, s.namespace, ObjectName(r.Atespace, r.ID)))
+				continue
+			}
+			if liveUID == r.UID {
 				continue
 			}
 			if r.objectUID == "" || r.resourceVersion == "" {
@@ -627,8 +696,9 @@ func (s *Store) SweepOrphans(ctx context.Context, tags TagUIDs, grace time.Durat
 	return deleted, errors.Join(errs...)
 }
 
-// decode reads a Record from cm, ignoring unknown labels and data keys (as
-// envstore does) so later schema additions stay readable during upgrades.
+// decode reads a Record from cm and retains unknown labels, unknown data keys,
+// and annotations so later schema additions stay readable and survive Update
+// during rolling upgrades.
 func decode(cm *corev1.ConfigMap, atespace, id string) (Record, error) {
 	if cm == nil {
 		return Record{}, fmt.Errorf("%w: nil ConfigMap for %s/%s", ErrInvalidRecord, atespace, id)
@@ -703,6 +773,25 @@ func decode(cm *corev1.ConfigMap, atespace, id string) (Record, error) {
 		}
 	default:
 		return Record{}, fmt.Errorf("%w: object %s/%s has unknown state %q", ErrInvalidRecord, cm.Namespace, cm.Name, state)
+	}
+	for k, v := range cm.Labels {
+		if !isKnownLabel(k) {
+			if r.extraLabels == nil {
+				r.extraLabels = make(map[string]string)
+			}
+			r.extraLabels[k] = v
+		}
+	}
+	for k, v := range cm.Data {
+		if !isKnownDataKey(k) {
+			if r.extraData == nil {
+				r.extraData = make(map[string]string)
+			}
+			r.extraData[k] = v
+		}
+	}
+	if len(cm.Annotations) > 0 {
+		r.annotations = maps.Clone(cm.Annotations)
 	}
 	return r, nil
 }

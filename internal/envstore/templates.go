@@ -44,6 +44,11 @@ const (
 	// (TG-13).
 	LabelTemplateAtespace = "ate-env.dev/template-atespace"
 
+	// templateSelector is the label selector of the template informer. It
+	// excludes snapshot records, even one that also carries
+	// LabelTemplateAtespace (SN-8).
+	templateSelector = "!" + LabelSnapshotAtespace + "," + LabelTemplateAtespace
+
 	// TemplateEpochName is the ConfigMap that holds the template GC epoch
 	// (enabled_since and heartbeat). It carries neither LabelAtespace nor
 	// LabelTemplateAtespace, so neither informer nor orphan sweep treats it as
@@ -182,7 +187,7 @@ type TemplateStore struct {
 // environment store's rate limiter. Call Run before reading.
 func NewTemplateStore(maps corev1client.ConfigMapInterface, namespace string) *TemplateStore {
 	selected := func(o metav1.ListOptions) metav1.ListOptions {
-		o.LabelSelector = LabelTemplateAtespace
+		o.LabelSelector = templateSelector
 		return o
 	}
 	lw := &cache.ListWatch{
@@ -449,8 +454,11 @@ func (s *TemplateStore) SweepOrphans(ctx context.Context, live map[string]map[st
 		if !ok {
 			continue
 		}
+		if _, snap := cm.Labels[LabelSnapshotAtespace]; snap {
+			continue
+		}
 		atespace := cm.Labels[LabelTemplateAtespace]
-		if atespace == "" || cm.Name == TemplateEpochName || cm.Labels[LabelAtespace] != "" {
+		if atespace == "" || cm.Name == TemplateEpochName || cm.Labels[LabelAtespace] != "" || strings.HasPrefix(cm.Name, snapshotObjectPrefix) {
 			continue
 		}
 		r, err := decodeTemplate(cm, atespace, "")

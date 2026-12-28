@@ -234,6 +234,14 @@ type Server struct {
 	// forkOps coalesces concurrent ForkEnvironment suspend/tag preparations
 	// on the same source environment (#69).
 	forkOps forkCoalescer
+	// forkRecords bounds and drains detached ephemeral fork-* snapshot store
+	// writes (SN-7).
+	forkRecords forkRecordPool
+	// snapshotSweepSpaceCursor and snapshotSweepTick rotate atespaces and
+	// shuffle due candidates across SweepSnapshots passes so backlogs and
+	// stalled RPCs do not starve later items (SN-16).
+	snapshotSweepSpaceCursor atomic.Uint64
+	snapshotSweepTick        atomic.Uint64
 	// now returns the wall clock for template GC and snapshot store timestamps
 	// written to or compared against shared objects (records, epoch, template
 	// create_time). Local elapsed-time deadlines and timers always use
@@ -261,8 +269,10 @@ func New(client *ate.Client, routerAddr, hostSuffix string) *Server {
 	}
 }
 
-// Close releases any pooled router connections held by the server and rejects
-// subsequent guest sessions with Unavailable.
+// Close releases any pooled router connections held by the server, rejects
+// subsequent guest sessions with Unavailable, and drains in-flight detached
+// fork-tag snapshot store writes for up to forkRecordDrainTimeout before
+// canceling them.
 func (s *Server) Close() {
 	s.routerPoolMu.Lock()
 	s.routerClosed = true
@@ -272,6 +282,7 @@ func (s *Server) Close() {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+	s.forkRecords.close()
 }
 
 func (s *Server) isRouterClosed() bool {
@@ -376,8 +387,8 @@ func (s *Server) isRouterClosed() bool {
 // other than TAG_SCOPE_ATESPACE; FailedPrecondition when the snapshot is
 // pending or deleting, or when no ActorTemplate in atespace matches its
 // template UID or the matching template has delete_time set; Unavailable when
-// SnapshotStore is set and either has not synced or holds an unreadable record
-// for the snapshot.
+// SnapshotStore is set and has not synced, holds an unreadable record for the
+// snapshot, or holds a deleting record while the tag has no UID.
 // Other control plane failures are mapped by toGRPCError.
 func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (resp *ateenvv1alpha.CreateEnvironmentResponse, retErr error) {
 	if req.GetId() == "" {
@@ -466,9 +477,9 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 		defer release()
 		if sourceSnap != "" {
 			// Re-check the informer after useDirectTemplate in case the
-			// snapshot was marked deleting while waiting on a template lock or
-			// GC mark.
-			if err := s.checkSnapshotNotDeleting(atespace, sourceSnap, snapUID); err != nil {
+			// snapshot was marked deleting (or recreated and marked deleting)
+			// while waiting on a template lock or GC mark.
+			if err := s.recheckSnapshotNotDeleting(ctx, atespace, sourceSnap, snapUID); err != nil {
 				return nil, err
 			}
 		}

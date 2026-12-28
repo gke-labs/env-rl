@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"math"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -50,6 +52,29 @@ const (
 	// snapshotSweepWorkers bounds concurrent candidate reads and tag deletes
 	// within one SweepSnapshots pass, matching deadlineSweepWorkers.
 	snapshotSweepWorkers = 16
+	// snapshotSweepRPCTimeout bounds each GetTag and SnapshotStore.Read inside
+	// SweepSnapshots so one stalled call cannot hold a worker for the whole
+	// sweep.
+	snapshotSweepRPCTimeout = 5 * time.Second
+	// snapshotSweepMinSpaceBudget is the floor on one atespace's share of a
+	// deadline-bounded SweepSnapshots pass when many atespaces have due tags.
+	// Atespace rotation reaches any remaining atespaces on later ticks.
+	snapshotSweepMinSpaceBudget = 2 * time.Second
+
+	// forkRecordWorkers caps concurrent detached goroutines writing ephemeral
+	// fork-* snapshot store records (SN-7).
+	forkRecordWorkers = 64
+	// forkRecordWaitCap is the longest ForkEnvironment waits for a fork-*
+	// record write before returning the copies while the detached write
+	// continues.
+	forkRecordWaitCap = time.Second
+	// forkRecordDeadlineMargin stops ForkEnvironment from waiting on a fork-*
+	// record write this long before the caller's deadline, matching
+	// egressWaitDeadlineMargin so the caller receives the created copies.
+	forkRecordDeadlineMargin = time.Second
+	// forkRecordDrainTimeout is how long Server.Close waits for in-flight
+	// detached fork-* record writes before canceling them.
+	forkRecordDrainTimeout = 2 * time.Second
 )
 
 func (s *Server) wallNow() time.Time {
@@ -99,28 +124,60 @@ func (s *Server) withSnapshotMetadata(snap *ateenvv1alpha.Snapshot, uid string) 
 	return snap
 }
 
-// checkSnapshotNotDeleting refuses clones of a snapshot whose informer record
-// for uid is marked deleting or failed (SN-16). It makes no Kubernetes API
-// call (EM-D) and fails closed with Unavailable when the store is unsynced or
-// the cached record cannot be decoded.
-func (s *Server) checkSnapshotNotDeleting(atespace, id, uid string) error {
+// lookupDeletingSnapshot checks the informer for a deleting or failed record
+// without calling the Kubernetes API (EM-D, SN-16). It fails closed with
+// Unavailable when the store is unsynced, when the cached record is invalid,
+// or when a deleting record exists and uid is empty. It returns (true, nil)
+// when a deleting or failed record exists for a different non-empty UID.
+func (s *Server) lookupDeletingSnapshot(atespace, id, uid string) (bool, error) {
 	if s.SnapshotStore == nil {
-		return nil
+		return false, nil
 	}
 	if !s.SnapshotStore.HasSynced() {
-		return errSnapshotStoreUnsynced()
-	}
-	if uid == "" {
-		return nil
+		return false, errSnapshotStoreUnsynced()
 	}
 	r, ok, err := s.SnapshotStore.Get(atespace, id)
 	if err != nil {
-		return status.Errorf(codes.Unavailable, "snapshot %q record is invalid: %v", id, err)
+		return false, status.Errorf(codes.Unavailable, "snapshot %q record is invalid: %v", id, err)
 	}
-	if ok && r.UID == uid && !r.DeletingSince.IsZero() {
-		return status.Errorf(codes.FailedPrecondition, "snapshot %q is not ready (status %s)", id, ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_DELETING)
+	if !ok || r.DeletingSince.IsZero() {
+		return false, nil
 	}
-	return nil
+	if uid == "" {
+		return false, status.Errorf(codes.Unavailable, "snapshot %q has no uid and cannot be checked against its deleting record", id)
+	}
+	if r.UID == uid {
+		return false, status.Errorf(codes.FailedPrecondition, "snapshot %q is not ready (status %s)", id, ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_DELETING)
+	}
+	return true, nil
+}
+
+// checkSnapshotNotDeleting refuses clones of a snapshot whose informer record
+// for uid is marked deleting or failed (SN-16). It makes no Kubernetes API
+// call (EM-D) and fails closed with Unavailable when the store is unsynced,
+// the cached record cannot be decoded, or uid is empty alongside a deleting
+// record.
+func (s *Server) checkSnapshotNotDeleting(atespace, id, uid string) error {
+	_, err := s.lookupDeletingSnapshot(atespace, id, uid)
+	return err
+}
+
+// recheckSnapshotNotDeleting repeats checkSnapshotNotDeleting after a slow
+// step such as ListActorTemplates or useDirectTemplate (SN-16). When the
+// informer holds a deleting or failed record for a UID other than snapUID, it
+// calls GetTag once to distinguish a stale tombstone from a recreated tag that
+// is gone, hidden, deleting, or no longer ready. It makes no Kubernetes API
+// call (EM-D).
+func (s *Server) recheckSnapshotNotDeleting(ctx context.Context, atespace, id, snapUID string) error {
+	otherUID, err := s.lookupDeletingSnapshot(atespace, id, snapUID)
+	if err != nil || !otherUID {
+		return err
+	}
+	tag, err := s.client.GetTag(ctx, atespace, id)
+	if err != nil {
+		return toGRPCError(err)
+	}
+	return s.checkReadySnapshotTag(atespace, id, tag)
 }
 
 // confirmDeletableTagUID re-reads the live Substrate tag and verifies it still
@@ -139,22 +196,50 @@ func (s *Server) confirmDeletableTagUID(ctx context.Context, atespace, id, uid s
 	return checkDeletableTag(atespace, id, cur)
 }
 
+func (s *Server) putSnapshotDeleting(ctx context.Context, desired snapstore.Record) error {
+	desired.DeletingSince = s.wallNow().UTC()
+	writeCtx, cancel := context.WithTimeout(ctx, storeWriteTimeout)
+	defer cancel()
+	return s.SnapshotStore.Put(writeCtx, desired)
+}
+
+func (s *Server) readSnapshotRecord(ctx context.Context, atespace, id string) (snapstore.Record, bool, error) {
+	readCtx, cancel := context.WithTimeout(ctx, storeWriteTimeout)
+	defer cancel()
+	return s.SnapshotStore.Read(readCtx, atespace, id)
+}
+
+func mergeSnapshotMetadata(dst *snapstore.Record, desired snapstore.Record) bool {
+	changed := false
+	if desired.GCWhenUnreferenced && !dst.GCWhenUnreferenced {
+		dst.GCWhenUnreferenced = true
+		changed = true
+	}
+	if dst.TemplateName == "" && desired.TemplateName != "" {
+		dst.TemplateName = desired.TemplateName
+		changed = true
+	}
+	return changed
+}
+
 // markSnapshotDeleting writes or updates the deleting tombstone for desired
-// (SN-7, SN-16). When the API server already holds a non-failed deleting
-// record for desired.UID, it keeps the earlier DeletingSince so repeated calls
-// do not stall cleanup. When the existing record for desired.UID is active or
-// failed, it updates the record in place to deleting with a fresh
-// DeletingSince and zeroed refusal counts (mirroring SetEnvironmentTimeToLive,
-// EM-15). When an existing object holds another UID or is unreadable, it
-// re-reads the tag before replacing with UID and resource version
-// preconditions (EM-14).
+// (SN-7, SN-16). It refreshes DeletingSince right before each Put, Update, or
+// Replace that starts a new deletion window, and bounds each store read and
+// write with storeWriteTimeout so a slow call cannot consume the grace window.
+// When the API server already holds a non-failed deleting record for
+// desired.UID, it keeps the earlier DeletingSince (merging GCWhenUnreferenced
+// and an empty TemplateName when set) so repeated calls do not stall cleanup.
+// When the existing record for desired.UID is active or failed, it updates the
+// record in place to deleting with a fresh DeletingSince and zeroed refusal
+// counts (mirroring SetEnvironmentTimeToLive, EM-15). When an existing object
+// holds another UID or is unreadable, it re-reads the tag before replacing
+// with UID and resource version preconditions (EM-14).
 func (s *Server) markSnapshotDeleting(ctx context.Context, desired snapstore.Record) error {
 	for try := range storeWriteTries {
 		if try > 0 {
 			if err := s.confirmDeletableTagUID(ctx, desired.Atespace, desired.ID, desired.UID); err != nil {
 				return err
 			}
-			desired.DeletingSince = s.wallNow().UTC()
 		}
 
 		var (
@@ -168,7 +253,7 @@ func (s *Server) markSnapshotDeleting(ctx context.Context, desired snapstore.Rec
 			if err == nil && !found {
 				// Fast path when no record is cached: Put creates the object
 				// in one call, or returns the API server's copy on conflict.
-				putErr := s.SnapshotStore.Put(ctx, desired)
+				putErr := s.putSnapshotDeleting(ctx, desired)
 				if putErr == nil {
 					return nil
 				}
@@ -182,17 +267,17 @@ func (s *Server) markSnapshotDeleting(ctx context.Context, desired snapstore.Rec
 
 		// Trust the informer only when we will update an object of the same
 		// tag UID, because Update carries its UID and resource version. A
-		// decision that writes nothing (already deleting), another UID, an
+		// decision that may write nothing (already deleting), another UID, an
 		// unreadable object, and every retry read from the API server.
 		trustedUpdate := try == 0 && err == nil && found && existing.UID == desired.UID &&
 			(existing.DeletingSince.IsZero() || existing.DeleteFailed)
 		if !fromAPI && !trustedUpdate {
-			existing, found, err = s.SnapshotStore.Read(ctx, desired.Atespace, desired.ID)
+			existing, found, err = s.readSnapshotRecord(ctx, desired.Atespace, desired.ID)
 			if err != nil {
 				return snapshotStoreWriteErr(ctx, desired.ID, err)
 			}
 			if !found {
-				putErr := s.SnapshotStore.Put(ctx, desired)
+				putErr := s.putSnapshotDeleting(ctx, desired)
 				if putErr == nil {
 					return nil
 				}
@@ -215,28 +300,31 @@ func (s *Server) markSnapshotDeleting(ctx context.Context, desired snapstore.Rec
 func (s *Server) applyExistingSnapshotDeleting(ctx context.Context, desired, existing snapstore.Record) (bool, error) {
 	var err error
 	if existing.UID == desired.UID {
-		if !existing.DeletingSince.IsZero() && !existing.DeleteFailed {
-			return false, nil
-		}
 		next := existing
-		next.DeletingSince = desired.DeletingSince
-		next.DeleteFailures = 0
-		next.LastDeleteFailure = time.Time{}
-		next.DeleteFailed = false
-		if desired.GCWhenUnreferenced {
-			next.GCWhenUnreferenced = true
+		if !existing.DeletingSince.IsZero() && !existing.DeleteFailed {
+			if !mergeSnapshotMetadata(&next, desired) {
+				return false, nil
+			}
+		} else {
+			next.DeletingSince = s.wallNow().UTC()
+			next.DeleteFailures = 0
+			next.LastDeleteFailure = time.Time{}
+			next.DeleteFailed = false
+			mergeSnapshotMetadata(&next, desired)
 		}
-		if next.TemplateName == "" && desired.TemplateName != "" {
-			next.TemplateName = desired.TemplateName
-		}
-		err = s.SnapshotStore.Update(ctx, next, existing)
+		writeCtx, cancel := context.WithTimeout(ctx, storeWriteTimeout)
+		err = s.SnapshotStore.Update(writeCtx, next, existing)
+		cancel()
 	} else {
 		// EM-14: confirm our tag still owns the name after reading the
 		// conflicting object, so a late write never overwrites a newer tag.
 		if err := s.confirmDeletableTagUID(ctx, desired.Atespace, desired.ID, desired.UID); err != nil {
 			return false, err
 		}
-		err = s.SnapshotStore.Replace(ctx, desired, existing)
+		desired.DeletingSince = s.wallNow().UTC()
+		writeCtx, cancel := context.WithTimeout(ctx, storeWriteTimeout)
+		err = s.SnapshotStore.Replace(writeCtx, desired, existing)
+		cancel()
 	}
 	if err == nil {
 		return false, nil
@@ -248,11 +336,109 @@ func (s *Server) applyExistingSnapshotDeleting(ctx context.Context, desired, exi
 	return false, snapshotStoreWriteErr(ctx, desired.ID, err)
 }
 
+// forkRecordPool bounds concurrent detached fork-* snapshot store writes and
+// drains them on Server.Close. Its zero value is ready for use.
+type forkRecordPool struct {
+	mu      sync.Mutex
+	slots   chan struct{}
+	closed  bool
+	nextID  uint64
+	cancels map[uint64]context.CancelFunc
+	wg      sync.WaitGroup
+}
+
+// start acquires a slot (waiting on waitCtx when non-nil) and runs fn in a
+// detached goroutine capped at storeWriteTimeout. It returns a nil channel
+// when the pool is closed or no slot becomes free before waitCtx ends.
+func (p *forkRecordPool) start(ctx, waitCtx context.Context, fn func(context.Context)) (<-chan struct{}, bool) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, true
+	}
+	if p.slots == nil {
+		p.slots = make(chan struct{}, forkRecordWorkers)
+	}
+	slots := p.slots
+	p.mu.Unlock()
+
+	select {
+	case slots <- struct{}{}:
+	default:
+		if waitCtx == nil {
+			return nil, false
+		}
+		select {
+		case slots <- struct{}{}:
+		case <-waitCtx.Done():
+			return nil, false
+		}
+	}
+
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeWriteTimeout)
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		cancel()
+		<-slots
+		return nil, true
+	}
+	p.nextID++
+	id := p.nextID
+	if p.cancels == nil {
+		p.cancels = make(map[uint64]context.CancelFunc)
+	}
+	p.cancels[id] = cancel
+	p.wg.Add(1)
+	p.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer p.wg.Done()
+		defer func() {
+			cancel()
+			p.mu.Lock()
+			delete(p.cancels, id)
+			p.mu.Unlock()
+			<-slots
+		}()
+		fn(writeCtx)
+	}()
+	return done, false
+}
+
+// close rejects new writes, waits up to forkRecordDrainTimeout for active
+// writes to finish, then cancels any still running and waits for them to exit.
+func (p *forkRecordPool) close() {
+	p.mu.Lock()
+	p.closed = true
+	active := len(p.cancels)
+	p.mu.Unlock()
+	if active == 0 {
+		p.wg.Wait()
+		return
+	}
+	timer := time.AfterFunc(forkRecordDrainTimeout, func() {
+		p.mu.Lock()
+		for _, cancel := range p.cancels {
+			cancel()
+		}
+		p.mu.Unlock()
+	})
+	p.wg.Wait()
+	timer.Stop()
+}
+
 // recordForkTag writes the snapstore GC record for an ephemeral fork-* tag
 // once the last coalesced ForkEnvironment holder releases it and at least one
-// caller succeeded (SN-7). It runs on a bounded detached context so a canceled
-// last holder still records the tag. Failures are logged as warnings; the
-// created copies and tag stay intact.
+// caller succeeded (SN-7). It runs in a bounded detached goroutine capped at
+// storeWriteTimeout so a canceled last holder still records the tag. The caller
+// waits at most forkRecordWaitCap, stopping at least forkRecordDeadlineMargin
+// before ctx's deadline or at once on cancellation, so a stalled Kubernetes
+// API does not hold ForkEnvironment past the caller's deadline. Failures and
+// dropped writes are logged as warnings; the created copies and tag stay
+// intact.
 func (s *Server) recordForkTag(ctx context.Context, atespace, tagName, tagUID, sourceID, templateName, templateUID string) {
 	if s.SnapshotStore == nil {
 		return
@@ -261,8 +447,6 @@ func (s *Server) recordForkTag(ctx context.Context, atespace, tagName, tagUID, s
 		log.Printf("apiservice: ForkEnvironment: warning: leaving fork tag %s/%s without a snapshot store record because it has no uid", atespace, tagName)
 		return
 	}
-	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeWriteTimeout)
-	defer cancel()
 	rec := snapstore.Record{
 		Atespace:           atespace,
 		ID:                 tagName,
@@ -272,11 +456,45 @@ func (s *Server) recordForkTag(ctx context.Context, atespace, tagName, tagUID, s
 		SourceEnvID:        sourceID,
 		Origin:             snapstore.OriginFork,
 		GCWhenUnreferenced: true,
-		DeletingSince:      s.wallNow().UTC(),
 	}
-	if err := s.markSnapshotDeleting(writeCtx, rec); err != nil && status.Code(err) != codes.NotFound {
-		log.Printf("apiservice: ForkEnvironment: warning: recording fork tag %s/%s (uid %s) for cleanup failed: %v; the tag stays until deleted manually",
-			atespace, tagName, tagUID, err)
+
+	var (
+		waitCtx    context.Context
+		cancelWait context.CancelFunc
+	)
+	if ctx.Err() == nil {
+		wait := forkRecordWaitCap
+		if dl, ok := ctx.Deadline(); ok {
+			wait = min(wait, time.Until(dl)-forkRecordDeadlineMargin)
+		}
+		if wait > 0 {
+			waitCtx, cancelWait = context.WithTimeout(ctx, wait)
+			defer cancelWait()
+		}
+	}
+
+	done, closed := s.forkRecords.start(ctx, waitCtx, func(writeCtx context.Context) {
+		if err := s.markSnapshotDeleting(writeCtx, rec); err != nil && status.Code(err) != codes.NotFound {
+			log.Printf("apiservice: ForkEnvironment: warning: recording fork tag %s/%s (uid %s) for cleanup failed: %v; the tag stays until deleted manually",
+				atespace, tagName, tagUID, err)
+		}
+	})
+	if done == nil {
+		if closed {
+			log.Printf("apiservice: ForkEnvironment: warning: leaving fork tag %s/%s (uid %s) without a snapshot store record because the server is closing; the tag stays until deleted manually",
+				atespace, tagName, tagUID)
+			return
+		}
+		log.Printf("apiservice: ForkEnvironment: warning: leaving fork tag %s/%s (uid %s) without a snapshot store record because %d background record writes are busy; the tag stays until deleted manually",
+			atespace, tagName, tagUID, forkRecordWorkers)
+		return
+	}
+	if waitCtx == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-waitCtx.Done():
 	}
 }
 
@@ -301,7 +519,7 @@ func (s *Server) removeSnapshotObjectForUID(ctx context.Context, atespace, id, u
 		return
 	}
 	if rec.UID == "" {
-		log.Printf("apiservice: DeleteSnapshot %s/%s: snapshot store record is unreadable; the orphan sweep removes the object", atespace, id)
+		log.Printf("apiservice: DeleteSnapshot %s/%s: snapshot store record is unreadable and stays in place; the orphan sweep removes only labeled snapshot objects", atespace, id)
 		return
 	}
 	if rec.UID != uid {
@@ -338,9 +556,29 @@ func (s *Server) TagUIDs(ctx context.Context, atespace string) (map[string]strin
 }
 
 type snapshotDeleteCandidate struct {
-	rec     snapstore.Record
-	version int64
-	tagURI  string
+	atespace string
+	id       string
+	liveUID  string
+	version  int64
+	tagURI   string
+}
+
+func isDueDeleting(r snapstore.Record, now time.Time) bool {
+	return r.UID != "" && !r.DeletingSince.IsZero() && !r.DeleteFailed &&
+		!r.DeletingSince.Add(DefaultSnapshotDeleteGrace).After(now)
+}
+
+func (s *Server) readDueSnapshotRecord(ctx context.Context, atespace, id string, now time.Time) (snapstore.Record, bool, error) {
+	readCtx, cancel := context.WithTimeout(ctx, snapshotSweepRPCTimeout)
+	defer cancel()
+	r, found, err := s.SnapshotStore.Read(readCtx, atespace, id)
+	if err != nil {
+		return snapstore.Record{}, false, err
+	}
+	if !found || !isDueDeleting(r, now) {
+		return snapstore.Record{}, false, nil
+	}
+	return r, true, nil
 }
 
 // SweepSnapshots deletes each snapshot marked deleting in SnapshotStore whose
@@ -348,16 +586,25 @@ type snapshotDeleteCandidate struct {
 // actors (SN-7, SN-16). It returns the number of Substrate tags deleted and
 // any errors joined. Without SnapshotStore it does nothing.
 //
-// For each atespace with due candidates, SweepSnapshots re-reads each
-// candidate ConfigMap from the Kubernetes API server (EM-F) and reads its live
-// Substrate Tag before calling ListActors once for that atespace. Capturing
-// the tag's version and durable URI before ListActors ensures a concurrent
-// PENDING-to-READY finalization or scope promotion fails DeleteTag with
-// Aborted. Permanent refusals (FailedPrecondition from DeleteTag, a golden
-// tag, or a scope other than TAG_SCOPE_ATESPACE) are counted in the ConfigMap
-// with a 15 s deduplication window; after snapshotDeleteTries the record is
-// marked ate-env.dev/snapshot-state=failed and reported once in a log line and
-// in ate_env_api_snapshot_delete_failed_total (EM-I).
+// Atespaces rotate and candidates shuffle across ticks so a backlog or stalled
+// RPC cannot starve later items. When ctx has a deadline, each atespace gets a
+// fair share of the remaining time (at least snapshotSweepMinSpaceBudget when
+// available), and the prepare phase gets half of that share so ready
+// candidates still reach ListActors and deletion.
+//
+// For each atespace with due candidates, SweepSnapshots reads each live
+// Substrate Tag via GetTag before calling ListActors once for that atespace (0
+// times when no eligible live tag remains). Capturing the tag's version and
+// durable URI before ListActors ensures a concurrent PENDING-to-READY
+// finalization or scope promotion fails DeleteTag with Aborted. It re-reads
+// the ConfigMap from the Kubernetes API server (EM-F) only for unborrowed
+// candidates before DeleteTag, and before deleting a stale record or counting
+// a refusal, so borrowed tags send no Kubernetes reads. Permanent refusals
+// (FailedPrecondition from DeleteTag, a golden tag, or a scope other than
+// TAG_SCOPE_ATESPACE) are counted in the ConfigMap with a 15 s deduplication
+// window; after snapshotDeleteTries the record is marked
+// ate-env.dev/snapshot-state=failed and reported once in a log line and in
+// ate_env_api_snapshot_delete_failed_total (EM-I).
 func (s *Server) SweepSnapshots(ctx context.Context, now time.Time) (int, error) {
 	if s.SnapshotStore == nil {
 		return 0, nil
@@ -374,30 +621,66 @@ func (s *Server) SweepSnapshots(ctx context.Context, now time.Time) (int, error)
 	for _, r := range due {
 		bySpace[r.Atespace] = append(bySpace[r.Atespace], r)
 	}
+	spaces := slices.Sorted(maps.Keys(bySpace))
+	rotateStrings(spaces, s.snapshotSweepSpaceCursor.Load())
+	tick := s.snapshotSweepTick.Add(1) - 1
+	rng := rand.New(rand.NewPCG(tick, 1))
 
 	var (
-		deleted int
-		errs    []error
+		deleted    int
+		started    int
+		errs       []error
+		timeoutErr error
 	)
-	for _, atespace := range slices.Sorted(maps.Keys(bySpace)) {
-		if ctx.Err() != nil {
-			errs = append(errs, snapshotSweepTimeoutErr(ctx.Err()))
+	noteTimeout := func(err error) {
+		if err == nil {
+			return
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			timeoutErr = cerr
+			return
+		}
+		if timeoutErr == nil {
+			timeoutErr = err
+		}
+	}
+
+	for i, atespace := range spaces {
+		if err := ctx.Err(); err != nil {
+			noteTimeout(err)
 			break
 		}
-		eligible, prepErrs := s.prepareSnapshotDeletes(ctx, bySpace[atespace], now)
+		spaceCtx, cancelSpace, prepCtx, cancelPrep, ok := snapshotSpaceContexts(ctx, len(spaces)-i)
+		if !ok {
+			noteTimeout(context.DeadlineExceeded)
+			break
+		}
+		started++
+
+		seen := bySpace[atespace]
+		rng.Shuffle(len(seen), func(a, b int) { seen[a], seen[b] = seen[b], seen[a] })
+		eligible, prepErrs, prepTimeout := s.prepareSnapshotDeletes(prepCtx, seen, now)
+		cancelPrep()
 		errs = append(errs, prepErrs...)
+		noteTimeout(prepTimeout)
 		if len(eligible) == 0 {
+			cancelSpace()
 			continue
 		}
-		if ctx.Err() != nil {
-			errs = append(errs, snapshotSweepTimeoutErr(ctx.Err()))
-			break
+		if err := spaceCtx.Err(); err != nil {
+			noteTimeout(err)
+			cancelSpace()
+			if ctx.Err() != nil {
+				break
+			}
+			continue
 		}
 
-		actors, err := s.client.List(ctx, atespace)
+		actors, err := s.client.List(spaceCtx, atespace)
 		if err != nil {
 			log.Printf("snapshot store: listing actors in %q failed; skipping %d snapshot deletes: %v", atespace, len(eligible), err)
 			errs = append(errs, fmt.Errorf("snapshot sweep: listing actors in %q: %w", atespace, err))
+			cancelSpace()
 			continue
 		}
 		borrowed := borrowedTagURIs(actors)
@@ -409,14 +692,62 @@ func (s *Server) SweepSnapshots(ctx context.Context, now time.Time) (int, error)
 			unborrowed = append(unborrowed, c)
 		}
 		if len(unborrowed) == 0 {
+			cancelSpace()
 			continue
 		}
 
-		n, delErrs := s.deleteUnborrowedSnapshots(ctx, unborrowed, now)
+		rng.Shuffle(len(unborrowed), func(a, b int) { unborrowed[a], unborrowed[b] = unborrowed[b], unborrowed[a] })
+		n, delErrs, delTimeout := s.deleteUnborrowedSnapshots(spaceCtx, unborrowed, now)
+		cancelSpace()
 		deleted += n
 		errs = append(errs, delErrs...)
+		noteTimeout(delTimeout)
+	}
+
+	if started > 0 && len(spaces) > 1 {
+		step := uint64(1)
+		if started < len(spaces) {
+			step = uint64(started)
+		}
+		s.snapshotSweepSpaceCursor.Add(step)
+	}
+	if timeoutErr != nil {
+		errs = append(errs, snapshotSweepTimeoutErr(timeoutErr))
 	}
 	return deleted, errors.Join(errs...)
+}
+
+func snapshotSpaceContexts(ctx context.Context, remainingSpaces int) (context.Context, context.CancelFunc, context.Context, context.CancelFunc, bool) {
+	dl, hasDL := ctx.Deadline()
+	if !hasDL {
+		noop := func() {}
+		return ctx, noop, ctx, noop, true
+	}
+	rem := time.Until(dl)
+	if rem <= 0 {
+		return nil, nil, nil, nil, false
+	}
+	spaceBudget := rem
+	if remainingSpaces > 1 {
+		share := rem / time.Duration(remainingSpaces)
+		spaceBudget = min(rem, max(share, snapshotSweepMinSpaceBudget))
+	}
+	spaceCtx, cancelSpace := context.WithTimeout(ctx, spaceBudget)
+	prepCtx, cancelPrep := context.WithTimeout(spaceCtx, max(spaceBudget/2, time.Nanosecond))
+	return spaceCtx, cancelSpace, prepCtx, cancelPrep, true
+}
+
+func rotateStrings(items []string, offset uint64) {
+	if len(items) <= 1 {
+		return
+	}
+	k := int(offset % uint64(len(items)))
+	if k == 0 {
+		return
+	}
+	slices.Reverse(items[:k])
+	slices.Reverse(items[k:])
+	slices.Reverse(items)
 }
 
 func snapshotSweepTimeoutErr(err error) error {
@@ -433,19 +764,18 @@ func borrowedTagURIs(actors []*ateapipb.Actor) map[string]bool {
 	return borrowed
 }
 
-func (s *Server) prepareSnapshotDeletes(ctx context.Context, seen []snapstore.Record, now time.Time) ([]snapshotDeleteCandidate, []error) {
+func (s *Server) prepareSnapshotDeletes(ctx context.Context, seen []snapstore.Record, now time.Time) ([]snapshotDeleteCandidate, []error, error) {
 	var (
-		wg       sync.WaitGroup
-		mu       sync.Mutex
-		eligible []snapshotDeleteCandidate
-		errs     []error
-		slots    = make(chan struct{}, min(len(seen), snapshotSweepWorkers))
+		wg         sync.WaitGroup
+		mu         sync.Mutex
+		eligible   []snapshotDeleteCandidate
+		errs       []error
+		timeoutErr error
+		slots      = make(chan struct{}, min(len(seen), snapshotSweepWorkers))
 	)
 	for _, item := range seen {
 		if !acquireSweepSlot(ctx, slots) {
-			mu.Lock()
-			errs = append(errs, snapshotSweepTimeoutErr(ctx.Err()))
-			mu.Unlock()
+			timeoutErr = ctx.Err()
 			break
 		}
 		wg.Go(func() {
@@ -463,43 +793,68 @@ func (s *Server) prepareSnapshotDeletes(ctx context.Context, seen []snapstore.Re
 	}
 	wg.Wait()
 	slices.SortFunc(eligible, func(a, b snapshotDeleteCandidate) int {
-		return strings.Compare(a.rec.ID, b.rec.ID)
+		return strings.Compare(a.id, b.id)
 	})
-	return eligible, errs
+	return eligible, errs, timeoutErr
 }
 
 func (s *Server) prepareSnapshotDelete(ctx context.Context, seen snapstore.Record, now time.Time) (snapshotDeleteCandidate, bool, error) {
-	// EM-F: the API server's copy decides, because the informer can lag.
-	r, found, err := s.SnapshotStore.Read(ctx, seen.Atespace, seen.ID)
-	if err != nil {
-		return snapshotDeleteCandidate{}, false, err
-	}
-	if !found || r.UID == "" || r.DeletingSince.IsZero() || r.DeleteFailed || r.DeletingSince.Add(DefaultSnapshotDeleteGrace).After(now) {
-		return snapshotDeleteCandidate{}, false, nil
-	}
-
-	tag, err := s.client.GetTag(ctx, r.Atespace, r.ID)
+	getCtx, cancelGet := context.WithTimeout(ctx, snapshotSweepRPCTimeout)
+	tag, err := s.client.GetTag(getCtx, seen.Atespace, seen.ID)
+	cancelGet()
 	if errors.Is(err, ate.ErrNotFound) {
-		s.deleteSnapshotObject(ctx, r)
+		// EM-F: re-read before deleting, and remove only the UID observed
+		// before GetTag so a tag recreated afterward keeps its record.
+		r, ok, readErr := s.readDueSnapshotRecord(ctx, seen.Atespace, seen.ID, now)
+		if readErr != nil {
+			return snapshotDeleteCandidate{}, false, readErr
+		}
+		if ok && r.UID == seen.UID {
+			s.deleteSnapshotObject(ctx, r)
+		}
 		return snapshotDeleteCandidate{}, false, nil
 	}
 	if err != nil {
-		log.Printf("snapshot store: reading tag %s/%s failed; skipping for this sweep: %v", r.Atespace, r.ID, err)
-		return snapshotDeleteCandidate{}, false, fmt.Errorf("snapshot sweep: reading tag %s/%s: %w", r.Atespace, r.ID, err)
+		log.Printf("snapshot store: reading tag %s/%s failed; skipping for this sweep: %v", seen.Atespace, seen.ID, err)
+		return snapshotDeleteCandidate{}, false, fmt.Errorf("snapshot sweep: reading tag %s/%s: %w", seen.Atespace, seen.ID, err)
 	}
 
 	liveUID := tag.GetMetadata().GetUid()
 	if liveUID == "" {
-		log.Printf("snapshot store: tag %s/%s has no uid; skipping for this sweep", r.Atespace, r.ID)
-		return snapshotDeleteCandidate{}, false, fmt.Errorf("snapshot sweep: tag %s/%s has no uid", r.Atespace, r.ID)
+		log.Printf("snapshot store: tag %s/%s has no uid; skipping for this sweep", seen.Atespace, seen.ID)
+		return snapshotDeleteCandidate{}, false, fmt.Errorf("snapshot sweep: tag %s/%s has no uid", seen.Atespace, seen.ID)
 	}
-	if liveUID != r.UID {
-		s.deleteSnapshotObject(ctx, r)
-		return snapshotDeleteCandidate{}, false, nil
+	if liveUID != seen.UID {
+		r, ok, readErr := s.readDueSnapshotRecord(ctx, seen.Atespace, seen.ID, now)
+		if readErr != nil {
+			return snapshotDeleteCandidate{}, false, readErr
+		}
+		if !ok {
+			return snapshotDeleteCandidate{}, false, nil
+		}
+		if r.UID == seen.UID {
+			s.deleteSnapshotObject(ctx, r)
+			return snapshotDeleteCandidate{}, false, nil
+		}
+		if r.UID != liveUID {
+			// Another UID appeared after GetTag; leave it for the next sweep.
+			return snapshotDeleteCandidate{}, false, nil
+		}
+		seen = r
 	}
-	if err := checkDeletableTag(r.Atespace, r.ID, tag); err != nil {
+	if err := checkDeletableTag(seen.Atespace, seen.ID, tag); err != nil {
 		if ctx.Err() != nil {
-			return snapshotDeleteCandidate{}, false, fmt.Errorf("snapshot sweep: refusing tag %s/%s: %w", r.Atespace, r.ID, err)
+			return snapshotDeleteCandidate{}, false, fmt.Errorf("snapshot sweep: refusing tag %s/%s: %w", seen.Atespace, seen.ID, err)
+		}
+		r, ok, readErr := s.readDueSnapshotRecord(ctx, seen.Atespace, seen.ID, now)
+		if readErr != nil {
+			return snapshotDeleteCandidate{}, false, readErr
+		}
+		if !ok || r.UID != liveUID {
+			return snapshotDeleteCandidate{}, false, nil
+		}
+		if ctx.Err() != nil {
+			return snapshotDeleteCandidate{}, false, fmt.Errorf("snapshot sweep: refusing tag %s/%s: %w", seen.Atespace, seen.ID, err)
 		}
 		return snapshotDeleteCandidate{}, false, s.recordSnapshotDeleteRefusal(ctx, r, now, err)
 	}
@@ -508,30 +863,31 @@ func (s *Server) prepareSnapshotDelete(ctx context.Context, seen snapstore.Recor
 	if version <= 0 {
 		// Substrate assigns version >= 1, and DeleteOptions.version == 0 skips
 		// the version guard against concurrent finalization or promotion.
-		log.Printf("snapshot store: tag %s/%s (uid %s) has non-positive version %d; skipping for this sweep", r.Atespace, r.ID, r.UID, version)
-		return snapshotDeleteCandidate{}, false, fmt.Errorf("snapshot sweep: tag %s/%s has non-positive version %d", r.Atespace, r.ID, version)
+		log.Printf("snapshot store: tag %s/%s (uid %s) has non-positive version %d; skipping for this sweep", seen.Atespace, seen.ID, liveUID, version)
+		return snapshotDeleteCandidate{}, false, fmt.Errorf("snapshot sweep: tag %s/%s has non-positive version %d", seen.Atespace, seen.ID, version)
 	}
 
 	return snapshotDeleteCandidate{
-		rec:     r,
-		version: version,
-		tagURI:  tag.GetStatus().GetSnapshot().GetDurableSnapshot().GetObject().GetSnapshotUri(),
+		atespace: seen.Atespace,
+		id:       seen.ID,
+		liveUID:  liveUID,
+		version:  version,
+		tagURI:   tag.GetStatus().GetSnapshot().GetDurableSnapshot().GetObject().GetSnapshotUri(),
 	}, true, nil
 }
 
-func (s *Server) deleteUnborrowedSnapshots(ctx context.Context, candidates []snapshotDeleteCandidate, now time.Time) (int, []error) {
+func (s *Server) deleteUnborrowedSnapshots(ctx context.Context, candidates []snapshotDeleteCandidate, now time.Time) (int, []error, error) {
 	var (
-		wg      sync.WaitGroup
-		mu      sync.Mutex
-		deleted int
-		errs    []error
-		slots   = make(chan struct{}, min(len(candidates), snapshotSweepWorkers))
+		wg         sync.WaitGroup
+		mu         sync.Mutex
+		deleted    int
+		errs       []error
+		timeoutErr error
+		slots      = make(chan struct{}, min(len(candidates), snapshotSweepWorkers))
 	)
 	for _, c := range candidates {
 		if !acquireSweepSlot(ctx, slots) {
-			mu.Lock()
-			errs = append(errs, snapshotSweepTimeoutErr(ctx.Err()))
-			mu.Unlock()
+			timeoutErr = ctx.Err()
 			break
 		}
 		wg.Go(func() {
@@ -548,12 +904,24 @@ func (s *Server) deleteUnborrowedSnapshots(ctx context.Context, candidates []sna
 		})
 	}
 	wg.Wait()
-	return deleted, errs
+	return deleted, errs, timeoutErr
 }
 
 func (s *Server) deleteSnapshotCandidate(ctx context.Context, c snapshotDeleteCandidate, now time.Time) (bool, error) {
-	r := c.rec
-	err := s.client.DeleteTagWithPrecondition(ctx, r.Atespace, r.ID, r.UID, c.version)
+	// EM-F: the API server's copy decides, because the informer can lag.
+	// Skip when r.UID differs from c.liveUID because a newer tag may have
+	// replaced it after GetTag.
+	r, ok, err := s.readDueSnapshotRecord(ctx, c.atespace, c.id, now)
+	if err != nil {
+		return false, err
+	}
+	if !ok || r.UID != c.liveUID {
+		return false, nil
+	}
+
+	delCtx, cancelDel := context.WithTimeout(ctx, storeWriteTimeout)
+	err = s.client.DeleteTagWithPrecondition(delCtx, r.Atespace, r.ID, r.UID, c.version)
+	cancelDel()
 	switch code := status.Code(err); {
 	case err == nil:
 		s.deleteSnapshotObject(ctx, r)
@@ -575,12 +943,18 @@ func (s *Server) deleteSnapshotCandidate(ctx context.Context, c snapshotDeleteCa
 }
 
 func (s *Server) recordSnapshotDeleteRefusal(ctx context.Context, r snapstore.Record, now time.Time, reason error) error {
-	if !r.LastDeleteFailure.IsZero() && now.Sub(r.LastDeleteFailure) < snapshotDeleteTryInterval {
+	recordedAt := now
+	if wall := s.wallNow(); wall.After(recordedAt) {
+		recordedAt = wall
+	}
+	if r.DeleteFailures > 0 && !r.LastDeleteFailure.IsZero() && recordedAt.Sub(r.LastDeleteFailure) < snapshotDeleteTryInterval {
 		return nil
 	}
 	next := r
-	next.DeleteFailures++
-	next.LastDeleteFailure = now.UTC()
+	if next.DeleteFailures < math.MaxInt {
+		next.DeleteFailures++
+	}
+	next.LastDeleteFailure = recordedAt.UTC()
 	next.DeleteFailed = next.DeleteFailures >= snapshotDeleteTries
 	countCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeWriteTimeout)
 	defer cancel()

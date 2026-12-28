@@ -166,7 +166,7 @@ var Definitions = []Definition{
 		Name: MetricSnapshotDeleteFailed,
 		Type: TypeCounter,
 		Help: "Times the snapshot delete sweep stopped trying to delete a snapshot after 5 counted refusals (Substrate returned FailedPrecondition on DeleteTag, or the tag is a golden tag or has a scope other than TAG_SCOPE_ATESPACE; refusals less than 15 s apart count once on the clock of the replica that records each refusal). " +
-			"The snapshot stays in place (Substrate can leave it in DELETING), and its object in the snapshot store carries the label ate-env.dev/snapshot-state=failed. " +
+			"The snapshot stays in place (Substrate can leave metadata.delete_time set, and ate-env-api reports SNAPSHOT_STATUS_DELETING), and its object in the snapshot store carries the label ate-env.dev/snapshot-state=failed. " +
 			"Counted once each time a snapshot is given up, by the replica that wrote the mark; aggregate with sum. Stays 0 without --environment-store=configmaps.",
 		Labels: []string{"atespace"},
 	},

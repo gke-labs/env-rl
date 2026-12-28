@@ -616,9 +616,12 @@ the quota count drops once that cache expires.
   With `T = min(D, F)` and `G = min(T / 10, 1h)`, 5,000 active templates add up to 14 writes/s per
   replica at the default `F = 1h` (`G = 6m`), 42 writes/s at `F = 20m` (`G = 2m`), or 1.4 writes/s
   at `D = F = 24h` (`G = 1h`). Mark renewals cap at 25 concurrent marks per batch (at most 0.83
-  writes/s mean per replica, sent as a burst of up to 25 concurrent writes every 30 s). Size
-  `--environment-store-qps` and `--api-replicas` for the combined TTL, template-GC, `AE-5` guard,
-  and snapshot write load.
+  writes/s mean per replica, sent as a burst of up to 25 concurrent writes every 30 s). Each 30 s
+  snapshot sweep also sends one single-name `List` read per unborrowed, stale, or refused due
+  snapshot (plus one `Delete` or `Update`; borrowed due snapshots send no Kubernetes read), and
+  `DeleteSnapshot(force=true)` sends one `List` read (plus one `Delete` when a matching record
+  exists). Size `--environment-store-qps` and `--api-replicas` for the combined TTL, template-GC,
+  `AE-5` guard, and snapshot read and write load.
 - **Direct Substrate callers:** `bench`'s direct mode and other clients that create actors outside
   `ate-env-api` do not write `last_used`. The sweep also checks `ListActors` only in each
   template's own atespace, so a direct Substrate actor in another atespace referencing the template

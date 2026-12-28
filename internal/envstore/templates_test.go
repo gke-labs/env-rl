@@ -402,7 +402,7 @@ func TestTemplateStoreMakesOnlyTheCallsOfVerbs(t *testing.T) {
 	for _, a := range client.Actions() {
 		if la, ok := a.(k8stesting.ListActionImpl); ok {
 			r := la.GetListRestrictions()
-			if r.Labels.String() == LabelTemplateAtespace {
+			if r.Labels.String() == templateSelector {
 				sawLabelList = true
 			}
 			if r.Fields.String() == "metadata.name="+TemplateEpochName {
@@ -432,12 +432,12 @@ func TestTemplateStoreMakesOnlyTheCallsOfVerbs(t *testing.T) {
 	waitForTemplate(t, s, "team", "t2", func(_ TemplateRecord, ok bool) bool { return ok })
 	sawLabelWatch := false
 	for _, a := range client.Actions() {
-		if wa, ok := a.(k8stesting.WatchActionImpl); ok && wa.GetWatchRestrictions().Labels.String() == LabelTemplateAtespace {
+		if wa, ok := a.(k8stesting.WatchActionImpl); ok && wa.GetWatchRestrictions().Labels.String() == templateSelector {
 			sawLabelWatch = true
 		}
 	}
 	if !sawLabelWatch {
-		t.Fatal("Run did not start a watch with LabelTemplateAtespace selector")
+		t.Fatalf("Run did not start a watch with selector %q", templateSelector)
 	}
 	if _, err := s.TouchEpoch(ctx, now); err != nil {
 		t.Fatal(err)

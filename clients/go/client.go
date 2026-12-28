@@ -712,7 +712,10 @@ func (c *Client) Fork(ctx context.Context, req *ateenvv1alpha.ForkEnvironmentReq
 }
 
 // ForkWithSnapshot forks as Fork does and returns both the copies and the
-// SourceTag they were created from.
+// SourceTag they were created from. With --environment-store=configmaps on,
+// the server marks an internal fork-* tag (from Id without SnapshotId) as
+// SNAPSHOT_STATUS_DELETING once all coalesced fork callers finish, so passing
+// it as SourceSnapshot fails with ErrFailedPrecondition.
 func (c *Client) ForkWithSnapshot(ctx context.Context, req *ateenvv1alpha.ForkEnvironmentRequest) (*ForkResult, error) {
 	return c.fork(ctx, c.pick(), req)
 }
@@ -809,9 +812,10 @@ func (c *Client) ListSnapshots(ctx context.Context, req *ateenvv1alpha.ListSnaps
 // the tag directly (removing any matching snapshot store record), making any
 // borrowing environment unrecoverable. Golden tags and tags with a scope other
 // than TAG_SCOPE_ATESPACE always wrap ErrFailedPrecondition, a concurrent UID,
-// version, or store-record change returns codes.Aborted, and a missing
-// snapshot wraps ErrNotFound. A server that predates the RPC returns
-// codes.Unimplemented.
+// version, or store-record change returns codes.Aborted, a snapshot store
+// write failure (without req.Force, leaving the tag in place) returns
+// codes.Unavailable, and a missing snapshot wraps ErrNotFound. A server that
+// predates the RPC returns codes.Unimplemented.
 func (c *Client) DeleteSnapshot(ctx context.Context, req *ateenvv1alpha.DeleteSnapshotRequest) (err error) {
 	if req == nil {
 		req = &ateenvv1alpha.DeleteSnapshotRequest{}

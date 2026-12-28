@@ -50,7 +50,11 @@ const maxSnapshotBorrowersInError = 16
 // tag's template UID was absent from the initial
 // ListActorTemplates and the fallback GetActorTemplate fails after CreateTag
 // succeeds, CreateSnapshot logs the error and returns the snapshot with
-// Template unset so the created tag is not reported as failed.
+// Template unset so the created tag is not reported as failed. It returns the
+// status from CreateTag without reading SnapshotStore, so if another caller
+// marks the tag deleting while CreateTag runs, CreateSnapshot can still return
+// SNAPSHOT_STATUS_READY while a later GetSnapshot returns
+// SNAPSHOT_STATUS_DELETING.
 //
 // Errors: InvalidArgument for an empty or non-DNS-label id,
 // source_environment_id, or atespace, an id starting with "fork-", or an id
@@ -266,13 +270,12 @@ func (s *Server) DeleteSnapshot(ctx context.Context, req *ateenvv1alpha.DeleteSn
 	if !req.GetForce() {
 		if s.SnapshotStore != nil {
 			desired := snapstore.Record{
-				Atespace:      atespace,
-				ID:            req.GetId(),
-				UID:           uid,
-				TemplateUID:   tag.GetStatus().GetActorTemplateUid(),
-				SourceEnvID:   tag.GetSourceActor().GetName(),
-				Origin:        snapshotStoreOrigin(req.GetId()),
-				DeletingSince: s.wallNow().UTC(),
+				Atespace:    atespace,
+				ID:          req.GetId(),
+				UID:         uid,
+				TemplateUID: tag.GetStatus().GetActorTemplateUid(),
+				SourceEnvID: tag.GetSourceActor().GetName(),
+				Origin:      snapshotStoreOrigin(req.GetId()),
 			}
 			if err := s.markSnapshotDeleting(ctx, desired); err != nil {
 				return nil, err
@@ -417,18 +420,8 @@ func (s *Server) resolveReadySnapshot(ctx context.Context, atespace, id string) 
 	if err != nil {
 		return nil, nil, toGRPCError(err)
 	}
-	if isGoldenTag(tag) || !isAtespaceScopedTag(tag) {
-		return nil, nil, status.Errorf(codes.NotFound, "snapshot %q not found in atespace %q", id, atespace)
-	}
-	st := snapshotStatus(tag)
-	if st == ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_DELETING {
-		return nil, nil, status.Errorf(codes.FailedPrecondition, "snapshot %q is not ready (status %s)", id, st)
-	}
-	if err := s.checkSnapshotNotDeleting(atespace, id, tag.GetMetadata().GetUid()); err != nil {
+	if err := s.checkReadySnapshotTag(atespace, id, tag); err != nil {
 		return nil, nil, err
-	}
-	if st != ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_READY {
-		return nil, nil, status.Errorf(codes.FailedPrecondition, "snapshot %q is not ready (status %s)", id, st)
 	}
 	tmplUID := tag.GetStatus().GetActorTemplateUid()
 	if tmplUID == "" {
@@ -447,7 +440,29 @@ func (s *Server) resolveReadySnapshot(ctx context.Context, atespace, id string) 
 		return nil, nil, status.Errorf(codes.FailedPrecondition,
 			"snapshot %q requires actor template %q (UID %q), which is being deleted in atespace %q", id, tmpl.GetMetadata().GetName(), tmplUID, atespace)
 	}
+	if err := s.recheckSnapshotNotDeleting(ctx, atespace, id, tag.GetMetadata().GetUid()); err != nil {
+		return nil, nil, err
+	}
 	return tag, tmpl, nil
+}
+
+// checkReadySnapshotTag verifies that tag is visible, not marked deleting in
+// Substrate or SnapshotStore, and in SNAPSHOT_STATUS_READY.
+func (s *Server) checkReadySnapshotTag(atespace, id string, tag *ateapipb.Tag) error {
+	if isGoldenTag(tag) || !isAtespaceScopedTag(tag) {
+		return status.Errorf(codes.NotFound, "snapshot %q not found in atespace %q", id, atespace)
+	}
+	st := snapshotStatus(tag)
+	if st == ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_DELETING {
+		return status.Errorf(codes.FailedPrecondition, "snapshot %q is not ready (status %s)", id, st)
+	}
+	if err := s.checkSnapshotNotDeleting(atespace, id, tag.GetMetadata().GetUid()); err != nil {
+		return err
+	}
+	if st != ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_READY {
+		return status.Errorf(codes.FailedPrecondition, "snapshot %q is not ready (status %s)", id, st)
+	}
+	return nil
 }
 
 // normalizeListPageSize applies DefaultListPageSize and MaxListPageSize,

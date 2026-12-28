@@ -439,6 +439,125 @@ func TestSN8SnapstorePutReplaceUpdateDeletePreconditions(t *testing.T) {
 	})
 }
 
+// TestSN8SnapstoreUpdatePreservesUnknownFields checks SN-8 rolling-upgrade
+// safety: Update keeps unknown labels, unknown data keys, and annotations from
+// existing without mutating existing while omitting cleared known keys, and
+// Replace drops old-UID unknown metadata.
+func TestSN8SnapstoreUpdatePreservesUnknownFields(t *testing.T) {
+	synctest.Test(t, func(bt *testing.T) {
+		now := time.Now().UTC()
+		seed := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: ObjectName("team", "pr5"), Namespace: testNamespace,
+				UID: "obj-pr5", ResourceVersion: "1",
+				CreationTimestamp: metav1.NewTime(now),
+				Labels: map[string]string{
+					LabelAtespace:                   "team",
+					LabelState:                      StateFailed,
+					"ate-env.dev/snapshot-deadline": "true",
+				},
+				Annotations: map[string]string{
+					"example.com/note": "keep-me",
+				},
+			},
+			Data: map[string]string{
+				dataUID:            "uid-1",
+				dataOrigin:         OriginUser,
+				dataDeletingSince:  now.Format(time.RFC3339Nano),
+				dataDeleteFailures: "5",
+				dataDeleteFailTime: now.Add(time.Minute).Format(time.RFC3339Nano),
+				"labels":           `{"run":"r1"}`,
+				"expire_time":      "2027-01-01T00:00:00Z",
+			},
+		}
+		s, client := newTestStore(bt, seed)
+		existing, ok, err := s.Get("team", "pr5")
+		if err != nil || !ok {
+			bt.Fatalf("Get = (%+v, %v, %v)", existing, ok, err)
+		}
+
+		// Mutate the ConfigMap passed to the update reactor to verify Update
+		// cloned existing's maps instead of sharing them.
+		var mutateOnce atomic.Bool
+		client.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			if mutateOnce.CompareAndSwap(false, true) {
+				cm := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+				cm.Annotations["example.com/added"] = "server-side"
+			}
+			return false, nil, nil
+		})
+
+		// Pass a freshly constructed Record (without copying existing's
+		// unexported maps) and clear delete_failures and delete_failure_time.
+		reset := Record{
+			Atespace:      "team",
+			ID:            "pr5",
+			UID:           "uid-1",
+			Origin:        OriginUser,
+			DeletingSince: now.Add(2 * time.Minute),
+		}
+		if err := s.Update(bt.Context(), reset, existing); err != nil {
+			bt.Fatalf("Update: %v", err)
+		}
+		if _, leaked := existing.annotations["example.com/added"]; leaked {
+			bt.Errorf("Update shared existing.annotations map: %v", existing.annotations)
+		}
+		if len(existing.extraLabels) != 1 || existing.extraLabels["ate-env.dev/snapshot-deadline"] != "true" {
+			bt.Errorf("existing.extraLabels mutated: %v", existing.extraLabels)
+		}
+		if len(existing.extraData) != 2 {
+			bt.Errorf("existing.extraData mutated: %v", existing.extraData)
+		}
+
+		cm, err := client.CoreV1().ConfigMaps(testNamespace).Get(bt.Context(), ObjectName("team", "pr5"), metav1.GetOptions{})
+		if err != nil {
+			bt.Fatal(err)
+		}
+		if cm.Labels[LabelState] != StateDeleting || cm.Labels["ate-env.dev/snapshot-deadline"] != "true" {
+			bt.Errorf("updated labels = %v", cm.Labels)
+		}
+		if cm.Annotations["example.com/note"] != "keep-me" {
+			bt.Errorf("updated annotations = %v", cm.Annotations)
+		}
+		if cm.Data["labels"] != `{"run":"r1"}` || cm.Data["expire_time"] != "2027-01-01T00:00:00Z" {
+			bt.Errorf("updated data lost unknown keys: %v", cm.Data)
+		}
+		if _, has := cm.Data[dataDeleteFailures]; has {
+			bt.Errorf("delete_failures remained after reset: %v", cm.Data)
+		}
+		if _, has := cm.Data[dataDeleteFailTime]; has {
+			bt.Errorf("delete_failure_time remained after reset: %v", cm.Data)
+		}
+
+		// Replace for a new UID must not carry over old unknown metadata.
+		fresh, found, err := s.Read(bt.Context(), "team", "pr5")
+		if err != nil || !found {
+			bt.Fatalf("Read = (%+v, %v, %v)", fresh, found, err)
+		}
+		nextUID := fresh
+		nextUID.UID = "uid-2"
+		if err := s.Replace(bt.Context(), nextUID, fresh); err != nil {
+			bt.Fatalf("Replace: %v", err)
+		}
+		replaced, err := client.CoreV1().ConfigMaps(testNamespace).Get(bt.Context(), ObjectName("team", "pr5"), metav1.GetOptions{})
+		if err != nil {
+			bt.Fatal(err)
+		}
+		if _, has := replaced.Labels["ate-env.dev/snapshot-deadline"]; has {
+			bt.Errorf("Replace copied old unknown label: %v", replaced.Labels)
+		}
+		if len(replaced.Annotations) != 0 {
+			bt.Errorf("Replace copied old annotations: %v", replaced.Annotations)
+		}
+		if _, hasL := replaced.Data["labels"]; hasL {
+			bt.Errorf("Replace copied old labels data: %v", replaced.Data)
+		}
+		if _, hasE := replaced.Data["expire_time"]; hasE {
+			bt.Errorf("Replace copied old expire_time data: %v", replaced.Data)
+		}
+	})
+}
+
 // TestSN8SnapstoreUsesOnlyEnvstoreVerbs checks SN-8: every operation of
 // snapstore uses only envstore.Verbs on configmaps, with zero get or patch.
 func TestSN8SnapstoreUsesOnlyEnvstoreVerbs(t *testing.T) {
@@ -548,13 +667,13 @@ func TestSN8SnapstoreIsolationFromEnvstore(t *testing.T) {
 			for _, a := range client.Actions() {
 				switch a := a.(type) {
 				case k8stesting.ListActionImpl:
-					snapListOK = a.GetListRestrictions().Labels.String() == LabelAtespace
+					snapListOK = a.GetListRestrictions().Labels.String() == snapshotSelector
 				case k8stesting.WatchActionImpl:
-					snapWatchOK = a.GetWatchRestrictions().Labels.String() == LabelAtespace
+					snapWatchOK = a.GetWatchRestrictions().Labels.String() == snapshotSelector
 				}
 			}
 			if !snapListOK || !snapWatchOK {
-				bt.Fatalf("snapstore selectors: list=%v watch=%v, want %q", snapListOK, snapWatchOK, LabelAtespace)
+				bt.Fatalf("snapstore selectors: list=%v watch=%v, want %q", snapListOK, snapWatchOK, snapshotSelector)
 			}
 			if got := snaps.informer.GetStore().List(); len(got) != 0 {
 				bt.Fatalf("snapstore informer saw non-snapshot objects: %v", got)
@@ -574,6 +693,10 @@ func TestSN8SnapstoreIsolationFromEnvstore(t *testing.T) {
 			snapLabels := labels.Set{LabelAtespace: "team", LabelState: StateDeleting}
 			envLabels := labels.Set{envstore.LabelAtespace: "team"}
 			tmplLabels := labels.Set{envstore.LabelTemplateAtespace: "team"}
+			dualEnvLabels := labels.Set{LabelAtespace: "team", envstore.LabelAtespace: "team"}
+			dualTmplLabels := labels.Set{LabelAtespace: "team", envstore.LabelTemplateAtespace: "team"}
+			dualEmptyEnvLabels := labels.Set{LabelAtespace: "", envstore.LabelAtespace: "team"}
+			dualEmptyTmplLabels := labels.Set{LabelAtespace: "", envstore.LabelTemplateAtespace: "team"}
 
 			// Start envstore and verify its selectors never match ate-snap.*.
 			client.ClearActions()
@@ -585,12 +708,14 @@ func TestSN8SnapstoreIsolationFromEnvstore(t *testing.T) {
 			for _, a := range client.Actions() {
 				switch a := a.(type) {
 				case k8stesting.ListActionImpl:
-					if a.GetListRestrictions().Labels.Matches(snapLabels) {
-						bt.Errorf("envstore list selector %q matched snapshot labels", a.GetListRestrictions().Labels)
+					sel := a.GetListRestrictions().Labels
+					if sel.Matches(snapLabels) || sel.Matches(dualEnvLabels) || sel.Matches(dualEmptyEnvLabels) {
+						bt.Errorf("envstore list selector %q matched snapshot or dual labels", sel)
 					}
 				case k8stesting.WatchActionImpl:
-					if a.GetWatchRestrictions().Labels.Matches(snapLabels) {
-						bt.Errorf("envstore watch selector %q matched snapshot labels", a.GetWatchRestrictions().Labels)
+					sel := a.GetWatchRestrictions().Labels
+					if sel.Matches(snapLabels) || sel.Matches(dualEnvLabels) || sel.Matches(dualEmptyEnvLabels) {
+						bt.Errorf("envstore watch selector %q matched snapshot or dual labels", sel)
 					}
 				}
 			}
@@ -621,12 +746,13 @@ func TestSN8SnapstoreIsolationFromEnvstore(t *testing.T) {
 					if r.Fields.String() == "metadata.name="+envstore.TemplateEpochName {
 						continue
 					}
-					if r.Labels.Matches(snapLabels) {
-						bt.Errorf("TemplateStore list selector %q matched snapshot labels", r.Labels)
+					if r.Labels.Matches(snapLabels) || r.Labels.Matches(dualTmplLabels) || r.Labels.Matches(dualEmptyTmplLabels) {
+						bt.Errorf("TemplateStore list selector %q matched snapshot or dual labels", r.Labels)
 					}
 				case k8stesting.WatchActionImpl:
-					if a.GetWatchRestrictions().Labels.Matches(snapLabels) {
-						bt.Errorf("TemplateStore watch selector %q matched snapshot labels", a.GetWatchRestrictions().Labels)
+					sel := a.GetWatchRestrictions().Labels
+					if sel.Matches(snapLabels) || sel.Matches(dualTmplLabels) || sel.Matches(dualEmptyTmplLabels) {
+						bt.Errorf("TemplateStore watch selector %q matched snapshot or dual labels", sel)
 					}
 				}
 			}
@@ -637,10 +763,12 @@ func TestSN8SnapstoreIsolationFromEnvstore(t *testing.T) {
 				bt.Errorf("TemplateStore.Read(snap-only) = (%v, %v), want (false, nil)", ok, err)
 			}
 
-			// Verify snapstore's selector rejects env and template labels.
-			snapSel, err := labels.Parse(LabelAtespace)
-			if err != nil || snapSel.Matches(envLabels) || snapSel.Matches(tmplLabels) {
-				bt.Fatalf("snapstore selector %q matched env or template labels (err=%v)", LabelAtespace, err)
+			// Verify snapstore's selector rejects env, template, and dual labels.
+			snapSel, err := labels.Parse(snapshotSelector)
+			if err != nil || !snapSel.Matches(snapLabels) || snapSel.Matches(envLabels) || snapSel.Matches(tmplLabels) ||
+				snapSel.Matches(dualEnvLabels) || snapSel.Matches(dualTmplLabels) ||
+				snapSel.Matches(dualEmptyEnvLabels) || snapSel.Matches(dualEmptyTmplLabels) {
+				bt.Fatalf("snapstore selector %q mismatched labels (err=%v)", snapshotSelector, err)
 			}
 
 			// Sweep snapstore first with empty tags: deletes only the 3 ate-snap.* objects.
@@ -678,17 +806,18 @@ func TestSN8SnapstoreIsolationFromEnvstore(t *testing.T) {
 		})
 	})
 
-	t.Run("dual_labeled_objects_skipped_by_snapstore", func(t *testing.T) {
+	t.Run("dual_labeled_and_misnamed_objects_skipped_by_all_stores", func(t *testing.T) {
 		synctest.Test(t, func(bt *testing.T) {
 			old := time.Now().UTC().Add(-time.Hour)
 			oldTS := metav1.NewTime(old)
+			oldStr := old.Format(time.RFC3339Nano)
 			dualEnv := &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: ObjectName("team", "dual-env"), Namespace: testNamespace,
 					UID: "d1", ResourceVersion: "1", CreationTimestamp: oldTS,
 					Labels: map[string]string{LabelAtespace: "team", LabelState: StateDeleting, envstore.LabelAtespace: "team"},
 				},
-				Data: map[string]string{dataUID: "u1", dataOrigin: OriginUser, dataDeletingSince: old.Format(time.RFC3339Nano)},
+				Data: map[string]string{dataUID: "u1", dataOrigin: OriginUser, dataDeletingSince: oldStr},
 			}
 			dualTmpl := &corev1.ConfigMap{
 				ObjectMeta: metav1.ObjectMeta{
@@ -696,20 +825,136 @@ func TestSN8SnapstoreIsolationFromEnvstore(t *testing.T) {
 					UID: "d2", ResourceVersion: "1", CreationTimestamp: oldTS,
 					Labels: map[string]string{LabelAtespace: "team", LabelState: StateDeleting, envstore.LabelTemplateAtespace: "team"},
 				},
-				Data: map[string]string{dataUID: "u2", dataOrigin: OriginUser, dataDeletingSince: old.Format(time.RFC3339Nano)},
+				Data: map[string]string{dataUID: "u2", dataOrigin: OriginUser, dataDeletingSince: oldStr},
 			}
-			s, client := newTestStore(bt, dualEnv, dualTmpl)
-			if _, ok, err := s.Get("team", "dual-env"); ok || !errors.Is(err, ErrInvalidRecord) {
-				bt.Errorf("Get(dual-env) = (%v, %v), want ErrInvalidRecord", ok, err)
+			dualEnvObj := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: envstore.ObjectName("team", "dual-env-obj"), Namespace: testNamespace,
+					UID: "d3", ResourceVersion: "1", CreationTimestamp: oldTS,
+					Labels: map[string]string{LabelAtespace: "team", envstore.LabelAtespace: "team"},
+				},
+				Data: map[string]string{"uid": "actor-d3"},
 			}
-			if due := s.DeletingDue(0, time.Now()); len(due) != 0 {
+			dualTmplObj := &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: envstore.TemplateObjectName("team", "dual-tmpl-obj"), Namespace: testNamespace,
+					UID: "d4", ResourceVersion: "1", CreationTimestamp: oldTS,
+					Labels: map[string]string{LabelAtespace: "team", envstore.LabelTemplateAtespace: "team"},
+				},
+				Data: map[string]string{"uid": "tmpl-d4", "last_used": oldStr},
+			}
+			snaps, client := newTestStore(bt, dualEnv, dualTmpl, dualEnvObj, dualTmplObj)
+			cmClient := client.CoreV1().ConfigMaps(testNamespace)
+			envs := envstore.New(cmClient, testNamespace)
+			if err := envs.Run(bt.Context(), 5*time.Second); err != nil {
+				bt.Fatal(err)
+			}
+			tmpls := envstore.NewTemplateStore(cmClient, testNamespace)
+			if err := tmpls.Run(bt.Context(), 5*time.Second); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+
+			// Selectors exclude dual-labeled objects from the initial list.
+			if got := snaps.informer.GetStore().List(); len(got) != 0 {
+				bt.Fatalf("snapstore cached dual-labeled objects on list: %d", len(got))
+			}
+			if _, ok, err := snaps.Get("team", "dual-env"); ok || err != nil {
+				bt.Errorf("Get(dual-env) = (%v, %v), want (false, nil)", ok, err)
+			}
+			if _, ok, err := envs.Get("team", "dual-env-obj"); ok || err != nil {
+				bt.Errorf("envstore.Get(dual-env-obj) = (%v, %v), want (false, nil)", ok, err)
+			}
+			if _, ok, err := tmpls.Get("team", "dual-tmpl-obj"); ok || err != nil {
+				bt.Errorf("TemplateStore.Get(dual-tmpl-obj) = (%v, %v), want (false, nil)", ok, err)
+			}
+
+			// Create dual-labeled and single-labeled misnamed objects after
+			// Run. fake.Clientset's watch ignores LabelSelector, so every
+			// informer receives them and exercises the second-line guards.
+			extra := []*corev1.ConfigMap{
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: ObjectName("team", "watch-dual-env"), Namespace: testNamespace,
+						CreationTimestamp: oldTS,
+						Labels:            map[string]string{LabelAtespace: "team", LabelState: StateDeleting, envstore.LabelAtespace: "team"},
+					},
+					Data: map[string]string{dataUID: "u5", dataOrigin: OriginUser, dataDeletingSince: oldStr},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: ObjectName("team", "watch-dual-empty"), Namespace: testNamespace,
+						CreationTimestamp: oldTS,
+						Labels:            map[string]string{LabelAtespace: "", envstore.LabelAtespace: "team"},
+					},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: ObjectName("team", "watch-dual-tmpl"), Namespace: testNamespace,
+						CreationTimestamp: oldTS,
+						Labels:            map[string]string{LabelAtespace: "team", LabelState: StateDeleting, envstore.LabelTemplateAtespace: "team"},
+					},
+					Data: map[string]string{dataUID: "u6", dataOrigin: OriginUser, dataDeletingSince: oldStr},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: envstore.ObjectName("team", "only-snap-label"), Namespace: testNamespace,
+						CreationTimestamp: oldTS,
+						Labels:            map[string]string{LabelAtespace: "team"},
+					},
+					Data: map[string]string{"uid": "actor-only"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: envstore.TemplateObjectName("team", "only-snap-label"), Namespace: testNamespace,
+						CreationTimestamp: oldTS,
+						Labels:            map[string]string{LabelAtespace: "team"},
+					},
+					Data: map[string]string{"uid": "tmpl-only", "last_used": oldStr},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: ObjectName("team", "only-env-label"), Namespace: testNamespace,
+						CreationTimestamp: oldTS,
+						Labels:            map[string]string{envstore.LabelAtespace: "team"},
+					},
+					Data: map[string]string{"uid": "snap-only-env"},
+				},
+				{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: ObjectName("team", "only-tmpl-label"), Namespace: testNamespace,
+						CreationTimestamp: oldTS,
+						Labels:            map[string]string{envstore.LabelTemplateAtespace: "team"},
+					},
+					Data: map[string]string{"uid": "snap-only-tmpl"},
+				},
+			}
+			for _, cm := range extra {
+				if _, err := cmClient.Create(bt.Context(), cm, metav1.CreateOptions{}); err != nil {
+					bt.Fatal(err)
+				}
+			}
+			synctest.Wait()
+
+			if _, ok, err := snaps.Get("team", "watch-dual-env"); ok || !errors.Is(err, ErrInvalidRecord) {
+				bt.Errorf("Get(watch-dual-env) = (%v, %v), want ErrInvalidRecord", ok, err)
+			}
+			if due := snaps.DeletingDue(0, time.Now()); len(due) != 0 {
 				bt.Errorf("DeletingDue = %+v, want empty", due)
 			}
-			if n, err := s.SweepOrphans(bt.Context(), tagsOf(nil), 0, time.Now()); n != 0 || err != nil {
-				bt.Errorf("SweepOrphans = (%d, %v), want (0, nil)", n, err)
+			if n, err := snaps.SweepOrphans(bt.Context(), tagsOf(nil), 0, time.Now()); n != 0 || err != nil {
+				bt.Errorf("snapstore.SweepOrphans = (%d, %v), want (0, nil)", n, err)
 			}
-			if got := len(listNames(bt, client)); got != 2 {
-				bt.Errorf("remaining = %d, want 2", got)
+			if n, err := envs.SweepOrphans(bt.Context(), func(context.Context, string) (map[string]string, error) {
+				return nil, nil
+			}, 0, time.Now()); n != 0 || err != nil {
+				bt.Errorf("envstore.SweepOrphans = (%d, %v), want (0, nil)", n, err)
+			}
+			if n, err := tmpls.SweepOrphans(bt.Context(), map[string]map[string]string{}, time.Now()); n != 0 || err != nil {
+				bt.Errorf("TemplateStore.SweepOrphans = (%d, %v), want (0, nil)", n, err)
+			}
+			if got, want := len(listNames(bt, client)), 4+len(extra); got != want {
+				bt.Errorf("remaining = %d (%v), want %d", got, listNames(bt, client), want)
 			}
 		})
 	})
@@ -875,6 +1120,13 @@ func TestSN8SnapstoreOrphanSweep(t *testing.T) {
 				mk(ObjectName("team", "bad-gc"), StateActive, "b6", "1", map[string]string{dataUID: "u", dataOrigin: OriginFork, dataGCWhenUnreferenced: "yes"}),
 				mk(ObjectName("team", "bad-count"), StateDeleting, "b7", "1", map[string]string{dataUID: "u", dataOrigin: OriginUser, dataDeletingSince: now.Format(time.RFC3339Nano), dataDeleteFailures: "-1"}),
 				mk("not-a-snapshot-name", StateActive, "b8", "1", map[string]string{dataUID: "u", dataOrigin: OriginUser}),
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: ObjectName("team", "empty-label"), Namespace: testNamespace,
+						UID: "b-empty", ResourceVersion: "1", CreationTimestamp: ts,
+						Labels: map[string]string{LabelAtespace: ""},
+					},
+				},
 				mk(ObjectName("team", "conflict"), StateActive, "b9", "1", nil),
 				mk(ObjectName("team", "no-meta"), StateActive, "", "", nil),
 			)
@@ -890,11 +1142,12 @@ func TestSN8SnapstoreOrphanSweep(t *testing.T) {
 				bt.Fatalf("inside grace = (%d, %v), want (0, nil)", n, err)
 			}
 			n, err := s.SweepOrphans(bt.Context(), tagsOf(nil), time.Minute, now.Add(time.Minute))
-			if n != 8 || err == nil {
-				bt.Fatalf("after grace = (%d, %v), want 8 deleted and report", n, err)
+			if n != 9 || err == nil {
+				bt.Fatalf("after grace = (%d, %v), want 9 deleted and report", n, err)
 			}
 			msg := err.Error()
-			if strings.Count(msg, "the sweep deleted it") != 8 ||
+			if strings.Count(msg, "the sweep deleted it") != 9 ||
+				!strings.Contains(msg, "empty-label") ||
 				!strings.Contains(msg, "written again") ||
 				!strings.Contains(msg, "lacks uid or resourceVersion") {
 				bt.Errorf("unexpected report:\n%s", msg)
@@ -904,6 +1157,90 @@ func TestSN8SnapstoreOrphanSweep(t *testing.T) {
 				ObjectName("team", "no-meta"),
 			}; !slices.Equal(got, want) {
 				bt.Errorf("remaining = %v, want %v", got, want)
+			}
+		})
+	})
+
+	t.Run("keeps_live_tag_with_empty_uid", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			old := time.Now().UTC().Add(-time.Hour)
+			oldTS := metav1.NewTime(old)
+			s, client := newTestStore(bt,
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: ObjectName("team", "empty-uid"), Namespace: testNamespace,
+						UID: "u-empty", ResourceVersion: "1", CreationTimestamp: oldTS,
+						Labels: map[string]string{LabelAtespace: "team", LabelState: StateDeleting},
+					},
+					Data: map[string]string{dataUID: "tag-e", dataOrigin: OriginUser, dataDeletingSince: old.Format(time.RFC3339Nano)},
+				},
+				&corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: ObjectName("team", "gone"), Namespace: testNamespace,
+						UID: "u-gone", ResourceVersion: "1", CreationTimestamp: oldTS,
+						Labels: map[string]string{LabelAtespace: "team", LabelState: StateActive},
+					},
+					Data: map[string]string{dataUID: "tag-gone", dataOrigin: OriginUser},
+				},
+			)
+			n, err := s.SweepOrphans(bt.Context(), tagsOf(map[string]map[string]string{
+				"team": {"empty-uid": ""},
+			}), time.Minute, time.Now())
+			if n != 1 || err == nil || !strings.Contains(err.Error(), "team/empty-uid has no uid") {
+				bt.Fatalf("SweepOrphans = (%d, %v), want 1 deleted and empty-uid error", n, err)
+			}
+			if got, want := listNames(bt, client), []string{ObjectName("team", "empty-uid")}; !slices.Equal(got, want) {
+				bt.Errorf("remaining = %v, want %v", got, want)
+			}
+		})
+	})
+
+	t.Run("stops_on_cancel_mid_loop", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			old := metav1.NewTime(time.Now().UTC().Add(-time.Hour))
+			seed := make([]runtime.Object, 0, 51)
+			for i := range 50 {
+				id := fmt.Sprintf("s-%02d", i)
+				seed = append(seed, &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: ObjectName("alpha", id), Namespace: testNamespace,
+						UID: types.UID("u-" + id), ResourceVersion: "1", CreationTimestamp: old,
+						Labels: map[string]string{LabelAtespace: "alpha", LabelState: StateActive},
+					},
+					Data: map[string]string{dataUID: "tag-" + id, dataOrigin: OriginUser},
+				})
+			}
+			seed = append(seed, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: ObjectName("beta", "s-00"), Namespace: testNamespace,
+					UID: "u-beta", ResourceVersion: "1", CreationTimestamp: old,
+					Labels: map[string]string{LabelAtespace: "beta", LabelState: StateActive},
+				},
+				Data: map[string]string{dataUID: "tag-beta", dataOrigin: OriginUser},
+			})
+			s, client := newTestStore(bt, seed...)
+			sweepCtx, cancelSweep := context.WithCancel(bt.Context())
+			defer cancelSweep()
+			var deleteCalls atomic.Int32
+			client.PrependReactor("delete", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+				if deleteCalls.Add(1) == 1 {
+					cancelSweep()
+				}
+				return false, nil, nil
+			})
+			var tagSpaces []string
+			n, err := s.SweepOrphans(sweepCtx, func(_ context.Context, atespace string) (map[string]string, error) {
+				tagSpaces = append(tagSpaces, atespace)
+				return nil, nil
+			}, time.Minute, time.Now())
+			if n != 1 || deleteCalls.Load() != 1 {
+				bt.Fatalf("deleted=%d deleteCalls=%d, want 1 and 1", n, deleteCalls.Load())
+			}
+			if !errors.Is(err, context.Canceled) || strings.Count(err.Error(), context.Canceled.Error()) != 1 {
+				bt.Fatalf("err = %v, want single context.Canceled", err)
+			}
+			if !slices.Equal(tagSpaces, []string{"alpha"}) {
+				bt.Errorf("tagSpaces = %v, want [alpha]", tagSpaces)
 			}
 		})
 	})

@@ -17,8 +17,12 @@ package apiservice_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"math"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,16 +41,18 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/util/flowcontrol"
 )
 
 const snapTestNS = "ate-env"
@@ -72,6 +78,7 @@ type snapSweepHookClient struct {
 	mu sync.Mutex
 
 	listActorsBySpace map[string]int
+	listActorsOrder   []string
 
 	onCreateActor        func(context.Context, *ateapipb.CreateActorRequest) (*ateapipb.Actor, error)
 	onDeleteActor        func(context.Context, *ateapipb.DeleteActorRequest) (*ateapipb.Actor, error)
@@ -80,6 +87,8 @@ type snapSweepHookClient struct {
 	onGetTag             func(context.Context, *ateapipb.GetTagRequest) (*ateapipb.Tag, error)
 	onListActors         func(context.Context, *ateapipb.ListActorsRequest) (*ateapipb.ListActorsResponse, error)
 	onDeleteTag          func(context.Context, *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error)
+	onGetActorTemplate   func(context.Context, *ateapipb.GetActorTemplateRequest) (*ateapipb.ActorTemplate, error)
+	onListActorTemplates func(context.Context, *ateapipb.ListActorTemplatesRequest) (*ateapipb.ListActorTemplatesResponse, error)
 }
 
 func (c *snapSweepHookClient) CreateActor(ctx context.Context, req *ateapipb.CreateActorRequest, opts ...grpc.CallOption) (*ateapipb.Actor, error) {
@@ -138,6 +147,7 @@ func (c *snapSweepHookClient) ListActors(ctx context.Context, req *ateapipb.List
 		c.listActorsBySpace = make(map[string]int)
 	}
 	c.listActorsBySpace[req.GetAtespace()]++
+	c.listActorsOrder = append(c.listActorsOrder, req.GetAtespace())
 	fn := c.onListActors
 	c.mu.Unlock()
 	if fn != nil {
@@ -156,10 +166,37 @@ func (c *snapSweepHookClient) DeleteTag(ctx context.Context, req *ateapipb.Delet
 	return c.ControlClient.DeleteTag(ctx, req, opts...)
 }
 
+func (c *snapSweepHookClient) GetActorTemplate(ctx context.Context, req *ateapipb.GetActorTemplateRequest, opts ...grpc.CallOption) (*ateapipb.ActorTemplate, error) {
+	c.mu.Lock()
+	fn := c.onGetActorTemplate
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	return c.ControlClient.GetActorTemplate(ctx, req, opts...)
+}
+
+func (c *snapSweepHookClient) ListActorTemplates(ctx context.Context, req *ateapipb.ListActorTemplatesRequest, opts ...grpc.CallOption) (*ateapipb.ListActorTemplatesResponse, error) {
+	c.mu.Lock()
+	fn := c.onListActorTemplates
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	return c.ControlClient.ListActorTemplates(ctx, req, opts...)
+}
+
 func (c *snapSweepHookClient) resetListCounts() {
 	c.mu.Lock()
 	c.listActorsBySpace = make(map[string]int)
+	c.listActorsOrder = nil
 	c.mu.Unlock()
+}
+
+func (c *snapSweepHookClient) listOrder() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.listActorsOrder)
 }
 
 func (c *snapSweepHookClient) listCount(atespace string) int {
@@ -190,20 +227,89 @@ func newSnapHarness(t *testing.T, objects ...runtime.Object) *snapHarness {
 	return &snapHarness{ctrl: ctrl, hook: hook, kube: kube, store: store, srv: srv}
 }
 
-// ctxCheckingMaps fails Create when ctx is already canceled or has no deadline,
-// verifying that detached writes use context.WithoutCancel with a timeout.
+// ctxCheckingMaps fails Create, Update, Delete, and single-name List calls when
+// ctx is already canceled or has no deadline, verifying bounded and detached
+// store contexts without touching the informer's label-selected List.
 type ctxCheckingMaps struct {
 	corev1client.ConfigMapInterface
 }
 
-func (m ctxCheckingMaps) Create(ctx context.Context, cm *corev1.ConfigMap, opts metav1.CreateOptions) (*corev1.ConfigMap, error) {
+func requireBoundedLiveCtx(ctx context.Context, op string) error {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	if _, ok := ctx.Deadline(); !ok {
-		return nil, errors.New("expected bounded deadline on Create")
+		return fmt.Errorf("expected bounded deadline on %s", op)
+	}
+	return nil
+}
+
+func (m ctxCheckingMaps) Create(ctx context.Context, cm *corev1.ConfigMap, opts metav1.CreateOptions) (*corev1.ConfigMap, error) {
+	if err := requireBoundedLiveCtx(ctx, "Create"); err != nil {
+		return nil, err
 	}
 	return m.ConfigMapInterface.Create(ctx, cm, opts)
+}
+
+func (m ctxCheckingMaps) Update(ctx context.Context, cm *corev1.ConfigMap, opts metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+	if err := requireBoundedLiveCtx(ctx, "Update"); err != nil {
+		return nil, err
+	}
+	return m.ConfigMapInterface.Update(ctx, cm, opts)
+}
+
+func (m ctxCheckingMaps) Delete(ctx context.Context, name string, opts metav1.DeleteOptions) error {
+	if err := requireBoundedLiveCtx(ctx, "Delete"); err != nil {
+		return err
+	}
+	return m.ConfigMapInterface.Delete(ctx, name, opts)
+}
+
+func (m ctxCheckingMaps) List(ctx context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error) {
+	if opts.FieldSelector != "" {
+		if err := requireBoundedLiveCtx(ctx, "List"); err != nil {
+			return nil, err
+		}
+	}
+	return m.ConfigMapInterface.List(ctx, opts)
+}
+
+// hookConfigMaps intercepts ConfigMapInterface calls outside fake.Clientset's
+// reactor lock so tests can block, cancel, or rate-limit cleanly in synctest.
+type hookConfigMaps struct {
+	corev1client.ConfigMapInterface
+	onCreate func(context.Context, *corev1.ConfigMap, metav1.CreateOptions) (*corev1.ConfigMap, error)
+	onUpdate func(context.Context, *corev1.ConfigMap, metav1.UpdateOptions) (*corev1.ConfigMap, error)
+	onDelete func(context.Context, string, metav1.DeleteOptions) error
+	onList   func(context.Context, metav1.ListOptions) (*corev1.ConfigMapList, error)
+}
+
+func (m *hookConfigMaps) Create(ctx context.Context, cm *corev1.ConfigMap, opts metav1.CreateOptions) (*corev1.ConfigMap, error) {
+	if m.onCreate != nil {
+		return m.onCreate(ctx, cm, opts)
+	}
+	return m.ConfigMapInterface.Create(ctx, cm, opts)
+}
+
+func (m *hookConfigMaps) Update(ctx context.Context, cm *corev1.ConfigMap, opts metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+	if m.onUpdate != nil {
+		return m.onUpdate(ctx, cm, opts)
+	}
+	return m.ConfigMapInterface.Update(ctx, cm, opts)
+}
+
+func (m *hookConfigMaps) Delete(ctx context.Context, name string, opts metav1.DeleteOptions) error {
+	if m.onDelete != nil {
+		return m.onDelete(ctx, name, opts)
+	}
+	return m.ConfigMapInterface.Delete(ctx, name, opts)
+}
+
+func (m *hookConfigMaps) List(ctx context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error) {
+	if m.onList != nil {
+		return m.onList(ctx, opts)
+	}
+	return m.ConfigMapInterface.List(ctx, opts)
 }
 
 func runSnapStore(t *testing.T, kube *fake.Clientset) *snapstore.Store {
@@ -437,8 +543,12 @@ func TestSN7ForkTagGCWaitsWhileCopyBorrows(t *testing.T) {
 		tagName := resp.GetSourceTag()
 
 		time.Sleep(apiservice.DefaultSnapshotDeleteGrace + time.Second)
+		h.kube.ClearActions()
 		if n, err := h.srv.SweepSnapshots(ctx, time.Now()); n != 0 || err != nil || h.ctrl.TagDeletes() != 0 {
 			bt.Fatalf("sweep with 2 borrowers = (%d, %v, deletes=%d), want kept", n, err, h.ctrl.TagDeletes())
+		}
+		if actions := h.kube.Actions(); len(actions) != 0 {
+			bt.Fatalf("sweep of borrowed tag made %d Kubernetes calls, want 0: %v", len(actions), actions)
 		}
 
 		// Delete c-1 and locally suspend c-0 (upload still PENDING).
@@ -740,6 +850,117 @@ func TestSN7ForkTagGCCoalesced(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("merges_metadata_into_existing_deleting_and_failed_records", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newSnapHarness(bt)
+			ctx := bt.Context()
+			raw := h.ctrl.Client()
+			if _, err := h.srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "src"}); err != nil {
+				bt.Fatal(err)
+			}
+
+			// Early coalesced caller A calls DeleteSnapshot(force=false) on the
+			// shared fork-* tag before sibling B finishes. Sibling B merges
+			// gc_when_unreferenced and template_name while keeping tManual.
+			releaseTag := make(chan struct{})
+			releaseB := make(chan struct{})
+			h.hook.onCreateTag = func(tctx context.Context, req *ateapipb.CreateTagRequest) (*ateapipb.Tag, error) {
+				<-releaseTag
+				return raw.CreateTag(tctx, req)
+			}
+			h.hook.onCreateActor = func(actx context.Context, req *ateapipb.CreateActorRequest) (*ateapipb.Actor, error) {
+				if req.GetActor().GetMetadata().GetName() == "b-0" {
+					<-releaseB
+				}
+				return raw.CreateActor(actx, req)
+			}
+			chA := make(chan *ateenvv1alpha.ForkEnvironmentResponse, 1)
+			errB := make(chan error, 1)
+			go func() {
+				r, err := h.srv.ForkEnvironment(ctx, &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: []string{"a-0"}})
+				if err != nil {
+					bt.Errorf("caller A: %v", err)
+				}
+				chA <- r
+			}()
+			go func() {
+				_, err := h.srv.ForkEnvironment(ctx, &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: []string{"b-0"}})
+				errB <- err
+			}()
+			synctest.Wait()
+			close(releaseTag)
+			synctest.Wait()
+
+			tagName := (<-chA).GetSourceTag()
+			tManual := time.Now().UTC()
+			if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: tagName}); err != nil {
+				bt.Fatalf("manual DeleteSnapshot: %v", err)
+			}
+			synctest.Wait()
+			time.Sleep(10 * time.Second)
+			close(releaseB)
+			synctest.Wait()
+			if err := <-errB; err != nil {
+				bt.Fatalf("caller B: %v", err)
+			}
+			rec, ok, err := h.store.Get(snapTestNS, tagName)
+			if err != nil || !ok || !rec.GCWhenUnreferenced || rec.TemplateName != apiservice.DefaultTemplate || !rec.DeletingSince.Equal(tManual) {
+				bt.Fatalf("merged deleting record = (%+v, %v, %v), want gc=true tmpl=%q deleting_since=%v",
+					rec, ok, err, apiservice.DefaultTemplate, tManual)
+			}
+
+			// Also verify merging into an existing failed record (resets state
+			// and fills empty TemplateName) and an active record with a preset
+			// TemplateName (keeps the preset name).
+			for _, tc := range []struct {
+				copyID     string
+				failed     bool
+				presetTmpl string
+				wantTmpl   string
+			}{
+				{"m-failed", true, "", apiservice.DefaultTemplate},
+				{"m-active", false, "preset-tmpl", "preset-tmpl"},
+			} {
+				h.hook.onCreateTag = func(tctx context.Context, req *ateapipb.CreateTagRequest) (*ateapipb.Tag, error) {
+					tag, err := raw.CreateTag(tctx, req)
+					if err != nil {
+						return nil, err
+					}
+					seed := snapstore.Record{
+						Atespace:     snapTestNS,
+						ID:           tag.GetMetadata().GetName(),
+						UID:          tag.GetMetadata().GetUid(),
+						Origin:       snapstore.OriginFork,
+						TemplateName: tc.presetTmpl,
+					}
+					if tc.failed {
+						seed.DeletingSince = time.Now().UTC().Add(-time.Hour)
+						seed.DeleteFailures = 5
+						seed.LastDeleteFailure = time.Now().UTC().Add(-time.Minute)
+						seed.DeleteFailed = true
+					}
+					if putErr := h.store.Put(tctx, seed); putErr != nil {
+						return nil, putErr
+					}
+					return tag, nil
+				}
+				h.hook.onCreateActor = nil
+				forkAt := time.Now().UTC()
+				resp, err := h.srv.ForkEnvironment(ctx, &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: []string{tc.copyID}})
+				if err != nil {
+					bt.Fatalf("fork %s: %v", tc.copyID, err)
+				}
+				synctest.Wait()
+				got, ok, err := h.store.Get(snapTestNS, resp.GetSourceTag())
+				if err != nil || !ok || !got.GCWhenUnreferenced || got.TemplateName != tc.wantTmpl ||
+					got.DeleteFailed || got.DeleteFailures != 0 || !got.DeletingSince.Equal(forkAt) {
+					bt.Fatalf("%s record = (%+v, %v, %v), want gc=true tmpl=%q fresh deleting at %v",
+						tc.copyID, got, ok, err, tc.wantTmpl, forkAt)
+				}
+			}
+		})
+	})
 }
 
 // TestSN16DeleteSnapshotDeferredGCWaitsForGraceAndBorrowers checks SN-16:
@@ -1015,15 +1236,17 @@ func TestSN16DeleteSnapshotForceDeletesWithUIDAndRemovesRecord(t *testing.T) {
 			bt.Fatal("expected late informer to lack s1")
 		}
 
-		// Failed DeleteTag leaves the ConfigMap untouched.
-		hook.onDeleteTag = func(context.Context, *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
-			return nil, status.Error(codes.Unavailable, "down")
-		}
-		if _, err := srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "s1", Force: true}); status.Code(err) != codes.Unavailable {
-			bt.Fatalf("force delete on failed DeleteTag = %v, want Unavailable", err)
-		}
-		if trackerCM(kube, snapstore.ObjectName(snapTestNS, "s1")) == nil {
-			bt.Fatal("ConfigMap removed when DeleteTag failed")
+		// Failed DeleteTag (including NotFound and Aborted) leaves the ConfigMap untouched.
+		for _, code := range []codes.Code{codes.Unavailable, codes.NotFound, codes.Aborted} {
+			hook.onDeleteTag = func(context.Context, *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+				return nil, status.Error(code, "injected")
+			}
+			if _, err := srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "s1", Force: true}); status.Code(err) != code {
+				bt.Fatalf("force delete on %v = %v, want %v", code, err, code)
+			}
+			if trackerCM(kube, snapstore.ObjectName(snapTestNS, "s1")) == nil {
+				bt.Fatalf("ConfigMap removed when DeleteTag returned %v", code)
+			}
 		}
 
 		// Successful force=true skips ListActors, deletes tag BEFORE ConfigMap, and removes ConfigMap.
@@ -1137,6 +1360,35 @@ func TestSN16DeleteSnapshotForceDeletesWithUIDAndRemovesRecord(t *testing.T) {
 			bt.Fatalf("want unreadable s5 record kept and logged; logs=%q", logs.String())
 		}
 
+		// Unlabeled foreign ConfigMap stays in place with an accurate log line,
+		// and SweepOrphans leaves it untouched.
+		ctrl.AddTag(makeTag(snapTestNS, "s6", "uid-6", "src", "tmpl-uid-1", completed, "gs://b/s6"))
+		foreignCM := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: snapstore.ObjectName(snapTestNS, "s6"), Namespace: snapTestNS,
+				UID: "foreign-6", ResourceVersion: "1", CreationTimestamp: metav1.NewTime(time.Now().Add(-time.Hour)),
+			},
+			Data: map[string]string{"owner": "other"},
+		}
+		if err := kube.Tracker().Add(foreignCM); err != nil {
+			bt.Fatal(err)
+		}
+		events.Add(foreignCM.DeepCopy())
+		synctest.Wait()
+		if _, err := srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "s6", Force: true}); err != nil {
+			bt.Fatalf("force delete s6: %v", err)
+		}
+		wantLog := "DeleteSnapshot ate-env/s6: snapshot store record is unreadable and stays in place; the orphan sweep removes only labeled snapshot objects"
+		if !strings.Contains(logs.String(), wantLog) {
+			bt.Fatalf("logs missing %q:\n%s", wantLog, logs.String())
+		}
+		if n, err := store.SweepOrphans(ctx, srv.TagUIDs, envstore.OrphanGrace, time.Now()); n != 0 || err != nil {
+			bt.Fatalf("SweepOrphans on unlabeled foreign = (%d, %v), want (0, nil)", n, err)
+		}
+		if trackerCM(kube, snapstore.ObjectName(snapTestNS, "s6")) == nil {
+			bt.Fatal("unlabeled foreign s6 ConfigMap was removed")
+		}
+
 		// Golden, published, and empty-UID remain rejected with force=true.
 		assertNoGetOrPatch(bt, kube)
 		ctrl.AddTag(makeTag(snapTestNS, "tmpl-uid-1", "uid-g", "tmpl-uid-1", "tmpl-uid-1", completed, "gs://b/g"))
@@ -1186,7 +1438,7 @@ func TestSN16SnapshotSweepRereadsAPIServerAndHandlesStaleUID(t *testing.T) {
 
 			const completed = ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
 			t0 := time.Now().UTC()
-			for _, id := range []string{"removed", "moved", "failed"} {
+			for _, id := range []string{"removed", "moved", "failed", "newer-uid"} {
 				ctrl.AddTag(makeTag(snapTestNS, id, "uid-"+id, "src", "tmpl-uid-1", completed, "gs://b/"+id))
 				if _, err := srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: id}); err != nil {
 					bt.Fatal(err)
@@ -1213,13 +1465,26 @@ func TestSN16SnapshotSweepRereadsAPIServerAndHandlesStaleUID(t *testing.T) {
 			if err := store.Update(ctx, failNext, failRec); err != nil {
 				bt.Fatal(err)
 			}
+			newerRec, _, _ := store.Get(snapTestNS, "newer-uid")
+			if err := store.Replace(ctx, snapstore.Record{
+				Atespace: snapTestNS, ID: "newer-uid", UID: "uid-newer-2",
+				Origin: snapstore.OriginUser, DeletingSince: t0,
+			}, newerRec); err != nil {
+				bt.Fatal(err)
+			}
 
+			// GetTag sees 4 live eligible tags, so ListActors runs once; the
+			// post-ListActors API-server Read then skips all 4 without calling
+			// DeleteTag or removing the newer-UID ConfigMap.
 			time.Sleep(apiservice.DefaultSnapshotDeleteGrace)
 			if n, err := srv.SweepSnapshots(ctx, time.Now()); n != 0 || err != nil {
 				bt.Fatalf("sweep over late informer = (%d, %v), want (0, nil)", n, err)
 			}
-			if ctrl.TagDeletes() != 0 || hook.listCount(snapTestNS) != 0 {
-				bt.Fatalf("late informer triggered deletes=%d lists=%d", ctrl.TagDeletes(), hook.listCount(snapTestNS))
+			if ctrl.TagDeletes() != 0 || hook.listCount(snapTestNS) != 1 {
+				bt.Fatalf("late informer triggered deletes=%d lists=%d, want 0/1", ctrl.TagDeletes(), hook.listCount(snapTestNS))
+			}
+			if cm := trackerCM(kube, snapstore.ObjectName(snapTestNS, "newer-uid")); cm == nil || cm.Data["uid"] != "uid-newer-2" {
+				bt.Fatalf("newer-uid ConfigMap disturbed: %v", cm)
 			}
 
 			// Repeat DeleteSnapshot(force=false) over the late informer reads the
@@ -1372,6 +1637,12 @@ func TestSN16SnapshotSweepRereadsAPIServerAndHandlesStaleUID(t *testing.T) {
 			if _, err := srv.SweepSnapshots(ctx, time.Now()); err == nil {
 				bt.Error("unsynced SweepSnapshots = nil, want error")
 			}
+			if _, err := srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "s1"}); err != nil {
+				bt.Errorf("unsynced DeleteSnapshot(force=false) = %v, want nil via Put", err)
+			}
+			if trackerCM(kube, snapstore.ObjectName(snapTestNS, "s1")) == nil {
+				bt.Error("unsynced DeleteSnapshot(force=false) did not write ConfigMap")
+			}
 
 			// Corrupt cached record: reads log and return READY; clones fail closed with Unavailable.
 			logs := captureStdLog(bt)
@@ -1487,16 +1758,9 @@ func TestSN16SnapshotDeleteStopsAfterFiveRefusals(t *testing.T) {
 			bt.Fatalf("metric before 5th refusal = %v, want 0", got)
 		}
 
-		// Serialize the 5th-try update race with a single-winner guard (fake
-		// clientset reactors run sequentially under its lock, and both replicas
-		// read the same rv before hitting releaseBoth).
-		var updates atomic.Int32
-		h.kube.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
-			if barrier.Load() && updates.Add(1) > 1 {
-				return true, nil, apierrors.NewConflict(configMaps, "ate-snap.ate-env.stuck", errors.New("lost race"))
-			}
-			return false, nil, nil
-		})
+		// Both replicas read the same resourceVersion before hitting
+		// releaseBoth; likeTheAPIServer rejects the second Update with Conflict
+		// (without masking a blind Read+Update retry).
 		barrier.Store(true)
 		tick := time.Now()
 		var wg sync.WaitGroup
@@ -1563,6 +1827,59 @@ func TestSN16SnapshotDeleteStopsAfterFiveRefusals(t *testing.T) {
 		}
 		if h.ctrl.Tag(snapTestNS, "stuck") != nil || trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "stuck")) != nil {
 			bt.Fatal("stuck tag or ConfigMap remained after reset and sweep")
+		}
+
+		// Operator-edited edge cases: delete_failures=math.MaxInt caps without
+		// overflowing to a negative count, and delete_failures=0 ignores a
+		// future delete_failure_time.
+		old := time.Now().UTC().Add(-2 * time.Minute)
+		h.ctrl.AddTag(makeTag(snapTestNS, "maxint", "uid-max", "src", "tmpl-uid-1", completed, "gs://b/max"))
+		h.ctrl.AddTag(makeTag(snapTestNS, "zero-future", "uid-zf", "src", "tmpl-uid-1", completed, "gs://b/zf"))
+		for _, cm := range []*corev1.ConfigMap{
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: snapstore.ObjectName(snapTestNS, "maxint"), Namespace: snapTestNS,
+					Labels: map[string]string{snapstore.LabelAtespace: snapTestNS, snapstore.LabelState: snapstore.StateDeleting},
+				},
+				Data: map[string]string{
+					"uid": "uid-max", "origin": "user",
+					"deleting_since":  old.Format(time.RFC3339Nano),
+					"delete_failures": strconv.Itoa(math.MaxInt),
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: snapstore.ObjectName(snapTestNS, "zero-future"), Namespace: snapTestNS,
+					Labels: map[string]string{snapstore.LabelAtespace: snapTestNS, snapstore.LabelState: snapstore.StateDeleting},
+				},
+				Data: map[string]string{
+					"uid": "uid-zf", "origin": "user",
+					"deleting_since":      old.Format(time.RFC3339Nano),
+					"delete_failures":     "0",
+					"delete_failure_time": "2099-01-01T00:00:00Z",
+				},
+			},
+		} {
+			if _, err := h.kube.CoreV1().ConfigMaps(snapTestNS).Create(ctx, cm, metav1.CreateOptions{}); err != nil {
+				bt.Fatal(err)
+			}
+		}
+		synctest.Wait()
+		replyCode.Store(int32(codes.FailedPrecondition))
+		edgeNow := time.Now().UTC()
+		n, err := h.srv.SweepSnapshots(ctx, edgeNow)
+		if n != 0 || err == nil || !strings.Contains(err.Error(), "zero-future") || strings.Contains(err.Error(), "maxint") {
+			bt.Fatalf("edge sweep = (%d, %v), want only zero-future try-1 error", n, err)
+		}
+		synctest.Wait()
+		if cm := trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "maxint")); cm.Labels[snapstore.LabelState] != snapstore.StateFailed || cm.Data["delete_failures"] != strconv.Itoa(math.MaxInt) {
+			bt.Fatalf("maxint cm = labels=%v data=%v, want failed at MaxInt", cm.Labels, cm.Data)
+		}
+		if got := snapshotFailedTotal(bt, metrics, snapTestNS); got != 2 {
+			bt.Fatalf("metric after maxint = %v, want 2", got)
+		}
+		if rec, ok, _ := h.store.Get(snapTestNS, "zero-future"); !ok || rec.DeleteFailures != 1 || !rec.LastDeleteFailure.Equal(edgeNow) || rec.DeleteFailed {
+			bt.Fatalf("zero-future rec = (%+v, %v), want 1 failure at %v", rec, ok, edgeNow)
 		}
 	})
 }
@@ -1731,6 +2048,1260 @@ func TestSN16SnapshotSweepGuardsPromotionPendingAndVersion(t *testing.T) {
 				if rec, ok, _ := h.store.Get(snapTestNS, id); !ok || rec.DeleteFailures != 0 {
 					bt.Errorf("%q record = (%+v, %v), want kept with 0 failures", id, rec, ok)
 				}
+			}
+
+			// Clone checks fail closed with Unavailable when an empty-UID tag
+			// hits a deleting or corrupt cached record, while allowing an
+			// empty-UID tag with no cached record.
+			h.ctrl.AddTag(makeTag(snapTestNS, "empty-uid-corrupt", "", "src", "tmpl-uid-1", completed, "gs://b/ec"))
+			h.ctrl.AddTag(makeTag(snapTestNS, "empty-uid-clean", "", "src", "tmpl-uid-1", completed, "gs://b/ok"))
+			if _, err := h.kube.CoreV1().ConfigMaps(snapTestNS).Create(ctx, &corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: snapstore.ObjectName(snapTestNS, "empty-uid-corrupt"), Namespace: snapTestNS,
+					Labels: map[string]string{snapstore.LabelAtespace: snapTestNS, snapstore.LabelState: snapstore.StateDeleting},
+				},
+				Data: map[string]string{"uid": "uid-ec", "origin": "user", "deleting_since": "bad"},
+			}, metav1.CreateOptions{}); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+			for _, id := range []string{"empty-uid", "empty-uid-corrupt"} {
+				if _, err := h.srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "c-" + id, SourceSnapshot: id}); status.Code(err) != codes.Unavailable {
+					bt.Errorf("CreateEnvironment(%q) = %v, want Unavailable", id, err)
+				}
+				if _, err := h.srv.ForkEnvironment(ctx, &ateenvv1alpha.ForkEnvironmentRequest{SourceSnapshot: id, Ids: []string{"f-" + id}}); status.Code(err) != codes.Unavailable {
+					bt.Errorf("ForkEnvironment(%q) = %v, want Unavailable", id, err)
+				}
+			}
+			if _, err := h.srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "c-clean", SourceSnapshot: "empty-uid-clean"}); err != nil {
+				bt.Errorf("CreateEnvironment(empty-uid-clean) = %v, want nil", err)
+			}
+
+			// Server.Sweep (including SweepOrphans past OrphanGrace) must keep
+			// both v0 and empty-uid tombstones.
+			h.srv.Sweep(ctx, time.Now())
+			synctest.Wait()
+			for _, id := range []string{"v0", "empty-uid"} {
+				if trackerCM(h.kube, snapstore.ObjectName(snapTestNS, id)) == nil {
+					bt.Errorf("Server.Sweep deleted %q tombstone", id)
+				}
+			}
+		})
+	})
+}
+
+const snapSweepTimeoutPrefix = "the snapshot sweep ran out of time"
+
+func runSnapStoreOn(t *testing.T, maps corev1client.ConfigMapInterface) *snapstore.Store {
+	t.Helper()
+	store := snapstore.New(maps, snapTestNS)
+	if err := store.Run(t.Context(), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Wait()
+	return store
+}
+
+// TestSN7ForkTagRecordDoesNotBlockPastDeadline checks SN-7: a stalled
+// ConfigMap.Create does not hold ForkEnvironment past the caller's deadline,
+// the detached write still completes or times out cleanly within 10 s, the
+// background pool caps at 64 concurrent writes, and Server.Close drains and
+// cancels stalled writes within 2 s.
+func TestSN7ForkTagRecordDoesNotBlockPastDeadline(t *testing.T) {
+	t.Run("returns_before_deadline_and_finishes_detached", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			logs := captureStdLog(bt)
+			h := newSnapHarness(bt)
+			ctx := bt.Context()
+			base := h.kube.CoreV1().ConfigMaps(snapTestNS)
+
+			var mode atomic.Int32 // 1: wait for release1, 2: stall until ctx.Done
+			release1 := make(chan struct{})
+			var active atomic.Int32
+			hm := &hookConfigMaps{
+				ConfigMapInterface: base,
+				onCreate: func(cctx context.Context, cm *corev1.ConfigMap, opts metav1.CreateOptions) (*corev1.ConfigMap, error) {
+					active.Add(1)
+					defer active.Add(-1)
+					if mode.Load() == 1 {
+						select {
+						case <-release1:
+							return base.Create(cctx, cm, opts)
+						case <-cctx.Done():
+							return nil, cctx.Err()
+						}
+					}
+					<-cctx.Done()
+					return nil, cctx.Err()
+				},
+			}
+			h.store = runSnapStoreOn(bt, hm)
+			h.srv.SnapshotStore = h.store
+
+			if _, err := h.srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "src"}); err != nil {
+				bt.Fatal(err)
+			}
+
+			// 2 s deadline: returns at 1 s (1 s margin before deadline), then
+			// the detached write completes when released at t=3s.
+			mode.Store(1)
+			callCtx, cancelCall := context.WithTimeout(ctx, 2*time.Second)
+			defer cancelCall()
+			t0 := time.Now()
+			resp, err := h.srv.ForkEnvironment(callCtx, &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: []string{"c-1"}})
+			elapsed := time.Since(t0)
+			if err != nil || len(resp.GetEnvironments()) != 1 || callCtx.Err() != nil {
+				bt.Fatalf("ForkEnvironment = (%v, %v), ctxErr=%v, want 1 copy before deadline", resp, err, callCtx.Err())
+			}
+			if elapsed != time.Second {
+				bt.Fatalf("elapsed = %s, want 1s (1s before 2s deadline)", elapsed)
+			}
+			if trackerCM(h.kube, snapstore.ObjectName(snapTestNS, resp.GetSourceTag())) != nil {
+				bt.Fatal("expected ConfigMap still pending while Create is stalled")
+			}
+			time.Sleep(2 * time.Second)
+			close(release1)
+			synctest.Wait()
+			if active.Load() != 0 {
+				bt.Fatalf("active detached writes = %d, want 0", active.Load())
+			}
+			if rec, ok, err := h.store.Get(snapTestNS, resp.GetSourceTag()); err != nil || !ok || !rec.GCWhenUnreferenced {
+				bt.Fatalf("detached record = (%+v, %v, %v), want recorded fork tag", rec, ok, err)
+			}
+
+			// 150 ms deadline (below 1 s margin): returns immediately and the
+			// stalled detached write times out at 10 s with a warning.
+			mode.Store(2)
+			shortCtx, cancelShort := context.WithTimeout(ctx, 150*time.Millisecond)
+			defer cancelShort()
+			t1 := time.Now()
+			resp2, err := h.srv.ForkEnvironment(shortCtx, &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: []string{"c-2"}})
+			if err != nil || len(resp2.GetEnvironments()) != 1 || shortCtx.Err() != nil || time.Since(t1) != 0 {
+				bt.Fatalf("short ForkEnvironment = (%v, %v), ctxErr=%v, elapsed=%s", resp2, err, shortCtx.Err(), time.Since(t1))
+			}
+			synctest.Wait()
+			if active.Load() != 1 {
+				bt.Fatalf("active = %d, want 1", active.Load())
+			}
+			time.Sleep(10 * time.Second)
+			synctest.Wait()
+			if active.Load() != 0 {
+				bt.Fatalf("active after 10s = %d, want 0", active.Load())
+			}
+			if !strings.Contains(logs.String(), resp2.GetSourceTag()) || !strings.Contains(logs.String(), "warning: recording fork tag") {
+				bt.Errorf("logs missing timeout warning for %q:\n%s", resp2.GetSourceTag(), logs.String())
+			}
+		})
+	})
+
+	t.Run("pool_cap_and_close_drain", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			logs := captureStdLog(bt)
+			h := newSnapHarness(bt)
+			ctx := bt.Context()
+			base := h.kube.CoreV1().ConfigMaps(snapTestNS)
+
+			var active, total atomic.Int32
+			hm := &hookConfigMaps{
+				ConfigMapInterface: base,
+				onCreate: func(cctx context.Context, _ *corev1.ConfigMap, _ metav1.CreateOptions) (*corev1.ConfigMap, error) {
+					total.Add(1)
+					active.Add(1)
+					defer active.Add(-1)
+					<-cctx.Done()
+					return nil, cctx.Err()
+				},
+			}
+			h.store = runSnapStoreOn(bt, hm)
+			h.srv.SnapshotStore = h.store
+
+			if _, err := h.srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "src"}); err != nil {
+				bt.Fatal(err)
+			}
+			for i := range 64 {
+				cctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+				_, err := h.srv.ForkEnvironment(cctx, &ateenvv1alpha.ForkEnvironmentRequest{
+					Id: "src", Ids: []string{fmt.Sprintf("p-%02d", i)},
+				})
+				cancel()
+				if err != nil {
+					bt.Fatalf("fork %d: %v", i, err)
+				}
+			}
+			synctest.Wait()
+			if active.Load() != 64 {
+				bt.Fatalf("active = %d, want 64", active.Load())
+			}
+
+			cctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+			extra, err := h.srv.ForkEnvironment(cctx, &ateenvv1alpha.ForkEnvironmentRequest{Id: "src", Ids: []string{"p-64"}})
+			cancel()
+			if err != nil || len(extra.GetEnvironments()) != 1 {
+				bt.Fatalf("65th fork = (%v, %v), want 1 copy", extra, err)
+			}
+			synctest.Wait()
+			if total.Load() != 64 {
+				bt.Fatalf("total Create calls = %d, want capped at 64", total.Load())
+			}
+			if !strings.Contains(logs.String(), "64 background record writes are busy") || !strings.Contains(logs.String(), extra.GetSourceTag()) {
+				bt.Errorf("logs missing busy warning for %q:\n%s", extra.GetSourceTag(), logs.String())
+			}
+
+			closeAt := time.Now()
+			h.srv.Close()
+			if elapsed := time.Since(closeAt); elapsed != 2*time.Second {
+				bt.Fatalf("Close elapsed = %s, want 2s drain timeout", elapsed)
+			}
+			if active.Load() != 0 {
+				bt.Fatalf("active after Close = %d, want 0", active.Load())
+			}
+		})
+	})
+}
+
+// TestSN16SnapshotSweepBacklogFairnessAndStalledRPC checks SN-16 forward
+// progress under a 1,650-tag backlog at 50 QPS / burst 100, atespace fairness
+// and rotation, resilience to a stalled GetTag, prepare-phase sub-deadlines,
+// and single-emission of the sweep timeout error.
+func TestSN16SnapshotSweepBacklogFairnessAndStalledRPC(t *testing.T) {
+	const completed = ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
+
+	t.Run("backlog_1650_at_50qps_and_zzz_ns", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			const count = 1650
+			old := time.Now().UTC().Add(-2 * time.Minute)
+			oldTS := metav1.NewTime(old)
+			oldStr := old.Format(time.RFC3339Nano)
+
+			ctrl := fakecontrol.New()
+			hook := &snapSweepHookClient{ControlClient: ctrl.Client()}
+			seed := make([]runtime.Object, 0, count+1)
+			addDue := func(space, id string) {
+				uid := "uid-" + space + "-" + id
+				ctrl.AddTag(makeTag(space, id, uid, "src", "tmpl-uid-1", completed, "gs://b/"+uid))
+				seed = append(seed, &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: snapstore.ObjectName(space, id), Namespace: snapTestNS,
+						UID: types.UID("cm-" + uid), ResourceVersion: "1", CreationTimestamp: oldTS,
+						Labels: map[string]string{snapstore.LabelAtespace: space, snapstore.LabelState: snapstore.StateDeleting},
+					},
+					Data: map[string]string{
+						"uid": uid, "origin": snapstore.OriginFork,
+						"gc_when_unreferenced": "true", "deleting_since": oldStr,
+					},
+				})
+			}
+			for i := range count {
+				addDue(snapTestNS, fmt.Sprintf("fork-%016d", i))
+			}
+			addDue("zzz-ns", "z1")
+
+			kube := fake.NewSimpleClientset(seed...)
+			likeTheAPIServer(kube)
+			base := kube.CoreV1().ConfigMaps(snapTestNS)
+			limiter := flowcontrol.NewTokenBucketRateLimiter(50, 100)
+			var limitOn atomic.Bool
+			hm := &hookConfigMaps{
+				ConfigMapInterface: base,
+				onList: func(lctx context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error) {
+					name, single := strings.CutPrefix(opts.FieldSelector, "metadata.name=")
+					if !single || !limitOn.Load() {
+						return base.List(lctx, opts)
+					}
+					if err := limiter.Wait(lctx); err != nil {
+						return nil, err
+					}
+					timer := time.NewTimer(5 * time.Millisecond)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+					case <-lctx.Done():
+						return nil, lctx.Err()
+					}
+					out := &corev1.ConfigMapList{}
+					if cm := trackerCM(kube, name); cm != nil {
+						out.Items = append(out.Items, *cm)
+					}
+					return out, nil
+				},
+				onDelete: func(dctx context.Context, name string, opts metav1.DeleteOptions) error {
+					if limitOn.Load() {
+						if err := limiter.Wait(dctx); err != nil {
+							return err
+						}
+					}
+					return base.Delete(dctx, name, opts)
+				},
+			}
+			store := runSnapStoreOn(bt, hm)
+			srv := apiservice.New(ate.NewControlClient(hook), "127.0.0.1:1", "")
+			srv.SnapshotStore = store
+			bt.Cleanup(srv.Close)
+
+			limitOn.Store(true)
+			sweepCtx, cancel := context.WithTimeout(bt.Context(), envstore.SweepInterval)
+			defer cancel()
+			n1, err1 := srv.SweepSnapshots(sweepCtx, time.Now())
+			synctest.Wait()
+			if n1 < 300 {
+				bt.Fatalf("tick 1 deleted = %d, want substantial progress (>= 300); err=%v", n1, err1)
+			}
+			if ctrl.Tag("zzz-ns", "z1") != nil || trackerCM(kube, snapstore.ObjectName("zzz-ns", "z1")) != nil {
+				bt.Fatal("zzz-ns/z1 was starved on tick 1")
+			}
+			if got := hook.listOrder(); !slices.Equal(got, []string{snapTestNS, "zzz-ns"}) {
+				bt.Fatalf("tick 1 ListActors order = %v, want [%s zzz-ns]", got, snapTestNS)
+			}
+			if err1 != nil && strings.Count(err1.Error(), snapSweepTimeoutPrefix) > 1 {
+				bt.Fatalf("timeoutMsgCount = %d, want <= 1", strings.Count(err1.Error(), snapSweepTimeoutPrefix))
+			}
+
+			// Tick 2 continues draining the remaining backlog.
+			hook.resetListCounts()
+			sweepCtx2, cancel2 := context.WithTimeout(bt.Context(), envstore.SweepInterval)
+			defer cancel2()
+			n2, _ := srv.SweepSnapshots(sweepCtx2, time.Now())
+			synctest.Wait()
+			if n2 < 500 {
+				bt.Fatalf("tick 2 deleted = %d, want >= 500", n2)
+			}
+			if hook.listCount(snapTestNS) != 1 || hook.listCount("zzz-ns") != 0 {
+				bt.Fatalf("tick 2 ListActors = (%d, %d), want (1, 0)", hook.listCount(snapTestNS), hook.listCount("zzz-ns"))
+			}
+		})
+	})
+
+	t.Run("one_stalled_get_tag", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newSnapHarness(bt)
+			ctx := bt.Context()
+			raw := h.ctrl.Client()
+			for i := range 10 {
+				id := fmt.Sprintf("s-%02d", i)
+				h.ctrl.AddTag(makeTag(snapTestNS, id, "uid-"+id, "src", "tmpl-uid-1", completed, "gs://b/"+id))
+				if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: id}); err != nil {
+					bt.Fatal(err)
+				}
+			}
+			h.ctrl.AddTag(makeTag("zzz-ns", "z1", "uid-z1", "src", "tmpl-uid-1", completed, "gs://b/z1"))
+			if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Atespace: "zzz-ns", Id: "z1"}); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+			time.Sleep(apiservice.DefaultSnapshotDeleteGrace)
+
+			h.hook.onGetTag = func(gctx context.Context, req *ateapipb.GetTagRequest) (*ateapipb.Tag, error) {
+				if req.GetTag().GetAtespace() == snapTestNS && req.GetTag().GetName() == "s-00" {
+					<-gctx.Done()
+					return nil, status.FromContextError(gctx.Err()).Err()
+				}
+				return raw.GetTag(gctx, req)
+			}
+			sweepCtx, cancel := context.WithTimeout(ctx, envstore.SweepInterval)
+			defer cancel()
+			n, err := h.srv.SweepSnapshots(sweepCtx, time.Now())
+			if n != 10 || err == nil || !strings.Contains(err.Error(), "s-00") {
+				bt.Fatalf("sweep = (%d, %v), want 10 deleted and s-00 error", n, err)
+			}
+			if h.ctrl.Tag(snapTestNS, "s-00") == nil || h.ctrl.Tag("zzz-ns", "z1") != nil {
+				bt.Fatalf("s-00=%v z1=%v, want s-00 kept and z1 deleted", h.ctrl.Tag(snapTestNS, "s-00"), h.ctrl.Tag("zzz-ns", "z1"))
+			}
+			if got := h.hook.listOrder(); !slices.Equal(got, []string{snapTestNS, "zzz-ns"}) {
+				bt.Fatalf("ListActors order = %v, want [%s zzz-ns]", got, snapTestNS)
+			}
+		})
+	})
+
+	t.Run("prepare_subdeadline_and_single_timeout_message", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			seed20 := func() (*snapHarness, context.Context) {
+				h := newSnapHarness(bt)
+				ctx := bt.Context()
+				for i := range 20 {
+					id := fmt.Sprintf("s-%02d", i)
+					h.ctrl.AddTag(makeTag(snapTestNS, id, "uid-"+id, "src", "tmpl-uid-1", completed, "gs://b/"+id))
+					if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: id}); err != nil {
+						bt.Fatal(err)
+					}
+				}
+				synctest.Wait()
+				time.Sleep(apiservice.DefaultSnapshotDeleteGrace)
+				return h, ctx
+			}
+
+			// 4 s deadline (2 s prepare sub-deadline): 1 fast tag succeeds and
+			// 16 workers stall, leaving 3 unreached. The ready tag still
+			// deletes and the timeout message appears once.
+			h1, ctx1 := seed20()
+			raw1 := h1.ctrl.Client()
+			var calls1 atomic.Int32
+			h1.hook.onGetTag = func(gctx context.Context, req *ateapipb.GetTagRequest) (*ateapipb.Tag, error) {
+				if calls1.Add(1) == 1 {
+					return raw1.GetTag(gctx, req)
+				}
+				<-gctx.Done()
+				return nil, status.FromContextError(gctx.Err()).Err()
+			}
+			sctx1, cancel1 := context.WithTimeout(ctx1, 4*time.Second)
+			defer cancel1()
+			n1, err1 := h1.srv.SweepSnapshots(sctx1, time.Now())
+			if n1 != 1 || err1 == nil || h1.hook.listCount(snapTestNS) != 1 {
+				bt.Fatalf("subdeadline sweep = (%d, %v, lists=%d), want 1 deleted and 1 list", n1, err1, h1.hook.listCount(snapTestNS))
+			}
+			if calls1.Load() >= 20 {
+				bt.Fatalf("GetTag calls = %d, want < 20 (stopped at prepare sub-deadline)", calls1.Load())
+			}
+			if got := strings.Count(err1.Error(), snapSweepTimeoutPrefix); got != 1 {
+				bt.Fatalf("timeoutMsgCount = %d, want 1; err:\n%s", got, err1)
+			}
+
+			// Cancel outer ctx while 16 workers stall and 1 tag is already
+			// eligible: both acquireSweepSlot and the post-prepare check fire,
+			// yet the timeout message appears once and ListActors is skipped.
+			h2, ctx2 := seed20()
+			raw2 := h2.ctrl.Client()
+			var calls2 atomic.Int32
+			h2.hook.onGetTag = func(gctx context.Context, req *ateapipb.GetTagRequest) (*ateapipb.Tag, error) {
+				if calls2.Add(1) == 1 {
+					return raw2.GetTag(gctx, req)
+				}
+				<-gctx.Done()
+				return nil, status.FromContextError(gctx.Err()).Err()
+			}
+			sctx2, cancel2 := context.WithCancel(ctx2)
+			defer cancel2()
+			type res struct {
+				n   int
+				err error
+			}
+			done := make(chan res, 1)
+			go func() {
+				n, err := h2.srv.SweepSnapshots(sctx2, time.Now())
+				done <- res{n, err}
+			}()
+			synctest.Wait()
+			if calls2.Load() != 17 {
+				bt.Fatalf("GetTag calls before cancel = %d, want 17", calls2.Load())
+			}
+			cancel2()
+			r2 := <-done
+			if r2.n != 0 || h2.hook.listCount(snapTestNS) != 0 || !errors.Is(r2.err, context.Canceled) {
+				bt.Fatalf("canceled sweep = (%d, %v, lists=%d), want (0, Canceled, 0)", r2.n, r2.err, h2.hook.listCount(snapTestNS))
+			}
+			if calls2.Load() >= 20 {
+				bt.Fatalf("GetTag calls after cancel = %d, want < 20", calls2.Load())
+			}
+			if got := strings.Count(r2.err.Error(), snapSweepTimeoutPrefix); got != 1 {
+				bt.Fatalf("timeoutMsgCount = %d, want 1; err:\n%s", got, r2.err)
+			}
+		})
+	})
+
+	t.Run("rotates_atespaces_across_ticks", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newSnapHarness(bt)
+			ctx := bt.Context()
+			for _, space := range []string{"aaa-ns", "zzz-ns"} {
+				seedSnapshotTemplate(h.ctrl, space, apiservice.DefaultTemplate, "tmpl-"+space)
+				h.ctrl.AddTag(makeTag(space, "s1", "uid-"+space, "src", "tmpl-"+space, completed, "gs://b/"+space))
+				if _, err := h.srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+					Atespace: space, Id: "borrower", SourceSnapshot: "s1",
+				}); err != nil {
+					bt.Fatal(err)
+				}
+				if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Atespace: space, Id: "s1"}); err != nil {
+					bt.Fatal(err)
+				}
+			}
+			synctest.Wait()
+			time.Sleep(apiservice.DefaultSnapshotDeleteGrace)
+
+			h.hook.resetListCounts()
+			if n, err := h.srv.SweepSnapshots(ctx, time.Now()); n != 0 || err != nil {
+				bt.Fatalf("tick 1 = (%d, %v)", n, err)
+			}
+			if got := h.hook.listOrder(); !slices.Equal(got, []string{"aaa-ns", "zzz-ns"}) {
+				bt.Fatalf("tick 1 order = %v, want [aaa-ns zzz-ns]", got)
+			}
+			h.hook.resetListCounts()
+			if n, err := h.srv.SweepSnapshots(ctx, time.Now()); n != 0 || err != nil {
+				bt.Fatalf("tick 2 = (%d, %v)", n, err)
+			}
+			if got := h.hook.listOrder(); !slices.Equal(got, []string{"zzz-ns", "aaa-ns"}) {
+				bt.Fatalf("tick 2 order = %v, want [zzz-ns aaa-ns]", got)
+			}
+		})
+	})
+}
+
+// TestSN16DeleteSnapshotWriteBoundsAndConflicts checks SN-16 store write
+// timeouts, DeletingSince refresh after a slow confirmDeletableTagUID,
+// conflict retry-then-succeed, 3-conflict Aborted, and Put ExistsError over a
+// late informer.
+func TestSN16DeleteSnapshotWriteBoundsAndConflicts(t *testing.T) {
+	const completed = ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
+
+	t.Run("stalled_create_and_slow_confirm", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newSnapHarness(bt)
+			ctx := bt.Context()
+			raw := h.ctrl.Client()
+			base := h.kube.CoreV1().ConfigMaps(snapTestNS)
+
+			var stallCreate atomic.Bool
+			var sawDeadline atomic.Bool
+			var sawBudget atomic.Int64
+			hm := &hookConfigMaps{
+				ConfigMapInterface: base,
+				onCreate: func(cctx context.Context, cm *corev1.ConfigMap, opts metav1.CreateOptions) (*corev1.ConfigMap, error) {
+					if stallCreate.Load() {
+						dl, ok := cctx.Deadline()
+						sawDeadline.Store(ok)
+						if ok {
+							sawBudget.Store(int64(time.Until(dl)))
+						}
+						<-cctx.Done()
+						return nil, cctx.Err()
+					}
+					return base.Create(cctx, cm, opts)
+				},
+			}
+			h.store = runSnapStoreOn(bt, hm)
+			h.srv.SnapshotStore = h.store
+
+			h.ctrl.AddTag(makeTag(snapTestNS, "stall", "uid-stall", "src", "tmpl-uid-1", completed, "gs://b/stall"))
+			stallCreate.Store(true)
+			t0 := time.Now()
+			_, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "stall"})
+			if status.Code(err) != codes.Unavailable || time.Since(t0) != 10*time.Second {
+				bt.Fatalf("stalled DeleteSnapshot = %v after %s, want Unavailable after 10s", err, time.Since(t0))
+			}
+			if !sawDeadline.Load() || time.Duration(sawBudget.Load()) != 10*time.Second {
+				bt.Fatalf("Create deadline = (%v, %s), want (true, 10s)", sawDeadline.Load(), time.Duration(sawBudget.Load()))
+			}
+			if h.ctrl.Tag(snapTestNS, "stall") == nil || trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "stall")) != nil {
+				bt.Fatal("stalled Create altered tag or wrote ConfigMap")
+			}
+
+			// Shorter caller deadline stays mapped to DeadlineExceeded.
+			shortCtx, cancelShort := context.WithTimeout(ctx, 2*time.Second)
+			defer cancelShort()
+			_, err = h.srv.DeleteSnapshot(shortCtx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "stall"})
+			if status.Code(err) != codes.DeadlineExceeded {
+				bt.Fatalf("short-deadline DeleteSnapshot = %v, want DeadlineExceeded", err)
+			}
+			stallCreate.Store(false)
+
+			// 65 s confirmDeletableTagUID delay refreshes deleting_since right
+			// before Replace so the full 60 s grace remains.
+			h.ctrl.AddTag(makeTag(snapTestNS, "slow", "uid-new", "src", "tmpl-uid-1", completed, "gs://b/slow"))
+			if err := h.store.Put(ctx, snapstore.Record{
+				Atespace: snapTestNS, ID: "slow", UID: "uid-old", Origin: snapstore.OriginUser,
+			}); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+			var getCalls int
+			h.hook.onGetTag = func(gctx context.Context, req *ateapipb.GetTagRequest) (*ateapipb.Tag, error) {
+				getCalls++
+				if getCalls == 2 {
+					time.Sleep(65 * time.Second)
+				}
+				return raw.GetTag(gctx, req)
+			}
+			start := time.Now().UTC()
+			if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "slow"}); err != nil {
+				bt.Fatalf("DeleteSnapshot(slow): %v", err)
+			}
+			h.hook.onGetTag = nil
+			synctest.Wait()
+			commitAt := start.Add(65 * time.Second)
+			rec, ok, err := h.store.Get(snapTestNS, "slow")
+			if err != nil || !ok || !rec.DeletingSince.Equal(commitAt) {
+				bt.Fatalf("slow record = (%+v, %v, %v), want deleting_since=%v", rec, ok, err, commitAt)
+			}
+			if n, err := h.srv.SweepSnapshots(ctx, time.Now()); n != 0 || err != nil {
+				bt.Fatalf("sweep at commit = (%d, %v), want (0, nil)", n, err)
+			}
+			time.Sleep(apiservice.DefaultSnapshotDeleteGrace - time.Second)
+			if n, err := h.srv.SweepSnapshots(ctx, time.Now()); n != 0 || err != nil {
+				bt.Fatalf("sweep at commit+59s = (%d, %v), want (0, nil)", n, err)
+			}
+			time.Sleep(time.Second)
+			if n, err := h.srv.SweepSnapshots(ctx, time.Now()); n != 1 || err != nil {
+				bt.Fatalf("sweep at commit+60s = (%d, %v), want (1, nil)", n, err)
+			}
+		})
+	})
+
+	t.Run("conflict_retry_and_aborted", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newSnapHarness(bt)
+			ctx := bt.Context()
+			base := h.kube.CoreV1().ConfigMaps(snapTestNS)
+
+			var conflictsLeft, updateCalls, rvSeq atomic.Int32
+			rvSeq.Store(100)
+			var injectAfterDelete atomic.Bool
+			hm := &hookConfigMaps{
+				ConfigMapInterface: base,
+				onUpdate: func(uctx context.Context, cm *corev1.ConfigMap, opts metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+					updateCalls.Add(1)
+					if conflictsLeft.Add(-1) >= 0 {
+						cur := trackerCM(h.kube, cm.Name)
+						cur.ResourceVersion = strconv.Itoa(int(rvSeq.Add(1)))
+						if err := h.kube.Tracker().Update(configMapsGVR, cur, snapTestNS); err != nil {
+							return nil, err
+						}
+					}
+					return base.Update(uctx, cm, opts)
+				},
+				onDelete: func(dctx context.Context, name string, opts metav1.DeleteOptions) error {
+					if err := base.Delete(dctx, name, opts); err != nil {
+						return err
+					}
+					if injectAfterDelete.CompareAndSwap(true, false) {
+						_, err := base.Create(dctx, &corev1.ConfigMap{
+							ObjectMeta: metav1.ObjectMeta{
+								Name: name, Namespace: snapTestNS,
+								Labels: map[string]string{snapstore.LabelAtespace: snapTestNS, snapstore.LabelState: snapstore.StateActive},
+							},
+							Data: map[string]string{"uid": "uid-rep", "origin": snapstore.OriginUser},
+						}, metav1.CreateOptions{})
+						return err
+					}
+					return nil
+				},
+			}
+			h.store = runSnapStoreOn(bt, hm)
+			h.srv.SnapshotStore = h.store
+
+			for _, id := range []string{"retry-ok", "abort-3"} {
+				h.ctrl.AddTag(makeTag(snapTestNS, id, "uid-"+id, "src", "tmpl-uid-1", completed, "gs://b/"+id))
+				if err := h.store.Put(ctx, snapstore.Record{
+					Atespace: snapTestNS, ID: id, UID: "uid-" + id, Origin: snapstore.OriginUser,
+				}); err != nil {
+					bt.Fatal(err)
+				}
+			}
+			h.ctrl.AddTag(makeTag(snapTestNS, "rep", "uid-rep", "src", "tmpl-uid-1", completed, "gs://b/rep"))
+			if err := h.store.Put(ctx, snapstore.Record{
+				Atespace: snapTestNS, ID: "rep", UID: "uid-old", Origin: snapstore.OriginUser,
+			}); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+
+			// 2 conflicts then 3rd Update succeeds.
+			conflictsLeft.Store(2)
+			updateCalls.Store(0)
+			if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "retry-ok"}); err != nil {
+				bt.Fatalf("retry-ok DeleteSnapshot = %v, want nil", err)
+			}
+			if updateCalls.Load() != 3 {
+				bt.Fatalf("retry-ok updates = %d, want 3", updateCalls.Load())
+			}
+			if cm := trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "retry-ok")); cm.Labels[snapstore.LabelState] != snapstore.StateDeleting {
+				bt.Fatalf("retry-ok state = %q, want deleting", cm.Labels[snapstore.LabelState])
+			}
+
+			// 3 consecutive conflicts return Aborted and leave the record active.
+			conflictsLeft.Store(3)
+			updateCalls.Store(0)
+			if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "abort-3"}); status.Code(err) != codes.Aborted {
+				bt.Fatalf("abort-3 DeleteSnapshot = %v, want Aborted", err)
+			}
+			if updateCalls.Load() != 3 {
+				bt.Fatalf("abort-3 updates = %d, want 3", updateCalls.Load())
+			}
+			if cm := trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "abort-3")); cm.Labels[snapstore.LabelState] != snapstore.StateActive {
+				bt.Fatalf("abort-3 state = %q, want active", cm.Labels[snapstore.LabelState])
+			}
+
+			// Replace hitting ExistsError between Delete and Create retries and succeeds.
+			conflictsLeft.Store(0)
+			injectAfterDelete.Store(true)
+			if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "rep"}); err != nil {
+				bt.Fatalf("rep DeleteSnapshot = %v, want nil", err)
+			}
+			if cm := trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "rep")); cm.Data["uid"] != "uid-rep" || cm.Labels[snapstore.LabelState] != snapstore.StateDeleting {
+				bt.Fatalf("rep cm = labels=%v data=%v, want deleting uid-rep", cm.Labels, cm.Data)
+			}
+		})
+	})
+
+	t.Run("put_exists_error_over_late_informer", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			ctrl := fakecontrol.New()
+			kube := fake.NewSimpleClientset()
+			likeTheAPIServer(kube)
+			events := watch.NewFakeWithChanSize(10, false)
+			kube.PrependWatchReactor("configmaps", func(k8stesting.Action) (bool, watch.Interface, error) {
+				return true, events, nil
+			})
+			store := runSnapStore(bt, kube)
+			srv := apiservice.New(ate.NewControlClient(ctrl.Client()), "127.0.0.1:1", "")
+			srv.SnapshotStore = store
+			bt.Cleanup(srv.Close)
+			ctx := bt.Context()
+
+			t0 := time.Now().UTC()
+			for _, id := range []string{"act", "del", "old"} {
+				ctrl.AddTag(makeTag(snapTestNS, id, "uid-"+id, "src", "tmpl-uid-1", completed, "gs://b/"+id))
+			}
+			for _, r := range []snapstore.Record{
+				{Atespace: snapTestNS, ID: "act", UID: "uid-act", Origin: snapstore.OriginUser},
+				{Atespace: snapTestNS, ID: "del", UID: "uid-del", Origin: snapstore.OriginUser, DeletingSince: t0},
+				{Atespace: snapTestNS, ID: "old", UID: "uid-prev", Origin: snapstore.OriginUser},
+			} {
+				if err := store.Put(ctx, r); err != nil {
+					bt.Fatal(err)
+				}
+			}
+			time.Sleep(10 * time.Second)
+			t1 := time.Now().UTC()
+			for _, id := range []string{"act", "del", "old"} {
+				if _, ok, _ := store.Get(snapTestNS, id); ok {
+					bt.Fatalf("expected late informer to miss %q", id)
+				}
+				if _, err := srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: id}); err != nil {
+					bt.Fatalf("DeleteSnapshot(%q): %v", id, err)
+				}
+			}
+			for _, tc := range []struct {
+				id     string
+				wantAt time.Time
+			}{
+				{"act", t1},
+				{"del", t0},
+				{"old", t1},
+			} {
+				rec, found, err := store.Read(ctx, snapTestNS, tc.id)
+				if err != nil || !found || rec.UID != "uid-"+tc.id || !rec.DeletingSince.Equal(tc.wantAt) {
+					bt.Errorf("%s = (%+v, %v, %v), want uid-%s at %v", tc.id, rec, found, err, tc.id, tc.wantAt)
+				}
+			}
+		})
+	})
+}
+
+// TestSN16CloneRechecksDeletingAfterSlowStep checks SN-16 re-checks after
+// useDirectTemplate in CreateEnvironment and after ListActorTemplates in
+// resolveReadySnapshot, including recreated tags with a different UID.
+func TestSN16CloneRechecksDeletingAfterSlowStep(t *testing.T) {
+	const completed = ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
+
+	t.Run("create_paused_in_use_direct_template", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newSnapHarness(bt)
+			ctx := bt.Context()
+			raw := h.ctrl.Client()
+			tstore := envstore.NewTemplateStore(h.kube.CoreV1().ConfigMaps(snapTestNS), snapTestNS)
+			if err := tstore.Run(ctx, 5*time.Second); err != nil {
+				bt.Fatal(err)
+			}
+			if _, err := tstore.Create(ctx, envstore.TemplateRecord{
+				Atespace: snapTestNS, Template: apiservice.DefaultTemplate,
+				UID: "tmpl-uid-1", LastUsed: time.Now().UTC(),
+			}); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+			h.srv.TemplateStore = tstore
+			h.srv.TemplateGCIdle = time.Hour
+			h.srv.TemplateGCFailedIdle = time.Hour
+
+			runCase := func(snapID string, mutate func(), want codes.Code) {
+				bt.Helper()
+				h.ctrl.AddTag(makeTag(snapTestNS, snapID, "uid-1", "src", "tmpl-uid-1", completed, "gs://b/"+snapID+"-1"))
+				entered := make(chan struct{}, 1)
+				release := make(chan struct{})
+				h.hook.onGetActorTemplate = func(gctx context.Context, req *ateapipb.GetActorTemplateRequest) (*ateapipb.ActorTemplate, error) {
+					entered <- struct{}{}
+					<-release
+					return raw.GetActorTemplate(gctx, req)
+				}
+				errCh := make(chan error, 1)
+				go func() {
+					_, err := h.srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+						Id: "c-" + snapID, SourceSnapshot: snapID,
+					})
+					errCh <- err
+				}()
+				<-entered
+				mutate()
+				synctest.Wait()
+				close(release)
+				err := <-errCh
+				h.hook.onGetActorTemplate = nil
+				if status.Code(err) != want {
+					bt.Fatalf("%s: CreateEnvironment = %v, want %v", snapID, err, want)
+				}
+				if want != codes.OK {
+					if _, gerr := h.srv.GetEnvironment(ctx, &ateenvv1alpha.GetEnvironmentRequest{Id: "c-" + snapID}); status.Code(gerr) != codes.NotFound {
+						bt.Fatalf("%s: actor unexpectedly created (GetEnvironment=%v)", snapID, gerr)
+					}
+				}
+			}
+
+			// Same-UID delete during useDirectTemplate.
+			runCase("same", func() {
+				if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "same"}); err != nil {
+					bt.Fatal(err)
+				}
+			}, codes.FailedPrecondition)
+
+			// Force-delete, recreate as uid-2, and mark uid-2 deleting.
+			runCase("recreated", func() {
+				if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "recreated", Force: true}); err != nil {
+					bt.Fatal(err)
+				}
+				h.ctrl.AddTag(makeTag(snapTestNS, "recreated", "uid-2", "src", "tmpl-uid-1", completed, "gs://b/recreated-2"))
+				if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "recreated"}); err != nil {
+					bt.Fatal(err)
+				}
+			}, codes.FailedPrecondition)
+
+			// Recreated deleting tombstone whose tag is then removed returns NotFound.
+			runCase("gone", func() {
+				if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "gone", Force: true}); err != nil {
+					bt.Fatal(err)
+				}
+				h.ctrl.AddTag(makeTag(snapTestNS, "gone", "uid-2", "src", "tmpl-uid-1", completed, "gs://b/gone-2"))
+				if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "gone"}); err != nil {
+					bt.Fatal(err)
+				}
+				if _, err := raw.DeleteTag(ctx, &ateapipb.DeleteTagRequest{Tag: &ateapipb.ObjectRef{Atespace: snapTestNS, Name: "gone"}}); err != nil {
+					bt.Fatal(err)
+				}
+			}, codes.NotFound)
+
+			// Replaced with a PUBLISHED tag returns NotFound.
+			runCase("promoted", func() {
+				if err := h.store.Put(ctx, snapstore.Record{
+					Atespace: snapTestNS, ID: "promoted", UID: "uid-2",
+					Origin: snapstore.OriginUser, DeletingSince: time.Now().UTC(),
+				}); err != nil {
+					bt.Fatal(err)
+				}
+				pub := makeTag(snapTestNS, "promoted", "uid-3", "src", "tmpl-uid-1", completed, "gs://b/promoted-3")
+				pub.Scope = ateapipb.TagScope_TAG_SCOPE_PUBLISHED
+				h.ctrl.AddTag(pub)
+			}, codes.NotFound)
+
+			// Stale-UID tombstone does not block a live READY uid-1.
+			runCase("stale", func() {
+				if err := h.store.Put(ctx, snapstore.Record{
+					Atespace: snapTestNS, ID: "stale", UID: "uid-old",
+					Origin: snapstore.OriginUser, DeletingSince: time.Now().UTC(),
+				}); err != nil {
+					bt.Fatal(err)
+				}
+			}, codes.OK)
+		})
+	})
+
+	t.Run("fork_paused_in_list_actor_templates", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newSnapHarness(bt)
+			ctx := bt.Context()
+			raw := h.ctrl.Client()
+			h.ctrl.AddTag(makeTag(snapTestNS, "s1", "uid-1", "src", "tmpl-uid-1", completed, "gs://b/s1"))
+
+			entered := make(chan struct{}, 1)
+			release := make(chan struct{})
+			h.hook.onListActorTemplates = func(lctx context.Context, req *ateapipb.ListActorTemplatesRequest) (*ateapipb.ListActorTemplatesResponse, error) {
+				entered <- struct{}{}
+				<-release
+				return raw.ListActorTemplates(lctx, req)
+			}
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := h.srv.ForkEnvironment(ctx, &ateenvv1alpha.ForkEnvironmentRequest{
+					SourceSnapshot: "s1", Ids: []string{"f-0"},
+				})
+				errCh <- err
+			}()
+			<-entered
+			if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "s1"}); err != nil {
+				bt.Fatal(err)
+			}
+			time.Sleep(65 * time.Second)
+			synctest.Wait()
+			close(release)
+			if err := <-errCh; status.Code(err) != codes.FailedPrecondition {
+				bt.Fatalf("ForkEnvironment = %v, want FailedPrecondition", err)
+			}
+			if _, err := h.srv.GetEnvironment(ctx, &ateenvv1alpha.GetEnvironmentRequest{Id: "f-0"}); status.Code(err) != codes.NotFound {
+				bt.Fatalf("copy f-0 unexpectedly created: %v", err)
+			}
+		})
+	})
+}
+
+// TestSN16ServerSweepAdvancesClockAcrossPhases checks SN-16 and EM-I when
+// Server.Sweep runs both Store and SnapshotStore: a 20 s SweepDeadlines
+// advances the timestamp seen by SweepSnapshots and deduplicates a second
+// replica's refusal at t0+20s, and recordSnapshotDeleteRefusal also clamps a
+// stale buffered tick up to the wall clock.
+func TestSN16ServerSweepAdvancesClockAcrossPhases(t *testing.T) {
+	synctest.Test(t, func(bt *testing.T) {
+		const completed = ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
+		h := newSnapHarness(bt)
+		ctx := bt.Context()
+		raw := h.ctrl.Client()
+
+		envStoreA := envstore.New(h.kube.CoreV1().ConfigMaps(snapTestNS), snapTestNS)
+		if err := envStoreA.Run(ctx, 5*time.Second); err != nil {
+			bt.Fatal(err)
+		}
+		h.srv.Store = envStoreA
+
+		replicaB := apiservice.New(ate.NewControlClient(h.hook), "127.0.0.1:1", "")
+		replicaB.SnapshotStore = runSnapStore(bt, h.kube)
+		bt.Cleanup(replicaB.Close)
+		synctest.Wait()
+
+		if _, err := h.srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+			Id: "exp", TimeToLive: durationpb.New(time.Minute),
+		}); err != nil {
+			bt.Fatal(err)
+		}
+		h.ctrl.AddTag(makeTag(snapTestNS, "stuck", "uid-stuck", "src", "tmpl-uid-1", completed, "gs://b/stuck"))
+		if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "stuck"}); err != nil {
+			bt.Fatal(err)
+		}
+		time.Sleep(10 * time.Second)
+		h.ctrl.AddTag(makeTag(snapTestNS, "mid", "uid-mid", "src", "tmpl-uid-1", completed, "gs://b/mid"))
+		if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "mid"}); err != nil {
+			bt.Fatal(err)
+		}
+		synctest.Wait()
+		time.Sleep(50 * time.Second)
+
+		h.hook.onDeleteActor = func(dctx context.Context, req *ateapipb.DeleteActorRequest) (*ateapipb.Actor, error) {
+			time.Sleep(20 * time.Second)
+			return raw.DeleteActor(dctx, req)
+		}
+		h.hook.onDeleteTag = func(dctx context.Context, req *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+			if req.GetTag().GetName() == "stuck" {
+				return nil, status.Error(codes.FailedPrecondition, "busy")
+			}
+			return raw.DeleteTag(dctx, req)
+		}
+
+		t0 := time.Now().UTC()
+		h.srv.Sweep(ctx, t0)
+		synctest.Wait()
+		t20 := t0.Add(20 * time.Second)
+		if !time.Now().UTC().Equal(t20) {
+			bt.Fatalf("now = %v, want %v", time.Now().UTC(), t20)
+		}
+		if _, err := h.srv.GetEnvironment(ctx, &ateenvv1alpha.GetEnvironmentRequest{Id: "exp"}); status.Code(err) != codes.NotFound {
+			bt.Fatalf("expired env still exists: %v", err)
+		}
+		if h.ctrl.Tag(snapTestNS, "mid") != nil {
+			bt.Fatal("mid snapshot (due at t0+10s) was not deleted after 20s SweepDeadlines")
+		}
+
+		replicaB.Sweep(ctx, time.Now())
+		synctest.Wait()
+		rec, ok, err := h.store.Get(snapTestNS, "stuck")
+		if err != nil || !ok || rec.DeleteFailures != 1 || !rec.LastDeleteFailure.Equal(t20) {
+			bt.Fatalf("stuck = (%+v, %v, %v), want DeleteFailures=1 at %v", rec, ok, err, t20)
+		}
+
+		// A stale buffered tick passed at t0+40s still records t0+40s and
+		// deduplicates an immediate sweep on replica B.
+		time.Sleep(20 * time.Second)
+		t40 := t0.Add(40 * time.Second)
+		if n, err := h.srv.SweepSnapshots(ctx, t0); n != 0 || err == nil {
+			bt.Fatalf("stale-tick sweep = (%d, %v), want (0, try-2 err)", n, err)
+		}
+		synctest.Wait()
+		if n, err := replicaB.SweepSnapshots(ctx, t40); n != 0 || err != nil {
+			bt.Fatalf("replica B dedup at t40 = (%d, %v), want (0, nil)", n, err)
+		}
+		if rec, ok, _ := h.store.Get(snapTestNS, "stuck"); !ok || rec.DeleteFailures != 2 || !rec.LastDeleteFailure.Equal(t40) {
+			bt.Fatalf("stuck at t40 = (%+v, %v), want DeleteFailures=2 at %v", rec, ok, t40)
+		}
+	})
+}
+
+// TestSN16SnapshotSweepCancellationAndDetachedCleanup checks SN-16 DeleteTag
+// NotFound cleanup, SweepSnapshots cancellation checks, refusal skipping on
+// canceled context, and context.WithoutCancel on detached store cleanup and
+// refusal updates.
+func TestSN16SnapshotSweepCancellationAndDetachedCleanup(t *testing.T) {
+	const completed = ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
+
+	t.Run("delete_tag_not_found_and_two_replica_race", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newSnapHarness(bt)
+			ctx := bt.Context()
+			raw := h.ctrl.Client()
+			other := apiservice.New(ate.NewControlClient(h.hook), "127.0.0.1:1", "")
+			other.SnapshotStore = runSnapStore(bt, h.kube)
+			bt.Cleanup(other.Close)
+
+			h.ctrl.AddTag(makeTag(snapTestNS, "race", "uid-race", "src", "tmpl-uid-1", completed, "gs://b/race"))
+			if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "race"}); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+			time.Sleep(apiservice.DefaultSnapshotDeleteGrace)
+
+			entered := make(chan struct{}, 2)
+			release := make(chan struct{})
+			h.hook.onDeleteTag = func(dctx context.Context, req *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+				entered <- struct{}{}
+				<-release
+				return raw.DeleteTag(dctx, req)
+			}
+			var wg sync.WaitGroup
+			counts := make([]int, 2)
+			errs := make([]error, 2)
+			tick := time.Now()
+			for i, srv := range []*apiservice.Server{h.srv, other} {
+				wg.Go(func() {
+					counts[i], errs[i] = srv.SweepSnapshots(ctx, tick)
+				})
+			}
+			<-entered
+			<-entered
+			close(release)
+			wg.Wait()
+			if counts[0]+counts[1] != 1 || errs[0] != nil || errs[1] != nil {
+				bt.Fatalf("race = counts=%v errs=%v, want sum=1 and [nil nil]", counts, errs)
+			}
+			if trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "race")) != nil {
+				bt.Fatal("race ConfigMap remained")
+			}
+
+			// Single-replica NotFound also deletes the ConfigMap and returns (0, nil).
+			h.ctrl.AddTag(makeTag(snapTestNS, "solo", "uid-solo", "src", "tmpl-uid-1", completed, "gs://b/solo"))
+			if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "solo"}); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+			time.Sleep(apiservice.DefaultSnapshotDeleteGrace)
+			h.hook.onDeleteTag = func(dctx context.Context, req *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+				if _, err := raw.DeleteTag(dctx, req); err != nil {
+					return nil, err
+				}
+				return nil, status.Error(codes.NotFound, "already deleted")
+			}
+			if n, err := h.srv.SweepSnapshots(ctx, time.Now()); n != 0 || err != nil {
+				bt.Fatalf("solo NotFound sweep = (%d, %v), want (0, nil)", n, err)
+			}
+			if trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "solo")) != nil {
+				bt.Fatal("solo ConfigMap remained after DeleteTag NotFound")
+			}
+		})
+	})
+
+	t.Run("detached_without_cancel_cleanup_and_refusal", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newSnapHarness(bt)
+			ctx := bt.Context()
+			raw := h.ctrl.Client()
+			checked := ctxCheckingMaps{h.kube.CoreV1().ConfigMaps(snapTestNS)}
+			var cancelOnUpdate atomic.Pointer[context.CancelFunc]
+			hm := &hookConfigMaps{
+				ConfigMapInterface: checked,
+				onUpdate: func(uctx context.Context, cm *corev1.ConfigMap, opts metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+					if fn := cancelOnUpdate.Load(); fn != nil {
+						(*fn)()
+					}
+					return checked.Update(uctx, cm, opts)
+				},
+			}
+			h.store = runSnapStoreOn(bt, hm)
+			h.srv.SnapshotStore = h.store
+
+			// Force delete removes the ConfigMap even when caller ctx cancels
+			// right as DeleteTag succeeds.
+			h.ctrl.AddTag(makeTag(snapTestNS, "f1", "uid-f1", "src", "tmpl-uid-1", completed, "gs://b/f1"))
+			if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "f1"}); err != nil {
+				bt.Fatal(err)
+			}
+			callCtx, cancelCall := context.WithCancel(ctx)
+			h.hook.onDeleteTag = func(dctx context.Context, req *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+				tag, err := raw.DeleteTag(dctx, req)
+				cancelCall()
+				return tag, err
+			}
+			if _, err := h.srv.DeleteSnapshot(callCtx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "f1", Force: true}); err != nil {
+				bt.Fatalf("force delete f1: %v", err)
+			}
+			if trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "f1")) != nil {
+				bt.Fatal("f1 ConfigMap remained when caller ctx canceled on DeleteTag")
+			}
+
+			// SweepSnapshots removes the ConfigMap even when sweep ctx cancels
+			// right as DeleteTag succeeds.
+			h.ctrl.AddTag(makeTag(snapTestNS, "d1", "uid-d1", "src", "tmpl-uid-1", completed, "gs://b/d1"))
+			if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "d1"}); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+			time.Sleep(apiservice.DefaultSnapshotDeleteGrace)
+			sweepCtx1, cancelSweep1 := context.WithCancel(ctx)
+			h.hook.onDeleteTag = func(dctx context.Context, req *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+				tag, err := raw.DeleteTag(dctx, req)
+				cancelSweep1()
+				return tag, err
+			}
+			if n, err := h.srv.SweepSnapshots(sweepCtx1, time.Now()); n != 1 || err != nil {
+				bt.Fatalf("sweep d1 = (%d, %v), want (1, nil)", n, err)
+			}
+			if trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "d1")) != nil {
+				bt.Fatal("d1 ConfigMap remained when sweep ctx canceled on DeleteTag")
+			}
+
+			// recordSnapshotDeleteRefusal finishes Update even when sweep ctx
+			// cancels during the Update call.
+			h.ctrl.AddTag(makeTag(snapTestNS, "r1", "uid-r1", "src", "tmpl-uid-1", completed, "gs://b/r1"))
+			if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "r1"}); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+			time.Sleep(apiservice.DefaultSnapshotDeleteGrace)
+			sweepCtx2, cancelSweep2 := context.WithCancel(ctx)
+			defer cancelSweep2()
+			cancelOnUpdate.Store(&cancelSweep2)
+			h.hook.onDeleteTag = func(context.Context, *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+				return nil, status.Error(codes.FailedPrecondition, "refused")
+			}
+			n, err := h.srv.SweepSnapshots(sweepCtx2, time.Now())
+			if n != 0 || err == nil || !strings.Contains(err.Error(), "try 1 of 5") {
+				bt.Fatalf("sweep r1 = (%d, %v), want counted try 1 of 5", n, err)
+			}
+			synctest.Wait()
+			if rec, ok, _ := h.store.Get(snapTestNS, "r1"); !ok || rec.DeleteFailures != 1 {
+				bt.Fatalf("r1 = (%+v, %v), want DeleteFailures=1", rec, ok)
+			}
+		})
+	})
+
+	t.Run("sweep_cancellation_points_and_refusal_skip", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newSnapHarness(bt)
+			ctx := bt.Context()
+			raw := h.ctrl.Client()
+			base := h.kube.CoreV1().ConfigMaps(snapTestNS)
+			var cancelOnRead atomic.Pointer[context.CancelFunc]
+			var updates atomic.Int32
+			hm := &hookConfigMaps{
+				ConfigMapInterface: base,
+				onList: func(lctx context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error) {
+					out, err := base.List(lctx, opts)
+					if opts.FieldSelector != "" {
+						if fn := cancelOnRead.Load(); fn != nil {
+							(*fn)()
+						}
+					}
+					return out, err
+				},
+				onUpdate: func(uctx context.Context, cm *corev1.ConfigMap, opts metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+					updates.Add(1)
+					return base.Update(uctx, cm, opts)
+				},
+			}
+			h.store = runSnapStoreOn(bt, hm)
+			h.srv.SnapshotStore = h.store
+
+			for _, space := range []string{"aaa-ns", "bbb-ns"} {
+				h.ctrl.AddTag(makeTag(space, "s1", "uid-"+space, "src", "tmpl-uid-1", completed, "gs://b/"+space))
+				if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Atespace: space, Id: "s1"}); err != nil {
+					bt.Fatal(err)
+				}
+			}
+			synctest.Wait()
+			time.Sleep(apiservice.DefaultSnapshotDeleteGrace)
+
+			// 1. Pre-canceled ctx touches nothing.
+			var getCalls atomic.Int32
+			h.hook.onGetTag = func(gctx context.Context, req *ateapipb.GetTagRequest) (*ateapipb.Tag, error) {
+				getCalls.Add(1)
+				return raw.GetTag(gctx, req)
+			}
+			preCtx, cancelPre := context.WithCancel(ctx)
+			cancelPre()
+			n, err := h.srv.SweepSnapshots(preCtx, time.Now())
+			if n != 0 || getCalls.Load() != 0 || len(h.hook.listOrder()) != 0 || !errors.Is(err, context.Canceled) ||
+				strings.Count(err.Error(), snapSweepTimeoutPrefix) != 1 {
+				bt.Fatalf("pre-canceled = (%d, %v, gets=%d, lists=%v)", n, err, getCalls.Load(), h.hook.listOrder())
+			}
+
+			// 2. Canceled during GetTag skips ListActors and bbb-ns.
+			getCtx, cancelGet := context.WithCancel(ctx)
+			getCalls.Store(0)
+			h.hook.onGetTag = func(gctx context.Context, req *ateapipb.GetTagRequest) (*ateapipb.Tag, error) {
+				getCalls.Add(1)
+				tag, err := raw.GetTag(gctx, req)
+				cancelGet()
+				return tag, err
+			}
+			n, err = h.srv.SweepSnapshots(getCtx, time.Now())
+			if n != 0 || getCalls.Load() != 1 || len(h.hook.listOrder()) != 0 || h.ctrl.TagDeletes() != 0 ||
+				!errors.Is(err, context.Canceled) || strings.Count(err.Error(), snapSweepTimeoutPrefix) != 1 {
+				bt.Fatalf("cancel-in-GetTag = (%d, %v, gets=%d, lists=%v)", n, err, getCalls.Load(), h.hook.listOrder())
+			}
+
+			// 3. Canceled during ListActors skips DeleteTag and the next atespace.
+			h.hook.onGetTag = nil
+			listCtx, cancelList := context.WithCancel(ctx)
+			h.hook.onListActors = func(lctx context.Context, req *ateapipb.ListActorsRequest) (*ateapipb.ListActorsResponse, error) {
+				resp, err := raw.ListActors(lctx, req)
+				cancelList()
+				return resp, err
+			}
+			n, err = h.srv.SweepSnapshots(listCtx, time.Now())
+			if n != 0 || len(h.hook.listOrder()) != 1 || h.ctrl.TagDeletes() != 0 ||
+				!errors.Is(err, context.Canceled) || strings.Count(err.Error(), snapSweepTimeoutPrefix) != 1 {
+				bt.Fatalf("cancel-in-ListActors = (%d, %v, lists=%v, deletes=%d)", n, err, h.hook.listOrder(), h.ctrl.TagDeletes())
+			}
+			h.hook.onListActors = nil
+
+			// 4. Canceled during GetTag or Read of a PUBLISHED tag skips
+			// recording a refusal.
+			for _, space := range []string{"aaa-ns", "bbb-ns"} {
+				if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Atespace: space, Id: "s1", Force: true}); err != nil {
+					bt.Fatal(err)
+				}
+			}
+			h.ctrl.AddTag(makeTag(snapTestNS, "pub", "uid-pub", "src", "tmpl-uid-1", completed, "gs://b/pub"))
+			if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "pub"}); err != nil {
+				bt.Fatal(err)
+			}
+			pub := makeTag(snapTestNS, "pub", "uid-pub", "src", "tmpl-uid-1", completed, "gs://b/pub")
+			pub.Scope = ateapipb.TagScope_TAG_SCOPE_PUBLISHED
+			h.ctrl.AddTag(pub)
+			synctest.Wait()
+			time.Sleep(apiservice.DefaultSnapshotDeleteGrace)
+
+			pubCtx1, cancelPub1 := context.WithCancel(ctx)
+			h.hook.onGetTag = func(gctx context.Context, req *ateapipb.GetTagRequest) (*ateapipb.Tag, error) {
+				tag, err := raw.GetTag(gctx, req)
+				cancelPub1()
+				return tag, err
+			}
+			n, err = h.srv.SweepSnapshots(pubCtx1, time.Now())
+			if n != 0 || err == nil || !strings.Contains(err.Error(), "refusing tag") || updates.Load() != 0 {
+				bt.Fatalf("pub cancel-in-GetTag = (%d, %v, updates=%d)", n, err, updates.Load())
+			}
+
+			h.hook.onGetTag = nil
+			pubCtx2, cancelPub2 := context.WithCancel(ctx)
+			defer cancelPub2()
+			cancelOnRead.Store(&cancelPub2)
+			n, err = h.srv.SweepSnapshots(pubCtx2, time.Now())
+			if n != 0 || err == nil || !strings.Contains(err.Error(), "refusing tag") || updates.Load() != 0 {
+				bt.Fatalf("pub cancel-in-Read = (%d, %v, updates=%d)", n, err, updates.Load())
+			}
+			if rec, ok, _ := h.store.Get(snapTestNS, "pub"); !ok || rec.DeleteFailures != 0 {
+				bt.Fatalf("pub record = (%+v, %v), want 0 failures", rec, ok)
 			}
 		})
 	})

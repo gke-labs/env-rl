@@ -344,25 +344,35 @@ func (s *Server) deleteObject(ctx context.Context, record envstore.Record) {
 // and nothing else: the deadline sweep reads no actor (the delete itself
 // tells), the orphan sweep lists the actors of each atespace that has an old
 // object, and the guard sweep lists ConfigMaps labeled LabelRecreateGuard.
-// Each has one interval of its own: a backlog in one phase, or a control plane
-// that does not answer, must not take the time of the phases after it, or stop
-// the sweeps after it.
+// Each has one interval of its own (5 x SweepInterval = 150 s worst case,
+// plus up to storeWriteTimeout per snapshot phase for detached record
+// cleanup): a backlog in one phase, or a control plane that does not answer,
+// must not take the time of the phases after it, or stop the sweeps after it.
+// Each phase advances now by elapsed wall time since Sweep started so later
+// phases do not observe a stale timestamp.
 func (s *Server) Sweep(ctx context.Context, now time.Time) {
+	started := s.wallNow()
+	phaseNow := func() time.Time {
+		if elapsed := s.wallNow().Sub(started); elapsed > 0 {
+			return now.Add(elapsed)
+		}
+		return now
+	}
 	if s.Store != nil {
 		deadlines, cancel := context.WithTimeout(ctx, envstore.SweepInterval)
-		deleted, err := s.SweepDeadlines(deadlines, now)
+		deleted, err := s.SweepDeadlines(deadlines, phaseNow())
 		cancel()
 		if deleted > 0 || err != nil {
 			log.Printf("environment store: the deadline sweep deleted %d environments, error: %v", deleted, err)
 		}
 		orphans, cancel := context.WithTimeout(ctx, envstore.SweepInterval)
-		deleted, err = s.Store.SweepOrphans(orphans, s.ActorUIDs, envstore.OrphanGrace, now)
+		deleted, err = s.Store.SweepOrphans(orphans, s.ActorUIDs, envstore.OrphanGrace, phaseNow())
 		cancel()
 		if deleted > 0 || err != nil {
 			log.Printf("environment store: the orphan sweep deleted %d objects, error: %v", deleted, err)
 		}
 		guards, cancel := context.WithTimeout(ctx, envstore.SweepInterval)
-		deleted, err = s.Store.SweepRecreateGuards(guards, failedTemplateRecreateAfter, now)
+		deleted, err = s.Store.SweepRecreateGuards(guards, failedTemplateRecreateAfter, phaseNow())
 		cancel()
 		if deleted > 0 || err != nil {
 			log.Printf("environment store: the recreate guard sweep deleted %d objects, error: %v", deleted, err)
@@ -370,13 +380,13 @@ func (s *Server) Sweep(ctx context.Context, now time.Time) {
 	}
 	if s.SnapshotStore != nil {
 		snapshots, cancel := context.WithTimeout(ctx, envstore.SweepInterval)
-		deleted, err := s.SweepSnapshots(snapshots, now)
+		deleted, err := s.SweepSnapshots(snapshots, phaseNow())
 		cancel()
 		if deleted > 0 || err != nil {
 			log.Printf("snapshot store: the delete sweep deleted %d snapshots, error: %v", deleted, err)
 		}
 		orphans, cancel := context.WithTimeout(ctx, envstore.SweepInterval)
-		deleted, err = s.SnapshotStore.SweepOrphans(orphans, s.TagUIDs, envstore.OrphanGrace, now)
+		deleted, err = s.SnapshotStore.SweepOrphans(orphans, s.TagUIDs, envstore.OrphanGrace, phaseNow())
 		cancel()
 		if deleted > 0 || err != nil {
 			log.Printf("snapshot store: the orphan sweep deleted %d objects, error: %v", deleted, err)

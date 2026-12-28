@@ -33,6 +33,7 @@ import (
 	"github.com/agent-substrate/env/internal/snapstore"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -212,16 +213,21 @@ func TestTG43FailedIdleMinimum(t *testing.T) {
 	}
 }
 
-// stallListMaps blocks List calls matching labelSelector until ctx ends, then
-// returns an empty list so client-go's reflector exits cleanly inside synctest
-// without triggering its global wall-clock-seeded error backoff.
+func selectsOnlyLabel(sel labels.Selector, key string) bool {
+	return sel != nil && !sel.Empty() && sel.Matches(labels.Set{key: "ate-env"})
+}
+
+// stallListMaps blocks List calls whose non-empty label selector matches
+// matchLabel until ctx ends, then returns an empty list so client-go's
+// reflector exits cleanly inside synctest without triggering its global
+// wall-clock-seeded error backoff.
 type stallListMaps struct {
 	corev1client.ConfigMapInterface
-	labelSelector string
+	matchLabel string
 }
 
 func (m stallListMaps) List(ctx context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error) {
-	if opts.LabelSelector == m.labelSelector {
+	if sel, err := labels.Parse(opts.LabelSelector); err == nil && selectsOnlyLabel(sel, m.matchLabel) {
 		<-ctx.Done()
 		return &corev1.ConfigMapList{}, nil
 	}
@@ -249,10 +255,10 @@ func TestStartEnvironmentStores(t *testing.T) {
 			for _, a := range k8s.Actions() {
 				if la, ok := a.(k8stesting.ListActionImpl); ok {
 					r := la.GetListRestrictions()
-					if r.Labels.String() == snapstore.LabelAtespace {
+					if selectsOnlyLabel(r.Labels, snapstore.LabelAtespace) {
 						sawSnap = true
 					}
-					if r.Labels.String() == envstore.LabelTemplateAtespace || strings.Contains(r.Fields.String(), envstore.TemplateEpochName) {
+					if selectsOnlyLabel(r.Labels, envstore.LabelTemplateAtespace) || strings.Contains(r.Fields.String(), envstore.TemplateEpochName) {
 						bt.Fatalf("unexpected template list with idle=0: %+v", r)
 					}
 				}
@@ -290,13 +296,13 @@ func TestStartEnvironmentStores(t *testing.T) {
 			var sawEnv, sawSnap, sawTmpl bool
 			for _, a := range k8s.Actions() {
 				if la, ok := a.(k8stesting.ListActionImpl); ok {
-					sel := la.GetListRestrictions().Labels.String()
+					sel := la.GetListRestrictions().Labels
 					switch {
-					case sel == envstore.LabelTemplateAtespace:
+					case selectsOnlyLabel(sel, envstore.LabelTemplateAtespace):
 						sawTmpl = true
-					case sel == snapstore.LabelAtespace:
+					case selectsOnlyLabel(sel, snapstore.LabelAtespace):
 						sawSnap = true
-					case strings.Contains(sel, envstore.LabelAtespace):
+					case selectsOnlyLabel(sel, envstore.LabelAtespace):
 						sawEnv = true
 					}
 				}
@@ -309,6 +315,8 @@ func TestStartEnvironmentStores(t *testing.T) {
 		})
 	})
 
+	// SN-8: a failed snapshot store sync leaves all stores unset and skips
+	// starting the template store.
 	t.Run("snapshot_store_run_failure_leaves_server_unset", func(t *testing.T) {
 		synctest.Test(t, func(bt *testing.T) {
 			ctx, cancel := context.WithCancel(bt.Context())
@@ -316,7 +324,7 @@ func TestStartEnvironmentStores(t *testing.T) {
 			k8s := fake.NewSimpleClientset()
 			maps := stallListMaps{
 				ConfigMapInterface: k8s.CoreV1().ConfigMaps("ate-env"),
-				labelSelector:      snapstore.LabelAtespace,
+				matchLabel:         snapstore.LabelAtespace,
 			}
 			ctrl := fakecontrol.New()
 			svc := apiservice.New(ate.NewControlClient(ctrl.Client()), "127.0.0.1:1", "")
@@ -329,7 +337,7 @@ func TestStartEnvironmentStores(t *testing.T) {
 					svc.Store, svc.SnapshotStore, svc.TemplateStore)
 			}
 			for _, a := range k8s.Actions() {
-				if la, ok := a.(k8stesting.ListActionImpl); ok && la.GetListRestrictions().Labels.String() == envstore.LabelTemplateAtespace {
+				if la, ok := a.(k8stesting.ListActionImpl); ok && selectsOnlyLabel(la.GetListRestrictions().Labels, envstore.LabelTemplateAtespace) {
 					bt.Fatal("template store started after snapshot store failed")
 				}
 			}

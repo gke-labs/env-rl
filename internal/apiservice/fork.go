@@ -343,8 +343,14 @@ func (p *forkPrep) release(ctx context.Context, s *Server, keepTag, recordTag, f
 // ephemeral fork-* tag finishes and at least one caller succeeded, the server
 // records the tag as deleting (origin=fork, gc_when_unreferenced=true) so
 // SweepSnapshots removes it after DefaultSnapshotDeleteGrace once no actor
-// borrows it (SN-7). A failed record write logs a warning and returns the
-// created copies without undoing them or deleting the tag.
+// borrows it (SN-7). The record write runs in a bounded pool of up to
+// forkRecordWorkers detached goroutines, each capped at storeWriteTimeout.
+// ForkEnvironment waits at most forkRecordWaitCap (stopping at least
+// forkRecordDeadlineMargin before the caller's deadline, or at once on
+// cancellation) and then returns while the write finishes in the background. A
+// failed or dropped record write (when all slots stay busy past the wait) logs
+// a warning and returns the created copies without undoing them or deleting the
+// tag.
 //
 // With id, each copy gets the rules of the source's egress policy, as read
 // once at the start of the call and written right after the copy's actor is
@@ -373,8 +379,9 @@ func (p *forkPrep) release(ctx context.Context, s *Server, keepTag, recordTag, f
 // scope other than TAG_SCOPE_ATESPACE). FailedPrecondition when
 // source_snapshot is pending or deleting, or its template UID matches no
 // template in atespace or matches a template with delete_time set. Unavailable
-// when source_snapshot is set and SnapshotStore has not synced or holds an
-// unreadable record for the snapshot.
+// when source_snapshot is set and SnapshotStore has not synced, holds an
+// unreadable record for the snapshot, or holds a deleting record while the tag
+// has no UID.
 // ResourceExhausted when too many concurrent calls wait on the same source.
 // Other control plane failures (a source that cannot be suspended, such as a
 // CRASHED one, or a copy whose id exists) are mapped by toGRPCError.

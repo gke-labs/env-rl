@@ -198,8 +198,8 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   `Server.TemplateGCIdle` is positive (`--template-gc-idle`, at least 1h, requiring
   `--environment-store=configmaps` / `Server.TemplateStore`, with `--template-gc-failed-idle`
   defaulting to 1h and at least 20m, and optional `--template-gc-dry-run`). `TemplateStore` shares
-  the environment store's `ConfigMapInterface` and rate limiter, runs a second informer selecting
-  `ate-env.dev/template-atespace` and stores the unlabeled `ate-env-template-gc` epoch, using only
+  the environment store's `ConfigMapInterface` and rate limiter, runs a separate informer selecting
+  `ate-env.dev/template-atespace` (excluding `ate-env.dev/snapshot-atespace`) and stores the unlabeled `ate-env-template-gc` epoch, using only
   `envstore.Verbs` (single-object reads list by `metadata.name`). `ensureImageTemplate`, tracked
   direct-name `CreateEnvironment` (`useDirectTemplate`), and each `WarmImage` round (after
   `slots.acquire`, releasing the read lock once every probe finishes `CreateActor`) check the record
@@ -266,11 +266,19 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   or `ate-env.dev/template-atespace`) without calling `ListActors` or `DeleteTag` synchronously.
   Coalesced `ForkEnvironment` callers (`forkPrep`, `AE-45`) write the ephemeral `fork-*` record only
   when the last `copyHolders` reference drops to zero (in `release` or `waitForForkPrep`'s cancel
-  branch) and at least one caller succeeded, on a detached context bounded by `storeWriteTimeout`.
+  branch) and at least one caller succeeded, in a bounded pool of up to 64 detached goroutines
+  (`forkRecordPool`, each capped at `storeWriteTimeout`, drained for up to 2 s in `Server.Close`).
+  `ForkEnvironment` waits at most 1 s (stopping at least 1 s before the caller's deadline, or at
+  once on cancellation) before returning the copies while the write continues.
   Writing earlier would let the sweeper delete a shared tag under a slow sibling after an early
-  caller deletes its copy. `SweepSnapshots` re-reads each due ConfigMap from the API server (`EM-F`)
-  and calls `GetTag` before calling `ListActors` once per atespace, skipping tags with empty UID or
-  non-positive version because `DeleteOptions.version` of 0 skips Substrate's version guard.
+  caller deletes its copy. `SweepSnapshots` rotates atespaces and shuffles candidates across ticks, splits a deadline across
+  remaining atespaces (2 s floor) with a half-share prepare sub-deadline and per-RPC timeouts (5 s
+  for `GetTag` and `Read`, 10 s for `DeleteTag`),
+  and calls `GetTag` before calling `ListActors` at
+  most once per atespace, skipping tags with empty UID or
+  non-positive version because `DeleteOptions.version` of 0 skips Substrate's version guard. It re-reads the ConfigMap from the
+  API server (`EM-F`) only for unborrowed candidates before `DeleteTag`, and before deleting a stale
+  record or counting a refusal, so borrowed tags send no Kubernetes reads.
   Reversing `GetTag` and `ListActors` would let a `PENDING` tag finalize and be cloned without
   failing `DeleteTag` with `Aborted`.
 

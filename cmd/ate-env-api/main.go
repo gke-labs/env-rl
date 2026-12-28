@@ -678,9 +678,9 @@ const shutdownDrainTimeout = 20 * time.Second
 // hijacked connection, such as a WebSocket through the port proxy: it stays
 // open during the wait and ends when the process exits.
 //
-// In main, ctx also stops the informers and sweeps of the environment store
-// and, when --template-gc-idle is set, the template store. A request that
-// drains reads caches of those stores that get no more updates.
+// In main, ctx also stops the informers and sweeps of the environment store,
+// the snapshot store, and, when --template-gc-idle is set, the template store.
+// A request that drains reads caches of those stores that get no more updates.
 //
 // serveAndDrain returns after the shutdown is complete, so main does not
 // exit while requests drain. A shutdown is not an error.
