@@ -521,8 +521,9 @@ The result is the same with the golden snapshot enabled and disabled. With `root
 
 - `ate-env get` does not show that the environment booted again: the status and the actor uid are
   the same.
-- `ate-env fork` suspends its source, so the source boots again too, and each copy starts with the
-  files of the root filesystem and no process.
+- `ate-env fork <id>` (and `ate-env snapshot create`) suspends its source, so the source boots again
+  too, and each copy starts with the files of the root filesystem and no process.
+  `ate-env fork --from-snapshot` reads the saved snapshot without suspending a source environment.
 - The liveness check of the clients reads the boot as a lost sandbox. `ate-env-guest` picks a new
   guest boot ID each time it starts, and `Env.is_alive()` (Python) and `Env.IsAlive` (Go) answer
   false when the guest boot ID differs from the first one that the `Env` object recorded (`AE-29` in
