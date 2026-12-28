@@ -357,7 +357,7 @@ func (s *Server) WarmImage(req *ateenvv1alpha.WarmImageRequest, stream grpc.Serv
 	if err != nil {
 		return err
 	}
-	templateName, tmpl, release, _, err := s.ensureImageTemplate(ctx, atespace, baseName, req.GetRootfsImage(), false)
+	templateName, tmpl, release, _, _, err := s.ensureImageTemplate(ctx, atespace, baseName, req.GetRootfsImage(), false)
 	if err != nil {
 		return err
 	}
@@ -444,7 +444,7 @@ func (s *Server) WarmImage(req *ateenvv1alpha.WarmImageRequest, stream grpc.Serv
 			capDeadline  time.Time
 		)
 		if gcOn {
-			roundName, roundTmpl, rel, checkedAt, err := s.ensureImageTemplate(ctx, atespace, baseName, req.GetRootfsImage(), true)
+			roundName, roundTmpl, rel, checkedAt, readerDL, err := s.ensureImageTemplate(ctx, atespace, baseName, req.GetRootfsImage(), true)
 			if err != nil {
 				slots.release(width)
 				return err
@@ -464,7 +464,7 @@ func (s *Server) WarmImage(req *ateenvv1alpha.WarmImageRequest, stream grpc.Serv
 				slots.release(width)
 				return status.Errorf(codes.Aborted, "the worker selector of template %q changed during WarmImage (from %q to %q); try again", roundName, key, got)
 			}
-			capDeadline = checkedAt.Add(templateUseCap)
+			capDeadline = earliestDeadline(checkedAt.Add(templateUseCap), readerDL)
 			if err := checkTemplateUseCap(ctx, roundName, capDeadline); err != nil {
 				rel()
 				slots.release(width)
@@ -472,6 +472,14 @@ func (s *Server) WarmImage(req *ateenvv1alpha.WarmImageRequest, stream grpc.Serv
 			}
 			templateName = roundName
 			roundRelease = rel
+		} else if s.Store != nil {
+			rel, readerDL, err := s.guardDirectFailedTemplate(ctx, atespace, templateName)
+			if err != nil {
+				slots.release(width)
+				return err
+			}
+			roundRelease = rel
+			capDeadline = readerDL
 		}
 		results := s.warmRound(ctx, atespace, templateName, req.GetWorkerSelector(), opts, round, width, capDeadline, roundRelease, send)
 		undeleted, uncertain := s.deleteWarmProbes(ctx, atespace, results)

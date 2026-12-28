@@ -752,8 +752,14 @@ func TestTG9NoSweepWritesNothing(t *testing.T) {
 			}
 			srv.RunTemplateGCSweep(context.Background())
 		}
-		if calls := maps.snapshot(); len(calls) != 0 {
-			bt.Fatalf("TemplateGCIdle=0 made K8s calls: %+v", calls)
+		for _, c := range maps.snapshot() {
+			// With srv.Store configured, AE-5 cross-replica recreate guards
+			// (ate-env-recreate.<atespace>.<name>) run on pending/failed
+			// derived templates independently of template GC (#26).
+			if strings.HasPrefix(c.name, "ate-env-recreate.") || strings.Contains(c.fieldSelector, "metadata.name=ate-env-recreate.") {
+				continue
+			}
+			bt.Fatalf("TemplateGCIdle=0 made template-GC K8s call: %+v", c)
 		}
 		if wrap.deleteTemplates != 0 {
 			bt.Fatalf("DeleteActorTemplate calls = %d, want 0", wrap.deleteTemplates)

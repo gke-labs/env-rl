@@ -359,6 +359,12 @@ func (s *Server) Sweep(ctx context.Context, now time.Time) {
 	if deleted > 0 || err != nil {
 		log.Printf("environment store: the orphan sweep deleted %d objects, error: %v", deleted, err)
 	}
+	guards, cancel := context.WithTimeout(ctx, envstore.SweepInterval)
+	deleted, err = s.Store.SweepRecreateGuards(guards, failedTemplateRecreateAfter, now)
+	cancel()
+	if deleted > 0 || err != nil {
+		log.Printf("environment store: the recreate guard sweep deleted %d objects, error: %v", deleted, err)
+	}
 }
 
 // SweepDeadlines deletes each environment whose deadline is at or before

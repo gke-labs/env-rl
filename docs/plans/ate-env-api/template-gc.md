@@ -55,10 +55,12 @@ except for `TG-8` (uses wait on and refuse a derived template with `delete_time`
   hex digits of its container image's digest (`templateOf`, `internal/reporter/convert.go:70-96`).
 - A template whose golden snapshot failed is deleted and created again, within one replica, on the
   next create that comes 10 minutes or more after the failure — or at once when the create names the
-  digest from another repository that has not already failed on this replica within 10 minutes — and
+  digest from another repository that has not already failed within 10 minutes — and
   finds no actor that the recreate harms (`AE-5`; `recreateDue`, `failedRepos`, and
-  `recreateFailedImageTemplate`, `internal/apiservice/templaterecover.go:121-283`; `templateUsers`,
-  `:299-315`). Across replicas this is a known gap (#26).
+  `recreateFailedImageTemplate`, `internal/apiservice/templaterecover.go`; `templateUsers`).
+  With `--environment-store=configmaps`, this is guarded across replicas via
+  `ate-env-recreate.<atespace>.<name>` ConfigMaps (#26); without `--environment-store=configmaps`,
+  cross-replica coordination remains a known gap.
 - `bench`'s direct mode derives templates itself, outside `ate-env-api`
   (`DirectSubstrateBackend.ensureImageTemplate`,
   `internal/benchmarking/swebench/backend_drivers.go:325-347`).
@@ -371,11 +373,12 @@ minutes in each create path; a create past the cap returns `DeadlineExceeded`.
 What this does not cover: actors made outside `ate-env-api` (`bench`'s direct mode, direct calls to
 Substrate), replicas that run without the sweep flags, and a `recreateFailedImageTemplate` race
 across replicas. Step 4 still finds actors made outside `ate-env-api` that exist, but one created
-between step 4 and step 7 can land on a deleted template. Similarly, when one replica starts
+between step 4 and step 7 can land on a deleted template. Similarly, without
+`--environment-store=configmaps`, when one replica starts
 `recreateFailedImageTemplate` for a different repository (#281) while another replica creates a
 `RUNNING` actor on the same template, and that recreate stops after `delete_time` is set, the sweep
-completes the delete with a `RUNNING` actor on the template; the cause is #26, and the sweep only
-completes a delete that Substrate cannot stop. A tag-deletion sequence
+completes the delete with a `RUNNING` actor on the template (with `--environment-store=configmaps`,
+#26's cross-replica guard prevents that race). A tag-deletion sequence
 (`actor -> tag -> delete src -> ListActors -> actor2 -> delete tag -> second ListTags`) can also
 hide both the source actor and the tag from step 4. Today `ate-env-api` exposes no `DeleteTag` RPC,
 so only a direct Substrate `DeleteTag` call can reach that window; future
@@ -558,12 +561,12 @@ The threat model's gap 9 and the "Template growth" row of "On-demand rootfs imag
 
 ## Overlaps with the fleet lifecycle plans
 
-| Plan                                                                     | Overlap                                                                                                                                                                                                                                                          |
-| ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [time-to-live.md](../fleet-sdk/time-to-live.md) (#145; FL-36 to FL-52)   | Its out-of-scope bullet on leftovers of a missing image is `TG-G` here. A fleet's renewal keeps environments and thus their templates in use only while an actor exists (warm pools hold current and next batch only); set `D` longer than the gap between uses. |
-| [reap-by-label.md](../fleet-sdk/reap-by-label.md) (#148; FL-59 to FL-79) | A reap deletes a run's environments and leaves the templates. This sweep collects those templates one idle period later. Neither deletes what the other owns.                                                                                                    |
-| [environment-metadata.md](./environment-metadata.md) (EM-1 to EM-16)     | The store, its Role, EM-F (read the API server before a delete) and EM-I (stop after 5 refusals) are reused. Template records use their own label, so EM-7's orphan sweep never sees them.                                                                       |
-| #26 (`AE-5` across replicas)                                             | The record and its mark could guard the recreate across replicas too. That is a follow-up after pull request 4.                                                                                                                                                  |
+| Plan                                                                     | Overlap                                                                                                                                                                                                                                                                |
+| ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [time-to-live.md](../fleet-sdk/time-to-live.md) (#145; FL-36 to FL-52)   | Its out-of-scope bullet on leftovers of a missing image is `TG-G` here. A fleet's renewal keeps environments and thus their templates in use only while an actor exists (warm pools hold current and next batch only); set `D` longer than the gap between uses.       |
+| [reap-by-label.md](../fleet-sdk/reap-by-label.md) (#148; FL-59 to FL-79) | A reap deletes a run's environments and leaves the templates. This sweep collects those templates one idle period later. Neither deletes what the other owns.                                                                                                          |
+| [environment-metadata.md](./environment-metadata.md) (EM-1 to EM-16)     | The store, its Role, EM-F (read the API server before a delete) and EM-I (stop after 5 refusals) are reused. Template records use their own label, so EM-7's orphan sweep never sees them.                                                                             |
+| #26 (`AE-5` across replicas)                                             | With `--environment-store=configmaps`, `ate-env-recreate.<atespace>.<name>` ConfigMaps (labeled `ate-env.dev/recreate-guard=true`) guard failed-template recreates across replicas using `envstore.Verbs`; neither `Store`'s nor `TemplateStore`'s informer sees them. |
 
 ## Pull requests
 

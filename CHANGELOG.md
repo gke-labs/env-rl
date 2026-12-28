@@ -7,6 +7,18 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `ate-env-api`: when `--environment-store=configmaps` is enabled, failed derived-template
+  recreates (`AE-5`) now coordinate across replicas via a guard ConfigMap
+  (`ate-env-recreate.<atespace>.<name>`, labeled `ate-env.dev/recreate-guard=true`) using only
+  `envstore.Verbs` (no new RBAC and no extra AE-5 guard Kubernetes calls on templates with a stable
+  ready or disabled golden snapshot). Replicas share active in-flight reader guards across
+  `rootfs_image` creates, direct-name `CreateEnvironment`, and `WarmImage` on derived templates
+  whose golden snapshot is pending or failed, the recreate write lock (90 s TTL with a 60 s local
+  monotonic operation fence for 30 s inter-replica clock-skew tolerance; reader-table overflow at
+  256 entries or CAS contention after 8 attempts returns `Unavailable`), and the 10-minute
+  `failedRepos` backoff, and `Server.Sweep` deletes expired guard ConfigMaps so one replica cannot
+  delete a failed template under another replica's new `RUNNING` actor or alternate failing
+  repositories across replicas (Ref #26).
 - `ate-env-guest`, `clients/go`, `clients/python`: added `StartProcessRequest.wait_for_output_eof`
   (`ShellRequest.WaitForOutputEOF` in Go; `wait_for_output_eof` on `Env.start_process`,
   `Env.shell`, `SandboxHandle.exec`, and `SandboxHandle.exec_async` in Python) so callers can wait
