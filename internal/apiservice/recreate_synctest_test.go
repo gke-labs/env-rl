@@ -1143,9 +1143,14 @@ func TestAE5RecreateDeadlineBoundsAndUnlockedRelease(t *testing.T) {
 			}
 			var delayed atomic.Bool
 			h.maps.mu.Lock()
-			h.maps.onList = func(_ context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error, bool) {
-				if strings.Contains(opts.FieldSelector, "ate-env-recreate.") && !delayed.Swap(true) {
+			h.maps.onCreate = func(c context.Context, cm *corev1.ConfigMap) (*corev1.ConfigMap, error, bool) {
+				if strings.HasPrefix(cm.Name, "ate-env-recreate.") && !delayed.Swap(true) {
+					created, cerr := h.maps.ConfigMapInterface.Create(c, cm, metav1.CreateOptions{})
+					if cerr != nil {
+						bt.Fatal(cerr)
+					}
 					time.Sleep(150 * time.Millisecond)
+					return created, nil, true
 				}
 				return nil, nil, false
 			}
@@ -1155,9 +1160,10 @@ func TestAE5RecreateDeadlineBoundsAndUnlockedRelease(t *testing.T) {
 			shortDL := time.Now().Add(100 * time.Millisecond)
 			_, _, _, relW, err := h.srv.recreateFailedImageTemplate(context.Background(), lock, tg8Atespace, tg8Base, tg8Derived, tg8RootfsImage, shortDL, true, nil)
 			lock.mu.Unlock()
-			if relW != nil {
-				relW()
+			if relW == nil {
+				bt.Fatal("expected non-nil relW proving AcquireRecreateWriter succeeded before post-CAS deadline check")
 			}
+			relW()
 			if status.Code(err) != codes.Unavailable || listActorsCalled.Load() {
 				bt.Fatalf("CAS at deleteDeadline: err=%v listActorsCalled=%v, want Unavailable without ListActors", err, listActorsCalled.Load())
 			}
