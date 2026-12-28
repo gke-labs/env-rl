@@ -1376,7 +1376,7 @@ func TestTG22UseIsCappedAtTenMinutes(t *testing.T) {
 		synctest.Test(t, func(bt *testing.T) {
 			h := newTG4Harness(bt, false)
 			h.ctrl.AddTemplate(makeTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage, false, 0))
-			res := h.srv.warmProbe(context.Background(), tg8Atespace, tg8Derived, nil, "p-1", 20*time.Minute, time.Now(), nil)
+			res := h.srv.warmProbe(context.Background(), tg8Atespace, tg8Derived, nil, "p-1", 20*time.Minute, time.Now(), false, nil)
 			if status.Code(res.capErr) != codes.DeadlineExceeded {
 				bt.Fatalf("capErr = %v, want DeadlineExceeded", res.capErr)
 			}

@@ -316,14 +316,18 @@ and again after:
   deadline (preserving earlier or equal caller deadlines and cancellation), and when the deadline
   expires without observing removal or replacement, the create returns `Unavailable` instead of
   cold-booting on the deleting template.
-- A `CreateEnvironment` that names a derived template directly reads no template today
-  (`server.go:300-315`). With all new flags off it still reads none, so it does not see
-  `delete_time` (the limit of `TG-8`). With the sweep on and a record for the name, it obeys the
-  mark and reads the template for `delete_time`, and waits as above. When the template is gone after
-  the wait, it cannot make the template again, because a direct name carries no image: it returns
-  `FailedPrecondition` that names the template, the status Substrate gives a `CreateActor` on a
-  template that does not exist. When the template is still there after the wait, it returns
-  `Unavailable` as above (`TG-44`).
+- A `CreateEnvironment` that names a derived template directly reads no template when both
+  `--template-gc-idle` and `--environment-store=configmaps` are off (`server.go:300-315`), so it
+  does not see `delete_time` (the limit of `TG-8`). With `--environment-store=configmaps` on and
+  `--template-gc-idle=0`, a direct name matching a derived template (`-<12 hex>` with matching image
+  digest) reads the template for `delete_time` and coordinates via `AE-5` when its golden snapshot
+  is pending or failed. With the sweep on and a record for the name, it obeys the mark and reads the
+  template for `delete_time`, coordinates via `AE-5` when pending or failed, and waits as above (an
+  untracked name still makes no `GetActorTemplate` or Kubernetes call, `TG-44`). When the template
+  is gone after the wait, it cannot make the template again, because a direct name carries no image:
+  it returns `FailedPrecondition` that names the template, the status Substrate gives a
+  `CreateActor` on a template that does not exist. When the template is still there after the wait,
+  it returns `Unavailable` as above (`TG-44`).
 - A mark whose `gc_time` is older than 2 minutes is stale (its replica died, or stopped renewing
   after `Aborted`). The next sweep or use clears it, unless the template has `delete_time` set (in
   which case a later sweep takes over the stale mark in step 3 and completes the delete). With the
@@ -371,13 +375,15 @@ minutes in each create path; a create past the cap returns `DeadlineExceeded`.
 
 What this does not cover: actors made outside `ate-env-api` (`bench`'s direct mode, direct calls to
 Substrate), replicas that run without the sweep flags, and a `recreateFailedImageTemplate` race
-across replicas. Step 4 still finds actors made outside `ate-env-api` that exist, but one created
-between step 4 and step 7 can land on a deleted template. Similarly, without
-`--environment-store=configmaps`, when one replica starts `recreateFailedImageTemplate` for a
-different repository (#281) while another replica creates a `RUNNING` actor on the same template,
+across replicas when `--environment-store=configmaps` is off (or during rolling upgrades with older
+replicas that lack the `AE-5` guard, or in the server-side window after the 60 s client-side
+deadline since Substrate has no fencing token). Step 4 still finds actors made outside `ate-env-api`
+that exist, but one created between step 4 and step 7 can land on a deleted template. Similarly,
+without `--environment-store=configmaps`, when one replica starts `recreateFailedImageTemplate` for
+a different repository (#281) while another replica creates a `RUNNING` actor on the same template,
 and that recreate stops after `delete_time` is set, the sweep completes the delete with a `RUNNING`
 actor on the template (with `--environment-store=configmaps`, #26's cross-replica guard prevents
-that race). A tag-deletion sequence
+that race in steady state). A tag-deletion sequence
 (`actor -> tag -> delete src -> ListActors -> actor2 -> delete tag -> second ListTags`) can also
 hide both the source actor and the tag from step 4. Today `ate-env-api` exposes no `DeleteTag` RPC,
 so only a direct Substrate `DeleteTag` call can reach that window; future

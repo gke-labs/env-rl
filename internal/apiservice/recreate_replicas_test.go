@@ -36,6 +36,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -79,10 +80,11 @@ func (h *deleteHookControl) CreateActor(ctx context.Context, req *ateapipb.Creat
 	return actor, err
 }
 
-// newSharedEnvStore returns an *envstore.Store backed by a fake Kubernetes
-// ConfigMaps client that assigns UIDs and monotonic ResourceVersions and
-// enforces Update/Delete preconditions.
-func newSharedEnvStore(t *testing.T, onList func()) *envstore.Store {
+// newSharedEnvStores returns two distinct *envstore.Store instances backed by
+// one shared fake Kubernetes ConfigMaps client that assigns UIDs and monotonic
+// ResourceVersions, filters LabelSelector and FieldSelector, and enforces
+// Update/Delete preconditions (including non-empty UID).
+func newSharedEnvStores(t *testing.T, onList func()) (*envstore.Store, *envstore.Store) {
 	t.Helper()
 	cs := fake.NewSimpleClientset()
 	var (
@@ -116,7 +118,7 @@ func newSharedEnvStore(t *testing.T, onList func()) *envstore.Store {
 			return true, nil, apierrors.NewNotFound(cmRes, cm.Name)
 		}
 		cur := curObj.(*corev1.ConfigMap)
-		if cm.ResourceVersion != cur.ResourceVersion || (cm.UID != "" && cm.UID != cur.UID) {
+		if cm.ResourceVersion == "" || cm.ResourceVersion != cur.ResourceVersion || cm.UID == "" || cm.UID != cur.UID {
 			return true, nil, apierrors.NewConflict(cmRes, cm.Name, nil)
 		}
 		cm.UID = cur.UID
@@ -166,22 +168,29 @@ func newSharedEnvStore(t *testing.T, onList func()) *envstore.Store {
 				wantName = v
 			}
 		}
+		sel := la.GetListRestrictions().Labels
 		out := &corev1.ConfigMapList{}
 		for _, item := range all.Items {
 			if wantName != "" && item.Name != wantName {
+				continue
+			}
+			if sel != nil && !sel.Empty() && !sel.Matches(labels.Set(item.Labels)) {
 				continue
 			}
 			out.Items = append(out.Items, *item.DeepCopy())
 		}
 		return true, out, nil
 	})
-	store := envstore.New(cs.CoreV1().ConfigMaps("ate-env"), "ate-env")
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	if err := store.Run(ctx, 5*time.Second); err != nil {
-		t.Fatalf("store.Run: %v", err)
+	newStore := func() *envstore.Store {
+		s := envstore.New(cs.CoreV1().ConfigMaps("ate-env"), "ate-env")
+		if err := s.Run(ctx, 5*time.Second); err != nil {
+			t.Fatalf("store.Run: %v", err)
+		}
+		return s
 	}
-	return store
+	return newStore(), newStore()
 }
 
 func startReplicaTestCluster(t *testing.T, onList func()) (*fakecontrol.Server, *deleteHookControl, *apiservice.Server, *apiservice.Server) {
@@ -198,18 +207,18 @@ func startReplicaTestCluster(t *testing.T, onList func()) (*fakecontrol.Server, 
 	go gs.Serve(lis)
 	t.Cleanup(gs.Stop)
 
-	store := newSharedEnvStore(t, onList)
-	newReplica := func() *apiservice.Server {
+	storeA, storeB := newSharedEnvStores(t, onList)
+	newReplica := func(st *envstore.Store) *apiservice.Server {
 		c, err := ate.New(ate.Options{ControlAddr: lis.Addr().String(), SkipVerify: true})
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { c.Close() })
 		srv := apiservice.New(c, "127.0.0.1:1", "")
-		srv.Store = store
+		srv.Store = st
 		return srv
 	}
-	return control, hooks, newReplica(), newReplica()
+	return control, hooks, newReplica(storeA), newReplica(storeB)
 }
 
 // AE-5 across replicas (#26): Replica B kept the failed template earlier (an
@@ -222,6 +231,7 @@ func startReplicaTestCluster(t *testing.T, onList func()) (*fakecontrol.Server, 
 func TestRecreateAcrossReplicasSparesActorCreatedAfterInUseCheck(t *testing.T) {
 	var (
 		bWaiting  atomic.Bool
+		bPolls    atomic.Int32
 		bObserved = make(chan struct{}, 1)
 		control   *fakecontrol.Server
 		hooks     *deleteHookControl
@@ -229,7 +239,7 @@ func TestRecreateAcrossReplicasSparesActorCreatedAfterInUseCheck(t *testing.T) {
 		replicaB  *apiservice.Server
 	)
 	control, hooks, replicaA, replicaB = startReplicaTestCluster(t, func() {
-		if bWaiting.Load() {
+		if bWaiting.Load() && bPolls.Add(1) >= 2 {
 			select {
 			case bObserved <- struct{}{}:
 			default:
@@ -284,8 +294,20 @@ func TestRecreateAcrossReplicasSparesActorCreatedAfterInUseCheck(t *testing.T) {
 	}
 	victim := make(chan victimResult, 1)
 	hookRan := make(chan struct{}, 1)
-	var bTimedOut atomic.Bool
+	var (
+		bTimedOut        atomic.Bool
+		victimCreatedUID atomic.Value
+		earlyCreates     atomic.Int32
+	)
 	hooks.mu.Lock()
+	hooks.onCreate = func(req *ateapipb.CreateActorRequest) {
+		if req.GetActor().GetMetadata().GetName() == "victim" {
+			if bWaiting.Load() {
+				earlyCreates.Add(1)
+			}
+			victimCreatedUID.Store(control.Template("ate-env", testDerivedTemplate).GetMetadata().GetUid())
+		}
+	}
 	hooks.beforeDelete = func(_ context.Context, req *ateapipb.DeleteActorTemplateRequest) {
 		hookRan <- struct{}{}
 		bWaiting.Store(true)
@@ -294,7 +316,6 @@ func TestRecreateAcrossReplicasSparesActorCreatedAfterInUseCheck(t *testing.T) {
 			r.err = create(replicaB, "victim")
 			if r.err == nil {
 				control.SetState("victim", ateapipb.ActorState_ACTOR_STATE_RUNNING)
-				r.uid = control.Template("ate-env", testDerivedTemplate).GetMetadata().GetUid()
 			}
 			victim <- r
 		}()
@@ -303,13 +324,17 @@ func TestRecreateAcrossReplicasSparesActorCreatedAfterInUseCheck(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			bTimedOut.Store(true)
 		}
+		bWaiting.Store(false)
 	}
 	hooks.mu.Unlock()
 	if err := create(replicaA, "a-1"); err != nil {
 		t.Fatalf("replica A create: %v", err)
 	}
 	if bTimedOut.Load() {
-		t.Fatal("timed out waiting for replica B to observe the cross-replica recreate guard")
+		t.Fatal("timed out waiting for replica B to poll the cross-replica recreate guard")
+	}
+	if n := earlyCreates.Load(); n != 0 {
+		t.Fatalf("replica B called CreateActor %d times while replica A held the recreate guard", n)
 	}
 	select {
 	case <-hookRan:
@@ -325,7 +350,7 @@ func TestRecreateAcrossReplicasSparesActorCreatedAfterInUseCheck(t *testing.T) {
 	if r.err != nil {
 		t.Fatalf("replica B create in the window: %v", r.err)
 	}
-	victimOnUID := r.uid
+	victimOnUID, _ := victimCreatedUID.Load().(string)
 	now := control.Template("ate-env", testDerivedTemplate).GetMetadata().GetUid()
 	if victimOnUID == "seeded" && now != "seeded" {
 		t.Errorf("template %q was recreated (uid seeded -> %s) while RUNNING actor \"victim\", created by replica B on uid seeded after replica A's in-use check, used it; AE-5: recreate only when no actor a recreate harms uses it", testDerivedTemplate, now)
@@ -343,10 +368,11 @@ func TestRecreateAcrossReplicasSparesActorCreatedAfterInUseCheck(t *testing.T) {
 func TestRecreateAcrossReplicasDifferentRepositorySparesActor(t *testing.T) {
 	var (
 		bWaiting  atomic.Bool
+		bPolls    atomic.Int32
 		bObserved = make(chan struct{}, 1)
 	)
 	control, hooks, replicaA, replicaB := startReplicaTestCluster(t, func() {
-		if bWaiting.Load() {
+		if bWaiting.Load() && bPolls.Add(1) >= 2 {
 			select {
 			case bObserved <- struct{}{}:
 			default:
@@ -376,8 +402,20 @@ func TestRecreateAcrossReplicasDifferentRepositorySparesActor(t *testing.T) {
 	}
 	victim := make(chan victimResult, 1)
 	hookRan := make(chan struct{}, 1)
-	var bTimedOut atomic.Bool
+	var (
+		bTimedOut        atomic.Bool
+		victimCreatedUID atomic.Value
+		earlyCreates     atomic.Int32
+	)
 	hooks.mu.Lock()
+	hooks.onCreate = func(req *ateapipb.CreateActorRequest) {
+		if req.GetActor().GetMetadata().GetName() == "victim" {
+			if bWaiting.Load() {
+				earlyCreates.Add(1)
+			}
+			victimCreatedUID.Store(control.Template("ate-env", testDerivedTemplate).GetMetadata().GetUid())
+		}
+	}
 	hooks.beforeDelete = func(_ context.Context, req *ateapipb.DeleteActorTemplateRequest) {
 		hookRan <- struct{}{}
 		bWaiting.Store(true)
@@ -386,7 +424,6 @@ func TestRecreateAcrossReplicasDifferentRepositorySparesActor(t *testing.T) {
 			_, r.err = replicaB.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "victim", RootfsImage: testRootfsImage})
 			if r.err == nil {
 				control.SetState("victim", ateapipb.ActorState_ACTOR_STATE_RUNNING)
-				r.uid = control.Template("ate-env", testDerivedTemplate).GetMetadata().GetUid()
 			}
 			victim <- r
 		}()
@@ -395,6 +432,7 @@ func TestRecreateAcrossReplicasDifferentRepositorySparesActor(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			bTimedOut.Store(true)
 		}
+		bWaiting.Store(false)
 	}
 	hooks.mu.Unlock()
 
@@ -402,7 +440,10 @@ func TestRecreateAcrossReplicasDifferentRepositorySparesActor(t *testing.T) {
 		t.Fatalf("replica A create: %v", err)
 	}
 	if bTimedOut.Load() {
-		t.Fatal("timed out waiting for replica B to observe the cross-replica recreate guard")
+		t.Fatal("timed out waiting for replica B to poll the cross-replica recreate guard")
+	}
+	if n := earlyCreates.Load(); n != 0 {
+		t.Fatalf("replica B called CreateActor %d times while replica A held the recreate guard", n)
 	}
 	select {
 	case <-hookRan:
@@ -418,6 +459,7 @@ func TestRecreateAcrossReplicasDifferentRepositorySparesActor(t *testing.T) {
 	if r.err != nil {
 		t.Fatalf("replica B create: %v", r.err)
 	}
+	r.uid, _ = victimCreatedUID.Load().(string)
 	now := control.Template("ate-env", testDerivedTemplate).GetMetadata().GetUid()
 	if r.uid == "seeded-recent" || now == "seeded-recent" || r.uid != now {
 		t.Fatalf("victim landed on wrong uid: victim=%q now=%q (must be recreated uid)", r.uid, now)
@@ -543,10 +585,11 @@ func TestRecreateAcrossReplicasActiveReaderBlocksWriter(t *testing.T) {
 func TestRecreateAcrossReplicasDirectNameCreateSparesActor(t *testing.T) {
 	var (
 		bWaiting  atomic.Bool
+		bPolls    atomic.Int32
 		bObserved = make(chan struct{}, 1)
 	)
 	control, hooks, replicaA, replicaB := startReplicaTestCluster(t, func() {
-		if bWaiting.Load() {
+		if bWaiting.Load() && bPolls.Add(1) >= 2 {
 			select {
 			case bObserved <- struct{}{}:
 			default:
@@ -572,8 +615,20 @@ func TestRecreateAcrossReplicasDirectNameCreateSparesActor(t *testing.T) {
 	}
 	victim := make(chan victimResult, 1)
 	hookRan := make(chan struct{}, 1)
-	var bTimedOut atomic.Bool
+	var (
+		bTimedOut        atomic.Bool
+		victimCreatedUID atomic.Value
+		earlyCreates     atomic.Int32
+	)
 	hooks.mu.Lock()
+	hooks.onCreate = func(req *ateapipb.CreateActorRequest) {
+		if req.GetActor().GetMetadata().GetName() == "victim-direct" {
+			if bWaiting.Load() {
+				earlyCreates.Add(1)
+			}
+			victimCreatedUID.Store(control.Template("ate-env", testDerivedTemplate).GetMetadata().GetUid())
+		}
+	}
 	hooks.beforeDelete = func(_ context.Context, _ *ateapipb.DeleteActorTemplateRequest) {
 		hookRan <- struct{}{}
 		bWaiting.Store(true)
@@ -585,7 +640,6 @@ func TestRecreateAcrossReplicasDirectNameCreateSparesActor(t *testing.T) {
 			})
 			if r.err == nil {
 				control.SetState("victim-direct", ateapipb.ActorState_ACTOR_STATE_RUNNING)
-				r.uid = control.Template("ate-env", testDerivedTemplate).GetMetadata().GetUid()
 			}
 			victim <- r
 		}()
@@ -594,6 +648,7 @@ func TestRecreateAcrossReplicasDirectNameCreateSparesActor(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			bTimedOut.Store(true)
 		}
+		bWaiting.Store(false)
 	}
 	hooks.mu.Unlock()
 
@@ -606,7 +661,10 @@ func TestRecreateAcrossReplicasDirectNameCreateSparesActor(t *testing.T) {
 		t.Fatal("hook did not run: replica A never deleted the template")
 	}
 	if bTimedOut.Load() {
-		t.Fatal("timed out waiting for replica B direct-name create to observe the guard")
+		t.Fatal("timed out waiting for replica B direct-name create to poll the guard")
+	}
+	if n := earlyCreates.Load(); n != 0 {
+		t.Fatalf("replica B direct-name called CreateActor %d times while replica A held the recreate guard", n)
 	}
 	var r victimResult
 	select {
@@ -617,6 +675,7 @@ func TestRecreateAcrossReplicasDirectNameCreateSparesActor(t *testing.T) {
 	if r.err != nil {
 		t.Fatalf("replica B direct-name create: %v", r.err)
 	}
+	r.uid, _ = victimCreatedUID.Load().(string)
 	now := control.Template("ate-env", testDerivedTemplate).GetMetadata().GetUid()
 	if r.uid == "seeded-direct" || now == "seeded-direct" || r.uid != now {
 		t.Fatalf("direct-name victim landed on wrong uid: victim=%q now=%q (must be recreated uid)", r.uid, now)
@@ -630,10 +689,11 @@ func TestRecreateAcrossReplicasDirectNameCreateSparesActor(t *testing.T) {
 func TestRecreateAcrossReplicasStaleUIDReaderDoesNotEraseActiveWriter(t *testing.T) {
 	var (
 		bWaiting  atomic.Bool
+		bPolls    atomic.Int32
 		bObserved = make(chan struct{}, 1)
 	)
 	control, hooks, replicaA, replicaB := startReplicaTestCluster(t, func() {
-		if bWaiting.Load() {
+		if bWaiting.Load() && bPolls.Add(1) >= 2 {
 			select {
 			case bObserved <- struct{}{}:
 			default:
@@ -660,11 +720,21 @@ func TestRecreateAcrossReplicasStaleUIDReaderDoesNotEraseActiveWriter(t *testing
 	victim := make(chan victimResult, 1)
 	hookRan := make(chan struct{}, 1)
 	var (
-		staleBusy atomic.Bool
-		staleErr  atomic.Value
-		bTimedOut atomic.Bool
+		staleBusy        atomic.Bool
+		staleErr         atomic.Value
+		bTimedOut        atomic.Bool
+		victimCreatedUID atomic.Value
+		earlyCreates     atomic.Int32
 	)
 	hooks.mu.Lock()
+	hooks.onCreate = func(req *ateapipb.CreateActorRequest) {
+		if req.GetActor().GetMetadata().GetName() == "victim-u1" {
+			if bWaiting.Load() {
+				earlyCreates.Add(1)
+			}
+			victimCreatedUID.Store(control.Template("ate-env", testDerivedTemplate).GetMetadata().GetUid())
+		}
+	}
 	hooks.beforeDelete = func(_ context.Context, _ *ateapipb.DeleteActorTemplateRequest) {
 		hookRan <- struct{}{}
 		res, err := replicaB.Store.AcquireRecreateReader(ctx, "ate-env", testDerivedTemplate, "stale-u0", "stale-reader", 90*time.Second, 10*time.Minute, time.Now())
@@ -679,7 +749,6 @@ func TestRecreateAcrossReplicasStaleUIDReaderDoesNotEraseActiveWriter(t *testing
 			_, r.err = replicaB.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "victim-u1", RootfsImage: testRootfsImage})
 			if r.err == nil {
 				control.SetState("victim-u1", ateapipb.ActorState_ACTOR_STATE_RUNNING)
-				r.uid = control.Template("ate-env", testDerivedTemplate).GetMetadata().GetUid()
 			}
 			victim <- r
 		}()
@@ -688,6 +757,7 @@ func TestRecreateAcrossReplicasStaleUIDReaderDoesNotEraseActiveWriter(t *testing
 		case <-time.After(5 * time.Second):
 			bTimedOut.Store(true)
 		}
+		bWaiting.Store(false)
 	}
 	hooks.mu.Unlock()
 
@@ -706,7 +776,10 @@ func TestRecreateAcrossReplicasStaleUIDReaderDoesNotEraseActiveWriter(t *testing
 		t.Fatal("stale-UID reader did not observe busy=true against active u1 writer")
 	}
 	if bTimedOut.Load() {
-		t.Fatal("timed out waiting for replica B to observe the intact u1 writer lock")
+		t.Fatal("timed out waiting for replica B to poll the intact u1 writer lock")
+	}
+	if n := earlyCreates.Load(); n != 0 {
+		t.Fatalf("replica B called CreateActor %d times while replica A held the recreate guard", n)
 	}
 	var r victimResult
 	select {
@@ -717,6 +790,7 @@ func TestRecreateAcrossReplicasStaleUIDReaderDoesNotEraseActiveWriter(t *testing
 	if r.err != nil {
 		t.Fatalf("replica B create: %v", r.err)
 	}
+	r.uid, _ = victimCreatedUID.Load().(string)
 	now := control.Template("ate-env", testDerivedTemplate).GetMetadata().GetUid()
 	if r.uid == "seeded-u1" || now == "seeded-u1" || r.uid != now {
 		t.Fatalf("victim landed on wrong uid after stale-UID reader: victim=%q now=%q", r.uid, now)
@@ -772,10 +846,11 @@ func TestRecreateAcrossReplicasDeleteContextFencedByWriterTTL(t *testing.T) {
 func TestRecreateAcrossReplicasWarmImageNonGCProtected(t *testing.T) {
 	var (
 		bWaiting  atomic.Bool
+		bPolls    atomic.Int32
 		bObserved = make(chan struct{}, 1)
 	)
 	control, hooks, replicaA, replicaB := startReplicaTestCluster(t, func() {
-		if bWaiting.Load() {
+		if bWaiting.Load() && bPolls.Add(1) >= 2 {
 			select {
 			case bObserved <- struct{}{}:
 			default:

@@ -7,33 +7,38 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
-- `ate-env-api`: when `--environment-store=configmaps` is enabled, failed derived-template
-  recreates (`AE-5`) now coordinate across replicas via a guard ConfigMap
+- `ate-env-api`: when `--environment-store=configmaps` is enabled, failed derived-template recreates
+  (`AE-5`) now coordinate across replicas via a guard ConfigMap
   (`ate-env-recreate.<atespace>.<name>`, labeled `ate-env.dev/recreate-guard=true`) using only
   `envstore.Verbs` (no new RBAC and no extra AE-5 guard Kubernetes calls on templates with a stable
-  ready or disabled golden snapshot). Replicas share active in-flight reader guards across
-  `rootfs_image` creates, direct-name `CreateEnvironment`, and `WarmImage` on derived templates
-  whose golden snapshot is pending or failed, the recreate write lock (90 s TTL with a 60 s local
-  monotonic operation fence for 30 s inter-replica clock-skew tolerance; reader-table overflow at
-  256 entries or CAS contention after 8 attempts returns `Unavailable`), and the 10-minute
-  `failedRepos` backoff, and `Server.Sweep` deletes expired guard ConfigMaps so one replica cannot
-  delete a failed template under another replica's new `RUNNING` actor or alternate failing
-  repositories across replicas (Ref #26).
+  ready or disabled golden snapshot without an error message). Replicas coalesce in-flight readers
+  per replica into one refcounted, renewed reader entry across `rootfs_image` creates, direct-name
+  `CreateEnvironment` (tracked names when `--template-gc-idle` is on; derived names when off), and
+  `WarmImage` on derived templates whose golden snapshot is pending or failed, share the recreate
+  write lock (90 s TTL with a 60 s best-effort client-side deadline for 30 s inter-replica
+  clock-skew tolerance; reader-table overflow at 256 entries, CAS contention after 16 attempts, or
+  Kubernetes outages return `Unavailable`; reader deadline expiry returns `DeadlineExceeded`), and
+  share the 10-minute `failedRepos` backoff (capped at 64 entries per template; effective 9m30s
+  minimum under ±30 s skew, swept after 10m30s), and `Server.Sweep` deletes expired guard
+  ConfigMaps. Substrate has no server-side fencing token on `CreateActor` or `DeleteActorTemplate`,
+  `ForkEnvironment` (`SN-5`, #13) stays unguarded if its source actor is deleted between `CreateTag`
+  and `CreateActor`, and mixed-version rolling upgrades lack cross-replica protection until all
+  replicas run the guard (Ref #26).
 - `ate-env-guest`, `clients/go`, `clients/python`: added `StartProcessRequest.wait_for_output_eof`
-  (`ShellRequest.WaitForOutputEOF` in Go; `wait_for_output_eof` on `Env.start_process`,
-  `Env.shell`, `SandboxHandle.exec`, and `SandboxHandle.exec_async` in Python) so callers can wait
-  until stdout and stderr reach EOF before reporting exit on non-PTY processes instead of stopping
-  after `--output-exit-grace` (250 ms default). The wait is bounded by the command's effective
-  timeout, floored at `OutputExitGrace` after leader exit, and unbounded when both timeouts are
-  zero. Added `reason="timeout"` to `ate_env_guest_process_output_detached_total`, switched
-  `pruneExpired` retention and `MaxRetainedProcesses` eviction order to exit-recording time, ignored
-  `os.ErrClosed` in `CloseInput` during EOF waits, and stopped `kill(-pid, sig)` after `ESRCH` once
-  the leader is reaped (`WF-26`, `WF-28`, #301).
+  (`ShellRequest.WaitForOutputEOF` in Go; `wait_for_output_eof` on `Env.start_process`, `Env.shell`,
+  `SandboxHandle.exec`, and `SandboxHandle.exec_async` in Python) so callers can wait until stdout
+  and stderr reach EOF before reporting exit on non-PTY processes instead of stopping after
+  `--output-exit-grace` (250 ms default). The wait is bounded by the command's effective timeout,
+  floored at `OutputExitGrace` after leader exit, and unbounded when both timeouts are zero. Added
+  `reason="timeout"` to `ate_env_guest_process_output_detached_total`, switched `pruneExpired`
+  retention and `MaxRetainedProcesses` eviction order to exit-recording time, ignored `os.ErrClosed`
+  in `CloseInput` during EOF waits, and stopped `kill(-pid, sig)` after `ESRCH` once the leader is
+  reaped (`WF-26`, `WF-28`, #301).
 - `ate-env-api --template-gc-idle=D` (default `0`, off; at least `1h`, requires
   `--environment-store=configmaps`) adds the opt-in derived-template garbage collection sweep, with
-  `--template-gc-failed-idle=F` (default `1h`, at least `20m`) for failed and stuck-baking
-  templates and `--template-gc-dry-run` (default `false`) to log and count would-be deletes without
-  deleting any template or record. `ate-env manifest` adds `--api-template-gc-idle` (requires
+  `--template-gc-failed-idle=F` (default `1h`, at least `20m`) for failed and stuck-baking templates
+  and `--template-gc-dry-run` (default `false`) to log and count would-be deletes without deleting
+  any template or record. `ate-env manifest` adds `--api-template-gc-idle` (requires
   `--environment-metadata`), `--api-template-gc-failed-idle`, and `--api-template-gc-dry-run`,
   rendering `--template-gc-*` flags with no change to the Kubernetes Role (`envstore.Verbs`). The
   sweep runs at startup and every 5 minutes with ±10% jitter, marks candidates in batches of at most
@@ -41,12 +46,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   atespace, any non-golden tag in any atespace, or a same-atespace template named
   `<name>-<12 lowercase hex>` in a template list taken after each batch is marked, fails closed on
   list errors, updates `gc_time` before calling `DeleteActorTemplate` with a `uid` precondition and
-  60 s timeout, resumes interrupted
-  `delete_time` deletes, and marks `gc=failed` after 5 counted `FailedPrecondition` or 60 s timeout
-  failures (deduplicated within 15 s via `delete_failure_time` on each replica's clock, so clock skew
-  between replicas can count two close failures twice). A derivation from a tracked derived base
-  checks and refreshes the base's record like any other use, so the sweep never deletes a base
-  under a successful derivation. Registers
+  60 s timeout, resumes interrupted `delete_time` deletes, and marks `gc=failed` after 5 counted
+  `FailedPrecondition` or 60 s timeout failures (deduplicated within 15 s via `delete_failure_time`
+  on each replica's clock, so clock skew between replicas can count two close failures twice). A
+  derivation from a tracked derived base checks and refreshes the base's record like any other use,
+  so the sweep never deletes a base under a successful derivation. Registers
   `ate_env_api_template_gc_deleted_total{atespace,reason,dry_run}`,
   `ate_env_api_template_gc_delete_failed_total{atespace}`, and
   `ate_env_api_template_gc_sweep_failed_total{step}`. Requires global `ListActorTemplates` and
@@ -1907,9 +1911,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   retries, and reads before `NotFound` by the remaining 30 s budget and retries transient delete
   errors and `Aborted` within it, and a later call resumes a stuck delete after the 10-minute
   backoff when no environment uses it. For a non-failed template or a persistently refused delete,
-  run `kubectl-ate delete actor-template` to finish it. A `CreateEnvironment` that names a template
-  directly without `rootfs_image` still reads no template
-  (`docs/plans/ate-env-api/acceptance-criteria.md`, `TG-8`, `AE-5`, issue #44).
+  run `kubectl-ate delete actor-template` to finish it. With both `--template-gc-idle=0` and
+  `--environment-store` off, a `CreateEnvironment` that names a template directly without
+  `rootfs_image` still reads no template (`docs/plans/ate-env-api/acceptance-criteria.md`, `TG-8`,
+  `AE-5`, issue #44).
 - `ate-env-guest`: the stop of a sidecar no longer waits the 5 s grace and then sends `SIGKILL` when
   the only processes left in the sidecar's process group are zombies. On Linux, signal 0 still
   reaches such a group. It exists when the guest is not PID 1 and PID 1 does not reap, as in a
@@ -2019,8 +2024,9 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   once, a derived template whose golden snapshot failed when the request names the same digest from
   another repository (compared without tag or digest). The derived name keeps only the digest, so a
   create that named a reachable registry used to wait out the 10-minute backoff on a template that
-  failed on an unreachable one. Within one replica, each failing repository triggers an immediate
-  rebake at most once per 10-minute backoff, and a template that environments use is still kept.
+  failed on an unreachable one. Each failing repository triggers an immediate rebake at most once
+  per 10-minute backoff (shared across replicas when `--environment-store=configmaps` is enabled, or
+  per replica otherwise), and a template that environments use is still kept.
 - `clients/python`: `Client`, `SubstrateBackendDriver`, and the `reap_by_label`, `reap_orphans`, and
   `verify_by_label` helpers (sync and async) now unwrap `ate_env_rl.config.SecretStr` bearer tokens
   (such as `FleetConfig.auth_token`) instead of sending `Bearer **********`, and

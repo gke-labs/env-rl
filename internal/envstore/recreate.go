@@ -20,6 +20,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -34,16 +36,21 @@ const (
 	// LabelTemplateAtespace respectively).
 	LabelRecreateGuard = "ate-env.dev/recreate-guard"
 
-	recreateObjectPrefix   = "ate-env-recreate."
-	dataRecreateState      = "state"
-	recreateCASTries       = 8
-	maxRecreateReaders     = 256
-	maxRecreateFailedRepos = 64
+	recreateObjectPrefix     = "ate-env-recreate."
+	dataRecreateState        = "state"
+	recreateCASTries         = 16
+	recreateCASBaseBackoff   = 2 * time.Millisecond
+	recreateCASMaxBackoff    = 50 * time.Millisecond
+	maxRecreateReaders       = 256
+	maxRecreateFailedRepos   = 64
+	maxRecreateFailedRepoLen = 512
+	recreateSweepPageSize    = 500
+	recreateClockSkew        = 30 * time.Second
 )
 
-// ErrRecreateReadersFull is returned by AcquireRecreateReader when the failed
+// ErrRecreateReadersFull is returned by AcquireRecreateReader when the derived
 // template already has maxRecreateReaders active concurrent readers.
-var ErrRecreateReadersFull = errors.New("envstore: failed-template recreate reader table is full")
+var ErrRecreateReadersFull = errors.New("envstore: derived-template recreate reader table is full")
 
 // RecreateState is the cross-replica AE-5 coordination state stored in a
 // ConfigMap (ate-env-recreate.<atespace>.<template>, labeled only with
@@ -56,15 +63,15 @@ var ErrRecreateReadersFull = errors.New("envstore: failed-template recreate read
 // never overwrites an active recreate write lock or live readers for another
 // UID.
 type RecreateState struct {
-	// UID is the latest failed ActorTemplate UID observed on this guard.
+	// UID is the latest derived ActorTemplate UID observed on this guard.
 	UID string `json:"uid,omitempty"`
 	// RecreatingOwner is the unique token of the replica holding the recreate
 	// write lock for this template.
 	RecreatingOwner string `json:"recreating_owner,omitempty"`
 	// RecreatingUntil is when RecreatingOwner's recreate write lock expires.
-	RecreatingUntil time.Time `json:"recreating_until,omitempty"`
+	RecreatingUntil time.Time `json:"recreating_until,omitzero"`
 	// Readers maps active reader tokens (in-flight CreateActor calls on this
-	// failed template) to their expiry timestamps.
+	// derived template) to their expiry timestamps.
 	Readers map[string]time.Time `json:"readers,omitempty"`
 	// FailedRepos shares imageTemplateLock.failedRepos across replicas
 	// (repository -> failedAt) so two failing repositories cannot alternate
@@ -79,11 +86,6 @@ type RecreateReaderResult struct {
 	// Recreating is true when another replica holds an active recreate lock
 	// for this template and the caller must wait outside its local lock.
 	Recreating bool
-	// PrevUID is the UID recorded in the guard before this acquire (if any),
-	// so callers can re-confirm the live template UID when PrevUID != uid.
-	PrevUID string
-	// State is the latest state observed or written.
-	State RecreateState
 }
 
 // RecreateWriterResult is the outcome of AcquireRecreateWriter.
@@ -97,8 +99,6 @@ type RecreateWriterResult struct {
 	// HasReaders is true when at least one active reader is creating an actor
 	// on this template.
 	HasReaders bool
-	// LockExpiry is the committed RecreatingUntil when Acquired is true.
-	LockExpiry time.Time
 	// State is the latest state observed or written.
 	State RecreateState
 }
@@ -130,7 +130,7 @@ func (s *Store) ReadRecreateState(ctx context.Context, atespace, template string
 	return st, true, nil
 }
 
-// AcquireRecreateReader registers token as an active reader on failed template
+// AcquireRecreateReader registers token as an active reader on derived template
 // (atespace, template) for ttl, unless another replica holds an active
 // recreate write lock for this template (regardless of UID). It never discards
 // active readers from another UID, and prunes expired readers and FailedRepos
@@ -144,7 +144,12 @@ func (s *Store) AcquireRecreateReader(ctx context.Context, atespace, template, u
 	}
 	now = now.UTC()
 	name := RecreateObjectName(atespace, template)
-	for range recreateCASTries {
+	for attempt := range recreateCASTries {
+		if attempt > 0 {
+			if err := recreateCASBackoff(ctx, attempt); err != nil {
+				return RecreateReaderResult{}, err
+			}
+		}
 		cm, err := listOne(ctx, s.maps, name)
 		if err != nil {
 			return RecreateReaderResult{}, fmt.Errorf("envstore: reading recreate guard %s/%s: %w", s.namespace, name, err)
@@ -160,9 +165,8 @@ func (s *Store) AcquireRecreateReader(ctx context.Context, atespace, template, u
 		// Never overwrite an active recreate write lock even if the caller
 		// holds a stale UID: CreateActor binds by template name.
 		if st.RecreatingOwner != "" && now.Before(st.RecreatingUntil) {
-			return RecreateReaderResult{Recreating: true, PrevUID: st.UID, State: st}, nil
+			return RecreateReaderResult{Recreating: true}, nil
 		}
-		prevUID := st.UID
 		if _, exists := st.Readers[token]; !exists && len(st.Readers) >= maxRecreateReaders {
 			return RecreateReaderResult{}, ErrRecreateReadersFull
 		}
@@ -197,7 +201,7 @@ func (s *Store) AcquireRecreateReader(ctx context.Context, atespace, template, u
 		if err != nil {
 			return RecreateReaderResult{}, fmt.Errorf("envstore: acquiring recreate reader %s/%s: %w", s.namespace, name, err)
 		}
-		return RecreateReaderResult{Acquired: true, PrevUID: prevUID, State: st}, nil
+		return RecreateReaderResult{Acquired: true}, nil
 	}
 	return RecreateReaderResult{}, fmt.Errorf("%w: %s", ErrObjectChanged, name)
 }
@@ -214,7 +218,12 @@ func (s *Store) ReleaseRecreateReader(ctx context.Context, atespace, template, t
 	}
 	now = now.UTC()
 	name := RecreateObjectName(atespace, template)
-	for range recreateCASTries {
+	for attempt := range recreateCASTries {
+		if attempt > 0 {
+			if err := recreateCASBackoff(ctx, attempt); err != nil {
+				return err
+			}
+		}
 		cm, err := listOne(ctx, s.maps, name)
 		if err != nil {
 			return fmt.Errorf("envstore: reading recreate guard %s/%s: %w", s.namespace, name, err)
@@ -231,13 +240,12 @@ func (s *Store) ReleaseRecreateReader(ctx context.Context, atespace, template, t
 		}
 		delete(st.Readers, token)
 		st = st.pruned(keepWindow, now)
-		if st.empty(keepWindow, now) {
-			if cm.UID != "" && cm.ResourceVersion != "" {
-				if _, derr := deleteSeenObject(ctx, s.maps, s.namespace, name, cm.UID, cm.ResourceVersion); derr != nil {
-					return derr
-				}
+		if st.empty(now) {
+			retry, derr := s.deleteGuardPreconditioned(ctx, cm, name)
+			if retry {
+				continue
 			}
-			return nil
+			return derr
 		}
 		if cm.UID == "" || cm.ResourceVersion == "" {
 			return fmt.Errorf("%w: recreate guard %s/%s lacks uid or resourceVersion", ErrInvalidRecord, s.namespace, name)
@@ -272,7 +280,12 @@ func (s *Store) AcquireRecreateWriter(ctx context.Context, atespace, template, u
 	}
 	now = now.UTC()
 	name := RecreateObjectName(atespace, template)
-	for range recreateCASTries {
+	for attempt := range recreateCASTries {
+		if attempt > 0 {
+			if err := recreateCASBackoff(ctx, attempt); err != nil {
+				return RecreateWriterResult{}, err
+			}
+		}
 		cm, err := listOne(ctx, s.maps, name)
 		if err != nil {
 			return RecreateWriterResult{}, fmt.Errorf("envstore: reading recreate guard %s/%s: %w", s.namespace, name, err)
@@ -320,29 +333,61 @@ func (s *Store) AcquireRecreateWriter(ctx context.Context, atespace, template, u
 		if err != nil {
 			return RecreateWriterResult{}, fmt.Errorf("envstore: acquiring recreate writer %s/%s: %w", s.namespace, name, err)
 		}
-		return RecreateWriterResult{Acquired: true, LockExpiry: expiry, State: st}, nil
+		return RecreateWriterResult{Acquired: true, State: st}, nil
 	}
 	return RecreateWriterResult{}, fmt.Errorf("%w: %s", ErrObjectChanged, name)
 }
 
 // ReleaseRecreateWriter clears owner's recreate write lock, optionally
 // recording a failed repository timestamp so other replicas share the backoff.
-// It deletes the ConfigMap when no state remains.
+// It deletes the ConfigMap when no state remains, or creates one if the guard
+// vanished while recording a fresh failedRepo.
 func (s *Store) ReleaseRecreateWriter(ctx context.Context, atespace, template, owner, failedRepo string, failedAt time.Time, keepWindow time.Duration, now time.Time) error {
 	if err := validateTemplateKey(atespace, template); err != nil {
 		return err
+	}
+	if len(failedRepo) > maxRecreateFailedRepoLen {
+		return fmt.Errorf("envstore: failedRepo length %d exceeds limit %d", len(failedRepo), maxRecreateFailedRepoLen)
 	}
 	if owner == "" || keepWindow <= 0 || now.IsZero() {
 		return nil
 	}
 	now = now.UTC()
+	if failedRepo != "" {
+		if failedAt.IsZero() {
+			failedAt = now
+		}
+		failedAt = failedAt.UTC()
+	}
 	name := RecreateObjectName(atespace, template)
-	for range recreateCASTries {
+	for attempt := range recreateCASTries {
+		if attempt > 0 {
+			if err := recreateCASBackoff(ctx, attempt); err != nil {
+				return err
+			}
+		}
 		cm, err := listOne(ctx, s.maps, name)
 		if err != nil {
 			return fmt.Errorf("envstore: reading recreate guard %s/%s: %w", s.namespace, name, err)
 		}
 		if cm == nil {
+			if failedRepo == "" || now.Sub(failedAt) >= keepWindow {
+				return nil
+			}
+			st := RecreateState{
+				FailedRepos: map[string]time.Time{failedRepo: failedAt},
+			}
+			nextCM, err := s.recreateConfigMap(name, st)
+			if err != nil {
+				return err
+			}
+			_, err = s.maps.Create(ctx, nextCM, metav1.CreateOptions{})
+			if apierrors.IsAlreadyExists(err) {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("envstore: recording failed repo on recreate guard %s/%s: %w", s.namespace, name, err)
+			}
 			return nil
 		}
 		st, err := decodeRecreateState(cm)
@@ -355,32 +400,25 @@ func (s *Store) ReleaseRecreateWriter(ctx context.Context, atespace, template, o
 			st.RecreatingUntil = time.Time{}
 			changed = true
 		}
-		if failedRepo != "" {
-			if failedAt.IsZero() {
-				failedAt = now
+		if failedRepo != "" && now.Sub(failedAt) < keepWindow {
+			if st.FailedRepos == nil {
+				st.FailedRepos = make(map[string]time.Time)
 			}
-			failedAt = failedAt.UTC()
-			if now.Sub(failedAt) < keepWindow {
-				if st.FailedRepos == nil {
-					st.FailedRepos = make(map[string]time.Time)
-				}
-				if prev, ok := st.FailedRepos[failedRepo]; !ok || failedAt.After(prev) {
-					st.FailedRepos[failedRepo] = failedAt
-					changed = true
-				}
+			if prev, ok := st.FailedRepos[failedRepo]; !ok || failedAt.After(prev) {
+				st.FailedRepos[failedRepo] = failedAt
+				changed = true
 			}
 		}
 		if !changed {
 			return nil
 		}
 		st = st.pruned(keepWindow, now)
-		if st.empty(keepWindow, now) {
-			if cm.UID != "" && cm.ResourceVersion != "" {
-				if _, derr := deleteSeenObject(ctx, s.maps, s.namespace, name, cm.UID, cm.ResourceVersion); derr != nil {
-					return derr
-				}
+		if st.empty(now) {
+			retry, derr := s.deleteGuardPreconditioned(ctx, cm, name)
+			if retry {
+				continue
 			}
-			return nil
+			return derr
 		}
 		if cm.UID == "" || cm.ResourceVersion == "" {
 			return fmt.Errorf("%w: recreate guard %s/%s lacks uid or resourceVersion", ErrInvalidRecord, s.namespace, name)
@@ -403,58 +441,119 @@ func (s *Store) ReleaseRecreateWriter(ctx context.Context, atespace, template, o
 	return fmt.Errorf("%w: %s", ErrObjectChanged, name)
 }
 
+func (s *Store) deleteGuardPreconditioned(ctx context.Context, cm *corev1.ConfigMap, name string) (retry bool, err error) {
+	if cm.UID == "" || cm.ResourceVersion == "" {
+		return false, fmt.Errorf("%w: recreate guard %s/%s lacks uid or resourceVersion", ErrInvalidRecord, s.namespace, name)
+	}
+	uid := cm.UID
+	rv := cm.ResourceVersion
+	err = s.maps.Delete(ctx, name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv},
+	})
+	if err == nil || apierrors.IsNotFound(err) {
+		return false, nil
+	}
+	if apierrors.IsConflict(err) {
+		return true, nil
+	}
+	return false, fmt.Errorf("envstore: deleting recreate guard %s/%s: %w", s.namespace, name, err)
+}
+
+func recreateCASBackoff(ctx context.Context, attempt int) error {
+	shift := min(attempt-1, 4)
+	base := min(recreateCASBaseBackoff<<shift, recreateCASMaxBackoff)
+	delay := base + time.Duration(rand.Int64N(int64(base)))
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 // SweepRecreateGuards lists ConfigMaps carrying LabelRecreateGuard and deletes
 // any whose recreate lock, readers, and FailedRepos entries have all expired
-// at now, using UID+ResourceVersion preconditions (envstore.Verbs).
+// at now (with a recreateClockSkew retention margin), using UID+ResourceVersion
+// preconditions (envstore.Verbs).
 func (s *Store) SweepRecreateGuards(ctx context.Context, keepWindow time.Duration, now time.Time) (int, error) {
 	if keepWindow <= 0 || now.IsZero() {
 		return 0, nil
 	}
 	now = now.UTC()
-	list, err := s.maps.List(ctx, metav1.ListOptions{LabelSelector: LabelRecreateGuard + "=true"})
-	if err != nil {
-		return 0, fmt.Errorf("envstore: listing recreate guards in %s: %w", s.namespace, err)
-	}
+	effectiveKeep := keepWindow + recreateClockSkew
 	deleted := 0
 	var errs []error
-	for i := range list.Items {
-		cm := &list.Items[i]
-		if cm.Labels[LabelRecreateGuard] != "true" {
-			continue
+	cont := ""
+	for {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
 		}
-		if _, hasEnv := cm.Labels[LabelAtespace]; hasEnv {
-			continue
+		list, err := s.maps.List(ctx, metav1.ListOptions{
+			LabelSelector: LabelRecreateGuard + "=true",
+			Limit:         recreateSweepPageSize,
+			Continue:      cont,
+		})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("envstore: listing recreate guards in %s: %w", s.namespace, err))
+			break
 		}
-		if _, hasTmpl := cm.Labels[LabelTemplateAtespace]; hasTmpl {
-			continue
-		}
-		if cm.UID == "" || cm.ResourceVersion == "" {
-			continue
-		}
-		st, decErr := decodeRecreateState(cm)
-		if decErr != nil {
-			// Delete malformed guard objects older than keepWindow so they
-			// do not accumulate indefinitely.
-			if !cm.CreationTimestamp.IsZero() && now.Sub(cm.CreationTimestamp.Time) >= keepWindow {
-				ok, derr := deleteSeenObject(ctx, s.maps, s.namespace, cm.Name, cm.UID, cm.ResourceVersion)
-				if derr != nil {
-					errs = append(errs, derr)
-				} else if ok {
-					deleted++
-				}
+		for i := range list.Items {
+			if err := ctx.Err(); err != nil {
+				errs = append(errs, err)
+				return deleted, errors.Join(errs...)
 			}
-			continue
+			cm := &list.Items[i]
+			if !strings.HasPrefix(cm.Name, recreateObjectPrefix) || cm.Name == TemplateEpochName {
+				continue
+			}
+			if cm.Labels[LabelRecreateGuard] != "true" {
+				continue
+			}
+			if _, hasEnv := cm.Labels[LabelAtespace]; hasEnv {
+				continue
+			}
+			if _, hasTmpl := cm.Labels[LabelTemplateAtespace]; hasTmpl {
+				continue
+			}
+			if cm.DeletionTimestamp != nil || len(cm.Finalizers) > 0 {
+				continue
+			}
+			if cm.UID == "" || cm.ResourceVersion == "" {
+				continue
+			}
+			st, decErr := decodeRecreateState(cm)
+			if decErr != nil {
+				// Delete malformed guard objects older than effectiveKeep so
+				// they do not accumulate indefinitely, and report them in errs.
+				if !cm.CreationTimestamp.IsZero() && now.Sub(cm.CreationTimestamp.Time) >= effectiveKeep {
+					ok, derr := deleteSeenObject(ctx, s.maps, s.namespace, cm.Name, cm.UID, cm.ResourceVersion)
+					if derr != nil {
+						errs = append(errs, derr)
+					} else if ok {
+						deleted++
+						errs = append(errs, fmt.Errorf("%w; deleted expired malformed guard %s/%s", decErr, cm.Namespace, cm.Name))
+					}
+				}
+				continue
+			}
+			st = st.pruned(effectiveKeep, now)
+			if !st.empty(now) {
+				continue
+			}
+			ok, derr := deleteSeenObject(ctx, s.maps, s.namespace, cm.Name, cm.UID, cm.ResourceVersion)
+			if derr != nil {
+				errs = append(errs, derr)
+			} else if ok {
+				deleted++
+			}
 		}
-		st = st.pruned(keepWindow, now)
-		if !st.empty(keepWindow, now) {
-			continue
+		if list.Continue == "" {
+			break
 		}
-		ok, derr := deleteSeenObject(ctx, s.maps, s.namespace, cm.Name, cm.UID, cm.ResourceVersion)
-		if derr != nil {
-			errs = append(errs, derr)
-		} else if ok {
-			deleted++
-		}
+		cont = list.Continue
 	}
 	return deleted, errors.Join(errs...)
 }
@@ -472,7 +571,7 @@ func (st RecreateState) pruned(keepWindow time.Duration, now time.Time) Recreate
 	if len(st.Readers) > 0 {
 		readers := make(map[string]time.Time, len(st.Readers))
 		for k, exp := range st.Readers {
-			if now.Before(exp) {
+			if k != "" && now.Before(exp) {
 				readers[k] = exp.UTC()
 			}
 		}
@@ -483,6 +582,9 @@ func (st RecreateState) pruned(keepWindow time.Duration, now time.Time) Recreate
 	if len(st.FailedRepos) > 0 {
 		repos := make(map[string]time.Time, len(st.FailedRepos))
 		for repo, at := range st.FailedRepos {
+			if repo == "" {
+				continue
+			}
 			if now.Sub(at) < keepWindow {
 				repos[repo] = at.UTC()
 			}
@@ -490,10 +592,12 @@ func (st RecreateState) pruned(keepWindow time.Duration, now time.Time) Recreate
 		for len(repos) > maxRecreateFailedRepos {
 			var oldestKey string
 			var oldestAt time.Time
+			hasOldest := false
 			for k, at := range repos {
-				if oldestKey == "" || at.Before(oldestAt) {
+				if !hasOldest || at.Before(oldestAt) {
 					oldestKey = k
 					oldestAt = at
+					hasOldest = true
 				}
 			}
 			delete(repos, oldestKey)
@@ -505,7 +609,7 @@ func (st RecreateState) pruned(keepWindow time.Duration, now time.Time) Recreate
 	return out
 }
 
-func (st RecreateState) empty(keepWindow time.Duration, now time.Time) bool {
+func (st RecreateState) empty(now time.Time) bool {
 	if st.RecreatingOwner != "" && now.Before(st.RecreatingUntil) {
 		return false
 	}
@@ -542,13 +646,34 @@ func (s *Store) recreateConfigMap(name string, st RecreateState) (*corev1.Config
 }
 
 func decodeRecreateState(cm *corev1.ConfigMap) (RecreateState, error) {
-	raw := cm.Data[dataRecreateState]
-	if raw == "" {
-		return RecreateState{}, fmt.Errorf("%w: recreate guard %s/%s has empty %s", ErrInvalidRecord, cm.Namespace, cm.Name, dataRecreateState)
+	if cm == nil {
+		return RecreateState{}, fmt.Errorf("%w: nil recreate guard ConfigMap", ErrInvalidRecord)
+	}
+	if !strings.HasPrefix(cm.Name, recreateObjectPrefix) || cm.Name == TemplateEpochName {
+		return RecreateState{}, fmt.Errorf("%w: object %s/%s is not a recreate guard", ErrInvalidRecord, cm.Namespace, cm.Name)
+	}
+	if cm.Labels[LabelRecreateGuard] != "true" {
+		return RecreateState{}, fmt.Errorf("%w: recreate guard %s/%s missing %s=true", ErrInvalidRecord, cm.Namespace, cm.Name, LabelRecreateGuard)
+	}
+	if _, hasEnv := cm.Labels[LabelAtespace]; hasEnv {
+		return RecreateState{}, fmt.Errorf("%w: recreate guard %s/%s carries %s", ErrInvalidRecord, cm.Namespace, cm.Name, LabelAtespace)
+	}
+	if _, hasTmpl := cm.Labels[LabelTemplateAtespace]; hasTmpl {
+		return RecreateState{}, fmt.Errorf("%w: recreate guard %s/%s carries %s", ErrInvalidRecord, cm.Namespace, cm.Name, LabelTemplateAtespace)
+	}
+	if cm.DeletionTimestamp != nil || len(cm.Finalizers) > 0 {
+		return RecreateState{}, fmt.Errorf("%w: recreate guard %s/%s is terminating or carries finalizers", ErrInvalidRecord, cm.Namespace, cm.Name)
+	}
+	raw := strings.TrimSpace(cm.Data[dataRecreateState])
+	if raw == "" || raw[0] != '{' {
+		return RecreateState{}, fmt.Errorf("%w: recreate guard %s/%s has empty or non-object %s", ErrInvalidRecord, cm.Namespace, cm.Name, dataRecreateState)
 	}
 	var st RecreateState
 	if err := json.Unmarshal([]byte(raw), &st); err != nil {
 		return RecreateState{}, fmt.Errorf("%w: recreate guard %s/%s invalid %s: %v", ErrInvalidRecord, cm.Namespace, cm.Name, dataRecreateState, err)
+	}
+	if st.RecreatingOwner != "" && st.RecreatingUntil.IsZero() {
+		return RecreateState{}, fmt.Errorf("%w: recreate guard %s/%s has recreating_owner without recreating_until", ErrInvalidRecord, cm.Namespace, cm.Name)
 	}
 	return st, nil
 }

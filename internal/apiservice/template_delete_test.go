@@ -210,6 +210,12 @@ func makeTG8Derived(t *testing.T, ctrl *fakecontrol.Server, uid, image string, d
 		derived.Status = &ateapipb.ActorTemplateStatus{
 			GoldenSnapshotStatus: &ateapipb.GoldenSnapshotStatus{ErrorMessage: "GoldenActorCrashed"},
 		}
+	} else {
+		derived.Status = &ateapipb.ActorTemplateStatus{
+			GoldenSnapshotStatus: &ateapipb.GoldenSnapshotStatus{
+				GoldenTag: &ateapipb.ObjectRef{Atespace: tg8Atespace, Name: "golden-" + uid},
+			},
+		}
 	}
 	return derived
 }

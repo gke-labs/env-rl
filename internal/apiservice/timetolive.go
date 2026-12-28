@@ -337,12 +337,14 @@ func (s *Server) deleteObject(ctx context.Context, record envstore.Record) {
 
 // Sweep is one sweep of the store, what envstore.RunSweep calls on its
 // timer: the environments past their deadline first, then the orphan
-// objects, which include what a delete by deadline left behind. The two
-// share the timer and nothing else: the deadline sweep reads no actor (the
-// delete itself tells), and the orphan sweep lists the actors of each
-// atespace that has an old object. Each has one interval of its own: a
-// backlog of deadlines, or a control plane that does not answer, must not
-// take the time of the orphan sweep, or stop the sweeps after it.
+// objects (which include what a delete by deadline left behind), then expired
+// AE-5 cross-replica recreate guard ConfigMaps. The three share the timer and
+// nothing else: the deadline sweep reads no actor (the delete itself tells),
+// the orphan sweep lists the actors of each atespace that has an old object,
+// and the guard sweep lists ConfigMaps labeled LabelRecreateGuard. Each has
+// one interval of its own (3 x SweepInterval = 90 s worst case): a backlog in
+// one phase, or a control plane that does not answer, must not take the time
+// of the phases after it.
 func (s *Server) Sweep(ctx context.Context, now time.Time) {
 	if s.Store == nil {
 		return

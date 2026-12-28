@@ -60,9 +60,13 @@ before releasing the template lock for its probe rounds) finds the derived templ
 to disappear or be replaced, then creates or reuses it. If no poll observes it gone or replaced
 before the 30 s deadline (no new poll is scheduled once 200 ms or less remains, and no read starts
 at or after the deadline), the call returns `Unavailable` naming the template and creates no actor.
-This also applies when recreating a failed derived template leaves `delete_time` set. A
-`CreateEnvironment` that names a template directly without `rootfs_image` reads no template and
-skips this check.
+This also applies when recreating a failed derived template leaves `delete_time` set. With both
+`--template-gc-idle=0` and `--environment-store` off, a `CreateEnvironment` that names a template
+directly without `rootfs_image` reads no template and skips this check (with
+`--environment-store=configmaps` on and `--template-gc-idle=0`, a direct name matching a derived
+template reads the template for `delete_time` and coordinates via `AE-5` when pending or failed;
+with `--template-gc-idle` on, tracked direct names check `delete_time` and `AE-5` while untracked
+names make no `GetActorTemplate` or Kubernetes call, `TG-44`).
 
 ## ProcessService
 

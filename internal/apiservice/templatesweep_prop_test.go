@@ -1080,6 +1080,7 @@ func TestTG30PropNoUseLandsOnSweptTemplate(t *testing.T) {
 			}
 			metrics[i] = telemetry.NewMetrics()
 			srvs[i] = New(ate.NewControlClient(wrap), "127.0.0.1:1", "")
+			srvs[i].Store = envstore.New(g, tg8Atespace)
 			srvs[i].TemplateStore = stores[i]
 			srvs[i].TemplateGCIdle = fc.idle
 			srvs[i].TemplateGCFailedIdle = fc.failed

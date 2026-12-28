@@ -1289,20 +1289,24 @@ func (s *Server) waitForTemplateDeletingGC(
 // per-template read lock, reads the template for uid and delete_time, obeys
 // TG-10/TG-14/TG-18 to TG-22/TG-45, and returns FailedPrecondition naming the
 // template when the template is gone.
-func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string) (release func(), checkedAt time.Time, err error) {
+func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string, guardCrossReplica bool) (release func(), checkedAt time.Time, readerDeadline time.Time, err error) {
 	cfg, on, err := s.templateGCConfig()
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, time.Time{}, time.Time{}, err
 	}
 	if !on {
-		return func() {}, time.Time{}, nil
+		if guardCrossReplica {
+			rel, readerDL, err := s.guardDirectFailedTemplate(ctx, atespace, name)
+			return rel, time.Time{}, readerDL, err
+		}
+		return func() {}, time.Time{}, time.Time{}, nil
 	}
 	if !cfg.store.HasSynced() {
-		return nil, time.Time{}, errTemplateStoreUnsynced()
+		return nil, time.Time{}, time.Time{}, errTemplateStoreUnsynced()
 	}
 	initialCheck := time.Now()
 	if _, found, err := cfg.store.Get(atespace, name); err == nil && !found {
-		return func() {}, initialCheck, nil
+		return func() {}, initialCheck, time.Time{}, nil
 	}
 
 	lock := s.imageTemplates.get(atespace, name)
@@ -1323,7 +1327,7 @@ func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string) (
 		if !forceAPIRead {
 			pre, err := s.preLockTemplateCheck(ctx, cfg, atespace, name, "", true, false, deleteDeadline, waitOrigin)
 			if err != nil {
-				return nil, time.Time{}, err
+				return nil, time.Time{}, time.Time{}, err
 			}
 			seen = pre.seen
 			deleteDeadline = pre.deadline
@@ -1340,7 +1344,7 @@ func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string) (
 			}
 			recheck, err := lock.lockCheckingMark(ctx, lock.mu.TryRLock, cfg, atespace, name, seen)
 			if err != nil {
-				return nil, time.Time{}, err
+				return nil, time.Time{}, time.Time{}, err
 			}
 			if recheck {
 				forceAPIRead = false
@@ -1352,9 +1356,28 @@ func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string) (
 		if err != nil {
 			lock.mu.RUnlock()
 			if errors.Is(err, ate.ErrNotFound) {
-				return nil, time.Time{}, errDirectTemplateGone(atespace, name)
+				if guardCrossReplica && s.Store != nil {
+					rctx, cancelR := context.WithTimeout(ctx, storeWriteTimeout)
+					st, found, rerr := s.Store.ReadRecreateState(rctx, atespace, name)
+					cancelR()
+					if cerr := callerContextErr(ctx); cerr != nil {
+						return nil, time.Time{}, time.Time{}, cerr
+					}
+					if errors.Is(rerr, envstore.ErrInvalidRecord) {
+						return nil, time.Time{}, time.Time{}, status.Errorf(codes.Unavailable, "recreate guard for derived template %q is invalid: %v", name, rerr)
+					}
+					if rerr == nil && found && st.RecreatingOwner != "" && s.nowTime().Before(st.RecreatingUntil) {
+						deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
+						if werr := s.waitForCrossReplicaRecreate(ctx, atespace, name, deleteDeadline, &cfg, ""); werr != nil {
+							return nil, time.Time{}, time.Time{}, werr
+						}
+						forceAPIRead = true
+						continue
+					}
+				}
+				return nil, time.Time{}, time.Time{}, errDirectTemplateGone(atespace, name)
 			}
-			return nil, time.Time{}, toGRPCError(err)
+			return nil, time.Time{}, time.Time{}, toGRPCError(err)
 		}
 		if templateDeleting(tmpl) {
 			lock.mu.RUnlock()
@@ -1362,36 +1385,74 @@ func (s *Server) useDirectTemplate(ctx context.Context, atespace, name string) (
 			deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
 			seen, err = s.waitForTemplateDeletingGC(ctx, cfg, atespace, name, tmpl.GetMetadata().GetUid(), forceAPIRead, seen, deleteDeadline)
 			if err != nil {
-				return nil, time.Time{}, err
+				return nil, time.Time{}, time.Time{}, err
 			}
 			forceAPIRead = true
 			continue
 		}
+		var (
+			relGuard func()
+			readerDL time.Time
+		)
+		if guardCrossReplica && s.Store != nil && templateCanFailGolden(tmpl) {
+			tmplUID := tmpl.GetMetadata().GetUid()
+			rg, rDL, wait, rerr := s.acquireCrossReplicaReader(ctx, lock, atespace, name, tmplUID)
+			if rerr != nil {
+				lock.mu.RUnlock()
+				return nil, time.Time{}, time.Time{}, rerr
+			}
+			if wait {
+				lock.mu.RUnlock()
+				deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
+				if werr := s.waitForCrossReplicaRecreate(ctx, atespace, name, deleteDeadline, &cfg, tmplUID); werr != nil {
+					return nil, time.Time{}, time.Time{}, werr
+				}
+				forceAPIRead = true
+				continue
+			}
+			relGuard = rg
+			readerDL = rDL
+		}
 		res, err := s.recordTemplateUse(ctx, cfg, atespace, name, tmpl, preRec, forceAPIRead, true)
 		if err != nil {
 			lock.mu.RUnlock()
-			return nil, time.Time{}, err
+			if relGuard != nil {
+				relGuard()
+			}
+			return nil, time.Time{}, time.Time{}, err
 		}
 		if res.recheck {
 			lock.mu.RUnlock()
+			if relGuard != nil {
+				relGuard()
+			}
 			rechecks++
 			if rechecks > maxTemplateUseRechecks {
-				return nil, time.Time{}, status.Errorf(codes.Unavailable, "derived template %q changed repeatedly; try again", name)
+				return nil, time.Time{}, time.Time{}, status.Errorf(codes.Unavailable, "derived template %q changed repeatedly; try again", name)
 			}
 			forceAPIRead = true
 			continue
 		}
 		if res.wait {
 			lock.mu.RUnlock()
+			if relGuard != nil {
+				relGuard()
+			}
 			seen = snapshotMark(cfg, atespace, name, cfg.now())
 			deleteDeadline, seen, err = s.waitAfterRecordUse(ctx, cfg, atespace, name, tmpl.GetMetadata().GetUid(), res, seen, deleteDeadline, waitOrigin)
 			if err != nil {
-				return nil, time.Time{}, err
+				return nil, time.Time{}, time.Time{}, err
 			}
 			forceAPIRead = true
 			continue
 		}
-		return lock.mu.RUnlock, res.checkedAt, nil
+		if relGuard != nil {
+			return func() {
+				lock.mu.RUnlock()
+				relGuard()
+			}, res.checkedAt, readerDL, nil
+		}
+		return lock.mu.RUnlock, res.checkedAt, time.Time{}, nil
 	}
 }
 
@@ -1425,33 +1486,75 @@ func mapTemplateUseCapErr(ctx context.Context, capCtxErr error, capDeadline time
 	return gerr
 }
 
-// createActorWithCap creates an actor within checkedAt + templateUseCap when
-// checkedAt is non-zero (TG-22). It checks the cap before EnsureAtespace and
-// again right before CreateActor, and bounds both calls' context deadline to
-// the cap while preserving earlier or equal caller deadlines and cancellation.
-func (s *Server) createActorWithCap(ctx context.Context, opts ate.CreateOptions, checkedAt time.Time) (*ateapipb.Actor, error) {
-	if checkedAt.IsZero() {
+// checkCreateDeadline checks capDeadline (with readerFenced selecting between
+// errRecreateReaderFence and errTemplateUseCap) while preserving earlier or
+// equal caller deadlines and cancellation.
+func checkCreateDeadline(ctx context.Context, templateName string, capDeadline time.Time, readerFenced bool) error {
+	if cerr := callerContextErr(ctx); cerr != nil {
+		return cerr
+	}
+	if !capDeadline.IsZero() && !time.Now().Before(capDeadline) {
+		if cerr := callerContextErr(ctx); cerr != nil {
+			return cerr
+		}
+		if readerFenced {
+			return errRecreateReaderFence(templateName)
+		}
+		return errTemplateUseCap(templateName)
+	}
+	return nil
+}
+
+func mapCreateDeadlineErr(ctx context.Context, capCtxErr error, capDeadline time.Time, templateName string, readerFenced bool, err error) error {
+	if cerr := callerContextErr(ctx); cerr != nil {
+		return cerr
+	}
+	gerr := toGRPCError(err)
+	if deadlineEndedCall(err, gerr, capCtxErr, capDeadline) {
+		if cerr := callerContextErr(ctx); cerr != nil {
+			return cerr
+		}
+		if readerFenced {
+			return errRecreateReaderFence(templateName)
+		}
+		return errTemplateUseCap(templateName)
+	}
+	return gerr
+}
+
+// createActorWithCap creates an actor within checkedAt + templateUseCap (TG-22)
+// and readerDeadline (AE-5 cross-replica reader fence) when either is non-zero.
+// It checks the tighter deadline before EnsureAtespace and again right before
+// CreateActor, and bounds both calls' context deadline while preserving earlier
+// or equal caller deadlines and cancellation.
+func (s *Server) createActorWithCap(ctx context.Context, opts ate.CreateOptions, checkedAt, readerDeadline time.Time) (*ateapipb.Actor, error) {
+	var useCap time.Time
+	if !checkedAt.IsZero() {
+		useCap = checkedAt.Add(templateUseCap)
+	}
+	capDeadline := earliestDeadline(useCap, readerDeadline)
+	if capDeadline.IsZero() {
 		actor, err := s.client.Create(ctx, opts)
 		if err != nil {
 			return nil, toGRPCError(err)
 		}
 		return actor, nil
 	}
-	capDeadline := checkedAt.Add(templateUseCap)
-	if err := checkTemplateUseCap(ctx, opts.Template, capDeadline); err != nil {
+	readerFenced := !readerDeadline.IsZero() && (useCap.IsZero() || !useCap.Before(readerDeadline))
+	if err := checkCreateDeadline(ctx, opts.Template, capDeadline, readerFenced); err != nil {
 		return nil, err
 	}
 	createCtx, cancel := context.WithDeadline(ctx, capDeadline)
 	defer cancel()
 	if err := s.client.EnsureAtespace(createCtx, opts.Atespace); err != nil {
-		return nil, mapTemplateUseCapErr(ctx, createCtx.Err(), capDeadline, opts.Template, fmt.Errorf("ate: creating %q: %w", opts.ID, err))
+		return nil, mapCreateDeadlineErr(ctx, createCtx.Err(), capDeadline, opts.Template, readerFenced, fmt.Errorf("ate: creating %q: %w", opts.ID, err))
 	}
-	if err := checkTemplateUseCap(ctx, opts.Template, capDeadline); err != nil {
+	if err := checkCreateDeadline(ctx, opts.Template, capDeadline, readerFenced); err != nil {
 		return nil, err
 	}
 	actor, err := s.client.CreateActor(createCtx, opts)
 	if err != nil {
-		return nil, mapTemplateUseCapErr(ctx, createCtx.Err(), capDeadline, opts.Template, err)
+		return nil, mapCreateDeadlineErr(ctx, createCtx.Err(), capDeadline, opts.Template, readerFenced, err)
 	}
 	return actor, nil
 }

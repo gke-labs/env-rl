@@ -71,7 +71,9 @@ type Server struct {
 	hostSuffix string
 
 	// Store keeps the labels and the deadline of an environment
-	// (internal/envstore). Nil, the default, means the store is off: when
+	// (internal/envstore) and, when set, coordinates cross-replica AE-5
+	// failed-template recreates via ate-env-recreate.<atespace>.<name>
+	// ConfigMaps. Nil, the default, means the store is off: when
 	// TemplateGCIdle is also zero, the server makes no call to Kubernetes.
 	Store *envstore.Store
 	// TemplateStore keeps derived-template last-use records, GC marks, and the
@@ -298,8 +300,9 @@ func (s *Server) isRouterClosed() bool {
 // fails, the actor is deleted, with its uid as the precondition, and the create
 // fails. A create with neither labels nor time_to_live writes no environment
 // object (EM-3), and makes no call to Kubernetes when TemplateGCIdle is zero
-// unless Store is set and the derived template's golden snapshot failed (in
-// which case it coordinates via ate-env-recreate.<atespace>.<name>, AE-5).
+// unless Store is set and the derived template's golden snapshot is pending or
+// failed (in which case it coordinates via ate-env-recreate.<atespace>.<name>,
+// AE-5, coalesced per replica).
 //
 // When TemplateGCIdle is positive, a create with rootfs_image or a direct
 // template name present in TemplateStore's informer checks and refreshes the
@@ -307,9 +310,13 @@ func (s *Server) isRouterClosed() bool {
 // templateRecreateTimeout outside the template lock on a fresh gc=deleting
 // mark or delete_time, refuses a same-uid gc=failed mark at once with
 // FailedPrecondition, and caps the time from the record check to CreateActor
-// at 10 minutes (TG-10, TG-11, TG-14, TG-18 to TG-22, TG-44, TG-45). An
-// untracked direct template name makes no Kubernetes or GetActorTemplate call,
-// and still keeps the 10-minute cap from its informer check to CreateActor.
+// at 10 minutes (TG-10, TG-11, TG-14, TG-18 to TG-22, TG-44, TG-45; pending
+// or failed derived templates with Store set also apply the 60 s AE-5 reader
+// fence). An untracked direct template name makes no Kubernetes or
+// GetActorTemplate call when TemplateGCIdle is positive, and still keeps the
+// 10-minute cap from its informer check to CreateActor. With TemplateGCIdle
+// zero and Store set, a direct template name matching a derived template whose
+// golden snapshot is pending or failed also coordinates via the AE-5 guard.
 //
 // Errors: InvalidArgument for a missing id, a negative time_to_live, labels
 // outside the limits (more than 32, or a key/value outside length or encoding
@@ -332,17 +339,22 @@ func (s *Server) isRouterClosed() bool {
 // fails too, or when the control plane returned the actor with no uid, and
 // the environment then exists with no policy.
 // Unavailable when the derived template still has delete_time set (or, with
-// TemplateGCIdle positive, a fresh gc=deleting mark) after
-// templateRecreateTimeout (no actor is created), when a required template
+// TemplateGCIdle positive, a fresh gc=deleting mark) or another replica holds
+// the cross-replica recreate guard after templateRecreateTimeout (no actor is
+// created), when acquiring or reading the cross-replica recreate guard fails
+// (including reader-table overflow or CAS contention), when a required template
 // record write fails on a missing, other-uid, marked, or older-than-T/4 record
 // (or a post-conflict re-read fails, the template record is invalid, or the
 // store is unsynced), or when the
 // labels or deadline were not written and the environment was deleted again.
 // With TemplateGCIdle positive, FailedPrecondition also covers a same-uid
-// gc=failed record and a tracked direct template that is gone.
+// gc=failed record and a tracked direct template that is gone (and with Store
+// set and TemplateGCIdle zero, a missing derived-name direct template when no
+// cross-replica recreate is active).
 // DeadlineExceeded or Canceled when the request ends while a recreate or
 // delete wait for its derived template runs, and DeadlineExceeded when the
-// 10-minute cap from the template record check to CreateActor expires.
+// 10-minute cap from the template record check to CreateActor (TG-22) or the
+// 60-second cross-replica recreate reader fence (AE-5) expires.
 // Internal when TemplateGCIdle is misconfigured or a template lacks a uid.
 // Other control plane failures are mapped by toGRPCError.
 func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (resp *ateenvv1alpha.CreateEnvironmentResponse, retErr error) {
@@ -398,17 +410,12 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 		checkedAt = checked
 		readerDeadline = readerDL
 	} else {
-		release, checked, err := s.useDirectTemplate(ctx, atespace, templateName)
+		release, checked, readerDL, err := s.useDirectTemplate(ctx, atespace, templateName, true)
 		if err != nil {
 			return nil, err
 		}
 		defer release()
 		checkedAt = checked
-		relDirect, readerDL, err := s.guardDirectFailedTemplate(ctx, atespace, templateName)
-		if err != nil {
-			return nil, err
-		}
-		defer relDirect()
 		readerDeadline = readerDL
 	}
 
@@ -418,13 +425,7 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 		Atespace:       atespace,
 		WorkerSelector: req.GetWorkerSelector(),
 	}
-	createCtx := ctx
-	if !readerDeadline.IsZero() {
-		var cancelReader context.CancelFunc
-		createCtx, cancelReader = context.WithDeadline(ctx, readerDeadline)
-		defer cancelReader()
-	}
-	actor, err := s.createActorWithCap(createCtx, opts, checkedAt)
+	actor, err := s.createActorWithCap(ctx, opts, checkedAt, readerDeadline)
 	if err != nil {
 		return nil, err
 	}
@@ -715,15 +716,53 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 				}
 				continue
 			}
+			var (
+				relGuard func()
+				readerDL time.Time
+			)
+			// Cross-replica AE-5 guard: when an actor will be created on a
+			// derived template whose golden snapshot is failed or still pending
+			// and the environment store is configured, register as an active
+			// reader before recording template use so Kubernetes outages refuse
+			// the create without counting ate_env_api_template_last_use_write_failed_total
+			// and another replica cannot delete and recreate the template under
+			// this actor.
+			if capCreate && s.Store != nil && templateCanFailGolden(tmpl) {
+				tmplUID := tmpl.GetMetadata().GetUid()
+				rg, rDL, wait, rerr := s.acquireCrossReplicaReader(ctx, lock, atespace, name, tmplUID)
+				if rerr != nil {
+					lock.mu.RUnlock()
+					return "", nil, nil, time.Time{}, time.Time{}, rerr
+				}
+				if wait {
+					lock.mu.RUnlock()
+					deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
+					if werr := s.waitForCrossReplicaRecreate(ctx, atespace, name, deleteDeadline, gcPtr, tmplUID); werr != nil {
+						return "", nil, nil, time.Time{}, time.Time{}, werr
+					}
+					if gcOn {
+						forceAPIRead = true
+					}
+					continue
+				}
+				relGuard = rg
+				readerDL = rDL
+			}
 			var checkedAt time.Time
 			if gcOn {
 				res, err := s.recordTemplateUse(ctx, gcCfg, atespace, name, tmpl, preRec, forceAPIRead, capCreate)
 				if err != nil {
 					lock.mu.RUnlock()
+					if relGuard != nil {
+						relGuard()
+					}
 					return "", nil, nil, time.Time{}, time.Time{}, err
 				}
 				if res.recheck {
 					lock.mu.RUnlock()
+					if relGuard != nil {
+						relGuard()
+					}
 					rechecks++
 					if rechecks > maxTemplateUseRechecks {
 						return "", nil, nil, time.Time{}, time.Time{}, status.Errorf(codes.Unavailable, "derived template %q changed repeatedly; try again", name)
@@ -733,6 +772,9 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 				}
 				if res.wait {
 					lock.mu.RUnlock()
+					if relGuard != nil {
+						relGuard()
+					}
 					seen = snapshotMark(gcCfg, atespace, name, gcCfg.now())
 					deleteDeadline, seen, err = s.waitAfterRecordUse(ctx, gcCfg, atespace, name, tmpl.GetMetadata().GetUid(), res, seen, deleteDeadline, waitOrigin)
 					if err != nil {
@@ -744,31 +786,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 				checkedAt = res.checkedAt
 			}
 			release := lock.mu.RUnlock
-			var readerDL time.Time
-			// Cross-replica AE-5 guard: when an actor will be created on a
-			// derived template whose golden snapshot is failed or still pending
-			// and the environment store is configured, register as an active
-			// reader before returning so another replica cannot delete and
-			// recreate the template under this actor.
-			if capCreate && s.Store != nil && templateCanFailGolden(tmpl) {
-				tmplUID := tmpl.GetMetadata().GetUid()
-				relGuard, rDL, wait, rerr := s.acquireCrossReplicaReader(ctx, atespace, name, tmplUID)
-				if rerr != nil {
-					lock.mu.RUnlock()
-					return "", nil, nil, time.Time{}, time.Time{}, rerr
-				}
-				if wait {
-					lock.mu.RUnlock()
-					deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
-					if werr := s.waitForCrossReplicaRecreate(ctx, atespace, name, deleteDeadline); werr != nil {
-						return "", nil, nil, time.Time{}, time.Time{}, werr
-					}
-					if gcOn {
-						forceAPIRead = true
-					}
-					continue
-				}
-				readerDL = rDL
+			if relGuard != nil {
 				release = func() {
 					lock.mu.RUnlock()
 					relGuard()
@@ -820,12 +838,19 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			recreateDeadline time.Time
 			wait             recreateWait
 			waitUID          string
+			relWriter        func()
 		)
-		recreateDeadline, wait, waitUID, err = s.recreateFailedImageTemplate(ctx, lock, atespace, base, name, image, deleteDeadline, seenDeleting, gcState)
+		recreateDeadline, wait, waitUID, relWriter, err = s.recreateFailedImageTemplate(ctx, lock, atespace, base, name, image, deleteDeadline, seenDeleting, gcState)
 		lock.mu.Unlock()
+		if relWriter != nil {
+			relWriter()
+		}
 		if errors.Is(err, errCrossReplicaRecreateBusy) {
 			deleteDeadline = templateWaitDeadline(recreateDeadline, waitOrigin())
-			if werr := s.waitForCrossReplicaRecreate(ctx, atespace, name, deleteDeadline); werr != nil {
+			if !recreateDeadline.IsZero() {
+				activeDeleting = true
+			}
+			if werr := s.waitForCrossReplicaRecreate(ctx, atespace, name, deleteDeadline, gcPtr, waitUID); werr != nil {
 				return "", nil, nil, time.Time{}, time.Time{}, werr
 			}
 			if gcOn {
@@ -929,7 +954,7 @@ func checkImageTemplateDigest(tmpl *ateapipb.ActorTemplate, name, image string) 
 // succeeds thus keeps a tracked derived base for another idle period, also
 // across replicas (TG-27).
 func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, image string, quota templateQuotaMode) (*ateapipb.ActorTemplate, error) {
-	releaseBase, baseCheckedAt, err := s.useDirectTemplate(ctx, atespace, base)
+	releaseBase, baseCheckedAt, _, err := s.useDirectTemplate(ctx, atespace, base, false)
 	if err != nil {
 		return nil, err
 	}
