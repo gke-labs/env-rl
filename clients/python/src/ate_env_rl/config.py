@@ -393,6 +393,14 @@ class FleetConfig:
     # Sizing & Rollout parameters
     batch_size: int = 8
     max_concurrent: int = 64
+    # Opt-in conservative cap on in-flight acquires and checked-out handles per
+    # placement pool (Ref #295): an int applies to every pool; a dict maps pool
+    # names (canonical "k=v,..." selector, non-"default" "ate-env/domain" value,
+    # non-"default" single-label value, or "default" for an empty selector) to per-pool caps. Unclaimed
+    # warm-pool replicas, recycled handles, and released handles do not hold a
+    # slot (checked-out handles reserve a slot even before first guest wake;
+    # external processes are not tracked). None disables per-pool limiting.
+    max_running_per_pool: int | dict[str, int] | None = None
     max_warmpool_replicas: int = 4
     window_size: int | None = None
     # Warm-pool depth. False sizes each image's pool to its share of
@@ -518,6 +526,76 @@ class FleetConfig:
 
         if not isinstance(self.max_concurrent, int) or self.max_concurrent < 1:
             raise ValidationError(f"max_concurrent must be >= 1, got {self.max_concurrent}")
+
+        if self.max_running_per_pool is not None:
+            mrpp = self.max_running_per_pool
+            if isinstance(mrpp, bool):
+                raise ValidationError(
+                    "max_running_per_pool must be a positive int or mapping of pool -> positive int"
+                )
+            if isinstance(mrpp, int):
+                cap_int = int.__index__(mrpp)
+                if cap_int < 1:
+                    raise ValidationError("max_running_per_pool must be >= 1")
+                object.__setattr__(self, "max_running_per_pool", cap_int)
+            elif isinstance(mrpp, Mapping):
+                normalized_mrpp: dict[str, int] = {}
+                for pool_name, cap in mrpp.items():
+                    if not isinstance(pool_name, str):
+                        raise ValidationError(
+                            f"max_running_per_pool keys must be non-empty strings, got {type(pool_name).__name__}"
+                        )
+                    raw_key = str.__str__(pool_name)
+                    stripped = raw_key.strip()
+                    if not stripped or stripped != raw_key:
+                        raise ValidationError(
+                            "max_running_per_pool keys must be non-empty strings without leading or trailing whitespace"
+                        )
+                    # Canonicalize comma-separated k=v selector keys so unsorted forms match,
+                    # rejecting empty/repeated label keys and duplicate canonical keys.
+                    if "=" in raw_key:
+                        if "," in raw_key:
+                            parts = [p.strip() for p in raw_key.split(",")]
+                        else:
+                            parts = [raw_key]
+                        if any(not p or p.count("=") != 1 for p in parts):
+                            raise ValidationError(
+                                f"max_running_per_pool selector key {raw_key!r} must use 'k=v,...' pairs"
+                            )
+                        pairs = [p.split("=", 1) for p in parts]
+                        seen_label_keys: set[str] = set()
+                        for label_k, label_v in pairs:
+                            if not label_k or label_k != label_k.strip() or label_v != label_v.strip():
+                                raise ValidationError(
+                                    f"max_running_per_pool selector key {raw_key!r} has an invalid label pair"
+                                )
+                            if label_k in seen_label_keys:
+                                raise ValidationError(
+                                    f"max_running_per_pool selector key {raw_key!r} repeats label key {label_k!r}"
+                                )
+                            seen_label_keys.add(label_k)
+                        norm_key = ",".join(f"{k}={v}" for k, v in sorted(pairs))
+                    else:
+                        norm_key = raw_key
+                    if norm_key in normalized_mrpp:
+                        raise ValidationError(
+                            f"max_running_per_pool contains duplicate canonical key {norm_key!r}"
+                        )
+                    if isinstance(cap, bool) or not isinstance(cap, int):
+                        raise ValidationError(
+                            f"max_running_per_pool[{raw_key!r}] must be an int >= 1"
+                        )
+                    cap_int = int.__index__(cap)
+                    if cap_int < 1:
+                        raise ValidationError(
+                            f"max_running_per_pool[{raw_key!r}] must be an int >= 1"
+                        )
+                    normalized_mrpp[norm_key] = cap_int
+                object.__setattr__(self, "max_running_per_pool", normalized_mrpp)
+            else:
+                raise ValidationError(
+                    "max_running_per_pool must be a positive int or mapping of pool -> positive int"
+                )
 
         if not isinstance(self.max_warmpool_replicas, int) or self.max_warmpool_replicas < 0:
             raise ValidationError(f"max_warmpool_replicas must be >= 0, got {self.max_warmpool_replicas}")

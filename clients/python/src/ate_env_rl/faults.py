@@ -232,7 +232,7 @@ def classify_fault(exc: BaseException, phase: str) -> tuple[str, str]:
     if isinstance(exc, CommandStartError):
         return FAULT_TIER_POLICY, FAULT_CAT_NONZERO_EXIT
 
-    # Row 6: capacity exhaustion signaled by ate-env-api (any phase).
+    # Row 6: capacity exhaustion signaled by ate-env-api or FleetConfig.max_running_per_pool.
     if isinstance(exc, SandboxStartError) and exc.reason == START_FAILURE_NO_CAPACITY:
         return FAULT_TIER_BEFORE_EPISODE, FAULT_CAT_NO_CAPACITY
 

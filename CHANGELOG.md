@@ -7,6 +7,18 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `clients/python`: added opt-in `FleetConfig.max_running_per_pool` (`int` or per-pool `dict[str, int]`,
+  default `None`; unsorted comma-separated `k=v` keys are canonicalized) and `running_per_pool()`
+  (capped, non-zero pools by canonical selector, or `{}` when disabled) on `SandboxFleet` and
+  `AsyncSandboxFleet` so fleets can conservatively cap in-flight acquires and checked-out handles
+  per placement pool (including not-yet-woken checked-out handles, while excluding unclaimed
+  warm-pool replicas, recycled handles, and released handles; external processes are not tracked).
+  `release()`, `recycle()`, `teardown()` (for pre-reap handed-out handles, preserving still-in-flight
+  acquire reservations), acquire/setup failures, partial batch failures, and cancellations free
+  slots cleanly, and waits that exceed `timeout_s` / `acquire_timeout_s` fail fast without calling
+  `backend.acquire`, raising a retryable `no-capacity` `SandboxStartError` chained to `TimeoutError`
+  (`FL-115` to `FL-119`, Ref #295). Also hardened sync `acquire([...])`, `acquire_batch`, and
+  `to_thread` cancellation/error rollback across both fleets.
 - `integrations/e2b`: implemented `Sandbox.get_host(port)` and `AsyncSandbox.get_host(port)`
   (synchronous instance methods matching `e2b.Sandbox.get_host` and `e2b.AsyncSandbox.get_host`)
   using `SUBSTRATE_ENV_E2B_HOST_SUFFIX` to format the port proxy's hostname form
