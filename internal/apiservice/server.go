@@ -145,7 +145,8 @@ type Server struct {
 	// Info is the build and configuration GetServerInfo reports.
 	Info ServerInfo
 	// DefaultEgressPolicy, when set, is the egress policy CreateEnvironment
-	// writes for a request without egress_policy (EG-20). Nil, the default,
+	// writes for a request without egress_policy and ForkEnvironment writes
+	// for a request with source_snapshot (EG-20, SN-3). Nil, the default,
 	// writes none, and Substrate then denies all egress of such an
 	// environment. The -default-egress-policy-file flag sets it, from
 	// ParseDefaultEgressPolicy. Set it before the server serves.
@@ -290,7 +291,7 @@ func (s *Server) isRouterClosed() bool {
 // so the image runs unmodified (see ensureImageTemplate and
 // DeriveImageTemplate). It is created on first use and reused by later
 // creates on the same image (created again when its golden snapshot build
-// failed long enough ago and no actor uses it; see
+// failed long enough ago and no actor or non-golden tag uses it; see
 // recreateFailedImageTemplate), and the response reports it in
 // Environment.template. When rootfs_image is empty the template is used as is.
 //
@@ -304,19 +305,22 @@ func (s *Server) isRouterClosed() bool {
 // failed (in which case it coordinates via ate-env-recreate.<atespace>.<name>,
 // AE-5, coalesced per replica).
 //
-// When TemplateGCIdle is positive, a create with rootfs_image or a direct
-// template name present in TemplateStore's informer checks and refreshes the
-// template's last-use record before CreateActor, waits up to
-// templateRecreateTimeout outside the template lock on a fresh gc=deleting
-// mark or delete_time, refuses a same-uid gc=failed mark at once with
-// FailedPrecondition, and caps the time from the record check to CreateActor
-// at 10 minutes (TG-10, TG-11, TG-14, TG-18 to TG-22, TG-44, TG-45; pending
-// or failed derived templates with Store set also apply the 60 s AE-5 reader
-// fence). An untracked direct template name makes no Kubernetes or
-// GetActorTemplate call when TemplateGCIdle is positive, and still keeps the
-// 10-minute cap from its informer check to CreateActor. With TemplateGCIdle
-// zero and Store set, a direct template name matching a derived template whose
-// golden snapshot is pending or failed also coordinates via the AE-5 guard.
+// When TemplateGCIdle is positive, a create with rootfs_image, a direct
+// template name, or a template resolved from source_snapshot that is present
+// in TemplateStore's informer checks and refreshes the template's last-use
+// record before CreateActor, waits up to templateRecreateTimeout outside the
+// template lock on a fresh gc=deleting mark or delete_time (for
+// source_snapshot, a template already carrying delete_time is refused at once
+// with FailedPrecondition before this check), refuses a same-uid gc=failed
+// mark at once with FailedPrecondition, and caps the time from the record
+// check to CreateActor at 10 minutes (TG-10, TG-11, TG-14, TG-18 to TG-22,
+// TG-44, TG-45; pending or failed derived templates with Store set also apply
+// the 60 s AE-5 reader fence). An untracked direct template name makes no
+// Kubernetes or GetActorTemplate call when TemplateGCIdle is positive, and
+// still keeps the 10-minute cap from its informer check to CreateActor. With
+// TemplateGCIdle zero and Store set, a direct template name (or template
+// resolved from source_snapshot) matching a derived template whose golden
+// snapshot is pending or failed also coordinates via the AE-5 guard.
 //
 // Errors: InvalidArgument for a missing id, a negative time_to_live, labels
 // outside the limits (more than 32, or a key/value outside length or encoding
@@ -356,6 +360,12 @@ func (s *Server) isRouterClosed() bool {
 // 10-minute cap from the template record check to CreateActor (TG-22) or the
 // 60-second cross-replica recreate reader fence (AE-5) expires.
 // Internal when TemplateGCIdle is misconfigured or a template lacks a uid.
+// With source_snapshot (SN-2), InvalidArgument when combined with template or
+// rootfs_image or when source_snapshot or atespace is not a DNS label;
+// NotFound when the snapshot does not exist, is a golden tag, or has a scope
+// other than TAG_SCOPE_ATESPACE; FailedPrecondition when the snapshot is
+// pending or deleting, or when no ActorTemplate in atespace matches its
+// template UID or the matching template has delete_time set.
 // Other control plane failures are mapped by toGRPCError.
 func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (resp *ateenvv1alpha.CreateEnvironmentResponse, retErr error) {
 	if req.GetId() == "" {
@@ -367,6 +377,21 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 	}
 	if err := validateLabels("labels", req.GetLabels()); err != nil {
 		return nil, err
+	}
+	sourceSnap := req.GetSourceSnapshot()
+	if sourceSnap != "" {
+		if req.GetTemplate() != nil {
+			return nil, status.Error(codes.InvalidArgument, "source_snapshot and template are exclusive")
+		}
+		if req.GetRootfsImage() != "" {
+			return nil, status.Error(codes.InvalidArgument, "source_snapshot and rootfs_image are exclusive")
+		}
+		if err := validateSnapshotDNSLabel("source_snapshot", sourceSnap); err != nil {
+			return nil, err
+		}
+		if _, err := resolveSnapshotAtespace(req.GetAtespace()); err != nil {
+			return nil, err
+		}
 	}
 	if ttl > 0 && s.Store == nil {
 		// Never accept and drop: the caller would wait for a delete that
@@ -385,7 +410,9 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 	}
 	templateName, atespace := templateDefaults(req.GetTemplate(), req.GetAtespace())
 	setSpanEnvAttributes(ctx, atespace, req.GetId())
-	setSpanTemplateAttributes(ctx, atespace, templateName)
+	if sourceSnap == "" {
+		setSpanTemplateAttributes(ctx, atespace, templateName)
+	}
 	if s.Metrics != nil {
 		defer func() {
 			if retErr != nil {
@@ -410,6 +437,14 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 		checkedAt = checked
 		readerDeadline = readerDL
 	} else {
+		if sourceSnap != "" {
+			_, tmpl, err := s.resolveReadySnapshot(ctx, atespace, sourceSnap)
+			if err != nil {
+				return nil, err
+			}
+			templateName = tmpl.GetMetadata().GetName()
+			setSpanTemplateAttributes(ctx, atespace, templateName)
+		}
 		release, checked, readerDL, err := s.useDirectTemplate(ctx, atespace, templateName, true)
 		if err != nil {
 			return nil, err
@@ -424,6 +459,7 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 		Template:       templateName,
 		Atespace:       atespace,
 		WorkerSelector: req.GetWorkerSelector(),
+		SourceTag:      sourceSnap,
 	}
 	actor, err := s.createActorWithCap(ctx, opts, checkedAt, readerDeadline)
 	if err != nil {

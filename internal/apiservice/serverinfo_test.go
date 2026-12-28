@@ -31,9 +31,9 @@ func TestGetServerInfoFeaturesFollowConfig(t *testing.T) {
 		store *envstore.Store
 		want  []string
 	}{
-		{"defaults", ServerInfo{}, nil, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment}},
-		{"port proxy", ServerInfo{PortProxy: true}, nil, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeaturePortProxy}},
-		{"store on", ServerInfo{}, &envstore.Store{}, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureTimeToLive, FeatureLabels}},
+		{"defaults", ServerInfo{}, nil, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots}},
+		{"port proxy", ServerInfo{PortProxy: true}, nil, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots, FeaturePortProxy}},
+		{"store on", ServerInfo{}, &envstore.Store{}, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots, FeatureTimeToLive, FeatureLabels}},
 	}
 	for _, tc := range cases {
 		s := New(nil, "", "")
@@ -139,5 +139,28 @@ func TestEG43ServerInfoListsEgressPolicyWait(t *testing.T) {
 	}
 	if !slices.Contains(resp.GetFeatures(), "egress_policy_wait") {
 		t.Errorf("features = %v, want egress_policy_wait", resp.GetFeatures())
+	}
+}
+
+// TestSN15ServerInfoAdvertisesSnapshots checks SN-15: GetServerInfo advertises
+// "snapshots" with or without the environment store, and does not advertise
+// "snapshot_policy" yet.
+func TestSN15ServerInfoAdvertisesSnapshots(t *testing.T) {
+	for name, store := range map[string]*envstore.Store{
+		"store off": nil,
+		"store on":  {},
+	} {
+		s := New(nil, "", "")
+		s.Store = store
+		resp, err := s.GetServerInfo(context.Background(), &ateenvv1alpha.GetServerInfoRequest{})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !slices.Contains(resp.GetFeatures(), "snapshots") {
+			t.Errorf("%s: features = %v, want snapshots listed", name, resp.GetFeatures())
+		}
+		if slices.Contains(resp.GetFeatures(), "snapshot_policy") {
+			t.Errorf("%s: features = %v, snapshot_policy must not be listed yet", name, resp.GetFeatures())
+		}
 	}
 }

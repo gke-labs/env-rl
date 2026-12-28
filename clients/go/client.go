@@ -112,6 +112,7 @@ type ClientOptions struct {
 	// named "<TraceServiceName>.<operation>" (create_environment,
 	// get_environment, list_environments, suspend_environment,
 	// delete_environment, set_environment_time_to_live, fork_environment,
+	// create_snapshot, get_snapshot, list_snapshots, delete_snapshot,
 	// set_environment_egress_policy, get_environment_egress_policy,
 	// check_environment_egress, probe_environment, get_server_info,
 	// get_image_status, ensure_image_template, list_placement_domains,
@@ -502,6 +503,16 @@ func (c authConn) NewStream(ctx context.Context, desc *grpc.StreamDesc, method s
 // (codes.Internal, not ErrInvalidArgument) before the RPC is sent; an older
 // server predating labels refuses a request that sets them with
 // ErrInvalidArgument.
+//
+// req.SourceSnapshot seeds the environment from an existing
+// SNAPSHOT_STATUS_READY snapshot in the same atespace (mutually exclusive with
+// req.Template and req.RootfsImage, otherwise ErrInvalidArgument). It returns
+// ErrNotFound when the snapshot is missing, a golden tag, or has a scope other
+// than TAG_SCOPE_ATESPACE, and ErrFailedPrecondition when it is pending,
+// deleting, or its template UID matches no template in the atespace or matches
+// a template with delete_time set. Egress follows
+// req.EgressPolicy, else the server's default egress policy, else deny-all.
+// Check ServerInfo's features for "snapshots" first.
 func (c *Client) Create(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (_ *Env, err error) {
 	asked := time.Now()
 	ctx, span := c.tracer.startRPC(ctx, opCreateEnvironment, "CreateEnvironment",
@@ -665,20 +676,51 @@ func (c *Client) setTimeToLive(ctx context.Context, cn *conn, atespace, id strin
 	return resp.GetEnvironment(), nil
 }
 
-// Fork copies the environment req.Id req.Count times (1 to 64) and returns
-// the copies. The call goes on the next connection, round robin, and each
-// copy gets a connection of its own as from Env: a copy is born suspended,
-// so no replica holds it. The server suspends the source locally, tags its
-// snapshot and creates each copy from the tag, so every copy resumes from
-// the source's state at the time of the call; the source wakes on its next
-// call. All or nothing: on an error the server deletes the copies it made
-// and the tag (a delete that fails is logged by the server and leaves that
-// copy). Check ServerInfo's features for "fork_environment" first.
+// ForkResult holds the environments created by Client.ForkWithSnapshot and the
+// name of the Substrate tag they were created from.
+type ForkResult struct {
+	// Environments are the copies, in the order of req.Ids or of i for
+	// "<id_prefix>-<i>".
+	Environments []*Env
+	// SourceTag is the name of the Substrate tag in the request's atespace
+	// that the copies were created from.
+	SourceTag string
+}
+
+// Fork copies the environment req.Id (or the saved snapshot
+// req.SourceSnapshot) req.Count times (1 to 64) and returns the copies. The
+// call goes on the next connection, round robin, and each copy gets a
+// connection of its own as from Env: a copy is born suspended, so no replica
+// holds it. With req.Id, the server suspends the source locally, tags its
+// snapshot (under req.SnapshotId when set, else an internal fork-* name) and
+// creates each copy from the tag, so every copy resumes from the source's
+// state at the time of the call; the source wakes on its next call. With
+// req.SourceSnapshot, the server creates each copy directly from that
+// SNAPSHOT_STATUS_READY snapshot without suspending or tagging any actor. All
+// or nothing: on an error the server deletes the copies it made and, only when
+// the call created the tag, the tag (a delete that fails is logged by the
+// server and leaves that copy; a pre-existing req.SourceSnapshot is never
+// deleted). Check ServerInfo's features for "fork_environment" first, and for
+// "snapshots" before setting req.SourceSnapshot or req.SnapshotId. Use
+// ForkWithSnapshot to also receive the tag name.
 func (c *Client) Fork(ctx context.Context, req *ateenvv1alpha.ForkEnvironmentRequest) ([]*Env, error) {
+	res, err := c.fork(ctx, c.pick(), req)
+	if err != nil {
+		return nil, err
+	}
+	return res.Environments, nil
+}
+
+// ForkWithSnapshot forks as Fork does and returns both the copies and the
+// SourceTag they were created from.
+func (c *Client) ForkWithSnapshot(ctx context.Context, req *ateenvv1alpha.ForkEnvironmentRequest) (*ForkResult, error) {
 	return c.fork(ctx, c.pick(), req)
 }
 
-func (c *Client) fork(ctx context.Context, cn *conn, req *ateenvv1alpha.ForkEnvironmentRequest) (_ []*Env, err error) {
+func (c *Client) fork(ctx context.Context, cn *conn, req *ateenvv1alpha.ForkEnvironmentRequest) (_ *ForkResult, err error) {
+	if req == nil {
+		req = &ateenvv1alpha.ForkEnvironmentRequest{}
+	}
 	asked := time.Now()
 	ctx, span := c.tracer.startRPC(ctx, opForkEnvironment, "ForkEnvironment", AttrActorName.String(req.GetId()), AttrAtespace.String(req.GetAtespace()))
 	defer func() { endSpan(span, err) }()
@@ -692,8 +734,91 @@ func (c *Client) fork(ctx context.Context, cn *conn, req *ateenvv1alpha.ForkEnvi
 		env.askedAt = asked
 		envs = append(envs, env)
 	}
-	return envs, nil
+	return &ForkResult{Environments: envs, SourceTag: resp.GetSourceTag()}, nil
+}
 
+// CreateSnapshot saves the state of req.SourceEnvironmentId as a named
+// snapshot req.Id in req.Atespace (the default atespace when empty). The
+// server suspends the source locally, tags its snapshot with
+// TAG_SCOPE_ATESPACE, and returns the created Snapshot. Invalid names
+// (including the "fork-" prefix and ActorTemplate UIDs) wrap
+// ErrInvalidArgument, an existing name returns codes.AlreadyExists, and a
+// missing source wraps ErrNotFound. Check ServerInfo's features for
+// "snapshots" first; a server that predates the RPC returns
+// codes.Unimplemented.
+func (c *Client) CreateSnapshot(ctx context.Context, req *ateenvv1alpha.CreateSnapshotRequest) (_ *ateenvv1alpha.Snapshot, err error) {
+	if req == nil {
+		req = &ateenvv1alpha.CreateSnapshotRequest{}
+	}
+	ctx, span := c.tracer.startRPC(ctx, opCreateSnapshot, "CreateSnapshot",
+		AttrActorName.String(req.GetSourceEnvironmentId()),
+		AttrAtespace.String(req.GetAtespace()))
+	defer func() { endSpan(span, err) }()
+	resp, err := c.pick().env.CreateSnapshot(ctx, req)
+	if err != nil {
+		return nil, fromGRPCError(err)
+	}
+	return resp.GetSnapshot(), nil
+}
+
+// GetSnapshot returns one snapshot in atespace (the default atespace when
+// empty). A missing snapshot, a Substrate golden tag, or a tag with a scope
+// other than TAG_SCOPE_ATESPACE wraps ErrNotFound. An empty or non-DNS-label
+// id or atespace wraps
+// ErrInvalidArgument. A server that predates the RPC returns
+// codes.Unimplemented.
+func (c *Client) GetSnapshot(ctx context.Context, atespace, id string) (_ *ateenvv1alpha.Snapshot, err error) {
+	ctx, span := c.tracer.startRPC(ctx, opGetSnapshot, "GetSnapshot", AttrAtespace.String(atespace))
+	defer func() { endSpan(span, err) }()
+	resp, err := c.pick().env.GetSnapshot(ctx, &ateenvv1alpha.GetSnapshotRequest{Id: id, Atespace: atespace})
+	if err != nil {
+		return nil, fromGRPCError(err)
+	}
+	return resp.GetSnapshot(), nil
+}
+
+// ListSnapshots returns one page of snapshots in an atespace and the token for
+// the next page, empty on the last one. A nil or empty request reads the first
+// page of the default atespace with the server's default page size. The server
+// omits Substrate golden tags, tags with a scope other than
+// TAG_SCOPE_ATESPACE, and (unless req.IncludeInternal is true) internal fork-*
+// tags after reading the page, so
+// a page can be shorter than req.PageSize or empty while NextPageToken is set.
+// A server that predates the RPC returns codes.Unimplemented.
+func (c *Client) ListSnapshots(ctx context.Context, req *ateenvv1alpha.ListSnapshotsRequest) (_ *ateenvv1alpha.ListSnapshotsResponse, err error) {
+	if req == nil {
+		req = &ateenvv1alpha.ListSnapshotsRequest{}
+	}
+	ctx, span := c.tracer.startRPC(ctx, opListSnapshots, "ListSnapshots", AttrAtespace.String(req.GetAtespace()))
+	defer func() { endSpan(span, err) }()
+	resp, err := c.pick().env.ListSnapshots(ctx, req)
+	if err != nil {
+		return nil, fromGRPCError(err)
+	}
+	return resp, nil
+}
+
+// DeleteSnapshot deletes the snapshot req.Id in req.Atespace (the default
+// atespace when empty). Without req.Force, the server refuses the delete with
+// ErrFailedPrecondition when any environment in the atespace still borrows the
+// snapshot's durable URI. With req.Force, the server skips the borrower check
+// and deletes the tag directly, making any borrowing environment
+// unrecoverable. Golden tags and tags with a scope other than
+// TAG_SCOPE_ATESPACE always wrap ErrFailedPrecondition, a concurrent UID or
+// version change returns codes.Aborted, and a missing snapshot wraps
+// ErrNotFound. A server
+// that predates the RPC returns codes.Unimplemented.
+func (c *Client) DeleteSnapshot(ctx context.Context, req *ateenvv1alpha.DeleteSnapshotRequest) (err error) {
+	if req == nil {
+		req = &ateenvv1alpha.DeleteSnapshotRequest{}
+	}
+	ctx, span := c.tracer.startRPC(ctx, opDeleteSnapshot, "DeleteSnapshot", AttrAtespace.String(req.GetAtespace()))
+	defer func() { endSpan(span, err) }()
+	_, err = c.pick().env.DeleteSnapshot(ctx, req)
+	if err != nil {
+		return fromGRPCError(err)
+	}
+	return nil
 }
 
 // SetEgressPolicy replaces the egress policy of the environment with policy,

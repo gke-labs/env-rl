@@ -44,6 +44,28 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   lowercasing, and 63/253 byte DNS bounds). Documented the file-scoped capability signature design
   for `download_url` and `upload_url` in `docs/plans/e2b-runtime-support/README.md`, while keeping
   both methods refused until server-side file-scoped capabilities land (`E2B-24`, `E2B-33`, #76).
+- `ate-env-api`, `clients/go`, `clients/python`: added stateless named snapshot RPCs
+  (`CreateSnapshot`, `GetSnapshot`, `ListSnapshots`, `DeleteSnapshot`),
+  `CreateEnvironmentRequest.source_snapshot`, `ForkEnvironmentRequest.source_snapshot`, and
+  `ForkEnvironmentRequest.snapshot_id`, advertised as `GetServerInfo` feature `snapshots` (`SN-1` to
+  `SN-6`, `SN-12` to `SN-15`, #13, #69). Snapshot RPCs expose `TAG_SCOPE_ATESPACE` tags only,
+  register in `authzRules` with `requestAtespace`, hide Substrate golden tags and tags with any
+  scope other than `TAG_SCOPE_ATESPACE` from reads and refuse to delete them (even with
+  `force=true`), hide internal `fork-*` tags from `ListSnapshots` unless `include_internal` is
+  true, refuse `source_snapshot` when its resolved template has `delete_time` set, and check
+  borrowers synchronously on `DeleteSnapshot(force=false)` before calling `DeleteTag` with
+  `DeleteOptions.uid` and `DeleteOptions.version` (`force=true` skips the borrower scan).
+  `ForkEnvironment` with `source_snapshot` applies `--default-egress-policy-file` when it has rules
+  (or denies all egress otherwise), and `ForkEnvironment` with `snapshot_id` skips `AE-45`
+  coalescing. Failed-template recovery now keeps a derived template when any non-golden tag
+  references its UID (listing tags before and after `ListActors` via `ListAllTags`, falling back to
+  `ListTags(atespace)` on `PermissionDenied`). The Go client adds `ForkResult`,
+  `Client.ForkWithSnapshot`, `CreateSnapshot`, `GetSnapshot`, `ListSnapshots`, and `DeleteSnapshot`
+  while keeping `Client.Fork` returning `[]*Env`. The Python client adds `SnapshotStatus`,
+  `SnapshotOrigin`, `SnapshotInfo`, `SnapshotPage`, `ForkResult`, `Client.create_snapshot`,
+  `get_snapshot`, `list_snapshots`, `delete_snapshot`, `fork_with_snapshot`, `Env.snapshot`, and
+  `Env.fork_with_snapshot`, and extends `Client.create`, `Client.fork`, and `Env.fork` while
+  keeping `Client.fork` returning `list[Env]`.
 - `ate-env-guest`, `clients/go`, `clients/python`: added `StartProcessRequest.wait_for_output_eof`
   (`ShellRequest.WaitForOutputEOF` in Go; `wait_for_output_eof` on `Env.start_process`,
   `Env.shell`, `SandboxHandle.exec`, and `SandboxHandle.exec_async` in Python) so callers can wait

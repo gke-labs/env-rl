@@ -90,7 +90,8 @@ ate_env_fleet.run                                          ate-env-fleet
 A Go client's spans take the place of the `ate_env_client.*` ones, named
 `<TraceServiceName>.<operation>` (`create_environment`, `get_environment`,
 `list_environments`, `suspend_environment`, `delete_environment`,
-`set_environment_time_to_live`, `fork_environment`, `set_environment_egress_policy`,
+`set_environment_time_to_live`, `fork_environment`, `create_snapshot`, `get_snapshot`,
+`list_snapshots`, `delete_snapshot`, `set_environment_egress_policy`,
 `get_environment_egress_policy`, `check_environment_egress`, `probe_environment`, `get_server_info`, `get_image_status`,
 `ensure_image_template`, `list_placement_domains`, `warm_image`, `check_image_pull`, `mint_port_capability`, `start_process`, `exec`, `attach` (Go-only), `read_file`, `write_file`), as children
 of whatever span the caller's context carries.
@@ -127,7 +128,11 @@ carry the same keys for the environment or template each call targets, as
 ateapi's spans of its actor RPCs do: `ate.atespace` and `ate.actor.name` on the
 environment and guest calls, with `ate.actor.uid`, `ate.actor.version`,
 `ate.template.name` and `ate.template.atespace` once `CreateEnvironment`,
-`GetEnvironment`, or `ProbeEnvironment` has the actor; `ate.atespace` on `ListEnvironments`; and
+`GetEnvironment`, `ProbeEnvironment`, or `CreateSnapshot` has the actor (for `CreateEnvironment`
+with `source_snapshot`, `ate.template.*` is stamped only after the snapshot resolves);
+`ate.atespace` on `ListEnvironments`, `GetSnapshot`, `ListSnapshots`, and `DeleteSnapshot`;
+`ate.atespace` (plus `ate.template.name` and `ate.template.atespace` once resolved, with no
+`ate.actor.name`) on `ForkEnvironment` with `source_snapshot`; and
 `ate.atespace`, `ate.template.name` and `ate.template.atespace` on the image,
 warm, and `CheckImagePull` calls (naming the derived template on image and warm
 calls once it is known), and on a `ListPlacementDomains` that names a template

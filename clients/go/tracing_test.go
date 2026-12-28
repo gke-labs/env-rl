@@ -463,6 +463,10 @@ func TestTracingCallerConnSpansMatchPythonClient(t *testing.T) {
 	_, _ = c.ListPlacementDomains(t.Context(), &ateenvv1alpha.ListPlacementDomainsRequest{Template: &ateenvv1alpha.Template{Name: "layered", Atespace: "t-space"}})
 	_, _ = c.List(t.Context(), nil)
 	_, _ = c.SetTimeToLive(t.Context(), "t-space", "traced", time.Minute)
+	_, _ = c.CreateSnapshot(t.Context(), &ateenvv1alpha.CreateSnapshotRequest{Id: "snap-1", Atespace: "t-space", SourceEnvironmentId: "traced"})
+	_, _ = c.GetSnapshot(t.Context(), "t-space", "snap-1")
+	_, _ = c.ListSnapshots(t.Context(), nil)
+	_ = c.DeleteSnapshot(t.Context(), &ateenvv1alpha.DeleteSnapshotRequest{Id: "snap-1", Atespace: "t-space"})
 	_, _ = c.SetEgressPolicy(t.Context(), "t-space", "traced", &ateenvv1alpha.EgressPolicy{})
 	_, _ = c.GetEgressPolicy(t.Context(), "t-space", "traced")
 	_, _ = c.CheckEgress(t.Context(), "t-space", "traced", nil)
@@ -486,6 +490,10 @@ func TestTracingCallerConnSpansMatchPythonClient(t *testing.T) {
 		"check_image_pull":              "CheckImagePull",
 		"list_environments":             "ListEnvironments",
 		"set_environment_time_to_live":  "SetEnvironmentTimeToLive",
+		"create_snapshot":               "CreateSnapshot",
+		"get_snapshot":                  "GetSnapshot",
+		"list_snapshots":                "ListSnapshots",
+		"delete_snapshot":               "DeleteSnapshot",
 		"set_environment_egress_policy": "SetEnvironmentEgressPolicy",
 		"get_environment_egress_policy": "GetEnvironmentEgressPolicy",
 		"check_environment_egress":      "CheckEnvironmentEgress",

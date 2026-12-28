@@ -546,6 +546,18 @@ func TestCA29AtespaceResolvers(t *testing.T) {
 		ateenvv1alpha.EnvironmentService_ForkEnvironment_FullMethodName: func(s string) any {
 			return &ateenvv1alpha.ForkEnvironmentRequest{Atespace: s}
 		},
+		ateenvv1alpha.EnvironmentService_CreateSnapshot_FullMethodName: func(s string) any {
+			return &ateenvv1alpha.CreateSnapshotRequest{Atespace: s}
+		},
+		ateenvv1alpha.EnvironmentService_GetSnapshot_FullMethodName: func(s string) any {
+			return &ateenvv1alpha.GetSnapshotRequest{Atespace: s}
+		},
+		ateenvv1alpha.EnvironmentService_ListSnapshots_FullMethodName: func(s string) any {
+			return &ateenvv1alpha.ListSnapshotsRequest{Atespace: s}
+		},
+		ateenvv1alpha.EnvironmentService_DeleteSnapshot_FullMethodName: func(s string) any {
+			return &ateenvv1alpha.DeleteSnapshotRequest{Atespace: s}
+		},
 		ateenvv1alpha.EnvironmentService_SetEnvironmentEgressPolicy_FullMethodName: func(s string) any {
 			return &ateenvv1alpha.SetEnvironmentEgressPolicyRequest{Atespace: s}
 		},
@@ -1191,5 +1203,101 @@ func TestAE34CheckImagePullAuthz(t *testing.T) {
 	}
 	if s.control.Load() == 0 {
 		t.Errorf("allowed CheckImagePull made no control-plane connection (err %v)", err)
+	}
+}
+
+// TestSN12SnapshotRPCAuthzPolicy checks SN-12: CreateSnapshot, GetSnapshot,
+// ListSnapshots, and DeleteSnapshot are registered in authzRules with
+// requestAtespace. Unbound principals get PermissionDenied before any
+// Substrate or Kubernetes call (even with a non-DNS-label id), a non-DNS-label
+// atespace gets InvalidArgument before the policy lookup, and a bound
+// principal gets InvalidArgument for a non-DNS-label id in the handler and
+// reaches the control plane for a valid request.
+func TestSN12SnapshotRPCAuthzPolicy(t *testing.T) {
+	a, _, _ := newTestAuthorizer(t, teamAPolicy)
+	s := newAuthzServer(t, a)
+	env := ateenvv1alpha.NewEnvironmentServiceClient(s.conn)
+
+	const deniedPrincipal = "oidc:c:team-b:x"
+	const allowedPrincipal = "oidc:c:team-a:x"
+
+	rpcs := []struct {
+		name  string
+		hasID bool
+		call  func(ctx context.Context, atespace, id string) error
+	}{
+		{
+			name:  "CreateSnapshot",
+			hasID: true,
+			call: func(ctx context.Context, atespace, id string) error {
+				_, err := env.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+					Id: id, Atespace: atespace, SourceEnvironmentId: "src",
+				})
+				return err
+			},
+		},
+		{
+			name:  "GetSnapshot",
+			hasID: true,
+			call: func(ctx context.Context, atespace, id string) error {
+				_, err := env.GetSnapshot(ctx, &ateenvv1alpha.GetSnapshotRequest{Id: id, Atespace: atespace})
+				return err
+			},
+		},
+		{
+			name:  "ListSnapshots",
+			hasID: false,
+			call: func(ctx context.Context, atespace, _ string) error {
+				_, err := env.ListSnapshots(ctx, &ateenvv1alpha.ListSnapshotsRequest{Atespace: atespace})
+				return err
+			},
+		},
+		{
+			name:  "DeleteSnapshot",
+			hasID: true,
+			call: func(ctx context.Context, atespace, id string) error {
+				_, err := env.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: id, Atespace: atespace})
+				return err
+			},
+		},
+	}
+
+	for _, rpc := range rpcs {
+		// Unbound principal gets PermissionDenied, even with a bad snapshot id.
+		wantDenied(t, rpc.name+" unbound on team-a",
+			rpc.call(principalCtx(t, deniedPrincipal), "team-a", "Bad_ID"),
+			deniedPrincipal, "team-a")
+		wantDenied(t, rpc.name+" bound on team-b",
+			rpc.call(principalCtx(t, allowedPrincipal), "team-b", "snap-1"),
+			allowedPrincipal, "team-b")
+		wantDenied(t, rpc.name+" default atespace",
+			rpc.call(principalCtx(t, allowedPrincipal), "", "snap-1"),
+			allowedPrincipal, DefaultAtespace)
+
+		// Non-DNS-label atespace gets InvalidArgument before the policy lookup.
+		if err := rpc.call(principalCtx(t, deniedPrincipal), "Bad_Space", "snap-1"); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("%s non-DNS-label atespace: err = %v, want InvalidArgument", rpc.name, err)
+		}
+
+		// Bound principal with a non-DNS-label id gets InvalidArgument in the handler.
+		if rpc.hasID {
+			if err := rpc.call(principalCtx(t, allowedPrincipal), "team-a", "Bad_ID"); status.Code(err) != codes.InvalidArgument {
+				t.Errorf("%s non-DNS-label id: err = %v, want InvalidArgument", rpc.name, err)
+			}
+		}
+	}
+	s.checkNoCalls(t, "denied or invalid snapshot RPCs")
+
+	// Bound principal on team-a reaches the handler and contacts the control plane.
+	for _, rpc := range rpcs {
+		ctx, cancel := context.WithTimeout(principalCtx(t, allowedPrincipal), time.Second)
+		err := rpc.call(ctx, "team-a", "snap-1")
+		cancel()
+		if status.Code(err) == codes.PermissionDenied || status.Code(err) == codes.InvalidArgument {
+			t.Errorf("%s for bound principal: unexpected %v", rpc.name, err)
+		}
+	}
+	if s.control.Load() == 0 {
+		t.Error("allowed snapshot RPCs made no control-plane connection")
 	}
 }
