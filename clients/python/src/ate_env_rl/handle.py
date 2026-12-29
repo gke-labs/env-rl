@@ -1082,10 +1082,10 @@ class SandboxHandle:
             reason = "timed_out" if result.timed_out else f"exit_code={result.exit_code}"
             logger.warning("%s failed for %s (%s), deleting", name, self.sandbox_id, reason)
 
-    def _release_claim(self) -> AbstractContextManager[bool]:
+    def _release_claim(self) -> AbstractContextManager[str]:
         if isinstance(self.backend, SubstrateBackendDriver):
             return self.backend._handle_release(self.sandbox_id, self._recycle_count)
-        return nullcontext(True)
+        return nullcontext("current")
 
     def _release_sync(
         self, recycle: bool,
@@ -1098,13 +1098,15 @@ class SandboxHandle:
         try:
             recycle = recycle and self._can_recycle
             with (
-                self._release_claim() as current,
-                phase(self, lambda: recycle) if current and phase else nullcontext(),
+                self._release_claim() as claim,
+                phase(self, lambda: recycle and claim == "current")
+                if phase and claim in ("current", "untracked") else nullcontext(),
             ):
                 try:
-                    if not current:
-                        ok = True
+                    if claim in ("pending", "stale"):
+                        ok = claim == "stale"
                         return False
+                    recycle = recycle and claim == "current"
                     if recycle:
                         for name, cmd, timeout in self._recycle_commands():
                             with self._recycle_step(name):
@@ -1130,13 +1132,15 @@ class SandboxHandle:
         try:
             recycle = recycle and self._can_recycle
             with (
-                self._release_claim() as current,
-                phase(self, lambda: recycle) if current and phase else nullcontext(),
+                self._release_claim() as claim,
+                phase(self, lambda: recycle and claim == "current")
+                if phase and claim in ("current", "untracked") else nullcontext(),
             ):
                 try:
-                    if not current:
-                        ok = True
+                    if claim in ("pending", "stale"):
+                        ok = claim == "stale"
                         return False
+                    recycle = recycle and claim == "current"
                     if recycle:
                         for name, cmd, timeout in self._recycle_commands():
                             with self._recycle_step(name):

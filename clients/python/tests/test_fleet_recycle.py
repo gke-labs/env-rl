@@ -31,6 +31,7 @@ from ate_env_rl.config import (
     WARM_MIN_PROBE_TIMEOUT_S,
     ValidationError,
 )
+from ate_env_rl.errors import InfrastructureError
 from ate_env_rl.telemetry.trace_recorder import TraceFileSpanProcessor
 from ate_env_rl.types import EgressPolicy, Task
 
@@ -340,6 +341,23 @@ async def test_fl12_teardown_during_recycle_command(fake_stack, lifecycle_rpc_sp
         assert (await fleet.acquire(TASK)).sandbox_id != handle.sandbox_id
 
 
+async def test_fl12_release_all_retries_failed_teardown(fleet_api, fake_stack, lifecycle_rpc_spy):
+    # FL-118: the driver drops its tracking entry even when the reap failed.
+    _, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+    async with fleet_api(recycle_reset="reset", max_running_per_pool=1) as (fleet, call):
+        handle = await call(fleet.acquire, TASK)
+        fakes.environments.delete_fail.add(handle.sandbox_id)
+        with pytest.raises(InfrastructureError):
+            await call(fleet.teardown)
+        fakes.environments.delete_fail.clear()
+        assert ("ate-env", handle.sandbox_id) in fakes.environments.environments
+        assert await call(fleet.release_all) == 1
+        assert not suspends and deletes == [handle.sandbox_id, handle.sandbox_id]
+        assert ("ate-env", handle.sandbox_id) not in fakes.environments.environments
+        assert fleet.running_per_pool() == {}
+
+
 def test_fl12_failed_delete_retries_without_running_reset_again(monkeypatch):
     with SandboxFleet(FleetConfig(backend="mock", recycle_reset="reset")) as fleet:
         handle = fleet.acquire(TASK)
@@ -417,7 +435,9 @@ async def test_fl13_interrupted_release_cannot_touch_a_new_claim(
 ):
     client, fakes = fake_stack
     suspends, deletes = lifecycle_rpc_spy
-    fleet = SandboxFleet(FleetConfig(endpoint=client.endpoint, recycle_reset=reset, max_reuses=2))
+    fleet = SandboxFleet(FleetConfig(
+        endpoint=client.endpoint, recycle_reset=reset, max_reuses=2, max_running_per_pool=2
+    ))
     driver = fleet.backend
     resume = threading.Event()
     try:
@@ -443,11 +463,15 @@ async def test_fl13_interrupted_release_cannot_touch_a_new_claim(
             patch.setattr(driver, "_sync", interrupt_wait)
             with pytest.raises(KeyboardInterrupt):
                 await asyncio.to_thread(fleet.recycle, old)
+        # FL-118: retry before the background suspend returns. Keep the slot.
+        assert await asyncio.to_thread(fleet.release_all) == 0
+        assert not old._released and fleet.running_per_pool() == {"default": 1}
         resume.set()
         await asyncio.wait_for(asyncio.wrap_future(pending[0]), timeout=5)
         new = await asyncio.to_thread(fleet.acquire, TASK)
         assert old.sandbox_id == new.sandbox_id
         await asyncio.to_thread(fleet.recycle, old)
+        assert old._released and fleet.running_per_pool() == {"default": 1}
         assert not deletes and suspends == [old.sandbox_id]
         assert fakes.processes.start_calls == int(reset is not None)
         assert await asyncio.to_thread(new.is_alive)

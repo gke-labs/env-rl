@@ -470,7 +470,9 @@ class SubstrateBackendDriver(BackendDriver):
         self._failed_background_deletes: dict[str, None] = {}
         self._ttl_reap_seq: int = 0
         self._inflight_cold_creates: int = 0
-        self._inflight_releases: int = 0
+        # Actor -> count at pop. A missing owner can also mean a failed reap,
+        # in which case a handle must still be able to retry the delete.
+        self._inflight_releases: dict[str, int] = {}
         self._ttl_needs_lazy_check = self._time_to_live_s is not None
         self._ttl_check_locks: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, asyncio.Lock
@@ -647,7 +649,7 @@ class SubstrateBackendDriver(BackendDriver):
                 bool(self._owned_actors)
                 or any(self._warm_paused_pool.values())
                 or self._inflight_cold_creates > 0
-                or self._inflight_releases > 0
+                or bool(self._inflight_releases)
                 or any(v > 0 for v in self._warm_inflight.values())
             )
             if has_live:
@@ -2943,7 +2945,7 @@ class SubstrateBackendDriver(BackendDriver):
         )
 
     @contextmanager
-    def _handle_release(self, instance_id: str, count: int) -> Iterator[bool]:
+    def _handle_release(self, instance_id: str, count: int) -> Iterator[str]:
         """Bind the claim and teardown generation before the first guest command.
 
         A sync waiter can be interrupted while LoopRunner finishes pooling.
@@ -2951,11 +2953,16 @@ class SubstrateBackendDriver(BackendDriver):
         """
         with self._lock:
             instance = self._owned_actors.get(instance_id)
-            current = instance is not None and instance.recycle_count == count
+            if instance is not None:
+                state = "current" if instance.recycle_count == count else "stale"
+            elif instance_id in self._inflight_releases:
+                state = "pending" if self._inflight_releases[instance_id] == count else "stale"
+            else:
+                state = "untracked"
             generation = self._teardowns
         token = self._release_claim.set((instance_id, count, generation))
         try:
-            yield current
+            yield state
         finally:
             self._release_claim.reset(token)
 
@@ -3002,13 +3009,17 @@ class SubstrateBackendDriver(BackendDriver):
                 # to LoopRunner. Never delete or re-pool a later claim.
                 _, count, teardowns = claim
                 owned = self._owned_actors.get(instance_id)
-                if owned is None or owned.recycle_count != count:
+                if owned is None:
+                    if instance_id in self._inflight_releases:
+                        return
+                elif owned.recycle_count != count:
                     return
                 recycle = recycle and self._may_pool(teardowns)
             instance = self._owned_actors.pop(instance_id, None)
             delete_seq = self._ttl_reap_seq
             if instance is not None:
-                self._inflight_releases += 1
+                released_count = instance.recycle_count
+                self._inflight_releases[instance_id] = released_count
 
         try:
             if recycle and instance:
@@ -3105,7 +3116,8 @@ class SubstrateBackendDriver(BackendDriver):
         finally:
             if instance is not None:
                 with self._lock:
-                    self._inflight_releases -= 1
+                    if self._inflight_releases.get(instance_id) == released_count:
+                        del self._inflight_releases[instance_id]
 
     def release(self, instance_id: str, recycle: bool = False) -> None:
         self._sync(self.release_async(instance_id, recycle=recycle))
