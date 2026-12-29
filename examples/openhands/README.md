@@ -34,7 +34,10 @@ SESSION_KEY=<key> LLM_API_KEY=<key> [LLM_MODEL=<litellm model>] [LLM_BASE_URL=<u
 
 It creates an environment from `ATE_ENV_TEMPLATE` (default `oh-agent-server`) with `TASK_IMAGE`
 (default: the template's image) through ate-env-api at `API`, and deletes it at the end. Set
-`API_TOKEN` when ate-env-api runs with `-auth-token-file`.
+`API_TOKEN` when ate-env-api runs with `-auth-token-file`. The default `API=127.0.0.1:7777`
+targets a port-forwarded deployment run with `ate-env manifest --api-tls=off`. Against a default
+`--api-tls=podcert` deployment, pass `API=https://127.0.0.1:7777` with `SUBSTRATE_ENV_TLS_CA_FILE`
+and `SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc`.
 
 The CodeAct agent, OpenHands' default agent (terminal, file editor, task tracker, finish) running on
 the agent-server inside an existing environment:
@@ -121,10 +124,12 @@ On the SWE-bench `django__django-11099` image (username validators accept a trai
 hidden test change for that instance and runs the target tests with the fix (`OK`) and with the fix
 stashed (`FAILED (failures=2)`).
 
-## The plain-HTTP demo
+## The HTTP demo
 
-`demo.sh` registers the base template and checks the agent-server over plain HTTP for a list of
-images:
+`demo.sh` registers the base template and checks the agent-server over HTTP or HTTPS for a list of
+images (default `API=127.0.0.1:7777` for `--api-tls=off`. Against a default `--api-tls=podcert`
+deployment, set `API=https://127.0.0.1:7777`, `SUBSTRATE_ENV_TLS_CA_FILE`, and
+`SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc`):
 
 ```bash
 kubectl -n ate-env port-forward deploy/ate-env-api 7777:7777 &
@@ -181,8 +186,11 @@ SUBSTRATE_ENV_API=127.0.0.1:7777 OH_TEMPLATE=oh-agent-server OH_SESSION_KEY=<key
 
 `OH_WARM` keeps that many idle sandboxes per image (`set_pool_replicas`); `OH_API_TOKEN` is the
 ate-env-api bearer when the API runs with `-auth-token-file`. `OH_PROXY_URL` is the port proxy
-base URL (default: `http://` and `SUBSTRATE_ENV_API`), and `ATESPACE` the atespace (default
-`ate-env`).
+base URL (default: `SUBSTRATE_ENV_API` as-is when it includes a scheme, otherwise `http://` and
+`SUBSTRATE_ENV_API`), and `ATESPACE` the atespace (default `ate-env`). The default
+`SUBSTRATE_ENV_API=127.0.0.1:7777` targets `--api-tls=off`. Against a default `--api-tls=podcert`
+deployment, pass `SUBSTRATE_ENV_API=https://127.0.0.1:7777` with `SUBSTRATE_ENV_TLS_CA_FILE` and
+`SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc`.
 
 ## Limits
 

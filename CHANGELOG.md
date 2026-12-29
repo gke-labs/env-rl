@@ -2070,6 +2070,13 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Fixed
 
+- `examples/openhands`: `demo.sh` now preserves `http://` and `https://` schemes in `API` instead
+  of prepending `http://` unconditionally, and forwards `SUBSTRATE_ENV_TLS_CA_FILE`,
+  `SUBSTRATE_ENV_TLS_CLIENT_CERT`, `SUBSTRATE_ENV_TLS_CLIENT_KEY`, and
+  `SUBSTRATE_ENV_TLS_SERVER_NAME` to `curl` (`--cacert`, `--cert`, `--key`, `--connect-to`) for
+  port-forwarded TLS deployments. Documented the `--api-tls=off` default and `--api-tls=podcert`
+  TLS settings in `examples/openhands/README.md`, `demo.sh`, `_common.py`, and `fleet_rollout.py`
+  (Ref #376).
 - `ate-env-rl` (`SandboxHandle`): in benchmark modes (`ENV_BENCH_MODE=measure` or `trace`),
   fleet-acquired handles now run a `true` readiness probe (shared across concurrent `exec_async`
   callers on the same handle) before recording `ttfi` and `ready_to_first_command` on the first

@@ -95,7 +95,10 @@
 #                     ate-env manifest --port-proxy-atespaces, or the proxy
 #                     answers 403
 #   API               ate-env-api address for the CLI and the proxy
-#                     (default 127.0.0.1:7777; port-forward it)
+#                     (default 127.0.0.1:7777 for --api-tls=off. For default
+#                     TLS pass https://127.0.0.1:7777 with
+#                     SUBSTRATE_ENV_TLS_CA_FILE and
+#                     SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc)
 #   ATE_ENV, KUBECTL_ATE  binaries (default: on PATH)
 set -euo pipefail
 umask 077
@@ -114,6 +117,45 @@ TEMPLATE=${TEMPLATE:-oh-agent-server}
 BASE_IMAGE=${BASE_IMAGE:-docker.io/library/debian@sha256:7ff6ba31527b9e336162fa061746c366c4b2032f4d2cff2078bea43f78efe3f8}
 ATESPACE=${ATESPACE:-ate-env}
 API=${API:-127.0.0.1:7777}
+case "${API}" in
+[Hh][Tt][Tt][Pp]://*) API_URL="http://${API#*://}" ;;
+[Hh][Tt][Tt][Pp][Ss]://*) API_URL="https://${API#*://}" ;;
+*) API_URL="http://${API}" ;;
+esac
+API_URL="${API_URL%/}"
+curl_tls_args=()
+if [[ "${API_URL}" == https://* ]]; then
+  if [ -n "${SUBSTRATE_ENV_TLS_CA_FILE:-}" ]; then
+    curl_tls_args+=(--cacert "${SUBSTRATE_ENV_TLS_CA_FILE}")
+  fi
+  if [ -n "${SUBSTRATE_ENV_TLS_CLIENT_CERT:-}" ]; then
+    curl_tls_args+=(--cert "${SUBSTRATE_ENV_TLS_CLIENT_CERT}")
+  fi
+  if [ -n "${SUBSTRATE_ENV_TLS_CLIENT_KEY:-}" ]; then
+    curl_tls_args+=(--key "${SUBSTRATE_ENV_TLS_CLIENT_KEY}")
+  fi
+  if [ -n "${SUBSTRATE_ENV_TLS_SERVER_NAME:-}" ]; then
+    parsed_api=$(
+      API_URL="${API_URL}" python3 -c '
+import os, sys, urllib.parse
+raw = os.environ["API_URL"]
+u = urllib.parse.urlsplit(raw)
+host = u.hostname or ""
+if not host:
+    sys.stderr.write(f"invalid API URL (missing host): {raw}\n")
+    sys.exit(1)
+if ":" in host and not host.startswith("["):
+    host = f"[{host}]"
+port = u.port or 443
+path = u.path.rstrip("/")
+print(f"{host}\t{port}\t{path}")
+'
+    )
+    IFS=$'\t' read -r api_host api_port api_path <<<"${parsed_api}"
+    curl_tls_args+=(--connect-to "${SUBSTRATE_ENV_TLS_SERVER_NAME}:${api_port}:${api_host}:${api_port}")
+    API_URL="https://${SUBSTRATE_ENV_TLS_SERVER_NAME}:${api_port}${api_path}"
+  fi
+fi
 ATE_ENV=${ATE_ENV:-ate-env}
 KUBECTL_ATE=${KUBECTL_ATE:-kubectl-ate}
 if [ -n "${API_TOKEN:-}" ]; then
@@ -218,6 +260,7 @@ oh() {
   local id=$1
   shift
   curl -sS --max-time 120 \
+    ${curl_tls_args[@]+"${curl_tls_args[@]}"} \
     -H "X-Env-Id: ${id}" -H "X-Env-Atespace: ${ATESPACE}" -H "X-Env-Port: ${PORT}" \
     -H "@${headers}/key" "$@"
 }
@@ -273,7 +316,7 @@ for image in "${images[@]}"; do
   # actor is ready, which the guest gates on the same /health.
   code=000
   for _ in $(seq 1 120); do
-    code=$(oh "${id}" -o /dev/null -w '%{http_code}' "http://${API}/health" || true)
+    code=$(oh "${id}" -o /dev/null -w '%{http_code}' "${API_URL}/health" || true)
     [ "${code}" = 200 ] && break
     case "${code}" in
     400 | 401 | 403)
@@ -291,14 +334,14 @@ for image in "${images[@]}"; do
   echo "agent-server answering after $(($(date +%s) - t0))s"
 
   echo "-- command, run with the image's own /bin/sh:"
-  oh "${id}" -X POST -H 'Content-Type: application/json' "http://${API}/api/bash/execute_bash_command" -d "${body}" |
+  oh "${id}" -X POST -H 'Content-Type: application/json' "${API_URL}/api/bash/execute_bash_command" -d "${body}" |
     python3 -c 'import json,sys; r=json.load(sys.stdin); print(r.get("stdout", r).rstrip()); print("exit:", r.get("exit_code"))'
   echo "-- file download (/etc/os-release, first line):"
-  oh "${id}" "http://${API}/api/file/download?path=/etc/os-release" | head -1
+  oh "${id}" "${API_URL}/api/file/download?path=/etc/os-release" | head -1
   echo "-- without the session key (want HTTP 401):"
-  nokey=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
+  nokey=$(curl -sS ${curl_tls_args[@]+"${curl_tls_args[@]}"} -o /dev/null -w '%{http_code}' -X POST -H 'Content-Type: application/json' \
     -H "X-Env-Id: ${id}" -H "X-Env-Atespace: ${ATESPACE}" -H "X-Env-Port: ${PORT}" \
-    -H "@${headers}/proxy" -d '{"command": "true"}' "http://${API}/api/bash/execute_bash_command" || true)
+    -H "@${headers}/proxy" -d '{"command": "true"}' "${API_URL}/api/bash/execute_bash_command" || true)
   echo "HTTP ${nokey}"
   if [ "${nokey}" != 401 ]; then
     echo "the agent-server in ${id} answered HTTP ${nokey} without the session key, want 401: it may run without a key" >&2
@@ -317,7 +360,7 @@ done
 
 if [ "${KEEP:-}" = 1 ]; then
   step "kept: ${ids[*]}"
-  echo "reach one with: -H 'X-Env-Id: <id>' -H 'X-Env-Port: ${PORT}' -H \"X-Session-API-Key: \$SESSION_KEY\" http://${API}/..."
+  echo "reach one with: curl ${curl_tls_args[*]:+${curl_tls_args[*]} }-H 'X-Env-Id: <id>' -H 'X-Env-Port: ${PORT}' -H \"X-Session-API-Key: \$SESSION_KEY\" ${API_URL}/..."
   [ -n "${API_TOKEN:-}" ] && echo "  and -H \"X-Env-Authorization: Bearer \$API_TOKEN\""
   echo "delete with: ${ATE_ENV} --api ${API} delete <id> --atespace ${ATESPACE}"
 else
