@@ -24,14 +24,16 @@ from unittest.mock import AsyncMock, Mock
 import grpc
 import pytest
 
-from ate_env_rl import FleetConfig, SandboxFleet, observability
+from ate_env_rl import FleetConfig, SandboxFleet, SandboxHandle, observability
 from ate_env_rl.async_fleet import AsyncSandboxFleet
+from ate_env_rl.backend import SubstrateBackendDriver
 from ate_env_rl.config import (
     WARM_MAX_PROBE_TIMEOUT_S,
     WARM_MIN_PROBE_TIMEOUT_S,
     ValidationError,
 )
 from ate_env_rl.errors import InfrastructureError
+from ate_env_rl.runtime.mock import MockRuntimeHook
 from ate_env_rl.telemetry.trace_recorder import TraceFileSpanProcessor
 from ate_env_rl.types import EgressPolicy, Task
 
@@ -72,6 +74,52 @@ async def test_fl10_recycle_without_reset_is_unchanged(fleet_api, fake_stack):
             assert again.sandbox_id == first.sandbox_id
             first = again
         assert fakes.processes.start_calls == 0
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("operation", ["release", "recycle"])
+@pytest.mark.parametrize("custom_hook", [True, False])
+async def test_fl10_direct_handle_after_reuse(fake_stack, lifecycle_rpc_spy, mode, operation, custom_hook):
+    client, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+    driver = SubstrateBackendDriver(api_endpoint=client.endpoint)
+
+    async def call(obj, method, *args):
+        if mode == "sync":
+            return await asyncio.to_thread(getattr(obj, method), *args)
+        return await getattr(obj, method + "_async")(*args)
+
+    def handle(raw, runtime, ep):
+        return SandboxHandle(
+            sandbox_id=raw.instance_id, endpoint=raw.endpoint, task=TASK,
+            run_id=raw.run_id, backend=driver, runtime=runtime, data_plane=ep,
+        )
+
+    try:
+        first = await call(driver, "acquire", "default-template", "r")
+        old = handle(first, MockRuntimeHook(), None)
+        await call(handle(first, *driver.build_runtime(first)), "recycle")
+        second = await call(driver, "acquire", "default-template", "r")
+        sid = second.instance_id
+        assert sid == first.instance_id
+        if custom_hook:
+            current = handle(second, MockRuntimeHook(), None)
+        else:
+            current = handle(second, *driver.build_runtime(second))
+        # Neither the first handle nor a new runtime for the old claim owns it.
+        await call(old, "release")
+        await call(handle(first, *driver.build_runtime(first)), "release")
+        assert suspends == [sid] and not deletes
+        await call(current, operation)
+        await call(current, operation)
+        if operation == "release":
+            assert deletes == [sid] and not fakes.environments.environments
+        else:
+            assert suspends == [sid, sid] and not deletes
+            assert any(sid in pool for pool in driver._warm_paused_pool.values())
+    finally:
+        await call(driver, "reap", "r")
+        await call(driver, "close")
 
 
 async def test_fl10_release_with_phase_wrapper(fleet_api, fake_stack, lifecycle_rpc_spy, monkeypatch):
@@ -693,6 +741,18 @@ def test_fl11_fl13_invalid_recycle_settings(field, bad):
 
 @pytest.mark.parametrize("field", ["recycle_timeout_s", "max_reuses"])
 def test_fl11_fl13_rejected_recycle_value_repr(field):
+    class IntProxy:
+        __class__ = int
+
+        def __repr__(self):
+            return "proxy(-1)"
+
+        def __lt__(self, other):
+            return True
+
+        def __ge__(self, other):
+            return False
+
     class BrokenRepr:
         def __repr__(self):
             raise RuntimeError("cannot format value")
@@ -700,6 +760,7 @@ def test_fl11_fl13_rejected_recycle_value_repr(field):
     huge = 10**4500 if field == "recycle_timeout_s" else -(10**4500)
     for bad, expected in (
         (huge, "<large integer>"),
+        (IntProxy(), "proxy(-1)"),
         (BrokenRepr(), "<unprintable>"),
         ("x" * 500, "'" + "x" * 76 + "..."),
     ):

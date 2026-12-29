@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import copy
 import dataclasses
 import logging
 import math
@@ -2958,6 +2959,14 @@ class SubstrateBackendDriver(BackendDriver):
             )
         )
 
+    def _handle_instance(self, instance_id: str, runtime: Any) -> RawSandboxInstance | None:
+        """Bind a directly constructed handle once, before any release retries."""
+        instance = getattr(runtime, "_claimed_instance", None)
+        if isinstance(instance, RawSandboxInstance) and instance.instance_id == instance_id:
+            return instance
+        # A custom guest hook has no driver snapshot. Capture ownership now.
+        return self._owned_actors.get(instance_id)
+
     def _check_release_claim(self, claim: _ReleaseClaim) -> None:
         """Read the claim before guest work and recheck under the pop lock."""
         instance = self._owned_actors.get(claim.instance_id)
@@ -3065,9 +3074,11 @@ class SubstrateBackendDriver(BackendDriver):
                         if pooled:
                             if self._time_to_live_s is not None:
                                 self._ttl.set_state_nowait(instance_id, "pooled")
-                            instance.recycle_count += 1
+                            # Keep the old claim's count and the original egress key (FL-27).
+                            pooled_instance = copy.copy(instance)
+                            pooled_instance.recycle_count += 1
                             self._warm_paused_pool.setdefault(pool_key, []).append(instance_id)
-                            self._owned_actors[instance_id] = instance
+                            self._owned_actors[instance_id] = pooled_instance
                     if pooled:
                         self._observe("warm_add", 1)
                         logger.info("Recycled actor %s to paused warm pool", instance_id)
@@ -3421,13 +3432,15 @@ class SubstrateBackendDriver(BackendDriver):
         from ..runtime.substrate_env_client import SubstrateEnvClientRuntime
 
         ep = instance.data_planes.get(data_plane) or instance.data_planes.get("ate_env")
-        return SubstrateEnvClientRuntime(
+        runtime = SubstrateEnvClientRuntime(
             env_id=instance.instance_id,
             endpoint=ep.address if ep else instance.endpoint,
             atespace=self.atespace,
             client=self._client_for(instance.instance_id),
             loop_runner=self._get_loop_runner(),
-        ), ep
+        )
+        runtime._claimed_instance = instance
+        return runtime, ep
 
 
 def preflight_batch_size(domains: int, run_id_len: int = 9) -> int:

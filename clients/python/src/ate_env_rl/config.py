@@ -130,7 +130,7 @@ def _recycle_value_repr(value: object) -> str:
     """Keep a rejected value's repr from masking the validation error."""
     # 256 bits fit in 78 decimal digits. Avoid converting larger integers
     # even when Python's decimal digit limit is disabled.
-    if isinstance(value, int) and int.bit_length(value) > 256:
+    if issubclass(type(value), int) and int.bit_length(value) > 256:
         return "<large integer>"
     try:
         # A custom repr can return a str subclass with its own formatting.

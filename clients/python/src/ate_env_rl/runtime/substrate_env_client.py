@@ -59,6 +59,7 @@ from ..types import (
     EnvironmentStatus,
     ExecResult,
     GuestProbe,
+    RawSandboxInstance,
     ShellResult,
 )
 from .base import RuntimeGuestHook
@@ -220,6 +221,8 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
     Leverages ate_env_rl.Client and ate_env_rl.Env for process execution, streaming,
     and chunked file I/O over gRPC.
     """
+
+    _claimed_instance: RawSandboxInstance | None = None
 
     def __init__(
         self,

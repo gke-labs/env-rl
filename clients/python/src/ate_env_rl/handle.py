@@ -159,6 +159,12 @@ class SandboxHandle:
     _claimed_instance: RawSandboxInstance | None = field(default=None, repr=False, compare=False)
     _reset_failed: bool = field(default=False, init=False, repr=False, compare=False)
 
+    def __post_init__(self) -> None:
+        if self._claimed_instance is None and issubclass(type(self.backend), SubstrateBackendDriver):
+            self._claimed_instance = self.backend._handle_instance(self.sandbox_id, self.runtime)
+            if self._claimed_instance is not None:
+                self._recycle_count = self._claimed_instance.recycle_count
+
     @classmethod
     def _is_grade_command(cls, command: str | list[str]) -> bool:
         parts = [command] if isinstance(command, str) else [str(c) for c in command]
