@@ -18,13 +18,14 @@ import asyncio
 import logging
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, NoReturn
 
 from .backend.base import BackendDriver
+from .config import ValidationError
 from .errors import (
     CommandExecutionError,
     CommandTimeoutError,
@@ -54,6 +55,7 @@ from .types import (
     EgressPolicy,
     EgressPolicyUpdate,
     ExecResult,
+    SnapshotInfo,
     Task,
 )
 
@@ -134,6 +136,16 @@ class SandboxHandle:
         default=None, init=False, repr=False, compare=False
     )
     _on_release: Any = field(default=None, repr=False, compare=False)
+    # False for cold snapshot-seeded and forked handles so recycle deletes them
+    # instead of placing them in a warm pool (FL-81, FL-82).
+    _recyclable: bool = field(default=True, repr=False, compare=False)
+    # Fleet hooks for validating/merging snapshot labels and tracking run-owned
+    # snapshots (FL-80). None on standalone handles.
+    _prepare_snapshot_labels: Any = field(default=None, repr=False, compare=False)
+    _on_snapshot: Any = field(default=None, repr=False, compare=False)
+    # Effective worker selector recorded when max_running_per_pool is enabled,
+    # used to pick the inherited placement pool on fork (FL-82).
+    _worker_selector: dict[str, str] | None = field(default=None, repr=False, compare=False)
     # _released: a release or recycle succeeded. _releasing: one is running.
     _released: bool = field(default=False, init=False, repr=False, compare=False)
     _releasing: bool = field(default=False, init=False, repr=False, compare=False)
@@ -167,7 +179,7 @@ class SandboxHandle:
 
     @property
     def _can_recycle(self) -> bool:
-        return not self._egress_policy_changed and not self._sandbox_lost
+        return self._recyclable and not self._egress_policy_changed and not self._sandbox_lost
 
     def _span_ids(self) -> dict[str, Any]:
         return {
@@ -990,6 +1002,98 @@ class SandboxHandle:
             self._note_guest_error(exc, not_found_means_lost=True)
             raise
 
+    def _prepare_snapshot_call(
+        self, labels: Mapping[str, str] | None, shared: bool
+    ) -> dict[str, str] | None:
+        if not isinstance(shared, bool):
+            raise ValidationError(f"shared must be a bool, got {shared!r}")
+        if self._release_started():
+            raise RuntimeError(f"SandboxHandle {self.sandbox_id!r} is released or releasing")
+        if self._prepare_snapshot_labels is not None:
+            return self._prepare_snapshot_labels(labels, shared)
+        if labels is None:
+            return None
+        if not isinstance(labels, Mapping):
+            raise ValidationError(
+                f"labels must be a mapping or None, got {type(labels).__name__}"
+            )
+        return dict(labels)
+
+    def snapshot(
+        self,
+        name: str,
+        *,
+        time_to_live: float | timedelta | None = None,
+        labels: Mapping[str, str] | None = None,
+        shared: bool = False,
+    ) -> SnapshotInfo:
+        """Save this sandbox's environment as named snapshot ``name`` (FL-80).
+
+        Delegates through ``BackendDriver`` without calling ``RuntimeGuestHook``.
+        On ``SubstrateBackendDriver``, the call runs through ``LoopRunner.run``.
+        When ``shared`` is False on a fleet handle, the fleet tracks the
+        created snapshot for teardown regardless of
+        ``FleetConfig.label_environments``. When ``label_environments`` is True
+        and ``shared`` is False, the fleet merges ``FLEET_RUN_ID_LABEL`` and
+        ``FLEET_OWNER_LABEL`` into a copy of ``labels`` (leaving
+        ``FleetConfig.labels`` out). When ``shared`` is True, run labels are
+        omitted and teardown spares the snapshot. A failed call leaves the
+        snapshot untracked.
+        """
+        merged_labels = self._prepare_snapshot_call(labels, shared)
+        create_fn = getattr(self.backend, "create_snapshot", None)
+        if create_fn is None:
+            raise NotImplementedError(f"{type(self.backend).__name__} does not support snapshots")
+        info = create_fn(
+            name,
+            self.sandbox_id,
+            time_to_live=time_to_live,
+            labels=merged_labels,
+        )
+        if self._on_snapshot is not None:
+            self._on_snapshot(info.id, shared)
+        return info
+
+    async def snapshot_async(
+        self,
+        name: str,
+        *,
+        time_to_live: float | timedelta | None = None,
+        labels: Mapping[str, str] | None = None,
+        shared: bool = False,
+    ) -> SnapshotInfo:
+        """Asynchronously save this sandbox as named snapshot ``name`` (FL-80, FL-87).
+
+        Follows the same label, tracking, and error rules as ``snapshot``.
+        Uses ``backend.create_snapshot_async`` when present, and otherwise runs
+        ``backend.create_snapshot`` in a worker thread.
+        """
+        merged_labels = self._prepare_snapshot_call(labels, shared)
+        create_async = getattr(self.backend, "create_snapshot_async", None)
+        if create_async is not None:
+            info = await create_async(
+                name,
+                self.sandbox_id,
+                time_to_live=time_to_live,
+                labels=merged_labels,
+            )
+        else:
+            create_fn = getattr(self.backend, "create_snapshot", None)
+            if create_fn is None:
+                raise NotImplementedError(
+                    f"{type(self.backend).__name__} does not support snapshots"
+                )
+            info = await asyncio.to_thread(
+                create_fn,
+                name,
+                self.sandbox_id,
+                time_to_live=time_to_live,
+                labels=merged_labels,
+            )
+        if self._on_snapshot is not None:
+            self._on_snapshot(info.id, shared)
+        return info
+
     def is_alive(self, timeout: float | timedelta | None = None) -> bool:
         """Return whether the sandbox is still usable without running a command (FL-89).
 
@@ -1110,7 +1214,9 @@ class SandboxHandle:
         does not clear it. Command timeouts, cancellations, missing guest
         files, ``CommandStartError``, and ``SandboxProtocolError`` still pool,
         so callers that want to discard a sandbox after those outcomes should
-        call ``release()``.
+        call ``release()``. Cold snapshot-seeded handles and forked handles are
+        also deleted instead of pooled (FL-81, FL-82). A handle claimed from a
+        snapshot-keyed warm pool returns to that snapshot pool.
 
         Runs once per handle, as ``release`` does.
         """
@@ -1137,7 +1243,9 @@ class SandboxHandle:
         does not clear it. Command timeouts, cancellations, missing guest
         files, ``CommandStartError``, and ``SandboxProtocolError`` still pool,
         so callers that want to discard a sandbox after those outcomes should
-        call ``release()``.
+        call ``release()``. Cold snapshot-seeded handles and forked handles are
+        also deleted instead of pooled (FL-81, FL-82). A handle claimed from a
+        snapshot-keyed warm pool returns to that snapshot pool.
 
         Runs once per handle, as ``release`` does.
         """

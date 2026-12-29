@@ -305,6 +305,19 @@ entry too.
   uncreated replicas and owns created siblings for `wait=True` (or on teardown or drain). For
   `wait=False` without teardown or drain, it hands created siblings to background
   `_suspend_and_pool` tasks that keep their reservations until `suspend()` settles.
+- Snapshot-keyed warm pools (`FL-81`, `FL-86`) use a sentinel-tagged key
+  `(_SNAPSHOT_POOL_TAG, source_snapshot, policy_key)` in `_acquire_internal`, `_warm_pool_internal`,
+  `resize_pool_async`, `unwarm_pool_async`, and `_release_internal`. That key stays disjoint from
+  every string template key, so each snapshot pool follows the same single-key transitions and
+  `_reap_actors` drains it with every other pool. Refused `source_snapshot` creates follow the same
+  pre-ownership `refused` path as `FL-29`. Cold snapshot-seeded and forked instances carry
+  `metadata["recyclable"] = False`, so `_release_internal` skips `suspend()` and takes the existing
+  `recycle=False` delete path. `fork_async` (`FL-82`) is outside `modelled-code.json`: it reads
+  `_teardowns` before `ForkEnvironment`, owns returned copies under `WARM_POOL_RUN_ID` when
+  `_closing` or `_run_reaped_since` holds (matching `AcquireCommitSafe`), and never adds copies to
+  `_TtlRenewalController` because `ForkEnvironment` sets no environment deadline. A `fork_async`
+  cancelled mid-RPC cannot record or delete copy IDs because the server chooses random IDs by
+  default and caller-supplied `ids` may belong to pre-existing environments.
 - `warm_pool.dfy` makes a teardown permanent (`closed`). Its invariant `closed ==> pending == 0` and
   `Reap`'s `pending := 0` say a reap drops reservations, so modelling #221's first version (reap
   keeps them) against it fails at that clause. It cannot express bug A's symptom (a `warm_pool`

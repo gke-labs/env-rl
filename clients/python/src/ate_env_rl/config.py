@@ -18,9 +18,9 @@ import copy
 import math
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import MISSING, asdict, dataclass, field, fields
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from google.protobuf import json_format
 
@@ -28,10 +28,14 @@ from ._gen.ateenv.v1alpha import env_pb2
 from .faults import DEFAULT_INFRA_FAULT_RATE_TARGET, validate_target_rate
 from .types import (
     EgressPolicy,
+    Task,
     _egress_policy_from_pb,
     _egress_policy_key,
     _egress_policy_to_pb,
 )
+
+if TYPE_CHECKING:
+    from .handle import SandboxHandle
 
 BackendType = Literal["substrate", "mock"]
 StrategyType = Literal["none", "naive", "sliding", "pipelined"]
@@ -495,6 +499,15 @@ class FleetConfig:
     ready_timeout_s: float = 180.0
     step_timeout_s: float = 120.0
     time_to_live_s: float | None = None
+    # Optional task-level setup hook called once per (task.id, task.image,
+    # task.template) by ensure_task_snapshot (FL-110). SandboxFleet calls a
+    # synchronous hook on the caller thread. AsyncSandboxFleet awaits an async
+    # hook or runs a synchronous hook in a worker thread.
+    task_setup_snapshot: Callable[[Task, SandboxHandle], Awaitable[None] | None] | None = None
+    # Default time_to_live (seconds) passed to handle.snapshot by
+    # ensure_task_snapshot when time_to_live is None (FL-110). Must be positive
+    # and finite when set.
+    task_setup_snapshot_ttl_s: float | None = None
     auth_token: SecretStr | None = None
     auth_token_file: str | None = None
 
@@ -716,6 +729,31 @@ class FleetConfig:
             self, "time_to_live_s", validate_time_to_live_s(self.time_to_live_s, allow_none=True)
         )
 
+        if self.task_setup_snapshot is not None and not callable(self.task_setup_snapshot):
+            raise ValidationError(
+                "task_setup_snapshot must be callable or None, "
+                f"got {type(self.task_setup_snapshot).__name__}"
+            )
+        snap_ttl = self.task_setup_snapshot_ttl_s
+        if snap_ttl is not None:
+            if isinstance(snap_ttl, bool) or not isinstance(snap_ttl, (int, float)):
+                raise ValidationError(
+                    f"task_setup_snapshot_ttl_s must be a finite number > 0, got {snap_ttl!r}"
+                )
+            try:
+                snap_ttl_f = float(snap_ttl)
+                snap_ttl_finite = math.isfinite(snap_ttl_f)
+            except OverflowError as err:
+                raise ValidationError(
+                    "task_setup_snapshot_ttl_s must be a finite number > 0 "
+                    f"(got {type(snap_ttl).__name__} outside float range)"
+                ) from err
+            if not snap_ttl_finite or snap_ttl_f <= 0:
+                raise ValidationError(
+                    f"task_setup_snapshot_ttl_s must be a finite number > 0, got {snap_ttl_f!r}"
+                )
+            object.__setattr__(self, "task_setup_snapshot_ttl_s", snap_ttl_f)
+
         if self.auth_token is not None and self.auth_token_file is not None:
             raise ValidationError("Pass either auth_token or auth_token_file, not both")
 
@@ -739,6 +777,8 @@ class FleetConfig:
 
         Nested configs (``tracing``, ``observability``) become plain dicts,
         and ``egress_policy`` its protobuf JSON, which from_dict accepts.
+        ``task_setup_snapshot`` stays as the callable when set (or ``None``,
+        which stays JSON-serializable) so ``from_dict`` round-trips it.
         """
         res: dict[str, Any] = {}
         for f in fields(self):

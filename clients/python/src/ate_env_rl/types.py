@@ -25,6 +25,7 @@ import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from ._gen.ateenv.v1alpha import env_pb2, guest_pb2
@@ -32,6 +33,7 @@ from .errors import SandboxProtocolError
 
 if TYPE_CHECKING:
     from .env import Env
+    from .handle import SandboxHandle
 
 __all__ = [
     "EnvironmentStatus",
@@ -58,7 +60,9 @@ __all__ = [
     "EnvironmentPage",
     "SnapshotInfo",
     "SnapshotPage",
+    "SnapshotPoolKey",
     "ForkResult",
+    "FleetForkResult",
     "ProcessInfo",
     "ProcessOutput",
     "ShellResult",
@@ -362,7 +366,7 @@ class EgressPolicyUpdate:
 
 @dataclass(frozen=True)
 class TeardownReport:
-    """What ``teardown(verify=True)`` or ``verify_by_label`` found (FL-18, FL-19, FL-73).
+    """What ``teardown(verify=True)`` or ``verify_by_label`` found (FL-18, FL-19, FL-73, FL-84).
 
     For ``teardown(verify=True)``, ``checked`` is how many environments the
     reaps of the run deleted or tried to delete: the ones the fleet's backend
@@ -372,34 +376,46 @@ class TeardownReport:
     environments (``len(surviving)``).
 
     ``surviving`` lists the environments that still exist, and ``by_status``
-    counts them per status. In-process ``teardown(verify=True)`` never checks
-    environments that the fleet did not create (nor one whose create raised),
-    and a backend keeps targets for its last 64 reaped runs, so a verify past
-    that checks nothing and reports ``clean``.
+    counts them per status. ``snapshot_delete_failures`` is a read-only mapping
+    of run-owned snapshot ID to error message for snapshots whose teardown
+    delete failed (empty by default). In-process ``teardown(verify=True)`` never
+    checks environments that the fleet did not create (nor one whose create
+    raised), and a backend keeps targets for its last 64 reaped runs, so a
+    verify past that checks nothing and reports ``clean`` when no snapshot
+    delete failed.
     """
 
     checked: int
     surviving: tuple[str, ...] = ()
     by_status: Mapping[EnvironmentStatus, int] = field(default_factory=dict)
+    snapshot_delete_failures: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "snapshot_delete_failures",
+            MappingProxyType(dict(self.snapshot_delete_failures)),
+        )
 
     @property
     def clean(self) -> bool:
-        """True when no surviving environments remain.
+        """True when no surviving environments remain and no snapshot delete failed.
 
-        Also true when ``checked`` is 0 (for ``teardown(verify=True)``, no
-        reap of the run was recorded or all earlier targets were read as gone;
-        for ``verify_by_label``, no matching environments were found).
+        Also true when ``checked`` is 0 and ``snapshot_delete_failures`` is
+        empty (for ``teardown(verify=True)``, no reap of the run was recorded
+        or all earlier targets were read as gone; for ``verify_by_label``, no
+        matching environments were found).
         """
-        return not self.surviving
+        return not self.surviving and not self.snapshot_delete_failures
 
 
 @dataclass(frozen=True)
 class ReapReport:
-    """Result of cross-process ``reap_by_label`` or ``reap_orphans`` (FL-67 to FL-72).
+    """Result of ``reap_by_label``, ``reap_snapshots_by_label``, or ``reap_orphans`` (FL-67 to FL-72, FL-85).
 
-    ``matched`` lists the environment ids selected for deletion. When
-    ``dry_run`` is False, ``deleted``, ``already_gone``, and ``failed`` keys
-    partition ``matched``.
+    ``matched`` lists the environment or snapshot ids selected for deletion.
+    When ``dry_run`` is False, ``deleted``, ``already_gone``, and ``failed``
+    keys partition ``matched``.
     """
 
     matched: tuple[str, ...] = ()
@@ -464,6 +480,23 @@ class SnapshotPage:
 
 
 @dataclass(frozen=True)
+class SnapshotPoolKey:
+    """Warm-pool key naming a source snapshot (FL-86).
+
+    Distinct from plain ``str`` image keys, so a snapshot and an image with the
+    same string never share a warm pool, target, or claim counter.
+    """
+
+    source_snapshot: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source_snapshot, str) or not self.source_snapshot:
+            raise ValueError(
+                f"source_snapshot must be a non-empty str, got {self.source_snapshot!r}"
+            )
+
+
+@dataclass(frozen=True)
 class ForkResult:
     """Result of ``Client.fork_with_snapshot`` and ``Env.fork_with_snapshot``.
 
@@ -473,6 +506,20 @@ class ForkResult:
     """
 
     environments: list[Env]
+    source_tag: str
+
+
+@dataclass(frozen=True)
+class FleetForkResult:
+    """Result of ``SandboxFleet.fork_with_snapshot`` and ``AsyncSandboxFleet.fork_with_snapshot``.
+
+    ``handles`` is a ``list[SandboxHandle]``, so ``FleetForkResult`` is
+    unhashable. ``SandboxHandle`` is imported under ``TYPE_CHECKING`` to avoid
+    an import cycle. Pass ``localns={"SandboxHandle": SandboxHandle}`` when
+    calling ``typing.get_type_hints(FleetForkResult)``.
+    """
+
+    handles: list[SandboxHandle]
     source_tag: str
 
 
@@ -1105,6 +1152,9 @@ class RawSandboxInstance:
     rootfs_image: str | None = None
     # The egress policy of the create, None for a create without one (FL-20).
     egress_policy: EgressPolicy | None = None
+    # The snapshot tag that seeded this instance, or None for image/template
+    # creates (FL-81, FL-82, FL-86).
+    source_snapshot: str | None = None
     # The key of egress_policy, computed once here: a recycle pools the
     # sandbox by this key, not by a key computed again from a policy object
     # whose lists the caller can change after the create (FL-27). The

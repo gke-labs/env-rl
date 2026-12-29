@@ -329,6 +329,7 @@ class RunReport:
         "preflight_probe",
         "warm_pool",
         "acquire",
+        "fork",
         "process",
         "recycle",
         "release",

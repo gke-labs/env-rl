@@ -1,0 +1,2375 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Fleet SDK snapshot and fork orchestration tests: FL-80 to FL-87 and FL-110."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import gc
+import hashlib
+import json
+import logging
+import re
+import threading
+import time
+import typing
+import warnings
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from types import MappingProxyType
+from typing import Any, TypeVar
+
+import grpc
+import pytest
+
+from ate_env_rl import (
+    FLEET_OWNER_LABEL,
+    FLEET_RUN_ID_LABEL,
+    AsyncSandboxFleet,
+    EgressPolicy,
+    EgressRule,
+    EnvironmentStatus,
+    FailedPreconditionError,
+    FleetConfig,
+    FleetForkResult,
+    HttpRule,
+    HttpsRule,
+    InfrastructureError,
+    InvalidArgumentError,
+    LookaheadWarmer,
+    NotFoundError,
+    PreflightError,
+    ReapReport,
+    RpcError,
+    SandboxFleet,
+    SandboxHandle,
+    SandboxProtocolError,
+    SandboxStartError,
+    ServerInfo,
+    SnapshotInfo,
+    SnapshotOrigin,
+    SnapshotPage,
+    SnapshotPoolKey,
+    SnapshotStatus,
+    Task,
+    TeardownReport,
+    Template,
+    reap_snapshots_by_label,
+    reap_snapshots_by_label_async,
+)
+from ate_env_rl._gen.ateenv.v1alpha import env_pb2
+from ate_env_rl._pool_limiter import PoolRunningLimiter
+from ate_env_rl.backend.base import BackendDriver
+from ate_env_rl.backend.mock import MockBackendDriver
+from ate_env_rl.backend.substrate import SubstrateBackendDriver
+from ate_env_rl.config import WARM_POOL_RUN_ID, ValidationError
+from ate_env_rl.errors import START_FAILURE_NO_CAPACITY
+from ate_env_rl.loop_runner import LoopRunner
+from ate_env_rl.runtime.mock import MockRuntimeHook
+from ate_env_rl.types import EnvironmentSpec, RawSandboxInstance
+
+IMG_A = "docker.io/library/python@sha256:" + "a" * 64
+IMG_B = "docker.io/library/python@sha256:" + "b" * 64
+PYPI = EgressPolicy(rules=(EgressRule(https=HttpsRule(hostnames=("pypi.org",))),))
+GITHUB = EgressPolicy(rules=(EgressRule(http=HttpRule(hostnames=("github.com",))),))
+_T = TypeVar("_T")
+
+
+async def _with_fleet(endpoint: str, fn: Callable[[SandboxFleet], _T], **cfg_kw: Any) -> _T:
+    def _run() -> _T:
+        fleet = SandboxFleet(FleetConfig(backend="substrate", endpoint=endpoint, **cfg_kw))
+        try:
+            return fn(fleet)
+        finally:
+            fleet.close()
+
+    return await asyncio.to_thread(_run)
+
+
+def _seed_snapshot(
+    fakes: Any,
+    snap_id: str,
+    *,
+    atespace: str = "ate-env",
+    labels: dict[str, str] | None = None,
+    status: int = env_pb2.SNAPSHOT_STATUS_READY,
+    origin: int = env_pb2.SNAPSHOT_ORIGIN_USER,
+    template_name: str = "default-template",
+) -> env_pb2.Snapshot:
+    snap = env_pb2.Snapshot(
+        id=snap_id,
+        atespace=atespace,
+        source_environment_id="seed-env",
+        template=env_pb2.Template(name=template_name, atespace=atespace),
+        template_uid=f"uid-{template_name}",
+        status=status,
+        origin=origin,
+    )
+    snap.create_time.GetCurrentTime()
+    if labels:
+        snap.labels.update(labels)
+    fakes.environments.snapshots[(atespace, snap_id)] = snap
+    fakes.environments.snapshot_borrowers[(atespace, snap_id)] = set()
+    return snap
+
+
+class _ForbidRuntime(MockRuntimeHook):
+    """Runtime hook that fails if snapshot accesses any guest attribute."""
+
+    def __init__(self, sandbox_id: str) -> None:
+        super().__init__(sandbox_id=sandbox_id)
+        self.touched = False
+
+    def __getattribute__(self, name: str) -> Any:
+        if name in ("close", "touched", "__dict__", "__class__"):
+            return super().__getattribute__(name)
+        object.__setattr__(self, "touched", True)
+        raise AssertionError(f"RuntimeGuestHook.{name} must not be called by snapshot")
+
+
+class _LegacyDriver(BackendDriver):
+    """Minimal BackendDriver subclass without snapshot methods or source_snapshot."""
+
+    backend_name = "mock"
+
+    def __init__(self) -> None:
+        self.acquired: list[str] = []
+        self.released: list[tuple[str, bool]] = []
+        self.warmed: list[tuple[str, int]] = []
+
+    def preflight(self) -> None:
+        return None
+
+    def ensure_template(self, env: EnvironmentSpec) -> str:
+        return env.template_key()
+
+    def warm_pool(
+        self,
+        template_id: str,
+        replicas: int,
+        wait: bool = True,
+        run_id: str | None = None,
+        rootfs_image: str | None = None,
+    ) -> None:
+        self.warmed.append((template_id, replicas))
+
+    def unwarm_pool(self, template_id: str, rootfs_image: str | None = None) -> None:
+        return None
+
+    def pool_size(self, template_id: str, rootfs_image: str | None = None) -> int | None:
+        return 0
+
+    def acquire(
+        self,
+        template_id: str,
+        run_id: str,
+        timeout_s: float = 180.0,
+        rootfs_image: str | None = None,
+    ) -> RawSandboxInstance:
+        iid = f"legacy-{len(self.acquired)}"
+        self.acquired.append(iid)
+        return RawSandboxInstance(
+            instance_id=iid, endpoint="http://127.0.0.1:1", template_id=template_id, run_id=run_id
+        )
+
+    def release(self, instance_id: str, recycle: bool = False) -> None:
+        self.released.append((instance_id, recycle))
+
+    def reap(self, run_id: str) -> int:
+        return 0
+
+    def build_runtime(self, instance: RawSandboxInstance, data_plane: str = "ate_env"):
+        return MockRuntimeHook(sandbox_id=instance.instance_id), None
+
+
+class _DuckDriver:
+    """Duck-typed driver that does not inherit from BackendDriver."""
+
+    backend_name = "mock"
+
+    def acquire(
+        self,
+        template_id: str,
+        run_id: str,
+        timeout_s: float = 180.0,
+        rootfs_image: str | None = None,
+    ) -> RawSandboxInstance:
+        return RawSandboxInstance(
+            instance_id="duck-0",
+            endpoint="http://127.0.0.1:1",
+            template_id=template_id,
+            run_id=run_id,
+        )
+
+    def release(self, instance_id: str, recycle: bool = False) -> None:
+        return None
+
+    def reap(self, run_id: str) -> int:
+        return 0
+
+    def build_runtime(self, instance: RawSandboxInstance, data_plane: str = "ate_env"):
+        return MockRuntimeHook(sandbox_id=instance.instance_id), None
+
+
+# ---------------------------------------------------------------------------
+# FL-80: SandboxHandle.snapshot and snapshot_async
+# ---------------------------------------------------------------------------
+
+
+async def test_fl80_handle_snapshot_sync_and_async(fake_stack, monkeypatch):
+    """FL-80: snapshot uses BackendDriver and LoopRunner.run without asyncio.run or runtime."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+
+    loop_runner_calls = 0
+    orig_run = LoopRunner.run
+
+    def _spy_loop_run(self, coro, *args, **kwargs):
+        nonlocal loop_runner_calls
+        loop_runner_calls += 1
+        return orig_run(self, coro, *args, **kwargs)
+
+    def _forbid_asyncio_run(*args, **kwargs):
+        raise AssertionError("SandboxHandle.snapshot must never call asyncio.run")
+
+    monkeypatch.setattr(LoopRunner, "run", _spy_loop_run)
+    monkeypatch.setattr(asyncio, "run", _forbid_asyncio_run)
+
+    def _sync(fleet: SandboxFleet) -> tuple[SnapshotInfo, int, int]:
+        handle = fleet.acquire(Task(id="t1", image=IMG_A))
+        assert isinstance(handle, SandboxHandle)
+        orig_rt = handle.runtime
+        guard_rt = _ForbidRuntime(handle.sandbox_id)
+        handle.runtime = guard_rt
+        try:
+            before = loop_runner_calls
+            info = handle.snapshot("snap-sync", time_to_live=120, labels={"stage": "prep"})
+            after = loop_runner_calls
+            assert not guard_rt.touched
+        finally:
+            handle.runtime = orig_rt
+        assert info.id == "snap-sync"
+        assert info.source_environment_id == handle.sandbox_id
+        assert info.status == SnapshotStatus.READY
+        assert info.origin == SnapshotOrigin.USER
+        assert info.expire_time is not None
+        assert info.labels == {"stage": "prep"}
+        fleet.release(handle)
+        return info, before, after
+
+    info, before, after = await _with_fleet(client.endpoint, _sync, run_id="run-80-sync")
+    assert after == before + 1
+    assert info.atespace == "ate-env"
+    # Tracked and deleted on close() even with label_environments=False.
+    assert ("ate-env", "snap-sync") not in fakes.environments.snapshots
+
+    # Async path on AsyncSandboxFleet + SubstrateBackendDriver.
+    afleet = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", endpoint=client.endpoint, run_id="run-80-async")
+    )
+    try:
+        ah = await afleet.acquire(Task(id="t2", image=IMG_A))
+        orig_rt = ah.runtime
+        guard_rt = _ForbidRuntime(ah.sandbox_id)
+        ah.runtime = guard_rt
+        try:
+            ainfo = await ah.snapshot_async(
+                "snap-async", time_to_live=timedelta(seconds=60), labels={"k": "v"}
+            )
+            assert not guard_rt.touched
+        finally:
+            ah.runtime = orig_rt
+        assert ainfo.id == "snap-async"
+        assert ainfo.source_environment_id == ah.sandbox_id
+        assert ainfo.expire_time is not None
+        assert ainfo.labels == {"k": "v"}
+        await afleet.release(ah)
+        await afleet.teardown()
+    finally:
+        await afleet.close_async()
+    assert ("ate-env", "snap-async") not in fakes.environments.snapshots
+
+
+async def test_fl80_handle_snapshot_run_labels_and_shared_flag(fake_stack):
+    """FL-80: run labels merge only when label_environments=True and shared=False."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+
+    def _run_labeled(fleet: SandboxFleet) -> None:
+        h = fleet.acquire(Task(id="t1", image=IMG_A))
+        assert isinstance(h, SandboxHandle)
+        caller_labels = {"stage": "setup"}
+        owned = h.snapshot("s-owned", labels=caller_labels)
+        assert caller_labels == {"stage": "setup"}
+        # FleetConfig.labels ("team": "rl") is intentionally omitted from snapshots.
+        assert owned.labels == {
+            "stage": "setup",
+            FLEET_RUN_ID_LABEL: "run-80",
+            FLEET_OWNER_LABEL: "owner-80",
+        }
+
+        # labels=None still sends the two run labels.
+        owned_none = h.snapshot("s-none")
+        assert owned_none.labels == {
+            FLEET_RUN_ID_LABEL: "run-80",
+            FLEET_OWNER_LABEL: "owner-80",
+        }
+
+        # 30 caller labels succeed (32 total); 31 and reserved keys fail before RPC.
+        exact_30 = {f"k{i:02d}": "v" for i in range(30)}
+        s30 = h.snapshot("s-30", labels=exact_30)
+        assert len(s30.labels) == 32
+        for bad in (
+            {f"k{i:02d}": "v" for i in range(31)},
+            {FLEET_RUN_ID_LABEL: "other"},
+            {FLEET_OWNER_LABEL: "other"},
+            {"bad\nkey": "v"},
+        ):
+            with pytest.raises(ValidationError):
+                h.snapshot("s-bad", labels=bad)
+        assert ("ate-env", "s-bad") not in fakes.environments.snapshots
+
+        # shared=True carries only caller labels and is spared by teardown.
+        shared = h.snapshot("s-shared", labels={"keep": "yes"}, shared=True)
+        assert shared.labels == {"keep": "yes"}
+        shared_empty = h.snapshot("s-shared-empty", shared=True)
+        assert shared_empty.labels == {}
+
+        # Recreating a previously tracked shared=False ID as shared=True clears tracking.
+        h.snapshot("s-recreated", shared=False)
+        del fakes.environments.snapshots[("ate-env", "s-recreated")]
+        fakes.environments.snapshot_borrowers.pop(("ate-env", "s-recreated"), None)
+        h.snapshot("s-recreated", shared=True)
+        fleet.release(h)
+
+    await _with_fleet(
+        client.endpoint,
+        _run_labeled,
+        run_id="run-80",
+        label_environments=True,
+        owner="owner-80",
+        labels={"team": "rl"},
+    )
+    remaining = {sid for (_ns, sid) in fakes.environments.snapshots}
+    assert remaining == {"s-shared", "s-shared-empty", "s-recreated"}
+
+    # With label_environments=False and the metadata store off, run labels are omitted.
+    fakes.environments.environment_store = False
+
+    def _run_unlabeled(fleet: SandboxFleet) -> None:
+        h = fleet.acquire(Task(id="t2", image=IMG_A))
+        assert isinstance(h, SandboxHandle)
+        info = h.snapshot("s-off")
+        assert info.labels == {}
+        assert h.snapshot("s-off-shared", shared=True).labels == {}
+        fleet.release(h)
+
+    await _with_fleet(client.endpoint, _run_unlabeled, run_id="run-80-off")
+    assert ("ate-env", "s-off") not in fakes.environments.snapshots
+    assert ("ate-env", "s-off-shared") in fakes.environments.snapshots
+
+
+async def test_fl80_handle_snapshot_edge_cases_and_custom_drivers(fake_stack):
+    """FL-80: validation, released/standalone handles, failed RPC, sync-only/duck drivers."""
+    client, fakes = fake_stack
+
+    # Failed / cut-off RPC stays untracked even if a snapshot with that name exists later.
+    def _run_failed(fleet: SandboxFleet) -> None:
+        h = fleet.acquire(Task(id="t1", image=IMG_A))
+        assert isinstance(h, SandboxHandle)
+        fakes.environments.snapshot_fail = (grpc.StatusCode.UNAVAILABLE, "cut off")
+        with pytest.raises(RpcError):
+            h.snapshot("s-cutoff")
+        fakes.environments.snapshot_fail = None
+        _seed_snapshot(fakes, "s-cutoff")
+        fleet.release(h)
+
+    await _with_fleet(client.endpoint, _run_failed, run_id="run-80-fail")
+    assert ("ate-env", "s-cutoff") in fakes.environments.snapshots
+
+    # Validation and released handle on MockBackendDriver.
+    with SandboxFleet(FleetConfig(backend="mock", tenancy="custom-ns")) as fleet:
+        h = fleet.acquire(Task(id="t1", image="img"))
+        assert isinstance(h, SandboxHandle)
+        for bad_shared in (1, 0, "true", None):
+            with pytest.raises(ValidationError):
+                h.snapshot("s1", shared=bad_shared)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            h.snapshot("s1", labels=[("a", "b")])  # type: ignore[arg-type]
+        info = h.snapshot("s1")
+        assert info.atespace == "custom-ns"
+        fleet.release(h)
+        with pytest.raises(RuntimeError, match="released"):
+            h.snapshot("s2")
+        with pytest.raises(RuntimeError, match="released"):
+            await h.snapshot_async("s2")
+
+    # Standalone handle without fleet callbacks delegates straight to backend.
+    driver = MockBackendDriver()
+    raw = driver.acquire("tmpl", "r1")
+    standalone = SandboxHandle(
+        sandbox_id=raw.instance_id,
+        endpoint=raw.endpoint,
+        task=Task(id="s", image="img"),
+        run_id="r1",
+        backend=driver,
+        runtime=MockRuntimeHook(sandbox_id=raw.instance_id),
+    )
+    src_labels = {"a": "1"}
+    sinfo = standalone.snapshot("solo", labels=src_labels)
+    assert sinfo.labels == {"a": "1"} and src_labels == {"a": "1"}
+    with pytest.raises(ValidationError):
+        standalone.snapshot("solo-2", labels="bad")  # type: ignore[arg-type]
+
+    # Sync-only driver runs snapshot_async off the event loop thread.
+    loop_thread = threading.get_ident()
+    seen_threads: list[int] = []
+
+    class _ThreadSpyMock(MockBackendDriver):
+        def create_snapshot(self, *args, **kwargs):
+            seen_threads.append(threading.get_ident())
+            return super().create_snapshot(*args, **kwargs)
+
+    spy = _ThreadSpyMock()
+    afleet = AsyncSandboxFleet(FleetConfig(backend="mock"), driver=spy)
+    try:
+        ah = await afleet.acquire(Task(id="t", image="img"))
+        await ah.snapshot_async("s-thread")
+        assert seen_threads and seen_threads[0] != loop_thread
+        await afleet.teardown()
+    finally:
+        await afleet.close_async()
+    assert "s-thread" not in spy.snapshots
+
+    # Legacy BackendDriver subclass and duck-typed driver raise NotImplementedError.
+    for drv in (_LegacyDriver(), _DuckDriver()):
+        with SandboxFleet(FleetConfig(backend="mock"), driver=drv) as lf:  # type: ignore[arg-type]
+            lh = lf.acquire(Task(id="t", image="img"))
+            assert isinstance(lh, SandboxHandle)
+            with pytest.raises(NotImplementedError):
+                lh.snapshot("s")
+            with pytest.raises(NotImplementedError):
+                await lh.snapshot_async("s")
+            with pytest.raises(NotImplementedError):
+                lf.list_snapshots()
+            with pytest.raises(NotImplementedError):
+                lf.delete_snapshot("s")
+            with pytest.raises(NotImplementedError):
+                lf.fork(lh, 1)
+
+    # Concurrent delete_snapshot does not drop tracking of a recreated snapshot.
+    deleted_started = threading.Event()
+    allow_delete_return = threading.Event()
+
+    class _SlowDeleteMock(MockBackendDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pause = True
+
+        def delete_snapshot(self, name: str, *, force: bool = False) -> None:
+            super().delete_snapshot(name, force=force)
+            if self.pause:
+                self.pause = False
+                deleted_started.set()
+                allow_delete_return.wait(timeout=5)
+
+    slow = _SlowDeleteMock()
+    with SandboxFleet(FleetConfig(backend="mock"), driver=slow) as sf:
+        sh = sf.acquire(Task(id="t", image="img"))
+        assert isinstance(sh, SandboxHandle)
+        sh.snapshot("race")
+        t = threading.Thread(target=sf.delete_snapshot, args=("race",))
+        t.start()
+        assert deleted_started.wait(timeout=5)
+        sh.snapshot("race")
+        allow_delete_return.set()
+        t.join(timeout=5)
+        assert "race" in slow.snapshots
+    # Teardown on exit still deletes the recreated snapshot.
+    assert "race" not in slow.snapshots
+
+
+# ---------------------------------------------------------------------------
+# FL-81: acquire(..., source_snapshot=...) and recycle
+# ---------------------------------------------------------------------------
+
+
+async def test_fl81_fleet_acquire_from_source_snapshot(fake_stack):
+    """FL-81: snapshot acquire skips template/image pools and applies policy, labels, TTL."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+    _seed_snapshot(fakes, "base-snap", template_name="snap-tmpl")
+
+    def _run(fleet: SandboxFleet) -> None:
+        assert fakes.environments.server_info_calls == 0
+        with fleet.observer.run("none", backend="substrate") as report:
+            # First acquire triggers one shared lazy GetServerInfo for labels + TTL (FL-62/63).
+            h1 = fleet.acquire(
+                Task(id="t1", image=IMG_A, template="ignored-tmpl"),
+                source_snapshot="base-snap",
+            )
+            assert isinstance(h1, SandboxHandle)
+            assert fakes.environments.server_info_calls == 1
+            assert "ensure_template" not in report.phases
+            assert h1.claim_source == "cold_create"
+
+            req1 = fakes.environments.last_create_request
+            assert req1 is not None
+            assert req1.source_snapshot == "base-snap"
+            assert not req1.HasField("template")
+            assert req1.rootfs_image == ""
+            assert dict(req1.worker_selector) == {"ate-env/workerpool": "c4"}
+            assert req1.time_to_live.ToTimedelta() == timedelta(seconds=120)
+            assert dict(req1.labels) == {
+                "team": "rl",
+                FLEET_RUN_ID_LABEL: "run-81",
+                FLEET_OWNER_LABEL: "owner-81",
+            }
+            assert list(req1.egress_policy.rules[0].https.hostnames) == ["pypi.org"]
+            # TTL renewal tracks the snapshot-seeded environment.
+            assert isinstance(fleet.backend, SubstrateBackendDriver)
+            assert fleet.backend._sync(fleet.backend._ttl.is_tracked_async(h1.sandbox_id))
+            # FL-91 initial probe ran.
+            assert fakes.environments.probe_calls >= 1
+
+            # Warm an image pool for IMG_A; snapshot acquire must bypass it.
+            fleet.warm_image(IMG_A, replicas=1)
+            assert fleet.pool_size(IMG_A) == 1
+            h2 = fleet.acquire(
+                Task(id="t2", image=IMG_A, egress_policy=GITHUB),
+                source_snapshot="base-snap",
+            )
+            assert isinstance(h2, SandboxHandle)
+            assert h2.claim_source == "cold_create"
+            assert fleet.pool_size(IMG_A) == 1
+            req2 = fakes.environments.last_create_request
+            assert req2 is not None
+            assert list(req2.egress_policy.rules[0].http.hostnames) == ["github.com"]
+
+            # Image acquired_count stays 0; snapshot acquired_count tracks both policies.
+            assert fleet.acquired_count(IMG_A) == 0
+            assert fleet.acquired_count(SnapshotPoolKey("base-snap")) == 1
+            assert fleet.acquired_count(SnapshotPoolKey("base-snap"), egress_policy=GITHUB) == 1
+
+            # Sequence acquire and release_all.
+            batch = fleet.acquire(
+                [Task(id="b1", image=IMG_A), Task(id="b2", image=IMG_B)],
+                source_snapshot="base-snap",
+            )
+            assert isinstance(batch, list) and len(batch) == 2
+            assert fleet.release_all() == 4
+        assert report.claims == 4
+        assert report.phases["acquire"][0] == 4
+        assert report.phases["release"][0] == 4
+
+    await _with_fleet(
+        client.endpoint,
+        _run,
+        run_id="run-81",
+        label_environments=True,
+        owner="owner-81",
+        labels={"team": "rl"},
+        time_to_live_s=120.0,
+        egress_policy=PYPI,
+        node_selector={"ate-env/workerpool": "c4"},
+        placement={IMG_A: {"ate-env/domain": "d0"}},
+    )
+    # Pre-existing snapshot is untouched by teardown.
+    assert ("ate-env", "base-snap") in fakes.environments.snapshots
+
+
+async def test_fl81_snapshot_handle_recycle_does_not_pollute_image_pool(fake_stack):
+    """FL-81: cold snapshot recycle deletes; warm snapshot recycle respects pool and loss."""
+    client, fakes = fake_stack
+    _seed_snapshot(fakes, "snap-rec")
+
+    def _run(fleet: SandboxFleet) -> None:
+        fleet.warm_image(IMG_A, replicas=1)
+        snap_key = SnapshotPoolKey("snap-rec")
+
+        # Cold snapshot acquire: recycle deletes and records a release phase.
+        with fleet.observer.run("none", backend="substrate") as report:
+            cold = fleet.acquire(Task(id="c1", image=IMG_A), source_snapshot="snap-rec")
+            assert isinstance(cold, SandboxHandle)
+            assert cold.claim_source == "cold_create"
+            fleet.recycle(cold)
+        assert ("ate-env", cold.sandbox_id) not in fakes.environments.environments
+        assert fleet.pool_size(IMG_A) == 1
+        assert fleet.pool_size(snap_key) == 0
+        assert report.phases["release"][0] == 1
+        assert "recycle" not in report.phases
+
+        # Direct driver.release(recycle=True) on a cold snapshot instance also deletes.
+        raw_cold = fleet.backend.acquire("", fleet.run_id, source_snapshot="snap-rec")
+        fleet.backend.release(raw_cold.instance_id, recycle=True)
+        assert ("ate-env", raw_cold.instance_id) not in fakes.environments.environments
+        assert fleet.pool_size(snap_key) == 0
+
+        # Warm-claimed snapshot handle returns to its snapshot pool of the same policy.
+        fleet.set_pool_replicas(snap_key, 2)
+        fleet.set_pool_replicas(snap_key, 1, egress_policy=PYPI)
+        with fleet.observer.run("none", backend="substrate") as wreport:
+            warm = fleet.acquire(Task(id="w1", image=IMG_A), source_snapshot="snap-rec")
+            assert isinstance(warm, SandboxHandle)
+            assert warm.claim_source == "warm_pool"
+            assert fleet.pool_size(snap_key) == 1
+            fleet.recycle(warm)
+        assert fleet.pool_size(snap_key) == 2
+        assert fleet.pool_size(snap_key, egress_policy=PYPI) == 1
+        assert fleet.pool_size(IMG_A) == 1
+        assert wreport.phases["recycle"][0] == 1
+
+        # Egress policy change (FL-28) deletes a warm-claimed snapshot handle on recycle.
+        warm_eg = fleet.acquire(Task(id="w2", image=IMG_A), source_snapshot="snap-rec")
+        assert isinstance(warm_eg, SandboxHandle)
+        warm_eg.set_egress_policy(EgressPolicy())
+        fleet.recycle(warm_eg)
+        assert ("ate-env", warm_eg.sandbox_id) not in fakes.environments.environments
+        assert fleet.pool_size(snap_key) == 1
+
+        # is_alive() == False (FL-95) deletes a warm-claimed snapshot handle on recycle.
+        warm_lost = fleet.acquire(Task(id="w3", image=IMG_A), source_snapshot="snap-rec")
+        assert isinstance(warm_lost, SandboxHandle)
+        fakes.environments.environments[("ate-env", warm_lost.sandbox_id)].status = (
+            env_pb2.ENVIRONMENT_STATUS_CRASHED
+        )
+        assert warm_lost.is_alive() is False
+        fleet.recycle(warm_lost)
+        assert ("ate-env", warm_lost.sandbox_id) not in fakes.environments.environments
+        assert fleet.pool_size(snap_key) == 0
+
+    await _with_fleet(client.endpoint, _run, run_id="run-81-rec")
+
+    # MockBackendDriver mirrors cold vs warm-claimed recycle and loss deletion.
+    with SandboxFleet(FleetConfig(backend="mock")) as mf:
+        assert isinstance(mf.backend, MockBackendDriver)
+        seed = mf.acquire(Task(id="s", image="img"))
+        assert isinstance(seed, SandboxHandle)
+        seed.snapshot("msnap")
+        mf.release(seed)
+        mf.warm_image("img", replicas=1)
+
+        cold = mf.acquire(Task(id="c", image="img"), source_snapshot="msnap")
+        assert isinstance(cold, SandboxHandle)
+        mf.recycle(cold)
+        assert cold.sandbox_id not in mf.backend.instances
+        assert mf.pool_size("img") == 1
+        assert mf.pool_size(SnapshotPoolKey("msnap")) == 0
+
+        mf.set_pool_replicas(SnapshotPoolKey("msnap"), 1)
+        warm = mf.acquire(Task(id="w", image="img"), source_snapshot="msnap")
+        assert isinstance(warm, SandboxHandle) and warm.claim_source == "warm_pool"
+        assert mf.pool_size(SnapshotPoolKey("msnap")) == 0
+        mf.recycle(warm)
+        assert mf.pool_size(SnapshotPoolKey("msnap")) == 1
+        assert mf.pool_size("img") == 1
+
+        warm2 = mf.acquire(Task(id="w2", image="img"), source_snapshot="msnap")
+        assert isinstance(warm2, SandboxHandle)
+        mf.backend.lose(warm2.sandbox_id)
+        assert warm2.is_alive() is False
+        mf.recycle(warm2)
+        assert warm2.sandbox_id not in mf.backend.instances
+        assert mf.pool_size(SnapshotPoolKey("msnap")) == 0
+
+
+async def test_fl81_fleet_acquire_snapshot_errors_and_pool_limits(fake_stack):
+    """FL-81: validation, error mapping, sequence rollback, pool limits, legacy driver."""
+    client, fakes = fake_stack
+    _seed_snapshot(fakes, "ok-snap")
+    _seed_snapshot(fakes, "del-snap", status=env_pb2.SNAPSHOT_STATUS_DELETING)
+
+    def _run(fleet: SandboxFleet) -> None:
+        for bad in ("", 123, ["s"]):
+            with pytest.raises(ValidationError):
+                fleet.acquire(Task(id="t", image=IMG_A), source_snapshot=bad)  # type: ignore[arg-type]
+        assert fakes.environments.call_log == []
+
+        with pytest.raises(SandboxStartError, match="Snapshot 'missing'") as nf:
+            fleet.acquire(Task(id="t", image=IMG_A), source_snapshot="missing")
+        assert isinstance(nf.value.__cause__, NotFoundError)
+
+        with pytest.raises(SandboxStartError, match="Snapshot 'del-snap'") as fp:
+            fleet.acquire(Task(id="t", image=IMG_A), source_snapshot="del-snap")
+        assert isinstance(fp.value.__cause__, FailedPreconditionError)
+
+        # InvalidArgumentError stops after one attempt.
+        before = fakes.environments.call_log.count("create")
+        with pytest.raises(SandboxStartError) as ia:
+            fleet.acquire(Task(id="t", image=IMG_A), source_snapshot="BAD_NAME")
+        assert isinstance(ia.value.__cause__, InvalidArgumentError)
+        assert fakes.environments.call_log.count("create") - before == 1
+
+        # Unmarked RESOURCE_EXHAUSTED stays non-retryable (FL-111).
+        fakes.environments.create_fail = (grpc.StatusCode.RESOURCE_EXHAUSTED, "quota hit")
+        before = fakes.environments.call_log.count("create")
+        with pytest.raises(SandboxStartError, match="quota hit") as re_err:
+            fleet.acquire(Task(id="t", image=IMG_A), source_snapshot="ok-snap")
+        fakes.environments.create_fail = None
+        assert re_err.value.retryable is False
+        assert fakes.environments.call_log.count("create") - before == 1
+
+        # Pool slot uses node_selector ("default" here), and sequence rollback frees slots.
+        h = fleet.acquire(Task(id="p1", image=IMG_A), source_snapshot="ok-snap")
+        assert isinstance(h, SandboxHandle)
+        assert fleet.running_per_pool() == {"default": 1}
+        with pytest.raises(SandboxStartError) as cap_err:
+            fleet.acquire(Task(id="p2", image=IMG_A), timeout_s=0.05, source_snapshot="ok-snap")
+        assert cap_err.value.reason == START_FAILURE_NO_CAPACITY
+        fleet.release(h)
+        assert fleet.running_per_pool() == {}
+
+        before_envs = set(fakes.environments.environments)
+        with pytest.raises(SandboxStartError) as seq_err:
+            fleet.acquire(
+                [Task(id="s1", image=IMG_A), Task(id="s2", image=IMG_A)],
+                timeout_s=0.05,
+                source_snapshot="ok-snap",
+            )
+        assert seq_err.value.reason == START_FAILURE_NO_CAPACITY
+        assert fleet.running_per_pool() == {}
+        assert fleet.release_all() == 0
+        assert set(fakes.environments.environments) == before_envs
+
+    await _with_fleet(
+        client.endpoint,
+        _run,
+        run_id="run-81-err",
+        max_running_per_pool={"default": 1, "d0": 5},
+        placement={IMG_A: {"ate-env/domain": "d0"}},
+    )
+
+    # Legacy driver without source_snapshot works when omitted and raises when set.
+    legacy = _LegacyDriver()
+    with SandboxFleet(FleetConfig(backend="mock"), driver=legacy) as lf:
+        lf.warm_image("img", replicas=1)
+        h = lf.acquire(Task(id="t", image="img"))
+        assert isinstance(h, SandboxHandle)
+        lf.release(h)
+        assert lf.pool_size(SnapshotPoolKey("s")) is None
+        with pytest.raises(NotImplementedError):
+            lf.acquire(Task(id="t2", image="img"), source_snapshot="s")
+        with pytest.raises(NotImplementedError):
+            lf.set_pool_replicas(SnapshotPoolKey("s"), 1)
+        with pytest.raises(NotImplementedError):
+            lf.unwarm_image(SnapshotPoolKey("s"))
+
+
+# ---------------------------------------------------------------------------
+# FL-82: fork and fork_with_snapshot
+# ---------------------------------------------------------------------------
+
+
+async def test_fl82_fleet_fork_from_handle_and_snapshot(fake_stack):
+    """FL-82: fork from live handle or snapshot, no copied labels/TTL, recycle deletes."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+    hints = typing.get_type_hints(FleetForkResult, localns={"SandboxHandle": SandboxHandle})
+    assert hints["handles"] == list[SandboxHandle] and hints["source_tag"] is str
+
+    def _run(fleet: SandboxFleet) -> None:
+        with fleet.observer.run("none", backend="substrate") as report:
+            src = fleet.acquire(Task(id="src", image=IMG_A))
+            assert isinstance(src, SandboxHandle)
+            probes_before = fakes.environments.probe_calls
+            copies = fleet.fork(
+                src,
+                2,
+                id_prefix="cp",
+                snapshot_id="kept-snap",
+                snapshot_time_to_live=300,
+                worker_selector={"ate-env/domain": "d1"},
+            )
+            assert [c.sandbox_id for c in copies] == ["cp-0", "cp-1"]
+            # FL-91 probes each copy without waking it from SUSPENDED.
+            assert fakes.environments.probe_calls == probes_before + 2
+            assert isinstance(fleet.backend, SubstrateBackendDriver)
+            for c in copies:
+                env = fakes.environments.environments[("ate-env", c.sandbox_id)]
+                assert env.status == env_pb2.ENVIRONMENT_STATUS_SUSPENDED
+                assert dict(env.labels) == {}
+                assert not env.HasField("expire_time")
+                assert dict(env.worker_selector) == {"ate-env/domain": "d1"}
+                assert "labels" not in fleet.backend._owned_actors[c.sandbox_id].metadata
+                assert not fleet.backend._sync(fleet.backend._ttl.is_tracked_async(c.sandbox_id))
+                assert c.task is src.task
+
+            # Fork from snapshot string with count=0 inferred from ids.
+            snap_copies = fleet.fork("kept-snap", ids=["sc-0", "sc-1"])
+            assert [c.sandbox_id for c in snap_copies] == ["sc-0", "sc-1"]
+            assert snap_copies[0].task == Task(id="sc-0", image="")
+
+            # Recycle on a forked handle deletes it instead of pooling it.
+            fleet.recycle(copies[0])
+            assert ("ate-env", "cp-0") not in fakes.environments.environments
+            assert fleet.pool_size(IMG_A) == 0
+            assert fleet.pool_size(SnapshotPoolKey("kept-snap")) == 0
+
+            # Remaining handles (src, cp-1, sc-0, sc-1) are tracked by release_all.
+            assert fleet.release_all() == 4
+        assert report.claims == 5
+        assert report.phases["fork"][0] == 2
+        assert report.phases["release"][0] == 5
+        assert "recycle" not in report.phases
+
+        # Validation: released handle, empty string, wrong types.
+        with pytest.raises(RuntimeError, match="released"):
+            fleet.fork(src, 1)
+        for bad_src in ("", 123, None):
+            with pytest.raises(ValidationError):
+                fleet.fork(bad_src, 1)  # type: ignore[arg-type]
+        for bad_count in (True, False, 1.5, "2"):
+            with pytest.raises(ValidationError):
+                fleet.fork("kept-snap", bad_count)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            fleet.fork("kept-snap", 1, ids="ab")
+        with pytest.raises(ValidationError):
+            fleet.fork("kept-snap", 1, worker_selector={1: "v"})  # type: ignore[dict-item]
+
+    await _with_fleet(
+        client.endpoint,
+        _run,
+        run_id="run-82",
+        label_environments=True,
+        owner="owner-82",
+        time_to_live_s=120.0,
+    )
+    # snapshot_id created via fork is caller-managed and spared by teardown.
+    kept = fakes.environments.snapshots[("ate-env", "kept-snap")]
+    assert kept.HasField("expire_time")
+    assert dict(kept.labels) == {}
+
+
+async def test_fl82_fleet_fork_with_snapshot_registers_handles_and_cleans_on_error(fake_stack):
+    """FL-82: fork_with_snapshot returns FleetForkResult and leaves zero handles on error."""
+    client, fakes = fake_stack
+    _seed_snapshot(fakes, "seed-82")
+
+    def _run(fleet: SandboxFleet) -> None:
+        with fleet.observer.run("none", backend="substrate") as report:
+            res = fleet.fork_with_snapshot("seed-82", 2, id_prefix="ok")
+            assert isinstance(res, FleetForkResult)
+            assert res.source_tag == "seed-82"
+            assert [h.sandbox_id for h in res.handles] == ["ok-0", "ok-1"]
+            assert fleet.running_per_pool() == {"default": 2}
+            fleet.release(res.handles)
+            assert fleet.running_per_pool() == {}
+
+            # Server error leaves zero registered handles and frees pool slots.
+            fakes.environments.fork_fail = (grpc.StatusCode.INTERNAL, "fork boom")
+            with pytest.raises(RpcError, match="fork boom"):
+                fleet.fork_with_snapshot("seed-82", 2, id_prefix="bad")
+            fakes.environments.fork_fail = None
+            assert fleet.release_all() == 0
+            assert fleet.running_per_pool() == {}
+
+            # Partial post-RPC failure closes built runtimes, deletes all copies, frees slots.
+            orig_build = fleet._build_runtime
+            calls = 0
+            closed: list[str] = []
+
+            def _fail_second(raw_inst):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise RuntimeError("runtime setup boom")
+                rt, dp = orig_build(raw_inst)
+                orig_close = rt.close
+
+                def _track_close():
+                    closed.append(raw_inst.instance_id)
+                    orig_close()
+
+                rt.close = _track_close  # type: ignore[method-assign]
+                return rt, dp
+
+            fleet._build_runtime = _fail_second  # type: ignore[method-assign]
+            try:
+                with pytest.raises(RuntimeError, match="runtime setup boom"):
+                    fleet.fork_with_snapshot("seed-82", 3, id_prefix="part")
+            finally:
+                fleet._build_runtime = orig_build  # type: ignore[method-assign]
+
+            assert closed == ["part-0"]
+            for i in range(3):
+                assert ("ate-env", f"part-{i}") not in fakes.environments.environments
+            assert fleet.release_all() == 0
+            assert fleet.running_per_pool() == {}
+        assert report.phases["fork"][0] == 3
+
+        # Teardown reaps forked handles left open, and snapshot_id clears stale tracking.
+        src = fleet.acquire(Task(id="src", image=IMG_A))
+        assert isinstance(src, SandboxHandle)
+        src.snapshot("reused", shared=False)
+        del fakes.environments.snapshots[("ate-env", "reused")]
+        fakes.environments.snapshot_borrowers.pop(("ate-env", "reused"), None)
+        forked = fleet.fork_with_snapshot(src, 1, ids=["left-0"], snapshot_id="reused")
+        assert forked.source_tag == "reused"
+        td = fleet.teardown(verify=True)
+        assert td is not None and td.clean and td.checked == 2
+
+    await _with_fleet(
+        client.endpoint, _run, run_id="run-82-err", max_running_per_pool=4
+    )
+    assert ("ate-env", "left-0") not in fakes.environments.environments
+    assert ("ate-env", "reused") in fakes.environments.snapshots
+
+
+async def test_fl82_fleet_fork_pool_limits_and_overlapping_reap(fake_stack, monkeypatch):
+    """FL-82: atomic multi-slot pool limits, selector resolution, and reap-overlap ownership."""
+    cfg = FleetConfig(
+        backend="mock",
+        max_running_per_pool={"d0": 3, "d1": 2, "default": 3},
+        placement={IMG_A: {"ate-env/domain": "d0"}},
+        acquire_timeout_s=10.0,
+    )
+    with SandboxFleet(cfg) as fleet:
+        src = fleet.acquire(Task(id="src", image=IMG_A))
+        assert isinstance(src, SandboxHandle)
+        src.snapshot("snap-p", shared=True)
+        assert fleet.running_per_pool() == {"ate-env/domain=d0": 1}
+
+        # Inherits source handle's d0 pool when worker_selector is omitted.
+        d0_copies = fleet.fork(src, 2)
+        assert fleet.running_per_pool() == {"ate-env/domain=d0": 3}
+
+        # Explicit worker_selector picks d1; count=0 uses len(ids).
+        d1_copies = fleet.fork(src, ids=["d1-a", "d1-b"], worker_selector={"ate-env/domain": "d1"})
+        assert fleet.running_per_pool() == {"ate-env/domain=d0": 3, "ate-env/domain=d1": 2}
+
+        # Snapshot source without worker_selector uses "default".
+        def_copies = fleet.fork("snap-p", 2)
+        assert fleet.running_per_pool()["default"] == 2
+
+        # count > cap fails fast without waiting acquire_timeout_s (10 s).
+        t0 = time.monotonic()
+        with pytest.raises(SandboxStartError, match="cannot satisfy") as err:
+            fleet.fork("snap-p", 4)
+        assert time.monotonic() - t0 < 1.0
+        assert err.value.reason == START_FAILURE_NO_CAPACITY
+        assert isinstance(err.value.__cause__, TimeoutError)
+
+        # Invalid count=100 reaches backend and raises InvalidArgumentError.
+        with pytest.raises(InvalidArgumentError):
+            fleet.fork("snap-p", 100)
+
+        fleet.release([*d0_copies, *d1_copies, *def_copies, src])
+        assert fleet.running_per_pool() == {}
+
+        # Two concurrent fork(2) calls on cap 3 do not deadlock via hold-and-wait.
+        def _fork_and_release(i: int) -> int:
+            hs = fleet.fork("snap-p", 2, id_prefix=f"c{i}")
+            time.sleep(0.02)
+            fleet.release(hs)
+            return len(hs)
+
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            assert list(ex.map(_fork_and_release, (0, 1))) == [2, 2]
+        assert fleet.running_per_pool() == {}
+
+    # Cancelling a head count=2 waiter wakes a queued count=1 waiter immediately.
+    limiter = PoolRunningLimiter()
+    held, _ = await limiter.acquire_async("p", 2, 1.0)
+    big = asyncio.create_task(limiter.acquire_many_async("p", 2, 2, 5.0))
+    await asyncio.sleep(0)
+    small = asyncio.create_task(limiter.acquire_async("p", 2, 5.0))
+    await asyncio.sleep(0)
+    assert not big.done() and not small.done()
+    big.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await big
+    small_lease, waited = await asyncio.wait_for(small, timeout=1.0)
+    assert waited is True
+    limiter.release(held)
+    limiter.release(small_lease)
+    assert limiter.running_counts() == {}
+
+    # Fork overlapping its own run's reap owns copies under WARM_POOL_RUN_ID (AC-15.10).
+    client, fakes = fake_stack
+    _seed_snapshot(fakes, "reap-snap")
+    driver = SubstrateBackendDriver(client=client, atespace="ate-env")
+    entered = asyncio.Event()
+    proceed = asyncio.Event()
+    orig_fork = client.fork_with_snapshot
+
+    async def _paused_fork(*args, **kwargs):
+        entered.set()
+        await proceed.wait()
+        return await orig_fork(*args, **kwargs)
+
+    monkeypatch.setattr(client, "fork_with_snapshot", _paused_fork)
+    try:
+        fork_task = asyncio.create_task(
+            driver.fork_async("run-a", 2, source_snapshot="reap-snap", id_prefix="ov")
+        )
+        await entered.wait()
+        await driver.reap_async("run-a")
+        proceed.set()
+        insts, _tag = await fork_task
+        for inst in insts:
+            assert driver._owned_actors[inst.instance_id].run_id == WARM_POOL_RUN_ID
+        # A later reap of a different run deletes them.
+        assert await driver.reap_async("run-b") == 2
+        assert ("ate-env", "ov-0") not in fakes.environments.environments
+        assert ("ate-env", "ov-1") not in fakes.environments.environments
+    finally:
+        await driver.close_async()
+
+
+# ---------------------------------------------------------------------------
+# FL-83: list_snapshots, delete_snapshot, and MockBackendDriver
+# ---------------------------------------------------------------------------
+
+
+async def test_fl83_fleet_list_and_delete_snapshots(fake_stack):
+    """FL-83: list_snapshots and delete_snapshot delegate, propagate errors, and evict."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+    setup_calls = 0
+
+    def _setup(task: Task, handle: SandboxHandle) -> None:
+        nonlocal setup_calls
+        setup_calls += 1
+
+    def _run(fleet: SandboxFleet) -> None:
+        task = Task(id="t1", image=IMG_A)
+        snap = fleet.ensure_task_snapshot(task, name="s-cached", labels={"kind": "a"})
+        assert setup_calls == 1
+        _seed_snapshot(fakes, "fork-0001", origin=env_pb2.SNAPSHOT_ORIGIN_FORK)
+        _seed_snapshot(fakes, "s-other", labels={"kind": "b"})
+
+        page = fleet.list_snapshots()
+        assert isinstance(page, SnapshotPage)
+        assert [s.id for s in page.snapshots] == ["s-cached", "s-other"]
+
+        with_internal = fleet.list_snapshots(include_internal=True)
+        assert [s.id for s in with_internal.snapshots] == ["fork-0001", "s-cached", "s-other"]
+
+        filtered = fleet.list_snapshots(label_selector={"kind": "a"})
+        assert [s.id for s in filtered.snapshots] == ["s-cached"]
+
+        # Borrower blocks delete(force=False) with FailedPreconditionError.
+        borrower = fleet.acquire(Task(id="b", image=IMG_A), source_snapshot=snap.id)
+        assert isinstance(borrower, SandboxHandle)
+        with pytest.raises(FailedPreconditionError):
+            fleet.delete_snapshot("s-cached")
+        # Still cached after failed delete.
+        assert fleet.ensure_task_snapshot(task).id == "s-cached"
+        assert setup_calls == 1
+
+        # force=True deletes, drops tracking, and evicts cache.
+        assert fleet.delete_snapshot("s-cached", force=True) is None
+        fleet.release(borrower)
+        snap2 = fleet.ensure_task_snapshot(task, name="s-cached-2")
+        assert snap2.id == "s-cached-2" and setup_calls == 2
+
+        # NotFoundError propagates and also drops tracking and evicts cache.
+        del fakes.environments.snapshots[("ate-env", "s-cached-2")]
+        with pytest.raises(NotFoundError):
+            fleet.delete_snapshot("s-cached-2")
+        fakes.environments.snapshot_deleted_call_ids.clear()
+        fleet.teardown()
+        assert fakes.environments.snapshot_deleted_call_ids == []
+
+        snap3 = fleet.ensure_task_snapshot(task, name="s-cached-3")
+        assert snap3.id == "s-cached-3" and setup_calls == 3
+
+    await _with_fleet(
+        client.endpoint, _run, run_id="run-83", task_setup_snapshot=_setup
+    )
+
+
+async def test_fl83_fleet_list_snapshots_pagination(fake_stack):
+    """FL-83: list_snapshots passes page_size and page_token through across pages."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+    for i in range(5):
+        _seed_snapshot(fakes, f"snap-{i}", labels={"grp": "even" if i % 2 == 0 else "odd"})
+
+    def _run(fleet: SandboxFleet) -> None:
+        seen: list[str] = []
+        token = ""
+        while True:
+            page = fleet.list_snapshots(page_size=2, page_token=token)
+            seen.extend(s.id for s in page.snapshots)
+            token = page.next_page_token
+            if not token:
+                break
+        assert seen == [f"snap-{i}" for i in range(5)]
+        assert fakes.environments.snapshot_list_page_sizes == [2, 2, 2]
+
+        fakes.environments.snapshot_list_page_sizes.clear()
+        evens: list[str] = []
+        token = ""
+        while True:
+            page = fleet.list_snapshots(
+                label_selector={"grp": "even"}, page_size=2, page_token=token
+            )
+            evens.extend(s.id for s in page.snapshots)
+            token = page.next_page_token
+            if not token:
+                break
+        assert evens == ["snap-0", "snap-2", "snap-4"]
+        assert fakes.environments.snapshot_list_page_sizes == [2, 2]
+
+    await _with_fleet(client.endpoint, _run, run_id="run-83-page")
+
+
+def test_fl83_mock_backend_snapshot_and_fork():
+    """FL-83: MockBackendDriver implements snapshot/fork semantics and thread safety."""
+    driver = MockBackendDriver(atespace="ns-1", time_to_live_s=120.0)
+    driver.configure_labels("r1", "o1", {"env": "test"})
+    src = driver.acquire("tmpl-a", "r1", egress_policy=PYPI)
+    src.metadata["worker_selector"] = {"ate-env/domain": "d0"}
+
+    # create_snapshot validation and duplicate error (RpcError ALREADY_EXISTS).
+    with pytest.raises(InvalidArgumentError):
+        driver.create_snapshot("BAD", src.instance_id)
+    with pytest.raises(InvalidArgumentError):
+        driver.create_snapshot("fork-reserved", src.instance_id)
+    with pytest.raises(InvalidArgumentError):
+        driver.create_snapshot("s1", "BAD_ENV")
+    with pytest.raises(InvalidArgumentError):
+        driver.create_snapshot("s1", src.instance_id, time_to_live=-1)
+    with pytest.raises(InvalidArgumentError):
+        driver.create_snapshot("s1", src.instance_id, time_to_live=timedelta(days=200_000))
+    with pytest.raises(TypeError):
+        driver.create_snapshot("s1", src.instance_id, time_to_live=True)
+    with pytest.raises(ValueError):
+        driver.create_snapshot("s1", src.instance_id, time_to_live=1e-9)
+    with pytest.raises(InvalidArgumentError):
+        driver.create_snapshot("s1", src.instance_id, labels={f"k{i}": "v" for i in range(33)})
+    with pytest.raises(InvalidArgumentError):
+        driver.create_snapshot("s1", src.instance_id, labels=[])  # type: ignore[arg-type]
+    with pytest.raises(NotFoundError):
+        driver.create_snapshot("s1", "missing-env")
+
+    s1 = driver.create_snapshot("s1", src.instance_id, time_to_live=60, labels={"a": "1", "e": ""})
+    assert s1.atespace == "ns-1" and s1.expire_time is not None
+    assert s1.template == Template(name="tmpl-a", atespace="ns-1")
+    # Returned labels are unaliased.
+    assert isinstance(s1.labels, dict)
+    s1.labels["mutated"] = "x"
+    assert "mutated" not in driver.snapshots["s1"].labels
+
+    s0 = driver.create_snapshot("s0", src.instance_id, time_to_live=0, labels={"a": "1"})
+    assert s0.expire_time is None
+    with pytest.raises(RpcError) as dup:
+        driver.create_snapshot("s1", src.instance_id)
+    assert dup.value.code == grpc.StatusCode.ALREADY_EXISTS
+
+    # fork validation, snapshot_id, snapshot_time_to_live, worker_selector, and borrowers.
+    for bad_kw in (
+        {"count": 1},
+        {"count": 1, "source_environment_id": src.instance_id, "source_snapshot": "s1"},
+        {"count": 1, "source_snapshot": "s1", "snapshot_id": "x"},
+        {"count": 1, "source_snapshot": "s1", "snapshot_time_to_live": 0},
+        {"count": 1, "source_environment_id": src.instance_id, "snapshot_time_to_live": 0},
+        {"count": 0, "source_snapshot": "s1"},
+        {"count": 65, "source_snapshot": "s1"},
+        {"count": 2, "source_snapshot": "s1", "ids": ["a", "a"]},
+        {"count": 1, "source_snapshot": "s1", "ids": ["a"], "id_prefix": "p"},
+        {"count": 1, "source_snapshot": "s1", "ids": ["BAD_ID"]},
+        {"count": 1, "source_environment_id": src.instance_id, "snapshot_id": "fork-x"},
+    ):
+        with pytest.raises(InvalidArgumentError):
+            driver.fork("r1", **bad_kw)  # type: ignore[arg-type]
+
+    with pytest.raises(NotFoundError):
+        driver.fork("r1", 1, source_snapshot="nope")
+    with pytest.raises(NotFoundError):
+        driver.fork("r1", 1, source_environment_id="nope")
+
+    copies, tag = driver.fork(
+        "r1",
+        source_environment_id=src.instance_id,
+        ids=["f-0", "f-1"],
+        snapshot_id="s2",
+        snapshot_time_to_live=120,
+    )
+    assert tag == "s2" and driver.snapshots["s2"].expire_time is not None
+    assert driver.snapshots["s2"].origin == SnapshotOrigin.USER
+    for c in copies:
+        assert c.metadata["worker_selector"] == {"ate-env/domain": "d0"}
+        assert "labels" not in c.metadata and "time_to_live_s" not in c.metadata
+        assert c.egress_policy == PYPI
+
+    with pytest.raises(RpcError) as dup_copy:
+        driver.fork("r1", 1, source_snapshot="s1", ids=["f-0"])
+    assert dup_copy.value.code == grpc.StatusCode.ALREADY_EXISTS
+
+    # Ephemeral fork-* tag + snapshot_time_to_live=0 with snapshot_id (no deadline).
+    eph_copies, eph_tag = driver.fork("r1", 1, source_environment_id=src.instance_id, id_prefix="ep")
+    assert eph_tag.startswith("fork-") and eph_copies[0].instance_id == "ep-0"
+    assert driver.snapshots[eph_tag].origin == SnapshotOrigin.FORK
+    zero_copies, _ = driver.fork(
+        "r1",
+        1,
+        source_environment_id=src.instance_id,
+        snapshot_id="s3",
+        snapshot_time_to_live=0,
+    )
+    assert driver.snapshots["s3"].expire_time is None
+
+    # Fork from snapshot with explicit selector and empty selector.
+    sc, _ = driver.fork("r1", 1, source_snapshot="s1", worker_selector={"tier": "hot"})
+    assert sc[0].metadata["worker_selector"] == {"tier": "hot"}
+    assert sc[0].egress_policy is None
+    sc2, _ = driver.fork("r1", 1, source_snapshot="s1")
+    assert sc2[0].metadata["worker_selector"] == {}
+
+    # Non-READY snapshot fails acquire and fork with FailedPreconditionError.
+    driver.snapshots["s3"] = dataclasses.replace(
+        driver.snapshots["s3"], status=SnapshotStatus.DELETING
+    )
+    with pytest.raises(FailedPreconditionError):
+        driver.fork("r1", 1, source_snapshot="s3")
+    with pytest.raises(SandboxStartError) as acq_err:
+        driver.acquire("", "r1", source_snapshot="s3")
+    assert isinstance(acq_err.value.__cause__, FailedPreconditionError)
+
+    # list_snapshots: include_internal, exact "" vs absent label, paging, invalid tokens.
+    assert [s.id for s in driver.list_snapshots().snapshots] == ["s0", "s1", "s2", "s3"]
+    assert eph_tag in [s.id for s in driver.list_snapshots(include_internal=True).snapshots]
+    assert [s.id for s in driver.list_snapshots(label_selector={"e": ""}).snapshots] == ["s1"]
+    p1 = driver.list_snapshots(label_selector={"a": "1"}, page_size=1)
+    assert [s.id for s in p1.snapshots] == ["s0"] and p1.next_page_token == "s0"
+    p2 = driver.list_snapshots(label_selector={"a": "1"}, page_size=1, page_token=p1.next_page_token)
+    assert [s.id for s in p2.snapshots] == ["s1"] and p2.next_page_token == ""
+    # Unfiltered page_size=1 starts on fork-* (filtered out, empty page with token "1").
+    up1 = driver.list_snapshots(page_size=1)
+    assert up1.snapshots == () and up1.next_page_token == "1"
+    with pytest.raises(InvalidArgumentError):
+        driver.list_snapshots(page_size=-1)
+    with pytest.raises(InvalidArgumentError):
+        driver.list_snapshots(page_token="999")
+    with pytest.raises(InvalidArgumentError):
+        driver.list_snapshots(page_token="9" * 5000)
+    with pytest.raises(InvalidArgumentError):
+        driver.list_snapshots(label_selector={"a": "1"}, page_token="BAD_TOK")
+
+    # delete_snapshot borrower tracking, force, and NotFoundError.
+    with pytest.raises(FailedPreconditionError, match="f-0"):
+        driver.delete_snapshot("s2")
+    driver.release("f-0")
+    driver.release("f-1")
+    driver.delete_snapshot("s2")
+    with pytest.raises(NotFoundError):
+        driver.delete_snapshot("s2")
+    with pytest.raises(FailedPreconditionError):
+        driver.delete_snapshot("s1")
+    driver.delete_snapshot("s1", force=True)
+    assert "s1" not in driver.snapshots
+
+    # Concurrent snapshot creation and fork are thread-safe.
+    def _worker(i: int) -> str:
+        driver.create_snapshot(f"th-{i}", src.instance_id)
+        cs, _ = driver.fork("r1", 1, source_snapshot=f"th-{i}")
+        driver.release(cs[0].instance_id)
+        return f"th-{i}"
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        created = list(ex.map(_worker, range(16)))
+    assert all(name in driver.snapshots for name in created)
+    for c in (*eph_copies, *zero_copies, *sc, *sc2):
+        driver.release(c.instance_id)
+    driver.reap("r1")
+
+
+# ---------------------------------------------------------------------------
+# FL-84: teardown and TeardownReport
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("label_environments", [False, True])
+async def test_fl84_teardown_deletes_run_snapshots_and_spares_shared(
+    fake_stack, label_environments
+):
+    """FL-84: teardown deletes run-owned snapshots after envs and warm pools, spares shared."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = label_environments
+
+    def _run(fleet: SandboxFleet) -> None:
+        h = fleet.acquire(Task(id="t1", image=IMG_A))
+        assert isinstance(h, SandboxHandle)
+        h.snapshot("owned-1")
+        h.snapshot("shared-1", shared=True)
+        # Keep an active borrower and a snapshot-keyed warm pool alive at teardown.
+        _borrower = fleet.acquire(Task(id="b1", image=IMG_A), source_snapshot="owned-1")
+        fleet.set_pool_replicas(SnapshotPoolKey("owned-1"), 2)
+        fakes.environments.delete_order.clear()
+        fakes.environments.snapshot_delete_forces.clear()
+        # Simulate signal-handler teardown while _lock is held (FL-6).
+        with fleet._lock:
+            report = fleet.teardown(verify=True)
+        assert report is not None and report.clean
+        assert report.checked == 4
+        assert report.snapshot_delete_failures == {}
+
+    await _with_fleet(
+        client.endpoint,
+        _run,
+        run_id="run-84",
+        label_environments=label_environments,
+    )
+    kinds = [kind for kind, _ in fakes.environments.delete_order]
+    assert kinds == ["env", "env", "env", "env", "snapshot"]
+    assert fakes.environments.snapshot_delete_forces == [False]
+    assert ("ate-env", "owned-1") not in fakes.environments.snapshots
+    assert ("ate-env", "shared-1") in fakes.environments.snapshots
+
+    # MockBackendDriver also drains borrowing snapshot warm pools before delete_snapshot.
+    with SandboxFleet(FleetConfig(backend="mock", label_environments=label_environments)) as mf:
+        assert isinstance(mf.backend, MockBackendDriver)
+        mh = mf.acquire(Task(id="t", image="img"))
+        assert isinstance(mh, SandboxHandle)
+        mh.snapshot("m-owned")
+        mh.snapshot("m-shared", shared=True)
+        mf.set_pool_replicas(SnapshotPoolKey("m-owned"), 2)
+        with pytest.raises(FailedPreconditionError):
+            mf.delete_snapshot("m-owned")
+        rep = mf.teardown(verify=True)
+        assert rep is not None and rep.clean
+        assert "m-owned" not in mf.backend.snapshots
+        assert "m-shared" in mf.backend.snapshots
+
+
+async def test_fl84_teardown_continues_past_snapshot_delete_error(fake_stack):
+    """FL-84: teardown treats NotFound as gone, continues past errors, and supports retry."""
+    client, fakes = fake_stack
+
+    def _run(fleet: SandboxFleet) -> None:
+        h = fleet.acquire(Task(id="t1", image=IMG_A))
+        assert isinstance(h, SandboxHandle)
+        h.snapshot("s-gone")
+        h.snapshot("s-fail")
+        h.snapshot("s-ok")
+        del fakes.environments.snapshots[("ate-env", "s-gone")]
+
+        # When reap raises, snapshot deletion is skipped and snapshots stay tracked.
+        fakes.environments.delete_fail.add(h.sandbox_id)
+        with pytest.raises(InfrastructureError) as reap_err:
+            fleet.teardown(verify=True)
+        assert reap_err.value.teardown_report.surviving == (h.sandbox_id,)  # type: ignore[attr-defined]
+        assert fakes.environments.snapshot_deleted_call_ids == []
+        fakes.environments.delete_fail.clear()
+        del fakes.environments.environments[("ate-env", h.sandbox_id)]
+
+        # Next teardown skips s-gone (NotFound), records s-fail, and still deletes s-ok.
+        fakes.environments.snapshot_delete_fail_codes["s-fail"] = (
+            grpc.StatusCode.FAILED_PRECONDITION,
+            "still borrowed",
+        )
+        rep1 = fleet.teardown(verify=True)
+        assert rep1 is not None
+        assert not rep1.clean
+        assert rep1.surviving == ()
+        assert set(rep1.snapshot_delete_failures) == {"s-fail"}
+        assert "still borrowed" in rep1.snapshot_delete_failures["s-fail"]
+        assert ("ate-env", "s-ok") not in fakes.environments.snapshots
+
+        # Retry teardown deletes only s-fail (s-gone and s-ok were already dropped).
+        fakes.environments.snapshot_delete_fail_codes.clear()
+        fakes.environments.snapshot_deleted_call_ids.clear()
+        rep2 = fleet.teardown(verify=True)
+        assert rep2 is not None and rep2.clean
+        assert fakes.environments.snapshot_deleted_call_ids == ["s-fail"]
+        assert ("ate-env", "s-fail") not in fakes.environments.snapshots
+
+    await _with_fleet(client.endpoint, _run, run_id="run-84-cont")
+
+
+def test_fl84_teardown_report_snapshot_delete_failures_and_clean():
+    """FL-84: TeardownReport.snapshot_delete_failures is read-only, unaliased, and gates clean."""
+    empty = TeardownReport(checked=0)
+    assert empty.snapshot_delete_failures == {}
+    assert isinstance(empty.snapshot_delete_failures, MappingProxyType)
+    assert empty.clean is True
+
+    src = {"s1": "FailedPreconditionError: borrowed"}
+    with_fail = TeardownReport(checked=2, snapshot_delete_failures=src)
+    src["s2"] = "other"
+    assert with_fail.snapshot_delete_failures == {"s1": "FailedPreconditionError: borrowed"}
+    assert with_fail.clean is False
+    with pytest.raises(TypeError):
+        with_fail.snapshot_delete_failures["s3"] = "nope"  # type: ignore[index]
+
+    with_surv = TeardownReport(
+        checked=1, surviving=("e1",), by_status={EnvironmentStatus.RUNNING: 1}
+    )
+    assert with_surv.clean is False
+    both = dataclasses.replace(with_surv, snapshot_delete_failures={"s1": "err"})
+    assert both.clean is False
+    assert TeardownReport(checked=2, snapshot_delete_failures={"s1": "x"}) == TeardownReport(
+        checked=2, snapshot_delete_failures={"s1": "x"}
+    )
+
+
+async def test_fl84_teardown_without_verify_logs_snapshot_delete_failure(fake_stack, caplog):
+    """FL-84: teardown(verify=False) returns None and logs one warning per failed delete."""
+    client, fakes = fake_stack
+
+    def _run(fleet: SandboxFleet) -> None:
+        h = fleet.acquire(Task(id="t1", image=IMG_A))
+        assert isinstance(h, SandboxHandle)
+        h.snapshot("s-bad-1")
+        h.snapshot("s-bad-2")
+        h.snapshot("s-good")
+        fakes.environments.snapshot_delete_fail_codes["s-bad-1"] = (
+            grpc.StatusCode.FAILED_PRECONDITION,
+            "borrowed by ext-1",
+        )
+        fakes.environments.snapshot_delete_fail_codes["s-bad-2"] = (
+            grpc.StatusCode.INTERNAL,
+            "storage hiccup",
+        )
+        with caplog.at_level(logging.WARNING, logger="ate_env_rl.fleet"):
+            caplog.clear()
+            assert fleet.teardown() is None
+            warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warns) == 2
+        assert any("s-bad-1" in m and "borrowed by ext-1" in m for m in warns)
+        assert any("s-bad-2" in m and "storage hiccup" in m for m in warns)
+        assert ("ate-env", "s-good") not in fakes.environments.snapshots
+        fakes.environments.snapshot_delete_fail_codes.clear()
+
+    await _with_fleet(client.endpoint, _run, run_id="run-84-log")
+
+
+# ---------------------------------------------------------------------------
+# FL-85: reap_snapshots_by_label and reap_snapshots_by_label_async
+# ---------------------------------------------------------------------------
+
+
+async def test_fl85_reap_snapshots_by_label_sync_and_async(fake_stack):
+    """FL-85: sync and async reap_snapshots_by_label page, filter, dry-run, and bound concurrency."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+
+    for i in range(105):
+        _seed_snapshot(
+            fakes,
+            f"r1-a-{i:03d}",
+            labels={FLEET_RUN_ID_LABEL: "r1", FLEET_OWNER_LABEL: "o1"},
+        )
+    _seed_snapshot(
+        fakes, "r1-b-000", labels={FLEET_RUN_ID_LABEL: "r1", FLEET_OWNER_LABEL: "o2"}
+    )
+    _seed_snapshot(fakes, "r2-000", labels={FLEET_RUN_ID_LABEL: "r2", FLEET_OWNER_LABEL: "o1"})
+    _seed_snapshot(fakes, "shared-000", labels={"keep": "1"})
+    _seed_snapshot(
+        fakes,
+        "fork-0000",
+        labels={FLEET_RUN_ID_LABEL: "r1", FLEET_OWNER_LABEL: "o1"},
+        origin=env_pb2.SNAPSHOT_ORIGIN_FORK,
+    )
+
+    # dry_run=True pages with page_size=100, include_internal=False, and deletes nothing.
+    dry = await reap_snapshots_by_label_async(client, "r1", owner="o1", dry_run=True)
+    assert dry.dry_run is True and dry.ok is True
+    assert len(dry.matched) == 105 and dry.deleted == () and dry.already_gone == ()
+    assert fakes.environments.snapshot_list_page_sizes == [100, 100]
+    assert fakes.environments.last_list_snapshots_request is not None
+    assert fakes.environments.last_list_snapshots_request.include_internal is False
+    assert fakes.environments.snapshot_deleted_call_ids == []
+
+    # Async reap with bounded concurrency=4 and wire delete_timeout_s.
+    fakes.environments.snapshot_delete_delay_s = 0.005
+    rep = await reap_snapshots_by_label_async(
+        client, "r1", owner="o1", concurrency=4, delete_timeout_s=7.5
+    )
+    fakes.environments.snapshot_delete_delay_s = 0.0
+    assert isinstance(rep, ReapReport) and rep.ok
+    assert len(rep.deleted) == 105
+    assert 1 <= fakes.environments.max_concurrent_snapshot_deletes <= 4
+    assert all(f is False for f in fakes.environments.snapshot_delete_forces)
+    assert len(fakes.environments.snapshot_delete_timeouts) == 105
+    # Allow gRPC's small upward rounding on grpc-timeout (matches test_fleet_reap_by_label.py).
+    assert all(
+        t is not None and 0 < t <= 8.5 for t in fakes.environments.snapshot_delete_timeouts
+    ), fakes.environments.snapshot_delete_timeouts[:5]
+    assert ("ate-env", "r1-b-000") in fakes.environments.snapshots
+    assert ("ate-env", "fork-0000") in fakes.environments.snapshots
+
+    # Sync reap for the whole run_id deletes r1-b-000 and spares r2/shared/fork-*.
+    sync_rep = await asyncio.to_thread(reap_snapshots_by_label, client.endpoint, "r1")
+    assert sync_rep == ReapReport(matched=("r1-b-000",), deleted=("r1-b-000",))
+    assert {sid for (_ns, sid) in fakes.environments.snapshots} == {
+        "r2-000",
+        "shared-000",
+        "fork-0000",
+    }
+
+
+async def test_fl85_reap_snapshots_requires_feature_and_continues_on_error(fake_stack):
+    """FL-85: validates before RPC, requires snapshot_policy, continues without retry."""
+    client, fakes = fake_stack
+
+    bad_cases: list[dict[str, Any]] = [
+        {"run_id": ""},
+        {"run_id": "   "},
+        {"run_id": "r1", "owner": ""},
+        {"run_id": "r1", "owner": "x" * 257},
+        {"run_id": "r1", "atespace": ""},
+        {"run_id": "r1", "dry_run": 1},
+        {"run_id": "r1", "concurrency": 0},
+        {"run_id": "r1", "concurrency": True},
+        {"run_id": "r1", "delete_timeout_s": 0},
+        {"run_id": "r1", "delete_timeout_s": float("nan")},
+        {"run_id": "r1", "delete_timeout_s": float("inf")},
+        {"run_id": "r1", "delete_timeout_s": True},
+        {"run_id": "r1", "deadline_s": 0},
+        {"run_id": "r1", "deadline_s": -1.0},
+        {"run_id": "r1", "deadline_s": float("inf")},
+    ]
+    for kw in bad_cases:
+        with pytest.raises(ValidationError):
+            await reap_snapshots_by_label_async(client, **kw)
+        with pytest.raises(ValidationError):
+            await asyncio.to_thread(reap_snapshots_by_label, client.endpoint, **kw)
+    with pytest.raises(ValidationError):
+        await asyncio.to_thread(reap_snapshots_by_label, client, "r1")  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        await reap_snapshots_by_label_async(client, "r1", auth_token="tok")
+    with pytest.raises(ValidationError):
+        await reap_snapshots_by_label_async(client, "r1", auth_token_file="/tmp/tok")
+    assert fakes.environments.server_info_calls == 0
+    assert fakes.environments.snapshot_list_page_sizes == []
+
+    # Absent snapshot_policy and UNIMPLEMENTED both raise PreflightError naming the flag.
+    fakes.environments.environment_store = False
+    with pytest.raises(PreflightError, match="--environment-store=configmaps"):
+        await reap_snapshots_by_label_async(client, "r1")
+    fakes.environments.server_info_unimplemented = True
+    with pytest.raises(PreflightError, match="--environment-store=configmaps"):
+        await reap_snapshots_by_label_async(client, "r1")
+    fakes.environments.server_info_unimplemented = False
+
+    # NotFoundError -> already_gone; other errors -> failed with ok=False and no retry.
+    fakes.environments.environment_store = True
+    for sid in ("s-ok", "s-gone", "s-busy", "s-err"):
+        _seed_snapshot(fakes, sid, labels={FLEET_RUN_ID_LABEL: "r1", FLEET_OWNER_LABEL: "o1"})
+    fakes.environments.snapshot_delete_fail_codes = {
+        "s-gone": (grpc.StatusCode.NOT_FOUND, "gone"),
+        "s-busy": (grpc.StatusCode.FAILED_PRECONDITION, "borrowed"),
+        "s-err": (grpc.StatusCode.UNAVAILABLE, "transient"),
+    }
+    rep = await reap_snapshots_by_label_async(client, "r1")
+    assert rep.ok is False
+    assert rep.matched == ("s-busy", "s-err", "s-gone", "s-ok")
+    assert rep.deleted == ("s-ok",)
+    assert rep.already_gone == ("s-gone",)
+    assert set(rep.failed) == {"s-busy", "s-err"}
+    assert "borrowed" in rep.failed["s-busy"]
+    # Each matched snapshot is deleted exactly once (no implicit retry).
+    assert sorted(fakes.environments.snapshot_deleted_call_ids) == [
+        "s-busy",
+        "s-err",
+        "s-gone",
+        "s-ok",
+    ]
+
+
+async def test_fl85_reap_snapshots_paging_guards_and_deadlines(fake_stack, monkeypatch):
+    """FL-85: empty pages, duplicates, missing labels, repeated token, deadlines, loop guard."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+
+    # Running-loop guard raises RuntimeError without an unawaited-coroutine warning.
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(RuntimeError, match="running event loop"):
+            reap_snapshots_by_label(client.endpoint, "r1")
+        gc.collect()
+    assert not [w for w in caught if "was never awaited" in str(w.message)]
+
+    # Server advertising "labels" without "snapshot_policy" is still rejected.
+    async def _labels_only(*, timeout=None):
+        return ServerInfo("s", "1", "1", ("labels",))
+
+    monkeypatch.setattr(client, "server_info", _labels_only)
+    with pytest.raises(PreflightError, match="--environment-store=configmaps"):
+        await reap_snapshots_by_label_async(client, "r1")
+    monkeypatch.undo()
+
+    good = _seed_snapshot(fakes, "s-good", labels={FLEET_RUN_ID_LABEL: "r1", FLEET_OWNER_LABEL: "o1"})
+    wrong_owner = _seed_snapshot(
+        fakes, "s-wrong", labels={FLEET_RUN_ID_LABEL: "r1", FLEET_OWNER_LABEL: "o2"}
+    )
+    missing_lbl = _seed_snapshot(fakes, "s-missing", labels={FLEET_RUN_ID_LABEL: "r1"})
+    flipped_1 = env_pb2.Snapshot(
+        id="s-flip",
+        atespace="ate-env",
+        status=env_pb2.SNAPSHOT_STATUS_READY,
+        origin=env_pb2.SNAPSHOT_ORIGIN_USER,
+    )
+    flipped_1.labels.update({FLEET_RUN_ID_LABEL: "r1", FLEET_OWNER_LABEL: "o1"})
+    flipped_2 = _seed_snapshot(fakes, "s-flip", labels={FLEET_RUN_ID_LABEL: "r2"})
+
+    # Empty filtered page, duplicate s-good, mismatched labels, and flipped duplicate.
+    fakes.environments.snapshot_list_override_pages = [
+        env_pb2.ListSnapshotsResponse(snapshots=[], next_page_token="tok-1"),
+        env_pb2.ListSnapshotsResponse(
+            snapshots=[good, wrong_owner, flipped_1], next_page_token="tok-2"
+        ),
+        env_pb2.ListSnapshotsResponse(
+            snapshots=[good, missing_lbl, flipped_2], next_page_token=""
+        ),
+    ]
+    rep = await reap_snapshots_by_label_async(client, "r1", owner="o1", deadline_s=5.0)
+    assert rep == ReapReport(matched=("s-good",), deleted=("s-good",))
+    assert fakes.environments.snapshot_deleted_call_ids == ["s-good"]
+    assert fakes.environments.snapshot_list_timeouts
+    assert all(
+        t is not None and 0 < t <= 6.0 for t in fakes.environments.snapshot_list_timeouts
+    ), fakes.environments.snapshot_list_timeouts
+
+    # Repeated next_page_token raises SandboxProtocolError before any delete.
+    fakes.environments.snapshot_deleted_call_ids.clear()
+    fakes.environments.snapshot_list_override_pages = [
+        env_pb2.ListSnapshotsResponse(snapshots=[good], next_page_token="dup"),
+        env_pb2.ListSnapshotsResponse(snapshots=[], next_page_token="dup"),
+    ]
+    with pytest.raises(SandboxProtocolError, match="repeated next_page_token"):
+        await reap_snapshots_by_label_async(client, "r1", owner="o1")
+    assert fakes.environments.snapshot_deleted_call_ids == []
+    fakes.environments.snapshot_list_override_pages = None
+
+    # deadline_s expiring during GetServerInfo and ListSnapshots raises TimeoutError.
+    fakes.environments.snapshot_list_fail = (grpc.StatusCode.DEADLINE_EXCEEDED, "slow list")
+    with pytest.raises(TimeoutError, match="ListSnapshots"):
+        await reap_snapshots_by_label_async(client, "r1", deadline_s=1.0)
+    fakes.environments.snapshot_list_fail = None
+
+    ticks = iter([0.0, 0.2, 2.0])
+    with pytest.raises(TimeoutError, match="listing snapshots"):
+        await reap_snapshots_by_label_async(
+            client, "r1", deadline_s=1.0, _clock=lambda: next(ticks)
+        )
+
+    # deadline_s expiring before delete records TimeoutError in ReapReport.failed.
+    _seed_snapshot(fakes, "s-late", labels={FLEET_RUN_ID_LABEL: "r1", FLEET_OWNER_LABEL: "o1"})
+    ticks2 = iter([0.0, 0.1, 0.2, 2.0])
+    late = await reap_snapshots_by_label_async(
+        client, "r1", owner="o1", deadline_s=1.0, _clock=lambda: next(ticks2)
+    )
+    assert late.ok is False and "TimeoutError" in late.failed["s-late"]
+    assert fakes.environments.snapshot_deleted_call_ids == []
+
+
+# ---------------------------------------------------------------------------
+# FL-86: LookaheadWarmer snapshot pools
+# ---------------------------------------------------------------------------
+
+
+async def test_fl86_lookahead_warmer_snapshot_pool(fake_stack):
+    """FL-86: LookaheadWarmer warms, isolates, resizes, and drains snapshot-keyed pools."""
+    client, fakes = fake_stack
+    _seed_snapshot(fakes, "same-name", template_name="snap-tmpl")
+
+    for bad in ("", 123, None):
+        with pytest.raises(ValueError):
+            SnapshotPoolKey(bad)  # type: ignore[arg-type]
+
+    def _run(fleet: SandboxFleet) -> None:
+        key = SnapshotPoolKey("same-name")
+        warmer = LookaheadWarmer(fleet)
+        with pytest.raises(TypeError):
+            warmer.add(99, {123: 1})  # type: ignore[dict-item]
+
+        # Same string as both a mapped image key and a SnapshotPoolKey never collides.
+        fakes.environments.recorded_create_requests.clear()
+        rep = warmer.add(0, {"same-name": 2, key: 3}, wait=True)
+        assert rep.ok
+        assert rep.changes == {"same-name": (0, 2), key: (0, 3)}
+        assert warmer.requested == {"same-name": 2, key: 3}
+        assert fleet.pool_size("same-name") == 2
+        assert fleet.pool_size(key) == 3
+
+        snap_reqs = [r for r in fakes.environments.recorded_create_requests if r.source_snapshot]
+        assert len(snap_reqs) == 3
+        for r in snap_reqs:
+            assert r.source_snapshot == "same-name"
+            assert not r.HasField("template")
+            assert r.rootfs_image == ""
+
+        readiness = fleet.wait_pools_ready(timeout_s=2.0, poll_s=0.01)
+        assert readiness["same-name"].met and readiness["same-name"].ready == 2
+        assert readiness[key].met and readiness[key].ready == 3
+
+        # Egress-policy isolation with a second warmer.
+        pypi_warmer = LookaheadWarmer(fleet, egress_policy=PYPI)
+        pypi_warmer.add(0, {key: 1}, wait=True)
+        assert fleet.pool_size(key) == 3
+        assert fleet.pool_size(key, egress_policy=PYPI) == 1
+
+        # Matching acquire claims from the snapshot pool without touching the image pool.
+        h1 = fleet.acquire(Task(id="t1", image="same-name"), source_snapshot="same-name")
+        assert isinstance(h1, SandboxHandle) and h1.claim_source == "warm_pool"
+        assert fleet.pool_size(key) == 2
+        assert fleet.pool_size("same-name") == 2
+        assert fleet.acquired_count(key) == 1
+        assert fleet.acquired_count("same-name") == 0
+
+        # Recycle returns to the snapshot pool; next warmer step shrinks surplus.
+        fleet.recycle(h1)
+        assert fleet.pool_size(key) == 3
+        warmer.add(1, {key: 0}, wait=True)
+        assert fleet.pool_size(key) == 2
+
+        # Unwarming the image pool leaves the snapshot pool intact, and vice versa.
+        fleet.unwarm_image("same-name")
+        assert fleet.pool_size("same-name") == 0
+        assert fleet.pool_size(key) == 2
+
+        warmer.finish(0)
+        assert fleet.pool_size(key) == 0
+        assert fleet.pool_size(key, egress_policy=PYPI) == 1
+        warmer.close()
+        pypi_warmer.close()
+        assert fleet.pool_size(key, egress_policy=PYPI) == 0
+
+        # Missing snapshot reports SandboxStartError in WarmReport.errors.
+        w_err = LookaheadWarmer(fleet)
+        bad_rep = w_err.add(0, {SnapshotPoolKey("no-such-snap"): 2}, wait=True)
+        assert not bad_rep.ok
+        assert isinstance(bad_rep.errors[SnapshotPoolKey("no-such-snap")], SandboxStartError)
+        w_err.close()
+
+    await _with_fleet(
+        client.endpoint,
+        _run,
+        run_id="run-86",
+        image_templates={"same-name": "same-name"},
+        max_warmpool_replicas=8,
+    )
+
+
+# ---------------------------------------------------------------------------
+# FL-87: AsyncSandboxFleet parity and cancellation
+# ---------------------------------------------------------------------------
+
+
+async def test_fl87_async_fleet_acquire_from_snapshot(fake_stack):
+    """FL-87: AsyncSandboxFleet acquire, acquire_batch, and recycle isolation from snapshot."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+    _seed_snapshot(fakes, "async-snap")
+
+    fleet = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            endpoint=client.endpoint,
+            run_id="run-87-acq",
+            label_environments=True,
+            owner="owner-87",
+            time_to_live_s=120.0,
+            egress_policy=PYPI,
+        )
+    )
+    try:
+        with pytest.raises(ValidationError):
+            await fleet.acquire(Task(id="bad", image=IMG_A), source_snapshot="")
+        with pytest.raises(ValidationError):
+            await fleet.acquire_batch([Task(id="bad", image=IMG_A)], source_snapshot="")
+
+        await fleet.warm_image(IMG_A, replicas=1)
+        with fleet.observer.run("none", backend="substrate") as report:
+            h = await fleet.acquire(Task(id="t1", image=IMG_A), source_snapshot="async-snap")
+            assert h.claim_source == "cold_create"
+            assert fleet.pool_size(IMG_A) == 1
+            req = fakes.environments.last_create_request
+            assert req is not None and not req.HasField("template") and req.rootfs_image == ""
+            assert isinstance(fleet.backend, SubstrateBackendDriver)
+            assert await fleet.backend._ttl.is_tracked_async(h.sandbox_id)
+            await fleet.recycle(h)
+            assert ("ate-env", h.sandbox_id) not in fakes.environments.environments
+            assert fleet.pool_size(IMG_A) == 1
+
+            batch = await fleet.acquire_batch(
+                [Task(id="b1", image=IMG_A), Task(id="b2", image=IMG_B)],
+                source_snapshot="async-snap",
+            )
+            assert len(batch) == 2
+            assert await fleet.release_all() == 2
+        assert report.claims == 3
+        assert report.phases["release"][0] == 3
+        assert "recycle" not in report.phases
+        await fleet.teardown()
+    finally:
+        await fleet.close_async()
+
+
+async def test_fl87_async_fleet_fork_from_handle_and_snapshot(fake_stack):
+    """FL-87: AsyncSandboxFleet fork and fork_with_snapshot parity."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+
+    fleet = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            endpoint=client.endpoint,
+            run_id="run-87-fork",
+            max_running_per_pool=4,
+            acquire_timeout_s=10.0,
+        )
+    )
+    try:
+        with fleet.observer.run("none", backend="substrate") as report:
+            src = await fleet.acquire(Task(id="src", image=IMG_A))
+            res = await fleet.fork_with_snapshot(
+                src, 2, id_prefix="af", snapshot_id="af-snap", snapshot_time_to_live=180
+            )
+            assert isinstance(res, FleetForkResult) and res.source_tag == "af-snap"
+            assert [h.sandbox_id for h in res.handles] == ["af-0", "af-1"]
+            assert fleet.running_per_pool() == {"default": 3}
+
+            # count > cap fails fast.
+            t0 = time.monotonic()
+            with pytest.raises(SandboxStartError) as cap_err:
+                await fleet.fork("af-snap", 5)
+            assert time.monotonic() - t0 < 1.0
+            assert cap_err.value.reason == START_FAILURE_NO_CAPACITY
+
+            await fleet.recycle(res.handles[0])
+            assert ("ate-env", "af-0") not in fakes.environments.environments
+            more = await fleet.fork("af-snap", ids=["af-2", "af-3"])
+            assert [h.sandbox_id for h in more] == ["af-2", "af-3"]
+            assert await fleet.release_all() == 4
+            assert fleet.running_per_pool() == {}
+
+            fakes.environments.fork_fail = (grpc.StatusCode.UNAVAILABLE, "down")
+            with pytest.raises(RpcError):
+                await fleet.fork("af-snap", 2)
+            fakes.environments.fork_fail = None
+            assert await fleet.release_all() == 0
+            assert fleet.running_per_pool() == {}
+        assert report.phases["fork"][0] == 4
+        await fleet.teardown()
+    finally:
+        await fleet.close_async()
+    assert ("ate-env", "af-snap") in fakes.environments.snapshots
+
+
+async def test_fl87_async_fleet_fork_cancellation_and_cleanup(fake_stack, monkeypatch):
+    """FL-87: AsyncSandboxFleet cleans up forked copies on probe cancel and to_thread cancel."""
+    client, fakes = fake_stack
+    _seed_snapshot(fakes, "cancel-snap")
+
+    # Cancellation during post-RPC initial probe releases all copies and pool slots.
+    fleet = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            endpoint=client.endpoint,
+            run_id="run-87-cancel",
+            max_running_per_pool=4,
+        )
+    )
+    probe_started = asyncio.Event()
+    from ate_env_rl.runtime.substrate_env_client import SubstrateEnvClientRuntime
+
+    async def _hang_probe(self):
+        probe_started.set()
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(SubstrateEnvClientRuntime, "_probe_initial_async", _hang_probe)
+    try:
+        task = asyncio.create_task(fleet.fork("cancel-snap", 2, id_prefix="pc"))
+        await probe_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert ("ate-env", "pc-0") not in fakes.environments.environments
+        assert ("ate-env", "pc-1") not in fakes.environments.environments
+        assert fleet.running_per_pool() == {}
+        assert await fleet.release_all() == 0
+        await fleet.teardown()
+    finally:
+        await fleet.close_async()
+    monkeypatch.undo()
+
+    # Sync-only driver to_thread cancellation: before dispatch and while in flight.
+    entered = threading.Event()
+    release_thread = threading.Event()
+    fork_calls = 0
+
+    class _BlockingForkMock(MockBackendDriver):
+        def fork(self, *args, **kwargs):
+            nonlocal fork_calls
+            fork_calls += 1
+            entered.set()
+            release_thread.wait(timeout=5)
+            return super().fork(*args, **kwargs)
+
+    drv = _BlockingForkMock()
+    seed = drv.acquire("tmpl", "seed")
+    drv.create_snapshot("ms", seed.instance_id)
+    drv.release(seed.instance_id)
+
+    af = AsyncSandboxFleet(FleetConfig(backend="mock", max_running_per_pool=3), driver=drv)
+    try:
+        # Same-tick cancellation aborts before calling backend.fork.
+        t_early = asyncio.create_task(af.fork("ms", 2, id_prefix="early"))
+        await asyncio.sleep(0)
+        t_early.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_early
+        assert fork_calls == 0
+        assert af.running_per_pool() == {}
+
+        # In-flight cancellation holds pool slots until the worker finishes and releases orphans.
+        t_late = asyncio.create_task(af.fork("ms", 2, id_prefix="late"))
+        await asyncio.to_thread(entered.wait, 5)
+        t_late.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_late
+        assert af.running_per_pool() == {"default": 2}
+        release_thread.set()
+        await af.teardown()
+        assert af.running_per_pool() == {}
+        assert "late-0" not in drv.instances and "late-1" not in drv.instances
+    finally:
+        release_thread.set()
+        await af.close_async()
+
+
+async def test_fl87_async_fleet_list_delete_and_teardown_snapshots(fake_stack, caplog):
+    """FL-87: AsyncSandboxFleet list_snapshots, delete_snapshot, and teardown parity."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+
+    fleet = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            endpoint=client.endpoint,
+            run_id="run-87-td",
+            label_environments=True,
+            owner="owner-87",
+        )
+    )
+    try:
+        h = await fleet.acquire(Task(id="t1", image=IMG_A))
+        await h.snapshot_async("a-1", labels={"g": "1"})
+        await h.snapshot_async("a-2", labels={"g": "1"})
+        await h.snapshot_async("a-3", labels={"g": "1"})
+        await h.snapshot_async("a-shared", shared=True)
+
+        p1 = await fleet.list_snapshots(label_selector={"g": "1"}, page_size=2)
+        assert [s.id for s in p1.snapshots] == ["a-1", "a-2"]
+        p2 = await fleet.list_snapshots(
+            label_selector={"g": "1"}, page_size=2, page_token=p1.next_page_token
+        )
+        assert [s.id for s in p2.snapshots] == ["a-3"] and p2.next_page_token == ""
+
+        await fleet.delete_snapshot("a-1")
+        with pytest.raises(NotFoundError):
+            await fleet.delete_snapshot("a-1")
+
+        # Fail a-2 on first teardown (verify=False), then verify=True, then retry clean.
+        fakes.environments.snapshot_delete_fail_codes["a-2"] = (
+            grpc.StatusCode.FAILED_PRECONDITION,
+            "busy-a2",
+        )
+        fakes.environments.delete_order.clear()
+        with caplog.at_level(logging.WARNING, logger="sandbox_sdk.async_fleet"):
+            caplog.clear()
+            assert await fleet.teardown() is None
+            warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warns) == 1 and "a-2" in warns[0] and "busy-a2" in warns[0]
+        assert fakes.environments.delete_order[0][0] == "env"
+        assert ("ate-env", "a-3") not in fakes.environments.snapshots
+
+        rep1 = await fleet.teardown(verify=True)
+        assert rep1 is not None and not rep1.clean
+        assert set(rep1.snapshot_delete_failures) == {"a-2"}
+
+        fakes.environments.snapshot_delete_fail_codes.clear()
+        rep2 = await fleet.teardown(verify=True)
+        assert rep2 is not None and rep2.clean
+        assert ("ate-env", "a-2") not in fakes.environments.snapshots
+        assert ("ate-env", "a-shared") in fakes.environments.snapshots
+    finally:
+        await fleet.close_async()
+
+
+async def test_fl87_async_fleet_lookahead_and_task_setup_snapshot(fake_stack):
+    """FL-87: AsyncSandboxFleet LookaheadWarmer (same loop) and async ensure_task_snapshot."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+    calls = 0
+
+    async def _async_setup(task: Task, handle: SandboxHandle) -> None:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.02)
+
+    # Inject client bound to the caller's loop to verify LookaheadWarmer stays on-loop.
+    driver = SubstrateBackendDriver(client=client, atespace="ate-env")
+    fleet = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            endpoint=client.endpoint,
+            run_id="run-87-lw",
+            label_environments=True,
+            owner="owner-87",
+            max_warmpool_replicas=8,
+            task_setup_snapshot=_async_setup,
+            task_setup_snapshot_ttl_s=600.0,
+        ),
+        driver=driver,
+    )
+    try:
+        task = Task(id="t1", image=IMG_A)
+        r1, r2, r3 = await asyncio.gather(
+            fleet.ensure_task_snapshot(task),
+            fleet.ensure_task_snapshot(task),
+            fleet.ensure_task_snapshot(task),
+        )
+        assert calls == 1
+        assert r1.id == r2.id == r3.id
+        assert r1.expire_time is not None
+        assert r1.labels == {FLEET_RUN_ID_LABEL: "run-87-lw", FLEET_OWNER_LABEL: "owner-87"}
+        assert await fleet.release_all() == 0
+
+        key = SnapshotPoolKey(r1.id)
+        warmer = LookaheadWarmer(fleet)
+        wrep = await warmer.add_async(0, {key: 2}, wait=True)
+        assert wrep.ok and fleet.pool_size(key) == 2
+        readiness = await fleet.wait_pools_ready(timeout_s=2.0, poll_s=0.01)
+        assert readiness[key].met
+
+        h = await fleet.acquire(task, source_snapshot=r1.id)
+        assert h.claim_source == "warm_pool" and fleet.pool_size(key) == 1
+        await fleet.recycle(h)
+        assert fleet.pool_size(key) == 2
+
+        await warmer.finish_async(0)
+        assert fleet.pool_size(key) == 0
+        await warmer.close_async()
+
+        td = await fleet.teardown(verify=True)
+        assert td is not None and td.clean
+        assert ("ate-env", r1.id) not in fakes.environments.snapshots
+    finally:
+        await fleet.close_async()
+
+
+async def test_fl87_async_fleet_ensure_task_snapshot_cancellation():
+    """FL-87: waiter cancellation keeps siblings alive; last cancel releases setup handle."""
+    started = asyncio.Event()
+    proceed = asyncio.Event()
+    calls = 0
+
+    async def _gated_hook(task: Task, handle: SandboxHandle) -> None:
+        nonlocal calls
+        calls += 1
+        started.set()
+        await proceed.wait()
+
+    drv = MockBackendDriver()
+    fleet = AsyncSandboxFleet(
+        FleetConfig(backend="mock", task_setup_snapshot=_gated_hook), driver=drv
+    )
+    try:
+        t1 = Task(id="t1", image="img")
+        w1 = asyncio.create_task(fleet.ensure_task_snapshot(t1, name="snap-t1"))
+        w2 = asyncio.create_task(fleet.ensure_task_snapshot(t1, name="snap-t1"))
+        await started.wait()
+        # Cancelling w1 leaves w2 running and succeeding.
+        w1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await w1
+        proceed.set()
+        info = await w2
+        assert info.id == "snap-t1" and calls == 1
+        assert drv.instances == {}
+
+        # Cancelling all waiters cancels setup, releases handle, caches nothing, allows retry.
+        started.clear()
+        proceed.clear()
+        t2 = Task(id="t2", image="img")
+        a1 = asyncio.create_task(fleet.ensure_task_snapshot(t2, name="snap-t2"))
+        a2 = asyncio.create_task(fleet.ensure_task_snapshot(t2, name="snap-t2"))
+        await started.wait()
+        a1.cancel()
+        a2.cancel()
+        res = await asyncio.gather(a1, a2, return_exceptions=True)
+        assert all(isinstance(r, asyncio.CancelledError) for r in res)
+        assert drv.instances == {}
+        assert "snap-t2" not in drv.snapshots
+
+        proceed.set()
+        retry = await fleet.ensure_task_snapshot(t2, name="snap-t2")
+        assert retry.id == "snap-t2" and calls == 3
+        await fleet.teardown()
+    finally:
+        await fleet.close_async()
+
+    # Sync hook runs off the event loop thread; sync hook returning a coroutine is awaited.
+    loop_thread = threading.get_ident()
+    hook_threads: list[int] = []
+
+    def _sync_hook(task: Task, handle: SandboxHandle) -> None:
+        hook_threads.append(threading.get_ident())
+
+    af_sync = AsyncSandboxFleet(FleetConfig(backend="mock", task_setup_snapshot=_sync_hook))
+    try:
+        await af_sync.ensure_task_snapshot(Task(id="s", image="img"))
+        assert hook_threads and hook_threads[0] != loop_thread
+        await af_sync.teardown()
+    finally:
+        await af_sync.close_async()
+
+    awaited = False
+
+    def _coro_factory(task: Task, handle: SandboxHandle):
+        async def _inner():
+            nonlocal awaited
+            awaited = True
+
+        return _inner()
+
+    af_coro = AsyncSandboxFleet(FleetConfig(backend="mock", task_setup_snapshot=_coro_factory))
+    try:
+        await af_coro.ensure_task_snapshot(Task(id="c", image="img"))
+        assert awaited is True
+        await af_coro.teardown()
+    finally:
+        await af_coro.close_async()
+
+
+# ---------------------------------------------------------------------------
+# FL-110: FleetConfig.task_setup_snapshot and ensure_task_snapshot
+# ---------------------------------------------------------------------------
+
+
+async def test_fl110_ensure_task_snapshot_runs_hook_once_and_reuses_snapshot(fake_stack):
+    """FL-110: hook runs once on caller thread, deduplicates, and returns unaliased copies."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+    calls = 0
+    hook_thread: list[int] = []
+    entered = threading.Event()
+    gate = threading.Event()
+
+    def _hook(task: Task, handle: SandboxHandle) -> None:
+        nonlocal calls
+        calls += 1
+        hook_thread.append(threading.get_ident())
+        # Calling handle.exec inside the hook would deadlock if run on LoopRunner's thread.
+        res = handle.exec("echo ready")
+        assert res.exit_code == 0
+        entered.set()
+        gate.wait(timeout=5)
+
+    def _run(fleet: SandboxFleet) -> None:
+        task = Task(id="t1", image=IMG_A)
+        caller_threads: set[int] = set()
+
+        def _call() -> SnapshotInfo:
+            caller_threads.add(threading.get_ident())
+            return fleet.ensure_task_snapshot(task, labels={"role": "base"})
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            futs = [ex.submit(_call) for _ in range(4)]
+            assert entered.wait(timeout=5)
+            time.sleep(0.02)
+            gate.set()
+            infos = [f.result(timeout=5) for f in futs]
+
+        assert calls == 1
+        assert hook_thread[0] in caller_threads
+        assert len({i.id for i in infos}) == 1
+        assert fleet.release_all() == 0
+
+        # Mutating returned labels does not corrupt the cached SnapshotInfo.
+        assert isinstance(infos[0].labels, dict)
+        infos[0].labels["dirty"] = "1"
+        again = fleet.ensure_task_snapshot(task)
+        assert again.id == infos[0].id and calls == 1
+        assert "dirty" not in again.labels
+        assert again.labels == {
+            "role": "base",
+            FLEET_RUN_ID_LABEL: "run-110",
+            FLEET_OWNER_LABEL: "owner-110",
+        }
+
+        # Rollouts can acquire and fork from the cached snapshot without re-running hook.
+        h = fleet.acquire(task, source_snapshot=again.id)
+        assert isinstance(h, SandboxHandle)
+        copies = fleet.fork(again.id, 2)
+        assert calls == 1
+        fleet.release([h, *copies])
+
+    await _with_fleet(
+        client.endpoint,
+        _run,
+        run_id="run-110",
+        label_environments=True,
+        owner="owner-110",
+        task_setup_snapshot=_hook,
+    )
+    assert fakes.environments.snapshots == {}
+
+
+def test_fl110_ensure_task_snapshot_releases_handle_on_hook_error():
+    """FL-110: hook/snapshot errors release setup handle, cache nothing, and allow retry."""
+    # Unconfigured hook fails before acquiring.
+    drv0 = MockBackendDriver()
+    with SandboxFleet(FleetConfig(backend="mock"), driver=drv0) as f0:
+        with pytest.raises(ValidationError, match="task_setup_snapshot"):
+            f0.ensure_task_snapshot(Task(id="t", image="img"))
+        assert drv0.instances == {}
+
+    # Hook failure wakes concurrent waiters with the error, does not mask on release error,
+    # caches nothing, and allows retry.
+    attempt = 0
+    entered = threading.Event()
+    gate = threading.Event()
+
+    def _flaky(task: Task, handle: SandboxHandle) -> None:
+        nonlocal attempt
+        attempt += 1
+        if attempt == 1:
+            entered.set()
+            gate.wait(timeout=5)
+            raise RuntimeError("setup failed")
+
+    class _FailFirstReleaseMock(MockBackendDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_next_release = False
+
+        def release(self, instance_id: str, recycle: bool = False) -> None:
+            super().release(instance_id, recycle=recycle)
+            if self.fail_next_release:
+                self.fail_next_release = False
+                raise RuntimeError("release boom")
+
+    drv = _FailFirstReleaseMock()
+    drv.fail_next_release = True
+    with SandboxFleet(FleetConfig(backend="mock", task_setup_snapshot=_flaky), driver=drv) as fleet:
+        task = Task(id="t1", image="img")
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f1 = ex.submit(fleet.ensure_task_snapshot, task, name="s-retry")
+            assert entered.wait(timeout=5)
+            f2 = ex.submit(fleet.ensure_task_snapshot, task, name="s-retry")
+            time.sleep(0.02)
+            gate.set()
+            for fut in (f1, f2):
+                with pytest.raises(RuntimeError, match="setup failed"):
+                    fut.result(timeout=5)
+        assert drv.instances == {} and drv.snapshots == {}
+
+        # Snapshot error (invalid name) also releases handle and caches nothing.
+        with pytest.raises(InvalidArgumentError):
+            fleet.ensure_task_snapshot(task, name="BAD_NAME")
+        assert drv.instances == {} and drv.snapshots == {}
+
+        # Next caller succeeds and caches.
+        ok = fleet.ensure_task_snapshot(task, name="s-retry")
+        assert ok.id == "s-retry" and drv.instances == {}
+
+    # Sync fleet closes a returned coroutine and raises TypeError without warning.
+    async def _async_hook(task: Task, handle: SandboxHandle) -> None:
+        return None
+
+    drv_async = MockBackendDriver()
+    with SandboxFleet(
+        FleetConfig(backend="mock", task_setup_snapshot=_async_hook), driver=drv_async
+    ) as fa:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with pytest.raises(TypeError, match="awaitable"):
+                fa.ensure_task_snapshot(Task(id="t", image="img"))
+            gc.collect()
+        assert not [w for w in caught if "was never awaited" in str(w.message)]
+        assert drv_async.instances == {} and drv_async.snapshots == {}
+
+
+def test_fl110_ensure_task_snapshot_key_default_name_and_ttl():
+    """FL-110: config validation, round-trip, task key, default name, and TTL precedence."""
+    default_cfg = FleetConfig()
+    assert default_cfg.task_setup_snapshot is None
+    assert default_cfg.task_setup_snapshot_ttl_s is None
+    rt_json = FleetConfig.from_dict(json.loads(json.dumps(default_cfg.to_dict())))
+    assert rt_json.task_setup_snapshot is None and rt_json.task_setup_snapshot_ttl_s is None
+
+    def _noop(task: Task, handle: SandboxHandle) -> None:
+        return None
+
+    for bad_hook in ("fn", 123, True, []):
+        with pytest.raises(ValidationError, match="task_setup_snapshot"):
+            FleetConfig(task_setup_snapshot=bad_hook)  # type: ignore[arg-type]
+    for bad_ttl in (True, False, 0, -1, -0.5, float("nan"), float("inf"), float("-inf"), "10", 10**4500):
+        with pytest.raises(ValidationError, match="task_setup_snapshot_ttl_s"):
+            FleetConfig(task_setup_snapshot_ttl_s=bad_ttl)  # type: ignore[arg-type]
+
+    cfg = FleetConfig(backend="mock", task_setup_snapshot=_noop, task_setup_snapshot_ttl_s=300)
+    assert type(cfg.task_setup_snapshot_ttl_s) is float and cfg.task_setup_snapshot_ttl_s == 300.0
+    rt = FleetConfig.from_dict(cfg.to_dict())
+    assert rt.task_setup_snapshot is _noop and rt.task_setup_snapshot_ttl_s == 300.0
+
+    seen_ttls: list[Any] = []
+
+    class _TtlSpyMock(MockBackendDriver):
+        def create_snapshot(self, name, source_environment_id, *, time_to_live=None, labels=None):
+            seen_ttls.append(time_to_live)
+            return super().create_snapshot(
+                name, source_environment_id, time_to_live=time_to_live, labels=labels
+            )
+
+    spy = _TtlSpyMock()
+    with SandboxFleet(cfg, driver=spy) as fleet:
+        with pytest.raises(ValidationError):
+            fleet.ensure_task_snapshot("not-a-task")  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            fleet.ensure_task_snapshot(Task(id="t", image="img"), name="")
+        assert spy.instances == {}
+
+        t_a = Task(id="t1", image="img-a", template=None, metadata={"x": 1})
+        t_a_same = Task(id="t1", image="img-a", template=None, metadata={"x": 2})
+        t_id = Task(id="t2", image="img-a", template=None)
+        t_img = Task(id="t1", image="img-b", template=None)
+        t_tmpl = Task(id="t1", image="img-a", template="tmpl-2")
+
+        s_a = fleet.ensure_task_snapshot(t_a)
+        assert fleet.ensure_task_snapshot(t_a_same).id == s_a.id
+        s_id = fleet.ensure_task_snapshot(t_id, time_to_live=45)
+        s_img = fleet.ensure_task_snapshot(t_img, time_to_live=0)
+        s_tmpl = fleet.ensure_task_snapshot(t_tmpl)
+
+        assert len({s_a.id, s_id.id, s_img.id, s_tmpl.id}) == 4
+        assert seen_ttls == [300.0, 45, 0, 300.0]
+        assert s_a.expire_time is not None
+        assert s_id.expire_time is not None
+        assert s_img.expire_time is None
+
+        for task, snap in ((t_a, s_a), (t_id, s_id), (t_img, s_img), (t_tmpl, s_tmpl)):
+            digest = hashlib.sha256(
+                f"{task.id}\0{task.image}\0{task.template or ''}".encode()
+            ).hexdigest()[:12]
+            assert re.fullmatch(rf"task-{digest}-[0-9a-f]{{8}}", snap.id)
+
+    # Both None passes None (no deadline).
+    spy2 = _TtlSpyMock()
+    seen_ttls.clear()
+    with SandboxFleet(
+        FleetConfig(backend="mock", task_setup_snapshot=_noop), driver=spy2
+    ) as fleet2:
+        s_none = fleet2.ensure_task_snapshot(Task(id="t1", image="img-a"))
+        assert seen_ttls == [None] and s_none.expire_time is None
