@@ -16,7 +16,7 @@ tools:
   - class_name: "ate_env_tool.AteEnvCodeTool"
     config:
       type: native
-      endpoint: "ate-env-api.ate-env.svc:7777"   # ate-env-api (Substrate environment API), namespace ate-env
+      endpoint: "https://ate-env-api.ate-env.svc:7777"   # ate-env-api (TLS default). Use bare host:port for --api-tls=off.
       # Warm pool per rollout worker process. x agent.num_workers (2, run_fully_async.sh) = PPO_MINI_BATCH x N_SAMPLES (64),
       # so every trajectory of a step can run a tool call at once instead of queueing on the pool. If the sandbox
       # system cannot hold that many environments, set this to its maximum capacity divided by agent.num_workers.

@@ -17,6 +17,11 @@ bundled from this checkout by `deploy.sh`; validated at `eedeb63`), model and da
   -a ate-env` shows a GOLDEN TAG, not ERROR; delete and recreate it otherwise). If
   `ate-env-api` requires a caller token, export
   `SUBSTRATE_ENV_AUTH_TOKEN` in the pods; the tool and the probe send it as the bearer token.
+  `tool_config.yaml` and `AteEnvCodeTool` default `endpoint` to
+  `https://ate-env-api.ate-env.svc:7777` (TLS, matching `ate-env manifest --api-tls=podcert`).
+  Mount the servicedns trust bundle and set `SUBSTRATE_ENV_TLS_CA_FILE` in the pods. Against a
+  cluster running `ate-env manifest --api-tls=off`, set `endpoint` to
+  `ate-env-api.ate-env.svc:7777` in `tool_config.yaml` and leave `SUBSTRATE_ENV_TLS_*` unset.
 - Two GKE GPU nodes with 8 GPUs each (validated on a3-ultragpu-8g / H200).
   Standard `nvidia.com/gpu` taint is tolerated; extra taints go in
   `GPU_TOLERATIONS`.

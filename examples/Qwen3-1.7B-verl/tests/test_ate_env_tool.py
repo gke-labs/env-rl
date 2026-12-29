@@ -193,3 +193,15 @@ def test_auth_token_comes_from_the_environment(tool_module, monkeypatch):
 
     asyncio.run(run())
     assert FakeClient.auth_tokens[-1] == "secret"
+
+
+def test_default_endpoint_uses_https_and_allows_plaintext_override(tool_module):
+    expected = "https://ate-env-api.ate-env.svc:7777"
+    assert tool_module.DEFAULT_ENDPOINT == expected
+    assert tool_module.AteEnvCodeTool({}, {}).endpoint == expected
+    assert (
+        tool_module.AteEnvCodeTool({"endpoint": "ate-env-api.ate-env.svc:7777"}, {}).endpoint
+        == "ate-env-api.ate-env.svc:7777"
+    )
+    tool_cfg = (Path(__file__).resolve().parents[1] / "tool_config.yaml").read_text(encoding="utf-8")
+    assert f'endpoint: "{expected}"' in tool_cfg

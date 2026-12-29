@@ -931,6 +931,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- `examples/Qwen3-1.7B-verl`: `AteEnvCodeTool` (`ate_env_tool.py`) and `tool_config.yaml` now
+  default `endpoint` to `https://ate-env-api.ate-env.svc:7777` (TLS) instead of plaintext
+  `ate-env-api.ate-env.svc:7777`, matching the default `ate-env manifest` (`--api-tls=podcert`)
+  deployment. Callers running `ate-env manifest --api-tls=off` must set `endpoint` to
+  `ate-env-api.ate-env.svc:7777` and leave `SUBSTRATE_ENV_TLS_*` unset (Ref #376).
 - `integrations/uni-agent`: `DEFAULT_ENDPOINT` and `AteEnvSandbox` now default `endpoint` to
   `https://ate-env-api.ate-env.svc:7777` (TLS) instead of plaintext `ate-env-api.ate-env.svc:7777`,
   matching the default `ate-env manifest` (`--api-tls=podcert`) deployment. Callers still running
