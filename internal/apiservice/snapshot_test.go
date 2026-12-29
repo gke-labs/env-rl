@@ -1828,7 +1828,8 @@ func (c snapshotHookControlClient) GetActorTemplate(ctx context.Context, in *ate
 // TestSN6DeleteSnapshotStoreOffRefusesBorrowersAndForceDeletesWithUID checks
 // SN-6 synchronous borrower scanning, async suspend completion, borrower-list
 // truncation, force=true skipping ListActors, UID preconditions, empty-UID
-// refusal, and synchronous behavior even when s.Store is set in PR 1.
+// refusal, and synchronous behavior when s.SnapshotStore is nil (even when
+// s.Store is set).
 func TestSN6DeleteSnapshotStoreOffRefusesBorrowersAndForceDeletesWithUID(t *testing.T) {
 	te := newFullTestEnv(t)
 	ctx := t.Context()
@@ -1873,7 +1874,7 @@ func TestSN6DeleteSnapshotStoreOffRefusesBorrowersAndForceDeletesWithUID(t *test
 		t.Fatalf("after upload complete: err = %v, want only b-2", err)
 	}
 
-	// Even with s.Store set, PR 1 stays synchronous (no snapstore yet).
+	// With s.Store set and s.SnapshotStore nil, deletion stays synchronous (SN-6).
 	storeSrv := apiservice.New(ate.NewControlClient(te.control.Client()), "", "")
 	storeSrv.Store = &envstore.Store{}
 	t.Cleanup(storeSrv.Close)

@@ -198,20 +198,21 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   `Server.TemplateGCIdle` is positive (`--template-gc-idle`, at least 1h, requiring
   `--environment-store=configmaps` / `Server.TemplateStore`, with `--template-gc-failed-idle`
   defaulting to 1h and at least 20m, and optional `--template-gc-dry-run`). `TemplateStore` shares
-  the environment store's `ConfigMapInterface` and rate limiter, runs a second informer selecting
-  `ate-env.dev/template-atespace` and stores the unlabeled `ate-env-template-gc` epoch, using only
-  `envstore.Verbs` (single-object reads list by `metadata.name`). `ensureImageTemplate`, tracked
-  direct-name `CreateEnvironment` (`useDirectTemplate`), and each `WarmImage` round (after
-  `slots.acquire`, releasing the read lock once every probe finishes `CreateActor`) check the record
-  before and after taking `imageTemplateLock` and hold no lock while waiting. Live-template
-  recreates also poll `TryLock` via `lockCheckingMark` to respect caller contexts and new GC marks
-  (like `wlock`, `TryLock` does not queue ahead of new readers). Untracked direct-name creates make
-  no Kubernetes or `GetActorTemplate` call when `TemplateGCIdle` is positive and still keep the
-  10-minute cap from their informer check to `CreateActor` (tracked direct-name creates also apply
-  the 60 s `AE-5` reader fence when pending or failed and `Server.Store` is set; so a direct-name
-  create relies on the informer observing a record's initial `Added` event within `T - 10m - 30s` of
-  the record's `last_used`; once seen, arbitrary `Modified` and `Deleted` lag stays safe). A fresh
-  same-UID `gc=deleting` mark and `delete_time` share one 30 s `templateRecreateTimeout` deadline in
+  the environment store's `ConfigMapInterface` and rate limiter, runs a separate informer selecting
+  `ate-env.dev/template-atespace` (excluding `ate-env.dev/snapshot-atespace`) and stores the
+  unlabeled `ate-env-template-gc` epoch, using only `envstore.Verbs` (single-object reads list by
+  `metadata.name`). `ensureImageTemplate`, tracked direct-name `CreateEnvironment`
+  (`useDirectTemplate`), and each `WarmImage` round (after `slots.acquire`, releasing the read lock
+  once every probe finishes `CreateActor`) check the record before and after taking
+  `imageTemplateLock` and hold no lock while waiting. Live-template recreates also poll `TryLock`
+  via `lockCheckingMark` to respect caller contexts and new GC marks (like `wlock`, `TryLock` does
+  not queue ahead of new readers). Untracked direct-name creates make no Kubernetes or
+  `GetActorTemplate` call when `TemplateGCIdle` is positive and still keep the 10-minute cap from
+  their informer check to `CreateActor` (tracked direct-name creates also apply the 60 s `AE-5`
+  reader fence when pending or failed and `Server.Store` is set; so a direct-name create relies on
+  the informer observing a record's initial `Added` event within `T - 10m - 30s` of the record's
+  `last_used`; once seen, arbitrary `Modified` and `Deleted` lag stays safe). A fresh same-UID
+  `gc=deleting` mark and `delete_time` share one 30 s `templateRecreateTimeout` deadline in
   `waitForTemplate`, polling both Substrate and the Kubernetes API server (each read capped at
   `DefaultWakeStateReadCap` and the deadline, with no read started at or after the deadline). A
   same-UID `gc=failed` mark returns `FailedPrecondition` at once (including with `delete_time` set),
@@ -248,9 +249,10 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   `DeleteActor` (`workflow_delete.go:37`) on the actor lease, and `ForkEnvironment` keeps its fork
   tag whenever a copy is in flight, succeeds, or stays undeleted. A residual window
   (`actor -> tag -> delete src -> ListActors -> actor2 -> delete tag -> second ListTags`) is
-  reachable via direct Substrate `DeleteTag`, `DeleteSnapshot(force=true)`, or synchronous
-  `DeleteSnapshot(force=false)` after `actor2` durably suspends (deferred deletion in `SN-16`
-  narrows the `force=false` path; `DeleteSnapshot(force=true)` remains unguarded). Step 5 takes
+  reachable via direct Substrate `DeleteTag`, `DeleteSnapshot(force=true)`, or (when `actor2`
+  durably suspends and `DefaultSnapshotDeleteGrace` of 60 s elapses before the second `ListTags`, or
+  from a pre-upgrade or store-off replica) `DeleteSnapshot(force=false)` or automatic `fork-*` tag
+  GC (`SN-7`, `SN-16`; `DeleteSnapshot(force=true)` remains unguarded). Step 5 takes
   `imageTemplateLock` via `wlock` for at most 30 s. Before steps 6 and 7, slow sweeps refresh the
   epoch every 2 minutes (`templateGCEpochRefreshInterval`) and drop live candidates if
   `enabled_since` moved forward; step 7 updates `gc_time` (dropping on conflict, error, or duration
@@ -258,6 +260,27 @@ Companion to [architecture](../architecture.md) and [code layout](./code-layout.
   counting `FailedPrecondition` and 60 s timeouts into `delete_failures` with 15 s deduplication via
   `delete_failure_time` and marking `gc=failed` at 5. Dry run clears marks and skips both template
   and orphan-record deletes.
+- **Deferred snapshot deletion and `fork-*` tag GC (`internal/snapstore/snapstore.go`,
+  `internal/apiservice/snapshotsweep.go`, `internal/apiservice/fork.go`)**: Under
+  `--environment-store=configmaps`, `DeleteSnapshot(force=false)` writes a `deleting` tombstone in
+  `ate-snap.<atespace>.<id>` (labeled `ate-env.dev/snapshot-atespace`, never `ate-env.dev/atespace`
+  or `ate-env.dev/template-atespace`) without calling `ListActors` or `DeleteTag` synchronously.
+  Coalesced `ForkEnvironment` callers (`forkPrep`, `AE-45`) write the ephemeral `fork-*` record only
+  when the last `copyHolders` reference drops to zero (in `release` or `waitForForkPrep`'s cancel
+  branch) and at least one caller succeeded, in a bounded pool of up to 64 detached goroutines
+  (`forkRecordPool`, each capped at `storeWriteTimeout`, drained for up to 2 s in `Server.Close`).
+  `ForkEnvironment` waits at most 1 s (stopping at least 1 s before the caller's deadline, or at
+  once on cancellation) before returning the copies while the write continues. Writing earlier would
+  let the sweeper delete a shared tag under a slow sibling after an early caller deletes its copy.
+  `SweepSnapshots` rotates atespaces and shuffles candidates across ticks, splits a deadline across
+  remaining atespaces (2 s floor) with a half-share prepare sub-deadline and per-RPC timeouts (5 s
+  for `GetTag` and `Read`, 10 s for `DeleteTag`), and calls `GetTag` before calling `ListActors` at
+  most once per atespace, skipping tags with empty UID or non-positive version because
+  `DeleteOptions.version` of 0 skips Substrate's version guard. It re-reads the ConfigMap from the
+  API server (`EM-F`) only for unborrowed candidates before `DeleteTag`, and before deleting a stale
+  record or counting a refusal, so borrowed tags send no Kubernetes reads. Reversing `GetTag` and
+  `ListActors` would let a `PENDING` tag finalize and be cloned without failing `DeleteTag` with
+  `Aborted`.
 
 ## Client connection pooling and event loops
 

@@ -381,8 +381,10 @@ exclusive with `Template` and `RootfsImage`). `Fork` and `ForkWithSnapshot` acce
 to fork directly from a saved snapshot without suspending or tagging a source (copies get the
 server's default egress policy when configured, or deny-all otherwise), or `SnapshotId` with `Id` to
 keep the created tag under a chosen name. `ForkWithSnapshot` returns a `*ForkResult` with both
-`Environments` and `SourceTag`. `DeleteSnapshot` refuses to delete a snapshot that an environment
-still borrows unless `Force` is true.
+`Environments` and `SourceTag`. Without `Force`, `DeleteSnapshot` refuses a borrowed snapshot when
+the server's environment store is off, and marks the snapshot `SNAPSHOT_STATUS_DELETING` for
+deferred cleanup after a 60 s grace window once borrowers drain when
+`--environment-store=configmaps` is on. With `Force` true, it deletes the tag directly.
 
 ```go
 copies, err := env.Fork(ctx, 4) // ids "<id>-<6 hex>-0" to "-3"
