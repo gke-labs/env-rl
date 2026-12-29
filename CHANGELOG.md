@@ -1059,10 +1059,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   TLS proxy in front (and `ate-env manifest` prints a stderr note when combined with
   `--api-tls=podcert`). In-cluster Jobs and defaults that dial `ate-env-api.<namespace>.svc:7777` or
   `.svc.cluster.local:7777` in plaintext (including `benchmarking/scenarios/qwen3-1.7b-verl.yaml`,
-  `examples/Qwen3.5-*/job-fully-async.yaml`, `examples/verl_swebench` with default
-  `ate-env-api.ate-env.svc.cluster.local:7777`, and `integrations/uni-agent` with default
-  `ate-env-api.ate-env.svc:7777`) need `--api-tls=off` or an explicit `https://` endpoint with the
-  trust bundle until they move to `https://`. The in-cluster Jobs of
+  `examples/Qwen3.5-*/job-fully-async.yaml`, and `examples/verl_swebench` with default
+  `ate-env-api.ate-env.svc.cluster.local:7777`) need `--api-tls=off` or an explicit `https://`
+  endpoint with the trust bundle until they move to `https://`. `integrations/uni-agent` defaults to
+  `https://` (see the entry above), and the in-cluster Jobs of
   `benchmarking/swebench/run-in-cluster.sh` and `run-r2e-swebench.sh` dial `https://` by default
   (see their entry below). The Kind e2e job and `hack/ci/test_smoke.py` run over TLS
   (docs/plans/caller-auth, CA-22, CA-43, CA-19).

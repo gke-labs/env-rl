@@ -3132,7 +3132,7 @@ async def test_ua17_client_for_and_coordinator_forward_token_file(fake_stack, tm
 
 
 async def test_ua19_default_endpoint_uses_https_and_allows_plaintext_override(
-    fake_stack, monkeypatch, tmp_path
+    fake_stack, monkeypatch
 ):
     """UA-19: default endpoint is https://ate-env-api.ate-env.svc:7777; explicit plaintext still works."""
     from uni_agent.sandbox.base import SandboxConfig
@@ -3155,9 +3155,91 @@ async def test_ua19_default_endpoint_uses_https_and_allows_plaintext_override(
     )
     assert sb_plain_cfg.endpoint == plaintext
 
-    # Verify the default endpoint dials TLS with SUBSTRATE_ENV_TLS_CA_FILE set (CA-12 rejects
-    # plaintext endpoints when any SUBSTRATE_ENV_TLS_* variable is configured), while an explicit
-    # plaintext endpoint rejects TLS env vars and works against the plaintext fake_stack.
+    fake_client, fakes = fake_stack
+    prov._CLIENTS.clear()
+    prov._COORDINATORS.clear()
+    created_clients: list = []
+    try:
+        # Verify AteEnvSandbox.start() forwards the default https:// endpoint to _client_for.
+        client_for_endpoints: list[str] = []
+        sb_start = AteEnvSandbox(
+            image=PINNED, atespace="ate-env", template="swe-2c6g", startup_concurrency=0
+        )
+
+        def _spy_client_for(endpoint, token, token_file=None):
+            client_for_endpoints.append(endpoint)
+            return fake_client
+
+        with monkeypatch.context() as mp:
+            mp.setattr(prov, "_client_for", _spy_client_for)
+            fakes.processes.next_procs.append(FakeProc(exit_code=0))
+            await sb_start.start()
+            assert client_for_endpoints == [expected_https]
+            await sb_start.stop()
+
+        # Verify real _client_for dials TLS via grpc.aio.secure_channel without requiring openssl.
+        with monkeypatch.context() as mp:
+            secure_targets: list[str] = []
+            real_secure_channel = grpc.aio.secure_channel
+
+            def _spy_secure_channel(target, *args, **kwargs):
+                secure_targets.append(target)
+                return real_secure_channel(target, *args, **kwargs)
+
+            mp.setattr(grpc.aio, "secure_channel", _spy_secure_channel)
+            tls_client = prov._client_for(sb_default.endpoint, None)
+            created_clients.append(tls_client)
+            assert tls_client._target == "ate-env-api.ate-env.svc:7777"
+            assert secure_targets == ["ate-env-api.ate-env.svc:7777"]
+
+        # Verify _coordinator() forwards the default https:// endpoint.
+        remote_calls: list[tuple[tuple, dict]] = []
+
+        class _FakeRemoteClass:
+            def options(self, **_kw):
+                return self
+
+            def remote(self, *args, **kwargs):
+                remote_calls.append((args, kwargs))
+                return object()
+
+        fake_ray = ModuleType("ray")
+        fake_ray.is_initialized = lambda: True  # type: ignore[attr-defined]
+        fake_ray.remote = lambda **_kw: (lambda _cls: _FakeRemoteClass())  # type: ignore[attr-defined]
+
+        with monkeypatch.context() as mp:
+            mp.setitem(sys.modules, "ray", fake_ray)
+            sb_default._coordinator()
+            assert len(remote_calls) == 1
+            assert remote_calls[0][0][2] == expected_https
+
+        # Explicit plaintext endpoint works end-to-end against the plaintext fake_stack.
+        sb_live_plain = AteEnvSandbox(
+            image=PINNED,
+            endpoint=fakes.endpoint,
+            atespace="ate-env",
+            template="swe-2c6g",
+            startup_concurrency=0,
+        )
+        assert not fakes.endpoint.startswith("https://")
+        fakes.processes.next_procs.append(FakeProc(exit_code=0))
+        await sb_live_plain.start()
+        assert await sb_live_plain.is_alive()
+        await sb_live_plain.stop()
+    finally:
+        for per_loop in prov._CLIENTS.values():
+            created_clients.extend(per_loop.values())
+        prov._CLIENTS.clear()
+        prov._COORDINATORS.clear()
+        seen_ids: set[int] = set()
+        for c in created_clients:
+            if c is not None and id(c) not in seen_ids:
+                seen_ids.add(id(c))
+                await c.close()
+
+
+async def test_ua19_default_endpoint_accepts_tls_ca_file(monkeypatch, tmp_path):
+    """UA-19: default https:// endpoint accepts SUBSTRATE_ENV_TLS_CA_FILE; plaintext rejects it (CA-12)."""
     import shutil
     import subprocess
 
@@ -3186,7 +3268,6 @@ async def test_ua19_default_endpoint_uses_https_and_allows_plaintext_override(
     )
 
     prov._CLIENTS.clear()
-    prov._COORDINATORS.clear()
     created_clients: list = []
     try:
         with monkeypatch.context() as mp:
@@ -3199,54 +3280,17 @@ async def test_ua19_default_endpoint_uses_https_and_allows_plaintext_override(
                 return real_secure_channel(target, *args, **kwargs)
 
             mp.setattr(grpc.aio, "secure_channel", _spy_secure_channel)
-            tls_client = prov._client_for(sb_default.endpoint, None)
+            tls_client = prov._client_for(prov.DEFAULT_ENDPOINT, None)
             created_clients.append(tls_client)
             assert tls_client._target == "ate-env-api.ate-env.svc:7777"
             assert secure_targets == ["ate-env-api.ate-env.svc:7777"]
 
             with pytest.raises(ValueError, match="https://"):
-                prov._client_for(sb_plain.endpoint, None)
-
-        # Verify _coordinator() forwards the default https:// endpoint.
-        remote_calls: list[tuple[tuple, dict]] = []
-
-        class _FakeRemoteClass:
-            def options(self, **_kw):
-                return self
-
-            def remote(self, *args, **kwargs):
-                remote_calls.append((args, kwargs))
-                return object()
-
-        fake_ray = ModuleType("ray")
-        fake_ray.is_initialized = lambda: True  # type: ignore[attr-defined]
-        fake_ray.remote = lambda **_kw: (lambda _cls: _FakeRemoteClass())  # type: ignore[attr-defined]
-
-        with monkeypatch.context() as mp:
-            mp.setitem(sys.modules, "ray", fake_ray)
-            sb_default._coordinator()
-            assert len(remote_calls) == 1
-            assert remote_calls[0][0][2] == expected_https
-
-        # Explicit plaintext endpoint works end-to-end against the plaintext fake_stack.
-        _client, fakes = fake_stack
-        sb_live_plain = AteEnvSandbox(
-            image=PINNED,
-            endpoint=fakes.endpoint,
-            atespace="ate-env",
-            template="swe-2c6g",
-            startup_concurrency=0,
-        )
-        assert not fakes.endpoint.startswith("https://")
-        fakes.processes.next_procs.append(FakeProc(exit_code=0))
-        await sb_live_plain.start()
-        assert await sb_live_plain.is_alive()
-        await sb_live_plain.stop()
+                prov._client_for("ate-env-api.ate-env.svc:7777", None)
     finally:
         for per_loop in prov._CLIENTS.values():
             created_clients.extend(per_loop.values())
         prov._CLIENTS.clear()
-        prov._COORDINATORS.clear()
         seen_ids: set[int] = set()
         for c in created_clients:
             if c is not None and id(c) not in seen_ids:
