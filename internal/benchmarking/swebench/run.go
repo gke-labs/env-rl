@@ -1967,6 +1967,12 @@ func (r *runner) createFresh(ctx context.Context, e *environment, step int) bool
 		// -create-width is below -width, createGated still holds createSem
 		// until Backend.Delete finishes.
 		r.failSnapshotLeader(ctx, e)
+		// A CreateFromSnapshot refused outright (AlreadyExists, NotFound,
+		// and other definite refusals) created nothing, and a delete by name
+		// could remove an environment this run does not own.
+		if e.sourceSnapshot != "" && !snapshotOutcomeUnknown(err) {
+			return false
+		}
 		// The server may still finish a create whose call failed or timed
 		// out on our side; delete by name so it cannot leak or collide.
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)

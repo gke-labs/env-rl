@@ -835,8 +835,11 @@ once. While the run context stays active, remaining rollouts of that key in the
 same step fall back to fresh `Create` and `Setup` without snapshotting. The
 loader clears failed keys before the next step so a later `-park delete` step
 can elect a new leader from the surviving rollouts. A failed
-`CreateFromSnapshot` fails that rollout's task, deletes the environment by name,
-and keeps the snapshot cached without falling back to fresh setup.
+`CreateFromSnapshot` fails that rollout's task and keeps the snapshot cached
+without falling back to fresh setup. It deletes the environment by name only
+when the create's outcome is unknown (for example `Unavailable` or a timeout),
+never after a definite refusal such as `AlreadyExists` or `NotFound`, so an
+existing environment of that ID stays.
 
 Keep per-rollout secrets and per-rollout identity in `steps` and out of `setup`.
 Every seeded rollout inherits the leader's filesystem and process state at the

@@ -882,6 +882,40 @@ steps:
 			t.Errorf("missing failed task event for %s", failedID)
 		}
 	})
+
+	// A refused CreateFromSnapshot created nothing, so the loader must not
+	// delete an environment of that name, which it may not own.
+	for _, code := range []codes.Code{codes.AlreadyExists, codes.NotFound, codes.InvalidArgument, codes.FailedPrecondition} {
+		t.Run("CreateFromSnapshot refusal "+code.String()+" skips cleanup delete", func(t *testing.T) {
+			f := newSnapshotFake()
+			var failedID string
+			var failOnce sync.Once
+			f.onCreateFromSnapHook = func(_ context.Context, id, _, _ string) error {
+				var err error
+				failOnce.Do(func() {
+					failedID = id
+					err = status.Error(code, "refused")
+				})
+				return err
+			}
+			var out bytes.Buffer
+			cfg := baseConfig(t, f, &out)
+			cfg.Trajectory = traj
+			cfg.Mode, cfg.Park, cfg.SnapshotAfterSetup = ModeSteps, ParkDelete, true
+			cfg.Instances, cfg.Rollouts, cfg.Steps, cfg.Width = instances(1), 3, 1, 2
+
+			sum, err := Run(context.Background(), cfg)
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if sum.Tasks != 3 || sum.Failed != 1 {
+				t.Fatalf("summary = %+v, want 3 tasks, 1 failed", sum)
+			}
+			if n := f.deletedByID[failedID]; n != 0 {
+				t.Errorf("deletedByID[%s] = %d, want 0 after a %v refusal", failedID, n, code)
+			}
+		})
+	}
 }
 
 // TestSL37SnapshotAfterSetupConcurrencyNoDeadlock checks SL-37: waiting
@@ -2831,5 +2865,82 @@ func TestSL40SnapshotAfterSetupLabel(t *testing.T) {
 	cfg.Labels = map[string]string{"snapshot_after_setup": "true"}
 	if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "snapshot_after_setup") {
 		t.Errorf("validate with reserved label = %v, want error naming snapshot_after_setup", err)
+	}
+}
+
+// TestSL37RefusedSeededCreateKeepsExistingEnv checks SL-37 on EnvBackend: when
+// a seeded CreateEnvironment is refused with AlreadyExists because an
+// environment of that id already exists, the loader fails that task and does
+// not delete the existing environment, whose UID survives the run.
+func TestSL37RefusedSeededCreateKeepsExistingEnv(t *testing.T) {
+	const testAtespace = "team-a"
+	te := newSnapshotAPITestEnv(t, testAtespace)
+	img := "reg/img@" + goodDigest
+	b, err := NewEnvBackend(te.addr, testAtespace, "default-template", 1, "")
+	if err != nil {
+		t.Fatalf("NewEnvBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	b.deletes = deleteLimits{budget: time.Second, minWait: time.Millisecond, maxWait: 2 * time.Millisecond}
+
+	inst := instances(1)[0]
+	for k := range 2 {
+		te.router.Register(EnvID("snap-e2e", inst.InstanceID, k), te.guestSrv)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	existingID := EnvID("snap-e2e", inst.InstanceID, 1)
+	if _, err := b.Create(ctx, existingID, img); err != nil {
+		t.Fatalf("Create %s: %v", existingID, err)
+	}
+	ref := &ateapipb.ObjectRef{Atespace: testAtespace, Name: existingID}
+	before, err := te.control.Client().GetActor(ctx, &ateapipb.GetActorRequest{Actor: ref})
+	if err != nil {
+		t.Fatalf("GetActor %s: %v", existingID, err)
+	}
+	uid := before.GetMetadata().GetUid()
+	if uid == "" {
+		t.Fatalf("existing actor %s has no uid", existingID)
+	}
+
+	traj := mustParseSnapshotTraj(t, `
+name: e2e-snap
+setup:
+  - name: init
+    run: "true"
+steps:
+  - name: work
+    run: "true"
+    reward: true
+`)
+	var out bytes.Buffer
+	cfg := baseConfig(t, b, &out)
+	cfg.RunID = "snap-e2e"
+	cfg.Trajectory = traj
+	cfg.Mode, cfg.Park, cfg.SnapshotAfterSetup = ModeSteps, ParkDelete, true
+	cfg.Instances, cfg.Rollouts, cfg.Steps, cfg.Width = []Instance{inst}, 2, 1, 1
+
+	sum, err := Run(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if sum.Tasks != 2 || sum.Failed != 1 {
+		t.Fatalf("summary = %+v, want 2 tasks, 1 failed\nevents:\n%s", sum, out.String())
+	}
+	sawRefusal := false
+	for _, ev := range parseEvents(t, out.String()) {
+		if ev.Event == EventCreate && ev.Env == existingID && ev.Source == string(schema.SourceSnapshotResume) && !ev.OK {
+			sawRefusal = true
+		}
+	}
+	if !sawRefusal {
+		t.Errorf("missing failed snapshot_resume create event for %s\nevents:\n%s", existingID, out.String())
+	}
+	after, err := te.control.Client().GetActor(ctx, &ateapipb.GetActorRequest{Actor: ref})
+	if err != nil {
+		t.Fatalf("existing environment %s was deleted: %v", existingID, err)
+	}
+	if got := after.GetMetadata().GetUid(); got != uid {
+		t.Errorf("existing environment %s uid = %q, want %q", existingID, got, uid)
 	}
 }
