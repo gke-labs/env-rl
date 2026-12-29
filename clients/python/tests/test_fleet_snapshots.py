@@ -34,7 +34,7 @@ import typing
 import warnings
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, TypeVar
 
 import grpc
@@ -76,8 +76,10 @@ from ate_env_rl import (
     reap_snapshots_by_label_async,
 )
 from ate_env_rl import async_fleet as async_fleet_mod
+from ate_env_rl import fleet as fleet_mod
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2
 from ate_env_rl._pool_limiter import PoolRunningLimiter
+from ate_env_rl.backend import mock as mock_mod
 from ate_env_rl.backend.base import BackendDriver
 from ate_env_rl.backend.mock import MockBackendDriver
 from ate_env_rl.backend.substrate import SubstrateBackendDriver
@@ -4097,5 +4099,424 @@ async def test_fl110_ensure_task_snapshot_validation_and_cache_races():
         ar2 = await af.ensure_task_snapshot(rtask, name="a-drop-2")
         assert ar2.id == "a-drop-2" and async_runs == 2
         await af.teardown()
+    finally:
+        await af.close_async()
+
+
+def _make_fake_datetime(now_box: list[datetime]) -> type[datetime]:
+    class _FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            current = now_box[0]
+            if tz is None:
+                return current.replace(tzinfo=None)
+            return current.astimezone(tz)
+
+    return _FakeDatetime
+
+
+def test_fl110_ensure_task_snapshot_evicts_expired_entry(monkeypatch):
+    """FL-110: sync ensure_task_snapshot evicts expired entries and keeps teardown tracking."""
+    # Real-clock TTL expiry followed by a simulated server sweep.
+    repro_calls = 0
+
+    def _repro_hook(task: Task, handle: SandboxHandle) -> None:
+        nonlocal repro_calls
+        repro_calls += 1
+
+    def _wait_past(deadline: datetime) -> None:
+        stop = time.monotonic() + 2.0
+        while datetime.now(timezone.utc) < deadline and time.monotonic() < stop:
+            time.sleep(0.001)
+        assert datetime.now(timezone.utc) >= deadline
+
+    repro_driver = MockBackendDriver()
+    repro_task = Task(id="exp-repro", image="img")
+    with SandboxFleet(
+        FleetConfig(
+            backend="mock",
+            task_setup_snapshot=_repro_hook,
+            task_setup_snapshot_ttl_s=1e-6,
+        ),
+        driver=repro_driver,
+    ) as fleet:
+        first = fleet.ensure_task_snapshot(repro_task)
+        assert first.expire_time is not None and repro_calls == 1
+        first_gen = fleet._owned_snapshots[first.id]
+        _wait_past(first.expire_time)
+        repro_driver.delete_snapshot(first.id, force=False)
+
+        second = fleet.ensure_task_snapshot(repro_task)
+        assert second.id != first.id and second.expire_time is not None
+        assert repro_calls == 2
+        h2 = fleet.acquire(repro_task, source_snapshot=second.id)
+        fleet.release(h2)
+
+        _wait_past(second.expire_time)
+        third = fleet.ensure_task_snapshot(repro_task)
+        assert third.id not in {first.id, second.id}
+        assert repro_calls == 3
+        h3 = fleet.acquire(repro_task, source_snapshot=third.id)
+        fleet.release(h3)
+
+        assert fleet._owned_snapshots.get(first.id) == first_gen
+        assert {first.id, second.id, third.id} <= set(fleet._owned_snapshots)
+        report = fleet.teardown(verify=True)
+        assert report is not None and report.clean
+        assert repro_driver.snapshots == {}
+        assert fleet._owned_snapshots == {}
+        assert fleet._task_snapshot_cache == {}
+
+    # Controlled clock: exact boundary, concurrent refresh dedup, unswept old tag,
+    # failed refresh, unset/naive/offset expire_time, and expiry during release.
+    t0 = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+    now_box = [t0]
+    fake_dt = _make_fake_datetime(now_box)
+    monkeypatch.setattr(fleet_mod, "datetime", fake_dt)
+    monkeypatch.setattr(mock_mod, "datetime", fake_dt)
+
+    calls = 0
+    gate_next = False
+    fail_next = False
+    entered = threading.Event()
+    proceed = threading.Event()
+
+    def _hook(task: Task, handle: SandboxHandle) -> None:
+        nonlocal calls, gate_next, fail_next
+        calls += 1
+        if gate_next:
+            gate_next = False
+            entered.set()
+            assert proceed.wait(timeout=5.0)
+        if fail_next:
+            fail_next = False
+            raise RuntimeError("refresh boom")
+
+    class _ExpireOnReleaseMock(MockBackendDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.advance_on_release: timedelta | None = None
+
+        def release(self, instance_id: str, recycle: bool = False) -> None:
+            delta = self.advance_on_release
+            if delta is not None:
+                self.advance_on_release = None
+                now_box[0] = now_box[0] + delta
+            super().release(instance_id, recycle=recycle)
+
+    driver = _ExpireOnReleaseMock()
+    task = Task(id="exp", image="img")
+    key = (task.id, task.image, task.template)
+    with SandboxFleet(
+        FleetConfig(
+            backend="mock",
+            task_setup_snapshot=_hook,
+            task_setup_snapshot_ttl_s=60.0,
+        ),
+        driver=driver,
+    ) as fleet:
+        s1 = fleet.ensure_task_snapshot(task, labels={"v": "1"})
+        assert s1.expire_time == t0 + timedelta(seconds=60) and calls == 1
+        assert key in fleet._task_snapshot_cache
+        s1_gen = fleet._owned_snapshots[s1.id]
+
+        # One microsecond before expire_time is still a live cache hit.
+        now_box[0] = s1.expire_time - timedelta(microseconds=1)
+        hit = fleet.ensure_task_snapshot(task)
+        assert hit.id == s1.id and calls == 1
+        assert isinstance(hit.labels, dict)
+        hit.labels["v"] = "mutated"
+        assert fleet.ensure_task_snapshot(task).labels == {"v": "1"}
+
+        # At exact expire_time, evict without dropping the unswept tag and dedup callers.
+        now_box[0] = s1.expire_time
+        gate_next = True
+        results: list[SnapshotInfo] = []
+        errors: list[BaseException] = []
+        res_lock = threading.Lock()
+
+        def _call() -> None:
+            try:
+                info = fleet.ensure_task_snapshot(task)
+            except BaseException as exc:
+                with res_lock:
+                    errors.append(exc)
+            else:
+                with res_lock:
+                    results.append(info)
+
+        th1 = threading.Thread(target=_call, daemon=True)
+        th2 = threading.Thread(target=_call, daemon=True)
+        th1.start()
+        try:
+            assert entered.wait(timeout=5.0)
+            assert key not in fleet._task_snapshot_cache
+            assert fleet._owned_snapshots.get(s1.id) == s1_gen
+            th2.start()
+            time.sleep(0.02)
+        finally:
+            proceed.set()
+        for th in (th1, th2):
+            th.join(timeout=5.0)
+            assert not th.is_alive()
+        assert errors == [] and len(results) == 2
+        s2 = results[0]
+        assert results[1].id == s2.id and s2.id != s1.id and calls == 2
+        assert s2.expire_time == s1.expire_time + timedelta(seconds=60)
+        assert fleet.ensure_task_snapshot(task).id == s2.id and calls == 2
+        assert s1.id in driver.snapshots and s2.id in driver.snapshots
+        assert fleet._owned_snapshots.get(s1.id) == s1_gen
+        s2_gen = fleet._owned_snapshots[s2.id]
+
+        # A failed refresh leaves the expired entry evicted, old tag owned, handle released.
+        now_box[0] = s2.expire_time
+        fail_next = True
+        with pytest.raises(RuntimeError, match="refresh boom"):
+            fleet.ensure_task_snapshot(task)
+        assert calls == 3
+        assert key not in fleet._task_snapshot_cache
+        assert fleet._owned_snapshots.get(s2.id) == s2_gen
+        assert driver.instances == {}
+
+        # Reusing an explicit name before the server sweeps fails with ALREADY_EXISTS
+        # while keeping the old tag tracked for teardown.
+        named_task = Task(id="exp-named", image="img")
+        named_key = (named_task.id, named_task.image, named_task.template)
+        sn = fleet.ensure_task_snapshot(named_task, name="exp-fixed")
+        assert sn.expire_time is not None
+        sn_gen = fleet._owned_snapshots[sn.id]
+        now_box[0] = sn.expire_time
+        with pytest.raises(RpcError) as exc_info:
+            fleet.ensure_task_snapshot(named_task, name="exp-fixed")
+        assert exc_info.value.code == grpc.StatusCode.ALREADY_EXISTS
+        assert named_key not in fleet._task_snapshot_cache
+        assert fleet._owned_snapshots.get(sn.id) == sn_gen
+        assert driver.instances == {}
+
+        # Naive expire_time is treated as UTC; non-UTC aware offsets compare in UTC.
+        tz_task = Task(id="exp-tz", image="img")
+        tz_key = (tz_task.id, tz_task.image, tz_task.template)
+        stz1 = fleet.ensure_task_snapshot(tz_task)
+        fleet._task_snapshot_cache[tz_key] = dataclasses.replace(
+            stz1, expire_time=(now_box[0] + timedelta(microseconds=1)).replace(tzinfo=None)
+        )
+        assert fleet.ensure_task_snapshot(tz_task).id == stz1.id
+        fleet._task_snapshot_cache[tz_key] = dataclasses.replace(
+            stz1, expire_time=now_box[0].replace(tzinfo=None)
+        )
+        stz2 = fleet.ensure_task_snapshot(tz_task)
+        assert stz2.id != stz1.id
+        plus_two = timezone(timedelta(hours=2))
+        fleet._task_snapshot_cache[tz_key] = dataclasses.replace(
+            stz2, expire_time=(now_box[0] + timedelta(microseconds=1)).astimezone(plus_two)
+        )
+        assert fleet.ensure_task_snapshot(tz_task).id == stz2.id
+        fleet._task_snapshot_cache[tz_key] = dataclasses.replace(
+            stz2, expire_time=now_box[0].astimezone(plus_two)
+        )
+        stz3 = fleet.ensure_task_snapshot(tz_task)
+        assert stz3.id != stz2.id
+
+        # A snapshot that expires during setup-handle release is not cached,
+        # stays tracked for teardown, and is recreated on the next call.
+        rel_task = Task(id="exp-rel", image="img")
+        rel_key = (rel_task.id, rel_task.image, rel_task.template)
+        driver.advance_on_release = timedelta(seconds=60)
+        sr1 = fleet.ensure_task_snapshot(rel_task)
+        assert rel_key not in fleet._task_snapshot_cache
+        assert sr1.id in fleet._owned_snapshots
+        now_box[0] = now_box[0] - timedelta(seconds=30)
+        sr2 = fleet.ensure_task_snapshot(rel_task)
+        assert sr2.id != sr1.id and rel_key in fleet._task_snapshot_cache
+
+        # Unset expire_time (time_to_live=0) never expires from the cache.
+        no_ttl_task = Task(id="exp-none", image="img")
+        s_none = fleet.ensure_task_snapshot(no_ttl_task, time_to_live=0)
+        assert s_none.expire_time is None
+        now_box[0] = now_box[0] + timedelta(days=3650)
+        assert fleet.ensure_task_snapshot(no_ttl_task).id == s_none.id
+
+        expected_owned = {s1.id, s2.id, sn.id, stz1.id, stz2.id, stz3.id, sr1.id, sr2.id, s_none.id}
+        assert set(fleet._owned_snapshots) == expected_owned
+        assert set(driver.snapshots) == expected_owned
+        report = fleet.teardown(verify=True)
+        assert report is not None and report.clean
+        assert driver.snapshots == {}
+        assert fleet._owned_snapshots == {}
+        assert fleet._task_snapshot_cache == {}
+
+
+async def test_fl110_async_ensure_task_snapshot_evicts_expired_entry(monkeypatch):
+    """FL-110, FL-87: async ensure_task_snapshot evicts expired entries and keeps tracking."""
+    # Real-clock TTL expiry followed by a simulated server sweep.
+    repro_calls = 0
+
+    async def _repro_hook(task: Task, handle: SandboxHandle) -> None:
+        nonlocal repro_calls
+        repro_calls += 1
+
+    async def _wait_past(deadline: datetime) -> None:
+        stop = time.monotonic() + 2.0
+        while datetime.now(timezone.utc) < deadline and time.monotonic() < stop:
+            await asyncio.sleep(0.001)
+        assert datetime.now(timezone.utc) >= deadline
+
+    repro_driver = MockBackendDriver()
+    repro_task = Task(id="aexp-repro", image="img")
+    repro_fleet = AsyncSandboxFleet(
+        FleetConfig(
+            backend="mock",
+            task_setup_snapshot=_repro_hook,
+            task_setup_snapshot_ttl_s=1e-6,
+        ),
+        driver=repro_driver,
+    )
+    try:
+        first = await repro_fleet.ensure_task_snapshot(repro_task)
+        assert first.expire_time is not None and repro_calls == 1
+        first_gen = repro_fleet._fleet._owned_snapshots[first.id]
+        await _wait_past(first.expire_time)
+        repro_driver.delete_snapshot(first.id, force=False)
+
+        second = await repro_fleet.ensure_task_snapshot(repro_task)
+        assert second.id != first.id and second.expire_time is not None
+        assert repro_calls == 2
+        h2 = await repro_fleet.acquire(repro_task, source_snapshot=second.id)
+        await repro_fleet.release(h2)
+
+        await _wait_past(second.expire_time)
+        third = await repro_fleet.ensure_task_snapshot(repro_task)
+        assert third.id not in {first.id, second.id}
+        assert repro_calls == 3
+        h3 = await repro_fleet.acquire(repro_task, source_snapshot=third.id)
+        await repro_fleet.release(h3)
+
+        assert repro_fleet._fleet._owned_snapshots.get(first.id) == first_gen
+        assert {first.id, second.id, third.id} <= set(repro_fleet._fleet._owned_snapshots)
+        report = await repro_fleet.teardown(verify=True)
+        assert report is not None and report.clean
+        assert repro_driver.snapshots == {}
+        assert repro_fleet._fleet._owned_snapshots == {}
+        assert repro_fleet._fleet._task_snapshot_cache == {}
+    finally:
+        await repro_fleet.close_async()
+
+    # Controlled clock: exact boundary, concurrent refresh dedup, unswept old tag,
+    # failed refresh, unset expire_time, and expiry during release_async.
+    t0 = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+    now_box = [t0]
+    fake_dt = _make_fake_datetime(now_box)
+    monkeypatch.setattr(fleet_mod, "datetime", fake_dt)
+    monkeypatch.setattr(mock_mod, "datetime", fake_dt)
+
+    calls = 0
+    gate_next = False
+    fail_next = False
+    entered = asyncio.Event()
+    proceed = asyncio.Event()
+
+    async def _hook(task: Task, handle: SandboxHandle) -> None:
+        nonlocal calls, gate_next, fail_next
+        calls += 1
+        if gate_next:
+            gate_next = False
+            entered.set()
+            await asyncio.wait_for(proceed.wait(), timeout=5.0)
+        if fail_next:
+            fail_next = False
+            raise RuntimeError("async refresh boom")
+
+    class _ExpireOnReleaseAsyncMock(MockBackendDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.advance_on_release: timedelta | None = None
+
+        async def release_async(self, instance_id: str, recycle: bool = False) -> None:
+            delta = self.advance_on_release
+            if delta is not None:
+                self.advance_on_release = None
+                now_box[0] = now_box[0] + delta
+            super().release(instance_id, recycle=recycle)
+
+    driver = _ExpireOnReleaseAsyncMock()
+    task = Task(id="aexp", image="img")
+    key = (task.id, task.image, task.template)
+    af = AsyncSandboxFleet(
+        FleetConfig(
+            backend="mock",
+            task_setup_snapshot=_hook,
+            task_setup_snapshot_ttl_s=60.0,
+        ),
+        driver=driver,
+    )
+    try:
+        s1 = await af.ensure_task_snapshot(task, labels={"v": "1"})
+        assert s1.expire_time == t0 + timedelta(seconds=60) and calls == 1
+        assert key in af._fleet._task_snapshot_cache
+        s1_gen = af._fleet._owned_snapshots[s1.id]
+
+        now_box[0] = s1.expire_time - timedelta(microseconds=1)
+        hit = await af.ensure_task_snapshot(task)
+        assert hit.id == s1.id and calls == 1
+        assert isinstance(hit.labels, dict)
+        hit.labels["v"] = "mutated"
+        assert (await af.ensure_task_snapshot(task)).labels == {"v": "1"}
+
+        now_box[0] = s1.expire_time
+        gate_next = True
+        w1 = asyncio.create_task(af.ensure_task_snapshot(task))
+        w2: asyncio.Task[SnapshotInfo] | None = None
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5.0)
+            assert key not in af._fleet._task_snapshot_cache
+            assert af._fleet._owned_snapshots.get(s1.id) == s1_gen
+            w2 = asyncio.create_task(af.ensure_task_snapshot(task))
+            await asyncio.sleep(0)
+            loop = asyncio.get_running_loop()
+            assert af._task_snapshot_inflight[loop][key].waiters == 2
+        finally:
+            proceed.set()
+        assert w2 is not None
+        r1, r2 = await asyncio.wait_for(asyncio.gather(w1, w2), timeout=5.0)
+        assert r1.id == r2.id and r1.id != s1.id and calls == 2
+        assert r1.expire_time == s1.expire_time + timedelta(seconds=60)
+        assert (await af.ensure_task_snapshot(task)).id == r1.id and calls == 2
+        assert s1.id in driver.snapshots and r1.id in driver.snapshots
+        assert af._fleet._owned_snapshots.get(s1.id) == s1_gen
+        r1_gen = af._fleet._owned_snapshots[r1.id]
+
+        now_box[0] = r1.expire_time
+        fail_next = True
+        with pytest.raises(RuntimeError, match="async refresh boom"):
+            await af.ensure_task_snapshot(task)
+        assert calls == 3
+        assert key not in af._fleet._task_snapshot_cache
+        assert af._fleet._owned_snapshots.get(r1.id) == r1_gen
+        assert driver.instances == {}
+
+        rel_task = Task(id="aexp-rel", image="img")
+        rel_key = (rel_task.id, rel_task.image, rel_task.template)
+        driver.advance_on_release = timedelta(seconds=60)
+        sr1 = await af.ensure_task_snapshot(rel_task)
+        assert rel_key not in af._fleet._task_snapshot_cache
+        assert sr1.id in af._fleet._owned_snapshots
+        now_box[0] = now_box[0] - timedelta(seconds=30)
+        sr2 = await af.ensure_task_snapshot(rel_task)
+        assert sr2.id != sr1.id and rel_key in af._fleet._task_snapshot_cache
+
+        no_ttl_task = Task(id="aexp-none", image="img")
+        s_none = await af.ensure_task_snapshot(no_ttl_task, time_to_live=0)
+        assert s_none.expire_time is None
+        now_box[0] = now_box[0] + timedelta(days=3650)
+        assert (await af.ensure_task_snapshot(no_ttl_task)).id == s_none.id
+
+        expected_owned = {s1.id, r1.id, sr1.id, sr2.id, s_none.id}
+        assert set(af._fleet._owned_snapshots) == expected_owned
+        assert set(driver.snapshots) == expected_owned
+        report = await af.teardown(verify=True)
+        assert report is not None and report.clean
+        assert driver.snapshots == {}
+        assert af._fleet._owned_snapshots == {}
+        assert af._fleet._task_snapshot_cache == {}
     finally:
         await af.close_async()

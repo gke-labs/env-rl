@@ -31,7 +31,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import grpc
@@ -319,6 +319,16 @@ def _validate_snapshot_ttl(value: Any) -> None:
 def _copy_snapshot_info(info: SnapshotInfo) -> SnapshotInfo:
     """Return a copy of ``info`` with an unaliased ``labels`` dict."""
     return dataclasses.replace(info, labels=dict(info.labels))
+
+
+def _snapshot_is_expired(info: SnapshotInfo) -> bool:
+    """Return True when ``info.expire_time`` is at or before now (UTC)."""
+    expire_time = info.expire_time
+    if expire_time is None:
+        return False
+    if expire_time.tzinfo is None:
+        expire_time = expire_time.replace(tzinfo=timezone.utc)
+    return expire_time <= datetime.now(timezone.utc)
 
 
 def _default_task_snapshot_name(task: Task) -> str:
@@ -1746,6 +1756,36 @@ class SandboxFleet:
         for key in stale_keys:
             self._task_snapshot_cache.pop(key, None)
 
+    def _get_cached_task_snapshot_locked(self, key: _TaskSnapshotKey) -> SnapshotInfo | None:
+        """Return an unaliased live cached snapshot, evicting an expired entry.
+
+        Caller must hold ``_snapshot_lock``. Keeps ``_owned_snapshots`` intact
+        so ``teardown()`` still deletes an expired tag the server has not swept.
+        """
+        cached = self._task_snapshot_cache.get(key)
+        if cached is None:
+            return None
+        if _snapshot_is_expired(cached):
+            if self._task_snapshot_cache.get(key) is cached:
+                self._task_snapshot_cache.pop(key, None)
+            return None
+        return _copy_snapshot_info(cached)
+
+    def _cache_task_snapshot_locked(
+        self,
+        key: _TaskSnapshotKey,
+        stored: SnapshotInfo,
+        created_gen: int | None,
+    ) -> None:
+        """Cache ``stored`` while unexpired and still tracked at ``created_gen``."""
+        if (
+            created_gen is not None
+            and isinstance(stored.id, str)
+            and not _snapshot_is_expired(stored)
+            and self._owned_snapshots.get(stored.id) == created_gen
+        ):
+            self._task_snapshot_cache[key] = stored
+
     def _record_snapshot(self, name: Any, shared: bool) -> None:
         if not isinstance(name, str):
             return
@@ -2250,14 +2290,18 @@ class SandboxFleet:
         and ``time_to_live`` (``0`` or ``[1e-6, MAX_TIME_TO_LIVE_S]`` seconds)
         with ``ValidationError`` before acquiring. An explicit ``time_to_live``
         (including ``0``) overrides ``FleetConfig.task_setup_snapshot_ttl_s``.
+        A snapshot whose ``expire_time`` is at or before the current UTC time
+        (naive datetimes treated as UTC) skips caching, or is evicted on lookup
+        and recreated through the per-key setup path. Its old ID stays tracked
+        for ``teardown()`` in case the server has not swept it yet.
         """
         hook, key, caller_labels, effective_ttl = self._prepare_ensure_task_snapshot(
             task, name, labels, time_to_live
         )
         with self._snapshot_lock:
-            cached = self._task_snapshot_cache.get(key)
+            cached = self._get_cached_task_snapshot_locked(key)
             if cached is not None:
-                return _copy_snapshot_info(cached)
+                return cached
             inflight = self._task_snapshot_inflight.get(key)
             if inflight is None:
                 inflight = _InFlightTaskSnapshot()
@@ -2320,13 +2364,8 @@ class SandboxFleet:
             with self._snapshot_lock:
                 try:
                     if err is None and stored is not None:
+                        self._cache_task_snapshot_locked(key, stored, created_gen)
                         inflight.result = stored
-                        if (
-                            created_gen is not None
-                            and isinstance(stored.id, str)
-                            and self._owned_snapshots.get(stored.id) == created_gen
-                        ):
-                            self._task_snapshot_cache[key] = stored
                     else:
                         inflight.error = err
                 except BaseException as fin_exc:

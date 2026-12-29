@@ -2093,18 +2093,13 @@ class AsyncSandboxFleet:
                         raise
             assert stored is not None
             with self._fleet._snapshot_lock:
-                if (
-                    created_gen is not None
-                    and isinstance(stored.id, str)
-                    and self._fleet._owned_snapshots.get(stored.id) == created_gen
-                ):
-                    self._fleet._task_snapshot_cache[key] = stored
+                self._fleet._cache_task_snapshot_locked(key, stored, created_gen)
             return stored
 
         with self._fleet._snapshot_lock:
-            cached = self._fleet._task_snapshot_cache.get(key)
+            cached = self._fleet._get_cached_task_snapshot_locked(key)
             if cached is not None:
-                return _copy_snapshot_info(cached)
+                return cached
             by_key = self._task_snapshot_inflight.setdefault(loop, {})
             inflight = by_key.get(key)
             if inflight is None or inflight.task.done():

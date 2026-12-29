@@ -1681,7 +1681,12 @@ with SandboxFleet(cfg) as fleet:
   `[1e-6, MAX_TIME_TO_LIVE_S]` seconds) with `ValidationError`.
   `task_setup_snapshot_ttl_s` requires `[1e-6, MAX_TIME_TO_LIVE_S]` seconds. An
   explicit `time_to_live` (including `0`) overrides
-  `task_setup_snapshot_ttl_s`. On `SandboxFleet`, the hook runs on the caller
+  `task_setup_snapshot_ttl_s`. When a snapshot's `expire_time` is at or before
+  the current UTC time (naive datetimes treated as UTC), `ensure_task_snapshot`
+  skips caching it or evicts the cached entry and reruns setup. The old snapshot
+  ID stays tracked for `teardown()` in case the server has not swept it yet
+  (reusing the same explicit `name` before the tag is removed fails with
+  `ALREADY_EXISTS`). On `SandboxFleet`, the hook runs on the caller
   thread and an awaitable return value is closed and raises `TypeError`. On
   `AsyncSandboxFleet`, async hooks are awaited and sync hooks run in a worker
   thread with the setup handle's sync calls bridged onto the caller's event
