@@ -307,7 +307,9 @@ today, and an older guest would run the command twice. Open question 2 asks whet
 
 ### ate-env-api mid-stream resume (optional)
 
-When the guest leg fails with a resumable failure of `RS-C` (live caller context) after
+Gated behind `-stream-output-resume` (`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default) so resuming
+SDKs keep a single retry budget and per-reopen caller authorization stays intact by default. When
+enabled and the guest leg fails with a resumable failure of `RS-C` (live caller context) after
 `ate-env-api` forwarded at least one message, `ate-env-api` reopens the guest stream through
 `guestSession` with a wake. It sets each offset to the request's offset plus the bytes it forwarded
 on that stream, saturating at `2^63 - 1`. It allows at most 3 consecutive reopens that forward no
@@ -315,9 +317,8 @@ message. It never reopens after it forwarded an `exit` message, which would send
 the same stream. An EOF without an `exit` message is resumable only when `req.GetFollow()` is true,
 because a `follow=false` stream ends that way by design. The caller sees one stream. This holds with
 and without `-reactive-wake`. `ate-env-api` keeps two counters for the life of one call and no
-process state, so it stays an unbuffered adapter. The pull request changes `WF-11`
-("`StreamProcessOutput` before the first message") and the threat model row at
-`docs/security/threat-model.md:104`.
+process state, so it stays an unbuffered adapter. The pull request updates `WF-11` and the threat
+model rows at `docs/security/threat-model.md`.
 
 ## Compatibility
 
@@ -511,8 +512,10 @@ Each code pull request updates the docs it touches: `clients/go/README.md`, the 
 1. Decided: see `RS-J` under "Decisions".
 2. Should the SDKs set `request_id` on `StartProcess` and retry it on `Unavailable`? It needs a way
    for the SDK to know the guest's `start-request-id` capability.
-3. Is the server option worth doing after the client one? It helps raw `Process.Output` callers and
-   older SDKs only.
+3. Decided: implemented as opt-in behind `-stream-output-resume` (`ATE_ENV_STREAM_OUTPUT_RESUME`,
+   off by default), so raw `Process.Output` callers and older SDKs can enable server-side mid-stream
+   resume without multiplying retry budgets for resuming SDKs or changing per-reopen caller
+   authorization by default.
 4. Is a fixed 4-minute window right, or should it follow a client option for operators that lower
    `--route-timeout`? The plan adds no option until someone needs it. Until `RS-37` is deployed, a
    silent attempt under a 30 s route timeout ends with `Unavailable` before its headers and counts
