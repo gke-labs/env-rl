@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# uni-agent task config: run-wide defaults per task name, deep-merged onto each dataset
-# row's `extra_info.tools_kwargs.task`. Both tasks run in Agent Substrate environments
-# through the `ate_env` provider (integrations/uni-agent). `${ATE_TEMPLATE}` and
-# `${ATE_ENV_ENDPOINT}` are substituted by run_fully_async.sh.
+# Shared uni-agent task config template for the Qwen3.5 agentic GRPO recipes:
+# run-wide defaults per task name, deep-merged onto each dataset row's
+# `extra_info.tools_kwargs.task`. Both tasks run in Agent Substrate environments
+# through the `ate_env` provider (integrations/uni-agent). Placeholders are
+# rendered inside the pod by qwen_render_task_config in examples/Qwen-common/lib.sh.
 #
 # Agent and prompt follow uni-agent's examples/quickstart/training/task_config_react.yaml
 # (Apache-2.0), with the SWE ReAct prompt reproduced below.
@@ -25,15 +26,16 @@
     provider: ate_env
     runtime_timeout: 3600
     sandbox_kwargs:
-      endpoint: ${ATE_ENV_ENDPOINT}
+      endpoint: __ATE_ENV_ENDPOINT__
       atespace: ate-env
-      template: ${ATE_TEMPLATE}
+      template: __ATE_TEMPLATE__
       image_digests: /workspace/agent/images.json
-      actor_prefix: verl-qwen3p5-35b
+__SANDBOX_START_WAIT_LINE__
+      actor_prefix: __ACTOR_PREFIX__
   eval_timeout: 900
   agent: &swe_react_agent
     name: react
-    max_steps: 100
+    max_steps: __AGENT_MAX_STEPS__
     tools:
       - name: str_replace_editor
       - name: stateful_shell

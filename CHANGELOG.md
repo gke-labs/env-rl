@@ -911,6 +911,13 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- `examples/Qwen-common`, `examples/Qwen3.5-35B-A3B-verl`, `examples/Qwen3.5-397B-A17B-verl`:
+  extracted the shared deploy, purge, install/patch, topology check, probe, Ray, and verl override
+  logic into `examples/Qwen-common/lib.sh` (bundled into each Job ConfigMap as `/workspace/cfg/lib.sh`)
+  and parameterized `examples/Qwen-common/job-fully-async.yaml.tmpl` and
+  `examples/Qwen-common/task_config.yaml.tmpl`, removing the duplicated manifests and task configs
+  while preserving each recipe's distinct defaults, profiles, `JOB_SUFFIX` isolation, validated pins,
+  and self-contained README (Fixes #15).
 - `integrations/uni-agent`: `DEFAULT_ENDPOINT` and `AteEnvSandbox` now default `endpoint` to
   `https://ate-env-api.ate-env.svc:7777` (TLS) instead of plaintext `ate-env-api.ate-env.svc:7777`,
   matching the default `ate-env manifest` (`--api-tls=podcert`) deployment. Callers still running
@@ -1143,7 +1150,7 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   TLS proxy in front (and `ate-env manifest` prints a stderr note when combined with
   `--api-tls=podcert`). In-cluster Jobs and defaults that dial `ate-env-api.<namespace>.svc:7777` or
   `.svc.cluster.local:7777` in plaintext (including `benchmarking/scenarios/qwen3-1.7b-verl.yaml`,
-  `examples/Qwen3.5-*/job-fully-async.yaml`, and `examples/verl_swebench` with default
+  `examples/Qwen-common/job-fully-async.yaml.tmpl`, and `examples/verl_swebench` with default
   `ate-env-api.ate-env.svc.cluster.local:7777`) need `--api-tls=off` or an explicit `https://`
   endpoint with the trust bundle until they move to `https://`. `integrations/uni-agent` defaults to
   `https://` (see the entry above), and the in-cluster Jobs of
