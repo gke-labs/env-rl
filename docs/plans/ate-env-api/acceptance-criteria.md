@@ -10,28 +10,28 @@ wake-probe cancellation bug found by property and state-machine tests in `intern
 the state read and bounds that read by the wake budget and the no-capacity grace. `AE-6` to `AE-10`
 (`ListEnvironments` and `Environment.create_time`, part 1 of #29) are met by
 [469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e).
-`AE-11` (the atespaces that `ListEnvironments` reads, #32) is met by #33. `WF-9` to `WF-13` (pooled
-router connections, reactive wake, and `StartProcess` `request_id` deduplication) are met by #371.
-`WF-14` (a process reported as exited holds no concurrency slot, #25, #37) is met by #42 and #80.
-`WF-22` to `WF-24`, `WF-26` and `WF-27` (the exit of a process does not wait for a descendant that
-holds its output, the guest reports the streams it leaves open, and the grace is a setting, #43) are
-met by #235. `WF-28` (`StartProcessRequest.wait_for_output_eof` in guest and clients, #301; also
-adds the `timeout` detach reason to `WF-26`) is met by #362. `AE-12` and `AE-13` (`ForkEnvironment`)
-are met by #70. #82 extends `AE-13` to a `NotFound` refusal. `AE-18` and `AE-19` (a copy gets the
-rules of its source's egress policy, #101) are met by #103. `AE-14` to `AE-17` (verifying the
-control plane's certificate) are met by #96. `WF-18` (`ate-env manifest` renders the router pool and
-reactive wake flags, #142) is met by #171. `AE-20` to `AE-22` (the crash reason of an environment in
-reads, clients, and `ate-env get`, #138) are met by #160. `WF-15` to `WF-17` (fast-fail on crashed
-guest calls under reactive wake, non-empty egress checks, and transient state reads, #138; `WF-15`
-refines `WF-11`) are met by #161. `AE-23` to `AE-29`, `AE-31` and `AE-32` (`ProbeEnvironment`, the
-identity of an environment, and `is_alive` in the clients, #140) are met by #208 (#267 adds
-property-based tests for `AE-23` to `AE-26`, `AE-31` and `AE-32`, and aligns try `Canceled` at
-budget expiry with `AE-26` and `AE-32`); `AE-30` (the manual cluster run) is met by #271, and
-`AE-33` (a Python helper that checks an `Env` for a lost sandbox, #140) is met by #208 and #211.
-`WF-20` (a guest call to a dead guest fails before the running budget, #140) is open and waits for
-agent-substrate/substrate#2972. `AE-34` to `AE-38` and `AE-44` (`CheckImagePull`, clients, and
-threat model, #230) are met by #285, and `AE-39` (the manual cluster run) is met by #302; `AE-40` to
-`AE-43` are the shutdown criteria of #275, and their plan is
+`AE-11` (the atespaces that `ListEnvironments` reads, #32) is met by #33. `WF-9` (defaults updated
+by #406) to `WF-13` (pooled router connections, reactive wake, and `StartProcess` `request_id`
+deduplication) are met by #371. `WF-14` (a process reported as exited holds no concurrency slot,
+#25, #37) is met by #42 and #80. `WF-22` to `WF-24`, `WF-26` and `WF-27` (the exit of a process does
+not wait for a descendant that holds its output, the guest reports the streams it leaves open, and
+the grace is a setting, #43) are met by #235. `WF-28` (`StartProcessRequest.wait_for_output_eof` in
+guest and clients, #301; also adds the `timeout` detach reason to `WF-26`) is met by #362. `AE-12`
+and `AE-13` (`ForkEnvironment`) are met by #70. #82 extends `AE-13` to a `NotFound` refusal. `AE-18`
+and `AE-19` (a copy gets the rules of its source's egress policy, #101) are met by #103. `AE-14` to
+`AE-17` (verifying the control plane's certificate) are met by #96. `WF-18` (`ate-env manifest`
+renders the router pool and reactive wake flags, #142) is met by #171. `AE-20` to `AE-22` (the crash
+reason of an environment in reads, clients, and `ate-env get`, #138) are met by #160. `WF-15` to
+`WF-17` (fast-fail on crashed guest calls under reactive wake, non-empty egress checks, and
+transient state reads, #138; `WF-15` refines `WF-11`) are met by #161. `AE-23` to `AE-29`, `AE-31`
+and `AE-32` (`ProbeEnvironment`, the identity of an environment, and `is_alive` in the clients,
+#140) are met by #208 (#267 adds property-based tests for `AE-23` to `AE-26`, `AE-31` and `AE-32`,
+and aligns try `Canceled` at budget expiry with `AE-26` and `AE-32`); `AE-30` (the manual cluster
+run) is met by #271, and `AE-33` (a Python helper that checks an `Env` for a lost sandbox, #140) is
+met by #208 and #211. `WF-20` (a guest call to a dead guest fails before the running budget, #140)
+is open and waits for agent-substrate/substrate#2972. `AE-34` to `AE-38` and `AE-44`
+(`CheckImagePull`, clients, and threat model, #230) are met by #285, and `AE-39` (the manual cluster
+run) is met by #302; `AE-40` to `AE-43` are the shutdown criteria of #275, and their plan is
 [preflight-checks.md](../fleet-sdk/preflight-checks.md). `WF-21` (`ate-env manifest` renders the
 no-capacity grace, #217) is met by #233. `TS-1` to `TS-5` (the snapshot fidelity and the golden
 snapshot mode of a template in `ate-env manifest template`, #216) are met by #234. `TG-1` to `TG-7`
