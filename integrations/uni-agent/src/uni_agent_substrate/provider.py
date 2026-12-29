@@ -26,7 +26,7 @@ that persists ``cd`` and exported variables across commands without tmux, which
 uni-agent would otherwise try to install inside an environment that has no egress.
 
 Config (``sandbox_kwargs`` in the task config, all optional):
-  endpoint         ate-env-api address (default ``ate-env-api.ate-env.svc:7777``)
+  endpoint         ate-env-api address (default ``https://ate-env-api.ate-env.svc:7777``)
   atespace         atespace of the environments (default ``ate-env``)
   template         base ActorTemplate name (default: the server default template)
   image_digests    JSON file mapping tag refs to digest-pinned refs (default
@@ -82,7 +82,7 @@ from uni_agent.sandbox.registry import register_sandbox
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ENDPOINT = "ate-env-api.ate-env.svc:7777"
+DEFAULT_ENDPOINT = "https://ate-env-api.ate-env.svc:7777"
 DEFAULT_ATESPACE = "ate-env"
 DEFAULT_AUTH_TOKEN_ENV = "SUBSTRATE_ENV_AUTH_TOKEN"
 _ALIVE = {

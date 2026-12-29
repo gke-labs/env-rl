@@ -79,12 +79,15 @@ type Server struct {
 	// SnapshotStore is also nil and TemplateGCIdle is zero, the server makes
 	// no call to Kubernetes.
 	Store *envstore.Store
-	// SnapshotStore keeps snapshot deletion tombstones and ephemeral fork-*
-	// tag cleanup records (internal/snapstore). When non-nil,
-	// DeleteSnapshot(force=false) defers deletion through SweepSnapshots and
-	// ForkEnvironment records ephemeral fork-* tags for cleanup (SN-7, SN-16).
-	// Nil, the default, keeps DeleteSnapshot synchronous and leaves fork-*
-	// tags for manual deletion. Set it before the server serves.
+	// SnapshotStore keeps snapshot labels, deadlines, deletion tombstones, and
+	// ephemeral fork-* tag cleanup records (internal/snapstore). When non-nil,
+	// GetServerInfo lists "snapshot_policy", snapshot labels and TTLs are
+	// served, DeleteSnapshot(force=false) defers deletion through
+	// SweepSnapshots, and ForkEnvironment records ephemeral fork-* tags for
+	// cleanup (SN-7, SN-9, SN-10, SN-16, SN-17). Nil, the default, refuses
+	// snapshot labels and TTLs with FailedPrecondition, keeps DeleteSnapshot
+	// synchronous, and leaves fork-* tags for manual deletion. Set it before
+	// the server serves.
 	SnapshotStore *snapstore.Store
 	// TemplateStore keeps derived-template last-use records, GC marks, and the
 	// GC epoch (internal/envstore.TemplateStore). Required when TemplateGCIdle
@@ -143,6 +146,14 @@ type Server struct {
 	// limit. The --derived-templates-per-atespace flag sets it. Set it before
 	// the server serves.
 	DerivedTemplatesPerAtespace int
+	// MaxSnapshotsPerAtespace, when positive, is the soft limit on non-golden
+	// Substrate tags in one atespace before CreateSnapshot or a tag-creating
+	// ForkEnvironment refuses with ResourceExhausted (SN-11). It runs whether
+	// SnapshotStore is set or nil, and does not block ForkEnvironment with
+	// source_snapshot. Zero or less sets no limit. The
+	// -max-snapshots-per-atespace flag sets it. Set it before the server
+	// serves.
+	MaxSnapshotsPerAtespace int
 	// MaxForkWaitersPerSource caps how many concurrent ForkEnvironment calls
 	// may coalesce on a single source's in-flight suspend/tag preparation;
 	// further concurrent calls receive ResourceExhausted. Zero or less means

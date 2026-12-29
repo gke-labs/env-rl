@@ -152,7 +152,7 @@ func listNames(t *testing.T, client *fake.Clientset) []string {
 // and Run timeout reporting.
 func TestSN8SnapstorePutGetAndValidation(t *testing.T) {
 	synctest.Test(t, func(bt *testing.T) {
-		// Include a ConfigMap carrying future PR 5 keys and label to confirm
+		// Include a ConfigMap carrying unknown future keys and label to confirm
 		// decode ignores unknown fields like envstore.
 		future := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
@@ -160,16 +160,15 @@ func TestSN8SnapstorePutGetAndValidation(t *testing.T) {
 				UID: "obj-future", ResourceVersion: "1",
 				CreationTimestamp: metav1.NewTime(time.Now()),
 				Labels: map[string]string{
-					LabelAtespace:                   "team",
-					LabelState:                      StateActive,
-					"ate-env.dev/snapshot-deadline": "true",
+					LabelAtespace:                 "team",
+					LabelState:                    StateActive,
+					"ate-env.dev/snapshot-future": "true",
 				},
 			},
 			Data: map[string]string{
-				dataUID:       "uid-future",
-				dataOrigin:    OriginUser,
-				"labels":      `{"run":"r1"}`,
-				"expire_time": "2027-01-01T00:00:00Z",
+				dataUID:      "uid-future",
+				dataOrigin:   OriginUser,
+				"future_key": "future-val",
 			},
 		}
 		s, client := newTestStore(bt, future)
@@ -447,15 +446,17 @@ func TestSN8SnapstorePutReplaceUpdateDeletePreconditions(t *testing.T) {
 func TestSN8SnapstoreUpdatePreservesUnknownFields(t *testing.T) {
 	synctest.Test(t, func(bt *testing.T) {
 		now := time.Now().UTC()
+		exp := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 		seed := &corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: ObjectName("team", "pr5"), Namespace: testNamespace,
 				UID: "obj-pr5", ResourceVersion: "1",
 				CreationTimestamp: metav1.NewTime(now),
 				Labels: map[string]string{
-					LabelAtespace:                   "team",
-					LabelState:                      StateFailed,
-					"ate-env.dev/snapshot-deadline": "true",
+					LabelAtespace:                 "team",
+					LabelState:                    StateFailed,
+					LabelDeadline:                 DeadlineFailed,
+					"ate-env.dev/snapshot-future": "true",
 				},
 				Annotations: map[string]string{
 					"example.com/note": "keep-me",
@@ -464,11 +465,12 @@ func TestSN8SnapstoreUpdatePreservesUnknownFields(t *testing.T) {
 			Data: map[string]string{
 				dataUID:            "uid-1",
 				dataOrigin:         OriginUser,
+				dataLabels:         `{"run":"r1"}`,
+				dataExpireTime:     exp.Format(time.RFC3339Nano),
 				dataDeletingSince:  now.Format(time.RFC3339Nano),
 				dataDeleteFailures: "5",
 				dataDeleteFailTime: now.Add(time.Minute).Format(time.RFC3339Nano),
-				"labels":           `{"run":"r1"}`,
-				"expire_time":      "2027-01-01T00:00:00Z",
+				"future_key":       "future-val",
 			},
 		}
 		client := fake.NewSimpleClientset(seed)
@@ -485,9 +487,13 @@ func TestSN8SnapstoreUpdatePreservesUnknownFields(t *testing.T) {
 		if err != nil || !ok {
 			bt.Fatalf("Get = (%+v, %v, %v)", existing, ok, err)
 		}
+		if !maps.Equal(existing.Labels, map[string]string{"run": "r1"}) || !existing.ExpireTime.Equal(exp) || !existing.DeleteFailed {
+			bt.Fatalf("decoded known fields = (labels=%v, expire=%v, failed=%v)", existing.Labels, existing.ExpireTime, existing.DeleteFailed)
+		}
 
 		// Pass a freshly constructed Record (without copying existing's
-		// unexported maps) and clear delete_failures and delete_failure_time.
+		// unexported maps) and clear labels, expire_time, delete_failures, and
+		// delete_failure_time.
 		reset := Record{
 			Atespace:      "team",
 			ID:            "pr5",
@@ -504,13 +510,10 @@ func TestSN8SnapstoreUpdatePreservesUnknownFields(t *testing.T) {
 		if !maps.Equal(existing.annotations, map[string]string{"example.com/note": "keep-me"}) {
 			bt.Errorf("existing.annotations mutated: %v", existing.annotations)
 		}
-		if !maps.Equal(existing.extraLabels, map[string]string{"ate-env.dev/snapshot-deadline": "true"}) {
+		if !maps.Equal(existing.extraLabels, map[string]string{"ate-env.dev/snapshot-future": "true"}) {
 			bt.Errorf("existing.extraLabels mutated: %v", existing.extraLabels)
 		}
-		if !maps.Equal(existing.extraData, map[string]string{
-			"labels":      `{"run":"r1"}`,
-			"expire_time": "2027-01-01T00:00:00Z",
-		}) {
+		if !maps.Equal(existing.extraData, map[string]string{"future_key": "future-val"}) {
 			bt.Errorf("existing.extraData mutated: %v", existing.extraData)
 		}
 
@@ -518,20 +521,22 @@ func TestSN8SnapstoreUpdatePreservesUnknownFields(t *testing.T) {
 		if err != nil {
 			bt.Fatal(err)
 		}
-		if cm.Labels[LabelState] != StateDeleting || cm.Labels["ate-env.dev/snapshot-deadline"] != "true" {
+		if cm.Labels[LabelState] != StateDeleting || cm.Labels["ate-env.dev/snapshot-future"] != "true" {
 			bt.Errorf("updated labels = %v", cm.Labels)
+		}
+		if _, has := cm.Labels[LabelDeadline]; has {
+			bt.Errorf("%s remained after clearing ExpireTime: %v", LabelDeadline, cm.Labels)
 		}
 		if cm.Annotations["example.com/note"] != "keep-me" {
 			bt.Errorf("updated annotations = %v", cm.Annotations)
 		}
-		if cm.Data["labels"] != `{"run":"r1"}` || cm.Data["expire_time"] != "2027-01-01T00:00:00Z" {
+		if cm.Data["future_key"] != "future-val" {
 			bt.Errorf("updated data lost unknown keys: %v", cm.Data)
 		}
-		if _, has := cm.Data[dataDeleteFailures]; has {
-			bt.Errorf("delete_failures remained after reset: %v", cm.Data)
-		}
-		if _, has := cm.Data[dataDeleteFailTime]; has {
-			bt.Errorf("delete_failure_time remained after reset: %v", cm.Data)
+		for _, cleared := range []string{dataLabels, dataExpireTime, dataDeleteFailures, dataDeleteFailTime} {
+			if _, has := cm.Data[cleared]; has {
+				bt.Errorf("%s remained after reset: %v", cleared, cm.Data)
+			}
 		}
 
 		// Replace for a new UID must not carry over old unknown metadata.
@@ -548,7 +553,7 @@ func TestSN8SnapstoreUpdatePreservesUnknownFields(t *testing.T) {
 		if err != nil {
 			bt.Fatal(err)
 		}
-		if _, has := replaced.Labels["ate-env.dev/snapshot-deadline"]; has {
+		if _, has := replaced.Labels["ate-env.dev/snapshot-future"]; has {
 			bt.Errorf("Replace copied old unknown label: %v", replaced.Labels)
 		}
 		if _, has := replaced.Labels["example.com/added"]; has {
@@ -557,11 +562,8 @@ func TestSN8SnapstoreUpdatePreservesUnknownFields(t *testing.T) {
 		if len(replaced.Annotations) != 0 {
 			bt.Errorf("Replace copied old annotations: %v", replaced.Annotations)
 		}
-		if _, hasL := replaced.Data["labels"]; hasL {
-			bt.Errorf("Replace copied old labels data: %v", replaced.Data)
-		}
-		if _, hasE := replaced.Data["expire_time"]; hasE {
-			bt.Errorf("Replace copied old expire_time data: %v", replaced.Data)
+		if _, hasF := replaced.Data["future_key"]; hasF {
+			bt.Errorf("Replace copied old future_key data: %v", replaced.Data)
 		}
 		if _, hasA := replaced.Data["added"]; hasA {
 			bt.Errorf("Replace copied old added data: %v", replaced.Data)
@@ -606,6 +608,8 @@ func TestSN8SnapstoreUsesOnlyEnvstoreVerbs(t *testing.T) {
 		if _, _, err := s.Read(bt.Context(), "team", "s1"); err != nil {
 			bt.Fatal(err)
 		}
+		_ = s.Match("team", map[string]string{"run": "r1"})
+		_ = s.Expired(now.Add(time.Hour))
 		_ = s.DeletingDue(time.Minute, now.Add(time.Hour))
 		s2 := putAndWait(bt, s, Record{Atespace: "team", ID: "s2", UID: "uid-3", Origin: OriginFork, GCWhenUnreferenced: true, DeletingSince: now})
 		if err := s.Delete(bt.Context(), s2); err != nil {
@@ -1268,5 +1272,245 @@ func TestSN8SnapstoreOrphanSweep(t *testing.T) {
 				bt.Errorf("tagSpaces = %v, want [alpha]", tagSpaces)
 			}
 		})
+	})
+}
+
+// TestSN9SnapstoreLabelsAndMatch checks SN-9: Labels encode as JSON in data
+// key "labels" (omitted when empty), decode into fresh maps isolated from
+// caller mutation, reject malformed JSON, and Match returns sorted exact-match
+// records from the informer with zero Kubernetes API calls while skipping
+// unreadable and envstore-named objects.
+func TestSN9SnapstoreLabelsAndMatch(t *testing.T) {
+	synctest.Test(t, func(bt *testing.T) {
+		now := metav1.NewTime(time.Now().UTC())
+		badJSON := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: ObjectName("team", "bad-json"), Namespace: testNamespace,
+				UID: "obj-bad", ResourceVersion: "1", CreationTimestamp: now,
+				Labels: map[string]string{LabelAtespace: "team", LabelState: StateActive},
+			},
+			Data: map[string]string{dataUID: "uid-bad", dataOrigin: OriginUser, dataLabels: "{not-json"},
+		}
+		emptyJSON := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: ObjectName("team", "empty-json"), Namespace: testNamespace,
+				UID: "obj-empty", ResourceVersion: "1", CreationTimestamp: now,
+				Labels: map[string]string{LabelAtespace: "team", LabelState: StateActive},
+			},
+			Data: map[string]string{dataUID: "uid-empty", dataOrigin: OriginUser, dataLabels: "{}"},
+		}
+		misnamedEnv := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "ate-env.team.sneaky", Namespace: testNamespace,
+				UID: "obj-env", ResourceVersion: "1", CreationTimestamp: now,
+				Labels: map[string]string{LabelAtespace: "team", LabelState: StateActive},
+			},
+			Data: map[string]string{dataUID: "uid-env", dataOrigin: OriginUser, dataLabels: `{"run":"r1"}`},
+		}
+		s, client := newTestStore(bt, badJSON, emptyJSON, misnamedEnv)
+
+		input := map[string]string{"run": "r1", "empty": "", "note": "a,b=c"}
+		putAndWait(bt, s, Record{Atespace: "team", ID: "snap-c", UID: "u-c", Origin: OriginUser, Labels: input})
+		input["run"] = "mutated"
+		putAndWait(bt, s, Record{Atespace: "team", ID: "snap-a", UID: "u-a", Origin: OriginUser, Labels: map[string]string{"run": "r1"}})
+		putAndWait(bt, s, Record{Atespace: "team", ID: "snap-b", UID: "u-b", Origin: OriginUser, Labels: map[string]string{}})
+		putAndWait(bt, s, Record{Atespace: "other", ID: "snap-a", UID: "u-o", Origin: OriginUser, Labels: map[string]string{"run": "r1"}})
+
+		// Empty Labels omits the "labels" data key and LabelDeadline.
+		cmB, err := client.CoreV1().ConfigMaps(testNamespace).Get(bt.Context(), ObjectName("team", "snap-b"), metav1.GetOptions{})
+		if err != nil {
+			bt.Fatal(err)
+		}
+		if _, has := cmB.Data[dataLabels]; has {
+			bt.Errorf("empty labels wrote data key: %v", cmB.Data)
+		}
+		if _, has := cmB.Labels[LabelDeadline]; has {
+			bt.Errorf("zero ExpireTime wrote %s: %v", LabelDeadline, cmB.Labels)
+		}
+
+		if _, ok, err := s.Get("team", "bad-json"); ok || !errors.Is(err, ErrInvalidRecord) {
+			bt.Errorf("Get(bad-json) = (ok=%v, err=%v), want ErrInvalidRecord", ok, err)
+		}
+		if r, ok, err := s.Get("team", "empty-json"); !ok || err != nil || r.Labels != nil {
+			bt.Errorf("Get(empty-json) = (%+v, %v, %v), want nil Labels", r, ok, err)
+		}
+
+		ids := func(recs []Record) []string {
+			out := make([]string, len(recs))
+			for i, r := range recs {
+				out[i] = r.ID
+			}
+			return out
+		}
+		before := len(client.Actions())
+		if got := ids(s.Match("team", map[string]string{"run": "r1"})); !slices.Equal(got, []string{"snap-a", "snap-c"}) {
+			bt.Errorf("Match(run=r1) = %v, want [snap-a snap-c]", got)
+		}
+		if got := ids(s.Match("team", map[string]string{"run": "r1", "empty": ""})); !slices.Equal(got, []string{"snap-c"}) {
+			bt.Errorf("Match(run=r1, empty='') = %v, want [snap-c]", got)
+		}
+		if got := ids(s.Match("team", nil)); !slices.Equal(got, []string{"empty-json", "snap-a", "snap-b", "snap-c"}) {
+			bt.Errorf("Match(nil) = %v, want [empty-json snap-a snap-b snap-c]", got)
+		}
+		if got := s.Match("", nil); len(got) != 0 {
+			bt.Errorf("Match('', nil) = %v, want empty", got)
+		}
+		// Mutating a returned map does not affect later Get or Match calls.
+		matched := s.Match("team", map[string]string{"note": "a,b=c"})
+		if len(matched) != 1 {
+			bt.Fatalf("Match(note) = %v, want 1", matched)
+		}
+		matched[0].Labels["run"] = "tampered"
+		gotC, ok, err := s.Get("team", "snap-c")
+		if err != nil || !ok || !maps.Equal(gotC.Labels, map[string]string{"run": "r1", "empty": "", "note": "a,b=c"}) {
+			bt.Errorf("Get(snap-c) after mutation = (%+v, %v, %v)", gotC, ok, err)
+		}
+		if after := len(client.Actions()); after != before {
+			bt.Errorf("Match/Get made %d Kubernetes API calls, want 0", after-before)
+		}
+	})
+}
+
+// TestSN10SnapstoreExpireTimeAndExpired checks SN-10: ExpireTime round-trips
+// in UTC RFC 3339 Nano, enforces years 0001..9999 and non-zero timestamps,
+// toggles LabelDeadline between "true", "failed", and omitted, and Expired
+// returns sorted active due records with zero Kubernetes API calls.
+func TestSN10SnapstoreExpireTimeAndExpired(t *testing.T) {
+	synctest.Test(t, func(bt *testing.T) {
+		now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+		ts := metav1.NewTime(now)
+		seed := []runtime.Object{
+			&corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: ObjectName("a", "year-zero"), Namespace: testNamespace,
+					UID: "obj-y0", ResourceVersion: "1", CreationTimestamp: ts,
+					Labels: map[string]string{LabelAtespace: "a", LabelState: StateActive, LabelDeadline: DeadlineSet},
+				},
+				Data: map[string]string{dataUID: "u-y0", dataOrigin: OriginUser, dataExpireTime: "0000-06-01T00:00:00Z"},
+			},
+			&corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: ObjectName("a", "zero-time"), Namespace: testNamespace,
+					UID: "obj-z", ResourceVersion: "1", CreationTimestamp: ts,
+					Labels: map[string]string{LabelAtespace: "a", LabelState: StateActive, LabelDeadline: DeadlineSet},
+				},
+				Data: map[string]string{dataUID: "u-z", dataOrigin: OriginUser, dataExpireTime: "0001-01-01T00:00:00Z"},
+			},
+			&corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: ObjectName("a", "bad-time"), Namespace: testNamespace,
+					UID: "obj-bt", ResourceVersion: "1", CreationTimestamp: ts,
+					Labels: map[string]string{LabelAtespace: "a", LabelState: StateActive, LabelDeadline: DeadlineSet},
+				},
+				Data: map[string]string{dataUID: "u-bt", dataOrigin: OriginUser, dataExpireTime: "10000-01-01T00:00:00Z"},
+			},
+			&corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: ObjectName("a", "no-label"), Namespace: testNamespace,
+					UID: "obj-nl", ResourceVersion: "1", CreationTimestamp: ts,
+					Labels: map[string]string{LabelAtespace: "a", LabelState: StateActive},
+				},
+				Data: map[string]string{dataUID: "u-nl", dataOrigin: OriginUser, dataExpireTime: now.Add(-time.Minute).Format(time.RFC3339Nano)},
+			},
+			&corev1.ConfigMap{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "ate-env.a.sneaky", Namespace: testNamespace,
+					UID: "obj-env", ResourceVersion: "1", CreationTimestamp: ts,
+					Labels: map[string]string{LabelAtespace: "a", LabelState: StateActive, LabelDeadline: DeadlineSet},
+				},
+				Data: map[string]string{dataUID: "u-env", dataOrigin: OriginUser, dataExpireTime: now.Add(-time.Minute).Format(time.RFC3339Nano)},
+			},
+		}
+		s, client := newTestStore(bt, seed...)
+
+		for _, bad := range []string{"year-zero", "zero-time", "bad-time"} {
+			if _, ok, err := s.Get("a", bad); ok || !errors.Is(err, ErrInvalidRecord) {
+				bt.Errorf("Get(%s) = (ok=%v, err=%v), want ErrInvalidRecord", bad, ok, err)
+			}
+		}
+		for _, badExp := range []time.Time{
+			time.Date(0, 12, 31, 23, 59, 59, 0, time.UTC),
+			time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC),
+		} {
+			if err := s.Put(bt.Context(), Record{Atespace: "a", ID: "oob", UID: "u-oob", Origin: OriginUser, ExpireTime: badExp}); err == nil {
+				bt.Errorf("Put(expire=%v) succeeded, want error", badExp)
+			}
+		}
+
+		past := now.Add(-time.Second).Add(123456789 * time.Nanosecond).In(time.FixedZone("UTC+2", 2*3600))
+		recB := putAndWait(bt, s, Record{Atespace: "b", ID: "s1", UID: "u-b1", Origin: OriginUser, ExpireTime: past})
+		if !recB.ExpireTime.Equal(past) || recB.ExpireTime.Location() != time.UTC {
+			bt.Errorf("round-trip ExpireTime = %v (%v), want %v UTC", recB.ExpireTime, recB.ExpireTime.Location(), past.UTC())
+		}
+		putAndWait(bt, s, Record{Atespace: "a", ID: "s2", UID: "u-a2", Origin: OriginUser, ExpireTime: now})
+		putAndWait(bt, s, Record{Atespace: "a", ID: "s1", UID: "u-a1", Origin: OriginUser, ExpireTime: now.Add(-time.Hour)})
+		putAndWait(bt, s, Record{Atespace: "a", ID: "later", UID: "u-l", Origin: OriginUser, ExpireTime: now.Add(time.Nanosecond)})
+		putAndWait(bt, s, Record{Atespace: "a", ID: "deleting", UID: "u-d", Origin: OriginUser, ExpireTime: now.Add(-time.Hour), DeletingSince: now})
+		putAndWait(bt, s, Record{Atespace: "a", ID: "failed", UID: "u-f", Origin: OriginUser, ExpireTime: now.Add(-time.Hour), DeletingSince: now, DeleteFailures: 5, DeleteFailed: true})
+
+		before := len(client.Actions())
+		var got []string
+		for _, r := range s.Expired(now) {
+			got = append(got, r.Atespace+"/"+r.ID)
+		}
+		if !slices.Equal(got, []string{"a/s1", "a/s2", "b/s1"}) {
+			bt.Errorf("Expired = %v, want [a/s1 a/s2 b/s1]", got)
+		}
+		if after := len(client.Actions()); after != before {
+			bt.Errorf("Expired made %d Kubernetes API calls, want 0", after-before)
+		}
+
+		// LabelDeadline transitions: active ("true") -> failed ("failed") ->
+		// deleting ("true") -> cleared (omitted).
+		getCM := func(id string) *corev1.ConfigMap {
+			bt.Helper()
+			cm, err := client.CoreV1().ConfigMaps(testNamespace).Get(bt.Context(), ObjectName("b", id), metav1.GetOptions{})
+			if err != nil {
+				bt.Fatal(err)
+			}
+			return cm
+		}
+		if cm := getCM("s1"); cm.Labels[LabelDeadline] != DeadlineSet {
+			bt.Errorf("active deadline label = %q, want %q", cm.Labels[LabelDeadline], DeadlineSet)
+		}
+		fail := recB
+		fail.DeletingSince = now
+		fail.DeleteFailures = 5
+		fail.DeleteFailed = true
+		if err := s.Update(bt.Context(), fail, recB); err != nil {
+			bt.Fatal(err)
+		}
+		if cm := getCM("s1"); cm.Labels[LabelState] != StateFailed || cm.Labels[LabelDeadline] != DeadlineFailed {
+			bt.Errorf("failed labels = %v", cm.Labels)
+		}
+		cur, _, err := s.Read(bt.Context(), "b", "s1")
+		if err != nil {
+			bt.Fatal(err)
+		}
+		retry := cur
+		retry.DeleteFailed = false
+		retry.DeleteFailures = 0
+		if err := s.Update(bt.Context(), retry, cur); err != nil {
+			bt.Fatal(err)
+		}
+		if cm := getCM("s1"); cm.Labels[LabelState] != StateDeleting || cm.Labels[LabelDeadline] != DeadlineSet {
+			bt.Errorf("retried labels = %v", cm.Labels)
+		}
+		cur, _, err = s.Read(bt.Context(), "b", "s1")
+		if err != nil {
+			bt.Fatal(err)
+		}
+		cleared := cur
+		cleared.ExpireTime = time.Time{}
+		if err := s.Update(bt.Context(), cleared, cur); err != nil {
+			bt.Fatal(err)
+		}
+		cm := getCM("s1")
+		if _, has := cm.Labels[LabelDeadline]; has {
+			bt.Errorf("cleared record kept %s: %v", LabelDeadline, cm.Labels)
+		}
+		if _, has := cm.Data[dataExpireTime]; has {
+			bt.Errorf("cleared record kept %s: %v", dataExpireTime, cm.Data)
+		}
 	})
 }

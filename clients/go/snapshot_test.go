@@ -16,18 +16,61 @@ package env_test
 
 import (
 	"errors"
+	"fmt"
+	"maps"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	env "github.com/agent-substrate/env/clients/go"
+	"github.com/agent-substrate/env/internal/apiservice"
+	"github.com/agent-substrate/env/internal/snapstore"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
+
+// snapshotStoreOn enables SnapshotStore on a fixture's ate-env-api using a
+// fake Kubernetes client that stamps UID, ResourceVersion, and
+// CreationTimestamp on create and increments ResourceVersion on update.
+func snapshotStoreOn(t *testing.T, service *apiservice.Server) *snapstore.Store {
+	t.Helper()
+	kube := fake.NewSimpleClientset()
+	var n atomic.Int64
+	kube.PrependReactor("create", "configmaps", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+		cm := action.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
+		seq := n.Add(1)
+		cm.UID = types.UID(fmt.Sprintf("snap-object-%d", seq))
+		cm.ResourceVersion = strconv.FormatInt(seq, 10)
+		cm.CreationTimestamp = metav1.Now()
+		return false, nil, nil
+	})
+	kube.PrependReactor("update", "configmaps", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+		cm := action.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		cm.ResourceVersion = strconv.FormatInt(n.Add(1), 10)
+		return false, nil, nil
+	})
+	store := snapstore.New(kube.CoreV1().ConfigMaps("ate-env"), "ate-env")
+	if err := store.Run(t.Context(), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	service.SnapshotStore = store
+	t.Cleanup(service.Close)
+	return store
+}
 
 // TestSN13GoSnapshotClientRPCs checks SN-13: the Go client covers
 // CreateSnapshot, GetSnapshot, ListSnapshots, DeleteSnapshot,
@@ -221,5 +264,227 @@ func TestSN13GoSnapshotClientRPCs(t *testing.T) {
 	}
 	if err := oldClient.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "s"}); status.Code(err) != codes.Unimplemented {
 		t.Errorf("old DeleteSnapshot = %v, want Unimplemented", err)
+	}
+}
+
+// TestSN17GoSnapshotPolicyClient checks SN-17: the Go client covers snapshot
+// labels, label_selector paging, time_to_live, snapshot_time_to_live,
+// SetSnapshotTimeToLive, snapshot_policy feature gating, and error mapping.
+func TestSN17GoSnapshotPolicyClient(t *testing.T) {
+	ctx := t.Context()
+
+	// Store off: snapshot_policy is absent and policy operations fail with
+	// ErrFailedPrecondition.
+	off := newTracingFixture(t)
+	off.control.AddTemplate(&ateapipb.ActorTemplate{
+		Metadata: &ateapipb.ResourceMetadata{Name: "default-template", Atespace: env.DefaultAtespace, Uid: "tmpl-uid-1"},
+	})
+	offClient, err := env.NewClient(env.ClientOptions{Endpoint: off.addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = offClient.Close() })
+	offInfo, err := offClient.ServerInfo(ctx)
+	if err != nil {
+		t.Fatalf("ServerInfo (off): %v", err)
+	}
+	if slices.Contains(offInfo.GetFeatures(), "snapshot_policy") {
+		t.Errorf("features (off) = %v, want no snapshot_policy", offInfo.GetFeatures())
+	}
+	if _, err := offClient.SetSnapshotTimeToLive(ctx, nil); !errors.Is(err, env.ErrInvalidArgument) {
+		t.Errorf("SetSnapshotTimeToLive(nil) = %v, want ErrInvalidArgument", err)
+	}
+	if _, err := offClient.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{Id: "s1"}); !errors.Is(err, env.ErrFailedPrecondition) {
+		t.Errorf("SetSnapshotTimeToLive (off) = %v, want ErrFailedPrecondition", err)
+	}
+	if _, err := offClient.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+		Id: "s1", SourceEnvironmentId: "src", Labels: map[string]string{"run": "r1"},
+	}); !errors.Is(err, env.ErrFailedPrecondition) {
+		t.Errorf("CreateSnapshot(labels, off) = %v, want ErrFailedPrecondition", err)
+	}
+	if _, err := offClient.ListSnapshots(ctx, &ateenvv1alpha.ListSnapshotsRequest{
+		LabelSelector: map[string]string{"run": "r1"},
+	}); !errors.Is(err, env.ErrFailedPrecondition) {
+		t.Errorf("ListSnapshots(selector, off) = %v, want ErrFailedPrecondition", err)
+	}
+
+	// Store on: snapshot_policy is advertised and policy RPCs work end to end.
+	f := newTracingFixture(t)
+	f.control.AddTemplate(&ateapipb.ActorTemplate{
+		Metadata: &ateapipb.ResourceMetadata{Name: "default-template", Atespace: env.DefaultAtespace, Uid: "tmpl-uid-1"},
+	})
+	store := snapshotStoreOn(t, f.service)
+	c, err := env.NewClient(env.ClientOptions{Endpoint: f.addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	waitRecord := func(id string, want func(snapstore.Record, bool) bool) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			r, ok, err := store.Get(env.DefaultAtespace, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want(r, ok) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for snapshot record %q", id)
+			}
+		}
+	}
+
+	info, err := c.ServerInfo(ctx)
+	if err != nil {
+		t.Fatalf("ServerInfo (on): %v", err)
+	}
+	if !slices.Contains(info.GetFeatures(), "snapshot_policy") {
+		t.Errorf("features (on) = %v, want snapshot_policy", info.GetFeatures())
+	}
+	if _, err := c.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "src"}); err != nil {
+		t.Fatalf("Create(src): %v", err)
+	}
+
+	sB, err := c.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+		Id:                  "snap-b",
+		SourceEnvironmentId: "src",
+		TimeToLive:          durationpb.New(30 * time.Minute),
+		Labels:              map[string]string{"run": "r1", "step": "2"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSnapshot(snap-b): %v", err)
+	}
+	if !maps.Equal(sB.GetLabels(), map[string]string{"run": "r1", "step": "2"}) || sB.GetExpireTime() == nil {
+		t.Fatalf("snap-b = %+v, want labels and expire_time", sB)
+	}
+	if _, err := c.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+		Id:                  "snap-a",
+		SourceEnvironmentId: "src",
+		Labels:              map[string]string{"run": "r1", "step": "1"},
+	}); err != nil {
+		t.Fatalf("CreateSnapshot(snap-a): %v", err)
+	}
+	if _, err := c.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+		Id:                  "snap-other",
+		SourceEnvironmentId: "src",
+		Labels:              map[string]string{"run": "r2"},
+	}); err != nil {
+		t.Fatalf("CreateSnapshot(snap-other): %v", err)
+	}
+	for _, id := range []string{"snap-a", "snap-b", "snap-other"} {
+		waitRecord(id, func(_ snapstore.Record, ok bool) bool { return ok })
+	}
+
+	var matched []string
+	token := ""
+	for {
+		p, err := c.ListSnapshots(ctx, &ateenvv1alpha.ListSnapshotsRequest{
+			LabelSelector: map[string]string{"run": "r1"},
+			PageSize:      1,
+			PageToken:     token,
+		})
+		if err != nil {
+			t.Fatalf("ListSnapshots(selector): %v", err)
+		}
+		for _, s := range p.GetSnapshots() {
+			matched = append(matched, s.GetId())
+		}
+		if token = p.GetNextPageToken(); token == "" {
+			break
+		}
+	}
+	if !slices.Equal(matched, []string{"snap-a", "snap-b"}) {
+		t.Errorf("matched = %v, want [snap-a snap-b]", matched)
+	}
+
+	// SetSnapshotTimeToLive sets, clears (keeping labels), and maps errors.
+	before := time.Now()
+	updated, err := c.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+		Id: "snap-a", TimeToLive: durationpb.New(2 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("SetSnapshotTimeToLive(set): %v", err)
+	}
+	if updated.GetExpireTime() == nil || updated.GetExpireTime().AsTime().Before(before.Add(2*time.Hour)) {
+		t.Errorf("updated expire_time = %v, want >= %v", updated.GetExpireTime(), before.Add(2*time.Hour))
+	}
+	if !maps.Equal(updated.GetLabels(), map[string]string{"run": "r1", "step": "1"}) {
+		t.Errorf("updated labels = %v", updated.GetLabels())
+	}
+	cleared, err := c.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+		Id: "snap-a", TimeToLive: durationpb.New(0),
+	})
+	if err != nil {
+		t.Fatalf("SetSnapshotTimeToLive(clear): %v", err)
+	}
+	if cleared.GetExpireTime() != nil || !maps.Equal(cleared.GetLabels(), map[string]string{"run": "r1", "step": "1"}) {
+		t.Errorf("cleared = %+v, want nil expire_time and preserved labels", cleared)
+	}
+	if _, err := c.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+		Id: "snap-a", TimeToLive: durationpb.New(-time.Second),
+	}); !errors.Is(err, env.ErrInvalidArgument) {
+		t.Errorf("SetSnapshotTimeToLive(-1s) = %v, want ErrInvalidArgument", err)
+	}
+	if _, err := c.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+		Id: "missing", TimeToLive: durationpb.New(time.Minute),
+	}); !errors.Is(err, env.ErrNotFound) {
+		t.Errorf("SetSnapshotTimeToLive(missing) = %v, want ErrNotFound", err)
+	}
+	if err := c.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "snap-other"}); err != nil {
+		t.Fatalf("DeleteSnapshot(snap-other): %v", err)
+	}
+	waitRecord("snap-other", func(r snapstore.Record, ok bool) bool { return ok && !r.DeletingSince.IsZero() })
+	if _, err := c.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+		Id: "snap-other", TimeToLive: durationpb.New(time.Hour),
+	}); !errors.Is(err, env.ErrFailedPrecondition) {
+		t.Errorf("SetSnapshotTimeToLive(deleting) = %v, want ErrFailedPrecondition", err)
+	}
+
+	// Fork and ForkWithSnapshot with SnapshotTimeToLive.
+	copies, err := c.Fork(ctx, &ateenvv1alpha.ForkEnvironmentRequest{
+		Id: "src", Count: 1, IdPrefix: "ft", SnapshotId: "fork-snap-a",
+	})
+	if copies != nil || !errors.Is(err, env.ErrInvalidArgument) {
+		t.Errorf("Fork(fork- prefix) = (%v, %v), want ErrInvalidArgument", copies, err)
+	}
+	copies, err = c.Fork(ctx, &ateenvv1alpha.ForkEnvironmentRequest{
+		Id: "src", Count: 1, IdPrefix: "ft", SnapshotId: "snap-fork-1",
+		SnapshotTimeToLive: durationpb.New(time.Hour),
+	})
+	if err != nil || len(copies) != 1 {
+		t.Fatalf("Fork(SnapshotTimeToLive) = (%v, %v)", copies, err)
+	}
+	res, err := c.ForkWithSnapshot(ctx, &ateenvv1alpha.ForkEnvironmentRequest{
+		Id: "src", Count: 1, IdPrefix: "fw", SnapshotId: "snap-fork-2",
+		SnapshotTimeToLive: durationpb.New(45 * time.Minute),
+	})
+	if err != nil || res.SourceTag != "snap-fork-2" || len(res.Environments) != 1 {
+		t.Fatalf("ForkWithSnapshot(SnapshotTimeToLive) = (%+v, %v)", res, err)
+	}
+	for _, id := range []string{"snap-fork-1", "snap-fork-2"} {
+		waitRecord(id, func(r snapstore.Record, ok bool) bool { return ok && !r.ExpireTime.IsZero() })
+		got, err := c.GetSnapshot(ctx, "", id)
+		if err != nil || got.GetExpireTime() == nil {
+			t.Errorf("GetSnapshot(%s) = (%v, %v), want expire_time set", id, got, err)
+		}
+	}
+
+	// Older server returns codes.Unimplemented.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSrv := grpc.NewServer()
+	ateenvv1alpha.RegisterEnvironmentServiceServer(oldSrv, &ateenvv1alpha.UnimplementedEnvironmentServiceServer{})
+	go oldSrv.Serve(lis)
+	t.Cleanup(oldSrv.Stop)
+	oldClient, err := env.NewClient(env.ClientOptions{Endpoint: lis.Addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = oldClient.Close() })
+	if _, err := oldClient.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{Id: "s"}); status.Code(err) != codes.Unimplemented {
+		t.Errorf("old SetSnapshotTimeToLive = %v, want Unimplemented", err)
 	}
 }

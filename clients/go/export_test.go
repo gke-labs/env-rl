@@ -117,6 +117,7 @@ var SpanOperationsForTest = []string{
 	opGetSnapshot,
 	opListSnapshots,
 	opDeleteSnapshot,
+	opSetSnapshotTimeToLive,
 	opSetEnvironmentEgressPolicy,
 	opGetEnvironmentEgressPolicy,
 	opCheckEnvironmentEgress,

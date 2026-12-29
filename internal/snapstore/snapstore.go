@@ -13,9 +13,9 @@
 // limitations under the License.
 
 // Package snapstore keeps snapshot metadata that Substrate has no field for:
-// deletion tombstones, ephemeral fork-tag cleanup marks, and shared delete
-// refusal counts. It stores one ConfigMap per tracked snapshot in the
-// namespace of ate-env-api, named ate-snap.<atespace>.<id> and labeled with
+// labels, deadlines, deletion tombstones, ephemeral fork-tag cleanup marks, and
+// shared delete refusal counts. It stores one ConfigMap per tracked snapshot in
+// the namespace of ate-env-api, named ate-snap.<atespace>.<id> and labeled with
 // LabelAtespace. docs/plans/ate-env-api/snapshots.md is the design.
 //
 // The Substrate Tag is the source of truth. Each object holds the UID of its
@@ -34,6 +34,7 @@ package snapstore
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -72,6 +73,16 @@ const (
 	// after repeated refusals.
 	StateFailed = "failed"
 
+	// LabelDeadline is on each snapshot ConfigMap that holds a non-zero
+	// ExpireTime: DeadlineSet while active or deleting, or DeadlineFailed once
+	// the sweep stops retrying deletion. Omitted when ExpireTime is zero.
+	LabelDeadline = "ate-env.dev/snapshot-deadline"
+	// DeadlineSet marks a snapshot record with a deadline that has not failed.
+	DeadlineSet = "true"
+	// DeadlineFailed marks a snapshot record with a deadline whose deferred
+	// deletion stopped after repeated refusals.
+	DeadlineFailed = "failed"
+
 	// OriginUser identifies a snapshot created by CreateSnapshot or
 	// ForkEnvironment with snapshot_id.
 	OriginUser = "user"
@@ -95,6 +106,8 @@ const (
 	dataTemplateUID        = "template_uid"
 	dataSourceEnvID        = "source_env_id"
 	dataOrigin             = "origin"
+	dataLabels             = "labels"
+	dataExpireTime         = "expire_time"
 	dataGCWhenUnreferenced = "gc_when_unreferenced"
 	dataDeletingSince      = "deleting_since"
 	dataDeleteFailures     = "delete_failures"
@@ -116,6 +129,13 @@ type Record struct {
 	SourceEnvID string
 	// Origin is OriginUser or OriginFork.
 	Origin string
+	// Labels holds caller-supplied snapshot labels, stored as a JSON map in
+	// data key "labels" and omitted when empty.
+	Labels map[string]string
+	// ExpireTime is when the snapshot expires and enters deferred deletion.
+	// Zero means no deadline. Stored as RFC 3339 with nanoseconds in UTC,
+	// within years 0001 through 9999.
+	ExpireTime time.Time
 	// GCWhenUnreferenced is true for ephemeral fork-* tags recorded for
 	// automatic cleanup once no actor borrows them.
 	GCWhenUnreferenced bool
@@ -397,12 +417,13 @@ func (s *Store) Update(ctx context.Context, r, existing Record) error {
 }
 
 func isKnownLabel(key string) bool {
-	return key == LabelAtespace || key == LabelState
+	return key == LabelAtespace || key == LabelState || key == LabelDeadline
 }
 
 func isKnownDataKey(key string) bool {
 	switch key {
 	case dataUID, dataTemplateName, dataTemplateUID, dataSourceEnvID, dataOrigin,
+		dataLabels, dataExpireTime,
 		dataGCWhenUnreferenced, dataDeletingSince, dataDeleteFailures, dataDeleteFailTime:
 		return true
 	default:
@@ -426,6 +447,9 @@ func (s *Store) object(r Record) (*corev1.ConfigMap, error) {
 	if r.DeletingSince.IsZero() && r.DeleteFailed {
 		return nil, errors.New("snapstore: a failed record needs a non-zero deleting_since")
 	}
+	if !r.ExpireTime.IsZero() && !validTimestampRange(r.ExpireTime) {
+		return nil, fmt.Errorf("snapstore: expire_time %s is outside years 0001..9999", r.ExpireTime.UTC().Format(time.RFC3339Nano))
+	}
 
 	state := StateActive
 	data := map[string]string{
@@ -440,6 +464,13 @@ func (s *Store) object(r Record) (*corev1.ConfigMap, error) {
 	}
 	if r.SourceEnvID != "" {
 		data[dataSourceEnvID] = r.SourceEnvID
+	}
+	if len(r.Labels) > 0 {
+		raw, err := json.Marshal(r.Labels)
+		if err != nil {
+			return nil, fmt.Errorf("snapstore: encoding labels of %s/%s: %w", r.Atespace, r.ID, err)
+		}
+		data[dataLabels] = string(raw)
 	}
 	if r.GCWhenUnreferenced {
 		data[dataGCWhenUnreferenced] = "true"
@@ -457,14 +488,22 @@ func (s *Store) object(r Record) (*corev1.ConfigMap, error) {
 			}
 		}
 	}
+	cmLabels := map[string]string{
+		LabelAtespace: r.Atespace,
+		LabelState:    state,
+	}
+	if !r.ExpireTime.IsZero() {
+		data[dataExpireTime] = r.ExpireTime.UTC().Format(time.RFC3339Nano)
+		cmLabels[LabelDeadline] = DeadlineSet
+		if r.DeleteFailed {
+			cmLabels[LabelDeadline] = DeadlineFailed
+		}
+	}
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      ObjectName(r.Atespace, r.ID),
 			Namespace: s.namespace,
-			Labels: map[string]string{
-				LabelAtespace: r.Atespace,
-				LabelState:    state,
-			},
+			Labels:    cmLabels,
 		},
 		Data: data,
 	}, nil
@@ -537,6 +576,82 @@ func (s *Store) Get(atespace, id string) (Record, bool, error) {
 		return Record{}, false, err
 	}
 	return r, true, nil
+}
+
+// Match returns, from the informer, all readable snapshot records in atespace
+// whose Labels match every key and value in selector by exact equality, sorted
+// by ascending ID (EM-G, SN-9). An empty selector matches every readable
+// snapshot record in atespace. An entry with value "" matches only a record
+// that carries that key with value "". Unreadable records and objects that
+// fail the snapshotLabel guard are omitted. Each returned record owns a fresh
+// Labels map. Match makes no Kubernetes API call.
+func (s *Store) Match(atespace string, selector map[string]string) []Record {
+	if atespace == "" {
+		return nil
+	}
+	objs, err := s.informer.GetIndexer().ByIndex(indexAtespace, atespace)
+	if err != nil {
+		return nil
+	}
+	var out []Record
+	for _, obj := range objs {
+		cm, ok := obj.(*corev1.ConfigMap)
+		if !ok || snapshotAtespace(cm) != atespace {
+			continue
+		}
+		r, err := decode(cm, atespace, "")
+		if err != nil {
+			continue
+		}
+		matched := true
+		for k, want := range selector {
+			if got, ok := r.Labels[k]; !ok || got != want {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			out = append(out, r)
+		}
+	}
+	slices.SortFunc(out, func(a, b Record) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out
+}
+
+// Expired returns, from the informer, all active snapshot records labeled
+// LabelDeadline=DeadlineSet whose ExpireTime is at or before now, sorted by
+// atespace and ID (SN-10). Deleting, failed, and unreadable records are
+// omitted. Expired makes no Kubernetes API call.
+func (s *Store) Expired(now time.Time) []Record {
+	objs, err := s.informer.GetIndexer().ByIndex(indexState, StateActive)
+	if err != nil {
+		return nil
+	}
+	var out []Record
+	for _, obj := range objs {
+		cm, ok := obj.(*corev1.ConfigMap)
+		if !ok {
+			continue
+		}
+		atespace := snapshotAtespace(cm)
+		if atespace == "" || cm.Labels[LabelState] != StateActive || cm.Labels[LabelDeadline] != DeadlineSet {
+			continue
+		}
+		r, err := decode(cm, atespace, "")
+		if err != nil || !r.DeletingSince.IsZero() || r.DeleteFailed || r.ExpireTime.IsZero() || r.ExpireTime.After(now) {
+			continue
+		}
+		out = append(out, r)
+	}
+	slices.SortFunc(out, func(a, b Record) int {
+		if c := strings.Compare(a.Atespace, b.Atespace); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out
 }
 
 // DeletingDue returns, from the informer, all StateDeleting records whose
@@ -737,6 +852,25 @@ func decode(cm *corev1.ConfigMap, atespace, id string) (Record, error) {
 	if r.Origin != OriginUser && r.Origin != OriginFork {
 		return Record{}, fmt.Errorf("%w: object %s/%s has unknown origin %q", ErrInvalidRecord, cm.Namespace, cm.Name, r.Origin)
 	}
+	if raw := cm.Data[dataLabels]; raw != "" {
+		var parsed map[string]string
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			return Record{}, fmt.Errorf("%w: %s of object %s/%s: %v", ErrInvalidRecord, dataLabels, cm.Namespace, cm.Name, err)
+		}
+		if len(parsed) > 0 {
+			r.Labels = parsed
+		}
+	}
+	if cm.Data[dataExpireTime] != "" {
+		t, err := parseNonZeroTime(cm, dataExpireTime)
+		if err != nil {
+			return Record{}, err
+		}
+		if !validTimestampRange(t) {
+			return Record{}, fmt.Errorf("%w: %s of object %s/%s is outside years 0001..9999", ErrInvalidRecord, dataExpireTime, cm.Namespace, cm.Name)
+		}
+		r.ExpireTime = t
+	}
 	switch raw := cm.Data[dataGCWhenUnreferenced]; raw {
 	case "", "false":
 	case "true":
@@ -794,6 +928,14 @@ func decode(cm *corev1.ConfigMap, atespace, id string) (Record, error) {
 		r.annotations = maps.Clone(cm.Annotations)
 	}
 	return r, nil
+}
+
+// validTimestampRange reports whether t fits the protobuf Timestamp and
+// four-digit RFC 3339 range (0001-01-01T00:00:00Z through
+// 9999-12-31T23:59:59.999999999Z).
+func validTimestampRange(t time.Time) bool {
+	y := t.UTC().Year()
+	return y >= 1 && y <= 9999
 }
 
 func parseNonZeroTime(cm *corev1.ConfigMap, key string) (time.Time, error) {

@@ -467,6 +467,7 @@ func TestTracingCallerConnSpansMatchPythonClient(t *testing.T) {
 	_, _ = c.GetSnapshot(t.Context(), "t-space", "snap-1")
 	_, _ = c.ListSnapshots(t.Context(), nil)
 	_ = c.DeleteSnapshot(t.Context(), &ateenvv1alpha.DeleteSnapshotRequest{Id: "snap-1", Atespace: "t-space"})
+	_, _ = c.SetSnapshotTimeToLive(t.Context(), &ateenvv1alpha.SetSnapshotTimeToLiveRequest{Id: "snap-1", Atespace: "t-space"})
 	_, _ = c.SetEgressPolicy(t.Context(), "t-space", "traced", &ateenvv1alpha.EgressPolicy{})
 	_, _ = c.GetEgressPolicy(t.Context(), "t-space", "traced")
 	_, _ = c.CheckEgress(t.Context(), "t-space", "traced", nil)
@@ -494,6 +495,7 @@ func TestTracingCallerConnSpansMatchPythonClient(t *testing.T) {
 		"get_snapshot":                  "GetSnapshot",
 		"list_snapshots":                "ListSnapshots",
 		"delete_snapshot":               "DeleteSnapshot",
+		"set_snapshot_time_to_live":     "SetSnapshotTimeToLive",
 		"set_environment_egress_policy": "SetEnvironmentEgressPolicy",
 		"get_environment_egress_policy": "GetEnvironmentEgressPolicy",
 		"check_environment_egress":      "CheckEnvironmentEgress",

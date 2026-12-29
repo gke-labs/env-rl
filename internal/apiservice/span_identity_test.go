@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/agent-substrate/env/internal/apiservice"
+	"github.com/agent-substrate/env/internal/snapstore"
 	"github.com/agent-substrate/env/internal/telemetry"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
@@ -691,8 +692,73 @@ func TestServerSpansCarrySnapshotIdentity(t *testing.T) {
 		"ate.atespace": space, "ate.template.name": "custom", "ate.template.atespace": space,
 	})
 
+	got = st.call(envService+"ListSnapshots", func() error {
+		_, err := te.envClient.ListSnapshots(ctx, &ateenvv1alpha.ListSnapshotsRequest{
+			Atespace:      "team-a",
+			LabelSelector: map[string]string{"run": "r1"},
+		})
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Errorf("ListSnapshots(label_selector, store off): err = %v, want FailedPrecondition", err)
+		}
+		return err
+	})
+	wantNames(t, "ListSnapshots (label_selector, store off)", got, map[string]string{"ate.atespace": "team-a"})
+
+	got = st.call(envService+"SetSnapshotTimeToLive", func() error {
+		_, err := te.envClient.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+			Id: "snap-1", TimeToLive: durationpb.New(time.Minute),
+		})
+		if status.Code(err) != codes.FailedPrecondition {
+			t.Errorf("SetSnapshotTimeToLive (store off): err = %v, want FailedPrecondition", err)
+		}
+		return err
+	})
+	wantNames(t, "SetSnapshotTimeToLive (store off)", got, map[string]string{"ate.atespace": space})
+
+	kube := fake.NewSimpleClientset()
+	likeTheAPIServer(kube)
+	snapStore := snapstore.New(kube.CoreV1().ConfigMaps(space), space)
+	if err := snapStore.Run(t.Context(), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	teStore := newTelemetryEnv(t, true)
+	teStore.srv.SnapshotStore = snapStore
+	seedSnapshotTemplate(teStore.control, space, "custom", "tmpl-uid-1")
+	if _, err := teStore.envClient.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+		Id: "src", Template: &ateenvv1alpha.Template{Name: "custom"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := teStore.envClient.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+		Id: "snap-1", SourceEnvironmentId: "src",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got = st.call(envService+"SetSnapshotTimeToLive", func() error {
+		_, err := teStore.envClient.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+			Id: "snap-1", TimeToLive: durationpb.New(time.Minute),
+		})
+		if err != nil {
+			t.Errorf("SetSnapshotTimeToLive (store on): %v", err)
+		}
+		return err
+	})
+	wantNames(t, "SetSnapshotTimeToLive (store on)", got, map[string]string{"ate.atespace": space})
+
+	got = st.call(envService+"SetSnapshotTimeToLive", func() error {
+		_, err := teStore.envClient.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+			Id: "missing", Atespace: "team-a", TimeToLive: durationpb.New(time.Minute),
+		})
+		if status.Code(err) != codes.NotFound {
+			t.Errorf("SetSnapshotTimeToLive (missing): err = %v, want NotFound", err)
+		}
+		return err
+	})
+	wantNames(t, "SetSnapshotTimeToLive (missing)", got, map[string]string{"ate.atespace": "team-a"})
+
 	got = st.call(envService+"DeleteSnapshot", func() error {
-		_, err := te.envClient.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "snap-1", Force: true})
+		_, err := teStore.envClient.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "snap-1", Force: true})
 		return err
 	})
 	wantNames(t, "DeleteSnapshot", got, map[string]string{"ate.atespace": space})
