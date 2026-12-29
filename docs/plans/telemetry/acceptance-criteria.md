@@ -258,7 +258,8 @@ Conventions:
   drained it, stays tracked by the driver, and the next `reap` of any run deletes it. This covers
   the deletes that start after the teardown (`warm_pool`, a failed warm claim, a recycle that saw
   the teardown, a drain); 15.9 covers the rest. A `release` first retries its failed delete once in
-  a background task (15.9).
+  a background task (15.9). A late failure of the original reap preserves the tracking restored by
+  that release (#390, `test_fl13_late_reap_observes_restored_owner`).
 - 15.6: a direct `reap` (outside a fleet, with no `warm_reset`) leaves the gauge equal to the pool.
 - 15.7: a warm claim returns a live environment, and leaves no actor it popped alive and unpooled.
   Met by #239: a claim whose `get()` succeeds after an overlapping reap deletes the popped actor if

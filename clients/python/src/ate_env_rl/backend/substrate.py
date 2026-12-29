@@ -3199,7 +3199,8 @@ class SubstrateBackendDriver(BackendDriver):
                 for aid, inst in self._owned_actors.items()
                 if inst.run_id == run_id or aid in warm_actors or inst.run_id == WARM_POOL_RUN_ID
             ]
-            to_reap = list(dict.fromkeys(to_reap + warm_actors))
+            owners = {aid: self._owned_actors.get(aid) for aid in to_reap + warm_actors}
+            to_reap = list(owners)
             record_reap_targets(self._reap_targets, run_id, to_reap)
             self._ttl_reap_seq += 1
             reap_seq = self._ttl_reap_seq
@@ -3221,6 +3222,7 @@ class SubstrateBackendDriver(BackendDriver):
                     # itself: its delete goes to the background as theirs do
                     # (the handler below), where close joins it.
                     self._stop_if_closing()
+                    failed = False
                     try:
                         await self._client_for(aid).delete(aid, atespace=self.atespace)
                         async with reap_lock:
@@ -3229,10 +3231,15 @@ class SubstrateBackendDriver(BackendDriver):
                         pass  # already gone (e.g. a release that timed out after the delete landed)
                     except Exception as e:
                         logger.warning("Failed deleting actor %s during reap: %s", aid, e)
+                        failed = True
                         async with reap_lock:
                             failed_actors.append(aid)
                     with self._lock:
-                        self._owned_actors.pop(aid, None)
+                        # A release can restore ownership for a later reap
+                        # while this delete is pending (AC-15.5). Its failure
+                        # applies only to the entry we took in our snapshot.
+                        if not failed or self._owned_actors.get(aid) is owners[aid]:
+                            self._owned_actors.pop(aid, None)
             except BaseException:
                 # Cancelled in delete(), or while it waited for the semaphore.
                 # By close(): no reap follows, so delete the actor in the

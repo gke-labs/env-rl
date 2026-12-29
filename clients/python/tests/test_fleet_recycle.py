@@ -574,6 +574,47 @@ async def test_fl13_failed_retry_remains_reapable(fleet_api, fake_stack):
         assert ("ate-env", sid) not in fakes.environments.environments
 
 
+@pytest.mark.parametrize("failed", [True, False])
+async def test_fl13_late_reap_observes_restored_owner(fake_stack, monkeypatch, failed):
+    # AC-15.5: the original reap reports failure after the release and its
+    # background delete both failed. The next reap must still find the actor.
+    client, fakes = fake_stack
+    config = FleetConfig(endpoint=client.endpoint, recycle_verify="verify")
+    async with AsyncSandboxFleet(config) as fleet:
+        handle = await fleet.acquire(TASK)
+        driver = fleet.backend
+        entered, finish = asyncio.Event(), asyncio.Event()
+        original = driver.client.delete
+
+        async def blocked(*args, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                await finish.wait()
+            await original(*args, **kwargs)
+
+        monkeypatch.setattr(driver.client, "delete", blocked)
+        fakes.environments.delete_fail.add(handle.sandbox_id)
+        reap = asyncio.create_task(fleet.teardown())
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            await fleet.recycle(handle)
+            await asyncio.gather(*list(driver._background_deletes))
+            assert handle.sandbox_id in driver._owned_actors
+        finally:
+            if not failed:
+                fakes.environments.delete_fail.clear()
+            finish.set()
+            if failed:
+                with pytest.raises(InfrastructureError):
+                    await reap
+            else:
+                await reap
+            fakes.environments.delete_fail.clear()
+        assert (handle.sandbox_id in driver._owned_actors) is failed
+        assert await driver.reap_async("another-run") == int(failed)
+        assert ("ate-env", handle.sandbox_id) not in fakes.environments.environments
+
+
 async def test_fl13_interrupted_retry_after_failed_reap(fake_stack, monkeypatch):
     # FL-118: after teardown drops the owner, a pending delete still holds a slot.
     client, fakes = fake_stack
