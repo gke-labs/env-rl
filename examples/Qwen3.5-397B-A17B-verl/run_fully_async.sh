@@ -55,7 +55,7 @@ MAX_MODEL_LEN=$((PROMPT_LENGTH + RESPONSE_LENGTH))
 
 qwen_check_topology
 
-qwen_install_base_deps
+ALLOW_UNPINNED_CLIENT_FALLBACK=0 qwen_install_base_deps
 qwen_patch_verl_fp8
 qwen_patch_verl_fully_masked_and_logger
 qwen_patch_verl_long_sequence

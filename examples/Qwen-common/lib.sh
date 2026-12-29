@@ -416,9 +416,14 @@ for mod in ("megatron.bridge.models.conversion.auto_bridge", "swebench.harness.g
             tried.add(pkg); print(f"{mod}: installing missing leaf {pkg}", flush=True)
             subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-c", "/workspace/pins.txt", pkg])
 PY
+  qwen_install_bundled_clients
+}
+
+qwen_install_bundled_clients() {
   local cfg_dir="${QWEN_CFG_DIR:-/workspace/cfg}"
   local agent_dir="${QWEN_AGENT_DIR:-/workspace/agent}"
   local client_dir="${QWEN_CLIENT_DIR:-/workspace/ate-client}"
+  local site_packages="${QWEN_SITE_PACKAGES:-$(python3 -c 'import site; print(site.getsitepackages()[0])')}"
   if [ -n "${ATE_ENV_CLIENT_REF:-}" ]; then
     qwen_pipq "git+https://github.com/gke-labs/env-rl.git@${ATE_ENV_CLIENT_REF}#subdirectory=clients/python"
   elif [ -f "$cfg_dir/ate-env-rl.tgz" ]; then
@@ -433,12 +438,12 @@ PY
     qwen_pipq "git+https://github.com/gke-labs/env-rl.git@main#subdirectory=clients/python"
   else
     echo "missing bundled ate-env-rl client tarball in $cfg_dir (expected ate-env-rl.tgz or ate-client.tgz)" >&2
-    exit 1
+    return 1
   fi
   mkdir -p "$agent_dir"
   tar -C "$agent_dir" -xzf "$cfg_dir/uni-agent-substrate.tgz"
   qwen_pipq --no-deps -e "$agent_dir/uni-agent"
-  echo "import uni_agent_substrate._register" > "$(python3 -c 'import site; print(site.getsitepackages()[0])')/uni_agent_substrate.pth"
+  echo "import uni_agent_substrate._register" > "$site_packages/uni_agent_substrate.pth"
 }
 
 qwen_patch_verl_fp8() {

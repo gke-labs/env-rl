@@ -756,41 +756,56 @@ def test_up_cleans_tmpdir_on_success_and_failure(tmp_path: pathlib.Path) -> None
 def test_install_base_deps_missing_and_corrupt_tarball(tmp_path: pathlib.Path) -> None:
     cfg = tmp_path / "cfg"
     cfg.mkdir()
-    # Missing tarball with ALLOW_UNPINNED_CLIENT_FALLBACK=0 must fail loudly instead of fetching @main.
+    agent = tmp_path / "agent"
+    client = tmp_path / "ate-client"
+    site_pkgs = tmp_path / "site-packages"
+    site_pkgs.mkdir()
+    pip_log = tmp_path / "pipq.log"
+    after_marker = tmp_path / "after.marker"
+
+    # Missing tarball with ALLOW_UNPINNED_CLIENT_FALLBACK=0 must fail loudly inside
+    # qwen_install_bundled_clients before any pip fallback or later step runs.
     missing = _run_bash(
         f"""
         source "{LIB_SH}"
-        qwen_pipq() {{ echo "unexpected pipq: $*" >&2; exit 99; }}
-        cfg_dir="{cfg}"
-        if [ -f "$cfg_dir/ate-env-rl.tgz" ] || [ -f "$cfg_dir/ate-client.tgz" ]; then exit 98; fi
-        ALLOW_UNPINNED_CLIENT_FALLBACK=0
-        if [ -n "${{ATE_ENV_CLIENT_REF:-}}" ]; then
-          qwen_pipq ref
-        elif [ -f "$cfg_dir/ate-env-rl.tgz" ]; then
-          qwen_pipq rl
-        elif [ -f "$cfg_dir/ate-client.tgz" ]; then
-          qwen_pipq client
-        elif [ "${{ALLOW_UNPINNED_CLIENT_FALLBACK:-0}}" = "1" ]; then
-          qwen_pipq main
-        else
-          echo "missing bundled ate-env-rl client tarball in $cfg_dir" >&2
-          exit 1
-        fi
+        qwen_pipq() {{ echo "$*" >> "{pip_log}"; }}
+        QWEN_CFG_DIR="{cfg}" QWEN_AGENT_DIR="{agent}" QWEN_CLIENT_DIR="{client}" \
+          QWEN_SITE_PACKAGES="{site_pkgs}" ALLOW_UNPINNED_CLIENT_FALLBACK=0 \
+          qwen_install_bundled_clients
+        touch "{after_marker}"
         """
     )
-    assert missing.returncode == 1
+    assert missing.returncode != 0
     assert "missing bundled ate-env-rl client tarball" in missing.stderr
+    assert not pip_log.exists(), f"unexpected pipq call: {pip_log.read_text()}"
+    assert not after_marker.exists()
+    assert not (site_pkgs / "uni_agent_substrate.pth").exists()
 
-    # Corrupt tarball must fail on tar extraction rather than continuing to pip.
+    # Corrupt client tarball must fail on tar extraction inside qwen_install_bundled_clients
+    # before invoking pip or writing uni_agent_substrate.pth.
     (cfg / "ate-client.tgz").write_bytes(b"not a gzip tarball")
     corrupt = _run_bash(
         f"""
         source "{LIB_SH}"
-        mkdir -p "{tmp_path}/out"
-        tar -C "{tmp_path}/out" -xzf "{cfg}/ate-client.tgz"
+        qwen_pipq() {{ echo "$*" >> "{pip_log}"; }}
+        QWEN_CFG_DIR="{cfg}" QWEN_AGENT_DIR="{agent}" QWEN_CLIENT_DIR="{client}" \
+          QWEN_SITE_PACKAGES="{site_pkgs}" ALLOW_UNPINNED_CLIENT_FALLBACK=0 \
+          qwen_install_bundled_clients
+        touch "{after_marker}"
         """
     )
     assert corrupt.returncode != 0
+    assert not pip_log.exists(), f"unexpected pipq call: {pip_log.read_text()}"
+    assert not after_marker.exists()
+    assert not (site_pkgs / "uni_agent_substrate.pth").exists()
+
+    # Production qwen_install_base_deps must wire through qwen_install_bundled_clients,
+    # and 397B must explicitly disable unpinned fallback rather than inheriting from a profile.
+    base_deps_fn = _run_bash(f'source "{LIB_SH}"; declare -f qwen_install_base_deps')
+    assert base_deps_fn.returncode == 0
+    assert "qwen_install_bundled_clients" in base_deps_fn.stdout
+    run_397b = (RECIPE_397B / "run_fully_async.sh").read_text()
+    assert "ALLOW_UNPINNED_CLIENT_FALLBACK=0 qwen_install_base_deps" in run_397b
 
 
 def test_dry_run_redacts_auth_token() -> None:
