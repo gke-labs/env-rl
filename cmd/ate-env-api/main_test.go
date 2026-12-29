@@ -404,6 +404,53 @@ func TestResolveGuestRPCOptions(t *testing.T) {
 	}
 }
 
+// TestResolveStreamOutputResume checks RS-33 (-stream-output-resume and
+// ATE_ENV_STREAM_OUTPUT_RESUME precedence, whitespace trimming, and invalid
+// value rejection).
+func TestResolveStreamOutputResume(t *testing.T) {
+	cases := []struct {
+		name    string
+		args    []string
+		env     map[string]string
+		want    bool
+		wantErr bool
+	}{
+		{name: "default off"},
+		{name: "env true", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "true"}, want: true},
+		{name: "env false", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "false"}, want: false},
+		{name: "whitespace-padded env true", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "  true\t"}, want: true},
+		{name: "whitespace-only env uses default", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "   "}, want: false},
+		{name: "flag false overrides env true", args: []string{"-stream-output-resume=false"}, env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "true"}, want: false},
+		{name: "flag true overrides env false", args: []string{"-stream-output-resume=true"}, env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "false"}, want: true},
+		{name: "explicit flag false overrides invalid env", args: []string{"-stream-output-resume=false"}, env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "not-a-bool"}, want: false},
+		{name: "explicit flag true overrides invalid env", args: []string{"-stream-output-resume=true"}, env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "not-a-bool"}, want: true},
+		{name: "invalid env fails", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "not-a-bool"}, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := flag.NewFlagSet("test", flag.ContinueOnError)
+			fs.SetOutput(io.Discard)
+			resumeFlag := fs.Bool("stream-output-resume", false, "")
+			if err := fs.Parse(tc.args); err != nil {
+				t.Fatalf("fs.Parse(%v): %v", tc.args, err)
+			}
+			got, err := resolveStreamOutputResume(fs, *resumeFlag, func(k string) string { return tc.env[k] })
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveStreamOutputResume(%v, %v) = (%v, nil), want error", tc.args, tc.env, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveStreamOutputResume(%v, %v) unexpected error: %v", tc.args, tc.env, err)
+			}
+			if got != tc.want {
+				t.Errorf("resolveStreamOutputResume(%v, %v) = %v, want %v", tc.args, tc.env, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestMainExitsOnBadRouterPoolSizeBeforeControlPlane checks that main rejects
 // an invalid -router-pool-size before dialing or waiting on the control plane.
 func TestMainExitsOnBadRouterPoolSizeBeforeControlPlane(t *testing.T) {

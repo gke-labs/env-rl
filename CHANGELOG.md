@@ -7,6 +7,15 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `ate-env-api`: added opt-in server-side mid-stream resume for `StreamProcessOutput` behind
+  `-stream-output-resume` (`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default; `RS-33` to `RS-36`,
+  `RS-43`, `RS-44`, #375). When enabled, a resumable guest failure (`RS-C`, or guest EOF without
+  `exit` when `follow=true`) after at least one forwarded message waits a jittered backoff, evicts
+  any `-reactive-wake` cache entry (`WF-12`), and reopens the guest stream through `guestSession`
+  with a wake from `request_offset + forwarded_bytes` (saturating at `MaxInt64`), stopping after 3
+  consecutive reopens that forward no non-empty output or `exit`, never reopening after `exit` or
+  on `follow=false` EOF, and ending with `Canceled` or `DeadlineExceeded` and zero further guest
+  calls when the caller context ends.
 - `clients/python`: both fleets can run `FleetConfig.recycle_reset` and `recycle_verify` in the
   guest before pooling a sandbox. A failed command or a timeout (`recycle_timeout_s` per command)
   retires the sandbox. Set `max_reuses` to retire it on a specific recycle. With no configuration,

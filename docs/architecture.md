@@ -323,10 +323,12 @@ Key non-obvious points:
   router's five-minute route timeout. `ate-env-api` sends the headers of `StreamProcessOutput` once
   `guestSession` and the guest stream open succeed, so a stream of a silent command gets them and
   its window. Under `-reactive-wake`, the `WF-11` replay of a first read that fails with
-  `Unavailable` wakes the environment after the headers. Each reopen is a new call, so it goes
-  through `guestSession` and `ensureAwake` and wakes a suspended environment. A guest `NotFound` for
-  the process returns `ProcessLostError` in both SDKs. The raw `Process.Output` and
-  `Process.output()` streams do not resume.
+  `Unavailable` wakes the environment after the headers. When opt-in `-stream-output-resume`
+  (`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default) is enabled on `ate-env-api`, broken guest legs
+  also reopen mid-stream server-side after the first forwarded message (`RS-33` to `RS-36`, `RS-43`,
+  `RS-44`). Otherwise each reopen is a new call, so it goes through `guestSession` and `ensureAwake`
+  and wakes a suspended environment. A guest `NotFound` for the process returns `ProcessLostError`
+  in both SDKs. The raw `Process.Output` and `Process.output()` streams do not resume on the client.
 
 ### 3. Suspend and delete an environment
 
