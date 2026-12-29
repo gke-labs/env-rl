@@ -1076,14 +1076,15 @@ class SandboxHandle:
 
     def _release_sync(
         self, recycle: bool,
-        phase: Callable[[SandboxHandle, bool], AbstractContextManager[None]] | None = None,
+        phase: Callable[[SandboxHandle, Callable[[], bool]], AbstractContextManager[None]] | None = None,
     ) -> bool:
         """Release or recycle once; returns whether this call did it."""
         if not self._begin_release():
             return False
         ok = False
         try:
-            with phase(self, recycle) if phase else nullcontext():
+            recycle = recycle and self._can_recycle
+            with phase(self, lambda: recycle) if phase else nullcontext():
                 try:
                     if recycle:
                         for name, cmd, timeout in self._recycle_commands():
@@ -1100,14 +1101,15 @@ class SandboxHandle:
 
     async def _release_async(
         self, recycle: bool,
-        phase: Callable[[SandboxHandle, bool], AbstractContextManager[None]] | None = None,
+        phase: Callable[[SandboxHandle, Callable[[], bool]], AbstractContextManager[None]] | None = None,
     ) -> bool:
         """Release or recycle once; returns whether this call did it."""
         if not self._begin_release():
             return False
         ok = False
         try:
-            with phase(self, recycle) if phase else nullcontext():
+            recycle = recycle and self._can_recycle
+            with phase(self, lambda: recycle) if phase else nullcontext():
                 try:
                     if recycle:
                         for name, cmd, timeout in self._recycle_commands():

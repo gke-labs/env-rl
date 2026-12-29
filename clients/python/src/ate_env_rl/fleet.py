@@ -1496,10 +1496,11 @@ class SandboxFleet:
         return h._release_sync(recycle=recycle, phase=self._release_phase)
 
     @contextmanager
-    def _release_phase(self, h: SandboxHandle, recycle: bool) -> Iterator[None]:
-        """Both fleets record the action chosen after the recycle checks."""
+    def _release_phase(self, h: SandboxHandle, recycle: Callable[[], bool]) -> Iterator[None]:
+        """Record the recycle argument sent to the backend. A guest error
+        during the release cannot change an action already in flight."""
         def action() -> str:
-            return "recycle" if recycle and h._can_recycle else "release"
+            return "recycle" if recycle() else "release"
 
         with self._obs.phase(
             action(), backend=self.backend_label, family=repo_family(h.task), _final_name=action
