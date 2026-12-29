@@ -827,6 +827,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- `integrations/uni-agent`: `DEFAULT_ENDPOINT` and `AteEnvSandbox` now default `endpoint` to
+  `https://ate-env-api.ate-env.svc:7777` (TLS) instead of plaintext `ate-env-api.ate-env.svc:7777`,
+  matching the default `ate-env manifest` (`--api-tls=podcert`) deployment. Callers still running
+  `ate-env manifest --api-tls=off` must pass an explicit plaintext `endpoint` (for example
+  `ate-env-api.ate-env.svc:7777`) and leave `SUBSTRATE_ENV_TLS_*` unset (`UA-19`, Ref #376).
 - `clients/python`: `SubstrateBackendDriver` (used by `SandboxFleet` and `AsyncSandboxFleet`) now
   stops retrying `CreateEnvironment` on any unmarked `RpcError` with code `RESOURCE_EXHAUSTED`
   (including `--derived-templates-per-atespace` quota refusals) and raises `SandboxStartError` with
