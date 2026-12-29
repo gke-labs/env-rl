@@ -283,13 +283,14 @@ NeMo Gym rollout benchmark (`integrations/nemo-gym/benchmarks/rollout_bench.py`,
 | `preflight_template` | `PreflightWarmer` (the Go loader's event): ensuring an image's derived template, which starts its golden bake |
 | `preflight_golden` | `PreflightWarmer`: from an image's template being ensured to its golden snapshot settling (ready, none, failed, or given up) |
 | `preflight_probe` | `PreflightWarmer`: one probe environment, from its create to the node read back |
-| `warm_pool` | bringing an image's warm pool to its size |
+| `warm_pool` | bringing an image or snapshot warm pool to its size |
 | `acquire` | getting a ready environment for a task (create, or claim from the pool) |
+| `fork` | forking a live handle or snapshot into registered fleet handles (`fleet.fork`, `fleet.fork_with_snapshot`) |
 | `process` | the caller's work on one task (`process_fn`) |
 | `recycle` | returning an environment to the warm pool |
 | `release` | giving an environment back (delete) |
 | `reap` | kept in the table order for agent-sandbox-rl parity; the fleet records its sweep as the `ate_env_client.reap` span inside `teardown` |
-| `teardown` | the end-of-run sweep of every environment the run created |
+| `teardown` | the end-of-run sweep of every environment and run-owned snapshot the run created |
 | `suspend`, `wake` | GRPO example only: parking the fleet between steps and the first call after |
 | `run` | the whole run (`ate_env_fleet.run`, `ate_env_fleet_run_latency_seconds`) |
 

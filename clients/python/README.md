@@ -197,9 +197,10 @@ variables. Pass `auth_token=""` (or `SecretStr("")`) to send no token even when
 either variable is set.
 
 `FleetConfig(auth_token_file=...)`, `SubstrateBackendDriver(..., auth_token_file=...)`,
-and all six reap, orphan-reap, and verify helpers (`reap_by_label`,
-`reap_by_label_async`, `reap_orphans`, `reap_orphans_async`, `verify_by_label`,
-`verify_by_label_async`) expose the same `auth_token_file` option with the same
+and all eight reap, orphan-reap, and verify helpers (`reap_by_label`,
+`reap_by_label_async`, `reap_snapshots_by_label`,
+`reap_snapshots_by_label_async`, `reap_orphans`, `reap_orphans_async`,
+`verify_by_label`, `verify_by_label_async`) expose the same `auth_token_file` option with the same
 `CA-15` precedence and atomic-replace reload rules. `FleetConfig` normalizes
 `os.PathLike[str]` values via `os.fspath` without doing filesystem I/O at
 construction so configs serialize cleanly across processes. `SubstrateBackendDriver`
@@ -895,7 +896,10 @@ fleet = SandboxFleet(cfg)              # generates unique fleet.owner (owner-<12
 
 `teardown(verify=True)` returns a `TeardownReport`: of the environments that the
 reap targeted, the ones that still exist (`surviving`), counted per status
-(`by_status`). `report.clean` is true when none is left. It checks only what
+(`by_status`), plus `snapshot_delete_failures` (a mapping of run-owned snapshot
+ID to error message for any snapshot whose teardown delete failed, stored as an
+unaliased `dict`, empty by default). `report.clean` is true when `surviving` and
+`snapshot_delete_failures` are both empty. It checks only what
 this process's reap targeted, never another caller's environments in the same
 atespace. An environment that `release()` or `release_all()` deleted before the
 teardown is not a target of the reap, so the report does not include it. The
@@ -905,7 +909,8 @@ raised as before and carries the report as `teardown_report`, or the verify's
 error as `teardown_report_error` when the verify raises too. An environment
 whose delete failed stays in each later report of the run until a verify reads
 it as gone. The backend keeps these targets for the 64 most recently reaped
-runs. `report.clean` is also true when `checked` is 0: no reap of the run was
+runs. `report.clean` is also true when `checked` is 0 and
+`snapshot_delete_failures` is empty: no reap of the run was
 recorded. A backend that cannot verify raises `NotImplementedError` after the
 reap, which is then complete.
 
@@ -1529,8 +1534,12 @@ even when `cap` is below the demand and most of them were cold creates, and
 finishing a step drops only what its rollouts did not acquire, never the
 replicas of steps still live. Images change in parallel (`warm_parallelism`). A failed image lands in
 the returned `WarmReport.errors` and is retried on the next call, or is raised
-with `fail_fast=True`. `add_async` / `finish_async` / `close_async` run off the
-event loop, and an `AsyncSandboxFleet` works too.
+with `fail_fast=True`. On a `SandboxFleet`, `add_async` / `finish_async` /
+`close_async` run off the event loop. On an `AsyncSandboxFleet`, they await the
+fleet's async pool methods on the caller's event loop so gRPC channels stay on
+their owning loop. Pass `SnapshotPoolKey(source_snapshot)` alongside image
+strings in `counts` to warm snapshot-keyed pools without colliding with an image
+of the same name (see [Snapshots and forks in a fleet](#snapshots-and-forks-in-a-fleet)).
 
 The warmer sizes pools with `fleet.set_pool_replicas(img, n)` (shrinking deletes
 idle paused actors only), reads them with `fleet.pool_size(img)` (None when the
@@ -1548,6 +1557,145 @@ and the first warmer's demand excludes the grades. When
 `LookaheadWarmer(fleet)` and `LookaheadWarmer(fleet, egress_policy=EgressPolicy())`
 share one pool key, so that fleet uses a single warmer whose demand includes
 the grades.
+
+### Snapshots and forks in a fleet
+
+`SandboxFleet`, `AsyncSandboxFleet`, and `SandboxHandle` expose snapshot and
+fork lifecycle calls through `BackendDriver` (`SubstrateBackendDriver` and
+`MockBackendDriver`). Sync methods submit through `LoopRunner.run`, and
+`RuntimeGuestHook` stays limited to guest calls. Custom `BackendDriver`
+subclasses inherit default snapshot and fork methods that raise
+`NotImplementedError`, and the fleet passes `source_snapshot` to `acquire` and
+pool methods only when set.
+
+```python
+from ate_env_rl import FleetConfig, SandboxFleet, Task
+
+def setup_task(task, handle):
+    handle.exec("git checkout -- . && pip install --no-index -e .", check=True)
+
+cfg = FleetConfig(
+    backend="substrate",
+    run_id="job-1",
+    label_environments=True,
+    task_setup_snapshot=setup_task,
+    task_setup_snapshot_ttl_s=3600.0,
+)
+with SandboxFleet(cfg) as fleet:
+    task = Task(id="t1", image="docker.io/library/python@sha256:...")
+    snap = fleet.ensure_task_snapshot(task)
+    seeded = fleet.acquire(task, source_snapshot=snap.id)
+    result = fleet.fork_with_snapshot(snap.id, 4)  # FleetForkResult(handles, source_tag)
+    fleet.release([seeded, *result.handles])
+```
+
+- **Saving snapshots (`SandboxHandle.snapshot` / `snapshot_async`):** Call
+  `handle.snapshot(name, *, time_to_live=None, labels=None, shared=False)` to
+  save a `SnapshotInfo`. When `shared=False`, the fleet tracks the snapshot for
+  `teardown()` regardless of `FleetConfig.label_environments`. When
+  `label_environments=True` and `shared=False`, the fleet merges
+  `FLEET_RUN_ID_LABEL` and `FLEET_OWNER_LABEL` into a copy of `labels`
+  (rejecting reserved keys and more than 30 caller labels with
+  `ValidationError`, and omitting `FleetConfig.labels`). When
+  `label_environments=False` or `shared=True`, run labels are omitted. Any
+  successful call evicts a matching `ensure_task_snapshot` cache entry for that
+  ID. When `shared=True`, a successful call also clears any stale run-owned
+  tracking for that ID, and `teardown()` spares the snapshot. Failed or
+  cancelled calls leave the snapshot untracked.
+- **Acquiring from a snapshot and recycling:** `acquire(..., source_snapshot=...)`
+  (and `AsyncSandboxFleet.acquire_batch(..., source_snapshot=...)`) bypasses
+  derived image-template creation and image warm pools, omits `template` and
+  `rootfs_image` on `Client.create`, and sends only `node_selector` as
+  `worker_selector`. It applies `egress_policy` (with `Task.egress_policy`
+  precedence), `labels`, `time_to_live` (with renewal tracking), and
+  `max_running_per_pool`. Calling `recycle` on a cold snapshot-seeded handle
+  deletes it and records a `release` phase. A handle claimed from a
+  snapshot-keyed warm pool returns to that snapshot pool unless
+  `set_egress_policy` ran or the handle was marked lost.
+- **Forking (`fork` / `fork_with_snapshot`):** Both accept a live
+  `SandboxHandle` or a `source_snapshot` string, plus `count=0` (inferred from
+  `ids` when given), `ids`, `id_prefix`, `snapshot_id`,
+  `snapshot_time_to_live`, and `worker_selector`. `fork` returns
+  `list[SandboxHandle]`, and `fork_with_snapshot` returns
+  `FleetForkResult(handles, source_tag)`. Every copy is registered for
+  `release`, `release_all`, `teardown`, and `RunReport`, and `Observer` records
+  a `fork` phase. Calling `recycle` on a forked handle deletes it.
+  `ForkEnvironment` creates copies with no labels and no environment deadline,
+  so forked copies do not enter TTL renewal and are invisible to
+  `reap_by_label` and `verify_by_label`. A named snapshot created with
+  `snapshot_id` is caller-managed and spared by `teardown()`. Set
+  `snapshot_time_to_live` or call `delete_snapshot` to remove it. When
+  `max_running_per_pool` is set, `fork` reserves slots atomically in the target
+  pool (explicit `worker_selector`, else the source handle's selector, else
+  `"default"` for a snapshot source) and fails fast with a `no-capacity`
+  `SandboxStartError` when a valid copy count exceeds the cap.
+- **Listing, deleting, and teardown:** `list_snapshots(*, label_selector=None,
+  include_internal=False, page_size=0, page_token="")` returns `SnapshotPage`,
+  and `delete_snapshot(name, *, force=False)` returns `None` while propagating
+  `FailedPreconditionError` and `NotFoundError`. A successful delete or
+  `NotFoundError` drops the snapshot from teardown tracking and evicts any
+  matching `ensure_task_snapshot` cache entry. `teardown()` deletes tracked
+  run-owned snapshots with `force=False` after reaping environments and warm
+  pools, treats `NotFoundError` as gone, and continues past individual errors.
+  Failed deletes stay tracked for a later `teardown()` and appear in
+  `TeardownReport.snapshot_delete_failures` when `verify=True`. With
+  `verify=False`, `teardown()` returns `None` and logs one warning per failed
+  snapshot delete. If `reap` raises, `teardown()` skips snapshot deletion and
+  keeps every snapshot tracked.
+- **Cross-process snapshot reap (`reap_snapshots_by_label` /
+  `reap_snapshots_by_label_async`):** Mirrors `reap_by_label` for crashed runs.
+  It validates arguments before any RPC, requires `"snapshot_policy"` on
+  `GetServerInfo` (raising `PreflightError` naming
+  `--environment-store=configmaps` when absent or `UNIMPLEMENTED`), pages
+  `Client.list_snapshots` with `page_size=100` and `include_internal=False`,
+  confirms every returned snapshot carries all selector labels, supports
+  `dry_run=True`, and deletes with `force=False` and bounded `concurrency`
+  (default 16) without retrying failures. `NotFoundError` counts in
+  `ReapReport.already_gone`, and `deadline_s` bounds `GetServerInfo`, listing,
+  and deletes. Reap environments first (or rely on deferred deletion under
+  `--environment-store=configmaps`) and stop the target owner before calling.
+- **Snapshot warm pools (`SnapshotPoolKey`):** Pass
+  `SnapshotPoolKey("snap-1")` to `LookaheadWarmer.add`, `set_pool_replicas`,
+  `unwarm_image`, `pool_size`, and `acquired_count` (`warm_image` and
+  `warm_images` reject `SnapshotPoolKey` with `ValidationError`). Snapshot pools
+  stay separate from image pools of the same string, stay isolated per egress
+  policy, appear in `wait_pools_ready()`, and drain during `teardown()` before
+  run-owned snapshots are deleted. Without `--environment-store=configmaps`, an
+  in-flight `wait=False` warm `suspend()` (the default for
+  `LookaheadWarmer.add` and `add_async`) still borrows the snapshot during
+  `teardown()`, so `DeleteSnapshot(force=false)` fails with
+  `FailedPreconditionError` and the snapshot stays tracked for retry. Pass
+  `wait=True`, call `wait_pools_ready()`, or retry `teardown()` once the
+  suspend finishes. With `--environment-store=configmaps`, deletion is
+  deferred.
+- **Task setup hook and secret boundary (`ensure_task_snapshot`):**
+  `ensure_task_snapshot(task, *, name=None, labels=None, time_to_live=None)`
+  deduplicates concurrent callers per `(task.id, task.image, task.template)`,
+  runs `FleetConfig.task_setup_snapshot(task, handle)` once, saves the snapshot
+  with `shared=False`, releases the setup handle, and caches `SnapshotInfo`.
+  When `name` is `None`, it generates `task-<sha256[:12]>-<8 random hex>` from
+  `f"{task.id}\0{task.image}\0{task.template or ''}"`. Before acquiring, it
+  validates `task`, `name` (DNS-1123 label without `fork-` prefix), a copy of
+  `labels` (`EM-4` limits: up to 30 non-reserved entries when
+  `label_environments=True`, or 32 when false), and `time_to_live` (`0` or
+  `[1e-6, MAX_TIME_TO_LIVE_S]` seconds) with `ValidationError`.
+  `task_setup_snapshot_ttl_s` requires `[1e-6, MAX_TIME_TO_LIVE_S]` seconds. An
+  explicit `time_to_live` (including `0`) overrides
+  `task_setup_snapshot_ttl_s`. When a snapshot's `expire_time` is at or before
+  the current UTC time (naive datetimes treated as UTC), `ensure_task_snapshot`
+  skips caching it or evicts the cached entry and reruns setup. The old snapshot
+  ID stays tracked for `teardown()` in case the server has not swept it yet
+  (reusing the same explicit `name` before the tag is removed fails with
+  `ALREADY_EXISTS`). On `SandboxFleet`, the hook runs on the caller
+  thread and an awaitable return value is closed and raises `TypeError`. On
+  `AsyncSandboxFleet`, async hooks are awaited and sync hooks run in a worker
+  thread with the setup handle's sync calls bridged onto the caller's event
+  loop. Put only shared,
+  task-level setup (repository checkout, dependency installs, build caches, and
+  public fixtures) inside `task_setup_snapshot`. Every rollout cloned from the
+  snapshot inherits its filesystem and memory, so inject per-rollout secrets,
+  API tokens, credentials, rollout IDs, and unique random seeds only after
+  `acquire(..., source_snapshot=...)` or `fork(...)` returns.
 
 ### RL rollouts and benchmark adapters
 
@@ -1588,7 +1736,7 @@ pip install './clients/python[tracing,metrics]'
 **Run report** (always on, no dependency). After `fleet.run(...)`,
 `fleet.report` is a `RunReport` with per-phase count, total and max
 (`preflight`, `plan`, `preflight_images`, `ensure_template`, `preflight_golden`, `preflight_probe`, `warm_pool`, `acquire`,
-`process`, `recycle`, `release`, `teardown`), claims, task outcomes and
+`fork`, `process`, `recycle`, `release`, `teardown`), claims, task outcomes and
 warm replicas:
 
 ```python
