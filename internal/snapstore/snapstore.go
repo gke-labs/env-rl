@@ -23,9 +23,10 @@
 // whose tag is gone or carries another UID is an orphan, and SweepOrphans
 // deletes it after the grace period.
 //
-// LabelAtespace is distinct from envstore.LabelAtespace and
-// envstore.LabelTemplateAtespace, so envstore informers and orphan sweeps
-// never observe snapshot ConfigMaps (SN-8). Store uses only the verbs in
+// LabelAtespace is distinct from envstore.LabelAtespace,
+// envstore.LabelTemplateAtespace, and envstore.LabelRecreateGuard, so envstore
+// informers and sweeps never observe snapshot ConfigMaps (SN-8). Store uses
+// only the verbs in
 // envstore.Verbs (list, watch, create, update, delete): reads come from a
 // SharedIndexInformer and never call the Kubernetes API, and single-object
 // API-server reads (Read, and the lookup after a refused Put) list by
@@ -58,7 +59,8 @@ import (
 const (
 	// LabelAtespace is on each snapshot ConfigMap, holding the atespace of its
 	// snapshot. The informer selects objects with this label and excludes
-	// envstore.LabelAtespace and envstore.LabelTemplateAtespace (SN-8).
+	// envstore.LabelAtespace, envstore.LabelRecreateGuard, and
+	// envstore.LabelTemplateAtespace (SN-8).
 	LabelAtespace = envstore.LabelSnapshotAtespace
 	// LabelState is on each snapshot ConfigMap: StateActive, StateDeleting, or
 	// StateFailed once the sweep stops retrying deletion. `kubectl get
@@ -93,13 +95,14 @@ const (
 	objectPrefix         = "ate-snap."
 	envObjectPrefix      = "ate-env."
 	templateObjectPrefix = "ate-env-tmpl."
+	recreateObjectPrefix = "ate-env-recreate."
 	indexAtespace        = "atespace"
 	indexState           = "state"
 
 	// snapshotSelector is the canonical label selector of the snapshot
-	// informer. It excludes environment and template records, even when they
-	// also carry LabelAtespace (SN-8).
-	snapshotSelector = "!" + envstore.LabelAtespace + "," + LabelAtespace + ",!" + envstore.LabelTemplateAtespace
+	// informer. It excludes environment records, recreate guards, and template
+	// records, even when they also carry LabelAtespace (SN-8, AE-5).
+	snapshotSelector = "!" + envstore.LabelAtespace + ",!" + envstore.LabelRecreateGuard + "," + LabelAtespace + ",!" + envstore.LabelTemplateAtespace
 
 	dataUID                = "uid"
 	dataTemplateName       = "template_name"
@@ -244,13 +247,17 @@ func New(maps corev1client.ConfigMapInterface, namespace string) *Store {
 func snapshotLabel(cm *corev1.ConfigMap) (string, bool) {
 	if cm.Name == envstore.TemplateEpochName ||
 		strings.HasPrefix(cm.Name, envObjectPrefix) ||
-		strings.HasPrefix(cm.Name, templateObjectPrefix) {
+		strings.HasPrefix(cm.Name, templateObjectPrefix) ||
+		strings.HasPrefix(cm.Name, recreateObjectPrefix) {
 		return "", false
 	}
 	if _, env := cm.Labels[envstore.LabelAtespace]; env {
 		return "", false
 	}
 	if _, tmpl := cm.Labels[envstore.LabelTemplateAtespace]; tmpl {
+		return "", false
+	}
+	if _, guard := cm.Labels[envstore.LabelRecreateGuard]; guard {
 		return "", false
 	}
 	space, ok := cm.Labels[LabelAtespace]

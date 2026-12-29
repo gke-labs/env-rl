@@ -33,9 +33,15 @@ import (
 const (
 	// LabelRecreateGuard marks cross-replica AE-5 recreate guard ConfigMaps so
 	// SweepRecreateGuards can list and clean expired guards without touching
-	// environment or template-GC informers (which select LabelAtespace and
-	// LabelTemplateAtespace respectively).
+	// environment, template-GC, or snapshot informers (which select
+	// LabelAtespace, LabelTemplateAtespace, and LabelSnapshotAtespace
+	// respectively).
 	LabelRecreateGuard = "ate-env.dev/recreate-guard"
+
+	// recreateSweepSelector is the canonical label selector of
+	// SweepRecreateGuards. It excludes snapshot records, even one that also
+	// carries LabelRecreateGuard (SN-8).
+	recreateSweepSelector = LabelRecreateGuard + "=true,!" + LabelSnapshotAtespace
 
 	recreateObjectPrefix     = "ate-env-recreate."
 	dataRecreateState        = "state"
@@ -56,8 +62,9 @@ var ErrRecreateReadersFull = errors.New("envstore: derived-template recreate rea
 // RecreateState is the cross-replica AE-5 coordination state stored in a
 // ConfigMap (ate-env-recreate.<atespace>.<template>, labeled only with
 // LabelRecreateGuard) using Store's existing ConfigMaps client and Verbs.
-// Because it carries neither LabelAtespace nor LabelTemplateAtespace, neither
-// Store's nor TemplateStore's informer or orphan sweep reads or deletes it.
+// Because it carries none of LabelAtespace, LabelTemplateAtespace, or
+// LabelSnapshotAtespace, neither Store's, TemplateStore's, nor snapstore's
+// informer or orphan sweep reads or deletes it.
 //
 // Mutual exclusion is keyed by template (atespace, template) rather than UID
 // because CreateActor binds by template name: a caller presenting a stale UID
@@ -484,7 +491,8 @@ func recreateCASBackoff(ctx context.Context, attempt int) error {
 	}
 }
 
-// SweepRecreateGuards lists ConfigMaps carrying LabelRecreateGuard and deletes
+// SweepRecreateGuards lists ConfigMaps carrying LabelRecreateGuard (excluding
+// LabelSnapshotAtespace) and deletes
 // any whose recreate lock, readers, and FailedRepos entries have all expired
 // at now (widening FailedRepos and malformed CreationTimestamp retention by
 // recreateClockSkew), using UID+ResourceVersion preconditions (envstore.Verbs).
@@ -506,7 +514,7 @@ func (s *Store) SweepRecreateGuards(ctx context.Context, keepWindow time.Duratio
 			break
 		}
 		list, err := s.maps.List(ctx, metav1.ListOptions{
-			LabelSelector: LabelRecreateGuard + "=true",
+			LabelSelector: recreateSweepSelector,
 			Limit:         recreateSweepPageSize,
 			Continue:      cont,
 		})
@@ -530,6 +538,9 @@ func (s *Store) SweepRecreateGuards(ctx context.Context, keepWindow time.Duratio
 				continue
 			}
 			if _, hasTmpl := cm.Labels[LabelTemplateAtespace]; hasTmpl {
+				continue
+			}
+			if _, hasSnap := cm.Labels[LabelSnapshotAtespace]; hasSnap {
 				continue
 			}
 			if cm.DeletionTimestamp != nil || len(cm.Finalizers) > 0 {
@@ -690,6 +701,9 @@ func decodeRecreateState(cm *corev1.ConfigMap) (RecreateState, error) {
 	}
 	if _, hasTmpl := cm.Labels[LabelTemplateAtespace]; hasTmpl {
 		return RecreateState{}, fmt.Errorf("%w: recreate guard %s/%s carries %s", ErrInvalidRecord, cm.Namespace, cm.Name, LabelTemplateAtespace)
+	}
+	if _, hasSnap := cm.Labels[LabelSnapshotAtespace]; hasSnap {
+		return RecreateState{}, fmt.Errorf("%w: recreate guard %s/%s carries %s", ErrInvalidRecord, cm.Namespace, cm.Name, LabelSnapshotAtespace)
 	}
 	if cm.DeletionTimestamp != nil || len(cm.Finalizers) > 0 {
 		return RecreateState{}, fmt.Errorf("%w: recreate guard %s/%s is terminating or carries finalizers", ErrInvalidRecord, cm.Namespace, cm.Name)
