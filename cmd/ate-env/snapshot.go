@@ -29,10 +29,11 @@ import (
 	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// newSnapshotCommand builds the `ate-env snapshot` command group (SN-18).
+// newSnapshotCommand builds the `ate-env snapshot` command group (SN-17, SN-18).
 // Each subcommand validates its own flags and arguments before calling
 // auth.newClient, so invalid invocations fail before dialing and every opened
 // client closes via defer even when an RPC fails.
@@ -60,6 +61,7 @@ func newSnapshotCommand() *cobra.Command {
 	cmd.AddCommand(newSnapshotGetCommand(&endpoint, &atespace, &auth))
 	cmd.AddCommand(newSnapshotListCommand(&endpoint, &atespace, &auth))
 	cmd.AddCommand(newSnapshotDeleteCommand(&endpoint, &atespace, &auth))
+	cmd.AddCommand(newSnapshotTTLCommand(&endpoint, &atespace, &auth))
 	return cmd
 }
 
@@ -72,8 +74,10 @@ func checkSnapshotAtespace(cmd *cobra.Command, atespace string) error {
 
 func newSnapshotCreateCommand(endpoint, atespace *string, auth *authFlags) *cobra.Command {
 	var (
-		from   string
-		asJSON bool
+		from      string
+		ttl       time.Duration
+		rawLabels []string
+		asJSON    bool
 	)
 	cmd := &cobra.Command{
 		Use:   "create <id>",
@@ -81,7 +85,8 @@ func newSnapshotCreateCommand(endpoint, atespace *string, auth *authFlags) *cobr
 		Long: "Save the state of the --from environment as a named snapshot in the same atespace.\n" +
 			"The server suspends a running source locally, and the source stays suspended until its\n" +
 			"next call. A cut-off create returns an error and leaves any stored tag in place. Inspect\n" +
-			"it with ate-env snapshot get or remove it with ate-env snapshot delete.",
+			"it with ate-env snapshot get or remove it with ate-env snapshot delete. Positive --ttl\n" +
+			"and --label require the server's snapshot_policy feature (--environment-store=configmaps).",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if args[0] == "" {
@@ -93,6 +98,14 @@ func newSnapshotCreateCommand(endpoint, atespace *string, auth *authFlags) *cobr
 			if from == "" {
 				return errors.New("--from must not be empty")
 			}
+			ttlSet := cmd.Flags().Changed("ttl")
+			if ttlSet && ttl < 0 {
+				return fmt.Errorf("--ttl must not be negative, got %s", ttl)
+			}
+			labels, err := parseLabelSelector("--label", rawLabels)
+			if err != nil {
+				return err
+			}
 			if err := checkSnapshotAtespace(cmd, *atespace); err != nil {
 				return err
 			}
@@ -102,11 +115,18 @@ func newSnapshotCreateCommand(endpoint, atespace *string, auth *authFlags) *cobr
 			}
 			defer client.Close()
 
-			snap, err := client.CreateSnapshot(cmd.Context(), &ateenvv1alpha.CreateSnapshotRequest{
+			req := &ateenvv1alpha.CreateSnapshotRequest{
 				Id:                  args[0],
 				Atespace:            *atespace,
 				SourceEnvironmentId: from,
-			})
+			}
+			if ttlSet {
+				req.TimeToLive = durationpb.New(ttl)
+			}
+			if len(labels) > 0 {
+				req.Labels = labels
+			}
+			snap, err := client.CreateSnapshot(cmd.Context(), req)
 			if err != nil {
 				return err
 			}
@@ -114,6 +134,8 @@ func newSnapshotCreateCommand(endpoint, atespace *string, auth *authFlags) *cobr
 		},
 	}
 	cmd.Flags().StringVar(&from, "from", "", "source environment ID to snapshot (required)")
+	cmd.Flags().DurationVar(&ttl, "ttl", 0, "snapshot lifetime as a Go duration (e.g. 1h, 30m); 0 sets no deadline; positive values require snapshot_policy")
+	cmd.Flags().StringArrayVar(&rawLabels, "label", nil, "snapshot label as key=value (repeat for multiple labels; duplicate keys are rejected; requires snapshot_policy)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the created snapshot as JSON")
 	return cmd
 }
@@ -151,6 +173,7 @@ func newSnapshotGetCommand(endpoint, atespace *string, auth *authFlags) *cobra.C
 func newSnapshotListCommand(endpoint, atespace *string, auth *authFlags) *cobra.Command {
 	var (
 		includeInternal bool
+		rawSelectors    []string
 		pageSize        int32
 		pageToken       string
 		asJSON          bool
@@ -170,6 +193,10 @@ func newSnapshotListCommand(endpoint, atespace *string, auth *authFlags) *cobra.
 			if pageSize < 0 {
 				return fmt.Errorf("--page-size must not be negative, got %d", pageSize)
 			}
+			selector, err := parseLabelSelector("--label-selector", rawSelectors)
+			if err != nil {
+				return err
+			}
 			if err := checkSnapshotAtespace(cmd, *atespace); err != nil {
 				return err
 			}
@@ -186,6 +213,7 @@ func newSnapshotListCommand(endpoint, atespace *string, auth *authFlags) *cobra.
 					PageSize:        size,
 					PageToken:       token,
 					IncludeInternal: includeInternal,
+					LabelSelector:   selector,
 				}
 			}
 
@@ -248,6 +276,7 @@ func newSnapshotListCommand(endpoint, atespace *string, auth *authFlags) *cobra.
 		},
 	}
 	cmd.Flags().BoolVar(&includeInternal, "include-internal", false, "include internal fork-* snapshots created by fork without --snapshot-id")
+	cmd.Flags().StringArrayVar(&rawSelectors, "label-selector", nil, "exact-match label filter as key=value (repeat for multiple labels; duplicate keys are rejected; requires snapshot_policy)")
 	cmd.Flags().Int32Var(&pageSize, "page-size", 0, fmt.Sprintf("read one page of this many tags from Substrate (0 uses the server default %d; values above %d are capped to %d)", apiservice.DefaultListPageSize, apiservice.MaxListPageSize, apiservice.MaxListPageSize))
 	cmd.Flags().StringVar(&pageToken, "page-token", "", "read one page starting at the next_page_token of a previous list call")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the snapshots and next_page_token as JSON")
@@ -286,6 +315,50 @@ func newSnapshotDeleteCommand(endpoint, atespace *string, auth *authFlags) *cobr
 		},
 	}
 	cmd.Flags().BoolVar(&force, "force", false, "skip the borrower check and delete the snapshot directly (any borrowing environment becomes unrecoverable; golden tags and tags outside TAG_SCOPE_ATESPACE stay refused)")
+	return cmd
+}
+
+func newSnapshotTTLCommand(endpoint, atespace *string, auth *authFlags) *cobra.Command {
+	var asJSON bool
+	cmd := &cobra.Command{
+		Use:   "ttl <id> <duration>",
+		Short: "Set or clear a snapshot's time to live",
+		Long: "Set a snapshot's deadline to the server's current time plus <duration> (a Go duration\n" +
+			"such as 30m or 24h), or pass 0 (or 0s) to clear the deadline. Requires the server's\n" +
+			"snapshot_policy feature (--environment-store=configmaps).",
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if args[0] == "" {
+				return errors.New("snapshot id must not be empty")
+			}
+			ttl, err := time.ParseDuration(args[1])
+			if err != nil {
+				return fmt.Errorf("invalid duration %q: %w", args[1], err)
+			}
+			if ttl < 0 {
+				return fmt.Errorf("duration must not be negative, got %s", ttl)
+			}
+			if err := checkSnapshotAtespace(cmd, *atespace); err != nil {
+				return err
+			}
+			client, err := auth.newClient(cmd, *endpoint)
+			if err != nil {
+				return err
+			}
+			defer client.Close()
+
+			snap, err := client.SetSnapshotTimeToLive(cmd.Context(), &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+				Id:         args[0],
+				Atespace:   *atespace,
+				TimeToLive: durationpb.New(ttl),
+			})
+			if err != nil {
+				return err
+			}
+			return writeSnapshot(cmd.OutOrStdout(), snap, asJSON)
+		},
+	}
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print the updated snapshot as JSON")
 	return cmd
 }
 

@@ -68,8 +68,8 @@ defer client.Close()
 The `Client` lifecycle methods operate on environments. You can `Create` an environment and get an
 `Env` handle. The `Env` struct exposes `ID`, `Info`, `Probe`, `IsAlive`, and `Atespace` methods.
 Other lifecycle operations include `Get`, `List`, `SetTimeToLive`, `Fork`, `ForkWithSnapshot`,
-`CreateSnapshot`, `GetSnapshot`, `ListSnapshots`, `DeleteSnapshot`, `SetEgressPolicy`,
-`GetEgressPolicy`, `CheckEgress`, `Probe`, `ServerInfo`, `EnsureImageTemplate`,
+`CreateSnapshot`, `GetSnapshot`, `ListSnapshots`, `DeleteSnapshot`, `SetSnapshotTimeToLive`,
+`SetEgressPolicy`, `GetEgressPolicy`, `CheckEgress`, `Probe`, `ServerInfo`, `EnsureImageTemplate`,
 `ListPlacementDomains`, `WarmImage`, `CheckImagePull`, and `MintPortCapability`. `Env.Probe` and
 `Env.IsAlive` check liveness without waking a suspended environment and track the first non-empty
 actor `uid` and `guest_boot_id` seen on the handle. `Environment.GetCrashReason()` returns the
@@ -384,7 +384,11 @@ keep the created tag under a chosen name. `ForkWithSnapshot` returns a `*ForkRes
 `Environments` and `SourceTag`. Without `Force`, `DeleteSnapshot` refuses a borrowed snapshot when
 the server's environment store is off, and marks the snapshot `SNAPSHOT_STATUS_DELETING` for
 deferred cleanup after a 60 s grace window once borrowers drain when
-`--environment-store=configmaps` is on. With `Force` true, it deletes the tag directly.
+`--environment-store=configmaps` is on. With `Force` true, it deletes the tag directly. When
+`ServerInfo` also lists `snapshot_policy`, `CreateSnapshot` accepts `Labels` and `TimeToLive`,
+`ListSnapshots` accepts `LabelSelector` (paging in ascending snapshot ID order), `Fork` and
+`ForkWithSnapshot` accept `SnapshotTimeToLive` alongside `SnapshotId`, and `SetSnapshotTimeToLive`
+sets or clears a snapshot's deadline.
 
 ```go
 copies, err := env.Fork(ctx, 4) // ids "<id>-<6 hex>-0" to "-3"

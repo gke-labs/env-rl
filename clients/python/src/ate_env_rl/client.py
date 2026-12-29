@@ -180,6 +180,13 @@ def _as_timedelta(value: float | timedelta) -> timedelta:
     return delta
 
 
+def _snapshot_ttl_timedelta(name: str, value: float | timedelta) -> timedelta:
+    """Validate a snapshot TTL argument, rejecting booleans before conversion."""
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be seconds or a timedelta, got bool")
+    return _as_timedelta(value)
+
+
 def _grpc_timeout(timeout: float | timedelta | None) -> float | None:
     """A ``timeout`` argument, seconds or a timedelta, as gRPC deadline seconds.
 
@@ -1312,6 +1319,7 @@ class Client:
         worker_selector: Mapping[str, str] | None = None,
         source_snapshot: str | None = None,
         snapshot_id: str | None = None,
+        snapshot_time_to_live: float | timedelta | None = None,
     ) -> list[Env]:
         """Copy an environment or snapshot ``count`` times (1 to 64); returns the copies.
 
@@ -1319,7 +1327,12 @@ class Client:
         (under ``snapshot_id`` when set, else an internal ``fork-*`` name) and
         creates each copy from the tag, so every copy resumes from the source's
         state at the time of the call (memory and files); the source wakes on
-        its next call. With ``source_snapshot`` (mutually exclusive with ``id``
+        its next call. ``snapshot_time_to_live`` (seconds or timedelta) sets a
+        deadline on the named snapshot created with ``id`` and ``snapshot_id``;
+        passing it (even zero) with ``source_snapshot`` or without
+        ``snapshot_id`` raises ``InvalidArgumentError``. With ``snapshot_id``,
+        ``None`` or zero sets no deadline and omits the wire field for older
+        servers. With ``source_snapshot`` (mutually exclusive with ``id``
         and ``snapshot_id``), the server creates each copy directly from that
         ``SnapshotStatus.READY`` snapshot without suspending or tagging any
         actor. Copies are named ``ids`` (count of them, distinct), else
@@ -1332,8 +1345,9 @@ class Client:
         tag, the tag (a delete that fails is logged by the server and leaves
         that copy; a pre-existing ``source_snapshot`` is never deleted).
         ``server_info().features`` lists ``fork_environment`` once the server
-        serves the RPC, and ``snapshots`` once it accepts ``source_snapshot``
-        and ``snapshot_id``. Use ``fork_with_snapshot`` to also get
+        serves the RPC, ``snapshots`` once it accepts ``source_snapshot`` and
+        ``snapshot_id``, and ``snapshot_policy`` once it accepts a positive
+        ``snapshot_time_to_live``. Use ``fork_with_snapshot`` to also get
         ``source_tag``.
         """
         result = await self.fork_with_snapshot(
@@ -1345,6 +1359,7 @@ class Client:
             worker_selector=worker_selector,
             source_snapshot=source_snapshot,
             snapshot_id=snapshot_id,
+            snapshot_time_to_live=snapshot_time_to_live,
         )
         return result.environments
 
@@ -1359,6 +1374,7 @@ class Client:
         worker_selector: Mapping[str, str] | None = None,
         source_snapshot: str | None = None,
         snapshot_id: str | None = None,
+        snapshot_time_to_live: float | timedelta | None = None,
     ) -> ForkResult:
         """Fork as ``fork`` does and return ``ForkResult(environments, source_tag)``.
 
@@ -1378,6 +1394,10 @@ class Client:
         )
         if worker_selector:
             req.worker_selector.update(worker_selector)
+        if snapshot_time_to_live is not None:
+            delta = _snapshot_ttl_timedelta("snapshot_time_to_live", snapshot_time_to_live)
+            if delta != timedelta(0) or source_snapshot or not snapshot_id:
+                req.snapshot_time_to_live.FromTimedelta(delta)
         with self._rpc_span(
             "fork_environment",
             "ForkEnvironment",
@@ -1398,6 +1418,8 @@ class Client:
         source_environment_id: str,
         *,
         atespace: str = DEFAULT_ATESPACE,
+        time_to_live: float | timedelta | None = None,
+        labels: Mapping[str, str] | None = None,
         timeout: float | timedelta | None = None,
     ) -> SnapshotInfo:
         """Save ``source_environment_id`` as a named snapshot ``id`` in ``atespace``.
@@ -1405,10 +1427,17 @@ class Client:
         The server validates ``id`` (DNS-1123 label, no ``fork-`` prefix, not
         an ActorTemplate UID in ``atespace``; ``InvalidArgumentError``), checks
         whether ``id`` already exists (``RpcError`` with ``ALREADY_EXISTS``),
-        reads the source (``NotFoundError`` when missing), suspends it locally,
-        and tags it with ``TAG_SCOPE_ATESPACE``. ``timeout`` (seconds or
-        timedelta) bounds the RPC on the wire. Check ``server_info()`` for
-        feature ``snapshots`` first.
+        checks any ``-max-snapshots-per-atespace`` quota (``RpcError`` with
+        ``RESOURCE_EXHAUSTED``), reads the source (``NotFoundError`` when
+        missing), suspends it locally, and tags it with ``TAG_SCOPE_ATESPACE``.
+        ``time_to_live`` (seconds or timedelta; ``None`` or zero sets no
+        deadline and omits the wire field) and ``labels`` (up to 32 entries,
+        immutable after creation) require feature ``snapshot_policy`` when
+        positive or non-empty (``FailedPreconditionError`` when the store is
+        off). Booleans raise ``TypeError``; NaN, infinities, and non-zero
+        durations below one microsecond raise ``ValueError``. ``timeout``
+        (seconds or timedelta) bounds the RPC on the wire. Check
+        ``server_info()`` for feature ``snapshots`` first.
         """
         rpc_timeout = _grpc_timeout(timeout)
         req = env_pb2.CreateSnapshotRequest(
@@ -1416,6 +1445,12 @@ class Client:
             atespace=atespace,
             source_environment_id=source_environment_id,
         )
+        if time_to_live is not None:
+            delta = _snapshot_ttl_timedelta("time_to_live", time_to_live)
+            if delta != timedelta(0):
+                req.time_to_live.FromTimedelta(delta)
+        if labels:
+            req.labels.update(labels)
         with self._rpc_span(
             "create_snapshot",
             "CreateSnapshot",
@@ -1468,6 +1503,7 @@ class Client:
         atespace: str = DEFAULT_ATESPACE,
         page_size: int = 0,
         page_token: str = "",
+        label_selector: Mapping[str, str] | None = None,
         include_internal: bool = False,
         timeout: float | timedelta | None = None,
     ) -> SnapshotPage:
@@ -1476,12 +1512,17 @@ class Client:
         ``page_size`` 0 means the server default (100); values above 1000 are
         lowered to 1000, and negative values raise ``InvalidArgumentError``.
         Values outside int32 are clamped to the nearest int32, matching
-        ``list_environments``. The server omits Substrate golden tags, tags
-        with a scope other than ``TAG_SCOPE_ATESPACE``, and (unless
-        ``include_internal`` is true)
-        internal ``fork-*`` tags after reading a page, so a page can be shorter
-        than ``page_size`` or empty while ``next_page_token`` is set.
-        ``timeout`` (seconds or timedelta) bounds the RPC on the wire.
+        ``list_environments``. A non-empty ``label_selector`` matches every key
+        and value by exact equality in ascending snapshot ID order and requires
+        feature ``snapshot_policy`` (``FailedPreconditionError`` when the store
+        is off). Its ``page_token`` is a snapshot ID, and tokens from filtered
+        and unfiltered lists are not interchangeable. The server omits
+        Substrate golden tags, tags with a scope other than
+        ``TAG_SCOPE_ATESPACE``, and (unless ``include_internal`` is true)
+        internal ``fork-*`` tags (plus missing or UID-mismatched orphans under
+        ``label_selector``), so a page can be shorter than ``page_size`` or
+        empty while ``next_page_token`` is set. ``timeout`` (seconds or
+        timedelta) bounds the RPC on the wire.
         """
         rpc_timeout = _grpc_timeout(timeout)
         req = env_pb2.ListSnapshotsRequest(
@@ -1490,6 +1531,8 @@ class Client:
             page_token=page_token,
             include_internal=include_internal,
         )
+        if label_selector:
+            req.label_selector.update(label_selector)
         with self._rpc_span(
             "list_snapshots",
             "ListSnapshots",
@@ -1546,6 +1589,52 @@ class Client:
                 )
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
+
+    async def set_snapshot_time_to_live(
+        self,
+        id: str,
+        time_to_live: float | timedelta | None,
+        *,
+        atespace: str = DEFAULT_ATESPACE,
+        timeout: float | timedelta | None = None,
+    ) -> SnapshotInfo:
+        """Set or clear the deadline of one snapshot in ``atespace``.
+
+        The new deadline is the server's current time plus ``time_to_live``
+        (seconds or timedelta). ``None`` or zero removes the deadline. Returns
+        the snapshot with the stored ``expire_time`` and ``labels``.
+
+        Requires feature ``snapshot_policy`` (``FailedPreconditionError`` when
+        the store is off, also when clearing). Raises ``InvalidArgumentError``
+        for an invalid ``id``, ``atespace``, or negative or out-of-range
+        duration, ``NotFoundError`` when missing, and
+        ``FailedPreconditionError`` for golden, non-``TAG_SCOPE_ATESPACE``, or
+        already-deleting snapshots. A server that predates the RPC raises
+        ``RpcError`` with ``UNIMPLEMENTED``. Booleans raise ``TypeError``; NaN,
+        infinities, and non-zero durations below one microsecond raise
+        ``ValueError``. ``timeout`` (seconds or timedelta) bounds the RPC on
+        the wire.
+        """
+        rpc_timeout = _grpc_timeout(timeout)
+        delta = (
+            timedelta(0)
+            if time_to_live is None
+            else _snapshot_ttl_timedelta("time_to_live", time_to_live)
+        )
+        req = env_pb2.SetSnapshotTimeToLiveRequest(id=id, atespace=atespace)
+        req.time_to_live.FromTimedelta(delta)
+        with self._rpc_span(
+            "set_snapshot_time_to_live",
+            "SetSnapshotTimeToLive",
+            lambda: {"ate.atespace": atespace or None},
+        ):
+            try:
+                resp = await self._environments.SetSnapshotTimeToLive(
+                    req, metadata=self._auth_metadata(), timeout=rpc_timeout
+                )
+            except grpc.RpcError as e:
+                raise map_rpc_error(e) from e
+        return _snapshot_info_from_pb(resp.snapshot)
 
     async def set_egress_policy(
         self,

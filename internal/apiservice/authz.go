@@ -540,6 +540,7 @@ var authzRules = map[string]authzRule{
 	ateenvv1alpha.EnvironmentService_GetSnapshot_FullMethodName:                requestAtespace[*ateenvv1alpha.GetSnapshotRequest](),
 	ateenvv1alpha.EnvironmentService_ListSnapshots_FullMethodName:              requestAtespace[*ateenvv1alpha.ListSnapshotsRequest](),
 	ateenvv1alpha.EnvironmentService_DeleteSnapshot_FullMethodName:             requestAtespace[*ateenvv1alpha.DeleteSnapshotRequest](),
+	ateenvv1alpha.EnvironmentService_SetSnapshotTimeToLive_FullMethodName:      requestAtespace[*ateenvv1alpha.SetSnapshotTimeToLiveRequest](),
 	ateenvv1alpha.EnvironmentService_SetEnvironmentEgressPolicy_FullMethodName: requestAtespace[*ateenvv1alpha.SetEnvironmentEgressPolicyRequest](),
 	ateenvv1alpha.EnvironmentService_GetEnvironmentEgressPolicy_FullMethodName: requestAtespace[*ateenvv1alpha.GetEnvironmentEgressPolicyRequest](),
 	ateenvv1alpha.EnvironmentService_CheckEnvironmentEgress_FullMethodName:     requestAtespace[*ateenvv1alpha.CheckEnvironmentEgressRequest](),

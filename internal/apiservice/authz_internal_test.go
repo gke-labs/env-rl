@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/agent-substrate/env/internal/ate"
+	"github.com/agent-substrate/env/internal/snapstore"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -37,6 +38,8 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 // testPrincipalKey is the metadata key whose value the tests' interceptor
@@ -348,6 +351,7 @@ func countingListener(t *testing.T) (string, *atomic.Int32) {
 // a's interceptors, whose control plane and router are listeners that count
 // connections.
 type authzServer struct {
+	srv             *Server
 	conn            *grpc.ClientConn
 	control, router *atomic.Int32
 }
@@ -385,7 +389,7 @@ func newAuthzServer(t *testing.T, a *Authorizer) *authzServer {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	return &authzServer{conn: conn, control: control, router: router}
+	return &authzServer{srv: srv, conn: conn, control: control, router: router}
 }
 
 func principalCtx(t *testing.T, principal string, kv ...string) context.Context {
@@ -557,6 +561,9 @@ func TestCA29AtespaceResolvers(t *testing.T) {
 		},
 		ateenvv1alpha.EnvironmentService_DeleteSnapshot_FullMethodName: func(s string) any {
 			return &ateenvv1alpha.DeleteSnapshotRequest{Atespace: s}
+		},
+		ateenvv1alpha.EnvironmentService_SetSnapshotTimeToLive_FullMethodName: func(s string) any {
+			return &ateenvv1alpha.SetSnapshotTimeToLiveRequest{Atespace: s}
 		},
 		ateenvv1alpha.EnvironmentService_SetEnvironmentEgressPolicy_FullMethodName: func(s string) any {
 			return &ateenvv1alpha.SetEnvironmentEgressPolicyRequest{Atespace: s}
@@ -1299,5 +1306,74 @@ func TestSN12SnapshotRPCAuthzPolicy(t *testing.T) {
 	}
 	if s.control.Load() == 0 {
 		t.Error("allowed snapshot RPCs made no control-plane connection")
+	}
+}
+
+// TestSN17SetSnapshotTimeToLiveAuthzPolicy checks SN-17 (and SN-12, CA-8,
+// CA-28, CA-31): SetSnapshotTimeToLive is registered in authzRules with
+// requestAtespace. Unbound principals get PermissionDenied before any
+// Substrate or Kubernetes call, a non-DNS-label atespace gets InvalidArgument
+// before the policy lookup, and a bound principal gets InvalidArgument for a
+// non-DNS-label id, FailedPrecondition with the store off, and reaches the
+// control plane with the store on.
+func TestSN17SetSnapshotTimeToLiveAuthzPolicy(t *testing.T) {
+	const deniedPrincipal = "oidc:c:team-b:x"
+	const allowedPrincipal = "oidc:c:team-a:x"
+	a, _, _ := newTestAuthorizer(t, teamAPolicy)
+
+	call := func(env ateenvv1alpha.EnvironmentServiceClient, ctx context.Context, atespace, id string) error {
+		_, err := env.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+			Id: id, Atespace: atespace, TimeToLive: durationpb.New(time.Minute),
+		})
+		return err
+	}
+
+	// Store off: unbound gets PermissionDenied before the store check; bound
+	// gets FailedPrecondition without contacting the control plane.
+	off := newAuthzServer(t, a)
+	offEnv := ateenvv1alpha.NewEnvironmentServiceClient(off.conn)
+	wantDenied(t, "store off unbound",
+		call(offEnv, principalCtx(t, deniedPrincipal), "team-a", "snap-1"),
+		deniedPrincipal, "team-a")
+	if err := call(offEnv, principalCtx(t, allowedPrincipal), "team-a", "snap-1"); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("store off bound: err = %v, want FailedPrecondition", err)
+	}
+	off.checkNoCalls(t, "SetSnapshotTimeToLive with store off")
+
+	// Store on: denied and invalid calls make zero control-plane and zero
+	// Kubernetes calls; a bound valid call reaches the control plane.
+	on := newAuthzServer(t, a)
+	kube := fake.NewSimpleClientset()
+	on.srv.SnapshotStore = snapstore.New(kube.CoreV1().ConfigMaps("ate-env"), "ate-env")
+	onEnv := ateenvv1alpha.NewEnvironmentServiceClient(on.conn)
+
+	wantDenied(t, "unbound on team-a",
+		call(onEnv, principalCtx(t, deniedPrincipal), "team-a", "Bad_ID"),
+		deniedPrincipal, "team-a")
+	wantDenied(t, "bound on team-b",
+		call(onEnv, principalCtx(t, allowedPrincipal), "team-b", "snap-1"),
+		allowedPrincipal, "team-b")
+	wantDenied(t, "default atespace",
+		call(onEnv, principalCtx(t, allowedPrincipal), "", "snap-1"),
+		allowedPrincipal, DefaultAtespace)
+	if err := call(onEnv, principalCtx(t, deniedPrincipal), "Bad_Space", "snap-1"); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("non-DNS-label atespace: err = %v, want InvalidArgument", err)
+	}
+	if err := call(onEnv, principalCtx(t, allowedPrincipal), "team-a", "Bad_ID"); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("non-DNS-label id: err = %v, want InvalidArgument", err)
+	}
+	on.checkNoCalls(t, "denied or invalid SetSnapshotTimeToLive")
+	if actions := kube.Actions(); len(actions) != 0 {
+		t.Errorf("denied or invalid SetSnapshotTimeToLive made %d Kubernetes calls: %v", len(actions), actions)
+	}
+
+	ctx, cancel := context.WithTimeout(principalCtx(t, allowedPrincipal), time.Second)
+	err := call(onEnv, ctx, "team-a", "snap-1")
+	cancel()
+	if code := status.Code(err); code == codes.PermissionDenied || code == codes.InvalidArgument || code == codes.FailedPrecondition {
+		t.Errorf("SetSnapshotTimeToLive for bound principal: unexpected %v", err)
+	}
+	if on.control.Load() == 0 {
+		t.Error("allowed SetSnapshotTimeToLive made no control-plane connection")
 	}
 }

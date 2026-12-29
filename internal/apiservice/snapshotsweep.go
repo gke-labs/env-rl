@@ -34,6 +34,7 @@ import (
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -102,10 +103,25 @@ func snapshotStoreOrigin(id string) string {
 	return snapstore.OriginUser
 }
 
-// withSnapshotMetadata applies the informer's deleting tombstone to snap when
-// the cached record matches uid (EM-D, SN-16). A stale record for another UID
-// is ignored. An unreadable record is logged and ignored so reads stay usable;
-// SweepOrphans deletes and reports it after its grace period.
+// attachSnapshotRecord applies a matching-UID record's deleting tombstone,
+// deadline, and cloned labels to snap (SN-9, SN-10, SN-16).
+func attachSnapshotRecord(snap *ateenvv1alpha.Snapshot, r snapstore.Record) {
+	if !r.DeletingSince.IsZero() {
+		snap.Status = ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_DELETING
+	}
+	if !r.ExpireTime.IsZero() {
+		snap.ExpireTime = timestamppb.New(r.ExpireTime)
+	}
+	if len(r.Labels) > 0 {
+		snap.Labels = maps.Clone(r.Labels)
+	}
+}
+
+// withSnapshotMetadata applies the informer's deleting tombstone, deadline, and
+// labels to snap when the cached record matches uid (EM-D, SN-9, SN-10,
+// SN-16). A stale record for another UID is ignored. An unreadable record is
+// logged and ignored so reads stay usable; SweepOrphans deletes and reports it
+// after its grace period.
 func (s *Server) withSnapshotMetadata(snap *ateenvv1alpha.Snapshot, uid string) *ateenvv1alpha.Snapshot {
 	if s.SnapshotStore == nil || snap == nil || uid == "" {
 		return snap
@@ -118,9 +134,7 @@ func (s *Server) withSnapshotMetadata(snap *ateenvv1alpha.Snapshot, uid string) 
 	if !ok || r.UID != uid {
 		return snap
 	}
-	if !r.DeletingSince.IsZero() {
-		snap.Status = ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_DELETING
-	}
+	attachSnapshotRecord(snap, r)
 	return snap
 }
 
@@ -499,12 +513,13 @@ func (s *Server) recordForkTag(ctx context.Context, atespace, tagName, tagUID, s
 }
 
 // removeSnapshotObjectForUID removes the snapshot ConfigMap after a forced
-// DeleteTag succeeds, only when the API server's copy still holds uid (SN-16).
-// Reading from the API server catches records not yet delivered to this
-// replica's informer and avoids stale resource versions; Delete's UID and
-// resource version preconditions protect any newer record written afterward.
-// Failures are logged and left for SweepOrphans (mirroring EM-6).
-func (s *Server) removeSnapshotObjectForUID(ctx context.Context, atespace, id, uid string) {
+// DeleteTag or rollback DeleteTag succeeds, only when the API server's copy
+// still holds uid (SN-10, SN-16). Reading from the API server catches records
+// not yet delivered to this replica's informer and avoids stale resource
+// versions; Delete's UID and resource version preconditions protect any newer
+// record written afterward. Failures are logged and left for SweepOrphans
+// (mirroring EM-6).
+func (s *Server) removeSnapshotObjectForUID(ctx context.Context, op, atespace, id, uid string) {
 	if s.SnapshotStore == nil {
 		return
 	}
@@ -512,21 +527,21 @@ func (s *Server) removeSnapshotObjectForUID(ctx context.Context, atespace, id, u
 	defer cancel()
 	rec, found, err := s.SnapshotStore.Read(rmCtx, atespace, id)
 	if err != nil {
-		log.Printf("apiservice: DeleteSnapshot %s/%s: %v; the orphan sweep removes the object", atespace, id, err)
+		log.Printf("apiservice: %s %s/%s: %v; the orphan sweep removes the object", op, atespace, id, err)
 		return
 	}
 	if !found {
 		return
 	}
 	if rec.UID == "" {
-		log.Printf("apiservice: DeleteSnapshot %s/%s: snapshot store record is unreadable and stays in place; the orphan sweep removes only labeled snapshot objects", atespace, id)
+		log.Printf("apiservice: %s %s/%s: snapshot store record is unreadable and stays in place; the orphan sweep removes only labeled snapshot objects", op, atespace, id)
 		return
 	}
 	if rec.UID != uid {
 		return
 	}
 	if err := s.SnapshotStore.Delete(rmCtx, rec); err != nil {
-		log.Printf("apiservice: DeleteSnapshot %s/%s: %v; the orphan sweep removes the object", atespace, id, err)
+		log.Printf("apiservice: %s %s/%s: %v; the orphan sweep removes the object", op, atespace, id, err)
 	}
 }
 
@@ -581,10 +596,19 @@ func (s *Server) readDueSnapshotRecord(ctx context.Context, atespace, id string,
 	return r, true, nil
 }
 
-// SweepSnapshots deletes each snapshot marked deleting in SnapshotStore whose
+// SweepSnapshots transitions expired active snapshots into deferred deletion
+// (SN-10) and deletes each snapshot marked deleting in SnapshotStore whose
 // DefaultSnapshotDeleteGrace has elapsed at now and that has zero borrowing
 // actors (SN-7, SN-16). It returns the number of Substrate tags deleted and
 // any errors joined. Without SnapshotStore it does nothing.
+//
+// Expired active records are shuffled and processed with up to
+// snapshotSweepWorkers workers, re-reading each ConfigMap from the API server
+// (EM-F, 5 s cap) and updating it to deleting with a fresh wall-clock
+// DeletingSince (10 s cap, preserving labels and expire_time). When ctx has a
+// deadline and due-deleting records also exist, expiry gets half of the
+// remaining time so an expiry backlog cannot starve deferred deletes. When no
+// due-deleting records exist, SweepSnapshots calls ListActors zero times.
 //
 // Atespaces rotate and candidates shuffle across ticks so a backlog or stalled
 // RPC cannot starve later items. When ctx has a deadline, each atespace gets a
@@ -612,17 +636,12 @@ func (s *Server) SweepSnapshots(ctx context.Context, now time.Time) (int, error)
 	if !s.SnapshotStore.HasSynced() {
 		return 0, errors.New("apiservice: snapshot store has not synced yet")
 	}
+	expired := s.SnapshotStore.Expired(now)
 	due := s.SnapshotStore.DeletingDue(DefaultSnapshotDeleteGrace, now)
-	if len(due) == 0 {
+	if len(expired) == 0 && len(due) == 0 {
 		return 0, nil
 	}
 
-	bySpace := make(map[string][]snapstore.Record)
-	for _, r := range due {
-		bySpace[r.Atespace] = append(bySpace[r.Atespace], r)
-	}
-	spaces := slices.Sorted(maps.Keys(bySpace))
-	rotateStrings(spaces, s.snapshotSweepSpaceCursor.Load())
 	tick := s.snapshotSweepTick.Add(1) - 1
 	rng := rand.New(rand.NewPCG(tick, 1))
 
@@ -644,6 +663,33 @@ func (s *Server) SweepSnapshots(ctx context.Context, now time.Time) (int, error)
 			timeoutErr = err
 		}
 	}
+
+	if len(expired) > 0 {
+		if err := ctx.Err(); err != nil {
+			noteTimeout(err)
+		} else if expireCtx, cancelExpire, ok := snapshotExpireContext(ctx, len(due) > 0); !ok {
+			noteTimeout(context.DeadlineExceeded)
+		} else {
+			rng.Shuffle(len(expired), func(a, b int) { expired[a], expired[b] = expired[b], expired[a] })
+			expErrs, expTimeout := s.expireSnapshots(expireCtx, expired, now)
+			cancelExpire()
+			errs = append(errs, expErrs...)
+			noteTimeout(expTimeout)
+		}
+	}
+	if len(due) == 0 {
+		if timeoutErr != nil {
+			errs = append(errs, snapshotSweepTimeoutErr(timeoutErr))
+		}
+		return 0, errors.Join(errs...)
+	}
+
+	bySpace := make(map[string][]snapstore.Record)
+	for _, r := range due {
+		bySpace[r.Atespace] = append(bySpace[r.Atespace], r)
+	}
+	spaces := slices.Sorted(maps.Keys(bySpace))
+	rotateStrings(spaces, s.snapshotSweepSpaceCursor.Load())
 
 	for i, atespace := range spaces {
 		if err := ctx.Err(); err != nil {
@@ -715,6 +761,81 @@ func (s *Server) SweepSnapshots(ctx context.Context, now time.Time) (int, error)
 		errs = append(errs, snapshotSweepTimeoutErr(timeoutErr))
 	}
 	return deleted, errors.Join(errs...)
+}
+
+func snapshotExpireContext(ctx context.Context, hasDue bool) (context.Context, context.CancelFunc, bool) {
+	noop := func() {}
+	dl, hasDL := ctx.Deadline()
+	if !hasDL {
+		return ctx, noop, true
+	}
+	rem := time.Until(dl)
+	if rem <= 0 {
+		return nil, nil, false
+	}
+	if !hasDue {
+		return ctx, noop, true
+	}
+	expireCtx, cancel := context.WithTimeout(ctx, max(rem/2, time.Nanosecond))
+	return expireCtx, cancel, true
+}
+
+func (s *Server) expireSnapshots(ctx context.Context, expired []snapstore.Record, now time.Time) ([]error, error) {
+	var (
+		wg         sync.WaitGroup
+		mu         sync.Mutex
+		errs       []error
+		timeoutErr error
+		slots      = make(chan struct{}, min(len(expired), snapshotSweepWorkers))
+	)
+	for _, seen := range expired {
+		if !acquireSweepSlot(ctx, slots) {
+			timeoutErr = ctx.Err()
+			break
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if err := s.expireSnapshot(ctx, seen, now); err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	return errs, timeoutErr
+}
+
+func (s *Server) expireSnapshot(ctx context.Context, seen snapstore.Record, now time.Time) error {
+	// EM-F: re-read from the API server so a recent SetSnapshotTimeToLive
+	// extension or clear, UID replacement, or deletion wins over a late cache.
+	readCtx, cancelRead := context.WithTimeout(ctx, snapshotSweepRPCTimeout)
+	r, found, err := s.SnapshotStore.Read(readCtx, seen.Atespace, seen.ID)
+	cancelRead()
+	if err != nil {
+		return err
+	}
+	if !found || r.UID == "" || r.UID != seen.UID || !r.DeletingSince.IsZero() || r.DeleteFailed ||
+		r.ExpireTime.IsZero() || r.ExpireTime.After(now) {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	next := r
+	next.DeletingSince = s.wallNow().UTC()
+	next.DeleteFailures = 0
+	next.LastDeleteFailure = time.Time{}
+	next.DeleteFailed = false
+	// Derive from ctx (without WithoutCancel) so a stalled Update stops at the
+	// expiry sub-deadline and cannot starve deferred deletes.
+	if err := s.updateSnapshotRecord(ctx, next, r); err != nil {
+		if errors.Is(err, snapstore.ErrObjectChanged) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func snapshotSpaceContexts(ctx context.Context, remainingSpaces int) (context.Context, context.CancelFunc, context.Context, context.CancelFunc, bool) {

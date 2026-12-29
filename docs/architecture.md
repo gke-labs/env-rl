@@ -67,7 +67,9 @@ from inside the environment).
   `boundedAwakeCache` (`-reactive-wake`), `ListPlacementDomains`, `WarmImage`
   (`-warm-max-probes-per-node`, `placement.go`), egress policies (`egresspolicy.go`),
   `CheckEnvironmentEgress` (`egresscheck.go`), the wait of `SetEnvironmentEgressPolicy`
-  (`egresswait.go`, `-egress-policy-cache-ttl`), and `ProbeEnvironment` (`probe.go`).
+  (`egresswait.go`, `-egress-policy-cache-ttl`), named snapshots and their policy and soft quota
+  (`snapshot.go`, `snapshotpolicy.go`, `snapshotsweep.go`, `-max-snapshots-per-atespace`), and
+  `ProbeEnvironment` (`probe.go`).
 - **Calls**: `internal/ate.Client`, `internal/envstore.Store` and `internal/snapstore.Store` (under
   `-environment-store=configmaps`, sharing one `ConfigMapInterface`),
   `internal/envstore.TemplateStore` (under `--template-gc-idle`, sharing the same
@@ -371,13 +373,14 @@ Key non-obvious points:
   (`SweepOrphans`, `ActorUIDs`) plus `ate-env-recreate.<atespace>.<template>` guard `ConfigMap`s
   labeled `ate-env.dev/recreate-guard=true` for cross-replica `AE-5` coordination
   (`SweepRecreateGuards`), and `internal/snapstore` runs a separate informer on the same client over
-  `ate-snap.<atespace>.<id>` `ConfigMap`s labeled `ate-env.dev/snapshot-atespace` for deferred
-  snapshot deletion and ephemeral `fork-*` tag cleanup (`SweepSnapshots`, `SweepOrphans`, `TagUIDs`,
-  `SN-7`, `SN-8`, `SN-16`). Under `--template-gc-idle` (with `--environment-store=configmaps`),
-  `envstore.TemplateStore` runs another informer on the same client over
-  `ate-env-tmpl.<atespace>.<template>` `ConfigMap`s labeled `ate-env.dev/template-atespace` and
-  keeps the unlabeled `ate-env-template-gc` epoch `ConfigMap` (`RunTemplateGCSweep`,
-  `SweepTemplates`, `SweepTemplateRecords`, `TG-9` to `TG-38`, `TG-40` to `TG-45`).
+  `ate-snap.<atespace>.<id>` `ConfigMap`s labeled `ate-env.dev/snapshot-atespace` for snapshot
+  labels, deadlines, deferred snapshot deletion, and ephemeral `fork-*` tag cleanup
+  (`SweepSnapshots`, `SweepOrphans`, `TagUIDs`, `SN-7` to `SN-10`, `SN-16`, `SN-17`). Under
+  `--template-gc-idle` (with `--environment-store=configmaps`), `envstore.TemplateStore` runs
+  another informer on the same client over `ate-env-tmpl.<atespace>.<template>` `ConfigMap`s labeled
+  `ate-env.dev/template-atespace` and keeps the unlabeled `ate-env-template-gc` epoch `ConfigMap`
+  (`RunTemplateGCSweep`, `SweepTemplates`, `SweepTemplateRecords`, `TG-9` to `TG-38`, `TG-40` to
+  `TG-45`).
 - **Substrate control plane (`ateapi`) is the source of truth**: Stores actor records, templates,
   worker pool allocations, and state transitions in PostgreSQL.
 - **Snapshots**: Suspended actors persist memory pages and filesystem layers in object storage

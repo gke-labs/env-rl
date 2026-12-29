@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the low-level Python snapshot and fork_with_snapshot API (SN-14)."""
+"""Tests for the low-level Python snapshot and fork_with_snapshot API (SN-14, SN-17)."""
 
 from __future__ import annotations
 
@@ -384,3 +384,244 @@ async def test_sn14_python_snapshot_errors_and_spans(fake_stack, spans, monkeypa
     assert "ate.actor.name" not in err_attrs
 
     await _assert_snapshot_errors(client, fakes, "t-space")
+
+
+async def test_sn17_python_client_snapshot_labels_and_ttl(fake_stack):
+    """SN-17: snapshot labels, label_selector paging, TTLs, fork TTL, and validation."""
+    client, fakes = fake_stack
+    src = await client.create("src", atespace="team-a")
+    fakes.environments.template_uids["team-a"] = {"tmpl-uid-1"}
+
+    # Store off: snapshot_policy omitted; zero/None/empty omit wire fields.
+    assert "snapshot_policy" not in (await client.server_info()).features
+    plain = await client.create_snapshot(
+        "plain", "src", atespace="team-a", time_to_live=0, labels={}
+    )
+    assert plain.expire_time is None and plain.labels == {}
+    assert not fakes.environments.last_create_snapshot_request.HasField("time_to_live")
+    assert dict(fakes.environments.last_create_snapshot_request.labels) == {}
+
+    await client.fork(
+        "src", 1, atespace="team-a", id_prefix="fz", snapshot_id="plain-fork",
+        snapshot_time_to_live=0,
+    )
+    assert not fakes.environments.last_fork_request.HasField("snapshot_time_to_live")
+
+    # Store-off ordering: template UID is InvalidArgument before FailedPrecondition.
+    with pytest.raises(InvalidArgumentError):
+        await client.create_snapshot(
+            "tmpl-uid-1", "src", atespace="team-a", labels={"run": "r1"}
+        )
+    with pytest.raises(FailedPreconditionError):
+        await client.create_snapshot("plain", "src", atespace="team-a", labels={"run": "r1"})
+    with pytest.raises(FailedPreconditionError):
+        await client.create_snapshot("plain", "src", atespace="team-a", time_to_live=60)
+    with pytest.raises(FailedPreconditionError):
+        await client.list_snapshots(atespace="team-a", label_selector={"run": "r1"})
+    with pytest.raises(FailedPreconditionError):
+        await client.fork(
+            "src", 1, atespace="team-a", snapshot_id="plain", snapshot_time_to_live=60
+        )
+    with pytest.raises(FailedPreconditionError):
+        await client.set_snapshot_time_to_live("plain", None, atespace="team-a")
+
+    # Store on: snapshot_policy advertised.
+    fakes.environments.environment_store = True
+    assert "snapshot_policy" in (await client.server_info()).features
+
+    # Client-side validation rejects bool, NaN, inf, sub-microsecond, and bad timeout before RPC.
+    before_calls = len(fakes.environments.snapshot_deadlines)
+    for bad_bool in (True, False):
+        with pytest.raises(TypeError):
+            await client.create_snapshot("b", "src", atespace="team-a", time_to_live=bad_bool)
+        with pytest.raises(TypeError):
+            await client.set_snapshot_time_to_live("plain", bad_bool, atespace="team-a")
+        with pytest.raises(TypeError):
+            await client.fork(
+                "src", 1, atespace="team-a", snapshot_id="b", snapshot_time_to_live=bad_bool
+            )
+    for bad_val in (float("nan"), float("inf"), float("-inf"), 1e-7, -1e-7):
+        with pytest.raises(ValueError):
+            await client.create_snapshot("b", "src", atespace="team-a", time_to_live=bad_val)
+        with pytest.raises(ValueError):
+            await client.set_snapshot_time_to_live("plain", bad_val, atespace="team-a")
+        with pytest.raises(ValueError):
+            await client.fork_with_snapshot(
+                "src", 1, atespace="team-a", snapshot_id="b", snapshot_time_to_live=bad_val
+            )
+    with pytest.raises(ValueError):
+        await client.set_snapshot_time_to_live("plain", 60, atespace="team-a", timeout=-1)
+    assert len(fakes.environments.snapshot_deadlines) == before_calls
+
+    # Negative durations and invalid fork combinations reach the server as InvalidArgumentError.
+    with pytest.raises(InvalidArgumentError):
+        await client.create_snapshot("neg", "src", atespace="team-a", time_to_live=-5)
+    with pytest.raises(InvalidArgumentError):
+        await client.set_snapshot_time_to_live("plain", timedelta(seconds=-1), atespace="team-a")
+    with pytest.raises(InvalidArgumentError):
+        await client.fork(
+            "src", 1, atespace="team-a", snapshot_id="neg", snapshot_time_to_live=-1
+        )
+    for ttl in (0, 60):
+        with pytest.raises(InvalidArgumentError):
+            await client.fork(
+                count=1, atespace="team-a", source_snapshot="plain", snapshot_time_to_live=ttl
+            )
+        assert fakes.environments.last_fork_request.HasField("snapshot_time_to_live")
+        with pytest.raises(InvalidArgumentError):
+            await client.fork("src", 1, atespace="team-a", snapshot_time_to_live=ttl)
+        assert fakes.environments.last_fork_request.HasField("snapshot_time_to_live")
+
+    # Create with labels and TTL via Client.create_snapshot and Env.snapshot.
+    snap_b = await client.create_snapshot(
+        "snap-b",
+        "src",
+        atespace="team-a",
+        time_to_live=timedelta(minutes=30),
+        labels={"run": "r1", "empty": "", "note": "a,b=c"},
+        timeout=15,
+    )
+    assert snap_b.labels == {"run": "r1", "empty": "", "note": "a,b=c"}
+    assert snap_b.create_time is not None and snap_b.expire_time is not None
+    assert snap_b.expire_time - snap_b.create_time == timedelta(minutes=30)
+
+    snap_a = await src.snapshot(
+        "snap-a", time_to_live=120.5, labels={"run": "r1"}, timeout=10
+    )
+    assert snap_a.labels == {"run": "r1"}
+    assert snap_a.create_time is not None and snap_a.expire_time is not None
+    assert snap_a.expire_time - snap_a.create_time == timedelta(seconds=120.5)
+
+    # Seed labeled fork-*, golden, and published snapshots; verify selector paging.
+    fakes.environments.snapshots[("team-a", "fork-labeled")] = env_pb2.Snapshot(
+        id="fork-labeled",
+        atespace="team-a",
+        status=env_pb2.SNAPSHOT_STATUS_READY,
+        origin=env_pb2.SNAPSHOT_ORIGIN_FORK,
+        labels={"run": "r1"},
+    )
+    fakes.environments.snapshots[("team-a", "pub-1")] = env_pb2.Snapshot(
+        id="pub-1", atespace="team-a", labels={"run": "r1"}
+    )
+    fakes.environments.published_snapshots.add(("team-a", "pub-1"))
+    fakes.environments.golden_snapshots.add(("team-a", "golden-1"))
+
+    p1 = await client.list_snapshots(
+        atespace="team-a", label_selector={"run": "r1"}, page_size=1
+    )
+    # fork-labeled is skipped before slicing; pub-1 is taken and omitted.
+    assert [s.id for s in p1.snapshots] == []
+    assert p1.next_page_token == "pub-1"
+    assert dict(fakes.environments.last_list_snapshots_request.label_selector) == {"run": "r1"}
+
+    seen: list[str] = []
+    token = p1.next_page_token
+    while token:
+        p = await client.list_snapshots(
+            atespace="team-a", label_selector={"run": "r1"}, page_size=1, page_token=token
+        )
+        seen.extend(s.id for s in p.snapshots)
+        token = p.next_page_token
+    assert seen == ["snap-a", "snap-b"]
+
+    with_fork = await client.list_snapshots(
+        atespace="team-a", label_selector={"run": "r1"}, include_internal=True
+    )
+    assert [s.id for s in with_fork.snapshots] == ["fork-labeled", "snap-a", "snap-b"]
+
+    empty_only = await client.list_snapshots(
+        atespace="team-a", label_selector={"run": "r1", "empty": ""}
+    )
+    assert [s.id for s in empty_only.snapshots] == ["snap-b"]
+
+    with pytest.raises(InvalidArgumentError):
+        await client.list_snapshots(
+            atespace="team-a", label_selector={"run": "r1"}, page_token="Bad_Token"
+        )
+
+    # SetSnapshotTimeToLive sets, clears with 0 and None, keeps labels, and forwards timeout.
+    before = datetime.now(timezone.utc)
+    updated = await client.set_snapshot_time_to_live(
+        "snap-a", timedelta(hours=2), atespace="team-a", timeout=20
+    )
+    assert updated.expire_time is not None and updated.expire_time >= before + timedelta(hours=2)
+    assert updated.labels == {"run": "r1"}
+    assert fakes.environments.snapshot_deadlines[-1] is not None
+
+    for clear_val in (0, None):
+        cleared = await client.set_snapshot_time_to_live("snap-a", clear_val, atespace="team-a")
+        assert cleared.expire_time is None
+        assert cleared.labels == {"run": "r1"}
+        assert fakes.environments.last_set_snapshot_ttl_request.time_to_live.ToTimedelta() == timedelta(0)
+
+    # Fork and fork_with_snapshot on Client and Env with snapshot_time_to_live.
+    await client.fork(
+        "src", 1, atespace="team-a", id_prefix="cf", snapshot_id="cf-snap",
+        snapshot_time_to_live=300,
+    )
+    res = await client.fork_with_snapshot(
+        "src", 1, atespace="team-a", id_prefix="cw", snapshot_id="cw-snap",
+        snapshot_time_to_live=timedelta(minutes=10),
+    )
+    assert res.source_tag == "cw-snap"
+    await src.fork(1, id_prefix="ef", snapshot_id="ef-snap", snapshot_time_to_live=600)
+    eres = await src.fork_with_snapshot(
+        1, id_prefix="ew", snapshot_id="ew-snap", snapshot_time_to_live=timedelta(minutes=15)
+    )
+    assert eres.source_tag == "ew-snap"
+    for sid, want in (
+        ("cf-snap", timedelta(seconds=300)),
+        ("cw-snap", timedelta(minutes=10)),
+        ("ef-snap", timedelta(seconds=600)),
+        ("ew-snap", timedelta(minutes=15)),
+    ):
+        info = await client.get_snapshot(sid, atespace="team-a")
+        assert info.create_time is not None and info.expire_time is not None
+        assert info.expire_time - info.create_time == want
+
+    # Error mapping: missing, golden, published, deleting, and UNIMPLEMENTED.
+    with pytest.raises(NotFoundError):
+        await client.set_snapshot_time_to_live("missing", 60, atespace="team-a")
+    with pytest.raises(FailedPreconditionError):
+        await client.set_snapshot_time_to_live("golden-1", 60, atespace="team-a")
+    with pytest.raises(FailedPreconditionError):
+        await client.set_snapshot_time_to_live("pub-1", 60, atespace="team-a")
+    fakes.environments.snapshots[("team-a", "snap-b")].status = env_pb2.SNAPSHOT_STATUS_DELETING
+    with pytest.raises(FailedPreconditionError):
+        await client.set_snapshot_time_to_live("snap-b", 60, atespace="team-a")
+
+    fakes.environments.snapshot_fail = (grpc.StatusCode.UNIMPLEMENTED, "old server")
+    with pytest.raises(RpcError) as exc:
+        await client.set_snapshot_time_to_live("snap-a", 60, atespace="team-a")
+    assert exc.value.code is grpc.StatusCode.UNIMPLEMENTED
+
+
+async def test_sn17_python_snapshot_ttl_spans(fake_stack, spans, monkeypatch):
+    """SN-17: set_snapshot_time_to_live emits RPC span attributes and omits empty atespace."""
+    monkeypatch.setattr(tracing, "_RPC_SEMCONV_MODE", tracing._SEMCONV_NEW)
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+    client.tracer = tracing.tracer_from_config(TracerConfig(enable_tracing=True))
+
+    await client.create("src", atespace="t-space")
+    await client.create_snapshot("snap-1", "src", atespace="t-space")
+    spans.clear()
+    await client.set_snapshot_time_to_live("snap-1", 60, atespace="t-space")
+    finished = spans.get_finished_spans()
+    assert len(finished) == 1
+    assert finished[0].name == "ate_env_client.set_snapshot_time_to_live"
+    attrs = dict(finished[0].attributes)
+    assert attrs["ate.atespace"] == "t-space"
+    assert "ate.actor.name" not in attrs
+    expected_rpc = tracing.rpc_attrs(
+        "ateenv.v1alpha.EnvironmentService", "SetSnapshotTimeToLive", client._target
+    )
+    for k, v in expected_rpc.items():
+        assert attrs[k] == v
+
+    await client.create("def-src")
+    await client.create_snapshot("def-snap", "def-src")
+    spans.clear()
+    await client.set_snapshot_time_to_live("def-snap", 0, atespace="")
+    empty_attrs = dict(spans.get_finished_spans()[-1].attributes)
+    assert "ate.atespace" not in empty_attrs

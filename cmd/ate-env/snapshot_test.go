@@ -23,12 +23,14 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +43,7 @@ import (
 	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
 	"github.com/agent-substrate/env/internal/internaltest/testcerts"
 	"github.com/agent-substrate/env/internal/routertls"
+	"github.com/agent-substrate/env/internal/snapstore"
 	"github.com/agent-substrate/env/internal/unknownfields"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
@@ -52,6 +55,12 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 type countingListener struct {
@@ -75,6 +84,7 @@ type recordedRPC struct {
 
 type snapshotCLIFixture struct {
 	control *fakecontrol.Server
+	svc     *apiservice.Server
 	addr    string
 	lis     *countingListener
 
@@ -91,7 +101,7 @@ func newSnapshotCLIFixture(t *testing.T, opts ...grpc.ServerOption) *snapshotCLI
 	svc := apiservice.New(direct, "", "")
 	t.Cleanup(svc.Close)
 
-	f := &snapshotCLIFixture{control: control}
+	f := &snapshotCLIFixture{control: control, svc: svc}
 	record := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		md, _ := metadata.FromIncomingContext(ctx)
 		var cloned proto.Message
@@ -1409,5 +1419,283 @@ func TestSN18CreateFromSnapshotFlag(t *testing.T) {
 	}
 	if rpcs, accepts := f.counts(); rpcs != rpcsBefore || accepts != acceptsBefore {
 		t.Errorf("rejected create calls triggered rpcs=%d accepts=%d, want 0, 0", rpcs-rpcsBefore, accepts-acceptsBefore)
+	}
+}
+
+func enableCLISnapshotStore(t *testing.T, svc *apiservice.Server) *snapstore.Store {
+	t.Helper()
+	kube := fake.NewSimpleClientset()
+	var seq atomic.Int64
+	kube.PrependReactor("create", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		cm := a.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
+		n := seq.Add(1)
+		cm.UID = types.UID(fmt.Sprintf("cli-snap-%d", n))
+		cm.ResourceVersion = strconv.FormatInt(n, 10)
+		cm.CreationTimestamp = metav1.Now()
+		return false, nil, nil
+	})
+	kube.PrependReactor("update", "configmaps", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		cm := a.(k8stesting.UpdateAction).GetObject().(*corev1.ConfigMap)
+		cm.ResourceVersion = strconv.FormatInt(seq.Add(1), 10)
+		return false, nil, nil
+	})
+	store := snapstore.New(kube.CoreV1().ConfigMaps(apiservice.DefaultAtespace), apiservice.DefaultAtespace)
+	if err := store.Run(t.Context(), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	svc.SnapshotStore = store
+	return store
+}
+
+type pagedSelectorSnapshotServer struct {
+	ateenvv1alpha.UnimplementedEnvironmentServiceServer
+	mu   sync.Mutex
+	reqs []*ateenvv1alpha.ListSnapshotsRequest
+}
+
+func (s *pagedSelectorSnapshotServer) ListSnapshots(_ context.Context, req *ateenvv1alpha.ListSnapshotsRequest) (*ateenvv1alpha.ListSnapshotsResponse, error) {
+	s.mu.Lock()
+	s.reqs = append(s.reqs, proto.Clone(req).(*ateenvv1alpha.ListSnapshotsRequest))
+	s.mu.Unlock()
+	if req.GetPageToken() == "" {
+		return &ateenvv1alpha.ListSnapshotsResponse{
+			Snapshots:     []*ateenvv1alpha.Snapshot{{Id: "p1", Status: ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_READY, Origin: ateenvv1alpha.SnapshotOrigin_SNAPSHOT_ORIGIN_USER}},
+			NextPageToken: "p1",
+		}, nil
+	}
+	return &ateenvv1alpha.ListSnapshotsResponse{
+		Snapshots: []*ateenvv1alpha.Snapshot{{Id: "p2", Status: ateenvv1alpha.SnapshotStatus_SNAPSHOT_STATUS_READY, Origin: ateenvv1alpha.SnapshotOrigin_SNAPSHOT_ORIGIN_USER}},
+	}, nil
+}
+
+// TestSN17SnapshotPolicyCommands checks SN-17 on the ate-env CLI: snapshot
+// create --ttl/--label, snapshot list --label-selector (single-page and
+// auto-page), snapshot ttl, and fork --snapshot-ttl, including pre-dial
+// validation, wire-field omission when flags are unset, and store-off refusal.
+func TestSN17SnapshotPolicyCommands(t *testing.T) {
+	clearCLIEnv(t)
+
+	// Help lists snapshot ttl and the new flags.
+	helpOut, err := runCLI(t, "snapshot", "--help")
+	if err != nil || !strings.Contains(helpOut, "ttl") {
+		t.Fatalf("snapshot --help = (%q, %v), want ttl subcommand", helpOut, err)
+	}
+
+	// Store-off fixture: pre-dial validation, omitted wire fields, and FailedPrecondition.
+	off := newSnapshotCLIFixture(t)
+	seedCLITemplate(off.control, apiservice.DefaultAtespace, apiservice.DefaultTemplate, "tmpl-uid-1")
+	missingTok := filepath.Join(t.TempDir(), "missing-token")
+
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{"create negative ttl", []string{"snapshot", "create", "s1", "--from", "src", "--ttl=-5s"}, "--ttl must not be negative"},
+		{"create label missing eq", []string{"snapshot", "create", "s1", "--from", "src", "--label", "bad"}, `--label "bad": want key=value`},
+		{"create label empty key", []string{"snapshot", "create", "s1", "--from", "src", "--label", "=v"}, `--label "=v": want key=value`},
+		{"create label dup key", []string{"snapshot", "create", "s1", "--from", "src", "--label", "k=1", "--label", "k=2"}, "--label k is given twice"},
+		{"list selector missing eq", []string{"snapshot", "list", "--label-selector", "bad"}, `--label-selector "bad": want key=value`},
+		{"list selector empty key", []string{"snapshot", "list", "--label-selector", "=v"}, `--label-selector "=v": want key=value`},
+		{"list selector dup key", []string{"snapshot", "list", "--label-selector", "k=1", "--label-selector", "k=1"}, "--label-selector k is given twice"},
+		{"ttl missing args", []string{"snapshot", "ttl", "s1"}, "accepts 2 arg(s)"},
+		{"ttl extra args", []string{"snapshot", "ttl", "s1", "1h", "extra"}, "accepts 2 arg(s)"},
+		{"ttl empty id", []string{"snapshot", "ttl", "", "1h"}, "snapshot id must not be empty"},
+		{"ttl empty atespace", []string{"snapshot", "ttl", "s1", "1h", "--atespace", ""}, "--atespace must not be empty"},
+		{"ttl bad duration", []string{"snapshot", "ttl", "s1", "nope"}, `invalid duration "nope"`},
+		{"ttl negative shorthand", []string{"snapshot", "ttl", "s1", "-5s"}, "unknown shorthand flag"},
+		{"fork snapshot-ttl without snapshot-id", []string{"fork", "src", "--snapshot-ttl", "1h"}, "--snapshot-ttl requires --snapshot-id"},
+		{"fork snapshot-ttl zero without snapshot-id", []string{"fork", "src", "--snapshot-ttl", "0s"}, "--snapshot-ttl requires --snapshot-id"},
+		{"fork snapshot-ttl with from-snapshot", []string{"fork", "--from-snapshot", "s1", "--snapshot-ttl", "1h"}, "--from-snapshot and --snapshot-ttl cannot be used together"},
+		{"fork snapshot-ttl negative", []string{"fork", "src", "--snapshot-id", "s1", "--snapshot-ttl=-1s"}, "--snapshot-ttl must not be negative"},
+	} {
+		t.Run("invalid/"+tc.name, func(t *testing.T) {
+			args := append(slices.Clone(tc.args), "--api", off.addr, "--auth-token-file", missingTok)
+			if _, err := runCLI(t, args...); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%v: err = %v, want containing %q", args, err, tc.wantErr)
+			}
+		})
+	}
+	// Put flags before "--" so cobra passes -5s as the duration argument.
+	if _, err := runCLI(t, "snapshot", "ttl", "--api", off.addr, "--auth-token-file", missingTok, "s1", "--", "-5s"); err == nil || !strings.Contains(err.Error(), "duration must not be negative") {
+		t.Errorf("snapshot ttl -- -5s: err = %v, want negative duration error", err)
+	}
+	if rpcs, accepts := off.counts(); rpcs != 0 || accepts != 0 {
+		t.Fatalf("invalid commands triggered rpcs=%d accepts=%d, want 0, 0", rpcs, accepts)
+	}
+
+	if _, err := runCLI(t, "create", "src", "--api", off.addr); err != nil {
+		t.Fatal(err)
+	}
+	// Omitting new flags sends no new wire fields.
+	if _, err := runCLI(t, "snapshot", "create", "legacy", "--from", "src", "--api", off.addr); err != nil {
+		t.Fatal(err)
+	}
+	if req := off.lastCall().req.(*ateenvv1alpha.CreateSnapshotRequest); req.TimeToLive != nil || len(req.Labels) != 0 {
+		t.Errorf("legacy snapshot create sent policy fields: %+v", req)
+	}
+	if _, err := runCLI(t, "snapshot", "list", "--api", off.addr); err != nil {
+		t.Fatal(err)
+	}
+	if req := off.lastCall().req.(*ateenvv1alpha.ListSnapshotsRequest); len(req.LabelSelector) != 0 {
+		t.Errorf("legacy snapshot list sent label_selector: %+v", req)
+	}
+	if _, err := runCLI(t, "fork", "src", "--snapshot-id", "legacy-fork", "--prefix", "lf", "--api", off.addr); err != nil {
+		t.Fatal(err)
+	}
+	if req := off.lastCall().req.(*ateenvv1alpha.ForkEnvironmentRequest); req.SnapshotTimeToLive != nil {
+		t.Errorf("legacy fork sent snapshot_time_to_live: %+v", req)
+	}
+	// Explicit --ttl 0 and --snapshot-ttl 0 send the field and succeed with store off.
+	if _, err := runCLI(t, "snapshot", "create", "zero-snap", "--from", "src", "--ttl", "0s", "--api", off.addr); err != nil {
+		t.Fatalf("snapshot create --ttl 0s (store off): %v", err)
+	}
+	if req := off.lastCall().req.(*ateenvv1alpha.CreateSnapshotRequest); req.TimeToLive == nil || req.TimeToLive.AsDuration() != 0 {
+		t.Errorf("snapshot create --ttl 0s req.TimeToLive = %v, want 0s", req.TimeToLive)
+	}
+	// Positive TTL, labels, label-selector, and snapshot ttl fail with FailedPrecondition when store is off.
+	for _, args := range [][]string{
+		{"snapshot", "create", "off-1", "--from", "src", "--ttl", "1h"},
+		{"snapshot", "create", "off-2", "--from", "src", "--label", "run=r1"},
+		{"snapshot", "list", "--label-selector", "run=r1"},
+		{"snapshot", "ttl", "legacy", "0"},
+		{"fork", "src", "--snapshot-id", "off-3", "--snapshot-ttl", "1h"},
+	} {
+		_, err := runCLI(t, append(args, "--api", off.addr)...)
+		if !errors.Is(err, env.ErrFailedPrecondition) {
+			t.Errorf("store off %v: err = %v, want ErrFailedPrecondition", args, err)
+		}
+	}
+
+	// Store-on fixture: end-to-end create, list, ttl, and fork.
+	f := newSnapshotCLIFixture(t)
+	seedCLITemplate(f.control, apiservice.DefaultAtespace, apiservice.DefaultTemplate, "tmpl-uid-1")
+	store := enableCLISnapshotStore(t, f.svc)
+	waitRec := func(id string, want func(snapstore.Record, bool) bool) {
+		t.Helper()
+		for dl := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			r, ok, err := store.Get(apiservice.DefaultAtespace, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want(r, ok) {
+				return
+			}
+			if time.Now().After(dl) {
+				t.Fatalf("timed out waiting for record %q", id)
+			}
+		}
+	}
+	if _, err := runCLI(t, "create", "src", "--api", f.addr); err != nil {
+		t.Fatal(err)
+	}
+
+	// StringArrayVar preserves commas, empty values, and '=' inside values.
+	createOut, err := runCLI(t, "snapshot", "create", "snap-b", "--from", "src",
+		"--ttl", "30m",
+		"--label", "run=r1",
+		"--label", "csv=a,b,c",
+		"--label", "eq=x=y",
+		"--label", "empty=",
+		"--json", "--api", f.addr)
+	if err != nil {
+		t.Fatalf("snapshot create snap-b: %v", err)
+	}
+	var created ateenvv1alpha.Snapshot
+	if err := protojson.Unmarshal([]byte(createOut), &created); err != nil {
+		t.Fatalf("unmarshal create JSON: %v", err)
+	}
+	wantLabels := map[string]string{"run": "r1", "csv": "a,b,c", "eq": "x=y", "empty": ""}
+	if !maps.Equal(created.GetLabels(), wantLabels) || created.GetExpireTime() == nil {
+		t.Fatalf("created = %+v, want labels %v and expire_time", &created, wantLabels)
+	}
+
+	if _, err := runCLI(t, "snapshot", "create", "snap-a", "--from", "src", "--label", "run=r1", "--api", f.addr); err != nil {
+		t.Fatal(err)
+	}
+	waitRec("snap-a", func(_ snapstore.Record, ok bool) bool { return ok })
+	waitRec("snap-b", func(_ snapstore.Record, ok bool) bool { return ok })
+
+	// Single-page selector list and comma-bearing selector.
+	pageOut, err := runCLI(t, "snapshot", "list", "--label-selector", "run=r1", "--page-size", "1", "--json", "--api", f.addr)
+	if err != nil {
+		t.Fatalf("snapshot list page 1: %v", err)
+	}
+	var page ateenvv1alpha.ListSnapshotsResponse
+	if err := protojson.Unmarshal([]byte(pageOut), &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.GetSnapshots()) != 1 || page.GetSnapshots()[0].GetId() != "snap-a" || page.GetNextPageToken() != "snap-a" {
+		t.Errorf("page 1 = %+v, want [snap-a] next=snap-a", &page)
+	}
+	csvOut, err := runCLI(t, "snapshot", "list", "--label-selector", "csv=a,b,c", "--label-selector", "empty=", "--api", f.addr)
+	if err != nil || !strings.Contains(csvOut, "snap-b") || strings.Contains(csvOut, "snap-a") {
+		t.Errorf("snapshot list csv = (%q, %v), want only snap-b", csvOut, err)
+	}
+
+	// snapshot ttl: set (text), clear with "0" (JSON), clear with "0s" (text).
+	ttlOut, err := runCLI(t, "snapshot", "ttl", "snap-a", "2h", "--api", f.addr)
+	if err != nil || !strings.Contains(ttlOut, "expire time: ") || !strings.Contains(ttlOut, "labels: run=r1") {
+		t.Fatalf("snapshot ttl 2h = (%q, %v)", ttlOut, err)
+	}
+	clearJSON, err := runCLI(t, "snapshot", "ttl", "snap-a", "0", "--json", "--api", f.addr)
+	if err != nil {
+		t.Fatalf("snapshot ttl 0: %v", err)
+	}
+	if req := f.lastCall().req.(*ateenvv1alpha.SetSnapshotTimeToLiveRequest); req.TimeToLive == nil || req.TimeToLive.AsDuration() != 0 {
+		t.Errorf("snapshot ttl 0 sent TimeToLive = %v, want 0s", req.TimeToLive)
+	}
+	var cleared ateenvv1alpha.Snapshot
+	if err := protojson.Unmarshal([]byte(clearJSON), &cleared); err != nil {
+		t.Fatal(err)
+	}
+	if cleared.GetExpireTime() != nil || !maps.Equal(cleared.GetLabels(), map[string]string{"run": "r1"}) {
+		t.Errorf("cleared = %+v, want nil expire_time and run=r1", &cleared)
+	}
+	clearText, err := runCLI(t, "snapshot", "ttl", "snap-a", "0s", "--api", f.addr)
+	if err != nil || strings.Contains(clearText, "expire time:") {
+		t.Errorf("snapshot ttl 0s = (%q, %v), want no expire time line", clearText, err)
+	}
+
+	// fork --snapshot-id --snapshot-ttl.
+	if _, err := runCLI(t, "fork", "src", "--snapshot-id", "snap-fork", "--snapshot-ttl", "45m", "--prefix", "sf", "--api", f.addr); err != nil {
+		t.Fatalf("fork --snapshot-ttl: %v", err)
+	}
+	if req := f.lastCall().req.(*ateenvv1alpha.ForkEnvironmentRequest); req.GetSnapshotTimeToLive().AsDuration() != 45*time.Minute {
+		t.Errorf("fork req.SnapshotTimeToLive = %v, want 45m", req.GetSnapshotTimeToLive())
+	}
+	waitRec("snap-fork", func(r snapstore.Record, ok bool) bool { return ok && !r.ExpireTime.IsZero() })
+
+	// Auto-paging forwards --label-selector on every page request.
+	paged := &pagedSelectorSnapshotServer{}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gs := grpc.NewServer()
+	ateenvv1alpha.RegisterEnvironmentServiceServer(gs, paged)
+	go gs.Serve(lis)
+	t.Cleanup(gs.Stop)
+	autoOut, err := runCLI(t, "snapshot", "list", "--label-selector", "run=r1", "--label-selector", "csv=a,b", "--json", "--api", lis.Addr().String())
+	if err != nil {
+		t.Fatalf("auto-page list: %v", err)
+	}
+	var autoResp ateenvv1alpha.ListSnapshotsResponse
+	if err := protojson.Unmarshal([]byte(autoOut), &autoResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(autoResp.GetSnapshots()) != 2 || autoResp.GetSnapshots()[0].GetId() != "p1" || autoResp.GetSnapshots()[1].GetId() != "p2" {
+		t.Errorf("auto-page snapshots = %+v, want [p1 p2]", &autoResp)
+	}
+	paged.mu.Lock()
+	reqs := paged.reqs
+	paged.mu.Unlock()
+	if len(reqs) != 2 {
+		t.Fatalf("auto-page requests = %d, want 2", len(reqs))
+	}
+	for i, r := range reqs {
+		if r.GetPageSize() != apiservice.MaxListPageSize || !maps.Equal(r.GetLabelSelector(), map[string]string{"run": "r1", "csv": "a,b"}) {
+			t.Errorf("page %d req = %+v", i, r)
+		}
 	}
 }
