@@ -15,16 +15,22 @@
 """The recycle contract of both Python fleets (FL-10 to FL-13)."""
 
 import asyncio
+import concurrent.futures
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import grpc
 import pytest
 
 from ate_env_rl import FleetConfig, SandboxFleet, observability
 from ate_env_rl.async_fleet import AsyncSandboxFleet
-from ate_env_rl.config import ValidationError
+from ate_env_rl.config import (
+    WARM_MAX_PROBE_TIMEOUT_S,
+    WARM_MIN_PROBE_TIMEOUT_S,
+    ValidationError,
+)
+from ate_env_rl.telemetry.trace_recorder import TraceFileSpanProcessor
 from ate_env_rl.types import EgressPolicy, Task
 
 from .fakes import FakeProc
@@ -64,6 +70,24 @@ async def test_fl10_recycle_without_reset_is_unchanged(fleet_api, fake_stack):
             assert again.sandbox_id == first.sandbox_id
             first = again
         assert fakes.processes.start_calls == 0
+
+
+async def test_fl10_release_with_phase_wrapper(fleet_api, fake_stack, lifecycle_rpc_spy, monkeypatch):
+    _, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+    async with fleet_api(recycle_reset="reset") as (fleet, call):
+        phase = fleet.observer.phase
+
+        def wrapped(name, *, backend="-", family="-"):
+            return phase(name, backend=backend, family=family)
+
+        monkeypatch.setattr(fleet.observer, "phase", wrapped)
+        a = await call(fleet.acquire, TASK)
+        b = await call(fleet.acquire, TASK)
+        await call(fleet.release, a)
+        fakes.processes.next_procs.append(FakeProc(exit_code=1))
+        await call(fleet.recycle, b)
+        assert deletes == [a.sandbox_id, b.sandbox_id] and not suspends
 
 
 async def test_fl10_release_skips_recycle_commands(fleet_api, fake_stack, lifecycle_rpc_spy):
@@ -161,10 +185,49 @@ async def test_fl11_phase_includes_reset_and_close(fleet_api, monkeypatch, reset
         assert observed == [("recycle", 6 if reset else 1, "error")]
 
 
+async def test_fl11_recycle_phase_survives_loss_during_suspend(fake_stack, phase_recorder, monkeypatch):
+    client, _ = fake_stack
+    async with AsyncSandboxFleet(FleetConfig(endpoint=client.endpoint, recycle_reset="reset")) as fleet:
+        handle = await fleet.acquire(TASK)
+        phases = phase_recorder(fleet.observer)
+        suspend = fleet.backend.client.suspend
+
+        async def lose_during_suspend(*args, **kwargs):
+            handle._sandbox_lost = True
+            return await suspend(*args, **kwargs)
+
+        monkeypatch.setattr(fleet.backend.client, "suspend", lose_during_suspend)
+        await fleet.recycle(handle)
+        assert handle._sandbox_lost
+        assert phases == ["recycle"]
+
+
+async def test_fl12_failed_reset_renames_trace(fake_stack, spans, tmp_path, monkeypatch):
+    client, fakes = fake_stack
+    monkeypatch.setenv("ENV_BENCH_MODE", "trace")
+    monkeypatch.setenv("ENV_BENCH_TRACE_PATH", str(tmp_path / "trace.jsonl"))
+    names = []
+    on_end = TraceFileSpanProcessor.on_end
+
+    def record(processor, span):
+        names.append(span.name)
+        on_end(processor, span)
+
+    monkeypatch.setattr(TraceFileSpanProcessor, "on_end", record)
+    cfg = FleetConfig(endpoint=client.endpoint, recycle_reset="reset", tracing={"enable_tracing": True})
+    async with AsyncSandboxFleet(cfg) as fleet:
+        handle = await fleet.acquire(TASK)
+        fakes.processes.next_procs.append(FakeProc(exit_code=1))
+        await fleet.recycle(handle)
+        for recorded in (names, [span.name for span in spans.get_finished_spans()]):
+            assert "ate_env_fleet.release" in recorded
+            assert "ate_env_fleet.recycle" not in recorded
+
+
 @pytest.mark.parametrize("stage", ["reset", "verify"])
 @pytest.mark.parametrize("failure", ["exit", "timeout", "start"])
 async def test_fl12_recycle_deletes_on_failed_verify(
-    fleet_api, fake_stack, lifecycle_rpc_spy, phase_recorder, stage, failure
+    fleet_api, fake_stack, lifecycle_rpc_spy, phase_recorder, stage, failure, caplog
 ):
     _, fakes = fake_stack
     suspends, deletes = lifecycle_rpc_spy
@@ -183,6 +246,8 @@ async def test_fl12_recycle_deletes_on_failed_verify(
         handle = await call(fleet.acquire, TASK)
         phases = phase_recorder(fleet.observer)
         await call(fleet.recycle, handle)
+        if failure != "start":
+            assert ("timed_out" if failure == "timeout" else "exit_code=1") in caplog.text
         assert "release" in phases and "recycle" not in phases
         assert fakes.processes.start_calls == (2 if stage == "verify" and failure != "start" else 1)
         assert not suspends and deletes == [handle.sandbox_id]
@@ -206,6 +271,37 @@ async def test_fl12_cancelled_reset_cannot_return_to_pool(fake_stack, lifecycle_
         await fleet.recycle(handle)
         assert fakes.processes.start_calls == 1
         assert not suspends and deletes == [handle.sandbox_id]
+
+
+@pytest.mark.parametrize("error", [concurrent.futures.CancelledError, KeyboardInterrupt])
+def test_fl12_sync_interruption_propagates(monkeypatch, error):
+    with SandboxFleet(FleetConfig(backend="mock", recycle_reset="reset")) as fleet:
+        handle = fleet.acquire(TASK)
+        handle.runtime.set_response("reset", error())
+        release = Mock(wraps=fleet.backend.release)
+        monkeypatch.setattr(fleet.backend, "release", release)
+        with pytest.raises(error):
+            fleet.recycle(handle)
+        release.assert_not_called()
+        fleet.recycle(handle)
+        release.assert_called_once_with(handle.sandbox_id, recycle=False)
+        assert handle.runtime.executed_commands == ["reset"]
+
+
+async def test_fl12_cancel_during_suspend_discards_on_retry(fake_stack, lifecycle_rpc_spy, monkeypatch):
+    client, fakes = fake_stack
+    _, deletes = lifecycle_rpc_spy
+    async with AsyncSandboxFleet(FleetConfig(endpoint=client.endpoint, recycle_reset="reset")) as fleet:
+        handle = await fleet.acquire(TASK)
+        suspend = AsyncMock(side_effect=asyncio.CancelledError)
+        monkeypatch.setattr(fleet.backend.client, "suspend", suspend)
+        with pytest.raises(asyncio.CancelledError):
+            await fleet.recycle(handle)
+        assert not deletes
+        await fleet.recycle(handle)
+        suspend.assert_awaited_once()
+        assert deletes == [handle.sandbox_id]
+        assert fakes.processes.start_calls == 1
 
 
 def test_fl12_failed_delete_retries_without_running_reset_again(monkeypatch):
@@ -249,6 +345,36 @@ async def test_fl13_max_reuses_retires_the_sandbox(fleet_api, fake_stack, lifecy
         assert (await call(fleet.acquire, TASK)).sandbox_id != first.sandbox_id
 
 
+async def test_fl13_retried_claim_keeps_recycle_count(fake_stack, lifecycle_rpc_spy, monkeypatch):
+    # AC-15.10: teardown deletes the actor being claimed. The retry gets a
+    # different actor that has already been recycled once.
+    client, _ = fake_stack
+    _, deletes = lifecycle_rpc_spy
+    async with AsyncSandboxFleet(FleetConfig(endpoint=client.endpoint, max_reuses=2)) as fleet:
+        await fleet.warm_image(IMG, 1)
+        driver = fleet.backend
+        get = driver.client.get
+        waiting, resume = asyncio.Event(), asyncio.Event()
+
+        async def paused_get(*args, **kwargs):
+            waiting.set()
+            await resume.wait()
+            return await get(*args, **kwargs)
+
+        monkeypatch.setattr(driver.client, "get", paused_get)
+        pending = asyncio.create_task(fleet.acquire(TASK))
+        await asyncio.wait_for(waiting.wait(), timeout=5)
+        await fleet.teardown()
+        refill = await fleet.acquire(TASK)
+        await fleet.recycle(refill)
+        resume.set()
+        claimed = await asyncio.wait_for(pending, timeout=5)
+        assert claimed.sandbox_id == refill.sandbox_id
+        assert claimed._recycle_count == driver._owned_actors[refill.sandbox_id].recycle_count == 1
+        await fleet.recycle(claimed)
+        assert refill.sandbox_id in deletes
+
+
 async def test_fl13_reuse_limit_is_per_sandbox(fleet_api, lifecycle_rpc_spy):
     _, deletes = lifecycle_rpc_spy
     async with fleet_api(max_reuses=2) as (fleet, call):
@@ -265,13 +391,20 @@ async def test_fl13_reuse_limit_is_per_sandbox(fleet_api, lifecycle_rpc_spy):
 
 @pytest.mark.parametrize("field,bad", [
     ("recycle_reset", ""), ("recycle_verify", "  "), ("recycle_reset", []),
+    ("recycle_reset", [""]), ("recycle_verify", ["  "]),
+    ("recycle_timeout_s", 1e-7), ("recycle_timeout_s", WARM_MAX_PROBE_TIMEOUT_S + 1),
     ("recycle_verify", ["cmd", 1]), ("recycle_timeout_s", False), ("recycle_timeout_s", 0),
     ("recycle_timeout_s", float("nan")), ("recycle_timeout_s", float("inf")),
     ("max_reuses", True), ("max_reuses", 0), ("max_reuses", 1.5),
 ])
 def test_fl11_fl13_invalid_recycle_settings(field, bad):
-    with pytest.raises(ValidationError, match=field):
+    with pytest.raises(ValidationError, match=field) as error:
         FleetConfig(**{field: bad})
+    if field in ("recycle_timeout_s", "max_reuses"):
+        assert f"got {bad!r}" in str(error.value)
+    if field == "recycle_timeout_s":
+        assert f"{WARM_MIN_PROBE_TIMEOUT_S:g}" in str(error.value)
+        assert str(WARM_MAX_PROBE_TIMEOUT_S) in str(error.value)
 
 
 def test_fl11_recycle_commands_survive_config_round_trip():

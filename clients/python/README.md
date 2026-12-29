@@ -486,6 +486,16 @@ guest. A string runs through the guest shell and an argv list runs directly.
 Each command gets its own guest timeout (120 seconds by default). A nonzero
 exit, timeout or failure to run stops the sequence and deletes the sandbox.
 If cancellation interrupts a command, retrying the recycle deletes it.
+On Substrate, cancelling during suspend after a successful reset closes the
+runtime. Retrying the recycle then deletes the sandbox as well.
+
+On a stalled guest, the Substrate client allows five extra seconds for a
+response. For an argv command it can then wait up to 30 seconds for the kill
+request. Budget for both waits when setting a wall-clock deadline.
+
+Only use these checks with trusted workloads. A guest that can modify the
+scripts or their binaries can fake a successful exit. Discard untrusted
+sandboxes with `handle.release()` or `await handle.release_async()`.
 
 Before recycling, wait for guest calls to finish and stop background writers.
 A late write can undo the reset after verification passes. If writers may still

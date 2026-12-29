@@ -39,6 +39,7 @@ commands, paths and image tags never become labels.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import datetime
 import json
 import logging
@@ -630,6 +631,9 @@ class Observer:
         self._strategy = "-"
         self._lock = threading.Lock()
         self._warm: dict[str, int] = {}
+        self._recycle_action: contextvars.ContextVar[Callable[[], str] | None] = (
+            contextvars.ContextVar("recycle_action", default=None)
+        )
 
     _PHASE_FAULT_SCOPE: dict[str, str] = {
         "acquire": FAULT_PHASE_BEFORE_EPISODE,
@@ -646,16 +650,17 @@ class Observer:
     }
 
     @contextlib.contextmanager
-    def phase(
-        self, name: str, *, backend: str = "-", family: str = "-",
-        _final_name: Callable[[], str] | None = None,
-    ) -> Iterator[Any]:
+    def phase(self, name: str, *, backend: str = "-", family: str = "-") -> Iterator[Any]:
         """Time a phase.
 
         The status is ``error`` when the block raises, and ``cancelled`` when
         it is cancelled (``asyncio.CancelledError``) or interrupted
         (``KeyboardInterrupt``).
         """
+        # Consume the callback before starting any nested phases or tasks.
+        final_name = self._recycle_action.get() if name == "recycle" else None
+        if final_name is not None:
+            self._recycle_action.set(None)
         start = time.monotonic()
         status = "ok"
         fault_phase = self._PHASE_FAULT_SCOPE.get(name)
@@ -684,7 +689,7 @@ class Observer:
             finally:
                 # A failed reset turns recycle into release. Keep the entire
                 # operation in the phase, including the reset and runtime close.
-                if _final_name is not None and (actual := _final_name()) != name:
+                if final_name is not None and (actual := final_name()) != name:
                     name = actual
                     if span is not None:
                         try:

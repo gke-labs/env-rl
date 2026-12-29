@@ -637,12 +637,15 @@ class FleetConfig:
         timeout = self.recycle_timeout_s
         if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
                 or not WARM_MIN_PROBE_TIMEOUT_S <= timeout <= WARM_MAX_PROBE_TIMEOUT_S):
-            raise ValidationError("recycle_timeout_s must fit a positive protobuf Duration in microseconds")
+            raise ValidationError(
+                f"recycle_timeout_s must be a number between {WARM_MIN_PROBE_TIMEOUT_S:g} and "
+                f"{WARM_MAX_PROBE_TIMEOUT_S} seconds, got {timeout!r}"
+            )
         object.__setattr__(self, "recycle_timeout_s", float(timeout))
         if self.max_reuses is not None and (
             not isinstance(self.max_reuses, int) or isinstance(self.max_reuses, bool) or self.max_reuses < 1
         ):
-            raise ValidationError("max_reuses must be an integer >= 1")
+            raise ValidationError(f"max_reuses must be an integer >= 1, got {self.max_reuses!r}")
 
         if self.connections is not None and (
             not isinstance(self.connections, int) or isinstance(self.connections, bool) or self.connections < 1

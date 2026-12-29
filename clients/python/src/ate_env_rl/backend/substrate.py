@@ -1641,15 +1641,16 @@ class SubstrateBackendDriver(BackendDriver):
                     run_reaped = False
                     if reaped_since:
                         stale = self._owned_actors.get(actor_id)
-                    elif self._run_reaped_since(run_id, entry_teardowns):
-                        run_reaped = True
-                        self._own_for_any_reap(actor_id, instance)
                     else:
-                        # Keep the count with the actor across claims (FL-13).
+                        # Carry the count before AC-15.10 copies the refilled actor (FL-13).
                         previous = self._owned_actors.get(actor_id)
                         if previous is not None:
                             instance.recycle_count = previous.recycle_count
-                        self._owned_actors[actor_id] = instance
+                        run_reaped = self._run_reaped_since(run_id, entry_teardowns)
+                        if run_reaped:
+                            self._own_for_any_reap(actor_id, instance)
+                        else:
+                            self._owned_actors[actor_id] = instance
                     if not reaped_since and self._time_to_live_s is not None:
                         owner_run = (
                             None

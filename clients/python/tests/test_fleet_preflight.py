@@ -975,12 +975,14 @@ async def test_preflight_phases_carry_the_backend_label(fake_stack):
         try:
             fleet.load_tasks(_tasks())
             fleet.run(_process, concurrency=2)
+            assert fleet.report.release_errors == 0
         finally:
             fleet.close()
         return seen
 
     seen = await asyncio.to_thread(run)
     names = {n for n, _ in seen}
+    assert "release" in names
     assert {"preflight_images", "ensure_template", "preflight_golden", "preflight_probe"} <= names
     off = sorted({(n, b) for n, b in seen if b != "substrate"})
     assert off == [], f"phases without backend=substrate: {off}"

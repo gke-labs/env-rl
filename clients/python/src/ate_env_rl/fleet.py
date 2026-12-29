@@ -1502,20 +1502,23 @@ class SandboxFleet:
         def action() -> str:
             return "recycle" if recycle() else "release"
 
-        with self._obs.phase(
-            action(), backend=self.backend_label, family=repo_family(h.task), _final_name=action
-        ):
-            yield
-            if self.backend_label == "mock" and is_trace_mode():
-                record_trace_event(
-                    "suspend" if action() == "recycle" else "delete",
-                    env=h.sandbox_id,
-                    dur_ms=0.0,
-                    ok=True,
-                    run=self.run_id,
-                    instance=h.task.id if h.task else None,
-                    image=h.task.image if h.task else None,
-                )
+        # Keep phase(name, *, backend, family) compatible with observer wrappers.
+        token = self._obs._recycle_action.set(action if recycle() else None)
+        try:
+            with self._obs.phase(action(), backend=self.backend_label, family=repo_family(h.task)):
+                yield
+                if self.backend_label == "mock" and is_trace_mode():
+                    record_trace_event(
+                        "suspend" if action() == "recycle" else "delete",
+                        env=h.sandbox_id,
+                        dur_ms=0.0,
+                        ok=True,
+                        run=self.run_id,
+                        instance=h.task.id if h.task else None,
+                        image=h.task.image if h.task else None,
+                    )
+        finally:
+            self._obs._recycle_action.reset(token)
 
     def teardown(self, verify: bool = False) -> TeardownReport | None:
         """Teardown all resources provisioned by this fleet's run_id.

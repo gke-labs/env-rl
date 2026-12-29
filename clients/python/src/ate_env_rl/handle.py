@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 import threading
 import time
@@ -1066,13 +1067,19 @@ class SandboxHandle:
         token = in_handle_span.set(True)
         try:
             yield
+        except concurrent.futures.CancelledError:
+            # LoopRunner raises the futures variant on the sync path.
+            raise
         except Exception as exc:
             logger.warning("%s raised %s for %s, deleting", name, type(exc).__name__, self.sandbox_id)
-        else:
-            if self._reset_failed:
-                logger.warning("%s failed for %s, deleting", name, self.sandbox_id)
         finally:
             in_handle_span.reset(token)
+
+    def _check_recycle_result(self, name: str, result: ExecResult) -> None:
+        self._reset_failed = not result.ok
+        if self._reset_failed:
+            reason = "timed_out" if result.timed_out else f"exit_code={result.exit_code}"
+            logger.warning("%s failed for %s (%s), deleting", name, self.sandbox_id, reason)
 
     def _release_sync(
         self, recycle: bool,
@@ -1089,7 +1096,8 @@ class SandboxHandle:
                     if recycle:
                         for name, cmd, timeout in self._recycle_commands():
                             with self._recycle_step(name):
-                                self._reset_failed = not self.runtime.exec(cmd, timeout_s=timeout).ok
+                                result = self.runtime.exec(cmd, timeout_s=timeout)
+                                self._check_recycle_result(name, result)
                     recycle = recycle and self._can_recycle
                     self.backend.release(self.sandbox_id, recycle=recycle)
                     ok = True
@@ -1115,7 +1123,7 @@ class SandboxHandle:
                         for name, cmd, timeout in self._recycle_commands():
                             with self._recycle_step(name):
                                 result = await self.runtime.exec_async(cmd, timeout_s=timeout)
-                                self._reset_failed = not result.ok
+                                self._check_recycle_result(name, result)
                     recycle = recycle and self._can_recycle
                     if hasattr(self.backend, "release_async"):
                         await self.backend.release_async(self.sandbox_id, recycle=recycle)
@@ -1192,7 +1200,7 @@ class SandboxHandle:
         handle: a later successful call or a later ``is_alive`` returning True
         does not clear it. During an episode, command timeouts, cancellations,
         missing guest files, ``CommandStartError``, and ``SandboxProtocolError``
-        still allow pooling. Call ``release()`` to discard the sandbox after
+        still allow pooling. Call ``release_async()`` to discard the sandbox after
         those outcomes. A failed or interrupted recycle command prevents pooling.
 
         Runs once per handle, as ``release`` does.
