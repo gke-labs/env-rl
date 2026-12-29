@@ -26,11 +26,10 @@
 // LabelAtespace is distinct from envstore.LabelAtespace,
 // envstore.LabelTemplateAtespace, and envstore.LabelRecreateGuard, so envstore
 // informers and sweeps never observe snapshot ConfigMaps (SN-8). Store uses
-// only the verbs in
-// envstore.Verbs (list, watch, create, update, delete): reads come from a
-// SharedIndexInformer and never call the Kubernetes API, and single-object
-// API-server reads (Read, and the lookup after a refused Put) list by
-// metadata.name.
+// only the verbs in envstore.Verbs (list, watch, create, update, delete):
+// reads come from a SharedIndexInformer and never call the Kubernetes API, and
+// single-object API-server reads (Read, and the lookup after a refused Put)
+// list by metadata.name.
 package snapstore
 
 import (
@@ -302,7 +301,7 @@ func (s *Store) HasSynced() bool {
 
 // ObjectName returns the ConfigMap name for a snapshot record. Both atespace
 // and id are DNS-1123 labels, so the name is at most 136 bytes and never
-// collides with ate-env.* or ate-env-tmpl.* objects.
+// collides with ate-env.*, ate-env-tmpl.*, or ate-env-recreate.* objects.
 func ObjectName(atespace, id string) string {
 	return objectPrefix + atespace + "." + id
 }
@@ -733,10 +732,10 @@ type TagUIDs func(ctx context.Context, atespace string) (map[string]string, erro
 // An object carrying LabelAtespace (including an empty value) that cannot be
 // decoded is also deleted and reported after grace, matching
 // envstore.Store.SweepOrphans. Objects carrying envstore labels or named
-// ate-env.*, ate-env-tmpl.*, or ate-env-template-gc are skipped. Objects with
-// no creation timestamp are left untouched. Objects whose live tag entry has
-// an empty UID, or that lack a ConfigMap UID or resource version, are left
-// untouched and reported.
+// ate-env.*, ate-env-tmpl.*, ate-env-recreate.*, or ate-env-template-gc are
+// skipped. Objects with no creation timestamp are left untouched. Objects
+// whose live tag entry has an empty UID, or that lack a ConfigMap UID or
+// resource version, are left untouched and reported.
 func (s *Store) SweepOrphans(ctx context.Context, tags TagUIDs, grace time.Duration, now time.Time) (int, error) {
 	if !s.informer.HasSynced() {
 		return 0, fmt.Errorf("snapstore: informer in namespace %q has not synced", s.namespace)

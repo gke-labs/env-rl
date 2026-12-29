@@ -647,7 +647,7 @@ func TestSN8SnapstoreUsesOnlyEnvstoreVerbs(t *testing.T) {
 // TestSN8SnapstoreIsolationFromEnvstore checks SN-8: envstore.Store and
 // envstore.TemplateStore never list, read, or delete ate-snap.* ConfigMaps,
 // and snapstore.Store never lists, reads, or deletes ate-env.*, ate-env-tmpl.*,
-// or the template GC epoch ConfigMap.
+// ate-env-recreate.*, or the template GC epoch ConfigMap.
 func TestSN8SnapstoreIsolationFromEnvstore(t *testing.T) {
 	t.Run("separate_stores_never_cross", func(t *testing.T) {
 		synctest.Test(t, func(bt *testing.T) {

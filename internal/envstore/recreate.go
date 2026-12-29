@@ -492,10 +492,10 @@ func recreateCASBackoff(ctx context.Context, attempt int) error {
 }
 
 // SweepRecreateGuards lists ConfigMaps carrying LabelRecreateGuard (excluding
-// LabelSnapshotAtespace) and deletes
-// any whose recreate lock, readers, and FailedRepos entries have all expired
-// at now (widening FailedRepos and malformed CreationTimestamp retention by
-// recreateClockSkew), using UID+ResourceVersion preconditions (envstore.Verbs).
+// LabelSnapshotAtespace) and deletes any whose recreate lock, readers, and
+// FailedRepos entries have all expired at now (widening FailedRepos and
+// malformed CreationTimestamp retention by recreateClockSkew), using
+// UID+ResourceVersion preconditions (envstore.Verbs).
 func (s *Store) SweepRecreateGuards(ctx context.Context, keepWindow time.Duration, now time.Time) (int, error) {
 	if keepWindow <= 0 || now.IsZero() {
 		return 0, nil

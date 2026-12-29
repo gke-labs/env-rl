@@ -637,6 +637,10 @@ func TestAE5RecreateGuardFailedRepoCapAndEmptyKeyPruning(t *testing.T) {
 	}
 }
 
+// TestAE5RecreateGuardDecodeAndSweepSafety checks AE-5 and SN-8: recreate-guard
+// decoding and SweepRecreateGuards reject or skip foreign, dual-labeled
+// (including snapshot-labeled), unlabeled, and terminating ConfigMaps, enforce
+// recreateSweepSelector, and keep the clock-skew retention margin.
 func TestAE5RecreateGuardDecodeAndSweepSafety(t *testing.T) {
 	maps := newCASConfigMaps()
 	store := New(maps, "ate-env")
