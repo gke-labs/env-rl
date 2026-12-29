@@ -2,7 +2,7 @@
 
 Status: proposal, 2026-11-14, checked against `main` at `456353fd`. Row 10 (FL-1 to FL-4) is built
 by #397, rows 32 and 31 (FL-5 to FL-9) by #395, rows 17 and 15 (FL-14 to FL-17) by #423, and row 35
-(FL-18, FL-19) by #396. Row 29 (FL-10 to FL-13) is built by this PR. The criteria are in
+(FL-18, FL-19) by #396. Row 29 (FL-10 to FL-13) is built by #390. The criteria are in
 [acceptance-criteria.md](./acceptance-criteria.md), group `FL`. Per-task egress policies (FL-20 to
 FL-35, #44, #48) have their own plan in [egress-policy.md](./egress-policy.md). Environment time to
 live and renewal (FL-36 to FL-52, #132) have their own plan in [time-to-live.md](./time-to-live.md).
