@@ -322,6 +322,15 @@ func TestResolveGuestRPCOptions(t *testing.T) {
 	}{
 		{
 			name:         "defaults when unset",
+			wantPoolSize: 4,
+			wantReactive: true,
+		},
+		{
+			name: "environment variables opt out when flags are omitted",
+			env: map[string]string{
+				"ATE_ENV_ROUTER_POOL_SIZE": "0",
+				"ATE_ENV_REACTIVE_WAKE":    "false",
+			},
 			wantPoolSize: 0,
 			wantReactive: false,
 		},
@@ -380,8 +389,8 @@ func TestResolveGuestRPCOptions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fs := flag.NewFlagSet("test", flag.ContinueOnError)
 			fs.SetOutput(io.Discard)
-			poolFlag := fs.Int("router-pool-size", 0, "")
-			reactiveFlag := fs.Bool("reactive-wake", false, "")
+			poolFlag := fs.Int("router-pool-size", defaultRouterPoolSize, "")
+			reactiveFlag := fs.Bool("reactive-wake", defaultReactiveWake, "")
 			if err := fs.Parse(tc.args); err != nil {
 				t.Fatalf("fs.Parse(%v): %v", tc.args, err)
 			}

@@ -254,11 +254,11 @@ be longer than the image pull plus the template's wakeup-probe timeout (`ate-env
 default covers the 120 s timeout of a `--sidecar-readyz` template plus three minutes for the pull;
 raise it if you set a longer `--wakeup-timeout`. Otherwise the first guest call after a slow wake
 fails with `Unavailable`, and a retry succeeds once the environment is up. A deleted environment
-fails a guest call at once with `NotFound`. To pool router gRPC connections and skip that pre-flight
-wake probe on environments cached as awake, set `-router-pool-size` and `-reactive-wake`:
-`ate-env manifest --router-pool-size` and `--reactive-wake` render them, and
-`ATE_ENV_ROUTER_POOL_SIZE` and `ATE_ENV_REACTIVE_WAKE` in the Deployment environment set them when
-the server flags are absent. With `-reactive-wake`, if an environment fails on a
+fails a guest call at once with `NotFound`. By default, `ate-env-api` pools 4 router gRPC
+connections (`-router-pool-size=4`) and skips the pre-flight wake probe on environments cached as
+awake (`-reactive-wake=true`). Pass `ate-env manifest --router-pool-size=0 --reactive-wake=false`
+(or set `ATE_ENV_ROUTER_POOL_SIZE=0` and `ATE_ENV_REACTIVE_WAKE=false` in the Deployment
+environment when the server flags are absent) to opt out. With `-reactive-wake`, if an environment fails on a
 cached fast-path call (`Unavailable`), `ate-env-api` evicts the cache entry and runs a bounded
 read-only actor-state check before any wake probe. `CRASHED` fails at once with `FailedPrecondition`
 (`ate-env-start-failure: crashed`), and `DELETING` or a deleted actor fails at once with `NotFound`.
@@ -266,7 +266,19 @@ Otherwise, idempotent calls and `StartProcess` (to a guest with `start-request-i
 retry, while `SignalProcess` and `StartProcess` to an older guest return `Unavailable` without
 replaying. If the control plane is slow or hangs, that state check can add up to
 `--wake-state-read-cap` (default 5s, or `--wake-budget` when smaller) before a fast-path
-`Unavailable` proceeds to wake or returns `Unavailable`. For raw `StreamProcessOutput` callers or
+`Unavailable` proceeds to wake or returns `Unavailable`.
+
+Measured in-cluster on GKE (2x `n2-standard-4` worker nodes, 1 `ate-env-api` replica, Go client
+with 4 connections, 8 warm actors, 64 `Env.Shell("true")` execs per batch over 6 rounds plus 30
+sequential execs, 0 failures; 16 concurrent actors exceeded the 2-node cluster's worker capacity):
+
+| `ate-env-api` setting | seq p50 | batch(64) exec p50 / p95 | batch(64) wall p50 / p95 | throughput |
+| --- | ---: | ---: | ---: | ---: |
+| `-router-pool-size=0 -reactive-wake=false` | 59.3 ms | 264.9 ms / 425.4 ms | 2249.4 ms / 2336.7 ms | 28.5 exec/s |
+| `-router-pool-size=4 -reactive-wake=false` | 37.6 ms | 169.4 ms / 277.2 ms | 1540.0 ms / 1558.7 ms | 41.6 exec/s |
+| `-router-pool-size=4 -reactive-wake=true` | 21.3 ms | 103.0 ms / 194.2 ms | 911.0 ms / 945.3 ms | 70.2 exec/s |
+
+For raw `StreamProcessOutput` callers or
 older SDKs that do not implement client-side resume, opt-in `-stream-output-resume` (or
 `ATE_ENV_STREAM_OUTPUT_RESUME`, off by default; `ate-env manifest` does not render this flag)
 reopens broken guest output streams mid-stream after the first forwarded message from

@@ -931,6 +931,13 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- `ate-env-api`: `-router-pool-size` now defaults to `4` (was `0`) and `-reactive-wake` now
+  defaults to `true` (was `false`), pooling router gRPC connections and skipping pre-flight wake
+  probes on warm environments by default (`WF-9`, #142). Operators running older guest images
+  without `start-request-id` deduplication, or who prefer per-call dialing and proactive wake
+  probes, can opt out with `-router-pool-size=0 -reactive-wake=false` (or
+  `ATE_ENV_ROUTER_POOL_SIZE=0` and `ATE_ENV_REACTIVE_WAKE=false`, or
+  `ate-env manifest --router-pool-size=0 --reactive-wake=false`).
 - `integrations/uni-agent`: `DEFAULT_ENDPOINT` and `AteEnvSandbox` now default `endpoint` to
   `https://ate-env-api.ate-env.svc:7777` (TLS) instead of plaintext `ate-env-api.ate-env.svc:7777`,
   matching the default `ate-env manifest` (`--api-tls=podcert`) deployment. Callers still running
