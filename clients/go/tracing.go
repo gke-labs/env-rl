@@ -74,6 +74,7 @@ const (
 	opGetSnapshot                = "get_snapshot"
 	opListSnapshots              = "list_snapshots"
 	opDeleteSnapshot             = "delete_snapshot"
+	opSetSnapshotTimeToLive      = "set_snapshot_time_to_live"
 	opSetEnvironmentEgressPolicy = "set_environment_egress_policy"
 	opGetEnvironmentEgressPolicy = "get_environment_egress_policy"
 	opCheckEnvironmentEgress     = "check_environment_egress"

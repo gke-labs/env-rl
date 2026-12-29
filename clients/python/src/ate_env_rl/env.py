@@ -178,11 +178,21 @@ class Env:
         )
 
     async def snapshot(
-        self, id: str, *, timeout: float | timedelta | None = None
+        self,
+        id: str,
+        *,
+        time_to_live: float | timedelta | None = None,
+        labels: Mapping[str, str] | None = None,
+        timeout: float | timedelta | None = None,
     ) -> SnapshotInfo:
         """Save this environment as a named snapshot; as in ``Client.create_snapshot``."""
         return await self._client.create_snapshot(
-            id, self._id, atespace=self._atespace, timeout=timeout
+            id,
+            self._id,
+            atespace=self._atespace,
+            time_to_live=time_to_live,
+            labels=labels,
+            timeout=timeout,
         )
 
     async def fork(
@@ -192,6 +202,7 @@ class Env:
         id_prefix: str | None = None,
         worker_selector: Mapping[str, str] | None = None,
         snapshot_id: str | None = None,
+        snapshot_time_to_live: float | timedelta | None = None,
     ) -> list[Env]:
         """Copy the environment ``count`` times; as in ``Client.fork``."""
         return await self._client.fork(
@@ -201,6 +212,7 @@ class Env:
             id_prefix=id_prefix,
             worker_selector=worker_selector,
             snapshot_id=snapshot_id,
+            snapshot_time_to_live=snapshot_time_to_live,
         )
 
     async def fork_with_snapshot(
@@ -210,6 +222,7 @@ class Env:
         id_prefix: str | None = None,
         worker_selector: Mapping[str, str] | None = None,
         snapshot_id: str | None = None,
+        snapshot_time_to_live: float | timedelta | None = None,
     ) -> ForkResult:
         """Copy the environment ``count`` times and return its tag; as in ``Client.fork_with_snapshot``."""
         return await self._client.fork_with_snapshot(
@@ -219,6 +232,7 @@ class Env:
             id_prefix=id_prefix,
             worker_selector=worker_selector,
             snapshot_id=snapshot_id,
+            snapshot_time_to_live=snapshot_time_to_live,
         )
 
     async def set_egress_policy(

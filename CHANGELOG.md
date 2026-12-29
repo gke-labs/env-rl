@@ -15,6 +15,30 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `[IPv6 CIDR]:port`, deduplicated across both flags; mixed configs require both flags, and unused
   or missing peer flags fail with no output). The `CA-21` Kind e2e phase now exercises OIDC with
   `--network-policy` and `--network-policy-kube-api` enabled.
+- `ate-env-api`, `ate-env`, `clients/go`, `clients/python`: added snapshot labels, snapshot time to
+  live, `SetSnapshotTimeToLive`, the `snapshot_policy` feature flag, and the
+  `-max-snapshots-per-atespace` soft quota (`SN-9`, `SN-10`, `SN-11`, `SN-17`, Ref #13). Under
+  `--environment-store=configmaps`, `GetServerInfo` lists `snapshot_policy`,
+  `CreateSnapshot` accepts `time_to_live` and immutable `labels` (same `EM-4` limits as
+  `CreateEnvironment`), `ListSnapshots` accepts `label_selector` (paging matching snapshot IDs from
+  the informer in ascending order with zero Kubernetes API calls), `ForkEnvironment` accepts
+  `snapshot_time_to_live` with `id` and `snapshot_id` (rejected even when zero with
+  `source_snapshot` or an empty `snapshot_id`), and `SetSnapshotTimeToLive` sets or clears a
+  snapshot's deadline (refusing golden, non-`TAG_SCOPE_ATESPACE`, and deleting or failed snapshots
+  with `FailedPrecondition`). `internal/snapstore` stores `labels` and `expire_time` in
+  `ate-snap.<atespace>.<id>` with `ate-env.dev/snapshot-deadline` (`true` or `failed`, omitted when
+  unset) using only `envstore.Verbs`. `SweepSnapshots` re-reads expired active records from the API
+  server (`EM-F`) and transitions them into borrower-safe deferred deletion, capped at half the
+  remaining sweep deadline when due-deleting records exist, and marks both
+  `ate-env.dev/snapshot-state=failed` and `ate-env.dev/snapshot-deadline=failed` after 5 counted
+  refusals. `-max-snapshots-per-atespace` (default 0, unlimited; rendered by
+  `ate-env manifest --max-snapshots-per-atespace`) works with or without the store and caps
+  non-golden tags per atespace before suspending or tagging (`ResourceExhausted`;
+  `ForkEnvironment` with `source_snapshot` is not blocked). The Go SDK adds
+  `Client.SetSnapshotTimeToLive`, the Python low-level SDK adds
+  `Client.set_snapshot_time_to_live` and the new keyword arguments on `Client` and `Env`, and the
+  CLI adds `ate-env snapshot create --ttl`/`--label`, `ate-env snapshot list --label-selector`,
+  `ate-env snapshot ttl <id> <duration>`, and `ate-env fork --snapshot-ttl`.
 - `ate-env-api`: added `internal/snapstore`, borrower-safe deferred snapshot deletion, and
   automatic garbage collection of ephemeral `fork-*` tags under `--environment-store=configmaps`
   (`SN-7`, `SN-8`, `SN-16`, Ref #13). Snapshot records live in `ate-snap.<atespace>.<id>`
@@ -878,6 +902,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- `integrations/uni-agent`: `DEFAULT_ENDPOINT` and `AteEnvSandbox` now default `endpoint` to
+  `https://ate-env-api.ate-env.svc:7777` (TLS) instead of plaintext `ate-env-api.ate-env.svc:7777`,
+  matching the default `ate-env manifest` (`--api-tls=podcert`) deployment. Callers still running
+  `ate-env manifest --api-tls=off` must pass an explicit plaintext `endpoint` (for example
+  `ate-env-api.ate-env.svc:7777`) and leave `SUBSTRATE_ENV_TLS_*` unset (`UA-19`, Ref #376).
 - `clients/python`: `SubstrateBackendDriver` (used by `SandboxFleet` and `AsyncSandboxFleet`) now
   stops retrying `CreateEnvironment` on any unmarked `RpcError` with code `RESOURCE_EXHAUSTED`
   (including `--derived-templates-per-atespace` quota refusals) and raises `SandboxStartError` with
@@ -1105,10 +1134,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   TLS proxy in front (and `ate-env manifest` prints a stderr note when combined with
   `--api-tls=podcert`). In-cluster Jobs and defaults that dial `ate-env-api.<namespace>.svc:7777` or
   `.svc.cluster.local:7777` in plaintext (including `benchmarking/scenarios/qwen3-1.7b-verl.yaml`,
-  `examples/Qwen3.5-*/job-fully-async.yaml`, `examples/verl_swebench` with default
-  `ate-env-api.ate-env.svc.cluster.local:7777`, and `integrations/uni-agent` with default
-  `ate-env-api.ate-env.svc:7777`) need `--api-tls=off` or an explicit `https://` endpoint with the
-  trust bundle until they move to `https://`. The in-cluster Jobs of
+  `examples/Qwen3.5-*/job-fully-async.yaml`, and `examples/verl_swebench` with default
+  `ate-env-api.ate-env.svc.cluster.local:7777`) need `--api-tls=off` or an explicit `https://`
+  endpoint with the trust bundle until they move to `https://`. `integrations/uni-agent` defaults to
+  `https://` (see the entry above), and the in-cluster Jobs of
   `benchmarking/swebench/run-in-cluster.sh` and `run-r2e-swebench.sh` dial `https://` by default
   (see their entry below). The Kind e2e job and `hack/ci/test_smoke.py` run over TLS
   (docs/plans/caller-auth, CA-22, CA-43, CA-19).

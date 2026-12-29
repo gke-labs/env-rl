@@ -301,6 +301,7 @@ func TestHelpDoesNotPrintAuthToken(t *testing.T) {
 		{"snapshot", "get", "--help"},
 		{"snapshot", "list", "--help"},
 		{"snapshot", "delete", "--help"},
+		{"snapshot", "ttl", "--help"},
 		{"delete", "--help"},
 		{"server-info", "--help"},
 	} {

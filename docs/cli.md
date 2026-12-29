@@ -29,8 +29,11 @@ Named snapshots save an environment's state and seed new environments or forks i
 
 ```bash
 $ ate-env snapshot create snap1 --from dev1
+$ ate-env snapshot create snap-ttl --from dev1 --ttl 24h --label run=r1   # needs snapshot_policy
 $ ate-env snapshot get snap1
 $ ate-env snapshot list
+$ ate-env snapshot list --label-selector run=r1                        # needs snapshot_policy
+$ ate-env snapshot ttl snap1 2h                                        # 0 clears; needs snapshot_policy
 $ ate-env create dev2 --from-snapshot snap1
 $ ate-env fork --from-snapshot snap1 --count 2 --prefix branch
 $ ate-env fork dev1 --snapshot-id snap2 --count 2 --json
@@ -38,17 +41,26 @@ $ ate-env snapshot delete snap1   # once no clone still borrows snap1
 ```
 
 `ate-env snapshot` shares `--api`, `--atespace`, and the auth and TLS flags across `create`, `get`,
-`list`, and `delete`, and rejects an explicit empty `--atespace` before dialing. `snapshot create`
-and `snapshot get` accept `--json` for protobuf JSON output. `snapshot list` hides internal
-`fork-*` tags unless `--include-internal` is set, follows `next_page_token` across every page by
-default (1000 tags per page, including pages left empty by filtering), and reads one page when
+`list`, `delete`, and `ttl`, and rejects an explicit empty `--atespace` before dialing.
+`snapshot create`, `snapshot get`, and `snapshot ttl` accept `--json` for protobuf JSON output.
+With feature `snapshot_policy` (`--environment-store=configmaps`), `snapshot create` accepts `--ttl`
+(Go duration; `0` sets no deadline) and repeatable `--label key=value`, `snapshot list` accepts
+repeatable `--label-selector key=value` (for both single-page and auto-paged reads), and
+`snapshot ttl <id> <duration>` sets or clears (`0` or `0s`) a snapshot's deadline. `--label` and
+`--label-selector` keep commas, empty values, and `=` inside values, and reject missing `=`, empty
+keys, and duplicate keys before dialing. Unset policy flags and explicit zero `--ttl` or
+`--snapshot-ttl` send no new wire fields (invalid `--snapshot-ttl 0` combinations stay rejected
+before dialing). `snapshot list` hides internal `fork-*` tags unless `--include-internal` is set,
+follows `next_page_token` across every page by default (1000 tags per page, including pages left
+empty by filtering), and reads one page when
 `--page-size` or `--page-token` is set (printing `next page token: <token>` in text mode when more
 tags remain, or `next_page_token` in `--json`). `snapshot delete` accepts `--force` to skip the
 borrower check, which makes any borrowing environment unrecoverable. Substrate golden tags and tags
 outside `TAG_SCOPE_ATESPACE` stay refused even with `--force`.
 `ate-env create <id> --from-snapshot` refuses `--template`, `--template-atespace`, `--rootfs-image`,
 and an empty value before dialing. `ate-env fork` takes either `<id>` (with optional
-`--snapshot-id`) or `--from-snapshot`, prints one copy ID per line by default, and prints one JSON
+`--snapshot-id`, and optional `--snapshot-ttl` when `--snapshot-id` is set) or `--from-snapshot`,
+prints one copy ID per line by default, and prints one JSON
 object with `ids` and `source_tag` under `--json`. With `--from-snapshot`, copies get the server
 default egress policy or deny all egress, unlike `fork <id>`, which copies the source's egress
 policy rules. A cut-off `--snapshot-id` create (like a cut-off `snapshot create`) returns an error
@@ -154,10 +166,11 @@ Flags:
       --domains int                                 number of placement-domain WorkerPools to render instead of one shared pool (ate-env/domain=d0..d<n-1>, each with --replicas workers and matching spec.template.nodeSelector)
       --egress-policy-cache-ttl duration            render ate-env-api's --egress-policy-cache-ttl: the TTL of the egress gateway's policy cache (Substrate's --egress-policy-cache-ttl), which the wait of SetEnvironmentEgressPolicy uses. Unset leaves the server's default, 10s, Substrate's default
       --enable-tracing                              run ate-env-api with --enable-tracing, exporting OpenTelemetry traces over OTLP/gRPC
-      --environment-metadata                        let ate-env-api keep the labels and the deadline of an environment, which Substrate has no field for, in one ConfigMap for each such environment in its namespace (--environment-store=configmaps). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md
+      --environment-metadata                        let ate-env-api keep environment and snapshot labels, deadlines, and snapshot deletion records, which Substrate has no field for, in ConfigMaps in its namespace (--environment-store=configmaps; also turns on snapshot_policy, deferred DeleteSnapshot, and automatic cleanup of ephemeral fork-* tags). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md
   -h, --help                                        help for manifest
       --insecure-no-auth                            deploy ate-env-api without a caller token, and pass it -insecure-no-auth: anyone who can reach its Service can create environments, run commands in them and reach their ports
       --list-environments-atespaces string          comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)
+      --max-snapshots-per-atespace int              render ate-env-api's -max-snapshots-per-atespace: soft limit on non-golden Substrate tags per atespace before CreateSnapshot or a tag-creating ForkEnvironment refuses with ResourceExhausted (ForkEnvironment with source_snapshot is not blocked). Works with or without --environment-metadata. Unset or 0 renders nothing, which leaves the server's default: no limit. Limits: docs/security/threat-model.md
       --metrics-port int32                          port ate-env-api serves Prometheus metrics on (--metrics-listen-addr), exposed on the container and the Service as "metrics" with prometheus.io scrape annotations; 0 leaves metrics off. The metrics listener has no authentication and no Host check
       --namespace string                            Kubernetes namespace to deploy into (default "ate-env")
       --network-policy                              add a NetworkPolicy, ate-env-api, that admits only what the other flags turn on: TCP to the API port from any source (see --network-policy-ingress-namespaces) and to --metrics-port from any source, and egress to ate-api-server's 443 and the atenet router's https and connect-tls ports in ate-system, DNS on port 53 to any destination, the Kubernetes API (--network-policy-kube-api) with --environment-metadata or a cluster-issuer OIDC provider, external OIDC issuers (--network-policy-oidc-issuer) with an external provider in --api-oidc-config-file, and the --otlp-endpoint port to any destination with --enable-tracing; an endpoint on 443 thus opens 443 to every destination. A policy matches the pod port after Service DNAT, so the collector's Service port must equal its pod port. It needs --api-router-tls, and an --otlp-endpoint that names a port and that net/url.Parse accepts. It takes effect only where the network plugin enforces NetworkPolicy. Turning it off later leaves the object: kubectl -n <namespace> delete networkpolicy ate-env-api

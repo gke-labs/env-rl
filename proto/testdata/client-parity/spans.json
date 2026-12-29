@@ -235,6 +235,32 @@
     }
   },
   {
+    "operation": "set_snapshot_time_to_live",
+    "inputs": {
+      "id": "snap-1",
+      "atespace": "t-space"
+    },
+    "expected_span": "set_snapshot_time_to_live",
+    "expected_attributes": {
+      "ate.atespace": "t-space"
+    }
+  },
+  {
+    "name": "set_snapshot_time_to_live/default_atespace",
+    "operation": "set_snapshot_time_to_live",
+    "inputs": {
+      "id": "snap-1"
+    },
+    "expected_span": "set_snapshot_time_to_live",
+    "expected_attributes": {},
+    "python_only": {
+      "attributes": {
+        "ate.atespace": "ate-env"
+      },
+      "reason": "Python Client.set_snapshot_time_to_live defaults atespace to ate-env; Go omits ate.atespace when the request names none, as for list_environments (docs/plans/telemetry/decisions.md, 2026-11-12)"
+    }
+  },
+  {
     "operation": "delete_environment",
     "inputs": {
       "id": "traced",

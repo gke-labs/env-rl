@@ -41,26 +41,40 @@ const forkTagPrefix = "fork-"
 const maxSnapshotBorrowersInError = 16
 
 // CreateSnapshot saves the state of source_environment_id as a named
-// TAG_SCOPE_ATESPACE Substrate Tag in the same atespace (SN-1). It validates
-// id, source_environment_id, and atespace syntax first, then rejects an id
-// matching any ActorTemplate UID in atespace, then checks GetTag for an
-// existing tag, all before reading, suspending, or tagging the source. A
-// cut-off CreateTag (createOutcomeUnknown) returns the error and leaves any
-// stored tag in place, because nothing ties that tag to this request. When the
-// tag's template UID was absent from the initial
-// ListActorTemplates and the fallback GetActorTemplate fails after CreateTag
-// succeeds, CreateSnapshot logs the error and returns the snapshot with
-// Template unset so the created tag is not reported as failed. It returns the
-// status from CreateTag without reading SnapshotStore, so if another caller
-// marks the tag deleting while CreateTag runs, CreateSnapshot can still return
-// SNAPSHOT_STATUS_READY while a later GetSnapshot returns
-// SNAPSHOT_STATUS_DELETING.
+// TAG_SCOPE_ATESPACE Substrate Tag in the same atespace (SN-1, SN-9, SN-10,
+// SN-11). It validates id, source_environment_id, atespace, time_to_live, and
+// labels syntax first, then rejects an id matching any ActorTemplate UID in
+// atespace, then refuses a positive time_to_live or non-empty labels when
+// SnapshotStore is nil, then checks GetTag for an existing tag, and then
+// checks MaxSnapshotsPerAtespace via ListTags when positive, all before
+// reading, suspending, or tagging the source. A cut-off CreateTag
+// (createOutcomeUnknown) returns the error and leaves any stored tag in place,
+// because nothing ties that tag to this request. When the tag's template UID
+// was absent from the initial ListActorTemplates and the fallback
+// GetActorTemplate fails after CreateTag succeeds, CreateSnapshot logs the
+// error and leaves Template unset. With a positive time_to_live or non-empty
+// labels, it writes the SnapshotStore record (rolling back the new tag on
+// failure) and attaches the written record immediately. Otherwise it writes no
+// record and returns the status from CreateTag without reading SnapshotStore,
+// so if another caller marks the tag deleting while CreateTag runs,
+// CreateSnapshot can still return SNAPSHOT_STATUS_READY while a later
+// GetSnapshot returns SNAPSHOT_STATUS_DELETING.
 //
 // Errors: InvalidArgument for an empty or non-DNS-label id,
-// source_environment_id, or atespace, an id starting with "fork-", or an id
-// matching an ActorTemplate UID in atespace. AlreadyExists when a tag with id
-// already exists (including a tag with a scope other than TAG_SCOPE_ATESPACE).
-// NotFound when the source environment does not exist. Other control plane
+// source_environment_id, or atespace, an id starting with "fork-", an id
+// matching an ActorTemplate UID in atespace, invalid labels (EM-4), or an
+// invalid, negative, or out-of-range time_to_live. FailedPrecondition when
+// SnapshotStore is nil and time_to_live is positive or labels is non-empty.
+// AlreadyExists when a tag with id already exists (including a tag with a
+// scope other than TAG_SCOPE_ATESPACE). ResourceExhausted when
+// MaxSnapshotsPerAtespace is positive and the atespace is at or above the
+// limit. NotFound when the source environment does not exist or the new tag
+// was deleted before its record was written. Aborted after 3 store conflicts
+// or when the new tag was replaced before its record was written. Unavailable
+// when the store write fails or times out. Internal when metadata is requested
+// and the tag (or a conflict re-read) has no UID, rollback is skipped for a
+// non-positive version, or rollback deletion fails or aborts without
+// confirming the tag is gone or replaced. Other control plane
 // failures are mapped by toGRPCError.
 func (s *Server) CreateSnapshot(ctx context.Context, req *ateenvv1alpha.CreateSnapshotRequest) (*ateenvv1alpha.CreateSnapshotResponse, error) {
 	atespace, spaceErr := resolveSnapshotAtespace(req.GetAtespace())
@@ -74,9 +88,29 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *ateenvv1alpha.CreateSn
 	if spaceErr != nil {
 		return nil, spaceErr
 	}
-
-	templates, err := s.checkNewSnapshotAvailable(ctx, "id", atespace, req.GetId())
+	ttl, err := snapshotTimeToLive("time_to_live", req.GetTimeToLive())
 	if err != nil {
+		return nil, err
+	}
+	labels := req.GetLabels()
+	if err := validateLabels("labels", labels); err != nil {
+		return nil, err
+	}
+
+	templates, err := s.checkNewSnapshotNotTemplateUID(ctx, "id", atespace, req.GetId())
+	if err != nil {
+		return nil, err
+	}
+	if ttl > 0 && s.SnapshotStore == nil {
+		return nil, errStoreOff("time_to_live", FeatureSnapshotPolicy)
+	}
+	if len(labels) > 0 && s.SnapshotStore == nil {
+		return nil, errStoreOff("labels", FeatureSnapshotPolicy)
+	}
+	if err := s.checkNewSnapshotAbsent(ctx, atespace, req.GetId()); err != nil {
+		return nil, err
+	}
+	if err := s.checkSnapshotQuota(ctx, atespace); err != nil {
 		return nil, err
 	}
 	// Substrate's CreateTag maps a missing source actor to FailedPrecondition,
@@ -106,13 +140,25 @@ func (s *Server) CreateSnapshot(ctx context.Context, req *ateenvv1alpha.CreateSn
 			}
 		}
 	}
-	return &ateenvv1alpha.CreateSnapshotResponse{Snapshot: tagToSnapshot(atespace, tag, tmpl)}, nil
+	snap := tagToSnapshot(atespace, tag, tmpl)
+	if ttl > 0 || len(labels) > 0 {
+		written, err := s.writeCreateSnapshotMetadata(
+			ctx, "CreateSnapshot", "time_to_live", atespace, req.GetId(),
+			req.GetSourceEnvironmentId(), tmpl.GetMetadata().GetName(), tag, ttl, labels,
+		)
+		if err != nil {
+			return nil, err
+		}
+		attachSnapshotRecord(snap, written)
+	}
+	return &ateenvv1alpha.CreateSnapshotResponse{Snapshot: snap}, nil
 }
 
 // GetSnapshot returns one snapshot in atespace with its template resolved when
 // an ActorTemplate in atespace still holds the tag's template UID (SN-4). When
-// SnapshotStore is set, a matching-UID deleting or failed record in the
-// informer sets status to SNAPSHOT_STATUS_DELETING (SN-16).
+// SnapshotStore is set, a matching-UID record in the informer supplies
+// expire_time, labels, and SNAPSHOT_STATUS_DELETING when deleting or failed
+// (SN-9, SN-10, SN-16).
 //
 // Errors: InvalidArgument for an empty or non-DNS-label id or atespace.
 // NotFound when the tag does not exist, is a Substrate golden tag, or has a
@@ -152,18 +198,23 @@ func (s *Server) GetSnapshot(ctx context.Context, req *ateenvv1alpha.GetSnapshot
 	return &ateenvv1alpha.GetSnapshotResponse{Snapshot: snap}, nil
 }
 
-// ListSnapshots returns one page of snapshots in atespace (SN-4). It reads one
-// page of Substrate tags and omits Substrate golden tags, tags with a scope
-// other than TAG_SCOPE_ATESPACE, and (unless include_internal is true)
-// internal fork-* tags. Because
-// filtering runs after the read, a page can be shorter than page_size, or
-// empty with a non-empty next_page_token. When SnapshotStore is set, a
-// matching-UID deleting or failed record in the informer sets status to
-// SNAPSHOT_STATUS_DELETING (SN-16).
+// ListSnapshots returns one page of snapshots in atespace (SN-4, SN-9).
+// Without label_selector, it reads one page of Substrate tags and omits
+// Substrate golden tags, tags with a scope other than TAG_SCOPE_ATESPACE, and
+// (unless include_internal is true) internal fork-* tags. With a non-empty
+// label_selector, it pages matching records from SnapshotStore's informer in
+// ascending ID order with no Kubernetes API calls (EM-G). Because filtering
+// runs after the read, a page can be shorter than page_size, or empty with a
+// non-empty next_page_token. When SnapshotStore is set, a matching-UID record
+// in the informer supplies expire_time, labels, and SNAPSHOT_STATUS_DELETING
+// when deleting or failed (SN-9, SN-10, SN-16).
 //
 // Errors: InvalidArgument for a non-DNS-label atespace, a negative page_size,
-// or a page_token Substrate refuses. Unavailable when SnapshotStore is set and
-// has not synced yet. Other control plane failures are mapped by toGRPCError.
+// an invalid label_selector, a non-DNS-label page_token with label_selector,
+// or a page_token Substrate refuses. FailedPrecondition when label_selector is
+// non-empty and SnapshotStore is nil. Unavailable when SnapshotStore is set
+// and has not synced yet. Other control plane failures are mapped by
+// toGRPCError.
 func (s *Server) ListSnapshots(ctx context.Context, req *ateenvv1alpha.ListSnapshotsRequest) (*ateenvv1alpha.ListSnapshotsResponse, error) {
 	atespace, spaceErr := resolveSnapshotAtespace(req.GetAtespace())
 	setSpanAtespaceAttribute(ctx, atespace)
@@ -173,6 +224,16 @@ func (s *Server) ListSnapshots(ctx context.Context, req *ateenvv1alpha.ListSnaps
 	size, err := normalizeListPageSize(req.GetPageSize())
 	if err != nil {
 		return nil, err
+	}
+	selector := req.GetLabelSelector()
+	if err := validateLabels("label_selector", selector); err != nil {
+		return nil, err
+	}
+	if len(selector) > 0 {
+		if s.SnapshotStore == nil {
+			return nil, errStoreOff("label_selector", FeatureSnapshotPolicy)
+		}
+		return s.listSnapshotsByLabels(ctx, atespace, selector, size, req.GetPageToken(), req.GetIncludeInternal())
 	}
 	if s.SnapshotStore != nil && !s.SnapshotStore.HasSynced() {
 		return nil, errSnapshotStoreUnsynced()
@@ -199,15 +260,9 @@ func (s *Server) ListSnapshots(ctx context.Context, req *ateenvv1alpha.ListSnaps
 
 	var byUID map[string]*ateapipb.ActorTemplate
 	if needTemplates {
-		templates, err := s.client.ListActorTemplates(ctx, atespace)
+		byUID, err = s.listTemplatesByUID(ctx, atespace)
 		if err != nil {
-			return nil, toGRPCError(err)
-		}
-		byUID = make(map[string]*ateapipb.ActorTemplate, len(templates))
-		for _, t := range templates {
-			if uid := t.GetMetadata().GetUid(); uid != "" {
-				byUID[uid] = t
-			}
+			return nil, err
 		}
 	}
 
@@ -308,7 +363,7 @@ func (s *Server) DeleteSnapshot(ctx context.Context, req *ateenvv1alpha.DeleteSn
 		return nil, toGRPCError(err)
 	}
 	if s.SnapshotStore != nil {
-		s.removeSnapshotObjectForUID(ctx, atespace, req.GetId(), uid)
+		s.removeSnapshotObjectForUID(ctx, "DeleteSnapshot", atespace, req.GetId(), uid)
 	}
 	return &ateenvv1alpha.DeleteSnapshotResponse{}, nil
 }
@@ -364,11 +419,10 @@ func validateNewSnapshotName(field, id string) error {
 	return nil
 }
 
-// checkNewSnapshotAvailable rejects id if it matches any ActorTemplate UID in
-// atespace (InvalidArgument), then calls GetTag and rejects an existing tag
-// (AlreadyExists). It returns the listed templates so CreateSnapshot can reuse
-// them to resolve the new snapshot's template.
-func (s *Server) checkNewSnapshotAvailable(ctx context.Context, field, atespace, id string) ([]*ateapipb.ActorTemplate, error) {
+// checkNewSnapshotNotTemplateUID rejects id if it matches any ActorTemplate
+// UID in atespace (InvalidArgument). It returns the listed templates so
+// CreateSnapshot can reuse them to resolve the new snapshot's template.
+func (s *Server) checkNewSnapshotNotTemplateUID(ctx context.Context, field, atespace, id string) ([]*ateapipb.ActorTemplate, error) {
 	templates, err := s.client.ListActorTemplates(ctx, atespace)
 	if err != nil {
 		return nil, toGRPCError(err)
@@ -377,14 +431,34 @@ func (s *Server) checkNewSnapshotAvailable(ctx context.Context, field, atespace,
 		return nil, status.Errorf(codes.InvalidArgument, "%s %q matches the UID of actor template %q in atespace %q",
 			field, id, tmpl.GetMetadata().GetName(), atespace)
 	}
-	_, err = s.client.GetTag(ctx, atespace, id)
+	return templates, nil
+}
+
+// checkNewSnapshotAbsent calls GetTag and rejects an existing tag with
+// AlreadyExists.
+func (s *Server) checkNewSnapshotAbsent(ctx context.Context, atespace, id string) error {
+	_, err := s.client.GetTag(ctx, atespace, id)
 	if err == nil {
-		return nil, status.Errorf(codes.AlreadyExists, "snapshot %q already exists in atespace %q", id, atespace)
+		return status.Errorf(codes.AlreadyExists, "snapshot %q already exists in atespace %q", id, atespace)
 	}
 	if !errors.Is(err, ate.ErrNotFound) {
+		return toGRPCError(err)
+	}
+	return nil
+}
+
+func (s *Server) listTemplatesByUID(ctx context.Context, atespace string) (map[string]*ateapipb.ActorTemplate, error) {
+	templates, err := s.client.ListActorTemplates(ctx, atespace)
+	if err != nil {
 		return nil, toGRPCError(err)
 	}
-	return templates, nil
+	byUID := make(map[string]*ateapipb.ActorTemplate, len(templates))
+	for _, t := range templates {
+		if uid := t.GetMetadata().GetUid(); uid != "" {
+			byUID[uid] = t
+		}
+	}
+	return byUID, nil
 }
 
 // suspendAndCreateNamedTag suspends sourceID locally, evicts it from the
