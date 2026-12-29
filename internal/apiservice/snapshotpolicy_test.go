@@ -30,6 +30,7 @@ import (
 
 	"github.com/agent-substrate/env/internal/apiservice"
 	"github.com/agent-substrate/env/internal/ate"
+	"github.com/agent-substrate/env/internal/envstore"
 	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
 	"github.com/agent-substrate/env/internal/snapstore"
 	"github.com/agent-substrate/env/internal/telemetry"
@@ -43,9 +44,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes/fake"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
+	"k8s.io/client-go/util/flowcontrol"
 )
 
 const snapCompleted = ateapipb.SnapshotStorageState_SNAPSHOT_STORAGE_STATE_COMPLETED
@@ -414,6 +417,23 @@ func TestSN9SnapshotLabelsAndSelectorPaging(t *testing.T) {
 				bt.Errorf("GetTag error = %v, want Unavailable", err)
 			}
 
+			// Caller cancellation wins over a concurrent GetTag error or NotFound.
+			for _, getErr := range []error{
+				status.Error(codes.Unavailable, "boom"),
+				status.Error(codes.NotFound, "gone"),
+			} {
+				listCtx, cancelList := context.WithCancel(ctx)
+				h.hook.onGetTag = func(context.Context, *ateapipb.GetTagRequest) (*ateapipb.Tag, error) {
+					cancelList()
+					return nil, getErr
+				}
+				if _, err := h.srv.ListSnapshots(listCtx, &ateenvv1alpha.ListSnapshotsRequest{
+					LabelSelector: map[string]string{"run": "r1"}, PageSize: 1,
+				}); status.Code(err) != codes.Canceled {
+					bt.Errorf("canceled ListSnapshots (getErr=%v) = %v, want Canceled", getErr, err)
+				}
+			}
+
 			if k8sAfter := len(h.kube.Actions()); k8sAfter != k8sBefore {
 				bt.Errorf("selector reads made %d Kubernetes API calls, want 0", k8sAfter-k8sBefore)
 			}
@@ -619,13 +639,15 @@ func TestSN9SnapshotLabelsAndSelectorPaging(t *testing.T) {
 				})
 				return tag, nil
 			}
+			var conflictUpdates atomic.Int32
 			hm.onUpdate = func(_ context.Context, cm *corev1.ConfigMap, _ metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+				conflictUpdates.Add(1)
 				return nil, makeConflictErr(cm.Name)
 			}
 			if _, err := h.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
 				Id: "rb-conflict", SourceEnvironmentId: "src", Labels: map[string]string{"k": "v"},
-			}); status.Code(err) != codes.Aborted {
-				bt.Fatalf("conflict err = %v, want Aborted", err)
+			}); status.Code(err) != codes.Aborted || conflictUpdates.Load() != 3 {
+				bt.Fatalf("conflict = (%v, updates=%d), want Aborted after 3", err, conflictUpdates.Load())
 			}
 			if h.ctrl.Tag(snapTestNS, "rb-conflict") != nil {
 				bt.Errorf("rb-conflict tag was not rolled back")
@@ -715,6 +737,357 @@ func TestSN9SnapshotLabelsAndSelectorPaging(t *testing.T) {
 			if err != nil || !ok || !frec.GCWhenUnreferenced || frec.DeletingSince.IsZero() ||
 				!maps.Equal(frec.Labels, map[string]string{"keep": "yes"}) || !frec.ExpireTime.Equal(forkExp) {
 				bt.Errorf("recordForkTag dropped metadata: %+v", frec)
+			}
+			assertNoGetOrPatch(bt, h.kube)
+		})
+	})
+
+	t.Run("create_rollback_aborted_version_and_races", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			logs := captureStdLog(bt)
+			h, hm := newBoundedSnapHarness(bt)
+			ctx := bt.Context()
+			raw := h.ctrl.Client()
+			base := hm.ConfigMapInterface
+			createSrcEnv(bt, h.srv, snapTestNS, "src")
+
+			reset := func() {
+				hm.onCreate = nil
+				hm.onUpdate = nil
+				hm.onDelete = nil
+				h.hook.onCreateTag = nil
+				h.hook.onGetTag = nil
+				h.hook.onDeleteTag = nil
+			}
+			createLabeled := func(c context.Context, id string) error {
+				_, err := h.srv.CreateSnapshot(c, &ateenvv1alpha.CreateSnapshotRequest{
+					Id: id, SourceEnvironmentId: "src", Labels: map[string]string{"k": "v"},
+				})
+				return err
+			}
+			putOld := func(id, uid string) {
+				bt.Helper()
+				pctx, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				if err := h.store.Put(pctx, snapstore.Record{
+					Atespace: snapTestNS, ID: id, UID: uid, Origin: snapstore.OriginUser,
+					Labels: map[string]string{"old": "1"},
+				}); err != nil {
+					bt.Fatal(err)
+				}
+			}
+			const remainWarn = "can remain without its requested metadata"
+
+			// Canceled outer context still rolls back on a detached 10 s context.
+			cctx, cancelCreate := context.WithCancel(ctx)
+			hm.onCreate = func(context.Context, *corev1.ConfigMap, metav1.CreateOptions) (*corev1.ConfigMap, error) {
+				cancelCreate()
+				return nil, cctx.Err()
+			}
+			var (
+				rbCtxErr error
+				rbHasDL  bool
+				rbRem    time.Duration
+			)
+			h.hook.onDeleteTag = func(dctx context.Context, req *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+				rbCtxErr = dctx.Err()
+				if dl, ok := dctx.Deadline(); ok {
+					rbHasDL = true
+					rbRem = time.Until(dl)
+				}
+				if rbCtxErr != nil {
+					return nil, status.FromContextError(rbCtxErr).Err()
+				}
+				return raw.DeleteTag(dctx, req)
+			}
+			if err := createLabeled(cctx, "rb-cancel"); status.Code(err) != codes.Canceled {
+				bt.Fatalf("rb-cancel err = %v, want Canceled", err)
+			}
+			if rbCtxErr != nil || !rbHasDL || rbRem != 10*time.Second || h.ctrl.Tag(snapTestNS, "rb-cancel") != nil {
+				bt.Errorf("rb-cancel rollback ctxErr=%v hasDL=%v rem=%v tag=%v", rbCtxErr, rbHasDL, rbRem, h.ctrl.Tag(snapTestNS, "rb-cancel"))
+			}
+			reset()
+
+			// Rollback NotFound preserves writeErr code and notes deletion.
+			hm.onCreate = func(context.Context, *corev1.ConfigMap, metav1.CreateOptions) (*corev1.ConfigMap, error) {
+				return nil, errors.New("etcd down")
+			}
+			h.hook.onDeleteTag = func(dctx context.Context, req *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+				if _, err := raw.DeleteTag(dctx, req); err != nil {
+					return nil, err
+				}
+				return nil, status.Error(codes.NotFound, "already gone")
+			}
+			if err := createLabeled(ctx, "rb-nf"); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "was deleted") {
+				bt.Errorf("rb-nf err = %v, want Unavailable with 'was deleted'", err)
+			}
+			reset()
+
+			// Rollback Aborted on version bump (same UID) -> Internal warning.
+			var verUID string
+			hm.onCreate = func(context.Context, *corev1.ConfigMap, metav1.CreateOptions) (*corev1.ConfigMap, error) {
+				verUID = h.ctrl.Tag(snapTestNS, "rb-abort-ver").GetMetadata().GetUid()
+				bumped := makeTag(snapTestNS, "rb-abort-ver", verUID, "src", "tmpl-uid-1", snapCompleted, "gs://b/ver")
+				bumped.Metadata.Version = 2
+				h.ctrl.AddTag(bumped)
+				return nil, errors.New("etcd down")
+			}
+			if err := createLabeled(ctx, "rb-abort-ver"); status.Code(err) != codes.Internal ||
+				!strings.Contains(err.Error(), "etcd down") ||
+				!strings.Contains(err.Error(), "aborted") ||
+				!strings.Contains(err.Error(), remainWarn) {
+				bt.Errorf("rb-abort-ver err = %v, want Internal naming both errors and warning", err)
+			}
+			if tag := h.ctrl.Tag(snapTestNS, "rb-abort-ver"); tag == nil || tag.GetMetadata().GetUid() != verUID || tag.GetMetadata().GetVersion() != 2 {
+				bt.Errorf("rb-abort-ver tag = %+v, want uid=%s v2", tag, verUID)
+			}
+			reset()
+
+			// Rollback Aborted on tag-lease conflict (same UID) -> Internal warning.
+			hm.onCreate = func(context.Context, *corev1.ConfigMap, metav1.CreateOptions) (*corev1.ConfigMap, error) {
+				return nil, errors.New("etcd down")
+			}
+			h.hook.onDeleteTag = func(context.Context, *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+				return nil, status.Error(codes.Aborted, "tag lease held")
+			}
+			if err := createLabeled(ctx, "rb-abort-lease"); status.Code(err) != codes.Internal ||
+				!strings.Contains(err.Error(), "etcd down") ||
+				!strings.Contains(err.Error(), "tag lease held") ||
+				!strings.Contains(err.Error(), remainWarn) {
+				bt.Errorf("rb-abort-lease err = %v, want Internal naming lease conflict and warning", err)
+			}
+			if h.ctrl.Tag(snapTestNS, "rb-abort-lease") == nil {
+				bt.Errorf("rb-abort-lease tag was unexpectedly deleted")
+			}
+			reset()
+
+			// Rollback Aborted when tag was replaced by another non-empty UID -> writeErr.
+			hm.onCreate = func(context.Context, *corev1.ConfigMap, metav1.CreateOptions) (*corev1.ConfigMap, error) {
+				h.ctrl.AddTag(makeTag(snapTestNS, "rb-abort-repl", "uid-repl", "src", "tmpl-uid-1", snapCompleted, "gs://b/repl"))
+				return nil, errors.New("etcd down")
+			}
+			if err := createLabeled(ctx, "rb-abort-repl"); status.Code(err) != codes.Unavailable || strings.Contains(err.Error(), "was deleted") {
+				bt.Errorf("rb-abort-repl err = %v, want bare Unavailable", err)
+			}
+			if tag := h.ctrl.Tag(snapTestNS, "rb-abort-repl"); tag == nil || tag.GetMetadata().GetUid() != "uid-repl" {
+				bt.Errorf("rb-abort-repl tag = %+v, want uid-repl", tag)
+			}
+			if !strings.Contains(logs.String(), "replaced by uid uid-repl") {
+				bt.Errorf("missing replaced-UID log; logs:\n%s", logs.String())
+			}
+			reset()
+
+			// Rollback Aborted when GetTag returns NotFound -> writeErr.
+			hm.onCreate = func(context.Context, *corev1.ConfigMap, metav1.CreateOptions) (*corev1.ConfigMap, error) {
+				return nil, errors.New("etcd down")
+			}
+			h.hook.onDeleteTag = func(dctx context.Context, req *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+				if _, err := raw.DeleteTag(dctx, req); err != nil {
+					return nil, err
+				}
+				return nil, status.Error(codes.Aborted, "concurrent delete")
+			}
+			if err := createLabeled(ctx, "rb-abort-gone"); status.Code(err) != codes.Unavailable || strings.Contains(err.Error(), "was deleted") {
+				bt.Errorf("rb-abort-gone err = %v, want bare Unavailable", err)
+			}
+			if !strings.Contains(logs.String(), "rb-abort-gone") || !strings.Contains(logs.String(), "the tag is already gone") {
+				bt.Errorf("missing already-gone log; logs:\n%s", logs.String())
+			}
+			reset()
+
+			// Rollback Aborted when GetTag fails or returns empty UID -> Internal warning.
+			for _, tc := range []struct {
+				id       string
+				emptyUID bool
+				wantSub  string
+			}{
+				{"rb-abort-geterr", false, "get down"},
+				{"rb-abort-nouid", true, "no uid"},
+			} {
+				var afterDel atomic.Bool
+				hm.onCreate = func(context.Context, *corev1.ConfigMap, metav1.CreateOptions) (*corev1.ConfigMap, error) {
+					return nil, errors.New("etcd down")
+				}
+				h.hook.onDeleteTag = func(context.Context, *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+					afterDel.Store(true)
+					return nil, status.Error(codes.Aborted, "tag lease held")
+				}
+				h.hook.onGetTag = func(gctx context.Context, req *ateapipb.GetTagRequest) (*ateapipb.Tag, error) {
+					if !afterDel.Load() {
+						return raw.GetTag(gctx, req)
+					}
+					if tc.emptyUID {
+						return makeTag(snapTestNS, tc.id, "", "src", "tmpl-uid-1", snapCompleted, "gs://b/"+tc.id), nil
+					}
+					return nil, status.Error(codes.Unavailable, "get down")
+				}
+				if err := createLabeled(ctx, tc.id); status.Code(err) != codes.Internal ||
+					!strings.Contains(err.Error(), "etcd down") ||
+					!strings.Contains(err.Error(), "tag lease held") ||
+					!strings.Contains(err.Error(), tc.wantSub) ||
+					!strings.Contains(err.Error(), remainWarn) {
+					bt.Errorf("%s err = %v, want Internal with %q and warning", tc.id, err, tc.wantSub)
+				}
+				if h.ctrl.Tag(snapTestNS, tc.id) == nil {
+					bt.Errorf("%s tag was unexpectedly deleted", tc.id)
+				}
+				reset()
+			}
+
+			// Non-positive tag version (0 with concurrent promotion, and -1)
+			// skips DeleteTagWithPrecondition and returns Internal.
+			for _, tc := range []struct {
+				id      string
+				version int64
+				promote bool
+			}{
+				{"rb-ver0", 0, true},
+				{"rb-ver-neg", -1, false},
+			} {
+				var delCalls atomic.Int32
+				h.hook.onCreateTag = func(cctx context.Context, req *ateapipb.CreateTagRequest) (*ateapipb.Tag, error) {
+					tag, err := raw.CreateTag(cctx, req)
+					if err != nil {
+						return nil, err
+					}
+					if tc.promote {
+						pub := makeTag(snapTestNS, tc.id, tag.GetMetadata().GetUid(), "src", "tmpl-uid-1", snapCompleted, "gs://b/"+tc.id)
+						pub.Scope = ateapipb.TagScope_TAG_SCOPE_PUBLISHED
+						pub.Metadata.Version = 2
+						h.ctrl.AddTag(pub)
+					}
+					tag.Metadata.Version = tc.version
+					return tag, nil
+				}
+				hm.onCreate = func(context.Context, *corev1.ConfigMap, metav1.CreateOptions) (*corev1.ConfigMap, error) {
+					return nil, errors.New("etcd down")
+				}
+				h.hook.onDeleteTag = func(dctx context.Context, req *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+					delCalls.Add(1)
+					return raw.DeleteTag(dctx, req)
+				}
+				wantVer := fmt.Sprintf("non-positive version %d", tc.version)
+				if err := createLabeled(ctx, tc.id); status.Code(err) != codes.Internal ||
+					!strings.Contains(err.Error(), "etcd down") ||
+					!strings.Contains(err.Error(), wantVer) ||
+					!strings.Contains(err.Error(), remainWarn) {
+					bt.Errorf("%s err = %v, want Internal with %q and warning", tc.id, err, wantVer)
+				}
+				if delCalls.Load() != 0 {
+					bt.Errorf("%s called DeleteTag %d times, want 0", tc.id, delCalls.Load())
+				}
+				stored := h.ctrl.Tag(snapTestNS, tc.id)
+				if stored == nil {
+					bt.Errorf("%s tag was deleted despite version %d", tc.id, tc.version)
+				} else if tc.promote && (stored.GetScope() != ateapipb.TagScope_TAG_SCOPE_PUBLISHED || stored.GetMetadata().GetVersion() != 2) {
+					bt.Errorf("%s promoted tag altered: %+v", tc.id, stored)
+				}
+				reset()
+			}
+
+			// Different-UID ExistsError with GetTag NotFound -> NotFound, no rollback DeleteTag.
+			putOld("late-gone", "uid-old")
+			var lateDelCalls atomic.Int32
+			h.hook.onCreateTag = func(cctx context.Context, req *ateapipb.CreateTagRequest) (*ateapipb.Tag, error) {
+				tag, err := raw.CreateTag(cctx, req)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := raw.DeleteTag(cctx, &ateapipb.DeleteTagRequest{
+					Tag: &ateapipb.ObjectRef{Atespace: snapTestNS, Name: "late-gone"},
+				}); err != nil {
+					return nil, err
+				}
+				return tag, nil
+			}
+			h.hook.onDeleteTag = func(dctx context.Context, req *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+				lateDelCalls.Add(1)
+				return raw.DeleteTag(dctx, req)
+			}
+			if err := createLabeled(ctx, "late-gone"); status.Code(err) != codes.NotFound {
+				bt.Errorf("late-gone err = %v, want NotFound", err)
+			}
+			if lateDelCalls.Load() != 0 {
+				bt.Errorf("late-gone called rollback DeleteTag %d times, want 0", lateDelCalls.Load())
+			}
+			if cm := trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "late-gone")); cm == nil || cm.Data["uid"] != "uid-old" {
+				bt.Errorf("late-gone ConfigMap altered: %+v", cm)
+			}
+			reset()
+
+			// Different-UID ExistsError with empty-UID GetTag -> Internal and
+			// rolls back our own tag using its UID and version, keeping uid-old CM.
+			putOld("late-nouid", "uid-old")
+			var (
+				createdUID string
+				createdVer int64
+				afterMk    atomic.Bool
+				delReq     *ateapipb.DeleteTagRequest
+			)
+			h.hook.onCreateTag = func(cctx context.Context, req *ateapipb.CreateTagRequest) (*ateapipb.Tag, error) {
+				tag, err := raw.CreateTag(cctx, req)
+				if err != nil {
+					return nil, err
+				}
+				createdUID = tag.GetMetadata().GetUid()
+				createdVer = tag.GetMetadata().GetVersion()
+				afterMk.Store(true)
+				return tag, nil
+			}
+			h.hook.onGetTag = func(gctx context.Context, req *ateapipb.GetTagRequest) (*ateapipb.Tag, error) {
+				if afterMk.Load() {
+					return makeTag(snapTestNS, "late-nouid", "", "src", "tmpl-uid-1", snapCompleted, "gs://b/ln"), nil
+				}
+				return raw.GetTag(gctx, req)
+			}
+			h.hook.onDeleteTag = func(dctx context.Context, req *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+				delReq = req
+				return raw.DeleteTag(dctx, req)
+			}
+			if err := createLabeled(ctx, "late-nouid"); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "no uid") {
+				bt.Errorf("late-nouid err = %v, want Internal with 'no uid'", err)
+			}
+			if delReq == nil || delReq.GetOptions().GetUid() != createdUID || delReq.GetOptions().GetVersion() != createdVer {
+				bt.Errorf("late-nouid delete req = %+v, want uid=%s ver=%d", delReq, createdUID, createdVer)
+			}
+			if h.ctrl.Tag(snapTestNS, "late-nouid") != nil {
+				bt.Errorf("late-nouid tag was not rolled back")
+			}
+			if cm := trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "late-nouid")); cm == nil || cm.Data["uid"] != "uid-old" {
+				bt.Errorf("late-nouid ConfigMap altered: %+v", cm)
+			}
+			reset()
+
+			// Replace returning ExistsError retries and succeeds.
+			putOld("replace-race", "uid-old-1")
+			var cmDeletes atomic.Int32
+			hm.onDelete = func(dctx context.Context, name string, opts metav1.DeleteOptions) error {
+				if err := base.Delete(dctx, name, opts); err != nil {
+					return err
+				}
+				if cmDeletes.Add(1) == 1 {
+					_, err := base.Create(dctx, &corev1.ConfigMap{
+						ObjectMeta: metav1.ObjectMeta{
+							Name: name, Namespace: snapTestNS,
+							Labels: map[string]string{snapstore.LabelAtespace: snapTestNS, snapstore.LabelState: snapstore.StateActive},
+						},
+						Data: map[string]string{"uid": "uid-old-2", "origin": snapstore.OriginUser},
+					}, metav1.CreateOptions{})
+					return err
+				}
+				return nil
+			}
+			if err := createLabeled(ctx, "replace-race"); err != nil {
+				bt.Fatalf("replace-race err = %v, want nil", err)
+			}
+			if cmDeletes.Load() != 2 {
+				bt.Errorf("replace-race ConfigMap deletes = %d, want 2", cmDeletes.Load())
+			}
+			synctest.Wait()
+			if r, ok, _ := h.store.Get(snapTestNS, "replace-race"); !ok ||
+				r.UID != h.ctrl.Tag(snapTestNS, "replace-race").GetMetadata().GetUid() ||
+				!maps.Equal(r.Labels, map[string]string{"k": "v"}) {
+				bt.Errorf("replace-race record = (%+v, %v)", r, ok)
 			}
 			assertNoGetOrPatch(bt, h.kube)
 		})
@@ -991,6 +1364,31 @@ func TestSN10SnapshotTimeToLiveAndExpirySweep(t *testing.T) {
 			if h.ctrl.Tag(snapTestNS, "fk-undo-fail") == nil || trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "fk-undo-fail")) == nil {
 				bt.Errorf("fk-undo-fail dropped tag or ConfigMap when copy undo failed")
 			}
+
+			// Copy failure where copy undo succeeds yet tag delete fails keeps
+			// both tag and ConfigMap.
+			h.hook.onDeleteActor = nil
+			h.hook.onCreateActor = func(cctx context.Context, req *ateapipb.CreateActorRequest) (*ateapipb.Actor, error) {
+				if req.GetActor().GetMetadata().GetName() == "td1" {
+					return nil, status.Error(codes.AlreadyExists, "exists")
+				}
+				return raw.CreateActor(cctx, req)
+			}
+			h.hook.onDeleteTag = func(context.Context, *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+				return nil, status.Error(codes.Aborted, "version conflict")
+			}
+			if _, err := h.srv.ForkEnvironment(ctx, &ateenvv1alpha.ForkEnvironmentRequest{
+				Id: "src", SnapshotId: "fk-tagdel-fail", Ids: []string{"td0", "td1"},
+				SnapshotTimeToLive: durationpb.New(time.Hour),
+			}); status.Code(err) != codes.AlreadyExists {
+				bt.Fatalf("fk-tagdel-fail err = %v, want AlreadyExists", err)
+			}
+			if _, err := raw.GetActor(ctx, &ateapipb.GetActorRequest{Actor: &ateapipb.ObjectRef{Atespace: snapTestNS, Name: "td0"}}); status.Code(err) != codes.NotFound {
+				bt.Errorf("td0 was not undone: err = %v", err)
+			}
+			if h.ctrl.Tag(snapTestNS, "fk-tagdel-fail") == nil || trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "fk-tagdel-fail")) == nil {
+				bt.Errorf("fk-tagdel-fail dropped tag or ConfigMap when tag delete failed")
+			}
 			assertNoGetOrPatch(bt, h.kube)
 		})
 	})
@@ -1062,11 +1460,16 @@ func TestSN10SnapshotTimeToLiveAndExpirySweep(t *testing.T) {
 			}
 			synctest.Wait()
 			time.Sleep(2 * time.Second)
+			var raceUpdates atomic.Int32
 			hm.onUpdate = func(_ context.Context, cm *corev1.ConfigMap, _ metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+				raceUpdates.Add(1)
 				return nil, makeConflictErr(cm.Name)
 			}
 			if n, err := hb.srv.SweepSnapshots(ctx, time.Now()); n != 0 || err != nil {
 				bt.Fatalf("conflict expiry sweep = (%d, %v), want (0, nil)", n, err)
+			}
+			if raceUpdates.Load() != 1 {
+				bt.Errorf("conflict expiry Update calls = %d, want 1", raceUpdates.Load())
 			}
 		})
 	})
@@ -1126,6 +1529,368 @@ func TestSN10SnapshotTimeToLiveAndExpirySweep(t *testing.T) {
 			}
 			if h.hook.listCount(snapTestNS) != 1 {
 				bt.Errorf("ListActors = %d, want 1", h.hook.listCount(snapTestNS))
+			}
+		})
+	})
+
+	t.Run("expiry_caps_shuffle_clock_and_cancel", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			ctx := bt.Context()
+
+			// No due deletes: expiry uses the full deadline, emits one timeout
+			// error, and shuffles candidates across ticks.
+			h, hm := newBoundedSnapHarness(bt)
+			createSrcEnv(bt, h.srv, snapTestNS, "src")
+			first16 := make([]string, 16)
+			for i := range 20 {
+				id := fmt.Sprintf("exp-%02d", i)
+				if i < 16 {
+					first16[i] = snapstore.ObjectName(snapTestNS, id)
+				}
+				if _, err := h.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+					Id: id, SourceEnvironmentId: "src", TimeToLive: durationpb.New(time.Second),
+				}); err != nil {
+					bt.Fatal(err)
+				}
+			}
+			synctest.Wait()
+			time.Sleep(2 * time.Second)
+
+			runStalledTick := func() ([]string, time.Duration, int, error) {
+				var (
+					mu   sync.Mutex
+					seen []string
+				)
+				hm.onUpdate = func(uctx context.Context, cm *corev1.ConfigMap, _ metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+					mu.Lock()
+					seen = append(seen, cm.Name)
+					mu.Unlock()
+					<-uctx.Done()
+					return nil, uctx.Err()
+				}
+				sctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				defer cancel()
+				start := time.Now()
+				n, err := h.srv.SweepSnapshots(sctx, time.Now())
+				slices.Sort(seen)
+				return seen, time.Since(start), n, err
+			}
+			h.hook.resetListCounts()
+			seen1, dt1, n1, err1 := runStalledTick()
+			if n1 != 0 || dt1 != 4*time.Second {
+				bt.Fatalf("no-due tick 1 = (n=%d, dt=%v), want (0, 4s)", n1, dt1)
+			}
+			if err1 == nil || !errors.Is(err1, context.DeadlineExceeded) || strings.Count(err1.Error(), snapSweepTimeoutPrefix) != 1 {
+				bt.Fatalf("no-due tick 1 err = %v, want DeadlineExceeded and one %q", err1, snapSweepTimeoutPrefix)
+			}
+			seen2, dt2, _, _ := runStalledTick()
+			if dt2 != 4*time.Second || len(seen1) != 16 || len(seen2) != 16 {
+				bt.Fatalf("tick counts = (%d, %d, dt2=%v), want (16, 16, 4s)", len(seen1), len(seen2), dt2)
+			}
+			if slices.Equal(seen1, first16) || slices.Equal(seen1, seen2) {
+				bt.Errorf("expiry candidates were not shuffled: seen1=%v seen2=%v", seen1, seen2)
+			}
+			if h.hook.listCount(snapTestNS) != 0 {
+				bt.Errorf("no-due expiry called ListActors %d times, want 0", h.hook.listCount(snapTestNS))
+			}
+
+			// Expiry Read is capped at 5 s even under a 30 s sweep deadline.
+			hr, hmr := newBoundedSnapHarness(bt)
+			createSrcEnv(bt, hr.srv, snapTestNS, "src")
+			if _, err := hr.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+				Id: "slow-read", SourceEnvironmentId: "src", TimeToLive: durationpb.New(time.Second),
+			}); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+			time.Sleep(2 * time.Second)
+			baseR := hmr.ConfigMapInterface
+			hmr.onList = func(lctx context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error) {
+				if opts.FieldSelector == "metadata.name="+snapstore.ObjectName(snapTestNS, "slow-read") {
+					<-lctx.Done()
+					return nil, lctx.Err()
+				}
+				return baseR.List(lctx, opts)
+			}
+			rctx, cancelR := context.WithTimeout(ctx, 30*time.Second)
+			defer cancelR()
+			startR := time.Now()
+			if _, err := hr.srv.SweepSnapshots(rctx, time.Now()); !errors.Is(err, context.DeadlineExceeded) || time.Since(startR) != 5*time.Second {
+				bt.Errorf("stalled expiry Read = (%v, %v), want DeadlineExceeded at 5s", err, time.Since(startR))
+			}
+			if cm := trackerCM(hr.kube, snapstore.ObjectName(snapTestNS, "slow-read")); cm.Labels[snapstore.LabelState] != snapstore.StateActive {
+				bt.Errorf("slow-read state = %q, want active", cm.Labels[snapstore.LabelState])
+			}
+
+			// Cancellation after Read skips Update.
+			cctx, cancelC := context.WithCancel(ctx)
+			var updateCalls atomic.Int32
+			hmr.onList = func(lctx context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error) {
+				res, err := baseR.List(lctx, opts)
+				if opts.FieldSelector == "metadata.name="+snapstore.ObjectName(snapTestNS, "slow-read") {
+					cancelC()
+				}
+				return res, err
+			}
+			hmr.onUpdate = func(uctx context.Context, cm *corev1.ConfigMap, opts metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+				updateCalls.Add(1)
+				return baseR.Update(uctx, cm, opts)
+			}
+			if _, err := hr.srv.SweepSnapshots(cctx, time.Now()); !errors.Is(err, context.Canceled) || updateCalls.Load() != 0 {
+				bt.Errorf("cancel after Read = (%v, updates=%d), want Canceled and 0 updates", err, updateCalls.Load())
+			}
+			hmr.onList = nil
+			hmr.onUpdate = nil
+
+			// DeletingSince uses the later of now and the wall clock.
+			hc, _ := newBoundedSnapHarness(bt)
+			createSrcEnv(bt, hc.srv, snapTestNS, "src")
+			if _, err := hc.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+				Id: "s-stale", SourceEnvironmentId: "src", TimeToLive: durationpb.New(time.Second),
+			}); err != nil {
+				bt.Fatal(err)
+			}
+			if _, err := hc.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+				Id: "s-fut", SourceEnvironmentId: "src", TimeToLive: durationpb.New(time.Hour),
+			}); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+			time.Sleep(time.Minute)
+			wall := time.Now().UTC()
+			if n, err := hc.srv.SweepSnapshots(ctx, wall.Add(-30*time.Second)); n != 0 || err != nil {
+				bt.Fatalf("stale-now sweep = (%d, %v), want (0, nil)", n, err)
+			}
+			synctest.Wait()
+			if r, ok, _ := hc.store.Get(snapTestNS, "s-stale"); !ok || !r.DeletingSince.Equal(wall) {
+				bt.Errorf("s-stale DeletingSince = %v, want wall %v", r.DeletingSince, wall)
+			}
+			fut := wall.Add(2 * time.Hour)
+			if n, err := hc.srv.SweepSnapshots(ctx, fut); n != 1 || err != nil {
+				bt.Fatalf("future-now sweep 1 = (%d, %v), want (1, nil)", n, err)
+			}
+			synctest.Wait()
+			if r, ok, _ := hc.store.Get(snapTestNS, "s-fut"); !ok || !r.DeletingSince.Equal(fut) {
+				bt.Errorf("s-fut DeletingSince = %v, want fut %v", r.DeletingSince, fut)
+			}
+			if n, err := hc.srv.SweepSnapshots(ctx, fut); n != 0 || err != nil || hc.ctrl.Tag(snapTestNS, "s-fut") == nil {
+				bt.Fatalf("future-now sweep 2 = (%d, %v), want (0, nil) with s-fut kept", n, err)
+			}
+			if n, err := hc.srv.SweepSnapshots(ctx, fut.Add(apiservice.DefaultSnapshotDeleteGrace)); n != 1 || err != nil || hc.ctrl.Tag(snapTestNS, "s-fut") != nil {
+				bt.Fatalf("future-now sweep 3 = (%d, %v), want (1, nil) with s-fut deleted", n, err)
+			}
+
+			// Outer cancellation during the delete phase overrides an earlier
+			// expiry sub-deadline timeout with context.Canceled.
+			ho, hmo := newBoundedSnapHarness(bt)
+			rawO := ho.ctrl.Client()
+			createSrcEnv(bt, ho.srv, snapTestNS, "src")
+			if _, err := ho.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{Id: "due-1", SourceEnvironmentId: "src"}); err != nil {
+				bt.Fatal(err)
+			}
+			if _, err := ho.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "due-1"}); err != nil {
+				bt.Fatal(err)
+			}
+			for i := range 20 {
+				if _, err := ho.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+					Id: fmt.Sprintf("exp-%02d", i), SourceEnvironmentId: "src", TimeToLive: durationpb.New(time.Second),
+				}); err != nil {
+					bt.Fatal(err)
+				}
+			}
+			synctest.Wait()
+			time.Sleep(apiservice.DefaultSnapshotDeleteGrace)
+			baseO := hmo.ConfigMapInterface
+			hmo.onUpdate = func(uctx context.Context, cm *corev1.ConfigMap, opts metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+				if strings.Contains(cm.Name, ".exp-") {
+					<-uctx.Done()
+					return nil, uctx.Err()
+				}
+				return baseO.Update(uctx, cm, opts)
+			}
+			octx, cancelO := context.WithTimeout(ctx, 4*time.Second)
+			defer cancelO()
+			ho.hook.onDeleteTag = func(dctx context.Context, req *ateapipb.DeleteTagRequest) (*ateapipb.Tag, error) {
+				tag, err := rawO.DeleteTag(dctx, req)
+				cancelO()
+				return tag, err
+			}
+			delO, errO := ho.srv.SweepSnapshots(octx, time.Now())
+			if delO != 1 || !errors.Is(errO, context.Canceled) || strings.Count(errO.Error(), snapSweepTimeoutPrefix) != 1 {
+				bt.Errorf("expTO+outerCancel = (del=%d, err=%v), want 1, Canceled, and one timeout", delO, errO)
+			}
+
+			// An expiry-only tick leaves the delete-phase atespace cursor at 0.
+			hk, _ := newBoundedSnapHarness(bt)
+			for _, sp := range []string{"aaa-ns", "zzz-ns"} {
+				seedSnapshotTemplate(hk.ctrl, sp, apiservice.DefaultTemplate, "tmpl-"+sp)
+				createSrcEnv(bt, hk.srv, sp, "src")
+				if _, err := hk.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+					Id: "s1", Atespace: sp, SourceEnvironmentId: "src", TimeToLive: durationpb.New(time.Second),
+				}); err != nil {
+					bt.Fatal(err)
+				}
+			}
+			synctest.Wait()
+			time.Sleep(2 * time.Second)
+			if n, err := hk.srv.SweepSnapshots(ctx, time.Now()); n != 0 || err != nil {
+				bt.Fatalf("expiry-only tick = (%d, %v), want (0, nil)", n, err)
+			}
+			synctest.Wait()
+			time.Sleep(apiservice.DefaultSnapshotDeleteGrace)
+			hk.hook.resetListCounts()
+			if n, err := hk.srv.SweepSnapshots(ctx, time.Now()); n != 2 || err != nil {
+				bt.Fatalf("delete tick = (%d, %v), want (2, nil)", n, err)
+			}
+			if got := hk.hook.listOrder(); !slices.Equal(got, []string{"aaa-ns", "zzz-ns"}) {
+				bt.Errorf("ListActors order after expiry-only tick = %v, want [aaa-ns zzz-ns]", got)
+			}
+		})
+	})
+
+	t.Run("expiry_rate_limited_multi_atespace_backlog", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			const aaaCount = 1650
+			ctrl := fakecontrol.New()
+			hook := &snapSweepHookClient{ControlClient: ctrl.Client()}
+			old := time.Now().UTC().Add(-2 * apiservice.DefaultSnapshotDeleteGrace)
+			oldTS := metav1.NewTime(old)
+			oldStr := old.Format(time.RFC3339Nano)
+
+			seed := make([]runtime.Object, 0, aaaCount+3)
+			addExp := func(sp, id string) {
+				uid := "uid-" + sp + "-" + id
+				seed = append(seed, &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: snapstore.ObjectName(sp, id), Namespace: snapTestNS,
+						UID: types.UID("cm-" + uid), ResourceVersion: "1", CreationTimestamp: oldTS,
+						Labels: map[string]string{
+							snapstore.LabelAtespace: sp,
+							snapstore.LabelState:    snapstore.StateActive,
+							snapstore.LabelDeadline: snapstore.DeadlineSet,
+						},
+					},
+					Data: map[string]string{
+						"uid": uid, "origin": snapstore.OriginUser, "expire_time": oldStr,
+					},
+				})
+			}
+			addDue := func(sp, id string) {
+				uid := "uid-" + sp + "-" + id
+				ctrl.AddTag(makeTag(sp, id, uid, "src", "tmpl-uid-1", snapCompleted, "gs://b/"+uid))
+				seed = append(seed, &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: snapstore.ObjectName(sp, id), Namespace: snapTestNS,
+						UID: types.UID("cm-" + uid), ResourceVersion: "1", CreationTimestamp: oldTS,
+						Labels: map[string]string{
+							snapstore.LabelAtespace: sp,
+							snapstore.LabelState:    snapstore.StateDeleting,
+						},
+					},
+					Data: map[string]string{
+						"uid": uid, "origin": snapstore.OriginUser, "deleting_since": oldStr,
+					},
+				})
+			}
+			for i := range aaaCount {
+				addExp("aaa-ns", fmt.Sprintf("exp-%04d", i))
+			}
+			addExp("zzz-ns", "z-exp")
+			addDue("aaa-ns", "a-due")
+			addDue("zzz-ns", "z-due")
+
+			kube := fake.NewSimpleClientset(seed...)
+			likeTheAPIServer(kube)
+			base := kube.CoreV1().ConfigMaps(snapTestNS)
+			limiter := flowcontrol.NewTokenBucketRateLimiter(50, 100)
+			var (
+				limitOn      atomic.Bool
+				injectedBoom atomic.Bool
+				expReads     atomic.Int32
+			)
+			waitLimit := func(wctx context.Context) error {
+				err := limiter.Wait(wctx)
+				if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					return fmt.Errorf("client rate limiter Wait returned an error: %w", err)
+				}
+				return err
+			}
+			hm := &hookConfigMaps{
+				ConfigMapInterface: base,
+				onList: func(lctx context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error) {
+					name, single := strings.CutPrefix(opts.FieldSelector, "metadata.name=")
+					if !single || !limitOn.Load() {
+						return base.List(lctx, opts)
+					}
+					if strings.Contains(name, ".exp-") || strings.HasSuffix(name, ".z-exp") {
+						expReads.Add(1)
+					}
+					if err := waitLimit(lctx); err != nil {
+						return nil, err
+					}
+					out := &corev1.ConfigMapList{}
+					if cm := trackerCM(kube, name); cm != nil {
+						out.Items = append(out.Items, *cm)
+					}
+					return out, nil
+				},
+				onUpdate: func(uctx context.Context, cm *corev1.ConfigMap, opts metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+					if limitOn.Load() {
+						if err := waitLimit(uctx); err != nil {
+							return nil, err
+						}
+						if strings.Contains(cm.Name, ".exp-") && injectedBoom.CompareAndSwap(false, true) {
+							return nil, errors.New("etcd boom")
+						}
+					}
+					return base.Update(uctx, cm, opts)
+				},
+				onDelete: func(dctx context.Context, name string, opts metav1.DeleteOptions) error {
+					if limitOn.Load() {
+						if err := waitLimit(dctx); err != nil {
+							return err
+						}
+					}
+					return base.Delete(dctx, name, opts)
+				},
+			}
+			store := runSnapStoreOn(bt, hm)
+			srv := apiservice.New(ate.NewControlClient(hook), "127.0.0.1:1", "")
+			srv.SnapshotStore = store
+			bt.Cleanup(srv.Close)
+
+			limitOn.Store(true)
+			sweepCtx, cancel := context.WithTimeout(bt.Context(), envstore.SweepInterval)
+			defer cancel()
+			deleted, err := srv.SweepSnapshots(sweepCtx, time.Now())
+			synctest.Wait()
+
+			if deleted != 2 || ctrl.Tag("aaa-ns", "a-due") != nil || ctrl.Tag("zzz-ns", "z-due") != nil {
+				bt.Fatalf("deleted = %d (err=%v), want both due tags deleted", deleted, err)
+			}
+			if cm := trackerCM(kube, snapstore.ObjectName("zzz-ns", "z-exp")); cm == nil || cm.Labels[snapstore.LabelState] != snapstore.StateDeleting {
+				bt.Fatalf("zzz-ns/z-exp was starved on tick 1: %+v", cm)
+			}
+			if rem := len(store.Expired(time.Now())); rem == 0 || rem >= 1300 {
+				bt.Fatalf("remaining expired = %d, want in (0, 1300)", rem)
+			}
+			if err == nil {
+				bt.Fatal("expected timeout and rate-limiter summary error, got nil")
+			}
+			if got := strings.Count(err.Error(), snapSweepTimeoutPrefix); got != 1 {
+				bt.Errorf("timeoutMsgCount = %d, want 1; err:\n%v", got, err)
+			}
+			if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "client rate limiter refused") {
+				bt.Errorf("err missing DeadlineExceeded or rate-limiter summary: %v", err)
+			}
+			if !strings.Contains(err.Error(), "etcd boom") {
+				bt.Errorf("unrelated error was swallowed: %v", err)
+			}
+			if lines := strings.Split(err.Error(), "\n"); len(lines) > 20 {
+				bt.Errorf("error line count = %d, want <= 20", len(lines))
+			}
+			if got := expReads.Load(); got >= 600 {
+				bt.Errorf("expiry reads = %d, want < 600 (dispatch should stop on rate-limit refusal)", got)
 			}
 		})
 	})
@@ -1196,6 +1961,15 @@ func TestSN10SnapshotSetTTLOverLateInformer(t *testing.T) {
 		if cm := trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "s2")); cm.Data["expire_time"] != "" || cm.Labels[snapstore.LabelDeadline] != "" {
 			bt.Errorf("s2 kept deadline after second clear: %+v", cm)
 		}
+		// Clearing again when the API server already holds no deadline is a no-op that keeps labels.
+		s2RV := trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "s2")).ResourceVersion
+		noop, err := h.srv.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{Id: "s2"})
+		if err != nil || noop.GetSnapshot().GetExpireTime() != nil || !maps.Equal(noop.GetSnapshot().GetLabels(), map[string]string{"keep": "1"}) {
+			bt.Fatalf("noop clear s2 = (%v, %v)", noop, err)
+		}
+		if got := trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "s2")).ResourceVersion; got != s2RV {
+			bt.Errorf("noop clear s2 modified ResourceVersion: %s -> %s", s2RV, got)
+		}
 
 		// 4. Informer has no record, API server has active record with labels and unknown field: set preserves both.
 		if _, err := h.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
@@ -1256,7 +2030,298 @@ func TestSN10SnapshotSetTTLOverLateInformer(t *testing.T) {
 		if cm := trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "s5")); cm.Labels[snapstore.LabelState] != snapstore.StateDeleting {
 			bt.Errorf("s5 tombstone altered: %v", cm.Labels)
 		}
+
+		// 7. Informer caches deleting, API server removed the object: set
+		// re-reads from the API server and creates a fresh active record.
+		if _, err := h.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+			Id: "s6", SourceEnvironmentId: "src",
+		}); err != nil {
+			bt.Fatal(err)
+		}
+		if _, err := h.srv.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "s6"}); err != nil {
+			bt.Fatal(err)
+		}
+		feed(snapTestNS, "s6")
+		if err := h.kube.CoreV1().ConfigMaps(snapTestNS).Delete(ctx, snapstore.ObjectName(snapTestNS, "s6"), metav1.DeleteOptions{}); err != nil {
+			bt.Fatal(err)
+		}
+		set6, err := h.srv.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+			Id: "s6", TimeToLive: durationpb.New(time.Hour),
+		})
+		if err != nil || set6.GetSnapshot().GetExpireTime() == nil {
+			bt.Fatalf("set s6 after removed tombstone = (%v, %v)", set6, err)
+		}
+		if cm := trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "s6")); cm == nil ||
+			cm.Labels[snapstore.LabelState] != snapstore.StateActive ||
+			cm.Labels[snapstore.LabelDeadline] != snapstore.DeadlineSet {
+			bt.Errorf("s6 cm = %+v, want active with deadline=true", cm)
+		}
+
+		// 8. Unreadable ConfigMap: clear leaves it in place; positive TTL replaces it.
+		if _, err := h.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+			Id: "s-corrupt", SourceEnvironmentId: "src",
+		}); err != nil {
+			bt.Fatal(err)
+		}
+		corruptUID := h.ctrl.Tag(snapTestNS, "s-corrupt").GetMetadata().GetUid()
+		corruptName := snapstore.ObjectName(snapTestNS, "s-corrupt")
+		if _, err := h.kube.CoreV1().ConfigMaps(snapTestNS).Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: corruptName, Namespace: snapTestNS,
+				Labels: map[string]string{snapstore.LabelAtespace: snapTestNS, snapstore.LabelState: snapstore.StateDeleting},
+			},
+			Data: map[string]string{"uid": corruptUID, "origin": snapstore.OriginUser, "labels": "{bad"},
+		}, metav1.CreateOptions{}); err != nil {
+			bt.Fatal(err)
+		}
+		clrCorrupt, err := h.srv.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+			Id: "s-corrupt", TimeToLive: durationpb.New(0),
+		})
+		if err != nil || clrCorrupt.GetSnapshot().GetExpireTime() != nil {
+			bt.Fatalf("clear s-corrupt = (%v, %v)", clrCorrupt, err)
+		}
+		if cm := trackerCM(h.kube, corruptName); cm == nil || cm.Labels[snapstore.LabelState] != snapstore.StateDeleting || cm.Data["labels"] != "{bad" {
+			bt.Errorf("clear altered unreadable s-corrupt: %+v", cm)
+		}
+		setCorrupt, err := h.srv.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+			Id: "s-corrupt", TimeToLive: durationpb.New(time.Hour),
+		})
+		if err != nil || setCorrupt.GetSnapshot().GetExpireTime() == nil {
+			bt.Fatalf("set s-corrupt = (%v, %v)", setCorrupt, err)
+		}
+		if cm := trackerCM(h.kube, corruptName); cm == nil ||
+			cm.Labels[snapstore.LabelState] != snapstore.StateActive ||
+			cm.Labels[snapstore.LabelDeadline] != snapstore.DeadlineSet ||
+			cm.Data["uid"] != corruptUID || cm.Data["labels"] != "" {
+			bt.Errorf("set s-corrupt cm = %+v, want active replaced record", cm)
+		}
+
+		// 9. Other-UID ConfigMap (EM-14): clear is a no-op; positive TTL
+		// re-reads GetTag and replaces without copying unknown metadata.
+		if _, err := h.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+			Id: "s-other", SourceEnvironmentId: "src",
+		}); err != nil {
+			bt.Fatal(err)
+		}
+		otherUID := h.ctrl.Tag(snapTestNS, "s-other").GetMetadata().GetUid()
+		otherName := snapstore.ObjectName(snapTestNS, "s-other")
+		oldCM, err := h.kube.CoreV1().ConfigMaps(snapTestNS).Create(ctx, &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: otherName, Namespace: snapTestNS,
+				Labels: map[string]string{
+					snapstore.LabelAtespace: snapTestNS,
+					snapstore.LabelState:    snapstore.StateActive,
+					snapstore.LabelDeadline: snapstore.DeadlineSet,
+				},
+			},
+			Data: map[string]string{
+				"uid": "uid-old", "origin": snapstore.OriginUser,
+				"labels":      `{"old":"1"}`,
+				"expire_time": time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339Nano),
+				"extra":       "drop",
+			},
+		}, metav1.CreateOptions{})
+		if err != nil {
+			bt.Fatal(err)
+		}
+		getsBefore := h.ctrl.TagGets()
+		clrOther, err := h.srv.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+			Id: "s-other", TimeToLive: durationpb.New(0),
+		})
+		if err != nil || clrOther.GetSnapshot().GetExpireTime() != nil || len(clrOther.GetSnapshot().GetLabels()) != 0 {
+			bt.Fatalf("clear s-other = (%v, %v)", clrOther, err)
+		}
+		if got := h.ctrl.TagGets() - getsBefore; got != 1 {
+			bt.Errorf("clear s-other GetTag calls = %d, want 1", got)
+		}
+		if cm := trackerCM(h.kube, otherName); cm == nil || cm.Data["uid"] != "uid-old" || cm.Data["expire_time"] == "" || cm.Data["labels"] != `{"old":"1"}` {
+			bt.Errorf("clear altered other-UID s-other: %+v", cm)
+		}
+
+		raw := h.ctrl.Client()
+		pubOther := makeTag(snapTestNS, "s-other", otherUID, "src", "tmpl-uid-1", snapCompleted, "gs://b/other")
+		pubOther.Scope = ateapipb.TagScope_TAG_SCOPE_PUBLISHED
+		for _, tc := range []struct {
+			name string
+			tag  *ateapipb.Tag
+			err  error
+			want codes.Code
+		}{
+			{"notfound", nil, status.Error(codes.NotFound, "gone"), codes.NotFound},
+			{"geterr", nil, status.Error(codes.Unavailable, "get down"), codes.Unavailable},
+			{"replaced", makeTag(snapTestNS, "s-other", "uid-newer", "src", "tmpl-uid-1", snapCompleted, "gs://b/new"), nil, codes.Aborted},
+			{"empty-uid", makeTag(snapTestNS, "s-other", "", "src", "tmpl-uid-1", snapCompleted, "gs://b/empty"), nil, codes.Internal},
+			{"promoted", pubOther, nil, codes.FailedPrecondition},
+		} {
+			var calls atomic.Int32
+			h.hook.onGetTag = func(gctx context.Context, req *ateapipb.GetTagRequest) (*ateapipb.Tag, error) {
+				if calls.Add(1) == 1 {
+					return raw.GetTag(gctx, req)
+				}
+				return tc.tag, tc.err
+			}
+			if _, err := h.srv.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+				Id: "s-other", TimeToLive: durationpb.New(time.Hour),
+			}); status.Code(err) != tc.want {
+				bt.Errorf("s-other reread %s = %v, want %v", tc.name, err, tc.want)
+			}
+			if cm := trackerCM(h.kube, otherName); cm == nil || cm.Data["uid"] != "uid-old" {
+				bt.Errorf("s-other reread %s replaced uid-old: %+v", tc.name, cm)
+			}
+		}
+		h.hook.onGetTag = nil
+
+		getsBefore = h.ctrl.TagGets()
+		setOther, err := h.srv.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+			Id: "s-other", TimeToLive: durationpb.New(time.Hour),
+		})
+		if err != nil || setOther.GetSnapshot().GetExpireTime() == nil || len(setOther.GetSnapshot().GetLabels()) != 0 {
+			bt.Fatalf("set s-other = (%v, %v)", setOther, err)
+		}
+		if got := h.ctrl.TagGets() - getsBefore; got != 2 {
+			bt.Errorf("set s-other GetTag calls = %d, want 2", got)
+		}
+		if cm := trackerCM(h.kube, otherName); cm == nil || cm.UID == oldCM.UID ||
+			cm.Data["uid"] != otherUID || cm.Data["extra"] != "" || cm.Data["labels"] != "" ||
+			cm.Labels[snapstore.LabelDeadline] != snapstore.DeadlineSet {
+			bt.Errorf("set s-other did not Replace cleanly: oldUID=%s cm=%+v", oldCM.UID, cm)
+		}
+
+		// 10. Post-Read missing-object Put error and ExistsError, plus pinning
+		// the tag UID from try 0 across retries (with and without uid-2 CM).
+		hb, hm := newBoundedSnapHarness(bt)
+		baseB := hm.ConfigMapInterface
+		createSrcEnv(bt, hb.srv, snapTestNS, "src")
+
+		for _, tc := range []struct {
+			id      string
+			exists  bool
+			wantErr codes.Code
+		}{
+			{"post-read-err", false, codes.Unavailable},
+			{"post-read-exists", true, codes.OK},
+		} {
+			if _, err := hb.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+				Id: tc.id, SourceEnvironmentId: "src", TimeToLive: durationpb.New(time.Minute),
+			}); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+			tagUID := hb.ctrl.Tag(snapTestNS, tc.id).GetMetadata().GetUid()
+			var updCalls atomic.Int32
+			hm.onUpdate = func(uctx context.Context, cm *corev1.ConfigMap, opts metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+				if updCalls.Add(1) == 1 {
+					if err := baseB.Delete(uctx, cm.Name, metav1.DeleteOptions{}); err != nil {
+						return nil, err
+					}
+					return nil, makeConflictErr(cm.Name)
+				}
+				return baseB.Update(uctx, cm, opts)
+			}
+			hm.onCreate = func(cctx context.Context, cm *corev1.ConfigMap, opts metav1.CreateOptions) (*corev1.ConfigMap, error) {
+				if !tc.exists {
+					return nil, errors.New("put down")
+				}
+				if _, err := baseB.Create(cctx, &corev1.ConfigMap{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: cm.Name, Namespace: snapTestNS,
+						Labels: map[string]string{snapstore.LabelAtespace: snapTestNS, snapstore.LabelState: snapstore.StateActive},
+					},
+					Data: map[string]string{"uid": tagUID, "origin": snapstore.OriginUser, "labels": `{"race":"1"}`},
+				}, opts); err != nil {
+					return nil, err
+				}
+				return nil, apierrors.NewAlreadyExists(configMapsGVR.GroupResource(), cm.Name)
+			}
+			resp, err := hb.srv.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+				Id: tc.id, TimeToLive: durationpb.New(time.Hour),
+			})
+			if status.Code(err) != tc.wantErr {
+				bt.Fatalf("%s = %v, want %v", tc.id, err, tc.wantErr)
+			}
+			if !tc.exists && !strings.Contains(err.Error(), "was not written") {
+				bt.Errorf("%s err = %v, want 'was not written'", tc.id, err)
+			}
+			if tc.exists && (resp.GetSnapshot().GetExpireTime() == nil || !maps.Equal(resp.GetSnapshot().GetLabels(), map[string]string{"race": "1"})) {
+				bt.Errorf("%s resp = %+v, want expire_time and race=1", tc.id, resp.GetSnapshot())
+			}
+			hm.onUpdate = nil
+			hm.onCreate = nil
+		}
+
+		for _, withCM := range []bool{false, true} {
+			id := "pin-nocm"
+			tmplName := "t2-nocm"
+			if withCM {
+				id = "pin-withcm"
+				tmplName = "t2-withcm"
+			}
+			tmplUID := "uid-" + tmplName
+			uid2 := "uid-2-" + id
+			if _, err := hb.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+				Id: id, SourceEnvironmentId: "src", TimeToLive: durationpb.New(time.Hour),
+			}); err != nil {
+				bt.Fatal(err)
+			}
+			synctest.Wait()
+			var (
+				updCalls atomic.Int32
+				rv2      string
+			)
+			hm.onUpdate = func(uctx context.Context, cm *corev1.ConfigMap, opts metav1.UpdateOptions) (*corev1.ConfigMap, error) {
+				if updCalls.Add(1) == 1 {
+					seedSnapshotTemplate(hb.ctrl, snapTestNS, tmplName, tmplUID)
+					hb.ctrl.AddTag(makeTag(snapTestNS, id, uid2, "src", tmplUID, snapCompleted, "gs://b/"+uid2))
+					if err := baseB.Delete(uctx, cm.Name, metav1.DeleteOptions{}); err != nil {
+						return nil, err
+					}
+					if withCM {
+						cm2, err := baseB.Create(uctx, &corev1.ConfigMap{
+							ObjectMeta: metav1.ObjectMeta{
+								Name: cm.Name, Namespace: snapTestNS,
+								Labels: map[string]string{snapstore.LabelAtespace: snapTestNS, snapstore.LabelState: snapstore.StateActive},
+							},
+							Data: map[string]string{
+								"uid": uid2, "origin": snapstore.OriginUser,
+								"template_name": tmplName, "template_uid": tmplUID,
+								"labels": `{"owner":"v2"}`,
+							},
+						}, metav1.CreateOptions{})
+						if err != nil {
+							return nil, err
+						}
+						rv2 = cm2.ResourceVersion
+					}
+					return nil, makeConflictErr(cm.Name)
+				}
+				return baseB.Update(uctx, cm, opts)
+			}
+			if _, err := hb.srv.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+				Id: id, TimeToLive: durationpb.New(time.Second),
+			}); status.Code(err) != codes.Aborted {
+				bt.Fatalf("%s err = %v, want Aborted", id, err)
+			}
+			if updCalls.Load() != 1 {
+				bt.Errorf("%s Update calls = %d, want 1", id, updCalls.Load())
+			}
+			hm.onUpdate = nil
+			cm := trackerCM(hb.kube, snapstore.ObjectName(snapTestNS, id))
+			if !withCM {
+				if cm != nil {
+					bt.Errorf("%s wrote ConfigMap for uid-2: %+v", id, cm)
+				}
+			} else if cm == nil || cm.Data["uid"] != uid2 || cm.ResourceVersion != rv2 ||
+				cm.Data["expire_time"] != "" || cm.Data["template_name"] != tmplName || cm.Data["labels"] != `{"owner":"v2"}` {
+				bt.Errorf("%s altered uid-2 ConfigMap: rv2=%s cm=%+v", id, rv2, cm)
+			}
+			synctest.Wait()
+			got, err := hb.srv.GetSnapshot(ctx, &ateenvv1alpha.GetSnapshotRequest{Id: id})
+			if err != nil || got.GetSnapshot().GetTemplate().GetName() != tmplName || got.GetSnapshot().GetExpireTime() != nil {
+				bt.Errorf("%s GetSnapshot = (%v, %v), want template %s and nil expire_time", id, got, err, tmplName)
+			}
+		}
 		assertNoGetOrPatch(bt, h.kube)
+		assertNoGetOrPatch(bt, hb.kube)
 	})
 }
 
@@ -1351,6 +2416,9 @@ func TestSN10SnapshotDeleteStopsAfterFiveRefusals(t *testing.T) {
 		}
 		if got := strings.Count(logs.String(), "the delete sweep stops for ate-env/stuck"); got != 1 {
 			bt.Errorf("stop log count = %d, want 1; logs:\n%s", got, logs.String())
+		}
+		if !strings.Contains(logs.String(), snapstore.LabelDeadline+"="+snapstore.DeadlineFailed) {
+			bt.Errorf("stop log missing %s=%s; logs:\n%s", snapstore.LabelDeadline, snapstore.DeadlineFailed, logs.String())
 		}
 		if got := snapshotFailedTotal(bt, metrics, snapTestNS); got != 1 {
 			bt.Errorf("metric = %v, want 1", got)
@@ -1529,8 +2597,6 @@ func TestSN10SnapshotTimeToLiveRefusals(t *testing.T) {
 
 			for id, want := range map[string]codes.Code{
 				"missing": codes.NotFound,
-				"golden":  codes.FailedPrecondition,
-				"pub":     codes.FailedPrecondition,
 				"no-uid":  codes.Internal,
 				"sub-del": codes.FailedPrecondition,
 			} {
@@ -1540,6 +2606,40 @@ func TestSN10SnapshotTimeToLiveRefusals(t *testing.T) {
 					bt.Errorf("SetSnapshotTimeToLive(%s) = %v, want %v", id, err, want)
 				}
 			}
+			for id, wantSub := range map[string]string{
+				"golden": "cannot have its deadline changed",
+				"pub":    "only TAG_SCOPE_ATESPACE can have its deadline changed",
+			} {
+				for _, ttl := range []*durationpb.Duration{durationpb.New(0), durationpb.New(time.Minute)} {
+					_, err := h.srv.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+						Id: id, TimeToLive: ttl,
+					})
+					if status.Code(err) != codes.FailedPrecondition ||
+						!strings.Contains(err.Error(), wantSub) ||
+						strings.Contains(err.Error(), "deleted") {
+						bt.Errorf("SetSnapshotTimeToLive(%s, %v) = %v, want FailedPrecondition containing %q without 'deleted'", id, ttl, err, wantSub)
+					}
+				}
+			}
+
+			// ListActorTemplates failure returns the error before writing to the store.
+			if _, err := h.srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+				Id: "tmpl-err", SourceEnvironmentId: "src",
+			}); err != nil {
+				bt.Fatal(err)
+			}
+			h.hook.onListActorTemplates = func(context.Context, *ateapipb.ListActorTemplatesRequest) (*ateapipb.ListActorTemplatesResponse, error) {
+				return nil, status.Error(codes.Unavailable, "templates down")
+			}
+			if _, err := h.srv.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+				Id: "tmpl-err", TimeToLive: durationpb.New(time.Hour),
+			}); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), "templates down") {
+				bt.Errorf("SetSnapshotTimeToLive(tmpl-err) = %v, want Unavailable", err)
+			}
+			if trackerCM(h.kube, snapstore.ObjectName(snapTestNS, "tmpl-err")) != nil {
+				bt.Errorf("tmpl-err wrote a ConfigMap despite ListActorTemplates error")
+			}
+			h.hook.onListActorTemplates = nil
 
 			// 3 conflicts -> Aborted.
 			synctest.Wait()
@@ -1575,6 +2675,38 @@ func TestSN10SnapshotTimeToLiveRefusals(t *testing.T) {
 			}); status.Code(err) != codes.Canceled {
 				bt.Errorf("cancel = %v, want Canceled", err)
 			}
+			hm.onUpdate = nil
+
+			// Read timeout reports "was not read"; caller cancel stays Canceled.
+			base := hm.ConfigMapInterface
+			hm.onList = func(lctx context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error) {
+				if strings.HasPrefix(opts.FieldSelector, "metadata.name=") {
+					<-lctx.Done()
+					return nil, lctx.Err()
+				}
+				return base.List(lctx, opts)
+			}
+			start = time.Now()
+			if _, err := h.srv.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+				Id: "tmpl-err", TimeToLive: durationpb.New(0),
+			}); status.Code(err) != codes.Unavailable || time.Since(start) != 10*time.Second ||
+				!strings.Contains(err.Error(), "was not read") || strings.Contains(err.Error(), "was not written") {
+				bt.Errorf("read timeout = (%v, %v), want Unavailable 'was not read' at 10s", err, time.Since(start))
+			}
+			rcctx, cancelRead := context.WithCancel(ctx)
+			hm.onList = func(lctx context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error) {
+				if strings.HasPrefix(opts.FieldSelector, "metadata.name=") {
+					cancelRead()
+					return nil, lctx.Err()
+				}
+				return base.List(lctx, opts)
+			}
+			if _, err := h.srv.SetSnapshotTimeToLive(rcctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+				Id: "tmpl-err", TimeToLive: durationpb.New(0),
+			}); status.Code(err) != codes.Canceled {
+				bt.Errorf("read cancel = %v, want Canceled", err)
+			}
+			hm.onList = nil
 		})
 	})
 }
@@ -1641,12 +2773,23 @@ func TestSN11MaxSnapshotsPerAtespaceQuota(t *testing.T) {
 					bt.Fatalf("CreateSnapshot at 5/6 (plus golden): %v", err)
 				}
 
-				// At 6/6: GetTag AlreadyExists runs before quota.
+				// At 6/6: GetTag AlreadyExists runs before quota on named creates,
+				// and ephemeral ForkEnvironment checks source NotFound before quota.
 				listsBefore := ctrl.TagLists()
 				if _, err := srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
 					Id: "user-1", SourceEnvironmentId: "src",
 				}); status.Code(err) != codes.AlreadyExists || ctrl.TagLists() != listsBefore {
 					bt.Errorf("existing id = %v (lists delta %d), want AlreadyExists before ListTags", err, ctrl.TagLists()-listsBefore)
+				}
+				if _, err := srv.ForkEnvironment(ctx, &ateenvv1alpha.ForkEnvironmentRequest{
+					Id: "src", SnapshotId: "user-1", Ids: []string{"dup-0"},
+				}); status.Code(err) != codes.AlreadyExists || ctrl.TagLists() != listsBefore {
+					bt.Errorf("existing fork snapshot_id = %v (lists delta %d), want AlreadyExists before ListTags", err, ctrl.TagLists()-listsBefore)
+				}
+				if _, err := srv.ForkEnvironment(ctx, &ateenvv1alpha.ForkEnvironmentRequest{
+					Id: "missing", Ids: []string{"miss-0"},
+				}); status.Code(err) != codes.NotFound || ctrl.TagLists() != listsBefore {
+					bt.Errorf("ephemeral fork missing source = %v (lists delta %d), want NotFound before ListTags", err, ctrl.TagLists()-listsBefore)
 				}
 
 				// CreateSnapshot, Fork(snapshot_id), and Fork(id) all fail with

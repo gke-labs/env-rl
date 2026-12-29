@@ -248,12 +248,16 @@ class EnvironmentServiceServicer:
         source_snapshot is not blocked). With id, snapshot_id, and a positive
         snapshot_time_to_live, the server writes the deadline right after creating
         the tag and before creating copies; if that write fails, it deletes the
-        tag and returns the error (UNAVAILABLE, ABORTED, INVALID_ARGUMENT, or
-        INTERNAL when the tag has no UID or rollback fails). All or nothing: when
-        one copy fails, the server deletes the copies it created and, only when
-        this call created the tag, the tag (and any matching snapshot store record
-        once the tag is deleted), and returns the error. A pre-existing
-        source_snapshot is never deleted.
+        tag using its UID and version and returns the error (UNAVAILABLE, ABORTED,
+        NOT_FOUND when the named tag was deleted before its deadline write,
+        INVALID_ARGUMENT, or INTERNAL when the tag has no UID, rollback is skipped
+        for a non-positive version, or rollback fails or aborts without confirming
+        the tag is gone or replaced). All or nothing: when one copy fails, the
+        server deletes the copies it created and, only when this call created the
+        tag, the tag (plus any matching-UID deadline record written by this call
+        once the tag is deleted; the orphan sweep collects a record written
+        concurrently), and returns the error. A pre-existing source_snapshot is
+        never deleted.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -281,8 +285,10 @@ class EnvironmentServiceServicer:
         and version and returns the error (UNAVAILABLE on store failure or
         timeout, ABORTED after 3 store conflicts or when the tag was replaced,
         NOT_FOUND when the tag was deleted first, INVALID_ARGUMENT when
-        expire_time exceeds the valid timestamp range, or INTERNAL when the tag
-        has no UID or rollback fails). Without labels or a positive time_to_live,
+        expire_time falls outside the valid non-zero timestamp range, or INTERNAL
+        when the tag has no UID, rollback is skipped for a non-positive version,
+        or rollback fails or aborts without confirming the tag is gone or
+        replaced). Without labels or a positive time_to_live,
         it writes no store record and returns the snapshot in
         SNAPSHOT_STATUS_READY. A server that lists the feature "snapshots" serves
         this RPC, and one that predates it answers UNIMPLEMENTED.

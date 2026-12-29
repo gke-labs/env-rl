@@ -62,11 +62,13 @@ func snapshotTimeToLive(field string, d *durationpb.Duration) (time.Duration, er
 }
 
 // snapshotExpireTime adds a positive ttl to base in UTC and checks that the
-// result fits the protobuf Timestamp range (years 0001 through 9999).
+// result is non-zero and fits the protobuf Timestamp range (years 0001 through
+// 9999). A zero time (0001-01-01T00:00:00Z) means no deadline in snapstore, so
+// a positive ttl that lands on it is rejected.
 func snapshotExpireTime(field string, base time.Time, ttl time.Duration) (time.Time, error) {
 	expire := base.UTC().Add(ttl)
-	if !timestamppb.New(expire).IsValid() {
-		return time.Time{}, status.Errorf(codes.InvalidArgument, "%s produces an expire_time outside the valid timestamp range (0001-01-01 to 9999-12-31)", field)
+	if (ttl > 0 && expire.IsZero()) || !timestamppb.New(expire).IsValid() {
+		return time.Time{}, status.Errorf(codes.InvalidArgument, "%s produces an expire_time outside the valid non-zero timestamp range (after 0001-01-01T00:00:00Z through 9999-12-31T23:59:59.999999999Z)", field)
 	}
 	return expire, nil
 }
@@ -76,8 +78,14 @@ func errSnapshotDeleting(id string) error {
 }
 
 func checkMutableSnapshotTag(atespace, id string, tag *ateapipb.Tag) error {
-	if err := checkDeletableTag(atespace, id, tag); err != nil {
-		return err
+	if isGoldenTag(tag) {
+		return status.Errorf(codes.FailedPrecondition, "snapshot %q is a Substrate golden tag and cannot have its deadline changed", id)
+	}
+	if !isAtespaceScopedTag(tag) {
+		return status.Errorf(codes.FailedPrecondition, "snapshot %q has scope %s (only TAG_SCOPE_ATESPACE can have its deadline changed through ate-env-api)", id, tag.GetScope())
+	}
+	if tag.GetMetadata().GetUid() == "" {
+		return status.Errorf(codes.Internal, "snapshot %q in atespace %q has no uid", id, atespace)
 	}
 	if tag.GetMetadata().GetDeleteTime() != nil {
 		return errSnapshotDeleting(id)
@@ -133,10 +141,12 @@ func (s *Server) replaceSnapshotRecord(ctx context.Context, r, existing snapstor
 // writeSnapshotCreateRecord writes the initial SnapshotStore record for a newly
 // created tag following EM-14. Every store call is bounded by
 // storeWriteTimeout. On a same-UID ExistsError, it preserves any existing
-// deleting tombstone, refusal counters, and concurrent deadline. On a
+// deleting tombstone, refusal counters, and concurrent non-zero deadline. On a
 // different-UID or unreadable ExistsError, it re-reads GetTag and replaces
 // only while r.UID still owns the name. It returns late=true when GetTag
-// confirms r.UID is already gone or replaced, so the caller skips rollback.
+// confirms r.UID is already gone or replaced by another non-empty UID, so the
+// caller skips rollback. An empty UID from GetTag returns Internal with
+// late=false so the caller can roll back r.UID using its UID and version.
 func (s *Server) writeSnapshotCreateRecord(ctx context.Context, r snapstore.Record) (snapstore.Record, bool, error) {
 	for range storeWriteTries {
 		err := s.putSnapshotRecord(ctx, r)
@@ -175,7 +185,11 @@ func (s *Server) writeSnapshotCreateRecord(ctx context.Context, r snapstore.Reco
 			if getErr != nil {
 				return snapstore.Record{}, false, toGRPCError(getErr)
 			}
-			if cur.GetMetadata().GetUid() != r.UID {
+			liveUID := cur.GetMetadata().GetUid()
+			if liveUID == "" {
+				return snapstore.Record{}, false, status.Errorf(codes.Internal, "snapshot %q in atespace %q has no uid", r.ID, r.Atespace)
+			}
+			if liveUID != r.UID {
 				return snapstore.Record{}, true, status.Errorf(codes.Aborted, "snapshot %q changed before its record was written", r.ID)
 			}
 			written = r
@@ -196,8 +210,12 @@ func (s *Server) writeSnapshotCreateRecord(ctx context.Context, r snapstore.Reco
 // expire_time from tag.metadata.create_time when present and valid, falling
 // back to the server clock otherwise. On failure it rolls back the tag via
 // DeleteTagWithPrecondition on a detached context bounded by
-// storeWriteTimeout, skipping DeleteTag when the tag has no UID or when a
-// re-read confirmed the tag is already gone or replaced.
+// storeWriteTimeout, skipping DeleteTag when the tag has no UID, when the tag
+// has a non-positive version (returning Internal), or when a re-read confirmed
+// the tag is already gone or replaced by another non-empty UID. When rollback
+// returns Aborted, it re-reads GetTag on the rollback context and returns
+// writeErr only when the tag is gone or holds another non-empty UID; otherwise
+// it returns Internal warning that the snapshot can remain without metadata.
 func (s *Server) writeCreateSnapshotMetadata(
 	ctx context.Context,
 	op, ttlField, atespace, reqID, reqSourceID, templateName string,
@@ -253,16 +271,46 @@ func (s *Server) writeCreateSnapshotMetadata(
 		return snapstore.Record{}, writeErr
 	}
 
+	st := status.Convert(writeErr)
+	version := tag.GetMetadata().GetVersion()
+	if version <= 0 {
+		// Substrate assigns version >= 1, and DeleteOptions.version == 0 skips
+		// the version guard against concurrent finalization or promotion.
+		log.Printf("apiservice: %s %s/%s: the snapshot store record was not written (%v) and the tag has non-positive version %d; skipping rollback delete, the snapshot can remain without its requested metadata", op, atespace, id, writeErr, version)
+		return snapstore.Record{}, status.Errorf(codes.Internal,
+			"%s, and rollback delete of snapshot %q was skipped because the tag has non-positive version %d; the snapshot can remain without its requested metadata: inspect or delete it", st.Message(), id, version)
+	}
+
 	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeWriteTimeout)
 	defer cancel()
-	delErr := s.client.DeleteTagWithPrecondition(rollbackCtx, atespace, id, uid, tag.GetMetadata().GetVersion())
-	st := status.Convert(writeErr)
+	delErr := s.client.DeleteTagWithPrecondition(rollbackCtx, atespace, id, uid, version)
 	switch {
 	case delErr == nil, errors.Is(delErr, ate.ErrNotFound):
 		return snapstore.Record{}, status.Errorf(st.Code(), "%s (snapshot %q was deleted)", st.Message(), id)
 	case status.Code(delErr) == codes.Aborted:
-		log.Printf("apiservice: %s %s/%s: the snapshot store record was not written (%v) and rollback delete aborted (%v)", op, atespace, id, writeErr, delErr)
-		return snapstore.Record{}, writeErr
+		cur, getErr := s.client.GetTag(rollbackCtx, atespace, id)
+		if errors.Is(getErr, ate.ErrNotFound) {
+			log.Printf("apiservice: %s %s/%s: the snapshot store record was not written (%v) and rollback delete aborted (%v); the tag is already gone", op, atespace, id, writeErr, delErr)
+			return snapstore.Record{}, writeErr
+		}
+		if getErr == nil {
+			liveUID := cur.GetMetadata().GetUid()
+			if liveUID != "" && liveUID != uid {
+				log.Printf("apiservice: %s %s/%s: the snapshot store record was not written (%v) and rollback delete aborted (%v); the tag was replaced by uid %s", op, atespace, id, writeErr, delErr, liveUID)
+				return snapstore.Record{}, writeErr
+			}
+			if liveUID == "" {
+				log.Printf("apiservice: %s %s/%s: the snapshot store record was not written (%v), rollback delete aborted (%v), and re-reading the tag returned no uid; the snapshot can remain without its requested metadata", op, atespace, id, writeErr, delErr)
+				return snapstore.Record{}, status.Errorf(codes.Internal,
+					"%s, and deleting snapshot %q aborted (%v) while re-reading the tag returned no uid; the snapshot can remain without its requested metadata: inspect or delete it", st.Message(), id, delErr)
+			}
+			log.Printf("apiservice: %s %s/%s: the snapshot store record was not written (%v) and rollback delete aborted (%v) while tag uid %s still exists; the snapshot can remain without its requested metadata", op, atespace, id, writeErr, delErr, uid)
+			return snapstore.Record{}, status.Errorf(codes.Internal,
+				"%s, and deleting snapshot %q aborted (%v); the snapshot can remain without its requested metadata: inspect or delete it", st.Message(), id, delErr)
+		}
+		log.Printf("apiservice: %s %s/%s: the snapshot store record was not written (%v), rollback delete aborted (%v), and re-reading the tag failed (%v); the snapshot can remain without its requested metadata", op, atespace, id, writeErr, delErr, getErr)
+		return snapstore.Record{}, status.Errorf(codes.Internal,
+			"%s, and deleting snapshot %q aborted (%v; re-read failed: %v); the snapshot can remain without its requested metadata: inspect or delete it", st.Message(), id, delErr, getErr)
 	default:
 		log.Printf("apiservice: %s %s/%s: the snapshot store record was not written (%v) and deleting the tag failed (%v); the snapshot stays without its requested metadata", op, atespace, id, writeErr, delErr)
 		return snapstore.Record{}, status.Errorf(codes.Internal,
@@ -403,13 +451,17 @@ func (s *Server) listSnapshotsByLabels(
 	return resp, nil
 }
 
-// SetSnapshotTimeToLive sets a snapshot's deadline to the server clock plus
-// time_to_live, or clears the deadline when time_to_live is unset or zero
-// (SN-10, EM-10, EM-14). It refuses golden tags, tags outside
-// TAG_SCOPE_ATESPACE, and snapshots that are already deleting or failed
-// (DeleteSnapshot resets a failed deferred delete). Clearing keeps an existing
-// ConfigMap and its labels, and writes no ConfigMap when the API server holds
-// no matching-UID record. Any decision that writes nothing reads from the
+// SetSnapshotTimeToLive sets a snapshot's deadline to the server clock
+// (stamped before GetTag, ListActorTemplates, and retries) plus time_to_live,
+// or clears the deadline when time_to_live is unset or zero (SN-10, EM-10,
+// EM-14). It pins the tag UID from the first read across retries. It refuses
+// golden tags, tags outside TAG_SCOPE_ATESPACE, and snapshots with
+// delete_time set or a readable deleting or failed store record
+// (DeleteSnapshot resets a failed deferred delete). An unreadable store record
+// is kept on clear and replaced with an active record on a positive TTL,
+// matching SetEnvironmentTimeToLive. Clearing keeps an existing ConfigMap and
+// its labels, and writes no ConfigMap when the API server holds no
+// matching-UID record. Any decision that writes nothing reads from the
 // Kubernetes API server so a stale informer cannot hide a deadline or a
 // deleting tombstone. Every store read and write is bounded by
 // storeWriteTimeout.
@@ -417,7 +469,8 @@ func (s *Server) listSnapshotsByLabels(
 // Errors: InvalidArgument for an empty or non-DNS-label id or atespace, or an
 // invalid, negative, or out-of-range time_to_live. FailedPrecondition when
 // SnapshotStore is nil, or when the snapshot is golden, outside
-// TAG_SCOPE_ATESPACE, or deleting. NotFound when the snapshot does not exist
+// TAG_SCOPE_ATESPACE, or deleting or failed (with delete_time set or a
+// readable store record). NotFound when the snapshot does not exist
 // or is deleted before its record is written. Aborted when the tag changed
 // concurrently or the store record changed on each of 3 tries. Unavailable
 // when a store read or write fails or times out. Internal when Substrate
@@ -448,6 +501,7 @@ func (s *Server) SetSnapshotTimeToLive(ctx context.Context, req *ateenvv1alpha.S
 	}
 
 	var (
+		firstUID        string
 		templates       []*ateapipb.ActorTemplate
 		listedTemplates bool
 	)
@@ -462,8 +516,15 @@ func (s *Server) SetSnapshotTimeToLive(ctx context.Context, req *ateenvv1alpha.S
 		if err != nil {
 			return nil, toGRPCError(err)
 		}
+		uid := tag.GetMetadata().GetUid()
+		if try > 0 && uid != "" && uid != firstUID {
+			return nil, status.Errorf(codes.Aborted, "snapshot %q changed before its record was written", req.GetId())
+		}
 		if err := checkMutableSnapshotTag(atespace, req.GetId(), tag); err != nil {
 			return nil, err
+		}
+		if try == 0 {
+			firstUID = uid
 		}
 		tmplUID := tag.GetStatus().GetActorTemplateUid()
 		if tmplUID != "" && !listedTemplates {
@@ -476,7 +537,6 @@ func (s *Server) SetSnapshotTimeToLive(ctx context.Context, req *ateenvv1alpha.S
 			listedTemplates = true
 		}
 		tmpl := findTemplateByUID(templates, tmplUID)
-		uid := tag.GetMetadata().GetUid()
 		desired := snapstore.Record{
 			Atespace:     atespace,
 			ID:           req.GetId(),
@@ -517,7 +577,7 @@ func (s *Server) SetSnapshotTimeToLive(ctx context.Context, req *ateenvv1alpha.S
 		if !fromAPI && !trustedUpdate {
 			existing, found, err = s.readSnapshotRecord(ctx, atespace, req.GetId())
 			if err != nil {
-				return nil, snapshotStoreWriteErr(ctx, req.GetId(), err)
+				return nil, snapshotStoreReadErr(ctx, req.GetId(), err)
 			}
 			if !found {
 				if expire.IsZero() {
@@ -578,7 +638,7 @@ func (s *Server) applyExistingSnapshotTTL(ctx context.Context, desired, existing
 		if getErr != nil {
 			return snapstore.Record{}, false, toGRPCError(getErr)
 		}
-		if cur.GetMetadata().GetUid() != desired.UID {
+		if liveUID := cur.GetMetadata().GetUid(); liveUID != "" && liveUID != desired.UID {
 			return snapstore.Record{}, false, status.Errorf(codes.Aborted, "snapshot %q changed before its record was written", desired.ID)
 		}
 		if err := checkMutableSnapshotTag(desired.Atespace, desired.ID, cur); err != nil {

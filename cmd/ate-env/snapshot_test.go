@@ -1506,7 +1506,9 @@ func TestSN17SnapshotPolicyCommands(t *testing.T) {
 		{"ttl negative shorthand", []string{"snapshot", "ttl", "s1", "-5s"}, "unknown shorthand flag"},
 		{"fork snapshot-ttl without snapshot-id", []string{"fork", "src", "--snapshot-ttl", "1h"}, "--snapshot-ttl requires --snapshot-id"},
 		{"fork snapshot-ttl zero without snapshot-id", []string{"fork", "src", "--snapshot-ttl", "0s"}, "--snapshot-ttl requires --snapshot-id"},
+		{"fork snapshot-ttl bare zero without snapshot-id", []string{"fork", "src", "--snapshot-ttl", "0"}, "--snapshot-ttl requires --snapshot-id"},
 		{"fork snapshot-ttl with from-snapshot", []string{"fork", "--from-snapshot", "s1", "--snapshot-ttl", "1h"}, "--from-snapshot and --snapshot-ttl cannot be used together"},
+		{"fork snapshot-ttl zero with from-snapshot", []string{"fork", "--from-snapshot", "s1", "--snapshot-ttl", "0"}, "--from-snapshot and --snapshot-ttl cannot be used together"},
 		{"fork snapshot-ttl negative", []string{"fork", "src", "--snapshot-id", "s1", "--snapshot-ttl=-1s"}, "--snapshot-ttl must not be negative"},
 	} {
 		t.Run("invalid/"+tc.name, func(t *testing.T) {
@@ -1546,12 +1548,23 @@ func TestSN17SnapshotPolicyCommands(t *testing.T) {
 	if req := off.lastCall().req.(*ateenvv1alpha.ForkEnvironmentRequest); req.SnapshotTimeToLive != nil {
 		t.Errorf("legacy fork sent snapshot_time_to_live: %+v", req)
 	}
-	// Explicit --ttl 0 and --snapshot-ttl 0 send the field and succeed with store off.
-	if _, err := runCLI(t, "snapshot", "create", "zero-snap", "--from", "src", "--ttl", "0s", "--api", off.addr); err != nil {
-		t.Fatalf("snapshot create --ttl 0s (store off): %v", err)
-	}
-	if req := off.lastCall().req.(*ateenvv1alpha.CreateSnapshotRequest); req.TimeToLive == nil || req.TimeToLive.AsDuration() != 0 {
-		t.Errorf("snapshot create --ttl 0s req.TimeToLive = %v, want 0s", req.TimeToLive)
+	// Explicit --ttl 0 and --snapshot-ttl 0 omit the wire field for older servers
+	// and succeed with the store off.
+	for i, zero := range []string{"0", "0s"} {
+		snapID := fmt.Sprintf("zero-snap-%d", i)
+		if _, err := runCLI(t, "snapshot", "create", snapID, "--from", "src", "--ttl", zero, "--api", off.addr); err != nil {
+			t.Fatalf("snapshot create --ttl %s (store off): %v", zero, err)
+		}
+		if req := off.lastCall().req.(*ateenvv1alpha.CreateSnapshotRequest); req.TimeToLive != nil {
+			t.Errorf("snapshot create --ttl %s req.TimeToLive = %v, want nil", zero, req.TimeToLive)
+		}
+		forkID := fmt.Sprintf("zero-fork-%d", i)
+		if _, err := runCLI(t, "fork", "src", "--snapshot-id", forkID, "--snapshot-ttl", zero, "--prefix", fmt.Sprintf("zf%d", i), "--api", off.addr); err != nil {
+			t.Fatalf("fork --snapshot-ttl %s (store off): %v", zero, err)
+		}
+		if req := off.lastCall().req.(*ateenvv1alpha.ForkEnvironmentRequest); req.SnapshotTimeToLive != nil {
+			t.Errorf("fork --snapshot-ttl %s req.SnapshotTimeToLive = %v, want nil", zero, req.SnapshotTimeToLive)
+		}
 	}
 	// Positive TTL, labels, label-selector, and snapshot ttl fail with FailedPrecondition when store is off.
 	for _, args := range [][]string{

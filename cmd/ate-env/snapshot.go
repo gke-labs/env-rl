@@ -98,8 +98,7 @@ func newSnapshotCreateCommand(endpoint, atespace *string, auth *authFlags) *cobr
 			if from == "" {
 				return errors.New("--from must not be empty")
 			}
-			ttlSet := cmd.Flags().Changed("ttl")
-			if ttlSet && ttl < 0 {
+			if ttl < 0 {
 				return fmt.Errorf("--ttl must not be negative, got %s", ttl)
 			}
 			labels, err := parseLabelSelector("--label", rawLabels)
@@ -120,7 +119,7 @@ func newSnapshotCreateCommand(endpoint, atespace *string, auth *authFlags) *cobr
 				Atespace:            *atespace,
 				SourceEnvironmentId: from,
 			}
-			if ttlSet {
+			if ttl > 0 {
 				req.TimeToLive = durationpb.New(ttl)
 			}
 			if len(labels) > 0 {
@@ -288,11 +287,13 @@ func newSnapshotDeleteCommand(endpoint, atespace *string, auth *authFlags) *cobr
 	cmd := &cobra.Command{
 		Use:   "delete <id>",
 		Short: "Delete a snapshot",
-		Long: "Delete a snapshot in the atespace. Without --force, the server refuses the delete\n" +
-			"while any environment in the atespace still borrows the snapshot. With --force, the\n" +
-			"server skips the borrower check and deletes the tag directly, making any borrowing\n" +
-			"environment unrecoverable. Substrate golden tags and tags outside TAG_SCOPE_ATESPACE\n" +
-			"stay refused even with --force.",
+		Long: "Delete a snapshot in the atespace. Without --force, a server with the snapshot store\n" +
+			"off refuses the delete while any environment in the atespace still borrows the snapshot.\n" +
+			"With the snapshot store on (--environment-store=configmaps), the server marks the snapshot\n" +
+			"deleting and removes it after a 60 s grace window once no environment borrows it. With\n" +
+			"--force, the server skips the borrower check and deletes the tag directly, making any\n" +
+			"borrowing environment unrecoverable. Substrate golden tags and tags outside\n" +
+			"TAG_SCOPE_ATESPACE stay refused even with --force.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if args[0] == "" {

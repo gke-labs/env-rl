@@ -48,17 +48,19 @@ With feature `snapshot_policy` (`--environment-store=configmaps`), `snapshot cre
 repeatable `--label-selector key=value` (for both single-page and auto-paged reads), and
 `snapshot ttl <id> <duration>` sets or clears (`0` or `0s`) a snapshot's deadline. `--label` and
 `--label-selector` keep commas, empty values, and `=` inside values, and reject missing `=`, empty
-keys, and duplicate keys before dialing. Unset policy flags send no new wire fields. `snapshot list`
-hides internal
-`fork-*` tags unless `--include-internal` is set, follows `next_page_token` across every page by
-default (1000 tags per page, including pages left empty by filtering), and reads one page when
+keys, and duplicate keys before dialing. Unset policy flags and explicit zero `--ttl` or
+`--snapshot-ttl` send no new wire fields (invalid `--snapshot-ttl 0` combinations stay rejected
+before dialing). `snapshot list` hides internal `fork-*` tags unless `--include-internal` is set,
+follows `next_page_token` across every page by default (1000 tags per page, including pages left
+empty by filtering), and reads one page when
 `--page-size` or `--page-token` is set (printing `next page token: <token>` in text mode when more
 tags remain, or `next_page_token` in `--json`). `snapshot delete` accepts `--force` to skip the
 borrower check, which makes any borrowing environment unrecoverable. Substrate golden tags and tags
 outside `TAG_SCOPE_ATESPACE` stay refused even with `--force`.
 `ate-env create <id> --from-snapshot` refuses `--template`, `--template-atespace`, `--rootfs-image`,
 and an empty value before dialing. `ate-env fork` takes either `<id>` (with optional
-`--snapshot-id`, and optional `--snapshot-ttl` when `--snapshot-id` is set) or `--from-snapshot`, prints one copy ID per line by default, and prints one JSON
+`--snapshot-id`, and optional `--snapshot-ttl` when `--snapshot-id` is set) or `--from-snapshot`,
+prints one copy ID per line by default, and prints one JSON
 object with `ids` and `source_tag` under `--json`. With `--from-snapshot`, copies get the server
 default egress policy or deny all egress, unlike `fork <id>`, which copies the source's egress
 policy rules. A cut-off `--snapshot-id` create (like a cut-off `snapshot create`) returns an error

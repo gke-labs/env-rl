@@ -390,7 +390,9 @@ func (p *forkPrep) release(ctx context.Context, s *Server, keepTag, recordTag, f
 // fails or times out, or when source_snapshot is set and SnapshotStore has not
 // synced, holds an unreadable record for the snapshot, or holds a deleting
 // record while the tag has no UID. Internal when snapshot_time_to_live is
-// positive and the new tag has no UID or rollback deletion fails.
+// positive and the tag (or a conflict re-read) has no UID, rollback is skipped
+// for a non-positive version, or rollback deletion fails or aborts without
+// confirming the tag is gone or replaced.
 // ResourceExhausted when too many concurrent calls wait on the same source, or
 // when MaxSnapshotsPerAtespace is positive and a tag-creating fork finds the
 // atespace at or above the limit (SN-11).

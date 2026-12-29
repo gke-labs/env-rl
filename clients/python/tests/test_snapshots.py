@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 
 import grpc
 import pytest
+from google.protobuf.duration_pb2 import Duration
 
 import ate_env_rl
 from ate_env_rl import (
@@ -429,8 +430,10 @@ async def test_sn17_python_client_snapshot_labels_and_ttl(fake_stack):
     fakes.environments.environment_store = True
     assert "snapshot_policy" in (await client.server_info()).features
 
-    # Client-side validation rejects bool, NaN, inf, sub-microsecond, and bad timeout before RPC.
+    # Client-side validation rejects bool, NaN, inf, overflow, magnitudes below
+    # 1 microsecond, and bad timeout before any RPC.
     before_calls = len(fakes.environments.snapshot_deadlines)
+    fakes.environments.last_fork_request = None
     for bad_bool in (True, False):
         with pytest.raises(TypeError):
             await client.create_snapshot("b", "src", atespace="team-a", time_to_live=bad_bool)
@@ -440,7 +443,19 @@ async def test_sn17_python_client_snapshot_labels_and_ttl(fake_stack):
             await client.fork(
                 "src", 1, atespace="team-a", snapshot_id="b", snapshot_time_to_live=bad_bool
             )
-    for bad_val in (float("nan"), float("inf"), float("-inf"), 1e-7, -1e-7):
+    for bad_val in (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        1e-7,
+        -1e-7,
+        0.6e-6,
+        -0.6e-6,
+        0.999e-6,
+        -0.999e-6,
+        1e20,
+        10**30,
+    ):
         with pytest.raises(ValueError):
             await client.create_snapshot("b", "src", atespace="team-a", time_to_live=bad_val)
         with pytest.raises(ValueError):
@@ -452,6 +467,23 @@ async def test_sn17_python_client_snapshot_labels_and_ttl(fake_stack):
     with pytest.raises(ValueError):
         await client.set_snapshot_time_to_live("plain", 60, atespace="team-a", timeout=-1)
     assert len(fakes.environments.snapshot_deadlines) == before_calls
+    assert fakes.environments.last_fork_request is None
+
+    # Exact 1 microsecond succeeds; -1 microsecond reaches the server.
+    one_us = await client.create_snapshot("one-us", "src", atespace="team-a", time_to_live=1e-6)
+    assert one_us.create_time is not None and one_us.expire_time is not None
+    assert one_us.expire_time - one_us.create_time == timedelta(microseconds=1)
+    assert fakes.environments.last_create_snapshot_request.time_to_live.nanos == 1000
+    await client.set_snapshot_time_to_live("one-us", 1e-6, atespace="team-a")
+    assert fakes.environments.last_set_snapshot_ttl_request.time_to_live.nanos == 1000
+    with pytest.raises(InvalidArgumentError):
+        await client.create_snapshot("neg-us", "src", atespace="team-a", time_to_live=-1e-6)
+    with pytest.raises(InvalidArgumentError):
+        await client.set_snapshot_time_to_live("one-us", -1e-6, atespace="team-a")
+    with pytest.raises(InvalidArgumentError):
+        await client.fork(
+            "src", 1, atespace="team-a", snapshot_id="neg-us", snapshot_time_to_live=-1e-6
+        )
 
     # Negative durations and invalid fork combinations reach the server as InvalidArgumentError.
     with pytest.raises(InvalidArgumentError):
@@ -471,6 +503,53 @@ async def test_sn17_python_client_snapshot_labels_and_ttl(fake_stack):
         with pytest.raises(InvalidArgumentError):
             await client.fork("src", 1, atespace="team-a", snapshot_time_to_live=ttl)
         assert fakes.environments.last_fork_request.HasField("snapshot_time_to_live")
+        with pytest.raises(InvalidArgumentError):
+            await client.fork(
+                count=1,
+                atespace="team-a",
+                source_snapshot="plain",
+                snapshot_id="both",
+                snapshot_time_to_live=ttl,
+            )
+        assert fakes.environments.last_fork_request.HasField("snapshot_time_to_live")
+
+    # Raw gRPC Duration checks on the fake: invalid nanos/signs and sub-microsecond preservation.
+    for bad_dur in (
+        Duration(seconds=0, nanos=1_000_000_000),
+        Duration(seconds=0, nanos=-1_000_000_000),
+        Duration(seconds=1, nanos=-1),
+        Duration(seconds=-1, nanos=1),
+    ):
+        with pytest.raises(grpc.RpcError) as raw_exc:
+            await client._environments.CreateSnapshot(
+                env_pb2.CreateSnapshotRequest(
+                    id="raw-bad",
+                    atespace="team-a",
+                    source_environment_id="src",
+                    time_to_live=bad_dur,
+                )
+            )
+        assert raw_exc.value.code() is grpc.StatusCode.INVALID_ARGUMENT
+    raw_500 = await client._environments.CreateSnapshot(
+        env_pb2.CreateSnapshotRequest(
+            id="raw-500ns",
+            atespace="team-a",
+            source_environment_id="src",
+            time_to_live=Duration(seconds=0, nanos=500),
+        )
+    )
+    assert raw_500.snapshot.HasField("expire_time")
+    assert (
+        raw_500.snapshot.expire_time.ToNanoseconds()
+        - raw_500.snapshot.create_time.ToNanoseconds()
+        == 500
+    )
+    raw_set = await client._environments.SetSnapshotTimeToLive(
+        env_pb2.SetSnapshotTimeToLiveRequest(
+            id="raw-500ns", atespace="team-a", time_to_live=Duration(seconds=0, nanos=500)
+        )
+    )
+    assert raw_set.snapshot.HasField("expire_time")
 
     # Create with labels and TTL via Client.create_snapshot and Env.snapshot.
     snap_b = await client.create_snapshot(
@@ -504,18 +583,27 @@ async def test_sn17_python_client_snapshot_labels_and_ttl(fake_stack):
         id="pub-1", atespace="team-a", labels={"run": "r1"}
     )
     fakes.environments.published_snapshots.add(("team-a", "pub-1"))
+    fakes.environments.snapshots[("team-a", "golden-1")] = env_pb2.Snapshot(
+        id="golden-1", atespace="team-a", labels={"run": "r1"}
+    )
     fakes.environments.golden_snapshots.add(("team-a", "golden-1"))
 
     p1 = await client.list_snapshots(
         atespace="team-a", label_selector={"run": "r1"}, page_size=1
     )
-    # fork-labeled is skipped before slicing; pub-1 is taken and omitted.
+    # fork-labeled is skipped before slicing; golden-1 and pub-1 are taken and omitted.
     assert [s.id for s in p1.snapshots] == []
-    assert p1.next_page_token == "pub-1"
+    assert p1.next_page_token == "golden-1"
     assert dict(fakes.environments.last_list_snapshots_request.label_selector) == {"run": "r1"}
 
+    p2 = await client.list_snapshots(
+        atespace="team-a", label_selector={"run": "r1"}, page_size=1, page_token=p1.next_page_token
+    )
+    assert [s.id for s in p2.snapshots] == []
+    assert p2.next_page_token == "pub-1"
+
     seen: list[str] = []
-    token = p1.next_page_token
+    token = p2.next_page_token
     while token:
         p = await client.list_snapshots(
             atespace="team-a", label_selector={"run": "r1"}, page_size=1, page_token=token
@@ -582,9 +670,9 @@ async def test_sn17_python_client_snapshot_labels_and_ttl(fake_stack):
     # Error mapping: missing, golden, published, deleting, and UNIMPLEMENTED.
     with pytest.raises(NotFoundError):
         await client.set_snapshot_time_to_live("missing", 60, atespace="team-a")
-    with pytest.raises(FailedPreconditionError):
+    with pytest.raises(FailedPreconditionError, match="deadline"):
         await client.set_snapshot_time_to_live("golden-1", 60, atespace="team-a")
-    with pytest.raises(FailedPreconditionError):
+    with pytest.raises(FailedPreconditionError, match="deadline"):
         await client.set_snapshot_time_to_live("pub-1", 60, atespace="team-a")
     fakes.environments.snapshots[("team-a", "snap-b")].status = env_pb2.SNAPSHOT_STATUS_DELETING
     with pytest.raises(FailedPreconditionError):

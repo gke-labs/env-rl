@@ -72,7 +72,9 @@ const maxSnapshotBorrowersInError = 16
 // was deleted before its record was written. Aborted after 3 store conflicts
 // or when the new tag was replaced before its record was written. Unavailable
 // when the store write fails or times out. Internal when metadata is requested
-// and the new tag has no UID or rollback deletion fails. Other control plane
+// and the tag (or a conflict re-read) has no UID, rollback is skipped for a
+// non-positive version, or rollback deletion fails or aborts without
+// confirming the tag is gone or replaced. Other control plane
 // failures are mapped by toGRPCError.
 func (s *Server) CreateSnapshot(ctx context.Context, req *ateenvv1alpha.CreateSnapshotRequest) (*ateenvv1alpha.CreateSnapshotResponse, error) {
 	atespace, spaceErr := resolveSnapshotAtespace(req.GetAtespace())

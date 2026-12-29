@@ -701,10 +701,18 @@ type ForkResult struct {
 // or nothing: on an error the server deletes the copies it made and, only when
 // the call created the tag, the tag (a delete that fails is logged by the
 // server and leaves that copy; a pre-existing req.SourceSnapshot is never
-// deleted). Check ServerInfo's features for "fork_environment" first, for
-// "snapshots" before setting req.SourceSnapshot or req.SnapshotId, and for
-// "snapshot_policy" before setting req.SnapshotTimeToLive (which requires
-// req.SnapshotId and is rejected with req.SourceSnapshot). Use
+// deleted). A tag-creating fork (with req.Id) returns codes.ResourceExhausted
+// when the atespace is at or above -max-snapshots-per-atespace. A positive
+// req.SnapshotTimeToLive wraps ErrFailedPrecondition when the snapshot store
+// is off, wraps ErrNotFound when the named tag is deleted before its deadline
+// write, returns codes.Unavailable on a store write failure or timeout,
+// returns codes.Aborted after 3 store conflicts or concurrent tag replacement,
+// and returns codes.Internal when the tag lacks a UID, rollback is skipped for
+// a non-positive version, or rollback fails or aborts without confirming the
+// tag is gone or replaced. Check ServerInfo's features for "fork_environment"
+// first, for "snapshots" before setting req.SourceSnapshot or req.SnapshotId,
+// and for "snapshot_policy" before setting req.SnapshotTimeToLive (which
+// requires req.SnapshotId and is rejected with req.SourceSnapshot). Use
 // ForkWithSnapshot to also receive the tag name.
 func (c *Client) Fork(ctx context.Context, req *ateenvv1alpha.ForkEnvironmentRequest) ([]*Env, error) {
 	res, err := c.fork(ctx, c.pick(), req)
@@ -720,7 +728,8 @@ func (c *Client) Fork(ctx context.Context, req *ateenvv1alpha.ForkEnvironmentReq
 // SNAPSHOT_STATUS_DELETING once all coalesced fork callers finish, so passing
 // it as SourceSnapshot fails with ErrFailedPrecondition. Set
 // req.SnapshotTimeToLive alongside req.SnapshotId to give a new named snapshot
-// a deadline (requires "snapshot_policy" when positive).
+// a deadline (requires "snapshot_policy" when positive). It returns the same
+// errors as Fork, including codes.ResourceExhausted and deadline-write errors.
 func (c *Client) ForkWithSnapshot(ctx context.Context, req *ateenvv1alpha.ForkEnvironmentRequest) (*ForkResult, error) {
 	return c.fork(ctx, c.pick(), req)
 }
@@ -753,11 +762,16 @@ func (c *Client) fork(ctx context.Context, cn *conn, req *ateenvv1alpha.ForkEnvi
 // and invalid, negative, or out-of-range req.TimeToLive wrap
 // ErrInvalidArgument, an existing name returns codes.AlreadyExists, an
 // atespace at or above -max-snapshots-per-atespace returns
-// codes.ResourceExhausted, and a missing source wraps ErrNotFound. A positive
-// req.TimeToLive or non-empty req.Labels requires "snapshot_policy" in
-// ServerInfo's features (ErrFailedPrecondition when the snapshot store is
-// off). Check ServerInfo's features for "snapshots" first; a server that
-// predates the RPC returns codes.Unimplemented.
+// codes.ResourceExhausted, and a missing source (or a new tag deleted before
+// its metadata write) wraps ErrNotFound. A positive req.TimeToLive or
+// non-empty req.Labels requires "snapshot_policy" in ServerInfo's features
+// (ErrFailedPrecondition when the snapshot store is off). Metadata writes
+// return codes.Unavailable on a store failure or timeout, codes.Aborted after
+// 3 store conflicts or concurrent tag replacement, and codes.Internal when the
+// tag lacks a UID, rollback is skipped for a non-positive version, or rollback
+// fails or aborts without confirming the tag is gone or replaced. Check
+// ServerInfo's features for "snapshots" first; a server that predates the RPC
+// returns codes.Unimplemented.
 func (c *Client) CreateSnapshot(ctx context.Context, req *ateenvv1alpha.CreateSnapshotRequest) (_ *ateenvv1alpha.Snapshot, err error) {
 	if req == nil {
 		req = &ateenvv1alpha.CreateSnapshotRequest{}
@@ -853,10 +867,11 @@ func (c *Client) DeleteSnapshot(ctx context.Context, req *ateenvv1alpha.DeleteSn
 // ErrInvalidArgument, and a missing snapshot wraps ErrNotFound. A server
 // without the snapshot store (check ServerInfo's features for
 // "snapshot_policy"), a golden tag, a tag outside TAG_SCOPE_ATESPACE, or a
-// snapshot that is already deleting wraps ErrFailedPrecondition. Concurrent
-// tag or store-record changes return codes.Aborted, and store read or write
-// failures return codes.Unavailable. A server that predates the RPC returns
-// codes.Unimplemented.
+// snapshot that is already deleting or failed (including a failed deferred
+// delete, which DeleteSnapshot resets) wraps ErrFailedPrecondition. Concurrent
+// tag or store-record changes return codes.Aborted, store read or write
+// failures return codes.Unavailable, and a tag with no UID returns
+// codes.Internal. A server that predates the RPC returns codes.Unimplemented.
 func (c *Client) SetSnapshotTimeToLive(ctx context.Context, req *ateenvv1alpha.SetSnapshotTimeToLiveRequest) (_ *ateenvv1alpha.Snapshot, err error) {
 	if req == nil {
 		req = &ateenvv1alpha.SetSnapshotTimeToLiveRequest{}

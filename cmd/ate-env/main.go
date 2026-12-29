@@ -587,7 +587,7 @@ func newForkCommand() *cobra.Command {
 				SourceSnapshot: fromSnapshot,
 				SnapshotId:     snapshotID,
 			}
-			if snapshotTTLSet {
+			if snapshotTTL > 0 {
 				req.SnapshotTimeToLive = durationpb.New(snapshotTTL)
 			}
 			res, err := client.ForkWithSnapshot(cmd.Context(), req)

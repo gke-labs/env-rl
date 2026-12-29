@@ -89,6 +89,13 @@ func errSnapshotStoreUnsynced() error {
 	return status.Error(codes.Unavailable, "snapshot store has not synced yet")
 }
 
+func snapshotStoreReadErr(ctx context.Context, id string, err error) error {
+	if cerr := callerContextErr(ctx); cerr != nil {
+		return cerr
+	}
+	return status.Errorf(codes.Unavailable, "the snapshot store record of %q was not read: %v", id, err)
+}
+
 func snapshotStoreWriteErr(ctx context.Context, id string, err error) error {
 	if cerr := callerContextErr(ctx); cerr != nil {
 		return cerr
@@ -602,13 +609,17 @@ func (s *Server) readDueSnapshotRecord(ctx context.Context, atespace, id string,
 // actors (SN-7, SN-16). It returns the number of Substrate tags deleted and
 // any errors joined. Without SnapshotStore it does nothing.
 //
-// Expired active records are shuffled and processed with up to
-// snapshotSweepWorkers workers, re-reading each ConfigMap from the API server
-// (EM-F, 5 s cap) and updating it to deleting with a fresh wall-clock
-// DeletingSince (10 s cap, preserving labels and expire_time). When ctx has a
-// deadline and due-deleting records also exist, expiry gets half of the
-// remaining time so an expiry backlog cannot starve deferred deletes. When no
-// due-deleting records exist, SweepSnapshots calls ListActors zero times.
+// Expired active records are shuffled per atespace, rotated across ticks, and
+// interleaved across atespaces with up to snapshotSweepWorkers workers. Each
+// worker re-reads the ConfigMap from the API server (EM-F, 5 s cap) and updates
+// it to deleting with DeletingSince set to the later of now and the wall clock
+// (10 s cap, preserving labels and expire_time). When the client rate limiter
+// refuses to wait within the deadline, expiry stops dispatching new items and
+// returns one summary error plus a sweep timeout. When ctx has a deadline and
+// due-deleting records also exist, expiry gets half of the remaining time so an
+// expiry backlog cannot starve deferred deletes. When no due-deleting records
+// exist, SweepSnapshots calls ListActors zero times and leaves the delete-phase
+// atespace cursor unchanged.
 //
 // Atespaces rotate and candidates shuffle across ticks so a backlog or stalled
 // RPC cannot starve later items. When ctx has a deadline, each atespace gets a
@@ -627,7 +638,8 @@ func (s *Server) readDueSnapshotRecord(ctx context.Context, atespace, id string,
 // (FailedPrecondition from DeleteTag, a golden tag, or a scope other than
 // TAG_SCOPE_ATESPACE) are counted in the ConfigMap with a 15 s deduplication
 // window; after snapshotDeleteTries the record is marked
-// ate-env.dev/snapshot-state=failed and reported once in a log line and in
+// ate-env.dev/snapshot-state=failed (and ate-env.dev/snapshot-deadline=failed
+// when expire_time is set) and reported once in a log line and in
 // ate_env_api_snapshot_delete_failed_total (EM-I).
 func (s *Server) SweepSnapshots(ctx context.Context, now time.Time) (int, error) {
 	if s.SnapshotStore == nil {
@@ -670,7 +682,7 @@ func (s *Server) SweepSnapshots(ctx context.Context, now time.Time) (int, error)
 		} else if expireCtx, cancelExpire, ok := snapshotExpireContext(ctx, len(due) > 0); !ok {
 			noteTimeout(context.DeadlineExceeded)
 		} else {
-			rng.Shuffle(len(expired), func(a, b int) { expired[a], expired[b] = expired[b], expired[a] })
+			expired = orderExpiredSnapshots(expired, tick, rng)
 			expErrs, expTimeout := s.expireSnapshots(expireCtx, expired, now)
 			cancelExpire()
 			errs = append(errs, expErrs...)
@@ -758,6 +770,7 @@ func (s *Server) SweepSnapshots(ctx context.Context, now time.Time) (int, error)
 		s.snapshotSweepSpaceCursor.Add(step)
 	}
 	if timeoutErr != nil {
+		noteTimeout(ctx.Err())
 		errs = append(errs, snapshotSweepTimeoutErr(timeoutErr))
 	}
 	return deleted, errors.Join(errs...)
@@ -780,29 +793,97 @@ func snapshotExpireContext(ctx context.Context, hasDue bool) (context.Context, c
 	return expireCtx, cancel, true
 }
 
+// orderExpiredSnapshots shuffles expired records within each atespace, rotates
+// the sorted atespace order by tick, and interleaves one record per atespace
+// per round so one atespace's backlog cannot bury another's.
+func orderExpiredSnapshots(expired []snapstore.Record, tick uint64, rng *rand.Rand) []snapstore.Record {
+	bySpace := make(map[string][]snapstore.Record)
+	for _, r := range expired {
+		bySpace[r.Atespace] = append(bySpace[r.Atespace], r)
+	}
+	spaces := slices.Sorted(maps.Keys(bySpace))
+	rotateStrings(spaces, tick)
+	queues := make([][]snapstore.Record, len(spaces))
+	for i, space := range spaces {
+		q := bySpace[space]
+		rng.Shuffle(len(q), func(a, b int) { q[a], q[b] = q[b], q[a] })
+		queues[i] = q
+	}
+	if len(queues) == 1 {
+		return queues[0]
+	}
+	out := make([]snapstore.Record, 0, len(expired))
+	for len(queues) > 0 {
+		next := queues[:0]
+		for _, q := range queues {
+			out = append(out, q[0])
+			if len(q) > 1 {
+				next = append(next, q[1:])
+			}
+		}
+		queues = next
+	}
+	return out
+}
+
+// isRateLimitDeadlineErr reports whether err is golang.org/x/time/rate's
+// deadline refusal (also wrapped by client-go's rest.Request), which does not
+// wrap context.DeadlineExceeded.
+func isRateLimitDeadlineErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	_, rest, ok := strings.Cut(err.Error(), "rate: Wait(n=")
+	return ok && strings.Contains(rest, ") would exceed context deadline")
+}
+
 func (s *Server) expireSnapshots(ctx context.Context, expired []snapstore.Record, now time.Time) ([]error, error) {
+	// Cancel only dispatchCtx on a rate-limiter deadline refusal so in-flight
+	// workers that already reserved a token can still finish within ctx.
+	dispatchCtx, stopDispatch := context.WithCancel(ctx)
+	defer stopDispatch()
 	var (
-		wg         sync.WaitGroup
-		mu         sync.Mutex
-		errs       []error
-		timeoutErr error
-		slots      = make(chan struct{}, min(len(expired), snapshotSweepWorkers))
+		wg           sync.WaitGroup
+		mu           sync.Mutex
+		errs         []error
+		timeoutErr   error
+		firstRateErr error
+		rateLimited  int
+		skipped      int
+		slots        = make(chan struct{}, min(len(expired), snapshotSweepWorkers))
 	)
-	for _, seen := range expired {
-		if !acquireSweepSlot(ctx, slots) {
-			timeoutErr = ctx.Err()
+	for i, seen := range expired {
+		if !acquireSweepSlot(dispatchCtx, slots) {
+			skipped = len(expired) - i
+			if cerr := ctx.Err(); cerr != nil {
+				timeoutErr = cerr
+			}
 			break
 		}
 		wg.Go(func() {
 			defer func() { <-slots }()
 			if err := s.expireSnapshot(ctx, seen, now); err != nil {
 				mu.Lock()
-				errs = append(errs, err)
+				if isRateLimitDeadlineErr(err) {
+					rateLimited++
+					if firstRateErr == nil {
+						firstRateErr = err
+					}
+					stopDispatch()
+				} else {
+					errs = append(errs, err)
+				}
 				mu.Unlock()
 			}
 		})
 	}
 	wg.Wait()
+	if rateLimited > 0 {
+		errs = append(errs, fmt.Errorf("snapshot sweep: client rate limiter refused %d expiry call(s) within the deadline and skipped %d remaining: %w", rateLimited, skipped, firstRateErr))
+		if timeoutErr == nil {
+			timeoutErr = context.DeadlineExceeded
+		}
+	}
 	return errs, timeoutErr
 }
 
@@ -822,8 +903,12 @@ func (s *Server) expireSnapshot(ctx context.Context, seen snapstore.Record, now 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	deletingSince := now
+	if wall := s.wallNow(); wall.After(deletingSince) {
+		deletingSince = wall
+	}
 	next := r
-	next.DeletingSince = s.wallNow().UTC()
+	next.DeletingSince = deletingSince.UTC()
 	next.DeleteFailures = 0
 	next.LastDeleteFailure = time.Time{}
 	next.DeleteFailed = false
@@ -1087,8 +1172,12 @@ func (s *Server) recordSnapshotDeleteRefusal(ctx context.Context, r snapstore.Re
 	}
 	if next.DeleteFailed {
 		// Only the replica whose update wrote the failed mark reports it.
-		log.Printf("snapshot store: the delete sweep stops for %s/%s (tag %s, deleting since %s) after %d refused deletes, the last with: %v. The snapshot is not deleted and its object stays, with the label %s=%s. A DeleteSnapshot call (once deletable) resets or clears the mark",
-			r.Atespace, r.ID, r.UID, r.DeletingSince.UTC().Format(time.RFC3339), next.DeleteFailures, reason, snapstore.LabelState, snapstore.StateFailed)
+		labels := fmt.Sprintf("the label %s=%s", snapstore.LabelState, snapstore.StateFailed)
+		if !next.ExpireTime.IsZero() {
+			labels = fmt.Sprintf("the labels %s=%s and %s=%s", snapstore.LabelState, snapstore.StateFailed, snapstore.LabelDeadline, snapstore.DeadlineFailed)
+		}
+		log.Printf("snapshot store: the delete sweep stops for %s/%s (tag %s, deleting since %s) after %d refused deletes, the last with: %v. The snapshot is not deleted and its object stays, with %s. A DeleteSnapshot call (once deletable) resets or clears the mark",
+			r.Atespace, r.ID, r.UID, r.DeletingSince.UTC().Format(time.RFC3339), next.DeleteFailures, reason, labels)
 		s.Metrics.CountSnapshotDeleteFailed(r.Atespace)
 		return nil
 	}

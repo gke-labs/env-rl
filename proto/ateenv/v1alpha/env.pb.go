@@ -2306,7 +2306,8 @@ type ForkEnvironmentRequest struct {
 	// the server's clock when create_time is missing or invalid) plus this
 	// value. Unset or zero means no deadline and writes no store record. An
 	// invalid or negative duration, a duration above 2^63-1 nanoseconds (about
-	// 292 years), or a deadline past year 9999 is INVALID_ARGUMENT. A positive
+	// 292 years), or a deadline at or before 0001-01-01T00:00:00Z or past year
+	// 9999 is INVALID_ARGUMENT. A positive
 	// value needs the snapshot store (GetServerInfo lists "snapshot_policy");
 	// without it, the call returns FAILED_PRECONDITION after snapshot_id
 	// validation and before GetTag, SuspendLocal, or CreateTag. An ate-env-api
@@ -3006,7 +3007,8 @@ type SetSnapshotTimeToLiveRequest struct {
 	// The new deadline is the time the server handles the call plus this value.
 	// Unset or zero removes the deadline, so the snapshot stays until deleted.
 	// An invalid or negative duration, a duration above 2^63-1 nanoseconds
-	// (about 292 years), or a deadline past year 9999 is INVALID_ARGUMENT.
+	// (about 292 years), or a deadline at or before 0001-01-01T00:00:00Z or past
+	// year 9999 is INVALID_ARGUMENT.
 	TimeToLive    *durationpb.Duration `protobuf:"bytes,3,opt,name=time_to_live,json=timeToLive,proto3" json:"time_to_live,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

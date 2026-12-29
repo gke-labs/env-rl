@@ -721,10 +721,22 @@ func TestServerSpansCarrySnapshotIdentity(t *testing.T) {
 	if err := snapStore.Run(t.Context(), 5*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	te.srv.SnapshotStore = snapStore
+	teStore := newTelemetryEnv(t, true)
+	teStore.srv.SnapshotStore = snapStore
+	seedSnapshotTemplate(teStore.control, space, "custom", "tmpl-uid-1")
+	if _, err := teStore.envClient.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+		Id: "src", Template: &ateenvv1alpha.Template{Name: "custom"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := teStore.envClient.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+		Id: "snap-1", SourceEnvironmentId: "src",
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	got = st.call(envService+"SetSnapshotTimeToLive", func() error {
-		_, err := te.envClient.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+		_, err := teStore.envClient.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
 			Id: "snap-1", TimeToLive: durationpb.New(time.Minute),
 		})
 		if err != nil {
@@ -735,7 +747,7 @@ func TestServerSpansCarrySnapshotIdentity(t *testing.T) {
 	wantNames(t, "SetSnapshotTimeToLive (store on)", got, map[string]string{"ate.atespace": space})
 
 	got = st.call(envService+"SetSnapshotTimeToLive", func() error {
-		_, err := te.envClient.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+		_, err := teStore.envClient.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
 			Id: "missing", Atespace: "team-a", TimeToLive: durationpb.New(time.Minute),
 		})
 		if status.Code(err) != codes.NotFound {
@@ -746,7 +758,7 @@ func TestServerSpansCarrySnapshotIdentity(t *testing.T) {
 	wantNames(t, "SetSnapshotTimeToLive (missing)", got, map[string]string{"ate.atespace": "team-a"})
 
 	got = st.call(envService+"DeleteSnapshot", func() error {
-		_, err := te.envClient.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "snap-1", Force: true})
+		_, err := teStore.envClient.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: "snap-1", Force: true})
 		return err
 	})
 	wantNames(t, "DeleteSnapshot", got, map[string]string{"ate.atespace": space})

@@ -181,9 +181,15 @@ def _as_timedelta(value: float | timedelta) -> timedelta:
 
 
 def _snapshot_ttl_timedelta(name: str, value: float | timedelta) -> timedelta:
-    """Validate a snapshot TTL argument, rejecting booleans before conversion."""
+    """Validate a snapshot TTL argument before converting it to a timedelta.
+
+    Rejects booleans with TypeError and non-zero numeric magnitudes below 1
+    microsecond with ValueError before ``timedelta`` rounds half-to-even.
+    """
     if isinstance(value, bool):
         raise TypeError(f"{name} must be seconds or a timedelta, got bool")
+    if isinstance(value, (int, float)) and 0 < abs(value) < 1e-6:
+        raise ValueError(f"a duration of {value!r} s is below one microsecond")
     return _as_timedelta(value)
 
 
@@ -1332,7 +1338,19 @@ class Client:
         passing it (even zero) with ``source_snapshot`` or without
         ``snapshot_id`` raises ``InvalidArgumentError``. With ``snapshot_id``,
         ``None`` or zero sets no deadline and omits the wire field for older
-        servers. With ``source_snapshot`` (mutually exclusive with ``id``
+        servers. Booleans and values other than seconds or ``timedelta`` raise
+        ``TypeError``. NaN,
+        infinities, ``timedelta`` overflow, and non-zero magnitudes below 1
+        microsecond raise ``ValueError``. A positive ``snapshot_time_to_live``
+        raises ``FailedPreconditionError`` when the snapshot store is off,
+        ``NotFoundError`` when the named tag is deleted before its deadline
+        write, and ``RpcError`` with ``UNAVAILABLE`` (store write failure or
+        timeout), ``ABORTED`` (3 store conflicts or concurrent tag
+        replacement), or ``INTERNAL`` (missing tag UID, non-positive version on
+        rollback, or failed or unconfirmed rollback). A tag-creating fork (with
+        ``id``) raises ``RpcError`` with ``RESOURCE_EXHAUSTED`` when the
+        atespace is at or above ``-max-snapshots-per-atespace``. With
+        ``source_snapshot`` (mutually exclusive with ``id``
         and ``snapshot_id``), the server creates each copy directly from that
         ``SnapshotStatus.READY`` snapshot without suspending or tagging any
         actor. Copies are named ``ids`` (count of them, distinct), else
@@ -1382,6 +1400,8 @@ class Client:
         internal ``fork-*`` tag (from ``id`` without ``snapshot_id``) as
         ``SnapshotStatus.DELETING`` once all coalesced fork callers finish, so
         passing it as ``source_snapshot`` raises ``FailedPreconditionError``.
+        Raises the same errors as ``fork``, including ``snapshot_time_to_live``
+        validation, deadline-write, and ``RESOURCE_EXHAUSTED`` quota errors.
         """
         req = env_pb2.ForkEnvironmentRequest(
             id=id or "",
@@ -1434,8 +1454,15 @@ class Client:
         deadline and omits the wire field) and ``labels`` (up to 32 entries,
         immutable after creation) require feature ``snapshot_policy`` when
         positive or non-empty (``FailedPreconditionError`` when the store is
-        off). Booleans raise ``TypeError``; NaN, infinities, and non-zero
-        durations below one microsecond raise ``ValueError``. ``timeout``
+        off). Metadata writes raise ``NotFoundError`` if the new tag is deleted
+        first, and ``RpcError`` with ``UNAVAILABLE`` (store failure or
+        timeout), ``ABORTED`` (3 store conflicts or concurrent tag
+        replacement), or ``INTERNAL`` (missing tag UID, non-positive version on
+        rollback, or failed or unconfirmed rollback). Booleans raise
+        ``TypeError``. NaN, infinities, ``timedelta`` overflow, and non-zero
+        magnitudes below 1 microsecond raise ``ValueError``. Non-UTF-8 label
+        keys or values (for example, lone surrogates) raise
+        ``UnicodeEncodeError`` before the RPC is sent. ``timeout``
         (seconds or timedelta) bounds the RPC on the wire. Check
         ``server_info()`` for feature ``snapshots`` first.
         """
@@ -1515,7 +1542,11 @@ class Client:
         ``list_environments``. A non-empty ``label_selector`` matches every key
         and value by exact equality in ascending snapshot ID order and requires
         feature ``snapshot_policy`` (``FailedPreconditionError`` when the store
-        is off). Its ``page_token`` is a snapshot ID, and tokens from filtered
+        is off). Non-UTF-8 selector keys or values (for example, lone
+        surrogates) raise ``UnicodeEncodeError`` before the RPC is sent. When
+        the snapshot store is on and has not synced yet, the call raises
+        ``RpcError`` with ``UNAVAILABLE``. A filtered ``page_token`` is a
+        snapshot ID, and tokens from filtered
         and unfiltered lists are not interchangeable. The server omits
         Substrate golden tags, tags with a scope other than
         ``TAG_SCOPE_ATESPACE``, and (unless ``include_internal`` is true)
@@ -1609,11 +1640,15 @@ class Client:
         for an invalid ``id``, ``atespace``, or negative or out-of-range
         duration, ``NotFoundError`` when missing, and
         ``FailedPreconditionError`` for golden, non-``TAG_SCOPE_ATESPACE``, or
-        already-deleting snapshots. A server that predates the RPC raises
-        ``RpcError`` with ``UNIMPLEMENTED``. Booleans raise ``TypeError``; NaN,
-        infinities, and non-zero durations below one microsecond raise
-        ``ValueError``. ``timeout`` (seconds or timedelta) bounds the RPC on
-        the wire.
+        already-deleting or failed snapshots (including a failed deferred
+        delete, which ``delete_snapshot`` resets). Raises ``RpcError`` with
+        ``ABORTED`` on concurrent tag replacement or 3 store conflicts,
+        ``UNAVAILABLE`` on a store read or write failure or timeout,
+        ``INTERNAL`` when Substrate returns a tag with no UID, and
+        ``UNIMPLEMENTED`` on a server that predates the RPC. Booleans raise
+        ``TypeError``. NaN, infinities, ``timedelta`` overflow, and non-zero
+        magnitudes below 1 microsecond raise ``ValueError``. ``timeout``
+        (seconds or timedelta) bounds the RPC on the wire.
         """
         rpc_timeout = _grpc_timeout(timeout)
         delta = (
