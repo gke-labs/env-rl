@@ -457,8 +457,10 @@ class SubstrateBackendDriver(BackendDriver):
         # any teardown.
         self._closing = False
         # Monotonic counter bumped under _lock on entry and exit of close() and
-        # close_async() so fork_async catches a close that finishes mid-RPC (FL-82).
+        # close_async(), plus the count of close calls in progress, so
+        # fork_async catches every overlapping close (FL-82).
         self._closes = 0
+        self._active_closes = 0
         # The image pre-flights in progress, each a task of the driver's on
         # its caller's loop. A close cancels them (_cancel_preflights):
         # close_async() on the caller's loop cancels no task of the caller,
@@ -905,66 +907,74 @@ class SubstrateBackendDriver(BackendDriver):
     async def close_async(self) -> None:
         with self._lock:
             self._closes += 1
-        runner = self._loop_runner if self._owns_loop_runner else None
-        if runner is not None and runner.on_loop_thread():
-            # Awaited on the runner's own loop: stop() would be a no-op there,
-            # so the runner is kept for a later close().
-            runner = None
-        self._ttl.begin_close()
+            self._active_closes += 1
         try:
-            await self._ttl.close_async()
-            if runner is not None:
-                # The sync facades' and the runtimes' tasks run on the owned
-                # runner: cancel them there and join the deletes they start,
-                # while the clients are still open. Their cancel handlers look
-                # for a teardown too.
-                self._count_teardown()
-                await asyncio.wrap_future(runner.submit(self._quiesce(cancel_calls=True)))
-            await self._shutdown_async(cancel_calls=False)
-            if runner is not None:
-                runner.stop()
-                self._loop_runner = None
+            runner = self._loop_runner if self._owns_loop_runner else None
+            if runner is not None and runner.on_loop_thread():
+                # Awaited on the runner's own loop: stop() would be a no-op there,
+                # so the runner is kept for a later close().
+                runner = None
+            self._ttl.begin_close()
+            try:
+                await self._ttl.close_async()
+                if runner is not None:
+                    # The sync facades' and the runtimes' tasks run on the owned
+                    # runner: cancel them there and join the deletes they start,
+                    # while the clients are still open. Their cancel handlers look
+                    # for a teardown too.
+                    self._count_teardown()
+                    await asyncio.wrap_future(runner.submit(self._quiesce(cancel_calls=True)))
+                await self._shutdown_async(cancel_calls=False)
+                if runner is not None:
+                    runner.stop()
+                    self._loop_runner = None
+            finally:
+                self._ttl.end_close()
         finally:
-            self._ttl.end_close()
             with self._lock:
+                self._active_closes -= 1
                 self._closing = False
                 self._closes += 1
 
     def close(self) -> None:
         with self._lock:
             self._closes += 1
-        self._ttl.begin_close()
+            self._active_closes += 1
         try:
-            self._ttl.close_sync()
-            runner = self._loop_runner
-            if runner is None:
-                # No loop of the driver's ever ran, but a pre-flight can be in
-                # progress on its caller's loop: end it first. It dials no client
-                # from then on, so the channels read below are all there are.
-                with self._lock:
-                    preflights = bool(self._preflights)
-                if preflights:
-                    self._count_teardown()
-                with self._lock:
-                    clients = self._owns_client and bool(self._client or self._extra_clients)
-                    if preflights and not clients:
-                        self._closing = False
-                if not clients:
-                    return
-                # Channels, but no loop of the driver's ever ran: close them on
-                # one, stopped below.
-                runner = self._get_loop_runner()
-            owns_runner = self._owns_loop_runner
-            # On an owned runner the tasks are all the driver's: cancel the calls
-            # still in flight, join the deletes they start, then close the
-            # clients. A caller's runner keeps its tasks.
-            runner.run(self._shutdown_async(cancel_calls=owns_runner))
-            if owns_runner:
-                runner.stop()
-                self._loop_runner = None
+            self._ttl.begin_close()
+            try:
+                self._ttl.close_sync()
+                runner = self._loop_runner
+                if runner is None:
+                    # No loop of the driver's ever ran, but a pre-flight can be in
+                    # progress on its caller's loop: end it first. It dials no client
+                    # from then on, so the channels read below are all there are.
+                    with self._lock:
+                        preflights = bool(self._preflights)
+                    if preflights:
+                        self._count_teardown()
+                    with self._lock:
+                        clients = self._owns_client and bool(self._client or self._extra_clients)
+                        if preflights and not clients:
+                            self._closing = False
+                    if not clients:
+                        return
+                    # Channels, but no loop of the driver's ever ran: close them on
+                    # one, stopped below.
+                    runner = self._get_loop_runner()
+                owns_runner = self._owns_loop_runner
+                # On an owned runner the tasks are all the driver's: cancel the calls
+                # still in flight, join the deletes they start, then close the
+                # clients. A caller's runner keeps its tasks.
+                runner.run(self._shutdown_async(cancel_calls=owns_runner))
+                if owns_runner:
+                    runner.stop()
+                    self._loop_runner = None
+            finally:
+                self._ttl.end_close()
         finally:
-            self._ttl.end_close()
             with self._lock:
+                self._active_closes -= 1
                 self._closing = False
                 self._closes += 1
 
@@ -2158,6 +2168,7 @@ class SubstrateBackendDriver(BackendDriver):
                 counted = False
                 retag = (
                     self._closing
+                    or self._active_closes > 0
                     or self._closes != entry_closes
                     or self._run_reaped_since(run_id, entry_teardowns)
                 )

@@ -539,9 +539,11 @@ async def test_fl80_handle_snapshot_edge_cases_and_custom_drivers(fake_stack):
 
     # Re-entrant cache eviction and teardown() while holding _snapshot_lock (FL-6).
     re_drv = MockBackendDriver()
-    with SandboxFleet(
+    rf = SandboxFleet(
         FleetConfig(backend="mock", task_setup_snapshot=lambda _t, _h: None), driver=re_drv
-    ) as rf:
+    )
+    td_thread: threading.Thread | None = None
+    try:
         s1 = rf.ensure_task_snapshot(Task(id="r1", image="img"), name="re-1")
         rf.ensure_task_snapshot(Task(id="r2", image="img"), name="re-2")
 
@@ -571,6 +573,9 @@ async def test_fl80_handle_snapshot_edge_cases_and_custom_drivers(fake_stack):
         assert not td_thread.is_alive()
         assert td_box and td_box[0] is not None and td_box[0].clean
         assert "re-3" not in re_drv.snapshots and "re-1" in re_drv.snapshots
+    finally:
+        if td_thread is None or not td_thread.is_alive():
+            rf.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1282,6 +1287,129 @@ async def test_fl82_fleet_fork_pool_limits_and_overlapping_reap(fake_stack, monk
             assert driver._owned_actors[insts_cs[0].instance_id].run_id == WARM_POOL_RUN_ID
             assert await driver.reap_async("r2") == 1
             assert ("ate-env", f"{prefix}-0") not in fakes.environments.environments
+
+        # Fork inside _ttl.close_async(), and fork starting during close_async()
+        # and finishing after close_async() exits.
+        ttl_a_entered = asyncio.Event()
+        ttl_a_proceed = asyncio.Event()
+        orig_ttl_close_async = driver._ttl.close_async
+
+        async def _paused_ttl_close_async() -> None:
+            ttl_a_entered.set()
+            await ttl_a_proceed.wait()
+            await orig_ttl_close_async()
+
+        with monkeypatch.context() as mp:
+            mp.setattr(driver._ttl, "close_async", _paused_ttl_close_async)
+            close_a = asyncio.create_task(driver.close_async())
+            try:
+                await ttl_a_entered.wait()
+                assert driver._closing is False and driver._active_closes == 1
+                proceed.set()
+                insts_ttl_a, _ = await driver.fork_async(
+                    "r1", 1, source_snapshot="reap-snap", id_prefix="cta"
+                )
+                entered.clear()
+                proceed.clear()
+                t_straddle_a = asyncio.create_task(
+                    driver.fork_async("r1", 1, source_snapshot="reap-snap", id_prefix="cxa")
+                )
+                await entered.wait()
+            finally:
+                ttl_a_proceed.set()
+                await close_a
+            assert driver._closing is False and driver._active_closes == 0
+            proceed.set()
+            insts_straddle_a, _ = await t_straddle_a
+        assert driver._owned_actors[insts_ttl_a[0].instance_id].run_id == WARM_POOL_RUN_ID
+        assert driver._owned_actors[insts_straddle_a[0].instance_id].run_id == WARM_POOL_RUN_ID
+        assert await driver.reap_async("r2") == 2
+
+        # Fork inside _ttl.close_sync(), and fork starting during close() and
+        # finishing after close() exits.
+        ttl_s_entered = threading.Event()
+        ttl_s_proceed = threading.Event()
+        orig_ttl_close_sync = driver._ttl.close_sync
+
+        def _paused_ttl_close_sync() -> None:
+            ttl_s_entered.set()
+            ttl_s_proceed.wait(timeout=5.0)
+            orig_ttl_close_sync()
+
+        with monkeypatch.context() as mp:
+            mp.setattr(driver._ttl, "close_sync", _paused_ttl_close_sync)
+            close_s = asyncio.create_task(asyncio.to_thread(driver.close))
+            try:
+                assert await asyncio.to_thread(ttl_s_entered.wait, 2.0)
+                assert driver._closing is False and driver._active_closes == 1
+                proceed.set()
+                insts_ttl_s, _ = await driver.fork_async(
+                    "r1", 1, source_snapshot="reap-snap", id_prefix="cts"
+                )
+                entered.clear()
+                proceed.clear()
+                t_straddle_s = asyncio.create_task(
+                    driver.fork_async("r1", 1, source_snapshot="reap-snap", id_prefix="cxs")
+                )
+                await entered.wait()
+            finally:
+                ttl_s_proceed.set()
+                await close_s
+            assert driver._closing is False and driver._active_closes == 0
+            proceed.set()
+            insts_straddle_s, _ = await t_straddle_s
+        assert driver._owned_actors[insts_ttl_s[0].instance_id].run_id == WARM_POOL_RUN_ID
+        assert driver._owned_actors[insts_straddle_s[0].instance_id].run_id == WARM_POOL_RUN_ID
+        assert await driver.reap_async("r2") == 2
+
+        # Fork during a second overlapping close_async() after the first exits.
+        q_gates: list[tuple[asyncio.Event, asyncio.Event]] = [
+            (asyncio.Event(), asyncio.Event()),
+            (asyncio.Event(), asyncio.Event()),
+        ]
+        q_idx = 0
+
+        async def _two_quiesce(cancel_calls: bool) -> None:
+            nonlocal q_idx
+            gate_in, gate_go = q_gates[q_idx]
+            q_idx += 1
+            gate_in.set()
+            await gate_go.wait()
+            await orig_quiesce(cancel_calls)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(driver, "_quiesce", _two_quiesce)
+            c1 = asyncio.create_task(driver.close_async())
+            c2 = asyncio.create_task(driver.close_async())
+            try:
+                await q_gates[0][0].wait()
+                await q_gates[1][0].wait()
+                q_gates[0][1].set()
+                await c1
+                assert driver._closing is False and driver._active_closes == 1
+                proceed.set()
+                insts_overlap, _ = await driver.fork_async(
+                    "r1", 1, source_snapshot="reap-snap", id_prefix="co2"
+                )
+            finally:
+                q_gates[0][1].set()
+                q_gates[1][1].set()
+                await asyncio.gather(c1, c2, return_exceptions=True)
+        assert driver._active_closes == 0
+        assert driver._owned_actors[insts_overlap[0].instance_id].run_id == WARM_POOL_RUN_ID
+        assert await driver.reap_async("r2") == 1
+
+        # A failing begin_close() still decrements _active_closes.
+        def _boom_begin_close() -> None:
+            raise RuntimeError("begin_close boom")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(driver._ttl, "begin_close", _boom_begin_close)
+            with pytest.raises(RuntimeError, match="begin_close boom"):
+                await driver.close_async()
+            with pytest.raises(RuntimeError, match="begin_close boom"):
+                driver.close()
+        assert driver._active_closes == 0
 
         # Fork started after close() completed keeps its own run_id.
         insts_after, _ = await driver.fork_async(
@@ -2587,6 +2715,110 @@ async def test_fl86_snapshot_pool_isolation_guards_and_wait_false(
     finally:
         await af.close_async()
 
+    # Runtime NotImplementedError rollback skips concurrent teardown and ABA writes,
+    # while nested async set_pool_replicas(k, 0) -> unwarm_image still rolls back.
+    class _RacyTargetMock(MockBackendDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.unwarm_entered = threading.Event()
+            self.unwarm_go = threading.Event()
+            self.fail_unwarm = False
+            self.block_first_resize = False
+            self.resize_entered = threading.Event()
+            self.resize_go = threading.Event()
+            self.fail_all_resize = False
+
+        def resize_pool(self, template_id: str, replicas: int, **kwargs: Any) -> None:
+            if self.fail_all_resize:
+                raise NotImplementedError("no resize")
+            if self.block_first_resize:
+                self.block_first_resize = False
+                self.resize_entered.set()
+                self.resize_go.wait(timeout=5.0)
+                raise NotImplementedError("no resize")
+            return super().resize_pool(template_id, replicas, **kwargs)
+
+        def warm_pool(self, template_id: str, replicas: int, **kwargs: Any) -> None:
+            if kwargs.get("source_snapshot") is not None and self.resize_entered.is_set():
+                raise NotImplementedError("no warm")
+            return super().warm_pool(template_id, replicas, **kwargs)
+
+        def unwarm_pool(self, template_id: str, **kwargs: Any) -> None:
+            if self.fail_unwarm:
+                self.unwarm_entered.set()
+                self.unwarm_go.wait(timeout=5.0)
+                raise NotImplementedError("no unwarm")
+            super().unwarm_pool(template_id, **kwargs)
+
+    rdrv = _RacyTargetMock()
+    seed_r = rdrv.acquire("tmpl", "seed")
+    rdrv.create_snapshot("s-race", seed_r.instance_id)
+    rdrv.release(seed_r.instance_id)
+    rkey = SnapshotPoolKey("s-race")
+    with SandboxFleet(FleetConfig(backend="mock"), driver=rdrv) as rsf:
+        rsf.set_pool_replicas(rkey, 2)
+        rdrv.fail_unwarm = True
+        uw_errs: list[BaseException] = []
+
+        def _do_unwarm() -> None:
+            try:
+                rsf.unwarm_image(rkey)
+            except BaseException as exc:
+                uw_errs.append(exc)
+
+        uw_t = threading.Thread(target=_do_unwarm, daemon=True)
+        uw_t.start()
+        try:
+            assert rdrv.unwarm_entered.wait(timeout=2.0)
+            rsf.teardown()
+        finally:
+            rdrv.unwarm_go.set()
+        uw_t.join(timeout=2.0)
+        assert not uw_t.is_alive()
+        assert len(uw_errs) == 1 and isinstance(uw_errs[0], NotImplementedError)
+        assert rsf._warm_targets == {}
+
+        # ABA: blocked set_pool_replicas(2) sees concurrent 0 -> 2 and keeps 2.
+        rdrv.fail_unwarm = False
+        rdrv.block_first_resize = True
+        rz_errs: list[BaseException] = []
+
+        def _do_resize() -> None:
+            try:
+                rsf.set_pool_replicas(rkey, 2)
+            except BaseException as exc:
+                rz_errs.append(exc)
+
+        rz_t = threading.Thread(target=_do_resize, daemon=True)
+        rz_t.start()
+        try:
+            assert rdrv.resize_entered.wait(timeout=2.0)
+            rsf.set_pool_replicas(rkey, 0)
+            rsf.set_pool_replicas(rkey, 2)
+        finally:
+            rdrv.resize_go.set()
+        rz_t.join(timeout=2.0)
+        assert not rz_t.is_alive()
+        assert len(rz_errs) == 1 and isinstance(rz_errs[0], NotImplementedError)
+        assert rsf._warm_targets == {(rkey, None): 2}
+
+    ardrv = _RacyTargetMock()
+    seed_ar = ardrv.acquire("tmpl", "seed")
+    ardrv.create_snapshot("s-race", seed_ar.instance_id)
+    ardrv.release(seed_ar.instance_id)
+    raf = AsyncSandboxFleet(FleetConfig(backend="mock"), driver=ardrv)
+    try:
+        await raf.set_pool_replicas(rkey, 2)
+        ardrv.fail_all_resize = True
+        ardrv.fail_unwarm = True
+        ardrv.unwarm_go.set()
+        with pytest.raises(NotImplementedError):
+            await raf.set_pool_replicas(rkey, 0)
+        assert raf._fleet._warm_targets == {(rkey, None): 2}
+        await raf.teardown()
+    finally:
+        await raf.close_async()
+
 
 # ---------------------------------------------------------------------------
 # FL-87: AsyncSandboxFleet parity and cancellation
@@ -3169,8 +3401,10 @@ async def test_fl87_async_fleet_sync_setup_hook_on_substrate(fake_stack, monkeyp
         gc.collect()
     assert not [w for w in caught if "was never awaited" in str(w.message)]
 
-    # Cancellation while blocked in sync handle.release still releases the setup sandbox.
+    # Cancellation while blocked in sync handle.release retries after _releasing clears.
     rel_entered = asyncio.Event()
+    close_entered = threading.Event()
+    close_gate = threading.Event()
     rel_worker_done = threading.Event()
     rel_drv = SubstrateBackendDriver(client=client, atespace="ate-env")
     orig_release_async = rel_drv.release_async
@@ -3185,6 +3419,14 @@ async def test_fl87_async_fleet_sync_setup_hook_on_substrate(fake_stack, monkeyp
         await orig_release_async(instance_id, recycle=recycle)
 
     def _blocking_release_hook(task: Task, handle: SandboxHandle) -> None:
+        orig_rt_close = handle.runtime.close
+
+        def _gated_close() -> None:
+            close_entered.set()
+            close_gate.wait(timeout=5.0)
+            orig_rt_close()
+
+        handle.runtime.close = _gated_close  # type: ignore[method-assign]
         try:
             handle.release()
         except concurrent.futures.CancelledError:
@@ -3202,9 +3444,21 @@ async def test_fl87_async_fleet_sync_setup_hook_on_substrate(fake_stack, monkeyp
         ),
         driver=rel_drv,
     )
+    orig_fleet_release = af_rc.release
+    saw_releasing: list[bool] = []
+
+    async def _spy_fleet_release(h: Any) -> None:
+        with h._release_lock:
+            saw_releasing.append(h._releasing)
+        try:
+            await orig_fleet_release(h)
+        finally:
+            close_gate.set()
+
     with warnings.catch_warnings(record=True) as caught_rc, monkeypatch.context() as mp:
         warnings.simplefilter("always")
         mp.setattr(rel_drv, "release_async", _hang_first_release)
+        mp.setattr(af_rc, "release", _spy_fleet_release)
         try:
             rtask = asyncio.create_task(
                 af_rc.ensure_task_snapshot(Task(id="rc", image=IMG_A), name="s-rc")
@@ -3214,13 +3468,129 @@ async def test_fl87_async_fleet_sync_setup_hook_on_substrate(fake_stack, monkeyp
             with pytest.raises(asyncio.CancelledError):
                 await rtask
             assert await asyncio.to_thread(rel_worker_done.wait, 2.0)
+            await af_rc._drain_cleanup_tasks(timeout_s=2.0)
+            assert saw_releasing == [True] and close_entered.is_set()
             assert af_rc.running_per_pool() == {}
             assert fakes.environments.environments == {}
             await af_rc.teardown()
         finally:
+            close_gate.set()
             await af_rc.close_async()
         gc.collect()
     assert not [w for w in caught_rc if "was never awaited" in str(w.message)]
+
+    # Cancelling stream_process() mid-stream and before _start unblocks the worker.
+    mid_got_chunk = threading.Event()
+    mid_worker_done = threading.Event()
+    mid_chunks: list[str] = []
+    mid_errors: list[BaseException] = []
+    mid_threads: list[threading.Thread] = []
+
+    def _stream_hook(task: Task, handle: SandboxHandle) -> None:
+        rt = handle.runtime
+        assert isinstance(rt, SubstrateEnvClientRuntime)
+
+        async def _fake_stream(*_args: Any, **_kwargs: Any):
+            yield "chunk-1"
+            await asyncio.sleep(60)
+
+        rt.stream_process_async = _fake_stream  # type: ignore[method-assign]
+
+        def _consume() -> None:
+            try:
+                for chunk in rt.stream_process(["echo"]):
+                    mid_chunks.append(chunk)
+                    mid_got_chunk.set()
+            except BaseException as exc:
+                mid_errors.append(exc)
+
+        t = threading.Thread(target=_consume, daemon=True)
+        mid_threads.append(t)
+        t.start()
+        try:
+            t.join(timeout=2.0)
+        finally:
+            mid_worker_done.set()
+
+    af_sp = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            endpoint=client.endpoint,
+            run_id="run-87-stream-cancel",
+            task_setup_snapshot=_stream_hook,
+        ),
+        driver=SubstrateBackendDriver(client=client, atespace="ate-env"),
+    )
+    with warnings.catch_warnings(record=True) as caught_sp:
+        warnings.simplefilter("always")
+        try:
+            stask = asyncio.create_task(
+                af_sp.ensure_task_snapshot(Task(id="sp", image=IMG_A), name="s-sp")
+            )
+            assert await asyncio.to_thread(mid_got_chunk.wait, 2.0)
+            stask.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stask
+            assert await asyncio.to_thread(mid_worker_done.wait, 3.0)
+            await af_sp._drain_cleanup_tasks(timeout_s=2.0)
+            assert len(mid_threads) == 1 and not mid_threads[0].is_alive()
+            assert mid_chunks == ["chunk-1"]
+            assert len(mid_errors) == 1 and isinstance(
+                mid_errors[0], (asyncio.CancelledError, concurrent.futures.CancelledError)
+            )
+            assert fakes.environments.environments == {}
+            await af_sp.teardown()
+        finally:
+            await af_sp.close_async()
+
+        # Pre-start cancellation: close the bridge on the loop thread before _start runs.
+        bridge = async_fleet_mod._CallerLoopRunner(
+            asyncio.get_running_loop(), threading.current_thread()
+        )
+        pre_rt = SubstrateEnvClientRuntime(
+            env_id="sp-pre",
+            endpoint=client.endpoint,
+            atespace="ate-env",
+            client=client,
+            loop_runner=bridge,
+        )
+        pump_started = threading.Event()
+        pre_submitted = threading.Event()
+        pre_errors: list[BaseException] = []
+
+        async def _never_started(*_args: Any, **_kwargs: Any):
+            pump_started.set()
+            yield "unexpected"
+
+        orig_submit = bridge.submit
+
+        def _spy_submit(coro: Any) -> concurrent.futures.Future[Any]:
+            fut = orig_submit(coro)
+            pre_submitted.set()
+            return fut
+
+        pre_rt.stream_process_async = _never_started  # type: ignore[method-assign]
+        bridge.submit = _spy_submit  # type: ignore[method-assign]
+
+        def _consume_pre() -> None:
+            try:
+                list(pre_rt.stream_process(["echo"]))
+            except BaseException as exc:
+                pre_errors.append(exc)
+
+        pre_thread = threading.Thread(target=_consume_pre, daemon=True)
+        pre_thread.start()
+        assert pre_submitted.wait(timeout=2.0)
+        assert bridge.close() == []
+        pre_thread.join(timeout=2.0)
+        assert not pre_thread.is_alive()
+        assert not pump_started.is_set()
+        assert len(pre_errors) == 1 and isinstance(
+            pre_errors[0], concurrent.futures.CancelledError
+        )
+        await asyncio.sleep(0)
+        gc.collect()
+    assert not [w for w in caught_sp if "was never awaited" in str(w.message)]
 
 
 # ---------------------------------------------------------------------------
@@ -3335,15 +3705,28 @@ def test_fl110_ensure_task_snapshot_releases_handle_on_hook_error(caplog):
     drv.fail_next_release = True
     with SandboxFleet(FleetConfig(backend="mock", task_setup_snapshot=_flaky), driver=drv) as fleet:
         task = Task(id="t1", image="img")
-        with ThreadPoolExecutor(max_workers=2) as ex:
-            f1 = ex.submit(fleet.ensure_task_snapshot, task, name="s-retry")
+        retry_errs: list[BaseException] = []
+
+        def _call_retry() -> None:
+            try:
+                fleet.ensure_task_snapshot(task, name="s-retry")
+            except BaseException as exc:
+                retry_errs.append(exc)
+
+        t1 = threading.Thread(target=_call_retry, daemon=True)
+        t2 = threading.Thread(target=_call_retry, daemon=True)
+        t1.start()
+        try:
             assert entered.wait(timeout=5)
-            f2 = ex.submit(fleet.ensure_task_snapshot, task, name="s-retry")
+            t2.start()
             time.sleep(0.02)
+        finally:
             gate.set()
-            for fut in (f1, f2):
-                with pytest.raises(RuntimeError, match="setup failed"):
-                    fut.result(timeout=5)
+        for t in (t1, t2):
+            t.join(timeout=2.0)
+            assert not t.is_alive()
+        assert len(retry_errs) == 2
+        assert all(isinstance(e, RuntimeError) and "setup failed" in str(e) for e in retry_errs)
         assert drv.instances == {} and drv.snapshots == {}
 
         # Post-hook snapshot error (ALREADY_EXISTS) also releases handle and caches nothing.
@@ -3424,15 +3807,27 @@ def test_fl110_ensure_task_snapshot_releases_handle_on_hook_error(caplog):
         FleetConfig(backend="mock", task_setup_snapshot=_gated_copy_hook), driver=nl_drv
     ) as fnl:
         ctask = Task(id="nl", image="img")
-        with ThreadPoolExecutor(max_workers=2) as ex:
-            f1 = ex.submit(fnl.ensure_task_snapshot, ctask, name="s-nl-1")
+        nl_errs: list[BaseException] = []
+
+        def _call_nl() -> None:
+            try:
+                fnl.ensure_task_snapshot(ctask, name="s-nl-1")
+            except BaseException as exc:
+                nl_errs.append(exc)
+
+        nt1 = threading.Thread(target=_call_nl, daemon=True)
+        nt2 = threading.Thread(target=_call_nl, daemon=True)
+        nt1.start()
+        try:
             assert copy_entered.wait(timeout=5)
-            f2 = ex.submit(fnl.ensure_task_snapshot, ctask, name="s-nl-1")
+            nt2.start()
             time.sleep(0.02)
+        finally:
             copy_gate.set()
-            for fut in (f1, f2):
-                with pytest.raises(TypeError):
-                    fut.result(timeout=2)
+        for t in (nt1, nt2):
+            t.join(timeout=2.0)
+            assert not t.is_alive()
+        assert len(nl_errs) == 2 and all(isinstance(e, TypeError) for e in nl_errs)
         assert fnl._task_snapshot_inflight == {}
         assert nl_drv.instances == {}
         retried = fnl.ensure_task_snapshot(ctask, name="s-nl-2")
@@ -3557,6 +3952,7 @@ async def test_fl110_ensure_task_snapshot_validation_and_cache_races():
         capture_output=True,
         text=True,
         check=False,
+        timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
 

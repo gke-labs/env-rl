@@ -314,12 +314,14 @@ entry too.
   `metadata["recyclable"] = False`, so `_release_internal` skips `suspend()` and takes the existing
   `recycle=False` delete path. `fork_async` (`FL-82`) is outside `modelled-code.json`: it reads
   `_teardowns` and the monotonic `_closes` counter (bumped under `_lock` on entry and exit of
-  `close()` and `close_async()`) before `ForkEnvironment`, owns returned copies under
-  `WARM_POOL_RUN_ID` when `_closing`, `_closes != entry_closes`, or `_run_reaped_since` holds
-  (matching `AcquireCommitSafe`, including a close that finishes mid-RPC), and never adds copies to
-  `_TtlRenewalController` because `ForkEnvironment` sets no environment deadline. A `fork_async`
-  cancelled mid-RPC cannot record or delete copy IDs because the server chooses random IDs by
-  default and caller-supplied `ids` may belong to pre-existing environments.
+  `close()` and `close_async()`, alongside `_active_closes` counting close calls in progress) before
+  `ForkEnvironment`, owns returned copies under `WARM_POOL_RUN_ID` when `_closing`,
+  `_active_closes > 0`, `_closes != entry_closes`, or `_run_reaped_since` holds (matching
+  `AcquireCommitSafe`, including a close in `_ttl` shutdown, overlapping closes, and a close that
+  finishes mid-RPC), and never adds copies to `_TtlRenewalController` because `ForkEnvironment` sets
+  no environment deadline. A `fork_async` cancelled mid-RPC cannot record or delete copy IDs because
+  the server chooses random IDs by default and caller-supplied `ids` may belong to pre-existing
+  environments.
 - `warm_pool.dfy` makes a teardown permanent (`closed`). Its invariant `closed ==> pending == 0` and
   `Reap`'s `pending := 0` say a reap drops reservations, so modelling #221's first version (reap
   keeps them) against it fails at that clause. It cannot express bug A's symptom (a `warm_pool`

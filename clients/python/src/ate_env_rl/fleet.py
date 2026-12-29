@@ -505,8 +505,12 @@ class SandboxFleet:
         # Serializes plan recomputation, so concurrent add_tasks calls leave
         # the plan of the last call, which saw every task added before it.
         self._plan_lock = threading.Lock()
-        # Warm replicas last asked for per pool (wait_pools_ready's targets).
+        # Warm replicas last asked for per pool (wait_pools_ready's targets),
+        # plus per-pool write tokens scoped to the current _warm_targets dict
+        # so _restore_warm_target skips concurrent teardown and ABA writes.
         self._warm_targets: dict[_Pool, int] = {}
+        self._warm_target_tokens: dict[_Pool, object] = {}
+        self._warm_target_tokens_owner: dict[_Pool, int] = self._warm_targets
 
         # Telemetry. Either FleetConfig.tracing or observability.enable_tracing
         # turns on tracing for the whole fleet under one service name, so
@@ -1412,35 +1416,66 @@ class SandboxFleet:
             self.backend.unwarm_pool(template_id, rootfs_image=rootfs_image,
                                      **_egress_kwargs(egress_policy))
 
-    def _set_warm_target(self, pool: _Pool, replicas: int) -> int | None:
-        """Record one pool's target and return its previous target (or None)."""
+    def _set_warm_target(
+        self, pool: _Pool, replicas: int
+    ) -> tuple[dict[_Pool, int], int | None, object | None, object]:
+        """Record one pool's target and return a rollback token for ``_restore_warm_target``."""
         with self._lock:
-            prev = self._warm_targets.get(pool)
+            targets = self._warm_targets
+            if self._warm_target_tokens_owner is not targets:
+                self._warm_target_tokens = {}
+                self._warm_target_tokens_owner = targets
+            prev = targets.get(pool)
+            prev_token = self._warm_target_tokens.get(pool)
+            token = object()
             if replicas > 0:
-                self._warm_targets[pool] = replicas
+                targets[pool] = replicas
             else:
-                self._warm_targets.pop(pool, None)
-            return prev
+                targets.pop(pool, None)
+            self._warm_target_tokens[pool] = token
+            return targets, prev, prev_token, token
 
-    def _restore_warm_target(self, pool: _Pool, *, expected: int, previous: int | None) -> None:
-        """Restore ``pool`` to ``previous`` if it still holds ``expected``."""
+    def _restore_warm_target(
+        self,
+        pool: _Pool,
+        *,
+        expected: int,
+        previous: tuple[dict[_Pool, int], int | None, object | None, object],
+    ) -> None:
+        """Restore ``pool`` if no teardown or newer write replaced this update."""
+        owner, prev, prev_token, token = previous
         wanted = expected if expected > 0 else None
         with self._lock:
-            if self._warm_targets.get(pool) != wanted:
+            if (
+                self._warm_targets is not owner
+                or self._warm_target_tokens_owner is not owner
+                or self._warm_target_tokens.get(pool) is not token
+                or owner.get(pool) != wanted
+            ):
                 return
-            if previous is not None:
-                self._warm_targets[pool] = previous
+            if prev is not None:
+                owner[pool] = prev
             else:
-                self._warm_targets.pop(pool, None)
+                owner.pop(pool, None)
+            if prev_token is not None:
+                self._warm_target_tokens[pool] = prev_token
+            else:
+                self._warm_target_tokens.pop(pool, None)
 
     def _set_warm_targets(self, targets: dict[_Pool, int]) -> None:
         """Record the warm replicas asked for per pool; 0 drops the pool."""
         with self._lock:
+            cur = self._warm_targets
+            if self._warm_target_tokens_owner is not cur:
+                self._warm_target_tokens = {}
+                self._warm_target_tokens_owner = cur
             for pool, rep in targets.items():
                 if rep > 0:
-                    self._warm_targets[pool] = rep
+                    cur[pool] = rep
+                    self._warm_target_tokens[pool] = object()
                 else:
-                    self._warm_targets.pop(pool, None)
+                    cur.pop(pool, None)
+                    self._warm_target_tokens.pop(pool, None)
 
     def _pool_readiness(self) -> dict[_PoolKey, PoolReadiness]:
         """Ready and target counts of every pool key warmed since the last
