@@ -302,9 +302,11 @@ bob: 9fT.k2LmQx8sZ0aWe7_Rg6
   (`CA-17`). A file whose providers do not name that path, such as one with external issuers only,
   gets neither the mounts nor the ClusterRoleBinding. A provider that names one of the two files
   without the other, or another file in `/var/run/secrets/ate-env-oidc`, fails with no output.
-- `--api-client-ca` with `--api-tls=off`, either flag with `--insecure-no-auth`, and
-  `--api-oidc-config-file` with `--network-policy` fail with no output (`CA-17`): `ate-env-api`
-  refuses the first two at start, and the NetworkPolicy has no egress to an issuer.
+- `--api-client-ca` with `--api-tls=off`, and either flag with `--insecure-no-auth`, fail with no
+  output (`CA-17`) because `ate-env-api` refuses both at start. With `--network-policy`,
+  `--api-oidc-config-file` requires `--network-policy-kube-api` for cluster-issuer providers and
+  `--network-policy-oidc-issuer` for external providers (both for mixed configs) and fails with no
+  output otherwise (`MH-10`, `MH-17`).
 - `--insecure-no-auth` keeps its meaning and also renders `-insecure-no-auth` for the binary.
 
 ## Compatibility and upgrade

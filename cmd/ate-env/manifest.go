@@ -266,9 +266,11 @@ type manifestConfig struct {
 	// mounts (CA-17). Empty renders none. oidcDiscovery is set when a
 	// provider reads its discovery token from oidcDiscoveryTokenFile: the
 	// manifest then mounts that token and the cluster's CA, and binds the
-	// issuer discovery ClusterRole.
+	// issuer discovery ClusterRole. oidcExternal is set when a provider does
+	// not use oidcDiscoveryTokenFile.
 	oidcConfig    []byte
 	oidcDiscovery bool
+	oidcExternal  bool
 	// portProxyHostSuffix is the domain of the port proxy's hostname form
 	// (ate-env-api's -port-proxy-host-suffix); empty leaves the form off.
 	portProxyHostSuffix string
@@ -346,13 +348,17 @@ type manifestConfig struct {
 	// networkPolicy adds the NetworkPolicy of ate-env-api
 	// (docs/plans/manifest-hardening). networkPolicyIngressNamespaces
 	// narrows its API port to those namespaces. networkPolicyKubeAPIValues
-	// are the --network-policy-kube-api values, parsed into
-	// networkPolicyKubeAPI, and otlpPort is the port of otlpEndpoint, both
+	// and networkPolicyOIDCIssuerValues are the --network-policy-kube-api
+	// and --network-policy-oidc-issuer values, parsed into
+	// networkPolicyKubeAPI and networkPolicyOIDCIssuer by
+	// validateNetworkPolicyPeers, and otlpPort is the port of otlpEndpoint,
 	// set by validateNetworkPolicy.
 	networkPolicy                  bool
 	networkPolicyIngressNamespaces []string
 	networkPolicyKubeAPIValues     []string
-	networkPolicyKubeAPI           []kubeAPIPeer
+	networkPolicyKubeAPI           []ipBlockPeer
+	networkPolicyOIDCIssuerValues  []string
+	networkPolicyOIDCIssuer        []ipBlockPeer
 	otlpPort                       int32
 }
 
@@ -1048,6 +1054,9 @@ ate-env manifest workerpool`,
 					return err
 				}
 			}
+			if err := mCfg.validateNetworkPolicyPeers(cmd.Flags().Changed); err != nil {
+				return err
+			}
 			if err := writeManifests(cmd.OutOrStdout(), buildManifests(mCfg)); err != nil {
 				return err
 			}
@@ -1084,7 +1093,7 @@ ate-env manifest workerpool`,
 	cmd.Flags().StringVar(&mCfg.apiTLSSecret, "api-tls-secret", "", "kubernetes.io/tls Secret in --namespace whose tls.crt and tls.key ate-env-api serves with --api-tls=secret; ate-env-api reloads them when the kubelet updates the mounted files")
 	cmd.Flags().StringVar(&apiAuthzPolicyFile, "api-authz-policy-file", "", "local YAML or JSON file with the per-caller authorization policy of ate-env-api (bindings of members to atespaces). The manifest checks it as ate-env-api does at start, carries it in the ConfigMap "+authzPolicyConfigMap+", mounts it read-only as a directory without subPath, and passes -authz-policy-file. It adds no pod annotation: ate-env-api reloads the file when the kubelet updates the ConfigMap. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. When binding other atespaces, also widen --list-environments-atespaces and --port-proxy-atespaces. Turning it off later leaves the object: kubectl -n <namespace> delete configmap "+authzPolicyConfigMap+". Limits: docs/security/threat-model.md")
 	cmd.Flags().StringVar(&mCfg.apiClientCA, "api-client-ca", "", "trust bundle for the client certificates of ate-env-api's callers: podidentity projects the "+podidentitySigner+" ClusterTrustBundle and passes it to -tls-client-ca-file, so a caller pod that presents its pod identity certificate authenticates as mtls:<its SPIFFE ID>. Needs --api-tls podcert or secret and --api-authz-policy-file. Omit it (the default) to leave mTLS off")
-	cmd.Flags().StringVar(&apiOIDCConfigFile, "api-oidc-config-file", "", "local YAML file of OIDC providers for ate-env-api (jwtProviders: name, issuer, audiences, certificateAuthorityFile, discoveryTokenFile). The manifest checks it as ate-env-api does at start, fetches no discovery document, carries it in the ConfigMap "+oidcConfigMap+", mounts it read-only, passes -oidc-config-file, and puts its SHA-256 in the pod annotation "+oidcConfigHashAnnotation+", because ate-env-api reads the file once at start: a changed file restarts the pods. A provider whose discoveryTokenFile is "+oidcDiscoveryTokenFile+" also gets a projected ServiceAccount token there, the namespace's kube-root-ca.crt at "+oidcDiscoveryCAFile+", and a ClusterRoleBinding of "+issuerDiscoveryClusterRole+" to the ate-env-api ServiceAccount, for an issuer that the cluster's API server serves; such a provider must name both files. Needs --api-authz-policy-file, and refuses --insecure-no-auth and --network-policy. Turning it off later leaves the objects: kubectl -n <namespace> delete configmap "+oidcConfigMap+", and kubectl delete clusterrolebinding <namespace>:"+apiName+"-issuer-discovery")
+	cmd.Flags().StringVar(&apiOIDCConfigFile, "api-oidc-config-file", "", "local YAML file of OIDC providers for ate-env-api (jwtProviders: name, issuer, audiences, certificateAuthorityFile, discoveryTokenFile). The manifest checks it as ate-env-api does at start, fetches no discovery document, carries it in the ConfigMap "+oidcConfigMap+", mounts it read-only, passes -oidc-config-file, and puts its SHA-256 in the pod annotation "+oidcConfigHashAnnotation+", because ate-env-api reads the file once at start: a changed file restarts the pods. A provider whose discoveryTokenFile is "+oidcDiscoveryTokenFile+" also gets a projected ServiceAccount token there, the namespace's kube-root-ca.crt at "+oidcDiscoveryCAFile+", and a ClusterRoleBinding of "+issuerDiscoveryClusterRole+" to the ate-env-api ServiceAccount, for an issuer that the cluster's API server serves; such a provider must name both files. Needs --api-authz-policy-file, and refuses --insecure-no-auth. With --network-policy, cluster-issuer providers need --network-policy-kube-api and external providers need --network-policy-oidc-issuer. Turning it off later leaves the objects: kubectl -n <namespace> delete configmap "+oidcConfigMap+", and kubectl delete clusterrolebinding <namespace>:"+apiName+"-issuer-discovery")
 	cmd.Flags().StringVar(&mCfg.portCapabilitySecret, "api-port-capability-secret", "", "Kubernetes Secret in --namespace whose key '"+portCapabilitySecretKey+"' holds the keys that sign and verify v2 port capabilities. The manifest mounts that key read-only as a directory without subPath, so a rotation of the Secret reaches the pod, and passes -port-capability-key-file. Create the Secret with 'ate-env manifest port-capability-secret' before the deploy: the pod does not start without it. Refuses --insecure-no-auth. Omit it (the default) to deploy without v2 port capabilities")
 	cmd.Flags().StringVar(&mCfg.listAtespaces, "list-environments-atespaces", "", "comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)")
 	cmd.Flags().DurationVar(&mCfg.egressPolicyCacheTTL, "egress-policy-cache-ttl", 0, "render ate-env-api's --egress-policy-cache-ttl: the TTL of the egress gateway's policy cache (Substrate's --egress-policy-cache-ttl), which the wait of SetEnvironmentEgressPolicy uses. Unset leaves the server's default, 10s, Substrate's default")
@@ -1110,9 +1119,10 @@ ate-env manifest workerpool`,
 	cmd.Flags().BoolVar(&mCfg.otlpInsecure, "otlp-insecure", false, "set OTEL_EXPORTER_OTLP_INSECURE=true: talk to the collector in plaintext")
 	cmd.Flags().Int32Var(&mCfg.metricsPort, "metrics-port", 0, "port ate-env-api serves Prometheus metrics on (--metrics-listen-addr), exposed on the container and the Service as \"metrics\" with prometheus.io scrape annotations; 0 leaves metrics off. The metrics listener has no authentication and no Host check")
 	cmd.Flags().BoolVar(&mCfg.podMonitoring, "pod-monitoring", false, "add a PodMonitoring (monitoring.googleapis.com/v1) that has Google Cloud Managed Service for Prometheus scrape the metrics port every "+podMonitoringInterval+"; needs --metrics-port and Managed Prometheus on the cluster. The pod keeps its prometheus.io annotations, so a cluster that also runs an annotation-based scraper scrapes the port twice")
-	cmd.Flags().BoolVar(&mCfg.networkPolicy, "network-policy", false, "add a NetworkPolicy, ate-env-api, that admits only what the other flags turn on: TCP to the API port from any source (see --network-policy-ingress-namespaces) and to --metrics-port from any source, and egress to ate-api-server's 443 and the atenet router's https and connect-tls ports in ate-system, DNS on port 53 to any destination, the Kubernetes API (--network-policy-kube-api) with --environment-metadata, and the --otlp-endpoint port to any destination with --enable-tracing; an endpoint on 443 thus opens 443 to every destination. A policy matches the pod port after Service DNAT, so the collector's Service port must equal its pod port. It needs --api-router-tls, and an --otlp-endpoint that names a port and that net/url.Parse accepts. It takes effect only where the network plugin enforces NetworkPolicy. Turning it off later leaves the object: kubectl -n <namespace> delete networkpolicy ate-env-api")
+	cmd.Flags().BoolVar(&mCfg.networkPolicy, "network-policy", false, "add a NetworkPolicy, ate-env-api, that admits only what the other flags turn on: TCP to the API port from any source (see --network-policy-ingress-namespaces) and to --metrics-port from any source, and egress to ate-api-server's 443 and the atenet router's https and connect-tls ports in ate-system, DNS on port 53 to any destination, the Kubernetes API (--network-policy-kube-api) with --environment-metadata or a cluster-issuer OIDC provider, external OIDC issuers (--network-policy-oidc-issuer) with an external provider in --api-oidc-config-file, and the --otlp-endpoint port to any destination with --enable-tracing; an endpoint on 443 thus opens 443 to every destination. A policy matches the pod port after Service DNAT, so the collector's Service port must equal its pod port. It needs --api-router-tls, and an --otlp-endpoint that names a port and that net/url.Parse accepts. It takes effect only where the network plugin enforces NetworkPolicy. Turning it off later leaves the object: kubectl -n <namespace> delete networkpolicy ate-env-api")
 	cmd.Flags().StringSliceVar(&mCfg.networkPolicyIngressNamespaces, "network-policy-ingress-namespaces", nil, "with --network-policy, admit the API port only from pods in these namespaces (comma-separated or repeated) that are not worker pods (label ate.dev/worker-pool); this blocks a Gateway, Ingress or LoadBalancer in front of the API, which reaches the pod from outside the cluster")
-	cmd.Flags().StringSliceVar(&mCfg.networkPolicyKubeAPIValues, "network-policy-kube-api", nil, "with --network-policy and --environment-metadata, required: an address of the Kubernetes API endpoints (kubectl get endpointslice kubernetes -n default) as IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port, e.g. 10.0.0.2:443 on GKE or 172.18.0.2:6443 on Kind (comma-separated or repeated). Render the policy again when the endpoints change")
+	cmd.Flags().StringSliceVar(&mCfg.networkPolicyKubeAPIValues, "network-policy-kube-api", nil, "with --network-policy and --environment-metadata or a cluster-issuer provider in --api-oidc-config-file, required: an address of the Kubernetes API endpoints (kubectl get endpointslice kubernetes -n default) as IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port, e.g. 10.0.0.2:443 on GKE or 172.18.0.2:6443 on Kind (comma-separated or repeated). Render the policy again when the endpoints change")
+	cmd.Flags().StringSliceVar(&mCfg.networkPolicyOIDCIssuerValues, "network-policy-oidc-issuer", nil, "with --network-policy and an external provider in --api-oidc-config-file, required: an address of each OIDC issuer and jwks_uri endpoint as IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port, e.g. 203.0.113.10:443 (comma-separated or repeated). Render the policy again when the endpoints change")
 
 	cmd.AddCommand(newManifestTemplateCommand())
 	cmd.AddCommand(newManifestWorkerPoolCommand())
@@ -1658,9 +1668,6 @@ func (c *manifestConfig) checkAPIAuthn(clientCASet, oidcSet bool) error {
 	if clientCASet && c.apiTLS == apiTLSOff {
 		return errors.New("--api-client-ca needs --api-tls=podcert or --api-tls=secret: ate-env-api refuses -tls-client-ca-file without -tls-cert-file at start")
 	}
-	if oidcSet && c.networkPolicy {
-		return errors.New("--api-oidc-config-file cannot be set with --network-policy: the NetworkPolicy has no egress to the issuers, which ate-env-api fetches discovery documents and keys from, so every OIDC token would fail")
-	}
 	return nil
 }
 
@@ -1689,6 +1696,7 @@ func (c *manifestConfig) readOIDCConfig(filePath string) error {
 		return path.Clean(s)
 	}
 	c.oidcDiscovery = false
+	c.oidcExternal = false
 	for _, p := range cfg.ProviderFiles() {
 		tok, ca := cleanPath(p.DiscoveryTokenFile), cleanPath(p.CertificateAuthorityFile)
 		if tok == oidcDiscoveryTokenFile && ca == oidcDiscoveryCAFile {
@@ -1700,6 +1708,7 @@ func (c *manifestConfig) readOIDCConfig(filePath string) error {
 				return fmt.Errorf("--api-oidc-config-file %s: provider %q names %s; a provider that uses %s must set discoveryTokenFile %s and certificateAuthorityFile %s", filePath, p.Name, f, oidcDiscoveryDir, oidcDiscoveryTokenFile, oidcDiscoveryCAFile)
 			}
 		}
+		c.oidcExternal = true
 	}
 	c.oidcConfig = data
 	return nil

@@ -1335,15 +1335,14 @@ def check_ca21_oidc_policy(
 
     It redeploys ate-env-api in ns with --api-tls podcert,
     --api-oidc-config-file for the cluster's own issuer,
-    --api-authz-policy-file (ca21_policy), --port-proxy-atespaces ns and
-    --api-port-capability-secret CA76_SECRET, which it creates first. The
-    render keeps the template, the images and WORKER_REPLICAS of
-    deploy_manifests and drops its other flags (metrics, environment
-    metadata, template GC, default egress policy), which neither check needs.
-    `ate-env manifest` refuses the OIDC flag with --network-policy, so this
-    phase renders no NetworkPolicy and deletes the
-    one of MH-13. It runs after every other check for that reason, and a
-    KEEP_CLUSTER cluster ends with this deployment.
+    --api-authz-policy-file (ca21_policy), --port-proxy-atespaces ns,
+    --api-port-capability-secret CA76_SECRET (which it creates first), and
+    --network-policy with --network-policy-kube-api for the cluster API
+    server endpoints. The render keeps the template, the images and
+    WORKER_REPLICAS of deploy_manifests and drops its other flags (metrics,
+    environment metadata, template GC, default egress policy), which neither
+    check needs. It runs after every other check, and a KEEP_CLUSTER cluster
+    ends with this deployment.
     Caller pods in CA21_NS run the ate-env CLI against the Service over TLS
     with projected ServiceAccount tokens:
     - the bound ServiceAccount creates an environment in ns, and gets
@@ -1359,6 +1358,9 @@ def check_ca21_oidc_policy(
     kctl = ["kubectl", f"--context={target.context}"]
     issuer = json.loads(lib.run(*kctl, "get", "--raw", "/.well-known/openid-configuration").stdout)["issuer"]
     lib.step(f"  cluster issuer: {issuer}")
+    kube_api = kube_api_endpoints(
+        json.loads(lib.run(*kctl, "-n", "default", "get", "endpointslice", "kubernetes", "-o", "json").stdout)
+    )
     with tempfile.TemporaryDirectory() as tmp_dir:
         oidc_file, policy_file = Path(tmp_dir) / "oidc.yaml", Path(tmp_dir) / "policy.yaml"
         # JSON is valid YAML.
@@ -1372,9 +1374,10 @@ def check_ca21_oidc_policy(
             "--api-authz-policy-file", str(policy_file),
             "--port-proxy-atespaces", ns,
             "--api-port-capability-secret", CA76_SECRET,
+            "--network-policy",
+            *[arg for ep in kube_api for arg in ("--network-policy-kube-api", ep)],
         ).stdout
     ensure_ca76_key_secret(kctl, ate_env, ns)
-    lib.run(*kctl, "-n", ns, "delete", "networkpolicy", "ate-env-api", "--ignore-not-found")
     lib.run(*kctl, "apply", "-f", "-", input=manifest)
     lib.run(*kctl, "-n", ns, "rollout", "status", "deploy/ate-env-api", "--timeout=180s", capture=False)
 

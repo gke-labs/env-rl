@@ -785,6 +785,11 @@ class _CA21Kubectl:
         out = ""
         if argv[-1] == "/.well-known/openid-configuration":
             out = json.dumps({"issuer": ISSUER, "jwks_uri": "https://172.18.0.2:6443/openid/v1/jwks"})
+        elif "get" in argv and "endpointslice" in argv:
+            out = json.dumps({
+                "endpoints": [{"addresses": ["172.18.0.2"]}],
+                "ports": [{"name": "https", "port": 6443, "protocol": "TCP"}],
+            })
         elif argv[:3] == ("ate-env", "manifest", "port-capability-secret"):
             out = "key-secret"
         elif argv[:2] == ("ate-env", "manifest"):
@@ -826,14 +831,15 @@ def _run_ca21(monkeypatch, fake: _CA21Kubectl):
     )
 
 
-def test_ca21_passes_and_deploys_oidc_without_the_network_policy(monkeypatch):
+def test_ca21_passes_and_deploys_oidc_with_network_policy(monkeypatch):
     fake = _CA21Kubectl(CA21_OK)
     _run_ca21(monkeypatch, fake)
     argvs = [a for a, _ in fake.calls]
     manifest = next(a for a in argvs if a[:2] == ("ate-env", "manifest"))
     assert manifest[manifest.index("--api-tls") + 1] == "podcert"
     assert manifest[manifest.index("--replicas") + 1] == e2e.WORKER_REPLICAS
-    assert not any(a.startswith("--network-policy") for a in manifest)
+    assert "--network-policy" in manifest
+    assert manifest[manifest.index("--network-policy-kube-api") + 1] == "172.18.0.2:6443"
     # The OIDC provider is the cluster's issuer, with the manifest's discovery paths (CA-17).
     oidc = json.loads(fake.files["--api-oidc-config-file"])
     assert oidc == e2e.ca21_oidc_config(ISSUER)
@@ -845,12 +851,12 @@ def test_ca21_passes_and_deploys_oidc_without_the_network_policy(monkeypatch):
             {"members": ["token:static"], "atespaces": ["ate-env"]},
         ]
     }
-    # The NetworkPolicy goes before the OIDC deployment is applied and rolled out.
-    del_np = argvs.index(("kubectl", "--context=kind-test", "-n", "ate-env", "delete", "networkpolicy", "ate-env-api", "--ignore-not-found"))
+    # The NetworkPolicy is updated by the applied manifest rather than deleted.
+    assert not any("delete" in a and "networkpolicy" in a for a in argvs)
     apply_manifest = next(i for i, (a, inp) in enumerate(fake.calls) if "apply" in a and inp == "rendered-manifest")
     rollout = argvs.index(("kubectl", "--context=kind-test", "-n", "ate-env", "rollout", "status", "deploy/ate-env-api", "--timeout=180s"))
     first_pod = next(i for i, (a, inp) in enumerate(fake.calls) if "apply" in a and inp and '"kind": "Pod"' in inp)
-    assert del_np < apply_manifest < rollout < first_pod
+    assert apply_manifest < rollout < first_pod
 
     pods = fake.pods()
     assert list(pods) == ["ca21-create", "ca21-other-atespace", "ca21-unbound", "ca21-wrong-audience", "ca21-delete"]

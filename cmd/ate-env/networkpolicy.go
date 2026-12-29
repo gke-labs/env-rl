@@ -54,19 +54,21 @@ const (
 // to stderr (MH-15).
 const networkPolicyNote = "note: the NetworkPolicy ate-env-api takes effect only where the cluster's network plugin enforces NetworkPolicy; elsewhere it blocks nothing\n"
 
-// kubeAPIPeer is one --network-policy-kube-api value: the CIDR and the port
-// of the Kubernetes API endpoints.
-type kubeAPIPeer struct {
+// ipBlockPeer is one --network-policy-kube-api or --network-policy-oidc-issuer
+// value: a CIDR and TCP port rendered as an ipBlock egress rule.
+type ipBlockPeer struct {
 	cidr string
 	port int32
 }
 
-// validateNetworkPolicy checks the NetworkPolicy flags against each other
-// and the flags they depend on, and parses their values into c. changed
-// reports whether a flag was set on the command line.
+// validateNetworkPolicy checks the NetworkPolicy flags that do not depend on
+// --api-oidc-config-file and parses their values into c. changed reports
+// whether a flag was set on the command line. validateNetworkPolicyPeers runs
+// after readOIDCConfig to validate --network-policy-kube-api and
+// --network-policy-oidc-issuer against the parsed OIDC providers.
 func (c *manifestConfig) validateNetworkPolicy(changed func(string) bool) error {
 	if !c.networkPolicy {
-		for _, f := range []string{"network-policy-ingress-namespaces", "network-policy-kube-api"} {
+		for _, f := range []string{"network-policy-ingress-namespaces", "network-policy-kube-api", "network-policy-oidc-issuer"} {
 			if changed(f) {
 				return fmt.Errorf("--%s needs --network-policy", f)
 			}
@@ -84,9 +86,6 @@ func (c *manifestConfig) validateNetworkPolicy(changed func(string) bool) error 
 			return fmt.Errorf("--network-policy-ingress-namespaces %q: %s", ns, strings.Join(errs, ", "))
 		}
 	}
-	if err := c.parseKubeAPIPeers(changed("network-policy-kube-api")); err != nil {
-		return err
-	}
 	if c.enableTracing && c.otlpEndpoint != "" {
 		port, err := otlpEndpointPort(c.otlpEndpoint)
 		if err != nil {
@@ -97,21 +96,42 @@ func (c *manifestConfig) validateNetworkPolicy(changed func(string) bool) error 
 	return nil
 }
 
+// validateNetworkPolicyPeers checks --network-policy-kube-api and
+// --network-policy-oidc-issuer after readOIDCConfig has populated
+// oidcDiscovery and oidcExternal.
+func (c *manifestConfig) validateNetworkPolicyPeers(changed func(string) bool) error {
+	if !c.networkPolicy {
+		return nil
+	}
+	if err := c.parseKubeAPIPeers(changed("network-policy-kube-api")); err != nil {
+		return err
+	}
+	return c.parseOIDCIssuerPeers(changed("network-policy-oidc-issuer"))
+}
+
 // parseKubeAPIPeers parses --network-policy-kube-api, which --network-policy
-// requires with --environment-metadata and refuses without it.
+// requires with --environment-metadata or a cluster-issuer provider in
+// --api-oidc-config-file, and refuses when neither is set (MH-10).
 func (c *manifestConfig) parseKubeAPIPeers(set bool) error {
-	if !c.environmentMetadata {
+	if !c.environmentMetadata && !c.oidcDiscovery {
 		if set {
-			return errors.New("--network-policy-kube-api needs --environment-metadata: without it ate-env-api does not call the Kubernetes API")
+			return errors.New("--network-policy-kube-api needs --environment-metadata or a cluster-issuer provider in --api-oidc-config-file: without either, ate-env-api does not call the Kubernetes API")
 		}
 		return nil
 	}
 	if len(c.networkPolicyKubeAPIValues) == 0 {
-		return errors.New("--network-policy with --environment-metadata needs --network-policy-kube-api: the address and port of the Kubernetes API endpoints (kubectl get endpointslice kubernetes -n default), e.g. 10.0.0.2:443")
+		switch {
+		case c.environmentMetadata && c.oidcDiscovery:
+			return errors.New("--network-policy with --environment-metadata and a cluster-issuer provider in --api-oidc-config-file needs --network-policy-kube-api: the address and port of the Kubernetes API endpoints (kubectl get endpointslice kubernetes -n default), e.g. 10.0.0.2:443")
+		case c.oidcDiscovery:
+			return errors.New("--network-policy with a cluster-issuer provider in --api-oidc-config-file needs --network-policy-kube-api: the address and port of the Kubernetes API endpoints (kubectl get endpointslice kubernetes -n default), e.g. 10.0.0.2:443")
+		default:
+			return errors.New("--network-policy with --environment-metadata needs --network-policy-kube-api: the address and port of the Kubernetes API endpoints (kubectl get endpointslice kubernetes -n default), e.g. 10.0.0.2:443")
+		}
 	}
 	c.networkPolicyKubeAPI = nil
 	for _, v := range c.networkPolicyKubeAPIValues {
-		peer, err := parseKubeAPIPeer(v)
+		peer, err := parseIPBlockPeer(v)
 		if err != nil {
 			return fmt.Errorf("--network-policy-kube-api %q: %w", v, err)
 		}
@@ -120,43 +140,67 @@ func (c *manifestConfig) parseKubeAPIPeers(set bool) error {
 	return nil
 }
 
-// parseKubeAPIPeer parses IP:port, CIDR:port, [IPv6]:port or
+// parseOIDCIssuerPeers parses --network-policy-oidc-issuer, which
+// --network-policy requires when --api-oidc-config-file configures an external
+// provider (not using oidcDiscoveryTokenFile), and refuses otherwise (MH-17).
+func (c *manifestConfig) parseOIDCIssuerPeers(set bool) error {
+	if !c.oidcExternal {
+		if set {
+			return errors.New("--network-policy-oidc-issuer needs an external provider in --api-oidc-config-file (a provider not using " + oidcDiscoveryTokenFile + "; cluster-issuer providers use --network-policy-kube-api)")
+		}
+		return nil
+	}
+	if len(c.networkPolicyOIDCIssuerValues) == 0 {
+		return errors.New("--network-policy with an external provider in --api-oidc-config-file needs --network-policy-oidc-issuer: the address and port (or CIDR:port) of each OIDC issuer and jwks_uri endpoint, e.g. 203.0.113.10:443")
+	}
+	c.networkPolicyOIDCIssuer = nil
+	for _, v := range c.networkPolicyOIDCIssuerValues {
+		peer, err := parseIPBlockPeer(v)
+		if err != nil {
+			return fmt.Errorf("--network-policy-oidc-issuer %q: %w", v, err)
+		}
+		c.networkPolicyOIDCIssuer = append(c.networkPolicyOIDCIssuer, peer)
+	}
+	return nil
+}
+
+// parseIPBlockPeer parses IP:port, CIDR:port, [IPv6]:port or
 // [IPv6 CIDR]:port. A bare IP becomes a /32 or /128.
-func parseKubeAPIPeer(v string) (kubeAPIPeer, error) {
+func parseIPBlockPeer(v string) (ipBlockPeer, error) {
 	host, portText, err := net.SplitHostPort(v)
 	if err != nil {
-		return kubeAPIPeer{}, fmt.Errorf("want IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port: %w", err)
+		return ipBlockPeer{}, fmt.Errorf("want IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port: %w", err)
 	}
 	port, err := parsePort(portText)
 	if err != nil {
-		return kubeAPIPeer{}, err
+		return ipBlockPeer{}, err
 	}
 	var prefix netip.Prefix
 	if strings.Contains(host, "/") {
 		prefix, err = netip.ParsePrefix(host)
 		if err != nil {
-			return kubeAPIPeer{}, err
+			return ipBlockPeer{}, err
 		}
 		if prefix != prefix.Masked() {
-			return kubeAPIPeer{}, fmt.Errorf("%s has bits set past its prefix length; the network is %s", host, prefix.Masked())
+			return ipBlockPeer{}, fmt.Errorf("%s has bits set past its prefix length; the network is %s", host, prefix.Masked())
 		}
 		if prefix.Addr().Is4In6() {
-			return kubeAPIPeer{}, fmt.Errorf("%s is an IPv4-mapped IPv6 CIDR; pass %s", host, netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96))
+			return ipBlockPeer{}, fmt.Errorf("%s is an IPv4-mapped IPv6 CIDR; pass %s", host, netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96))
 		}
 	} else {
 		addr, err := netip.ParseAddr(host)
 		if err != nil {
-			return kubeAPIPeer{}, err
+			return ipBlockPeer{}, err
 		}
 		if addr.Zone() != "" {
-			return kubeAPIPeer{}, fmt.Errorf("%s has a zone, which an ipBlock cannot hold", host)
+			return ipBlockPeer{}, fmt.Errorf("%s has a zone, which an ipBlock cannot hold", host)
 		}
 		if addr.Is4In6() {
-			return kubeAPIPeer{}, fmt.Errorf("%s is an IPv4-mapped IPv6 address; pass %s", host, addr.Unmap())
+			return ipBlockPeer{}, fmt.Errorf("%s is an IPv4-mapped IPv6 address; pass %s", host, addr.Unmap())
 		}
 		prefix = netip.PrefixFrom(addr, addr.BitLen())
 	}
-	return kubeAPIPeer{cidr: prefix.String(), port: port}, nil
+	return ipBlockPeer{cidr: prefix.String(), port: port}, nil
 }
 
 // parsePort parses a decimal TCP port from 1 to 65535.
@@ -242,12 +286,21 @@ func buildNetworkPolicy(cfg manifestConfig) *networkingv1.NetworkPolicy {
 		}},
 		{Ports: []networkingv1.NetworkPolicyPort{port(&udp, intstr.FromInt32(dnsPort)), port(&tcp, intstr.FromInt32(dnsPort))}},
 	}
-	for _, p := range cfg.networkPolicyKubeAPI {
-		egress = append(egress, networkingv1.NetworkPolicyEgressRule{
-			To:    []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: p.cidr}}},
-			Ports: []networkingv1.NetworkPolicyPort{port(&tcp, intstr.FromInt32(p.port))},
-		})
+	seenPeers := make(map[ipBlockPeer]bool, len(cfg.networkPolicyKubeAPI)+len(cfg.networkPolicyOIDCIssuer))
+	appendIPBlockPeers := func(peers []ipBlockPeer) {
+		for _, p := range peers {
+			if seenPeers[p] {
+				continue
+			}
+			seenPeers[p] = true
+			egress = append(egress, networkingv1.NetworkPolicyEgressRule{
+				To:    []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: p.cidr}}},
+				Ports: []networkingv1.NetworkPolicyPort{port(&tcp, intstr.FromInt32(p.port))},
+			})
+		}
 	}
+	appendIPBlockPeers(cfg.networkPolicyKubeAPI)
+	appendIPBlockPeers(cfg.networkPolicyOIDCIssuer)
 	if cfg.otlpPort != 0 {
 		egress = append(egress, networkingv1.NetworkPolicyEgressRule{
 			Ports: []networkingv1.NetworkPolicyPort{port(&tcp, intstr.FromInt32(cfg.otlpPort))},

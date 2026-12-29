@@ -827,11 +827,14 @@ and admits only the flows that the other flags turn on:
   `--port-proxy-host-suffix`) reaches the pod from outside the cluster and needs the default.
   Kubelet probes and `kubectl port-forward` come from the node, which policies do not filter.
 - Egress: TCP 443 to `ate-api-server` and the router's named ports `https` and `connect-tls` in
-  `ate-system`, and UDP and TCP 53 to any destination for DNS. With `--environment-metadata`, each
-  `--network-policy-kube-api` address (required) adds the Kubernetes API endpoints. With
-  `--enable-tracing`, the port of `--otlp-endpoint` opens to any destination, so the endpoint must
-  name a port, and an endpoint on 443 opens 443 everywhere. A policy matches the pod port after
-  Service DNAT, so the collector's Service port must equal its pod port.
+  `ate-system`, and UDP and TCP 53 to any destination for DNS. With `--environment-metadata` or a
+  cluster-issuer provider in `--api-oidc-config-file`, each `--network-policy-kube-api` address
+  (required) adds the Kubernetes API endpoints. With an external provider in
+  `--api-oidc-config-file`, each `--network-policy-oidc-issuer` address (required) adds the OIDC
+  issuer and `jwks_uri` endpoints. With `--enable-tracing`, the port of `--otlp-endpoint` opens to
+  any destination, so the endpoint must name a port, and an endpoint on 443 opens 443 everywhere. A
+  policy matches the pod port after Service DNAT, so the collector's Service port must equal its pod
+  port.
 
 ```bash
 # The Kubernetes API endpoints: 443 on GKE, 6443 on Kind.
@@ -1088,8 +1091,12 @@ audience that only `ate-env-api` accepts: each workload that can mint a token wi
 
 Limits:
 
-- `--api-oidc-config-file` fails with `--network-policy`, because the NetworkPolicy of section 7 has
-  no egress to the issuers, and every OIDC token would fail.
+- With `--network-policy`, `--api-oidc-config-file` requires `--network-policy-kube-api` for
+  cluster-issuer providers (those using `/var/run/secrets/ate-env-oidc/token`) and
+  `--network-policy-oidc-issuer` for external providers (both when an OIDC config mixes the two),
+  and fails with no output otherwise. Standard Kubernetes `NetworkPolicy` cannot select by DNS name,
+  so external issuer and `jwks_uri` IP changes break OIDC key refresh until the policy is rendered
+  again.
 - `ate-env manifest` mounts only the cleaned discovery paths under `/var/run/secrets/ate-env-oidc`
   above (not the `/run/secrets/ate-env-oidc` symlink alias). A provider that names another
   `certificateAuthorityFile` or `discoveryTokenFile` needs that file mounted by hand, and its

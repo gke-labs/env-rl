@@ -3014,6 +3014,7 @@ func TestMH6ManifestNoNetworkPolicyByDefault(t *testing.T) {
 	}
 	checkManifestFails(t, []string{"--network-policy-ingress-namespaces=probe"}, "--network-policy-ingress-namespaces", "--network-policy")
 	checkManifestFails(t, []string{"--environment-metadata", "--network-policy-kube-api=10.0.0.2:443"}, "--network-policy-kube-api", "--network-policy")
+	checkManifestFails(t, []string{"--network-policy-oidc-issuer=203.0.113.10:443"}, "--network-policy-oidc-issuer", "--network-policy")
 }
 
 // TestMH7NetworkPolicyIngress: MH-7, the policy selects ate-env-api, has
@@ -3137,6 +3138,8 @@ func TestMH10NetworkPolicyKubeAPI(t *testing.T) {
 		{[]string{"--network-policy-kube-api=[fd00::/64]:6443"}, []networkingv1.NetworkPolicyEgressRule{kubeAPI("fd00::/64", 6443)}},
 		{[]string{"--network-policy-kube-api=10.0.0.2:443,10.0.0.3:443", "--network-policy-kube-api=[fd00::1]:65535"},
 			[]networkingv1.NetworkPolicyEgressRule{kubeAPI("10.0.0.2/32", 443), kubeAPI("10.0.0.3/32", 443), kubeAPI("fd00::1/128", 65535)}},
+		{[]string{"--network-policy-kube-api=10.0.0.2:443,10.0.0.2/32:443", "--network-policy-kube-api=10.0.0.2:443"},
+			[]networkingv1.NetworkPolicyEgressRule{kubeAPI("10.0.0.2/32", 443)}},
 	} {
 		np := manifestNetworkPolicy(t, append(tc.flags, "--environment-metadata")...)
 		if want := append(mh9Egress(), tc.want...); !reflect.DeepEqual(np.Spec.Egress, want) {

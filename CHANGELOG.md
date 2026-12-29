@@ -7,6 +7,14 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `ate-env`: `ate-env manifest` now supports `--api-oidc-config-file` together with
+  `--network-policy` (`CA-17`, `MH-6`, `MH-10`, `MH-17`, #377). Cluster-issuer OIDC providers
+  (`discoveryTokenFile: /var/run/secrets/ate-env-oidc/token`) reuse `--network-policy-kube-api`
+  without requiring `--environment-metadata`, and external OIDC providers require explicit `ipBlock`
+  peers via `--network-policy-oidc-issuer` (`IP:port`, `CIDR:port`, `[IPv6]:port`, or
+  `[IPv6 CIDR]:port`, deduplicated across both flags; mixed configs require both flags, and unused
+  or missing peer flags fail with no output). The `CA-21` Kind e2e phase now exercises OIDC with
+  `--network-policy` and `--network-policy-kube-api` enabled.
 - `ate-env-api`: when `--environment-store=configmaps` is enabled, failed derived-template recreates
   (`AE-5`) now coordinate across replicas via a guard ConfigMap
   (`ate-env-recreate.<atespace>.<name>`, labeled `ate-env.dev/recreate-guard=true`) using only
