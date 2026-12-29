@@ -18,6 +18,8 @@ Do not run files in this directory directly; follow either recipe's `README.md`.
 
 ## Tests
 
+Runs in CI via `ci-python` using the `uni-agent` Python 3.12 environment (which provides `pyyaml`):
+
 ```bash
-python3 -m pytest examples/Qwen-common/tests -q
+uv run --frozen --python 3.12 --project integrations/uni-agent --extra test --group uni-agent pytest -q examples/Qwen-common/tests
 ```

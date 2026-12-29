@@ -25,7 +25,8 @@ if [ -f /workspace/cfg/lib.sh ]; then
   # shellcheck disable=SC1091
   source /workspace/cfg/lib.sh
 else
-  # shellcheck source=examples/Qwen-common/lib.sh
+  # shellcheck source-path=SCRIPTDIR
+  # shellcheck source=../Qwen-common/lib.sh
   source "$SCRIPT_DIR/../Qwen-common/lib.sh"
 fi
 
@@ -50,9 +51,13 @@ qwen_init_runtime_env
 : "${ROLLOUT_HYBRID_FLAGS:=1}"
 : "${ATE_ENV_ENDPOINT:=ate-env-api.ate-env.svc:7777}"; : "${ATE_TEMPLATE:=swe-2c6g}"
 : "${RAY_CPUS:=96}"
+TRAIN_SEED=""
+SANDBOX_START_WAIT_S=""
 MAX_MODEL_LEN=$((PROMPT_LENGTH + RESPONSE_LENGTH))
 
-qwen_install_base_deps
+MASK_UNFINISHED_EPISODE=False qwen_check_topology
+
+ALLOW_UNPINNED_CLIENT_FALLBACK=1 qwen_install_base_deps
 qwen_verify_imports
 
 CHECK_DISK_SPACE=0 qwen_download_model
@@ -73,7 +78,6 @@ qwen_probe_ate_env "$ATE_ENV_ENDPOINT" "$ATE_TEMPLATE" "$ACTOR_PREFIX"
 REPLICATE_DATASETS=0 qwen_ray_head_start_and_wait
 
 echo "=== Phase 5: verl separate_async (Megatron TP$TRAIN_TP CP$TRAIN_CP EP$TRAIN_EP | vLLM TP$ROLLOUT_TP x $((8 / ROLLOUT_TP))) ==="
-MASK_UNFINISHED_EPISODE=False qwen_check_topology
 
 cd /workspace/results
 RAY_EXTRA_OVERRIDES=()

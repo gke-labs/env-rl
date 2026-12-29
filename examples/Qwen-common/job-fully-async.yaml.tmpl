@@ -65,11 +65,14 @@ __GPU_EXTRA_ENV__
           limits:   {__RESOURCE_LIMITS__}
         volumeMounts:
         - {name: cfg, mountPath: /workspace/cfg}
+        - {name: images, mountPath: /workspace/cfg-images}
         - {name: work, mountPath: /workspace}
         - {name: dshm, mountPath: /dev/shm}
       volumes:
       - name: cfg
         configMap: {name: __JOB__, defaultMode: 0755}
+      - name: images
+        configMap: {name: __JOB_IMAGES_CM__}
       - name: work
         emptyDir: {}
       - name: dshm
@@ -112,11 +115,14 @@ __GPU_EXTRA_ENV__
           limits:   {__RESOURCE_LIMITS__}
         volumeMounts:
         - {name: cfg, mountPath: /workspace/cfg}
+        - {name: images, mountPath: /workspace/cfg-images}
         - {name: work, mountPath: /workspace}
         - {name: dshm, mountPath: /dev/shm}
       volumes:
       - name: cfg
         configMap: {name: __JOB__, defaultMode: 0755}
+      - name: images
+        configMap: {name: __JOB_IMAGES_CM__}
       - name: work
         emptyDir: {}
       - name: dshm

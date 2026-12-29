@@ -77,7 +77,7 @@ qwen_purge_envs() {
   fi
   local actors
   actors=$("$KUBECTL_ATE" --context "$KUBE_CONTEXT" get actors -a ate-env 2>/dev/null \
-    | awk -v p="^${prefix}-(probe-[0-9a-f]{8}|[0-9a-f]{12})$" 'NR>1 && $4 != "ACTOR_STATE_DELETING" && $2 ~ p {print $2}' || true)
+    | awk -v p="$prefix" 'NR>1 && $4 != "ACTOR_STATE_DELETING" && index($2, p "-") == 1 && substr($2, length(p) + 2) ~ /^(probe-[0-9a-f]{8}|[0-9a-f]{12})$/ {print $2}' || true)
   [ -n "$actors" ] || return 0
   local extra_flags=()
   if [ "${PURGE_ANY_STATE:-0}" = "1" ]; then
@@ -102,6 +102,7 @@ qwen_render_job() {
 import json
 import os
 import pathlib
+import re
 import sys
 
 tmpl_path = pathlib.Path(sys.argv[1])
@@ -110,17 +111,18 @@ text = tmpl_path.read_text(encoding="utf-8")
 
 def yq(val: str) -> str:
     """Return a YAML 1.2 double-quoted scalar."""
-    return json.dumps(val)
+    return json.dumps(val, ensure_ascii=False)
 
 
 def parse_kv_csv(raw: str, var_name: str) -> list[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     for item in raw.split(","):
-        if not item:
+        if not item.strip():
             continue
         if "=" not in item:
             raise SystemExit(f"{var_name}: entry {item!r} must be KEY=VALUE")
         k, v = item.split("=", 1)
+        k = k.strip()
         if not k:
             raise SystemExit(f"{var_name}: empty key in {item!r}")
         pairs.append((k, v))
@@ -214,6 +216,7 @@ inline_subs = {
     "__HEAD_SVC__": yq(head_svc),
     "__JOB__": yq(job),
     "__JOB_WORKER__": yq(f"{job}-worker"),
+    "__JOB_IMAGES_CM__": yq(f"{job}-images"),
     "__JOB_HF_SECRET__": yq(f"{job}-hf-token"),
     "__JOB_SUBSTRATE_SECRET__": yq(f"{job}-substrate-token"),
     "__RAY_HEAD_HOST__": yq(f"{head_svc}.default.svc"),
@@ -224,6 +227,7 @@ inline_subs = {
     "__RESOURCE_LIMITS__": resource_limits,
     "__DSHM_SIZE__": yq(dshm_size),
 }
+inline_re = re.compile("|".join(re.escape(k) for k in inline_subs))
 
 out_lines: list[str] = []
 for line in text.splitlines():
@@ -232,10 +236,7 @@ for line in text.splitlines():
         if block:
             out_lines.append(block)
         continue
-    for key, val in inline_subs.items():
-        if key in line:
-            line = line.replace(key, val)
-    out_lines.append(line)
+    out_lines.append(inline_re.sub(lambda m: inline_subs[m.group(0)], line))
 
 sys.stdout.write("\n".join(out_lines) + "\n")
 PY
@@ -281,10 +282,14 @@ qwen_pack_configmap() (
       --from-file=run_fully_async.sh="$RUN_SCRIPT" \
       --from-file=lib.sh="$common_dir/lib.sh" \
       --from-file=task_config.yaml="$common_dir/task_config.yaml.tmpl" \
-      "$images_flag" \
       --from-file=uni-agent-substrate.tgz="$tmp/uni-agent-substrate.tgz" \
       "$client_flag" \
       --from-file=offline-exclusions.txt="$REPO/benchmarking/swebench/offline-exclusions.txt" \
+      --dry-run=client -o yaml | "${KUBE[@]}" -n default apply --server-side --force-conflicts -f -
+  # Keep images.json(.gz) in a dedicated ConfigMap so large 8k+ image maps never
+  # push the scripts+tarballs ConfigMap past Kubernetes' 1 MiB raw limit.
+  "${KUBE[@]}" -n default create configmap "${JOB}-images" \
+      "$images_flag" \
       --dry-run=client -o yaml | "${KUBE[@]}" -n default apply --server-side --force-conflicts -f -
 )
 
@@ -306,7 +311,7 @@ qwen_down() {
   local job="$1" head_svc="$2" actor_prefix="$3" profile_cm="${4:-}"
   "${KUBE[@]}" -n default delete job "$job" "$job-worker" --ignore-not-found --wait=true
   "${KUBE[@]}" -n default delete service "$head_svc" --ignore-not-found
-  local cms=("$job")
+  local cms=("$job" "${job}-images")
   [ -n "$profile_cm" ] && cms+=("$profile_cm")
   "${KUBE[@]}" -n default delete configmap "${cms[@]}" --ignore-not-found
   "${KUBE[@]}" -n default delete secret "$job-hf-token" "$job-substrate-token" --ignore-not-found
@@ -411,16 +416,28 @@ for mod in ("megatron.bridge.models.conversion.auto_bridge", "swebench.harness.g
             tried.add(pkg); print(f"{mod}: installing missing leaf {pkg}", flush=True)
             subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-c", "/workspace/pins.txt", pkg])
 PY
+  local cfg_dir="${QWEN_CFG_DIR:-/workspace/cfg}"
+  local agent_dir="${QWEN_AGENT_DIR:-/workspace/agent}"
+  local client_dir="${QWEN_CLIENT_DIR:-/workspace/ate-client}"
   if [ -n "${ATE_ENV_CLIENT_REF:-}" ]; then
     qwen_pipq "git+https://github.com/gke-labs/env-rl.git@${ATE_ENV_CLIENT_REF}#subdirectory=clients/python"
-  elif [ -f /workspace/cfg/ate-env-rl.tgz ]; then
-    mkdir -p /workspace/agent/ate-env-rl && tar -C /workspace/agent/ate-env-rl -xzf /workspace/cfg/ate-env-rl.tgz && qwen_pipq /workspace/agent/ate-env-rl
-  elif [ -f /workspace/cfg/ate-client.tgz ]; then
-    mkdir -p /workspace/ate-client && tar -C /workspace/ate-client -xzf /workspace/cfg/ate-client.tgz && qwen_pipq /workspace/ate-client/python
-  else
+  elif [ -f "$cfg_dir/ate-env-rl.tgz" ]; then
+    mkdir -p "$agent_dir/ate-env-rl"
+    tar -C "$agent_dir/ate-env-rl" -xzf "$cfg_dir/ate-env-rl.tgz"
+    qwen_pipq "$agent_dir/ate-env-rl"
+  elif [ -f "$cfg_dir/ate-client.tgz" ]; then
+    mkdir -p "$client_dir"
+    tar -C "$client_dir" -xzf "$cfg_dir/ate-client.tgz"
+    qwen_pipq "$client_dir/python"
+  elif [ "${ALLOW_UNPINNED_CLIENT_FALLBACK:-0}" = "1" ]; then
     qwen_pipq "git+https://github.com/gke-labs/env-rl.git@main#subdirectory=clients/python"
+  else
+    echo "missing bundled ate-env-rl client tarball in $cfg_dir (expected ate-env-rl.tgz or ate-client.tgz)" >&2
+    exit 1
   fi
-  tar -C /workspace/agent -xzf /workspace/cfg/uni-agent-substrate.tgz && qwen_pipq --no-deps -e /workspace/agent/uni-agent
+  mkdir -p "$agent_dir"
+  tar -C "$agent_dir" -xzf "$cfg_dir/uni-agent-substrate.tgz"
+  qwen_pipq --no-deps -e "$agent_dir/uni-agent"
   echo "import uni_agent_substrate._register" > "$(python3 -c 'import site; print(site.getsitepackages()[0])')/uni_agent_substrate.pth"
 }
 
@@ -802,6 +819,7 @@ print(q + "weight_block_size=[128,128]")
 print(q + "modules_to_not_convert=[" + ",".join(f"'{m}'" for m in keep) + "]")
 print(f"fp8: {len(keep)} modules kept in bf16", file=sys.stderr)
 PY
+  # shellcheck disable=SC2034
   mapfile -t FP8_OVERRIDES < "$out_file"
 }
 
@@ -831,6 +849,7 @@ PY
   )
   if [ "$edge" != "0" ]; then
     echo "pipeline split: first/last stage $edge layers"
+    # shellcheck disable=SC2034
     PP_SPLIT=(
       +actor_rollout_ref.actor.megatron.override_transformer_config.num_layers_in_first_pipeline_stage="$edge"
       +actor_rollout_ref.actor.megatron.override_transformer_config.num_layers_in_last_pipeline_stage="$edge"
@@ -841,20 +860,29 @@ PY
 }
 
 # Unpack images.json (or images.json.gz) and render task_config.yaml safely.
-# Optional args: <cfg_dir> <agent_dir> (defaults: /workspace/cfg /workspace/agent)
+# Optional args: <cfg_dir> <agent_dir> [images_dir]
+# (defaults: /workspace/cfg /workspace/agent /workspace/cfg-images)
 qwen_render_task_config() {
   local cfg_dir="${1:-/workspace/cfg}"
   local agent_dir="${2:-/workspace/agent}"
+  local images_dir="${3:-/workspace/cfg-images}"
   mkdir -p "$agent_dir"
-  if [ -f "$cfg_dir/images.json.gz" ]; then
+  if [ -f "$images_dir/images.json.gz" ]; then
+    gunzip -c "$images_dir/images.json.gz" > "$agent_dir/images.json"
+  elif [ -f "$images_dir/images.json" ]; then
+    cp "$images_dir/images.json" "$agent_dir/images.json"
+  elif [ -f "$cfg_dir/images.json.gz" ]; then
     gunzip -c "$cfg_dir/images.json.gz" > "$agent_dir/images.json"
   elif [ -f "$cfg_dir/images.json" ]; then
     cp "$cfg_dir/images.json" "$agent_dir/images.json"
+  else
+    echo "missing images.json(.gz) in $images_dir or $cfg_dir" >&2
+    exit 1
   fi
   export ATE_ENV_IMAGE_DIGESTS="$agent_dir/images.json"
   python3 - "$cfg_dir/task_config.yaml" "$agent_dir/task_config.yaml" \
     "$ATE_ENV_ENDPOINT" "$ATE_TEMPLATE" "${ACTOR_PREFIX}" "${AGENT_MAX_STEPS:-100}" "${SANDBOX_START_WAIT_S:-}" <<'PY'
-import json, pathlib, sys
+import json, pathlib, re, sys
 
 src, dst, endpoint, template, actor_prefix, max_steps_raw, start_wait_raw = sys.argv[1:8]
 try:
@@ -873,11 +901,12 @@ if start_wait_raw:
     start_wait_line = f"      start_wait_s: {start_wait}"
 
 subs = {
-    "__ATE_ENV_ENDPOINT__": json.dumps(endpoint),
-    "__ATE_TEMPLATE__": json.dumps(template),
-    "__ACTOR_PREFIX__": json.dumps(actor_prefix),
+    "__ATE_ENV_ENDPOINT__": json.dumps(endpoint, ensure_ascii=False),
+    "__ATE_TEMPLATE__": json.dumps(template, ensure_ascii=False),
+    "__ACTOR_PREFIX__": json.dumps(actor_prefix, ensure_ascii=False),
     "__AGENT_MAX_STEPS__": str(max_steps),
 }
+subs_re = re.compile("|".join(re.escape(k) for k in subs))
 
 out_lines: list[str] = []
 for line in pathlib.Path(src).read_text(encoding="utf-8").splitlines():
@@ -885,10 +914,7 @@ for line in pathlib.Path(src).read_text(encoding="utf-8").splitlines():
         if start_wait_line:
             out_lines.append(start_wait_line)
         continue
-    for key, val in subs.items():
-        if key in line:
-            line = line.replace(key, val)
-    out_lines.append(line)
+    out_lines.append(subs_re.sub(lambda m: subs[m.group(0)], line))
 
 pathlib.Path(dst).write_text("\n".join(out_lines) + "\n", encoding="utf-8")
 PY
@@ -1117,7 +1143,17 @@ qwen_build_common_verl_overrides() {
 
 qwen_run_verl_train() {
   if [ "${DRY_RUN:-0}" = "1" ]; then
-    printf '%s\n' "${OVERRIDES[@]}"
+    local item
+    for item in "${OVERRIDES[@]}"; do
+      case "$item" in
+        *SUBSTRATE_ENV_AUTH_TOKEN=*)
+          printf '%s\n' "${item%%SUBSTRATE_ENV_AUTH_TOKEN=*}SUBSTRATE_ENV_AUTH_TOKEN=<redacted>"
+          ;;
+        *)
+          printf '%s\n' "$item"
+          ;;
+      esac
+    done
     if [ "${DRY_RUN_VERIFY_HYDRA:-0}" = "1" ]; then
       python3 /workspace/uni-agent/verl/scripts/print_cfg.py --config-name=ppo_megatron_trainer "${OVERRIDES[@]}" > /workspace/results/resolved_cfg.txt
       grep -nE "trainer_mode|quantization|pipeline_model_parallel_size|num_layers_in_(first|last)|nnodes" /workspace/results/resolved_cfg.txt | head -20

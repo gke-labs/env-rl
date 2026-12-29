@@ -37,8 +37,16 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
-# shellcheck source=examples/Qwen-common/lib.sh
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=../Qwen-common/lib.sh
 source "$HERE/../Qwen-common/lib.sh"
+
+if [ -n "${JOB_SUFFIX:-}" ]; then
+  if [[ "$JOB_SUFFIX" == *$'\n'* ]] || [[ ! "$JOB_SUFFIX" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ ]]; then
+    echo "invalid JOB_SUFFIX: must match ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" >&2
+    exit 2
+  fi
+fi
 
 PROFILE="${PROFILE:-397b-v1}"
 PROFILE_FILE="${PROFILE_FILE:-$HERE/profiles/$PROFILE.env}"
@@ -58,6 +66,10 @@ render_job() {
     echo "$PROFILE_FILE must set NNODES_TRAIN, NNODES_ROLLOUT, MEM_REQUEST, EPH_REQUEST"
     exit 2
   }
+  if [[ ! "$nnodes_train" =~ ^[1-9][0-9]*$ ]] || [[ ! "$nnodes_rollout" =~ ^[1-9][0-9]*$ ]]; then
+    echo "$PROFILE_FILE: NNODES_TRAIN and NNODES_ROLLOUT must be positive integers" >&2
+    exit 2
+  fi
   head_extra="ACTOR_PREFIX=${ACTOR_PREFIX}"
   worker_extra=$(printf 'ATE_ENV_ENDPOINT=ate-env-api.ate-env.svc:7777\nACTOR_PREFIX=%s' "$ACTOR_PREFIX")
 
@@ -96,9 +108,9 @@ up_job() (
 
 case "${1:-up}" in
   render) render_job ;;
-  up)     qwen_init_kube_context; qwen_check_substrate "$IMAGES_JSON"; qwen_purge_envs "$ACTOR_PREFIX"; up_job
+  up)     qwen_init_kube_context; qwen_check_substrate "$IMAGES_JSON"; PURGE_ANY_STATE=0 qwen_purge_envs "$ACTOR_PREFIX"; up_job
           echo "started $JOB (profile $PROFILE: $(qwen_profile_get "$PROFILE_FILE" MODEL_ID), $(qwen_profile_get "$PROFILE_FILE" NNODES_TRAIN) trainer + $(qwen_profile_get "$PROFILE_FILE" NNODES_ROLLOUT) rollout nodes); follow with: $0 logs" ;;
   logs)   qwen_init_kube_context; "${KUBE[@]}" -n default logs -f "job/$JOB" ;;
-  down)   qwen_init_kube_context; qwen_down "$JOB" "$HEAD_SVC" "$ACTOR_PREFIX" "${JOB}-profile" ;;
+  down)   qwen_init_kube_context; PURGE_ANY_STATE=0 qwen_down "$JOB" "$HEAD_SVC" "$ACTOR_PREFIX" "${JOB}-profile" ;;
   *)      echo "usage: [PROFILE=35b-easy|35b-v1|397b-smoke|397b-easy|397b-v1] [JOB_SUFFIX=x] $0 [up|render|logs|down]"; exit 2 ;;
 esac

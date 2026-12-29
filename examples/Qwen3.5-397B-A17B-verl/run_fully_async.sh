@@ -22,7 +22,8 @@ if [ -f /workspace/cfg/lib.sh ]; then
   # shellcheck disable=SC1091
   source /workspace/cfg/lib.sh
 else
-  # shellcheck source=examples/Qwen-common/lib.sh
+  # shellcheck source-path=SCRIPTDIR
+  # shellcheck source=../Qwen-common/lib.sh
   source "$SCRIPT_DIR/../Qwen-common/lib.sh"
 fi
 
@@ -64,7 +65,7 @@ qwen_verify_imports
 # and image resolution work with a digest-pinned image the run will actually use.
 if [ "$ROLE" = "head" ] && [ "${DRY_RUN:-0}" != "1" ]; then
   echo "=== Phase 1b (head): ate-env-api probe on template $ATE_TEMPLATE ==="
-  PROBE_IMAGE=$(gunzip -c /workspace/cfg/images.json.gz | python3 -c 'import json, sys; print(next(iter(json.load(sys.stdin).values())))')
+  PROBE_IMAGE=$(gunzip -c /workspace/cfg-images/images.json.gz | python3 -c 'import json, sys; print(next(iter(json.load(sys.stdin).values())))')
   qwen_probe_ate_env "$ATE_ENV_ENDPOINT" "$ATE_TEMPLATE" "$ACTOR_PREFIX" "$PROBE_IMAGE" "$SANDBOX_START_WAIT_S"
 fi
 

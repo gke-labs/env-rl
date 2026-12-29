@@ -32,7 +32,8 @@
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
-# shellcheck source=examples/Qwen-common/lib.sh
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=../Qwen-common/lib.sh
 source "$HERE/../Qwen-common/lib.sh"
 
 JOB="verl-qwen3p5-35b-swe"
@@ -75,6 +76,7 @@ ENV
   EPH_REQUEST="300Gi" \
   DSHM_SIZE="128Gi" \
   WORKER_INDEXED="0" \
+  PROFILE_CONFIGMAP="" \
   HEAD_EXTRA_ENV="$head_extra" \
   WORKER_EXTRA_ENV="$worker_extra" \
     qwen_render_job
