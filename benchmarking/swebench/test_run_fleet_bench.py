@@ -297,6 +297,7 @@ def test_unit_helpers_duration_graders_and_labels(tmp_path, monkeypatch):
 
 
 def test_loader_label_keys_are_the_go_loaders():
+    """SL-40: keep LOADER_LABEL_KEYS equal to Go's LoaderLabelKeys."""
     src = (_REPO_ROOT / "internal" / "benchmarking" / "swebench" / "run.go").read_text(encoding="utf-8")
     keys = re.search(r"var LoaderLabelKeys = \[\]string\{(.*?)\n\}", src, re.S)
     assert keys, "run.go has no LoaderLabelKeys"

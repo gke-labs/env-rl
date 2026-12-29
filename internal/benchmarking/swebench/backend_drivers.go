@@ -130,6 +130,19 @@ func ValidateAdoptDriver(backend, access string, adopt bool) error {
 	return nil
 }
 
+// ValidateSnapshotDriver refuses -snapshot-after-setup on any driver other than
+// the ate-env API over Substrate: only EnvBackend implements Snapshotter.
+// Backend and access default to that driver when empty.
+func ValidateSnapshotDriver(backend, access string, snapshotAfterSetup bool) error {
+	if !snapshotAfterSetup {
+		return nil
+	}
+	if (backend != "" && backend != "substrate") || (access != "" && access != "ate-env-api") {
+		return fmt.Errorf("-snapshot-after-setup needs the ate-env API backend (-backend substrate -access ate-env-api); %s/%s cannot snapshot environments", backend, access)
+	}
+	return nil
+}
+
 // ValidateReadFileDriver refuses trajectories with Step.Read actions on
 // drivers whose sandboxes do not implement FileReader (such as agent-sandbox).
 func ValidateReadFileDriver(backend, access string, hasRead bool) error {

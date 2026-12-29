@@ -27,7 +27,10 @@ import (
 	"github.com/agent-substrate/env/internal/benchmarking/schema"
 )
 
-var nonZeroExitRe = regexp.MustCompile(`(?i)\b(?:exit(?:ed)?(?:\s+with\s+code)?\s+-?\d+|exit\s+-?\d+,\s*expected\s+-?\d+|returncode=-?\d+)`)
+var (
+	nonZeroExitRe              = regexp.MustCompile(`(?i)\b(?:exit(?:ed)?(?:\s+with\s+code)?\s+-?\d+|exit\s+-?\d+,\s*expected\s+-?\d+|returncode=-?\d+)`)
+	createFromSnapshotPrefixRe = regexp.MustCompile(`^create \S+ from snapshot \S+: `)
+)
 
 type faultBucketKey struct {
 	tier     schema.FaultTier
@@ -208,9 +211,9 @@ func (ft *faultTracker) Add(e Event) {
 		}
 	}
 
-	// Teardown operations (delete / reap) happen after or outside a rollout and
-	// never drop an already-scored episode.
-	if e.Event == EventDelete || e.Event == EventReap || (e.Event == EventPhase && e.Name == "delete") {
+	// Teardown operations (delete / snapshot_delete / reap) happen after or
+	// outside a rollout and never drop an already-scored episode.
+	if e.Event == EventDelete || e.Event == EventSnapshotDelete || e.Event == EventReap || (e.Event == EventPhase && e.Name == "delete") {
 		if !e.OK {
 			ft.postRolloutErrors++
 			tier, cat := ClassifyEventFault(e, true)
@@ -416,7 +419,7 @@ func midEpisodeEvent(ev Event, inEpisode bool) bool {
 		return true
 	}
 	switch ev.Event {
-	case EventWake, EventSuspend, EventFork:
+	case EventWake, EventSuspend, EventFork, EventSnapshotCreate, EventSnapshotDelete:
 		return true
 	case EventPhase:
 		switch ev.Name {
@@ -836,9 +839,14 @@ func isNoCapacityError(msgLower string) bool {
 	) {
 		return true
 	}
-	if strings.Contains(msgLower, "resourceexhausted") &&
-		!containsAny(msgLower, "error 429", "ratelimitexceeded", "snapshot", "suspend", "restore", "delete") {
-		return true
+	if strings.Contains(msgLower, "resourceexhausted") {
+		// Strip EnvBackend.CreateFromSnapshot's wrapper so "from snapshot <id>"
+		// does not mask a capacity quota error, while keeping real snapshot
+		// quota errors in the underlying message filtered out.
+		detail := createFromSnapshotPrefixRe.ReplaceAllString(msgLower, "")
+		if !containsAny(detail, "error 429", "ratelimitexceeded", "snapshot", "suspend", "restore", "delete") {
+			return true
+		}
 	}
 	return false
 }
@@ -858,7 +866,7 @@ func isSandboxCrashError(msgLower string) bool {
 }
 
 func isSnapshotRestoreEventOrError(ev Event, msgLower string) bool {
-	if ev.Event == EventSuspend || ev.Event == EventFork {
+	if ev.Event == EventSuspend || ev.Event == EventFork || ev.Event == EventSnapshotCreate || ev.Event == EventSnapshotDelete {
 		return true
 	}
 	if ev.Event == EventPhase && (ev.Name == "snapshot" || ev.Name == "suspend" || ev.Name == "fork" || ev.Name == "resume") {

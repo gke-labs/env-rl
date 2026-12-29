@@ -264,6 +264,13 @@ func TestObserveHelpers(t *testing.T) {
 		t.Errorf("create_to_ready{ok} count = %v, want 1", got)
 	}
 	m.InitAtespace("ate-env")
+	if got := counterValue(t, m, MetricSnapshotDeleteFailed, map[string]string{"atespace": "ate-env"}); got != 0 {
+		t.Errorf("snapshot_delete_failed{ate-env} before count = %v, want a pre-initialized 0", got)
+	}
+	m.CountSnapshotDeleteFailed("ate-env")
+	if got := counterValue(t, m, MetricSnapshotDeleteFailed, map[string]string{"atespace": "ate-env"}); got != 1 {
+		t.Errorf("snapshot_delete_failed{ate-env} count = %v, want 1", got)
+	}
 	if got := counterValue(t, m, MetricTemplateQuotaRefused, map[string]string{"atespace": "ate-env"}); got != 0 {
 		t.Errorf("template_quota_refused{ate-env} before count = %v, want a pre-initialized 0", got)
 	}
@@ -314,6 +321,7 @@ func TestNilMetrics(t *testing.T) {
 	m.InitAtespace("a")
 	m.ObserveWakeWait(WakeOutcomeError, time.Second)
 	m.ObserveCreateToReady("a", ReadyStatusOK, time.Second)
+	m.CountSnapshotDeleteFailed("a")
 	m.CountTemplateQuotaRefused("a")
 	m.CountTemplateGCDeleted("a", TemplateGCReasonFailed, false)
 	m.CountTemplateGCDeleteFailed("a")

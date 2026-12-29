@@ -268,10 +268,15 @@ replaying. If the control plane is slow or hangs, that state check can add up to
 `--wake-state-read-cap` (default 5s, or `--wake-budget` when smaller) before a fast-path
 `Unavailable` proceeds to wake or returns `Unavailable`. For raw `StreamProcessOutput` callers or
 older SDKs that do not implement client-side resume, opt-in `-stream-output-resume` (or
-`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default) reopens broken guest output streams mid-stream
-after the first forwarded message from `request_offset + forwarded_bytes` (up to 3 consecutive
-empty reopens; off by default to avoid multiplying retry budgets with resuming SDKs and to keep
-per-reopen caller authz).
+`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default; `ate-env manifest` does not render this flag)
+reopens broken guest output streams mid-stream after the first forwarded message from
+`request_offset + forwarded_bytes` with jittered backoff (up to 3 consecutive reopens that forward
+no non-empty output or `exit`). Leave it off when using resuming SDKs or `Process.Attach`: each
+reopen can wait up to `--wake-budget`, skips caller authentication and atespace authorization,
+multiplies retry budgets with resuming SDKs, absorbs cuts so `ate_env.output_resumes` (`RS-31`,
+`RS-32`) does not count them, and hides mid-stream cuts from `Process.Attach` (so `Attach` skips
+dropping its cut `WriteProcessInput` stream per `AT-38`, skips resending `ResizeProcess` per
+`AT-9`, and affects `AT-34`).
 
 Two start failures also end the wait at once, because waiting cannot fix them, and mark the call's
 trailing metadata with `ate-env-start-failure`, so a client can retry the work on a fresh
@@ -616,13 +621,17 @@ the quota count drops once that cache expires.
 - **Kubernetes API rate limit:** Template store reads/writes and `AE-5` cross-replica recreate
   guards (even with `--template-gc-idle=0` whenever `--environment-store=configmaps` is enabled,
   coalesced per replica per pending/failed derived template) share `--environment-store-qps`
-  (default `50`) and `--environment-store-burst` (default `100`) with environment TTL renewals.
+  (default `50`) and `--environment-store-burst` (default `100`) with environment TTL renewals and
+  snapshot deletion records (`ate-snap.<atespace>.<id>`).
   With `T = min(D, F)` and `G = min(T / 10, 1h)`, 5,000 active templates add up to 14 writes/s per
   replica at the default `F = 1h` (`G = 6m`), 42 writes/s at `F = 20m` (`G = 2m`), or 1.4 writes/s
   at `D = F = 24h` (`G = 1h`). Mark renewals cap at 25 concurrent marks per batch (at most 0.83
-  writes/s mean per replica, sent as a burst of up to 25 concurrent writes every 30 s). Size
-  `--environment-store-qps` and `--api-replicas` for the combined TTL, template-GC, and `AE-5` guard
-  write load.
+  writes/s mean per replica, sent as a burst of up to 25 concurrent writes every 30 s). Each 30 s
+  snapshot sweep also sends one single-name `List` read per unborrowed, stale, or refused due
+  snapshot (plus one `Delete` or `Update`; borrowed due snapshots send no Kubernetes read), and
+  `DeleteSnapshot(force=true)` sends one `List` read (plus one `Delete` when a matching record
+  exists). Size `--environment-store-qps` and `--api-replicas` for the combined TTL, template-GC,
+  `AE-5` guard, and snapshot read and write load.
 - **Direct Substrate callers:** `bench`'s direct mode and other clients that create actors outside
   `ate-env-api` do not write `last_used`. The sweep also checks `ListActors` only in each
   template's own atespace, so a direct Substrate actor in another atespace referencing the template
@@ -635,6 +644,20 @@ the quota count drops once that cache expires.
   `ate_env_api_template_gc_delete_failed_total{atespace}`. Uses of that template return
   `FailedPrecondition` until you remove the template (`kubectl-ate delete actor-template`) or its
   record (`kubectl -n <namespace> delete configmap ate-env-tmpl.<atespace>.<template>`).
+
+With `--environment-store=configmaps` (`ate-env manifest --environment-metadata`), `ate-env-api`
+also enables deferred snapshot deletion and automatic cleanup of ephemeral `fork-*` tags using
+`ate-snap.<atespace>.<id>` ConfigMaps labeled `ate-env.dev/snapshot-atespace` and
+`ate-env.dev/snapshot-state` (`active`, `deleting`, or `failed`), with no change to the Kubernetes
+Role. `DeleteSnapshot(force=false)` and completed `ForkEnvironment` calls from `id` without
+`snapshot_id` mark the tag `deleting`, and each replica's 30 s sweep deletes the tag after a 60 s
+grace window (`DefaultSnapshotDeleteGrace`) once zero actors in the atespace borrow it. Pre-upgrade
+or store-off `fork-*` tags without a ConfigMap stay untouched; list them with
+`ListSnapshots(include_internal=true)` and remove them with `DeleteSnapshot`. After 5 counted
+refusals (at least 15 s apart), the sweep labels the record `ate-env.dev/snapshot-state=failed`,
+logs once, and increments `ate_env_api_snapshot_delete_failed_total{atespace}`. Find stuck records
+with `kubectl -n <namespace> get configmaps -l ate-env.dev/snapshot-state=failed`, then retry with
+`DeleteSnapshot` (once the tag is deletable) or delete the ConfigMap.
 
 Layers must be self-contained: the `1.37-musl` busybox is static, while the glibc build fails
 on images with an older libc. The runnable version is

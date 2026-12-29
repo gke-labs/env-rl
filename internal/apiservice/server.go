@@ -33,6 +33,7 @@ import (
 	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/envstore"
 	"github.com/agent-substrate/env/internal/routertls"
+	"github.com/agent-substrate/env/internal/snapstore"
 	"github.com/agent-substrate/env/internal/telemetry"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"github.com/google/uuid"
@@ -75,8 +76,16 @@ type Server struct {
 	// (internal/envstore) and, when set, coordinates cross-replica AE-5
 	// failed-template recreates via ate-env-recreate.<atespace>.<name>
 	// ConfigMaps. Nil, the default, means the store is off: when
-	// TemplateGCIdle is also zero, the server makes no call to Kubernetes.
+	// SnapshotStore is also nil and TemplateGCIdle is zero, the server makes
+	// no call to Kubernetes.
 	Store *envstore.Store
+	// SnapshotStore keeps snapshot deletion tombstones and ephemeral fork-*
+	// tag cleanup records (internal/snapstore). When non-nil,
+	// DeleteSnapshot(force=false) defers deletion through SweepSnapshots and
+	// ForkEnvironment records ephemeral fork-* tags for cleanup (SN-7, SN-16).
+	// Nil, the default, keeps DeleteSnapshot synchronous and leaves fork-*
+	// tags for manual deletion. Set it before the server serves.
+	SnapshotStore *snapstore.Store
 	// TemplateStore keeps derived-template last-use records, GC marks, and the
 	// GC epoch (internal/envstore.TemplateStore). Required when TemplateGCIdle
 	// is positive. Set it before the server serves.
@@ -204,9 +213,9 @@ type Server struct {
 	StreamOutputResume bool
 
 	// Metrics, when set, receives the create_to_ready and wake_wait
-	// observations, counts deadline delete failures, derived-template quota
-	// refusals, template GC deletes and failures, and tolerated template
-	// last-use write failures, and tracks the atespaces
+	// observations, counts deadline and snapshot delete failures,
+	// derived-template quota refusals, template GC deletes and failures, and
+	// tolerated template last-use write failures, and tracks the atespaces
 	// ate_env_api_environments reports (see EnvironmentCounts). Nil records
 	// nothing.
 	Metrics *telemetry.Metrics
@@ -233,9 +242,18 @@ type Server struct {
 	// forkOps coalesces concurrent ForkEnvironment suspend/tag preparations
 	// on the same source environment (#69).
 	forkOps forkCoalescer
-	// now returns the wall clock for template GC timestamps written to or
-	// compared against shared objects (records, epoch, template create_time).
-	// Local elapsed-time deadlines and timers always use time.Now.
+	// forkRecords bounds and drains detached ephemeral fork-* snapshot store
+	// writes (SN-7).
+	forkRecords forkRecordPool
+	// snapshotSweepSpaceCursor and snapshotSweepTick rotate atespaces and
+	// shuffle due candidates across SweepSnapshots passes so backlogs and
+	// stalled RPCs do not starve later items (SN-16).
+	snapshotSweepSpaceCursor atomic.Uint64
+	snapshotSweepTick        atomic.Uint64
+	// now returns the wall clock for template GC and snapshot store timestamps
+	// written to or compared against shared objects (records, epoch, template
+	// create_time). Local elapsed-time deadlines and timers always use
+	// time.Now.
 	now func() time.Time
 }
 
@@ -259,8 +277,10 @@ func New(client *ate.Client, routerAddr, hostSuffix string) *Server {
 	}
 }
 
-// Close releases any pooled router connections held by the server and rejects
-// subsequent guest sessions with Unavailable.
+// Close releases any pooled router connections held by the server, rejects
+// subsequent guest sessions with Unavailable, and drains in-flight detached
+// fork-tag snapshot store writes for up to forkRecordDrainTimeout before
+// canceling them.
 func (s *Server) Close() {
 	s.routerPoolMu.Lock()
 	s.routerClosed = true
@@ -270,6 +290,7 @@ func (s *Server) Close() {
 	for _, c := range conns {
 		_ = c.Close()
 	}
+	s.forkRecords.close()
 }
 
 func (s *Server) isRouterClosed() bool {
@@ -373,7 +394,9 @@ func (s *Server) isRouterClosed() bool {
 // NotFound when the snapshot does not exist, is a golden tag, or has a scope
 // other than TAG_SCOPE_ATESPACE; FailedPrecondition when the snapshot is
 // pending or deleting, or when no ActorTemplate in atespace matches its
-// template UID or the matching template has delete_time set.
+// template UID or the matching template has delete_time set; Unavailable when
+// SnapshotStore is set and has not synced, holds an unreadable record for the
+// snapshot, or holds a deleting record while the tag has no UID.
 // Other control plane failures are mapped by toGRPCError.
 func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (resp *ateenvv1alpha.CreateEnvironmentResponse, retErr error) {
 	if req.GetId() == "" {
@@ -445,11 +468,13 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 		checkedAt = checked
 		readerDeadline = readerDL
 	} else {
+		var snapUID string
 		if sourceSnap != "" {
-			_, tmpl, err := s.resolveReadySnapshot(ctx, atespace, sourceSnap)
+			snapTag, tmpl, err := s.resolveReadySnapshot(ctx, atespace, sourceSnap)
 			if err != nil {
 				return nil, err
 			}
+			snapUID = snapTag.GetMetadata().GetUid()
 			templateName = tmpl.GetMetadata().GetName()
 			setSpanTemplateAttributes(ctx, atespace, templateName)
 		}
@@ -458,6 +483,14 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 			return nil, err
 		}
 		defer release()
+		if sourceSnap != "" {
+			// Re-check the informer after useDirectTemplate in case the
+			// snapshot was marked deleting (or recreated and marked deleting)
+			// while waiting on a template lock or GC mark.
+			if err := s.recheckSnapshotNotDeleting(ctx, atespace, sourceSnap, snapUID); err != nil {
+				return nil, err
+			}
+		}
 		checkedAt = checked
 		readerDeadline = readerDL
 	}
@@ -1520,7 +1553,7 @@ func saturatingAddInt64(base, delta int64) int64 {
 // isResumableGuestStreamErr reports whether a guest-leg StreamProcessOutput
 // error is resumable per RS-C while the caller context is live.
 func isResumableGuestStreamErr(ctx context.Context, err error, trailer metadata.MD) bool {
-	if ctx.Err() != nil {
+	if callerContextErr(ctx) != nil {
 		return false
 	}
 	if len(trailer.Get(StartFailureKey)) > 0 {
@@ -1605,18 +1638,19 @@ func (s *Server) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputReque
 		first = false
 		if err != nil {
 			isEOF := errors.Is(err, io.EOF)
-			if ctx.Err() != nil {
+			if !s.StreamOutputResume || !forwardedAny || forwardedExit {
 				if isEOF {
 					return nil
 				}
-				return status.FromContextError(ctx.Err()).Err()
+				return err
 			}
-			canResume := s.StreamOutputResume && forwardedAny && !forwardedExit &&
-				((isEOF && req.GetFollow()) || (!isEOF && isResumableGuestStreamErr(ctx, err, clientStream.Trailer())))
-			if !canResume {
-				if isEOF {
-					return nil
-				}
+			if isEOF && !req.GetFollow() {
+				return nil
+			}
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return cerr
+			}
+			if !isEOF && !isResumableGuestStreamErr(ctx, err, clientStream.Trailer()) {
 				return err
 			}
 			if inReopen && !reopenForwarded {
@@ -1628,15 +1662,21 @@ func (s *Server) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputReque
 					return err
 				}
 			}
-			if s.ReactiveWake && s.awakeEnvs != nil && ctx.Err() == nil {
+			if berr := waitWithContext(ctx, assignWorkerRetryDelay(emptyReopens)); berr != nil {
+				return berr
+			}
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return cerr
+			}
+			if s.ReactiveWake && s.awakeEnvs != nil {
 				s.awakeEnvs.Remove(targetActor)
 			}
 			closeFn()
 			closeFn = noopClose
 			conn2, outCtx2, closeFn2, fastPath2, werr := s.guestSession(ctx, atespace, envID, true)
 			if werr != nil {
-				if ctx.Err() != nil {
-					return status.FromContextError(ctx.Err()).Err()
+				if cerr := callerContextErr(ctx); cerr != nil {
+					return cerr
 				}
 				return werr
 			}
@@ -1647,8 +1687,8 @@ func (s *Server) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputReque
 			clientStream, err = ateenvv1alpha.NewProcessServiceClient(conn).StreamProcessOutput(outCtx, reopenReq)
 			if err != nil {
 				s.evictOnGuestUnavailable(ctx, targetActor, err)
-				if ctx.Err() != nil {
-					return status.FromContextError(ctx.Err()).Err()
+				if cerr := callerContextErr(ctx); cerr != nil {
+					return cerr
 				}
 				return err
 			}
@@ -1660,17 +1700,25 @@ func (s *Server) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputReque
 			return err
 		}
 		forwardedAny = true
-		if inReopen {
-			reopenForwarded = true
-			emptyReopens = 0
-		}
+		hasProgress := false
 		switch out := msg.GetOutput().(type) {
 		case *ateenvv1alpha.ProcessOutput_Stdout:
-			forwardedStdout = saturatingAddInt64(forwardedStdout, int64(len(out.Stdout)))
+			if len(out.Stdout) > 0 {
+				forwardedStdout = saturatingAddInt64(forwardedStdout, int64(len(out.Stdout)))
+				hasProgress = true
+			}
 		case *ateenvv1alpha.ProcessOutput_Stderr:
-			forwardedStderr = saturatingAddInt64(forwardedStderr, int64(len(out.Stderr)))
+			if len(out.Stderr) > 0 {
+				forwardedStderr = saturatingAddInt64(forwardedStderr, int64(len(out.Stderr)))
+				hasProgress = true
+			}
 		case *ateenvv1alpha.ProcessOutput_Exit:
 			forwardedExit = true
+			hasProgress = true
+		}
+		if inReopen && hasProgress {
+			reopenForwarded = true
+			emptyReopens = 0
 		}
 	}
 }

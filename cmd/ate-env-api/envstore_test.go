@@ -30,7 +30,10 @@ import (
 	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/envstore"
 	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
+	"github.com/agent-substrate/env/internal/snapstore"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -210,6 +213,27 @@ func TestTG43FailedIdleMinimum(t *testing.T) {
 	}
 }
 
+func selectsOnlyLabel(sel labels.Selector, key string) bool {
+	return sel != nil && !sel.Empty() && sel.Matches(labels.Set{key: "ate-env"})
+}
+
+// stallListMaps blocks List calls whose non-empty label selector matches
+// matchLabel until ctx ends, then returns an empty list so client-go's
+// reflector exits cleanly inside synctest without triggering its global
+// wall-clock-seeded error backoff.
+type stallListMaps struct {
+	corev1client.ConfigMapInterface
+	matchLabel string
+}
+
+func (m stallListMaps) List(ctx context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error) {
+	if sel, err := labels.Parse(opts.LabelSelector); err == nil && selectsOnlyLabel(sel, m.matchLabel) {
+		<-ctx.Done()
+		return &corev1.ConfigMapList{}, nil
+	}
+	return m.ConfigMapInterface.List(ctx, opts)
+}
+
 func TestStartEnvironmentStores(t *testing.T) {
 	t.Run("idle_zero_starts_no_template_informer", func(t *testing.T) {
 		synctest.Test(t, func(bt *testing.T) {
@@ -222,17 +246,25 @@ func TestStartEnvironmentStores(t *testing.T) {
 				bt.Fatal(err)
 			}
 			synctest.Wait()
-			if svc.Store == nil || svc.TemplateStore != nil || svc.TemplateGCIdle != 0 || svc.TemplateGCDryRun {
-				bt.Fatalf("unexpected server state: store=%v tstore=%v idle=%s dry=%v",
-					svc.Store, svc.TemplateStore, svc.TemplateGCIdle, svc.TemplateGCDryRun)
+			if svc.Store == nil || svc.SnapshotStore == nil || !svc.SnapshotStore.HasSynced() ||
+				svc.TemplateStore != nil || svc.TemplateGCIdle != 0 || svc.TemplateGCDryRun {
+				bt.Fatalf("unexpected server state: store=%v sstore=%v tstore=%v idle=%s dry=%v",
+					svc.Store, svc.SnapshotStore, svc.TemplateStore, svc.TemplateGCIdle, svc.TemplateGCDryRun)
 			}
+			var sawSnap bool
 			for _, a := range k8s.Actions() {
 				if la, ok := a.(k8stesting.ListActionImpl); ok {
 					r := la.GetListRestrictions()
-					if r.Labels.String() == envstore.LabelTemplateAtespace || strings.Contains(r.Fields.String(), envstore.TemplateEpochName) {
+					if selectsOnlyLabel(r.Labels, snapstore.LabelAtespace) {
+						sawSnap = true
+					}
+					if selectsOnlyLabel(r.Labels, envstore.LabelTemplateAtespace) || strings.Contains(r.Fields.String(), envstore.TemplateEpochName) {
 						bt.Fatalf("unexpected template list with idle=0: %+v", r)
 					}
 				}
+			}
+			if !sawSnap {
+				bt.Fatal("expected snapshot store informer list on shared client")
 			}
 			cancel()
 		})
@@ -249,8 +281,9 @@ func TestStartEnvironmentStores(t *testing.T) {
 				bt.Fatal(err)
 			}
 			synctest.Wait()
-			if svc.Store == nil || svc.TemplateStore == nil || !svc.TemplateStore.HasSynced() {
-				bt.Fatalf("stores not ready: store=%v tstore=%v", svc.Store, svc.TemplateStore)
+			if svc.Store == nil || svc.SnapshotStore == nil || !svc.SnapshotStore.HasSynced() ||
+				svc.TemplateStore == nil || !svc.TemplateStore.HasSynced() {
+				bt.Fatalf("stores not ready: store=%v sstore=%v tstore=%v", svc.Store, svc.SnapshotStore, svc.TemplateStore)
 			}
 			if svc.TemplateGCIdle != 2*time.Hour || svc.TemplateGCFailedIdle != 30*time.Minute || !svc.TemplateGCDryRun {
 				bt.Fatalf("flags = (%s, %s, %v), want (2h, 30m, true)",
@@ -260,19 +293,53 @@ func TestStartEnvironmentStores(t *testing.T) {
 			if _, err := k8s.CoreV1().ConfigMaps("ate-env").Get(ctx, envstore.TemplateEpochName, metav1.GetOptions{}); err != nil {
 				bt.Fatalf("expected epoch created by initial sweep: %v", err)
 			}
-			var sawEnv, sawTmpl bool
+			var sawEnv, sawSnap, sawTmpl bool
 			for _, a := range k8s.Actions() {
 				if la, ok := a.(k8stesting.ListActionImpl); ok {
-					sel := la.GetListRestrictions().Labels.String()
-					if sel == envstore.LabelTemplateAtespace {
+					sel := la.GetListRestrictions().Labels
+					switch {
+					case selectsOnlyLabel(sel, envstore.LabelTemplateAtespace):
 						sawTmpl = true
-					} else if strings.Contains(sel, envstore.LabelAtespace) {
+					case selectsOnlyLabel(sel, snapstore.LabelAtespace):
+						sawSnap = true
+					case selectsOnlyLabel(sel, envstore.LabelAtespace):
 						sawEnv = true
 					}
 				}
 			}
-			if !sawEnv || !sawTmpl {
-				bt.Fatalf("shared client selectors: sawEnv=%v sawTmpl=%v, want both true", sawEnv, sawTmpl)
+			if !sawEnv || !sawSnap || !sawTmpl {
+				bt.Fatalf("shared client selectors: sawEnv=%v sawSnap=%v sawTmpl=%v, want all true", sawEnv, sawSnap, sawTmpl)
+			}
+			cancel()
+			synctest.Wait()
+		})
+	})
+
+	// SN-8: a failed snapshot store sync leaves all stores unset and skips
+	// starting the template store.
+	t.Run("snapshot_store_run_failure_leaves_server_unset", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			ctx, cancel := context.WithCancel(bt.Context())
+			defer cancel()
+			k8s := fake.NewSimpleClientset()
+			maps := stallListMaps{
+				ConfigMapInterface: k8s.CoreV1().ConfigMaps("ate-env"),
+				matchLabel:         snapstore.LabelAtespace,
+			}
+			ctrl := fakecontrol.New()
+			svc := apiservice.New(ate.NewControlClient(ctrl.Client()), "127.0.0.1:1", "")
+			err := startEnvironmentStores(ctx, maps, "ate-env", svc, time.Hour, time.Hour, false)
+			if err == nil || !strings.Contains(err.Error(), "--environment-store") || !strings.Contains(err.Error(), "snapstore:") {
+				bt.Fatalf("err = %v, want error naming --environment-store and snapstore", err)
+			}
+			if svc.Store != nil || svc.SnapshotStore != nil || svc.TemplateStore != nil {
+				bt.Fatalf("expected stores unset on failure, got store=%v sstore=%v tstore=%v",
+					svc.Store, svc.SnapshotStore, svc.TemplateStore)
+			}
+			for _, a := range k8s.Actions() {
+				if la, ok := a.(k8stesting.ListActionImpl); ok && selectsOnlyLabel(la.GetListRestrictions().Labels, envstore.LabelTemplateAtespace) {
+					bt.Fatal("template store started after snapshot store failed")
+				}
 			}
 			cancel()
 			synctest.Wait()
@@ -297,8 +364,9 @@ func TestStartEnvironmentStores(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "--template-gc-idle") {
 				bt.Fatalf("err = %v, want error naming --template-gc-idle", err)
 			}
-			if svc.Store != nil || svc.TemplateStore != nil {
-				bt.Fatalf("expected stores unset on failure, got store=%v tstore=%v", svc.Store, svc.TemplateStore)
+			if svc.Store != nil || svc.SnapshotStore != nil || svc.TemplateStore != nil {
+				bt.Fatalf("expected stores unset on failure, got store=%v sstore=%v tstore=%v",
+					svc.Store, svc.SnapshotStore, svc.TemplateStore)
 			}
 			cancel()
 		})

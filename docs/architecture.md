@@ -68,12 +68,13 @@ from inside the environment).
   (`-warm-max-probes-per-node`, `placement.go`), egress policies (`egresspolicy.go`),
   `CheckEnvironmentEgress` (`egresscheck.go`), the wait of `SetEnvironmentEgressPolicy`
   (`egresswait.go`, `-egress-policy-cache-ttl`), and `ProbeEnvironment` (`probe.go`).
-- **Calls**: `internal/ate.Client`, `internal/envstore.Store` (under
-  `-environment-store=configmaps`), `internal/envstore.TemplateStore` (under `--template-gc-idle`,
-  sharing the environment store's `ConfigMapInterface`), and `atenet` via `s.guestSession`
-  (`routerConns` when pooled). The egress wait and `ProbeEnvironment` call `s.routerConn`, the dial
-  of `guestSession` without the wake, so that their probes do not resume a suspended environment
-  (enforced by `EG-40`/`EG-41` tests and `TestAE24ProbeSendsNoRouterRequestUnlessRunning`).
+- **Calls**: `internal/ate.Client`, `internal/envstore.Store` and `internal/snapstore.Store` (under
+  `-environment-store=configmaps`, sharing one `ConfigMapInterface`),
+  `internal/envstore.TemplateStore` (under `--template-gc-idle`, sharing the same
+  `ConfigMapInterface`), and `atenet` via `s.guestSession` (`routerConns` when pooled). The egress
+  wait and `ProbeEnvironment` call `s.routerConn`, the dial of `guestSession` without the wake, so
+  that their probes do not resume a suspended environment (enforced by `EG-40`/`EG-41` tests and
+  `TestAE24ProbeSendsNoRouterRequestUnlessRunning`).
 - **Must not do**: Must not run local commands, buffer full files, or track processes in memory.
   `guestSession` checks `s.ensureAwake` (or `boundedAwakeCache`) and closes unpooled conns.
 
@@ -320,10 +321,12 @@ Key non-obvious points:
   router's five-minute route timeout. `ate-env-api` sends the headers of `StreamProcessOutput` once
   `guestSession` and the guest stream open succeed, so a stream of a silent command gets them and
   its window. Under `-reactive-wake`, the `WF-11` replay of a first read that fails with
-  `Unavailable` wakes the environment after the headers. Each reopen is a new call, so it goes
-  through `guestSession` and `ensureAwake` and wakes a suspended environment. A guest `NotFound` for
-  the process returns `ProcessLostError` in both SDKs. The raw `Process.Output` and
-  `Process.output()` streams do not resume.
+  `Unavailable` wakes the environment after the headers. When opt-in `-stream-output-resume`
+  (`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default) is enabled on `ate-env-api`, broken guest legs
+  also reopen mid-stream server-side after the first forwarded message (`RS-33` to `RS-36`, `RS-43`,
+  `RS-44`). Otherwise each reopen is a new call, so it goes through `guestSession` and `ensureAwake`
+  and wakes a suspended environment. A guest `NotFound` for the process returns `ProcessLostError`
+  in both SDKs. The raw `Process.Output` and `Process.output()` streams do not resume on the client.
 
 ### 3. Suspend and delete an environment
 
@@ -364,16 +367,19 @@ Key non-obvious points:
 
 - **`ate-env-api` keeps no local durable state**: In-memory state is `ate.Client.guestPool`
   (`evictGuest` on `Delete`), `routerConns` (`-router-pool-size`), `boundedAwakeCache`
-  (`-reactive-wake`), `mcp.Server`, `imageTemplateLocks`, and `internal/envstore`. Under
-  `-environment-store=configmaps` (`-environment-store-qps`, `-environment-store-burst`),
-  `internal/envstore` keeps one `ConfigMap` per actor UID (`SweepOrphans`, `ActorUIDs`) plus
-  `ate-env-recreate.<atespace>.<template>` guard `ConfigMap`s labeled
-  `ate-env.dev/recreate-guard=true` for cross-replica `AE-5` coordination (`SweepRecreateGuards`).
-  Under `--template-gc-idle` (with `--environment-store=configmaps`), `envstore.TemplateStore` runs
-  a second informer on the same client over `ate-env-tmpl.<atespace>.<template>` `ConfigMap`s
-  labeled `ate-env.dev/template-atespace` and keeps the unlabeled `ate-env-template-gc` epoch
-  `ConfigMap` (`RunTemplateGCSweep`, `SweepTemplates`, `SweepTemplateRecords`, `TG-9` to `TG-38`,
-  `TG-40` to `TG-45`).
+  (`-reactive-wake`), `mcp.Server`, `imageTemplateLocks`, `internal/envstore`, and
+  `internal/snapstore`. Under `-environment-store=configmaps` (`-environment-store-qps`,
+  `-environment-store-burst`), `internal/envstore` keeps one `ConfigMap` per actor UID
+  (`SweepOrphans`, `ActorUIDs`) plus `ate-env-recreate.<atespace>.<template>` guard `ConfigMap`s
+  labeled `ate-env.dev/recreate-guard=true` for cross-replica `AE-5` coordination
+  (`SweepRecreateGuards`), and `internal/snapstore` runs a separate informer on the same client over
+  `ate-snap.<atespace>.<id>` `ConfigMap`s labeled `ate-env.dev/snapshot-atespace` for deferred
+  snapshot deletion and ephemeral `fork-*` tag cleanup (`SweepSnapshots`, `SweepOrphans`, `TagUIDs`,
+  `SN-7`, `SN-8`, `SN-16`). Under `--template-gc-idle` (with `--environment-store=configmaps`),
+  `envstore.TemplateStore` runs another informer on the same client over
+  `ate-env-tmpl.<atespace>.<template>` `ConfigMap`s labeled `ate-env.dev/template-atespace` and
+  keeps the unlabeled `ate-env-template-gc` epoch `ConfigMap` (`RunTemplateGCSweep`,
+  `SweepTemplates`, `SweepTemplateRecords`, `TG-9` to `TG-38`, `TG-40` to `TG-45`).
 - **Substrate control plane (`ateapi`) is the source of truth**: Stores actor records, templates,
   worker pool allocations, and state transitions in PostgreSQL.
 - **Snapshots**: Suspended actors persist memory pages and filesystem layers in object storage

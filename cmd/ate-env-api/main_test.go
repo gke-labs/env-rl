@@ -404,6 +404,9 @@ func TestResolveGuestRPCOptions(t *testing.T) {
 	}
 }
 
+// TestResolveStreamOutputResume checks RS-33 (-stream-output-resume and
+// ATE_ENV_STREAM_OUTPUT_RESUME precedence, whitespace trimming, and invalid
+// value rejection).
 func TestResolveStreamOutputResume(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -415,8 +418,12 @@ func TestResolveStreamOutputResume(t *testing.T) {
 		{name: "default off"},
 		{name: "env true", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "true"}, want: true},
 		{name: "env false", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "false"}, want: false},
+		{name: "whitespace-padded env true", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "  true\t"}, want: true},
+		{name: "whitespace-only env uses default", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "   "}, want: false},
 		{name: "flag false overrides env true", args: []string{"-stream-output-resume=false"}, env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "true"}, want: false},
 		{name: "flag true overrides env false", args: []string{"-stream-output-resume=true"}, env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "false"}, want: true},
+		{name: "explicit flag false overrides invalid env", args: []string{"-stream-output-resume=false"}, env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "not-a-bool"}, want: false},
+		{name: "explicit flag true overrides invalid env", args: []string{"-stream-output-resume=true"}, env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "not-a-bool"}, want: true},
 		{name: "invalid env fails", env: map[string]string{"ATE_ENV_STREAM_OUTPUT_RESUME": "not-a-bool"}, wantErr: true},
 	}
 	for _, tc := range cases {

@@ -28,6 +28,7 @@ internal/
   reporter/              # Fleet inventory snapshot writer: control-plane and Kubernetes lists, bucket and directory stores
   routertls/             # TLS config: dynamic SPIFFE client certificate and CA reload
   sidecarenv/            # Sidecar-only env: ATE_SIDECAR_ENV_<NAME> on the container; Take strips it for the sidecars
+  snapstore/             # ConfigMap store: snapshot deletion tombstones, fork-* GC records, and orphan sweep
   telemetry/             # OpenTelemetry tracing setup and Prometheus metric collectors
   tool/                  # Generic MCP tool registry
   unknownfields/         # gRPC interceptors rejecting requests with unknown protobuf fields

@@ -110,6 +110,7 @@ LOADER_LABEL_KEYS = frozenset({
     "create_width",
     "adopt",
     "wake_width",
+    "snapshot_after_setup",
 })
 
 _DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")

@@ -1360,7 +1360,13 @@ class Client:
         source_snapshot: str | None = None,
         snapshot_id: str | None = None,
     ) -> ForkResult:
-        """Fork as ``fork`` does and return ``ForkResult(environments, source_tag)``."""
+        """Fork as ``fork`` does and return ``ForkResult(environments, source_tag)``.
+
+        With ``--environment-store=configmaps`` on, the server marks an
+        internal ``fork-*`` tag (from ``id`` without ``snapshot_id``) as
+        ``SnapshotStatus.DELETING`` once all coalesced fork callers finish, so
+        passing it as ``source_snapshot`` raises ``FailedPreconditionError``.
+        """
         req = env_pb2.ForkEnvironmentRequest(
             id=id or "",
             atespace=atespace,
@@ -1510,16 +1516,22 @@ class Client:
     ) -> None:
         """Delete one snapshot in ``atespace``.
 
-        Without ``force``, the server refuses the delete with
-        ``FailedPreconditionError`` when any environment in ``atespace`` still
-        borrows the snapshot's durable URI. With ``force=True``, the server
-        skips the borrower check and deletes the tag directly, making any
-        borrowing environment unrecoverable. Golden tags and tags with a scope
-        other than ``TAG_SCOPE_ATESPACE`` always raise
-        ``FailedPreconditionError``, a concurrent UID or version change raises
-        ``RpcError`` with ``ABORTED``, and a missing snapshot raises
-        ``NotFoundError``. ``timeout`` (seconds
-        or timedelta) bounds the RPC on the wire.
+        Without ``force``, a server without ``--environment-store=configmaps``
+        scans borrowers synchronously and raises ``FailedPreconditionError``
+        when any environment in ``atespace`` still borrows the snapshot's
+        durable URI. With ``--environment-store=configmaps`` on, the server
+        marks the snapshot ``SnapshotStatus.DELETING`` (even with zero
+        borrowers) and deletes it after a 60 s grace window once no environment
+        borrows it. With ``force=True``, the server skips the borrower check
+        and deletes the tag directly (removing any matching snapshot store
+        record), making any borrowing environment unrecoverable. Golden tags
+        and tags with a scope other than ``TAG_SCOPE_ATESPACE`` always raise
+        ``FailedPreconditionError``, a concurrent UID, version, or store-record
+        change raises ``RpcError`` with ``ABORTED``, a snapshot store write
+        failure (with ``force=False``, leaving the tag in place) raises
+        ``RpcError`` with ``UNAVAILABLE``, and a missing snapshot raises
+        ``NotFoundError``. ``timeout`` (seconds or timedelta) bounds the RPC on
+        the wire.
         """
         rpc_timeout = _grpc_timeout(timeout)
         req = env_pb2.DeleteSnapshotRequest(id=id, atespace=atespace, force=force)
