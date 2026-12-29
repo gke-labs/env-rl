@@ -70,6 +70,13 @@ const (
 	// DeleteSnapshot are served, CreateEnvironment accepts source_snapshot, and
 	// ForkEnvironment accepts source_snapshot and snapshot_id.
 	FeatureSnapshots = "snapshots"
+	// FeatureSnapshotPolicy: the server runs with the snapshot store, so
+	// CreateSnapshot accepts labels and time_to_live, ListSnapshots accepts
+	// label_selector, ForkEnvironment accepts snapshot_time_to_live,
+	// SetSnapshotTimeToLive is served, and expired snapshots enter deferred
+	// deletion. Without the name, those policy operations are refused with
+	// FailedPrecondition.
+	FeatureSnapshotPolicy = "snapshot_policy"
 	// FeatureDefaultEgressPolicy: the server runs with a default egress
 	// policy, thus CreateEnvironment without egress_policy and ForkEnvironment
 	// with source_snapshot write that policy. Without the name, such an
@@ -117,6 +124,9 @@ func (s *Server) features() []string {
 	}
 	if s.Store != nil {
 		f = append(f, FeatureTimeToLive, FeatureLabels)
+	}
+	if s.SnapshotStore != nil {
+		f = append(f, FeatureSnapshotPolicy)
 	}
 	if s.DefaultEgressPolicy != nil {
 		f = append(f, FeatureDefaultEgressPolicy)

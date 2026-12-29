@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 import grpc
+from google.protobuf.timestamp_pb2 import Timestamp
 
 from ate_env_rl._gen.ateenv.v1alpha import (
     env_pb2,
@@ -160,7 +161,10 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.template_uids: dict[str, set[str]] = {}
         self.snapshot_deadlines: list[float | None] = []
         self.snapshot_list_page_sizes: list[int] = []
+        self.last_create_snapshot_request: env_pb2.CreateSnapshotRequest | None = None
+        self.last_list_snapshots_request: env_pb2.ListSnapshotsRequest | None = None
         self.last_delete_snapshot_request: env_pb2.DeleteSnapshotRequest | None = None
+        self.last_set_snapshot_ttl_request: env_pb2.SetSnapshotTimeToLiveRequest | None = None
         self.snapshot_fail: tuple[grpc.StatusCode, str] | None = None
         self._fork_tag_seq = 0
         self._fork_id_seq = 0
@@ -751,6 +755,29 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         rem = context.time_remaining()
         self.snapshot_deadlines.append(rem if rem is not None and rem < 1e9 else None)
 
+    @staticmethod
+    async def _parse_snapshot_ttl(field_name: str, duration, context) -> int:
+        if abs(duration.nanos) >= 1_000_000_000:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, f"{field_name}: nanos out of range"
+            )
+        if (duration.seconds > 0 and duration.nanos < 0) or (
+            duration.seconds < 0 and duration.nanos > 0
+        ):
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"{field_name}: seconds and nanos have different signs",
+            )
+        if duration.seconds < 0 or duration.nanos < 0:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"{field_name} is negative")
+        max_ns = (1 << 63) - 1
+        total_ns = duration.seconds * 1_000_000_000 + duration.nanos
+        if total_ns > max_ns:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, f"{field_name} exceeds maximum duration"
+            )
+        return total_ns
+
     async def _validate_new_snapshot_id(
         self, field_name: str, atespace: str, snap_id: str, context
     ) -> None:
@@ -775,6 +802,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
                 grpc.StatusCode.INVALID_ARGUMENT,
                 f"{field_name} {snap_id!r} matches an ActorTemplate UID",
             )
+
+    async def _check_snapshot_absent(self, atespace: str, snap_id: str, context) -> None:
         key = (atespace, snap_id)
         if key in self.snapshots or key in self.published_snapshots or key in self.golden_snapshots:
             await context.abort(
@@ -809,6 +838,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         snap_id: str,
         source: env_pb2.Environment,
         origin: int,
+        ttl_ns: int = 0,
     ) -> env_pb2.Snapshot:
         tmpl = env_pb2.Template(
             name=source.template.name or "default-template",
@@ -824,6 +854,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             origin=origin,
         )
         snap.create_time.FromDatetime(datetime.now(timezone.utc))
+        if ttl_ns > 0:
+            snap.expire_time.FromNanoseconds(snap.create_time.ToNanoseconds() + ttl_ns)
         self.snapshots[(atespace, snap_id)] = snap
         self.snapshot_borrowers[(atespace, snap_id)] = set()
         return snap
@@ -845,6 +877,17 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT, "source_snapshot and snapshot_id are exclusive"
             )
+        has_snap_ttl = request.HasField("snapshot_time_to_live")
+        if request.source_snapshot and has_snap_ttl:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "source_snapshot and snapshot_time_to_live are exclusive",
+            )
+        if not request.snapshot_id and has_snap_ttl:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "snapshot_time_to_live requires snapshot_id",
+            )
         if request.source_snapshot:
             if not _DNS_1123_LABEL.fullmatch(request.source_snapshot):
                 await context.abort(
@@ -857,6 +900,11 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
                 )
         if request.snapshot_id and not _DNS_1123_LABEL.fullmatch(request.id):
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "id must be a DNS label")
+        snap_ttl_ns = 0
+        if has_snap_ttl:
+            snap_ttl_ns = await self._parse_snapshot_ttl(
+                "snapshot_time_to_live", request.snapshot_time_to_live, context
+            )
         count = request.count or len(request.ids)
         if not 1 <= count <= 64:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"count {request.count} is outside 1 to 64")
@@ -866,6 +914,12 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             await self._validate_new_snapshot_id(
                 "snapshot_id", atespace, request.snapshot_id, context
             )
+            if snap_ttl_ns > 0 and not self.environment_store:
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "snapshot_time_to_live needs the environment store",
+                )
+            await self._check_snapshot_absent(atespace, request.snapshot_id, context)
         base = request.id or request.source_snapshot
         if len(base) > 50:
             base = base[:50].rstrip("-")
@@ -896,7 +950,19 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             selector = request.worker_selector or source.worker_selector
             if request.snapshot_id:
                 source_tag = request.snapshot_id
-                self._store_snapshot(atespace, source_tag, source, env_pb2.SNAPSHOT_ORIGIN_USER)
+                try:
+                    self._store_snapshot(
+                        atespace,
+                        source_tag,
+                        source,
+                        env_pb2.SNAPSHOT_ORIGIN_USER,
+                        ttl_ns=snap_ttl_ns,
+                    )
+                except ValueError:
+                    await context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "snapshot_time_to_live: deadline is out of range",
+                    )
             else:
                 self._fork_tag_seq += 1
                 source_tag = f"fork-{self._fork_tag_seq:016x}"
@@ -913,6 +979,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
     async def CreateSnapshot(self, request, context):
         await self._check_auth(context)
         self._record_snapshot_deadline(context)
+        self.last_create_snapshot_request = request
         if self.snapshot_fail is not None:
             await context.abort(*self.snapshot_fail)
         atespace = request.atespace or "ate-env"
@@ -922,7 +989,20 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT, "source_environment_id must be a DNS label"
             )
+        ttl_ns = 0
+        if request.HasField("time_to_live"):
+            ttl_ns = await self._parse_snapshot_ttl("time_to_live", request.time_to_live, context)
+        await self._validate_labels("labels", request.labels, context)
         await self._validate_new_snapshot_id("id", atespace, request.id, context)
+        if ttl_ns > 0 and not self.environment_store:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION, "time_to_live needs the environment store"
+            )
+        if request.labels and not self.environment_store:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION, "labels needs the environment store"
+            )
+        await self._check_snapshot_absent(atespace, request.id, context)
         source = self.environments.get((atespace, request.source_environment_id))
         if source is None:
             await context.abort(
@@ -932,7 +1012,16 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         if source.status in (env_pb2.ENVIRONMENT_STATUS_RUNNING, env_pb2.ENVIRONMENT_STATUS_PAUSED):
             source.status = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
             self._drop_snapshot_borrower(atespace, source.id)
-        snap = self._store_snapshot(atespace, request.id, source, env_pb2.SNAPSHOT_ORIGIN_USER)
+        try:
+            snap = self._store_snapshot(
+                atespace, request.id, source, env_pb2.SNAPSHOT_ORIGIN_USER, ttl_ns=ttl_ns
+            )
+        except ValueError:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, "time_to_live: deadline is out of range"
+            )
+        if request.labels:
+            snap.labels.update(request.labels)
         return env_pb2.CreateSnapshotResponse(snapshot=snap)
 
     async def GetSnapshot(self, request, context):
@@ -953,6 +1042,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
     async def ListSnapshots(self, request, context):
         await self._check_auth(context)
         self._record_snapshot_deadline(context)
+        self.last_list_snapshots_request = request
         if self.snapshot_fail is not None:
             await context.abort(*self.snapshot_fail)
         atespace = request.atespace or "ate-env"
@@ -963,13 +1053,44 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT, f"page_size {request.page_size} is negative"
             )
+        await self._validate_labels("label_selector", request.label_selector, context)
+        limit = min(request.page_size or 100, 1000)
+        if request.label_selector:
+            if not self.environment_store:
+                await context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "label_selector needs the environment store",
+                )
+            if request.page_token and not _DNS_1123_LABEL.fullmatch(request.page_token):
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"page_token {_truncate_for_error(request.page_token)!r} is not a valid snapshot id",
+                )
+            matched = sorted(
+                snap_id
+                for (space, snap_id), snap in self.snapshots.items()
+                if space == atespace
+                and (request.include_internal or not snap_id.startswith("fork-"))
+                and all(k in snap.labels and snap.labels[k] == v for k, v in request.label_selector.items())
+            )
+            if request.page_token:
+                matched = [sid for sid in matched if sid > request.page_token]
+            page_ids = matched[:limit]
+            next_token = page_ids[-1] if len(matched) > limit else ""
+            kept = [
+                self.snapshots[(atespace, sid)]
+                for sid in page_ids
+                if (atespace, sid) not in self.golden_snapshots
+                and (atespace, sid) not in self.published_snapshots
+            ]
+            return env_pb2.ListSnapshotsResponse(snapshots=kept, next_page_token=next_token)
         ids = sorted(snap_id for space, snap_id in self.snapshots if space == atespace)
         start = 0
         if request.page_token:
             if not request.page_token.isdigit() or int(request.page_token) > len(ids):
                 await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "invalid page_token")
             start = int(request.page_token)
-        end = start + min(request.page_size or 100, 1000)
+        end = start + limit
         kept = []
         for snap_id in ids[start:end]:
             key = (atespace, snap_id)
@@ -1017,6 +1138,59 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         del self.snapshots[key]
         self.snapshot_borrowers.pop(key, None)
         return env_pb2.DeleteSnapshotResponse()
+
+    async def SetSnapshotTimeToLive(self, request, context):
+        await self._check_auth(context)
+        self._record_snapshot_deadline(context)
+        self.last_set_snapshot_ttl_request = request
+        if self.snapshot_fail is not None:
+            await context.abort(*self.snapshot_fail)
+        atespace = request.atespace or "ate-env"
+        if not request.id or not _DNS_1123_LABEL.fullmatch(request.id):
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "id must be a DNS label")
+        if not _DNS_1123_LABEL.fullmatch(atespace):
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "atespace must be a DNS label")
+        ttl_ns = 0
+        if request.HasField("time_to_live"):
+            ttl_ns = await self._parse_snapshot_ttl("time_to_live", request.time_to_live, context)
+        if not self.environment_store:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "SetSnapshotTimeToLive needs the environment store",
+            )
+        key = (atespace, request.id)
+        if key in self.golden_snapshots:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f'snapshot "{request.id}" is a Substrate golden tag and cannot have its deadline changed',
+            )
+        if key in self.published_snapshots:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f'snapshot "{request.id}" has scope TAG_SCOPE_PUBLISHED '
+                "(only TAG_SCOPE_ATESPACE can have its deadline changed through ate-env-api)",
+            )
+        snap = self.snapshots.get(key)
+        if snap is None:
+            await context.abort(grpc.StatusCode.NOT_FOUND, f'snapshot "{request.id}" not found')
+        if snap.status == env_pb2.SNAPSHOT_STATUS_DELETING:
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f'snapshot "{request.id}" is deleting',
+            )
+        if ttl_ns > 0:
+            expire = Timestamp()
+            expire.FromDatetime(datetime.now(timezone.utc))
+            try:
+                expire.FromNanoseconds(expire.ToNanoseconds() + ttl_ns)
+            except ValueError:
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT, "time_to_live: deadline is out of range"
+                )
+            snap.expire_time.CopyFrom(expire)
+        else:
+            snap.ClearField("expire_time")
+        return env_pb2.SetSnapshotTimeToLiveResponse(snapshot=snap)
 
     def _image_status(self, request):
         template = env_pb2.Template(name="default-template", atespace="ate-env")
@@ -1325,7 +1499,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             version="v0.0.0-fake",
             substrate_version="unknown",
             features=["rootfs_image", "pty", "suspend_mode", "image_status", "placement_domains", "warm_image", "egress_policy"]
-            + (["time_to_live", "labels"] if self.environment_store else []),
+            + (["time_to_live", "labels", "snapshot_policy"] if self.environment_store else []),
         )
 
     async def _lookup(self, request, context):

@@ -292,6 +292,7 @@ SHARED_SPAN_OPERATIONS = {
     "get_snapshot",
     "list_snapshots",
     "delete_snapshot",
+    "set_snapshot_time_to_live",
     "get_server_info",
     "get_image_status",
     "ensure_image_template",
@@ -357,7 +358,7 @@ async def test_spans_parity(v, spans, fake_stack):
 
     if op == "create_snapshot":
         await client.create(source_env_id, **atespace_kw)
-    elif op in ("get_snapshot", "delete_snapshot"):
+    elif op in ("get_snapshot", "delete_snapshot", "set_snapshot_time_to_live"):
         await client.create("traced", **atespace_kw)
         await client.create_snapshot(id_val, "traced", **atespace_kw)
     elif source_snapshot:
@@ -422,6 +423,9 @@ async def test_spans_parity(v, spans, fake_stack):
         await client.list_snapshots(**atespace_kw)
     elif op == "delete_snapshot":
         await client.delete_snapshot(id_val, **atespace_kw)
+    elif op == "set_snapshot_time_to_live":
+        fakes.environments.environment_store = True
+        await client.set_snapshot_time_to_live(id_val, 60, **atespace_kw)
     elif op == "get_server_info":
         await client.server_info()
     elif op in ("get_image_status", "ensure_image_template"):

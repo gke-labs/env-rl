@@ -24,6 +24,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/agent-substrate/env/internal/apiservice"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"sigs.k8s.io/yaml"
 )
@@ -437,11 +439,12 @@ func TestCA17ManifestDiscoveryPathsTogether(t *testing.T) {
 
 // TestCA17ManifestFlagConflicts: CA-17, --api-client-ca with --api-tls=off,
 // either flag with --insecure-no-auth, and --api-oidc-config-file with
-// --network-policy fail with no output.
+// --network-policy without the required issuer egress flag fail with no output.
 func TestCA17ManifestFlagConflicts(t *testing.T) {
 	dir := t.TempDir()
 	policy := writeTestFile(t, dir, "policy.yaml", authnPolicy+"  - members: [anonymous]\n    atespaces: [ate-env]\n")
 	oidc := writeTestFile(t, dir, "oidc.yaml", externalOIDCConfig)
+	clusterOIDC := writeTestFile(t, dir, "cluster-oidc.yaml", discoveryOIDCConfig)
 	for _, tc := range []struct {
 		args  []string
 		flags []string
@@ -449,9 +452,144 @@ func TestCA17ManifestFlagConflicts(t *testing.T) {
 		{[]string{"--api-client-ca=podidentity", "--api-tls=off"}, []string{"--api-client-ca", "--api-tls", "-tls-cert-file"}},
 		{[]string{"--api-client-ca=podidentity", "--api-tls=podcert", "--insecure-no-auth"}, []string{"--api-client-ca", "--insecure-no-auth"}},
 		{[]string{"--api-oidc-config-file=" + oidc, "--insecure-no-auth"}, []string{"--api-oidc-config-file", "--insecure-no-auth"}},
-		{[]string{"--api-oidc-config-file=" + oidc, "--network-policy"}, []string{"--api-oidc-config-file", "--network-policy", "egress"}},
+		{[]string{"--api-oidc-config-file=" + oidc, "--network-policy"}, []string{"--api-oidc-config-file", "--network-policy", "--network-policy-oidc-issuer"}},
+		{[]string{"--api-oidc-config-file=" + clusterOIDC, "--network-policy"}, []string{"--api-oidc-config-file", "--network-policy", "--network-policy-kube-api"}},
 	} {
 		checkManifestFails(t, append([]string{"--api-authz-policy-file=" + policy}, tc.args...), tc.flags...)
+	}
+}
+
+// TestMH17NetworkPolicyOIDCIssuers: MH-10 and MH-17, --network-policy with
+// --api-oidc-config-file uses --network-policy-kube-api for cluster-issuer
+// providers (without requiring --environment-metadata) and
+// --network-policy-oidc-issuer for external providers, deduplicates peers,
+// requires both for mixed configs, and rejects unused or malformed flags.
+func TestMH17NetworkPolicyOIDCIssuers(t *testing.T) {
+	dir := t.TempDir()
+	policy := writeTestFile(t, dir, "policy.yaml", authnPolicy)
+	clusterOIDC := writeTestFile(t, dir, "cluster-oidc.yaml", discoveryOIDCConfig)
+	externalOIDC := writeTestFile(t, dir, "external-oidc.yaml", externalOIDCConfig)
+	mixedOIDC := writeTestFile(t, dir, "mixed-oidc.yaml", discoveryOIDCConfig+`  - name: google
+    issuer: https://accounts.google.com
+    audiences: [https://ate-env-api.example.com]
+`)
+	ipRule := func(cidr string, port int32) networkingv1.NetworkPolicyEgressRule {
+		return networkingv1.NetworkPolicyEgressRule{
+			To:    []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: cidr}}},
+			Ports: tcpPorts(port),
+		}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		extra []string
+		want  []networkingv1.NetworkPolicyEgressRule
+	}{
+		{
+			name: "cluster issuer reuses --network-policy-kube-api without --environment-metadata",
+			extra: []string{
+				"--api-authz-policy-file=" + policy,
+				"--api-oidc-config-file=" + clusterOIDC,
+				"--network-policy-kube-api=172.18.0.2:6443",
+			},
+			want: []networkingv1.NetworkPolicyEgressRule{ipRule("172.18.0.2/32", 6443)},
+		},
+		{
+			name: "cluster issuer with --environment-metadata shares --network-policy-kube-api",
+			extra: []string{
+				"--api-authz-policy-file=" + policy,
+				"--api-oidc-config-file=" + clusterOIDC,
+				"--environment-metadata",
+				"--network-policy-kube-api=10.0.0.2:443",
+			},
+			want: []networkingv1.NetworkPolicyEgressRule{ipRule("10.0.0.2/32", 443)},
+		},
+		{
+			name: "external issuer ipv4, cidr, ipv6, ipv6 cidr, and deduplication",
+			extra: []string{
+				"--api-authz-policy-file=" + policy,
+				"--api-oidc-config-file=" + externalOIDC,
+				"--network-policy-oidc-issuer=203.0.113.10:443,203.0.113.10/32:443,203.0.113.0/24:443",
+				"--network-policy-oidc-issuer=[2001:db8::1]:443",
+				"--network-policy-oidc-issuer=[2001:db8::/48]:8443",
+			},
+			want: []networkingv1.NetworkPolicyEgressRule{
+				ipRule("203.0.113.10/32", 443),
+				ipRule("203.0.113.0/24", 443),
+				ipRule("2001:db8::1/128", 443),
+				ipRule("2001:db8::/48", 8443),
+			},
+		},
+		{
+			name: "mixed cluster and external issuers emit both and deduplicate overlap",
+			extra: []string{
+				"--api-authz-policy-file=" + policy,
+				"--api-oidc-config-file=" + mixedOIDC,
+				"--network-policy-kube-api=10.0.0.2:443",
+				"--network-policy-oidc-issuer=10.0.0.2/32:443,203.0.113.10:443",
+			},
+			want: []networkingv1.NetworkPolicyEgressRule{
+				ipRule("10.0.0.2/32", 443),
+				ipRule("203.0.113.10/32", 443),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			np := manifestNetworkPolicy(t, tc.extra...)
+			if want := append(mh9Egress(), tc.want...); !reflect.DeepEqual(np.Spec.Egress, want) {
+				t.Errorf("egress = %+v, want %+v", np.Spec.Egress, want)
+			}
+		})
+	}
+
+	// Missing required peer flags fail with no output.
+	checkManifestFails(t, []string{
+		"--network-policy", "--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + clusterOIDC,
+		"--environment-metadata",
+	}, "--network-policy-kube-api", "--environment-metadata", "--api-oidc-config-file")
+	checkManifestFails(t, []string{
+		"--network-policy", "--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + mixedOIDC,
+		"--network-policy-oidc-issuer=203.0.113.10:443",
+	}, "--network-policy-kube-api", "--api-oidc-config-file")
+	checkManifestFails(t, []string{
+		"--network-policy", "--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + mixedOIDC,
+		"--network-policy-kube-api=10.0.0.2:443",
+	}, "--network-policy-oidc-issuer", "--api-oidc-config-file")
+
+	// Unused peer flags fail with no output.
+	checkManifestFails(t, []string{
+		"--network-policy", "--network-policy-oidc-issuer=203.0.113.10:443",
+	}, "--network-policy-oidc-issuer", "--api-oidc-config-file")
+	checkManifestFails(t, []string{
+		"--network-policy", "--network-policy-oidc-issuer=",
+	}, "--network-policy-oidc-issuer", "--api-oidc-config-file")
+	checkManifestFails(t, []string{
+		"--network-policy", "--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + clusterOIDC,
+		"--network-policy-kube-api=10.0.0.2:443", "--network-policy-oidc-issuer=203.0.113.10:443",
+	}, "--network-policy-oidc-issuer", "--network-policy-kube-api")
+	checkManifestFails(t, []string{
+		"--network-policy", "--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + externalOIDC,
+		"--network-policy-oidc-issuer=203.0.113.10:443", "--network-policy-kube-api=10.0.0.2:443",
+	}, "--network-policy-kube-api")
+
+	// Repeated empty values must not be silently dropped by flag parsing.
+	checkManifestFails(t, []string{
+		"--network-policy", "--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + externalOIDC,
+		"--network-policy-oidc-issuer=203.0.113.10:443", "--network-policy-oidc-issuer=",
+	}, "--network-policy-oidc-issuer")
+
+	// Invalid --network-policy-oidc-issuer values fail with no output.
+	for _, v := range []string{
+		"203.0.113.10", "203.0.113.10:", ":443", "203.0.113.10:0", "203.0.113.10:65536",
+		"203.0.113.10:-1", "203.0.113.10:+443", "203.0.113.10:https", "accounts.google.com:443",
+		"[::ffff:203.0.113.10]:443", "[::ffff:203.0.113.0/120]:443", "203.0.113.1/24:443",
+		"203.0.113.0/33:443", "2001:db8::1:443", "[fe80::1%eth0]:443", "",
+		"203.0.113.10:443,", "203.0.113.10:443\n203.0.113.11:443", "203.0.113.10:443\nbad",
+	} {
+		checkManifestFails(t, []string{
+			"--network-policy", "--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + externalOIDC,
+			"--network-policy-oidc-issuer=" + v,
+		}, "--network-policy-oidc-issuer")
 	}
 }
 

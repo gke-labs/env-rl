@@ -763,3 +763,61 @@ func TestTG2DerivedTemplatesPerAtespaceFlag(t *testing.T) {
 		t.Fatalf("EnsureImageTemplate with limit 1: code = %v (%v), want ResourceExhausted", got, err)
 	}
 }
+
+// TestSN11MaxSnapshotsPerAtespaceFlag checks SN-11 in main: a negative
+// -max-snapshots-per-atespace exits before dialing the control plane, 0 calls
+// no ListTags, and a positive value enforces the quota with the store off.
+func TestSN11MaxSnapshotsPerAtespaceFlag(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+
+	out := exitMain(t, "-listen=127.0.0.1:0", "-max-snapshots-per-atespace=-1")
+	if !strings.Contains(out, "-max-snapshots-per-atespace") || !strings.Contains(out, "want 0 or more") {
+		t.Fatalf("negative flag output = %q, want -max-snapshots-per-atespace and 'want 0 or more'", out)
+	}
+
+	control := fakecontrol.New()
+	control.AddTemplate(&ateapipb.ActorTemplate{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: ate.DefaultAtespace, Name: apiservice.DefaultTemplate, Uid: "tmpl-uid-1"},
+		Containers: []*ateapipb.Container{{
+			Name:  "guest",
+			Image: "example.com/ate-env-guest@sha256:" + strings.Repeat("a", 64),
+		}},
+	})
+	controlAddr, stopControl, err := control.Serve()
+	if err != nil {
+		t.Fatalf("control.Serve: %v", err)
+	}
+	t.Cleanup(stopControl)
+
+	dial := func(addr string) ateenvv1alpha.EnvironmentServiceClient {
+		t.Helper()
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatalf("grpc.NewClient(%s): %v", addr, err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		return ateenvv1alpha.NewEnvironmentServiceClient(conn)
+	}
+
+	// 0 sets no limit and makes no ListTags call.
+	unlimited := startMain(t, "-listen=127.0.0.1:0", "-ateapi="+controlAddr, "-max-snapshots-per-atespace=0")
+	uc := dial(unlimited.addr)
+	if _, err := uc.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "src"}); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+	if _, err := uc.CreateSnapshot(t.Context(), &ateenvv1alpha.CreateSnapshotRequest{Id: "snap-1", SourceEnvironmentId: "src"}); err != nil {
+		t.Fatalf("CreateSnapshot with limit 0: %v", err)
+	}
+	if got := control.TagLists(); got != 0 {
+		t.Fatalf("ListTags calls with limit 0 = %d, want 0", got)
+	}
+
+	// 1 refuses a second snapshot in the same atespace.
+	limited := startMain(t, "-listen=127.0.0.1:0", "-ateapi="+controlAddr, "-max-snapshots-per-atespace=1")
+	_, err = dial(limited.addr).CreateSnapshot(t.Context(), &ateenvv1alpha.CreateSnapshotRequest{Id: "snap-2", SourceEnvironmentId: "src"})
+	if got := status.Code(err); got != codes.ResourceExhausted {
+		t.Fatalf("CreateSnapshot with limit 1: code = %v (%v), want ResourceExhausted", got, err)
+	}
+}

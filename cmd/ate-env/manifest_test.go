@@ -2541,6 +2541,78 @@ func TestManifestTG7DerivedTemplateQuota(t *testing.T) {
 	}
 }
 
+// TestSN11ManifestMaxSnapshotsFlag checks SN-11: a positive
+// --max-snapshots-per-atespace=N renders -max-snapshots-per-atespace=N on
+// ate-env-api with or without --environment-metadata, in a form Go's flag
+// package parses. 0 and an unset flag omit the arg, no RBAC is added without
+// --environment-metadata, and a negative value fails before printing YAML.
+func TestSN11ManifestMaxSnapshotsFlag(t *testing.T) {
+	const name = "max-snapshots-per-atespace"
+	for _, tc := range []struct {
+		flags     []string
+		want      []string
+		val       int
+		wantStore bool
+	}{
+		{flags: nil},
+		{flags: []string{"--max-snapshots-per-atespace=0"}},
+		{flags: []string{"--max-snapshots-per-atespace=1"}, want: []string{"-" + name + "=1"}, val: 1},
+		{flags: []string{"--max-snapshots-per-atespace=250"}, want: []string{"-" + name + "=250"}, val: 250},
+		{flags: []string{"--environment-metadata", "--max-snapshots-per-atespace=0"}, wantStore: true},
+		{flags: []string{"--environment-metadata", "--max-snapshots-per-atespace=250"}, want: []string{"-" + name + "=250"}, val: 250, wantStore: true},
+	} {
+		args := apiArgs(t, tc.flags...)
+		var got []string
+		for _, arg := range args {
+			if strings.Contains(arg, name) {
+				got = append(got, arg)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("manifest %v: ate-env-api args for quota = %v, want %v", tc.flags, got, tc.want)
+		}
+		if hasStore := slices.Contains(args, "-environment-store=configmaps"); hasStore != tc.wantStore {
+			t.Errorf("manifest %v: has -environment-store=configmaps = %v, want %v", tc.flags, hasStore, tc.wantStore)
+		}
+		if len(got) == 1 {
+			fs := flag.NewFlagSet("ate-env-api", flag.ContinueOnError)
+			parsed := fs.Int(name, 0, "")
+			if err := fs.Parse(got); err != nil || *parsed != tc.val {
+				t.Errorf("manifest %v: flag.Parse(%v) = (%d, %v), want (%d, nil)", tc.flags, got, *parsed, err, tc.val)
+			}
+		}
+	}
+
+	base, err := runManifest(t)
+	if err != nil {
+		t.Fatalf("runManifest(): %v", err)
+	}
+	zero, err := runManifest(t, "--max-snapshots-per-atespace=0")
+	if err != nil {
+		t.Fatalf("runManifest(0): %v", err)
+	}
+	if zero != base {
+		t.Errorf("--max-snapshots-per-atespace=0 changed the rendered manifest")
+	}
+	withQuota, err := runManifest(t, "--max-snapshots-per-atespace=10")
+	if err != nil {
+		t.Fatalf("runManifest(10): %v", err)
+	}
+	for _, kind := range []string{"kind: Role\n", "kind: RoleBinding\n", "kind: ClusterRole\n", "kind: ClusterRoleBinding\n"} {
+		if got, want := strings.Count(withQuota, kind), strings.Count(base, kind); got != want {
+			t.Errorf("--max-snapshots-per-atespace=10 changed %q count: got %d, want %d", strings.TrimSpace(kind), got, want)
+		}
+	}
+
+	out, err := runManifest(t, "--max-snapshots-per-atespace=-1")
+	if err == nil || !strings.Contains(err.Error(), "--max-snapshots-per-atespace") {
+		t.Errorf("--max-snapshots-per-atespace=-1: err %v, want one that names the flag", err)
+	}
+	if strings.Contains(out, "kind:") {
+		t.Errorf("--max-snapshots-per-atespace=-1 printed a manifest:\n%s", out)
+	}
+}
+
 // TestManifestTG38TemplateGC checks TG-38: --api-template-gc-idle requires
 // --environment-metadata, validates bounds and companion flags without printing
 // a manifest, renders the sweep flags in a form Go's flag package parses, and
@@ -2999,7 +3071,7 @@ func mh9Egress() []networkingv1.NetworkPolicyEgressRule {
 }
 
 // TestMH6ManifestNoNetworkPolicyByDefault: MH-6, no NetworkPolicy without
-// --network-policy, and its two companion flags fail without it.
+// --network-policy, and its three companion flags fail without it.
 func TestMH6ManifestNoNetworkPolicyByDefault(t *testing.T) {
 	for name, extra := range mh1Cases {
 		t.Run(name, func(t *testing.T) {
@@ -3014,6 +3086,7 @@ func TestMH6ManifestNoNetworkPolicyByDefault(t *testing.T) {
 	}
 	checkManifestFails(t, []string{"--network-policy-ingress-namespaces=probe"}, "--network-policy-ingress-namespaces", "--network-policy")
 	checkManifestFails(t, []string{"--environment-metadata", "--network-policy-kube-api=10.0.0.2:443"}, "--network-policy-kube-api", "--network-policy")
+	checkManifestFails(t, []string{"--network-policy-oidc-issuer=203.0.113.10:443"}, "--network-policy-oidc-issuer", "--network-policy")
 }
 
 // TestMH7NetworkPolicyIngress: MH-7, the policy selects ate-env-api, has
@@ -3119,7 +3192,8 @@ func TestMH9NetworkPolicyEgress(t *testing.T) {
 }
 
 // TestMH10NetworkPolicyKubeAPI: MH-10, --environment-metadata needs
-// --network-policy-kube-api, and each value adds one ipBlock rule.
+// --network-policy-kube-api, and each unique CIDR and port pair adds one
+// ipBlock rule.
 func TestMH10NetworkPolicyKubeAPI(t *testing.T) {
 	kubeAPI := func(cidr string, port int32) networkingv1.NetworkPolicyEgressRule {
 		return networkingv1.NetworkPolicyEgressRule{
@@ -3137,6 +3211,8 @@ func TestMH10NetworkPolicyKubeAPI(t *testing.T) {
 		{[]string{"--network-policy-kube-api=[fd00::/64]:6443"}, []networkingv1.NetworkPolicyEgressRule{kubeAPI("fd00::/64", 6443)}},
 		{[]string{"--network-policy-kube-api=10.0.0.2:443,10.0.0.3:443", "--network-policy-kube-api=[fd00::1]:65535"},
 			[]networkingv1.NetworkPolicyEgressRule{kubeAPI("10.0.0.2/32", 443), kubeAPI("10.0.0.3/32", 443), kubeAPI("fd00::1/128", 65535)}},
+		{[]string{"--network-policy-kube-api=10.0.0.2:443,10.0.0.2/32:443", "--network-policy-kube-api=10.0.0.2:443"},
+			[]networkingv1.NetworkPolicyEgressRule{kubeAPI("10.0.0.2/32", 443)}},
 	} {
 		np := manifestNetworkPolicy(t, append(tc.flags, "--environment-metadata")...)
 		if want := append(mh9Egress(), tc.want...); !reflect.DeepEqual(np.Spec.Egress, want) {

@@ -80,6 +80,7 @@ actor boots. Retry until it serves (see the how-to below).
 | `Client.get_snapshot()` | `EnvironmentService.GetSnapshot` | ate-env-api → control plane |
 | `Client.list_snapshots()` | `EnvironmentService.ListSnapshots` | ate-env-api → control plane |
 | `Client.delete_snapshot()` | `EnvironmentService.DeleteSnapshot` | ate-env-api → control plane |
+| `Client.set_snapshot_time_to_live()` | `EnvironmentService.SetSnapshotTimeToLive` | ate-env-api → control plane and its snapshot store |
 | `Client.list_environments()` | `EnvironmentService.ListEnvironments` | ate-env-api → control plane |
 | `Client.set_time_to_live()` / `Env.set_time_to_live()` | `EnvironmentService.SetEnvironmentTimeToLive` | ate-env-api → control plane and its environment store |
 | `Client.set_egress_policy()` / `Env.set_egress_policy()` | `EnvironmentService.SetEnvironmentEgressPolicy` | ate-env-api → control plane |

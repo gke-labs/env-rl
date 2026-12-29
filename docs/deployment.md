@@ -612,12 +612,13 @@ the quota count drops once that cache expires.
   guards (even with `--template-gc-idle=0` whenever `--environment-store=configmaps` is enabled,
   coalesced per replica per pending/failed derived template) share `--environment-store-qps`
   (default `50`) and `--environment-store-burst` (default `100`) with environment TTL renewals and
-  snapshot deletion records (`ate-snap.<atespace>.<id>`).
+  snapshot metadata records (`ate-snap.<atespace>.<id>`).
   With `T = min(D, F)` and `G = min(T / 10, 1h)`, 5,000 active templates add up to 14 writes/s per
   replica at the default `F = 1h` (`G = 6m`), 42 writes/s at `F = 20m` (`G = 2m`), or 1.4 writes/s
   at `D = F = 24h` (`G = 1h`). Mark renewals cap at 25 concurrent marks per batch (at most 0.83
   writes/s mean per replica, sent as a burst of up to 25 concurrent writes every 30 s). Each 30 s
-  snapshot sweep also sends one single-name `List` read per unborrowed, stale, or refused due
+  snapshot sweep also sends one single-name `List` read and one `Update` per expired active
+  snapshot, plus one single-name `List` read per unborrowed, stale, or refused due
   snapshot (plus one `Delete` or `Update`; borrowed due snapshots send no Kubernetes read), and
   `DeleteSnapshot(force=true)` sends one `List` read (plus one `Delete` when a matching record
   exists). Size `--environment-store-qps` and `--api-replicas` for the combined TTL, template-GC,
@@ -636,18 +637,29 @@ the quota count drops once that cache expires.
   record (`kubectl -n <namespace> delete configmap ate-env-tmpl.<atespace>.<template>`).
 
 With `--environment-store=configmaps` (`ate-env manifest --environment-metadata`), `ate-env-api`
-also enables deferred snapshot deletion and automatic cleanup of ephemeral `fork-*` tags using
-`ate-snap.<atespace>.<id>` ConfigMaps labeled `ate-env.dev/snapshot-atespace` and
-`ate-env.dev/snapshot-state` (`active`, `deleting`, or `failed`), with no change to the Kubernetes
-Role. `DeleteSnapshot(force=false)` and completed `ForkEnvironment` calls from `id` without
-`snapshot_id` mark the tag `deleting`, and each replica's 30 s sweep deletes the tag after a 60 s
-grace window (`DefaultSnapshotDeleteGrace`) once zero actors in the atespace borrow it. Pre-upgrade
-or store-off `fork-*` tags without a ConfigMap stay untouched; list them with
+also advertises `snapshot_policy` and enables snapshot labels, snapshot deadlines (TTL), deferred
+snapshot deletion, and automatic cleanup of ephemeral `fork-*` tags using
+`ate-snap.<atespace>.<id>` ConfigMaps labeled `ate-env.dev/snapshot-atespace`,
+`ate-env.dev/snapshot-state` (`active`, `deleting`, or `failed`), and (when a deadline is set)
+`ate-env.dev/snapshot-deadline` (`true` or `failed`), with no change to the Kubernetes
+Role. `DeleteSnapshot(force=false)`, expired snapshot deadlines, and completed `ForkEnvironment`
+calls from `id` without `snapshot_id` mark the tag `deleting`, and each replica's 30 s sweep deletes
+the tag after a 60 s grace window (`DefaultSnapshotDeleteGrace`) once zero actors in the atespace
+borrow it. Pre-upgrade or store-off `fork-*` tags without a ConfigMap stay untouched; list them with
 `ListSnapshots(include_internal=true)` and remove them with `DeleteSnapshot`. After 5 counted
-refusals (at least 15 s apart), the sweep labels the record `ate-env.dev/snapshot-state=failed`,
-logs once, and increments `ate_env_api_snapshot_delete_failed_total{atespace}`. Find stuck records
-with `kubectl -n <namespace> get configmaps -l ate-env.dev/snapshot-state=failed`, then retry with
+refusals (at least 15 s apart), the sweep labels the record `ate-env.dev/snapshot-state=failed` (and
+`ate-env.dev/snapshot-deadline=failed` when `expire_time` is set), logs once, and increments
+`ate_env_api_snapshot_delete_failed_total{atespace}`. Find stuck records with
+`kubectl -n <namespace> get configmaps -l ate-env.dev/snapshot-state=failed`, then retry with
 `DeleteSnapshot` (once the tag is deletable) or delete the ConfigMap.
+
+To cap non-golden snapshots in each atespace, pass `-max-snapshots-per-atespace=N` to `ate-env-api`
+(or `ate-env manifest --max-snapshots-per-atespace=N`). The default `0` sets no limit, and the flag
+works with or without `--environment-metadata`. It counts all non-golden tags (user, `fork-*`,
+pending, deleting, and non-`TAG_SCOPE_ATESPACE`) via `ListTags` before suspending or tagging and
+returns `ResourceExhausted` at or above `N`. `ForkEnvironment` with `source_snapshot` is not
+blocked. The cap is soft across concurrent requests and replicas, and with the store off uncollected
+`fork-*` tags count until deleted manually.
 
 Layers must be self-contained: the `1.37-musl` busybox is static, while the glibc build fails
 on images with an older libc. The runnable version is
@@ -845,11 +857,14 @@ and admits only the flows that the other flags turn on:
   `--port-proxy-host-suffix`) reaches the pod from outside the cluster and needs the default.
   Kubelet probes and `kubectl port-forward` come from the node, which policies do not filter.
 - Egress: TCP 443 to `ate-api-server` and the router's named ports `https` and `connect-tls` in
-  `ate-system`, and UDP and TCP 53 to any destination for DNS. With `--environment-metadata`, each
-  `--network-policy-kube-api` address (required) adds the Kubernetes API endpoints. With
-  `--enable-tracing`, the port of `--otlp-endpoint` opens to any destination, so the endpoint must
-  name a port, and an endpoint on 443 opens 443 everywhere. A policy matches the pod port after
-  Service DNAT, so the collector's Service port must equal its pod port.
+  `ate-system`, and UDP and TCP 53 to any destination for DNS. With `--environment-metadata` or a
+  cluster-issuer provider in `--api-oidc-config-file`, each `--network-policy-kube-api` address
+  (required) adds the Kubernetes API endpoints. With an external provider in
+  `--api-oidc-config-file`, each `--network-policy-oidc-issuer` address (required) adds the OIDC
+  issuer and `jwks_uri` endpoints. With `--enable-tracing`, the port of `--otlp-endpoint` opens to
+  any destination, so the endpoint must name a port, and an endpoint on 443 opens 443 everywhere. A
+  policy matches the pod port after Service DNAT, so the collector's Service port must equal its pod
+  port.
 
 ```bash
 # The Kubernetes API endpoints: 443 on GKE, 6443 on Kind.
@@ -870,10 +885,10 @@ serve. The policy takes effect only where the network plugin enforces NetworkPol
 Dataplane V2, Calico, or kindnet in Kind v0.24 and later); elsewhere the API server accepts it and
 it blocks nothing. The command prints a note to stderr that says so. A mesh sidecar or a server flag
 that points `-ateapi` or `-atenet` elsewhere needs egress that this policy does not name: add a
-second policy, since policies are additive. A change of the Kubernetes API endpoints (a control plane
-IP change) breaks the environment store until you render the policy again. Deleting the policy
-restores all traffic, and `kubectl apply` of a manifest without `--network-policy` leaves it in
-place:
+second policy, since policies are additive. A change of the Kubernetes API endpoints (a control
+plane IP change) breaks the environment store and cluster-issuer OIDC discovery and key refresh
+until you render the policy again. Deleting the policy restores all traffic, and `kubectl apply` of
+a manifest without `--network-policy` leaves it in place:
 
 ```bash
 kubectl -n ate-env delete networkpolicy ate-env-api
@@ -1106,8 +1121,13 @@ audience that only `ate-env-api` accepts: each workload that can mint a token wi
 
 Limits:
 
-- `--api-oidc-config-file` fails with `--network-policy`, because the NetworkPolicy of section 7 has
-  no egress to the issuers, and every OIDC token would fail.
+- With `--network-policy`, `--api-oidc-config-file` requires `--network-policy-kube-api` for
+  cluster-issuer providers (those using `/var/run/secrets/ate-env-oidc/token`) and
+  `--network-policy-oidc-issuer` for external providers (including GKE's public
+  `container.googleapis.com` issuer, which omits `discoveryTokenFile`; mixed configs require both),
+  and fails with no output otherwise. Standard Kubernetes `NetworkPolicy` cannot select by DNS name,
+  so external issuer and `jwks_uri` IP changes break initial OIDC discovery and key refresh until
+  the policy is rendered again.
 - `ate-env manifest` mounts only the cleaned discovery paths under `/var/run/secrets/ate-env-oidc`
   above (not the `/run/secrets/ate-env-oidc` symlink alias). A provider that names another
   `certificateAuthorityFile` or `discoveryTokenFile` needs that file mounted by hand, and its

@@ -228,7 +228,9 @@ func (s *Server) runForkPrep(ctx context.Context, prep *forkPrep) {
 		prepErr     error
 	)
 
-	if err := s.client.SuspendLocal(ctx, atespace, id); err != nil {
+	if err := s.checkSnapshotQuota(ctx, atespace); err != nil {
+		prepErr = err
+	} else if err := s.client.SuspendLocal(ctx, atespace, id); err != nil {
 		prepErr = toGRPCError(err)
 	} else if s.ReactiveWake && s.awakeEnvs != nil {
 		s.awakeEnvs.Remove(atespace + "/" + id)
@@ -368,21 +370,32 @@ func (p *forkPrep) release(ctx context.Context, s *Server, keepTag, recordTag, f
 // says nothing of the others.
 //
 // Errors: InvalidArgument for missing both id and source_snapshot, combining
-// source_snapshot with id or snapshot_id, a non-DNS-label source_snapshot,
+// source_snapshot with id, snapshot_id, or snapshot_time_to_live, setting
+// snapshot_time_to_live (even zero) without snapshot_id, an invalid, negative,
+// or out-of-range snapshot_time_to_live, a non-DNS-label source_snapshot,
 // snapshot_id, id (when snapshot_id is set), or atespace (when either
-// snapshot field is set), a snapshot_id starting with "fork-" or matching an ActorTemplate UID in atespace, a count
-// outside 1 to MaxForkCount, ids that do not match count, are duplicated, or
-// are set along with id_prefix, and an id, given or generated, that is not a
-// k8s short name (shortName, at most 63 characters). AlreadyExists when
-// snapshot_id already exists. NotFound when the source environment or
-// source_snapshot does not exist (or source_snapshot is a golden tag or has a
-// scope other than TAG_SCOPE_ATESPACE). FailedPrecondition when
-// source_snapshot is pending or deleting, or its template UID matches no
-// template in atespace or matches a template with delete_time set. Unavailable
-// when source_snapshot is set and SnapshotStore has not synced, holds an
-// unreadable record for the snapshot, or holds a deleting record while the tag
-// has no UID.
-// ResourceExhausted when too many concurrent calls wait on the same source.
+// snapshot field is set), a snapshot_id starting with "fork-" or matching an
+// ActorTemplate UID in atespace, a count outside 1 to MaxForkCount, ids that
+// do not match count, are duplicated, or are set along with id_prefix, and an
+// id, given or generated, that is not a k8s short name (shortName, at most 63
+// characters). AlreadyExists when snapshot_id already exists. NotFound when
+// the source environment or source_snapshot does not exist (or source_snapshot
+// is a golden tag or has a scope other than TAG_SCOPE_ATESPACE), or when a
+// named tag is deleted before its deadline record is written.
+// FailedPrecondition when snapshot_time_to_live is positive and SnapshotStore
+// is nil, or when source_snapshot is pending or deleting, or its template UID
+// matches no template in atespace or matches a template with delete_time set.
+// Aborted when writing a named tag's deadline hits 3 store conflicts or the
+// tag was replaced first. Unavailable when writing a named tag's deadline
+// fails or times out, or when source_snapshot is set and SnapshotStore has not
+// synced, holds an unreadable record for the snapshot, or holds a deleting
+// record while the tag has no UID. Internal when snapshot_time_to_live is
+// positive and the tag (or a conflict re-read) has no UID, rollback is skipped
+// for a non-positive version, or rollback deletion fails or aborts without
+// confirming the tag is gone or replaced.
+// ResourceExhausted when too many concurrent calls wait on the same source, or
+// when MaxSnapshotsPerAtespace is positive and a tag-creating fork finds the
+// atespace at or above the limit (SN-11).
 // Other control plane failures (a source that cannot be suspended, such as a
 // CRASHED one, or a copy whose id exists) are mapped by toGRPCError.
 func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnvironmentRequest) (*ateenvv1alpha.ForkEnvironmentResponse, error) {
@@ -396,6 +409,10 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		return nil, status.Error(codes.InvalidArgument, "id and source_snapshot are exclusive")
 	case sourceSnap != "" && snapID != "":
 		return nil, status.Error(codes.InvalidArgument, "source_snapshot and snapshot_id are exclusive")
+	case sourceSnap != "" && req.GetSnapshotTimeToLive() != nil:
+		return nil, status.Error(codes.InvalidArgument, "source_snapshot and snapshot_time_to_live are exclusive")
+	case snapID == "" && req.GetSnapshotTimeToLive() != nil:
+		return nil, status.Error(codes.InvalidArgument, "snapshot_time_to_live requires snapshot_id")
 	}
 	atespace := req.GetAtespace()
 	if atespace == "" {
@@ -425,6 +442,10 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 			return nil, err
 		}
 	}
+	snapTTL, err := snapshotTimeToLive("snapshot_time_to_live", req.GetSnapshotTimeToLive())
+	if err != nil {
+		return nil, err
+	}
 	ids, err := forkIDs(req)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -440,6 +461,7 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		egressRules        []*ateapipb.EgressRule
 		prep               *forkPrep
 		ownsTag            bool
+		wroteTagRecord     bool
 	)
 	selector := req.GetWorkerSelector()
 	if sourceSnap != "" {
@@ -455,7 +477,16 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		}
 	} else {
 		if snapID != "" {
-			if _, err := s.checkNewSnapshotAvailable(ctx, "snapshot_id", atespace, snapID); err != nil {
+			if _, err := s.checkNewSnapshotNotTemplateUID(ctx, "snapshot_id", atespace, snapID); err != nil {
+				return nil, err
+			}
+			if snapTTL > 0 && s.SnapshotStore == nil {
+				return nil, errStoreOff("snapshot_time_to_live", FeatureSnapshotPolicy)
+			}
+			if err := s.checkNewSnapshotAbsent(ctx, atespace, snapID); err != nil {
+				return nil, err
+			}
+			if err := s.checkSnapshotQuota(ctx, atespace); err != nil {
 				return nil, err
 			}
 		}
@@ -492,6 +523,15 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 			tagUID = createdTag.GetMetadata().GetUid()
 			tagVersion = createdTag.GetMetadata().GetVersion()
 			tagURI = createdTag.GetStatus().GetSnapshot().GetDurableSnapshot().GetObject().GetSnapshotUri()
+			if snapTTL > 0 {
+				if _, err := s.writeCreateSnapshotMetadata(
+					ctx, "ForkEnvironment", "snapshot_time_to_live", atespace, snapID,
+					sourceID, recordTemplateName, createdTag, snapTTL, nil,
+				); err != nil {
+					return nil, err
+				}
+				wroteTagRecord = true
+			}
 		} else {
 			prep, err = s.acquireForkPrep(ctx, atespace, sourceID)
 			if err != nil {
@@ -541,6 +581,9 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 			undone = prep.release(ctx, s, !copiesUndone, false, copiesUndone, "")
 		case ownsTag:
 			undone = copiesUndone && s.deleteTagWithPrecondition(ctx, "ForkEnvironment", atespace, tagName, tagUID, tagVersion)
+			if undone && wroteTagRecord {
+				s.removeSnapshotObjectForUID(ctx, "ForkEnvironment", atespace, tagName, tagUID)
+			}
 		default:
 			undone = copiesUndone
 		}

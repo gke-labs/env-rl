@@ -108,6 +108,11 @@ class EnvironmentServiceStub:
                 request_serializer=ateenv_dot_v1alpha_dot_env__pb2.DeleteSnapshotRequest.SerializeToString,
                 response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.DeleteSnapshotResponse.FromString,
                 _registered_method=True)
+        self.SetSnapshotTimeToLive = channel.unary_unary(
+                '/ateenv.v1alpha.EnvironmentService/SetSnapshotTimeToLive',
+                request_serializer=ateenv_dot_v1alpha_dot_env__pb2.SetSnapshotTimeToLiveRequest.SerializeToString,
+                response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.SetSnapshotTimeToLiveResponse.FromString,
+                _registered_method=True)
         self.SetEnvironmentEgressPolicy = channel.unary_unary(
                 '/ateenv.v1alpha.EnvironmentService/SetEnvironmentEgressPolicy',
                 request_serializer=ateenv_dot_v1alpha_dot_env__pb2.SetEnvironmentEgressPolicyRequest.SerializeToString,
@@ -237,10 +242,22 @@ class EnvironmentServiceServicer:
         source_snapshot, the server creates each copy directly from that
         SNAPSHOT_STATUS_READY snapshot without suspending or tagging any actor.
         Copies are born suspended and unplaced, like a new environment, and wake
-        on their first call. All or nothing: when one copy fails, the server
-        deletes the copies it created and, only when this call created the tag,
-        the tag, and returns the error. A pre-existing source_snapshot is never
-        deleted.
+        on their first call. With id, when -max-snapshots-per-atespace is positive,
+        the server counts non-golden tags in atespace before suspending or tagging
+        and returns RESOURCE_EXHAUSTED at or above the limit (a soft cap;
+        source_snapshot is not blocked). With id, snapshot_id, and a positive
+        snapshot_time_to_live, the server writes the deadline right after creating
+        the tag and before creating copies; if that write fails, it deletes the
+        tag using its UID and version and returns the error (UNAVAILABLE, ABORTED,
+        NOT_FOUND when the named tag was deleted before its deadline write,
+        INVALID_ARGUMENT, or INTERNAL when the tag has no UID, rollback is skipped
+        for a non-positive version, or rollback fails or aborts without confirming
+        the tag is gone or replaced). All or nothing: when one copy fails, the
+        server deletes the copies it created and, only when this call created the
+        tag, the tag (plus any matching-UID deadline record written by this call
+        once the tag is deleted; the orphan sweep collects a record written
+        concurrently), and returns the error. A pre-existing source_snapshot is
+        never deleted.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -249,15 +266,32 @@ class EnvironmentServiceServicer:
     def CreateSnapshot(self, request, context):
         """CreateSnapshot saves the state of an environment as a named snapshot
         (a Substrate Tag with TAG_SCOPE_ATESPACE) in the same atespace. The
-        server first rejects an empty or non-DNS-label id, a name starting with
-        "fork-", or a name matching the UID of an ActorTemplate in the atespace
-        with INVALID_ARGUMENT, then checks whether id already exists
-        (ALREADY_EXISTS), before suspending or tagging. It then reads the source
+        server first validates syntax (id, source_environment_id, atespace,
+        time_to_live, labels) and rejects an empty or non-DNS-label id, a name
+        starting with "fork-", or a name matching the UID of an ActorTemplate in
+        the atespace with INVALID_ARGUMENT. When the snapshot store is off
+        (GetServerInfo omits "snapshot_policy"), a positive time_to_live or
+        non-empty labels then returns FAILED_PRECONDITION before GetTag, any
+        suspend, or CreateTag. The server then checks whether id already exists
+        (ALREADY_EXISTS), and when -max-snapshots-per-atespace is positive checks
+        the atespace's non-golden tag count (RESOURCE_EXHAUSTED at or above the
+        limit, a soft cap), before suspending or tagging. It then reads the source
         (NOT_FOUND when missing), suspends it locally (the source stays suspended
-        until its next call, as in ForkEnvironment), calls Substrate's CreateTag,
-        and returns the snapshot in SNAPSHOT_STATUS_READY. A server that lists
-        the feature "snapshots" serves this RPC, and one that predates it answers
-        UNIMPLEMENTED.
+        until its next call, as in ForkEnvironment), and calls Substrate's
+        CreateTag. With a positive time_to_live or non-empty labels, it writes the
+        snapshot store record and returns the written expire_time and labels at
+        once (or SNAPSHOT_STATUS_DELETING if a concurrent DeleteSnapshot marked
+        the tag first). If that write fails, it deletes the new tag using its UID
+        and version and returns the error (UNAVAILABLE on store failure or
+        timeout, ABORTED after 3 store conflicts or when the tag was replaced,
+        NOT_FOUND when the tag was deleted first, INVALID_ARGUMENT when
+        expire_time falls outside the valid non-zero timestamp range, or INTERNAL
+        when the tag has no UID, rollback is skipped for a non-positive version,
+        or rollback fails or aborts without confirming the tag is gone or
+        replaced). Without labels or a positive time_to_live,
+        it writes no store record and returns the snapshot in
+        SNAPSHOT_STATUS_READY. A server that lists the feature "snapshots" serves
+        this RPC, and one that predates it answers UNIMPLEMENTED.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -267,8 +301,11 @@ class EnvironmentServiceServicer:
         """GetSnapshot retrieves one snapshot in an atespace. INVALID_ARGUMENT for
         an empty or non-DNS-label id or atespace. NOT_FOUND when the snapshot
         does not exist, is a Substrate golden tag, or has a scope other than
-        TAG_SCOPE_ATESPACE (such as TAG_SCOPE_PUBLISHED). A server that predates
-        the RPC answers UNIMPLEMENTED.
+        TAG_SCOPE_ATESPACE (such as TAG_SCOPE_PUBLISHED). When the snapshot store
+        is on, GetSnapshot attaches expire_time, labels, and any deleting status
+        from the replica's informer for a matching tag UID, and returns
+        UNAVAILABLE before the informer finishes its first sync. A server that
+        predates the RPC answers UNIMPLEMENTED.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -276,13 +313,22 @@ class EnvironmentServiceServicer:
 
     def ListSnapshots(self, request, context):
         """ListSnapshots returns the snapshots of one atespace, one page per call.
-        The server reads one page of Substrate's tags and omits Substrate golden
-        tags, tags with a scope other than TAG_SCOPE_ATESPACE (such as
-        TAG_SCOPE_PUBLISHED), and (unless include_internal is true)
-        internal fork-* tags. Because filtering runs after the read, a page can
-        be shorter than page_size, or empty with a next_page_token: follow the
-        token until it is empty. A server that predates the RPC answers
-        UNIMPLEMENTED.
+        Without label_selector, the server reads one page of Substrate's tags and
+        omits Substrate golden tags, tags with a scope other than
+        TAG_SCOPE_ATESPACE (such as TAG_SCOPE_PUBLISHED), and (unless
+        include_internal is true) internal fork-* tags. With a non-empty
+        label_selector (requires "snapshot_policy"; FAILED_PRECONDITION when the
+        store is off), the server matches the replica's informer in ascending
+        snapshot ID order with no Kubernetes API calls, drops fork-* IDs unless
+        include_internal is true, slices up to page_size strictly after
+        page_token, and reads each matched tag from Substrate (skipping missing,
+        empty-UID, UID-mismatched, golden, and non-TAG_SCOPE_ATESPACE tags).
+        Because filtering runs after the read, a page can be shorter than
+        page_size, or empty with a next_page_token: follow the token until it is
+        empty. When the snapshot store is on, ListSnapshots attaches expire_time,
+        labels, and any deleting status for matching tag UIDs, and returns
+        UNAVAILABLE before the informer syncs. A server that predates the RPC
+        answers UNIMPLEMENTED.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -309,6 +355,29 @@ class EnvironmentServiceServicer:
         record (still returning OK if record removal fails); any environment that
         still borrows the tag becomes unrecoverable. A server that predates the
         RPC answers UNIMPLEMENTED.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SetSnapshotTimeToLive(self, request, context):
+        """SetSnapshotTimeToLive gives a snapshot a new deadline, counted from the
+        time the server handles the call, or removes its deadline when
+        time_to_live is unset or zero. Once past expire_time, the sweep marks the
+        snapshot SNAPSHOT_STATUS_DELETING and deletes it after the 60 s grace
+        window once no actor borrows it. The call needs the snapshot store
+        (GetServerInfo lists "snapshot_policy"). Without it, the call returns
+        FAILED_PRECONDITION (also when clearing) and changes nothing.
+        INVALID_ARGUMENT for an empty or non-DNS-label id or atespace, or an
+        invalid, negative, or out-of-range time_to_live. NOT_FOUND when the
+        snapshot does not exist or is deleted before its record is written.
+        FAILED_PRECONDITION for a Substrate golden tag, a tag with a scope other
+        than TAG_SCOPE_ATESPACE, or a snapshot that is already deleting (including
+        a failed deferred delete, which DeleteSnapshot resets instead). ABORTED
+        when the tag changed concurrently or the store record changed on each of 3
+        tries. UNAVAILABLE when a store read or write fails or times out. INTERNAL
+        when Substrate returns a tag with no UID. A server that predates the RPC
+        answers UNIMPLEMENTED.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -526,6 +595,11 @@ def add_EnvironmentServiceServicer_to_server(servicer, server):
                     servicer.DeleteSnapshot,
                     request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.DeleteSnapshotRequest.FromString,
                     response_serializer=ateenv_dot_v1alpha_dot_env__pb2.DeleteSnapshotResponse.SerializeToString,
+            ),
+            'SetSnapshotTimeToLive': grpc.unary_unary_rpc_method_handler(
+                    servicer.SetSnapshotTimeToLive,
+                    request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.SetSnapshotTimeToLiveRequest.FromString,
+                    response_serializer=ateenv_dot_v1alpha_dot_env__pb2.SetSnapshotTimeToLiveResponse.SerializeToString,
             ),
             'SetEnvironmentEgressPolicy': grpc.unary_unary_rpc_method_handler(
                     servicer.SetEnvironmentEgressPolicy,
@@ -885,6 +959,33 @@ class EnvironmentService:
             '/ateenv.v1alpha.EnvironmentService/DeleteSnapshot',
             ateenv_dot_v1alpha_dot_env__pb2.DeleteSnapshotRequest.SerializeToString,
             ateenv_dot_v1alpha_dot_env__pb2.DeleteSnapshotResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SetSnapshotTimeToLive(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ateenv.v1alpha.EnvironmentService/SetSnapshotTimeToLive',
+            ateenv_dot_v1alpha_dot_env__pb2.SetSnapshotTimeToLiveRequest.SerializeToString,
+            ateenv_dot_v1alpha_dot_env__pb2.SetSnapshotTimeToLiveResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -35,6 +35,7 @@ import (
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/agent-substrate/env/clients/go"
 	"github.com/agent-substrate/env/proto/ateenv/v1alpha"
@@ -585,7 +586,8 @@ func TestSpansParity(t *testing.T) {
 	}
 
 	f := newTracingFixture(t)
-	storeOn(t, f.service) // set_environment_time_to_live needs the store
+	storeOn(t, f.service)         // set_environment_time_to_live needs the store
+	snapshotStoreOn(t, f.service) // set_snapshot_time_to_live needs the snapshot store
 	breaker := &outputBreaker{Handler: f.serveGuest(t, "traced")}
 	f.router.Register("traced", breaker)
 	labels := map[string]string{"workload": "default-env", "ate-env/domain": "d0"}
@@ -667,6 +669,12 @@ func TestSpansParity(t *testing.T) {
 				}
 			case "get_snapshot", "delete_snapshot":
 				ensureSnapshot(id)
+			case "set_snapshot_time_to_live":
+				// delete_snapshot leaves snap-1 marked DELETING when SnapshotStore is on.
+				if err := c.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: id, Atespace: atespace, Force: true}); err != nil && !errors.Is(err, env.ErrNotFound) {
+					t.Fatalf("setup delete_snapshot: %v", err)
+				}
+				ensureSnapshot(id)
 			default:
 				if sourceSnapshot != "" {
 					ensureSnapshot(sourceSnapshot)
@@ -723,6 +731,8 @@ func TestSpansParity(t *testing.T) {
 				_, err = c.ListSnapshots(ctx, &ateenvv1alpha.ListSnapshotsRequest{Atespace: atespace})
 			case "delete_snapshot":
 				err = c.DeleteSnapshot(ctx, &ateenvv1alpha.DeleteSnapshotRequest{Id: id, Atespace: atespace})
+			case "set_snapshot_time_to_live":
+				_, err = c.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{Id: id, Atespace: atespace, TimeToLive: durationpb.New(time.Minute)})
 			case "get_server_info":
 				_, err = c.ServerInfo(ctx)
 			case "get_image_status":

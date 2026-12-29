@@ -453,9 +453,10 @@ class SnapshotPage:
     """One page of ``Client.list_snapshots``.
 
     ``next_page_token`` is "" on the last page. Because the server filters
-    golden, non-TAG_SCOPE_ATESPACE, and internal ``fork-*`` tags after reading
-    a page, a page can hold fewer snapshots than ``page_size``, or none, while
-    the token is set.
+    golden, non-TAG_SCOPE_ATESPACE, and internal ``fork-*`` tags (and skips
+    missing or UID-mismatched orphans when ``label_selector`` is set), a page
+    can hold fewer snapshots than ``page_size``, or none, while the token is
+    set.
     """
 
     snapshots: tuple[SnapshotInfo, ...]

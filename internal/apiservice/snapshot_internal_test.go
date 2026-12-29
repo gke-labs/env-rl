@@ -17,7 +17,10 @@ package apiservice
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -34,6 +37,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -823,4 +827,108 @@ func TestSN7ForkPrepWaiterCancelAfterSiblingSuccessRecordsTag(t *testing.T) {
 		cancel()
 		synctest.Wait()
 	})
+}
+
+type nilCreateTimeTagClient struct {
+	ateapipb.ControlClient
+}
+
+func (c nilCreateTimeTagClient) CreateTag(ctx context.Context, req *ateapipb.CreateTagRequest, opts ...grpc.CallOption) (*ateapipb.Tag, error) {
+	tag, err := c.ControlClient.CreateTag(ctx, req, opts...)
+	if err != nil {
+		return nil, err
+	}
+	tag.Metadata.CreateTime = nil
+	return tag, nil
+}
+
+// TestSN10SnapshotExpireTimeRejectsZero checks SN-10 when a year-0000 clock
+// plus a positive TTL lands on 0001-01-01T00:00:00Z (time.Time's zero value),
+// plus expiry ordering rotation and rate-limiter deadline error matching.
+func TestSN10SnapshotExpireTimeRejectsZero(t *testing.T) {
+	yearZero := time.Date(0, 12, 31, 23, 59, 59, 0, time.UTC)
+	if _, err := snapshotExpireTime("time_to_live", yearZero, time.Second); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("snapshotExpireTime(zero) = %v, want InvalidArgument", err)
+	}
+	got, err := snapshotExpireTime("time_to_live", yearZero, time.Second+time.Nanosecond)
+	if err != nil || !got.Equal(time.Date(1, 1, 1, 0, 0, 0, 1, time.UTC)) {
+		t.Fatalf("snapshotExpireTime(1ns) = (%v, %v), want 0001-01-01T00:00:00.000000001Z", got, err)
+	}
+
+	synctest.Test(t, func(bt *testing.T) {
+		ctx, cancel := context.WithCancel(bt.Context())
+		defer cancel()
+		maps := newTG4Maps()
+		store := snapstore.New(maps, tg8Atespace)
+		if err := store.Run(ctx, 5*time.Second); err != nil {
+			bt.Fatal(err)
+		}
+		ctrl := fakecontrol.New()
+		ctrl.AddTemplate(&ateapipb.ActorTemplate{
+			Metadata: &ateapipb.ResourceMetadata{Atespace: tg8Atespace, Name: DefaultTemplate, Uid: "tmpl-uid-1"},
+		})
+		srv := New(ate.NewControlClient(nilCreateTimeTagClient{ctrl.Client()}), "127.0.0.1:1", "")
+		srv.SnapshotStore = store
+		srv.now = func() time.Time { return yearZero }
+		bt.Cleanup(srv.Close)
+
+		if _, err := srv.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+			Id: "src", Atespace: tg8Atespace,
+		}); err != nil {
+			bt.Fatal(err)
+		}
+		if _, err := srv.CreateSnapshot(ctx, &ateenvv1alpha.CreateSnapshotRequest{
+			Id: "zero-exp", Atespace: tg8Atespace, SourceEnvironmentId: "src",
+			TimeToLive: durationpb.New(time.Second),
+		}); status.Code(err) != codes.InvalidArgument {
+			bt.Fatalf("CreateSnapshot(zero expire) = %v, want InvalidArgument", err)
+		}
+		if ctrl.Tag(tg8Atespace, "zero-exp") != nil {
+			bt.Errorf("zero-exp tag was not rolled back")
+		}
+		if _, found, err := store.Read(ctx, tg8Atespace, "zero-exp"); err != nil || found {
+			bt.Errorf("zero-exp store.Read = (%v, %v), want (false, nil)", found, err)
+		}
+		if _, err := srv.SetSnapshotTimeToLive(ctx, &ateenvv1alpha.SetSnapshotTimeToLiveRequest{
+			Id: "any", Atespace: tg8Atespace, TimeToLive: durationpb.New(time.Second),
+		}); status.Code(err) != codes.InvalidArgument {
+			bt.Fatalf("SetSnapshotTimeToLive(zero expire) = %v, want InvalidArgument", err)
+		}
+		cancel()
+		synctest.Wait()
+	})
+
+	// orderExpiredSnapshots rotates atespaces across ticks and interleaves.
+	in := []snapstore.Record{
+		{Atespace: "aaa-ns", ID: "a1"},
+		{Atespace: "aaa-ns", ID: "a2"},
+		{Atespace: "zzz-ns", ID: "z1"},
+	}
+	o0 := orderExpiredSnapshots(in, 0, rand.New(rand.NewPCG(0, 1)))
+	o1 := orderExpiredSnapshots(in, 1, rand.New(rand.NewPCG(1, 1)))
+	if o0[0].Atespace != "aaa-ns" || o0[1].Atespace != "zzz-ns" || o0[2].Atespace != "aaa-ns" {
+		t.Errorf("tick 0 order = %+v, want [aaa-ns zzz-ns aaa-ns]", o0)
+	}
+	if o1[0].Atespace != "zzz-ns" || o1[1].Atespace != "aaa-ns" || o1[2].Atespace != "aaa-ns" {
+		t.Errorf("tick 1 order = %+v, want [zzz-ns aaa-ns aaa-ns]", o1)
+	}
+
+	// isRateLimitDeadlineErr matches only rate.Limiter deadline refusals.
+	bare := errors.New("rate: Wait(n=1) would exceed context deadline")
+	wrapped := fmt.Errorf("snapstore: reading x: client rate limiter Wait returned an error: %w", bare)
+	for _, tc := range []struct {
+		err  error
+		want bool
+	}{
+		{bare, true},
+		{wrapped, true},
+		{nil, false},
+		{context.DeadlineExceeded, false},
+		{errors.New("rate: Wait(n=200) exceeds limiter's burst 100"), false},
+		{errors.New("etcd down"), false},
+	} {
+		if got := isRateLimitDeadlineErr(tc.err); got != tc.want {
+			t.Errorf("isRateLimitDeadlineErr(%v) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
 }
