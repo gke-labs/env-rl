@@ -85,13 +85,16 @@ resolve symlinks.
   (see below), atomically renames the temporary file over the target path, and returns
   `WriteFileResponse`. On a mismatch, the guest removes the temporary file and returns `DATA_LOSS`,
   leaving any previous target file intact (or leaving no target file when none existed). On client
-  cancellation, a stream error, or a write, close, chmod, or rename failure (for example `ENOSPC` or
-  a permission error), the guest removes the temporary file, leaves any previous target file intact,
-  and returns the error (`PermissionDenied` when the parent directory denies creating the temporary
-  file, otherwise `Internal`). Parent directories that `os.MkdirAll` created for the request stay in
-  place after a mismatch or failure, as after any failed write today. A stream with one message and
-  an empty `chunk` writes and hashes the empty byte string. A client stream with no message still
-  returns `InvalidArgument` (`no file data received`).
+  cancellation or a stream error, the guest removes any temporary file it created, leaves any
+  previous target file intact, and returns the `stream.Recv()` error directly (for example
+  `Canceled` or `DeadlineExceeded`), matching `WriteFile` in `guest/filesystem/service.go`. On a
+  create, write, close, chmod, or rename failure (for example `ENOSPC` or a permission error), the
+  guest removes any temporary file it created, leaves any previous target file intact, and returns
+  `PermissionDenied` when the parent directory denies creating the temporary file, or `Internal`
+  otherwise. Parent directories that `os.MkdirAll` created for the request stay in place after a
+  mismatch or failure, as after any failed write today. A stream with one message and an empty
+  `chunk` writes and hashes the empty byte string. A client stream with no message still returns
+  `InvalidArgument` (`no file data received`).
 - Mode on a verified write: when the target exists as a regular file, the replacement keeps that
   file's permission bits, whatever `mode` the request carries, matching `os.OpenFile` with `O_TRUNC`
   today and the `guest.proto` comment that `mode` applies when the file is created. When the target
@@ -176,13 +179,18 @@ supports the fields.
     `expected_sha256`.
   - When `write_file_sha256` is called with a non-empty `expected_sha256` and the successful
     response carries `sha256 == ""` (a guest built before `66c34639`), it raises
-    `VerificationUnavailableError(EnvError)`, which is non-retryable and says the bytes may already
-    have been written. `guest_infra_error`
-    (`clients/python/src/ate_env_rl/runtime/substrate_env_client.py`) falls back to a retryable
-    `InfrastructureError` for an unknown `EnvError` subclass, so PR 3 maps
-    `VerificationUnavailableError` there to `SandboxProtocolError` with `retryable=False` before
-    that fallback. `classify_fault` then sees that `SandboxProtocolError`: `tier1_before_episode` /
-    `other` before the episode, and `tier3_during_episode` / `other` during it.
+    `VerificationUnavailableError(SandboxProtocolError)` with `sandbox_id` set to the environment
+    ID, saying the bytes may already have been written. `SandboxProtocolError`
+    (`clients/python/src/ate_env_rl/errors.py`) inherits `InfrastructureError` and `EnvError` with
+    `default_retryable = False`, so `VerificationUnavailableError` is non-retryable. Direct
+    `Env.write_file_sha256` calls record fault telemetry through `_record_env_fault`
+    (`clients/python/src/ate_env_rl/env.py`), which passes the raw exception to
+    `set_fault_attributes` and `record_client_fault` (both calling `classify_fault`) without calling
+    `guest_infra_error`. `guest_infra_error`
+    (`clients/python/src/ate_env_rl/runtime/substrate_env_client.py`) already returns any
+    `InfrastructureError` unchanged, so PR 3 leaves that file untouched. On both paths,
+    `classify_fault` (`AC-26.2`) returns `tier1_before_episode` / `other` before the episode and
+    `tier3_during_episode` / `other` during it.
   - `DATA_LOSS` keeps today's mapping: `map_rpc_error` returns
     `RpcError(details, grpc.StatusCode.DATA_LOSS)`, and no `DataLossError` subclass is added. This
     keeps `guest_infra_error` at `SandboxProtocolError(retryable=False, status="grpc DATA_LOSS")`,
@@ -208,7 +216,5 @@ supports the fields.
    `integrations/uni-agent/tests/test_provider.py`), `docs/api.md`, `docs/security/threat-model.md`
    (new protobuf fields), and `CHANGELOG.md`.
 3. `clients/go` and `clients/python` (`ate_env_rl`) support with client tests named by criterion,
-   `clients/python/src/ate_env_rl/runtime/substrate_env_client.py` (map
-   `VerificationUnavailableError` in `guest_infra_error`), `clients/python/tests/fakes.py`,
-   `proto/testdata/client-parity/error_mapping.json`, and
+   `clients/python/tests/fakes.py`, `proto/testdata/client-parity/error_mapping.json`, and
    `docs/plans/go-client-parity/parity-matrix.md`.
