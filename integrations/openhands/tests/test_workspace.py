@@ -78,13 +78,6 @@ def make(api_url, state, tmp_path, **kw) -> AteEnvWorkspace:
     return AteEnvWorkspace(**args)
 
 
-@pytest.fixture
-def no_finalizer(monkeypatch):
-    """Stub __del__, so a test proves the explicit cleanup and not the
-    finalizer that CPython runs as soon as the failed object is released."""
-    monkeypatch.setattr(AteEnvWorkspace, "__del__", lambda self: None)
-
-
 # -- validation, before any call ---------------------------------------------
 
 
