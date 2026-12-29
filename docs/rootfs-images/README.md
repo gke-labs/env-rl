@@ -97,8 +97,8 @@ What happens on the server:
    keeping the existing template's image reference. If its golden snapshot
    failed and no active environment uses it, a request naming the same digest
    from another repository (without tag or digest) that has not already failed
-   within the 10-minute backoff on that replica recreates it at once under the
-   requested reference. If Substrate has marked the derived template for
+   within the 10-minute backoff (shared across replicas when `--environment-store=configmaps` is
+   enabled, or per replica otherwise) recreates it at once under the requested reference. If Substrate has marked the derived template for
    deletion (`delete_time` set), the server waits up to 30 s for it to go away
    or be replaced, then creates or reuses it, or returns `Unavailable` naming
    the template.

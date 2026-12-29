@@ -71,7 +71,9 @@ type Server struct {
 	hostSuffix string
 
 	// Store keeps the labels and the deadline of an environment
-	// (internal/envstore). Nil, the default, means the store is off: when
+	// (internal/envstore) and, when set, coordinates cross-replica AE-5
+	// failed-template recreates via ate-env-recreate.<atespace>.<name>
+	// ConfigMaps. Nil, the default, means the store is off: when
 	// TemplateGCIdle is also zero, the server makes no call to Kubernetes.
 	Store *envstore.Store
 	// TemplateStore keeps derived-template last-use records, GC marks, and the
@@ -299,7 +301,9 @@ func (s *Server) isRouterClosed() bool {
 // fails, the actor is deleted, with its uid as the precondition, and the create
 // fails. A create with neither labels nor time_to_live writes no environment
 // object (EM-3), and makes no call to Kubernetes when TemplateGCIdle is zero
-// or when naming an untracked template directly.
+// unless Store is set and the derived template's golden snapshot is pending or
+// failed (in which case it coordinates via ate-env-recreate.<atespace>.<name>,
+// AE-5, coalesced per replica).
 //
 // When TemplateGCIdle is positive, a create with rootfs_image, a direct
 // template name, or a template resolved from source_snapshot that is present
@@ -310,9 +314,13 @@ func (s *Server) isRouterClosed() bool {
 // with FailedPrecondition before this check), refuses a same-uid gc=failed
 // mark at once with FailedPrecondition, and caps the time from the record
 // check to CreateActor at 10 minutes (TG-10, TG-11, TG-14, TG-18 to TG-22,
-// TG-44, TG-45). An
-// untracked direct template name makes no Kubernetes or GetActorTemplate call,
-// and still keeps the 10-minute cap from its informer check to CreateActor.
+// TG-44, TG-45; pending or failed derived templates with Store set also apply
+// the 60 s AE-5 reader fence). An untracked direct template name makes no
+// Kubernetes or GetActorTemplate call when TemplateGCIdle is positive, and
+// still keeps the 10-minute cap from its informer check to CreateActor. With
+// TemplateGCIdle zero and Store set, a direct template name (or template
+// resolved from source_snapshot) matching a derived template whose golden
+// snapshot is pending or failed also coordinates via the AE-5 guard.
 //
 // Errors: InvalidArgument for a missing id, a negative time_to_live, labels
 // outside the limits (more than 32, or a key/value outside length or encoding
@@ -335,17 +343,22 @@ func (s *Server) isRouterClosed() bool {
 // fails too, or when the control plane returned the actor with no uid, and
 // the environment then exists with no policy.
 // Unavailable when the derived template still has delete_time set (or, with
-// TemplateGCIdle positive, a fresh gc=deleting mark) after
-// templateRecreateTimeout (no actor is created), when a required template
+// TemplateGCIdle positive, a fresh gc=deleting mark) or another replica holds
+// the cross-replica recreate guard after templateRecreateTimeout (no actor is
+// created), when acquiring or reading the cross-replica recreate guard fails
+// (including reader-table overflow or CAS contention), when a required template
 // record write fails on a missing, other-uid, marked, or older-than-T/4 record
 // (or a post-conflict re-read fails, the template record is invalid, or the
 // store is unsynced), or when the
 // labels or deadline were not written and the environment was deleted again.
 // With TemplateGCIdle positive, FailedPrecondition also covers a same-uid
-// gc=failed record and a tracked direct template that is gone.
+// gc=failed record and a tracked direct template that is gone (and with Store
+// set and TemplateGCIdle zero, a missing derived-name direct template when no
+// cross-replica recreate is active).
 // DeadlineExceeded or Canceled when the request ends while a recreate or
 // delete wait for its derived template runs, and DeadlineExceeded when the
-// 10-minute cap from the template record check to CreateActor expires.
+// 10-minute cap from the template record check to CreateActor (TG-22) or the
+// 60-second cross-replica recreate reader fence (AE-5) expires.
 // Internal when TemplateGCIdle is misconfigured or a template lacks a uid.
 // With source_snapshot (SN-2), InvalidArgument when combined with template or
 // rootfs_image or when source_snapshot or atespace is not a DNS label;
@@ -410,15 +423,19 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 		}()
 	}
 
-	var checkedAt time.Time
+	var (
+		checkedAt      time.Time
+		readerDeadline time.Time
+	)
 	if image := req.GetRootfsImage(); image != "" {
-		name, _, release, checked, err := s.ensureImageTemplate(ctx, atespace, templateName, image, true)
+		name, _, release, checked, readerDL, err := s.ensureImageTemplate(ctx, atespace, templateName, image, true)
 		if err != nil {
 			return nil, err
 		}
 		defer release()
 		templateName = name
 		checkedAt = checked
+		readerDeadline = readerDL
 	} else {
 		if sourceSnap != "" {
 			_, tmpl, err := s.resolveReadySnapshot(ctx, atespace, sourceSnap)
@@ -428,12 +445,13 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 			templateName = tmpl.GetMetadata().GetName()
 			setSpanTemplateAttributes(ctx, atespace, templateName)
 		}
-		release, checked, err := s.useDirectTemplate(ctx, atespace, templateName)
+		release, checked, readerDL, err := s.useDirectTemplate(ctx, atespace, templateName, true)
 		if err != nil {
 			return nil, err
 		}
 		defer release()
 		checkedAt = checked
+		readerDeadline = readerDL
 	}
 
 	opts := ate.CreateOptions{
@@ -443,7 +461,7 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 		WorkerSelector: req.GetWorkerSelector(),
 		SourceTag:      sourceSnap,
 	}
-	actor, err := s.createActorWithCap(ctx, opts, checkedAt)
+	actor, err := s.createActorWithCap(ctx, opts, checkedAt, readerDeadline)
 	if err != nil {
 		return nil, err
 	}
@@ -545,7 +563,7 @@ func (s *Server) GetImageStatus(ctx context.Context, req *ateenvv1alpha.GetImage
 func (s *Server) EnsureImageTemplate(ctx context.Context, req *ateenvv1alpha.EnsureImageTemplateRequest) (*ateenvv1alpha.ImageStatus, error) {
 	base, atespace := templateDefaults(req.GetTemplate(), req.GetAtespace())
 	setSpanTemplateAttributes(ctx, atespace, base)
-	name, tmpl, release, _, err := s.ensureImageTemplate(ctx, atespace, base, req.GetRootfsImage(), false)
+	name, tmpl, release, _, _, err := s.ensureImageTemplate(ctx, atespace, base, req.GetRootfsImage(), false)
 	if err != nil {
 		return nil, err
 	}
@@ -600,10 +618,10 @@ func imageStatus(image, atespace, name string, tmpl *ateapipb.ActorTemplate) *at
 // place and returns Unavailable so no actor is created. The caller must call
 // release once its actor is created: until then, this process does not
 // delete the template (see recreateFailedImageTemplate).
-func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image string, capCreate bool) (name string, tmpl *ateapipb.ActorTemplate, release func(), checkedAt time.Time, err error) {
+func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image string, capCreate bool) (name string, tmpl *ateapipb.ActorTemplate, release func(), checkedAt time.Time, readerDeadline time.Time, err error) {
 	name, err = ate.ImageTemplateName(base, image)
 	if err != nil {
-		return "", nil, nil, time.Time{}, status.Error(codes.InvalidArgument, err.Error())
+		return "", nil, nil, time.Time{}, time.Time{}, status.Error(codes.InvalidArgument, err.Error())
 	}
 	// The derived template is the RPC's template from here on, also when a
 	// step below fails on it (FS-16): CreateEnvironment, EnsureImageTemplate
@@ -612,15 +630,17 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 	setSpanTemplateAttributes(ctx, atespace, name)
 	gcCfg, gcOn, err := s.templateGCConfig()
 	if err != nil {
-		return "", nil, nil, time.Time{}, err
+		return "", nil, nil, time.Time{}, time.Time{}, err
 	}
 	var gcPtr *templateGCConfig
-	if gcOn {
-		if len(atespace) > maxShortNameLen || !shortName.MatchString(atespace) {
-			return "", nil, nil, time.Time{}, status.Errorf(codes.InvalidArgument, "atespace %q is not a valid resource name (lowercase alphanumerics and '-', at most %d characters)", atespace, maxShortNameLen)
+	if gcOn || s.Store != nil {
+		if err := validateGuardAtespace(atespace); err != nil {
+			return "", nil, nil, time.Time{}, time.Time{}, err
 		}
+	}
+	if gcOn {
 		if !gcCfg.store.HasSynced() {
-			return "", nil, nil, time.Time{}, errTemplateStoreUnsynced()
+			return "", nil, nil, time.Time{}, time.Time{}, errTemplateStoreUnsynced()
 		}
 		gcPtr = &gcCfg
 	}
@@ -643,11 +663,28 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 		}
 		return time.Now()
 	}
+	var rLocked, wLocked bool
+	unlockR := func() {
+		if rLocked {
+			rLocked = false
+			lock.mu.RUnlock()
+		}
+	}
+	unlockW := func() {
+		if wLocked {
+			wLocked = false
+			lock.mu.Unlock()
+		}
+	}
+	defer func() {
+		unlockR()
+		unlockW()
+	}()
 	for {
 		if gcOn && !forceAPIRead {
 			pre, err := s.preLockTemplateCheck(ctx, gcCfg, atespace, name, image, false, activeDeleting, deleteDeadline, waitOrigin)
 			if err != nil {
-				return "", nil, nil, time.Time{}, err
+				return "", nil, nil, time.Time{}, time.Time{}, err
 			}
 			seen = pre.seen
 			deleteDeadline = pre.deadline
@@ -663,39 +700,50 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			if lockWaitStart.IsZero() {
 				lockWaitStart = time.Now()
 			}
-			if gcOn {
-				lockCtx, cancelLock := ctx, func() {}
-				if activeDeleting {
-					if cerr := callerContextErr(ctx); cerr != nil {
-						return "", nil, nil, time.Time{}, cerr
-					}
-					if !time.Now().Before(deleteDeadline) {
-						if cerr := callerContextErr(ctx); cerr != nil {
-							return "", nil, nil, time.Time{}, cerr
-						}
-						return "", nil, nil, time.Time{}, errTemplateDeleting(name)
-					}
-					lockCtx, cancelLock = context.WithDeadline(ctx, deleteDeadline)
+			lockCtx, cancelLock := ctx, func() {}
+			if activeDeleting {
+				if cerr := callerContextErr(ctx); cerr != nil {
+					return "", nil, nil, time.Time{}, time.Time{}, cerr
 				}
+				if !time.Now().Before(deleteDeadline) {
+					if cerr := callerContextErr(ctx); cerr != nil {
+						return "", nil, nil, time.Time{}, time.Time{}, cerr
+					}
+					return "", nil, nil, time.Time{}, time.Time{}, errTemplateDeleting(name)
+				}
+				lockCtx, cancelLock = context.WithDeadline(ctx, deleteDeadline)
+			}
+			if gcOn {
 				recheck, err := lock.lockCheckingMark(lockCtx, lock.mu.TryRLock, gcCfg, atespace, name, seen)
 				cancelLock()
 				if err != nil {
 					if activeDeleting {
 						if cerr := callerContextErr(ctx); cerr != nil {
-							return "", nil, nil, time.Time{}, cerr
+							return "", nil, nil, time.Time{}, time.Time{}, cerr
 						}
-						return "", nil, nil, time.Time{}, errTemplateDeleting(name)
+						return "", nil, nil, time.Time{}, time.Time{}, errTemplateDeleting(name)
 					}
-					return "", nil, nil, time.Time{}, err
+					return "", nil, nil, time.Time{}, time.Time{}, err
 				}
 				if recheck {
 					forceAPIRead = false
 					continue
 				}
-			} else if err := lock.rlock(ctx); err != nil {
-				return "", nil, nil, time.Time{}, err
+			} else {
+				err := lock.rlock(lockCtx)
+				cancelLock()
+				if err != nil {
+					if activeDeleting {
+						if cerr := callerContextErr(ctx); cerr != nil {
+							return "", nil, nil, time.Time{}, time.Time{}, cerr
+						}
+						return "", nil, nil, time.Time{}, time.Time{}, errTemplateDeleting(name)
+					}
+					return "", nil, nil, time.Time{}, time.Time{}, err
+				}
 			}
 		}
+		rLocked = true
 		var preRec templateRecordSnapshot
 		if gcOn {
 			preRec = snapshotRecord(gcCfg, atespace, name)
@@ -704,8 +752,8 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			var found bool
 			tmpl, found, err = s.getTemplateBeforeDeadline(ctx, atespace, name, image, deleteDeadline)
 			if err != nil {
-				lock.mu.RUnlock()
-				return "", nil, nil, time.Time{}, err
+				unlockR()
+				return "", nil, nil, time.Time{}, time.Time{}, err
 			}
 			activeDeleting = false
 			if !found {
@@ -715,59 +763,119 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			tmpl, err = s.getOrCreateImageTemplate(ctx, atespace, base, name, image, replace)
 		}
 		if err != nil {
-			lock.mu.RUnlock()
-			return "", nil, nil, time.Time{}, err
+			unlockR()
+			return "", nil, nil, time.Time{}, time.Time{}, err
 		}
 		if recreated || !lock.recreateDue(tmpl, image, time.Now()) {
 			if templateDeleting(tmpl) {
-				lock.mu.RUnlock()
+				unlockR()
 				deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
 				if gcOn {
 					seen = snapshotMark(gcCfg, atespace, name, gcCfg.now())
 					seen, err = s.waitForTemplateDeletingGC(ctx, gcCfg, atespace, name, tmpl.GetMetadata().GetUid(), forceAPIRead, seen, deleteDeadline)
 					if err != nil {
-						return "", nil, nil, time.Time{}, err
+						return "", nil, nil, time.Time{}, time.Time{}, err
 					}
 					forceAPIRead = true
 				} else if err := s.waitForTemplateDelete(ctx, atespace, name, deleteDeadline); err != nil {
-					return "", nil, nil, time.Time{}, err
+					return "", nil, nil, time.Time{}, time.Time{}, err
 				}
 				continue
 			}
-			if !gcOn {
-				return name, tmpl, lock.mu.RUnlock, time.Time{}, nil
-			}
-			res, err := s.recordTemplateUse(ctx, gcCfg, atespace, name, tmpl, preRec, forceAPIRead, capCreate)
-			if err != nil {
-				lock.mu.RUnlock()
-				return "", nil, nil, time.Time{}, err
-			}
-			if res.recheck {
-				lock.mu.RUnlock()
-				rechecks++
-				if rechecks > maxTemplateUseRechecks {
-					return "", nil, nil, time.Time{}, status.Errorf(codes.Unavailable, "derived template %q changed repeatedly; try again", name)
+			var (
+				relGuard func()
+				readerDL time.Time
+			)
+			// Cross-replica AE-5 guard: when an actor will be created on a
+			// derived template whose golden snapshot is failed or still pending
+			// and the environment store is configured, register as an active
+			// reader before recording template use so Kubernetes outages refuse
+			// the create without counting ate_env_api_template_last_use_write_failed_total
+			// and another replica cannot delete and recreate the template under
+			// this actor.
+			if capCreate && s.Store != nil && templateCanFailGolden(tmpl) {
+				tmplUID := tmpl.GetMetadata().GetUid()
+				if gcOn && tmplUID != "" && informerMarksFailed(gcCfg, atespace, name, tmplUID) {
+					unlockR()
+					return "", nil, nil, time.Time{}, time.Time{}, errTemplateGCFailed(atespace, name)
 				}
-				forceAPIRead = true
-				continue
+				rg, rDL, wait, rerr := s.acquireCrossReplicaReaderUnwind(ctx, lock, atespace, name, tmplUID, unlockR)
+				if rerr != nil {
+					unlockR()
+					if rg != nil {
+						rg()
+					}
+					return "", nil, nil, time.Time{}, time.Time{}, rerr
+				}
+				if wait {
+					unlockR()
+					if rg != nil {
+						rg()
+					}
+					deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
+					if werr := s.waitForCrossReplicaRecreate(ctx, atespace, name, deleteDeadline, gcPtr, tmplUID); werr != nil {
+						return "", nil, nil, time.Time{}, time.Time{}, werr
+					}
+					if gcOn {
+						forceAPIRead = true
+					}
+					continue
+				}
+				relGuard = rg
+				readerDL = rDL
 			}
-			if res.wait {
-				lock.mu.RUnlock()
-				seen = snapshotMark(gcCfg, atespace, name, gcCfg.now())
-				deleteDeadline, seen, err = s.waitAfterRecordUse(ctx, gcCfg, atespace, name, tmpl.GetMetadata().GetUid(), res, seen, deleteDeadline, waitOrigin)
+			var checkedAt time.Time
+			if gcOn {
+				res, err := s.recordTemplateUse(ctx, gcCfg, atespace, name, tmpl, preRec, forceAPIRead, capCreate, readerDL)
 				if err != nil {
-					return "", nil, nil, time.Time{}, err
+					unlockR()
+					if relGuard != nil {
+						relGuard()
+					}
+					return "", nil, nil, time.Time{}, time.Time{}, err
 				}
-				forceAPIRead = true
-				continue
+				if res.recheck {
+					unlockR()
+					if relGuard != nil {
+						relGuard()
+					}
+					rechecks++
+					if rechecks > maxTemplateUseRechecks {
+						return "", nil, nil, time.Time{}, time.Time{}, status.Errorf(codes.Unavailable, "derived template %q changed repeatedly; try again", name)
+					}
+					forceAPIRead = true
+					continue
+				}
+				if res.wait {
+					unlockR()
+					if relGuard != nil {
+						relGuard()
+					}
+					seen = snapshotMark(gcCfg, atespace, name, gcCfg.now())
+					deleteDeadline, seen, err = s.waitAfterRecordUse(ctx, gcCfg, atespace, name, tmpl.GetMetadata().GetUid(), res, seen, deleteDeadline, waitOrigin)
+					if err != nil {
+						return "", nil, nil, time.Time{}, time.Time{}, err
+					}
+					forceAPIRead = true
+					continue
+				}
+				checkedAt = res.checkedAt
 			}
-			return name, tmpl, lock.mu.RUnlock, res.checkedAt, nil
+			rLocked = false
+			release := lock.mu.RUnlock
+			if relGuard != nil {
+				release = func() {
+					lock.mu.RUnlock()
+					relGuard()
+				}
+			}
+			return name, tmpl, release, checkedAt, readerDL, nil
 		}
 		seenDeleting := templateDeleting(tmpl)
 		if seenDeleting {
 			deleteDeadline = templateWaitDeadline(deleteDeadline, waitOrigin())
 		}
-		lock.mu.RUnlock()
+		unlockR()
 
 		var gcState *recreateGC
 		if gcOn {
@@ -777,7 +885,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			lockWaitStart = acq.lockWaitStart
 			forceAPIRead = acq.forceAPIRead
 			if err != nil {
-				return "", nil, nil, time.Time{}, err
+				return "", nil, nil, time.Time{}, time.Time{}, err
 			}
 			if acq.skipRecreate {
 				recreated = true
@@ -794,7 +902,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 			if seenDeleting {
 				wres, err := s.waitForTemplate(ctx, lock, atespace, name, deleteDeadline, nil, templateWaitOpts{})
 				if err != nil {
-					return "", nil, nil, time.Time{}, err
+					return "", nil, nil, time.Time{}, time.Time{}, err
 				}
 				if !wres.locked {
 					continue
@@ -803,13 +911,31 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 				lock.mu.Lock()
 			}
 		}
+		wLocked = true
 		var (
 			recreateDeadline time.Time
 			wait             recreateWait
 			waitUID          string
+			relWriter        func()
 		)
-		recreateDeadline, wait, waitUID, err = s.recreateFailedImageTemplate(ctx, lock, atespace, base, name, image, deleteDeadline, seenDeleting, gcState)
-		lock.mu.Unlock()
+		recreateDeadline, wait, waitUID, relWriter, err = s.recreateFailedImageTemplate(ctx, lock, atespace, base, name, image, deleteDeadline, seenDeleting, gcState)
+		unlockW()
+		if relWriter != nil {
+			relWriter()
+		}
+		if errors.Is(err, errCrossReplicaRecreateBusy) {
+			deleteDeadline = templateWaitDeadline(recreateDeadline, waitOrigin())
+			if !recreateDeadline.IsZero() {
+				activeDeleting = true
+			}
+			if werr := s.waitForCrossReplicaRecreate(ctx, atespace, name, deleteDeadline, gcPtr, waitUID); werr != nil {
+				return "", nil, nil, time.Time{}, time.Time{}, werr
+			}
+			if gcOn {
+				forceAPIRead = true
+			}
+			continue
+		}
 		if errors.Is(err, errRecreateWaitMark) {
 			deleteDeadline = templateWaitDeadline(recreateDeadline, waitOrigin())
 			wres, werr := s.waitForTemplate(ctx, nil, atespace, name, deleteDeadline, gcPtr, templateWaitOpts{
@@ -817,14 +943,14 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 				initialSeen: gcState.seen,
 			})
 			if werr != nil {
-				return "", nil, nil, time.Time{}, werr
+				return "", nil, nil, time.Time{}, time.Time{}, werr
 			}
 			seen = wres.seen
 			forceAPIRead = true
 			continue
 		}
 		if err != nil {
-			return "", nil, nil, time.Time{}, err
+			return "", nil, nil, time.Time{}, time.Time{}, err
 		}
 		recreated = true
 		if !recreateDeadline.IsZero() {
@@ -848,7 +974,7 @@ func (s *Server) ensureImageTemplate(ctx context.Context, atespace, base, image 
 				checkRecordFirst: gcOn,
 			})
 			if err != nil {
-				return "", nil, nil, time.Time{}, err
+				return "", nil, nil, time.Time{}, time.Time{}, err
 			}
 			if gcOn {
 				seen = wres.seen
@@ -906,7 +1032,7 @@ func checkImageTemplateDigest(tmpl *ateapipb.ActorTemplate, name, image string) 
 // succeeds thus keeps a tracked derived base for another idle period, also
 // across replicas (TG-27).
 func (s *Server) createImageTemplate(ctx context.Context, atespace, base, name, image string, quota templateQuotaMode) (*ateapipb.ActorTemplate, error) {
-	releaseBase, baseCheckedAt, err := s.useDirectTemplate(ctx, atespace, base)
+	releaseBase, baseCheckedAt, _, err := s.useDirectTemplate(ctx, atespace, base, false)
 	if err != nil {
 		return nil, err
 	}

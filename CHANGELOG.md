@@ -7,6 +7,24 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `ate-env-api`: when `--environment-store=configmaps` is enabled, failed derived-template recreates
+  (`AE-5`) now coordinate across replicas via a guard ConfigMap
+  (`ate-env-recreate.<atespace>.<name>`, labeled `ate-env.dev/recreate-guard=true`) using only
+  `envstore.Verbs` (no new RBAC and no extra AE-5 guard Kubernetes calls on templates with a stable
+  ready or disabled golden snapshot without an error message). Replicas coalesce in-flight readers
+  per replica into one refcounted, renewed reader entry across `rootfs_image` creates, direct-name
+  `CreateEnvironment` (tracked names when `--template-gc-idle` is on; derived names when off), and
+  `WarmImage` on derived templates whose golden snapshot is pending or failed, share the recreate
+  write lock (90 s TTL with a 60 s best-effort client-side deadline, 30-60 s for coalesced readers,
+  for 30 s inter-replica clock-skew tolerance; reader-table overflow at 256 entries, CAS contention
+  after 16 attempts, or Kubernetes outages return `Unavailable`; reader deadline expiry returns
+  `DeadlineExceeded`), and share the 10-minute `failedRepos` backoff (capped at 64 entries per
+  template; effective 9m30s minimum under ±30 s skew, swept after 10m30s), and `Server.Sweep`
+  deletes expired guard ConfigMaps. Substrate has no server-side fencing token on `CreateActor` or
+  `DeleteActorTemplate`, `ForkEnvironment` takes no direct `AE-5` reader lease (`SN-5` protects
+  retained non-golden tags, while concurrent tag deletion still has the documented gap), and
+  mixed-version rolling upgrades lack cross-replica protection until all replicas run the guard
+  (Ref #26, #373).
 - `ate-env`: added `ate-env snapshot` (`create <id> --from <env-id>`, `get <id>`, `list`, and
   `delete <id>`), `ate-env create <id> --from-snapshot <snapshot>`, and `ate-env fork` flags
   `--from-snapshot`, `--snapshot-id`, and `--json` over the Go client's stateless snapshot methods
@@ -1963,9 +1981,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   retries, and reads before `NotFound` by the remaining 30 s budget and retries transient delete
   errors and `Aborted` within it, and a later call resumes a stuck delete after the 10-minute
   backoff when no environment uses it. For a non-failed template or a persistently refused delete,
-  run `kubectl-ate delete actor-template` to finish it. A `CreateEnvironment` that names a template
-  directly without `rootfs_image` still reads no template
-  (`docs/plans/ate-env-api/acceptance-criteria.md`, `TG-8`, `AE-5`, issue #44).
+  run `kubectl-ate delete actor-template` to finish it. With both `--template-gc-idle=0` and
+  `--environment-store` off, a `CreateEnvironment` that names a template directly without
+  `rootfs_image` still reads no template (`docs/plans/ate-env-api/acceptance-criteria.md`, `TG-8`,
+  `AE-5`, issue #44).
 - `ate-env-guest`: the stop of a sidecar no longer waits the 5 s grace and then sends `SIGKILL` when
   the only processes left in the sidecar's process group are zombies. On Linux, signal 0 still
   reaches such a group. It exists when the guest is not PID 1 and PID 1 does not reap, as in a
@@ -2075,8 +2094,9 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   once, a derived template whose golden snapshot failed when the request names the same digest from
   another repository (compared without tag or digest). The derived name keeps only the digest, so a
   create that named a reachable registry used to wait out the 10-minute backoff on a template that
-  failed on an unreachable one. Within one replica, each failing repository triggers an immediate
-  rebake at most once per 10-minute backoff, and a template that environments use is still kept.
+  failed on an unreachable one. Each failing repository triggers an immediate rebake at most once
+  per 10-minute backoff (shared across replicas when `--environment-store=configmaps` is enabled, or
+  per replica otherwise), and a template that environments use is still kept.
 - `clients/python`: `Client`, `SubstrateBackendDriver`, and the `reap_by_label`, `reap_orphans`, and
   `verify_by_label` helpers (sync and async) now unwrap `ate_env_rl.config.SecretStr` bearer tokens
   (such as `FleetConfig.auth_token`) instead of sending `Bearer **********`, and

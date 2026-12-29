@@ -210,6 +210,12 @@ func makeTG8Derived(t *testing.T, ctrl *fakecontrol.Server, uid, image string, d
 		derived.Status = &ateapipb.ActorTemplateStatus{
 			GoldenSnapshotStatus: &ateapipb.GoldenSnapshotStatus{ErrorMessage: "GoldenActorCrashed"},
 		}
+	} else {
+		derived.Status = &ateapipb.ActorTemplateStatus{
+			GoldenSnapshotStatus: &ateapipb.GoldenSnapshotStatus{
+				GoldenTag: &ateapipb.ObjectRef{Atespace: tg8Atespace, Name: "golden-" + uid},
+			},
+		}
 	}
 	return derived
 }
@@ -1007,6 +1013,25 @@ func TestTG8UseRefusesTemplateStillBeingDeleted(t *testing.T) {
 			}
 			if gets, _, _, _ := wrap.counts(); gets != 0 {
 				bt.Errorf("GetActorTemplate calls = %d, want 0", gets)
+			}
+		})
+	})
+
+	t.Run("direct_name_with_store_refuses_deleting_derived", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			h.srv.TemplateGCIdle = 0
+			h.srv.TemplateStore = nil
+			h.ctrl.AddTemplate(makeTG8Derived(bt, h.ctrl, "seeded", tg8RootfsImage, true, 0))
+
+			_, err := h.srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{
+				Id: "env-1", Template: &ateenvv1alpha.Template{Name: tg8Derived},
+			})
+			if status.Code(err) != codes.Unavailable || err.Error() == "" {
+				bt.Fatalf("direct-name CreateEnvironment with Store on deleting derived template err = %v, want Unavailable", err)
+			}
+			if actors := h.wrap.actors(); len(actors) != 0 {
+				bt.Fatalf("expected 0 actors created, got %+v", actors)
 			}
 		})
 	})

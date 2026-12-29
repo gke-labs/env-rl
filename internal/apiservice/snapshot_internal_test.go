@@ -229,7 +229,7 @@ func TestSN5TemplateRecoveryKeepsTemplateUsedBySnapshot(t *testing.T) {
 		lock := srv.imageTemplates.get(DefaultAtespace, derived)
 		lock.mu.Lock()
 		defer lock.mu.Unlock()
-		dl, wait, waitUID, err := srv.recreateFailedImageTemplate(t.Context(), lock, DefaultAtespace, DefaultTemplate, derived, img, time.Time{}, true, nil)
+		dl, wait, waitUID, _, err := srv.recreateFailedImageTemplate(t.Context(), lock, DefaultAtespace, DefaultTemplate, derived, img, time.Time{}, true, nil)
 		if err != nil || wait != recreateWaitOnly || waitUID != "failed-uid" || dl.IsZero() {
 			t.Fatalf("got (dl=%v, wait=%v, uid=%q, err=%v), want recreateWaitOnly for failed-uid", dl, wait, waitUID, err)
 		}
@@ -254,7 +254,7 @@ func TestSN5TemplateRecoveryKeepsTemplateUsedBySnapshot(t *testing.T) {
 		lock := srv.imageTemplates.get(DefaultAtespace, derived)
 		lock.mu.Lock()
 		defer lock.mu.Unlock()
-		_, _, _, err := srv.recreateFailedImageTemplate(ctx, lock, DefaultAtespace, DefaultTemplate, derived, img, time.Time{}, false, nil)
+		_, _, _, _, err := srv.recreateFailedImageTemplate(ctx, lock, DefaultAtespace, DefaultTemplate, derived, img, time.Time{}, false, nil)
 		if status.Code(err) != codes.Canceled {
 			t.Fatalf("err = %v, want Canceled", err)
 		}
@@ -384,7 +384,7 @@ func TestSN5TemplateRecoveryKeepsTemplateUsedBySnapshot(t *testing.T) {
 			lock := srv.imageTemplates.get(DefaultAtespace, derived)
 			lock.mu.Lock()
 			defer lock.mu.Unlock()
-			dl, wait, waitUID, err := srv.recreateFailedImageTemplate(bt.Context(), lock, DefaultAtespace, DefaultTemplate, derived, img, time.Time{}, true, nil)
+			dl, wait, waitUID, _, err := srv.recreateFailedImageTemplate(bt.Context(), lock, DefaultAtespace, DefaultTemplate, derived, img, time.Time{}, true, nil)
 			if err != nil || wait != recreateWaitOnly || waitUID != "failed-uid" || !dl.Equal(wantDL) {
 				bt.Fatalf("got (dl=%v, wait=%v, uid=%q, err=%v), want recreateWaitOnly at %v", dl, wait, waitUID, err, wantDL)
 			}
@@ -409,7 +409,7 @@ func TestSN5TemplateRecoveryKeepsTemplateUsedBySnapshot(t *testing.T) {
 			lock := srv.imageTemplates.get(DefaultAtespace, derived)
 			lock.mu.Lock()
 			defer lock.mu.Unlock()
-			dl, wait, waitUID, err := srv.recreateFailedImageTemplate(bt.Context(), lock, DefaultAtespace, DefaultTemplate, derived, img, time.Time{}, true, nil)
+			dl, wait, waitUID, _, err := srv.recreateFailedImageTemplate(bt.Context(), lock, DefaultAtespace, DefaultTemplate, derived, img, time.Time{}, true, nil)
 			if err != nil || wait != recreateWaitOnly || waitUID != "failed-uid" || dl.IsZero() {
 				bt.Fatalf("got (dl=%v, wait=%v, uid=%q, err=%v), want recreateWaitOnly for failed-uid", dl, wait, waitUID, err)
 			}
@@ -433,7 +433,7 @@ func TestSN5TemplateRecoveryKeepsTemplateUsedBySnapshot(t *testing.T) {
 			lock := srv.imageTemplates.get(DefaultAtespace, derived)
 			lock.mu.Lock()
 			defer lock.mu.Unlock()
-			dl, wait, _, err := srv.recreateFailedImageTemplate(bt.Context(), lock, DefaultAtespace, DefaultTemplate, derived, img, wantDL, true, nil)
+			dl, wait, _, _, err := srv.recreateFailedImageTemplate(bt.Context(), lock, DefaultAtespace, DefaultTemplate, derived, img, wantDL, true, nil)
 			if status.Code(err) != codes.Unavailable || wait != recreateNoWait || !dl.Equal(wantDL) {
 				bt.Fatalf("got (dl=%v, wait=%v, err=%v), want Unavailable at %v", dl, wait, err, wantDL)
 			}
@@ -458,7 +458,7 @@ func TestSN5TemplateRecoveryKeepsTemplateUsedBySnapshot(t *testing.T) {
 			lock := srv.imageTemplates.get(DefaultAtespace, derived)
 			lock.mu.Lock()
 			defer lock.mu.Unlock()
-			dl, wait, _, err := srv.recreateFailedImageTemplate(bt.Context(), lock, DefaultAtespace, DefaultTemplate, derived, img, wantDL, true, nil)
+			dl, wait, _, _, err := srv.recreateFailedImageTemplate(bt.Context(), lock, DefaultAtespace, DefaultTemplate, derived, img, wantDL, true, nil)
 			if status.Code(err) != codes.Unavailable || wait != recreateNoWait || !dl.Equal(wantDL) {
 				bt.Fatalf("got (dl=%v, wait=%v, err=%v), want Unavailable at %v", dl, wait, err, wantDL)
 			}
@@ -504,7 +504,7 @@ func TestSN5TemplateRecoveryKeepsTemplateUsedBySnapshot(t *testing.T) {
 			lock := srv.imageTemplates.get(tg8Atespace, tg8Derived)
 			lock.mu.Lock()
 			defer lock.mu.Unlock()
-			dl, wait, _, err := srv.recreateFailedImageTemplate(bt.Context(), lock, tg8Atespace, tg8Base, tg8Derived, tg8RootfsImage, wantDL, true, gc)
+			dl, wait, _, _, err := srv.recreateFailedImageTemplate(bt.Context(), lock, tg8Atespace, tg8Base, tg8Derived, tg8RootfsImage, wantDL, true, gc)
 			if status.Code(err) != codes.FailedPrecondition || !strings.Contains(err.Error(), tg4RecordName) || wait != recreateNoWait || !dl.Equal(wantDL) {
 				bt.Fatalf("got (dl=%v, wait=%v, err=%v), want FailedPrecondition naming %s at %v", dl, wait, err, tg4RecordName, wantDL)
 			}
@@ -610,7 +610,7 @@ func TestSN5TemplateRecoveryFallsBackToAtespaceOnPermissionDenied(t *testing.T) 
 			lock := srv.imageTemplates.get(DefaultAtespace, derived)
 			lock.mu.Lock()
 			defer lock.mu.Unlock()
-			dl, wait, waitUID, err := srv.recreateFailedImageTemplate(bt.Context(), lock, DefaultAtespace, DefaultTemplate, derived, img, wantDL, true, nil)
+			dl, wait, waitUID, _, err := srv.recreateFailedImageTemplate(bt.Context(), lock, DefaultAtespace, DefaultTemplate, derived, img, wantDL, true, nil)
 			if err != nil || wait != recreateWaitOnly || waitUID != "failed-uid" || !dl.Equal(wantDL) {
 				bt.Fatalf("got (dl=%v, wait=%v, uid=%q, err=%v), want recreateWaitOnly at %v", dl, wait, waitUID, err, wantDL)
 			}

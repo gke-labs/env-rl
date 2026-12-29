@@ -207,26 +207,30 @@ sequenceDiagram
 
 Key non-obvious points:
 
-- `apiservice.(*Server).ensureImageTemplate` holds a per-template read lock, held in this process
-  only (`imageTemplateLock` via `imageTemplateLocks` in `internal/apiservice/templaterecover.go`),
-  across `CreateEnvironment` actor creation (releasing immediately for `EnsureImageTemplate` and
-  `WarmImage`; across replicas, see
+- `apiservice.(*Server).ensureImageTemplate` holds a per-template read lock (`imageTemplateLock` via
+  `imageTemplateLocks` in `internal/apiservice/templaterecover.go`) across `CreateEnvironment` actor
+  creation (releasing immediately for `EnsureImageTemplate` and at entry for `WarmImage`, which
+  re-acquires per round when `--template-gc-idle` or `--environment-store=configmaps` is enabled).
+  When `--environment-store=configmaps` is enabled, creates and recreates on pending or failed
+  derived templates also coordinate across replicas via `ate-env-recreate.<atespace>.<name>`
+  ConfigMaps (`AE-5`, coalesced per replica; see
   [known limitations](plans/ate-env-api/acceptance-criteria.md#known-limitations)).
   `ensureImageTemplate` also takes the write lock and calls `recreateFailedImageTemplate` when a
   golden bake failed at least `failedTemplateRecreateAfter` (10m) ago, recreating at zero
   `templateUsers` and zero `templateTagUsers` (`SN-5`, listing tags before and after `List` via
   `ListAllTags` with `ListTags(atespace)` fallback on `PermissionDenied`). A failed template is due
   at once when the request names its digest from another repository than the one it runs (compared
-  without tag or digest) and that repository has not already failed on this replica within
-  `failedTemplateRecreateAfter` (`recreateDue`): the bake may have failed on a repository the nodes
-  can't reach, and the derived name keeps only the digest. When a derived template has `delete_time`
-  set, `ensureImageTemplate` releases the lock and waits up to `templateRecreateTimeout` (30s) for
-  the template to disappear or be replaced without `delete_time` (`waitForTemplateDelete`, `TG-8`).
-  It then creates or reuses the live template, or returns `codes.Unavailable` naming the template
-  without creating an actor. `recreateFailedImageTemplate` keeps a failed template for cold boots
-  only when `delete_time` is unset, retries transient delete errors and `Aborted` while
-  `delete_time` is set, and resumes a failed template's delete once `delete_time` is at least
-  `failedTemplateRecreateAfter` old. `GetImageStatus` reads only.
+  without tag or digest) and that repository has not already failed within
+  `failedTemplateRecreateAfter` (shared across replicas when the store is on, `recreateDue`): the
+  bake may have failed on a repository the nodes can't reach, and the derived name keeps only the
+  digest. When a derived template has `delete_time` set, `ensureImageTemplate` releases the lock and
+  waits up to `templateRecreateTimeout` (30s) for the template to disappear or be replaced without
+  `delete_time` (`waitForTemplateDelete`, `TG-8`). It then creates or reuses the live template, or
+  returns `codes.Unavailable` naming the template without creating an actor.
+  `recreateFailedImageTemplate` keeps a failed template for cold boots only when `delete_time` is
+  unset, retries transient delete errors and `Aborted` while `delete_time` is set, and resumes a
+  failed template's delete once `delete_time` is at least `failedTemplateRecreateAfter` old.
+  `GetImageStatus` reads only.
 - When the derived template is missing, `getOrCreateImageTemplate` reads the base template, failing
   with `codes.FailedPrecondition` if missing or `codes.InvalidArgument` if `DeriveImageTemplate`
   finds neither free `"guest"`/`GuestMountPath` (`/ate`) (`checkGuestSlotFree`) nor one
@@ -362,12 +366,14 @@ Key non-obvious points:
   (`evictGuest` on `Delete`), `routerConns` (`-router-pool-size`), `boundedAwakeCache`
   (`-reactive-wake`), `mcp.Server`, `imageTemplateLocks`, and `internal/envstore`. Under
   `-environment-store=configmaps` (`-environment-store-qps`, `-environment-store-burst`),
-  `internal/envstore` keeps one `ConfigMap` per actor UID (`SweepOrphans`, `ActorUIDs`). Under
-  `--template-gc-idle` (with `--environment-store=configmaps`), `envstore.TemplateStore` runs a
-  second informer on the same client over `ate-env-tmpl.<atespace>.<template>` `ConfigMap`s labeled
-  `ate-env.dev/template-atespace` and keeps the unlabeled `ate-env-template-gc` epoch `ConfigMap`
-  (`RunTemplateGCSweep`, `SweepTemplates`, `SweepTemplateRecords`, `TG-9` to `TG-38`, `TG-40` to
-  `TG-45`).
+  `internal/envstore` keeps one `ConfigMap` per actor UID (`SweepOrphans`, `ActorUIDs`) plus
+  `ate-env-recreate.<atespace>.<template>` guard `ConfigMap`s labeled
+  `ate-env.dev/recreate-guard=true` for cross-replica `AE-5` coordination (`SweepRecreateGuards`).
+  Under `--template-gc-idle` (with `--environment-store=configmaps`), `envstore.TemplateStore` runs
+  a second informer on the same client over `ate-env-tmpl.<atespace>.<template>` `ConfigMap`s
+  labeled `ate-env.dev/template-atespace` and keeps the unlabeled `ate-env-template-gc` epoch
+  `ConfigMap` (`RunTemplateGCSweep`, `SweepTemplates`, `SweepTemplateRecords`, `TG-9` to `TG-38`,
+  `TG-40` to `TG-45`).
 - **Substrate control plane (`ateapi`) is the source of truth**: Stores actor records, templates,
   worker pool allocations, and state transitions in PostgreSQL.
 - **Snapshots**: Suspended actors persist memory pages and filesystem layers in object storage

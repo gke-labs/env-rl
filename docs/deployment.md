@@ -602,14 +602,22 @@ the quota count drops once that cache expires.
   than the longest gap between two uses of one image in a run and longer than the gap between a
   prewarm (`bench prewarm`, the pre-flight warmer, `ate-env`, Harbor) and its run.
 - **Clock sync:** Keep node clocks synchronized within 30 s across replicas (for example via NTP).
-  The server does not detect clock skew above 30 s.
-- **Kubernetes API rate limit:** Template store reads and writes share `--environment-store-qps`
+  This requirement applies whenever `--environment-store=configmaps` is enabled (even with
+  `--template-gc-idle=0`), because cross-replica `AE-5` recreate guards use a 90 s lease with a 60 s
+  local deadline and a 30 s skew margin. The server does not detect clock skew above 30 s.
+- **Rolling upgrades (`AE-5`):** During a rolling upgrade from an `ate-env-api` version predating
+  `AE-5` cross-replica guards, older replicas do not read or write `ate-env-recreate.*`; full
+  cross-replica protection takes effect once all replicas run the guard.
+- **Kubernetes API rate limit:** Template store reads/writes and `AE-5` cross-replica recreate
+  guards (even with `--template-gc-idle=0` whenever `--environment-store=configmaps` is enabled,
+  coalesced per replica per pending/failed derived template) share `--environment-store-qps`
   (default `50`) and `--environment-store-burst` (default `100`) with environment TTL renewals.
   With `T = min(D, F)` and `G = min(T / 10, 1h)`, 5,000 active templates add up to 14 writes/s per
   replica at the default `F = 1h` (`G = 6m`), 42 writes/s at `F = 20m` (`G = 2m`), or 1.4 writes/s
   at `D = F = 24h` (`G = 1h`). Mark renewals cap at 25 concurrent marks per batch (at most 0.83
   writes/s mean per replica, sent as a burst of up to 25 concurrent writes every 30 s). Size
-  `--environment-store-qps` and `--api-replicas` for the combined TTL and template write load.
+  `--environment-store-qps` and `--api-replicas` for the combined TTL, template-GC, and `AE-5` guard
+  write load.
 - **Direct Substrate callers:** `bench`'s direct mode and other clients that create actors outside
   `ate-env-api` do not write `last_used`. The sweep also checks `ListActors` only in each
   template's own atespace, so a direct Substrate actor in another atespace referencing the template

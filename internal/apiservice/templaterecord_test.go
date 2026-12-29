@@ -370,6 +370,7 @@ type tg4Control struct {
 	onCreateActor   func(ctx context.Context, call int, req *ateapipb.CreateActorRequest) (*ateapipb.Actor, error, bool)
 	onResumeActor   func(ctx context.Context, call int, req *ateapipb.ResumeActorRequest) (*ateapipb.ResumeActorResponse, error, bool)
 	onListWorkers   func(ctx context.Context, req *ateapipb.ListWorkersRequest) (*ateapipb.ListWorkersResponse, error, bool)
+	onListActors    func(ctx context.Context, req *ateapipb.ListActorsRequest) (*ateapipb.ListActorsResponse, error, bool)
 	onDeleteTmpl    func(ctx context.Context, req *ateapipb.DeleteActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool)
 	onCreateTmpl    func(ctx context.Context, req *ateapipb.CreateActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool)
 	resumeCalls     int
@@ -434,6 +435,18 @@ func (c *tg4Control) ListActorTemplates(ctx context.Context, req *ateapipb.ListA
 		}
 	}
 	return c.ControlClient.ListActorTemplates(ctx, req, opts...)
+}
+
+func (c *tg4Control) ListActors(ctx context.Context, req *ateapipb.ListActorsRequest, opts ...grpc.CallOption) (*ateapipb.ListActorsResponse, error) {
+	c.mu.Lock()
+	fn := c.onListActors
+	c.mu.Unlock()
+	if fn != nil {
+		if out, err, handled := fn(ctx, req); handled {
+			return out, err
+		}
+	}
+	return c.ControlClient.ListActors(ctx, req, opts...)
 }
 
 func (c *tg4Control) GetAtespace(ctx context.Context, req *ateapipb.GetAtespaceRequest, opts ...grpc.CallOption) (*ateapipb.Atespace, error) {
@@ -575,6 +588,7 @@ func newTG4Harness(t *testing.T, manualWatch bool, objects ...runtime.Object) *t
 	wrap := &tg4Control{ControlClient: ctrl.Client(), ctrl: ctrl, maps: maps}
 	metrics := telemetry.NewMetrics()
 	srv := New(ate.NewControlClient(wrap), "127.0.0.1:1", "")
+	srv.Store = envstore.New(maps, tg8Atespace)
 	srv.TemplateStore = store
 	srv.TemplateGCIdle = time.Hour
 	srv.Metrics = metrics
@@ -752,8 +766,14 @@ func TestTG9NoSweepWritesNothing(t *testing.T) {
 			}
 			srv.RunTemplateGCSweep(context.Background())
 		}
-		if calls := maps.snapshot(); len(calls) != 0 {
-			bt.Fatalf("TemplateGCIdle=0 made K8s calls: %+v", calls)
+		for _, c := range maps.snapshot() {
+			// With srv.Store configured, AE-5 cross-replica recreate guards
+			// (ate-env-recreate.<atespace>.<name>) run on pending/failed
+			// derived templates independently of template GC (#26).
+			if strings.HasPrefix(c.name, "ate-env-recreate.") || strings.Contains(c.fieldSelector, "metadata.name=ate-env-recreate.") {
+				continue
+			}
+			bt.Fatalf("TemplateGCIdle=0 made template-GC K8s call: %+v", c)
 		}
 		if wrap.deleteTemplates != 0 {
 			bt.Fatalf("DeleteActorTemplate calls = %d, want 0", wrap.deleteTemplates)
@@ -1797,9 +1817,45 @@ func TestTG14FailedWriteOnYoungRecordGoesOn(t *testing.T) {
 		})
 	})
 
-	t.Run("live_failed_template_young_record_skips_recreate_when_kube_down", func(t *testing.T) {
+	t.Run("live_failed_template_young_record_refused_with_store_when_kube_down", func(t *testing.T) {
 		synctest.Test(t, func(bt *testing.T) {
 			h := newTG4Harness(bt, false)
+			now := time.Now()
+			// T = 1h (G = 6m, T/4 = 15m); failed 10m ago (recreateDue), last_used 10m ago.
+			h.ctrl.AddTemplate(makeTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage, false, 10*time.Minute))
+			h.maps.putRaw(makeTG4RecordCM(tg8Atespace, tg8Derived, "u1", now.Add(-10*time.Minute), "", time.Time{}, 0))
+			h.waitInformer(bt, tg8Atespace, tg8Derived, func(_ envstore.TemplateRecord, ok bool, _ error) bool { return ok })
+			h.maps.mu.Lock()
+			h.maps.onList = func(_ context.Context, opts metav1.ListOptions) (*corev1.ConfigMapList, error, bool) {
+				if opts.FieldSelector != "" {
+					return nil, errors.New("kube down"), true
+				}
+				return nil, nil, false
+			}
+			h.maps.onUpdate = func(context.Context, *corev1.ConfigMap) (*corev1.ConfigMap, error, bool) {
+				return nil, errors.New("kube down"), true
+			}
+			h.maps.mu.Unlock()
+			_, err := h.srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{
+				Id: "env-1", RootfsImage: tg8RootfsImage,
+			})
+			if status.Code(err) != codes.Unavailable {
+				bt.Fatalf("CreateEnvironment err = %v, want Unavailable when AE-5 guard cannot reach Kubernetes", err)
+			}
+			// Guard refuses before recordTemplateUse, so last_use_write_failed_total stays 0.
+			if h.wrap.deleteTemplates != 0 || len(h.wrap.actors()) != 0 || h.lastUseWriteFailed(bt) != 0 {
+				bt.Fatalf("deletes=%d actors=%d metric=%v, want 0/0/0", h.wrap.deleteTemplates, len(h.wrap.actors()), h.lastUseWriteFailed(bt))
+			}
+			if kept := h.srv.imageTemplates.get(tg8Atespace, tg8Derived).keptUID; kept != "" {
+				bt.Errorf("keptUID = %q, want empty", kept)
+			}
+		})
+	})
+
+	t.Run("live_failed_template_young_record_skips_recreate_when_kube_down_without_store", func(t *testing.T) {
+		synctest.Test(t, func(bt *testing.T) {
+			h := newTG4Harness(bt, false)
+			h.srv.Store = nil
 			now := time.Now()
 			// T = 1h (G = 6m, T/4 = 15m); failed 10m ago (recreateDue), last_used 10m ago.
 			h.ctrl.AddTemplate(makeTG8Derived(bt, h.ctrl, "u1", tg8RootfsImage, false, 10*time.Minute))

@@ -244,6 +244,7 @@ func newTG5Harness(t *testing.T, manualWatch bool, extra ...runtime.Object) *tg5
 	metrics := telemetry.NewMetrics()
 	metrics.InitAtespace(tg8Atespace)
 	srv := New(ate.NewControlClient(wrap), "127.0.0.1:1", "")
+	srv.Store = envstore.New(maps, tg8Atespace)
 	srv.TemplateStore = store
 	srv.TemplateGCIdle = time.Hour
 	srv.Metrics = metrics
@@ -1553,6 +1554,7 @@ func TestTG27DerivationProtectsTrackedParent(t *testing.T) {
 			synctest.Wait()
 
 			other := New(ate.NewControlClient(h.wrap), "127.0.0.1:1", "")
+			other.Store = envstore.New(h.maps, tg8Atespace)
 			other.TemplateStore = h.store
 			other.TemplateGCIdle = h.srv.TemplateGCIdle
 			other.TemplateGCFailedIdle = h.srv.TemplateGCFailedIdle
