@@ -39,7 +39,8 @@ type Config struct {
 	// An empty string or a path that cleans to "/" disables boundary checking.
 	// Confined paths resolve through os.Root, which rejects absolute symlinks even
 	// when they point inside the root and relative symlinks that leave and re-enter
-	// it. Non-root users need read permission on traversed directories.
+	// it. Processes without CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH, including root
+	// in default Substrate actors, need read permission on traversed directories.
 	RootDirectory string
 	// ReadBufferSize is the buffer size used for streaming file reads.
 	ReadBufferSize int

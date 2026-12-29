@@ -2086,7 +2086,8 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   #336).
 - `guest/filesystem`: confined file reads and writes reject symlinks that resolve outside the
   configured workspace root with `PermissionDenied`. `os.Root` also rejects absolute symlinks even
-  when they point inside the root, and relative symlinks that leave and re-enter it; non-root users
+  when they point inside the root, and relative symlinks that leave and re-enter it. Processes
+  without `CAP_DAC_OVERRIDE` or `CAP_DAC_READ_SEARCH`, including root in default Substrate actors,
   need read permission on traversed directories.
 - `ate-env-rl` (`SubstrateBackendDriver`): cancelling `_delete_unpooled_after_teardown` or
   `_delete_abandoned` with `torn_down=True` while awaiting TTL removal in two-loop mode now drops
