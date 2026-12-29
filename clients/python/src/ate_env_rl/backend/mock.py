@@ -291,6 +291,15 @@ class MockBackendDriver(BackendDriver):
         for borrowers in self.snapshot_borrowers.values():
             borrowers.discard(env_id)
 
+    def _evict_snapshot_warm_slot_locked(self, slot_id: str) -> None:
+        if not slot_id:
+            return
+        self._drop_snapshot_borrower_locked(slot_id)
+        if slot_id in self._pooled_snapshot_instances:
+            self._pooled_snapshot_instances.discard(slot_id)
+            self.instances.pop(slot_id, None)
+            self._liveness.pop(slot_id, None)
+
     def _resolve_ready_snapshot_locked(self, name: str) -> SnapshotInfo:
         if not _DNS1123_LABEL.fullmatch(name):
             raise InvalidArgumentError(f"source_snapshot {name!r} is not a DNS label")
@@ -340,8 +349,7 @@ class MockBackendDriver(BackendDriver):
                         if not warm_ids:
                             break
                         warm_id = warm_ids.pop()
-                        if warm_id:
-                            self._drop_snapshot_borrower_locked(warm_id)
+                        self._evict_snapshot_warm_slot_locked(warm_id)
                     if replicas <= 0:
                         self._snapshot_warm_borrowers.pop(key, None)
             if replicas > 0 and self._time_to_live_s is not None:
@@ -386,8 +394,7 @@ class MockBackendDriver(BackendDriver):
             removed = self.warm_pools.get(key, 0)
             self.warm_pool_ttls.pop(key, None)
             for warm_id in self._snapshot_warm_borrowers.pop(key, ()):
-                if warm_id:
-                    self._drop_snapshot_borrower_locked(warm_id)
+                self._evict_snapshot_warm_slot_locked(warm_id)
             if isinstance(key, tuple) and len(key) == 3:
                 self.warm_pools.pop(key, None)
                 self.warm_pool_labels.pop(key, None)
@@ -444,13 +451,14 @@ class MockBackendDriver(BackendDriver):
                     warm_removed = True
                     warm_ids = self._snapshot_warm_borrowers.get(key)
                     popped = warm_ids.pop() if warm_ids else ""
-                    if popped:
-                        self._drop_snapshot_borrower_locked(popped)
+                    add_borrower = bool(popped) and popped in self.snapshot_borrowers.get(
+                        source_snapshot, ()
+                    )
+                    self._evict_snapshot_warm_slot_locked(popped)
                     claim_source = "warm_pool"
                     recyclable = True
                     snap = self.snapshots.get(source_snapshot)
                     tmpl_name = snap.template.name if snap and snap.template else "default-template"
-                    add_borrower = bool(popped) and source_snapshot in self.snapshots
                 else:
                     try:
                         snap = self._resolve_ready_snapshot_locked(source_snapshot)
@@ -707,6 +715,31 @@ class MockBackendDriver(BackendDriver):
     ) -> tuple[list[RawSandboxInstance], str]:
         """Fork an in-memory environment or snapshot (FL-82, FL-83)."""
         try:
+            for field_name, raw_val in (
+                ("source_environment_id", source_environment_id),
+                ("source_snapshot", source_snapshot),
+                ("snapshot_id", snapshot_id),
+                ("id_prefix", id_prefix),
+            ):
+                if raw_val is not None and not isinstance(raw_val, str):
+                    raise InvalidArgumentError(
+                        f"{field_name} must be a str or None, got {type(raw_val).__name__}"
+                    )
+            selector_input: dict[str, str] = {}
+            if worker_selector is not None:
+                if not isinstance(worker_selector, Mapping):
+                    raise InvalidArgumentError(
+                        "worker_selector must be a mapping or None, "
+                        f"got {type(worker_selector).__name__}"
+                    )
+                selector_input = dict(worker_selector)
+                if not all(
+                    isinstance(k, str) and isinstance(v, str)
+                    for k, v in selector_input.items()
+                ):
+                    raise InvalidArgumentError(
+                        "worker_selector must map string keys to string values"
+                    )
             src_id = source_environment_id or ""
             src_snap = source_snapshot or ""
             snap_id = snapshot_id or ""
@@ -741,10 +774,18 @@ class MockBackendDriver(BackendDriver):
                     f"count must be an int, got {type(count).__name__}"
                 )
             if ids is not None and (
-                isinstance(ids, (str, bytes, bytearray)) or not isinstance(ids, Sequence)
+                isinstance(ids, (str, bytes, bytearray, memoryview))
+                or not isinstance(ids, Sequence)
             ):
                 raise InvalidArgumentError("ids must be a sequence of strings")
-            id_list = list(ids or ())
+            id_list: list[str] = []
+            if ids is not None:
+                for cid in ids:
+                    if not isinstance(cid, str):
+                        raise InvalidArgumentError(
+                            f"ids elements must be str, got {type(cid).__name__}"
+                        )
+                    id_list.append(cid)
             effective_count = count if count != 0 else len(id_list)
             if not 1 <= effective_count <= _MAX_FORK_COUNT:
                 raise InvalidArgumentError(
@@ -760,10 +801,6 @@ class MockBackendDriver(BackendDriver):
                 _validate_new_mock_snapshot_id("snapshot_id", snap_id)
 
             with self._lock:
-                if snap_id and snap_id in self.snapshots:
-                    raise RpcError(
-                        f'snapshot "{snap_id}" already exists', grpc.StatusCode.ALREADY_EXISTS
-                    )
                 base = src_id or src_snap
                 if len(base) > 50:
                     base = base[:50].rstrip("-")
@@ -777,7 +814,7 @@ class MockBackendDriver(BackendDriver):
                         f"{base}-{self._fork_id_seq:06x}-{i}" for i in range(effective_count)
                     ]
                 for cid in copy_ids:
-                    if not isinstance(cid, str) or not _DNS1123_LABEL.fullmatch(cid):
+                    if not _DNS1123_LABEL.fullmatch(cid):
                         raise InvalidArgumentError(f"copy id {cid!r} is not a DNS label")
 
                 if src_snap:
@@ -785,10 +822,14 @@ class MockBackendDriver(BackendDriver):
                     if any(cid in self.instances for cid in copy_ids):
                         raise RpcError("a copy exists", grpc.StatusCode.ALREADY_EXISTS)
                     tmpl_name = snap.template.name if snap.template else "default-template"
-                    selector = dict(worker_selector) if worker_selector else {}
+                    selector = dict(selector_input)
                     copy_egress: EgressPolicy | None = None
                     source_tag = src_snap
                 else:
+                    if snap_id and snap_id in self.snapshots:
+                        raise RpcError(
+                            f'snapshot "{snap_id}" already exists', grpc.StatusCode.ALREADY_EXISTS
+                        )
                     source = self.instances.get(src_id)
                     if source is None:
                         raise NotFoundError(f'environment "{src_id}" not found')
@@ -798,8 +839,8 @@ class MockBackendDriver(BackendDriver):
                         source.metadata.get("template") or source.template_id or "default-template"
                     )
                     selector = (
-                        dict(worker_selector)
-                        if worker_selector
+                        dict(selector_input)
+                        if selector_input
                         else dict(source.metadata.get("worker_selector", {}))
                     )
                     copy_egress = source.egress_policy
@@ -864,6 +905,7 @@ class MockBackendDriver(BackendDriver):
     def release(self, instance_id: str, recycle: bool = False) -> None:
         start = time.monotonic()
         warm_added = False
+        warm_removed = False
         with self._lock:
             inst = self.instances.get(instance_id)
             if inst is not None:
@@ -871,7 +913,25 @@ class MockBackendDriver(BackendDriver):
                 if not can_recycle:
                     del self.instances[instance_id]
                     self._liveness.pop(instance_id, None)
-                    self._pooled_snapshot_instances.discard(instance_id)
+                    if instance_id in self._pooled_snapshot_instances:
+                        self._pooled_snapshot_instances.discard(instance_id)
+                        if inst.source_snapshot is not None:
+                            key = (
+                                _SNAPSHOT_POOL_TAG,
+                                inst.source_snapshot,
+                                inst.egress_policy_key,
+                            )
+                            warm_ids = self._snapshot_warm_borrowers.get(key)
+                            if warm_ids and instance_id in warm_ids:
+                                warm_ids.remove(instance_id)
+                                if not warm_ids:
+                                    self._snapshot_warm_borrowers.pop(key, None)
+                                if self.warm_pools.get(key, 0) > 0:
+                                    self.warm_pools[key] -= 1
+                                    if self.warm_pools[key] == 0:
+                                        self.warm_pool_labels.pop(key, None)
+                                        self.warm_pool_ttls.pop(key, None)
+                                    warm_removed = True
                     self._drop_snapshot_borrower_locked(instance_id)
                 elif (
                     inst.source_snapshot is not None
@@ -879,12 +939,14 @@ class MockBackendDriver(BackendDriver):
                 ):
                     key = (_SNAPSHOT_POOL_TAG, inst.source_snapshot, inst.egress_policy_key)
                     self.warm_pools[key] = self.warm_pools.get(key, 0) + 1
-                    self._snapshot_warm_borrowers.setdefault(key, []).append("")
+                    self._snapshot_warm_borrowers.setdefault(key, []).append(instance_id)
                     self._pooled_snapshot_instances.add(instance_id)
                     self._drop_snapshot_borrower_locked(instance_id)
                     warm_added = True
         if warm_added:
             self._observe("warm_add", 1)
+        elif warm_removed:
+            self._observe("warm_remove", 1)
         if is_measure_mode():
             metrics.observe("release", time.monotonic() - start, status="ok")
 
@@ -904,8 +966,14 @@ class MockBackendDriver(BackendDriver):
                 self.warm_pool_labels.pop(key, None)
                 self.warm_pool_ttls.pop(key, None)
                 for warm_id in self._snapshot_warm_borrowers.pop(key, ()):
-                    if warm_id:
-                        self._drop_snapshot_borrower_locked(warm_id)
+                    self._evict_snapshot_warm_slot_locked(warm_id)
+            for warm_ids in self._snapshot_warm_borrowers.values():
+                for warm_id in warm_ids:
+                    self._evict_snapshot_warm_slot_locked(warm_id)
+            self._snapshot_warm_borrowers.clear()
+            for iid in list(self._pooled_snapshot_instances):
+                self._evict_snapshot_warm_slot_locked(iid)
+            self._pooled_snapshot_instances.clear()
         if warm_removed:
             self._observe("warm_remove", warm_removed)
         return len(to_del)

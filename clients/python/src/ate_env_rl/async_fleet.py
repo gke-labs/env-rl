@@ -28,9 +28,9 @@ import logging
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from datetime import timedelta
-from typing import Any
+from typing import Any, TypeVar
 
 import grpc
 
@@ -60,7 +60,9 @@ from .fleet import (
     _default_task_snapshot_name,
     _egress_kwargs,
     _PoolKey,
+    _reject_snapshot_pool_keys,
     _report,
+    _require_snapshot_pool_resize_support,
     _require_source_snapshot_support,
     _skipped_checks,
     _snapshot_kwargs,
@@ -69,6 +71,7 @@ from .fleet import (
     _wait_args,
 )
 from .handle import SandboxHandle
+from .loop_runner import LoopRunner
 from .observability import Observer, RunReport, repo_family
 from .runtime.substrate_env_client import SubstrateEnvClientRuntime
 from .sources import FieldSpec, TaskSource
@@ -99,6 +102,115 @@ from .types import (
 logger = logging.getLogger("sandbox_sdk.async_fleet")
 
 _SNAPSHOT_OP_CONCURRENCY = 16
+_T = TypeVar("_T")
+
+
+class _CallerLoopRunner(LoopRunner):
+    """LoopRunner view over an already-running caller event loop (FL-87).
+
+    Spawns no thread and never stops or closes the caller loop. Tracks
+    submitted futures and tasks so cancelling a synchronous setup hook
+    unblocks a worker thread waiting in ``LoopRunner.run``, closes unstarted
+    coroutines, and lets cancelled loop tasks settle before handle release.
+    """
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, thread: threading.Thread) -> None:
+        self._loop = loop
+        self._thread = thread
+        self._lock = threading.Lock()
+        self._closed = False
+        self._pending: set[concurrent.futures.Future[Any]] = set()
+        self._tasks: set[asyncio.Task[Any]] = set()
+        self._unstarted: dict[concurrent.futures.Future[Any], Coroutine[Any, Any, Any]] = {}
+
+    def submit(self, coro: Coroutine[Any, Any, _T]) -> concurrent.futures.Future[_T]:
+        if not asyncio.iscoroutine(coro):
+            raise TypeError("A coroutine object is required")
+        fut: concurrent.futures.Future[_T] = concurrent.futures.Future()
+
+        def _start() -> None:
+            with self._lock:
+                if self._unstarted.pop(fut, None) is None:
+                    return
+                if self._closed or fut.done():
+                    self._pending.discard(fut)
+                    _close_awaitable(coro)
+                    fut.cancel()
+                    return
+                task = self._loop.create_task(coro)
+                self._tasks.add(task)
+
+            def _on_task_done(t: asyncio.Task[_T]) -> None:
+                with self._lock:
+                    self._tasks.discard(t)
+                    self._pending.discard(fut)
+                if t.cancelled():
+                    fut.cancel()
+                    return
+                exc = t.exception()
+                if not fut.set_running_or_notify_cancel():
+                    return
+                if exc is not None:
+                    fut.set_exception(exc)
+                else:
+                    fut.set_result(t.result())
+
+            def _on_fut_done(f: concurrent.futures.Future[_T]) -> None:
+                if f.cancelled() and not task.done() and not self._closed:
+                    try:
+                        self._loop.call_soon_threadsafe(task.cancel)
+                    except RuntimeError:
+                        pass
+
+            task.add_done_callback(_on_task_done)
+            fut.add_done_callback(_on_fut_done)
+
+        with self._lock:
+            if self._closed or self._loop.is_closed() or not self._loop.is_running():
+                _close_awaitable(coro)
+                raise concurrent.futures.CancelledError("setup hook loop bridge is closed")
+            self._pending.add(fut)
+            self._unstarted[fut] = coro
+            try:
+                # call_soon_threadsafe copies the caller's contextvars, matching
+                # asyncio.run_coroutine_threadsafe while letting close() cancel
+                # unstarted coroutines and return the created asyncio.Task objects.
+                self._loop.call_soon_threadsafe(_start)
+            except BaseException:
+                self._pending.discard(fut)
+                self._unstarted.pop(fut, None)
+                _close_awaitable(coro)
+                raise
+        return fut
+
+    def close(self) -> list[asyncio.Task[Any]]:
+        """Reject future submissions, close unstarted coroutines, and cancel active work."""
+        with self._lock:
+            self._closed = True
+            pending = list(self._pending)
+            self._pending.clear()
+            unstarted = list(self._unstarted.values())
+            self._unstarted.clear()
+            tasks = list(self._tasks)
+        for coro in unstarted:
+            _close_awaitable(coro)
+        on_loop = self.on_loop_thread()
+        for task in tasks:
+            if not task.done():
+                if on_loop:
+                    task.cancel()
+                else:
+                    try:
+                        self._loop.call_soon_threadsafe(task.cancel)
+                    except RuntimeError:
+                        pass
+        for fut in pending:
+            fut.cancel()
+        return tasks
+
+    def stop(self) -> None:
+        # Never stop or close the caller's event loop.
+        return
 
 
 def _is_timeout_cause(cause: BaseException | None) -> bool:
@@ -893,11 +1005,13 @@ class AsyncSandboxFleet:
         Up to ``warm_parallelism`` images warm at once; the first error is
         raised after every image was tried. ``wait=False`` backgrounds only
         each actor's ``suspend()`` on the Substrate backend: the call still
-        blocks until every ``create()`` returns.
+        blocks until every ``create()`` returns. Rejects ``SnapshotPoolKey``
+        with ``ValidationError``; use ``set_pool_replicas`` instead (FL-86).
         """
+        image_list = _reject_snapshot_pool_keys(images)
         egress_policy = self._fleet._effective_policy(egress_policy)
         key = _egress_policy_key(egress_policy)
-        pools = [(img, key) for img in dict.fromkeys(images)]
+        pools = [(img, key) for img in dict.fromkeys(image_list)]
         if replicas is not None:
             sized = {pool: replicas for pool in pools}
         else:
@@ -966,17 +1080,41 @@ class AsyncSandboxFleet:
         Substrate backend, and the call still blocks until every ``create()``
         returns."""
         replicas = max(0, int(replicas))
+        source_snapshot: str | None = (
+            image.source_snapshot if isinstance(image, SnapshotPoolKey) else None
+        )
+        if source_snapshot is not None:
+            resize_fn = (
+                self.backend.resize_pool_async
+                if hasattr(self.backend, "resize_pool_async")
+                else self.backend.resize_pool
+            )
+            if replicas == 0:
+                fallback_fn = (
+                    self.backend.unwarm_pool_async
+                    if hasattr(self.backend, "unwarm_pool_async")
+                    else self.backend.unwarm_pool
+                )
+            else:
+                fallback_fn = (
+                    self.backend.warm_pool_async
+                    if hasattr(self.backend, "warm_pool_async")
+                    else self.backend.warm_pool
+                )
+            _require_snapshot_pool_resize_support(
+                self.backend, resize_fn, fallback_fn, source_snapshot
+            )
         if replicas > 0:
             await self._ensure_server_features_async()
         egress_policy = self._fleet._effective_policy(egress_policy)
-        self._fleet._set_warm_targets({(image, _egress_policy_key(egress_policy)): replicas})
+        pool: tuple[_PoolKey, EgressPolicy | None] = (image, _egress_policy_key(egress_policy))
+        prev_target = self._fleet._set_warm_target(pool, replicas)
         egress = _egress_kwargs(egress_policy)
-        if isinstance(image, SnapshotPoolKey):
-            source_snapshot: str | None = image.source_snapshot
+        if source_snapshot is not None:
             template_id, rootfs_image = "", None
             family = "unknown"
         else:
-            source_snapshot = None
+            assert not isinstance(image, SnapshotPoolKey)
             template_id, rootfs_image = await self._ensure_template_for_image_async(image)
             family = repo_family(image)
         extra = {**egress, **_snapshot_kwargs(source_snapshot)}
@@ -1002,52 +1140,64 @@ class AsyncSandboxFleet:
                         **extra,
                     )
         except NotImplementedError:
-            if replicas == 0:
-                await self.unwarm_image(image, egress_policy=egress_policy)
-            else:
-                warm_fn = (
-                    self.backend.warm_pool_async
-                    if hasattr(self.backend, "warm_pool_async")
-                    else self.backend.warm_pool
-                )
-                _require_source_snapshot_support(self.backend, warm_fn, source_snapshot)
-                logger.warning(
-                    "backend %s has no resize_pool: set_pool_replicas(%s, %d) can grow the "
-                    "pool but cannot shrink it below its current size",
-                    self._backend_label, image, replicas,
-                )
-                await self._warm_pool_for_template(
-                    template_id, replicas, wait=wait, rootfs_image=rootfs_image, family=family,
-                    egress_policy=egress_policy, source_snapshot=source_snapshot,
-                )
+            try:
+                if replicas == 0:
+                    await self.unwarm_image(image, egress_policy=egress_policy)
+                else:
+                    warm_fn = (
+                        self.backend.warm_pool_async
+                        if hasattr(self.backend, "warm_pool_async")
+                        else self.backend.warm_pool
+                    )
+                    _require_source_snapshot_support(self.backend, warm_fn, source_snapshot)
+                    logger.warning(
+                        "backend %s has no resize_pool: set_pool_replicas(%s, %d) can grow the "
+                        "pool but cannot shrink it below its current size",
+                        self._backend_label, image, replicas,
+                    )
+                    await self._warm_pool_for_template(
+                        template_id, replicas, wait=wait, rootfs_image=rootfs_image, family=family,
+                        egress_policy=egress_policy, source_snapshot=source_snapshot,
+                    )
+            except NotImplementedError:
+                if source_snapshot is not None:
+                    self._fleet._restore_warm_target(
+                        pool, expected=replicas, previous=prev_target
+                    )
+                raise
 
     async def unwarm_image(
         self, image: _PoolKey, *, egress_policy: EgressPolicy | None = None
     ) -> None:
         """Drain the image or snapshot warm pool of ``egress_policy``; see ``SandboxFleet.unwarm_image``."""
         egress_policy = self._fleet._effective_policy(egress_policy)
-        self._fleet._set_warm_targets({(image, _egress_policy_key(egress_policy)): 0})
+        pool: tuple[_PoolKey, EgressPolicy | None] = (image, _egress_policy_key(egress_policy))
         egress = _egress_kwargs(egress_policy)
         if isinstance(image, SnapshotPoolKey):
-            if hasattr(self.backend, "unwarm_pool_async"):
-                _require_source_snapshot_support(
-                    self.backend, self.backend.unwarm_pool_async, image.source_snapshot
-                )
-                await self.backend.unwarm_pool_async(
-                    "", rootfs_image=None, source_snapshot=image.source_snapshot, **egress
-                )
-            else:
-                _require_source_snapshot_support(
-                    self.backend, self.backend.unwarm_pool, image.source_snapshot
-                )
-                await asyncio.to_thread(
-                    self.backend.unwarm_pool,
-                    "",
-                    rootfs_image=None,
-                    source_snapshot=image.source_snapshot,
-                    **egress,
-                )
+            has_async = hasattr(self.backend, "unwarm_pool_async")
+            unwarm_fn = (
+                self.backend.unwarm_pool_async if has_async else self.backend.unwarm_pool
+            )
+            _require_source_snapshot_support(self.backend, unwarm_fn, image.source_snapshot)
+            prev_target = self._fleet._set_warm_target(pool, 0)
+            try:
+                if has_async:
+                    await unwarm_fn(
+                        "", rootfs_image=None, source_snapshot=image.source_snapshot, **egress
+                    )
+                else:
+                    await asyncio.to_thread(
+                        unwarm_fn,
+                        "",
+                        rootfs_image=None,
+                        source_snapshot=image.source_snapshot,
+                        **egress,
+                    )
+            except NotImplementedError:
+                self._fleet._restore_warm_target(pool, expected=0, previous=prev_target)
+                raise
             return
+        self._fleet._set_warm_targets({pool: 0})
         entry = self._fleet._image_to_template.get(image)
         if entry:
             template_id, rootfs_image = entry
@@ -1507,24 +1657,38 @@ class AsyncSandboxFleet:
             expected_count,
             valid_count,
             family,
-        ) = _validate_fork_args(source, count, ids, worker_selector)
+        ) = _validate_fork_args(
+            source,
+            count,
+            ids,
+            worker_selector,
+            id_prefix=id_prefix,
+            snapshot_id=snapshot_id,
+        )
         fork_async = getattr(self.backend, "fork_async", None)
         fork_sync = getattr(self.backend, "fork", None)
         if fork_async is None and fork_sync is None:
             raise NotImplementedError(f"{type(self.backend).__name__} does not support fork")
 
         with self.observer.phase("fork", backend=self._backend_label, family=family):
+            to_s = self.config.acquire_timeout_s
+            remaining_to_s = to_s
+            if self.config.time_to_live_s is not None:
+                # Configure TTL on a caller-passed driver before fork owns a copy
+                # so a later or concurrent acquire can still enable TTL.
+                feature_check_start = time.monotonic()
+                await self._ensure_server_features_async(timeout_s=to_s)
+                remaining_to_s = to_s - (time.monotonic() - feature_check_start)
+                if remaining_to_s <= 0:
+                    msg = f"Timed out forking sandbox after {to_s:g}s"
+                    raise SandboxStartError(msg) from TimeoutError(msg)
             fork_started_at = time.monotonic()
             pool_leases: list[int] = []
             pool_limit: int | None = None
             fork_selector: dict[str, str] | None = None
-            if self.config.max_running_per_pool is not None:
-                fork_selector = self._fleet._fork_worker_selector(source, selector_copy)
-                pool_key, pool_limit = self._fleet._placement_for_selector(fork_selector or None)
-                if pool_limit is not None and valid_count:
-                    pool_leases, _ = await self._fleet._pool_limiter.acquire_many_async(
-                        pool_key, pool_limit, expected_count, self.config.acquire_timeout_s
-                    )
+            raw_list: list[Any] = []
+            built_runtimes: list[tuple[str, Any]] = []
+            handles: list[SandboxHandle] = []
             fork_kwargs: dict[str, Any] = {
                 "source_environment_id": source_env_id,
                 "source_snapshot": source_snapshot,
@@ -1534,6 +1698,13 @@ class AsyncSandboxFleet:
                 "snapshot_time_to_live": snapshot_time_to_live,
                 "worker_selector": selector_copy,
             }
+            if self.config.max_running_per_pool is not None:
+                fork_selector = self._fleet._fork_worker_selector(source, selector_copy)
+                pool_key, pool_limit = self._fleet._placement_for_selector(fork_selector or None)
+                if pool_limit is not None and valid_count:
+                    pool_leases, _ = await self._fleet._pool_limiter.acquire_many_async(
+                        pool_key, pool_limit, expected_count, remaining_to_s
+                    )
             try:
                 if fork_async is not None:
                     raw_insts, source_tag = await fork_async(
@@ -1578,22 +1749,31 @@ class AsyncSandboxFleet:
                         pool_leases = []
 
                         async def _cleanup_in_flight_fork() -> None:
+                            orphan_list: list[Any] = []
                             try:
                                 try:
                                     orphans, orphan_tag = await fork_task
                                 except BaseException:
                                     return
-                                if snapshot_id:
-                                    self._fleet._record_snapshot(orphan_tag, shared=True)
-                                await asyncio.gather(
-                                    *(
-                                        self._release_raw_instance(
-                                            inst.instance_id, "after cancelled fork"
+                                try:
+                                    for inst in orphans:
+                                        orphan_list.append(inst)
+                                    if snapshot_id:
+                                        self._fleet._record_snapshot(orphan_tag, shared=True)
+                                        if snapshot_id != orphan_tag:
+                                            self._fleet._record_snapshot(snapshot_id, shared=True)
+                                finally:
+                                    if orphan_list:
+                                        await asyncio.gather(
+                                            *(
+                                                self._release_raw_instance(
+                                                    inst.instance_id, "after cancelled fork"
+                                                )
+                                                for inst in orphan_list
+                                                if getattr(inst, "instance_id", None) is not None
+                                            ),
+                                            return_exceptions=True,
                                         )
-                                        for inst in orphans
-                                    ),
-                                    return_exceptions=True,
-                                )
                             finally:
                                 for lid in leases_to_release:
                                     self._fleet._pool_limiter.release(lid)
@@ -1607,13 +1787,13 @@ class AsyncSandboxFleet:
                     self._fleet._pool_limiter.release(lid)
                 raise
 
-            if snapshot_id:
-                self._fleet._record_snapshot(source_tag, shared=True)
-
-            raw_list = list(raw_insts)
-            built_runtimes: list[tuple[str, Any]] = []
-            handles: list[SandboxHandle] = []
             try:
+                for raw_inst in raw_insts:
+                    raw_list.append(raw_inst)
+                if snapshot_id:
+                    self._fleet._record_snapshot(source_tag, shared=True)
+                    if snapshot_id != source_tag:
+                        self._fleet._record_snapshot(snapshot_id, shared=True)
                 if pool_limit is not None:
                     if len(raw_list) > len(pool_leases):
                         raise SandboxProtocolError(
@@ -1718,6 +1898,7 @@ class AsyncSandboxFleet:
                                     inst.instance_id, "after fork setup error"
                                 )
                                 for inst in raw_list
+                                if getattr(inst, "instance_id", None) is not None
                             ),
                             return_exceptions=True,
                         )
@@ -1793,6 +1974,17 @@ class AsyncSandboxFleet:
         ):
             await hook(task, handle)
             return
+        loop = asyncio.get_running_loop()
+        bridge = _CallerLoopRunner(loop, threading.current_thread())
+        rt = handle.runtime
+        prev_owned_runner: LoopRunner | None = None
+        if isinstance(rt, SubstrateEnvClientRuntime):
+            with rt._lock:
+                if rt._owns_loop_runner and rt._loop_runner is not None:
+                    prev_owned_runner = rt._loop_runner
+                rt._loop_runner = bridge
+                rt._owns_loop_runner = False
+        handle._sync_loop_runner = bridge
         lock = threading.Lock()
         state: dict[str, Any] = {"cancelled": False, "result": None}
 
@@ -1807,17 +1999,29 @@ class AsyncSandboxFleet:
             return res
 
         try:
-            result = await asyncio.to_thread(_invoke)
-        except BaseException:
-            with lock:
-                state["cancelled"] = True
-                res = state["result"]
-                state["result"] = None
-            if inspect.isawaitable(res):
-                _close_awaitable(res)
-            raise
-        if inspect.isawaitable(result):
-            await result
+            if prev_owned_runner is not None:
+                await asyncio.to_thread(prev_owned_runner.stop)
+            try:
+                result = await asyncio.to_thread(_invoke)
+            except BaseException:
+                with lock:
+                    state["cancelled"] = True
+                    res = state["result"]
+                    state["result"] = None
+                if inspect.isawaitable(res):
+                    _close_awaitable(res)
+                raise
+            if inspect.isawaitable(result):
+                await result
+        finally:
+            # Keep the closed bridge attached to the ephemeral setup handle so
+            # an exiting worker thread cannot fall back to a different loop.
+            tasks = bridge.close()
+            if tasks:
+                for t in tasks:
+                    if not t.done():
+                        self._register_cleanup_task(t)
+                await asyncio.shield(asyncio.gather(*tasks, return_exceptions=True))
 
     async def ensure_task_snapshot(
         self,
@@ -1829,7 +2033,8 @@ class AsyncSandboxFleet:
     ) -> SnapshotInfo:
         """Asynchronously run ``FleetConfig.task_setup_snapshot`` once per task key (FL-87, FL-110).
 
-        Awaits an async hook, or runs a synchronous hook in a worker thread.
+        Awaits an async hook, or runs a synchronous hook in a worker thread
+        with the setup handle's sync calls bridged onto the caller's event loop.
         Cancelling one waiter leaves sibling waiters running; cancelling the
         last waiter cancels setup and releases the setup handle in a tracked
         shielded cleanup task. See :meth:`SandboxFleet.ensure_task_snapshot`
@@ -1844,7 +2049,7 @@ class AsyncSandboxFleet:
             snap_name = name if name is not None else _default_task_snapshot_name(task)
             handle = await self.acquire(task)
             body_failed = False
-            info: SnapshotInfo | None = None
+            stored: SnapshotInfo | None = None
             created_gen: int | None = None
             try:
                 await self._call_setup_hook(hook, task, handle)
@@ -1855,11 +2060,25 @@ class AsyncSandboxFleet:
                     shared=False,
                 )
                 created_gen = self._fleet._snapshot_gen(info.id)
+                stored = _copy_snapshot_info(info)
             except BaseException:
                 body_failed = True
                 raise
             finally:
-                cleanup = self._track_cleanup_task(self.release(handle))
+                async def _release_setup() -> None:
+                    await self.release(handle)
+                    while True:
+                        with handle._release_lock:
+                            if handle._released:
+                                return
+                            releasing = handle._releasing
+                        if releasing:
+                            await asyncio.sleep(0.001)
+                            continue
+                        if await self._release_one(handle, recycle=False):
+                            return
+
+                cleanup = self._track_cleanup_task(_release_setup())
                 try:
                     await asyncio.shield(cleanup)
                 except Exception:
@@ -1872,12 +2091,12 @@ class AsyncSandboxFleet:
                         )
                     else:
                         raise
-            assert info is not None
-            stored = _copy_snapshot_info(info)
+            assert stored is not None
             with self._fleet._snapshot_lock:
                 if (
                     created_gen is not None
-                    and self._fleet._owned_snapshots.get(info.id) == created_gen
+                    and isinstance(stored.id, str)
+                    and self._fleet._owned_snapshots.get(stored.id) == created_gen
                 ):
                     self._fleet._task_snapshot_cache[key] = stored
             return stored
@@ -1944,6 +2163,8 @@ class AsyncSandboxFleet:
 
         async def _delete_one(snap_id: str, gen: int) -> None:
             async with sem:
+                if self._fleet._snapshot_gen(snap_id) != gen:
+                    return
                 with metrics.suppress_client_faults():
                     try:
                         await self._delete_snapshot_backend(snap_id, force=False)

@@ -132,7 +132,12 @@ def _normalize_wait_timeout(timeout_s: float) -> tuple[bool, float | None]:
 
 
 def _no_capacity_error(
-    pool_key: str, limit: int, timeout_s: float, *, count: int = 1
+    pool_key: str,
+    limit: int,
+    timeout_s: float,
+    *,
+    count: int = 1,
+    running: int | None = None,
 ) -> SandboxStartError:
     if count > limit:
         msg = (
@@ -140,8 +145,11 @@ def _no_capacity_error(
             f"a request for {count} slots"
         )
     elif count > 1:
+        detail = (
+            f"{running} of {limit} reserved" if running is not None else f"capacity {limit}"
+        )
         msg = (
-            f"Placement pool {pool_key!r} is at capacity ({limit} reserved); "
+            f"Placement pool {pool_key!r} is at capacity ({detail}); "
             f"timed out after {timeout_s:g}s waiting for {count} slots"
         )
     else:
@@ -310,7 +318,9 @@ class PoolRunningLimiter:
                     state.running += count
                     return [self._new_lease_locked(pool_key) for _ in range(count)], False
                 if immediate_fail:
-                    raise _no_capacity_error(pool_key, limit, timeout_s, count=count)
+                    raise _no_capacity_error(
+                        pool_key, limit, timeout_s, count=count, running=state.running
+                    )
                 waiter = _SyncWaiter(cond=threading.Condition(self._lock), count=count)
                 state.waiters.append(waiter)
                 self._grant_waiters_locked(pool_key, state)
@@ -335,9 +345,10 @@ class PoolRunningLimiter:
         with self._lock:
             if waiter.granted:
                 return list(waiter.lease_ids), True
+            running = state.running
             self._abort_waiter_locked(pool_key, state, waiter)
             self._evict_if_idle_locked(pool_key, state)
-        raise _no_capacity_error(pool_key, limit, timeout_s, count=count)
+        raise _no_capacity_error(pool_key, limit, timeout_s, count=count, running=running)
 
     async def acquire_async(self, pool_key: str, limit: int, timeout_s: float) -> tuple[int, bool]:
         """Acquire a slot for ``pool_key`` asynchronously, waiting up to ``timeout_s``.
@@ -370,7 +381,9 @@ class PoolRunningLimiter:
                     state.running += count
                     return [self._new_lease_locked(pool_key) for _ in range(count)], False
                 if immediate_fail:
-                    raise _no_capacity_error(pool_key, limit, timeout_s, count=count)
+                    raise _no_capacity_error(
+                        pool_key, limit, timeout_s, count=count, running=state.running
+                    )
                 fut: asyncio.Future[None] = loop.create_future()
                 waiter = _AsyncWaiter(loop=loop, future=fut, count=count)
                 state.waiters.append(waiter)
@@ -389,9 +402,10 @@ class PoolRunningLimiter:
             await asyncio.wait_for(fut, timeout=wait_timeout)
         except (TimeoutError, asyncio.TimeoutError):
             with self._lock:
+                running = state.running - waiter.count if waiter.granted else state.running
                 self._abort_waiter_locked(pool_key, state, waiter)
                 self._evict_if_idle_locked(pool_key, state)
-            raise _no_capacity_error(pool_key, limit, timeout_s, count=count)
+            raise _no_capacity_error(pool_key, limit, timeout_s, count=count, running=running)
         except BaseException:
             with self._lock:
                 self._abort_waiter_locked(pool_key, state, waiter)
@@ -401,9 +415,10 @@ class PoolRunningLimiter:
         with self._lock:
             if waiter.granted:
                 return list(waiter.lease_ids), True
+            running = state.running
             self._abort_waiter_locked(pool_key, state, waiter)
             self._evict_if_idle_locked(pool_key, state)
-        raise _no_capacity_error(pool_key, limit, timeout_s, count=count)
+        raise _no_capacity_error(pool_key, limit, timeout_s, count=count, running=running)
 
     def mark_active(self, lease_id: int | None) -> None:
         """Promote an in-flight reservation to an active handed-out handle lease."""

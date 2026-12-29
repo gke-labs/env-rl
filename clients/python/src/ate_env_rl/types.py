@@ -25,7 +25,6 @@ import hashlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from ._gen.ateenv.v1alpha import env_pb2, guest_pb2
@@ -376,9 +375,9 @@ class TeardownReport:
     environments (``len(surviving)``).
 
     ``surviving`` lists the environments that still exist, and ``by_status``
-    counts them per status. ``snapshot_delete_failures`` is a read-only mapping
-    of run-owned snapshot ID to error message for snapshots whose teardown
-    delete failed (empty by default). In-process ``teardown(verify=True)`` never
+    counts them per status. ``snapshot_delete_failures`` maps each run-owned
+    snapshot ID to its error message for snapshots whose teardown delete failed
+    (stored as an unaliased ``dict``, empty by default). In-process ``teardown(verify=True)`` never
     checks environments that the fleet did not create (nor one whose create
     raised), and a backend keeps targets for its last 64 reaped runs, so a
     verify past that checks nothing and reports ``clean`` when no snapshot
@@ -394,7 +393,7 @@ class TeardownReport:
         object.__setattr__(
             self,
             "snapshot_delete_failures",
-            MappingProxyType(dict(self.snapshot_delete_failures)),
+            dict(self.snapshot_delete_failures),
         )
 
     @property
@@ -514,9 +513,7 @@ class FleetForkResult:
     """Result of ``SandboxFleet.fork_with_snapshot`` and ``AsyncSandboxFleet.fork_with_snapshot``.
 
     ``handles`` is a ``list[SandboxHandle]``, so ``FleetForkResult`` is
-    unhashable. ``SandboxHandle`` is imported under ``TYPE_CHECKING`` to avoid
-    an import cycle. Pass ``localns={"SandboxHandle": SandboxHandle}`` when
-    calling ``typing.get_type_hints(FleetForkResult)``.
+    unhashable.
     """
 
     handles: list[SandboxHandle]

@@ -32,6 +32,7 @@ from .errors import (
     _is_sandbox_loss_error,
 )
 from .faults import FAULT_PHASE_DURING_EPISODE
+from .loop_runner import LoopRunner
 from .runtime.base import RuntimeGuestHook
 from .telemetry import metrics
 from .telemetry.trace_recorder import (
@@ -146,6 +147,11 @@ class SandboxHandle:
     # Effective worker selector recorded when max_running_per_pool is enabled,
     # used to pick the inherited placement pool on fork (FL-82).
     _worker_selector: dict[str, str] | None = field(default=None, repr=False, compare=False)
+    # Optional LoopRunner set by AsyncSandboxFleet on an ephemeral setup handle
+    # so sync backend calls from a worker thread run on the caller's loop (FL-87).
+    _sync_loop_runner: LoopRunner | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     # _released: a release or recycle succeeded. _releasing: one is running.
     _released: bool = field(default=False, init=False, repr=False, compare=False)
     _releasing: bool = field(default=False, init=False, repr=False, compare=False)
@@ -1041,15 +1047,31 @@ class SandboxHandle:
         snapshot untracked.
         """
         merged_labels = self._prepare_snapshot_call(labels, shared)
-        create_fn = getattr(self.backend, "create_snapshot", None)
-        if create_fn is None:
-            raise NotImplementedError(f"{type(self.backend).__name__} does not support snapshots")
-        info = create_fn(
-            name,
-            self.sandbox_id,
-            time_to_live=time_to_live,
-            labels=merged_labels,
+        runner = self._sync_loop_runner
+        create_async = (
+            getattr(self.backend, "create_snapshot_async", None) if runner is not None else None
         )
+        if runner is not None and create_async is not None:
+            info = runner.run(
+                create_async(
+                    name,
+                    self.sandbox_id,
+                    time_to_live=time_to_live,
+                    labels=merged_labels,
+                )
+            )
+        else:
+            create_fn = getattr(self.backend, "create_snapshot", None)
+            if create_fn is None:
+                raise NotImplementedError(
+                    f"{type(self.backend).__name__} does not support snapshots"
+                )
+            info = create_fn(
+                name,
+                self.sandbox_id,
+                time_to_live=time_to_live,
+                labels=merged_labels,
+            )
         if self._on_snapshot is not None:
             self._on_snapshot(info.id, shared)
         return info
@@ -1149,7 +1171,14 @@ class SandboxHandle:
         ok = False
         try:
             try:
-                self.backend.release(self.sandbox_id, recycle=recycle)
+                runner = self._sync_loop_runner
+                release_async = (
+                    getattr(self.backend, "release_async", None) if runner is not None else None
+                )
+                if runner is not None and release_async is not None:
+                    runner.run(release_async(self.sandbox_id, recycle=recycle))
+                else:
+                    self.backend.release(self.sandbox_id, recycle=recycle)
                 ok = True
             finally:
                 self.runtime.close()

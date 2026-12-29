@@ -20,12 +20,13 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `FleetConfig.task_setup_snapshot` and `task_setup_snapshot_ttl_s`). Cold snapshot-seeded and
   forked handles delete on `recycle`, while handles claimed from a snapshot-keyed warm pool return
   to that pool. `teardown()` deletes run-owned snapshots with `force=False` after reaping
-  environments and warm pools, and `TeardownReport` gains read-only `snapshot_delete_failures`
-  (included in `clean`). `LookaheadWarmer` and fleet pool methods accept `SnapshotPoolKey` (with
-  `LookaheadWarmer` async methods awaiting `AsyncSandboxFleet` on the caller's loop). Adds
-  `reap_snapshots_by_label` and `reap_snapshots_by_label_async` (requiring `snapshot_policy`),
-  non-abstract `BackendDriver` defaults, and `MockBackendDriver` snapshot and fork support.
-
+  environments and warm pools, and `TeardownReport` gains `snapshot_delete_failures` (an unaliased
+  `dict`, included in `clean`). `LookaheadWarmer` and `set_pool_replicas`, `unwarm_image`,
+  `pool_size`, `acquired_count`, and `wait_pools_ready` support `SnapshotPoolKey` (`warm_image` and
+  `warm_images` reject it with `ValidationError`, and `LookaheadWarmer` async methods await
+  `AsyncSandboxFleet` on the caller's loop). Adds `reap_snapshots_by_label` and
+  `reap_snapshots_by_label_async` (requiring `snapshot_policy`), non-abstract `BackendDriver`
+  defaults, and `MockBackendDriver` snapshot and fork support.
 - `ate-env-api`: added opt-in server-side mid-stream resume for `StreamProcessOutput` behind
   `-stream-output-resume` (`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default; `RS-33` to `RS-36`,
   `RS-43`, `RS-44`, #375). When enabled, a resumable guest failure (`RS-C`, or guest EOF without

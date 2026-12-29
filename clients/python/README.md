@@ -896,9 +896,9 @@ fleet = SandboxFleet(cfg)              # generates unique fleet.owner (owner-<12
 
 `teardown(verify=True)` returns a `TeardownReport`: of the environments that the
 reap targeted, the ones that still exist (`surviving`), counted per status
-(`by_status`), plus `snapshot_delete_failures` (a read-only mapping of
-run-owned snapshot ID to error message for any snapshot whose teardown delete
-failed, empty by default). `report.clean` is true when `surviving` and
+(`by_status`), plus `snapshot_delete_failures` (a mapping of run-owned snapshot
+ID to error message for any snapshot whose teardown delete failed, stored as an
+unaliased `dict`, empty by default). `report.clean` is true when `surviving` and
 `snapshot_delete_failures` are both empty. It checks only what
 this process's reap targeted, never another caller's environments in the same
 atespace. An environment that `release()` or `release_all()` deleted before the
@@ -1597,10 +1597,11 @@ with SandboxFleet(cfg) as fleet:
   `FLEET_RUN_ID_LABEL` and `FLEET_OWNER_LABEL` into a copy of `labels`
   (rejecting reserved keys and more than 30 caller labels with
   `ValidationError`, and omitting `FleetConfig.labels`). When
-  `label_environments=False` or `shared=True`, run labels are omitted. When
-  `shared=True`, `teardown()` spares the snapshot and clears any stale
-  run-owned tracking for that ID. Failed or cancelled calls leave the snapshot
-  untracked.
+  `label_environments=False` or `shared=True`, run labels are omitted. Any
+  successful call evicts a matching `ensure_task_snapshot` cache entry for that
+  ID. When `shared=True`, a successful call also clears any stale run-owned
+  tracking for that ID, and `teardown()` spares the snapshot. Failed or
+  cancelled calls leave the snapshot untracked.
 - **Acquiring from a snapshot and recycling:** `acquire(..., source_snapshot=...)`
   (and `AsyncSandboxFleet.acquire_batch(..., source_snapshot=...)`) bypasses
   derived image-template creation and image warm pools, omits `template` and
@@ -1655,21 +1656,36 @@ with SandboxFleet(cfg) as fleet:
   `--environment-store=configmaps`) and stop the target owner before calling.
 - **Snapshot warm pools (`SnapshotPoolKey`):** Pass
   `SnapshotPoolKey("snap-1")` to `LookaheadWarmer.add`, `set_pool_replicas`,
-  `unwarm_image`, `pool_size`, and `acquired_count`. Snapshot pools stay
-  separate from image pools of the same string, stay isolated per egress policy,
-  appear in `wait_pools_ready()`, and drain during `teardown()` before
-  run-owned snapshots are deleted.
+  `unwarm_image`, `pool_size`, and `acquired_count` (`warm_image` and
+  `warm_images` reject `SnapshotPoolKey` with `ValidationError`). Snapshot pools
+  stay separate from image pools of the same string, stay isolated per egress
+  policy, appear in `wait_pools_ready()`, and drain during `teardown()` before
+  run-owned snapshots are deleted. Without `--environment-store=configmaps`, an
+  in-flight `wait=False` warm `suspend()` (the default for
+  `LookaheadWarmer.add` and `add_async`) still borrows the snapshot during
+  `teardown()`, so `DeleteSnapshot(force=false)` fails with
+  `FailedPreconditionError` and the snapshot stays tracked for retry. Pass
+  `wait=True`, call `wait_pools_ready()`, or retry `teardown()` once the
+  suspend finishes. With `--environment-store=configmaps`, deletion is
+  deferred.
 - **Task setup hook and secret boundary (`ensure_task_snapshot`):**
   `ensure_task_snapshot(task, *, name=None, labels=None, time_to_live=None)`
   deduplicates concurrent callers per `(task.id, task.image, task.template)`,
   runs `FleetConfig.task_setup_snapshot(task, handle)` once, saves the snapshot
   with `shared=False`, releases the setup handle, and caches `SnapshotInfo`.
   When `name` is `None`, it generates `task-<sha256[:12]>-<8 random hex>` from
-  `f"{task.id}\0{task.image}\0{task.template or ''}"`. An explicit
-  `time_to_live` (including `0`) overrides `task_setup_snapshot_ttl_s`. On
-  `SandboxFleet`, the hook runs on the caller thread and an awaitable return
-  value is closed and raises `TypeError`. On `AsyncSandboxFleet`, async hooks
-  are awaited and sync hooks run in a worker thread. Put only shared,
+  `f"{task.id}\0{task.image}\0{task.template or ''}"`. Before acquiring, it
+  validates `task`, `name` (DNS-1123 label without `fork-` prefix), a copy of
+  `labels` (`EM-4` limits: up to 30 non-reserved entries when
+  `label_environments=True`, or 32 when false), and `time_to_live` (`0` or
+  `[1e-6, MAX_TIME_TO_LIVE_S]` seconds) with `ValidationError`.
+  `task_setup_snapshot_ttl_s` requires `[1e-6, MAX_TIME_TO_LIVE_S]` seconds. An
+  explicit `time_to_live` (including `0`) overrides
+  `task_setup_snapshot_ttl_s`. On `SandboxFleet`, the hook runs on the caller
+  thread and an awaitable return value is closed and raises `TypeError`. On
+  `AsyncSandboxFleet`, async hooks are awaited and sync hooks run in a worker
+  thread with the setup handle's sync calls bridged onto the caller's event
+  loop. Put only shared,
   task-level setup (repository checkout, dependency installs, build caches, and
   public fixtures) inside `task_setup_snapshot`. Every rollout cloned from the
   snapshot inherits its filesystem and memory, so inject per-rollout secrets,

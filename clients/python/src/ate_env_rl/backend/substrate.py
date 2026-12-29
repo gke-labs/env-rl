@@ -128,10 +128,17 @@ logger = logging.getLogger("ate_env_rl.backend.substrate")
 
 
 def _is_store_or_feature_error(
-    err: FailedPreconditionError, *, labels_enabled: bool = False
+    err: FailedPreconditionError,
+    *,
+    labels_enabled: bool = False,
+    source_snapshot: str | None = None,
 ) -> bool:
     """True when FailedPreconditionError is about the environment store, time_to_live, or labels."""
     msg = str(err).lower()
+    if source_snapshot is not None:
+        # Ignore the quoted snapshot name so a snapshot such as "labels-1"
+        # keeps the snapshot-level error prefix when labels are enabled (FL-81).
+        msg = msg.replace(f'"{source_snapshot.lower()}"', '""')
     return (
         "environment store" in msg
         or "environment-store=configmaps" in msg
@@ -449,6 +456,9 @@ class SubstrateBackendDriver(BackendDriver):
         # A release lost during a close does too (_return_popped), as after
         # any teardown.
         self._closing = False
+        # Monotonic counter bumped under _lock on entry and exit of close() and
+        # close_async() so fork_async catches a close that finishes mid-RPC (FL-82).
+        self._closes = 0
         # The image pre-flights in progress, each a task of the driver's on
         # its caller's loop. A close cancels them (_cancel_preflights):
         # close_async() on the caller's loop cancels no task of the caller,
@@ -893,6 +903,8 @@ class SubstrateBackendDriver(BackendDriver):
                 await self._close_clients(clients)
 
     async def close_async(self) -> None:
+        with self._lock:
+            self._closes += 1
         runner = self._loop_runner if self._owns_loop_runner else None
         if runner is not None and runner.on_loop_thread():
             # Awaited on the runner's own loop: stop() would be a no-op there,
@@ -916,8 +928,11 @@ class SubstrateBackendDriver(BackendDriver):
             self._ttl.end_close()
             with self._lock:
                 self._closing = False
+                self._closes += 1
 
     def close(self) -> None:
+        with self._lock:
+            self._closes += 1
         self._ttl.begin_close()
         try:
             self._ttl.close_sync()
@@ -951,6 +966,7 @@ class SubstrateBackendDriver(BackendDriver):
             self._ttl.end_close()
             with self._lock:
                 self._closing = False
+                self._closes += 1
 
     async def preflight_async(self) -> None:
         """Validate ate-env-api connectivity."""
@@ -1597,12 +1613,19 @@ class SubstrateBackendDriver(BackendDriver):
                 claim_source = "warm_pool"
                 self._observe("warm_remove", 1)
                 claim_start = time.monotonic()
-                logger.info(
-                    "Claimed warm paused actor %s for template %s (rootfs_image=%s)",
-                    actor_id,
-                    template_id,
-                    rootfs_image,
-                )
+                if source_snapshot is not None:
+                    logger.info(
+                        "Claimed warm paused actor %s for snapshot %s",
+                        actor_id,
+                        source_snapshot,
+                    )
+                else:
+                    logger.info(
+                        "Claimed warm paused actor %s for template %s (rootfs_image=%s)",
+                        actor_id,
+                        template_id,
+                        rootfs_image,
+                    )
                 # Verify warm actor still exists on the server
                 wc_token = current_warm_claim.set(True)
                 try:
@@ -1740,13 +1763,21 @@ class SubstrateBackendDriver(BackendDriver):
             else:
                 claim_source = "cold_create"
                 actor_id = f"sb-{uuid.uuid4().hex[:16]}"
-                logger.info(
-                    "Creating environment %s (template=%s, atespace=%s, rootfs_image=%s)...",
-                    actor_id,
-                    template_id,
-                    self.atespace,
-                    rootfs_image,
-                )
+                if source_snapshot is not None:
+                    logger.info(
+                        "Creating environment %s (snapshot=%s, atespace=%s)...",
+                        actor_id,
+                        source_snapshot,
+                        self.atespace,
+                    )
+                else:
+                    logger.info(
+                        "Creating environment %s (template=%s, atespace=%s, rootfs_image=%s)...",
+                        actor_id,
+                        template_id,
+                        self.atespace,
+                        rootfs_image,
+                    )
                 wire_start = time.monotonic()
                 last_err: Exception | None = None
                 with self._lock:
@@ -1791,7 +1822,9 @@ class SubstrateBackendDriver(BackendDriver):
                                         retryable=False,
                                     ) from e
                                 if _is_store_or_feature_error(
-                                    e, labels_enabled=self._environment_labels is not None
+                                    e,
+                                    labels_enabled=self._environment_labels is not None,
+                                    source_snapshot=source_snapshot,
                                 ):
                                     if ttl is not None and (
                                         self._environment_labels is None
@@ -2087,6 +2120,7 @@ class SubstrateBackendDriver(BackendDriver):
         )
         with self._lock:
             entry_teardowns = self._teardowns
+            entry_closes = self._closes
             self._inflight_cold_creates += 1
         counted = True
         try:
@@ -2122,7 +2156,11 @@ class SubstrateBackendDriver(BackendDriver):
             with self._lock:
                 self._inflight_cold_creates -= 1
                 counted = False
-                retag = self._closing or self._run_reaped_since(run_id, entry_teardowns)
+                retag = (
+                    self._closing
+                    or self._closes != entry_closes
+                    or self._run_reaped_since(run_id, entry_teardowns)
+                )
                 for inst in instances:
                     if retag:
                         self._own_for_any_reap(inst.instance_id, inst)
@@ -2443,7 +2481,9 @@ class SubstrateBackendDriver(BackendDriver):
                             refused.append(err)
                             raise err from e
                         if _is_store_or_feature_error(
-                            e, labels_enabled=self._environment_labels is not None
+                            e,
+                            labels_enabled=self._environment_labels is not None,
+                            source_snapshot=source_snapshot,
                         ):
                             if ttl is not None and (
                                 self._environment_labels is None
@@ -3075,10 +3115,16 @@ class SubstrateBackendDriver(BackendDriver):
         # The actors left the pool above; the shared warm-replica gauge and the
         # run report follow, as in unwarm_pool_async.
         self._observe("warm_remove", len(surplus))
-        logger.info(
-            "Shrinking warm pool for template %s (rootfs_image=%s) from %d to %d paused actors",
-            template_id, rootfs_image, current, replicas,
-        )
+        if source_snapshot is not None:
+            logger.info(
+                "Shrinking warm pool for snapshot %s from %d to %d paused actors",
+                source_snapshot, current, replicas,
+            )
+        else:
+            logger.info(
+                "Shrinking warm pool for template %s (rootfs_image=%s) from %d to %d paused actors",
+                template_id, rootfs_image, current, replicas,
+            )
         await self._delete_drained(surplus, "shrinking the warm pool")
 
     def resize_pool(
@@ -3158,9 +3204,12 @@ class SubstrateBackendDriver(BackendDriver):
         """
         _validate_source_snapshot(source_snapshot)
         self._ttl.recover_if_loop_closed(asyncio.get_running_loop())
-        logger.info(
-            "Unwarming pool for template %s (rootfs_image=%s)...", template_id, rootfs_image
-        )
+        if source_snapshot is not None:
+            logger.info("Unwarming pool for snapshot %s...", source_snapshot)
+        else:
+            logger.info(
+                "Unwarming pool for template %s (rootfs_image=%s)...", template_id, rootfs_image
+            )
         policy_key = _egress_policy_key(egress_policy)
         with self._lock:
             if source_snapshot is not None or rootfs_image is not None or policy_key is not None:
