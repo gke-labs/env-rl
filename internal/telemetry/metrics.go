@@ -39,6 +39,7 @@ const (
 	MetricEnvironments               = "ate_env_api_environments"
 	MetricBuildInfo                  = "ate_env_api_build_info"
 	MetricDeadlineDeleteFailed       = "ate_env_api_deadline_delete_failed_total"
+	MetricSnapshotDeleteFailed       = "ate_env_api_snapshot_delete_failed_total"
 	MetricTemplateQuotaRefused       = "ate_env_api_template_quota_refused_total"
 	MetricTemplateGCDeleted          = "ate_env_api_template_gc_deleted_total"
 	MetricTemplateGCDeleteFailed     = "ate_env_api_template_gc_delete_failed_total"
@@ -162,6 +163,14 @@ var Definitions = []Definition{
 		Labels: []string{"atespace"},
 	},
 	{
+		Name: MetricSnapshotDeleteFailed,
+		Type: TypeCounter,
+		Help: "Times the snapshot delete sweep stopped trying to delete a snapshot after 5 counted refusals (Substrate returned FailedPrecondition on DeleteTag, or the tag is a golden tag or has a scope other than TAG_SCOPE_ATESPACE; refusals less than 15 s apart count once on the clock of the replica that records each refusal). " +
+			"The snapshot stays in place (Substrate can leave metadata.delete_time set, and ate-env-api reports SNAPSHOT_STATUS_DELETING), and its object in the snapshot store carries the label ate-env.dev/snapshot-state=failed. " +
+			"Counted once each time a snapshot is given up, by the replica that wrote the mark; aggregate with sum. Stays 0 without --environment-store=configmaps.",
+		Labels: []string{"atespace"},
+	},
+	{
 		Name: MetricTemplateQuotaRefused,
 		Type: TypeCounter,
 		Help: "Calls (CreateEnvironment, EnsureImageTemplate or WarmImage) refused with ResourceExhausted because the atespace already held at least --derived-templates-per-atespace derived ActorTemplates without delete_time. " +
@@ -262,6 +271,7 @@ type Metrics struct {
 	buildInfo            *prometheus.GaugeVec
 	environments         *environmentsCollector
 	deadlineFail         *prometheus.CounterVec
+	snapshotFail         *prometheus.CounterVec
 	templateQuotaRefused *prometheus.CounterVec
 	templateGCDeleted    *prometheus.CounterVec
 	templateGCDeleteFail *prometheus.CounterVec
@@ -291,6 +301,7 @@ func NewMetrics() *Metrics {
 	biDef := definition(MetricBuildInfo)
 	envDef := definition(MetricEnvironments)
 	dfDef := definition(MetricDeadlineDeleteFailed)
+	sfDef := definition(MetricSnapshotDeleteFailed)
 	tqrDef := definition(MetricTemplateQuotaRefused)
 	tgdDef := definition(MetricTemplateGCDeleted)
 	tgdfDef := definition(MetricTemplateGCDeleteFailed)
@@ -304,6 +315,7 @@ func NewMetrics() *Metrics {
 		wakeWait:             newHistogram(MetricWakeWaitSeconds),
 		buildInfo:            prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: biDef.Name, Help: biDef.Help}, biDef.Labels),
 		deadlineFail:         prometheus.NewCounterVec(prometheus.CounterOpts{Name: dfDef.Name, Help: dfDef.Help}, dfDef.Labels),
+		snapshotFail:         prometheus.NewCounterVec(prometheus.CounterOpts{Name: sfDef.Name, Help: sfDef.Help}, sfDef.Labels),
 		templateQuotaRefused: prometheus.NewCounterVec(prometheus.CounterOpts{Name: tqrDef.Name, Help: tqrDef.Help}, tqrDef.Labels),
 		templateGCDeleted:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: tgdDef.Name, Help: tgdDef.Help}, tgdDef.Labels),
 		templateGCDeleteFail: prometheus.NewCounterVec(prometheus.CounterOpts{Name: tgdfDef.Name, Help: tgdfDef.Help}, tgdfDef.Labels),
@@ -315,7 +327,7 @@ func NewMetrics() *Metrics {
 	}
 	m.registry.MustRegister(
 		m.requests, m.duration, m.createToReady, m.wakeWait, m.buildInfo, m.environments,
-		m.deadlineFail, m.templateQuotaRefused,
+		m.deadlineFail, m.snapshotFail, m.templateQuotaRefused,
 		m.templateGCDeleted, m.templateGCDeleteFail, m.templateGCSweepFail,
 		m.templateLastUseFail,
 	)
@@ -354,9 +366,9 @@ func (m *Metrics) InitMethods(info map[string]grpc.ServiceInfo) {
 }
 
 // InitAtespace creates the create_to_ready series of atespace for every
-// status, plus its deadline_delete_failed, template_quota_refused,
-// template_gc_deleted, and template_gc_delete_failed series, so the families
-// are visible before the first sample.
+// status, plus its deadline_delete_failed, snapshot_delete_failed,
+// template_quota_refused, template_gc_deleted, and template_gc_delete_failed
+// series, so the families are visible before the first sample.
 func (m *Metrics) InitAtespace(atespace string) {
 	if m == nil {
 		return
@@ -365,6 +377,7 @@ func (m *Metrics) InitAtespace(atespace string) {
 		m.createToReady.WithLabelValues(atespace, s)
 	}
 	m.deadlineFail.WithLabelValues(atespace)
+	m.snapshotFail.WithLabelValues(atespace)
 	m.templateQuotaRefused.WithLabelValues(atespace)
 	for _, reason := range []string{TemplateGCReasonIdle, TemplateGCReasonFailed, TemplateGCReasonStuck} {
 		for _, dryRun := range []string{"false", "true"} {
@@ -389,6 +402,15 @@ func (m *Metrics) CountDeadlineDeleteFailed(atespace string) {
 		return
 	}
 	m.deadlineFail.WithLabelValues(atespace).Inc()
+}
+
+// CountSnapshotDeleteFailed counts one snapshot of atespace whose deferred
+// delete the sweep gave up after 5 counted refusals.
+func (m *Metrics) CountSnapshotDeleteFailed(atespace string) {
+	if m == nil {
+		return
+	}
+	m.snapshotFail.WithLabelValues(atespace).Inc()
 }
 
 // CountTemplateQuotaRefused counts one call in atespace refused by the

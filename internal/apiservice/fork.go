@@ -63,15 +63,19 @@ type forkPrep struct {
 	done       chan struct{}
 	cancelPrep context.CancelFunc
 
-	// Immutable once done is closed:
-	tagName string
-	err     error
+	// Immutable once prepDone is set under mu (and before done is closed):
+	tagName     string
+	tagUID      string
+	templateUID string
+	err         error
 
-	mu          sync.Mutex
-	prepWaiters int  // callers awaiting <-done; cancelPrep fires when this hits 0
-	copyHolders int  // callers intending to use tagName (including prepWaiters)
-	prepDone    bool // true after results are published and done is about to close
-	keepTag     bool // true if any caller succeeded, left an undeleted copy, or claimed orphan delete
+	mu           sync.Mutex
+	prepWaiters  int    // callers awaiting <-done; cancelPrep fires when this hits 0
+	copyHolders  int    // callers intending to use tagName (including prepWaiters)
+	prepDone     bool   // true after results are published and done is about to close
+	keepTag      bool   // true if any caller succeeded, left an undeleted copy, or claimed orphan delete
+	recordTag    bool   // true if any caller succeeded and the kept tag needs a snapstore GC record (SN-7)
+	templateName string // same-atespace source template name from a succeeding caller, when known
 
 	claims map[string]forkCopyClaim // possible owners per copy id under this tag, protected by mu
 }
@@ -199,10 +203,7 @@ func (s *Server) waitForForkPrep(ctx context.Context, prep *forkPrep) (*forkPrep
 		if cancelNow && s.forkOps.inFlight[prep.key] == prep {
 			delete(s.forkOps.inFlight, prep.key)
 		}
-		deleteTagNow := prep.prepDone && prep.err == nil && prep.tagName != "" && prep.copyHolders == 0 && !prep.keepTag
-		if deleteTagNow {
-			prep.keepTag = true
-		}
+		deleteTagNow, recordTagNow, recTemplate := prep.finishTagLocked()
 		prep.mu.Unlock()
 		s.forkOps.mu.Unlock()
 		if cancelNow {
@@ -211,6 +212,9 @@ func (s *Server) waitForForkPrep(ctx context.Context, prep *forkPrep) (*forkPrep
 		if deleteTagNow {
 			s.deleteForkTag(context.WithoutCancel(ctx), prep.key.atespace, prep.tagName)
 		}
+		if recordTagNow {
+			s.recordForkTag(ctx, prep.key.atespace, prep.tagName, prep.tagUID, prep.key.id, recTemplate, prep.templateUID)
+		}
 		return nil, status.FromContextError(ctx.Err()).Err()
 	}
 }
@@ -218,8 +222,10 @@ func (s *Server) waitForForkPrep(ctx context.Context, prep *forkPrep) (*forkPrep
 func (s *Server) runForkPrep(ctx context.Context, prep *forkPrep) {
 	atespace, id := prep.key.atespace, prep.key.id
 	var (
-		tagName string
-		prepErr error
+		tagName     string
+		tagUID      string
+		templateUID string
+		prepErr     error
 	)
 
 	if err := s.client.SuspendLocal(ctx, atespace, id); err != nil {
@@ -229,13 +235,16 @@ func (s *Server) runForkPrep(ctx context.Context, prep *forkPrep) {
 	}
 	if prepErr == nil {
 		tagName = forkTagPrefix + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
-		if _, err := s.client.CreateTag(ctx, atespace, id, tagName); err != nil {
+		if tag, err := s.client.CreateTag(ctx, atespace, id, tagName); err != nil {
 			if createOutcomeUnknown(err) {
 				// The tag can have landed with its reply lost; no copy uses it.
 				s.deleteForkTag(ctx, atespace, tagName)
 			}
 			tagName = ""
 			prepErr = toGRPCError(err)
+		} else {
+			tagUID = tag.GetMetadata().GetUid()
+			templateUID = tag.GetStatus().GetActorTemplateUid()
 		}
 	}
 
@@ -246,14 +255,13 @@ func (s *Server) runForkPrep(ctx context.Context, prep *forkPrep) {
 	s.forkOps.mu.Unlock()
 
 	prep.tagName = tagName
+	prep.tagUID = tagUID
+	prep.templateUID = templateUID
 	prep.err = prepErr
 
 	prep.mu.Lock()
 	prep.prepDone = true
-	deleteOrphan := prep.err == nil && prep.tagName != "" && prep.copyHolders == 0 && !prep.keepTag
-	if deleteOrphan {
-		prep.keepTag = true
-	}
+	deleteOrphan, _, _ := prep.finishTagLocked()
 	prep.mu.Unlock()
 
 	close(prep.done)
@@ -264,24 +272,52 @@ func (s *Server) runForkPrep(ctx context.Context, prep *forkPrep) {
 	}
 }
 
+// finishTagLocked claims the single terminal action for a completed prep's
+// shared tag once copyHolders reaches 0: delete it when no caller kept it, or
+// record it for deferred GC when at least one caller succeeded (SN-7). Calling
+// it only at copyHolders == 0 keeps the sweeper from seeing a deleting record
+// while a coalesced sibling is still creating copies. Caller holds p.mu.
+func (p *forkPrep) finishTagLocked() (deleteNow, recordNow bool, templateName string) {
+	if !p.prepDone || p.err != nil || p.tagName == "" || p.copyHolders != 0 {
+		return false, false, ""
+	}
+	if !p.keepTag {
+		p.keepTag = true
+		return true, false, ""
+	}
+	if p.recordTag {
+		p.recordTag = false
+		return false, true, p.templateName
+	}
+	return false, false, ""
+}
+
 // release drops this caller's claim on prep's shared tag. keepTag must be true
 // when this caller succeeded or left an undeleted copy referencing the tag.
-// When the last holder releases and no holder needs the tag, the tag is deleted
-// and release reports whether that delete succeeded; otherwise it returns
-// fallbackUndone.
-func (p *forkPrep) release(ctx context.Context, s *Server, keepTag, fallbackUndone bool) bool {
+// recordTag is true only when this caller's copies and egress policies all
+// succeeded. When the last holder releases, an unneeded tag is deleted (and
+// release reports whether that delete succeeded), or a kept tag with at least
+// one succeeding caller is recorded in SnapshotStore for deferred GC (SN-7);
+// otherwise release returns fallbackUndone.
+func (p *forkPrep) release(ctx context.Context, s *Server, keepTag, recordTag, fallbackUndone bool, templateName string) bool {
 	p.mu.Lock()
 	if keepTag {
 		p.keepTag = true
 	}
-	p.copyHolders--
-	deleteTagNow := p.copyHolders == 0 && !p.keepTag
-	if deleteTagNow {
-		p.keepTag = true
+	if recordTag {
+		p.recordTag = true
+		if p.templateName == "" && templateName != "" {
+			p.templateName = templateName
+		}
 	}
+	p.copyHolders--
+	deleteTagNow, recordTagNow, recTemplate := p.finishTagLocked()
 	p.mu.Unlock()
 	if deleteTagNow {
 		return s.deleteForkTag(ctx, p.key.atespace, p.tagName)
+	}
+	if recordTagNow {
+		s.recordForkTag(ctx, p.key.atespace, p.tagName, p.tagUID, p.key.id, recTemplate, p.templateUID)
 	}
 	return fallbackUndone
 }
@@ -301,9 +337,20 @@ func (p *forkPrep) release(ctx context.Context, s *Server, keepTag, fallbackUndo
 // useDirectTemplate or writing template records (SN-3, TG-10; unlike
 // CreateEnvironment, it does not check gc=deleting or gc=failed marks, though
 // it refuses a template with delete_time set). The copies are born suspended and wake on their
-// first call. The tag stays once any copy uses it: deleting it would make
-// every copy that has not suspended since unrecoverable (Substrate's
-// DeleteTag).
+// first call. The tag stays while any copy borrows it: deleting it would make
+// every copy that has not durably suspended since unrecoverable (Substrate's
+// DeleteTag). When SnapshotStore is set, once the last coalesced holder of an
+// ephemeral fork-* tag finishes and at least one caller succeeded, the server
+// records the tag as deleting (origin=fork, gc_when_unreferenced=true) so
+// SweepSnapshots removes it after DefaultSnapshotDeleteGrace once no actor
+// borrows it (SN-7). The record write runs in a bounded pool of up to
+// forkRecordWorkers detached goroutines, each capped at storeWriteTimeout.
+// ForkEnvironment waits at most forkRecordWaitCap (stopping at least
+// forkRecordDeadlineMargin before the caller's deadline, or at once on
+// cancellation) and then returns while the write finishes in the background. A
+// failed or dropped record write (when all slots stay busy past the wait) logs
+// a warning and returns the created copies without undoing them or deleting the
+// tag.
 //
 // With id, each copy gets the rules of the source's egress policy, as read
 // once at the start of the call and written right after the copy's actor is
@@ -331,7 +378,10 @@ func (p *forkPrep) release(ctx context.Context, s *Server, keepTag, fallbackUndo
 // source_snapshot does not exist (or source_snapshot is a golden tag or has a
 // scope other than TAG_SCOPE_ATESPACE). FailedPrecondition when
 // source_snapshot is pending or deleting, or its template UID matches no
-// template in atespace or matches a template with delete_time set.
+// template in atespace or matches a template with delete_time set. Unavailable
+// when source_snapshot is set and SnapshotStore has not synced, holds an
+// unreadable record for the snapshot, or holds a deleting record while the tag
+// has no UID.
 // ResourceExhausted when too many concurrent calls wait on the same source.
 // Other control plane failures (a source that cannot be suspended, such as a
 // CRASHED one, or a copy whose id exists) are mapped by toGRPCError.
@@ -381,14 +431,15 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 	}
 
 	var (
-		tagName      string
-		tagUID       string
-		tagVersion   int64
-		tagURI       string
-		templateName string
-		egressRules  []*ateapipb.EgressRule
-		prep         *forkPrep
-		ownsTag      bool
+		tagName            string
+		tagUID             string
+		tagVersion         int64
+		tagURI             string
+		templateName       string
+		recordTemplateName string
+		egressRules        []*ateapipb.EgressRule
+		prep               *forkPrep
+		ownsTag            bool
 	)
 	selector := req.GetWorkerSelector()
 	if sourceSnap != "" {
@@ -423,6 +474,9 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		}
 		egressRules = policy.GetRules()
 		templateName = source.GetActorTemplate().GetName()
+		if ref := source.GetActorTemplate(); ref.GetName() != "" && (ref.GetAtespace() == "" || ref.GetAtespace() == atespace) {
+			recordTemplateName = ref.GetName()
+		}
 		if len(selector) == 0 {
 			selector = source.GetWorkerSelector().GetMatchLabels()
 		}
@@ -484,7 +538,7 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 		var undone bool
 		switch {
 		case prep != nil:
-			undone = prep.release(ctx, s, !copiesUndone, copiesUndone)
+			undone = prep.release(ctx, s, !copiesUndone, false, copiesUndone, "")
 		case ownsTag:
 			undone = copiesUndone && s.deleteTagWithPrecondition(ctx, "ForkEnvironment", atespace, tagName, tagUID, tagVersion)
 		default:
@@ -510,7 +564,7 @@ func (s *Server) ForkEnvironment(ctx context.Context, req *ateenvv1alpha.ForkEnv
 	}
 
 	if prep != nil {
-		prep.release(ctx, s, true, true)
+		prep.release(ctx, s, true, true, true, recordTemplateName)
 	}
 	resp := &ateenvv1alpha.ForkEnvironmentResponse{SourceTag: tagName}
 	for _, actor := range actors {

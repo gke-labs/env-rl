@@ -2999,7 +2999,7 @@ func mh9Egress() []networkingv1.NetworkPolicyEgressRule {
 }
 
 // TestMH6ManifestNoNetworkPolicyByDefault: MH-6, no NetworkPolicy without
-// --network-policy, and its two companion flags fail without it.
+// --network-policy, and its three companion flags fail without it.
 func TestMH6ManifestNoNetworkPolicyByDefault(t *testing.T) {
 	for name, extra := range mh1Cases {
 		t.Run(name, func(t *testing.T) {
@@ -3120,7 +3120,8 @@ func TestMH9NetworkPolicyEgress(t *testing.T) {
 }
 
 // TestMH10NetworkPolicyKubeAPI: MH-10, --environment-metadata needs
-// --network-policy-kube-api, and each value adds one ipBlock rule.
+// --network-policy-kube-api, and each unique CIDR and port pair adds one
+// ipBlock rule.
 func TestMH10NetworkPolicyKubeAPI(t *testing.T) {
 	kubeAPI := func(cidr string, port int32) networkingv1.NetworkPolicyEgressRule {
 		return networkingv1.NetworkPolicyEgressRule{

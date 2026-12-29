@@ -561,6 +561,9 @@ func TestMH17NetworkPolicyOIDCIssuers(t *testing.T) {
 		"--network-policy", "--network-policy-oidc-issuer=203.0.113.10:443",
 	}, "--network-policy-oidc-issuer", "--api-oidc-config-file")
 	checkManifestFails(t, []string{
+		"--network-policy", "--network-policy-oidc-issuer=",
+	}, "--network-policy-oidc-issuer", "--api-oidc-config-file")
+	checkManifestFails(t, []string{
 		"--network-policy", "--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + clusterOIDC,
 		"--network-policy-kube-api=10.0.0.2:443", "--network-policy-oidc-issuer=203.0.113.10:443",
 	}, "--network-policy-oidc-issuer", "--network-policy-kube-api")
@@ -569,12 +572,19 @@ func TestMH17NetworkPolicyOIDCIssuers(t *testing.T) {
 		"--network-policy-oidc-issuer=203.0.113.10:443", "--network-policy-kube-api=10.0.0.2:443",
 	}, "--network-policy-kube-api")
 
+	// Repeated empty values must not be silently dropped by flag parsing.
+	checkManifestFails(t, []string{
+		"--network-policy", "--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + externalOIDC,
+		"--network-policy-oidc-issuer=203.0.113.10:443", "--network-policy-oidc-issuer=",
+	}, "--network-policy-oidc-issuer")
+
 	// Invalid --network-policy-oidc-issuer values fail with no output.
 	for _, v := range []string{
 		"203.0.113.10", "203.0.113.10:", ":443", "203.0.113.10:0", "203.0.113.10:65536",
 		"203.0.113.10:-1", "203.0.113.10:+443", "203.0.113.10:https", "accounts.google.com:443",
 		"[::ffff:203.0.113.10]:443", "[::ffff:203.0.113.0/120]:443", "203.0.113.1/24:443",
 		"203.0.113.0/33:443", "2001:db8::1:443", "[fe80::1%eth0]:443", "",
+		"203.0.113.10:443,", "203.0.113.10:443\n203.0.113.11:443", "203.0.113.10:443\nbad",
 	} {
 		checkManifestFails(t, []string{
 			"--network-policy", "--api-authz-policy-file=" + policy, "--api-oidc-config-file=" + externalOIDC,

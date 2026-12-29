@@ -291,18 +291,24 @@ class EnvironmentServiceServicer:
     def DeleteSnapshot(self, request, context):
         """DeleteSnapshot deletes one snapshot in an atespace and the snapshot
         objects it owns, using the tag's UID and version as the Substrate delete
-        precondition (ABORTED if either changed concurrently). INVALID_ARGUMENT for
-        an empty or non-DNS-label id or atespace. NOT_FOUND when the snapshot does
-        not exist. FAILED_PRECONDITION
-        for a Substrate golden tag or a tag with a scope other than
-        TAG_SCOPE_ATESPACE (also with force=true). Without force, the server scans the atespace's actors and
-        returns FAILED_PRECONDITION naming borrowing environment IDs when any
-        actor still borrows the snapshot's durable URI (even when
-        --environment-store=configmaps is set, until deferred snapshot deletion
-        is served). With force=true, the server skips the borrower check and
-        deletes the tag directly; any environment that still borrows the tag
-        becomes unrecoverable. A server that predates the RPC answers
-        UNIMPLEMENTED.
+        precondition (ABORTED if either changed concurrently, or if the snapshot
+        store record changed on every retry). INVALID_ARGUMENT for an empty or
+        non-DNS-label id or atespace. NOT_FOUND when the snapshot does not exist.
+        FAILED_PRECONDITION for a Substrate golden tag or a tag with a scope other
+        than TAG_SCOPE_ATESPACE (also with force=true). Without force, when
+        --environment-store=configmaps is off, the server scans the atespace's
+        actors synchronously and returns FAILED_PRECONDITION naming borrowing
+        environment IDs when any actor still borrows the snapshot's durable URI.
+        Without force, when --environment-store=configmaps is on, the server
+        always marks the snapshot SNAPSHOT_STATUS_DELETING (even with zero
+        borrowers) and deletes the tag asynchronously after a 60 s grace window
+        once no actor borrows it (UNAVAILABLE if the store write fails; the tag
+        stays). A repeat call keeps an earlier deleting timestamp, and resets a
+        failed record to retry. With force=true, the server skips the borrower
+        check, deletes the tag directly, and removes any matching snapshot store
+        record (still returning OK if record removal fails); any environment that
+        still borrows the tag becomes unrecoverable. A server that predates the
+        RPC answers UNIMPLEMENTED.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

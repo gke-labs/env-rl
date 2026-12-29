@@ -50,8 +50,8 @@ What it does:
       environment, and waits one shared window of 20m plus up to 5m30s (plus 60s delete RPC grace)
       until both derived templates, their golden actors, golden tags, and template record ConfigMaps
       are gone.
-  12. Redeploys ate-env-api over TLS with an OIDC provider for the cluster's issuer and a policy, and without the
-      NetworkPolicy, which the OIDC flag refuses. Caller pods in ate-env-ca21 run the ate-env CLI with projected
+  12. Redeploys ate-env-api over TLS with an OIDC provider for the cluster's issuer, a policy, and
+      --network-policy with --network-policy-kube-api for the cluster API server endpoints. Caller pods in ate-env-ca21 run the ate-env CLI with projected
       ServiceAccount tokens: the bound one creates an environment in the namespace's atespace and gets
       PermissionDenied in another, an unbound one gets PermissionDenied, and another audience Unauthenticated (CA-21).
       The redeploy also has the port proxy and the key Secret of port capabilities. With a token of the bound
@@ -1340,9 +1340,10 @@ def check_ca21_oidc_policy(
     --network-policy with --network-policy-kube-api for the cluster API
     server endpoints. The render keeps the template, the images and
     WORKER_REPLICAS of deploy_manifests and drops its other flags (metrics,
-    environment metadata, template GC, default egress policy), which neither
-    check needs. It runs after every other check, and a KEEP_CLUSTER cluster
-    ends with this deployment.
+    environment metadata, template GC, default egress policy,
+    --network-policy-ingress-namespaces), which neither check needs. It runs
+    after every other check, and a KEEP_CLUSTER cluster ends with this
+    deployment.
     Caller pods in CA21_NS run the ate-env CLI against the Service over TLS
     with projected ServiceAccount tokens:
     - the bound ServiceAccount creates an environment in ns, and gets
@@ -3550,7 +3551,7 @@ def main() -> None:
             check_tg39_template_gc(root, target, ate_ctl, ate_env, ns, tmpl, port, auth_token, ca_pem)
         else:
             lib.step(f"TG-39: skipped; set {TG39_TEMPLATE_GC_ENV}=1 to run it")
-        # Last: it redeploys ate-env-api without the NetworkPolicy.
+        # Last: it redeploys ate-env-api with OIDC, --network-policy, and --network-policy-kube-api.
         check_ca21_oidc_policy(root, target, ate_env, ns, tmpl, imgs, port, ca_pem)
         lib.step("PASS: E2E Kind pipeline succeeded!")
     finally:

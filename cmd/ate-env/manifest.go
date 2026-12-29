@@ -366,24 +366,25 @@ type manifestConfig struct {
 // resolution the fleet site's metrics need (FS-6).
 const podMonitoringInterval = "5s"
 
-// nodeSelectorFlag collects repeatable or comma-separated key=value pairs
-// while keeping empty segments so a trailing --node-selector="" or comma fails
-// validation instead of disappearing into pflag's CSV parser.
-type nodeSelectorFlag []string
+// commaStringsFlag collects repeatable or comma-separated strings while
+// keeping empty segments and newlines intact so a trailing --flag="",
+// trailing comma, or newline-separated value fails validation instead of
+// disappearing into pflag's CSV parser.
+type commaStringsFlag []string
 
-func (f *nodeSelectorFlag) String() string {
+func (f *commaStringsFlag) String() string {
 	if len(*f) == 0 {
 		return ""
 	}
 	return "[" + strings.Join(*f, ",") + "]"
 }
 
-func (f *nodeSelectorFlag) Set(val string) error {
+func (f *commaStringsFlag) Set(val string) error {
 	*f = append(*f, strings.Split(val, ",")...)
 	return nil
 }
 
-func (f *nodeSelectorFlag) Type() string { return "strings" }
+func (f *commaStringsFlag) Type() string { return "strings" }
 
 // resolveWorkerPools fills default names and validates the WorkerPool fields
 // shared by `ate-env manifest` and `ate-env manifest workerpool`.
@@ -941,7 +942,7 @@ binaries default it to the ate-env-guest image published with the release
 
 func newManifestCommand() *cobra.Command {
 	mCfg := manifestConfig{}
-	var nodeSelector nodeSelectorFlag
+	var nodeSelector commaStringsFlag
 	var defaultEgressPolicyFile string
 	var apiAuthzPolicyFile string
 	var apiOIDCConfigFile string
@@ -1105,7 +1106,7 @@ ate-env manifest workerpool`,
 	cmd.Flags().DurationVar(&mCfg.templateGCFailedIdle, "api-template-gc-failed-idle", apiservice.DefaultTemplateGCFailedIdle, "render ate-env-api's --template-gc-failed-idle: idle threshold for failed and stuck derived ActorTemplates (at least 20m). Needs --api-template-gc-idle. Unset leaves the server's default, 1h")
 	cmd.Flags().BoolVar(&mCfg.templateGCDryRun, "api-template-gc-dry-run", false, "render ate-env-api's --template-gc-dry-run: log and count each derived ActorTemplate the sweep would delete, clear its marks, and delete no template and no record. Needs --api-template-gc-idle")
 	cmd.Flags().StringVar(&defaultEgressPolicyFile, "default-egress-policy-file", "", "local file with the default egress policy of ate-env-api, as the protobuf JSON of an EgressPolicy: the policy of each environment created without egress_policy. The manifest carries the file in a ConfigMap, mounts it into ate-env-api and passes it as --default-egress-policy-file; a changed file restarts the Deployment when the manifest is applied. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md")
-	cmd.Flags().BoolVar(&mCfg.environmentMetadata, "environment-metadata", false, "let ate-env-api keep the labels and the deadline of an environment, which Substrate has no field for, in one ConfigMap for each such environment in its namespace (--environment-store=configmaps). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md")
+	cmd.Flags().BoolVar(&mCfg.environmentMetadata, "environment-metadata", false, "let ate-env-api keep environment labels, deadlines, and snapshot deletion records, which Substrate has no field for, in ConfigMaps in its namespace (--environment-store=configmaps; also turns on deferred DeleteSnapshot and automatic cleanup of ephemeral fork-* tags). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md")
 	cmd.Flags().StringVar(&mCfg.portProxyAtespaces, "port-proxy-atespaces", "", "comma-separated atespaces whose environments ate-env-api's port proxy forwards to, or * for any (defaults to ate-env)")
 	cmd.Flags().StringVar(&mCfg.portProxyHostSuffix, "port-proxy-host-suffix", "", "domain of two labels or more that turns on the hostname form of ate-env-api's port proxy: <port>-<id>.<domain> and <port>-<id>.<atespace>.<domain> reach an environment port; the manifest renders no Ingress, DNS record or certificate for it (off when empty)")
 	cmd.Flags().StringSliceVar(&mCfg.allowedHosts, "api-allowed-hosts", nil, "extra host names that HTTP clients may use to reach ate-env-api, e.g. an internal load balancer name (a leading *. allows the names below it); the Service's in-cluster names, in the cluster's own DNS domain, IP addresses and localhost are always allowed")
@@ -1120,9 +1121,9 @@ ate-env manifest workerpool`,
 	cmd.Flags().Int32Var(&mCfg.metricsPort, "metrics-port", 0, "port ate-env-api serves Prometheus metrics on (--metrics-listen-addr), exposed on the container and the Service as \"metrics\" with prometheus.io scrape annotations; 0 leaves metrics off. The metrics listener has no authentication and no Host check")
 	cmd.Flags().BoolVar(&mCfg.podMonitoring, "pod-monitoring", false, "add a PodMonitoring (monitoring.googleapis.com/v1) that has Google Cloud Managed Service for Prometheus scrape the metrics port every "+podMonitoringInterval+"; needs --metrics-port and Managed Prometheus on the cluster. The pod keeps its prometheus.io annotations, so a cluster that also runs an annotation-based scraper scrapes the port twice")
 	cmd.Flags().BoolVar(&mCfg.networkPolicy, "network-policy", false, "add a NetworkPolicy, ate-env-api, that admits only what the other flags turn on: TCP to the API port from any source (see --network-policy-ingress-namespaces) and to --metrics-port from any source, and egress to ate-api-server's 443 and the atenet router's https and connect-tls ports in ate-system, DNS on port 53 to any destination, the Kubernetes API (--network-policy-kube-api) with --environment-metadata or a cluster-issuer OIDC provider, external OIDC issuers (--network-policy-oidc-issuer) with an external provider in --api-oidc-config-file, and the --otlp-endpoint port to any destination with --enable-tracing; an endpoint on 443 thus opens 443 to every destination. A policy matches the pod port after Service DNAT, so the collector's Service port must equal its pod port. It needs --api-router-tls, and an --otlp-endpoint that names a port and that net/url.Parse accepts. It takes effect only where the network plugin enforces NetworkPolicy. Turning it off later leaves the object: kubectl -n <namespace> delete networkpolicy ate-env-api")
-	cmd.Flags().StringSliceVar(&mCfg.networkPolicyIngressNamespaces, "network-policy-ingress-namespaces", nil, "with --network-policy, admit the API port only from pods in these namespaces (comma-separated or repeated) that are not worker pods (label ate.dev/worker-pool); this blocks a Gateway, Ingress or LoadBalancer in front of the API, which reaches the pod from outside the cluster")
-	cmd.Flags().StringSliceVar(&mCfg.networkPolicyKubeAPIValues, "network-policy-kube-api", nil, "with --network-policy and --environment-metadata or a cluster-issuer provider in --api-oidc-config-file, required: an address of the Kubernetes API endpoints (kubectl get endpointslice kubernetes -n default) as IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port, e.g. 10.0.0.2:443 on GKE or 172.18.0.2:6443 on Kind (comma-separated or repeated). Render the policy again when the endpoints change")
-	cmd.Flags().StringSliceVar(&mCfg.networkPolicyOIDCIssuerValues, "network-policy-oidc-issuer", nil, "with --network-policy and an external provider in --api-oidc-config-file, required: an address of each OIDC issuer and jwks_uri endpoint as IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port, e.g. 203.0.113.10:443 (comma-separated or repeated). Render the policy again when the endpoints change")
+	cmd.Flags().Var((*commaStringsFlag)(&mCfg.networkPolicyIngressNamespaces), "network-policy-ingress-namespaces", "with --network-policy, admit the API port only from pods in these namespaces (comma-separated or repeated) that are not worker pods (label ate.dev/worker-pool); this blocks a Gateway, Ingress or LoadBalancer in front of the API, which reaches the pod from outside the cluster")
+	cmd.Flags().Var((*commaStringsFlag)(&mCfg.networkPolicyKubeAPIValues), "network-policy-kube-api", "with --network-policy and --environment-metadata or a cluster-issuer provider in --api-oidc-config-file, required: an address of the Kubernetes API endpoints (kubectl get endpointslice kubernetes -n default) as IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port, e.g. 10.0.0.2:443 on GKE or 172.18.0.2:6443 on Kind (comma-separated or repeated). Render the policy again when the endpoints change")
+	cmd.Flags().Var((*commaStringsFlag)(&mCfg.networkPolicyOIDCIssuerValues), "network-policy-oidc-issuer", "with --network-policy and an external provider in --api-oidc-config-file, required: an address of each OIDC issuer and jwks_uri endpoint as IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port, e.g. 203.0.113.10:443 (comma-separated or repeated). Render the policy again when the endpoints change")
 
 	cmd.AddCommand(newManifestTemplateCommand())
 	cmd.AddCommand(newManifestWorkerPoolCommand())
@@ -1137,7 +1138,7 @@ ate-env manifest workerpool`,
 
 func newManifestWorkerPoolCommand() *cobra.Command {
 	cfg := manifestConfig{}
-	var nodeSelector nodeSelectorFlag
+	var nodeSelector commaStringsFlag
 
 	cmd := &cobra.Command{
 		Use:   "workerpool",

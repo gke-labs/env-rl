@@ -247,7 +247,7 @@ func otlpEndpointPort(endpoint string) (int32, error) {
 
 // buildNetworkPolicy returns the NetworkPolicy of ate-env-api: ingress on
 // the ports it serves, egress to what its flags make it call (MH-7 to
-// MH-11).
+// MH-11, MH-17).
 func buildNetworkPolicy(cfg manifestConfig) *networkingv1.NetworkPolicy {
 	tcp, udp := corev1.ProtocolTCP, corev1.ProtocolUDP
 	port := func(proto *corev1.Protocol, p intstr.IntOrString) networkingv1.NetworkPolicyPort {

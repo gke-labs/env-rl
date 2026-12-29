@@ -8,13 +8,52 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 ### Added
 
 - `ate-env`: `ate-env manifest` now supports `--api-oidc-config-file` together with
-  `--network-policy` (`CA-17`, `MH-6`, `MH-10`, `MH-17`, #377). Cluster-issuer OIDC providers
+  `--network-policy` (`CA-17`, `MH-6`, `MH-10`, `MH-17`, #377, #387). Cluster-issuer OIDC providers
   (`discoveryTokenFile: /var/run/secrets/ate-env-oidc/token`) reuse `--network-policy-kube-api`
   without requiring `--environment-metadata`, and external OIDC providers require explicit `ipBlock`
   peers via `--network-policy-oidc-issuer` (`IP:port`, `CIDR:port`, `[IPv6]:port`, or
   `[IPv6 CIDR]:port`, deduplicated across both flags; mixed configs require both flags, and unused
   or missing peer flags fail with no output). The `CA-21` Kind e2e phase now exercises OIDC with
   `--network-policy` and `--network-policy-kube-api` enabled.
+- `ate-env-api`: added `internal/snapstore`, borrower-safe deferred snapshot deletion, and
+  automatic garbage collection of ephemeral `fork-*` tags under `--environment-store=configmaps`
+  (`SN-7`, `SN-8`, `SN-16`, Ref #13). Snapshot records live in `ate-snap.<atespace>.<id>`
+  ConfigMaps labeled `ate-env.dev/snapshot-atespace` and `ate-env.dev/snapshot-state` (`active`,
+  `deleting`, or `failed`), isolated from `envstore` and `TemplateStore`, using only
+  `envstore.Verbs` (no `get` or `patch`, no RBAC change) and sharing the existing
+  `--environment-store-qps` and `--environment-store-burst` client. With the store on,
+  `DeleteSnapshot(force=false)` always marks the snapshot `SNAPSHOT_STATUS_DELETING` (even with
+  zero borrowers) so replicas reject new `source_snapshot` clones with `FailedPrecondition`, and
+  `ForkEnvironment` from `id` without `snapshot_id` records its `fork-*` tag as
+  `SNAPSHOT_STATUS_DELETING` (rejecting new `source_snapshot` clones with `FailedPrecondition`)
+  once the last coalesced holder finishes and at least one caller succeeded. That write runs in a
+  bounded pool of up to 64 detached goroutines (10 s timeout each); `ForkEnvironment` waits at most
+  1 s (stopping at least 1 s before the caller's deadline) and logs a warning while keeping copies
+  if the write fails or is dropped (unrecorded `fork-*` tags stay untouched). Each replica's 30 s
+  sweep runs `SweepSnapshots` (after `DefaultSnapshotDeleteGrace`, 60 s, rotating atespaces and
+  shuffling candidates with per-atespace and prepare-phase sub-deadlines, reading `GetTag` before
+  scanning `ListActors` once per atespace, re-reading the ConfigMap for unborrowed candidates, and
+  calling `DeleteTag` with `DeleteOptions.uid` and `DeleteOptions.version` once zero actors borrow
+  the tag) and
+  `snapstore.Store.SweepOrphans` (after `envstore.OrphanGrace`, 1 min). Permanent refusals
+  (`FailedPrecondition`, golden, or non-`TAG_SCOPE_ATESPACE`) stop after 5 counted tries at least
+  15 s apart, mark `ate-env.dev/snapshot-state=failed`, log once, and increment the new
+  `ate_env_api_snapshot_delete_failed_total{atespace}` counter; a repeat
+  `DeleteSnapshot(force=false)` keeps an earlier `deleting_since` when `deleting` and resets a
+  `failed` record with a fresh `deleting_since`. `DeleteSnapshot(force=true)` deletes the tag
+  directly and removes any matching-UID ConfigMap afterward (returning `OK` if removal fails).
+- `swebench-loader`: added `-snapshot-after-setup` (and `Snapshotter` on `EnvBackend`) for the step
+  loop on `-backend substrate -access ate-env-api`. The first fresh rollout of each instance, image,
+  trajectory, and rendered `Trajectory.Setup` digest runs `Setup`, calls `CreateSnapshot` (bounded
+  by `-create-timeout`), and wakes into `Steps`. Later fresh rollouts create from that snapshot via
+  `CreateEnvironment.source_snapshot` (skipping `Setup`, preserving `atespace` and `-placement`
+  worker selectors) without holding `-width`, `-create-width`, or `-wake-width` slots while waiting.
+  Teardown deletes created and cut-off snapshots with `force=false` after every environment delete
+  finishes, unless `-keep` is set. Adds `snapshot_create` and `snapshot_delete` events,
+  `PhaseSnapshotWake` (`phase=snapshot_wake` on leader post-snapshot `wake` events),
+  `snapshot_resume` in `event.schema.json`, `snapshot_after_setup` in `LoaderLabelKeys` and
+  `run_fleet_bench.py`'s `LOADER_LABEL_KEYS`, seeded/unseeded create counts in text and Markdown
+  reports, and fault classification for snapshot events (`SL-37` to `SL-40`, Ref #13).
 - `ate-env-api`: when `--environment-store=configmaps` is enabled, failed derived-template recreates
   (`AE-5`) now coordinate across replicas via a guard ConfigMap
   (`ate-env-recreate.<atespace>.<name>`, labeled `ate-env.dev/recreate-guard=true`) using only
@@ -88,7 +127,8 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   scope other than `TAG_SCOPE_ATESPACE` from reads and refuse to delete them (even with
   `force=true`), hide internal `fork-*` tags from `ListSnapshots` unless `include_internal` is
   true, refuse `source_snapshot` when its resolved template has `delete_time` set, and check
-  borrowers synchronously on `DeleteSnapshot(force=false)` before calling `DeleteTag` with
+  borrowers synchronously on `DeleteSnapshot(force=false)` when `--environment-store=configmaps` is
+  off before calling `DeleteTag` with
   `DeleteOptions.uid` and `DeleteOptions.version` (`force=true` skips the borrower scan).
   `ForkEnvironment` with `source_snapshot` applies `--default-egress-policy-file` when it has rules
   (or denies all egress otherwise), and `ForkEnvironment` with `snapshot_id` skips `AE-45`
@@ -498,8 +538,9 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `/var/run/secrets/ate-env-oidc/token` also gets a projected ServiceAccount token,
   `kube-root-ca.crt`, and a ClusterRoleBinding of `system:service-account-issuer-discovery`. Both
   flags need `--api-authz-policy-file` and refuse `--insecure-no-auth`. `--api-client-ca` needs
-  `--api-tls` podcert or secret, and `--api-oidc-config-file` refuses `--network-policy`
-  (docs/plans/caller-auth/authentication.md, CA-17, CA-34).
+  `--api-tls` podcert or secret, and `--api-oidc-config-file` with `--network-policy` requires
+  `--network-policy-kube-api` for cluster issuers and `--network-policy-oidc-issuer` for external
+  issuers (docs/plans/caller-auth/authentication.md, CA-17, CA-34, #387).
 - `clients/python`: opt-in `FleetConfig.label_environments` and `owner`, `SandboxFleet` and
   `AsyncSandboxFleet` `run_id` and `owner` properties, `reap_by_label`, `reap_orphans`, and
   `verify_by_label` (sync and async) with `ReapReport`, and `timeout` on `Client.server_info`,
@@ -623,10 +664,12 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `--network-policy-ingress-namespaces` from the non-worker pods of those namespaces;
   `--metrics-port` from any source; egress to `ate-api-server` on 443, the router's `https` and
   `connect-tls` ports, DNS on port 53, the Kubernetes API addresses of `--network-policy-kube-api`
-  (required with `--environment-metadata`), and the `--otlp-endpoint` port with `--enable-tracing`.
-  It fails with `--api-router-tls=false` and with an `--otlp-endpoint` that names no port or that
-  the trace exporter would ignore. Off by default, and effective only where the network plugin
-  enforces NetworkPolicy (docs/plans/manifest-hardening, MH-6 to MH-12, MH-15).
+  (required with `--environment-metadata` or a cluster-issuer OIDC provider), external OIDC issuer
+  addresses of `--network-policy-oidc-issuer` (required with an external OIDC provider, #387), and
+  the `--otlp-endpoint` port with `--enable-tracing`. It fails with `--api-router-tls=false` and
+  with an `--otlp-endpoint` that names no port or that the trace exporter would ignore. Off by
+  default, and effective only where the network plugin enforces NetworkPolicy
+  (docs/plans/manifest-hardening, MH-6 to MH-12, MH-15).
 - Python fleet: `LookaheadWarmer(fleet, egress_policy=P)` sizes only the image pools of `P` and
   counts only the acquires of those pools. With `egress_policy=None` or omitted it sizes and counts
   the pools of `FleetConfig.egress_policy` when the fleet has one, or of tasks without a policy

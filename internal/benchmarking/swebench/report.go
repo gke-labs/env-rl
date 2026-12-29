@@ -411,6 +411,8 @@ type Report struct {
 	CreateCacheMisses   int  `json:"create_cache_misses,omitempty"`
 	inferredCacheHits   int
 	inferredCacheMisses int
+	snapshotWakes       int
+	nonSnapshotWakes    int
 	stepActiveCounts    map[int]int
 	stepCreatedCounts   map[int]int
 	stepReusedCounts    map[int]int
@@ -761,6 +763,9 @@ func (b *Builder) Add(e Event) {
 				case EventCreate, EventTTFI, EventWake, EventFork:
 					b.markEnvState(e.Env, e.Step, "active")
 				case EventSuspend:
+					// EventSnapshotCreate stays out of paused state so a
+					// leader's transient suspend before Steps does not inflate
+					// parked-fleet counts or flip lifecycle_policy.mode.
 					b.markEnvState(e.Env, e.Step, "paused")
 				case EventDelete:
 					b.markEnvState(e.Env, e.Step, "deleted")
@@ -1127,9 +1132,14 @@ func (b *Builder) Add(e Event) {
 			st.ReleaseOverlapMS = e.ReleaseOverlapMS
 		}
 	case EventWake:
+		if e.Phase == PhaseSnapshotWake {
+			b.rep.snapshotWakes++
+		} else {
+			b.rep.nonSnapshotWakes++
+		}
 		if e.OK {
 			b.wakes[e.Step] = append(b.wakes[e.Step], e.DurMS)
-			if e.Step > 0 {
+			if e.Step > 0 && e.Phase != PhaseSnapshotWake {
 				b.stepReused[e.Step]++
 			}
 		}
@@ -1676,7 +1686,11 @@ func inferLifecyclePolicy(rep *Report, existing *schema.SandboxLifecyclePolicy) 
 			pol.PrewarmAtStart = true
 		}
 		hasWarming := pm != "ephemeral" || rep.Reused > 0 || rep.StandingPoolSize > 0 || rep.PausedSandboxes > 0 || pol.IdleAutoParkEnabled
-		if st, ok := rep.StatFor(EventWake, ""); ok && st.Count > 0 {
+		// ApplyMetricsPrimaryWithTraceFallback can replace EventWake with a
+		// Prometheus stat (Source: "prom"), so check nonSnapshotWakes whenever
+		// the event stream recorded snapshot wakes instead of comparing
+		// st.Count against snapshotWakes.
+		if st, ok := rep.StatFor(EventWake, ""); ok && st.Count > 0 && (rep.snapshotWakes == 0 || rep.nonSnapshotWakes > 0) {
 			hasWarming = true
 			if pol.PerStepWarming == "" || pol.PerStepWarming == "none" {
 				pol.PerStepWarming = "wake_on_demand"
@@ -3145,6 +3159,11 @@ func (rep *Report) WriteText(w io.Writer) {
 		fmt.Fprintf(w, "labels: %s\n", labelLine(rep.Labels))
 	}
 	writeFaultClassificationHeaderText(w, rep.FaultClassification)
+	if rep.Labels["snapshot_after_setup"] == "true" {
+		fmt.Fprintf(w, "snapshots: seeded_creates=%d unseeded_creates=%d\n",
+			rep.AcquisitionSources[string(schema.SourceSnapshotResume)],
+			rep.AcquisitionSources[string(schema.SourceColdCreate)])
+	}
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "event\tname\tcount\tfailed\tretried\tp50_ms\tp95_ms\tmax_ms")
@@ -3269,6 +3288,11 @@ func (rep *Report) WriteMarkdown(w io.Writer) {
 		fmt.Fprintf(w, "- **Infra Fault Rate**: %.2f%% (%d/%d rollouts; target `<%.1f%%`: **%s**; tier1=%d, tier3=%d, tier2_policy=%d, recovered=%d)\n",
 			fc.InfraFaultRate*100.0, fc.InfraDropped, fc.AllRollouts, fc.TargetRate*100.0, FaultTargetStatus(fc),
 			fc.Tier1Dropped, fc.Tier3Dropped, fc.Tier2Policy, fc.RecoveredRetries)
+	}
+	if rep.Labels["snapshot_after_setup"] == "true" {
+		fmt.Fprintf(w, "- **Snapshot Seeding**: %d seeded, %d unseeded creates\n",
+			rep.AcquisitionSources[string(schema.SourceSnapshotResume)],
+			rep.AcquisitionSources[string(schema.SourceColdCreate)])
 	}
 	fmt.Fprintf(w, "- **Wall Time**: %.1f ms (%.2f tasks/min)\n\n",
 		rep.RunMS, rep.ThroughputTasksPerMin())

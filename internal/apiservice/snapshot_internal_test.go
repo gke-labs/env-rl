@@ -28,6 +28,7 @@ import (
 	"github.com/agent-substrate/env/internal/ate"
 	"github.com/agent-substrate/env/internal/envstore"
 	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
+	"github.com/agent-substrate/env/internal/snapstore"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
@@ -768,4 +769,58 @@ func TestCreateSnapshotEvictsAwakeCache(t *testing.T) {
 	if srv.awakeEnvs.Contains(key) {
 		t.Error("CreateSnapshot left suspended source in awakeEnvs")
 	}
+}
+
+// TestSN7ForkPrepWaiterCancelAfterSiblingSuccessRecordsTag checks SN-7 and
+// AE-45 when a coalesced sibling already succeeded and released, and the last
+// remaining copyHolder exits waitForForkPrep via ctx.Done() after prepDone.
+func TestSN7ForkPrepWaiterCancelAfterSiblingSuccessRecordsTag(t *testing.T) {
+	synctest.Test(t, func(bt *testing.T) {
+		ctx, cancel := context.WithCancel(bt.Context())
+		defer cancel()
+		maps := newTG4Maps()
+		store := snapstore.New(maps, tg8Atespace)
+		if err := store.Run(ctx, 5*time.Second); err != nil {
+			bt.Fatal(err)
+		}
+		ctrl := fakecontrol.New()
+		srv := New(ate.NewControlClient(ctrl.Client()), "127.0.0.1:1", "")
+		srv.SnapshotStore = store
+
+		prep := &forkPrep{
+			key:          forkSourceKey{atespace: tg8Atespace, id: "src"},
+			done:         make(chan struct{}), // kept open so select deterministically takes ctx.Done()
+			cancelPrep:   func() {},
+			tagName:      "fork-0123456789abcdef",
+			tagUID:       "tag-uid-1",
+			templateUID:  "tmpl-uid-1",
+			prepWaiters:  1,
+			copyHolders:  1,
+			prepDone:     true,
+			keepTag:      true,
+			recordTag:    true,
+			templateName: DefaultTemplate,
+		}
+		canceled, stop := context.WithCancel(ctx)
+		stop()
+		_, err := srv.waitForForkPrep(canceled, prep)
+		if status.Code(err) != codes.Canceled {
+			bt.Fatalf("waitForForkPrep err = %v, want Canceled", err)
+		}
+		synctest.Wait()
+		if ctrl.TagDeletes() != 0 {
+			bt.Fatalf("tagDeletes = %d, want 0", ctrl.TagDeletes())
+		}
+		rec, ok, err := store.Get(tg8Atespace, prep.tagName)
+		if err != nil || !ok {
+			bt.Fatalf("store.Get = (%+v, %v, %v), want recorded fork tag", rec, ok, err)
+		}
+		if rec.UID != "tag-uid-1" || rec.Origin != snapstore.OriginFork || !rec.GCWhenUnreferenced ||
+			rec.SourceEnvID != "src" || rec.TemplateName != DefaultTemplate || rec.TemplateUID != "tmpl-uid-1" ||
+			rec.DeletingSince.IsZero() {
+			bt.Errorf("unexpected fork tag record: %+v", rec)
+		}
+		cancel()
+		synctest.Wait()
+	})
 }
