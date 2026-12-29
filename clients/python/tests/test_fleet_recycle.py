@@ -16,6 +16,7 @@
 
 import asyncio
 import concurrent.futures
+import threading
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -304,6 +305,41 @@ async def test_fl12_cancel_during_suspend_discards_on_retry(fake_stack, lifecycl
         assert fakes.processes.start_calls == 1
 
 
+@pytest.mark.parametrize("step", ["recycle_reset", "recycle_verify"])
+async def test_fl12_teardown_during_recycle_command(fake_stack, lifecycle_rpc_spy, monkeypatch, step):
+    # AC-15.2 starts before the guest command, even if the reap is cancelled.
+    client, _ = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+    async with AsyncSandboxFleet(FleetConfig(endpoint=client.endpoint, **{step: "clean"})) as fleet:
+        handle = await fleet.acquire(TASK)
+        execute = handle.runtime.exec_async
+
+        async def command(*args, **kwargs):
+            result = await execute(*args, **kwargs)
+            if step == "recycle_verify":
+                await fleet.backend.reap_async("another-run")
+            else:
+                with monkeypatch.context() as patch:
+                    deleting = asyncio.Event()
+
+                    async def blocked(*args, **kwargs):
+                        deleting.set()
+                        await asyncio.Future()
+
+                    patch.setattr(fleet.backend.client, "delete", blocked)
+                    teardown = asyncio.create_task(fleet.teardown())
+                    await asyncio.wait_for(deleting.wait(), timeout=5)
+                    teardown.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await teardown
+            return result
+
+        monkeypatch.setattr(handle.runtime, "exec_async", command)
+        await fleet.recycle(handle)
+        assert deletes == [handle.sandbox_id] and not suspends
+        assert (await fleet.acquire(TASK)).sandbox_id != handle.sandbox_id
+
+
 def test_fl12_failed_delete_retries_without_running_reset_again(monkeypatch):
     with SandboxFleet(FleetConfig(backend="mock", recycle_reset="reset")) as fleet:
         handle = fleet.acquire(TASK)
@@ -373,6 +409,52 @@ async def test_fl13_retried_claim_keeps_recycle_count(fake_stack, lifecycle_rpc_
         assert claimed._recycle_count == driver._owned_actors[refill.sandbox_id].recycle_count == 1
         await fleet.recycle(claimed)
         assert refill.sandbox_id in deletes
+
+
+@pytest.mark.parametrize("reset", [None, "reset"])
+async def test_fl13_interrupted_release_cannot_touch_a_new_claim(
+    fake_stack, lifecycle_rpc_spy, monkeypatch, reset
+):
+    client, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+    fleet = SandboxFleet(FleetConfig(endpoint=client.endpoint, recycle_reset=reset, max_reuses=2))
+    driver = fleet.backend
+    resume = threading.Event()
+    try:
+        old = await asyncio.to_thread(fleet.acquire, TASK)
+        suspended = threading.Event()
+        suspend = driver.client.suspend
+        runner = driver._get_loop_runner()
+        pending = []
+
+        async def pause(*args, **kwargs):
+            await suspend(*args, **kwargs)
+            suspended.set()
+            await asyncio.to_thread(resume.wait, 5)
+
+        def interrupt_wait(coro):
+            # The sync caller stops waiting. LoopRunner still owns the coroutine.
+            pending.append(runner.submit(coro))
+            assert suspended.wait(5)
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(driver.client, "suspend", pause)
+            patch.setattr(driver, "_sync", interrupt_wait)
+            with pytest.raises(KeyboardInterrupt):
+                await asyncio.to_thread(fleet.recycle, old)
+        resume.set()
+        await asyncio.wait_for(asyncio.wrap_future(pending[0]), timeout=5)
+        new = await asyncio.to_thread(fleet.acquire, TASK)
+        assert old.sandbox_id == new.sandbox_id
+        await asyncio.to_thread(fleet.recycle, old)
+        assert not deletes and suspends == [old.sandbox_id]
+        assert fakes.processes.start_calls == int(reset is not None)
+        assert await asyncio.to_thread(new.is_alive)
+        assert (await asyncio.to_thread(fleet.acquire, TASK)).sandbox_id != new.sandbox_id
+    finally:
+        resume.set()
+        await asyncio.to_thread(fleet.close)
 
 
 async def test_fl13_reuse_limit_is_per_sandbox(fleet_api, lifecycle_rpc_spy):

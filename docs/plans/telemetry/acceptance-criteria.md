@@ -239,15 +239,16 @@ Conventions:
   pool.
 - 15.2: a recycle, `warm_pool` call or failed warm claim paused in an `await` while teardown runs
   deletes its actor when it resumes; after teardown no environment from the run is alive on
-  Substrate or tracked by the driver. Met by #276 for a cold `acquire` cancelled while its
-  `create()` is in flight (by its own `timeout_s` or by its caller): the driver owns the actor under
-  `WARM_POOL_RUN_ID`, so any run's reap deletes it, and if a reap ran since the acquire started,
-  starts its delete in a background task; `reap_async`, `close()` and `close_async()` join the
-  pending background deletes up to `background_delete_timeout_s` (`0`: no wait) without cancelling
-  any still running at the deadline, and the reap names those, and any joined delete that failed
-  since the last join (a fast `Unavailable`, say; `NotFound` counts as gone), in the
-  `InfrastructureError` it raises, while `close()` logs them. Before #276, an actor whose create
-  landed stayed alive and untracked (#273).
+  Substrate or tracked by the driver. This includes a fleet waiting for a recycle reset or
+  verification command (#390, `test_fl12_teardown_during_recycle_command`). Met by #276 for a cold
+  `acquire` cancelled while its `create()` is in flight (by its own `timeout_s` or by its caller):
+  the driver owns the actor under `WARM_POOL_RUN_ID`, so any run's reap deletes it, and if a reap
+  ran since the acquire started, starts its delete in a background task; `reap_async`, `close()` and
+  `close_async()` join the pending background deletes up to `background_delete_timeout_s` (`0`: no
+  wait) without cancelling any still running at the deadline, and the reap names those, and any
+  joined delete that failed since the last join (a fast `Unavailable`, say; `NotFound` counts as
+  gone), in the `InfrastructureError` it raises, while `close()` logs them. Before #276, an actor
+  whose create landed stayed alive and untracked (#273).
 - 15.3: overlapping `warm_pool(template, replicas=R)` calls create at most `R` warm actors in total
   for one pool key.
 - 15.4: `unwarm_pool`, and a `resize_pool` below what is pooled plus in flight, cancel the

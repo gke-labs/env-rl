@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import dataclasses
 import logging
 import math
@@ -26,8 +27,8 @@ import time
 import uuid
 import weakref
 import zlib
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from typing import Any
 
 import grpc
@@ -418,6 +419,9 @@ class SubstrateBackendDriver(BackendDriver):
         # (_may_pool).
         self._teardowns = 0
         self._reaping = 0
+        self._release_claim: contextvars.ContextVar[tuple[str, int, int] | None] = (
+            contextvars.ContextVar("release_claim", default=None)
+        )
         # Whether close() or close_async() is running. A delete of an unpooled
         # actor, or a reap, that close cancels then starts a background delete
         # per actor, which close joins: no reap follows to delete the actor.
@@ -2938,6 +2942,23 @@ class SubstrateBackendDriver(BackendDriver):
             )
         )
 
+    @contextmanager
+    def _handle_release(self, instance_id: str, count: int) -> Iterator[bool]:
+        """Bind the claim and teardown generation before the first guest command.
+
+        A sync waiter can be interrupted while LoopRunner finishes pooling.
+        A retry belongs to the old claim, even if the actor id is unchanged.
+        """
+        with self._lock:
+            instance = self._owned_actors.get(instance_id)
+            current = instance is not None and instance.recycle_count == count
+            generation = self._teardowns
+        token = self._release_claim.set((instance_id, count, generation))
+        try:
+            yield current
+        finally:
+            self._release_claim.reset(token)
+
     async def release_async(self, instance_id: str, recycle: bool = False) -> None:
         """Release actor: deletes environment, or suspends if recycling.
 
@@ -2973,9 +2994,18 @@ class SubstrateBackendDriver(BackendDriver):
 
     async def _release_internal(self, instance_id: str, recycle: bool) -> None:
         """Suspend into the warm pool or delete; raises when the delete fails."""
+        claim = self._release_claim.get()
         with self._lock:
-            instance = self._owned_actors.pop(instance_id, None)
             teardowns = self._teardowns
+            if claim is not None and claim[0] == instance_id:
+                # Recheck under the pop lock after the commands and the handoff
+                # to LoopRunner. Never delete or re-pool a later claim.
+                _, count, teardowns = claim
+                owned = self._owned_actors.get(instance_id)
+                if owned is None or owned.recycle_count != count:
+                    return
+                recycle = recycle and self._may_pool(teardowns)
+            instance = self._owned_actors.pop(instance_id, None)
             delete_seq = self._ttl_reap_seq
             if instance is not None:
                 self._inflight_releases += 1

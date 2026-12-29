@@ -26,6 +26,7 @@ from datetime import timedelta
 from typing import Any, NoReturn
 
 from .backend.base import BackendDriver
+from .backend.substrate import SubstrateBackendDriver
 from .config import FleetConfig
 from .errors import (
     CommandExecutionError,
@@ -1081,6 +1082,11 @@ class SandboxHandle:
             reason = "timed_out" if result.timed_out else f"exit_code={result.exit_code}"
             logger.warning("%s failed for %s (%s), deleting", name, self.sandbox_id, reason)
 
+    def _release_claim(self) -> AbstractContextManager[bool]:
+        if isinstance(self.backend, SubstrateBackendDriver):
+            return self.backend._handle_release(self.sandbox_id, self._recycle_count)
+        return nullcontext(True)
+
     def _release_sync(
         self, recycle: bool,
         phase: Callable[[SandboxHandle, Callable[[], bool]], AbstractContextManager[None]] | None = None,
@@ -1091,8 +1097,14 @@ class SandboxHandle:
         ok = False
         try:
             recycle = recycle and self._can_recycle
-            with phase(self, lambda: recycle) if phase else nullcontext():
+            with (
+                self._release_claim() as current,
+                phase(self, lambda: recycle) if current and phase else nullcontext(),
+            ):
                 try:
+                    if not current:
+                        ok = True
+                        return False
                     if recycle:
                         for name, cmd, timeout in self._recycle_commands():
                             with self._recycle_step(name):
@@ -1117,8 +1129,14 @@ class SandboxHandle:
         ok = False
         try:
             recycle = recycle and self._can_recycle
-            with phase(self, lambda: recycle) if phase else nullcontext():
+            with (
+                self._release_claim() as current,
+                phase(self, lambda: recycle) if current and phase else nullcontext(),
+            ):
                 try:
+                    if not current:
+                        ok = True
+                        return False
                     if recycle:
                         for name, cmd, timeout in self._recycle_commands():
                             with self._recycle_step(name):
