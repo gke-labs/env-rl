@@ -481,6 +481,56 @@ async def test_fl13_interrupted_release_cannot_touch_a_new_claim(
         await asyncio.to_thread(fleet.close)
 
 
+async def test_fl13_retry_racing_with_release_dispatch(fake_stack, monkeypatch):
+    # FL-118, FL-9: the earlier release reaches the driver after the retry
+    # checks ownership, but before it can pop the actor.
+    client, _ = fake_stack
+    fleet = SandboxFleet(FleetConfig(
+        endpoint=client.endpoint, max_running_per_pool=1, recycle_reset="reset"
+    ))
+    driver = fleet.backend
+    blocked, resume = threading.Event(), threading.Event()
+    try:
+        handle = await asyncio.to_thread(fleet.acquire, TASK)
+        sync = driver._sync
+        suspend = driver.client.suspend
+        runner = driver._get_loop_runner()
+        ready, pending = threading.Event(), []
+
+        async def hold(*args, **kwargs):
+            blocked.set()
+            await asyncio.to_thread(resume.wait, 5)
+            await suspend(*args, **kwargs)
+
+        async def delayed(coro):
+            await asyncio.to_thread(ready.wait, 5)
+            return await coro
+
+        def interrupt_then_dispatch(coro):
+            if not pending:
+                pending.append(runner.submit(delayed(coro)))
+                raise KeyboardInterrupt
+            ready.set()
+            assert blocked.wait(5)
+            return sync(coro)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(driver.client, "suspend", hold)
+            patch.setattr(driver, "_sync", interrupt_then_dispatch)
+            with pytest.raises(KeyboardInterrupt):
+                await asyncio.to_thread(fleet.recycle, handle)
+            assert await asyncio.to_thread(fleet.release_all) == 0
+            assert not handle._released and fleet.running_per_pool() == {"default": 1}
+            resume.set()
+            await asyncio.wait_for(asyncio.wrap_future(pending[0]), timeout=5)
+        assert await asyncio.to_thread(fleet.release_all) == 0
+        assert handle._released and not fleet.running_per_pool()
+        assert (await asyncio.to_thread(fleet.acquire, TASK)).sandbox_id == handle.sandbox_id
+    finally:
+        resume.set()
+        await asyncio.to_thread(fleet.close)
+
+
 async def test_fl13_reuse_limit_is_per_sandbox(fleet_api, lifecycle_rpc_spy):
     _, deletes = lifecycle_rpc_spy
     async with fleet_api(max_reuses=2) as (fleet, call):

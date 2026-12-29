@@ -26,7 +26,7 @@ from datetime import timedelta
 from typing import Any, NoReturn
 
 from .backend.base import BackendDriver
-from .backend.substrate import SubstrateBackendDriver
+from .backend.substrate import SubstrateBackendDriver, _ReleaseClaim
 from .config import FleetConfig
 from .errors import (
     CommandExecutionError,
@@ -1082,10 +1082,11 @@ class SandboxHandle:
             reason = "timed_out" if result.timed_out else f"exit_code={result.exit_code}"
             logger.warning("%s failed for %s (%s), deleting", name, self.sandbox_id, reason)
 
-    def _release_claim(self) -> AbstractContextManager[str]:
+    def _release_claim(self) -> AbstractContextManager[_ReleaseClaim]:
+        claim = _ReleaseClaim(self.sandbox_id, self._recycle_count)
         if isinstance(self.backend, SubstrateBackendDriver):
-            return self.backend._handle_release(self.sandbox_id, self._recycle_count)
-        return nullcontext("current")
+            return self.backend._handle_release(claim)
+        return nullcontext(claim)
 
     def _release_sync(
         self, recycle: bool,
@@ -1099,14 +1100,14 @@ class SandboxHandle:
             recycle = recycle and self._can_recycle
             with (
                 self._release_claim() as claim,
-                phase(self, lambda: recycle and claim == "current")
-                if phase and claim in ("current", "untracked") else nullcontext(),
+                phase(self, lambda: recycle and claim.state == "current")
+                if phase and claim.state in ("current", "untracked") else nullcontext(),
             ):
                 try:
-                    if claim in ("pending", "stale"):
-                        ok = claim == "stale"
+                    if claim.state in ("pending", "stale"):
+                        ok = claim.state == "stale"
                         return False
-                    recycle = recycle and claim == "current"
+                    recycle = recycle and claim.state == "current"
                     if recycle:
                         for name, cmd, timeout in self._recycle_commands():
                             with self._recycle_step(name):
@@ -1114,12 +1115,12 @@ class SandboxHandle:
                                 self._check_recycle_result(name, result)
                     recycle = recycle and self._can_recycle
                     self.backend.release(self.sandbox_id, recycle=recycle)
-                    ok = True
+                    ok = claim.state != "pending"
                 finally:
                     self.runtime.close()
         finally:
             self._end_release(ok)
-        return True
+        return ok and claim.state != "stale"
 
     async def _release_async(
         self, recycle: bool,
@@ -1133,14 +1134,14 @@ class SandboxHandle:
             recycle = recycle and self._can_recycle
             with (
                 self._release_claim() as claim,
-                phase(self, lambda: recycle and claim == "current")
-                if phase and claim in ("current", "untracked") else nullcontext(),
+                phase(self, lambda: recycle and claim.state == "current")
+                if phase and claim.state in ("current", "untracked") else nullcontext(),
             ):
                 try:
-                    if claim in ("pending", "stale"):
-                        ok = claim == "stale"
+                    if claim.state in ("pending", "stale"):
+                        ok = claim.state == "stale"
                         return False
-                    recycle = recycle and claim == "current"
+                    recycle = recycle and claim.state == "current"
                     if recycle:
                         for name, cmd, timeout in self._recycle_commands():
                             with self._recycle_step(name):
@@ -1151,7 +1152,7 @@ class SandboxHandle:
                         await self.backend.release_async(self.sandbox_id, recycle=recycle)
                     else:
                         self.backend.release(self.sandbox_id, recycle=recycle)
-                    ok = True
+                    ok = claim.state != "pending"
                 finally:
                     if hasattr(self.runtime, "close_async"):
                         await self.runtime.close_async()
@@ -1159,7 +1160,7 @@ class SandboxHandle:
                         self.runtime.close()
         finally:
             self._end_release(ok)
-        return True
+        return ok and claim.state != "stale"
 
     def release(self) -> None:
         """Release this sandbox back to the backend or terminate it.

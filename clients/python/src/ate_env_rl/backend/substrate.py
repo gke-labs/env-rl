@@ -29,7 +29,7 @@ import weakref
 import zlib
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from typing import Any
+from typing import Any, Literal
 
 import grpc
 
@@ -121,6 +121,16 @@ from .base import (
 )
 
 logger = logging.getLogger("ate_env_rl.backend.substrate")
+
+
+@dataclasses.dataclass
+class _ReleaseClaim:
+    """LoopRunner copies the context, sharing this attempt's final ownership check."""
+
+    instance_id: str
+    count: int
+    teardowns: int = 0
+    state: Literal["current", "untracked", "pending", "stale"] = "current"
 
 
 def _is_store_or_feature_error(
@@ -419,7 +429,7 @@ class SubstrateBackendDriver(BackendDriver):
         # (_may_pool).
         self._teardowns = 0
         self._reaping = 0
-        self._release_claim: contextvars.ContextVar[tuple[str, int, int] | None] = (
+        self._release_claim: contextvars.ContextVar[_ReleaseClaim | None] = (
             contextvars.ContextVar("release_claim", default=None)
         )
         # Whether close() or close_async() is running. A delete of an unpooled
@@ -2944,25 +2954,26 @@ class SubstrateBackendDriver(BackendDriver):
             )
         )
 
-    @contextmanager
-    def _handle_release(self, instance_id: str, count: int) -> Iterator[str]:
-        """Bind the claim and teardown generation before the first guest command.
+    def _check_release_claim(self, claim: _ReleaseClaim) -> None:
+        """Check ownership under self._lock before guest work and at the pop."""
+        instance = self._owned_actors.get(claim.instance_id)
+        if instance is not None:
+            claim.state = "current" if instance.recycle_count == claim.count else "stale"
+        elif claim.instance_id in self._inflight_releases:
+            count = self._inflight_releases[claim.instance_id]
+            claim.state = "pending" if count == claim.count else "stale"
+        else:
+            claim.state = "untracked"
 
-        A sync waiter can be interrupted while LoopRunner finishes pooling.
-        A retry belongs to the old claim, even if the actor id is unchanged.
-        """
+    @contextmanager
+    def _handle_release(self, claim: _ReleaseClaim) -> Iterator[_ReleaseClaim]:
+        """Bind the claim and teardown generation before the first guest command."""
         with self._lock:
-            instance = self._owned_actors.get(instance_id)
-            if instance is not None:
-                state = "current" if instance.recycle_count == count else "stale"
-            elif instance_id in self._inflight_releases:
-                state = "pending" if self._inflight_releases[instance_id] == count else "stale"
-            else:
-                state = "untracked"
-            generation = self._teardowns
-        token = self._release_claim.set((instance_id, count, generation))
+            self._check_release_claim(claim)
+            claim.teardowns = self._teardowns
+        token = self._release_claim.set(claim)
         try:
-            yield state
+            yield claim
         finally:
             self._release_claim.reset(token)
 
@@ -3004,16 +3015,13 @@ class SubstrateBackendDriver(BackendDriver):
         claim = self._release_claim.get()
         with self._lock:
             teardowns = self._teardowns
-            if claim is not None and claim[0] == instance_id:
-                # Recheck under the pop lock after the commands and the handoff
-                # to LoopRunner. Never delete or re-pool a later claim.
-                _, count, teardowns = claim
-                owned = self._owned_actors.get(instance_id)
-                if owned is None:
-                    if instance_id in self._inflight_releases:
-                        return
-                elif owned.recycle_count != count:
+            if claim is not None and claim.instance_id == instance_id:
+                # An interrupted sync release can start after its retry checks
+                # ownership. Tell the retry to keep the slot while it runs.
+                self._check_release_claim(claim)
+                if claim.state in ("pending", "stale"):
                     return
+                teardowns = claim.teardowns
                 recycle = recycle and self._may_pool(teardowns)
             instance = self._owned_actors.pop(instance_id, None)
             delete_seq = self._ttl_reap_seq
