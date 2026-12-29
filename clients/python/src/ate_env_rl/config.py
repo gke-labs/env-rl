@@ -126,6 +126,20 @@ class ValidationError(ValueError):
     """Configuration validation error."""
 
 
+def _recycle_value_repr(value: object) -> str:
+    """Keep a rejected value's repr from masking the validation error."""
+    # 256 bits fit in 78 decimal digits. Avoid converting larger integers
+    # even when Python's decimal digit limit is disabled.
+    if isinstance(value, int) and int.bit_length(value) > 256:
+        return "<large integer>"
+    try:
+        # A custom repr can return a str subclass with its own formatting.
+        text = str.__str__(repr(value))
+    except Exception:
+        return "<unprintable>"
+    return text if len(text) <= 80 else text[:77] + "..."
+
+
 def validate_time_to_live_s(value: Any, *, allow_none: bool = True) -> float | None:
     """Validate an environment time to live in seconds against [MIN_TIME_TO_LIVE_S, MAX_TIME_TO_LIVE_S]."""
     if value is None:
@@ -639,13 +653,13 @@ class FleetConfig:
                 or not WARM_MIN_PROBE_TIMEOUT_S <= timeout <= WARM_MAX_PROBE_TIMEOUT_S):
             raise ValidationError(
                 f"recycle_timeout_s must be a number between {WARM_MIN_PROBE_TIMEOUT_S:g} and "
-                f"{WARM_MAX_PROBE_TIMEOUT_S} seconds, got {timeout!r}"
+                f"{WARM_MAX_PROBE_TIMEOUT_S} seconds, got {_recycle_value_repr(timeout)}"
             )
         object.__setattr__(self, "recycle_timeout_s", float(timeout))
         if self.max_reuses is not None and (
             not isinstance(self.max_reuses, int) or isinstance(self.max_reuses, bool) or self.max_reuses < 1
         ):
-            raise ValidationError(f"max_reuses must be an integer >= 1, got {self.max_reuses!r}")
+            raise ValidationError(f"max_reuses must be an integer >= 1, got {_recycle_value_repr(self.max_reuses)}")
 
         if self.connections is not None and (
             not isinstance(self.connections, int) or isinstance(self.connections, bool) or self.connections < 1

@@ -691,6 +691,23 @@ def test_fl11_fl13_invalid_recycle_settings(field, bad):
         assert str(WARM_MAX_PROBE_TIMEOUT_S) in str(error.value)
 
 
+@pytest.mark.parametrize("field", ["recycle_timeout_s", "max_reuses"])
+def test_fl11_fl13_rejected_recycle_value_repr(field):
+    class BrokenRepr:
+        def __repr__(self):
+            raise RuntimeError("cannot format value")
+
+    huge = 10**4500 if field == "recycle_timeout_s" else -(10**4500)
+    for bad, expected in (
+        (huge, "<large integer>"),
+        (BrokenRepr(), "<unprintable>"),
+        ("x" * 500, "'" + "x" * 76 + "..."),
+    ):
+        with pytest.raises(ValidationError, match=field) as error:
+            FleetConfig(**{field: bad})
+        assert str(error.value).endswith(f"got {expected}")
+
+
 def test_fl11_recycle_commands_survive_config_round_trip():
     argv = ["cleanup", "--force"]
     config = FleetConfig(recycle_reset=argv, recycle_verify="check")
