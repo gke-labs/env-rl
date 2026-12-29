@@ -43,6 +43,10 @@
     "go": "DeleteSnapshot",
     "python": "delete_snapshot"
   },
+  "SetSnapshotTimeToLive": {
+    "go": "SetSnapshotTimeToLive",
+    "python": "set_snapshot_time_to_live"
+  },
   "SetEnvironmentEgressPolicy": {
     "go": "SetEgressPolicy",
     "python": "set_egress_policy"

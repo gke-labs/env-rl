@@ -7,6 +7,30 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `ate-env-api`, `ate-env`, `clients/go`, `clients/python`: added snapshot labels, snapshot time to
+  live, `SetSnapshotTimeToLive`, the `snapshot_policy` feature flag, and the
+  `-max-snapshots-per-atespace` soft quota (`SN-9`, `SN-10`, `SN-11`, `SN-17`, Ref #13). Under
+  `--environment-store=configmaps`, `GetServerInfo` lists `snapshot_policy`,
+  `CreateSnapshot` accepts `time_to_live` and immutable `labels` (same `EM-4` limits as
+  `CreateEnvironment`), `ListSnapshots` accepts `label_selector` (paging matching snapshot IDs from
+  the informer in ascending order with zero Kubernetes API calls), `ForkEnvironment` accepts
+  `snapshot_time_to_live` with `id` and `snapshot_id` (rejected even when zero with
+  `source_snapshot` or an empty `snapshot_id`), and `SetSnapshotTimeToLive` sets or clears a
+  snapshot's deadline (refusing golden, non-`TAG_SCOPE_ATESPACE`, and deleting or failed snapshots
+  with `FailedPrecondition`). `internal/snapstore` stores `labels` and `expire_time` in
+  `ate-snap.<atespace>.<id>` with `ate-env.dev/snapshot-deadline` (`true` or `failed`, omitted when
+  unset) using only `envstore.Verbs`. `SweepSnapshots` re-reads expired active records from the API
+  server (`EM-F`) and transitions them into borrower-safe deferred deletion, capped at half the
+  remaining sweep deadline when due-deleting records exist, and marks both
+  `ate-env.dev/snapshot-state=failed` and `ate-env.dev/snapshot-deadline=failed` after 5 counted
+  refusals. `-max-snapshots-per-atespace` (default 0, unlimited; rendered by
+  `ate-env manifest --max-snapshots-per-atespace`) works with or without the store and caps
+  non-golden tags per atespace before suspending or tagging (`ResourceExhausted`;
+  `ForkEnvironment` with `source_snapshot` is not blocked). The Go SDK adds
+  `Client.SetSnapshotTimeToLive`, the Python low-level SDK adds
+  `Client.set_snapshot_time_to_live` and the new keyword arguments on `Client` and `Env`, and the
+  CLI adds `ate-env snapshot create --ttl`/`--label`, `ate-env snapshot list --label-selector`,
+  `ate-env snapshot ttl <id> <duration>`, and `ate-env fork --snapshot-ttl`.
 - `ate-env-api`: added `internal/snapstore`, borrower-safe deferred snapshot deletion, and
   automatic garbage collection of ephemeral `fork-*` tags under `--environment-store=configmaps`
   (`SN-7`, `SN-8`, `SN-16`, Ref #13). Snapshot records live in `ate-snap.<atespace>.<id>`

@@ -406,7 +406,7 @@ class SetEnvironmentTimeToLiveResponse(_message.Message):
     def __init__(self, environment: _Optional[_Union[Environment, _Mapping]] = ...) -> None: ...
 
 class ForkEnvironmentRequest(_message.Message):
-    __slots__ = ("id", "atespace", "count", "ids", "id_prefix", "worker_selector", "source_snapshot", "snapshot_id")
+    __slots__ = ("id", "atespace", "count", "ids", "id_prefix", "worker_selector", "source_snapshot", "snapshot_id", "snapshot_time_to_live")
     class WorkerSelectorEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -422,6 +422,7 @@ class ForkEnvironmentRequest(_message.Message):
     WORKER_SELECTOR_FIELD_NUMBER: _ClassVar[int]
     SOURCE_SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
     SNAPSHOT_ID_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_TIME_TO_LIVE_FIELD_NUMBER: _ClassVar[int]
     id: str
     atespace: str
     count: int
@@ -430,7 +431,8 @@ class ForkEnvironmentRequest(_message.Message):
     worker_selector: _containers.ScalarMap[str, str]
     source_snapshot: str
     snapshot_id: str
-    def __init__(self, id: _Optional[str] = ..., atespace: _Optional[str] = ..., count: _Optional[int] = ..., ids: _Optional[_Iterable[str]] = ..., id_prefix: _Optional[str] = ..., worker_selector: _Optional[_Mapping[str, str]] = ..., source_snapshot: _Optional[str] = ..., snapshot_id: _Optional[str] = ...) -> None: ...
+    snapshot_time_to_live: _duration_pb2.Duration
+    def __init__(self, id: _Optional[str] = ..., atespace: _Optional[str] = ..., count: _Optional[int] = ..., ids: _Optional[_Iterable[str]] = ..., id_prefix: _Optional[str] = ..., worker_selector: _Optional[_Mapping[str, str]] = ..., source_snapshot: _Optional[str] = ..., snapshot_id: _Optional[str] = ..., snapshot_time_to_live: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class ForkEnvironmentResponse(_message.Message):
     __slots__ = ("environments", "source_tag")
@@ -441,14 +443,25 @@ class ForkEnvironmentResponse(_message.Message):
     def __init__(self, environments: _Optional[_Iterable[_Union[Environment, _Mapping]]] = ..., source_tag: _Optional[str] = ...) -> None: ...
 
 class CreateSnapshotRequest(_message.Message):
-    __slots__ = ("id", "atespace", "source_environment_id")
+    __slots__ = ("id", "atespace", "source_environment_id", "time_to_live", "labels")
+    class LabelsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
     ID_FIELD_NUMBER: _ClassVar[int]
     ATESPACE_FIELD_NUMBER: _ClassVar[int]
     SOURCE_ENVIRONMENT_ID_FIELD_NUMBER: _ClassVar[int]
+    TIME_TO_LIVE_FIELD_NUMBER: _ClassVar[int]
+    LABELS_FIELD_NUMBER: _ClassVar[int]
     id: str
     atespace: str
     source_environment_id: str
-    def __init__(self, id: _Optional[str] = ..., atespace: _Optional[str] = ..., source_environment_id: _Optional[str] = ...) -> None: ...
+    time_to_live: _duration_pb2.Duration
+    labels: _containers.ScalarMap[str, str]
+    def __init__(self, id: _Optional[str] = ..., atespace: _Optional[str] = ..., source_environment_id: _Optional[str] = ..., time_to_live: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., labels: _Optional[_Mapping[str, str]] = ...) -> None: ...
 
 class CreateSnapshotResponse(_message.Message):
     __slots__ = ("snapshot",)
@@ -471,16 +484,25 @@ class GetSnapshotResponse(_message.Message):
     def __init__(self, snapshot: _Optional[_Union[Snapshot, _Mapping]] = ...) -> None: ...
 
 class ListSnapshotsRequest(_message.Message):
-    __slots__ = ("atespace", "page_size", "page_token", "include_internal")
+    __slots__ = ("atespace", "page_size", "page_token", "include_internal", "label_selector")
+    class LabelSelectorEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
     ATESPACE_FIELD_NUMBER: _ClassVar[int]
     PAGE_SIZE_FIELD_NUMBER: _ClassVar[int]
     PAGE_TOKEN_FIELD_NUMBER: _ClassVar[int]
     INCLUDE_INTERNAL_FIELD_NUMBER: _ClassVar[int]
+    LABEL_SELECTOR_FIELD_NUMBER: _ClassVar[int]
     atespace: str
     page_size: int
     page_token: str
     include_internal: bool
-    def __init__(self, atespace: _Optional[str] = ..., page_size: _Optional[int] = ..., page_token: _Optional[str] = ..., include_internal: _Optional[bool] = ...) -> None: ...
+    label_selector: _containers.ScalarMap[str, str]
+    def __init__(self, atespace: _Optional[str] = ..., page_size: _Optional[int] = ..., page_token: _Optional[str] = ..., include_internal: _Optional[bool] = ..., label_selector: _Optional[_Mapping[str, str]] = ...) -> None: ...
 
 class ListSnapshotsResponse(_message.Message):
     __slots__ = ("snapshots", "next_page_token")
@@ -503,6 +525,22 @@ class DeleteSnapshotRequest(_message.Message):
 class DeleteSnapshotResponse(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
+
+class SetSnapshotTimeToLiveRequest(_message.Message):
+    __slots__ = ("id", "atespace", "time_to_live")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    ATESPACE_FIELD_NUMBER: _ClassVar[int]
+    TIME_TO_LIVE_FIELD_NUMBER: _ClassVar[int]
+    id: str
+    atespace: str
+    time_to_live: _duration_pb2.Duration
+    def __init__(self, id: _Optional[str] = ..., atespace: _Optional[str] = ..., time_to_live: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+
+class SetSnapshotTimeToLiveResponse(_message.Message):
+    __slots__ = ("snapshot",)
+    SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
+    snapshot: Snapshot
+    def __init__(self, snapshot: _Optional[_Union[Snapshot, _Mapping]] = ...) -> None: ...
 
 class SetEnvironmentEgressPolicyRequest(_message.Message):
     __slots__ = ("id", "atespace", "egress_policy", "wait_for_enforcement")

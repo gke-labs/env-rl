@@ -38,6 +38,7 @@ import (
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	"github.com/spf13/cobra"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func envOr(key, fallback string) string {
@@ -519,6 +520,7 @@ func newForkCommand() *cobra.Command {
 		prefix       string
 		fromSnapshot string
 		snapshotID   string
+		snapshotTTL  time.Duration
 		asJSON       bool
 		auth         authFlags
 	)
@@ -537,6 +539,7 @@ func newForkCommand() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			fromSnapshotSet := cmd.Flags().Changed("from-snapshot")
 			snapshotIDSet := cmd.Flags().Changed("snapshot-id")
+			snapshotTTLSet := cmd.Flags().Changed("snapshot-ttl")
 			var sourceID string
 			if fromSnapshotSet {
 				if len(args) > 0 {
@@ -544,6 +547,9 @@ func newForkCommand() *cobra.Command {
 				}
 				if snapshotIDSet {
 					return errors.New("--from-snapshot and --snapshot-id cannot be used together")
+				}
+				if snapshotTTLSet {
+					return errors.New("--from-snapshot and --snapshot-ttl cannot be used together")
 				}
 				if fromSnapshot == "" {
 					return errors.New("--from-snapshot must not be empty")
@@ -558,6 +564,14 @@ func newForkCommand() *cobra.Command {
 			if snapshotIDSet && snapshotID == "" {
 				return errors.New("--snapshot-id must not be empty")
 			}
+			if snapshotTTLSet {
+				if !snapshotIDSet {
+					return errors.New("--snapshot-ttl requires --snapshot-id")
+				}
+				if snapshotTTL < 0 {
+					return fmt.Errorf("--snapshot-ttl must not be negative, got %s", snapshotTTL)
+				}
+			}
 
 			client, err := auth.newClient(cmd, endpoint)
 			if err != nil {
@@ -565,14 +579,18 @@ func newForkCommand() *cobra.Command {
 			}
 			defer client.Close()
 
-			res, err := client.ForkWithSnapshot(cmd.Context(), &ateenvv1alpha.ForkEnvironmentRequest{
+			req := &ateenvv1alpha.ForkEnvironmentRequest{
 				Id:             sourceID,
 				Atespace:       atespace,
 				Count:          count,
 				IdPrefix:       prefix,
 				SourceSnapshot: fromSnapshot,
 				SnapshotId:     snapshotID,
-			})
+			}
+			if snapshotTTL > 0 {
+				req.SnapshotTimeToLive = durationpb.New(snapshotTTL)
+			}
+			res, err := client.ForkWithSnapshot(cmd.Context(), req)
 			if err != nil {
 				return err
 			}
@@ -606,6 +624,7 @@ func newForkCommand() *cobra.Command {
 	cmd.Flags().StringVar(&prefix, "prefix", "", "name the copies <prefix>-<i> (defaults to <id>-<6 random hex digits>, or <source-snapshot>-<6 random hex digits> with --from-snapshot; the server cuts the base to 50 characters and trims trailing -)")
 	cmd.Flags().StringVar(&fromSnapshot, "from-snapshot", "", "snapshot ID in the same atespace to fork from (cannot be used with <id> or --snapshot-id)")
 	cmd.Flags().StringVar(&snapshotID, "snapshot-id", "", "save the tag created from <id> as a named snapshot (cannot be used with --from-snapshot)")
+	cmd.Flags().DurationVar(&snapshotTTL, "snapshot-ttl", 0, "lifetime for the snapshot saved by --snapshot-id as a Go duration (requires --snapshot-id; cannot be used with --from-snapshot; 0 sets no deadline; positive values require snapshot_policy)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print one JSON object with the fields ids and source_tag")
 	auth.register(cmd, false)
 	return cmd

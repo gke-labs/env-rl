@@ -91,7 +91,7 @@ A Go client's spans take the place of the `ate_env_client.*` ones, named
 `<TraceServiceName>.<operation>` (`create_environment`, `get_environment`,
 `list_environments`, `suspend_environment`, `delete_environment`,
 `set_environment_time_to_live`, `fork_environment`, `create_snapshot`, `get_snapshot`,
-`list_snapshots`, `delete_snapshot`, `set_environment_egress_policy`,
+`list_snapshots`, `delete_snapshot`, `set_snapshot_time_to_live`, `set_environment_egress_policy`,
 `get_environment_egress_policy`, `check_environment_egress`, `probe_environment`, `get_server_info`, `get_image_status`,
 `ensure_image_template`, `list_placement_domains`, `warm_image`, `check_image_pull`, `mint_port_capability`, `start_process`, `exec`, `attach` (Go-only), `read_file`, `write_file`), as children
 of whatever span the caller's context carries.
@@ -130,7 +130,7 @@ environment and guest calls, with `ate.actor.uid`, `ate.actor.version`,
 `ate.template.name` and `ate.template.atespace` once `CreateEnvironment`,
 `GetEnvironment`, `ProbeEnvironment`, or `CreateSnapshot` has the actor (for `CreateEnvironment`
 with `source_snapshot`, `ate.template.*` is stamped only after the snapshot resolves);
-`ate.atespace` on `ListEnvironments`, `GetSnapshot`, `ListSnapshots`, and `DeleteSnapshot`;
+`ate.atespace` on `ListEnvironments`, `GetSnapshot`, `ListSnapshots`, `DeleteSnapshot`, and `SetSnapshotTimeToLive`;
 `ate.atespace` (plus `ate.template.name` and `ate.template.atespace` once resolved, with no
 `ate.actor.name`) on `ForkEnvironment` with `source_snapshot`; and
 `ate.atespace`, `ate.template.name` and `ate.template.atespace` on the image,
