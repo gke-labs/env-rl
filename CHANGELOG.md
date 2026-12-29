@@ -7,6 +7,10 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `clients/python`: both fleets can run `FleetConfig.recycle_reset` and `recycle_verify` in the
+  guest before pooling a sandbox. A failed command or a timeout (`recycle_timeout_s` per command)
+  retires the sandbox. Set `max_reuses` to retire it on a specific recycle. With no configuration,
+  recycling runs no command and has no limit (FL-10 to FL-13, Ref #9).
 - `swebench-loader`: added `-snapshot-after-setup` (and `Snapshotter` on `EnvBackend`) for the step
   loop on `-backend substrate -access ate-env-api`. The first fresh rollout of each instance, image,
   trajectory, and rendered `Trajectory.Setup` digest runs `Setup`, calls `CreateSnapshot` (bounded

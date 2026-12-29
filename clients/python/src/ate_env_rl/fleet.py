@@ -26,8 +26,9 @@ import signal
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Any
 
 import grpc
@@ -1417,6 +1418,8 @@ class SandboxFleet:
                 runtime=runtime,
                 data_plane=data_plane,
                 default_timeout_s=self.config.step_timeout_s,
+                _fleet_config=self.config,
+                _recycle_count=raw_inst.recycle_count,
                 tracer=self._tracer,
                 claim_source=claim_source,
                 _on_release=_on_release,
@@ -1490,14 +1493,14 @@ class SandboxFleet:
         A handle that is released already, or being released, records no
         phase and no trace event.
         """
-        if h._release_started():
-            return False
-        # Delete instead of pooling after a policy change (FL-28) or sandbox-loss error (FL-58).
-        recycle = recycle and h._can_recycle
+        return h._release_sync(recycle=recycle, phase=self._release_phase)
+
+    @contextmanager
+    def _release_phase(self, h: SandboxHandle, recycle: bool) -> Iterator[None]:
+        """Both fleets record the action chosen after the recycle checks."""
         phase, event = ("recycle", "suspend") if recycle else ("release", "delete")
         with self._obs.phase(phase, backend=self.backend_label, family=repo_family(h.task)):
-            if not h._release_sync(recycle=recycle):
-                return False
+            yield
             if self.backend_label == "mock" and is_trace_mode():
                 record_trace_event(
                     event,
@@ -1508,7 +1511,6 @@ class SandboxFleet:
                     instance=h.task.id if h.task else None,
                     image=h.task.image if h.task else None,
                 )
-        return True
 
     def teardown(self, verify: bool = False) -> TeardownReport | None:
         """Teardown all resources provisioned by this fleet's run_id.

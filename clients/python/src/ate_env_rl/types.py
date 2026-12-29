@@ -1110,6 +1110,9 @@ class RawSandboxInstance:
     # Substrate driver's acquire sets it to the key it computed before its
     # RPC, so a change during the RPC does not move the sandbox either.
     egress_policy_key: EgressPolicy | None = field(init=False, repr=False, compare=False)
+    # Completed trips back to the pool for this sandbox. A warm-up does
+    # not count. Pooling drivers carry the count across claims (FL-13).
+    recycle_count: int = 0
 
     def __post_init__(self) -> None:
         self.egress_policy_key = _egress_policy_key(self.egress_policy)

@@ -18,13 +18,14 @@ import asyncio
 import logging
 import threading
 import time
-from collections.abc import Sequence
-from contextlib import nullcontext
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, NoReturn
 
 from .backend.base import BackendDriver
+from .config import FleetConfig
 from .errors import (
     CommandExecutionError,
     CommandTimeoutError,
@@ -150,6 +151,10 @@ class SandboxHandle:
     # string match also counts an agent's own test run as grading.
     DEFAULT_GRADE_COMMAND_MARKERS: tuple[str, ...] = ()
 
+    _fleet_config: FleetConfig | None = field(default=None, repr=False, compare=False)
+    _recycle_count: int = field(default=0, repr=False, compare=False)
+    _reset_failed: bool = field(default=False, init=False, repr=False, compare=False)
+
     @classmethod
     def _is_grade_command(cls, command: str | list[str]) -> bool:
         parts = [command] if isinstance(command, str) else [str(c) for c in command]
@@ -167,7 +172,10 @@ class SandboxHandle:
 
     @property
     def _can_recycle(self) -> bool:
-        return not self._egress_policy_changed and not self._sandbox_lost
+        if self._egress_policy_changed or self._sandbox_lost or self._reset_failed:
+            return False
+        limit = self._fleet_config.max_reuses if self._fleet_config else None
+        return limit is None or self._recycle_count + 1 < limit
 
     def _span_ids(self) -> dict[str, Any]:
         return {
@@ -1037,35 +1045,81 @@ class SandboxHandle:
         with self._release_lock:
             return self._released or self._releasing
 
-    def _release_sync(self, recycle: bool) -> bool:
+    def _recycle_commands(self) -> Iterator[tuple[str, str | list[str], float]]:
+        config = self._fleet_config
+        if config is None:
+            return
+        for name in ("recycle_reset", "recycle_verify"):
+            if not self._can_recycle:
+                return
+            cmd = getattr(config, name)
+            if cmd is not None:
+                yield name, cmd, config.recycle_timeout_s
+
+    @contextmanager
+    def _recycle_step(self, name: str) -> Iterator[None]:
+        # A cancellation propagates. A retry must delete the sandbox even
+        # if the command was still running when the caller cancelled.
+        self._reset_failed = True
+        # As with a readiness probe, an internal command must not count
+        # as the first command of an episode.
+        token = in_handle_span.set(True)
+        try:
+            yield
+        except Exception as exc:
+            logger.warning("%s raised %s for %s, deleting", name, type(exc).__name__, self.sandbox_id)
+        else:
+            if self._reset_failed:
+                logger.warning("%s failed for %s, deleting", name, self.sandbox_id)
+        finally:
+            in_handle_span.reset(token)
+
+    def _release_sync(
+        self, recycle: bool,
+        phase: Callable[[SandboxHandle, bool], AbstractContextManager[None]] | None = None,
+    ) -> bool:
         """Release or recycle once; returns whether this call did it."""
         if not self._begin_release():
             return False
-        recycle = recycle and self._can_recycle
         ok = False
         try:
             try:
-                self.backend.release(self.sandbox_id, recycle=recycle)
-                ok = True
+                if recycle:
+                    for name, cmd, timeout in self._recycle_commands():
+                        with self._recycle_step(name):
+                            self._reset_failed = not self.runtime.exec(cmd, timeout_s=timeout).ok
+                recycle = recycle and self._can_recycle
+                with phase(self, recycle) if phase else nullcontext():
+                    self.backend.release(self.sandbox_id, recycle=recycle)
+                    ok = True
             finally:
                 self.runtime.close()
         finally:
             self._end_release(ok)
         return True
 
-    async def _release_async(self, recycle: bool) -> bool:
+    async def _release_async(
+        self, recycle: bool,
+        phase: Callable[[SandboxHandle, bool], AbstractContextManager[None]] | None = None,
+    ) -> bool:
         """Release or recycle once; returns whether this call did it."""
         if not self._begin_release():
             return False
-        recycle = recycle and self._can_recycle
         ok = False
         try:
             try:
-                if hasattr(self.backend, "release_async"):
-                    await self.backend.release_async(self.sandbox_id, recycle=recycle)
-                else:
-                    self.backend.release(self.sandbox_id, recycle=recycle)
-                ok = True
+                if recycle:
+                    for name, cmd, timeout in self._recycle_commands():
+                        with self._recycle_step(name):
+                            result = await self.runtime.exec_async(cmd, timeout_s=timeout)
+                            self._reset_failed = not result.ok
+                recycle = recycle and self._can_recycle
+                with phase(self, recycle) if phase else nullcontext():
+                    if hasattr(self.backend, "release_async"):
+                        await self.backend.release_async(self.sandbox_id, recycle=recycle)
+                    else:
+                        self.backend.release(self.sandbox_id, recycle=recycle)
+                    ok = True
             finally:
                 if hasattr(self.runtime, "close_async"):
                     await self.runtime.close_async()
@@ -1092,9 +1146,9 @@ class SandboxHandle:
     def recycle(self) -> None:
         """Return sandbox to warm pool.
 
-        Note: This suspends the actor and places it back in the pool without
-        resetting filesystem or process state. The next claim will receive
-        the actor in the state left by the previous workload.
+        By default the next claim receives the previous workload's state.
+        With a fleet reset or verification command, only success returns the
+        sandbox to the pool. The max_reuses-th recycle deletes it (FL-10 to FL-13).
 
         The pool is the one of the policy the sandbox was created with
         (FL-27). After ``set_egress_policy`` on this handle (FL-28),
@@ -1107,10 +1161,10 @@ class SandboxHandle:
         ``check_egress`` an environment ``NotFoundError`` or loss transport
         ``RpcError``. The lost-sandbox flag is sticky for the lifetime of the
         handle: a later successful call or a later ``is_alive`` returning True
-        does not clear it. Command timeouts, cancellations, missing guest
-        files, ``CommandStartError``, and ``SandboxProtocolError`` still pool,
-        so callers that want to discard a sandbox after those outcomes should
-        call ``release()``.
+        does not clear it. During an episode, command timeouts, cancellations,
+        missing guest files, ``CommandStartError``, and ``SandboxProtocolError``
+        still allow pooling. Call ``release()`` to discard the sandbox after
+        those outcomes. A failed or interrupted recycle command prevents pooling.
 
         Runs once per handle, as ``release`` does.
         """
@@ -1119,9 +1173,9 @@ class SandboxHandle:
     async def recycle_async(self) -> None:
         """Asynchronously return sandbox to warm pool.
 
-        Note: This suspends the actor and places it back in the pool without
-        resetting filesystem or process state. The next claim will receive
-        the actor in the state left by the previous workload.
+        By default the next claim receives the previous workload's state.
+        With a fleet reset or verification command, only success returns the
+        sandbox to the pool. The max_reuses-th recycle deletes it (FL-10 to FL-13).
 
         The pool is the one of the policy the sandbox was created with
         (FL-27). After ``set_egress_policy`` on this handle (FL-28),
@@ -1134,10 +1188,10 @@ class SandboxHandle:
         ``check_egress`` an environment ``NotFoundError`` or loss transport
         ``RpcError``. The lost-sandbox flag is sticky for the lifetime of the
         handle: a later successful call or a later ``is_alive`` returning True
-        does not clear it. Command timeouts, cancellations, missing guest
-        files, ``CommandStartError``, and ``SandboxProtocolError`` still pool,
-        so callers that want to discard a sandbox after those outcomes should
-        call ``release()``.
+        does not clear it. During an episode, command timeouts, cancellations,
+        missing guest files, ``CommandStartError``, and ``SandboxProtocolError``
+        still allow pooling. Call ``release()`` to discard the sandbox after
+        those outcomes. A failed or interrupted recycle command prevents pooling.
 
         Runs once per handle, as ``release`` does.
         """

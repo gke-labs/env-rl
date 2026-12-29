@@ -413,6 +413,12 @@ class FleetConfig:
     # Warm creates in flight at once across all images (FL-16); None leaves
     # each warm_pool call's own limit alone.
     warm_create_budget: int | None = None
+    # Optional guest commands run in order before returning a sandbox to
+    # the pool. A failed command or the max_reuses-th recycle retires it.
+    recycle_reset: str | list[str] | None = None
+    recycle_verify: str | list[str] | None = None
+    recycle_timeout_s: float = 120.0
+    max_reuses: int | None = None
     # gRPC connections to ate-env-api. Each HTTP/2 connection carries a
     # bounded number of concurrent calls (the server's MaxConcurrentStreams,
     # 250 on a Go server without an HTTP/2 config), and a Service spreads
@@ -616,6 +622,27 @@ class FleetConfig:
             or self.warm_create_budget < 1
         ):
             raise ValidationError(f"warm_create_budget must be >= 1, got {self.warm_create_budget}")
+
+        for name in ("recycle_reset", "recycle_verify"):
+            cmd = getattr(self, name)
+            if cmd is None or (isinstance(cmd, str) and cmd.strip()):
+                continue
+            if (isinstance(cmd, list) and cmd and all(isinstance(s, str) for s in cmd)
+                    and cmd[0].strip()):
+                object.__setattr__(self, name, list(cmd))
+                continue
+            raise ValidationError(f"{name} must be a non-empty shell command or argv list")
+
+        # StartProcess encodes its deadline through a timedelta (whole microseconds).
+        timeout = self.recycle_timeout_s
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not WARM_MIN_PROBE_TIMEOUT_S <= timeout <= WARM_MAX_PROBE_TIMEOUT_S):
+            raise ValidationError("recycle_timeout_s must fit a positive protobuf Duration in microseconds")
+        object.__setattr__(self, "recycle_timeout_s", float(timeout))
+        if self.max_reuses is not None and (
+            not isinstance(self.max_reuses, int) or isinstance(self.max_reuses, bool) or self.max_reuses < 1
+        ):
+            raise ValidationError("max_reuses must be an integer >= 1")
 
         if self.connections is not None and (
             not isinstance(self.connections, int) or isinstance(self.connections, bool) or self.connections < 1

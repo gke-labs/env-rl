@@ -1645,6 +1645,10 @@ class SubstrateBackendDriver(BackendDriver):
                         run_reaped = True
                         self._own_for_any_reap(actor_id, instance)
                     else:
+                        # Keep the count with the actor across claims (FL-13).
+                        previous = self._owned_actors.get(actor_id)
+                        if previous is not None:
+                            instance.recycle_count = previous.recycle_count
                         self._owned_actors[actor_id] = instance
                     if not reaped_since and self._time_to_live_s is not None:
                         owner_run = (
@@ -2996,6 +3000,7 @@ class SubstrateBackendDriver(BackendDriver):
                         if pooled:
                             if self._time_to_live_s is not None:
                                 self._ttl.set_state_nowait(instance_id, "pooled")
+                            instance.recycle_count += 1
                             self._warm_paused_pool.setdefault(pool_key, []).append(instance_id)
                             self._owned_actors[instance_id] = instance
                     if pooled:

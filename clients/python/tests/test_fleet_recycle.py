@@ -1,0 +1,243 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The recycle contract of both Python fleets (FL-10 to FL-13)."""
+
+import asyncio
+from contextlib import asynccontextmanager
+
+import grpc
+import pytest
+
+from ate_env_rl import FleetConfig, SandboxFleet
+from ate_env_rl.async_fleet import AsyncSandboxFleet
+from ate_env_rl.config import ValidationError
+from ate_env_rl.types import EgressPolicy, Task
+
+from .fakes import FakeProc
+
+IMG = "docker.io/library/python@sha256:" + "c" * 64
+TASK = Task(id="episode", image=IMG)
+
+
+@pytest.fixture(params=["sync", "async"])
+def fleet_api(request, fake_stack):
+    """Run sync calls off the loop that serves the fake guest."""
+    client, _ = fake_stack
+
+    @asynccontextmanager
+    async def open_fleet(**options):
+        config = FleetConfig(endpoint=client.endpoint, **options)
+        if request.param == "async":
+            async with AsyncSandboxFleet(config) as fleet:
+                yield fleet, lambda fn, *args: fn(*args)
+        else:
+            fleet = SandboxFleet(config)
+            try:
+                yield fleet, asyncio.to_thread
+            finally:
+                await asyncio.to_thread(fleet.close)
+
+    return open_fleet
+
+
+async def test_fl10_recycle_without_reset_is_unchanged(fleet_api, fake_stack):
+    _, fakes = fake_stack
+    async with fleet_api() as (fleet, call):
+        first = await call(fleet.acquire, TASK)
+        for _ in range(3):
+            await call(fleet.recycle, first)
+            again = await call(fleet.acquire, TASK)
+            assert again.sandbox_id == first.sandbox_id
+            first = again
+        assert fakes.processes.start_calls == 0
+
+
+async def test_fl10_release_skips_recycle_commands(fleet_api, fake_stack, lifecycle_rpc_spy):
+    _, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+    async with fleet_api(recycle_reset="reset") as (fleet, call):
+        a = await call(fleet.acquire, TASK)
+        b = await call(fleet.acquire, TASK)
+        await call(fleet.release, a)
+        if isinstance(fleet, AsyncSandboxFleet):
+            await b.set_egress_policy_async(EgressPolicy())
+        else:
+            await call(b.set_egress_policy, EgressPolicy())
+        await call(fleet.recycle, b)
+        assert deletes == [a.sandbox_id, b.sandbox_id]
+        assert not suspends and fakes.processes.start_calls == 0
+
+
+async def test_fl11_recycle_runs_reset_then_verify(fleet_api, fake_stack, lifecycle_rpc_spy):
+    _, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+    async with fleet_api(
+        recycle_reset="reset", recycle_verify=["check", "--clean"], recycle_timeout_s=2.5
+    ) as (fleet, call):
+        handle = await call(fleet.acquire, TASK)
+        await call(fleet.recycle, handle)
+        await call(fleet.recycle, handle)
+        reset, verify = fakes.processes.procs.values()
+        assert reset.command[-1] == "reset"
+        assert verify.command == ["check", "--clean"]
+        assert reset.timeout_seconds == verify.timeout_seconds == 2.5
+        assert fakes.processes.last_env == (handle.sandbox_id, "ate-env")
+        assert suspends == [handle.sandbox_id] and not deletes
+        assert (await call(fleet.acquire, TASK)).sandbox_id == handle.sandbox_id
+
+
+@pytest.mark.parametrize("option", ["recycle_reset", "recycle_verify"])
+async def test_fl11_recycle_runs_one_command(fleet_api, fake_stack, option):
+    _, fakes = fake_stack
+    async with fleet_api(**{option: "clean"}) as (fleet, call):
+        handle = await call(fleet.acquire, TASK)
+        if isinstance(fleet, AsyncSandboxFleet):
+            await handle.recycle_async()
+        else:
+            await call(handle.recycle)
+        (proc,) = fakes.processes.procs.values()
+        assert proc.command[-1] == "clean" and proc.timeout_seconds == 120
+        assert (await call(fleet.acquire, TASK)).sandbox_id == handle.sandbox_id
+
+
+async def test_fl11_recycle_does_not_record_an_episode_command(fleet_api, spans):
+    async with fleet_api(recycle_reset="reset", tracing={"enable_tracing": True}) as (fleet, call):
+        handle = await call(fleet.acquire, TASK)
+        await call(fleet.recycle, handle)
+        assert not any(
+            span.attributes.get("ate_env.first_command") for span in spans.get_finished_spans()
+        )
+
+
+@pytest.mark.parametrize("stage", ["reset", "verify"])
+@pytest.mark.parametrize("failure", ["exit", "timeout", "start"])
+async def test_fl12_recycle_deletes_on_failed_verify(
+    fleet_api, fake_stack, lifecycle_rpc_spy, phase_recorder, stage, failure
+):
+    _, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+    options = {"recycle_reset": "reset", "recycle_verify": "verify"}
+    if failure == "start":
+        fakes.processes.start_failure = (grpc.StatusCode.UNAVAILABLE, "guest unreachable", "")
+        if stage == "verify":
+            del options["recycle_reset"]
+    else:
+        if stage == "verify":
+            fakes.processes.next_procs.append(FakeProc())
+        fakes.processes.next_procs.append(
+            FakeProc(timed_out=True) if failure == "timeout" else FakeProc(exit_code=1)
+        )
+    async with fleet_api(**options) as (fleet, call):
+        handle = await call(fleet.acquire, TASK)
+        phases = phase_recorder(fleet.observer)
+        await call(fleet.recycle, handle)
+        assert "release" in phases and "recycle" not in phases
+        assert fakes.processes.start_calls == (2 if stage == "verify" and failure != "start" else 1)
+        assert not suspends and deletes == [handle.sandbox_id]
+        assert (await call(fleet.acquire, TASK)).sandbox_id != handle.sandbox_id
+
+
+async def test_fl12_cancelled_reset_cannot_return_to_pool(fake_stack, lifecycle_rpc_spy):
+    client, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+    started = asyncio.Event()
+    fakes.processes.output_script = [{"end": {"cancel": True}}]
+    fakes.processes.on_hold = lambda _: started.set()
+    async with AsyncSandboxFleet(FleetConfig(endpoint=client.endpoint, recycle_reset="reset")) as fleet:
+        handle = await fleet.acquire(TASK)
+        pending = asyncio.create_task(fleet.recycle(handle))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await handle.recycle_async()  # Another caller cannot start a second reset.
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        await fleet.recycle(handle)
+        assert fakes.processes.start_calls == 1
+        assert not suspends and deletes == [handle.sandbox_id]
+
+
+def test_fl12_failed_delete_retries_without_running_reset_again(monkeypatch):
+    with SandboxFleet(FleetConfig(backend="mock", recycle_reset="reset")) as fleet:
+        handle = fleet.acquire(TASK)
+        handle.runtime.custom_responses["reset"] = RuntimeError("unavailable")
+        release = fleet.backend.release
+        attempts = []
+
+        def fail_once(sandbox_id, recycle=False):
+            attempts.append(recycle)
+            if len(attempts) == 1:
+                raise RuntimeError("delete failed")
+            release(sandbox_id, recycle=recycle)
+
+        monkeypatch.setattr(fleet.backend, "release", fail_once)
+        with pytest.raises(RuntimeError, match="delete failed"):
+            handle.recycle()
+        handle.runtime.custom_responses.clear()
+        handle.recycle()
+        assert attempts == [False, False]
+        assert handle.runtime.executed_commands == ["reset"]
+
+
+@pytest.mark.parametrize("limit", [1, 3])
+async def test_fl13_max_reuses_retires_the_sandbox(fleet_api, fake_stack, lifecycle_rpc_spy, limit):
+    _, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+    async with fleet_api(recycle_reset="clean", max_reuses=limit) as (fleet, call):
+        await call(fleet.warm_image, IMG, 1)
+        first = await call(fleet.acquire, TASK)
+        assert first.claim_source == "warm_pool"
+        for i in range(limit):
+            handle = first if i == 0 else await call(fleet.acquire, TASK)
+            assert handle.sandbox_id == first.sandbox_id
+            await call(fleet.recycle, handle)
+            await call(fleet.recycle, handle)
+        assert suspends == [first.sandbox_id] * limit  # Includes the initial warm.
+        assert deletes == [first.sandbox_id]
+        assert fakes.processes.start_calls == limit - 1
+        assert (await call(fleet.acquire, TASK)).sandbox_id != first.sandbox_id
+
+
+async def test_fl13_reuse_limit_is_per_sandbox(fleet_api, lifecycle_rpc_spy):
+    _, deletes = lifecycle_rpc_spy
+    async with fleet_api(max_reuses=2) as (fleet, call):
+        a = await call(fleet.acquire, TASK)
+        b = await call(fleet.acquire, TASK)
+        await call(fleet.recycle, [a, b])
+        assert not deletes
+        x = await call(fleet.acquire, TASK)
+        y = await call(fleet.acquire, TASK)
+        assert {x.sandbox_id, y.sandbox_id} == {a.sandbox_id, b.sandbox_id}
+        await call(fleet.recycle, [x, y])
+        assert sorted(deletes) == sorted([a.sandbox_id, b.sandbox_id])
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("recycle_reset", ""), ("recycle_verify", "  "), ("recycle_reset", []),
+    ("recycle_verify", ["cmd", 1]), ("recycle_timeout_s", False), ("recycle_timeout_s", 0),
+    ("recycle_timeout_s", float("nan")), ("recycle_timeout_s", float("inf")),
+    ("max_reuses", True), ("max_reuses", 0), ("max_reuses", 1.5),
+])
+def test_fl11_fl13_invalid_recycle_settings(field, bad):
+    with pytest.raises(ValidationError, match=field):
+        FleetConfig(**{field: bad})
+
+
+def test_fl11_recycle_commands_survive_config_round_trip():
+    argv = ["cleanup", "--force"]
+    config = FleetConfig(recycle_reset=argv, recycle_verify="check")
+    argv.clear()
+    saved = config.to_dict()
+    assert saved["recycle_reset"] == ["cleanup", "--force"]
+    assert FleetConfig.from_dict(saved) == config

@@ -458,12 +458,38 @@ reading a directory or a failed open), `SandboxStartError` (including
 `RpcError` (`NOT_FOUND`, `UNAVAILABLE`, `INTERNAL`, `ABORTED`, `UNKNOWN`, or
 no status code; `DEADLINE_EXCEEDED` is excluded). The lost state is sticky for
 the lifetime of the handle: a later successful call or a later `is_alive`
-returning `True` does not clear it. `CommandStartError`,
+returning `True` does not clear it. During an episode, `CommandStartError`,
 `SandboxProtocolError`, missing guest files (`FileNotFoundError`), command
-timeouts, and cancellations still allow pooling; call `release()` to discard a
+timeouts, and cancellations still allow pooling. Call `release()` to discard a
 sandbox after those outcomes. Deleting a sandbox on recycle does not
 automatically refill the warm pool (call `set_pool_replicas` to restore target
 replicas), and a failed delete keeps the actor owned for teardown reap.
+
+#### Reset a sandbox before reuse
+
+By default, `recycle()` preserves files and running processes. A later
+episode can pick up a previous episode's work. If the image provides its own
+cleanup and check scripts, configure either or both on the fleet.
+
+```python
+config = FleetConfig(
+    recycle_reset=["/opt/episode/reset"],
+    recycle_verify=["/opt/episode/check-clean"],
+    recycle_timeout_s=30,
+    max_reuses=10,
+)
+```
+
+Both fleets and their handles run the reset first, then the check, inside the
+guest. A string runs through the guest shell and an argv list runs directly.
+Each command gets its own guest timeout (120 seconds by default). A nonzero
+exit, timeout or failure to run stops the sequence and deletes the sandbox.
+If cancellation interrupts a command, retrying the recycle deletes it.
+
+With `max_reuses=10`, the tenth recycle of the same sandbox deletes it without
+running the commands. Warming a sandbox does not count. The default has no
+limit. Custom drivers that pool sandboxes must carry the number of completed
+recycles in `RawSandboxInstance.recycle_count` across claims.
 
 #### Check sandbox liveness
 
