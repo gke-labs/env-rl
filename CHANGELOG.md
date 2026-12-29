@@ -7,6 +7,18 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `swebench-loader`: added `-snapshot-after-setup` (and `Snapshotter` on `EnvBackend`) for the step
+  loop on `-backend substrate -access ate-env-api`. The first fresh rollout of each instance, image,
+  trajectory, and rendered `Trajectory.Setup` digest runs `Setup`, calls `CreateSnapshot` (bounded
+  by `-create-timeout`), and wakes into `Steps`. Later fresh rollouts create from that snapshot via
+  `CreateEnvironment.source_snapshot` (skipping `Setup`, preserving `atespace` and `-placement`
+  worker selectors) without holding `-width`, `-create-width`, or `-wake-width` slots while waiting.
+  Teardown deletes created and cut-off snapshots with `force=false` after every environment delete
+  finishes, unless `-keep` is set. Adds `snapshot_create` and `snapshot_delete` events,
+  `PhaseSnapshotWake` (`phase=snapshot_wake` on leader post-snapshot `wake` events),
+  `snapshot_resume` in `event.schema.json`, `snapshot_after_setup` in `LoaderLabelKeys` and
+  `run_fleet_bench.py`'s `LOADER_LABEL_KEYS`, seeded/unseeded create counts in text and Markdown
+  reports, and fault classification for snapshot events (`SL-37` to `SL-40`, Ref #13).
 - `ate-env-api`: when `--environment-store=configmaps` is enabled, failed derived-template recreates
   (`AE-5`) now coordinate across replicas via a guard ConfigMap
   (`ate-env-recreate.<atespace>.<name>`, labeled `ate-env.dev/recreate-guard=true`) using only

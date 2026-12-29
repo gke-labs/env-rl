@@ -16,7 +16,7 @@
     "phase": { "type": "string" },
     "source": {
       "type": "string",
-      "enum": ["warm_pool", "cold_create", "golden_restore", "fork", "resume"]
+      "enum": ["warm_pool", "cold_create", "golden_restore", "fork", "resume", "snapshot_resume"]
     },
     "env": { "type": "string" },
     "instance": { "type": "string" },
