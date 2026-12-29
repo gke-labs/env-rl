@@ -270,6 +270,7 @@ func main() {
 		environmentsTTL   = flag.Duration("metrics-environments-ttl", telemetry.DefaultEnvironmentsCacheTTL, "how long ate_env_api_environments serves one read of the control plane (a ListActors per atespace) before a scrape reads it again")
 		routerPoolSize    = flag.Int("router-pool-size", 0, "number of persistent round_robin gRPC connections pooled to the atenet router; 0 opens one connection per guest call (defaults to ATE_ENV_ROUTER_POOL_SIZE when the flag is not set)")
 		reactiveWake      = flag.Bool("reactive-wake", false, "skip the pre-flight ensureAwake probe for environments cached as awake (defaults to ATE_ENV_REACTIVE_WAKE when the flag is not set); on an environment suspended outside this server, idempotent calls and StartProcess to a guest with start-request-id wake and retry, while SignalProcess and StartProcess to an older guest evict the cache entry and return Unavailable (except StartProcess on pre-guest AssignWorker prerequisite errors, which wake and retry)")
+		streamResume      = flag.Bool("stream-output-resume", false, "reopen broken StreamProcessOutput guest streams server-side after at least one message has been forwarded (defaults to ATE_ENV_STREAM_OUTPUT_RESUME when the flag is not set; off by default to avoid multiplying retry budgets with resuming SDKs and to keep per-reopen caller authentication and atespace authorization)")
 	)
 	flag.Parse()
 
@@ -347,6 +348,10 @@ func main() {
 	}
 
 	routerPoolSizeVal, reactiveWakeVal, err := resolveGuestRPCOptions(flag.CommandLine, *routerPoolSize, *reactiveWake, os.Getenv)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	streamOutputResumeVal, err := resolveStreamOutputResume(flag.CommandLine, *streamResume, os.Getenv)
 	if err != nil {
 		log.Fatalf("%v", err)
 	}
@@ -493,8 +498,9 @@ func main() {
 	apisvc.Metrics = metrics
 	apisvc.RouterPoolSize = routerPoolSizeVal
 	apisvc.ReactiveWake = reactiveWakeVal
-	if apisvc.RouterPoolSize > 0 || apisvc.ReactiveWake {
-		log.Printf("guest RPC optimization enabled: router_pool_size=%d reactive_wake=%v", apisvc.RouterPoolSize, apisvc.ReactiveWake)
+	apisvc.StreamOutputResume = streamOutputResumeVal
+	if apisvc.RouterPoolSize > 0 || apisvc.ReactiveWake || apisvc.StreamOutputResume {
+		log.Printf("guest RPC optimization enabled: router_pool_size=%d reactive_wake=%v stream_output_resume=%v", apisvc.RouterPoolSize, apisvc.ReactiveWake, apisvc.StreamOutputResume)
 	}
 	defer apisvc.Close()
 
@@ -1028,4 +1034,29 @@ func resolveGuestRPCOptions(fs *flag.FlagSet, flagPoolSize int, flagReactiveWake
 		}
 	}
 	return poolSize, reactive, nil
+}
+
+// resolveStreamOutputResume resolves -stream-output-resume, giving an explicit
+// CLI flag priority over ATE_ENV_STREAM_OUTPUT_RESUME and rejecting unparseable
+// boolean values.
+func resolveStreamOutputResume(fs *flag.FlagSet, flagResume bool, getenv func(string) string) (bool, error) {
+	explicit := false
+	if fs != nil {
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "stream-output-resume" {
+				explicit = true
+			}
+		})
+	}
+	if explicit {
+		return flagResume, nil
+	}
+	if v := strings.TrimSpace(getenv("ATE_ENV_STREAM_OUTPUT_RESUME")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return false, fmt.Errorf("ATE_ENV_STREAM_OUTPUT_RESUME=%q: %w", v, err)
+		}
+		return b, nil
+	}
+	return flagResume, nil
 }

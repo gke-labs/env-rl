@@ -23,6 +23,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -214,6 +215,13 @@ type Server struct {
 	// start-request-id otherwise wake and retry, and SignalProcess and
 	// StartProcess to an older guest return Unavailable without replaying.
 	ReactiveWake bool
+	// StreamOutputResume, when true, reopens a broken StreamProcessOutput guest
+	// stream server-side after at least one message has been forwarded
+	// (RS-33..36, RS-43..44), waking through guestSession and resuming from
+	// request offset + forwarded bytes (saturating at math.MaxInt64). Off by
+	// default so resuming SDKs keep a single retry budget and per-reopen caller
+	// authz stays intact.
+	StreamOutputResume bool
 
 	// Metrics, when set, receives the create_to_ready and wake_wait
 	// observations, counts deadline and snapshot delete failures,
@@ -1538,6 +1546,38 @@ func (s *Server) ResizeProcess(ctx context.Context, req *ateenvv1alpha.ResizePro
 	return resp, err
 }
 
+const maxMidStreamEmptyReopens = 3
+
+func saturatingAddInt64(base, delta int64) int64 {
+	if base < 0 {
+		base = 0
+	}
+	if delta <= 0 {
+		return base
+	}
+	if delta > math.MaxInt64-base {
+		return math.MaxInt64
+	}
+	return base + delta
+}
+
+// isResumableGuestStreamErr reports whether a guest-leg StreamProcessOutput
+// error is resumable per RS-C while the caller context is live.
+func isResumableGuestStreamErr(ctx context.Context, err error, trailer metadata.MD) bool {
+	if callerContextErr(ctx) != nil {
+		return false
+	}
+	if len(trailer.Get(StartFailureKey)) > 0 {
+		return false
+	}
+	switch status.Code(err) {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.Internal, codes.Aborted, codes.Canceled, codes.Unknown:
+		return true
+	default:
+		return false
+	}
+}
+
 // StreamProcessOutput streams stdout, stderr and the exit message from a process.
 func (s *Server) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputRequest, stream grpc.ServerStreamingServer[ateenvv1alpha.ProcessOutput]) error {
 	ctx := stream.Context()
@@ -1576,6 +1616,15 @@ func (s *Server) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputReque
 		return err
 	}
 	first := true
+	var (
+		forwardedAny    bool
+		forwardedExit   bool
+		forwardedStdout int64
+		forwardedStderr int64
+		emptyReopens    int
+		reopenForwarded bool
+		inReopen        bool
+	)
 	for {
 		msg, err := clientStream.Recv()
 		if s.evictOnGuestUnavailable(ctx, targetActor, err) && first && fastPath {
@@ -1598,14 +1647,89 @@ func (s *Server) StreamProcessOutput(req *ateenvv1alpha.StreamProcessOutputReque
 			continue
 		}
 		first = false
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
 		if err != nil {
-			return err
+			isEOF := errors.Is(err, io.EOF)
+			if !s.StreamOutputResume || !forwardedAny || forwardedExit {
+				if isEOF {
+					return nil
+				}
+				return err
+			}
+			if isEOF && !req.GetFollow() {
+				return nil
+			}
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return cerr
+			}
+			if !isEOF && !isResumableGuestStreamErr(ctx, err, clientStream.Trailer()) {
+				return err
+			}
+			if inReopen && !reopenForwarded {
+				emptyReopens++
+				if emptyReopens >= maxMidStreamEmptyReopens {
+					if isEOF {
+						return nil
+					}
+					return err
+				}
+			}
+			if berr := waitWithContext(ctx, assignWorkerRetryDelay(emptyReopens)); berr != nil {
+				return berr
+			}
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return cerr
+			}
+			if s.ReactiveWake && s.awakeEnvs != nil {
+				s.awakeEnvs.Remove(targetActor)
+			}
+			closeFn()
+			closeFn = noopClose
+			conn2, outCtx2, closeFn2, fastPath2, werr := s.guestSession(ctx, atespace, envID, true)
+			if werr != nil {
+				if cerr := callerContextErr(ctx); cerr != nil {
+					return cerr
+				}
+				return werr
+			}
+			conn, outCtx, closeFn, fastPath = conn2, outCtx2, closeFn2, fastPath2
+			reopenReq := proto.Clone(req).(*ateenvv1alpha.StreamProcessOutputRequest)
+			reopenReq.StdoutOffset = saturatingAddInt64(req.GetStdoutOffset(), forwardedStdout)
+			reopenReq.StderrOffset = saturatingAddInt64(req.GetStderrOffset(), forwardedStderr)
+			clientStream, err = ateenvv1alpha.NewProcessServiceClient(conn).StreamProcessOutput(outCtx, reopenReq)
+			if err != nil {
+				s.evictOnGuestUnavailable(ctx, targetActor, err)
+				if cerr := callerContextErr(ctx); cerr != nil {
+					return cerr
+				}
+				return err
+			}
+			inReopen = true
+			reopenForwarded = false
+			continue
 		}
 		if err := stream.Send(msg); err != nil {
 			return err
+		}
+		forwardedAny = true
+		hasProgress := false
+		switch out := msg.GetOutput().(type) {
+		case *ateenvv1alpha.ProcessOutput_Stdout:
+			if len(out.Stdout) > 0 {
+				forwardedStdout = saturatingAddInt64(forwardedStdout, int64(len(out.Stdout)))
+				hasProgress = true
+			}
+		case *ateenvv1alpha.ProcessOutput_Stderr:
+			if len(out.Stderr) > 0 {
+				forwardedStderr = saturatingAddInt64(forwardedStderr, int64(len(out.Stderr)))
+				hasProgress = true
+			}
+		case *ateenvv1alpha.ProcessOutput_Exit:
+			forwardedExit = true
+			hasProgress = true
+		}
+		if inReopen && hasProgress {
+			reopenForwarded = true
+			emptyReopens = 0
 		}
 	}
 }

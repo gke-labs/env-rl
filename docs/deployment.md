@@ -266,7 +266,17 @@ Otherwise, idempotent calls and `StartProcess` (to a guest with `start-request-i
 retry, while `SignalProcess` and `StartProcess` to an older guest return `Unavailable` without
 replaying. If the control plane is slow or hangs, that state check can add up to
 `--wake-state-read-cap` (default 5s, or `--wake-budget` when smaller) before a fast-path
-`Unavailable` proceeds to wake or returns `Unavailable`.
+`Unavailable` proceeds to wake or returns `Unavailable`. For raw `StreamProcessOutput` callers or
+older SDKs that do not implement client-side resume, opt-in `-stream-output-resume` (or
+`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default; `ate-env manifest` does not render this flag)
+reopens broken guest output streams mid-stream after the first forwarded message from
+`request_offset + forwarded_bytes` with jittered backoff (up to 3 consecutive reopens that forward
+no non-empty output or `exit`). Leave it off when using resuming SDKs or `Process.Attach`: each
+reopen can wait up to `--wake-budget`, skips caller authentication and atespace authorization,
+multiplies retry budgets with resuming SDKs, absorbs cuts so `ate_env.output_resumes` (`RS-31`,
+`RS-32`) does not count them, and hides mid-stream cuts from `Process.Attach` (so `Attach` skips
+dropping its cut `WriteProcessInput` stream per `AT-38`, skips resending `ResizeProcess` per
+`AT-9`, and affects `AT-34`).
 
 Two start failures also end the wait at once, because waiting cannot fix them, and mark the call's
 trailing metadata with `ate-env-start-failure`, so a client can retry the work on a fresh

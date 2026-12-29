@@ -287,8 +287,9 @@ entry too.
   needs at least one byte. The clients count any message as progress, also one with no bytes or with
   an unknown field. `RecvSafe` covers a wire that holds an empty message, and PROGRESS holds for it,
   but no action puts one there. `ate-env-api` between the client and the guest only forwards
-  messages. Its one retry of the guest open comes before the first forwarded message and is not
-  modelled.
+  messages by default. Its `WF-11` retry before the first forwarded message and its opt-in
+  `-stream-output-resume` server-side mid-stream reopen (`RS-33` to `RS-36`, `RS-43`, `RS-44`) are
+  not modelled in `output_resume.dfy`.
 - `telemetry.dfy` models the rename of the bare reserved names only. `main` escapes `other` or
   `unknown` followed by any number of `_repo` (`other_repo` becomes `other_repo_repo`), which keeps
   the mapping one-to-one; the model does not cover that step. It models parseable inputs only:

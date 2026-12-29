@@ -7,6 +7,15 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `ate-env-api`: added opt-in server-side mid-stream resume for `StreamProcessOutput` behind
+  `-stream-output-resume` (`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default; `RS-33` to `RS-36`,
+  `RS-43`, `RS-44`, #375). When enabled, a resumable guest failure (`RS-C`, or guest EOF without
+  `exit` when `follow=true`) after at least one forwarded message waits a jittered backoff, evicts
+  any `-reactive-wake` cache entry (`WF-12`), and reopens the guest stream through `guestSession`
+  with a wake from `request_offset + forwarded_bytes` (saturating at `MaxInt64`), stopping after 3
+  consecutive reopens that forward no non-empty output or `exit`, never reopening after `exit` or
+  on `follow=false` EOF, and ending with `Canceled` or `DeadlineExceeded` and zero further guest
+  calls when the caller context ends.
 - `ate-env`: `ate-env manifest` now supports `--api-oidc-config-file` together with
   `--network-policy` (`CA-17`, `MH-6`, `MH-10`, `MH-17`, #377, #387). Cluster-issuer OIDC providers
   (`discoveryTokenFile: /var/run/secrets/ate-env-oidc/token`) reuse `--network-policy-kube-api`
