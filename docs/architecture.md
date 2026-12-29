@@ -370,15 +370,14 @@ Key non-obvious points:
   `-environment-store-burst`), `internal/envstore` keeps one `ConfigMap` per actor UID
   (`SweepOrphans`, `ActorUIDs`) plus `ate-env-recreate.<atespace>.<template>` guard `ConfigMap`s
   labeled `ate-env.dev/recreate-guard=true` for cross-replica `AE-5` coordination
-  (`SweepRecreateGuards`), and `internal/snapstore` runs a separate informer on the same client
-  over `ate-snap.<atespace>.<id>` `ConfigMap`s labeled `ate-env.dev/snapshot-atespace` for deferred
-  snapshot deletion and ephemeral `fork-*` tag cleanup (`SweepSnapshots`, `SweepOrphans`,
-  `TagUIDs`, `SN-7`, `SN-8`, `SN-16`). Under `--template-gc-idle` (with
-  `--environment-store=configmaps`), `envstore.TemplateStore` runs another informer on the same
-  client over `ate-env-tmpl.<atespace>.<template>` `ConfigMap`s labeled
-  `ate-env.dev/template-atespace` and keeps the unlabeled `ate-env-template-gc` epoch `ConfigMap`
-  (`RunTemplateGCSweep`, `SweepTemplates`, `SweepTemplateRecords`, `TG-9` to `TG-38`, `TG-40` to
-  `TG-45`).
+  (`SweepRecreateGuards`), and `internal/snapstore` runs a separate informer on the same client over
+  `ate-snap.<atespace>.<id>` `ConfigMap`s labeled `ate-env.dev/snapshot-atespace` for deferred
+  snapshot deletion and ephemeral `fork-*` tag cleanup (`SweepSnapshots`, `SweepOrphans`, `TagUIDs`,
+  `SN-7`, `SN-8`, `SN-16`). Under `--template-gc-idle` (with `--environment-store=configmaps`),
+  `envstore.TemplateStore` runs another informer on the same client over
+  `ate-env-tmpl.<atespace>.<template>` `ConfigMap`s labeled `ate-env.dev/template-atespace` and
+  keeps the unlabeled `ate-env-template-gc` epoch `ConfigMap` (`RunTemplateGCSweep`,
+  `SweepTemplates`, `SweepTemplateRecords`, `TG-9` to `TG-38`, `TG-40` to `TG-45`).
 - **Substrate control plane (`ateapi`) is the source of truth**: Stores actor records, templates,
   worker pool allocations, and state transitions in PostgreSQL.
 - **Snapshots**: Suspended actors persist memory pages and filesystem layers in object storage
