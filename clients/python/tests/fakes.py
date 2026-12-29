@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 import grpc
+from google.protobuf.timestamp_pb2 import Timestamp
 
 from ate_env_rl._gen.ateenv.v1alpha import (
     env_pb2,
@@ -837,6 +838,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         snap_id: str,
         source: env_pb2.Environment,
         origin: int,
+        ttl_ns: int = 0,
     ) -> env_pb2.Snapshot:
         tmpl = env_pb2.Template(
             name=source.template.name or "default-template",
@@ -852,6 +854,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             origin=origin,
         )
         snap.create_time.FromDatetime(datetime.now(timezone.utc))
+        if ttl_ns > 0:
+            snap.expire_time.FromNanoseconds(snap.create_time.ToNanoseconds() + ttl_ns)
         self.snapshots[(atespace, snap_id)] = snap
         self.snapshot_borrowers[(atespace, snap_id)] = set()
         return snap
@@ -946,12 +950,18 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             selector = request.worker_selector or source.worker_selector
             if request.snapshot_id:
                 source_tag = request.snapshot_id
-                created = self._store_snapshot(
-                    atespace, source_tag, source, env_pb2.SNAPSHOT_ORIGIN_USER
-                )
-                if snap_ttl_ns > 0:
-                    created.expire_time.FromNanoseconds(
-                        created.create_time.ToNanoseconds() + snap_ttl_ns
+                try:
+                    self._store_snapshot(
+                        atespace,
+                        source_tag,
+                        source,
+                        env_pb2.SNAPSHOT_ORIGIN_USER,
+                        ttl_ns=snap_ttl_ns,
+                    )
+                except ValueError:
+                    await context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        "snapshot_time_to_live: deadline is out of range",
                     )
             else:
                 self._fork_tag_seq += 1
@@ -1002,9 +1012,14 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         if source.status in (env_pb2.ENVIRONMENT_STATUS_RUNNING, env_pb2.ENVIRONMENT_STATUS_PAUSED):
             source.status = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
             self._drop_snapshot_borrower(atespace, source.id)
-        snap = self._store_snapshot(atespace, request.id, source, env_pb2.SNAPSHOT_ORIGIN_USER)
-        if ttl_ns > 0:
-            snap.expire_time.FromNanoseconds(snap.create_time.ToNanoseconds() + ttl_ns)
+        try:
+            snap = self._store_snapshot(
+                atespace, request.id, source, env_pb2.SNAPSHOT_ORIGIN_USER, ttl_ns=ttl_ns
+            )
+        except ValueError:
+            await context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT, "time_to_live: deadline is out of range"
+            )
         if request.labels:
             snap.labels.update(request.labels)
         return env_pb2.CreateSnapshotResponse(snapshot=snap)
@@ -1163,10 +1178,18 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
                 grpc.StatusCode.FAILED_PRECONDITION,
                 f'snapshot "{request.id}" is deleting',
             )
-        snap.ClearField("expire_time")
         if ttl_ns > 0:
-            snap.expire_time.FromDatetime(datetime.now(timezone.utc))
-            snap.expire_time.FromNanoseconds(snap.expire_time.ToNanoseconds() + ttl_ns)
+            expire = Timestamp()
+            expire.FromDatetime(datetime.now(timezone.utc))
+            try:
+                expire.FromNanoseconds(expire.ToNanoseconds() + ttl_ns)
+            except ValueError:
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT, "time_to_live: deadline is out of range"
+                )
+            snap.expire_time.CopyFrom(expire)
+        else:
+            snap.ClearField("expire_time")
         return env_pb2.SetSnapshotTimeToLiveResponse(snapshot=snap)
 
     def _image_status(self, request):

@@ -2307,12 +2307,12 @@ type ForkEnvironmentRequest struct {
 	// value. Unset or zero means no deadline and writes no store record. An
 	// invalid or negative duration, a duration above 2^63-1 nanoseconds (about
 	// 292 years), or a deadline at or before 0001-01-01T00:00:00Z or past year
-	// 9999 is INVALID_ARGUMENT. A positive
-	// value needs the snapshot store (GetServerInfo lists "snapshot_policy");
-	// without it, the call returns FAILED_PRECONDITION after snapshot_id
-	// validation and before GetTag, SuspendLocal, or CreateTag. An ate-env-api
-	// that predates this field refuses a request that sets it (INVALID_ARGUMENT),
-	// because it rejects unknown fields.
+	// 9999 is INVALID_ARGUMENT. A positive value needs the snapshot store
+	// (GetServerInfo lists "snapshot_policy"); without it, the call returns
+	// FAILED_PRECONDITION after snapshot_id validation and before GetTag,
+	// SuspendLocal, or CreateTag. An ate-env-api that predates this field refuses
+	// a request that sets it (INVALID_ARGUMENT), because it rejects unknown
+	// fields.
 	SnapshotTimeToLive *durationpb.Duration `protobuf:"bytes,9,opt,name=snapshot_time_to_live,json=snapshotTimeToLive,proto3" json:"snapshot_time_to_live,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
@@ -2494,12 +2494,13 @@ type CreateSnapshotRequest struct {
 	// marks the snapshot SNAPSHOT_STATUS_DELETING and deletes it after the 60 s
 	// grace window once no actor borrows it. Unset or zero means no deadline and
 	// succeeds without the snapshot store. An invalid or negative duration, a
-	// duration above 2^63-1 nanoseconds (about 292 years), or a deadline past
-	// year 9999 is INVALID_ARGUMENT. A positive value needs the snapshot store
-	// (GetServerInfo lists "snapshot_policy"); without it, the call returns
-	// FAILED_PRECONDITION after id validation and before GetTag, suspending, or
-	// tagging. An ate-env-api that predates this field refuses a request that
-	// sets it (INVALID_ARGUMENT), because it rejects unknown fields.
+	// duration above 2^63-1 nanoseconds (about 292 years), or a deadline at or
+	// before 0001-01-01T00:00:00Z or past year 9999 is INVALID_ARGUMENT. A
+	// positive value needs the snapshot store (GetServerInfo lists
+	// "snapshot_policy"); without it, the call returns FAILED_PRECONDITION after
+	// id validation and before GetTag, suspending, or tagging. An ate-env-api
+	// that predates this field refuses a request that sets it (INVALID_ARGUMENT),
+	// because it rejects unknown fields.
 	TimeToLive *durationpb.Duration `protobuf:"bytes,4,opt,name=time_to_live,json=timeToLive,proto3" json:"time_to_live,omitempty"`
 	// Caller-supplied labels stored with the snapshot and echoed on reads. At
 	// most 32 labels. Each key must be 1 to 63 bytes of printable ASCII
