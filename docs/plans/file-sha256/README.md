@@ -35,14 +35,14 @@ Add three fields in `proto/ateenv/v1alpha/guest.proto`:
   (`[0-9a-f]{64}`) of all bytes streamed by that `ReadFile` call. Every data message carries
   `sha256 == ""`. After `f.Read` reaches `io.EOF`, the guest sends one final `ReadFileResponse` with
   an empty `chunk` and `sha256` set. An empty file (0 bytes, including one created by
-  `ReadFileRequest.mode != 0`) sends that single final message with
-  `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`. Sending the digest on a
+  `ReadFileRequest.mode` with permission bits `mode & 0o777 != 0`) sends that single final message
+  with `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`. Sending the digest on a
   trailing empty-chunk message preserves O(1) streaming without a lookahead buffer, handles empty
   files uniformly, and remains backwards-compatible with existing Go and Python clients that skip
   empty chunks. A mid-stream read error returns that gRPC error and sends no trailing `sha256`
-  message. The comment on `ReadFileRequest.mode` (`guest.proto:301`) currently says such a stream
-  "ends without chunks". PR 2 updates it to describe the single trailing empty-chunk message that
-  carries `sha256`.
+  message. The comment on `ReadFileRequest.mode` (`proto/ateenv/v1alpha/guest.proto`) describes
+  create-on-missing when `mode & 0o777 != 0` and the single trailing empty-chunk message carrying
+  `sha256`.
 - `WriteFileRequest.expected_sha256` (field 5, `string`): lowercase 64-character hexadecimal SHA-256
   digest read from the first message only and ignored on subsequent messages, matching `path`,
   `mode`, and `seek_offset`. It is an implicit-presence proto3 `string`, so proto3 omits field 5
@@ -63,47 +63,50 @@ On the first message, `WriteFile` validates in this order and stops at the first
 2. `seek_offset < 0`: `InvalidArgument`.
 3. Non-empty malformed `expected_sha256`: `InvalidArgument`.
 4. With `expected_sha256 != ""` and `seek_offset == 0`: a resolved path equal to the confined root
-   (`filePath == s.rootDir`, reached by `path` `.` or the root itself) is `InvalidArgument`, and a
-   target that is an existing directory is `InvalidArgument`. PR 2 uses `os.Lstat`, not `os.Stat`,
-   for these existing-target checks, so a symlink is judged as the link itself: a symlink to a
-   directory is not an existing directory and is replaced by the new regular file, as any other
-   symlink at the target path is.
+   (`filePath == "."`, reached by `path` `.` or the root itself) is `InvalidArgument` before opening
+   `os.Root`, and a target that is an existing directory is `InvalidArgument` via `root.Lstat` (or
+   `os.Lstat` when unconfined). Using `Lstat`, not `Stat`, judges a symlink as the link itself: a
+   symlink to a directory is not an existing directory and is replaced by the new regular file, as
+   any other leaf symlink at the target path is.
 
-Steps 2 to 4 run before `os.MkdirAll`, so rejected requests create no parent directories. Today
-`seek_offset < 0` is checked after `os.MkdirAll` (`guest/filesystem/service.go:209-225`). PR 2 moves
-that check ahead of `os.MkdirAll` for every `WriteFile`, which only changes the side effect of an
-already failing request. Path confinement stays lexical, as today: `resolveAndValidatePath` does not
-resolve symlinks.
+Steps 2 to 4 run before `mkdirAllAt`, so rejected requests create no parent directories. Every
+confined filesystem operation (`Lstat`, `MkdirAll`, `O_EXCL` `.sha256-*` temp file creation,
+`probeModeWithUmask`, `Rename`, and `Remove`) runs through `*os.Root`, so parent symlinks escaping
+`RootDirectory` fail with `PermissionDenied` (`isPathEscape` mapped to `deniedPath`).
 
 ### Seek offset and atomicity
 
 - `seek_offset == 0` with `expected_sha256 != ""`: the guest creates a sibling temporary file in the
-  target's parent directory with `os.CreateTemp` and a short fixed prefix (`.sha256-`), whose unique
-  suffix avoids `ENAMETOOLONG` on 255-byte file names, `*` expansion, and collisions between
-  concurrent writes to one path. It streams chunks into the temporary file while updating the
-  SHA-256 hasher, closes it, and compares the computed digest against `expected_sha256` while the
-  temporary file still has `os.CreateTemp`'s `0600` mode. On a match, the guest sets the final mode
-  (see below), atomically renames the temporary file over the target path, and returns
-  `WriteFileResponse`. On a mismatch, the guest removes the temporary file and returns `DATA_LOSS`,
-  leaving any previous target file intact (or leaving no target file when none existed). On client
-  cancellation or a stream error, the guest removes any temporary file it created, leaves any
-  previous target file intact, and returns the `stream.Recv()` error directly (for example
-  `Canceled` or `DeadlineExceeded`), matching `WriteFile` in `guest/filesystem/service.go`. On a
-  create, write, close, chmod, or rename failure (for example `ENOSPC` or a permission error), the
-  guest removes any temporary file it created, leaves any previous target file intact, and returns
+  target's parent directory via `root.OpenFile` (`O_RDWR|O_CREATE|O_EXCL`, mode `0600`) with a short
+  fixed prefix (`.sha256-`), whose unique suffix avoids `ENAMETOOLONG` on 255-byte file names, `*`
+  expansion, and collisions between concurrent writes to one path. It streams chunks into the
+  temporary file while updating the SHA-256 hasher, compares the computed digest against
+  `expected_sha256` while the file descriptor stays open at `0600`, applies the final permission
+  bits with `f.Chmod` before `f.Close()` (eliminating the path-based `os.Chmod` symlink swap race,
+  though `Rename` still moves a swapped directory entry in a shared writable directory), atomically
+  renames the temporary file over the target path via `root.Rename`, and returns
+  `WriteFileResponse`. On a mismatch, the guest closes `f` (returning `Internal` if `f.Close()`
+  fails), removes the temporary file via `root.Remove`, and returns `DATA_LOSS`, leaving any
+  previous target file intact (or leaving no target file when none existed). On client cancellation
+  or a stream error, the guest removes any temporary file it created, leaves any previous target
+  file intact, and returns the `stream.Recv()` error directly (for example `Canceled` or
+  `DeadlineExceeded`), matching `WriteFile` in `guest/filesystem/service.go`. On a create, write,
+  close, chmod, or rename failure (for example `ENOSPC` or a permission error), the guest removes
+  any temporary file it created, leaves any previous target file intact, and returns
   `PermissionDenied` when the parent directory denies creating the temporary file, or `Internal`
-  otherwise. Parent directories that `os.MkdirAll` created for the request stay in place after a
+  otherwise. Parent directories that `mkdirAllAt` created for the request stay in place after a
   mismatch or failure, as after any failed write today. A stream with one message and an empty
   `chunk` writes and hashes the empty byte string. A client stream with no message still returns
   `InvalidArgument` (`no file data received`).
 - Mode on a verified write: when the target exists as a regular file, the replacement keeps that
-  file's permission bits, whatever `mode` the request carries, matching `os.OpenFile` with `O_TRUNC`
-  today and the `guest.proto` comment that `mode` applies when the file is created. When the target
-  does not exist, the new file gets `mode & 0o777` (or `0644` when `mode == 0`) with the process
-  umask applied. When the target path is a symlink, `os.Lstat` sees the link, not its referent, and
-  `os.Rename` replaces the link itself with the new regular file, which differs from today's direct
-  write that follows the link. A symlink is not an existing regular file, so the new file gets the
-  new-file mode above. PR 2 documents this difference in `guest.proto` and `docs/api.md`.
+  file's permission bits (`0777`, clearing special bits; a `0444` file in a writable directory is
+  replaced), whatever `mode` the request carries, matching `os.OpenFile` with `O_TRUNC` today and
+  the `guest.proto` comment that `mode` applies when the file is created. When the target does not
+  exist, the new file gets `mode & 0o777` (or `0644` when `mode == 0`) with the process umask
+  applied. When the target path is a symlink or FIFO, `Lstat` sees the entry itself and `Rename`
+  replaces it with the new regular file rather than following it. Neither is an existing regular
+  file, so the new file gets the new-file mode above. PR 2 documents this difference in
+  `guest.proto` and `docs/api.md`.
 - `seek_offset == 0` with `expected_sha256 == ""`: the guest writes as today while computing the
   SHA-256 incrementally and returns `WriteFileResponse.sha256`.
 - `seek_offset > 0`: `sha256` and `expected_sha256` cover only the bytes streamed in that RPC,
@@ -137,8 +140,8 @@ supports the fields.
   request carries no new field. An older API built with `unknownfields` rejects a non-empty
   `expected_sha256` on the first message with `InvalidArgument` ("carries field numbers") before
   waking a suspended environment. Whether a response carries `sha256` depends on the guest.
-- Guest built since `66c34639` (`v0.1.0` through `v0.3.0`) behind a newer `ate-env-api`: the API
-  wakes the guest and forwards the request, and the guest rejects a non-empty `expected_sha256` with
+- Guest built from `66c34639` before this change behind a newer `ate-env-api`: the API wakes the
+  guest and forwards the request, and the guest rejects a non-empty `expected_sha256` with
   `InvalidArgument` ("carries field numbers") without creating the file. `ReadFile` and writes
   without `expected_sha256` succeed with `sha256 == ""`.
 - Guest built before `66c34639`: ignores `expected_sha256`, writes without verifying, and returns

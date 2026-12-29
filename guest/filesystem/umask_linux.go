@@ -16,26 +16,19 @@
 
 package filesystem
 
-import (
-	"bytes"
-	"os"
-	"strconv"
-)
+import "os"
 
 // applyProcessUmask masks requested with the current process umask without
 // mutating process-wide umask state. On Linux it reads Umask from
-// /proc/self/status and falls back to an empty O_EXCL same-directory probe if
-// /proc/self/status is unavailable or omits Umask.
-func applyProcessUmask(dir string, requested os.FileMode) (os.FileMode, error) {
+// /proc/self/status and falls back to an empty O_EXCL same-directory probe
+// (confined through root when non-nil) if /proc/self/status is unavailable or
+// omits Umask.
+func applyProcessUmask(root *os.Root, dir string, requested os.FileMode) (os.FileMode, error) {
 	perm := requested & 0o777
 	if data, err := os.ReadFile("/proc/self/status"); err == nil {
-		for line := range bytes.SplitSeq(data, []byte{'\n'}) {
-			if val, ok := bytes.CutPrefix(line, []byte("Umask:")); ok {
-				if n, err := strconv.ParseUint(string(bytes.TrimSpace(val)), 8, 32); err == nil {
-					return perm &^ (os.FileMode(n) & 0o777), nil
-				}
-			}
+		if mask, ok := parseProcStatusUmask(data); ok {
+			return perm &^ mask, nil
 		}
 	}
-	return probeModeWithUmask(dir, perm)
+	return probeModeWithUmask(root, dir, perm)
 }

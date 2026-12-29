@@ -15,19 +15,37 @@
 package filesystem
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 )
+
+// parseProcStatusUmask extracts the octal Umask field from Linux
+// /proc/self/status content. It returns (0, false) when the line is missing or
+// malformed.
+func parseProcStatusUmask(data []byte) (os.FileMode, bool) {
+	for line := range bytes.SplitSeq(data, []byte{'\n'}) {
+		if val, ok := bytes.CutPrefix(line, []byte("Umask:")); ok {
+			if n, err := strconv.ParseUint(string(bytes.TrimSpace(val)), 8, 32); err == nil {
+				return os.FileMode(n) & 0o777, true
+			}
+			return 0, false
+		}
+	}
+	return 0, false
+}
 
 // probeModeWithUmask determines the effective permission bits for requested
 // under the current process umask without mutating process-wide umask state.
-// It creates an empty O_EXCL probe file in dir at requested mode, reads its
-// resulting permissions via f.Stat, and removes the probe before returning.
-func probeModeWithUmask(dir string, requested os.FileMode) (os.FileMode, error) {
+// When root is non-nil, the empty O_EXCL probe file is created and removed
+// through root so confinement holds even when /proc/self/status omits Umask
+// (for example on gVisor).
+func probeModeWithUmask(root *os.Root, dir string, requested os.FileMode) (os.FileMode, error) {
 	perm := requested & 0o777
 	var randBuf [8]byte
 	for range 16 {
@@ -35,7 +53,15 @@ func probeModeWithUmask(dir string, requested os.FileMode) (os.FileMode, error) 
 			return 0, fmt.Errorf("generate mode probe name: %w", err)
 		}
 		probePath := filepath.Join(dir, ".sha256-mode-"+hex.EncodeToString(randBuf[:]))
-		f, err := os.OpenFile(probePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		var (
+			f   *os.File
+			err error
+		)
+		if root != nil {
+			f, err = root.OpenFile(probePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		} else {
+			f, err = os.OpenFile(probePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		}
 		if errors.Is(err, os.ErrExist) {
 			continue
 		}
@@ -44,7 +70,7 @@ func probeModeWithUmask(dir string, requested os.FileMode) (os.FileMode, error) 
 		}
 		info, statErr := f.Stat()
 		_ = f.Close()
-		_ = os.Remove(probePath)
+		_ = removeAt(root, probePath)
 		if statErr != nil {
 			return 0, statErr
 		}

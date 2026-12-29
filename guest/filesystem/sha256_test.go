@@ -178,10 +178,14 @@ type failingReadStream struct {
 func (s *failingReadStream) Context() context.Context { return s.ctx }
 
 func (s *failingReadStream) Send(m *ateenvv1alpha.ReadFileResponse) error {
-	if len(s.sent) >= s.failAfter {
+	cp := &ateenvv1alpha.ReadFileResponse{
+		Chunk:  append([]byte(nil), m.GetChunk()...),
+		Sha256: m.GetSha256(),
+	}
+	s.sent = append(s.sent, cp)
+	if len(s.sent) > s.failAfter {
 		return s.sendErr
 	}
-	s.sent = append(s.sent, m)
 	return nil
 }
 
@@ -234,29 +238,30 @@ func TestSH3ReadFileErrorOmitsSHA256(t *testing.T) {
 		})
 	}
 
-	if os.Geteuid() != 0 {
-		t.Run("permission-denied-file", func(t *testing.T) {
-			stream, err := client.ReadFile(context.Background(), &ateenvv1alpha.ReadFileRequest{Path: "noread.txt"})
+	t.Run("permission-denied-file", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("running as root bypasses permission checks")
+		}
+		stream, err := client.ReadFile(context.Background(), &ateenvv1alpha.ReadFileRequest{Path: "noread.txt"})
+		if err != nil {
+			if status.Code(err) != codes.PermissionDenied {
+				t.Fatalf("code = %v, want PermissionDenied", status.Code(err))
+			}
+			return
+		}
+		for {
+			msg, err := stream.Recv()
 			if err != nil {
 				if status.Code(err) != codes.PermissionDenied {
-					t.Fatalf("code = %v, want PermissionDenied", status.Code(err))
+					t.Fatalf("code = %v, want PermissionDenied (%v)", status.Code(err), err)
 				}
 				return
 			}
-			for {
-				msg, err := stream.Recv()
-				if err != nil {
-					if status.Code(err) != codes.PermissionDenied {
-						t.Fatalf("code = %v, want PermissionDenied (%v)", status.Code(err), err)
-					}
-					return
-				}
-				if msg.GetSha256() != "" {
-					t.Errorf("unexpected sha256 %q", msg.GetSha256())
-				}
+			if msg.GetSha256() != "" {
+				t.Errorf("unexpected sha256 %q", msg.GetSha256())
 			}
-		})
-	}
+		}
+	})
 
 	t.Run("mid-stream-send-error", func(t *testing.T) {
 		p := filepath.Join(dir, "multi.bin")
@@ -272,6 +277,9 @@ func TestSH3ReadFileErrorOmitsSHA256(t *testing.T) {
 		err := svc.ReadFile(&ateenvv1alpha.ReadFileRequest{Path: "multi.bin"}, fs)
 		if status.Code(err) != codes.Canceled {
 			t.Fatalf("code = %v, want Canceled (%v)", status.Code(err), err)
+		}
+		if len(fs.sent) != 2 {
+			t.Fatalf("attempted Send count = %d, want 2", len(fs.sent))
 		}
 		for i, m := range fs.sent {
 			if m.GetSha256() != "" {
@@ -573,23 +581,198 @@ func TestSH5WriteFileExpectedSHA256MatchAtomicRename(t *testing.T) {
 
 	t.Run("probe-mode-with-umask-matches-direct-create", func(t *testing.T) {
 		probeDir := t.TempDir()
+		root, err := os.OpenRoot(probeDir)
+		if err != nil {
+			t.Fatalf("OpenRoot: %v", err)
+		}
+		defer root.Close()
+		wantMode0777 := directCreateMode(t, 0777)
+		wantMode0666 := directCreateMode(t, 0666)
 		for _, tc := range []struct {
 			requested os.FileMode
 			want      os.FileMode
 		}{
+			{0777, wantMode0777},
+			{0666, wantMode0666},
 			{0755, wantMode0755},
 			{0644, wantMode0644},
 		} {
-			got, err := probeModeWithUmask(probeDir, tc.requested)
+			got, err := probeModeWithUmask(root, ".", tc.requested)
 			if err != nil {
-				t.Fatalf("probeModeWithUmask(%04o): %v", tc.requested, err)
+				t.Fatalf("probeModeWithUmask(root, %04o): %v", tc.requested, err)
 			}
 			if got != tc.want {
-				t.Errorf("probeModeWithUmask(%04o) = %04o, want %04o", tc.requested, got, tc.want)
+				t.Errorf("probeModeWithUmask(root, %04o) = %04o, want %04o", tc.requested, got, tc.want)
 			}
 		}
 		if temps := listTempFiles(t, probeDir); len(temps) != 0 {
 			t.Errorf("leftover probe files: %v", temps)
+		}
+	})
+
+	t.Run("parse-proc-status-umask", func(t *testing.T) {
+		if m, ok := parseProcStatusUmask([]byte("Name:\ttest\nUmask:\t0027\nState:\tR\n")); !ok || m != 0o027 {
+			t.Errorf("valid Umask = (%04o, %v), want (0027, true)", m, ok)
+		}
+		if _, ok := parseProcStatusUmask([]byte("Name:\ttest\nState:\tR\n")); ok {
+			t.Errorf("missing Umask line unexpectedly succeeded")
+		}
+		if _, ok := parseProcStatusUmask([]byte("Name:\ttest\nUmask:\tnot-octal\n")); ok {
+			t.Errorf("malformed Umask line unexpectedly succeeded")
+		}
+	})
+
+	t.Run("new-file-umask-and-mode-masking", func(t *testing.T) {
+		wantMode0777 := directCreateMode(t, 0777)
+		wantMode0666 := directCreateMode(t, 0666)
+		for _, tc := range []struct {
+			name string
+			mode uint32
+			want os.FileMode
+		}{
+			{"mode-0777", 0o777, wantMode0777},
+			{"mode-0666", 0o666, wantMode0666},
+			{"mode-setuid-0755", uint32(os.ModeSetuid | 0o755), wantMode0755},
+			{"mode-0100644", 0o100644, wantMode0644},
+		} {
+			data := []byte("payload-" + tc.name)
+			ws := &scriptedWriteStream{
+				ctx: context.Background(),
+				reqs: []*ateenvv1alpha.WriteFileRequest{
+					{Path: tc.name + ".bin", Mode: tc.mode, ExpectedSha256: sha256Hex(data), Chunk: data},
+				},
+			}
+			if err := svc.WriteFile(ws); err != nil {
+				t.Fatalf("WriteFile(%s): %v", tc.name, err)
+			}
+			info, err := os.Lstat(filepath.Join(dir, tc.name+".bin"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode() != tc.want {
+				t.Errorf("%s mode = %v (%04o), want %v (%04o)", tc.name, info.Mode(), info.Mode().Perm(), tc.want, tc.want)
+			}
+		}
+	})
+
+	t.Run("preserves-existing-0755-0640-0444-and-clears-sticky-bit", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			initMode os.FileMode
+			wantPerm os.FileMode
+		}{
+			{"keep-0755", 0755, 0755},
+			{"keep-0640", 0640, 0640},
+			{"keep-0444", 0444, 0444},
+			{"clear-sticky", os.ModeSticky | 0644, 0644},
+		} {
+			p := filepath.Join(dir, tc.name+".txt")
+			if err := os.WriteFile(p, []byte("old"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(p, tc.initMode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(p, 0644) })
+			data := []byte("new-" + tc.name)
+			ws := &scriptedWriteStream{
+				ctx: context.Background(),
+				reqs: []*ateenvv1alpha.WriteFileRequest{
+					{Path: tc.name + ".txt", Mode: 0600, ExpectedSha256: sha256Hex(data), Chunk: data},
+				},
+			}
+			if err := svc.WriteFile(ws); err != nil {
+				t.Fatalf("WriteFile(%s): %v", tc.name, err)
+			}
+			info, err := os.Lstat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Mode() != tc.wantPerm {
+				t.Errorf("%s mode = %v (%04o), want %v (%04o)", tc.name, info.Mode(), info.Mode().Perm(), tc.wantPerm, tc.wantPerm)
+			}
+		}
+	})
+
+	t.Run("rejects-symlinked-parent-escape", func(t *testing.T) {
+		outside := t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(dir, "sym-parent-out")); err != nil {
+			t.Fatal(err)
+		}
+		data := []byte("escape")
+		ws := &scriptedWriteStream{
+			ctx: context.Background(),
+			reqs: []*ateenvv1alpha.WriteFileRequest{
+				{Path: "sym-parent-out/escaped.txt", ExpectedSha256: sha256Hex(data), Chunk: data},
+			},
+		}
+		err := svc.WriteFile(ws)
+		if status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("WriteFile via escaping parent symlink: code = %v, want PermissionDenied (%v)", status.Code(err), err)
+		}
+		if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+			t.Errorf("outside dir modified: entries=%v, err=%v", entries, err)
+		}
+	})
+
+	t.Run("missing-root-dir-with-dot-rejected-without-creating-root", func(t *testing.T) {
+		missingRoot := filepath.Join(t.TempDir(), "does-not-exist")
+		missingSvc := NewService(Config{RootDirectory: missingRoot})
+		ws := &scriptedWriteStream{
+			ctx: context.Background(),
+			reqs: []*ateenvv1alpha.WriteFileRequest{
+				{Path: ".", ExpectedSha256: emptySHA256},
+			},
+		}
+		err := missingSvc.WriteFile(ws)
+		if status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("WriteFile(.) on missing root: code = %v, want InvalidArgument (%v)", status.Code(err), err)
+		}
+		if _, statErr := os.Lstat(missingRoot); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("missing rootDir should not have been created: %v", statErr)
+		}
+	})
+
+	t.Run("fchmod-on-open-fd-resists-temp-symlink-swap", func(t *testing.T) {
+		outside := t.TempDir()
+		victim := filepath.Join(outside, "chmod-victim.txt")
+		if err := os.WriteFile(victim, []byte("secret"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(victim, 0600); err != nil {
+			t.Fatal(err)
+		}
+		data := []byte("swap-test-payload")
+		ws := &scriptedWriteStream{
+			ctx: context.Background(),
+			reqs: []*ateenvv1alpha.WriteFileRequest{
+				{Path: "swap-target.bin", Mode: 0755, ExpectedSha256: sha256Hex(data), Chunk: data[:4]},
+				{Chunk: data[4:]},
+			},
+			onRecv: func(idx int) error {
+				if idx == 1 {
+					temps := listTempFiles(t, dir)
+					if len(temps) != 1 {
+						t.Fatalf("expected 1 temp file, got %v", temps)
+					}
+					tp := filepath.Join(dir, temps[0])
+					if err := os.Remove(tp); err != nil {
+						t.Fatalf("Remove temp: %v", err)
+					}
+					if err := os.Symlink(victim, tp); err != nil {
+						t.Fatalf("Symlink temp->victim: %v", err)
+					}
+				}
+				return nil
+			},
+		}
+		_ = svc.WriteFile(ws)
+		info, err := os.Lstat(victim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0600 {
+			t.Errorf("outside victim perm = %04o, want untouched 0600", info.Mode().Perm())
 		}
 	})
 
@@ -607,7 +790,7 @@ func TestSH5WriteFileExpectedSHA256MatchAtomicRename(t *testing.T) {
 		}
 		err := svc.WriteFile(ws)
 		if status.Code(err) != codes.Internal {
-			t.Errorf("WriteFile under regular-file parent: code = %v, want Internal (%v)", status.Code(err), err)
+			t.Fatalf("WriteFile under regular-file parent: code = %v, want Internal (%v)", status.Code(err), err)
 		}
 		if !strings.Contains(err.Error(), "failed to stat file") {
 			t.Errorf("WriteFile under regular-file parent: err = %v, want 'failed to stat file'", err)
@@ -617,7 +800,10 @@ func TestSH5WriteFileExpectedSHA256MatchAtomicRename(t *testing.T) {
 		}
 
 		// Unsearchable parent directory -> EACCES from os.Lstat -> PermissionDenied.
-		if os.Geteuid() != 0 {
+		t.Run("unsearchable-parent", func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Skip("running as root bypasses permission checks")
+			}
 			noSearch := filepath.Join(dir, "no-search")
 			if err := os.Mkdir(noSearch, 0755); err != nil {
 				t.Fatal(err)
@@ -637,7 +823,7 @@ func TestSH5WriteFileExpectedSHA256MatchAtomicRename(t *testing.T) {
 			if status.Code(errPerm) != codes.PermissionDenied {
 				t.Errorf("WriteFile under 0000 parent: code = %v, want PermissionDenied (%v)", status.Code(errPerm), errPerm)
 			}
-		}
+		})
 	})
 }
 
@@ -706,6 +892,54 @@ func TestSH6WriteFileExpectedSHA256MismatchPreservesTarget(t *testing.T) {
 		}
 		if temps := listTempFiles(t, sub); len(temps) != 0 {
 			t.Errorf("leftover temp files: %v", temps)
+		}
+	})
+
+	t.Run("temp-file-stays-0600-on-mismatch-before-unlink", func(t *testing.T) {
+		svc := NewService(Config{RootDirectory: dir})
+		var heldFD *os.File
+		t.Cleanup(func() {
+			if heldFD != nil {
+				_ = heldFD.Close()
+			}
+		})
+		ws := &scriptedWriteStream{
+			ctx: context.Background(),
+			reqs: []*ateenvv1alpha.WriteFileRequest{
+				{Path: "mismatch-mode.bin", Mode: 0755, ExpectedSha256: wrong, Chunk: []byte("part1")},
+				{Chunk: []byte("part2")},
+			},
+			onRecv: func(idx int) error {
+				if idx == 1 {
+					temps := listTempFiles(t, dir)
+					if len(temps) != 1 {
+						t.Fatalf("expected 1 temp file during write, got %v", temps)
+					}
+					var err error
+					heldFD, err = os.Open(filepath.Join(dir, temps[0]))
+					if err != nil {
+						t.Fatalf("open temp fd: %v", err)
+					}
+				}
+				return nil
+			},
+		}
+		err := svc.WriteFile(ws)
+		if status.Code(err) != codes.DataLoss {
+			t.Fatalf("code = %v, want DataLoss (%v)", status.Code(err), err)
+		}
+		if heldFD == nil {
+			t.Fatal("failed to capture open fd to staged temp file")
+		}
+		info, statErr := heldFD.Stat()
+		if statErr != nil {
+			t.Fatalf("Stat held fd after unlink: %v", statErr)
+		}
+		if info.Mode().Perm() != 0600 {
+			t.Errorf("staged temp file mode on mismatch = %04o, want untouched 0600 (chmod must not run before digest compare)", info.Mode().Perm())
+		}
+		if temps := listTempFiles(t, dir); len(temps) != 0 {
+			t.Errorf("leftover temp files after mismatch: %v", temps)
 		}
 	})
 }
@@ -777,28 +1011,29 @@ func TestSH7WriteFileEarlyCancelCleansUpTempFile(t *testing.T) {
 		}
 	})
 
-	if os.Geteuid() != 0 {
-		t.Run("readonly-parent-returns-permission-denied", func(t *testing.T) {
-			roDir := filepath.Join(dir, "ro")
-			if err := os.Mkdir(roDir, 0555); err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = os.Chmod(roDir, 0755) })
-			ws := &scriptedWriteStream{
-				ctx: context.Background(),
-				reqs: []*ateenvv1alpha.WriteFileRequest{
-					{Path: "ro/file.txt", ExpectedSha256: emptySHA256},
-				},
-			}
-			err := svc.WriteFile(ws)
-			if status.Code(err) != codes.PermissionDenied {
-				t.Fatalf("code = %v, want PermissionDenied (%v)", status.Code(err), err)
-			}
-			if temps := listTempFiles(t, roDir); len(temps) != 0 {
-				t.Errorf("leftover temp files: %v", temps)
-			}
-		})
-	}
+	t.Run("readonly-parent-returns-permission-denied", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("running as root bypasses permission checks")
+		}
+		roDir := filepath.Join(dir, "ro")
+		if err := os.Mkdir(roDir, 0555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roDir, 0755) })
+		ws := &scriptedWriteStream{
+			ctx: context.Background(),
+			reqs: []*ateenvv1alpha.WriteFileRequest{
+				{Path: "ro/file.txt", ExpectedSha256: emptySHA256},
+			},
+		}
+		err := svc.WriteFile(ws)
+		if status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("code = %v, want PermissionDenied (%v)", status.Code(err), err)
+		}
+		if temps := listTempFiles(t, roDir); len(temps) != 0 {
+			t.Errorf("leftover temp files: %v", temps)
+		}
+	})
 }
 
 // TestSH8WriteFileSeekOffsetHashesStreamedBytesOnly checks SH-8: WriteFile
@@ -1012,12 +1247,13 @@ func TestSH10WriteFileExpectedSHA256ValidationAndFirstMsgOnly(t *testing.T) {
 
 	t.Run("path-errors-before-seek-and-sha256", func(t *testing.T) {
 		for _, tc := range []struct {
-			name string
-			path string
-			want codes.Code
+			name    string
+			path    string
+			want    codes.Code
+			wantMsg string
 		}{
-			{"empty-path", "", codes.InvalidArgument},
-			{"outside-root", "../escape/f.txt", codes.PermissionDenied},
+			{"empty-path", "", codes.InvalidArgument, "file path cannot be empty"},
+			{"outside-root", "../escape/f.txt", codes.PermissionDenied, "outside sandbox root directory"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				stream, err := client.WriteFile(context.Background())
@@ -1035,7 +1271,55 @@ func TestSH10WriteFileExpectedSHA256ValidationAndFirstMsgOnly(t *testing.T) {
 				if status.Code(err) != tc.want {
 					t.Fatalf("code = %v, want %v (%v)", status.Code(err), tc.want, err)
 				}
+				if !strings.Contains(err.Error(), tc.wantMsg) {
+					t.Errorf("err = %q, want substring %q", err.Error(), tc.wantMsg)
+				}
 			})
+		}
+	})
+
+	t.Run("negative-seek-before-malformed-sha256", func(t *testing.T) {
+		stream, err := client.WriteFile(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Send(&ateenvv1alpha.WriteFileRequest{
+			Path:           "order-check/f.txt",
+			SeekOffset:     -1,
+			ExpectedSha256: "BAD",
+		}); err != nil && !errors.Is(err, io.EOF) {
+			t.Fatal(err)
+		}
+		_, err = stream.CloseAndRecv()
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "seek_offset cannot be negative") {
+			t.Fatalf("err = %v, want InvalidArgument(seek_offset cannot be negative)", err)
+		}
+	})
+
+	t.Run("empty-chunk1-sha256-ignores-mismatching-chunk2-sha256", func(t *testing.T) {
+		data := []byte("chunk2-expected-ignored")
+		stream, err := client.WriteFile(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Send(&ateenvv1alpha.WriteFileRequest{
+			Path:  "empty-c1-sha.txt",
+			Chunk: data[:6],
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Send(&ateenvv1alpha.WriteFileRequest{
+			ExpectedSha256: strings.Repeat("f", 64),
+			Chunk:          data[6:],
+		}); err != nil {
+			t.Fatal(err)
+		}
+		resp, err := stream.CloseAndRecv()
+		if err != nil {
+			t.Fatalf("CloseAndRecv: %v", err)
+		}
+		if want := sha256Hex(data); resp.GetSha256() != want {
+			t.Errorf("sha256 = %q, want %q", resp.GetSha256(), want)
 		}
 	})
 }

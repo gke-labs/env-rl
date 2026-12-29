@@ -20,7 +20,7 @@ import "os"
 
 // applyProcessUmask masks requested with the current process umask without
 // mutating process-wide umask state by using an empty O_EXCL same-directory
-// probe file.
-func applyProcessUmask(dir string, requested os.FileMode) (os.FileMode, error) {
-	return probeModeWithUmask(dir, requested)
+// probe file (confined through root when non-nil).
+func applyProcessUmask(root *os.Root, dir string, requested os.FileMode) (os.FileMode, error) {
+	return probeModeWithUmask(root, dir, requested)
 }

@@ -1035,11 +1035,11 @@ type ReadFileRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Absolute or workspace-relative path of the file to read.
 	Path string `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
-	// Optional POSIX file mode permission (e.g. 0644). When set and the file
-	// does not exist, it is created empty with this mode (parent directories
-	// included) and the stream sends one trailing empty-chunk message carrying
-	// sha256. When zero, a missing file is a NOT_FOUND error. Existing files are
-	// never modified.
+	// Optional POSIX file mode permission (e.g. 0644). When permission bits are
+	// set (mode & 0777 != 0) and the file does not exist, it is created empty
+	// with mode & 0777 (parent directories included) and the stream sends one
+	// trailing empty-chunk message carrying sha256. When mode & 0777 == 0, a
+	// missing file is a NOT_FOUND error. Existing files are never modified.
 	Mode          uint32 `protobuf:"varint,2,opt,name=mode,proto3" json:"mode,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -1157,9 +1157,12 @@ type WriteFileRequest struct {
 	Path string `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
 	// Optional POSIX file mode permission (e.g. 0644 or 0755), applied when the
 	// file is created. With expected_sha256 and seek_offset == 0, an existing
-	// regular file keeps its mode, a new file gets mode & 0777 (or 0644 when
-	// zero) with the process umask applied, and a symlink at the target path is
-	// replaced with a new regular file rather than followed.
+	// regular file keeps its permission bits (0777, clearing special bits; a
+	// 0444 file in a writable directory is replaced), a new file gets
+	// mode & 0777 (or 0644 when zero) with the process umask applied, a symlink
+	// or FIFO at the target path is replaced with a new regular file rather than
+	// followed, and targeting the sandbox root or an existing directory returns
+	// INVALID_ARGUMENT.
 	Mode uint32 `protobuf:"varint,2,opt,name=mode,proto3" json:"mode,omitempty"`
 	// Byte offset at which writing starts. Zero, the default, truncates the
 	// file and rewrites it from the beginning. A positive offset keeps existing
@@ -1175,11 +1178,17 @@ type WriteFileRequest struct {
 	// INVALID_ARGUMENT before creating any parent directory, target file, or
 	// temporary file. With seek_offset == 0, the guest writes into a sibling
 	// temporary file and atomically renames it into place on match (replacing
-	// any symlink at the target path rather than following it), or removes the
-	// temporary file and returns DATA_LOSS on mismatch without modifying any
-	// existing target file. With seek_offset > 0, the digest covers only the
-	// bytes streamed in this RPC (not zero-fill); writes occur in place, and a
-	// mismatch returns DATA_LOSS without rolling back the in-place write.
+	// any symlink, FIFO, or 0444 file in a writable directory rather than
+	// following it, and rejecting the sandbox root or an existing directory with
+	// INVALID_ARGUMENT), or removes the temporary file and returns DATA_LOSS on
+	// mismatch without modifying any existing target file. With seek_offset > 0,
+	// the digest covers only the bytes streamed in this RPC (not zero-fill);
+	// writes occur in place, and a mismatch returns DATA_LOSS without rolling
+	// back the in-place write. Older guests return WriteFileResponse.sha256 ==
+	// ""; guests built from 66c34639 before file_sha256 reject non-empty
+	// expected_sha256 with INVALID_ARGUMENT ("carries field numbers"), while
+	// pre-66c34639 guests ignore expected_sha256 and write without verifying, so
+	// callers must check WriteFileResponse.sha256 != "" to confirm verification.
 	ExpectedSha256 string `protobuf:"bytes,5,opt,name=expected_sha256,json=expectedSha256,proto3" json:"expected_sha256,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache

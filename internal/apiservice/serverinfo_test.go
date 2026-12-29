@@ -218,8 +218,8 @@ func TestSH12GetServerInfoListsFileSHA256(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if !slices.Contains(resp.GetFeatures(), FeatureFileSHA256) {
-			t.Errorf("%s: features = %v, want %q listed", name, resp.GetFeatures(), FeatureFileSHA256)
+		if !slices.Contains(resp.GetFeatures(), "file_sha256") {
+			t.Errorf("%s: features = %v, want %q listed", name, resp.GetFeatures(), "file_sha256")
 		}
 	}
 }
