@@ -3071,7 +3071,7 @@ func mh9Egress() []networkingv1.NetworkPolicyEgressRule {
 }
 
 // TestMH6ManifestNoNetworkPolicyByDefault: MH-6, no NetworkPolicy without
-// --network-policy, and its two companion flags fail without it.
+// --network-policy, and its three companion flags fail without it.
 func TestMH6ManifestNoNetworkPolicyByDefault(t *testing.T) {
 	for name, extra := range mh1Cases {
 		t.Run(name, func(t *testing.T) {
@@ -3086,6 +3086,7 @@ func TestMH6ManifestNoNetworkPolicyByDefault(t *testing.T) {
 	}
 	checkManifestFails(t, []string{"--network-policy-ingress-namespaces=probe"}, "--network-policy-ingress-namespaces", "--network-policy")
 	checkManifestFails(t, []string{"--environment-metadata", "--network-policy-kube-api=10.0.0.2:443"}, "--network-policy-kube-api", "--network-policy")
+	checkManifestFails(t, []string{"--network-policy-oidc-issuer=203.0.113.10:443"}, "--network-policy-oidc-issuer", "--network-policy")
 }
 
 // TestMH7NetworkPolicyIngress: MH-7, the policy selects ate-env-api, has
@@ -3191,7 +3192,8 @@ func TestMH9NetworkPolicyEgress(t *testing.T) {
 }
 
 // TestMH10NetworkPolicyKubeAPI: MH-10, --environment-metadata needs
-// --network-policy-kube-api, and each value adds one ipBlock rule.
+// --network-policy-kube-api, and each unique CIDR and port pair adds one
+// ipBlock rule.
 func TestMH10NetworkPolicyKubeAPI(t *testing.T) {
 	kubeAPI := func(cidr string, port int32) networkingv1.NetworkPolicyEgressRule {
 		return networkingv1.NetworkPolicyEgressRule{
@@ -3209,6 +3211,8 @@ func TestMH10NetworkPolicyKubeAPI(t *testing.T) {
 		{[]string{"--network-policy-kube-api=[fd00::/64]:6443"}, []networkingv1.NetworkPolicyEgressRule{kubeAPI("fd00::/64", 6443)}},
 		{[]string{"--network-policy-kube-api=10.0.0.2:443,10.0.0.3:443", "--network-policy-kube-api=[fd00::1]:65535"},
 			[]networkingv1.NetworkPolicyEgressRule{kubeAPI("10.0.0.2/32", 443), kubeAPI("10.0.0.3/32", 443), kubeAPI("fd00::1/128", 65535)}},
+		{[]string{"--network-policy-kube-api=10.0.0.2:443,10.0.0.2/32:443", "--network-policy-kube-api=10.0.0.2:443"},
+			[]networkingv1.NetworkPolicyEgressRule{kubeAPI("10.0.0.2/32", 443)}},
 	} {
 		np := manifestNetworkPolicy(t, append(tc.flags, "--environment-metadata")...)
 		if want := append(mh9Egress(), tc.want...); !reflect.DeepEqual(np.Spec.Egress, want) {

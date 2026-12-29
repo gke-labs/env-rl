@@ -227,9 +227,9 @@ Proposed, to be decided in the review:
   fake router, and assert `403` before any dial or wake.
 - `CA-21` deploys a policy in the Kind E2E job that binds a test pod's OIDC principal to one
   atespace, and checks that a create in another atespace gets `PermissionDenied`. The job's last
-  phase redeploys `ate-env-api` over TLS with the OIDC provider and the policy, and without the
-  NetworkPolicy of `MH-13`, which `--api-oidc-config-file` refuses. The checks of `MH-13` run before
-  it.
+  phase redeploys `ate-env-api` over TLS with the OIDC provider, the policy, and `--network-policy`
+  with `--network-policy-kube-api` for the cluster API server endpoints. The checks of `MH-13` run
+  before it.
 
 ## Pull requests
 
