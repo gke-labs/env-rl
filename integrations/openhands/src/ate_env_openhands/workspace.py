@@ -50,8 +50,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 import hashlib
 import hmac
+import json
 import logging
 import math
 import os
@@ -153,6 +155,8 @@ STATE_READ_TIMEOUT = 5.0
 ALIVE_PROBE_TIMEOUT = 5.0
 # Deadline of the initial identity probe after the first health wait (OH-29).
 START_PROBE_TIMEOUT = 10.0
+# Adaptive retry backoff schedule in seconds for _wait_for_health (OH-44).
+ATTACH_POLL_BACKOFF_S: tuple[float, ...] = (0.05, 0.1, 0.25, 0.5, 1.0)
 
 # HTTP statuses that may come from either the proxy/router on a lost sandbox
 # or from the agent-server itself; text/plain answers (or empty 500s) are
@@ -359,6 +363,63 @@ def _tls_failed(exc: BaseException) -> bool:
 
 def _new_env_id() -> str:
     return f"oh-{secrets.token_hex(6)}"
+
+
+def _emit_attach_trace(
+    *,
+    env_id: str | None,
+    atespace: str,
+    image: str | None,
+    timings: Mapping[str, float],
+    ok: bool,
+    err: str = "",
+    attached: bool = False,
+    skip_ensure_working_dir: bool = False,
+    skip_version_check: bool = False,
+) -> None:
+    """Append a v1 JSONL attach sidecar record when ATE_ENV_ATTACH_TRACE_DIR is set (OH-43).
+
+    Uses a dedicated sidecar directory rather than ATE_ENV_TRACE_DIR so
+    ``traces/*.jsonl`` stays strictly within ``schema.ValidTraceOps``.
+    """
+    trace_dir = os.environ.get("ATE_ENV_ATTACH_TRACE_DIR", "").strip()
+    if not trace_dir:
+        return
+    tags: dict[str, str] = {
+        "atespace": atespace,
+        "mode": "attach" if attached else "create",
+        "skip_ensure_working_dir": str(skip_ensure_working_dir).lower(),
+        "skip_version_check": str(skip_version_check).lower(),
+    }
+    for phase, dur_s in timings.items():
+        if phase != "total_s":
+            tags[f"phase_{phase}_ms"] = f"{dur_s * 1000.0:.3f}"
+    record = {
+        "schema_version": "v1",
+        "record_type": "openhands_attach",
+        "ts": datetime.datetime.now(datetime.UTC).isoformat().replace("+00:00", "Z"),
+        "run_id": os.environ.get("ATE_BENCH_RUN_ID", ""),
+        "job": os.environ.get("ATE_BENCH_JOB_NAME", ""),
+        "worker": f"pid-{os.getpid()}",
+        "env": env_id or "",
+        "image": image or "",
+        "op": "attach",
+        "dur_ms": round(timings.get("total_s", 0.0) * 1000.0, 3),
+        "ok": ok,
+        "err": _redact(err) if err else "",
+        "tags": tags,
+    }
+    line = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+    try:
+        os.makedirs(trace_dir, exist_ok=True)
+        path = os.path.join(trace_dir, f"openhands-attach-{os.getpid()}.jsonl")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        logger.debug("attach trace write skipped: %s", exc)
 
 
 def _may_exist_after(exc: BaseException) -> bool:
@@ -940,6 +1001,16 @@ class AteEnvWorkspace(RemoteWorkspace):
         description="Delete the environment in cleanup(). Unset means: delete it when "
         "this workspace created it, keep it when attached with env_id.",
     )
+    skip_ensure_working_dir: bool = Field(
+        default=False,
+        description="Skip the startup `mkdir -p <working_dir>` command when the "
+        "template image already provides working_dir (OH-45).",
+    )
+    skip_version_check: bool = Field(
+        default=False,
+        description="Skip the informational startup SDK/agent-server version check "
+        "when versions are pinned by the template image (OH-45).",
+    )
 
     # Ownership, set only after the create or the attach succeeds. A copy
     # carries _is_copy and never deletes. A plain flag, not a weakref: the
@@ -948,6 +1019,8 @@ class AteEnvWorkspace(RemoteWorkspace):
     _created: bool = PrivateAttr(default=False)
     _attached: bool = PrivateAttr(default=False)
     _deleted: bool = PrivateAttr(default=False)
+    # Per-sub-phase attach timings in seconds (OH-43).
+    _attach_timings: dict[str, float] = PrivateAttr(default_factory=dict)
     # First non-empty control-plane UID and guest boot ID returned by probes
     # (OH-29). Plain strings so model_copy(deep=True) preserves them.
     _uid: str = PrivateAttr(default="")
@@ -1005,27 +1078,78 @@ class AteEnvWorkspace(RemoteWorkspace):
             tls_context_from_env(_base_url(self.api_url))
         self._resolve_auth()
 
-        if self.env_id is None:
-            self._create()
-        else:
-            self._call(self._ate().get(self.env_id, atespace=self.atespace))
-            self._attached = True
-            logger.info("Attached to environment %s/%s", self.atespace, self.env_id)
+        t_total = time.monotonic()
+        timings: dict[str, float] = {}
+        ok = False
+        err_text = ""
 
-        # Everything past the create must clean up on failure: the caller gets
-        # no object to close when the constructor raises.
+        def _timed(phase: str, fn: Callable[[], Any]) -> Any:
+            t_phase = time.monotonic()
+            try:
+                return fn()
+            finally:
+                timings[phase] = time.monotonic() - t_phase
+
+        # Everything from create/get onward is timed and emitted to the sidecar.
+        # Anything past create must clean up on failure; total_s excludes cleanup.
+        created_or_attached = False
         try:
-            self._set_host()
-            self._wait_for_health(timeout=self.health_check_timeout)
-            self._record_initial_identity()
+            def _do_get_or_create() -> None:
+                if self.env_id is None:
+                    self._create()
+                else:
+                    self._call(self._ate().get(self.env_id, atespace=self.atespace))
+                    self._attached = True
+                    logger.info("Attached to environment %s/%s", self.atespace, self.env_id)
+
+            _timed("get_or_create", _do_get_or_create)
+            created_or_attached = True
+
+            _timed("set_host", self._set_host)
+            _timed("wait_for_health", lambda: self._wait_for_health(timeout=self.health_check_timeout))
+            _timed("record_initial_identity", self._record_initial_identity)
+
             super().model_post_init(context)
-            self._check_session_key()
-            self._ensure_working_dir()
-            self._check_versions()
+
+            _timed("check_session_key", self._check_session_key)
+
+            if self.skip_ensure_working_dir:
+                timings["ensure_working_dir"] = 0.0
+            else:
+                _timed("ensure_working_dir", self._ensure_working_dir)
+
+            if self.skip_version_check:
+                timings["check_versions"] = 0.0
+            else:
+                _timed("check_versions", self._check_versions)
+
+            ok = True
+            timings["total_s"] = time.monotonic() - t_total
             logger.info("ate-env workspace is ready at %s", _redact(self.host))
-        except Exception:
-            self.cleanup()
+        except Exception as exc:
+            timings["total_s"] = time.monotonic() - t_total
+            err_text = f"{type(exc).__name__}: {exc}"
+            if created_or_attached:
+                self.cleanup()
             raise
+        finally:
+            self._attach_timings = dict(timings)
+            _emit_attach_trace(
+                env_id=self.env_id,
+                atespace=self.atespace,
+                image=self.image,
+                timings=timings,
+                ok=ok,
+                err=err_text,
+                attached=self._attached,
+                skip_ensure_working_dir=self.skip_ensure_working_dir,
+                skip_version_check=self.skip_version_check,
+            )
+
+    @property
+    def attach_timings(self) -> dict[str, float]:
+        """Per-sub-phase workspace attach timings in seconds (OH-43)."""
+        return dict(self._attach_timings)
 
     def model_copy(self, *, update: dict[str, Any] | None = None, deep: bool = False):  # type: ignore[override]
         """Copy the configuration. The copy never deletes the environment and
@@ -1540,51 +1664,57 @@ class AteEnvWorkspace(RemoteWorkspace):
         last = "no attempt"
         next_state_check = 0.0
         checked_at_deadline = False
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            checked_at_deadline = False
-            # One attempt can wait for the rest of the budget: the Substrate
-            # router holds a request while the environment wakes, up to about
-            # 10 s, then answers 504 (or 503 with X-Env-State through a port
-            # proxy with the state check), which the loop retries. A shorter
-            # client timeout would only cut that hold short.
-            budget = max(remaining, 1.0)
-            headers = dict(self._headers)
-            try:
-                resp = httpx.get(url, headers=headers, verify=self._verify(),
-                                 timeout=httpx.Timeout(budget, connect=min(10.0, budget)))
-            except httpx.HTTPError as exc:
-                last = f"{type(exc).__name__}: {_redact(str(exc))}"
-                if _tls_failed(exc):
-                    raise ConnectionError(
-                        f"TLS to the port proxy failed ({last}); check the URL's scheme and "
-                        "SUBSTRATE_ENV_TLS_CA_FILE, _SERVER_NAME and _CLIENT_CERT") from exc
-            else:
-                code = resp.status_code
-                if 200 <= code < 300:
-                    return
-                last = _response_detail(resp)
-                self._raise_if_gone(resp, last)
-                if code in (401, 403):
-                    raise PermissionError(
-                        f"the port proxy refused the request for {self.atespace}/{self.env_id} "
-                        f"({last}); api_token / api_token_file must provide ate-env-api's bearer token")
-                if code == 400:
-                    raise ValueError(f"the port proxy rejected {url} ({last})")
-                if code == 404:
-                    self._raise_if_state_is_final(last, _read_timeout(deadline))
-                    next_state_check = time.monotonic() + STATE_CHECK_INTERVAL
-                    checked_at_deadline = time.monotonic() >= deadline
-            if time.monotonic() >= next_state_check:
-                next_state_check = time.monotonic() + STATE_CHECK_INTERVAL
-                self._raise_if_state_is_final(last, _read_timeout(deadline))
-                checked_at_deadline = time.monotonic() >= deadline
-            sleep_for = min(1.0, max(deadline - time.monotonic(), 0))
-            if sleep_for > 0:
+        attempt = 0
+        with httpx.Client(verify=self._verify()) as pool:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 checked_at_deadline = False
-                time.sleep(sleep_for)
+                # One attempt can wait for the rest of the budget: the Substrate
+                # router holds a request while the environment wakes, up to about
+                # 10 s, then answers 504 (or 503 with X-Env-State through a port
+                # proxy with the state check), which the loop retries. A shorter
+                # client timeout would only cut that hold short.
+                budget = max(remaining, 1.0)
+                headers = dict(self._headers)
+                req_timeout = httpx.Timeout(budget, connect=min(10.0, budget))
+                try:
+                    resp = pool.get(url, headers=headers, timeout=req_timeout)
+                except httpx.HTTPError as exc:
+                    last = f"{type(exc).__name__}: {_redact(str(exc))}"
+                    if _tls_failed(exc):
+                        raise ConnectionError(
+                            f"TLS to the port proxy failed ({last}); check the URL's scheme and "
+                            "SUBSTRATE_ENV_TLS_CA_FILE, _SERVER_NAME and _CLIENT_CERT"
+                        ) from exc
+                else:
+                    code = resp.status_code
+                    if 200 <= code < 300:
+                        return
+                    last = _response_detail(resp)
+                    self._raise_if_gone(resp, last)
+                    if code in (401, 403):
+                        raise PermissionError(
+                            f"the port proxy refused the request for {self.atespace}/{self.env_id} "
+                            f"({last}); api_token / api_token_file must provide ate-env-api's bearer token"
+                        )
+                    if code == 400:
+                        raise ValueError(f"the port proxy rejected {url} ({last})")
+                    if code == 404:
+                        self._raise_if_state_is_final(last, _read_timeout(deadline))
+                        next_state_check = time.monotonic() + STATE_CHECK_INTERVAL
+                        checked_at_deadline = time.monotonic() >= deadline
+                if time.monotonic() >= next_state_check:
+                    next_state_check = time.monotonic() + STATE_CHECK_INTERVAL
+                    self._raise_if_state_is_final(last, _read_timeout(deadline))
+                    checked_at_deadline = time.monotonic() >= deadline
+                backoff = ATTACH_POLL_BACKOFF_S[min(attempt, len(ATTACH_POLL_BACKOFF_S) - 1)]
+                attempt += 1
+                sleep_for = min(backoff, max(deadline - time.monotonic(), 0))
+                if sleep_for > 0:
+                    checked_at_deadline = False
+                    time.sleep(sleep_for)
         if not checked_at_deadline:
             self._raise_if_state_is_final(last, STATE_READ_TIMEOUT)
         raise RuntimeError(f"agent-server in {self.atespace}/{self.env_id} did not answer "
