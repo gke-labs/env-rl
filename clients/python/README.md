@@ -486,6 +486,11 @@ Each command gets its own guest timeout (120 seconds by default). A nonzero
 exit, timeout or failure to run stops the sequence and deletes the sandbox.
 If cancellation interrupts a command, retrying the recycle deletes it.
 
+Before recycling, wait for guest calls to finish and stop background writers.
+A late write can undo the reset after verification passes. If writers may still
+be running, discard the sandbox with `handle.release()` or
+`await handle.release_async()`.
+
 With `max_reuses=10`, the tenth recycle of the same sandbox deletes it without
 running the commands. Warming a sandbox does not count. The default has no
 limit. Custom drivers that pool sandboxes must carry the number of completed
