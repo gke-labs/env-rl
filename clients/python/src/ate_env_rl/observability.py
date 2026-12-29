@@ -48,7 +48,7 @@ import re
 import threading
 import time
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -646,7 +646,10 @@ class Observer:
     }
 
     @contextlib.contextmanager
-    def phase(self, name: str, *, backend: str = "-", family: str = "-") -> Iterator[Any]:
+    def phase(
+        self, name: str, *, backend: str = "-", family: str = "-",
+        _final_name: Callable[[], str] | None = None,
+    ) -> Iterator[Any]:
         """Time a phase.
 
         The status is ``error`` when the block raises, and ``cancelled`` when
@@ -679,6 +682,15 @@ class Observer:
                         )
                 raise
             finally:
+                # A failed reset turns recycle into release. Keep the entire
+                # operation in the phase, including the reset and runtime close.
+                if _final_name is not None and (actual := _final_name()) != name:
+                    name = actual
+                    if span is not None:
+                        try:
+                            span.update_name(f"{FLEET_SPAN_PREFIX}.{name}")
+                        except Exception:
+                            logger.debug("Failed to update phase span name", exc_info=True)
                 self.record_phase(
                     name, time.monotonic() - start, backend=backend, family=family, status=status
                 )

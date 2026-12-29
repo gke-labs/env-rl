@@ -16,11 +16,13 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import grpc
 import pytest
 
-from ate_env_rl import FleetConfig, SandboxFleet
+from ate_env_rl import FleetConfig, SandboxFleet, observability
 from ate_env_rl.async_fleet import AsyncSandboxFleet
 from ate_env_rl.config import ValidationError
 from ate_env_rl.types import EgressPolicy, Task
@@ -112,13 +114,51 @@ async def test_fl11_recycle_runs_one_command(fleet_api, fake_stack, option):
         assert (await call(fleet.acquire, TASK)).sandbox_id == handle.sandbox_id
 
 
-async def test_fl11_recycle_does_not_record_an_episode_command(fleet_api, spans):
+@pytest.mark.parametrize("code,action", [(0, "recycle"), (1, "release")])
+async def test_fl11_recycle_does_not_record_an_episode_command(fleet_api, fake_stack, spans, code, action):
+    _, fakes = fake_stack
+    fakes.processes.next_procs.append(FakeProc(exit_code=code))
     async with fleet_api(recycle_reset="reset", tracing={"enable_tracing": True}) as (fleet, call):
         handle = await call(fleet.acquire, TASK)
         await call(fleet.recycle, handle)
-        assert not any(
-            span.attributes.get("ate_env.first_command") for span in spans.get_finished_spans()
-        )
+        finished = spans.get_finished_spans()
+        assert not any(span.attributes.get("ate_env.first_command") for span in finished)
+        assert [sp.name for sp in finished if sp.name in {"ate_env_fleet.release", "ate_env_fleet.recycle"}] == [
+            f"ate_env_fleet.{action}"
+        ]
+
+
+@pytest.mark.parametrize("reset", [None, "clean"])
+async def test_fl11_phase_includes_reset_and_close(fleet_api, monkeypatch, reset):
+    async with fleet_api(recycle_reset=reset) as (fleet, call):
+        handle = await call(fleet.acquire, TASK)
+        observed = []
+        now = 0.0
+        monkeypatch.setattr(observability, "time", SimpleNamespace(monotonic=lambda: now))
+
+        def record(name, duration, *, status, **kwargs):
+            observed.append((name, duration, status))
+
+        def run(*args, **kwargs):
+            nonlocal now
+            now += 5
+            return SimpleNamespace(ok=True)
+
+        def close():
+            nonlocal now
+            now += 1
+            raise RuntimeError("close failed")
+
+        monkeypatch.setattr(fleet.observer, "record_phase", record)
+        if isinstance(fleet, AsyncSandboxFleet):
+            monkeypatch.setattr(handle.runtime, "exec_async", AsyncMock(side_effect=run))
+            monkeypatch.setattr(handle.runtime, "close_async", AsyncMock(side_effect=close))
+        else:
+            monkeypatch.setattr(handle.runtime, "exec", run)
+            monkeypatch.setattr(handle.runtime, "close", close)
+        with pytest.raises(RuntimeError, match="close failed"):
+            await call(fleet.recycle, handle)
+        assert observed == [("recycle", 6 if reset else 1, "error")]
 
 
 @pytest.mark.parametrize("stage", ["reset", "verify"])

@@ -1498,12 +1498,16 @@ class SandboxFleet:
     @contextmanager
     def _release_phase(self, h: SandboxHandle, recycle: bool) -> Iterator[None]:
         """Both fleets record the action chosen after the recycle checks."""
-        phase, event = ("recycle", "suspend") if recycle else ("release", "delete")
-        with self._obs.phase(phase, backend=self.backend_label, family=repo_family(h.task)):
+        def action() -> str:
+            return "recycle" if recycle and h._can_recycle else "release"
+
+        with self._obs.phase(
+            action(), backend=self.backend_label, family=repo_family(h.task), _final_name=action
+        ):
             yield
             if self.backend_label == "mock" and is_trace_mode():
                 record_trace_event(
-                    event,
+                    "suspend" if action() == "recycle" else "delete",
                     env=h.sandbox_id,
                     dur_ms=0.0,
                     ok=True,

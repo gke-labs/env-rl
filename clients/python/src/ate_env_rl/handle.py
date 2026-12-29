@@ -1083,17 +1083,17 @@ class SandboxHandle:
             return False
         ok = False
         try:
-            try:
-                if recycle:
-                    for name, cmd, timeout in self._recycle_commands():
-                        with self._recycle_step(name):
-                            self._reset_failed = not self.runtime.exec(cmd, timeout_s=timeout).ok
-                recycle = recycle and self._can_recycle
-                with phase(self, recycle) if phase else nullcontext():
+            with phase(self, recycle) if phase else nullcontext():
+                try:
+                    if recycle:
+                        for name, cmd, timeout in self._recycle_commands():
+                            with self._recycle_step(name):
+                                self._reset_failed = not self.runtime.exec(cmd, timeout_s=timeout).ok
+                    recycle = recycle and self._can_recycle
                     self.backend.release(self.sandbox_id, recycle=recycle)
                     ok = True
-            finally:
-                self.runtime.close()
+                finally:
+                    self.runtime.close()
         finally:
             self._end_release(ok)
         return True
@@ -1107,24 +1107,24 @@ class SandboxHandle:
             return False
         ok = False
         try:
-            try:
-                if recycle:
-                    for name, cmd, timeout in self._recycle_commands():
-                        with self._recycle_step(name):
-                            result = await self.runtime.exec_async(cmd, timeout_s=timeout)
-                            self._reset_failed = not result.ok
-                recycle = recycle and self._can_recycle
-                with phase(self, recycle) if phase else nullcontext():
+            with phase(self, recycle) if phase else nullcontext():
+                try:
+                    if recycle:
+                        for name, cmd, timeout in self._recycle_commands():
+                            with self._recycle_step(name):
+                                result = await self.runtime.exec_async(cmd, timeout_s=timeout)
+                                self._reset_failed = not result.ok
+                    recycle = recycle and self._can_recycle
                     if hasattr(self.backend, "release_async"):
                         await self.backend.release_async(self.sandbox_id, recycle=recycle)
                     else:
                         self.backend.release(self.sandbox_id, recycle=recycle)
                     ok = True
-            finally:
-                if hasattr(self.runtime, "close_async"):
-                    await self.runtime.close_async()
-                else:
-                    self.runtime.close()
+                finally:
+                    if hasattr(self.runtime, "close_async"):
+                        await self.runtime.close_async()
+                    else:
+                        self.runtime.close()
         finally:
             self._end_release(ok)
         return True
