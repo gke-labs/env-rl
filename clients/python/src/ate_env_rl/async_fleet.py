@@ -1212,6 +1212,7 @@ class AsyncSandboxFleet:
                 default_timeout_s=self.config.step_timeout_s,
                 _fleet_config=self.config,
                 _recycle_count=raw_inst.recycle_count,
+                _claimed_instance=raw_inst,
                 tracer=self._fleet._tracer,
                 claim_source=claim_source,
                 _on_release=_on_release,

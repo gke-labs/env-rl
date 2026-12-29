@@ -129,6 +129,7 @@ class _ReleaseClaim:
 
     instance_id: str
     count: int
+    instance: RawSandboxInstance | None
     teardowns: int = 0
     state: Literal["current", "untracked", "pending", "stale"] = "current"
 
@@ -2658,7 +2659,9 @@ class SubstrateBackendDriver(BackendDriver):
             self._owned_actors.pop(actor_id, None)
         return True
 
-    def _return_popped(self, actor_id: str, instance: RawSandboxInstance, teardowns: int) -> bool:
+    def _return_popped(
+        self, actor_id: str, instance: RawSandboxInstance, teardowns: int | None
+    ) -> bool:
         """Own again an actor that release popped and did not delete.
 
         With no teardown since the pop (one read ``teardowns``), under its
@@ -2669,12 +2672,13 @@ class SubstrateBackendDriver(BackendDriver):
         acquire does (_own_abandoned_create); the reap that is running, or
         close, joins it. A delete that fails or never runs leaves the actor
         for any later reap (AC-15.9). The check and the update share one lock
-        hold, so a reap that starts in between cannot miss the actor. A copy,
+        hold, so a reap that starts in between cannot miss the actor.
+        None means the reap already dropped the actor before this call. A copy,
         so the caller's handle keeps its run_id. Returns ``torn_down`` so
         callers do not re-read teardown state under a second lock hold.
         """
         with self._lock:
-            torn_down = self._closing or not self._may_pool(teardowns)
+            torn_down = teardowns is None or self._closing or not self._may_pool(teardowns)
             if torn_down:
                 self._own_for_any_reap(actor_id, instance)
             else:
@@ -2955,12 +2959,11 @@ class SubstrateBackendDriver(BackendDriver):
         )
 
     def _check_release_claim(self, claim: _ReleaseClaim) -> None:
-        """Check ownership under self._lock before guest work and at the pop."""
+        """Read the claim before guest work and recheck under the pop lock."""
         instance = self._owned_actors.get(claim.instance_id)
         if instance is not None:
             claim.state = "current" if instance.recycle_count == claim.count else "stale"
-        elif claim.instance_id in self._inflight_releases:
-            count = self._inflight_releases[claim.instance_id]
+        elif (count := self._inflight_releases.get(claim.instance_id)) is not None:
             claim.state = "pending" if count == claim.count else "stale"
         else:
             claim.state = "untracked"
@@ -2968,9 +2971,11 @@ class SubstrateBackendDriver(BackendDriver):
     @contextmanager
     def _handle_release(self, claim: _ReleaseClaim) -> Iterator[_ReleaseClaim]:
         """Bind the claim and teardown generation before the first guest command."""
-        with self._lock:
-            self._check_release_claim(claim)
-            claim.teardowns = self._teardowns
+        # A signal here can synchronously reap on LoopRunner, which needs
+        # self._lock. This first read is advisory. A gap between pop and
+        # registration can only skip commands. The driver checks again.
+        claim.teardowns = self._teardowns
+        self._check_release_claim(claim)
         token = self._release_claim.set(claim)
         try:
             yield claim
@@ -3021,12 +3026,22 @@ class SubstrateBackendDriver(BackendDriver):
                 self._check_release_claim(claim)
                 if claim.state in ("pending", "stale"):
                     return
+                if self._has_pending_background_delete_locked(instance_id):
+                    claim.state = "pending"
+                    return
                 teardowns = claim.teardowns
-                recycle = recycle and self._may_pool(teardowns)
+                recycle = (
+                    recycle and self._may_pool(teardowns)
+                    and instance_id not in self._failed_background_deletes
+                )
             instance = self._owned_actors.pop(instance_id, None)
             delete_seq = self._ttl_reap_seq
-            if instance is not None:
-                released_count = instance.recycle_count
+            # A failed reap can drop the actor before a handle retries
+            # deletion. An interrupted wait still has a delete in flight.
+            released_count = instance.recycle_count if instance is not None else None
+            if released_count is None and claim is not None and claim.instance_id == instance_id:
+                released_count = claim.count
+            if released_count is not None:
                 self._inflight_releases[instance_id] = released_count
 
         try:
@@ -3100,7 +3115,12 @@ class SubstrateBackendDriver(BackendDriver):
                 # teardown since the pop (the recycle saw it, or it ran during
                 # this delete) no reap of the run follows: a background delete
                 # retries it, and the actor stays owned for any reap.
-                if instance is not None:
+                if instance is None and claim is not None and claim.instance_id == instance_id:
+                    # A reap dropped ownership even though its delete failed.
+                    # Restore the handle's instance for cleanup only (AC-15.5).
+                    if claim.instance is not None and claim.instance.recycle_count == claim.count:
+                        self._return_popped(instance_id, claim.instance, None)
+                elif instance is not None:
                     torn_down = self._return_popped(instance_id, instance, teardowns)
                     if removed_ttl is not None and not torn_down:
                         if isinstance(exc, Exception):
@@ -3122,7 +3142,7 @@ class SubstrateBackendDriver(BackendDriver):
                 raise
             logger.info("Deleted environment %s", instance_id)
         finally:
-            if instance is not None:
+            if released_count is not None:
                 with self._lock:
                     if self._inflight_releases.get(instance_id) == released_count:
                         del self._inflight_releases[instance_id]

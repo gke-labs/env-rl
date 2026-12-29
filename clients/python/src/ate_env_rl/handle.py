@@ -57,6 +57,7 @@ from .types import (
     EgressPolicy,
     EgressPolicyUpdate,
     ExecResult,
+    RawSandboxInstance,
     Task,
 )
 
@@ -155,6 +156,7 @@ class SandboxHandle:
 
     _fleet_config: FleetConfig | None = field(default=None, repr=False, compare=False)
     _recycle_count: int = field(default=0, repr=False, compare=False)
+    _claimed_instance: RawSandboxInstance | None = field(default=None, repr=False, compare=False)
     _reset_failed: bool = field(default=False, init=False, repr=False, compare=False)
 
     @classmethod
@@ -1083,7 +1085,7 @@ class SandboxHandle:
             logger.warning("%s failed for %s (%s), deleting", name, self.sandbox_id, reason)
 
     def _release_claim(self) -> AbstractContextManager[_ReleaseClaim]:
-        claim = _ReleaseClaim(self.sandbox_id, self._recycle_count)
+        claim = _ReleaseClaim(self.sandbox_id, self._recycle_count, self._claimed_instance)
         if isinstance(self.backend, SubstrateBackendDriver):
             return self.backend._handle_release(claim)
         return nullcontext(claim)

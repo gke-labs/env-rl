@@ -531,6 +531,93 @@ async def test_fl13_retry_racing_with_release_dispatch(fake_stack, monkeypatch):
         await asyncio.to_thread(fleet.close)
 
 
+async def test_fl13_release_check_allows_exit_hook(fake_stack, monkeypatch):
+    # FL-6: a signal during the first check can re-enter the driver's
+    # _get_loop_runner from teardown. Probe the lock without sending a signal.
+    client, _ = fake_stack
+    fleet = SandboxFleet(FleetConfig(endpoint=client.endpoint))
+    try:
+        handle = await asyncio.to_thread(fleet.acquire, TASK)
+        driver = fleet.backend
+        check = driver._check_release_claim
+        checked = []
+
+        def probe(claim):
+            if not checked:
+                assert driver._lock.acquire(blocking=False)
+                driver._lock.release()
+                checked.append(True)
+            check(claim)
+
+        monkeypatch.setattr(driver, "_check_release_claim", probe)
+        await asyncio.to_thread(fleet.recycle, handle)
+        assert checked
+    finally:
+        await asyncio.to_thread(fleet.close)
+
+
+async def test_fl13_failed_retry_remains_reapable(fleet_api, fake_stack):
+    # AC-15.5: both teardown and its follow-up delete lose contact.
+    _, fakes = fake_stack
+    async with fleet_api(recycle_reset="reset") as (fleet, call):
+        handle = await call(fleet.acquire, TASK)
+        sid = handle.sandbox_id
+        fakes.environments.delete_fail.add(sid)
+        with pytest.raises(InfrastructureError):
+            await call(fleet.teardown)
+        await call(fleet.recycle, handle)
+        assert not fakes.processes.start_calls
+        assert ("ate-env", sid) in fakes.environments.environments
+        fakes.environments.delete_fail.clear()
+        reap = fleet.backend.reap_async if isinstance(fleet, AsyncSandboxFleet) else fleet.backend.reap
+        await call(reap, "another-run")
+        assert ("ate-env", sid) not in fakes.environments.environments
+
+
+async def test_fl13_interrupted_retry_after_failed_reap(fake_stack, monkeypatch):
+    # FL-118: after teardown drops the owner, a pending delete still holds a slot.
+    client, fakes = fake_stack
+    fleet = SandboxFleet(FleetConfig(endpoint=client.endpoint, max_running_per_pool=1))
+    driver = fleet.backend
+    blocked, resume = threading.Event(), threading.Event()
+    try:
+        handle = await asyncio.to_thread(fleet.acquire, TASK)
+        sid = handle.sandbox_id
+        fakes.environments.delete_fail.add(sid)
+        with pytest.raises(InfrastructureError):
+            await asyncio.to_thread(fleet.teardown)
+        fakes.environments.delete_fail.clear()
+        delete = driver.client.delete
+        runner = driver._get_loop_runner()
+        pending = []
+
+        async def hold(*args, **kwargs):
+            if not blocked.is_set():
+                blocked.set()
+                await asyncio.to_thread(resume.wait, 5)
+            await delete(*args, **kwargs)
+
+        def interrupt(coro):
+            pending.append(runner.submit(coro))
+            assert blocked.wait(5)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(driver.client, "delete", hold)
+        with monkeypatch.context() as patch:
+            patch.setattr(driver, "_sync", interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                await asyncio.to_thread(fleet.release_all)
+        assert await asyncio.to_thread(fleet.release_all) == 0
+        assert fleet.running_per_pool() == {"default": 1}
+        assert fakes.environments.deleted_call_ids.count(sid) == 1
+        resume.set()
+        await asyncio.wait_for(asyncio.wrap_future(pending[0]), timeout=5)
+        assert ("ate-env", sid) not in fakes.environments.environments
+    finally:
+        resume.set()
+        await asyncio.to_thread(fleet.close)
+
+
 async def test_fl13_reuse_limit_is_per_sandbox(fleet_api, lifecycle_rpc_spy):
     _, deletes = lifecycle_rpc_spy
     async with fleet_api(max_reuses=2) as (fleet, call):
