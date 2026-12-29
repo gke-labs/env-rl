@@ -33,10 +33,10 @@ func TestGetServerInfoFeaturesFollowConfig(t *testing.T) {
 		snapStore *snapstore.Store
 		want      []string
 	}{
-		{"defaults", ServerInfo{}, nil, nil, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots}},
-		{"port proxy", ServerInfo{PortProxy: true}, nil, nil, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots, FeaturePortProxy}},
-		{"store on", ServerInfo{}, &envstore.Store{}, nil, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots, FeatureTimeToLive, FeatureLabels}},
-		{"both stores on", ServerInfo{}, &envstore.Store{}, &snapstore.Store{}, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots, FeatureTimeToLive, FeatureLabels, FeatureSnapshotPolicy}},
+		{"defaults", ServerInfo{}, nil, nil, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots, FeatureFileSHA256}},
+		{"port proxy", ServerInfo{PortProxy: true}, nil, nil, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots, FeatureFileSHA256, FeaturePortProxy}},
+		{"store on", ServerInfo{}, &envstore.Store{}, nil, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots, FeatureFileSHA256, FeatureTimeToLive, FeatureLabels}},
+		{"both stores on", ServerInfo{}, &envstore.Store{}, &snapstore.Store{}, []string{FeatureRootfsImage, FeaturePTY, FeatureSuspendMode, FeatureImageStatus, FeaturePlacementDomains, FeatureWarmImage, FeatureEgressPolicy, FeatureEgressPolicyWait, FeatureForkEnvironment, FeatureSnapshots, FeatureFileSHA256, FeatureTimeToLive, FeatureLabels, FeatureSnapshotPolicy}},
 	}
 	for _, tc := range cases {
 		s := New(nil, "", "")
@@ -201,6 +201,25 @@ func TestSN17ServerInfoSnapshotPolicy(t *testing.T) {
 		}
 		if !slices.Contains(resp.GetFeatures(), "snapshots") {
 			t.Errorf("%s: features = %v, want snapshots listed", tc.name, resp.GetFeatures())
+		}
+	}
+}
+
+// TestSH12GetServerInfoListsFileSHA256 checks SH-12: GetServerInfo advertises
+// "file_sha256" with or without the environment store.
+func TestSH12GetServerInfoListsFileSHA256(t *testing.T) {
+	for name, store := range map[string]*envstore.Store{
+		"store off": nil,
+		"store on":  {},
+	} {
+		s := New(nil, "", "")
+		s.Store = store
+		resp, err := s.GetServerInfo(context.Background(), &ateenvv1alpha.GetServerInfoRequest{})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !slices.Contains(resp.GetFeatures(), FeatureFileSHA256) {
+			t.Errorf("%s: features = %v, want %q listed", name, resp.GetFeatures(), FeatureFileSHA256)
 		}
 	}
 }

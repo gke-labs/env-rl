@@ -1,7 +1,8 @@
 # Plan: SHA-256 digests on ReadFile and WriteFile
 
-Status: proposal against `main` at `ebdebe3`. The criteria are rows `SH-1` to `SH-15` of
-[acceptance-criteria.md](./acceptance-criteria.md). Issue: #308.
+Status: PR 2 in progress (`SH-1` to `SH-12`: proto, `guest/filesystem`, `internal/apiservice`,
+integration error pins, and docs); PR 3 (`SH-13` to `SH-15`) open. The criteria are rows `SH-1` to
+`SH-15` of [acceptance-criteria.md](./acceptance-criteria.md). Issue: #308.
 
 ## Goal
 

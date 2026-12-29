@@ -7,6 +7,17 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `proto`, `ate-env-guest`, `ate-env-api`: added SHA-256 digests and verified writes to
+  `FileSystemService` (`ReadFileResponse.sha256`, `WriteFileRequest.expected_sha256`,
+  `WriteFileResponse.sha256`) and advertised `"file_sha256"` in `GetServerInfoResponse.features`
+  (`SH-1` to `SH-12`, Ref #308). `ReadFile` now emits one trailing empty-chunk message carrying the
+  lowercase 64-character hex SHA-256 of all bytes read (including 0-byte files; omitted on error).
+  `WriteFile` always returns `WriteFileResponse.sha256` over the bytes streamed in that RPC, validates
+  `seek_offset < 0` and malformed `expected_sha256` before `os.MkdirAll`, stages verified
+  `seek_offset == 0` writes into a `0600` sibling `.sha256-*` temporary file with atomic rename on
+  match (preserving existing regular file modes, applying umask to new files, replacing symlinks
+  rather than following them, and cleaning up the temporary file on `DATA_LOSS` mismatch, cancel, or
+  error), and checks `expected_sha256` in place without rollback when `seek_offset > 0`.
 - `ate-env-api`: added opt-in server-side mid-stream resume for `StreamProcessOutput` behind
   `-stream-output-resume` (`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default; `RS-33` to `RS-36`,
   `RS-43`, `RS-44`, #375). When enabled, a resumable guest failure (`RS-C`, or guest EOF without
