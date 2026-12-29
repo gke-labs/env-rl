@@ -386,11 +386,14 @@ and that recreate stops after `delete_time` is set, the sweep completes the dele
 actor on the template (in steady state where all replicas run `--environment-store=configmaps`,
 #26's cross-replica guard prevents that race). A tag-deletion sequence
 (`actor -> tag -> delete src -> ListActors -> actor2 -> delete tag -> second ListTags`) can also
-hide both the source actor and the tag from step 4. A direct Substrate `DeleteTag`,
-`DeleteSnapshot(force=true)`, or a synchronous `DeleteSnapshot(force=false)` after `actor2` durably
-suspends can reach that window. Deferred deletion in `SN-16` narrows the `force=false` path, and
-`DeleteSnapshot(force=true)` remains unguarded. The upgrade notes say when to turn the sweep on
-(open question 3).
+hide both the source actor and the tag from step 4. A direct Substrate `DeleteTag` or
+`DeleteSnapshot(force=true)` can reach that window at once. Because template GC requires
+`--environment-store=configmaps`, deferred `DeleteSnapshot(force=false)` (`SN-16`) and automatic
+`fork-*` tag GC (`SN-7`) wait `DefaultSnapshotDeleteGrace` (60 s) before deleting, so they reach
+that window only when `actor2` durably suspends and the 60 s grace elapses before the second
+`ListTags` (or when a pre-upgrade or store-off replica runs synchronous
+`DeleteSnapshot(force=false)`). `DeleteSnapshot(force=true)` remains unguarded. The upgrade notes
+say when to turn the sweep on (open question 3).
 
 ### Failed and stuck templates (TG-G)
 

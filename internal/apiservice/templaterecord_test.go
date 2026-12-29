@@ -717,7 +717,9 @@ func TestTG9NoSweepWritesNothing(t *testing.T) {
 		}
 		synctest.Wait()
 		for _, c := range maps.snapshot() {
-			if c.labelSelector == envstore.LabelTemplateAtespace || strings.Contains(c.fieldSelector, envstore.TemplateEpochName) {
+			selectsTmpl := strings.Contains(c.labelSelector, envstore.LabelTemplateAtespace) &&
+				!strings.Contains(c.labelSelector, "!"+envstore.LabelTemplateAtespace)
+			if selectsTmpl || strings.Contains(c.fieldSelector, envstore.TemplateEpochName) {
 				bt.Fatalf("envstore.Store alone touched template selector/epoch: %+v", c)
 			}
 		}

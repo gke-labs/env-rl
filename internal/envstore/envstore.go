@@ -61,6 +61,11 @@ const (
 	// LabelAtespace is on each object of the store, with the atespace of its
 	// environment. The informer selects the objects that have it.
 	LabelAtespace = "ate-env.dev/atespace"
+	// LabelSnapshotAtespace is on each snapshot record ConfigMap managed by
+	// internal/snapstore, holding the atespace of its snapshot. Store and
+	// TemplateStore exclude it from their informers and orphan sweeps so
+	// neither reads or deletes a snapshot record (SN-8).
+	LabelSnapshotAtespace = "ate-env.dev/snapshot-atespace"
 	// LabelDeadline is on an object that holds a deadline: DeadlineSet, or
 	// DeadlineFailed once the sweep stopped trying to delete the environment
 	// (Record.DeleteFailed). `kubectl get configmaps -l
@@ -72,9 +77,11 @@ const (
 	// reads only the requested atespace instead of scanning every object.
 	indexAtespace = "atespace"
 	// envSelector is the label selector of the environment informer. It
-	// excludes template records and recreate guards, even one that also
-	// carries LabelAtespace (TG-13, AE-5).
-	envSelector = LabelAtespace + ",!" + LabelRecreateGuard + ",!" + LabelTemplateAtespace
+	// excludes template records, snapshot records, and recreate guards, even
+	// one that also carries LabelAtespace (TG-13, SN-8, AE-5).
+	envSelector = LabelAtespace + ",!" + LabelRecreateGuard + ",!" + LabelSnapshotAtespace + ",!" + LabelTemplateAtespace
+
+	snapshotObjectPrefix = "ate-snap."
 
 	dataLabels         = "labels"
 	dataExpireTime     = "expire_time"
@@ -168,15 +175,22 @@ func New(maps corev1client.ConfigMapInterface, namespace string) *Store {
 }
 
 // envAtespace returns the LabelAtespace value of an environment object, and
-// "" for an object without it or with LabelTemplateAtespace or
-// LabelRecreateGuard. The informer selector already excludes template records
-// and recreate guards; this is the second guard before a read or a delete
-// (TG-13, AE-5).
+// "" for an object without it, with LabelTemplateAtespace,
+// LabelSnapshotAtespace, or LabelRecreateGuard, or named with the ate-snap.
+// prefix. The informer selector already excludes template, snapshot, and
+// recreate guard labels; this is the second guard before a read or a delete
+// (TG-13, SN-8, AE-5).
 func envAtespace(cm *corev1.ConfigMap) string {
 	if _, tmpl := cm.Labels[LabelTemplateAtespace]; tmpl {
 		return ""
 	}
 	if _, guard := cm.Labels[LabelRecreateGuard]; guard {
+		return ""
+	}
+	if _, snap := cm.Labels[LabelSnapshotAtespace]; snap {
+		return ""
+	}
+	if strings.HasPrefix(cm.Name, snapshotObjectPrefix) {
 		return ""
 	}
 	return cm.Labels[LabelAtespace]

@@ -2389,9 +2389,14 @@ type ForkEnvironmentResponse struct {
 	// The copies, in the order of ids, or of i for "<id_prefix>-<i>".
 	Environments []*Environment `protobuf:"bytes,1,rep,name=environments,proto3" json:"environments,omitempty"`
 	// Name of the Substrate tag the copies were created from, in the source's
-	// atespace. The server does not delete it: Substrate makes a copy that has
-	// not suspended once unrecoverable when its tag goes. Delete it with
-	// DeleteSnapshot once every copy has durably suspended or been deleted.
+	// atespace. Substrate makes a copy that has not durably suspended once
+	// unrecoverable when its tag goes, so the server keeps the tag while any
+	// copy borrows it. With --environment-store=configmaps on, the server marks
+	// a new internal fork-* tag (created from id without snapshot_id) as
+	// SNAPSHOT_STATUS_DELETING once all coalesced fork callers finish and
+	// deletes it after a 60 s grace window once every copy has durably suspended
+	// or been deleted. Named snapshots, pre-existing source_snapshot tags, and
+	// fork-* tags without a store record stay until deleted with DeleteSnapshot.
 	SourceTag     string `protobuf:"bytes,2,opt,name=source_tag,json=sourceTag,proto3" json:"source_tag,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
