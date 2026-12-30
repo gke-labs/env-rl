@@ -242,6 +242,8 @@ def parse_python_coverage(
             return "benchmarking/swebench"
         if "benchmarking/telemetry_report" in norm:
             return "benchmarking/telemetry_report"
+        if "benchmarking/trellis" in norm:
+            return "benchmarking/trellis"
         if "examples/Qwen3-1.7B-verl" in norm:
             return "examples/Qwen3-1.7B-verl"
         return norm.split("/")[0]

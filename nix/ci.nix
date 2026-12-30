@@ -347,6 +347,7 @@ let
       ruff check clients/python examples/python-quickstart examples/verl_swebench integrations/nemo-gym integrations/uni-agent hack/release hack/ci hack/verify
       ruff check --config clients/python/pyproject.toml examples/Qwen-common examples/Qwen3-1.7B-verl examples/gpu-rl-eval
       ruff check benchmarking/telemetry_report
+      ruff check benchmarking/trellis
       # The base-env suites only mean something if the base env really lacks
       # the optional extras. A Python package added to the devShell can leak
       # every Python input onto PYTHONPATH (nixpkgs' Python setup hook), which
@@ -487,6 +488,8 @@ let
         run_pytest "$covdir/py/.coverage.telemetry-full" python benchmarking/telemetry_report -q
       suite "benchmarking/telemetry_report (base env)" . \
         run_pytest "$covdir/py/.coverage.telemetry-base" "$base_env/bin/python" benchmarking/telemetry_report -q
+      suite "benchmarking/trellis (base env)" . \
+        run_pytest "$covdir/py/.coverage.trellis" "$base_env/bin/python" benchmarking/trellis -q
       # The Kind runner's and shared CI library's helpers, without a cluster
       # (hack/ci/test_smoke.py is the one that needs one).
       suite "hack/ci (e2e and lib helpers)" . \

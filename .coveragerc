@@ -25,6 +25,7 @@ source_pkgs =
 source =
     benchmarking/swebench
     benchmarking/telemetry_report
+    benchmarking/trellis
     internal/benchmarking/swebench/trajectories
     examples/Qwen3-1.7B-verl
 omit =

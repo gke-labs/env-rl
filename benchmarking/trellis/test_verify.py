@@ -12,873 +12,1484 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit and native-v1 integration tests for benchmarking/trellis/verify.py (TB-1 to TB-8)."""
+"""Hermetic unit tests for benchmarking/trellis (TB-1..TB-14)."""
 
 from __future__ import annotations
 
-import base64
-import hashlib
+import ast
+import contextlib
+import importlib
+import io
 import json
+import os
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import verify
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+verify = importlib.import_module("benchmarking.trellis.verify")
 
 
-def _write_json(path: Path, data: object) -> None:
+def _write_json(path: Path, obj: Any) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    path.write_text(json.dumps(obj, indent=2) + "\n", encoding="utf-8")
+    return path
 
 
-def _write_jsonl(path: Path, rows: list[dict[str, object]], trailing_newline: bool = True) -> None:
+def _write_jsonl(
+    path: Path, rows: list[dict[str, Any]], *, trailing_newline: bool = True
+) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    text = "\n".join(json.dumps(r) for r in rows)
-    if trailing_newline:
-        text += "\n"
-    path.write_text(text, encoding="utf-8")
+    body = "\n".join(json.dumps(r) for r in rows)
+    if trailing_newline and rows:
+        body += "\n"
+    path.write_bytes(body.encode("utf-8"))
+    return path
 
 
-def _make_native_v1_arm(
-    arm_dir: Path,
-    run_id: str,
-    failed: int = 0,
-    valid: bool = True,
-    reasons: list[str] | None = None,
-    include_jobs: bool = True,
-    trace_truncated_lines: int = 0,
-    reap_seen: bool = True,
-    orphan_count: int = 0,
-) -> None:
-    """Create a real benchArtifactReport (*swebench.Report) + v1 Event/TraceEvent bundle arm."""
-    rep: dict[str, object] = {
-        "run": run_id,
-        "tasks": 2,
-        "failed": failed,
-        "rewarded": 2 - failed,
-        "reward_rate": (2 - failed) / 2.0,
-        "stats": [],
-        "trace_captured": True,
-        "trace_file_count": 1,
-        "trace_truncated_lines": trace_truncated_lines,
-        "reap_seen": reap_seen,
-        "reap_failed": False,
-        "orphan_count": orphan_count,
-        "validity": {
-            "valid": valid,
-            "reasons": []
-            if valid
-            else (
-                reasons
-                if reasons is not None
-                else ["rule 4 (failed_creates): failed create ratio 0.5000 > max 0.0500 (1/2)"]
-            ),
-        },
-        "fault_classification": {
-            "all_rollouts": 2,
-            "infra_dropped": failed,
-            "tier1_dropped": failed,
-            "tier2_policy": 0,
-            "tier3_dropped": 0,
-            "recovered_retries": 0,
-            "infra_fault_rate": failed / 2.0,
-            "target_rate": 0.02,
-            "meets_target": failed == 0,
-        },
+def _make_system_description() -> dict[str, Any]:
+    return {
+        "schema_version": "v1",
+        "cluster": "gke-test-cluster",
+        "backend": "substrate",
+        "access": "direct",
+        "max_concurrent_sandboxes_cap": 64,
+        "load": {"max_concurrent": 32, "trajectories_per_step": 16},
+        "lifecycle_policy": {"mode": "warm_pool"},
     }
-    if include_jobs:
-        rep["jobs"] = {
-            "r2e": {
-                "tasks": 2,
-                "failed": failed,
-                "rewarded": 2 - failed,
-                "reward_rate": (2 - failed) / 2.0,
+
+
+def _make_preflight_coverage(nodes: list[str]) -> dict[str, Any]:
+    return {
+        "schema_version": "v1",
+        "run_id": "run-1",
+        "started_at": "2026-12-30T00:00:00.123456789Z",
+        "finished_at": "2026-12-30T00:01:00.000000000Z",
+        "complete": True,
+        "goldens": [
+            {
+                "image": "img@sha256:aaa",
+                "state": "ready",
+                "wait_ms": 100,
+                "error": "prior transient warn",
             }
-        }
-    _write_json(arm_dir / "report.json", rep)
-    _write_json(
-        arm_dir / "system_description.json",
-        {"schema_version": "v1", "cluster": "m2-density-b"},
-    )
-    _write_json(
-        arm_dir / "preflight-coverage.json",
+        ],
+        "domains": [
+            {
+                "name": "rollout",
+                "nodes": len(nodes),
+                "nodes_seen": list(nodes),
+                "complete": True,
+                "images": [
+                    {
+                        "image": "img@sha256:aaa",
+                        "wanted": len(nodes),
+                        "nodes": list(nodes),
+                        "probes": len(nodes),
+                        "failed": 0,
+                        "rounds": 1,
+                        "complete": True,
+                        "undeleted_probes": [],
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def _make_node_cache_json(
+    nodes: list[str], *, hits: int, misses: int, errors: int, bytes_used: int = 1024
+) -> dict[str, Any]:
+    return {
+        "schema_version": "v1",
+        "run_id": "run-1",
+        "collected_at": "2026-12-30T00:02:00Z",
+        "nodes": [
+            {
+                "node": n,
+                "hits": hits,
+                "misses": misses,
+                "errors": errors,
+                "bytes_used": bytes_used,
+            }
+            for n in nodes
+        ],
+    }
+
+
+def _make_prom_cache(
+    nodes: list[str],
+    *,
+    hits: int,
+    misses: int,
+    errors: int,
+    bytes_used: int = 1024,
+    start_time: float = 1700000000.0,
+) -> str:
+    lines: list[str] = []
+    for n in nodes:
+        lines.append(
+            f'ate_imagecache_requests_total{{node="{n}",outcome="hit"}} {hits}'
+        )
+        lines.append(
+            f'ate_imagecache_requests_total{{node="{n}",outcome="miss"}} {misses}'
+        )
+        lines.append(
+            f'ate_imagecache_requests_total{{node="{n}",outcome="error"}} {errors}'
+        )
+        lines.append(f'ate_imagecache_bytes_used{{node="{n}"}} {bytes_used}')
+        lines.append(f'process_start_time_seconds{{node="{n}"}} {start_time}')
+    return "\n".join(lines) + "\n"
+
+
+def _make_arm(
+    bundle_dir: Path,
+    arm: str,
+    *,
+    run_id: str,
+    cache_mode: str = "truly_hot",
+    use_prom: bool = False,
+    nodes: list[str] | None = None,
+    include_traces: bool = True,
+    include_validity: bool = False,
+    validity: dict[str, Any] | None = None,
+    add_verl_synth: bool = False,
+    runs: list[str] | None = None,
+) -> Path:
+    nodes = nodes or ["n1", "n2"]
+    arm_dir = bundle_dir / "arms" / arm
+    arm_dir.mkdir(parents=True, exist_ok=True)
+
+    report: dict[str, Any] = {
+        "run": run_id,
+        "reap_seen": True,
+        "tasks": 3 if add_verl_synth else 2,
+        "failed": 0,
+        "trace_captured": include_traces,
+        "jobs": {"r2e": {"tasks": 3 if add_verl_synth else 2}},
+    }
+    if runs is not None:
+        report["runs"] = runs
+    if include_validity or validity is not None:
+        report["validity"] = (
+            validity if validity is not None else {"valid": True, "reasons": []}
+        )
+    _write_json(arm_dir / "report.json", report)
+    _write_json(arm_dir / "system_description.json", _make_system_description())
+
+    if use_prom:
+        b_hits, a_hits = (10, 15) if cache_mode == "truly_hot" else (0, 0)
+        b_miss, a_miss = (0, 0) if cache_mode == "truly_hot" else (0, 5)
+        (arm_dir / "cache_before.prom").write_text(
+            _make_prom_cache(nodes, hits=b_hits, misses=b_miss, errors=1),
+            encoding="utf-8",
+        )
+        (arm_dir / "cache_after.prom").write_text(
+            _make_prom_cache(nodes, hits=a_hits, misses=a_miss, errors=1),
+            encoding="utf-8",
+        )
+    else:
+        b_hits, a_hits = (10, 15) if cache_mode == "truly_hot" else (0, 0)
+        b_miss, a_miss = (0, 0) if cache_mode == "truly_hot" else (0, 5)
+        _write_json(
+            arm_dir / "cache_before.json",
+            _make_node_cache_json(nodes, hits=b_hits, misses=b_miss, errors=1),
+        )
+        _write_json(
+            arm_dir / "cache_after.json",
+            _make_node_cache_json(nodes, hits=a_hits, misses=a_miss, errors=1),
+        )
+
+    if cache_mode == "truly_hot":
+        _write_json(
+            arm_dir / "preflight-coverage.json", _make_preflight_coverage(nodes)
+        )
+        entries = [
+            {"node": n, "digest": "sha256:aaa", "role": "rollout"} for n in nodes
+        ]
+        _write_json(
+            arm_dir / "trellis_warm_coverage.json",
+            {"expected": entries, "observed": list(entries)},
+        )
+    elif cache_mode == "verified_cold":
+        _write_json(
+            arm_dir / "cold_reset_receipt.json",
+            {
+                "schema_version": "trellis-cold-reset-v1",
+                "nodes": list(nodes),
+                "reset_completed_at": "2026-12-30T00:00:00Z",
+                "verified_empty_bytes": True,
+            },
+        )
+
+    events = [
         {
-            "schema_version": "v1",
-            "run_id": run_id,
-            "started_at": "2026-12-29T21:55:00Z",
-            "finished_at": "2026-12-29T21:59:00Z",
-            "goldens": [{"image": "img@sha256:aaa", "state": "ready", "tag": "g1", "wait_ms": 100.0}],
-            "domains": [
+            "ts": "2026-12-30T00:02:01.123456789Z",
+            "run": run_id,
+            "job": "r2e",
+            "event": "task",
+            "env": f"env-{arm}-1",
+            "instance": "inst-1",
+            "dur_ms": 120.5,
+            "ok": True,
+            "source": "cold_start",
+        },
+        {
+            "ts": "2026-12-30T00:02:02.5Z",
+            "run": run_id,
+            "job": "r2e",
+            "event": "task",
+            "env": f"env-{arm}-2",
+            "instance": "inst-2",
+            "dur_ms": 95.0,
+            "ok": True,
+        },
+        {
+            "ts": "2026-12-30T00:02:03Z",
+            "run": run_id,
+            "event": "reap",
+            "dur_ms": 5.0,
+            "ok": True,
+            "orphan_count": 0,
+        },
+    ]
+    _write_jsonl(arm_dir / "events" / "r2e.jsonl", events)
+    if add_verl_synth:
+        _write_jsonl(
+            arm_dir / "events" / "verl.jsonl",
+            [
                 {
-                    "name": "nydus-c3-std22",
-                    "nodes": 1,
-                    "nodes_seen": ["node-1"],
-                    "complete": True,
-                    "images": [
-                        {
-                            "image": "img@sha256:aaa",
-                            "nodes": ["node-1"],
-                            "wanted": 1,
-                            "probes": 1,
-                            "failed": 0,
-                            "rounds": 1,
-                            "complete": True,
-                            "undeleted_probes": [],
-                        }
-                    ],
+                    "ts": "2026-12-30T00:02:02.9Z",
+                    "run": run_id,
+                    "job": "r2e",
+                    "event": "task",
+                    "env": f"env-{arm}-1",
+                    "instance": "inst-1",
+                    "dur_ms": 10.0,
+                    "ok": True,
                 }
             ],
-            "complete": True,
-        },
-    )
-    _write_json(
-        arm_dir / "trellis_warm_coverage.json",
-        {
-            "expected_pairs": [["node-1", "sha256:aaa", "task"], ["node-1", "sha256:bbb", "guest"]],
-            "warmed_pairs": [["node-1", "sha256:aaa", "task"], ["node-1", "sha256:bbb", "guest"]],
-        },
-    )
-    _write_json(
-        arm_dir / "cache_before.json",
-        {"nodes": [{"node": "node-1", "hits": 5, "misses": 10, "errors": 0}]},
-    )
-    _write_json(
-        arm_dir / "cache_after.json",
-        {"nodes": [{"node": "node-1", "hits": 9, "misses": 10, "errors": 0}]},
-    )
-    job_field = {"job": "r2e"} if include_jobs else {}
-    _write_jsonl(
-        arm_dir / "events" / "r2e.jsonl",
-        [
+        )
+
+    if include_traces:
+        traces = [
             {
                 "schema_version": "v1",
-                "ts": "2026-12-29T22:00:01Z",
+                "ts": "2026-12-30T00:02:01.2Z",
                 "run": run_id,
-                **job_field,
-                "event": "create",
-                "env": "env-1",
+                "env": f"env-{arm}-1",
                 "instance": "inst-1",
-                "dur_ms": 120.0,
+                "op": "exec",
+                "dur_ms": 12.0,
                 "ok": True,
             },
             {
                 "schema_version": "v1",
-                "ts": "2026-12-29T22:00:02Z",
+                "ts": "2026-12-30T00:02:02.1Z",
                 "run": run_id,
-                **job_field,
-                "event": "task",
-                "env": "env-1",
-                "instance": "inst-1",
-                "dur_ms": 500.0,
-                "ok": failed < 2,
-            },
-            {
-                "schema_version": "v1",
-                "ts": "2026-12-29T22:00:03Z",
-                "run": run_id,
-                **job_field,
-                "event": "exec",
-                "env": "env-2",
-                "instance": "inst-2",
-                "dur_ms": 250.0,
-                "ok": failed == 0,
-            },
-            {
-                "schema_version": "v1",
-                "ts": "2026-12-29T22:00:04Z",
-                "run": run_id,
-                **job_field,
-                "event": "task",
-                "env": "env-2",
-                "instance": "inst-2",
-                "dur_ms": 600.0,
-                "ok": failed == 0,
-            },
-        ],
-    )
-    _write_jsonl(
-        arm_dir / "traces" / "w0.jsonl",
-        [
-            {
-                "schema_version": "v1",
-                "ts": "2026-12-29T22:00:01Z",
-                "run": run_id,
-                **job_field,
-                "env": "env-1",
-                "instance": "inst-1",
-                "op": "create",
-                "dur_ms": 115.0,
-                "ok": True,
-            },
-            {
-                "schema_version": "v1",
-                "ts": "2026-12-29T22:00:03Z",
-                "run": run_id,
-                **job_field,
-                "env": "env-2",
+                "env": f"env-{arm}-2",
                 "instance": "inst-2",
                 "op": "exec",
-                "dur_ms": 240.0,
-                "ok": failed == 0,
+                "dur_ms": 11.0,
+                "ok": True,
             },
-        ],
-    )
+        ]
+        _write_jsonl(arm_dir / "traces" / "w0.jsonl", traces)
+
+    return arm_dir
 
 
-def _make_receipt(bundle_dir: Path, receipt_path: Path) -> None:
+def _build_gcs_receipt(
+    bundle_dir: Path, *, bucket: str = "test-bucket", prefix: str
+) -> dict[str, Any]:
     objs = []
-    gen = 1700000000001
-    for p in sorted(bundle_dir.rglob("*")):
-        if p.is_file() and p.resolve() != receipt_path.resolve():
-            rel = p.relative_to(bundle_dir).as_posix()
-            raw = p.read_bytes()
+    for root_str, dirs, files in os.walk(bundle_dir, followlinks=False):
+        dirs.sort()
+        files.sort()
+        root_p = Path(root_str)
+        for fname in files:
+            fpath = root_p / fname
+            rel = fpath.relative_to(bundle_dir).as_posix()
+            if "/" not in rel and rel.startswith("."):
+                continue
+            if rel == "gcs_verification_receipt.json":
+                continue
+            sz, sha, md5 = verify.hash_file_digests(fpath)
             objs.append(
                 {
-                    "relative_path": rel,
-                    "gcs_uri": f"gs://test-bucket/run1/{rel}",
-                    "size_bytes": len(raw),
-                    "sha256": hashlib.sha256(raw).hexdigest(),
-                    "gcs_md5_hash": base64.b64encode(hashlib.md5(raw).digest()).decode("ascii"),
-                    "gcs_generation": str(gen),
+                    "path": rel,
+                    "gcs_uri": f"gs://{bucket}/{prefix}/{rel}",
+                    "size_bytes": sz,
+                    "sha256": sha,
+                    "md5_base64": md5,
+                    "generation": "1001",
                 }
             )
-            gen += 1
-    _write_json(receipt_path, {"objects": objs})
+    return {
+        "schema_version": verify.GCS_RECEIPT_SCHEMA_VERSION,
+        "bucket": bucket,
+        "prefix": prefix,
+        "objects": objs,
+    }
+
+
+def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+    out = io.StringIO()
+    err = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = verify.main(argv)
+    return rc, out.getvalue(), err.getvalue()
 
 
 class TestTrellisVerify(unittest.TestCase):
+    """Acceptance tests for TB-1 through TB-14."""
+
     def test_tb1_arm_completeness_and_uniqueness(self) -> None:
-        """TB-1: Rejects flat root aliasing, raw swebench-loader summaries, and duplicate run IDs."""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _make_native_v1_arm(root, "run-flat")
-            self.assertEqual(
-                verify.verify_expected_arms(root, ["go-none", "go-direct-none"]).status, "FAIL"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_arm(root, "arm-a", run_id="run-a")
+            _make_arm(root, "arm-b", run_id="run-b")
+
+            # Valid bench report -dest bundle without validity passes.
+            res, _ = verify.verify_expected_arms(root, ["arm-a", "arm-b"])
+            self.assertEqual(res.status, "PASS", res.detail)
+
+            # Unsafe arm names, duplicates, empty expected-arm, unknown profile fail.
+            for bad_arms in (
+                [],
+                ["arm-a", "arm-a"],
+                ["../escape"],
+                ["a/b"],
+                ["arm\x00x"],
+            ):
+                r, _ = verify.verify_expected_arms(root, bad_arms)
+                self.assertEqual(r.status, "FAIL")
+            r_prof, _ = verify.verify_expected_arms(
+                root, ["arm-a", "arm-b"], profile="typo"
+            )
+            self.assertEqual(r_prof.status, "FAIL")
+
+            # Extra unexpected arm directory fails.
+            (root / "arms" / "extra").mkdir()
+            r_extra, _ = verify.verify_expected_arms(root, ["arm-a", "arm-b"])
+            self.assertEqual(r_extra.status, "FAIL")
+            (root / "arms" / "extra").rmdir()
+
+            # Duplicate report.run across arms fails; padded run also fails.
+            rep_b = json.loads((root / "arms" / "arm-b" / "report.json").read_text())
+            rep_b["run"] = "run-a"
+            _write_json(root / "arms" / "arm-b" / "report.json", rep_b)
+            r_dup, _ = verify.verify_expected_arms(root, ["arm-a", "arm-b"])
+            self.assertEqual(r_dup.status, "FAIL")
+
+            rep_b["run"] = " run-b "
+            _write_json(root / "arms" / "arm-b" / "report.json", rep_b)
+            r_pad, _ = verify.verify_expected_arms(root, ["arm-a", "arm-b"])
+            self.assertEqual(r_pad.status, "FAIL")
+            rep_b["run"] = "run-b"
+            _write_json(root / "arms" / "arm-b" / "report.json", rep_b)
+
+            # Invalid system_description.json (missing cluster / bogus backend) fails.
+            bad_sys = _make_system_description()
+            del bad_sys["cluster"]
+            _write_json(root / "arms" / "arm-a" / "system_description.json", bad_sys)
+            r_sys, _ = verify.verify_expected_arms(root, ["arm-a", "arm-b"])
+            self.assertEqual(r_sys.status, "FAIL")
+            _write_json(
+                root / "arms" / "arm-a" / "system_description.json",
+                _make_system_description(),
             )
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _make_native_v1_arm(root / "arms" / "go-none", "run-dup")
-            _make_native_v1_arm(root / "arms" / "go-direct-none", "run-dup")
-            self.assertEqual(
-                verify.verify_expected_arms(root, ["go-none", "go-direct-none"]).status, "FAIL"
-            )
+            # Symlinked arm directory fails.
+            outside = Path(td) / "outside_arm"
+            outside.mkdir()
+            (root / "arms" / "arm-link").symlink_to(outside)
+            r_sym, _ = verify.verify_expected_arms(root, ["arm-a", "arm-b", "arm-link"])
+            self.assertEqual(r_sym.status, "FAIL")
 
-            # Truncated trace lines, missing reap, or orphans must FAIL even when valid=True.
-            _make_native_v1_arm(root / "arms" / "go-direct-none", "run-2", trace_truncated_lines=1)
-            trunc_res = verify.verify_expected_arms(root, ["go-none", "go-direct-none"])
-            self.assertEqual(trunc_res.status, "FAIL")
-            self.assertIn("trace_truncated_lines", trunc_res.detail)
-
-            _make_native_v1_arm(root / "arms" / "go-direct-none", "run-2", reap_seen=False)
-            self.assertEqual(
-                verify.verify_expected_arms(root, ["go-none", "go-direct-none"]).status, "FAIL"
-            )
-
-            _make_native_v1_arm(root / "arms" / "go-direct-none", "run-2", orphan_count=1)
-            self.assertEqual(
-                verify.verify_expected_arms(root, ["go-none", "go-direct-none"]).status, "FAIL"
-            )
-
-            _make_native_v1_arm(root / "arms" / "go-direct-none", "run-2")
-            self.assertEqual(
-                verify.verify_expected_arms(root, ["go-none", "go-direct-none"]).status, "PASS"
-            )
-
-    def test_tb1_diagnostic_waives_only_rule4(self) -> None:
-        """TB-1: Diagnostic profile waives exact Rule 4 failed_creates reason only, never compound strings."""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _make_native_v1_arm(
-                root / "arms" / "fault-1",
-                "run-f1",
-                failed=1,
-                valid=False,
-                reasons=["injected fault; orphan count=1"],
-            )
-            bad = verify.verify_expected_arms(root, ["fault-1"], profile="diagnostic")
-            self.assertEqual(bad.status, "FAIL")
-            self.assertIn("non-Rule-4", bad.detail)
-
-            _make_native_v1_arm(
-                root / "arms" / "fault-1",
-                "run-f1",
-                failed=1,
-                valid=False,
-                reasons=["rule 4 (failed_creates): failed create ratio 0.5000 > max 0.0500 (1/2)"],
-            )
-            ok = verify.verify_expected_arms(root, ["fault-1"], profile="diagnostic")
-            self.assertEqual(ok.status, "PASS")
-
-    def test_tb1_cli_missing(self) -> None:
-        """TB-1: CLI exits non-zero on a nonexistent bundle directory."""
-        with tempfile.TemporaryDirectory() as tmp:
-            missing_dir = str(Path(tmp) / "nonexistent_trellis_bundle")
-            rc = verify.main(
+    def test_tb1_cli_fails_on_missing_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "does-not-exist"
+            rc, out, _ = _run_cli(
                 [
                     "--bundle-dir",
-                    missing_dir,
+                    str(missing),
                     "--profile",
                     "standard",
                     "--expected-arm",
-                    "go-none",
+                    "arm-a",
                     "--cache-mode",
                     "truly_hot",
                 ]
             )
             self.assertEqual(rc, 1)
+            payload = json.loads(out)
+            self.assertEqual(payload["local_verification_status"], "FAIL")
 
     def test_tb2_truly_hot_exact_sets_and_counter_resets(self) -> None:
-        """TB-2: Validates native preflight-coverage.json + trellis_warm_coverage.json sidecar + counters."""
-        with tempfile.TemporaryDirectory() as tmp:
-            arm = Path(tmp)
-            _make_native_v1_arm(arm, "r1")
-            self.assertEqual(verify.verify_cache_state(arm, "truly_hot").status, "PASS")
-
-            # Native preflight-coverage.json with undeleted_probes must FAIL.
-            cov = json.loads((arm / "preflight-coverage.json").read_text(encoding="utf-8"))
-            cov["domains"][0]["images"][0]["undeleted_probes"] = ["probe-1"]
-            _write_json(arm / "preflight-coverage.json", cov)
-            self.assertEqual(verify.verify_cache_state(arm, "truly_hot").status, "FAIL")
-
-            # Extra pair in trellis_warm_coverage.json breaks exact set equality.
-            _make_native_v1_arm(arm, "r1")
-            _write_json(
-                arm / "trellis_warm_coverage.json",
-                {
-                    "expected_pairs": [["node-1", "sha256:aaa", "task"]],
-                    "warmed_pairs": [["node-1", "sha256:aaa", "task"], ["node-1", "sha256:bbb", "guest"]],
-                },
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Both .prom (with steady cumulative errors=1) and .json pass.
+            arm_prom = _make_arm(
+                root, "arm-prom", run_id="run-p", cache_mode="truly_hot", use_prom=True
             )
-            self.assertEqual(verify.verify_cache_state(arm, "truly_hot").status, "FAIL")
-
-            # Coverage node != observed cache node must FAIL.
-            _write_json(
-                arm / "trellis_warm_coverage.json",
-                {
-                    "expected_pairs": [["node-other", "sha256:aaa", "task"]],
-                    "warmed_pairs": [["node-other", "sha256:aaa", "task"]],
-                },
+            res = verify.verify_cache_state(
+                arm_prom, arm="arm-prom", cache_mode="truly_hot"
             )
-            self.assertEqual(verify.verify_cache_state(arm, "truly_hot").status, "FAIL")
+            self.assertEqual(res.status, "PASS", res.detail)
 
-            # Counter reset must FAIL.
-            _make_native_v1_arm(arm, "r1")
-            _write_json(
-                arm / "cache_after.json",
-                {"nodes": [{"node": "node-1", "hits": 9, "misses": 2, "errors": 0}]},
+            arm_json = _make_arm(
+                root, "arm-json", run_id="run-j", cache_mode="truly_hot", use_prom=False
             )
-            self.assertEqual(verify.verify_cache_state(arm, "truly_hot").status, "FAIL")
-
-    def test_tb2_verified_cold_requires_full_receipt(self) -> None:
-        """TB-2: verified_cold requires reset_nodes to match observed cache nodes."""
-        with tempfile.TemporaryDirectory() as tmp:
-            arm = Path(tmp)
-            _make_native_v1_arm(arm, "r1")
-            _write_json(
-                arm / "cold_reset_receipt.json",
-                {
-                    "nydus_cache_cleared": True,
-                    "dragonfly_cache_cleared": True,
-                    "snapshot_cache_cleared": True,
-                    "plain_atelet_cache_cleared": True,
-                    "page_cache_dropped": True,
-                    "nydus_prefetch": False,
-                    "dragonfly_prefetch": False,
-                    "seed_vm_state": "off",
-                    "reset_nodes": ["node-wrong"],
-                },
+            res_j = verify.verify_cache_state(
+                arm_json, arm="arm-json", cache_mode="truly_hot"
             )
-            self.assertEqual(verify.verify_cache_state(arm, "verified_cold").status, "FAIL")
+            self.assertEqual(res_j.status, "PASS", res_j.detail)
 
-            _write_json(
-                arm / "cold_reset_receipt.json",
-                {
-                    "nydus_cache_cleared": True,
-                    "dragonfly_cache_cleared": True,
-                    "snapshot_cache_cleared": True,
-                    "plain_atelet_cache_cleared": True,
-                    "page_cache_dropped": True,
-                    "nydus_prefetch": False,
-                    "dragonfly_prefetch": False,
-                    "seed_vm_state": "off",
-                    "reset_nodes": ["node-1"],
-                },
-            )
-            self.assertEqual(verify.verify_cache_state(arm, "verified_cold").status, "PASS")
-
-    def test_tb3_native_bench_report_join_and_exact_reconcile(self) -> None:
-        """TB-3: Reconciles exact terminal task counts (both multi-job and single-job benchArtifactReport)."""
-        with tempfile.TemporaryDirectory() as tmp:
-            arm = Path(tmp) / "multi"
-            _make_native_v1_arm(arm, "run-v1", failed=0, include_jobs=True)
-            self.assertEqual(verify.verify_native_v1_traces_and_joins(arm).status, "PASS")
-
-            # Single-job benchArtifactReport without jobs map also passes when top-level matches terminal tasks.
-            single = Path(tmp) / "single"
-            _make_native_v1_arm(single, "run-single", failed=0, include_jobs=False)
-            self.assertEqual(verify.verify_native_v1_traces_and_joins(single).status, "PASS")
-
-            # Inflated report.tasks=10 vs 2 terminal task events must FAIL.
-            rep = json.loads((arm / "report.json").read_text(encoding="utf-8"))
-            rep["tasks"] = 10
-            rep["jobs"]["r2e"]["tasks"] = 10
-            _write_json(arm / "report.json", rep)
-            res = verify.verify_native_v1_traces_and_joins(arm)
-            self.assertEqual(res.status, "FAIL")
-            self.assertIn("top-level task mismatch", res.detail)
-
-    def test_tb3_truncated_empty_and_invalid_op_fail(self) -> None:
-        """TB-3: Rejects invalid TraceEvent op, bad RFC3339 timestamp, and negative dur_ms."""
-        with tempfile.TemporaryDirectory() as tmp:
-            arm = Path(tmp)
-            _make_native_v1_arm(arm, "run-bad")
-            _write_jsonl(
-                arm / "events" / "r2e.jsonl",
-                [
-                    {
-                        "schema_version": "v1",
-                        "ts": "not-a-timestamp",
-                        "run": "run-bad",
-                        "job": "r2e",
-                        "event": "create",
-                        "env": "env-1",
-                        "instance": "inst-1",
-                        "dur_ms": 10.0,
-                        "ok": True,
-                    }
-                ],
-            )
-            self.assertEqual(verify.verify_native_v1_traces_and_joins(arm).status, "FAIL")
-
-    def test_tb4_logical_rollout_dedup_and_timeout_rejection(self) -> None:
-        """TB-4: Rejects 200-timeout run and passes clean deduplicated logical rollouts."""
-        sched = {f"L{i}" for i in range(200)}
-        all_timeouts = [
-            {"logical_rollout_id": f"L{i}", "attempt_index": 0, "outcome": "TIMEOUT"}
-            for i in range(200)
-        ]
-        self.assertEqual(verify.evaluate_organic_t5(sched, all_timeouts).status, "FAIL")
-
-        clean = []
-        for i in range(200):
-            if i == 0:
-                clean.append({"logical_rollout_id": "L0", "attempt_index": 0, "outcome": "INFRA_FAULT"})
-                clean.append({"logical_rollout_id": "L0", "attempt_index": 1, "outcome": "VALID_GRADE"})
-            elif i == 1:
-                clean.append({"logical_rollout_id": "L1", "attempt_index": 0, "outcome": "CONTEXT_CAP_SKIP"})
-            else:
-                clean.append({"logical_rollout_id": f"L{i}", "attempt_index": 0, "outcome": "VALID_GRADE"})
-        self.assertEqual(verify.evaluate_organic_t5(sched, clean).status, "PASS")
-
-    def test_tb5_diagnostic_profile_rejects_escapes_and_blank_fields(self) -> None:
-        """TB-5: Rejects blank fields, 0 expected faults, bools, and task-error/reward-0 escapes."""
-        blank = {
-            "fault_name": "",
-            "affected_nodes": [""],
-            "paired_no_fault_control_run_id": "",
-            "paired_no_fault_control_passed": True,
-            "negative_control_run_id": "neg-1",
-            "negative_control_reward_zero_rate": 1.0,
-            "expected_infra_faults_min": 0,
-            "observed_infra_faults": 0,
-            "leaked_zero_rewards": False,
-            "leaked_task_errors": 1,
-            "leaked_valid_updates": 0,
-            "orphan_count": 0,
-        }
-        self.assertEqual(verify.verify_diagnostic_fault_run(blank).status, "FAIL")
-
-    def test_tb5_diagnostic_profile_pass(self) -> None:
-        """TB-5: Passes when injected fault is exposed with control IDs and zero escapes."""
-        good = {
-            "fault_name": "nydusd_kill",
-            "affected_nodes": ["gke-nydus-1"],
-            "paired_no_fault_control_run_id": "ctrl-001",
-            "paired_no_fault_control_passed": True,
-            "negative_control_run_id": "neg-001",
-            "negative_control_reward_zero_rate": 1.0,
-            "expected_infra_faults_min": 5,
-            "observed_infra_faults": 7,
-            "leaked_zero_rewards": 0,
-            "leaked_task_errors": 0,
-            "leaked_valid_updates": 0,
-            "orphan_count": 0,
-        }
-        self.assertEqual(verify.verify_diagnostic_fault_run(good).status, "PASS")
-
-    def test_tb6_paired_ratios_strict_bounds_and_nan_rejection(self) -> None:
-        """TB-6: Rejects NaN/bools, enforces strict < 1.05 on T6, and binds pairs by block_id."""
-        base = {f"b{i}": 1.0 for i in range(5)}
-        self.assertEqual(
-            verify.evaluate_paired_ratio_gate(
-                "T6", {f"b{i}": 1.05 for i in range(5)}, base, 1.05, strict_less=True
-            ).status,
-            "FAIL",
-        )
-        self.assertEqual(
-            verify.evaluate_paired_ratio_gate("T4", {**base, "b0": float("nan")}, base, 1.0).status,
-            "FAIL",
-        )
-        self.assertEqual(
-            verify.evaluate_paired_ratio_gate("T4", {**base, "b0": True}, base, 1.0).status, "FAIL"
-        )
-        self.assertEqual(
-            verify.evaluate_paired_ratio_gate("T4", base, None, 1.0).status, "BLOCKED"
-        )
-        self.assertEqual(
-            verify.evaluate_paired_ratio_gate(
-                "T6", {"b0": 1.02, "b1": 1.03, "b2": 1.02, "b3": 1.01, "b4": 1.02}, base, 1.05, strict_less=True
-            ).status,
-            "PASS",
-        )
-
-    def test_tb6_h3_and_h4_block_paired(self) -> None:
-        """TB-6: H3 checks all 5 metrics; H4 rejects negative disk GiB and requires lower bound > 0."""
-        self.assertEqual(
-            verify.evaluate_h4_disk_saving(
-                {"b0": -10.0, "b1": 100.0, "b2": 100.0, "b3": 100.0, "b4": 100.0},
-                {"b0": 50.0, "b1": 50.0, "b2": 50.0, "b3": 50.0, "b4": 50.0},
-            ).status,
-            "FAIL",
-        )
-        plain = {"b0": 1050.0, "b1": 1048.0, "b2": 1052.0, "b3": 1049.0, "b4": 1051.0}
-        ny = {"b0": 560.0, "b1": 562.0, "b2": 558.0, "b3": 564.0, "b4": 561.0}
-        self.assertEqual(verify.evaluate_h4_disk_saving(plain, ny).status, "PASS")
-
-        cand_h3 = {m: {f"b{i}": 0.95 for i in range(5)} for m in verify._H3_REQUIRED_METRICS}
-        base_h3 = {m: {f"b{i}": 1.00 for i in range(5)} for m in verify._H3_REQUIRED_METRICS}
-        self.assertEqual(verify.evaluate_h3_suite(cand_h3, base_h3).status, "PASS")
-
-    def test_tb7_ssot_and_full_manifest_gcs_receipt(self) -> None:
-        """TB-7: Verifies full coverage, valid gs:// URI suffix, size, MD5, SHA-256, and generation."""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            _make_native_v1_arm(root / "arms" / "go-none", "run-1")
-            receipt_path = root / "gcs_verification_receipt.json"
-            _make_receipt(root, receipt_path)
-            self.assertEqual(verify.verify_gcs_receipt(root, receipt_path).status, "PASS")
-
-            # Mismatched gcs_uri suffix must FAIL.
-            doc = json.loads(receipt_path.read_text(encoding="utf-8"))
-            doc["objects"][0]["gcs_uri"] = "gs://test-bucket/run1/wrong_name.json"
-            _write_json(receipt_path, doc)
-            self.assertEqual(verify.verify_gcs_receipt(root, receipt_path).status, "FAIL")
-
-    def test_tb8_report_linter_visible_drift_and_publish_blocked(self) -> None:
-        """TB-8: Rejects visible/tag drift and keeps publish PUBLISH_GATE_BLOCKED without Gate 3 receipt."""
-        ssot = verify.build_ssot(
-            run_id="stage1-r1",
-            checks=[verify.CheckResult("TB-1", "bundle", "expected_arms", "PASS", "ok")],
-            raw_run_ids=["run-001"],
-            denominators={"scheduled": 100},
-            metrics={"attach_p50_s": 0.42},
-        )
-        sneaky = "Run run-001 attach p50 0.10 s <!-- ssot:attach_p50_s=0.42 -->.\n"
-        lint_bad, pub_bad = verify.lint_report_against_ssot(sneaky, ssot)
-        self.assertEqual(lint_bad.status, "FAIL")
-        self.assertEqual(pub_bad.status, "BLOCKED")
-
-        good_md = "Run run-001 attach p50 0.42 s <!-- ssot:attach_p50_s=0.42 -->.\n"
-        lint_ok, pub_blocked = verify.lint_report_against_ssot(good_md, ssot)
-        self.assertEqual(lint_ok.status, "PASS")
-        self.assertEqual(pub_blocked.status, "BLOCKED")
-        self.assertIn("PUBLISH_GATE_BLOCKED", pub_blocked.detail)
-
-    def test_tb8_gate3_audit_receipt_hash_binding_and_fail_closed(self) -> None:
-        """TB-8: Publish gate passes iff local, GCS receipt, report lint, and hash-bound cross-model Gate 3 pass."""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "bundle"
-            _make_native_v1_arm(root / "arms" / "go-none", "run-go")
-            receipt_path = root / "gcs_verification_receipt.json"
-            _make_receipt(root, receipt_path)
-
-            # First run local verification (no report/audit): emits SSOT for audit, exits 1 (PUBLISH_GATE_BLOCKED).
-            ssot_local_path = Path(tmp) / "ssot_local.json"
-            base_args = [
-                "--bundle-dir",
-                str(root),
-                "--profile",
-                "standard",
-                "--expected-arm",
-                "go-none",
-                "--cache-mode",
-                "truly_hot",
-                "--gcs-receipt",
-                str(receipt_path),
-            ]
-            self.assertEqual(verify.main(base_args + ["--ssot-out", str(ssot_local_path)]), 1)
-            ssot_local = json.loads(ssot_local_path.read_text(encoding="utf-8"))
-            self.assertEqual(ssot_local["local_verification_status"], "PASS")
-            self.assertEqual(ssot_local["publish_gate_status"], "PUBLISH_GATE_BLOCKED")
-            self.assertEqual(ssot_local["publish_gate_result"]["status"], "BLOCKED")
-
-            # Independently recompute canonical SSOT core SHA-256 without calling helper.
-            indep_core = {
-                k: ssot_local[k]
-                for k in (
-                    "schema_version",
-                    "run_id",
-                    "local_verification_status",
-                    "raw_run_ids",
-                    "denominators",
-                    "metrics",
-                    "checks",
-                )
-            }
-            indep_sha = hashlib.sha256(
-                json.dumps(indep_core, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
-            ).hexdigest()
-            self.assertEqual(ssot_local["ssot_core_sha256"], indep_sha)
-
-            report_path = Path(tmp) / "BENCHMARK_REPORT.md"
-            rate = ssot_local["metrics"]["reported_failure_rate"]
-            report_path.write_text(
-                f"Run run-go failure rate {rate} <!-- ssot:reported_failure_rate={rate} -->.\n",
+            # Daemon restart via process_start_time_seconds fails.
+            (arm_prom / "cache_after.prom").write_text(
+                _make_prom_cache(
+                    ["n1", "n2"], hits=15, misses=0, errors=1, start_time=1700000999.0
+                ),
                 encoding="utf-8",
             )
-
-            # Omitting --gate3-audit stays PUBLISH_GATE_BLOCKED and exits 1.
-            ssot_no_audit = Path(tmp) / "ssot_no_audit.json"
             self.assertEqual(
-                verify.main(base_args + ["--report-md", str(report_path), "--ssot-out", str(ssot_no_audit)]),
-                1,
-            )
-            self.assertEqual(
-                json.loads(ssot_no_audit.read_text(encoding="utf-8"))["publish_gate_status"],
-                "PUBLISH_GATE_BLOCKED",
+                verify.verify_cache_state(
+                    arm_prom, arm="arm-prom", cache_mode="truly_hot"
+                ).status,
+                "FAIL",
             )
 
-            # Valid hash-bound cross-model Gate 3 audit receipt unlocks publish_gate_status == PASS (rc=0).
-            gate3_path = Path(tmp) / "gate3_audit.json"
-            valid_audit = {
-                "schema_version": "trellis-gate3-audit-v1",
-                "verdict": "PASS",
-                "auditor_model": "gpt-5.4-red-team",
-                "generator_model": "gemini-3.1-pro",
-                "reviewed_utc": "2026-12-29T22:50:00Z",
-                "ssot_core_sha256": ssot_local["ssot_core_sha256"],
-                "gcs_receipt_sha256": hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
-                "report_sha256": hashlib.sha256(report_path.read_bytes()).hexdigest(),
-            }
-            _write_json(gate3_path, valid_audit)
-            ssot_pub = Path(tmp) / "ssot_pub.json"
-            self.assertEqual(
-                verify.main(
-                    base_args
-                    + [
-                        "--report-md",
-                        str(report_path),
-                        "--gate3-audit",
-                        str(gate3_path),
-                        "--ssot-out",
-                        str(ssot_pub),
-                    ]
-                ),
-                0,
-            )
-            pub_doc = json.loads(ssot_pub.read_text(encoding="utf-8"))
-            self.assertEqual(pub_doc["publish_gate_status"], "PASS")
-            self.assertEqual(pub_doc["publish_gate_result"]["status"], "PASS")
-
-            # Every tampering / invalidation case must fail closed (rc=1, PUBLISH_GATE_BLOCKED).
-            bad_cases = [
-                {**valid_audit, "schema_version": "wrong-v0"},
-                {**valid_audit, "verdict": "FAIL"},
-                {**valid_audit, "auditor_model": "gemini-3.1-pro"},  # same as generator_model
-                {**valid_audit, "auditor_model": "   "},
-                {**valid_audit, "reviewed_utc": "not-a-timestamp"},
-                {**valid_audit, "ssot_core_sha256": "0" * 64},
-                {**valid_audit, "gcs_receipt_sha256": "0" * 64},
-                {**valid_audit, "report_sha256": "0" * 64},
-            ]
-            for idx, bad in enumerate(bad_cases):
-                bad_path = Path(tmp) / f"gate3_bad_{idx}.json"
-                out_path = Path(tmp) / f"ssot_bad_{idx}.json"
-                _write_json(bad_path, bad)
-                rc = verify.main(
-                    base_args
-                    + [
-                        "--report-md",
-                        str(report_path),
-                        "--gate3-audit",
-                        str(bad_path),
-                        "--ssot-out",
-                        str(out_path),
-                    ]
-                )
-                self.assertEqual(rc, 1, f"bad case {idx} should fail closed")
-                self.assertEqual(
-                    json.loads(out_path.read_text(encoding="utf-8"))["publish_gate_status"],
-                    "PUBLISH_GATE_BLOCKED",
-                )
-
-            # Passing --gate3-audit without --gcs-receipt or without --report-md stays PUBLISH_GATE_BLOCKED (rc=1).
-            for label, extra in (
-                ("no_gcs", ["--report-md", str(report_path), "--gate3-audit", str(gate3_path)]),
-                ("no_report", ["--gcs-receipt", str(receipt_path), "--gate3-audit", str(gate3_path)]),
-                ("only_bundle", []),
-            ):
-                out_p = Path(tmp) / f"ssot_{label}.json"
-                rc_miss = verify.main(
-                    [
-                        "--bundle-dir",
-                        str(root),
-                        "--profile",
-                        "standard",
-                        "--expected-arm",
-                        "go-none",
-                        "--cache-mode",
-                        "truly_hot",
-                        *extra,
-                        "--ssot-out",
-                        str(out_p),
-                    ]
-                )
-                self.assertEqual(rc_miss, 1, label)
-                doc_miss = json.loads(out_p.read_text(encoding="utf-8"))
-                self.assertEqual(doc_miss["publish_gate_status"], "PUBLISH_GATE_BLOCKED", label)
-                self.assertEqual(doc_miss["publish_gate_result"]["status"], "BLOCKED", label)
-
-            # Failed prerequisite (report lint FAIL) blocks publish even with hash-matching Gate 3 receipt.
-            bad_report = Path(tmp) / "BAD_REPORT.md"
-            bad_report.write_text("Run run-go failure rate 0.99 <!-- ssot:reported_failure_rate=0.0 -->.\n", encoding="utf-8")
-            bad_rep_audit = Path(tmp) / "gate3_bad_rep.json"
-            _write_json(bad_rep_audit, {**valid_audit, "report_sha256": hashlib.sha256(bad_report.read_bytes()).hexdigest()})
-            out_bad_rep = Path(tmp) / "ssot_bad_rep.json"
-            self.assertEqual(
-                verify.main(base_args + ["--report-md", str(bad_report), "--gate3-audit", str(bad_rep_audit), "--ssot-out", str(out_bad_rep)]),
-                1,
-            )
-            self.assertEqual(json.loads(out_bad_rep.read_text(encoding="utf-8"))["publish_gate_status"], "PUBLISH_GATE_BLOCKED")
-
-            # Reject --ssot-out aliasing report, receipt, gate3 audit, or any path inside --bundle-dir.
-            orig_report = report_path.read_bytes()
-            orig_receipt = receipt_path.read_bytes()
-            orig_audit = gate3_path.read_bytes()
-            for alias_target in (report_path, receipt_path, gate3_path, root / "ssot_inside.json"):
-                self.assertEqual(
-                    verify.main(
-                        base_args
-                        + ["--report-md", str(report_path), "--gate3-audit", str(gate3_path), "--ssot-out", str(alias_target)]
-                    ),
-                    1,
-                )
-            self.assertEqual(report_path.read_bytes(), orig_report)
-            self.assertEqual(receipt_path.read_bytes(), orig_receipt)
-            self.assertEqual(gate3_path.read_bytes(), orig_audit)
-            self.assertFalse((root / "ssot_inside.json").exists())
-
-    def test_tb8_cli_end_to_end_standard_and_diagnostic(self) -> None:
-        """TB-8: CLI runs standard + paired (T6/H3/H4) and diagnostic fault profiles end-to-end."""
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "bundle"
-            _make_native_v1_arm(root / "arms" / "go-none", "run-go")
-            _make_native_v1_arm(root / "arms" / "go-direct-none", "run-direct")
-            receipt_path = root / "gcs_verification_receipt.json"
-            _make_receipt(root, receipt_path)
-
-            paired_path = Path(tmp) / "paired.json"
-            base = {f"b{i}": 1.0 for i in range(5)}
+            # hits_delta == 0 fails truly_hot.
             _write_json(
-                paired_path,
+                arm_json / "cache_after.json",
+                _make_node_cache_json(["n1", "n2"], hits=10, misses=0, errors=1),
+            )
+            self.assertEqual(
+                verify.verify_cache_state(
+                    arm_json, arm="arm-json", cache_mode="truly_hot"
+                ).status,
+                "FAIL",
+            )
+
+            # misses_delta > 0 fails truly_hot.
+            _write_json(
+                arm_json / "cache_after.json",
+                _make_node_cache_json(["n1", "n2"], hits=15, misses=1, errors=1),
+            )
+            self.assertEqual(
+                verify.verify_cache_state(
+                    arm_json, arm="arm-json", cache_mode="truly_hot"
+                ).status,
+                "FAIL",
+            )
+
+            # errors_delta > 0 and counter reset fail.
+            _write_json(
+                arm_json / "cache_after.json",
+                _make_node_cache_json(["n1", "n2"], hits=15, misses=0, errors=2),
+            )
+            self.assertEqual(
+                verify.verify_cache_state(
+                    arm_json, arm="arm-json", cache_mode="truly_hot"
+                ).status,
+                "FAIL",
+            )
+            _write_json(
+                arm_json / "cache_after.json",
+                _make_node_cache_json(["n1", "n2"], hits=5, misses=0, errors=1),
+            )
+            self.assertEqual(
+                verify.verify_cache_state(
+                    arm_json, arm="arm-json", cache_mode="truly_hot"
+                ).status,
+                "FAIL",
+            )
+
+            # Missing errors field in JSON fails as uncollected.
+            no_err = _make_node_cache_json(["n1", "n2"], hits=15, misses=0, errors=1)
+            del no_err["nodes"][0]["errors"]
+            _write_json(arm_json / "cache_after.json", no_err)
+            self.assertEqual(
+                verify.verify_cache_state(
+                    arm_json, arm="arm-json", cache_mode="truly_hot"
+                ).status,
+                "FAIL",
+            )
+            _write_json(
+                arm_json / "cache_after.json",
+                _make_node_cache_json(["n1", "n2"], hits=15, misses=0, errors=1),
+            )
+
+            # Invalid preflight-coverage.json (undeleted_probes=false, complete mismatch) fails.
+            bad_pf = _make_preflight_coverage(["n1", "n2"])
+            bad_pf["domains"][0]["images"][0]["undeleted_probes"] = False
+            _write_json(arm_json / "preflight-coverage.json", bad_pf)
+            self.assertEqual(
+                verify.verify_cache_state(
+                    arm_json, arm="arm-json", cache_mode="truly_hot"
+                ).status,
+                "FAIL",
+            )
+            _write_json(
+                arm_json / "preflight-coverage.json",
+                _make_preflight_coverage(["n1", "n2"]),
+            )
+
+            # Warm coverage mismatch fails.
+            _write_json(
+                arm_json / "trellis_warm_coverage.json",
                 {
-                    "ratio_gates": [
-                        {
-                            "name": "T6",
-                            "candidate_blocks": {"b0": 1.02, "b1": 1.03, "b2": 1.02, "b3": 1.01, "b4": 1.02},
-                            "baseline_blocks": base,
-                        }
+                    "expected": [
+                        {"node": "n1", "digest": "sha256:aaa", "role": "rollout"}
                     ],
-                    "h3": {
-                        "candidate_by_metric": {m: {f"b{i}": 0.95 for i in range(5)} for m in verify._H3_REQUIRED_METRICS},
-                        "baseline_by_metric": {m: base for m in verify._H3_REQUIRED_METRICS},
-                    },
-                    "h4": {
-                        "plain_gib_blocks": {"b0": 1050.0, "b1": 1048.0, "b2": 1052.0, "b3": 1049.0, "b4": 1051.0},
-                        "nydus_gib_blocks": {"b0": 560.0, "b1": 562.0, "b2": 558.0, "b3": 564.0, "b4": 561.0},
-                    },
+                    "observed": [
+                        {"node": "n2", "digest": "sha256:bbb", "role": "rollout"}
+                    ],
                 },
             )
-            ssot_out = Path(tmp) / "ssot_std.json"
-            rc = verify.main(
+            self.assertEqual(
+                verify.verify_cache_state(
+                    arm_json, arm="arm-json", cache_mode="truly_hot"
+                ).status,
+                "FAIL",
+            )
+
+    def test_tb3_verified_cold_and_natural_mixed_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            arm_cold = _make_arm(
+                root, "arm-cold", run_id="run-c", cache_mode="verified_cold"
+            )
+            self.assertEqual(
+                verify.verify_cache_state(
+                    arm_cold, arm="arm-cold", cache_mode="verified_cold"
+                ).status,
+                "PASS",
+            )
+
+            # hits_delta > 0 fails verified_cold.
+            _write_json(
+                arm_cold / "cache_after.json",
+                _make_node_cache_json(["n1", "n2"], hits=2, misses=5, errors=1),
+            )
+            self.assertEqual(
+                verify.verify_cache_state(
+                    arm_cold, arm="arm-cold", cache_mode="verified_cold"
+                ).status,
+                "FAIL",
+            )
+            _write_json(
+                arm_cold / "cache_after.json",
+                _make_node_cache_json(["n1", "n2"], hits=0, misses=5, errors=1),
+            )
+
+            # Presence of preflight-coverage.json fails verified_cold.
+            _write_json(
+                arm_cold / "preflight-coverage.json",
+                _make_preflight_coverage(["n1", "n2"]),
+            )
+            self.assertEqual(
+                verify.verify_cache_state(
+                    arm_cold, arm="arm-cold", cache_mode="verified_cold"
+                ).status,
+                "FAIL",
+            )
+            (arm_cold / "preflight-coverage.json").unlink()
+
+            # natural_mixed passes with monotonic counters and zero error delta via CLI.
+            rc, out, _ = _run_cli(
                 [
                     "--bundle-dir",
                     str(root),
                     "--profile",
                     "standard",
                     "--expected-arm",
-                    "go-none",
-                    "--expected-arm",
-                    "go-direct-none",
+                    "arm-cold",
                     "--cache-mode",
-                    "truly_hot",
-                    "--paired-json",
-                    str(paired_path),
-                    "--gcs-receipt",
-                    str(receipt_path),
-                    "--ssot-out",
-                    str(ssot_out),
+                    "natural_mixed",
                 ]
             )
-            self.assertEqual(rc, 1)  # local PASS, publish BLOCKED without --report-md + --gate3-audit
-            ssot = json.loads(ssot_out.read_text(encoding="utf-8"))
-            self.assertEqual(ssot["local_verification_status"], "PASS")
-            self.assertEqual(ssot["publish_gate_status"], "PUBLISH_GATE_BLOCKED")
-            self.assertEqual(ssot["publish_gate_result"]["status"], "BLOCKED")
-            self.assertIn("H4_mean_saving_gib", ssot["metrics"])
+            self.assertEqual(rc, 0, out)
 
-        # Genuine --profile diagnostic CLI test.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / "bundle"
-            _make_native_v1_arm(
-                root / "arms" / "nydusd-kill",
-                "run-diag-1",
-                failed=1,
-                valid=False,
-                reasons=["rule 4 (failed_creates): failed create ratio 0.5000 > max 0.0500 (1/2)"],
+    def test_tb4_v1_schema_parity_and_truncated_trace_rejection(self) -> None:
+        # Parity check against internal/benchmarking/schema/trace.go:ValidTraceOps.
+        trace_go = (
+            REPO_ROOT / "internal" / "benchmarking" / "schema" / "trace.go"
+        ).read_text(encoding="utf-8")
+        m = re.search(
+            r"var ValidTraceOps = map\[string\]bool\{(.*?)\}", trace_go, re.DOTALL
+        )
+        self.assertIsNotNone(m)
+        go_ops = set(re.findall(r'"([a-z_]+)":\s*true', m.group(1)))
+        self.assertEqual(verify.VALID_TRACE_OPS, go_ops)
+
+        # RFC3339Nano 1/8/9 fractional digits pass; 5 non-RFC3339 forms fail.
+        for good_ts in (
+            "2026-10-22T01:23:23.9Z",
+            "2026-10-22T01:23:23.60247828Z",
+            "2026-10-22T01:23:23.905820625Z",
+        ):
+            self.assertTrue(verify.is_rfc3339(good_ts), good_ts)
+        for bad_ts in (
+            "20261229T22Z",
+            "2026-W01-1T00:00Z",
+            "2026-12-29T22:00Z",
+            "2026-12-29T22:00:00,5Z",
+            "2026-12-29T22:00:00+00:00:30",
+        ):
+            self.assertFalse(verify.is_rfc3339(bad_ts), bad_ts)
+
+        # Strict JSON rejects duplicate keys and NaN; JSONL preserves raw U+0085.
+        with self.assertRaises(verify.InputFormatError):
+            verify.strict_json_loads('{"a": 1, "a": 2}')
+        with self.assertRaises(verify.InputFormatError):
+            verify.strict_json_loads('{"a": NaN}')
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Untraced Go arm allowed to have empty traces.
+            go_arm = _make_arm(root, "go-none", run_id="run-go", include_traces=False)
+            rep = json.loads((go_arm / "report.json").read_text())
+            s_res, r_res, _ = verify.verify_events_and_traces(
+                go_arm,
+                arm="go-none",
+                report=rep,
+                allowed_runs={"run-go"},
+                trace_captured=False,
             )
-            diag_path = Path(tmp) / "diag.json"
-            _write_json(
-                diag_path,
-                {
-                    "fault_name": "nydusd_kill",
-                    "affected_nodes": ["node-1"],
-                    "paired_no_fault_control_run_id": "ctrl-1",
-                    "paired_no_fault_control_passed": True,
-                    "negative_control_run_id": "neg-1",
-                    "negative_control_reward_zero_rate": 1.0,
-                    "expected_infra_faults_min": 1,
-                    "observed_infra_faults": 1,
-                    "leaked_zero_rewards": 0,
-                    "leaked_task_errors": 0,
-                    "leaked_valid_updates": 0,
-                    "orphan_count": 0,
-                },
+            self.assertEqual(s_res.status, "PASS", s_res.detail)
+            self.assertEqual(r_res.status, "PASS", r_res.detail)
+
+            # Nested trace path (traces/r2e/w0.jsonl), extended rawTraceRecord, raw U+0085 in err.
+            py_arm = _make_arm(root, "py-arm", run_id="run-py", include_traces=False)
+            _write_jsonl(
+                py_arm / "traces" / "r2e" / "w0.jsonl",
+                [
+                    {
+                        "schema_version": "v1",
+                        "ts": "2026-12-30T00:02:01.2Z",
+                        "run": "run-py",
+                        "env": "env-py-arm-1",
+                        "instance": "inst-1",
+                        "op": "grade",
+                        "worker": "w0",
+                        "dur_ms": 12.0,
+                        "ok": True,
+                        "err": "line\u0085kept",
+                    },
+                    {
+                        "schema_version": "v1",
+                        "ts": "2026-12-30T00:02:02.2Z",
+                        "run": "run-py",
+                        "env": "env-py-arm-2",
+                        "instance": "inst-2",
+                        "op": "exec",
+                        "dur_ms": 5.0,
+                        "ok": True,
+                    },
+                ],
             )
-            ssot_diag = Path(tmp) / "ssot_diag.json"
-            rc_diag = verify.main(
+            rep_py = json.loads((py_arm / "report.json").read_text())
+            s2, r2, _ = verify.verify_events_and_traces(
+                py_arm,
+                arm="py-arm",
+                report=rep_py,
+                allowed_runs={"run-py"},
+                trace_captured=True,
+            )
+            self.assertEqual(s2.status, "PASS", s2.detail)
+            self.assertEqual(r2.status, "PASS", r2.detail)
+
+            # Truncated JSONL (missing trailing newline) fails.
+            _write_jsonl(
+                py_arm / "traces" / "r2e" / "w0.jsonl",
+                [
+                    {
+                        "schema_version": "v1",
+                        "ts": "2026-12-30T00:02:01.2Z",
+                        "run": "run-py",
+                        "env": "env-py-arm-1",
+                        "op": "exec",
+                        "dur_ms": 1.0,
+                        "ok": True,
+                    }
+                ],
+                trailing_newline=False,
+            )
+            s_trunc, _, _ = verify.verify_events_and_traces(
+                py_arm,
+                arm="py-arm",
+                report=rep_py,
+                allowed_runs={"run-py"},
+                trace_captured=True,
+            )
+            self.assertEqual(s_trunc.status, "FAIL")
+
+            # Invalid op / non-string op / non-UTF-8 fail cleanly without crashing.
+            _write_jsonl(
+                py_arm / "traces" / "r2e" / "w0.jsonl",
+                [
+                    {
+                        "schema_version": "v1",
+                        "ts": "2026-12-30T00:02:01.2Z",
+                        "run": "run-py",
+                        "env": "env-py-arm-1",
+                        "op": [],
+                        "dur_ms": 1.0,
+                        "ok": True,
+                    }
+                ],
+            )
+            s_op, _, _ = verify.verify_events_and_traces(
+                py_arm,
+                arm="py-arm",
+                report=rep_py,
+                allowed_runs={"run-py"},
+                trace_captured=True,
+            )
+            self.assertEqual(s_op.status, "FAIL")
+
+            (py_arm / "traces" / "r2e" / "w0.jsonl").write_bytes(b"\xff\xfe\n")
+            s_utf8, _, _ = verify.verify_events_and_traces(
+                py_arm,
+                arm="py-arm",
+                report=rep_py,
+                allowed_runs={"run-py"},
+                trace_captured=True,
+            )
+            self.assertEqual(s_utf8.status, "FAIL")
+            self.assertIn("w0.jsonl:1", s_utf8.detail)
+
+            # FIFO and directory named *.jsonl fail cleanly without hanging.
+            (py_arm / "traces" / "r2e" / "w0.jsonl").unlink()
+            (py_arm / "traces" / "r2e" / "dir.jsonl").mkdir()
+            s_dir, _, _ = verify.verify_events_and_traces(
+                py_arm,
+                arm="py-arm",
+                report=rep_py,
+                allowed_runs={"run-py"},
+                trace_captured=True,
+            )
+            self.assertEqual(s_dir.status, "FAIL")
+            (py_arm / "traces" / "r2e" / "dir.jsonl").rmdir()
+            fifo = py_arm / "traces" / "r2e" / "fifo.jsonl"
+            os.mkfifo(fifo)
+            s_fifo, _, _ = verify.verify_events_and_traces(
+                py_arm,
+                arm="py-arm",
+                report=rep_py,
+                allowed_runs={"run-py"},
+                trace_captured=True,
+            )
+            self.assertEqual(s_fifo.status, "FAIL")
+
+    def test_tb5_event_trace_join_and_report_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Synthesized events/verl.jsonl counted in raw reconciliation (3) but excluded from logical (2).
+            arm_dir = _make_arm(
+                root,
+                "py-arm",
+                run_id="bkl-a1-r2e",
+                runs=["bkl-a1-r2e", "bkl-a1-swe"],
+                add_verl_synth=True,
+            )
+            # Reap event using shared shard prefix bkl-a1 passes.
+            _write_jsonl(
+                arm_dir / "events" / "reap.jsonl",
+                [
+                    {
+                        "ts": "2026-12-30T00:02:05Z",
+                        "run": "bkl-a1",
+                        "event": "reap",
+                        "dur_ms": 2.0,
+                        "ok": True,
+                        "orphan_count": 0,
+                    },
+                    {
+                        "ts": "2026-12-30T00:02:05.5Z",
+                        "run": "bkl-a1",
+                        "event": "delete",
+                        "env": "env-py-arm-1",
+                        "dur_ms": 1.0,
+                        "ok": True,
+                    },
+                ],
+            )
+            rep = json.loads((arm_dir / "report.json").read_text())
+            s_res, r_res, summ = verify.verify_events_and_traces(
+                arm_dir,
+                arm="py-arm",
+                report=rep,
+                allowed_runs={"bkl-a1-r2e", "bkl-a1-swe"},
+                trace_captured=True,
+            )
+            self.assertEqual(s_res.status, "PASS", s_res.detail)
+            self.assertEqual(r_res.status, "PASS", r_res.detail)
+            self.assertEqual(summ["raw_tasks"], 3)
+            self.assertEqual(summ["logical_tasks"], 2)
+
+            # Contradicting reap event fails reconciliation.
+            _write_jsonl(
+                arm_dir / "events" / "reap.jsonl",
+                [
+                    {
+                        "ts": "2026-12-30T00:02:05Z",
+                        "run": "bkl-a1",
+                        "event": "reap",
+                        "dur_ms": 2.0,
+                        "ok": False,
+                        "orphan_count": 3,
+                    }
+                ],
+            )
+            _, r_reap, _ = verify.verify_events_and_traces(
+                arm_dir,
+                arm="py-arm",
+                report=rep,
+                allowed_runs={"bkl-a1-r2e", "bkl-a1-swe"},
+                trace_captured=True,
+            )
+            self.assertEqual(r_reap.status, "FAIL")
+
+            # Missing report.jobs when task events carry job fails.
+            rep_no_jobs = dict(rep)
+            del rep_no_jobs["jobs"]
+            _, r_jobs, _ = verify.verify_events_and_traces(
+                arm_dir,
+                arm="py-arm",
+                report=rep_no_jobs,
+                allowed_runs={"bkl-a1-r2e", "bkl-a1-swe"},
+                trace_captured=True,
+            )
+            self.assertEqual(r_jobs.status, "FAIL")
+
+            # Missing trace for terminal task fails join.
+            _write_jsonl(
+                arm_dir / "traces" / "w0.jsonl",
+                [
+                    {
+                        "schema_version": "v1",
+                        "ts": "2026-12-30T00:02:01.2Z",
+                        "run": "bkl-a1-r2e",
+                        "env": "env-py-arm-1",
+                        "instance": "inst-1",
+                        "op": "exec",
+                        "dur_ms": 12.0,
+                        "ok": True,
+                    }
+                ],
+            )
+            _, r_join, _ = verify.verify_events_and_traces(
+                arm_dir,
+                arm="py-arm",
+                report=rep,
+                allowed_runs={"bkl-a1-r2e", "bkl-a1-swe"},
+                trace_captured=True,
+            )
+            self.assertEqual(r_join.status, "FAIL")
+
+    def test_tb6_logical_rollout_dedup_and_wilson_bound(self) -> None:
+        # 200 valid rollouts (including one recovered from infra_fault and one cancel/policy_timeout) -> PASS.
+        sched = {f"r{i}" for i in range(200)}
+        attempts: list[dict[str, Any]] = [
+            {"rollout_id": "r0", "retry_index": 0, "outcome": "infra_fault"},
+            {"rollout_id": "r0", "retry_index": 1, "outcome": "valid_grade"},
+            {"rollout_id": "r1", "retry_index": 0, "outcome": "policy_timeout"},
+            {"rollout_id": "r2", "retry_index": 0, "outcome": "cancel"},
+        ] + [
+            {"rollout_id": f"r{i}", "retry_index": 0, "outcome": "valid_grade"}
+            for i in range(3, 200)
+        ]
+        res = verify.evaluate_organic_t5(sched, attempts)
+        self.assertEqual(res.status, "PASS", res.detail)
+        self.assertEqual(res.metrics["infra_faults_k"], 0)
+
+        # context_cap_skip excluded from denominator (1 valid + 1 infra_fault + 498 skips -> n=2, rate=0.5 -> FAIL).
+        sched_skip = {f"s{i}" for i in range(500)}
+        att_skip = (
+            [{"rollout_id": "s0", "retry_index": 0, "outcome": "valid_grade"}]
+            + [{"rollout_id": "s1", "retry_index": 0, "outcome": "infra_fault"}]
+            + [
+                {"rollout_id": f"s{i}", "retry_index": 0, "outcome": "context_cap_skip"}
+                for i in range(2, 500)
+            ]
+        )
+        r_skip = verify.evaluate_organic_t5(sched_skip, att_skip)
+        self.assertEqual(r_skip.status, "FAIL")
+        self.assertEqual(r_skip.metrics["eligible_rollouts"], 2)
+
+        # INCONCLUSIVE when point rate < 0.02 but Wilson upper >= 0.02 (0/50 -> upper ~0.051).
+        sched_small = {f"k{i}" for i in range(50)}
+        att_small = [
+            {"rollout_id": f"k{i}", "retry_index": 0, "outcome": "valid_grade"}
+            for i in range(50)
+        ]
+        self.assertEqual(
+            verify.evaluate_organic_t5(sched_small, att_small).status, "INCONCLUSIVE"
+        )
+
+        # valid_grades == 0 fails.
+        att_to = [
+            {"rollout_id": f"k{i}", "retry_index": 0, "outcome": "policy_timeout"}
+            for i in range(50)
+        ]
+        self.assertEqual(verify.evaluate_organic_t5(sched_small, att_to).status, "FAIL")
+
+        # NaN max_rate, bad prior attempt outcome, non-contiguous retry_index, list scheduled_ids all fail.
+        self.assertEqual(
+            verify.evaluate_organic_t5(sched, attempts, max_rate=float("nan")).status,
+            "FAIL",
+        )
+        self.assertEqual(
+            verify.evaluate_organic_t5(list(sched), attempts).status, "FAIL"
+        )  # type: ignore[arg-type]
+        bad_prior = [
+            {"rollout_id": "r0", "retry_index": 0, "outcome": "BOGUS"},
+            {"rollout_id": "r0", "retry_index": 1, "outcome": "valid_grade"},
+        ]
+        self.assertEqual(verify.evaluate_organic_t5({"r0"}, bad_prior).status, "FAIL")
+        non_contig = [
+            {"rollout_id": "r0", "retry_index": 0, "outcome": "infra_fault"},
+            {"rollout_id": "r0", "retry_index": 2, "outcome": "valid_grade"},
+        ]
+        self.assertEqual(verify.evaluate_organic_t5({"r0"}, non_contig).status, "FAIL")
+
+    def test_tb7_diagnostic_profile_waiver_and_leak_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Fault arm with exact Rule 4 failed_creates reason is waived in diagnostic, rejected in standard.
+            r4_reason = (
+                "rule 4 (failed_creates): failed create ratio 0.2500 > max 0.0500 (1/4)"
+            )
+            _make_arm(
+                root,
+                "fault-arm",
+                run_id="run-fault",
+                validity={"valid": False, "reasons": [r4_reason]},
+            )
+            _make_arm(
+                root,
+                "ctrl-arm",
+                run_id="run-ctrl",
+                validity={"valid": True, "reasons": []},
+            )
+
+            # Standard rejects Rule 4 invalidity.
+            res_std, _ = verify.verify_expected_arms(
+                root, ["fault-arm", "ctrl-arm"], profile="standard"
+            )
+            self.assertEqual(res_std.status, "FAIL")
+            # Diagnostic waives ONLY exact Rule 4 reason.
+            res_diag, _ = verify.verify_expected_arms(
+                root, ["fault-arm", "ctrl-arm"], profile="diagnostic"
+            )
+            self.assertEqual(res_diag.status, "PASS", res_diag.detail)
+
+            # Non-Rule-4 reason still fails diagnostic.
+            rep_f = json.loads(
+                (root / "arms" / "fault-arm" / "report.json").read_text()
+            )
+            rep_f["validity"]["reasons"].append("rule 1 (cache): unexpected miss")
+            _write_json(root / "arms" / "fault-arm" / "report.json", rep_f)
+            res_diag_bad, _ = verify.verify_expected_arms(
+                root, ["fault-arm", "ctrl-arm"], profile="diagnostic"
+            )
+            self.assertEqual(res_diag_bad.status, "FAIL")
+            rep_f["validity"]["reasons"] = [r4_reason]
+            _write_json(root / "arms" / "fault-arm" / "report.json", rep_f)
+
+            good_diag = {
+                "fault_name": "node-kill",
+                "target_nodes": ["n1"],
+                "expected_infra_faults_min": 1,
+                "observed_infra_faults": 2,
+                "leaked_reward_zero": 0,
+                "leaked_task_errors": 0,
+                "leaked_valid_updates": 0,
+                "orphan_count": 0,
+                "control_run_ids": ["run-ctrl"],
+            }
+            diag_path = _write_json(Path(td) / "diag.json", good_diag)
+
+            # CLI passes in diagnostic and rejects --diagnostic-json in standard.
+            rc_ok, out_ok, _ = _run_cli(
                 [
                     "--bundle-dir",
                     str(root),
                     "--profile",
                     "diagnostic",
                     "--expected-arm",
-                    "nydusd-kill",
+                    "fault-arm",
+                    "--expected-arm",
+                    "ctrl-arm",
                     "--cache-mode",
                     "truly_hot",
                     "--diagnostic-json",
                     str(diag_path),
-                    "--ssot-out",
-                    str(ssot_diag),
                 ]
             )
-            self.assertEqual(rc_diag, 1)  # local diagnostic PASS, publish BLOCKED without Gate 3 receipt
-            diag_ssot = json.loads(ssot_diag.read_text(encoding="utf-8"))
-            self.assertEqual(diag_ssot["local_verification_status"], "PASS")
-            self.assertEqual(diag_ssot["publish_gate_status"], "PUBLISH_GATE_BLOCKED")
+            self.assertEqual(rc_ok, 0, out_ok)
+
+            rc_std, _, _ = _run_cli(
+                [
+                    "--bundle-dir",
+                    str(root),
+                    "--profile",
+                    "standard",
+                    "--expected-arm",
+                    "ctrl-arm",
+                    "--cache-mode",
+                    "truly_hot",
+                    "--diagnostic-json",
+                    str(diag_path),
+                ]
+            )
+            self.assertEqual(rc_std, 2)
+
+            # Combined failures (blank fault_name + leaked_reward_zero) report both without hiding leaks.
+            bad_diag = dict(
+                good_diag,
+                fault_name="",
+                leaked_reward_zero=1,
+                target_nodes=["n1", "n1"],
+            )
+            r_comb = verify.evaluate_diagnostic_profile(
+                bad_diag,
+                arm_runs={"fault-arm": "run-fault", "ctrl-arm": "run-ctrl"},
+                arm_orphans={"fault-arm": 0, "ctrl-arm": 0},
+                arm_passing={"fault-arm": True, "ctrl-arm": True},
+            )
+            self.assertEqual(r_comb.status, "FAIL")
+            self.assertIn("leaked_reward_zero", r_comb.detail)
+            self.assertIn("duplicate target_nodes", r_comb.detail)
+
+            # Self-control (listing all arms as controls) fails.
+            self_ctrl = dict(good_diag, control_run_ids=["run-ctrl", "run-fault"])
+            self.assertEqual(
+                verify.evaluate_diagnostic_profile(
+                    self_ctrl,
+                    arm_runs={"fault-arm": "run-fault", "ctrl-arm": "run-ctrl"},
+                    arm_orphans={"fault-arm": 0, "ctrl-arm": 0},
+                    arm_passing={"fault-arm": True, "ctrl-arm": True},
+                ).status,
+                "FAIL",
+            )
+
+    def test_tb8_paired_ratio_gates_t4_t6_h3(self) -> None:
+        # Exact Student-t critical value checks across df=1, 4, 31, 100.
+        self.assertAlmostEqual(
+            verify.t_crit_95_one_sided(1), 6.313751514675026, places=10
+        )
+        self.assertAlmostEqual(
+            verify.t_crit_95_one_sided(4), 2.131846786326649, places=10
+        )
+        self.assertAlmostEqual(
+            verify.t_crit_95_one_sided(31), 1.695518782545868, places=10
+        )
+        self.assertAlmostEqual(
+            verify.t_crit_95_one_sided(100), 1.660234326085455, places=10
+        )
+
+        blocks = {f"b{i}": 10.0 for i in range(5)}
+        faster = {f"b{i}": 9.0 for i in range(5)}
+        slower = {f"b{i}": 12.0 for i in range(5)}
+
+        # T4 <= 1.00, T6 < 1.05, H3 all 5 metrics <= 1.00.
+        paired_ok = {
+            "T4": {"candidate": faster, "baseline": blocks},
+            "T6": {"candidate": blocks, "baseline": blocks},
+            "H3": {
+                "candidate": {m: faster for m in verify.H3_REQUIRED_METRICS},
+                "baseline": {m: blocks for m in verify.H3_REQUIRED_METRICS},
+            },
+        }
+        checks, metrics = verify.evaluate_paired_file(paired_ok)
+        self.assertTrue(all(c.status in ("PASS", "SKIPPED") for c in checks), checks)
+        for m in verify.H3_REQUIRED_METRICS:
+            self.assertIn(f"h3_{m}_ratio", metrics)
+            self.assertIn(f"h3_{m}_ratio_upper_95", metrics)
+        self.assertIn("t4_ratio_upper_95", metrics)
+
+        # Custom override / unknown key is BLOCKED.
+        bad_override = {
+            "T4": {"candidate": faster, "baseline": blocks, "max_ratio": 99.0}
+        }
+        c_ov, _ = verify.evaluate_paired_file(bad_override)
+        self.assertEqual(c_ov[0].status, "BLOCKED")
+
+        # Extreme values (1e-300 / 1e300), NaN, Inf, <=0, n < 5, and H3 cross-metric mismatch.
+        self.assertEqual(
+            verify.evaluate_paired_ratio_gate(
+                "T4",
+                {f"b{i}": 1e-300 for i in range(5)},
+                {f"b{i}": 1e300 for i in range(5)},
+                max_ratio=1.0,
+            ).status,
+            "PASS",
+        )
+        self.assertEqual(
+            verify.evaluate_paired_ratio_gate(
+                "T4", {"b0": 0.0}, {"b0": 1.0}, max_ratio=1.0
+            ).status,
+            "BLOCKED",
+        )
+        self.assertEqual(
+            verify.evaluate_paired_ratio_gate(
+                "T4",
+                {f"b{i}": 9.0 for i in range(4)},
+                {f"b{i}": 10.0 for i in range(4)},
+                max_ratio=1.0,
+            ).status,
+            "INCONCLUSIVE",
+        )
+        self.assertEqual(
+            verify.evaluate_paired_ratio_gate(
+                "T4", slower, blocks, max_ratio=1.0
+            ).status,
+            "FAIL",
+        )
+        h3_mismatch_cand = {m: faster for m in verify.H3_REQUIRED_METRICS}
+        h3_mismatch_cand["wall_clock"] = {f"x{i}": 9.0 for i in range(5)}
+        h3_mismatch_base = {m: blocks for m in verify.H3_REQUIRED_METRICS}
+        h3_mismatch_base["wall_clock"] = {f"x{i}": 10.0 for i in range(5)}
+        agg_mm, _ = verify.evaluate_h3_suite(h3_mismatch_cand, h3_mismatch_base)
+        self.assertEqual(agg_mm.status, "BLOCKED")
+
+    def test_tb9_paired_h4_disk_savings_gate(self) -> None:
+        # Allows 0.0 GiB candidate; positive saving -> PASS.
+        cand = {f"b{i}": 0.0 for i in range(5)}
+        base = {f"b{i}": 4.5 for i in range(5)}
+        res = verify.evaluate_h4_disk_savings(cand, base)
+        self.assertEqual(res.status, "PASS", res.detail)
+        self.assertAlmostEqual(res.metrics["mean_saving_gib"], 4.5)
+
+        # Negative input -> BLOCKED; non-positive saving -> FAIL; noisy positive -> INCONCLUSIVE.
+        self.assertEqual(
+            verify.evaluate_h4_disk_savings({"b0": -1.0}, {"b0": 1.0}).status, "BLOCKED"
+        )
+        self.assertEqual(verify.evaluate_h4_disk_savings(base, cand).status, "FAIL")
+        noisy_cand = {"b0": 1.0, "b1": 1.0, "b2": 1.0, "b3": 1.0, "b4": 10.0}
+        noisy_base = {"b0": 3.0, "b1": 3.0, "b2": 3.0, "b3": 3.0, "b4": 3.0}
+        self.assertEqual(
+            verify.evaluate_h4_disk_savings(noisy_cand, noisy_base).status,
+            "INCONCLUSIVE",
+        )
+
+    def test_tb10_deterministic_ssot_and_output_aliasing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "bundle"
+            _make_arm(root, "arm-b", run_id="run-b")
+            _make_arm(root, "arm-a", run_id="run-a")
+            ssot1 = Path(td) / "ssot1.json"
+            ssot2 = Path(td) / "ssot2.json"
+
+            # Swapped --expected-arm order yields identical ssot_core_sha256.
+            rc1, out1, _ = _run_cli(
+                [
+                    "--bundle-dir",
+                    str(root),
+                    "--profile",
+                    "standard",
+                    "--expected-arm",
+                    "arm-b",
+                    "--expected-arm",
+                    "arm-a",
+                    "--cache-mode",
+                    "truly_hot",
+                    "--ssot-out",
+                    str(ssot1),
+                ]
+            )
+            rc2, out2, _ = _run_cli(
+                [
+                    "--bundle-dir",
+                    str(root),
+                    "--profile",
+                    "standard",
+                    "--expected-arm",
+                    "arm-a",
+                    "--expected-arm",
+                    "arm-b",
+                    "--cache-mode",
+                    "truly_hot",
+                    "--ssot-out",
+                    str(ssot2),
+                ]
+            )
+            self.assertEqual(rc1, 0, out1)
+            self.assertEqual(rc2, 0, out2)
+            self.assertEqual(
+                json.loads(out1)["ssot_core_sha256"],
+                json.loads(out2)["ssot_core_sha256"],
+            )
+            self.assertEqual(ssot1.read_bytes(), ssot2.read_bytes())
+
+            # --ssot-out inside --bundle-dir or hardlinked to bundle evidence is rejected (exit 2).
+            rc_in, _, _ = _run_cli(
+                [
+                    "--bundle-dir",
+                    str(root),
+                    "--profile",
+                    "standard",
+                    "--expected-arm",
+                    "arm-a",
+                    "--expected-arm",
+                    "arm-b",
+                    "--cache-mode",
+                    "truly_hot",
+                    "--ssot-out",
+                    str(root / "ssot.json"),
+                ]
+            )
+            self.assertEqual(rc_in, 2)
+
+            hardlink_out = Path(td) / "hardlink_report.json"
+            os.link(root / "arms" / "arm-a" / "report.json", hardlink_out)
+            rc_hl, _, _ = _run_cli(
+                [
+                    "--bundle-dir",
+                    str(root),
+                    "--profile",
+                    "standard",
+                    "--expected-arm",
+                    "arm-a",
+                    "--expected-arm",
+                    "arm-b",
+                    "--cache-mode",
+                    "truly_hot",
+                    "--ssot-out",
+                    str(hardlink_out),
+                ]
+            )
+            self.assertEqual(rc_hl, 2)
+
+    def test_tb11_offline_gcs_receipt_and_path_security(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _make_arm(root, "py-arm", run_id="run-py")
+            # Valid filename starting with '..' (..foo) and top-level dotfile (.ignore).
+            (root / "arms" / "py-arm" / "..foo").write_text("ok\n", encoding="utf-8")
+            (root / ".topdot").write_text("ignored\n", encoding="utf-8")
+
+            prefix = "2026-12-30_qwen3.5-35b_r2e-gym_trellis_traced"
+            receipt = _build_gcs_receipt(root, prefix=prefix)
+            receipt_path = _write_json(root / "gcs_verification_receipt.json", receipt)
+
+            res, sha = verify.verify_gcs_receipt(
+                root, receipt_path, bundle_has_traces=True
+            )
+            self.assertEqual(res.status, "PASS", res.detail)
+            self.assertTrue(sha and len(sha) == 64)
+
+            # _traced mismatch fails.
+            res_nt, _ = verify.verify_gcs_receipt(
+                root, receipt_path, bundle_has_traces=False
+            )
+            self.assertEqual(res_nt.status, "FAIL")
+
+            # Tampered sha256 fails.
+            bad_sha = json.loads(receipt_path.read_text())
+            bad_sha["objects"][0]["sha256"] = "0" * 64
+            bad_sha_p = _write_json(root / "bad_sha.json", bad_sha)
+            self.assertEqual(
+                verify.verify_gcs_receipt(root, bad_sha_p, bundle_has_traces=True)[
+                    0
+                ].status,
+                "FAIL",
+            )
+
+            # Mixed bucket / unsafe URI prefix fails.
+            bad_uri = json.loads(receipt_path.read_text())
+            bad_uri["objects"][0]["gcs_uri"] = "gs://other-bucket/x/../y/file"
+            bad_uri_p = _write_json(root / "bad_uri.json", bad_uri)
+            self.assertEqual(
+                verify.verify_gcs_receipt(root, bad_uri_p, bundle_has_traces=True)[
+                    0
+                ].status,
+                "FAIL",
+            )
+
+            # Uncovered file fails.
+            (root / "arms" / "py-arm" / "extra.txt").write_text(
+                "uncovered", encoding="utf-8"
+            )
+            self.assertEqual(
+                verify.verify_gcs_receipt(root, receipt_path, bundle_has_traces=True)[
+                    0
+                ].status,
+                "FAIL",
+            )
+
+    def test_tb12_report_linter_visible_drift_and_percent_scaling(self) -> None:
+        ssot = {
+            "metrics": {
+                "t5_infra_fault_rate": 0.015,
+                "t4_ratio": 1050.0,
+                "tiny_rate": 1e-5,
+            }
+        }
+        good_md = (
+            "# Report\n\n"
+            "Run: run-1\n"
+            "- T5 rate: **1.5%** <!-- ssot:t5_infra_fault_rate=0.015 -->\n"
+            "- T4 ratio: `1,050.0` <!-- ssot:t4_ratio=1050.0 -->\n"
+            "- Tiny: 1e-05 <!-- ssot:tiny_rate=1e-05 -->\n"
+            "```markdown\n"
+            "999.0 <!-- ssot:t4_ratio=999.0 -->\n"
+            "```\n"
+        )
+        res = verify.lint_report_against_ssot(good_md, ssot, require_run_ids=["run-1"])
+        self.assertEqual(res.status, "PASS", res.detail)
+
+        # Empty report fails.
+        self.assertEqual(verify.lint_report_against_ssot("   ", ssot).status, "FAIL")
+
+        # Hidden comment bypass, display:none, tail-match 1,000.42, HTML entity, unicode minus,
+        # substring run-10, and visible drift all fail.
+        for bad_md in (
+            "run-10 <!-- 0.015 <!-- ssot:t5_infra_fault_rate=0.015 -->",
+            '<div style="display:none">1.5% <!-- ssot:t5_infra_fault_rate=0.015 --></div>',
+            "1,000.015 <!-- ssot:t5_infra_fault_rate=0.015 -->",
+            "&#49;0.015 <!-- ssot:t5_infra_fault_rate=0.015 -->",
+            "\u22120.015 <!-- ssot:t5_infra_fault_rate=0.015 -->",
+            "1.5% <!-- ssot:t5_infra_fault_rate = 0.015 -->",
+            "0.015% <!-- ssot:t5_infra_fault_rate=0.015 -->",
+            "2.0% <!-- ssot:t5_infra_fault_rate=0.015 -->",
+        ):
+            self.assertEqual(
+                verify.lint_report_against_ssot(
+                    bad_md, {"metrics": {"t5_infra_fault_rate": 0.015}}
+                ).status,
+                "FAIL",
+                bad_md,
+            )
+
+        # Token-bounded run ID rejects run-10 satisfying run-1.
+        self.assertEqual(
+            verify.lint_report_against_ssot(
+                good_md.replace("run-1", "run-10"), ssot, require_run_ids=["run-1"]
+            ).status,
+            "FAIL",
+        )
+
+    def test_tb13_gate3_audit_receipt_and_publish_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "bundle"
+            _make_arm(root, "py-arm", run_id="run-py")
+            prefix = "2026-12-30_qwen3.5-35b_r2e-gym_trellis_traced"
+            receipt_path = _write_json(
+                root / "gcs_verification_receipt.json",
+                _build_gcs_receipt(root, prefix=prefix),
+            )
+            report_path = Path(td) / "REPORT.md"
+            report_path.write_text(
+                "# Benchmark Report\n\nAll arms verified.\n", encoding="utf-8"
+            )
+            ssot_out = Path(td) / "ssot.json"
+
+            # Pass 1 (without --gate3-audit): exits 0 with PUBLISH_GATE_BLOCKED.
+            base_args = [
+                "--bundle-dir",
+                str(root),
+                "--profile",
+                "standard",
+                "--expected-arm",
+                "py-arm",
+                "--cache-mode",
+                "truly_hot",
+                "--gcs-receipt",
+                str(receipt_path),
+                "--report-md",
+                str(report_path),
+                "--ssot-out",
+                str(ssot_out),
+            ]
+            rc1, out1, _ = _run_cli(base_args)
+            self.assertEqual(rc1, 0, out1)
+            p1 = json.loads(out1)
+            self.assertEqual(p1["publish_gate_status"], "PUBLISH_GATE_BLOCKED")
+
+            # Pass 2 (with valid cross-model Gate 3 audit): exits 0 with PUBLISH_GATE_READY.
+            audit_doc = {
+                "schema_version": verify.GATE3_AUDIT_SCHEMA_VERSION,
+                "verdict": "PASS",
+                "auditor_model": "claude-opus-4-6",
+                "generator_model": "gemini-3.1-pro",
+                "audited_at": "2026-12-30T01:00:00Z",
+                "ssot_core_sha256": p1["ssot_core_sha256"],
+                "gcs_receipt_sha256": verify.sha256_file(receipt_path),
+                "report_sha256": verify.sha256_file(report_path),
+            }
+            audit_path = _write_json(Path(td) / "gate3_audit.json", audit_doc)
+            rc2, out2, _ = _run_cli(base_args + ["--gate3-audit", str(audit_path)])
+            self.assertEqual(rc2, 0, out2)
+            self.assertEqual(
+                json.loads(out2)["publish_gate_status"], "PUBLISH_GATE_READY"
+            )
+
+            # Same model via vendor-prefix alias, omitted generator_model, non-UTC audited_at fail.
+            ssot_obj = json.loads(ssot_out.read_text())
+            for mutated in (
+                dict(audit_doc, auditor_model="google/gemini-3.1-pro"),
+                {k: v for k, v in audit_doc.items() if k != "generator_model"},
+                dict(audit_doc, audited_at="2026-12-30T01:00:00+05:30"),
+                dict(audit_doc, ssot_core_sha256="0" * 64),
+            ):
+                bad_p = _write_json(Path(td) / "bad_audit.json", mutated)
+                res_b, _ = verify.verify_gate3_audit_receipt(
+                    bad_p,
+                    ssot=ssot_obj,
+                    expected_gcs_receipt_sha256=audit_doc["gcs_receipt_sha256"],
+                    expected_report_sha256=audit_doc["report_sha256"],
+                )
+                self.assertEqual(res_b.status, "FAIL", mutated)
+
+    def test_tb14_stdlib_only_and_ci_wiring(self) -> None:
+        # All Python modules under benchmarking/trellis import stdlib only (no third-party/integrations).
+        trellis_dir = REPO_ROOT / "benchmarking" / "trellis"
+        banned_prefixes = (
+            "integrations",
+            "examples",
+            "ate_env_rl",
+            "httpx",
+            "pydantic",
+            "numpy",
+        )
+        for py_file in sorted(trellis_dir.glob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertFalse(
+                            alias.name.startswith(banned_prefixes),
+                            f"{py_file.name} imports banned module {alias.name}",
+                        )
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    self.assertFalse(
+                        node.module.startswith(banned_prefixes),
+                        f"{py_file.name} imports banned module {node.module}",
+                    )
+
+        # CI and repo index files reference benchmarking/trellis.
+        for rel_path in (
+            "nix/ci.nix",
+            ".coveragerc",
+            "hack/ci/coverage-summary.py",
+            "AGENTS.md",
+            "benchmarking/README.md",
+            "docs/dev/code-layout.md",
+        ):
+            text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertIn(
+                "trellis", text, f"{rel_path} missing benchmarking/trellis wiring"
+            )
 
 
 if __name__ == "__main__":

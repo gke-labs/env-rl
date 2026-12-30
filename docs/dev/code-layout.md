@@ -51,7 +51,7 @@ clients/
     src/ate_env_rl/runtime/ # Guest hooks: SubstrateEnvClientRuntime, MockRuntimeHook
     src/ate_env_rl/telemetry/ # Telemetry: Prometheus metric collectors and OpenTelemetry tracer
 integrations/            # Framework integrations: e2b (envd runtime layer), harbor (Harbor), nemo-gym (NeMo Gym), openhands, uni-agent (R2E-Gym)
-benchmarking/            # Benchmark scenarios (scenarios/), SWE-bench (swebench/), telemetry report (telemetry_report/)
+benchmarking/            # Benchmark scenarios (scenarios/), SWE-bench (swebench/), telemetry report (telemetry_report/), Trellis parity verifier (trellis/)
 docs/                    # Architecture, glossary, release, rootfs images, security, dev guides
 examples/                # Examples: e2b-envd-layer, env-lifecycle, gpu-rl-eval, grpo, harbor, harbor-tools-layer, openhands, python-quickstart, verl_swebench, Qwen-common, Qwen3-1.7B-verl, Qwen3.5-35B-A3B-verl, Qwen3.5-397B-A17B-verl, runtime-layers, guest-daemon, mcp
 hack/                    # Repository scripts: CI (ci/), release (release/), verification (verify/, boilerplate/)
@@ -102,16 +102,17 @@ external agent frameworks or ship runtime layers under `integrations/`.
 Put CLI entrypoints in `cmd/benchmarking/{bench,swebench-loader}`, reusable Go packages in
 `internal/benchmarking/` (`job`, `measure`, `overlay`, `schema`, `sut`, `swebench`, `trace`),
 scenario manifests in `benchmarking/scenarios/`, report tools in `benchmarking/telemetry_report/`,
-and shell scripts in `benchmarking/swebench/`. Put third-party integrations in
-`integrations/<framework>/` (`pyproject.toml`, `src/`, `tests/`, `README.md`, uv workspace member,
-row in `integrations/README.md`); they import `ate_env_rl`, `ate_env_rl` never imports them, only
-that integration and `examples/` import the framework, and nothing under `clients/`,
-`benchmarking/`, `internal/`, or `hack/` imports a framework, integration, or example. Put runnable
-examples in `examples/<name>/` (`README.md`, row in `examples/README.md`, no `pyproject.toml`, no
-other directory named `examples`; Go `main` packages import no `internal/`). `ate_env_rl` imports
-only `pyproject.toml` dependencies (optional ones and `r2egym` in `CORE_LAZY_OPTIONAL` lazily), and
-only listed packages import `go.ate.dev/`. `hack/verify/layers.py` (`make verify-layers`, Go CI job)
-enforces this section and top-level dirs; update the tree above and the script together.
+parity verification in `benchmarking/trellis/`, and shell scripts in `benchmarking/swebench/`. Put
+third-party integrations in `integrations/<framework>/` (`pyproject.toml`, `src/`, `tests/`,
+`README.md`, uv workspace member, row in `integrations/README.md`); they import `ate_env_rl`,
+`ate_env_rl` never imports them, only that integration and `examples/` import the framework, and
+nothing under `clients/`, `benchmarking/`, `internal/`, or `hack/` imports a framework, integration,
+or example. Put runnable examples in `examples/<name>/` (`README.md`, row in `examples/README.md`,
+no `pyproject.toml`, no other directory named `examples`; Go `main` packages import no `internal/`).
+`ate_env_rl` imports only `pyproject.toml` dependencies (optional ones and `r2egym` in
+`CORE_LAZY_OPTIONAL` lazily), and only listed packages import `go.ate.dev/`. `hack/verify/layers.py`
+(`make verify-layers`, Go CI job) enforces this section and top-level dirs; update the tree above
+and the script together.
 
 ### Test doubles and agent workflows
 

@@ -7,6 +7,15 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `benchmarking/trellis`: added the Python 3.10+ standard-library Trellis parity benchmark
+  verifier (`verify.py`, `_io.py`, `_bundle.py`, `_stats.py`, `_publish.py`, `TB-1` to `TB-14`,
+  #413). Verifies staged `arms/<arm>/` bundles (`benchArtifactReport` / `swebench.Report`,
+  `system_description.json`, `.prom` and `node_cache.schema.json` cache snapshots, all six
+  `FindTraceFiles` patterns, `v1` schemas via `validate_schema.py`, and raw vs logical event
+  reconciliation), evaluates organic `T5` Wilson bounds, `diagnostic` fault-injection profiles,
+  and block-paired `T4`/`T6`/`H3`/`H4` gates, extracts deterministic `ssot.json`
+  (`trellis-ssot-v1`), checks offline local-vs-receipt `gcs_verification_receipt.json` manifests,
+  and lints Markdown reports under the unsigned cross-model Gate 3 publish gate.
 - `proto`, `ate-env-guest`, `ate-env-api`: added SHA-256 digests and verified writes to
   `FileSystemService` (`ReadFileResponse.sha256`, `WriteFileRequest.expected_sha256`,
   `WriteFileResponse.sha256`) and advertised `"file_sha256"` in `GetServerInfoResponse.features`
