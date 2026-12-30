@@ -90,13 +90,14 @@ Exported `ssot["metrics"]` keys include:
   `h3_wall_clock_ratio_upper_95`; `h4_disk_savings_gib_per_node`,
   `h4_disk_savings_gib_per_node_lower_95`.
 
-Fenced code blocks (` ``` ` and `~~~`), tags inside inline code, `[//]: # (...)` reference
-comments, hidden HTML elements (`hidden`, `display:none`, `visibility:hidden`, `opacity:0`,
-`<template>`, `<script>`, `<style>`), and non-SSOT HTML comments are ignored. Every metric in
-`ssot["metrics"]` must be tagged and match both the visible number (with `%` scaling allowed only
-for rate and ratio metrics: `t5_*` and `*_ratio*`) and the tag value within `1e-6`. Every arm's
-`report.json` `run` value must also appear as a token-bounded string in visible report text (after
-stripping SSOT comments and HTML tags). Untagged prose numbers remain unchecked.
+Fenced code blocks (` ``` ` and `~~~`), indented code blocks, tags inside inline code (plain
+backtick-formatted visible numbers and run IDs outside tags remain visible), `[//]: # (...)`
+reference comments, hidden HTML elements (`hidden`, `display:none`, `visibility:hidden`,
+`opacity:0`, `<template>`, `<script>`, `<style>`), and non-SSOT HTML comments are ignored. Every
+metric in `ssot["metrics"]` must be tagged and match both the visible number (with `%` scaling
+allowed only for rate and ratio metrics: `t5_*` and `*_ratio*`) and the tag value within `1e-6`.
+Every arm's `report.json` `run` value must also appear as a token-bounded string in visible report
+text (after stripping SSOT comments and HTML tags). Untagged prose numbers remain unchecked.
 
 ## Custom JSON Schemas
 

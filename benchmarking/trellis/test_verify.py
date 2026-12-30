@@ -2345,6 +2345,15 @@ class TestTrellisVerify(unittest.TestCase):
                     bad_prom,
                 )
 
+            # Bare '{' line in .prom fails cleanly without IndexError.
+            (arm / "cache_after.prom").write_text("{\n", encoding="utf-8")
+            self.assertEqual(
+                verify.verify_cache_state(
+                    arm, arm="k-arm", cache_mode="truly_hot"
+                ).status,
+                "FAIL",
+            )
+
             # Mixed .prom + .json pair fails.
             (arm / "cache_after.prom").unlink()
             _write_json(
@@ -2366,6 +2375,8 @@ class TestTrellisVerify(unittest.TestCase):
             io_mod.parse_rfc3339_ns("2026-12-30T00:00:00.000000900Z"),
             io_mod.parse_rfc3339_ns("2026-12-30T00:00:00.000000100Z"),
         )
+        # Year-0001 positive-offset RFC3339 parses cleanly without OverflowError.
+        self.assertIsNotNone(io_mod.parse_rfc3339_ns("0001-01-01T00:00:00+10:00"))
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -2806,6 +2817,8 @@ class TestTrellisVerify(unittest.TestCase):
             "run-1\n0.42 <!-- ssot:t5_infra_fault_rate=0.42\n-->",
             "run-1\n0.42 <!-- ssot:t5_infra_fault_rate=0.42 > -->",
             "run-1\n`0.42 <!-- ssot:t5_infra_fault_rate=0.42 -->`",
+            "run-1\n    0.42 <!-- ssot:t5_infra_fault_rate=0.42 -->",
+            "run-1\n\t0.42 <!-- ssot:t5_infra_fault_rate=0.42 -->",
             '<span title="run-1">0.42 <!-- ssot:t5_infra_fault_rate=0.42 --></span>',
         ):
             self.assertEqual(
@@ -2979,6 +2992,9 @@ class TestTrellisVerify(unittest.TestCase):
             self.assertAlmostEqual(
                 ssot_doc["metrics"]["h4_disk_savings_gib_per_node"], 10.0, places=6
             )
+            self.assertIn("t5_infra_fault_rate", ssot_doc["metrics"])
+            self.assertIn("t5_wilson_upper_95", ssot_doc["metrics"])
+            self.assertEqual(ssot_doc["metrics"]["t5_infra_fault_rate"], 0.0)
 
             # Build GCS receipt, report, and Gate 3 audit for Pass 2 -> PUBLISH_GATE_READY.
             objs = []
@@ -3279,6 +3295,7 @@ class TestTrellisVerify(unittest.TestCase):
                     "unmatched report.jobs",
                 ),
                 (dict(base_rep, jobs={"r2e": {"tasks": True}}), "report.jobs"),
+                (dict(base_rep, jobs={"r2e": {"tasks": 2.0}}), "report.jobs"),
                 (dict(base_rep, tasks=99), "raw task events"),
                 (dict(base_rep, failed=1), "raw failed task events"),
             ):
@@ -3366,7 +3383,9 @@ class TestTrellisVerify(unittest.TestCase):
             # validate_ssot_out_path: symlink, missing-input alias, existing FIFO, and symlinked external arm.
             sym_out = Path(td) / "sym_ssot.json"
             sym_out.symlink_to(Path(td) / "real_target.json")
-            with self.assertRaises(verify.InputFormatError):
+            with self.assertRaisesRegex(
+                verify.InputFormatError, "must not be a symlink"
+            ):
                 verify.validate_ssot_out_path(sym_out, bundle_dir=root, input_paths=[])
 
             missing_alias = Path(td) / "missing_both.json"

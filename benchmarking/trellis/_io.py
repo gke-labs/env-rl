@@ -149,7 +149,9 @@ def parse_rfc3339_ns(val: Any) -> int | None:
         dt = datetime.datetime.fromisoformat(iso)
     except ValueError:
         return None
-    delta = dt.astimezone(datetime.timezone.utc) - _EPOCH_UTC
+    naive = dt.replace(tzinfo=None)
+    offset = dt.utcoffset() or datetime.timedelta(0)
+    delta = (naive - _EPOCH_UTC.replace(tzinfo=None)) - offset
     whole_seconds = delta.days * 86400 + delta.seconds
     return whole_seconds * 1_000_000_000 + ns
 

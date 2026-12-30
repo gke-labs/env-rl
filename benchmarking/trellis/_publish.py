@@ -437,7 +437,7 @@ def verify_gcs_receipt(
 
 
 def _strip_fenced_and_indented_code(text: str) -> str:
-    """Statefully strip fenced code blocks (``` / ~~~, including unclosed) and inline code spans."""
+    """Statefully strip fenced code blocks (``` / ~~~, including unclosed), indented code, and inline code tags."""
     out_lines: list[str] = []
     in_fence_char = ""
     in_fence_len = 0
@@ -448,6 +448,11 @@ def _strip_fenced_and_indented_code(text: str) -> str:
                 marker = m.group(1)
                 in_fence_char = marker[0]
                 in_fence_len = len(marker)
+                out_lines.append("")
+                continue
+            if line.startswith(("    ", "\t")) and not re.match(
+                r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+", line
+            ):
                 out_lines.append("")
                 continue
             out_lines.append(line)

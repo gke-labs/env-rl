@@ -144,12 +144,13 @@ python3 benchmarking/trellis/verify.py \
   [`internal/benchmarking/schema/v1/node_cache.schema.json`](../../../internal/benchmarking/schema/v1/node_cache.schema.json)
   plus RFC 3339 `collected_at`). Mixing `.prom` with `.json` fails. When both pairs exist in an arm,
   `.prom` takes precedence.
-- **Tab-prefixed `.prom` format**: `bench measure -sample-node-cache`
+- **Tab-prefixed and labeled `.prom` formats**: `bench measure -sample-node-cache`
   ([`internal/benchmarking/measure/k8s.go`](../../../internal/benchmarking/measure/k8s.go)) and
   [`sample-node-cache.sh`](../../../benchmarking/swebench/sample-node-cache.sh) emit
-  `<node>\t<line>` tab-prefixed text. `verify.py` rejects non-blank lines lacking a node name and
-  tab, registers sampled-empty nodes (`<node>\t# sampled <unix>`), and parses both counter series
-  supported by `ParseNodeCacheSample` in
+  `<node>\t<line>` tab-prefixed text. `verify.py` registers sampled-empty nodes
+  (`<node>\t# sampled <unix>`), also accepts standard Prometheus exposition lines carrying a `node`
+  or `instance` label (rejecting target metric lines lacking both a node prefix and a node/instance
+  label), and parses both counter series supported by `ParseNodeCacheSample` in
   [`internal/benchmarking/swebench/report.go`](../../../internal/benchmarking/swebench/report.go):
   - `ate_imagecache_requests_total` with label `ate_imagecache_outcome` or `outcome` (`"hit"`,
     `"miss"`, `"error"`), rejecting malformed request lines and missing or unknown outcome labels.
@@ -393,9 +394,10 @@ python3 benchmarking/trellis/verify.py \
 
 - **Report linting (`TB-12`)**:
   - Normalizes CRLF to LF; rejects empty visible reports or duplicate check keys.
-  - Ignores fenced code blocks (` ``` ` and `~~~`), inline code, hidden HTML (`display:none`,
-    `hidden`, `<template>`, `<script>`), reference-link comments (`[//]: # (...)`), and non-SSOT
-    HTML comments.
+  - Ignores fenced code blocks (` ``` ` and `~~~`), indented code blocks, SSOT tags inside inline
+    code (plain backtick-formatted visible numbers and run IDs outside tags remain visible), hidden
+    HTML (`display:none`, `hidden`, `<template>`, `<script>`, `<style>`), reference-link comments
+    (`[//]: # (...)`), and non-SSOT HTML comments.
   - Scans visible Markdown for SSOT metric tags `<!-- ssot:<metric_key>=<value> -->`. Each rendered
     number must appear immediately before its tag on the same line (horizontal whitespace and
     matched Markdown emphasis only, with no intervening unit words between the number and tag).

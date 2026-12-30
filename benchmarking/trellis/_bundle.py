@@ -706,7 +706,8 @@ def _parse_prom_cache_snapshot(path: Path, *, label: str) -> dict[str, dict[str,
         m = _PROM_LINE_RE.fullmatch(metric_part)
         if m is None:
             # Reject malformed/truncated target metric lines instead of silently skipping them.
-            head = metric_part.split("{", 1)[0].split()[0]
+            prefix_tokens = metric_part.split("{", 1)[0].split()
+            head = prefix_tokens[0] if prefix_tokens else ""
             if head in _PROM_TARGET_METRICS:
                 raise CacheFormatError(
                     f"{label}:{line_no}: malformed Prometheus metric line for {head!r}"
