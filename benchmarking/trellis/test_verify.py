@@ -1968,18 +1968,28 @@ class TestTrellisVerify(unittest.TestCase):
                 "Rule 4 waiver applies to fault arms only", r_ctrl_waived.detail
             )
 
-        # Invalid UTF-8 across system_description, cache_after.prom, preflight, events, traces exits 2.
-        for rel_target, use_prom in (
-            ("system_description.json", False),
-            ("cache_after.prom", True),
-            ("preflight-coverage.json", False),
-            ("events/r2e.jsonl", False),
-            ("traces/w0.jsonl", False),
+        # Invalid UTF-8 / malformed JSON across all arm and CLI inputs exits 2.
+        for rel_target, use_prom, cache_mode, payload in (
+            ("system_description.json", False, "truly_hot", b"\xff\xfe\x00\n"),
+            ("cache_after.prom", True, "truly_hot", b"\xff\xfe\x00\n"),
+            ("preflight-coverage.json", False, "truly_hot", b"\xff\xfe\x00\n"),
+            ("events/r2e.jsonl", False, "truly_hot", b"\xff\xfe\x00\n"),
+            ("traces/w0.jsonl", False, "truly_hot", b"\xff\xfe\x00\n"),
+            ("run_window.json", False, "truly_hot", b"{bad json"),
+            ("measurements.json", False, "truly_hot", b"{bad json"),
+            ("trellis_warm_coverage.json", False, "truly_hot", b"{bad json"),
+            ("cold_reset_receipt.json", False, "verified_cold", b"{bad json"),
         ):
             with tempfile.TemporaryDirectory() as td_u:
                 root_u = Path(td_u)
-                arm_u = _make_arm(root_u, "u-arm", run_id="run-u", use_prom=use_prom)
-                (arm_u / rel_target).write_bytes(b"\xff\xfe\x00\n")
+                arm_u = _make_arm(
+                    root_u,
+                    "u-arm",
+                    run_id="run-u",
+                    use_prom=use_prom,
+                    cache_mode=cache_mode,
+                )
+                (arm_u / rel_target).write_bytes(payload)
                 rc_u, _, _ = _run_cli(
                     [
                         "--bundle-dir",
@@ -1989,12 +1999,35 @@ class TestTrellisVerify(unittest.TestCase):
                         "--expected-arm",
                         "u-arm",
                         "--cache-mode",
-                        "truly_hot",
+                        cache_mode,
                     ]
                 )
                 self.assertEqual(
-                    rc_u, 2, f"expected exit 2 for invalid UTF-8 in {rel_target}"
+                    rc_u, 2, f"expected exit 2 for bad input in {rel_target}"
                 )
+
+        # Invalid UTF-8 --gcs-receipt and --gate3-audit also exit 2.
+        with tempfile.TemporaryDirectory() as td_cli:
+            root_c = Path(td_cli) / "bundle"
+            _make_arm(root_c, "u-arm", run_id="run-u")
+            bad_file = Path(td_cli) / "bad.json"
+            bad_file.write_bytes(b"\xff\xfe\x00\n")
+            for flag in ("--gcs-receipt", "--gate3-audit"):
+                rc_f, _, _ = _run_cli(
+                    [
+                        "--bundle-dir",
+                        str(root_c),
+                        "--profile",
+                        "standard",
+                        "--expected-arm",
+                        "u-arm",
+                        "--cache-mode",
+                        "truly_hot",
+                        flag,
+                        str(bad_file),
+                    ]
+                )
+                self.assertEqual(rc_f, 2, f"expected exit 2 for invalid UTF-8 {flag}")
 
 
 if __name__ == "__main__":

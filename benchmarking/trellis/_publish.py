@@ -30,6 +30,7 @@ from ._bundle import scan_tree_for_symlinks_and_specials
 from ._io import (
     CheckResult,
     InputFormatError,
+    InputParseError,
     canonical_json_bytes,
     check_folder_name,
     hash_file_digests,
@@ -249,6 +250,8 @@ def verify_gcs_receipt(
     try:
         _, receipt_sha256, _ = hash_file_digests(receipt_path)
         doc = load_json_file(receipt_path, label="gcs_verification_receipt.json")
+    except InputParseError:
+        raise
     except InputFormatError as exc:
         return CheckResult(key=key, status="FAIL", detail=str(exc)), None
 
@@ -537,6 +540,8 @@ def verify_gate3_audit_receipt(
     key = "TB-13:gate3_audit"
     try:
         doc = load_json_file(audit_path, label="gate3_audit.json")
+    except InputParseError:
+        raise
     except InputFormatError as exc:
         return CheckResult(key=key, status="FAIL", detail=str(exc)), {}
 
@@ -639,5 +644,5 @@ def read_report_markdown(path: Path) -> tuple[str, str]:
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise InputFormatError(f"{path}: invalid UTF-8: {exc}") from exc
+        raise InputParseError(f"{path}: invalid UTF-8: {exc}") from exc
     return text, digest

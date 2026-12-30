@@ -72,6 +72,10 @@ class InputFormatError(ValueError):
     """Raised on CLI input I/O, UTF-8, JSON, or duplicate-key errors (exit 2)."""
 
 
+class InputParseError(InputFormatError):
+    """Raised on invalid UTF-8, malformed JSON, duplicate keys, or non-standard constants (exit 2)."""
+
+
 class JsonlStreamError(ValueError):
     """Raised on TB-4 JSONL stream framing/regular-file errors (check FAIL, exit 1)."""
 
@@ -138,14 +142,14 @@ def is_rfc3339(val: Any) -> bool:
 
 
 def _reject_constant(token: str) -> Any:
-    raise InputFormatError(f"non-standard JSON constant not allowed: {token!r}")
+    raise InputParseError(f"non-standard JSON constant not allowed: {token!r}")
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in pairs:
         if key in out:
-            raise InputFormatError(f"duplicate JSON object key: {key!r}")
+            raise InputParseError(f"duplicate JSON object key: {key!r}")
         out[key] = value
     return out
 
@@ -158,10 +162,10 @@ def strict_json_loads(raw: str, *, source: str = "<string>") -> Any:
             parse_constant=_reject_constant,
             object_pairs_hook=_no_duplicate_keys,
         )
-    except InputFormatError as exc:
-        raise InputFormatError(f"{source}: {exc}") from exc
+    except InputParseError as exc:
+        raise InputParseError(f"{source}: {exc}") from exc
     except (json.JSONDecodeError, ValueError, RecursionError) as exc:
-        raise InputFormatError(f"{source}: invalid JSON: {exc}") from exc
+        raise InputParseError(f"{source}: invalid JSON: {exc}") from exc
 
 
 def ensure_regular_file(path: Path, *, allow_symlink: bool = False) -> os.stat_result:
@@ -226,7 +230,7 @@ def load_json_file(
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise InputFormatError(f"{src}: invalid UTF-8: {exc}") from exc
+        raise InputParseError(f"{src}: invalid UTF-8: {exc}") from exc
     return strict_json_loads(text, source=src)
 
 
@@ -265,9 +269,7 @@ def iter_jsonl(
             try:
                 line_text = stripped_bytes.decode("utf-8")
             except UnicodeDecodeError as exc:
-                raise InputFormatError(
-                    f"{src}:{line_no}: invalid UTF-8: {exc}"
-                ) from exc
+                raise InputParseError(f"{src}:{line_no}: invalid UTF-8: {exc}") from exc
             obj = strict_json_loads(line_text, source=f"{src}:{line_no}")
             if not isinstance(obj, dict):
                 raise InputFormatError(

@@ -26,6 +26,7 @@ from typing import Any
 from ._io import (
     CheckResult,
     InputFormatError,
+    InputParseError,
     JsonlStreamError,
     is_finite_number,
     is_rfc3339,
@@ -448,8 +449,8 @@ def verify_expected_arms(
         ):
             opt_path = arm_dir / opt_name
             if opt_path.exists():
+                opt_doc = load_json_file(opt_path, label=f"arms/{arm}/{opt_name}")
                 try:
-                    opt_doc = load_json_file(opt_path, label=f"arms/{arm}/{opt_name}")
                     validate_v1_schema(opt_doc, schema_name)
                 except Exception as exc:
                     errors.append(f"arms/{arm}/{opt_name}: {exc}")
@@ -514,7 +515,7 @@ def _parse_prom_cache_snapshot(path: Path, *, label: str) -> dict[str, dict[str,
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise InputFormatError(f"{label}: invalid UTF-8: {exc}") from exc
+        raise InputParseError(f"{label}: invalid UTF-8: {exc}") from exc
 
     for line_no, raw_line in enumerate(text.split("\n"), start=1):
         if not raw_line.strip():
@@ -765,10 +766,7 @@ def _verify_warm_coverage_sidecar(
     path = arm_dir / "trellis_warm_coverage.json"
     if not path.exists():
         return [f"{label}: missing required trellis_warm_coverage.json for truly_hot"]
-    try:
-        doc = load_json_file(path, label=label)
-    except InputFormatError as exc:
-        return [str(exc)]
+    doc = load_json_file(path, label=label)
     if not isinstance(doc, Mapping):
         return [f"{label}: expected JSON object"]
 
@@ -826,10 +824,7 @@ def _verify_cold_reset_receipt(
     path = arm_dir / "cold_reset_receipt.json"
     if not path.exists():
         return [f"{label}: missing required cold_reset_receipt.json for verified_cold"]
-    try:
-        doc = load_json_file(path, label=label)
-    except InputFormatError as exc:
-        return [str(exc)]
+    doc = load_json_file(path, label=label)
     if not isinstance(doc, Mapping):
         return [f"{label}: expected JSON object"]
 
@@ -874,19 +869,9 @@ def verify_cache_state(
     try:
         before = _load_cache_snapshot(arm_dir, "before", arm=arm)
         after = _load_cache_snapshot(arm_dir, "after", arm=arm)
+    except InputParseError:
+        raise
     except InputFormatError as exc:
-        # Invalid UTF-8 or malformed/duplicate-key JSON exits 2 per CLI contract;
-        # missing or semantically invalid cache snapshots fail the check (exit 1).
-        if any(
-            tok in str(exc)
-            for tok in (
-                "invalid UTF-8",
-                "invalid JSON",
-                "duplicate JSON",
-                "non-standard JSON",
-            )
-        ):
-            raise
         return CheckResult(key=key, status="FAIL", detail=str(exc))
 
     before_nodes = set(before.keys())
