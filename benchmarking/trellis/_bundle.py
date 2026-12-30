@@ -28,16 +28,23 @@ from ._io import (
     InputFormatError,
     InputParseError,
     JsonlStreamError,
+    NonRegularFileError,
     is_finite_number,
     is_rfc3339,
     is_strict_int,
     iter_jsonl,
     load_json_file,
     open_regular_rb,
-    parse_rfc3339,
+    parse_rfc3339_ns,
+    reject_nul_path,
     relative_label,
     validate_v1_schema,
 )
+
+
+class CacheFormatError(ValueError):
+    """Raised on TB-2/TB-3 cache snapshot schema/format/missing-file failures (exit 1)."""
+
 
 # Mirrors internal/benchmarking/schema/trace.go:ValidTraceOps (tested for parity).
 VALID_TRACE_OPS = frozenset(
@@ -56,20 +63,102 @@ VALID_TRACE_OPS = frozenset(
 )
 
 # Extended rawTraceRecord ops emitted by internal/benchmarking/job/telemetry.go.
-RAW_TRACE_EXTRA_OPS = frozenset({"grade", "episode", "rollout"})
+RAW_TRACE_EXTRA_OPS = frozenset(
+    {
+        "grade",
+        "episode",
+        "rollout",
+        "init_env",
+        "acquire",
+        "prewarm",
+        "destroy",
+        "close",
+        "snapshot",
+        "reap",
+        "execute",
+        "run_command",
+        "resume",
+        "restore",
+    }
+)
+
+# Fields unique to Go rawTraceRecord (internal/benchmarking/job/telemetry.go:293-317).
+RAW_TRACE_ONLY_FIELDS = frozenset(
+    {"run_id", "size_mb", "deleted_count", "orphan_count", "reward", "snapshot"}
+)
+
+RAW_TRACE_ALLOWED_FIELDS = frozenset(
+    {
+        "schema_version",
+        "ts",
+        "run",
+        "run_id",
+        "job",
+        "worker",
+        "step",
+        "env",
+        "instance",
+        "image",
+        "op",
+        "command",
+        "dur_ms",
+        "size_mb",
+        "bytes",
+        "deleted_count",
+        "orphan_count",
+        "ok",
+        "exit",
+        "reward",
+        "err",
+        "snapshot",
+        "tags",
+    }
+)
+
+_KNOWN_FAULT_TIERS = frozenset(
+    {"tier1_before_episode", "tier2_policy", "tier3_during_episode"}
+)
+
+_KNOWN_FAULT_CATEGORIES = frozenset(
+    {
+        "create_timeout",
+        "no_capacity",
+        "image_pull_unpack",
+        "transport_error",
+        "nonzero_exit",
+        "command_timeout",
+        "guest_oom",
+        "wake_resume_failure",
+        "sandbox_crash",
+        "snapshot_restore_failure",
+        "eviction_preemption",
+        "other",
+    }
+)
 
 # Exact Rule 4 failed_creates reason format from internal/benchmarking/swebench/validate.go:374.
 _RULE4_FAILED_CREATES_RE = re.compile(
-    r"^rule 4 \(failed_creates\): failed create ratio [0-9.]+ > max [0-9.]+ \(\d+/\d+\)$"
+    r"\Arule 4 \(failed_creates\): failed create ratio \d+\.\d{4} > max \d+\.\d{4} \(\d+/\d+\)\Z",
+    re.ASCII,
 )
 
 # Prometheus exposition metric line matcher.
 _PROM_LINE_RE = re.compile(
-    r"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)"
-    r"(?:\{(?P<labels>[^}]*)\})?\s+"
-    r"(?P<value>[^\s#]+)"
+    r"\A(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)"
+    r"(?:\{(?P<labels>[^}]*)\})?[ \t]+"
+    r"(?P<value>[^\s#]+)(?:\s+\d+)?(?:\s*#.*)?\Z",
+    re.ASCII,
 )
 _PROM_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
+_PROM_TARGET_METRICS = frozenset(
+    {
+        "ate_imagecache_requests_total",
+        "kubelet_image_manager_ensure_image_requests_total",
+        "ate_imagecache_bytes_used",
+        "process_start_time_seconds",
+    }
+)
+_PROM_NODE_PREFIX_RE = re.compile(r"\A[a-zA-Z0-9._:-]+\Z", re.ASCII)
 
 VALID_PROFILES = frozenset({"standard", "diagnostic"})
 VALID_CACHE_MODES = frozenset({"truly_hot", "verified_cold", "natural_mixed"})
@@ -98,16 +187,16 @@ def scan_tree_for_symlinks_and_specials(root: Path) -> list[str]:
             with os.scandir(cur) as it:
                 entries = sorted(it, key=lambda e: e.name)
         except OSError as exc:
-            bad.append(f"{relative_label(cur, root)}: cannot scan ({exc})")
-            continue
+            raise InputFormatError(
+                f"{relative_label(cur, root)}: cannot scan directory: {exc}"
+            ) from exc
         for entry in entries:
             p = Path(entry.path)
             rel = p.relative_to(root).as_posix()
             try:
                 st = os.lstat(p)
             except OSError as exc:
-                bad.append(f"{rel}: cannot lstat ({exc})")
-                continue
+                raise InputFormatError(f"{rel}: cannot lstat: {exc}") from exc
             if stat.S_ISLNK(st.st_mode):
                 bad.append(f"{rel}: symlink not allowed")
             elif stat.S_ISDIR(st.st_mode):
@@ -197,7 +286,24 @@ def _validate_bench_artifact_report(
     else:
         info["reported_failed"] = failed
 
-    info["trace_captured"] = bool(rep.get("trace_captured", False))
+    tc_raw = rep.get("trace_captured", False)
+    if not isinstance(tc_raw, bool):
+        errors.append(f"{label}: report.trace_captured must be bool, got {tc_raw!r}")
+        info["trace_captured"] = False
+    else:
+        info["trace_captured"] = tc_raw
+
+    distinct_images = rep.get("distinct_images")
+    if distinct_images is not None:
+        if not isinstance(distinct_images, list) or not all(
+            isinstance(x, str) and x.strip() for x in distinct_images
+        ):
+            errors.append(
+                f"{label}: report.distinct_images must be a list of non-empty strings"
+            )
+        else:
+            info["distinct_images"] = list(distinct_images)
+
     info["validity_waived"] = False
 
     # validity is optional (bench report -dest omits it; bench run / swebench-loader -validate emit it).
@@ -233,7 +339,7 @@ def _validate_bench_artifact_report(
                 else:
                     # diagnostic waives ONLY exact Rule 4 failed_creates reasons.
                     unwaived = [
-                        r for r in reasons if not _RULE4_FAILED_CREATES_RE.match(r)
+                        r for r in reasons if not _RULE4_FAILED_CREATES_RE.fullmatch(r)
                     ]
                     if unwaived:
                         errors.append(
@@ -277,17 +383,21 @@ def _validate_system_description(sys_doc: Any, *, label: str) -> list[str]:
     ):
         errors.append(f"{label}: lifecycle_policy.mode is required")
 
-    overlay = sys_doc.get("overlay")
-    if overlay is not None:
-        if not isinstance(overlay, Mapping):
-            errors.append(f"{label}: overlay must be an object")
+    overlays = sys_doc.get("overlays")
+    if overlays is not None:
+        if not isinstance(overlays, list):
+            errors.append(f"{label}: overlays must be a list")
         else:
-            for k in ("base_recipe_path", "base_recipe_hash"):
-                v = overlay.get(k)
-                if not isinstance(v, str) or not v.strip():
-                    errors.append(
-                        f"{label}: overlay.{k} is required when overlay is present"
-                    )
+            for idx, ov in enumerate(overlays):
+                if not isinstance(ov, Mapping):
+                    errors.append(f"{label}: overlays[{idx}] must be an object")
+                    continue
+                for k in ("base_recipe_path", "base_recipe_hash"):
+                    v = ov.get(k)
+                    if not isinstance(v, str) or not v.strip():
+                        errors.append(
+                            f"{label}: overlays[{idx}].{k} is required when overlays is present"
+                        )
 
     return errors
 
@@ -340,17 +450,20 @@ def verify_expected_arms(
             )
         seen_expected.add(arm)
 
+    reject_nul_path(bundle_dir, label="bundle_dir")
     try:
         bst = os.lstat(bundle_dir)
-    except OSError as exc:
+    except FileNotFoundError as exc:
         return (
             CheckResult(
                 key="TB-1:arms",
                 status="FAIL",
-                detail=f"bundle directory missing or unreadable: {exc}",
+                detail=f"bundle directory missing: {exc}",
             ),
             arm_meta,
         )
+    except OSError as exc:
+        raise InputFormatError(f"bundle directory unreadable: {exc}") from exc
     if stat.S_ISLNK(bst.st_mode) or not stat.S_ISDIR(bst.st_mode):
         return (
             CheckResult(
@@ -442,14 +555,19 @@ def verify_expected_arms(
             else:
                 seen_runs[candidate_run] = arm
 
-        # Cross-check optional run_window.json and measurements.json run_id.
+        # Cross-check optional run_window.json and measurements.json run_id and timestamps.
+        run_window_traced = False
         for opt_name, schema_name in (
             ("run_window.json", "run_window"),
             ("measurements.json", "measurements"),
         ):
             opt_path = arm_dir / opt_name
-            if opt_path.exists():
-                opt_doc = load_json_file(opt_path, label=f"arms/{arm}/{opt_name}")
+            if opt_path.exists() or opt_path.is_symlink():
+                try:
+                    opt_doc = load_json_file(opt_path, label=f"arms/{arm}/{opt_name}")
+                except NonRegularFileError as exc:
+                    errors.append(str(exc))
+                    continue
                 try:
                     validate_v1_schema(opt_doc, schema_name)
                 except Exception as exc:
@@ -459,26 +577,55 @@ def verify_expected_arms(
                     if (
                         run_id
                         and opt_run
-                        and opt_run not in rep_info.get("allowed_runs", set())
+                        and not _run_matches_arm(
+                            opt_run,
+                            rep_info.get("allowed_runs", set()),
+                            allow_shared_prefix=True,
+                        )
                     ):
                         errors.append(
                             f"arms/{arm}/{opt_name}: run_id {opt_run!r} does not match report.run {run_id!r}"
                         )
+                    if opt_name == "run_window.json":
+                        s_ns = parse_rfc3339_ns(opt_doc.get("start_ts"))
+                        e_ns = parse_rfc3339_ns(opt_doc.get("end_ts"))
+                        if s_ns is None:
+                            errors.append(
+                                f"arms/{arm}/{opt_name}: start_ts must be valid RFC3339Nano"
+                            )
+                        if e_ns is None:
+                            errors.append(
+                                f"arms/{arm}/{opt_name}: end_ts must be valid RFC3339Nano"
+                            )
+                        if s_ns is not None and e_ns is not None and e_ns < s_ns:
+                            errors.append(
+                                f"arms/{arm}/{opt_name}: end_ts precedes start_ts"
+                            )
+                        meta = opt_doc.get("metadata")
+                        if (
+                            isinstance(meta, Mapping)
+                            and meta.get("trace_captured") == "true"
+                        ):
+                            run_window_traced = True
 
         sys_path = arm_dir / "system_description.json"
-        if not sys_path.exists():
+        if not (sys_path.exists() or sys_path.is_symlink()):
             errors.append(
                 f"arms/{arm}/system_description.json: missing required system_description.json"
             )
         else:
-            sys_doc = load_json_file(
-                sys_path, label=f"arms/{arm}/system_description.json"
-            )
-            errors.extend(
-                _validate_system_description(
-                    sys_doc, label=f"arms/{arm}/system_description.json"
+            try:
+                sys_doc = load_json_file(
+                    sys_path, label=f"arms/{arm}/system_description.json"
                 )
-            )
+            except NonRegularFileError as exc:
+                errors.append(str(exc))
+            else:
+                errors.extend(
+                    _validate_system_description(
+                        sys_doc, label=f"arms/{arm}/system_description.json"
+                    )
+                )
 
         arm_meta[arm] = {
             "arm_dir": arm_dir,
@@ -488,7 +635,10 @@ def verify_expected_arms(
             "orphan_count": rep_info.get("orphan_count", 0),
             "reported_tasks": rep_info.get("reported_tasks", 0),
             "reported_failed": rep_info.get("reported_failed", 0),
-            "trace_captured": rep_info.get("trace_captured", False),
+            "trace_captured": bool(
+                rep_info.get("trace_captured", False) or run_window_traced
+            ),
+            "distinct_images": rep_info.get("distinct_images"),
             "validity_waived": rep_info.get("validity_waived", False),
         }
 
@@ -510,8 +660,13 @@ def verify_expected_arms(
 def _parse_prom_cache_snapshot(path: Path, *, label: str) -> dict[str, dict[str, Any]]:
     """Parse Prometheus text node cache snapshot (tab-prefixed k8s/script and labeled forms)."""
     nodes: dict[str, dict[str, Any]] = {}
-    with open_regular_rb(path) as fh:
-        raw_bytes = fh.read()
+    try:
+        with open_regular_rb(path, label=label) as fh:
+            raw_bytes = fh.read()
+    except (InputFormatError, NonRegularFileError):
+        raise
+    except OSError as exc:
+        raise InputFormatError(f"{label}: cannot read: {exc}") from exc
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -524,10 +679,22 @@ def _parse_prom_cache_snapshot(path: Path, *, label: str) -> dict[str, dict[str,
         metric_part = raw_line.strip()
         if "\t" in raw_line:
             prefix_node, rest = raw_line.split("\t", 1)
-            prefix_node = prefix_node.strip()
+            prefix_clean = prefix_node.strip()
             rest_stripped = rest.strip()
-            if prefix_node and not prefix_node.startswith("#"):
-                tab_node = prefix_node
+            # Distinguish <node>\t<metric_or_comment> from <metric>\t<value>.
+            is_node_prefix = (
+                bool(prefix_clean)
+                and _PROM_NODE_PREFIX_RE.fullmatch(prefix_clean) is not None
+                and prefix_clean not in _PROM_TARGET_METRICS
+                and bool(rest_stripped)
+                and (
+                    rest_stripped.startswith("#")
+                    or rest_stripped[0].isalpha()
+                    or rest_stripped[0] in ("_", ":")
+                )
+            )
+            if is_node_prefix:
+                tab_node = prefix_clean
                 if rest_stripped.startswith("#"):
                     nodes.setdefault(
                         tab_node, {"hits": 0, "misses": 0, "errors": 0, "bytes_used": 0}
@@ -536,38 +703,48 @@ def _parse_prom_cache_snapshot(path: Path, *, label: str) -> dict[str, dict[str,
                 metric_part = rest_stripped
         if not metric_part or metric_part.startswith("#"):
             continue
-        m = _PROM_LINE_RE.match(metric_part)
+        m = _PROM_LINE_RE.fullmatch(metric_part)
         if m is None:
+            # Reject malformed/truncated target metric lines instead of silently skipping them.
+            head = metric_part.split("{", 1)[0].split()[0]
+            if head in _PROM_TARGET_METRICS:
+                raise CacheFormatError(
+                    f"{label}:{line_no}: malformed Prometheus metric line for {head!r}"
+                )
             continue
         name = m.group("name")
+        if name not in _PROM_TARGET_METRICS:
+            continue
         labels_raw = m.group("labels") or ""
         labels = dict(_PROM_LABEL_RE.findall(labels_raw))
         val_str = m.group("value")
         try:
             val_f = float(val_str)
         except ValueError as exc:
-            raise InputFormatError(
+            raise CacheFormatError(
                 f"{label}:{line_no}: invalid float {val_str!r}"
             ) from exc
         if not is_finite_number(val_f) or val_f < 0:
-            raise InputFormatError(
+            raise CacheFormatError(
                 f"{label}:{line_no}: non-finite or negative value {val_str!r}"
             )
 
         node = tab_node or labels.get("node") or labels.get("instance") or ""
         if not node:
-            continue
+            raise CacheFormatError(
+                f"{label}:{line_no}: metric {name!r} missing node prefix or node/instance label"
+            )
         rec = nodes.setdefault(
             node, {"hits": 0, "misses": 0, "errors": 0, "bytes_used": 0}
         )
         if name == "ate_imagecache_requests_total":
             if val_f != int(val_f):
-                raise InputFormatError(
+                raise CacheFormatError(
                     f"{label}:{line_no}: counter {name} must be an integer, got {val_str!r}"
                 )
             val_i = int(val_f)
             outcome = (
-                labels.get("outcome") or labels.get("ate_imagecache_outcome") or ""
+                labels.get("ate_imagecache_outcome") or labels.get("outcome") or ""
             )
             if outcome == "hit":
                 rec["hits"] += val_i
@@ -575,9 +752,28 @@ def _parse_prom_cache_snapshot(path: Path, *, label: str) -> dict[str, dict[str,
                 rec["misses"] += val_i
             elif outcome == "error":
                 rec["errors"] += val_i
+            else:
+                raise CacheFormatError(
+                    f"{label}:{line_no}: {name} missing or unknown outcome label {outcome!r}"
+                )
+        elif name == "kubelet_image_manager_ensure_image_requests_total":
+            if val_f != int(val_f):
+                raise CacheFormatError(
+                    f"{label}:{line_no}: counter {name} must be an integer, got {val_str!r}"
+                )
+            val_i = int(val_f)
+            present = labels.get("present_locally")
+            if present == "true":
+                rec["hits"] += val_i
+            elif present == "false":
+                rec["misses"] += val_i
+            else:
+                raise CacheFormatError(
+                    f"{label}:{line_no}: {name} missing or unknown present_locally label {present!r}"
+                )
         elif name == "ate_imagecache_bytes_used":
             if val_f != int(val_f):
-                raise InputFormatError(
+                raise CacheFormatError(
                     f"{label}:{line_no}: gauge {name} must be an integer, got {val_str!r}"
                 )
             rec["bytes_used"] = int(val_f)
@@ -585,65 +781,104 @@ def _parse_prom_cache_snapshot(path: Path, *, label: str) -> dict[str, dict[str,
             rec["process_start_time_seconds"] = val_f
 
     if not nodes:
-        raise InputFormatError(
+        raise CacheFormatError(
             f"{label}: no node cache metrics found in .prom snapshot"
         )
     return nodes
 
 
-def _load_cache_snapshot(
-    arm_dir: Path, stem: str, *, arm: str
-) -> dict[str, dict[str, Any]]:
-    """Load cache_<stem>.prom or cache_<stem>.json (validated against node_cache.schema.json)."""
-    prom_path = arm_dir / f"cache_{stem}.prom"
-    json_path = arm_dir / f"cache_{stem}.json"
-    if prom_path.exists():
-        return _parse_prom_cache_snapshot(
-            prom_path, label=f"arms/{arm}/cache_{stem}.prom"
-        )
-    if json_path.exists():
-        label = f"arms/{arm}/cache_{stem}.json"
-        doc = load_json_file(json_path, label=label)
-        try:
-            validate_v1_schema(doc, "node_cache")
-        except Exception as exc:
-            raise InputFormatError(
-                f"{label}: v1 node_cache schema error: {exc}"
-            ) from exc
-        nodes_raw = doc.get("nodes", [])
-        out: dict[str, dict[str, Any]] = {}
-        for idx, item in enumerate(nodes_raw):
-            node = item.get("node")
-            if not isinstance(node, str) or not node.strip():
-                raise InputFormatError(f"{label}: nodes[{idx}].node must be non-empty")
-            if node in out:
-                raise InputFormatError(f"{label}: duplicate node {node!r}")
-            if "errors" not in item or not is_strict_int(item["errors"]):
-                raise InputFormatError(
-                    f"{label}: nodes[{idx}] missing integer 'errors' counter (uncollected)"
+def _load_json_cache_snapshot(path: Path, *, label: str) -> dict[str, dict[str, Any]]:
+    """Load and validate cache_<stem>.json against node_cache.schema.json + RFC 3339 collected_at."""
+    doc = load_json_file(path, label=label)
+    try:
+        validate_v1_schema(doc, "node_cache")
+    except Exception as exc:
+        raise CacheFormatError(f"{label}: v1 node_cache schema error: {exc}") from exc
+    if not is_rfc3339(doc.get("collected_at")):
+        raise CacheFormatError(f"{label}: collected_at must be valid RFC3339Nano")
+    nodes_raw = doc.get("nodes", [])
+    out: dict[str, dict[str, Any]] = {}
+    for idx, item in enumerate(nodes_raw):
+        node = item.get("node")
+        if not isinstance(node, str) or not node.strip():
+            raise CacheFormatError(f"{label}: nodes[{idx}].node must be non-empty")
+        if node in out:
+            raise CacheFormatError(f"{label}: duplicate node {node!r}")
+        if "errors" not in item or not is_strict_int(item["errors"]):
+            raise CacheFormatError(
+                f"{label}: nodes[{idx}] missing integer 'errors' counter (uncollected)"
+            )
+        for field in ("hits", "misses", "errors"):
+            v = item.get(field)
+            if not is_strict_int(v) or v < 0:
+                raise CacheFormatError(
+                    f"{label}: nodes[{idx}].{field} must be int >= 0"
                 )
-            for field in ("hits", "misses", "errors"):
-                v = item.get(field)
-                if not is_strict_int(v) or v < 0:
-                    raise InputFormatError(
-                        f"{label}: nodes[{idx}].{field} must be int >= 0"
-                    )
-            bytes_used = item.get("bytes_used", 0)
+        rec: dict[str, Any] = {
+            "hits": item["hits"],
+            "misses": item["misses"],
+            "errors": item["errors"],
+        }
+        if "bytes_used" in item:
+            bytes_used = item["bytes_used"]
             if not is_strict_int(bytes_used) or bytes_used < 0:
-                raise InputFormatError(
+                raise CacheFormatError(
                     f"{label}: nodes[{idx}].bytes_used must be int >= 0 when present"
                 )
-            out[node] = {
-                "hits": item["hits"],
-                "misses": item["misses"],
-                "errors": item["errors"],
-                "bytes_used": bytes_used,
-            }
-        if not out:
-            raise InputFormatError(f"{label}: nodes list is empty")
-        return out
-    raise InputFormatError(
-        f"arms/{arm}: missing cache_{stem}.prom or cache_{stem}.json"
+            rec["bytes_used"] = bytes_used
+        else:
+            rec["bytes_used"] = None
+        if "evictions" in item:
+            ev = item["evictions"]
+            if not is_strict_int(ev) or ev < 0:
+                raise CacheFormatError(
+                    f"{label}: nodes[{idx}].evictions must be int >= 0 when present"
+                )
+            rec["evictions"] = ev
+        out[node] = rec
+    if not out:
+        raise CacheFormatError(f"{label}: nodes list is empty")
+    return out
+
+
+def _load_cache_snapshot_pair(
+    arm_dir: Path, *, arm: str
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], str]:
+    """Load matching (.prom/.prom) or (.json/.json) cache pair; .prom takes precedence; reject mixed."""
+    b_prom = arm_dir / "cache_before.prom"
+    a_prom = arm_dir / "cache_after.prom"
+    b_json = arm_dir / "cache_before.json"
+    a_json = arm_dir / "cache_after.json"
+
+    has_b_prom = b_prom.exists() or b_prom.is_symlink()
+    has_a_prom = a_prom.exists() or a_prom.is_symlink()
+    has_b_json = b_json.exists() or b_json.is_symlink()
+    has_a_json = a_json.exists() or a_json.is_symlink()
+
+    if has_b_prom and has_a_prom:
+        return (
+            _parse_prom_cache_snapshot(b_prom, label=f"arms/{arm}/cache_before.prom"),
+            _parse_prom_cache_snapshot(a_prom, label=f"arms/{arm}/cache_after.prom"),
+            "prom",
+        )
+    if has_b_prom != has_a_prom:
+        raise CacheFormatError(
+            f"arms/{arm}: mixed or incomplete .prom cache snapshot pair "
+            f"(before={has_b_prom}, after={has_a_prom})"
+        )
+    if has_b_json and has_a_json:
+        return (
+            _load_json_cache_snapshot(b_json, label=f"arms/{arm}/cache_before.json"),
+            _load_json_cache_snapshot(a_json, label=f"arms/{arm}/cache_after.json"),
+            "json",
+        )
+    if has_b_json != has_a_json:
+        raise CacheFormatError(
+            f"arms/{arm}: incomplete .json cache snapshot pair "
+            f"(before={has_b_json}, after={has_a_json})"
+        )
+    raise CacheFormatError(
+        f"arms/{arm}: missing cache_before/cache_after (.prom or .json) snapshots"
     )
 
 
@@ -652,21 +887,25 @@ def _verify_preflight_coverage(
     *,
     arm: str,
     observed_nodes: set[str],
+    distinct_images: Sequence[str] | None = None,
 ) -> list[str]:
     """Validate preflight-coverage.json via v1 schema + Go semantic checks (TB-2)."""
     label = f"arms/{arm}/preflight-coverage.json"
     path = arm_dir / "preflight-coverage.json"
-    if not path.exists():
+    if not (path.exists() or path.is_symlink()):
         return [f"{label}: missing required preflight-coverage.json for truly_hot"]
-    doc = load_json_file(path, label=label)
+    try:
+        doc = load_json_file(path, label=label)
+    except NonRegularFileError as exc:
+        return [str(exc)]
     try:
         validate_v1_schema(doc, "preflight_coverage")
     except Exception as exc:
         return [f"{label}: {exc}"]
 
     errors: list[str] = []
-    started = parse_rfc3339(doc.get("started_at"))
-    finished = parse_rfc3339(doc.get("finished_at"))
+    started = parse_rfc3339_ns(doc.get("started_at"))
+    finished = parse_rfc3339_ns(doc.get("finished_at"))
     if started is not None and finished is not None and finished < started:
         errors.append(f"{label}: finished_at precedes started_at")
 
@@ -682,15 +921,24 @@ def _verify_preflight_coverage(
             else:
                 seen_goldens.add(g_key)
             state = golden.get("state")
-            if state not in ("ready", "none"):
+            g_err = golden.get("error", "")
+            if "error" in golden and not isinstance(golden["error"], str):
+                errors.append(f"{label}: goldens[{g_idx}].error must be string")
+            elif state == "ready":
+                pass
+            elif state == "none":
+                if g_err != "":
+                    errors.append(
+                        f"{label}: goldens[{g_idx}] state='none' must have empty error, got {g_err!r}"
+                    )
+            else:
                 errors.append(
                     f"{label}: goldens[{g_idx}].state={state!r} not ready or none"
                 )
-            if "error" in golden and not isinstance(golden["error"], str):
-                errors.append(f"{label}: goldens[{g_idx}].error must be string")
 
     domains = doc.get("domains", [])
     union_nodes_seen: set[str] = set()
+    covered_images: set[str] = set()
     seen_domains: set[str] = set()
     for d_idx, dom in enumerate(domains):
         d_name = str(dom.get("name", ""))
@@ -714,7 +962,10 @@ def _verify_preflight_coverage(
                 )
         seen_images: set[tuple[str, str]] = set()
         for i_idx, img in enumerate(dom.get("images", [])):
-            img_key = (str(img.get("image", "")), str(img.get("base_template", "")))
+            img_name = str(img.get("image", ""))
+            if img_name:
+                covered_images.add(img_name)
+            img_key = (img_name, str(img.get("base_template", "")))
             if img_key in seen_images:
                 errors.append(f"{label}: domains[{d_idx}] duplicate image {img_key!r}")
             else:
@@ -747,6 +998,13 @@ def _verify_preflight_coverage(
                             f"{label}: domains[{d_idx}].images[{i_idx}].complete mismatch"
                         )
 
+    if distinct_images:
+        missing_imgs = sorted(set(distinct_images) - covered_images)
+        if missing_imgs:
+            errors.append(
+                f"{label}: report.distinct_images not covered by preflight: {missing_imgs[:3]}"
+            )
+
     if union_nodes_seen != observed_nodes:
         errors.append(
             f"{label}: domains[].nodes_seen {sorted(union_nodes_seen)} != "
@@ -764,9 +1022,12 @@ def _verify_warm_coverage_sidecar(
     """Validate trellis_warm_coverage.json exact non-empty unique (node, digest, role) sets."""
     label = f"arms/{arm}/trellis_warm_coverage.json"
     path = arm_dir / "trellis_warm_coverage.json"
-    if not path.exists():
+    if not (path.exists() or path.is_symlink()):
         return [f"{label}: missing required trellis_warm_coverage.json for truly_hot"]
-    doc = load_json_file(path, label=label)
+    try:
+        doc = load_json_file(path, label=label)
+    except NonRegularFileError as exc:
+        return [str(exc)]
     if not isinstance(doc, Mapping):
         return [f"{label}: expected JSON object"]
 
@@ -822,9 +1083,12 @@ def _verify_cold_reset_receipt(
     """Validate cold_reset_receipt.json for verified_cold (TB-3)."""
     label = f"arms/{arm}/cold_reset_receipt.json"
     path = arm_dir / "cold_reset_receipt.json"
-    if not path.exists():
+    if not (path.exists() or path.is_symlink()):
         return [f"{label}: missing required cold_reset_receipt.json for verified_cold"]
-    doc = load_json_file(path, label=label)
+    try:
+        doc = load_json_file(path, label=label)
+    except NonRegularFileError as exc:
+        return [str(exc)]
     if not isinstance(doc, Mapping):
         return [f"{label}: expected JSON object"]
 
@@ -845,10 +1109,9 @@ def _verify_cold_reset_receipt(
     else:
         if len(nodes) != len(set(nodes)):
             errors.append(f"{label}: nodes contains duplicates")
-        missing = sorted(observed_nodes - set(nodes))
-        if missing:
+        if set(nodes) != observed_nodes:
             errors.append(
-                f"{label}: receipt does not cover observed cache nodes {missing}"
+                f"{label}: receipt nodes {sorted(set(nodes))} != observed cache nodes {sorted(observed_nodes)}"
             )
     return errors
 
@@ -858,6 +1121,7 @@ def verify_cache_state(
     *,
     arm: str,
     cache_mode: str,
+    distinct_images: Sequence[str] | None = None,
 ) -> CheckResult:
     """Verify node cache deltas, daemon restarts, and mode-specific receipts (TB-2, TB-3)."""
     key = f"TB-2:cache:{arm}" if cache_mode == "truly_hot" else f"TB-3:cache:{arm}"
@@ -867,11 +1131,10 @@ def verify_cache_state(
         )
 
     try:
-        before = _load_cache_snapshot(arm_dir, "before", arm=arm)
-        after = _load_cache_snapshot(arm_dir, "after", arm=arm)
-    except InputParseError:
+        before, after, snap_fmt = _load_cache_snapshot_pair(arm_dir, arm=arm)
+    except (InputParseError, InputFormatError):
         raise
-    except InputFormatError as exc:
+    except (CacheFormatError, NonRegularFileError) as exc:
         return CheckResult(key=key, status="FAIL", detail=str(exc))
 
     before_nodes = set(before.keys())
@@ -893,9 +1156,16 @@ def verify_cache_state(
     for node in sorted(before_nodes):
         b = before[node]
         a = after[node]
-        if (
-            "process_start_time_seconds" in b
-            and "process_start_time_seconds" in a
+        has_b_pst = "process_start_time_seconds" in b
+        has_a_pst = "process_start_time_seconds" in a
+        if has_b_pst != has_a_pst:
+            errors.append(
+                f"arms/{arm}: node {node!r} process_start_time_seconds present in only one snapshot "
+                f"(before={has_b_pst}, after={has_a_pst})"
+            )
+        elif (
+            has_b_pst
+            and has_a_pst
             and b["process_start_time_seconds"] != a["process_start_time_seconds"]
         ):
             errors.append(
@@ -908,6 +1178,10 @@ def verify_cache_state(
                 errors.append(
                     f"arms/{arm}: node {node!r} {counter} counter reset ({b[counter]} -> {a[counter]})"
                 )
+        if "evictions" in b and "evictions" in a and a["evictions"] < b["evictions"]:
+            errors.append(
+                f"arms/{arm}: node {node!r} evictions counter reset ({b['evictions']} -> {a['evictions']})"
+            )
         hits_delta += a["hits"] - b["hits"]
         misses_delta += a["misses"] - b["misses"]
         errors_delta += a["errors"] - b["errors"]
@@ -925,7 +1199,12 @@ def verify_cache_state(
                 f"arms/{arm}: truly_hot requires misses_delta == 0, got {misses_delta}"
             )
         errors.extend(
-            _verify_preflight_coverage(arm_dir, arm=arm, observed_nodes=before_nodes)
+            _verify_preflight_coverage(
+                arm_dir,
+                arm=arm,
+                observed_nodes=before_nodes,
+                distinct_images=distinct_images,
+            )
         )
         errors.extend(
             _verify_warm_coverage_sidecar(arm_dir, arm=arm, observed_nodes=before_nodes)
@@ -939,10 +1218,20 @@ def verify_cache_state(
             errors.append(
                 f"arms/{arm}: verified_cold requires misses_delta > 0, got {misses_delta}"
             )
-        if (arm_dir / "preflight-coverage.json").exists():
+        if (arm_dir / "preflight-coverage.json").exists() or (
+            arm_dir / "preflight-coverage.json"
+        ).is_symlink():
             errors.append(
                 f"arms/{arm}: verified_cold must not contain preflight-coverage.json"
             )
+        if snap_fmt == "json":
+            for node in sorted(before_nodes):
+                bu = before[node].get("bytes_used")
+                if bu is not None and bu != 0:
+                    errors.append(
+                        f"arms/{arm}: verified_cold requires cache_before.json bytes_used == 0 "
+                        f"on node {node!r}, got {bu}"
+                    )
         errors.extend(
             _verify_cold_reset_receipt(arm_dir, arm=arm, observed_nodes=before_nodes)
         )
@@ -987,55 +1276,98 @@ def find_trace_files(arm_dir: Path) -> list[Path]:
 
 
 def find_event_files(arm_dir: Path) -> list[Path]:
-    """Scan events.jsonl and events/*.jsonl."""
-    found: list[Path] = []
-    root_ev = arm_dir / "events.jsonl"
-    if root_ev.exists():
-        found.append(root_ev)
+    """Match bench report -dest: read events/*.jsonl when present, else fall back to events.jsonl."""
     ev_dir = arm_dir / "events"
     if ev_dir.is_dir():
-        found.extend(sorted(ev_dir.glob("*.jsonl")))
-    return found
+        subdir_files = sorted(ev_dir.glob("*.jsonl"))
+        if subdir_files:
+            return subdir_files
+    root_ev = arm_dir / "events.jsonl"
+    if root_ev.exists() or root_ev.is_symlink():
+        return [root_ev]
+    return []
 
 
 def _is_untraced_go_arm(arm: str, *, trace_captured: bool) -> bool:
     if trace_captured:
         return False
     low = arm.lower()
-    return low in ("go", "go-none", "go-direct", "go-direct-none") or low.startswith(
-        "go-"
-    )
+    return low == "go" or low.startswith("go-")
+
+
+def _exact_shared_prefix(allowed_runs: set[str]) -> str | None:
+    """Return the exact shared dash-delimited <prefix> for multi-shard runs (<prefix>-*), else None."""
+    if len(allowed_runs) < 2:
+        return None
+    parts_list = [r.split("-") for r in sorted(allowed_runs)]
+    min_len = min(len(p) for p in parts_list)
+    common: list[str] = []
+    for idx in range(min_len):
+        seg = parts_list[0][idx]
+        if all(p[idx] == seg for p in parts_list[1:]):
+            common.append(seg)
+        else:
+            break
+    if not common:
+        return None
+    prefix = "-".join(common)
+    if all(r.startswith(f"{prefix}-") for r in allowed_runs):
+        return prefix
+    return None
 
 
 def _run_matches_arm(
-    row_run: str, allowed_runs: set[str], *, allow_reap_prefix: bool = False
+    row_run: str, allowed_runs: set[str], *, allow_shared_prefix: bool = False
 ) -> bool:
     if row_run in allowed_runs:
         return True
-    if not allow_reap_prefix or len(allowed_runs) < 2:
+    if not allow_shared_prefix:
         return False
-    # Multi-shard arms: reap writes common prefix <prefix> shared by all shard runs (<prefix>-*).
-    return all(r.startswith(f"{row_run}-") for r in allowed_runs)
+    shared = _exact_shared_prefix(allowed_runs)
+    return shared is not None and row_run == shared
 
 
 def _validate_trace_row(row: Mapping[str, Any], *, label: str) -> list[str]:
-    """Validate either SDK v1 TraceEvent or extended rawTraceRecord."""
+    """Validate either SDK v1 TraceEvent (with forward-compatible VL-6 worker/tags) or Go rawTraceRecord."""
     op = row.get("op")
     if not isinstance(op, str) or not op:
         return [f"{label}: trace op must be a non-empty string"]
 
-    is_raw_trace = op in RAW_TRACE_EXTRA_OPS or "worker" in row or "tags" in row
+    is_raw_trace = op in RAW_TRACE_EXTRA_OPS or any(
+        k in row for k in RAW_TRACE_ONLY_FIELDS
+    )
     if not is_raw_trace:
         if op not in VALID_TRACE_OPS:
             return [f"{label}: invalid TraceEvent op {op!r}"]
+        errs: list[str] = []
+        # Planned VL-6 forward-compatible fields: validate and strip before v1 schema check.
+        if "worker" in row and not isinstance(row["worker"], str):
+            errs.append(f"{label}: worker must be string")
+        if "tags" in row:
+            tags = row["tags"]
+            if not isinstance(tags, Mapping) or not all(
+                isinstance(tk, str) and isinstance(tv, str) for tk, tv in tags.items()
+            ):
+                errs.append(
+                    f"{label}: tags must be an object mapping string keys to string values"
+                )
+        if errs:
+            return errs
+        if "worker" in row or "tags" in row:
+            stripped = {k: v for k, v in row.items() if k not in ("worker", "tags")}
+        else:
+            stripped = row
         try:
-            validate_v1_schema(row, "trace_event")
+            validate_v1_schema(stripped, "trace_event")
         except Exception as exc:
             return [f"{label}: v1 trace_event schema error: {exc}"]
         return []
 
-    # Extended rawTraceRecord validation (internal/benchmarking/job/telemetry.go).
-    errs: list[str] = []
+    # Extended rawTraceRecord validation (internal/benchmarking/job/telemetry.go:293-317).
+    errs = []
+    unknown = sorted(set(row.keys()) - RAW_TRACE_ALLOWED_FIELDS)
+    if unknown:
+        errs.append(f"{label}: unknown rawTraceRecord fields: {unknown}")
     if op not in VALID_TRACE_OPS and op not in RAW_TRACE_EXTRA_OPS:
         errs.append(f"{label}: invalid rawTraceRecord op {op!r}")
     sv = row.get("schema_version")
@@ -1049,12 +1381,37 @@ def _validate_trace_row(row: Mapping[str, Any], *, label: str) -> list[str]:
         errs.append(f"{label}: dur_ms must be finite number >= 0")
     if not isinstance(row.get("ok"), bool):
         errs.append(f"{label}: ok must be bool")
-    if "step" in row and (not is_strict_int(row["step"]) or row["step"] < 0):
-        errs.append(f"{label}: step must be int >= 0")
-    if "bytes" in row and (not is_strict_int(row["bytes"]) or row["bytes"] < 0):
-        errs.append(f"{label}: bytes must be int >= 0")
-    if "worker" in row and not isinstance(row["worker"], str):
-        errs.append(f"{label}: worker must be string")
+    for sfield in (
+        "run",
+        "run_id",
+        "job",
+        "worker",
+        "instance",
+        "image",
+        "err",
+        "snapshot",
+    ):
+        if sfield in row and not isinstance(row[sfield], str):
+            errs.append(f"{label}: {sfield} must be string")
+    if "command" in row:
+        cmd = row["command"]
+        if not isinstance(cmd, list) or not all(isinstance(c, str) for c in cmd):
+            errs.append(f"{label}: command must be list[str]")
+    if "exit" in row and row["exit"] is not None and not is_strict_int(row["exit"]):
+        errs.append(f"{label}: exit must be int or null")
+    if (
+        "reward" in row
+        and row["reward"] is not None
+        and not is_finite_number(row["reward"])
+    ):
+        errs.append(f"{label}: reward must be finite number or null")
+    if "size_mb" in row and (
+        not is_finite_number(row["size_mb"]) or float(row["size_mb"]) < 0
+    ):
+        errs.append(f"{label}: size_mb must be finite number >= 0")
+    for ifield in ("step", "bytes", "deleted_count", "orphan_count"):
+        if ifield in row and (not is_strict_int(row[ifield]) or row[ifield] < 0):
+            errs.append(f"{label}: {ifield} must be int >= 0")
     if "tags" in row:
         tags = row["tags"]
         if not isinstance(tags, Mapping) or not all(
@@ -1094,13 +1451,14 @@ def _validate_event_row(row: Mapping[str, Any], *, label: str) -> list[str]:
         "slot_wait_ms",
         "size_mb",
         "working_set_hit_rate",
-        "prefetch_lead_margin_ms",
-        "release_overlap_ms",
     ):
         if num_field in row and (
             not is_finite_number(row[num_field]) or float(row[num_field]) < 0
         ):
             errs.append(f"{label}: event.{num_field} must be a finite number >= 0")
+    for signed_field in ("prefetch_lead_margin_ms", "release_overlap_ms"):
+        if signed_field in row and not is_finite_number(row[signed_field]):
+            errs.append(f"{label}: event.{signed_field} must be a finite number")
     metrics = row.get("metrics")
     if isinstance(metrics, Mapping):
         for mk, mv in metrics.items():
@@ -1116,6 +1474,7 @@ def verify_events_and_traces(
     report: Mapping[str, Any],
     allowed_runs: set[str],
     trace_captured: bool,
+    profile: str = "standard",
 ) -> tuple[CheckResult, CheckResult, dict[str, Any]]:
     """Verify event/trace schemas (TB-4) and event-trace/report reconciliation (TB-5)."""
     schema_key = f"TB-4:schema:{arm}"
@@ -1127,6 +1486,7 @@ def verify_events_and_traces(
         "raw_tasks": 0,
         "raw_failed": 0,
         "infra_fault_count": None,
+        "fault_classification": None,
     }
 
     event_files = find_event_files(arm_dir)
@@ -1149,15 +1509,16 @@ def verify_events_and_traces(
                 if errs:
                     schema_errors.extend(errs)
                     continue
-                t_run = row.get("run")
-                if (
-                    isinstance(t_run, str)
-                    and t_run
-                    and not _run_matches_arm(t_run, allowed_runs)
-                ):
-                    recon_errors.append(
-                        f"{tlabel}:{line_no}: trace run {t_run!r} not in arm runs {sorted(allowed_runs)}"
-                    )
+                for rkey in ("run", "run_id"):
+                    t_run = row.get(rkey)
+                    if (
+                        isinstance(t_run, str)
+                        and t_run
+                        and not _run_matches_arm(t_run, allowed_runs)
+                    ):
+                        recon_errors.append(
+                            f"{tlabel}:{line_no}: trace {rkey} {t_run!r} not in arm runs {sorted(allowed_runs)}"
+                        )
                 env = row.get("env", "")
                 inst = row.get("instance", "")
                 if env:
@@ -1177,6 +1538,10 @@ def verify_events_and_traces(
     if not event_files:
         schema_errors.append(f"arms/{arm}: no events.jsonl or events/*.jsonl found")
 
+    has_non_verl_events = any(
+        ef.relative_to(arm_dir).as_posix() != "events/verl.jsonl" for ef in event_files
+    )
+
     raw_tasks = 0
     raw_failed = 0
     logical_tasks = 0
@@ -1188,7 +1553,7 @@ def verify_events_and_traces(
     for ef in event_files:
         rel_ef = ef.relative_to(arm_dir).as_posix()
         elabel = f"arms/{arm}/{rel_ef}"
-        is_synthesized_verl = rel_ef == "events/verl.jsonl"
+        exclude_from_logical = has_non_verl_events and rel_ef == "events/verl.jsonl"
         try:
             for line_no, row in iter_jsonl(ef, label=elabel):
                 errs = _validate_event_row(row, label=f"{elabel}:{line_no}")
@@ -1201,7 +1566,7 @@ def verify_events_and_traces(
                     ev_type in ("reap", "delete") and rel_ef == "events/reap.jsonl"
                 )
                 if not _run_matches_arm(
-                    ev_run, allowed_runs, allow_reap_prefix=allow_prefix
+                    ev_run, allowed_runs, allow_shared_prefix=allow_prefix
                 ):
                     recon_errors.append(
                         f"{elabel}:{line_no}: event run {ev_run!r} not in arm runs {sorted(allowed_runs)}"
@@ -1213,7 +1578,7 @@ def verify_events_and_traces(
                     ok = bool(row.get("ok"))
                     if not ok:
                         raw_failed += 1
-                    if not is_synthesized_verl:
+                    if not exclude_from_logical:
                         logical_tasks += 1
                         if not ok:
                             logical_failed += 1
@@ -1232,8 +1597,8 @@ def verify_events_and_traces(
     summary["logical_tasks"] = logical_tasks
     summary["logical_failed"] = logical_failed
 
-    # 3. Join terminal task (env, instance) to traces on traced arms (TB-5).
-    if traces_required and trace_count > 0:
+    # 3. Join terminal task (env, instance) to traces whenever traces exist (TB-5).
+    if trace_count > 0:
         missing_joins: list[tuple[str, str]] = []
         for env, inst in terminal_join_keys:
             if env not in trace_envs:
@@ -1270,12 +1635,28 @@ def verify_events_and_traces(
         orphan_vals: list[int] = [0]
         for r in reap_events:
             top_o = r.get("orphan_count")
-            if is_strict_int(top_o):
+            if is_strict_int(top_o) and top_o >= 0:
                 orphan_vals.append(top_o)
+            if r.get("name") == "orphans" and "count" in r:
+                cnt = r.get("count")
+                if not is_strict_int(cnt) or cnt < 0:
+                    recon_errors.append(
+                        f"arms/{arm}: reap orphans event count must be int >= 0, got {cnt!r}"
+                    )
+                else:
+                    orphan_vals.append(cnt)
             rm = r.get("metrics")
             if isinstance(rm, Mapping) and "orphan_count" in rm:
                 mo = rm["orphan_count"]
-                if is_finite_number(mo) and float(mo) == int(float(mo)):
+                if (
+                    not is_finite_number(mo)
+                    or float(mo) < 0
+                    or float(mo) != int(float(mo))
+                ):
+                    recon_errors.append(
+                        f"arms/{arm}: reap metrics.orphan_count must be a non-negative integer, got {mo!r}"
+                    )
+                else:
                     orphan_vals.append(int(float(mo)))
         max_orphans = max(orphan_vals)
         if any_reap_failed != bool(report.get("reap_failed", False)):
@@ -1290,7 +1671,11 @@ def verify_events_and_traces(
 
     # Reconcile optional report.jobs in both directions with strict int checks.
     rep_jobs = report.get("jobs")
-    if raw_tasks_by_job:
+    if rep_jobs is not None and not isinstance(rep_jobs, Mapping):
+        recon_errors.append(
+            f"arms/{arm}: report.jobs must be an object, got {type(rep_jobs).__name__}"
+        )
+    elif raw_tasks_by_job:
         if not isinstance(rep_jobs, Mapping):
             recon_errors.append(
                 f"arms/{arm}: task events carry jobs {sorted(raw_tasks_by_job)} "
@@ -1329,9 +1714,13 @@ def verify_events_and_traces(
                     "has no matching job-labelled task events"
                 )
 
-    # Reconcile fault_classification when present (schema/report.go:356-407).
+    # Reconcile fault_classification (optional in standard, required in diagnostic).
     fc = report.get("fault_classification")
-    if fc is not None:
+    if fc is None and profile == "diagnostic":
+        recon_errors.append(
+            f"arms/{arm}: report.fault_classification is required in diagnostic profile"
+        )
+    elif fc is not None:
         if not isinstance(fc, Mapping):
             recon_errors.append(f"arms/{arm}: fault_classification must be an object")
         else:
@@ -1347,7 +1736,8 @@ def verify_events_and_traces(
             meets = fc.get("meets_target")
 
             int_fields = (all_rollouts, infra_dropped, t1, t2, t3, recovered, post_errs)
-            if not all(is_strict_int(x) and x >= 0 for x in int_fields):
+            counts_ok = all(is_strict_int(x) and x >= 0 for x in int_fields)
+            if not counts_ok:
                 recon_errors.append(
                     f"arms/{arm}: fault_classification counts must be int >= 0 "
                     "(all_rollouts, infra_dropped, tier1_dropped, tier2_policy, tier3_dropped)"
@@ -1363,7 +1753,18 @@ def verify_events_and_traces(
                         f"arms/{arm}: fault_classification drops ({t1 + t2 + t3}) > "
                         f"all_rollouts ({all_rollouts})"
                     )
+                if all_rollouts != raw_tasks:
+                    recon_errors.append(
+                        f"arms/{arm}: fault_classification.all_rollouts ({all_rollouts}) != "
+                        f"raw task events ({raw_tasks})"
+                    )
+                if t1 + t2 + t3 != raw_failed:
+                    recon_errors.append(
+                        f"arms/{arm}: fault_classification tier drops ({t1 + t2 + t3}) != "
+                        f"raw failed task events ({raw_failed})"
+                    )
                 summary["infra_fault_count"] = infra_dropped
+
             if not is_finite_number(rate) or float(rate) < 0:
                 recon_errors.append(
                     f"arms/{arm}: fault_classification.infra_fault_rate must be finite >= 0"
@@ -1376,27 +1777,101 @@ def verify_events_and_traces(
                 recon_errors.append(
                     f"arms/{arm}: fault_classification.meets_target must be bool"
                 )
+
             if (
-                all(is_strict_int(x) and x >= 0 for x in int_fields)
+                counts_ok
+                and infra_dropped <= all_rollouts
                 and is_finite_number(rate)
                 and is_finite_number(target)
                 and float(target) > 0
                 and isinstance(meets, bool)
             ):
-                expected_rate = (
-                    (infra_dropped / all_rollouts) if all_rollouts > 0 else 0.0
-                )
-                if abs(float(rate) - expected_rate) > 1e-6:
-                    recon_errors.append(
-                        f"arms/{arm}: fault_classification.infra_fault_rate ({rate}) != "
-                        f"infra_dropped/all_rollouts ({expected_rate:.6f})"
+                try:
+                    expected_rate = (
+                        (infra_dropped / all_rollouts) if all_rollouts > 0 else 0.0
                     )
-                expected_meets = all_rollouts > 0 and expected_rate < float(target)
-                if meets != expected_meets:
+                except OverflowError:
                     recon_errors.append(
-                        f"arms/{arm}: fault_classification.meets_target ({meets}) != "
-                        f"expected ({expected_meets})"
+                        f"arms/{arm}: fault_classification counts overflow float64 division"
                     )
+                else:
+                    if abs(float(rate) - expected_rate) > 1e-6:
+                        recon_errors.append(
+                            f"arms/{arm}: fault_classification.infra_fault_rate ({rate}) != "
+                            f"infra_dropped/all_rollouts ({expected_rate:.6f})"
+                        )
+                    expected_meets = all_rollouts > 0 and expected_rate < float(target)
+                    if meets != expected_meets:
+                        recon_errors.append(
+                            f"arms/{arm}: fault_classification.meets_target ({meets}) != "
+                            f"expected ({expected_meets})"
+                        )
+                    summary["fault_classification"] = {
+                        "all_rollouts": all_rollouts,
+                        "infra_dropped": infra_dropped,
+                        "infra_fault_rate": float(rate),
+                    }
+
+            cats = fc.get("categories")
+            if cats is not None:
+                if not isinstance(cats, list):
+                    recon_errors.append(
+                        f"arms/{arm}: fault_classification.categories must be a list"
+                    )
+                else:
+                    tier_drop_sums = {
+                        "tier1_before_episode": 0,
+                        "tier2_policy": 0,
+                        "tier3_during_episode": 0,
+                    }
+                    cats_valid = True
+                    for c_idx, cat in enumerate(cats):
+                        if not isinstance(cat, Mapping):
+                            recon_errors.append(
+                                f"arms/{arm}: fault_classification.categories[{c_idx}] must be an object"
+                            )
+                            cats_valid = False
+                            continue
+                        tier = cat.get("tier")
+                        cname = cat.get("category")
+                        c_drop = cat.get("dropped", 0)
+                        c_rec = cat.get("recovered", 0)
+                        c_ev = cat.get("events", 0)
+                        if tier not in _KNOWN_FAULT_TIERS:
+                            recon_errors.append(
+                                f"arms/{arm}: fault_classification.categories[{c_idx}].tier={tier!r} invalid"
+                            )
+                            cats_valid = False
+                        if (
+                            not isinstance(cname, str)
+                            or cname not in _KNOWN_FAULT_CATEGORIES
+                        ):
+                            recon_errors.append(
+                                f"arms/{arm}: fault_classification.categories[{c_idx}].category={cname!r} invalid"
+                            )
+                            cats_valid = False
+                        if not all(
+                            is_strict_int(v) and v >= 0 for v in (c_drop, c_rec, c_ev)
+                        ):
+                            recon_errors.append(
+                                f"arms/{arm}: fault_classification.categories[{c_idx}] counts must be int >= 0"
+                            )
+                            cats_valid = False
+                        elif tier in tier_drop_sums:
+                            tier_drop_sums[tier] += c_drop
+                    if cats_valid and cats and counts_ok:
+                        if tier_drop_sums["tier1_before_episode"] != t1:
+                            recon_errors.append(
+                                f"arms/{arm}: categories tier1 sum ({tier_drop_sums['tier1_before_episode']}) != tier1_dropped ({t1})"
+                            )
+                        if tier_drop_sums["tier2_policy"] != t2:
+                            recon_errors.append(
+                                f"arms/{arm}: categories tier2 sum ({tier_drop_sums['tier2_policy']}) != tier2_policy ({t2})"
+                            )
+                        if tier_drop_sums["tier3_during_episode"] != t3:
+                            recon_errors.append(
+                                f"arms/{arm}: categories tier3 sum ({tier_drop_sums['tier3_during_episode']}) != tier3_dropped ({t3})"
+                            )
 
     schema_res = CheckResult(
         key=schema_key,

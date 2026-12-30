@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Mapping, Sequence
+from decimal import Decimal
 from typing import Any
 
 from ._io import CheckResult, is_finite_number, is_strict_int, round6
@@ -120,6 +122,22 @@ def t_crit_95_one_sided(df: int) -> float:
     """Exact one-sided 95% Student-t critical value (alpha=0.05) to float64 precision."""
     if not is_strict_int(df) or df < 1:
         raise ValueError(f"df must be an int >= 1, got {df!r}")
+    if df > 10**16:
+        return WILSON_Z_95_ONE_SIDED
+    if df > 1000:
+        # 4-term Cornish-Fisher expansion avoids incomplete-beta cancellation for large df.
+        z = WILSON_Z_95_ONE_SIDED
+        z2 = z * z
+        g1 = (z2 + 1.0) * z / 4.0
+        g2 = ((5.0 * z2 + 16.0) * z2 + 3.0) * z / 96.0
+        g3 = (((3.0 * z2 + 19.0) * z2 + 17.0) * z2 - 15.0) * z / 384.0
+        g4 = (
+            ((((79.0 * z2 + 776.0) * z2 + 1482.0) * z2 - 1920.0) * z2 - 945.0)
+            * z
+            / 92160.0
+        )
+        inv = 1.0 / float(df)
+        return z + inv * (g1 + inv * (g2 + inv * (g3 + inv * g4)))
     lo, hi = 1.0, 10.0
     for _ in range(100):
         mid = 0.5 * (lo + hi)
@@ -137,11 +155,16 @@ def wilson_upper_95(failures: int, total: int) -> float:
     if total <= 0 or failures < 0 or failures > total:
         raise ValueError(f"invalid Wilson inputs: failures={failures}, total={total}")
     z = WILSON_Z_95_ONE_SIDED
-    p = failures / total
+    try:
+        total_f = float(total)
+        p = failures / total
+    except OverflowError:
+        p = float(Decimal(failures) / Decimal(total))
+        return min(1.0, max(0.0, p))
     z2 = z * z
-    denom = 1.0 + z2 / total
-    center = p + z2 / (2.0 * total)
-    margin = z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)
+    denom = 1.0 + z2 / total_f
+    center = p + z2 / (2.0 * total_f)
+    margin = z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total_f)) / total_f)
     return min(1.0, (center + margin) / denom)
 
 
@@ -326,6 +349,7 @@ def evaluate_diagnostic_profile(
     arm_infra_fault_counts: Mapping[str, int | None] | None = None,
     arm_observed_nodes: Mapping[str, Sequence[str]] | None = None,
     arm_validity_waived: Mapping[str, bool] | None = None,
+    arm_fault_classifications: Mapping[str, Mapping[str, Any] | None] | None = None,
 ) -> CheckResult:
     """Validate diagnostic fault-injection profile and zero-escape invariants (TB-7)."""
     if not isinstance(diagnostic_doc, Mapping):
@@ -427,6 +451,24 @@ def evaluate_diagnostic_profile(
                         failures.append(
                             f"control arm {ctrl_arm!r} ({cid}) has {ctrl_faults} infra faults"
                         )
+                if arm_fault_classifications is not None:
+                    ctrl_fc = arm_fault_classifications.get(ctrl_arm)
+                    if ctrl_fc is None:
+                        if arm_infra_fault_counts is None:
+                            failures.append(
+                                f"control arm {ctrl_arm!r} ({cid}) missing fault_classification"
+                            )
+                    else:
+                        if ctrl_fc.get("all_rollouts", 0) <= 0:
+                            failures.append(
+                                f"control arm {ctrl_arm!r} ({cid}) must have all_rollouts > 0, "
+                                f"got {ctrl_fc.get('all_rollouts')!r}"
+                            )
+                        if ctrl_fc.get("infra_fault_rate", 0.0) != 0.0:
+                            failures.append(
+                                f"control arm {ctrl_arm!r} ({cid}) must have infra_fault_rate == 0, "
+                                f"got {ctrl_fc.get('infra_fault_rate')!r}"
+                            )
         # Must leave at least one distinct fault arm run outside control_run_ids.
         if seen_ctrl and seen_ctrl.issuperset(set(run_to_arm.keys())):
             failures.append(
@@ -560,39 +602,57 @@ def evaluate_paired_ratio_gate(
         return CheckResult(key=key, status="BLOCKED", detail=err or "invalid blocks")
 
     n = len(pairs)
-    # Use direct c/b when finite positive (avoids 1-ULP log(c)-log(b) drift at exact boundaries
-    # like 105/100 == 1.05), falling back to log(c) - log(b) on underflow/overflow.
+    # Use direct c/b when normal finite positive (avoids 1-ULP log(c)-log(b) drift at exact
+    # boundaries like 105/100 == 1.05), falling back to log(c) - log(b) on subnormal/overflow.
     log_ratios: list[float] = []
     direct_ratios: list[float] = []
     all_direct_ok = True
     for _, c, b in pairs:
         ratio = c / b
-        if ratio > 0.0 and math.isfinite(ratio):
+        if ratio >= sys.float_info.min and math.isfinite(ratio):
             log_ratios.append(math.log(ratio))
             direct_ratios.append(ratio)
         else:
             log_ratios.append(math.log(c) - math.log(b))
             all_direct_ok = False
-    mean_lr = sum(log_ratios) / n
+    mean_lr = math.fsum(log_ratios) / n
     max_ratio_f = float(max_ratio)
     max_lr = math.log(max_ratio_f)
+    op_str = "<" if strict_less else "<="
 
     if n < 2:
         try:
-            geom_mean = math.exp(mean_lr)
+            geom_mean = direct_ratios[0] if all_direct_ok else math.exp(mean_lr)
         except OverflowError:
             return CheckResult(key=key, status="BLOCKED", detail="ratio overflow")
+        if not math.isfinite(geom_mean):
+            return CheckResult(key=key, status="BLOCKED", detail="non-finite ratio")
+        point_ok = (
+            (geom_mean < max_ratio_f if strict_less else geom_mean <= max_ratio_f)
+            if all_direct_ok
+            else (mean_lr < max_lr if strict_less else mean_lr <= max_lr)
+        )
+        metrics_1: dict[str, Any] = {
+            "n": n,
+            "ratio": round6(geom_mean),
+        }
+        if metric_key:
+            metrics_1["metric_key"] = metric_key
+        if not point_ok:
+            return CheckResult(
+                key=key,
+                status="FAIL",
+                detail=f"geom_mean ratio {geom_mean:.6f} violates {op_str} {max_ratio}",
+                metrics=metrics_1,
+            )
         return CheckResult(
             key=key,
             status="INCONCLUSIVE",
-            detail=f"n={n} < {min_replicates} replicates",
-            metrics={
-                "n": n,
-                "ratio": round6(geom_mean),
-            },
+            detail=f"n={n} < {min_replicates} replicates (geom_mean={geom_mean:.6f})",
+            metrics=metrics_1,
         )
 
-    var_lr = sum((x - mean_lr) ** 2 for x in log_ratios) / (n - 1)
+    var_lr = math.fsum((x - mean_lr) ** 2 for x in log_ratios) / (n - 1)
     sd_lr = math.sqrt(max(0.0, var_lr))
     se_lr = sd_lr / math.sqrt(n)
     t_crit = t_crit_95_one_sided(n - 1)
@@ -616,9 +676,8 @@ def evaluate_paired_ratio_gate(
         point_ok = geom_mean < max_ratio_f if strict_less else geom_mean <= max_ratio_f
         upper_ok = point_ok
     else:
-        point_ok = mean_lr < max_lr if strict_less else mean_lr <= max_lr + 1e-15
-        upper_ok = upper_lr < max_lr if strict_less else upper_lr <= max_lr + 1e-15
-    op_str = "<" if strict_less else "<="
+        point_ok = mean_lr < max_lr if strict_less else mean_lr <= max_lr
+        upper_ok = upper_lr < max_lr if strict_less else upper_lr <= max_lr
 
     metrics: dict[str, Any] = {
         "n": n,
@@ -686,13 +745,14 @@ def evaluate_h3_suite(
             status="BLOCKED",
             detail=(
                 f"H3 requires exact metrics {list(H3_REQUIRED_METRICS)}; "
-                f"got candidate={sorted(cand_metrics)}, baseline={sorted(base_metrics)}"
+                f"got candidate={sorted(cand_metrics, key=repr)}, "
+                f"baseline={sorted(base_metrics, key=repr)}"
             ),
         )
         return res, {}
 
     per_metric: dict[str, CheckResult] = {}
-    ref_blocks: set[str] | None = None
+    ref_blocks: set[Any] | None = None
     cross_metric_err: str | None = None
 
     for metric in H3_REQUIRED_METRICS:
@@ -704,8 +764,8 @@ def evaluate_h3_suite(
                 ref_blocks = cur_keys
             elif cur_keys != ref_blocks:
                 cross_metric_err = (
-                    f"H3 metric {metric!r} block_ids {sorted(cur_keys)} differ from "
-                    f"other H3 metrics {sorted(ref_blocks)}"
+                    f"H3 metric {metric!r} block_ids {sorted(cur_keys, key=repr)} differ from "
+                    f"other H3 metrics {sorted(ref_blocks, key=repr)}"
                 )
         per_metric[metric] = evaluate_paired_ratio_gate(
             f"H3.{metric}",
@@ -759,14 +819,26 @@ def evaluate_h4_disk_savings(
 
     n = len(pairs)
     diffs = [b - c for _, c, b in pairs]
-    mean_diff = sum(diffs) / n
+    mean_diff = math.fsum(d / n for d in diffs)
+    if not math.isfinite(mean_diff):
+        return CheckResult(
+            key=key, status="BLOCKED", detail="non-finite H4 mean difference"
+        )
 
     if n < 2:
+        metrics_1 = {"n": n, "mean_saving_gib": round6(mean_diff)}
+        if mean_diff <= 0.0:
+            return CheckResult(
+                key=key,
+                status="FAIL",
+                detail=f"mean disk saving {mean_diff:.6f} GiB/node <= 0",
+                metrics=metrics_1,
+            )
         return CheckResult(
             key=key,
             status="INCONCLUSIVE",
-            detail=f"n={n} < {min_replicates} replicates",
-            metrics={"n": n, "mean_saving_gib": round6(mean_diff)},
+            detail=f"n={n} < {min_replicates} replicates (mean_saving={mean_diff:.6f} GiB/node)",
+            metrics=metrics_1,
         )
 
     # Scale deviations by max_dev to prevent OverflowError on extreme float64 values (1e308).
@@ -775,7 +847,7 @@ def evaluate_h4_disk_savings(
     if max_dev == 0.0:
         sd_diff = 0.0
     else:
-        scaled_ss = sum((x / max_dev) ** 2 for x in devs)
+        scaled_ss = math.fsum((x / max_dev) ** 2 for x in devs)
         sd_diff = max_dev * math.sqrt(scaled_ss / (n - 1))
     se_diff = sd_diff / math.sqrt(n)
     t_crit = t_crit_95_one_sided(n - 1)
@@ -837,7 +909,7 @@ def evaluate_paired_file(
             {},
         )
 
-    unknown = sorted(set(paired_doc.keys()) - _PAIRED_ALLOWED_TOP_KEYS)
+    unknown = sorted(set(paired_doc.keys()) - _PAIRED_ALLOWED_TOP_KEYS, key=repr)
     if unknown:
         return (
             [
@@ -876,7 +948,7 @@ def evaluate_paired_file(
                 )
             )
             continue
-        extra = sorted(set(section.keys()) - {"candidate", "baseline"})
+        extra = sorted(set(section.keys()) - {"candidate", "baseline"}, key=repr)
         if extra:
             checks.append(
                 CheckResult(
@@ -920,7 +992,7 @@ def evaluate_paired_file(
                 )
             )
         else:
-            extra = sorted(set(h3_sec.keys()) - {"candidate", "baseline"})
+            extra = sorted(set(h3_sec.keys()) - {"candidate", "baseline"}, key=repr)
             if extra:
                 checks.append(
                     CheckResult(
@@ -966,7 +1038,7 @@ def evaluate_paired_file(
                 )
             )
         else:
-            extra = sorted(set(h4_sec.keys()) - {"candidate", "baseline"})
+            extra = sorted(set(h4_sec.keys()) - {"candidate", "baseline"}, key=repr)
             if extra:
                 checks.append(
                     CheckResult(

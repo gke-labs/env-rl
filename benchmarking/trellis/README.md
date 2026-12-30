@@ -70,17 +70,33 @@ Two-step publish workflow:
 ## Report SSOT Tag Syntax
 
 Visible rendered numbers in `--report-md` are bound to `ssot["metrics"]` keys using inline HTML
-comments on the same line (horizontal whitespace only between number and tag):
+comments on the same line (horizontal whitespace and matched Markdown emphasis only between number
+and tag):
 
 ```markdown
 - T5 infra fault rate: **1.5%** <!-- ssot:t5_infra_fault_rate=0.015 -->
+- T5 95% Wilson upper bound: **1.9%** <!-- ssot:t5_wilson_upper_95=0.019 -->
 - T4 startup ratio: `0.95` <!-- ssot:t4_ratio=0.95 -->
+- T4 95% upper bound: `0.98` <!-- ssot:t4_ratio_upper_95=0.98 -->
 ```
 
-Fenced code blocks, `[//]: # (...)` reference comments, hidden HTML elements, and non-SSOT HTML
-comments are ignored. Every metric in `ssot["metrics"]` must be tagged and match both the visible
-number (with `%` scaling supported) and the tag value within `1e-6`. Untagged prose numbers are not
-checked.
+Exported `ssot["metrics"]` keys include:
+
+- From `--attempts-json` (when `n > 0`): `t5_infra_fault_rate`, `t5_wilson_upper_95`.
+- From `--paired-json`: `t4_ratio`, `t4_ratio_upper_95`; `t6_ratio`, `t6_ratio_upper_95`;
+  `h3_first_cmd_ratio`, `h3_first_cmd_ratio_upper_95`, `h3_attach_ratio`,
+  `h3_attach_ratio_upper_95`, `h3_tool_calls_ratio`, `h3_tool_calls_ratio_upper_95`,
+  `h3_task_total_ratio`, `h3_task_total_ratio_upper_95`, `h3_wall_clock_ratio`,
+  `h3_wall_clock_ratio_upper_95`; `h4_disk_savings_gib_per_node`,
+  `h4_disk_savings_gib_per_node_lower_95`.
+
+Fenced code blocks (` ``` ` and `~~~`), tags inside inline code, `[//]: # (...)` reference
+comments, hidden HTML elements (`hidden`, `display:none`, `visibility:hidden`, `opacity:0`,
+`<template>`, `<script>`, `<style>`), and non-SSOT HTML comments are ignored. Every metric in
+`ssot["metrics"]` must be tagged and match both the visible number (with `%` scaling allowed only
+for rate and ratio metrics: `t5_*` and `*_ratio*`) and the tag value within `1e-6`. Every arm's
+`report.json` `run` value must also appear as a token-bounded string in visible report text (after
+stripping SSOT comments and HTML tags). Untagged prose numbers remain unchecked.
 
 ## Custom JSON Schemas
 

@@ -43,6 +43,7 @@ from ._bundle import (
 from ._io import (
     CheckResult,
     InputFormatError,
+    NonRegularFileError,
     canonical_json_bytes,
     check_folder_name,
     hash_file_digests,
@@ -52,6 +53,7 @@ from ._io import (
     iter_jsonl,
     load_json_file,
     parse_rfc3339,
+    reject_nul_path,
     round6,
     sha256_file,
     strict_json_loads,
@@ -267,6 +269,9 @@ def main(argv: list[str] | None = None) -> int:
     ]
 
     try:
+        reject_nul_path(args.bundle_dir, label="--bundle-dir")
+        for p in input_paths:
+            reject_nul_path(p, label="CLI input path")
         if args.ssot_out is not None:
             validate_ssot_out_path(
                 args.ssot_out,
@@ -275,7 +280,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         checks: list[CheckResult] = []
-        denominators: dict[str, Any] = {}
+        denominators: dict[str, Any] = {"arms": {}}
         metrics: dict[str, Any] = {}
         external_hashes: dict[str, str] = {}
 
@@ -290,6 +295,7 @@ def main(argv: list[str] | None = None) -> int:
         arm_runs: dict[str, str] = {}
         arm_orphans: dict[str, int] = {}
         arm_infra_faults: dict[str, int | None] = {}
+        arm_fcs: dict[str, dict[str, Any] | None] = {}
         arm_observed_nodes: dict[str, list[str]] = {}
         arm_validity_waived: dict[str, bool] = {}
         bundle_has_traces = False
@@ -298,7 +304,12 @@ def main(argv: list[str] | None = None) -> int:
             meta = arm_meta[arm]
             arm_dir: Path = meta["arm_dir"]
             arm_validity_waived[arm] = bool(meta.get("validity_waived", False))
-            cache_res = verify_cache_state(arm_dir, arm=arm, cache_mode=args.cache_mode)
+            cache_res = verify_cache_state(
+                arm_dir,
+                arm=arm,
+                cache_mode=args.cache_mode,
+                distinct_images=meta.get("distinct_images"),
+            )
             checks.append(cache_res)
             obs_nodes = cache_res.metrics.get("observed_nodes")
             if isinstance(obs_nodes, list):
@@ -310,14 +321,20 @@ def main(argv: list[str] | None = None) -> int:
                 report=meta["report"],
                 allowed_runs=meta["allowed_runs"],
                 trace_captured=meta["trace_captured"],
+                profile=args.profile,
             )
             checks.append(schema_res)
             checks.append(recon_res)
 
-            bundle_has_traces = bundle_has_traces or bool(ev_sum["has_traces"])
+            bundle_has_traces = (
+                bundle_has_traces
+                or bool(ev_sum["has_traces"])
+                or bool(meta["trace_captured"])
+            )
             arm_runs[arm] = meta["run"]
             arm_orphans[arm] = meta["orphan_count"]
             arm_infra_faults[arm] = ev_sum["infra_fault_count"]
+            arm_fcs[arm] = ev_sum["fault_classification"]
             arm_passing[arm] = (
                 arms_res.status == "PASS"
                 and cache_res.status == "PASS"
@@ -332,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
                 "logical_failed": ev_sum["logical_failed"],
                 "has_traces": ev_sum["has_traces"],
             }
-            denominators[arm] = {
+            denominators["arms"][arm] = {
                 "reported_tasks": meta["reported_tasks"],
                 "reported_failed": meta["reported_failed"],
                 "logical_tasks": ev_sum["logical_tasks"],
@@ -346,6 +363,7 @@ def main(argv: list[str] | None = None) -> int:
             sched_ids, attempts = _parse_attempts_doc(att_doc)
             t5_res = evaluate_organic_t5(sched_ids, attempts)
             checks.append(t5_res)
+            t5_denoms: dict[str, Any] = {}
             for k in (
                 "scheduled_rollouts",
                 "eligible_rollouts",
@@ -354,7 +372,9 @@ def main(argv: list[str] | None = None) -> int:
                 "context_cap_skips",
             ):
                 if k in t5_res.metrics:
-                    denominators[k] = t5_res.metrics[k]
+                    t5_denoms[k] = t5_res.metrics[k]
+            if t5_denoms:
+                denominators["t5"] = t5_denoms
             for k in ("t5_infra_fault_rate", "t5_wilson_upper_95"):
                 if k in t5_res.metrics:
                     metrics[k] = t5_res.metrics[k]
@@ -379,6 +399,7 @@ def main(argv: list[str] | None = None) -> int:
                 arm_infra_fault_counts=arm_infra_faults,
                 arm_observed_nodes=arm_observed_nodes,
                 arm_validity_waived=arm_validity_waived,
+                arm_fault_classifications=arm_fcs,
             )
             checks.append(diag_res)
 
@@ -398,6 +419,19 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
 
+        # Build SSOT over local checks (TB-1..TB-9) BEFORE pass-2 publish checks (TB-11..TB-13)
+        # so ssot_core_sha256 is invariant between pass 1 and pass 2.
+        ssot = build_ssot(
+            profile=args.profile,
+            cache_mode=args.cache_mode,
+            arms=arm_summaries,
+            denominators=denominators,
+            metrics=metrics,
+            checks=checks,
+            external_input_hashes=external_hashes,
+            publish_gate_status="PUBLISH_GATE_BLOCKED",
+        )
+
         # TB-11: optional offline GCS receipt
         gcs_receipt_sha: str | None = None
         gcs_passed = False
@@ -407,18 +441,6 @@ def main(argv: list[str] | None = None) -> int:
             )
             checks.append(gcs_res)
             gcs_passed = gcs_res.status == "PASS"
-
-        # Build SSOT before report lint & Gate 3 so ssot_core_sha256 is computed over local+gate results.
-        ssot = build_ssot(
-            profile=args.profile,
-            cache_mode=args.cache_mode,
-            arms=arm_summaries,
-            denominators=denominators,
-            metrics=metrics,
-            checks=checks,
-            external_input_hashes=external_hashes or None,
-            publish_gate_status="PUBLISH_GATE_BLOCKED",
-        )
 
         # TB-12: optional report lint
         report_sha: str | None = None
@@ -466,7 +488,12 @@ def main(argv: list[str] | None = None) -> int:
         ssot["publish_gate_status"] = publish_status
         ssot["audit"] = audit_summary
 
-        if args.ssot_out is not None:
+        bundle_has_symlinks = (
+            args.bundle_dir.is_dir()
+            and not args.bundle_dir.is_symlink()
+            and bool(scan_tree_for_symlinks_and_specials(args.bundle_dir))
+        )
+        if args.ssot_out is not None and not bundle_has_symlinks:
             write_ssot_atomic(args.ssot_out, ssot)
 
         output = {
@@ -485,6 +512,9 @@ def main(argv: list[str] | None = None) -> int:
             print("FAIL publish_gate_status is PUBLISH_GATE_BLOCKED", file=sys.stderr)
             return 1
         return 0
+    except NonRegularFileError as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 1
     except InputFormatError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

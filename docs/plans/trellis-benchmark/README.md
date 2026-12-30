@@ -1,7 +1,7 @@
 # Plan: Trellis Parity Benchmark Verifier (`benchmarking/trellis`)
 
 Status: describes `main` at `f914ebe4`. The acceptance criteria are in
-[acceptance-criteria.md](./acceptance-criteria.md) (`TB-1` to `TB-14`, all `open`).
+[acceptance-criteria.md](./acceptance-criteria.md) (`TB-1` to `TB-14`, `PR (#413)`).
 
 ## 1. Goal and Definitions
 
