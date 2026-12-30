@@ -183,14 +183,18 @@ def _rebuild_health_timeout_error(
     status: str | None,
     retryable: bool | None,
     reason: str | None,
+    has_timeout_cause: bool = False,
 ) -> HealthTimeoutError:
-    return cls(
+    err = cls(
         message,
         sandbox_id=sandbox_id,
         status=status,
         retryable=retryable,
         reason=reason,
     )
+    if has_timeout_cause:
+        err.__cause__ = TimeoutError(message)
+    return err
 
 
 class HealthTimeoutError(SandboxStartError, RuntimeError):
@@ -233,6 +237,7 @@ class HealthTimeoutError(SandboxStartError, RuntimeError):
                 self.status,
                 self.retryable,
                 self.reason,
+                isinstance(self.__cause__, TimeoutError),
             ),
         )
 
@@ -1556,7 +1561,12 @@ class AteEnvWorkspace(RemoteWorkspace):
         """
         if timeout is None or isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             raise TypeError(f"timeout must be a positive finite float, got {timeout!r}")
-        timeout_f = float(timeout)
+        try:
+            timeout_f = float(timeout)
+        except OverflowError as exc:
+            raise ValueError(
+                f"timeout must be finite and in (0, {_MAX_TIMEOUT_S}], got {timeout!r}"
+            ) from exc
         if not math.isfinite(timeout_f) or timeout_f <= 0.0 or timeout_f > _MAX_TIMEOUT_S:
             raise ValueError(
                 f"timeout must be finite and in (0, {_MAX_TIMEOUT_S}], got {timeout!r}"
@@ -1729,6 +1739,14 @@ class AteEnvWorkspace(RemoteWorkspace):
                 sandbox_id=self.env_id,
                 status=f"HTTP {resp.status_code}",
                 retryable=resp.status_code not in (400, 401, 403),
+            )
+            self._record_infra_error(err)
+            raise err
+        if time.monotonic() > deadline:
+            err = SandboxUnavailableError(
+                f"{where} /health HTTP {resp.status_code} arrived after {timeout_f}s liveness budget",
+                sandbox_id=self.env_id,
+                status="TimeoutError",
             )
             self._record_infra_error(err)
             raise err
@@ -1943,16 +1961,18 @@ class AteEnvWorkspace(RemoteWorkspace):
                 if code == 400:
                     raise ValueError(f"the port proxy rejected {url} ({last})")
                 if code == 404:
-                    if strict and deadline - time.monotonic() <= 0:
+                    state_timeout = _read_timeout(deadline, strict=strict)
+                    if strict and state_timeout <= 0:
                         break
-                    self._raise_if_state_is_final(last, _read_timeout(deadline, strict=strict))
+                    self._raise_if_state_is_final(last, state_timeout)
                     next_state_check = time.monotonic() + STATE_CHECK_INTERVAL
                     checked_at_deadline = time.monotonic() >= deadline
             if time.monotonic() >= next_state_check:
-                if strict and deadline - time.monotonic() <= 0:
+                state_timeout = _read_timeout(deadline, strict=strict)
+                if strict and state_timeout <= 0:
                     break
                 next_state_check = time.monotonic() + STATE_CHECK_INTERVAL
-                self._raise_if_state_is_final(last, _read_timeout(deadline, strict=strict))
+                self._raise_if_state_is_final(last, state_timeout)
                 checked_at_deadline = time.monotonic() >= deadline
             sleep_for = min(1.0, max(deadline - time.monotonic(), 0))
             if sleep_for > 0:

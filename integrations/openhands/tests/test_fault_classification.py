@@ -153,6 +153,40 @@ def test_oh46_strict_attach_no_floor_and_no_post_deadline_state_read(
             assert recorded_httpx_timeouts == [pytest.approx(0.1)]
             assert recorded_state_timeouts == []
 
+        # Pre-deadline 404 and 503 state reads receive remaining < 1.0 s (no 1.0 s floor).
+        for pre_code in (404, 503):
+            pre_state_timeouts: list[float] = []
+            clock_pre = [150.0]
+
+            def _pre_get(url, *, headers, verify, timeout, _c=pre_code):
+                clock_pre[0] += 0.03
+                return httpx.Response(_c, text="busy")
+
+            def _pre_state_check(self, last: str, timeout: float) -> None:
+                pre_state_timeouts.append(timeout)
+                clock_pre[0] += 0.2
+
+            monkeypatch.setattr(
+                ws_mod,
+                "time",
+                SimpleNamespace(monotonic=lambda: clock_pre[0], sleep=lambda s: None),
+            )
+            monkeypatch.setattr(ws_mod.httpx, "get", _pre_get)
+            monkeypatch.setattr(
+                AteEnvWorkspace, "_raise_if_state_is_final", _pre_state_check
+            )
+            with pytest.raises(HealthTimeoutError):
+                AteEnvWorkspace(
+                    api_url=api_url,
+                    proxy_url=state.proxy_url,
+                    env_id=env_id,
+                    working_dir=str(tmp_path),
+                    api_key=SESSION_KEY,
+                    attach_health_timeout=0.1,
+                    delete_on_exit=False,
+                )
+            assert pre_state_timeouts == [pytest.approx(0.07)]
+
         # Strict attach rejects HTTP 200 arriving after deadline.
         clock2 = [200.0]
 
@@ -305,11 +339,29 @@ def test_oh47_health_timeout_pickle_copy_and_classification():
         assert rt.status == "health_timeout"
         assert rt.reason is None
         assert rt.retryable is True
+        assert isinstance(rt.__cause__, TimeoutError)
+        assert classify_fault(rt, phase="before_episode") == (
+            "tier1_before_episode",
+            "create_timeout",
+        )
+        assert (
+            format_fault_detail(rt, "tier1_before_episode")
+            == "HealthTimeoutError(cause=TimeoutError)"
+        )
 
     for copied in (copy.copy(err), copy.deepcopy(err)):
         assert type(copied) is HealthTimeoutError
         assert isinstance(copied, RuntimeError)
         assert copied.sandbox_id == "env-1"
+        assert isinstance(copied.__cause__, TimeoutError)
+        assert classify_fault(copied, phase="before_episode") == (
+            "tier1_before_episode",
+            "create_timeout",
+        )
+        assert (
+            format_fault_detail(copied, "tier1_before_episode")
+            == "HealthTimeoutError(cause=TimeoutError)"
+        )
 
     assert classify_fault(err, phase="before_episode") == (
         "tier1_before_episode",
@@ -385,7 +437,8 @@ def test_oh48_persistent_5xx_resets_throttle_and_outcomes(stack, tmp_path):
     with make(api_url, state, tmp_path, probe_on_persistent_5xx=True) as ws:
         orig_env = dict(state.envs[ws.env_id])
         try:
-            # 1. RUNNING + REACHABLE passes through consecutive JSON 500s (does not read task rootfs).
+            # 1. RUNNING + REACHABLE passes through consecutive JSON 500s; 3rd 500 within
+            # STATE_CHECK_INTERVAL is throttled (0 additional probes even if sandbox crashes).
             state.refuse = (
                 500,
                 '{"detail":"io error"}',
@@ -395,6 +448,10 @@ def test_oh48_persistent_5xx_resets_throttle_and_outcomes(stack, tmp_path):
             assert ws.client.get("/api/bash/bash_events/search").status_code == 500
             assert ws.client.get("/api/bash/bash_events/search").status_code == 500
             assert state.probes == probes_before + 1
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+            assert ws.client.get("/api/bash/bash_events/search").status_code == 500
+            assert state.probes == probes_before + 1
+            state.envs[ws.env_id] = dict(orig_env)
 
             # 2. < 500 (200, 404) resets _consecutive_5xx so a following 500 does not probe.
             state.refuse = None
@@ -423,34 +480,40 @@ def test_oh48_persistent_5xx_resets_throttle_and_outcomes(stack, tmp_path):
             state.refuse = None
             state.envs[ws.env_id] = dict(orig_env)
 
-    # 4. 501 / 507 do NOT reset _consecutive_5xx, so 500 -> 501 -> 500 triggers probe.
-    with make(api_url, state, tmp_path, probe_on_persistent_5xx=True) as ws_501:
-        orig_env = dict(state.envs[ws_501.env_id])
-        try:
-            state.envs[ws_501.env_id]["status"] = int(EnvironmentStatus.CRASHED)
-            state.refuse = (
-                500,
-                '{"detail":"err"}',
-                {"Content-Type": "application/json"},
-            )
-            assert ws_501.client.get("/api/bash/bash_events/search").status_code == 500
-            state.refuse = (
-                501,
-                '{"detail":"not impl"}',
-                {"Content-Type": "application/json"},
-            )
-            assert ws_501.client.get("/api/bash/bash_events/search").status_code == 501
-            assert ws_501.client._transport._consecutive_5xx == 1
-            state.refuse = (
-                500,
-                '{"detail":"err"}',
-                {"Content-Type": "application/json"},
-            )
-            with pytest.raises(SandboxStartError):
-                ws_501.client.get("/api/bash/bash_events/search")
-        finally:
-            state.refuse = None
-            state.envs[ws_501.env_id] = dict(orig_env)
+    # 4. 501 / 507 do NOT reset _consecutive_5xx, so 500 -> 501/507 -> 500 triggers probe.
+    for mid_code in (501, 507):
+        with make(api_url, state, tmp_path, probe_on_persistent_5xx=True) as ws_mid:
+            orig_env = dict(state.envs[ws_mid.env_id])
+            try:
+                state.envs[ws_mid.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+                state.refuse = (
+                    500,
+                    '{"detail":"err"}',
+                    {"Content-Type": "application/json"},
+                )
+                assert (
+                    ws_mid.client.get("/api/bash/bash_events/search").status_code == 500
+                )
+                state.refuse = (
+                    mid_code,
+                    '{"detail":"mid"}',
+                    {"Content-Type": "application/json"},
+                )
+                assert (
+                    ws_mid.client.get("/api/bash/bash_events/search").status_code
+                    == mid_code
+                )
+                assert ws_mid.client._transport._consecutive_5xx == 1
+                state.refuse = (
+                    500,
+                    '{"detail":"err"}',
+                    {"Content-Type": "application/json"},
+                )
+                with pytest.raises(SandboxStartError):
+                    ws_mid.client.get("/api/bash/bash_events/search")
+            finally:
+                state.refuse = None
+                state.envs[ws_mid.env_id] = dict(orig_env)
 
     # 5. UNREACHABLE, replaced, restarted, DELETING, and NOT_FOUND all raise typed errors on 2nd 500.
     for mutation, expected_exc in (
@@ -597,6 +660,25 @@ def test_oh49_assert_alive_ordering_non_running_and_identity_flags(stack, tmp_pa
             ) as caught_base:
                 ws_no_init.ensure_alive_for_grading()
             assert not isinstance(caught_base.value, SandboxLostError)
+            assert (
+                format_fault_detail(caught_base.value, "tier3_during_episode")
+                == "SandboxUnavailableError"
+            )
+            # Missing current guest_boot_id also fails closed with SandboxUnavailableError.
+            state.envs[ws_no_init.env_id]["guest_boot_id"] = ""
+            ws_no_init._uid = orig_env["uid"]
+            ws_no_init._guest_boot_id = orig_env["guest_boot_id"]
+            with pytest.raises(
+                SandboxUnavailableError, match="guest_boot_id"
+            ) as caught_curr:
+                ws_no_init.ensure_alive_for_grading()
+            assert not isinstance(caught_curr.value, SandboxLostError)
+            assert (
+                format_fault_detail(caught_curr.value, "tier3_during_episode")
+                == "SandboxUnavailableError"
+            )
+            # require_identity=False opts out of identity verification when /health is 200.
+            ws_no_init.assert_alive(require_identity=False)
         finally:
             state.envs[ws_no_init.env_id] = dict(orig_env)
 
@@ -631,15 +713,39 @@ def test_oh49_assert_alive_timeout_budget_and_non_retryable_errors(
     """OH-49: validates timeout, shares deadline across probe and /health, sets retryable=False on permanent/auth/TLS errors, and redacts secrets."""
     api_url, state = stack
     with make(api_url, state, tmp_path) as ws:
-        # Invalid timeout rejected before RPC.
+        # Invalid timeout rejected before RPC (including huge int 10**400 -> ValueError).
         probes_before = state.probes
         for bad_type in (None, True, "5"):
             with pytest.raises(TypeError, match="timeout"):
                 ws.assert_alive(timeout=bad_type)  # type: ignore[arg-type]
-        for bad_val in (-1.0, 0.0, float("nan"), float("inf"), 1e300):
+        for bad_val in (-1.0, 0.0, float("nan"), float("inf"), 1e300, 10**400):
             with pytest.raises(ValueError, match="timeout"):
                 ws.assert_alive(timeout=bad_val)
         assert state.probes == probes_before
+
+        # model_copy preserves identity; env_id=None raises non-retryable SandboxUnavailableError.
+        copied_ws = ws.model_copy(deep=True)
+        try:
+            copied_ws.assert_alive()
+            copied_ws.env_id = None
+            with pytest.raises(
+                SandboxUnavailableError, match="no active environment id"
+            ) as caught_no_id:
+                copied_ws.assert_alive()
+            assert caught_no_id.value.retryable is False
+        finally:
+            copied_ws.cleanup()
+
+        # _call TimeoutError maps to SandboxUnavailableError(status="TimeoutError").
+        def _raise_timeout(coro, timeout=None):
+            coro.close()
+            raise TimeoutError("probe timed out")
+
+        monkeypatch.setattr(ws, "_call", _raise_timeout)
+        with pytest.raises(SandboxUnavailableError) as caught_to:
+            ws.assert_alive()
+        assert caught_to.value.status == "TimeoutError"
+        monkeypatch.undo()
 
         # Non-retryable gRPC codes set retryable=False; RpcError(code=None) uses "grpc RpcError" and redacts secrets.
         for code in (
@@ -692,9 +798,38 @@ def test_oh49_assert_alive_timeout_budget_and_non_retryable_errors(
             ws2.assert_alive()
         assert caught_tls.value.retryable is False
 
+        # Shared deadline: remaining budget is passed to /health, and a late 200 past
+        # deadline is rejected with SandboxUnavailableError(status="TimeoutError").
+        orig_call = ws2._call
+        clock_late = [600.0]
+        seen_health_timeouts: list[float] = []
+
+        def _025s_probe_call(coro, timeout=None):
+            res = orig_call(coro, timeout=timeout)
+            clock_late[0] += 0.25
+            return res
+
+        def _025s_health_get(url, *, headers, timeout, verify):
+            seen_health_timeouts.append(timeout)
+            clock_late[0] += 0.25
+            return httpx.Response(200, json={"status": "ok"})
+
+        monkeypatch.setattr(ws2, "_call", _025s_probe_call)
+        monkeypatch.setattr(ws_mod.httpx, "get", _025s_health_get)
+        monkeypatch.setattr(
+            ws_mod,
+            "time",
+            SimpleNamespace(monotonic=lambda: clock_late[0], sleep=_stdlib_time.sleep),
+        )
+        with pytest.raises(
+            SandboxUnavailableError, match="liveness budget"
+        ) as caught_late:
+            ws2.assert_alive(timeout=0.3)
+        assert seen_health_timeouts == [pytest.approx(0.05)]
+        assert caught_late.value.status == "TimeoutError"
+
         # Shared deadline: probe consuming entire timeout skips /health and raises SandboxUnavailableError(TimeoutError).
         clock = [500.0]
-        orig_call = ws2._call
 
         def _slow_probe_call(coro, timeout=None):
             res = orig_call(coro, timeout=timeout)

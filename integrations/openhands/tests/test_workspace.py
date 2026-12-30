@@ -217,8 +217,8 @@ def test_a_proxy_refusal_in_the_key_check_blames_the_token(no_finalizer, stack, 
     state.api_token = "tok"
     wait = AteEnvWorkspace._wait_for_health
 
-    def wait_then_rotate(self, *, timeout):
-        wait(self, timeout=timeout)
+    def wait_then_rotate(self, *, timeout, strict=False):
+        wait(self, timeout=timeout, strict=strict)
         state.api_token = "rotated"  # the token changes after the health wait
 
     monkeypatch.setattr(AteEnvWorkspace, "_wait_for_health", wait_then_rotate)
