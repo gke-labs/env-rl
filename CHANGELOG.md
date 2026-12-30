@@ -2124,6 +2124,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   the process read or exited, and a later close-input waited behind it. On a PTY whose terminal
   input queue stays full for 500 ms, close-input now returns `DeadlineExceeded` and leaves stdin
   open, so a later close-input can deliver EOT; before, it blocked (`WF-30`, Ref #415).
+- `ate-env-api`: an MCP tool call on an environment that was deleted and created again with the same
+  id no longer fails with `Canceled: grpc: the client connection is closing` on the replica that
+  deleted it. `internal/mcp.NewHandler` builds the MCP server of each request on the guest
+  connection that `ate.Client` pools at that time, instead of caching it per `<atespace>/<id>`
+  around the connection that the delete closed (`AE-48`, Ref #415).
 - `ate-env-rl` (`SandboxHandle`): in benchmark modes (`ENV_BENCH_MODE=measure` or `trace`),
   fleet-acquired handles now run a `true` readiness probe (shared across concurrent `exec_async`
   callers on the same handle) before recording `ttfi` and `ready_to_first_command` on the first

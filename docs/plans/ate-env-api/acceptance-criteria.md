@@ -59,7 +59,8 @@ Python client checks in the Python job. `AE-30`, `AE-39`, `WF-20` and `TS-5` are
 runs, and `TG-39` is a Kind e2e run. `WF-25` (an actor larger than every eligible worker counts as
 no-capacity, issue #255) is met by #273. `AE-40` to `AE-43` (requests in flight when the server
 shuts down, #250) are met by #275. #312 extends `AE-13` and `AE-19` and adds `AE-45` for concurrent
-fork coalescing (#69).
+fork coalescing (#69). `AE-48` (an MCP tool call after a delete and a recreate of the environment,
+#415) is met by #419.
 
 ## Derived image templates
 
@@ -626,6 +627,25 @@ wait and ends when the process exits.
 | AE-41 | A request that is still open at the end of the drain (`shutdownDrainTimeout`) does not hold the shutdown: `serveAndDrain` closes its connection and returns. An open gRPC call ends with `Unavailable`, an open HTTP/1.1 response stream breaks, and both handlers see their context end, over h2c and over TLS. The metrics server stops inside the same deadline, and a scrape that does not end does not hold the shutdown: `serveAndDrain` closes its connection, and its handler sees its context end. | met by #275 | `TestAE41ShutdownClosesCallsThatOutliveTheDrain`, `TestAE41MetricsServerStopsWithinTheDrain` in `cmd/ate-env-api`, with a drain of 100 ms |
 | AE-42 | After a shutdown that a signal starts, `ate-env-api` exits with status 0. A failure of the listener is not a shutdown: `serveAndDrain` returns the error at once, with no drain.                                                                                                                                                                                                                                                                                                                            | met by #275 | `TestAE40MainDrainsOnSIGTERM`, `TestAE42ServeFailureIsReturned` in `cmd/ate-env-api`                                                      |
 | AE-43 | A second `SIGTERM` during the drain ends the process at once, with exit status 143. `main` reads the signals from one channel with room for two, thus a second signal that comes before `main` has handled the first also ends the process. A signal after a shutdown that started with no signal ends the process too.                                                                                                                                                                                     | met by #275 | `TestAE43SecondSignalEndsTheDrain`, `TestAE43ASignalDuringTheShutdownIsNotLost` in `cmd/ate-env-api`                                      |
+
+## MCP tool calls
+
+### Scope
+
+`ate-env-api` serves MCP tools at `/v1alpha/envs/{id}/mcp` with `internal/mcp.NewHandler`. A tool
+call reaches the guest over the connection that `internal/ate.Client.DialGuest` pools per
+`<atespace>/<id>`. `Client.Delete` and `Client.DeleteWithUID` close and forget that connection
+(`evictGuest`). `DeleteEnvironment`, the TTL sweep, and the rollbacks of a create (when the write of
+its TTL or egress policy fails) and of a fork delete through them. A delete on another replica
+leaves this replica's connection open, and the router then answers for the new environment. The wake
+(`DialGuest` dials without `ensureAwake`) and a bound on the pooled connections are not in these
+criteria.
+
+### Criteria
+
+| ID    | Criterion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Status | Tests                                                                                                                   |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------- |
+| AE-48 | For any sequence of creates, deletes (by a caller, by the TTL sweep or a rollback with the actor's uid, or by another replica) and MCP tool calls (`read_file`, `shell`) over a pool of `(atespace, id)` pairs, with the same id in two atespaces, each tool call on an environment that exists at call time reaches the guest of that environment once and no other guest. A call on one that does not exist gets the router's answer as a tool error. No call gets `Canceled` (`client connection is closing`). | met by #419 | `TestAE48MCPSurvivesDeleteAndRecreate` (rapid state machine), `TestAE48MCPCallAfterDeleteAndRecreate` in `internal/mcp` |
 
 ## Derived template quota and garbage collection
 
