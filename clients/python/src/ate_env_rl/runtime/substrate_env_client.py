@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import concurrent.futures
 import logging
 import queue
 import threading
@@ -625,17 +626,22 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
     ) -> Iterator[str]:
         """Synchronously stream output chunks in real time."""
         self._check_open()
-        q: queue.Queue[tuple[str | None, Exception | None]] = queue.Queue()
+        q: queue.Queue[tuple[str | None, BaseException | None]] = queue.Queue()
 
         async def _pump():
             try:
                 async for item in self.stream_process_async(argv, cwd=cwd, env=env):
                     q.put((item, None))
                 q.put((None, None))
-            except Exception as e:
+            except BaseException as e:
                 q.put((None, e))
 
+        def _on_done(done: concurrent.futures.Future[Any]) -> None:
+            if done.cancelled():
+                q.put((None, concurrent.futures.CancelledError()))
+
         fut = self._get_loop_runner().submit(_pump())
+        fut.add_done_callback(_on_done)
         try:
             while True:
                 item, err = q.get()

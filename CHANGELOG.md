@@ -7,6 +7,26 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Added
 
+- `clients/python`: added snapshot and fork orchestration to the fleet SDK (`FL-80` to `FL-87`,
+  `FL-110`, Ref #13, Ref #69). `SandboxHandle.snapshot` and `snapshot_async` create snapshots
+  through `BackendDriver`, track `shared=False` snapshots for teardown, and merge
+  `FLEET_RUN_ID_LABEL` and `FLEET_OWNER_LABEL` when `FleetConfig.label_environments=True` (omitting
+  `FleetConfig.labels`, and omitting run labels when `shared=True` or `label_environments=False`).
+  `SandboxFleet` and `AsyncSandboxFleet` add `acquire(..., source_snapshot=...)` (plus
+  `acquire_batch(..., source_snapshot=...)`), `fork` and `fork_with_snapshot` (returning
+  `FleetForkResult`, recording the `fork` phase on `Observer`, reserving `max_running_per_pool`
+  slots atomically, and leaving `snapshot_id` caller-managed and copies without labels or TTL),
+  paginated `list_snapshots`, `delete_snapshot`, and `ensure_task_snapshot` (backed by
+  `FleetConfig.task_setup_snapshot` and `task_setup_snapshot_ttl_s`). Cold snapshot-seeded and
+  forked handles delete on `recycle`, while handles claimed from a snapshot-keyed warm pool return
+  to that pool. `teardown()` deletes run-owned snapshots with `force=False` after reaping
+  environments and warm pools, and `TeardownReport` gains `snapshot_delete_failures` (an unaliased
+  `dict`, included in `clean`). `LookaheadWarmer` and `set_pool_replicas`, `unwarm_image`,
+  `pool_size`, `acquired_count`, and `wait_pools_ready` support `SnapshotPoolKey` (`warm_image` and
+  `warm_images` reject it with `ValidationError`, and `LookaheadWarmer` async methods await
+  `AsyncSandboxFleet` on the caller's loop). Adds `reap_snapshots_by_label` and
+  `reap_snapshots_by_label_async` (requiring `snapshot_policy`), non-abstract `BackendDriver`
+  defaults, and `MockBackendDriver` snapshot and fork support.
 - `ate-env-api`: added opt-in server-side mid-stream resume for `StreamProcessOutput` behind
   `-stream-output-resume` (`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default; `RS-33` to `RS-36`,
   `RS-43`, `RS-44`, #375). When enabled, a resumable guest failure (`RS-C`, or guest EOF without
@@ -2088,6 +2108,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   as exited. Unreadable members of the target group still fail alive. Each restart of a sidecar and
   the shutdown took 5 s more there, and `TestRunSidecarRestartsAndStopsWithContext` failed (#320,
   #336).
+- `guest/filesystem`: confined file reads and writes reject symlinks that resolve outside the
+  configured workspace root with `PermissionDenied`. `os.Root` also rejects absolute symlinks even
+  when they point inside the root, and relative symlinks that leave and re-enter it. Processes
+  without `CAP_DAC_OVERRIDE` or `CAP_DAC_READ_SEARCH`, including root in default Substrate actors,
+  need read permission on traversed directories.
 - `ate-env-rl` (`SubstrateBackendDriver`): cancelling `_delete_unpooled_after_teardown` or
   `_delete_abandoned` with `torn_down=True` while awaiting TTL removal in two-loop mode now drops
   TTL renewal immediately via `remove_nowait` so an abandoned actor cannot keep renewing if no

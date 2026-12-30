@@ -50,8 +50,8 @@ from typing import Any
 TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "template.html")
 
 # The phase order of RunReport.summary(), see interfaces.md.
-PHASE_ORDER = ["preflight", "plan", "ensure_template", "warm_pool", "acquire", "process",
-               "recycle", "release", "teardown"]
+PHASE_ORDER = ["preflight", "plan", "ensure_template", "warm_pool", "acquire", "fork",
+               "process", "recycle", "release", "teardown"]
 
 MAX_TRACES = 200       # waterfalls embedded in the HTML
 MAX_SPANS_PER_TRACE = 400

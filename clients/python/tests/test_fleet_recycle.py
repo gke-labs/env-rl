@@ -24,7 +24,13 @@ from unittest.mock import AsyncMock, Mock
 import grpc
 import pytest
 
-from ate_env_rl import FleetConfig, SandboxFleet, SandboxHandle, observability
+from ate_env_rl import (
+    FleetConfig,
+    SandboxFleet,
+    SandboxHandle,
+    SnapshotPoolKey,
+    observability,
+)
 from ate_env_rl.async_fleet import AsyncSandboxFleet
 from ate_env_rl.backend import SubstrateBackendDriver
 from ate_env_rl.config import (
@@ -53,7 +59,7 @@ def fleet_api(request, fake_stack):
         config = FleetConfig(endpoint=client.endpoint, **options)
         if request.param == "async":
             async with AsyncSandboxFleet(config) as fleet:
-                yield fleet, lambda fn, *args: fn(*args)
+                yield fleet, lambda fn, *args, **kwargs: fn(*args, **kwargs)
         else:
             fleet = SandboxFleet(config)
             try:
@@ -154,6 +160,53 @@ async def test_fl10_release_skips_recycle_commands(fleet_api, fake_stack, lifecy
         await call(fleet.recycle, b)
         assert deletes == [a.sandbox_id, b.sandbox_id]
         assert not suspends and fakes.processes.start_calls == 0
+
+
+async def _snapshot_pool(fleet, call):
+    seed = await call(fleet.acquire, TASK)
+    snapshot = seed.snapshot_async if isinstance(fleet, AsyncSandboxFleet) else seed.snapshot
+    await call(snapshot, "recycle-base")
+    await call(fleet.release, seed)
+    return SnapshotPoolKey("recycle-base")
+
+
+async def test_fl11_cold_snapshot_and_fork_skip_commands(fleet_api, fake_stack):
+    _, fakes = fake_stack
+    fakes.environments.environment_store = True
+    async with fleet_api(recycle_reset="reset", recycle_verify="check") as (fleet, call):
+        key = await _snapshot_pool(fleet, call)
+        cold = await call(fleet.acquire, TASK, source_snapshot=key.source_snapshot)
+        child, = await call(fleet.fork, key.source_snapshot, 1)
+        with fleet.observer.run("none", backend="substrate") as report:
+            await call(fleet.recycle, [cold, child])
+        assert report.phases["release"][0] == 2 and "recycle" not in report.phases
+        assert fakes.processes.start_calls == 0
+        assert not fakes.environments.environments
+        assert fleet.pool_size(key) == fleet.pool_size(IMG) == 0
+
+
+@pytest.mark.parametrize("fail_verify", [False, True])
+async def test_fl11_fl12_fl13_warm_snapshot_recycle(fleet_api, fake_stack, fail_verify):
+    _, fakes = fake_stack
+    fakes.environments.environment_store = True
+    async with fleet_api(recycle_reset="reset", recycle_verify="check", max_reuses=2) as (fleet, call):
+        key = await _snapshot_pool(fleet, call)
+        await call(fleet.set_pool_replicas, key, 1)
+        first = await call(fleet.acquire, TASK, source_snapshot=key.source_snapshot)
+        assert first.claim_source == "warm_pool"
+        if fail_verify:
+            fakes.processes.next_procs.extend([FakeProc(exit_code=0), FakeProc(exit_code=1)])
+        await call(fleet.recycle, first)
+        assert [p.command[-1] for p in fakes.processes.procs.values()] == ["reset", "check"]
+        assert fleet.pool_size(IMG) == 0
+        if not fail_verify:
+            assert fleet.pool_size(key) == 1
+            again = await call(fleet.acquire, TASK, source_snapshot=key.source_snapshot)
+            assert again.sandbox_id == first.sandbox_id
+            await call(fleet.recycle, again)
+            assert fakes.processes.start_calls == 2
+        assert fleet.pool_size(key) == 0
+        assert not fakes.environments.environments
 
 
 async def test_fl11_recycle_runs_reset_then_verify(fleet_api, fake_stack, lifecycle_rpc_spy):

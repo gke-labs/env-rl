@@ -18,9 +18,9 @@ import copy
 import math
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import MISSING, asdict, dataclass, field, fields
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from google.protobuf import json_format
 
@@ -28,10 +28,14 @@ from ._gen.ateenv.v1alpha import env_pb2
 from .faults import DEFAULT_INFRA_FAULT_RATE_TARGET, validate_target_rate
 from .types import (
     EgressPolicy,
+    Task,
     _egress_policy_from_pb,
     _egress_policy_key,
     _egress_policy_to_pb,
 )
+
+if TYPE_CHECKING:
+    from .handle import SandboxHandle
 
 BackendType = Literal["substrate", "mock"]
 StrategyType = Literal["none", "naive", "sliding", "pipelined"]
@@ -116,6 +120,9 @@ _MAX_LABEL_VALUE_BYTES = 256
 # Minimum environment time to live in seconds (3x envstore.SweepInterval, 30 s,
 # in internal/envstore/envstore.go). Both constants must change together.
 MIN_TIME_TO_LIVE_S: float = 90.0
+# Minimum positive snapshot time to live in seconds (one microsecond, matching
+# client._snapshot_ttl_timedelta and timedelta precision).
+MIN_SNAPSHOT_TIME_TO_LIVE_S: float = 1e-6
 # Upper bound within Go's int64 nanosecond time.Duration range (math.MaxInt64 ns,
 # ~292 years), where ate-env-api's durationpb.Duration.AsDuration() saturates
 # and well within Python datetime.max.
@@ -180,20 +187,8 @@ def validate_label_value(name: str, value: Any) -> str:
     return value
 
 
-def validate_custom_fleet_labels(labels: Mapping[Any, Any], *, check_limits: bool) -> None:
-    """Validate ``FleetConfig.labels`` for reserved keys and (when opted in) server limits."""
-    for key in labels:
-        if key in _RESERVED_FLEET_LABELS:
-            raise ValidationError(
-                f"labels key {key!r} is reserved for fleet labeling and cannot be set explicitly"
-            )
-    if not check_limits:
-        return
-    if len(labels) > _MAX_CUSTOM_FLEET_LABELS:
-        raise ValidationError(
-            f"labels has {len(labels)} entries; at most {_MAX_CUSTOM_FLEET_LABELS} custom labels "
-            f"are allowed with label_environments=True (server cap {_MAX_SERVER_LABELS})"
-        )
+def _validate_label_entries(labels: Mapping[Any, Any]) -> None:
+    """Validate EM-4 label key and value types, encoding, and byte limits."""
     for key, value in labels.items():
         if not isinstance(key, str) or not key:
             raise ValidationError(f"label key must be a non-empty str, got {key!r}")
@@ -219,6 +214,32 @@ def validate_custom_fleet_labels(labels: Mapping[Any, Any], *, check_limits: boo
             raise ValidationError(
                 f"label {key!r} value is {len(val_bytes)} UTF-8 bytes; at most {_MAX_LABEL_VALUE_BYTES} bytes are allowed"
             )
+
+
+def _validate_server_labels(labels: Mapping[Any, Any]) -> None:
+    """Validate server label limits (EM-4: at most 32 entries, no reserved-key check)."""
+    if len(labels) > _MAX_SERVER_LABELS:
+        raise ValidationError(
+            f"labels has {len(labels)} entries; at most {_MAX_SERVER_LABELS} labels are allowed"
+        )
+    _validate_label_entries(labels)
+
+
+def validate_custom_fleet_labels(labels: Mapping[Any, Any], *, check_limits: bool) -> None:
+    """Validate ``FleetConfig.labels`` for reserved keys and (when opted in) server limits."""
+    for key in labels:
+        if key in _RESERVED_FLEET_LABELS:
+            raise ValidationError(
+                f"labels key {key!r} is reserved for fleet labeling and cannot be set explicitly"
+            )
+    if not check_limits:
+        return
+    if len(labels) > _MAX_CUSTOM_FLEET_LABELS:
+        raise ValidationError(
+            f"labels has {len(labels)} entries; at most {_MAX_CUSTOM_FLEET_LABELS} custom labels "
+            f"are allowed with label_environments=True (server cap {_MAX_SERVER_LABELS})"
+        )
+    _validate_label_entries(labels)
 
 
 def _normalize_auth_token_file_path(
@@ -515,6 +536,15 @@ class FleetConfig:
     ready_timeout_s: float = 180.0
     step_timeout_s: float = 120.0
     time_to_live_s: float | None = None
+    # Optional task-level setup hook called once per (task.id, task.image,
+    # task.template) by ensure_task_snapshot (FL-110). SandboxFleet calls a
+    # synchronous hook on the caller thread. AsyncSandboxFleet awaits an async
+    # hook or runs a synchronous hook in a worker thread.
+    task_setup_snapshot: Callable[[Task, SandboxHandle], Awaitable[None] | None] | None = None
+    # Default time_to_live (seconds) passed to handle.snapshot by
+    # ensure_task_snapshot when time_to_live is None (FL-110). Must be a finite
+    # number in [MIN_SNAPSHOT_TIME_TO_LIVE_S, MAX_TIME_TO_LIVE_S] when set.
+    task_setup_snapshot_ttl_s: float | None = None
     auth_token: SecretStr | None = None
     auth_token_file: str | None = None
 
@@ -760,6 +790,40 @@ class FleetConfig:
             self, "time_to_live_s", validate_time_to_live_s(self.time_to_live_s, allow_none=True)
         )
 
+        if self.task_setup_snapshot is not None and not callable(self.task_setup_snapshot):
+            raise ValidationError(
+                "task_setup_snapshot must be callable or None, "
+                f"got {type(self.task_setup_snapshot).__name__}"
+            )
+        snap_ttl = self.task_setup_snapshot_ttl_s
+        if snap_ttl is not None:
+            bounds = (
+                f"between {MIN_SNAPSHOT_TIME_TO_LIVE_S:g} and "
+                f"{MAX_TIME_TO_LIVE_S:g} seconds"
+            )
+            if isinstance(snap_ttl, bool) or not isinstance(snap_ttl, (int, float)):
+                raise ValidationError(
+                    f"task_setup_snapshot_ttl_s must be a finite number {bounds}, got {snap_ttl!r}"
+                )
+            try:
+                snap_ttl_f = float(snap_ttl)
+                snap_ttl_finite = math.isfinite(snap_ttl_f)
+            except OverflowError as err:
+                raise ValidationError(
+                    f"task_setup_snapshot_ttl_s must be a finite number {bounds} "
+                    f"(got {type(snap_ttl).__name__} outside float range)"
+                ) from err
+            if (
+                not snap_ttl_finite
+                or snap_ttl_f < MIN_SNAPSHOT_TIME_TO_LIVE_S
+                or snap_ttl_f > MAX_TIME_TO_LIVE_S
+            ):
+                raise ValidationError(
+                    f"task_setup_snapshot_ttl_s must be a finite number {bounds}, "
+                    f"got {snap_ttl_f!r}"
+                )
+            object.__setattr__(self, "task_setup_snapshot_ttl_s", snap_ttl_f)
+
         if self.auth_token is not None and self.auth_token_file is not None:
             raise ValidationError("Pass either auth_token or auth_token_file, not both")
 
@@ -783,6 +847,8 @@ class FleetConfig:
 
         Nested configs (``tracing``, ``observability``) become plain dicts,
         and ``egress_policy`` its protobuf JSON, which from_dict accepts.
+        ``task_setup_snapshot`` stays as the callable when set (or ``None``,
+        which stays JSON-serializable) so ``from_dict`` round-trips it.
         """
         res: dict[str, Any] = {}
         for f in fields(self):
