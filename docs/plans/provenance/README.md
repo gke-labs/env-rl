@@ -1,6 +1,6 @@
 # Plan: provenance of an environment
 
-Status: proposal against `main` at `518f5272`. The criteria are rows `PV-1` to `PV-21` of
+Status: proposal against `main` at `bf485b85`. The criteria are rows `PV-1` to `PV-22` of
 [acceptance-criteria.md](./acceptance-criteria.md). Issue: #307.
 
 ## Goal
@@ -24,11 +24,15 @@ the derived template name (`<base>-<digest:12>`), the base template's guest imag
 caller sees. Fork copies start with empty labels.
 
 Substrate persists immutable `Actor.source_tag` and `Tag.source_actor`, so `source_tag` survives a
-server restart without a store. However, `proto/ateenv/v1alpha/env.proto` instructs callers to
-delete the tag once every copy has suspended or been deleted, after which `Tag.source_actor` cannot
-be read. Substrate also keeps only the current egress policy. Substrate `v1.1.0` has `ListTags` and
-`ListActorTemplates`, but egress policies have no list RPC, so reading the policy during
-`ListEnvironments` costs one RPC per item, and a tag read fails once the caller deletes the tag.
+server restart without a store. However, the tag is later deleted, after which `Tag.source_actor`
+cannot be read. According to `proto/ateenv/v1alpha/env.proto`, with `--environment-store=configmaps`
+on, the server marks a new internal `fork-*` tag `SNAPSHOT_STATUS_DELETING` once all coalesced fork
+callers finish and deletes it after a 60 s grace window once every copy has durably suspended or
+been deleted. Named snapshots, pre-existing `source_snapshot` tags, and untracked `fork-*` tags stay
+until `DeleteSnapshot` or their deadline expires. Substrate also keeps only the current egress
+policy. Substrate `v1.1.0` has `ListTags` and `ListActorTemplates`, but egress policies have no list
+RPC, so reading the policy during `ListEnvironments` costs one RPC per item, and a tag read fails
+once the tag is deleted.
 
 ## Design
 
@@ -79,8 +83,12 @@ Add an optional read-only `Provenance` message on `Environment`:
   operator can register a base template again under the same name with a new guest image. The fork
   reads that record from the store informer (`Store.Get`). On an informer miss, a UID mismatch, or a
   same-UID informer entry with no `provenance` key, it calls `Store.Read` once for the fork, before
-  `acquireForkPrep`. The last case covers an informer entry that still shows only a TTL while the
-  API server already has provenance. `Store.Read` reads the API server with the existing `list` verb
+  both `suspendAndCreateNamedTag` (for a fork with `id` and `snapshot_id`, #382) and
+  `acquireForkPrep` (for a fork with `id` and no `snapshot_id`), and before writing the snapshot
+  deadline with `writeCreateSnapshotMetadata` when `snapshot_time_to_live` is positive (#389). A
+  failed read therefore returns `Unavailable` before the fork suspends the source or creates a tag.
+  The last case covers an informer entry that still shows only a TTL while the API server already
+  has provenance. `Store.Read` reads the API server with the existing `list` verb
   (`internal/envstore/envstore.go`), as `SetEnvironmentTimeToLive` already does on an informer miss
   or UID mismatch. `rootfs_image_digest` and `guest_image` are `""` only when the record used for
   the copy finds no matching provenance: no record, a record whose `uid` is not the source actor's
@@ -99,7 +107,9 @@ Add an optional read-only `Provenance` message on `Environment`:
   `envstore` ConfigMap, next to `uid`, `labels` and `expire_time`. `Store.object` rebuilds
   `ConfigMap.Data` from the record, so every write path (including `SetEnvironmentTimeToLive` and
   `deleteExpired`) carries the stored provenance through unchanged, whether or not
-  `--environment-provenance` is set on that replica.
+  `--environment-provenance` is set on that replica. When `writeObject` merges into a same-UID
+  record after `ExistsError`, PR 2 copies the incoming provenance onto `exists.Existing` when the
+  incoming record has provenance, and otherwise keeps the existing provenance.
 
 ### Digest stability
 
@@ -107,10 +117,14 @@ Add an optional read-only `Provenance` message on `Environment`:
 `Provenance` keep `v1:` digests identical for unchanged environments; incorporating a new field
 requires a new scheme prefix (`v2:`).
 
-The planned `CreateEnvironmentRequest.source_snapshot` and `ForkEnvironmentRequest.source_snapshot`
-(`docs/plans/ate-env-api/snapshots.md`, #202) are not covered by `PV-1` to `PV-21`. An environment
-created or forked from a snapshot would need its own rule for `rootfs_image_digest`, `guest_image`
-and lineage, to be specified when that plan lands.
+`CreateEnvironmentRequest.source_snapshot` and `ForkEnvironmentRequest.source_snapshot` are on
+`main` since #382 (`docs/plans/ate-env-api/snapshots.md`). PR 2 does not write provenance for a
+request with `source_snapshot` (`PV-22`). The server resolves the pre-existing snapshot with
+`resolveReadySnapshot`, stores that snapshot's name in `Actor.source_tag`, and, for a fork, reads no
+source actor and applies `s.DefaultEgressPolicy`. Such calls keep their existing behavior, including
+preserving the pre-existing snapshot tag on rollback. Provenance for these environments, including
+`rootfs_image_digest`, `guest_image` and lineage, is deferred to a follow-up. A later fork with `id`
+from such an environment follows `PV-7` for a source with no matching provenance.
 
 ### Storage and feature gate
 
@@ -124,28 +138,31 @@ refuses to start when the flag is set and `--environment-store` is empty. "Prove
 (`docs/plans/ate-env-api/acceptance-criteria.md`: no store object for an environment with no labels
 and no time to live) and its tests `TestNoTimeToLiveMakesNoKubernetesCall` and
 `TestNoLabelsMakesNoKubernetesCall` intact by default. With provenance on, `EM-3` does not apply:
-every `CreateEnvironment` writes one store object, and every `ForkEnvironment` writes one store
-object per copy (up to 64). A create with `rootfs_image` omitted makes one additional
-`GetActorTemplate` call to read the base template; a create with `rootfs_image` set reuses the
-derived template that `ensureImageTemplate` already resolved and makes no additional call (that
-resolution itself makes 2 to 3 `GetActorTemplate` calls on a cache miss or race, and more during a
-recreate or `delete_time` wait, `TG-8`, #355). With provenance on, `DeleteEnvironment` also deletes
-the environment's store object, and `SweepOrphans` lists store objects every 30 s. PR 2 states this
-exception in `docs/plans/ate-env-api/acceptance-criteria.md` and `environment-metadata.md`, and
-updates the `--environment-store` help text (`cmd/ate-env-api/main.go`).
+every `CreateEnvironment` without `source_snapshot` writes one store object, and every
+`ForkEnvironment` without `source_snapshot` writes one store object per copy (up to 64). Requests
+with `source_snapshot` are excepted by `PV-22`. A create with `rootfs_image` omitted makes one
+additional `GetActorTemplate` call to read the base template; a create with `rootfs_image` set
+reuses the derived template that `ensureImageTemplate` already resolved and makes no additional call
+(that resolution itself makes 2 to 3 `GetActorTemplate` calls on a cache miss or race, and more
+during a recreate or `delete_time` wait, `TG-8`, #355). With provenance on, `DeleteEnvironment` also
+deletes the environment's store object, and `SweepOrphans` lists store objects every 30 s. PR 2
+states this exception in `docs/plans/ate-env-api/acceptance-criteria.md` and
+`environment-metadata.md`, and updates the `--environment-store` help text
+(`cmd/ate-env-api/main.go`).
 
 - **Provenance on:** `GetServerInfoResponse.features` lists `"provenance"`. `CreateEnvironment`,
   `ForkEnvironment`, and `SetEnvironmentTimeToLive` return the written provenance directly without
-  waiting for the informer. `GetEnvironment` and `ListEnvironments` read provenance from the store
-  informer (`withMetadata`, and `attachRecord` on the `label_selector` path of `ListEnvironments`),
-  adding zero Substrate control-plane RPCs and zero router calls. On `GetEnvironment` and
-  `ListEnvironments`, during informer lag, on UID mismatch after ID reuse, or for environments
-  created before provenance was on, `Environment.provenance` is unset (`nil`). A matching record
-  with no `provenance` key returns `Environment.provenance` unset (`nil`) on `GetEnvironment`,
-  `ListEnvironments`, and `SetEnvironmentTimeToLive`, not an empty `Provenance`. On partial failure
-  during `ForkEnvironment`, the rollback of `AE-13` and `AE-19` removes the copy actors that the
-  failed call owns, with their store records, and `forkPrep.release` deletes the fork tag only when
-  the last holder leaves and no copy needs it.
+  waiting for the informer, except for environments without provenance under `PV-22`.
+  `GetEnvironment` and `ListEnvironments` read provenance from the store informer (`withMetadata`,
+  and `attachRecord` on the `label_selector` path of `ListEnvironments`), adding zero Substrate
+  control-plane RPCs and zero router calls. On `GetEnvironment` and `ListEnvironments`, during
+  informer lag, on UID mismatch after ID reuse, or for environments created before provenance was
+  on, `Environment.provenance` is unset (`nil`). A matching record with no `provenance` key returns
+  `Environment.provenance` unset (`nil`) on `GetEnvironment`, `ListEnvironments`, and
+  `SetEnvironmentTimeToLive`, not an empty `Provenance`. On partial failure during
+  `ForkEnvironment`, the rollback of `AE-13` and `AE-19` removes the copy actors that the failed
+  call owns, with their store records, and `forkPrep.release` deletes the fork tag only when the
+  last holder leaves and no copy needs it.
 - **Failures on create:** with `rootfs_image == ""`, the provenance `GetActorTemplate` of the base
   template runs after `CreateActor`, because `CreateActor` has already failed for a missing
   template. If that read fails, or the provenance store write fails, the create rolls back like
@@ -169,7 +186,16 @@ updates the `--environment-store` help text (`cmd/ate-env-api/main.go`).
   and no copy needs it, so a coalesced sibling that succeeded keeps its actors, their records, and
   the shared tag, whose deletion would make that sibling's suspended copies unrecoverable. A store
   record left behind after its actor is deleted is a leaked ConfigMap that `SweepOrphans` removes;
-  it alone does not keep the fork tag.
+  it alone does not keep the fork tag. For a fork with `id` and `snapshot_id`, `prep` is nil and
+  `ownsTag` is true. After `undoForkCopies` successfully deletes the copies this call owns, the
+  rollback calls `deleteTagWithPrecondition` for the named tag and, when the tag deletion succeeds
+  and `wroteTagRecord` is true, `removeSnapshotObjectForUID` to remove its deadline record
+  (`internal/apiservice/fork.go`). This applies to a failed provenance write as well. A leaked
+  provenance ConfigMap alone does not keep the named tag. For a coalesced fork, `forkPrep.release`
+  is called with `recordTag=false` on failure and with `recordTag=true` only after all provenance
+  writes succeed (#385). An egress policy write failure keeps the `AE-19` error mapping and names
+  the copy: `ate.ErrAlreadyExists` maps to `AlreadyExists`, and other errors map through
+  `toGRPCError`. Bare `toGRPCError(err)` applies only to failures other than egress policy writes.
 - **Provenance off on an existing record:** with `--environment-store=configmaps` and
   `--environment-provenance` unset, an environment whose ConfigMap carries provenance still returns
   `Environment.provenance` unset, and later writes keep the stored provenance (see Storage key).
