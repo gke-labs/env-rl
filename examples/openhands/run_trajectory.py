@@ -59,6 +59,7 @@ import argparse
 import json
 import os
 import shlex
+import ssl
 import sys
 import time
 import urllib.error
@@ -66,6 +67,7 @@ import urllib.request
 from pathlib import Path
 
 from _common import attach
+from ate_env_rl import tls_context_from_env
 
 LAYER_PYTHON = "/opt/oh/python/bin/python3"
 TOOL_RUNNER = "/tmp/oh_tool.py"
@@ -89,7 +91,9 @@ class ToolRunner:
         req = urllib.request.Request(self.url + path, data=data, headers={
             "Content-Type": "application/json", "X-Session-API-Key": self.key,
             **self.workspace.proxy_headers()})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # None over http://; else the SUBSTRATE_ENV_TLS_* settings, as the workspace uses.
+        context = tls_context_from_env(self.url)
+        with urllib.request.urlopen(req, timeout=timeout, context=context) as resp:
             return json.loads(resp.read())
 
     def start(self) -> None:
@@ -109,8 +113,12 @@ class ToolRunner:
             except urllib.error.HTTPError as exc:
                 if exc.code == 401:
                     raise RuntimeError("oh_tool.py refused the session key") from None
-            except OSError:
-                pass
+            except OSError as exc:
+                # urllib wraps an error of the handshake in URLError. An EOF is a dropped
+                # connection (a port-forward that restarts); waiting fixes no other TLS error.
+                cause = getattr(exc, "reason", None) if isinstance(exc, urllib.error.URLError) else exc
+                if isinstance(cause, ssl.SSLError) and not isinstance(cause, ssl.SSLEOFError):
+                    raise ConnectionError(f"TLS to ate-env-api at {self.url} failed: {cause}") from exc
             if time.monotonic() > deadline:
                 raise RuntimeError(f"oh_tool.py did not answer; see /tmp/oh_tool_{TOOL_PORT}.log in the environment")
             time.sleep(1)
