@@ -153,7 +153,7 @@ the reason names the files. A merge is a later step (open question 9).
 | `depends_on` with `service_started`, `service_healthy`, `service_completed_successfully` | The start order (`HC-F`).                                                                             |
 | `healthcheck`                                                                            | Run by the service's guest (`HC-F`). `disable: true` removes it.                                      |
 | Service names, `hostname`, `networks.<n>.aliases`                                        | Names that resolve to `127.0.0.1` in each container (`HC-D`).                                         |
-| One network, or more networks that each hold all services                                | One shared namespace. `internal: true` on all of them means no egress (`HC-G`).                       |
+| One network, or more networks that each hold all services                                | One shared namespace. `internal: true` on all of them sends a deny-all egress policy (`HC-G`).        |
 | `network_mode: service:<name>`                                                           | No effect: the namespace is shared already.                                                           |
 | `ports`, `expose`                                                                        | Not published. The provider uses them to find a port that two services declare, and refuses the task. |
 | Named volumes, also shared by services                                                   | A `durableDir` volume, mounted in each service that names it.                                         |
@@ -247,22 +247,51 @@ start time of its services. A snapshot with healthy services is a later step (op
 
 ### Templates and the API (HC-G)
 
-`CreateEnvironmentRequest` gets a repeated `services` field. Each entry has a name, an image by
-digest, a command, an environment, a working directory, a user, limits, capabilities and volume
-mounts. `rootfs_image` stays the image of `main`. A request without `services` behaves as today.
+`CreateEnvironmentRequest` gets a repeated `services` field. Each entry has the Compose name, the
+aliases, an image by digest, limits, capabilities and volume mounts. `rootfs_image` stays the image
+of `main`. A request without `services` behaves as today.
 
-- `ate-env-api` derives one template for the set. The template name ends in a hash of the base
-  template and the ordered service entries. Two tasks with the same set share a template and a
-  golden snapshot.
-- These templates are derived templates for the quota and the sweep of
-  [template-gc.md](../ate-env-api/template-gc.md) (`TG-A`).
+The command, the environment, the working directory, the user and the health check of a service are
+not in the entry. They go to the service guest with `StartService` (`HC-E`), for three reasons:
+
+- Substrate `v1.1.0` has no environment per actor. `env` is a field of the template's containers
+  only, with at most 32 variables.
+- A value in a template is stored there for each reader of the template, and it can be a secret.
+- Tasks that differ in these values only share one template and one golden snapshot.
+
+- `ate-env-api` derives one template for the set. The name is `<base>-<12 hex>`, the shape and the
+  length of the derived names of today, thus the limit of 63 characters does not change. The 12
+  digits are the start of a SHA-256 over the image of `main` and the ordered service entries. Two
+  tasks with the same set share a template and a golden snapshot.
+- A Compose service name is not always a valid container name. Substrate accepts a DNS-1123 label of
+  at most 63 characters, and `my_db`, `Redis` and `web.app` are valid in Compose. The container of a
+  service is thus `svc-<n>`, with `n` from the order of the entries. The Compose name stays in the
+  hosts file, the service calls, the record and each error.
+- The container of `main` is the first container of the base template (`guest` in the manifest of
+  `ate-env`). A base template can have more containers, and the derived template keeps them. The
+  server refuses a set when a `svc-<n>` name is in the base template, or when the base containers
+  and the services are more than 10 together.
+- These templates must count as derived templates for the quota and the sweep of
+  [template-gc.md](../ate-env-api/template-gc.md). The rule of `TG-A` does not match them today:
+  `DerivedTemplateBase` (`internal/ate/imagetemplate.go`) compares the suffix with the digest of the
+  first container's image. Pull request 3 extends that one function. When a template has service
+  containers, it computes the hash from the containers of the template and compares it. A service
+  container is one whose command starts the guest in service mode, thus the extra containers of a
+  base template do not count. The quota, the sweep and `internal/reporter` call this function.
+  `derivedTemplateMatchesName` (`internal/apiservice/templaterecover.go`) has its own copy of the
+  comparison and changes with it. Pull request 3 also updates the text of `TG-A`.
 - `GetServerInfo` lists the feature `compose_services`. The provider refuses a Compose task on a
   server without it.
-- The egress policy is one policy for the actor. `internal: true` on all networks gives no policy,
-  thus no egress. A task that gives the network to a sidecar and not to `main` is refused: `main`
-  can reach what the sidecar can.
-- `ensure` and `warm` (`EnsureImageTemplate`, `WarmImage`) accept the same service set, thus the
-  warm step of `HB-23` covers Compose tasks.
+- The egress policy is one policy for the actor. For `internal: true` on all networks the create
+  sends an `EgressPolicy` with no rules, as `HB-32` does for `no-network`. An absent policy is not
+  the same: the server then writes its default policy (`--default-egress-policy-file`, `HB-37`),
+  which can allow egress. In all other cases the policy of the trial applies (`HB-32` to `HB-39`). A
+  task that gives the network to a sidecar and not to `main` is refused: `main` can reach what the
+  sidecar can.
+- `EnsureImageTemplate`, `GetImageStatus` and `WarmImage` accept the same service set, thus the warm
+  step of `HB-23` covers Compose tasks. `GetImageStatus` is necessary because `PreflightWarmer`
+  polls it for the golden snapshot. The methods of both clients and the pairs of `PreflightWarmer`
+  get the service set too.
 
 ### Builds without a Docker daemon (HC-H)
 
@@ -279,8 +308,11 @@ the registry, because the template sets the command of each container.
 
 ### What the provider declares (HC-I)
 
-`capabilities()` reports `docker_compose` as true when the server lists `compose_services`. `exec`,
-upload, download and the verifier use `main`.
+`capabilities` reports `docker_compose` as true when the task directory has a `docker-compose.yaml`.
+Harbor reads `capabilities` in the base constructor and in the trial before `start`, thus the value
+must come from local state and not from the server. `start` then refuses the task, before a build
+and before the create, when the server does not list `compose_services`. `exec`, upload, download
+and the verifier use `main`.
 
 Harbor requires more from a provider that reports `docker_compose` (`EnvironmentCapabilities` in
 Harbor `0.25.0`). The trial runs collect hooks in a sidecar, downloads artifacts from a sidecar, and
