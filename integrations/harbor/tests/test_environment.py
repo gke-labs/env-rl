@@ -795,12 +795,6 @@ async def test_token_kwarg_warns_once_without_the_value(fake, make_env, caplog, 
     assert "s3cret-token" not in caplog.text
 
 
-async def test_attach_names_the_cli_command(fake, make_env):
-    env = make_env()
-    with pytest.raises(RuntimeError, match=f"ate-env {env.env_id} shell --api .* '<command>'"):
-        await env.attach()
-
-
 def test_definition_validation(fake, make_env, task_dir, tmp_path):
     compose_dir = tmp_path / "compose" / "environment"
     compose_dir.mkdir(parents=True)
@@ -1424,6 +1418,24 @@ async def test_hb49_guest_fs_internal_stays_rpc_error_while_transport_internal_m
             InvalidArgumentError,
         ),
         (
+            "upload_file",
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "expected_sha256 must be 64 lowercase hexadecimal characters",
+            InvalidArgumentError,
+        ),
+        (
+            "upload_file",
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "cannot overwrite sandbox root directory",
+            InvalidArgumentError,
+        ),
+        (
+            "upload_file",
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "target path is a directory",
+            InvalidArgumentError,
+        ),
+        (
             "download_file",
             grpc.StatusCode.INVALID_ARGUMENT,
             "invalid environment id",
@@ -1717,7 +1729,8 @@ class _ProbeStubEnv:
         self.info_delay = info_delay
         self.info_calls = 0
 
-    async def shell(self, command, *, cwd="", env=None, timeout=None):
+    async def shell(self, command, *, cwd="", env=None, timeout=None, wait_for_output_eof=False):
+        del wait_for_output_eof
         if self.shell_exc is not None:
             raise self.shell_exc
         return ShellResult(stdout="", stderr="", exit_code=0, timed_out=False)
@@ -2174,7 +2187,8 @@ class _StubEnv:
         self.op_to_outcome = op_to_outcome
         self.calls: list[str] = []
 
-    async def shell(self, command, *, cwd="", env=None, timeout=None):
+    async def shell(self, command, *, cwd="", env=None, timeout=None, wait_for_output_eof=False):
+        del wait_for_output_eof
         self.calls.append(command)
         return self.op_to_outcome("shell", command)
 

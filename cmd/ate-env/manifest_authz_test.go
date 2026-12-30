@@ -24,7 +24,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agent-substrate/env/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/apiservice"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -386,7 +386,7 @@ bindings:
 			"--worker-image=example.com/worker@sha256:bbbb",
 			"--api-authz-policy-file=" + write("root-bad.yaml", "bindings: []\n"),
 		}
-		root := newRootCommand(rootArgs)
+		root := newRootCommand(rootArgs, nil)
 		var stdout bytes.Buffer
 		root.SetOut(&stdout)
 		root.SetErr(io.Discard)

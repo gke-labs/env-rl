@@ -31,7 +31,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
 )
 
 // Stat summarizes one kind of event.
@@ -261,6 +261,7 @@ type HardwareCostSummary struct {
 	SandboxPodCPUMaxMCores                float64 `json:"sandbox_pod_cpu_max_mcores,omitempty"`
 	SandboxPodWSSP50MiB                   float64 `json:"sandbox_pod_wss_p50_mib,omitempty"`
 	SandboxPodWSSMaxMiB                   float64 `json:"sandbox_pod_wss_max_mib,omitempty"`
+	sandboxPodWSSP95MiB                   float64
 	WorkerNodeHoursPerTask                float64 `json:"worker_node_hours_per_task,omitempty"`
 	SystemNodeHoursPerTask                float64 `json:"system_node_hours_per_task,omitempty"`
 	AcceleratorHoursPerTask               float64 `json:"accelerator_hours_per_task,omitempty"`
@@ -320,8 +321,9 @@ type Report struct {
 	// Reps is how many runs the report pools, the run events it saw: one for
 	// a file, the reps of an arm under report -arm (see Pool). Runs lists
 	// their run ids in order.
-	Reps                 int                  `json:"reps,omitempty"`
-	Runs                 []string             `json:"runs,omitempty"`
+	Reps                 int      `json:"reps,omitempty"`
+	Runs                 []string `json:"runs,omitempty"`
+	distinctEventRunIDs  map[string]struct{}
 	RunMS                float64              `json:"run_ms,omitempty"`
 	Tasks                int                  `json:"tasks"`
 	Failed               int                  `json:"failed"`
@@ -409,6 +411,8 @@ type Report struct {
 	CreateCacheMisses   int  `json:"create_cache_misses,omitempty"`
 	inferredCacheHits   int
 	inferredCacheMisses int
+	snapshotWakes       int
+	nonSnapshotWakes    int
 	stepActiveCounts    map[int]int
 	stepCreatedCounts   map[int]int
 	stepReusedCounts    map[int]int
@@ -721,8 +725,14 @@ func (b *Builder) ensureJob(job string) *jobAccum {
 
 // Add folds one event into the Builder.
 func (b *Builder) Add(e Event) {
-	if b.rep.RunID == "" {
-		b.rep.RunID = e.RunID
+	if e.RunID != "" {
+		if b.rep.RunID == "" {
+			b.rep.RunID = e.RunID
+		}
+		if b.rep.distinctEventRunIDs == nil {
+			b.rep.distinctEventRunIDs = map[string]struct{}{}
+		}
+		b.rep.distinctEventRunIDs[e.RunID] = struct{}{}
 	}
 	if e.Phase == "trace" || (e.Tags != nil && e.Tags["mode"] == "trace") {
 		b.rep.HasTraceEvents = true
@@ -753,6 +763,9 @@ func (b *Builder) Add(e Event) {
 				case EventCreate, EventTTFI, EventWake, EventFork:
 					b.markEnvState(e.Env, e.Step, "active")
 				case EventSuspend:
+					// EventSnapshotCreate stays out of paused state so a
+					// leader's transient suspend before Steps does not inflate
+					// parked-fleet counts or flip lifecycle_policy.mode.
 					b.markEnvState(e.Env, e.Step, "paused")
 				case EventDelete:
 					b.markEnvState(e.Env, e.Step, "deleted")
@@ -1119,9 +1132,14 @@ func (b *Builder) Add(e Event) {
 			st.ReleaseOverlapMS = e.ReleaseOverlapMS
 		}
 	case EventWake:
+		if e.Phase == PhaseSnapshotWake {
+			b.rep.snapshotWakes++
+		} else {
+			b.rep.nonSnapshotWakes++
+		}
 		if e.OK {
 			b.wakes[e.Step] = append(b.wakes[e.Step], e.DurMS)
-			if e.Step > 0 {
+			if e.Step > 0 && e.Phase != PhaseSnapshotWake {
 				b.stepReused[e.Step]++
 			}
 		}
@@ -1668,7 +1686,11 @@ func inferLifecyclePolicy(rep *Report, existing *schema.SandboxLifecyclePolicy) 
 			pol.PrewarmAtStart = true
 		}
 		hasWarming := pm != "ephemeral" || rep.Reused > 0 || rep.StandingPoolSize > 0 || rep.PausedSandboxes > 0 || pol.IdleAutoParkEnabled
-		if st, ok := rep.StatFor(EventWake, ""); ok && st.Count > 0 {
+		// ApplyMetricsPrimaryWithTraceFallback can replace EventWake with a
+		// Prometheus stat (Source: "prom"), so check nonSnapshotWakes whenever
+		// the event stream recorded snapshot wakes instead of comparing
+		// st.Count against snapshotWakes.
+		if st, ok := rep.StatFor(EventWake, ""); ok && st.Count > 0 && (rep.snapshotWakes == 0 || rep.nonSnapshotWakes > 0) {
 			hasWarming = true
 			if pol.PerStepWarming == "" || pol.PerStepWarming == "none" {
 				pol.PerStepWarming = "wake_on_demand"
@@ -2457,16 +2479,17 @@ func (rep *Report) AttachClusterTelemetry(sys *schema.SystemDescription, meas *s
 		hc.ContainerRestarts = int(math.Max(ss["container_restarts"].P50, ss["container_restarts"].Max))
 
 		if wss, ok := ss["sandbox_pod_wss_mib"]; ok && wss.P50 > 0 {
+			p95 := wss.P90
+			if wss.P95 > 0 {
+				p95 = wss.P95
+			} else if p95 == 0 {
+				p95 = wss.Max
+			}
+			hc.sandboxPodWSSP95MiB = round2(p95)
 			for i := range rep.Stats {
 				if rep.Stats[i].Event == EventSuspend && rep.Stats[i].SizeMBP50 == 0 && rep.Stats[i].Count > 0 {
 					rep.Stats[i].SizeMBP50 = round2(wss.P50)
-					p95 := wss.P90
-					if wss.P95 > 0 {
-						p95 = wss.P95
-					} else if p95 == 0 {
-						p95 = wss.Max
-					}
-					rep.Stats[i].SizeMBP95 = round2(p95)
+					rep.Stats[i].SizeMBP95 = hc.sandboxPodWSSP95MiB
 					rep.Stats[i].SizeMBMax = round2(wss.Max)
 					if rep.Stats[i].P50MS > 0 {
 						rep.Stats[i].CheckpointMBS = round2(rep.Stats[i].SizeMBP50 / (rep.Stats[i].P50MS / 1000.0))
@@ -3136,6 +3159,11 @@ func (rep *Report) WriteText(w io.Writer) {
 		fmt.Fprintf(w, "labels: %s\n", labelLine(rep.Labels))
 	}
 	writeFaultClassificationHeaderText(w, rep.FaultClassification)
+	if rep.Labels["snapshot_after_setup"] == "true" {
+		fmt.Fprintf(w, "snapshots: seeded_creates=%d unseeded_creates=%d\n",
+			rep.AcquisitionSources[string(schema.SourceSnapshotResume)],
+			rep.AcquisitionSources[string(schema.SourceColdCreate)])
+	}
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "event\tname\tcount\tfailed\tretried\tp50_ms\tp95_ms\tmax_ms")
@@ -3260,6 +3288,11 @@ func (rep *Report) WriteMarkdown(w io.Writer) {
 		fmt.Fprintf(w, "- **Infra Fault Rate**: %.2f%% (%d/%d rollouts; target `<%.1f%%`: **%s**; tier1=%d, tier3=%d, tier2_policy=%d, recovered=%d)\n",
 			fc.InfraFaultRate*100.0, fc.InfraDropped, fc.AllRollouts, fc.TargetRate*100.0, FaultTargetStatus(fc),
 			fc.Tier1Dropped, fc.Tier3Dropped, fc.Tier2Policy, fc.RecoveredRetries)
+	}
+	if rep.Labels["snapshot_after_setup"] == "true" {
+		fmt.Fprintf(w, "- **Snapshot Seeding**: %d seeded, %d unseeded creates\n",
+			rep.AcquisitionSources[string(schema.SourceSnapshotResume)],
+			rep.AcquisitionSources[string(schema.SourceColdCreate)])
 	}
 	fmt.Fprintf(w, "- **Wall Time**: %.1f ms (%.2f tasks/min)\n\n",
 		rep.RunMS, rep.ThroughputTasksPerMin())

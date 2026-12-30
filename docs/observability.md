@@ -90,9 +90,10 @@ ate_env_fleet.run                                          ate-env-fleet
 A Go client's spans take the place of the `ate_env_client.*` ones, named
 `<TraceServiceName>.<operation>` (`create_environment`, `get_environment`,
 `list_environments`, `suspend_environment`, `delete_environment`,
-`set_environment_time_to_live`, `fork_environment`, `set_environment_egress_policy`,
+`set_environment_time_to_live`, `fork_environment`, `create_snapshot`, `get_snapshot`,
+`list_snapshots`, `delete_snapshot`, `set_snapshot_time_to_live`, `set_environment_egress_policy`,
 `get_environment_egress_policy`, `check_environment_egress`, `probe_environment`, `get_server_info`, `get_image_status`,
-`ensure_image_template`, `list_placement_domains`, `warm_image`, `check_image_pull`, `start_process`, `exec`, `read_file`, `write_file`), as children
+`ensure_image_template`, `list_placement_domains`, `warm_image`, `check_image_pull`, `mint_port_capability`, `start_process`, `exec`, `attach` (Go-only), `read_file`, `write_file`), as children
 of whatever span the caller's context carries.
 
 The swebench loader writes each event when its operation finishes (the
@@ -127,7 +128,11 @@ carry the same keys for the environment or template each call targets, as
 ateapi's spans of its actor RPCs do: `ate.atespace` and `ate.actor.name` on the
 environment and guest calls, with `ate.actor.uid`, `ate.actor.version`,
 `ate.template.name` and `ate.template.atespace` once `CreateEnvironment`,
-`GetEnvironment`, or `ProbeEnvironment` has the actor; `ate.atespace` on `ListEnvironments`; and
+`GetEnvironment`, `ProbeEnvironment`, or `CreateSnapshot` has the actor (for `CreateEnvironment`
+with `source_snapshot`, `ate.template.*` is stamped only after the snapshot resolves);
+`ate.atespace` on `ListEnvironments`, `GetSnapshot`, `ListSnapshots`, `DeleteSnapshot`, and `SetSnapshotTimeToLive`;
+`ate.atespace` (plus `ate.template.name` and `ate.template.atespace` once resolved, with no
+`ate.actor.name`) on `ForkEnvironment` with `source_snapshot`; and
 `ate.atespace`, `ate.template.name` and `ate.template.atespace` on the image,
 warm, and `CheckImagePull` calls (naming the derived template on image and warm
 calls once it is known), and on a `ListPlacementDomains` that names a template
@@ -141,7 +146,7 @@ message (otelgrpc), which can hold caller-supplied text such as an
 `ate_env.command.executable`, `ate_env.first_command`, `ate_env.exit_code`,
 `ate_env.timed_out`, `ate_env.file.path`, `ate_env.file.size`,
 `ate_env.output_resumes`, the reopens of a broken output stream, on Go's
-`exec` span, Python's `shell` span and the `exec` span of
+`exec` and `attach` spans, Python's `shell` span and the `exec` span of
 `SandboxHandle.exec`, and on failing classified Python spans
 `ate_env.fault.tier`, `ate_env.fault.category`, and tier 1 or tier 3 structured
 `ate_env.fault.detail`, omitted on tier 2). The loader's spans carry its own
@@ -171,7 +176,7 @@ message (otelgrpc), which can hold caller-supplied text such as an
   `ate_env_client_{ready_to_first_command,ttfi,grade,read_file,write_file}_seconds`
   (`source="direct"`) and their `{max,min}` gauges. `Env.Run` and `Env.Shell`
   observe `ate_env_client_exec_seconds` (a non-zero exit code counts as
-  `status="ok"`); `Env.StartProcess` and `Process.Wait` do not. `ttfi` runs
+  `status="ok"`); `Env.StartProcess`, `Process.Wait` and `Process.Attach` do not. `ttfi` runs
   from `Create` or `Fork` to the `Env`'s first command; `Run` with
   `ShellRequest.Phase` `"grade"` also observes `grade`.
 
@@ -278,13 +283,14 @@ NeMo Gym rollout benchmark (`integrations/nemo-gym/benchmarks/rollout_bench.py`,
 | `preflight_template` | `PreflightWarmer` (the Go loader's event): ensuring an image's derived template, which starts its golden bake |
 | `preflight_golden` | `PreflightWarmer`: from an image's template being ensured to its golden snapshot settling (ready, none, failed, or given up) |
 | `preflight_probe` | `PreflightWarmer`: one probe environment, from its create to the node read back |
-| `warm_pool` | bringing an image's warm pool to its size |
+| `warm_pool` | bringing an image or snapshot warm pool to its size |
 | `acquire` | getting a ready environment for a task (create, or claim from the pool) |
+| `fork` | forking a live handle or snapshot into registered fleet handles (`fleet.fork`, `fleet.fork_with_snapshot`) |
 | `process` | the caller's work on one task (`process_fn`) |
 | `recycle` | returning an environment to the warm pool |
 | `release` | giving an environment back (delete) |
 | `reap` | kept in the table order for agent-sandbox-rl parity; the fleet records its sweep as the `ate_env_client.reap` span inside `teardown` |
-| `teardown` | the end-of-run sweep of every environment the run created |
+| `teardown` | the end-of-run sweep of every environment and run-owned snapshot the run created |
 | `suspend`, `wake` | GRPO example only: parking the fleet between steps and the first call after |
 | `run` | the whole run (`ate_env_fleet.run`, `ate_env_fleet_run_latency_seconds`) |
 
@@ -304,6 +310,28 @@ builds on the same telemetry rather than a second copy of it:
   or `$ARTIFACT_DIR/trace.jsonl`; `swebench-loader convert-trace` turns them into a replayable schedule and trajectories.
   `ENV_BENCH_MODE=measure` writes no per-call lines. An explicit
   `enable_tracing` exports spans over OTLP in either mode.
+- Setting `ENV_BENCH_METRICS_SUMMARY_PATH` (file path or directory) exports
+  process-lifetime per-family `DDSketch` latency digests (`alpha=0.01`,
+  approximate quantiles within 1% relative error, zero extra Prometheus series)
+  from `Observer.run` in `ENV_BENCH_MODE=measure` and from
+  `benchmarking/swebench/run_fleet_bench.py` (which resets in-memory metrics at
+  run start and records client ops/subphases whenever
+  `ENV_BENCH_METRICS_SUMMARY_PATH` is configured, even outside
+  `ENV_BENCH_MODE=measure`, while `Observer.run` and direct `Env`/`Client`
+  recording stay gated on `ENV_BENCH_MODE=measure` or `enable_client_metrics()`).
+  Directory targets write `metrics-summary-<worker_id>.json` when a non-empty
+  worker ID is passed via `set_bench_context(worker=...)`, `write_metrics_summary(worker_id=...)`,
+  or `run_fleet_bench.py --worker` (`get_bench_context()` does not read
+  `ENV_BENCH_WORKER`; without a worker ID it writes `metrics-summary.json`).
+  `bench report` and `bench run` merge either a single `metrics-summary.json` or
+  worker files (`metrics-summary-*.json` and `metrics_summaries/*.json`,
+  rejecting mixed merged+worker layouts including `metrics_summaries/metrics-summary.json`
+  beside worker files, duplicate non-empty `worker_id`, mismatched non-empty
+  `run_id` across files, events, or `measurements.json`, and multi-run reports;
+  note `bench spinup`/`spindown`/`measure` default `-run-id` to `"rlb"`). They
+  upgrade matching families from bucket-interpolated `source: prom` quantiles to
+  `source: client_sketch` whenever sketches are complete and cover at least the
+  existing `prom` count.
 
 The two reports answer different questions. `bench report` is the
 benchmark-of-record: steady-state windows, percentiles and A/B comparisons

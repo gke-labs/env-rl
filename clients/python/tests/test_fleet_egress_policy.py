@@ -36,7 +36,7 @@ from ate_env_rl.async_fleet import AsyncSandboxFleet
 from ate_env_rl.backend.mock import MockBackendDriver
 from ate_env_rl.client import Client
 from ate_env_rl.config import ValidationError
-from ate_env_rl.errors import InvalidArgumentError, NotFoundError, SandboxStartError
+from ate_env_rl.errors import InvalidArgumentError, SandboxStartError
 from ate_env_rl.runtime.mock import MockRuntimeHook
 from ate_env_rl.runtime.substrate_env_client import SubstrateEnvClientRuntime
 from ate_env_rl.types import (
@@ -251,8 +251,7 @@ async def test_fl30_handle_sets_and_gets_egress_policy(fake_stack):
     await client.create("other")
     h = _handle("dev1", SubstrateEnvClientRuntime("dev1", endpoint=client.endpoint))
     try:
-        with pytest.raises(NotFoundError):
-            await asyncio.to_thread(h.get_egress_policy)
+        assert await asyncio.to_thread(h.get_egress_policy) == EgressPolicy()
 
         assert (await asyncio.to_thread(h.set_egress_policy, PYPI)).policy == PYPI_STORED
         assert await asyncio.to_thread(h.get_egress_policy) == PYPI_STORED
@@ -280,8 +279,7 @@ async def test_fl30_handle_async_egress_policy(fake_stack):
     await client.create("other")
     h = _handle("dev1", SubstrateEnvClientRuntime("dev1", client=client))
 
-    with pytest.raises(NotFoundError):
-        await h.get_egress_policy_async()
+    assert await h.get_egress_policy_async() == EgressPolicy()
     assert (await h.set_egress_policy_async(GITHUB)).policy == GITHUB_STORED
     assert await h.get_egress_policy_async() == GITHUB_STORED
     assert fakes.environments.egress_policies[("ate-env", "dev1")] == env_pb2.EgressPolicy(

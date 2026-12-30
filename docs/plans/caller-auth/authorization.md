@@ -214,7 +214,9 @@ Proposed, to be decided in the review:
 - **CA-L:** Every gRPC method has an entry in the check table, and a missing entry denies. Each
   entry reuses the handler's atespace resolver.
 - **CA-M:** The policy reloads on change. An invalid file keeps the last valid policy.
-- **CA-N:** A port capability is authorized as `token:static` on every use.
+- **CA-N:** A `v1` port capability is authorized as `token:static` on every use. A `v2` capability
+  is authorized as the principal it carries (`CA-63`,
+  [port-capabilities.md](./port-capabilities.md)).
 
 ## Testing
 
@@ -225,9 +227,9 @@ Proposed, to be decided in the review:
   fake router, and assert `403` before any dial or wake.
 - `CA-21` deploys a policy in the Kind E2E job that binds a test pod's OIDC principal to one
   atespace, and checks that a create in another atespace gets `PermissionDenied`. The job's last
-  phase redeploys `ate-env-api` over TLS with the OIDC provider and the policy, and without the
-  NetworkPolicy of `MH-13`, which `--api-oidc-config-file` refuses. The checks of `MH-13` run before
-  it.
+  phase redeploys `ate-env-api` over TLS with the OIDC provider, the policy, and `--network-policy`
+  with `--network-policy-kube-api` for the cluster API server endpoints. The checks of `MH-13` run
+  before it.
 
 ## Pull requests
 

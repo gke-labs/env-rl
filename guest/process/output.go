@@ -50,6 +50,10 @@ const (
 	// OutputDetachGrace: the stream was still open at the end of the output
 	// grace.
 	OutputDetachGrace = "grace"
+	// OutputDetachTimeout: the stream was still open when the command timeout
+	// expired while waiting for output EOF (StartOptions.WaitForOutputEOF,
+	// after at least OutputExitGrace).
+	OutputDetachTimeout = "timeout"
 	// OutputDetachDrainLimit: the drain copied outputDrainLimit bytes and
 	// stopped. The pipe can hold more output, which the copier drops. The
 	// drain does not look, so the pipe can also be empty.

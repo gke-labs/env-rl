@@ -20,12 +20,12 @@ to inside a sandbox. Here envd is not built into the image. It is a
 to the root filesystem image. The task image is not rebuilt and not changed, thus any image that
 meets [two conditions](#what-the-image-needs) is an E2B-compatible sandbox.
 
-| Part                  | What it is                                                              | Set by                                            |
-| --------------------- | ----------------------------------------------------------------------- | ------------------------------------------------- |
-| Root filesystem image | Your image, unmodified                                                  | The base template, or `Sandbox.create("<image>")` |
-| ate-env guest         | Mounted at `/ate`. PID 1: it starts envd and watches it                 | The base template                                 |
-| envd layer            | [`layer/`](./layer): upstream's envd binary, mounted at `/opt/e2b`      | The base template                                 |
-| envd process          | `/opt/e2b/envd` on port 49983, a sidecar that the guest starts          | The base template                                 |
+| Part                  | What it is                                                         | Set by                                            |
+| --------------------- | ------------------------------------------------------------------ | ------------------------------------------------- |
+| Root filesystem image | Your image, unmodified                                             | The base template, or `Sandbox.create("<image>")` |
+| ate-env guest         | Mounted at `/ate`. PID 1: it starts envd and watches it            | The base template                                 |
+| envd layer            | [`layer/`](./layer): upstream's envd binary, mounted at `/opt/e2b` | The base template                                 |
+| envd process          | `/opt/e2b/envd` on port 49983, a sidecar that the guest starts     | The base template                                 |
 
 The two halves of this directory:
 
@@ -55,6 +55,7 @@ export SUBSTRATE_ENV_AUTH_TOKEN=<caller token> # when ate-env-api has one
 | `SUBSTRATE_ENV_API`                 | The `ate-env-api` endpoint. Required.                                                     |           |
 | `SUBSTRATE_ENV_AUTH_TOKEN`          | The caller token.                                                                         | none      |
 | `SUBSTRATE_ENV_ATESPACE`            | The atespace of the environments.                                                         | `ate-env` |
+| `SUBSTRATE_ENV_E2B_HOST_SUFFIX`     | DNS suffix matching `ate-env-api --port-proxy-host-suffix`, used by `get_host(port)`.     | none      |
 | `SUBSTRATE_ENV_E2B_TEMPLATES`       | E2B template names for registered templates, as `name=template,...`.                      | none      |
 | `SUBSTRATE_ENV_E2B_WAKE_WAIT`       | Seconds that the port proxy holds a request to a waking environment.                      | `60`      |
 | `SUBSTRATE_ENV_E2B_INTERNET_ACCESS` | `allow-all`: the [internet access](#network) of a server without a default egress policy. | none      |
@@ -75,19 +76,20 @@ one address: a path, a query or a user in it is an error, and only `https` has a
 4. A digest-pinned image (`repo@sha256:...`) runs as `rootfs_image` on the base template.
 5. Anything else raises `TemplateException` and creates nothing.
 
-| E2B                                     | On ate-env                                                                                                                                                                                         |
-| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| E2B                                     | On ate-env                                                                                                                                                                                                                                                                                                                                                                                                    |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `create`, `with Sandbox.create() as s:` | Creates the environment (sending `time_to_live` when `timeout` is given on a server with `time_to_live`, with no default deadline), waits for envd's `/health`, sends `envs` with `/init`, stores `metadata` as environment labels (see [Metadata and listing](#metadata-and-listing)), and starts one process through envd as the root check. A failure, a deadline or an interrupt deletes the environment. |
-| `kill`                                  | Deletes the environment. `False` when it is gone.                                                                                                                                                  |
-| `pause`, `beta_pause`                   | On a server with `time_to_live`, removes the deadline (also when already paused) and then suspends durably, with memory; restores remaining time best effort if suspend fails. `False` when already suspended. |
-| `connect`                               | Wakes a suspended environment and returns when envd answers. On a server with `time_to_live`, extends or restores the deadline (never shortens on equal clocks and current reads). `Sandbox.connect(sandbox_id)` works from another process. |
-| `set_timeout`                           | On a server with `time_to_live`, sets or moves the deadline to now plus `timeout` seconds (earlier or later, also while paused). Warns on a server without `time_to_live`. |
-| `is_running`                            | Reads the environment's status first: it never wakes a suspended environment. `False` for one that is gone.                                                                                        |
-| `get_info`                              | The state, the template, `metadata` (from `EnvironmentInfo.labels`, without internal `ate-env.dev/e2b-*` keys), `started_at` (from `create_time`, or the Unix epoch when absent) and `end_at` (from `expire_time`, or `datetime.max` in UTC when there is no deadline). `cpu_count` and `memory_mb` are 0: ate-env has none of them. |
-| `Sandbox.list`, `AsyncSandbox.list`     | Returns a paginator over the environments of the configured atespace, with optional `SandboxQuery(metadata=..., state=...)`, `limit` and `next_token`; see [Metadata and listing](#metadata-and-listing).                                                       |
-| `allow_internet_access`, `network`      | The environment's egress policy at create; see [Network](#network).                                                                                                                                |
-| `update_network`                        | Replaces the egress policy and returns once the change is enforced; see [Network](#network).                                                                                                       |
-| `commands`, `files`, `pty`, `git`       | The SDK's own code, on envd. Commands run as `root` in `/root`, which is envd's default; `user=` and `cwd=` on a call change them.                                                                 |
+| `kill`                                  | Deletes the environment. `False` when it is gone.                                                                                                                                                                                                                                                                                                                                                             |
+| `pause`, `beta_pause`                   | On a server with `time_to_live`, removes the deadline (also when already paused) and then suspends durably, with memory; restores remaining time best effort if suspend fails. `False` when already suspended.                                                                                                                                                                                                |
+| `connect`                               | Wakes a suspended environment and returns when envd answers. On a server with `time_to_live`, extends or restores the deadline (never shortens on equal clocks and current reads). `Sandbox.connect(sandbox_id)` works from another process.                                                                                                                                                                  |
+| `set_timeout`                           | On a server with `time_to_live`, sets or moves the deadline to now plus `timeout` seconds (earlier or later, also while paused). Warns on a server without `time_to_live`.                                                                                                                                                                                                                                    |
+| `is_running`                            | Reads the environment's status first: it never wakes a suspended environment. `False` for one that is gone.                                                                                                                                                                                                                                                                                                   |
+| `get_info`                              | The state, the template, `metadata` (from `EnvironmentInfo.labels`, without internal `ate-env.dev/e2b-*` keys), `started_at` (from `create_time`, or the Unix epoch when absent) and `end_at` (from `expire_time`, or `datetime.max` in UTC when there is no deadline). `cpu_count` and `memory_mb` are 0: ate-env has none of them.                                                                          |
+| `Sandbox.list`, `AsyncSandbox.list`     | Returns a paginator over the environments of the configured atespace, with optional `SandboxQuery(metadata=..., state=...)`, `limit` and `next_token`; see [Metadata and listing](#metadata-and-listing).                                                                                                                                                                                                     |
+| `allow_internet_access`, `network`      | The environment's egress policy at create; see [Network](#network).                                                                                                                                                                                                                                                                                                                                           |
+| `update_network`                        | Replaces the egress policy and returns once the change is enforced; see [Network](#network).                                                                                                                                                                                                                                                                                                                  |
+| `get_host`                              | Returns `<port>-<sandbox_id>.<suffix>` (or `<port>-<sandbox_id>.<atespace>.<suffix>` for a non-default atespace) from `SUBSTRATE_ENV_E2B_HOST_SUFFIX`, matching the port proxy's hostname form (`PP-4` to `PP-13`). Synchronous on both `Sandbox` and `AsyncSandbox`.                                                                                                                                         |
+| `commands`, `files`, `pty`, `git`       | The SDK's own code, on envd. Commands run as `root` in `/root`, which is envd's default; `user=` and `cwd=` on a call change them.                                                                                                                                                                                                                                                                            |
 
 ### Limits
 
@@ -152,6 +154,22 @@ one address: a path, a query or a user in it is an error, and only `https` has a
   - **`get_info().end_at`:** `end_at` is `datetime.max` in UTC for a sandbox without a deadline;
     converting it to a time zone east of UTC raises `OverflowError`, and `get_info` can show the
     earlier `end_at` right after a write because reads use the informer (`EM-D`).
+- **`get_host(port)` and file URLs.** `get_host(port)` formats the port-proxy hostname locally (no
+  server RPC and no client-side `PP-13` overlap check against `SUBSTRATE_ENV_API`). It requires
+  `SUBSTRATE_ENV_E2B_HOST_SUFFIX` matching `ate-env-api --port-proxy-host-suffix` (at least two
+  valid ASCII DNS labels, no IP literals; validated eagerly in `Settings.from_env` on any call),
+  and the operator must provide wildcard DNS and TLS for that suffix. When unset, `get_host` raises
+  `SandboxException`. Port `80` (reserved for the guest daemon, `PP-6`), non-integers, booleans,
+  ports outside `1..65535`, uppercase or invalid `sandbox_id`/`atespace`, first labels over 63
+  bytes, and hostnames over 253 bytes raise `InvalidArgumentException`. Reaching the returned host
+  through the port proxy still requires the proxy's caller credential (unless the server runs with
+  `--insecure-no-auth`): `X-Env-Authorization` or `Authorization` for token/OIDC auth, or an mTLS
+  client certificate (`PP-9`, `CA-14`; with a client certificate, the proxy refuses
+  `X-Env-Authorization` and forwards `Authorization` to the daemon except the static token
+  (`CA-13`), named tokens (`CA-49`), and matching OIDC provider JWTs (`CA-35`)). Existing `v1`/`v2`
+  port capabilities are restricted to WebSocket upgrades per `PP-9`.
+  `download_url` and `upload_url` stay refused until file-scoped capabilities land (draft design in
+  [docs/plans/e2b-runtime-support/README.md](../../docs/plans/e2b-runtime-support/README.md#61-follow-ups)).
 - **No envd access token.** envd accepts each caller that the port proxy lets through: the caller
   token of `ate-env-api` is the guard.
 - **Deadlines.** Each call to `ate-env-api` has a deadline. `request_timeout` sets it for one call,
@@ -351,7 +369,7 @@ The classes override public names of the SDK only, and refuse by default. Each r
 `SandboxException` that names this document, and `create` then creates nothing.
 
 - Methods: each public method of the SDK class that is not in the table above, also one that a
-  newer SDK adds. At e2b 2.65: `get_host`, `download_url`, `upload_url`,
+  newer SDK adds. At e2b 2.65: `download_url`, `upload_url`,
   `fork`, `create_snapshot`, `list_snapshots`, `delete_snapshot`, `get_metrics`, `get_mcp_url`,
   `get_mcp_token`. At e2b 2.67 also `set_paused_retention`.
 - Arguments: each argument with a value that is not `None` and not the SDK's default, except the
@@ -366,9 +384,9 @@ The classes override public names of the SDK only, and refuse by default. Each r
 - Accepted: `template`, `timeout`, `metadata`, `envs`, `logger`, and the mapped shapes of
   `allow_internet_access` and `network` of `create`; `query` (`metadata` and `state`), `limit` and
   `next_token` of `list`; the mapped shapes of `update_network`; `timeout` and `logger` of
-  `connect`; `timeout` of `set_timeout`; `keep_memory=True` and `mode="full"` of `pause`; and the
-  options `request_timeout`, `sandbox_url`, `http_version`, `debug=False`, `api_key` and
-  `validate_api_key`.
+  `connect`; `timeout` of `set_timeout`; `port` of `get_host`; `keep_memory=True` and `mode="full"`
+  of `pause`; and the options `request_timeout`, `sandbox_url`, `http_version`, `debug=False`,
+  `api_key` and `validate_api_key`.
 
 `e2b` is held to `>=2.65,<3`. A newer 2.x cannot widen what the classes do: a new method or a new
 argument is refused, and the SDK object holds no API key and an API address that does not resolve
@@ -381,7 +399,7 @@ a required check.
 
 - `make ci-e2b` runs the unit tests against a fake `ate-env-api` with a fake envd for `/health`,
   `/init` and one process start: the lifecycle, the cleanup, the deadlines, `timeout` and
-  `set_timeout` (`E2B-51` to `E2B-63`), the refusals, the egress policy of `create` and
+  `set_timeout` (`E2B-51` to `E2B-63`), `get_host` (`E2B-33`), the refusals, the egress policy of `create` and
   `update_network`, `metadata`, `Sandbox.list`, and the structure of the classes and paginators. No
   command, file or PTY call runs there.
 - The Kind E2E job runs [`tests/test_sandbox_e2e.py`](./tests/test_sandbox_e2e.py) on a cluster,
@@ -409,8 +427,8 @@ a required check.
 
 ## The runtime layer
 
-| Path                                                 | What it is                                                                        |
-| ---------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Path                                                 | What it is                                                                      |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------- |
 | [`layer/Dockerfile`](./layer/Dockerfile)             | An image with upstream's static `envd` 0.10.2 release binary and its licence.   |
 | [`hack/base-template.sh`](./hack/base-template.sh)   | Prints the base template: a rootfs image, the guest, the layer and the sidecar. |
 | [`tests/test_envd_e2e.py`](./tests/test_envd_e2e.py) | Live checks of the layer in an environment, through the port proxy.             |
@@ -440,11 +458,11 @@ sidecar and reports ready only after envd's `/health` answers. An environment cr
 An actor's container has `AUDIT_WRITE`, `KILL` and `NET_BIND_SERVICE` by default. The script adds
 five more with `--add-capability`:
 
-| Capability               | Why envd needs it                                                                                                                                     |
-| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Capability               | Why envd needs it                                                                                                                                    |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `SETUID`, `SETGID`       | envd sets the user, the group and the groups of each process it starts, also for root. Without them each start fails with `operation not permitted`. |
-| `CHOWN`                  | envd gives a file it writes to the user of the call.                                                                                                  |
-| `DAC_OVERRIDE`, `FOWNER` | Root in the environment reads and re-modes the files of the other users, as root does in an E2B sandbox.                                              |
+| `CHOWN`                  | envd gives a file it writes to the user of the call.                                                                                                 |
+| `DAC_OVERRIDE`, `FOWNER` | Root in the environment reads and re-modes the files of the other users, as root does in an E2B sandbox.                                             |
 
 The guest and each command in the environment hold them too.
 

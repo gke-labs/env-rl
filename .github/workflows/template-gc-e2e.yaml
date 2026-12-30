@@ -1,0 +1,76 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Derived-template garbage collection on Kind (docs/plans/ate-env-api/template-gc.md,
+# TG-39). Runs ci-e2e with TG39_TEMPLATE_GC=1, which enables --api-template-gc-idle=1h
+# and --api-template-gc-failed-idle=20m and waits one shared window of 20m plus up to
+# one jittered sweep interval (5m30s, plus 60s of delete RPC grace) for two
+# missing-digest derived templates and their golden actors to be removed
+# (caller-deleted and TTL-expired). Together with the rest of e2e-kind, that wait
+# exceeds the 40-minute limit of ci.yaml, so this workflow runs weekly, on demand,
+# and on pull requests that change this workflow. It is not a required check and gates
+# no other pull request. Actions are pinned by commit SHA (version in the trailing
+# comment), as the organization's workflow security scan requires.
+name: template-gc-e2e
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/template-gc-e2e.yaml
+  schedule:
+    # Weekly on Monday at 08:00 UTC, after harbor-drift.
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  template-gc-e2e:
+    name: Template GC Kind E2E (TG-39)
+    runs-on: ubuntu-24.04 # pinned on purpose: ubuntu-latest now resolves to 26.04; bump deliberately
+    # A cold-cache e2e-kind run took 30m13 (see ci.yaml). TG-39 adds one shared
+    # wait of 20m plus up to 5m30s and 60s of delete RPC grace (26m30s).
+    timeout-minutes: 75
+    steps:
+      # As in the Kind E2E job of ci.yaml: the hosted runner's root disk fills
+      # during the Substrate install without this.
+      - name: Free runner disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Nix
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # 31.11.3
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      # Restore only, as in e2b-drift.yaml, so this job does not race ci.yaml
+      # when saving the e2e cache scope.
+      - uses: ./.github/actions/cache-go-and-substrate
+        with:
+          mode: restore
+          scope: e2e
+      - name: Run Kind E2E with template GC (TG-39) via Nix
+        shell: nix develop -c bash -eo pipefail {0}
+        env:
+          TG39_TEMPLATE_GC: "1"
+        run: ci-e2e

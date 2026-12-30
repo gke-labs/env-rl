@@ -24,7 +24,7 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
 )
 
 // NodeCacheNodeEntry holds per-node cache counters from JSON cache_before.json / cache_after.json.

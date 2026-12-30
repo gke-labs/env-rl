@@ -40,6 +40,7 @@ import argparse
 import asyncio
 import json
 import statistics
+import sys
 import time
 
 from nemo_gym_substrate._compat import SandboxSpec
@@ -90,8 +91,10 @@ async def _task(provider, template, namespace, rollout, probe, ready_timeout, se
             if handle is not None:
                 try:
                     await provider.close(handle)
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as exc:  # noqa: BLE001 - reported, keep the sweep going
+                    print(f"  [{template.split('/')[-1][:48]:48} r{rollout}] "
+                          f"close failed: {type(exc).__name__}: {str(exc)[:200]}",
+                          file=sys.stderr, flush=True)
         status = "ok" if rec["ok"] else f"ERR {rec.get('error', rec.get('exit_code'))}"
         print(f"  [{template.split('/')[-1][:48]:48} r{rollout}] "
               f"ttfe={rec.get('ttfe_s', float('nan')):.2f}s "
@@ -102,12 +105,18 @@ async def _task(provider, template, namespace, rollout, probe, ready_timeout, se
 
 def _load_templates(path: str, limit: int) -> list[str]:
     templates = []
-    for line in open(path):
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        templates.append(line.split("\t")[0].split()[0])
+    with open(path) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            templates.append(line.split("\t")[0].split()[0])
     return templates[:limit] if limit else templates
+
+
+def _write_json(path: str, payload: dict) -> None:
+    with open(path, "w") as f:
+        json.dump(payload, f, indent=2)
 
 
 async def main() -> None:
@@ -153,7 +162,7 @@ async def main() -> None:
     print("\n=== RESULT ===")
     print(json.dumps(summary, indent=2))
     if a.out:
-        json.dump({"summary": summary, "tasks": out}, open(a.out, "w"), indent=2)
+        await asyncio.to_thread(_write_json, a.out, {"summary": summary, "tasks": out})
         print(f"wrote {a.out}")
 
 

@@ -18,7 +18,7 @@ import (
 	"syscall"
 	"testing"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 )
 
 // ToProto reports timed_out only for an exited process that a signal killed

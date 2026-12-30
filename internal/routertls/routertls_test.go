@@ -39,8 +39,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/internaltest/testcerts"
-	"github.com/agent-substrate/env/internal/routertls"
+	"github.com/gke-labs/env-rl/internal/internaltest/testcerts"
+	"github.com/gke-labs/env-rl/internal/routertls"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"

@@ -25,11 +25,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
-	"github.com/agent-substrate/env/internal/internaltest/testcerts"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakecontrol"
+	"github.com/gke-labs/env-rl/internal/internaltest/testcerts"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -244,6 +244,8 @@ func TestConcurrentCreateOnCollidingDigestFailsPrecondition(t *testing.T) {
 // and only when no actor that a recreate harms uses it; afterwards
 // exactly one derived template exists, and every actor the creates made
 // references it (RequireTemplate: no actor is created while it is absent).
+// TestTG8RecreateDeleteTime covers the TG-8 exception when delete_time stays
+// set past templateRecreateTimeout.
 func TestPropConcurrentRecreate(t *testing.T) {
 	cert := propCert(t)
 	rapid.Check(t, func(rt *rapid.T) {

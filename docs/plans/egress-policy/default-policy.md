@@ -90,8 +90,10 @@ server flag has no such limit, so an operator with a larger policy mounts the fi
 
 - `GetServerInfo` lists the feature `default_egress_policy` when the flag is set.
 - The response of `GetEnvironmentEgressPolicy` gains a boolean, `matches_server_default`.
-- `GetEnvironmentEgressPolicy` on an environment with no policy still returns `NotFound` (`EG-12`).
-  Such an environment was created before the default was configured.
+- `GetEnvironmentEgressPolicy` on an existing environment with no stored policy returns an empty
+  deny-all `EgressPolicy` (`EG-12`); an unknown environment still returns `NotFound`. Such an
+  environment was created before the default was configured, created with a policy that has no
+  rules, or forked from a source with no rules.
 
 How does the server know that a policy is the default? Substrate's `EgressPolicy` has rules and the
 common metadata. It has no labels and no annotations, so the policy itself cannot carry a mark.
@@ -181,9 +183,11 @@ default allows, and it can send data there.
 - An RPC that returns the default itself.
 - `matches_server_default` in the Go and Python SDKs. Their get methods return the policy alone, and
   no caller reads the flag yet. A caller that needs it calls the RPC.
-- `ForkEnvironment`. The fork applies no default. A copy gets the rules of its source's policy
-  (#101, `AE-18`), thus the default's when its source got them at its create. A copy of a source
-  with no policy gets none.
+- `ForkEnvironment` with `id`. The fork applies no default. A copy gets the rules of its source's
+  policy (#101, `AE-18`), thus the default's when its source got them at its create. A copy of a
+  source with no policy gets none. (`ForkEnvironment` with `source_snapshot` applies the default
+  policy when it has rules, or no policy otherwise; see `SN-3` and
+  [snapshots.md](../ate-env-api/snapshots.md).)
 - Paths that create actors without `ate-env-api`, such as the benchmark driver that calls Substrate
   directly.
 - Golden actors of derived templates. Substrate's template controller creates them, so they never

@@ -25,10 +25,13 @@ its event WebSocket from it. With a bearer token (``api_token``,
 in ``X-Env-Authorization``, which ate-env-api checks and removes before it
 forwards the request. The SDK opens the event WebSocket without extra headers
 and drops the host's query string, but keeps its user info, which the
-WebSocket client sends as ``Authorization: Basic``. Thus with a bearer token the
-host carries a port capability in its user info: an HMAC of this environment
-port and an expiry, keyed with the token. ate-env-api accepts it on WebSocket
-upgrades only and never forwards it; the token itself is never in a URL. Only
+WebSocket client sends as ``Authorization: Basic``. Thus with a caller
+credential the host carries a port capability in its user info. A server that
+lists ``port_capability_mint`` mints it for the caller's principal, for a
+bearer token or a client certificate. On an older server it is a v1
+capability: an HMAC of this environment port and an expiry, keyed with the
+bearer token. ate-env-api accepts it on WebSocket upgrades only and never
+forwards it; the token itself is never in a URL. Only
 the event WebSocket uses the user info: the REST client gets the host without
 it and never sends the capability, and ``repr``, dumps, errors and the known
 loggers mask it.
@@ -50,6 +53,7 @@ import contextlib
 import hashlib
 import hmac
 import logging
+import math
 import os
 import re
 import secrets
@@ -105,6 +109,8 @@ ENV_AUTHORIZATION_HEADER = "X-Env-Authorization"
 # port_capability), and the latest expiry ate-env-api accepts.
 CAPABILITY_USER = "ate-env-capability"
 MAX_CAPABILITY_TTL = 7 * 24 * 3600.0
+# The GetServerInfo feature of an ate-env-api that mints port capabilities.
+PORT_CAPABILITY_MINT = "port_capability_mint"
 # ws_capability_ttl stays this far below the maximum, because the proxy checks
 # the expiry against its own clock and a client clock can run ahead.
 CAPABILITY_CLOCK_MARGIN = 300.0
@@ -235,7 +241,9 @@ def port_capability(token: str, atespace: str, env_id: str, port: int, expiry: i
     ate-env-api's bearer token, of the atespace, the environment id, the port
     and ``expiry`` (Unix seconds). ate-env-api's port proxy accepts it on
     WebSocket upgrades to that port until ``expiry``, at most seven days
-    ahead.
+    ahead. On a server that lists ``port_capability_mint``, use
+    ``ate_env_rl.Client.mint_port_capability`` instead: it works for every
+    caller principal.
     """
     msg = f"ate-env port capability v1\n{atespace}\n{env_id}\n{port}\n{expiry}"
     mac = hmac.new(token.encode(), msg.encode(), hashlib.sha256).hexdigest()
@@ -877,8 +885,9 @@ class AteEnvWorkspace(RemoteWorkspace):
         description="Bearer token for ate-env-api (its -auth-token-file). Sent on gRPC "
         "calls, and on port-proxy requests in X-Env-Authorization, which ate-env-api "
         "checks and removes before it forwards a request. The conversation event "
-        "WebSocket carries a port capability derived from it instead (see "
-        "ws_capability_ttl); the token is never in a URL. Pass '' to opt out of "
+        "WebSocket carries a port capability instead, minted with it or, on a server "
+        "without port_capability_mint, derived from it (see ws_capability_ttl); the "
+        "token is never in a URL. Pass '' to opt out of "
         "SUBSTRATE_ENV_AUTH_TOKEN and SUBSTRATE_ENV_AUTH_TOKEN_FILE.",
     )
     api_token_file: str | Path | None = Field(
@@ -892,8 +901,10 @@ class AteEnvWorkspace(RemoteWorkspace):
         default=86400.0,
         gt=0.0,
         le=MAX_CAPABILITY_TTL - CAPABILITY_CLOCK_MARGIN,
-        description="Seconds the port capability in host stays valid, with a bearer token. "
-        "A conversation's event WebSocket keeps the capability it opened with and "
+        description="Seconds the port capability in host stays valid. A server that "
+        "mints capabilities gets this TTL rounded up to whole seconds, and refuses a "
+        "value of 59 or less. A conversation's event WebSocket keeps the capability it opened with "
+        "and "
         "reconnects with it, thus a conversation that lives longer needs a longer value "
         "(at most seven days less five minutes), or a reattach after "
         "renew_ws_capability() or resume().",
@@ -1018,7 +1029,8 @@ class AteEnvWorkspace(RemoteWorkspace):
 
     def model_copy(self, *, update: dict[str, Any] | None = None, deep: bool = False):  # type: ignore[override]
         """Copy the configuration. The copy never deletes the environment and
-        opens its own HTTP client."""
+        opens its own HTTP client. With api_token or api_token_file in update,
+        the copy gets a new port capability, and a mint error is raised."""
         client, self._client = self._client, None
         try:
             copy = super().model_copy(update=update, deep=deep)
@@ -1048,14 +1060,49 @@ class AteEnvWorkspace(RemoteWorkspace):
     def _serialize_host(self, host: str) -> str:
         return _redact(host)
 
-    def _set_host(self) -> None:
-        """Set host from the proxy URL, with a new port capability when a bearer source is active."""
-        host = self.port_url(self.server_port)
+    def _has_credential(self) -> bool:
+        """Whether a bearer token source or SUBSTRATE_ENV_TLS_CLIENT_CERT is active."""
+        return (getattr(self, "_auth_token_source", None) is not None
+                or bool(os.environ.get(_TLS_CLIENT_CERT_ENV, "").strip()))
+
+    def _server_mints(self) -> bool:
+        """Whether ate-env-api lists port_capability_mint. A server older than
+        GetServerInfo does not."""
+        try:
+            info = self._call(self._ate().server_info())
+        except RpcError as exc:
+            if exc.code == grpc.StatusCode.UNIMPLEMENTED:
+                return False
+            raise
+        return PORT_CAPABILITY_MINT in info.features
+
+    def _ws_capability(self) -> str | None:
+        """A port capability for the event WebSocket, or None (CA-74).
+
+        A server that lists port_capability_mint mints it for the caller's
+        principal, with ws_capability_ttl rounded up to whole seconds. A mint
+        error is raised, with no v1 fallback. Another server gets a v1
+        capability from the active bearer token source, and none for a client
+        certificate alone.
+        """
+        if not self._has_credential():
+            return None
+        if self._server_mints():
+            minted = self._call(self._ate().mint_port_capability(
+                self.env_id, self.server_port, atespace=self.atespace,
+                ttl=math.ceil(self.ws_capability_ttl)))
+            return minted.capability
         source = getattr(self, "_auth_token_source", None)
-        if source is not None:
-            expiry = int(time.time() + self.ws_capability_ttl)
-            capability = port_capability(source(), self.atespace, self.env_id,
-                                         self.server_port, expiry)
+        if source is None:
+            return None
+        expiry = int(time.time() + self.ws_capability_ttl)
+        return port_capability(source(), self.atespace, self.env_id, self.server_port, expiry)
+
+    def _set_host(self) -> None:
+        """Set host from the proxy URL, with a new port capability when a credential is active."""
+        host = self.port_url(self.server_port)
+        capability = self._ws_capability()
+        if capability is not None:
             host = _with_capability(host, capability)
             _redact_capabilities_in_logs()
         object.__setattr__(self, "host", host)
@@ -1063,13 +1110,16 @@ class AteEnvWorkspace(RemoteWorkspace):
     def renew_ws_capability(self) -> None:
         """Put a new port capability, valid ``ws_capability_ttl`` from now, in host.
 
-        A ``RemoteConversation`` keeps the host it opened with, thus only a
+        On a server that lists ``port_capability_mint`` it mints one with the
+        current bearer token or client certificate, else it makes a v1
+        capability from the current bearer token. A ``RemoteConversation``
+        keeps the host it opened with, thus only a
         conversation opened or reattached after this call uses the new
         capability for its event WebSocket. The HTTP client stays open: REST
         requests do not use the capability, thus a live conversation can still
-        send messages. No-op when no bearer source is active.
+        send messages. No-op when no bearer source or client certificate is active.
         """
-        if getattr(self, "_auth_token_source", None) is not None:
+        if self._has_credential():
             self._set_host()
 
     @property
@@ -1674,8 +1724,8 @@ class AteEnvWorkspace(RemoteWorkspace):
         """Wake the environment and wait for the agent-server.
 
         Any request wakes a suspended environment; this one makes the wait
-        explicit. With an active bearer token source, host gets a new port capability first
-        (``renew_ws_capability()``), thus a conversation reattached after the
+        explicit. With an active bearer token source or client certificate, host gets a new
+        port capability first (``renew_ws_capability()``), thus a conversation reattached after the
         resume can open its event WebSocket however long the pause was. The
         HTTP client does not change, thus a ``RemoteConversation`` created
         before pause() keeps working.
@@ -1683,7 +1733,7 @@ class AteEnvWorkspace(RemoteWorkspace):
         if self.env_id is None or self._deleted:
             raise RuntimeError("Cannot resume: no active environment")
         logger.info("Resuming environment %s/%s", self.atespace, self.env_id)
-        if getattr(self, "_auth_token_source", None) is not None:
+        if self._has_credential():
             self._set_host()
         self._wait_for_health(timeout=self.health_check_timeout)
 

@@ -415,9 +415,12 @@ def write_github_step_summary(results: list[CheckResult], nix_info: str) -> None
         "|---|---|---|---|---|---|",
     ]
     for r in results:
+        # A backslash inside an f-string expression is a syntax error before Python 3.12.
+        requirement = r.requirement.replace("|", "\\|")
+        nix_version = r.nix_version.replace("|", "\\|")
         lines.append(
             f"| {r.category} | `{r.target_file}:{r.line_number}` | `{r.item}` | "
-            f"`{r.requirement.replace('|', '\\|')}` | `{r.nix_version.replace('|', '\\|')}` | {icons.get(r.status, r.status)} |"
+            f"`{requirement}` | `{nix_version}` | {icons.get(r.status, r.status)} |"
         )
 
     failures = [r for r in results if r.status == "FAIL"]

@@ -27,8 +27,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
 )
 
 // Pre-flight event names. They go to the pre-flight's own events file, not

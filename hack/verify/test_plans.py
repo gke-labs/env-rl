@@ -137,6 +137,9 @@ class Rules(unittest.TestCase):
         tree = Tree(self)
         tree.write("api/plan.toml", 'title = "The API"\nowner = "a-login"\n')
         self.assertEqual(tree.check(), ["plan-invalid: docs/plans/api/plan.toml: no 'prefixes'"])
+        tree.write("api/plan.toml", 'title = "The API\n')  # does not parse
+        (v,) = tree.check()
+        self.assertTrue(v.startswith("plan-invalid: docs/plans/api/plan.toml: "), v)
 
     def test_files_that_are_not_utf8(self):
         tree = Tree(self)
@@ -159,7 +162,11 @@ class Rules(unittest.TestCase):
                 self.assertEqual(v, f"plan-file: docs/plans/{name}/ must have a name of lower-case letters, digits and '-'")
 
     def test_row_format(self):
-        cases = ["**AE-9**", "[AE-9](#ae-9)", "AE-9a", "AE-09", "ae-9", "ABCDE-9", "A-9", "AE-9.1", "AE-\u0661"]
+        cases = [
+            *("**AE-9**", "[AE-9](#ae-9)", "AE-9a", "AE-09", "ae-9", "ABCDE-9", "A-9", "AE-9.1", "AE-\u0661"),
+            *("~~AE-9~~", "~~`AE-9`~~", "AE-9 (removed)", "AE-9, AE-10", "`AE-9`, `AE-10`", "AE-9 to 10", "\\*AE-9"),
+            *('<a id="ae-9"></a>AE-9', '<a id="ae-9"></a> `AE-9`', "` AE-9 `", "AE\u20119", "AE\u20139", "AE\u22129"),
+        ]
         for cell in cases:
             with self.subTest(cell=cell):
                 tree = Tree(self)
@@ -236,10 +243,13 @@ class Rows(unittest.TestCase):
 |AC-3| c |
   | AE-10 | an indented row |
 | AE-4 to AE-6 | a range is not a row |
+| `AE-4` to `AE-6` | a range in code quotes |
 | see AE-7 | text |
 AE-9 | no table |
 | Path | ate-env |
 | pre-flight | a word with a hyphen |
+| ~~old~~ | text with markup |
+| gpt-4 model | a name with a number, then text |
 """
         self.assertEqual(plans.criteria_rows(text, "f"), (["AE-1", "E2B-12", "AC-3", "AE-10"], []))
 

@@ -60,22 +60,30 @@ from inside the environment).
 ### `ate-env-api` and `internal/apiservice`
 
 - **Owns**: gRPC API (`EnvironmentService`, `ProcessService`, `FileSystemService`), bearer auth,
-  `ActorTemplate` derivation (`imagetemplate.go`), wake retries (`wakeretry.go`), router pooling
-  (`-router-pool-size`), `boundedAwakeCache` (`-reactive-wake`), `ListPlacementDomains`, `WarmImage`
+  `ActorTemplate` derivation (`imagetemplate.go`), its opt-in per-atespace quota
+  (`templatequota.go`, `--derived-templates-per-atespace`), and its opt-in garbage collection sweep
+  (`templaterecord.go`, `templatesweep.go`, `--template-gc-idle`, `--template-gc-failed-idle`,
+  `--template-gc-dry-run`), wake retries (`wakeretry.go`), router pooling (`-router-pool-size`),
+  `boundedAwakeCache` (`-reactive-wake`), `ListPlacementDomains`, `WarmImage`
   (`-warm-max-probes-per-node`, `placement.go`), egress policies (`egresspolicy.go`),
   `CheckEnvironmentEgress` (`egresscheck.go`), the wait of `SetEnvironmentEgressPolicy`
-  (`egresswait.go`, `-egress-policy-cache-ttl`), and `ProbeEnvironment` (`probe.go`).
-- **Calls**: `internal/ate.Client` (`internal/envstore.Store` under `-environment-store=configmaps`)
-  and `atenet` via `s.guestSession` (`routerConns` when pooled). The egress wait and
-  `ProbeEnvironment` call `s.routerConn`, the dial of `guestSession` without the wake, so that their
-  probes do not resume a suspended environment (enforced by `EG-40`/`EG-41` tests and
+  (`egresswait.go`, `-egress-policy-cache-ttl`), named snapshots and their policy and soft quota
+  (`snapshot.go`, `snapshotpolicy.go`, `snapshotsweep.go`, `-max-snapshots-per-atespace`), and
+  `ProbeEnvironment` (`probe.go`).
+- **Calls**: `internal/ate.Client`, `internal/envstore.Store` and `internal/snapstore.Store` (under
+  `-environment-store=configmaps`, sharing one `ConfigMapInterface`),
+  `internal/envstore.TemplateStore` (under `--template-gc-idle`, sharing the same
+  `ConfigMapInterface`), and `atenet` via `s.guestSession` (`routerConns` when pooled). The egress
+  wait and `ProbeEnvironment` call `s.routerConn`, the dial of `guestSession` without the wake, so
+  that their probes do not resume a suspended environment (enforced by `EG-40`/`EG-41` tests and
   `TestAE24ProbeSendsNoRouterRequestUnlessRunning`).
 - **Must not do**: Must not run local commands, buffer full files, or track processes in memory.
   `guestSession` checks `s.ensureAwake` (or `boundedAwakeCache`) and closes unpooled conns.
 
 ### Substrate client boundary (`internal/ate` and `internal/routertls`)
 
-- **Owns**: Substrate `ateapi` control-plane calls and pooled guest connections for `internal/mcp`.
+- **Owns**: Substrate `ateapi` control-plane calls, derived-template naming and shape checks
+  (`imagetemplate.go`), and pooled guest connections for `internal/mcp`.
 - **Calls**: `ateapi` control plane over gRPC (`:443`, round-robin load-balanced) and `atenet`.
 - **Must not do**: Must not bypass `internal/routertls` when dialing `atenet`. `internal/routertls`
   loads the kubelet pod-identity cert bundle (`-atenet-client-cert`, 24h lifetime, renewed 30m
@@ -95,9 +103,13 @@ from inside the environment).
   per stream; interactive PTY streams spool without a byte limit (`DefaultMaxLogBytes` does not
   apply).
 - **Filesystem**: `guest/filesystem` streams file reads in chunks up to `DefaultReadBufferSize` (64
-  KiB). It confines paths to the configured `-workspace` flag root (`guest/filesystem.Service`); the
-  default `"/"` disables confinement (`DefaultWorkspace = "/workspace"` and `WORKSPACE` apply only
-  in `filesystem.DefaultConfig`, which `cmd/ate-env-guest` bypasses).
+  KiB). It confines paths to the configured `-workspace` flag root (`guest/filesystem.Service`),
+  resolving symlinks through `os.OpenRoot` so links cannot escape the root. `os.Root` rejects
+  absolute symlinks even when they point inside the root, and relative symlinks that leave and
+  re-enter it. Processes without `CAP_DAC_OVERRIDE` or `CAP_DAC_READ_SEARCH`, including root in
+  default Substrate actors, need read permission on traversed directories. The default `"/"`
+  disables confinement (`DefaultWorkspace = "/workspace"` and `WORKSPACE` apply only in
+  `filesystem.DefaultConfig`, which `cmd/ate-env-guest` bypasses).
 - **Sidecars**: `cmd/ate-env-guest/sidecar.go` supervises daemons with restart backoff and `/readyz`
   checks; `internal/sidecarenv` (`Take`) isolates `ATE_SIDECAR_ENV_*` (`-sidecar-env-required`).
 
@@ -117,9 +129,10 @@ from inside the environment).
 
 ### CLI, SDKs, and integrations
 
-- **`cmd/ate-env`**: CLI for lifecycle (`create`, `get`, `suspend`, `delete`), inspection and
-  warming (`server-info`, `newServerInfoCommand`; `image-status`, `newImageStatusCommand`;
-  `placement-domains`, `newPlacementDomainsCommand`; `warm-image`, `newWarmImageCommand`), `shell`,
+- **`cmd/ate-env`**: CLI for lifecycle (`create`, `get`, `suspend`, `fork`, `delete`), named
+  snapshots (`snapshot`, `newSnapshotCommand`), inspection and warming (`server-info`,
+  `newServerInfoCommand`; `image-status`, `newImageStatusCommand`; `placement-domains`,
+  `newPlacementDomainsCommand`; `warm-image`, `newWarmImageCommand`), `shell`, `attach`,
   `read`/`write`, and `ate-env manifest` (`--environment-metadata`, `--network-policy`,
   `--port-proxy-host-suffix`, `--pod-monitoring`, `template --add-capability`,
   `template --snapshot-fidelity`, `template --golden-snapshot`, `reporter`, `collector`).
@@ -179,10 +192,11 @@ sequenceDiagram
 
   Client->>API: CreateEnvironment(template, rootfs_image, worker_selector)
   API->>API: ensureImageTemplate acquires imageTemplateLock (imageTemplateLocks)
-  API->>API: ImageTemplateName(base, rootfs_image) -> "<base>-<digest:12>"
+  API->>API: ate.ImageTemplateName(base, rootfs_image) -> "<base>-<digest:12>"
   API->>ATE: GetActorTemplate(atespace, derived_name)
   alt Derived template exists
     Note over API: Return FailedPrecondition if digest mismatches (sameImageDigest)
+    Note over API,Control: If delete_time is set, drop lock and wait up to templateRecreateTimeout (30s), or return Unavailable if still set
     Note over API,Control: recreateFailedImageTemplate if golden snapshot failed >= failedTemplateRecreateAfter (or at once for another repository not yet failed in that window) and unused
   else Derived template missing (ErrNotFound)
     API->>ATE: GetActorTemplate(atespace, base)
@@ -200,23 +214,48 @@ sequenceDiagram
 
 Key non-obvious points:
 
-- `apiservice.(*Server).ensureImageTemplate` holds a per-template read lock, held in this process
-  only (`imageTemplateLock` via `imageTemplateLocks` in `internal/apiservice/templaterecover.go`),
-  across `CreateEnvironment` actor creation (releasing immediately for `EnsureImageTemplate` and
-  `WarmImage`; across replicas, see
+- `apiservice.(*Server).ensureImageTemplate` holds a per-template read lock (`imageTemplateLock` via
+  `imageTemplateLocks` in `internal/apiservice/templaterecover.go`) across `CreateEnvironment` actor
+  creation (releasing immediately for `EnsureImageTemplate` and at entry for `WarmImage`, which
+  re-acquires per round when `--template-gc-idle` or `--environment-store=configmaps` is enabled).
+  When `--environment-store=configmaps` is enabled, creates and recreates on pending or failed
+  derived templates also coordinate across replicas via `ate-env-recreate.<atespace>.<name>`
+  ConfigMaps (`AE-5`, coalesced per replica; see
   [known limitations](plans/ate-env-api/acceptance-criteria.md#known-limitations)).
   `ensureImageTemplate` also takes the write lock and calls `recreateFailedImageTemplate` when a
   golden bake failed at least `failedTemplateRecreateAfter` (10m) ago, recreating at zero
-  `templateUsers`. A failed template is due at once when the request names its digest from another
-  repository than the one it runs (compared without tag or digest) and that repository has not
-  already failed on this replica within `failedTemplateRecreateAfter` (`recreateDue`): the bake may
-  have failed on a repository the nodes can't reach, and the derived name keeps only the digest.
+  `templateUsers` and zero `templateTagUsers` (`SN-5`, listing tags before and after `List` via
+  `ListAllTags` with `ListTags(atespace)` fallback on `PermissionDenied`). A failed template is due
+  at once when the request names its digest from another repository than the one it runs (compared
+  without tag or digest) and that repository has not already failed within
+  `failedTemplateRecreateAfter` (shared across replicas when the store is on, `recreateDue`): the
+  bake may have failed on a repository the nodes can't reach, and the derived name keeps only the
+  digest. When a derived template has `delete_time` set, `ensureImageTemplate` releases the lock and
+  waits up to `templateRecreateTimeout` (30s) for the template to disappear or be replaced without
+  `delete_time` (`waitForTemplateDelete`, `TG-8`). It then creates or reuses the live template, or
+  returns `codes.Unavailable` naming the template without creating an actor.
+  `recreateFailedImageTemplate` keeps a failed template for cold boots only when `delete_time` is
+  unset, retries transient delete errors and `Aborted` while `delete_time` is set, and resumes a
+  failed template's delete once `delete_time` is at least `failedTemplateRecreateAfter` old.
   `GetImageStatus` reads only.
 - When the derived template is missing, `getOrCreateImageTemplate` reads the base template, failing
   with `codes.FailedPrecondition` if missing or `codes.InvalidArgument` if `DeriveImageTemplate`
   finds neither free `"guest"`/`GuestMountPath` (`/ate`) (`checkGuestSlotFree`) nor one
   digest-pinned `"guest"` image volume alone at `/ate` with `command[0]` starting the guest
-  (`checkGuestMounted`, `checkGuestCommand`). Runtime layers carry over.
+  (`checkGuestMounted`, `checkGuestCommand`). Runtime layers carry over. When
+  `DerivedTemplatesPerAtespace` (`--derived-templates-per-atespace`) is positive on an ordinary
+  create (`quotaEnforce`), `checkDerivedTemplateQuota` counts derived templates without
+  `delete_time` in the atespace (via coalesced `ListActorTemplates`, cached for
+  `derivedTemplateCountTTL`, 10 s, per atespace in `templateCountCache`) before
+  `CreateActorTemplate`. At or above the limit, it re-reads the derived template once to reuse a
+  concurrent winner, and otherwise refuses with `codes.ResourceExhausted` and no
+  `ate-env-start-failure` trailer. `recreateFailedImageTemplate` skips the quota check
+  (`quotaReplaceBracketed`) and brackets the replacement with `beginReplace`/`finishCreate` so a
+  warm cache from before the replacement is not double-counted while any refresh overlapping the
+  replacement gap still counts the new template (invalidating on a delete without a live
+  replacement). When that delete loop hands off to an unlocked delete wait (`recreateWaitReplace`),
+  the same `ensureImageTemplate` call keeps the quota exemption and tracks the new template via
+  `quotaReplaceTracked` (`beginCreate`/`finishCreate`).
 - Derived templates running the same digest at another path match (`sameImageDigest`); on mismatch,
   `CreateEnvironment`, `GetImageStatus`, `EnsureImageTemplate`, and `WarmImage` return
   `codes.FailedPrecondition`.
@@ -277,17 +316,23 @@ Key non-obvious points:
   no-capacity responses over a positive `WakeNoCapacityGrace` (`-wake-no-capacity-grace`) return
   `codes.ResourceExhausted`. Crash and no-capacity failures attach trailing metadata
   `StartFailureKey` (`ate-env-start-failure`: `"crashed"` or `"no-capacity"`).
-- Go `Env.Run` (streamed and the `Poll` output read) and `Process.Wait`, and Python `Env.shell()`,
-  `Process.wait()` and the argv path of `SubstrateEnvClientRuntime.exec_async`, resume a broken
-  output stream on the client (`clients/go/follow.go`, `clients/python/src/ate_env_rl/follow.py`,
-  plan `docs/plans/resumable-exec`): they reopen `StreamProcessOutput` with the bytes received per
-  stream as offsets after `Unavailable`, `DeadlineExceeded`, `Internal`, `Aborted`, `Canceled`,
-  `Unknown` or a follow stream without an exit message, at most 11 attempts in a row without a
-  message, and end a follow stream themselves 4 minutes after the open, once its headers arrived,
-  below the router's five-minute route timeout. Each reopen is a new call, so it goes through
-  `guestSession` and `ensureAwake` and wakes a suspended environment. A guest `NotFound` for the
-  process returns `ProcessLostError` in both SDKs. The raw `Process.Output` and `Process.output()`
-  streams do not resume.
+- Go `Env.Run` (streamed and the `Poll` output read), `Process.Wait` and `Process.Attach`, and
+  Python `Env.shell()`, `Process.wait()` and the argv path of
+  `SubstrateEnvClientRuntime.exec_async`, resume a broken output stream on the client
+  (`clients/go/follow.go`, `clients/python/src/ate_env_rl/follow.py`, plan
+  `docs/plans/resumable-exec`): they reopen `StreamProcessOutput` with the bytes received per stream
+  as offsets after `Unavailable`, `DeadlineExceeded`, `Internal`, `Aborted`, `Canceled`, `Unknown`
+  or a follow stream without an exit message, at most 11 attempts in a row without a message, and
+  end a follow stream themselves 4 minutes after the open, once its headers arrived, below the
+  router's five-minute route timeout. `ate-env-api` sends the headers of `StreamProcessOutput` once
+  `guestSession` and the guest stream open succeed, so a stream of a silent command gets them and
+  its window. Under `-reactive-wake`, the `WF-11` replay of a first read that fails with
+  `Unavailable` wakes the environment after the headers. When opt-in `-stream-output-resume`
+  (`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default) is enabled on `ate-env-api`, broken guest legs
+  also reopen mid-stream server-side after the first forwarded message (`RS-33` to `RS-36`, `RS-43`,
+  `RS-44`). Otherwise each reopen is a new call, so it goes through `guestSession` and `ensureAwake`
+  and wakes a suspended environment. A guest `NotFound` for the process returns `ProcessLostError`
+  in both SDKs. The raw `Process.Output` and `Process.output()` streams do not resume on the client.
 
 ### 3. Suspend and delete an environment
 
@@ -328,9 +373,20 @@ Key non-obvious points:
 
 - **`ate-env-api` keeps no local durable state**: In-memory state is `ate.Client.guestPool`
   (`evictGuest` on `Delete`), `routerConns` (`-router-pool-size`), `boundedAwakeCache`
-  (`-reactive-wake`), `mcp.Server`, `imageTemplateLocks`, and `internal/envstore`. Under
-  `-environment-store=configmaps` (`-environment-store-qps`, `-environment-store-burst`),
-  `internal/envstore` keeps one `ConfigMap` per actor UID (`SweepOrphans`, `ActorUIDs`).
+  (`-reactive-wake`), `mcp.Server`, `imageTemplateLocks`, `internal/envstore`, and
+  `internal/snapstore`. Under `-environment-store=configmaps` (`-environment-store-qps`,
+  `-environment-store-burst`), `internal/envstore` keeps one `ConfigMap` per actor UID
+  (`SweepOrphans`, `ActorUIDs`) plus `ate-env-recreate.<atespace>.<template>` guard `ConfigMap`s
+  labeled `ate-env.dev/recreate-guard=true` for cross-replica `AE-5` coordination
+  (`SweepRecreateGuards`), and `internal/snapstore` runs a separate informer on the same client over
+  `ate-snap.<atespace>.<id>` `ConfigMap`s labeled `ate-env.dev/snapshot-atespace` for snapshot
+  labels, deadlines, deferred snapshot deletion, and ephemeral `fork-*` tag cleanup
+  (`SweepSnapshots`, `SweepOrphans`, `TagUIDs`, `SN-7` to `SN-10`, `SN-16`, `SN-17`). Under
+  `--template-gc-idle` (with `--environment-store=configmaps`), `envstore.TemplateStore` runs
+  another informer on the same client over `ate-env-tmpl.<atespace>.<template>` `ConfigMap`s labeled
+  `ate-env.dev/template-atespace` and keeps the unlabeled `ate-env-template-gc` epoch `ConfigMap`
+  (`RunTemplateGCSweep`, `SweepTemplates`, `SweepTemplateRecords`, `TG-9` to `TG-38`, `TG-40` to
+  `TG-45`).
 - **Substrate control plane (`ateapi`) is the source of truth**: Stores actor records, templates,
   worker pool allocations, and state transitions in PostgreSQL.
 - **Snapshots**: Suspended actors persist memory pages and filesystem layers in object storage
@@ -364,13 +420,15 @@ Key non-obvious points:
 1. **Client to `ate-env-api`**: `internal/hostcheck` protects local browser port-forwarding against
    DNS rebinding across HTTP endpoints (`/healthz`, MCP, port proxy). `apiservice.Authenticator`
    gives each gRPC, MCP and port-proxy request a principal: `token:static` for the constant-time
-   checked token of `-auth-token-file` (and port capabilities), `token:<name>` for a token of
+   checked token of `-auth-token-file` (and `v1` port capabilities), `token:<name>` for a token of
    `-auth-tokens-file` (`apiservice.NamedTokens`), `mtls:<SPIFFE ID>` for a client certificate of
    `-tls-client-ca-file`, `oidc:<provider>:<sub>` for an ID token of a provider of
    `-oidc-config-file` (`apiservice.OIDCAuth`), and `anonymous` without an authenticator
-   (`GET /healthz` is exempt from auth). With `-authz-policy-file`, `apiservice.Authorizer` checks
-   principal-to-atespace bindings across gRPC, MCP and the port proxy before any control-plane call,
-   wake or router dial.
+   (`GET /healthz` is exempt from auth). A `v2` port capability, signed with a key of
+   `-port-capability-key-file` (`apiservice.PortCapabilityKeys`) and minted by `MintPortCapability`
+   for the caller's principal, gives the principal it carries. With `-authz-policy-file`,
+   `apiservice.Authorizer` checks principal-to-atespace bindings across gRPC, MCP and the port proxy
+   before any control-plane call, wake or router dial.
 2. **`ate-env-api` to Substrate control plane**: Authenticated using optional Kubernetes
    ServiceAccount projected bearer tokens (`-ateapi-token-file`).
 3. **`ate-env-api` to actors**: Routed through `atenet` over mTLS using SPIFFE client certificates.

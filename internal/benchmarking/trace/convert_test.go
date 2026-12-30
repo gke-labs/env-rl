@@ -18,16 +18,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
-	"github.com/agent-substrate/env/internal/benchmarking/swebench"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/swebench"
 )
 
 type chainFakeSandbox struct {
@@ -512,6 +514,205 @@ func TestConvertTraceSafeReplayWritesAndReadFile(t *testing.T) {
 	}
 	if be.lastSB == nil || len(be.lastSB.readPaths) != 2 || be.lastSB.readPaths[0] != traj.Steps[0].Write.Path || be.lastSB.readPaths[1] != traj.Steps[0].Write.Path {
 		t.Fatalf("readPaths = %v, want [%s %s]", be.lastSB.readPaths, traj.Steps[0].Write.Path, traj.Steps[0].Write.Path)
+	}
+}
+
+// TestConvertTraceSafeReplayArchiveProducerAndRead checks that
+// -safe-replay-writes does not emit a read whose producer it removed (issue
+// #315). A command that only creates an archive under /tmp/ is kept with its
+// read. When a removed hide command created the archive, the read is removed
+// and counted, until a kept step writes the archive again.
+func TestConvertTraceSafeReplayArchiveProducerAndRead(t *testing.T) {
+	line := func(ts int, rest string) string {
+		return fmt.Sprintf(`{"schema_version":"v1","ts":"2026-01-01T00:00:%02dZ","step":1,"env":"e",%s,"ok":true,"dur_ms":1}`+"\n", ts, rest)
+	}
+	exec := func(ts int, script string) string {
+		return line(ts, fmt.Sprintf(`"op":"exec","command":["bash","-c",%q],"exit":0`, script))
+	}
+	read := func(ts int, p string) string {
+		return line(ts, fmt.Sprintf(`"op":"read_file","path":%q,"bytes":80`, p))
+	}
+	const archive = "/tmp/r2e_tests.tar.gz"
+	const hide = "test -d /r2e_tests && tar -C / -czf /tmp/r2e_tests.tar.gz r2e_tests && rm -rf /r2e_tests"
+	create := line(0, `"op":"create"`)
+	del := line(9, `"op":"delete"`)
+
+	type step struct{ run, read, write string }
+	cases := []struct {
+		name  string
+		trace string
+		safe  bool
+		want  []step
+		stats ConvertStats
+	}{
+		{
+			name:  "issue sequence, safe: create-only producer and its read are kept",
+			trace: create + exec(1, "tar -czf /tmp/r2e_tests.tar.gz /r2e_tests") + read(2, archive) + del,
+			safe:  true,
+			want:  []step{{run: "bash -c 'tar -czf /tmp/r2e_tests.tar.gz /r2e_tests'"}, {read: archive}},
+		},
+		{
+			name:  "issue sequence, default mode: unchanged",
+			trace: create + exec(1, "tar -czf /tmp/r2e_tests.tar.gz /r2e_tests") + read(2, archive) + del,
+			want:  []step{{run: "bash -c 'tar -czf /tmp/r2e_tests.tar.gz /r2e_tests'"}, {read: archive}},
+		},
+		{
+			name:  "hide removed: dependent read removed and counted, unrelated read kept",
+			trace: create + exec(1, hide) + read(2, "/tmp/sub/../r2e_tests.tar.gz") + read(3, "/testbed/setup.py") + del,
+			safe:  true,
+			want:  []step{{read: "/testbed/setup.py"}},
+			stats: ConvertStats{RemovedDestructiveOps: 1, RemovedDependentReads: 1},
+		},
+		{
+			name:  "hide in default mode: both kept",
+			trace: create + exec(1, hide) + read(2, archive) + del,
+			want:  []step{{run: "bash -c '" + hide + "'"}, {read: archive}},
+		},
+		{
+			name: "hide removed, then a kept write of the archive: read kept",
+			trace: create + exec(1, hide) +
+				line(2, `"op":"write_file","path":"/tmp/r2e_tests.tar.gz","bytes":4`) + read(3, archive) + del,
+			safe:  true,
+			want:  []step{{write: archive}, {read: archive}},
+			stats: ConvertStats{RemovedDestructiveOps: 1},
+		},
+		{
+			name:  "attached -f and -C: create-only producer and its read are kept",
+			trace: create + exec(1, "tar -C/ -czf/tmp/r2e_tests.tar.gz r2e_tests") + read(2, archive) + del,
+			safe:  true,
+			want:  []step{{run: "bash -c 'tar -C/ -czf/tmp/r2e_tests.tar.gz r2e_tests'"}, {read: archive}},
+		},
+		{
+			name:  "hide with attached -f removed: dependent read removed and counted",
+			trace: create + exec(1, "tar -C/src/f -czf/tmp/r2e_tests.tar.gz r2e_tests && rm -rf /r2e_tests") + read(2, archive) + del,
+			safe:  true,
+			want:  []step{{run: "true"}},
+			stats: ConvertStats{RemovedDestructiveOps: 1, RemovedDependentReads: 1},
+		},
+		{
+			name: "hide removed, then a kept tar recreates the archive: first read dropped, second kept",
+			trace: create + exec(1, hide) + read(2, archive) +
+				exec(3, "tar -czf /tmp/r2e_tests.tar.gz /r2e_tests") + read(4, archive) + del,
+			safe:  true,
+			want:  []step{{run: "bash -c 'tar -czf /tmp/r2e_tests.tar.gz /r2e_tests'"}, {read: archive}},
+			stats: ConvertStats{RemovedDestructiveOps: 1, RemovedDependentReads: 1},
+		},
+		{
+			name: "redirections are still removed and not tracked as archive producers",
+			trace: create +
+				exec(1, "tar -czf /tmp/r2e_tests.tar.gz /r2e_tests > /r2e_tests/overwrite") +
+				exec(2, "tar -czf /tmp/r2e_tests.tar.gz /r2e_tests < /dev/null") +
+				exec(3, "tar -czf /tmp/r2e_tests.tar.gz /r2e_tests 2>/dev/null") +
+				read(4, archive) + del,
+			safe:  true,
+			want:  []step{{read: archive}},
+			stats: ConvertStats{RemovedDestructiveOps: 3},
+		},
+		{
+			name: "duplicate -f, attached -C without -c, and dashed -cfz are still removed",
+			trace: create +
+				exec(1, "tar -czf /testbed/r2e_tests.tar.gz -f /tmp/r2e_tests.tar.gz /r2e_tests") +
+				exec(2, "tar -C/abc -f /tmp/r2e_tests.tar.gz /r2e_tests") +
+				exec(3, "tar -cfz /tmp/r2e_tests.tar.gz /r2e_tests") + del,
+			safe:  true,
+			want:  []step{{run: "true"}},
+			stats: ConvertStats{RemovedDestructiveOps: 3},
+		},
+		{
+			name:  "extract and archive outside /tmp are still removed",
+			trace: create + exec(1, "tar -xzf /tmp/r2e_tests.restore.tar.gz -C /testbed") + exec(2, "tar -czf /testbed/r2e_tests.tar.gz /r2e_tests") + del,
+			safe:  true,
+			want:  []step{{run: "true"}},
+			stats: ConvertStats{RemovedDestructiveOps: 2},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			conv, err := ConvertTrace(strings.NewReader(tc.trace), ConvertOptions{SafeReplayWrites: tc.safe})
+			if err != nil {
+				t.Fatalf("ConvertTrace: %v", err)
+			}
+			if !reflect.DeepEqual(conv.Stats, tc.stats) {
+				t.Errorf("stats = %+v, want %+v", conv.Stats, tc.stats)
+			}
+			var got []step
+			for _, s := range conv.Representative.Steps {
+				g := step{run: s.Run}
+				if s.Read != nil {
+					g.read = s.Read.Path
+				}
+				if s.Write != nil {
+					g.write = s.Write.Path
+				}
+				got = append(got, g)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("steps = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTarCreateArchive(t *testing.T) {
+	cases := []struct {
+		clause string
+		want   string
+		ok     bool
+	}{
+		{clause: "tar -C / -czf /tmp/a.tar.gz dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar -czf/tmp/r2e_tests.tar.gz /r2e_tests", want: "/tmp/r2e_tests.tar.gz", ok: true},
+		{clause: "tar -czf'/tmp/a.tar.gz' dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: `tar -czf "/tmp/a.tar.gz" dir`, want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar -C/src/x -czf /tmp/a.tar.gz dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar -C/src/f -czf /tmp/a.tar.gz dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar -C -x -czf /tmp/a.tar.gz dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar czf /tmp/a.tar.gz dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar cfz /tmp/a.tar.gz dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar cCf / /tmp/a.tar.gz dir", want: "/tmp/a.tar.gz", ok: true},
+		{clause: "tar -cfz /tmp/a.tar.gz dir", want: "z", ok: true},
+		{clause: "tar czf/tmp/a.tar.gz dir", ok: false},
+		{clause: "tar -C/abc -f /tmp/a.tar.gz dir", ok: false},
+		{clause: "tar -C/src/c -f /tmp/a.tar.gz dir", ok: false},
+		{clause: "tar -C/src/c -f/tmp/a.tar.gz dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz -f /tmp/b.tar.gz dir", ok: false},
+		{clause: `tar -czf "" -f /tmp/b.tar.gz dir`, ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz -f", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz -C", ok: false},
+		{clause: "tar -czf - dir", ok: false},
+		{clause: "tar -czf '/tmp/a b.tar.gz' dir", ok: false},
+		{clause: "tar -C '/tmp/a -c' -f /tmp/a.tar.gz dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz dir > /testbed/out", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz dir >> /testbed/out", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz dir < /tmp/in", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz dir 2>/dev/null", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz -I gzip dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz -g /testbed/snap dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz --remove-files dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz '--remove-files' dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz '--exclude=*.pyc' dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz '--checkpoint-action=exec=sh /tmp/x' dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz '-I/bin/sh' dir", ok: false},
+		{clause: "tar -f /tmp/a.tar.gz 'foo -c bar'", ok: false},
+		{clause: `tar -czf /tmp/a.tar.gz \--remove-files dir`, ok: false},
+		{clause: `tar -czf /tmp/\.\./testbed/a.tar.gz dir`, ok: false},
+		{clause: `tar -czf /tmp/a\ b.tar.gz dir`, ok: false},
+		{clause: `tar -f /tmp/a.tar.gz "a\" -c "b\"`, ok: false},
+		{clause: "tar -c /r2e_tests # -f /tmp/a.tar.gz", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz {--remove-files,/r2e_tests}", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz dir{", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz dir}", ok: false},
+		{clause: "tar - -czf /tmp/a.tar.gz dir", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz -", ok: false},
+		{clause: "tar -czf /tmp/a.tar.gz '-'", ok: false},
+		{clause: `tar "" -czf /tmp/a.tar.gz dir`, ok: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.clause, func(t *testing.T) {
+			got, ok := tarCreateArchive(tc.clause)
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("tarCreateArchive(%q) = (%q, %v), want (%q, %v)", tc.clause, got, ok, tc.want, tc.ok)
+			}
+		})
 	}
 }
 

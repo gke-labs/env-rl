@@ -24,10 +24,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/internaltest/testcerts"
-	"github.com/agent-substrate/env/internal/portproxy"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/internaltest/testcerts"
+	"github.com/gke-labs/env-rl/internal/portproxy"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -109,8 +109,8 @@ func TestCA45NamedTokenPrincipal(t *testing.T) {
 	}
 	named := namedTokens(t)
 	for name, auth := range map[string]*apiservice.Authenticator{
-		"named only":       apiservice.NewAuthenticator(nil, named, false, nil),
-		"static and named": apiservice.NewAuthenticator(static, named, false, nil),
+		"named only":       apiservice.NewAuthenticator(nil, named, false, nil, nil),
+		"static and named": apiservice.NewAuthenticator(static, named, false, nil, nil),
 	} {
 		call, serverCA := principalServer(t, auth, "")
 		for token, want := range map[string]string{aliceToken: "token:alice", bobToken: "token:bob"} {
@@ -149,7 +149,7 @@ func TestCA45SpanEnduserID(t *testing.T) {
 	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
 	t.Cleanup(func() { otel.SetTracerProvider(prev) })
 
-	srv := grpc.NewServer(grpcServerOptions(apiservice.NewAuthenticator(nil, namedTokens(t), false, nil), nil, nil, true)...)
+	srv := grpc.NewServer(grpcServerOptions(apiservice.NewAuthenticator(nil, namedTokens(t), false, nil, nil), nil, nil, true)...)
 	ateenvv1alpha.RegisterEnvironmentServiceServer(srv, stubEnvironments{})
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

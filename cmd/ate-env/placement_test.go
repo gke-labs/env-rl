@@ -24,7 +24,7 @@ import (
 	"testing"
 	"time"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -121,7 +121,7 @@ func servePlacementStub(t *testing.T) (*placementStub, string) {
 // runCLI runs ate-env with args and returns its stdout and error.
 func runCLI(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	root := newRootCommand(args)
+	root := newRootCommand(args, nil)
 	var out bytes.Buffer
 	root.SetOut(&out)
 	root.SetErr(&out)

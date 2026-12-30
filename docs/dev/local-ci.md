@@ -41,6 +41,9 @@ KEEP_CLUSTER=1 make ci-e2e
 # Also run RS-32: lower the router's --route-timeout to 30s for the resume tests, then restore it
 RS32_ROUTE_TIMEOUT=1 make ci-e2e
 
+# Also run TG-39: enable template GC (1h idle, 20m failed idle) and wait about 26 min for cleanup
+TG39_TEMPLATE_GC=1 make ci-e2e
+
 # Fast iteration: reuse an existing cluster without re-creating or deleting it
 REUSE_CLUSTER=sbx-e2e-abc123 make ci-e2e
 

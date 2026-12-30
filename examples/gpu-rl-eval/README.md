@@ -10,7 +10,7 @@ without modifying the upstream Dockerfile.
 | [`register-templates.sh`](./register-templates.sh) | Renders and registers `ROOTFS` `ActorTemplate` manifests |
 | [`rsi_bench_pdhg.py`](./rsi_bench_pdhg.py) | Two-episode RSI-bench `tasks/improve-pdhg` CUDA evaluation loop |
 | [`mle_bench_eval.py`](./mle_bench_eval.py) | Two-episode MLE-bench framework check, training, and grading loop |
-| [`_gpu_rl_common.py`](./_gpu_rl_common.py) | Shared CLI flags, readiness polling, `bash` runner, and `snapshotConfig` patcher |
+| [`_gpu_rl_common.py`](./_gpu_rl_common.py) | Shared CLI flags, readiness polling, `bash` runner, and `snapshotConfig` / GPU selector patcher |
 | [`tests/test_gpu_rl_eval.py`](./tests/test_gpu_rl_eval.py) | Offline unit tests (no GPU or cluster required) |
 
 ## Prerequisites
@@ -98,8 +98,15 @@ Uncomment `spec.template.nodeSelector` in [`workerpool.yaml`](./workerpool.yaml)
 to a specific GPU node label.
 
 Keep the GPU pool's `ate-env/workerpool` label disjoint from non-GPU pools, and keep a
-`workerSelector` on other templates. Placement does not filter on GPU usage, so a template without
-a selector can land on the GPU pool. An actor placed on a GPU worker also receives every GPU on
+`workerSelector` on other templates. Substrate builds with GPU placement opt-in
+([gke-labs/substrate-rl#61](https://github.com/gke-labs/substrate-rl/pull/61), after
+`substrate-rl-1.1-2026-12-16`) give a GPU worker only to actors whose template names the reserved
+key `rl.ate.dev/nvidia-gpu` in its worker selector, and give a GPU pool without the
+`rl.ate.dev/nvidia-gpu: "true"` label no actors at all. [`workerpool.yaml`](./workerpool.yaml)
+carries that label and [`register-templates.sh`](./register-templates.sh) adds the key to each
+template; earlier builds ignore both. On those earlier builds placement does not filter on GPU
+usage, so a template without a selector can land on the GPU pool. An actor placed on a GPU worker
+also receives every GPU on
 that pod, and `runsc --nvproxy` forwards ioctls to the host NVIDIA driver, which widens the host
 attack surface compared to CPU-only gVisor. Review
 [docs/security/threat-model.md](../../docs/security/threat-model.md) before sharing GPU pools across
@@ -111,9 +118,10 @@ untrusted workloads.
 `preferredFidelity: SNAPSHOT_FIDELITY_MEMORY` and omits `goldenSnapshotConfig`
 ([issue #216](https://github.com/gke-labs/env-rl/issues/216)).
 [`register-templates.sh`](./register-templates.sh) calls `ate-env manifest template`, patches
-`snapshotConfig` through [`_gpu_rl_common.py`](./_gpu_rl_common.py), and registers each template
-with `kubectl-ate`. `apiservice.DeriveImageTemplate` clones the base template with `proto.Clone`,
-so derived templates created with `rootfs_image` keep the patched `snapshotConfig`.
+`snapshotConfig` and adds `rl.ate.dev/nvidia-gpu: "true"` to `workerSelector.matchLabels` through
+[`_gpu_rl_common.py`](./_gpu_rl_common.py), and registers each template with `kubectl-ate`.
+`apiservice.DeriveImageTemplate` clones the base template with `proto.Clone`, so derived templates
+created with `rootfs_image` keep the patched `snapshotConfig` and worker selector.
 
 ```bash
 RSI_IMAGE="${IMAGE_REPO}/rsi-improve-pdhg@sha256:<digest>" \
