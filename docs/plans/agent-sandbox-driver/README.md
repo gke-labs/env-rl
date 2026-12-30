@@ -570,12 +570,19 @@ reaches the driver. The driver check stays as the guard for a direct driver call
 without PR 1a.
 
 PR 1a does not change the conditions on which the fleet calls `_ensure_server_features()`. They are
-those of the label and time-to-live hooks. Thus these paths do not reach the fleet check:
+those of the label and time-to-live hooks. Thus these paths do not get the `PreflightError` of the
+fleet check:
 
 - **`run()` with no loaded task.** `AsyncSandboxFleet.run()` skips the function with each strategy.
   `SandboxFleet.run()` skips it with `none`; its other strategies call `preflight()` and raise
   `PreflightError`. A run that skips the function makes no warm call and no acquire, creates no
   object and returns an empty list.
+- **A policy that only the call carries.** The condition of the hook reads
+  `FleetConfig.egress_policy` and the loaded tasks. It does not read the arguments of a call. An
+  `acquire` of a task with a policy that is not loaded, or an `egress_policy=` argument of
+  `warm_images`, `warm_image` or `set_pool_replicas`, calls the function, which does not call the
+  hook. The driver check then raises `SandboxProtocolError` (`AD-32`) and not `PreflightError`
+  (`AD-21`).
 - **Calls with zero replicas, `unwarm_image` and `pool_size`.** `warm_images(..., replicas=0)` makes
   no driver call. `set_pool_replicas(image, 0)` calls the driver. `unwarm_image` and `pool_size`
   call it for an image that the fleet has a template for. With a policy, the driver check refuses
