@@ -26,7 +26,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
 )
 
 // DefaultUnpackFactor is the ratio of an image's unpacked size on a node to

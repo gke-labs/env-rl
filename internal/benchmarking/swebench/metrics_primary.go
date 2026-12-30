@@ -20,7 +20,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
 )
 
 func promSeriesWindowDelta(ps schema.PrometheusSeries) float64 {

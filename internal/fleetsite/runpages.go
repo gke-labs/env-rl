@@ -82,7 +82,7 @@ type phaseRow struct {
 // runReportOrder is RunReport.ORDER (clients/python/src/ate_env_rl/observability.py).
 var runReportOrder = []string{
 	"preflight", "plan", "preflight_images", "ensure_template", "preflight_golden", "preflight_probe",
-	"warm_pool", "acquire", "process", "recycle", "release", "reap", "teardown",
+	"warm_pool", "acquire", "fork", "process", "recycle", "release", "reap", "teardown",
 }
 
 // phaseRows orders the phases as RunReport.ORDER, then the others by name

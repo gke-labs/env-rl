@@ -17,7 +17,7 @@ package reporter
 import (
 	"context"
 
-	"github.com/agent-substrate/env/internal/inventory"
+	"github.com/gke-labs/env-rl/internal/inventory"
 	"go.ate.dev/substrate/pkg/client/clientset/versioned"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"

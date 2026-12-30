@@ -25,8 +25,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/internaltest/testcerts"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/internaltest/testcerts"
 )
 
 // TestSL19RunVerifiesTheControlPlane checks SL-19 and SL-20 through runCmd

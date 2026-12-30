@@ -27,8 +27,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
-	"github.com/agent-substrate/env/internal/benchmarking/swebench"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/swebench"
 )
 
 // CommandExecutor abstracts command execution so `RealJobDriver` can be tested

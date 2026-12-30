@@ -30,7 +30,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
 )
 
 // CollectRequest configures a scoped and pluggable measurement collection pass.

@@ -15,13 +15,17 @@
 package filesystem
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -39,7 +43,8 @@ type Config struct {
 	// An empty string or a path that cleans to "/" disables boundary checking.
 	// Confined paths resolve through os.Root, which rejects absolute symlinks even
 	// when they point inside the root and relative symlinks that leave and re-enter
-	// it. Non-root users need read permission on traversed directories.
+	// it. Processes without CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH, including root
+	// in default Substrate actors, need read permission on traversed directories.
 	RootDirectory string
 	// ReadBufferSize is the buffer size used for streaming file reads.
 	ReadBufferSize int
@@ -177,6 +182,54 @@ func mkdirAllAt(root *os.Root, name string, perm os.FileMode) error {
 	return os.MkdirAll(name, perm)
 }
 
+func lstatAt(root *os.Root, name string) (os.FileInfo, error) {
+	if root != nil {
+		return root.Lstat(name)
+	}
+	return os.Lstat(name)
+}
+
+func renameAt(root *os.Root, oldname, newname string) error {
+	if root != nil {
+		return root.Rename(oldname, newname)
+	}
+	return os.Rename(oldname, newname)
+}
+
+func removeAt(root *os.Root, name string) error {
+	if root != nil {
+		return root.Remove(name)
+	}
+	return os.Remove(name)
+}
+
+func createTempAt(root *os.Root, dir, prefix string) (*os.File, string, error) {
+	var randBuf [8]byte
+	for range 16 {
+		if _, err := rand.Read(randBuf[:]); err != nil {
+			return nil, "", fmt.Errorf("generate temporary file name: %w", err)
+		}
+		name := filepath.Join(dir, prefix+hex.EncodeToString(randBuf[:]))
+		var (
+			f   *os.File
+			err error
+		)
+		if root != nil {
+			f, err = root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+		} else {
+			f, err = os.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
+		}
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		return f, name, nil
+	}
+	return nil, "", errors.New("exhausted retries creating temporary file")
+}
+
 // ReadFile streams the contents of a file in chunks to prevent memory bloat/OOM.
 func (s *Service) ReadFile(req *ateenvv1alpha.ReadFileRequest, stream ateenvv1alpha.FileSystemService_ReadFileServer) error {
 	reqPath := req.GetPath()
@@ -233,10 +286,12 @@ func (s *Service) ReadFile(req *ateenvv1alpha.ReadFileRequest, stream ateenvv1al
 	}
 	defer f.Close()
 
+	h := sha256.New()
 	buf := make([]byte, s.readBufferSize)
 	for {
 		n, readErr := f.Read(buf)
 		if n > 0 {
+			_, _ = h.Write(buf[:n])
 			if err := stream.Send(&ateenvv1alpha.ReadFileResponse{
 				Chunk: buf[:n],
 			}); err != nil {
@@ -247,24 +302,55 @@ func (s *Service) ReadFile(req *ateenvv1alpha.ReadFileRequest, stream ateenvv1al
 			break
 		}
 		if readErr != nil {
-			return status.Errorf(codes.Internal, "failed to read file %q: %v", req.GetPath(), readErr)
+			return status.Errorf(codes.Internal, "failed to read file %q: %v", reqPath, readErr)
 		}
 	}
 
-	return nil
+	return stream.Send(&ateenvv1alpha.ReadFileResponse{
+		Sha256: hex.EncodeToString(h.Sum(nil)),
+	})
+}
+
+// isValidSHA256Hex reports whether s is 64 ASCII lowercase hexadecimal
+// characters ([0-9a-f]{64}).
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := range len(s) {
+		b := s[i]
+		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // WriteFile streams file chunks directly to disk with constant O(1) memory.
 func (s *Service) WriteFile(stream ateenvv1alpha.FileSystemService_WriteFileServer) error {
-	var f *os.File
-	var totalBytes int64
-	var filePath string
-	var reqPath string
+	var (
+		f                      *os.File
+		stagedRoot             *os.Root
+		totalBytes             int64
+		filePath               string
+		reqPath                string
+		expectedSHA256         string
+		staged                 bool
+		tempPath               string
+		reqMode                uint32
+		existingRegularMode    os.FileMode
+		hasExistingRegularMode bool
+	)
+	h := sha256.New()
 
 	defer func() {
 		if f != nil {
 			_ = f.Close()
 		}
+		if tempPath != "" {
+			_ = removeAt(stagedRoot, tempPath)
+		}
+		closeRoot(stagedRoot)
 	}()
 
 	for {
@@ -274,13 +360,67 @@ func (s *Service) WriteFile(stream ateenvv1alpha.FileSystemService_WriteFileServ
 			if f == nil {
 				return status.Error(codes.InvalidArgument, "no file data received")
 			}
-			if err := f.Close(); err != nil {
+
+			gotSHA256 := hex.EncodeToString(h.Sum(nil))
+			if staged {
+				// Compare the digest while f is still open at 0600, then chmod
+				// through the open file descriptor before closing to avoid a
+				// path-based symlink swap race on os.Chmod.
+				if gotSHA256 != expectedSHA256 {
+					closeErr := f.Close()
+					f = nil
+					if closeErr != nil {
+						return status.Errorf(codes.Internal, "failed to close file %q: %v", reqPath, closeErr)
+					}
+					return status.Errorf(codes.DataLoss, "sha256 mismatch for %q: expected %s, got %s", reqPath, expectedSHA256, gotSHA256)
+				}
+
+				finalMode := os.FileMode(0644)
+				if hasExistingRegularMode {
+					finalMode = existingRegularMode
+				} else {
+					if reqMode != 0 {
+						finalMode = os.FileMode(reqMode).Perm()
+					}
+					var umaskErr error
+					finalMode, umaskErr = applyProcessUmask(stagedRoot, filepath.Dir(tempPath), finalMode)
+					if umaskErr != nil {
+						if isPathEscape(umaskErr) {
+							return s.deniedPath(reqPath)
+						}
+						return status.Errorf(codes.Internal, "failed to chmod file %q: %v", reqPath, umaskErr)
+					}
+				}
+				if err := f.Chmod(finalMode); err != nil {
+					return status.Errorf(codes.Internal, "failed to chmod file %q: %v", reqPath, err)
+				}
+				if err := f.Close(); err != nil {
+					f = nil
+					return status.Errorf(codes.Internal, "failed to close file %q: %v", reqPath, err)
+				}
 				f = nil
-				return status.Errorf(codes.Internal, "failed to close file %q: %v", reqPath, err)
+
+				if err := renameAt(stagedRoot, tempPath, filePath); err != nil {
+					if isPathEscape(err) {
+						return s.deniedPath(reqPath)
+					}
+					return status.Errorf(codes.Internal, "failed to rename file %q: %v", reqPath, err)
+				}
+				tempPath = ""
+			} else {
+				if err := f.Close(); err != nil {
+					f = nil
+					return status.Errorf(codes.Internal, "failed to close file %q: %v", reqPath, err)
+				}
+				f = nil
+				if expectedSHA256 != "" && gotSHA256 != expectedSHA256 {
+					return status.Errorf(codes.DataLoss, "sha256 mismatch for %q: expected %s, got %s", reqPath, expectedSHA256, gotSHA256)
+				}
 			}
-			f = nil
+
 			return stream.SendAndClose(&ateenvv1alpha.WriteFileResponse{
 				BytesWritten: totalBytes,
+				Sha256:       gotSHA256,
 			})
 		}
 		if err != nil {
@@ -296,57 +436,120 @@ func (s *Service) WriteFile(stream ateenvv1alpha.FileSystemService_WriteFileServ
 			}
 			filePath = validatedPath
 
-			// Without a seek offset the file is replaced; with one, existing
-			// content is preserved and writing starts at the offset.
-			if req.GetSeekOffset() < 0 {
+			seekOffset := req.GetSeekOffset()
+			if seekOffset < 0 {
 				return status.Error(codes.InvalidArgument, "seek_offset cannot be negative")
 			}
-			flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
-			if req.GetSeekOffset() > 0 {
-				flags = os.O_CREATE | os.O_WRONLY
+
+			expectedSHA256 = req.GetExpectedSha256()
+			if expectedSHA256 != "" && !isValidSHA256Hex(expectedSHA256) {
+				return status.Error(codes.InvalidArgument, "expected_sha256 must be 64 lowercase hexadecimal characters")
 			}
 
-			var root *os.Root
-			if s.rootDir != "" {
-				root, err = s.openRoot(true)
+			reqMode = req.GetMode()
+			staged = expectedSHA256 != "" && seekOffset == 0
+			if staged {
+				if s.rootDir != "" && filePath == "." {
+					return status.Error(codes.InvalidArgument, "cannot overwrite sandbox root directory")
+				}
+
+				if s.rootDir != "" {
+					stagedRoot, err = s.openRoot(true)
+					if err != nil {
+						if errors.Is(err, os.ErrPermission) {
+							return status.Errorf(codes.PermissionDenied, "permission denied opening %q: %v", reqPath, err)
+						}
+						return status.Errorf(codes.Internal, "failed to create file %q: %v", reqPath, err)
+					}
+				}
+
+				if info, statErr := lstatAt(stagedRoot, filePath); statErr == nil {
+					if info.IsDir() {
+						return status.Error(codes.InvalidArgument, "target path is a directory")
+					}
+					if info.Mode().IsRegular() {
+						existingRegularMode = info.Mode().Perm()
+						hasExistingRegularMode = true
+					}
+				} else if !errors.Is(statErr, os.ErrNotExist) {
+					if isPathEscape(statErr) {
+						return s.deniedPath(reqPath)
+					}
+					if errors.Is(statErr, os.ErrPermission) {
+						return status.Errorf(codes.PermissionDenied, "permission denied opening %q: %v", reqPath, statErr)
+					}
+					return status.Errorf(codes.Internal, "failed to stat file %q: %v", reqPath, statErr)
+				}
+
+				dir := filepath.Dir(filePath)
+				if dir != "" && dir != "." {
+					if err := mkdirAllAt(stagedRoot, dir, 0755); err != nil {
+						if isPathEscape(err) {
+							return s.deniedPath(reqPath)
+						}
+						return status.Errorf(codes.Internal, "failed to create parent directories for %q: %v", reqPath, err)
+					}
+				}
+
+				f, tempPath, err = createTempAt(stagedRoot, dir, ".sha256-")
 				if err != nil {
+					if isPathEscape(err) {
+						return s.deniedPath(reqPath)
+					}
 					if errors.Is(err, os.ErrPermission) {
 						return status.Errorf(codes.PermissionDenied, "permission denied opening %q: %v", reqPath, err)
 					}
 					return status.Errorf(codes.Internal, "failed to create file %q: %v", reqPath, err)
 				}
-			}
+			} else {
+				// Without a seek offset the file is replaced; with one, existing
+				// content is preserved and writing starts at the offset.
+				flags := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+				if seekOffset > 0 {
+					flags = os.O_CREATE | os.O_WRONLY
+				}
 
-			// Ensure parent directory exists
-			dir := filepath.Dir(filePath)
-			if dir != "" && dir != "." {
-				if err := mkdirAllAt(root, dir, 0755); err != nil {
-					closeRoot(root)
+				var root *os.Root
+				if s.rootDir != "" {
+					root, err = s.openRoot(true)
+					if err != nil {
+						if errors.Is(err, os.ErrPermission) {
+							return status.Errorf(codes.PermissionDenied, "permission denied opening %q: %v", reqPath, err)
+						}
+						return status.Errorf(codes.Internal, "failed to create file %q: %v", reqPath, err)
+					}
+				}
+
+				dir := filepath.Dir(filePath)
+				if dir != "" && dir != "." {
+					if err := mkdirAllAt(root, dir, 0755); err != nil {
+						closeRoot(root)
+						if isPathEscape(err) {
+							return s.deniedPath(reqPath)
+						}
+						return status.Errorf(codes.Internal, "failed to create parent directories for %q: %v", reqPath, err)
+					}
+				}
+
+				mode := os.FileMode(0644)
+				if reqMode != 0 {
+					mode = os.FileMode(reqMode).Perm()
+				}
+
+				f, err = openFileAt(root, filePath, flags, mode)
+				if err != nil {
 					if isPathEscape(err) {
 						return s.deniedPath(reqPath)
 					}
-					return status.Errorf(codes.Internal, "failed to create parent directories for %q: %v", reqPath, err)
+					if errors.Is(err, os.ErrPermission) {
+						return status.Errorf(codes.PermissionDenied, "permission denied opening %q: %v", reqPath, err)
+					}
+					return status.Errorf(codes.Internal, "failed to create file %q: %v", reqPath, err)
 				}
-			}
-
-			mode := os.FileMode(0644)
-			if req.GetMode() != 0 {
-				mode = os.FileMode(req.GetMode()).Perm()
-			}
-
-			f, err = openFileAt(root, filePath, flags, mode)
-			if err != nil {
-				if isPathEscape(err) {
-					return s.deniedPath(reqPath)
-				}
-				if errors.Is(err, os.ErrPermission) {
-					return status.Errorf(codes.PermissionDenied, "permission denied opening %q: %v", reqPath, err)
-				}
-				return status.Errorf(codes.Internal, "failed to create file %q: %v", reqPath, err)
-			}
-			if req.GetSeekOffset() > 0 {
-				if _, err := f.Seek(req.GetSeekOffset(), io.SeekStart); err != nil {
-					return status.Errorf(codes.Internal, "failed to seek in file %q: %v", reqPath, err)
+				if seekOffset > 0 {
+					if _, err := f.Seek(seekOffset, io.SeekStart); err != nil {
+						return status.Errorf(codes.Internal, "failed to seek in file %q: %v", reqPath, err)
+					}
 				}
 			}
 		}
@@ -358,6 +561,7 @@ func (s *Service) WriteFile(stream ateenvv1alpha.FileSystemService_WriteFileServ
 			if writeErr != nil {
 				return status.Errorf(codes.Internal, "failed to write to file %q: %v", reqPath, writeErr)
 			}
+			_, _ = h.Write(chunk[:n])
 			totalBytes += int64(n)
 		}
 	}

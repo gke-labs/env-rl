@@ -25,8 +25,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/internaltest/synctestrapid"
-	"github.com/agent-substrate/env/internal/telemetry"
+	"github.com/gke-labs/env-rl/internal/internaltest/synctestrapid"
+	"github.com/gke-labs/env-rl/internal/telemetry"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"

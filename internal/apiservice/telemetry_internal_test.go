@@ -22,7 +22,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/telemetry"
+	"github.com/gke-labs/env-rl/internal/telemetry"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/metadata"
 )

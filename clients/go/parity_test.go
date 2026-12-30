@@ -29,7 +29,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakecontrol"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
@@ -37,8 +37,8 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
 
-	"github.com/agent-substrate/env/clients/go"
-	"github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/clients/go"
+	"github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"

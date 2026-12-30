@@ -415,11 +415,12 @@ Non-infrastructure outcomes stay unchanged:
 - In-guest command failures and timeouts (`return_code` 137) still return `ExecResult`.
 - Missing-file errors from the guest (`file "<path>" not found`) stay `NotFoundError`, even when
   the path contains `actor` or `environment` (such as `/testbed/factory.py`).
-- Guest filesystem `INTERNAL` errors from `ReadFile` and `WriteFile` (such as a read-only
-  filesystem or opening a directory) stay `RpcError`, guest filesystem permission errors (path
-  outside the sandbox root or permission denied reading or opening a file) stay
-  `PermissionDeniedError`, and guest filesystem argument rejections (empty path, negative
-  `seek_offset`, or empty write stream) stay `InvalidArgumentError`.
+- Guest filesystem `INTERNAL` errors from `ReadFile` and `WriteFile` (such as a read-only filesystem
+  or opening a directory) stay `RpcError`, guest filesystem permission errors (path outside the
+  sandbox root or permission denied reading or opening a file) stay `PermissionDeniedError`, and
+  guest filesystem argument rejections (empty path, negative `seek_offset`, empty write stream,
+  malformed `expected_sha256`, sandbox root overwrite, or directory target) stay
+  `InvalidArgumentError`.
 - Guest concurrent-process limit rejections (`RESOURCE_EXHAUSTED` matching
   `maximum concurrent processes limit reached (...)`) on command calls stay `RpcError` instead of
   mapping to `SandboxProtocolError`.

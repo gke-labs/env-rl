@@ -44,13 +44,15 @@ import (
 type casConfigMaps struct {
 	corev1client.ConfigMapInterface
 
-	mu            sync.Mutex
-	objs          map[string]*corev1.ConfigMap
-	nextRV        int64
-	nextUID       int64
-	verbs         map[string]int
-	onBeforeOp    func(verb, name string, objs map[string]*corev1.ConfigMap) error
-	forceEmptyUID bool
+	mu                  sync.Mutex
+	objs                map[string]*corev1.ConfigMap
+	nextRV              int64
+	nextUID             int64
+	verbs               map[string]int
+	onBeforeOp          func(verb, name string, objs map[string]*corev1.ConfigMap) error
+	forceEmptyUID       bool
+	ignoreLabelSelector bool
+	lastLabelSelector   string
 }
 
 func newCASConfigMaps() *casConfigMaps {
@@ -183,6 +185,7 @@ func (m *casConfigMaps) List(ctx context.Context, opts metav1.ListOptions) (*cor
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.verbs["list"]++
+	m.lastLabelSelector = opts.LabelSelector
 	if m.onBeforeOp != nil {
 		if err := m.onBeforeOp("list", "", m.objs); err != nil {
 			return nil, err
@@ -215,7 +218,7 @@ func (m *casConfigMaps) List(ctx context.Context, opts metav1.ListOptions) (*cor
 			continue
 		}
 		cm := m.objs[n]
-		if sel != nil && !sel.Matches(labels.Set(cm.Labels)) {
+		if sel != nil && !m.ignoreLabelSelector && !sel.Matches(labels.Set(cm.Labels)) {
 			continue
 		}
 		matched = append(matched, *cm.DeepCopy())
@@ -634,6 +637,10 @@ func TestAE5RecreateGuardFailedRepoCapAndEmptyKeyPruning(t *testing.T) {
 	}
 }
 
+// TestAE5RecreateGuardDecodeAndSweepSafety checks AE-5 and SN-8: recreate-guard
+// decoding and SweepRecreateGuards reject or skip foreign, dual-labeled
+// (including snapshot-labeled), unlabeled, and terminating ConfigMaps, enforce
+// recreateSweepSelector, and keep the clock-skew retention margin.
 func TestAE5RecreateGuardDecodeAndSweepSafety(t *testing.T) {
 	maps := newCASConfigMaps()
 	store := New(maps, "ate-env")
@@ -641,9 +648,10 @@ func TestAE5RecreateGuardDecodeAndSweepSafety(t *testing.T) {
 	now := time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC)
 	keep := 10 * time.Minute
 
-	// 1. Mislabeled non-guard objects (e.g., ate-env-template-gc, kube-root-ca.crt)
+	// 1. Mislabeled non-guard objects (e.g., ate-env-template-gc, ate-snap.*, kube-root-ca.crt)
 	// must NEVER be deleted by SweepRecreateGuards.
-	for _, foreignName := range []string{TemplateEpochName, "kube-root-ca.crt", "some-other-cm"} {
+	snapForeignName := snapshotObjectPrefix + "default.snap-1"
+	for _, foreignName := range []string{TemplateEpochName, snapForeignName, "kube-root-ca.crt", "some-other-cm"} {
 		maps.seed(&corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:              foreignName,
@@ -655,8 +663,9 @@ func TestAE5RecreateGuardDecodeAndSweepSafety(t *testing.T) {
 		})
 	}
 
-	// 2. Dual-labeled guard carrying LabelAtespace or LabelTemplateAtespace, and
-	// unlabeled guards are rejected by decodeRecreateState and skipped by SweepRecreateGuards.
+	// 2. Dual-labeled guard carrying LabelAtespace, LabelTemplateAtespace, or
+	// LabelSnapshotAtespace (SN-8), and unlabeled guards are rejected by
+	// decodeRecreateState and skipped by SweepRecreateGuards.
 	dualEnvName := RecreateObjectName("default", "dual-env")
 	maps.seed(&corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
@@ -688,6 +697,40 @@ func TestAE5RecreateGuardDecodeAndSweepSafety(t *testing.T) {
 	})
 	if _, _, err := store.ReadRecreateState(ctx, "default", "dual-tmpl"); !errors.Is(err, ErrInvalidRecord) {
 		t.Fatalf("ReadRecreateState on dual template-labeled CM err = %v, want ErrInvalidRecord", err)
+	}
+	dualSnapName := RecreateObjectName("default", "dual-snap")
+	maps.seed(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      dualSnapName,
+			Namespace: "ate-env",
+			Labels: map[string]string{
+				LabelRecreateGuard:    "true",
+				LabelSnapshotAtespace: "default",
+			},
+			CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+		},
+		Data: map[string]string{dataRecreateState: "{}"},
+	})
+	dualEmptySnapName := RecreateObjectName("default", "dual-empty-snap")
+	maps.seed(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      dualEmptySnapName,
+			Namespace: "ate-env",
+			Labels: map[string]string{
+				LabelRecreateGuard:    "true",
+				LabelSnapshotAtespace: "",
+			},
+			CreationTimestamp: metav1.NewTime(now.Add(-time.Hour)),
+		},
+		Data: map[string]string{dataRecreateState: "{}"},
+	})
+	for _, tmpl := range []string{"dual-snap", "dual-empty-snap"} {
+		if _, _, err := store.ReadRecreateState(ctx, "default", tmpl); !errors.Is(err, ErrInvalidRecord) {
+			t.Fatalf("ReadRecreateState on %s err = %v, want ErrInvalidRecord", tmpl, err)
+		}
+		if _, err := store.AcquireRecreateReader(ctx, "default", tmpl, "u1", "r1", time.Minute, keep, now); !errors.Is(err, ErrInvalidRecord) {
+			t.Fatalf("AcquireRecreateReader on %s err = %v, want ErrInvalidRecord", tmpl, err)
+		}
 	}
 	unlabeledName := RecreateObjectName("default", "unlabeled-guard")
 	maps.seed(&corev1.ConfigMap{
@@ -797,13 +840,44 @@ func TestAE5RecreateGuardDecodeAndSweepSafety(t *testing.T) {
 	if !errors.Is(sweepErr, ErrInvalidRecord) {
 		t.Fatalf("SweepRecreateGuards err = %v, want ErrInvalidRecord for deleted malformed guard", sweepErr)
 	}
-	for _, mustKeep := range []string{TemplateEpochName, "kube-root-ca.crt", "some-other-cm", dualEnvName, dualTmplName, unlabeledName, termName, delOnlyName, finOnlyName, zeroUntilName, skewKeepName} {
+	for _, mustKeep := range []string{TemplateEpochName, snapForeignName, "kube-root-ca.crt", "some-other-cm", dualEnvName, dualTmplName, dualSnapName, dualEmptySnapName, unlabeledName, termName, delOnlyName, finOnlyName, zeroUntilName, skewKeepName} {
 		if maps.get(mustKeep) == nil {
 			t.Fatalf("SweepRecreateGuards wrongly deleted %s", mustKeep)
 		}
 	}
 	if maps.get(nullName) != nil || maps.get(skewSweepName) != nil {
 		t.Fatalf("expected %s and %s to be deleted", nullName, skewSweepName)
+	}
+
+	// Verify recreateSweepSelector is canonical and excludes snapshot-labeled
+	// objects, and verify the second-line guard when List ignores LabelSelector.
+	maps.mu.Lock()
+	gotSel := maps.lastLabelSelector
+	maps.ignoreLabelSelector = true
+	maps.mu.Unlock()
+	if gotSel != recreateSweepSelector {
+		t.Fatalf("SweepRecreateGuards selector = %q, want %q", gotSel, recreateSweepSelector)
+	}
+	sweepSel, err := labels.Parse(recreateSweepSelector)
+	if err != nil || sweepSel.String() != recreateSweepSelector {
+		t.Fatalf("parse recreateSweepSelector %q = (%v, %v)", recreateSweepSelector, sweepSel, err)
+	}
+	if !sweepSel.Matches(labels.Set{LabelRecreateGuard: "true"}) ||
+		sweepSel.Matches(labels.Set(maps.get(dualSnapName).Labels)) ||
+		sweepSel.Matches(labels.Set(maps.get(dualEmptySnapName).Labels)) {
+		t.Fatalf("recreateSweepSelector %q mismatched snapshot-labeled guards", recreateSweepSelector)
+	}
+	delUnfiltered, err := store.SweepRecreateGuards(ctx, keep, now)
+	maps.mu.Lock()
+	maps.ignoreLabelSelector = false
+	maps.mu.Unlock()
+	if delUnfiltered != 0 || err != nil {
+		t.Fatalf("unfiltered SweepRecreateGuards = (%d, %v), want (0, nil)", delUnfiltered, err)
+	}
+	for _, mustKeep := range []string{snapForeignName, dualSnapName, dualEmptySnapName} {
+		if maps.get(mustKeep) == nil {
+			t.Fatalf("unfiltered SweepRecreateGuards wrongly deleted %s", mustKeep)
+		}
 	}
 
 	// Sweep with math.MaxInt64 keepWindow must not overflow negative and delete skewKeepName.
