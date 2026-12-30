@@ -390,9 +390,10 @@ the Kubernetes API server and not to `ate-env-api`.
 - **One write per claim.** A renewal is one merge `PATCH` of the claim's `lifecycle.shutdownTime` to
   the time to live from now. The Kubernetes API has no write for more than one object, thus the
   driver does not batch renewals.
-- **Only held claims.** The driver renews a claim from its create in `acquire` to the start of
-  `release`. A warm replica has no claim and no renewal. Thus `n`, the number of renewed claims, is
-  at most the number of instances that the fleet holds, which `FleetConfig.max_concurrent` bounds.
+- **Only held claims.** The driver renews a claim from its create in `acquire` until the driver
+  deletes it or closes (see the list below). A warm replica has no claim and no renewal. Thus `n`,
+  the number of renewed claims, is at most the number of instances that the fleet holds, which
+  `FleetConfig.max_concurrent` bounds.
 - **Schedule.** Each claim is due one third of the time to live after its last renewal that
   succeeded. One thread of the driver holds the queue, ordered by the earliest `shutdownTime`. The
   first due time of a claim has a random offset, thus the claims of one burst of acquires do not
@@ -409,6 +410,23 @@ the Kubernetes API server and not to `ate-env-api`.
   `c / L`, thus while `n` is not more than `c * ttl / (3 * L)`. As arithmetic, not as a measurement:
   16 requests in flight, 50 ms per request and 90 s give 9,600 claims.
 
+The driver stops the renewal of a claim before it sends the delete of that claim. A claim that the
+driver deletes on purpose thus gives no `ttl_lost` event. This is the order of the Substrate driver:
+
+- **`release`** stops the renewal of its claim, then deletes the claim. When the delete fails, the
+  renewal starts again, unless a `reap` of the run or a `close()` started in the meantime.
+- **An `acquire` that fails** (a timeout, a claim that the controller refuses, a cancel) stops the
+  renewal of its claim, then deletes the claim.
+- **`reap(run_id)`** with the run ID of the driver stops the renewal of all claims of the driver
+  before it lists an object. An `acquire` that is in progress at that time starts no renewal
+  afterward. It deletes its claim and raises. When a delete of the reap fails, the renewal does not
+  start again, thus the claim expires at its `shutdownTime`.
+- **`close()`** stops the renewal of all claims and ends the renewal thread. It deletes no object.
+  `SandboxFleet.close()` calls `teardown()` first. `AsyncSandboxFleet.close()` does not, thus a
+  claim that is left expires at its `shutdownTime`.
+- **A request in flight** when its renewal stops has no effect on the driver: it gives no event, no
+  warning and no retry, for each result.
+
 A renewal that is late:
 
 - A claim expires one time to live after its last renewal that succeeded. Thus two due times in
@@ -422,9 +440,10 @@ A renewal that is late:
   sandbox and its pod, also while a command runs. The driver does not prevent this and does not
   create the claim again.
 - The next renewal of that claim gets not found. The driver stops the renewal of the claim and
-  records the event `ttl_lost`. A command that runs loses its stream, and the pod read gives
-  `SandboxLostError` with the reason `deleted` (see [Pod identity](#pod-identity)). `is_alive()`
-  returns false. The task fails as a lost sandbox, not as an exit code.
+  records the event `ttl_lost`. Only a claim whose renewal the driver did not stop gives this event.
+  A command that runs loses its stream, and the pod read gives `SandboxLostError` with the reason
+  `deleted` (see [Pod identity](#pod-identity)). `is_alive()` returns false. The task fails as a
+  lost sandbox, not as an exit code.
 - The driver computes `shutdownTime` from the clock of the client. A client clock that is behind the
   clock of the controller makes each claim expire that much earlier.
 
