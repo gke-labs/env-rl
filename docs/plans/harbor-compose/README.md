@@ -1,7 +1,7 @@
 # Plan: Docker Compose tasks without a Docker daemon
 
 Status: proposal, 2026-12-30, checked against `main` at `2909c2f9`, Substrate `v1.1.0` and Harbor
-`0.25.0` (the version in `uv.lock`). The criteria are rows `HC-1` to `HC-38` of
+`0.25.0` (the version in `uv.lock`). The criteria are rows `HC-1` to `HC-43` of
 [acceptance-criteria.md](./acceptance-criteria.md). Decisions `HC-A` to `HC-I` are proposals until
 the review. Issue: #46 (track 2). The spike in [Gate](#gate-the-spike-hc-b) comes before each code
 pull request of this plan.
@@ -122,7 +122,8 @@ terminal-bench-4 task that has a sidecar and one cybench task. It answers these 
 and for the microVM class:
 
 1. Can a process in `main`, as root, read a sidecar's environment or files (`/proc/<pid>/environ`,
-   `/proc/<pid>/root`, signals, a shared PID namespace)?
+   `/proc/<pid>/root`, signals, a shared PID namespace)? Can it read the memory of the guest in
+   `main` after `PR_SET_DUMPABLE` is 0 (`HC-E`)?
 2. Do the containers share `localhost`, and can `main` open a port of a sidecar?
 3. Do the golden snapshot, a suspend and a resume keep each container's processes and files?
 4. Which container limits does each class enforce?
@@ -241,14 +242,14 @@ A new gRPC service, `ServiceContainerService` in `proto/ateenv/v1alpha/guest.pro
 below. `ate-env-api` serves it and forwards it, as it does for `ProcessService`. Each request names
 the environment and the Compose service.
 
-| Call               | Content                                                                                                  | Token |
-| ------------------ | -------------------------------------------------------------------------------------------------------- | ----- |
-| `WriteServiceFile` | A file of a bind mount, with its mode. Accepted before `StartService` only.                              | no    |
-| `StartService`     | Command, environment, working directory, user, health check, and the hash of the token. Accepted once.   | no    |
-| `GetServiceState`  | Starting, healthy, unhealthy or exited, with the exit code. The output only when the token is present.   | no    |
-| `ExecInService`    | Run a command, with a user and a time limit. It streams the output and the exit code.                    | yes   |
-| `ReadServiceFile`  | Stream a file.                                                                                           | yes   |
-| `StopService`      | Stop the service command. For `main`, the guest in `main` stops the processes of the container (`HC-I`). | yes   |
+| Call               | Content                                                                                                                             | Token |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------- | ----- |
+| `WriteServiceFile` | A file of a bind mount, with its mode. Accepted before `StartService` only.                                                         | no    |
+| `StartService`     | Command, environment, working directory, user, health check, and the hash of the token. Accepted once.                              | no    |
+| `GetServiceState`  | Starting, healthy, unhealthy or exited, with the exit code. The output only when the token is present.                              | no    |
+| `ExecInService`    | Run a command, with a user and a time limit. It streams the output and the exit code.                                               | yes   |
+| `ReadServiceFile`  | Stream a file.                                                                                                                      | yes   |
+| `StopService`      | Stop the service command. For `main`, the guest in `main` stops the processes of the container (`HC-I`), and the call has no token. | yes   |
 
 Each call needs an entry in `authzRules`, a method in the Go and the Python client, and an entry in
 `proto/testdata/client-parity/rpc_coverage.json`. The checks of the repository fail without them.
@@ -264,21 +265,32 @@ call that needs the token and does not have it.
 The token is the only control on these calls. The listener of the guest in `main` has no
 authentication, and a process in the environment can reach it and the ports of the service guests.
 No guest can tell a call of `ate-env-api` from a local call. The calls without a token are safe for
-this reason only: they close with `StartService`, which the provider sends to each sidecar before
-the agent runs, or they return a state that a port check also shows.
+these reasons only:
 
-The forward has one known weak point. A root process in `main` can read the token while a call with
-the token passes through the guest in `main`. The rules are:
+- `WriteServiceFile` and `StartService` close when the service starts, and the provider starts each
+  sidecar before the agent runs.
+- `GetServiceState` without the token returns only what a port check also shows.
+- `StopService` for `main` stops only processes that the agent can stop too. A token on this call
+  would pass through `main` while the processes of the agent still run.
 
-- The provider sends no call with the token before the agent runs, except after a failed start.
+The forward has one known weak point: the environment and the files of a sidecar, and later the
+token, pass through the memory of the guest in `main`. A root process in `main` can read them there.
+The rules are:
+
+- The guest in `main` sets `PR_SET_DUMPABLE` to 0 before the first forward. On Linux a read of its
+  memory then needs `SYS_PTRACE`, which Substrate does not grant. The spike checks this on both
+  classes (question 1). A class that fails the check does not keep the containers apart (`HC-B`).
+
+- The provider sends no call with the token before the agent is finished, except after a failed
+  start.
 - With a separate verifier, Harbor stops `main` before the last collection from the sidecars. The
   token passes after that.
 - In the other modes (a shared verifier, or a step that is not the last) Harbor collects from a
-  sidecar while `main` runs. A root process that the agent left can then read the token and run a
-  command in a sidecar. This plan does not close that gap.
+  sidecar while `main` runs. The token then depends on the first rule only. If a root process that
+  the agent left gets the token, it can run a command in a sidecar.
 
-A direct ingress port for each service guest closes it, because the call then does not pass through
-`main`. The spike tests this (open question 9).
+A direct ingress port for each service guest removes the weak point, because no call then passes
+through `main`. The spike tests this (open question 9).
 
 Port 80 belongs to the guest in `main`. A task whose service declares port 80 is refused until the
 guest port can change (open question 1).
@@ -308,7 +320,8 @@ start time of its services. A snapshot with healthy services is a later step (op
 
 `CreateEnvironmentRequest` gets a repeated `services` field. Each entry has the Compose name, the
 aliases, an image by digest, limits, capabilities and volume mounts. `rootfs_image` stays the image
-of `main`. A request without `services` behaves as today.
+of `main`. The request also has a `main_user` field, for a `main` with a non-root `USER` (`HC-D`). A
+request without `services` behaves as today.
 
 The command, the environment, the working directory, the user and the health check of a service are
 not in the entry. They go to the service guest with `StartService` (`HC-E`), for three reasons:
@@ -318,10 +331,12 @@ not in the entry. They go to the service guest with `StartService` (`HC-E`), for
 - A value in a template is stored there for each reader of the template, and it can be a secret.
 - Tasks that differ in these values only share one template and one golden snapshot.
 
+The rules of the derived template and of the request are:
+
 - `ate-env-api` derives one template for the set. The name is `<base>-<12 hex>`, the shape and the
   length of the derived names of today, thus the limit of 63 characters does not change. The 12
-  digits are the start of a SHA-256 over the image of `main` and the ordered service entries. Two
-  tasks with the same set share a template and a golden snapshot.
+  digits are the start of a SHA-256 over the image of `main`, `main_user` and the ordered service
+  entries. Two tasks with the same set share a template and a golden snapshot.
 - A Compose service name is not always a valid container name. Substrate accepts a DNS-1123 label of
   at most 63 characters, and `my_db`, `Redis` and `web.app` are valid in Compose. The container of a
   service is thus `svc-<n>`, with `n` from the order of the entries. The Compose name stays in the
