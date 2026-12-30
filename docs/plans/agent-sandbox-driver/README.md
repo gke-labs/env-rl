@@ -277,9 +277,19 @@ thousands of images thus has tens of thousands of objects of each kind. `reap(ru
 
 - **Paginated lists.** Each list has the label selector of the run, a `limit` (500 by default) and
   the `continue` token of the page before. Neither call makes a list without a limit. When the API
-  server reports that the token expired (`410`), the list of that kind starts again.
+  server reports that the token expired (`410`), the list of that kind starts again (see the next
+  item).
+- **Bounded restarts.** The list of a kind starts again at most 5 times in one call. After that
+  `reap` continues with the next kind, then raises an error that names the kind with the incomplete
+  list. `verify_teardown` raises the same error, because a partial report can read as a clean
+  teardown.
+- **One attempt for each object.** An object whose delete failed, or that has a `deletionTimestamp`
+  and a finalizer, is in the new list again. `reap` keeps the UIDs of the objects that it tried in
+  this call. It does not try, count or report one of them a second time. A retry after a `429` is a
+  part of one attempt. `verify_teardown` drops the names of a kind when the list of that kind starts
+  again, thus it reports each object one time.
 - **One page at a time.** `reap` deletes the objects of a page before it reads the next page. It
-  does not hold the objects of the run in memory.
+  does not hold the objects of the run in memory, only their UIDs.
 - **Bounded concurrent deletes.** At most `delete_concurrency` delete requests are in flight, an
   argument of `AgentSandboxDriver` with the default 16. Not found from a delete is success.
 - **Order.** Claims, then pools, then derived templates. The pods of the claims and the warm
