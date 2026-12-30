@@ -120,7 +120,7 @@ automated ingestion):
 | Feature overlay (optional) | YAML (`--overlay feature.yaml` or `variants:` in `Scenario`) | feature author / operator | orchestrator, provisioner, measurements, report, comparator |
 | Dataset manifest | JSONL, one instance per line | dataset tooling | load generator, real runner, prewarm |
 | Trajectory | YAML | operator or trace converter | load generator |
-| Resolved schedule | JSON (`schedule.json`) | `bench resolve` (simulated), trace converter (real) | load generator, report |
+| Resolved schedule | JSON (`schedule.json`) | `bench resolve` (simulated) or `convert-trace` (real) | load generator, report |
 | Run window & metadata | JSON (`run_window.json`: `run_id`, `test_name`, `tag`, `start_ts`, `end_ts`, `steady_start_ts`, `steady_end_ts`, `cluster`, `sut_endpoint`, and free-form `--metadata`) | job runner, `bench`, or external harness | `bench measure`, `bench reap`, `bench report` |
 | Trace | JSONL, one SDK call per line (`trace.jsonl`) | SDK verbose flag (*trace* mode only) | trace converter |
 | Events | JSONL (`events/*.jsonl`), one operation per line (simulated/SDK) or per training step (real, emitted directly or adapted from native trainer `:::MLLOG` / TensorBoard / step logs), including optional typed `tags`/`metrics` extension maps | load generator, SDK, prewarm, reaper, real trainer or trainer telemetry adapter | report (glob-merges per-worker shards) |
@@ -128,7 +128,9 @@ automated ingestion):
 | Report & Stats feed | `report.json` (structured report with system description, measurements, `custom_metrics` and validity) + `stats.jsonl` (flat `{timestamp, tag, test_name, metric, measurements}` rows for dashboards/tables) | `bench report` | comparator, external dashboards, humans |
 
 Schema changes to any artifact require a version field bump and a reader that
-accepts the previous version.
+accepts the previous version (`schema_version` stays `v1` for additive optional
+fields; note that `scenario.schema.json` and `report.schema.json` set
+`additionalProperties: false`, so strict `v1` readers reject newer fields).
 
 ## 4. Concepts
 
@@ -158,14 +160,33 @@ accepts the previous version.
      `custom_metrics`).
   4. `thresholds` / `validity`: optional feature-specific validity checks and
      `compare` regression bounds.
-- **Job**: one RL loop. Fields: id, kind (`simulated` | `real`), mode for real
-  jobs (`measure` | `trace`), start offset, steps, tasks per step (batch size),
-  group size (rollouts/trajectories per task; `trajectories_per_step =
-  group_size * tasks_per_step`), concurrency (`max_concurrent`), step pause
-  (simulated trainer gradient + weight-sync interval between rollout barriers),
-  prefetch policy (whether next-step images/templates or pools are warmed ahead
-  of the step boundary), park policy (`suspend-async` | `suspend-sync` | `fork`
-  | `delete` | `none`), dataset.
+- **Job**: one RL loop (`JobSpec`). Fields: `name` (`JobSpec.Name`), kind
+  (`simulated` | `real`), mode for real jobs (`measure` | `trace`), start offset
+  (`start_offset_ms`), steps, tasks per step (batch size), group size
+  (rollouts/trajectories per task; `trajectories_per_step = group_size *`
+  `tasks_per_step`), `max_concurrent` (active for real jobs; ignored by
+  `SimulatedJobDriver`), `concurrency` (optional on `SimulatedJobDriver`,
+  default `4`; set explicitly on `schedule_path` jobs to match trace width),
+  step pause (simulated trainer gradient + weight-sync interval between rollout
+  barriers), prefetch policy (whether next-step images/templates or pools are
+  warmed ahead of the step boundary), park policy (`suspend-async` |
+  `suspend-sync` | `fork` | `delete` | `none`), dataset, optional
+  `trajectories_dir` (local path relative to cwd or `gs://` URI to a flat
+  directory of `*.yaml` trajectory files, e.g., emitted by `convert-trace`,
+  eagerly loaded non-recursively into `TrajectoriesByName` / `Trajectories`,
+  skipping subdirs and `*.yml` and failing if missing or empty; duplicate YAML
+  `name:` overwrite / `trajs[0]` fallback tracked in `#400`), and optional
+  `schedule_path` (local path or `gs://` URI to a pre-resolved `schedule.json`,
+  e.g., emitted by `convert-trace`, for direct trace replay). Both
+  `trajectories_dir` and `schedule_path` are rejected on `kind: real` (note
+  `mode: real` with empty `kind` and `trajectories_dir` without `dataset`
+  [`SyntheticInstances`] / `open-loop` `pytest -q` / `steps >= 1` follow-up
+  fixes are tracked in `#400`), make `dataset` and `trajectory` optional, and
+  `loadJobSchedule` selects the matching `JobSpec.Name` or sole job (renaming it
+  to `JobSpec.Name` and failing on multi-job mismatch), using pinned images
+  as-is and letting non-zero schedule `start_offset_ms` / `park_policy` win in
+  `schedule.json` (while `ScenarioRunner.Run` sleeps `JobSpec.StartOffsetMS`;
+  precedence reconciliation tracked in `#400`).
 - **Workload**: dataset manifest, trajectories and a schedule.
 - **Dataset manifest**: instances with a digest-pinned image, prompt material,
   grader inputs and the image-specific setup and reset steps.
@@ -265,6 +286,55 @@ generation and pre-warming are never the throughput bottleneck. Modes:
 - **open-loop** (optional): Poisson arrivals regardless of completion, to find
   the throughput knee.
 
+#### Multi-job trace replay (planned; `SL-41`–`SL-52`)
+Multiple simulated jobs (`SimulatedJobDriver`s via `ScenarioRunner`) replay
+converted traces concurrently against a shared SUT (`bench run` live
+`ate-env-api` dialing via `-endpoint` [`sut.endpoint` / `sut.server_addr`
+fallback], `-auth-token` [`$ENV_AUTH_TOKEN`], and `-insecure` [default `false`];
+empty endpoint uses the local fake client; `-tls-ca-file` / `-auth-token-file`
+alignment tracked in `#398`), staggered by `start_offset_ms`. Each job may set
+`schedule_path` and `trajectories_dir` (local or `gs://` URIs staged via
+`gcloud storage cp -r` using default `gcloud` credentials into
+`<artifactDir>/inputs/<job>/` before `start_offset_ms` by `StageJobInputs`,
+with `bench resolve` writing `<dir of -out>/inputs/<job>/` when `-dest` is unset
+(default `./inputs/<job>/`) and `bench upload` retaining `inputs/`;
+`StageJobInputs` rewrites `scen.Jobs[i]` before `BaseRecipeHash`, and timeout /
+dir-collision / hash-stability fixes are tracked in `#399`), and runs
+`swebench.Runner` per task (`Create`/`Delete` lifecycle without `WorkingSet`,
+skipping `park_policy` reuse for every policy so `wake_ms` stays omitted
+[rendered `-`]; `read` steps run `wc -c ... || true` without `EnvFileReader`,
+and `write` steps run `mkdir -p` with `: >` or `base64 -d` plus optional `chmod`
+without `EnvFileWriter`) behind `Spec.Concurrency` (default `4`). To prevent
+`instance_id` collisions across concurrent jobs while keeping `bench reap`
+`-prefix <run-id>-` and `RestoreWindows.Join` working, `namespacedEnvClient` prefixes
+`instance_id` with `JobSpec.Name` before `buildActorID` mints
+`<run_id>-<job>-<instance_id>-<seq>` and skips double-prefixing when `envName`
+already contains `-<job>-`, so `Event.Env` keeps that exact `run_id`-prefixed
+SUT actor name and `RestoreWindows.Join` matches `map[string][]RestoreTiming`
+keys when `EventTTFIC`/`EventWake` exist (note DNS-1123 sanitization, 63-char
+truncation, and `bench_run` -> `bench-run` / `bench reap -prefix` caveats tracked
+in `#401`). `convert-trace -portable-replay` (also forwarded by
+`swebench-loader run -convert-trace`) implies `-safe-replay-writes` (skipping
+`kept_compound_r2e_ops` warnings and `guarded_run_tests_ops`), redirects
+non-`/tmp/` `write_file` paths, rewrites `/r2e_tests`, `/testbed`,
+`/workspace`, `/repo`, `/app` (plus relative paths in `read_file`) to `/tmp/`
+equivalents, seeds unwritten repo-specific or relative `read_file` targets in
+`Trajectory.Setup` only (at max `ev.Bytes`, creating the five root dirs), keeps
+empty commands/rollouts as `true`, and replaces matched repo-local test runners
+with bounded synthetic `/tmp` load (`256 KiB` `dd` + `cksum` + `1-5000ms`
+`sleep` when `durMS > 0`, exiting `0`, which turns failing final runners into
+`reward=1`), recording `omitempty` counters `redirected_reads` and
+`normalized_portable_ops` (which counts both path-rewritten non-runner shell
+commands and replaced test runners) in `convert-stats.json`. `Builder.Finish`
+populates per-job `error_count`, `wake_ms`, `ops_per_s` (rendered by
+`WriteMarkdown`/`WriteText` as `Per-Job Breakdown`), and
+`InterferenceSummary.Buckets` (`"1"`, `"2"`, `"3+"` active jobs via inclusive
+`len(stepJobTasks[step])` fallback clamped `>= 1`; `active_jobs`, sample `count`
+filtered by `OK: true`/`Job`/`SlotWaitMS > 0`, and `omitempty` latency fields;
+`nil` on single-job runs) in `report.json` (`WriteText`, `WriteMarkdown`,
+`WriteStatsJSONL`, and `Compare` omit `Interference`). (`speed_multiplier` is
+deferred to follow-up PRs `#380` and `#381`.)
+
 ### 5.5 SDK instrumentation
 In `measure` mode, the SDK exports in-memory Prometheus metrics (counters and
 histograms for lifecycle and command/grading execution duration, cumulative
@@ -338,7 +408,10 @@ Exposed both as composable stage subcommands (for external benchmark/CI
 frameworks) and as a single `bench run SCENARIO.yaml [--overlay FEATURE.yaml]`
 command:
 
-- `bench resolve`: resolves `Scenario` + `Dataset` into `$ARTIFACT_DIR/schedule.json`.
+- `bench resolve`: stages any `gs://` `schedule_path`/`trajectories_dir` inputs
+  into `$ARTIFACT_DIR/inputs/<job>/` (or `<dir of -out>/inputs/<job>/`,
+  default `./inputs/<job>/`) and resolves `Scenario` + `Dataset` into
+  `$ARTIFACT_DIR/schedule.json`.
 - `bench render` (`--render-only [--overlay FEATURE.yaml]`): outputs rendered SUT
   and Job Runner manifests (with any Feature Overlay `sut_overrides` and
   Kustomize/JSON6902 patches applied) into `$ARTIFACT_DIR/manifests/` without
@@ -441,8 +514,11 @@ can ingest runs without custom parsers. The report gives:
 - **Feature / diagnostic metrics (`custom_metrics`)**: any feature-specific
   metrics collected via Feature Overlay `diagnostics` or event extension maps,
   rendered in a dedicated report section and emitted as `stats.jsonl` rows.
-- **Multi-job interference**: a cross-job timeline with latency split by how
-  many other jobs were active, plus run validity and the system description.
+- **Multi-job interference**: a cross-job timeline with latency split into
+  concurrently active job buckets (`1`, `2`, `3+` active jobs) inside
+  `InterferenceSummary` in `report.json` (`WriteText`, `WriteMarkdown`,
+  `WriteStatsJSONL`, and `Compare` omit `Interference`), plus run validity and
+  the system description.
 
 The comparator diffs two reports (including `custom_metrics`) against base and
 feature-overlay thresholds.
