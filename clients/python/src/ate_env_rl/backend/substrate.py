@@ -2388,6 +2388,20 @@ class SubstrateBackendDriver(BackendDriver):
         entered_suspends: set[str] = set()
         create_times: dict[str, datetime | None] = {}
 
+        def _warm_instance(actor_id: str, owner: str = WARM_POOL_RUN_ID) -> RawSandboxInstance:
+            # A failed or cancelled suspend can still require a later delete.
+            # Keep the Create response for cleanup as well as successful claims.
+            instance = self._make_instance(
+                actor_id,
+                template_id,
+                run_id=owner,
+                rootfs_image=rootfs_image,
+                egress_policy=egress_policy,
+                source_snapshot=source_snapshot,
+            )
+            instance._lifetime.create_time = create_times.get(actor_id)
+            return instance
+
         async def _suspend_and_pool(actor_id: str) -> None:
             entered_suspends.add(actor_id)
             try:
@@ -2397,16 +2411,7 @@ class SubstrateBackendDriver(BackendDriver):
                 with self._lock:
                     _release_reservation(1)
                     torn_down = not self._may_pool(teardowns)
-                    self._owned_actors.setdefault(
-                        actor_id,
-                        self._make_instance(
-                            actor_id,
-                            template_id,
-                            run_id=WARM_POOL_RUN_ID,
-                            rootfs_image=rootfs_image,
-                            egress_policy=egress_policy,
-                        ),
-                    )
+                    self._owned_actors.setdefault(actor_id, _warm_instance(actor_id))
                 await self._delete_unpooled_after_teardown(
                     actor_id, "after failed warm suspend", torn_down=torn_down
                 )
@@ -2415,16 +2420,7 @@ class SubstrateBackendDriver(BackendDriver):
                 with self._lock:
                     _release_reservation(1)
                     reaped_since = not self._may_pool(teardowns)
-                    self._owned_actors.setdefault(
-                        actor_id,
-                        self._make_instance(
-                            actor_id,
-                            template_id,
-                            run_id=WARM_POOL_RUN_ID,
-                            rootfs_image=rootfs_image,
-                            egress_policy=egress_policy,
-                        ),
-                    )
+                    self._owned_actors.setdefault(actor_id, _warm_instance(actor_id))
                 if reaped_since and _loop_running():
                     self._spawn_background_delete(actor_id, "after a cancelled warm suspend")
                 raise
@@ -2434,15 +2430,7 @@ class SubstrateBackendDriver(BackendDriver):
                 torn_down = not self._may_pool(teardowns)
                 drained = self._pool_gens.get(pool_key, 0) != gen
                 owner = WARM_POOL_RUN_ID if (torn_down or drained) else effective_run_id
-                self._owned_actors[actor_id] = self._make_instance(
-                    actor_id,
-                    template_id,
-                    run_id=owner,
-                    rootfs_image=rootfs_image,
-                    egress_policy=egress_policy,
-                    source_snapshot=source_snapshot,
-                )
-                self._owned_actors[actor_id]._lifetime.create_time = create_times.get(actor_id)
+                self._owned_actors[actor_id] = _warm_instance(actor_id, owner)
                 if not (torn_down or drained):
                     self._warm_paused_pool.setdefault(pool_key, []).append(actor_id)
             if torn_down or drained:
@@ -2608,16 +2596,7 @@ class SubstrateBackendDriver(BackendDriver):
                         logger.warning("Failed to suspend warm actor %s: %s", actor_id, e)
                         with self._lock:
                             torn_down = not self._may_pool(teardowns)
-                            self._owned_actors.setdefault(
-                                actor_id,
-                                self._make_instance(
-                                    actor_id,
-                                    template_id,
-                                    run_id=WARM_POOL_RUN_ID,
-                                    rootfs_image=rootfs_image,
-                                    egress_policy=egress_policy,
-                                ),
-                            )
+                            self._owned_actors.setdefault(actor_id, _warm_instance(actor_id))
                         await self._delete_unpooled_after_teardown(
                             actor_id, "after failed warm suspend", torn_down=torn_down
                         )
@@ -2644,16 +2623,7 @@ class SubstrateBackendDriver(BackendDriver):
                 _release_reservation()
                 reaped_since = not self._may_pool(teardowns)
                 for aid in started:
-                    self._owned_actors.setdefault(
-                        aid,
-                        self._make_instance(
-                            aid,
-                            template_id,
-                            run_id=WARM_POOL_RUN_ID,
-                            rootfs_image=rootfs_image,
-                            egress_policy=egress_policy,
-                        ),
-                    )
+                    self._owned_actors.setdefault(aid, _warm_instance(aid))
             if reaped_since and _loop_running():
                 # A reap ran or is running and may have taken its snapshot
                 # before this handler, and a fleet reaps its run once; or
@@ -2675,13 +2645,7 @@ class SubstrateBackendDriver(BackendDriver):
                 if torn_down or drained:
                     _release_reservation(len(created))
                     for aid in created:
-                        self._owned_actors[aid] = self._make_instance(
-                            aid,
-                            template_id,
-                            run_id=WARM_POOL_RUN_ID,
-                            rootfs_image=rootfs_image,
-                            egress_policy=egress_policy,
-                        )
+                        self._owned_actors[aid] = _warm_instance(aid)
             if torn_down or drained:
                 await _delete_abandoned(created, torn_down)
             else:
@@ -2697,16 +2661,7 @@ class SubstrateBackendDriver(BackendDriver):
                             if cancelled_early:
                                 _release_reservation(1)
                                 reaped_since = not self._may_pool(teardowns)
-                                self._owned_actors.setdefault(
-                                    actor_id,
-                                    self._make_instance(
-                                        actor_id,
-                                        template_id,
-                                        run_id=WARM_POOL_RUN_ID,
-                                        rootfs_image=rootfs_image,
-                                        egress_policy=egress_policy,
-                                    ),
-                                )
+                                self._owned_actors.setdefault(actor_id, _warm_instance(actor_id))
                             else:
                                 reaped_since = False
                         if cancelled_early and reaped_since and _loop_running():
@@ -2730,15 +2685,7 @@ class SubstrateBackendDriver(BackendDriver):
                 # (AC-15.9).
                 owner = WARM_POOL_RUN_ID if (torn_down or drained) else effective_run_id
                 for aid in created:
-                    self._owned_actors[aid] = self._make_instance(
-                        aid,
-                        template_id,
-                        run_id=owner,
-                        rootfs_image=rootfs_image,
-                        egress_policy=egress_policy,
-                        source_snapshot=source_snapshot,
-                    )
-                    self._owned_actors[aid]._lifetime.create_time = create_times.get(aid)
+                    self._owned_actors[aid] = _warm_instance(aid, owner)
                     if not (torn_down or drained):
                         self._warm_paused_pool.setdefault(pool_key, []).append(aid)
             if torn_down or drained:

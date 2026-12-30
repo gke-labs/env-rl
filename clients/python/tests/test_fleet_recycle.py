@@ -342,6 +342,40 @@ async def test_fl12_lost_delete_reply_preserves_new_fork(
         assert ("ate-env", sid) not in fakes.environments.environments
 
 
+@pytest.mark.parametrize("wait", [True, False])
+@pytest.mark.parametrize("identity", ["original", "replacement", "unknown"])
+async def test_fl12_warm_cleanup_checks_creation_time(fake_stack, monkeypatch, wait, identity):
+    client, fakes = fake_stack
+    envs = fakes.environments
+    async with AsyncSandboxFleet(FleetConfig(endpoint=client.endpoint)) as fleet:
+        driver = fleet.backend
+
+        async def fail_suspend(sid, **kwargs):
+            envs.delete_fail.add(sid)
+            raise RuntimeError("cannot suspend")
+
+        monkeypatch.setattr(driver.client, "suspend", fail_suspend)
+        await driver.warm_pool_async("tmpl", 1, wait=wait)
+        await asyncio.gather(*list(driver._background_tasks))
+        sid, = envs.delete_fail
+        envs.delete_fail.clear()
+        key = ("ate-env", sid)
+        assert key in envs.environments and envs.deleted_call_ids == [sid]
+        if identity == "replacement":
+            envs.seed_env(sid)
+        elif identity == "unknown":
+            envs.environments[key].ClearField("create_time")
+            with pytest.raises(InfrastructureError, match=sid):
+                await driver.reap_async("other")
+            assert envs.deleted_call_ids == [sid] and key in envs.environments
+            return
+
+        await driver.reap_async("other")
+        assert not driver._owned_actors
+        assert (key in envs.environments) == (identity == "replacement")
+        assert envs.deleted_call_ids == ([sid] if identity == "replacement" else [sid, sid])
+
+
 async def test_fl12_cancel_setup_yields_to_background_delete(fake_stack, monkeypatch):
     client, fakes = fake_stack
     entered = asyncio.Event()
