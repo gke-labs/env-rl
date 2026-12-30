@@ -273,6 +273,11 @@ func main() {
 		streamResume      = flag.Bool("stream-output-resume", false, "reopen broken StreamProcessOutput guest streams server-side after at least one message has been forwarded (defaults to ATE_ENV_STREAM_OUTPUT_RESUME when the flag is not set; off by default to avoid multiplying retry budgets with resuming SDKs and to keep per-reopen caller authentication and atespace authorization)")
 	)
 	flag.Parse()
+	// The flag package stops at the first argument that is not a flag, and
+	// reads "-flag false" as -flag=true: each later flag would be dropped.
+	if flag.NArg() > 0 {
+		log.Fatalf("unexpected argument %q: write the value of a boolean flag as -flag=false", flag.Arg(0))
+	}
 
 	// exitErr, when set, ends the process with status 1 after every other
 	// deferred function (OTel shutdown, client and service Close) has run:

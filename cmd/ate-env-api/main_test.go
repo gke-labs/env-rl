@@ -15,8 +15,6 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/tls"
 	"flag"
@@ -32,7 +30,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -526,86 +523,67 @@ func TestMainExitsOnBadRouterPoolSizeBeforeControlPlane(t *testing.T) {
 	}
 }
 
-// TestMainDefaultGuestRPCOptions checks WF-9 through main(): when neither
-// -router-pool-size nor -reactive-wake (nor their env vars) is set, main
-// starts with router_pool_size=4 and reactive_wake=false.
+// TestMainDefaultGuestRPCOptions checks WF-9 through main(): the options that
+// main starts with when -router-pool-size, -reactive-wake and their
+// environment variables are unset or blank, and with each opt-out and opt-in.
 func TestMainDefaultGuestRPCOptions(t *testing.T) {
-	if os.Getenv("GO_WANT_ATE_ENV_API_MAIN") == "1" {
-		flag.CommandLine = flag.NewFlagSet("ate-env-api", flag.ExitOnError)
-		os.Args = strings.Split(os.Getenv("GO_ATE_ENV_API_ARGS"), "\n")
-		main()
+	if runAsMain() {
 		return
 	}
 
-	ctrlAddr := startControl(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	args := []string{
-		"ate-env-api",
-		"-listen=127.0.0.1:0",
-		"-ateapi=" + ctrlAddr,
-		"-skip-verify=true",
+	cases := []struct {
+		name     string
+		args     []string
+		pool     string
+		reactive string
+		want     string
+	}{
+		{name: "unset", want: "router_pool_size=4 reactive_wake=false"},
+		{name: "blank variables", pool: "  ", reactive: "\t", want: "router_pool_size=4 reactive_wake=false"},
+		{name: "variables", pool: "0", reactive: "true", want: "router_pool_size=0 reactive_wake=true"},
+		{
+			name: "flags override variables", pool: "8", reactive: "true",
+			args: []string{"-router-pool-size=3", "-reactive-wake=false"},
+			want: "router_pool_size=3 reactive_wake=false",
+		},
 	}
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainDefaultGuestRPCOptions$")
-	env := make([]string, 0, len(os.Environ())+2)
-	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "ATE_ENV_ROUTER_POOL_SIZE=") || strings.HasPrefix(kv, "ATE_ENV_REACTIVE_WAKE=") {
-			continue
-		}
-		env = append(env, kv)
-	}
-	cmd.Env = append(env,
-		"GO_WANT_ATE_ENV_API_MAIN=1",
-		"GO_ATE_ENV_API_ARGS="+strings.Join(args, "\n"),
-	)
-	var buf bytes.Buffer
-	pr, pw := io.Pipe()
-	cmd.Stdout = pw
-	cmd.Stderr = pw
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start main: %v", err)
-	}
-
-	ready := make(chan struct{})
-	scanDone := make(chan struct{})
-	go func() {
-		defer close(scanDone)
-		sc := bufio.NewScanner(pr)
-		for sc.Scan() {
-			line := sc.Text()
-			buf.WriteString(line)
-			buf.WriteByte('\n')
-			if strings.Contains(line, "listening on") {
-				select {
-				case <-ready:
-				default:
-					close(ready)
-				}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// An empty variable reads as unset.
+			t.Setenv("ATE_ENV_ROUTER_POOL_SIZE", tc.pool)
+			t.Setenv("ATE_ENV_REACTIVE_WAKE", tc.reactive)
+			p := startMain(t, append([]string{"-listen=127.0.0.1:0", "-ateapi=" + startControl(t)}, tc.args...)...)
+			if out := p.logs(); !strings.Contains(out, tc.want) {
+				t.Fatalf("startup log has no %q:\n%s", tc.want, out)
 			}
-		}
-	}()
-
-	select {
-	case <-ready:
-	case <-ctx.Done():
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		_ = pw.Close()
-		<-scanDone
-		t.Fatalf("main did not start listening before timeout; output:\n%s", buf.String())
+		})
 	}
+}
 
-	_ = cmd.Process.Signal(syscall.SIGTERM)
-	err := cmd.Wait()
-	_ = pw.Close()
-	<-scanDone
-	if err != nil {
-		t.Fatalf("main exited with %v after SIGTERM; output:\n%s", err, buf.String())
+// TestMainRefusesBadReactiveWakeVariable checks WF-9 through main(): an
+// ATE_ENV_REACTIVE_WAKE that is not a boolean ends main before it dials the
+// control plane.
+func TestMainRefusesBadReactiveWakeVariable(t *testing.T) {
+	if runAsMain() {
+		return
 	}
-	out := buf.String()
-	if !strings.Contains(out, "router_pool_size=4 reactive_wake=false") {
-		t.Fatalf("expected default router_pool_size=4 reactive_wake=false in startup log, got:\n%s", out)
+	t.Setenv("ATE_ENV_REACTIVE_WAKE", "not-a-bool")
+	if out := exitMain(t, "-listen=127.0.0.1:0"); !strings.Contains(out, `ATE_ENV_REACTIVE_WAKE="not-a-bool"`) {
+		t.Fatalf("output does not name the variable:\n%s", out)
+	}
+}
+
+// TestMainRefusesPositionalArguments checks that main ends before it dials
+// the control plane when an argument is not a flag. The flag package stops
+// at such an argument, so "-reactive-wake false" would turn the setting on
+// and drop each flag after it, -authz-policy-file included.
+func TestMainRefusesPositionalArguments(t *testing.T) {
+	if runAsMain() {
+		return
+	}
+	out := exitMain(t, "-listen=127.0.0.1:0", "-reactive-wake", "false", "-authz-policy-file=/does-not-exist.yaml")
+	if !strings.Contains(out, `unexpected argument "false"`) || !strings.Contains(out, "-flag=false") {
+		t.Fatalf("output does not name the argument and the -flag=false form:\n%s", out)
 	}
 }
 

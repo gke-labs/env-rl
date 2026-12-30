@@ -951,8 +951,11 @@ User-visible changes. GitHub release notes are generated from the merged pull re
   `docs/security/threat-model.md` for multi-replica caveats). Operators who prefer one connection
   per guest call can opt out with `-router-pool-size=0` (or `ATE_ENV_ROUTER_POOL_SIZE=0`, or
   `ate-env manifest --router-pool-size=0`); operators running more than 4 `atenet-router` replicas
-  behind `ClusterIP` should size `-router-pool-size` to their router replica count (see
+  behind `ClusterIP` should size `-router-pool-size` to at least their router replica count (see
   `docs/deployment.md`).
+- `ate-env-api` exits at start on an argument that is not a flag. Before, `-reactive-wake false`
+  turned the setting on and dropped each flag after it, `-authz-policy-file` included. Write
+  `-reactive-wake=false`.
 - Go module (breaking for Go importers): the module path is now `github.com/gke-labs/env-rl`, the
   repository's own path, instead of `github.com/agent-substrate/env` (D8 of the Go client parity
   plan, #118). `go get github.com/gke-labs/env-rl/clients/go` works without a `replace` directive.
@@ -1489,8 +1492,8 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 - `ate-env-api` takes `-router-pool-size` (`ATE_ENV_ROUTER_POOL_SIZE`, default `4`, `0` for one
   connection per guest call) to pool persistent `round_robin` gRPC connections to the `atenet`
   router instead of opening one connection per guest call, and `-reactive-wake`
-  (`ATE_ENV_REACTIVE_WAKE`, default `false`) to skip the
-  pre-flight `ensureAwake` probe for environments cached as awake. `StartProcessRequest` gains an
+  (`ATE_ENV_REACTIVE_WAKE`, default `false`) to skip the pre-flight `ensureAwake` probe for
+  environments cached as awake. `StartProcessRequest` gains an
   optional `request_id` field deduplicated in `ate-env-guest` (`16,384` entries, `15m` TTL, up to
   `128` printable ASCII bytes, SHA-256 request fingerprinting). When an environment cached as awake
   is suspended outside the server under `-reactive-wake`, idempotent calls and `StartProcess` to a
