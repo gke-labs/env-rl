@@ -6,15 +6,15 @@ Megatron trainer on `NNODES_TRAIN` nodes, FP8 vLLM replicas on `NNODES_ROLLOUT` 
 tool calls and the grading in Substrate through `ate-env-api`.
 
 Pins: uni-agent `174b040` (its verl submodule `3efe38c7`), image `verlai/verl:vllm024.dev2`, the Python
-packages the install step adds (versions in `run_fully_async.sh`, resolved against that image's wheels) and the
+packages the install step adds (versions in `../Qwen-common/lib.sh`, resolved against that image's wheels) and the
 model commit (`MODEL_REVISION` in each profile). The `ate_env_rl` client ([`clients/python`](../../clients/python)) and the provider, task
 and dataset tooling ([`integrations/uni-agent`](../../integrations/uni-agent)) ship from this checkout in
 the payload ConfigMap; the pods need no access to this repository.
 
 [`examples/Qwen3.5-35B-A3B-verl`](../Qwen3.5-35B-A3B-verl/README.md) runs one 35B loop on its own; the 35B
 profiles here are meant to run eight at a time (`JOB_SUFFIX`), many RL loops that put one 397B run's load on
-the same hardware and sandbox pool. The two share most of their code; extracting it while keeping the two
-purposes is a follow-up.
+the same hardware and sandbox pool. Both recipes share deploy, runtime, and template logic in
+[`examples/Qwen-common`](../Qwen-common/README.md).
 
 Same files at every scale; only `profiles/<name>.env` changes. The two 35B profiles are sized so that eight of
 them (`JOB_SUFFIX=a..h`) fill the same 16 GPU nodes as one 397B profile, generate as many trajectories per step
@@ -30,7 +30,7 @@ and put the same peak load on the sandbox pool: eight `35b-easy` match `397b-eas
 
 `TOTAL_STEPS` defaults to one epoch of the whole training set (43 / 63 / 10 / 7; `397b-smoke` runs 2): enough
 steps for performance numbers, not for convergence, which takes about 3 epochs (DeepSWE: 200 steps x 64 prompts
-over 4,500 R2E-Gym tasks); for that, raise `trainer.total_epochs` in `run_fully_async.sh`. Validation runs once,
+over 4,500 R2E-Gym tasks); for that, raise `trainer.total_epochs` in `../Qwen-common/lib.sh`. Validation runs once,
 after the last step. `SESSIONS` caps the sessions in flight. The 32K profiles set it to the whole step
 (`TRAIN_BATCH x ROLLOUT_N`), so every trajectory starts at once instead of queueing on the cap. The 64K `397b-v1`
 profile caps it near what the rollout pool decodes at once (about 1.5 x replicas x `ROLLOUT_MAX_NUM_SEQS`, H200 values):
@@ -92,7 +92,7 @@ PROFILE=397b-smoke ./deploy.sh up && ./deploy.sh logs    # 16/16 nodes
   elsewhere (your own node counts or knobs). `./deploy.sh render` prints the manifests
   without a cluster; `DRY_RUN=1` in a profile makes the head compose and validate the verl config and exit.
   The Jobs still request 8 GPUs per pod; for a GPU-free check, drop the `nvidia.com/gpu` requests and limits
-  from a copy of `job-fully-async.yaml`.
+  from the rendered manifest (`./deploy.sh render`) or a copy of `../Qwen-common/job-fully-async.yaml.tmpl`.
 - `GPU_POD_ENV=K=V,K2=V2` adds environment variables to the GPU pods: NCCL and Gloo settings for your
   network (`NCCL_SOCKET_IFNAME` / `GLOO_SOCKET_IFNAME` on multi-NIC or dual-stack nodes, plugin toggles);
   both interface pins are also forwarded to every Ray worker.
@@ -180,11 +180,10 @@ For steps of thousands of trajectories. Profile values and Substrate settings on
 
 | File | Purpose |
 |---|---|
-| `deploy.sh` | `up` / `render` / `logs` / `down`; renders the manifest from the profile, packs the ConfigMaps, purges leftover environments |
+| `deploy.sh` | `up` / `render` / `logs` / `down`; sources [`../Qwen-common/lib.sh`](../Qwen-common/lib.sh) to render the manifest from the profile, pack the ConfigMaps (including `lib.sh` and `task_config.yaml`), and purge leftover environments |
 | `profiles/*.env` | `35b-easy`, `35b-v1`, `397b-smoke`, `397b-easy`, `397b-v1`: the shapes; every key becomes pod env |
-| `job-fully-async.yaml` | Ray head Job + indexed worker Job + headless Service, pod anti-affinity, 8 GPUs each |
-| `run_fully_async.sh` | every pod: topology checks, pinned install with guarded verl patches, model download, pipeline split; head: datasets, probe, Ray, verl `separate_async` |
-| `task_config.yaml` | uni-agent tasks `r2e_gym` (train) and `swe_bench` (validation) on the `ate_env` provider; ReAct tools and SWE prompt |
+| `run_fully_async.sh` | every pod: sources `lib.sh` for topology checks, pinned install with guarded verl patches, model download, pipeline split; head: datasets, probe, Ray, verl `separate_async` |
+| [`../Qwen-common/`](../Qwen-common/README.md) | shared `lib.sh`, `job-fully-async.yaml.tmpl` (Ray head Job + indexed worker Job + headless Service, pod anti-affinity, 8 GPUs each), and `task_config.yaml.tmpl` (`r2e_gym` and `swe_bench` on `ate_env`, ReAct tools and SWE prompt) |
 
 ## What it covers
 
