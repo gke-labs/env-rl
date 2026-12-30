@@ -168,7 +168,7 @@ GO_PLATFORMS = ("linux", "darwin")
 # Python trees that must not import an integration's package.
 NO_INTEGRATION_IMPORTS = ("clients/", "benchmarking/", "hack/", "internal/", "tests/")
 
-GO_MODULE = "github.com/agent-substrate/env"
+GO_MODULE = "github.com/gke-labs/env-rl"
 GO_SUBSTRATE_PREFIX = "go.ate.dev/"
 
 # Areas (path prefixes in the module) that import Substrate's modules.

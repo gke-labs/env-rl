@@ -29,8 +29,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/portproxy"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/portproxy"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"

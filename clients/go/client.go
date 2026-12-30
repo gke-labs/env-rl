@@ -30,7 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel/trace"

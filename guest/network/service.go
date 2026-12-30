@@ -33,7 +33,7 @@ import (
 	"sync"
 	"time"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"golang.org/x/net/dns/dnsmessage"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"

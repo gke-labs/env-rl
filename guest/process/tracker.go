@@ -32,7 +32,7 @@ import (
 	"syscall"
 	"time"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 

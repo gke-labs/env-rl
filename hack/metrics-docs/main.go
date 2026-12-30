@@ -29,7 +29,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/agent-substrate/env/internal/telemetry"
+	"github.com/gke-labs/env-rl/internal/telemetry"
 )
 
 func main() {

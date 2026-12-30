@@ -29,7 +29,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/agent-substrate/env/internal/portproxy"
+	"github.com/gke-labs/env-rl/internal/portproxy"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"

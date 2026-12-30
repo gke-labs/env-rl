@@ -944,6 +944,20 @@ User-visible changes. GitHub release notes are generated from the merged pull re
 
 ### Changed
 
+- Go module (breaking for Go importers): the module path is now `github.com/gke-labs/env-rl`, the
+  repository's own path, instead of `github.com/agent-substrate/env` (D8 of the Go client parity
+  plan, #118). `go get github.com/gke-labs/env-rl/clients/go` works without a `replace` directive.
+  Importers update their import paths and drop the
+  `replace github.com/agent-substrate/env => github.com/gke-labs/env-rl` line:
+  `git grep -l 'github.com/agent-substrate/env' -- '*.go' | xargs sed -i 's#github.com/agent-substrate/env#github.com/gke-labs/env-rl#g'`,
+  then `go mod edit -dropreplace github.com/agent-substrate/env && go mod tidy`. A `.ko.yaml`
+  `baseImageOverrides` key for `ate-env-guest` takes the new path too. Move every importer in one
+  binary at once. If one binary links both paths (for example, a dependency still imports
+  `github.com/agent-substrate/env`), both copies register `ateenv/v1alpha/env.proto` and
+  `guest.proto`, and Go protobuf panics at startup with `proto: file ... is already registered`.
+  `GOLANG_PROTOBUF_REGISTRATION_CONFLICT=warn` avoids the panic for the time of the move. The wire
+  protocol does not change (the proto package stays `ateenv.v1alpha`). Clients and servers of the
+  two paths work together, and the Python SDK, the images and the manifests do not change.
 - `examples/Qwen-common`, `examples/Qwen3.5-35B-A3B-verl`, `examples/Qwen3.5-397B-A17B-verl`:
   extracted the shared deploy, purge, install/patch, topology check, probe, Ray, and verl override
   logic into `examples/Qwen-common/lib.sh` (bundled into each Job ConfigMap as `/workspace/cfg/lib.sh`)

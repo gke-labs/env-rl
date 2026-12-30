@@ -1736,7 +1736,7 @@ const file_proto_ateenv_v1alpha_guest_proto_rawDesc = "" +
 	"\bReadFile\x12\x1f.ateenv.v1alpha.ReadFileRequest\x1a .ateenv.v1alpha.ReadFileResponse0\x01\x12R\n" +
 	"\tWriteFile\x12 .ateenv.v1alpha.WriteFileRequest\x1a!.ateenv.v1alpha.WriteFileResponse(\x012k\n" +
 	"\x0eNetworkService\x12Y\n" +
-	"\fResolveHosts\x12#.ateenv.v1alpha.ResolveHostsRequest\x1a$.ateenv.v1alpha.ResolveHostsResponseBCZAgithub.com/agent-substrate/env/proto/ateenv/v1alpha;ateenvv1alphab\x06proto3"
+	"\fResolveHosts\x12#.ateenv.v1alpha.ResolveHostsRequest\x1a$.ateenv.v1alpha.ResolveHostsResponseB?Z=github.com/gke-labs/env-rl/proto/ateenv/v1alpha;ateenvv1alphab\x06proto3"
 
 var (
 	file_proto_ateenv_v1alpha_guest_proto_rawDescOnce sync.Once

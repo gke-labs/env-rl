@@ -20,7 +20,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/agent-substrate/env/internal/inventory"
+	"github.com/gke-labs/env-rl/internal/inventory"
 )
 
 // scaledSnapshot is the golden snapshot grown to a large cluster: pools
