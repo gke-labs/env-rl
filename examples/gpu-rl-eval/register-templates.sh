@@ -17,7 +17,10 @@
 #
 # Sets snapshotConfig.preferredFidelity to SNAPSHOT_FIDELITY_ROOTFS and
 # disables golden snapshots until `ate-env manifest template` exposes flags for
-# them (https://github.com/gke-labs/env-rl/issues/216).
+# them (https://github.com/gke-labs/env-rl/issues/216). Adds the reserved key
+# rl.ate.dev/nvidia-gpu to workerSelector.matchLabels, which Substrate builds
+# with GPU placement opt-in (gke-labs/substrate-rl#61) require for an actor to
+# land on a GPU worker; workerpool.yaml carries the matching pool label.
 #
 # Required (at least one):
 #   RSI_IMAGE         digest-pinned RSI-bench tasks/improve-pdhg image
@@ -38,7 +41,8 @@
 #   ATE_ENV           ate-env binary (default: ate-env)
 #   KUBECTL_ATE       kubectl-ate binary (default: kubectl-ate)
 #   KUBECTL_CONTEXT   optional kubeconfig context passed to kubectl-ate
-#   PYTHON            python3 binary used to patch snapshotConfig (default: python3)
+#   PYTHON            python3 binary that patches snapshotConfig and the GPU worker selector
+#                     (default: python3)
 #
 # Pass --dry-run to print rendered ActorTemplate YAML without calling kubectl-ate.
 set -euo pipefail
@@ -108,7 +112,7 @@ register_one() {
 
   # Capture ate-env's output first, so an ate-env error (for example a
   # missing --guest-image) stops here with ate-env's own message instead of
-  # reaching the snapshotConfig patcher with empty input.
+  # reaching the snapshotConfig / GPU selector patcher with empty input.
   local manifest rendered
   if ! manifest="$("${cmd[@]}")"; then
     echo "error: ${ATE_ENV} manifest template failed for ${name}; see the message above" >&2

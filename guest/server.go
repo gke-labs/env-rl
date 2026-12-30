@@ -21,11 +21,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-substrate/env/guest/filesystem"
-	"github.com/agent-substrate/env/guest/network"
-	"github.com/agent-substrate/env/guest/process"
-	"github.com/agent-substrate/env/internal/unknownfields"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/guest/filesystem"
+	"github.com/gke-labs/env-rl/guest/network"
+	"github.com/gke-labs/env-rl/guest/process"
+	"github.com/gke-labs/env-rl/internal/unknownfields"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 )
@@ -57,7 +57,7 @@ type Config struct {
 	OnProcessExit func(d time.Duration, exitClass string)
 	// OnProcessOutputDetached, if set, is called once for each output
 	// stream of a process whose copy the guest stopped before the end of
-	// file, with the reason (process.OutputDetachGrace and sibling).
+	// file, with the reason (process.OutputDetachGrace and siblings).
 	OnProcessOutputDetached func(reason string)
 	// ProcessOutputExitGrace is how long the guest waits, after a process
 	// started without a PTY exited, for a descendant that still holds its

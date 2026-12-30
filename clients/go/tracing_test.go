@@ -24,13 +24,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/clients/go"
-	"github.com/agent-substrate/env/guest"
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
-	"github.com/agent-substrate/env/internal/internaltest/fakerouter"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/clients/go"
+	"github.com/gke-labs/env-rl/guest"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakecontrol"
+	"github.com/gke-labs/env-rl/internal/internaltest/fakerouter"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	"go.opentelemetry.io/otel"
@@ -463,12 +463,18 @@ func TestTracingCallerConnSpansMatchPythonClient(t *testing.T) {
 	_, _ = c.ListPlacementDomains(t.Context(), &ateenvv1alpha.ListPlacementDomainsRequest{Template: &ateenvv1alpha.Template{Name: "layered", Atespace: "t-space"}})
 	_, _ = c.List(t.Context(), nil)
 	_, _ = c.SetTimeToLive(t.Context(), "t-space", "traced", time.Minute)
+	_, _ = c.CreateSnapshot(t.Context(), &ateenvv1alpha.CreateSnapshotRequest{Id: "snap-1", Atespace: "t-space", SourceEnvironmentId: "traced"})
+	_, _ = c.GetSnapshot(t.Context(), "t-space", "snap-1")
+	_, _ = c.ListSnapshots(t.Context(), nil)
+	_ = c.DeleteSnapshot(t.Context(), &ateenvv1alpha.DeleteSnapshotRequest{Id: "snap-1", Atespace: "t-space"})
+	_, _ = c.SetSnapshotTimeToLive(t.Context(), &ateenvv1alpha.SetSnapshotTimeToLiveRequest{Id: "snap-1", Atespace: "t-space"})
 	_, _ = c.SetEgressPolicy(t.Context(), "t-space", "traced", &ateenvv1alpha.EgressPolicy{})
 	_, _ = c.GetEgressPolicy(t.Context(), "t-space", "traced")
 	_, _ = c.CheckEgress(t.Context(), "t-space", "traced", nil)
 	_, _ = c.Probe(t.Context(), "t-space", "traced")
 	_, _ = c.WarmImage(t.Context(), &ateenvv1alpha.WarmImageRequest{RootfsImage: "registry.example/repo@" + digest, Nodes: 1, Template: &ateenvv1alpha.Template{Name: "layered", Atespace: "t-space"}}, nil)
 	_, _ = c.CheckImagePull(t.Context(), &ateenvv1alpha.CheckImagePullRequest{RootfsImage: "registry.example/repo@" + digest, Template: &ateenvv1alpha.Template{Name: "layered", Atespace: "t-space"}})
+	_, _, _ = c.MintPortCapability(t.Context(), "t-space", "traced", 8000, 0)
 
 	spans := map[string][]sdktrace.ReadOnlySpan{}
 	for _, s := range rec.Ended() {
@@ -485,10 +491,16 @@ func TestTracingCallerConnSpansMatchPythonClient(t *testing.T) {
 		"check_image_pull":              "CheckImagePull",
 		"list_environments":             "ListEnvironments",
 		"set_environment_time_to_live":  "SetEnvironmentTimeToLive",
+		"create_snapshot":               "CreateSnapshot",
+		"get_snapshot":                  "GetSnapshot",
+		"list_snapshots":                "ListSnapshots",
+		"delete_snapshot":               "DeleteSnapshot",
+		"set_snapshot_time_to_live":     "SetSnapshotTimeToLive",
 		"set_environment_egress_policy": "SetEnvironmentEgressPolicy",
 		"get_environment_egress_policy": "GetEnvironmentEgressPolicy",
 		"check_environment_egress":      "CheckEnvironmentEgress",
 		"probe_environment":             "ProbeEnvironment",
+		"mint_port_capability":          "MintPortCapability",
 	} {
 		if len(spans[prefix+op]) == 0 {
 			t.Errorf("no %s span", op)

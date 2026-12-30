@@ -26,9 +26,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/agent-substrate/env/internal/ate"
-	"github.com/agent-substrate/env/internal/portproxy"
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	"github.com/gke-labs/env-rl/internal/ate"
+	"github.com/gke-labs/env-rl/internal/portproxy"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -73,7 +73,7 @@ func (s *Server) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 	if image == "" {
 		return nil, status.Error(codes.InvalidArgument, "rootfs_image is required")
 	}
-	if _, err := ImageDigest(image); err != nil {
+	if _, err := ate.ImageDigest(image); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 	if prefix, _, _ := strings.Cut(image, "@sha256:"); strings.TrimSpace(prefix) == "" {

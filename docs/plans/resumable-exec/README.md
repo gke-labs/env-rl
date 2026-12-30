@@ -4,7 +4,8 @@ Status: proposal, 2026-12-07, checked against `main` at `27f4031` and Substrate 
 criteria are rows `RS-1` to `RS-47` of [acceptance-criteria.md](./acceptance-criteria.md): `RS-1`,
 `RS-2` and `RS-46` are met by #129; `RS-3` to `RS-17`, `RS-28` and `RS-39` are met by #203; `RS-18`
 to `RS-27`, `RS-40`, `RS-41` and `RS-45` are met by #204; `RS-29`, `RS-38` and `RS-42` are met by
-#203 (Go) and #204 (Python); `RS-30` to `RS-32` are met by #213; the other rows are open. Decisions
+#203 (Go) and #204 (Python); `RS-30` to `RS-32` are met by #213; `RS-37` is met by #342; `RS-33` to
+`RS-36`, `RS-43` and `RS-44` are met by #388 (opt-in behind `-stream-output-resume`). Decisions
 `RS-A` to `RS-I` are proposals until the review, and `RS-J` is decided. Issue: the "Resumable exec
 streams" item of the production-readiness issue #44.
 
@@ -307,21 +308,25 @@ today, and an older guest would run the command twice. Open question 2 asks whet
 
 ### ate-env-api mid-stream resume (optional)
 
-When the guest leg fails with a resumable failure of `RS-C` (live caller context) after
-`ate-env-api` forwarded at least one message, `ate-env-api` reopens the guest stream through
-`guestSession` with a wake. It sets each offset to the request's offset plus the bytes it forwarded
-on that stream, saturating at `2^63 - 1`. It allows at most 3 consecutive reopens that forward no
-message. It never reopens after it forwarded an `exit` message, which would send a second `exit` on
-the same stream. An EOF without an `exit` message is resumable only when `req.GetFollow()` is true,
-because a `follow=false` stream ends that way by design. The caller sees one stream. This holds with
-and without `-reactive-wake`. `ate-env-api` keeps two counters for the life of one call and no
-process state, so it stays an unbuffered adapter. The pull request changes `WF-11`
-("`StreamProcessOutput` before the first message") and the threat model row at
-`docs/security/threat-model.md:104`.
+Gated behind `-stream-output-resume` (`ATE_ENV_STREAM_OUTPUT_RESUME`, off by default) so resuming
+SDKs keep a single retry budget, per-reopen caller authentication and atespace authorization stay
+intact by default, and `Process.Attach` still observes guest cuts (`AT-38`, `AT-9`, `AT-34`). When
+enabled and the guest leg fails with a resumable failure of `RS-C` (live caller context) after
+`ate-env-api` forwarded at least one message, `ate-env-api` waits a jittered backoff and reopens the
+guest stream through `guestSession` with a wake. It sets each offset to the request's offset plus
+the bytes it forwarded on that stream, saturating at `2^63 - 1`. It allows at most 3 consecutive
+reopens that forward no non-empty output or `exit` (zero-byte frames do not reset the counter). It
+never reopens after it forwarded an `exit` message, which would send a second `exit` on the same
+stream. An EOF without an `exit` message is resumable only when `req.GetFollow()` is true, because a
+`follow=false` stream ends that way by design. The caller sees one stream. This holds with and
+without `-reactive-wake`. `ate-env-api` keeps two counters for the life of one call and no process
+state, so it stays an unbuffered adapter. The pull request updates `WF-9`, `WF-11`, and the threat
+model rows at `docs/security/threat-model.md`.
 
 ## Compatibility
 
-- No proto field, RPC, flag or default changes. Every guest on `main` supports offsets.
+- No proto field, RPC, or default changes (`-stream-output-resume` / `ATE_ENV_STREAM_OUTPUT_RESUME`
+  is opt-in and off by default). Every guest on `main` supports offsets.
 - The eager headers change no message. Older clients ignore them, and a new SDK against an older
   `ate-env-api` gets no window before the first message (see "Older servers").
 - A new SDK works against an older `ate-env-api` and guest. The guest ships in task images, so the
@@ -358,8 +363,11 @@ process state, so it stays an unbuffered adapter. The pull request changes `WF-1
 
 ## Security
 
-- No new surface. Each reopen is an ordinary authenticated `StreamProcessOutput` for a process ID
-  the caller already holds.
+- No new surface by default. Each client-side reopen is an ordinary authenticated
+  `StreamProcessOutput` for a process ID the caller already holds. When opt-in
+  `-stream-output-resume` is enabled on `ate-env-api`, server-side mid-stream reopens stay inside
+  the single already-authorized incoming RPC without re-running caller authentication or atespace
+  authorization.
 - A reopen wakes a suspended environment, as every guest call does. Without `-reactive-wake` each
   reopen costs one `ensureAwake` control-plane read. Under `-reactive-wake` one attempt can be two
   guest calls: `WF-11` replays it once before its first message, and `WF-12` evicts the cache so the
@@ -511,8 +519,10 @@ Each code pull request updates the docs it touches: `clients/go/README.md`, the 
 1. Decided: see `RS-J` under "Decisions".
 2. Should the SDKs set `request_id` on `StartProcess` and retry it on `Unavailable`? It needs a way
    for the SDK to know the guest's `start-request-id` capability.
-3. Is the server option worth doing after the client one? It helps raw `Process.Output` callers and
-   older SDKs only.
+3. Decided: implemented as opt-in behind `-stream-output-resume` (`ATE_ENV_STREAM_OUTPUT_RESUME`,
+   off by default), so raw `Process.Output` callers and older SDKs can enable server-side mid-stream
+   resume without multiplying retry budgets for resuming SDKs or changing per-reopen caller
+   authorization by default.
 4. Is a fixed 4-minute window right, or should it follow a client option for operators that lower
    `--route-timeout`? The plan adds no option until someone needs it. Until `RS-37` is deployed, a
    silent attempt under a 30 s route timeout ends with `Unavailable` before its headers and counts

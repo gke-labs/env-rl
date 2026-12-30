@@ -16,10 +16,11 @@ package env
 
 import (
 	"context"
+	"io"
 	"testing"
 	"time"
 
-	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
+	ateenvv1alpha "github.com/gke-labs/env-rl/proto/ateenv/v1alpha"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/metadata"
 )
@@ -38,11 +39,21 @@ const PollRetries = pollRetries
 // deliver no message before a follow of the output fails.
 const OutputAttempts = outputAttempts
 
-// SetOutputWindowForTest sets how long a follow stream of c stays open
-// before the client ends it and reopens it, so a test of the window runs
-// fast.
+// SetOutputWindowForTest sets how long a follow stream of c stays open before
+// the client ends it and reopens it, and the age at which a Process.Attach
+// input stream rotates before the next read, so a test of the window runs fast.
 func SetOutputWindowForTest(c *Client, window time.Duration) {
 	c.outputWindow = window
+}
+
+// FollowOutputForTest follows p's output from offset 0 into stdout and
+// stderr, calling reconnected after each stream reopened following a
+// failure delivers its headers or its first message, and returns the exit
+// message and the count of reopens after a failure.
+func FollowOutputForTest(ctx context.Context, p *Process, stdout, stderr io.Writer, reconnected func()) (*ateenvv1alpha.Process, int, error) {
+	out := followedOutput{stdout: stdout, stderr: stderr, reconnected: reconnected}
+	err := p.followOutput(ctx, true, 0, &out)
+	return out.exit, out.resumes, err
 }
 
 // JitteredForTest is the backoff jitter of an output reopen.
@@ -91,6 +102,9 @@ func EnvIdentityForTest(e *Env) (string, string) {
 	return e.uid, e.guestBootID
 }
 
+// SpanOperationsForTest lists the span operations shared with the Python
+// client in proto/testdata/client-parity/spans.json. opAttach stays out until
+// the Python client adds attach.
 var SpanOperationsForTest = []string{
 	opCreateEnvironment,
 	opGetEnvironment,
@@ -99,6 +113,11 @@ var SpanOperationsForTest = []string{
 	opDeleteEnvironment,
 	opSetEnvironmentTimeToLive,
 	opForkEnvironment,
+	opCreateSnapshot,
+	opGetSnapshot,
+	opListSnapshots,
+	opDeleteSnapshot,
+	opSetSnapshotTimeToLive,
 	opSetEnvironmentEgressPolicy,
 	opGetEnvironmentEgressPolicy,
 	opCheckEnvironmentEgress,
@@ -113,4 +132,5 @@ var SpanOperationsForTest = []string{
 	opListPlacementDomains,
 	opWarmImage,
 	opCheckImagePull,
+	opMintPortCapability,
 }

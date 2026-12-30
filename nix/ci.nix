@@ -345,8 +345,8 @@ let
       base_env="$(nix build --no-link --print-out-paths .#python-env-base)"
       uni_agent_env="$(nix build --no-link --print-out-paths .#python-env-uni-agent)"
       echo "--> Python ruff check..."
-      ruff check clients/python examples/python-quickstart examples/verl_swebench integrations/uni-agent hack/release hack/ci hack/verify
-      ruff check --config clients/python/pyproject.toml examples/Qwen3-1.7B-verl examples/gpu-rl-eval
+      ruff check clients/python examples/python-quickstart examples/verl_swebench integrations/nemo-gym integrations/uni-agent hack/release hack/ci hack/verify
+      ruff check --config clients/python/pyproject.toml examples/Qwen-common examples/Qwen3-1.7B-verl examples/gpu-rl-eval
       ruff check benchmarking/telemetry_report
       # The base-env suites only mean something if the base env really lacks
       # the optional extras. A Python package added to the devShell can leak
@@ -474,6 +474,8 @@ let
         run_pytest "$covdir/py/.coverage.qwen" python examples/Qwen3-1.7B-verl/tests -q
       suite "examples/gpu-rl-eval" . \
         run_pytest "" python examples/gpu-rl-eval/tests -q
+      suite "examples/Qwen-common (Python 3.12)" . \
+        run_pytest "" "$uni_agent_env/bin/python" examples/Qwen-common/tests -q
       suite "integrations/nemo-gym" integrations/nemo-gym \
         run_pytest "$covdir/py/.coverage.nemo" python -q
       suite "integrations/uni-agent (Python 3.12)" . \
@@ -486,10 +488,10 @@ let
         run_pytest "$covdir/py/.coverage.telemetry-full" python benchmarking/telemetry_report -q
       suite "benchmarking/telemetry_report (base env)" . \
         run_pytest "$covdir/py/.coverage.telemetry-base" "$base_env/bin/python" benchmarking/telemetry_report -q
-      # The Kind runner's access-policy helpers, over a scripted lib.run (no
-      # cluster; hack/ci/test_smoke.py is the one that needs one).
-      suite "hack/ci (e2e policy helpers)" . \
-        run_pytest "" python hack/ci/test_e2e_policy.py -q
+      # The Kind runner's and shared CI library's helpers, without a cluster
+      # (hack/ci/test_smoke.py is the one that needs one).
+      suite "hack/ci (e2e and lib helpers)" . \
+        run_pytest "" python hack/ci/test_e2e_policy.py hack/ci/test_lib.py -q
       suite "clients/python (guest daemon integration)" . run_guest_daemon_suite
 
       wait || true

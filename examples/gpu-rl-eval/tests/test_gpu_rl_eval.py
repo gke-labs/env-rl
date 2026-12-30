@@ -72,6 +72,9 @@ def _make_stub_ate_env(tmp_path: Path, args_log: Path, *, with_storage: bool = F
         "snapshotConfig:\n"
         "  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY\n"
         f"{storage_line}"
+        "workerSelector:\n"
+        "  matchLabels:\n"
+        "    ate-env/workerpool: gpu-rl-eval\n"
         "YAML\n",
     )
 
@@ -172,6 +175,74 @@ def test_patch_template_snapshot_config_preserves_crlf() -> None:
     assert "\n" not in patched.replace("\r\n", "")
 
 
+def test_add_gpu_worker_selector_appends_reserved_key() -> None:
+    rendered = textwrap.dedent(
+        """\
+        metadata:
+          name: gpu-rsi-pdhg
+        workerSelector:
+          matchLabels:
+            ate-env/workerpool: gpu-rl-eval
+          matchExpressions: []
+        volumes: []
+        """
+    )
+    patched = _gpu_rl_common.add_gpu_worker_selector(rendered)
+    assert patched == rendered.replace(
+        "    ate-env/workerpool: gpu-rl-eval\n",
+        '    ate-env/workerpool: gpu-rl-eval\n    rl.ate.dev/nvidia-gpu: "true"\n',
+    )
+    # Idempotent, and accepts a single-quoted value.
+    assert _gpu_rl_common.add_gpu_worker_selector(patched) == patched
+    already = rendered.replace("gpu-rl-eval\n", "gpu-rl-eval\n    rl.ate.dev/nvidia-gpu: 'true'\n", 1)
+    assert _gpu_rl_common.add_gpu_worker_selector(already) == already
+
+
+def test_add_gpu_worker_selector_preserves_crlf() -> None:
+    rendered = "workerSelector:\r\n  matchLabels:\r\n    ate-env/workerpool: p\r\n"
+    patched = _gpu_rl_common.add_gpu_worker_selector(rendered)
+    assert patched == rendered + '    rl.ate.dev/nvidia-gpu: "true"\r\n'
+
+
+@pytest.mark.parametrize(
+    "bad_yaml",
+    [
+        "metadata:\n  name: x\n",
+        "workerSelector:\n  matchLabels: {}\n",
+        "workerSelector: {}\n",
+        "spec:\n  workerSelector:\n    matchLabels:\n      a: b\n",
+        'workerSelector:\n  matchLabels:\n    rl.ate.dev/nvidia-gpu: "false"\n',
+        # An unquoted true is a YAML boolean, which matchLabels does not accept.
+        "workerSelector:\n  matchLabels:\n    rl.ate.dev/nvidia-gpu: true\n",
+    ],
+)
+def test_add_gpu_worker_selector_rejects_unexpected_input(bad_yaml: str) -> None:
+    with pytest.raises(ValueError):
+        _gpu_rl_common.add_gpu_worker_selector(bad_yaml)
+
+
+def test_register_templates_reports_selector_failure_without_traceback(tmp_path: Path) -> None:
+    ate_stub = _write_executable(
+        tmp_path / "ate-env",
+        "#!/usr/bin/env bash\n"
+        "printf 'snapshotConfig:\\n  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY\\n'\n",
+    )
+    proc = subprocess.run(
+        ["bash", str(EXAMPLE_DIR / "register-templates.sh"), "--dry-run"],
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "RSI_IMAGE": SAMPLE_RSI_DIGEST,
+            "ATE_ENV": str(ate_stub),
+            "PYTHON": sys.executable,
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    assert "Traceback" not in proc.stderr
+    assert "cannot add rl.ate.dev/nvidia-gpu to the ActorTemplate workerSelector" in proc.stderr
+
+
 def test_patch_solver_applies_all_hunks() -> None:
     src = textwrap.dedent(
         """\
@@ -246,6 +317,7 @@ def test_workerpool_yaml_renders_placeholders() -> None:
     assert "apiVersion: ate.dev/v1" in rendered
     assert "kind: WorkerPool" in rendered
     assert "ate-env/workerpool: gpu-rl-eval" in rendered
+    assert 'rl.ate.dev/nvidia-gpu: "true"' in rendered
     assert "name: gvisor" in rendered
     assert 'nvidia.com/gpu: "1"' in rendered
     assert "key: nvidia.com/gpu" in rendered
@@ -273,6 +345,8 @@ def test_register_templates_dry_run_with_stub_cli(tmp_path: Path) -> None:
     assert len(docs) == 2
     assert all("preferredFidelity: SNAPSHOT_FIDELITY_ROOTFS" in doc for doc in docs)
     assert all("mode: GOLDEN_SNAPSHOT_MODE_DISABLED" in doc for doc in docs)
+    assert all('    rl.ate.dev/nvidia-gpu: "true"' in doc for doc in docs)
+    assert all("    ate-env/workerpool: gpu-rl-eval" in doc for doc in docs)
     recorded = args_log.read_text(encoding="utf-8").splitlines()
     assert len(recorded) == 2
     for cap in ("SETUID", "SETGID", "CHOWN", "DAC_OVERRIDE", "FOWNER"):

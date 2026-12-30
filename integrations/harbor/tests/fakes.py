@@ -752,8 +752,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             await context.abort(grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" not found')
         policy = s.egress_policies.get(request.id)
         if policy is None:
-            await context.abort(
-                grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" has no egress policy'
+            return env_pb2.GetEnvironmentEgressPolicyResponse(
+                egress_policy=env_pb2.EgressPolicy()
             )
         return env_pb2.GetEnvironmentEgressPolicyResponse(egress_policy=_egress_policy_to_pb(policy))
 

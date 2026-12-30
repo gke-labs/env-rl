@@ -29,8 +29,8 @@ import (
 	"sync"
 	"time"
 
-	env "github.com/agent-substrate/env/clients/go"
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
+	env "github.com/gke-labs/env-rl/clients/go"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -171,6 +171,11 @@ type Config struct {
 	// Adopt starts a step-loop run on the parked environments an earlier run
 	// of the same RunID left behind with Keep.
 	Adopt bool
+	// SnapshotAfterSetup, in the step loop, snapshots the first fresh rollout
+	// of each (instance, image, trajectory, rendered setup) after
+	// Trajectory.Setup and creates later fresh rollouts of that key from the
+	// snapshot, skipping Trajectory.Setup.
+	SnapshotAfterSetup bool
 	// Labels are the operator's labels for the run event: the Substrate
 	// commit, the cluster, the arm. A key the loader records itself
 	// (LoaderLabelKeys, or the set. prefix) is refused by validate, so the
@@ -231,7 +236,7 @@ var LoaderLabelKeys = []string{
 	"mode", "strategy", "window_size", "width", "images", "trajectory", "schedule_trajectories", "tasks_per_image", "rollouts", "steps", "park",
 	"create_timeout", "step_timeout", "wake_budget", "wake_backoff",
 	"dataset", "connections", "delete_rate", "base_template", "exclude_file", "instances", "seed", "images_per_step",
-	"park_each", "placement", "task_order", "domain_width", "create_width", "adopt", "wake_width",
+	"park_each", "placement", "task_order", "domain_width", "create_width", "adopt", "wake_width", "snapshot_after_setup",
 }
 
 func (c *Config) hasReadSteps() bool {
@@ -313,6 +318,9 @@ func (c *Config) labels() map[string]string {
 		if c.WakeWidth > 0 {
 			l["wake_width"] = strconv.Itoa(c.WakeWidth)
 		}
+		if c.SnapshotAfterSetup {
+			l["snapshot_after_setup"] = "true"
+		}
 	}
 	for k, v := range c.Invocation {
 		l[k] = v
@@ -389,6 +397,8 @@ func (c *Config) validate() error {
 			return errors.New("adopt belongs to the step loop; it cannot be combined with a strategy")
 		case c.WakeWidth > 0:
 			return errors.New("wake width belongs to the step loop and cannot be combined with a strategy")
+		case c.SnapshotAfterSetup:
+			return errors.New("snapshot after setup belongs to the step loop and cannot be combined with a strategy")
 		case c.DomainWidth != 0:
 			return errors.New("domain width belongs to eval's loop per domain; it cannot be combined with a strategy")
 		case c.Prefetch:
@@ -525,6 +535,9 @@ func (c *Config) validate() error {
 	if c.ParkEach && c.Mode != ModeSteps {
 		return errors.New("park each applies to steps mode")
 	}
+	if c.Adopt && c.SnapshotAfterSetup {
+		return errors.New("snapshot after setup cannot be combined with adopt")
+	}
 	if c.Adopt {
 		switch {
 		case c.Mode != ModeSteps:
@@ -537,6 +550,25 @@ func (c *Config) validate() error {
 			return errors.New("adopt needs park mode suspend, suspend-sync or suspend-async")
 		case !implementsAdopter(c.Backend):
 			return errors.New("adopt needs a backend that implements Adopter")
+		}
+	}
+	if c.SnapshotAfterSetup {
+		switch {
+		case c.Mode != ModeSteps:
+			return errors.New("snapshot after setup applies to steps mode")
+		case c.usesWorkingSet():
+			return errors.New("snapshot after setup belongs to the step loop and cannot be combined with a schedule or working-set flags")
+		case c.ImagesPerStep > 0:
+			return errors.New("snapshot after setup keeps snapshots across the step loop and cannot be combined with images per step")
+		case c.Park == ParkFork:
+			return errors.New("snapshot after setup cannot be combined with park mode fork")
+		case !implementsSnapshotter(c.Backend):
+			return errors.New("snapshot after setup needs a backend that implements Snapshotter")
+		}
+		for _, t := range c.trajectories() {
+			if len(t.Setup) == 0 {
+				return fmt.Errorf("snapshot after setup needs at least one setup step; trajectory %q has none", t.Name)
+			}
 		}
 	}
 	if c.DomainWidth != 0 && c.Mode != ModeEval {
@@ -660,6 +692,12 @@ type environment struct {
 	// suspended in its warm pool; see warmPoolStats.
 	inWarmPool       bool
 	releaseCreateSem func()
+
+	// snapKey, snapClaim, and sourceSnapshot are used only when
+	// Config.SnapshotAfterSetup is true.
+	snapKey        snapshotKey
+	snapClaim      *snapshotClaim
+	sourceSnapshot string
 }
 
 type runner struct {
@@ -672,6 +710,8 @@ type runner struct {
 	// wakeSem bounds concurrent wakes of a suspended fleet (first command of a
 	// woken step before Step.Think) to cfg.wakeWidth(). Nil when equal to Width.
 	wakeSem chan struct{}
+	// snaps coordinates setup snapshots when cfg.SnapshotAfterSetup is true.
+	snaps *snapshotCache
 
 	mu       sync.Mutex
 	tasks    int
@@ -703,12 +743,29 @@ func (noBackend) Adopt(context.Context, string) (Sandbox, error) {
 	return nil, errors.New("no backend: validate only")
 }
 
+func (noBackend) CreateSnapshot(context.Context, string, string) error {
+	return errors.New("no backend: validate only")
+}
+
+func (noBackend) CreateFromSnapshot(context.Context, string, string, string) (Sandbox, error) {
+	return nil, errors.New("no backend: validate only")
+}
+
+func (noBackend) DeleteSnapshot(context.Context, string) error {
+	return errors.New("no backend: validate only")
+}
+
 func (noBackend) Delete(context.Context, string) error {
 	return errors.New("no backend: validate only")
 }
 
 func implementsAdopter(b Backend) bool {
 	_, ok := b.(Adopter)
+	return ok
+}
+
+func implementsSnapshotter(b Backend) bool {
+	_, ok := b.(Snapshotter)
 	return ok
 }
 
@@ -731,7 +788,17 @@ func Run(ctx context.Context, cfg Config) (*Summary, error) {
 			}
 		}
 	}
+	if cfg.SnapshotAfterSetup {
+		if eb, ok := cfg.Backend.(*EnvBackend); ok {
+			if err := eb.CheckSnapshots(ctx); err != nil {
+				return nil, err
+			}
+		}
+	}
 	r := &runner{cfg: &cfg, rec: cfg.Recorder, log: cfg.Logger}
+	if cfg.SnapshotAfterSetup {
+		r.snaps = newSnapshotCache()
+	}
 	if cfg.Mode == ModeSteps && cfg.createWidth() < cfg.Width {
 		r.createSem = make(chan struct{}, cfg.createWidth())
 	}
@@ -983,13 +1050,17 @@ func (r *runner) plan() ([]*environment, error) {
 				return nil, err
 			}
 			id := EnvID(r.cfg.RunID, in.InstanceID, k)
-			envs = append(envs, &environment{
+			e := &environment{
 				id:   id,
 				base: id,
 				inst: in,
 				task: k,
 				traj: traj,
-			})
+			}
+			if r.cfg.SnapshotAfterSetup {
+				e.snapKey = makeSnapshotKey(in, traj)
+			}
+			envs = append(envs, e)
 		}
 	}
 	if r.cfg.Mode == ModeEval && r.cfg.TaskOrder == TaskOrderRound {
@@ -1241,11 +1312,15 @@ func (r *runner) runOpenLoop(ctx context.Context, envs []*environment) {
 // parked between steps.
 // trajectories is the run's trajectory list: the mix when there is one,
 // else the single Trajectory.
-func (r *runner) trajectories() []*Trajectory {
-	if len(r.cfg.Trajectories) > 1 {
-		return r.cfg.Trajectories
+func (c *Config) trajectories() []*Trajectory {
+	if len(c.Trajectories) > 1 {
+		return c.Trajectories
 	}
-	return []*Trajectory{r.cfg.Trajectory}
+	return []*Trajectory{c.Trajectory}
+}
+
+func (r *runner) trajectories() []*Trajectory {
+	return r.cfg.trajectories()
 }
 
 // planWindow names the environments of one step in window mode: the next
@@ -1352,7 +1427,7 @@ func (r *runner) createGated(ctx context.Context, e *environment, step int) bool
 }
 
 func (r *runner) runSteps(ctx context.Context, envs []*environment) {
-	if !r.cfg.ParkEach {
+	if !r.cfg.ParkEach && !r.cfg.SnapshotAfterSetup {
 		if r.cfg.Adopt {
 			// Probe existing environments at full Width, and cap fallback
 			// creates at createWidth with a phase-local semaphore — matching
@@ -1377,25 +1452,39 @@ func (r *runner) runSteps(ctx context.Context, envs []*environment) {
 			r.stepParkEach(ctx, envs, step)
 			continue
 		}
-		if step > 1 && r.cfg.Park == ParkDelete {
-			forEach(ctx, len(envs), r.cfg.createWidth(), func(i int) {
-				if !envs[i].failed {
-					r.create(ctx, envs[i], step)
+		var barrier time.Time
+		if r.cfg.SnapshotAfterSetup && (step == 1 || r.cfg.Park == ParkDelete) {
+			createStep := step
+			if step == 1 {
+				createStep = 0
+			}
+			barrier = time.Now()
+			r.forEachSnapshotReady(ctx, envs, r.cfg.Width, func(e *environment) {
+				if r.createGated(ctx, e, createStep) {
+					r.replay(ctx, e, step)
 				}
 			})
-		} else if step > 1 && r.cfg.Park == ParkFork {
+		} else {
+			if step > 1 && r.cfg.Park == ParkDelete {
+				forEach(ctx, len(envs), r.cfg.createWidth(), func(i int) {
+					if !envs[i].failed {
+						r.create(ctx, envs[i], step)
+					}
+				})
+			} else if step > 1 && r.cfg.Park == ParkFork {
+				forEach(ctx, len(envs), r.cfg.Width, func(i int) {
+					if !envs[i].failed {
+						r.fork(ctx, envs[i], step)
+					}
+				})
+			}
+			barrier = time.Now()
 			forEach(ctx, len(envs), r.cfg.Width, func(i int) {
 				if !envs[i].failed {
-					r.fork(ctx, envs[i], step)
+					r.replay(ctx, envs[i], step)
 				}
 			})
 		}
-		barrier := time.Now()
-		forEach(ctx, len(envs), r.cfg.Width, func(i int) {
-			if !envs[i].failed {
-				r.replay(ctx, envs[i], step)
-			}
-		})
 		live := len(envs) - r.countFailed(envs)
 		r.rec.Record(Event{RunID: r.cfg.RunID, Event: EventBarrier, Step: step, DurMS: ms(time.Since(barrier)),
 			OK: ctx.Err() == nil, Count: live})
@@ -1430,12 +1519,15 @@ func (r *runner) runSteps(ctx context.Context, envs []*environment) {
 	// Tear down with a context that survives a cancelled run so nothing
 	// leaks on Ctrl-C.
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-	defer cancel()
 	forEach(cleanup, len(envs), r.cfg.Width, func(i int) {
 		if envs[i].sb != nil {
 			r.remove(cleanup, envs[i], r.cfg.Steps)
 		}
 	})
+	cancel()
+	if r.snaps != nil {
+		r.deleteSnapshots(ctx, r.cfg.Steps)
+	}
 }
 
 // stepParkEach runs one step with each environment created on its first
@@ -1453,8 +1545,7 @@ func (r *runner) runSteps(ctx context.Context, envs []*environment) {
 // the cleanup.
 func (r *runner) stepParkEach(ctx context.Context, envs []*environment, step int) {
 	barrier := time.Now()
-	forEach(ctx, len(envs), r.cfg.Width, func(i int) {
-		e := envs[i]
+	r.forEachStepEnv(ctx, envs, step, func(e *environment) {
 		if e.failed {
 			return
 		}
@@ -1846,21 +1937,42 @@ func (r *runner) createFresh(ctx context.Context, e *environment, step int) bool
 	e.createStart = time.Now()
 	var sb Sandbox
 	var err error
-	if db, ok := r.cfg.Backend.(domainBackend); ok && e.domain != "" {
+	if e.sourceSnapshot != "" {
+		sb, err = r.cfg.Backend.(Snapshotter).CreateFromSnapshot(cctx, e.id, e.sourceSnapshot, e.inst.Image)
+	} else if db, ok := r.cfg.Backend.(domainBackend); ok && e.domain != "" {
 		sb, err = db.CreateInDomain(cctx, e.id, e.inst.Image, e.domain)
 	} else {
 		sb, err = r.cfg.Backend.Create(cctx, e.id, e.inst.Image)
 	}
 	ev := r.event(EventCreate, e, step, time.Since(e.createStart), err)
+	if e.sourceSnapshot != "" {
+		ev.Snapshot = e.sourceSnapshot
+		ev.Source = string(schema.SourceSnapshotResume)
+	} else if r.cfg.SnapshotAfterSetup {
+		ev.Source = string(schema.SourceColdCreate)
+	}
 	r.rec.Record(ev)
 	if err != nil {
 		e.failed = true
 		// A task that never got an environment is still a failed task, in
 		// the report as well as in the summary.
 		task := r.event(EventTask, e, step, 0, err)
+		if e.sourceSnapshot != "" {
+			task.Snapshot = e.sourceSnapshot
+		}
 		r.rec.Record(task)
 		r.countTask(e, step, false, nil)
 		r.log.Warn("create failed", slog.String("env", e.id), slog.String("err", err.Error()))
+		// Unblock waiting followers before the cleanup delete runs. When
+		// -create-width is below -width, createGated still holds createSem
+		// until Backend.Delete finishes.
+		r.failSnapshotLeader(ctx, e)
+		// A CreateFromSnapshot refused outright (AlreadyExists, NotFound,
+		// and other definite refusals) created nothing, and a delete by name
+		// could remove an environment this run does not own.
+		if e.sourceSnapshot != "" && !snapshotOutcomeUnknown(err) {
+			return false
+		}
 		// The server may still finish a create whose call failed or timed
 		// out on our side; delete by name so it cannot leak or collide.
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
@@ -1883,6 +1995,7 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 			e.releaseCreateSem()
 			e.releaseCreateSem = nil
 		}
+		r.failSnapshotLeader(ctx, e)
 	}()
 	fresh := step <= 1 || r.cfg.Park == ParkDelete
 	if e.hasWSOverride {
@@ -1891,9 +2004,18 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 	if e.adopted && step <= 1 {
 		fresh = false
 	}
+	seeded := fresh && e.sourceSnapshot != ""
 	prefix := e.traj.Reset
 	if fresh {
-		prefix = e.traj.Setup
+		if seeded {
+			prefix = nil
+		} else {
+			prefix = e.traj.Setup
+		}
+	}
+	snapshotAfter := -1
+	if fresh && e.snapClaim != nil && len(prefix) > 0 {
+		snapshotAfter = len(prefix) - 1
 	}
 	steps := append(append([]Step{}, prefix...), e.traj.Steps...)
 	// The first instruction of a task either follows a create (eval, or a
@@ -1926,10 +2048,12 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 
 	taskStart := time.Now()
 	ok := true
+	var taskErr error
 	var reward *int
 	var totalThinkMS float64
 	var lastStepDur time.Duration
-	for _, s := range steps {
+	wakeAfterSnapshot := false
+	for i, s := range steps {
 		// No think time before the first command: it would land in the
 		// ttfi or wake measurement, and the "model" has nothing to think
 		// about before it has seen the environment.
@@ -1964,7 +2088,7 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 				break
 			}
 		}
-		if first && firstEvent == EventWake && r.wakeSem != nil && releaseWakeSem == nil {
+		if ((first && firstEvent == EventWake) || wakeAfterSnapshot) && r.wakeSem != nil && releaseWakeSem == nil {
 			waitStart := time.Now()
 			select {
 			case <-ctx.Done():
@@ -1981,7 +2105,7 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 		if firstStart.IsZero() {
 			firstStart = stepStart
 		}
-		res, attempts, err := r.doStep(ctx, e, s, first)
+		res, attempts, err := r.doStep(ctx, e, s, first || wakeAfterSnapshot)
 		dur := time.Since(stepStart)
 		lastStepDur = dur
 		if first {
@@ -1997,6 +2121,9 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 			fe := r.event(firstEvent, e, step, firstDur, err)
 			fe.Attempts = attempts
 			fe.SlotWaitMS = e.slotWaitMS
+			if seeded {
+				fe.Snapshot = e.sourceSnapshot
+			}
 			if firstEvent == EventTTFI {
 				// Stamped when the first command was issued, so the event's
 				// window [Time - DurMS, Time] is [ask, issue], the span ttfi
@@ -2016,6 +2143,9 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 				fc.DurMS = round1(e.slotWaitMS + fc.DurMS)
 				fc.Attempts = attempts
 				fc.SlotWaitMS = e.slotWaitMS
+				if seeded {
+					fc.Snapshot = e.sourceSnapshot
+				}
 				preCreateSemWaitMS := e.createSemWaitMS
 				e.createSemWaitMS = 0
 				if r.createSem != nil && err == nil {
@@ -2043,6 +2173,23 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 			}
 			if releaseWakeSem != nil {
 				releaseWakeSem()
+				releaseWakeSem = nil
+			}
+		} else if wakeAfterSnapshot {
+			we := r.event(EventWake, e, step, time.Since(stepStart), err)
+			we.Phase = PhaseSnapshotWake
+			we.Attempts = attempts
+			if r.wakeSem != nil && err == nil {
+				we.Metrics = map[string]float64{
+					"wake_sem_wait_ms":      round1(wakeSemWaitMS),
+					"wake_with_wake_sem_ms": round1(we.DurMS + wakeSemWaitMS),
+				}
+			}
+			r.rec.Record(we)
+			wakeAfterSnapshot = false
+			if releaseWakeSem != nil {
+				releaseWakeSem()
+				releaseWakeSem = nil
 			}
 		}
 		ev := r.event(EventStep, e, step, dur, err)
@@ -2127,14 +2274,25 @@ func (r *runner) replay(ctx context.Context, e *environment, step int) {
 			r.log.Warn("step failed", slog.String("env", e.id), slog.String("step", s.Name), slog.String("err", ev.Err))
 			break
 		}
+		if i == snapshotAfter {
+			if serr := r.takeSetupSnapshot(ctx, e, step); serr != nil {
+				ok = false
+				taskErr = serr
+				break
+			}
+			wakeAfterSnapshot = true
+		}
 	}
 	if ok && reward == nil && e.traj.HasReward() {
 		ok = false
 	}
-	ev := r.event(EventTask, e, step, time.Since(taskStart), nil)
+	ev := r.event(EventTask, e, step, time.Since(taskStart), taskErr)
 	ev.SlotWaitMS = e.slotWaitMS
 	ev.OK = ok
 	ev.Reward = reward
+	if seeded {
+		ev.Snapshot = e.sourceSnapshot
+	}
 	if totalThinkMS > 0 {
 		taskDurMS := ms(time.Since(taskStart))
 		ev.Metrics = map[string]float64{

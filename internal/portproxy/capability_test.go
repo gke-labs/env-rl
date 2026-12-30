@@ -27,8 +27,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/portproxy"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/portproxy"
 )
 
 // The Python client computes the same capability; this vector keeps the two
@@ -81,6 +81,17 @@ func TestVerifyCapability(t *testing.T) {
 // records each request it gets.
 func capabilitySetup(t *testing.T) (*setup, string, func() []*http.Request) {
 	t.Helper()
+	auth, err := apiservice.NewBearerAuth("s3cret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return capabilitySetupWith(t, apiservice.NewAuthenticator(auth, nil, false, nil, nil), nil)
+}
+
+// capabilitySetupWith is capabilitySetup with the caller checks of auth and
+// the policy check authorize, when set.
+func capabilitySetupWith(t *testing.T, auth *apiservice.Authenticator, authorize func(principal, atespace string) error) (*setup, string, func() []*http.Request) {
+	t.Helper()
 	s := newSetup(t)
 	var mu sync.Mutex
 	var seen []*http.Request
@@ -100,13 +111,9 @@ func capabilitySetup(t *testing.T) (*setup, string, func() []*http.Request) {
 		rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
 		rw.Flush()
 	}))
-	auth, err := apiservice.NewBearerAuth("s3cret")
-	if err != nil {
-		t.Fatal(err)
-	}
 	p := mustNew(t, portproxy.Options{
 		ConnectAddr: s.routerAddr, DefaultAtespace: "ate-env", HandshakeTimeout: 5 * time.Second,
-		Authenticate: apiservice.NewAuthenticator(auth, nil, false, nil).AuthenticatePortProxy, AuthenticateCapability: apiservice.NewAuthenticator(auth, nil, false, nil).CheckCapability,
+		Authenticate: auth.AuthenticatePortProxy, AuthenticateCapability: auth.CheckCapability, Authorize: authorize,
 	})
 	srv := httptest.NewServer(portproxy.Dispatch(p, http.NotFoundHandler()))
 	t.Cleanup(srv.Close)

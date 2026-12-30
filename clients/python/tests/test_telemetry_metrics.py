@@ -20,6 +20,7 @@ import logging
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -677,3 +678,1214 @@ async def test_fleet_and_client_fault_metrics_closed_labels_ac25(monkeypatch):
         == 1.0
     )
     assert _fleet_fault_samples(fb_reg, "naive") == []
+
+
+@pytest.mark.parametrize("mode", ["measure", "trace"])
+def test_issue18_bench_mode_sync_exec_probes_readiness_before_ttfi(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Issue #18: in measure/trace bench modes, the first sync exec issues a 'true'
+    readiness probe so simulated boot/wake wait lands in ttfi rather than exec."""
+    import time
+
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.types import ExecResult
+
+    monkeypatch.setenv("ENV_BENCH_MODE", mode)
+    metrics.reset_recorded_metrics()
+
+    observed_ttfi: list[float] = []
+    observed_exec: list[float] = []
+    orig_sub = metrics.observe_subphase
+    orig_obs = metrics.observe
+
+    def spy_sub(phase, seconds, status="ok", *, source="direct"):
+        if phase == "ttfi":
+            observed_ttfi.append(seconds)
+        return orig_sub(phase, seconds, status, source=source)
+
+    def spy_obs(op, seconds, status="ok"):
+        if op == "exec":
+            observed_exec.append(seconds)
+        return orig_obs(op, seconds, status)
+
+    monkeypatch.setattr(metrics, "observe_subphase", spy_sub)
+    monkeypatch.setattr(metrics, "observe", spy_obs)
+
+    calls: list[str | list[str]] = []
+
+    class _SlowWakeRuntime:
+        def exec(self, command, cwd="", env=None, timeout_s=None):
+            calls.append(command)
+            if command == "true":
+                time.sleep(0.06)
+            return ExecResult(exit_code=0, stdout="", stderr="", duration_s=0.001)
+
+    handle = SandboxHandle(
+        sandbox_id="sb-18-sync",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_SlowWakeRuntime(),  # type: ignore[arg-type]
+        claim_source="cold_create",
+        _acquire_started_at=time.monotonic(),
+    )
+    handle.exec("echo first")
+    handle.exec("echo second")
+
+    assert calls == ["true", "echo first", "echo second"]
+    assert len(observed_ttfi) == 1 and observed_ttfi[0] >= 0.055
+    if mode == "measure":
+        assert len(observed_exec) == 2 and max(observed_exec) < 0.05
+        snap = metrics.get_recorded_summary()
+        assert snap["subphases"]["ttfi:cold_create"]["min_s"] >= 0.055
+
+
+@pytest.mark.parametrize("mode", ["measure", "trace"])
+async def test_issue18_bench_mode_async_exec_probes_readiness_before_ttfi(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Issue #18: in measure/trace bench modes, the first async exec_async issues a 'true'
+    readiness probe so simulated boot/wake wait lands in ttfi rather than exec."""
+    import asyncio
+    import time
+
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.types import ExecResult
+
+    monkeypatch.setenv("ENV_BENCH_MODE", mode)
+    metrics.reset_recorded_metrics()
+
+    observed_ttfi: list[float] = []
+    observed_exec: list[float] = []
+    orig_sub = metrics.observe_subphase
+    orig_obs = metrics.observe
+
+    def spy_sub(phase, seconds, status="ok", *, source="direct"):
+        if phase == "ttfi":
+            observed_ttfi.append(seconds)
+        return orig_sub(phase, seconds, status, source=source)
+
+    def spy_obs(op, seconds, status="ok"):
+        if op == "exec":
+            observed_exec.append(seconds)
+        return orig_obs(op, seconds, status)
+
+    monkeypatch.setattr(metrics, "observe_subphase", spy_sub)
+    monkeypatch.setattr(metrics, "observe", spy_obs)
+
+    calls: list[str | list[str]] = []
+
+    class _SlowWakeAsyncRuntime:
+        async def exec_async(self, command, cwd="", env=None, timeout_s=None):
+            calls.append(command)
+            if command == "true":
+                await asyncio.sleep(0.06)
+            return ExecResult(exit_code=0, stdout="", stderr="", duration_s=0.001)
+
+    handle = SandboxHandle(
+        sandbox_id="sb-18-async",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_SlowWakeAsyncRuntime(),  # type: ignore[arg-type]
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+    await handle.exec_async("echo first")
+    await handle.exec_async("echo second")
+
+    assert calls == ["true", "echo first", "echo second"]
+    assert len(observed_ttfi) == 1 and observed_ttfi[0] >= 0.055
+    if mode == "measure":
+        assert len(observed_exec) == 2 and max(observed_exec) < 0.05
+        snap = metrics.get_recorded_summary()
+        assert snap["subphases"]["ttfi:warm_pool"]["min_s"] >= 0.055
+
+
+def test_issue18_no_readiness_probe_when_off_or_direct_and_marks_lost_on_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #18: no readiness probe runs when ENV_BENCH_MODE=off or on direct handles
+    without _acquire_started_at; a sandbox-loss error during the probe marks _sandbox_lost
+    and records no ttfi."""
+    import time
+
+    from ate_env_rl.errors import SandboxStartError
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.types import ExecResult
+
+    calls: list[str | list[str]] = []
+
+    class _RecordingRuntime:
+        def exec(self, command, cwd="", env=None, timeout_s=None):
+            calls.append(command)
+            return ExecResult(exit_code=0, stdout="", stderr="", duration_s=0.001)
+
+    # 1. ENV_BENCH_MODE=off: no readiness probe even with _acquire_started_at set.
+    monkeypatch.setenv("ENV_BENCH_MODE", "off")
+    h_off = SandboxHandle(
+        sandbox_id="sb-off",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_RecordingRuntime(),  # type: ignore[arg-type]
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+    h_off.exec("echo hi")
+    assert calls == ["echo hi"]
+
+    # 2. Direct handle (_acquire_started_at=None): no probe even in measure mode.
+    calls.clear()
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    h_direct = SandboxHandle(
+        sandbox_id="sb-direct",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_RecordingRuntime(),  # type: ignore[arg-type]
+    )
+    h_direct.exec("echo hi")
+    assert calls == ["echo hi"]
+
+    # 3. Probe failure marks _sandbox_lost and leaves ttfi unrecorded.
+    metrics.reset_recorded_metrics()
+
+    class _FailingProbeRuntime:
+        def exec(self, command, cwd="", env=None, timeout_s=None):
+            raise SandboxStartError("sandbox crashed during wake")
+
+    h_fail = SandboxHandle(
+        sandbox_id="sb-fail",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_FailingProbeRuntime(),  # type: ignore[arg-type]
+        claim_source="cold_create",
+        _acquire_started_at=time.monotonic(),
+    )
+    with pytest.raises(SandboxStartError, match="sandbox crashed"):
+        h_fail.exec("echo hi")
+    assert h_fail._sandbox_lost is True
+    assert not h_fail._first_command_started
+    assert "ttfi:cold_create" not in metrics.get_recorded_summary()["subphases"]
+
+
+class _RecordingSpan:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.attrs: dict[str, object] = {}
+        self.errors: list[str] = []
+        self.exception: BaseException | None = None
+
+    def set_attribute(self, key: str, value: object) -> None:
+        self.attrs[key] = value
+
+    def record_error(self, description: str) -> None:
+        self.errors.append(description)
+
+
+class _RecordingTracer:
+    def __init__(self) -> None:
+        self.spans: list[_RecordingSpan] = []
+
+    def start_as_current_span(self, name: str, **_kwargs: object):
+        import contextlib
+
+        @contextlib.contextmanager
+        def _cm():
+            span = _RecordingSpan(name)
+            self.spans.append(span)
+            try:
+                yield span
+            except BaseException as exc:
+                span.exception = exc
+                raise
+
+        return _cm()
+
+
+@pytest.mark.parametrize("mode", ["measure", "trace"])
+@pytest.mark.asyncio
+async def test_issue18_probe_failure_records_exec_error_telemetry_parity(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Issue #18 / AC-25.2: probe failures in measure/trace record the same exec client fault,
+    exec error sample, and error span (with first_command=True) as off mode, for sync and async."""
+    import time
+
+    from ate_env_rl.errors import SandboxUnavailableError
+    from ate_env_rl.handle import SandboxHandle
+
+    monkeypatch.setenv("ENV_BENCH_MODE", mode)
+    metrics.reset_recorded_metrics()
+
+    faults: list[tuple[str, type[BaseException]]] = []
+    exec_samples: list[tuple[str, str]] = []
+    orig_fault = metrics.record_client_fault
+    orig_obs = metrics.observe
+
+    def spy_fault(op, exc, phase):
+        faults.append((op, type(exc)))
+        return orig_fault(op, exc, phase)
+
+    def spy_obs(op, seconds, status="ok"):
+        if op == "exec":
+            exec_samples.append((op, status))
+        return orig_obs(op, seconds, status)
+
+    monkeypatch.setattr(metrics, "record_client_fault", spy_fault)
+    monkeypatch.setattr(metrics, "observe", spy_obs)
+
+    class _UnavailableRuntime:
+        def exec(self, command, cwd="", env=None, timeout_s=None):
+            raise SandboxUnavailableError("wake failed")
+
+        async def exec_async(self, command, cwd="", env=None, timeout_s=None):
+            raise SandboxUnavailableError("wake failed")
+
+    # Sync path
+    sync_tracer = _RecordingTracer()
+    h_sync = SandboxHandle(
+        sandbox_id="sb-sync-err",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_UnavailableRuntime(),  # type: ignore[arg-type]
+        tracer=sync_tracer,
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+    with pytest.raises(SandboxUnavailableError, match="wake failed"):
+        h_sync.exec("echo hi")
+
+    assert faults == [("exec", SandboxUnavailableError)]
+    assert exec_samples == [("exec", "error")]
+    assert len(sync_tracer.spans) == 1
+    assert sync_tracer.spans[0].name == "ate_env_client.exec"
+    assert sync_tracer.spans[0].attrs.get("ate_env.first_command") is True
+    assert isinstance(sync_tracer.spans[0].exception, SandboxUnavailableError)
+    assert h_sync._sandbox_lost is True
+    assert not h_sync._first_command_started
+
+    # Async path
+    faults.clear()
+    exec_samples.clear()
+    async_tracer = _RecordingTracer()
+    h_async = SandboxHandle(
+        sandbox_id="sb-async-err",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_UnavailableRuntime(),  # type: ignore[arg-type]
+        tracer=async_tracer,
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+    with pytest.raises(SandboxUnavailableError, match="wake failed"):
+        await h_async.exec_async("echo hi")
+
+    assert faults == [("exec", SandboxUnavailableError)]
+    assert exec_samples == [("exec", "error")]
+    assert len(async_tracer.spans) == 1
+    assert async_tracer.spans[0].name == "ate_env_client.exec"
+    assert async_tracer.spans[0].attrs.get("ate_env.first_command") is True
+    assert isinstance(async_tracer.spans[0].exception, SandboxUnavailableError)
+    assert h_async._sandbox_lost is True
+    assert not h_async._first_command_started
+
+
+@pytest.mark.asyncio
+async def test_issue18_probe_timeout_raises_and_subtracts_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #18: a timed-out probe raises CommandTimeoutError through the exec error path
+    without recording ttfi or running the real command; a slow succeeding probe passes only
+    the remaining timeout budget to the real command."""
+    import asyncio
+    import time
+
+    from ate_env_rl.errors import CommandTimeoutError
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.types import ExecResult
+
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    metrics.reset_recorded_metrics()
+
+    faults: list[str] = []
+    orig_fault = metrics.record_client_fault
+
+    def spy_fault(op, exc, phase):
+        faults.append(op)
+        return orig_fault(op, exc, phase)
+
+    monkeypatch.setattr(metrics, "record_client_fault", spy_fault)
+
+    # 1. Timed-out probe (sync and async) raises CommandTimeoutError, skips real cmd, no ttfi.
+    seen_cmds: list[str | list[str]] = []
+
+    class _TimedOutProbeRuntime:
+        def exec(self, command, cwd="", env=None, timeout_s=None):
+            seen_cmds.append(command)
+            return ExecResult(exit_code=None, stdout="", stderr="", duration_s=0.05, timed_out=True)
+
+        async def exec_async(self, command, cwd="", env=None, timeout_s=None):
+            seen_cmds.append(command)
+            return ExecResult(exit_code=None, stdout="", stderr="", duration_s=0.05, timed_out=True)
+
+    tracer_sync = _RecordingTracer()
+    h_sync = SandboxHandle(
+        sandbox_id="sb-to-sync",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_TimedOutProbeRuntime(),  # type: ignore[arg-type]
+        tracer=tracer_sync,
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+    with pytest.raises(CommandTimeoutError):
+        h_sync.exec("echo hi", timeout_s=0.5)
+    assert seen_cmds == ["true"]
+    assert not h_sync._first_command_started
+    assert "ttfi:warm_pool" not in metrics.get_recorded_summary()["subphases"]
+    assert faults == ["exec"]
+    assert len(tracer_sync.spans) == 1 and tracer_sync.spans[0].attrs.get("ate_env.timed_out") is True
+
+    seen_cmds.clear()
+    faults.clear()
+    tracer_async = _RecordingTracer()
+    h_async = SandboxHandle(
+        sandbox_id="sb-to-async",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_TimedOutProbeRuntime(),  # type: ignore[arg-type]
+        tracer=tracer_async,
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+    with pytest.raises(CommandTimeoutError):
+        await h_async.exec_async("echo hi", timeout_s=0.5)
+    assert seen_cmds == ["true"]
+    assert not h_async._first_command_started
+    assert "ttfi:warm_pool" not in metrics.get_recorded_summary()["subphases"]
+    assert faults == ["exec"]
+    assert len(tracer_async.spans) == 1 and tracer_async.spans[0].attrs.get("ate_env.timed_out") is True
+
+    # 2. Slow succeeding probe subtracts its elapsed duration from the real command's budget.
+    seen_timeouts: list[tuple[str | list[str], float | None]] = []
+
+    class _SlowProbeBudgetRuntime:
+        async def exec_async(self, command, cwd="", env=None, timeout_s=None):
+            seen_timeouts.append((command, timeout_s))
+            if command == "true":
+                await asyncio.sleep(0.06)
+            return ExecResult(exit_code=0, stdout="", stderr="", duration_s=0.001)
+
+    h_budget = SandboxHandle(
+        sandbox_id="sb-budget",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_SlowProbeBudgetRuntime(),  # type: ignore[arg-type]
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+    await h_budget.exec_async("echo hi", timeout_s=1.0)
+    assert len(seen_timeouts) == 2
+    assert seen_timeouts[0] == ("true", h_budget.default_timeout_s)
+    assert seen_timeouts[1][0] == "echo hi"
+    assert seen_timeouts[1][1] is not None and seen_timeouts[1][1] <= 0.96
+
+
+@pytest.mark.asyncio
+async def test_issue18_concurrent_first_exec_async_shares_single_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #18 / AC-3.4: concurrent first exec_async calls on one handle share a single
+    in-flight readiness probe, emit one ttfi sample, and tolerate sibling cancellation."""
+    import asyncio
+    import time
+
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.types import ExecResult
+
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    metrics.reset_recorded_metrics()
+
+    probe_started = asyncio.Event()
+    probe_release = asyncio.Event()
+    probe_count = 0
+    real_cmds: list[str | list[str]] = []
+
+    class _SharedProbeRuntime:
+        async def exec_async(self, command, cwd="", env=None, timeout_s=None):
+            nonlocal probe_count
+            if command == "true":
+                probe_count += 1
+                probe_started.set()
+                await probe_release.wait()
+                return ExecResult(exit_code=0, stdout="", stderr="", duration_s=0.01)
+            real_cmds.append(command)
+            return ExecResult(exit_code=0, stdout="", stderr="", duration_s=0.001)
+
+    tracer = _RecordingTracer()
+    handle = SandboxHandle(
+        sandbox_id="sb-concurrent",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_SharedProbeRuntime(),  # type: ignore[arg-type]
+        tracer=tracer,
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+
+    t1 = asyncio.create_task(handle.exec_async("echo one"))
+    await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+    t2 = asyncio.create_task(handle.exec_async("echo two"))
+    t3 = asyncio.create_task(handle.exec_async("echo three"))
+    await asyncio.sleep(0)
+
+    # Cancelling one waiter while siblings still await must not cancel the shared probe.
+    t3.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t3
+
+    probe_release.set()
+    await asyncio.gather(t1, t2)
+
+    assert probe_count == 1
+    assert sorted(real_cmds) == ["echo one", "echo two"]
+    snap = metrics.get_recorded_summary()
+    assert snap["subphases"]["ttfi:warm_pool"]["count"] == 1
+    first_spans = [
+        s for s in tracer.spans if s.name == "ate_env_client.exec" and s.attrs.get("ate_env.first_command")
+    ]
+    # AC-3 single-span rule: at most one ate_env.first_command=true span per handle.
+    assert len(first_spans) == 1
+
+
+@pytest.mark.parametrize("mode", ["measure", "trace"])
+@pytest.mark.asyncio
+async def test_issue18_probe_timeout_check_false_returns_result_without_fault(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Issue #18 / AC-25.2: when check=False and the readiness probe times out (or exhausts
+    the timeout budget), exec and exec_async return a timed-out ExecResult with UNSET span
+    status and zero client fault, without recording ttfi."""
+    import asyncio
+    import time
+
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.types import ExecResult
+
+    monkeypatch.setenv("ENV_BENCH_MODE", mode)
+    metrics.reset_recorded_metrics()
+
+    faults: list[str] = []
+    orig_fault = metrics.record_client_fault
+
+    def spy_fault(op, exc, phase):
+        faults.append(op)
+        return orig_fault(op, exc, phase)
+
+    monkeypatch.setattr(metrics, "record_client_fault", spy_fault)
+
+    class _TimedOutRuntime:
+        def exec(self, command, cwd="", env=None, timeout_s=None):
+            return ExecResult(exit_code=None, stdout="", stderr="", duration_s=0.02, timed_out=True)
+
+        async def exec_async(self, command, cwd="", env=None, timeout_s=None):
+            await asyncio.sleep(0.05)
+            return ExecResult(exit_code=0, stdout="", stderr="", duration_s=0.05, timed_out=False)
+
+    # Sync check=False with probe_res.timed_out=True
+    sync_tracer = _RecordingTracer()
+    h_sync = SandboxHandle(
+        sandbox_id="sb-cf-sync",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_TimedOutRuntime(),  # type: ignore[arg-type]
+        tracer=sync_tracer,
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+    res_sync = h_sync.exec("echo hi", timeout_s=0.5, check=False)
+    assert res_sync.timed_out is True
+    assert res_sync.exit_code is None
+    assert faults == []
+    assert "ttfi:warm_pool" not in metrics.get_recorded_summary()["subphases"]
+    assert len(sync_tracer.spans) == 1
+    assert sync_tracer.spans[0].attrs.get("ate_env.timed_out") is True
+    assert sync_tracer.spans[0].errors == []
+    assert sync_tracer.spans[0].exception is None
+
+    # Async check=False when asyncio.wait_for times out before the probe returns
+    async_tracer = _RecordingTracer()
+    h_async = SandboxHandle(
+        sandbox_id="sb-cf-async",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_TimedOutRuntime(),  # type: ignore[arg-type]
+        tracer=async_tracer,
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+    res_async = await h_async.exec_async("echo hi", timeout_s=0.02, check=False)
+    assert res_async.timed_out is True
+    assert res_async.exit_code is None
+    assert faults == []
+    assert "ttfi:warm_pool" not in metrics.get_recorded_summary()["subphases"]
+    assert len(async_tracer.spans) == 1
+    assert async_tracer.spans[0].attrs.get("ate_env.timed_out") is True
+    assert async_tracer.spans[0].errors == []
+    assert async_tracer.spans[0].exception is None
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("check", [True, False])
+@pytest.mark.asyncio
+async def test_issue18_probe_budget_exhausted_exit0_builds_synthetic_timeout(
+    monkeypatch: pytest.MonkeyPatch, use_async: bool, check: bool
+) -> None:
+    """Issue #18: a successful probe that consumes the budget yields a synthetic timeout."""
+    import time
+
+    from ate_env_rl.errors import CommandTimeoutError
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.types import ExecResult
+
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    metrics.reset_recorded_metrics()
+
+    # Advance only the handle's clock. asyncio.wait_for must return the successful
+    # probe before the handle checks the remaining budget after the await.
+    class _Clock:
+        now = 0.0
+        time_ns = staticmethod(time.time_ns)
+
+        def monotonic(self):
+            return self.now
+
+    clock = _Clock()
+    monkeypatch.setattr("ate_env_rl.handle.time", clock)
+
+    class _Exit0Runtime:
+        def exec(self, command, **kwargs):
+            assert command == "true"
+            clock.now += 30.0
+            return ExecResult(exit_code=0, stdout="probe-out", stderr="", duration_s=30.0)
+
+        async def exec_async(self, command, **kwargs):
+            return self.exec(command, **kwargs)
+
+    tracer = _RecordingTracer()
+    handle = SandboxHandle(
+        sandbox_id="sb-ex0",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_Exit0Runtime(),  # type: ignore[arg-type]
+        tracer=tracer,
+        claim_source="warm_pool",
+        _acquire_started_at=clock.monotonic(),
+    )
+
+    async def run():
+        if use_async:
+            return await handle.exec_async("echo hi", timeout_s=30.0, check=check)
+        return handle.exec("echo hi", timeout_s=30.0, check=check)
+
+    if check:
+        with pytest.raises(CommandTimeoutError) as exc:
+            await run()
+        result = exc.value.result
+    else:
+        result = await run()
+    assert result is not None
+    assert result.timed_out is True
+    assert result.duration_s == 30.0
+    assert result.exit_code is None
+    assert result.stdout == ""
+    assert "ttfi:warm_pool" not in metrics.get_recorded_summary()["subphases"]
+    (span,) = tracer.spans
+    assert span.attrs.get("ate_env.timed_out") is True
+    assert "ate_env.exit_code" not in span.attrs
+    assert span.errors == (["command timed out"] if check else [])
+    assert span.exception is None
+
+
+@pytest.mark.asyncio
+async def test_issue18_concurrent_short_and_long_timeout_exec_async(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #18: a short-timeout first exec_async caller does not starve a concurrent
+    long-timeout caller sharing the readiness probe, both when the shared probe runs with
+    default_timeout_s and when a shorter shared probe returns timed_out=True."""
+    import asyncio
+    import time
+
+    from ate_env_rl.errors import CommandTimeoutError
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.types import ExecResult
+
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    metrics.reset_recorded_metrics()
+
+    # Case 1: default_timeout_s=120s, wake takes 0.15s; short caller (0.05s) fails,
+    # long caller (10.0s) shares the single probe and succeeds.
+    probe_started = asyncio.Event()
+    probe_calls = 0
+
+    class _Wake150msRuntime:
+        async def exec_async(self, command, cwd="", env=None, timeout_s=None):
+            nonlocal probe_calls
+            if command == "true":
+                probe_calls += 1
+                probe_started.set()
+                await asyncio.sleep(0.15)
+                return ExecResult(exit_code=0, stdout="", stderr="", duration_s=0.15)
+            return ExecResult(exit_code=0, stdout=f"ran:{command}", stderr="", duration_s=0.001)
+
+    h1 = SandboxHandle(
+        sandbox_id="sb-short-long-1",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_Wake150msRuntime(),  # type: ignore[arg-type]
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+
+    short_task = asyncio.create_task(h1.exec_async("cmd1", timeout_s=0.05))
+    await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+    long_task = asyncio.create_task(h1.exec_async("cmd2", timeout_s=10.0))
+
+    with pytest.raises(CommandTimeoutError):
+        await short_task
+    long_res = await long_task
+    assert long_res.stdout == "ran:cmd2"
+    assert probe_calls == 1
+
+    # Case 2: shared probe itself returns timed_out=True (e.g. default_timeout_s=0.04s)
+    # while long caller still has remaining > 0; long caller retries and succeeds.
+    probe_started_2 = asyncio.Event()
+    probe_calls_2 = 0
+
+    class _ShortSharedThenOkRuntime:
+        async def exec_async(self, command, cwd="", env=None, timeout_s=None):
+            nonlocal probe_calls_2
+            if command == "true":
+                probe_calls_2 += 1
+                probe_started_2.set()
+                if probe_calls_2 == 1:
+                    await asyncio.sleep(0.04)
+                    return ExecResult(
+                        exit_code=None, stdout="", stderr="", duration_s=0.04, timed_out=True
+                    )
+                await asyncio.sleep(0.02)
+                return ExecResult(exit_code=0, stdout="", stderr="", duration_s=0.02)
+            return ExecResult(exit_code=0, stdout=f"ran:{command}", stderr="", duration_s=0.001)
+
+    h2 = SandboxHandle(
+        sandbox_id="sb-short-long-2",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_ShortSharedThenOkRuntime(),  # type: ignore[arg-type]
+        default_timeout_s=0.04,
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+
+    short_task_2 = asyncio.create_task(h2.exec_async("cmd1", timeout_s=0.04))
+    await asyncio.wait_for(probe_started_2.wait(), timeout=2.0)
+    long_task_2 = asyncio.create_task(h2.exec_async("cmd2", timeout_s=10.0))
+
+    with pytest.raises(CommandTimeoutError):
+        await short_task_2
+    long_res_2 = await long_task_2
+    assert long_res_2.stdout == "ran:cmd2"
+    assert probe_calls_2 == 2
+
+
+@pytest.mark.asyncio
+async def test_issue18_async_probe_catches_distinct_asyncio_timeout_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #18 (Python 3.10 compat): _ensure_ready_for_ttfi_async catches asyncio.TimeoutError
+    even when it is a distinct Exception subclass (not a subclass of built-in TimeoutError),
+    raising CommandTimeoutError classified as (tier2_policy, command_timeout)."""
+    import asyncio
+    import time
+
+    from ate_env_rl.errors import CommandTimeoutError
+    from ate_env_rl.faults import classify_fault
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.types import ExecResult
+
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    metrics.reset_recorded_metrics()
+
+    class _Py310AsyncioTimeoutError(Exception):
+        pass
+
+    assert not issubclass(_Py310AsyncioTimeoutError, TimeoutError)
+
+    async def _raising_wait_for(awaitable, timeout):
+        # Close coroutine/future cleanly if needed before raising.
+        if hasattr(awaitable, "cancel"):
+            awaitable.cancel()
+        raise _Py310AsyncioTimeoutError()
+
+    monkeypatch.setattr(asyncio, "TimeoutError", _Py310AsyncioTimeoutError)
+    monkeypatch.setattr(asyncio, "wait_for", _raising_wait_for)
+
+    fault_records: list[tuple[str, str, str]] = []
+    orig_fault = metrics.record_client_fault
+
+    def spy_fault(op, exc, phase):
+        tier, category = classify_fault(exc, phase)
+        fault_records.append((op, tier, category))
+        return orig_fault(op, exc, phase)
+
+    monkeypatch.setattr(metrics, "record_client_fault", spy_fault)
+
+    class _HangingRuntime:
+        async def exec_async(self, command, cwd="", env=None, timeout_s=None):
+            await asyncio.sleep(10.0)
+            return ExecResult(exit_code=0, stdout="", stderr="", duration_s=10.0)
+
+    tracer = _RecordingTracer()
+    h = SandboxHandle(
+        sandbox_id="sb-py310-to",
+        endpoint="http://fake",
+        task=None,
+        run_id="run-18",
+        backend=None,  # type: ignore[arg-type]
+        runtime=_HangingRuntime(),  # type: ignore[arg-type]
+        tracer=tracer,
+        claim_source="warm_pool",
+        _acquire_started_at=time.monotonic(),
+    )
+
+    with pytest.raises(CommandTimeoutError) as exc_info:
+        await h.exec_async("echo hi", timeout_s=5.0)
+    assert exc_info.value.result is not None
+    assert exc_info.value.result.timed_out is True
+    assert tracer.spans[0].attrs.get("ate_env.timed_out") is True
+    assert fault_records == [("exec", "tier2_policy", "command_timeout")]
+
+
+def test_ddsketch_quantiles_and_merge_ac28() -> None:
+    """AC-28.1, AC-28.4: DDSketch achieves <=1% relative error, merges across workers, and is exported."""
+    from ate_env_rl import telemetry
+
+    assert telemetry.DDSketch is metrics.DDSketch
+    assert telemetry.write_metrics_summary is metrics.write_metrics_summary
+    assert telemetry.merge_metrics_summaries is metrics.merge_metrics_summaries
+
+    w1 = metrics.DDSketch()
+    w2 = metrics.DDSketch()
+    # All observations sit inside the (0.5, 1.0] Prometheus bucket; true p50 is 0.52s, p95 is 0.96s.
+    for _ in range(60):
+        w1.add(0.52)
+    for _ in range(40):
+        w2.add(0.96)
+    w1.add(0.0)  # zero bin handling
+
+    merged = w1.copy()
+    merged.merge(w2)
+    assert merged.count == 101
+    p50 = merged.quantile(0.50, min_val=0.0, max_val=0.96)
+    p95 = merged.quantile(0.95, min_val=0.0, max_val=0.96)
+    assert p50 is not None and abs(p50 - 0.52) / 0.52 <= 0.01
+    assert p95 is not None and abs(p95 - 0.96) / 0.96 <= 0.01
+
+    # Round-trip serialization preserves counts and quantiles.
+    restored = metrics.DDSketch.from_dict(merged.to_dict())
+    assert restored.count == merged.count
+    assert restored.quantile(0.50) == merged.quantile(0.50)
+
+
+def test_ddsketch_edge_cases_and_validation_ac28() -> None:
+    """AC-28.1, AC-28.4: extreme parameters, overflow, NaN q, duplicate keys, mismatched merges, Go fixture."""
+    import math
+
+    # Invalid alpha / min_value rejected in __init__.
+    for bad_kwargs in (
+        {"alpha": 0.0},
+        {"alpha": 1.0},
+        {"alpha": 1e-17},
+        {"alpha": float("nan")},
+        {"alpha": float("inf")},
+        {"min_value": 0.0},
+        {"min_value": -1.0},
+        {"min_value": float("nan")},
+        {"min_value": float("inf")},
+    ):
+        with pytest.raises(ValueError):
+            metrics.DDSketch(**bad_kwargs)
+
+    # Extreme finite values and huge bin indices stay finite without OverflowError.
+    sk = metrics.DDSketch()
+    sk.add(1e308)
+    q_big = sk.quantile(0.5)
+    assert q_big is not None and math.isfinite(q_big)
+
+    sk_max = metrics.DDSketch()
+    sk_max.add(sys.float_info.max)
+    q_max = sk_max.quantile(0.5)
+    assert q_max is not None and math.isfinite(q_max)
+
+    sk_huge_bin = metrics.DDSketch.from_dict(
+        {"alpha": 0.01, "min_value": 1e-9, "zero_count": 0, "bins": {"100000": 1}}
+    )
+    q_huge = sk_huge_bin.quantile(0.5)
+    assert q_huge is not None and math.isfinite(q_huge)
+
+    # Large weight=10**18 at q=1.0 returns last bin value (not 0.0).
+    sk_heavy = metrics.DDSketch()
+    sk_heavy.add(0.5, weight=10**18)
+    q_one = sk_heavy.quantile(1.0)
+    assert q_one is not None and abs(q_one - 0.5) / 0.5 <= 0.01
+
+    # NaN quantile returns None.
+    assert sk_heavy.quantile(float("nan")) is None
+
+    # from_dict sums duplicate integer keys ("1" and "01") and rejects negative/non-int keys.
+    dup = metrics.DDSketch.from_dict(
+        {"alpha": 0.01, "min_value": 1e-9, "zero_count": 0, "bins": {"1": 3, "01": 4}}
+    )
+    assert dup.count == 7 and dup.bins[1] == 7
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "zero_count": -1, "bins": {}})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"abc": 1}})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"1": -2}})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": None, "min_value": 1e-9})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": True})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "zero_count": 1.0})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"1": "5"}})
+    with pytest.raises(ValueError):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"\u0662": 1}})
+    huge_bin = metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "bins": {"9" * 401: 1}})
+    assert huge_bin.quantile(0.50) == sys.float_info.max
+
+    # Mismatched (alpha, min_value) merges fail loudly (including 1e-13 vs 2e-13).
+    a = metrics.DDSketch(alpha=0.01, min_value=1e-9)
+    b = metrics.DDSketch(alpha=0.05, min_value=1e-9)
+    a.add(0.5)
+    b.add(0.5)
+    with pytest.raises(ValueError, match="different parameters"):
+        a.merge(b)
+
+    c = metrics.DDSketch(alpha=0.01, min_value=1e-13)
+    d = metrics.DDSketch(alpha=0.01, min_value=2e-13)
+    with pytest.raises(ValueError, match="different parameters"):
+        c.merge(d)
+
+    # Go-to-Python fixture: Go DDSketch after Add() serializes alpha=0.01, min_value=1e-9.
+    go_marshaled = {
+        "alpha": 0.01,
+        "min_value": 1e-09,
+        "zero_count": 0,
+        "bins": {"-2": 40, "-32": 60},
+    }
+    from_go = metrics.DDSketch.from_dict(go_marshaled)
+    assert from_go.count == 100
+    assert abs((from_go.quantile(0.50) or 0.0) - 0.52) / 0.52 <= 0.01
+    assert abs((from_go.quantile(0.95) or 0.0) - 0.96) / 0.96 <= 0.01
+
+
+def test_observe_ignores_non_finite_and_writes_strict_json_ac28(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-28.1: non-finite observations are ignored and metrics-summary.json uses strict JSON."""
+    import json
+
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    monkeypatch.setattr(metrics, "_ENABLED", False)
+    metrics.reset_recorded_metrics()
+
+    metrics.observe("exec", float("inf"))
+    metrics.observe("exec", float("-inf"))
+    metrics.observe("exec", float("nan"))
+    metrics.observe_subphase("ttfi", float("inf"), source="cold_create")
+    metrics.observe_subphase("ttfi", float("nan"), source="cold_create")
+    assert metrics.get_recorded_summary() == {"ops": {}, "subphases": {}}
+
+    metrics.observe("exec", 0.42)
+    metrics.observe("exec", float("inf"))
+    out = metrics.write_metrics_summary(tmp_path / "metrics-summary.json", run_id="run-finite")
+    assert out is not None
+    raw = out.read_text(encoding="utf-8")
+    assert "Infinity" not in raw and "NaN" not in raw
+    parsed = json.loads(raw)
+    assert parsed["ops"]["exec"]["count"] == 1
+    assert parsed["ops"]["exec"]["max_s"] == pytest.approx(0.42)
+    metrics.reset_recorded_metrics()
+
+
+def test_write_metrics_summary_worker_id_traversal_and_mode_ac28(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-28.1: reject path traversal/slashes in worker_id (SL-22) and set 0o644 & ~umask mode."""
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    monkeypatch.setattr(metrics, "_ENABLED", False)
+    metrics.reset_recorded_metrics()
+    metrics.observe("exec", 0.25)
+
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    for bad_wid in ("x/../../escaped", "pod/0", "pod\\0", "..", ".", "a/../b", "   ", "\t"):
+        with pytest.raises(ValueError, match="worker_id"):
+            metrics.write_metrics_summary(sub, worker_id=bad_wid)
+    assert list(sub.iterdir()) == []
+    assert not (tmp_path / "escaped.json").exists()
+
+    import os
+
+    for mask in (0o022, 0o027, 0o077):
+        old_mask = os.umask(mask)
+        try:
+            p = metrics.write_metrics_summary(sub, worker_id=f"worker-{mask:o}", run_id="run-mode")
+        finally:
+            os.umask(old_mask)
+        assert p == sub / f"metrics-summary-worker-{mask:o}.json"
+        mode = p.stat().st_mode & 0o777
+        assert mode == (0o644 & ~mask)
+    metrics.reset_recorded_metrics()
+
+
+def test_write_and_merge_metrics_summary_no_extra_prom_series_ac28(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-28.1, AC-28.4: write_metrics_summary writes mergeable DDSketches without adding Prometheus series."""
+    import json
+
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    monkeypatch.setattr(metrics, "_ENABLED", False)
+
+    # Worker 0
+    metrics.reset_recorded_metrics()
+    for _ in range(60):
+        metrics.observe("exec", 0.52)
+    for _ in range(10):
+        metrics.observe_subphase("ttfi", 0.65, source="cold_create")
+    p0 = metrics.write_metrics_summary(tmp_path, worker_id="w0", run_id="run-22")
+    assert p0 == tmp_path / "metrics-summary-w0.json"
+    assert p0.exists()
+
+    # Worker 1 via ENV_BENCH_METRICS_SUMMARY_PATH
+    metrics.reset_recorded_metrics()
+    for _ in range(40):
+        metrics.observe("exec", 0.96)
+    for _ in range(10):
+        metrics.observe_subphase("ttfi", 0.12, source="warm_pool")
+    monkeypatch.setenv("ENV_BENCH_METRICS_SUMMARY_PATH", str(tmp_path / "metrics-summary-w1.json"))
+    p1 = metrics.write_metrics_summary(worker_id="w1", run_id="run-22")
+    assert p1 == tmp_path / "metrics-summary-w1.json"
+    assert p1.exists()
+
+    # Prometheus text output must not emit any sketch/quantile series.
+    prom_text = metrics.render_prometheus()
+    assert "sketch" not in prom_text
+    assert "quantile" not in prom_text
+
+    # Merging the two worker summaries yields combined quantiles.
+    s0 = json.loads(p0.read_text(encoding="utf-8"))
+    s1 = json.loads(p1.read_text(encoding="utf-8"))
+    merged = metrics.merge_metrics_summaries([s0, s1])
+    assert merged["run_id"] == "run-22"
+    exec_entry = merged["ops"]["exec"]
+    assert exec_entry["count"] == 100
+    assert exec_entry["min_s"] == pytest.approx(0.52)
+    assert exec_entry["max_s"] == pytest.approx(0.96)
+    assert abs(exec_entry["p50_s"] - 0.52) / 0.52 <= 0.01
+    assert abs(exec_entry["p95_s"] - 0.96) / 0.96 <= 0.01
+
+    # Partial-sketch merge drops sketch/quantiles rather than skewing p95.
+    w_no_sketch = {
+        "schema_version": "v1",
+        "run_id": "run-22",
+        "worker_id": "w2",
+        "ops": {"exec": {"count": 1000, "ok": 1000, "error": 0, "sum_s": 5000.0, "min_s": 5.0, "max_s": 5.0}},
+    }
+    partial = metrics.merge_metrics_summaries([s0, w_no_sketch])
+    assert partial["ops"]["exec"]["count"] == 1060
+    assert "sketch" not in partial["ops"]["exec"]
+    assert "p95_s" not in partial["ops"]["exec"]
+
+    # Metadata validation rejects duplicate worker_id, mismatched run_id, unknown schema_version.
+    with pytest.raises(ValueError, match="duplicate worker_id"):
+        metrics.merge_metrics_summaries([s0, s0])
+    s_other_run = dict(s1, run_id="run-other")
+    with pytest.raises(ValueError, match="mismatched run_id"):
+        metrics.merge_metrics_summaries([s0, s_other_run])
+    s_bad_ver = dict(s1, schema_version="v99")
+    with pytest.raises(ValueError, match="schema_version"):
+        metrics.merge_metrics_summaries([s0, s_bad_ver])
+    for bad_sv in (None, ""):
+        with pytest.raises(ValueError, match="schema_version"):
+            metrics.merge_metrics_summaries([dict(s1, schema_version=bad_sv)])
+    s_no_sv = {k: v for k, v in s1.items() if k != "schema_version"}
+    with pytest.raises(ValueError, match="schema_version"):
+        metrics.merge_metrics_summaries([s_no_sv])
+
+    # Reject error > count, min_s > max_s, sum_s overflow, and skip count=0 bounds & clear partial min_s.
+    with pytest.raises(ValueError, match="exceeds count"):
+        metrics.merge_metrics_summaries([{"schema_version": "v1", "ops": {"exec": {"count": 1, "error": 2, "sum_s": 1.0, "max_s": 1.0}}}])
+    with pytest.raises(ValueError, match="min_s"):
+        metrics.merge_metrics_summaries([{"schema_version": "v1", "ops": {"exec": {"count": 1, "sum_s": 1.0, "min_s": 5.0, "max_s": 1.0}}}])
+    with pytest.raises(ValueError, match="overflow"):
+        metrics.merge_metrics_summaries([{"schema_version": "v1", "ops": {"exec": {"count": 1, "sum_s": 10**400, "max_s": 1.0}}}])
+    with pytest.raises(ValueError, match="overflow"):
+        metrics.merge_metrics_summaries([
+            {"schema_version": "v1", "ops": {"exec": {"count": 1, "sum_s": 1e308, "max_s": 1.0}}},
+            {"schema_version": "v1", "ops": {"exec": {"count": 1, "sum_s": 1e308, "max_s": 1.0}}},
+        ])
+    m_zero = metrics.merge_metrics_summaries([
+        {"schema_version": "v1", "ops": {"exec": {"count": 0, "sum_s": 0.0, "min_s": 0.0, "max_s": 999.0}}},
+        s0,
+    ])
+    assert m_zero["ops"]["exec"]["max_s"] == pytest.approx(0.52)
+    assert m_zero["ops"]["exec"]["min_s"] == pytest.approx(0.52)
+    s0_no_min = json.loads(p0.read_text(encoding="utf-8"))
+    del s0_no_min["ops"]["exec"]["min_s"]
+    s0_no_min["worker_id"] = "w-nomin"
+    m_part_min = metrics.merge_metrics_summaries([s0, s0_no_min])
+    assert m_part_min["ops"]["exec"]["min_s"] is None
+
+    # Order-independent validation: incomplete entry BEFORE mismatched alpha or malformed sketch must still fail!
+    sk_a = metrics.DDSketch(alpha=0.01, min_value=1e-9)
+    sk_a.add(0.4)
+    sk_b = metrics.DDSketch(alpha=0.02, min_value=1e-9)
+    sk_b.add(0.4)
+    with pytest.raises(ValueError, match="different parameters"):
+        metrics.merge_metrics_summaries([
+            {"schema_version": "v1", "worker_id": "n0", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4}}},
+            {"schema_version": "v1", "worker_id": "n1", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4, "sketch": sk_a.to_dict()}}},
+            {"schema_version": "v1", "worker_id": "n2", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4, "sketch": sk_b.to_dict()}}},
+        ])
+    with pytest.raises(ValueError, match="zero_count"):
+        metrics.merge_metrics_summaries([
+            {"schema_version": "v1", "worker_id": "n0", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4}}},
+            {"schema_version": "v1", "worker_id": "n1", "ops": {"exec": {"count": 1, "sum_s": 0.4, "max_s": 0.4, "sketch": {"alpha": 0.01, "min_value": 1e-9, "zero_count": -1, "bins": {}}}}},
+        ])
+    metrics.reset_recorded_metrics()
+
+
+def test_observer_run_writes_metrics_summary_ac28(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC-28.2: Observer.run writes metrics-summary*.json in measure mode when configured."""
+    import json
+
+    from ate_env_rl import FleetConfig, SandboxFleet, Task
+    from ate_env_rl.telemetry import clear_bench_context, set_bench_context
+
+    monkeypatch.setenv("ENV_BENCH_MODE", "measure")
+    monkeypatch.setenv("ENV_BENCH_METRICS_SUMMARY_PATH", str(tmp_path))
+    monkeypatch.setattr(metrics, "_ENABLED", False)
+    metrics.reset_recorded_metrics()
+    set_bench_context(run_id="run-obs-28", worker="obs-w0")
+    try:
+        fleet = SandboxFleet(FleetConfig(backend="mock", strategy="none"))
+        fleet.load_tasks([Task(id="t1", image="img")])
+        fleet.run(lambda _task, handle: handle.exec("echo ok", check=False), concurrency=1)
+    finally:
+        clear_bench_context()
+
+    summary_path = tmp_path / "metrics-summary-obs-w0.json"
+    assert summary_path.exists()
+    data = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert data["schema_version"] == "v1"
+    assert data["run_id"] == "run-obs-28"
+    assert data["worker_id"] == "obs-w0"
+    assert data["ops"]["exec"]["count"] >= 1
+    assert "sketch" in data["ops"]["exec"]
+    metrics.reset_recorded_metrics()
+
+
+def test_ac28_merge_missing_max_s_and_fractional_counts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    sk_fast = metrics.DDSketch()
+    sk_slow = metrics.DDSketch()
+    for _ in range(100):
+        sk_fast.add(0.25)
+        sk_slow.add(2.0)
+
+    # Mixed workers where worker 2 omits max_s MUST fail closed instead of clamping P99 to 0.25s!
+    with pytest.raises(ValueError, match="missing max_s"):
+        metrics.merge_metrics_summaries(
+            [
+                {
+                    "schema_version": "v1",
+                    "run_id": "r1",
+                    "worker_id": "w0",
+                    "ops": {"exec": {"count": 100, "ok": 100, "sum_s": 25.0, "max_s": 0.25, "sketch": sk_fast.to_dict()}},
+                },
+                {
+                    "schema_version": "v1",
+                    "run_id": "r1",
+                    "worker_id": "w1",
+                    "ops": {"exec": {"count": 100, "ok": 100, "sum_s": 200.0, "sketch": sk_slow.to_dict()}},
+                },
+            ]
+        )
+
+    # Subphase missing max_s with count > 0 also rejected.
+    with pytest.raises(ValueError, match="missing max_s"):
+        metrics.merge_metrics_summaries(
+            [
+                {
+                    "schema_version": "v1",
+                    "subphases": {"slot_wait:direct": {"count": 1, "ok": 1, "sum_s": 2.0, "sketch": sk_slow.to_dict()}},
+                }
+            ]
+        )
+
+    with pytest.raises(ValueError, match="integer"):
+        metrics.DDSketch.from_dict({"alpha": 0.01, "min_value": 1e-9, "zero_count": 0, "bins": {"1": 1.5}})
+    with pytest.raises(ValueError, match="integer"):
+        metrics.merge_metrics_summaries(
+            [{"schema_version": "v1", "ops": {"exec": {"count": 1.5, "ok": 1, "sum_s": 1.0, "max_s": 1.0}}}]
+        )
+
+    # Optional-Prometheus-absent path: ENV_BENCH_METRICS_SUMMARY_PATH alone without ENV_BENCH_MODE still records!
+    monkeypatch.delenv("ENV_BENCH_MODE", raising=False)
+    monkeypatch.setenv("ENV_BENCH_METRICS_SUMMARY_PATH", str(tmp_path / "prom_absent.json"))
+    monkeypatch.setattr(metrics, "_ENABLED", False)
+    monkeypatch.setattr(metrics, "_load_prom", lambda: None)
+    metrics.reset_recorded_metrics()
+    metrics.observe("exec", 1.5, "ok")
+    snap = metrics.get_recorded_summary()
+    assert snap["ops"]["exec"]["count"] == 1
+    assert snap["ops"]["exec"]["p99_s"] > 1.4
+    metrics.reset_recorded_metrics()

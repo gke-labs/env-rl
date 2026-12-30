@@ -22,8 +22,8 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
-	"github.com/agent-substrate/env/internal/benchmarking/swebench"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/swebench"
 )
 
 // PresetNames lists the built-in feature overlay presets.

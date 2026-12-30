@@ -15,14 +15,22 @@
 """Unit tests for the helpers of hack/ci/e2e.py, without a cluster: the
 global viewer binding (the pure merge, and the read and the ensure over a
 scripted lib.run), the manifest hardening checks MH-4, MH-5, MH-13 and MH-16,
-the TLS plumbing of CA-19, and the OIDC and policy check CA-21."""
+the TLS plumbing of CA-19, the OIDC and policy check CA-21, the minted
+capability check CA-76, the resume phase RS-30 to RS-32, the interactive
+attach checks AT-33 and AT-34, and the template GC check TG-39."""
 
 import contextlib
+import fcntl
+import inspect
 import json
 import os
 import re
 import subprocess
 import sys
+import textwrap
+import time
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -731,6 +739,9 @@ def test_ca19_run_tests_dial_tls(monkeypatch, tmp_path):
     assert env["SUBSTRATE_E2E_API_URL"] == "https://ate-env-api.team-a.svc:18080"
     assert env["SSL_CERT_FILE"] == env["NIX_SSL_CERT_FILE"]
     assert hosts == ["ate-env-api.team-a.svc"]
+    # The Harbor HB-47 trial resolves a cluster-local name so Kind needs no external DNS.
+    _, harbor_env, _ = next(r for r in runs if any("harbor/tests/test_e2e.py" in a for a in r[0]))
+    assert harbor_env["HB_E2E_ALLOWED_HOST"] == e2e.DEFAULT_EGRESS_HOST
     loader = next(argv for argv, _, _ in runs if "run" in argv and "-endpoint" in argv)
     assert loader[loader.index("-endpoint") + 1] == endpoint
     assert loader[loader.index("-tls-server-name") + 1] == "ate-env-api.team-a.svc"
@@ -758,12 +769,15 @@ CA21_OK = {
 
 class _CA21Kubectl:
     """Scripts lib.run for check_ca21_oidc_policy: the issuer, the manifest
-    render, and a terminated caller pod per name with results[name]."""
+    render, the key Secret of CA-76 (missing unless secret_exists), and a
+    terminated caller pod per name with results[name]."""
 
-    def __init__(self, results: dict[str, tuple[int, str]]):
+    def __init__(self, results: dict[str, tuple[int, str]], secret_exists: bool = False):
         self.results = results
+        self.secret_exists = secret_exists
         self.calls: list[tuple[tuple[str, ...], str | None]] = []
         self.files: dict[str, str] = {}
+        self.ca76: list[tuple] = []
 
     def __call__(self, *argv, input=None, **_kw):
         argv = tuple(str(a) for a in argv)
@@ -771,6 +785,13 @@ class _CA21Kubectl:
         out = ""
         if argv[-1] == "/.well-known/openid-configuration":
             out = json.dumps({"issuer": ISSUER, "jwks_uri": "https://172.18.0.2:6443/openid/v1/jwks"})
+        elif "get" in argv and "endpointslice" in argv:
+            out = json.dumps({
+                "endpoints": [{"addresses": ["172.18.0.2"]}],
+                "ports": [{"name": "https", "port": 6443, "protocol": "TCP"}],
+            })
+        elif argv[:3] == ("ate-env", "manifest", "port-capability-secret"):
+            out = "key-secret"
         elif argv[:2] == ("ate-env", "manifest"):
             for flag in ("--api-oidc-config-file", "--api-authz-policy-file"):
                 self.files[flag] = Path(argv[argv.index(flag) + 1]).read_text()
@@ -782,6 +803,8 @@ class _CA21Kubectl:
         elif "get" in argv and "pod" in argv:
             code = self.results[argv[argv.index("pod") + 1]][0]
             out = json.dumps({"status": {"containerStatuses": [{"state": {"terminated": {"exitCode": code}}}]}})
+        elif "get" in argv and "secret" in argv:
+            return subprocess.CompletedProcess(list(argv), 0 if self.secret_exists else 1, stdout="", stderr="NotFound")
         return subprocess.CompletedProcess(list(argv), 0, stdout=out, stderr="")
 
     def pods(self) -> dict[str, dict]:
@@ -797,17 +820,26 @@ def _run_ca21(monkeypatch, fake: _CA21Kubectl):
     monkeypatch.setattr(e2e.lib, "pipe", lambda *a, **k: subprocess.CompletedProcess([], 0))
     monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
     monkeypatch.setattr(e2e.lib.time, "sleep", lambda *_a: None)
-    e2e.check_ca21_oidc_policy(SimpleNamespace(context="kind-test"), Path("ate-env"), "ate-env", "default-template", CA21_IMGS)
+
+    def ca76(*args):
+        fake.ca76.append(args)
+        fake.calls.append((("check_ca76_minted_capability",), None))
+
+    monkeypatch.setattr(e2e, "check_ca76_minted_capability", ca76)
+    e2e.check_ca21_oidc_policy(
+        Path("/repo"), SimpleNamespace(context="kind-test"), Path("ate-env"), "ate-env", "default-template", CA21_IMGS, 17777, "ca-pem"
+    )
 
 
-def test_ca21_passes_and_deploys_oidc_without_the_network_policy(monkeypatch):
+def test_ca21_passes_and_deploys_oidc_with_network_policy(monkeypatch):
     fake = _CA21Kubectl(CA21_OK)
     _run_ca21(monkeypatch, fake)
     argvs = [a for a, _ in fake.calls]
     manifest = next(a for a in argvs if a[:2] == ("ate-env", "manifest"))
     assert manifest[manifest.index("--api-tls") + 1] == "podcert"
     assert manifest[manifest.index("--replicas") + 1] == e2e.WORKER_REPLICAS
-    assert not any(a.startswith("--network-policy") for a in manifest)
+    assert "--network-policy" in manifest
+    assert manifest[manifest.index("--network-policy-kube-api") + 1] == "172.18.0.2:6443"
     # The OIDC provider is the cluster's issuer, with the manifest's discovery paths (CA-17).
     oidc = json.loads(fake.files["--api-oidc-config-file"])
     assert oidc == e2e.ca21_oidc_config(ISSUER)
@@ -819,12 +851,12 @@ def test_ca21_passes_and_deploys_oidc_without_the_network_policy(monkeypatch):
             {"members": ["token:static"], "atespaces": ["ate-env"]},
         ]
     }
-    # The NetworkPolicy goes before the OIDC deployment is applied and rolled out.
-    del_np = argvs.index(("kubectl", "--context=kind-test", "-n", "ate-env", "delete", "networkpolicy", "ate-env-api", "--ignore-not-found"))
+    # The NetworkPolicy is updated by the applied manifest rather than deleted.
+    assert not any("delete" in a and "networkpolicy" in a for a in argvs)
     apply_manifest = next(i for i, (a, inp) in enumerate(fake.calls) if "apply" in a and inp == "rendered-manifest")
     rollout = argvs.index(("kubectl", "--context=kind-test", "-n", "ate-env", "rollout", "status", "deploy/ate-env-api", "--timeout=180s"))
     first_pod = next(i for i, (a, inp) in enumerate(fake.calls) if "apply" in a and inp and '"kind": "Pod"' in inp)
-    assert del_np < apply_manifest < rollout < first_pod
+    assert apply_manifest < rollout < first_pod
 
     pods = fake.pods()
     assert list(pods) == ["ca21-create", "ca21-other-atespace", "ca21-unbound", "ca21-wrong-audience", "ca21-delete"]
@@ -865,6 +897,107 @@ def test_ca21_passes_and_deploys_oidc_without_the_network_policy(monkeypatch):
     assert argvs[-1][2:5] == ("delete", "namespace", e2e.CA21_NS)
 
 
+def test_ca76_phase_deploys_the_key_secret_and_the_port_proxy_and_runs_the_test(monkeypatch):
+    fake = _CA21Kubectl(CA21_OK)
+    _run_ca21(monkeypatch, fake)
+    argvs = [a for a, _ in fake.calls]
+    manifest = next(a for a in argvs if a[:2] == ("ate-env", "manifest") and a[2] != "port-capability-secret")
+    assert manifest[manifest.index("--port-proxy-atespaces") + 1] == "ate-env"
+    assert manifest[manifest.index("--api-port-capability-secret") + 1] == e2e.CA76_SECRET
+    # The Secret is created before the deployment that mounts it.
+    gen = argvs.index(("ate-env", "manifest", "port-capability-secret", "--namespace", "ate-env", "--name", e2e.CA76_SECRET))
+    create = next(i for i, (a, inp) in enumerate(fake.calls) if a[-3:] == ("create", "-f", "-") and inp == "key-secret")
+    apply_manifest = next(i for i, (a, inp) in enumerate(fake.calls) if "apply" in a and inp == "rendered-manifest")
+    assert gen < create < apply_manifest
+    # CA-76 runs once after the delete pod of CA-21 and before the namespace
+    # of its ServiceAccount goes.
+    assert fake.ca76 == [(Path("/repo"), SimpleNamespace(context="kind-test"), "ate-env", "default-template", 17777, "ca-pem")]
+    ca76 = argvs.index(("check_ca76_minted_capability",))
+    delete_pod = max(i for i, (a, inp) in enumerate(fake.calls) if inp and '"name": "ca21-delete"' in inp)
+    assert delete_pod < ca76 < len(argvs) - 1
+    assert argvs[-1][2:5] == ("delete", "namespace", e2e.CA21_NS)
+
+
+def test_ca76_keeps_an_existing_key_secret(monkeypatch):
+    fake = _CA21Kubectl(CA21_OK, secret_exists=True)
+    _run_ca21(monkeypatch, fake)
+    argvs = [a for a, _ in fake.calls]
+    assert not any(a[:3] == ("ate-env", "manifest", "port-capability-secret") for a in argvs)
+    assert not any(a[-3:] == ("create", "-f", "-") for a in argvs)
+
+
+def _run_ca76(monkeypatch, tmp_path, *, rootfs_image="py@sha256:abc", tests=1, skipped=0, code=0, steps=None):
+    """Runs check_ca76_minted_capability over a scripted lib.run, whose
+    pytest writes a JUnit report of tests and skipped and exits code. Returns
+    the calls as (argv, env), and appends each lib.step to steps."""
+    calls = []
+    steps = [] if steps is None else steps
+
+    def run(*argv, env=None, **_kw):
+        argv = tuple(str(a) for a in argv)
+        calls.append((argv, env))
+        out = ""
+        if "token" in argv:
+            out = "oidc-token\n"
+        elif "logs" in argv:
+            out = "api log line\n"
+        elif argv[0] == "pytest":
+            junit = next(a.split("=", 1)[1] for a in argv if a.startswith("--junitxml="))
+            Path(junit).write_text(f'<testsuites><testsuite tests="{tests}" skipped="{skipped}"/></testsuites>')
+            return subprocess.CompletedProcess(list(argv), code, stdout=None, stderr=None)
+        return subprocess.CompletedProcess(list(argv), 0, stdout=out, stderr="")
+
+    monkeypatch.setattr(e2e.lib, "run", run)
+    monkeypatch.setattr(e2e.lib, "step", lambda msg, *_a, **_k: steps.append(msg))
+    monkeypatch.setattr(e2e.lib, "port_forward", lambda *a, **k: contextlib.nullcontext())
+    monkeypatch.setattr(e2e, "pytest_cmd", lambda: ["pytest"])
+    target = SimpleNamespace(context="kind-test", rootfs_image=rootfs_image)
+    e2e.check_ca76_minted_capability(tmp_path, target, "ate-env", "default-template", 17777, "ca-pem")
+    return calls
+
+
+def test_ca76_runs_the_test_with_a_token_of_the_bound_pod(monkeypatch, tmp_path):
+    calls = _run_ca76(monkeypatch, tmp_path)
+    token = calls[0][0]
+    flag = lambda f: token[token.index(f) + 1]
+    assert token[:6] == ("kubectl", "--context=kind-test", "-n", e2e.CA21_NS, "create", "token")
+    assert token[6] == e2e.CA21_BOUND_SA
+    assert flag("--audience") == e2e.CA21_AUDIENCE
+    assert "--bound-object-name" not in token
+    argv, env = calls[1]
+    assert argv[0] == "pytest" and argv[1] == str(tmp_path / "clients/python/tests/e2e/test_full_stack.py")
+    assert argv[argv.index("-k") + 1] == e2e.CA76_TEST == "test_ca76_kind_oidc_minted_capability"
+    assert env["SUBSTRATE_ENV_AUTH_TOKEN"] == "oidc-token"
+    assert env["ATE_ENV_CA76_PRINCIPAL"] == "oidc:cluster:system:serviceaccount:ate-env-ca21:ca21-bound"
+    assert env["ATE_ENV_CA76_DENIED_ATESPACE"] == e2e.CA21_OTHER_ATESPACE
+    assert env["ATE_ENV_API_TARGET"] == "https://127.0.0.1:17777"
+    assert env["SUBSTRATE_ENV_TLS_SERVER_NAME"] == e2e.api_server_name("ate-env")
+    assert env["ATE_ENV_ROOTFS_IMAGE"] == "py@sha256:abc" and env["ATE_ENV_TEMPLATE"] == "default-template"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "result, want",
+    [
+        ({"code": 1}, "exited 1\nate-env-api logs:\napi log line"),
+        ({"skipped": 1}, "ran 1 tests and skipped 1"),
+        ({"tests": 0}, "ran 0 tests"),
+    ],
+)
+def test_ca76_fails_on_a_failed_or_skipped_test(monkeypatch, tmp_path, result, want):
+    steps = []
+    with pytest.raises(RuntimeError, match=want) as exc:
+        _run_ca76(monkeypatch, tmp_path, steps=steps, **result)
+    # The token is a credential: it is in no step and in no error.
+    assert "oidc-token" not in str(exc.value) + "".join(steps)
+
+
+def test_ca76_does_not_run_without_a_rootfs_image(monkeypatch, tmp_path):
+    steps = []
+    assert _run_ca76(monkeypatch, tmp_path, rootfs_image=None, steps=steps) == []
+    assert steps == ["WARNING: CA-76 NOT RUN: the echo server needs python3 from ATE_ENV_ROOTFS_IMAGE"]
+
+
 def test_ca21_caller_pod_mounts_only_the_projected_token_and_the_trust_bundle():
     pod = e2e.ca21_caller_pod("p", "cli:img", "ca21-bound", "ate-env-api", ["server-info"])
     spec = pod["spec"]
@@ -896,6 +1029,7 @@ def test_ca21_fails_on_a_wrong_result(monkeypatch, name, result, want):
         _run_ca21(monkeypatch, fake)
     # The delete pod runs whenever the create passed; the namespace still goes.
     assert ("ca21-delete" in fake.pods()) == (name != "ca21-create")
+    assert fake.ca76 == []
     assert [a for a, _ in fake.calls][-1][2:5] == ("delete", "namespace", e2e.CA21_NS)
 
 
@@ -1250,3 +1384,1896 @@ def test_rs32_refuses_a_router_that_sets_a_route_timeout(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="already sets --route-timeout"):
         _run_rs_phase(monkeypatch, tmp_path, kubectl, rs32=True)
     assert not kubectl.runs("--type=json")
+
+
+# AT-33 and AT-34 (docs/plans/interactive-attach): real pty.fork() sessions
+# against a fake ate-env script, with lib.run and lib.port_forward scripted.
+
+_FAKE_ATTACH_PY = textwrap.dedent(
+    """\
+    import fcntl
+    import json
+    import os
+    import resource
+    import select
+    import signal
+    import struct
+    import sys
+    import termios
+    import time
+    import tty
+    from pathlib import Path
+
+    def read_winsz():
+        rows, cols, _, _ = struct.unpack("HHHH", fcntl.ioctl(0, termios.TIOCGWINSZ, b"\\0" * 8))
+        return [rows, cols]
+
+    def write_all(data: bytes):
+        view = memoryview(data)
+        while view:
+            view = view[os.write(1, view):]
+
+    state_dir = Path(os.environ["FAKE_AT_DIR"])
+    mode = os.environ.get("FAKE_AT_MODE", "ok")
+    if mode == "hang_sigterm":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+    # Read initial size right away, before registering SIGWINCH or entering raw mode.
+    size = read_winsz()
+    pending = None
+    delay_left = 0
+    winch_count = 0
+
+    def on_winch(_signum, _frame):
+        global size, pending, delay_left, winch_count
+        winch_count += 1
+        if mode == "ignore_winch":
+            return
+        if mode == "delay_winch":
+            pending = read_winsz()
+            delay_left = 2
+            return
+        size = read_winsz()
+
+    signal.signal(signal.SIGWINCH, on_winch)
+
+    # Record PID, argv, and selected env vars for parent assertions.
+    with (state_dir / "pids").open("a", encoding="utf-8") as fh:
+        fh.write(f"{os.getpid()}\\n")
+    ca_path = os.environ.get("SUBSTRATE_ENV_TLS_CA_FILE")
+    record = {
+        "pid": os.getpid(),
+        "ppid": os.getppid(),
+        "argv": sys.argv[1:],
+        "init_size": list(size),
+        "api": os.environ.get("SUBSTRATE_ENV_API"),
+        "ca_pem": Path(ca_path).read_text() if ca_path and Path(ca_path).is_file() else None,
+        "server_name": os.environ.get("SUBSTRATE_ENV_TLS_SERVER_NAME"),
+        "token": os.environ.get("SUBSTRATE_ENV_AUTH_TOKEN"),
+        "has_token_file": "SUBSTRATE_ENV_AUTH_TOKEN_FILE" in os.environ,
+    }
+    with (state_dir / "sessions.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record) + "\\n")
+
+    old_termios = termios.tcgetattr(0)
+    tty.setraw(0)
+
+    def restore():
+        termios.tcsetattr(0, termios.TCSANOW, old_termios)
+
+    if mode == "flood":
+        while True:
+            write_all(b"Z" * 1024)
+
+    if mode == "long_output_fail":
+        write_all(b"A" * 5000 + b"TAIL_MARKER\\r\\n")
+        restore()
+        os._exit(2)
+
+    write_all(b"\\x1b[?2004hfake# ")
+    if mode in ("hang_cmd", "hang_sigterm"):
+        while True:
+            time.sleep(1.0)
+
+    exit_flag = state_dir / "exit_now"
+    # Unexported shell variables. drop_state_on_resume loses them once the
+    # environment has resumed, as a reconnect to a fresh shell would.
+    shell_vars = {}
+    buf = bytearray()
+    while True:
+        if exit_flag.exists():
+            write_all(b"ate-env: session dropped\\r\\n")
+            restore()
+            os._exit(1)
+        ready, _, _ = select.select([0], [], [], 0.02)
+        if not ready:
+            continue
+        chunk = os.read(0, 1024)
+        if not chunk:
+            restore()
+            os._exit(0)
+        buf.extend(chunk)
+        while b"\\n" in buf:
+            raw_line, _, rest = buf.partition(b"\\n")
+            buf = bytearray(rest)
+            line = raw_line.rstrip(b"\\r").decode("utf-8", "replace")
+            # Echo the typed line as a remote PTY shell does.
+            write_all(raw_line + b"\\r\\n")
+            if line == "stty size":
+                if mode == "wrong_init_size":
+                    write_all(b"24 80\\r\\n")
+                elif mode == "csi_no_cr":
+                    write_all(f"\\x1b[?2004l{size[0]} {size[1]}\\r\\n".encode())
+                else:
+                    if pending is not None:
+                        if delay_left > 0:
+                            delay_left -= 1
+                        else:
+                            size = pending
+                            pending = None
+                    write_all(f"\\x1b[?2004l\\r{size[0]} {size[1]}\\r\\n".encode())
+            elif line == "at34_state=KEPT; printf 'AT34_BEFORE_%s\\\\n' \\"$at34_state\\"":
+                shell_vars["at34_state"] = "KEPT"
+                if mode != "echo_only":
+                    write_all(b"\\x1b[?2004l\\rAT34_BEFORE_KEPT\\r\\n")
+            elif line == "printf 'AT34_AFTER_%s\\\\n' \\"$at34_state\\"":
+                if mode == "drop_state_on_resume" and (state_dir / "resumed").exists():
+                    shell_vars.clear()
+                value = shell_vars.get("at34_state", "")
+                (state_dir / "after_seen.json").write_text(
+                    json.dumps({
+                        "suspended": (state_dir / "suspended").exists(),
+                        "resumed": (state_dir / "resumed").exists(),
+                    }),
+                    encoding="utf-8",
+                )
+                out = f"AT34_AFTER_{value}\\r\\n".encode()
+                if mode == "dup_after_immediate":
+                    write_all(out + out)
+                else:
+                    write_all(b"\\x1b[?2004l\\r" + out)
+            elif line.startswith("exit "):
+                code = int(line.split()[1])
+                if mode == "hang_exit":
+                    while True:
+                        time.sleep(1.0)
+                if mode == "dup_after_late":
+                    write_all(b"AT34_AFTER_KEPT\\r\\n")
+                elif mode == "dup_before":
+                    write_all(b"AT34_BEFORE_KEPT\\r\\n")
+                if mode != "leave_raw":
+                    restore()
+                if mode == "wrong_exit":
+                    os._exit(0 if code != 0 else 1)
+                if mode == "signal_exit":
+                    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+                    os.chdir(state_dir)
+                    os.kill(os.getpid(), signal.SIGBUS)
+                    time.sleep(5.0)
+                (state_dir / f"winch_{os.getpid()}").write_text(str(winch_count), encoding="utf-8")
+                os._exit(code)
+            write_all(b"fake# ")
+    """
+)
+
+
+def _write_fake_attach(tmp_path: Path) -> tuple[Path, Path]:
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    script = tmp_path / "fake_attach.py"
+    script.write_text(_FAKE_ATTACH_PY, encoding="utf-8")
+    wrapper = tmp_path / "ate-env"
+    # Invoke through /bin/sh to avoid shebang length limits, and pass -S to
+    # skip site/.pth startup overhead under parallel pytest runs.
+    wrapper.write_text('#!/bin/sh\nexec "$FAKE_AT_PYTHON" -S "$FAKE_AT_SCRIPT" "$@"\n', encoding="utf-8")
+    wrapper.chmod(0o755)
+    return wrapper, state_dir
+
+
+def _open_fds() -> set[int]:
+    fd_dir = next((p for p in (Path("/proc/self/fd"), Path("/dev/fd")) if p.is_dir()), None)
+    if fd_dir is None:
+        return set()
+    # Filter after listdir closes its own opendir descriptor.
+    live: set[int] = set()
+    for name in os.listdir(fd_dir):
+        fd = int(name)
+        try:
+            fcntl.fcntl(fd, fcntl.F_GETFD)
+        except OSError:
+            continue
+        live.add(fd)
+    return live
+
+
+def _assert_children_reaped(state_dir: Path, *, min_count: int = 1) -> list[int]:
+    pid_file = state_dir / "pids"
+    pids = [int(line) for line in pid_file.read_text().splitlines() if line.strip()] if pid_file.exists() else []
+    assert len(pids) >= min_count, f"expected at least {min_count} fake attach PIDs, got {pids}"
+    sessions_file = state_dir / "sessions.jsonl"
+    ppids = {
+        rec["pid"]: rec["ppid"]
+        for rec in (json.loads(line) for line in sessions_file.read_text().splitlines())
+    } if sessions_file.exists() else {}
+    for pid in pids:
+        assert ppids.get(pid) == os.getpid(), f"pid {pid} was not a direct child (ppid={ppids.get(pid)})"
+        with pytest.raises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+    return pids
+
+
+def _wait_for_zombie(pid: int, timeout: float = 2.0) -> None:
+    """Waits until pid exits without reaping it."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            info = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return
+        if info is not None:
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"pid {pid} did not exit within {timeout}s")
+
+
+class _ATRunner:
+    """Scripts lib.run for check_at_attach and records calls and steps."""
+
+    def __init__(
+        self,
+        state_dir: Path,
+        *,
+        statuses: list[str] | None = None,
+        crash_reason: str = "",
+        get_raw: str | None = None,
+        fail_create: bool = False,
+        fail_suspend: bool = False,
+        fail_delete: bool = False,
+        timeout_delete: bool = False,
+        timeout_logs: bool = False,
+        exit_on: str | None = None,
+    ) -> None:
+        self.state_dir = state_dir
+        self.statuses = list(
+            statuses
+            if statuses is not None
+            else ["ENVIRONMENT_STATUS_SUSPENDED", "ENVIRONMENT_STATUS_RESUMING", "ENVIRONMENT_STATUS_RUNNING"]
+        )
+        self.crash_reason = crash_reason
+        self.get_raw = get_raw
+        self.fail_create = fail_create
+        self.fail_suspend = fail_suspend
+        self.fail_delete = fail_delete
+        self.timeout_delete = timeout_delete
+        self.timeout_logs = timeout_logs
+        self.exit_on = exit_on
+        self.calls: list[tuple[list[str], dict[str, str] | None]] = []
+        self.timeouts: list[float | None] = []
+        self.steps: list[str] = []
+
+    def _trigger_exit(self) -> None:
+        (self.state_dir / "exit_now").write_text("1", encoding="utf-8")
+        pid = int((self.state_dir / "pids").read_text().splitlines()[-1])
+        _wait_for_zombie(pid)
+
+    def __call__(self, *argv, env=None, check=True, timeout=None, **_kw):
+        cmd = [str(a) for a in argv]
+        self.calls.append((cmd, env))
+        self.timeouts.append(timeout)
+        if cmd[0] == "kubectl":
+            if self.timeout_logs:
+                raise RuntimeError("Command timed out after 30s: kubectl logs")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        verb = cmd[1]
+        if verb == "create" and self.fail_create:
+            raise RuntimeError("Command failed (1): create boom")
+        if verb == "suspend":
+            if self.fail_suspend:
+                raise RuntimeError("Command failed (1): suspend boom")
+            (self.state_dir / "suspended").write_text("1", encoding="utf-8")
+            if self.exit_on == "suspend":
+                self._trigger_exit()
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if verb == "get":
+            if self.exit_on == "resume":
+                self._trigger_exit()
+            if self.get_raw is not None:
+                return subprocess.CompletedProcess(cmd, 0, stdout=self.get_raw, stderr="")
+            status = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+            if status == "ENVIRONMENT_STATUS_RUNNING":
+                (self.state_dir / "resumed").write_text("1", encoding="utf-8")
+            body = json.dumps({"status": status, "crash_reason": self.crash_reason})
+            return subprocess.CompletedProcess(cmd, 0, stdout=body, stderr="")
+        if verb == "delete" and self.timeout_delete:
+            raise RuntimeError("Command timed out after 5s: ate-env delete")
+        if verb == "delete" and self.fail_delete:
+            if check:
+                raise RuntimeError("Command failed (1): delete boom")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="delete boom")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def verbs(self) -> list[str]:
+        return ["kubectl-logs" if c[0] == "kubectl" and "logs" in c else c[1] for c, _ in self.calls]
+
+
+def _setup_at(
+    monkeypatch,
+    tmp_path: Path,
+    *,
+    mode: str = "ok",
+    start_timeout: float = 5.0,
+    step_timeout: float = 5.0,
+    resume_timeout: float = 5.0,
+    poll_interval: float = 0.02,
+    stop_grace: float = 2.0,
+    **runner_kw,
+) -> tuple[Path, Path, _ATRunner]:
+    wrapper, state_dir = _write_fake_attach(tmp_path)
+    runner = _ATRunner(state_dir, **runner_kw)
+
+    @contextlib.contextmanager
+    def fake_forward(context, ns, svc, port, target_port=7777):
+        assert (context, ns, svc, port) == ("kind-test", "team-a", "svc/ate-env-api", 18080)
+        yield f"127.0.0.1:{port}"
+
+    monkeypatch.setenv("FAKE_AT_PYTHON", sys.executable)
+    monkeypatch.setenv("FAKE_AT_SCRIPT", str(tmp_path / "fake_attach.py"))
+    monkeypatch.setenv("FAKE_AT_DIR", str(state_dir))
+    monkeypatch.setenv("FAKE_AT_MODE", mode)
+    monkeypatch.setattr(e2e.lib, "run", runner)
+    monkeypatch.setattr(e2e.lib, "port_forward", fake_forward)
+    monkeypatch.setattr(e2e.lib, "step", lambda msg, *_a, **_k: runner.steps.append(msg))
+    monkeypatch.setattr(e2e, "AT_START_TIMEOUT", start_timeout)
+    monkeypatch.setattr(e2e, "AT_STEP_TIMEOUT", step_timeout)
+    monkeypatch.setattr(e2e, "AT_RESUME_TIMEOUT", resume_timeout)
+    monkeypatch.setattr(e2e, "AT_POLL_INTERVAL", poll_interval)
+    monkeypatch.setattr(e2e, "AT_RESUME_POLL_INTERVAL", poll_interval)
+    monkeypatch.setattr(e2e, "AT_STOP_GRACE", stop_grace)
+    return wrapper, state_dir, runner
+
+
+def _run_at(wrapper: Path, *, token: str = "secret-at-token", ca_pem: str = "PEM-BUNDLE") -> None:
+    e2e.check_at_attach(SimpleNamespace(context="kind-test"), wrapper, "team-a", "tmpl", 18080, token, ca_pem)
+
+
+@pytest.mark.parametrize("mode", ["delay_winch", "csi_no_cr"])
+def test_at33_and_at34_check_at_attach_passes_over_tls_and_cleans_up(monkeypatch, tmp_path, mode):
+    """AT-33 and AT-34: runs both steps under real pty.fork() with TLS and auth
+    env, strips SUBSTRATE_ENV_AUTH_TOKEN_FILE, delivers a real SIGWINCH, waits
+    for resume after suspend, deletes the environment, and leaks no fds."""
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", "/stale/token")
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode=mode)
+    fds_before = _open_fds()
+    _run_at(wrapper)
+    assert _open_fds() == fds_before
+
+    pids = _assert_children_reaped(state_dir, min_count=2)
+    assert len(pids) == 2
+    assert int((state_dir / f"winch_{pids[0]}").read_text()) >= 1
+
+    assert runner.verbs() == ["create", "suspend", "get", "get", "get", "delete"]
+    assert runner.timeouts[0] == 5.0 and runner.timeouts[1] == 5.0 and runner.timeouts[-1] == 5.0
+    assert all(t is not None and 0 < t <= 5.0 for t in runner.timeouts[2:5])
+    endpoint = "https://127.0.0.1:18080"
+    create_cmd, create_env = runner.calls[0]
+    env_id = create_cmd[2]
+    assert env_id.startswith("at-attach-")
+    assert create_cmd == [str(wrapper), "create", env_id, "--api", endpoint, "--atespace", "team-a", "--template", "tmpl"]
+    assert runner.calls[1][0] == [str(wrapper), "suspend", env_id, "--api", endpoint, "--atespace", "team-a"]
+    assert runner.calls[2][0] == [str(wrapper), "get", env_id, "--json", "--api", endpoint, "--atespace", "team-a"]
+    assert runner.calls[-1][0] == [str(wrapper), "delete", env_id, "--api", endpoint, "--atespace", "team-a"]
+    assert create_env is not None
+    assert "SUBSTRATE_ENV_AUTH_TOKEN_FILE" not in create_env
+
+    sessions = [json.loads(line) for line in (state_dir / "sessions.jsonl").read_text().splitlines()]
+    assert len(sessions) == 2
+    for rec in sessions:
+        assert rec["argv"] == [env_id, "attach", "--api", endpoint, "--atespace", "team-a"]
+        assert rec["init_size"] == [30, 100]
+        assert rec["api"] == endpoint
+        assert rec["ca_pem"] == "PEM-BUNDLE"
+        assert rec["server_name"] == "ate-env-api.team-a.svc"
+        assert rec["token"] == "secret-at-token"
+        assert rec["has_token_file"] is False
+        assert "secret-at-token" not in rec["argv"]
+
+    assert json.loads((state_dir / "after_seen.json").read_text()) == {"suspended": True, "resumed": True}
+    assert any(
+        "ENVIRONMENT_STATUS_SUSPENDED -> ENVIRONMENT_STATUS_RESUMING -> ENVIRONMENT_STATUS_RUNNING" in s
+        for s in runner.steps
+    )
+    assert "secret-at-token" not in "".join(runner.steps)
+
+
+def test_at33_fails_on_wrong_initial_size(monkeypatch, tmp_path):
+    """AT-33: fails immediately when initial stty size differs from 30 100."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode="wrong_init_size")
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=r"AT-33: initial stty size printed '24 80', want '30 100'"):
+        _run_at(wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert runner.verbs() == ["create", "delete", "kubectl-logs"]
+
+
+def test_at33_fails_when_resize_is_ignored(monkeypatch, tmp_path):
+    """AT-33: fails when stty size stays 30 100 after TIOCSWINSZ to 40x120."""
+    wrapper, state_dir, runner = _setup_at(
+        monkeypatch, tmp_path, mode="ignore_winch", step_timeout=0.8, poll_interval=0.05
+    )
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=r"AT-33:.*40 120"):
+        _run_at(wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert runner.verbs() == ["create", "delete", "kubectl-logs"]
+
+
+@pytest.mark.parametrize(
+    "mode, want",
+    [
+        ("wrong_exit", r"AT-33: attach ended with exit code 0, want exit code 7"),
+        ("signal_exit", r"AT-33: attach ended with signal \d+, want exit code 7"),
+    ],
+)
+def test_at33_fails_on_wrong_exit_code_or_signal(monkeypatch, tmp_path, mode, want):
+    """AT-33: rejects a wrong exit code and a signal death (including SIGBUS)."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode=mode)
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=want):
+        _run_at(wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert runner.verbs() == ["create", "delete", "kubectl-logs"]
+
+
+def test_at33_fails_when_termios_is_not_restored(monkeypatch, tmp_path):
+    """AT-33: detects a PTY left in raw mode after attach exits 7."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode="leave_raw")
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=r"AT-33: PTY termios changed: before=.*, after=.*"):
+        _run_at(wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert runner.verbs() == ["create", "delete", "kubectl-logs"]
+
+
+@pytest.mark.parametrize(
+    "mode, want",
+    [
+        ("hang_cmd", r"AT-33: initial stty size: timed out.*status: still running"),
+        ("hang_sigterm", r"AT-33: initial stty size: timed out.*status: still running"),
+        ("hang_exit", r"AT-33: exit 7: timed out waiting for attach to exit.*status: still running"),
+    ],
+)
+def test_at33_timeout_kills_and_reaps_child_and_closes_fds(monkeypatch, tmp_path, mode, want):
+    """AT-33: timeouts terminate (or SIGKILL) and reap the child and close fds."""
+    wrapper, state_dir, runner = _setup_at(
+        monkeypatch, tmp_path, mode=mode, step_timeout=0.8, stop_grace=0.15
+    )
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=want):
+        _run_at(wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert runner.verbs() == ["create", "delete", "kubectl-logs"]
+
+
+def test_at33_bounds_diagnostics_and_output_limit(monkeypatch, tmp_path):
+    """AT-33: truncates long PTY output in errors and rejects runaway output."""
+    wrapper, state_dir, _ = _setup_at(monkeypatch, tmp_path, mode="long_output_fail")
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError) as exc_info:
+        _run_at(wrapper)
+    msg = str(exc_info.value)
+    assert "earlier bytes omitted" in msg
+    assert "TAIL_MARKER" in msg
+    assert "exit code 2" in msg
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+
+    flood_dir = tmp_path / "flood"
+    flood_dir.mkdir()
+    wrapper2, state_dir2, _ = _setup_at(monkeypatch, flood_dir, mode="flood", stop_grace=0.2)
+    monkeypatch.setattr(e2e, "AT_MAX_OUTPUT_BYTES", 8192)
+    with pytest.raises(RuntimeError, match=r"PTY output exceeded 8192 bytes"):
+        _run_at(wrapper2)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir2)
+
+
+def test_at33_create_delete_and_exec_errors(monkeypatch, tmp_path):
+    """AT-33: skips delete on create failure, warns without masking on cleanup
+    failure or timeout, fails on happy-path delete error, and reports missing
+    binary execve failure with exit code 127."""
+    wrapper, _, runner = _setup_at(monkeypatch, tmp_path, fail_create=True)
+    with pytest.raises(RuntimeError, match="create boom"):
+        _run_at(wrapper)
+    assert runner.verbs() == ["create", "kubectl-logs"]
+    assert runner.timeouts == [5.0, e2e.AT_CLI_TIMEOUT]
+
+    del_dir = tmp_path / "del"
+    del_dir.mkdir()
+    wrapper2, state_dir2, runner2 = _setup_at(monkeypatch, del_dir, mode="wrong_init_size", fail_delete=True)
+    with pytest.raises(RuntimeError, match="initial stty size printed '24 80'"):
+        _run_at(wrapper2)
+    _assert_children_reaped(state_dir2)
+    assert any("WARNING: AT: deleting" in s and "delete boom" in s for s in runner2.steps)
+
+    to_dir = tmp_path / "timeout"
+    to_dir.mkdir()
+    wrapper3, state_dir3, runner3 = _setup_at(
+        monkeypatch, to_dir, mode="wrong_init_size", timeout_delete=True, timeout_logs=True
+    )
+    with pytest.raises(RuntimeError, match="initial stty size printed '24 80'"):
+        _run_at(wrapper3)
+    _assert_children_reaped(state_dir3)
+    assert any("WARNING: AT: deleting" in s and "timed out" in s for s in runner3.steps)
+    assert any("WARNING: AT: reading ate-env-api logs failed" in s for s in runner3.steps)
+
+    happy_dir = tmp_path / "happy-del"
+    happy_dir.mkdir()
+    wrapper4, state_dir4, runner4 = _setup_at(monkeypatch, happy_dir, fail_delete=True)
+    with pytest.raises(RuntimeError, match=r"AT: deleting at-attach-.* failed \(exit 1: delete boom\)"):
+        _run_at(wrapper4)
+    _assert_children_reaped(state_dir4, min_count=2)
+    assert runner4.verbs()[-2:] == ["delete", "kubectl-logs"]
+
+    missing = tmp_path / "does-not-exist"
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=r"exit code 127.*pty child setup/exec failed"):
+        _run_at(missing)
+    assert _open_fds() == fds_before
+
+
+def test_at33_main_runs_check_at_attach_after_rs_and_before_ca21(monkeypatch):
+    """AT-33 and AT-34: main() joins the harbor executor before check_at_attach
+    and runs check_at_attach between check_rs_resumable_exec and run_reporter."""
+    order: list[str] = []
+
+    class _FakeFuture:
+        def result(self):
+            order.append("harbor_result")
+            return ["pytest"], "/bin"
+
+    class _FakeExecutor:
+        def __init__(self, max_workers):
+            assert max_workers == 1
+
+        def submit(self, *_a):
+            return _FakeFuture()
+
+        def shutdown(self, wait=True):
+            assert wait is True
+            order.append("executor_shutdown")
+
+    class _FakeTarget:
+        rootfs_image = None
+        nonroot_image = "curl"
+
+        def __init__(self, **_kw):
+            pass
+
+        def provision(self):
+            order.append("provision")
+
+        def teardown(self):
+            order.append("teardown")
+
+    monkeypatch.setattr(sys, "argv", ["e2e.py"])
+    monkeypatch.delenv("HARBOR_PYTEST_BIN", raising=False)
+    monkeypatch.delenv("TG39_TEMPLATE_GC", raising=False)
+    monkeypatch.setattr(e2e.shutil, "which", lambda name: "/bin/nix" if name == "nix" else None)
+    monkeypatch.setattr(e2e.concurrent.futures, "ThreadPoolExecutor", _FakeExecutor)
+    monkeypatch.setattr(e2e, "KindTarget", _FakeTarget)
+    monkeypatch.setattr(e2e.lib, "run", lambda *a, **k: subprocess.CompletedProcess(list(a), 0, "", ""))
+    monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
+    monkeypatch.setattr(e2e, "locate_substrate", lambda _r: Path("/sub"))
+    monkeypatch.setattr(e2e, "pick_port", lambda: 18080)
+    monkeypatch.setattr(e2e, "build_cli_tools", lambda *_a: (Path("/bin/kubectl-ate"), Path("/bin/ate-env")))
+    monkeypatch.setattr(e2e, "build_images", lambda *_a: {"reporter": "rep", "guest": "g"})
+    monkeypatch.setattr(e2e, "deploy_manifests", lambda *_a, **_kw: "tok")
+    monkeypatch.setattr(e2e, "servicedns_trust_bundle", lambda *_a: "pem")
+    at_calls: list[tuple] = []
+    for name in (
+        "check_mh5_security_context",
+        "check_mh13_network_policy",
+        "check_mh4_pod_security_restricted",
+        "run_tests",
+        "check_rs_resumable_exec",
+        "run_reporter",
+        "check_ca21_oidc_policy",
+    ):
+        monkeypatch.setattr(e2e, name, lambda *_a, _n=name: order.append(_n))
+
+    def record_at(*args):
+        order.append("check_at_attach")
+        at_calls.append(args)
+
+    monkeypatch.setattr(e2e, "check_at_attach", record_at)
+    monkeypatch.setenv("NAMESPACE", "team-a")
+    monkeypatch.setenv("TEMPLATE_NAME", "tmpl")
+
+    e2e.main()
+    assert len(at_calls) == 1
+    assert isinstance(at_calls[0][0], _FakeTarget)
+    assert at_calls[0][1:] == (Path("/bin/ate-env"), "team-a", "tmpl", 18080, "tok", "pem")
+    assert order.count("executor_shutdown") == 1
+    assert (
+        order.index("harbor_result")
+        < order.index("executor_shutdown")
+        < order.index("check_rs_resumable_exec")
+        < order.index("check_at_attach")
+        < order.index("run_reporter")
+        < order.index("check_ca21_oidc_policy")
+        < order.index("teardown")
+    )
+
+
+def _run_at34_only(monkeypatch, wrapper: Path) -> None:
+    monkeypatch.setattr(e2e, "_check_at33_pty_session", lambda *_a: None)
+    _run_at(wrapper)
+
+
+def test_at34_passes_when_environment_is_already_running_after_suspend(monkeypatch, tmp_path):
+    """AT-34: accepts a fast resume where the first get after suspend already
+    reports ENVIRONMENT_STATUS_RUNNING."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, statuses=["ENVIRONMENT_STATUS_RUNNING"])
+    fds_before = _open_fds()
+    _run_at34_only(monkeypatch, wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert runner.verbs() == ["create", "suspend", "get", "delete"]
+    assert json.loads((state_dir / "after_seen.json").read_text()) == {"suspended": True, "resumed": True}
+
+
+@pytest.mark.parametrize(
+    "mode, marker",
+    [
+        ("dup_after_immediate", "AT34_AFTER_KEPT"),
+        ("dup_after_late", "AT34_AFTER_KEPT"),
+        ("dup_before", "AT34_BEFORE_KEPT"),
+    ],
+)
+def test_at34_fails_on_duplicate_output(monkeypatch, tmp_path, mode, marker):
+    """AT-34: rejects duplicate markers arriving immediately, at exit, or replayed."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode=mode)
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=rf"AT-34: marker {marker} appeared 2 times, want 1"):
+        _run_at34_only(monkeypatch, wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert "delete" in runner.verbs() and runner.verbs()[-1] == "kubectl-logs"
+
+
+def test_at34_fails_when_shell_state_is_lost_on_resume(monkeypatch, tmp_path):
+    """AT-34: fails when the shell after the resume lacks the variable set
+    before the suspend, even though the CLI stays alive and each marker line
+    prints once."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode="drop_state_on_resume")
+    fds_before = _open_fds()
+    with pytest.raises(
+        RuntimeError,
+        match=r"AT-34: shell state lost across SuspendEnvironment: printed AT34_AFTER_, want AT34_AFTER_KEPT",
+    ):
+        _run_at34_only(monkeypatch, wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert json.loads((state_dir / "after_seen.json").read_text()) == {"suspended": True, "resumed": True}
+    assert "delete" in runner.verbs() and runner.verbs()[-1] == "kubectl-logs"
+
+
+def test_at34_echoed_command_does_not_match_marker(monkeypatch, tmp_path):
+    """AT-34: echoed printf command lines cannot satisfy the marker wait."""
+    assert e2e.AT34_BEFORE_MARKER not in e2e.AT34_BEFORE_CMD
+    assert e2e.AT34_AFTER_MARKER not in e2e.AT34_AFTER_CMD
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode="echo_only", step_timeout=0.8)
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=r"AT-34: output before suspend: timed out") as exc_info:
+        _run_at34_only(monkeypatch, wrapper)
+    assert "AT34_BEFORE_%s" in str(exc_info.value)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert "suspend" not in runner.verbs()
+    assert runner.verbs() == ["create", "delete", "kubectl-logs"]
+
+
+@pytest.mark.parametrize(
+    "exit_on, want",
+    [
+        ("suspend", r"AT-34: attach exited during SuspendEnvironment.*exit code 1.*session dropped"),
+        ("resume", r"AT-34: attach exited while waiting for resume after SuspendEnvironment.*exit code 1"),
+    ],
+)
+def test_at34_fails_when_attach_exits_during_suspend_or_resume(monkeypatch, tmp_path, exit_on, want):
+    """AT-34: fails when attach exits during SuspendEnvironment or resume wait."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, exit_on=exit_on)
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=want):
+        _run_at34_only(monkeypatch, wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert not (state_dir / "after_seen.json").exists()
+    assert "delete" in runner.verbs() and runner.verbs()[-1] == "kubectl-logs"
+
+
+@pytest.mark.parametrize(
+    "kw, want",
+    [
+        ({"fail_suspend": True}, r"suspend boom"),
+        (
+            {"statuses": ["ENVIRONMENT_STATUS_SUSPENDED", "ENVIRONMENT_STATUS_CRASHED"], "crash_reason": "oom"},
+            r"AT-34: environment .* became ENVIRONMENT_STATUS_CRASHED \(oom\)",
+        ),
+        (
+            {"statuses": ["ENVIRONMENT_STATUS_DELETING"]},
+            r"AT-34: environment .* became ENVIRONMENT_STATUS_DELETING",
+        ),
+        (
+            {"statuses": ["ENVIRONMENT_STATUS_SUSPENDED"], "resume_timeout": 0.1},
+            r"AT-34: environment .* did not return to ENVIRONMENT_STATUS_RUNNING",
+        ),
+        ({"get_raw": "{bad"}, r"AT-34: ate-env get .* is invalid JSON"),
+        ({"get_raw": "[]"}, r"AT-34: ate-env get .* is invalid JSON: got list, want object"),
+    ],
+)
+def test_at34_fails_on_suspend_or_resume_error(monkeypatch, tmp_path, kw, want):
+    """AT-34: fails loudly on suspend failure, crash, resume timeout, or bad JSON."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, **kw)
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=want) as exc_info:
+        _run_at34_only(monkeypatch, wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert "delete" in runner.verbs() and runner.verbs()[-1] == "kubectl-logs"
+    assert "secret-at-token" not in str(exc_info.value) + "".join(runner.steps)
+
+
+@pytest.mark.parametrize(
+    "mode, want",
+    [
+        ("wrong_exit", r"AT-34: attach ended with exit code 1, want exit code 0"),
+        ("signal_exit", r"AT-34: attach ended with signal \d+, want exit code 0"),
+    ],
+)
+def test_at34_fails_on_wrong_exit_code_or_signal(monkeypatch, tmp_path, mode, want):
+    """AT-34: rejects a nonzero exit code or signal death after exit 0."""
+    wrapper, state_dir, runner = _setup_at(monkeypatch, tmp_path, mode=mode)
+    fds_before = _open_fds()
+    with pytest.raises(RuntimeError, match=want):
+        _run_at34_only(monkeypatch, wrapper)
+    assert _open_fds() == fds_before
+    _assert_children_reaped(state_dir)
+    assert "delete" in runner.verbs() and runner.verbs()[-1] == "kubectl-logs"
+
+
+# TG-39 (docs/plans/ate-env-api/template-gc.md): scheduled Kind E2E check for
+# missing-digest derived templates (caller-deleted and TTL-expired) sharing one
+# wait, with a fake clock and scripted lib.run.
+
+_TG39_BASE_EPOCH = datetime(2026, 12, 27, 1, 0, 0, tzinfo=UTC)
+_TG39_TOKEN = "secret-tg39-token"
+_TG39_PEM = "-----BEGIN CERTIFICATE-----\nTG39\n-----END CERTIFICATE-----\n"
+
+
+def _tg39_rfc3339_nano(dt: datetime, *, nanos: str = "123456789") -> str:
+    base = dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
+    return f"{base}.{nanos}Z" if nanos else f"{base}Z"
+
+
+class _TG39Clock:
+    """Keeps time.time, time.monotonic, and time.sleep aligned in TG-39 tests."""
+
+    def __init__(self, start: datetime = _TG39_BASE_EPOCH) -> None:
+        self.start = start
+        self.offset = 0.0
+        self.sleeps: list[float] = []
+        self.port_forward_open = False
+        self.slept_with_port_forward = False
+
+    def now_dt(self) -> datetime:
+        return self.start + timedelta(seconds=self.offset)
+
+    def time(self) -> float:
+        return self.now_dt().timestamp()
+
+    def monotonic(self) -> float:
+        return 1000.0 + self.offset
+
+    def sleep(self, seconds: float) -> None:
+        assert seconds >= 0
+        if self.port_forward_open:
+            self.slept_with_port_forward = True
+        self.sleeps.append(seconds)
+        self.offset += seconds
+
+
+@dataclass
+class _TG39Cluster:
+    """Simulates kubectl-ate, kubectl, ate-env, and the create-env subprocess."""
+
+    clock: _TG39Clock
+    ns: str = "team-a"
+    tmpl: str = "tmpl"
+    mode: str = "failed"
+    golden_error_text: str = "GoldenActorCrashed: golden actor crashed before its snapshot was taken: MANIFEST_UNKNOWN"
+    golden_crash_text: str = "MANIFEST_UNKNOWN"
+    epoch_enabled_offset: float = -300.0
+    epoch_heartbeat_offset: float = -60.0
+    epoch_missing: bool = False
+    epoch_delete_at: float | None = None
+    epoch_reset_at: float | None = None
+    freeze_heartbeat_at: float | None = None
+    backward_heartbeat_at: float | None = None
+    heartbeat_override_at_gc: float | None = None
+    preexisting_prefix: str | None = None
+    preexisting_actors: tuple[str, ...] = ()
+    preexisting_configmaps: tuple[str, ...] = ()
+    last_used_offset: float = 0.0
+    create_time_offset: float = 0.0
+    omit_create_time: bool = False
+    expire_time_offset: float = 0.0
+    create_gap: float = 1.0
+    golden_appear_at: float | None = 10.0
+    golden_fail_at: float = 75.0
+    ttl_expire_at: float | None = 210.0
+    ttl_deadline_failed_at: float | None = None
+    gc_at: float | None = 1380.0
+    gc_at_by_label: dict[str, float | None] = field(default_factory=dict)
+    omit_template: str | None = None
+    empty_uid: bool = False
+    duplicate_uid: bool = False
+    omit_record: bool = False
+    record_uid_mismatch: bool = False
+    replace_record_uid_at: float | None = None
+    keep_del_env_after_delete: bool = False
+    omit_ttl_env: bool = False
+    empty_ttl_actor_uid: bool = False
+    omit_ttl_cm: bool = False
+    omit_ttl_expire_time: bool = False
+    ttl_cm_uid_mismatch: bool = False
+    ttl_cm_null_labels: bool = False
+    unexpected_golden_tag_at: float | None = None
+    delete_time_at: float | None = None
+    gc_deleting_at: float | None = None
+    drop_record_at: float | None = None
+    drop_golden_at: float | None = None
+    replace_uid_at: float | None = None
+    gc_failed_at: float | None = None
+    keep_leftover: tuple[str, str] | None = None
+    reappear_a_at: float | None = None
+    drop_base_at: float | None = None
+    fail_create_a: bool = False
+    fail_create_b: bool = False
+    create_already_exists: str | None = None
+    bad_create_response: str | None = None
+    omit_delete_log: str | None = None
+    delete_log_in_previous: bool = False
+    log_failures: int = 0
+    poll_faults: list[tuple[float, str, str]] = field(default_factory=list)
+    fail_diag_and_cleanup: bool = False
+    fail_all_polls_after: float | None = None
+
+    calls: list[dict] = field(default_factory=list, init=False)
+    steps: list[str] = field(default_factory=list, init=False)
+    created: dict[str, dict] = field(default_factory=dict, init=False)
+    deleted_by_cli: set[str] = field(default_factory=set, init=False)
+    port_forward_opens: int = field(default=0, init=False)
+    polled_with_port_forward: bool = field(default=False, init=False)
+    seen_ca_pems: list[str] = field(default_factory=list, init=False)
+
+    def _is_gc_done(self, label: str) -> bool:
+        t = self.gc_at_by_label.get(label, self.gc_at)
+        return t is not None and self.clock.offset >= t
+
+    def _maybe_fault(self, kind: str, cmd: list[str], capture: bool):
+        if not capture:
+            return None
+        if self.fail_all_polls_after is not None and self.clock.offset >= self.fail_all_polls_after:
+            raise RuntimeError(f"Command failed (1): persistent {kind} outage")
+        for idx, (min_t, target_kind, fault) in enumerate(self.poll_faults):
+            if self.clock.offset >= min_t and target_kind == kind:
+                self.poll_faults.pop(idx)
+                if fault == "error":
+                    raise RuntimeError(f"Command failed (1): transient {kind} reset")
+                return subprocess.CompletedProcess(cmd, 0, stdout=fault, stderr="")
+        return None
+
+    def _templates_json(self) -> str:
+        t = self.clock.offset
+        items = []
+        if self.drop_base_at is None or t < self.drop_base_at:
+            items.append({"metadata": {"name": self.tmpl, "uid": "uid-base"}})
+        if self.preexisting_prefix is not None:
+            items.append({"metadata": {"name": f"{self.tmpl}-{self.preexisting_prefix}", "uid": "uid-old"}})
+        for label, info in self.created.items():
+            if self.omit_template == label:
+                continue
+            reappeared = label == "a" and self.reappear_a_at is not None and t >= self.reappear_a_at
+            if self._is_gc_done(label) and self.keep_leftover != (label, "template") and not reappeared:
+                continue
+            uid = "" if (self.empty_uid and label == "a") else info["uid"]
+            if self.replace_uid_at is not None and t >= self.replace_uid_at and label == "a":
+                uid = "uid-replaced"
+            meta: dict = {"name": info["template"], "uid": uid}
+            if not (self.omit_create_time and label == "a"):
+                meta["createTime"] = _tg39_rfc3339_nano(info["create_time"])
+            if self.delete_time_at is not None and t >= self.delete_time_at and label == "a":
+                meta["deleteTime"] = _tg39_rfc3339_nano(self.clock.now_dt())
+            golden: dict = {}
+            if self.unexpected_golden_tag_at is not None and t >= self.unexpected_golden_tag_at and label == "a":
+                golden["goldenTag"] = {"name": info["uid"]}
+            elif self.mode == "failed" and t >= self.golden_fail_at:
+                golden["errorMessage"] = self.golden_error_text
+            items.append({"metadata": meta, "status": {"goldenSnapshotStatus": golden}})
+        return json.dumps({"actorTemplates": items} if items else {})
+
+    def _actors_json(self) -> str:
+        t = self.clock.offset
+        items = [{"metadata": {"name": name, "uid": f"uid-{name}"}} for name in self.preexisting_actors]
+        for label, info in self.created.items():
+            if label == "a":
+                present = info["id"] not in self.deleted_by_cli or self.keep_del_env_after_delete
+            else:
+                present = not self.omit_ttl_env and (self.ttl_expire_at is None or t < self.ttl_expire_at)
+            if self._is_gc_done(label) and self.keep_leftover == (label, "env"):
+                present = True
+            if present:
+                actor_uid = "" if (self.empty_ttl_actor_uid and label == "b") else info["actor_uid"]
+                items.append({
+                    "metadata": {"name": info["id"], "uid": actor_uid},
+                    "status": {"state": "ACTOR_STATE_SUSPENDED"},
+                })
+            if self.golden_appear_at is not None and t >= self.golden_appear_at:
+                if self.drop_golden_at is not None and t >= self.drop_golden_at and label == "a":
+                    continue
+                if self._is_gc_done(label) and self.keep_leftover != (label, "golden_actor"):
+                    continue
+                if self.mode == "failed" and t >= self.golden_fail_at:
+                    status = {"state": "ACTOR_STATE_CRASHED", "crash": {"message": self.golden_crash_text}}
+                else:
+                    status = {"state": "ACTOR_STATE_SUSPENDED"}
+                items.append({"metadata": {"name": info["uid"], "uid": f"actor-{info['uid']}"}, "status": status})
+        return json.dumps({"actors": items} if items else {})
+
+    def _tags_json(self) -> str:
+        items = [
+            {"metadata": {"name": info["uid"], "uid": f"tag-{info['uid']}"}}
+            for label, info in self.created.items()
+            if self._is_gc_done(label) and self.keep_leftover == (label, "golden_tag")
+        ]
+        return json.dumps({"tags": items} if items else {})
+
+    def _heartbeat_offset(self, t: float) -> float:
+        hb_off = self.epoch_heartbeat_offset
+        if hb_off > -(e2e.TG39_MAX_SWEEP_INTERVAL_SECONDS + e2e.TG39_SWEEP_GRACE_SECONDS) and t >= 300.0:
+            hb_off = (t // 300.0) * 300.0
+        if self.freeze_heartbeat_at is not None and t >= self.freeze_heartbeat_at:
+            hb_off = min(hb_off, self.freeze_heartbeat_at)
+        if self.backward_heartbeat_at is not None and t >= self.backward_heartbeat_at:
+            hb_off = 100.0
+        if self.heartbeat_override_at_gc is not None and self.gc_at is not None and t >= self.gc_at:
+            hb_off = self.heartbeat_override_at_gc
+        return hb_off
+
+    def _configmaps_json(self) -> str:
+        t = self.clock.offset
+        items = []
+        if not self.epoch_missing and (self.epoch_delete_at is None or t < self.epoch_delete_at):
+            en_off = self.epoch_reset_at if (self.epoch_reset_at is not None and t >= self.epoch_reset_at) else self.epoch_enabled_offset
+            items.append({
+                "metadata": {"name": e2e.TG39_EPOCH_CONFIGMAP},
+                "data": {
+                    "enabled_since": _tg39_rfc3339_nano(self.clock.start + timedelta(seconds=en_off)),
+                    "heartbeat": _tg39_rfc3339_nano(self.clock.start + timedelta(seconds=self._heartbeat_offset(t))),
+                },
+            })
+        items.extend({"metadata": {"name": name}, "data": {}} for name in self.preexisting_configmaps)
+        for label, info in self.created.items():
+            if not (self.omit_record and label == "a"):
+                dropped = self.drop_record_at is not None and t >= self.drop_record_at and label == "a"
+                gc_gone = self._is_gc_done(label) and self.keep_leftover != (label, "record")
+                if not dropped and not gc_gone:
+                    rec_uid = "wrong-uid" if (self.record_uid_mismatch and label == "a") else info["uid"]
+                    if self.replace_record_uid_at is not None and t >= self.replace_record_uid_at and label == "a":
+                        rec_uid = "drifted-uid"
+                    data = {"uid": rec_uid, "last_used": _tg39_rfc3339_nano(info["last_used"])}
+                    if self.gc_deleting_at is not None and t >= self.gc_deleting_at and label == "a":
+                        data["gc"] = "deleting"
+                    if self.gc_failed_at is not None and t >= self.gc_failed_at and label == "a":
+                        data["gc"] = "failed"
+                        data["delete_failures"] = "5"
+                    items.append({
+                        "metadata": {
+                            "name": f"ate-env-tmpl.{self.ns}.{info['template']}",
+                            "labels": {e2e.TG39_TEMPLATE_LABEL: self.ns},
+                        },
+                        "data": data,
+                    })
+            if label == "b" and not self.omit_ttl_cm:
+                env_cm_present = self.ttl_expire_at is None or t < self.ttl_expire_at
+                if self._is_gc_done(label) and self.keep_leftover == ("b", "env_record"):
+                    env_cm_present = True
+                if env_cm_present:
+                    labels: dict[str, str] | None = {e2e.TG39_ENV_LABEL: self.ns, e2e.TG39_DEADLINE_LABEL: "true"}
+                    if self.ttl_cm_null_labels:
+                        labels = None
+                    elif self.ttl_deadline_failed_at is not None and t >= self.ttl_deadline_failed_at:
+                        labels[e2e.TG39_DEADLINE_LABEL] = "failed"
+                    data = {"uid": "other-actor-uid" if self.ttl_cm_uid_mismatch else info["actor_uid"]}
+                    if not self.omit_ttl_expire_time:
+                        data["expire_time"] = _tg39_rfc3339_nano(info["expire_time"])
+                    items.append({
+                        "metadata": {"name": f"ate-env.{self.ns}.{info['id']}", "labels": labels},
+                        "data": data,
+                    })
+        return json.dumps({"items": items})
+
+    def _delete_log_lines(self) -> str:
+        lines = [
+            "unrelated startup line",
+            "environment store: the deadline sweep deleted 1 environments, error: <nil>",
+        ]
+        for label, info in self.created.items():
+            if self.omit_delete_log == label:
+                continue
+            lines.append(
+                f"INFO template GC: deleted derived template atespace={self.ns} "
+                f"template={info['template']} uid={info['uid']} reason=failed"
+            )
+        return "\n".join(lines) + "\n"
+
+    def __call__(self, *argv, input=None, env=None, capture=True, check=True, timeout=None, **_kw):
+        cmd = [str(a) for a in argv]
+        self.calls.append({
+            "cmd": cmd,
+            "input": input,
+            "env": env,
+            "capture": capture,
+            "timeout": timeout,
+            "t": self.clock.offset,
+            "pf_open": self.clock.port_forward_open,
+        })
+        if cmd[:2] == [sys.executable, "-c"]:
+            assert self.clock.port_forward_open
+            req = json.loads(input)
+            self.seen_ca_pems.append(Path(env["SUBSTRATE_ENV_TLS_CA_FILE"]).read_text())
+            label = "a" if req["time_to_live"] is None else "b"
+            if (label == "a" and self.fail_create_a) or (label == "b" and self.fail_create_b):
+                self.created[label] = {"id": req["id"], "req": req}
+                raise RuntimeError("Command timed out after 60s: create")
+            if label == self.create_already_exists:
+                # Like lib.run: a nonzero exit raises only with check=True.
+                stderr = f"ALREADY_EXISTS: actor {req['id']} already exists"
+                if check:
+                    raise RuntimeError(f"Command failed (3): create\n{stderr}")
+                return subprocess.CompletedProcess(cmd, 3, stdout="", stderr=stderr)
+            if label == "b":
+                self.clock.offset += self.create_gap
+            digest = req["rootfs_image"].split("@sha256:", 1)[1]
+            now = self.clock.now_dt()
+            uid = "uid-shared" if self.duplicate_uid else f"uid-{label}"
+            self.created[label] = {
+                "id": req["id"],
+                "req": req,
+                "digest": digest,
+                "template": f"{req['template']}-{digest[:12]}",
+                "uid": uid,
+                "actor_uid": f"env-uid-{label}",
+                "last_used": now + timedelta(seconds=self.last_used_offset),
+                "create_time": now + timedelta(seconds=self.create_time_offset),
+                "expire_time": now + timedelta(seconds=(req["time_to_live"] or 0) + self.expire_time_offset),
+            }
+            if self.bad_create_response is not None and label == "a":
+                return subprocess.CompletedProcess(cmd, 0, stdout=self.bad_create_response, stderr="")
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"id": req["id"], "atespace": req["atespace"]}), stderr=""
+            )
+        if cmd[0] == "/bin/ate-env" and cmd[1] == "delete":
+            assert self.clock.port_forward_open
+            self.deleted_by_cli.add(cmd[2])
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if not capture and self.fail_diag_and_cleanup:
+            raise RuntimeError("Command timed out after 30s: diag")
+        if cmd[0] == "/bin/kubectl-ate" and cmd[2:4] == ["delete", "actor"]:
+            if self.fail_diag_and_cleanup:
+                raise RuntimeError("Command timed out after 30s: cleanup")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if cmd[0] == "kubectl" and "logs" in cmd:
+            if not capture:
+                return subprocess.CompletedProcess(cmd, 0, stdout=None, stderr=None)
+            if "--previous" in cmd:
+                out = self._delete_log_lines() if self.delete_log_in_previous else ""
+                return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+            if self.log_failures > 0:
+                self.log_failures -= 1
+                raise RuntimeError("Command failed (1): transient logs error")
+            out = "" if self.delete_log_in_previous else self._delete_log_lines()
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        if cmd[0] == "kubectl" and "get" in cmd and "pods" in cmd and not capture:
+            return subprocess.CompletedProcess(cmd, 0, stdout=None, stderr=None)
+        if capture and self.clock.port_forward_open:
+            self.polled_with_port_forward = True
+        for kind, match, builder in (
+            ("templates", cmd[0] == "/bin/kubectl-ate" and cmd[2:4] == ["get", "actor-template"], self._templates_json),
+            ("actors", cmd[0] == "/bin/kubectl-ate" and cmd[2:4] == ["get", "actor"], self._actors_json),
+            ("tags", cmd[0] == "/bin/kubectl-ate" and cmd[2:4] == ["get", "tag"], self._tags_json),
+            ("configmaps", cmd[0] == "kubectl" and "get" in cmd and "configmap" in cmd, self._configmaps_json),
+        ):
+            if match:
+                if (fault := self._maybe_fault(kind, cmd, capture)) is not None:
+                    return fault
+                return subprocess.CompletedProcess(cmd, 0, stdout=builder() if capture else None, stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    def diag_calls(self) -> list[list[str]]:
+        return [c["cmd"] for c in self.calls if not c["capture"]]
+
+
+def _assert_tg39_diagnostics_dumped(cluster: _TG39Cluster) -> None:
+    diags = cluster.diag_calls()
+    assert any("pods" in c and "wide" in c for c in diags)
+    assert any("actor-template" in c for c in diags)
+    assert any("actor" in c for c in diags)
+    assert any("tag" in c for c in diags)
+    assert any(e2e.TG39_EPOCH_CONFIGMAP in c for c in diags)
+    assert any(e2e.TG39_TEMPLATE_LABEL in c for c in diags)
+    assert any(e2e.TG39_ENV_LABEL in c for c in diags)
+    assert any("logs" in c and "deploy/ate-env-api" in c and "--tail=300" in c and "--previous" not in c for c in diags)
+    assert any("logs" in c and "--previous" in c and "--pod-running-timeout=5s" in c for c in diags)
+
+
+def _setup_tg39(monkeypatch, **cluster_kw) -> tuple[_TG39Clock, _TG39Cluster]:
+    clock = _TG39Clock()
+    cluster = _TG39Cluster(clock, **cluster_kw)
+
+    @contextlib.contextmanager
+    def fake_forward(context, ns, svc, port, target_port=7777):
+        assert (context, ns, svc, port, target_port) == ("kind-test", "team-a", "svc/ate-env-api", 18080, 7777)
+        cluster.port_forward_opens += 1
+        clock.port_forward_open = True
+        try:
+            yield f"127.0.0.1:{port}"
+        finally:
+            clock.port_forward_open = False
+
+    monkeypatch.delenv("PYTEST_BIN", raising=False)
+    monkeypatch.setattr(e2e.time, "time", clock.time)
+    monkeypatch.setattr(e2e.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(e2e.time, "sleep", clock.sleep)
+    monkeypatch.setattr(e2e.lib, "run", cluster)
+    monkeypatch.setattr(e2e.lib, "port_forward", fake_forward)
+    monkeypatch.setattr(e2e.lib, "step", lambda msg, *_a, **_k: cluster.steps.append(msg))
+    return clock, cluster
+
+
+def _run_tg39(tmp_path: Path) -> None:
+    target = SimpleNamespace(context="kind-test", registry="localhost:5001")
+    e2e.check_tg39_template_gc(
+        tmp_path, target, Path("/bin/kubectl-ate"), Path("/bin/ate-env"),
+        "team-a", "tmpl", 18080, _TG39_TOKEN, _TG39_PEM,
+    )
+
+
+@pytest.mark.parametrize("template_gc", [None, False, True])
+def test_tg39_deploy_manifests_flags(monkeypatch, template_gc):
+    """TG-39: deploy_manifests omits template GC flags by default and adds 1h
+    idle and 20m failed idle alongside --environment-metadata when enabled."""
+    piped: list[list[str]] = []
+    global_viewer_calls: list[tuple] = []
+
+    def fake_run(*argv, **_kw):
+        out = ""
+        if "get" in argv and "secret" in argv:
+            out = "dG9rZW4="
+        elif "get" in argv and "endpointslice" in argv:
+            out = json.dumps({"endpoints": [{"addresses": ["172.18.0.2"]}], "ports": [{"port": 6443}]})
+        elif "get" in argv and "actor-template" in argv:
+            out = json.dumps({"actorTemplates": []})
+        return subprocess.CompletedProcess(list(argv), 0, stdout=out, stderr="")
+
+    def fake_pipe(p_argv, c_argv, **_kw):
+        piped.append(list(p_argv))
+        return subprocess.CompletedProcess(list(c_argv), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(e2e.lib, "run", fake_run)
+    monkeypatch.setattr(e2e.lib, "pipe", fake_pipe)
+    monkeypatch.setattr(e2e.lib, "step", lambda *_a, **_k: None)
+    monkeypatch.setattr(e2e, "ensure_global_viewer_binding", lambda *a: global_viewer_calls.append(a))
+    monkeypatch.setattr(e2e, "wait_golden", lambda *_a, **_k: None)
+
+    kwargs = {} if template_gc is None else {"template_gc": template_gc}
+    e2e.deploy_manifests(
+        SimpleNamespace(context="kind-test"), Path("kubectl-ate"), Path("ate-env"),
+        "ate-env", "default-template",
+        {"api": "api:img", "worker": "worker:img", "guest": "guest:img"},
+        **kwargs,
+    )
+    manifest_cmd = next(c for c in piped if c[:2] == ["ate-env", "manifest"] and "--api-image" in c)
+    assert "--environment-metadata" in manifest_cmd
+    assert ["ate-env", "manifest", "access-policy", "--namespace", "ate-env"] in piped
+    assert len(global_viewer_calls) == 1
+    gc_flags = [a for a in manifest_cmd if a.startswith("--api-template-gc-")]
+    want = ["--api-template-gc-idle=1h", "--api-template-gc-failed-idle=20m"] if template_gc is True else []
+    assert gc_flags == want
+
+
+@pytest.mark.parametrize("env_val, expect_run", [(None, False), ("0", False), ("1", True)])
+def test_tg39_main_skips_by_default_and_runs_before_ca21_when_enabled(monkeypatch, env_val, expect_run):
+    """TG-39: main() enables template GC and runs check_tg39_template_gc only
+    when TG39_TEMPLATE_GC=1, after run_reporter and before CA-21 redeploys."""
+    order: list[str] = []
+    steps: list[str] = []
+    deploy_kwargs: list[dict] = []
+    tg39_calls: list[tuple] = []
+
+    class _FakeTarget:
+        rootfs_image = None
+        nonroot_image = "curl"
+
+        def __init__(self, **_kw):
+            pass
+
+        def provision(self):
+            order.append("provision")
+
+        def teardown(self):
+            order.append("teardown")
+
+    monkeypatch.setattr(sys, "argv", ["e2e.py"])
+    monkeypatch.setenv("HARBOR_PYTEST_BIN", "/bin/pytest")
+    if env_val is None:
+        monkeypatch.delenv("TG39_TEMPLATE_GC", raising=False)
+    else:
+        monkeypatch.setenv("TG39_TEMPLATE_GC", env_val)
+    monkeypatch.setattr(e2e, "resolve_harbor_runner", lambda _r: (["pytest"], "/bin"))
+    monkeypatch.setattr(e2e, "KindTarget", _FakeTarget)
+    monkeypatch.setattr(e2e.lib, "run", lambda *a, **k: subprocess.CompletedProcess(list(a), 0, "", ""))
+    monkeypatch.setattr(e2e.lib, "step", lambda msg, *_a, **_k: steps.append(msg))
+    monkeypatch.setattr(e2e, "locate_substrate", lambda _r: Path("/sub"))
+    monkeypatch.setattr(e2e, "pick_port", lambda: 18080)
+    monkeypatch.setattr(e2e, "build_cli_tools", lambda *_a: (Path("/bin/kubectl-ate"), Path("/bin/ate-env")))
+    monkeypatch.setattr(e2e, "build_images", lambda *_a: {"reporter": "rep", "guest": "g"})
+    monkeypatch.setattr(e2e, "servicedns_trust_bundle", lambda *_a: "pem")
+    monkeypatch.setattr(e2e, "deploy_manifests", lambda *_a, **kw: (deploy_kwargs.append(kw), "tok")[1])
+    for name in (
+        "check_mh5_security_context",
+        "check_mh13_network_policy",
+        "check_mh4_pod_security_restricted",
+        "run_tests",
+        "check_rs_resumable_exec",
+        "check_at_attach",
+        "run_reporter",
+        "check_ca21_oidc_policy",
+    ):
+        monkeypatch.setattr(e2e, name, lambda *_a, _n=name: order.append(_n))
+    monkeypatch.setattr(
+        e2e, "check_tg39_template_gc", lambda *a: (order.append("check_tg39_template_gc"), tg39_calls.append(a))
+    )
+    monkeypatch.setenv("NAMESPACE", "team-a")
+    monkeypatch.setenv("TEMPLATE_NAME", "tmpl")
+
+    e2e.main()
+    assert deploy_kwargs == [{"template_gc": expect_run}]
+    if expect_run:
+        assert len(tg39_calls) == 1
+        assert tg39_calls[0][2:] == (
+            Path("/bin/kubectl-ate"), Path("/bin/ate-env"), "team-a", "tmpl", 18080, "tok", "pem"
+        )
+        assert order.index("run_reporter") < order.index("check_tg39_template_gc") < order.index("check_ca21_oidc_policy")
+    else:
+        assert tg39_calls == []
+        assert any("TG-39: skipped; set TG39_TEMPLATE_GC=1" in s for s in steps)
+
+
+@pytest.mark.parametrize("ttl", [None, 180])
+def test_tg39_create_env_script_calls_client_with_and_without_ttl(monkeypatch, tmp_path, ttl):
+    """TG-39: _tg39_create_env matches ate_env_rl.Client.create's signature,
+    honors PYTEST_BIN, and keeps the bearer token out of argv and stdin."""
+    from ate_env_rl import Client as RealClient
+
+    stub_dir = tmp_path / "stub"
+    stub_dir.mkdir()
+    record_file = tmp_path / "call.json"
+    (stub_dir / "ate_env_rl.py").write_text(
+        textwrap.dedent(
+            """\
+            import json, os
+            from pathlib import Path
+            from types import SimpleNamespace
+
+            class RpcError(Exception):
+                pass
+
+            class Client:
+                def __init__(self, endpoint):
+                    self.endpoint = endpoint
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *_a):
+                    data = json.loads(Path(os.environ["FAKE_RECORD"]).read_text())
+                    data["closed"] = True
+                    Path(os.environ["FAKE_RECORD"]).write_text(json.dumps(data))
+                async def create(self, env_id, **kwargs):
+                    Path(os.environ["FAKE_RECORD"]).write_text(json.dumps({
+                        "endpoint": self.endpoint,
+                        "id": env_id,
+                        "kwargs": kwargs,
+                        "token": os.environ.get("SUBSTRATE_ENV_AUTH_TOKEN"),
+                    }))
+                    return SimpleNamespace(id=env_id, atespace=kwargs["atespace"])
+            """
+        ),
+        encoding="utf-8",
+    )
+    venv_bin = tmp_path / "venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    fake_pytest = venv_bin / "pytest"
+    fake_pytest.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_py = venv_bin / "python3"
+    fake_py.symlink_to(sys.executable)
+    monkeypatch.setenv("PYTEST_BIN", str(fake_pytest))
+
+    real_run = e2e.lib.run
+    seen: list[tuple[list[str], str | None]] = []
+
+    def spy_run(*argv, **kw):
+        seen.append(([str(a) for a in argv], kw.get("input")))
+        return real_run(*argv, **kw)
+
+    monkeypatch.setattr(e2e.lib, "run", spy_run)
+    case = e2e._tg39_make_case("test", "a390", "01234567", "localhost:5001", "team-a", "tmpl")
+    cli_env = dict(os.environ, PYTHONPATH=str(stub_dir), FAKE_RECORD=str(record_file), SUBSTRATE_ENV_AUTH_TOKEN=_TG39_TOKEN)
+    e2e._tg39_create_env("https://127.0.0.1:18080", "team-a", "tmpl", case, cli_env, time_to_live=ttl)
+
+    assert len(seen) == 1
+    argv, stdin_text = seen[0]
+    assert argv[0] == str(fake_py)
+    assert _TG39_TOKEN not in " ".join(argv)
+    assert _TG39_TOKEN not in (stdin_text or "")
+    rec = json.loads(record_file.read_text(encoding="utf-8"))
+    assert rec["endpoint"] == "https://127.0.0.1:18080"
+    assert rec["id"] == case.env_id
+    assert rec["kwargs"] == {
+        "atespace": "team-a",
+        "template_name": "tmpl",
+        "template_atespace": "team-a",
+        "rootfs_image": case.image,
+        "time_to_live": ttl,
+    }
+    inspect.signature(RealClient.create).bind(None, rec["id"], **rec["kwargs"])
+    assert hasattr(RealClient, "__aenter__") and hasattr(RealClient, "__aexit__")
+    assert rec["token"] == _TG39_TOKEN
+    assert rec["closed"] is True
+
+
+@pytest.mark.parametrize("code, refused", [("ALREADY_EXISTS", True), ("UNAVAILABLE", False)])
+def test_tg39_create_env_script_reports_already_exists_as_refusal(monkeypatch, tmp_path, code, refused):
+    """TG-39: the create subprocess turns RpcError(ALREADY_EXISTS) into a
+    refusal that marks the case so cleanup skips it; any other RPC error stays
+    an uncertain failure that keeps cleanup."""
+    import grpc
+    from ate_env_rl import RpcError as RealRpcError
+
+    assert RealRpcError("x", grpc.StatusCode.ALREADY_EXISTS).code == grpc.StatusCode.ALREADY_EXISTS
+    stub_dir = tmp_path / "stub"
+    stub_dir.mkdir()
+    (stub_dir / "ate_env_rl.py").write_text(
+        textwrap.dedent(
+            """\
+            import os
+            import grpc
+
+            class RpcError(Exception):
+                def __init__(self, message, code=None):
+                    super().__init__(message)
+                    self.code = code
+
+            class Client:
+                def __init__(self, endpoint):
+                    pass
+                async def __aenter__(self):
+                    return self
+                async def __aexit__(self, *_a):
+                    pass
+                async def create(self, env_id, **kwargs):
+                    raise RpcError(f"actor {env_id} exists", grpc.StatusCode[os.environ["FAKE_CODE"]])
+            """
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("PYTEST_BIN", raising=False)
+    case = e2e._tg39_make_case("test", "a390", "01234567", "localhost:5001", "team-a", "tmpl")
+    cli_env = dict(os.environ, PYTHONPATH=str(stub_dir), FAKE_CODE=code)
+    want = "was refused with ALREADY_EXISTS" if refused else r"failed \(exit 1\)"
+    with pytest.raises(RuntimeError, match=want):
+        e2e._tg39_create_env("https://127.0.0.1:18080", "team-a", "tmpl", case, cli_env, time_to_live=None)
+    assert case.create_refused is refused
+
+
+@pytest.mark.parametrize(
+    "err_text, crash_text, null_labels",
+    [
+        ("GoldenActorCrashed: MANIFEST_UNKNOWN: manifest unknown", "MANIFEST_UNKNOWN", False),
+        ("GoldenActorCrashed: pull failed with HTTP 404", "", True),
+    ],
+)
+def test_tg39_passes_both_cases_with_one_shared_wait(monkeypatch, tmp_path, err_text, crash_text, null_labels):
+    """TG-39: runs caller-delete and TTL-no-delete together with distinct
+    missing digests, closes port-forward before polling, never deletes case (b),
+    and shares one wait below 2 * F."""
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", "/stale/token")
+    clock, cluster = _setup_tg39(
+        monkeypatch, gc_at=1380.0, golden_error_text=err_text,
+        golden_crash_text=crash_text, ttl_cm_null_labels=null_labels,
+    )
+    ttl_fn_calls: list[str] = []
+    real_ttl_fn = e2e.check_tg39_template_gc_ttl_no_delete
+
+    def spy_ttl_fn(*args, **kwargs):
+        ttl_fn_calls.append(args[3].env_id)
+        return real_ttl_fn(*args, **kwargs)
+
+    monkeypatch.setattr(e2e, "check_tg39_template_gc_ttl_no_delete", spy_ttl_fn)
+    _run_tg39(tmp_path)
+
+    a, b = cluster.created["a"], cluster.created["b"]
+    assert re.fullmatch(r"[0-9a-f]{64}", a["digest"]) and re.fullmatch(r"[0-9a-f]{64}", b["digest"])
+    assert a["digest"] != b["digest"] and a["digest"][:12] != b["digest"][:12] and a["template"] != b["template"]
+    assert a["req"]["rootfs_image"].startswith("localhost:5001/ate-env-guest@sha256:")
+    assert b["req"]["rootfs_image"].startswith("localhost:5001/ate-env-guest@sha256:")
+    assert a["req"]["time_to_live"] is None
+    assert b["req"]["time_to_live"] == e2e.TG39_ENV_TTL_SECONDS
+    assert ttl_fn_calls == [b["id"]]
+
+    # Case (a) is deleted once by the caller; case (b) is never deleted.
+    assert cluster.deleted_by_cli == {a["id"]}
+    assert not any("delete" in c["cmd"] and b["id"] in c["cmd"] for c in cluster.calls)
+
+    # One short-lived port-forward, closed before any poll or sleep.
+    assert cluster.port_forward_opens == 1
+    assert not cluster.polled_with_port_forward
+    assert not clock.slept_with_port_forward
+    assert cluster.seen_ca_pems == [_TG39_PEM, _TG39_PEM]
+
+    # Both cases share one wait, using the 60s idle interval in the quiet middle
+    # and sleeping before the first TTL re-poll (no duplicate poll at t=1.0).
+    assert 1380.0 <= clock.offset <= 1380.0 + e2e.TG39_POLL_INTERVAL
+    assert clock.offset < 2 * e2e.TG39_FAILED_IDLE_SECONDS
+    assert e2e.TG39_IDLE_POLL_INTERVAL in clock.sleeps
+    tmpl_poll_times = [c["t"] for c in cluster.calls if c["capture"] and c["cmd"][2:4] == ["get", "actor-template"]]
+    assert tmpl_poll_times.count(1.0) == 1
+
+    # Bounded timeouts, TLS/auth env, no token leaks, no failure diagnostics.
+    assert all(c["timeout"] is not None and c["timeout"] > 0 for c in cluster.calls)
+    for c in cluster.calls:
+        assert _TG39_TOKEN not in " ".join(c["cmd"])
+        assert _TG39_TOKEN not in (c["input"] or "")
+        if c["env"] is not None:
+            assert c["env"]["SUBSTRATE_ENV_AUTH_TOKEN"] == _TG39_TOKEN
+            assert "SUBSTRATE_ENV_AUTH_TOKEN_FILE" not in c["env"]
+            assert c["env"]["SUBSTRATE_ENV_TLS_SERVER_NAME"] == "ate-env-api.team-a.svc"
+            assert c["env"]["REPO_ROOT"] == str(tmp_path)
+    joined_steps = "\n".join(cluster.steps)
+    assert _TG39_TOKEN not in joined_steps
+    assert "both cases collected in failed mode" in joined_steps
+    assert f"template={a['template']} uid={a['uid']} reason=failed" in joined_steps
+    assert f"template={b['template']} uid={b['uid']} reason=failed" in joined_steps
+    assert "unrelated startup line" not in joined_steps
+    assert "sweep heartbeat updated" in joined_steps
+    assert cluster.diag_calls() == []
+
+
+def test_tg39_effective_last_use_and_timestamp_bounds(monkeypatch, tmp_path):
+    """TG-39: effective_last_use takes max(last_used, enabled_since), and
+    failed-mode deadline ignores create_time within the create window."""
+    case = e2e._tg39_make_case("caller-delete", "a390", "01234567", "localhost:5001", "team-a", "tmpl")
+    case.create_started_utc = _TG39_BASE_EPOCH
+    case.create_finished_utc = _TG39_BASE_EPOCH + timedelta(seconds=10)
+    last_used = _TG39_BASE_EPOCH + timedelta(seconds=1)
+    enabled_since = _TG39_BASE_EPOCH + timedelta(seconds=4)
+    create_time = _TG39_BASE_EPOCH + timedelta(seconds=9)
+    snap = e2e._TG39Snapshot(
+        templates={case.template: {"metadata": {"name": case.template, "uid": "u1", "createTime": _tg39_rfc3339_nano(create_time, nanos="")}}},
+        actors={},
+        tags={},
+        configmaps={case.record_name: {"data": {"uid": "u1", "last_used": _tg39_rfc3339_nano(last_used, nanos="")}}},
+        observed_utc=_TG39_BASE_EPOCH + timedelta(seconds=10),
+    )
+    e2e._tg39_verify_case_created(case, snap, enabled_since)
+    assert case.effective_last_use == enabled_since
+    assert case.eligible_at() == enabled_since + timedelta(seconds=e2e.TG39_FAILED_IDLE_SECONDS)
+    assert case.deadline_at() == case.eligible_at() + timedelta(
+        seconds=e2e.TG39_MAX_SWEEP_INTERVAL_SECONDS + e2e.TG39_SWEEP_GRACE_SECONDS
+    )
+
+    # Deletion in the 60s RPC grace passes when the sweep heartbeat started
+    # within F + 5m30s, and fails when the heartbeat started after F + 5m30s.
+    _setup_tg39(monkeypatch, gc_at=1560.0, heartbeat_override_at_gc=1525.0)
+    _run_tg39(tmp_path)
+
+    _, cluster = _setup_tg39(monkeypatch, gc_at=1560.0, heartbeat_override_at_gc=1550.0)
+    with pytest.raises(RuntimeError, match="outside expected sweep window"):
+        _run_tg39(tmp_path)
+    _assert_tg39_diagnostics_dumped(cluster)
+
+
+@pytest.mark.parametrize(
+    "kw, want",
+    [
+        ({"epoch_missing": True}, r"epoch ConfigMap ate-env-template-gc does not exist yet"),
+        ({"epoch_heartbeat_offset": -500.0}, r"epoch heartbeat .* is stale"),
+        ({"epoch_enabled_offset": 100.0}, r"enabled_since .* is in the future"),
+        ({"preexisting_prefix": "a390deadbeef"}, r"already exists before create"),
+        ({"omit_template": "a"}, r"caller-delete derived template .* was not created"),
+        ({"omit_template": "b"}, r"ttl-no-delete derived template .* was not created"),
+        ({"empty_uid": True}, r"derived template .* has no uid"),
+        ({"duplicate_uid": True}, r"both derived templates share uid"),
+        ({"omit_create_time": True}, r"metadata\.createTime is missing or empty"),
+        ({"create_time_offset": 100.0}, r"metadata\.createTime .* outside expected window"),
+        ({"last_used_offset": -100.0}, r"last_used .* outside expected window"),
+        ({"last_used_offset": 100.0}, r"last_used .* outside expected window"),
+        ({"omit_record": True}, r"template record ConfigMap .* is missing"),
+        ({"record_uid_mismatch": True}, r"template record .* has uid 'wrong-uid'"),
+        ({"keep_del_env_after_delete": True}, r"still exists after caller delete"),
+        ({"omit_ttl_env": True}, r"environment actor .* was missing after create"),
+        ({"empty_ttl_actor_uid": True}, r"environment actor .* has no uid"),
+        ({"omit_ttl_cm": True}, r"deadline ConfigMap .* is missing after create"),
+        ({"omit_ttl_expire_time": True}, r"expire_time is missing or empty"),
+        ({"expire_time_offset": -60.0}, r"expire_time .* outside expected window"),
+        ({"expire_time_offset": 60.0}, r"expire_time .* outside expected window"),
+        ({"ttl_cm_uid_mismatch": True}, r"deadline ConfigMap .* has uid 'other-actor-uid'"),
+        ({"golden_appear_at": None}, r"golden actor .* was never observed"),
+        ({"mode": "stuck"}, r"did not enter failed mode"),
+        (
+            {"golden_error_text": "GoldenActorCrashed: NAME_UNKNOWN", "golden_crash_text": "NAME_UNKNOWN"},
+            r"failed without a missing-digest error",
+        ),
+        (
+            {"golden_error_text": "GoldenActorCrashed: connection refused", "golden_crash_text": "dial tcp"},
+            r"failed without a missing-digest error",
+        ),
+        ({"unexpected_golden_tag_at": 60.0}, r"built unexpected golden tag"),
+        ({"bad_create_response": '{"id": "wrong", "atespace": "team-a"}'}, r"CreateEnvironment returned"),
+        ({"bad_create_response": "{bad"}, r"printed invalid JSON"),
+        ({"bad_create_response": "[]"}, r"printed invalid JSON"),
+    ],
+)
+def test_tg39_fails_when_setup_preconditions_missing(monkeypatch, tmp_path, kw, want):
+    """TG-39: rejects missing, unbounded, or non-missing-digest state with diagnostics."""
+    monkeypatch.setattr(e2e.os, "urandom", lambda n: bytes.fromhex("deadbeef")[:n])
+    _, cluster = _setup_tg39(monkeypatch, **kw)
+    with pytest.raises(RuntimeError, match=want) as exc_info:
+        _run_tg39(tmp_path)
+    assert _TG39_TOKEN not in str(exc_info.value)
+    _assert_tg39_diagnostics_dumped(cluster)
+
+
+@pytest.mark.parametrize(
+    "kw, want",
+    [
+        ({"gc_at_by_label": {"a": 1100.0}}, r"caller-delete template .* deleted prematurely"),
+        ({"gc_at_by_label": {"b": 1100.0}}, r"ttl-no-delete template .* deleted prematurely"),
+        ({"gc_at_by_label": {"b": 60.0}}, r"ttl-no-delete template .* deleted prematurely"),
+        ({"delete_time_at": 600.0}, r"got deleteTime=.* prematurely"),
+        ({"gc_deleting_at": 600.0}, r"marked gc=deleting prematurely"),
+        ({"drop_record_at": 600.0}, r"template record .* deleted prematurely"),
+        ({"drop_golden_at": 600.0}, r"golden actor .* deleted prematurely"),
+        # Case (a) golden actor disappears during case (b)'s TTL wait.
+        ({"golden_appear_at": 20.0, "drop_golden_at": 80.0}, r"caller-delete golden actor .* deleted prematurely"),
+        ({"replace_uid_at": 600.0}, r"changed uid from 'uid-a' to 'uid-replaced'"),
+        ({"replace_record_uid_at": 600.0}, r"template record .* changed uid from 'uid-a' to 'drifted-uid'"),
+        ({"ttl_expire_at": 60.0}, r"disappeared at .*, before expire_time"),
+        ({"epoch_reset_at": 600.0}, r"enabled_since changed from"),
+        ({"epoch_delete_at": 600.0}, r"epoch ConfigMap ate-env-template-gc is missing"),
+        ({"freeze_heartbeat_at": 0.0}, r"heartbeat .* went stale"),
+        ({"backward_heartbeat_at": 600.0}, r"heartbeat moved backward"),
+        ({"gc_failed_at": 1260.0}, r"marked gc=failed"),
+    ],
+)
+def test_tg39_fails_on_premature_deletion_or_state_drift(monkeypatch, tmp_path, kw, want):
+    """TG-39: fails loudly with diagnostics on premature removal, uid change,
+    epoch reset/loss/stale/backward heartbeat, or gc=failed."""
+    _, cluster = _setup_tg39(monkeypatch, **kw)
+    with pytest.raises(RuntimeError, match=want):
+        _run_tg39(tmp_path)
+    _assert_tg39_diagnostics_dumped(cluster)
+
+
+@pytest.mark.parametrize(
+    "label, kind, want",
+    [
+        ("a", "template", r"caller-delete .*template tmpl-"),
+        ("b", "template", r"ttl-no-delete .*template tmpl-"),
+        ("a", "golden_actor", r"caller-delete .*golden actor uid-a"),
+        ("b", "golden_actor", r"ttl-no-delete .*golden actor uid-b"),
+        ("a", "golden_tag", r"caller-delete .*golden tag uid-a"),
+        ("b", "record", r"ttl-no-delete .*template record ate-env-tmpl\.team-a\."),
+        ("a", "env", r"caller-delete .*environment actor tg39-a-"),
+        ("b", "env", r"ttl-no-delete .*environment actor tg39-b-"),
+        ("b", "env_record", r"ttl-no-delete .*environment record ate-env\.team-a\."),
+    ],
+)
+def test_tg39_fails_on_leftover_after_deadline(monkeypatch, tmp_path, label, kind, want):
+    """TG-39: fails at F + 5m30s + 60s when any template, golden actor, golden
+    tag, template record, or environment actor/record remains."""
+    clock, cluster = _setup_tg39(monkeypatch, keep_leftover=(label, kind))
+    with pytest.raises(RuntimeError, match=want):
+        _run_tg39(tmp_path)
+    expected_window = (
+        e2e.TG39_FAILED_IDLE_SECONDS + e2e.TG39_MAX_SWEEP_INTERVAL_SECONDS + e2e.TG39_SWEEP_GRACE_SECONDS
+    )
+    assert expected_window <= clock.offset <= expected_window + 2.0
+    _assert_tg39_diagnostics_dumped(cluster)
+    b_id = cluster.created["b"]["id"]
+    assert not any("delete" in c["cmd"] and b_id in c["cmd"] for c in cluster.calls)
+
+
+def test_tg39_fails_on_reappear_base_loss_and_missing_attribution(monkeypatch, tmp_path):
+    """TG-39: rejects a cleared template that reappears, a deleted base
+    template, and missing sweep deletion logs (checking --previous on restart)."""
+    # Case (a) clears at 1300s, then reappears at 1350s before case (b) clears at 1400s.
+    _, c1 = _setup_tg39(monkeypatch, gc_at_by_label={"a": 1300.0, "b": 1400.0}, reappear_a_at=1350.0)
+    with pytest.raises(RuntimeError, match=r"caller-delete .*template tmpl-"):
+        _run_tg39(tmp_path)
+    _assert_tg39_diagnostics_dumped(c1)
+
+    _, c2 = _setup_tg39(monkeypatch, drop_base_at=1380.0)
+    with pytest.raises(RuntimeError, match=r"base template tmpl is missing"):
+        _run_tg39(tmp_path)
+    _assert_tg39_diagnostics_dumped(c2)
+
+    # Missing attribution line fails; logs found in --previous or after transient retry pass.
+    _, c3 = _setup_tg39(monkeypatch, omit_delete_log="b")
+    with pytest.raises(RuntimeError, match=r"logs lack 'template GC: deleted derived template'"):
+        _run_tg39(tmp_path)
+    _assert_tg39_diagnostics_dumped(c3)
+
+    _setup_tg39(monkeypatch, delete_log_in_previous=True, log_failures=2)
+    _run_tg39(tmp_path)
+
+    _, c4 = _setup_tg39(monkeypatch, log_failures=e2e.TG39_MAX_POLL_ERRORS)
+    with pytest.raises(RuntimeError, match=r"reading ate-env-api logs failed after 5 tries"):
+        _run_tg39(tmp_path)
+    _assert_tg39_diagnostics_dumped(c4)
+
+
+def test_tg39_ttl_no_delete_contract_and_cleanup(monkeypatch, tmp_path):
+    """TG-39: check_tg39_template_gc_ttl_no_delete rejects caller-deleted
+    cases, fails fast on deadline=failed or TTL timeout (before F), and cleans
+    up unconfirmed actors after dumping diagnostics."""
+    case = e2e._tg39_make_case("ttl-no-delete", "b390", "01234567", "localhost:5001", "team-a", "tmpl")
+    case.caller_deleted = True
+    empty_snap = e2e._TG39Snapshot({}, {}, {}, {}, _TG39_BASE_EPOCH)
+    with pytest.raises(RuntimeError, match="must not be deleted by the caller"):
+        e2e.check_tg39_template_gc_ttl_no_delete(
+            SimpleNamespace(context="kind-test"), Path("/bin/kubectl-ate"), "team-a",
+            case, empty_snap, expected_enabled_since=_TG39_BASE_EPOCH,
+        )
+
+    clock, cluster = _setup_tg39(monkeypatch, ttl_expire_at=None)
+    with pytest.raises(RuntimeError, match=r"timed out waiting for deadline sweep to remove tg39-b-"):
+        _run_tg39(tmp_path)
+    assert e2e.TG39_TTL_WAIT_TIMEOUT <= clock.offset <= e2e.TG39_TTL_WAIT_TIMEOUT + 2.0
+    assert clock.offset < e2e.TG39_FAILED_IDLE_SECONDS
+    _assert_tg39_diagnostics_dumped(cluster)
+    b_id = cluster.created["b"]["id"]
+    assert b_id not in cluster.deleted_by_cli
+    last_diag_idx = max(i for i, c in enumerate(cluster.calls) if not c["capture"])
+    cleanup_idxs = [
+        i for i, c in enumerate(cluster.calls)
+        if c["cmd"][:4] == ["/bin/kubectl-ate", "--context=kind-test", "delete", "actor"] and b_id in c["cmd"]
+    ]
+    assert len(cleanup_idxs) == 1 and cleanup_idxs[0] > last_diag_idx
+
+    clock2, cluster2 = _setup_tg39(monkeypatch, ttl_expire_at=None, ttl_deadline_failed_at=200.0)
+    with pytest.raises(RuntimeError, match=r"ate-env\.dev/deadline=failed"):
+        _run_tg39(tmp_path)
+    assert clock2.offset < 200.0 + e2e.TG39_POLL_INTERVAL + 2.0
+    _assert_tg39_diagnostics_dumped(cluster2)
+
+    # Timed-out create and lingering caller-deleted actor both get cleanup deletes.
+    _, c_timeout = _setup_tg39(monkeypatch, fail_create_a=True)
+    with pytest.raises(RuntimeError, match="timed out after 60s: create"):
+        _run_tg39(tmp_path)
+    a_id = c_timeout.created["a"]["id"]
+    assert any(c["cmd"][2:4] == ["delete", "actor"] and a_id in c["cmd"] for c in c_timeout.calls)
+
+    _, c_linger = _setup_tg39(monkeypatch, keep_del_env_after_delete=True)
+    with pytest.raises(RuntimeError, match="still exists after caller delete"):
+        _run_tg39(tmp_path)
+    a_id = c_linger.created["a"]["id"]
+    assert any(c["cmd"][2:4] == ["delete", "actor"] and a_id in c["cmd"] for c in c_linger.calls)
+
+
+def _tg39_cleanup_deletes(cluster: _TG39Cluster) -> list[str]:
+    return [
+        c["cmd"][-1] for c in cluster.calls
+        if c["cmd"][:4] == ["/bin/kubectl-ate", "--context=kind-test", "delete", "actor"]
+    ]
+
+
+@pytest.mark.parametrize(
+    "kw, want",
+    [
+        ({"preexisting_actors": ("tg39-a-deadbeef",)}, r"environment actor tg39-a-deadbeef already exists before create"),
+        ({"preexisting_actors": ("tg39-b-deadbeef",)}, r"environment actor tg39-b-deadbeef already exists before create"),
+        (
+            {"preexisting_configmaps": ("ate-env.team-a.tg39-b-deadbeef",)},
+            r"environment record ConfigMap ate-env\.team-a\.tg39-b-deadbeef already exists before create",
+        ),
+    ],
+)
+def test_tg39_preflight_rejects_existing_environment_ids(monkeypatch, tmp_path, kw, want):
+    """TG-39: an actor or environment record that already uses a case's id
+    fails before any create, and cleanup deletes nothing that is not this run's."""
+    monkeypatch.setattr(e2e.os, "urandom", lambda n: bytes.fromhex("deadbeef")[:n])
+    _, cluster = _setup_tg39(monkeypatch, **kw)
+    with pytest.raises(RuntimeError, match=want):
+        _run_tg39(tmp_path)
+    assert cluster.created == {}
+    assert cluster.port_forward_opens == 0
+    assert _tg39_cleanup_deletes(cluster) == []
+    _assert_tg39_diagnostics_dumped(cluster)
+
+
+@pytest.mark.parametrize(
+    "kw, refused, cleaned",
+    [
+        # A refused create of case (a) leaves the actor with its id alone.
+        ({"create_already_exists": "a"}, "tg39-a-deadbeef", []),
+        # A refused create of case (b) leaves its id alone; case (a) was
+        # created by this run and is not confirmed gone yet, so it is deleted.
+        ({"create_already_exists": "b"}, "tg39-b-deadbeef", ["tg39-a-deadbeef"]),
+        # A timed-out create may have created the actor, so it is deleted.
+        ({"fail_create_a": True}, None, ["tg39-a-deadbeef"]),
+        ({"fail_create_b": True}, None, ["tg39-a-deadbeef", "tg39-b-deadbeef"]),
+    ],
+)
+def test_tg39_cleanup_skips_ids_refused_with_already_exists(monkeypatch, tmp_path, kw, refused, cleaned):
+    """TG-39: a create refused with ALREADY_EXISTS raises, and cleanup issues
+    no delete for that id, while a timed-out create keeps its cleanup delete."""
+    monkeypatch.setattr(e2e.os, "urandom", lambda n: bytes.fromhex("deadbeef")[:n])
+    _, cluster = _setup_tg39(monkeypatch, **kw)
+    want = rf"CreateEnvironment for {refused} was refused with ALREADY_EXISTS" if refused else r"timed out after 60s: create"
+    with pytest.raises(RuntimeError, match=want):
+        _run_tg39(tmp_path)
+    assert _tg39_cleanup_deletes(cluster) == cleaned
+    _assert_tg39_diagnostics_dumped(cluster)
+
+
+def test_tg39_staggered_deadlines_wait_for_each_case(monkeypatch, tmp_path):
+    """TG-39: when case (a) clears just before its deadline, case (b) keeps
+    polling until its own later deadline instead of timing out on (a)'s, and
+    still fails when it misses its own."""
+    staggered = {"create_gap": 10.0, "gc_at": 1530.0, "heartbeat_override_at_gc": 1530.0}
+    clock, cluster = _setup_tg39(monkeypatch, **staggered, gc_at_by_label={"a": 1586.0, "b": 1592.0})
+    _run_tg39(tmp_path)
+    # (b)'s deadline is about 1600.1s; its last poll may land on it.
+    assert 1592.0 <= clock.offset <= 1600.0 + 1.0
+    assert any("ttl-no-delete cleared at" in s for s in cluster.steps)
+
+    clock2, cluster2 = _setup_tg39(monkeypatch, **staggered, gc_at_by_label={"a": 1586.0, "b": None})
+    with pytest.raises(RuntimeError, match=r"timed out waiting for template GC cleanup.*ttl-no-delete") as exc_info:
+        _run_tg39(tmp_path)
+    assert "caller-delete (deadline" not in str(exc_info.value)
+    assert 1600.0 <= clock2.offset <= 1600.0 + 2.0
+    _assert_tg39_diagnostics_dumped(cluster2)
+
+
+def test_tg39_transient_poll_errors_vs_persistent_and_timeout(monkeypatch, tmp_path):
+    """TG-39: tolerates up to 4 consecutive poll errors (resetting on success
+    and retrying once at the deadline), fails on 5 consecutive errors, and
+    keeps the original error when diagnostics and cleanup time out."""
+    faults = [
+        (250.0, "templates", "error"),
+        (250.0, "templates", "   "),
+        (250.0, "actors", "{bad"),
+        (250.0, "configmaps", "{}"),
+        (600.0, "templates", '{"actor_templates": []}'),
+        (600.0, "tags", "[]"),
+        (600.0, "actors", '{"actors": [{}]}'),
+        (600.0, "configmaps", "error"),
+    ]
+    _, cluster = _setup_tg39(monkeypatch, poll_faults=faults)
+    _run_tg39(tmp_path)
+    assert sum("transient poll error" in s for s in cluster.steps) == 8
+
+    # One transient error right at the deadline recovers when GC finished.
+    _setup_tg39(
+        monkeypatch, gc_at=1590.0, heartbeat_override_at_gc=1525.0,
+        poll_faults=[(1590.0, "templates", "error")],
+    )
+    _run_tg39(tmp_path)
+
+    five = [(250.0, "templates", "error")] * e2e.TG39_MAX_POLL_ERRORS
+    _, cluster2 = _setup_tg39(monkeypatch, poll_faults=five)
+    with pytest.raises(RuntimeError, match=r"5 consecutive poll errors"):
+        _run_tg39(tmp_path)
+    _assert_tg39_diagnostics_dumped(cluster2)
+
+    _, cluster3 = _setup_tg39(monkeypatch, gc_at=None, fail_all_polls_after=1580.0)
+    with pytest.raises(RuntimeError, match=r"timed out waiting for template GC cleanup; last poll error"):
+        _run_tg39(tmp_path)
+    _assert_tg39_diagnostics_dumped(cluster3)
+
+    _, cluster4 = _setup_tg39(monkeypatch, ttl_expire_at=None, fail_diag_and_cleanup=True)
+    with pytest.raises(RuntimeError, match=r"timed out waiting for deadline sweep"):
+        _run_tg39(tmp_path)
+    assert any("WARNING: TG-39: reading ate-env-api logs failed" in s for s in cluster4.steps)
+    assert any("WARNING: TG-39: cleanup delete of tg39-b-" in s for s in cluster4.steps)
+
+
+def test_tg39_parse_rfc3339_rejects_naive_and_invalid():
+    """TG-39: _tg39_parse_rfc3339 handles RFC3339Nano and rejects naive times."""
+    assert e2e._tg39_parse_rfc3339("2026-12-27T01:02:03.123456789Z", "t") == datetime(
+        2026, 12, 27, 1, 2, 3, 123456, tzinfo=UTC
+    )
+    assert e2e._tg39_parse_rfc3339("2026-12-27T01:02:03.5Z", "t") == datetime(
+        2026, 12, 27, 1, 2, 3, 500000, tzinfo=UTC
+    )
+    with pytest.raises(RuntimeError, match="lacks a timezone offset"):
+        e2e._tg39_parse_rfc3339("2026-12-27T01:02:03", "t")
+    with pytest.raises(RuntimeError, match="invalid RFC 3339"):
+        e2e._tg39_parse_rfc3339("not-a-time", "t")
+
+
+def test_tg39_workflow_and_ci_compat_wiring(tmp_path):
+    """TG-39: the scheduled workflow sets TG39_TEMPLATE_GC=1 and ci-compat.sh
+    forwards TG39_TEMPLATE_GC only when set in --docker-socket mode."""
+    repo = Path(__file__).resolve().parents[2]
+    wf = (repo / ".github/workflows/template-gc-e2e.yaml").read_text(encoding="utf-8")
+    pr_paths = re.search(r"(?m)^  pull_request:\n    paths:\n((?:      - .+\n)+)", wf)
+    assert pr_paths is not None
+    assert [line.strip()[2:] for line in pr_paths.group(1).splitlines()] == [
+        ".github/workflows/template-gc-e2e.yaml"
+    ]
+    assert re.search(r'(?m)^    - cron: "0 8 \* \* 1"$', wf)
+    assert re.search(r"(?m)^  workflow_dispatch:$", wf)
+    assert re.search(r"(?m)^permissions:\n  contents: read$", wf)
+    assert re.search(r"(?m)^          persist-credentials: false$", wf)
+    assert re.search(r"(?m)^          mode: restore$", wf)
+    assert not re.search(r"(?m)^\s+mode: save$", wf)
+    assert re.search(r"(?m)^    timeout-minutes: 75$", wf)
+    assert re.search(r'(?m)^          TG39_TEMPLATE_GC: "1"$', wf)
+    assert re.search(r"(?m)^        run: ci-e2e$", wf)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    args_log = tmp_path / "docker.args"
+    fake_docker = fake_bin / "docker"
+    fake_docker.write_text(
+        '#!/bin/sh\nif [ "$1" = "run" ]; then printf "%s\\n" "$@" > "$FAKE_DOCKER_LOG"; fi\n',
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    base_env = dict(
+        os.environ,
+        PATH=f"{fake_bin}:{os.environ['PATH']}",
+        CI_RUNNER="docker",
+        KUBECONFIG="/nonexistent/kubeconfig",
+        FAKE_DOCKER_LOG=str(args_log),
+    )
+    base_env.pop("TG39_TEMPLATE_GC", None)
+    script = str(repo / "hack/ci-compat.sh")
+
+    subprocess.run([script, "--docker-socket", "ci-e2e"], env=base_env, check=True, capture_output=True)
+    assert not any(line.startswith("TG39_TEMPLATE_GC=") for line in args_log.read_text().splitlines())
+
+    subprocess.run(
+        [script, "--host-network", "smoke"],
+        env={**base_env, "TG39_TEMPLATE_GC": "1"},
+        check=True,
+        capture_output=True,
+    )
+    assert not any(line.startswith("TG39_TEMPLATE_GC=") for line in args_log.read_text().splitlines())
+
+    subprocess.run(
+        [script, "--docker-socket", "ci-e2e"],
+        env={**base_env, "TG39_TEMPLATE_GC": "1"},
+        check=True,
+        capture_output=True,
+    )
+    lines = args_log.read_text().splitlines()
+    idx = lines.index("TG39_TEMPLATE_GC=1")
+    assert lines[idx - 1] == "-e"

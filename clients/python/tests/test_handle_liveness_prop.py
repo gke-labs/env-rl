@@ -797,7 +797,9 @@ class _ScriptedEnv(Env):
         cwd: str = "",
         env: Any = None,
         timeout: float | timedelta | None = None,
+        wait_for_output_eof: bool = False,
     ) -> ShellResult:
+        del wait_for_output_eof
         item = self._pop("shell")
         if isinstance(item, BaseException):
             raise item
@@ -812,7 +814,9 @@ class _ScriptedEnv(Env):
         env: Any = None,
         stdin: bool = False,
         timeout: float | timedelta | None = None,
+        wait_for_output_eof: bool = False,
     ) -> Any:
+        del wait_for_output_eof
         item = self._pop("start_process")
         if isinstance(item, BaseException):
             self.last_process = None

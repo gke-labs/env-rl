@@ -29,8 +29,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/agent-substrate/env/internal/apiservice"
-	"github.com/agent-substrate/env/internal/portproxy"
+	"github.com/gke-labs/env-rl/internal/apiservice"
+	"github.com/gke-labs/env-rl/internal/portproxy"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -606,7 +606,7 @@ func TestHostFormAuthenticates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := hostSetup(t, hostSuffix, portproxy.Options{Authenticate: apiservice.NewAuthenticator(auth, nil, false, nil).AuthenticatePortProxy, AuthenticateCapability: apiservice.NewAuthenticator(auth, nil, false, nil).CheckCapability})
+	f := hostSetup(t, hostSuffix, portproxy.Options{Authenticate: apiservice.NewAuthenticator(auth, nil, false, nil, nil).AuthenticatePortProxy, AuthenticateCapability: apiservice.NewAuthenticator(auth, nil, false, nil, nil).CheckCapability})
 	d := &recorder{}
 	f.s.router.RegisterPort("env1", 8000, d)
 	host := "8000-env1." + hostSuffix
@@ -665,7 +665,7 @@ func TestHostFormCapability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := hostSetup(t, hostSuffix, portproxy.Options{Authenticate: apiservice.NewAuthenticator(auth, nil, false, nil).AuthenticatePortProxy, AuthenticateCapability: apiservice.NewAuthenticator(auth, nil, false, nil).CheckCapability})
+	f := hostSetup(t, hostSuffix, portproxy.Options{Authenticate: apiservice.NewAuthenticator(auth, nil, false, nil, nil).AuthenticatePortProxy, AuthenticateCapability: apiservice.NewAuthenticator(auth, nil, false, nil, nil).CheckCapability})
 	d := &recorder{}
 	for _, id := range []string{"env1", "env2"} {
 		for _, port := range []int{8000, 9000} {
@@ -737,7 +737,7 @@ func TestHostFormAtespacesLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := hostSetup(t, hostSuffix, portproxy.Options{Authenticate: apiservice.NewAuthenticator(auth, nil, false, nil).AuthenticatePortProxy, Atespaces: []string{"team-a"}})
+	f := hostSetup(t, hostSuffix, portproxy.Options{Authenticate: apiservice.NewAuthenticator(auth, nil, false, nil, nil).AuthenticatePortProxy, Atespaces: []string{"team-a"}})
 	d := &recorder{}
 	f.s.router.RegisterPort("env1", 8000, d)
 	token := "Authorization: Bearer s3cret"

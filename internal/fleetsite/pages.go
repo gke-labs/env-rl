@@ -25,7 +25,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/agent-substrate/env/internal/inventory"
+	"github.com/gke-labs/env-rl/internal/inventory"
 )
 
 // maxRows bounds each list of the Cluster page, and the options of each of its

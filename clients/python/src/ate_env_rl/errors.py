@@ -85,7 +85,8 @@ START_FAILURE_KEY = "ate-env-start-failure"
 # The control plane moved the environment to CRASHED while it was waking.
 START_FAILURE_CRASHED = "crashed"
 # No worker had room to run the environment for ate-env-api's
-# --wake-no-capacity-grace.
+# --wake-no-capacity-grace, or a local FleetConfig.max_running_per_pool cap
+# timed out waiting for a pool slot.
 START_FAILURE_NO_CAPACITY = "no-capacity"
 
 
@@ -338,7 +339,8 @@ class SandboxStartError(InfrastructureError):
     """Raised when sandbox instantiation, template lookup, or boot fails.
 
     Attributes:
-        reason: Why, when ate-env-api said so: START_FAILURE_CRASHED or
+        reason: Why, when ate-env-api (or a local FleetConfig.max_running_per_pool
+            cap) reported a structured start failure: START_FAILURE_CRASHED or
             START_FAILURE_NO_CAPACITY; None otherwise.
     """
 

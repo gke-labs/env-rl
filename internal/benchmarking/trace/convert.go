@@ -32,8 +32,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-substrate/env/internal/benchmarking/schema"
-	"github.com/agent-substrate/env/internal/benchmarking/swebench"
+	"github.com/gke-labs/env-rl/internal/benchmarking/schema"
+	"github.com/gke-labs/env-rl/internal/benchmarking/swebench"
 	"sigs.k8s.io/yaml"
 )
 
@@ -53,9 +53,10 @@ type ConvertOptions struct {
 	EnvInstances      map[string]string
 	// SafeReplayWrites redirects synthetic ("x"*size) write_file operations
 	// targeting repository files outside /tmp/ to a deterministic /tmp/ path,
-	// skips destructive /r2e_tests hide/restore commands, and guards the
-	// /r2e_tests symlink before run_tests.sh so real test suites remain
-	// executable during trace replay.
+	// skips destructive /r2e_tests hide/restore commands (and reads of an
+	// archive that a skipped command created), and guards the /r2e_tests
+	// symlink before run_tests.sh so real test suites remain executable during
+	// trace replay.
 	SafeReplayWrites bool
 	// PaceStartToStart records start-to-start inter-step intervals in Step.Think
 	// and sets Trajectory.PaceStartToStart = true so replay subtracts prior step
@@ -87,8 +88,11 @@ type KeptCompoundOp struct {
 // ConvertStats summarizes transformations applied during trace conversion
 // (such as -safe-replay-writes redirects, removals, and symlink guards).
 type ConvertStats struct {
-	RedirectedWrites      int              `json:"redirected_writes"`
-	RemovedDestructiveOps int              `json:"removed_destructive_ops"`
+	RedirectedWrites      int `json:"redirected_writes"`
+	RemovedDestructiveOps int `json:"removed_destructive_ops"`
+	// RemovedDependentReads counts read_file operations dropped because a
+	// removed destructive command created the file they read.
+	RemovedDependentReads int              `json:"removed_dependent_reads"`
 	KeptCompoundR2EOps    int              `json:"kept_compound_r2e_ops"`
 	GuardedRunTestsOps    int              `json:"guarded_run_tests_ops"`
 	KeptCompoundOps       []KeptCompoundOp `json:"kept_compound_ops,omitempty"`
@@ -96,7 +100,7 @@ type ConvertStats struct {
 
 // Any reports whether any safe-replay transformation counter is non-zero.
 func (s ConvertStats) Any() bool {
-	return s.RedirectedWrites > 0 || s.RemovedDestructiveOps > 0 || s.KeptCompoundR2EOps > 0 || s.GuardedRunTestsOps > 0
+	return s.RedirectedWrites > 0 || s.RemovedDestructiveOps > 0 || s.RemovedDependentReads > 0 || s.KeptCompoundR2EOps > 0 || s.GuardedRunTestsOps > 0
 }
 
 // ConvertedTrace holds the resolved Schedule, PlacementPlan, Trajectories, and
@@ -658,15 +662,135 @@ func splitShellClauses(script string) []string {
 	return clauses
 }
 
+// tarCreateArchive returns the archive path of a shell clause that only
+// creates a tar archive with short options, such as
+// `tar -C / -czf /tmp/a.tar.gz dir` or `tar -czf/tmp/a.tar.gz dir`. It
+// accepts only -c, one -f, -C, and the no-argument flags z, j, J, a, Z, v, h,
+// p, P, and S, including old-style options without a leading dash in the first
+// argument. It strips one matching pair of quotes around a non-dash argument
+// or a -C/-f value, and refuses any remaining quote (including quoted
+// arguments split on whitespace). It also refuses any other option (including
+// other tar modes, long options, and --), an empty option bundle (such as a
+// bare - or an empty first argument), a duplicate -f, a missing option
+// argument, and any clause containing |, &, `, $, (, ), <, >, \, #, {, or },
+// so the caller treats that clause as before.
+func tarCreateArchive(clause string) (string, bool) {
+	if strings.ContainsAny(clause, "|&`$()<>\\#{}") {
+		return "", false
+	}
+	fields := strings.Fields(clause)
+	if len(fields) < 2 || fields[0] != "tar" {
+		return "", false
+	}
+	create := false
+	seenFile := false
+	archive := ""
+	for i := 1; i < len(fields); i++ {
+		arg := fields[i]
+		if !strings.HasPrefix(arg, "-") {
+			var ok bool
+			arg, ok = unquoteTarArg(arg)
+			if !ok {
+				return "", false
+			}
+		}
+		if strings.HasPrefix(arg, "--") {
+			return "", false
+		}
+		dashed := strings.HasPrefix(arg, "-")
+		if i > 1 && !dashed {
+			continue // An operand.
+		}
+		bundle := strings.TrimPrefix(arg, "-")
+		if len(bundle) == 0 {
+			return "", false
+		}
+		for j := 0; j < len(bundle); j++ {
+			opt := bundle[j]
+			switch opt {
+			case 'c':
+				create = true
+			case 'z', 'j', 'J', 'a', 'Z', 'v', 'h', 'p', 'P', 'S':
+			case 'C', 'f':
+				var raw string
+				if dashed && j+1 < len(bundle) {
+					raw = bundle[j+1:]
+					j = len(bundle)
+				} else {
+					if i+1 >= len(fields) {
+						return "", false
+					}
+					i++
+					raw = fields[i]
+				}
+				val, ok := unquoteTarArg(raw)
+				if !ok {
+					return "", false
+				}
+				if opt == 'f' {
+					if seenFile {
+						return "", false
+					}
+					seenFile = true
+					archive = val
+				}
+			default:
+				return "", false
+			}
+		}
+	}
+	if !create || archive == "" || archive == "-" {
+		return "", false
+	}
+	return archive, true
+}
+
+// unquoteTarArg strips one matching pair of single or double quotes and
+// refuses any remaining quote, such as a quoted path split on whitespace.
+func unquoteTarArg(raw string) (string, bool) {
+	if len(raw) >= 2 && (raw[0] == '\'' || raw[0] == '"') && raw[len(raw)-1] == raw[0] {
+		raw = raw[1 : len(raw)-1]
+	}
+	if strings.ContainsAny(raw, `'"`) {
+		return "", false
+	}
+	return raw, true
+}
+
+// createdArchives returns the cleaned absolute paths of the archives written
+// by the clauses of cmd that tarCreateArchive accepts.
+func createdArchives(cmd string) []string {
+	var out []string
+	for _, cl := range splitShellClauses(unwrapShellC(cmd)) {
+		if archive, ok := tarCreateArchive(cl); ok && path.IsAbs(archive) {
+			out = append(out, path.Clean(archive))
+		}
+	}
+	return out
+}
+
 // classifyR2ETestsOp reports whether cmd is a standalone destructive
 // /r2e_tests hide/restore command (safe to remove) vs a compound command that
-// also performs other work such as running tests (kept, not removed).
+// also performs other work such as running tests (kept, not removed). A
+// command that only creates archives under /tmp/ removes nothing, so it is
+// neither.
 func classifyR2ETestsOp(cmd string) (standaloneDestructive, compoundDestructive bool) {
 	if !hasDestructiveR2ETestsPattern(cmd) {
 		return false, false
 	}
 	clauses := splitShellClauses(unwrapShellC(cmd))
 	if len(clauses) == 0 {
+		return false, false
+	}
+	createOnly := true
+	for _, cl := range clauses {
+		archive, ok := tarCreateArchive(cl)
+		if !ok || !strings.HasPrefix(path.Clean(archive), "/tmp/") {
+			createOnly = false
+			break
+		}
+	}
+	if createOnly {
 		return false, false
 	}
 	for _, cl := range clauses {
@@ -690,6 +814,9 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 	var prevActionEnd time.Time
 	lastRunIdx := -1
 	redirected := make(map[string]string)
+	// removedOutputs holds the archives that removed destructive commands
+	// created. A replay does not have them until a kept step writes them.
+	removedOutputs := make(map[string]bool)
 
 	computeThink := func(st time.Time) time.Duration {
 		ref := prevActionEnd
@@ -717,6 +844,7 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 			writePath := origPath
 			if opts.SafeReplayWrites {
 				cleaned := path.Clean(origPath)
+				delete(removedOutputs, cleaned)
 				writePath = safeReplayWritePath(origPath)
 				if writePath != cleaned {
 					redirected[origPath] = writePath
@@ -748,6 +876,12 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 				continue
 			}
 			if opts.SafeReplayWrites {
+				if removedOutputs[path.Clean(readPath)] {
+					if stats != nil {
+						stats.RemovedDependentReads++
+					}
+					continue
+				}
 				if mapped, ok := redirected[readPath]; ok {
 					readPath = mapped
 				} else if mapped, ok := redirected[path.Clean(readPath)]; ok {
@@ -773,7 +907,13 @@ func buildTrajectory(name string, events []schema.TraceEvent, opts ConvertOption
 					if stats != nil {
 						stats.RemovedDestructiveOps++
 					}
+					for _, archive := range createdArchives(cmd) {
+						removedOutputs[archive] = true
+					}
 					continue
+				}
+				for _, archive := range createdArchives(cmd) {
+					delete(removedOutputs, archive)
 				}
 				if compound && stats != nil {
 					stats.KeptCompoundR2EOps++
